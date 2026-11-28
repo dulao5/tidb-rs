@@ -284,52 +284,88 @@ impl KvClient {
         pd_endpoints: Vec<String>,
         store_connections: usize,
     ) -> Result<KvClient> {
+        Self::connect_with_control(pd_endpoints, store_connections, None).await
+    }
+
+    /// Connect to the PD endpoints with `store_connections` gRPC connections per TiKV store,
+    /// routing `tikv-client`'s `StoreLiveness` health-check loops and the background GC
+    /// safe-point etcd checker onto `ctrl_handle` when supplied (`#474 R-5`, `#542 Part 4`).
+    pub async fn connect_with_control(
+        pd_endpoints: Vec<String>,
+        store_connections: usize,
+        ctrl_handle: Option<tokio::runtime::Handle>,
+    ) -> Result<KvClient> {
         let config = tikv_client::Config::default().with_grpc_connection_count(store_connections);
-        let inner = TransactionClient::new_with_config(pd_endpoints.clone(), config)
+        let mut inner = TransactionClient::new_with_config(pd_endpoints.clone(), config)
             .await
             .map_err(Error::from)?;
-        let safe_point = Arc::new(SafePointCache::new());
-        let mut etcd = None;
-        let mut initial_ok = false;
-        if !pd_endpoints.is_empty() {
-            match connect_etcd(&pd_endpoints).await {
-                Ok(mut cli) => {
-                    match load_safe_point_once(&mut cli).await {
-                        Ok(sp) => {
-                            safe_point.update(sp, Instant::now());
-                            initial_ok = true;
-                        }
-                        Err(err_str) => {
-                            tidb_base::log_warn!(
-                                "initial GC safe point load failed; retrying in background",
-                                "error" => err_str.as_str(),
-                            );
-                        }
-                    }
-                    etcd = Some(cli);
-                }
-                Err(err_str) => {
-                    tidb_base::log_warn!(
-                        "connecting to PD etcd for safe point failed; retrying in background",
-                        "error" => err_str.as_str(),
-                    );
-                }
-            }
+        // Install the control-plane liveness runtime handle immediately after client construction,
+        // strictly before any store health checks or region requests can initialize StoreLiveness.
+        if let Some(ref handle) = ctrl_handle {
+            inner = inner.with_liveness_runtime(handle.clone());
         }
+        let safe_point = Arc::new(SafePointCache::new());
         let checker_guard = if !pd_endpoints.is_empty() {
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-            let delay = if initial_ok {
-                GC_SAFE_POINT_UPDATE_INTERVAL
-            } else {
-                GC_SAFE_POINT_QUICK_REPEAT_INTERVAL
+            let sp_for_init = Arc::clone(&safe_point);
+            let endpoints_for_init = pd_endpoints.clone();
+            let init_and_spawn = async move {
+                let mut etcd = None;
+                let mut initial_ok = false;
+                match connect_etcd(&endpoints_for_init).await {
+                    Ok(mut cli) => {
+                        match load_safe_point_once(&mut cli).await {
+                            Ok(sp) => {
+                                sp_for_init.update(sp, Instant::now());
+                                initial_ok = true;
+                            }
+                            Err(err_str) => {
+                                tidb_base::log_warn!(
+                                    "initial GC safe point load failed; retrying in background",
+                                    "error" => err_str.as_str(),
+                                );
+                            }
+                        }
+                        etcd = Some(cli);
+                    }
+                    Err(err_str) => {
+                        tidb_base::log_warn!(
+                            "connecting to PD etcd for safe point failed; retrying in background",
+                            "error" => err_str.as_str(),
+                        );
+                    }
+                }
+                let delay = if initial_ok {
+                    GC_SAFE_POINT_UPDATE_INTERVAL
+                } else {
+                    GC_SAFE_POINT_QUICK_REPEAT_INTERVAL
+                };
+                (etcd, delay)
             };
-            tokio::spawn(run_safe_point_checker(
-                pd_endpoints,
-                etcd,
-                Arc::downgrade(&safe_point),
-                stop_rx,
-                delay,
-            ));
+            if let Some(ref handle) = ctrl_handle {
+                // Connect etcd on `ctrl_handle` so tonic's HTTP/2 driver and socket reactor live
+                // on `ControlRuntime`, never on `ExecPool`.
+                let (etcd, delay) = handle
+                    .spawn(init_and_spawn)
+                    .await
+                    .map_err(|e| Error::from(tikv_client::Error::JoinError(e)))?;
+                handle.spawn(run_safe_point_checker(
+                    pd_endpoints,
+                    etcd,
+                    Arc::downgrade(&safe_point),
+                    stop_rx,
+                    delay,
+                ));
+            } else {
+                let (etcd, delay) = init_and_spawn.await;
+                tokio::spawn(run_safe_point_checker(
+                    pd_endpoints,
+                    etcd,
+                    Arc::downgrade(&safe_point),
+                    stop_rx,
+                    delay,
+                ));
+            }
             Some(Arc::new(SafePointCheckerGuard { stop: stop_tx }))
         } else {
             None
@@ -350,6 +386,26 @@ impl KvClient {
             safe_point,
             _safe_point_checker: checker_guard,
         })
+    }
+
+    /// Connect a lightweight control-plane [`KvClient`] (`grpc_connection_count = 1` per TiKV
+    /// store) directly on `ctrl_handle`, so PD TSO (`TimestampOracle::run_tso`), TiKV
+    /// `BatchConn::send_loop`, tonic HTTP/2 I/O, `StoreLiveness`, and the GC safe-point checker
+    /// all live on `ControlRuntime` rather than `ExecPool` (`#474 R-5`, `#542 Part 4`).
+    pub async fn connect_on_control(
+        pd_endpoints: Vec<String>,
+        ctrl_handle: tokio::runtime::Handle,
+    ) -> Result<KvClient> {
+        let handle = ctrl_handle.clone();
+        ctrl_handle
+            .spawn(async move { Self::connect_with_control(pd_endpoints, 1, Some(handle)).await })
+            .await
+            .map_err(|e| Error::from(tikv_client::Error::JoinError(e)))?
+    }
+
+    /// Stop any running background `StoreLiveness` health-check loops on this client.
+    pub fn shutdown_liveness(&self) {
+        self.inner.shutdown_liveness();
     }
 
     /// Run the coprocessor client's workers on `pool` (M-GO) instead of the current runtime.

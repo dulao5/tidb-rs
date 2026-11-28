@@ -141,6 +141,7 @@ struct Inner {
     cfg: SyncConfig,
     kv: KvClient,
     etcd: EtcdClient,
+    ctrl_handle: tokio::runtime::Handle,
     registry: Arc<Registry>,
     /// The ported domain (D06.5 part 1), reloaded at the timestamp of every reload here;
     /// `None` when the new stack is off.
@@ -166,90 +167,122 @@ pub struct SchemaSync {
 }
 
 impl SchemaSync {
-    /// Connect to PD's etcd and start the sync tasks. The node registers itself once its
-    /// first reload succeeds; statements use synced mode only after that (see
+    /// Connect to PD's etcd and start the sync tasks on the current Tokio runtime.
+    ///
+    /// Production callers should prefer [`SchemaSync::start_on`] with `ControlRuntime::handle()`.
+    pub async fn start(kv: KvClient, cfg: SyncConfig) -> Result<SchemaSync> {
+        Self::start_on(kv, cfg, tokio::runtime::Handle::current()).await
+    }
+
+    /// Connect to PD's etcd and start all schema-sync, MDL, `minstartts`, and `/tidb/server_id`
+    /// tasks explicitly on `ctrl_handle` (`#474 R-5`, `#542 Part 4`). The node registers itself
+    /// once its first reload succeeds; statements use synced mode only after that (see
     /// [`Registry::admit`]).
-    pub async fn start(kv: KvClient, mut cfg: SyncConfig) -> Result<SchemaSync> {
+    pub async fn start_on(
+        kv: KvClient,
+        mut cfg: SyncConfig,
+        ctrl_handle: tokio::runtime::Handle,
+    ) -> Result<SchemaSync> {
         cfg.limits.check().map_err(Error::Other)?;
-        let etcd = EtcdClient::connect(
-            &cfg.pd_endpoints,
-            Some(
-                ConnectOptions::new()
-                    .with_connect_timeout(Duration::from_secs(5))
-                    .with_keep_alive(Duration::from_secs(10), Duration::from_secs(5)),
-            ),
-        )
-        .await?;
-        let server_id_lease = if cfg.acquire_server_id {
-            let lease = Arc::new(ServerIdLease::new(
-                etcd.clone(),
-                cfg.enable_32bits_conn_id,
-                cfg.server_id_timing,
-                cfg.on_server_id_change.clone(),
-                cfg.kill_all_connections.clone(),
-            ));
-            match lease.acquire_server_id().await {
-                Ok(id) => {
-                    cfg.info.server_id = id;
-                }
-                Err(e) => {
-                    // Match Go domain.go:1474-1476: log ERROR, mark PD lost, and let the keeper
-                    // retry acquiring /tidb/server_id in the background instead of failing startup.
-                    let err_str = e.to_string();
-                    tidb_base::log_error!("acquire serverID failed", "error" => err_str.as_str());
-                    lease.mark_lost_connection_to_pd();
-                    cfg.info.server_id = 0;
-                }
-            }
-            Some(lease)
-        } else {
-            None
-        };
-        let initial_server_id = cfg.info.server_id;
-        let (stop, _) = tokio::sync::watch::channel(false);
-        let inner = Arc::new(Inner {
-            registry: Registry::new(cfg.limits),
-            ported: crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
-                crate::ported_domain::new_ported_domain(kv.clone())
-            }),
-            cfg,
-            kv,
-            etcd,
-            registration: tokio::sync::Mutex::new(None),
-            sync_loop_handle: tokio::sync::Mutex::new(None),
-            server_id_lease: server_id_lease.clone(),
-            server_id: std::sync::atomic::AtomicU64::new(initial_server_id),
-            server_id_keeper_handle: tokio::sync::Mutex::new(None),
-            wake: Notify::new(),
-            stalled: AtomicBool::new(false),
-            stop: stop.clone(),
-        });
-        if let Some(lease) = server_id_lease {
-            let inner_for_restore = Arc::clone(&inner);
-            let lease_for_restore = Arc::clone(&lease);
-            let on_restored: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                let inner = Arc::clone(&inner_for_restore);
-                let new_id = lease_for_restore.server_id();
-                inner.server_id.store(new_id, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    inner.store_server_info().await;
+        let handle = ctrl_handle.clone();
+        // Run etcd connect, initial `/tidb/server_id` lease acquisition, and background task
+        // spawns inside `ctrl_handle` so tonic's HTTP/2 driver and socket reactors live on
+        // `ControlRuntime` rather than `ExecPool`.
+        ctrl_handle
+            .spawn(async move {
+                let etcd = EtcdClient::connect(
+                    &cfg.pd_endpoints,
+                    Some(
+                        ConnectOptions::new()
+                            .with_connect_timeout(Duration::from_secs(5))
+                            .with_keep_alive(Duration::from_secs(10), Duration::from_secs(5)),
+                    ),
+                )
+                .await?;
+                let server_id_lease = if cfg.acquire_server_id {
+                    let lease = Arc::new(ServerIdLease::new(
+                        etcd.clone(),
+                        cfg.enable_32bits_conn_id,
+                        cfg.server_id_timing,
+                        cfg.on_server_id_change.clone(),
+                        cfg.kill_all_connections.clone(),
+                    ));
+                    match lease.acquire_server_id().await {
+                        Ok(id) => {
+                            cfg.info.server_id = id;
+                        }
+                        Err(e) => {
+                            // Match Go domain.go:1474-1476: log ERROR, mark PD lost, and let the
+                            // keeper retry acquiring /tidb/server_id in the background instead of
+                            // failing startup.
+                            let err_str = e.to_string();
+                            tidb_base::log_error!(
+                                "acquire serverID failed",
+                                "error" => err_str.as_str()
+                            );
+                            lease.mark_lost_connection_to_pd();
+                            cfg.info.server_id = 0;
+                        }
+                    }
+                    Some(lease)
+                } else {
+                    None
+                };
+                let initial_server_id = cfg.info.server_id;
+                let (stop, _) = tokio::sync::watch::channel(false);
+                let inner = Arc::new(Inner {
+                    registry: Registry::new(cfg.limits),
+                    ported: crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
+                        crate::ported_domain::new_ported_domain(kv.clone())
+                    }),
+                    cfg,
+                    kv,
+                    etcd,
+                    ctrl_handle: handle.clone(),
+                    registration: tokio::sync::Mutex::new(None),
+                    sync_loop_handle: tokio::sync::Mutex::new(None),
+                    server_id_lease: server_id_lease.clone(),
+                    server_id: std::sync::atomic::AtomicU64::new(initial_server_id),
+                    server_id_keeper_handle: tokio::sync::Mutex::new(None),
+                    wake: Notify::new(),
+                    stalled: AtomicBool::new(false),
+                    stop: stop.clone(),
                 });
-            });
-            let keeper_handle = tokio::spawn(lease.run_keeper(stop.subscribe(), on_restored));
-            *inner.server_id_keeper_handle.lock().await = Some(keeper_handle);
-        }
-        tokio::spawn(inner.clone().watch_global_version());
-        let loop_handle = tokio::spawn(inner.clone().sync_loop());
-        *inner.sync_loop_handle.lock().await = Some(loop_handle);
-        tokio::spawn(inner.clone().watchdog());
-        tokio::spawn(inner.clone().report_min_start_ts_loop());
-        tidb_base::log_info!(
-            "schema sync started",
-            "ddl_id" => inner.cfg.info.ddl_id.as_str(),
-            "ip" => inner.cfg.info.ip.as_str(),
-            "port" => inner.cfg.info.listening_port,
-        );
-        Ok(SchemaSync { inner })
+                if let Some(lease) = server_id_lease {
+                    let inner_for_restore = Arc::clone(&inner);
+                    let lease_for_restore = Arc::clone(&lease);
+                    let on_restored: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        let inner = Arc::clone(&inner_for_restore);
+                        let new_id = lease_for_restore.server_id();
+                        inner.server_id.store(new_id, Ordering::SeqCst);
+                        let rt = inner.ctrl_handle.clone();
+                        rt.spawn(async move {
+                            inner.store_server_info().await;
+                        });
+                    });
+                    let keeper_handle =
+                        lease.spawn_keeper_on(&inner.ctrl_handle, stop.subscribe(), on_restored);
+                    *inner.server_id_keeper_handle.lock().await = Some(keeper_handle);
+                }
+                inner
+                    .ctrl_handle
+                    .spawn(inner.clone().watch_global_version());
+                let loop_handle = inner.ctrl_handle.spawn(inner.clone().sync_loop());
+                *inner.sync_loop_handle.lock().await = Some(loop_handle);
+                inner.ctrl_handle.spawn(inner.clone().watchdog());
+                inner
+                    .ctrl_handle
+                    .spawn(inner.clone().report_min_start_ts_loop());
+                tidb_base::log_info!(
+                    "schema sync started",
+                    "ddl_id" => inner.cfg.info.ddl_id.as_str(),
+                    "ip" => inner.cfg.info.ip.as_str(),
+                    "port" => inner.cfg.info.listening_port,
+                );
+                Ok(SchemaSync { inner })
+            })
+            .await
+            .map_err(|e| Error::Other(format!("schema sync startup task failed: {e}")))?
     }
 
     /// The ported domain the new stack's sessions take their InfoSchema from.
@@ -322,25 +355,31 @@ impl SchemaSync {
     /// Graceful shutdown: stop the tasks, leave synced mode and delete this node's keys (by
     /// revoking the lease), so DDL stops waiting for it at once.
     pub async fn shutdown(&self) {
-        let started = Instant::now();
-        self.inner.stop.send_replace(true);
-        self.inner.wake.notify_one();
-        if let Some(mut handle) = self.inner.server_id_keeper_handle.lock().await.take()
-            && tokio::time::timeout(Duration::from_secs(5), &mut handle)
-                .await
-                .is_err()
-        {
-            handle.abort();
-            let _ = handle.await;
-        }
-        if let Some(lease) = &self.inner.server_id_lease {
-            lease.release_server_id().await;
-        }
-        if let Some(handle) = self.inner.sync_loop_handle.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
-        }
-        self.inner.deregister("shutdown").await;
-        tidb_base::log_info!("domain closed", "take time" => started.elapsed());
+        let inner = Arc::clone(&self.inner);
+        let handle = inner.ctrl_handle.clone();
+        let _ = handle
+            .spawn(async move {
+                let started = Instant::now();
+                inner.stop.send_replace(true);
+                inner.wake.notify_one();
+                if let Some(mut keeper) = inner.server_id_keeper_handle.lock().await.take()
+                    && tokio::time::timeout(Duration::from_secs(5), &mut keeper)
+                        .await
+                        .is_err()
+                {
+                    keeper.abort();
+                    let _ = keeper.await;
+                }
+                if let Some(lease) = &inner.server_id_lease {
+                    lease.release_server_id().await;
+                }
+                if let Some(loop_h) = inner.sync_loop_handle.lock().await.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), loop_h).await;
+                }
+                inner.deregister("shutdown").await;
+                tidb_base::log_info!("domain closed", "take time" => started.elapsed());
+            })
+            .await;
     }
 }
 
@@ -786,7 +825,9 @@ impl Inner {
             return Err(e);
         }
         let epoch = self.registry.registered(Instant::now(), deadline);
-        let keepalive = tokio::spawn(self.clone().keep_alive(lease, epoch));
+        let keepalive = self
+            .ctrl_handle
+            .spawn(self.clone().keep_alive(lease, epoch));
         *reg = Some(Registration { lease, keepalive });
         if let Err(e) = self.report_min_start_ts_with_lease(lease).await {
             let err_str = e.to_string();

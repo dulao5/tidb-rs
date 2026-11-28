@@ -405,6 +405,8 @@ pub struct ExecCtx {
 | 11 | **断连检测底层原语与 `#70776` 修复** | `net.Conn` `SetReadDeadline(30µs) + Peek(1)`；`SQLKiller.Reset` 为 load+store | `BufReader::poll_fill_buf` 非阻塞探测（`BiLock` / TLS `Pending` 保守判存活）；`SqlKiller.reset` 已含 `#70776` `swap(0)` 修复 | 外部感知一致（`~1s` 断连触发 `1317`）；消除极窄并发丢信号竞争 | **内部实现差异 / Post-v8.5.8 `go-fix`**（`sqlkiller.rs:14-16` 已记录） |
 | 12 | **TiProxy 混部连接 ID 编码兼容性** | TiProxy 解析 32/64 位连接 ID 路由 `KILL` | 本期采用与 Go 相同的 bit0 / `serverID` 布局，需在混部验证阶段加入 TiProxy 实测 | 需验证无截断或跨节点路由错误 | **待验证混部兼容性**（纳入 Part 4 混部验收项） |
 
+> **注**：在极少数 Go 存储层取消路径中 Go 日志可能报告 `[conn=-1]`，而 `tidb-rs` 通过 `KillCancel` 始终稳定传播真实连接 ID。
+
 ---
 
 ## 7. 决策点（严格遵守 `CONSTITUTION.md` 第九条）

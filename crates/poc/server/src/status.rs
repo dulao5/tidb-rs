@@ -82,8 +82,21 @@ fn format_go_accept_addr(addr: std::net::SocketAddr) -> String {
     }
 }
 
-/// Serve the status API on `listener` until `shutdown` completes.
+/// Serve the status API on `listener` until `shutdown` completes, spawning connection tasks on
+/// the current Tokio runtime (test helper; production callers use [`serve_on`]).
+#[cfg(test)]
 pub async fn serve(listener: TcpListener, info: StatusInfo, shutdown: impl Future<Output = ()>) {
+    serve_on(listener, info, shutdown, tokio::runtime::Handle::current()).await;
+}
+
+/// Serve the status API on `listener` until `shutdown` completes, explicitly spawning every
+/// accepted HTTP/gRPC connection task onto `ctrl_handle` (`#474 R-5`, `#542 Part 4`).
+pub async fn serve_on(
+    listener: TcpListener,
+    info: StatusInfo,
+    shutdown: impl Future<Output = ()>,
+    ctrl_handle: tokio::runtime::Handle,
+) {
     let accept_addr = match listener.local_addr() {
         Ok(addr) => {
             let listen_str = if info.listen_host.is_empty() {
@@ -122,32 +135,35 @@ pub async fn serve(listener: TcpListener, info: StatusInfo, shutdown: impl Futur
         };
         let info = Arc::clone(&info);
         let peer_ip = peer.ip().to_string();
-        conns.spawn(async move {
-            let service = service_fn(move |req| {
-                let info = Arc::clone(&info);
-                let peer_ip = peer_ip.clone();
-                async move {
-                    let resp = if crate::rpc::is_grpc(&req) {
-                        crate::rpc::serve(req, info.session_mgr.as_deref(), &peer_ip).await
-                    } else {
-                        handle(req, &info).await
-                    };
-                    Ok::<_, Infallible>(resp)
+        conns.spawn_on(
+            async move {
+                let service = service_fn(move |req| {
+                    let info = Arc::clone(&info);
+                    let peer_ip = peer_ip.clone();
+                    async move {
+                        let resp = if crate::rpc::is_grpc(&req) {
+                            crate::rpc::serve(req, info.session_mgr.as_deref(), &peer_ip).await
+                        } else {
+                            handle(req, &info).await
+                        };
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                if let Err(e) = auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                {
+                    let peer_str = peer.to_string();
+                    let err_str = e.to_string();
+                    tidb_base::log_debug!(
+                        "status connection ended with an error",
+                        "peer" => peer_str.as_str(),
+                        "error" => err_str.as_str(),
+                    );
                 }
-            });
-            if let Err(e) = auto::Builder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
-                let peer_str = peer.to_string();
-                let err_str = e.to_string();
-                tidb_base::log_debug!(
-                    "status connection ended with an error",
-                    "peer" => peer_str.as_str(),
-                    "error" => err_str.as_str(),
-                );
-            }
-        });
+            },
+            &ctrl_handle,
+        );
     }
     conns.shutdown().await;
     // Emit the three Go status/RPC shutdown WARNs (pkg/server/http_status.go:535,540,545,
@@ -858,5 +874,152 @@ mod tests {
                 "bind_host={bind_host}"
             );
         }
+    }
+
+    #[test]
+    fn status_server_and_watchdogs_run_on_control_runtime_under_blocked_exec_pool() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        use tidb_runtime::{ControlRuntime, Runtime, RuntimeConfig, Topology};
+        use tidb_sessionctx::session_mgr::SessionManager;
+
+        let data_rt = Runtime::new(RuntimeConfig {
+            topology: Topology::NoSteal,
+            worker_threads: 2,
+            thread_name: "tidb-rs-worker".to_owned(),
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let ctrl_rt = ControlRuntime::new().unwrap();
+        let ctrl_handle = ctrl_rt.handle();
+
+        // Start status::serve_on and both 100ms watchdogs on ControlRuntime.
+        let (addr, stop_status, status_done, stop_wd, wd_threads, eq_done, sml_done, _guard) =
+            ctrl_rt.block_on(async {
+                let guard = STATUS_SERVER_LOCK.lock().await;
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mgr = tidb_server::session_mgr::ServerSessionManager::new_standalone();
+                let info = StatusInfo {
+                    version: "8.0.11-TiDB-v8.5.8-tidb-rs".to_owned(),
+                    git_hash: "ctrl-test".to_owned(),
+                    listen_host: "127.0.0.1".to_owned(),
+                    session_mgr: Some(Arc::clone(&mgr)),
+                };
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                let status_ctrl = ctrl_handle.clone();
+                let status_done = ctrl_handle.spawn(async move {
+                    let serve_thread = std::thread::current().name().unwrap_or("").to_owned();
+                    serve_on(
+                        listener,
+                        info,
+                        async move {
+                            let _ = stop_rx.await;
+                        },
+                        status_ctrl,
+                    )
+                    .await;
+                    serve_thread
+                });
+
+                let (stop_wd_tx, stop_wd_rx) = tokio::sync::watch::channel(false);
+                let eq = tidb_session::expensive_query::ExpensiveQueryHandle::new();
+                eq.set_session_manager(Arc::clone(&mgr) as Arc<dyn SessionManager>);
+                let sml = tidb_session::server_memory_limit::ServerMemoryLimitHandle::new();
+                sml.set_session_manager(Arc::clone(&mgr) as Arc<dyn SessionManager>);
+
+                let eq_rx = stop_wd_rx.clone();
+                let eq_done = ctrl_handle.spawn(async move {
+                    let name = std::thread::current().name().unwrap_or("").to_owned();
+                    eq.run(eq_rx).await;
+                    name
+                });
+                let sml_done = ctrl_handle.spawn(async move {
+                    let name = std::thread::current().name().unwrap_or("").to_owned();
+                    sml.run(stop_wd_rx).await;
+                    name
+                });
+                let wd_threads = ctrl_handle
+                    .spawn(async { std::thread::current().name().unwrap_or("").to_owned() })
+                    .await
+                    .unwrap();
+
+                (
+                    addr,
+                    stop_tx,
+                    status_done,
+                    stop_wd_tx,
+                    wd_threads,
+                    eq_done,
+                    sml_done,
+                    guard,
+                )
+            });
+        assert_eq!(wd_threads, "tidb-rs-ctrl");
+
+        // Block BOTH data-plane worker threads 100%.
+        let stop_spin = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(3));
+        let mut hogs = Vec::new();
+        for _ in 0..2 {
+            let stop = Arc::clone(&stop_spin);
+            let b = Arc::clone(&barrier);
+            hogs.push(data_rt.pool().spawn_connection("cpu-hog", async move {
+                b.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            }));
+        }
+        barrier.wait();
+
+        // Hit /status and /metrics from an independent client runtime while ExecPool is frozen.
+        let client_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let max_latency = client_rt.block_on(async {
+            let mut worst = Duration::ZERO;
+            for path in ["/status", "/metrics", "/status", "/metrics", "/status"] {
+                let t0 = Instant::now();
+                let resp = tokio::time::timeout(Duration::from_secs(2), get(addr, path))
+                    .await
+                    .expect("status endpoint must not stall under blocked ExecPool");
+                let elapsed = t0.elapsed();
+                assert!(resp.starts_with("HTTP/1.1 200 OK"), "{path}: {resp}");
+                if elapsed > worst {
+                    worst = elapsed;
+                }
+            }
+            worst
+        });
+
+        stop_spin.store(true, Ordering::Relaxed);
+        for h in hogs {
+            let _ = data_rt.block_on(h);
+        }
+        assert!(
+            max_latency < Duration::from_millis(50),
+            "status server latency exceeded 50ms under blocked ExecPool: {max_latency:?}"
+        );
+
+        let _ = stop_status.send(());
+        let _ = stop_wd.send(true);
+        let (serve_t, eq_t, sml_t) = ctrl_rt.block_on(async move {
+            (
+                status_done.await.unwrap(),
+                eq_done.await.unwrap(),
+                sml_done.await.unwrap(),
+            )
+        });
+        drop(_guard);
+        assert_eq!(serve_t, "tidb-rs-ctrl");
+        assert_eq!(eq_t, "tidb-rs-ctrl");
+        assert_eq!(sml_t, "tidb-rs-ctrl");
+
+        ctrl_rt.shutdown_timeout(Duration::from_secs(2));
+        drop(data_rt);
     }
 }

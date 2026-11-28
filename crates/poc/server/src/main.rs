@@ -427,21 +427,40 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let ctrl_rt = match tidb_runtime::ControlRuntime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            let err_str = e.to_string();
+            tidb_base::log_error!(
+                "failed to start the control-plane async runtime",
+                "error" => err_str.as_str(),
+            );
+            let _ = tidb_log::sync();
+            std::process::exit(1);
+        }
+    };
+    let ctrl_handle = ctrl_rt.handle();
     let pool = runtime.pool().clone();
     poc_kv::register_client_metrics();
     let result = runtime.block_on(async move {
-        // Bind the status port first: its real port is what the server info advertises.
+        // Bind the status port on ControlRuntime so its TCP listener reactor and accepted
+        // connections live on `tidb-rs-ctrl`, never on `ExecPool`.
         let status_listener = if effective_status_port == 0 {
             None
         } else {
-            let host = effective_status_host.as_str();
-            let listener = tokio::net::TcpListener::bind((host, effective_status_port))
+            let host = effective_status_host.clone();
+            let listener = ctrl_handle
+                .spawn(async move {
+                    tokio::net::TcpListener::bind((host.as_str(), effective_status_port))
+                        .await
+                        .map_err(|e| {
+                            std::io::Error::other(format!(
+                                "listen on status address {host}:{effective_status_port}: {e}",
+                            ))
+                        })
+                })
                 .await
-                .map_err(|e| {
-                    std::io::Error::other(format!(
-                        "listen on status address {host}:{effective_status_port}: {e}",
-                    ))
-                })?;
+                .map_err(|e| std::io::Error::other(format!("bind status listener task: {e}")))??;
             Some(listener)
         };
         let advertised_status_port = match (args.advertise_status_port, &status_listener) {
@@ -449,12 +468,27 @@ fn main() {
             (None, Some(l)) => l.local_addr()?.port(),
             (None, None) => 0,
         };
-        let kv = KvClient::connect_with(args.pd.clone(), args.tikv_connections)
+        // Dedicated lightweight control-plane KV client (1 gRPC connection per TiKV store)
+        // connected directly on ControlRuntime so PD TSO, BatchConn, tonic HTTP/2 I/O,
+        // StoreLiveness, and safe-point refresh are isolated from ExecPool (#474 R-5).
+        let ctrl_kv = KvClient::connect_on_control(args.pd.clone(), ctrl_handle.clone())
             .await
-            .map_err(|e| std::io::Error::other(format!("connect to PD {:?}: {e}", args.pd)))?
-            // The coprocessor client's workers run on the ExecPool (D07.2, N3 M-GO).
-            .with_exec_pool(pool.clone())
-            .map_err(|e| std::io::Error::other(format!("coprocessor client: {e}")))?;
+            .map_err(|e| {
+                std::io::Error::other(format!("connect control-plane KV to PD {:?}: {e}", args.pd))
+            })?;
+        // Data-plane KV client stays on ExecPool (`batch.rs` & data-plane RPCs), while its
+        // background StoreLiveness and GC safe-point checker run on ControlRuntime.
+        let kv = KvClient::connect_with_control(
+            args.pd.clone(),
+            args.tikv_connections,
+            Some(ctrl_handle.clone()),
+        )
+        .await
+        .map_err(|e| std::io::Error::other(format!("connect to PD {:?}: {e}", args.pd)))?
+        // The coprocessor client's workers run on the ExecPool (D07.2, N3 M-GO).
+        .with_exec_pool(pool.clone())
+        .map_err(|e| std::io::Error::other(format!("coprocessor client: {e}")))?;
+        let kv_for_shutdown = kv.clone();
         let schema = SchemaCache::new(kv.clone());
         let tidb_table = poc_session::TidbTable::read(&kv, &schema)
             .await
@@ -480,7 +514,8 @@ fn main() {
         // the sysvar cache the loader keeps in step with the cluster, as Go's domain does
         // (D06.5 spec §8), in every `--new-stack` mode. Started before `SchemaSync` so
         // `tidb_gc_max_wait_time` is visible to `minstartts` reporting from the first tick.
-        let sys_vars = poc_domain::SysVarSync::start(kv.clone(), args.pd.clone());
+        let sys_vars =
+            poc_domain::SysVarSync::start(ctrl_kv.clone(), args.pd.clone(), ctrl_handle.clone());
         let (session_mgr, sync) = if args.schema_sync {
             let mgr = tidb_server::session_mgr::ServerSessionManager::new_with_config(
                 0,
@@ -517,17 +552,29 @@ fn main() {
                 }));
             }
             cfg.sys_var_cache = Some(std::sync::Arc::clone(sys_vars.cache()));
-            let sync = SchemaSync::start(kv.clone(), cfg)
+            let sync = SchemaSync::start_on(ctrl_kv.clone(), cfg, ctrl_handle.clone())
                 .await
                 .map_err(|e| std::io::Error::other(format!("start schema sync: {e}")))?;
             if tidb_cfg.enable_global_kill {
                 let sid = sync.server_id();
                 mgr.set_server_id(sid, sid != 0 && !sync.is_lost_connection_to_pd());
                 let sync_for_kill = sync.clone();
+                let ctrl_for_kill = ctrl_handle.clone();
                 mgr.set_remote_kill_hook(std::sync::Arc::new(move |target_sid, conn_id, query| {
                     let sync = sync_for_kill.clone();
+                    let ctrl = ctrl_for_kill.clone();
                     Box::pin(async move {
-                        rpc::send_remote_kill(&sync, target_sid, conn_id, query).await
+                        match ctrl
+                            .spawn(async move {
+                                rpc::send_remote_kill(&sync, target_sid, conn_id, query).await
+                            })
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(e) => Err(tidb_base::errors::new(format!(
+                                "remote kill task failed: {e}"
+                            ))),
+                        }
                     })
                 }));
             }
@@ -546,9 +593,13 @@ fn main() {
                 None,
             )
         };
-        let priv_sync = poc_domain::PrivilegeSync::start(kv.clone(), args.pd.clone())
-            .await
-            .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
+        let priv_sync = poc_domain::PrivilegeSync::start_on(
+            ctrl_kv.clone(),
+            args.pd.clone(),
+            ctrl_handle.clone(),
+        )
+        .await
+        .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
         let factory = Factory::new(Shared {
             kv,
             schema,
@@ -578,21 +629,30 @@ fn main() {
             poc_session::router::trace::enable();
             tidb_base::log_info!("route trace on: GET /debug/route?conn=<id> on the status port",);
         }
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let (stop_watchdogs_tx, stop_watchdogs_rx) = tokio::sync::watch::channel(false);
         if args.stmt_timing > 0 {
             poc_session::timing::set_enabled(true);
             let every = std::time::Duration::from_secs(args.stmt_timing);
-            pool.spawn("stmt-timing", async move {
+            let mut stop_rx = stop_watchdogs_rx.clone();
+            ctrl_handle.spawn(async move {
                 let mut tick = tokio::time::interval(every);
                 tick.tick().await;
                 loop {
-                    tick.tick().await;
-                    let report = poc_session::timing::report();
-                    tidb_base::log_info!("statement timing", "report" => &report);
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            let report = poc_session::timing::report();
+                            tidb_base::log_info!("statement timing", "report" => &report);
+                        }
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
                 }
             });
         }
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        let (stop_watchdogs_tx, stop_watchdogs_rx) = tokio::sync::watch::channel(false);
         let expensive_query_handle = tidb_session::expensive_query::ExpensiveQueryHandle::new();
         expensive_query_handle.set_session_manager(
             std::sync::Arc::clone(&session_mgr) as std::sync::Arc<dyn SessionManager>
@@ -607,7 +667,7 @@ fn main() {
         {
             let handle = std::sync::Arc::clone(&expensive_query_handle);
             let rx = stop_watchdogs_rx.clone();
-            pool.spawn("expensive-query-handle", async move {
+            ctrl_handle.spawn(async move {
                 handle.run(rx).await;
                 let _ = eq_done_tx.send(());
             });
@@ -615,7 +675,7 @@ fn main() {
         {
             let handle = std::sync::Arc::clone(&server_mem_limit_handle);
             let rx = stop_watchdogs_rx;
-            pool.spawn("server-memory-limit-handle", async move {
+            ctrl_handle.spawn(async move {
                 handle.run(rx).await;
                 let _ = sml_done_tx.send(());
             });
@@ -629,35 +689,45 @@ fn main() {
                 listen_host: effective_status_host.clone(),
                 session_mgr: Some(std::sync::Arc::clone(&session_mgr)),
             };
-            pool.spawn("status-server", async move {
-                status::serve(status_listener, info, async move {
-                    let _ = status_stopped.await;
-                })
+            let status_ctrl = ctrl_handle.clone();
+            ctrl_handle.spawn(async move {
+                status::serve_on(
+                    status_listener,
+                    info,
+                    async move {
+                        let _ = status_stopped.await;
+                    },
+                    status_ctrl,
+                )
                 .await;
                 let _ = status_done_tx.send(());
             });
         }
-        let shutdown = async {
-            let mut sig_term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            let mut sig_hup =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-            let mut sig_quit =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())?;
-            let sig_name = tokio::select! {
-                r = tokio::signal::ctrl_c() => {
-                    r?;
-                    "interrupt"
-                }
-                _ = sig_term.recv() => "terminated",
-                _ = sig_hup.recv() => "hangup",
-                _ = sig_quit.recv() => "quit",
+        // Step 1 of Go 5-step graceful shutdown: listen for exit signals and stop `/status`
+        // HTTP + gRPC (<= 5s) on ControlRuntime so a saturated ExecPool never delays signal
+        // handling or health-probe shutdown.
+        let (serve_shutdown_tx, serve_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        ctrl_handle.spawn(async move {
+            let wait_signal = async {
+                let mut sig_term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                let mut sig_hup =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+                let mut sig_quit =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())?;
+                let sig_name = tokio::select! {
+                    r = tokio::signal::ctrl_c() => {
+                        r?;
+                        "interrupt"
+                    }
+                    _ = sig_term.recv() => "terminated",
+                    _ = sig_hup.recv() => "hangup",
+                    _ = sig_quit.recv() => "quit",
+                };
+                tidb_base::log_info!("got signal to exit", "signal" => sig_name);
+                Ok::<(), std::io::Error>(())
             };
-            tidb_base::log_info!("got signal to exit", "signal" => sig_name);
-            Ok::<(), std::io::Error>(())
-        };
-        let shutdown = async {
-            if let Err(e) = shutdown.await {
+            if let Err(e) = wait_signal.await {
                 let err_str = e.to_string();
                 tidb_base::log_warn!(
                     "signal handling failed; shutting down",
@@ -665,34 +735,50 @@ fn main() {
                 );
             }
             tidb_base::log_info!("setting tidb-server to report unhealthy (shutting-down)");
-            // Stop the status/RPC server and wait for its shutdown WARNs before draining
-            // client connections (matches Go shutdown ordering, spec §4.2).
             let _ = stop_status.send(());
             if has_status_server {
                 let _ = tokio::time::timeout(Duration::from_secs(5), status_done_rx).await;
             }
+            let _ = serve_shutdown_tx.send(());
+        });
+        let shutdown = async {
+            let _ = serve_shutdown_rx.await;
         };
+        // Step 2: drop MySQL TCP listener -> DrainClients(15s, 1s) -> KillAllConnections()
+        // while watchdogs, `/tidb/server/info`, `minstartts`, `all_schema_versions`,
+        // `mdlCheckLoop`, and `/tidb/server_id` stay alive throughout the drain window.
         let serve_res = Server::new(config, factory)
             .with_runtime(pool, admission)
             .serve(listener, shutdown)
             .await;
-        // Stop and join the 100ms watchdogs cleanly after Server::serve exits.
+        // Step 3: stop and join the 100ms watchdogs (<= 5s) cleanly after Server::serve exits.
         let _ = stop_watchdogs_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), eq_done_rx).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), sml_done_rx).await;
-        // Match Go graceful shutdown order (`cmd/tidb-server/main.go:327-334, 915-932` and
-        // `pkg/domain/domain.go:1254-1321`, #570): leave the cluster only after `DrainClients` +
-        // `KillAllConnections` completes inside `Server::serve`, so `/tidb/server/info`,
-        // `minstartts`, `all_schema_versions`, `mdlCheckLoop`, and `/tidb/server_id` stay alive
-        // throughout the drain window.
+        // Step 4: leave the cluster (`cmd/tidb-server/main.go:327-334, 915-932` and
+        // `pkg/domain/domain.go:1254-1321`, #570): stop privilege/sysvar sync and revoke
+        // `/tidb/server/info`, `minstartts`, schema syncer lease, and `/tidb/server_id`.
         priv_sync.shutdown();
         sys_vars.shutdown();
         if let Some(sync) = &sync {
             sync.shutdown().await;
         }
+        // Step 5 (async portion): stop StoreLiveness probes and drop control-plane clients
+        // before returning to the main thread to shut down `ControlRuntime` and `ExecPool`.
+        kv_for_shutdown.shutdown_liveness();
+        ctrl_kv.shutdown_liveness();
+        drop(sync);
+        drop(priv_sync);
+        drop(sys_vars);
+        drop(ctrl_kv);
+        drop(kv_for_shutdown);
         // TODO(audit-plugin #448): Go calls plugin.Shutdown(context.Background()) here (cmd/tidb-server/main.go:926).
         serve_res
     });
+    // Step 5 (main thread, outside any Tokio runtime): shut down ControlRuntime, then ExecPool,
+    // then flush logs.
+    ctrl_rt.shutdown_timeout(Duration::from_secs(5));
+    drop(runtime);
     let _ = tidb_log::sync();
     if let Err(e) = result {
         let addr_str = addr.to_string();
