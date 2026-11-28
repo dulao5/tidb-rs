@@ -5,7 +5,7 @@
 当前状态：
 - **第 1 部分（VS1-17）** 与 **实例级 Plan Cache**：已在 `crates/domain` 落地（`Domain` 的 schema 加载器 `loadInfoSchema` / `tryLoadSchemaDiffs` / `fetch*` 与 `InstancePlanCache` 共 21 个 Go 函数；另含 1 个暂由 `D07.1` MVCC 阻塞的 `getTimestampForSchemaVersionWithNonEmptyDiff` 占位桩），目前仍由 PoC `crates/poc/domain` 同步循环在每轮 reload 同一时间戳上驱动。
 - **第 3 部分（`#539` / `#521`）**：`mysql.global_variables` 与 `mysql.tidb` 的 sysvar 缓存同步已在 `crates/poc/domain/src/sysvar_loader.rs` 接入全模式会话（含 `off` 模式），新会话按集群全局值初始化并在失败时自动 fail-safe 回退 PoC。
-- **第 2 部分（Part 2a–2g，本文新增与统合部分）**：定义 `SchemaValidator` / `SchemaChecker`、`InfoSyncer`、主循环 `loadSchemaInLoop`、5 条 etcd watch、控制面隔离（`#545` / `#542` Parts 2–4 / `#481`）、混合集群滚动升级防护（N11 §4.3）、新栈 MDL 上报（`#252` / `#549`）、`PocStorage` 退役与完整 PoC 同步循环切流下线计划，以及 `#483` / `#481` / `#560` 故障与大表规模验证方案。
+- **第 2 部分（Part 2a–2g，本文统合与定案部分）**：定义 `SchemaValidator` / `SchemaChecker`、`InfoSyncer`、主循环 `loadSchemaInLoop`、3 条 Go 集群 etcd watch + 1 条缓存辅助 watch、控制面隔离（`#545` / `#542` Parts 2–4 / `#481`）、混合集群滚动升级 4 层防护（N11 §4.3）、新栈与 PoC 双轨合并 MDL 上报（`#252` / `#549`）、`PocStorage` 退役与完整 PoC 同步循环切流下线计划，以及 `#483` / `#481` / `#560` 故障与大表规模验证方案。
 
 ---
 
@@ -13,12 +13,12 @@
 
 本节汇总已经由负责人或既定架构规范确认、本 spec 直接遵循的约束，**不列入** §7.1 的待定清单：
 
-1. **新栈读语句不查 lease、autocommit 不登记 MDL、点查用 MaxTS（`#146` / `#252` `go-gap`，2026-11-15 负责人确认，[rulings.toml](../../docs/testing/rulings.toml) `R13`）**：新栈执行路径严格按 Go v8.5.8 移植，只读语句提交前不查 `SchemaChecker`，autocommit 读与 `EXECUTE` 不登记 MDL，PK / 唯一键点查使用 `MaxTS`；`SchemaValidator` 在 PoC 退役前仍通过健康态/准入接口保护原型与双轨路由，在 `tidb-domain` 内部按 Go 原逻辑维护供 DDL / 未来写入或诊断复用。
+1. **新栈读语句不查 lease、autocommit 不登记 MDL、点查用 MaxTS（`#146` / `#252` `go-gap`，2026-11-15 负责人确认，[rulings.toml](../../docs/testing/rulings.toml) `R13`）**：新栈执行路径严格按 Go v8.5.8 移植，只读语句提交前不查 `SchemaChecker`，autocommit 读与 `EXECUTE` 不登记 MDL，PK / 唯一键点查使用 `MaxTS`；`SchemaValidator` / `SchemaChecker` 并非未接入死代码（Rule 11）——在 Phase 0 起通过 `--schema-sync-engine=domain` 挂入 `Domain::reload` 与主循环，服务于 `VS1-17b`（`20/20`）对齐、过渡期健康准入/诊断、`Restart` 后跨版本断档保护及未来读写写入校验。
 2. **仅保留 InfoSchema v2 与 `tidb_schema_cache_size = 0`（[D06.3 spec](../D06.3-infoschema/spec.md) §1.2、§5.6，`rulings.toml` `R9`）**：v1 永不移植；`enableV2` 恒为真，无 v1/v2 切换分支；`tidb_schema_cache_size = 0` 表示 v2 缓存容量不设上限（SIEVE 仅在非零配置时淘汰表对象）。
 3. **SysVar 缓存全模式启用与首载 fail-safe（`#539` / `#521`，2026-11-27 维护者确认，见 §2.0.4）**：在所有 `--new-stack` 模式（包括 `off`）启动 `SysVarSync`；启动时读不到 `mysql.global_variables` 不阻止节点启动；rebuild 阶段暂不执行带全局写/PD 副作用的 `SetGlobal` 钩子（`#537` 跟进）。
-4. **运行时控制面设计、`/tidb/server_id` 租约与停机序（`#542` / 已合入 spec PR `#545`、`runtime-control.md` & 待合入实现 PR `#562`）**：
-   - `#545`（`N3-A1` `runtime-control.md` 规范已合入 `main`）确立了：控制面与专用轻量 `ctrl_kv` 隔离至 2 线程 `ControlRuntime`（`tidb-rs-ctrl`）、`SysVarSync::rebuild` 对 5 个只读全局内存/OOM 原子量执行白名单同步、`/tidb/server_id/<id>`（12h TTL / 5m keepalive / 6h 失联全断连）与 `globalconn` 连接 ID 编码，以及优雅停机 5 步序；
-   - PR `#562`（`#542` Part 1，已评审通过待合入 `main`）正在落地 `KILL` / `KillCancel` / `ExecType::TypeKill` RPC、PoC `poc-domain` 的 `ServerIdLease`、even `globalconn` 分配与 panic 日志接线；
+4. **运行时控制面设计、`/tidb/server_id` 租约与 Go 原生停机序（`#542` / `#545` `runtime-control.md` & 已合入 PR `#562`）**：
+   - `#545`（`N3-A1` [runtime-control.md](../exceptions/N3-A1-concurrency-memory/runtime-control.md)）确立了：控制面与专用轻量 `ctrl_kv` 隔离至 2 线程 `ControlRuntime`（`tidb-rs-ctrl`）、`SysVarSync::rebuild` 对 5 个只读全局内存/OOM 原子量执行白名单同步、`/tidb/server_id/<id>`（12h TTL / 5m keepalive / 6h 失联全断连）与 `globalconn` 连接 ID 编码；并已同步采用 **Go 原生停机 5 步序**（先停接入并排空/强杀客户端连接，再由 `Domain::Close` 释放 etcd 与 `/tidb/server_id`，参见 §2.3.4）；
+   - **PR `#562`（`#542` Part 1）已合入 `main`**：落地 `KILL` / `KillCancel` / `ExecType::TypeKill` RPC、`poc-domain` 的 `ServerIdLease`、even `globalconn` 分配与 panic 日志接线；`crates/poc/server/src/main.rs` 中 `#562` 暂留的先退 etcd 顺序将在 Part 2c / cutover 时随 `Domain::Close` 一并修正为 Go 原生停机序；
    - `ControlRuntime`、`ctrl_kv` 与 `SysVarSync::rebuild` 5 变量白名单属于后续 **`#542` Parts 2–4**（尚未在 `main` 落地，为本 spec Part 2f / `T2f` 的前置依赖）。
 5. **版本字符串与 SemVer 协议兼容（`rulings.toml` `R35`）**：`ServerInfo.version` 使用 `8.0.11-TiDB-v8.5.8+tidb-rs.<short>` 构建元数据格式，确保 Go `detectAndUpdateJobVersionOnce`（`pkg/ddl/ddl.go:1002-1048`）识别为 `>= 8.4.0` 而维持集群 DDL job v2 协议正常运作。
 6. **PoC 显式只读事务与 `#549` / `#550` 现状**：`#547` 在原型会话引入显式只读事务（`crates/poc/session/src/txn.rs:2`），已合入 `main` 的 `#550` 已经为原型与新栈的活跃只读事务/非 MaxTS 语句**完整实现了 `minstartts` 上报与 `9006`/`9001` 可见性检查**（`StartTsGuard`，[D05.4 spec](../D05.4-sessiontxn/spec.md) §6.5 第 2 条）；`#549` 目前**仅第 1 条（PoC 显式事务不向集群登记/上报 MDL）仍未关闭**，将在本 spec **Part 2e** 合并扫描及 `D12.12` 新栈接管显式事务后彻底消除。
@@ -29,7 +29,7 @@
 
 ### 1.1 当前生产同步循环（`poc-domain`）与已接能力盘点
 
-在 `crates/domain` 完全接管前，生产模式的集群同步由 `crates/poc/domain` 承担，并由 `crates/poc/server/src/main.rs:481-618` 编排启停。截至目前，已有 4 项已合入能力与 1 项待合入 PR（`#562`）：
+在 `crates/domain` 完全接管前，生产模式的集群同步由 `crates/poc/domain` 承担，并由 `crates/poc/server/src/main.rs` 编排启停。截至目前，已合入 `main` 的 5 项基础设施能力：
 
 | 能力 | 对应来源 & 状态 | Rust 现有实现 | 核心机制、etcd 键与约束 |
 |---|---|---|---|
@@ -37,20 +37,20 @@
 | **SysVar 缓存同步** | `#521` / `#539`（已合入） | `crates/poc/domain/src/sysvar_loader.rs`, `crates/systable/src/sysvar_cache.rs`, `crates/poc/session/src/router/newstack.rs` | • 在独立 OS 线程运行 `tidb_systable::session_io::load_sys_var_cache_loop`，搭配 tokio 任务 watch `/tidb/sysvars`（1–30s 退避重连）+ `30s` 定时兜底；<br>• 单次快照扫描 `mysql.global_variables` 与 `mysql.tidb`，填充 `SysVarCache` 与 `tidb_table`；<br>• 启动首载失败不致命（`tidbrs_sysvar_cache_loaded = 0`），新栈会话在首次加载前退回 PoC；`off` 模式在缓存未建立前使用编译默认值。详见 §2.0.4。 |
 | **权限表加载与实时重载** | `#480`（D04.1 Part 5，已合入） | `crates/poc/domain/src/privilege_loader.rs`, `crates/privilege/` | • 启动时在单一 TSO 快照加载 **9 张表**（8 张权限表：`mysql.user`、`mysql.global_priv`、`mysql.db`、`mysql.tables_priv`、`mysql.columns_priv`、`mysql.global_grants`、`mysql.default_roles`、`mysql.role_edges`，外加 `mysql.global_variables` 的 `default_password_lifetime`，`privilege_loader.rs:408-417`），首载失败即中止启动（fail-closed）；<br>• 监听 `/tidb/privilege`（连接/重连后立即重载；5ms 窗口最多 128 事件合并；重连指数退避 1–30s），并带 `600s`（有 etcd）/ `300s`（无 etcd）周期兜底及 `/tidb/sysvars` 30s 辅助刷新；<br>• 瞬时失败保留上一份 `ArcSwap<MySQLPrivilege>` 快照。 |
 | **`minstartts` 上报与 `9006/9001` 可见性** | `#550`（N11 §4.1, ADR 0008，已合入） | `crates/poc/domain/src/min_start_ts.rs`, `crates/poc/domain/src/sync.rs:756-809`, `crates/store/src/driver/safepoint.rs`, `crates/poc/session/src/router/newstack.rs:186` | • `MinStartTsTracker` + RAII `StartTsGuard` 追踪活跃 `start_ts`（排除 `0` 和 `u64::MAX`），覆盖 PoC 显式只读事务、PoC 活跃读语句与新栈 `TrackedOracle`；<br>• 注册后每 `30s` 上报 `/tidb/server/minstartts/<ddl_id>`（绑定同个 90s session lease），按 Go `now_ms - tidb_gc_max_wait_time * 1000`（默认 `86400s`，从 `SysVarCache` 实时读取）截取下界；<br>• `SafePointCache` 每 `10s`（失败 `1s`）拉取 `/tidb/store/gcworker/saved_safe_point`，`check_visibility` 对早于 safepoint 报 `9006`、缓存超 `99s` 未刷新报 `9001`。 |
-| **`server_id` 租约与 6h 看门狗** | `#542` Part 1 / PR `#562`（已评审待合入） | `crates/poc/domain/src/server_id.rs`（PR `#562` 分支） | • 抢占 `/tidb/server_id/<id>`（`CreateRevision == 0`，12h TTL，5m keepalive，优先在 `[1, 2047]` 选 32 位 ID，耗尽或冲突 3 次升级 64 位；对应 Go `server_id` 11 个方法中的 **10** 个，省略 Go ldflag 测试函数 `initByLDFlagsForGlobalKill`）；<br>• 连续 `6h`（`lostConnectionToPDTimeout`）失联触发 `KillAllConnections()` 并标记 `lost_connection_to_pd = true` 拒绝新连接 accept，每 `10s` 探测恢复；优雅停机显式 `lease_revoke` 释放 `/tidb/server_id/<id>`；同时支持 `ServerInfo.disable_rpc = !has_status_server`。 |
+| **`server_id` 租约与 6h 看门狗** | `#542` Part 1 / PR `#562`（已合入 `main`） | `crates/poc/domain/src/server_id.rs`（`main`） | • 抢占 `/tidb/server_id/<id>`（`CreateRevision == 0`，12h TTL，5m keepalive，优先在 `[1, 2047]` 选 32 位 ID，耗尽或冲突 3 次升级 64 位；对应 Go `server_id` 11 个方法中的 **10** 个，省略 Go ldflag 测试函数 `initByLDFlagsForGlobalKill`）；<br>• 连续 `6h`（`lostConnectionToPDTimeout`）失联触发 `KillAllConnections()` 并标记 `lost_connection_to_pd = true` 拒绝新连接 accept，每 `10s` 探测恢复；停机显式 `lease_revoke` 释放 `/tidb/server_id/<id>`；同时支持 `ServerInfo.disable_rpc = !has_status_server`。 |
 
 ### 1.2 `D06.5` 全量 363 函数（21 个文件）分类与 Phase 3 `converge` 目标
 
-依据 tracker `data/func_blocks.tsv`（`block = D06.5`），共登记 **363** 个 Go v8.5.8 函数，分布于 21 个源码文件。为确保 `A + C` 与 Phase 3 实际可实现的 `converge.py` 目标严格一致，凡在 `D06.5` 中暂缓移植或归属后续/写路径的函数（如 `BindHandle`/`LoadBindInfoLoop` 归 `D13.2`、`StatsHandle`/`CreateStatsHandle` 归 `D11.2`、`SysSessionPool` 归 `D12.12`、`DDL` 归 `X` 等）均**归入 `(D)` 并注明迁移归属**，不虚增 `(C)`。下表实现 **`21 (A) + 125 (C) + 217 (D) = 363`** 的无重叠精确闭合（Phase 3 `converge.py` 总目标 **`A + C = 146`**），并同步标出当前 `crates/poc/domain` (+ PR `#562`) 原型 `(B)` 与 `(C)` 的替代关系：
+依据 tracker `data/func_blocks.tsv`（`block = D06.5`），共登记 **363** 个 Go v8.5.8 函数，分布于 21 个源码文件。为确保 `A + C` 与 Phase 3 实际可实现的 `converge.py` 目标严格一致，凡在 `D06.5` 中暂缓移植或归属后续/写路径的函数（如 `BindHandle`/`LoadBindInfoLoop` 归 `D13.2`、stats 加载 8 函数归 `D11.2`、`closestReplicaReadCheckLoop`/`checkReplicaRead` 因 `N11 D10` 暂拒 `closest-adaptive` 归延迟、`SysSessionPool` 归 `D12.12`、`DDL` 归 `X` 等）均**归入 `(D)` 并注明迁移/阻塞归属**，不虚增 `(C)`。下表实现 **`21 (A) + 123 (C) + 219 (D) = 363`** 的无重叠精确闭合（Phase 3 `converge.py` 总目标 **`A + C = 144`**），并同步标出当前 `crates/poc/domain` 原型 `(B)` 与 `(C)` 的替代关系：
 
 | Go 文件 | 总数 | `(A)` 已在 `crates/domain` | `(C)` 本 spec 移植到 `crates/domain` | `(D)` `X` / 延迟块 / 豁免 | 说明（`(B)` 原型与逐项拆分明细） |
 |---|--:|--:|--:|--:|---|
-| `pkg/domain/domain.go` | 144 | **21** | **51** | **72** | • **`(A)` 21**：schema load **17**（`NewDomain` + `VS1-17` 已配对 `15` 个 + `getFlashbackStartTSFromErrorMsg`）+ `plan_cache.rs` **4**（`InitInstancePlanCache`, `GetInstancePlanCache`, `planCacheMetricsAndVars`, `planCacheEvictTrigger`）；<br>• **`(C)` 51**（全部在 Part 2 落地 `crates/domain`）：<br>  - `getTimestampForSchemaVersionWithNonEmptyDiff` 去桩 **1**（Part 2g）；<br>  - schema loop/lifecycle **9**（`loadSchemaInLoop`, `mustRestartSyncer`, `mustReload`, `isClose`, `Close`, `Init`, `Start`, `GetSchemaLease`, `IsLeaseExpired`）；<br>  - MDL loop **2**（`refreshMDLCheckTableInfo`, `mdlCheckLoop`）；<br>  - 句柄与生命周期助手 **10**（`EtcdClient`, `GetEtcdClient`, `GetPDClient`, `GetPDHTTPClient`, `InfoSyncer`, `GetScope`, `SysProcTracker`, `SetOnClose`, `deferFn.add`, `deferFn.check`）；<br>  - keepers **2**（`infoSyncerKeeper`, `topologySyncerKeeper`）；<br>  - 权限加载 **5**（`LoadPrivilegeLoop`, `decodePrivilegeEvent`, `batchReadMoreData`, `privReloadEvent`, `PrivilegeHandle`）；<br>  - server ID **11**（`ServerID`, `IsLostConnectionToPD`, `NextConnID`, `ReleaseConnID`, `initByLDFlagsForGlobalKill` [Rust 中作 L2 no-op], `retrieveServerIDSession`, `acquireServerID`, `releaseServerID`, `proposeServerID`, `refreshServerIDTTL`, `serverIDKeeper`）；<br>  - replica check **2**（`closestReplicaReadCheckLoop`, `checkReplicaRead`）；<br>  - 运行时看门狗与系统进程追踪 **7**（`ExpensiveQueryHandle`, `MemoryUsageAlarmHandle`, `ServerMemoryLimitHandle`, `SysProcesses.{Track,UnTrack,GetSysProcessList,KillSysProcess}`）；<br>  - Plan Cache 过期时间戳 **2**（`ExpiredTimeStamp4PC`, `SetExpiredTimeStamp4PC`）；<br>• **`(B)` PoC 原型已覆盖其中**：`loadSchemaInLoop`/`mustRestartSyncer`/`mustReload`/`refreshMDLCheckTableInfo`/`mdlCheckLoop`/`LoadPrivilegeLoop`/`decodePrivilegeEvent`/`batchReadMoreData` 与 PR `#562` `server_id.rs` 的 **10/11** `server_id` 方法（不含 `initByLDFlagsForGlobalKill`）；<br>• **`(D)` 72 精确明细（`4 + 2 + 25 + 3 + 13 + 3 + 3 + 19 = 72`）**：<br>  - DDL 执行与 owner **4**（`DDL`, `DDLExecutor`, `SetDDL`, `DDLNotifier` → `X`）；<br>  - DistTask **2**（`InitDistTaskLoop`, `distTaskFrameworkLoop` → `X`）；<br>  - Stats **25**：**23** 个写路径/Owner/AutoAnalyze 函数（含 `Domain.dumpColStatsUsageWorker`, `StatsUpdating`, `SetStatsUpdating`, `LoadAndUpdateStatsLoop`, `UpdateTableStatsLoop`, `{enable,disable}StatsOwner`, `quitStatsOwner`, `StartLoadStatsSubWorkers`, `newOwnerManager`, `initStats`, `loadStatsWorker`, `asyncLoadHistogram`, `indexUsageWorker`, `gcStatsWorker*`, `deltaUpdateTickerWorker*`, `autoAnalyzeWorker`, `analyzeJobsCleanupWorker`, `CheckAutoAnalyzeWindows`, `StopAutoAnalyze`, `isAnalyzeTableSQL` → `X`）+ **2** 个延迟归 **`D11.2`**（`StatsHandle`, `CreateStatsHandle`）；<br>  - SQL Binding **3** 延迟归 **`D13.2`**（`BindHandle`, `LoadBindInfoLoop`, `globalBindHandleWorkerLoop`）；<br>  - Plan Replayer / Extract / Historical Stats / Dump GC **13**（`Setup*`×4, `Get*Handle/Worker/Checker`×4, `Start*`×2, `DumpFileGcCheckerLoop`, `DisablePlanReplayerBackgroundJob4Test`, `DisableDumpHistoricalStats4Test` → `X`）；<br>  - 权限写路径广播 **3**（`NotifyUpdateAllUsersPrivilege`, `NotifyUpdatePrivilege`, `notifyUpdatePrivilege` → `X`）；<br>  - TopN 慢查询内存环 **3**（`LogSlowQuery`, `ShowSlowQuery`, `topNSlowQueryLoop`，见 §7.1 `D06.5-SlowQ` 归 `D14.2`/`X`）；<br>  - 其余 **19**：**1** 个延迟归 **`D12.12`**（`SysSessionPool`）+ **18** 个 `X`/豁免（`AutoIDClient`, `GetGlobalConfigSyncer`, `globalConfigSyncerKeeper`, `RunawayManager`, `ResourceGroupsController`, `SetResourceGroupsController`, `StartTTLJobManager`, `TTLJobManager`, `TelemetryLoop`, `LoadSigningCertLoop`, `initLogBackup`, `WatchTiFlashComputeNodeChange`, `sysFacHack`, `InitInfo4Test`, `NewMockDomain`, `init` ×3；注：`NotifyGlobalConfigChange` 属 `D06.7`，不在 `D06.5` 内）。 |
+| `pkg/domain/domain.go` | 144 | **21** | **49** | **74** | • **`(A)` 21**：schema load **17**（`NewDomain` + `VS1-17` 已配对 `15` 个 + `getFlashbackStartTSFromErrorMsg`）+ `plan_cache.rs` **4**（`InitInstancePlanCache`, `GetInstancePlanCache`, `planCacheMetricsAndVars`, `planCacheEvictTrigger`）；<br>• **`(C)` 49**（全部在 Part 2 落地 `crates/domain`）：<br>  - `getTimestampForSchemaVersionWithNonEmptyDiff` 去桩 **1**（Part 2g）；<br>  - schema loop/lifecycle **9**（`loadSchemaInLoop`, `mustRestartSyncer`, `mustReload`, `isClose`, `Close`, `Init`, `Start`, `GetSchemaLease`, `IsLeaseExpired`）；<br>  - MDL loop **2**（`refreshMDLCheckTableInfo`, `mdlCheckLoop`）；<br>  - 句柄与生命周期助手 **10**（`EtcdClient`, `GetEtcdClient`, `GetPDClient`, `GetPDHTTPClient`, `InfoSyncer`, `GetScope`, `SysProcTracker`, `SetOnClose`, `deferFn.add`, `deferFn.check`）；<br>  - keepers **2**（`infoSyncerKeeper`, `topologySyncerKeeper`）；<br>  - 权限加载 **5**（`LoadPrivilegeLoop`, `decodePrivilegeEvent`, `batchReadMoreData`, `privReloadEvent`, `PrivilegeHandle`）；<br>  - server ID **11**（`ServerID`, `IsLostConnectionToPD`, `NextConnID`, `ReleaseConnID`, `initByLDFlagsForGlobalKill` [Rust 中作 L2 no-op], `retrieveServerIDSession`, `acquireServerID`, `releaseServerID`, `proposeServerID`, `refreshServerIDTTL`, `serverIDKeeper`）；<br>  - 运行时看门狗与系统进程追踪 **7**（`ExpensiveQueryHandle`, `MemoryUsageAlarmHandle`, `ServerMemoryLimitHandle`, `SysProcesses.{Track,UnTrack,GetSysProcessList,KillSysProcess}`）；<br>  - Plan Cache 过期时间戳 **2**（`ExpiredTimeStamp4PC`, `SetExpiredTimeStamp4PC`）；<br>• **`(B)` PoC 原型已覆盖其中**：`loadSchemaInLoop`/`mustRestartSyncer`/`mustReload`/`refreshMDLCheckTableInfo`/`mdlCheckLoop`/`LoadPrivilegeLoop`/`decodePrivilegeEvent`/`batchReadMoreData` 与 `server_id.rs` 的 **10/11** `server_id` 方法（不含 `initByLDFlagsForGlobalKill`）；<br>• **`(D)` 74 精确明细（`4 + 2 + 25 + 3 + 2 + 13 + 3 + 3 + 19 = 74`）**：<br>  - DDL 执行与 owner **4**（`DDL`, `DDLExecutor`, `SetDDL`, `DDLNotifier` → `X`）；<br>  - DistTask **2**（`InitDistTaskLoop`, `distTaskFrameworkLoop` → `X`）；<br>  - Stats **25**（严禁把只读统计信息加载标 `X`，违反 `CONSTITUTION §9.1(c)`）：**8** 个 stats 加载与只读句柄延迟归 **`D11.2`**（`StatsHandle`, `CreateStatsHandle`, `initStats`, `loadStatsWorker`, `asyncLoadHistogram`, `UpdateTableStatsLoop`, `LoadAndUpdateStatsLoop`, `StartLoadStatsSubWorkers`，`domain.go:2465-2740`）+ **17** 个 stats 写路径/Owner/AutoAnalyze/Dump 归 **`X`**（`StatsUpdating`, `SetStatsUpdating`, `enableStatsOwner`, `disableStatsOwner`, `quitStatsOwner`, `newOwnerManager`, `indexUsageWorker`, `gcStatsWorker`, `gcStatsWorkerExitPreprocessing`, `deltaUpdateTickerWorker`, `deltaUpdateTickerWorkerExitPreprocessing`, `dumpColStatsUsageWorker`, `autoAnalyzeWorker`, `analyzeJobsCleanupWorker`, `CheckAutoAnalyzeWindows`, `StopAutoAnalyze`, `isAnalyzeTableSQL`）；<br>  - SQL Binding **3** 延迟归 **`D13.2`**（`BindHandle`, `LoadBindInfoLoop`, `globalBindHandleWorkerLoop`）；<br>  - Replica Read 区域自适应检查 **2** 延迟 / **`blocked-by: N11 D10`**（`closestReplicaReadCheckLoop`, `checkReplicaRead`, `domain.go:1622-1746`；因 `N11 D10` 当前暂拒 `closest-adaptive`，在 `D10` + `tidb-store` 就绪前不虚增入 `(C)`）；<br>  - Plan Replayer / Extract / Historical Stats / Dump GC **13**（`Setup*`×4, `Get*Handle/Worker/Checker`×4, `Start*`×2, `DumpFileGcCheckerLoop`, `DisablePlanReplayerBackgroundJob4Test`, `DisableDumpHistoricalStats4Test` → `X`）；<br>  - 权限写路径广播 **3**（`NotifyUpdateAllUsersPrivilege`, `NotifyUpdatePrivilege`, `notifyUpdatePrivilege` → `X`）；<br>  - TopN 慢查询内存环 **3** 归 **`D14.2`**（`LogSlowQuery`, `ShowSlowQuery`, `topNSlowQueryLoop`，见 §7.2 `D06.5-SlowQ` 维护者已定）；<br>  - 其余 **19**：**1** 个延迟归 **`D12.12`**（`SysSessionPool`）+ **18** 个 `X`/豁免（`AutoIDClient`, `GetGlobalConfigSyncer`, `globalConfigSyncerKeeper`, `RunawayManager`, `ResourceGroupsController`, `SetResourceGroupsController`, `StartTTLJobManager`, `TTLJobManager`, `TelemetryLoop`, `LoadSigningCertLoop`, `initLogBackup`, `WatchTiFlashComputeNodeChange`, `sysFacHack`, `InitInfo4Test`, `NewMockDomain`, `init` ×3；注：`NotifyGlobalConfigChange` 属 `D06.7`，不在 `D06.5` 内）。 |
 | `pkg/domain/schema_validator.go` | 12 | 0 | **12** | 0 | 全部在 Part 2a（VS1-17b）L1 移植；`(B)` PoC 已有其中 8 个（缺 `enqueue`, `containIn`, `findNewerDeltas`, `isRelatedTablesChanged`）。 |
 | `pkg/domain/schema_checker.go` | 4 | 0 | **4** | 0 | 全部在 Part 2a（VS1-17b）L1 移植；`(B)` PoC 已有错误类型与重试常量。 |
-| `pkg/domain/domainctx.go` | 1 | 0 | **1** | 0 | `GetDomain`（通过 `tidb-sessionctx` / `tidb-domain` 接口倒置在 Part 2c 落地，解除 `session.rs:962` 桩）。 |
+| `pkg/domain/domainctx.go` | 1 | 0 | **1** | 0 | `GetDomain`（通过 `tidb-sessionctx` / `tidb-domain` 接口倒置在 Part 2c 落地，解除 `SessionCore::get_domain` 桩）。 |
 | `pkg/domain/sysvar_cache.go` | 2 | 0 | **2** | 0 | `Domain.GetSessionCache`、`Domain.GetGlobalVar`（Part 2c 从 `ClusterGlobals` 迁入 `Domain`）；该文件其余 3 个解码/重建函数在 tracker 中属 `D06.7`。 |
-| `pkg/domain/domain_sysvars.go` | 10 | 0 | **8** | **2** | • **`(C)` 8**：`initDomainSysVars`, `setStatsCacheCapacity`（未开 stats 时安全 no-op）, `setPDClientDynamicOption`, `setGlobalResourceControl`, `setLowResolutionTSOUpdateInterval`, `updatePDClient`, `getExternalTimestamp`, `changePDMetadataCircuitBreakerErrorRateThresholdRatio`；<br>• **`(D)` 2 归 `X`（只读写围栏）**：`setExternalTimestamp`（写 PD）、`changeSchemaCacheSize`（写 TiKV meta）。 |
+| `pkg/domain/domain_sysvars.go` | 10 | 0 | **8** | **2** | • **`(C)` 8**：`initDomainSysVars`, `setStatsCacheCapacity`（未开 stats 时安全 no-op）, `setPDClientDynamicOption`, `setGlobalResourceControl`, `setLowResolutionTSOUpdateInterval`, `updatePDClient`, `getExternalTimestamp`, `changePDMetadataCircuitBreakerErrorRateThresholdRatio`；<br>• **`(D)` 2 归 `X`（只读写围栏）**：`setExternalTimestamp`（写 PD）、`changeSchemaCacheSize`（TiKV `meta.Mutator::set_schema_cache_size` 写路径半边归 `X`；按 `SwitchMDL` 同型拆分，本地 `info_cache.data.set_cache_capacity(size)` 容量生效随 `SysVarCache` 同步在 `tidb-domain` 落地，见 §2.3.3）。 |
 | `pkg/domain/infosync/info.go` | 90 | 0 | **47** | **43** | • **`(C)` 47（Part 2b 节点成员、服务器信息、标签更新、`minstartts`、拓扑、内部会话与 Prometheus 发现）**：`ServerInfo.{clone,Marshal,Unmarshal,asTopologyInfo}`, `DynamicServerInfo.clone`, `{get,set}GlobalInfoSyncer`, `GlobalInfoSyncerInit`, `InfoSyncer.{init,SetSessionManager,GetSessionManager,StoreServerInfo,RemoveServerInfo,StoreTopologyInfo,GetAllTiDBTopology,GetMinStartTS,storeMinStartTS,RemoveMinStartTS,ReportMinStartTS,Done,TopologyDone,Restart,RestartTopology,newSessionAndStoreServerInfo,newTopologySessionAndStoreServerInfo,updateTopologyAliveness,getAllServerInfo,getServerInfoByID,getLocalServerInfo,cloneDynamicServerInfo,setDynamicServerInfo,getPrometheusAddr,getPrometheusAddrFromEtcd,getTiProxyServerInfo,getTiCDCServerInfo}`, `GetServerInfo`, `GetServerInfoByID`, `GetAllServerInfo`, **`UpdateServerLabel`**, `GetPrometheusAddr`, `GetTiProxyServerInfo`, `GetTiCDCServerInfo`, `getInfo`, `getServerInfo`, `StoreInternalSession`, `DeleteInternalSession`, `pdResponseHandler`；`(B)` PoC 已有 `ServerInfo`、`minStartTS` 子集；<br>• **`(D)` 43 精确明细（`17 + 6 + 20 = 43`，无重复计数）**：<br>  - 非 Mock 的 `*TiFlash*` 函数 **17**（归 `DEF.MPP`）；<br>  - Mock / Test / Etcd 注入助手 **6**（`SetPDHttpCliForTest`, `GetMockTiFlash`, `SetMockTiFlash`, `ContainsInternalSessionForTest`, `SetEtcdClient`, `GetEtcdClient`）；<br>  - Placement / Label / ResourceGroup / Schedule RPC 写/管理转发 **20**（归 `X`）。 |
 | `pkg/domain/affinity/interface.go` | 7 | 0 | 0 | **7** | **`X`（写/调度管理）**：Affinity group 管理接口（PD 写路径）。 |
 | `pkg/domain/affinity/manager.go` | 18 | 0 | 0 | **18** | **`X`（写/调度管理）**：PD Affinity manager 与 Mock。 |
@@ -62,16 +62,19 @@
 | `pkg/domain/globalconfigsync/globalconfig.go` | 3 | 0 | 0 | **3** | **`X`**：写路径 `SET GLOBAL` 推送 PD global config。 |
 | `pkg/domain/ru_stats.go` | 12 | 0 | 0 | **12** | **`X`**：写 `mysql.request_unit_by_group` 后台 writer 循环。 |
 | `pkg/domain/runaway.go` | 1 | 0 | 0 | **1** | **`N10` / 暂缓**：`initResourceGroupsController`（随 N10 决策对接）。 |
-| `pkg/domain/metrics/metrics.go` | 2 | 0 | 0 | **2** | **`X` / 豁免**：Go 内部仅初始化 historical stats & plan replayer metrics（domain 实际指标在 `pkg/metrics/domain.go`，见 §4）。 |
+| `pkg/domain/metrics/metrics.go` | 2 | 0 | 0 | **2** | **`X` / 豁免**：Go 内部仅初始化 historical stats & plan replayer metrics（domain 实际指标在 `pkg/metrics/domain.go` 与 `pkg/metrics/ddl.go`，见 §4.4）。 |
 | `pkg/domain/optimize_trace.go` | 1 | 0 | 0 | **1** | **`X` / `D14.2` 豁免**：`GetOptimizerTraceDirName` 本地临时文件目录。 |
 | `pkg/domain/test_helper.go` | 5 | 0 | 0 | **5** | **测试豁免**（单测使用 `tests/common/mod.rs`）。 |
-| `pkg/domain/topn_slow_query.go` | 17 | 0 | 0 | **17** | 节点本地 TopN 慢查询内存环（§7.1 第 4 项建议移入 `D14.2` 或标 `X`）。 |
-| **合计（`D06.5` 全量）** | **363** | **21** | **125** | **217** | **`21 + 125 + 217 = 363`**；**Phase 3 可达 `converge` 目标 = `146`（`A + C`）**。 |
+| `pkg/domain/topn_slow_query.go` | 17 | 0 | 0 | **17** | 移出 `D06.5`，统一归入 **`D14.2`**（见 §7.2 `D06.5-SlowQ` 维护者已定）。 |
+| **合计（`D06.5` 全量）** | **363** | **21** | **123** | **219** | **`21 + 123 + 219 = 363`**；**Phase 3 可达 `converge` 目标 = `144`（`A + C`）**。 |
 
-补充说明紧密相邻但**不计入 363 总数**的关联文件集合：
+补充说明紧密相邻但**不计入 363 总数**的关联文件与 tracker 溯源（`converge.py` / `check_one_translation.py`）：
 1. **`D06.7` 归属在 `pkg/domain/` 的 6 个函数**（已由 `tidb-systable` 承接）：`pkg/domain/domain.go` 的 `LoadSysVarCacheLoop` (`:2034`)、`NotifyGlobalConfigChange` (`:764`)、`NotifyUpdateSysVarCache` (`:3065`)，与 `pkg/domain/sysvar_cache.go` 的 `fetchTableValues` (`:85`)、`rebuildSysVarCache` (`:104`)、`rebuildSysVarCacheIfNeeded` (`:44`)。只读节点不触发 `Notify*` 写通知，其余已在 `tidb-systable` 完成，Part 2c 将调度循环与 `GetSessionCache`/`GetGlobalVar` 收拢到 `crates/domain`。
-2. **`pkg/ddl/schemaver/syncer.go`（28 函数）与 `mem_syncer.go`（12 函数）**：tracker 全文件标 `X`。`tidb-domain` 仅需要协议等价实现其**节点侧参与者接口**（`Init`、`Restart`、`Done`、`GlobalVersionCh`、`WatchGlobalSchemaVer`、`UpdateSelfVersion`、`removeSelfVersionPath` 与 `Close`），**严禁**移植 DDL owner 侧职责（`OwnerUpdateGlobalVersion`、`WaitVersionSynced`、`SyncJobSchemaVerLoop`、`nodeVersions`）。
-3. **`pkg/domain/infosync/tiflash_manager.go`（63 函数）**：tracker 已明确归 `DEF.MPP`，不在 `D06.5` 范围内。
+2. **`pkg/ddl/schemaver/syncer.go`、`pkg/ddl/util/util.go`、`pkg/owner/manager.go` 与 `pkg/ddl/systable/`**（tracker 当前均全文件标 `X`）：
+   - `syncer.go`（`Init`, `Restart`, `Done`, `GlobalVersionCh`, `WatchGlobalSchemaVer`, `UpdateSelfVersion`, `removeSelfVersionPath`, `Close`）、`util.go`（`PutKVToEtcd`, `PutKVToEtcdMono`）、`owner/manager.go`（`getOwnerInfo`, `splitOwnerValues`）与 `ddl/systable/{manager.go::GetMinJobID, min_job_id.go::MinJobIDRefresher}` 在 `func_blocks.tsv` 中整文件标 `X`（主要对应 DDL owner）；
+   - `tidb-domain` 仅移植其**节点侧只读/参与者协议子集**（绝不移植 DDL owner 的 `OwnerUpdateGlobalVersion`、`WaitVersionSynced`、`SyncJobSchemaVerLoop`、`nodeVersions`），因此在对应 tracker PR 须明确**拆出这批节点侧符号改归 `D06.5` 或在 Rust 侧规范标明溯源胶水（避免 `check_one_translation.py` / `converge.py` 将其误统计为移植了 `X` 块 DDL 写路径函数）**。
+3. **`pkg/session/session.go` 的 `InitMDLVariable`、`RemoveLockDDLJobs` 与 `pkg/server/server.go:1148` 的 `CheckOldRunningTxn`**：前者在 tracker 归属 **`D05.3`**（`crates/session`），后者归属 **`D03.1`**（`crates/server` / `tidb-sessionctx::session_mgr`）；Part 2e 在各自所属块及 trait 边界中完成去桩和对接。
+4. **`pkg/domain/infosync/tiflash_manager.go`（63 函数）**：tracker 已明确归 `DEF.MPP`，不在 `D06.5` 范围内。
 
 ### 1.3 `tidb-domain` 分层约束（`N0` rank 12）与接口倒置
 
@@ -81,42 +84,42 @@
   - `tidb-base` (0)、`tidb-metrics` (0)、`tidb-parser` (1)、`tidb-memory` (1)、`tidb-runtime` (1)、`tidb-log` (1)、`tidb-types` (2)、`tidb-model` (3)、`tidb-chunk` (3)、`tidb-execdetails` (4)、`tidb-codec` (4)、`tidb-kv` (5)、`tidb-tablecodec` (6)、`tidb-sessionctx` (7)、`tidb-systable` (8)、`tidb-privilege` (8)、`tidb-expression` (8)、`tidb-infoschema` (9)、`tidb-statistics` (10)、`tidb-store` (11)、`tidb-sessiontxn` (11)。
   - 允许外部 crate：`etcd-client = "0.14"`、`tokio`、`futures`、`parking_lot`、`serde` / `serde_json`、`uuid`、`arc-swap`。
 - **绝对禁止**：依赖任何 `rank >= 12` 的 crate（`tidb-expr-pushdown`、`tidb-planner`、`tidb-executor`、`tidb-session`、`tidb-server`）或任何 `[legacy]` crate（`poc-*`）。在退役过渡期内，仅允许 `crates/poc/domain` 或 `crates/poc/server` 向上适配 `tidb-domain`，绝不允许 `crates/domain` 反向依赖 `poc-*`。
-- **接口倒置（N0 §4 原则 2）**：针对 Go 中 `Domain` 与 `Session` / `Planner` / `Executor` / `Store` 的跨层回调，全部在 `rank <= 7` crate（`tidb-kv` 或 `tidb-sessionctx`）定义 trait 与窄数据结构（仅使用 `tidb-model` / 基础类型，**不引入 `tidb-infoschema` rank 9 向上污染 `tidb-sessionctx` rank 7**），由 `tidb-domain`（rank 12）或 `tidb-server`（rank 16）注入实现：
+- **接口倒置（N0 §4 原则 2）**：针对 Go 中 `Domain` 与 `Session` / `Planner` / `Executor` / `Store` / `SessionTxn` 的跨层回调，分别定义在 `rank <= 11` 对应边界层（绝不向 `tidb-sessionctx` rank 7 反向引入 `tidb-infoschema` rank 9 依赖），由 `tidb-domain`（rank 12）或 `tidb-server`（rank 16）注入实现：
 
 | 上行/跨层回调需求 | Trait 定义位置 & 返回类型 | 实现注入方 | 用途 |
 |---|---|---|---|
-| 遍历全部会话检查旧版本 MDL 锁、`ShowProcessList`、`GetInternalSessionStartTSList`、`KillAllConnections`、`KillNonFlashbackClusterConn` | `tidb-sessionctx`（`SessionManager` 扩展）或 `tidb-domain`（`DomainSessionManager`） | `tidb-server`（rank 16 `ServerSessionManager`） | `mdlCheckLoop`（Part 2e）、`ReportMinStartTS`（Part 2b）、`serverIDKeeper` 6h 断连全断连、`ActionFlashbackCluster` 断连 |
-| 获取/查询语句所属 `Domain` / `GetSnapshotInfoSchema` / 最新表与索引 (`tidb_model::TableInfo`) | `tidb-sessionctx::context`（`DomainAccessor`：只暴露 `tidb_model::TableInfo` / `tidb_kv` / `Option<u64>` 等 `rank <= 5` 类型，或与 `MetaOnlyInfoSchema` 同级窄 trait） | `tidb-domain`（rank 12）注入 `SessionShared` | 解除 `session.rs` `get_domain` / `get_snapshot_info_schema`、`point_get_plan.rs` 与 `planbuilder.rs` `GetLatestIndexInfo` |
-| `GetAllServerInfo`（`CLUSTER_*` 内存表扇出） | `tidb-kv`（`ServerInfoProvider` trait，供 `tidb-store` rank 11 调用） | `tidb-domain`（rank 12 `InfoSyncer`）在初始化 `TikvStore` 时注入 | 解除 `D07.2-1` `crates/store/src/copr/coprocessor.rs:587` |
+| 遍历全部会话检查旧版本 MDL 锁、`ShowProcessList`、`GetInternalSessionStartTSList`、`KillAllConnections`、`KillNonFlashbackClusterConn` | **`tidb-sessionctx::session_mgr::SessionManager`**（已在 `#562` 合入 `main`，直接扩展现有 trait，不另立平行 trait） | `tidb-server`（rank 16 `ServerSessionManager`） | `mdlCheckLoop`（Part 2e）、`ReportMinStartTS`（Part 2b）、`serverIDKeeper` 6h 失联全断连、`ActionFlashbackCluster` 断连 |
+| 获取/查询语句所属 `Domain` / 最新表与索引 (`tidb_model::TableInfo`) | `tidb-sessionctx::context`（`DomainAccessor`：仅暴露 `tidb_model::TableInfo` / `tidb_kv` / `Option<u64>` 等 `rank <= 5` 类型，不引入 `tidb-infoschema`） | `tidb-domain`（rank 12）注入 `SessionShared` | 解除 `SessionCore::get_domain`、`point_get_plan::check_tbl_index_for_point_plan` 与 `planbuilder::get_possible_access_paths` (`GetLatestIndexInfo`) |
+| 历史时间戳 `InfoSchemaRef` 查询（`GetSnapshotInfoSchema(ts)`） | **`tidb-sessiontxn`（rank 11，`Cargo.toml` 已依赖 `tidb-infoschema` rank 9）**内定义窄 `SnapshotSchemaProvider` trait（`tidb-sessionctx` 不触碰 `InfoSchemaRef`） | `tidb-domain`（rank 12 `Domain::get_snapshot_info_schema`）注入会话事务上下文 | 解除 `session::get_snapshot_info_schema` 与 `crates/sessiontxn/src/staleread/provider.rs` 的 7 处 `D05.4` 桩 |
+| `GetAllServerInfo`（`CLUSTER_*` 内存表扇出） | `tidb-kv`（rank 5 `ServerInfoProvider` trait，供 `tidb-store` rank 11 调用） | `tidb-domain`（rank 12 `InfoSyncer`）在初始化 `TikvStore` 时注入 | 解除 `D07.2-1` `crates/store/src/copr/coprocessor.rs:587` |
 | `InstancePlanCache` 构造与定期淘汰 | `tidb-sessionctx::context::InstancePlanCache`（已接） | `tidb-planner`（rank 13）启动注册 `set_new_instance_plan_cache` | `InitInstancePlanCache` / `planCacheEvictTrigger`（已完成） |
 | 统计信息 / SQL 绑定只读句柄（未来 P3/P5） | `tidb-sessionctx` / `tidb-domain` 窄 trait 占位（对应 `D11.2`/`D13.2`） | `D11.2` / `D13.2` 启动注册 | 防止提前引入 P3/P5 循环依赖 |
 
 ### 1.4 全部 `blocked-by:D06.5` 边界桩与解除分期总表
 
-截至目前，代码库与 tracker `data/stubs.tsv` 中全部引用 `D06.5` 的边界桩共 **11 类（源码 14 个桩位置，另含关联 `D05.4` stale read 7 处、`D10.2` `planbuilder` 1 处与 `D06.2` GC 1 处）**，按 Part 2a–2g 逐一消除：
+依据工作区代码与 tracker `data/stubs.tsv`，当前直接标注 `blocked-by:D06.5` 的边界桩共 **14 处**（归纳为下表第 1–9、11–12 组功能点；另含关联阻塞的 `D05.4` `staleread/provider.rs` **7 处**、`D10.2` `planbuilder` **1 处**、`D07.1` `domain.rs` **1 处**及 `D06.2` `cache.rs` **1 处**），按 Part 2a–2g 逐一消除：
 
-| # | 位置与符号 | 桩语义与现状 | 解除分期与方案 |
+| # | 位置与符号（`crates/`） | 桩语义与 `stubs.tsv` 计数 | 解除分期与方案 |
 |---|---|---|---|
-| 1 | `crates/store/src/copr/coprocessor.rs:587` `build_tidb_mem_cop_tasks` | `kv.TiDB` 集群内存表请求需 `infosync.GetAllServerInfo`（继承任务 `D07.2-1`） | **Part 2b**：通过 `tidb-kv::ServerInfoProvider` 接入 `InfoSyncer::get_all_server_info`（5×1s etcd 前缀扫描），生成每实例一个 `CopTask`（`ip:status_port`），移除 `tidb_store_type_is_a_boundary_stub` 与 govec `copr` 豁免。 |
-| 2 | `crates/session/src/session.rs:962` `SessionCore::get_domain` | 返回 `blocked("D06.5", "the domain of the new session")` | **Part 2c**：在 `SessionShared` 注入 `Arc<dyn DomainAccessor>`（指向 `tidb_domain::Domain`），返回真实句柄。 |
-| 3 | `crates/session/src/session.rs:998` `get_snapshot_info_schema` | 返回 `blocked("D06.5", "the InfoSchema at tidb_snapshot")` | **Part 2c**（真实 MVCC 时间戳命中缓存随 **Part 2g**）：调用 `Domain::get_snapshot_info_schema(snapshot_ts)`。 |
-| 4 | `crates/session/src/session.rs:2090` `report_metadata_locks`（含 `:2056` `remove_lock_ddl_jobs` 长事务日志） | 仅返回 `blocked("D06.5", ...)`，导致新栈不报 `PREPARE`/事务 MDL | **Part 2e**：启用 `Domain::mdl_check_loop` + `SessionManager::check_old_running_txn`，移除 `report_metadata_locks` 桩并在 `remove_lock_ddl_jobs` 启用 1m `INFO`/高频 `DEBUG` 日志（保留 `R13` autocommit 不锁行为）。 |
-| 5 | `crates/session/src/session.rs:2105` `init_mdl_variable` | 硬编码 `EnableMDL.store(true)` | **Part 2e**：启动时由 `Domain::init` 经 `tidb_infoschema::meta::Mutator::get_metadata_lock` 从 TiKV meta 读取真实 `MetadataLock` 键（只读节点不执行写 `true` 初始化）。 |
-| 6 | `crates/planner/src/core/preprocess.rs:1030` `check_not_in_repair` | 返回 `blocked("D06.5", "repair mode (domainutil.RepairInfo)")` | **Part 2c**：`tidb-rs` 永久不支持 TiDB repair mode（§2.0.1）；移除临时桩改为直接返回 `Ok(())`（或 `in_repair_mode()` 恒返回 `false`），`check_stub_ratchet` 消减 1 项。 |
-| 7 | `crates/planner/src/core/preprocess.rs:1164` `try_lock_mdl_inner` | 未从上层传入 `domain_is` 时报 `blocked("D06.5")` | **Part 2c / 2e**：保留上层传入优化，当 `domain_is` 为 `None` 时通过 `SessionContext::domain_accessor()` 兜底读取当前 `InfoSchema`。 |
-| 8 | `crates/planner/src/core/point_get_plan.rs:1200,1216` `check_tbl_index_for_point_plan`（含 `govec_fastplan.rs` 26 条；**联动 `crates/planner/src/core/planbuilder.rs:771-777` `blocked-by:D10.2`**） | `FOR UPDATE` / `READ COMMITTED` 下调用 `domainmisc.GetLatestIndexInfo` | **Part 2c**：通过 `SessionContext`（rank 7）的同步回调返回 `Option<Arc<tidb_model::TableInfo>>` 与当前版本号（**仅依赖 `tidb-model` rank 3**）；若并发 DDL 后版本前进且目标表尚未驻留 SIEVE（cache miss），由会话在进入规划前触发异步预加载或允许规划层触发一次受控预热重试，不假失败合法查询。 |
-| 9 | `crates/domain/src/domain.rs:359` `get_timestamp_for_schema_version_with_non_empty_diff` | `blocked-by:D07.1`（`store/helper` MVCC API 未移植，当前返回错并按域记 1 次 WARN 用 `0`） | **Part 2g**：依赖 `D07.1` 实现 TiKV `GetMvccByEncodedKeyWithTS`，精确取 diff 提交时间戳，消除该桩及 `report_schema_ts_blocked` 临时日志。 |
-| 10 | `crates/executor/src/table_reader.rs:651` `build_kv_req` | 集群内存表目的为 `DDLOwner` 时，同步 `GetDDLOwnerFn` (`:115, 138-143, 647-656`) 为 `None`，报 `blocked-by:D06.5` | **Part 2b / `D12.13`**：因 `build_kv_req` 是**同步**函数（绝不可在其中阻塞调用 etcd，违背 `N3 M-BLOCK`）且要求返回 **`Result<u64, Error>`（`server_id`）** 供 `builder.set_tidb_server_id(server_id)` 使用，由 `InfoSyncer` 在 `ControlRuntime` 异步后台缓存最新 `ddl_owner_server_id: Option<u64>`（查询选举前缀 `/tidb/ddl/fg/owner` 的 `WithFirstCreate()` + `splitOwnerValues` `pkg/owner/manager.go:485,502,526` 并经 `GetAllServerInfo` 映射 `server_id`），注入同步无阻塞 `GetDDLOwnerFn` 读取内存缓存。 |
-| 11 | `crates/executor/src/internal/exec/executor.rs:589,595` `get_sys_session` / `release_sys_session` | 返回 `blocked("D06.5", "the domain's system session pool")` | **`D12.12` / 暂缓（对应 `(D)` `Domain.SysSessionPool`）**：只读节点不启用写入型内部 SQL 执行器；`D06.5` 元数据/系统表/MDL 扫描统一走无内部 SQL 的 `tidb-tablecodec` 路径。 |
-| 12 | `crates/poc/session/src/router/newstack.rs:119,158,171` `ClusterGlobals::{get_tidb_table_value, set_global_sys_var_only, set_tidb_table_value}` | `get_tidb_table_value` 暂读自 PoC；`set_*` 在新会话中拦写 | **Part 2c**：`get_tidb_table_value` 迁由 `Domain` 统一提供；`set_global_sys_var_only` 与 `set_tidb_table_value` 随路由器退役或保留为只读节点永久写围栏（不可写 TiKV 系统表）。 |
+| 1 | `crates/store/src/copr/coprocessor.rs:587` `build_tidb_mem_cop_tasks` | **1 处 `D06.5` 桩**：`kv.TiDB` 集群内存表请求需 `infosync.GetAllServerInfo`（继承任务 `D07.2-1`） | **Part 2b**：通过 `tidb-kv::ServerInfoProvider` 接入 `InfoSyncer::get_all_server_info`（5×1s etcd 前缀扫描），生成每实例一个 `CopTask`（`ip:status_port`），移除 `tidb_store_type_is_a_boundary_stub` 与 govec `copr` 豁免。 |
+| 2 | `crates/session/src/session.rs` `SessionCore::get_domain` | **1 处 `D06.5` 桩**：返回 `blocked("D06.5", "the domain of the new session")` | **Part 2c**：在 `SessionShared` 注入 `Arc<dyn DomainAccessor>`（指向 `tidb_domain::Domain`），返回真实句柄。 |
+| 3 | `crates/session/src/session.rs` `get_snapshot_info_schema` | **1 处 `D06.5` 桩**（**联动 `crates/sessiontxn/src/staleread/provider.rs` 的 7 处 `D05.4` 桩**）：返回 `blocked("D06.5", "the InfoSchema at tidb_snapshot")` | **Part 2c**（真实 MVCC 时间戳命中缓存随 **Part 2g**）：在 `tidb-sessiontxn`（rank 11）定义窄 snapshot schema lookup trait，由 `Domain::get_snapshot_info_schema(snapshot_ts)` 注入实现。 |
+| 4 | `crates/session/src/session.rs` `report_metadata_locks`（含 `remove_lock_ddl_jobs` 长事务日志控制） | **1 处 `D06.5` 桩**：仅返回 `blocked("D06.5", ...)`，导致新栈不报 `PREPARE`/事务 MDL | **Part 2e**：启用 `Domain::mdl_check_loop` + `SessionManager::check_old_running_txn`，移除 `report_metadata_locks` 桩并在 `remove_lock_ddl_jobs` 启用 1m `INFO`/高频 `DEBUG` 日志（保留 `R13` autocommit 不锁行为）。 |
+| 5 | `crates/session/src/session.rs` `init_mdl_variable` | **1 处 `D06.5` 桩**：硬编码 `EnableMDL.store(true)` | **Part 2e**：启动时由 `Domain::init` 经 `tidb_infoschema::meta::Mutator::get_metadata_lock` 从 TiKV meta 读取真实 `MetadataLock` 键（只读节点不执行写 `true` 初始化）。 |
+| 6 | `crates/planner/src/core/preprocess.rs:1030` `check_not_in_repair` | **1 处 `D06.5` 桩**：返回 `blocked("D06.5", "repair mode (domainutil.RepairInfo)")` | **Part 2c**：`tidb-rs` 永久不支持 TiDB repair mode（§2.0.1）；移除临时桩改为直接返回 `Ok(())`（或 `in_repair_mode()` 恒返回 `false`），`check_stub_ratchet` 消减 1 项。 |
+| 7 | `crates/planner/src/core/preprocess.rs:1113` `try_lock_mdl_inner` | **1 处 `D06.5` 桩**：未从上层传入 `domain_is` 时报 `blocked("D06.5")` | **Part 2c / 2e**：保留上层传入优化，当 `domain_is` 为 `None` 时通过 `SessionContext::domain_accessor()` 兜底读取当前 `InfoSchema`。 |
+| 8 | `crates/planner/src/core/point_get_plan.rs:1145` `check_tbl_index_for_point_plan`（**联动 `crates/planner/src/core/planbuilder.rs:713` `get_possible_access_paths` 的 1 处 `D10.2` 桩**） | **1 处 `D06.5` 桩**（`govec_fastplan` 26 条 + `FOR UPDATE`/`RC` 下调用 `domainmisc.GetLatestIndexInfo`） | **Part 2c**：通过 `SessionContext`（rank 7）的同步回调返回 `Option<Arc<tidb_model::TableInfo>>` 与当前版本号（**仅依赖 `tidb-model` rank 3**）；若并发 DDL 后版本前进且目标表尚未驻留 SIEVE（cache miss），由会话在进入规划前触发异步预加载或允许规划层触发一次受控预热重试，不假失败合法查询。 |
+| 9 | `crates/executor/src/table_reader.rs:622` `TableReaderExecutor::build_kv_req` | **1 处 `D06.5` 桩**：集群内存表目的为 `DDLOwner` 时，同步 `GetDDLOwnerFn` 为 `None`，报 `blocked-by:D06.5` | **Part 2b / `D12.13`**：因 `build_kv_req` 是**同步**函数（绝不可在其中阻塞调用 etcd，违背 `N3 M-BLOCK`）且要求返回 **`Result<u64, Error>`（`server_id`）** 供 `builder.set_tidb_server_id(server_id)` 使用，由 `InfoSyncer` 在 `ControlRuntime` 异步后台缓存最新 `ddl_owner_server_id: Option<u64>`（watch/轮询选举前缀 `/tidb/ddl/fg/owner` `WithFirstCreate()` + `splitOwnerValues` 并经 `GetAllServerInfo` 映射 `server_id`），注入同步无阻塞 `GetDDLOwnerFn` 读取内存缓存。 |
+| 10 | `crates/executor/src/internal/exec/executor.rs:590,596` `BaseExecutor::{get_sys_session, release_sys_session}` | **2 处 `D06.5` 桩**：返回 `blocked("D06.5", "the domain's system session pool")` | **`D12.12` / 暂缓（对应 `(D)` `Domain.SysSessionPool`）**：只读节点不启用写入型内部 SQL 执行器；`D06.5` 元数据/系统表/MDL 扫描统一走无内部 SQL 的 `tidb-tablecodec` 路径。 |
+| 11 | `crates/poc/session/src/router/newstack.rs:157,161,170` `ClusterGlobals::{set_global_sys_var_only, get_tidb_table_value, set_tidb_table_value}` | **3 处 `D06.5` 桩**：`get_tidb_table_value` 暂读自 PoC；`set_*` 在新会话中拦写 | **Part 2c**：`get_tidb_table_value` 迁由 `Domain` 统一提供；`set_global_sys_var_only` 与 `set_tidb_table_value` 随路由器退役或保留为只读节点永久写围栏（不可写 TiKV 系统表）。 |
 
-> 附注：另外两处关联阻塞的非 `D06.5` 桩将随之解锁：(a) `crates/sessiontxn/src/staleread/provider.rs` 的 7 处 `D05.4` 边界桩依赖 `Domain::get_snapshot_info_schema`（Part 2c/2g 就绪）；(b) `crates/infoschema/src/cache.rs:356` 的 `gc_old_version`（`blocked-by:D06.2`）随 **Part 2g** 的 `GetOldestSchemaVersion` 一并打通。`crates/planner/src/core/optimizer.rs:1059` 注记的 `mysql.opt_rule_blacklist` 加载将在 `Part 2c` 之后按系统表规则加载项在 `D06.5` / `D13` 协同跟进。
+> 关联非 `D06.5` 桩总览（同受本 spec 解锁）：`crates/sessiontxn/src/staleread/provider.rs` 的 **7 处 `D05.4` 桩**随 Part 2c/2g `Domain::get_snapshot_info_schema` 解锁；`crates/planner/src/core/planbuilder.rs:713` `get_possible_access_paths` 的 **`D10.2` 桩**随 Part 2c `GetLatestIndexInfo` 解锁（`crates/planner/src/logicalop/logical_datasource.rs` 亦涉 `GetLatestIndexInfo` / `D09.13`）；`crates/domain/src/domain.rs:359` `get_timestamp_for_schema_version_with_non_empty_diff`（`blocked-by:D07.1`）与 `crates/infoschema/src/cache.rs:356` `gc_old_version`（`blocked-by:D06.2`）随 **Part 2g** 消除；`crates/planner/src/core/optimizer.rs:1059` 注记的 `mysql.opt_rule_blacklist` 加载将在 Part 2c 之后按系统表规则加载项在 `D06.5` / `D13` 协同跟进。
 
 ---
 
 ## 2. 分期架构与严格落地顺序（Part 1 → Part 2a–2g）
 
-整个 `D06.5` 围绕"先打牢单节点校验与集群成员协议，再切换控制面运行时与主循环，最后清除 PoC 胶水与打通历史 MVCC"的严格顺序推进：
+整个 `D06.5` 围绕"先打牢单节点校验与集群成员协议，再切换控制面运行时与主循环，最后清除 PoC 胶水与打通历史 MVCC"的严格顺序推进；且依据 **`CLAUDE.md` Rule 11（禁止无调用方死代码）**：从 **Phase 0** 起，Part 2a、2c、2e 均通过 opt-in 启动参数 `--schema-sync-engine=domain` 实际接入 `crates/poc/server/src/main.rs` 生产调度路径（与 `poc` 路径互斥注册），确保每一段代码均有生产调用方，绝不合入仅测试可见的孤儿代码。
 
 ```
 Part 1 (Done: VS1-17 Schema Load + PlanCache) & Part 3 (Done: #539 SysVarSync in poc-domain)
@@ -125,17 +128,17 @@ Part 1 (Done: VS1-17 Schema Load + PlanCache) & Part 3 (Done: #539 SysVarSync in
 Part 2a: SchemaValidator + SchemaChecker (L1, 16 funcs, delta queue + Flashback)
   │
   ▼
-Part 2b: InfoSyncer (ServerInfo + GetAllServerInfo[D07.2-1] + Cached DDLOwner + 4-way minstartts + Topology[off])
+Part 2b: InfoSyncer (ServerInfo + GetAllServerInfo[D07.2-1] + Cached DDLOwner + 4-way minstartts + Topology[off] + /labels)
   │
   ▼
-Part 2c: loadSchemaInLoop + Syncer + 5 Etcd Watches + SysVar/Priv/ServerID 迁入 + Domain::Close
+Part 2c: loadSchemaInLoop + Syncer + 3+1 Etcd Watches + SysVar/Priv/ServerID 迁入 + Go 原生 Domain::Close
   │
   ├──► Part 2d: 混合集群滚动升级 4 层防护 (N11 §4.3 / D06.3 §6)
   │
-  ├──► Part 2e: 新栈 MDL 上报循环 (#252 / #549 / VS1-14m)
+  ├──► Part 2e: 新栈与 PoC 双轨 MDL 合并上报循环 (#252 / #549 / VS1-14m) + MinJobIDRefresher
   │
   ▼
-Part 2f: ControlRuntime (2 threads) + ctrl_kv (#542 Parts 2-4) + #481 Item 2 Meta 读隔离 (+ Item 3 Stale 降级开关)
+Part 2f: ControlRuntime (2 threads) + ctrl_kv (#542 Parts 2-4) + #481 Item 2 Meta 读隔离 (+ Item 3 Stale 降级开关待定)
   │
   ▼
 Part 2g: 去 PocStorage → D07.1 TikvStore 流式迭代 + MVCC diff commit ts + InfoCache::gc_old_version
@@ -145,12 +148,12 @@ Part 2g: 去 PocStorage → D07.1 TikvStore 流式迭代 + MVCC diff commit ts +
 
 ### 2.0 已完成基线：第 1 部分（VS1-17 Schema 加载、PlanCache）与第 3 部分（`#539` SysVar 缓存）
 
-本节完整保留并确认原 `D06.5 spec` 第 1–8 节中已实现并合并的权威设计契约，在 Part 2 演进过程中不得破坏以下既有行为：
+本节完整保留并确认原 `D06.5 spec` 中已实现并合并的权威设计契约，在 Part 2 演进过程中不得破坏以下既有行为：
 
 #### 2.0.1 第 1 部分：`Domain` 与 schema 加载器（`crates/domain/src/domain.rs`，`VS1-17`）
 - **移植范围（`VS1-17` 15 个函数 + `NewDomain` + `getFlashbackStartTSFromErrorMsg`，`17` 个）**：`loadInfoSchema`、`tryLoadSchemaDiffs`、`fetchAllSchemasWithTables`、`splitForConcurrentFetch`、`fetchSchemasWithTables`、`fetchPolicies`、`fetchResourceGroups`、`shouldUseV2`、`canSkipSchemaCheckerDDL`、`Reload`、`InfoSchema`、`InfoCache`、`Store`、`GetSnapshotInfoSchema`、`GetSnapshotMeta`、`NewDomain`、`getFlashbackStartTSFromErrorMsg`（另辅助依赖 `mathutil.Divide2Batches`；`InfoCache` 本身属 `D06.3` 第 2 部分 `T8`）。
 - **`Domain` 核心结构**：`store: Arc<dyn Storage>`、`requirement: Arc<dyn Requirement>`（`StoreRequirement`，对应 Go `do` 作为 `autoid.Requirement`）、`info_cache: InfoCache`（初始容量 `tidb_schema_version_cache_limit`，默认 `16`）、`m: tokio::sync::Mutex<()>`（允许跨 `.await` 持有，仅串行化"同一时刻至多一个 reload"）。
-- **PoC 驱动契约（`VS1 plan §4.1`）**：在 Part 2c 正式接管前，仅 `--new-stack != off` 时建立 `tidb_domain::Domain`（测试 `off_mode_creates_no_ported_domain`、`ported_domain_only_with_the_new_stack_on`）。PoC 每次 reload 取 1 个 TSO 并先加载 PoC schema，再在**同一时间戳**调用 `Domain::reload_at(ts)`（返回 `ReloadResult { is, hit_cache, old_schema_version, changes, version }`）。`reload_at` 是 `Reload` 在 `store.CurrentVersion` 之后的部分；完整 `Reload` 自己取 TSO 留给 Part 2c 自有同步循环。新栈会话在每条命令开始由路由器刷新一次 `InfoSchema`（"比较一次，之后固定"）；加载失败仅记日志并置 `Registry::ported_reloaded(false)`，由路由器送回 PoC。
+- **PoC 驱动契约（`VS1 plan §4.1`）**：在 Part 2c 正式接管前，仅 `--new-stack != off` 时建立 `tidb_domain::Domain`（测试 `off_mode_creates_no_ported_domain`、`ported_domain_only_with_the_new_stack_on`）。PoC 每次 reload 取 1 个 TSO 并先加载 PoC schema，再在**同一时间戳**调用 `Domain::reload_at(ts)`（返回 `ReloadResult { is, hit_cache, old_schema_version, changes, version }`）。`reload_at` 是 `Reload` 在 `store.CurrentVersion` 之后的部分；完整 `Reload` 自己取 TSO 留给 Part 2c 自有同步循环（`Reload` 中对 `"in flashback progress"` 的恢复严格遵循 Go `domain.go:818-822`：**利用 `get_flashback_start_ts_from_error_msg` 解析时间后以 `version - 1` 仅原地重试 1 次、无 200ms 退避**；200ms 退避属于 `mustReload` `domain.go:1226-1241`）。新栈会话在每条命令开始由路由器刷新一次 `InfoSchema`（"比较一次，之后固定"）；加载失败仅记日志并置 `Registry::ported_reloaded(false)`，由路由器送回 PoC。
 - **V2-only 与并发读取**：`enableV2` 恒为真，无 v1/v2 切换；`fetchSchemasWithTables` 固定走 v2（库表名 + must-load 表，内存库 `IsSpecialDB` 读全部表）。`fetchAllSchemasWithTables` 将库分批后用 `futures::future::try_join_all` 并发执行并按分组顺序拼接（`FETCH_SCHEMA_CONCURRENCY = 1`，库多于 `1000` 个时分 8 组）。
 - **不移植选项**：`schemaFilter`（跨 keyspace / next-gen，N11 §1 范围外）恒为 `None`；`domainutil.RepairInfo` 恒为关闭；failpoint 不移植。
 - **临时边界桩 `getTimestampForSchemaVersionWithNonEmptyDiff`（`domain.go:432`，`crates/domain/src/domain.rs:359`）**：Go 使用 `store/helper` `GetMvccByEncodedKeyWithTS` 读 schema diff 提交时间戳；非 TiKV 返回错误时调用方用 `0`。当前返回 `blocked("D07.1", ...)`，调用方同样使用 `0`，且因每秒 sync 循环刷屏问题（`#484`），通过 `report_schema_ts_blocked` 对每个 domain **只在启动首次加载记 1 条 WARN** `schema version commit ts is not available, logged once`（字段 `error`、`version`、`reason`），其余错误仍每次记 `failed to get schema version`（字段 `error`、`version`）。Part 2g 接入真实 MVCC TS 后彻底移除。
@@ -180,6 +183,9 @@ Part 2g: 去 PocStorage → D07.1 TikvStore 流式迭代 + MVCC diff commit ts +
 
 **目标**：将 `pkg/domain/schema_validator.go`（12 个函数）与 `pkg/domain/schema_checker.go`（4 个函数）全部 16 个函数按 L1 原样移植到 `crates/domain/src/schema_validator.rs` 和 `crates/domain/src/schema_checker.rs`。（注：`specs/VS1-vertical-slice/functions.tsv` 中 `VS1-17b` 共 20 个函数，含上述 16 个与 `domain.go` 的 `GetSchemaLease`/`IsLeaseExpired`/`loadSchemaInLoop`/`mustReload` 4 个；本分期达成 `VS1-17b` `16/20`，`schema_validator.go + schema_checker.go` `16/16`，其余 4 个在 Part 2c 补齐达到 `20/20`。）
 
+**`SchemaChecker`（`8027` / `8028`）在 `R13` 下的定位（Rule 11 无死代码证明）**：
+在 `R13`（`#252`）下，新栈只读语句路径遵守 Go v8.5.8 行为，提交时不调用 `SchemaChecker::check`。但 `SchemaValidator` 与 `SchemaChecker` 在 `tidb-domain` 中**并非死代码**：(1) Phase 0 起即通过 `--schema-sync-engine=domain` 接通 `Domain::reload` 与 `load_schema_in_loop` 主路径驱动；(2) `SchemaValidator` 为过渡期 PoC 路由健康度（`DomainHealth`）、`Restart` 后防跨版本间隙（`restart_schema_ver`）、`ActionFlashbackCluster` 断连以及 `DDL` / 未来写入提交路径维护完整状态机；(3) `SchemaChecker` 保持真实可调用生产入口，覆盖 `VS1-17b` 对等、诊断/健康检查及未来 DML/写入事务提交校验。
+
 **与 `poc-domain/src/schema_validator.rs` 的差异与补齐项**：
 PoC 原型仅实现 8/12 个 validator 函数并略去 delta 历史队列。`crates/domain` 正式移植必须补齐完整状态机：
 1. **Delta 历史队列（`enqueue` / `contain_in` / `find_newer_deltas` / `is_related_tables_changed`，`schema_validator.go:183-334`)**：
@@ -190,7 +196,7 @@ PoC 原型仅实现 8/12 个 validator 函数并略去 delta 历史队列。`cra
    - `is_related_tables_changed(curr_ver, table_ids)`（`:183-225`）：
      - 队列空时记 `LoadSchemaCounter` `"cache_empty"`（`:185`）并返回 `true`；
      - 若 `newer_deltas.len() == delta_schema_infos.len()`（跨度超出历史窗口），记 `LoadSchemaCounter` `"cache_miss"`（`:191`）并返回 `true`；
-     - 特别处理 **`related_tbl_id == -1`** 哨兵（`crates/infoschema/src/builder.rs:142` 对 `ActionFlashbackCluster` 返回 `vec![-1]`），只要队列中有变更即判冲突；命中任何表返回 `true` 并按表 ID 排序记 `INFO`。
+     - 精确处理哨兵 `-1`：按 Go `schema_validator.go:202-205` 检查**事务自身传入的 `table_ids` 切片**中是否存在 `related_tbl_id == -1`（即未跟踪细粒度表 ID 的事务命中任意非空变更即返回 `true`）；同时注意 `crates/infoschema/src/builder.rs:142` 对 `ActionFlashbackCluster` 产生的 diff `phy_tbl_ids` 亦为 `vec![-1]`，且 `Update`（`:163-167`）已直接触发 `kill_non_flashback_cluster_conn()`（若历史队列出现 `tbl_id == -1` 且表集合检查需要兜底保守判冲突，亦可确保与 `Update` 断连协同）；命中任何表返回 `true` 并按表 ID 排序记 `INFO`。
 2. **`Update` 与特殊 Action 副作用（`schema_validator.go:134-172`）**：
    - 续期公式：`latest_schema_expire_ms = physical_ms(lease_grant_ts) + (lease - 1ms)`（更新指标 `tidb_domain_lease_expire_time`）；同时在过渡期向健康态输出基于单调时钟的保守界供准入用。
    - 若 `curr_ver != old_ver`：调用 `enqueue`；遍历 `change.action_types`：
@@ -205,21 +211,21 @@ PoC 原型仅实现 8/12 个 validator 函数并略去 delta 历史队列。`cra
 
 ---
 
-### 2.2 Part 2b：`InfoSyncer`（`ServerInfo`、`GetAllServerInfo`、`minstartts`、拓扑、内部会话追踪）
+### 2.2 Part 2b：`InfoSyncer`（`ServerInfo`、`GetAllServerInfo`、`POST /labels`、Cached `DDLOwner`、4 路 `minstartts`、拓扑）
 
 **说明**：Go v8.5.8 不存在独立的 `serverinfo/` 或 `toposyncer/` 包，上述职责全部集中于 `pkg/domain/infosync/info.go`（Part 2b 覆盖该文件中 47 个节点成员相关函数，含 `UpdateServerLabel`）。
 
 在 `crates/domain/src/infosync.rs`（或子模块 `infosync/`）建立 `InfoSyncer`：
 
-1. **`/tidb/server/info/<ddl_id>`（90s session lease，`info.go:68,139-211,466-500,710-738,927-938`）**：
+1. **`/tidb/server/info/<ddl_id>` 与 `POST /labels`（90s session lease，`info.go:68,139-211,466-500,710-738,927-938`）**：
    - 复用并迁入 `poc-domain/src/serverinfo.rs` 的 JSON wire schema（字段顺序：`version`, `git_hash`, `ddl_id`, `ip`, `listening_port`, `status_port`, `lease`, `start_timestamp`, `server_id`, `labels`, `disable_rpc`）。
    - `version` 严格维持 `R35` 语义（`8.0.11-TiDB-v8.5.8+tidb-rs.<short>`）；`ddl_id` 为启动生成一次的 UUIDv4；`server_id` 初始由 `ServerIdLease` 写入（§2.3），支持动态变更后触发 `StoreServerInfo` 刷新。
-   - **对齐 PR `#562`（`serverinfo.rs:93`）设定 `disable_rpc`**：`disable_rpc = !has_status_server`（当 status 端口的 gRPC `Coprocessor` 服务启动时设为 `false`，以便集群中其他节点向本机转发 `ExecType::TypeKill` 与 `CLUSTER_*` 内存表请求 `D07.2-1`）。明确标注：**`disable_rpc` 是 `tidb-rs` 在 ADR 0005 中新增的字段**，Go v8.5.8 `ServerInfo`（`pkg/domain/infosync/info.go:139-211`）本身不含该字段；而 TiProxy 的后端发现依赖 `/topology/tidb`（见第 4 项），不看 `ServerInfo.disable_rpc`。
-   - `DynamicServerInfo`（含 `labels`）受读锁保护并供 `get_local_server_info` / `update_server_label` 更新并重新 PUT 至 `/tidb/server/info/<ddl_id>`。
+   - **对齐 `#562`（`serverinfo.rs:93`）设定 `disable_rpc`**：`disable_rpc = !has_status_server`（当 status 端口的 gRPC `Coprocessor` 服务启动时设为 `false`，以便集群中其他节点向本机转发 `ExecType::TypeKill` 与 `CLUSTER_*` 内存表请求 `D07.2-1`）。明确标注：**`disable_rpc` 是 `tidb-rs` 在 ADR 0005 中新增的字段**，Go v8.5.8 `ServerInfo`（`pkg/domain/infosync/info.go:139-211`）本身不含该字段；而 TiProxy 的后端发现依赖 `/topology/tidb`（见第 4 项），不看 `ServerInfo.disable_rpc`。
+   - `DynamicServerInfo`（含 `labels`）受读锁保护并供 `get_local_server_info` / `update_server_label` 更新并重新 PUT 至 `/tidb/server/info/<ddl_id>`；同步在 HTTP status 端口提供 `POST /labels` 路由（对齐 Go `pkg/server/http_status.go:249` & `tikv_handler.go:1988-2022`，合并更新全局 `labels` 并调用 `InfoSyncer::update_server_label`，见 §4.2）。
 2. **`GetAllServerInfo`、集群查找与缓存 `DDLOwner`（`info.go:412-463,695-707,1055-1087`）**：
    - 完整实现 `get_info` / `get_all_server_info` / `get_server_info_by_id`：前缀扫描 `/tidb/server/info`，遵循 Go `keyOpDefaultRetryCnt = 5` 次重试 × `keyOpDefaultTimeout = 1s` 超时（重试间隔 `200ms`），严格反序列化单节点 JSON，任一条解析失败返回显式错误。
    - **解除 `D07.2-1` 边界桩**：`crates/store/src/copr/coprocessor.rs:587` `build_tidb_mem_cop_tasks` 通过 `tidb-kv::ServerInfoProvider`（rank 5）注入 `InfoSyncer::get_all_server_info` 实现，按返回的每个 `ServerInfo` 生成 `ip:status_port` 的 `CmdCop` 任务，正式删除 `tidb_store_type_is_a_boundary_stub` 并移出 govec `copr` 豁免。
-   - **同步无阻塞缓存的 `GetDDLOwnerFn`（`crates/executor/src/table_reader.rs:115, 138-143, 647-656`）**：`TableReaderExecutor::build_kv_req` 是同步路径，因此 `GetDDLOwnerFn` 要求同步签名 `Fn(&tidb_kv::Context) -> Result<u64, Error>` 返回 **`server_id: u64`** 写入 `builder.set_tidb_server_id(server_id)`。严禁在 `build_kv_req` 内阻塞读 etcd（`N3 M-BLOCK`）。`InfoSyncer` 在 `ControlRuntime` 上异步 watch / 周期刷新 etcd 选举前缀 `/tidb/ddl/fg/owner`（按 Go `pkg/owner/manager.go:485,502,526` 使用 `WithFirstCreate()` 获取领导者键值并用 `splitOwnerValues` 从 `<ddl_id>_<op>` 解析 `ddl_id`），再结合内存缓存的 `GetAllServerInfo` 映射为 `ddl_owner_server_id: AtomicU64`（或 `Option<u64>`），供 `get_ddl_owner` 以零 I/O 同步读取。
+   - **同步无阻塞缓存的 `GetDDLOwnerFn`（`crates/executor/src/table_reader.rs:115, 138-143, 647-656`）**：`TableReaderExecutor::build_kv_req` 是同步路径，因此 `GetDDLOwnerFn` 要求同步签名 `Fn(&tidb_kv::Context) -> Result<u64, Error>` 返回 **`server_id: u64`** 写入 `builder.set_tidb_server_id(server_id)`。严禁在 `build_kv_req` 内阻塞读 etcd（`N3 M-BLOCK`）。`InfoSyncer` 在 `ControlRuntime` 上异步 watch `/tidb/ddl/fg/owner` 前缀 + 定期校验兜底（按 Go `pkg/owner/manager.go:485,502,526` 使用 `WithFirstCreate()` 获取领导者键值并用 `splitOwnerValues` 从 `<ddl_id>_<op>` 解析 `ddl_id`），结合内存缓存的 `GetAllServerInfo` 映射为 `ddl_owner_server_id: AtomicU64`（或 `Option<u64>`），供 `get_ddl_owner` 以零 I/O 同步读取（与 Go `pkg/executor/table_reader.go:110-120` 每次查询实时调 etcd 相比的已知微窗口差异见 §6）。
 3. **`/tidb/server/minstartts/<ddl_id>`（90s lease，30s 周期，`info.go:78,788-878`）**：
    - 完整移植 `ReportMinStartTS`，在 `#550` `MinStartTsTracker` 基础上补齐 Go 的 **4 路归并**：
      1. **用户会话活跃事务与游标**：经 `SessionManager::show_process_list()` 收集每个非 DDL 会话的 `cur_txn_start_ts` 及活跃 `CursorTracker` `start_ts`；
@@ -230,22 +236,27 @@ PoC 原型仅实现 8/12 个 validator 函数并略去 delta 历史队列。`cra
    - 同时把 `#550` 的 `SafePointCache` 定时更新（每 10s 读 `/tidb/store/gcworker/saved_safe_point`，失败 1s 重试）纳入控制面统一管理。
 4. **拓扑注册 `/topology/tidb/<ip>:<listening_port>/{info,ttl}`（`info.go:80-84,745-784,906-924,941-966`）**：
    - 按 Go 精确移植 `asTopologyInfo`（设置 `Version = TiDBReleaseVersion`，`info.go:753`）、`StoreTopologyInfo`（注意键名采用 **`<ip>:<listening_port>`** 而非 `status_port`，`info.go:776,962`；`info` 无 lease，`ttl` 绑 45s lease 每 `30s` 刷新）、`GetAllTiDBTopology`、`TopologyDone`、`RestartTopology` 及 `topologySyncerKeeper` 协程结构。
-   - **按 N11 D1 建议默认关闭**（等效 `skip-register-to-dashboard = true`），理由：TiProxy 专门从 `/topology/tidb` 发现后端并按整条 TCP 连接路由（无读写分离），一旦写入即会收到含写语句的连接；待 N11 D1 或 ADR 0009 确认专用前缀方案后再决定是否开放开关。
+   - **按 N11 D1 建议默认关闭**（等效 `skip-register-to-dashboard = true`），理由：TiProxy 专门从 `/topology/tidb` 发现后端并按整条 TCP 连接路由（无读写分离），一旦写入即会收到含写语句的连接；同时 **NG Monitoring（Top SQL / 持续性能分析）** 与 TiDB Dashboard 也从 `/topology/tidb` 发现节点（而 Go 的 `information_schema.cluster_info` 读取的是 `/tidb/server/info`，因此默认关闭拓扑注册时 `cluster_info` 仍可正常列出 `tidb-rs`）。是否开放写 `/topology/tidb` 留待 §7.1 `D1` 裁定。
 5. **其余发现助手**：`get_prometheus_addr`、`get_tiproxy_server_info`、`get_ticdc_server_info` 按同模式实现。
 
 ---
 
-### 2.3 Part 2c：Schema Reload 循环、Syncer 生命周期、5 条 Etcd Watch、辅助同步迁移与停机序
+### 2.3 Part 2c：Schema Reload 循环、Syncer 生命周期、3+1 Etcd Watch、辅助同步迁移与 Go 原生停机序
 
-**目标**：建立以 `tidb_domain::Domain` 为中心的完整后台生命周期控制与 `Init` / `Start` / `Close` 状态机，接入并替代 `poc-domain` 的 `SchemaSync`、`SysVarSync`、`PrivilegeSync` 与 `ServerIdLease`，使 `VS1-17b` 在 `converge.py` 达到 `20/20`。
+**目标**：建立以 `tidb_domain::Domain` 为中心的完整后台生命周期控制与 `Init` / `Start` / `Close` 状态机，通过 `--schema-sync-engine=domain` 在 Phase 0 即接入 `crates/poc/server/src/main.rs`，在 Phase 1–2 逐步取代 `poc-domain` 的 `SchemaSync`、`SysVarSync`、`PrivilegeSync` 与 `ServerIdLease`，使 `VS1-17b` 在 `converge.py` 达到 `20/20`。
 
 #### 2.3.1 `SchemaSyncer` 节点侧协议与 `loadSchemaInLoop` 状态机
-在 `crates/domain/src/syncer.rs` 实现 `EtcdSchemaSyncer`（对应 `pkg/ddl/schemaver/syncer.go` 节点侧 7 个函数）：
-- **`init`**：创建 90s TTL etcd session 与 `/tidb/ddl/global_schema_version` watch（`WatchGlobalSchemaVer`）。**重要只读安全差异**：Go `syncer.go:201-204` 启动会用 CAS 把不存在的 `/tidb/ddl/global_schema_version` 初始化为 `"0"`；只读节点 **绝不执行该 etcd 写操作**，仅只读监听该键，若键尚未存在则由 DDL 集群创建并在 watch 与 `22.5s` 轮询中自然同步。
-- **`restart`**：重建 90s session；如 Go `syncer.go:258-261` 仅在 **`!EnableMDL.load()`**（MDL 关闭的兼容集群模式）时以 `InitialVersion = "0"` 初始化带 lease 的 `/tidb/ddl/all_schema_versions/<ddl_id>`（紧接随后由 `mustReload` 更新为最新加载版本）；`EnableMDL == true` 时等待 DDL job 通过 CAS 写 `/tidb/ddl/all_schema_by_job_versions/`。
-- **`update_self_version(job_id, version)`**：
-  - `EnableMDL == true`：`PutKVToEtcdMono`（`Get` `mod_revision` + etcd `Txn(Compare(ModRevision == rev), Put)`，最多重试 3 次间隔 30ms）写入 `/tidb/ddl/all_schema_by_job_versions/<job_id>/<ddl_id>`（**无 lease**）；
-  - `EnableMDL == false`：使用当前 session lease 写入 `/tidb/ddl/all_schema_versions/<ddl_id>`。
+在 `crates/domain/src/syncer.rs` 实现 `EtcdSchemaSyncer`（对应 `pkg/ddl/schemaver/syncer.go` 节点侧 8 个函数）：
+- **`init`**：
+  - 创建 90s TTL etcd session，启动 `/tidb/ddl/global_schema_version` watch（`WatchGlobalSchemaVer`），并**无条件将 `InitialVersion` (`"0"`) 写入带该 session lease 的 `/tidb/ddl/all_schema_versions/<ddl_id>`**（严格对齐 Go `syncer.go:217-218`，无论 `EnableMDL` 开或关均须写入）；
+  - **重要只读安全差异**：Go `syncer.go:201-204` 启动会用 CAS 把不存在的 `/tidb/ddl/global_schema_version` 初始化为 `"0"`；只读节点 **绝不执行该 global key 的 CAS 写操作**，仅只读监听该键，若键尚未存在则由 DDL 集群创建并在 watch 与 `22.5s` 轮询中自然同步。
+- **`restart`**：
+  - 重建 90s TTL etcd session，并同样**无条件（不论 `EnableMDL` 真假）将 `InitialVersion` (`"0"`) 写入带新 lease 的 `/tidb/ddl/all_schema_versions/<ddl_id>`**（对齐 Go `syncer.go:258-261`，随后立即由 `must_reload()` 推进更新）；
+  - **为什么 `Init` 与 `Restart` 在 `EnableMDL == true` 时也必须写 `/tidb/ddl/all_schema_versions/<ddl_id>`**：当 Go DDL 节点在线执行 `SET GLOBAL tidb_enable_metadata_lock = OFF` 时，DDL owner 的 `WaitVersionSynced`（`syncer.go:410-430`）会立刻切回前缀扫描 `/tidb/ddl/all_schema_versions/`，如果只读节点在 `Init` 或 `Restart` 时因当时 `EnableMDL == true` 而漏写该键，`ON -> OFF` 切换将丧失等待键！
+- **`update_self_version(job_id, version)`**（对齐 Go `syncer.go:277-293` & `domain.go:831-841`）：
+  - `EnableMDL == true`：`PutKVToEtcdMono`（`Get` `mod_revision` + etcd `Txn(Compare(ModRevision == rev), Put)`，最多重试 3 次间隔 30ms）写入 `/tidb/ddl/all_schema_by_job_versions/<job_id>/<ddl_id>`（**无 lease**）；注意在 `Reload()` 非缓存加载成功且 `old_ver < new_ver` 时，Go `domain.go:835` 即使在 `EnableMDL == true` 下亦调用 `UpdateSelfVersion(0, new_ver)`（写入 `<job_id=0>/<ddl_id>`）；
+  - `EnableMDL == false`：使用当前 syncer session lease 写入 `/tidb/ddl/all_schema_versions/<ddl_id>`；
+  - 每次执行按 `pkg/metrics/ddl.go:113` 更新 `tidb_ddl_update_self_ver_duration_seconds{result}`（`Init`/`Restart`/`remove_self_version_path` 更新 `tidb_ddl_deploy_syncer_duration_seconds{type, result}`）。
 - **`remove_self_version_path()`**：删除 `/tidb/ddl/all_schema_versions/<ddl_id>`。
 - **`load_schema_in_loop`（`domain.go:1138-1203`）事件循环**：
   - `ticker = schema_lease / 2`（默认 `22.5s`）；
@@ -258,48 +269,53 @@ PoC 原型仅实现 8/12 个 validator 函数并略去 delta 历史队列。`cra
   - 每次循环唤醒后触发 `refresh_mdl_check_table_info()` 并尝试非阻塞通知 `mdl_check_ch`（Part 2e）。
 - **`reload` 失败语义（吸收 `#475`/`#483`）与 `loadInfoSchema` 超时**：
   - `reload` / `reload_at` 失败保留上一份合法 `InfoSchema`，将失败精确记录至 `DomainHealth` 状态（同步更新 `LoadSchemaCounter` 与 **`tidbrs_schema_healthy`**），并仅在"健康 ↔ 不健康"边沿切换时记 1 次 `WARN`/`INFO`（杜绝单语句风暴刷屏）；在 PoC 仍在线的过渡期，继续同步 `Registry::ported_reloaded`；
-  - `load_info_schema` 在构造 `KvSnapshot` 时通过 `snapshot.set_option(TiKVClientReadTimeout, 3000u64)` 对齐 Go `domain.go:301` 的 3 秒 TiKV 元数据读超时，在 `"in flashback progress"` 下按 `get_flashback_start_ts_from_error_msg` 解析时间并用 `200ms` 退避重试。
+  - `load_info_schema` 在构造 `KvSnapshot` 时通过 `snapshot.set_option(TiKVClientReadTimeout, 3000u64)` 对齐 Go `domain.go:301` 的 3 秒 TiKV 元数据读超时；`Reload` 在 `"in flashback progress"` 下按 `get_flashback_start_ts_from_error_msg` 解析时间并以 `version - 1` 原地重试 1 次（无退避）。
 - **`Domain::init` 启动安全检查（`domain.go:1384-1515`）**：
   - 初始化 etcd 客户端、生成并注册 `InfoSyncer`、初始化 `SchemaSyncer`；
+  - **单一所有权不变量（切流防双写）**：同一节点进程内仅允许 `--schema-sync-engine` 选定的一套引擎向 etcd 写入 `/tidb/server/info/<ddl_id>`、`/tidb/ddl/*`、`/tidb/server/minstartts/<ddl_id>` 与 `/tidb/server_id/<id>`；启用 `domain` 引擎时 `poc-domain` 严禁另建独立注册会话；
   - 启用 `EnableGlobalKill` 时对齐 Go `domain.go:1472-1482`：**`acquire_server_id` 失败为非致命**（打印 `ERROR "acquire serverID failed"`，置 `is_lost_connection_to_pd = true` 由 `serverIDKeeper` 后台重试，同时 accept 循环按 `#562` 拒绝客户端新连接）；但一旦 `acquire_server_id` 成功，紧随的 `info.store_server_info` 失败则**致命返回 `Err`**；
   - 执行首次 `Reload()`；若首载耗时超过 `schema_lease / 2`，按 Go `domain.go:1504-1513` 打 WARN 并立即二次 `Reload()` 确保 `latestSchemaExpire` 处于新鲜窗口。
   - **禁止选主启动硬断言（N11 §4.1）**：在 `Domain::init` / `Domain::start` 与类型系统层面，**`tidb-domain` 不构造任何 `OwnerManager` 实例，也不注册或竞选 `/tidb/ddl/fg/owner`、`/tidb/stats/owner`、`/tidb/bindinfo/owner` 或 AutoID 服务选举键**，启动构建阶段直接断言无任何选举任务/键句柄存在。
 
-#### 2.3.2 集群 5 条 Etcd Watch 路径统一治理
-将分散在不同模块的 etcd 监听收拢为 `EtcdClient` 复用连接下的事件通道，统一超时（2s/5s）、etcd TLS 配置传递（修复 `#539` 第 8 条未传 TLS 问题）与指数退避重连：
+#### 2.3.2 集群 3 条 Go 原生 Etcd Watch 与 1 条缓存辅助 Watch 统一治理
+将分散在不同模块的 etcd 监听收拢为单一 `EtcdClient` 复用连接下的事件通道，统一超时（2s/5s）、etcd TLS 配置传递（修复 `#539` 第 8 条未传 TLS 问题）与指数退避重连：
 
 | # | Etcd 键 / 前缀 | 触发动作 | 合并 / 兜底机制 | 所属模块 / 备注 |
 |---|---|---|---|---|
-| 1 | `/tidb/ddl/global_schema_version` | 驱动 `load_schema_in_loop` 执行增量 `Reload()` | `syncer.GlobalVersionCh`；`lease/2`（22.5s）定时兜底 | **Part 2c**（`EtcdSchemaSyncer`） |
-| 2 | `/tidb/privilege` | `LoadPrivilegeLoop` 重载 9 张表（8 张 `mysql.*` 权限表 + `mysql.global_variables` 的 `default_password_lifetime`） | **5ms 窗口最多 128 事件合并**（`batchReadMoreData`），跳过本机 `ServerID` 事件；`600s`（有 etcd）/ `300s`（无 etcd）定时兜底 | **Part 2c**（迁入 `crates/domain/src/privilege.rs`） |
-| 3 | `/tidb/sysvars` | `LoadSysVarCacheLoop` 重建 `mysql.global_variables` 与 `mysql.tidb` 缓存，同时向 `PrivilegeSync` 广播刷新 `default_password_lifetime` | Watch 关闭报 `WatchClosed` 触发重建；1–30s 退避重连；`30s` 定时兜底。**合并当前 `sysvar_loader.rs` 与 `privilege_loader.rs` 中重复的两个 `/tidb/sysvars` watcher 为单一监听源** | **Part 2c**（迁入 `crates/domain/src/sysvar.rs`） |
-| 4 | `/tidb/ddl/all_schema_by_job_versions/` | 仅 DDL owner 监听各节点上报进度 | — | 归 **`X`**（tidb-rs 只写自身 `<job_id>/<ddl_id>`，不监听） |
-| 5 | `/tiflash/new_tiflash_compute_nodes` | 通知 TiFlash compute 节点列表变更 | — | 归 **`DEF.MPP`**（`WatchTiFlashComputeNodeChange` 不移植） |
+| 1 | `/tidb/ddl/global_schema_version` | 驱动 `load_schema_in_loop` 执行增量 `Reload()` | `syncer.GlobalVersionCh`；`lease/2`（22.5s）定时兜底 | **Part 2c**（`EtcdSchemaSyncer`，Go 原生 Watch 1） |
+| 2 | `/tidb/privilege` | `LoadPrivilegeLoop` 重载 9 张表（8 张 `mysql.*` 权限表 + `mysql.global_variables` 的 `default_password_lifetime`） | **5ms 窗口最多 128 事件合并**（`batchReadMoreData`），跳过本机 `ServerID` 事件；`600s`（有 etcd）/ `300s`（无 etcd）定时兜底 | **Part 2c**（迁入 `crates/domain/src/privilege.rs`，Go 原生 Watch 2） |
+| 3 | `/tidb/sysvars` | `LoadSysVarCacheLoop` 重建 `mysql.global_variables` 与 `mysql.tidb` 缓存，同时向 `PrivilegeSync` 广播刷新 `default_password_lifetime` | Watch 关闭报 `WatchClosed` 触发重建；1–30s 退避重连；`30s` 定时兜底。**合并当前 `sysvar_loader.rs` 与 `privilege_loader.rs` 中重复的两个 `/tidb/sysvars` watcher 为单一监听源** | **Part 2c**（迁入 `crates/domain/src/sysvar.rs`，Go 原生 Watch 3） |
+| 4 | `/tidb/ddl/fg/owner`（前缀） | **`tidb-rs` 缓存辅助 watch**：维护内存缓存 `ddl_owner_server_id` 供同步 `GetDDLOwnerFn` 零阻塞读取（替代 Go 每次查询阻塞访问 etcd） | `WithFirstCreate()` + `splitOwnerValues` 映射 `GetAllServerInfo`；带周期校正兜底 | **Part 2b / 2c**（`InfoSyncer` 缓存助手，见 §1.4 #9） |
+
+> 说明：Go 中还有两类只读节点**不监听**的 etcd watch：(a) `/tidb/ddl/all_schema_by_job_versions/` 在 Go 中仅由 **DDL owner** 监听（`syncer.go:438` `SyncJobSchemaVerLoop`），只读节点仅写 `<job_id>/<ddl_id>` 不 watch 该前缀；(b) `/tiflash/new_tiflash_compute_nodes` 属 **`DEF.MPP`**（`WatchTiFlashComputeNodeChange` 不移植）。因此 `tidb-rs` 实际维护 **3 条 Go 原生 Watch + 1 条缓存辅助 Watch**。
 
 #### 2.3.3 辅助后台循环与方法迁入 `crates/domain`（含 `domain_sysvars.go`）
 1. **`SysVarSync` 迁入**：
-   - `Domain` 直接持有 `Arc<SysVarCache>`（通过 `ArcSwap` 或 `RwLock` 暴露只读无锁访问），实现 `Domain::get_session_cache()` 与 `Domain::get_global_var(name)`（`sysvar_cache.go:60-84`），移除 `poc_session` 中的 `ClusterGlobals` 胶水中转并解除 `newstack.rs` `get_tidb_table_value` 胶水。
+   - `Domain` 直接持有 `Arc<SysVarCache>`（通过 `ArcSwap` 暴露只读无锁访问），实现 `Domain::get_session_cache()` 与 `Domain::get_global_var(name)`（`sysvar_cache.go:60-84`），移除 `poc_session` 中的 `ClusterGlobals` 胶水中转并解除 `newstack.rs` `get_tidb_table_value` 胶水。
    - 保持 `#542` 5 个只读全局内存/OOM 原子量白名单实时同步：`tidb_server_memory_limit`、`tidb_server_memory_limit_sess_min_size`、`tidb_mem_oom_action`、`tidb_enable_tmp_storage_on_oom`、`tidb_query_log_max_len`。
    - 对照 `pkg/domain/domain_sysvars.go:36-169` 的 10 个函数分类挂载：
      - **接入（只读/本地生效，8 个）**：`init_domain_sysvars` 注册钩子；`set_pd_client_dynamic_option`（同步更新 `tidb_tso_client_batch_max_wait_time`、`tidb_enable_tso_follower_proxy`、**`pd_enable_follower_handle_region`**、`tidb_tso_client_rpc_mode`、`tidb_enable_batch_query_region` 至 `tidb-store` PD/TSO client，不支持参数按现有契约显式报错）；`set_global_resource_control`；`set_low_resolution_tso_update_interval`（转给 `tidb-store` oracle 周期设置）；`update_pd_client`；`get_external_timestamp`（只读查询 PD）；`change_pd_metadata_circuit_breaker_error_rate_threshold_ratio`；`set_stats_cache_capacity`（未启用统计模块时安全 no-op）。
-     - **写围栏（归 `X`，2 个）**：`set_external_timestamp`、`change_schema_cache_size`（需写 PD 或写 TiKV `Mutator`，只读节点禁止本地执行，保持 `SET GLOBAL` 拒绝/围栏）。
+     - **写围栏与同型拆分（2 个归 `(D)`/`X`）**：`set_external_timestamp`（写 PD，归 `X`）；`change_schema_cache_size`（`domain_sysvars.go:153-163`）按与 `SwitchMDL` 相同的拆分方式处理——**只读节点仅随 `SysVarCache::rebuild` 在本地调用 `info_cache.data.set_cache_capacity(size)`（`domain_sysvars.go:161`）动态调整 `InfoSchema` 表缓存容量，绝不执行前半段的 TiKV `meta.Mutator::set_schema_cache_size` 写入事务**（写入半边保持在 `(D)`/`X` 并拒绝局部 `SET GLOBAL` 写入）。
    - 跟进 `#537` 中的 `SwitchMDL`（`tidb_enable_metadata_lock`）：只在 `SysVarCache::rebuild` 检测到集群变化时更新本地只读 `EnableMDL` 原子量并唤醒 `mdlCheckCh`，**绝不**写 TiKV meta。
 2. **`PrivilegeSync` 迁入**：迁入 `crates/domain/src/privilege.rs`，实现 `Domain::load_privilege_loop`、`decode_privilege_event`、`batch_read_more_data`、`priv_reload_event`、`privilege_handle`（`domain.go:1891-2032,2152`），保留 `#480` 首载失败即退出（fail-closed）规则，并在 decode 时使用 `Domain::server_id()` 跳过本机自发事件，接入指标 `tidb_domain_load_privilege_total`。
 3. **`ServerIdLease` 迁入（源自 `#562`）**：迁入 `crates/domain/src/server_id.rs`，完整接管 `ServerID`、`IsLostConnectionToPD`、`NextConnID`、`ReleaseConnID`（借用 `tidb-sessionctx::globalconn`）、`init_by_ldflags_for_global_kill`（L2 no-op）、`retrieve_server_id_session`、`acquire_server_id`、`release_server_id`、`propose_server_id`、`refresh_server_id_ttl`、`server_id_keeper`（12h TTL / 5m keepalive / 10s 重试 / 6h 失联全断连 / accept 拒连）。
-4. **`closestReplicaReadCheckLoop`（`domain.go:1622-1746`）**：每 `10s` 查询 PD store 标签判断当前节点的 `zone` 是否存在 alive TiKV，供 `tidb_replica_read = 'closest-adaptive'` 使用（与 `tidb-store` 对接）。
+4. **`closestReplicaReadCheckLoop` / `checkReplicaRead` 暂缓归属（`N11 D10`）**：因 `N11 D10` 当前对非 `leader` 的 `tidb_replica_read`（含 `closest-adaptive`）明确采取暂不支持/报错策略，这两个函数（`domain.go:1622-1746`）随 `N11 D10` 与 `tidb-store` 副本选择能力一并延后（计入 §1.2 `(D)`），不在 Part 2c 虚装或空转。
 5. **其余 `domain.go` `(C)` 生命周期与看门狗接口**：接入 `SysProcesses.{track, untrack, get_sys_process_list, kill_sys_process}`、`SysProcTracker`、`ExpensiveQueryHandle` / `MemoryUsageAlarmHandle` / `ServerMemoryLimitHandle` 访问与注册、`ExpiredTimeStamp4PC` / `SetExpiredTimeStamp4PC`、`GetScope`、`SetOnClose` 与 `deferFn.{add, check}`（在 `load_schema_in_loop` tick 后触发 `check`）。
-6. **边界桩解除（Part 2c）**：在 `SessionShared` 接入 `Arc<Domain>` 后，正式解除 `SessionCore::get_domain`（`session.rs:962`）、`get_snapshot_info_schema`（`session.rs:998`）、`try_lock_mdl_inner`（`preprocess.rs:1164`）、`check_not_in_repair`（`preprocess.rs:1030`，恒返回未启用 repair）与 `GetLatestIndexInfo`（`point_get_plan.rs:1200,1216` 及联动 `planbuilder.rs:771-777` 的同步回调注入）。
+6. **边界桩解除（Part 2c）**：在 `SessionShared` 接入 `Arc<dyn DomainAccessor>` 与 `tidb-sessiontxn` 接入 `SnapshotSchemaProvider` 后，正式解除 `SessionCore::get_domain`、`get_snapshot_info_schema`、`try_lock_mdl_inner`、`check_not_in_repair`（恒返回未启用 repair）、`GetLatestIndexInfo`（`point_get_plan::check_tbl_index_for_point_plan` 及联动 `planbuilder::get_possible_access_paths` `blocked-by:D10.2`，通过 `SessionContext` 返回 `tidb_model::TableInfo` 同步回调并含并发 DDL miss 重试保护）与 `ClusterGlobals::get_tidb_table_value`。
 
-#### 2.3.4 `Domain::Close` 优雅停机 5 步严格时序
-严格对齐 Go `pkg/domain/domain.go:1254-1321` 与 `#542` `runtime-control.md:347-353`，停机顺序禁止颠倒（核心原则：**先摘 etcd 注册让集群 DDL Owner 立即不再等待本节点，再排空并终止客户端连接，最后停止看门狗与控制面运行时**）：
+#### 2.3.4 严格对齐 Go 原生优雅停机 5 步时序
+全面采用 Go TiDB v8.5.8 原生停机序（`cmd/tidb-server/main.go:327-334, 915-932` & `pkg/domain/domain.go:1254-1321`，已同步更新 `#545` [runtime-control.md](../exceptions/N3-A1-concurrency-memory/runtime-control.md) §3.6），因此该顺序不再属于需负责人裁决的 Go 偏离项：
 
-1. **Step 1（摘流与停对外探针）**：置节点 `shutting-down`（`/status` 健康检查返回不健康），停止 HTTP `/status` 与 gRPC status-port 服务（等待至多 `5s`），停止 TCP listener 接收新连接。
-2. **Step 2（停止同步循环并显式清除 etcd 成员身份）**：
-   - 取消各同步任务 exit 令牌并等待 `loadSchemaInLoop`、`mdlCheckLoop`、`LoadPrivilegeLoop`、`LoadSysVarCacheLoop`、`infoSyncerKeeper`、`topologySyncerKeeper`、`serverIDKeeper`、`closestReplicaReadCheckLoop` 退出；
-   - 显式从 etcd 撤销/删除 `/tidb/server/info/<ddl_id>`、`/tidb/server/minstartts/<ddl_id>`、`/tidb/ddl/all_schema_versions/<ddl_id>`、`/tidb/server_id/<server_id>`（以及启用时的 `/topology/tidb/<ip>:<listening_port>/ttl`），确保 DDL Owner 立刻将本节点移出等待集合，不会因本机关闭慢而卡住集群 DDL。
-3. **Step 3（排空与强杀客户端连接）**：`Server::serve` 排空活跃语句（≤ `15s`）并对未结束连接调用 `KillAllConnections()`（≤ `1s`），期间内存/慢查询看门狗仍在运行防止排空阶段 OOM。
-4. **Step 4（关闭后台看门狗与存储状态任务）**：停止 `ExpensiveQueryHandle`、`ServerMemoryLimitHandle`（等待 join）、`StoreLiveness`、`planCache*` 协程与 `onClose` 回调。
-5. **Step 5（释放基础设施）**：关闭 `EtcdClient`、Drop 控制面 `ctrl_kv`、调用 `ControlRuntime::shutdown_timeout(5s)`，打印 `INFO "domain closed"`（`take time`）后 `tidb_log::sync()` 退出进程。
+1. **Step 1（停接入与对外探针，`svr.Close()`）**：收到退出信号后置节点 `shutting-down`，立即关闭 TCP listener 停止接受新 SQL 连接，并停止 HTTP `/status` 与 status-port gRPC 服务（等待至多 `5s`）。
+2. **Step 2（排空与强杀客户端连接，保持 etcd 成员活性，`DrainClients` → `KillAllConnections`）**：
+   - `Server::serve` 执行 `DrainClients`（≤ `15s`）与 `KillSysProcesses()` / `KillAllConnections()`（≤ `1s`）；
+   - **关键不变量**：在全部客户端连接彻底退出之前，**必须保持 `/tidb/server/info/<ddl_id>`、`/tidb/server/minstartts/<ddl_id>`、`/tidb/ddl/all_schema_versions/<ddl_id>`、`mdlCheckLoop` 与 `/tidb/server_id/<id>` 全部存活**！原因有三：(i) 若先从 etcd 摘除节点而排空期仍有长达 ≤ 15s 的语句未结束，DDL owner 会提前推进 `DROP INDEX`/`DROP COLUMN` 破坏在途事务的一致性；(ii) 若先删 `minstartts`，GC Worker 可能越过排空查询的 `start_ts` 引发 `9006`；(iii) 若连接尚存时释放 `/tidb/server_id/<id>`，新节点重用同一 `server_id` 将导致跨节点 `KILL` 误杀。
+3. **Step 3（停止运行时看门狗）**：客户端连接全部退出、`Server::serve` 返回后，停止并 join `ExpensiveQueryHandle` 与 `ServerMemoryLimitHandle`。
+4. **Step 4（`Domain::Close()` 停止同步循环并撤销集群状态）**：
+   - 严格对齐 `pkg/domain/domain.go:1254-1321`：**`Domain::Close` 绝不触碰 listener 或客户端连接**；
+   - 取消各同步协程并 wait 退出（`loadSchemaInLoop`、`mdlCheckLoop`、`LoadPrivilegeLoop`、`LoadSysVarCacheLoop`、`infoSyncerKeeper`、`topologySyncerKeeper`、`serverIDKeeper`）；
+   - 显式调用 `InfoSyncer::remove_server_info()`（删除 `/tidb/server/info/<ddl_id>`）、`InfoSyncer::remove_min_start_ts()`（删除 `/tidb/server/minstartts/<ddl_id>`）、撤销 schema syncer etcd session lease（及删除 `/tidb/ddl/all_schema_versions/<ddl_id>`）、调用 `release_server_id()`（撤销 `/tidb/server_id/<id>` lease 并删除键，含启用时的 `/topology/tidb/.../ttl`）、执行 `onClose` 并打 `INFO "domain closed"`。
+5. **Step 5（释放基础设施）**：停止 `StoreLiveness`、关闭 `EtcdClient`、Drop 控制面 `ctrl_kv`、调用 `ControlRuntime::shutdown_timeout(5s)`、析构 `ExecPool` 并 `tidb_log::sync()` 退出。（注：当前 `main` 中 `#562` 落地在 `crates/poc/server/src/main.rs` 停机回调的先退 etcd 再排空顺序将在 Phase 2 / cutover 统一改回本 5 步 Go 原生时序。）
 
 ---
 
@@ -310,45 +326,44 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 | 层级 | 检测位置 | 触发条件 | 动作与用户/集群影响 | 指标与错误码 |
 |---|---|---|---|---|
 | **L1：全局基线告警（仅告警）** | 启动与每轮 `Reload` / `InfoSync` | `mysql.tidb.tidb_server_version > 232`（`currentBootstrapVersion = version232`, `bootstrap.go:1323`），或 `/tidb/server/info/*` 中对端存在高于 `v8.5.x` 大版本的 `version` | **继续正常服务，不拒绝**。同一大版本的 patch 升级也可能递增 bootstrap 版本号；节点真正的语法/结构不兼容由 L2–L4 精确拦截 | Gauge `tidbrs_unknown_metadata{kind="bootstrap"} = 1`（对端为 `{kind="peer"}`）；进程内去重 `WARN` |
-| **L2：未知 DDL Diff（节点级拒服）** | `Domain::try_load_schema_diffs` 与 **`load_info_schema`**（`crates/domain/src/domain.rs:293-321`） | 开启 `Builder::set_refuse_unknown_actions(true)`（`crates/infoschema/src/builder.rs:160`）后，`ApplyDiff` 遇到不在 `model.ActionMap` 中的 `diff.type_` 返回未知动作拒绝错误 | **关键不变量：`load_info_schema` 严禁把未知 diff 错误吞并回退全量加载！**<br>1. `crates/domain/src/domain.rs:314-316` 目前对 `try_load_schema_diffs` 的**任何**错误均打 `ERROR` 后回退 `fetch_all_schemas_with_tables`；Part 2d 必须为未知 `SchemaDiff.Type` 引入可辨识的错误标记/变体（如 `UnknownSchemaDiffAction(ActionType)`），使 `load_info_schema` **立即返回 `Err` 不回退**并向上冒泡至 `Reload` / `loadSchemaInLoop`；<br>2. 触发节点级拒服：停止新语句准入，所有请求返回明确错误（推荐 **`1105 (HY000)`** `"tidb-rs v8.5.8 cannot read metadata written by a newer TiDB: unknown schema diff type ..."`）；<br>3. **主动注销 `/tidb/server/info/<ddl_id>` 并撤销 lease**：防止当前只读节点在拒服期间不上报新版本号而无限期卡死集群 DDL Owner（`WaitVersionSynced`）；<br>4. 后台低频探测，如升级被回滚恢复后再自动重连 | `ERROR` 日志；Gauge `tidbrs_unknown_metadata{kind="diff"} = 1` |
-| **L3：表元数据不兼容（表级拒服）** | `Domain::load_info_schema` 全量表列表与 `try_load_schema_diffs` / `loadTableInfo`（`InfoSchemaV2` reload/回填路径） | • `table_info.version > 5`（`CurrLatestTableInfoVersion = 5`, `pkg/meta/model/table.go:85`）；或<br>• `tidb-model`（`D06.1`）在 **reload 严格 JSON 模式**下检测到未知字段 | **精准隔离到单表，其余表照常服务**：<br>1. 为该 `table_id` / `(db, table)` 存入不可用占位错误标记（不将该表写入可用缓存，亦不退化为 `1146 Table doesn't exist`）；<br>2. 仅访问该表的 SQL 返回明确错误（推荐 **`1105 (HY000)`**，消息模板 `"tidb-rs v8.5.8 cannot read metadata written by a newer TiDB: incompatible table metadata for <db>.<table> (version <v>)"` 或未知字段明细，随 N11 D7 定案）；不访问该表的其他库表零影响；<br>3. 本节点照常上报其余版本的 DDL ACK，不无故离线 | `ERROR` 日志（按 `(table_id, version)` 去重 1 次）；Gauge `tidbrs_unknown_metadata{kind="table"}` **记录当前受影响的不兼容表总数（`> 0` 即触发告警）** |
-| **L4：核心系统表结构不兼容（节点级拒服）** | `SysVarSync`（`mysql.global_variables`, `mysql.tidb`）、`PrivilegeSync`（8 张 `mysql.*` 权限表）、`mdlCheckLoop`（`mysql.tidb_mdl_info`）与系统表读取 | 区分两类异常：<br>• **瞬时读错/网络抖动**（遵循 `#539 §8.3`）：保留上一份有效快照（或启动首载失败保持 `tidbrs_sysvar_cache_loaded = 0` 不终止服务）；<br>• **真正系统表架构不兼容**：上述核心系统表本身出现 `TableInfo.Version > 5`、严格 JSON 未知字段、或必需列缺失/核心列类型无法解码（无关 `mysql.*` 表忽略） | **真正元数据不兼容触发节点级拒服并注销 etcd（N11 §4.3，在 Phase 3 退役 PoC 前后语义一致）**：<br>1. 保留启动期 `mysql.user` 等权限表首载失败立即中止启动的 fail-closed 策略（`#480`）；<br>2. 运行期检测到上述核心系统表架构或必需列不兼容时，因无法安全执行权限验证、全局变量同步或旧事务 MDL 检查，统一触发**节点级拒服（报 `1105 (HY000)`）+ 注销 etcd 注册键 + 停止准入**，绝不带着破损的系统表或未知 MDL 协议继续对外提供服务 | `ERROR` 日志；Gauge `tidbrs_unknown_metadata{kind="systable"} = 1` |
+| **L2：未知 DDL Diff 与一致全量重载守卫（节点级拒服）** | `Domain::try_load_schema_diffs` 与 **`load_info_schema`**（`crates/domain/src/domain.rs:293-322`） | 开启 `Builder::set_refuse_unknown_actions(true)`（`crates/infoschema/src/builder.rs:160`）后，`ApplyDiff` 遇到不在 `model.ActionMap` 中的 `diff.type_` 返回 `UnknownSchemaDiffAction(ActionType)` | **消除回退漏洞且保证回滚自愈（统一 L2 + 冷启动 + `gap >= 10000` 行为）**：<br>1. **禁止回退宽松全量加载**：`crates/domain/src/domain.rs:314-316` 目前对 `try_load_schema_diffs` 的任何 `Err` 均退回普通 `fetch_all_schemas_with_tables`；Part 2d 必须显式识别 `UnknownSchemaDiffAction` 错误，**禁止静默走普通回退全量加载**；<br>2. **触发严格全量重检（Strict Full Reload）**：无论触发源是未知 `SchemaDiff.Type`、冷启动 `Init`、`Syncer::Restart` 还是 `needed - current >= 10000` 大版本差，统一执行开启 L3 `TableInfo.Version > 5` + `strict_meta_decode` 与 L4 核心系统表检查的**严格全量加载**；<br>   - 若严格全量通过（例如触发未知 diff 的表随后被删除，或高版本集群兼容回滚、现存活跃对象全部可安全解码，解决"未知 diff 滞留历史窗口导致节点无法自愈"的矛盾）：刷新至干净 schema、记 `WARN` 跳过该历史 diff 并继续/恢复服务；<br>   - 若严格全量仍失败（集群仍存在未知表结构/系统表不兼容，或无法确认安全）：立即触发**节点级拒服**！<br>3. **节点级拒服动作**：停止新语句准入，请求返回明确错误 **`1105 (HY000)`**（`"tidb-rs v8.5.8 cannot read metadata written by a newer TiDB: ..."`），**同时撤销 `/tidb/server/info/<ddl_id>` 租约与 syncer etcd session**（防止在拒服期间卡死集群 DDL `WaitVersionSynced`）；后台低频重跑严格全量探测，直至通过后自动重注册恢复 | `ERROR` 日志；Gauge `tidbrs_unknown_metadata{kind="diff"} = 1` |
+| **L3：表元数据不兼容（表级拒服）** | `Domain::load_info_schema` 全量表列表与 `try_load_schema_diffs` / `loadTableInfo`（`InfoSchemaV2` reload/回填路径） | • `table_info.version > 5`（`CurrLatestTableInfoVersion = 5`, `pkg/meta/model/table.go:85`）；或<br>• `tidb-model`（`D06.1`）在 **reload 严格 JSON 模式**下检测到不兼容未知字段 | **精准隔离到单表，其余表照常服务**：<br>1. 为该 `table_id` / `(db, table)` 存入不可用占位错误标记（不将该表写入可用缓存，亦不退化为 `1146 Table doesn't exist`）；<br>2. 仅访问该表的 SQL 返回明确错误 **`1105 (HY000)`**（消息模板 `"tidb-rs v8.5.8 cannot read metadata written by a newer TiDB: incompatible table metadata for <db>.<table> (version <v>)"` 或未知字段明细）；不访问该表的其他库表零影响；<br>3. 本节点照常上报其余版本的 DDL ACK，不无故离线 | `ERROR` 日志（按 `(table_id, version)` 去重 1 次）；Gauge `tidbrs_unknown_metadata{kind="table"}` **记录当前受影响的不兼容表总数（`> 0` 即触发告警）** |
+| **L4：核心系统表结构不兼容（节点级拒服）** | `SysVarSync`（`mysql.global_variables`, `mysql.tidb`）、`PrivilegeSync`（8 张 `mysql.*` 权限表）、`mdlCheckLoop`（`mysql.tidb_mdl_info`）与严格全量重检 | 区分两类异常：<br>• **瞬时读错/网络抖动**（遵循 `#539 §8.3`）：保留上一份有效快照（或启动首载失败保持 `tidbrs_sysvar_cache_loaded = 0` 不终止服务）；<br>• **真正系统表架构不兼容**：上述核心系统表本身出现 `TableInfo.Version > 5`、严格 JSON 不兼容未知字段、或必需列缺失/核心列类型无法解码（无关 `mysql.*` 表按 L3 隔离，不误杀节点） | **真正元数据不兼容触发节点级拒服并注销全部 etcd 租约（N11 §4.3，在 Phase 3 退役 PoC 前后语义一致）**：<br>1. 保留启动期 `mysql.user` 等权限表首载失败立即中止启动的 fail-closed 策略（`#480`）；<br>2. 运行期检测到上述核心系统表架构或必需列不兼容时，因无法安全执行权限验证、全局变量同步或旧事务 MDL 检查，统一触发**节点级拒服（报 `1105 (HY000)`）+ 同时撤销 `/tidb/server/info/<ddl_id>` 与 syncer etcd session + 停止准入**，绝不带着破损的系统表或未知 MDL 协议继续对外提供服务 | `ERROR` 日志；Gauge `tidbrs_unknown_metadata{kind="systable"} = 1` |
 
-**L3 JSON 严格解码的技术实现界限（不破坏 `D06.1` / `D06.3` L1 测试）**：
-- `crates/base/src/gostd/json.rs:910-934` 中 `Decoder::object_promoted` 是所有 `tidb-model` `decode_json` 的唯一入口（每个生成的结构体都传递精确 `Self::JSON_FIELDS`）。
-- 在 `D06.1` 为 `Decoder` 新增 `disallow_unknown_fields: bool`（默认 `false`）及 `unmarshal_json_strict` 方法；在 `tidb-infoschema::meta::Mutator` 增加只读标志 `strict_meta_decode: bool`（默认 `false`）。
-- **仅在 `Domain` 发起的元数据加载与 SIEVE `load_table_info` 时置 `strict_meta_decode = true`**；普通单元测试与 `D06.3` govec 向量回放继续使用默认宽松模式，确保 L1 与 1,760 条 `govec_infoschema` 向量零回归。
-- 注意在实装 L3 严格 JSON 前需先用真实 TiDB v8.5.8 集群（含分区、Placement Policy、TTL、TiFlash 副本、外键等全特性表）验证 `crates/model/src/types_gen.rs` 与 v8.5.8 导出 JSON 的字段全集无遗漏，再开启严格拒绝。
+**L3/L4 严格 JSON 解码技术界限与小版本（Patch Upgrade）可用性风险缓解**：
+- **技术机制**：`crates/base/src/gostd/json.rs:910-934` 中 `Decoder::object_promoted` 是 `tidb-model` `decode_json` 的唯一入口（传入精确 `Self::JSON_FIELDS`）。在 `D06.1` 为 `Decoder` 新增严格开关及 `unmarshal_json_strict`，在 `tidb-infoschema::meta::Mutator` 增加 `strict_meta_decode: bool`（默认 `false`），**仅在 `Domain` 元数据加载与 SIEVE `load_table_info` 置 `true`**；普通单元测试、`D06.3` 1,760 条 `govec_infoschema` 向量与 **对端 `ServerInfo` JSON 解码**继续维持宽松模式，确保零误杀与零回归。
+- **v8.5.x 小版本升级可用性风险（必审点，已同步写入 §7.1 D7）**：Go TiDB 结构体序列化字段绝大多数**未标 `omitempty`**；即使是同大版本的 v8.5.x 小补丁发布，只要上游为某张权限/系统表结构或内部结构新增一个默认关/零值的字段，序列化进 `TableInfo` JSON 时就会显式出现该新字段的**零值**（`false`、`0`、`""`、`null`、`[]`、`{}`）。若 L4 对所有未知字段一律无条件节点级拒服，同大版本的一次例行 patch `mysql.user` ALTER 就可能令全部 `tidb-rs` 节点集体停服！因此本 spec 建议（随 §7.1 `D7` 由负责人拍板）：在 `unmarshal_json_strict` 中增加**"零值容忍"策略**——仅当未知字段的值为**非零/非空语义（可能开启了 `tidb-rs` 不懂的新语义）**时才拒绝（L3 拒表 / L4 拒节点），对仅携带 JSON 零值（`null`/`0`/`""`/`false`/`[]`/`{}`）的未知字段仅打去重 `WARN` 放行，兼顾安全性与同版本补丁滚动升级的高可用；并在实装前用真实 TiDB v8.5.8 导出全特性表做全字段零误报基线校验。
 
 ---
 
-### 2.5 Part 2e：新栈元数据锁（MDL）上报循环（`#252` / `#549` / `VS1-14m`）
+### 2.5 Part 2e：新栈与 PoC 双轨 MDL 合并上报循环（`#252` / `#549` / `VS1-14m`）
 
-**目标**：打通 Go `refreshMDLCheckTableInfo`（`domain.go:1019-1054`）与 `mdlCheckLoop`（`domain.go:1056-1136`），正式接管节点全部活跃 MDL 锁的集群上报，解除 `crates/session/src/session.rs:2053-2108` 的桩。
+**目标**：打通 Go `refreshMDLCheckTableInfo`（`domain.go:1019-1054`）、`mdlCheckLoop`（`domain.go:1056-1136`）与只读 `MinJobIDRefresher`（`pkg/ddl/systable/min_job_id.go:40-73`），正式接管节点全部活跃 MDL 锁的集群上报，消除 `crates/session/src/session.rs` 中 `report_metadata_locks` 与 `init_mdl_variable` 桩并启用 `remove_lock_ddl_jobs` 长阻塞日志。
 
-1. **`InitMDLVariable` 启动读取（解除 `init_mdl_variable` 桩）**：
+1. **`InitMDLVariable` 启动读取（解除 `session.rs::init_mdl_variable` 桩）**：
    - 在 `Domain::init` 期间经 `tidb_infoschema::meta::Mutator` 读取 TiKV meta 键 `MetadataLock`（对应 Go `meta.GetMetadataLock`）。
    - 若键已存在，同步更新全局 `EnableMDL` 原子量；若不存在（只读节点严禁写 meta），维持默认值并记录告警。
-2. **`refresh_mdl_check_table_info`（无 Restricted SQL 依赖实现）**：
-   - Go 原版通过 `sysSessionPool` 执行 `SELECT job_id, version, table_ids FROM mysql.tidb_mdl_info WHERE job_id >= %d AND version <= %d`。
-   - `tidb-domain` 位于 rank 12（不能依赖 `tidb-executor`），按与 `privilege_loader` 相同的只读路径，在当前加载的 `InfoSchema` 下取新 TSO 快照，经 `tidb-tablecodec` 直接解码 `mysql.tidb_mdl_info` 记录行（过滤 `version <= domain_schema_ver`，其中 `min_job_id` 在不跑 DDL owner 的只读节点取 `0` 或保留缓存历史界），更新内部 `MdlCheckTableInfo { newest_ver, jobs_ver_map, jobs_ids_map }`。该路径不仅符合层级约束，还能同步接受 `Part 2d` L4 对 `mysql.tidb_mdl_info` 列结构的校验。
+2. **`MinJobIDRefresher` 与 `refresh_mdl_check_table_info`（无 `min_job_id=0` 硬编码、无 Restricted SQL 依赖）**：
+   - Go 原版通过 `MinJobIDRefresher`（`pkg/ddl/systable/min_job_id.go:40-73`、`manager.go:128-145`）后台每 `10s` 查询 `MIN(job_id) FROM mysql.tidb_ddl_job WHERE job_id >= prev_min` 以免扫描已被删除的大量历史任务；再由 `refreshMDLCheckTableInfo` 查 `mysql.tidb_mdl_info WHERE job_id >= %d AND version <= %d`。
+   - **不可长期硬编码 `min_job_id = 0`**：硬编码 `0` 会导致随运行时间推移不断全扫/解析并缓存历史死区行，且可能向 `/tidb/ddl/all_schema_by_job_versions/` 写入带不掉租约的无用残留键。`tidb-domain`（rank 12，不能依赖 `tidb-executor`）与 `privilege_loader` 同样采用 **`tidb-tablecodec` 只读直解路径**，在 `ControlRuntime` 实现只读版 `MinJobIDRefresher`（每 `10s` Seek `mysql.tidb_ddl_job` 中 `>= prev_min` 的最小有效 `job_id`，`curr_min = max(curr_min, next_min)`；若表无活跃行则结合 `job_id` 单调上界推进），随后在当前 `InfoSchema` 下取新 TSO 快照直读 `mysql.tidb_mdl_info`（过滤 `job_id >= min_job_id && version <= domain_schema_ver`），更新 `MdlCheckTableInfo { newest_ver, jobs_ver_map, jobs_ids_map }` 并同步接受 Part 2d L4 列结构检查。
 3. **`mdl_check_loop`（`50ms` tick + `mdlCheckCh` 事件驱动）**：
    - 当 `!EnableMDL.load()` 时跳过检查（节点在 `reload` 后走 `EtcdSchemaSyncer::update_self_version` 写带 lease 的 `/tidb/ddl/all_schema_versions/<ddl_id>`）。
-   - 当 `EnableMDL.load() == true` 时，检查 `newest_ver > save_max_schema_ver || job_need_to_sync`；若本机 `jobs_ver_map` 非空，拷贝工作集并调用 **`SessionManager::check_old_running_txn(&mut jobs_ver_map, &jobs_ids_map)`**。
-   - `SessionManager::check_old_running_txn` 遍历全部活跃会话，对每个 `Session` 调 `tidb_session::session::remove_lock_ddl_jobs(vars, &mut job2ver, &job2ids, print_log)`（`crates/session/src/session.rs:2056`，去掉注释中的阻塞标记并启用 `elapsed_time > 1m` 的 INFO 与 DEBUG 阻塞日志）。
-   - 保留 `job_cache: HashMap<i64, i64>`（超 `1000` 条即清空），仅对不被任何本机旧事务阻塞的 job 写 `/tidb/ddl/all_schema_by_job_versions/<job_id>/<ddl_id>`（`PutKVToEtcdMono`，无 lease），按 D00.3 §4.4 输出 `"mdl gets lock, update self version to owner"` / `"mdl gets lock, update self version to owner failed"`。
-4. **与 `#252`（`go-gap` / `R13`）及 `#549` 第 1 条缺口的协调机制**：
-   - **明确 `R13` 不变**：新栈 `PREPARE` 与（后续接管的）显式事务继续登记 `RelatedTableForMDL`；autocommit 只读语句与 `EXECUTE` 继续不登记 MDL、读语句不查 schema lease。
-   - **关闭 `#549` 剩余唯一缺口（第 1 条 MDL 上报；`#550` 已提前解决其第 2 条 `minstartts`）**：在 `poc-session` 仍承接部分显式只读事务期间，`SessionManager` 在 `check_old_running_txn` 扫描时**同时纳入新栈 `tidb_session::Session` 的 `RelatedTableForMDL` 与 PoC 显式只读事务持有的 `(table_id -> schema_version)` 锁集**；待 `D12.12`（`BEGIN`/`COMMIT`）上线并退役 PoC 事务后，仅剩新栈会话单路集合。完成 `mdl_check_loop` 与统一汇总后，即可移除 `session.rs:2090` 的 `report_metadata_locks` 桩。
+   - 当 `EnableMDL.load() == true` 时，检查 `newest_ver > save_max_schema_ver || job_need_to_sync`；若本机 `jobs_ver_map` 非空，拷贝工作集并按以下 **Phase 2 双栈不变量**执行确认；
+   - 保留 `job_cache: HashMap<i64, i64>`（超 `1000` 条即清空），仅对不被任何本机旧事务阻塞且双栈版本均就绪的 job 写 `/tidb/ddl/all_schema_by_job_versions/<job_id>/<ddl_id>`（`PutKVToEtcdMono`，无 lease），按 `D00.3 §4.4` 输出 `"mdl gets lock, update self version to owner"` / `"mdl gets lock, update self version to owner failed"`。
+4. **Phase 2 双栈共存期 MDL 严格不变量（闭环 `#136`/`#475`/`#483`/`#549`）**：
+   在 PoC 仍在线且部分显式只读事务暂由 `poc-session` 承接的 Phase 2 过渡期内，`Domain::mdl_check_loop` **独占向 etcd 上报集群 MDL 版本**，且必须同时满足两条硬性不变量：
+   1. **双路锁扫描**：同时扫描并扣留阻塞——(a) **PoC 在途语句注册表**（`crates/poc/domain/src/registry.rs:635` `Registry::jobs_ready`，覆盖 PoC autocommit 语句与 PoC 显式只读事务锁集）与 (b) **新栈会话注册表** `tidb_sessionctx::session_mgr::SessionManager::check_old_running_txn`（在原有 `#562` `SessionManager` trait 上扩展，内部对每个 `Session` 调 `tidb_session::session::remove_lock_ddl_jobs`，覆盖新栈 `PREPARE` 及后续接管的显式事务；同时启用 `elapsed_time > 1m` 的 `INFO`/高频 `DEBUG` 长阻塞日志）；
+   2. **全活跃消费者版本齐平**：对任一 job（版本 `job.ver`），只有在 **本机所有活跃 schema 消费者**（即 PoC schema 缓存与 `Domain` `InfoCache` 两者）均已加载 `>= job.ver`，且上述双路均无旧版本事务/语句锁定相关表时，才允许向 `/tidb/ddl/all_schema_by_job_versions/<job_id>/<ddl_id>` 提交确认（同样地，在 `EnableMDL == false` 模式下，仅当 PoC `Registry::drained_below` 与 `Domain` 均已跨过旧版本后才推进 `/tidb/ddl/all_schema_versions/<ddl_id>`）。
+   - 待 `D12.12` 上线并进入 Phase 3 彻底退役 `poc-domain`/`poc-session` 后，双路自动收敛为 `SessionManager::check_old_running_txn` + `Domain::InfoCache` 单路集合。**保留 `R13` 不变**：新栈 autocommit 读与 `EXECUTE` 继续不登记 MDL、读语句不查 schema lease。
 
 ---
 
 ### 2.6 Part 2f：控制面运行时与元数据读隔离（`#542` Parts 2–4 & `#481` 可用性设计）
 
 #### 2.6.1 `ControlRuntime` 与专用 `ctrl_kv`（消除线程泄漏与数据面饿死）
-依据 `#542` / `#545` `runtime-control.md` §3.6（具体实现由 **`#542` Parts 2–4** 提供）：
+依据 `#542` / `#545` [runtime-control.md](../exceptions/N3-A1-concurrency-memory/runtime-control.md) §3.6（具体实现由 **`#542` Parts 2–4** 提供）：
 - `Domain::start` 显式接收控制面句柄 `ctrl_handle: &tokio::runtime::Handle`（绑定至 `tidb_runtime::ControlRuntime`，固定 `2` 线程 `tidb-rs-ctrl`）及控制面专用轻量 `ctrl_kv`（与业务 `KvClient` 隔离，对每个 TiKV store 仅建 1 条轻量 gRPC 连接，专供 TSO/元数据/系统表扫描使用），从而消除 `sysvar_loader.rs:89` 的独立 OS 线程和 `plan_cache.rs:73` 对 `Handle::current()` 的隐式捕获。
-- **迁入 `ControlRuntime` 的全部任务**：`load_schema_in_loop`、`mdl_check_loop`、`info_syncer_keeper`、`ddl_owner_watch_loop`、`topology_syncer_keeper`、`report_min_start_ts_loop`、`server_id_keeper`、`load_privilege_loop`、`load_sysvar_cache_loop`、`plan_cache_metrics_and_vars`、`plan_cache_evict_trigger`、`closest_replica_read_check_loop`、`safe_point_update_loop` 及 `InfoCache` GC 异步执行任务。
+- **迁入 `ControlRuntime` 的全部任务**：`load_schema_in_loop`、`mdl_check_loop`、`min_job_id_refresher`、`info_syncer_keeper`、`ddl_owner_watch_loop`、`topology_syncer_keeper`、`report_min_start_ts_loop`、`server_id_keeper`、`load_privilege_loop`、`load_sysvar_cache_loop`、`plan_cache_metrics_and_vars`、`plan_cache_evict_trigger`、`safe_point_update_loop` 及 `InfoCache` GC 异步执行任务。
 - **跨面隔离红线**：控制面任务严禁 `.await` 数据面执行器/会话 future，亦严禁跨 `.await` 持有数据面业务锁；所有结果通过 `ArcSwap`、无锁原子变量或极短无 `.await` 临界区传递给数据面读路径。
 
 #### 2.6.2 `#481` 第 2 项：Meta Region 读隔离方案设计（维护者可定，不改用户可见语义）
@@ -358,33 +373,36 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 |---|---|---|---|---|
 | **1. 高请求优先级 `CommandPri::High` + 独立 `RequestSource`（豁免 RU）** | `Domain` 元数据与内部系统读在 `ctx` 注入 `kv.InternalTxnMeta` / `InternalTxnPrivilege`；`client-go` 支持请求优先级但普通 meta `Snapshot` 仍未强制置最高优或全局配额白名单 | TiKV v8.5.8 原生支持 RPC `Priority::High`（优先调度进 Raft/gRPC 队列）与 `ResourceControlContext` 豁免 | 无元数据语义风险，与 Go DDL owner 100% 兼容 | **立刻采用（必选）**：在 `Domain::reload` / `load_table_info` / `PrivilegeSync` / `SysVarSync` 的快照 option 固定置 `Priority::High` 与内部 `RequestSource`，隔离业务租户流控/RU 限流排队。 |
 | **2. 45s lease 内短单次超时 + 快速退避重试** | Go `loadInfoSchema` 使用固定 `3s` read timeout（`domain.go:301`），`loadSchemaInLoop` 每 `22.5s` 轮询，若某次因慢节点等满长超时才失败，紧接着很快接近 `45s` lease 边界 | 全版本 TiKV 支持单次 RPC / KvGet 超时取消 | 若超时设得太短（如 `< 200ms`）在跨 AZ 或大规模全量扫描 `list_tables` 时可能误杀全量加载 | **立刻采用（分级超时）**：增量 `diff` 读与 `SchemaVersion` 探测采用短单次超时（如 `1s`）+ 抖动快速退避重试（`200ms → 500ms → 1s`），45s 租期可容纳数十次快速重试；全量加载（~100k–700k 表 `list_tables`）单独保持或放宽至 `3s–10s` 流式分页超时。 |
-| **3. Leader 繁忙时的 Follower Replica Read / Stale Read** | Go DDL 与 Domain schema 读固定走 Leader 普通快照读，以确保读到最新已提交版本 | TiKV v8.5.8 支持 `FollowerRead` / `Mixed` 与 `StaleRead`（基于 resolved-ts） | **两类核心风险**：<br>(a) **`FollowerRead` 无法绕过完全卡死的 Leader**：TiKV `FollowerRead` 在服务读之前**仍必须向 Raft Leader 发起 `ReadIndex` 确认**；因此若持有 meta region Leader 的 TiKV 被完全 `SIGSTOP` 或网络孤立，Follower `ReadIndex` 仍会一并卡住，**唯有 `StaleRead` 才能完全绕过 Leader（基于 follower resolved-ts 本地直接读）**；<br>(b) **Stale Read 风险**：etcd `/tidb/ddl/global_schema_version` 仅存整数版本号而不存提交时间戳，且在并发 DDL 窗口 `SchemaVersionKey` 更新可能伴随 diff 事务未完全提交，直接用外部估算 TS 执行 `StaleRead` 可能多退回 `v - 1` 或在 follower resolved-ts 尚未推进时报错退回 Leader | **谨慎分级回退**：主路径走 Leader 以保证实时一致性；**仅在连续短超时失败时**，按策略依次试探 `FollowerRead`（应对单机磁盘 I/O 或慢响应但尚能回 `ReadIndex` 的 Leader），若仍失败则维持原有退避等待直到切入 §2.6.3 降级（如果开启）。 |
+| **3. Leader 繁忙时的 Follower Replica Read / Stale Read** | Go DDL 与 Domain schema 读固定走 Leader 普通快照读，以确保读到最新已提交版本 | TiKV v8.5.8 支持 `FollowerRead` / `Mixed` 与 `StaleRead`（基于 resolved-ts） | **两类核心风险**：<br>(a) **`FollowerRead` 无法绕过完全卡死的 Leader**：TiKV `FollowerRead` 在服务读之前**仍必须向 Raft Leader 发起 `ReadIndex` 确认**；因此若持有 meta region Leader 的 TiKV 被完全 `SIGSTOP` 或网络孤立，Follower `ReadIndex` 仍会一并卡住，**唯有 `StaleRead` 才能完全绕过 Leader（基于 follower resolved-ts 本地直接读）**；<br>(b) **Stale Read 风险**：etcd `/tidb/ddl/global_schema_version` 仅存整数版本号而不存提交时间戳，且在并发 DDL 窗口 `SchemaVersionKey` 更新可能伴随 diff 事务未完全提交，直接用外部估算 TS 执行 `StaleRead` 可能多退回 `v - 1` 或在 follower resolved-ts 尚未推进时报错退回 Leader | **谨慎分级回退**：主路径走 Leader 以保证实时一致性；**仅在连续短超时失败时**，按策略依次试探 `FollowerRead`（应对单机磁盘 I/O 或慢响应但尚能回 `ReadIndex` 的 Leader），若仍失败则维持原有退避等待直到切入 §2.6.3 降级（如果获批启用）。 |
 | **4. 独立 gRPC 通道 `ctrl_kv` + `ControlRuntime`** | Go 的 `kv.Storage` 按 store 共用同一组 gRPC conn pool（受 `tikv-client` max connections 复用） | TiKV gRPC 服务端无限制接受每 TiDB 节点多一条 HTTP/2 连接（增加极微弱内存开销） | 无一致性风险；全节点仅增加**每 TiKV 1 条**控制面通道（`#545` 已定） | **立刻采用（必选）**：配合 `ControlRuntime`，彻底隔离数据面慢查询导致的 client-rust `BatchConn` 拥堵、TSO batch 排队和 tokio runtime 线程抢占（以 `T4b` `#481` 第 1 项实测前后对比验证）。 |
 
 **默认组合建议（维护者决定）**：默认启用 **1 + 2（分级短超时与快速重试）+ 4（`ControlRuntime` + `ctrl_kv`）**，并把 **3（连续失败后可控降级）** 作为 `Domain` 可配置读策略，经 `T4b` `#481` 第 1 项实测结果校准阈值。
 
-#### 2.6.3 `#481` 第 3 项：Schema Lease 失效后的只读自动 Stale Read 降级模式（需负责人决定）
-当前无论 PoC 退回 `ADR 0003`（`meta leader` 真死时会一起卡死）还是直接报 `8027`（可用性归零），均在 meta region 长时间失联时影响服务。本节提供可开关的**自动降级为只读 Stale Read 模式**供 §7.1 第 3 项决策：
+#### 2.6.3 `#481` 第 3 项：Schema Lease 失效后的只读自动 Stale Read 降级模式（受 `R13` 冲突与 GC 约束，需负责人决定）
 
-1. **安全不变量证明与严格读时间戳锁定（Old Schema + Old Snapshot）**：
+> **与已决裁决 `R13`（`#252`）的前置冲突说明**：
+> 在 Phase 3 PoC 退役后，按现行已决 `R13` 规则，**新栈只读语句完全不校验 schema lease（也不触发 `8027` 或 `ADR 0003` 回退，直接随 Go 行为取最新 TSO 与本机缓存 `InfoSchema` 执行）**。因此，若在 Phase 3 继续维持 `R13`，根本不存在"schema lease 过期后报错或回退 `ADR 0003`"的前提，也就不存在自动触发 stale read 降级的时机！
+> 结论：实施下述 `#481-D3` 选项 (b) 的**绝对前提**是负责人首先决定：**是否在 PoC 退役后为新栈只读路径新增 lease 健康度/过期门控（即修订 `R13`）**；该决定权完全属于负责人（`CONSTITUTION.md §9.1(b)`，见 §7.1 `N11 D4` / `#481-D3`）。
+
+若负责人决定在 lease 过期时启用受控自动 Stale Read 降级，必须严格满足以下 5 项安全不变量：
+
+1. **严格读时间戳锁定（Old Schema + Old Snapshot）**：
    - 假设节点上一次成功完成并验证通过的有效 schema 为 **`(V_safe, TS_safe)`** —— **`TS_safe` 必须是该次成功 `Reload` 自身所持有的快照 TSO**，**绝不能使用 `lease_expire_ts`**（因 `lease_expire_ts = TS_safe + lease - 1ms` 晚于校验时刻，期间集群可能已经提交不兼容 `V_safe` 的 DDL，例如删索引后写入的新行！）。
-   - 任何提交时间戳 **`<= TS_safe`** 的事务均严格发生在该次合法 schema 验证之前或当时，因此集群在 `TS_safe` 时刻持久化在 TiKV 中的数据与索引必然 100% 满足 `V_safe` 的结构定义（无任何漏索引或列编码不匹配风险）。
-2. **与其它特性的交互边界**：
-   - **MDL 与 `minstartts` 缺失问题（关键安全边界）**：节点在 etcd lease 失效并从 `/tidb/server/info` 摘除之后，**节点上的 `/tidb/server/minstartts/<ddl_id>` 也已随同租约一起被撤销删除！** 这意味着集群 GC Worker **不再**会为本节点的降级读卡住 safe point；因此降级模式的 GC 安全性**完全依赖本地 `SafePointCache` 校验 + `--schema-max-degrade-staleness` 窗口**。
+   - 任何时间戳 **`<= TS_safe`** 的事务均严格发生在该次合法 schema 验证之前或当时，因此集群在 `TS_safe` 时刻持久化在 TiKV 中的数据与索引必然 100% 满足 `V_safe` 的结构定义（无任何漏索引或列编码不匹配风险）。
+2. **明确区分 `45s` Schema Lease 与 `90s` Etcd Session 的 GC / DDL 边界**：
+   - **情形 A：仅 TiKV Meta Region 拥堵/失联、PD/Etcd 自身健康**：此时节点的 **etcd session 仍然有效**，节点**继续注册于 `/tidb/server/info/<ddl_id>` 并继续保持 `/tidb/server/minstartts/<ddl_id>` 上报活跃**，集群 DDL 仍在等待本节点且 GC safepoint 仍被本节点阻塞；一旦降级固定使用 `TS_safe`，`ReportMinStartTS` 也继续保护 `TS_safe`（直到超过 `tidb_gc_max_wait_time` 或主动退网）。
+   - **情形 B：Etcd Session 本身丢失（90s lease 失效或 L2/L4 主动注销）**：只有在 etcd session 失效之后，`/tidb/server/info/<ddl_id>` 与 `/tidb/server/minstartts/<ddl_id>` 才会从 etcd 消失、集群 DDL 与 GC Worker 才不再等待本节点。此时降级读的 GC 安全性完全依赖本地 `SafePointCache` + 下述动态安全上界。**严禁混淆 `45s` schema lease 与 `90s` etcd session 两种不同故障面**。
+3. **显式事务 `start_ts` 校验与特征交互**：
    - **用户显式时间点读（`tidb_snapshot`、`AS OF TIMESTAMP`、`tidb_read_staleness`）**：用户显式指定优先于自动降级，仍按用户参数执行并在超出 GC safepoint 时正常报 `9006`/`8055`。
-   - **显式只读事务（RR / Optimistic vs RC）**：
-     - 降级前已 `BEGIN` 的 **RR / Optimistic 事务**：其 `start_ts` 天然 `<= TS_safe`，在降级期间**可无缝继续读取同一事务快照直至结束**；
-     - 降级期间新发起的 **`BEGIN` / `autocommit`**：固定使用 `TS_safe`（或当需要严格保证可读时校验不晚于 `TS_safe`），并**强制禁用 `MaxTS` 点查优化**（因 `MaxTS` 会绕过 `TS_safe` 读到可能已删索引的最新写入，与 `V_safe` 冲突！）；**Pessimistic RC** 的后续语句语义要求实时最新 TSO，在降级期不可冒进取新 TS，必须显式拒绝或禁止开启新 RC 事务。
-3. **配置开关（默认关闭）**：
-   - 增加 `--schema-stale-degrade=false`（默认 `OFF`，未批准前不擅自改变可见语义）与最大滞后上限 `--schema-max-degrade-staleness=10m`（默认不超过典型 `tidb_gc_life_time`）。
-4. **用户与运维可观测性**：
-   - **SQL Warning**：在降级状态下执行的查询追加 1 条 Session Warning（`"schema lease expired, automatically reading stale snapshot"`）；
-   - **D00.3 统一日志**：进入与退出降级模式各记 1 条静态消息 `WARN`/`INFO`（结构化字段 `degraded_version`、`pinned_ts`、`reason`），严格按状态边沿去重不刷屏；
-   - **Prometheus 指标**：新增 Gauge **`tidbrs_schema_stale_degraded`**（`0` / `1`）。
-5. **何时必须彻底放弃并 Fail-Closed 报错**：
-   - 一旦 `SafePointCache` 发现集群 GC safe point 已经追过或逼近 `TS_safe`（触发 **`9006 ErrGCTooEarly`**）；或
-   - **`SafePointCache` 本身失联超过 99s 过期**（立即报 **`9001 ErrPDServerTimeout`**，绝不允许在 GC 状态未知下盲目继续 stale read）；或
-   - 降级持续时间超过 `--schema-max-degrade-staleness` —— **立刻终止降级并返回 `8027` 或显式错误（如退回 `ADR 0003`）**。
+   - **进行中显式只读事务（RR / Optimistic vs RC）**：**绝不能假定降级前已 `BEGIN` 的事务均满足 `start_ts <= TS_safe`**（在 `[TS_safe, TS_safe + 45s]` 失效窗口内开启的新事务拥有 **`start_ts > TS_safe`**，它们可能已观测到晚于 `V_safe` 的提交版本！）。因此必须显式逐个校验：仅 **`txn.start_ts() <= TS_safe`** 的既有 RR/Optimistic 事务可无缝继续读取原快照；对 **`txn.start_ts() > TS_safe`** 的在途事务及 **Pessimistic RC** 后续语句（要求最新实时 TSO），必须**直接报错拒服**，绝不让其混用早于自身起点的旧 schema `V_safe`。
+   - **降级期间新发起语句 / 新事务**：固定读 **`TS_safe`** 并**强制禁用 `MaxTS` 点查优化**（因 `MaxTS` 会读到晚于 `TS_safe` 的最新写入，与 `V_safe` 冲突）。
+4. **安全动态最大滞后上界与开关（严禁硬编码 `10m`）**：
+   - 默认开关 `--schema-stale-degrade=false`。
+   - **严禁硬编码 `--schema-max-degrade-staleness=10m`**：因为典型 `tidb_gc_life_time` 正是 `10m`，而 `SafePointCache` 刷新与过期窗口允许滞后长达 **`99s`**；若允许降级滞留满 `10m`，节点可能在尚未被本地 `SafePointCache` 感知前即处于 GC 竞争悬崖！
+   - 有效最大滞后上界**必须从实时 `SysVarCache` 中的 `tidb_gc_life_time` 动态衍生**：`effective_max_staleness = min(opt_cap, max(0, tidb_gc_life_time - safepoint_cache_staleness_margin))`，其中 `safepoint_cache_staleness_margin >= 120s`（覆盖 `99s` `SafePointCache` 过期上界 + TSO/时钟余量）；当 `tidb_gc_life_time <= 120s` 时自动闭合不降级。
+5. **可观测性与 Fail-Closed 终止线**：
+   - **SQL Warning & 日志 & 指标**：追加 Session Warning `"schema lease expired, automatically reading stale snapshot"`；状态边沿各记 1 条结构化 `WARN`/`INFO`；更新 Gauge **`tidbrs_schema_stale_degraded`**（`0` / `1`）。
+   - **Fail-Closed 退场**：一旦 `SafePointCache` 发现 GC safepoint 逼近或越过 `TS_safe`（报 **`9006 ErrGCTooEarly`**）、`SafePointCache` 超 **`99s`** 未刷新（立即报 **`9001 ErrPDServerTimeout`**），或已超过动态计算的 `effective_max_staleness`——**立即中止降级服务并返回显式错误（`8027` 或依 `D4` 决定）**。
 
 ---
 
@@ -393,7 +411,7 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 当 `D07.1` 第 2 部分（`tikv::Storage` 与流式快照迭代器）与 `D06.2` 第 2 部分（`GetOldestSchemaVersion`）就绪后，执行最终收口：
 1. **彻底移除 `crates/poc/domain/src/ported_domain.rs` 的 `PocStorage`**：
    - `Domain` 直接挂载 `tidb_store::driver::TikvStore`（实现完整 `tidb_kv::kv::Storage` / `Snapshot` / `Client`），同时消除 `NoCoprClient` 胶水。
-   - **流式迭代器消除大表峰值 RSS（`#560` 关键点）**：`PocSnapshot::iter`（`ported_domain.rs:207-212`）目前对 `list_tables` 整段范围做 `scan_all` 一次性拉入全量 `Vec<KvPair>` 再迭代；切换至 `D07.1` 真正的流式分批 `KvIterator`，在大表集群（100k–700k 表）全量加载时不产生双倍全量字节缓冲峰值，并支持 `KvSnapshot::set_option` 传入 `CommandPri::High` 与 `3000ms` 超时。
+   - **流式迭代器消除大表峰值 RSS（`#560` 关键点）**：`PocSnapshot::iter`（`ported_domain.rs:207-212`）目前对 `list_tables` 整段范围做 `scan_all` 一次性拉入全量 `Vec<KvPair>` 再迭代；切换至 `D07.1` 真正的流式分批 `KvIterator`，在大表集群（100k–700k 表）全量加载时不产生双倍全量字节缓冲峰值，并支持 `KvSnapshot::set_option` 传入 `CommandPri::High` 与分级超时。
 2. **打通 `getTimestampForSchemaVersionWithNonEmptyDiff`（解除 `domain.rs:359` 桩）**：
    - 接入 `D07.1` `store/helper` 的 `GetMvccByEncodedKeyWithTS`，精确读取 `mSchemaDiffKey(version)` 的真实提交时间戳，消除 `report_schema_ts_blocked` 单次警告；`InfoCache::get_by_snapshot_ts` 正式按精确提交 TS 命中缓存（提升 `tidb_snapshot` / stale read 与 `#481` 缓存效率）。
 3. **打通 `InfoCache::gc_old_version`（解除 `crates/infoschema/src/cache.rs:356` `D06.2` 桩）**：
@@ -408,20 +426,48 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 
 | Phase | 同步循环主导权 | 运行时切换与接入范围 | 兼容与回退方式 | 进入下一阶段前置门槛（Go/No-Go） |
 |---|---|---|---|---|
-| **Phase 0（现状）** | `poc-domain::SchemaSync` 主导；独立 `SysVarSync`、`PrivilegeSync`、`ServerIdLease` | `--new-stack=off` 仅跑 PoC；`fallback`/`strict` 时 `poc-domain` 同步驱动 `Domain::reload_at(ts)`；路由器经 `Registry` 校验 | 默认生产模式；`--new-stack=off` 即完全隔离新域 | Part 2a–2e 代码合入并通过本地单测与故障单测 |
-| **Phase 1（控制面与辅助同步收拢）** | `Domain` 在后台统一承接 `InfoSyncer` / `GetAllServerInfo`（`D07.2-1`）、`SysVarSync`、`PrivilegeSync`、`ServerIdLease` 与 `ControlRuntime` | 全部模式共享单一 `EtcdClient` + `ctrl_kv`；`SchemaSync` 暂继续管 PoC 元数据缓存与第 0 步路由直到新旧栈双轨收敛 | `--schema-sync-engine=poc`（临时启动参数）一键切回旧 `poc-domain` 全独立循环 | `tools/ab` 全量无回归；`kill_tikv_meta` / `pd_etcd_pause` 故障场景过关；控制面不因 SQL 饱和饿死 |
-| **Phase 2（`tidb-domain` 主循环灰度切流）** | `--schema-sync-engine=domain` 默认启用 `Domain::load_schema_in_loop` 与 `Domain::mdl_check_loop`（`#252`/`#549` 合并扫描） | `tidb-domain` 唯一向 etcd 写 `/tidb/server/info`、`/tidb/ddl/*`、`/tidb/server/minstartts`；过渡期内向轻量只读适配器发布版本号供尚在使用的原型/路由对照 | 若异常，保留启动参数 **`--schema-sync-engine=poc`**（确认无不兼容状态变更后重启秒级回切）；紧急可用性问题亦可配置关闭新栈回落原型 | `meta_region_saturate`、`pd_etcd_pause`、`ddl_churn_read_load` 与 `#560` 100k–700k 大表基准验证全过关；停机 5 步无卡死集群 DDL |
-| **Phase 3（彻底退役 `poc-domain`）** | 仅 `crates/domain`（`tidb-domain`）存在；`poc-domain` 删除 | 在路由器与 PoC 会话下线（或确认全部读写/元数据已由 `crates/domain` 与 `D07.1` 接管）后，删除 `crates/poc/domain` 与 `PocStorage`，去掉 `--schema-sync-engine` 临时切换参数；**保留** `ADR 0003` 单语句/历史 TS 元数据按需加载路径于 `tidb-domain` + `tidb-infoschema`（供 `tidb_snapshot` / stale read / 降级回退使用） | 回退方式改为常规版本发布回滚 | `D06.5` 全部 **146** 个目标函数（21+125）`converge.py` 清零、`blocked-by:D06.5` 桩全数解除、`check_layers.py` 中对应 legacy 依赖清理 |
+| **Phase 0（基线 + opt-in 接线）** | 默认 `poc-domain::SchemaSync` 主导；**Part 2a/2c/2e 起新增 opt-in `--schema-sync-engine=domain`** 在 `poc-server/main.rs` 提供真实生产调用方（满足 Rule 11） | `--new-stack=off` 仅跑 PoC；`fallback`/`strict` 下默认由 `poc-domain` 同步驱动 `Domain::reload_at(ts)`；启用 `--schema-sync-engine=domain` 时切换由 `Domain` 统管注册与循环，断言**绝不双写 etcd** | 默认参数保持 `poc` 路径；任意异常可切回 `--schema-sync-engine=poc` | Part 2a–2e 代码合入并通过本地单测、双栈 MDL 测试与故障单测 |
+| **Phase 1（控制面与辅助同步收拢）** | `Domain` 在后台统一承接 `InfoSyncer` / `GetAllServerInfo`（`D07.2-1`）、`POST /labels`、`SysVarSync`、`PrivilegeSync`、`ServerIdLease` 与 `ControlRuntime` | 全部模式共享单一 `EtcdClient` + `ctrl_kv`；`SchemaSync` 暂继续管 PoC 元数据缓存与第 0 步路由直到双轨收敛 | `--schema-sync-engine=poc`（临时启动参数）一键切回旧 `poc-domain` 全独立循环 | `tools/ab` 全量无回归；`kill_tikv_meta` / `pd_etcd_pause` 故障场景过关；控制面不因 SQL 饱和饿死 |
+| **Phase 2（`tidb-domain` 主循环灰度切流）** | `--schema-sync-engine=domain` 默认启用 `Domain::load_schema_in_loop` 与 `Domain::mdl_check_loop`（**严格执行 §2.5 双栈 MDL 合并扫描与双缓存对齐不变量**） | `tidb-domain` **唯一**向 etcd 写 `/tidb/server/info`、`/tidb/ddl/*`、`/tidb/server/minstartts`、`/tidb/server_id`；`poc-server/main.rs` 统一切换至 **Go 原生 5 步停机序**（先停接入排空后再关 `Domain`）；过渡期内向轻量只读适配器发布版本号供尚在使用的原型/路由对照 | 若异常，保留启动参数 **`--schema-sync-engine=poc`**（确认无不兼容状态变更后重启回切，见 §5.1 专项回切测试）；紧急可用性问题亦可配置关闭新栈回落原型 | `meta_region_saturate`、`pd_etcd_pause`、`ddl_churn_read_load` 与 `#560` 100k–700k 大表基准验证全过关（达标门槛见 §7.1 候选阈值）；Go 原生停机 5 步零卡死集群 DDL |
+| **Phase 3（彻底退役 `poc-domain`）** | 仅 `crates/domain`（`tidb-domain`）存在；`poc-domain` 删除 | 在路由器与 PoC 会话下线（或确认全部读写/元数据已由 `crates/domain` 与 `D07.1` 接管）后，删除 `crates/poc/domain` 与 `PocStorage`，去掉 `--schema-sync-engine` 临时切换参数；**保留** `ADR 0003` 单语句/历史 TS 元数据按需加载路径于 `tidb-domain` + `tidb-infoschema`（供 `tidb_snapshot` / stale read 使用） | 回退方式改为常规版本发布回滚 | `D06.5` 全部 **144** 个目标函数（21+123）`converge.py` 清零、`blocked-by:D06.5` 桩全数解除、`check_layers.py` 中对应 legacy 依赖清理 |
 
 ---
 
-## 4. 可观测性契约（日志与 Prometheus 指标）
+## 4. 外部契约与可观测性（External Contract，`CLAUDE.md` §4）
 
-严格遵守 `D00.3` 统一运行日志格式与 `ADR 0006` 指标规范（保持 `scripts/check_log_parity.py` 零回归）：凡移植自 Go 的 Prometheus 指标保留精确 Go 原名（`tidb_domain_*` / `tidb_session_*`），凡 `tidb-rs` 独自新增的扩展指标统一使用 **`tidbrs_*`** 前缀（与 `crates/metrics/src/lib.rs:593-625` 一致）。
+本节集中锁定 `D06.5` 涉及的全部跨进程/跨协议、etcd 键值与停机契约、HTTP/gRPC 路由、错误码阈值及 Prometheus / 结构化日志规范。
 
-### 4.1 Prometheus 指标
+### 4.1 Etcd 键、租约/TTL 与 Go 原生停机顺序
 
-`crates/metrics/src/lib.rs` 需对齐补齐 Go `pkg/metrics/domain.go:22-113` 的 `tidb_domain_*`、`pkg/metrics/session.go:84-90` 的 `tidb_session_schema_lease_error_total` 指标及 `tidbrs_*` 健康指标（注意：在 `R13` `#252` 下，只读语句路径不触发 `SchemaChecker::check`，因此 `tidb_session_schema_lease_error_total` 在只读阶段保持为 `0`，保留注册兼容性供未来校验或诊断复用）：
+| Etcd 键 / 前缀 | 值协议与创建/写入条件 | Lease / 刷新周期 | 停机释放时序与只读差异 |
+|---|---|---|---|
+| `/tidb/server/info/<ddl_id>` | JSON `ServerInfo`（含 `R35` SemVer 与 ADR 0005 扩展 `disable_rpc = !has_status_server`，见 §2.2）；`InfoSyncer` 启动写入 | `90s` TTL，`30s` keepalive（`infoSyncerKeeper`）；L2/L4 节点级拒服时立即撤销 | 在 `DrainClients` / `KillAllConnections` **完全结束之后**，由 `Domain::Close()` 调用 `RemoveServerInfo()` 显式撤销释放 |
+| `/tidb/server/minstartts/<ddl_id>` | Decimal string `min_start_ts`（`#550` + Part 2b 4 路归并并按 `tidb_gc_max_wait_time` 截界） | 绑定 `/tidb/server/info` 同一 `90s` session lease，每 `30s` 上报 | 在 `DrainClients` / `KillAllConnections` **完全结束之后**，由 `Domain::Close()` 调用 `RemoveMinStartTS()` 删除（保障排空期 GC 安全） |
+| `/tidb/ddl/all_schema_versions/<ddl_id>` | `Init` (`syncer.go:217-218`) 与 `Restart` (`syncer.go:260-261`) **无论 `EnableMDL` 开或关均无条件写 `InitialVersion = "0"`**；`!EnableMDL` 下每次 `update_self_version` 写当前版本 | 绑定 `EtcdSchemaSyncer` `90s` session lease；L2/L4 节点级拒服时**一并撤销该 session** | 停机排空期间**保持存活**；`Domain::Close()` 调用 `remove_self_version_path()` 并撤销 syncer lease |
+| `/tidb/ddl/all_schema_by_job_versions/<job_id>/<ddl_id>` | `EnableMDL == true` 时由 `mdl_check_loop`（或非 cache `Reload` 写 `job_id=0`）通过 `PutKVToEtcdMono` CAS 写入加载版本 | **无 lease** | 由集群 DDL owner 在任务完成后清理 |
+| `/tidb/server_id/<server_id>` |抢占空位创建（`CreateRevision == 0`），优选 `[1, 2047]`，冲突 3 次或耗尽进 64 位（`#562`） | `12h` TTL，`5m` keepalive；连续 `6h` 与 PD 失联触发 `KillAllConnections()` 并拒连 accept | **严禁在连接退出前释放**：须待 `DrainClients` + `KillAllConnections` 全清后由 `Domain::Close()` 调 `release_server_id()` 撤销 |
+| `/topology/tidb/<ip>:<listening_port>/{info,ttl}` | JSON `TopologyInfo`（注意键为 `<ip>:<listening_port>`，非 `status_port`） | `info` 无 lease；`ttl` 绑定 `45s` lease 每 `30s` 刷新 | **默认关闭不写**（待 §7.1 `D1` 定案）；启用时在 `Domain::Close()` 清除 |
+| **禁写与不监听键（只读边界）** | **绝不**在 `init` CAS 创建 `/tidb/ddl/global_schema_version`（只 watch）；**绝不**竞争 `/tidb/ddl/fg/owner`、`/tidb/stats/owner`、`/tidb/bindinfo/owner` 或 AutoID 选举键 | — | 启动构建阶段硬断言（N11 §4.1） |
+
+### 4.2 HTTP / gRPC 路由与混合集群跨节点交互
+
+1. **HTTP Status Port `/labels` 路由（`pkg/server/http_status.go:249`, `tikv_handler.go:1988-2022`）**：
+   - 支持 `POST /labels`（非 `POST` 返回错误；解析 JSON `map[string]string` 与既有全局 `labels` 合并后调用 `InfoSyncer::update_server_label` 更新本地与 `/tidb/server/info/<ddl_id>`，打 `"update server labels"` 并返回最新标签 JSON）。
+2. **Go 节点对 `tidb-rs` `status_port` 的 RPC 扇出与 `mysql.tidb_mdl_view` 可见性差异**：
+   - 当 `tidb-rs` 注册入 `/tidb/server/info/<ddl_id>` 且置 `disable_rpc = false` 时，同集群 Go TiDB 节点执行 `CLUSTER_*` 系统表、`mysql.tidb_mdl_view` 与 `FLUSH STATS_DELTA` 会通过 `status_port` 的 gRPC `Coprocessor` 向本机扇出 `TypeTableScan` / `TypeKill` 请求；
+   - 当前 `crates/poc/server/src/rpc.rs`（`#562`）已实现 `ExecType::TypeKill`（支持跨节点 Global KILL）及合法 RPC 应答外壳，但对 **`TypeTableScan` 返回空表**；因此：**正在阻塞 Go DDL 的 `tidb-rs` 事务与 MDL 锁在 `mysql.tidb_mdl_view` 中不可见**，直至 `D12.13` / `D03.2` 补齐集群内存表 `status_port` RPC（已记入 §6 已知差异）。
+
+### 4.3 Wire 错误码、Warning 与超时阈值
+
+- **核心错误码**：
+  - `1105 (HY000)`：Part 2d L2/L3/L4 混合集群不兼容元数据显式拒服错误；
+  - `8027 (HY000)`：`ErrInfoSchemaExpired`；`8028 (HY000)`：`ErrInfoSchemaChanged`（`SchemaChecker`，`500ms × 10` 次重试）；
+  - `9001 (HY000)`：`ErrPDServerTimeout`（`SafePointCache` 超 `99s` 未刷新）；`9006 (HY000)`：`ErrGCTooEarly`（早于 GC safepoint）。
+- **核心默认时间参数**：schema lease `45s`（`N11 D5` 待确认），同步周期 `lease / 2 = 22.5s`，TiKV 元数据读超时 `3s`（增量探测可在 Part 2f 收窄为 `1s` 短超时快速重试），`MinJobIDRefresher` `10s`，`mdlCheckLoop` `50ms`，`minstartts` / `info` / `topology` keepalive `30s`（session lease `90s`），`/tidb/privilege` 5ms 窗口合并（最多 128 事件）+ `600s`/`300s` 兜底，`/tidb/sysvars` `30s` 兜底，`/tidb/server_id` `12h` TTL / `5m` keepalive / `6h` 失联看门狗。
+
+### 4.4 Prometheus 指标
+
+`crates/metrics/src/lib.rs` 严格遵守 `ADR 0006`：Go 原生指标保留原名（覆盖 `pkg/metrics/domain.go:22-113`、`pkg/metrics/session.go:84-90` 与 `pkg/metrics/ddl.go:46-47, 104-120` 节点 syncer 指标），`tidb-rs` 新增健康与扩展指标统一用 `tidbrs_*` 前缀（在 `R13` 下只读语句不调 `SchemaChecker`，`tidb_session_schema_lease_error_total` 维持 `0` 但完整保留注册兼容性）：
 
 | 指标名（Prometheus） | 类型与标签 | 来源与触发语义 | 备注 |
 |---|---|---|---|
@@ -433,20 +479,22 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 | `tidb_domain_load_sysvarcache_total` | CounterVec `{type}` | `pkg/metrics/domain.go:98` / `domain.go:2034-2093`: `succ` / `failed` | Part 2c 迁入 `SysVarSync` |
 | `tidb_domain_handle_schema_validate` | CounterVec `{type}` | `pkg/metrics/domain.go:106`（Go 注册表项；注：Go v8.5.8 源码未调用该向量，实际按 `LoadSchemaCounter` 与 `SchemaLeaseErrorCounter` 计数；此处保留注册兼容性） | Part 2a |
 | `tidb_session_schema_lease_error_total` | CounterVec `{type}` | `pkg/metrics/session.go:84-90` / `schema_checker.go:72,78`: `changed`（8028）/ `outdated`（8027）；`R13` 下只读语句保持 `0` | Part 2a |
+| **`tidb_ddl_deploy_syncer_duration_seconds`** | HistogramVec `{type, result}` | `pkg/metrics/ddl.go:46,104-111` / `syncer.go:198,247,311`：`type ∈ {init, restart, clear}`，buckets `[1ms .. 524s]` | Part 2c（Go syncer 对齐） |
+| **`tidb_ddl_update_self_ver_duration_seconds`** | HistogramVec `{result}` | `pkg/metrics/ddl.go:47,113-120` / `syncer.go:291`：`succ` / `err`，buckets `[1ms .. 524s]` | Part 2c（Go syncer 对齐） |
 | `tidbrs_sysvar_cache_loaded` | Gauge（已有） | `crates/metrics/src/lib.rs:619`：`1` 已建 / `0` 未建 | 保留兼容 `#539` |
 | `tidbrs_route_total{reason="schema_lease"}` | CounterVec（已有） | `#483`：过渡期内路由因 lease 回退或仅新栈报 `1235` 统计 | PoC 退役前保留 |
 | `tidbrs_schema_healthy` | Gauge（新增） | Part 2c：`1` 当前 schema sync/reload 处于健康窗口，`0` 最近 reload 失败或 lease/syncer 异常 | Part 2c（替代 `DomainHealth` 状态导出） |
 | `tidbrs_unknown_metadata` | GaugeVec `{kind}`（新增） | Part 2d 混合集群检测：`bootstrap` / `peer` / `diff` / `systable` 为 `0|1`；**`table` 为当前检测到的不兼容表总数（`> 0` 告警）** | Part 2d（N11 §4.3） |
 | `tidbrs_schema_stale_degraded` | Gauge（新增，若 `#481-D3` 获批） | Part 2f：`1` 处于自动 stale read 降级状态，否则 `0` | Part 2f（`#481` 第 3 项） |
 
-### 4.2 结构化运行日志（`tidb-log` / `D00.3` §4.4 与 `check_log_parity.py` Rule B 合规）
+### 4.5 结构化运行日志（`tidb-log` / `D00.3` §4.4 与 `check_log_parity.py` Rule B 合规）
 
 严格遵守 `check_log_parity.py` Rule B（消息字面量**绝不包含 `{}`、`key=` 或动态拼接**，全部动态信息放入结构化 key-value 字段）：
 
 | 事件与级别 | 日志静态消息字面量与有序结构化字段 | Go 来源位置与备注 |
 |---|---|---|
 | Schema 增量加载成功 `INFO` | `"diff load InfoSchema success"`, `[isV2, currentSchemaVersion, neededSchemaVersion, elapsed time, gotSchemaVersion, phyTblIDs, actionTypes, diffTypes]` | `domain.go:355`（已在 `crates/domain/src/domain.rs:302-311`） |
-| Schema 增量加载失败 `ERROR` | `"failed to load schema diff"`, `[error]` | `domain.go:368`（非 L2 拒服错误时退回全量 reload） |
+| Schema 增量加载失败 `ERROR` | `"failed to load schema diff"`, `[error]` | `domain.go:368`（非 `UnknownSchemaDiffAction` 错误时退回严格全量 reload） |
 | Schema 全量加载成功 `INFO` | `"full load InfoSchema success"`, `[isV2, currentSchemaVersion, neededSchemaVersion, elapsed time]` | `domain.go:414` |
 | Schema 加载耗时过长 `WARN` | `"loading schema takes a long time"`, `[take time]` | `domain.go:857` |
 | Loop 内 reload 失败 `ERROR` | `"reload schema in loop failed"`, `[error]` | `domain.go:1157,1163` |
@@ -458,39 +506,47 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 | Commit TS 桩单次告警 `WARN` | `"schema version commit ts is not available, logged once"`, `[error, version, reason]` | `#484`（`crates/domain/src/domain.rs:384`，Part 2g 后消亡） |
 | 过渡期路由切态 `WARN`/`INFO` | `"schema lease is not admissible, statements go to the PoC instead of the new stack"` `[reason, loaded_version]` / `"schema lease is admissible again, statements go to the new stack"` `[loaded_version]` | `#483`（仅在运行↔暂停翻转时记 1 条，PoC 退役后撤除） |
 | Part 2d L1 升级基线告警 `WARN` | `"detected newer cluster metadata"` `[kind, version, expectedMax]` | Part 2d（按 `(kind, version)` 进程内去重） |
-| Part 2d L2 未知 diff 拒服 `ERROR` | `"cannot read metadata written by a newer TiDB: unknown schema diff type"` `[diffType, schemaVersion]` | Part 2d L2（触发停准入与注销 etcd） |
+| Part 2d L2 未知 diff 拒服 `ERROR` | `"cannot read metadata written by a newer TiDB: unknown schema diff type"` `[diffType, schemaVersion]` | Part 2d L2（触发严格全量重检；未通过则停准入与撤销双租约） |
 | Part 2d L3/L4 表/系统表不兼容 `ERROR` | `"cannot read metadata written by a newer TiDB: incompatible table metadata"` `[kind, db, table, tableID, tableVersion, error]` | Part 2d L3/L4（按 `(tableID, version)` 去重） |
 
 ---
 
 ## 5. 测试、故障演练与大表规模验证计划（`#483` / `#481` / `#560`）
 
-> 说明（`CONSTITUTION.md §9.1(c)` 界限）：本节中的数值目标（如控制面心跳响应 `< 10ms`、`#560` RSS 与 P99 观测期望）属于内部工程质量校验阈值，尚待 **`T4b` / `T4c` 真实集群基线实测**校准，不构成对外改变用户可见 SLO 契约。
+> 说明（`CONSTITUTION.md §9.1(c)` 界限）：本节中的候选通过门槛（如 `#560` 大表 RSS/P99 与 `#481` 过载存活指标）将在 **`T4b` / `T4c` 真实集群基线实测**中验证并按 §7.1 由负责人批准锁定，不擅自降低或隐式改写用户可见 SLA。
 
 ### 5.1 单元测试、集成测试与 `converge` 验证矩阵
 
 1. **既有基线保持绿灯**：Part 1 的 `load_info_schema.rs`、`schema_ts_warning.rs`、`crates/domain` 单测与路由器 `real_prepare_is_blocked_and_restored`；Part 3（`#539`）的 `sysvar_cache_unit.rs`、`sysvar_loader.rs`、4 项路由器 sysvar 测试；`#480` 的 `privilege_loader.rs`；`#550` 的 `min_start_ts.rs`、`safepoint.rs`；`#562` 的 `server_id.rs` 状态机测试。
 2. **Part 2a–2g 新增核心单测与集成测试（无需外部集群即可 CI 运行）**：
-   - **Part 2a**：`enqueue`（索引 `0` 不合并、`max_cnt` 截断与 `<= 0` 禁用）、`contain_in` 子集匹配、`ActionFlashbackCluster` 哨兵 `-1` 与 `kill_non_flashback_cluster_conn` 调用、`Restart` 阻断旧版本 `ResultFail`（`8028`）与 `500ms × 10` 重试耗尽返回 `8027`；
+   - **Part 2a**：`enqueue`（索引 `0` 不合并、`max_cnt` 截断与 `<= 0` 禁用）、`contain_in` 子集匹配、事务 `table_ids` `-1` 哨兵与 `ActionFlashbackCluster` `kill_non_flashback_cluster_conn` 调用、`Restart` 阻断旧版本 `ResultFail`（`8028`）与 `500ms × 10` 重试耗尽返回 `8027`；
      - `scripts/converge.py --block D06.5 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv --part specs/VS1-vertical-slice/functions.tsv --item VS1-17b crates/domain/src/schema_validator.rs crates/domain/src/schema_checker.rs`：验证 `schema_validator.go + schema_checker.go` **`16/16`**（总计 `VS1-17b` `16/20`）。
-   - **Part 2b**：`ServerInfo` JSON 与 Go bytes **在剥离 `disable_rpc` 字段后逐字节一致**（`crates/poc/domain/src/serverinfo.rs:129-140` 迁入并对齐 `disable_rpc = !has_status_server`）、`GetAllServerInfo`（5 次重试与单节点格式损坏立即报错）、`GetDDLOwnerFn` 缓存同步读取零阻塞、`ReportMinStartTS` 四路最小合并（processlist + cursor + internal session + `InfoCache.recent_min_ts` + `get_min_inner_txn_start_ts` + `gc_max_wait_time` 下界）及 `D07.2-1` `build_tidb_mem_cop_tasks` 基于 mock server list 的真实端到端测试（移出 govec 豁免）。
-   - **Part 2c**：`load_schema_in_loop` 对模拟 `GlobalVersionCh`、定时 `lease/2`、`Syncer::Done` → `Stop` → `must_restart_syncer` → `must_reload` → `Restart` 状态机测试（验证 `VS1-17b` **`20/20`**）、`WatchGlobalSchemaVer` 退出令牌可控取消、`init` 只读不写 `"0"`；`/tidb/privilege` 5ms/128 事件批量合并与自发 `ServerID` 过滤；`/tidb/sysvars` 单 watcher 联动；`Domain::Close` 5 步严格先后顺序断言。
-   - **Part 2d**：L1–L4 混合集群升级模拟测试：`bootstrap > 232` 仅告警；未知 `SchemaDiff.Type` 验证 **`load_info_schema` 不退回全量加载**、节点立即停服且主动注销 etcd 键；`TableInfo.Version > 5` 及 `unmarshal_json_strict` 未知字段仅阻断对应单表（`tidbrs_unknown_metadata{kind="table"}` 精确计数）；核心系统表缺列触发 L4 节点级拒服并注销 etcd。
-   - **Part 2e**：`mdl_check_loop` + mock `SessionManager` 验证新栈 `PREPARE` /（及过渡期 PoC）显式只读事务持锁时 `PutKVToEtcdMono` 被精准扣留、事务释放后立即通过 CAS 写入 `/tidb/ddl/all_schema_by_job_versions/<job_id>/<ddl_id>`、`jobCache > 1000` 清空、`EnableMDL = false` 写带 lease 路径、`report_metadata_locks` 等 3 桩移除且 stub ratchet 下降。
-   - **Part 2f**：`ControlRuntime` 独立调度证明（模拟 `ExecPool` 全核忙等下，控制面 `/status` 与 schema sync 心跳延迟 `< 10ms`）；`ctrl_kv` 短超时快重试测试；若 `#481-D3` 获批，增加降级模式下锁定 `TS_safe`（不越向 `lease_expire_ts`）、`MaxTS` 关闭、`SafePointCache` 过期报 `9001` 与触 GC 报 `9006` 强制退出测试。
-   - **Part 2g**：`gc_old_version` 多版本并发读取安全性（复现并扩展 D06.3 `readers_at_a_fixed_version_while_the_builder_writes` 压测，验证由 `ControlRuntime` 驱动 GC 正常释放老版本 `TableItem` 而截断线仍在读版本完好）。
-3. **`converge.py` 全块收口**：随 Part 2 各分期推进，最终以 `scripts/converge.py --block D06.5 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv crates/domain/src/*.rs` 使 `D06.5` 全部 **146 个目标函数（21 已移植 + 125 分期移植）**达到 `100%` 匹配，217 个 `X`/延迟/豁免函数在 tracker 精确标明理由。
+   - **Part 2b**：`ServerInfo` JSON 与 Go bytes **在剥离 `disable_rpc` 字段后逐字节一致**（迁入 `serverinfo.rs` 并对齐 `disable_rpc = !has_status_server`）、`POST /labels` 解析与写入 `UpdateServerLabel`、`GetAllServerInfo`（5 次重试与单节点格式损坏立即报错）、`GetDDLOwnerFn` 缓存同步读取零阻塞、`ReportMinStartTS` 四路最小合并（processlist + cursor + internal session + `InfoCache.recent_min_ts` + `get_min_inner_txn_start_ts` + `gc_max_wait_time` 下界）及 `D07.2-1` `build_tidb_mem_cop_tasks` 基于 mock server list 的真实端到端测试（移出 govec 豁免）。
+   - **Part 2c**：`load_schema_in_loop` 状态机测试（验证 `VS1-17b` **`20/20`**）、`WatchGlobalSchemaVer` 退出令牌可控取消、`init` 只读不写 global key `"0"` 且 **`Init` 与 `Restart` 在 `EnableMDL = true|false` 下均无条件写 `/tidb/ddl/all_schema_versions/<ddl_id>`**；`/tidb/privilege` 5ms/128 事件合并与自发 `ServerID` 过滤；`/tidb/sysvars` 单 watcher 联动与 `change_schema_cache_size` 本地容量更新不写 TiKV meta；**Go 原生 5 步优雅停机严格时序断言**（listener 先停 + 排空期间 etcd 与 `server_id` 存活 + `Domain::Close` 最后删键）；**单一注册所有权断言**（启用 `--schema-sync-engine=domain` 时 PoC 不产生重复注册租约）。
+   - **Part 2d**：L1–L4 混合集群升级模拟测试：`bootstrap > 232` 仅告警；未知 `SchemaDiff.Type` 验证 **`load_info_schema` 触发严格全量重检而非退回宽松全量**（表已删或回滚场景可自愈恢复；仍不兼容则节点立即停服 `1105` 且**同时撤销 `/tidb/server/info` 租约与 syncer etcd session**）；冷启动 / `Restart` / `gap >= 10000` 走同等严格全量路径；`TableInfo.Version > 5` 及 `unmarshal_json_strict` 未知字段仅阻断对应单表（对比含零值新字段的 patch 升级行为）；核心系统表缺列触发 L4 节点级拒服并注销双租约。
+   - **Part 2e**：`mdl_check_loop` + `MinJobIDRefresher`（`10s` 前进 `min_job_id` 不读已删除死区）+ mock `SessionManager` 与 `Registry::jobs_ready` 验证**双栈 MDL 不变量**（任一栈持锁或任一消费者未齐平版本时 `PutKVToEtcdMono` 被精准扣留，双路均就绪后立即写 `/tidb/ddl/all_schema_by_job_versions/<job_id>/<ddl_id>`）、`jobCache > 1000` 清空、`EnableMDL = false` 写带 lease 路径、`report_metadata_locks` 等 3 桩移除且 stub ratchet 下降。
+   - **Part 2f**：`ControlRuntime` 独立调度证明（模拟 `ExecPool` 全核忙等下，控制面 `/status` 与 schema sync 心跳维持毫秒级零饿死）；`ctrl_kv` 短超时快重试测试；若 `#481-D3` 获批，增加降级模式下锁定 `TS_safe`、在途事务 `txn.start_ts > TS_safe` 拒服校验、`MaxTS` 关闭、`effective_max_staleness` 动态计算、`SafePointCache` 过期报 `9001` 与触 GC 报 `9006` 强制退出测试。
+   - **Part 2g**：`gc_old_version` 多版本并发读取安全性（复现并扩展 D06.3 `readers_at_a_fixed_version_while_the_builder_writes` 压测）。
+3. **跨进程端到端混部必测场景（Go v8.5.8 + TiKV + `tidb-rs`，排期随 `T2c`/`T2e`/`T3a`/`T4b` 落地）**：
+   1. **真实 Go DDL owner 阻塞与释放**：在 `tidb-rs` 持有新栈 `PREPARE`（或显式只读事务）期间由 Go 执行 `ALTER TABLE` 验证 DDL 精准等待，执行 `DEALLOCATE PREPARE` / `COMMIT` 后 DDL 立即完成；
+   2. **在线 `SET GLOBAL tidb_enable_metadata_lock` `ON -> OFF` 切换**：验证切换后 `tidb-rs` 立即切换上报 `/tidb/ddl/all_schema_versions/<ddl_id>` 且之前 `Init`/`Restart` 已无条件建好该键，无 DDL 卡死；
+   3. **Etcd Session 丢失恢复**：注断/过期 syncer etcd session 触发 `Syncer::Done()` → `SchemaValidator::Stop()` → `must_restart_syncer()` → `Syncer::Restart`（写 `InitialVersion` 后被 `must_reload()` 推至当前版本）→ `SchemaValidator::Restart` 全自动闭环；
+   4. **DDL 进行中优雅停机**：在 Go 并发执行 DDL 期间对带长排空查询的 `tidb-rs` 发 `SIGTERM`，验证排空期内 `minstartts`、`all_schema_versions` 与 `server_id` 保持存活不发生泄漏/GC 越界，排空结束 `Domain::Close` 立刻撤键后集群 DDL 立即通过；
+   5. **Go 节点查询 `CLUSTER_*` 兼容**：在 `tidb-rs` 注册在线且开放 `status_port` 时由 Go 查询 `CLUSTER_PROCESSLIST`、`CLUSTER_MEMORY_USAGE`、`CLUSTER_TIDB_TRX`，验证零 RPC 错误（且明确验证当前 `mysql.tidb_mdl_view` 返回空不报错）；
+   6. **DDL 进行中 `--schema-sync-engine=domain -> poc` 回退**：验证在 DDL 窗口内按运维切流步骤回切 `poc` 重启后版本对齐无撕裂、无残留垃圾键；
+   7. **单节点单一注册所有权验证**：启动 `--schema-sync-engine=domain` 检查 etcd 仅存在 1 组 `<ddl_id>` 注册与 1 组 `server_id` 租约，绝不与 PoC 同步循环双重注册。
+4. **`converge.py` 全块收口**：随 Part 2 各分期推进，最终以 `scripts/converge.py --block D06.5 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv crates/domain/src/*.rs` 使 `D06.5` 全部 **144 个目标函数（21 已移植 + 123 分期移植）**达到 `100%` 匹配，219 个 `X`/延迟/豁免函数在 tracker 精确标明理由。
 
 ### 5.2 集群故障演练扩展（`tools/ab/faults/`，`#483` & `#481` 第 1 项）
 
-**基线状态**：`#481` 第 1 项要求在真实 3-TiKV + Go v8.5.8 集群采集的基线对比数值**尚未在当前阶段实测，排期归入 `T4b` 执行并回写本文档**。在 `tools/ab/faults/faults.py`（当前已有 `split_merge`, `transfer_leader`, `kill_tikv`, `kill_tikv_meta`, `slow_tikv`, `net_cut`, `pause_tikv`, `wide_rows`）基础上新增 4 个场景（均采用 **Go v8.5.8 (A) vs tidb-rs (B)** 并跑校验）：
+**基线状态**：`#481` 第 1 项要求在真实 3-TiKV + Go v8.5.8 集群采集的基线对比数值**尚未在当前阶段实测，排期归入 `T4b` 执行并回写本文档**。在 `tools/ab/faults/faults.py` 基础上新增 4 个场景（均采用 **Go v8.5.8 (A) vs tidb-rs (B)** 并跑校验）：
 
 | 场景名 | 故障注入方法 | 核心观测指标（A vs B）与目标预期 |
 |---|---|---|
-| **`meta_region_saturate`**（`#481` 第 1 项） | 通过 `faults.py` 已有的 `meta_region(pd)` 定位 `mSchemaVersionKey` 所在 TiKV Store，利用 cgroup CPU 压紧或重并发压满该 TiKV 的工作池，持续超过 `2 × lease`（如 `90s`），而后解除 | **实测记录（待 `T4b` 填入基线数据）**：<br>1. 从注入故障到首次出现 statement 报错（`8027` 或 timeout）的时间；<br>2. 累计失败 `Reload` 次数与切回回退/降级时间点；<br>3. 故障解除后服务 P99 恢复正常的时间。<br>**目标**：Part 2f 上线后，tidb-rs 在高优 `ctrl_kv` + 短超时快重试保护下，对同等 TiKV 拥堵的抗过载存活时间显著长于普通路径且不先于 Go 全线崩溃。 |
-| **`pd_etcd_pause`**（`#483`） | 对 PD 进程或内嵌 etcd 网络做 `SIGSTOP` / `iptables DROP` 持续 `70s`（覆盖 `45s` lease 与 `90s` serverinfo session 边界），期间混合发送普通文本 SELECT、双边 PREPARE/EXECUTE 与仅新栈 PREPARE 的 EXECUTE | 验证 45s 边界无错结果；Go DDL 不因误判释放数据；恢复后（`#483` PR 实测参考 ~`0.85s–1.8s` 自动恢复），仅新栈预处理语句无需客户端重连/重 PREPARE 即自动回到新栈，日志切换仅记 1 对 `WARN`/`INFO`。 |
-| **`ddl_churn_read_load`** | 后台持续执行高频率 `ADD/DROP INDEX`、`ADD/DROP COLUMN`、`TRUNCATE`、`EXCHANGE PARTITION`、`FLASHBACK CLUSTER`，同时 A/B 双边执行点查、范围扫、`PREPARE/EXECUTE` 与持续跨 DDL 的显式只读长事务 | 1. 新栈不阻塞/不漏掉 MDL（长事务期间 DDL 被预期阻塞直至事务结束，`SELECT` 读不到未提交/已删旧结构）；<br>2. 跨批 diff 与 version gap > 10000 回退全量加载时无 `8028` 误报、无漏行或幻读数据；<br>3. `FlashbackCluster` 正确触发清理非 flashback 连接。 |
-| **`mixed_cluster_upgrade_guard`**（N11 §4.3） | 使用带高版本元数据的测试集群/注入写入（`tidb_server_version = 233`、未知 `SchemaDiff.Type = 250`、`TableInfo.Version = 6`、表 JSON 增加未知测试字段），运行读写混合查询 | 确认 L1 仅记 WARN 不中断服务；L2 立即停止准入且主动摘除 etcd key（同集群 Go TiDB 的下一次正常 DDL 不被该节点无限卡死）；L3 仅阻断受影响表（报 `1105`），其他库表 0 错误与 P99 0 抖动。 |
+| **`meta_region_saturate`**（`#481` 第 1 项） | 通过 `faults.py` 已有的 `meta_region(pd)` 定位 `mSchemaVersionKey` 所在 TiKV Store，利用 cgroup CPU 压紧或重并发压满该 TiKV 的工作池，持续超过 `2 × lease`（如 `90s`），而后解除 | **实测记录（待 `T4b` 填入基线数据）**：<br>1. 从注入故障到首次出现 statement 报错（`8027` 或 timeout）的时间；<br>2. 累计失败 `Reload` 次数与切回回退/降级时间点（验证 etcd 仍存活时 `minstartts` 未消失）；<br>3. 故障解除后服务 P99 恢复正常的时间。<br>**目标**：Part 2f 上线后，tidb-rs 在高优 `ctrl_kv` + 短超时快重试保护下，对同等 TiKV 拥堵的抗过载存活时间不劣于 Go 基线（详见 §7.1 Phase 2 门槛）。 |
+| **`pd_etcd_pause`**（`#483`） | 对 PD 进程或内嵌 etcd 网络做 `SIGSTOP` / `iptables DROP` 持续 `70s`（覆盖 `45s` lease 与 `90s` serverinfo session 边界），期间混合发送普通文本 SELECT、双边 PREPARE/EXECUTE 与仅新栈 PREPARE 的 EXECUTE | 验证 45s 边界无错结果；Go DDL 不因误判释放数据；恢复后，仅新栈预处理语句无需客户端重连/重 PREPARE 即自动回到新栈，日志切换仅记 1 对 `WARN`/`INFO`。 |
+| **`ddl_churn_read_load`** | 后台持续执行高频率 `ADD/DROP INDEX`、`ADD/DROP COLUMN`、`TRUNCATE`、`EXCHANGE PARTITION`、`FLASHBACK CLUSTER`，同时 A/B 双边执行点查、范围扫、`PREPARE/EXECUTE` 与持续跨 DDL 的显式只读长事务 | 1. 双栈均不阻塞/不漏掉 MDL（长事务期间 DDL 被预期阻塞直至事务结束，`SELECT` 读不到未提交/已删旧结构）；<br>2. 跨批 diff 与 `gap >= 10000` 触发严格全量重检时无 `8028` 误报、无漏行或幻读数据；<br>3. `FlashbackCluster` 正确触发清理非 flashback 连接。 |
+| **`mixed_cluster_upgrade_guard`**（N11 §4.3） | 使用带高版本元数据的测试集群/注入写入（`tidb_server_version = 233`、未知 `SchemaDiff.Type = 250`、`TableInfo.Version = 6`、表 JSON 增加非零/零值未知测试字段），运行读写混合查询 | 确认 L1 仅记 WARN 不中断服务；L2 经严格全量重检确认不兼容后立即停准入且主动摘除 `/tidb/server/info` 与 syncer session（同集群 Go TiDB 的下一次正常 DDL 不被该节点无限卡死），并在回滚/清表后自动自愈；L3 仅阻断受影响表（报 `1105`），其他库表 0 错误与 P99 0 抖动。 |
 
 ### 5.3 `#560` 大表规模验证与内存/P99 优化路线（~700k 表，最低 100k 表）
 
@@ -501,7 +557,6 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
    - **全量加载 `reset_before_full_load` 高峰值拷贝与逐项写锁**：`infoschema_v2.rs:758-879` 先对每棵 `BTreeMap` 读锁遍历克隆全部 700k 个 pivot（`Vec<TableItem>` 等），随后在循环中对每个表逐一调用 `btree_set`（每次单独 `ptr.write().insert(...)` 争抢全局 `RwLock` 写锁）插入 tomb！700k 表全量加载期间不仅持有临时百万级克隆 `Vec`，还反复抢占与查询读者共享的 `by_id`/`by_name` `RwLock`。
    - **`InfoCache::gc_old_version` 尚未打通（`blocked-by:D06.2`）**：当前历史 version item 随 DDL 次数线性累积不释放（Part 2g 打通前无法清理）。
    - **`PocSnapshot::iter` 全量缓冲**：`ported_domain.rs:207-212` 的 `scan_all` 把单库（甚至单库 700k 表时）全部 KV 原始 JSON 字节一次拉入 `Vec<KvPair>`（Part 2g 迁至流式 `D07.1` 迭代可消减全量 load 瞬时峰值 RSS）。
-
 2. **基准测试方案（`Go v8.5.8` vs `tidb-rs`，先测后改，协同 `D06.3` 归档，排期于 `T4c`）**：
    - **集群规模**：目标 **700,000 张表**（资源受限环境下低配基准至少 **100,000 张表**，分布于多库或高密度单库，同时覆盖含多个索引与分区的表）。
    - **测量指标**：
@@ -522,16 +577,19 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 
 | # | 差异点 | 类别 | Go v8.5.8 行为与位置 | tidb-rs 行为与理由 / 用户可见影响 |
 |---|---|---|---|---|
-| 1 | **拓扑注册 `/topology/tidb` 默认关闭与 `ServerInfo.disable_rpc` 扩展** | 永久（待 D1 终审） | 默认写 `/topology/tidb/<ip>:<listening_port>/{info,ttl}`（`domain.go:1555-1558`, `info.go:765-784,962`）；Go `ServerInfo` 无 `disable_rpc` 字段（`info.go:139-211`） | 默认不写 `/topology/tidb`，避免 TiProxy 按整条 TCP 连接把含写流量路由至只读节点（N11 §4.1 D1）。`ServerInfo.disable_rpc` 是 ADR 0005 扩展字段（`!has_status_server`，开 gRPC status port 时为 `false` 以便接收跨节点 `TypeKill` 与 `CLUSTER_*` 请求）。 |
-| 2 | **禁止参选任何 Owner 与写路径后台循环，且 `syncer.init` 不 CAS 初始化版本键** | 永久 | 默认参选 DDL / stats / bindinfo / autoid owner，运行 disttask、TTL、RU writer、AutoAnalyze（`domain.go:1519-1570`）；`syncer.go:201-204` CAS 初始化 `/tidb/ddl/global_schema_version` 为 `"0"` | 启动硬断言不构造任何 `OwnerManager`、不参选任何 owner，`EtcdSchemaSyncer::init` 不主动向 etcd 初始化写入全局 schema 版本键。 |
-| 3 | **混合集群遇到未知升级元数据主动拒服** | 永久（待 D7 终审） | 忽略 `TableInfo.Version > 5`（`pkg/meta/model/table.go:85`）、未知 `SchemaDiff.Type` 按 default 更新单表（`pkg/infoschema/builder.go:65-110`）、高 bootstrap 版本仅跳过升级（`bootstrap.go:1611-1616`）、JSON 忽略未知字段 | 见 Part 2d：未知 `SchemaDiff.Type` 节点级拒服（`1105`，`load_info_schema` 不退回全量）并注销 etcd；`TableInfo.Version > 5` / 严格未知字段表级拒服（`1105`）；高 bootstrap 仅告警；核心系统表架构不兼容节点级拒服。防长期滞留旧版本误解析新元信息（N11 §4.3）。 |
-| 4 | **`SchemaCacheSize = 0`（无上限 v2）与无 v1/v2 切换** | 永久（`R9`） | v8.5.8 允许 v1 与 `tidb_schema_cache_size = 0` 触发特定行为（`domain.go:602`） | 仅存在 v2 且 `0` 代表无上限缓存（D06.3 §5.6），已记 `docs/compatibility.md`。 |
-| 5 | **禁用 `domainutil.RepairInfo`、`ActionUnlockTable` memcache 与 `schemaFilter`** | 永久 | 支持 repair mode、`mem_cache.Delete`（`schema_validator.go:160-162`）与 next-gen `schemaFilter`（`domain.go:293-420`） | 只读节点不修复元数据、不开启写路径 memcache（`ActionUnlockTable` 清理为 no-op/`X`）、不支持 keyspace（N11 §1）。 |
+| 1 | **拓扑注册 `/topology/tidb` 默认关闭与 `ServerInfo.disable_rpc` 扩展** | 永久（待 §7.1 D1 终审） | 默认写 `/topology/tidb/<ip>:<listening_port>/{info,ttl}`（`domain.go:1555-1558`, `info.go:765-784,962`）；Go `ServerInfo` 无 `disable_rpc` 字段（`info.go:139-211`） | 默认不写 `/topology/tidb`，避免 TiProxy 按整条 TCP 连接把含写流量路由至只读节点（同时 Dashboard/NG Monitoring 不主动发现 `tidb-rs`，但 Go `cluster_info` 经 `/tidb/server/info` 仍可见）。`ServerInfo.disable_rpc` 是 ADR 0005 扩展字段（`!has_status_server`，开 gRPC status port 时为 `false` 以便接收跨节点 `TypeKill` 与 `CLUSTER_*` 请求）。 |
+| 2 | **禁止参选任何 Owner 与写路径后台循环，且 `syncer.init` 不 CAS 初始化版本键** | 永久 | 默认参选 DDL / stats / bindinfo / autoid owner，运行 disttask、TTL、RU writer、AutoAnalyze（`domain.go:1519-1570`）；`syncer.go:201-204` CAS 初始化 `/tidb/ddl/global_schema_version` 为 `"0"` | 启动硬断言不构造任何 `OwnerManager`、不参选任何 owner；`EtcdSchemaSyncer::init` 不主动 CAS 初始化 global schema 版本键（但 `Init` 与 `Restart` 仍同 Go 无条件写自身带 lease `/tidb/ddl/all_schema_versions/<ddl_id>`）。 |
+| 3 | **混合集群遇到未知升级元数据主动拒服** | 永久（待 §7.1 D7 终审） | 忽略 `TableInfo.Version > 5`（`pkg/meta/model/table.go:85`）、未知 `SchemaDiff.Type` 按 default 更新单表（`pkg/infoschema/builder.go:65-110`）、高 bootstrap 版本仅跳过升级（`bootstrap.go:1611-1616`）、JSON 忽略未知字段 | 见 Part 2d：未知 `SchemaDiff.Type` 不回退宽松加载而跑严格全量重检，确认不兼容触发节点级拒服（`1105`）并撤销双 etcd 租约；`TableInfo.Version > 5` / 严格未知字段表级拒服（`1105`）；高 bootstrap 仅告警；核心系统表架构不兼容节点级拒服。 |
+| 4 | **`SchemaCacheSize = 0`（无上限 v2）与无 v1/v2 切换；`changeSchemaCacheSize` 仅本地生效** | 永久（`R9`） | v8.5.8 允许 v1（`domain.go:602`）；`changeSchemaCacheSize`（`domain_sysvars.go:153-163`）先写 TiKV meta 再改内存容量 | 仅存在 v2 且 `0` 代表无上限缓存（D06.3 §5.6），已记 `docs/compatibility.md`；`tidb-rs` 仅随 `SysVarCache` 本地更新 `InfoCache` 容量，绝不写 TiKV meta。 |
+| 5 | **禁用 `domainutil.RepairInfo`、`ActionUnlockTable` memcache 与 `schemaFilter`；暂缓 `closestReplicaRead`** | 永久 / 阶段阻塞（`N11 D10`） | 支持 repair mode、`mem_cache.Delete`（`schema_validator.go:160-162`）、`schemaFilter`（`domain.go:293-420`）与 `closestReplicaReadCheckLoop`（`domain.go:1622-1746`） | 只读节点不修复元数据、不开启写路径 memcache（`ActionUnlockTable` 清理为 no-op/`X`）、不支持 keyspace（N11 §1）；`closestReplicaReadCheckLoop` 因 `N11 D10` 暂拒 `closest-adaptive` 而暂缓。 |
 | 6 | **新栈 `PREPARE` 与显式事务均保持读不查 lease（`#252` `go-gap`）** | 跟随 Go（`R13`） | 只在写事务提交查 lease，只读提交与 autocommit 不查 lease 也不锁 MDL（`session.go:510-513`, `preprocess.go:2101`） | 新栈严格跟随 Go；在 PoC 退役前的过渡期，PoC 与路由器准入仍维持 TSO 级 lease 检查（`#475`/`#483`）。 |
 | 7 | **PoC 显式只读事务在接管前暂不报 MDL（`#549` 第 1 项；`minstartts` 已由 `#550` 解决）** | 临时（Part 2e / `D12.12` 消除） | 所有显式事务均参与 MDL 与 `minstartts` | `#550` 已合入 `minstartts` 上报（[D05.4 spec](../D05.4-sessiontxn/spec.md) §6.5 第 2 条）；仅 PoC 显式只读事务暂不上报 MDL，由 Part 2e 统一扫描与 `D12.12` 接管显式事务彻底关闭 `#549`。 |
 | 8 | **`getTimestampForSchemaVersionWithNonEmptyDiff` 与 `gc_old_version` 暂时为桩** | 临时（Part 2g 消除） | TiKV store 下取真实 MVCC 提交 TS 并异步 GC 旧条目（`domain.go:432`） | Part 2g 前取 `0`（仅首次记 WARN `#484`）且不清理 `Data` 旧 version 索引项（SIEVE 仍受控）。 |
-| 9 | **`SysVarSync` 首载失败不终止启动、不跑写钩子与非阻塞读取（`#539` §8.4 合集）** | 永久/局部临时 | 1) 启动首载失败进程直接退出（`session.go:3723`）；<br>2) `rebuild` 运行全量 `SetGlobal` 钩子（`sysvar_cache.go:141`）；<br>3) 新会话开路径缓存空时同步阻塞 rebuild（`session.go:1296,4144`）；<br>4) 类型校验警告进调用方语句；<br>5) 无 `tidbrs_sysvar_cache_loaded` 指标 | 1) 不停节点，首载前路由器挡回 PoC（`off` 模式用默认）；<br>2) 暂不跑写 meta/写 PD 钩子（`#537` 跟进），仅同步 `#542` 5 个只读原子量与 `domain_sysvars` 只读项；<br>3) 新会话绝不阻塞读 TiKV；<br>4) 校验警告不进会话上下文；<br>5) Part 2c 起补全 `tidb_domain_load_sysvarcache_total` 并补齐 etcd TLS 配置。 |
+| 9 | **`SysVarSync` 首载失败不终止启动、不跑写钩子与非阻塞读取（`#539` §8.4 合集）** | 永久/局部临时 | 启动首载失败进程直接退出（`session.go:3723`）；`rebuild` 跑全量 `SetGlobal` 钩子；新会话缓存空时同步阻塞 rebuild；校验告警进语句；无 `tidbrs_sysvar_cache_loaded` | 首载失败不终止节点、路由挡回 PoC（`off` 用默认）；不跑写 meta/写 PD 钩子，仅同步只读原子量与 `domain_sysvars` 只读项；新会话不阻塞读 TiKV；Part 2c 起补全 `tidb_domain_load_sysvarcache_total` 与 etcd TLS。 |
 | 10 | **PoC 回退 `SET x = DEFAULT` 用编译默认、ControlRuntime 隔离与无内部 SQL** | 临时 / 架构优化 | 统一共用连接池、`SysSessionPool` 跑 restricted SQL；无 PoC/新栈两份会话状态 | PoC 退役后 `SET x = DEFAULT` 统一读集群全局变量；`ControlRuntime` + `ctrl_kv`（Part 2f）提供比 Go 更强的控制面隔离；MDL 扫描直读 `tidb-tablecodec`（Part 2e）。 |
+| 11 | **缓存的 `DDLOwner` `server_id` 读取 vs Go 每次查询访问 etcd** | 内部优化（微窗口差异） | `newTableReaderExecutorContext`（`pkg/executor/table_reader.go:110-120`）构造闭包在每次查询实时调 `ownerManager.GetOwnerID` + `GetServerInfoByID` 查 etcd | `tidb-rs` 在 `ControlRuntime` 异步 watch/刷新 `/tidb/ddl/fg/owner` 并缓存 `ddl_owner_server_id` 供同步 `build_kv_req` 零阻塞读取（遵守 `N3 M-BLOCK`）；在 DDL owner 刚切换的亚秒级 watch 滞后窗口内可能发向旧 owner 并通过错误重试收敛。 |
+| 12 | **Go 非缓存 `Reload` 在 `EnableMDL == true` 下仍写 `/tidb/ddl/all_schema_by_job_versions/0/<ddl_id>`** | 跟随 Go 对齐说明 | `pkg/domain/domain.go:831-840` 在 `!hitCache && oldSchemaVersion < cur` 时固定调用 `UpdateSelfVersion(0, cur)`（`syncer.go:282-284` 落入 `.../0/<ddl_id>`，无租约） | `tidb-rs` `Reload` 与 `Init`/`Restart` 严格保持同构，既在 `Init`/`Restart` 无条件写 `/tidb/ddl/all_schema_versions/<ddl_id>` 支持在线 `ON -> OFF` 切换，也在 `Reload` 照 Go 逻辑调用 `update_self_version(0, cur)`（并计入 `tidb_ddl_update_self_ver_duration_seconds`）。 |
+| 13 | **`mysql.tidb_mdl_view` 对 `tidb-rs` 阻塞者暂不可见** | 临时（至 `D12.13` / `D03.2` 补齐 `status_port` 内存表 RPC） | Go 节点 `status_port` gRPC 响应 `CLUSTER_TIDB_TRX` / `mysql.tidb_mdl_view` 扇出查询（`cluster_tables_test.go:949`） | `crates/poc/server/src/rpc.rs` 当前仅执行 `TypeKill` 且对 `TypeTableScan` 返回空表；正在阻塞 Go DDL 的 `tidb-rs` 会话与锁在 `mysql.tidb_mdl_view` 视图中不可见（仍可经 `tidb-rs` 结构化 `"old running transaction block DDL"` 日志排查）。 |
 
 ---
 
@@ -539,24 +597,29 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 
 ### 7.1 需要负责人决定（`CONSTITUTION.md` §9.1）
 
-> **与既有 [N11 spec](../exceptions/N11-cluster-readts/spec.md) §6（D1–D11）的对账状态说明**：
-> - **已定 / 转移至其他块处理**：**D2**（`server_id` + global KILL，已由 `#542` 决策 7 确认）、**D3**（新栈读不查 lease，已由 `#146`/`#252` `R13` 确认）、**D4 / D5**（PoC 过渡期暂沿用 45s + 回退 `ADR 0003`，PoC 退役后 D4 演进为下面的 **`#481-D3`**）、**D6**（显式只读事务按 Go 无限期阻塞 DDL 直至事务结束，Part 2e `mdlCheckLoop` 照此实现并在长阻塞日志中暴露告警；跨块暂保持 `N11 D6` 推荐方案 **(a)**）、**D8**（显式只读事务语法与 `1792`，已由 `#146`/`#547` 确认）、**D9–D11**（`LowResolutionTs` 后台刷新、`tidb_replica_read` 与 `tidb_rc_read_check_ts` 显式报错——全部归属 **`D05.4` / `D07.1`** 处理，不在 `D06.5` 重复裁决）。
-> - 以下**仅保留**本块中直接决定外部可观测行为与范围的 **4 项待定问题**：
+> **与 [N11 spec](../exceptions/N11-cluster-readts/spec.md)（目前仍处于"调研草案"状态）的对账状态说明**：
+> - **`N11` 中当前仅 3 项已由负责人正式裁决**：**`D2`**（`server_id` + global KILL，已由 `#542` 决策 7 确认并合入 `#562`）、**`D3`**（新栈只读语句不查 lease，已由 `#146`/`#252` `R13` 确认）、**`D8`**（显式只读事务语法与错误码，已由 `#146`/`#547` 确认）。
+> - **`N11` 的 `D4`、`D5`、`D6` 与 `D1`、`D7` 均仍处于待负责人裁定状态**，绝不误标为"已定"！`D9–D11`（`LowResolutionTs`、`tidb_replica_read`、`tidb_rc_read_check_ts`）归属 `D05.4` / `D07.1`；优雅停机顺序因本 spec 全面采用 Go 原生 5 步时序（§2.3.4），不再列入待定；`Stats` 8 个加载函数归 `D11.2`（§1.2）。
+> - 下表列出本块需负责人定夺的 **7 项决策**（含 Phase 2 / `#560` 过关门槛）：
 
 | # | 议题 | 选项 | 推荐方案与理由 |
 |---|---|---|---|
-| **D1**（继承 N11 D1） | **是否向 etcd `/topology/tidb/<ip>:<listening_port>` 注册** | **(a)** 默认不注册（沿用 ADR 0005 / Part 2b 现状）；<br>**(b)** 默认注册，使 TiDB Dashboard 与 TiProxy 立即可见。 | **推荐 (a)**：TiProxy 按整条 TCP 连接转发而不做读写分离（ADR 0009 §2），一旦进 topology 就会将含 `INSERT`/`UPDATE` 的连接分配到只读节点导致大量报错；tidb-rs 发现机制按 ADR 0009 另走独立前缀。 |
-| **D7**（继承 N11 D7） | **混合集群滚动升级 4 层防护（Part 2d）** | **(a)** 采用 Part 2d 4 层防护（未知 diff 与系统表架构不兼容触发 `1105` 节点级拒服并注销 etcd；`TableInfo.Version > 5` / 严格 JSON 未知字段表级报 `1105` 拒服；高 bootstrap 仅告警）；<br>**(b)** 照 Go v8.5.8 静默忽略（遇到新表版本/未知 JSON 字段或未知 diff 时继续运行）。 | **推荐 (a)**：`tidb-rs` 在升级后的集群里可能长期滞留旧版本，静默按旧格式解析新表结构或新 DDL 存在漏读索引、误解编码的静默数据错误风险；明确报 `1105 (HY000)` 并主动注销 etcd 既保障结果正确又不阻塞 Go 节点推进集群 DDL。 |
-| **`#481-D3`**（`#481` 第 3 项 / 替代 D4） | **Schema Lease 失效后只读节点是否提供自动 Stale Read 降级模式（§2.6.3）** | **(a)** 不引入自动 stale read，lease 失效后继续按既有策略等待重载后退回 `ADR 0003` 逐语句读 meta region（或报 `8027`）；<br>**(b)** 引入 `--schema-stale-degrade`（默认 `OFF`），打开时节点锁定在最后已验证 **`TS_safe`** 提供旧快照读（禁 `MaxTS`、附会话 Warning，超过 `--schema-max-degrade-staleness`、`SafePointCache` 超时 `9001` 或触发 GC `9006` 时强制退场报错）。 | **推荐先行落地 (b) 作为默认关闭的可选开关，待 `T4b` 实测后再定默认值**：默认 `OFF` 不改变既有语义，但对极端 meta region 拥堵/失联场景可给予只读集群管理员"保可用不返回 stale 错误"的逃生出口；启用与否直接影响用户是否能容忍读取到旧快照数据，须负责人定夺。 |
-| **D06.5-SlowQ** | **`pkg/domain/topn_slow_query.go`（17 函数）及 `Domain.{LogSlowQuery, ShowSlowQuery, topNSlowQueryLoop}`（3 函数）归属** | **(a)** 移出 `D06.5`，统一归入 **`D14.2`**（slow log、stmt summary、topsql 与 `INFORMATION_SCHEMA.SLOW_QUERY` 联动）；<br>**(b)** 标为 **`X`**（仅由节点级慢查询日志文件 + cluster 表读文件解决，不维护 Go 的堆内 TopN 环）。 | **推荐 (a)**：Go 中 `SHOW SLOW` 与内存 `CLUSTER_SLOW_QUERY` 与 `D14.2` / `D12.13` 强耦合，合并入 `D14.2`（P5）整体设计与取舍更合理。 |
+| **D1**（继承 N11 D1） | **是否向 etcd `/topology/tidb/<ip>:<listening_port>` 注册** | **(a)** 默认不注册（沿用 ADR 0005 / Part 2b 现状）；<br>**(b)** 默认注册，使 TiDB Dashboard、NG Monitoring 与 TiProxy 立即可见。 | **推荐 (a)**：TiProxy 按整条 TCP 连接转发而不做读写分离（ADR 0009 §2），一旦进 topology 就会将含写的连接分配到只读节点导致大量报错；Go 的 `information_schema.cluster_info` 已直接从 `/tidb/server/info` 列出 `tidb-rs`（Dashboard/NG Monitoring 的发现机制可走独立前缀）。 |
+| **D4 + `#481-D3`**（继承 N11 D4 & `#481` 第 3 项） | **Schema Lease 失效后的只读行为，及是否在后 PoC 路径新增自动 Stale Read 降级（与 `R13` 耦合）** | **(a)** 维持 `R13`：Phase 3 后新栈只读路径永不查 schema lease（与 Go 一致）；PoC 过渡期 lease 失效等待 `500ms × 10` 后退回 `ADR 0003`；<br>**(b)** 维持 PoC 现行为（回退 `ADR 0003` 或报 `8027`），Phase 3 后不引入降级；<br>**(c)** **先修订 `R13` 在后 PoC 只读路径加回 lease 健康门控**，并在失效时启用 `--schema-stale-degrade`（默认 `OFF`）：锁定已验证 **`TS_safe`**、校验在途事务 `txn.start_ts <= TS_safe`、禁用 `MaxTS`、动态衍生上限 `tidb_gc_life_time - safepoint_cache_staleness_margin`（`>= 120s`）、触发 `9006`/`9001` 或超时即 fail-closed 报错。 | **如负责人拟为只读集群增加抗 meta-region 长卡死的逃生出口，推荐按 (c) 明确授权后分步落地（默认开关 `OFF`，待 `T4b` 实测定默认值）；若维持与 Go 一致不改变 `R13`，则应选 (a) 并放弃 Phase 3 的自动 stale 降级。** 核心决策前提：是否允许为只读路径修改 `R13` 及用户是否可容忍读到旧快照数据。 |
+| **D5**（继承 N11 D5） | **默认 `--schema-lease` 与 `--schema-sync-max-staleness` 约束** | **(a)** 采用 Go 默认 `--schema-lease = 45s`，启动强制校验 `max_staleness >= lease`；<br>**(b)** 采用更短默认值（如 `15s`）。 | **推荐 (a)**：`45s` 与 Go 一致且经 `#136` 验证能容忍常规 meta region 切主（~12s）；两个参数可配，启动校验 `max_staleness >= lease`（当前 PoC 已落地的原则）。 |
+| **D6**（继承 N11 D6） | **显式只读事务与 `PREPARE` 对集群 DDL 的阻塞上限** | **(a)** 照 Go 无限期阻塞集群 DDL 直至只读事务提交/断开/连接退出（配合 `remove_lock_ddl_jobs` > 1m 打 `INFO`/监控告警）；<br>**(b)** 引入事务阻塞 DDL 超时上限，超时后主动失效该长事务报 `8028` 并释放 MDL。 | **推荐 (a)**：严格对齐 Go v8.5.8 行为（无额外中断用户长分析事务的 `8028` 兼容风险），并通过 `remove_lock_ddl_jobs` 长阻塞日志与指标暴露告警。 |
+| **D7**（继承 N11 D7） | **混合集群滚动升级 4 层防护（Part 2d）及 v8.5.x 小补丁 JSON 零值容忍度** | **(a1)** 采用 Part 2d 4 层防护，且 `unmarshal_json_strict` 对**仅携带零值（`null`/`0`/`""`/`false`/`[]`/`{}`）的未知字段放行并去重告警**，对非零未知字段/高 `TableInfo.Version > 5`/未知 `SchemaDiff.Type`/核心系统表缺失列精确触发 `1105` 表级或节点级拒服；<br>**(a2)** 严格拒绝**任何**未知 JSON 字段（含零值字段）；<br>**(b)** 照 Go v8.5.8 静默忽略所有未知字段/表版本/未知 diff。 | **推荐 (a1)**：因为 Go 结构体普遍未标 `omitempty`，即使是 v8.5.x 小补丁新增的默认关闭字段也会在 JSON 中写出零值，选 (a2) 会在例行升级 `mysql.user` 时导致 L4 节点全员停服，而 (b) 存在漏读新索引的静默错行风险；**(a1)** 兼顾正确性与补丁升级可用性（对端 `ServerInfo` 解码保持宽松）。 |
+| **`#560` / `#481` Phase 2 过关门槛**（`§9.1(c)`） | **进入 Phase 3（彻底退役 `poc-domain`）的资源与稳定性基准验收门槛** | 须由负责人批准 `T4b` / `T4c`（100k–700k 表 + `meta_region_saturate`）的定量 Go/No-Go 指标门槛： | **候选门槛（供负责人核准调整）**：<br>1. **大表内存（`#560`）**：700k 表（低配环境至少 100k 表）全量加载与 DDL churn 稳态下，`tidb-rs` RSS 增量及峰值字节 **不高于 Go v8.5.8 常驻 RSS 的 1.2x**，且不发生无界增长（验证 `gc_old_version` 与流式迭代器生效）；<br>2. **延迟与卡顿（`#560`）**：全量 `Reload` 耗时、DDL churn 期间前端点查/短范围查 P99 延迟与最长单次卡顿 `max_stall_ms` **不劣于 Go v8.5.8 同集群基线**；<br>3. **Meta Region 抗过载（`#481`）**：`meta_region_saturate` 下，`tidb-rs` 维持健康服务与自动恢复能力 **不劣于 Go v8.5.8 基线**，且控制面 `/status` 心跳在 `ExecPool` 饱和下无饥饿超时。 |
 
 ### 7.2 维护者已定（`CONSTITUTION.md` §9.2，不改用户可见语义）
 
-1. **Part 2a–2g 七段落地顺序与 PoC Phase 0–3 渐进退役策略（§2、§3）**：通过内部模块重组与 `--schema-sync-engine=domain|poc` 临时开关完成切流，对 SQL 客户端透明。
-2. **`#481` 第 2 项 Meta Region 读隔离方案（§2.6.2）**：优先落地 `ControlRuntime` + 独立 `ctrl_kv` + `CommandPri::High` + 专用 `RequestSource` + 45s 预算内分级短超时快重试；连续失败后可先试 `FollowerRead`，并明确在完全卡死 Leader 上需依赖 `StaleRead`（§2.6.3），均保持快照因果一致性而不改变语义。
-3. **单一 `EtcdClient` 复用 `/tidb/sysvars` 等 5 条 watch（§2.3.2）与 `refreshMDLCheckTableInfo` 直读 `tidb-tablecodec`（§2.5）**：消除 `sysvar_loader.rs` 与 `privilege_loader.rs` 重复 `/tidb/sysvars` watcher、多条独立 etcd 连接/线程与无谓 Restricted SQL 依赖，遵循 `N0` rank 12 分层规范。
-4. **`tidb-model` `unmarshal_json_strict` 开关仅在 `Domain` schema reload 启用（§2.4）**：保障 L1 测试与 `govec` 向量零变动。
-5. **`#539`（`#521`）既定内部规则（§2.0.4）**：`SysVarSync` 全模式启用、首载失败不致命、后续命令重试加载、`off` 模式默认兜底、`SetGlobal` 写副作用钩子留由 `#537` 分类跟进。
+1. **Part 2a–2g 七段落地顺序、Rule 11 全程接线与 PoC Phase 0–3 渐进退役策略（§2、§3）**：从 Phase 0 起以 `--schema-sync-engine=domain|poc` 在 `poc-server/main.rs` 真实调用且互斥注册，对 SQL 客户端透明；Phase 3 `converge.py` 目标为 **`144`（21 已移植 + 123 分期移植）**。
+2. **全面采用 Go 原生 5 步停机序（§2.3.4 & [runtime-control.md](../exceptions/N3-A1-concurrency-memory/runtime-control.md)）**：`svr.Close()` 停接入 → `DrainClients` / `KillAllConnections`（全程保活 etcd 成员与 `server_id`）→ 停看门狗 → `Domain::Close()` 释 etcd/租约/ID → 停 `ControlRuntime` 与基础设施。
+3. **`D06.5-SlowQ` 归属调整（移出 `D06.5` 归入 `D14.2`）**：`pkg/domain/topn_slow_query.go`（17 函数）及 `Domain.{LogSlowQuery, ShowSlowQuery, topNSlowQueryLoop}`（3 函数）共 20 个函数归属 **`D14.2`**（slow log / `SLOW_QUERY` 诊断模块整体处理，属 `§9.2` 内部块划分，不改用户可见语义；若未来 `D14.2` 提议完全删除 `ADMIN SHOW SLOW` 内存环标 `X`，届时再按 `§9.1` 上报负责人决定）。
+4. **`#481` 第 2 项 Meta Region 读隔离方案（§2.6.2）**：优先落地 `ControlRuntime` + 独立 `ctrl_kv` + `CommandPri::High` + 专用 `RequestSource` + 45s 预算内分级短超时快重试；连续失败后可先试 `FollowerRead`（仅降慢响应但未卡死的 Leader），并明确在完全卡死 Leader 上需依赖 `StaleRead`。
+5. **Etcd Watch 收拢（3+1）、`MinJobIDRefresher` 只读扫描与 `changeSchemaCacheSize` 本地半边拆分（§2.3.2、§2.3.3、§2.5）**：单一 `EtcdClient` 复用 3 条 Go 原生 watch + 1 条 `/tidb/ddl/fg/owner` 缓存辅助 watch（消除重复 `/tidb/sysvars` watcher 并补齐 etcd TLS）；`refreshMDLCheckTableInfo` 搭配 `10s` `MinJobIDRefresher` 均走 `tidb-tablecodec`（不硬编码 `0`、不依赖 Restricted SQL）；`changeSchemaCacheSize` 照 `SwitchMDL` 仅同步本地 `InfoCache` 容量而不写 TiKV meta。
+6. **L3/L4 `unmarshal_json_strict` 仅对 `Domain` reload 启用（§2.4）**：保障 L1 测试、`govec` 向量及对端 `ServerInfo` 解码零变动；统一 L2 未知 diff、冷启动、`Restart`、`gap >= 10000` 执行严格全量重检逻辑。
+7. **`#539`（`#521`）既定内部规则（§2.0.4）**：`SysVarSync` 全模式启用、首载失败不致命、后续命令重试加载、`off` 模式默认兜底、`SetGlobal` 写副作用钩子留由 `#537` 分类跟进。
 
 ### 7.3 本文所用 ID
 
@@ -564,12 +627,13 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 |---|---|
 | `D00.3` | 运行时日志（`tidb-log`）与运维可观测格式规范（含黄金日志字段契约） |
 | `D01.10` | 磁盘溢写（disk spill）与临时存储执行器限制块 |
+| `D03.1` / `D03.2` | MySQL 协议服务端、会话管理与集群状态/信息系统表 |
 | `D04.1` | 认证与权限检查块（`tidb-privilege`、`mysql.*` 权限表） |
 | `D05.2` / `D05.3` / `D05.4` | 会话变量（`SessionVars`）/ 会话（`tidb-session`）/ 事务上下文与 stale read（`tidb-sessiontxn`） |
 | `D06.1`–`D06.7` | 元数据模型（`tidb-model`）/ meta 读取（`tidb-meta`）/ InfoSchema v2（`tidb-infoschema`）/ table 抽象 / **Domain 与 Schema 同步（本块 `tidb-domain`）** / 内存表 / systable 写入与 sysvar cache（`tidb-systable`） |
 | `D07.0`–`D07.3` | KV 接口 / Store driver（`tidb-store`）/ Coprocessor 客户端（`D07.2-1` `buildTiDBMemCopTasks`）/ DistSQL |
-| `D10.2` / `D10.8` / `D11.2` / `D12.1` / `D12.12` / `D12.13` / `D13.1` / `D13.2` / `D14.1` / `D14.2` | 路径选择 / 点查 / 统计信息加载 / 读执行器 / SIMPLE 与事务语句 / 内存表读取 / Plan Cache / SQL Binding / Metrics / 慢日志与诊断 |
+| `D09.13` / `D10.2` / `D10.8` / `D11.2` / `D12.1` / `D12.12` / `D12.13` / `D13.1` / `D13.2` / `D14.1` / `D14.2` | 逻辑算子关键键 / 路径选择 / 点查 / 统计信息加载 / 读执行器 / SIMPLE 与事务语句 / 内存表读取 / Plan Cache / SQL Binding / Metrics / 慢日志与诊断 |
 | `DEF.MPP` / `N0` / `N3` / `N10` / `N11` / `A3` | 不支持特性（TiFlash/MPP）/ Crate 分层 / 运行时并发与内存控制 / Resource Control & Runaway / 集群成员与只读节点例外规范 / 缓存实现例外 |
 | `VS1-14m` / `VS1-17` / `VS1-17b` | 垂直切片任务项：新栈 MDL 上报 / Schema 加载第 1 部分 / SchemaValidator & Checker & Loop 第 2 部分 |
-| `ADR 0003` / `ADR 0005` / `ADR 0006` / `ADR 0008` | 逐语句历史 TS 读 schema 回退路径 / 加入集群 schema sync 协议 / Metrics 规范 / 事务可见性与 Safepoint |
+| `ADR 0003` / `ADR 0005` / `ADR 0006` / `ADR 0008` / `ADR 0009` | 逐语句历史 TS 读 schema 回退路径 / 加入集群 schema sync 协议 / Metrics 规范 / 事务可见性与 Safepoint / 流量接入 |
 | `R9` / `R13` / `R35` | `rulings.toml` 已确认裁决：`tidb_schema_cache_size=0` 无上限 / `#252` autocommit 读不锁 MDL 且不查 lease / 构建元数据版号格式 |
