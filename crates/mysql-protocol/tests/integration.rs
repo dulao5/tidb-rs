@@ -124,6 +124,10 @@ impl SessionHandler for Session {
                 self.in_txn = true;
                 Ok(Response::ok())
             }
+            "commit" => {
+                self.in_txn = false;
+                Ok(Response::ok())
+            }
             // Sent by mysql_async right after connecting.
             "select @@max_allowed_packet,@@wait_timeout" => Ok(Response::ResultSet(ResultSet {
                 columns: vec![
@@ -933,4 +937,182 @@ async fn account_locked_returns_3118_after_password_check() {
     let cu: Option<String> = conn.query_first("SELECT CURRENT_USER()").await.unwrap();
     assert_eq!(cu.as_deref(), Some("u_ok@127.0.%"));
     conn.disconnect().await.unwrap();
+}
+
+/// Match Go graceful shutdown order (`cmd/tidb-server/main.go:327-334`, #570):
+/// once `shutdown` fires while an explicit transaction is draining, the TCP listen socket is
+/// dropped immediately (refusing new connections), and `Server::serve` does not return until
+/// the active transaction finishes so post-`serve` cleanup runs strictly after drain.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_drops_listener_immediately_and_waits_for_in_txn_drain() {
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration as StdDuration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let post_serve_ran = Arc::new(AtomicBool::new(false));
+    let post_serve_flag = Arc::clone(&post_serve_ran);
+    let config = ServerConfig {
+        drain_wait: StdDuration::from_secs(5),
+        cancel_wait: StdDuration::from_secs(1),
+        ..ServerConfig::default()
+    };
+    let server_task = tokio::spawn(async move {
+        Server::new(config, Factory)
+            .serve(listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+            .unwrap();
+        post_serve_flag.store(true, Ordering::SeqCst);
+    });
+
+    // Open a client and enter an explicit transaction so `needs_drain_wait()` is true.
+    let (mut c, ok) = Raw::connect(
+        addr,
+        BASE_CAPS,
+        "root",
+        "",
+        auth_plugin::MYSQL_NATIVE_PASSWORD,
+    )
+    .await;
+    assert_eq!(ok[0], 0);
+    c.command(command::QUERY, b"begin").await;
+    assert_eq!(c.read().await, [0, 0, 0, 3, 0, 0, 0]);
+
+    // Trigger graceful shutdown while the transaction is still open.
+    stop_tx.send(()).unwrap();
+
+    // 1. New TCP connections must be refused immediately once `drop(listener)` executes,
+    //    before the active transaction finishes draining.
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(2);
+    loop {
+        match TcpStream::connect(addr).await {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => break,
+            // A connect racing with `drop(listener)` can be accepted into the backlog and
+            // immediately reset by the kernel when the listen fd closes.
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("unexpected connect error during drain: {e}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listener stayed open after shutdown"
+        );
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+
+    // 2. While the transaction remains open, `Server::serve` must still be draining and
+    //    post-`serve` cleanup (cluster lease / server_id release) must not have run.
+    tokio::time::sleep(StdDuration::from_millis(150)).await;
+    assert!(
+        !server_task.is_finished(),
+        "Server::serve returned before active transaction finished"
+    );
+    assert!(
+        !post_serve_ran.load(Ordering::SeqCst),
+        "post-serve cleanup ran before drain completed"
+    );
+    let err = TcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+    // The in-flight transaction can still run queries and commit cleanly during drain.
+    c.command(command::QUERY, b"select 1").await;
+    assert_eq!(c.read().await, [1]);
+    let _col = c.read().await;
+    assert!(is_eof(&c.read().await));
+    assert_eq!(c.read().await, [1, b'1']);
+    assert!(is_eof(&c.read().await));
+
+    c.command(command::QUERY, b"commit").await;
+    assert_eq!(c.read().await, [0, 0, 0, 2, 0, 0, 0]);
+
+    // 3. Once the transaction finishes, drain completes promptly and post-`serve` cleanup runs.
+    tokio::time::timeout(StdDuration::from_secs(2), server_task)
+        .await
+        .expect("Server::serve did not finish promptly after COMMIT")
+        .unwrap();
+    assert!(post_serve_ran.load(Ordering::SeqCst));
+}
+
+/// When an active transaction does not finish before `drain_wait` expires, `Server::serve`
+/// refuses new connections immediately, waits the full `drain_wait` window, kills remaining
+/// connections, and only then returns so post-`serve` cleanup runs strictly afterwards (#570).
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_waits_full_drain_wait_before_post_serve_cleanup() {
+    use std::io;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration as StdDuration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let post_serve_ran = Arc::new(AtomicBool::new(false));
+    let post_serve_flag = Arc::clone(&post_serve_ran);
+    let drain_wait = StdDuration::from_millis(250);
+    let config = ServerConfig {
+        drain_wait,
+        cancel_wait: StdDuration::from_secs(1),
+        ..ServerConfig::default()
+    };
+    let server_task = tokio::spawn(async move {
+        Server::new(config, Factory)
+            .serve(listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+            .unwrap();
+        post_serve_flag.store(true, Ordering::SeqCst);
+    });
+
+    let (mut c, ok) = Raw::connect(
+        addr,
+        BASE_CAPS,
+        "root",
+        "",
+        auth_plugin::MYSQL_NATIVE_PASSWORD,
+    )
+    .await;
+    assert_eq!(ok[0], 0);
+    c.command(command::QUERY, b"begin").await;
+    assert_eq!(c.read().await, [0, 0, 0, 3, 0, 0, 0]);
+
+    let t0 = Instant::now();
+    stop_tx.send(()).unwrap();
+
+    // New connections are refused immediately while the transaction is still open.
+    let deadline = tokio::time::Instant::now() + StdDuration::from_secs(2);
+    loop {
+        match TcpStream::connect(addr).await {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("unexpected connect error during drain: {e}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "listener stayed open after shutdown"
+        );
+        tokio::time::sleep(StdDuration::from_millis(5)).await;
+    }
+    assert!(
+        !post_serve_ran.load(Ordering::SeqCst),
+        "post-serve cleanup must wait for drain_wait"
+    );
+
+    tokio::time::timeout(StdDuration::from_secs(3), server_task)
+        .await
+        .expect("Server::serve did not finish after drain_wait expired")
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= StdDuration::from_millis(200),
+        "Server::serve returned too early before drain_wait elapsed: {elapsed:?}"
+    );
+    assert!(post_serve_ran.load(Ordering::SeqCst));
+    drop(c);
 }

@@ -163,6 +163,10 @@ impl<F: SessionFactory> Server<F> {
                 }
             }
         }
+        // Match Go `svr.Close()` before `DrainClients` (`cmd/tidb-server/main.go:327-334`,
+        // `pkg/server/server.go:1012-1072`): drop the TCP listen socket immediately so no new
+        // client connections can queue in the OS backlog during the drain window (#570).
+        drop(listener);
         // Match Go Server.DrainClients (pkg/server/server.go:1012-1072):
         // skip idle connections that are reading and not in a transaction; wait up to
         // `drain_wait` (default 15s) for active/in-txn connections only.
