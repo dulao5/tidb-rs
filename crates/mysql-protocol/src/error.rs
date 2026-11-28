@@ -68,12 +68,15 @@ impl SqlError {
         self
     }
 
-    /// Converts a structured [`tidb_base::Error`] into a wire [`SqlError`] preserving MySQL
-    /// code, SQLSTATE, message, and RFC `source_err`.
-    pub fn from_tidb_error(err: &tidb_base::Error) -> Self {
-        let sqle = tidb_base::terror::to_sql_error(err);
-        let msg = String::from_utf8_lossy(&sqle.message).into_owned();
-        Self::new(sqle.code, msg).with_source_err(err.clone())
+    /// Builds a [`SqlError`] from a [`tidb_base::Error`], preserving registered MySQL error
+    /// codes (`terror::to_sql_error`, e.g. `9001`, `9006`, `1317`, `1227`) and attaching `source_err`.
+    pub fn from_tidb_error(e: &tidb_base::Error) -> Self {
+        if e.is_normalized() {
+            let m = tidb_base::terror::to_sql_error(e);
+            return Self::new(m.code, String::from_utf8_lossy(&m.message).into_owned())
+                .with_source_err(e.clone());
+        }
+        Self::unknown(String::from_utf8_lossy(&e.error()).into_owned()).with_source_err(e.clone())
     }
 
     /// Error 1105, used for errors without a specific code (e.g. TiDB's `ErrMalformPacket`).

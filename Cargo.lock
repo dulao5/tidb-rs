@@ -2556,6 +2556,7 @@ dependencies = [
 name = "poc-kv"
 version = "0.0.0"
 dependencies = [
+ "etcd-client",
  "futures",
  "thiserror 1.0.69",
  "tidb-base",
@@ -2604,6 +2605,7 @@ name = "poc-session"
 version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
+ "etcd-client",
  "futures",
  "parking_lot 0.12.5",
  "poc-domain",
@@ -2615,6 +2617,7 @@ dependencies = [
  "tidb-executor",
  "tidb-expression",
  "tidb-infoschema",
+ "tidb-kv",
  "tidb-memory",
  "tidb-meta",
  "tidb-metrics",
