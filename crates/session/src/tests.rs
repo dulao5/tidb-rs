@@ -1031,11 +1031,20 @@ fn random_interleaving_of_new_fallback_and_poc() {
                 }
             }
         }
-        // The durations (DurationWaitTS, DurationCompile) are timings.
+        // The durations (DurationWaitTS, DurationCompile) and wall-clock `create_time` are timings.
         let timeless = |s: &Session| {
             s.state_snapshot()
                 .lines()
                 .filter(|l| !l.starts_with("Duration"))
+                .map(|l| {
+                    if let Some((head, rest)) = l.split_once("create_time: Some(SystemTime {")
+                        && let Some((_, tail)) = rest.split_once("}), ")
+                    {
+                        format!("{head}create_time: Some(<TIME>), {tail}")
+                    } else {
+                        l.to_owned()
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -4488,6 +4497,137 @@ fn full_path_detach_on_close_early_error_and_session_close() {
     assert_eq!(s.vars().mem_root.get_children_for_test().len(), 1);
     s.close();
     assert!(s.vars().mem_root.get_children_for_test().is_empty());
+}
+
+/// Should-Fix #5: `reset_context_of_stmt` installs `PanicOnExceed` (killing with `8175`) for
+/// `"CANCEL"` and lowercase `"cancel"`, and `LogOnExceed` (logging without killing) for `"LOG"`
+/// and lowercase `"log"`.
+#[test]
+fn reset_context_of_stmt_oom_action_cancel_log_and_lowercase() {
+    use std::sync::atomic::Ordering;
+
+    static OOM_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = OOM_TEST_LOCK.lock();
+
+    let prev_oom = tidb_sessionctx::variable::tidb_vars::OOMAction.load();
+    let store = MockStore::new(10);
+
+    for (action_val, expect_cancel) in [
+        ("CANCEL", true),
+        ("cancel", true),
+        ("LOG", false),
+        ("log", false),
+    ] {
+        tidb_sessionctx::variable::tidb_vars::OOMAction.store(action_val.to_owned());
+        let mut s = session(&store);
+        s.set_domain_info_schema(sbtest_info_schema());
+        s.load_common_global_variables_if_needed().unwrap();
+        s.vars_mut().connection_id = 909;
+        s.vars_mut().mem_quota_query = 1024;
+
+        let stmt = parse("SELECT 1");
+        tidb_executor::select::reset_context_of_stmt(s.core_mut(), &stmt, "SELECT 1").unwrap();
+        assert_eq!(s.vars().mem_root.get_bytes_limit(), 1024);
+
+        let stmt_tracker = s.vars().stmt_ctx().mem_tracker.clone().expect("attached");
+        let consume_res = stmt_tracker.consume(4096);
+        if expect_cancel {
+            let err = consume_res.expect_err("CANCEL/cancel must return 8175");
+            assert_eq!(err.code(), 8175, "action={action_val}: {err}");
+            assert_eq!(
+                s.core().sql_killer().get_kill_signal(),
+                tidb_memory::sqlkiller::QueryMemoryExceeded,
+                "action={action_val}"
+            );
+        } else {
+            consume_res.expect("LOG/log must not cancel query");
+            assert_eq!(
+                s.core().sql_killer().get_kill_signal(),
+                0,
+                "action={action_val} must not set kill signal"
+            );
+        }
+        s.vars().stmt_ctx().detach_mem_disk_tracker();
+        assert!(s.vars().mem_root.get_children_for_test().is_empty());
+        assert_eq!(s.core().sql_killer().conn_id.load(Ordering::SeqCst), 909);
+    }
+
+    tidb_sessionctx::variable::tidb_vars::OOMAction.store(prev_oom);
+}
+
+/// Must-Fix #1, #2 & Should-Fix #3 on the new stack:
+/// - Production `prepare_txn_ctx` populates `TransactionContext.create_time` and exposes it via
+///   `ProcessInfo.cur_txn_create_time` (including when idle in an open transaction).
+/// - Compiled table-scan plans populate `ProcessInfo.stats_info` via `collect_plan_stats_version`.
+/// - Binary `COM_STMT_EXECUTE` starts `ProcessInfo` with empty SQL before planning and updates to
+///   unpacked SQL at execution start (resetting `pi.time` so planning time is not charged).
+#[test]
+fn new_stack_txn_create_time_stats_info_and_binary_exec_process_info() {
+    use std::time::{Duration, SystemTime};
+    use tidb_types::datum::new_int_datum;
+
+    let _serial = PREPARED_COUNT.lock();
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().connection_id = 31415;
+    s.vars_mut().command_value = u32::from(tidb_base::mysql::ComQuery);
+
+    // 1. Real query on `sbtest1` populates both `cur_txn_create_time` and `stats_info`.
+    let before = SystemTime::now() - Duration::from_secs(1);
+    let rs = block_on(s.execute_stmt(
+        parse("SELECT c FROM sbtest1 ORDER BY id"),
+        "SELECT c FROM sbtest1 ORDER BY id",
+    ))
+    .unwrap()
+    .expect("result set");
+    let pi = s.core().show_process_info().expect("process info");
+    assert!(
+        pi.cur_txn_create_time.is_some_and(|t| t >= before),
+        "expected production cur_txn_create_time, got {:?}",
+        pi.cur_txn_create_time
+    );
+    assert!(
+        pi.stats_info.contains("sbtest1:pseudo"),
+        "expected stats_info with sbtest1:pseudo, got {:?}",
+        pi.stats_info
+    );
+    block_on(rs.close(&mut s)).unwrap();
+
+    // 2. Idle in an open transaction keeps `cur_txn_create_time` visible under ComSleep.
+    s.vars_mut().set_in_txn(true);
+    s.core_mut()
+        .set_process_info("", SystemTime::now(), tidb_base::mysql::ComSleep, 0);
+    let idle_pi = s.core().show_process_info().expect("idle process info");
+    assert_eq!(idle_pi.command, tidb_base::mysql::ComSleep);
+    assert_eq!(idle_pi.info, "");
+    assert!(
+        idle_pi.cur_txn_create_time.is_some(),
+        "idle-in-txn session must retain cur_txn_create_time"
+    );
+    s.vars_mut().set_in_txn(false);
+
+    // 3. Binary COM_STMT_EXECUTE: `execute_prepared_stmt` passes empty `text` before planning,
+    //    then `ExecStmt::exec` sets the unpacked SQL text and resets `pi.time`.
+    let prep = block_on(s.prepare_stmt("SELECT c FROM sbtest1 WHERE id = ? ORDER BY id")).unwrap();
+    s.vars_mut().command_value = u32::from(tidb_base::mysql::ComStmtExecute);
+    s.vars_mut().max_execution_time = 2500;
+    let rs2 = block_on(s.execute_prepared_stmt(prep.stmt_id, vec![new_int_datum(1)]))
+        .unwrap()
+        .expect("result set");
+    let exec_pi = s.core().show_process_info().expect("exec process info");
+    assert_eq!(exec_pi.command, tidb_base::mysql::ComStmtExecute);
+    assert_eq!(
+        exec_pi.info,
+        "SELECT c FROM sbtest1 WHERE id = ? ORDER BY id"
+    );
+    assert_eq!(exec_pi.max_execution_time, 2500);
+    block_on(rs2.close(&mut s)).unwrap();
+    s.drop_prepared_stmt(prep.stmt_id).unwrap();
 }
 
 /// #509 Step 2: `Session::prepare_stmt` (both table preloading and `PrepareExec::next`) respects

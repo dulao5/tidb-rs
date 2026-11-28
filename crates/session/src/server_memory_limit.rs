@@ -236,7 +236,8 @@ pub fn kill_sess_if_needed_with_stats(
             let mem_usage = t.bytes_consumed();
             // If the memory usage of the top1 session is less than
             // tidb_server_memory_limit_sess_min_size, do not kill it.
-            if (mem_usage.max(0) as u64) < limit_sess_min_size {
+            // Match Go `uint64(memUsage) < limitSessMinSize` cast.
+            if (mem_usage as u64) < limit_sess_min_size {
                 MemUsageTop1Tracker.compare_and_swap(&top1, None);
                 top1 = None;
             } else if let Some(info) = sm.get_process_info(session_id) {

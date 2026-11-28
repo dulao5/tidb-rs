@@ -492,10 +492,7 @@ impl ExecStmt {
 
         let cmd = sctx.get_session_vars().command_value as u8;
         let sql = self.origin_text().to_owned();
-        let mut max_execution_time = sctx.get_session_vars().get_max_execution_time();
-        if !sctx.get_session_vars().stmt_ctx().in_select_stmt {
-            max_execution_time = 0;
-        }
+        let max_execution_time = sctx.get_session_vars().get_max_execution_time();
         // Update processinfo, ShowProcess() will use it.
         sctx.set_process_info(&sql, SystemTime::now(), cmd, max_execution_time);
         // StmtCtx.StmtType = stmtctx.GetStmtLabel(ctx, a.StmtNode): GetStmtLabel is D00.1,

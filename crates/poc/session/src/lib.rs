@@ -850,6 +850,7 @@ impl PocState {
         redact_sql: &str,
         session_alias: &str,
         txn_start_ts: u64,
+        txn_create_time: Option<SystemTime>,
         max_execution_time: u64,
     ) {
         let oom_alarm_variables_info = self
@@ -876,6 +877,7 @@ impl PocState {
             redact_sql,
             session_alias,
             txn_start_ts,
+            txn_create_time,
             max_execution_time,
             oom_alarm_variables_info,
         );
@@ -1529,42 +1531,13 @@ impl PocState {
 
     fn set(&mut self, assignments: &[SetAssignment]) -> Result<(), SqlError> {
         self.default_session()?;
-        // Privilege check for supported ScopeInstance `SET GLOBAL` assignments (Go PlanBuilder.buildSet).
-        if let Some(pm) = &self.privilege_manager {
-            let needs_global_priv = assignments.iter().any(|a| match a {
-                SetAssignment::SysVar { name, global, .. } => {
-                    let is_supported_instance = tidb_sessionctx::variable::get_sys_var(name)
-                        .is_some_and(|sv| {
-                            matches!(
-                                sv.name,
-                                "tidb_expensive_query_time_threshold"
-                                    | "tidb_expensive_txn_time_threshold"
-                            )
-                        });
-                    is_supported_instance
-                        && (*global
-                            || self
-                                .default_vars
-                                .as_deref()
-                                .is_some_and(|dv| dv.vars().enable_legacy_instance_scope))
-                }
-                _ => false,
-            });
-            if needs_global_priv
-                && !pm.request_dynamic_verification(
-                    &self.active_roles,
-                    "SYSTEM_VARIABLES_ADMIN",
-                    true,
-                )
-            {
-                return Err(router::sql_error(
-                    &tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
-                        .gen_with_stack_by_args(tidb_base::go_args![
-                            "SUPER or SYSTEM_VARIABLES_ADMIN(s)"
-                        ]),
-                ));
-            }
-        }
+        // Privilege check for supported ScopeInstance `SET GLOBAL` assignments
+        // (Go `pkg/planner/core/planbuilder.go:739-742`: only when `IsGlobal`, `withGrant = false`).
+        check_set_global_expensive_privilege(
+            self.privilege_manager.as_deref(),
+            &self.active_roles,
+            assignments,
+        )?;
         let vars = self
             .default_vars
             .as_mut()
@@ -1603,6 +1576,42 @@ impl PocState {
             });
         }
         result
+    }
+}
+
+fn check_set_global_expensive_privilege(
+    privilege_manager: Option<&dyn tidb_privilege::PrivilegeManager>,
+    active_roles: &[tidb_parser::auth::RoleIdentity],
+    assignments: &[SetAssignment],
+) -> Result<(), SqlError> {
+    let Some(pm) = privilege_manager else {
+        return Ok(());
+    };
+    let needs_global_priv = assignments.iter().any(|a| match a {
+        SetAssignment::SysVar { name, global, .. } if *global => {
+            tidb_sessionctx::variable::get_sys_var(name).is_some_and(|sv| {
+                matches!(
+                    sv.name,
+                    "tidb_expensive_query_time_threshold" | "tidb_expensive_txn_time_threshold"
+                )
+            })
+        }
+        _ => false,
+    });
+    if needs_global_priv
+        && !pm.request_dynamic_verification(active_roles, "SYSTEM_VARIABLES_ADMIN", false)
+    {
+        return Err(router::sql_error(
+            &tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
+                .gen_with_stack_by_args(tidb_base::go_args!["SUPER or SYSTEM_VARIABLES_ADMIN"]),
+        ));
+    }
+    Ok(())
+}
+
+fn detach_idle_stmt_tracker(session: &tidb_session::Session) {
+    if !session.has_unfinished_stmt() {
+        session.vars().stmt_ctx().detach_mem_disk_tracker();
     }
 }
 
@@ -1668,6 +1677,7 @@ fn store_process_info_entry(
     redact_sql: &str,
     session_alias: &str,
     txn_start_ts: u64,
+    txn_create_time: Option<SystemTime>,
     max_execution_time: u64,
     oom_alarm_variables_info: OOMAlarmVariablesInfo,
 ) {
@@ -1676,6 +1686,11 @@ fn store_process_info_entry(
         Some(prev) if prev.info == sql && prev.command == command => prev.time,
         _ => SystemTime::now(),
     };
+    let expensive_txn_log_time = tidb_sessionctx::session_mgr::AtomicUnixTime::from_option(
+        old.as_deref()
+            .filter(|prev| prev.cur_txn_start_ts != 0 && prev.cur_txn_start_ts == txn_start_ts)
+            .and_then(|prev| prev.expensive_txn_log_time.load()),
+    );
     ctrl.process_info.store(Some(Arc::new(ProcessInfo {
         id: ctrl.conn_id,
         user: user.to_owned(),
@@ -1690,6 +1705,8 @@ fn store_process_info_entry(
         redact_sql: redact_sql.to_owned(),
         session_alias: session_alias.to_owned(),
         cur_txn_start_ts: txn_start_ts,
+        cur_txn_create_time: txn_create_time,
+        expensive_txn_log_time,
         oom_alarm_variables_info,
         ..ProcessInfo::default()
     })));
@@ -1716,6 +1733,10 @@ fn mark_process_info_in_select_entry(ctrl: &ConnControl, max_execution_time: u64
         redact_sql: prev.redact_sql.clone(),
         session_alias: prev.session_alias.clone(),
         cur_txn_start_ts: prev.cur_txn_start_ts,
+        cur_txn_create_time: prev.cur_txn_create_time,
+        expensive_txn_log_time: tidb_sessionctx::session_mgr::AtomicUnixTime::from_option(
+            prev.expensive_txn_log_time.load(),
+        ),
         oom_alarm_variables_info: prev.oom_alarm_variables_info.clone(),
         ..ProcessInfo::default()
     })));
@@ -2175,28 +2196,14 @@ impl SessionHandler for Session {
             }
             Some(mut router) => {
                 router.close(&mut self.state, stmt_id);
-                if !router.new_stack().session().has_unfinished_stmt() {
-                    router
-                        .new_stack()
-                        .session()
-                        .vars()
-                        .stmt_ctx()
-                        .detach_mem_disk_tracker();
-                }
+                detach_idle_stmt_tracker(router.new_stack().session());
             }
         }
     }
 
     fn reset_stmt(&mut self, _stmt_id: u32) {
-        if let Some(router) = &mut self.router
-            && !router.new_stack().session().has_unfinished_stmt()
-        {
-            router
-                .new_stack()
-                .session()
-                .vars()
-                .stmt_ctx()
-                .detach_mem_disk_tracker();
+        if let Some(router) = &mut self.router {
+            detach_idle_stmt_tracker(router.new_stack().session());
         }
     }
 
@@ -2338,9 +2345,39 @@ impl SessionHandler for Session {
         let status = self.status_flags();
         let redact = self.redact_mode().to_owned();
         let alias = self.session_alias().to_owned();
-        let ts = self.txn_timestamp();
+        let (ts, create_time) = if command != tidb_base::mysql::ComSleep || self.is_in_txn() {
+            (self.txn_timestamp(), self.txn_create_time())
+        } else {
+            (0, None)
+        };
         self.state
-            .update_process_info(sql, command, status, &redact, &alias, ts, 0);
+            .update_process_info(sql, command, status, &redact, &alias, ts, create_time, 0);
+    }
+}
+
+impl Session {
+    fn txn_create_time(&self) -> Option<SystemTime> {
+        if let Some(t) = &self.state.txn {
+            Some(t.create_time())
+        } else if let Some(router) = &self.router {
+            router
+                .new_stack()
+                .session()
+                .vars()
+                .state
+                .txn_ctx
+                .create_time
+        } else {
+            None
+        }
+    }
+
+    fn is_in_txn(&self) -> bool {
+        self.state.txn.is_some()
+            || self
+                .router
+                .as_ref()
+                .is_some_and(|r| r.new_stack().session().vars().in_txn())
     }
 }
 
@@ -4618,6 +4655,7 @@ mod kill_and_guard_tests {
                 tidb_base::errors::redact_log_enabled_load(),
                 "",
                 0,
+                None,
                 0,
                 OOMAlarmVariablesInfo::default(),
             );
@@ -4688,5 +4726,164 @@ mod kill_and_guard_tests {
         );
         tidb_sessionctx::variable::tidb_vars::ExpensiveQueryTimeThreshold
             .store(old_thresh, Ordering::SeqCst);
+    }
+
+    /// Must-Fix #3: `SET GLOBAL tidb_expensive_*` requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`
+    /// with `with_grant = false`, returns exact `1227` `"SUPER or SYSTEM_VARIABLES_ADMIN"`, and
+    /// only triggers on `global == true`.
+    #[test]
+    fn set_global_expensive_threshold_privileges() {
+        let mut mp = MySQLPrivilege::new();
+        mp.add_user(UserRecord::new(
+            "%",
+            "unpriv",
+            tidb_base::mysql::PrivilegeType(0),
+        ));
+        mp.add_user(UserRecord::new("%", "super_u", tidb_base::mysql::SuperPriv));
+        mp.add_user(UserRecord::new(
+            "%",
+            "sysvar_admin",
+            tidb_base::mysql::PrivilegeType(0),
+        ));
+        mp.add_dynamic_priv(DynamicPrivRecord::new(
+            "sysvar_admin",
+            "%",
+            "SYSTEM_VARIABLES_ADMIN",
+            false, // without GRANT OPTION
+        ));
+        let handle = Arc::new(tidb_privilege::Handle::new(mp));
+
+        let unpriv_pm =
+            UserPrivileges::new("unpriv".to_owned(), "%".to_owned(), Arc::clone(&handle));
+        let super_pm =
+            UserPrivileges::new("super_u".to_owned(), "%".to_owned(), Arc::clone(&handle));
+        let admin_pm = UserPrivileges::new(
+            "sysvar_admin".to_owned(),
+            "%".to_owned(),
+            Arc::clone(&handle),
+        );
+
+        let lower_set = |sql: &str| -> Vec<SetAssignment> {
+            let ast =
+                tidb_sql::ir::parse_one_with(sql, &tidb_parser::ParseOptions::default()).unwrap();
+            match tidb_sql::ir::lower_statement(&ast, sql).unwrap().stmt {
+                Statement::Set(assigns) => assigns,
+                other => panic!("expected Set, got {other:?}"),
+            }
+        };
+
+        let global_q = lower_set("SET GLOBAL tidb_expensive_query_time_threshold = 30");
+        let global_txn = lower_set("SET GLOBAL tidb_expensive_txn_time_threshold = 300");
+        let non_global_q = lower_set("SET tidb_expensive_query_time_threshold = 30");
+        let session_quota = lower_set("SET tidb_mem_quota_query = 1048576");
+
+        // 1. User with SUPER (no grant option) succeeds.
+        assert!(check_set_global_expensive_privilege(Some(&super_pm), &[], &global_q).is_ok());
+        assert!(check_set_global_expensive_privilege(Some(&super_pm), &[], &global_txn).is_ok());
+
+        // 2. User with SYSTEM_VARIABLES_ADMIN (no grant option) succeeds.
+        assert!(check_set_global_expensive_privilege(Some(&admin_pm), &[], &global_q).is_ok());
+        assert!(check_set_global_expensive_privilege(Some(&admin_pm), &[], &global_txn).is_ok());
+
+        // 3. Unprivileged user gets exact 1227 with "SUPER or SYSTEM_VARIABLES_ADMIN" (no "(s)").
+        let err =
+            check_set_global_expensive_privilege(Some(&unpriv_pm), &[], &global_q).unwrap_err();
+        assert_eq!(err.code, 1227);
+        assert_eq!(
+            err.message,
+            "Access denied; you need (at least one of) the SUPER or SYSTEM_VARIABLES_ADMIN privilege(s) for this operation"
+        );
+
+        // 4. Non-GLOBAL SET does NOT trigger the global privilege check even for unprivileged user.
+        assert!(check_set_global_expensive_privilege(Some(&unpriv_pm), &[], &non_global_q).is_ok());
+        assert!(
+            check_set_global_expensive_privilege(Some(&unpriv_pm), &[], &session_quota).is_ok()
+        );
+    }
+
+    /// Must-Fix #1 (PoC production path): an open `PocTxn` records wall-clock `create_time` and
+    /// surfaces it via `ProcessInfo.cur_txn_create_time` while idle-in-transaction (`ComSleep`,
+    /// empty SQL), triggering `ExpensiveQueryHandle` `expensive_txn` and `ongoing_txn_duration`.
+    #[test]
+    fn poc_open_txn_populates_cur_txn_create_time_and_triggers_ongoing_txn_metric() {
+        let mgr = ServerSessionManager::new_standalone();
+        let ctrl = mgr.register_new_conn();
+
+        let mut poc_txn = PocTxn::new(
+            "PESSIMISTIC",
+            "REPEATABLE-READ",
+            987_654,
+            Instant::now(),
+            None,
+        );
+        let now_sys = SystemTime::now();
+        let started = now_sys - Duration::from_secs(610);
+        poc_txn.set_create_time_for_test(started);
+
+        // Idle-in-transaction (`ComSleep`, empty SQL) retains start_ts & create_time.
+        store_process_info_entry(
+            &ctrl,
+            "root",
+            "127.0.0.1",
+            "40000",
+            "test",
+            "",
+            tidb_base::mysql::ComSleep,
+            tidb_mysql_protocol::constants::status::IN_TRANS,
+            "OFF",
+            "",
+            poc_txn.start_ts(),
+            Some(poc_txn.create_time()),
+            0,
+            OOMAlarmVariablesInfo::default(),
+        );
+        let pi = mgr.get_process_info(ctrl.conn_id).expect("idle-in-txn pi");
+        assert_eq!(pi.command, tidb_base::mysql::ComSleep);
+        assert_eq!(pi.info, "");
+        assert_eq!(pi.cur_txn_start_ts, 987_654);
+        assert_eq!(pi.cur_txn_create_time, Some(started));
+
+        let metric_before = tidb_metrics::ongoing_txn_duration_sample_count(false);
+        let eq = tidb_session::expensive_query::ExpensiveQueryHandle::new();
+        eq.set_session_manager(Arc::clone(&mgr) as Arc<dyn SessionManager>);
+        let mut state = tidb_session::expensive_query::ExpensiveQueryRunState::default();
+        eq.tick_once(&mut state, Instant::now(), now_sys);
+        let metric_after = tidb_metrics::ongoing_txn_duration_sample_count(false);
+        assert_eq!(metric_after, metric_before + 1);
+        assert!(
+            pi.expensive_txn_log_time.load().is_some(),
+            "expensive_txn must record log timestamp on idle-in-txn PoC session"
+        );
+    }
+
+    /// Should-Fix #5: `COM_STMT_CLOSE` / `COM_STMT_RESET` detach any statement tracker left
+    /// attached on `mem_root` when no statement is running.
+    #[test]
+    fn com_stmt_close_and_reset_detach_stmt_tracker() {
+        let mut s = tidb_session::Session::new(
+            tidb_session::Dialect::MySQL,
+            Box::new(router::newstack::ClusterGlobals::compiled_defaults()),
+        );
+        let stmt_tracker =
+            tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForSQLText, -1);
+        stmt_tracker.attach_to(&s.vars().mem_root).unwrap();
+        s.vars_mut().stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        assert_eq!(s.vars().mem_root.get_children_for_test().len(), 1);
+
+        // Mirrors `SessionHandler::close` / `SessionHandler::reset_stmt` when idle.
+        detach_idle_stmt_tracker(&s);
+        assert!(
+            s.vars().mem_root.get_children_for_test().is_empty(),
+            "COM_STMT_CLOSE / COM_STMT_RESET must detach statement tracker from mem_root"
+        );
+
+        // Re-attach and verify second detach (e.g., COM_STMT_RESET followed by COM_STMT_CLOSE)
+        // is idempotent and leaves mem_root clean.
+        stmt_tracker.attach_to(&s.vars().mem_root).unwrap();
+        s.vars_mut().stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+        assert_eq!(s.vars().mem_root.get_children_for_test().len(), 1);
+        detach_idle_stmt_tracker(&s);
+        detach_idle_stmt_tracker(&s);
+        assert!(s.vars().mem_root.get_children_for_test().is_empty());
     }
 }

@@ -301,6 +301,15 @@ static ONGOING_TXN_DURATION_INTERNAL: LazyLock<Histogram> =
 static ONGOING_TXN_DURATION_GENERAL: LazyLock<Histogram> =
     LazyLock::new(|| ONGOING_TXN_DURATION.with_label_values(&[GENERAL]));
 
+/// Returns the total sample count recorded for `tidb_executor_ongoing_txn_duration_seconds`.
+pub fn ongoing_txn_duration_sample_count(internal: bool) -> u64 {
+    if internal {
+        ONGOING_TXN_DURATION_INTERNAL.get_sample_count()
+    } else {
+        ONGOING_TXN_DURATION_GENERAL.get_sample_count()
+    }
+}
+
 static PLAN_CACHE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter_vec(
         ("tidb", "server", "plan_cache_total"),

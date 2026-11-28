@@ -838,9 +838,10 @@ impl SessionCore {
         let vars = &self.sctx.vars;
         let sc = vars.stmt_ctx_arc();
         let mut cur_txn_start_ts = 0;
-        let cur_txn_create_time = None;
+        let mut cur_txn_create_time = None;
         if command != tidb_base::mysql::ComSleep || vars.in_txn() {
             cur_txn_start_ts = vars.state.txn_ctx.start_ts;
+            cur_txn_create_time = vars.state.txn_ctx.create_time;
         }
         if vars.snapshot_ts != 0 {
             cur_txn_start_ts = vars.snapshot_ts;
@@ -850,6 +851,7 @@ impl SessionCore {
         } else {
             Some(Arc::clone(&vars.sql_cpu_usages))
         };
+        let stats_info = format_stats_info(self.sctx.current_plan.as_ref());
         let old_pi = self.sctx.process_info.load();
         let time = match old_pi.as_deref() {
             Some(old) if old.info == sql && old.command == command => old.time,
@@ -913,11 +915,51 @@ impl SessionCore {
             affected_rows: sc.affected_rows(),
             table_ids: sc.table_ids.clone(),
             index_names: sc.index_names.clone(),
-            stats_info: String::new(),
+            stats_info,
             oom_alarm_variables_info,
         };
+        if command == tidb_base::mysql::ComSleep {
+            self.sctx.current_plan = None;
+        }
         self.sctx.process_info.store(Some(Arc::new(pi)));
     }
+}
+
+/// Formats `plannercore.GetStatsInfo(plan)` into Go's `GenLogFields` `stats` string
+/// (`table:pseudo` when version == 0, else `table:<version>`, comma-separated).
+// go-part: pkg/planner/core/util.go GetStatsInfo + pkg/util/util.go GenLogFields
+fn format_stats_info(plan: Option<&Plan>) -> String {
+    let Some(plan) = plan else {
+        return String::new();
+    };
+    let mut stats_infos = HashMap::new();
+    let collect_ok =
+        tidb_base::panic_guard::catch_unwind_silent(std::panic::AssertUnwindSafe(|| {
+            tidb_planner::core::physical_plans::collect_plan_stats_version(
+                plan.as_ref(),
+                &mut stats_infos,
+            );
+        }))
+        .is_ok();
+    if !collect_ok || stats_infos.is_empty() {
+        return String::new();
+    }
+    let mut entries: Vec<(&String, &u64)> = stats_infos.iter().collect();
+    entries.sort_unstable_by_key(|(a, _)| *a);
+    let mut buf = String::new();
+    for (i, (k, v)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            buf.push(',');
+        }
+        buf.push_str(k);
+        buf.push(':');
+        if *v == 0 {
+            buf.push_str("pseudo");
+        } else {
+            buf.push_str(&v.to_string());
+        }
+    }
+    buf
 }
 
 /// The getters of the session's contexts and of the server's objects that blocks not ported
@@ -1100,6 +1142,7 @@ impl SessionCore {
         let mut updated = (*old).clone();
         let vars = &self.sctx.vars;
         updated.cur_txn_start_ts = vars.state.txn_ctx.start_ts;
+        updated.cur_txn_create_time = vars.state.txn_ctx.create_time;
         if vars.snapshot_ts != 0 {
             updated.cur_txn_start_ts = vars.snapshot_ts;
         }
@@ -1421,6 +1464,7 @@ impl Session {
         let mut vars = SessionVars::new(global);
         let killer = SqlKiller::new();
         killer.conn_id.store(vars.connection_id, Ordering::SeqCst);
+        vars.mem_root.set_killer(Some(Arc::clone(&killer)));
         let kill_cancel = KillCancel::new(killer.signal_handle());
         {
             let notify_kill = kill_cancel.clone();
@@ -1578,6 +1622,11 @@ impl Session {
         killer
             .conn_id
             .store(self.core.sctx.vars.connection_id, Ordering::SeqCst);
+        self.core
+            .sctx
+            .vars
+            .mem_root
+            .set_killer(Some(Arc::clone(&killer)));
         self.core.sctx.killer = killer;
         self.core.sctx.kill_cancel = kill_cancel;
         self.core.sctx.session_manager = session_manager;
@@ -1757,14 +1806,15 @@ impl Session {
         }
 
         // Uncorrelated subqueries will execute once when building plan, so we reset process
-        // info before building plan. Use the unpacked original SQL (populated by
-        // `reset_context_of_stmt` for both COM_QUERY and COM_STMT_EXECUTE).
+        // info before building plan. Match Go `session.go:2082` (`stmtNode.Text()`, which is
+        // empty for binary `COM_STMT_EXECUTE`): `ExecStmt::exec` / `point_get` later updates
+        // `ProcessInfo` with the unpacked SQL text and `max_execution_time`, resetting `pi.time`
+        // so planning time is not charged to execution time.
         guard.se.core.sctx.current_plan = None; // reset current plan
-        let stmt_sql = guard.se.core.sctx.vars.stmt_ctx().original_sql.clone();
         guard
             .se
             .core
-            .set_process_info(&stmt_sql, SystemTime::now(), cmd_byte, 0);
+            .set_process_info(text, SystemTime::now(), cmd_byte, 0);
         guard.se.core.sctx.txn.on_stmt_start(&digest);
         let res = guard.se.execute_stmt_started(stmt_node).await;
         match &res {

@@ -742,11 +742,12 @@ impl GlobalVarAccessor for DefaultOnlyGlobalAccessor {
 }
 
 /// Synchronizes the 5 whitelisted read-only global memory/OOM/log atomics from `lookup`
-/// (falling back to each variable's compiled default when absent or invalid).
+/// (matching Go `pkg/domain/sysvar_cache.go:141-146`: relaxed validation followed by
+/// `SetGlobal`, logging an ERROR and preserving the previous atomic value on error).
 ///
 /// Only runs the pure atomic-updating `SetGlobal` hooks for [`READONLY_MEMORY_GLOBAL_SYSVARS`];
 /// never runs write/DDL/PD hooks.
-// glue: read-only SysVarSync whitelist sync (#542 Part 2)
+// go-part: pkg/domain/sysvar_cache.go rebuildSysVarCache (5-var read-only memory/OOM whitelist)
 pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
     let mut scratch = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
     for name in READONLY_MEMORY_GLOBAL_SYSVARS {
@@ -754,13 +755,10 @@ pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
             continue;
         };
         let raw = lookup(name).unwrap_or_else(|| sv.value.clone());
-        let (normalized, err) = sv.validate(&mut scratch, &raw, ScopeGlobal);
-        let applied = err.and_then(|()| sv.set_global_from_hook(&mut scratch, &normalized, false));
-        if applied.is_err() {
-            let (def_norm, def_err) = sv.validate(&mut scratch, &sv.value, ScopeGlobal);
-            if def_err.is_ok() {
-                let _ = sv.set_global_from_hook(&mut scratch, &def_norm, false);
-            }
+        let val = sv.validate_with_relaxed_validation(&mut scratch, &raw, ScopeGlobal);
+        if let Err(err) = sv.set_global_from_hook(&mut scratch, &val, false) {
+            let msg = format!("load global variable {} error", sv.name);
+            tidb_base::log_error!(msg.as_str(), "error" => &err);
         }
     }
 }

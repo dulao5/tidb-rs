@@ -824,6 +824,15 @@ fn computed_value(d: &SysVarData) -> String {
     if let Some((_, v)) = TIDB_RS_DEFAULT_OVERRIDES.iter().find(|(n, _)| *n == d.name) {
         return (*v).to_owned();
     }
+    if d.name == super::names::TiDBServerMemoryLimit {
+        // Go `serverMemoryLimitDefaultValue` (`pkg/sessionctx/variable/tidb_vars.go:1885-1891`):
+        // default to "80%" only when `memory.MemTotal()` succeeds and is non-zero, else "0".
+        return if tidb_memory::meminfo::mem_total().is_ok_and(|total| total != 0) {
+            "80%".to_owned()
+        } else {
+            "0".to_owned()
+        };
+    }
     match d.computed {
         Some("runtime.GOOS") => go_goos().to_owned(),
         Some("runtime.GOARCH") => go_goarch().to_owned(),

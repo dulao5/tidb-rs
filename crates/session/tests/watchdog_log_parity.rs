@@ -511,4 +511,215 @@ fn watchdog_and_oom_golden_log_parity_and_behavior() {
 
     MemUsageTop1Tracker.store(None);
     ServerMemoryLimitSessMinSize.store(old_min_size, Ordering::SeqCst);
+
+    // ------------------------------------------------------------------
+    // 4. Must-Fix #1: Real production Session transaction -> idle-in-txn
+    //    `expensive_txn` (with `[sql=]`) + `ongoing_txn_duration` metric
+    // ------------------------------------------------------------------
+    struct DefaultGlobals;
+    impl tidb_sessionctx::variable::session::GlobalVarAccessor for DefaultGlobals {
+        fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_base::Error> {
+            Ok(tidb_sessionctx::variable::get_sys_var(name)
+                .map(|v| v.value.clone())
+                .unwrap_or_default())
+        }
+        fn set_global_sys_var_only(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+    }
+    let mut sess =
+        tidb_session::Session::new(tidb_session::Dialect::MySQL, Box::new(DefaultGlobals));
+    sess.vars_mut().connection_id = 8801;
+    sess.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
+        username: "root".to_owned(),
+        hostname: "127.0.0.1".to_owned(),
+        ..Default::default()
+    });
+    sess.vars_mut().current_db = "test".to_owned();
+    // Initialize TransactionContext through production `prepare_txn_ctx` (sets `create_time`),
+    // then mark `in_txn = true` and backdate the session's txn `create_time` by 610s (testing
+    // the production `set_process_info` -> `ProcessInfo` -> `ExpensiveQueryHandle` pipeline
+    // without hand-constructing `ProcessInfo.cur_txn_create_time`).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(sess.core_mut().prepare_txn_ctx()).unwrap();
+    assert!(
+        sess.vars().state.txn_ctx.create_time.is_some(),
+        "production prepare_txn_ctx must set TransactionContext.create_time"
+    );
+    let real_txn_start = now_sys - Duration::from_secs(610);
+    sess.vars_mut().state.txn_ctx.start_ts = 470743179645681777;
+    sess.vars_mut().state.txn_ctx.create_time = Some(real_txn_start);
+    sess.vars_mut().set_in_txn(true);
+    sess.core_mut()
+        .set_process_info("", now_sys, tidb_base::mysql::ComSleep, 0);
+    let prod_pi = sess
+        .core()
+        .show_process_info()
+        .expect("production ProcessInfo");
+    assert_eq!(prod_pi.cur_txn_create_time, Some(real_txn_start));
+    assert_eq!(prod_pi.command, tidb_base::mysql::ComSleep);
+    assert_eq!(prod_pi.info, "");
+
+    let metric_before = tidb_metrics::ongoing_txn_duration_sample_count(false);
+    sm.insert((*prod_pi).clone());
+    let mut prod_eq_state = ExpensiveQueryRunState::default();
+    eq.tick_once(
+        &mut prod_eq_state,
+        now_inst + Duration::from_secs(20),
+        now_sys,
+    );
+    let prod_txn_line = String::from_utf8(sink.take()).unwrap();
+    assert_eq!(
+        normalize_caller(prod_txn_line.trim_end_matches('\n')),
+        "[WARN] [expensive_query.rs:<LINE>] [expensive_txn] [cost_time=610s] [conn=8801] [user=root] [database=test] [txn_start_ts=470743179645681777] [mem_max=\"0 Bytes (0 Bytes)\"] [sql=] [session_alias=] [\"affected rows\"=0]"
+    );
+    let metric_after = tidb_metrics::ongoing_txn_duration_sample_count(false);
+    assert_eq!(
+        metric_after,
+        metric_before + 1,
+        "ongoing_txn_duration metric must be observed for production open txn"
+    );
+    sm.remove(8801);
+
+    // ------------------------------------------------------------------
+    // 5. Must-Fix #2: Real `ProcessInfoForLog::from_process_info` golden
+    //    test with real `SyncExecDetails::cop_tasks_details()` + `stats`
+    // ------------------------------------------------------------------
+    let sync_details = Arc::new(tidb_execdetails::execdetails::SyncExecDetails::default());
+    sync_details.merge_cop_exec_details(
+        Some(&tidb_execdetails::execdetails::CopExecDetails {
+            time_detail: tidb_execdetails::clientgo::TimeDetail {
+                process_time: 2_000_000, // 2ms
+                wait_time: 1_000_000,    // 1ms
+                ..Default::default()
+            },
+            scan_detail: tidb_execdetails::clientgo::ScanDetail {
+                total_keys: 100,
+                processed_keys: 80,
+                ..Default::default()
+            },
+            callee_address: "127.0.0.1:20160".to_owned(),
+            ..Default::default()
+        }),
+        3_000_000, // 3ms cop_time
+    );
+    sync_details.merge_cop_exec_details(
+        Some(&tidb_execdetails::execdetails::CopExecDetails {
+            time_detail: tidb_execdetails::clientgo::TimeDetail {
+                process_time: 4_000_000, // 4ms
+                wait_time: 3_000_000,    // 3ms
+                ..Default::default()
+            },
+            scan_detail: tidb_execdetails::clientgo::ScanDetail {
+                total_keys: 200,
+                processed_keys: 160,
+                ..Default::default()
+            },
+            callee_address: "127.0.0.1:20161".to_owned(),
+            ..Default::default()
+        }),
+        5_000_000, // 5ms cop_time
+    );
+    let cop_mem = new_tracker(LabelForSession, -1);
+    cop_mem.consume(4096).unwrap();
+    sm.insert(ProcessInfo {
+        id: 8802,
+        user: "root".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        db: "test".to_owned(),
+        command: tidb_base::mysql::ComQuery,
+        time: SystemTime::now() - Duration::from_millis(20),
+        cur_txn_start_ts: 123456,
+        info: "SELECT * FROM sbtest1 ORDER BY k".to_owned(),
+        redact_sql: "OFF".to_owned(),
+        table_ids: vec![110],
+        stats_info: "sbtest1:pseudo".to_owned(),
+        mem_tracker: Some(cop_mem),
+        sync_exec_details: Some(sync_details),
+        ..Default::default()
+    });
+    eq.log_on_query_exceed_mem_quota(8802);
+    let cop_line = String::from_utf8(sink.take()).unwrap();
+    assert_eq!(
+        normalize_cost_time(&normalize_caller(cop_line.trim_end_matches('\n'))),
+        "[WARN] [expensive_query.rs:<LINE>] [\"memory exceeds quota\"] [cost_time=<COST>] [cop_time=0.008s] [process_time=0.006s] [wait_time=0.004s] [request_count=2] [total_keys=300] [process_keys=240] [num_cop_tasks=2] [process_avg_time=0.003s] [process_p90_time=0.004s] [process_max_time=0.004s] [process_max_addr=127.0.0.1:20161] [wait_avg_time=0.002s] [wait_p90_time=0.003s] [wait_max_time=0.003s] [wait_max_addr=127.0.0.1:20161] [stats=sbtest1:pseudo] [conn=8802] [user=root] [database=test] [table_ids=\"[110]\"] [txn_start_ts=123456] [mem_max=\"4096 Bytes (4 KB)\"] [sql=\"SELECT * FROM sbtest1 ORDER BY k\"] [session_alias=] [\"affected rows\"=0]"
+    );
+    sm.remove(8802);
+
+    // ------------------------------------------------------------------
+    // 6. Should-Fix #1: Invalid stored value in the 5 whitelisted globals
+    //    logs Go's exact ERROR and preserves the previous atomic value
+    // ------------------------------------------------------------------
+    let prev_limit = tidb_memory::tracker::ServerMemoryLimit.swap(2 << 30, Ordering::SeqCst);
+    let prev_text = tidb_memory::tracker::ServerMemoryLimitOriginText.load_full();
+    let prev_min = tidb_memory::tracker::ServerMemoryLimitSessMinSize.load(Ordering::SeqCst);
+    let prev_oom = tidb_sessionctx::variable::tidb_vars::OOMAction.load();
+    let prev_tmp =
+        tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst);
+    let prev_qlen = tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(Ordering::SeqCst);
+
+    tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| match name {
+        "tidb_server_memory_limit" => Some("not-a-valid-size".to_owned()),
+        "tidb_server_memory_limit_sess_min_size" => Some("not-a-number".to_owned()),
+        _ => None,
+    });
+    assert_eq!(
+        tidb_memory::tracker::ServerMemoryLimit.load(Ordering::SeqCst),
+        2 << 30,
+        "invalid tidb_server_memory_limit must preserve previous value"
+    );
+    assert_eq!(
+        tidb_memory::tracker::ServerMemoryLimitSessMinSize.load(Ordering::SeqCst),
+        prev_min,
+        "invalid tidb_server_memory_limit_sess_min_size must preserve previous value"
+    );
+    let bad_var_lines: Vec<String> = String::from_utf8(sink.take())
+        .unwrap()
+        .lines()
+        .map(normalize_caller)
+        .collect();
+    assert_eq!(
+        bad_var_lines.len(),
+        2,
+        "expected 2 ERROR logs: {bad_var_lines:?}"
+    );
+    assert!(
+        bad_var_lines[0].starts_with(
+            "[ERROR] [session.rs:<LINE>] [\"load global variable tidb_server_memory_limit error\"] [error="
+        ),
+        "unexpected line[0]: {}",
+        bad_var_lines[0]
+    );
+    assert!(
+        bad_var_lines[1].starts_with(
+            "[ERROR] [session.rs:<LINE>] [\"load global variable tidb_server_memory_limit_sess_min_size error\"] [error="
+        ),
+        "unexpected line[1]: {}",
+        bad_var_lines[1]
+    );
+
+    tidb_memory::tracker::ServerMemoryLimit.store(prev_limit, Ordering::SeqCst);
+    tidb_memory::tracker::ServerMemoryLimitOriginText.store(prev_text);
+    tidb_memory::tracker::ServerMemoryLimitSessMinSize.store(prev_min, Ordering::SeqCst);
+    tidb_sessionctx::variable::tidb_vars::OOMAction.store(prev_oom);
+    tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.store(prev_tmp, Ordering::SeqCst);
+    tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.store(prev_qlen, Ordering::SeqCst);
 }

@@ -150,11 +150,10 @@ pub fn gen_log_fields(
         fields.push(OwnedLogField::string("mem_max", formatted));
     }
 
-    // 12. sql (preserves raw \n; truncates at max_sql_len with " len(<total>)")
-    if !info.sql.is_empty() {
-        let sql_str = truncate_expensive_sql(&info.sql, max_sql_len);
-        fields.push(OwnedLogField::string("sql", sql_str));
-    }
+    // 12. sql (always emitted even when empty per Go pkg/util/util.go:164; preserves raw \n;
+    // truncates at max_sql_len with " len(<total>)")
+    let sql_str = truncate_expensive_sql(&info.sql, max_sql_len);
+    fields.push(OwnedLogField::string("sql", sql_str));
 
     // 13. session_alias
     fields.push(OwnedLogField::string("session_alias", &info.session_alias));
@@ -199,6 +198,15 @@ impl ProcessInfoForLog {
             .as_ref()
             .map(|d| d.get_exec_details())
             .or_else(|| info.stmt_ctx.as_ref().map(|sc| sc.get_exec_details()));
+        let cop_tasks = info
+            .sync_exec_details
+            .as_ref()
+            .and_then(|d| d.cop_tasks_details())
+            .or_else(|| {
+                info.stmt_ctx
+                    .as_ref()
+                    .and_then(|sc| sc.sync_exec_details.cop_tasks_details())
+            });
         let affected_rows = info
             .stmt_ctx
             .as_ref()
@@ -216,7 +224,7 @@ impl ProcessInfoForLog {
             session_alias: info.session_alias.clone(),
             affected_rows,
             exec_details,
-            cop_tasks: None,
+            cop_tasks,
         }
     }
 }
