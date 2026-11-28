@@ -276,6 +276,20 @@ pub trait PocEngine: Send {
     fn set_prev_stmt(&mut self, last: &LastStmtInfo) {
         let _ = last;
     }
+    /// The PoC's one-shot isolation level state, when tracked by the engine (`None` for test
+    /// mocks).
+    fn isolation_one_shot(
+        &self,
+    ) -> Option<tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot> {
+        None
+    }
+    /// Syncs the one-shot isolation level state into the PoC after the new stack ran a
+    /// statement.
+    fn set_isolation_one_shot(
+        &mut self,
+        _one_shot: tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot,
+    ) {
+    }
     /// Appends an error warning (such as a parse error) to the PoC's current statement warning
     /// list without clearing prior warnings (`session.Parse`, `session.go:1591`).
     fn append_error_warning(&mut self, warn: tidb_base::contextutil::SQLWarn) {
@@ -664,6 +678,11 @@ impl Router {
         &*self.new
     }
 
+    /// Mutable access to the new stack (for connection control / command state sync).
+    pub fn new_stack_mut(&mut self) -> &mut dyn NewStack {
+        &mut *self.new
+    }
+
     /// Step 0: the session condition that keeps statements on the PoC, if any.
     pub fn session_condition(&self, poc: &dyn PocEngine) -> Option<&'static str> {
         let vars = self.new.session().vars();
@@ -763,8 +782,10 @@ impl Router {
     }
 
     /// The new stack finished a statement: record its state and copy it to the PoC side.
-    fn finish_new(&mut self) {
-        self.last = LastStmtInfo::from_new(self.new.session().vars());
+    fn finish_new(&mut self, poc: &mut dyn PocEngine) {
+        let vars = self.new.session().vars();
+        self.last = LastStmtInfo::from_new(vars);
+        poc.set_isolation_one_shot(vars.state.txn_isolation_level_one_shot.clone());
         self.poc_dirty = false;
         self.stmt_ended = true;
     }
@@ -793,8 +814,20 @@ impl Router {
 
     /// The PoC finished a statement with `result`: record its state and copy it into the new
     /// session.
-    fn finish_poc(&mut self, result: &Result<Response, SqlError>, is_select: bool) {
+    fn finish_poc(
+        &mut self,
+        poc: &dyn PocEngine,
+        result: &Result<Response, SqlError>,
+        is_select: bool,
+    ) {
         self.record_poc_stmt(LastStmtInfo::from_poc_stmt(&self.last, result, is_select));
+        if let Some(one_shot) = poc.isolation_one_shot() {
+            self.new
+                .session_mut()
+                .vars_mut()
+                .state
+                .txn_isolation_level_one_shot = one_shot;
+        }
     }
 
     /// Records `info` from the PoC and mirrors it into the new session's `SessionVars`.
@@ -812,6 +845,7 @@ impl Router {
     /// the statement gets 1235 and runs nowhere).
     async fn try_new(
         &mut self,
+        poc: &mut dyn PocEngine,
         op: NewOp<'_>,
         fallback: bool,
     ) -> Result<Result<Response, SqlError>, NotRun> {
@@ -845,7 +879,7 @@ impl Router {
         match r {
             Ok(resp) => {
                 drop(cp);
-                self.finish_new();
+                self.finish_new(poc);
                 self.note(Engine::New.label(), "ok");
                 Ok(Ok(resp))
             }
@@ -862,10 +896,14 @@ impl Router {
                     );
                     self.note(Engine::New.label(), "bug_blocked_after_open");
                     drop(cp);
-                    self.finish_new();
+                    self.finish_new(poc);
                     Ok(Err(sql_error(&e)))
                 }
                 Some(block) => {
+                    debug_assert!(
+                        !tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(&e),
+                        "kill/OOM/runaway errors must never carry a blocked-by tag"
+                    );
                     let block = block.to_owned();
                     if let Err(e) = self.new.session_mut().restore(cp) {
                         // Checked idle above: a bug of the checkpoint.
@@ -880,8 +918,10 @@ impl Router {
                     Err(NotRun::Blocked(block))
                 }
                 None => {
+                    // Kill, timeout, OOM, and runaway errors (1317/3024/8175/8176/8253) always take
+                    // this branch and never fall back to the PoC.
                     drop(cp);
-                    self.finish_new();
+                    self.finish_new(poc);
                     self.note(Engine::New.label(), "error");
                     Ok(Err(sql_error(&e)))
                 }
@@ -925,9 +965,9 @@ impl Router {
 
     /// An error the router itself returns for a statement (1235 in `strict` mode, nothing
     /// to fall back to): recorded as the previous statement's state like the PoC's errors.
-    fn fail(&mut self, e: SqlError) -> Result<Response, SqlError> {
+    fn fail(&mut self, poc: &dyn PocEngine, e: SqlError) -> Result<Response, SqlError> {
         let r = Err(e);
-        self.finish_poc(&r, false);
+        self.finish_poc(poc, &r, false);
         self.poc_warnings_stale = true;
         r
     }
@@ -973,7 +1013,7 @@ impl Router {
                 // the previous statement context without calling `ResetContextOfStmt`. Other
                 // prototype parser rejections (empty query 1065, multi-stmt 1235) use `self.fail`.
                 if !matches!(e.code, 1064 | 1115 | 1273) {
-                    return self.fail(e);
+                    return self.fail(poc, e);
                 }
                 let restricted = self.new.session().vars().in_restricted_sql;
                 let wrapped = if !restricted {
@@ -1024,7 +1064,13 @@ impl Router {
                 .new
                 .session_mut()
                 .admin_flush_plan_cache(&stmt, sql, scope);
-            self.finish_new();
+            if r.is_ok() && !poc.in_txn() {
+                self.new
+                    .session_mut()
+                    .vars_mut()
+                    .set_txn_isolation_level_one_shot_state_for_next_txn();
+            }
+            self.finish_new(poc);
             return match r {
                 Ok(()) => Ok(Response::Ok(OkInfo {
                     warnings: u16::try_from(self.last.warning_count).unwrap_or(u16::MAX),
@@ -1040,16 +1086,19 @@ impl Router {
                 poc.start_statement(StmtType::Select, parse);
                 started = true;
                 let fallback = self.mode != NewStackMode::Strict;
-                match self.try_new(NewOp::Query(stmt, sql), fallback).await {
+                match self.try_new(poc, NewOp::Query(stmt, sql), fallback).await {
                     Ok(answered) => return answered,
                     Err(NotRun::Unrestorable(e)) => return Err(e),
                     Err(NotRun::NotIdle) => {}
                     Err(NotRun::Blocked(block)) => {
                         if self.mode == NewStackMode::Strict {
-                            return self.fail(sql_error(&tidb_base::blocked::blocked(
-                                &block,
-                                "this statement on the new stack",
-                            )));
+                            return self.fail(
+                                poc,
+                                sql_error(&tidb_base::blocked::blocked(
+                                    &block,
+                                    "this statement on the new stack",
+                                )),
+                            );
                         }
                     }
                 }
@@ -1066,17 +1115,17 @@ impl Router {
         // A write in the PoC's read-only transaction (D05.4 spec §6.2): the statements of a
         // transaction stay on the PoC (step 0), so this is the only place it is checked.
         if let Some(e) = poc.txn_write_error(&stmt) {
-            return self.fail(e);
+            return self.fail(poc, e);
         }
         let lowered = match tidb_sql::ir::lower_statement(&stmt, sql) {
             Ok(l) => l,
-            Err(e) => return self.fail(e),
+            Err(e) => return self.fail(poc, e),
         };
         if !started {
             poc.start_statement(crate::stmt_type(&lowered.stmt), parse);
         }
         if lowered.param_count > 0 {
-            return self.fail(crate::param_in_query());
+            return self.fail(poc, crate::param_in_query());
         }
         // §4.5: SHOW WARNINGS / SHOW ERRORS go to the engine that ran the previous
         // statement. Go's SHOW WARNINGS keeps the previous statement's warnings (its
@@ -1120,9 +1169,16 @@ impl Router {
         }
         if matches!(lowered.stmt, Statement::ShowWarnings { .. }) {
             self.record_poc_stmt(LastStmtInfo::from_poc_show_warnings(&self.last, &result));
+            if let Some(one_shot) = poc.isolation_one_shot() {
+                self.new
+                    .session_mut()
+                    .vars_mut()
+                    .state
+                    .txn_isolation_level_one_shot = one_shot;
+            }
         } else {
             let is_select = matches!(lowered.stmt, Statement::Select(_));
-            self.finish_poc(&result, is_select);
+            self.finish_poc(poc, &result, is_select);
         }
         result
     }
@@ -1350,10 +1406,13 @@ impl Router {
                 Reason::Blocked(block) if self.mode == NewStackMode::Strict => {
                     self.note(NOWHERE, &block);
                     self.cursor = false;
-                    return self.fail(sql_error(&tidb_base::blocked::blocked(
-                        &block,
-                        "this prepared statement on the new stack",
-                    )));
+                    return self.fail(
+                        poc,
+                        sql_error(&tidb_base::blocked::blocked(
+                            &block,
+                            "this prepared statement on the new stack",
+                        )),
+                    );
                 }
                 reason => {
                     self.note(Engine::Poc.label(), reason.label());
@@ -1376,7 +1435,7 @@ impl Router {
                     poc.begin_command();
                     let fallback = self.mode != NewStackMode::Strict;
                     match self
-                        .try_new(NewOp::Execute(new_id, &params, &raw), fallback)
+                        .try_new(poc, NewOp::Execute(new_id, &params, &raw), fallback)
                         .await
                     {
                         Ok(answered) => {
@@ -1392,10 +1451,13 @@ impl Router {
                         Err(NotRun::Blocked(block)) if self.mode == NewStackMode::Strict => {
                             poc.start_statement(StmtType::Select, Duration::ZERO);
                             self.cursor = false;
-                            return self.fail(sql_error(&tidb_base::blocked::blocked(
-                                &block,
-                                "this prepared statement on the new stack",
-                            )));
+                            return self.fail(
+                                poc,
+                                sql_error(&tidb_base::blocked::blocked(
+                                    &block,
+                                    "this prepared statement on the new stack",
+                                )),
+                            );
                         }
                         Err(_) => {
                             poc.set_prev_stmt(&self.last);
@@ -1428,20 +1490,20 @@ impl Router {
                 self.cursor = false;
                 if let Some((reason, why)) = why {
                     self.note(NOWHERE, reason.label());
-                    return self.fail(nothing_to_fall_back(&why));
+                    return self.fail(poc, nothing_to_fall_back(&why));
                 }
                 poc.begin_command();
                 let r = self
-                    .try_new(NewOp::Execute(new_id, &params, &raw), false)
+                    .try_new(poc, NewOp::Execute(new_id, &params, &raw), false)
                     .await;
                 poc.start_statement(StmtType::Select, Duration::ZERO);
                 return match r {
                     Ok(answered) => answered,
                     Err(NotRun::Blocked(block)) => {
-                        self.fail(nothing_to_fall_back(&format!("blocked-by:{block}")))
+                        self.fail(poc, nothing_to_fall_back(&format!("blocked-by:{block}")))
                     }
                     Err(NotRun::NotIdle) => {
-                        self.fail(nothing_to_fall_back("the new session is not idle"))
+                        self.fail(poc, nothing_to_fall_back("the new session is not idle"))
                     }
                     Err(NotRun::Unrestorable(e)) => Err(e),
                 };
@@ -1449,7 +1511,7 @@ impl Router {
         };
         self.cursor = false;
         let is_select = self.select_stmts.contains(&stmt_id);
-        self.finish_poc(&result, is_select);
+        self.finish_poc(poc, &result, is_select);
         result
     }
 

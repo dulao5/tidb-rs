@@ -1862,7 +1862,7 @@ fn last_stmt_poc_then_new() {
     // The new stack ran a statement before (plan from cache, warnings, ...).
     script.lock().unwrap().answer = Some(Answer::Rows);
     block_on(r.query(&mut p, POINT)).unwrap();
-    r.finish_new();
+    r.finish_new(&mut p);
     r.last.apply_to(r.new.session_mut().vars_mut());
     assert_eq!(get(&mut r, "last_plan_from_cache"), "ON");
     // Now a PoC statement (a SELECT returning 3 rows).
@@ -2843,6 +2843,343 @@ fn router_error_clears_the_poc_warnings() {
     block_on(s.prepare(&mut p, 2, "SELECT count(*) FROM t")).unwrap();
     block_on(s.execute(&mut p, 2, vec![])).unwrap();
     assert_eq!(p.warnings_cleared, 1);
+}
+
+#[derive(Default)]
+struct OneShotFakePoc {
+    inner: FakePoc,
+    one_shot: tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot,
+}
+
+impl PocEngine for OneShotFakePoc {
+    fn admissible_schema_version(&self) -> Option<i64> {
+        self.inner.admissible_schema_version()
+    }
+    fn in_txn(&self) -> bool {
+        self.inner.in_txn()
+    }
+    fn txn_write_error(&mut self, stmt: &ast::Stmt) -> Option<SqlError> {
+        self.inner.txn_write_error(stmt)
+    }
+    fn values(&self) -> PocValues {
+        self.inner.values()
+    }
+    fn set_applied(&self) -> usize {
+        self.inner.set_applied()
+    }
+    fn begin_command(&mut self) {
+        self.inner.begin_command()
+    }
+    fn start_statement(&mut self, kind: StmtType, parse: Duration) {
+        self.inner.start_statement(kind, parse)
+    }
+    fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
+        Box::pin(async move {
+            let res = match &lowered.stmt {
+                Statement::Set(assignments) => {
+                    let r = self.inner.run(lowered).await;
+                    if r.is_ok() {
+                        for a in assignments {
+                            if let SetAssignment::SysVar {
+                                name,
+                                global: false,
+                                value: SetValue::Literal(tidb_sql::ir::Literal::Str(v)),
+                            } = a
+                                && name == "tx_isolation_one_shot"
+                            {
+                                self.one_shot.state = tidb_sessionctx::variable::session_state::OneShotState::OneShotSet;
+                                self.one_shot.value = v.clone();
+                            }
+                        }
+                    }
+                    r
+                }
+                Statement::Commit | Statement::Rollback => {
+                    self.inner.in_txn = false;
+                    Ok(Response::Ok(OkInfo::default()))
+                }
+                _ => self.inner.run(lowered).await,
+            };
+            if res.is_ok() && !self.inner.in_txn {
+                match self.one_shot.state {
+                    tidb_sessionctx::variable::session_state::OneShotState::OneShotSet => {
+                        self.one_shot.state =
+                            tidb_sessionctx::variable::session_state::OneShotState::OneShotUse;
+                    }
+                    tidb_sessionctx::variable::session_state::OneShotState::OneShotUse => {
+                        self.one_shot.state =
+                            tidb_sessionctx::variable::session_state::OneShotState::OneShotDef;
+                        self.one_shot.value.clear();
+                    }
+                    tidb_sessionctx::variable::session_state::OneShotState::OneShotDef => {}
+                }
+            }
+            res
+        })
+    }
+    fn prepare(
+        &mut self,
+        stmt_id: u32,
+        lowered: Lowered,
+    ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+        self.inner.prepare(stmt_id, lowered)
+    }
+    fn execute(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<Param>,
+    ) -> BoxFut<'_, Result<Response, SqlError>> {
+        self.inner.execute(stmt_id, params)
+    }
+    fn close(&mut self, stmt_id: u32) {
+        self.inner.close(stmt_id)
+    }
+    fn clear_warnings(&mut self) {
+        self.inner.clear_warnings()
+    }
+    fn set_cacheability(&mut self, stmt_id: u32, c: crate::plan_cache::PrepareCacheability) {
+        self.inner.set_cacheability(stmt_id, c)
+    }
+    fn isolation_one_shot(
+        &self,
+    ) -> Option<tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot> {
+        Some(self.one_shot.clone())
+    }
+    fn set_isolation_one_shot(
+        &mut self,
+        one_shot: tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot,
+    ) {
+        self.one_shot = one_shot;
+    }
+}
+
+/// Item 2 (#564): `tx_isolation_one_shot` syncs between PoC and NewSession: setting it on PoC
+/// puts both at `OneShotUse` without diverging step 0, a new-stack autocommit statement
+/// consumes `OneShotUse -> OneShotDef` on both sides, and `PREPARE` preserves `OneShotUse`.
+#[test]
+fn tx_isolation_one_shot_syncs_between_poc_and_new_stack() {
+    use tidb_sessionctx::variable::session_state::OneShotState;
+
+    let mut p = OneShotFakePoc {
+        inner: poc(),
+        ..Default::default()
+    };
+    let (mut r, script) = scripted(NewStackMode::Fallback, &p.inner);
+    script.lock().unwrap().answer = Some(Answer::Rows);
+    script.lock().unwrap().prepare = Some(Answer::Rows);
+
+    block_on(r.query(&mut p, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")).unwrap();
+    assert_eq!(r.session_condition(&p), None);
+    assert_eq!(p.one_shot.state, OneShotState::OneShotUse);
+    assert_eq!(p.one_shot.value, "READ-COMMITTED");
+    assert_eq!(
+        r.new.session().vars().state.txn_isolation_level_one_shot,
+        p.one_shot
+    );
+    assert_eq!(get(&mut r, "tx_isolation_one_shot"), "READ-COMMITTED");
+    assert_eq!(get(&mut r, "transaction_isolation"), "REPEATABLE-READ");
+
+    // COM_STMT_PREPARE leaves OneShotUse intact on both sides (RollbackTxn, not CommitTxn).
+    block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+    assert_eq!(p.one_shot.state, OneShotState::OneShotUse);
+    assert_eq!(
+        r.new
+            .session()
+            .vars()
+            .state
+            .txn_isolation_level_one_shot
+            .state,
+        OneShotState::OneShotUse
+    );
+
+    // An autocommit statement answered on the new stack consumes OneShotUse -> OneShotDef on both.
+    script.lock().unwrap().log.clear();
+    let res = block_on(r.query(&mut p, POINT)).unwrap();
+    assert_eq!(rows(&Ok(res)).map(|x| x.0), Some(1));
+    assert_eq!(script.lock().unwrap().log, vec!["execute"]);
+    // `ADMIN FLUSH PLAN_CACHE` advances and syncs OneShotUse -> OneShotDef.
+    block_on(r.query(&mut p, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")).unwrap();
+    assert_eq!(p.one_shot.state, OneShotState::OneShotUse);
+    block_on(r.query(&mut p, "ADMIN FLUSH PLAN_CACHE")).unwrap();
+    assert_eq!(p.one_shot.state, OneShotState::OneShotDef);
+    assert_eq!(p.one_shot.value, "");
+    assert_eq!(
+        r.new
+            .session()
+            .vars()
+            .state
+            .txn_isolation_level_one_shot
+            .state,
+        OneShotState::OneShotDef
+    );
+
+    // `SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED` stays fenced with 1235 on PoC
+    // and routes to PoC (`Route::Poc(Reason::Kind)`).
+    assert_eq!(
+        r.route(
+            &parse("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+            &p,
+            false
+        ),
+        Route::Poc(Reason::Kind)
+    );
+
+    // Real NewSession roundtrip: an autocommit `SELECT 1` runs on NewSession, calls real
+    // commit_txn -> set_txn_isolation_level_one_shot_state_for_next_txn, and syncs OneShotDef
+    // back onto PoC.
+    let mut p2 = OneShotFakePoc {
+        inner: poc(),
+        ..Default::default()
+    };
+    let mut real_r = real(NewStackMode::Strict, &p2.inner);
+    block_on(real_r.query(&mut p2, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")).unwrap();
+    assert_eq!(p2.one_shot.state, OneShotState::OneShotUse);
+    assert_eq!(
+        real_r
+            .new
+            .session()
+            .vars()
+            .state
+            .txn_isolation_level_one_shot
+            .state,
+        OneShotState::OneShotUse
+    );
+    block_on(real_r.query(&mut p2, "SELECT 1")).unwrap();
+    assert_eq!(p2.one_shot.state, OneShotState::OneShotDef);
+    assert_eq!(p2.one_shot.value, "");
+    assert_eq!(
+        real_r
+            .new
+            .session()
+            .vars()
+            .state
+            .txn_isolation_level_one_shot
+            .state,
+        OneShotState::OneShotDef
+    );
+}
+
+#[test]
+fn runtime_kill_oom_runaway_never_fallback_and_restore_preserves_kill() {
+    use tidb_base::dbterror::exeerrors;
+
+    let cases: &[(u16, Error)] = &[
+        (
+            1317,
+            exeerrors::ErrQueryInterrupted.gen_with_stack_by_args(vec![]),
+        ),
+        (
+            3024,
+            exeerrors::ErrMaxExecTimeExceeded.gen_with_stack_by_args(vec![]),
+        ),
+        (
+            8175,
+            exeerrors::ErrMemoryExceedForQuery.gen_with_stack_by_args(tidb_base::go_args![1u64]),
+        ),
+        (
+            8176,
+            exeerrors::ErrMemoryExceedForInstance.gen_with_stack_by_args(tidb_base::go_args![1u64]),
+        ),
+        (
+            8253,
+            exeerrors::ErrResourceGroupQueryRunawayInterrupted
+                .fast_gen_by_args(tidb_base::go_args!["runaway exceed tidb side"]),
+        ),
+    ];
+
+    for (code, err) in cases {
+        let mut p = poc();
+        p.columns = vec![col("1")];
+        let mut ns = NewSession::default();
+        let captured = Arc::new(err.clone());
+        let cap_cb = Arc::clone(&captured);
+        struct ErrNew {
+            inner: NewSession,
+            err: Arc<Error>,
+        }
+        impl NewStack for ErrNew {
+            fn session(&self) -> &Session {
+                self.inner.session()
+            }
+            fn session_mut(&mut self) -> &mut Session {
+                self.inner.session_mut()
+            }
+            fn info_schema_version(&self) -> Option<i64> {
+                None
+            }
+            fn execute<'a>(
+                &'a mut self,
+                _stmt: ast::Stmt,
+                _sql: &'a str,
+            ) -> BoxFut<'a, Result<Response, Error>> {
+                let err = (*self.err).clone();
+                Box::pin(async move { Err(err) })
+            }
+            fn prepare<'a>(&'a mut self, _sql: &'a str) -> BoxFut<'a, Result<NewPrepared, Error>> {
+                Box::pin(async { Err(blocked("D13.1", "prepare")) })
+            }
+            fn execute_prepared<'a>(
+                &'a mut self,
+                _stmt_id: u32,
+                _params: &'a [Param],
+                _raw: &'a RawParams,
+            ) -> BoxFut<'a, Result<Response, Error>> {
+                let err = (*self.err).clone();
+                Box::pin(async move { Err(err) })
+            }
+            fn close(&mut self, stmt_id: u32) {
+                self.inner.close(stmt_id);
+            }
+        }
+        ns.session_mut()
+            .vars_mut()
+            .set_system_var("max_execution_time", "0")
+            .unwrap();
+        let mut r = Router::new(
+            NewStackMode::Fallback,
+            Box::new(ErrNew {
+                inner: ns,
+                err: cap_cb,
+            }),
+            &p.values,
+        );
+        let got = block_on(r.query(&mut p, "SELECT 1")).expect_err("must return kill/oom error");
+        assert_eq!(got.code, *code, "code mismatch for {code}");
+        assert_eq!(
+            p.log,
+            vec!["start Select".to_owned()],
+            "kill/OOM/runaway ({code}) must NEVER fall back to PoC: {:?}",
+            p.log
+        );
+    }
+
+    // Legal Blocked fallback via StmtCheckpoint::restore() must preserve in-flight SqlKiller.
+    let mut p = poc();
+    p.columns = vec![col("1")];
+    let (mut r, script) = scripted(NewStackMode::Fallback, &p);
+    script.lock().unwrap().answer = Some(Answer::Blocked("D09.1"));
+    r.new
+        .session()
+        .sql_killer()
+        .send_kill_signal(tidb_memory::sqlkiller::QueryInterrupted);
+    let _ = block_on(r.query(&mut p, "SELECT 1"));
+    assert_eq!(
+        r.new.session().sql_killer().get_kill_signal(),
+        tidb_memory::sqlkiller::QueryInterrupted,
+        "Blocked restore must preserve in-flight SqlKiller signal"
+    );
+}
+
+#[test]
+fn kill_stmt_routes_to_poc_even_in_strict_mode() {
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let (mut r, script) = scripted(mode, &p);
+        // FakePoc returns 1235 for unimplemented `_` arm, proving Router sent KILL to Poc.
+        let err = block_on(r.query(&mut p, "KILL QUERY 42")).unwrap_err();
+        assert_eq!(err.code, 1235);
+        assert!(script.lock().unwrap().log.is_empty());
+    }
 }
 
 fn decode_encoded_rows(resp: Response) -> (Vec<ColumnDef>, Vec<Vec<Option<String>>>) {
