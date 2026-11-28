@@ -4886,4 +4886,88 @@ mod kill_and_guard_tests {
         detach_idle_stmt_tracker(&s);
         assert!(s.vars().mem_root.get_children_for_test().is_empty());
     }
+
+    /// Regression test (#569 E2E Fix 1): routed `NewSession` bound to a `ConnControl` formats
+    /// BOTH `8175` (`ErrMemoryExceedForQuery`) and `8176` (`ErrMemoryExceedForInstance`) with the
+    /// real `[conn=<conn_id>]` (never `[conn=-1]` or `[conn=0]`) across both executor and
+    /// store `KillCancel` cancellation paths.
+    #[test]
+    fn routed_new_session_8175_and_8176_carry_real_conn_id() {
+        let conn_id: u64 = 10_485_852;
+        let mgr = ServerSessionManager::new_standalone();
+        let ctrl = ConnControl::new(conn_id);
+        let mut ns = router::newstack::NewSession::with_globals(
+            None,
+            None,
+            None,
+            router::newstack::compiled_defaults_cache(),
+            None,
+        );
+        ns.session_mut().vars_mut().connection_id = conn_id;
+        ns.session_mut().bind_conn_control(
+            Arc::clone(&ctrl.killer),
+            ctrl.kill_cancel.clone(),
+            Some(Arc::clone(&mgr) as Arc<dyn SessionManager>),
+            Arc::clone(&ctrl.process_info),
+        );
+
+        // 1. 8175 via reset_context_of_stmt + PanicOnExceed -> real [conn=10485852].
+        let prev_oom = tidb_sessionctx::variable::tidb_vars::OOMAction.load();
+        tidb_sessionctx::variable::tidb_vars::OOMAction.store("CANCEL".to_owned());
+        ns.session_mut().vars_mut().mem_quota_query = 1024;
+        let ast = tidb_sql::ir::parse_one_with("SELECT 1", &tidb_parser::ParseOptions::default())
+            .unwrap();
+        tidb_executor::select::reset_context_of_stmt(ns.session_mut().core_mut(), &ast, "SELECT 1")
+            .unwrap();
+        let stmt_tracker = ns
+            .session()
+            .vars()
+            .stmt_ctx()
+            .mem_tracker
+            .clone()
+            .expect("attached");
+        let err_8175 = stmt_tracker
+            .consume(4096)
+            .expect_err("exceeding quota must return 8175");
+        assert_eq!(err_8175.code(), 8175);
+        assert!(
+            err_8175.to_string().ends_with("[conn=10485852]"),
+            "8175 from PanicOnExceed must carry real conn_id, got: {err_8175}"
+        );
+        // Same signal woken at the store/coprocessor boundary via KillCancel also carries real conn_id.
+        let store_8175 = tidb_store::driver::error::store_signal_to_error_for_cancel(
+            Some(&ctrl.kill_cancel),
+            ctrl.kill_cancel.signal(),
+        );
+        assert_eq!(store_8175.code(), 8175);
+        assert!(
+            store_8175.to_string().ends_with("[conn=10485852]"),
+            "8175 from store KillCancel must carry real conn_id, got: {store_8175}"
+        );
+        ns.session().vars().stmt_ctx().detach_mem_disk_tracker();
+        tidb_sessionctx::variable::tidb_vars::OOMAction.store(prev_oom);
+
+        // 2. 8176 via ServerMemoryExceeded -> real [conn=10485852] on both SqlKiller and store KillCancel.
+        ctrl.killer
+            .send_kill_signal(tidb_memory::sqlkiller::ServerMemoryExceeded);
+        let store_8176 = tidb_store::driver::error::store_signal_to_error_for_cancel(
+            Some(&ctrl.kill_cancel),
+            ctrl.kill_cancel.signal(),
+        );
+        assert_eq!(store_8176.code(), 8176);
+        assert!(
+            store_8176.to_string().ends_with("[conn=10485852]"),
+            "8176 from store KillCancel must carry real conn_id, got: {store_8176}"
+        );
+        let killer_8176 = ctrl
+            .killer
+            .handle_signal()
+            .expect_err("SqlKiller must return 8176");
+        assert_eq!(killer_8176.code(), 8176);
+        assert!(
+            killer_8176.to_string().ends_with("[conn=10485852]"),
+            "8176 from SqlKiller must carry real conn_id, got: {killer_8176}"
+        );
+        ctrl.killer.reset();
+    }
 }

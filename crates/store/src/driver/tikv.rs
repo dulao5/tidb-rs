@@ -39,7 +39,9 @@ use tikv_client::{
     Backoff, RetryOptions, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
 };
 
-use super::error::{TiKVError, store_signal_to_error};
+#[cfg(test)]
+use super::error::store_signal_to_error;
+use super::error::{TiKVError, store_signal_to_error_for_cancel};
 use super::safepoint::SafePointCache;
 use crate::copr::tikv::Variables;
 
@@ -507,7 +509,10 @@ impl KVSnapshot {
                 tokio::select! {
                     biased;
                     _ = kc.cancelled() => {
-                        return Err(TiKVError::Plain(store_signal_to_error(kc.signal())));
+                        return Err(TiKVError::Plain(store_signal_to_error_for_cancel(
+                            Some(kc),
+                            kc.signal(),
+                        )));
                     }
                     res = async {
                         let mut inner = self.inner.lock().await;
@@ -549,7 +554,10 @@ impl KVSnapshot {
                 tokio::select! {
                     biased;
                     _ = kc.cancelled() => {
-                        return Err(TiKVError::Plain(store_signal_to_error(kc.signal())));
+                        return Err(TiKVError::Plain(store_signal_to_error_for_cancel(
+                            Some(kc),
+                            kc.signal(),
+                        )));
                     }
                     res = async {
                         let mut inner = self.inner.lock().await;

@@ -7,7 +7,7 @@
 //! | Go `runtime.MemStats` | jemalloc | Meaning |
 //! |---|---|---|
 //! | `HeapAlloc` | `stats.allocated` | bytes in live allocations |
-//! | `HeapInuse` | `stats.active` | bytes in active pages (≥ allocated) |
+//! | `HeapInuse` | `stats.allocated` | live allocated heap bytes (drops immediately on free, unlike `resident`/`active` retained pages) |
 //! | `HeapSys` | `stats.mapped` | bytes mapped from the OS for the heap |
 //! | `Sys` | `stats.resident` | resident bytes of the allocator |
 //!
@@ -74,9 +74,10 @@ fn jemalloc_stats() -> MemStats {
     use tikv_jemalloc_ctl::stats as js;
     let _ = epoch::advance();
     let read = |r: tikv_jemalloc_ctl::Result<usize>| r.map(|v| v as u64).unwrap_or(0);
+    let allocated = read(js::allocated::read());
     MemStats {
-        heap_alloc: read(js::allocated::read()),
-        heap_inuse: read(js::active::read()),
+        heap_alloc: allocated,
+        heap_inuse: allocated,
         heap_sys: read(js::mapped::read()),
         sys: read(js::resident::read()),
     }

@@ -2,9 +2,9 @@
 //!
 //! go-file: pkg/util/servermemorylimit/servermemorylimit.go
 //!
-//! Runs a 100ms ticker checking jemalloc `stats.resident` (`MemStats.sys` per `N3+A1 §4.4`
-//! ruling 4) against `tidb_server_memory_limit` and signalling `ServerMemoryExceeded` (`8176`)
-//! to the top-1 session consumer (`MemUsageTop1Tracker`) when usage exceeds
+//! Runs a 100ms ticker checking jemalloc `stats.allocated` (`MemStats.heap_inuse`) against
+//! `tidb_server_memory_limit` and signalling `ServerMemoryExceeded` (`8176`) to the top-1
+//! session consumer (`MemUsageTop1Tracker`) when usage exceeds
 //! `tidb_server_memory_limit_sess_min_size` (default 128 MiB).
 
 use std::sync::Arc;
@@ -91,7 +91,7 @@ impl ServerMemoryLimitHandle {
     }
 
     /// Executes a single 100ms watchdog check using the current `ServerMemoryLimit` and jemalloc
-    /// `stats.resident` (`MemStats.sys`).
+    /// `stats.allocated` (`MemStats.heap_inuse`).
     // go-part: Handle.Run
     pub fn tick_once(&self, state: &mut SessionToBeKilled) {
         let Some(sm) = self.session_manager() else {
@@ -131,15 +131,16 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 /// Evaluates whether the top-1 memory consumer must be killed or monitored (Go `killSessIfNeeded`).
 ///
-/// Uses jemalloc `stats.resident` (`MemStats.sys` per `N3+A1 §4.4` ruling 4) and omits
-/// `runtime.GC()` (no Go GC in Rust, `N3+A1 §4.3` ruling 3).
-// go: killSessIfNeeded L2 (reads jemalloc stats.resident / MemStats.sys and omits runtime.GC())
+/// Uses jemalloc `stats.allocated` (`MemStats.heap_inuse`, matching Go's live `HeapInuse` so
+/// retained dirty/muzzy jemalloc RSS pages do not trigger false kills after memory is freed)
+/// and omits `runtime.GC()` (no Go GC in Rust, `N3+A1 §4.3` ruling 3).
+// go: killSessIfNeeded L2 (reads jemalloc stats.allocated / MemStats.heap_inuse and omits runtime.GC())
 pub fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn SessionManager) {
-    let resident = memstats::read_mem_stats().sys;
+    let heap_inuse = memstats::read_mem_stats().heap_inuse;
     kill_sess_if_needed_with_stats(
         s,
         bt,
-        resident,
+        heap_inuse,
         sm,
         Instant::now(),
         SystemTime::now(),
@@ -153,7 +154,7 @@ pub fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn SessionM
 pub fn kill_sess_if_needed_with_stats(
     s: &mut SessionToBeKilled,
     bt: u64,
-    resident: u64,
+    heap_inuse: u64,
     sm: &dyn SessionManager,
     now: Instant,
     now_sys: SystemTime,
@@ -224,12 +225,12 @@ pub fn kill_sess_if_needed_with_stats(
         return;
     }
 
-    if resident > MEMORY_MAX_USED.load(Ordering::SeqCst) {
-        MEMORY_MAX_USED.store(resident, Ordering::SeqCst);
+    if heap_inuse > MEMORY_MAX_USED.load(Ordering::SeqCst) {
+        MEMORY_MAX_USED.store(heap_inuse, Ordering::SeqCst);
     }
 
     let limit_sess_min_size = ServerMemoryLimitSessMinSize.load(Ordering::SeqCst);
-    if resident > bt {
+    if heap_inuse > bt {
         let mut top1 = MemUsageTop1Tracker.load_full();
         if let Some(t) = top1.clone() {
             let session_id = t.session_id();
@@ -252,7 +253,7 @@ pub fn kill_sess_if_needed_with_stats(
                     "sql digest" => info.digest.as_str(),
                     "sql text" => sql_text.as_str(),
                     "tidb_server_memory_limit" => bt,
-                    "heap inuse" => resident,
+                    "heap inuse" => heap_inuse,
                     "sql memory usage" => sql_mem_usage,
                 );
                 s.session_id = session_id;
@@ -266,7 +267,7 @@ pub fn kill_sess_if_needed_with_stats(
                 SESSION_KILL_TOTAL.fetch_add(1, Ordering::SeqCst);
                 SESSION_KILL_LAST.store(Some(Arc::new(now_sys)));
                 IS_KILLING.store(true, Ordering::SeqCst);
-                history.record_one(&info, now_sys, bt, resident);
+                history.record_one(&info, now_sys, bt, heap_inuse);
                 s.last_log_time = Some(now);
                 s.kill_start_time = Some(now);
             }

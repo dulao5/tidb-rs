@@ -1465,7 +1465,7 @@ impl Session {
         let killer = SqlKiller::new();
         killer.conn_id.store(vars.connection_id, Ordering::SeqCst);
         vars.mem_root.set_killer(Some(Arc::clone(&killer)));
-        let kill_cancel = KillCancel::new(killer.signal_handle());
+        let kill_cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
         {
             let notify_kill = kill_cancel.clone();
             killer.set_on_kill(Some(Box::new(move || notify_kill.notify())));

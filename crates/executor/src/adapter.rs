@@ -113,7 +113,15 @@ impl RecordSet {
                 }
                 Ok(())
             }
-            Err(err) => {
+            Err(mut err) => {
+                // Fill real `[conn=<id>]` (and emit throttled `8176` NeedKill WARN) when a store
+                // layer returned an OOM error before an executor checkpoint ran `handle_signal()`.
+                if (tidb_base::dbterror::exeerrors::ErrMemoryExceedForQuery.equal(&err)
+                    || tidb_base::dbterror::exeerrors::ErrMemoryExceedForInstance.equal(&err))
+                    && let Err(kill_err) = sctx.sql_killer().handle_signal()
+                {
+                    err = kill_err;
+                }
                 self.last_errs.push(err.clone());
                 Err(err)
             }
@@ -566,18 +574,24 @@ impl ExecStmt {
         &mut self,
         sctx: &mut dyn SessionContext,
     ) -> Result<Option<RecordSet>, Error> {
-        let res = self.exec_inner(sctx).await;
-        if let Err(err) = &res
-            && tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err)
-        {
-            let (conn, session_alias, sql, stack) = execute_sql_panic_fields(self, sctx);
-            tidb_base::log_warn!(
-                "execute sql panic",
-                "conn" => conn,
-                "session_alias" => session_alias,
-                "sql" => sql.as_str(),
-                "stack" => stack.as_str(),
-            );
+        let mut res = self.exec_inner(sctx).await;
+        if let Err(err) = &mut res {
+            if (tidb_base::dbterror::exeerrors::ErrMemoryExceedForQuery.equal(err)
+                || tidb_base::dbterror::exeerrors::ErrMemoryExceedForInstance.equal(err))
+                && let Err(kill_err) = sctx.sql_killer().handle_signal()
+            {
+                *err = kill_err;
+            }
+            if tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err) {
+                let (conn, session_alias, sql, stack) = execute_sql_panic_fields(self, sctx);
+                tidb_base::log_warn!(
+                    "execute sql panic",
+                    "conn" => conn,
+                    "session_alias" => session_alias,
+                    "sql" => sql.as_str(),
+                    "stack" => stack.as_str(),
+                );
+            }
         }
         res
     }

@@ -106,7 +106,7 @@ where
         Some(kc) => {
             tokio::select! {
                 biased;
-                _ = kc.cancelled() => Err(crate::driver::error::store_signal_to_error(kc.signal())),
+                _ = kc.cancelled() => Err(crate::driver::error::store_signal_to_error_for_cancel(Some(kc), kc.signal())),
                 res = fut => res.map_err(to_tidb_err),
             }
         }

@@ -4188,6 +4188,7 @@ dependencies = [
  "tidb-store",
  "tidb-tablecodec",
  "tidb-types",
+ "tikv-jemallocator",
  "tipb",
  "tokio",
 ]

@@ -60,8 +60,9 @@ pub struct SqlKiller {
     /// Go `Signal` (accessed with atomics). Shared: the coprocessor client of the session
     /// reads it (Go `tikv.Variables.Killed = &SQLKiller.Signal`, [`SqlKiller::signal_handle`]).
     pub signal: Arc<AtomicU32>,
-    /// Go `ConnID`.
-    pub conn_id: AtomicU64,
+    /// Go `ConnID`. Shared with [`KillCancel`] so store/coprocessor cancellations format the
+    /// live `[conn=<id>]` on `8175` / `8176`.
+    pub conn_id: Arc<AtomicU64>,
     /// Go `FinishFuncLock` + `Finish`: the lock guards the callback (L2: one `Mutex<Option<_>>`).
     finish: Mutex<Option<FinishFn>>,
     /// Go `InWriteResultSet`.
@@ -171,6 +172,12 @@ impl SqlKiller {
     // glue: Go's pointer to the Signal field
     pub fn signal_handle(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.signal)
+    }
+
+    /// Shared connection ID handle paired with [`Self::signal_handle`] for `KillCancel`.
+    // glue: shared atomic handle so KillCancel formats live [conn=<id>] on 8175/8176
+    pub fn conn_id_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.conn_id)
     }
 
     /// Runs `f` after a successful `SendKillSignal` (N3 3.3 item 2, `M-GOCTX`): `ExecCtx`

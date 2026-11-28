@@ -57,6 +57,7 @@ flate2 = "1.0"
 serde_json = { workspace = true }
 tipb = { workspace = true }
 protobuf = { workspace = true }
+tikv-jemallocator = { workspace = true }
 
 [lints]
 workspace = true

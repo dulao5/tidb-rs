@@ -6,7 +6,11 @@
 //!   `8176` kill, 60s `FinishResultSet()` (no extra `sm.kill`), and 50-slot `MEMORY_USAGE_OPS_HISTORY`.
 //! - `SqlKiller`: `8176` `NeedKill` WARN exact format + per-statement/per-second throttling.
 //!
-//! Dedicated integration test binary so it exclusively owns the global `tidb_log::MemorySink`.
+//! Dedicated integration test binary so it exclusively owns the global `tidb_log::MemorySink`
+//! and jemalloc global allocator for `ServerMemoryLimitHandle` live-heap verification.
+
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -722,4 +726,86 @@ fn watchdog_and_oom_golden_log_parity_and_behavior() {
     tidb_sessionctx::variable::tidb_vars::OOMAction.store(prev_oom);
     tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.store(prev_tmp, Ordering::SeqCst);
     tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.store(prev_qlen, Ordering::SeqCst);
+
+    // ------------------------------------------------------------------
+    // 7. Fix 2 (#569 E2E): Post-free jemalloc retained RSS does NOT cause
+    //    false 8176 kills or 5s warning spam when `heap_inuse` (`allocated`)
+    //    has dropped back below `tidb_server_memory_limit`
+    // ------------------------------------------------------------------
+    let baseline = tidb_memory::memstats::force_read_mem_stats();
+    let limit_bt = baseline.heap_inuse + (32 << 20); // baseline + 32 MiB
+
+    // Allocate a 64 MiB spike (> limit_bt) and touch every page so jemalloc allocates & commits it.
+    let mut spike = vec![0u8; 64 << 20];
+    for i in (0..spike.len()).step_by(4096) {
+        spike[i] = (i & 0xff) as u8;
+    }
+    std::hint::black_box(&spike);
+    let peak = tidb_memory::memstats::force_read_mem_stats();
+    assert!(
+        peak.heap_inuse > limit_bt,
+        "peak jemalloc allocated ({}) must exceed limit ({limit_bt})",
+        peak.heap_inuse
+    );
+
+    // Free the spike and refresh stats: `heap_inuse` (`allocated`) drops below `limit_bt`
+    // immediately even if jemalloc retains dirty/muzzy pages in `sys` (`resident`).
+    drop(spike);
+    let post_free = tidb_memory::memstats::force_read_mem_stats();
+    assert!(
+        post_free.heap_inuse < limit_bt,
+        "post-free jemalloc allocated ({}) must drop below limit ({limit_bt}) (sys={})",
+        post_free.heap_inuse,
+        post_free.sys
+    );
+
+    // Register a moderate active session (> 128 MiB tracked usage) as Top1 and tick the
+    // production `kill_sess_if_needed` (which reads `read_mem_stats().heap_inuse`).
+    let mod_killer = SqlKiller::new();
+    mod_killer.conn_id.store(9901, Ordering::SeqCst);
+    let mod_root = new_tracker(LabelForSession, -1);
+    mod_root
+        .is_root_tracker_of_sess
+        .store(true, Ordering::SeqCst);
+    mod_root.session_id.store(9901, Ordering::SeqCst);
+    mod_root.set_killer(Some(Arc::clone(&mod_killer)));
+    mod_root.consume(150 << 20).unwrap();
+    MemUsageTop1Tracker.store(Some(Arc::clone(&mod_root)));
+    sm.insert(ProcessInfo {
+        id: 9901,
+        user: "root".to_owned(),
+        host: "127.0.0.1".to_owned(),
+        db: "test".to_owned(),
+        command: tidb_base::mysql::ComQuery,
+        time: SystemTime::now(),
+        info: "SELECT * FROM moderate_tbl ORDER BY id".to_owned(),
+        mem_tracker: Some(Arc::clone(&mod_root)),
+        ..Default::default()
+    });
+
+    let kills_before = SESSION_KILL_TOTAL.load(Ordering::SeqCst);
+    let mut post_free_state = SessionToBeKilled::default();
+    for _ in 0..3 {
+        tidb_session::server_memory_limit::kill_sess_if_needed(
+            &mut post_free_state,
+            limit_bt,
+            sm.as_ref(),
+        );
+    }
+    assert_eq!(
+        mod_killer.get_kill_signal(),
+        0,
+        "post-free moderate query must NOT receive a false 8176 kill"
+    );
+    assert_eq!(
+        SESSION_KILL_TOTAL.load(Ordering::SeqCst),
+        kills_before,
+        "SESSION_KILL_TOTAL must not increment after spike is freed"
+    );
+    assert!(
+        sink.take().is_empty(),
+        "must emit zero servermemorylimit warnings when live allocated heap is below limit"
+    );
+    MemUsageTop1Tracker.store(None);
+    sm.remove(9901);
 }

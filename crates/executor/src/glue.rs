@@ -60,7 +60,8 @@ pub trait SessionContext: Send {
     /// Resettable session-level cancellation notifier paired with [`Self::sql_killer`].
     // glue: N3 §3.3 KillCancel paired with SqlKiller
     fn kill_cancel(&self) -> KillCancel {
-        KillCancel::new(self.sql_killer().signal_handle())
+        let killer = self.sql_killer();
+        KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle())
     }
     /// `GetSessionManager()` for `KILL` statement execution (`N0` interface inversion).
     // glue: SessionManager accessor on SessionContext
