@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use poc_kv::{KeyRange, KvClient, KvPair};
 use tidb_base::Error;
@@ -238,9 +239,20 @@ impl Snapshot for PocSnapshot {
     fn set_option(&self, _: isize, _: OptionValue) {}
 }
 
-/// The ported domain over the PoC's TiKV client.
+/// The ported domain over the PoC's TiKV client (default 45 s schema lease).
 pub fn new_ported_domain(kv: KvClient) -> Arc<tidb_domain::Domain> {
     Arc::new(tidb_domain::new_domain(Arc::new(PocStorage::new(kv))))
+}
+
+/// The ported domain over the PoC's TiKV client with an explicit `--lease` duration.
+pub fn new_ported_domain_with_lease(
+    kv: KvClient,
+    schema_lease: Duration,
+) -> Arc<tidb_domain::Domain> {
+    Arc::new(tidb_domain::new_domain_with_lease(
+        Arc::new(PocStorage::new(kv)),
+        schema_lease,
+    ))
 }
 
 /// The ported domain if the new stack is on (`SyncConfig::ported_domain`), else none: with

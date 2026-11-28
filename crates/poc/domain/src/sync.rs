@@ -230,11 +230,20 @@ impl SchemaSync {
                 };
                 let initial_server_id = cfg.info.server_id;
                 let (stop, _) = tokio::sync::watch::channel(false);
+                let registry = Registry::new(cfg.limits);
+                let ported = crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
+                    crate::ported_domain::new_ported_domain_with_lease(
+                        kv.clone(),
+                        cfg.limits.schema_lease,
+                    )
+                });
+                if ported.is_some() {
+                    // `Domain`'s validator is the sole Prometheus emitter when `--new-stack != off`.
+                    registry.set_validator_emit_metrics(false);
+                }
                 let inner = Arc::new(Inner {
-                    registry: Registry::new(cfg.limits),
-                    ported: crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
-                        crate::ported_domain::new_ported_domain(kv.clone())
-                    }),
+                    registry,
+                    ported,
                     cfg,
                     kv,
                     etcd,
@@ -825,6 +834,12 @@ impl Inner {
             return Err(e);
         }
         let epoch = self.registry.registered(Instant::now(), deadline);
+        if let Some(ported) = &self.ported {
+            // Match Go: after reload + re-registration, Restart records the loaded version
+            // and forget_lease waits for the post-registration reload to renew the lease.
+            ported.schema_validator().restart();
+            ported.schema_validator().forget_lease();
+        }
         let keepalive = self
             .ctrl_handle
             .spawn(self.clone().keep_alive(lease, epoch));
@@ -985,6 +1000,9 @@ impl Inner {
     async fn deregister(&self, why: &str) {
         let mut reg = self.registration.lock().await;
         let was = self.registry.deregister();
+        if let Some(ported) = &self.ported {
+            ported.schema_validator().stop();
+        }
         let Some(r) = reg.take() else {
             if was {
                 tidb_base::log_warn!("deregistered (no lease held)", "why" => why);

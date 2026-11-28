@@ -9,19 +9,18 @@
 //! - `Reload` takes the timestamp from the caller ([`Domain::reload_at`]): the PoC domain's
 //!   sync loop reads one TSO per round and loads both schemas at it (VS1 plan §4.1).
 //!   [`Domain::reload`] is Go's `Reload` with its own TSO.
-//! - The schema validator (`SchemaValidator.Update` / `Reset`), the self-version report to
-//!   etcd (`SchemaSyncer.UpdateSelfVersion`) and the lease are the PoC domain's until part 2
-//!   (spec §4); `Reload` returns what they need ([`ReloadResult`]).
+//! - The self-version report to etcd (`SchemaSyncer.UpdateSelfVersion`) stays the caller's
+//!   until Part 2c; `Reload` drives [`SchemaValidator`] (`Reset` on full load, `Update` on
+//!   every reload) and still returns [`ReloadResult`].
 //! - Only infoschema v2 exists (D06.3 spec §1.2): `useV2` is always true and there is no
 //!   v1 / v2 switch (`shouldUseV2` returns `(true, false)` after the first load).
 //! - `schemaFilter` (cross-keyspace, next-gen) and `domainutil.RepairInfo` (repair mode, a
 //!   Go TiDB startup option) are not used by tidb-rs: both are always off.
-//! - metrics (`infoschema_metrics.LoadSchema*`, `metrics.LoadSchemaCounter`) and failpoints
-//!   are not ported.
+//! - Failpoints and `infoschema_metrics.LoadSchema*` are not ported.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tidb_base::Error;
 use tidb_infoschema::autoid::Requirement;
@@ -38,6 +37,8 @@ use tidb_model::{
     ResourceGroupInfo, SchemaDiff,
 };
 use tidb_sessionctx::variable::tidb_vars::{SchemaCacheSize, SchemaVersionCacheLimit};
+
+use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
 
 /// LoadSchemaDiffVersionGapThreshold is the threshold for version gap to reload domain by
 /// loading schema diffs
@@ -92,7 +93,9 @@ pub struct ReloadResult {
 pub struct Domain {
     store: Arc<dyn Storage>,
     requirement: Arc<dyn Requirement>,
-    info_cache: InfoCache,
+    info_cache: Arc<InfoCache>,
+    schema_lease: Duration,
+    schema_validator: Arc<SchemaValidator>,
     /// `m`: Reload runs once at a time (held across the loads' awaits).
     m: tokio::sync::Mutex<()>,
     /// `instancePlanCache`: set once by `InitInstancePlanCache` (plan_cache.rs).
@@ -102,13 +105,34 @@ pub struct Domain {
     schema_ts_blocked_reported: AtomicBool,
 }
 
-/// `NewDomain`: the part schema loading needs (the store and the InfoCache).
-// go: NewDomain L2 (only the store and the InfoCache: D06.5 part 1)
+/// `NewDomain`: constructs a [`Domain`] with the default 45 s schema lease (`DefSchemaLease`).
+// go: NewDomain L2 (store, InfoCache and SchemaValidator; remaining loops in Part 2b/2c)
 pub fn new_domain(store: Arc<dyn Storage>) -> Domain {
+    new_domain_with_lease(
+        store,
+        Duration::from_nanos(tidb_base::config::DefSchemaLease as u64),
+    )
+}
+
+/// Constructs a [`Domain`] with an explicit schema lease duration.
+// glue: NewDomain with explicit schema lease
+pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) -> Domain {
     let capacity = SchemaVersionCacheLimit.load(Ordering::SeqCst).max(0) as usize;
     let requirement: Arc<dyn Requirement> = Arc::new(StoreRequirement(Arc::clone(&store)));
+    let info_cache = Arc::new(new_cache(Some(Arc::clone(&requirement)), capacity));
+    let cache_for_validator = Arc::clone(&info_cache);
+    let schema_validator = Arc::new(new_schema_validator(
+        schema_lease,
+        Some(Arc::new(move || {
+            cache_for_validator
+                .get_latest()
+                .map_or(0, |is| is.schema_meta_version())
+        })),
+    ));
     Domain {
-        info_cache: new_cache(Some(Arc::clone(&requirement)), capacity),
+        info_cache,
+        schema_lease,
+        schema_validator,
         requirement,
         store,
         m: tokio::sync::Mutex::new(()),
@@ -167,6 +191,19 @@ impl Domain {
     // go: Domain.InfoCache L1
     pub fn info_cache(&self) -> &InfoCache {
         &self.info_cache
+    }
+
+    /// Returns this domain's [`SchemaValidator`].
+    // glue: accessor for Go field Domain.SchemaValidator
+    pub fn schema_validator(&self) -> &Arc<SchemaValidator> {
+        &self.schema_validator
+    }
+
+    /// Registers the callback invoked on `ActionFlashbackCluster` to kill non-flashback
+    /// connections.
+    // glue: wire SessionManager::kill_non_flashback_cluster_conn into Domain's validator
+    pub fn set_flashback_killer(&self, killer: FlashbackKiller) {
+        self.schema_validator.set_flashback_killer(killer);
     }
 
     /// InfoSchema gets the latest information schema from domain.
@@ -551,11 +588,9 @@ impl Domain {
     }
 
     /// Reload reloads InfoSchema at a fresh TSO.
-    // go: Domain.Reload L2 (the validator / self-version report are the caller's, module doc)
+    // go: Domain.Reload L2 (SchemaSyncer.UpdateSelfVersion is owned by caller until Part 2c)
     pub async fn reload(&self) -> Result<ReloadResult, Error> {
         // log-skip: pkg/domain/domain.go:837 SchemaSyncer.UpdateSelfVersion is owned by caller
-        // log-skip: pkg/domain/domain.go:845 SchemaValidator.Reset is owned by caller
-        // log-skip: pkg/domain/domain.go:857 schema lease check is owned by caller
         let ver = self
             .store
             .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
@@ -565,7 +600,7 @@ impl Domain {
 
     /// `Reload` after `do.store.CurrentVersion`: the PoC domain's sync loop passes the
     /// timestamp of its own reload (module doc).
-    // glue: the body of Domain.Reload after CurrentVersion (the PoC domain drives it, VS1 plan §4.1)
+    // go-part: Domain.Reload
     pub async fn reload_at(&self, mut version: u64) -> Result<ReloadResult, Error> {
         // Lock here for only once at the same time.
         let _guard = self.m.lock().await;
@@ -580,17 +615,43 @@ impl Domain {
                 res = self.load_info_schema(version, false).await;
             }
         }
-        let (is, hit_cache, old_schema_version, changes) = res?;
+        let (is, hit_cache, old_schema_version, changes) = match res {
+            Ok(v) => {
+                tidb_metrics::load_schema_inc(tidb_metrics::LOAD_SCHEMA_SUCC);
+                v
+            }
+            Err(e) => {
+                tidb_metrics::load_schema_inc(tidb_metrics::LOAD_SCHEMA_FAILED);
+                return Err(e);
+            }
+        };
 
-        // Updating the self version in etcd (SchemaSyncer.UpdateSelfVersion), resetting the
-        // validator on a full load and renewing the lease (SchemaValidator.Update) are the
-        // caller's (module doc).
-        tidb_base::log_debug!(
-            "reload InfoSchema",
-            "version" => is.schema_meta_version(),
-            "hit cache" => hit_cache,
-            "took" => start_time.elapsed(),
+        // only update if it is not from cache
+        if !hit_cache {
+            // it is full load
+            if changes.is_none() {
+                tidb_base::log_info!("full load and reset schema validator");
+                self.schema_validator.reset();
+            }
+        }
+
+        // lease renew, so it must be executed despite it is cache or not
+        self.schema_validator.update(
+            version,
+            old_schema_version,
+            is.schema_meta_version(),
+            changes.as_ref(),
         );
+        let sub = start_time.elapsed();
+        // Reload interval is lease / 2, if load schema time elapses more than this interval,
+        // some query may be responded by ErrInfoSchemaExpired error.
+        if !self.schema_lease.is_zero() && sub > self.schema_lease / 2 {
+            tidb_base::log_warn!(
+                "loading schema takes a long time",
+                "take time" => sub,
+            );
+        }
+
         Ok(ReloadResult {
             is,
             hit_cache,
@@ -612,6 +673,12 @@ fn get_flashback_start_ts_from_error_msg(err: &Error) -> u64 {
     }
     slices[1].parse::<u64>().unwrap_or(0)
 }
+
+/// ErrInfoSchemaExpired returns the error that information schema is out of date.
+#[allow(non_upper_case_globals)]
+pub static ErrInfoSchemaExpired: std::sync::LazyLock<Error> = std::sync::LazyLock::new(|| {
+    tidb_base::dbterror::ClassDomain.new_std(tidb_base::errno::ErrInfoSchemaExpired)
+});
 
 /// ErrInfoSchemaChanged returns the error that information schema is changed.
 ///

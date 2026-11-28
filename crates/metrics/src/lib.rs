@@ -20,6 +20,7 @@ use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use prometheus::Gauge;
 use prometheus::Histogram;
 use prometheus::HistogramOpts;
 use prometheus::HistogramVec;
@@ -495,6 +496,52 @@ static TXN_OPTIMISTIC_COMMIT: LazyLock<Histogram> =
 static TXN_OPTIMISTIC_ABORT: LazyLock<Histogram> =
     LazyLock::new(|| TRANSACTION_DURATION.with_label_values(&["optimistic", "abort", GENERAL]));
 
+/// Go `metrics.SchemaLeaseErrorCounter`: `"changed"` / `"outdated"`.
+pub const SCHEMA_LEASE_ERROR_CHANGED: &str = "changed";
+pub const SCHEMA_LEASE_ERROR_OUTDATED: &str = "outdated";
+
+static SCHEMA_LEASE_ERROR_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "session", "schema_lease_error_total"),
+        "Counter of schema lease error",
+        &["type"],
+    )
+});
+
+// ---------------------------------------------------------------------------------------------
+// tidb_domain_* (Go pkg/metrics/domain.go).
+
+/// Go `metrics.SchemaValidator*` and `LoadSchemaCounter` `type` label values.
+pub const SCHEMA_VALIDATOR_STOP: &str = "stop";
+pub const SCHEMA_VALIDATOR_RESTART: &str = "restart";
+pub const SCHEMA_VALIDATOR_RESET: &str = "reset";
+pub const SCHEMA_VALIDATOR_CACHE_EMPTY: &str = "cache_empty";
+pub const SCHEMA_VALIDATOR_CACHE_MISS: &str = "cache_miss";
+pub const LOAD_SCHEMA_SUCC: &str = "succ";
+pub const LOAD_SCHEMA_FAILED: &str = "failed";
+
+static LEASE_EXPIRE_TIME: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new(
+                "lease_expire_time",
+                "When the last time the lease is expired, it is in seconds",
+            )
+            .namespace("tidb")
+            .subsystem("domain"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+static LOAD_SCHEMA_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "domain", "load_schema_total"),
+        "Counter of load schema",
+        &["type"],
+    )
+});
+
 // ---------------------------------------------------------------------------------------------
 // tidb_executor_* (Go pkg/metrics/executor.go).
 
@@ -616,6 +663,9 @@ fn register_all() {
     LazyLock::force(&EXECUTE_GENERAL);
     LazyLock::force(&TXN_OPTIMISTIC_COMMIT);
     LazyLock::force(&TXN_OPTIMISTIC_ABORT);
+    LazyLock::force(&SCHEMA_LEASE_ERROR_COUNTER);
+    LazyLock::force(&LEASE_EXPIRE_TIME);
+    LazyLock::force(&LOAD_SCHEMA_COUNTER);
     LazyLock::force(&EXPENSIVE_CHILDREN);
     LazyLock::force(&STATEMENT_TOTAL);
     LazyLock::force(&DISTSQL_QUERY);
@@ -946,6 +996,36 @@ pub fn observe_ongoing_txn_duration(internal: bool, seconds: f64) {
     } else {
         ONGOING_TXN_DURATION_GENERAL.observe(seconds);
     }
+}
+
+/// Set `tidb_domain_lease_expire_time` (Go `metrics.LeaseExpireTime.Set(float64(leaseExpire.Unix()))`).
+pub fn lease_expire_time_set(unix_secs: f64) {
+    LEASE_EXPIRE_TIME.set(unix_secs);
+}
+
+/// Current value of `tidb_domain_lease_expire_time` (tests).
+pub fn lease_expire_time() -> f64 {
+    LEASE_EXPIRE_TIME.get()
+}
+
+/// Increment `tidb_domain_load_schema_total{type}` (Go `metrics.LoadSchemaCounter.WithLabelValues(typ).Inc()`).
+pub fn load_schema_inc(typ: &str) {
+    LOAD_SCHEMA_COUNTER.with_label_values(&[typ]).inc();
+}
+
+/// Current value of `tidb_domain_load_schema_total{type}` (tests).
+pub fn load_schema_total(typ: &str) -> u64 {
+    LOAD_SCHEMA_COUNTER.with_label_values(&[typ]).get()
+}
+
+/// Increment `tidb_session_schema_lease_error_total{type}` (Go `metrics.SchemaLeaseErrorCounter.WithLabelValues(typ).Inc()`).
+pub fn schema_lease_error_inc(typ: &str) {
+    SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&[typ]).inc();
+}
+
+/// Current value of `tidb_session_schema_lease_error_total{type}` (tests).
+pub fn schema_lease_error_total(typ: &str) -> u64 {
+    SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&[typ]).get()
 }
 
 #[cfg(test)]

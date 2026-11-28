@@ -1,18 +1,33 @@
 //! The domain crate (N0 rank 12): block D06.5, `pkg/domain`.
 //!
-//! Part 1 (specs/D06.5-domain, VS1-17): schema loading. [`domain`] has the `Domain` with its
-//! `InfoCache` (D06.3) and `loadInfoSchema` / `tryLoadSchemaDiffs` / the full-load fetches /
-//! `Reload`. Until the rest of the domain is ported (the schema syncer, the reload loop,
-//! the schema validator, infosync, the background jobs), the PoC domain's sync loop
-//! (`poc-domain`) calls [`domain::Domain::reload_at`] at the timestamp of each of its own
-//! reloads, so the PoC and the new stack load the same schema versions (VS1 plan §4.1).
+//! Part 1 (specs/D06.5-domain, VS1-17): schema loading (`domain`).
+//! Part 2a (VS1-17b): [`schema_validator`] and [`schema_checker`], driven by [`domain::Domain::reload_at`].
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`.
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod domain;
 pub mod plan_cache;
+pub mod schema_checker;
+pub mod schema_validator;
 
-pub use domain::{Domain, ErrInfoSchemaChanged, RelatedSchemaChange, new_domain};
+pub use domain::{
+    Domain, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange, new_domain,
+    new_domain_with_lease,
+};
 pub use plan_cache::{
     apply_instance_plan_cache_limits, instance_plan_cache_limits, set_new_instance_plan_cache,
 };
+pub use schema_checker::{
+    IntSchemaVer, SCHEMA_OUT_OF_DATE_RETRY_INTERVAL_MS, SCHEMA_OUT_OF_DATE_RETRY_TIMES,
+    SchemaChecker, SchemaVer, new_schema_checker, schema_out_of_date_retry_interval,
+    schema_out_of_date_retry_times, set_schema_out_of_date_retry_interval,
+    set_schema_out_of_date_retry_times,
+};
+pub use schema_validator::{
+    CheckResult, FlashbackKiller, SchemaValidator, SchemaVerGetter, new_schema_validator,
+};
+
+/// Serializes unit tests in this crate that mutate or assert on process-global state
+/// (`EnableMDL`, `maxDeltaSchemaCount`, retry atomics, and Prometheus metrics).
+#[cfg(test)]
+pub(crate) static TEST_GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
