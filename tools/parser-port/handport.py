@@ -203,7 +203,7 @@ act("TableFactor", "TableName PartitionNameListOpt TableAsNameOpt AsOfClauseOpt 
         tn.index_hints = $5;
         if let Some(ts) = $6 { tn.table_sample = Some(ts); }
         if let Some(a) = $4 { tn.as_of = Some(a); }
-        ResultSetNode::TableSource(Box::new(TableSource { source: ResultSetNode::TableName(tn), as_name: $3 }))
+        ResultSetNode::TableSource(Box::new(TableSource { source: ResultSetNode::TableName(tn), as_name: $3, lateral: false }))
     }""")
 act("TableFactor", "'(' TableRefs ')'", """{
         let mut j = $2;
@@ -549,7 +549,7 @@ act("SubSelect", "'(' SubSelect ')'", """{
     }""")
 act("TableFactor", "SubSelect TableAsNameOpt", """{
         match $1 {
-            Expr::Subquery(sq) => ResultSetNode::TableSource(Box::new(TableSource { source: sq.query, as_name: $2 })),
+            Expr::Subquery(sq) => ResultSetNode::TableSource(Box::new(TableSource { source: sq.query, as_name: $2, lateral: false })),
             other => unreachable!("SubSelect yields a SubqueryExpr, got {other:?}"),
         }
     }""")
@@ -1371,7 +1371,7 @@ def wildcard_fields():
 
 
 act("SelectStmt", "tableKwd TableName OrderByOptional SelectStmtLimitOpt SelectLockOpt SelectStmtIntoOption", """{
-        let ts = ResultSetNode::TableSource(Box::new(TableSource { source: ResultSetNode::TableName($2), as_name: CIStr::default() }));
+        let ts = ResultSetNode::TableSource(Box::new(TableSource { source: ResultSetNode::TableName($2), as_name: CIStr::default(), lateral: false }));
         let from = Box::new(TableRefsClause { table_refs: Box::new(Join { left: Some(ts), ..Default::default() }) });
         Stmt::Select(Box::new(SelectStmt {
             kind: SelectStmtKind::Table, fields: %s, from: Some(from),
@@ -1389,6 +1389,21 @@ act("ValuesStmtList", "ValuesStmtList ',' RowStmt", "{ let mut v = $1; v.push(*$
 act("RowStmt", "row RowValue", "Box::new(RowExpr { values: $2 })")
 act("Values", "Values ',' ExprOrDefault", "{ let mut v = $1; v.push($3); v }")
 act("Values", "ExprOrDefault", "vec![$1]")
+
+# --- BuiltinFunction & KillStmt ------------------------------------------------------------------
+act("BuiltinFunction", "'(' BuiltinFunction ')'", "$2")
+act("BuiltinFunction", "identifier '(' ')'", "call(tok_text($lexer, &$1), Vec::new())")
+act("BuiltinFunction", "identifier '(' ExpressionList ')'", "call(tok_text($lexer, &$1), $3)")
+act("BuiltinFunction", "uuid '(' ')'", "call(tok_text($lexer, &$1), Vec::new())")
+act("BuiltinFunction", "replace '(' ExpressionList ')'", "call(tok_text($lexer, &$1), $3)")
+act("KillStmt", "KillOrKillTiDB NUM",
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_str($span), $span, p), tidb_extension: $1, ..Default::default() }))")
+act("KillStmt", "KillOrKillTiDB connection NUM",
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_str($span), $span, p), tidb_extension: $1, ..Default::default() }))")
+act("KillStmt", "KillOrKillTiDB query NUM",
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_str($span), $span, p), query: true, tidb_extension: $1, ..Default::default() }))")
+act("KillStmt", "KillOrKillTiDB BuiltinFunction",
+    "Stmt::Kill(Box::new(KillStmt { tidb_extension: $1, expr: Some($2), ..Default::default() }))")
 
 ACTIONS = A
 
@@ -1586,6 +1601,19 @@ fn int_lit_datum(s: &str) -> Datum {
             Err(_) => Datum::Decimal(normalize_decimal(s)),
         },
     }
+}
+
+/// Extract the trailing unsigned integer literal (`NUM`) of a `KILL` statement.
+fn kill_num(src: &str, span: Span, p: &Ctx) -> u64 {
+    let s = src
+        .trim_end()
+        .rsplit(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("");
+    s.parse::<u64>().unwrap_or_else(|_| {
+        p.fail(format!("{s} is out of range [0,18446744073709551615]"), span.start());
+        0
+    })
 }
 
 /// MyDecimal.FromString + String(): no leading zeros in the integer part, no trailing '.'.

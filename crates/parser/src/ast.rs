@@ -786,7 +786,19 @@ pub enum Stmt {
     Show(Box<ShowStmt>),
     /// `ExecuteStmt` (EXECUTE of a prepared statement).
     Execute(Box<ExecuteStmt>),
+    /// `KillStmt` (`KILL [TIDB] [CONNECTION | QUERY] <id | expr>`).
+    Kill(Box<KillStmt>),
     Unported(Box<Node>),
+}
+
+/// `ast.KillStmt` (`KILL [TIDB] [CONNECTION | QUERY] <id | expr>`).
+// go: ast.KillStmt L1
+#[derive(Debug, Default)]
+pub struct KillStmt {
+    pub query: bool,
+    pub connection_id: u64,
+    pub tidb_extension: bool,
+    pub expr: Option<Expr>,
 }
 
 /// `ast.BeginStmt`.
@@ -1286,12 +1298,16 @@ impl FromNode for Join {
 pub struct TableSource {
     pub source: ResultSetNode,
     pub as_name: CIStr,
+    /// `Lateral`: a LATERAL derived table. The parser does not build LATERAL yet (the
+    /// `lateral SubSelect ...` rule is a placeholder node, block D02.2), so it is always false.
+    pub lateral: bool,
 }
 impl FromNode for TableSource {
     fn from_node(n: Node) -> Self {
         TableSource {
             source: ResultSetNode::Unported(Box::new(n)),
             as_name: CIStr::default(),
+            lateral: false,
         }
     }
 }
