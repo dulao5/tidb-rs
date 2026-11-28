@@ -592,6 +592,34 @@ fn main() {
             });
         }
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        let (stop_watchdogs_tx, stop_watchdogs_rx) = tokio::sync::watch::channel(false);
+        let expensive_query_handle = tidb_session::expensive_query::ExpensiveQueryHandle::new();
+        expensive_query_handle.set_session_manager(
+            std::sync::Arc::clone(&session_mgr) as std::sync::Arc<dyn SessionManager>
+        );
+        let server_mem_limit_handle =
+            tidb_session::server_memory_limit::ServerMemoryLimitHandle::new();
+        server_mem_limit_handle.set_session_manager(
+            std::sync::Arc::clone(&session_mgr) as std::sync::Arc<dyn SessionManager>
+        );
+        let (eq_done_tx, eq_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (sml_done_tx, sml_done_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let handle = std::sync::Arc::clone(&expensive_query_handle);
+            let rx = stop_watchdogs_rx.clone();
+            pool.spawn("expensive-query-handle", async move {
+                handle.run(rx).await;
+                let _ = eq_done_tx.send(());
+            });
+        }
+        {
+            let handle = std::sync::Arc::clone(&server_mem_limit_handle);
+            let rx = stop_watchdogs_rx;
+            pool.spawn("server-memory-limit-handle", async move {
+                handle.run(rx).await;
+                let _ = sml_done_tx.send(());
+            });
+        }
         let (stop_status, status_stopped) = tokio::sync::oneshot::channel::<()>();
         let (status_done_tx, status_done_rx) = tokio::sync::oneshot::channel::<()>();
         if let Some(status_listener) = status_listener {
@@ -648,6 +676,10 @@ fn main() {
             .with_runtime(pool, admission)
             .serve(listener, shutdown)
             .await;
+        // Stop and join the 100ms watchdogs cleanly after Server::serve exits.
+        let _ = stop_watchdogs_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), eq_done_rx).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), sml_done_rx).await;
         // Match Go graceful shutdown order (`cmd/tidb-server/main.go:327-334, 915-932` and
         // `pkg/domain/domain.go:1254-1321`, #570): leave the cluster only after `DrainClients` +
         // `KillAllConnections` completes inside `Server::serve`, so `/tidb/server/info`,
@@ -735,6 +767,25 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
         bool_to_on_off(cfg.pessimistic_txn.constraint_check_in_place_pessimistic),
     );
     set_sys_var("hostname", &system_hostname());
+    if cfg.instance.expensive_query_time_threshold > 0 {
+        tidb_sessionctx::variable::tidb_vars::ExpensiveQueryTimeThreshold
+            .store(cfg.instance.expensive_query_time_threshold, SeqCst);
+    }
+    if cfg.instance.expensive_txn_time_threshold > 0 {
+        tidb_sessionctx::variable::tidb_vars::ExpensiveTxnTimeThreshold
+            .store(cfg.instance.expensive_txn_time_threshold, SeqCst);
+    }
+    // Initialize the 5 whitelisted global memory/OOM/log atomics from defaults (and config
+    // query_log_max_len if set) so ServerMemoryLimit is active even when `--schema-sync=false`.
+    let cfg_query_log_max_len =
+        (cfg.log.query_log_max_len > 0).then(|| cfg.log.query_log_max_len.to_string());
+    tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
+        if name == "tidb_query_log_max_len" {
+            cfg_query_log_max_len.clone()
+        } else {
+            None
+        }
+    });
 }
 
 /// Worker threads of the multi-threaded runtime (tokio: `TOKIO_WORKER_THREADS`, else the

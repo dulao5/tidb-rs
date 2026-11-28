@@ -1341,7 +1341,10 @@ impl<S: TiKVStore> CopIterator<S> {
                         {
                             let _ = self.finish_tx.send(true);
                         }
-                        return Err(crate::driver::error::store_signal_to_error(sig));
+                        return Err(crate::driver::error::store_signal_to_error_for_cancel(
+                            kill_cancel.as_ref(),
+                            sig,
+                        ));
                     }
                     r = rx.recv() => r.map(RespMsg::Resp),
                     _ = finish.wait_for(|d| *d) => return Ok((None, false, true)),
@@ -1362,7 +1365,10 @@ impl<S: TiKVStore> CopIterator<S> {
                         {
                             let _ = self.finish_tx.send(true);
                         }
-                        return Err(crate::driver::error::store_signal_to_error(sig));
+                        return Err(crate::driver::error::store_signal_to_error_for_cancel(
+                            kill_cancel.as_ref(),
+                            sig,
+                        ));
                     }
                     r = rx.recv() => r,
                     _ = finish.wait_for(|d| *d) => return Ok((None, false, true)),
@@ -1440,7 +1446,10 @@ impl<S: TiKVStore> CopIterator<S> {
                 let _ = self.finish_tx.send(true);
             }
             self.action_on_exceed.close();
-            return Err(crate::driver::error::store_signal_to_error(kc.signal()));
+            return Err(crate::driver::error::store_signal_to_error_for_cancel(
+                Some(kc),
+                kc.signal(),
+            ));
         }
 
         let mut resp: Box<CopResponse>;
@@ -1547,7 +1556,10 @@ impl<S: TiKVStore> CopIterator<S> {
                 biased;
                 sig = wait_kill_cancel(kill_cancel) => {
                     return Some(Box::new(CopResponse {
-                        err: Some(crate::driver::error::store_signal_to_error(sig)),
+                        err: Some(crate::driver::error::store_signal_to_error_for_cancel(
+                            kill_cancel,
+                            sig,
+                        )),
                         ..Default::default()
                     }));
                 }

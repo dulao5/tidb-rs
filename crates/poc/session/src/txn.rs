@@ -22,7 +22,7 @@
 //! transaction by `IsolationLevelForNewTxn`.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use poc_domain::StartTsGuard;
 use tidb_meta::InfoSchema;
@@ -100,8 +100,11 @@ pub(crate) struct PocTxn {
     pessimistic: bool,
     /// `TxnCtx.StartTS`.
     start_ts: u64,
-    /// `TxnCtx.CreateTime`: the transaction metrics measure from it.
+    /// `TxnCtx.CreateTime`: monotonic timestamp for transaction duration metrics.
     created: Instant,
+    /// `TxnCtx.CreateTime`: wall-clock timestamp exposed in `ProcessInfo.CurTxnCreateTime`
+    /// for `expensive_txn` and `tidb_executor_ongoing_txn_duration_seconds`.
+    create_time: SystemTime,
     /// The InfoSchema visible at `start_ts`, once a statement read at the start ts found it
     /// (D05.4 spec §6.4): the later statements that read the start ts plan with it.
     start_schema: Option<Arc<InfoSchema>>,
@@ -126,6 +129,7 @@ impl PocTxn {
             pessimistic: mode == PESSIMISTIC,
             start_ts,
             created,
+            create_time: SystemTime::now(),
             start_schema: None,
             _ts_guard: ts_guard,
         }
@@ -135,6 +139,17 @@ impl PocTxn {
     // glue: the prototype's transaction state (D05.4 spec §6.4)
     pub(crate) fn start_ts(&self) -> u64 {
         self.start_ts
+    }
+
+    /// The wall-clock creation time (`TxnCtx.CreateTime`).
+    // glue: ProcessInfo.CurTxnCreateTime on the prototype
+    pub(crate) fn create_time(&self) -> SystemTime {
+        self.create_time
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_create_time_for_test(&mut self, t: SystemTime) {
+        self.create_time = t;
     }
 
     /// The read-ts rule.

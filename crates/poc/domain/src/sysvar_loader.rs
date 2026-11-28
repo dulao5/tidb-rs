@@ -189,6 +189,10 @@ fn run(
     tidb_metrics::sysvar_cache_loaded(false);
     let mut rebuild = || {
         cache.rebuild(None, &mut *fetch)?;
+        // Sync the 5 read-only global memory/OOM/log atomics without running write/DDL/PD hooks.
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
+            cache.global_var(name).ok()
+        });
         if !std::mem::replace(&mut built, true) {
             tidb_metrics::sysvar_cache_loaded(true);
             tidb_base::log_info!("global variables loaded from mysql.global_variables");
@@ -381,10 +385,21 @@ mod tests {
         panic!("condition not reached");
     }
 
+    static SYSVAR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn stop_and_join(sync: SysVarSync) {
+        let thread = sync.inner.thread.lock().take();
+        drop(sync);
+        if let Some(thread) = thread {
+            thread.join().unwrap();
+        }
+    }
+
     /// The first rebuild fails (TiKV unreachable): the node keeps running with the cache
     /// unbuilt, and the next event (here the timer) builds it.
     #[test]
     fn failed_first_load_is_retried_and_the_cache_stays_unbuilt_meanwhile() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -404,6 +419,7 @@ mod tests {
         events.send(LoopEvent::Tick).unwrap();
         eventually(|| !sync.cache().needs_rebuild());
         assert_eq!(sync.cache().global_var("sql_mode").unwrap(), "ANSI_QUOTES");
+        stop_and_join(sync);
     }
 
     /// A watch event (a `SET GLOBAL` on another instance) rebuilds the cache with the
@@ -411,6 +427,7 @@ mod tests {
     /// rebuilds too; the timer rebuilds without an event; dropping the handle ends the loop.
     #[test]
     fn watch_events_and_the_timer_rebuild_and_drop_ends_the_loop() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -451,8 +468,69 @@ mod tests {
         let (timed, _tx) = SysVarSync::start_with(fetch, notifier(&rt), Duration::from_millis(20));
         eventually(|| !timed.cache().needs_rebuild());
 
-        let thread = sync.inner.thread.lock().take().unwrap();
-        drop(sync);
-        thread.join().unwrap();
+        stop_and_join(timed);
+        stop_and_join(sync);
+    }
+
+    #[test]
+    fn rebuild_syncs_five_readonly_memory_globals() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let prev_limit = tidb_memory::tracker::ServerMemoryLimit.load(SeqCst);
+        let prev_text = tidb_memory::tracker::ServerMemoryLimitOriginText.load_full();
+        let prev_min = tidb_memory::tracker::ServerMemoryLimitSessMinSize.load(SeqCst);
+        let prev_oom = tidb_sessionctx::variable::tidb_vars::OOMAction.load();
+        let prev_tmp = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(SeqCst);
+        let prev_qlen = tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(SeqCst);
+
+        let fetch: Fetch = Box::new(|| {
+            Ok(HashMap::from([
+                ("tidb_server_memory_limit".to_owned(), "1GB".to_owned()),
+                (
+                    "tidb_server_memory_limit_sess_min_size".to_owned(),
+                    "268435456".to_owned(),
+                ),
+                ("tidb_mem_oom_action".to_owned(), "LOG".to_owned()),
+                (
+                    "tidb_enable_tmp_storage_on_oom".to_owned(),
+                    "OFF".to_owned(),
+                ),
+                ("tidb_query_log_max_len".to_owned(), "2048".to_owned()),
+            ]))
+        });
+        let (sync, _tx) = SysVarSync::start_with(fetch, notifier(&rt), Duration::from_secs(3600));
+        eventually(|| {
+            !sync.cache().needs_rebuild()
+                && tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(SeqCst) == 2048
+        });
+
+        assert_eq!(
+            tidb_memory::tracker::ServerMemoryLimit.load(SeqCst),
+            1 << 30
+        );
+        assert_eq!(
+            tidb_memory::tracker::ServerMemoryLimitSessMinSize.load(SeqCst),
+            268435456
+        );
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::OOMAction.load(),
+            "LOG"
+        );
+        assert!(!tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(SeqCst));
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(SeqCst),
+            2048
+        );
+
+        stop_and_join(sync);
+
+        tidb_memory::tracker::ServerMemoryLimit.store(prev_limit, SeqCst);
+        tidb_memory::tracker::ServerMemoryLimitOriginText.store(prev_text);
+        tidb_memory::tracker::ServerMemoryLimitSessMinSize.store(prev_min, SeqCst);
+        tidb_sessionctx::variable::tidb_vars::OOMAction.store(prev_oom);
+        tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.store(prev_tmp, SeqCst);
+        tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.store(prev_qlen, SeqCst);
     }
 }

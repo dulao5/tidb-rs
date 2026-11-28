@@ -41,7 +41,7 @@ impl ExecCtx {
     // glue: N3
     pub fn new(stmt: Arc<StatementContext>) -> ExecCtx {
         let killer = SqlKiller::new();
-        let cancel = KillCancel::new(killer.signal_handle());
+        let cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
         ExecCtx {
             stmt,
             pool: None,

@@ -452,6 +452,7 @@ pub(super) fn ss_tidb_index_join_double_read_penalty_cost_rate(
 pub(super) fn ss_tidb_mem_quota_query(s: &mut SessionVars, val: &str) -> Result<(), Error> {
     s.mem_quota_query = tidb_opt_int64(val, super::tidb_vars::DefTiDBMemQuotaQuery);
     s.state.mem_tracker_bytes_limit = s.mem_quota_query;
+    s.mem_root.set_bytes_limit(s.mem_quota_query);
     Ok(())
 }
 

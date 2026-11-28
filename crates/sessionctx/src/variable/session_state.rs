@@ -88,6 +88,10 @@ pub struct TxnIsolationLevelOneShot {
 pub struct TransactionContext {
     /// StartTS is the start timestamp of the transaction.
     pub start_ts: u64,
+    /// CreateTime is the wall-clock time when this transaction context was initialized
+    /// (Go `TransactionContext.CreateTime`, used by `ProcessInfo.CurTxnCreateTime` and
+    /// `expensive_txn`).
+    pub create_time: Option<std::time::SystemTime>,
     /// IsExplicit indicates whether the txn is an interactive txn.
     pub is_explicit: bool,
     /// Isolation is the isolation level of the transaction ("" until it is decided).

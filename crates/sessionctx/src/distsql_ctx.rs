@@ -225,7 +225,10 @@ mod tests {
         let kv_vars = Variables {
             backoff_weight: 2,
             killed: Some(killer.signal_handle()),
-            kill_cancel: Some(KillCancel::new(killer.signal_handle())),
+            kill_cancel: Some(KillCancel::with_conn_id(
+                killer.signal_handle(),
+                killer.conn_id_handle(),
+            )),
         };
         let warn_handler = Arc::new(new_static_warn_handler(5));
 
@@ -241,7 +244,10 @@ mod tests {
             location: utc(),
             runtime_stats_coll: Some(Arc::new(RuntimeStatsColl::default())),
             sql_killer: Some(Arc::clone(&killer)),
-            kill_cancel: Some(KillCancel::new(killer.signal_handle())),
+            kill_cancel: Some(KillCancel::with_conn_id(
+                killer.signal_handle(),
+                killer.conn_id_handle(),
+            )),
             cpu_usage: Arc::clone(&cpu),
             err_ctx: errctx::new_context_with_levels([errctx::LevelWarn; 7], warn_handler.clone()),
             dist_sql_concurrency: 1,

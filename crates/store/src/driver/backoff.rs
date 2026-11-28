@@ -12,7 +12,7 @@ use tidb_kv::Context;
 use tidb_runtime::KillCancel;
 use tikv_client::metrics::BackoffType;
 
-use super::error::{TiKVError, store_signal_to_error, to_tidb_err};
+use super::error::{TiKVError, store_signal_to_error_for_cancel, to_tidb_err};
 use crate::copr::tikv::Variables;
 
 /// Backoffer wraps tikv.Backoffer and converts the error which returns by the functions of
@@ -96,7 +96,7 @@ where
         Some(kc) => {
             tokio::select! {
                 biased;
-                _ = kc.cancelled() => Err(store_signal_to_error(kc.signal())),
+                _ = kc.cancelled() => Err(store_signal_to_error_for_cancel(Some(kc), kc.signal())),
                 res = fut => res.map_err(|e| to_tidb_err(TiKVError::from(e))),
             }
         }
