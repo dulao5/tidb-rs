@@ -567,8 +567,24 @@ async fn read_only_transactions_read_one_snapshot() {
     assert_eq!(ids!(), [1, 2, 3, 4]);
     ok!("ROLLBACK");
 
+    // With default globals (tidb_enable_noop_functions = OFF), START TRANSACTION READ ONLY
+    // returns 1235 like Go v8.5.8; START TRANSACTION READ WRITE starts a transaction.
+    let e = session
+        .query("START TRANSACTION READ ONLY")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.state, e.message.as_str()),
+        (
+            1235,
+            "42000",
+            "function READ ONLY has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions"
+        ),
+        "{e:?}"
+    );
+    assert_eq!(session.status_flags() & IN_TRANS, 0);
     // Optimistic read committed reads the start ts.
-    ok!("START TRANSACTION READ ONLY");
+    ok!("START TRANSACTION READ WRITE");
     ok!("ROLLBACK");
     ok!("BEGIN OPTIMISTIC");
     assert_eq!(ids!(), [1, 2, 3, 4]);
@@ -620,4 +636,443 @@ async fn read_only_transactions_read_one_snapshot() {
     assert_eq!(r, vec![vec![Value::Bytes(TXN_DB.as_bytes().to_vec())]]);
 
     go_sql(&port, &format!("DROP DATABASE {TXN_DB}"));
+}
+
+fn open_cluster_session(kv: &KvClient, globals: &[(&str, &str)]) -> poc_session::Session {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let table: HashMap<String, String> = globals
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let cache = Arc::new(tidb_systable::sysvar_cache::SysVarCache::new());
+    cache.rebuild(None, &mut || Ok(table.clone())).unwrap();
+    let factory = Factory::new(Shared {
+        kv: kv.clone(),
+        schema: SchemaCache::new(kv.clone()),
+        dag: DagContext::select_utc(),
+        user: "root".to_owned(),
+        credential: Credential::native_from_password(""),
+        server_version: "8.0.11-TiDB-tidb-rs".to_owned(),
+        tls_enabled: false,
+        sync: None,
+        privileges: None,
+    })
+    .with_sys_var_cache(cache);
+    factory
+        .open_session(&ConnectionInfo {
+            connection_id: 10,
+            user: "root".to_owned(),
+            peer: "127.0.0.1:1".to_owned(),
+            auth_user: None,
+            auth_host: None,
+            database: None,
+            collation: 255,
+            capability: 0,
+            tls_cipher: None,
+        })
+        .unwrap()
+}
+
+async fn read_cluster_ids(s: &mut poc_session::Session, select: &str) -> Vec<i64> {
+    let (_, r) = rows(s.query(select).await.unwrap());
+    r.into_iter()
+        .map(|row| match &row[..] {
+            [Value::Int(id)] => *id,
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect()
+}
+
+fn show_warning_rows(warns: Vec<Vec<Value>>) -> Vec<(String, i64, String)> {
+    warns
+        .into_iter()
+        .map(|r| match &r[..] {
+            [Value::Bytes(l), Value::Int(c), Value::Bytes(m)] => (
+                String::from_utf8_lossy(l).into_owned(),
+                *c,
+                String::from_utf8_lossy(m).into_owned(),
+            ),
+            other => panic!("unexpected SHOW WARNINGS row {other:?}"),
+        })
+        .collect()
+}
+
+/// Integration check for `#564` item 1: `START TRANSACTION READ ONLY` vs
+/// `tidb_enable_noop_functions` (`OFF` / `WARN` / `ON`) and `START TRANSACTION READ WRITE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cluster_read_only_transactions_follow_noop_mode() {
+    use tidb_mysql_protocol::constants::status::IN_TRANS;
+
+    const DB_RO: &str = "tidb_rs_564_ro_it";
+    let (Ok(pd), Ok(port)) = (
+        std::env::var("TIDB_RS_PD"),
+        std::env::var("TIDB_RS_TIDB_PORT"),
+    ) else {
+        eprintln!("TIDB_RS_PD / TIDB_RS_TIDB_PORT not set; skipping");
+        return;
+    };
+    go_sql(
+        &port,
+        &format!(
+            "DROP DATABASE IF EXISTS {DB_RO}; CREATE DATABASE {DB_RO}; \
+             CREATE TABLE {DB_RO}.t(id INT PRIMARY KEY); INSERT INTO {DB_RO}.t VALUES (1);"
+        ),
+    );
+    let kv = KvClient::connect(vec![pd]).await.unwrap();
+    let select = format!("SELECT id FROM {DB_RO}.t ORDER BY id");
+    let insert = |id: i64| go_sql(&port, &format!("INSERT INTO {DB_RO}.t VALUES ({id})"));
+
+    Box::pin(async {
+        let mut s_off = open_cluster_session(&kv, &[]);
+        s_off.query("BEGIN").await.unwrap();
+        assert_eq!(read_cluster_ids(&mut s_off, &select).await, [1]);
+        insert(2);
+        let e = s_off
+            .query("START TRANSACTION READ ONLY")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.code, e.state, e.message.as_str()),
+            (
+                1235,
+                "42000",
+                "function READ ONLY has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions"
+            )
+        );
+        // Failing START TRANSACTION READ ONLY must NOT commit the active BEGIN transaction.
+        assert_eq!(s_off.status_flags() & IN_TRANS, IN_TRANS);
+        assert_eq!(read_cluster_ids(&mut s_off, &select).await, [1]);
+        s_off.query("START TRANSACTION READ WRITE").await.unwrap();
+        assert_eq!(s_off.status_flags() & IN_TRANS, IN_TRANS);
+        assert_eq!(read_cluster_ids(&mut s_off, &select).await, [1, 2]);
+        s_off.query("COMMIT").await.unwrap();
+        assert_eq!(
+            s_off
+                .query("SET TRANSACTION READ ONLY")
+                .await
+                .unwrap_err()
+                .code,
+            1235
+        );
+        s_off.query("SET TRANSACTION READ WRITE").await.unwrap();
+    })
+    .await;
+
+    Box::pin(async {
+        let mut s_warn = open_cluster_session(&kv, &[("tidb_enable_noop_functions", "WARN")]);
+        let resp = s_warn.query("START TRANSACTION READ ONLY").await.unwrap();
+        assert_eq!(warning_count(&resp), 1);
+        assert_eq!(s_warn.status_flags() & IN_TRANS, IN_TRANS);
+        let (_, w) = rows(s_warn.query("SHOW WARNINGS").await.unwrap());
+        assert_eq!(
+            show_warning_rows(w),
+            [(
+                "Warning".to_owned(),
+                1235,
+                "function READ ONLY has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions".to_owned()
+            )]
+        );
+        assert_eq!(read_cluster_ids(&mut s_warn, &select).await, [1, 2]);
+        insert(3);
+        assert_eq!(read_cluster_ids(&mut s_warn, &select).await, [1, 2]);
+        s_warn.query("COMMIT").await.unwrap();
+        let resp = s_warn.query("SET TRANSACTION READ ONLY").await.unwrap();
+        assert_eq!(warning_count(&resp), 1);
+    })
+    .await;
+
+    Box::pin(async {
+        let mut s_on = open_cluster_session(&kv, &[("tidb_enable_noop_functions", "ON")]);
+        let resp = s_on.query("START TRANSACTION READ ONLY").await.unwrap();
+        assert_eq!(warning_count(&resp), 0);
+        assert_eq!(s_on.status_flags() & IN_TRANS, IN_TRANS);
+        assert_eq!(read_cluster_ids(&mut s_on, &select).await, [1, 2, 3]);
+        insert(4);
+        assert_eq!(read_cluster_ids(&mut s_on, &select).await, [1, 2, 3]);
+        s_on.query("ROLLBACK").await.unwrap();
+    })
+    .await;
+
+    go_sql(&port, &format!("DROP DATABASE {DB_RO}"));
+}
+
+/// Integration check for `#564` item 2: `SET TRANSACTION ISOLATION LEVEL` (`tx_isolation_one_shot`),
+/// explicit `BEGIN` and lazy `autocommit = 0`, 1568 mid-txn, 8048 validation, `COM_RESET_CONNECTION`,
+/// and `SET GLOBAL` fence 1235.
+#[tokio::test(flavor = "multi_thread")]
+async fn cluster_one_shot_isolation_matches_go_v858() {
+    const DB_ISO: &str = "tidb_rs_564_iso_it";
+    let (Ok(pd), Ok(port)) = (
+        std::env::var("TIDB_RS_PD"),
+        std::env::var("TIDB_RS_TIDB_PORT"),
+    ) else {
+        eprintln!("TIDB_RS_PD / TIDB_RS_TIDB_PORT not set; skipping");
+        return;
+    };
+    go_sql(
+        &port,
+        &format!(
+            "DROP DATABASE IF EXISTS {DB_ISO}; CREATE DATABASE {DB_ISO}; \
+             CREATE TABLE {DB_ISO}.t(id INT PRIMARY KEY); INSERT INTO {DB_ISO}.t VALUES (1);"
+        ),
+    );
+    let kv = KvClient::connect(vec![pd]).await.unwrap();
+    let select = format!("SELECT id FROM {DB_ISO}.t ORDER BY id");
+    let insert = |id: i64| go_sql(&port, &format!("INSERT INTO {DB_ISO}.t VALUES ({id})"));
+
+    Box::pin(async {
+        let mut s = open_cluster_session(&kv, &[]);
+        assert_eq!(
+            s.query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                .await
+                .unwrap_err()
+                .code,
+            8048
+        );
+        assert_eq!(
+            s.query("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED")
+                .await
+                .unwrap_err()
+                .code,
+            8048
+        );
+        assert_eq!(
+            s.query("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .await
+                .unwrap_err()
+                .code,
+            1235
+        );
+
+        // Selecting outside txn consumes OneShotUse -> next BEGIN PESSIMISTIC reverts to REPEATABLE-READ.
+        s.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        let (_, r) = rows(
+            s.query("SELECT @@transaction_isolation, @@tx_isolation")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            r,
+            vec![vec![
+                Value::from("REPEATABLE-READ"),
+                Value::from("REPEATABLE-READ")
+            ]]
+        );
+        s.query("BEGIN PESSIMISTIC").await.unwrap();
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1]);
+        insert(2);
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1]);
+        s.query("COMMIT").await.unwrap();
+
+        // Set one-shot RC then immediately BEGIN PESSIMISTIC -> RC sees concurrent insert!
+        s.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        s.query("BEGIN PESSIMISTIC").await.unwrap();
+        let (_, r) = rows(
+            s.query("SELECT @@transaction_isolation, @@tx_isolation_one_shot")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            r,
+            vec![vec![
+                Value::from("REPEATABLE-READ"),
+                Value::from("READ-COMMITTED")
+            ]]
+        );
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2]);
+        insert(3);
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3]);
+        for lvl in ["REPEATABLE READ", "SERIALIZABLE"] {
+            let e = s
+                .query(&format!("SET TRANSACTION ISOLATION LEVEL {lvl}"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (e.code, e.state, e.message.as_str()),
+                (
+                    1568,
+                    "25001",
+                    "Transaction characteristics can't be changed while a transaction is in progress"
+                ),
+                "{lvl}"
+            );
+        }
+        s.query("COMMIT").await.unwrap();
+
+        // Next BEGIN PESSIMISTIC reverts to REPEATABLE-READ.
+        s.query("BEGIN PESSIMISTIC").await.unwrap();
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3]);
+        insert(4);
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3]);
+        s.query("COMMIT").await.unwrap();
+    })
+    .await;
+
+    Box::pin(async {
+        let mut s = open_cluster_session(&kv, &[]);
+        // Failing statement preserves OneShotUse, ROLLBACK consumes it, COM_RESET_CONNECTION clears it.
+        s.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        assert_eq!(
+            s.query(&format!("SELECT id FROM {DB_ISO}.no_such_table"))
+                .await
+                .unwrap_err()
+                .code,
+            1146
+        );
+        s.query("BEGIN PESSIMISTIC").await.unwrap();
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3, 4]);
+        insert(5);
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3, 4, 5]);
+        s.query("ROLLBACK").await.unwrap();
+
+        s.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        s.query("ROLLBACK").await.unwrap();
+        s.query("BEGIN PESSIMISTIC").await.unwrap();
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3, 4, 5]);
+        insert(6);
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3, 4, 5]);
+        s.query("COMMIT").await.unwrap();
+
+        s.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        s.reset_connection().await.unwrap();
+        let (_, r) = rows(s.query("SELECT @@tx_isolation_one_shot").await.unwrap());
+        assert_eq!(r, vec![vec![Value::from("")]]);
+        s.query("BEGIN PESSIMISTIC").await.unwrap();
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3, 4, 5, 6]);
+        insert(7);
+        assert_eq!(read_cluster_ids(&mut s, &select).await, [1, 2, 3, 4, 5, 6]);
+        s.query("COMMIT").await.unwrap();
+    })
+    .await;
+
+    Box::pin(async {
+        let mut s = open_cluster_session(&kv, &[("tidb_txn_mode", "PESSIMISTIC")]);
+        // Lazy autocommit = 0: one-shot AFTER SET autocommit = 0 applies to the lazy txn.
+        s.query("SET autocommit = 0").await.unwrap();
+        s.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_cluster_ids(&mut s, &select).await,
+            [1, 2, 3, 4, 5, 6, 7]
+        );
+        insert(8);
+        assert_eq!(
+            read_cluster_ids(&mut s, &select).await,
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert_eq!(
+            s.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .await
+                .unwrap_err()
+                .code,
+            1568
+        );
+        s.query("COMMIT").await.unwrap();
+        // Next lazy transaction reverts to REPEATABLE-READ.
+        assert_eq!(
+            read_cluster_ids(&mut s, &select).await,
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        insert(9);
+        assert_eq!(
+            read_cluster_ids(&mut s, &select).await,
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        s.query("COMMIT").await.unwrap();
+
+        // One-shot BEFORE SET autocommit = 0 is consumed by SET autocommit = 0 (`CommitTxn`).
+        s.query("SET autocommit = 1").await.unwrap();
+        s.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        s.query("SET autocommit = 0").await.unwrap();
+        assert_eq!(
+            read_cluster_ids(&mut s, &select).await,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        insert(10);
+        assert_eq!(
+            read_cluster_ids(&mut s, &select).await,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
+        s.query("COMMIT").await.unwrap();
+    })
+    .await;
+
+    Box::pin(async {
+        let mut s_skip = open_cluster_session(&kv, &[("tidb_skip_isolation_level_check", "ON")]);
+        let resp = s_skip
+            .query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .await
+            .unwrap();
+        assert_eq!(warning_count(&resp), 1);
+        let (_, w) = rows(s_skip.query("SHOW WARNINGS").await.unwrap());
+        assert_eq!(
+            show_warning_rows(w),
+            [(
+                "Warning".to_owned(),
+                8048,
+                "The isolation level 'SERIALIZABLE' is not supported. Set tidb_skip_isolation_level_check=1 to skip this error".to_owned()
+            )]
+        );
+    })
+    .await;
+
+    go_sql(&port, &format!("DROP DATABASE {DB_ISO}"));
+}
+
+/// Integration check for `#564` item 3: `@@tidb_slow_log_max_per_sec` returns `1000000` (arm64)
+/// / `0` (amd64) with default cluster globals and honors custom cached values.
+#[tokio::test(flavor = "multi_thread")]
+async fn cluster_slow_log_max_per_sec_matches_go_v858() {
+    let Ok(pd) = std::env::var("TIDB_RS_PD") else {
+        eprintln!("TIDB_RS_PD not set; skipping");
+        return;
+    };
+    let kv = KvClient::connect(vec![pd]).await.unwrap();
+    let expected_zero = if cfg!(target_arch = "aarch64") {
+        "1000000"
+    } else {
+        "0"
+    };
+    for globals in [&[][..], &[("tidb_slow_log_max_per_sec", "0")][..]] {
+        let mut s = open_cluster_session(&kv, globals);
+        let (_, r) = rows(
+            s.query("SELECT @@tidb_slow_log_max_per_sec, @@global.tidb_slow_log_max_per_sec")
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            r,
+            vec![vec![Value::from(expected_zero), Value::from(expected_zero)]]
+        );
+        assert_eq!(
+            s.query("SELECT @@session.tidb_slow_log_max_per_sec")
+                .await
+                .unwrap_err()
+                .code,
+            1238
+        );
+    }
+    let mut s_five = open_cluster_session(&kv, &[("tidb_slow_log_max_per_sec", "5")]);
+    let (_, r) = rows(
+        s_five
+            .query("SELECT @@tidb_slow_log_max_per_sec, @@global.tidb_slow_log_max_per_sec")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(r, vec![vec![Value::from("5"), Value::from("5")]]);
 }

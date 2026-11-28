@@ -671,12 +671,6 @@ fn main() {
             if has_status_server {
                 let _ = tokio::time::timeout(Duration::from_secs(5), status_done_rx).await;
             }
-            // Leave the cluster before draining clients, so DDL stops waiting for this node at once.
-            priv_sync.shutdown();
-            sys_vars.shutdown();
-            if let Some(sync) = &sync {
-                sync.shutdown().await;
-            }
         };
         let serve_res = Server::new(config, factory)
             .with_runtime(pool, admission)
@@ -686,6 +680,16 @@ fn main() {
         let _ = stop_watchdogs_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), eq_done_rx).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), sml_done_rx).await;
+        // Match Go graceful shutdown order (`cmd/tidb-server/main.go:327-334, 915-932` and
+        // `pkg/domain/domain.go:1254-1321`, #570): leave the cluster only after `DrainClients` +
+        // `KillAllConnections` completes inside `Server::serve`, so `/tidb/server/info`,
+        // `minstartts`, `all_schema_versions`, `mdlCheckLoop`, and `/tidb/server_id` stay alive
+        // throughout the drain window.
+        priv_sync.shutdown();
+        sys_vars.shutdown();
+        if let Some(sync) = &sync {
+            sync.shutdown().await;
+        }
         // TODO(audit-plugin #448): Go calls plugin.Shutdown(context.Background()) here (cmd/tidb-server/main.go:926).
         serve_res
     });

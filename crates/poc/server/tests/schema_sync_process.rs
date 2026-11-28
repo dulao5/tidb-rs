@@ -11,11 +11,18 @@
 //!     cargo test -p poc-server --test schema_sync_process -- --nocapture --test-threads 1
 //! ```
 
+use std::io::{Read, Write};
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
+
+use tidb_mysql_protocol::codec::Reader;
+use tidb_mysql_protocol::constants::{capability, header};
+use tidb_mysql_protocol::handshake::encode_handshake_response;
+use tidb_mysql_protocol::packet::PacketIo;
+use tokio::net::TcpStream;
 
 const DB: &str = "tidb_rs_proc_it";
 
@@ -101,6 +108,24 @@ impl Node {
         )
         .trim()
             == "1"
+    }
+
+    /// The node's `SERVER_ID` in `information_schema.cluster_info`, if currently listed.
+    fn cluster_info_server_id(&self, go_port: &str) -> Option<u64> {
+        let out = go_sql(
+            go_port,
+            &format!(
+                "SELECT SERVER_ID FROM information_schema.cluster_info \
+                 WHERE TYPE = 'tidb' AND INSTANCE = '127.0.0.1:{}'",
+                self.port
+            ),
+        );
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.parse().expect("parse cluster_info SERVER_ID"))
+        }
     }
 
     fn wait_listed(&self, go_port: &str, want: bool, limit: Duration) -> Duration {
@@ -288,5 +313,274 @@ fn kill_9_blocks_ddl_until_lease_expiry() {
     );
     assert!(took < Duration::from_secs(120), "{took:?}");
     assert!(!node.listed(&go));
+    go_sql(&go, &format!("DROP DATABASE {DB}"));
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Checks whether `key` currently exists in PD's embedded etcd via its HTTP `/v3/kv/range` API.
+fn etcd_key_exists(pd: &str, key: &str) -> bool {
+    let ep = pd
+        .split(',')
+        .next()
+        .unwrap_or(pd)
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let body = format!(r#"{{"key":"{}"}}"#, base64_encode(key.as_bytes()));
+    let mut s = std::net::TcpStream::connect(ep).expect("connect PD HTTP");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        s,
+        "POST /v3/kv/range HTTP/1.0\r\nHost: {ep}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let (head, json_body) = resp.split_once("\r\n\r\n").expect("HTTP response");
+    assert!(head.contains("200 OK"), "unexpected PD response: {head}");
+    let v: serde_json::Value = serde_json::from_str(json_body).expect("parse etcd range JSON");
+    v.get("kvs")
+        .and_then(|kvs| kvs.as_array())
+        .is_some_and(|kvs| !kvs.is_empty())
+}
+
+struct MiniMysqlClient {
+    io: PacketIo<TcpStream>,
+}
+
+impl MiniMysqlClient {
+    async fn connect(port: u16) -> Result<Self, String> {
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let mut io = PacketIo::new(stream, 64 * 1024 * 1024);
+        let _hs = io
+            .read_packet()
+            .await
+            .map_err(|e| format!("read handshake: {e}"))?;
+        let cap = capability::CLIENT_PROTOCOL_41
+            | capability::CLIENT_SECURE_CONNECTION
+            | capability::CLIENT_PLUGIN_AUTH
+            | capability::CLIENT_DEPRECATE_EOF;
+        let auth = encode_handshake_response(cap, "root", &[], None, "mysql_native_password");
+        io.write_packet(&auth)
+            .await
+            .map_err(|e| format!("write auth: {e}"))?;
+        io.flush().await.map_err(|e| format!("flush auth: {e}"))?;
+        let reply = io
+            .read_packet()
+            .await
+            .map_err(|e| format!("read auth reply: {e}"))?;
+        if reply.first() != Some(&header::OK) {
+            return Err(format!("auth failed: {reply:?}"));
+        }
+        Ok(Self { io })
+    }
+
+    async fn query(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+        self.io.reset_sequence();
+        let mut cmd = Vec::with_capacity(1 + sql.len());
+        cmd.push(0x03); // COM_QUERY
+        cmd.extend_from_slice(sql.as_bytes());
+        self.io
+            .write_packet(&cmd)
+            .await
+            .map_err(|e| format!("write {sql}: {e}"))?;
+        self.io
+            .flush()
+            .await
+            .map_err(|e| format!("flush {sql}: {e}"))?;
+        let first = self
+            .io
+            .read_packet()
+            .await
+            .map_err(|e| format!("read {sql}: {e}"))?;
+        match first.first().copied() {
+            Some(header::OK) => Ok(Vec::new()),
+            Some(header::ERR) => Err(format!("ERR on {sql}: {first:?}")),
+            _ => {
+                let mut r = Reader::new(&first);
+                let ncols = r.lenenc_int().ok().flatten().unwrap_or(0) as usize;
+                for _ in 0..ncols {
+                    self.io
+                        .read_packet()
+                        .await
+                        .map_err(|e| format!("col {sql}: {e}"))?;
+                }
+                let mut rows = Vec::new();
+                loop {
+                    let pkt = self
+                        .io
+                        .read_packet()
+                        .await
+                        .map_err(|e| format!("row {sql}: {e}"))?;
+                    if pkt.first() == Some(&header::ERR) {
+                        return Err(format!("row ERR on {sql}: {pkt:?}"));
+                    }
+                    if pkt.first() == Some(&header::EOF) && pkt.len() < 9 {
+                        break;
+                    }
+                    let mut rr = Reader::new(&pkt);
+                    let mut row = Vec::with_capacity(ncols);
+                    for _ in 0..ncols {
+                        row.push(
+                            rr.lenenc_str()
+                                .ok()
+                                .flatten()
+                                .map(|b| String::from_utf8_lossy(b).into_owned()),
+                        );
+                    }
+                    rows.push(row);
+                }
+                Ok(rows)
+            }
+        }
+    }
+}
+
+/// Match Go graceful shutdown order (`cmd/tidb-server/main.go:327-334, 915-932`,
+/// `pkg/domain/domain.go:1254-1321`, #570): while a client holds an open explicit transaction
+/// during `SIGTERM` drain, the node refuses new MySQL connections immediately, stays registered
+/// in `information_schema.cluster_info` / `tidb_servers_info` and keeps its `/tidb/server_id`
+/// lease, and exits cleanly + leaves the cluster promptly once the transaction finishes.
+#[test]
+fn sigterm_drain_keeps_cluster_lease_until_in_txn_client_finishes() {
+    let Some((pd, go)) = cluster() else {
+        return;
+    };
+    let _serial = serial();
+    create_table(&go);
+
+    let mut node = Node::start(&pd, &[]);
+    node.wait_listed(&go, true, Duration::from_secs(20));
+    // Wait until the node accepts MySQL queries.
+    assert_eq!(
+        node.query(&format!("SELECT * FROM {DB}.t WHERE id = 1")),
+        "1\t1\n"
+    );
+    let server_id = node
+        .cluster_info_server_id(&go)
+        .expect("node must appear in information_schema.cluster_info");
+    assert!(server_id > 0, "expected non-zero server_id");
+    let server_id_key = format!("/tidb/server_id/{server_id}");
+    assert!(
+        etcd_key_exists(&pd, &server_id_key),
+        "{server_id_key} must exist in etcd before shutdown"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut client = rt
+        .block_on(MiniMysqlClient::connect(node.port))
+        .expect("connect to tidb-server");
+    rt.block_on(client.query("BEGIN")).expect("BEGIN");
+    let rows = rt
+        .block_on(client.query(&format!("SELECT id, v FROM {DB}.t WHERE id = 1")))
+        .expect("SELECT in explicit txn");
+    assert_eq!(rows, vec![vec![Some("1".into()), Some("1".into())]]);
+
+    // Send SIGTERM while the explicit transaction is still open.
+    node.signal("-TERM");
+
+    // 1. New MySQL TCP connections must be refused immediately (`drop(listener)` before drain).
+    let refuse_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::net::TcpStream::connect(("127.0.0.1", node.port)) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("unexpected connect error during drain: {e}"),
+        }
+        assert!(
+            Instant::now() < refuse_deadline,
+            "tidb-server kept accepting new connections after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 2. During the drain window, the process stays alive, keeps its cluster_info /
+    //    tidb_servers_info registration and `/tidb/server_id` lease, refuses new connections,
+    //    and continues serving the draining transaction.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        node.child.try_wait().unwrap().is_none(),
+        "tidb-server exited while explicit transaction was still open"
+    );
+    assert!(
+        node.listed(&go),
+        "node must stay listed in information_schema.tidb_servers_info during drain"
+    );
+    assert_eq!(
+        node.cluster_info_server_id(&go),
+        Some(server_id),
+        "node must stay listed in information_schema.cluster_info during drain"
+    );
+    assert!(
+        etcd_key_exists(&pd, &server_id_key),
+        "{server_id_key} must stay alive in etcd during drain"
+    );
+    let refused = std::net::TcpStream::connect(("127.0.0.1", node.port)).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    let rows_during_drain = rt
+        .block_on(client.query(&format!("SELECT id, v FROM {DB}.t WHERE id = 1")))
+        .expect("existing explicit txn must keep working during drain");
+    assert_eq!(
+        rows_during_drain,
+        vec![vec![Some("1".into()), Some("1".into())]]
+    );
+
+    // 3. Finish the explicit transaction and disconnect; tidb-server must exit cleanly and
+    //    disappear from cluster_info, tidb_servers_info, and `/tidb/server_id` promptly.
+    rt.block_on(client.query("COMMIT")).expect("COMMIT");
+    drop(client);
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = node.child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "tidb-server did not exit promptly after COMMIT"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "tidb-server exited with {status}");
+    node.wait_listed(&go, false, Duration::from_secs(5));
+    assert_eq!(
+        node.cluster_info_server_id(&go),
+        None,
+        "node must disappear from information_schema.cluster_info after exit"
+    );
+    assert!(
+        !etcd_key_exists(&pd, &server_id_key),
+        "{server_id_key} must be released after exit"
+    );
     go_sql(&go, &format!("DROP DATABASE {DB}"));
 }
