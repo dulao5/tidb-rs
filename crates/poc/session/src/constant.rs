@@ -395,6 +395,21 @@ mod tests {
         assert_eq!(rs.rows, vec![vec![Value::Int(1), Value::Int(0)]]);
     }
 
+    /// `@@autocommit` is the session's value (#547: `SET autocommit = 0` is accepted), read
+    /// as Go's `rewriteSystemVariable` reads it; the global value stays.
+    #[test]
+    fn autocommit_is_the_sessions() {
+        let mut f = fixture();
+        let sv = tidb_sessionctx::variable::get_sys_var("autocommit").unwrap();
+        sv.set_session_from_hook(f.session.vars_mut(), "OFF")
+            .unwrap();
+        let r = f
+            .run("SELECT @@autocommit, @@session.autocommit, @@global.autocommit")
+            .unwrap();
+        assert_eq!(r.rows[0], vec![Value::Int(0), Value::Int(0), Value::Int(1)]);
+        assert_eq!(r.columns[0].column_type, ColumnType::LongLong);
+    }
+
     fn run(sql: &str, params: &[Literal]) -> Result<ResultSet, SqlError> {
         let l = tidb_sql::parse_and_lower(sql)?;
         let Statement::Select(s) = l.stmt else {
