@@ -177,8 +177,9 @@ tidb-server = { path = "crates/server" }
 # address (client-rust#27, merged, #418); structured logging parity with client-go and quiet
 # `TransactionClient::current_timestamp_async` (client-rust#28, merged, #460); merged-away
 # region cache misses treated as EpochNotMatch without PD `get_region_by_id` retry
-# (client-rust#29, merged, #511).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "1832c31839eb1cb0a98e72fbba0ffc1540d6435e", default-features = false, features = ["client-go-metrics"] }
+# (client-rust#29, merged, #511); StoreLiveness runtime handle injection and explicit
+# shutdown for ControlRuntime isolation (client-rust#30, merged, #542 Part 4).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "0ddfbdada53105d3bb147b91b5a2d88f557db86f", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

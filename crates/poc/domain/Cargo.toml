@@ -50,6 +50,7 @@ tidb-codec = { workspace = true }
 tidb-tablecodec = { workspace = true }
 tidb-types = { workspace = true }
 tidb-memory = { workspace = true }
+tidb-runtime = { workspace = true }
 
 [lints]
 workspace = true

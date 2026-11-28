@@ -3,7 +3,8 @@
 //!
 //! | Module | N3 | What |
 //! |---|---|---|
-//! | [`pool`] | 3.1 第 2 条, 3.2 | The one tokio runtime in two topologies (Steal / NoSteal) and the [`ExecPool`] handle: `spawn`, `spawn_with_recover` |
+//! | [`pool`] | 3.1 第 2 条, 3.2 | The one data-plane tokio runtime in two topologies (Steal / NoSteal) and the [`ExecPool`] handle: `spawn`, `spawn_with_recover` |
+//! | [`control`] | 3.6 (#474 R-5) | Dedicated 2-thread [`ControlRuntime`] (`tidb-rs-ctrl`) for control-plane tasks |
 //! | [`slice`] | 3.1 第 5 条, 3.6 | Per-task poll instrumentation: CPU-slice accounting, poll-stall detection, the time-sliced [`checkpoint`] |
 //! | [`admission`] | 3.6 Q1 | Statement admission: Go `util.TokenLimiter` (`token-limit`) |
 //! | [`store_window`] | 3.6 Q2 | Per-store in-flight window and Go/client-go `tidb_store_limit` |
@@ -24,6 +25,7 @@ pub mod admission;
 pub mod blocking;
 pub mod cancel;
 pub mod channel;
+pub mod control;
 pub mod local;
 pub mod metrics;
 pub mod pool;
@@ -40,6 +42,7 @@ pub use blocking::BlockingKind;
 pub use blocking::BlockingPool;
 pub use cancel::ChildToken;
 pub use cancel::KillCancel;
+pub use control::ControlRuntime;
 pub use pool::ExecPool;
 pub use pool::PanicError;
 pub use pool::Runtime;
