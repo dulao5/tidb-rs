@@ -11,10 +11,8 @@
 //! 0. session conditions ([`Router::session_condition`]): an explicit transaction,
 //!    `autocommit = 0`, `tidb_snapshot` / `tidb_read_staleness` / `tx_read_ts` /
 //!    `tidb_txn_mode` off their defaults, a variable the new session does not know
-//!    (diverged in the sync, [`sync`]), a cursor; then a `sql_mode` without a bit that
-//!    changes how Go parses ([`parse_sql_mode`]: the Rust parser does not read `sql_mode`);
-//!    then an admissible schema lease and equal InfoSchema versions
-//!    ([`Router::schema_check`]);
+//!    (diverged in the sync, [`sync`]), a cursor; then an admissible schema lease and equal
+//!    InfoSchema versions ([`Router::schema_check`]);
 //! 1. the statement kind (`SELECT` only) and 2. the AST pre-check ([`precheck`]);
 //! 3. the new stack plans; `Blocked(block)` (before any executor opened) restores the new
 //!    session ([`tidb_session::StmtCheckpoint`], §4.6) and falls back to the PoC (`fallback`) or
@@ -46,7 +44,7 @@ pub mod sync;
 mod tests;
 pub mod trace;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -106,9 +104,6 @@ impl std::str::FromStr for NewStackMode {
 pub enum Reason {
     /// Step 0: a session condition.
     Session(&'static str),
-    /// Step 0: the session's `sql_mode` has a bit that changes how Go parses a statement (the
-    /// bit's name is for tests and logs; [`parse_sql_mode`]).
-    SqlMode(&'static str),
     /// Step 0: the two InfoSchema versions differ.
     SchemaVersion,
     /// Step 0: the schema sync does not admit statements on the new stack: the schema lease
@@ -131,7 +126,6 @@ impl Reason {
     pub fn label(&self) -> &str {
         match self {
             Reason::Session(_) => "session",
-            Reason::SqlMode(_) => "sql_mode",
             Reason::SchemaVersion => "schema_version",
             Reason::SchemaLease => "schema_lease",
             Reason::Kind => "kind",
@@ -270,10 +264,22 @@ pub trait PocEngine: Send {
     fn set_cacheability(&mut self, stmt_id: u32, c: crate::plan_cache::PrepareCacheability) {
         let _ = (stmt_id, c);
     }
+    /// The error of a statement that writes or takes locks while the PoC's session is in a
+    /// read-only transaction (D05.4 spec §6.2: 1792), checked after parsing and before
+    /// lowering; `None` for any other statement.
+    fn txn_write_error(&mut self, stmt: &ast::Stmt) -> Option<SqlError> {
+        let _ = stmt;
+        None
+    }
     /// The previous statement's state (VS1 plan §4.5: the PoC writes it into its own
     /// fields), before the PoC runs a statement that may read it.
     fn set_prev_stmt(&mut self, last: &LastStmtInfo) {
         let _ = last;
+    }
+    /// Appends an error warning (such as a parse error) to the PoC's current statement warning
+    /// list without clearing prior warnings (`session.Parse`, `session.go:1591`).
+    fn append_error_warning(&mut self, warn: tidb_base::contextutil::SQLWarn) {
+        let _ = warn;
     }
 }
 
@@ -298,44 +304,6 @@ fn admin_flush_plan_cache_scope(stmt: &ast::Stmt) -> Option<tidb_executor::simpl
         // StatementScope#0 (no keyword) and #3 (SESSION): ast.StatementScopeSession
         _ => StatementScope::Session,
     })
-}
-
-/// The first bit of `mode` that changes how Go v8.5.8 parses a statement, `None` when there
-/// is none. Go's session hands its `sql_mode` to the parser before every parse
-/// (`session.ParseSQL` → `parser.SetSQLMode`), and the parser reads these bits:
-///
-/// - `ANSI_QUOTES`: a `"..."` literal is an identifier (`Scanner.Lex`, lexer.go:256;
-///   in optimizer hints `hintScanner.Lex`, hintparserimpl.go:78);
-/// - `PIPES_AS_CONCAT`: `||` is `CONCAT`, not `OR` (lexer.go:262);
-/// - `HIGH_NOT_PRECEDENCE`: `NOT` binds tighter than `BETWEEN` / comparisons (lexer.go:266,
-///   the `not2` token of parser.y);
-/// - `NO_BACKSLASH_ESCAPES`: `\` is not an escape in string literals (`Scanner.scanString`,
-///   lexer.go:797);
-/// - `IGNORE_SPACE`: a built-in function name followed by a space is still a function name
-///   (`Scanner.isTokenIdentifier`, misc.go:1141);
-/// - `REAL_AS_FLOAT`: `REAL` is `FLOAT`, not `DOUBLE` (`CastType` and `FloatingPointType` of
-///   parser.y).
-///
-/// The only other bits Go's parser reads are the strict modes, and only to turn a literal that
-/// does not decode in a non-UTF-8 client character set into a syntax error
-/// (`Scanner.convert2Connection`, lexer.go:179); that is part of the client character set
-/// decoding the Rust lexer does not do, not of `sql_mode`, so it is not checked here.
-///
-/// The Rust parser takes no `sql_mode` (`tidb_parser::ParseOptions`), so with one of these
-/// bits the statement it builds is not the one Go builds, and the new stack would plan the
-/// wrong statement (#509). Such a statement stays on the PoC ([`Reason::SqlMode`]).
-// glue: the router's guard for the sql_mode the Rust parser does not read (VS1 plan §4.3 step 0, #509)
-fn parse_sql_mode(mode: tidb_base::mysql::SQLMode) -> Option<&'static str> {
-    [
-        (mode.has_ansi_quotes_mode(), "ANSI_QUOTES"),
-        (mode.has_pipes_as_concat_mode(), "PIPES_AS_CONCAT"),
-        (mode.has_high_not_precedence_mode(), "HIGH_NOT_PRECEDENCE"),
-        (mode.has_no_backslash_escapes_mode(), "NO_BACKSLASH_ESCAPES"),
-        (mode.has_ignore_space_mode(), "IGNORE_SPACE"),
-        (mode.has_real_as_float_mode(), "REAL_AS_FLOAT"),
-    ]
-    .into_iter()
-    .find_map(|(on, name)| on.then_some(name))
 }
 
 /// Who owns a prepared statement (§4.7, the four combinations).
@@ -384,10 +352,19 @@ pub struct Router {
     mode: NewStackMode,
     new: Box<dyn NewStack>,
     owners: HashMap<u32, Owner>,
+    /// Prepared statement ids whose lowered statement is a `SELECT` (used to set `ROW_COUNT()`
+    /// `-1` vs `0` when the PoC executes or falls back to execute).
+    select_stmts: HashSet<u32>,
+    /// True after a PoC statement ran so the next new-stack statement seeds `ResetContextOfStmt`
+    /// inputs from `last` before compiling/executing.
+    poc_dirty: bool,
     /// The previous statement's state (§4.5): the PoC's copy, and what was last written.
     last: LastStmtInfo,
     /// Synced variables the new session rejected (step 0).
     diverged: BTreeSet<String>,
+    /// `SET x = DEFAULT` (or `SET CHARACTER SET`) issued while globals were not loaded yet,
+    /// deferred until `ensure_globals()` loads `mysql.global_variables`.
+    pending_defaults: BTreeMap<String, &'static str>,
     /// `tidb_txn_mode` when the session opened (step 0 compares with it).
     initial_txn_mode: String,
     /// The new session's global variables were loaded from the cluster's
@@ -453,8 +430,8 @@ pub(crate) fn sql_error(e: &Error) -> SqlError {
 }
 
 /// Emit Go `session.go:1590` `WARN` `"parse SQL failed"` (preserving raw `\n`, applying
-/// `redact::string`) and attach a `[parser:1064]` `source_err` on `SqlError` for
-/// `command dispatched failed`.
+/// `redact::string`) and attach a `[parser:1064]` (or semantic parse error code) `source_err` on
+/// `SqlError` for `command dispatched failed`.
 pub(crate) fn log_and_wrap_parse_error(
     conn_id: u64,
     session_alias: &str,
@@ -462,13 +439,10 @@ pub(crate) fn log_and_wrap_parse_error(
     sql: &str,
     err: SqlError,
 ) -> SqlError {
-    let src = err.source_err.clone().unwrap_or_else(|| {
-        // `err.message` is already formatted by the parser; use "%s" instead of ErrParse's
-        // "%s %s" template so we do not append an extra trailing space.
-        tidb_base::terror::ClassParser
-            .new_std(tidb_base::errno::ErrParse)
-            .fast_gen("%s", tidb_base::go_args![&err.message])
-    });
+    let src = err
+        .source_err
+        .clone()
+        .unwrap_or_else(|| parse_error_warn(&err));
     let sql_log = tidb_base::redact::string(redact_mode, sql);
     tidb_base::log_warn!(
         "parse SQL failed",
@@ -478,6 +452,28 @@ pub(crate) fn log_and_wrap_parse_error(
         "SQL" => &sql_log,
     );
     err.with_source_err(src)
+}
+
+/// Builds the `tidb_base::Error` recorded in `StmtCtx.AppendError` for a SQL parse failure.
+pub(crate) fn parse_error_warn(err: &SqlError) -> Error {
+    if let Some(src) = &err.source_err {
+        return src.clone();
+    }
+    let code = if err.code != 0 {
+        err.code
+    } else {
+        tidb_base::errno::ErrParse
+    };
+    let class = if code == tidb_base::errno::ErrUnknownCollation {
+        tidb_base::terror::ClassDDL
+    } else {
+        tidb_base::terror::ClassParser
+    };
+    // `err.message` is already formatted by the parser; use "%s" instead of ErrParse's
+    // "%s %s" template so we do not append an extra trailing space.
+    class
+        .new_std(code)
+        .fast_gen("%s", tidb_base::go_args![&err.message])
 }
 
 /// The 1235 error of a statement only the new stack can run when it cannot (§4.7, row 3).
@@ -564,8 +560,11 @@ impl Router {
             mode,
             new,
             owners: HashMap::new(),
+            select_stmts: HashSet::new(),
+            poc_dirty: false,
             last: LastStmtInfo::default(),
             diverged: BTreeSet::new(),
+            pending_defaults: BTreeMap::new(),
             initial_txn_mode,
             globals_loaded: false,
             globals_failed: false,
@@ -582,8 +581,16 @@ impl Router {
             charset: None,
             collation: None,
         }];
+        let globals_loaded = r.globals_loaded;
         let vars = r.new.session_mut().vars_mut();
-        sync::sync_set(vars, &mut r.diverged, &names, poc);
+        sync::sync_set(
+            vars,
+            &mut r.diverged,
+            &mut r.pending_defaults,
+            globals_loaded,
+            &names,
+            poc,
+        );
         sync::sync_db(vars, poc);
         r
     }
@@ -611,6 +618,16 @@ impl Router {
         {
             Ok(()) => {
                 self.globals_loaded = true;
+                let pending = std::mem::take(&mut self.pending_defaults);
+                let vars = self.new.session_mut().vars_mut();
+                for (target, source) in pending {
+                    match vars.get_global_system_var(source) {
+                        Ok(v) => sync::set(vars, &mut self.diverged, &target, &v),
+                        Err(_) => {
+                            self.diverged.insert(target);
+                        }
+                    }
+                }
                 self.initial_txn_mode = self.new.session().vars().txn_mode.clone();
             }
             Err(e) => {
@@ -687,6 +704,15 @@ impl Router {
         None
     }
 
+    /// Parser options for the active session (`sql_mode` and parser config).
+    fn parse_options(&self) -> tidb_parser::ParseOptions {
+        let vars = self.new.session().vars();
+        tidb_parser::ParseOptions {
+            window_functions: vars.enable_window_function,
+            sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
+        }
+    }
+
     /// Step 0 for a PREPARE: the new session's global variables are loaded (the other session
     /// conditions do not apply to a PREPARE, §4.7: both sides prepare it).
     fn globals_check(&self) -> Result<(), Reason> {
@@ -694,16 +720,6 @@ impl Router {
             Ok(())
         } else {
             Err(Reason::Session("global variables not loaded"))
-        }
-    }
-
-    /// Step 0: the session's `sql_mode` (the new session's copy, synced from every `SET` the
-    /// PoC accepted, [`sync`]) has no bit that changes how Go parses ([`parse_sql_mode`]).
-    fn sql_mode_check(&self) -> Result<(), Reason> {
-        let mode = tidb_base::mysql::SQLMode(self.new.session().vars().sql_mode);
-        match parse_sql_mode(mode) {
-            Some(bit) => Err(Reason::SqlMode(bit)),
-            None => Ok(()),
         }
     }
 
@@ -737,9 +753,6 @@ impl Router {
         if let Some(c) = self.session_condition(poc) {
             return Route::Poc(Reason::Session(c));
         }
-        if let Err(reason) = self.sql_mode_check() {
-            return Route::Poc(reason);
-        }
         if let Err(reason) = self.schema_check(poc) {
             return Route::Poc(reason);
         }
@@ -752,6 +765,7 @@ impl Router {
     /// The new stack finished a statement: record its state and copy it to the PoC side.
     fn finish_new(&mut self) {
         self.last = LastStmtInfo::from_new(self.new.session().vars());
+        self.poc_dirty = false;
         self.stmt_ended = true;
     }
 
@@ -769,6 +783,7 @@ impl Router {
         }
         self.new.txn_ended_elsewhere();
         for stmt_id in std::mem::take(&mut self.closed) {
+            self.select_stmts.remove(&stmt_id);
             match self.owners.remove(&stmt_id) {
                 Some(Owner::Both { .. }) | Some(Owner::Poc(_)) => poc.close(stmt_id),
                 Some(Owner::New { .. }) | None => {}
@@ -778,9 +793,15 @@ impl Router {
 
     /// The PoC finished a statement with `result`: record its state and copy it into the new
     /// session.
-    fn finish_poc(&mut self, result: &Result<Response, SqlError>) {
-        self.last = LastStmtInfo::from_poc(&self.last, result);
+    fn finish_poc(&mut self, result: &Result<Response, SqlError>, is_select: bool) {
+        self.record_poc_stmt(LastStmtInfo::from_poc_stmt(&self.last, result, is_select));
+    }
+
+    /// Records `info` from the PoC and mirrors it into the new session's `SessionVars`.
+    fn record_poc_stmt(&mut self, info: LastStmtInfo) {
+        self.last = info;
         self.last.apply_to(self.new.session_mut().vars_mut());
+        self.poc_dirty = true;
         self.stmt_ended = true;
     }
 
@@ -812,6 +833,10 @@ impl Router {
             return Err(NotRun::NotIdle);
         }
         let cp = self.new.session().checkpoint();
+        if self.poc_dirty {
+            self.last
+                .apply_reset_inputs(self.new.session_mut().vars_mut());
+        }
         let executed = self.new.executed_stmts();
         let r = match op {
             NewOp::Query(stmt, sql) => self.new.execute(stmt, sql).await,
@@ -902,7 +927,7 @@ impl Router {
     /// to fall back to): recorded as the previous statement's state like the PoC's errors.
     fn fail(&mut self, e: SqlError) -> Result<Response, SqlError> {
         let r = Err(e);
-        self.finish_poc(&r);
+        self.finish_poc(&r, false);
         self.poc_warnings_stale = true;
         r
     }
@@ -929,6 +954,7 @@ impl Router {
         r
     }
 
+    /// Parser options synced with the session's `tidb_enable_window_function`.
     /// [`Router::query`] before the transaction-end check.
     async fn query_inner(
         &mut self,
@@ -937,21 +963,53 @@ impl Router {
     ) -> Result<Response, SqlError> {
         self.cursor = false;
         poc.begin_command();
+        let opts = self.parse_options();
         let start = Instant::now();
-        let stmt = match tidb_sql::ir::parse_one(sql) {
+        let stmt = match tidb_sql::ir::parse_one_with(sql, &opts) {
             Ok(s) => s,
             Err(e) => {
-                let vars = self.new.session().vars();
-                if !vars.in_restricted_sql {
-                    return Err(log_and_wrap_parse_error(
+                // Go `session.Parse` (`session.go:1583-1592`) appends syntax/semantic parse errors
+                // (`ErrParse` 1064, `ErrUnknownCharacterSet` 1115, `ErrUnknownCollation` 1273) to
+                // the previous statement context without calling `ResetContextOfStmt`. Other
+                // prototype parser rejections (empty query 1065, multi-stmt 1235) use `self.fail`.
+                if !matches!(e.code, 1064 | 1115 | 1273) {
+                    return self.fail(e);
+                }
+                let restricted = self.new.session().vars().in_restricted_sql;
+                let wrapped = if !restricted {
+                    let vars = self.new.session().vars();
+                    log_and_wrap_parse_error(
                         self.conn_id,
                         &vars.session_alias,
                         &vars.enable_redact_log,
                         sql,
                         e,
-                    ));
+                    )
+                } else {
+                    e
+                };
+                if !restricted {
+                    let err_warn = parse_error_warn(&wrapped);
+                    match self.last.engine {
+                        Engine::New => {
+                            self.new
+                                .session_mut()
+                                .vars_mut()
+                                .stmt_ctx()
+                                .append_error(err_warn);
+                        }
+                        Engine::Poc => {
+                            poc.append_error_warning(tidb_base::contextutil::SQLWarn {
+                                level: tidb_base::contextutil::WarnLevelError.into(),
+                                err: err_warn,
+                            });
+                            self.poc_dirty = true;
+                        }
+                    }
                 }
-                return Err(e);
+                self.last = LastStmtInfo::from_parse_error(&self.last, !restricted);
+                self.last.apply_to(self.new.session_mut().vars_mut());
+                return Err(wrapped);
             }
         };
         let parse = start.elapsed();
@@ -998,13 +1056,18 @@ impl Router {
                 // The new stack took the statement (its `Compile` writes to it, D05.3 spec
                 // §9.2): the PoC lowers a new parse of the same text. Only statements that
                 // fall back are parsed twice.
-                tidb_sql::ir::parse_one(sql)?
+                tidb_sql::ir::parse_one_with(sql, &opts)?
             }
             Route::Poc(reason) => {
                 self.note(Engine::Poc.label(), reason.label());
                 stmt
             }
         };
+        // A write in the PoC's read-only transaction (D05.4 spec §6.2): the statements of a
+        // transaction stay on the PoC (step 0), so this is the only place it is checked.
+        if let Some(e) = poc.txn_write_error(&stmt) {
+            return self.fail(e);
+        }
         let lowered = match tidb_sql::ir::lower_statement(&stmt, sql) {
             Ok(l) => l,
             Err(e) => return self.fail(e),
@@ -1017,14 +1080,22 @@ impl Router {
         }
         // §4.5: SHOW WARNINGS / SHOW ERRORS go to the engine that ran the previous
         // statement. Go's SHOW WARNINGS keeps the previous statement's warnings (its
-        // `ResetContextOfStmt` copies them), so the previous statement stays the new stack's.
+        // `ResetContextOfStmt` copies them), so the previous statement stays the new stack's
+        // while `ROW_COUNT()` resets to `0` and `FOUND_ROWS()` updates to the warning rows.
         if let Statement::ShowWarnings { errors } = &lowered.stmt
             && self.last.engine == Engine::New
         {
-            return Ok(Response::ResultSet(self.new_stack_warnings(*errors)));
+            let rs = self.new_stack_warnings(*errors);
+            self.last.affected_rows = 0;
+            self.last.found_rows = rs.rows.len() as u64;
+            let vars = self.new.session_mut().vars_mut();
+            self.last.apply_to(vars);
+            vars.stmt_ctx_mut().in_select_stmt = false;
+            return Ok(Response::ResultSet(rs));
         }
         poc.set_prev_stmt(&self.last);
         let result = poc.run(&lowered).await;
+        let globals_loaded = self.globals_loaded;
         let vars = self.new.session_mut().vars_mut();
         match &lowered.stmt {
             // A failing SET keeps the assignments before the failing one (Go's
@@ -1038,6 +1109,8 @@ impl Router {
                 sync::sync_set(
                     vars,
                     &mut self.diverged,
+                    &mut self.pending_defaults,
+                    globals_loaded,
                     &assignments[..applied],
                     &poc.values(),
                 )
@@ -1045,7 +1118,12 @@ impl Router {
             Statement::Use(_) if result.is_ok() => sync::sync_db(vars, &poc.values()),
             _ => {}
         }
-        self.finish_poc(&result);
+        if matches!(lowered.stmt, Statement::ShowWarnings { .. }) {
+            self.record_poc_stmt(LastStmtInfo::from_poc_show_warnings(&self.last, &result));
+        } else {
+            let is_select = matches!(lowered.stmt, Statement::Select(_));
+            self.finish_poc(&result, is_select);
+        }
         result
     }
 
@@ -1099,19 +1177,21 @@ impl Router {
         stmt_id: u32,
         sql: &str,
     ) -> Result<PreparedInfo, SqlError> {
-        let stmt = tidb_sql::ir::parse_one(sql)?;
+        let opts = self.parse_options();
+        let stmt = tidb_sql::ir::parse_one_with(sql, &opts)?;
+        // A write in the PoC's read-only transaction (D05.4 spec §6.2): 1792 at PREPARE, since
+        // neither engine prepares a write here (Go's comes at EXECUTE; spec §6.5).
+        if let Some(e) = poc.txn_write_error(&stmt) {
+            poc.clear_warnings();
+            return Err(e);
+        }
         // Not on the new stack when the InfoSchema versions differ: its column definitions
         // would come from another version, and a later fallback would fail check_columns.
-        // Nor when the schema lease is not admissible (step 0). Nor when the session's
-        // `sql_mode` changes how Go parses (step 0): Go parses the text of a prepared
-        // statement once, at PREPARE, with the `sql_mode` of that moment (`PrepareExec.Next`
-        // → `session.ParseSQL`), so an EXECUTE does
-        // not check it again (the AST both sides prepared was built without such a bit).
-        // Nor before the session's global variables are loaded (step 0): its variables,
-        // `sql_mode` included, are not the cluster's.
+        // Nor when the schema lease is not admissible (step 0). Nor before the session's global
+        // variables are loaded (step 0): its variables, `sql_mode` included, are not the
+        // cluster's.
         let candidate = Self::candidate(&stmt, true)
             .and_then(|()| self.globals_check())
-            .and_then(|()| self.sql_mode_check())
             .and_then(|()| self.schema_check(poc));
         let new = match candidate {
             Ok(()) => match self.try_prepare_new(sql).await {
@@ -1123,7 +1203,14 @@ impl Router {
             Err(reason) => Err(reason),
         };
         let old = match tidb_sql::ir::lower_statement(&stmt, sql) {
-            Ok(lowered) => poc.prepare(stmt_id, lowered).await,
+            Ok(lowered) => {
+                if matches!(lowered.stmt, Statement::Select(_)) {
+                    self.select_stmts.insert(stmt_id);
+                } else {
+                    self.select_stmts.remove(&stmt_id);
+                }
+                poc.prepare(stmt_id, lowered).await
+            }
             Err(e) => {
                 // Go would have started the PREPARE: the PoC's older warnings go.
                 poc.clear_warnings();
@@ -1255,7 +1342,10 @@ impl Router {
         let owner = self.owners.get(&stmt_id).cloned();
         let result = match owner {
             // Unknown here: the PoC reports Go's error for an unknown statement.
-            None => poc.execute(stmt_id, params).await,
+            None => {
+                poc.set_prev_stmt(&self.last);
+                poc.execute(stmt_id, params).await
+            }
             Some(Owner::Poc(reason)) => match reason {
                 Reason::Blocked(block) if self.mode == NewStackMode::Strict => {
                     self.note(NOWHERE, &block);
@@ -1267,15 +1357,18 @@ impl Router {
                 }
                 reason => {
                     self.note(Engine::Poc.label(), reason.label());
+                    poc.set_prev_stmt(&self.last);
                     poc.execute(stmt_id, params).await
                 }
             },
             Some(Owner::Both { new_id, columns }) => {
                 if let Some(c) = self.session_condition(poc) {
                     self.note(Engine::Poc.label(), Reason::Session(c).label());
+                    poc.set_prev_stmt(&self.last);
                     poc.execute(stmt_id, params).await
                 } else if let Err(reason) = self.schema_check(poc) {
                     self.note(Engine::Poc.label(), reason.label());
+                    poc.set_prev_stmt(&self.last);
                     poc.execute(stmt_id, params).await
                 } else {
                     // The statement is started (metrics) only once it is known which engine
@@ -1305,6 +1398,7 @@ impl Router {
                             )));
                         }
                         Err(_) => {
+                            poc.set_prev_stmt(&self.last);
                             let r = poc.execute(stmt_id, params).await;
                             match r {
                                 Ok(resp) => check_columns(&columns, &resp).map(|()| resp),
@@ -1354,7 +1448,8 @@ impl Router {
             }
         };
         self.cursor = false;
-        self.finish_poc(&result);
+        let is_select = self.select_stmts.contains(&stmt_id);
+        self.finish_poc(&result, is_select);
         result
     }
 

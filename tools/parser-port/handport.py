@@ -274,6 +274,7 @@ for tok, op in [("'|'", "Or"), ("'&'", "And"), ("lsh", "LeftShift"), ("rsh", "Ri
     binop("BitExpr", f"BitExpr {tok} BitExpr", op)
 for tok, op in [("'!'", "Not2"), ("'~'", "BitNeg"), ("'-'", "Minus"), ("'+'", "Plus"), ("not2", "Not2")]:
     act("SimpleExpr", f"{tok} SimpleExpr", "Expr::Unary(Box::new(UnaryOperationExpr { op: Op::%s, v: $2 }))" % op)
+act("NotSym", "not2", '"NOT".to_string()')
 act("SimpleExpr", "'(' Expression ')'", """{
         // goyacc: parser.setNodeText(expr, src[startOffset(yyS[yypt-1]) : endOffset(yyS[yypt])])
         Expr::Paren(Box::new($2))
@@ -344,7 +345,7 @@ for k, (tok, conv) in enumerate([("stringLit", "Datum::Str(tok_text($lexer, &$2)
         let cs = underscore_cs($lexer.src_str(tok_span(&$1)));
         match crate::charset::get_default_collation_legacy(cs) {
             None => {
-                p.fail(format!("Unsupported character introducer: '{cs}'"), $span.start());
+                p.fail_code(1115, crate::ctx::go_sprintf("Unsupported character introducer: '%%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
                 Expr::default()
             }
             Some(co) => {
@@ -352,14 +353,15 @@ for k, (tok, conv) in enumerate([("stringLit", "Datum::Str(tok_text($lexer, &$2)
                 let mut expr = ValueExpr::new(%s, cs, co);
                 expr.charset = cs;
                 expr.collate = co;
+                expr.underscore_charset = true;
                 Expr::Value(Box::new(expr))
             }
         }
     }""" % conv)
-act("SimpleExpr", "paramMarker", "Expr::ParamMarker(Box::new(ParamMarkerExpr { offset: tok_span(&$1).start(), order: 0 }))")
-act("LimitOption", "paramMarker", "Expr::ParamMarker(Box::new(ParamMarkerExpr { offset: tok_span(&$1).start(), order: 0 }))")
+act("SimpleExpr", "paramMarker", "param_marker(&$1, p)")
+act("LimitOption", "paramMarker", "param_marker(&$1, p)")
 act("SystemVariable", "doubleAtIdentifier", """{
-        let mut v = at_ident_text($lexer.src_str(tok_span(&$1))).to_lowercase();
+        let mut v = at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()).to_lowercase();
         let (mut is_global, mut is_instance, mut explicit_scope) = (false, false, true);
         if let Some(r) = v.strip_prefix("@@global.") {
             is_global = true;
@@ -378,11 +380,11 @@ act("SystemVariable", "doubleAtIdentifier", """{
         Expr::Variable(Box::new(VariableExpr { name: v, is_global, is_instance, is_system: true, explicit_scope, value: None }))
     }""")
 act("UserVariable", "singleAtIdentifier",
-    "Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$1))), ..Default::default() }))")
+    "Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()), ..Default::default() }))")
 act("Expression", "singleAtIdentifier assignmentEq Expression",
-    "Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$1))), value: Some($3), ..Default::default() }))")
+    "Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()), value: Some($3), ..Default::default() }))")
 act("BoolPri", "BoolPri CompareOp singleAtIdentifier assignmentEq PredicateExpr", """{
-        let variable = Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$3))), value: Some($5), ..Default::default() }));
+        let variable = Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$3)), $lexer.no_backslash_escapes()), value: Some($5), ..Default::default() }));
         Expr::Binary(Box::new(BinaryOperationExpr { op: $2, l: $1, r: variable }))
     }""")
 
@@ -760,8 +762,13 @@ FLOATISH = """{
         Box::new(tp)
     }"""
 act("CastType", "doubleType", FLOATISH % "mysql_type::DOUBLE")
-# REAL_AS_FLOAT sql mode is not supported by ParseOptions yet: REAL is DOUBLE.
-act("CastType", "realType", FLOATISH % "mysql_type::DOUBLE")
+act("CastType", "realType", FLOATISH % "if p.sql_mode.has_real_as_float_mode() { mysql_type::FLOAT } else { mysql_type::DOUBLE }")
+act("FloatingPointType", "floatType", "mysql_type::FLOAT")
+act("FloatingPointType", "realType", "if p.sql_mode.has_real_as_float_mode() { mysql_type::FLOAT } else { mysql_type::DOUBLE }")
+act("FloatingPointType", "doubleType", "mysql_type::DOUBLE")
+act("FloatingPointType", "doubleType precisionType", "mysql_type::DOUBLE")
+act("FloatingPointType", "float4Type", "mysql_type::FLOAT")
+act("FloatingPointType", "float8Type", "mysql_type::DOUBLE")
 act("CastType", "floatType FloatOpt", """{
         let fopt = $2;
         let mut t = mysql_type::FLOAT;
@@ -808,7 +815,8 @@ act("CharsetName", "StringName", """{
         match crate::charset::get_charset_info(&$1) {
             Ok((name, _)) => name.to_string(),
             Err(_) => {
-                p.fail(format!("Unknown character set: '{}'", $1), $span.start());
+                // `ErrUnknownCharacterSet` (1115).
+                p.fail_code(1115, crate::ctx::tidb_message(1115, tidb_base::go_args![$1.clone()]), $span.start());
                 String::new()
             }
         }
@@ -818,7 +826,8 @@ act("CollationName", "StringName", """{
         match crate::charset::get_collation_by_name(&$1) {
             Some(name) => name.to_string(),
             None => {
-                p.fail(format!("Unknown collation: '{}'", $1), $span.start());
+                // `charset.GetCollationByName`'s `ErrUnknownCollation` (1273).
+                p.fail_code(1273, crate::ctx::tidb_message(1273, tidb_base::go_args![$1.clone()]), $span.start());
                 String::new()
             }
         }
@@ -827,7 +836,7 @@ act("CollationName", "binaryType", "crate::charset::COLLATION_BIN.to_string()")
 act("OptCharsetWithOptBinary", "ascii", "Box::new(OptBinary { is_binary: false, charset: crate::charset::CHARSET_LATIN1.into() })")
 act("OptCharsetWithOptBinary", "unicodeSym", """{
         // charset.GetCharsetInfo("ucs2") fails (ucs2 is not supported)
-        p.fail("Unknown character set: 'ucs2'", $span.start());
+        p.fail_code(1115, crate::ctx::tidb_message(1115, tidb_base::go_args!["ucs2"]), $span.start());
         Box::new(OptBinary::default())
     }""")
 act("OptCharsetWithOptBinary", "byteType", "Box::new(OptBinary { is_binary: false, charset: crate::charset::CHARSET_BIN.into() })")
@@ -894,7 +903,7 @@ for bound, kw in [("Preceding", "preceding"), ("Following", "following")]:
     act(rule, f"unbounded {kw}", "FrameBound { tp: BoundType::%s, unbounded: true, ..Default::default() }" % bound)
     act(rule, f"NumLiteral {kw}", "FrameBound { tp: BoundType::%s, expr: Some(val($1, p)), ..Default::default() }" % bound)
     act(rule, f"paramMarker {kw}",
-        "FrameBound { tp: BoundType::%s, expr: Some(Expr::ParamMarker(Box::new(ParamMarkerExpr { offset: tok_span(&$1).start(), order: 0 }))), ..Default::default() }" % bound)
+        "FrameBound { tp: BoundType::%s, expr: Some(param_marker(&$1, p)), ..Default::default() }" % bound)
     act(rule, f"interval Expression TimeUnit {kw}",
         "FrameBound { tp: BoundType::%s, expr: Some($2), unit: $3, ..Default::default() }" % bound)
 act("WindowFrameStart", "current row", "FrameBound { tp: BoundType::CurrentRow, ..Default::default() }")
@@ -920,7 +929,7 @@ act("WindowFuncCall", "nthValue '(' Expression ',' SimpleExpr ')' OptFromFirstLa
 act("OptLeadLagInfo", "',' NumLiteral OptLLDefault",
     "{ let mut args = vec![val($2, p)]; if let Some(d) = $3 { args.push(d); } args }")
 act("OptLeadLagInfo", "',' paramMarker OptLLDefault", """{
-        let mut args = vec![Expr::ParamMarker(Box::new(ParamMarkerExpr { offset: tok_span(&$2).start(), order: 0 }))];
+        let mut args = vec![param_marker(&$2, p)];
         if let Some(d) = $3 { args.push(d); }
         args
     }""")
@@ -1004,7 +1013,7 @@ for syms, fields in [("VariableName EqOrAssignmentEq SetExpr", "name: $1, value:
     act("VariableAssignment", syms,
         "Box::new(VariableAssignment { %s, is_system: true, ..Default::default() })" % fields)
 act("VariableAssignment", "doubleAtIdentifier EqOrAssignmentEq SetExpr", """{
-        let mut v = at_ident_text($lexer.src_str(tok_span(&$1))).to_lowercase();
+        let mut v = at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()).to_lowercase();
         let (mut is_global, mut is_instance) = (false, false);
         if let Some(r) = v.strip_prefix("@@global.") {
             is_global = true;
@@ -1022,7 +1031,7 @@ act("VariableAssignment", "doubleAtIdentifier EqOrAssignmentEq SetExpr", """{
         Box::new(VariableAssignment { name: v, value: $3, is_global, is_instance, is_system: true, ..Default::default() })
     }""")
 act("VariableAssignment", "singleAtIdentifier EqOrAssignmentEq Expression",
-    "Box::new(VariableAssignment { name: at_ident_text($lexer.src_str(tok_span(&$1))), value: $3, ..Default::default() })")
+    "Box::new(VariableAssignment { name: at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()), value: $3, ..Default::default() })")
 SET_NAMES = "Box::new(VariableAssignment { name: SET_NAMES.into(), value: val_nocs(Datum::Str($2)), %s..Default::default() })"
 act("VariableAssignment", "names CharsetName", SET_NAMES % "")
 act("VariableAssignment", "names CharsetName collate defaultKwd", SET_NAMES % "")
@@ -1409,6 +1418,14 @@ fn val(d: Datum, p: &Ctx) -> Expr {
     Expr::Value(Box::new(ValueExpr::new(d, p.charset, p.collation)))
 }
 
+/// `ast.NewParamMarkerExpr(yyS[yypt].offset)`: a `?` at the token's byte offset.
+/// Counts the markers built (`Ctx::param_markers`), so PREPARE can check that its AST walk
+/// reached every one (#356).
+fn param_marker(t: &Tok, p: &Ctx) -> Expr {
+    p.param_markers.set(p.param_markers.get() + 1);
+    Expr::ParamMarker(Box::new(ParamMarkerExpr::new(tok_span(t).start())))
+}
+
 /// ast.NewValueExpr(x, "", "")
 fn val_nocs(d: Datum) -> Expr {
     Expr::Value(Box::new(ValueExpr::new(d, "", "")))
@@ -1492,7 +1509,7 @@ fn underscore_cs(text: &str) -> &'static str {
 
 /// Lexer value of a single/doubleAtIdentifier (lexer.go startWithAt): `@x` -> "x",
 /// `@'x'` -> "x", `@@global.x` -> "@@global.x", `@@global.'x'` -> "@@global.x".
-fn at_ident_text(raw: &str) -> String {
+fn at_ident_text(raw: &str, no_backslash_escapes: bool) -> String {
     let quoted = |s: &str| s.starts_with(['\'', '"', '`']);
     if let Some(rest) = raw.strip_prefix("@@") {
         let lower = rest.to_ascii_lowercase();
@@ -1502,12 +1519,12 @@ fn at_ident_text(raw: &str) -> String {
             .map_or(0, |p| p.len());
         let (prefix, name) = rest.split_at(plen);
         if quoted(name) {
-            return format!("@@{prefix}{}", unquote_text(name));
+            return format!("@@{prefix}{}", unquote_text(name, no_backslash_escapes));
         }
         return raw.to_string();
     }
     let name = &raw[1..];
-    if quoted(name) { unquote_text(name) } else { name.to_string() }
+    if quoted(name) { unquote_text(name, no_backslash_escapes) } else { name.to_string() }
 }
 
 /// ParseHexStr: x'..' / X'..' / 0x.. (the lexer guarantees the digits).

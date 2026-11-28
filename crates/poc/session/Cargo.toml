@@ -37,16 +37,20 @@ tidb-planner = { workspace = true }
 # ADMIN FLUSH ... PLAN_CACHE (the executor's statement scope).
 tidb-executor = { workspace = true }
 tidb-sessionctx = { workspace = true }
+# The prototype's SET: `collate.GetCollationByName` and `Datum.ToString` of a literal (#505).
+tidb-types = { workspace = true }
 # The domain's sysvar cache of mysql.global_variables the new sessions read their global
 # values from (D06.5 spec §8; the loader is poc-domain's sysvar_loader).
 tidb-systable = { workspace = true }
 # The ExecPool the new sessions' executors start their tasks on (N3).
 tidb-runtime = { workspace = true }
+# `Oracle` / `TsFuture` for new-stack autocommit TSO tracking (`router::newstack`).
+tidb-sessiontxn = { workspace = true }
 
 [dev-dependencies]
+etcd-client = "0.14"
 tidb-distsql = { workspace = true }
-# The tidb_rc_read_check_ts error of the new stack (router test, N11 D11).
-tidb-sessiontxn = { workspace = true }
+tidb-kv = { workspace = true }
 tokio = { workspace = true }
 # An InfoSchema with sbtest1 for the real new session (router tests).
 tidb-infoschema = { workspace = true }

@@ -15,13 +15,102 @@ pub enum Statement {
     Use(String),
     Set(Vec<SetAssignment>),
     /// `BEGIN` / `START TRANSACTION`.
-    Begin,
+    Begin(Begin),
     Commit,
     Rollback,
     /// `SHOW WARNINGS` (`errors = false`) or `SHOW ERRORS`.
     ShowWarnings {
         errors: bool,
     },
+    /// `SHOW [GLOBAL|SESSION] VARIABLES [LIKE pattern | WHERE expr]`.
+    ShowVariables {
+        global: bool,
+        like: Option<ShowExpr>,
+        where_: Option<ShowExpr>,
+    },
+}
+
+/// Expression inside `SHOW VARIABLES` `LIKE` or `WHERE`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShowExpr {
+    Column(ColumnName),
+    Literal(Literal),
+    Param(usize),
+    /// Explicitly parenthesized expression (kept distinct from a bare literal for `SHOW VARIABLES LIKE`).
+    Paren(Box<ShowExpr>),
+    SysVar {
+        name: String,
+        global: bool,
+        explicit_scope: bool,
+    },
+    Unary {
+        op: ShowUnaryOp,
+        expr: Box<ShowExpr>,
+    },
+    Binary {
+        op: ShowBinaryOp,
+        left: Box<ShowExpr>,
+        right: Box<ShowExpr>,
+    },
+    Like {
+        not: bool,
+        expr: Box<ShowExpr>,
+        pattern: Box<ShowExpr>,
+        escape: u8,
+    },
+    In {
+        not: bool,
+        expr: Box<ShowExpr>,
+        list: Vec<ShowExpr>,
+    },
+    Between {
+        not: bool,
+        expr: Box<ShowExpr>,
+        low: Box<ShowExpr>,
+        high: Box<ShowExpr>,
+    },
+    IsNull {
+        not: bool,
+        expr: Box<ShowExpr>,
+    },
+    IsTruth {
+        not: bool,
+        true_val: bool,
+        expr: Box<ShowExpr>,
+    },
+}
+
+/// Unary operator inside `SHOW VARIABLES` filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowUnaryOp {
+    Plus,
+    Minus,
+    Not,
+}
+
+/// Binary operator inside `SHOW VARIABLES` filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowBinaryOp {
+    Eq,
+    Ne,
+    NullEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+/// The options of `BEGIN` / `START TRANSACTION` the read-only transaction reads (D05.4 spec
+/// §6): `READ ONLY` is always accepted (N11 D8) and `WITH CONSISTENT SNAPSHOT` /
+/// `WITH CAUSAL CONSISTENCY ONLY` change nothing for a transaction that only reads, so the
+/// transaction mode is all that is kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Begin {
+    /// `BEGIN PESSIMISTIC` / `BEGIN OPTIMISTIC` (Go `ast.Pessimistic` / `ast.Optimistic`),
+    /// empty for the session's `tidb_txn_mode`.
+    pub mode: String,
 }
 
 /// One assignment of a `SET` statement.
@@ -242,11 +331,19 @@ fn unsupported(what: impl std::fmt::Display) -> SqlError {
     SqlError::not_supported(what)
 }
 
-/// Parse `sql` and lower its single statement. Several statements, empty input and parse errors
-/// are reported like TiDB (1064 for syntax errors).
+/// Parse `sql` and lower its single statement with default [`tidb_parser::ParseOptions`].
+/// Several statements, empty input and parse errors are reported like TiDB (1064 for syntax
+/// errors).
 pub fn parse_and_lower(sql: &str) -> Result<Lowered, SqlError> {
-    let out = tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
-        .map_err(|e| parse_error(sql, &e))?;
+    parse_and_lower_with(sql, &tidb_parser::ParseOptions::default())
+}
+
+/// Like [`parse_and_lower`], using `opts` (e.g. session `sql_mode`).
+pub fn parse_and_lower_with(
+    sql: &str,
+    opts: &tidb_parser::ParseOptions,
+) -> Result<Lowered, SqlError> {
+    let out = tidb_parser::parse(sql, opts).map_err(|e| parse_error(sql, &e))?;
     let mut stmts = out.stmts;
     match stmts.len() {
         0 => Err(SqlError::new(1065, "Query was empty")),
@@ -255,11 +352,16 @@ pub fn parse_and_lower(sql: &str) -> Result<Lowered, SqlError> {
     }
 }
 
-/// Parse `sql` into its single statement, with the errors of [`parse_and_lower`]. The VS1
-/// router (poc-session) looks at the AST before it lowers it with [`lower_statement`].
+/// Parse `sql` into its single statement with default [`tidb_parser::ParseOptions`], with the
+/// errors of [`parse_and_lower`].
 pub fn parse_one(sql: &str) -> Result<ast::Stmt, SqlError> {
-    let out = tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
-        .map_err(|e| parse_error(sql, &e))?;
+    parse_one_with(sql, &tidb_parser::ParseOptions::default())
+}
+
+/// Like [`parse_one`], using `opts` (e.g. session `sql_mode`). The VS1 router (`poc-session`)
+/// looks at the AST before it lowers it with [`lower_statement`].
+pub fn parse_one_with(sql: &str, opts: &tidb_parser::ParseOptions) -> Result<ast::Stmt, SqlError> {
+    let out = tidb_parser::parse(sql, opts).map_err(|e| parse_error(sql, &e))?;
     let mut stmts = out.stmts;
     match stmts.len() {
         0 => Err(SqlError::new(1065, "Query was empty")),
@@ -268,7 +370,7 @@ pub fn parse_one(sql: &str) -> Result<ast::Stmt, SqlError> {
     }
 }
 
-/// TiDB's syntax error (1064) for a parse error.
+/// TiDB's syntax error (1064) for a parse error, or the TiDB error a grammar action appended.
 fn parse_error(sql: &str, e: &tidb_parser::ParseError) -> SqlError {
     use tidb_parser::ParseError;
     let near = |pos: usize| -> String {
@@ -284,6 +386,9 @@ fn parse_error(sql: &str, e: &tidb_parser::ParseError) -> SqlError {
                 near(*pos)
             )
         }
+        // A TiDB error a grammar action appended keeps its code (Go's `util.SyntaxError`
+        // passes a terror with a stack through): `SET NAMES nosuch` is 1115.
+        ParseError::Semantic(d) if d.code != 0 => return SqlError::new(d.code, d.msg.clone()),
         ParseError::Semantic(d) => d.msg.clone(),
     };
     SqlError::new(1064, msg)
@@ -300,7 +405,16 @@ pub fn lower_statement(stmt: &ast::Stmt, sql: &str) -> Result<Lowered, SqlError>
         ast::Stmt::Select(s) => Statement::Select(Box::new(cx.select(s)?)),
         ast::Stmt::Use(u) => Statement::Use(u.db_name.clone()),
         ast::Stmt::Set(s) => Statement::Set(cx.set(s)?),
-        ast::Stmt::Begin(_) => Statement::Begin,
+        ast::Stmt::Begin(b) => {
+            // A stale-read transaction (D05.4 part 2) is not supported, like the prototype's
+            // other stale reads.
+            if b.as_of.is_some() {
+                return Err(unsupported("AS OF TIMESTAMP (stale reads)"));
+            }
+            Statement::Begin(Begin {
+                mode: b.mode.to_owned(),
+            })
+        }
         ast::Stmt::Commit(_) => Statement::Commit,
         ast::Stmt::Rollback(r) => {
             if !r.savepoint_name.is_empty() {
@@ -316,9 +430,16 @@ pub fn lower_statement(stmt: &ast::Stmt, sql: &str) -> Result<Lowered, SqlError>
                     errors: s.tp == ast::ShowStmtType::Errors,
                 }
             }
+            ast::ShowStmtType::Variables if s.unported.is_none() && !s.full && !s.extended => {
+                Statement::ShowVariables {
+                    global: s.global_scope,
+                    like: s.pattern.as_ref().map(|e| cx.show_expr(e)).transpose()?,
+                    where_: s.where_.as_ref().map(|e| cx.show_expr(e)).transpose()?,
+                }
+            }
             _ => {
                 return Err(unsupported(
-                    "SHOW statements other than SHOW WARNINGS/ERRORS",
+                    "SHOW statements other than SHOW VARIABLES/WARNINGS/ERRORS",
                 ));
             }
         },
@@ -342,6 +463,39 @@ pub fn lower_statement(stmt: &ast::Stmt, sql: &str) -> Result<Lowered, SqlError>
         stmt,
         param_count: offsets.len(),
     })
+}
+
+/// Whether `stmt` writes or takes locks in a transaction: a DML write (`INSERT`, `REPLACE`,
+/// `UPDATE`, `DELETE`, `LOAD DATA`) or a `SELECT ... FOR UPDATE`. Inside a transaction (or
+/// with `autocommit = 0`) the read-only node answers such a statement with 1792 (N11 D8,
+/// approved in #146; D05.4 spec §6.2). `FOR SHARE` is not one: Go's shared lock is a noop
+/// function that takes no lock. DDL and the other statements Go TiDB runs for the cluster are
+/// not either: they keep the delegation fence's 1235.
+// glue: N11 D8 (writes and locking reads in a transaction are rejected), the prototype's statement check
+pub fn writes_in_txn(stmt: &ast::Stmt) -> bool {
+    match stmt {
+        ast::Stmt::Select(s) => s.lock_info.as_ref().is_some_and(|l| {
+            matches!(
+                l.lock_type,
+                ast::SelectLockType::ForUpdate
+                    | ast::SelectLockType::ForUpdateNoWait
+                    | ast::SelectLockType::ForUpdateWaitN
+                    | ast::SelectLockType::ForUpdateSkipLocked
+            )
+        }),
+        ast::Stmt::Unported(n) => matches!(
+            n.kind.split('#').next().unwrap_or(""),
+            "InsertIntoStmt"
+                | "ReplaceIntoStmt"
+                | "UpdateStmt"
+                | "UpdateStmtNoWith"
+                | "DeleteFromStmt"
+                | "DeleteWithoutUsingStmt"
+                | "DeleteWithUsingStmt"
+                | "LoadDataStmt"
+        ),
+        _ => false,
+    }
 }
 
 fn statement_kind(kind: &str) -> &str {
@@ -645,9 +799,15 @@ impl Lowerer<'_> {
                     .unwrap_or(SetValue::Other),
                 ast::Expr::Column(c) if c.table.o.is_empty() => SetValue::Ident(c.name.o.clone()),
                 ast::Expr::Default(_) => SetValue::Default,
+                // Go evaluates the unary minus over the literal (`SET x = -1.5` is the decimal
+                // -1.5, whose text the SET executor validates).
                 ast::Expr::Unary(u) if u.op == ast::Op::Minus => match &u.v {
                     ast::Expr::Value(val) => match literal(&val.datum) {
                         Ok(Literal::Int(i)) => SetValue::Literal(Literal::Int(-i)),
+                        Ok(Literal::Decimal(d)) if !d.starts_with('-') => {
+                            SetValue::Literal(Literal::Decimal(format!("-{d}")))
+                        }
+                        Ok(Literal::Float(f)) => SetValue::Literal(Literal::Float(-f)),
                         _ => SetValue::Other,
                     },
                     _ => SetValue::Other,
@@ -661,6 +821,117 @@ impl Lowerer<'_> {
             });
         }
         Ok(out)
+    }
+
+    fn show_expr(&mut self, e: &ast::Expr) -> Result<ShowExpr, SqlError> {
+        use ast::Expr as A;
+        Ok(match e {
+            A::Column(c) => ShowExpr::Column(ColumnName {
+                schema: c.schema.o.clone(),
+                table: c.table.o.clone(),
+                name: c.name.o.clone(),
+            }),
+            A::Value(v) => ShowExpr::Literal(literal(&v.datum)?),
+            A::ParamMarker(p) => {
+                self.params.push(p.offset);
+                ShowExpr::Param(p.offset)
+            }
+            A::Paren(inner) => ShowExpr::Paren(Box::new(self.show_expr(inner)?)),
+            A::Variable(v) => {
+                if !v.is_system {
+                    return Err(unsupported("user variables"));
+                }
+                if v.value.is_some() || v.is_instance {
+                    return Err(unsupported("this variable expression"));
+                }
+                ShowExpr::SysVar {
+                    name: v.name.to_ascii_lowercase(),
+                    global: v.is_global,
+                    explicit_scope: v.explicit_scope,
+                }
+            }
+            A::Unary(u) => {
+                let op = match u.op {
+                    ast::Op::Plus => ShowUnaryOp::Plus,
+                    ast::Op::Minus => ShowUnaryOp::Minus,
+                    ast::Op::Not | ast::Op::Not2 => ShowUnaryOp::Not,
+                    _ => return Err(unsupported("this unary operator in SHOW VARIABLES")),
+                };
+                ShowExpr::Unary {
+                    op,
+                    expr: Box::new(self.show_expr(&u.v)?),
+                }
+            }
+            A::Binary(b) => {
+                let op = match b.op {
+                    ast::Op::EQ => ShowBinaryOp::Eq,
+                    ast::Op::NE => ShowBinaryOp::Ne,
+                    ast::Op::NullEQ => ShowBinaryOp::NullEq,
+                    ast::Op::LT => ShowBinaryOp::Lt,
+                    ast::Op::LE => ShowBinaryOp::Le,
+                    ast::Op::GT => ShowBinaryOp::Gt,
+                    ast::Op::GE => ShowBinaryOp::Ge,
+                    ast::Op::LogicAnd => ShowBinaryOp::And,
+                    ast::Op::LogicOr => ShowBinaryOp::Or,
+                    other => {
+                        return Err(unsupported(format!(
+                            "operator {} in SHOW VARIABLES",
+                            other.literal().0
+                        )));
+                    }
+                };
+                ShowExpr::Binary {
+                    op,
+                    left: Box::new(self.show_expr(&b.l)?),
+                    right: Box::new(self.show_expr(&b.r)?),
+                }
+            }
+            A::PatternLike(p) => {
+                if !p.is_like {
+                    return Err(unsupported("ILIKE in SHOW VARIABLES"));
+                }
+                ShowExpr::Like {
+                    not: p.not,
+                    expr: Box::new(self.show_expr(&p.expr)?),
+                    pattern: Box::new(self.show_expr(&p.pattern)?),
+                    escape: p.escape,
+                }
+            }
+            A::PatternIn(p) => {
+                if p.sel.is_some() {
+                    return Err(unsupported("subqueries"));
+                }
+                let list = p
+                    .list
+                    .iter()
+                    .map(|item| self.show_expr(item))
+                    .collect::<Result<Vec<_>, _>>()?;
+                ShowExpr::In {
+                    not: p.not,
+                    expr: Box::new(self.show_expr(&p.expr)?),
+                    list,
+                }
+            }
+            A::Between(b) => ShowExpr::Between {
+                not: b.not,
+                expr: Box::new(self.show_expr(&b.expr)?),
+                low: Box::new(self.show_expr(&b.left)?),
+                high: Box::new(self.show_expr(&b.right)?),
+            },
+            A::IsNull(i) => ShowExpr::IsNull {
+                not: i.not,
+                expr: Box::new(self.show_expr(&i.expr)?),
+            },
+            A::IsTruth(t) => ShowExpr::IsTruth {
+                not: t.not,
+                true_val: t.true_ != 0,
+                expr: Box::new(self.show_expr(&t.expr)?),
+            },
+            A::Subquery(_) | A::Exists(_) | A::CompareSubquery(_) => {
+                return Err(unsupported("subqueries"));
+            }
+            _ => return Err(unsupported("this expression in SHOW VARIABLES")),
+        })
     }
 }
 
@@ -707,7 +978,56 @@ fn renumber_params(stmt: Statement, offsets: &[usize]) -> Statement {
             }
             Statement::Select(s)
         }
+        Statement::ShowVariables {
+            global,
+            mut like,
+            mut where_,
+        } => {
+            if let Some(l) = &mut like {
+                map_show_params(l, &rank);
+            }
+            if let Some(w) = &mut where_ {
+                map_show_params(w, &rank);
+            }
+            Statement::ShowVariables {
+                global,
+                like,
+                where_,
+            }
+        }
         other => other,
+    }
+}
+
+fn map_show_params(e: &mut ShowExpr, rank: &impl Fn(usize) -> usize) {
+    match e {
+        ShowExpr::Param(p) => *p = rank(*p),
+        ShowExpr::Paren(expr)
+        | ShowExpr::Unary { expr, .. }
+        | ShowExpr::IsNull { expr, .. }
+        | ShowExpr::IsTruth { expr, .. } => map_show_params(expr, rank),
+        ShowExpr::Binary { left, right, .. } => {
+            map_show_params(left, rank);
+            map_show_params(right, rank);
+        }
+        ShowExpr::Like { expr, pattern, .. } => {
+            map_show_params(expr, rank);
+            map_show_params(pattern, rank);
+        }
+        ShowExpr::In { expr, list, .. } => {
+            map_show_params(expr, rank);
+            for item in list {
+                map_show_params(item, rank);
+            }
+        }
+        ShowExpr::Between {
+            expr, low, high, ..
+        } => {
+            map_show_params(expr, rank);
+            map_show_params(low, rank);
+            map_show_params(high, rank);
+        }
+        ShowExpr::Column(_) | ShowExpr::Literal(_) | ShowExpr::SysVar { .. } => {}
     }
 }
 
@@ -869,11 +1189,75 @@ mod tests {
         assert_eq!(exprs[5], Expr::Literal(Literal::Bool(true)));
     }
 
+    /// The statements a transaction on the read-only node answers with 1792 (N11 D8): DML
+    /// writes and `FOR UPDATE`; not `FOR SHARE` (a noop lock in Go), reads, session
+    /// statements or DDL (the delegation fence).
+    #[test]
+    fn writes_in_a_transaction() {
+        let check =
+            |sql: &str| writes_in_txn(&parse_one(sql).unwrap_or_else(|e| panic!("{sql}: {e}")));
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO t SELECT * FROM u",
+            "REPLACE INTO t VALUES (1)",
+            "UPDATE t SET a = 1",
+            "UPDATE t, u SET t.a = u.a",
+            "WITH c AS (SELECT 1) UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "DELETE t FROM t, u",
+            "DELETE FROM t USING t, u",
+            "WITH c AS (SELECT 1) DELETE FROM t",
+            "LOAD DATA INFILE 'f' INTO TABLE t",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t WHERE id = 1 FOR UPDATE NOWAIT",
+            "SELECT * FROM t FOR UPDATE WAIT 5",
+            "SELECT * FROM t FOR UPDATE SKIP LOCKED",
+            "SELECT * FROM t FOR UPDATE OF t",
+        ] {
+            assert!(check(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT * FROM t FOR SHARE",
+            "SELECT * FROM t LOCK IN SHARE MODE",
+            "SELECT 1",
+            "SET autocommit = 0",
+            "BEGIN",
+            "COMMIT",
+            "CREATE TABLE t (a INT)",
+            "ALTER TABLE t ADD COLUMN b INT",
+            "TRUNCATE TABLE t",
+            "USE d",
+            "SHOW WARNINGS",
+        ] {
+            assert!(!check(sql), "{sql}");
+        }
+    }
+
     #[test]
     fn session_statements() {
         assert_eq!(lower("USE `sbtest`").stmt, Statement::Use("sbtest".into()));
-        assert_eq!(lower("BEGIN").stmt, Statement::Begin);
-        assert_eq!(lower("START TRANSACTION READ ONLY").stmt, Statement::Begin);
+        let begin = |mode: &str| {
+            Statement::Begin(Begin {
+                mode: mode.to_owned(),
+            })
+        };
+        assert_eq!(lower("BEGIN").stmt, begin(""));
+        assert_eq!(lower("START TRANSACTION READ ONLY").stmt, begin(""));
+        assert_eq!(
+            lower("START TRANSACTION WITH CONSISTENT SNAPSHOT").stmt,
+            begin("")
+        );
+        assert_eq!(lower("BEGIN PESSIMISTIC").stmt, begin("PESSIMISTIC"));
+        assert_eq!(lower("begin optimistic").stmt, begin("OPTIMISTIC"));
+        let e = err("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (
+                1235,
+                "This version of TiDB doesn't yet support 'AS OF TIMESTAMP (stale reads)'"
+            )
+        );
         assert_eq!(lower("COMMIT").stmt, Statement::Commit);
         assert_eq!(lower("rollback").stmt, Statement::Rollback);
         assert_eq!(
@@ -937,5 +1321,160 @@ mod tests {
         }
         assert_eq!(err("SELEC 1").code, 1064);
         assert_eq!(err("").code, 1065);
+    }
+
+    /// A TiDB error a grammar action appends keeps its code, SQLSTATE and message (Go's
+    /// `util.SyntaxError` passes it through): an unknown charset is 1115, an unknown collation
+    /// 1273; other semantic errors are `ErrParse` (1064).
+    #[test]
+    fn grammar_action_errors_keep_their_code() {
+        let whole = |sql: &str| {
+            let e = err(sql);
+            (e.code, e.state.to_string(), e.message)
+        };
+        assert_eq!(
+            whole("SET NAMES nosuch"),
+            (
+                1115,
+                "42000".to_owned(),
+                "Unknown character set: 'nosuch'".to_owned()
+            )
+        );
+        assert_eq!(
+            whole("SET CHARACTER SET 'nosuch'"),
+            (
+                1115,
+                "42000".to_owned(),
+                "Unknown character set: 'nosuch'".to_owned()
+            )
+        );
+        // Every statement using the rule, not only SET.
+        assert_eq!(
+            whole("SELECT CONVERT('a' USING nosuch)"),
+            (
+                1115,
+                "42000".to_owned(),
+                "Unknown character set: 'nosuch'".to_owned()
+            )
+        );
+        assert_eq!(
+            whole("SELECT _ujis '3F'"),
+            (
+                1115,
+                "42000".to_owned(),
+                "Unsupported character introducer: 'ujis'".to_owned()
+            )
+        );
+        assert_eq!(
+            whole("SELECT 'a' COLLATE nosuch"),
+            (
+                1273,
+                "HY000".to_owned(),
+                "Unknown collation: 'nosuch'".to_owned()
+            )
+        );
+    }
+
+    /// A negative decimal or float SET value keeps its sign (`Datum.ToString` of the negated
+    /// constant).
+    #[test]
+    fn negative_set_values() {
+        let value = |sql: &str| match lower(sql).stmt {
+            Statement::Set(a) => match &a[0] {
+                SetAssignment::SysVar { value, .. } => value.clone(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            value("SET max_execution_time = -1.5"),
+            SetValue::Literal(Literal::Decimal("-1.5".into()))
+        );
+        assert_eq!(
+            value("SET max_execution_time = -2e3"),
+            SetValue::Literal(Literal::Float(-2000.0))
+        );
+    }
+
+    #[test]
+    fn show_variables_lowering() {
+        assert_eq!(
+            lower("SHOW VARIABLES").stmt,
+            Statement::ShowVariables {
+                global: false,
+                like: None,
+                where_: None,
+            }
+        );
+        assert_eq!(
+            lower("SHOW SESSION VARIABLES").stmt,
+            Statement::ShowVariables {
+                global: false,
+                like: None,
+                where_: None,
+            }
+        );
+        assert_eq!(
+            lower("SHOW GLOBAL VARIABLES LIKE 'sql%'").stmt,
+            Statement::ShowVariables {
+                global: true,
+                like: Some(ShowExpr::Literal(Literal::Str("sql%".into()))),
+                where_: None,
+            }
+        );
+        let l = lower("SHOW VARIABLES WHERE Variable_name = ? AND Value <> ''");
+        assert_eq!(l.param_count, 1);
+        let Statement::ShowVariables {
+            where_: Some(w), ..
+        } = l.stmt
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            w,
+            ShowExpr::Binary {
+                op: ShowBinaryOp::And,
+                ..
+            }
+        ));
+        let l = lower("SHOW VARIABLES LIKE ?");
+        assert_eq!(l.param_count, 1);
+        assert_eq!(
+            l.stmt,
+            Statement::ShowVariables {
+                global: false,
+                like: Some(ShowExpr::Param(0)),
+                where_: None,
+            }
+        );
+        // Non-literal vs literal LIKE distinction (Go `ShowBaseExtractor.Extract` ignores `(...)`).
+        assert_eq!(
+            lower("SHOW VARIABLES LIKE ('AUTO%')").stmt,
+            Statement::ShowVariables {
+                global: false,
+                like: Some(ShowExpr::Paren(Box::new(ShowExpr::Literal(Literal::Str(
+                    "AUTO%".into()
+                ))))),
+                where_: None,
+            }
+        );
+
+        // `window_functions: false` allows window-function keywords like `rank` as aliases and rejects `OVER ()`.
+        let wf_off = tidb_parser::ParseOptions {
+            window_functions: false,
+            ..Default::default()
+        };
+        assert!(parse_and_lower_with("SELECT 1 AS rank", &wf_off).is_ok());
+        assert_eq!(
+            parse_and_lower_with("SELECT ROW_NUMBER() OVER ()", &wf_off)
+                .unwrap_err()
+                .code,
+            1064
+        );
+
+        // Other SHOW statements stay 1235.
+        for sql in ["SHOW TABLES", "SHOW DATABASES", "SHOW STATUS"] {
+            assert_eq!(err(sql).code, 1235, "{sql}");
+        }
     }
 }

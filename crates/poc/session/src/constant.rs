@@ -16,11 +16,12 @@ use tidb_sql::ir::Select;
 use tidb_sql::ranges::eval_const;
 
 use crate::router::sql_error;
+use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
+use tidb_base::dbterror::plannererrors::ErrGettingNoopVariable;
 use tidb_base::go_args;
-
-/// Comment returned for `@@version_comment` (shown by the `mysql` CLI banner).
-pub const VERSION_COMMENT: &str =
-    "tidb-rs read-only prototype (Apache License 2.0), MySQL 8.0 compatible";
+use tidb_sessionctx::variable::SysVar;
+use tidb_sessionctx::variable::session::SessionVars;
+use tidb_types::datum::Datum;
 
 /// Session values the constant evaluator reads.
 pub struct ConstEnv<'a> {
@@ -32,65 +33,102 @@ pub struct ConstEnv<'a> {
     pub current_user: &'a str,
     pub connection_id: u64,
     pub have_ssl: &'a str,
-    pub autocommit: bool,
-    /// `@@character_set_results` etc. as set by `SET NAMES`.
-    pub charset: &'a str,
-    pub collation: &'a str,
-    /// `@@last_plan_from_cache` / `@@last_plan_from_binding`: the previous statement's, as
-    /// the router recorded it (VS1 plan §4.5; the PoC's own statements never use a cache).
-    pub last_plan_from_cache: bool,
-    pub last_plan_from_binding: bool,
+    /// The prototype's session variables (`Session::default_session`): the session values its
+    /// `SET`s and the handshake gave them, over the cluster's global values.
+    pub vars: &'a mut SessionVars,
+    /// The statement's warnings (Go's `StmtCtx`).
+    pub warnings: &'a mut Vec<SQLWarn>,
+}
+
+/// Read the string value of `sys_var` for the prototype, honoring test/server overrides
+/// (`version`, `have_ssl`, `have_openssl`) while resolving every other variable from `vars`.
+pub(crate) fn read_sysvar_string(
+    vars: &mut SessionVars,
+    sys_var: &SysVar,
+    server_version: &str,
+    have_ssl: &str,
+    global: bool,
+) -> Result<String, SqlError> {
+    if sys_var.name == "version" && !server_version.is_empty() {
+        return Ok(server_version.to_owned());
+    }
+    if matches!(sys_var.name, "have_ssl" | "have_openssl") && !have_ssl.is_empty() {
+        return Ok(have_ssl.to_owned());
+    }
+    if sys_var.has_none_scope() {
+        return Ok(sys_var.value.clone());
+    }
+    if global {
+        vars.get_global_system_var(sys_var.name)
+            .map_err(|e| sql_error(&e))
+    } else {
+        vars.get_session_or_global_system_var(sys_var.name)
+            .map_err(|e| sql_error(&e))
+    }
+}
+
+/// Check name/scope, emit noop read warning when disabled, and evaluate `@@[scope.]name` to a
+/// typed `Datum` matching Go's `SysVar.GetNativeValType`.
+pub(crate) fn eval_sysvar_datum(
+    vars: &mut SessionVars,
+    name: &str,
+    global: bool,
+    explicit_scope: bool,
+    server_version: &str,
+    have_ssl: &str,
+    warnings: &mut Vec<SQLWarn>,
+) -> Result<Datum, SqlError> {
+    check_system_variable(name, global, explicit_scope)?;
+    let sys_var = tidb_sessionctx::variable::get_sys_var(name)
+        .expect("check_system_variable ensures registered");
+    if sys_var.is_noop && !vars.is_noop_variables_enabled() {
+        warnings.push(SQLWarn {
+            level: WarnLevelWarning.into(),
+            err: ErrGettingNoopVariable.fast_gen_by_args(go_args![sys_var.name.to_owned()]),
+        });
+    }
+    let val = read_sysvar_string(vars, &sys_var, server_version, have_ssl, global)?;
+    let (native, _, _) = sys_var.get_native_val_type(&val);
+    Ok(native)
 }
 
 impl ConstEnv<'_> {
-    /// The few system variables clients read while connecting, with TiDB's defaults and
-    /// result types (Go `SysVar.GetNativeValType`: unsigned and boolean variables are
-    /// LONGLONG, everything else a string in the connection charset).
-    fn sysvar(&self, name: &str) -> Option<(ColumnDef, Value)> {
-        let unsigned = |v: u64| {
-            let col = ColumnDef::new("", ColumnType::LongLong).with_flags(column_flag::UNSIGNED);
-            Some((col, Value::UInt(v)))
-        };
-        let boolean = |v: bool| {
-            Some((
-                ColumnDef::new("", ColumnType::LongLong),
-                Value::Int(i64::from(v)),
-            ))
-        };
-        let string = |v: &str| {
-            let col = ColumnDef::new("", ColumnType::VarString)
-                .with_length(5)
-                .with_decimals(31);
-            Some((col, Value::from(v)))
-        };
-        match name {
-            "version_comment" => string(VERSION_COMMENT),
-            "version" => string(self.server_version),
-            "max_allowed_packet" => unsigned(64 << 20),
-            "wait_timeout" | "interactive_timeout" => unsigned(28800),
-            "net_write_timeout" => unsigned(60),
-            "net_read_timeout" => unsigned(30),
-            "auto_increment_increment" | "auto_increment_offset" => unsigned(1),
-            "autocommit" => boolean(self.autocommit),
-            "last_plan_from_cache" => boolean(self.last_plan_from_cache),
-            "last_plan_from_binding" => boolean(self.last_plan_from_binding),
-            "transaction_read_only" | "tx_read_only" => boolean(false),
-            "lower_case_table_names" => string("2"),
-            "transaction_isolation" | "tx_isolation" => string("REPEATABLE-READ"),
-            "character_set_client" | "character_set_connection" | "character_set_results" => {
-                string(self.charset)
-            }
-            "character_set_server" | "character_set_database" => string("utf8mb4"),
-            "collation_connection" => string(self.collation),
-            "collation_server" | "collation_database" => string("utf8mb4_bin"),
-            "time_zone" | "system_time_zone" => string("SYSTEM"),
-            "have_ssl" | "have_openssl" => string(self.have_ssl),
-            "license" => string("Apache License 2.0"),
-            "sql_mode" => string(
-                "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION",
+    /// The value of `@@[global.]name` and its column, with Go's result types (Go
+    /// `SysVar.GetNativeValType`: unsigned and boolean variables are LONGLONG, everything else
+    /// a string in the connection charset).
+    fn sysvar(&mut self, name: &str, global: bool) -> Result<(ColumnDef, Value), SqlError> {
+        let sys_var = tidb_sessionctx::variable::get_sys_var(name)
+            .expect("check_system_variable ensures registered");
+        let val = read_sysvar_string(
+            self.vars,
+            &sys_var,
+            self.server_version,
+            self.have_ssl,
+            global,
+        )?;
+        let (native, tp, flag) = sys_var.get_native_val_type(&val);
+        Ok(match tp {
+            tidb_base::mysql::TypeLonglong if flag & tidb_base::mysql::UnsignedFlag != 0 => (
+                ColumnDef::new("", ColumnType::LongLong)
+                    .with_flags(column_flag::UNSIGNED | column_flag::BINARY),
+                Value::UInt(native.get_uint64()),
             ),
-            _ => None,
-        }
+            tidb_base::mysql::TypeLonglong => (
+                ColumnDef::new("", ColumnType::LongLong),
+                Value::Int(native.get_int64()),
+            ),
+            _ => {
+                let conn_cs = self.vars.get_system_var("character_set_connection").0;
+                let mut col = ColumnDef::new("", ColumnType::VarString)
+                    .with_length(5)
+                    .with_decimals(31);
+                let cs_id = u16::from(tidb_base::mysql::charset_name_to_id(&conn_cs));
+                if cs_id != 0 {
+                    col.charset = cs_id;
+                }
+                (col, Value::from(val))
+            }
+        })
     }
 
     fn func(&self, name: &str) -> Option<(ColumnDef, Value)> {
@@ -118,7 +156,7 @@ impl ConstEnv<'_> {
         }
     }
 
-    fn item(&self, e: &Expr, params: &[Literal]) -> Result<(ColumnDef, Value), SqlError> {
+    fn item(&mut self, e: &Expr, params: &[Literal]) -> Result<(ColumnDef, Value), SqlError> {
         let unsupported = || SqlError::not_supported("this expression in a SELECT without FROM");
         match e {
             Expr::SysVar {
@@ -127,12 +165,17 @@ impl ConstEnv<'_> {
                 explicit_scope,
             } => {
                 check_system_variable(name, *global, *explicit_scope)?;
-                self.sysvar(name).ok_or_else(|| {
-                    SqlError::not_supported(format!(
-                        "reading system variable '{name}' (the prototype answers only the \
-                         variables clients read while connecting)"
-                    ))
-                })
+                if let Some(sv) = tidb_sessionctx::variable::get_sys_var(name)
+                    && sv.is_noop
+                    && !self.vars.is_noop_variables_enabled()
+                {
+                    // The variable does nothing, append a warning to the statement output.
+                    self.warnings.push(SQLWarn {
+                        level: WarnLevelWarning.into(),
+                        err: ErrGettingNoopVariable.fast_gen_by_args(go_args![sv.name.to_owned()]),
+                    });
+                }
+                self.sysvar(name, *global)
             }
             Expr::Func { name } => self.func(name).ok_or_else(unsupported),
             Expr::Literal(_) | Expr::Param(_) | Expr::Neg(_) => {
@@ -147,7 +190,7 @@ impl ConstEnv<'_> {
     }
 
     /// Evaluates a SELECT without FROM.
-    pub fn select(&self, sel: &Select, params: &[Literal]) -> Result<ResultSet, SqlError> {
+    pub fn select(&mut self, sel: &Select, params: &[Literal]) -> Result<ResultSet, SqlError> {
         if sel.where_.is_some() || !sel.group_by.is_empty() || !sel.order_by.is_empty() {
             return Err(SqlError::not_supported(
                 "WHERE/GROUP BY/ORDER BY in a SELECT without FROM",
@@ -206,7 +249,7 @@ impl ConstEnv<'_> {
 /// Errors go to the client as Go's `writeError` sends them.
 ///
 /// Not done here: the warning Go appends when reading a no-op variable while
-/// `tidb_enable_noop_variables` is off (the prototype keeps no warnings), and the
+/// `tidb_enable_noop_variables` is off ([`ConstEnv`]'s caller appends it), and the
 /// `RESTRICTED_VARIABLES_ADMIN` check under security enhanced mode (no SEM on this node).
 // glue: the prototype's stand-in for the name and scope checks of expressionRewriter.rewriteSystemVariable (the function itself is the rewriter's part 2, D09.2, still a stub)
 pub(crate) fn check_system_variable(
@@ -298,19 +341,46 @@ mod tests {
 
     use super::*;
 
-    fn env() -> ConstEnv<'static> {
-        ConstEnv {
-            server_version: "8.0.11-TiDB-tidb-rs",
-            current_db: Some("sbtest"),
-            user: "root@127.0.0.1",
-            current_user: "root@%",
-            connection_id: 9,
-            have_ssl: "YES",
-            autocommit: true,
-            charset: "utf8mb4",
-            collation: "utf8mb4_general_ci",
-            last_plan_from_cache: true,
-            last_plan_from_binding: false,
+    /// Go's compiled defaults with the session values a utf8mb4 handshake gives, and the
+    /// statement's warnings.
+    struct Fixture {
+        session: tidb_session::Session,
+        warnings: Vec<SQLWarn>,
+    }
+
+    fn fixture() -> Fixture {
+        let mut session = crate::plan_cache::compiled_defaults_session().unwrap();
+        session
+            .vars_mut()
+            .set_system_var_without_validation("collation_connection", "utf8mb4_general_ci")
+            .unwrap();
+        session.vars_mut().prev_found_in_plan_cache = true;
+        Fixture {
+            session,
+            warnings: Vec::new(),
+        }
+    }
+
+    impl Fixture {
+        fn env(&mut self) -> ConstEnv<'_> {
+            ConstEnv {
+                server_version: "8.0.11-TiDB-tidb-rs",
+                current_db: Some("sbtest"),
+                user: "root@127.0.0.1",
+                current_user: "root@%",
+                connection_id: 9,
+                have_ssl: "YES",
+                vars: self.session.vars_mut(),
+                warnings: &mut self.warnings,
+            }
+        }
+
+        fn run(&mut self, sql: &str) -> Result<ResultSet, SqlError> {
+            let l = tidb_sql::parse_and_lower(sql)?;
+            let Statement::Select(s) = l.stmt else {
+                panic!("{sql}")
+            };
+            self.env().select(&s, &[])
         }
     }
 
@@ -325,18 +395,37 @@ mod tests {
         assert_eq!(rs.rows, vec![vec![Value::Int(1), Value::Int(0)]]);
     }
 
+    /// `@@autocommit` is the session's value (#547: `SET autocommit = 0` is accepted), read
+    /// as Go's `rewriteSystemVariable` reads it; the global value stays.
+    #[test]
+    fn autocommit_is_the_sessions() {
+        let mut f = fixture();
+        let sv = tidb_sessionctx::variable::get_sys_var("autocommit").unwrap();
+        sv.set_session_from_hook(f.session.vars_mut(), "OFF")
+            .unwrap();
+        let r = f
+            .run("SELECT @@autocommit, @@session.autocommit, @@global.autocommit")
+            .unwrap();
+        assert_eq!(r.rows[0], vec![Value::Int(0), Value::Int(0), Value::Int(1)]);
+        assert_eq!(r.columns[0].column_type, ColumnType::LongLong);
+    }
+
     fn run(sql: &str, params: &[Literal]) -> Result<ResultSet, SqlError> {
         let l = tidb_sql::parse_and_lower(sql)?;
         let Statement::Select(s) = l.stmt else {
             panic!("{sql}")
         };
-        env().select(&s, params)
+        fixture().env().select(&s, params)
     }
 
     #[test]
     fn connect_time_queries() {
+        let want_comment = tidb_sessionctx::variable::get_sys_var("version_comment")
+            .unwrap()
+            .value
+            .clone();
         let r = run("select @@version_comment limit 1", &[]).unwrap();
-        assert_eq!(r.rows, vec![vec![Value::from(VERSION_COMMENT)]]);
+        assert_eq!(r.rows, vec![vec![Value::from(want_comment)]]);
         assert_eq!(r.columns[0].name, "@@version_comment");
         let r = run("SELECT DATABASE(), USER() LIMIT 1", &[]).unwrap();
         assert_eq!(r.columns[1].name, "USER()");
@@ -347,8 +436,17 @@ mod tests {
         let r = run("SELECT @@max_allowed_packet, @@autocommit", &[]).unwrap();
         assert_eq!(r.rows[0], vec![Value::UInt(64 << 20), Value::Int(1)]);
         assert!(r.columns[0].is_unsigned());
+        assert_eq!(
+            r.columns[0].flags,
+            column_flag::UNSIGNED | column_flag::BINARY
+        );
         let r = run("SELECT @@collation_connection", &[]).unwrap();
         assert_eq!(r.rows[0][0], Value::from("utf8mb4_general_ci"));
+        // Go sets `have_ssl` = "YES" with TypeBool, and `GetNativeValType` calls
+        // `tidb_opt_on("YES")` -> 0 (while `SHOW VARIABLES` returns "YES").
+        let r = run("SELECT @@have_ssl", &[]).unwrap();
+        assert_eq!(r.columns[0].column_type, ColumnType::LongLong);
+        assert_eq!(r.rows[0][0], Value::Int(0));
         assert_eq!(run("SELECT @@no_such_var", &[]).unwrap_err().code, 1193);
     }
 
@@ -363,6 +461,10 @@ mod tests {
     /// scope is read with any scope; an unknown one is 1193, a removed one 8136.
     #[test]
     fn system_variable_name_and_scope_checks() {
+        let want_comment = tidb_sessionctx::variable::get_sys_var("version_comment")
+            .unwrap()
+            .value
+            .clone();
         assert_eq!(
             err("SELECT @@global.warning_count"),
             (
@@ -421,71 +523,40 @@ mod tests {
         .unwrap();
         assert_eq!(
             r.rows[0],
-            vec![Value::from(VERSION_COMMENT), Value::from(VERSION_COMMENT)]
+            vec![Value::from(want_comment.clone()), Value::from(want_comment)]
         );
-        // Session-only without a scope, global and session with either.
+        // Session-only without a scope, global and session with either, and live variables.
         let r = run(
-            "SELECT @@last_plan_from_cache, @@global.autocommit, @@session.autocommit",
+            "SELECT @@last_plan_from_cache, @@global.autocommit, @@session.autocommit, \
+             @@warning_count, @@div_precision_increment",
             &[],
         )
         .unwrap();
-        assert_eq!(r.rows[0], vec![Value::Int(1), Value::Int(1), Value::Int(1)]);
-        // A known variable the prototype does not answer is not supported (it was 1193).
         assert_eq!(
-            err("SELECT @@warning_count"),
-            (
-                1235,
-                "42000",
-                "This version of TiDB doesn't yet support 'reading system variable \
-                 'warning_count' (the prototype answers only the variables clients read \
-                 while connecting)'"
-                    .to_owned()
-            )
+            r.rows[0],
+            vec![
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(1),
+                Value::from("0"),
+                Value::UInt(4),
+            ]
         );
     }
 
-    /// Every variable the prototype answers is a Go system variable, so the checks above
-    /// never reject one of them as unknown.
+    /// Every Go system variable is readable without error or panic.
     #[test]
-    fn answered_variables_are_go_system_variables() {
-        for name in [
-            "version_comment",
-            "version",
-            "max_allowed_packet",
-            "wait_timeout",
-            "interactive_timeout",
-            "net_write_timeout",
-            "net_read_timeout",
-            "auto_increment_increment",
-            "auto_increment_offset",
-            "autocommit",
-            "last_plan_from_cache",
-            "last_plan_from_binding",
-            "transaction_read_only",
-            "tx_read_only",
-            "lower_case_table_names",
-            "transaction_isolation",
-            "tx_isolation",
-            "character_set_client",
-            "character_set_connection",
-            "character_set_results",
-            "character_set_server",
-            "character_set_database",
-            "collation_connection",
-            "collation_server",
-            "collation_database",
-            "time_zone",
-            "system_time_zone",
-            "have_ssl",
-            "have_openssl",
-            "license",
-            "sql_mode",
-        ] {
-            assert!(env().sysvar(name).is_some(), "{name}");
-            assert!(
-                tidb_sessionctx::variable::get_sys_var(name).is_some(),
-                "{name}"
-            );
+    fn all_go_system_variables_are_readable() {
+        let mut f = fixture();
+        for sv in tidb_sessionctx::variable::get_sys_vars() {
+            f.env().sysvar(sv.name, false).unwrap_or_else(|e| {
+                panic!("session read failed for {}: {e:?}", sv.name);
+            });
+            if sv.has_global_scope() || sv.has_instance_scope() || sv.has_none_scope() {
+                f.env().sysvar(sv.name, true).unwrap_or_else(|e| {
+                    panic!("global read failed for {}: {e:?}", sv.name);
+                });
+            }
         }
     }
 
@@ -511,5 +582,55 @@ mod tests {
         assert_eq!(run("SELECT c", &[]).unwrap_err().code, 1054);
         assert_eq!(run("SELECT *", &[]).unwrap_err().code, 1096);
         assert_eq!(run("SELECT 1 WHERE 1 = 1", &[]).unwrap_err().code, 1235);
+    }
+
+    /// What connectors read while connecting comes from the session variables, typed as Go
+    /// types it (`GetNativeValType`): booleans and unsigned integers are LONGLONG, the rest
+    /// strings.
+    #[test]
+    fn connector_reads_come_from_the_session_variables() {
+        let mut f = fixture();
+        let r = f
+            .run(
+                "SELECT @@init_connect, @@sql_select_limit, @@foreign_key_checks, \
+                 @@group_concat_max_len, @@system_time_zone, @@global.sql_mode",
+            )
+            .unwrap();
+        assert_eq!(
+            r.rows[0],
+            vec![
+                Value::from(""),
+                Value::UInt(u64::MAX),
+                Value::Int(1),
+                Value::UInt(1024),
+                Value::from("CST"),
+                Value::from(
+                    "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,\
+                     ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION"
+                ),
+            ]
+        );
+        assert!(r.columns[1].is_unsigned());
+        assert_eq!(r.columns[2].column_type, ColumnType::LongLong);
+        assert_eq!(r.columns[4].column_type, ColumnType::VarString);
+        // A session value written through the session variables is read back.
+        f.session
+            .vars_mut()
+            .set_system_var("foreign_key_checks", "OFF")
+            .unwrap();
+        let r = f.run("SELECT @@foreign_key_checks").unwrap();
+        assert_eq!(r.rows[0], vec![Value::Int(0)]);
+        assert!(f.warnings.is_empty());
+    }
+
+    /// Go's `rewriteSystemVariable` warns when a noop variable is read
+    /// (`ErrGettingNoopVariable`) only when `tidb_enable_noop_variables` is OFF; it is ON by
+    /// default, so a connector's read of a noop variable has no warning.
+    #[test]
+    fn reading_a_noop_variable_with_the_defaults() {
+        let mut f = fixture();
+        let r = f.run("SELECT @@query_cache_type").unwrap();
+        assert_eq!(r.rows[0], vec![Value::from("OFF")]);
+        assert!(f.warnings.is_empty());
     }
 }

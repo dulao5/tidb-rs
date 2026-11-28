@@ -26,7 +26,9 @@ pub mod constant;
 pub mod plan_cache;
 pub mod privilege;
 pub mod router;
+mod show;
 pub mod timing;
+mod txn;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -37,6 +39,7 @@ use std::time::Instant;
 use poc_domain::Admission;
 use poc_domain::ResultCheck;
 use poc_domain::SchemaSync;
+use poc_domain::StartTsGuard;
 use poc_domain::StmtGuard;
 use poc_executor::ExecContext;
 use poc_kv::KvClient;
@@ -77,6 +80,9 @@ use crate::router::Router;
 use crate::timing::Kind;
 use crate::timing::Phase;
 use crate::timing::Timer;
+use crate::txn::PocTxn;
+use crate::txn::StmtTs;
+use crate::txn::TxnEnd;
 
 /// State shared by all sessions.
 pub struct Shared {
@@ -111,6 +117,8 @@ pub struct Factory {
     /// on the PoC (step 0, "global variables not loaded"); with `off`, the plan-cache
     /// decision uses the compiled defaults.
     new_globals: Option<Arc<tidb_systable::sysvar_cache::SysVarCache>>,
+    /// Shared snapshot of `mysql.tidb` (`tidb_gc_*`), updated alongside `new_globals`.
+    tidb_table: Option<Arc<parking_lot::RwLock<HashMap<String, String>>>>,
 }
 
 impl Factory {
@@ -120,6 +128,7 @@ impl Factory {
             new_stack: NewStackMode::Off,
             new_store: None,
             new_globals: None,
+            tidb_table: None,
         }
     }
 
@@ -146,6 +155,15 @@ impl Factory {
         cache: Arc<tidb_systable::sysvar_cache::SysVarCache>,
     ) -> Factory {
         self.new_globals = Some(cache);
+        self
+    }
+
+    /// Attach the synced `mysql.tidb` snapshot (`tidb_gc_*`) for both stacks.
+    pub fn with_tidb_table(
+        mut self,
+        tidb_table: Arc<parking_lot::RwLock<HashMap<String, String>>>,
+    ) -> Factory {
+        self.tidb_table = Some(tidb_table);
         self
     }
 
@@ -229,6 +247,7 @@ impl SessionFactory for Factory {
         let mut session = Session {
             shared: self.shared.clone(),
             current_db: None,
+            conn_db: None,
             user: format!("{}@{host}", info.user),
             current_user: format!("{auth_user}@{auth_host}"),
             auth_user: auth_user.clone(),
@@ -242,7 +261,17 @@ impl SessionFactory for Factory {
             stmts: HashMap::new(),
             warnings: Vec::new(),
             default_vars: None,
+            // Go's `session.SetCollation` at the handshake (`SetSystemVarWithoutValidation`).
+            session_values: router::sync::SET_NAMES_VARIABLES
+                .iter()
+                .map(|v| ((*v).to_owned(), Some(charset.to_owned())))
+                .chain([(
+                    "collation_connection".to_owned(),
+                    Some(collation.to_owned()),
+                )])
+                .collect(),
             globals: self.new_globals.clone(),
+            tidb_table: self.tidb_table.clone(),
             default_vars_loaded: false,
             timer: Timer::default(),
             mdl: None,
@@ -250,6 +279,11 @@ impl SessionFactory for Factory {
             router: None,
             prev_stmt: router::LastStmtInfo::default(),
             set_applied: 0,
+            txn: None,
+            reopen: Reopen {
+                factory: self.clone(),
+                info: info.clone(),
+            },
         };
         if self.new_stack != NewStackMode::Off {
             let domain = self
@@ -257,7 +291,7 @@ impl SessionFactory for Factory {
                 .sync
                 .as_ref()
                 .and_then(|s| s.ported_domain().cloned());
-            let mut new = Box::new(router::newstack::NewSession::new(
+            let mut new = Box::new(router::newstack::NewSession::with_globals(
                 domain,
                 self.new_store.clone(),
                 self.shared.kv.exec_pool(),
@@ -266,7 +300,14 @@ impl SessionFactory for Factory {
                 self.new_globals
                     .clone()
                     .unwrap_or_else(|| Arc::new(tidb_systable::sysvar_cache::SysVarCache::new())),
+                self.tidb_table.clone(),
             ));
+            new.set_min_start_ts_tracker(
+                self.shared
+                    .sync
+                    .as_ref()
+                    .map(|s| Arc::clone(s.min_start_ts_tracker())),
+            );
             if let Some(pm) = privilege_manager {
                 let ns = router::NewStack::session_mut(&mut *new);
                 ns.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
@@ -298,6 +339,10 @@ pub struct Session {
     shared: Arc<Shared>,
     /// Current database as given to `USE` (Go `CurrentDB`).
     current_db: Option<String>,
+    /// The connection's database (Go `clientConn.dbname`): set only by the handshake and
+    /// `COM_INIT_DB` when their `USE` succeeds (`conn.go:641, 1502`), never by a SQL `USE`.
+    /// `COM_RESET_CONNECTION` restores this one (`conn.go:2693-2694`).
+    conn_db: Option<String>,
     user: String,
     current_user: String,
     auth_user: String,
@@ -320,14 +365,24 @@ pub struct Session {
     /// one the prototype reports. Cleared when a statement other than SHOW WARNINGS / SHOW
     /// ERRORS starts, as Go's `ResetContextOfStmt` does.
     warnings: Vec<SQLWarn>,
-    /// A session with the cluster's global values (Go's default variables until the sysvar
-    /// cache is built): with `--new-stack=off` (no router, no new session), the input of a
-    /// PREPARE's plan-cache decision ([`plan_cache`]); in every mode, the session the
-    /// prototype's `SET` validates its values against. Made at the first PREPARE or SET.
+    /// The prototype's session variables, over the cluster's global values (Go's default
+    /// variables until the sysvar cache is built): with `--new-stack=off` (no router, no new
+    /// session), the input of a PREPARE's plan-cache decision ([`plan_cache`]); in every
+    /// mode, the session the prototype's `SET` validates its values against and writes them
+    /// into, and the one `@@name` reads ([`constant`]). Made at the first statement that
+    /// needs it.
     default_vars: Option<Box<tidb_session::Session>>,
+    /// The session values the prototype gave its session variables (the handshake's charset,
+    /// the `SET`s it accepted), in order, last write per variable: `default_session` writes
+    /// them again (Go's `SetSystemVarWithoutValidation`) when it makes `default_vars` anew
+    /// once the cluster's global values are loaded. `None`: the variable's global value
+    /// (`SET x = DEFAULT`, Go's `getVarValue`), read again from the cluster's globals then.
+    session_values: Vec<SessionValue>,
     /// The sysvar cache `default_vars` takes the cluster's global values from (the
     /// factory's; D06.5 spec §8).
     globals: Option<Arc<tidb_systable::sysvar_cache::SysVarCache>>,
+    /// Shared snapshot of `mysql.tidb` (`tidb_gc_*`), updated alongside `globals`.
+    tidb_table: Option<Arc<parking_lot::RwLock<HashMap<String, String>>>>,
     /// `default_vars` holds the cluster's global values (not the compiled defaults).
     default_vars_loaded: bool,
     /// Phase timing (`timing`), off by default.
@@ -342,6 +397,19 @@ pub struct Session {
     /// How many assignments of the current statement's `SET` were applied (`run_set`); 0 for
     /// any other statement.
     set_applied: usize,
+    /// How to open this session anew (`COM_RESET_CONNECTION`).
+    reopen: Reopen,
+    /// The read-only transaction the session is in (`BEGIN`, or `autocommit = 0` after a
+    /// statement took a start ts; Go's `InTxn`), D05.4 spec §6.
+    txn: Option<PocTxn>,
+}
+
+/// What `COM_RESET_CONNECTION` opens a new session with (Go's `handleResetConnection` calls
+/// `OpenCtx` with the connection's id, capability and collation, then
+/// `AuthWithoutVerification` for the same user).
+struct Reopen {
+    factory: Factory,
+    info: ConnectionInfo,
 }
 
 /// A statement the prototype prepared.
@@ -361,6 +429,7 @@ struct StmtMetrics {
     /// A statement got past parsing; cleared once recorded.
     active: bool,
     stmt_type: Option<StmtType>,
+    show_warnings: bool,
     parse: Duration,
     /// Planning time (a `Cell`: `plan` takes `&self`).
     compile: Cell<Duration>,
@@ -409,10 +478,10 @@ pub(crate) fn stmt_type(stmt: &Statement) -> StmtType {
         Statement::Select(_) => StmtType::Select,
         Statement::Use(_) => StmtType::Use,
         Statement::Set(_) => StmtType::Set,
-        Statement::Begin => StmtType::Begin,
+        Statement::Begin(_) => StmtType::Begin,
         Statement::Commit => StmtType::Commit,
         Statement::Rollback => StmtType::Rollback,
-        Statement::ShowWarnings { .. } => StmtType::Show,
+        Statement::ShowWarnings { .. } | Statement::ShowVariables { .. } => StmtType::Show,
     }
 }
 
@@ -436,8 +505,38 @@ fn count_expensive(plan: &tidb_sql::Plan) {
     }
 }
 
-fn kv_error(e: impl std::fmt::Display) -> SqlError {
-    SqlError::unknown(e.to_string())
+trait KvSqlError {
+    fn into_sql_error(self) -> SqlError;
+}
+
+impl KvSqlError for poc_kv::Error {
+    fn into_sql_error(self) -> SqlError {
+        match self.as_tidb_error() {
+            Some(err) => SqlError::from_tidb_error(err),
+            None => SqlError::unknown(self.to_string()),
+        }
+    }
+}
+
+impl KvSqlError for tidb_meta::Error {
+    fn into_sql_error(self) -> SqlError {
+        match self.as_kv_error().and_then(poc_kv::Error::as_tidb_error) {
+            Some(err) => SqlError::from_tidb_error(err),
+            None => SqlError::unknown(self.to_string()),
+        }
+    }
+}
+
+fn kv_error(e: impl KvSqlError) -> SqlError {
+    e.into_sql_error()
+}
+
+/// The read ts of a statement the prototype reads at ([`Session::read_at`]).
+enum ReadTs {
+    /// An autocommit statement's start ts, requested before planning and waited for after.
+    Future(TsFuture),
+    /// A transaction's read ts (D05.4 spec §6.4), already known.
+    At(u64),
 }
 
 /// A start timestamp requested from PD ahead of the point where it is needed (Go's
@@ -482,89 +581,88 @@ fn ok() -> Response {
     Response::Ok(OkInfo::default())
 }
 
-fn not_in_txn(what: &str) -> SqlError {
-    SqlError::not_supported(format!(
-        "{what}: explicit transactions are not supported by the read-only node (every \
-         statement runs in autocommit mode)"
-    ))
+/// The 1792 of a write or a locking read in a transaction (or with `autocommit = 0`) on the
+/// read-only node (N11 D8, approved in #146; D05.4 spec §6.2): Go's
+/// `ErrCantExecuteInReadOnlyTransaction` code, message and SQLSTATE `25006`. Go defines the
+/// code but never raises it, so no Go error class registers it and `terror.ToSQLError` would
+/// send a TiDB error with it as 1105; like a boundary stub's 1235, it is tidb-rs's own error
+/// and goes to the client as a MySQL error (Go's `writeError` sends a `*mysql.SQLError` as is).
+// glue: N11 D8 (writes and locking reads in a transaction are rejected), the client error
+pub(crate) fn read_only_txn_error() -> SqlError {
+    let code = tidb_base::mysql::ErrCantExecuteInReadOnlyTransaction;
+    // Go's `mysql.NewErr(mysql.ErrCantExecuteInReadOnlyTransaction)`.
+    let m = tidb_base::mysql::new_err(code, vec![]);
+    SqlError::new(m.code, String::from_utf8_lossy(&m.message).into_owned())
 }
 
-/// The fence of explicit transactions (`specs/exceptions/fences.md`): the read-only node runs
-/// every statement in autocommit mode, so BEGIN / START TRANSACTION, COMMIT and ROLLBACK answer
-/// 1235. `None` for any other statement.
-fn txn_fence(stmt: &Statement) -> Option<SqlError> {
-    match stmt {
-        Statement::Begin => Some(not_in_txn("BEGIN/START TRANSACTION")),
-        Statement::Commit => Some(not_in_txn("COMMIT")),
-        Statement::Rollback => Some(not_in_txn("ROLLBACK")),
-        _ => None,
-    }
-}
-
-/// `SET autocommit = value`, after Go's validation turned the value into `ON` / `OFF`
-/// ([`validated_session_value`]): on is accepted, off is the explicit-transaction fence
-/// (1235). A value the prototype cannot evaluate (an expression, a float or decimal literal)
-/// is not supported (1235).
-fn autocommit_fence(normalized: Option<&str>) -> Result<(), SqlError> {
-    match normalized {
-        Some(v) if v == tidb_sessionctx::variable::Off => Err(not_in_txn("autocommit=0")),
-        Some(_) => Ok(()),
-        None => Err(SqlError::not_supported("this SET value")),
-    }
-}
-
-/// `SET name = value` of a session variable as Go's `SessionVars.SetSystemVar` checks it before
-/// storing it: `SysVar.Validate` with the session scope (the ported sysvar layer, D05.1), on
-/// the text Go's `SetExecutor.getVarValue` makes of the value ([`router::sync::value_text`]).
-/// Returns the normalized value (`ON` / `OFF` for a boolean, the formatted `sql_mode`, ...),
-/// or the validation error as Go's `writeError` sends it: for example `SET autocommit = 'abc'`
-/// is `1231 (42000) Variable 'autocommit' can't be set to the value of 'abc'`, and
-/// `SET sql_mode = 'NOSUCHMODE'` is `1105 (HY000)` with the text of the parser's
-/// `ErrWrongValueForVar` (`mysql.NewErr` is not a TiDB error). `None` when the prototype
-/// cannot make the text (an expression, a float or decimal literal).
-///
-/// The SET executor (`SetExecutor.setSysVariable`) is D12.12 and not ported: the prototype
-/// runs SET, so the validation runs here, against `vars`: the session `Session::default_session`
-/// makes with the cluster's global values (the loader's sysvar cache, D06.5 spec §8), or the
-/// compiled defaults while the cache is not built yet. Validations that read another
-/// variable (`tidb_skip_isolation_level_check` for `transaction_isolation`,
-/// `tidb_enable_noop_functions` for `transaction_read_only`) read the cluster's value, as Go's
-/// session does; the prototype accepts no session SET of those switches, so the session value
-/// is the global one. Warnings a validation appends (a truncated number) are dropped: the only
-/// warning the prototype reports is the plan cache's (`Session::warnings`).
-// glue: the validation step of SetExecutor.setSysVariable → SessionVars.SetSystemVar (D12.12) on the prototype's SET
-fn validated_session_value(
+/// Go's `SetExecutor.setCharset(cs, co, isSetName)` (`set.go:257`) for `SET NAMES` and
+/// `SET CHARACTER SET` on the prototype: `cs` is the charset the parser already checked
+/// (`CharsetName`: `SET NAMES nosuch` is the parser's 1115) or `None` for DEFAULT
+/// (`mysql.DefaultCharset`), `co` the `COLLATE` name. Without a collation, utf8mb4 takes the
+/// session's `default_collation_for_utf8mb4` and any other charset its default collation.
+/// A collation is looked up as Go's `collate.GetCollationByName` does (1273 for an unknown
+/// one) and must belong to `cs` (`ErrCollationCharsetMismatch`, 1253). Returns the charset,
+/// the collation and the variables Go then writes with `SessionVars.SetSystemVar`.
+// glue: SetExecutor.setCharset (D12.12) on the prototype's SET NAMES / SET CHARACTER SET
+fn set_charset(
     vars: &mut tidb_sessionctx::variable::session::SessionVars,
-    name: &str,
-    value: &SetValue,
-) -> Result<Option<String>, SqlError> {
-    let Some(text) = router::sync::value_text(vars, name, value) else {
-        return Ok(None);
+    cs: Option<&str>,
+    co: Option<&str>,
+    is_set_name: bool,
+) -> Result<(String, String, Vec<VarWrite>), SqlError> {
+    let err = |e: tidb_base::Error| router::sql_error(&e);
+    let cs = cs.unwrap_or(tidb_base::mysql::DefaultCharset).to_owned();
+    let co = match co.filter(|c| !c.is_empty()) {
+        None if cs == tidb_base::mysql::UTF8MB4Charset => {
+            vars.default_collation_for_utf8mb4.clone()
+        }
+        None => tidb_parser::gocharset::get_default_collation(&cs).map_err(err)?,
+        Some(co) => {
+            let coll = tidb_types::collate::get_collation_by_name(co).map_err(err)?;
+            if coll.charset_name != cs {
+                return Err(err(tidb_parser::gocharset::ErrCollationCharsetMismatch
+                    .gen_with_stack_by_args(tidb_base::go_args![
+                        coll.name.clone(),
+                        cs
+                    ])));
+            }
+            coll.name.clone()
+        }
     };
-    let Some(sys_var) = tidb_sessionctx::variable::get_sys_var(name) else {
-        return Err(router::sql_error(
-            &tidb_sessionctx::variable::error::ErrUnknownSystemVar
-                .gen_with_stack_by_args(tidb_base::go_args![name.to_owned()]),
-        ));
-    };
-    let warnings = i64::from(vars.stmt_ctx().warning_count());
-    let (normalized, validated) =
-        sys_var.validate(vars, &text, tidb_sessionctx::variable::ScopeSession);
-    vars.stmt_ctx().truncate_warnings(warnings);
-    validated.map_err(|e| router::sql_error(&e))?;
-    Ok(Some(normalized))
-}
-
-fn set_string(v: &SetValue) -> Option<Option<String>> {
-    match v {
-        SetValue::Literal(Literal::Str(s)) | SetValue::Ident(s) => Some(Some(s.to_lowercase())),
-        SetValue::Literal(Literal::Null) => Some(None),
-        _ => None,
+    let mut writes = Vec::new();
+    if is_set_name {
+        for v in router::sync::SET_NAMES_VARIABLES {
+            writes.push(VarWrite::Checked(v, cs.clone()));
+        }
+        writes.push(VarWrite::Checked("collation_connection", co.clone()));
+        return Ok((cs, co, writes));
     }
+    // Set charset statement, see also https://dev.mysql.com/doc/refman/8.0/en/set-character-set.html.
+    for v in router::sync::SET_CHARSET_VARIABLES {
+        writes.push(VarWrite::Checked(v, cs.clone()));
+    }
+    let cs_db = vars
+        .get_global_system_var("character_set_database")
+        .map_err(err)?;
+    let co_db = vars
+        .get_global_system_var("collation_database")
+        .map_err(err)?;
+    writes.push(VarWrite::Checked("character_set_connection", cs_db));
+    writes.push(VarWrite::Checked("collation_connection", co_db));
+    Ok((cs, co, writes))
 }
 
-/// Session variables accepted and ignored: they do not change the results of anything this
-/// node runs.
+/// The charsets the prototype converts results to (`SET NAMES`, `SET CHARACTER SET`): any
+/// other charset Go knows is not supported.
+fn prototype_charset(cs: &str) -> bool {
+    matches!(cs, "utf8mb4" | "utf8" | "binary" | "latin1" | "ascii")
+}
+
+/// Session variables the prototype accepts in a session `SET` and keeps in its session
+/// variables (so `@@name` reads them back) without anything else to do: they are provably
+/// result-neutral for anything this node executes on the PoC path, and the router syncs them
+/// into the new session ([`router::sync::SYNCED_SYSVARS`]), which applies them with Go's
+/// semantics.
 const IGNORED_SYSVARS: &[&str] = &[
     "wait_timeout",
     "interactive_timeout",
@@ -576,11 +674,47 @@ const IGNORED_SYSVARS: &[&str] = &[
     "tx_read_only",
     "time_zone",
     "max_execution_time",
+    // Connect-time SETs of drivers and pools (#505). Only DML/DDL or unported functions read these.
+    "sql_safe_updates",
+    "foreign_key_checks",
+    "unique_checks",
+    "innodb_lock_wait_timeout",
+    "group_concat_max_len",
+    // Safe/validated switches explicitly allowed on PoC and synced into the new session (#541).
+    "div_precision_increment",
+    "tidb_enable_noop_functions",
+    "tidb_skip_isolation_level_check",
+    "tidb_enable_prepared_plan_cache",
 ];
 
+/// `sql_select_limit`'s default (`math.MaxUint64`): no limit, the only value the prototype
+/// accepts (Go's `buildSelect` adds a Limit for any other value; the prototype has none).
+const NO_SELECT_LIMIT: &str = "18446744073709551615";
+
 impl Session {
-    fn const_env(&self) -> ConstEnv<'_> {
-        ConstEnv {
+    /// Syncs the prototype's live connection fields (`connection_id`, `current_db`,
+    /// `prev_stmt`) onto `default_session`'s `SessionVars` before reading system variables.
+    fn sync_poc_context_to_default_vars(&mut self) -> Result<(), SqlError> {
+        let connection_id = self.connection_id;
+        let current_db = self.current_db.clone().unwrap_or_default();
+        let prev_stmt = self.prev_stmt.clone();
+        let vars = self.default_session()?.vars_mut();
+        vars.connection_id = connection_id;
+        vars.current_db = current_db;
+        prev_stmt.apply_to(vars);
+        Ok(())
+    }
+
+    /// A SELECT without FROM ([`constant`]), over the prototype's session variables; the
+    /// warnings it appends go to the statement's.
+    fn const_select(&mut self, sel: &Select, params: &[Literal]) -> Result<ResultSet, SqlError> {
+        self.sync_poc_context_to_default_vars()?;
+        let vars = self
+            .default_vars
+            .as_deref_mut()
+            .expect("made by default_session")
+            .vars_mut();
+        let mut env = ConstEnv {
             server_version: &self.shared.server_version,
             current_db: self.current_db.as_deref(),
             user: &self.user,
@@ -591,12 +725,46 @@ impl Session {
             } else {
                 "DISABLED"
             },
-            autocommit: true,
-            charset: &self.charset,
-            collation: &self.collation,
-            last_plan_from_cache: self.prev_stmt.plan_from_cache,
-            last_plan_from_binding: self.prev_stmt.plan_from_binding,
+            vars,
+            warnings: &mut self.warnings,
+        };
+        env.select(sel, params)
+    }
+
+    /// `SHOW [GLOBAL|SESSION] VARIABLES [LIKE ... | WHERE ...]` over live `SessionVars` and
+    /// cluster globals.
+    fn show_variables_stmt(
+        &mut self,
+        global: bool,
+        like: Option<&tidb_sql::ir::ShowExpr>,
+        where_: Option<&tidb_sql::ir::ShowExpr>,
+        params: &[Literal],
+    ) -> Result<ResultSet, SqlError> {
+        self.sync_poc_context_to_default_vars()?;
+        let vars = self
+            .default_vars
+            .as_deref_mut()
+            .expect("made by default_session")
+            .vars_mut();
+        let have_ssl = if self.shared.tls_enabled {
+            "YES"
+        } else {
+            "DISABLED"
+        };
+        let mut rs = show::show_variables(
+            vars,
+            global,
+            like,
+            where_,
+            params,
+            &self.shared.server_version,
+            have_ssl,
+            &mut self.warnings,
+        )?;
+        for c in &mut rs.columns {
+            apply_result_charset(c, self.results_charset.as_deref());
         }
+        Ok(rs)
     }
 
     /// Whether statements may currently run in synced mode (no early TSO is requested then).
@@ -620,10 +788,18 @@ impl Session {
         Ok(self.begin_read().await?.1)
     }
 
+    fn track_start_ts(&self, start_ts: u64) -> Option<StartTsGuard> {
+        self.shared
+            .sync
+            .as_ref()
+            .and_then(|s| s.min_start_ts_tracker().register(start_ts))
+    }
+
     /// A start timestamp and the schema visible at it.
     async fn begin_read(&mut self) -> Result<(u64, Arc<InfoSchema>), SqlError> {
         let ts = self.shared.kv.current_ts().await.map_err(kv_error)?;
         self.timer.mark(Phase::Tso);
+        let _ts_guard = self.track_start_ts(ts);
         let is = self
             .shared
             .schema
@@ -643,6 +819,7 @@ impl Session {
         ts: Option<TsFuture>,
     ) -> Result<Response, SqlError> {
         let mut r = self.run_stmt(lowered, params, ts).await;
+        self.stmt.show_warnings = matches!(lowered.stmt, Statement::ShowWarnings { .. });
         let n = u16::try_from(self.warnings.len()).unwrap_or(u16::MAX);
         match &mut r {
             Ok(Response::ResultSet(rs)) => rs.warnings = n,
@@ -671,20 +848,40 @@ impl Session {
         match &lowered.stmt {
             Statement::Select(sel) => self.select(sel, params, ts).await.map(Response::ResultSet),
             Statement::Use(db) => {
-                self.use_db(db).await?;
+                // SQL `USE` changes only `current_db` (Go `CurrentDB`), not `conn_db` (Go
+                // `cc.dbname`), and `run()` already records `StmtType::Use`.
+                self.use_db_inner(db).await?;
                 Ok(ok())
             }
             Statement::Set(assignments) => {
                 self.set(assignments)?;
                 Ok(ok())
             }
-            Statement::Begin | Statement::Commit | Statement::Rollback => {
-                Err(txn_fence(&lowered.stmt).unwrap_or_else(|| not_in_txn("this statement")))
+            Statement::Begin(b) => {
+                self.begin(&b.mode).await?;
+                Ok(ok())
+            }
+            // Go's `executeCommit` / `executeRollback` and `autoCommitAfterStmt`: the
+            // transaction ends; outside one nothing happens.
+            Statement::Commit => {
+                self.end_txn(TxnEnd::Commit);
+                Ok(ok())
+            }
+            Statement::Rollback => {
+                self.end_txn(TxnEnd::Rollback);
+                Ok(ok())
             }
             Statement::ShowWarnings { errors } => Ok(Response::ResultSet(warnings_result_set(
                 &self.warnings,
                 *errors,
             ))),
+            Statement::ShowVariables {
+                global,
+                like,
+                where_,
+            } => self
+                .show_variables_stmt(*global, like.as_ref(), where_.as_ref(), params)
+                .map(Response::ResultSet),
         }
     }
 
@@ -695,12 +892,39 @@ impl Session {
         ts: Option<TsFuture>,
     ) -> Result<ResultSet, SqlError> {
         if sel.from.is_none() {
-            let mut rs = self.const_env().select(sel, params)?;
+            let mut rs = self.const_select(sel, params)?;
             for c in &mut rs.columns {
                 apply_result_charset(c, self.results_charset.as_deref());
             }
             return Ok(rs);
         }
+        let (plan, rows) = if self.txn_context()? {
+            self.txn_read(sel, params).await?
+        } else {
+            self.autocommit_read(sel, params, ts).await?
+        };
+        count_expensive(&plan);
+        let rows = poc_executor::finish(&plan, rows, self.shared.dag.new_collation_enabled)?;
+        self.timer.mark(Phase::Finish);
+        let mut columns = plan.columns;
+        for c in &mut columns {
+            apply_result_charset(c, self.results_charset.as_deref());
+        }
+        Ok(ResultSet {
+            columns,
+            rows,
+            warnings: 0,
+        })
+    }
+
+    /// A SELECT that reads a table as its own (autocommit) transaction: in synced mode with
+    /// the synced schema, else at a fresh TSO with the schema visible there.
+    async fn autocommit_read(
+        &mut self,
+        sel: &Select,
+        params: &[Literal],
+        ts: Option<TsFuture>,
+    ) -> Result<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>), SqlError> {
         let mut ts = ts;
         let admitted = self
             .shared
@@ -716,28 +940,126 @@ impl Session {
             }
             None => None,
         };
-        let (plan, rows) = match synced {
+        Ok(match synced {
             Some(done) => done,
             None => {
                 let ts = ts.unwrap_or_else(|| TsFuture::request(&self.shared.kv));
-                match self.optimistic_read(sel, params, ts).await? {
-                    Ok(done) => done,
-                    Err((start_ts, raw)) => self.checked_read(sel, params, start_ts, raw).await?,
-                }
+                let (plan, rows, _) = self.read_at(sel, params, ReadTs::Future(ts), None).await?;
+                (plan, rows)
+            }
+        })
+    }
+
+    /// Whether the statement runs in a transaction (D05.4 spec §6): the session is in one, or
+    /// `autocommit` is off (the statement starts one when it takes a read ts).
+    fn txn_context(&mut self) -> Result<bool, SqlError> {
+        if self.txn.is_some() {
+            return Ok(true);
+        }
+        Ok(!self.default_session()?.vars().is_autocommit())
+    }
+
+    /// A SELECT that reads a table in a transaction (D05.4 spec §6.4): at the transaction's
+    /// read ts ([`txn::stmt_ts`]), with the schema visible at that ts and not the synced one;
+    /// no metadata-lock entry (#549), while its `start_ts` is registered in `MinStartTsTracker`
+    /// for `/tidb/server/minstartts/<ddl_id>` reporting (#550). Without a transaction
+    /// (`autocommit = 0`) the statement starts one with the TSO it takes, once it has read: a
+    /// statement that fails does not leave a transaction (spec §6.5, item 4).
+    // glue: the read ts of GetStmtReadTS / ActivateTxn (D05.4 spec §6.1) on the prototype's read
+    async fn txn_read(
+        &mut self,
+        sel: &Select,
+        params: &[Literal],
+    ) -> Result<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>), SqlError> {
+        // `TxnCtx.CreateTime` of a lazy transaction: the context the statement entered.
+        let created = Instant::now();
+        let stmt_ts = txn::stmt_ts(self.txn.as_ref());
+        let (read_ts, mut stmt_guard) = match stmt_ts {
+            StmtTs::Start(ts) => (ts, None),
+            StmtTs::Activate | StmtTs::NewTso => {
+                let ts = TsFuture::request(&self.shared.kv).wait().await?;
+                self.timer.mark(Phase::Tso);
+                let g = self.track_start_ts(ts);
+                (ts, g)
             }
         };
-        count_expensive(&plan);
-        let rows = poc_executor::finish(&plan, rows, self.shared.dag.new_collation_enabled)?;
-        self.timer.mark(Phase::Finish);
-        let mut columns = plan.columns;
-        for c in &mut columns {
-            apply_result_charset(c, self.results_charset.as_deref());
+        let known = self.txn.as_ref().and_then(|t| t.schema_at(read_ts));
+        let (plan, rows, is) = self
+            .read_at(sel, params, ReadTs::At(read_ts), known)
+            .await?;
+        if stmt_ts == StmtTs::Activate {
+            let vars = self.default_session()?.vars();
+            let mode = txn::lazy_txn_mode(&vars.txn_mode);
+            let isolation = vars.isolation_level_for_new_txn();
+            self.txn = Some(PocTxn::new(
+                mode,
+                &isolation,
+                read_ts,
+                created,
+                stmt_guard.take(),
+            ));
         }
-        Ok(ResultSet {
-            columns,
-            rows,
-            warnings: 0,
-        })
+        if let Some(t) = &mut self.txn {
+            t.read_with(read_ts, &is);
+        }
+        drop(stmt_guard);
+        Ok((plan, rows))
+    }
+
+    /// `BEGIN` / `START TRANSACTION` (Go's `executeBegin` → `EnterNewTxn` with
+    /// `EnterNewTxnWithBeginStmt`): the current transaction is committed (a read-only commit
+    /// does nothing), and a new one takes its start ts now. `mode` is `BEGIN PESSIMISTIC` /
+    /// `OPTIMISTIC`, empty for the session's `tidb_txn_mode`. `READ ONLY` needs no check: it
+    /// is always accepted (N11 D8) and every transaction here is read-only.
+    // glue: executeBegin / OnInitialize(EnterNewTxnWithBeginStmt) (D05.4 spec §6.1) on the prototype
+    async fn begin(&mut self, mode: &str) -> Result<(), SqlError> {
+        // `CommitBeforeEnterNewTxn` (BEGIN as the first statement of its context reuses a
+        // transaction only when none is valid).
+        self.end_txn(TxnEnd::Commit);
+        let vars = self.default_session()?.vars();
+        let mode = txn::begin_txn_mode(mode, &vars.txn_mode).to_owned();
+        let isolation = vars.isolation_level_for_new_txn();
+        let created = Instant::now();
+        // `prepareTxnWithOracleTS` + `ActivateTxn`: a failure leaves no transaction (Go's
+        // `EnterNewTxn` rolls back).
+        let start_ts = TsFuture::request(&self.shared.kv).wait().await?;
+        self.timer.mark(Phase::Tso);
+        let ts_guard = self.track_start_ts(start_ts);
+        self.txn = Some(PocTxn::new(&mode, &isolation, start_ts, created, ts_guard));
+        Ok(())
+    }
+
+    /// The session's transaction ends (`COMMIT`, `ROLLBACK`, `BEGIN`, `SET autocommit = 1`
+    /// from off); nothing happens outside one.
+    fn end_txn(&mut self, end: TxnEnd) {
+        if let Some(t) = self.txn.take() {
+            t.end(end);
+        }
+    }
+
+    /// Whether the statement may run in a transaction, without making the session variables:
+    /// only to skip the early TSO request of an autocommit statement (a transaction's
+    /// statements take their own read ts); [`Session::txn_context`] decides.
+    fn maybe_in_txn(&self) -> bool {
+        self.txn.is_some()
+            || self
+                .default_vars
+                .as_ref()
+                .is_some_and(|s| !s.vars().is_autocommit())
+    }
+
+    /// The 1792 of `stmt` if it writes or takes locks in a transaction (D05.4 spec §6.2);
+    /// checked after parsing, before the statement is lowered.
+    fn txn_write_error(&mut self, stmt: &tidb_parser::ast::Stmt) -> Option<SqlError> {
+        if !tidb_sql::ir::writes_in_txn(stmt) {
+            return None;
+        }
+        // An error making the session variables is the statement's own error, reported when
+        // it runs; only `autocommit` is read here.
+        match self.txn_context() {
+            Ok(true) => Some(read_only_txn_error()),
+            Ok(false) | Err(_) => None,
+        }
     }
 
     fn plan(
@@ -804,13 +1126,14 @@ impl Session {
         guard.set_tables(vec![plan.table.id]);
         self.timer.set_kind(Kind::of(&plan));
         self.timer.mark(Phase::Plan);
-        let (mut snapshot, start_ts) = if max_ts_point_get(&plan) {
-            (self.shared.kv.latest_snapshot(), None)
+        let (mut snapshot, start_ts, _ts_guard) = if max_ts_point_get(&plan) {
+            (self.shared.kv.latest_snapshot(), None, None)
         } else {
             let start_ts = TsFuture::request(&self.shared.kv).wait().await?;
             self.stmt.took_ts = true;
             self.timer.mark(Phase::Tso);
-            (self.shared.kv.snapshot(start_ts), Some(start_ts))
+            let ts_guard = self.track_start_ts(start_ts);
+            (self.shared.kv.snapshot(start_ts), Some(start_ts), ts_guard)
         };
         let cx = ExecContext {
             dag: self.shared.dag.clone(),
@@ -832,27 +1155,109 @@ impl Session {
         Ok(Some((plan, rows?)))
     }
 
-    /// Plan with the newest cached schema and read at `start_ts` while checking, concurrently
-    /// and at the same `start_ts`, that this schema is the one visible there. Returns the plan
-    /// and source rows if the check passed (read errors are returned only then), else
-    /// `Err((start_ts, raw version key if read))` for [`Session::checked_read`].
+    /// The statement at `start_ts` with the schema visible there (ADR 0003): with `known`,
+    /// the InfoSchema already found at `start_ts` (a transaction's, D05.4 spec §6.4);
+    /// otherwise plan with the newest cached schema and read while checking, concurrently and
+    /// at the same `start_ts`, that it is the one visible there, and if it is not, plan and
+    /// read again with that one. Returns the plan, the source rows and the schema used.
+    #[allow(clippy::type_complexity)]
+    async fn read_at(
+        &mut self,
+        sel: &Select,
+        params: &[Literal],
+        ts: ReadTs,
+        known: Option<Arc<InfoSchema>>,
+    ) -> Result<
+        (
+            tidb_sql::Plan,
+            Vec<Vec<tidb_distsql::Datum>>,
+            Arc<InfoSchema>,
+        ),
+        SqlError,
+    > {
+        if let Some(is) = known {
+            let start_ts = self.wait_read_ts(ts).await?;
+            let _ts_guard = self.track_start_ts(start_ts);
+            let plan = self.plan(sel, &is, params)?;
+            self.timer.set_kind(Kind::of(&plan));
+            self.timer.mark(Phase::Plan);
+            let rows = self.read_source(&plan, &is, start_ts).await?;
+            return Ok((plan, rows, is));
+        }
+        let mut stmt_guard = None;
+        match self
+            .optimistic_read(sel, params, ts, &mut stmt_guard)
+            .await?
+        {
+            Ok(done) => Ok(done),
+            Err((start_ts, raw)) => self.checked_read(sel, params, start_ts, raw).await,
+        }
+    }
+
+    /// The read ts: a pending TSO is waited for (an autocommit statement's start ts, taken
+    /// while it planned), a known one is used as it is.
+    async fn wait_read_ts(&mut self, ts: ReadTs) -> Result<u64, SqlError> {
+        match ts {
+            ReadTs::At(ts) => Ok(ts),
+            ReadTs::Future(f) => {
+                let ts = f.wait().await?;
+                self.stmt.took_ts = true;
+                self.timer.mark(Phase::Tso);
+                Ok(ts)
+            }
+        }
+    }
+
+    /// The source rows of `plan` (planned with `is`) at `start_ts`.
+    async fn read_source(
+        &mut self,
+        plan: &tidb_sql::Plan,
+        is: &InfoSchema,
+        start_ts: u64,
+    ) -> Result<Vec<Vec<tidb_distsql::Datum>>, SqlError> {
+        let mut snapshot = self.shared.kv.snapshot(start_ts);
+        let cx = ExecContext {
+            dag: self.shared.dag.clone(),
+            schema_version: is.version(),
+        };
+        let rows = poc_executor::read_source(plan, &mut snapshot, &cx).await;
+        self.timer.mark(Phase::KvRead);
+        rows
+    }
+
+    /// Plan with the newest cached schema and read at the read ts while checking,
+    /// concurrently and at the same ts, that this schema is the one visible there. Returns the
+    /// plan, source rows and schema if the check passed (read errors are returned only then),
+    /// else `Err((read ts, raw version key if read))` for [`Session::checked_read`].
     #[allow(clippy::type_complexity)]
     async fn optimistic_read(
         &mut self,
         sel: &Select,
         params: &[Literal],
-        ts: TsFuture,
-    ) -> Result<Result<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>), (u64, Option<i64>)>, SqlError>
-    {
+        ts: ReadTs,
+        stmt_guard: &mut Option<StartTsGuard>,
+    ) -> Result<
+        Result<
+            (
+                tidb_sql::Plan,
+                Vec<Vec<tidb_distsql::Datum>>,
+                Arc<InfoSchema>,
+            ),
+            (u64, Option<i64>),
+        >,
+        SqlError,
+    > {
         let planned = self
             .shared
             .schema
             .candidate()
             .and_then(|is| self.plan(sel, &is, params).ok().map(|plan| (is, plan)));
         self.timer.mark(Phase::Plan);
-        let start_ts = ts.wait().await?;
-        self.stmt.took_ts = true;
-        self.timer.mark(Phase::Tso);
+        let track = matches!(ts, ReadTs::Future(_));
+        let start_ts = self.wait_read_ts(ts).await?;
+        if track {
+            *stmt_guard = self.track_start_ts(start_ts);
+        }
         // No cached schema yet, or planning failed with it (it may not be the right one):
         // take the checked path, which reports genuine planning errors.
         let Some((is, plan)) = planned else {
@@ -870,20 +1275,28 @@ impl Session {
         );
         self.timer.mark(Phase::KvRead);
         match check.map_err(kv_error)? {
-            SchemaCheck::Valid => Ok(Ok((plan, rows?))),
+            SchemaCheck::Valid => Ok(Ok((plan, rows?, is))),
             SchemaCheck::Stale { raw } => Ok(Err((start_ts, raw))),
         }
     }
 
     /// The statement at `start_ts` with the schema visible there, as `begin_read` does
     /// (`raw`: the version key at `start_ts`, if already read).
+    #[allow(clippy::type_complexity)]
     async fn checked_read(
         &mut self,
         sel: &Select,
         params: &[Literal],
         start_ts: u64,
         raw: Option<i64>,
-    ) -> Result<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>), SqlError> {
+    ) -> Result<
+        (
+            tidb_sql::Plan,
+            Vec<Vec<tidb_distsql::Datum>>,
+            Arc<InfoSchema>,
+        ),
+        SqlError,
+    > {
         let schema = &self.shared.schema;
         let is = match raw {
             Some(raw) => schema.info_schema_with_raw(start_ts, raw).await,
@@ -894,14 +1307,8 @@ impl Session {
         let plan = self.plan(sel, &is, params)?;
         self.timer.set_kind(Kind::of(&plan));
         self.timer.mark(Phase::Plan);
-        let mut snapshot = self.shared.kv.snapshot(start_ts);
-        let cx = ExecContext {
-            dag: self.shared.dag.clone(),
-            schema_version: is.version(),
-        };
-        let rows = poc_executor::read_source(&plan, &mut snapshot, &cx).await?;
-        self.timer.mark(Phase::KvRead);
-        Ok((plan, rows))
+        let rows = self.read_source(&plan, &is, start_ts).await?;
+        Ok((plan, rows, is))
     }
 
     fn set(&mut self, assignments: &[SetAssignment]) -> Result<(), SqlError> {
@@ -911,10 +1318,17 @@ impl Session {
             .as_mut()
             .expect("made by default_session")
             .vars_mut();
-        let (charset, collation, results_charset) = (
+        // Go's `autocommit` hook (`sysvar.go:1848-1855`): an assignment that turns it on from
+        // off ends the transaction (`InTxn = false`), which the end of the statement commits,
+        // or rolls back when a later assignment fails (`autoCommitAfterStmt`, `tidb.go:325-341`).
+        let mut autocommit = vars.is_autocommit();
+        let mut turned_on = false;
+        let (charset, collation, results_charset, warnings, values) = (
             &mut self.charset,
             &mut self.collation,
             &mut self.results_charset,
+            &mut self.warnings,
+            &mut self.session_values,
         );
         let (applied, result) = run_set(vars, assignments, |change| {
             if let Some((cs, coll)) = change.names {
@@ -924,25 +1338,117 @@ impl Session {
             if let Some(r) = change.results {
                 *results_charset = r;
             }
+            warnings.extend(change.warnings);
+            turned_on |= autocommit_turns_on(&mut autocommit, &change.values);
+            record_session_values(values, change.values, change.from_default);
         });
         self.set_applied = applied;
+        if turned_on {
+            self.end_txn(if result.is_ok() {
+                TxnEnd::Commit
+            } else {
+                TxnEnd::Abort
+            });
+        }
         result
     }
 }
 
-/// What a `SET` statement the prototype accepted changes in its session.
+/// Whether the writes `values` of one `SET` assignment turn `autocommit` on from off (Go's
+/// `autocommit` hook, `sysvar.go:1848-1855`: `!s.IsAutocommit() && isAutocommit` ends the
+/// transaction); `autocommit` is the value before them and becomes the value after them.
+// glue: the implicit commit of the autocommit SetSession hook (D05.4 spec §6.1) on the prototype
+fn autocommit_turns_on(autocommit: &mut bool, values: &[(String, String)]) -> bool {
+    let mut turned_on = false;
+    for (name, value) in values {
+        if name == "autocommit" {
+            let on = tidb_sessionctx::variable::varsutil::tidb_opt_on(value);
+            turned_on |= !*autocommit && on;
+            *autocommit = on;
+        }
+    }
+    turned_on
+}
+
+/// A session value of the prototype's session variables: the variable, and its value
+/// (`None`: the variable's global value, `SET x = DEFAULT`).
+type SessionValue = (String, Option<String>);
+
+/// Records the values a `SET` assignment left in the prototype's session variables, for
+/// `Session::default_session` to write them again when it makes the session anew; a
+/// `SET x = DEFAULT` records the global value, read again from the cluster's globals then.
+fn record_session_values(
+    values: &mut Vec<SessionValue>,
+    written: Vec<(String, String)>,
+    from_default: bool,
+) {
+    for (name, value) in written {
+        if let Some(sv) = tidb_sessionctx::variable::get_sys_var(&name) {
+            values.retain(|(n, _)| n != sv.name && !sv.aliases.contains(&n.as_str()));
+        } else {
+            values.retain(|(n, _)| *n != name);
+        }
+        values.push((name, (!from_default).then_some(value)));
+    }
+}
+
+/// The prototype's session variables over `globals`, with its session values written over
+/// them (Go's `SetSystemVarWithoutValidation`); a `DEFAULT` value is the global value of
+/// `globals` (Go's `getVarValue`).
+fn build_default_session(
+    globals: router::newstack::ClusterGlobals,
+    session_values: &[SessionValue],
+) -> Result<tidb_session::Session, SqlError> {
+    let err = |e: tidb_base::Error| router::sql_error(&e);
+    let mut s = tidb_session::Session::new(tidb_session::Dialect::MySQL, Box::new(globals));
+    s.load_common_global_variables_if_needed().map_err(err)?;
+    for (name, value) in session_values {
+        let value = match value {
+            Some(v) => v.clone(),
+            None => s.vars_mut().get_global_system_var(name).map_err(err)?,
+        };
+        s.vars_mut()
+            .set_system_var_without_validation(name, &value)
+            .map_err(err)?;
+    }
+    Ok(s)
+}
+
+/// A write of the prototype's session variables that a `SET` assignment makes.
+#[derive(Debug, PartialEq)]
+enum VarWrite {
+    /// A value `SysVar.Validate` already normalized: Go's `SetSessionFromHook`.
+    Validated(String, String),
+    /// Go's `SessionVars.SetSystemVar` (validate, then store): `setCharset`'s writes.
+    Checked(&'static str, String),
+}
+
+/// What a `SET` assignment the prototype accepted changes in its session.
 #[derive(Debug, Default, PartialEq)]
 struct SetChange {
     /// `SET NAMES`: the charset and collation.
     names: Option<(String, String)>,
     /// `@@character_set_results` (`Some(None)`: NULL).
     results: Option<Option<String>>,
+    /// The writes of the session variables, made by [`run_set`].
+    writes: Vec<VarWrite>,
+    /// The session variables the writes changed and the values they hold after them (set
+    /// by [`run_set`]).
+    values: Vec<(String, String)>,
+    /// The warnings the assignment appended (set by [`run_set`]): a validation's, Go's
+    /// `ErrSettingNoopVariable`.
+    warnings: Vec<SQLWarn>,
+    /// `SET x = DEFAULT`: the session value is the global value (Go's `getVarValue`).
+    from_default: bool,
 }
 
-/// `SET assignments` on the prototype as Go's `SetExecutor.Next` runs them (`set.go:63-106`):
-/// each assignment is checked and applied (`apply`) before the next one is checked; the first
-/// error ends the statement, and the assignments before it stay applied. Returns how many
-/// assignments were applied, and the statement's result.
+/// `SET assignments` on the prototype as Go's `SetExecutor.Next` runs them (`set.go:55-110`):
+/// each assignment is checked ([`check_set`]), written into `vars` (the prototype's session
+/// variables) and applied (`apply`) before the next one is checked; the first error ends the
+/// statement, and the assignments before it stay applied. The warnings an assignment
+/// appends to `vars`'s statement context are moved into its change, as Go keeps them in the
+/// statement's `StmtCtx`. Returns how many assignments were applied, and the statement's
+/// result.
 // glue: the assignment loop of SetExecutor.Next (D12.12) on the prototype's SET
 fn run_set(
     vars: &mut tidb_sessionctx::variable::session::SessionVars,
@@ -950,115 +1456,193 @@ fn run_set(
     mut apply: impl FnMut(SetChange),
 ) -> (usize, Result<(), SqlError>) {
     for (i, a) in assignments.iter().enumerate() {
-        match check_set(vars, std::slice::from_ref(a)) {
-            Ok(change) => apply(change),
+        let start = i64::from(vars.stmt_ctx().warning_count());
+        let result = check_set(vars, a).and_then(|change| write_vars(vars, change));
+        let warnings = vars.stmt_ctx().truncate_warnings(start);
+        match result {
+            Ok(mut change) => {
+                change.warnings = warnings;
+                apply(change);
+            }
             Err(e) => return (i, Err(e)),
         }
     }
     (assignments.len(), Ok(()))
 }
 
-/// The checks of `SET assignments` on the prototype, in order, before anything is applied:
-/// the change to apply, or the first assignment's error. `run_set` calls it for one
-/// assignment at a time; `vars` is the session the values are validated against
-/// ([`validated_session_value`]).
+/// Makes the writes of `change` in `vars` and records the values they leave.
+fn write_vars(
+    vars: &mut tidb_sessionctx::variable::session::SessionVars,
+    mut change: SetChange,
+) -> Result<SetChange, SqlError> {
+    for w in &change.writes {
+        let name = match w {
+            VarWrite::Validated(name, value) => {
+                let sv = tidb_sessionctx::variable::get_sys_var(name)
+                    .expect("validated before the write");
+                sv.set_session_from_hook(vars, value)
+                    .map_err(|e| router::sql_error(&e))?;
+                name.as_str()
+            }
+            VarWrite::Checked(name, value) => {
+                vars.set_system_var(name, value)
+                    .map_err(|e| router::sql_error(&e))?;
+                name
+            }
+        };
+        change
+            .values
+            .push((name.to_owned(), vars.get_system_var(name).0));
+    }
+    Ok(change)
+}
+
+/// The checks of one `SET` assignment on the prototype, in Go's order, before anything is
+/// written: the change to make, or the assignment's error. `vars` is the prototype's session
+/// the values are validated against (`sys_var.validate`).
 fn check_set(
     vars: &mut tidb_sessionctx::variable::session::SessionVars,
-    assignments: &[SetAssignment],
+    a: &SetAssignment,
 ) -> Result<SetChange, SqlError> {
-    let mut names = None;
-    let mut results = None;
-    for a in assignments {
-        match a {
-            SetAssignment::Names { charset, collation } => {
-                let cs = charset.clone().unwrap_or_else(|| "utf8mb4".to_owned());
-                let cs = cs.to_lowercase();
-                if !matches!(
-                    cs.as_str(),
-                    "utf8mb4" | "utf8" | "binary" | "latin1" | "ascii"
-                ) {
-                    return Err(SqlError::not_supported(format!("SET NAMES {cs}")));
-                }
-                let coll = collation
-                    .clone()
-                    .map(|c| c.to_lowercase())
-                    .unwrap_or_else(|| {
-                        match cs.as_str() {
-                            "utf8mb4" => "utf8mb4_bin",
-                            "utf8" => "utf8_bin",
-                            "latin1" => "latin1_bin",
-                            "ascii" => "ascii_bin",
-                            _ => "binary",
-                        }
-                        .to_owned()
-                    });
-                names = Some((cs.clone(), coll));
-                results = Some(Some(cs));
+    match a {
+        SetAssignment::Names { charset, collation } => {
+            let (cs, co, writes) =
+                set_charset(vars, charset.as_deref(), collation.as_deref(), true)?;
+            if !prototype_charset(&cs) {
+                return Err(SqlError::not_supported(format!("SET NAMES {cs}")));
             }
-            SetAssignment::Charset { charset } => {
-                let cs = charset
-                    .clone()
-                    .unwrap_or_else(|| "utf8mb4".to_owned())
-                    .to_lowercase();
-                if !matches!(
-                    cs.as_str(),
-                    "utf8mb4" | "utf8" | "binary" | "latin1" | "ascii"
-                ) {
-                    return Err(SqlError::not_supported(format!("SET CHARACTER SET {cs}")));
-                }
-                results = Some(Some(cs));
+            Ok(SetChange {
+                names: Some((cs.clone(), co)),
+                results: Some(Some(cs)),
+                writes,
+                ..SetChange::default()
+            })
+        }
+        SetAssignment::Charset { charset } => {
+            let (cs, _, writes) = set_charset(vars, charset.as_deref(), None, false)?;
+            if !prototype_charset(&cs) {
+                return Err(SqlError::not_supported(format!("SET CHARACTER SET {cs}")));
             }
-            SetAssignment::UserVar { .. } => {
-                return Err(SqlError::not_supported("user variables"));
-            }
-            SetAssignment::SysVar {
-                name,
-                global,
-                value,
-            } => {
-                if *global {
-                    return Err(SqlError::not_supported("SET GLOBAL"));
+            Ok(SetChange {
+                results: Some(Some(cs)),
+                writes,
+                ..SetChange::default()
+            })
+        }
+        // Not supported until the misc functions (D08.9) port getvar / setvar: Go stores the
+        // value with its expression's type, which a later `@x` reads (maintainer decision on
+        // #505: no hand-written types). A known difference of the prototype (ADR 0004).
+        SetAssignment::UserVar { .. } => Err(SqlError::not_supported("user variables")),
+        SetAssignment::SysVar {
+            name,
+            global,
+            value,
+        } => {
+            // Go's `setSysVariable`: an unknown name is 1193; a removed one is parsed and
+            // ignored (also with GLOBAL: the name is checked first).
+            let Some(sys_var) = tidb_sessionctx::variable::get_sys_var(name) else {
+                if tidb_sessionctx::variable::removed::is_removed_sys_var(name) {
+                    return Ok(SetChange::default());
                 }
-                // Go validates the value before anything uses it (`SetSystemVar`).
-                let normalized = if router::sync::is_synced(name) {
-                    validated_session_value(vars, name, value)?
-                } else {
-                    None
-                };
-                match name.as_str() {
-                    "autocommit" => autocommit_fence(normalized.as_deref())?,
-                    "character_set_results" => match set_string(value) {
-                        Some(v) => results = Some(v),
-                        None => return Err(SqlError::not_supported("this SET value")),
-                    },
-                    "character_set_client"
-                    | "character_set_connection"
-                    | "collation_connection" => {
-                        if set_string(value).is_none() && *value != SetValue::Default {
-                            return Err(SqlError::not_supported("this SET value"));
-                        }
-                    }
-                    // The validated value is upper case (`FormatSQLModeStr`).
-                    "sql_mode" => match (value, normalized.as_deref()) {
-                        (SetValue::Literal(Literal::Str(_)) | SetValue::Default, Some(mode))
-                            if !mode.contains("PAD_CHAR_TO_FULL_LENGTH") => {}
-                        _ => {
-                            return Err(SqlError::not_supported(
-                                "this sql_mode (PAD_CHAR_TO_FULL_LENGTH changes CHAR results)",
-                            ));
-                        }
-                    },
-                    n if IGNORED_SYSVARS.contains(&n) => {}
-                    n => {
-                        return Err(SqlError::not_supported(format!(
-                            "setting system variable '{n}'"
-                        )));
+                return Err(router::sql_error(
+                    &tidb_sessionctx::variable::error::ErrUnknownSystemVar
+                        .gen_with_stack_by_args(tidb_base::go_args![name.to_owned()]),
+                ));
+            };
+            let mut is_global = *global;
+            let mut legacy_instance_warning = false;
+            if sys_var.has_instance_scope() && !is_global && vars.enable_legacy_instance_scope {
+                is_global = true;
+                legacy_instance_warning = true;
+            }
+            let scope = if is_global {
+                tidb_sessionctx::variable::ScopeGlobal
+            } else {
+                tidb_sessionctx::variable::ScopeSession
+            };
+            // Go `SetExecutor.setSysVariable` evaluates `getVarValue` (`set.go:151,188`) before
+            // `SetGlobalSysVar` / `SetSystemVar` validates scope, type, and value hooks.
+            let text = if is_global || (*value == SetValue::Default && sys_var.has_none_scope()) {
+                match value {
+                    SetValue::Default => Some(sys_var.value.clone()),
+                    _ => router::sync::value_text(vars, sys_var.name, value),
+                }
+            } else if *value == SetValue::Default {
+                match router::sync::value_text(vars, sys_var.name, value) {
+                    Some(v) => Some(v),
+                    None => {
+                        sys_var
+                            .validate_scope(scope)
+                            .map_err(|e| router::sql_error(&e))?;
+                        None
                     }
                 }
+            } else {
+                router::sync::value_text(vars, sys_var.name, value)
+            };
+            let Some(text) = text else {
+                // Non-literal expressions on `SET` cannot yet be evaluated by the prototype.
+                return Err(SqlError::not_supported("this SET value"));
+            };
+            let (normalized, validated) = sys_var.validate(vars, &text, scope);
+            validated.map_err(|e| router::sql_error(&e))?;
+            if is_global {
+                if legacy_instance_warning {
+                    vars.stmt_ctx().append_warning(
+                        tidb_base::dbterror::exeerrors::ErrInstanceScope
+                            .fast_gen_by_args(tidb_base::go_args![sys_var.name.to_owned()]),
+                    );
+                }
+                return Err(SqlError::not_supported("SET GLOBAL"));
             }
+            if sys_var.is_noop && !vars.is_noop_variables_enabled() {
+                // The variable is a noop. For compatibility we allow it to still
+                // be changed, but we append a warning since users might be expecting
+                // something that's not going to happen.
+                vars.stmt_ctx().append_warning(
+                    tidb_base::dbterror::exeerrors::ErrSettingNoopVariable
+                        .fast_gen_by_args(tidb_base::go_args![sys_var.name.to_owned()]),
+                );
+            }
+            let mut change = SetChange::default();
+            match sys_var.name {
+                // Read-only transactions (D05.4 spec §6): `SET autocommit = 1` from off ends
+                // the transaction ([`Session::set`]).
+                "autocommit" => {}
+                // NULL is the empty value (`getVarValue`): columns keep their charset.
+                "character_set_results" => {
+                    change.results = Some((!normalized.is_empty()).then(|| normalized.clone()));
+                }
+                "character_set_client"
+                | "character_set_connection"
+                | "collation_connection"
+                | "tidb_enable_window_function" => {}
+                // The validated value is upper case (`FormatSQLModeStr`).
+                "sql_mode" if normalized.contains("PAD_CHAR_TO_FULL_LENGTH") => {
+                    return Err(SqlError::not_supported(
+                        "this sql_mode (PAD_CHAR_TO_FULL_LENGTH changes CHAR results)",
+                    ));
+                }
+                "sql_mode" => {}
+                "sql_select_limit" if normalized != NO_SELECT_LIMIT => {
+                    return Err(SqlError::not_supported(
+                        "sql_select_limit other than 18446744073709551615 (the prototype \
+                         applies no select limit)",
+                    ));
+                }
+                "sql_select_limit" => {}
+                n if IGNORED_SYSVARS.contains(&n) => {}
+                n => {
+                    return Err(SqlError::not_supported(format!(
+                        "setting system variable '{n}'"
+                    )));
+                }
+            }
+            change.writes = vec![VarWrite::Validated(sys_var.name.to_owned(), normalized)];
+            change.from_default = *value == SetValue::Default;
+            Ok(change)
         }
     }
-    Ok(SetChange { names, results })
 }
 
 /// The rows of `SHOW WARNINGS` (`errors`: `SHOW ERRORS`, only the errors) for `warns`, as
@@ -1121,7 +1705,23 @@ impl SessionHandler for Session {
         let r = match self.router.take() {
             None => {
                 router::trace::record(self.connection_id, "poc", "new_stack_off");
-                self.query_inner(sql).await
+                let r = self.query_inner(sql).await;
+                self.prev_stmt = match &r {
+                    Err(e)
+                        if self.stmt.stmt_type.is_none()
+                            && matches!(e.code, 1064 | 1115 | 1273) =>
+                    {
+                        router::LastStmtInfo::from_parse_error(&self.prev_stmt, true)
+                    }
+                    _ if self.stmt.show_warnings => {
+                        router::LastStmtInfo::from_poc_show_warnings(&self.prev_stmt, &r)
+                    }
+                    _ => {
+                        let is_select = self.stmt.stmt_type == Some(StmtType::Select);
+                        router::LastStmtInfo::from_poc_stmt(&self.prev_stmt, &r, is_select)
+                    }
+                };
+                r
             }
             Some(mut router) => {
                 let r = router.query(self, sql).await;
@@ -1135,6 +1735,7 @@ impl SessionHandler for Session {
 
     async fn prepare(&mut self, stmt_id: u32, sql: &str) -> Result<PreparedInfo, SqlError> {
         self.stmt.stmt_type = None;
+        self.stmt.show_warnings = false;
         match self.router.take() {
             None => self.prepare_inner(stmt_id, sql).await,
             Some(mut router) => {
@@ -1149,7 +1750,14 @@ impl SessionHandler for Session {
         let r = match self.router.take() {
             None => {
                 router::trace::record(self.connection_id, "poc", "new_stack_off");
-                self.execute_inner(stmt_id, params).await
+                let r = self.execute_inner(stmt_id, params).await;
+                self.prev_stmt = if self.stmt.show_warnings {
+                    router::LastStmtInfo::from_poc_show_warnings(&self.prev_stmt, &r)
+                } else {
+                    let is_select = self.stmt.stmt_type == Some(StmtType::Select);
+                    router::LastStmtInfo::from_poc_stmt(&self.prev_stmt, &r, is_select)
+                };
+                r
             }
             Some(mut router) => {
                 let r = router.execute(self, stmt_id, params).await;
@@ -1195,10 +1803,32 @@ impl SessionHandler for Session {
         }
     }
 
+    // glue: handleResetConnection (pkg/server/conn.go:2672-2701; the server block's part 2, D03.1) on the prototype session
+    async fn reset_connection(&mut self) -> Result<(), SqlError> {
+        // `cc.ctx.Close()`: the transaction is rolled back (`RollbackTxn`, which records no
+        // transaction duration).
+        drop(self.txn.take());
+        // `cc.dbname`: the connection's database, not the one a SQL `USE` last chose.
+        let db = self.conn_db.clone();
+        let new = self.reopen.factory.open_session(&self.reopen.info)?;
+        *self = new;
+        // `cc.dbname` survives the reset even when the `USE` below fails.
+        self.conn_db.clone_from(&db);
+        // `cc.useDB(cc.dbname)`: the current database is restored, as a `USE` statement.
+        if let Some(db) = db {
+            SessionHandler::use_db(self, &db).await?;
+        }
+        Ok(())
+    }
+
     async fn use_db(&mut self, db: &str) -> Result<(), SqlError> {
         // COM_INIT_DB and the handshake's database: Go runs them as a `USE` statement.
         tidb_metrics::statement(StmtType::Use);
         let r = self.use_db_inner(db).await;
+        if r.is_ok() {
+            // `cc.dbname = db` (`conn.go:1502`), only after the `USE` succeeded.
+            self.conn_db = Some(db.to_owned());
+        }
         if r.is_ok()
             && let Some(router) = self.router.take()
         {
@@ -1210,10 +1840,18 @@ impl SessionHandler for Session {
     }
 
     fn status_flags(&self) -> u16 {
-        if let Some(router) = &self.router {
+        let status = if let Some(router) = &self.router {
             router.new_stack().session().vars().status()
+        } else if let Some(s) = &self.default_vars {
+            s.vars().status()
         } else {
             tidb_mysql_protocol::constants::status::AUTOCOMMIT
+        };
+        // The prototype holds the transaction (D05.4 spec §6.3): Go's `SetInTxn`.
+        if self.txn.is_some() {
+            status | tidb_mysql_protocol::constants::status::IN_TRANS
+        } else {
+            status
         }
     }
 
@@ -1239,7 +1877,9 @@ impl SessionHandler for Session {
     }
 
     fn txn_timestamp(&self) -> u64 {
-        if let Some(router) = &self.router {
+        if let Some(t) = &self.txn {
+            t.start_ts()
+        } else if let Some(router) = &self.router {
             let tc = &router.new_stack().session().vars().state.txn_ctx;
             if tc.start_ts != 0 {
                 tc.start_ts
@@ -1269,25 +1909,62 @@ impl SessionHandler for Session {
 }
 
 impl Session {
+    fn parse_options(&mut self) -> Result<tidb_parser::ParseOptions, SqlError> {
+        let vars = self.default_vars()?;
+        Ok(tidb_parser::ParseOptions {
+            window_functions: vars.enable_window_function,
+            sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
+        })
+    }
+
     async fn query_inner(&mut self, sql: &str) -> Result<Response, SqlError> {
         self.timer.begin();
         self.mdl = None;
         self.stmt.stmt_type = None;
+        self.stmt.show_warnings = false;
+        let opts = self.parse_options()?;
         let start = Instant::now();
-        let lowered = match tidb_sql::parse_and_lower(sql) {
+        let stmt = match tidb_sql::ir::parse_one_with(sql, &opts) {
+            Ok(s) => s,
+            Err(e) if e.code == tidb_base::errno::ErrParse => {
+                // Go fails before `ResetContextOfStmt`: the warnings stay.
+                return Err(router::log_and_wrap_parse_error(
+                    self.connection_id,
+                    "",
+                    tidb_base::errors::redact_log_enabled_load(),
+                    sql,
+                    e,
+                ));
+            }
+            Err(e) => {
+                self.warnings.clear();
+                return Err(e);
+            }
+        };
+        // A write in a read-only transaction (D05.4 spec §6.2), or a statement the prototype
+        // does not lower: Go would have started it.
+        let lowered = match self
+            .txn_write_error(&stmt)
+            .map_or_else(|| tidb_sql::ir::lower_statement(&stmt, sql), Err)
+        {
             Ok(l) => l,
             Err(e) => {
-                if e.code == tidb_base::errno::ErrParse {
-                    // Go fails before `ResetContextOfStmt`: the warnings stay.
-                    return Err(router::log_and_wrap_parse_error(
+                if matches!(e.code, 1064 | 1115 | 1273) {
+                    // Go fails before `ResetContextOfStmt`: the warnings stay and the parse error
+                    // is appended to the previous statement context.
+                    let wrapped = router::log_and_wrap_parse_error(
                         self.connection_id,
                         "",
                         tidb_base::errors::redact_log_enabled_load(),
                         sql,
                         e,
-                    ));
+                    );
+                    self.warnings.push(SQLWarn {
+                        level: tidb_base::contextutil::WarnLevelError.into(),
+                        err: router::parse_error_warn(&wrapped),
+                    });
+                    return Err(wrapped);
                 }
-                // A statement the prototype does not lower: Go would have started it.
                 self.warnings.clear();
                 return Err(e);
             }
@@ -1295,6 +1972,7 @@ impl Session {
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);
         self.stmt.start(stmt_type(&lowered.stmt), parse);
+        self.stmt.show_warnings = matches!(lowered.stmt, Statement::ShowWarnings { .. });
         self.timer.mark(Phase::Parse);
         self.reset_warnings(&lowered.stmt);
         if lowered.param_count > 0 {
@@ -1306,8 +1984,8 @@ impl Session {
     /// A `COM_QUERY` statement after parsing: request the TSO early, then run it.
     async fn run_query(&mut self, lowered: &Lowered) -> Result<Response, SqlError> {
         self.reset_warnings(&lowered.stmt);
-        let ts =
-            (needs_ts(lowered) && !self.synced_mode()).then(|| TsFuture::request(&self.shared.kv));
+        let ts = (needs_ts(lowered) && !self.synced_mode() && !self.maybe_in_txn())
+            .then(|| TsFuture::request(&self.shared.kv));
         self.run(lowered, &[], ts).await
     }
 
@@ -1327,8 +2005,14 @@ impl Session {
     async fn prepare_inner(&mut self, stmt_id: u32, sql: &str) -> Result<PreparedInfo, SqlError> {
         // A parse error comes before Go's `ResetContextOfStmt` (`PrepareExec.Next`): the
         // warnings stay.
-        let stmt = tidb_sql::ir::parse_one(sql)?;
-        let lowered = match tidb_sql::ir::lower_statement(&stmt, sql) {
+        let opts = self.parse_options()?;
+        let stmt = tidb_sql::ir::parse_one_with(sql, &opts)?;
+        // A write in a read-only transaction (D05.4 spec §6.2): the prototype cannot prepare
+        // a write, so its 1792 comes at PREPARE (Go's at EXECUTE; spec §6.5).
+        let lowered = match self
+            .txn_write_error(&stmt)
+            .map_or_else(|| tidb_sql::ir::lower_statement(&stmt, sql), Err)
+        {
             Ok(l) => l,
             Err(e) => {
                 self.warnings.clear();
@@ -1364,8 +2048,9 @@ impl Session {
     }
 
     /// The session behind [`Session::default_vars`], also the one the prototype's `SET`
-    /// validates its values against ([`validated_session_value`]): the cluster's global values
-    /// once the sysvar cache is built, the compiled defaults before.
+    /// validates its values against and writes them into ([`run_set`]): the cluster's global
+    /// values once the sysvar cache is built, the compiled defaults before, with the
+    /// session's own values ([`Session::session_values`]) written over them.
     fn default_session(&mut self) -> Result<&mut tidb_session::Session, SqlError> {
         let built = self.globals.as_ref().is_some_and(|c| !c.needs_rebuild());
         if built && !self.default_vars_loaded {
@@ -1374,7 +2059,8 @@ impl Session {
         if self.default_vars.is_none() {
             self.default_vars_loaded = built;
             let globals = match &self.globals {
-                Some(cache) if built => router::newstack::ClusterGlobals::new(Arc::clone(cache)),
+                Some(cache) if built => router::newstack::ClusterGlobals::new(Arc::clone(cache))
+                    .with_tidb_table_opt(self.tidb_table.clone()),
                 _ => {
                     static WARNED: std::sync::Once = std::sync::Once::new();
                     WARNED.call_once(|| {
@@ -1383,11 +2069,10 @@ impl Session {
                         );
                     });
                     router::newstack::ClusterGlobals::compiled_defaults()
+                        .with_tidb_table_opt(self.tidb_table.clone())
                 }
             };
-            let mut s = tidb_session::Session::new(tidb_session::Dialect::MySQL, Box::new(globals));
-            s.load_common_global_variables_if_needed()
-                .map_err(|e| router::sql_error(&e))?;
+            let s = build_default_session(globals, &self.session_values)?;
             self.default_vars = Some(Box::new(s));
         }
         Ok(self.default_vars.as_deref_mut().expect("set above"))
@@ -1403,8 +2088,8 @@ impl Session {
             SqlError::new(1390, "Prepared statement contains too many placeholders")
         })?;
         let mut columns = Vec::new();
-        if let Statement::Select(sel) = &lowered.stmt {
-            if sel.from.is_some() {
+        match &lowered.stmt {
+            Statement::Select(sel) if sel.from.is_some() => {
                 // Resolve names now, like Go's prepare: preprocess missing-table R31 check,
                 // then plan build (unknown tables/columns & semantic checks), then privilege check.
                 let is = self.name_schema().await?;
@@ -1443,9 +2128,21 @@ impl Session {
                 for c in &mut columns {
                     apply_result_charset(c, self.results_charset.as_deref());
                 }
-            } else if param_count == 0 {
-                columns = self.const_env().select(sel, &[])?.columns;
             }
+            Statement::Select(sel) if param_count == 0 => {
+                columns = self.const_select(sel, &[])?.columns;
+                for c in &mut columns {
+                    apply_result_charset(c, self.results_charset.as_deref());
+                }
+            }
+            Statement::ShowVariables { like, where_, .. } => {
+                show::validate_show_filters(like.as_ref(), where_.as_ref())?;
+                columns = show::show_variables_columns().to_vec();
+                for c in &mut columns {
+                    apply_result_charset(c, self.results_charset.as_deref());
+                }
+            }
+            _ => {}
         }
         self.stmts.insert(
             stmt_id,
@@ -1467,6 +2164,7 @@ impl Session {
         params: Vec<Param>,
     ) -> Result<Response, SqlError> {
         self.stmt.stmt_type = None;
+        self.stmt.show_warnings = false;
         let (lowered, reason) = self
             .stmts
             .get(&stmt_id)
@@ -1475,8 +2173,8 @@ impl Session {
         self.timer.begin();
         self.mdl = None;
         let start = Instant::now();
-        let ts =
-            (needs_ts(&lowered) && !self.synced_mode()).then(|| TsFuture::request(&self.shared.kv));
+        let ts = (needs_ts(&lowered) && !self.synced_mode() && !self.maybe_in_txn())
+            .then(|| TsFuture::request(&self.shared.kv));
         let params = params_to_literals(params)?;
         self.stmt.start(stmt_type(&lowered.stmt), start.elapsed());
         self.reset_warnings(&lowered.stmt);
@@ -1530,8 +2228,12 @@ impl router::PocEngine for Session {
     }
 
     fn in_txn(&self) -> bool {
-        // BEGIN / START TRANSACTION and autocommit=0 are rejected: never in a transaction.
-        false
+        // The prototype holds explicit and `autocommit = 0` transactions (D05.4 spec §6.3).
+        self.txn.is_some()
+    }
+
+    fn txn_write_error(&mut self, stmt: &tidb_parser::ast::Stmt) -> Option<SqlError> {
+        Session::txn_write_error(self, stmt)
     }
 
     fn values(&self) -> PocValues {
@@ -1546,6 +2248,8 @@ impl router::PocEngine for Session {
         self.timer.begin();
         self.mdl = None;
         self.stmt.stmt_type = None;
+        self.stmt.show_warnings = false;
+        self.stmt.show_warnings = false;
     }
 
     fn start_statement(&mut self, kind: StmtType, parse: Duration) {
@@ -1594,11 +2298,73 @@ impl router::PocEngine for Session {
     fn set_prev_stmt(&mut self, last: &router::LastStmtInfo) {
         self.prev_stmt = last.clone();
     }
+
+    fn append_error_warning(&mut self, warn: SQLWarn) {
+        self.warnings.push(warn);
+    }
 }
 
-/// Reads `new_collation_enabled` from `mysql.tidb` (set once at cluster bootstrap; Go:
-/// `collate.SetNewCollationEnabledForTest` from `bootstrap`). Missing row: old framework.
+/// The rows of `mysql.tidb` (`VARIABLE_NAME`, `VARIABLE_VALUE`), read once at server start:
+/// what Go's `BootstrapSession` reads from it, the system time zone and the collation
+/// framework.
+pub struct TidbTable {
+    rows: Vec<Vec<Value>>,
+}
+
+impl TidbTable {
+    /// Reads `mysql.tidb` at a fresh TSO.
+    pub async fn read(kv: &KvClient, schema: &SchemaCache) -> Result<TidbTable, SqlError> {
+        Ok(TidbTable {
+            rows: tidb_table_rows(kv, schema).await?,
+        })
+    }
+
+    fn value(&self, name: &str) -> Option<Option<&[u8]>> {
+        let row = self
+            .rows
+            .iter()
+            .find(|r| r.first() == Some(&Value::from(name)))?;
+        Some(match row.get(1) {
+            Some(Value::Bytes(b)) => Some(b.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// `new_collation_enabled` (set once at cluster bootstrap; Go: `loadCollationParameter`).
+    /// Missing row: old framework.
+    pub fn new_collation_enabled(&self) -> bool {
+        matches!(self.value("new_collation_enabled"), Some(Some(b)) if b.eq_ignore_ascii_case(b"true"))
+    }
+
+    /// Loads the cluster's system time zone: `system_tz`, written at bootstrap from
+    /// `InferSystemTZ`. Go's `BootstrapSession` reads it with `getTableValue` (session.go:3692),
+    /// fails when the row is missing (`errResultIsEmpty`) and hands it to
+    /// `timeutil.SetSystemTZ`; the server start then copies it into `@@system_time_zone`
+    /// (`setSystemTimeZoneVariable`, server.go:1133), which keeps its default "CST" when the
+    /// zone is "" or "System".
+    // glue: BootstrapSession's getTableValue(mysql.tidb, system_tz) on the prototype's mysql.tidb read, then the server start
+    pub fn load_system_tz(&self) -> Result<(), SqlError> {
+        let value = self
+            .value("system_tz")
+            // Go's `errResultIsEmpty`.
+            .ok_or_else(|| {
+                let e = tidb_base::mysql::new_err(tidb_base::errno::ErrResultIsEmpty, vec![]);
+                SqlError::new(e.code, String::from_utf8_lossy(&e.message).into_owned())
+            })?;
+        let tz = String::from_utf8_lossy(value.unwrap_or_default()).into_owned();
+        tidb_base::timeutil::set_system_tz(&tz);
+        tidb_server::server::set_system_time_zone_variable();
+        Ok(())
+    }
+}
+
+/// Reads `new_collation_enabled` from `mysql.tidb` ([`TidbTable::new_collation_enabled`]).
 pub async fn detect_new_collation(kv: &KvClient, schema: &SchemaCache) -> Result<bool, SqlError> {
+    Ok(TidbTable::read(kv, schema).await?.new_collation_enabled())
+}
+
+/// The rows `(VARIABLE_NAME, VARIABLE_VALUE)` of `mysql.tidb` at a fresh TSO.
+async fn tidb_table_rows(kv: &KvClient, schema: &SchemaCache) -> Result<Vec<Vec<Value>>, SqlError> {
     let ts = kv.current_ts().await.map_err(kv_error)?;
     let is = schema.info_schema_at(ts).await.map_err(kv_error)?;
     let lowered =
@@ -1620,11 +2386,7 @@ pub async fn detect_new_collation(kv: &KvClient, schema: &SchemaCache) -> Result
         dag: DagContext::select_utc(),
         schema_version: is.version(),
     };
-    let rows = poc_executor::execute(&plan, &mut snapshot, &cx).await?;
-    Ok(rows.iter().any(|r| {
-        r.first() == Some(&Value::from("new_collation_enabled"))
-            && matches!(r.get(1), Some(Value::Bytes(b)) if b.eq_ignore_ascii_case(b"true"))
-    }))
+    poc_executor::execute(&plan, &mut snapshot, &cx).await
 }
 
 #[cfg(test)]
@@ -1632,36 +2394,22 @@ mod fence_tests {
 
     use super::*;
 
-    const NOT_IN_TXN: &str = ": explicit transactions are not supported by the read-only node \
-                              (every statement runs in autocommit mode)'";
-
-    /// The explicit-transaction fence answers 1235 with the fixed text, never panics.
-    #[test]
-    fn explicit_transactions_answer_1235() {
-        for (sql, what) in [
-            ("BEGIN", "BEGIN/START TRANSACTION"),
-            ("START TRANSACTION", "BEGIN/START TRANSACTION"),
-            ("COMMIT", "COMMIT"),
-            ("ROLLBACK", "ROLLBACK"),
-        ] {
-            let lowered = tidb_sql::parse_and_lower(sql).unwrap();
-            let e = txn_fence(&lowered.stmt).unwrap_or_else(|| panic!("{sql}: no fence"));
-            assert_eq!(e.code, 1235, "{sql}");
-            assert_eq!(
-                e.message,
-                format!("This version of TiDB doesn't yet support '{what}{NOT_IN_TXN}"),
-                "{sql}"
-            );
-        }
-        let select = tidb_sql::parse_and_lower("SELECT 1").unwrap();
-        assert!(txn_fence(&select.stmt).is_none());
-    }
-
     /// The session the prototype's `SET` validates against, as `Session::default_session`
     /// makes it: over a sysvar cache built from these rows of `mysql.global_variables` (the
     /// loader's rebuild), or over the compiled defaults when there are none.
     fn validation_session(rows: &[(&str, &str)]) -> tidb_session::Session {
-        let globals = if rows.is_empty() {
+        let mut s = tidb_session::Session::new(
+            tidb_session::Dialect::MySQL,
+            Box::new(cluster_globals(rows)),
+        );
+        s.load_common_global_variables_if_needed().unwrap();
+        s
+    }
+
+    /// The cluster's global values: a sysvar cache built from these rows of
+    /// `mysql.global_variables`, or the compiled defaults when there are none.
+    fn cluster_globals(rows: &[(&str, &str)]) -> router::newstack::ClusterGlobals {
+        if rows.is_empty() {
             router::newstack::ClusterGlobals::compiled_defaults()
         } else {
             let table: HashMap<String, String> = rows
@@ -1671,10 +2419,7 @@ mod fence_tests {
             let cache = tidb_systable::sysvar_cache::SysVarCache::new();
             cache.rebuild(None, &mut || Ok(table.clone())).unwrap();
             router::newstack::ClusterGlobals::new(Arc::new(cache))
-        };
-        let mut s = tidb_session::Session::new(tidb_session::Dialect::MySQL, Box::new(globals));
-        s.load_common_global_variables_if_needed().unwrap();
-        s
+        }
     }
 
     /// `SET` on the prototype as `Session::set` runs it, validated against `session`: the
@@ -1740,7 +2485,24 @@ mod fence_tests {
         let mut skip_on = validation_session(&[("tidb_skip_isolation_level_check", "ON")]);
         let (changes, result) = run_over(&mut skip_on, isolation);
         result.unwrap();
-        assert_eq!(changes, vec![SetChange::default()]);
+        assert_eq!(names_and_results(&changes), vec![(None, None)]);
+        assert_eq!(
+            changes[0].values,
+            [(
+                "transaction_isolation".to_owned(),
+                "SERIALIZABLE".to_owned()
+            )]
+        );
+        // Go's validation appends its warning to the statement (`checkIsolationLevel`).
+        assert_eq!(
+            warnings(&changes),
+            [(
+                8048,
+                "The isolation level 'SERIALIZABLE' is not supported. Set \
+                 tidb_skip_isolation_level_check=1 to skip this error"
+                    .to_owned()
+            )]
+        );
         assert!(
             run_over(
                 &mut skip_on,
@@ -1750,26 +2512,59 @@ mod fence_tests {
             .is_ok()
         );
         assert_eq!(run_over(&mut skip_on, read_only).1.unwrap_err().code, 1235);
-        // The validation warning is dropped (only the plan cache's is reported).
+        // The warnings are moved into the changes, none is left in the statement context.
         assert_eq!(skip_on.vars().stmt_ctx().warning_count(), 0);
 
         let mut noop_on = validation_session(&[("tidb_enable_noop_functions", "ON")]);
         let (changes, result) = run_over(&mut noop_on, read_only);
         result.unwrap();
-        assert_eq!(changes, vec![SetChange::default()]);
+        assert_eq!(names_and_results(&changes), vec![(None, None)]);
         assert_eq!(run_over(&mut noop_on, isolation).1.unwrap_err().code, 8048);
     }
 
-    /// A `SET` that succeeds: what it changes in the session; or its error.
-    fn set(sql: &str) -> Result<SetChange, SqlError> {
+    type NamesAndResults = (Option<(String, String)>, Option<Option<String>>);
+    type NameValue = (String, String);
+
+    /// What each change sets of the prototype's own connection state.
+    fn names_and_results(changes: &[SetChange]) -> Vec<NamesAndResults> {
+        changes
+            .iter()
+            .map(|c| (c.names.clone(), c.results.clone()))
+            .collect()
+    }
+
+    /// The code and message of every warning the changes carry.
+    fn warnings(changes: &[SetChange]) -> Vec<(u16, String)> {
+        changes
+            .iter()
+            .flat_map(|c| &c.warnings)
+            .map(|w| {
+                let e = router::sql_error(&w.err);
+                (e.code, e.message)
+            })
+            .collect()
+    }
+
+    /// A `SET` that succeeds: what it changes of the prototype's connection state; or its
+    /// error.
+    fn set(sql: &str) -> Result<NamesAndResults, SqlError> {
         let (changes, result) = run(sql);
         result?;
-        let mut all = SetChange::default();
-        for c in changes {
-            all.names = c.names.or(all.names);
-            all.results = c.results.or(all.results);
+        let mut all: NamesAndResults = (None, None);
+        for (names, results) in names_and_results(&changes) {
+            all.0 = names.or(all.0);
+            all.1 = results.or(all.1);
         }
         Ok(all)
+    }
+
+    /// A `SET` that succeeds: the session variables it changed, with their values after it,
+    /// and its warnings.
+    fn set_values(sql: &str) -> (Vec<NameValue>, Vec<(u16, String)>) {
+        let (changes, result) = run(sql);
+        result.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let values = changes.iter().flat_map(|c| c.values.clone()).collect();
+        (values, warnings(&changes))
     }
 
     /// The whole client error: code, SQLSTATE and message.
@@ -1778,28 +2573,59 @@ mod fence_tests {
         (e.code, e.state.to_string(), e.message)
     }
 
+    /// `SET autocommit` takes every value Go's `checkBoolSystemVar` accepts (D05.4 spec §6:
+    /// `autocommit = 0` starts read-only transactions, it was 1235) and leaves Go's
+    /// normalized value in the session variables.
     #[test]
-    fn autocommit_off_answers_1235() {
-        for sql in [
-            "SET autocommit = 0",
-            "SET autocommit = OFF",
-            "SET @@autocommit = 'off'",
+    fn autocommit_is_accepted() {
+        for (sql, want) in [
+            ("SET autocommit = 0", "OFF"),
+            ("SET autocommit = OFF", "OFF"),
+            ("SET @@autocommit = 'off'", "OFF"),
+            ("SET AUTOCOMMIT = 0", "OFF"),
+            ("SET autocommit = 1", "ON"),
+            ("SET autocommit = ON", "ON"),
+            ("SET autocommit = 'on'", "ON"),
+            ("SET autocommit = TRUE", "ON"),
+            ("SET autocommit = DEFAULT", "ON"),
         ] {
-            let e = set(sql).unwrap_err();
-            assert_eq!(e.code, 1235, "{sql}");
+            assert_eq!(set(sql), Ok((None, None)), "{sql}");
+            let (values, warnings) = set_values(sql);
             assert_eq!(
-                e.message,
-                format!("This version of TiDB doesn't yet support 'autocommit=0{NOT_IN_TXN}")
+                values,
+                vec![("autocommit".to_owned(), want.to_owned())],
+                "{sql}"
             );
+            assert!(warnings.is_empty(), "{sql}");
         }
-        for sql in [
-            "SET autocommit = 1",
-            "SET autocommit = ON",
-            "SET autocommit = 'on'",
-            "SET autocommit = TRUE",
-            "SET autocommit = DEFAULT",
+    }
+
+    /// `SET autocommit = 1` from off ends the transaction (Go's hook), also when a later
+    /// assignment of the statement fails; from on, or turning it off, it does not. Each
+    /// statement runs after the ones before it in the same session.
+    #[test]
+    fn autocommit_turned_on_ends_the_transaction() {
+        let mut session = validation_session(&[]);
+        for (sql, ends) in [
+            ("SET autocommit = 1", false),
+            ("SET autocommit = 0", false),
+            ("SET autocommit = 0", false),
+            ("SET autocommit = 1", true),
+            ("SET autocommit = 0, autocommit = 1, autocommit = 0", true),
+            ("SET autocommit = ON, group_concat_max_len = 'abc'", true),
+            ("SET autocommit = 'abc'", false),
         ] {
-            assert_eq!(set(sql), Ok(SetChange::default()), "{sql}");
+            let Statement::Set(a) = tidb_sql::parse_and_lower(sql).unwrap().stmt else {
+                unreachable!()
+            };
+            let vars = session.vars_mut();
+            let mut autocommit = vars.is_autocommit();
+            let mut turned_on = false;
+            let _ = run_set(vars, &a, |c| {
+                turned_on |= autocommit_turns_on(&mut autocommit, &c.values);
+            });
+            assert_eq!(turned_on, ends, "{sql}");
+            assert_eq!(autocommit, session.vars_mut().is_autocommit(), "{sql}");
         }
     }
 
@@ -1868,7 +2694,7 @@ mod fence_tests {
             "SET @@sql_mode = 'ONLY_FULL_GROUP_BY,NO_ZERO_DATE'",
             "SET sql_mode = DEFAULT",
         ] {
-            assert_eq!(set(sql), Ok(SetChange::default()), "{sql}");
+            assert_eq!(set(sql), Ok((None, None)), "{sql}");
         }
         assert_eq!(
             err("SET sql_mode = 'pad_char_to_full_length'"),
@@ -1913,17 +2739,14 @@ mod fence_tests {
         );
         assert_eq!(
             set("SET character_set_results = NULL"),
-            Ok(SetChange {
-                names: None,
-                results: Some(None)
-            })
+            Ok((None, Some(None)))
         );
         assert_eq!(
             set("SET NAMES latin1, autocommit = 1, character_set_results = 'utf8mb4'"),
-            Ok(SetChange {
-                names: Some(("latin1".to_owned(), "latin1_bin".to_owned())),
-                results: Some(Some("utf8mb4".to_owned()))
-            })
+            Ok((
+                Some(("latin1".to_owned(), "latin1_bin".to_owned())),
+                Some(Some("utf8mb4".to_owned()))
+            ))
         );
         // Go's `SetExecutor.Next`: the first failing assignment ends the statement with its
         // error; the assignments before it stay applied, the ones after it are not run.
@@ -1938,11 +2761,11 @@ mod fence_tests {
             )
         );
         assert_eq!(
-            changes,
-            [SetChange {
-                names: Some(("latin1".to_owned(), "latin1_bin".to_owned())),
-                results: Some(Some("latin1".to_owned()))
-            }]
+            names_and_results(&changes),
+            [(
+                Some(("latin1".to_owned(), "latin1_bin".to_owned())),
+                Some(Some("latin1".to_owned()))
+            )]
         );
         let (changes, result) = run("SET autocommit = 'abc', NAMES latin1");
         assert_eq!(result.unwrap_err().code, 1231);
@@ -1951,6 +2774,988 @@ mod fence_tests {
         // then `max_execution_time` fails.
         let (changes, result) = run("SET time_zone = '+01:00', max_execution_time = 'abc'");
         assert_eq!(result.unwrap_err().code, 1232);
-        assert_eq!(changes, [SetChange::default()]);
+        assert_eq!(names_and_results(&changes), [(None, None)]);
+        assert_eq!(
+            changes[0].values,
+            [("time_zone".to_owned(), "+01:00".to_owned())]
+        );
+    }
+
+    /// What Connector/J, Connector/Python, Go-MySQL-Driver and the `mysql` client SET while
+    /// connecting (#505) is accepted and written into the prototype's session variables, as
+    /// Go's `SetSystemVar` leaves them.
+    #[test]
+    fn driver_connect_sets_are_accepted() {
+        for sql in [
+            "SET NAMES utf8mb4",
+            "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci",
+            "SET NAMES utf8 COLLATE utf8_general_ci",
+            "SET character_set_results = NULL",
+            "SET SQL_SELECT_LIMIT=DEFAULT",
+            "SET autocommit=1, sql_mode='STRICT_TRANS_TABLES'",
+            "SET sql_mode = 'NO_BACKSLASH_ESCAPES,ANSI_QUOTES'",
+            "SET time_zone = '+00:00'",
+            "SET transaction_isolation = 'REPEATABLE-READ'",
+            "SET max_execution_time = 0",
+        ] {
+            assert!(set(sql).is_ok(), "{sql}: {:?}", set(sql));
+        }
+        assert_eq!(
+            set_values(
+                "SET group_concat_max_len = 1048576, foreign_key_checks = 0, \
+                 innodb_lock_wait_timeout = 100, sql_select_limit = DEFAULT"
+            ),
+            (
+                vec![
+                    ("group_concat_max_len".to_owned(), "1048576".to_owned()),
+                    ("foreign_key_checks".to_owned(), "OFF".to_owned()),
+                    ("innodb_lock_wait_timeout".to_owned(), "100".to_owned()),
+                    (
+                        "sql_select_limit".to_owned(),
+                        "18446744073709551615".to_owned()
+                    ),
+                ],
+                vec![]
+            )
+        );
+        // The noop variables: Go's `setSysVariable` warns (`ErrSettingNoopVariable`) only
+        // when `tidb_enable_noop_variables` is OFF; it is ON by default.
+        assert_eq!(
+            set_values("SET sql_safe_updates = 0, unique_checks = 0"),
+            (
+                vec![
+                    ("sql_safe_updates".to_owned(), "OFF".to_owned()),
+                    ("unique_checks".to_owned(), "OFF".to_owned()),
+                ],
+                vec![]
+            )
+        );
+        // A removed variable is ignored, as Go's `setSysVariable` does, also with GLOBAL: Go
+        // checks the name before the scope.
+        for sql in [
+            "SET tidb_enable_streaming = 1",
+            "SET GLOBAL tidb_enable_streaming = 1",
+        ] {
+            assert_eq!(set_values(sql), (vec![], vec![]), "{sql}");
+        }
+    }
+
+    /// Go's validation errors of the connect-time SETs (#505), whole: code, SQLSTATE and
+    /// message.
+    #[test]
+    fn connect_set_errors_are_go_errors() {
+        let wrong_type = (
+            1232,
+            "42000".to_owned(),
+            "Incorrect argument type to variable 'max_execution_time'".to_owned(),
+        );
+        assert_eq!(err("SET max_execution_time = 1.5"), wrong_type);
+        assert_eq!(
+            err("SET max_execution_time = 99999999999999999999"),
+            wrong_type
+        );
+        assert_eq!(err("SET max_execution_time = -1.5"), wrong_type);
+        for sql in ["SET nosuch_var = 1", "SET GLOBAL nosuch_var = 1"] {
+            assert_eq!(
+                err(sql),
+                (
+                    1193,
+                    "HY000".to_owned(),
+                    "Unknown system variable 'nosuch_var'".to_owned()
+                ),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            err("SET GLOBAL max_execution_time = 1"),
+            (
+                1235,
+                "42000".to_owned(),
+                "This version of TiDB doesn't yet support 'SET GLOBAL'".to_owned()
+            )
+        );
+        // Go's `setCharset`: `GetCollationByName` (the grammar takes any name after
+        // `SET NAMES cs COLLATE`), then the charset check.
+        assert_eq!(
+            err("SET NAMES utf8mb4 COLLATE nosuch"),
+            (
+                1273,
+                "HY000".to_owned(),
+                "Unknown collation: 'nosuch'".to_owned()
+            )
+        );
+        assert_eq!(
+            err("SET NAMES utf8mb4 COLLATE latin1_bin"),
+            (
+                1253,
+                "42000".to_owned(),
+                "COLLATION 'latin1_bin' is not valid for CHARACTER SET 'utf8mb4'".to_owned()
+            )
+        );
+        // The parser's charset and collation checks (`CharsetName`, `CollationName`).
+        let parse = |sql: &str| {
+            let e = tidb_sql::parse_and_lower(sql).unwrap_err();
+            (e.code, e.state.to_string(), e.message)
+        };
+        for sql in ["SET NAMES nosuch", "SET CHARACTER SET nosuch"] {
+            assert_eq!(
+                parse(sql),
+                (
+                    1115,
+                    "42000".to_owned(),
+                    "Unknown character set: 'nosuch'".to_owned()
+                ),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            parse("SELECT 'a' COLLATE nosuch"),
+            (
+                1273,
+                "HY000".to_owned(),
+                "Unknown collation: 'nosuch'".to_owned()
+            )
+        );
+    }
+
+    /// What the prototype does not support yet stays 1235: a `sql_select_limit` it would not
+    /// apply; a SET value that is not a literal (needs the expression rewriter's
+    /// `rewriteSystemVariable`); a user variable (needs `getvar`/`setvar`).
+    #[test]
+    fn unported_connect_sets_are_not_supported() {
+        let not_supported = |what: &str| {
+            (
+                1235,
+                "42000".to_owned(),
+                format!("This version of TiDB doesn't yet support '{what}'"),
+            )
+        };
+        assert_eq!(
+            err("SET sql_select_limit = 10"),
+            not_supported(
+                "sql_select_limit other than 18446744073709551615 (the prototype applies no \
+                 select limit)"
+            )
+        );
+        assert_eq!(
+            err("SET sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')"),
+            not_supported("this SET value")
+        );
+        assert_eq!(err("SET @x = 1"), not_supported("user variables"));
+    }
+
+    /// The statements of the per-driver connect workloads of `tools/ab` (#505) run on the
+    /// prototype in one session, as `ab file` sends them: every SET and SELECT is answered,
+    /// except the ones each workload names as an error or as not supported.
+    #[test]
+    fn driver_connect_workloads_run_on_the_prototype() {
+        const DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../tools/ab/workloads/connect"
+        );
+        let expected_errors: &[(&str, u16)] = &[
+            ("SET max_execution_time = 1.5", 1232),
+            ("SET max_execution_time = 99999999999999999999", 1232),
+            ("SET max_execution_time = 'abc'", 1232),
+            ("SET NAMES nosuch", 1115),
+            ("SET CHARACTER SET nosuch", 1115),
+            ("SET NAMES utf8mb4 COLLATE nosuch", 1273),
+            ("SET NAMES utf8mb4 COLLATE latin1_bin", 1253),
+            ("SET no_such_variable = 1", 1193),
+            ("SET autocommit = 2", 1231),
+            ("SET group_concat_max_len = 'abc'", 1232),
+            (
+                "SET sql_mode = CONCAT(@@sql_mode, ',STRICT_TRANS_TABLES')",
+                1235,
+            ),
+            ("SET @x = 1", 1235),
+        ];
+        let mut files: Vec<_> = std::fs::read_dir(DIR)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 7, "{files:?}");
+        let mut seen = 0;
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            let body: String = text
+                .lines()
+                .filter(|l| !l.starts_with('#') && !l.starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut session = validation_session(&[]);
+            let mut warnings = Vec::new();
+            for sql in body.split(";\n").map(str::trim).filter(|s| !s.is_empty()) {
+                let sql = sql.trim_end_matches(';');
+                let result = tidb_sql::parse_and_lower(sql).and_then(|l| match l.stmt {
+                    Statement::Set(a) => run_set(session.vars_mut(), &a, |_| {}).1,
+                    Statement::Select(sel) => constant::ConstEnv {
+                        server_version: "8.0.11-TiDB-tidb-rs",
+                        current_db: None,
+                        user: "root@127.0.0.1",
+                        current_user: "root@%",
+                        connection_id: 1,
+                        have_ssl: "NO",
+                        vars: session.vars_mut(),
+                        warnings: &mut warnings,
+                    }
+                    .select(&sel, &[])
+                    .map(|_| ()),
+                    // A read-only transaction's statements (D05.4 spec §6); the session's
+                    // transaction is tested in `Session`'s tests.
+                    Statement::Begin(_) | Statement::Commit | Statement::Rollback => Ok(()),
+                    other => panic!("{sql}: {other:?}"),
+                });
+                let want = expected_errors.iter().find(|(s, _)| *s == sql);
+                match (want, result) {
+                    (None, Ok(())) => {}
+                    (Some((_, code)), Err(e)) if e.code == *code => seen += 1,
+                    (want, got) => panic!("{}: {sql}: want {want:?}, got {got:?}", file.display()),
+                }
+            }
+        }
+        assert_eq!(seen, expected_errors.len());
+    }
+
+    /// The prototype's session values survive the rebuild of its session when the cluster's
+    /// global values load (`Session::default_session`): a value it set stays, a `SET x =
+    /// DEFAULT` made over the compiled defaults becomes the cluster's global value, as Go's
+    /// `getVarValue` reads the global value of the session's cluster.
+    #[test]
+    fn session_values_survive_the_rebuild_over_the_cluster_globals() {
+        let mut before = validation_session(&[]);
+        let Statement::Set(a) = tidb_sql::parse_and_lower(
+            "SET NAMES latin1, group_concat_max_len = 2048, max_execution_time = DEFAULT, \
+             sql_mode = 'ANSI_QUOTES'",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        let mut values: Vec<SessionValue> = Vec::new();
+        let (_, result) = run_set(before.vars_mut(), &a, |c| {
+            record_session_values(&mut values, c.values, c.from_default)
+        });
+        result.unwrap();
+        assert_eq!(
+            before.vars_mut().get_system_var("max_execution_time").0,
+            "0"
+        );
+        let mut after = build_default_session(
+            cluster_globals(&[
+                ("max_execution_time", "500"),
+                ("group_concat_max_len", "4096"),
+                ("sql_mode", ""),
+            ]),
+            &values,
+        )
+        .unwrap();
+        let vars = after.vars_mut();
+        for (name, want) in [
+            ("character_set_client", "latin1"),
+            ("collation_connection", "latin1_bin"),
+            ("group_concat_max_len", "2048"),
+            ("max_execution_time", "500"),
+            ("sql_mode", "ANSI_QUOTES"),
+        ] {
+            assert_eq!(vars.get_system_var(name).0, want, "{name}");
+        }
+    }
+
+    /// #541: allowed session variables (`div_precision_increment`, `group_concat_max_len`,
+    /// `max_execution_time`, `tidb_enable_noop_functions`, `tidb_skip_isolation_level_check`,
+    /// `tidb_enable_prepared_plan_cache`, `tidb_enable_window_function`, `transaction_isolation`,
+    /// `tx_isolation`, ...) work in session `SET` and `SET ... = DEFAULT`; scope/unknown/type
+    /// errors match Go before any 1235 fence; result-affecting unported variables stay rejected
+    /// with 1235 so they are never silently ignored on the PoC path.
+    #[test]
+    fn issue_541_variables_and_scope_errors() {
+        let mut session = validation_session(&[
+            ("div_precision_increment", "7"),
+            ("group_concat_max_len", "8192"),
+            ("max_execution_time", "5000"),
+            ("sql_mode", "STRICT_TRANS_TABLES"),
+            ("time_zone", "+02:00"),
+            ("tidb_enable_noop_functions", "OFF"),
+            ("tidb_skip_isolation_level_check", "OFF"),
+            ("tidb_enable_prepared_plan_cache", "ON"),
+            ("tidb_enable_window_function", "ON"),
+        ]);
+        // Session SET + dependent validation switches + alias sync.
+        let Statement::Set(a) = tidb_sql::parse_and_lower(
+            "SET div_precision_increment = 9, group_concat_max_len = 4096, \
+             max_execution_time = 2500, tidb_enable_noop_functions = ON, \
+             transaction_read_only = 1, tidb_skip_isolation_level_check = ON, \
+             tx_isolation = 'SERIALIZABLE', tidb_enable_prepared_plan_cache = OFF, \
+             tidb_enable_window_function = OFF, sql_mode = 'ANSI', time_zone = '+08:00'",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        run_set(session.vars_mut(), &a, |_| {}).1.unwrap();
+        assert!(!session.vars().enable_window_function);
+        for (name, want) in [
+            ("div_precision_increment", "9"),
+            ("group_concat_max_len", "4096"),
+            ("max_execution_time", "2500"),
+            ("tidb_enable_noop_functions", "ON"),
+            ("transaction_read_only", "ON"),
+            ("tx_read_only", "ON"),
+            ("tidb_skip_isolation_level_check", "ON"),
+            ("transaction_isolation", "SERIALIZABLE"),
+            ("tx_isolation", "SERIALIZABLE"),
+            ("tidb_enable_prepared_plan_cache", "OFF"),
+            ("tidb_enable_window_function", "OFF"),
+            ("time_zone", "+08:00"),
+        ] {
+            assert_eq!(session.vars_mut().get_system_var(name).0, want, "{name}");
+        }
+        // SET DEFAULT returns to cluster global values.
+        let Statement::Set(def) = tidb_sql::parse_and_lower(
+            "SET div_precision_increment = DEFAULT, group_concat_max_len = DEFAULT, \
+             max_execution_time = DEFAULT, tidb_enable_prepared_plan_cache = DEFAULT, \
+             tidb_enable_window_function = DEFAULT, sql_mode = DEFAULT, time_zone = DEFAULT",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        run_set(session.vars_mut(), &def, |_| {}).1.unwrap();
+        assert!(session.vars().enable_window_function);
+        for (name, want) in [
+            ("div_precision_increment", "7"),
+            ("group_concat_max_len", "8192"),
+            ("max_execution_time", "5000"),
+            ("tidb_enable_prepared_plan_cache", "ON"),
+            ("tidb_enable_window_function", "ON"),
+            ("sql_mode", "STRICT_TRANS_TABLES"),
+            ("time_zone", "+02:00"),
+        ] {
+            assert_eq!(session.vars_mut().get_system_var(name).0, want, "{name}");
+        }
+
+        // Alias default removal: `SET tx_isolation = DEFAULT; SET transaction_isolation = ...`
+        // keeps only the later override in `session_values`.
+        let mut values: Vec<SessionValue> = Vec::new();
+        let mut alias_sess = validation_session(&[]);
+        let Statement::Set(alias_set) = tidb_sql::parse_and_lower(
+            "SET tx_isolation = DEFAULT, transaction_isolation = 'READ-COMMITTED'",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        run_set(alias_sess.vars_mut(), &alias_set, |c| {
+            record_session_values(&mut values, c.values, c.from_default);
+        })
+        .1
+        .unwrap();
+        assert_eq!(
+            values,
+            vec![(
+                "transaction_isolation".to_owned(),
+                Some("READ-COMMITTED".to_owned())
+            )]
+        );
+
+        // Scope, value-evaluation-order, and unknown variable errors match Go (code, SQLSTATE, message).
+        for (sql, want) in [
+            (
+                "SET port = 4001",
+                (1238, "HY000", "Variable 'port' is a read only variable"),
+            ),
+            (
+                "SET GLOBAL port = 4001",
+                (1238, "HY000", "Variable 'port' is a read only variable"),
+            ),
+            (
+                "SET port = 'bad'",
+                (1238, "HY000", "Variable 'port' is a read only variable"),
+            ),
+            (
+                "SET port = 1 + 1",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'this SET value'",
+                ),
+            ),
+            (
+                "SET GLOBAL version_comment = 'x'",
+                (
+                    1238,
+                    "HY000",
+                    "Variable 'version_comment' is a read only variable",
+                ),
+            ),
+            (
+                "SET tidb_gc_life_time = '20m'",
+                (
+                    1229,
+                    "HY000",
+                    "Variable 'tidb_gc_life_time' is a GLOBAL variable and should be set with SET GLOBAL",
+                ),
+            ),
+            (
+                "SET tidb_gc_life_time = DEFAULT",
+                (
+                    1229,
+                    "HY000",
+                    "Variable 'tidb_gc_life_time' is a GLOBAL variable and should be set with SET GLOBAL",
+                ),
+            ),
+            (
+                "SET GLOBAL timestamp = 1",
+                (
+                    1228,
+                    "HY000",
+                    "Variable 'timestamp' is a SESSION variable and can't be used with SET GLOBAL",
+                ),
+            ),
+            (
+                "SET GLOBAL max_execution_time = 'bad'",
+                (
+                    1232,
+                    "42000",
+                    "Incorrect argument type to variable 'max_execution_time'",
+                ),
+            ),
+            (
+                "SET tidb_general_log = 'bad'",
+                (
+                    1231,
+                    "42000",
+                    "Variable 'tidb_general_log' can't be set to the value of 'bad'",
+                ),
+            ),
+            (
+                "SET GLOBAL max_execution_time = 1",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'SET GLOBAL'",
+                ),
+            ),
+            (
+                "SET tidb_general_log = 1",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'SET GLOBAL'",
+                ),
+            ),
+            (
+                "SET nosuch = 1",
+                (1193, "HY000", "Unknown system variable 'nosuch'"),
+            ),
+        ] {
+            assert_eq!(
+                err(sql),
+                (want.0, want.1.to_owned(), want.2.to_owned()),
+                "{sql}"
+            );
+        }
+
+        // Unlisted / result-affecting variables are NEVER silently accepted on the PoC path.
+        for (sql, want) in [
+            (
+                "SET tidb_isolation_read_engines = 'tikv'",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'setting system variable 'tidb_isolation_read_engines''",
+                ),
+            ),
+            (
+                "SET tidb_enable_ordered_result_mode = ON",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'setting system variable 'tidb_enable_ordered_result_mode''",
+                ),
+            ),
+            (
+                "SET tidb_enable_external_ts_read = ON",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'setting system variable 'tidb_enable_external_ts_read''",
+                ),
+            ),
+            (
+                "SET tidb_low_resolution_tso = ON",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'setting system variable 'tidb_low_resolution_tso''",
+                ),
+            ),
+            (
+                "SET tidb_mem_quota_query = 1048576",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'setting system variable 'tidb_mem_quota_query''",
+                ),
+            ),
+            (
+                "SET tidb_mem_oom_action = 'CANCEL'",
+                (
+                    1229,
+                    "HY000",
+                    "Variable 'tidb_mem_oom_action' is a GLOBAL variable and should be set with SET GLOBAL",
+                ),
+            ),
+            (
+                "SET GLOBAL tidb_mem_oom_action = 'CANCEL'",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'SET GLOBAL'",
+                ),
+            ),
+            (
+                "SET tidb_enforce_mpp = OFF",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'setting system variable 'tidb_enforce_mpp''",
+                ),
+            ),
+            (
+                "SET tidb_kv_read_timeout = 10",
+                (
+                    1193,
+                    "HY000",
+                    "Unknown system variable 'tidb_kv_read_timeout'",
+                ),
+            ),
+            (
+                "SET tx_isolation_one_shot = 'READ-COMMITTED'",
+                (
+                    1235,
+                    "42000",
+                    "This version of TiDB doesn't yet support 'setting system variable 'tx_isolation_one_shot''",
+                ),
+            ),
+        ] {
+            assert_eq!(
+                err(sql),
+                (want.0, want.1.to_owned(), want.2.to_owned()),
+                "{sql}"
+            );
+        }
+
+        // Fenced session variables stay rejected with 1235.
+        for var in router::sync::FENCED_SYSVARS {
+            let sql = match *var {
+                "tidb_snapshot" => "SET tidb_snapshot = '2020-01-01 00:00:00'".to_owned(),
+                "tidb_read_staleness" => "SET tidb_read_staleness = '-5'".to_owned(),
+                "tx_read_ts" => "SET tx_read_ts = '1'".to_owned(),
+                "tidb_txn_mode" => "SET tidb_txn_mode = 'optimistic'".to_owned(),
+                "tidb_replica_read" => "SET tidb_replica_read = 'follower'".to_owned(),
+                "tidb_read_consistency" => "SET tidb_read_consistency = 'weak'".to_owned(),
+                "tidb_rc_read_check_ts" => "SET tidb_rc_read_check_ts = ON".to_owned(),
+                other => format!("SET {other} = DEFAULT"),
+            };
+            assert_eq!(err(&sql).0, 1235, "{sql}");
+        }
+    }
+
+    /// `tidb_gc_life_time` reads through `ClusterGlobals::get_tidb_table_value` (`mysql.tidb`).
+    #[test]
+    fn tidb_table_vars_and_charset_results_null() {
+        let tidb_map: HashMap<String, String> =
+            [("tikv_gc_life_time".to_owned(), "24h0m0s".to_owned())]
+                .into_iter()
+                .collect();
+        let tidb_table = Arc::new(parking_lot::RwLock::new(tidb_map));
+        let globals = cluster_globals(&[]).with_tidb_table(tidb_table);
+        let mut s = build_default_session(globals, &[]).unwrap();
+        let Statement::Set(a) =
+            tidb_sql::parse_and_lower("SET NAMES latin1, character_set_results = NULL")
+                .unwrap()
+                .stmt
+        else {
+            unreachable!()
+        };
+        let mut results_cs = Some("utf8mb4".to_owned());
+        run_set(s.vars_mut(), &a, |c| {
+            if let Some(r) = c.results {
+                results_cs = r;
+            }
+        })
+        .1
+        .unwrap();
+        assert_eq!(results_cs, None);
+
+        let Statement::Select(sel) =
+            tidb_sql::parse_and_lower("SELECT @@version_comment, @@global.tidb_gc_life_time")
+                .unwrap()
+                .stmt
+        else {
+            unreachable!()
+        };
+        let mut warnings = Vec::new();
+        let mut rs = constant::ConstEnv {
+            server_version: "8.0.11-TiDB-tidb-rs",
+            current_db: None,
+            user: "root@127.0.0.1",
+            current_user: "root@%",
+            connection_id: 1,
+            have_ssl: "DISABLED",
+            vars: s.vars_mut(),
+            warnings: &mut warnings,
+        }
+        .select(&sel, &[])
+        .unwrap();
+        for c in &mut rs.columns {
+            apply_result_charset(c, results_cs.as_deref());
+        }
+        assert_eq!(rs.columns[0].charset, 47);
+        assert_eq!(rs.rows[0][1], Value::from("24h0m0s"));
+    }
+
+    /// `--new-stack=off` parses queries and prepares with the session's `sql_mode` (both after
+    /// `SET sql_mode` and after `DEFAULT` over cluster globals).
+    #[test]
+    fn off_mode_parse_options_follow_session_sql_mode() {
+        let mut s = validation_session(&[("sql_mode", "ANSI_QUOTES")]);
+        let opts = |sess: &tidb_session::Session| tidb_parser::ParseOptions {
+            window_functions: sess.vars().enable_window_function,
+            sql_mode: tidb_base::mysql::SQLMode(sess.vars().sql_mode),
+        };
+
+        // Starts with cluster global ANSI_QUOTES.
+        let lowered = tidb_sql::parse_and_lower_with(r#"SELECT "x""#, &opts(&s)).unwrap();
+        let Statement::Select(sel) = lowered.stmt else {
+            panic!("expected Select");
+        };
+        assert!(matches!(
+            sel.fields[0],
+            tidb_sql::ir::Field::Expr {
+                expr: tidb_sql::ir::Expr::Column(_),
+                ..
+            }
+        ));
+
+        // SET sql_mode = 'NO_BACKSLASH_ESCAPES,IGNORE_SPACE,REAL_AS_FLOAT,PIPES_AS_CONCAT,HIGH_NOT_PRECEDENCE'.
+        run_over(
+            &mut s,
+            "SET sql_mode = 'NO_BACKSLASH_ESCAPES,IGNORE_SPACE,REAL_AS_FLOAT,PIPES_AS_CONCAT,HIGH_NOT_PRECEDENCE'",
+        )
+        .1
+        .unwrap();
+        let o = opts(&s);
+        let lowered = tidb_sql::parse_and_lower_with(r"SELECT '\n'", &o).unwrap();
+        let Statement::Select(sel) = lowered.stmt else {
+            panic!("expected Select");
+        };
+        assert!(matches!(
+            &sel.fields[0],
+            tidb_sql::ir::Field::Expr {
+                expr: tidb_sql::ir::Expr::Literal(Literal::Str(str_val)),
+                ..
+            } if str_val == r"\n"
+        ));
+        assert!(tidb_sql::ir::parse_one_with("SELECT CAST (1 AS REAL)", &o).is_ok());
+        assert_eq!(
+            tidb_sql::parse_and_lower_with("SELECT 'a' || 'b'", &o)
+                .unwrap_err()
+                .code,
+            1235
+        );
+        let stmt = tidb_sql::ir::parse_one_with("SELECT NOT 1 BETWEEN -5 AND 5", &o).unwrap();
+        assert!(matches!(
+            stmt,
+            tidb_parser::ast::Stmt::Select(sel) if matches!(
+                sel.fields.fields[0].expr.as_ref(),
+                Some(tidb_parser::ast::Expr::Between(b))
+                    if matches!(&b.expr, tidb_parser::ast::Expr::Unary(u) if u.op == tidb_parser::ast::Op::Not2)
+            )
+        ));
+
+        // SET sql_mode = DEFAULT restores the cluster's global ANSI_QUOTES.
+        run_over(&mut s, "SET sql_mode = DEFAULT").1.unwrap();
+        let stmt = tidb_sql::ir::parse_one_with(r#"SELECT "x""#, &opts(&s)).unwrap();
+        assert!(matches!(
+            stmt,
+            tidb_parser::ast::Stmt::Select(sel)
+                if matches!(sel.fields.fields[0].expr.as_ref(), Some(tidb_parser::ast::Expr::Column(_)))
+        ));
+    }
+
+    /// #509 / #555 (`--new-stack=off`): `PREPARE -> EXECUTE -> SET sql_mode -> EXECUTE ->
+    /// CLOSE -> re-PREPARE -> EXECUTE` keeps the prepare-time lowered statement for the first
+    /// handle and parses afresh under the updated `sql_mode` on re-prepare.
+    #[test]
+    fn off_mode_prepare_set_sql_mode_execute_reprepare() {
+        let mut s = validation_session(&[]);
+        let opts = |sess: &tidb_session::Session| tidb_parser::ParseOptions {
+            window_functions: sess.vars().enable_window_function,
+            sql_mode: tidb_base::mysql::SQLMode(sess.vars().sql_mode),
+        };
+        let eval_const_select =
+            |sess: &mut tidb_session::Session, lowered: &Lowered| -> Result<Vec<u8>, SqlError> {
+                let Statement::Select(sel) = &lowered.stmt else {
+                    panic!("expected Select");
+                };
+                let mut warnings = Vec::new();
+                let rs = constant::ConstEnv {
+                    server_version: "8.0.11-TiDB-tidb-rs",
+                    current_db: None,
+                    user: "root@127.0.0.1",
+                    current_user: "root@%",
+                    connection_id: 1,
+                    have_ssl: "NO",
+                    vars: sess.vars_mut(),
+                    warnings: &mut warnings,
+                }
+                .select(sel, &[])?;
+                match &rs.rows[0][0] {
+                    Value::Bytes(b) => Ok(b.clone()),
+                    other => panic!("unexpected value: {other:?}"),
+                }
+            };
+
+        // 1. NO_BACKSLASH_ESCAPES: PREPARE -> EXECUTE -> SET '' -> EXECUTE -> re-PREPARE -> EXECUTE.
+        run_over(&mut s, "SET sql_mode = 'NO_BACKSLASH_ESCAPES'")
+            .1
+            .unwrap();
+        let stmt1 = tidb_sql::parse_and_lower_with(r"SELECT '\n'", &opts(&s)).unwrap();
+        assert_eq!(eval_const_select(&mut s, &stmt1).unwrap(), b"\\n");
+
+        run_over(&mut s, "SET sql_mode = ''").1.unwrap();
+        assert_eq!(eval_const_select(&mut s, &stmt1).unwrap(), b"\\n");
+
+        let stmt2 = tidb_sql::parse_and_lower_with(r"SELECT '\n'", &opts(&s)).unwrap();
+        assert_eq!(eval_const_select(&mut s, &stmt2).unwrap(), b"\n");
+
+        // 2. ANSI_QUOTES: PREPARE `SELECT "abc"` under '' -> EXECUTE ('abc') -> SET ANSI_QUOTES
+        //    -> EXECUTE ('abc') -> re-PREPARE -> 1054 Unknown column 'abc'.
+        let stmt3 = tidb_sql::parse_and_lower_with(r#"SELECT "abc""#, &opts(&s)).unwrap();
+        assert_eq!(eval_const_select(&mut s, &stmt3).unwrap(), b"abc");
+
+        run_over(&mut s, "SET sql_mode = 'ANSI_QUOTES'").1.unwrap();
+        assert_eq!(eval_const_select(&mut s, &stmt3).unwrap(), b"abc");
+
+        let stmt4 = tidb_sql::parse_and_lower_with(r#"SELECT "abc""#, &opts(&s)).unwrap();
+        let err = eval_const_select(&mut s, &stmt4).unwrap_err();
+        assert_eq!(err.code, 1054, "{}", err.message);
+    }
+
+    /// Walks every registered system variable with a `GetGlobal` hook and verifies that
+    /// `ClusterGlobals` (which rebuilds `SysVarCache` without running `SetGlobal` hooks, #539)
+    /// returns the cluster value from `SysVarCache` for all `ScopeGlobal` (`!skip_sysvar_cache`)
+    /// variables instead of unpopulated process-wide atomics, while still applying Go redaction
+    /// (`authentication_ldap_*_bind_root_pwd`, `tidb_cloud_storage_uri`) and keeping `GetGlobal`
+    /// hooks for `skip_sysvar_cache` (`mysql.tidb` GC vars) and `ScopeInstance` variables.
+    #[test]
+    fn get_global_hooks_read_cluster_cache_not_process_state() {
+        use tidb_sessionctx::variable::{ScopeGlobal, get_sys_vars};
+
+        // 1. Default cluster cache (empty `mysql.global_variables`): every `ScopeGlobal`
+        //    variable with a `GetGlobal` hook (!skip_sysvar_cache) must match its validated
+        //    compiled default rather than tidb-rs's unpopulated process atomics.
+        let mut defaults = validation_session(&[]);
+        let mut global_cached_count = 0usize;
+        let mut skip_cache_count = 0usize;
+        let mut instance_count = 0usize;
+
+        for sv in get_sys_vars().filter(|sv| sv.get_global.is_some()) {
+            let got = defaults
+                .vars_mut()
+                .get_global_system_var(sv.name)
+                .unwrap_or_else(|e| panic!("get_global_system_var({}) failed: {e}", sv.name));
+            if sv.has_global_scope() && !sv.skip_sysvar_cache() {
+                global_cached_count += 1;
+                let want = sv.validate_with_relaxed_validation(
+                    defaults.vars_mut(),
+                    &sv.value,
+                    ScopeGlobal,
+                );
+                assert_eq!(
+                    got, want,
+                    "ScopeGlobal var `{}` read process state instead of cached default",
+                    sv.name
+                );
+            } else if sv.skip_sysvar_cache() {
+                skip_cache_count += 1;
+            } else {
+                instance_count += 1;
+            }
+        }
+        assert!(
+            global_cached_count >= 100,
+            "expected >=100 ScopeGlobal GetGlobal vars, saw {global_cached_count}"
+        );
+        assert_eq!(skip_cache_count, 6); // 5 tidb_gc_* + tidb_external_ts
+        assert!(
+            instance_count >= 25,
+            "expected >=25 ScopeInstance GetGlobal vars, saw {instance_count}"
+        );
+
+        // Pin every variable from Maya's Go v8.5.8 live comparison table on default cache.
+        for (name, want) in [
+            ("tidb_enable_resource_control", "ON"),
+            ("tidb_server_memory_limit", "80%"),
+            ("tidb_server_memory_limit_gc_trigger", "0.7"),
+            ("tidb_enable_instance_plan_cache", "ON"), // Ruling R14 (A3 default override)
+            ("tidb_enable_dist_task", "ON"),
+            ("tidb_ddl_enable_fast_reorg", "ON"),
+            ("authentication_ldap_sasl_auth_method_name", "SCRAM-SHA-1"),
+            ("authentication_ldap_sasl_server_port", "389"),
+            ("authentication_ldap_sasl_user_search_attr", "uid"),
+            ("authentication_ldap_sasl_init_pool_size", "10"),
+            ("authentication_ldap_sasl_max_pool_size", "1000"),
+            ("authentication_ldap_simple_server_port", "389"),
+            ("authentication_ldap_simple_user_search_attr", "uid"),
+            ("authentication_ldap_simple_init_pool_size", "10"),
+            ("authentication_ldap_simple_max_pool_size", "1000"),
+        ] {
+            assert_eq!(
+                defaults.vars_mut().get_global_system_var(name).unwrap(),
+                want,
+                "{name}"
+            );
+        }
+
+        // 2. Overridden cluster `mysql.global_variables` rows (never invoking `SetGlobal` hooks):
+        //    must reflect cluster values for `@@global.<var>`, `@@<var>`, `SHOW VARIABLES`,
+        //    and redact passwords/URIs matching Go's `GetGlobal` hooks.
+        let mut cluster = validation_session(&[
+            ("tidb_enable_dist_task", "OFF"),
+            ("tidb_ddl_enable_fast_reorg", "OFF"),
+            ("tidb_enable_instance_plan_cache", "OFF"),
+            ("tidb_enable_resource_control", "OFF"),
+            ("tidb_server_memory_limit", "4GiB"),
+            ("tidb_server_memory_limit_gc_trigger", "0.5"),
+            ("tidb_enable_noop_variables", "OFF"),
+            ("authentication_ldap_sasl_server_port", "636"),
+            ("authentication_ldap_sasl_bind_root_pwd", "top-secret-sasl"),
+            (
+                "authentication_ldap_simple_bind_root_pwd",
+                "top-secret-simple",
+            ),
+            (
+                "tidb_cloud_storage_uri",
+                "s3://bucket/prefix?access-key=AKIAEXAMPLE&secret-access-key=SECRET123",
+            ),
+        ]);
+        for (name, want) in [
+            ("tidb_enable_dist_task", "OFF"),
+            ("tidb_ddl_enable_fast_reorg", "OFF"),
+            ("tidb_enable_instance_plan_cache", "OFF"),
+            ("tidb_enable_resource_control", "OFF"),
+            ("tidb_server_memory_limit", "4GiB"),
+            ("tidb_server_memory_limit_gc_trigger", "0.5"),
+            ("tidb_enable_noop_variables", "OFF"),
+            ("authentication_ldap_sasl_server_port", "636"),
+            ("authentication_ldap_sasl_bind_root_pwd", "******"),
+            ("authentication_ldap_simple_bind_root_pwd", "******"),
+        ] {
+            assert_eq!(
+                cluster.vars_mut().get_global_system_var(name).unwrap(),
+                want,
+                "@@global.{name}"
+            );
+            assert_eq!(
+                cluster
+                    .vars_mut()
+                    .get_session_or_global_system_var(name)
+                    .unwrap(),
+                want,
+                "@@{name}"
+            );
+        }
+        let redacted_uri = cluster
+            .vars_mut()
+            .get_global_system_var("tidb_cloud_storage_uri")
+            .unwrap();
+        assert!(
+            redacted_uri.starts_with("s3://bucket/prefix"),
+            "unexpected redacted uri: {redacted_uri}"
+        );
+        assert!(
+            !redacted_uri.contains("SECRET123"),
+            "cloud storage secret leaked: {redacted_uri}"
+        );
+        assert!(!cluster.vars_mut().is_noop_variables_enabled());
+
+        // `SHOW GLOBAL VARIABLES LIKE 'tidb_server_memory_limit%'` sees the cluster values too.
+        let mut warnings = Vec::new();
+        let rs = show::show_variables(
+            cluster.vars_mut(),
+            true,
+            Some(&tidb_sql::ir::ShowExpr::Literal(Literal::Str(
+                "tidb_server_memory_limit%".into(),
+            ))),
+            None,
+            &[],
+            "8.0.11-TiDB-v8.5.8",
+            "DISABLED",
+            &mut warnings,
+        )
+        .unwrap();
+        let map: HashMap<String, String> = rs
+            .rows
+            .into_iter()
+            .map(|r| match (&r[0], &r[1]) {
+                (Value::Bytes(k), Value::Bytes(v)) => (
+                    String::from_utf8(k.clone()).unwrap(),
+                    String::from_utf8(v.clone()).unwrap(),
+                ),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            map.get("tidb_server_memory_limit").map(String::as_str),
+            Some("4GiB")
+        );
+        assert_eq!(
+            map.get("tidb_server_memory_limit_gc_trigger")
+                .map(String::as_str),
+            Some("0.5")
+        );
+    }
+
+    #[test]
+    fn kv_error_preserves_9006_and_9001_across_kv_and_meta() {
+        let cache = poc_kv::SafePointCache::new();
+        let sp = (1_700_000_060_000_u64 << 18) + 1;
+        cache.update(sp, Instant::now());
+        let e_9006 = cache.check_visibility(sp - 10).unwrap_err();
+
+        let from_kv = kv_error(poc_kv::Error::SafePoint(Box::new(e_9006.clone())));
+        assert_eq!(from_kv.code, 9006);
+        assert_eq!(from_kv.state, "HY000");
+        assert!(from_kv.source_err.is_some());
+
+        let from_meta = kv_error(tidb_meta::Error::Kv(poc_kv::Error::Copr(e_9006.clone())));
+        assert_eq!(from_meta.code, 9006);
+        assert_eq!(from_meta.state, "HY000");
+
+        let shared_meta = kv_error(tidb_meta::Error::Shared(Arc::new(tidb_meta::Error::Kv(
+            poc_kv::Error::Driver(Box::new(e_9006)),
+        ))));
+        assert_eq!(shared_meta.code, 9006);
+        assert_eq!(shared_meta.state, "HY000");
+
+        let stale = poc_kv::SafePointCache::new();
+        stale.update(10, Instant::now() - Duration::from_secs(100));
+        let e_9001 = stale.check_visibility(20).unwrap_err();
+        let timeout = kv_error(poc_kv::Error::SafePoint(Box::new(e_9001)));
+        assert_eq!(timeout.code, 9001);
+        assert_eq!(timeout.state, "HY000");
+        assert_eq!(
+            timeout.message,
+            "PD server timeout: start timestamp may fall behind safe point"
+        );
     }
 }

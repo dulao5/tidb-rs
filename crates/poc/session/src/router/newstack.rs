@@ -18,7 +18,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use poc_domain::{MinStartTsTracker, StartTsGuard};
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_mysql_protocol::{
@@ -33,6 +34,7 @@ use tidb_session::{Dialect, Session};
 use tidb_sessionctx::variable::error::ErrUnknownSystemVar;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_sessionctx::variable::variable::ScopeGlobal;
+use tidb_sessiontxn::sctx::{Oracle, TsFuture};
 use tidb_systable::sysvar_cache::SysVarCache;
 
 use super::{BoxFut, NewPrepared, NewStack};
@@ -46,6 +48,7 @@ use super::{BoxFut, NewPrepared, NewStack};
 /// variable has its default; D13.1 spec known difference 13).
 pub struct ClusterGlobals {
     cache: Arc<SysVarCache>,
+    tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
     /// The session the type validation of a global value runs on (Go validates on the
     /// calling session, which the accessor cannot reach from inside it; made at the first
     /// read, D06.5 spec §8.2).
@@ -57,8 +60,24 @@ impl ClusterGlobals {
     pub fn new(cache: Arc<SysVarCache>) -> ClusterGlobals {
         ClusterGlobals {
             cache,
+            tidb_table: None,
             scratch: Mutex::new(None),
         }
+    }
+
+    /// Attach a shared `mysql.tidb` table snapshot (`tidb_gc_*`).
+    pub fn with_tidb_table(mut self, tidb_table: Arc<RwLock<HashMap<String, String>>>) -> Self {
+        self.tidb_table = Some(tidb_table);
+        self
+    }
+
+    /// Attach an optional shared `mysql.tidb` table snapshot (`tidb_gc_*`).
+    pub(crate) fn with_tidb_table_opt(
+        mut self,
+        tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
+    ) -> Self {
+        self.tidb_table = tidb_table;
+        self
     }
 
     /// The accessor over a cache built from an empty `mysql.global_variables`: every variable
@@ -123,9 +142,10 @@ impl GlobalVarAccessor for ClusterGlobals {
         // validation. If validation fails, we should return the default value.
         let mut scratch = self.scratch.lock();
         let vars = scratch.get_or_insert_with(|| {
-            Box::new(SessionVars::new(Box::new(ClusterGlobals::new(Arc::clone(
-                &self.cache,
-            )))))
+            Box::new(SessionVars::new(Box::new(
+                ClusterGlobals::new(Arc::clone(&self.cache))
+                    .with_tidb_table_opt(self.tidb_table.clone()),
+            )))
         });
         let (sys_var, err) = sv.validate_from_type(vars, &sys_var, ScopeGlobal);
         if err.is_err() {
@@ -137,9 +157,14 @@ impl GlobalVarAccessor for ClusterGlobals {
     fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
         Err(blocked("D06.5", "SET GLOBAL in the new session"))
     }
-    // glue: stand-in (mysql.tidb is read by the domain, D06.5)
-    fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
-        Err(blocked("D06.5", "mysql.tidb in the new session"))
+    // glue: reads synced mysql.tidb snapshot (returns empty-result error when missing so varsutil uses default)
+    fn get_tidb_table_value(&self, name: &str) -> Result<String, Error> {
+        if let Some(table) = &self.tidb_table
+            && let Some(val) = table.read().get(name).cloned()
+        {
+            return Ok(val);
+        }
+        Err(tidb_base::errors::new("empty result"))
     }
     // glue: stand-in (the read-only node never writes mysql.tidb)
     fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
@@ -151,6 +176,46 @@ impl GlobalVarAccessor for ClusterGlobals {
             return Some(Err(ClusterGlobals::not_loaded()));
         }
         Some(Ok(self.cache.session_cache()))
+    }
+    // glue: SysVarSync::rebuild skips SetGlobal hooks (#539), so ScopeGlobal reads come from SysVarCache
+    fn uses_cached_globals(&self) -> bool {
+        true
+    }
+}
+
+struct TrackedOracle<O = tidb_session::glue::StoreOracle> {
+    inner: O,
+    tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
+    guards: Arc<Mutex<Vec<StartTsGuard>>>,
+}
+
+impl<O: Oracle> Oracle for TrackedOracle<O> {
+    fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+        let fut = self.inner.get_timestamp_async(txn_scope);
+        let tracker = Arc::clone(&self.tracker);
+        let guards = Arc::clone(&self.guards);
+        Box::pin(async move {
+            let ts = fut.await?;
+            let maybe_tracker = tracker.lock().clone();
+            if let Some(t) = maybe_tracker
+                && let Some(guard) = t.register(ts)
+            {
+                guards.lock().push(guard);
+            }
+            Ok(ts)
+        })
+    }
+
+    fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+        self.inner.get_low_resolution_timestamp_async(txn_scope)
+    }
+}
+
+struct ClearGuards(Arc<Mutex<Vec<StartTsGuard>>>);
+
+impl Drop for ClearGuards {
+    fn drop(&mut self) {
+        self.0.lock().clear();
     }
 }
 
@@ -164,9 +229,24 @@ pub struct NewSession {
     rs_encoder: Option<ResultEncoder>,
     /// The loader's sysvar cache the session's global variables come from.
     globals: Arc<SysVarCache>,
+    /// Tracker for active autocommit statement `start_ts` values reported to `/tidb/server/minstartts`.
+    ts_tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
+    /// Guards registered during the currently executing statement; cleared on exit/drop.
+    ts_guards: Arc<Mutex<Vec<StartTsGuard>>>,
+}
+
+impl Drop for NewSession {
+    fn drop(&mut self) {
+        self.ts_guards.lock().clear();
+    }
 }
 
 impl NewSession {
+    /// Attaches (or clears) the shared [`MinStartTsTracker`] for autocommit reads on this session.
+    pub fn set_min_start_ts_tracker(&mut self, tracker: Option<Arc<MinStartTsTracker>>) {
+        *self.ts_tracker.lock() = tracker;
+    }
+
     /// A new session in the MySQL dialect (the only protocol and front end, ADR 0010), over
     /// the ported store driver when given (without one, the session's store is the
     /// stand-in whose every read is a boundary of the store driver). Its executors start
@@ -179,6 +259,17 @@ impl NewSession {
         pool: Option<tidb_runtime::pool::ExecPool>,
         globals: Arc<SysVarCache>,
     ) -> NewSession {
+        Self::with_globals(domain, store, pool, globals, None)
+    }
+
+    /// Construct a [`NewSession`] backed by `globals` and an optional `mysql.tidb` table snapshot.
+    pub fn with_globals(
+        domain: Option<Arc<tidb_domain::Domain>>,
+        store: Option<Arc<tidb_store::driver::TikvStore>>,
+        pool: Option<tidb_runtime::pool::ExecPool>,
+        globals: Arc<SysVarCache>,
+        tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
+    ) -> NewSession {
         if let Some(d) = &domain {
             // Go's bootstrap (`InitMDLVariable`); idempotent, so done with each session.
             tidb_session::session::init_mdl_variable();
@@ -187,16 +278,20 @@ impl NewSession {
             tidb_planner::core::plan_cache_instance::register_instance_plan_cache_factory();
             d.init_instance_plan_cache();
         }
+        let accessor =
+            Box::new(ClusterGlobals::new(Arc::clone(&globals)).with_tidb_table_opt(tidb_table));
+        let ts_tracker = Arc::new(Mutex::new(None));
+        let ts_guards = Arc::new(Mutex::new(Vec::new()));
         let mut session = match store {
             Some(store) => {
-                let oracle = Arc::new(tidb_session::glue::StoreOracle(store.get_oracle()));
-                let globals = Box::new(ClusterGlobals::new(Arc::clone(&globals)));
-                Session::with_store(Dialect::MySQL, globals, store, oracle)
+                let oracle = Arc::new(TrackedOracle {
+                    inner: tidb_session::glue::StoreOracle(store.get_oracle()),
+                    tracker: Arc::clone(&ts_tracker),
+                    guards: Arc::clone(&ts_guards),
+                });
+                Session::with_store(Dialect::MySQL, accessor, store, oracle)
             }
-            None => Session::new(
-                Dialect::MySQL,
-                Box::new(ClusterGlobals::new(Arc::clone(&globals))),
-            ),
+            None => Session::new(Dialect::MySQL, accessor),
         };
         session.set_instance_plan_cache(domain.as_ref().and_then(|d| d.get_instance_plan_cache()));
         session.set_exec_pool(pool);
@@ -205,6 +300,8 @@ impl NewSession {
             domain,
             rs_encoder: None,
             globals,
+            ts_tracker,
+            ts_guards,
         }
     }
 }
@@ -250,6 +347,7 @@ impl NewStack for NewSession {
         sql: &'a str,
     ) -> BoxFut<'a, Result<Response, Error>> {
         Box::pin(async move {
+            let _clear = ClearGuards(Arc::clone(&self.ts_guards));
             let rs = self.session.execute_stmt(stmt, sql).await?;
             self.write_result(rs, false).await
         })
@@ -257,6 +355,7 @@ impl NewStack for NewSession {
 
     fn prepare<'a>(&'a mut self, sql: &'a str) -> BoxFut<'a, Result<NewPrepared, Error>> {
         Box::pin(async move {
+            let _clear = ClearGuards(Arc::clone(&self.ts_guards));
             // Go `TiDBContext.Prepare`: the statement, then its columns (ConvertColumnInfo).
             let info = self.session.prepare_stmt(sql).await?;
             let columns: Vec<Info> = info.fields.iter().map(convert_column_info).collect();
@@ -286,6 +385,7 @@ impl NewStack for NewSession {
         raw: &'a RawParams,
     ) -> BoxFut<'a, Result<Response, Error>> {
         Box::pin(async move {
+            let _clear = ClearGuards(Arc::clone(&self.ts_guards));
             // Go `executePreparedStmtAndWriteResult`: parseBinaryParams with the statement's
             // long data and parameter types, then ExecBinaryParam with the type context of
             // the session's current statement context.
@@ -375,5 +475,59 @@ fn column_def(c: Info) -> ColumnDef {
         column_type: ColumnType::from_u8(c.tp).unwrap_or(ColumnType::LongBlob),
         flags: c.flag,
         decimals: c.decimal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::executor::block_on;
+
+    struct FixedOracle(u64);
+
+    impl Oracle for FixedOracle {
+        fn get_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
+            let ts = self.0;
+            Box::pin(async move { Ok(ts) })
+        }
+
+        fn get_low_resolution_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
+            let ts = self.0;
+            Box::pin(async move { Ok(ts) })
+        }
+    }
+
+    #[test]
+    fn tracked_oracle_registers_real_tso_until_clear_and_skips_max_ts() {
+        let tracker = MinStartTsTracker::new();
+        let guards = Arc::new(Mutex::new(Vec::new()));
+        let tso = (1_700_000_000_000_u64 << 18) + 1;
+        let oracle = TrackedOracle {
+            inner: FixedOracle(tso),
+            tracker: Arc::new(Mutex::new(Some(Arc::clone(&tracker)))),
+            guards: Arc::clone(&guards),
+        };
+        {
+            let _clear = ClearGuards(Arc::clone(&guards));
+            let got = block_on(oracle.get_timestamp_async("global")).unwrap();
+            assert_eq!(got, tso);
+            assert_eq!(tracker.active_count(), 1);
+            assert_eq!(tracker.compute(tso + (1000 << 18), 86_400), tso);
+        }
+        assert_eq!(tracker.active_count(), 0);
+
+        let max_oracle = TrackedOracle {
+            inner: FixedOracle(u64::MAX),
+            tracker: Arc::new(Mutex::new(Some(Arc::clone(&tracker)))),
+            guards: Arc::clone(&guards),
+        };
+        {
+            let _clear = ClearGuards(Arc::clone(&guards));
+            assert_eq!(
+                block_on(max_oracle.get_timestamp_async("global")).unwrap(),
+                u64::MAX
+            );
+            assert_eq!(tracker.active_count(), 0);
+        }
     }
 }

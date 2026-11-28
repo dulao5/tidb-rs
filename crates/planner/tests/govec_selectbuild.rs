@@ -84,8 +84,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.12", 6),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
-    // System variables in expressions (the rewriter's part 2).
-    ("D09.2", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // WITH and set operations.
@@ -135,8 +133,10 @@ fn ft_out(ft: &FieldType) -> Value {
 struct Acc;
 
 impl GlobalVarAccessor for Acc {
-    fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
-        Ok(String::new())
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        tidb_sessionctx::variable::get_sys_var(name)
+            .map(|sv| sv.value.clone())
+            .ok_or_else(|| tidb_base::errors::new(format!("unknown sysvar {name}")))
     }
     fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
         Ok(())
@@ -1630,9 +1630,10 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// case-sensitive `collectPrivsForCount` patch. Pinned so any unexpected drift fails CI.
 /// Includes the 2 records of `SELECT a FROM t2 USE INDEX (ia)`, which build now that the index
 /// hint loop of `getPossibleAccessPaths` is ported, and read a base table like the others,
+/// the 2 records of `@@` system variable reads unblocked by `rewrite_system_variable` (#541),
 /// and the 165 join statements that build (join plan building part A, D09.3): one exact `R29`
 /// entry per base table of the join.
-const EXPECTED_R29_NORMALIZED: usize = 2488;
+const EXPECTED_R29_NORMALIZED: usize = 2490;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {
