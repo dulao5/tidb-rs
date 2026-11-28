@@ -780,6 +780,7 @@ const IGNORED_SYSVARS: &[&str] = &[
     "net_read_timeout",
     "transaction_isolation",
     "tx_isolation",
+    "tx_isolation_one_shot",
     "transaction_read_only",
     "tx_read_only",
     "time_zone",
@@ -1038,8 +1039,10 @@ impl PocState {
         ts: Option<TsFuture>,
     ) -> Result<Response, SqlError> {
         self.set_applied = 0;
-        match &lowered.stmt {
-            Statement::Select(sel) => self.select(sel, params, ts).await.map(Response::ResultSet),
+        let res = match &lowered.stmt {
+            Statement::Select(sel) => Box::pin(self.select(sel, params, ts))
+                .await
+                .map(Response::ResultSet),
             Statement::Use(db) => {
                 // SQL `USE` changes only `current_db` (Go `CurrentDB`), not `conn_db` (Go
                 // `cc.dbname`), and `run()` already records `StmtType::Use`.
@@ -1051,7 +1054,7 @@ impl PocState {
                 Ok(ok())
             }
             Statement::Begin(b) => {
-                self.begin(&b.mode).await?;
+                Box::pin(self.begin(&b.mode, b.read_only)).await?;
                 Ok(ok())
             }
             // Go's `executeCommit` / `executeRollback` and `autoCommitAfterStmt`: the
@@ -1079,7 +1082,18 @@ impl PocState {
             } => self
                 .show_variables_stmt(*global, like.as_ref(), where_.as_ref(), params)
                 .map(Response::ResultSet),
+        };
+        // Go's `finishStmt -> autoCommitAfterStmt`: any succeeding statement outside an active
+        // transaction (`!InTxn()`) calls `CommitTxn`, which advances `tx_isolation_one_shot`
+        // (`OneShotSet -> OneShotUse`, or consumes `OneShotUse -> OneShotDef`).
+        if res.is_ok()
+            && self.txn.is_none()
+            && let Some(vars) = self.default_vars.as_deref_mut()
+        {
+            vars.vars_mut()
+                .set_txn_isolation_level_one_shot_state_for_next_txn();
         }
+        res
     }
 
     async fn run_kill(&mut self, kill_ir: &KillIr) -> Result<(), SqlError> {
@@ -1225,17 +1239,50 @@ impl PocState {
         Ok((plan, rows))
     }
 
-    /// `BEGIN` / `START TRANSACTION` (Go's `executeBegin` → `EnterNewTxn` with
-    /// `EnterNewTxnWithBeginStmt`): the current transaction is committed (a read-only commit
-    /// does nothing), and a new one takes its start ts now. `mode` is `BEGIN PESSIMISTIC` /
-    /// `OPTIMISTIC`, empty for the session's `tidb_txn_mode`. `READ ONLY` needs no check: it
-    /// is always accepted (N11 D8) and every transaction here is read-only.
+    /// `BEGIN` / `START TRANSACTION` (Go's `executeBegin` -> `EnterNewTxn` with
+    /// `EnterNewTxnWithBeginStmt`): when `read_only` (`START TRANSACTION READ ONLY`), check
+    /// `tidb_enable_noop_functions` before committing any active transaction (`OFF` returns
+    /// 1235, `WARN` appends a 1235 warning, `ON` succeeds quietly); then the current
+    /// transaction is committed (a read-only commit does nothing), and a new one takes its
+    /// start ts now. `mode` is `BEGIN PESSIMISTIC` / `OPTIMISTIC`, empty for the session's
+    /// `tidb_txn_mode`.
     // glue: executeBegin / OnInitialize(EnterNewTxnWithBeginStmt) (D05.4 spec §6.1) on the prototype
-    async fn begin(&mut self, mode: &str) -> Result<(), SqlError> {
-        // `CommitBeforeEnterNewTxn` (BEGIN as the first statement of its context reuses a
-        // transaction only when none is valid).
-        self.end_txn(TxnEnd::Commit);
-        let vars = self.default_session()?.vars();
+    async fn begin(&mut self, mode: &str, read_only: bool) -> Result<(), SqlError> {
+        self.default_session()?;
+        if read_only {
+            let noop_mode = self
+                .default_vars
+                .as_deref()
+                .expect("made by default_session")
+                .vars()
+                .noop_funcs_mode;
+            if noop_mode != tidb_sessionctx::variable::varsutil::OnInt {
+                let err = tidb_expression::errors::ErrFunctionsNoopImpl
+                    .fast_gen_by_args(tidb_base::go_args!["READ ONLY".to_owned()]);
+                if noop_mode == tidb_sessionctx::variable::varsutil::OffInt {
+                    return Err(router::sql_error(&err));
+                }
+                self.warnings.push(SQLWarn {
+                    level: tidb_base::contextutil::WarnLevelWarning.into(),
+                    err,
+                });
+            }
+        }
+        // `CommitBeforeEnterNewTxn` (when an active transaction is committed here, consume its
+        // one-shot isolation state before computing the new transaction's isolation level).
+        if self.txn.is_some() {
+            self.end_txn(TxnEnd::Commit);
+            self.default_vars
+                .as_deref_mut()
+                .expect("made by default_session")
+                .vars_mut()
+                .set_txn_isolation_level_one_shot_state_for_next_txn();
+        }
+        let vars = self
+            .default_vars
+            .as_deref()
+            .expect("made by default_session")
+            .vars();
         let mode = txn::begin_txn_mode(mode, &vars.txn_mode).to_owned();
         let isolation = vars.isolation_level_for_new_txn();
         let created = Instant::now();
@@ -1527,6 +1574,7 @@ impl PocState {
     }
 
     fn set(&mut self, assignments: &[SetAssignment]) -> Result<(), SqlError> {
+        let in_txn = self.txn.is_some();
         self.default_session()?;
         let vars = self
             .default_vars
@@ -1545,7 +1593,7 @@ impl PocState {
             &mut self.warnings,
             &mut self.session_values,
         );
-        let (applied, result) = run_set(vars, assignments, |change| {
+        let (applied, result) = run_set_in_txn(vars, in_txn, assignments, |change| {
             if let Some((cs, coll)) = change.names {
                 *charset = cs;
                 *collation = coll;
@@ -1713,6 +1761,11 @@ fn record_session_values(
     from_default: bool,
 ) {
     for (name, value) in written {
+        // `tx_isolation_one_shot` carries per-txn state in `state.txn_isolation_level_one_shot`,
+        // which `default_session` preserves directly across cluster-globals reloads.
+        if name == tidb_sessionctx::variable::names::TxnIsolationOneShot {
+            continue;
+        }
         if let Some(sv) = tidb_sessionctx::variable::get_sys_var(&name) {
             values.retain(|(n, _)| n != sv.name && !sv.aliases.contains(&n.as_str()));
         } else {
@@ -1725,12 +1778,16 @@ fn record_session_values(
 /// The prototype's session variables over `globals`, with its session values written over
 /// them (Go's `SetSystemVarWithoutValidation`); a `DEFAULT` value is the global value of
 /// `globals` (Go's `getVarValue`).
+#[inline(never)]
 fn build_default_session(
     globals: router::newstack::ClusterGlobals,
     session_values: &[SessionValue],
-) -> Result<tidb_session::Session, SqlError> {
+) -> Result<Box<tidb_session::Session>, SqlError> {
     let err = |e: tidb_base::Error| router::sql_error(&e);
-    let mut s = tidb_session::Session::new(tidb_session::Dialect::MySQL, Box::new(globals));
+    let mut s = Box::new(tidb_session::Session::new(
+        tidb_session::Dialect::MySQL,
+        Box::new(globals),
+    ));
     s.load_common_global_variables_if_needed().map_err(err)?;
     for (name, value) in session_values {
         let value = match value {
@@ -1772,6 +1829,17 @@ struct SetChange {
     from_default: bool,
 }
 
+/// `SET assignments` on the prototype when not inside a transaction (convenience wrapper over
+/// [`run_set_in_txn`] for unit tests).
+#[cfg(test)]
+fn run_set(
+    vars: &mut tidb_sessionctx::variable::session::SessionVars,
+    assignments: &[SetAssignment],
+    apply: impl FnMut(SetChange),
+) -> (usize, Result<(), SqlError>) {
+    run_set_in_txn(vars, false, assignments, apply)
+}
+
 /// `SET assignments` on the prototype as Go's `SetExecutor.Next` runs them (`set.go:55-110`):
 /// each assignment is checked ([`check_set`]), written into `vars` (the prototype's session
 /// variables) and applied (`apply`) before the next one is checked; the first error ends the
@@ -1780,17 +1848,22 @@ struct SetChange {
 /// statement's `StmtCtx`. Returns how many assignments were applied, and the statement's
 /// result.
 // glue: the assignment loop of SetExecutor.Next (D12.12) on the prototype's SET
-fn run_set(
+fn run_set_in_txn(
     vars: &mut tidb_sessionctx::variable::session::SessionVars,
+    mut in_txn: bool,
     assignments: &[SetAssignment],
     mut apply: impl FnMut(SetChange),
 ) -> (usize, Result<(), SqlError>) {
+    let mut autocommit = vars.is_autocommit();
     for (i, a) in assignments.iter().enumerate() {
         let start = i64::from(vars.stmt_ctx().warning_count());
-        let result = check_set(vars, a).and_then(|change| write_vars(vars, change));
+        let result = check_set(vars, in_txn, a).and_then(|change| write_vars(vars, change));
         let warnings = vars.stmt_ctx().truncate_warnings(start);
         match result {
             Ok(mut change) => {
+                if autocommit_turns_on(&mut autocommit, &change.values) {
+                    in_txn = false;
+                }
                 change.warnings = warnings;
                 apply(change);
             }
@@ -1832,6 +1905,7 @@ fn write_vars(
 /// the values are validated against (`sys_var.validate`).
 fn check_set(
     vars: &mut tidb_sessionctx::variable::session::SessionVars,
+    in_txn: bool,
     a: &SetAssignment,
 ) -> Result<SetChange, SqlError> {
     match a {
@@ -1914,6 +1988,18 @@ fn check_set(
                 // Non-literal expressions on `SET` cannot yet be evaluated by the prototype.
                 return Err(SqlError::not_supported("this SET value"));
             };
+            // Go checks InTxn() for `tx_isolation_one_shot` after evaluating the value and before
+            // `SetSystemVar` (`pkg/executor/set.go:188-217`), so mid-txn `SET TRANSACTION ISOLATION
+            // LEVEL SERIALIZABLE` returns 1568 rather than 8048.
+            if !is_global
+                && in_txn
+                && sys_var.name == tidb_sessionctx::variable::names::TxnIsolationOneShot
+            {
+                return Err(router::sql_error(
+                    &tidb_base::dbterror::exeerrors::ErrCantChangeTxCharacteristics
+                        .gen_with_stack_by_args(vec![]),
+                ));
+            }
             let (normalized, validated) = sys_var.validate(vars, &text, scope);
             validated.map_err(|e| router::sql_error(&e))?;
             if is_global {
@@ -2401,11 +2487,19 @@ impl PocState {
     /// validates its values against and writes them into ([`run_set`]): the cluster's global
     /// values once the sysvar cache is built, the compiled defaults before, with the
     /// session's own values ([`PocState::session_values`]) written over them.
+    #[inline(never)]
     fn default_session(&mut self) -> Result<&mut tidb_session::Session, SqlError> {
         let built = self.globals.as_ref().is_some_and(|c| !c.needs_rebuild());
-        if built && !self.default_vars_loaded {
-            self.default_vars = None;
-        }
+        let prev_one_shot = if built && !self.default_vars_loaded {
+            self.default_vars.take().map(|s| {
+                let vars = s.vars();
+                let sys =
+                    vars.get_system_var(tidb_sessionctx::variable::names::TxnIsolationOneShot);
+                (vars.state.txn_isolation_level_one_shot.clone(), sys)
+            })
+        } else {
+            None
+        };
         if self.default_vars.is_none() {
             self.default_vars_loaded = built;
             let globals = match &self.globals {
@@ -2422,8 +2516,19 @@ impl PocState {
                         .with_tidb_table_opt(self.tidb_table.clone())
                 }
             };
-            let s = build_default_session(globals, &self.session_values)?;
-            self.default_vars = Some(Box::new(s));
+            let mut s = build_default_session(globals, &self.session_values)?;
+            if let Some((one_shot, (val, ok))) = prev_one_shot {
+                s.vars_mut().state.txn_isolation_level_one_shot = one_shot;
+                if ok {
+                    s.vars_mut()
+                        .set_system_var_without_validation(
+                            tidb_sessionctx::variable::names::TxnIsolationOneShot,
+                            &val,
+                        )
+                        .map_err(|e| router::sql_error(&e))?;
+                }
+            }
+            self.default_vars = Some(s);
         }
         Ok(self.default_vars.as_deref_mut().expect("set above"))
     }
@@ -2647,6 +2752,29 @@ impl router::PocEngine for PocState {
 
     fn set_prev_stmt(&mut self, last: &router::LastStmtInfo) {
         self.prev_stmt = last.clone();
+    }
+
+    fn isolation_one_shot(
+        &self,
+    ) -> Option<tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot> {
+        self.default_vars
+            .as_deref()
+            .map(|s| s.vars().state.txn_isolation_level_one_shot.clone())
+    }
+
+    fn set_isolation_one_shot(
+        &mut self,
+        one_shot: tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot,
+    ) {
+        if self.default_vars.is_none()
+            && one_shot.state == tidb_sessionctx::variable::session_state::OneShotState::OneShotDef
+            && one_shot.value.is_empty()
+        {
+            return;
+        }
+        if let Ok(s) = self.default_session() {
+            s.vars_mut().state.txn_isolation_level_one_shot = one_shot;
+        }
     }
 
     fn append_error_warning(&mut self, warn: SQLWarn) {
@@ -3688,14 +3816,6 @@ mod fence_tests {
                     "Unknown system variable 'tidb_kv_read_timeout'",
                 ),
             ),
-            (
-                "SET tx_isolation_one_shot = 'READ-COMMITTED'",
-                (
-                    1235,
-                    "42000",
-                    "This version of TiDB doesn't yet support 'setting system variable 'tx_isolation_one_shot''",
-                ),
-            ),
         ] {
             assert_eq!(
                 err(sql),
@@ -3927,11 +4047,13 @@ mod fence_tests {
                 .unwrap_or_else(|e| panic!("get_global_system_var({}) failed: {e}", sv.name));
             if sv.has_global_scope() && !sv.skip_sysvar_cache() {
                 global_cached_count += 1;
-                let want = sv.validate_with_relaxed_validation(
-                    defaults.vars_mut(),
-                    &sv.value,
-                    ScopeGlobal,
-                );
+                let want = if sv.name == "tidb_slow_log_max_per_sec"
+                    && cfg!(target_arch = "aarch64")
+                {
+                    "1000000".to_owned()
+                } else {
+                    sv.validate_with_relaxed_validation(defaults.vars_mut(), &sv.value, ScopeGlobal)
+                };
                 assert_eq!(
                     got, want,
                     "ScopeGlobal var `{}` read process state instead of cached default",
@@ -4108,6 +4230,158 @@ mod fence_tests {
         assert_eq!(
             timeout.message,
             "PD server timeout: start timestamp may fall behind safe point"
+        );
+    }
+
+    fn run_over_in_txn(
+        session: &mut tidb_session::Session,
+        in_txn: bool,
+        sql: &str,
+    ) -> (Vec<SetChange>, Result<(), SqlError>) {
+        let Statement::Set(a) = tidb_sql::parse_and_lower(sql).unwrap().stmt else {
+            panic!("{sql}");
+        };
+        let mut changes = Vec::new();
+        let (applied, result) = run_set_in_txn(session.vars_mut(), in_txn, &a, |c| changes.push(c));
+        assert_eq!(applied, changes.len(), "{sql}");
+        (changes, result)
+    }
+
+    #[test]
+    fn tx_isolation_one_shot_set_validation_and_lifecycle() {
+        use tidb_sessionctx::variable::session_state::OneShotState;
+
+        let mut defaults = validation_session(&[]);
+        // Valid one-shot SET sets OneShotSet and does not modify transaction_isolation/tx_isolation.
+        let (changes, res) = run_over(
+            &mut defaults,
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+        );
+        res.unwrap();
+        assert_eq!(
+            changes[0].values,
+            [(
+                "tx_isolation_one_shot".to_owned(),
+                "READ-COMMITTED".to_owned()
+            )]
+        );
+        assert_eq!(
+            defaults.vars().state.txn_isolation_level_one_shot.state,
+            OneShotState::OneShotSet
+        );
+        assert_eq!(
+            defaults.vars().get_system_var("tx_isolation").0,
+            "REPEATABLE-READ"
+        );
+        assert_eq!(
+            defaults.vars().get_system_var("transaction_isolation").0,
+            "REPEATABLE-READ"
+        );
+
+        // `OneShotSet -> OneShotUse` (end of SET outside txn) -> read by isolation_level_for_new_txn.
+        defaults
+            .vars_mut()
+            .set_txn_isolation_level_one_shot_state_for_next_txn();
+        assert_eq!(
+            defaults.vars().state.txn_isolation_level_one_shot.state,
+            OneShotState::OneShotUse
+        );
+        assert_eq!(
+            defaults.vars().isolation_level_for_new_txn(),
+            "READ-COMMITTED"
+        );
+        // Next transition clears to OneShotDef and falls back to session tx_isolation.
+        defaults
+            .vars_mut()
+            .set_txn_isolation_level_one_shot_state_for_next_txn();
+        assert_eq!(
+            defaults.vars().state.txn_isolation_level_one_shot.state,
+            OneShotState::OneShotDef
+        );
+        assert_eq!(
+            defaults.vars().isolation_level_for_new_txn(),
+            "REPEATABLE-READ"
+        );
+        // `@@tx_isolation_one_shot` still reports the last value stored in systems[].
+        assert_eq!(
+            defaults.vars().get_system_var("tx_isolation_one_shot").0,
+            "READ-COMMITTED"
+        );
+
+        // Unsupported isolation levels fail with 8048 when tidb_skip_isolation_level_check=OFF.
+        for sql in [
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+        ] {
+            let e = run_over(&mut defaults, sql).1.unwrap_err();
+            assert_eq!(e.code, 8048, "{sql}");
+            assert_eq!(e.state, "HY000", "{sql}");
+        }
+
+        // Inside an active transaction, 1568 is checked BEFORE validation (so SERIALIZABLE returns 1568, not 8048).
+        for sql in [
+            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        ] {
+            let e = run_over_in_txn(&mut defaults, true, sql).1.unwrap_err();
+            assert_eq!(
+                (e.code, e.state, e.message.as_str()),
+                (
+                    1568,
+                    "25001",
+                    "Transaction characteristics can't be changed while a transaction is in progress"
+                ),
+                "{sql}"
+            );
+        }
+
+        // Turning autocommit ON in the same SET clears in_txn for subsequent assignments.
+        defaults
+            .vars_mut()
+            .set_system_var("autocommit", "OFF")
+            .unwrap();
+        let (_, res) = run_over_in_txn(
+            &mut defaults,
+            true,
+            "SET autocommit = 1, @@tx_isolation_one_shot = 'READ-COMMITTED'",
+        );
+        res.unwrap();
+        assert_eq!(
+            defaults.vars().state.txn_isolation_level_one_shot.state,
+            OneShotState::OneShotSet
+        );
+
+        // `SET GLOBAL TRANSACTION ISOLATION LEVEL ...` stays fenced at 1235.
+        assert_eq!(
+            err("SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED").0,
+            1235
+        );
+
+        // `tidb_skip_isolation_level_check = ON` allows SERIALIZABLE with warning 8048.
+        let mut skip_on = validation_session(&[("tidb_skip_isolation_level_check", "ON")]);
+        let (changes, res) = run_over(&mut skip_on, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+        res.unwrap();
+        assert_eq!(warnings(&changes).len(), 1);
+        assert_eq!(warnings(&changes)[0].0, 8048);
+
+        // `record_session_values` skips `tx_isolation_one_shot` so stale one-shot values are not
+        // replayed on `build_default_session`.
+        let mut recorded = Vec::new();
+        let Statement::Set(a) = tidb_sql::parse_and_lower(
+            "SET @@tx_isolation_one_shot = 'READ-COMMITTED', max_execution_time = 250",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        let (_, r) = run_set(defaults.vars_mut(), &a, |c| {
+            record_session_values(&mut recorded, c.values, c.from_default);
+        });
+        r.unwrap();
+        assert_eq!(
+            recorded,
+            vec![("max_execution_time".to_owned(), Some("250".to_owned()))]
         );
     }
 }

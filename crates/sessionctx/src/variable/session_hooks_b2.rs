@@ -865,10 +865,19 @@ pub(super) fn sg_tidb_slow_log_max_per_sec(_sv: &mut SessionVars, s: &str) -> Re
     Ok(())
 }
 
-// go-part: defaultSysVars (sysvar.go:L3704 tidb_slow_log_max_per_sec GetGlobal closure) L1
-pub(super) fn gg_tidb_slow_log_max_per_sec(_sv: &mut SessionVars) -> Result<String, Error> {
+// go-part: defaultSysVars (sysvar.go:L3704 tidb_slow_log_max_per_sec GetGlobal closure) L2 (reads cluster SysVarCache when SetGlobal hooks are skipped, #539)
+pub(super) fn gg_tidb_slow_log_max_per_sec(sv: &mut SessionVars) -> Result<String, Error> {
+    let limit = if sv.global_vars_accessor.uses_cached_globals() {
+        let val = sv
+            .global_vars_accessor
+            .get_global_sys_var("tidb_slow_log_max_per_sec")?;
+        let d = tidb_opt_int(&val, 0) as i64;
+        if d == 0 { f64::INFINITY } else { d as f64 }
+    } else {
+        GlobalSlowLogRateLimit.load()
+    };
     // [M-F2I] int(rate.Inf): MinInt64 on amd64, saturated on arm64 (tidb-rs #27).
-    Ok(gostd::conv::f64_to_i64(GlobalSlowLogRateLimit.load()).to_string())
+    Ok(gostd::conv::f64_to_i64(limit).to_string())
 }
 
 /// `config.GetGlobalConfig().Instance.StmtSummaryEnablePersistent`: statement summary v2
@@ -980,4 +989,97 @@ pub(super) fn sg_tidb_cloud_storage_uri(_s: &mut SessionVars, val: &str) -> Resu
     }
     CloudStorageURI.store(val.to_owned());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crate::variable::get_sys_var;
+    use crate::variable::session::{GlobalVarAccessor, SessionVars};
+
+    struct StubGlobalAccessor {
+        cached: bool,
+        vals: HashMap<String, String>,
+    }
+
+    impl GlobalVarAccessor for StubGlobalAccessor {
+        fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_base::Error> {
+            Ok(self
+                .vals
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| get_sys_var(name).unwrap().value.clone()))
+        }
+        fn set_global_sys_var_only(
+            &mut self,
+            name: &str,
+            value: &str,
+            _update_local: bool,
+        ) -> Result<(), tidb_base::Error> {
+            self.vals.insert(name.to_owned(), value.to_owned());
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _name: &str) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(
+            &mut self,
+            _name: &str,
+            _value: &str,
+            _comment: &str,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn uses_cached_globals(&self) -> bool {
+            self.cached
+        }
+    }
+
+    #[test]
+    fn slow_log_max_per_sec_reads_cached_globals_and_clamps_inf() {
+        let sv = get_sys_var("tidb_slow_log_max_per_sec").unwrap();
+        let expected_zero = if cfg!(target_arch = "aarch64") {
+            "1000000"
+        } else {
+            "0"
+        };
+
+        let mut cached_default = SessionVars::new(Box::new(StubGlobalAccessor {
+            cached: true,
+            vals: HashMap::new(),
+        }));
+        assert_eq!(
+            sv.get_global_from_hook(&mut cached_default).unwrap(),
+            expected_zero
+        );
+
+        let mut cached_five = SessionVars::new(Box::new(StubGlobalAccessor {
+            cached: true,
+            vals: [("tidb_slow_log_max_per_sec".to_owned(), "5".to_owned())]
+                .into_iter()
+                .collect(),
+        }));
+        assert_eq!(sv.get_global_from_hook(&mut cached_five).unwrap(), "5");
+
+        let mut cached_max = SessionVars::new(Box::new(StubGlobalAccessor {
+            cached: true,
+            vals: [("tidb_slow_log_max_per_sec".to_owned(), "1000000".to_owned())]
+                .into_iter()
+                .collect(),
+        }));
+        assert_eq!(sv.get_global_from_hook(&mut cached_max).unwrap(), "1000000");
+
+        let mut uncached = SessionVars::new(Box::new(StubGlobalAccessor {
+            cached: false,
+            vals: [("tidb_slow_log_max_per_sec".to_owned(), "5".to_owned())]
+                .into_iter()
+                .collect(),
+        }));
+        super::GlobalSlowLogRateLimit.store(f64::INFINITY);
+        assert_eq!(
+            sv.get_global_from_hook(&mut uncached).unwrap(),
+            expected_zero
+        );
+    }
 }

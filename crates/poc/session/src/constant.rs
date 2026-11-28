@@ -633,4 +633,92 @@ mod tests {
         assert_eq!(r.rows[0], vec![Value::from("OFF")]);
         assert!(f.warnings.is_empty());
     }
+
+    /// Item 3 (#564): `@@tidb_slow_log_max_per_sec` reads through `gg_tidb_slow_log_max_per_sec`
+    /// over `ClusterGlobals` (`SysVarCache`, where `"0"` is the default stored in
+    /// `mysql.global_variables`): `"0"` maps via `rate.Inf` and `ValidateWithRelaxedValidation`
+    /// to `"1000000"` on aarch64 (`"0"` on x86_64), and `"5"` returns `"5"`. Also
+    /// `@@tx_isolation_one_shot` is readable in session scope and rejected as 1238 with
+    /// `@@global.`.
+    #[test]
+    fn slow_log_max_per_sec_and_one_shot_sysvars() {
+        use std::sync::Arc;
+        let make_session = |rows: &[(&str, &str)]| {
+            let table: std::collections::HashMap<String, String> = rows
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            let cache = tidb_systable::sysvar_cache::SysVarCache::new();
+            cache.rebuild(None, &mut || Ok(table.clone())).unwrap();
+            let globals = crate::router::newstack::ClusterGlobals::new(Arc::new(cache));
+            let mut s = tidb_session::Session::new(tidb_session::Dialect::MySQL, Box::new(globals));
+            s.load_common_global_variables_if_needed().unwrap();
+            s
+        };
+        let eval = |s: &mut tidb_session::Session, sql: &str| {
+            let mut warnings = Vec::new();
+            let l = tidb_sql::parse_and_lower(sql).unwrap();
+            let Statement::Select(sel) = l.stmt else {
+                panic!("{sql}");
+            };
+            ConstEnv {
+                server_version: "8.0.11-TiDB-tidb-rs",
+                current_db: None,
+                user: "root@127.0.0.1",
+                current_user: "root@%",
+                connection_id: 1,
+                have_ssl: "NO",
+                vars: s.vars_mut(),
+                warnings: &mut warnings,
+            }
+            .select(&sel, &[])
+        };
+
+        let expected_inf_clamped = if cfg!(target_arch = "aarch64") {
+            "1000000"
+        } else {
+            "0"
+        };
+        for rows in [&[][..], &[("tidb_slow_log_max_per_sec", "0")][..]] {
+            let mut s = make_session(rows);
+            let rs = eval(
+                &mut s,
+                "SELECT @@tidb_slow_log_max_per_sec, @@global.tidb_slow_log_max_per_sec",
+            )
+            .unwrap();
+            assert_eq!(
+                rs.rows[0],
+                vec![
+                    Value::from(expected_inf_clamped),
+                    Value::from(expected_inf_clamped),
+                ]
+            );
+            assert_eq!(
+                eval(&mut s, "SELECT @@session.tidb_slow_log_max_per_sec")
+                    .unwrap_err()
+                    .code,
+                1238
+            );
+        }
+
+        let mut custom = make_session(&[("tidb_slow_log_max_per_sec", "5")]);
+        let rs = eval(
+            &mut custom,
+            "SELECT @@tidb_slow_log_max_per_sec, @@global.tidb_slow_log_max_per_sec",
+        )
+        .unwrap();
+        assert_eq!(rs.rows[0], vec![Value::from("5"), Value::from("5")]);
+
+        let mut s = make_session(&[]);
+        assert_eq!(
+            eval(&mut s, "SELECT @@tx_isolation_one_shot").unwrap().rows[0],
+            vec![Value::from("")]
+        );
+        assert_eq!(
+            eval(&mut s, "SELECT @@global.tx_isolation_one_shot")
+                .unwrap_err()
+                .code,
+            1238
+        );
+    }
 }
