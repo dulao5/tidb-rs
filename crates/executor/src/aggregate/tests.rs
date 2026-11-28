@@ -696,6 +696,149 @@ async fn hash_agg_unparallel_spill_action_and_boundary() {
     assert_eq!(sess_tracker.bytes_consumed(), 0);
 }
 
+/// #542 Part 2: `HashAggExec` operator integration test covering `ActionOnExceed` priority chain
+/// `DefRateLimitPriority(4) > DefSpillPriority(2) > DefLogPriority(1) > DefPanicPriority(0)` and
+/// confirming default `session_mem_tracker: None` escalates cleanly to `8175` without `blocked-by:D01.10`.
+#[tokio::test]
+async fn hash_agg_action_on_exceed_priority_chain_4_2_1_0() {
+    use std::sync::atomic::Ordering;
+    use tidb_memory::action::{
+        ActionOnExceed, ActionRef, BaseOOMAction, DefRateLimitPriority, DefSpillPriority,
+        LogOnExceed, PanicOnExceed,
+    };
+    use tidb_memory::tracker::{LabelForSQLText, LabelForSession, Tracker, new_tracker};
+
+    struct RecordedAction {
+        priority: i64,
+        base: BaseOOMAction,
+        log: Arc<parking_lot::Mutex<Vec<i64>>>,
+    }
+    impl ActionOnExceed for RecordedAction {
+        fn action(&self, t: &Arc<Tracker>) -> Result<(), Error> {
+            if !self.is_finished() {
+                self.log.lock().push(self.priority);
+                self.set_finished();
+                return Ok(());
+            }
+            self.base.trigger_fall_back_action(t)
+        }
+        fn set_fallback(&self, a: Option<ActionRef>) {
+            self.base.set_fallback(a);
+        }
+        fn get_fallback(&self) -> Option<ActionRef> {
+            self.base.get_fallback()
+        }
+        fn get_priority(&self) -> i64 {
+            self.priority
+        }
+        fn set_finished(&self) {
+            self.base.set_finished();
+        }
+        fn is_finished(&self) -> bool {
+            self.base.is_finished()
+        }
+    }
+
+    let order = Arc::new(parking_lot::Mutex::new(Vec::<i64>::new()));
+    let mut sctx = unparallel_ctx();
+    let killer = sctx.sql_killer();
+    killer.conn_id.store(77, Ordering::SeqCst);
+
+    let sess_root = new_tracker(LabelForSession, 8 << 10);
+    sess_root
+        .is_root_tracker_of_sess
+        .store(true, Ordering::SeqCst);
+    sess_root.session_id.store(77, Ordering::SeqCst);
+    sess_root.set_killer(Some(Arc::clone(&killer)));
+
+    // Install actions out-of-order to verify re_arrange_fallback sorts strictly 4 > 2 > 1 > 0.
+    let panic_act = PanicOnExceed::new(Some(Arc::clone(&killer)), 77);
+    let order_panic = Arc::clone(&order);
+    panic_act.set_log_hook(Some(Arc::new(move |_| {
+        order_panic.lock().push(0);
+    })));
+    sess_root.set_action_on_exceed(Some(panic_act));
+
+    let log_act = LogOnExceed::new(77);
+    let order_log = Arc::clone(&order);
+    log_act.set_log_hook(Some(Arc::new(move |_| {
+        order_log.lock().push(1);
+    })));
+    // Mark LogOnExceed finished after firing once via a priority-1 wrapper? No: install a
+    // priority-1 recorder that delegates to LogOnExceed and finishes so priority 0 runs next.
+    struct OneShotLog {
+        inner: Arc<LogOnExceed>,
+        base: BaseOOMAction,
+    }
+    impl ActionOnExceed for OneShotLog {
+        fn action(&self, t: &Arc<Tracker>) -> Result<(), Error> {
+            if !self.is_finished() {
+                self.inner.action(t)?;
+                self.set_finished();
+                return Ok(());
+            }
+            self.base.trigger_fall_back_action(t)
+        }
+        fn set_fallback(&self, a: Option<ActionRef>) {
+            self.base.set_fallback(a);
+        }
+        fn get_fallback(&self) -> Option<ActionRef> {
+            self.base.get_fallback()
+        }
+        fn get_priority(&self) -> i64 {
+            self.inner.get_priority()
+        }
+        fn set_finished(&self) {
+            self.base.set_finished();
+        }
+        fn is_finished(&self) -> bool {
+            self.base.is_finished()
+        }
+    }
+    sess_root.fallback_old_and_set_new_action(Some(Arc::new(OneShotLog {
+        inner: log_act,
+        base: BaseOOMAction::default(),
+    })));
+
+    let spill_act: ActionRef = Arc::new(RecordedAction {
+        priority: DefSpillPriority,
+        base: BaseOOMAction::default(),
+        log: Arc::clone(&order),
+    });
+    let rate_act: ActionRef = Arc::new(RecordedAction {
+        priority: DefRateLimitPriority,
+        base: BaseOOMAction::default(),
+        log: Arc::clone(&order),
+    });
+    sess_root.fallback_old_and_set_new_action(Some(spill_act));
+    sess_root.fallback_old_and_set_new_action(Some(rate_act));
+
+    let stmt_tracker = new_tracker(LabelForSQLText, -1);
+    stmt_tracker.attach_to(&sess_root).unwrap();
+    sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+
+    let ctx = exec_ctx(&sctx);
+    let tps = child_types();
+    let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+    let rows: Vec<(i64, f64)> = (0..4000).map(|i| (i, i as f64)).collect();
+    let input: Vec<Chunk> = rows.chunks(64).flat_map(|c| batches(&[c])).collect();
+    let (mut e, _, _) = build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+    // session_mem_tracker stays None until D01.10 (no blocked-by:D01.10 mid-execution error).
+    assert!(e.session_mem_tracker.is_none());
+
+    e.open(&ctx).await.unwrap();
+    let (_, err) = run_exec(&ctx, &mut e).await;
+    let err = err.expect("must terminate with 8175 PanicOnExceed after 4 > 2 > 1");
+    assert_eq!(err.code(), 8175, "expected 8175, got: {err}");
+    assert_eq!(blocked_by(&err), None, "must not return blocked-by:D01.10");
+    assert_eq!(*order.lock(), vec![4, 2, 1, 0]);
+
+    e.close().await.unwrap();
+    stmt_tracker.detach().unwrap();
+    assert!(sess_root.get_children_for_test().is_empty());
+    assert_eq!(sess_root.bytes_consumed(), 0);
+}
+
 // ---------------------------------------------------------------- HashAgg (Part B2)
 
 fn parallel_ctx(partial: i64, final_c: i64) -> MockSession {

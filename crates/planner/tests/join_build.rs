@@ -829,6 +829,7 @@ fn plan_as(user: &str, sql: &str) -> Result<(), Error> {
         domain_info_schema: Some(Arc::clone(&is_dyn)),
         instance_plan_cache: None,
         privilege_manager: Some(pm),
+        session_manager: None,
     };
     optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn).map(|_| ())
 }

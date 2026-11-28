@@ -4430,6 +4430,64 @@ fn kill_cancel_and_restore_preserve_in_flight_signal() {
         0,
         "restore must detach aborted tracker from parent"
     );
+
+    // Also verify with the real persistent `vars.mem_root` via `reset_context_of_stmt` + `restore()`.
+    s.sql_killer().reset();
+    let cp2 = s.checkpoint();
+    let sel = parse("SELECT 1");
+    tidb_executor::select::reset_context_of_stmt(s.core_mut(), &sel, "SELECT 1").unwrap();
+    assert_eq!(
+        s.vars().mem_root.get_children_for_test().len(),
+        1,
+        "reset_context_of_stmt must attach sc.mem_tracker to vars.mem_root"
+    );
+    s.sql_killer().send_kill_signal(QueryInterrupted);
+    s.restore(cp2).unwrap();
+    assert_eq!(
+        s.sql_killer().get_kill_signal(),
+        QueryInterrupted,
+        "restore must preserve in-flight kill signal when detaching from vars.mem_root"
+    );
+    assert!(
+        s.vars().mem_root.get_children_for_test().is_empty(),
+        "restore must detach abandoned stmt_ctx from vars.mem_root"
+    );
+    s.sql_killer().reset();
+}
+
+#[test]
+fn full_path_detach_on_close_early_error_and_session_close() {
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.load_common_global_variables_if_needed().unwrap();
+
+    // 1. Normal SELECT -> RecordSet -> CloseRecordSet detaches from mem_root.
+    let rs = block_on(s.execute_stmt(parse("SELECT 1"), "SELECT 1"))
+        .unwrap()
+        .expect("result set");
+    assert_eq!(s.vars().mem_root.get_children_for_test().len(), 1);
+    block_on(rs.close(&mut s)).unwrap();
+    assert!(s.vars().mem_root.get_children_for_test().is_empty());
+    assert_eq!(s.vars().mem_root.bytes_consumed(), 0);
+
+    // 2. Compile error (unknown table) detaches immediately via OnStmtEnd guard.
+    let err = block_on(s.execute_stmt(
+        parse("SELECT * FROM test.no_such_tbl"),
+        "SELECT * FROM test.no_such_tbl",
+    ));
+    assert!(err.is_err());
+    assert!(
+        s.vars().mem_root.get_children_for_test().is_empty(),
+        "compile error path must detach stmt tracker from mem_root"
+    );
+
+    // 3. Session::close() detaches an open statement cleanly.
+    let _rs2 = block_on(s.execute_stmt(parse("SELECT 1"), "SELECT 1"))
+        .unwrap()
+        .expect("result set");
+    assert_eq!(s.vars().mem_root.get_children_for_test().len(), 1);
+    s.close();
+    assert!(s.vars().mem_root.get_children_for_test().is_empty());
 }
 
 /// #509 Step 2: `Session::prepare_stmt` (both table preloading and `PrepareExec::next`) respects

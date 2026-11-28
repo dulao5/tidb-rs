@@ -36,6 +36,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "sql_safe_updates",
     "tidb_enable_noop_functions",
     "tidb_enable_prepared_plan_cache",
+    "tidb_mem_quota_query",
     "tidb_skip_isolation_level_check",
     "time_zone",
     "transaction_isolation",

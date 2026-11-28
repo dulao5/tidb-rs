@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # Errors (M-ERR), boundary stubs.
 tidb-base = { workspace = true }
+# Prometheus metrics (OngoingTxnDurationHistogram for expensive_query, rank 0 < rank 15).
+tidb-metrics = { workspace = true }
 # Unified logging types (ContextLogger / OwnedLogField) for expensive_query (rank 1 < rank 15).
 tidb-log = { workspace = true }
 # Execution statistics (ExecDetails / CopTasksDetails) for expensive_query (rank 4 < rank 15).
@@ -39,6 +41,7 @@ tidb-runtime = { workspace = true }
 arc-swap = "1"
 futures = { workspace = true }
 parking_lot = "0.12"
+tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 tidb-model = { workspace = true }

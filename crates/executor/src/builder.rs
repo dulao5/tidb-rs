@@ -850,7 +850,7 @@ fn new_sort_exec_of(
         by_items.to_vec(),
         schema.clone(),
         sctx.get_expr_ctx(),
-        vars.state.mem_tracker_bytes_limit,
+        vars.mem_root.get_bytes_limit(),
         vars.executor_concurrency,
     )
 }

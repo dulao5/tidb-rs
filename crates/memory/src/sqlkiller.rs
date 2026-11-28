@@ -69,6 +69,9 @@ pub struct SqlKiller {
     /// Go `lastCheckTime atomic.Pointer[time.Time]`: an atomic time, nil or a point in time
     /// ([`AtomicInstant`]).
     last_check_time: AtomicInstant,
+    /// Per-statement / per-second throttle for `8176` NeedKill WARN logs so high-frequency
+    /// Rust checkpoints do not flood logs while still logging immediately on first receipt.
+    last_server_mem_kill_log: AtomicInstant,
     /// Go `IsConnectionAlive`.
     pub is_connection_alive: ArcSwapOption<AliveFn>,
     on_kill: ArcSwapOption<FinishFn>,
@@ -295,10 +298,18 @@ impl SqlKiller {
         let status = self.signal.load(SeqCst);
         let err = self.get_kill_error(status);
         if status == ServerMemoryExceeded {
-            tidb_base::log_warn!(
-                "global memory controller, NeedKill signal is received successfully",
-                "conn" => self.conn_id.load(SeqCst),
-            );
+            let now = Instant::now();
+            let should_log = match self.last_server_mem_kill_log.load() {
+                None => true,
+                Some(last) => now.duration_since(last) >= Duration::from_secs(1),
+            };
+            if should_log {
+                self.last_server_mem_kill_log.store(Some(now));
+                tidb_base::log_warn!(
+                    "global memory controller, NeedKill signal is received successfully",
+                    "conn" => self.conn_id.load(SeqCst),
+                );
+            }
         }
         match err {
             Some(e) => Err(e),
@@ -326,6 +337,7 @@ impl SqlKiller {
             tidb_base::log_warn!("kill finished", "conn" => self.conn_id.load(SeqCst));
         }
         self.last_check_time.store(None);
+        self.last_server_mem_kill_log.store(None);
         if let Some(f) = self.on_reset.load().as_ref() {
             f();
         }

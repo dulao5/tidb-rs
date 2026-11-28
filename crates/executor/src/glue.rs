@@ -67,6 +67,12 @@ pub trait SessionContext: Send {
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
         None
     }
+    /// `domain.GetDomain(ctx).ExpensiveQueryHandle().LogOnQueryExceedMemQuota` (`N0` interface
+    /// inversion at rank 14, wired by `tidb-session` rank 15).
+    // glue: ExpensiveQueryHandle.LogOnQueryExceedMemQuota hook on SessionContext
+    fn mem_exceed_log_hook(&self) -> Option<tidb_memory::action::LogHook> {
+        None
+    }
     /// `sessiontxn.GetTxnManager(sctx).GetStmtReadTS()`. Async: the provider may wait for
     /// the TSO its warm-up requested (`TxnContextProvider::get_stmt_read_ts` of D05.4 returns
     /// a future), which must not block the session's task.

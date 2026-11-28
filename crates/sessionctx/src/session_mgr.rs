@@ -9,7 +9,8 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_base::Error;
 use tidb_base::mysql::{
@@ -18,11 +19,47 @@ use tidb_base::mysql::{
     ServerStatusMetadataChanged, ServerStatusNoBackslashEscaped, ServerStatusNoGoodIndexUsed,
     ServerStatusNoIndexUsed, ServerStatusWasSlow,
 };
-use tidb_execdetails::execdetails::RuntimeStatsColl;
+use tidb_execdetails::execdetails::{RuntimeStatsColl, SyncExecDetails};
 use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_memory::tracker::Tracker;
 
 use crate::stmtctx::StatementContext;
+
+/// Lock-free optional `SystemTime` (stored as nanoseconds since `UNIX_EPOCH`; `0` = `None`).
+// glue: interior-mutable Go time.Time field on shared Arc<ProcessInfo>
+#[derive(Debug, Default)]
+pub struct AtomicUnixTime(AtomicU64);
+
+impl AtomicUnixTime {
+    pub fn none() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    pub fn from_option(t: Option<SystemTime>) -> Self {
+        let cell = Self::none();
+        cell.store(t);
+        cell
+    }
+
+    pub fn load(&self) -> Option<SystemTime> {
+        let ns = self.0.load(Ordering::SeqCst);
+        (ns != 0).then(|| UNIX_EPOCH + Duration::from_nanos(ns))
+    }
+
+    pub fn store(&self, t: Option<SystemTime>) {
+        let ns = t
+            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX).max(1))
+            .unwrap_or(0);
+        self.0.store(ns, Ordering::SeqCst);
+    }
+}
+
+impl Clone for AtomicUnixTime {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.0.load(Ordering::SeqCst)))
+    }
+}
 
 /// OOMAlarmVariablesInfo is a struct for OOM alarm variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,13 +89,16 @@ pub struct ProcessInfo {
     pub resource_group_name: String,
     pub cur_txn_start_ts: u64,
     pub cur_txn_create_time: Option<SystemTime>,
-    pub expensive_log_time: Option<SystemTime>,
-    pub expensive_txn_log_time: Option<SystemTime>,
+    pub expensive_log_time: AtomicUnixTime,
+    pub expensive_txn_log_time: AtomicUnixTime,
     pub stmt_ctx: Option<Arc<StatementContext>>,
     pub mem_tracker: Option<Arc<Tracker>>,
     pub disk_tracker: Option<Arc<Tracker>>,
     pub sql_cpu_usage: Option<Arc<SQLCPUUsages>>,
     pub runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
+    pub sync_exec_details: Option<Arc<SyncExecDetails>>,
+    pub in_restricted_sql: bool,
+    pub affected_rows: u64,
     pub table_ids: Vec<i64>,
     pub index_names: Vec<String>,
     pub stats_info: String,
@@ -85,13 +125,16 @@ impl Default for ProcessInfo {
             resource_group_name: String::new(),
             cur_txn_start_ts: 0,
             cur_txn_create_time: None,
-            expensive_log_time: None,
-            expensive_txn_log_time: None,
+            expensive_log_time: AtomicUnixTime::none(),
+            expensive_txn_log_time: AtomicUnixTime::none(),
             stmt_ctx: None,
             mem_tracker: None,
             disk_tracker: None,
             sql_cpu_usage: None,
             runtime_stats_coll: None,
+            sync_exec_details: None,
+            in_restricted_sql: false,
+            affected_rows: 0,
             table_ids: Vec::new(),
             index_names: Vec::new(),
             stats_info: String::new(),

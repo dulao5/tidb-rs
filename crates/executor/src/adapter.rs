@@ -492,7 +492,10 @@ impl ExecStmt {
 
         let cmd = sctx.get_session_vars().command_value as u8;
         let sql = self.origin_text().to_owned();
-        let max_execution_time = sctx.get_session_vars().get_max_execution_time();
+        let mut max_execution_time = sctx.get_session_vars().get_max_execution_time();
+        if !sctx.get_session_vars().stmt_ctx().in_select_stmt {
+            max_execution_time = 0;
+        }
         // Update processinfo, ShowProcess() will use it.
         sctx.set_process_info(&sql, SystemTime::now(), cmd, max_execution_time);
         // StmtCtx.StmtType = stmtctx.GetStmtLabel(ctx, a.StmtNode): GetStmtLabel is D00.1,
@@ -589,7 +592,19 @@ impl ExecStmt {
     ) -> Result<Option<RecordSet>, Error> {
         // The Analyze plan is delegated to Go TiDB (constitution §4.3); no plan of the new
         // stack is one.
-        // HasMemQuotaHint / MemQuotaQuery: the MEMORY_QUOTA hint is D13.3 (A1 sets the limit).
+        if sctx
+            .get_session_vars()
+            .stmt_ctx()
+            .stmt_hints
+            .has_mem_quota_hint
+        {
+            let limit = sctx
+                .get_session_vars()
+                .stmt_ctx()
+                .stmt_hints
+                .mem_quota_query;
+            sctx.get_session_vars().mem_root.set_bytes_limit(limit);
+        }
 
         // must set plan according to the `Execute` plan before getting planDigest
         self.inherit_context_from_execute_stmt(sctx);
@@ -722,9 +737,9 @@ impl ExecStmt {
             }
             let r = self.handle_no_delay_executor(sctx, ctx, to_check).await;
             if handled {
-                // sc.DetachMemDiskTracker(): no-result statements are detached by the session's
-                // statement guard (parent `children` holds an `Arc<Tracker>`, so Drop alone does
-                // not detach); no CTE storages exist.
+                // Go adapter.go:864-865: explicitly detach from session root (`children` holds
+                // strong `Arc<Tracker>` references, so dropping `StatementContext` does not detach).
+                sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
             }
             return (handled, r);
         }
@@ -736,6 +751,7 @@ impl ExecStmt {
             // the Projection has two expressions and two columns in the schema, but we should
             // not return the result of the two expressions.
             let r = self.handle_no_delay_executor(sctx, ctx, to_check).await;
+            sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
             return (true, r);
         }
 
@@ -948,7 +964,7 @@ impl ExecStmt {
     }
 
     /// CloseRecordSet will finish the execution of current statement and do some record work
-    // go: ExecStmt.CloseRecordSet L2 (no audit plugins; trackers detach with the statement context, A1)
+    // go: ExecStmt.CloseRecordSet L2 (no audit plugins)
     pub fn close_record_set(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -957,8 +973,9 @@ impl ExecStmt {
     ) {
         self.finish_execute_stmt(sctx, txn_start_ts, last_err.as_ref(), false);
         // a.logAudit(): audit plugins are not ported.
-        // sc.DetachMemDiskTracker(): the session's finish / tracker guard explicitly detaches the
-        // statement trackers from the session root (`children` holds strong Arc refs).
+        // Go adapter.go:1734: explicitly detach from session root (`children` holds strong
+        // `Arc<Tracker>` references, so dropping `StatementContext` does not auto-detach).
+        sctx.get_session_vars().stmt_ctx().detach_mem_disk_tracker();
     }
 
     // go: ExecStmt.recordLastQueryInfo L2 (no RU details: resource control, N10)

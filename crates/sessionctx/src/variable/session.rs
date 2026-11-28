@@ -117,6 +117,12 @@ pub struct SessionVars {
     pub user: Option<tidb_parser::auth::UserIdentity>,
     /// ActiveRoles are active roles for current session (`SessionVars.ActiveRoles`).
     pub active_roles: Vec<tidb_parser::auth::RoleIdentity>,
+    /// Persistent session-root memory tracker (`SessionVars.MemTracker`,
+    /// `is_root_tracker_of_sess = true`, `label = LabelForSession`).
+    pub mem_root: Arc<tidb_memory::tracker::Tracker>,
+    /// Persistent session-root disk tracker (`SessionVars.DiskTracker`,
+    /// `label = LabelForSession`).
+    pub disk_root: Arc<tidb_memory::tracker::Tracker>,
 }
 
 /// The value type of the session's statement caches (Go `any`: planner objects).
@@ -370,6 +376,15 @@ impl SessionVars {
     // glue: stand-in: D05.2, NewSessionVars
     pub fn new(global_vars_accessor: Box<dyn GlobalVarAccessor>) -> SessionVars {
         let stmt_ctx = Arc::new(crate::stmtctx::new_stmt_ctx());
+        let mem_root = tidb_memory::tracker::new_tracker(
+            tidb_memory::tracker::LabelForSession,
+            super::tidb_vars::DefTiDBMemQuotaQuery,
+        );
+        mem_root
+            .is_root_tracker_of_sess
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let disk_root =
+            tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForSession, -1);
         SessionVars {
             stmt_ctx_slot: Arc::new(parking_lot::Mutex::new(stmt_ctx.use_chunk_alloc_cell())),
             stmt_ctx,
@@ -395,6 +410,8 @@ impl SessionVars {
             sql_cpu_usages: Arc::new(tidb_execdetails::ppcpuusage::SQLCPUUsages::default()),
             user: None,
             active_roles: Vec::new(),
+            mem_root,
+            disk_root,
         }
     }
 
@@ -690,6 +707,68 @@ impl SessionVars {
             None => tidb_base::gostd::time::local(),
         }
     }
+}
+
+/// Whitelisted read-only global memory/OOM/log system variables synced into process-wide atomics
+/// during `SysVarSync::rebuild` and startup initialization without running write/DDL/PD hooks.
+pub const READONLY_MEMORY_GLOBAL_SYSVARS: [&str; 5] = [
+    super::names::TiDBServerMemoryLimit,
+    super::names::TiDBServerMemoryLimitSessMinSize,
+    "tidb_mem_oom_action",
+    "tidb_enable_tmp_storage_on_oom",
+    "tidb_query_log_max_len",
+];
+
+struct DefaultOnlyGlobalAccessor;
+
+impl GlobalVarAccessor for DefaultOnlyGlobalAccessor {
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        get_sys_var(name).map(|sv| sv.value.clone()).ok_or_else(|| {
+            ErrUnknownSystemVar.gen_with_stack_by_args(vec![Arg::from(name.to_owned())])
+        })
+    }
+
+    fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+        Err(tidb_base::errors::new("empty result"))
+    }
+
+    fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Synchronizes the 5 whitelisted read-only global memory/OOM/log atomics from `lookup`
+/// (falling back to each variable's compiled default when absent or invalid).
+///
+/// Only runs the pure atomic-updating `SetGlobal` hooks for [`READONLY_MEMORY_GLOBAL_SYSVARS`];
+/// never runs write/DDL/PD hooks.
+// glue: read-only SysVarSync whitelist sync (#542 Part 2)
+pub fn sync_readonly_memory_globals(lookup: impl Fn(&str) -> Option<String>) {
+    let mut scratch = SessionVars::new(Box::new(DefaultOnlyGlobalAccessor));
+    for name in READONLY_MEMORY_GLOBAL_SYSVARS {
+        let Some(sv) = get_sys_var(name) else {
+            continue;
+        };
+        let raw = lookup(name).unwrap_or_else(|| sv.value.clone());
+        let (normalized, err) = sv.validate(&mut scratch, &raw, ScopeGlobal);
+        let applied = err.and_then(|()| sv.set_global_from_hook(&mut scratch, &normalized, false));
+        if applied.is_err() {
+            let (def_norm, def_err) = sv.validate(&mut scratch, &sv.value, ScopeGlobal);
+            if def_err.is_ok() {
+                let _ = sv.set_global_from_hook(&mut scratch, &def_norm, false);
+            }
+        }
+    }
+}
+
+/// Initializes the 5 whitelisted read-only global memory/OOM/log atomics from defaults.
+// glue: startup default initialization for read-only memory/OOM atomics (#542 Part 2)
+pub fn sync_readonly_memory_globals_from_defaults() {
+    sync_readonly_memory_globals(|_| None);
 }
 
 // SessionVars: Send + !Sync (N2 §5 item 1, D05.2 T9): a session moves between runtime

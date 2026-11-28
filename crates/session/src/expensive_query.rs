@@ -6,8 +6,11 @@
 //! Aligns byte-for-byte with Go TiDB v8.5.8 `util.GenLogFields` (14-field order),
 //! `expensive_query`, and `memory exceeds quota` (`specs/D00.3-logging/spec.md` §4.4).
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
 
+use arc_swap::ArcSwapOption;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::structured_log::{LogField, LogLevel, LogRecord, LogTarget};
 use tidb_execdetails::execdetails::{
@@ -15,6 +18,10 @@ use tidb_execdetails::execdetails::{
 };
 use tidb_log::{OwnedLogField, OwnedLogValue};
 use tidb_memory::tracker::format_bytes;
+use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+use tidb_sessionctx::variable::tidb_vars::{
+    ExpensiveQueryTimeThreshold, ExpensiveTxnTimeThreshold,
+};
 
 /// Default SQL truncation length for `util.GenLogFields` (`bigIntMaxLen = 8192`).
 pub const EXPENSIVE_QUERY_SQL_MAX_LEN: usize = 8192;
@@ -177,10 +184,196 @@ fn truncate_expensive_sql(sql: &str, max_len: usize) -> String {
     format!("{} len({})", &sql[..end], sql.len())
 }
 
-/// Emit `[WARN] [expensive_query]` with [`gen_log_fields`], gated on `logger().level() <= Warn`
-/// before constructing fields (Go `expensivequery.go:92-95`).
+impl ProcessInfoForLog {
+    /// Constructs a [`ProcessInfoForLog`] snapshot from a live [`ProcessInfo`] (matching Go
+    /// `pkg/util/util.go:101-168`).
+    // go-part: pkg/util/util.go GenLogFields
+    pub fn from_process_info(info: &ProcessInfo) -> Self {
+        let sql = if info.info.is_empty() {
+            String::new()
+        } else {
+            tidb_parser::normalize(&info.info, &info.redact_sql)
+        };
+        let exec_details = info
+            .sync_exec_details
+            .as_ref()
+            .map(|d| d.get_exec_details())
+            .or_else(|| info.stmt_ctx.as_ref().map(|sc| sc.get_exec_details()));
+        let affected_rows = info
+            .stmt_ctx
+            .as_ref()
+            .map_or(info.affected_rows, |sc| sc.affected_rows());
+        Self {
+            conn_id: info.id,
+            user: info.user.clone(),
+            db: info.db.clone(),
+            table_ids: info.table_ids.clone(),
+            index_names: info.index_names.clone(),
+            txn_start_ts: info.cur_txn_start_ts,
+            mem_max_bytes: info.mem_tracker.as_ref().map(|t| t.max_consumed()),
+            stats_info: info.stats_info.clone(),
+            sql,
+            session_alias: info.session_alias.clone(),
+            affected_rows,
+            exec_details,
+            cop_tasks: None,
+        }
+    }
+}
+
+struct SmSlot(Arc<dyn SessionManager>);
+
+/// Per-tick state carried by [`ExpensiveQueryHandle::run`] (exposed for deterministic unit tests).
+#[derive(Default)]
+pub struct ExpensiveQueryRunState {
+    pub last_metric_time: Option<Instant>,
+}
+
+/// Handler for the 100ms expensive-query / `max_execution_time` watchdog and OOM quota logging
+/// (Go `expensivequery.Handle`).
+#[derive(Default)]
+pub struct ExpensiveQueryHandle {
+    sm: ArcSwapOption<SmSlot>,
+}
+
+impl ExpensiveQueryHandle {
+    /// Builds a new expensive query handler (Go `NewExpensiveQueryHandle`).
+    // go: pkg/util/expensivequery/expensivequery.go NewExpensiveQueryHandle L2 (exit signal passed to run() as watch::Receiver<bool>)
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Sets the `SessionManager` used to inspect active sessions (Go `Handle.SetSessionManager`).
+    // go: pkg/util/expensivequery/expensivequery.go Handle.SetSessionManager L1
+    pub fn set_session_manager(&self, sm: Arc<dyn SessionManager>) -> &Self {
+        self.sm.store(Some(Arc::new(SmSlot(sm))));
+        self
+    }
+
+    /// Returns the currently installed `SessionManager`, if any.
+    pub fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
+        self.sm.load_full().map(|slot| Arc::clone(&slot.0))
+    }
+
+    /// Runs the 100ms expensive query / transaction / `max_execution_time` monitor loop until
+    /// `exit_rx` signals `true` (Go `Handle.Run`).
+    // go: pkg/util/expensivequery/expensivequery.go Handle.Run L2 (omits auto-analyze and runaway checker)
+    pub async fn run(&self, mut exit_rx: tokio::sync::watch::Receiver<bool>) {
+        let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        let mut state = ExpensiveQueryRunState::default();
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    self.tick_once(&mut state, Instant::now(), SystemTime::now());
+                }
+                res = exit_rx.changed() => {
+                    if res.is_err() || *exit_rx.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Executes one 100ms check cycle over `sm.show_process_list()`.
+    // go-part: pkg/util/expensivequery/expensivequery.go Handle.Run
+    pub fn tick_once(
+        &self,
+        state: &mut ExpensiveQueryRunState,
+        now_inst: Instant,
+        now_sys: SystemTime,
+    ) {
+        let Some(sm) = self.session_manager() else {
+            return;
+        };
+        let threshold = ExpensiveQueryTimeThreshold.load(Ordering::SeqCst);
+        let txn_threshold = ExpensiveTxnTimeThreshold.load(Ordering::SeqCst);
+        let need_metrics = match state.last_metric_time {
+            None => {
+                state.last_metric_time = Some(now_inst);
+                true
+            }
+            Some(last) if now_inst.duration_since(last) > Duration::from_secs(15) => {
+                state.last_metric_time = Some(now_inst);
+                true
+            }
+            Some(_) => false,
+        };
+        let logger = tidb_base::structured_log::logger();
+        let process_list = sm.show_process_list();
+        for info in process_list.values() {
+            if info.cur_txn_start_ts != 0
+                && let Some(create_time) = info.cur_txn_create_time
+            {
+                let txn_cost_time = now_sys
+                    .duration_since(create_time)
+                    .unwrap_or(Duration::ZERO);
+                if txn_cost_time >= Duration::from_secs(txn_threshold) {
+                    if need_metrics {
+                        tidb_metrics::observe_ongoing_txn_duration(
+                            info.in_restricted_sql,
+                            txn_cost_time.as_secs_f64(),
+                        );
+                    }
+                    let should_log_txn = info.expensive_txn_log_time.load().is_none_or(|t| {
+                        now_sys.duration_since(t).unwrap_or(Duration::ZERO)
+                            > Duration::from_secs(600)
+                    });
+                    if should_log_txn && logger.level() <= LogLevel::Warn {
+                        let for_log = ProcessInfoForLog::from_process_info(info);
+                        log_expensive_query_with_msg(txn_cost_time, &for_log, "expensive_txn");
+                        info.expensive_txn_log_time.store(Some(now_sys));
+                    }
+                }
+            }
+            if info.info.is_empty() {
+                continue;
+            }
+            let cost_time = now_sys.duration_since(info.time).unwrap_or(Duration::ZERO);
+            let should_log_query = info.expensive_log_time.load().is_none_or(|t| {
+                now_sys.duration_since(t).unwrap_or(Duration::ZERO) > Duration::from_secs(60)
+            });
+            if should_log_query
+                && cost_time >= Duration::from_secs(threshold)
+                && logger.level() <= LogLevel::Warn
+            {
+                let for_log = ProcessInfoForLog::from_process_info(info);
+                log_expensive_query_with_msg(cost_time, &for_log, "expensive_query");
+                info.expensive_log_time.store(Some(now_sys));
+            }
+            if info.max_execution_time > 0
+                && cost_time > Duration::from_millis(info.max_execution_time)
+            {
+                let max_exec = Duration::from_millis(info.max_execution_time);
+                let pi_str = info.summary_string();
+                tidb_base::log_warn!(
+                    "execution timeout, kill it",
+                    "costTime" => cost_time,
+                    "maxExecutionTime" => max_exec,
+                    "processInfo" => pi_str.as_str(),
+                );
+                sm.kill(info.id, true, true, false);
+            }
+            // log-skip: Handle.Run:104 auto analyze is not ported on the read-only node
+            // log-skip: Handle.Run:111 runaway checker is blocked-by:N10
+        }
+    }
+
+    /// Prints a log when memory usage of `conn_id` exceeds its memory quota
+    /// (Go `Handle.LogOnQueryExceedMemQuota`, `expensivequery.go:126-145`).
+    // go-part: pkg/util/expensivequery/expensivequery.go Handle.LogOnQueryExceedMemQuota
+    pub fn log_on_query_exceed_mem_quota(&self, conn_id: u64) {
+        let sm = self.session_manager();
+        log_on_query_exceed_mem_quota_with_sm(sm.as_deref(), conn_id);
+    }
+}
+
+/// Emits `[WARN]` with [`gen_log_fields`] and message `msg` (`"expensive_query"`,
+/// `"expensive_txn"`, or `"memory exceeds quota"`).
 // go: pkg/util/expensivequery/expensivequery.go logExpensiveQuery L1
-pub fn log_expensive_query(cost_time: Duration, info: &ProcessInfoForLog) {
+pub fn log_expensive_query_with_msg(cost_time: Duration, info: &ProcessInfoForLog, msg: &str) {
     let logger = tidb_base::structured_log::logger();
     if logger.level() > LogLevel::Warn {
         return;
@@ -193,15 +386,46 @@ pub fn log_expensive_query(cost_time: Duration, info: &ProcessInfoForLog) {
         logger_name: "",
         file: file!(),
         line: line!(),
-        msg: "expensive_query",
+        msg,
         fields: &borrowed,
     });
 }
 
-/// Emit `[WARN] ["memory exceeds quota"]` with [`gen_log_fields`] (or `[INFO]`
-/// `"expensive_query during bootstrap phase"` `[conn=...]` when `info` is `None`), gated on
-/// `logger().level() <= Warn` (Go `expensivequery.go:126-154`).
+/// Emit `[WARN] [expensive_query]` with [`gen_log_fields`], gated on `logger().level() <= Warn`
+/// before constructing fields (Go `expensivequery.go:92-95`).
+// go-part: pkg/util/expensivequery/expensivequery.go logExpensiveQuery
+pub fn log_expensive_query(cost_time: Duration, info: &ProcessInfoForLog) {
+    log_expensive_query_with_msg(cost_time, info, "expensive_query");
+}
+
+/// Go `Handle.LogOnQueryExceedMemQuota` (`expensivequery.go:126-145`):
+/// 1. Returns immediately when `logger().level() > LogLevel::Warn`.
+/// 2. When `sm` is `None` (bootstrap phase), emits `[INFO] "expensive_query during bootstrap phase" ["conn"=conn_id]`.
+/// 3. When `sm` is `Some` and `sm.get_process_info(conn_id)` is `None`, returns silently with NO log.
+/// 4. Otherwise emits `[WARN] ["memory exceeds quota"]` with exact 14-section fields.
 // go: pkg/util/expensivequery/expensivequery.go Handle.LogOnQueryExceedMemQuota L1
+pub fn log_on_query_exceed_mem_quota_with_sm(sm: Option<&dyn SessionManager>, conn_id: u64) {
+    let logger = tidb_base::structured_log::logger();
+    if logger.level() > LogLevel::Warn {
+        return;
+    }
+    let Some(sm) = sm else {
+        tidb_base::log_info!("expensive_query during bootstrap phase", "conn" => conn_id);
+        return;
+    };
+    let Some(info) = sm.get_process_info(conn_id) else {
+        return;
+    };
+    let cost_time = SystemTime::now()
+        .duration_since(info.time)
+        .unwrap_or(Duration::ZERO);
+    let for_log = ProcessInfoForLog::from_process_info(&info);
+    log_expensive_query_with_msg(cost_time, &for_log, "memory exceeds quota");
+}
+
+/// Emit `[WARN] ["memory exceeds quota"]` directly from a pre-built [`ProcessInfoForLog`] snapshot
+/// (test / formatting helper; production OOM hooks use [`log_on_query_exceed_mem_quota_with_sm`]).
+// glue: direct ProcessInfoForLog formatter for golden log parity tests
 pub fn log_on_query_exceed_mem_quota(
     conn_id: u64,
     cost_time: Duration,
@@ -215,17 +439,7 @@ pub fn log_on_query_exceed_mem_quota(
         tidb_base::log_info!("expensive_query during bootstrap phase", "conn" => conn_id);
         return;
     };
-    let owned = gen_log_fields(cost_time, info, EXPENSIVE_QUERY_SQL_MAX_LEN);
-    let borrowed: Vec<LogField<'_>> = owned.iter().map(OwnedLogField::as_field).collect();
-    logger.log(&LogRecord {
-        target: LogTarget::Main,
-        level: LogLevel::Warn,
-        logger_name: "",
-        file: file!(),
-        line: line!(),
-        msg: "memory exceeds quota",
-        fields: &borrowed,
-    });
+    log_expensive_query_with_msg(cost_time, info, "memory exceeds quota");
 }
 
 #[cfg(test)]
