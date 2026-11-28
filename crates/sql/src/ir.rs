@@ -103,14 +103,16 @@ pub enum ShowBinaryOp {
 }
 
 /// The options of `BEGIN` / `START TRANSACTION` the read-only transaction reads (D05.4 spec
-/// §6): `READ ONLY` is always accepted (N11 D8) and `WITH CONSISTENT SNAPSHOT` /
-/// `WITH CAUSAL CONSISTENCY ONLY` change nothing for a transaction that only reads, so the
-/// transaction mode is all that is kept.
+/// §6): `read_only` tracks `START TRANSACTION READ ONLY` (Go `executeBegin` checks
+/// `tidb_enable_noop_functions`); `WITH CONSISTENT SNAPSHOT` / `WITH CAUSAL CONSISTENCY ONLY`
+/// change nothing for a transaction that only reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Begin {
     /// `BEGIN PESSIMISTIC` / `BEGIN OPTIMISTIC` (Go `ast.Pessimistic` / `ast.Optimistic`),
     /// empty for the session's `tidb_txn_mode`.
     pub mode: String,
+    /// `START TRANSACTION READ ONLY` (`true`) vs `READ WRITE` / omitted (`false`).
+    pub read_only: bool,
 }
 
 /// One assignment of a `SET` statement.
@@ -413,6 +415,7 @@ pub fn lower_statement(stmt: &ast::Stmt, sql: &str) -> Result<Lowered, SqlError>
             }
             Statement::Begin(Begin {
                 mode: b.mode.to_owned(),
+                read_only: b.read_only,
             })
         }
         ast::Stmt::Commit(_) => Statement::Commit,
@@ -1237,19 +1240,22 @@ mod tests {
     #[test]
     fn session_statements() {
         assert_eq!(lower("USE `sbtest`").stmt, Statement::Use("sbtest".into()));
-        let begin = |mode: &str| {
+        let begin = |mode: &str, read_only: bool| {
             Statement::Begin(Begin {
                 mode: mode.to_owned(),
+                read_only,
             })
         };
-        assert_eq!(lower("BEGIN").stmt, begin(""));
-        assert_eq!(lower("START TRANSACTION READ ONLY").stmt, begin(""));
+        assert_eq!(lower("BEGIN").stmt, begin("", false));
+        assert_eq!(lower("START TRANSACTION").stmt, begin("", false));
+        assert_eq!(lower("START TRANSACTION READ ONLY").stmt, begin("", true));
+        assert_eq!(lower("START TRANSACTION READ WRITE").stmt, begin("", false));
         assert_eq!(
             lower("START TRANSACTION WITH CONSISTENT SNAPSHOT").stmt,
-            begin("")
+            begin("", false)
         );
-        assert_eq!(lower("BEGIN PESSIMISTIC").stmt, begin("PESSIMISTIC"));
-        assert_eq!(lower("begin optimistic").stmt, begin("OPTIMISTIC"));
+        assert_eq!(lower("BEGIN PESSIMISTIC").stmt, begin("PESSIMISTIC", false));
+        assert_eq!(lower("begin optimistic").stmt, begin("OPTIMISTIC", false));
         let e = err("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
         assert_eq!(
             (e.code, e.message.as_str()),
@@ -1286,6 +1292,71 @@ mod tests {
                 global: false,
                 value: SetValue::Literal(Literal::Int(0))
             }])
+        );
+        for (sql, name, global, val) in [
+            (
+                "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                "tx_isolation_one_shot",
+                false,
+                "READ-COMMITTED",
+            ),
+            (
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                "tx_isolation_one_shot",
+                false,
+                "REPEATABLE-READ",
+            ),
+            (
+                "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+                "tx_isolation_one_shot",
+                false,
+                "READ-UNCOMMITTED",
+            ),
+            (
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "tx_isolation_one_shot",
+                false,
+                "SERIALIZABLE",
+            ),
+            (
+                "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                "tx_isolation",
+                false,
+                "READ-COMMITTED",
+            ),
+            (
+                "SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                "tx_isolation",
+                true,
+                "READ-COMMITTED",
+            ),
+            ("SET TRANSACTION READ ONLY", "tx_read_only", false, "1"),
+            ("SET TRANSACTION READ WRITE", "tx_read_only", false, "0"),
+        ] {
+            assert_eq!(
+                lower(sql).stmt,
+                Statement::Set(vec![SetAssignment::SysVar {
+                    name: name.into(),
+                    global,
+                    value: SetValue::Literal(Literal::Str(val.into())),
+                }]),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            lower("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE").stmt,
+            Statement::Set(vec![
+                SetAssignment::SysVar {
+                    name: "tx_isolation_one_shot".into(),
+                    global: false,
+                    value: SetValue::Literal(Literal::Str("READ-COMMITTED".into())),
+                },
+                SetAssignment::SysVar {
+                    name: "tx_read_only".into(),
+                    global: false,
+                    value: SetValue::Literal(Literal::Str("0".into())),
+                },
+            ])
         );
         assert_eq!(
             lower("SET @a = 1").stmt,

@@ -41,6 +41,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "transaction_isolation",
     "transaction_read_only",
     "tx_isolation",
+    "tx_isolation_one_shot",
     "tx_read_only",
     "unique_checks",
     "wait_timeout",

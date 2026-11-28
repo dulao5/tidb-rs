@@ -260,4 +260,35 @@ mod tests {
         t.read_with(100, &s8);
         assert_eq!(t.schema_at(100).map(|s| s.version()), Some(7));
     }
+
+    #[test]
+    fn one_shot_isolation_applies_only_to_next_txn() {
+        let mut s = tidb_session::Session::new(
+            tidb_session::Dialect::MySQL,
+            Box::new(crate::router::newstack::ClusterGlobals::compiled_defaults()),
+        );
+        s.load_common_global_variables_if_needed().unwrap();
+        let vars = s.vars_mut();
+        // Emulate `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` outside txn -> OneShotUse.
+        let sv = tidb_sessionctx::variable::get_sys_var("tx_isolation_one_shot").unwrap();
+        sv.set_session_from_hook(vars, "READ-COMMITTED").unwrap();
+        // OneShotSet does not apply if SET itself failed before statement commit.
+        assert_eq!(vars.isolation_level_for_new_txn(), "REPEATABLE-READ");
+
+        vars.set_txn_isolation_level_one_shot_state_for_next_txn();
+        let iso1 = vars.isolation_level_for_new_txn();
+        assert_eq!(iso1, "READ-COMMITTED");
+        let txn1 = PocTxn::new("PESSIMISTIC", &iso1, 100, Instant::now(), None);
+        assert_eq!(txn1.rule(), ReadTsRule::PerStatement);
+        assert_eq!(stmt_ts(Some(&txn1)), StmtTs::NewTso);
+
+        // Next transaction after commit reverts to session `transaction_isolation` (REPEATABLE-READ).
+        txn1.end(TxnEnd::Commit);
+        vars.set_txn_isolation_level_one_shot_state_for_next_txn();
+        let iso2 = vars.isolation_level_for_new_txn();
+        assert_eq!(iso2, "REPEATABLE-READ");
+        let txn2 = PocTxn::new("PESSIMISTIC", &iso2, 200, Instant::now(), None);
+        assert_eq!(txn2.rule(), ReadTsRule::StartTs);
+        assert_eq!(stmt_ts(Some(&txn2)), StmtTs::Start(200));
+    }
 }

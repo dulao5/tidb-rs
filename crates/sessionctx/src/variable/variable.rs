@@ -383,6 +383,9 @@ impl SysVar {
             if s.global_vars_accessor.uses_cached_globals()
                 && self.has_global_scope()
                 && !self.skip_sysvar_cache()
+                // `tidb_slow_log_max_per_sec`'s GetGlobal hook reads the cached global value and
+                // converts stored `"0"` via `int(rate.Inf)` matching Go (1000000 on arm64, 0 on amd64).
+                && self.name != "tidb_slow_log_max_per_sec"
             {
                 let val = s.global_vars_accessor.get_global_sys_var(self.name)?;
                 return Ok(self.redact_cached_global(val));

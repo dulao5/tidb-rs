@@ -59,7 +59,8 @@ pub trait GlobalVarAccessor: Send {
     /// True when global values come from a sysvar cache rebuilt without running `SetGlobal`
     /// hooks (#539). `SysVar::get_global_from_hook` then reads `ScopeGlobal` variables
     /// (`!skip_sysvar_cache()`) from `get_global_sys_var` instead of process-wide atomics
-    /// that were never populated by `SetGlobal`.
+    /// that were never populated by `SetGlobal`, and cache-aware `GetGlobal` hooks (such as
+    /// `tidb_slow_log_max_per_sec`) read `get_global_sys_var` directly.
     // glue: read cluster global values from SysVarCache when SetGlobal hooks are disabled (#539, #541)
     fn uses_cached_globals(&self) -> bool {
         false
