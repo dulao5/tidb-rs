@@ -119,6 +119,12 @@ where
     F: ServerEngineFactory + 'static,
     Fut: Future<Output = ()>,
 {
+    if config.tls.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--protocol-engine=server does not support TLS yet (pass --auto-tls=false without --ssl-cert/--ssl-key for plaintext, or use --protocol-engine=poc for TLS; Part 2b adds upgradeToTLS)",
+        ));
+    }
     let config = Arc::new(config);
     let factory = Arc::new(factory);
     tokio::pin!(shutdown);
@@ -152,9 +158,10 @@ where
 /// 1. Run [`tidb_mysql_protocol::handshake_plain`] over `ClientConnHandshakeIo` (initial v10
 ///    greeting with random salt, `HandshakeResponse41`, auth switch / `AuthMoreData`, privilege
 ///    verification, `open_session`, `use_db`, Go handshake logs, and final `OK`/ERR packet).
-/// 2. Convert the authenticated session into [`QueryCtx`], register connection control with
-///    `ServerSessionManager`, and run the Part 2a command loop (`COM_QUIT`, `COM_PING`,
-///    `COM_INIT_DB`, streaming `COM_QUERY`).
+/// 2. Convert the authenticated session into [`QueryCtx`] (infallible in Part 2a because
+///    `set_collation` logs and ignores errors per Go's `terror.Log`), register connection control
+///    with `ServerSessionManager`, and run the Part 2a command loop (`COM_QUIT`, `COM_PING`,
+///    streaming `COM_QUERY`).
 pub(crate) async fn serve_conn_server_engine<F: ServerEngineFactory>(
     conn: Arc<BufferedReadConn>,
     peer_addr: String,
@@ -847,6 +854,30 @@ mod tests {
         let _ = srv_stop_tx.send(());
         let _ = poc_task.await;
         let _ = srv_task.await;
+        drop(rt);
+    }
+
+    #[tokio::test]
+    async fn server_engine_serve_rejects_tls_config() {
+        let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig::default()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let tls = tidb_mysql_protocol::tls::auto_tls_config(&["localhost"]).expect("auto tls");
+        let cfg = ServerConfig {
+            tls: Some(tls),
+            ..ServerConfig::default()
+        };
+        let err = serve(
+            listener,
+            cfg,
+            test_factory(),
+            ServerSessionManager::new_standalone(),
+            rt.pool().clone(),
+            std::future::pending::<()>(),
+        )
+        .await
+        .expect_err("server_engine::serve must reject TLS config instead of dropping it");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--protocol-engine=server"));
         drop(rt);
     }
 }

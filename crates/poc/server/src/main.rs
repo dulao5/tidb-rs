@@ -365,6 +365,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(e) = validate_protocol_engine_tls(&args.protocol_engine, tls.is_some()) {
+        // Fail fast rather than silently dropping TLS and letting PREFERRED clients fall back to
+        // plaintext before D03.1 Part 2b ports `upgradeToTLS`.
+        let err_str = e.to_string();
+        tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
+        let _ = tidb_log::sync();
+        std::process::exit(2);
+    }
     let config = ServerConfig {
         server_version: server_ver.clone(),
         default_auth_plugin: args.default_auth_plugin.clone(),
@@ -963,6 +971,22 @@ fn tls_config(args: &Args) -> std::io::Result<Option<TlsConfig>> {
     Ok(Some(config))
 }
 
+/// Reject `--protocol-engine=server` when TLS is configured (via `--ssl-cert`/`--ssl-key` or
+/// `--auto-tls=true`) so `PREFERRED` clients never silently downgrade to plaintext before Part 2b
+/// ports `upgradeToTLS`.
+fn validate_protocol_engine_tls(
+    protocol_engine: &str,
+    tls_configured: bool,
+) -> std::io::Result<()> {
+    if protocol_engine == "server" && tls_configured {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--protocol-engine=server does not support TLS yet (pass --auto-tls=false without --ssl-cert/--ssl-key for plaintext, or use --protocol-engine=poc for TLS; Part 2b adds upgradeToTLS)",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering::SeqCst;
@@ -970,7 +994,20 @@ mod tests {
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::tidb_vars::ForcePriority;
 
-    use super::{apply_startup_global_vars, system_hostname};
+    use super::{apply_startup_global_vars, system_hostname, validate_protocol_engine_tls};
+
+    #[test]
+    fn protocol_engine_server_rejects_tls_at_startup() {
+        let err = validate_protocol_engine_tls("server", true)
+            .expect_err("server engine must fail fast when TLS is configured");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--protocol-engine=server"));
+
+        validate_protocol_engine_tls("server", false)
+            .expect("server engine without TLS must be allowed");
+        validate_protocol_engine_tls("poc", true).expect("poc engine with TLS must be allowed");
+        validate_protocol_engine_tls("poc", false).expect("poc engine without TLS must be allowed");
+    }
 
     #[test]
     fn startup_global_vars_match_config() {
