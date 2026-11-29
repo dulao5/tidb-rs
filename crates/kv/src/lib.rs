@@ -18,6 +18,7 @@ pub mod key;
 pub mod kv;
 pub mod mpp;
 pub mod option;
+pub mod server_info;
 pub mod set;
 pub mod txn;
 pub mod txn_scope_var;
@@ -27,3 +28,7 @@ pub use context::Context;
 pub use key::Handle;
 pub use key::Key;
 pub use key::KeyRange;
+pub use server_info::{
+    ServerInfoProvider, TiDBServerEndpoint, clear_global_server_info_provider,
+    global_server_info_provider, set_global_server_info_provider,
+};

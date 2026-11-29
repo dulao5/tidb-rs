@@ -29,6 +29,7 @@ pub struct Store<S: TiKVStore> {
     replica_read_seed: AtomicU32,
     pub(crate) numcpu: isize,
     pub(crate) pool: Option<ExecPool>,
+    pub(crate) server_info_provider: Option<Arc<dyn tidb_kv::ServerInfoProvider>>,
 }
 
 /// NewStore creates a new store instance. The coprocessor cache config is D07.4's.
@@ -40,10 +41,27 @@ pub fn new_store<S: TiKVStore>(s: Arc<S>, pool: Option<ExecPool>, seed: u32) -> 
         replica_read_seed: AtomicU32::new(seed),
         numcpu: std::thread::available_parallelism().map_or(1, |n| n.get()) as isize,
         pool,
+        server_info_provider: None,
     }
 }
 
 impl<S: TiKVStore> Store<S> {
+    /// Attaches an explicit [`tidb_kv::ServerInfoProvider`] for `kv.TiDB` coprocessor fanout.
+    // glue: optional per-store ServerInfoProvider injection (falls back to global provider)
+    pub fn with_server_info_provider(
+        mut self,
+        provider: Arc<dyn tidb_kv::ServerInfoProvider>,
+    ) -> Self {
+        self.server_info_provider = Some(provider);
+        self
+    }
+
+    /// Returns the per-store [`tidb_kv::ServerInfoProvider`], if explicitly configured.
+    // glue: accessor for optional per-store ServerInfoProvider
+    pub fn server_info_provider(&self) -> Option<Arc<dyn tidb_kv::ServerInfoProvider>> {
+        self.server_info_provider.as_ref().map(Arc::clone)
+    }
+
     /// Close releases resources allocated for coprocessor.
     // go: Store.Close L1
     pub fn close(&self) {

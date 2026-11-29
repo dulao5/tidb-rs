@@ -580,10 +580,33 @@ fn govec_copr() {
     }
 }
 
-/// `kv.TiDB` requests need `infosync.GetAllServerInfo` (D06.5): the boundary stub fails
-/// instead of building no task.
+struct StaticServerInfoProvider(Vec<tidb_kv::TiDBServerEndpoint>);
+
+impl tidb_kv::ServerInfoProvider for StaticServerInfoProvider {
+    fn get_all_server_info(&self) -> tidb_kv::kv::KvFuture<'_, Vec<tidb_kv::TiDBServerEndpoint>> {
+        let eps = self.0.clone();
+        Box::pin(async move { Ok(eps) })
+    }
+}
+
+struct GlobalProviderGuard;
+
+impl Drop for GlobalProviderGuard {
+    fn drop(&mut self) {
+        tidb_kv::clear_global_server_info_provider();
+    }
+}
+
+static GLOBAL_PROVIDER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Uninitialized `ServerInfoProvider` must return Go's `"infoSyncer is not initialized"`
+/// error rather than silently returning an empty task list.
 #[test]
-fn tidb_store_type_is_a_boundary_stub() {
+fn tidb_store_type_uninitialized_provider_returns_error() {
+    let _lock = GLOBAL_PROVIDER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    tidb_kv::clear_global_server_info_provider();
     let cache = new_region_cache(Arc::new(LayoutCache {
         regions: Vec::new(),
     }));
@@ -594,5 +617,131 @@ fn tidb_store_type_is_a_boundary_stub() {
     let mut opt = BuildCopTaskOpt::new(&req, &cache);
     let ranges = new_key_ranges(build_key_ranges(&[b"a", b"b"]));
     let err = block_on(build_cop_tasks(&mut NoBo, &ranges, &mut opt)).unwrap_err();
-    assert!(err.to_string().contains("D06.5"), "{err}");
+    assert!(
+        err.to_string().contains("infoSyncer is not initialized"),
+        "{err}"
+    );
+}
+
+/// `kv.TiDB` requests fan out one `CmdCop` task per TiDB server in deterministic `ddl_id`
+/// order, with IPv6-safe `[host]:port` formatting and `row_count_hint = -1`.
+#[test]
+fn tidb_store_type_multi_node_fanout_and_ipv6() {
+    let cache = new_region_cache(Arc::new(LayoutCache {
+        regions: Vec::new(),
+    }));
+    let req = Request {
+        store_type: tidb_base::kv::TiDB,
+        ..Default::default()
+    };
+    let provider: Arc<dyn tidb_kv::ServerInfoProvider> = Arc::new(StaticServerInfoProvider(vec![
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "node-b".to_owned(),
+            ip: "2001:db8::1".to_owned(),
+            status_port: 10081,
+            server_id: 2,
+        },
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "node-a".to_owned(),
+            ip: "10.0.0.1".to_owned(),
+            status_port: 10080,
+            server_id: 1,
+        },
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "node-c".to_owned(),
+            ip: "[::1]".to_owned(),
+            status_port: 10082,
+            server_id: 3,
+        },
+    ]));
+    let mut opt = BuildCopTaskOpt::new(&req, &cache);
+    opt.server_info_provider = Some(provider);
+    let ranges = new_key_ranges(build_key_ranges(&[b"a", b"b"]));
+    let tasks = block_on(build_cop_tasks(&mut NoBo, &ranges, &mut opt)).unwrap();
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks[0].store_addr, "10.0.0.1:10080");
+    assert_eq!(tasks[1].store_addr, "[2001:db8::1]:10081");
+    assert_eq!(tasks[2].store_addr, "[::1]:10082");
+    for task in &tasks {
+        assert_eq!(task.cmd_type, tidb_store::copr::coprocessor::CmdCop);
+        assert_eq!(task.store_type, tidb_base::kv::TiDB);
+        assert_eq!(task.row_count_hint, -1);
+        assert!(task.resp_chan.is_some());
+        assert_eq!(task.ranges.len(), 1);
+    }
+}
+
+/// When `req.tidb_server_id > 0`, only the matching TiDB server gets a task (used for
+/// `DDLOwner` single-node routing).
+#[test]
+fn tidb_store_type_filters_by_tidb_server_id() {
+    let cache = new_region_cache(Arc::new(LayoutCache {
+        regions: Vec::new(),
+    }));
+    let provider: Arc<dyn tidb_kv::ServerInfoProvider> = Arc::new(StaticServerInfoProvider(vec![
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "node-1".to_owned(),
+            ip: "10.0.0.1".to_owned(),
+            status_port: 10080,
+            server_id: 11,
+        },
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "node-2".to_owned(),
+            ip: "10.0.0.2".to_owned(),
+            status_port: 10081,
+            server_id: 22,
+        },
+    ]));
+    let ranges = new_key_ranges(build_key_ranges(&[b"a", b"b"]));
+
+    let req = Request {
+        store_type: tidb_base::kv::TiDB,
+        tidb_server_id: 22,
+        ..Default::default()
+    };
+    let mut opt = BuildCopTaskOpt::new(&req, &cache);
+    opt.server_info_provider = Some(Arc::clone(&provider));
+    let tasks = block_on(build_cop_tasks(&mut NoBo, &ranges, &mut opt)).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].store_addr, "10.0.0.2:10081");
+
+    let req_miss = Request {
+        store_type: tidb_base::kv::TiDB,
+        tidb_server_id: 99,
+        ..Default::default()
+    };
+    let mut opt_miss = BuildCopTaskOpt::new(&req_miss, &cache);
+    opt_miss.server_info_provider = Some(provider);
+    let tasks_miss = block_on(build_cop_tasks(&mut NoBo, &ranges, &mut opt_miss)).unwrap();
+    assert!(tasks_miss.is_empty());
+}
+
+/// When `opt.server_info_provider` is `None`, `build_tidb_mem_cop_tasks` falls back to
+/// `tidb_kv::global_server_info_provider()`.
+#[test]
+fn tidb_store_type_uses_global_provider_fallback() {
+    let _lock = GLOBAL_PROVIDER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _guard = GlobalProviderGuard;
+    tidb_kv::set_global_server_info_provider(Arc::new(StaticServerInfoProvider(vec![
+        tidb_kv::TiDBServerEndpoint {
+            ddl_id: "global-1".to_owned(),
+            ip: "127.0.0.1".to_owned(),
+            status_port: 10080,
+            server_id: 7,
+        },
+    ])));
+    let cache = new_region_cache(Arc::new(LayoutCache {
+        regions: Vec::new(),
+    }));
+    let req = Request {
+        store_type: tidb_base::kv::TiDB,
+        ..Default::default()
+    };
+    let mut opt = BuildCopTaskOpt::new(&req, &cache);
+    let ranges = new_key_ranges(build_key_ranges(&[b"a", b"b"]));
+    let tasks = block_on(build_cop_tasks(&mut NoBo, &ranges, &mut opt)).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].store_addr, "127.0.0.1:10080");
 }

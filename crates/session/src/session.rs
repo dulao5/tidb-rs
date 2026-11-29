@@ -894,6 +894,7 @@ impl SessionCore {
             resource_group_name: sc.resource_group_name.clone(),
             cur_txn_start_ts,
             cur_txn_create_time,
+            cursor_start_ts: Vec::new(),
             expensive_log_time: AtomicUnixTime::none(),
             expensive_txn_log_time: AtomicUnixTime::from_option(
                 old_pi

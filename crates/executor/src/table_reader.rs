@@ -145,8 +145,8 @@ impl TableReaderExecutorContext {
 
 /// newTableReaderExecutorContext builds the frozen execution context for [`TableReaderExecutor`].
 ///
-/// `domain.DDL()` is D06.5 (not ported), so `get_ddl_owner` is `None`.
-// go: newTableReaderExecutorContext L2 (domain.DDL is D06.5 so get_ddl_owner is None; N2 freezes session contexts)
+/// Reads the optional zero-blocking cached `GetDDLOwnerFn` from `sctx` (D06.5 Part 2b).
+// go: newTableReaderExecutorContext L2 (uses cached non-blocking get_ddl_owner_fn; N2 freezes session contexts)
 pub fn new_table_reader_executor_context(
     sctx: &dyn SessionContext,
 ) -> Result<TableReaderExecutorContext, Error> {
@@ -158,6 +158,7 @@ pub fn new_table_reader_executor_context(
     let info_schema = sctx
         .get_info_schema()
         .map(|is| is as Arc<dyn MetaOnlyInfoSchema>);
+    let get_ddl_owner = sctx.get_ddl_owner_fn();
     Ok(TableReaderExecutorContext {
         dctx,
         rctx,
@@ -165,7 +166,7 @@ pub fn new_table_reader_executor_context(
         ectx,
         stmt_mem_tracker,
         info_schema,
-        get_ddl_owner: None,
+        get_ddl_owner,
     })
 }
 

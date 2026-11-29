@@ -86,6 +86,9 @@ pub struct SyncConfig {
     pub min_start_ts_interval: Duration,
     /// Optional global sysvar cache for reading live `tidb_gc_max_wait_time` (defaults to 86400s).
     pub sys_var_cache: Option<Arc<tidb_systable::sysvar_cache::SysVarCache>>,
+    /// When `true`, skips registering `/topology/tidb/<ip>:<listening_port>/{info,ttl}` (D1
+    /// defaults to `false`: register with `"role": "read-only"`).
+    pub skip_register_to_dashboard: bool,
 }
 
 impl std::fmt::Debug for SyncConfig {
@@ -104,6 +107,10 @@ impl std::fmt::Debug for SyncConfig {
             .field("enable_32bits_conn_id", &self.enable_32bits_conn_id)
             .field("min_start_ts_interval", &self.min_start_ts_interval)
             .field("has_sys_var_cache", &self.sys_var_cache.is_some())
+            .field(
+                "skip_register_to_dashboard",
+                &self.skip_register_to_dashboard,
+            )
             .finish()
     }
 }
@@ -127,6 +134,7 @@ impl SyncConfig {
             kill_all_connections: None,
             min_start_ts_interval: DEFAULT_MIN_START_TS_INTERVAL,
             sys_var_cache: None,
+            skip_register_to_dashboard: false,
         }
     }
 }
@@ -154,7 +162,12 @@ struct Inner {
     /// Cluster-unique `/tidb/server_id/<id>` lease handle when global kill is enabled.
     server_id_lease: Option<Arc<ServerIdLease>>,
     server_id: std::sync::atomic::AtomicU64,
+    labels: parking_lot::RwLock<std::collections::BTreeMap<String, String>>,
+    /// Ported `InfoSyncer` handling `/topology/tidb/<ip>:<listening_port>/{info,ttl}` and
+    /// `ServerInfoProvider` cluster discovery without duplicating `/tidb/server/info/<ddl_id>`.
+    info_syncer: Arc<tidb_domain::infosync::InfoSyncer>,
     server_id_keeper_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    topology_keeper_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     wake: Notify,
     stalled: AtomicBool,
     stop: tokio::sync::watch::Sender<bool>,
@@ -229,6 +242,23 @@ impl SchemaSync {
                     None
                 };
                 let initial_server_id = cfg.info.server_id;
+                let mut initial_labels = cfg.info.labels.clone();
+                crate::serverinfo::enforce_read_only_label(&mut initial_labels);
+                let mut initial_info = cfg.info.clone();
+                initial_info.labels = initial_labels.clone();
+                let etcd_backend = Arc::new(
+                    tidb_domain::infosync::EtcdClientBackend::new(
+                        etcd.clone(),
+                        cfg.pd_endpoints.clone(),
+                    )
+                    .with_runtime_handle(handle.clone()),
+                );
+                let info_syncer = tidb_domain::infosync::InfoSyncer::new_unregistered(
+                    initial_info,
+                    Some(Arc::clone(&etcd_backend) as Arc<dyn tidb_domain::infosync::EtcdBackend>),
+                    Some(etcd_backend as Arc<dyn tidb_domain::infosync::EtcdBackend>),
+                    None,
+                );
                 let (stop, _) = tokio::sync::watch::channel(false);
                 let registry = Registry::new(cfg.limits);
                 let ported = crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
@@ -242,6 +272,7 @@ impl SchemaSync {
                     // (PoC's adapter never emits Prometheus metrics in any mode).
                     registry.set_validator_emit_logs(false);
                 }
+                let skip_topology = cfg.skip_register_to_dashboard;
                 let inner = Arc::new(Inner {
                     registry,
                     ported,
@@ -253,11 +284,25 @@ impl SchemaSync {
                     sync_loop_handle: tokio::sync::Mutex::new(None),
                     server_id_lease: server_id_lease.clone(),
                     server_id: std::sync::atomic::AtomicU64::new(initial_server_id),
+                    labels: parking_lot::RwLock::new(initial_labels),
+                    info_syncer: Arc::clone(&info_syncer),
                     server_id_keeper_handle: tokio::sync::Mutex::new(None),
+                    topology_keeper_handle: tokio::sync::Mutex::new(None),
                     wake: Notify::new(),
                     stalled: AtomicBool::new(false),
                     stop: stop.clone(),
                 });
+                if !skip_topology {
+                    if let Err(e) = inner.info_syncer.restart_topology().await {
+                        let err_str = e.to_string();
+                        tidb_base::log_error!(
+                            "store topology info failed",
+                            "error" => err_str.as_str(),
+                        );
+                    }
+                    let topo_handle = inner.ctrl_handle.spawn(inner.clone().topology_keeper());
+                    *inner.topology_keeper_handle.lock().await = Some(topo_handle);
+                }
                 if let Some(lease) = server_id_lease {
                     let inner_for_restore = Arc::clone(&inner);
                     let lease_for_restore = Arc::clone(&lease);
@@ -320,6 +365,69 @@ impl SchemaSync {
         &self.inner.cfg.info.ddl_id
     }
 
+    /// Updates dynamic server labels (preserving `"role": "read-only"`) and republishes
+    /// `/tidb/server/info/<ddl_id>` if currently registered.
+    pub async fn update_server_labels(
+        &self,
+        labels: std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut merged = self.inner.labels.read().clone();
+        let mut changed = false;
+        for (k, v) in labels {
+            if k == crate::serverinfo::READ_ONLY_LABEL_KEY {
+                continue;
+            }
+            if merged.get(&k).map(String::as_str) != Some(v.as_str()) {
+                changed = true;
+                merged.insert(k, v);
+            }
+        }
+        if merged
+            .get(crate::serverinfo::READ_ONLY_LABEL_KEY)
+            .map(String::as_str)
+            != Some(crate::serverinfo::READ_ONLY_LABEL_VALUE)
+        {
+            changed = true;
+            crate::serverinfo::enforce_read_only_label(&mut merged);
+        }
+        if !changed {
+            return Ok(());
+        }
+        let lease = self
+            .inner
+            .registration
+            .lock()
+            .await
+            .as_ref()
+            .map(|r| r.lease);
+        if let Some(lease) = lease {
+            let mut info = self.inner.current_info();
+            info.labels = merged.clone();
+            timeout(self.inner.etcd().put(
+                info.key(),
+                info.to_json(),
+                Some(PutOptions::new().with_lease(lease)),
+            ))
+            .await?;
+        }
+        *self.inner.labels.write() = merged.clone();
+        self.inner.info_syncer.set_local_labels(merged);
+        if !self.inner.cfg.skip_register_to_dashboard {
+            self.inner
+                .info_syncer
+                .store_topology_info()
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Returns a [`tidb_kv::ServerInfoProvider`] backed by this `SchemaSync`'s `InfoSyncer`
+    /// reading `/tidb/server/info` from etcd (D07.2-1).
+    pub fn server_info_provider(&self) -> Arc<dyn tidb_kv::ServerInfoProvider> {
+        Arc::clone(&self.inner.info_syncer) as Arc<dyn tidb_kv::ServerInfoProvider>
+    }
+
     /// Returns this node's currently active cluster `server_id` (`0` if unleased).
     pub fn server_id(&self) -> u64 {
         self.inner.server_id.load(Ordering::SeqCst)
@@ -372,6 +480,17 @@ impl SchemaSync {
                 let started = Instant::now();
                 inner.stop.send_replace(true);
                 inner.wake.notify_one();
+                if let Some(mut topo) = inner.topology_keeper_handle.lock().await.take()
+                    && tokio::time::timeout(Duration::from_secs(5), &mut topo)
+                        .await
+                        .is_err()
+                {
+                    topo.abort();
+                    let _ = topo.await;
+                }
+                if !inner.cfg.skip_register_to_dashboard {
+                    inner.info_syncer.remove_topology_info().await;
+                }
                 if let Some(mut keeper) = inner.server_id_keeper_handle.lock().await.take()
                     && tokio::time::timeout(Duration::from_secs(5), &mut keeper)
                         .await
@@ -400,6 +519,61 @@ impl Inner {
 
     fn stopped(&self) -> bool {
         *self.stop.borrow()
+    }
+
+    /// Keeps `/topology/tidb/<ip>:<listening_port>/{info,ttl}` refreshed every 30s and restarts
+    /// the 45s topology session if keepalive expires (Go `pkg/domain/domain.go:966-992`).
+    async fn topology_keeper(self: Arc<Self>) {
+        let mut ticker = tokio::time::interval(tidb_domain::infosync::TopologyTimeToRefresh);
+        ticker.tick().await;
+        let mut topo_done = self.info_syncer.topology_done();
+        let mut stop_rx = self.stop.subscribe();
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if let Err(err) = self.info_syncer.store_topology_info().await {
+                        tidb_base::log_error!(
+                            "refresh topology in loop failed",
+                            "error" => &err,
+                        );
+                    }
+                }
+                res = topo_done.changed() => {
+                    if res.is_err() || *topo_done.borrow() {
+                        tidb_base::log_info!("server topology syncer need to restart");
+                        match self.info_syncer.restart_topology().await {
+                            Ok(()) => {
+                                topo_done = self.info_syncer.topology_done();
+                                tidb_base::log_info!("server topology syncer restarted");
+                            }
+                            Err(err) => {
+                                tidb_base::log_error!(
+                                    "server topology syncer restart failed",
+                                    "error" => &err,
+                                );
+                                tokio::select! {
+                                    _ = stop_rx.changed() => {
+                                        if *stop_rx.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tidb_base::log_info!("topologySyncerKeeper exited.");
     }
 
     fn is_stalled(&self) -> bool {
@@ -761,6 +935,8 @@ impl Inner {
         let sid = self.server_id.load(Ordering::SeqCst);
         let mut info = self.cfg.info.clone();
         info.server_id = sid;
+        info.labels = self.labels.read().clone();
+        crate::serverinfo::enforce_read_only_label(&mut info.labels);
         info
     }
 

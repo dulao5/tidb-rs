@@ -2588,7 +2588,9 @@ dependencies = [
  "serde_json",
  "tidb-base",
  "tidb-distsql",
+ "tidb-domain",
  "tidb-executor",
+ "tidb-kv",
  "tidb-log",
  "tidb-meta",
  "tidb-metrics",
@@ -3770,8 +3772,11 @@ dependencies = [
 name = "tidb-domain"
 version = "0.0.0"
 dependencies = [
+ "etcd-client",
  "futures",
  "parking_lot 0.12.5",
+ "serde",
+ "serde_json",
  "tidb-base",
  "tidb-infoschema",
  "tidb-kv",
@@ -3781,6 +3786,7 @@ dependencies = [
  "tidb-parser",
  "tidb-sessionctx",
  "tokio",
+ "uuid 1.28.0",
 ]
 
 [[package]]

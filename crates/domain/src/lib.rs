@@ -2,10 +2,12 @@
 //!
 //! Part 1 (specs/D06.5-domain, VS1-17): schema loading (`domain`).
 //! Part 2a (VS1-17b): [`schema_validator`] and [`schema_checker`], driven by [`domain::Domain::reload_at`].
+//! Part 2b (`T2b`): [`infosync`] (`InfoSyncer`, `ServerInfo`, topology, 4-way `minstartts`, cached `DDLOwner`).
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`.
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod domain;
+pub mod infosync;
 pub mod plan_cache;
 pub mod schema_checker;
 pub mod schema_validator;
@@ -13,6 +15,12 @@ pub mod schema_validator;
 pub use domain::{
     Domain, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange, new_domain,
     new_domain_with_lease,
+};
+pub use infosync::{
+    DdlOwnerCache, DynamicServerInfo, EtcdBackend, EtcdClientBackend, EtcdKv, EtcdSession,
+    GetDDLOwnerFn, InfoSchemaMinTs, InfoSyncer, PdHttpResponse, READ_ONLY_LABEL_KEY,
+    READ_ONLY_LABEL_VALUE, ServerInfo, ServerVersionInfo, TiCDCInfo, TiProxyServerInfo,
+    TopologyInfo,
 };
 pub use plan_cache::{
     apply_instance_plan_cache_limits, instance_plan_cache_limits, set_new_instance_plan_cache,

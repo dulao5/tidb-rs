@@ -3,7 +3,7 @@
 //! Server-wide connection registry, kill dispatch, and `SessionManager` implementation
 //! (`tidb-server`, rank 16).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -14,7 +14,9 @@ use tidb_memory::sqlkiller::{
     MaxExecTimeExceeded, QueryInterrupted, RunawayQueryExceeded, SqlKiller,
 };
 use tidb_runtime::cancel::{ChildToken, KillCancel};
-use tidb_sessionctx::session_mgr::{KillRemoteFuture, ProcessInfo, SessionManager};
+use tidb_sessionctx::session_mgr::{
+    InternalSession, KillRemoteFuture, ProcessInfo, SessionManager,
+};
 
 use crate::conn_id::{ConnIdAllocator, GlobalAllocator, SimpleAllocator};
 
@@ -115,6 +117,7 @@ pub struct ServerSessionManager {
     global_kill_enabled: bool,
     allocator: Arc<dyn ConnIdAllocator>,
     clients: RwLock<HashMap<u64, Arc<ConnControl>>>,
+    internal_sessions: RwLock<BTreeMap<usize, Arc<dyn InternalSession>>>,
     remote_kill: ArcSwapOption<RemoteKillFn>,
 }
 
@@ -134,6 +137,7 @@ impl ServerSessionManager {
             global_kill_enabled: false,
             allocator: Arc::new(SimpleAllocator::new()),
             clients: RwLock::new(HashMap::new()),
+            internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
         })
     }
@@ -169,6 +173,7 @@ impl ServerSessionManager {
             global_kill_enabled: true,
             allocator,
             clients: RwLock::new(HashMap::new()),
+            internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
         })
     }
@@ -185,6 +190,7 @@ impl ServerSessionManager {
             global_kill_enabled: true,
             allocator,
             clients: RwLock::new(HashMap::new()),
+            internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
         })
     }
@@ -352,6 +358,29 @@ impl SessionManager for ServerSessionManager {
         }
         Box::pin(async { Err(errors::new("remote kill RPC is unavailable".to_owned())) })
     }
+
+    // go: Server.StoreInternalSession L1
+    fn store_internal_session(&self, se: Arc<dyn InternalSession>) {
+        self.internal_sessions.write().insert(se.id(), se);
+    }
+
+    // go: Server.DeleteInternalSession L1
+    fn delete_internal_session(&self, se_id: usize) {
+        self.internal_sessions.write().remove(&se_id);
+    }
+
+    // go: Server.GetInternalSessionStartTSList L2 (no AutoAnalyzeProcessList in read-only node)
+    fn get_internal_session_start_ts_list(&self) -> Vec<u64> {
+        let sessions = self.internal_sessions.read();
+        let mut ts_list = Vec::with_capacity(sessions.len());
+        for se in sessions.values() {
+            let ts = se.start_ts();
+            if ts != 0 {
+                ts_list.push(ts);
+            }
+        }
+        ts_list
+    }
 }
 
 #[cfg(test)]
@@ -458,5 +487,29 @@ mod tests {
         assert!(!cluster.is_lost_connection_to_pd());
         cluster.set_server_id(7, false);
         assert!(cluster.is_lost_connection_to_pd());
+    }
+
+    #[test]
+    fn internal_session_store_delete_and_start_ts_list() {
+        struct DummyInternal(usize, u64);
+        impl InternalSession for DummyInternal {
+            fn id(&self) -> usize {
+                self.0
+            }
+            fn start_ts(&self) -> u64 {
+                self.1
+            }
+        }
+
+        let mgr = ServerSessionManager::new_standalone();
+        assert!(mgr.get_internal_session_start_ts_list().is_empty());
+
+        mgr.store_internal_session(Arc::new(DummyInternal(1, 100)));
+        mgr.store_internal_session(Arc::new(DummyInternal(2, 0)));
+        mgr.store_internal_session(Arc::new(DummyInternal(3, 50)));
+        assert_eq!(mgr.get_internal_session_start_ts_list(), vec![100, 50]);
+
+        mgr.delete_internal_session(1);
+        assert_eq!(mgr.get_internal_session_start_ts_list(), vec![50]);
     }
 }

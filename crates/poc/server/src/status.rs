@@ -10,12 +10,14 @@
 //! services that Go TiDB calls on every node's status port (issue #161,
 //! `docs/adr/0006-metrics.md`).
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
@@ -36,6 +38,13 @@ use hyper_util::server::conn::auto;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
+/// Async callback invoked by `POST /labels` to publish updated labels to etcd.
+pub type LabelUpdater = Arc<
+    dyn Fn(BTreeMap<String, String>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// What `/status` reports.
 #[derive(Clone)]
 pub struct StatusInfo {
@@ -48,6 +57,8 @@ pub struct StatusInfo {
     pub listen_host: String,
     /// Shared session manager for handling incoming `TypeKill` gRPC calls.
     pub session_mgr: Option<Arc<tidb_server::session_mgr::ServerSessionManager>>,
+    /// Optional etcd label updater invoked by `POST /labels`.
+    pub label_updater: Option<LabelUpdater>,
 }
 
 impl std::fmt::Debug for StatusInfo {
@@ -57,6 +68,7 @@ impl std::fmt::Debug for StatusInfo {
             .field("git_hash", &self.git_hash)
             .field("listen_host", &self.listen_host)
             .field("has_session_mgr", &self.session_mgr.is_some())
+            .field("has_label_updater", &self.label_updater.is_some())
             .finish()
     }
 }
@@ -187,11 +199,124 @@ async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
         ),
         (_, "/status") => response(StatusCode::OK, "application/json", status_json(info)),
         (_, "/debug/route") => route_trace(req.uri().query()),
+        (_, "/labels") => handle_labels(req, info).await,
         (&Method::POST, "/settings") => handle_settings(req).await,
         _ => response(
             StatusCode::NOT_FOUND,
             "text/plain; charset=utf-8",
             "404 page not found\n".to_owned(),
+        ),
+    }
+}
+
+/// `POST /labels` (Go `pkg/server/http_status.go:249`, `tikv_handler.go:1988-2022`).
+///
+/// Merges the posted JSON `map[string]string` into global config labels while enforcing
+/// `"role": "read-only"` (`D1`), calls `InfoSyncer::update_server_label` (or the wired
+/// `label_updater`), and responds with pretty-printed JSON.
+async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
+    if req.method() != Method::POST {
+        return response(
+            StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            "This api only support POST method".to_owned(),
+        );
+    }
+
+    const MAX_LABELS_BODY: usize = 64 * 1024;
+    let mut raw = Vec::new();
+    let mut body = req.into_body();
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(f) => {
+                if let Some(chunk) = f.data_ref() {
+                    if raw.len().saturating_add(chunk.len()) > MAX_LABELS_BODY {
+                        return response(
+                            StatusCode::BAD_REQUEST,
+                            "text/plain; charset=utf-8",
+                            "labels body too large".to_owned(),
+                        );
+                    }
+                    raw.extend_from_slice(chunk);
+                }
+            }
+            Err(e) => {
+                return response(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain; charset=utf-8",
+                    e.to_string(),
+                );
+            }
+        }
+    }
+
+    let posted: BTreeMap<String, String> = match serde_json::from_slice(&raw) {
+        Ok(m) => m,
+        Err(e) => {
+            return response(
+                StatusCode::BAD_REQUEST,
+                "text/plain; charset=utf-8",
+                e.to_string(),
+            );
+        }
+    };
+
+    if !posted.is_empty() {
+        let mut merged = tidb_base::config::get_global_config()
+            .labels
+            .clone()
+            .unwrap_or_default();
+        for (k, v) in posted {
+            if k != tidb_domain::infosync::READ_ONLY_LABEL_KEY {
+                merged.insert(k, v);
+            }
+        }
+        tidb_domain::infosync::enforce_read_only_label(&mut merged);
+
+        let update_res: Result<(), String> = if let Some(updater) = &info.label_updater {
+            match tokio::time::timeout(Duration::from_secs(10), updater(merged.clone())).await {
+                Ok(res) => res,
+                Err(_) => Err("context deadline exceeded".to_owned()),
+            }
+        } else if tidb_domain::infosync::get_global_info_syncer().is_ok() {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                tidb_domain::infosync::update_server_label(&merged),
+            )
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("context deadline exceeded".to_owned()),
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(err_str) = update_res {
+            let labels_json = serde_json::to_string(&merged).unwrap_or_default();
+            tidb_base::log_error!(
+                "update etcd labels failed",
+                "labels" => labels_json.as_str(),
+                "error" => err_str.as_str(),
+            );
+        }
+        let labels_for_cfg = merged.clone();
+        tidb_base::config::update_global_config(|c| c.labels = Some(labels_for_cfg));
+        let labels_json = serde_json::to_string(&merged).unwrap_or_default();
+        tidb_base::log_info!("update server labels", "labels" => labels_json.as_str());
+    }
+
+    let mut current = tidb_base::config::get_global_config()
+        .labels
+        .clone()
+        .unwrap_or_default();
+    tidb_domain::infosync::enforce_read_only_label(&mut current);
+    match serde_json::to_string_pretty(&current) {
+        Ok(js) => response(StatusCode::OK, "application/json", js),
+        Err(e) => response(
+            StatusCode::BAD_REQUEST,
+            "text/plain; charset=utf-8",
+            e.to_string(),
         ),
     }
 }
@@ -494,6 +619,7 @@ mod tests {
             git_hash: "abc".to_owned(),
             listen_host: "127.0.0.1".to_owned(),
             session_mgr,
+            label_updater: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -834,6 +960,7 @@ mod tests {
                 git_hash: "test".into(),
                 listen_host: bind_host.to_owned(),
                 session_mgr: None,
+                label_updater: None,
             };
             let handle = tokio::spawn(async move {
                 serve(listener, info, async move {
@@ -907,6 +1034,7 @@ mod tests {
                     git_hash: "ctrl-test".to_owned(),
                     listen_host: "127.0.0.1".to_owned(),
                     session_mgr: Some(Arc::clone(&mgr)),
+                    label_updater: None,
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
                 let status_ctrl = ctrl_handle.clone();
@@ -1021,5 +1149,97 @@ mod tests {
 
         ctrl_rt.shutdown_timeout(Duration::from_secs(2));
         drop(data_rt);
+    }
+
+    async fn post_json(addr: std::net::SocketAddr, path: &str, body: &str) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn labels_endpoint_enforces_post_validates_json_and_preserves_read_only_role() {
+        let _guard = STATUS_SERVER_LOCK.lock().await;
+        let prev_cfg = tidb_base::config::get_global_config_arc();
+        tidb_base::config::update_global_config(|c| {
+            c.labels = Some(BTreeMap::from([("dc".to_owned(), "east".to_owned())]));
+        });
+
+        let received = Arc::new(std::sync::Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+        let received_cb = Arc::clone(&received);
+        let updater: LabelUpdater = Arc::new(move |labels| {
+            let received_cb = Arc::clone(&received_cb);
+            Box::pin(async move {
+                received_cb.lock().unwrap().push(labels);
+                Ok(())
+            })
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let info = StatusInfo {
+            version: "8.0.11-TiDB-v8.5.8-tidb-rs".to_owned(),
+            git_hash: "abc".to_owned(),
+            listen_host: "127.0.0.1".to_owned(),
+            session_mgr: None,
+            label_updater: Some(updater),
+        };
+        let handle = tokio::spawn(serve(listener, info, async move {
+            let _ = rx.await;
+        }));
+
+        // 1. GET /labels -> 400 "This api only support POST method".
+        let get_resp = get(addr, "/labels").await;
+        assert!(
+            get_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{get_resp}"
+        );
+        assert!(
+            get_resp.ends_with("This api only support POST method"),
+            "{get_resp}"
+        );
+
+        // 2. POST /labels with invalid JSON -> 400.
+        let bad_resp = post_json(addr, "/labels", "{not-json").await;
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "{bad_resp}"
+        );
+
+        // 3. POST /labels merges labels, preserves role=read-only, and returns pretty JSON.
+        let ok_resp = post_json(addr, "/labels", r#"{"zone":"az1","role":"read-write"}"#).await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "{ok_resp}");
+        assert!(
+            ok_resp.contains("content-type: application/json"),
+            "{ok_resp}"
+        );
+        let body = ok_resp.split("\r\n\r\n").nth(1).unwrap();
+        assert!(body.contains('\n'), "expected pretty-printed JSON: {body}");
+        let parsed: BTreeMap<String, String> = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed.get("dc").map(String::as_str), Some("east"));
+        assert_eq!(parsed.get("zone").map(String::as_str), Some("az1"));
+        assert_eq!(parsed.get("role").map(String::as_str), Some("read-only"));
+
+        {
+            let calls = received.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].get("role").map(String::as_str), Some("read-only"));
+            assert_eq!(calls[0].get("zone").map(String::as_str), Some("az1"));
+        }
+
+        let _ = tx.send(());
+        let _ = handle.await;
+        tidb_base::config::store_global_config(prev_cfg);
     }
 }

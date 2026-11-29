@@ -89,6 +89,8 @@ pub struct ProcessInfo {
     pub resource_group_name: String,
     pub cur_txn_start_ts: u64,
     pub cur_txn_create_time: Option<SystemTime>,
+    /// Active server-side cursor start timestamps for `ReportMinStartTS` (Go `CursorTracker`).
+    pub cursor_start_ts: Vec<u64>,
     pub expensive_log_time: AtomicUnixTime,
     pub expensive_txn_log_time: AtomicUnixTime,
     pub stmt_ctx: Option<Arc<StatementContext>>,
@@ -125,6 +127,7 @@ impl Default for ProcessInfo {
             resource_group_name: String::new(),
             cur_txn_start_ts: 0,
             cur_txn_create_time: None,
+            cursor_start_ts: Vec::new(),
             expensive_log_time: AtomicUnixTime::none(),
             expensive_txn_log_time: AtomicUnixTime::none(),
             stmt_ctx: None,
@@ -242,9 +245,21 @@ impl fmt::Display for ProcessInfo {
 /// Future returned by [`SessionManager::kill_remote_conn`].
 pub type KillRemoteFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 
+/// Narrow interface for an internal session tracked by [`SessionManager`] so
+/// `InfoSyncer::report_min_start_ts` includes internal transaction start timestamps.
+pub trait InternalSession: Send + Sync {
+    /// Stable identifier used to store and delete this internal session.
+    // glue: map key for Server.internalSessions
+    fn id(&self) -> usize;
+
+    /// Active transaction start timestamp (`0` when no transaction is active).
+    // glue: internal session transaction start_ts for GetInternalSessionStartTSList
+    fn start_ts(&self) -> u64;
+}
+
 /// Session management interface used by `KILL`, `max_execution_time`, `ServerMemoryLimit`,
 /// and `ExpensiveQuery` monitoring (`N0` interface inversion at rank 7).
-// go-part: SessionManager L2 (omits internal-session/TLS/DDL helpers not yet wired here)
+// go-part: SessionManager L2 (omits TLS/DDL helpers not yet wired here)
 pub trait SessionManager: Send + Sync {
     // glue: interface method util.SessionManager.ShowProcessList
     fn show_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>>;
@@ -289,6 +304,20 @@ pub trait SessionManager: Send + Sync {
                 "remote kill RPC is unavailable".to_owned(),
             ))
         })
+    }
+
+    /// Registers an internal session for `minstartts` reporting.
+    // glue: interface method util.SessionManager.StoreInternalSession
+    fn store_internal_session(&self, _se: Arc<dyn InternalSession>) {}
+
+    /// Removes a previously registered internal session by its identifier.
+    // glue: interface method util.SessionManager.DeleteInternalSession
+    fn delete_internal_session(&self, _se_id: usize) {}
+
+    /// Returns active non-zero transaction start timestamps of all tracked internal sessions.
+    // glue: interface method util.SessionManager.GetInternalSessionStartTSList
+    fn get_internal_session_start_ts_list(&self) -> Vec<u64> {
+        Vec::new()
     }
 }
 

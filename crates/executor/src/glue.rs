@@ -177,6 +177,11 @@ pub trait SessionContext: Send {
     fn exec_pool(&self) -> Option<tidb_runtime::pool::ExecPool> {
         None
     }
+    /// Cached zero-blocking DDL owner lookup returning the owner's `server_id` (D06.5 Part 2b).
+    // glue: cached non-blocking DDLOwner lookup (N3 M-BLOCK)
+    fn get_ddl_owner_fn(&self) -> Option<crate::table_reader::GetDDLOwnerFn> {
+        None
+    }
 }
 
 /// `resolve.ResultField`: one column of a result set, as the protocol layer describes it.
