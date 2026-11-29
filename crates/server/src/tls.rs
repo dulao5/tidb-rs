@@ -424,8 +424,8 @@ pub fn load_tls_certificates(
 
     let server_config = builder_with_auth
         .with_single_cert(certs, private_key)
-        .map_err(|e| {
-            let err = errors::new(format!("tls: private key does not match public key ({e})"));
+        .map_err(|_| {
+            let err = errors::new("tls: private key does not match public key");
             tidb_base::log_warn!("load x509 failed", "error" => &err);
             err
         })?;

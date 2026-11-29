@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use parking_lot::RwLock;
 use ring::{hmac, signature};
 use serde::Deserialize;
@@ -22,36 +22,135 @@ use crate::cache::UserRecord;
 /// Default token lifetime window from `iat` (Go `privileges.go` `defaultTokenLife = 15 * time.Minute`).
 pub const DEFAULT_TOKEN_LIFE: Duration = Duration::from_secs(15 * 60);
 
-#[derive(Clone, Debug, Deserialize)]
-struct JwksDocument {
-    #[serde(default)]
-    keys: Vec<JwkEntry>,
-}
+/// Unix seconds of Go's zero `time.Time{}` (`0001-01-01T00:00:00Z`).
+const GO_ZERO_TIME_UNIX: i64 = -62_135_596_800;
 
-#[derive(Clone, Debug, Deserialize)]
+/// Validated, pre-decoded JWK entry matching `jwx/v2/jwk.ParseKey` strictness.
+#[derive(Clone, Debug)]
 struct JwkEntry {
     kty: String,
-    #[serde(default)]
     kid: Option<String>,
-    #[serde(default)]
     alg: Option<String>,
-    #[serde(rename = "use", default)]
     key_use: Option<String>,
-    // RSA components (base64url)
-    #[serde(default)]
-    n: Option<String>,
-    #[serde(default)]
-    e: Option<String>,
-    // EC / OKP components (base64url)
-    #[serde(default)]
+    // Pre-decoded RSA components
+    n: Option<Vec<u8>>,
+    e: Option<Vec<u8>>,
+    // Pre-decoded EC / OKP components
     crv: Option<String>,
-    #[serde(default)]
-    x: Option<String>,
-    #[serde(default)]
-    y: Option<String>,
-    // Symmetric HMAC key (base64url)
-    #[serde(default)]
-    k: Option<String>,
+    x: Option<Vec<u8>>,
+    y: Option<Vec<u8>>,
+    // Pre-decoded symmetric HMAC key
+    k: Option<Vec<u8>>,
+}
+
+/// Decodes base64 matching `jwx/v2/internal/base64` (`defaultDecoder`): accepts raw or padded,
+/// URL-safe or standard base64.
+// glue: jwx v2 defaultDecoder base64 decoding
+fn decode_jwx_base64(s: &str) -> Result<Vec<u8>, Error> {
+    let is_raw = !s.ends_with('=');
+    let is_url = !s.contains(['+', '/']);
+    let res = match (is_raw, is_url) {
+        (true, true) => URL_SAFE_NO_PAD.decode(s),
+        (false, true) => URL_SAFE.decode(s),
+        (true, false) => STANDARD_NO_PAD.decode(s),
+        (false, false) => STANDARD.decode(s),
+    };
+    res.map_err(|e| errors::new(format!("invalid base64: {e}")))
+}
+
+// glue: optional JWK string field matching jwx AssignNextStringToken (null -> empty string)
+fn parse_opt_jwk_string(map: &Map<String, Value>, field: &str) -> Result<Option<String>, Error> {
+    match map.get(field) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(String::new())),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(errors::new(format!(
+            "failed to decode value for key {field}: expected string"
+        ))),
+    }
+}
+
+// glue: required JWK base64 byte-slice field matching jwx AssignNextBytesToken
+fn parse_req_jwk_bytes(map: &Map<String, Value>, field: &str) -> Result<Vec<u8>, Error> {
+    match map.get(field) {
+        None => Err(errors::new(format!("required field {field} is missing"))),
+        Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => decode_jwx_base64(s)
+            .map_err(|e| errors::new(format!("failed to decode value for key {field}: {e}"))),
+        Some(_) => Err(errors::new(format!(
+            "failed to decode value for key {field}: expected base64 string"
+        ))),
+    }
+}
+
+// glue: required JWK elliptic curve name matching jwx jwa.EllipticCurveAlgorithm.Accept
+fn parse_req_jwk_crv(map: &Map<String, Value>) -> Result<String, Error> {
+    match map.get("crv") {
+        None => Err(errors::new("required field crv is missing")),
+        Some(Value::String(s))
+            if matches!(
+                s.as_str(),
+                "P-256" | "P-384" | "P-521" | "Ed25519" | "Ed448" | "X25519" | "X448"
+            ) =>
+        {
+            Ok(s.clone())
+        }
+        Some(_) => Err(errors::new("invalid jwa.EllipticCurveAlgorithm value")),
+    }
+}
+
+/// Parses and validates a single JWK object matching `jwx/v2/jwk.ParseKey`.
+// glue: jwx v2 jwk.ParseKey strict validation
+fn parse_jwk_entry(val: &Value) -> Result<JwkEntry, Error> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| errors::new("expected JWK JSON object"))?;
+    let kty = match map.get("kty") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => return Err(errors::new("invalid key type from JSON ()")),
+    };
+    if !matches!(kty, "RSA" | "EC" | "OKP" | "oct") {
+        return Err(errors::new(format!("invalid key type from JSON ({kty})")));
+    }
+
+    let kid = parse_opt_jwk_string(map, "kid")?;
+    let alg = parse_opt_jwk_string(map, "alg")?;
+    let key_use = parse_opt_jwk_string(map, "use")?;
+
+    let mut entry = JwkEntry {
+        kty: kty.to_owned(),
+        kid,
+        alg,
+        key_use,
+        n: None,
+        e: None,
+        crv: None,
+        x: None,
+        y: None,
+        k: None,
+    };
+
+    match kty {
+        "RSA" => {
+            entry.n = Some(parse_req_jwk_bytes(map, "n")?);
+            entry.e = Some(parse_req_jwk_bytes(map, "e")?);
+        }
+        "EC" => {
+            entry.crv = Some(parse_req_jwk_crv(map)?);
+            entry.x = Some(parse_req_jwk_bytes(map, "x")?);
+            entry.y = Some(parse_req_jwk_bytes(map, "y")?);
+        }
+        "OKP" => {
+            entry.crv = Some(parse_req_jwk_crv(map)?);
+            entry.x = Some(parse_req_jwk_bytes(map, "x")?);
+        }
+        "oct" => {
+            entry.k = Some(parse_req_jwk_bytes(map, "k")?);
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(entry)
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,19 +197,33 @@ impl JwksImpl {
         let val: Value = serde_json::from_slice(&raw)
             .map_err(|e| errors::new(format!("failed to parse JWKS JSON: {e}")))?;
         let keys = match val {
-            Value::Object(ref map) if map.contains_key("keys") => {
-                let doc: JwksDocument = serde_json::from_value(val)
-                    .map_err(|e| errors::new(format!("failed to parse JWKS JSON: {e}")))?;
-                doc.keys
-            }
-            Value::Object(ref map) if map.contains_key("kty") => {
-                let entry: JwkEntry = serde_json::from_value(val)
-                    .map_err(|e| errors::new(format!("failed to parse single JWK JSON: {e}")))?;
+            Value::Object(ref map) if map.contains_key("keys") => match map.get("keys") {
+                Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (idx, item) in items.iter().enumerate() {
+                        let entry = parse_jwk_entry(item).map_err(|e| {
+                            errors::new(format!("failed to decode key #{idx} in \"keys\": {e}"))
+                        })?;
+                        out.push(entry);
+                    }
+                    out
+                }
+                _ => {
+                    return Err(errors::new(
+                        "failed to parse JWKS JSON: \"keys\" must be an array or null",
+                    ));
+                }
+            },
+            Value::Object(_) => {
+                let entry = parse_jwk_entry(&val).map_err(|e| {
+                    errors::new(format!("failed to parse sole key in key set: {e}"))
+                })?;
                 vec![entry]
             }
             _ => {
                 return Err(errors::new(
-                    "failed to parse JWKS JSON: expected JWK set with 'keys' or single JWK with 'kty'",
+                    "failed to parse JWKS JSON: expected JSON object",
                 ));
             }
         };
@@ -170,8 +283,9 @@ impl JwksImpl {
             )));
         };
 
-        // Skip encryption-only keys (`use != "sig"`).
+        // Skip non-signature keys (`use` non-empty and `!= "sig"`), matching jwx key_provider.go:113.
         if let Some(key_use) = &key.key_use
+            && !key_use.is_empty()
             && key_use != "sig"
         {
             return Err(errors::new(
@@ -274,7 +388,13 @@ impl JwksImpl {
             };
 
             match serde_json::from_slice::<Value>(&verified_payload) {
-                Ok(Value::Object(map)) => return Ok(map),
+                Ok(Value::Object(mut map)) => match validate_and_normalize_jwt_claims(&mut map) {
+                    Ok(()) => return Ok(map),
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                },
                 Ok(_) => {
                     last_err = Some(errors::new("JWT payload is not a JSON object"));
                     continue;
@@ -309,33 +429,97 @@ fn format_claim_value(val: &Value) -> String {
     }
 }
 
-/// Parses a JWT `NumericDate` claim (`iat`/`exp`) matching `jwx/v2/types.NumericDate`:
-/// accepts JSON numbers, numeric strings (truncated to whole seconds), and RFC 3339 strings
-/// (truncated to whole seconds).
+/// Parses a JWT `NumericDate` string matching `jwx v2.0.21` `jwt/internal/types/date.go`
+/// `parseNumericString` (`Pedantic == 0`, `ParsePrecision == 0`):
+/// - strings consisting exclusively of ASCII digits and `.` are parsed as whole Unix seconds
+///   before the first `.` (when `.` is at index `> 0`), checked against `i64`;
+/// - any other string falls back to strict RFC 3339 parsing, preserving nanosecond precision.
+// glue: jwx v2.0.21 jwt/internal/types/date.go parseNumericString
+fn parse_numeric_string(x: &str) -> Option<(i64, u32)> {
+    if !x.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        let tv = tidb_base::gostd::time::Time::parse_strict_rfc3339(x).ok()?;
+        return Some((tv.unix(), tv.nanosecond() as u32));
+    }
+    let whole = match x.find('.') {
+        Some(i) if i > 0 => &x[..i],
+        _ => x,
+    };
+    let secs = whole.parse::<i64>().ok()?;
+    Some((secs, 0))
+}
+
+/// Parses a JWT `NumericDate` claim (`iat`/`exp`/`nbf`) matching `jwx v2.0.21`
+/// `jwt/internal/types/date.go` (`NumericDate.UnmarshalJSON` + `Accept`).
 // glue: jwx/v2 NumericDate parser
-fn parse_numeric_date(val: &Value) -> Option<i64> {
+fn parse_numeric_date(val: &Value) -> Option<(i64, u32)> {
     match val {
-        Value::Number(n) => n.as_i64().or_else(|| {
-            n.as_f64()
-                .filter(|f| f.is_finite())
-                .map(|f| f.trunc() as i64)
-        }),
-        Value::String(s) => s
-            .parse::<i64>()
-            .ok()
-            .or_else(|| {
-                s.parse::<f64>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .map(|f| f.trunc() as i64)
-            })
-            .or_else(|| {
-                tidb_base::gostd::time::Time::parse_strict_rfc3339(s)
-                    .ok()
-                    .map(|t| t.unix())
-            }),
+        Value::Number(n) => {
+            let f = n.as_f64()?;
+            if !f.is_finite() {
+                return None;
+            }
+            let formatted = format!("{f:.9}");
+            parse_numeric_string(&formatted)
+        }
+        Value::String(s) => parse_numeric_string(s),
         _ => None,
     }
+}
+
+/// Validates and normalizes registered JWT claims matching Go `jwx v2.0.21`
+/// `stdToken.UnmarshalJSON` (`jwt/token_gen.go:388-474`):
+/// - `iss`, `sub`, `jti`: string or `null` (`null` normalizes to `""`);
+/// - `aud`: string, array of strings, or `null` (`null` removed);
+/// - `exp`, `nbf`, `iat`: valid `NumericDate` or `null` (`null` = Go zero `time.Time{}`).
+// glue: jwx v2.0.21 jwt.stdToken.UnmarshalJSON claim type validation
+fn validate_and_normalize_jwt_claims(claims: &mut Map<String, Value>) -> Result<(), Error> {
+    for key in ["iss", "sub", "jti"] {
+        match claims.get(key) {
+            None | Some(Value::String(_)) => {}
+            Some(Value::Null) => {
+                claims.insert(key.to_owned(), Value::String(String::new()));
+            }
+            Some(_) => {
+                return Err(errors::new(format!(
+                    "failed to decode value for key {key}: expected string"
+                )));
+            }
+        }
+    }
+
+    match claims.get("aud") {
+        None | Some(Value::String(_)) => {}
+        Some(Value::Null) => {
+            claims.remove("aud");
+        }
+        Some(Value::Array(items)) => {
+            if !items.iter().all(Value::is_string) {
+                return Err(errors::new(
+                    "failed to decode value for key aud: invalid list element type",
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(errors::new(
+                "failed to decode value for key aud: invalid type",
+            ));
+        }
+    }
+
+    for key in ["exp", "nbf", "iat"] {
+        match claims.get(key) {
+            None | Some(Value::Null) => {}
+            Some(v) => {
+                if parse_numeric_date(v).is_none() {
+                    return Err(errors::new(format!(
+                        "failed to decode value for key {key}: invalid NumericDate"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Validates JWT `sub`, `email`, `iat` (within `token_life`), `exp`, and `iss` claims against
@@ -359,6 +543,8 @@ fn check_auth_token_claims_inner(
     match claims.get("sub") {
         None => return Err(errors::new("lack 'sub'")),
         Some(Value::String(sub)) if sub == &record.base.user => {}
+        Some(Value::Null) if record.base.user.is_empty() => {}
+        Some(Value::Null) => return Err(errors::new("Wrong 'sub': ")),
         Some(other) => {
             return Err(errors::new(format!(
                 "Wrong 'sub': {}",
@@ -382,29 +568,42 @@ fn check_auth_token_claims_inner(
     let now_pair = (now_dur.as_secs() as i64, now_dur.subsec_nanos());
 
     let iat_val = claims.get("iat").ok_or_else(|| errors::new("lack 'iat'"))?;
-    let iat_secs = parse_numeric_date(iat_val)
-        .ok_or_else(|| errors::new(format!("iat: {iat_val} is not a value of time.Time")))?;
+    let (iat_secs, iat_nanos) = match iat_val {
+        Value::Null => (GO_ZERO_TIME_UNIX, 0),
+        other => parse_numeric_date(other)
+            .ok_or_else(|| errors::new(format!("iat: {other} is not a value of time.Time")))?,
+    };
+    let total_nanos = u64::from(iat_nanos) + u64::from(token_life.subsec_nanos());
+    let carry_secs = (total_nanos / 1_000_000_000) as i64;
+    let life_nanos = (total_nanos % 1_000_000_000) as u32;
     let life_end = (
-        iat_secs.saturating_add(token_life.as_secs() as i64),
-        token_life.subsec_nanos(),
+        iat_secs
+            .saturating_add(token_life.as_secs() as i64)
+            .saturating_add(carry_secs),
+        life_nanos,
     );
     if now_pair > life_end {
         return Err(errors::new("the token has been out of its life time"));
     }
-    if now_pair < (iat_secs, 0) {
+    if now_pair < (iat_secs, iat_nanos) {
         return Err(errors::new("the token is issued at a future time"));
     }
 
     let exp_val = claims.get("exp").ok_or_else(|| errors::new("lack 'exp'"))?;
-    let exp_secs = parse_numeric_date(exp_val)
-        .ok_or_else(|| errors::new(format!("exp: {exp_val} is not a value of time.Time")))?;
-    if now_pair > (exp_secs, 0) {
+    let (exp_secs, exp_nanos) = match exp_val {
+        Value::Null => (GO_ZERO_TIME_UNIX, 0),
+        other => parse_numeric_date(other)
+            .ok_or_else(|| errors::new(format!("exp: {other} is not a value of time.Time")))?,
+    };
+    if now_pair > (exp_secs, exp_nanos) {
         return Err(errors::new("the token has been expired"));
     }
 
     // `iss` is not required if `token_issuer` is empty in `mysql.user`.
     match claims.get("iss") {
         Some(Value::String(iss)) if iss == &record.auth_token_issuer => {}
+        Some(Value::Null) if record.auth_token_issuer.is_empty() => {}
+        Some(Value::Null) => return Err(errors::new("Wrong 'iss': ")),
         Some(other) => {
             return Err(errors::new(format!(
                 "Wrong 'iss': {}",
@@ -439,20 +638,14 @@ fn verify_jws_with_key(
 ) -> Result<(), Error> {
     match alg {
         "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => {
-            let n_b64 = key
+            let n = key
                 .n
                 .as_deref()
                 .ok_or_else(|| errors::new("RSA JWK missing 'n'"))?;
-            let e_b64 = key
+            let e = key
                 .e
                 .as_deref()
                 .ok_or_else(|| errors::new("RSA JWK missing 'e'"))?;
-            let n = URL_SAFE_NO_PAD
-                .decode(n_b64)
-                .map_err(|e| errors::new(format!("invalid RSA 'n': {e}")))?;
-            let e = URL_SAFE_NO_PAD
-                .decode(e_b64)
-                .map_err(|e| errors::new(format!("invalid RSA 'e': {e}")))?;
             let ring_alg: &signature::RsaParameters = match alg {
                 "RS256" => &signature::RSA_PKCS1_2048_8192_SHA256,
                 "RS384" => &signature::RSA_PKCS1_2048_8192_SHA384,
@@ -474,30 +667,24 @@ fn verify_jws_with_key(
                     "ES384" => (48, &signature::ECDSA_P384_SHA384_FIXED),
                     _ => unreachable!(),
                 };
-            let x_b64 = key
+            let x = key
                 .x
                 .as_deref()
                 .ok_or_else(|| errors::new("EC JWK missing 'x'"))?;
-            let y_b64 = key
+            let y = key
                 .y
                 .as_deref()
                 .ok_or_else(|| errors::new("EC JWK missing 'y'"))?;
-            let x = URL_SAFE_NO_PAD
-                .decode(x_b64)
-                .map_err(|e| errors::new(format!("invalid EC 'x': {e}")))?;
-            let y = URL_SAFE_NO_PAD
-                .decode(y_b64)
-                .map_err(|e| errors::new(format!("invalid EC 'y': {e}")))?;
             if x.len() > coord_len || y.len() > coord_len {
                 return Err(errors::new("EC JWK coordinate length exceeds curve size"));
             }
             let mut uncompressed = Vec::with_capacity(1 + coord_len * 2);
             uncompressed.push(0x04);
             uncompressed.resize(1 + coord_len - x.len(), 0);
-            uncompressed.extend_from_slice(&x);
+            uncompressed.extend_from_slice(x);
             let y_pad = coord_len - y.len();
             uncompressed.extend(std::iter::repeat_n(0u8, y_pad));
-            uncompressed.extend_from_slice(&y);
+            uncompressed.extend_from_slice(y);
 
             let pub_key = signature::UnparsedPublicKey::new(ring_alg, uncompressed);
             pub_key
@@ -505,33 +692,30 @@ fn verify_jws_with_key(
                 .map_err(|_| errors::new("ECDSA JWS signature verification failed"))
         }
         "EdDSA" => {
-            let x_b64 = key
+            let x = key
                 .x
                 .as_deref()
                 .ok_or_else(|| errors::new("OKP JWK missing 'x'"))?;
-            let x = URL_SAFE_NO_PAD
-                .decode(x_b64)
-                .map_err(|e| errors::new(format!("invalid OKP 'x': {e}")))?;
             let pub_key = signature::UnparsedPublicKey::new(&signature::ED25519, x);
             pub_key
                 .verify(signing_input, sig_bytes)
                 .map_err(|_| errors::new("EdDSA JWS signature verification failed"))
         }
         "HS256" | "HS384" | "HS512" => {
-            let k_b64 = key
+            let k = key
                 .k
                 .as_deref()
                 .ok_or_else(|| errors::new("oct JWK missing 'k'"))?;
-            let k = URL_SAFE_NO_PAD
-                .decode(k_b64)
-                .map_err(|e| errors::new(format!("invalid oct 'k': {e}")))?;
+            if k.is_empty() {
+                return Err(errors::new("missing key while signing payload"));
+            }
             let ring_alg = match alg {
                 "HS256" => hmac::HMAC_SHA256,
                 "HS384" => hmac::HMAC_SHA384,
                 "HS512" => hmac::HMAC_SHA512,
                 _ => unreachable!(),
             };
-            let hkey = hmac::Key::new(ring_alg, &k);
+            let hkey = hmac::Key::new(ring_alg, k);
             hmac::verify(&hkey, signing_input, sig_bytes)
                 .map_err(|_| errors::new("HMAC JWS signature verification failed"))
         }
@@ -542,7 +726,6 @@ fn verify_jws_with_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD;
     use ring::rand::SystemRandom;
     use ring::signature::{
         ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
@@ -972,6 +1155,257 @@ mod tests {
             },
         );
         assert_eq!(jwks.check_sig_with_retry(&tok2, 1).unwrap()["sub"], "alice");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn reject_empty_hmac_key_and_allow_empty_use_and_padded_base64() {
+        let secret = b"secret-with-padding-len-25"; // 26 bytes -> padded URL_SAFE ends with "=="
+        let padded_k = URL_SAFE.encode(secret);
+        assert!(
+            padded_k.ends_with('='),
+            "test secret must produce '=' padding"
+        );
+
+        let jwks_doc = json!({
+            "keys": [
+                {"kty": "oct", "kid": "empty-k", "alg": "HS256", "k": ""},
+                {"kty": "oct", "kid": "empty-use", "alg": "HS256", "use": "", "k": padded_k}
+            ]
+        });
+        let path = write_temp_jwks("empty_k_use_pad", &jwks_doc);
+        let jwks = JwksImpl::new();
+        jwks.set_filepath(path.to_string_lossy().as_ref());
+        // Matches Go jwk.Parse: k:"" loads as empty oct key without breaking sibling keys.
+        jwks.load().unwrap();
+
+        // Token signed with empty key `&[]` MUST be rejected (jwx jws/hmac.go:55).
+        let tok_empty = make_jwt(
+            json!({"alg": "HS256", "kid": "empty-k"}),
+            json!({"sub": "alice", "email": "alice@example.com"}),
+            |msg| {
+                let hk = hmac::Key::new(hmac::HMAC_SHA256, &[]);
+                hmac::sign(&hk, msg).as_ref().to_vec()
+            },
+        );
+        let err = jwks.verify(tok_empty.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing key while signing payload"),
+            "empty HMAC key must be rejected, got: {err}"
+        );
+        assert!(jwks.check_sig_with_retry(&tok_empty, 0).is_err());
+
+        // Sibling key with `"use": ""` and padded base64 `k` MUST verify cleanly.
+        let tok_ok = make_jwt(
+            json!({"alg": "HS256", "kid": "empty-use"}),
+            json!({"sub": "alice"}),
+            |msg| {
+                let hk = hmac::Key::new(hmac::HMAC_SHA256, secret);
+                hmac::sign(&hk, msg).as_ref().to_vec()
+            },
+        );
+        assert_eq!(
+            jwks.check_sig_with_retry(&tok_ok, 0).unwrap()["sub"],
+            "alice"
+        );
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn parse_numeric_date_matches_jwx_v2_0_21() {
+        // Error cases matching jwx v2.0.21 jwt/internal/types/date.go:
+        for bad in [
+            json!(1e20),
+            json!(u64::MAX),
+            json!("99999999999999999999"),
+            json!("1e9"),
+            json!("+5"),
+            json!("-5"),
+            json!(-5),
+            json!(".5"),
+            json!(""),
+            json!(true),
+        ] {
+            assert_eq!(
+                parse_numeric_date(&bad),
+                None,
+                "expected None for NumericDate {bad:?}"
+            );
+        }
+
+        // Accepted cases:
+        assert_eq!(parse_numeric_date(&json!("1.2.3")), Some((1, 0)));
+        assert_eq!(
+            parse_numeric_date(&json!(1_700_000_000)),
+            Some((1_700_000_000, 0))
+        );
+        assert_eq!(
+            parse_numeric_date(&json!(1_700_000_000.4)),
+            Some((1_700_000_000, 0))
+        );
+        assert_eq!(
+            parse_numeric_date(&json!("1700000000")),
+            Some((1_700_000_000, 0))
+        );
+        assert_eq!(
+            parse_numeric_date(&json!("2023-11-14T22:13:20.9Z")),
+            Some((1_700_000_000, 900_000_000))
+        );
+
+        // RFC3339 subsecond precision: at 1_700_000_000.5s, exp=".9Z" must NOT be expired.
+        let rec = UserRecord::new("%", "alice", PrivilegeType(0))
+            .with_email("alice@example.com")
+            .with_auth_token_issuer("issuer-a");
+        let claims = json!({
+            "sub": "alice",
+            "email": "alice@example.com",
+            "iat": "2023-11-14T22:13:00Z",
+            "exp": "2023-11-14T22:13:20.9Z",
+            "iss": "issuer-a",
+        });
+        let now_before = UNIX_EPOCH + Duration::new(1_700_000_000, 500_000_000);
+        assert!(
+            check_auth_token_claims_inner(
+                claims.as_object().unwrap(),
+                &rec,
+                DEFAULT_TOKEN_LIFE,
+                now_before,
+            )
+            .is_ok()
+        );
+        let now_after = UNIX_EPOCH + Duration::new(1_700_000_000, 950_000_000);
+        assert!(
+            check_auth_token_claims_inner(
+                claims.as_object().unwrap(),
+                &rec,
+                DEFAULT_TOKEN_LIFE,
+                now_after,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn jwt_registered_claim_type_checking() {
+        let secret = b"claim-type-checking-key-0123456789";
+        let path = write_temp_jwks(
+            "claim_types",
+            &json!({"keys": [{"kty": "oct", "kid": "k1", "alg": "HS256", "k": URL_SAFE_NO_PAD.encode(secret)}]}),
+        );
+        let jwks = JwksImpl::new();
+        jwks.set_filepath(path.to_string_lossy().as_ref());
+        jwks.load().unwrap();
+
+        let sign = |payload: Value| {
+            make_jwt(json!({"alg": "HS256", "kid": "k1"}), payload, |msg| {
+                let hk = hmac::Key::new(hmac::HMAC_SHA256, secret);
+                hmac::sign(&hk, msg).as_ref().to_vec()
+            })
+        };
+
+        // Invalid registered claim types must fail check_sig_with_retry (matching jwt.UnmarshalJSON).
+        for bad_payload in [
+            json!({"sub": "alice", "aud": 123}),
+            json!({"sub": "alice", "aud": ["ok", 123]}),
+            json!({"sub": "alice", "nbf": "garbage"}),
+            json!({"sub": "alice", "jti": 1}),
+            json!({"sub": 123}),
+            json!({"iss": 123}),
+            json!({"exp": 1e20}),
+            json!({"iat": "-5"}),
+        ] {
+            let tok = sign(bad_payload.clone());
+            assert!(
+                jwks.check_sig_with_retry(&tok, 0).is_err(),
+                "payload {bad_payload} must be rejected by registered claim type check"
+            );
+        }
+
+        // Valid `aud` (string, array of strings, null) and `"sub": null` normalization to `""`.
+        let tok_sub_null = sign(json!({
+            "sub": null,
+            "email": "alice@example.com",
+            "aud": ["a", "b"],
+            "nbf": null,
+            "jti": null,
+            "iat": 1_700_000_000,
+            "exp": 1_700_000_300,
+        }));
+        let claims = jwks.check_sig_with_retry(&tok_sub_null, 0).unwrap();
+        assert_eq!(claims["sub"], Value::String(String::new()));
+        let rec = UserRecord::new("%", "alice", PrivilegeType(0)).with_email("alice@example.com");
+        let err = check_auth_token_claims_inner(
+            &claims,
+            &rec,
+            DEFAULT_TOKEN_LIFE,
+            UNIX_EPOCH + Duration::from_secs(1_700_000_010),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "Wrong 'sub': ");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn jwks_loader_strictness_and_null_keys() {
+        let secret = b"good-key-for-strictness-test-12345";
+        let good_key = json!({
+            "kty": "oct",
+            "kid": "good",
+            "alg": "HS256",
+            "k": URL_SAFE_NO_PAD.encode(secret),
+        });
+        let path = write_temp_jwks("strict", &json!({"keys": [good_key]}));
+        let jwks = JwksImpl::new();
+        jwks.set_filepath(path.to_string_lossy().as_ref());
+        jwks.load().unwrap();
+
+        // Any malformed key in "keys" must fail the ENTIRE set and leave the old set intact.
+        for bad_doc in [
+            json!({"keys": [good_key, {"kty": "unknown", "kid": "bad"}]}),
+            json!({"keys": [good_key, {"kty": "rsa", "kid": "bad", "n": "AQAB", "e": "AQAB"}]}),
+            json!({"keys": [good_key, {"kty": "RSA", "kid": "bad", "n": "AQAB"}]}),
+            json!({"keys": [good_key, {"kty": "RSA", "kid": "bad", "e": "AQAB"}]}),
+            json!({"keys": [good_key, {"kty": "RSA", "kid": "bad", "n": "!!!", "e": "AQAB"}]}),
+            json!({"keys": [good_key, {"kty": "EC", "kid": "bad", "crv": "P-256", "x": "AAAA"}]}),
+            json!({"keys": [good_key, {"kty": "EC", "kid": "bad", "crv": "P-999", "x": "AAAA", "y": "BBBB"}]}),
+            json!({"keys": [good_key, {"kty": "OKP", "kid": "bad", "crv": "Ed25519"}]}),
+            json!({"keys": [good_key, {"kty": "OKP", "kid": "bad", "crv": "BadCurve", "x": "AAAA"}]}),
+            json!({"keys": [good_key, {"kty": "oct", "kid": "bad", "alg": "HS256"}]}),
+            json!({"keys": [good_key, {"kty": "oct", "kid": "bad", "alg": "HS256", "k": "!!!"}]}),
+        ] {
+            std::fs::write(&path, serde_json::to_vec(&bad_doc).unwrap()).unwrap();
+            assert!(
+                jwks.load().is_err(),
+                "bad JWKS doc must fail entire load: {bad_doc}"
+            );
+            // Previously loaded set must remain active.
+            let tok = make_jwt(
+                json!({"alg": "HS256", "kid": "good"}),
+                json!({"sub": "alice"}),
+                |msg| {
+                    let hk = hmac::Key::new(hmac::HMAC_SHA256, secret);
+                    hmac::sign(&hk, msg).as_ref().to_vec()
+                },
+            );
+            assert!(jwks.verify(tok.as_bytes()).is_ok());
+        }
+
+        // `{"keys": null}` is a valid empty key set (NOT a load error).
+        std::fs::write(&path, br#"{"keys": null}"#).unwrap();
+        jwks.load().unwrap();
+        let tok = make_jwt(
+            json!({"alg": "HS256", "kid": "good"}),
+            json!({"sub": "alice"}),
+            |msg| {
+                let hk = hmac::Key::new(hmac::HMAC_SHA256, secret);
+                hmac::sign(&hk, msg).as_ref().to_vec()
+            },
+        );
+        assert!(jwks.verify(tok.as_bytes()).is_err());
+
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

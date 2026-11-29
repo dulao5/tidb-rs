@@ -8,6 +8,7 @@
 //! binary. Full `COM_*` command dispatch (`ClientConn::run`) lands in Part 2c.
 
 use std::future::Future;
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,20 +23,61 @@ use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
 use tidb_sessionctx::session_mgr::SessionManager;
 use tokio::net::{TcpListener, UnixListener};
 
-/// Removes a stale Unix domain socket file before binding (matching Go `cleanupStaleSocket`),
-/// returning `AddrInUse` if an active server is already listening on `path`.
+/// Removes a stale Unix domain socket file before binding, matching Go `pkg/server/server.go`
+/// `cleanupStaleSocket`:
+/// - checks `symlink_metadata` first and refuses to touch non-socket paths (regular files,
+///   directories, symlinks, FIFOs, devices);
+/// - returns `AddrInUse` if a live listener responds on the socket;
+/// - removes the stale socket file on any connect error.
+// go: pkg/server/server.go cleanupStaleSocket L1
 pub(crate) fn cleanup_stale_socket(path: &Path) -> std::io::Result<()> {
-    if !path.exists() {
-        return Ok(());
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let ft = meta.file_type();
+    if !ft.is_socket() {
+        let desc = if ft.is_file() {
+            "regular file"
+        } else if ft.is_dir() {
+            "directory"
+        } else if ft.is_symlink() {
+            "symbolic link"
+        } else if ft.is_fifo() {
+            "named pipe"
+        } else if ft.is_block_device() {
+            "block device"
+        } else if ft.is_char_device() {
+            "char device"
+        } else {
+            "non-socket file"
+        };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the specified socket file {} is a {desc} instead of a socket file",
+                path.display()
+            ),
+        ));
     }
     match std::os::unix::net::UnixStream::connect(path) {
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::AddrInUse,
-            format!("socket {} is already in use", path.display()),
+            format!(
+                "unix socket {} exists and is functional, not removing it",
+                path.display()
+            ),
         )),
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => std::fs::remove_file(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Err(_) => std::fs::remove_file(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to cleanup stale Unix socket file {}: {e}",
+                    path.display()
+                ),
+            )
+        }),
     }
 }
 
@@ -53,6 +95,12 @@ pub(crate) async fn serve<Fut>(
 where
     Fut: Future<Output = ()>,
 {
+    if tcp_listener.is_none() && unix_listener.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Server not configured to listen on either -socket or -host and -port",
+        ));
+    }
     tokio::pin!(shutdown);
     let unix_path = unix_listener.as_ref().map(|(_, p)| p.clone());
     let unix_sock = unix_listener.map(|(l, _)| l);
@@ -748,6 +796,52 @@ mod tests {
             "socket file should be removed on shutdown"
         );
         drop(rt);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleanup_stale_socket_checks_file_type_and_liveness() {
+        let tmp =
+            std::env::temp_dir().join(format!("tidb-rs-cleanup-sock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Non-existent path -> Ok.
+        assert!(super::cleanup_stale_socket(&tmp.join("missing.sock")).is_ok());
+
+        // 2. Regular file -> error containing "instead of a socket file", file NOT deleted.
+        let reg = tmp.join("not-a-socket.txt");
+        std::fs::write(&reg, b"important-data").unwrap();
+        let err = super::cleanup_stale_socket(&reg).unwrap_err();
+        assert!(
+            err.to_string().contains("instead of a socket file"),
+            "unexpected error for regular file: {err}"
+        );
+        assert_eq!(std::fs::read(&reg).unwrap(), b"important-data");
+
+        // 3. Directory -> error containing "instead of a socket file", directory NOT deleted.
+        let dir = tmp.join("a-dir");
+        std::fs::create_dir(&dir).unwrap();
+        let err = super::cleanup_stale_socket(&dir).unwrap_err();
+        assert!(
+            err.to_string().contains("instead of a socket file"),
+            "unexpected error for directory: {err}"
+        );
+        assert!(dir.is_dir());
+
+        // 4. Live Unix socket -> AddrInUse, socket NOT removed.
+        let sock = tmp.join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let err = super::cleanup_stale_socket(&sock).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(err.to_string().contains("exists and is functional"));
+        assert!(sock.exists());
+
+        // 5. Stale Unix socket (listener dropped) -> removed cleanly.
+        drop(listener);
+        super::cleanup_stale_socket(&sock).unwrap();
+        assert!(!sock.exists(), "stale socket should be removed");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

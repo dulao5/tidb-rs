@@ -77,17 +77,28 @@ fn pkix_attribute_type_name(oid: &str) -> Option<&'static str> {
 }
 
 /// Formats an X.509 Distinguished Name in OpenSSL `X509_NAME_oneline` format (`/C=.../O=.../CN=...`),
-/// matching Go `pkg/util/misc.go` `X509NameOnline` (including UTF-16BE `BMPString` decoding).
+/// matching Go `pkg/util/misc.go` `X509NameOnline` (including UTF-16BE `BMPString` and ISO-8859-1
+/// `T61String` decoding).
 // go: pkg/util/misc.go X509NameOnline L1
 pub fn x509_name_online(name: &X509Name<'_>) -> String {
+    const ASN1_TAG_T61_STRING: u32 = 20;
+    const ASN1_TAG_UNIVERSAL_STRING: u32 = 28;
+    const ASN1_TAG_BMP_STRING: u32 = 30;
+
     let mut parts = Vec::new();
     for attr in name.iter_attributes() {
         let oid = attr.attr_type().to_id_string();
         if let Some(short_name) = pkix_attribute_type_name(&oid) {
-            let val = match attr.as_str() {
-                Ok(s) => s.to_owned(),
-                Err(_) => {
-                    decode_x509_attr_fallback(attr.attr_value().tag().0, attr.attr_value().data)
+            let tag = attr.attr_value().tag().0;
+            let val = if matches!(
+                tag,
+                ASN1_TAG_T61_STRING | ASN1_TAG_UNIVERSAL_STRING | ASN1_TAG_BMP_STRING
+            ) {
+                decode_x509_attr_fallback(tag, attr.attr_value().data)
+            } else {
+                match attr.as_str() {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => decode_x509_attr_fallback(tag, attr.attr_value().data),
                 }
             };
             parts.push(format!("{short_name}={val}"));
@@ -99,12 +110,22 @@ pub fn x509_name_online(name: &X509Name<'_>) -> String {
     format!("/{}", parts.join("/"))
 }
 
-// glue: decodes ASN.1 BMPString (UTF-16BE, tag 30) and UniversalString (UTF-32BE, tag 28)
+// glue: decodes ASN.1 T61String (ISO-8859-1, tag 20), BMPString (UTF-16BE with trailing NUL
+// stripped per Go encoding/asn1, tag 30), and UniversalString (UTF-32BE, tag 28)
 fn decode_x509_attr_fallback(tag: u32, data: &[u8]) -> String {
+    const ASN1_TAG_T61_STRING: u32 = 20;
     const ASN1_TAG_UNIVERSAL_STRING: u32 = 28;
     const ASN1_TAG_BMP_STRING: u32 = 30;
+    if tag == ASN1_TAG_T61_STRING {
+        return data.iter().map(|&b| char::from(b)).collect();
+    }
     if tag == ASN1_TAG_BMP_STRING && data.len().is_multiple_of(2) {
-        let units: Vec<u16> = data
+        let trimmed = if data.len() >= 2 && data[data.len() - 1] == 0 && data[data.len() - 2] == 0 {
+            &data[..data.len() - 2]
+        } else {
+            data
+        };
+        let units: Vec<u16> = trimmed
             .as_chunks::<2>()
             .0
             .iter()
@@ -1449,10 +1470,47 @@ mod tests {
     }
 
     #[test]
-    fn x509_bmp_string_decodes_utf16be() {
+    fn x509_bmp_and_t61_string_decoding() {
+        use x509_parser::prelude::FromDer as _;
+
         let bmp_foo = [0x00, b'F', 0x00, b'o', 0x00, b'o'];
         assert_eq!(decode_x509_attr_fallback(30, &bmp_foo), "Foo");
+        // BMPString trailing NUL (`00 00`) stripped per Go encoding/asn1.parseBMPString.
+        let bmp_nul = [0x00, b'a', 0x00, b'b', 0x00, 0x00];
+        assert_eq!(decode_x509_attr_fallback(30, &bmp_nul), "ab");
+        // T61String (tag 0x14) decoded as ISO-8859-1 / Latin-1.
+        let t61_mueller = [b'M', 0xfc, b'l', b'l', b'e', b'r'];
+        assert_eq!(decode_x509_attr_fallback(0x14, &t61_mueller), "Müller");
         let univ_hi = [0, 0, 0, b'H', 0, 0, 0, b'i'];
         assert_eq!(decode_x509_attr_fallback(28, &univ_hi), "Hi");
+
+        // Verify end-to-end DER X509Name -> x509_name_online for CN with BMPString and T61String.
+        fn build_cn_der(tag: u8, val: &[u8]) -> Vec<u8> {
+            // OID 2.5.4.3 (CN): 06 03 55 04 03
+            let oid = [0x06, 0x03, 0x55, 0x04, 0x03];
+            let mut atv_body = Vec::new();
+            atv_body.extend_from_slice(&oid);
+            atv_body.push(tag);
+            atv_body.push(val.len() as u8);
+            atv_body.extend_from_slice(val);
+            // SEQUENCE (ATV)
+            let mut atv = vec![0x30, atv_body.len() as u8];
+            atv.extend_from_slice(&atv_body);
+            // SET (RDN)
+            let mut rdn = vec![0x31, atv.len() as u8];
+            rdn.extend_from_slice(&atv);
+            // SEQUENCE (Name)
+            let mut name = vec![0x30, rdn.len() as u8];
+            name.extend_from_slice(&rdn);
+            name
+        }
+
+        let der_bmp = build_cn_der(0x1e, &bmp_nul);
+        let (_, name_bmp) = X509Name::from_der(&der_bmp).unwrap();
+        assert_eq!(x509_name_online(&name_bmp), "/CN=ab");
+
+        let der_t61 = build_cn_der(0x14, &t61_mueller);
+        let (_, name_t61) = X509Name::from_der(&der_t61).unwrap();
+        assert_eq!(x509_name_online(&name_t61), "/CN=Müller");
     }
 }

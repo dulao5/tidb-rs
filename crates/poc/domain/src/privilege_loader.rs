@@ -967,10 +967,126 @@ pub fn decode_mysql_global_priv(
     Ok(())
 }
 
+/// Unicode simple case-folding match against an ASCII lowercase target, matching Go
+/// `encoding/json`'s `strings.EqualFold` field-name matching (including Latin long s `ſ` -> `s`
+/// and Kelvin sign `K` -> `k`).
+// glue: Go strings.EqualFold against ASCII lowercase JSON struct tags
+fn go_equal_fold_ascii(key: &str, ascii_lower_target: &str) -> bool {
+    let mut key_chars = key.chars();
+    let mut target_bytes = ascii_lower_target.bytes();
+    loop {
+        match (key_chars.next(), target_bytes.next()) {
+            (None, None) => return true,
+            (Some(c), Some(t)) => {
+                let folded = match c {
+                    '\u{017F}' => 's',
+                    '\u{212A}' => 'k',
+                    other => other.to_ascii_lowercase(),
+                };
+                if folded != char::from(t) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Streaming `serde::Deserialize` target for `mysql.global_priv.Priv` matching Go's
+/// `encoding/json.Unmarshal` semantics on `privileges.GlobalPrivValue`:
+/// - accepts JSON `null` (default values) or a JSON object;
+/// - visits every `(key, value)` entry in exact document order using Go Unicode case folding;
+/// - validates every matching occurrence's type strictly (so `{"ssl_type":"x","ssl_type":1}`
+///   fails on `"x"` rather than ignoring it);
+/// - overwrites on each subsequent matching occurrence (last key in document order wins, so
+///   `{"ssl_type":1,"SSL_TYPE":2}` yields `SslType::X509`);
+/// - treats per-field `null` as a no-op (matching Go `encoding/json`).
+struct RawGlobalPrivJson {
+    ssl_type: SslType,
+    ssl_cipher: String,
+    x509_issuer: String,
+    x509_subject: String,
+    san: String,
+}
+
+impl Default for RawGlobalPrivJson {
+    fn default() -> Self {
+        Self {
+            ssl_type: SslType::None,
+            ssl_cipher: String::new(),
+            x509_issuer: String::new(),
+            x509_subject: String::new(),
+            san: String::new(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct GlobalPrivVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GlobalPrivVisitor {
+            type Value = RawGlobalPrivJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object or null for mysql.global_priv.Priv")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawGlobalPrivJson::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = RawGlobalPrivJson::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if go_equal_fold_ascii(&key, "ssl_type") {
+                        if let Some(n) = map.next_value::<Option<i64>>()? {
+                            out.ssl_type = SslType::from_i64(n).ok_or_else(|| {
+                                serde::de::Error::custom(format!("invalid ssl_type {n}"))
+                            })?;
+                        }
+                    } else if go_equal_fold_ascii(&key, "ssl_cipher") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.ssl_cipher = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "x509_issuer") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.x509_issuer = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "x509_subject") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.x509_subject = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "san") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.san = s;
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(GlobalPrivVisitor)
+    }
+}
+
 /// Decodes `mysql.global_priv.Priv` JSON matching Go's `encoding/json.Unmarshal` semantics:
 /// - empty string or JSON `null` -> default (`SslType::None`), not broken;
-/// - JSON object keys match exact lowercase first, else case-insensitively (e.g. `SSL_TYPE`);
-/// - JSON `null` for an individual field keeps its default value (not broken);
+/// - JSON object keys match case-insensitively (Unicode case folding) in document order, with
+///   the last matching key winning and every matching occurrence strictly type-checked;
+/// - JSON `null` for an individual field is a no-op (not broken);
 /// - any field type mismatch, invalid `ssl_type`, invalid SAN, or non-object/malformed JSON
 ///   marks the record broken (`broken = true`) and logs Go's error line.
 // glue: Go json.Unmarshal semantics for mysql.global_priv.Priv
@@ -985,90 +1101,35 @@ fn parse_global_priv_json(priv_data: &str, user: &str, host: &str) -> (GlobalPri
             "host" => host,
         );
     };
-    let val = match serde_json::from_str::<serde_json::Value>(priv_data) {
+    let raw = match serde_json::from_str::<RawGlobalPrivJson>(priv_data) {
         Ok(v) => v,
         Err(_) => {
             log_broken();
             return (GlobalPrivValue::default(), true);
         }
     };
-    match val {
-        serde_json::Value::Null => (GlobalPrivValue::default(), false),
-        serde_json::Value::Object(map) => {
-            // Go encoding/json matches exact key name first, else case-insensitive ASCII match.
-            let lookup = |target: &str| -> Option<&serde_json::Value> {
-                if let Some(v) = map.get(target) {
-                    return Some(v);
-                }
-                map.iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(target))
-                    .map(|(_, v)| v)
-            };
-
-            let mut broken = false;
-            let ssl_type = match lookup("ssl_type") {
-                None | Some(serde_json::Value::Null) => SslType::None,
-                Some(serde_json::Value::Number(n)) => {
-                    match n.as_i64().and_then(SslType::from_i64) {
-                        Some(st) => st,
-                        None => {
-                            broken = true;
-                            SslType::None
-                        }
-                    }
-                }
-                Some(_) => {
-                    broken = true;
-                    SslType::None
-                }
-            };
-
-            let mut str_field = |key: &str| -> String {
-                match lookup(key) {
-                    None | Some(serde_json::Value::Null) => String::new(),
-                    Some(serde_json::Value::String(s)) => s.clone(),
-                    Some(_) => {
-                        broken = true;
-                        String::new()
-                    }
-                }
-            };
-            let ssl_cipher = str_field("ssl_cipher");
-            let x509_issuer = str_field("x509_issuer");
-            let x509_subject = str_field("x509_subject");
-            let san = str_field("san");
-            let sans = if !broken && !san.is_empty() {
-                match tidb_base::tls::parse_and_check_san(&san) {
-                    Ok(parsed) => parsed,
-                    Err(_) => {
-                        broken = true;
-                        std::collections::BTreeMap::new()
-                    }
-                }
-            } else {
-                std::collections::BTreeMap::new()
-            };
-            if broken {
+    let sans = if !raw.san.is_empty() {
+        match tidb_base::tls::parse_and_check_san(&raw.san) {
+            Ok(parsed) => parsed,
+            Err(_) => {
                 log_broken();
                 return (GlobalPrivValue::default(), true);
             }
-            (
-                GlobalPrivValue {
-                    ssl_type,
-                    ssl_cipher,
-                    x509_issuer,
-                    x509_subject,
-                    san,
-                    sans,
-                },
-                false,
-            )
         }
-        _ => {
-            log_broken();
-            (GlobalPrivValue::default(), true)
-        }
-    }
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    (
+        GlobalPrivValue {
+            ssl_type: raw.ssl_type,
+            ssl_cipher: raw.ssl_cipher,
+            x509_issuer: raw.x509_issuer,
+            x509_subject: raw.x509_subject,
+            san: raw.san,
+            sans,
+        },
+        false,
+    )
 }
 
 /// Decodes scanned TiKV records of `mysql.db` into `out`.
@@ -2055,5 +2116,30 @@ mod tests {
         assert!(broken, "numeric ssl_cipher must mark global_priv broken");
         let (_, broken) = parse_global_priv_json(r#"{"san":true}"#, "u5", "%");
         assert!(broken, "bool san must mark global_priv broken");
+
+        // Duplicate keys differing only in case: last matching key in document order wins
+        // (matching Go encoding/json.Unmarshal).
+        let (val, broken) = parse_global_priv_json(r#"{"ssl_type":1,"SSL_TYPE":2}"#, "u6", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::X509);
+        let (val, broken) = parse_global_priv_json(r#"{"SSL_TYPE":2,"ssl_type":1}"#, "u6", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::Any);
+        // Unicode case folding (Latin small letter long s `\u017f` -> `s`).
+        let (val, broken) = parse_global_priv_json("{\"\u{017F}sl_type\":2}", "u6", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::X509);
+
+        // Invalid type on an earlier duplicate key MUST still mark the record broken.
+        let (_, broken) = parse_global_priv_json(r#"{"ssl_type":"x","ssl_type":1}"#, "u7", "%");
+        assert!(
+            broken,
+            "invalid earlier duplicate key must fail json unmarshal and mark broken"
+        );
+        let (_, broken) = parse_global_priv_json(r#"{"SSL_TYPE":"x","ssl_type":1}"#, "u7", "%");
+        assert!(
+            broken,
+            "invalid earlier case-folded duplicate key must mark broken"
+        );
     }
 }

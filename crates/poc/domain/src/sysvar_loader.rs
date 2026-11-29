@@ -60,7 +60,8 @@ pub struct SysVarSync {
 }
 
 /// Optional hook invoked right after each successful `SysVarCache::rebuild` (used by
-/// `--protocol-engine=server` to rebuild TLS `ClientAuth` when `require_secure_transport` changes).
+/// `--protocol-engine=server` for one-shot startup TLS `ClientAuth` catch-up when the initial
+/// sysvar load timed out).
 pub type OnRebuildCallback = Arc<dyn Fn(&SysVarCache) + Send + Sync>;
 
 struct Inner {
@@ -203,6 +204,11 @@ impl SysVarSync {
         Arc::clone(&self.inner.loaded)
     }
 
+    /// Returns `true` once `mysql.global_variables` has been loaded and synced at least once.
+    pub fn is_loaded(&self) -> bool {
+        self.inner.loaded.load(Ordering::SeqCst)
+    }
+
     /// Waits up to `timeout` for the very first rebuild attempt to complete (success or failure),
     /// so startup TLS loading sees persisted `require_secure_transport` on a healthy cluster.
     pub async fn wait_initial_load(&self, timeout: Duration) {
@@ -278,11 +284,13 @@ fn run(
             .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v));
         tidb_sessionctx::variable::hook_state::RequireSecureTransport
             .store(require_tls, Ordering::SeqCst);
+        // Publish `loaded = true` BEFORE checking `on_rebuild` so a caller that installs
+        // `set_on_rebuild` and then checks `is_loaded()` cannot miss the first load.
+        loaded.store(true, Ordering::SeqCst);
         let cb = on_rebuild.lock().as_ref().map(Arc::clone);
         if let Some(cb) = cb {
             cb(cache);
         }
-        loaded.store(true, Ordering::Release);
         signal_first_attempt();
         if !std::mem::replace(&mut built, true) {
             tidb_metrics::sysvar_cache_loaded(true);

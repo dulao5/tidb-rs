@@ -332,21 +332,6 @@ fn main() {
 
     let effective_host = tidb_cfg.host.clone();
     let effective_port = u16::try_from(tidb_cfg.port).unwrap_or(args.port);
-    let explicit_socket = args.socket.is_some();
-    let effective_socket = if args.protocol_engine == "server" {
-        if tidb_cfg.socket.is_empty() || (!explicit_socket && effective_port == 0) {
-            None
-        } else {
-            Some(PathBuf::from(&tidb_cfg.socket))
-        }
-    } else {
-        None
-    };
-    let listen_tcp = if args.protocol_engine == "server" {
-        !effective_host.is_empty() && (effective_port != 0 || effective_socket.is_none())
-    } else {
-        true
-    };
     let effective_status_host = if tidb_cfg.status.status_host.is_empty() {
         if effective_host.is_empty() {
             "127.0.0.1".to_owned()
@@ -358,9 +343,23 @@ fn main() {
     };
     let effective_status_port =
         u16::try_from(tidb_cfg.status.status_port).unwrap_or(args.status_port);
-    let addr: Option<SocketAddr> = if listen_tcp {
-        match format!("{effective_host}:{effective_port}").parse() {
-            Ok(a) => Some(a),
+    let (addr, effective_socket) = if args.protocol_engine == "server" {
+        match resolve_server_listen_targets(&effective_host, effective_port, &tidb_cfg.socket) {
+            Ok(pair) => pair,
+            Err(err_str) => {
+                let bt = std::backtrace::Backtrace::force_capture().to_string();
+                tidb_base::log_fatal!(
+                    "failed to create the server",
+                    "error" => err_str.as_str(),
+                    "stack" => bt.as_str(),
+                );
+                let _ = tidb_log::sync();
+                std::process::exit(1);
+            }
+        }
+    } else {
+        match format!("{effective_host}:{effective_port}").parse::<SocketAddr>() {
+            Ok(a) => (Some(a), None),
             Err(e) => {
                 let err_str = e.to_string();
                 tidb_base::log_error!(
@@ -373,19 +372,7 @@ fn main() {
                 std::process::exit(2);
             }
         }
-    } else {
-        None
     };
-    if args.protocol_engine == "server" && addr.is_none() && effective_socket.is_none() {
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        tidb_base::log_fatal!(
-            "failed to create the server",
-            "error" => "Server not configured to listen on either -socket or -host and -port",
-            "stack" => bt.as_str(),
-        );
-        let _ = tidb_log::sync();
-        std::process::exit(1);
-    }
     let new_stack = match new_stack_mode(&args.new_stack) {
         Ok(m) => m,
         Err(e) => {
@@ -605,6 +592,9 @@ fn main() {
             server_tls_paths
         {
             sys_vars.wait_initial_load(Duration::from_secs(5)).await;
+            // Read `is_loaded()` BEFORE `RequireSecureTransport`: if `initial_loaded` is true,
+            // `RequireSecureTransport` already reflects the initial `mysql.global_variables` load.
+            let initial_loaded = sys_vars.is_loaded();
             let require_secure_transport =
                 tidb_sessionctx::variable::hook_state::RequireSecureTransport
                     .load(std::sync::atomic::Ordering::SeqCst);
@@ -646,6 +636,7 @@ fn main() {
                 auto_tls,
                 rsa_key_size,
                 require_secure_transport,
+                initial_loaded,
             ))
         } else {
             None
@@ -924,6 +915,7 @@ fn main() {
                 auto_tls,
                 rsa_key_size,
                 initial_require_tls,
+                initial_loaded,
             ) = server_tls_state.expect("server_tls_state initialized for --protocol-engine=server");
             let driver: std::sync::Arc<dyn tidb_server::driver::IDriver> =
                 std::sync::Arc::new(poc_session::server_driver::PocDriver::new(factory));
@@ -933,22 +925,22 @@ fn main() {
                 srv_tls,
                 sys_vars.loaded_flag(),
             );
-            // Rebuild TLS ClientAuth live whenever persisted `require_secure_transport` changes
-            // (including when the initial rebuild succeeded after startup).
-            {
+            // One-shot startup catch-up ONLY when `wait_initial_load` timed out before the first
+            // `mysql.global_variables` load completed. Matches Go `sysvar.go:1281`: runtime
+            // `SET GLOBAL require_secure_transport` toggles only update the atomic and NEVER
+            // rebuild TLS `ClientAuth` or regenerate `auto-tls` certificates.
+            if !initial_loaded && tidb_server.get_tls_config().is_some() {
                 let srv_for_reload = std::sync::Arc::clone(&tidb_server);
                 let ca_r = ssl_ca.clone();
                 let key_r = ssl_key.clone();
                 let cert_r = ssl_cert.clone();
                 let min_ver_r = tidb_cfg.security.min_tls_version.clone();
                 let tmp_r = tidb_cfg.temp_storage_path.clone();
-                let last_req_tls = std::sync::atomic::AtomicBool::new(initial_require_tls);
-                sys_vars.set_on_rebuild(std::sync::Arc::new(move |_cache| {
+                let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let run_catchup = std::sync::Arc::new(move || {
                     let cur = tidb_sessionctx::variable::hook_state::RequireSecureTransport
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    if last_req_tls.swap(cur, std::sync::atomic::Ordering::SeqCst) != cur
-                        && srv_for_reload.get_tls_config().is_some()
-                    {
+                    try_startup_tls_catchup(&armed, initial_require_tls, cur, |rst| {
                         match tidb_server::tls::load_tls_certificates(
                             &ca_r,
                             &key_r,
@@ -957,18 +949,27 @@ fn main() {
                             rsa_key_size,
                             &min_ver_r,
                             &tmp_r,
-                            cur,
+                            rst,
                         ) {
                             Ok((new_tls, _)) => srv_for_reload.update_tls_config(new_tls),
                             Err(err) => {
                                 tidb_base::log_warn!(
-                                    "failed to reload TLS config after require_secure_transport change",
+                                    "failed to reload TLS config after initial require_secure_transport load",
                                     "error" => &err,
                                 );
                             }
                         }
-                    }
+                    });
+                });
+                let cb_catchup = std::sync::Arc::clone(&run_catchup);
+                sys_vars.set_on_rebuild(std::sync::Arc::new(move |_cache| {
+                    cb_catchup();
                 }));
+                // Close the window between `!initial_loaded` and `set_on_rebuild`: if the first
+                // load finished in between, catch up once right now.
+                if sys_vars.is_loaded() {
+                    run_catchup();
+                }
             }
             let bg_cancel = tokio_util::sync::CancellationToken::new();
             let auto_tls_handle = if auto_reload {
@@ -1057,6 +1058,63 @@ fn main() {
         let _ = tidb_log::sync();
         std::process::exit(1);
     }
+}
+
+/// Resolves MySQL TCP and Unix-socket listen targets for `--protocol-engine=server`, matching
+/// Go `pkg/server/server.go:306-331` (`Server.initTiDBListener`).
+///
+/// TCP is enabled only when `host` is non-empty AND `port != 0`. If neither TCP nor Unix socket
+/// is configured, returns Go's exact error message rather than binding an ephemeral port 0.
+// go-part: pkg/server/server.go Server.initTiDBListener (306-331)
+fn resolve_server_listen_targets(
+    host: &str,
+    port: u16,
+    socket: &str,
+) -> Result<(Option<SocketAddr>, Option<PathBuf>), String> {
+    let tcp = if !host.is_empty() && port != 0 {
+        let addr = format!("{host}:{port}")
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid listen address {host}:{port}: {e}"))?;
+        Some(addr)
+    } else {
+        None
+    };
+    let unix = if !socket.is_empty() {
+        Some(PathBuf::from(socket))
+    } else {
+        None
+    };
+    if tcp.is_none() && unix.is_none() {
+        return Err(
+            "Server not configured to listen on either -socket or -host and -port".to_owned(),
+        );
+    }
+    Ok((tcp, unix))
+}
+
+/// One-shot startup catch-up helper for TLS `ClientAuth` when `wait_initial_load` timed out.
+///
+/// Disarms itself atomically on the first invocation so subsequent runtime
+/// `SET GLOBAL require_secure_transport` toggles never rebuild TLS `ClientAuth` or regenerate
+/// `auto-tls` certificates.
+// glue: one-shot startup TLS ClientAuth catch-up
+fn try_startup_tls_catchup<F>(
+    armed: &std::sync::atomic::AtomicBool,
+    initial_rst: bool,
+    current_rst: bool,
+    rebuild: F,
+) -> bool
+where
+    F: FnOnce(bool),
+{
+    if !armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return false;
+    }
+    if current_rst != initial_rst {
+        rebuild(current_rst);
+        return true;
+    }
+    false
 }
 
 /// Resolves the host name to publish in the `hostname` global system variable.
@@ -1298,5 +1356,85 @@ mod tests {
         );
         assert_eq!(get_sys_var("hostname").unwrap().value, system_hostname());
         assert!(!system_hostname().is_empty());
+    }
+
+    #[test]
+    fn startup_tls_catchup_is_one_shot_and_ignores_runtime_toggles() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        // Case 1: initial load timed out with rst=false, first load delivers rst=true -> rebuilds once.
+        let armed = AtomicBool::new(true);
+        let rebuilds = AtomicUsize::new(0);
+        let mut last_seen = None;
+        assert!(super::try_startup_tls_catchup(&armed, false, true, |rst| {
+            rebuilds.fetch_add(1, SeqCst);
+            last_seen = Some(rst);
+        }));
+        assert_eq!(rebuilds.load(SeqCst), 1);
+        assert_eq!(last_seen, Some(true));
+        // Subsequent runtime toggles MUST NOT rebuild TLS.
+        assert!(!super::try_startup_tls_catchup(
+            &armed,
+            false,
+            false,
+            |_| {
+                rebuilds.fetch_add(1, SeqCst);
+            }
+        ));
+        assert!(!super::try_startup_tls_catchup(&armed, false, true, |_| {
+            rebuilds.fetch_add(1, SeqCst);
+        }));
+        assert_eq!(rebuilds.load(SeqCst), 1);
+
+        // Case 2: initial load timed out with rst=false, first load confirms rst=false -> no rebuild,
+        // AND disarms so later runtime `SET GLOBAL require_secure_transport = ON` never rebuilds.
+        let armed2 = AtomicBool::new(true);
+        let rebuilds2 = AtomicUsize::new(0);
+        assert!(!super::try_startup_tls_catchup(
+            &armed2,
+            false,
+            false,
+            |_| {
+                rebuilds2.fetch_add(1, SeqCst);
+            }
+        ));
+        assert!(!super::try_startup_tls_catchup(
+            &armed2,
+            false,
+            true,
+            |_| {
+                rebuilds2.fetch_add(1, SeqCst);
+            }
+        ));
+        assert_eq!(rebuilds2.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn resolve_server_listen_targets_matches_go_port_zero_rules() {
+        // port == 0 without socket MUST fail with Go's exact error (never bind ephemeral port 0).
+        let err = super::resolve_server_listen_targets("127.0.0.1", 0, "").unwrap_err();
+        assert_eq!(
+            err,
+            "Server not configured to listen on either -socket or -host and -port"
+        );
+
+        // empty host and empty socket MUST also fail with Go's exact error.
+        let err = super::resolve_server_listen_targets("", 4001, "").unwrap_err();
+        assert_eq!(
+            err,
+            "Server not configured to listen on either -socket or -host and -port"
+        );
+
+        // port == 0 with socket listens on Unix socket ONLY (no TCP listener).
+        let (tcp, unix) =
+            super::resolve_server_listen_targets("127.0.0.1", 0, "/tmp/tidb-test.sock").unwrap();
+        assert!(tcp.is_none(), "port=0 must not enable TCP listener");
+        assert_eq!(unix, Some(std::path::PathBuf::from("/tmp/tidb-test.sock")));
+
+        // non-zero port with socket enables both TCP and Unix listeners.
+        let (tcp, unix) =
+            super::resolve_server_listen_targets("127.0.0.1", 4001, "/tmp/tidb-4001.sock").unwrap();
+        assert_eq!(tcp, Some("127.0.0.1:4001".parse().unwrap()));
+        assert_eq!(unix, Some(std::path::PathBuf::from("/tmp/tidb-4001.sock")));
     }
 }
