@@ -128,7 +128,12 @@ struct Args {
     /// `15s` per D5 = (b) / D06.5 spec §6 #14): synced statements use the cached schema while the
     /// last successful reload is at most one lease old (measured in TSO, Go's `SchemaValidator`);
     /// later reads fall back to the per-statement schema check.
-    #[arg(long, value_name = "DURATION", default_value = "15s")]
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value = "15s",
+        allow_hyphen_values = true
+    )]
     lease: String,
     /// The node deregisters (DDL stops waiting for it) when it has completed no reload + MDL
     /// cycle for SECS, or has lagged the cluster's schema version for SECS; statements then
@@ -188,16 +193,20 @@ struct Args {
 
 /// Parses a TiDB `lease` string (`cmd/tidb-server/main.go:463-472,712-719`):
 /// tries Go `time.ParseDuration(s)`, retries `format!("{s}s")` (so bare `"45"` -> `45s`),
-/// warns and falls back to [`tidb_domain::DEFAULT_SCHEMA_LEASE`] (`15s`, D5 = (b)) when `<= 0`,
-/// and returns `Err` for unparsable strings.
-// go: parseLease L2 (D5=(b): non-positive lease falls back to 15s default instead of Go's 45s)
+/// returns `Err` for unparsable or negative durations (`FATAL "invalid lease duration"`),
+/// and warns + falls back to [`tidb_domain::DEFAULT_SCHEMA_LEASE`] (`15s`, D5 = (b)) when `== 0`.
+// go: parseLease L2 (D5=(b): zero lease falls back to 15s default instead of Go's 45s)
 fn parse_lease(s: &str) -> Result<Duration, String> {
     let ns = tidb_base::gostd::time::parse_duration(s)
         .or_else(|_| tidb_base::gostd::time::parse_duration(&format!("{s}s")))?;
-    if ns <= 0 {
+    if ns < 0 {
+        return Err(format!("negative lease duration: {s}"));
+    }
+    if ns == 0 {
+        let dur_str = tidb_base::gostd::time::duration_string(ns);
         tidb_base::log_warn!(
             "schema lease is invalid, use default value",
-            "lease" => s,
+            "lease" => dur_str.as_str(),
         );
         return Ok(tidb_domain::DEFAULT_SCHEMA_LEASE);
     }
@@ -410,11 +419,10 @@ fn main() {
 
     let effective_lease = match parse_lease(&tidb_cfg.lease) {
         Ok(d) => d,
-        Err(e) => {
+        Err(_) => {
             tidb_base::log_fatal!(
                 "invalid lease duration",
                 "lease" => tidb_cfg.lease.as_str(),
-                "error" => e.as_str(),
             );
             let _ = tidb_log::sync();
             std::process::exit(1);
@@ -1185,11 +1193,12 @@ mod tests {
         assert_eq!(parse_lease("45").unwrap(), Duration::from_secs(45));
         assert_eq!(parse_lease("45s").unwrap(), Duration::from_secs(45));
         assert_eq!(parse_lease("500ms").unwrap(), Duration::from_millis(500));
-        // - <= 0 warns and falls back to tidb-rs default (15s)
+        // - == 0 warns (with dur.String() == "0s") and falls back to tidb-rs default (15s)
         assert_eq!(parse_lease("0s").unwrap(), Duration::from_secs(15));
         assert_eq!(parse_lease("0").unwrap(), Duration::from_secs(15));
-        assert_eq!(parse_lease("-5s").unwrap(), Duration::from_secs(15));
-        // - invalid string returns Err (caller logs FATAL "invalid lease duration")
+        // - negative or invalid string returns Err (caller logs FATAL "invalid lease duration" and exits 1)
+        assert!(parse_lease("-5s").is_err());
+        assert!(parse_lease("-5").is_err());
         assert!(parse_lease("not-a-duration").is_err());
 
         // TOML top-level `lease` detection so `--config x.toml` without `lease` defaults to 15s.

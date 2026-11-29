@@ -195,6 +195,14 @@ fn run(
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
             cache.global_var(name).ok()
         });
+        // Sync `tidb_enable_metadata_lock` into `EnableMDL` so `EtcdSchemaSyncer::update_self_version`,
+        // `Domain::reload_at`, and `SchemaValidator` follow live cluster MDL ON/OFF transitions.
+        let enable_mdl = cache.global_var("tidb_enable_metadata_lock").ok().map_or(
+            tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL,
+            |v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v),
+        );
+        tidb_sessionctx::variable::tidb_vars::EnableMDL
+            .store(enable_mdl, std::sync::atomic::Ordering::SeqCst);
         if !std::mem::replace(&mut built, true) {
             tidb_metrics::sysvar_cache_loaded(true);
             tidb_base::log_info!("global variables loaded from mysql.global_variables");
@@ -568,5 +576,51 @@ mod tests {
 
         stop_and_join(sync);
         ctrl_rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn syncs_enable_mdl_from_global_variables() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _guard = SYSVAR_TEST_LOCK.lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst);
+
+        let val = Arc::new(Mutex::new(Some("OFF".to_owned())));
+        let val_f = Arc::clone(&val);
+        let fetch: Fetch = Box::new(move || {
+            let mut m = table("STRICT_TRANS_TABLES");
+            if let Some(v) = val_f.lock().clone() {
+                m.insert("tidb_enable_metadata_lock".to_owned(), v);
+            }
+            Ok(m)
+        });
+        let (sync, tx) = SysVarSync::start_with(fetch, notifier(&rt), Duration::from_secs(3600));
+        eventually(|| {
+            !sync.cache().needs_rebuild()
+                && !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst)
+        });
+        assert!(!tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+
+        // Flip to ON -> watch event updates EnableMDL to true.
+        *val.lock() = Some("ON".to_owned());
+        tx.send(LoopEvent::Watch).unwrap();
+        eventually(|| tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+        assert!(tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+
+        // Absent from mysql.global_variables -> defaults to DefTiDBEnableMDL (true).
+        tidb_sessionctx::variable::tidb_vars::EnableMDL.store(false, SeqCst);
+        *val.lock() = None;
+        tx.send(LoopEvent::Watch).unwrap();
+        eventually(|| tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
+            tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL
+        );
+
+        stop_and_join(sync);
+        tidb_sessionctx::variable::tidb_vars::EnableMDL.store(prev_mdl, SeqCst);
     }
 }
