@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant, SystemTime};
 
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
@@ -27,8 +27,10 @@ use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_methods::{
     ConnTypeSocket, ConnTypeTLS, ConnTypeUnixSocket, ConnectionInfo,
 };
+use tidb_sessionctx::variable::statusvar::{Statistics, StatusValue, register_statistics};
 use tidb_sessionctx::variable::tidb_defs::{DefHostname, DefWaitTimeout, DefaultAuthPlugin};
 use tidb_sessionctx::variable::varsutil::{OffInt, OnInt};
+use tidb_sessionctx::variable::{ScopeFlag, ScopeSession};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -313,6 +315,7 @@ impl ClientConn {
     /// Creates a new [`ClientConn`] initialized with default collation, status, salt, and auth plugin.
     // go: newClientConn L2 (arena/chunk allocators wire in Part 2c)
     pub fn new(connection_id: u64) -> Self {
+        init();
         Self {
             pkt: None,
             buf_read_conn: None,
@@ -511,8 +514,8 @@ impl ClientConn {
 
     /// Runs the full MySQL connection handshake: initial greeting, optional TLS upgrade,
     /// `HandshakeResponse41` parsing, plugin authentication, `use_db`, `init_connect` (`1184` on
-    /// error), and final handshake OK packet (resetting `sequence = 0`).
-    // go: clientConn.handshake L2 (PacketIO compression activation lands in Part 2e)
+    /// error), final handshake OK packet (resetting `sequence = 0`), and compression activation.
+    // go: clientConn.handshake L1
     pub async fn handshake(&mut self) -> Result<(), Error> {
         if let Err(err) = self.write_initial_handshake().await {
             if is_eof_error(&err) {
@@ -597,13 +600,19 @@ impl ClientConn {
 
         // With `mysql --compression-algorithms=zlib,zstd` both flags are set; zlib takes precedence.
         if self.capability & mysql::ClientCompress > 0 {
+            if let Some(pkt) = self.pkt.as_mut() {
+                pkt.set_compression_algorithm(mysql::CompressionZlib).await;
+            }
             if let Some(ctx) = self.ctx.as_deref_mut() {
                 ctx.set_compression_algorithm(mysql::CompressionZlib);
             }
-        } else if self.capability & mysql::ClientZstdCompressionAlgorithm > 0
-            && let Some(ctx) = self.ctx.as_deref_mut()
-        {
-            ctx.set_compression_algorithm(mysql::CompressionZstd);
+        } else if self.capability & mysql::ClientZstdCompressionAlgorithm > 0 {
+            if let Some(pkt) = self.pkt.as_mut() {
+                pkt.set_compression_algorithm(mysql::CompressionZstd).await;
+            }
+            if let Some(ctx) = self.ctx.as_deref_mut() {
+                ctx.set_compression_algorithm(mysql::CompressionZstd);
+            }
         }
 
         Ok(())
@@ -803,7 +812,7 @@ impl ClientConn {
     /// Reads the client's `SSLRequest` (optional) and `HandshakeResponse41`, upgrades to TLS
     /// when negotiated, enforces `@@global.require_secure_transport` (`3159`), runs plugin
     /// negotiation & full auth exchanges, and authenticates the session.
-    // go: clientConn.readOptionalSSLRequestAndHandshakeResponse L2 (zstd PacketIO level wires in Part 2e; audit plugin hook marked #448)
+    // go: clientConn.readOptionalSSLRequestAndHandshakeResponse L2 (audit plugin hook marked #448)
     pub async fn read_optional_ssl_request_and_handshake_response(&mut self) -> Result<(), Error> {
         let mut data = match self.read_packet().await {
             Ok(d) => d,
@@ -913,6 +922,9 @@ impl ClientConn {
         self.dbname = resp.db_name.clone();
         self.collation = resp.collation;
         self.attrs = resp.attrs.clone();
+        if let Some(pkt) = self.pkt.as_mut() {
+            pkt.set_zstd_level(resp.zstd_level);
+        }
 
         self.handle_auth_plugin(&mut resp).await?;
 
@@ -3307,6 +3319,105 @@ impl fmt::Display for GetLastStmtInConn<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.format())
     }
+}
+
+/// Session status variable name for compression on/off state.
+pub const STATUS_COMPRESSION: &str = "Compression";
+/// Session status variable name for the active compression algorithm (`""`, `"zlib"`, `"zstd"`).
+pub const STATUS_COMPRESSION_ALGORITHM: &str = "Compression_algorithm";
+/// Session status variable name for the active compression level.
+pub const STATUS_COMPRESSION_LEVEL: &str = "Compression_level";
+
+static COMPRESSION_STATS_INIT: Once = Once::new();
+
+/// Status variable provider reporting per-session wire protocol compression state
+/// (`Compression`, `Compression_algorithm`, `Compression_level`), matching Go
+/// `pkg/server/conn.go` `compressionStats`.
+pub struct CompressionStats;
+
+impl Statistics for CompressionStats {
+    /// Returns the per-session compression status variables (`Compression`,
+    /// `Compression_algorithm`, `Compression_level`), matching Go `pkg/server/conn.go:2817-2844`.
+    // go: compressionStats.Stats L1
+    fn stats(&self, vars: Option<&SessionVars>) -> Result<HashMap<String, StatusValue>, Error> {
+        let mut m = HashMap::with_capacity(3);
+        let (alg, level) = match vars {
+            Some(v) => (v.compression_algorithm as isize, v.compression_level),
+            None => (mysql::CompressionNone, 0),
+        };
+
+        match alg {
+            mysql::CompressionNone => {
+                m.insert(
+                    STATUS_COMPRESSION.to_owned(),
+                    StatusValue::Str("OFF".to_owned()),
+                );
+                m.insert(
+                    STATUS_COMPRESSION_ALGORITHM.to_owned(),
+                    StatusValue::Str(String::new()),
+                );
+                m.insert(STATUS_COMPRESSION_LEVEL.to_owned(), StatusValue::Int(0));
+            }
+            mysql::CompressionZlib => {
+                m.insert(
+                    STATUS_COMPRESSION.to_owned(),
+                    StatusValue::Str("ON".to_owned()),
+                );
+                m.insert(
+                    STATUS_COMPRESSION_ALGORITHM.to_owned(),
+                    StatusValue::Str("zlib".to_owned()),
+                );
+                m.insert(
+                    STATUS_COMPRESSION_LEVEL.to_owned(),
+                    StatusValue::Int(mysql::ZlibCompressDefaultLevel as i64),
+                );
+            }
+            mysql::CompressionZstd => {
+                m.insert(
+                    STATUS_COMPRESSION.to_owned(),
+                    StatusValue::Str("ON".to_owned()),
+                );
+                m.insert(
+                    STATUS_COMPRESSION_ALGORITHM.to_owned(),
+                    StatusValue::Str("zstd".to_owned()),
+                );
+                m.insert(STATUS_COMPRESSION_LEVEL.to_owned(), StatusValue::Int(level));
+            }
+            other => {
+                tidb_base::log_debug!(
+                    "unexpected compression algorithm value",
+                    "algorithm" => other as i64,
+                );
+                m.insert(
+                    STATUS_COMPRESSION.to_owned(),
+                    StatusValue::Str("OFF".to_owned()),
+                );
+                m.insert(
+                    STATUS_COMPRESSION_ALGORITHM.to_owned(),
+                    StatusValue::Str(String::new()),
+                );
+                m.insert(STATUS_COMPRESSION_LEVEL.to_owned(), StatusValue::Int(0));
+            }
+        }
+
+        Ok(m)
+    }
+
+    /// Returns `ScopeSession` for all compression status variables, matching Go
+    /// `pkg/server/conn.go:2847-2849`.
+    // go: compressionStats.GetScope L1
+    fn get_scope(&self, _status: &str) -> ScopeFlag {
+        ScopeSession
+    }
+}
+
+/// Registers [`CompressionStats`] with `tidb_sessionctx::variable::statusvar` once
+/// (Go `pkg/server/conn.go:2851-2853` `init`).
+// go: init L1
+pub fn init() {
+    COMPRESSION_STATS_INIT.call_once(|| {
+        register_statistics(Arc::new(CompressionStats));
+    });
 }
 
 // ---------------------------------------------------------------------------
