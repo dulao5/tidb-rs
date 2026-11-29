@@ -335,6 +335,9 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 **L3/L4 严格 JSON 解码技术界限与小版本（Patch Upgrade）可用性风险缓解**：
 - **技术机制**：`crates/base/src/gostd/json.rs:910-934` 中 `Decoder::object_promoted` 是 `tidb-model` `decode_json` 的唯一入口（传入精确 `Self::JSON_FIELDS`）。在 `D06.1` 为 `Decoder` 新增严格开关及 `unmarshal_json_strict`，在 `tidb-infoschema::meta::Mutator` 增加 `strict_meta_decode: bool`（默认 `false`），**仅在 `Domain` 元数据加载与 SIEVE `load_table_info` 置 `true`**；普通单元测试、`D06.3` 1,760 条 `govec_infoschema` 向量与 **对端 `ServerInfo` JSON 解码**继续维持宽松模式，确保零误杀与零回归。
 - **v8.5.x 小版本升级可用性风险（必审点，已同步写入 §7.1 D7）**：Go TiDB 结构体序列化字段绝大多数**未标 `omitempty`**；即使是同大版本的 v8.5.x 小补丁发布，只要上游为某张权限/系统表结构或内部结构新增一个默认关/零值的字段，序列化进 `TableInfo` JSON 时就会显式出现该新字段的**零值**（`false`、`0`、`""`、`null`、`[]`、`{}`）。若 L4 对所有未知字段一律无条件节点级拒服，同大版本的一次例行 patch `mysql.user` ALTER 就可能令全部 `tidb-rs` 节点集体停服！因此本 spec 建议（随 §7.1 `D7` 由负责人拍板）：在 `unmarshal_json_strict` 中增加**"零值容忍"策略**——仅当未知字段的值为**非零/非空语义（可能开启了 `tidb-rs` 不懂的新语义）**时才拒绝（L3 拒表 / L4 拒节点），对仅携带 JSON 零值（`null`/`0`/`""`/`false`/`[]`/`{}`）的未知字段仅打去重 `WARN` 放行，兼顾安全性与同版本补丁滚动升级的高可用；并在实装前用真实 TiDB v8.5.8 导出全特性表做全字段零误报基线校验。
+- **Phase 2 双引擎覆盖范围说明（`--schema-sync-engine=poc --new-stack=off` 与 `--schema-sync-engine=domain`）**：
+  - 启用 `--schema-sync-engine=domain` 或任意非 `off` 的 `--new-stack` 模式时，`Domain` 全量运行 L1–L4（含未知 `SchemaDiff` 拒服、统一严格全量重载、用户表 L3 严格 JSON + `version > 5` 隔离及全部 11 张核心系统表 L4 守卫）；
+  - 若在 Phase 2 过渡期仍使用默认 `--schema-sync-engine=poc --new-stack=off`，则不构建 `Domain` 实例：此时 L1（`SysVarSync` / `PocSession` / `InfoSyncer` peer 检查）与 L4（`SysVarSync`、`PrivilegeSync` 以及 `SchemaSync::read_mdl_jobs` 对 `mysql.tidb_mdl_info` 的 `decode_and_validate_core_systable` 严格校验）照常生效，但用户表 L2 diff 守卫与 PoC `InfoSchema::load` 宽松 JSON 阶段的用户表严格 JSON 隔离暂不涵盖任意用户表（仅对 PoC `SELECT` 拦截 `version > 5`），见 [`docs/compatibility.md`](../docs/compatibility.md)。
 
 ---
 
