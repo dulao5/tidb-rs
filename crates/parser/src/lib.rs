@@ -278,36 +278,55 @@ pub fn parse(sql: &str, opts: &ParseOptions) -> Result<ParseOutput, ParseError> 
 }
 
 /// Formats a [`ParseError`] into `(mysql_error_code, message)` matching Go TiDB's
-/// `pkg/parser/lexer.go` `Scanner.Errorf` (1-based line, 1-based column within the current
-/// line, and 2048-byte `near` truncation with `(total length N)` suffix).
+/// `pkg/parser/lexer.go` `Scanner.Errorf` and `reader.inc()` (`lexer.go:1103-1110`):
+/// - `line` and `col` are computed from the reader's current offset (end of the offending token,
+///   or `sql.len()` at EOF), counting bytes with `line = 1, col = 0` initially and `'\n'`
+///   advancing `line += 1; col = 0` before `col += 1` (so the newline is column 1 on lines >= 2).
+/// - `near` starts at `lastScanOffset` (token start) and truncates at 2048 bytes with
+///   `(total length N)`. Note: Go slices raw bytes `val[:2048]`, which can split a multi-byte
+///   UTF-8 scalar; Rust backs off to the nearest UTF-8 char boundary to keep valid `&str`.
 // go-part: pkg/parser/lexer.go Scanner.Errorf L1
 pub fn format_parse_error_parts(sql: &str, err: &ParseError) -> (u16, String) {
     const MAX_NEAR_BYTES: usize = 2048;
-    match err {
-        ParseError::Syntax { pos, .. } | ParseError::Lex { pos, .. } => {
-            let safe_pos = (*pos).min(sql.len());
-            let prefix = &sql[..safe_pos];
-            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-            let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
-            let col = safe_pos - line_start + 1;
-            let rest = sql.get(safe_pos..).unwrap_or("");
-            let (near, len_str) = if rest.len() > MAX_NEAR_BYTES {
-                let mut end = MAX_NEAR_BYTES;
-                while end > 0 && !rest.is_char_boundary(end) {
-                    end -= 1;
-                }
-                (&rest[..end], format!("(total length {})", rest.len()))
-            } else {
-                (rest, String::new())
-            };
-            let msg = format!(
-                "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {col} near \"{near}\" {len_str}"
-            );
-            (tidb_base::errno::ErrParse, msg)
+    let (near_pos, col_pos) = match err {
+        ParseError::Syntax { pos, near } => (
+            (*pos).min(sql.len()),
+            pos.saturating_add(near.len()).min(sql.len()),
+        ),
+        ParseError::Lex { pos, .. } => {
+            let p = (*pos).min(sql.len());
+            (p, p)
         }
-        ParseError::Semantic(d) if d.code != 0 => (d.code, d.msg.clone()),
-        ParseError::Semantic(d) => (tidb_base::errno::ErrParse, d.msg.clone()),
+        ParseError::Semantic(d) if d.code != 0 => return (d.code, d.msg.clone()),
+        ParseError::Semantic(d) => return (tidb_base::errno::ErrParse, d.msg.clone()),
+    };
+
+    // Exact port of Go `reader.inc()` (`pkg/parser/lexer.go:1103-1110`).
+    let mut line = 1usize;
+    let mut col = 0usize;
+    for &b in &sql.as_bytes()[..col_pos] {
+        if b == b'\n' {
+            line += 1;
+            col = 0;
+        }
+        col += 1;
     }
+
+    let rest = sql.get(near_pos..).unwrap_or("");
+    let (near, len_str) = if rest.len() > MAX_NEAR_BYTES {
+        // Deliberate Rust UTF-8 safety: back off to a char boundary (Go slices raw bytes).
+        let mut end = MAX_NEAR_BYTES;
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&rest[..end], format!("(total length {})", rest.len()))
+    } else {
+        (rest, String::new())
+    };
+    let msg = format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {col} near \"{near}\" {len_str}"
+    );
+    (tidb_base::errno::ErrParse, msg)
 }
 
 /// Formats a [`ParseError`] into a normalized `ClassParser` [`tidb_base::Error`].
@@ -322,16 +341,28 @@ mod format_and_span_tests {
     use super::*;
 
     #[test]
-    fn format_parse_error_uses_within_line_column_and_2048_byte_truncation() {
-        // Multi-line SQL: error on line 3, column 3 (`FROM`).
-        let sql = "SELECT\n  1,\n  FROM t";
-        let err = parse(sql, &ParseOptions::default()).unwrap_err();
-        let (code, msg) = format_parse_error_parts(sql, &err);
-        assert_eq!(code, tidb_base::errno::ErrParse);
-        assert_eq!(
-            msg,
-            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 3 column 3 near \"FROM t\" "
-        );
+    fn format_parse_error_matches_go_v858_line_column_and_truncation() {
+        // Vectors verified directly against Go TiDB v8.5.8 `pkg/parser.New().Parse`.
+        let cases = [
+            ("SELECT\n  1,\n  FROM t", "line 3 column 7 near \"FROM t\" "),
+            ("SELECT 1 FROM", "line 1 column 13 near \"\" "),
+            ("select * frm t", "line 1 column 12 near \"frm t\" "),
+            ("SELECT 1; SELEC 2", "line 1 column 15 near \"SELEC 2\" "),
+            ("select 'é' é é", "line 1 column 17 near \"é\" "),
+            ("SELECT 1\nFROM\n", "line 3 column 1 near \"\" "),
+        ];
+        for (sql, expected_tail) in cases {
+            let err = parse(sql, &ParseOptions::default()).unwrap_err();
+            let (code, msg) = format_parse_error_parts(sql, &err);
+            assert_eq!(code, tidb_base::errno::ErrParse, "sql={sql:?}");
+            assert_eq!(
+                msg,
+                format!(
+                    "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use {expected_tail}"
+                ),
+                "sql={sql:?}"
+            );
+        }
 
         // SQL with > 2048 bytes after the syntax error: truncated at 2048 with `(total length N)`.
         let tail = format!("FROM {}", "a".repeat(2100));
@@ -341,20 +372,43 @@ mod format_and_span_tests {
         assert_eq!(code, tidb_base::errno::ErrParse);
         let expected_near = &tail[..2048];
         let expected = format!(
-            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 2 column 3 near \"{expected_near}\" (total length {})",
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 2 column 7 near \"{expected_near}\" (total length {})",
             tail.len()
         );
         assert_eq!(long_msg, expected);
     }
 
     #[test]
-    fn multi_statement_parse_records_exact_per_statement_spans() {
-        let sql = "SELECT 1; ; SELECT 'a;b'; SET @@sql_mode = ''";
-        let out = parse(sql, &ParseOptions::default()).unwrap();
-        assert_eq!(out.stmts.len(), 3);
-        assert_eq!(out.stmt_spans.len(), 3);
-        assert_eq!(out.stmt_text(sql, 0), "SELECT 1");
-        assert_eq!(out.stmt_text(sql, 1), "SELECT 'a;b'");
-        assert_eq!(out.stmt_text(sql, 2), "SET @@sql_mode = ''");
+    fn multi_statement_parse_matches_go_stmt_text() {
+        // All vectors verified directly against Go TiDB v8.5.8 `stmt.Text()` (`lexer.go:115-127`).
+        let cases: &[(&str, &[&str])] = &[
+            ("select 1;", &["select 1;"]),
+            ("select 1", &["select 1"]),
+            (
+                "SELECT 1;  ; \n SELECT 'a;b' ;SET @@sql_mode = '' ;  ",
+                &[
+                    "SELECT 1;",
+                    "  ; \n SELECT 'a;b' ;",
+                    "SET @@sql_mode = '' ;",
+                ],
+            ),
+            ("\nSELECT 1;\nSELECT 2\n", &["SELECT 1;", "SELECT 2"]),
+            ("SELECT 1\n\n", &["SELECT 1\n"]),
+            (
+                "SELECT 1 -- hi\n; SELECT 2",
+                &["SELECT 1 -- hi\n;", " SELECT 2"],
+            ),
+            (" ; ; SELECT 1; ", &[" ; ; SELECT 1;"]),
+            ("SELECT 1; SELECT 2; ", &["SELECT 1;", " SELECT 2;"]),
+        ];
+        for &(sql, expected) in cases {
+            let out = parse(sql, &ParseOptions::default()).unwrap();
+            assert_eq!(out.stmts.len(), expected.len(), "sql={sql:?}");
+            assert_eq!(out.stmt_spans.len(), expected.len(), "sql={sql:?}");
+            let actual: Vec<&str> = (0..out.stmts.len())
+                .map(|idx| out.stmt_text(sql, idx))
+                .collect();
+            assert_eq!(actual, expected, "sql={sql:?}");
+        }
     }
 }

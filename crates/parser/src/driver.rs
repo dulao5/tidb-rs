@@ -129,6 +129,8 @@ impl Driver {
         self.states.push(t.start);
         let mut i = 0usize;
         let eof_pos = src.len() as u32;
+        // Mirrors Go `Scanner.stmtStartPos` (`pkg/parser/lexer.go:115-127`).
+        let mut stmt_start_pos = 0usize;
         loop {
             let (tid, ts, te) = match toks.get(i) {
                 Some(tk) => (tk.id, tk.start as u32, tk.end as u32),
@@ -165,20 +167,25 @@ impl Driver {
                     )
                 };
                 let is_stmt_list = PROD_LHS[p] == STMT_LIST_LHS;
-                let stmt_span = if is_stmt_list && n > 0 {
-                    Span::new(
-                        self.spans[len - 1].0 as usize,
-                        self.spans[len - 1].1 as usize,
-                    )
-                } else {
-                    Span::new(0, 0)
-                };
                 REDUCERS[p](&mut self.vals, &lx, span, ctx);
                 if is_stmt_list
                     && let Some(top) = self.vals.last()
                     && stmt_list_len(top) > self.stmt_spans.len()
                 {
-                    self.stmt_spans.push(stmt_span);
+                    // Exact port of Go `Scanner.stmtText()` (`pkg/parser/lexer.go:115-127`,
+                    // invoked from `StatementList` actions at `parser.y:12481,12491`):
+                    // `te` is the reader offset right after the lookahead token (`';'` or EOF).
+                    let mut end_pos = te as usize;
+                    let bytes = src.as_bytes();
+                    if end_pos > 0 && bytes[end_pos - 1] == b'\n' {
+                        end_pos -= 1;
+                    }
+                    if stmt_start_pos < end_pos && bytes[stmt_start_pos] == b'\n' {
+                        stmt_start_pos += 1;
+                    }
+                    let start = stmt_start_pos.min(end_pos);
+                    self.stmt_spans.push(Span::new(start, end_pos));
+                    stmt_start_pos = end_pos;
                 }
                 self.spans.truncate(len - n);
                 self.spans.push((span.start() as u32, span.end() as u32));

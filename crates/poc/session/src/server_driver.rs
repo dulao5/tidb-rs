@@ -41,11 +41,35 @@ const MATERIALIZED_BATCH_SIZE: usize = 1024;
 
 /// Converts a PoC [`SqlError`] back into a [`tidb_base::Error`] preserving any originating
 /// Go-ported error and its code.
-fn sql_error_to_base(err: SqlError) -> Error {
+/// Converts a PoC [`SqlError`] into a normalized [`tidb_base::Error`] using the registered
+/// `terror::ErrClass` that owns `err.code`, so `terror::to_sql_error` preserves exact wire codes
+/// (e.g. `1045`, `1862`, `3118`, `1235`, `1251`, `1146`).
+pub fn sql_error_to_base(err: SqlError) -> Error {
     if let Some(src) = err.source_err {
         return src;
     }
-    tidb_base::terror::ClassServer.synthesize(err.code, err.message)
+    let code = err.code;
+    let class = [
+        tidb_base::terror::ClassServer,
+        tidb_base::terror::ClassPrivilege,
+        tidb_base::terror::ClassExecutor,
+        tidb_base::terror::ClassSchema,
+        tidb_base::terror::ClassParser,
+        tidb_base::terror::ClassVariable,
+        tidb_base::terror::ClassExpression,
+        tidb_base::terror::ClassOptimizer,
+        tidb_base::terror::ClassDDL,
+        tidb_base::terror::ClassTable,
+        tidb_base::terror::ClassKV,
+    ]
+    .into_iter()
+    .find(|c| {
+        tidb_base::terror::ErrClassToMySQLCodes
+            .get(c)
+            .is_some_and(|codes| codes.binary_search(&(code as isize)).is_ok())
+    })
+    .unwrap_or(tidb_base::terror::ClassServer);
+    class.synthesize(code, err.message)
 }
 
 /// Converts a PoC [`ColumnDef`] to `tidb-server`'s [`Info`] metadata struct.
@@ -404,6 +428,34 @@ impl PocDriver {
     pub fn new(factory: Factory) -> Self {
         Self { factory }
     }
+
+    /// Looks up the authentication credential and matched `(auth_user, auth_host)` for
+    /// `(user, host)` through the same Go-ported privilege lookup used by `tidb-mysql-protocol`.
+    pub async fn lookup_account(
+        &self,
+        user: &str,
+        host: &str,
+    ) -> Option<tidb_mysql_protocol::auth::AccountAuth> {
+        use tidb_mysql_protocol::SessionFactory as _;
+        self.factory.lookup_account(user, host).await
+    }
+
+    /// Opens a [`PocSessionCtx`] using an already-authenticated [`ConnectionInfo`] whose
+    /// `auth_user` / `auth_host` were populated strictly from a verified [`Self::lookup_account`]
+    /// match.
+    pub fn open_authenticated_ctx(
+        &self,
+        info: &ConnectionInfo,
+    ) -> Result<Box<dyn QueryCtx>, Error> {
+        let mut session = self.factory.open_session(info).map_err(sql_error_to_base)?;
+        if let Some(router) = &mut session.router {
+            let ns = router.new_stack_mut().session_mut();
+            ns.set_collation(i32::from(info.collation))?;
+            ns.set_client_capability(info.capability);
+            ns.set_connection_id(info.connection_id);
+        }
+        Ok(Box::new(PocSessionCtx::new(session)))
+    }
 }
 
 #[async_trait]
@@ -714,7 +766,10 @@ impl QueryCtx for PocSessionCtx {
         stmt: QueryStmt,
     ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
         let raw_sql = stmt.raw_sql.clone();
-        let parse_dur = std::mem::take(&mut self.last_parse_duration);
+        // Match Go `session.Parse` (`pkg/session/session.go:1597`): `DurationParse` is recorded
+        // once per `COM_QUERY` and stays visible to every statement in a multi-statement batch
+        // until the next `parse()` overwrites it.
+        let parse_dur = self.last_parse_duration;
         let resp = if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
             match router
                 .try_query_streaming(&mut self.session.state, stmt, parse_dur)
@@ -832,6 +887,7 @@ mod tests {
         values: PocValues,
         set_applied: usize,
         poc_runs: usize,
+        begin_command_calls: usize,
         last_parse_dur: Option<Duration>,
         last_poc_is_select: Option<bool>,
     }
@@ -847,6 +903,7 @@ mod tests {
                 },
                 set_applied: 0,
                 poc_runs: 0,
+                begin_command_calls: 0,
                 last_parse_dur: None,
                 last_poc_is_select: None,
             }
@@ -868,6 +925,7 @@ mod tests {
         }
         fn begin_command(&mut self) {
             self.set_applied = 0;
+            self.begin_command_calls += 1;
         }
         fn start_statement(&mut self, _: StmtType, parse: Duration) {
             self.last_parse_dur = Some(parse);
@@ -1043,7 +1101,7 @@ mod tests {
             &mut self,
             stmt: QueryStmt,
         ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
-            let parse_dur = std::mem::take(&mut self.last_parse_dur);
+            let parse_dur = self.last_parse_dur;
             match self
                 .router
                 .try_query_streaming(&mut self.poc, stmt, parse_dur)
@@ -1300,15 +1358,16 @@ mod tests {
             last_parse_dur: Duration::ZERO,
         };
 
-        // Multi-statement batch: stmt 0 (`SELECT 1`) runs on new stack, stmt 1 (`SELECT 2`
+        // Multi-statement batch: stmt 0 (`SELECT 1;`) runs on new stack, stmt 1 (` SELECT 2;`
         // under cost_model_version=1) hits Blocked (EXC.B) and falls back to PoC — proving PoC
-        // re-parses ONLY stmt 1's own SQL instead of the entire multi-statement batch!
+        // re-parses ONLY stmt 1's own Go-exact `stmt.Text()` instead of the entire batch, and
+        // every statement in the batch sees the same COM_QUERY `DurationParse`.
         let (stmts, warns) = ctx.parse("SELECT 1; SELECT 2; SHOW VARIABLES").unwrap();
         assert!(warns.is_empty());
         assert_eq!(stmts.len(), 3);
-        assert_eq!(stmts[0].raw_sql, "SELECT 1");
-        assert_eq!(stmts[1].raw_sql, "SELECT 2");
-        assert_eq!(stmts[2].raw_sql, "SHOW VARIABLES");
+        assert_eq!(stmts[0].raw_sql, "SELECT 1;");
+        assert_eq!(stmts[1].raw_sql, " SELECT 2;");
+        assert_eq!(stmts[2].raw_sql, " SHOW VARIABLES");
 
         let mut iter = stmts.into_iter();
         let mut rs0 = ctx
@@ -1318,9 +1377,11 @@ mod tests {
             .unwrap();
         rs0.close(&mut ctx).await.unwrap();
         assert_eq!(ctx.router.last_stmt().engine, Engine::New);
-        assert!(ctx.poc.last_parse_dur.unwrap() > Duration::ZERO);
+        let first_parse_dur = ctx.poc.last_parse_dur.unwrap();
+        assert!(first_parse_dur > Duration::ZERO);
+        assert_eq!(ctx.poc.begin_command_calls, 1);
 
-        // Stmt 1 falls back from Route::New -> Blocked (EXC.B) -> PoC re-parse of ONLY "SELECT 2"
+        // Stmt 1 falls back from Route::New -> Blocked (EXC.B) -> PoC re-parse of ONLY " SELECT 2;"
         // (would fail with 1235 multi-statement error if raw_sql were the whole batch!).
         ctx.as_tidb_session_mut()
             .unwrap()
@@ -1334,8 +1395,10 @@ mod tests {
         rs1.close(&mut ctx).await.unwrap();
         assert_eq!(ctx.poc.last_poc_is_select, Some(true));
         assert_eq!(ctx.router.last_stmt().engine, Engine::Poc);
+        assert_eq!(ctx.poc.last_parse_dur, Some(first_parse_dur));
+        assert_eq!(ctx.poc.begin_command_calls, 2);
 
-        // Stmt 2 routes directly to PoC.
+        // Stmt 2 routes directly to PoC and still receives the same COM_QUERY parse duration.
         let mut rs2 = ctx
             .execute_stmt(iter.next().unwrap())
             .await
@@ -1343,6 +1406,14 @@ mod tests {
             .unwrap();
         rs2.close(&mut ctx).await.unwrap();
         assert_eq!(ctx.poc.last_poc_is_select, Some(false));
+        assert_eq!(ctx.poc.last_parse_dur, Some(first_parse_dur));
+        assert_eq!(ctx.poc.begin_command_calls, 3);
+
+        // Buffered `Router::query` must also call `begin_command()` exactly ONCE so parse
+        // timing on the production path is never reset before `start_statement`.
+        let before_buffered = ctx.poc.begin_command_calls;
+        ctx.router.query(&mut ctx.poc, "SELECT 42").await.unwrap();
+        assert_eq!(ctx.poc.begin_command_calls, before_buffered + 1);
 
         // Parse error updates router LastStmtInfo and emits Go-exact within-line column 1064.
         let err = ctx.parse("SELECT 1\nFROM ???").unwrap_err();
@@ -1350,7 +1421,7 @@ mod tests {
         let msg = String::from_utf8_lossy(&err.get_msg()).into_owned();
         assert_eq!(
             msg,
-            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 2 column 6 near \"???\" "
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 2 column 7 near \"???\" "
         );
     }
 }

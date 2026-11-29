@@ -578,10 +578,6 @@ impl ClientConn {
                 }
             }
 
-            if let Err(err) = self.check_kill_boundary(finish_tok) {
-                return (first_next, Err(err));
-            }
-
             if !got_column_info {
                 // We need to call Next before we get columns.
                 // Otherwise, we will get incorrect columns info.

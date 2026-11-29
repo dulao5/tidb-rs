@@ -380,7 +380,7 @@ enum NotRun {
     /// The new session was not idle, so it was not tried (a router bug; the PoC runs it).
     NotIdle,
     /// `Blocked`, but the checkpoint could not be restored (a bug): the error for the client.
-    Unrestorable(SqlError),
+    Unrestorable(Error),
 }
 
 /// VS1 plan §4.3: a fallback only happens before any executor opened. `before` / `after` are
@@ -919,6 +919,8 @@ impl Router {
     ) -> StreamingOutcome {
         self.new.refresh_info_schema();
         self.ensure_globals();
+        self.cursor = false;
+        poc.begin_command();
         let sql = stmt.raw_sql;
         match self
             .query_parsed_core(poc, *stmt.node, &sql, parse, true)
@@ -947,7 +949,8 @@ impl Router {
     }
 
     /// Single shared routing & execution core for both buffered [`Router::query`] and streaming
-    /// [`Router::try_query_streaming`].
+    /// [`Router::try_query_streaming`]. Callers invoke `poc.begin_command()` once before parsing
+    /// (buffered) or before dispatch (streaming) so parse timing is never reset.
     async fn query_parsed_core(
         &mut self,
         poc: &mut dyn PocEngine,
@@ -957,7 +960,6 @@ impl Router {
         streaming: bool,
     ) -> QueryCoreOutcome {
         self.cursor = false;
-        poc.begin_command();
         if let Some(scope) = admin_flush_plan_cache_scope(&stmt) {
             // The plan cache lives in the new stack (the plan-cache exception A3, decision 8):
             // the new session runs the statement in every mode (the prototype has no plan
@@ -1026,10 +1028,9 @@ impl Router {
                     }
                     Err(NotRun::Unrestorable(e)) => {
                         return if streaming {
-                            let err = tidb_base::terror::ClassServer.synthesize(e.code, e.message);
-                            QueryCoreOutcome::StreamingError(err)
+                            QueryCoreOutcome::StreamingError(e)
                         } else {
-                            QueryCoreOutcome::Buffered(Err(e))
+                            QueryCoreOutcome::Buffered(Err(sql_error(&e)))
                         };
                     }
                     Err(NotRun::NotIdle) => {}
@@ -1292,7 +1293,7 @@ impl Router {
                     if let Err(e) = self.new.session_mut().restore(cp) {
                         // Checked idle above: a bug of the checkpoint.
                         self.note(Engine::New.label(), "error");
-                        return Err(NotRun::Unrestorable(SqlError::unknown(e.to_string())));
+                        return Err(NotRun::Unrestorable(e));
                     }
                     if fallback {
                         self.note(Engine::Poc.label(), &block);
@@ -1353,7 +1354,7 @@ impl Router {
                             "VS1 router bug: checkpoint of PREPARE not restorable",
                             "error" => err_str.as_str(),
                         );
-                        return Err(NotRun::Unrestorable(SqlError::unknown(err_str)));
+                        return Err(NotRun::Unrestorable(e));
                     }
                     Err(NotRun::Blocked(block))
                 }
@@ -1491,7 +1492,7 @@ impl Router {
                 Ok(r) => Ok(r),
                 Err(NotRun::NotIdle) => Err(Reason::NotIdle),
                 Err(NotRun::Blocked(block)) => Err(Reason::Blocked(block)),
-                Err(NotRun::Unrestorable(e)) => return Err(e),
+                Err(NotRun::Unrestorable(e)) => return Err(sql_error(&e)),
             },
             Err(reason) => Err(reason),
         };
@@ -1683,7 +1684,7 @@ impl Router {
                         Err(NotRun::Unrestorable(e)) => {
                             poc.start_statement(StmtType::Select, Duration::ZERO);
                             self.cursor = false;
-                            return Err(e);
+                            return Err(sql_error(&e));
                         }
                         Err(NotRun::Blocked(block)) if self.mode == NewStackMode::Strict => {
                             poc.start_statement(StmtType::Select, Duration::ZERO);
@@ -1742,7 +1743,7 @@ impl Router {
                     Err(NotRun::NotIdle) => {
                         self.fail(poc, nothing_to_fall_back("the new session is not idle"))
                     }
-                    Err(NotRun::Unrestorable(e)) => Err(e),
+                    Err(NotRun::Unrestorable(e)) => Err(sql_error(&e)),
                 };
             }
         };
