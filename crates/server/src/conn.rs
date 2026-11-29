@@ -5,24 +5,36 @@
 //! (`writeResultSet`, `writeChunks`, `writeColumnInfo`), connection status CAS, and SQL killer
 //! liveness probes.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 
 use tidb_base::gofmt::Arg;
-use tidb_base::{Error, errno, errors, mysql, terror};
+use tidb_base::tls::TlsConnectionState;
+use tidb_base::{Error, errno, errors, go_args, mysql, terror};
 use tidb_execdetails::execdetails::StmtExecDetails;
 use tidb_memory::sqlkiller::{QueryInterrupted, SqlKiller};
+use tidb_parser::auth::UserIdentity;
 use tidb_runtime::cancel::ChildToken;
 use tidb_session::Session;
+use tidb_sessionctx::variable::names::InitConnect;
+use tidb_sessionctx::variable::tidb_defs::{DefHostname, DefaultAuthPlugin};
 
 use crate::buffered_read_conn::BufferedReadConn;
 use crate::column::{Info, ResultEncoder, dump_binary_row, dump_text_row};
 use crate::driver::{self, QueryCtx};
 use crate::dump;
-use crate::packetio::PacketIO;
+use crate::err::{
+    ErrAccessDenied, ErrAccessDeniedNoPassword, ErrNewAbortingConnection, ErrNotSupportedAuthMode,
+    ErrSecureTransportRequired,
+};
+use crate::packetio::{PacketIO, is_eof_error};
+use crate::parse::{self, Response41};
 use crate::resultset::ResultSet as TiDBResultSet;
+use crate::server::Server;
+use crate::tls::{RewindDuplex, TlsServerConfig, extract_tls_connection_state};
 use crate::util::{InputDecoder, length_encoded_int_size};
 
 /// Connection status: actively dispatching / executing a command.
@@ -58,50 +70,131 @@ impl Drop for WriteResultGuard {
 pub struct ClientConn {
     pkt: Option<PacketIO>,
     buf_read_conn: Option<Arc<BufferedReadConn>>,
+    server: Option<Arc<Server>>,
     capability: u32,
     connection_id: u64,
     user: String,
     dbname: String,
+    salt: [u8; 20],
     last_packet: Vec<u8>,
     ctx: Option<Box<dyn QueryCtx>>,
+    attrs: HashMap<String, String>,
     peer_host: String,
+    peer_port: String,
+    server_host: String,
     status: AtomicI32,
     last_code: u16,
     collation: u8,
     last_active: Instant,
     auth_plugin: String,
+    is_unix_socket: bool,
+    socket_cred_uid: Option<u32>,
+    pp_enabled: bool,
+    tls_state: Option<Arc<TlsConnectionState>>,
     rs_encoder: Option<ResultEncoder>,
     input_decoder: Option<InputDecoder>,
     /// Per-statement cancellation token checked at packet boundaries during streaming writes.
     finish_cancel: Option<Arc<ChildToken>>,
     /// Per-connection shutdown token attached to `PacketIO` for `KILL CONNECTION`.
     conn_shutdown: Option<ChildToken>,
+    /// Optional OS username override for `auth_socket` unit tests (Go `mockOSUserForAuthSocketTest`).
+    #[cfg(test)]
+    mock_os_user: Option<String>,
+}
+
+// glue: generate a 20-byte MySQL handshake salt matching Go fastrand.Buf(20) (bytes in 1..=126 excluding '$')
+fn generate_handshake_salt() -> [u8; 20] {
+    let mut raw = [0u8; 80];
+    getrandom::fill(&mut raw).expect("OS RNG failed when generating MySQL handshake salt");
+    let mut salt = [0u8; 20];
+    for (i, dst) in salt.iter_mut().enumerate() {
+        let word = u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+        let mut b = ((u64::from(word) * 127) >> 32) as u8;
+        if b == 0 || b == b'$' {
+            b += 1;
+        }
+        *dst = b;
+    }
+    salt
+}
+
+// glue: Go bytes.Trim(data, "\x00") for caching_sha2_password / tidb_sm3_password responses
+fn trim_nul_bytes(data: &[u8]) -> Vec<u8> {
+    let start = data.iter().position(|&b| b != 0).unwrap_or(data.len());
+    let end = data
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(start, |idx| idx + 1);
+    data[start..end].to_vec()
+}
+
+// glue: net.SplitHostPort equivalent handling IPv4, IPv6 `[::1]:port`, and hostnames
+fn split_host_port(addr: &str) -> Result<(&str, &str), Error> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, port_part) = rest
+            .split_once("]:")
+            .ok_or_else(|| errors::new(format!("missing port in address {addr}")))?;
+        return Ok((host, port_part));
+    }
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| errors::new(format!("missing port in address {addr}")))?;
+    if host.contains(':') {
+        return Err(errors::new(format!("too many colons in address {addr}")));
+    }
+    Ok((host, port))
 }
 
 impl ClientConn {
-    /// Creates a new [`ClientConn`] initialized with default collation, status, and auth plugin.
-    // go: newClientConn L2 (Server handle and arena/chunk allocators wire in Parts 2b-2f)
+    /// Creates a new [`ClientConn`] initialized with default collation, status, salt, and auth plugin.
+    // go: newClientConn L2 (arena/chunk allocators wire in Part 2c)
     pub fn new(connection_id: u64) -> Self {
         Self {
             pkt: None,
             buf_read_conn: None,
+            server: None,
             capability: 0,
             connection_id,
             user: String::new(),
             dbname: String::new(),
+            salt: generate_handshake_salt(),
             last_packet: Vec::new(),
             ctx: None,
+            attrs: HashMap::new(),
             peer_host: String::new(),
+            peer_port: String::new(),
+            server_host: String::new(),
             status: AtomicI32::new(CONN_STATUS_DISPATCHING),
             last_code: 0,
             collation: mysql::DefaultCollationID as u8,
             last_active: Instant::now(),
             auth_plugin: mysql::AuthNativePassword.to_owned(),
+            is_unix_socket: false,
+            socket_cred_uid: None,
+            pp_enabled: false,
+            tls_state: None,
             rs_encoder: None,
             input_decoder: None,
             finish_cancel: None,
             conn_shutdown: None,
+            #[cfg(test)]
+            mock_os_user: None,
         }
+    }
+
+    /// Creates a [`ClientConn`] attached to `server` and `conn`, ready for [`Self::handshake`].
+    // glue: Server-bound ClientConn constructor for handshake & connection lifecycle
+    pub fn with_server(
+        connection_id: u64,
+        server: Arc<Server>,
+        conn: Arc<BufferedReadConn>,
+    ) -> Self {
+        let mut cc = Self::new(connection_id);
+        cc.server = Some(server);
+        cc.is_unix_socket = conn.is_unix_socket();
+        cc.socket_cred_uid = conn.socket_cred_uid();
+        cc.set_conn(conn);
+        cc
     }
 
     /// Returns a shared reference to the attached [`QueryCtx`].
@@ -164,6 +257,239 @@ impl ClientConn {
             .is_ok()
     }
 
+    /// Sends an `AuthSwitchRequest` (`0xfe`) asking the client to switch authentication plugin
+    /// and returns the client's follow-up auth response packet.
+    // go: clientConn.authSwitchRequest L2 (LDAP SASL method and extension plugins omitted per D03.1-D2(b) / #448)
+    pub async fn auth_switch_request(&mut self, plugin: &str) -> Result<Vec<u8>, Error> {
+        let client_plugin = if plugin == mysql::AuthLDAPSASL {
+            format!("{plugin}_client")
+        } else if plugin == mysql::AuthLDAPSimple {
+            mysql::AuthMySQLClearPassword.to_owned()
+        } else {
+            plugin.to_owned()
+        };
+
+        let enclen = 1 + client_plugin.len() + 1 + self.salt.len() + 1;
+        let mut data = Vec::with_capacity(4 + enclen);
+        data.extend_from_slice(&[0u8; 4]);
+        data.push(mysql::AuthSwitchRequest);
+        data.extend_from_slice(client_plugin.as_bytes());
+        data.push(0x00);
+        data.extend_from_slice(&self.salt);
+        data.push(0x00);
+
+        if let Err(err) = self.write_packet(&mut data).await {
+            tidb_base::log_debug!(
+                "write response to client failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+        if let Err(err) = self.flush(None).await {
+            tidb_base::log_debug!(
+                "flush response to client failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+        let resp = match self.read_packet().await {
+            Ok(r) => r,
+            Err(err) => {
+                if is_eof_error(&err) {
+                    tidb_base::log_warn!(
+                        "authSwitchRequest response fail due to connection has be closed by client-side",
+                        "conn" => self.connection_id,
+                    );
+                } else {
+                    tidb_base::log_warn!(
+                        "authSwitchRequest response fail",
+                        "conn" => self.connection_id,
+                        "error" => &err,
+                    );
+                }
+                return Err(err);
+            }
+        };
+        self.auth_plugin = plugin.to_owned();
+        Ok(resp)
+    }
+
+    /// Runs the full MySQL connection handshake: initial greeting, optional TLS upgrade,
+    /// `HandshakeResponse41` parsing, plugin authentication, `use_db`, `init_connect` (`1184` on
+    /// error), and final handshake OK packet (resetting `sequence = 0`).
+    // go: clientConn.handshake L2 (PacketIO compression activation lands in Part 2e)
+    pub async fn handshake(&mut self) -> Result<(), Error> {
+        if let Err(err) = self.write_initial_handshake().await {
+            if is_eof_error(&err) {
+                tidb_base::log_debug!(
+                    "Could not send handshake due to connection has be closed by client-side",
+                    "conn" => self.connection_id,
+                );
+            } else {
+                tidb_base::log_debug!(
+                    "Write init handshake to client fail",
+                    "conn" => self.connection_id,
+                    "error" => &err,
+                );
+            }
+            return Err(err);
+        }
+
+        if let Err(err) = self
+            .read_optional_ssl_request_and_handshake_response()
+            .await
+        {
+            if let Err(err1) = self.write_error(&err, None).await {
+                tidb_base::log_debug!(
+                    "writeError failed",
+                    "conn" => self.connection_id,
+                    "error" => &err1,
+                );
+            }
+            return Err(err);
+        }
+
+        // MySQL supports an "init_connect" query run on initial connection before sending OK.
+        if let Err(err) = self.init_connect().await {
+            tidb_base::log_warn!(
+                "init_connect failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            let init_err = ErrNewAbortingConnection.fast_gen_by_args(go_args!(
+                self.connection_id,
+                "unconnected",
+                self.user.clone(),
+                self.peer_host.clone(),
+                "init_connect command failed"
+            ));
+            if let Err(err1) = self.write_error(&init_err, None).await {
+                terror::log(Some(&err1));
+            }
+            return Err(init_err);
+        }
+
+        let mut data = Vec::with_capacity(4 + 32);
+        data.extend_from_slice(&[0u8; 4]);
+        data.push(mysql::OKHeader);
+        data.extend_from_slice(&[0, 0]);
+        if self.capability & mysql::ClientProtocol41 > 0 {
+            dump::uint16(&mut data, mysql::ServerStatusAutocommit);
+            data.extend_from_slice(&[0, 0]);
+        }
+
+        let write_res = self.write_packet(&mut data).await;
+        if let Some(pkt) = self.pkt.as_mut() {
+            pkt.set_sequence(0);
+        }
+        if let Err(err) = write_res {
+            tidb_base::log_debug!(
+                "write response to client failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+
+        if let Err(err) = self.flush(None).await {
+            tidb_base::log_debug!(
+                "flush response to client failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+
+        // With `mysql --compression-algorithms=zlib,zstd` both flags are set; zlib takes precedence.
+        if self.capability & mysql::ClientCompress > 0 {
+            if let Some(ctx) = self.ctx.as_deref_mut() {
+                ctx.set_compression_algorithm(mysql::CompressionZlib);
+            }
+        } else if self.capability & mysql::ClientZstdCompressionAlgorithm > 0
+            && let Some(ctx) = self.ctx.as_deref_mut()
+        {
+            ctx.set_compression_algorithm(mysql::CompressionZstd);
+        }
+
+        Ok(())
+    }
+
+    /// Writes the server's initial MySQL v10 handshake greeting packet.
+    ///
+    /// Opens a temporary session to enforce the 1st `max-connections` (`1040`) check point and
+    /// read `@@global.default_authentication_plugin`, then closes and clears the temporary session
+    /// before sending the greeting packet.
+    // go: clientConn.writeInitialHandshake L1
+    pub async fn write_initial_handshake(&mut self) -> Result<(), Error> {
+        let server_cap = self
+            .server
+            .as_ref()
+            .map_or(crate::server::DEFAULT_CAPABILITY, |s| s.capability());
+
+        let mut data = Vec::with_capacity(128);
+        data.extend_from_slice(&[0u8; 4]);
+
+        // min protocol version 10
+        data.push(10);
+        // server version[00] (R35 unified version string from tidb-log)
+        let global_cfg = tidb_base::config::get_global_config();
+        let version = tidb_log::server_version(&global_cfg);
+        data.extend_from_slice(version.as_bytes());
+        data.push(0);
+        // connection id (low 32 bits)
+        data.extend_from_slice(&(self.connection_id as u32).to_le_bytes());
+        // auth-plugin-data-part-1 (8 bytes)
+        data.extend_from_slice(&self.salt[0..8]);
+        // filler [00]
+        data.push(0);
+        // capability flags lower 2 bytes
+        data.push(server_cap as u8);
+        data.push((server_cap >> 8) as u8);
+        // default collation byte
+        if self.collation == 0 {
+            self.collation = mysql::DefaultCollationID as u8;
+        }
+        data.push(self.collation);
+        // server status
+        dump::uint16(&mut data, mysql::ServerStatusAutocommit);
+        // capability flags upper 2 bytes
+        data.push((server_cap >> 16) as u8);
+        data.push((server_cap >> 24) as u8);
+        // length of auth-plugin-data (20 + 1)
+        data.push((self.salt.len() + 1) as u8);
+        // reserved 10 [00]
+        data.extend_from_slice(&[0u8; 10]);
+        // auth-plugin-data-part-2 (12 bytes) + NUL
+        data.extend_from_slice(&self.salt[8..]);
+        data.push(0);
+
+        // Open temporary session for 1st max-connections check and default_authentication_plugin.
+        if self.ctx.is_none() {
+            self.open_session().await?;
+        }
+        let def_auth_plugin = {
+            let ctx = self
+                .ctx
+                .as_ref()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            ctx.get_global_system_var(DefaultAuthPlugin)?
+        };
+        self.auth_plugin = def_auth_plugin.clone();
+        data.extend_from_slice(def_auth_plugin.as_bytes());
+
+        // Close the temporary session so it is reopened with client capability/collation/TLS state.
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.close()?;
+        }
+        self.set_ctx(None);
+
+        data.push(0);
+        self.write_packet(&mut data).await?;
+        self.flush(None).await
+    }
+
     /// Reads one MySQL packet after syncing `PacketIO::max_allowed_packet` from `SessionVars`
     /// (closes `#215`), and accounts incoming bytes on `SessionVars.in_packet_bytes`.
     // go: clientConn.readPacket L1
@@ -193,6 +519,550 @@ impl ClientConn {
             return Ok(());
         };
         pkt.write_packet(data).await
+    }
+
+    /// Reads the client's `SSLRequest` (optional) and `HandshakeResponse41`, upgrades to TLS
+    /// when negotiated, enforces `@@global.require_secure_transport` (`3159`), runs plugin
+    /// negotiation & full auth exchanges, and authenticates the session.
+    // go: clientConn.readOptionalSSLRequestAndHandshakeResponse L2 (zstd PacketIO level wires in Part 2e; audit plugin hook marked #448)
+    pub async fn read_optional_ssl_request_and_handshake_response(&mut self) -> Result<(), Error> {
+        let mut data = match self.read_packet().await {
+            Ok(d) => d,
+            Err(err) => {
+                if is_eof_error(&err) {
+                    tidb_base::log_debug!(
+                        "wait handshake response fail due to connection has be closed by client-side",
+                        "conn" => self.connection_id,
+                    );
+                } else {
+                    tidb_base::log_debug!(
+                        "wait handshake response fail",
+                        "conn" => self.connection_id,
+                        "error" => &err,
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        if data.len() < 2 {
+            tidb_base::log_warn!(
+                "got malformed handshake response",
+                "conn" => self.connection_id,
+                "packetData" => data.as_slice(),
+            );
+            return Err(mysql::ErrMalformPacket.clone());
+        }
+
+        let cap_low = u32::from(u16::from_le_bytes([data[0], data[1]]));
+        if cap_low & mysql::ClientProtocol41 == 0 {
+            tidb_base::log_warn!(
+                "ClientProtocol41 flag is not set, please upgrade client",
+                "conn" => self.connection_id,
+            );
+            return Err(ErrNotSupportedAuthMode.clone());
+        }
+
+        let mut resp = Response41::default();
+        let mut pos = match parse::handshake_response_header(self.connection_id, &mut resp, &data) {
+            Ok(p) => p,
+            Err(err) => {
+                terror::log(Some(&err));
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.peer_host("", true) {
+            terror::log(Some(&err));
+            return Err(err);
+        }
+
+        // TODO(audit-plugin #448): Go calls cc.server.checkAuditPlugin(cc) (plugin.PreAuth) at pkg/server/conn.go:599 when PROXY protocol is enabled
+
+        // Close the pre-bootstrap window: before `mysql.global_variables` has loaded at least once,
+        // `require_secure_transport` is unknown, so fail closed on TCP logins.
+        if !self.is_unix_socket && self.server.as_ref().is_some_and(|s| !s.is_sysvar_ready()) {
+            let err = ErrSecureTransportRequired.fast_gen_by_args(vec![]);
+            terror::log(Some(&err));
+            return Err(err);
+        }
+
+        if resp.capability & mysql::ClientSSL > 0 {
+            let tls_cfg = self.server.as_ref().and_then(|s| s.get_tls_config());
+            if let Some(tls_cfg) = tls_cfg {
+                self.upgrade_to_tls(tls_cfg).await?;
+                data = match self.read_packet().await {
+                    Ok(d) => d,
+                    Err(err) => {
+                        tidb_base::log_warn!(
+                            "read handshake response failure after upgrade to TLS",
+                            "conn" => self.connection_id,
+                            "error" => &err,
+                        );
+                        return Err(err);
+                    }
+                };
+                pos = match parse::handshake_response_header(self.connection_id, &mut resp, &data) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        terror::log(Some(&err));
+                        return Err(err);
+                    }
+                };
+            }
+        } else if tidb_sessionctx::variable::hook_state::RequireSecureTransport
+            .load(Ordering::SeqCst)
+            && !self.is_unix_socket
+        {
+            let err = ErrSecureTransportRequired.fast_gen_by_args(vec![]);
+            terror::log(Some(&err));
+            return Err(err);
+        }
+
+        if let Err(err) = parse::handshake_response_body(self.connection_id, &mut resp, &data, pos)
+        {
+            terror::log(Some(&err));
+            return Err(err);
+        }
+
+        let server_cap = self
+            .server
+            .as_ref()
+            .map_or(crate::server::DEFAULT_CAPABILITY, |s| s.capability());
+        self.capability = resp.capability & server_cap;
+        self.user = resp.user.clone();
+        self.dbname = resp.db_name.clone();
+        self.collation = resp.collation;
+        self.attrs = resp.attrs.clone();
+
+        self.handle_auth_plugin(&mut resp).await?;
+
+        match resp.auth_plugin.as_str() {
+            mysql::AuthCachingSha2Password => {
+                resp.auth = self.auth_sha(&resp).await?;
+            }
+            mysql::AuthTiDBSM3Password => {
+                resp.auth = self.auth_sm3(&resp).await?;
+            }
+            mysql::AuthNativePassword
+            | mysql::AuthSocket
+            | mysql::AuthTiDBSessionToken
+            | mysql::AuthTiDBAuthToken
+            | mysql::AuthMySQLClearPassword
+            | mysql::AuthLDAPSASL
+            | mysql::AuthLDAPSimple => {}
+            _ => return Err(errors::new("Unknown auth plugin")),
+        }
+
+        if let Err(err) = self
+            .open_session_and_do_auth(&resp.auth, &resp.auth_plugin, resp.zstd_level)
+            .await
+        {
+            tidb_base::log_warn!(
+                "open new session or authentication failure",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Negotiates the client/server authentication plugin based on `CLIENT_PLUGIN_AUTH` and
+    /// the matched account's configured plugin.
+    // go: clientConn.handleAuthPlugin L2 (extension authPlugins omitted per #448)
+    pub async fn handle_auth_plugin(&mut self, resp: &mut Response41) -> Result<(), Error> {
+        if resp.capability & mysql::ClientPluginAuth > 0 {
+            let new_auth = match self.check_auth_plugin(resp).await {
+                Ok(a) => a,
+                Err(err) => {
+                    tidb_base::log_warn!(
+                        "failed to check the user authplugin",
+                        "conn" => self.connection_id,
+                        "error" => &err,
+                    );
+                    return Err(err);
+                }
+            };
+            if !new_auth.is_empty() {
+                resp.auth = new_auth;
+            }
+            match resp.auth_plugin.as_str() {
+                mysql::AuthCachingSha2Password
+                | mysql::AuthTiDBSM3Password
+                | mysql::AuthNativePassword
+                | mysql::AuthSocket
+                | mysql::AuthTiDBSessionToken
+                | mysql::AuthMySQLClearPassword
+                | mysql::AuthLDAPSASL
+                | mysql::AuthLDAPSimple => {}
+                _ => {
+                    tidb_base::log_warn!(
+                        "Unknown Auth Plugin",
+                        "conn" => self.connection_id,
+                        "plugin" => resp.auth_plugin.as_str(),
+                    );
+                }
+            }
+        } else {
+            // MySQL 5.1 and older clients don't support authentication plugins.
+            tidb_base::log_warn!(
+                "Client without Auth Plugin support; Please upgrade client",
+                "conn" => self.connection_id,
+            );
+            self.check_auth_plugin(resp).await?;
+            resp.auth_plugin = mysql::AuthNativePassword.to_owned();
+        }
+        Ok(())
+    }
+
+    /// Implements the `caching_sha2_password` full-authentication round trip (`AuthMoreData [0x01, 0x04]`).
+    ///
+    /// Enforces ruling `R39` (`D03.1-D2(a)`): non-empty passwords are accepted only over TLS or
+    /// local Unix domain socket (plain TCP and RSA public-key request `0x02` are rejected with `1045`).
+    // go: clientConn.authSha L2 (ruling R39 rejects non-empty password on plain TCP and 0x02 RSA pubkey request; delegates wire I/O through AuthConn methods)
+    pub async fn auth_sha(&mut self, resp: &Response41) -> Result<Vec<u8>, Error> {
+        const REQUEST_RSA_PUB_KEY: u8 = 2;
+        const FAST_AUTH_FAIL: u8 = 4;
+
+        // Empty password (`[]`): skip FastAuthFail (matches Go #40831).
+        if resp.auth.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Ruling R39: non-empty password full-auth requires TLS or Unix socket.
+        if self.tls_state.is_none() && !self.is_unix_socket {
+            let host = if self.peer_host.is_empty() {
+                DefHostname.to_owned()
+            } else {
+                self.peer_host.clone()
+            };
+            return Err(ErrAccessDenied.fast_gen_by_args(go_args!(self.user.clone(), host, "YES")));
+        }
+
+        if let Err(err) = self.write_auth_more_data(&[FAST_AUTH_FAIL]).await {
+            tidb_base::log_warn!(
+                "authSha packet write failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+        if let Err(err) = self.flush_auth().await {
+            tidb_base::log_warn!(
+                "authSha packet flush failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+        let data = match self.read_packet_auth().await {
+            Ok(d) => d,
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "authSha packet read failed",
+                    "conn" => self.connection_id,
+                    "error" => &err,
+                );
+                return Err(err);
+            }
+        };
+        if data == [REQUEST_RSA_PUB_KEY] {
+            let host = if self.peer_host.is_empty() {
+                DefHostname.to_owned()
+            } else {
+                self.peer_host.clone()
+            };
+            return Err(ErrAccessDenied.fast_gen_by_args(go_args!(self.user.clone(), host, "YES")));
+        }
+        Ok(trim_nul_bytes(&data))
+    }
+
+    /// Implements the `tidb_sm3_password` full-authentication round trip (`AuthMoreData [0x01, 0x04]`).
+    ///
+    /// Enforces ruling `R39` (`D03.1-D2(a)`): unified with `caching_sha2_password` to allow
+    /// non-empty passwords over TLS or Unix domain socket and reject plain TCP (`1045`).
+    // go: clientConn.authSM3 L2 (ruling R39 rejects non-empty password on plain TCP and 0x02 RSA pubkey request; delegates wire I/O through AuthConn methods)
+    pub async fn auth_sm3(&mut self, resp: &Response41) -> Result<Vec<u8>, Error> {
+        const REQUEST_RSA_PUB_KEY: u8 = 2;
+        const FAST_AUTH_FAIL: u8 = 4;
+
+        if resp.auth.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Ruling R39: unified with caching_sha2_password — require TLS or Unix socket.
+        if self.tls_state.is_none() && !self.is_unix_socket {
+            let host = if self.peer_host.is_empty() {
+                DefHostname.to_owned()
+            } else {
+                self.peer_host.clone()
+            };
+            return Err(ErrAccessDenied.fast_gen_by_args(go_args!(self.user.clone(), host, "YES")));
+        }
+
+        if let Err(err) = self.write_auth_more_data(&[FAST_AUTH_FAIL]).await {
+            tidb_base::log_error!(
+                "authSM3 packet write failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+        if let Err(err) = self.flush_auth().await {
+            tidb_base::log_error!(
+                "authSM3 packet flush failed",
+                "conn" => self.connection_id,
+                "error" => &err,
+            );
+            return Err(err);
+        }
+        let data = match self.read_packet_auth().await {
+            Ok(d) => d,
+            Err(err) => {
+                tidb_base::log_error!(
+                    "authSM3 packet read failed",
+                    "conn" => self.connection_id,
+                    "error" => &err,
+                );
+                return Err(err);
+            }
+        };
+        if data == [REQUEST_RSA_PUB_KEY] {
+            let host = if self.peer_host.is_empty() {
+                DefHostname.to_owned()
+            } else {
+                self.peer_host.clone()
+            };
+            return Err(ErrAccessDenied.fast_gen_by_args(go_args!(self.user.clone(), host, "YES")));
+        }
+        Ok(trim_nul_bytes(&data))
+    }
+
+    /// Opens a fresh [`QueryCtx`] from the server driver and checks `instance.max-connections` (`1040`).
+    // go: clientConn.openSession L1
+    pub async fn open_session(&mut self) -> Result<(), Error> {
+        let server = self
+            .server
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| errors::new("clientConn has no Server"))?;
+        let ctx = server
+            .driver()
+            .open_ctx(
+                self.connection_id,
+                self.capability,
+                self.collation,
+                &self.dbname,
+                self.tls_state.as_ref().map(Arc::clone),
+            )
+            .await?;
+        self.set_ctx(Some(ctx));
+        server.check_connection_count_limit()?;
+        Ok(())
+    }
+
+    /// Ensures a session is open, runs credential/SSL/lock/expiration authentication, configures
+    /// port/compression/default database (`use_db`), and attaches the `SessionManager`.
+    // go: clientConn.openSessionAndDoAuth L1
+    pub async fn open_session_and_do_auth(
+        &mut self,
+        auth_data: &[u8],
+        auth_plugin: &str,
+        zstd_level: i32,
+    ) -> Result<(), Error> {
+        if self.ctx.is_none() {
+            self.open_session().await?;
+        }
+
+        let has_password = if auth_data.is_empty() { "NO" } else { "YES" };
+        let (host, port) = self.peer_host(has_password, false)?;
+
+        // Defensive Go conn.go:839-841 check: TCP auth_socket returns 1698 if reached directly.
+        if !self.is_unix_socket && auth_plugin == mysql::AuthSocket {
+            return Err(
+                ErrAccessDeniedNoPassword.fast_gen_by_args(go_args!(self.user.clone(), host))
+            );
+        }
+
+        let user_identity = UserIdentity {
+            username: self.user.clone(),
+            hostname: host,
+            current_user: false,
+            auth_username: String::new(),
+            auth_hostname: String::new(),
+            auth_plugin: auth_plugin.to_owned(),
+        };
+
+        {
+            let ctx = self
+                .ctx
+                .as_deref_mut()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            ctx.auth(&user_identity, auth_data, &self.salt, self.is_unix_socket)?;
+            ctx.set_port(&port);
+            ctx.set_compression_level(zstd_level);
+        }
+
+        if !self.dbname.is_empty() {
+            let db = self.dbname.clone();
+            self.use_db(&db).await?;
+        }
+
+        if let (Some(server), Some(ctx)) = (self.server.as_ref(), self.ctx.as_deref_mut()) {
+            ctx.set_session_manager(Some(server.session_manager()));
+        }
+        Ok(())
+    }
+
+    /// Resolves the user's configured authentication plugin and triggers `authSwitchRequest`
+    /// (including empty-password fallback to `mysql_native_password`, `tidb_auth_token` ->
+    /// `mysql_clear_password`, and Unix `SO_PEERCRED` lookup for `auth_socket`).
+    // go: clientConn.checkAuthPlugin L1
+    pub async fn check_auth_plugin(&mut self, resp: &mut Response41) -> Result<Vec<u8>, Error> {
+        if self.ctx.is_none() {
+            self.open_session().await?;
+        }
+
+        if resp.auth_plugin == mysql::AuthTiDBSessionToken {
+            return Ok(resp.auth.clone());
+        }
+
+        let has_password = if resp.auth.is_empty() { "NO" } else { "YES" };
+        let (host, _) = self.peer_host(has_password, false)?;
+
+        let (auth_user, auth_host) = {
+            let ctx = self
+                .ctx
+                .as_ref()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            match ctx.match_identity(&self.user, &host) {
+                Ok(id) => id,
+                Err(_) => {
+                    return Err(ErrAccessDenied.fast_gen_by_args(go_args!(
+                        self.user.clone(),
+                        host,
+                        has_password
+                    )));
+                }
+            }
+        };
+
+        let user_plugin = {
+            let ctx = self
+                .ctx
+                .as_ref()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            match ctx.auth_plugin_for_user(&auth_user, &auth_host) {
+                Ok(p) => p,
+                Err(_) => {
+                    tidb_base::log_warn!(
+                        "Failed to get authentication method for user",
+                        "conn" => self.connection_id,
+                        "user" => self.user.as_str(),
+                        "host" => host.as_str(),
+                    );
+                    String::new()
+                }
+            }
+        };
+
+        if user_plugin == mysql::AuthSocket {
+            if !self.is_unix_socket {
+                return Err(ErrAccessDenied.fast_gen_by_args(go_args!(
+                    self.user.clone(),
+                    host,
+                    has_password
+                )));
+            }
+            resp.auth_plugin = mysql::AuthSocket.to_owned();
+            let uname = self.resolve_unix_socket_username()?;
+            return Ok(uname.into_bytes());
+        }
+
+        if user_plugin.is_empty() {
+            if resp.auth_plugin != mysql::AuthNativePassword
+                && resp.capability & mysql::ClientPluginAuth > 0
+            {
+                resp.auth_plugin = mysql::AuthNativePassword.to_owned();
+                let auth_data = self.auth_switch_request(mysql::AuthNativePassword).await?;
+                return Ok(auth_data);
+            }
+            return Ok(Vec::new());
+        }
+
+        if self.auth_plugin != user_plugin || self.auth_plugin != resp.auth_plugin {
+            let target_plugin = if user_plugin == mysql::AuthTiDBAuthToken {
+                mysql::AuthMySQLClearPassword
+            } else {
+                user_plugin.as_str()
+            };
+            if resp.capability & mysql::ClientPluginAuth > 0 {
+                let auth_data = self.auth_switch_request(target_plugin).await?;
+                resp.auth_plugin = target_plugin.to_owned();
+                return Ok(auth_data);
+            } else if target_plugin != mysql::AuthNativePassword {
+                return Err(ErrNotSupportedAuthMode.clone());
+            }
+        }
+
+        Ok(Vec::new())
+    }
+
+    /// Resolves and caches the peer `(host, port)`. On Unix domain sockets, sets `peer_host` and
+    /// `server_host` to `"localhost"` (`DefHostname`).
+    // go: clientConn.PeerHost L1
+    pub fn peer_host(
+        &mut self,
+        has_password: &str,
+        update: bool,
+    ) -> Result<(String, String), Error> {
+        if !self.peer_host.is_empty() && (!self.pp_enabled || !update) {
+            return Ok((self.peer_host.clone(), self.peer_port.clone()));
+        }
+        if self.is_unix_socket {
+            self.peer_host = DefHostname.to_owned();
+            self.server_host = DefHostname.to_owned();
+            return Ok((self.peer_host.clone(), String::new()));
+        }
+        let remote_addr = self
+            .buf_read_conn
+            .as_ref()
+            .map(|c| c.remote_addr().to_owned())
+            .unwrap_or_default();
+        let (host, port) = split_host_port(&remote_addr).map_err(|_| {
+            ErrAccessDenied.gen_with_stack_by_args(go_args!(
+                self.user.clone(),
+                remote_addr.clone(),
+                has_password.to_owned()
+            ))
+        })?;
+        self.peer_host = host.to_owned();
+        self.peer_port = port.to_owned();
+
+        let local_addr = self
+            .buf_read_conn
+            .as_ref()
+            .map(|c| c.local_addr().to_owned())
+            .unwrap_or_default();
+        let (server_host, _) = split_host_port(&local_addr).map_err(|_| {
+            ErrAccessDenied.gen_with_stack_by_args(go_args!(
+                self.user.clone(),
+                remote_addr.clone(),
+                has_password.to_owned()
+            ))
+        })?;
+        self.server_host = server_host.to_owned();
+
+        Ok((self.peer_host.clone(), self.peer_port.clone()))
+    }
+
+    /// Returns whether `init_connect` should be skipped (`CONNECTION_ADMIN` or `SUPER`).
+    // go: clientConn.skipInitConnect L1
+    pub fn skip_init_connect(&self) -> bool {
+        self.ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.has_connection_admin_priv())
     }
 
     /// Initializes `rs_encoder` from `@@character_set_results` (empty if reading fails).
@@ -231,6 +1101,73 @@ impl ClientConn {
             None => String::new(),
         };
         self.input_decoder = Some(InputDecoder::new(&chs));
+    }
+
+    /// Executes `@@global.init_connect` statements during handshake unless empty or skipped by
+    /// `CONNECTION_ADMIN`, draining any returned result sets.
+    // go: clientConn.initConnect L1
+    pub async fn init_connect(&mut self) -> Result<(), Error> {
+        let val = {
+            let ctx = self
+                .ctx
+                .as_ref()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            ctx.get_global_system_var(InitConnect)?
+        };
+        if val.is_empty() || self.skip_init_connect() {
+            return Ok(());
+        }
+        tidb_base::log_debug!("init_connect starting", "conn" => self.connection_id);
+        let (stmts, _warns) = {
+            let ctx = self
+                .ctx
+                .as_deref_mut()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            ctx.parse(&val)?
+        };
+        for stmt in stmts {
+            let ctx = self
+                .ctx
+                .as_deref_mut()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            if let Some(mut rs) = ctx.execute_stmt(stmt).await? {
+                let mut req = rs.new_chunk()?;
+                loop {
+                    rs.next(ctx, &mut req).await?;
+                    if req.num_rows() == 0 {
+                        break;
+                    }
+                }
+                let _ = rs.close(ctx).await;
+            }
+        }
+        tidb_base::log_debug!("init_connect complete", "conn" => self.connection_id);
+        Ok(())
+    }
+
+    /// Switches the active database by parsing and executing `use \`<db>\``.
+    // go: clientConn.useDB L1
+    pub async fn use_db(&mut self, db: &str) -> Result<(), Error> {
+        let sql = format!("use `{db}`");
+        let (mut stmts, _warns) = {
+            let ctx = self
+                .ctx
+                .as_deref_mut()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            ctx.parse(&sql)?
+        };
+        let Some(stmt) = stmts.drain(..).next() else {
+            return Err(mysql::ErrMalformPacket.clone());
+        };
+        {
+            let ctx = self
+                .ctx
+                .as_deref_mut()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            let _ = ctx.execute_stmt(stmt).await?;
+        }
+        self.dbname = db.to_owned();
+        Ok(())
     }
 
     /// Flushes buffered outgoing packets, records `WriteSQLRespDuration`, and increments warning
@@ -692,6 +1629,89 @@ impl ClientConn {
         }
     }
 
+    /// Upgrades the active connection in-place to TLS using `tls_cfg`, replaying any already
+    /// buffered `ClientHello` bytes behind `SSLRequest` via [`RewindDuplex`], and recording
+    /// the negotiated [`TlsConnectionState`].
+    // go: clientConn.upgradeToTLS L1
+    pub async fn upgrade_to_tls(&mut self, tls_cfg: Arc<TlsServerConfig>) -> Result<(), Error> {
+        let pkt_conn = self.pkt.as_mut().and_then(|p| p.take_conn_for_upgrade());
+        let conn = self
+            .buf_read_conn
+            .take()
+            .or(pkt_conn)
+            .ok_or_else(|| errors::new("clientConn has no BufferedReadConn for TLS upgrade"))?;
+
+        let remote_addr = conn.remote_addr().to_owned();
+        let local_addr = conn.local_addr().to_owned();
+        let is_unix_socket = conn.is_unix_socket();
+        let socket_cred_uid = conn.socket_cred_uid();
+
+        let (buffered, reader, writer_opt) = conn
+            .into_parts()
+            .map_err(|_| errors::new("cannot upgrade to TLS while connection is shared"))?;
+        let writer = writer_opt
+            .ok_or_else(|| errors::new("BufferedReadConn missing write half for TLS upgrade"))?;
+
+        let rewind = RewindDuplex::new(buffered, reader, writer);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&tls_cfg.server_config));
+        let tls_stream = acceptor
+            .accept(rewind)
+            .await
+            .map_err(|e| errors::new(e.to_string()))?;
+
+        let state = extract_tls_connection_state(tls_stream.get_ref().1, tls_cfg.has_client_ca);
+        self.tls_state = Some(Arc::new(state));
+
+        let (r, w) = tokio::io::split(tls_stream);
+        let upgraded = BufferedReadConn::from_split_full(
+            Box::new(r),
+            Box::new(w),
+            remote_addr,
+            local_addr,
+            is_unix_socket,
+            socket_cred_uid,
+        );
+        self.set_conn(upgraded);
+        Ok(())
+    }
+
+    /// Writes an `AuthMoreData` (`0x01`) packet (`conn.AuthConn` interface).
+    // go: clientConn.WriteAuthMoreData L1
+    pub async fn write_auth_more_data(&mut self, payload: &[u8]) -> Result<(), Error> {
+        let mut buf = Vec::with_capacity(5 + payload.len());
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.push(0x01);
+        buf.extend_from_slice(payload);
+        self.write_packet(&mut buf).await
+    }
+
+    /// Reads one packet during authentication (`conn.AuthConn` interface).
+    // go: clientConn.ReadPacket L1
+    pub async fn read_packet_auth(&mut self) -> Result<Vec<u8>, Error> {
+        self.read_packet().await
+    }
+
+    /// Flushes outgoing authentication packets (`conn.AuthConn` interface).
+    // go: clientConn.Flush L1
+    pub async fn flush_auth(&mut self) -> Result<(), Error> {
+        self.flush(None).await
+    }
+
+    // glue: resolve OS username from Unix SO_PEERCRED uid (with optional test override)
+    fn resolve_unix_socket_username(&self) -> Result<String, Error> {
+        #[cfg(test)]
+        if let Some(mock) = self.mock_os_user.as_ref() {
+            return Ok(mock.clone());
+        }
+        let uid = self
+            .socket_cred_uid
+            .ok_or_else(|| errors::new("Unix socket peer credentials unavailable"))?;
+        let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+            .map_err(|e| errors::new(format!("user: lookup userid {uid}: {e}")))?
+            .ok_or_else(|| errors::new(format!("user: unknown userid {uid}")))?;
+        Ok(user.name)
+    }
+
     // glue: chunk-boundary kill / finish_cancel check
     fn check_kill_boundary(&self, finish_tok: Option<&ChildToken>) -> Result<(), Error> {
         let cancelled = finish_tok.is_some_and(|tok| tok.is_cancelled())
@@ -841,6 +1861,46 @@ impl ClientConn {
     // glue: ResultEncoder accessor
     pub fn rs_encoder_mut(&mut self) -> Option<&mut ResultEncoder> {
         self.rs_encoder.as_mut()
+    }
+
+    /// Returns the remote peer address string (empty if unavailable).
+    // glue: remote address accessor
+    pub fn remote_addr(&self) -> &str {
+        self.buf_read_conn
+            .as_ref()
+            .map(|c| c.remote_addr())
+            .unwrap_or("")
+    }
+
+    /// Returns the negotiated TLS connection state, if upgraded to TLS.
+    // glue: TLS state accessor
+    pub fn tls_state(&self) -> Option<&Arc<TlsConnectionState>> {
+        self.tls_state.as_ref()
+    }
+
+    /// Returns the parsed `CLIENT_CONNECT_ATTRS` map from the handshake.
+    // glue: connect attrs accessor
+    pub fn attrs(&self) -> &HashMap<String, String> {
+        &self.attrs
+    }
+
+    /// Returns the 20-byte handshake salt sent in the initial greeting.
+    // glue: salt accessor
+    pub fn salt(&self) -> &[u8; 20] {
+        &self.salt
+    }
+
+    /// Overrides the handshake salt (deterministic tests).
+    // glue: salt setter for tests
+    pub fn set_salt(&mut self, salt: [u8; 20]) {
+        self.salt = salt;
+    }
+
+    /// Overrides the OS username resolved for Unix `auth_socket` (Go `mockOSUserForAuthSocketTest`).
+    // glue: auth_socket OS username override for tests
+    #[cfg(test)]
+    pub fn set_mock_os_user(&mut self, user: Option<String>) {
+        self.mock_os_user = user;
     }
 }
 

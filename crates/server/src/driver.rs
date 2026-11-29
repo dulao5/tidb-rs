@@ -10,9 +10,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::SQLWarn;
+use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::ast::Stmt;
+use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_session::Session;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
@@ -38,7 +40,7 @@ pub trait IDriver: Send + Sync {
         capability: u32,
         collation: u8,
         dbname: &str,
-        tls_state: Option<()>,
+        tls_state: Option<Arc<TlsConnectionState>>,
     ) -> Result<Box<dyn QueryCtx>, Error>;
 }
 
@@ -220,6 +222,45 @@ pub trait QueryCtx: Send {
     /// Reads `@@character_set_client` for `init_input_encoder`.
     // glue: QueryCtx character_set_client accessor
     fn get_character_set_client(&mut self) -> Result<String, Error>;
+
+    /// Reads a global system variable (e.g. `default_authentication_plugin`, `init_connect`).
+    // glue: QueryCtx get_global_system_var
+    fn get_global_system_var(&self, name: &str) -> Result<String, Error>;
+
+    /// Matches `(user, host)` against `mysql.user`, returning `(auth_user, auth_host)`.
+    // glue: QueryCtx match_identity
+    fn match_identity(&self, user: &str, host: &str) -> Result<(String, String), Error>;
+
+    /// Returns the authentication plugin configured for `(auth_user, auth_host)`.
+    // glue: QueryCtx auth_plugin_for_user
+    fn auth_plugin_for_user(&self, auth_user: &str, auth_host: &str) -> Result<String, Error>;
+
+    /// Authenticates `user` with `auth_data` and `salt` against the privilege manager.
+    // glue: QueryCtx auth
+    fn auth(
+        &mut self,
+        user: &UserIdentity,
+        auth_data: &[u8],
+        salt: &[u8],
+        is_unix_socket: bool,
+    ) -> Result<(), Error>;
+
+    /// Records the client peer port string on the session.
+    // glue: QueryCtx set_port
+    fn set_port(&mut self, port: &str);
+
+    /// Records the negotiated zstd compression level on the session.
+    // glue: QueryCtx set_compression_level
+    fn set_compression_level(&mut self, level: i32);
+
+    /// Records the negotiated protocol compression algorithm on the session.
+    // glue: QueryCtx set_compression_algorithm
+    fn set_compression_algorithm(&mut self, alg: isize);
+
+    /// Returns whether the authenticated user holds `CONNECTION_ADMIN` (or `SUPER`),
+    /// skipping `init_connect` execution.
+    // glue: QueryCtx has_connection_admin_priv
+    fn has_connection_admin_priv(&self) -> bool;
 
     /// Sets the client's capability bitmask on the session.
     // glue: QueryCtx set_client_capability

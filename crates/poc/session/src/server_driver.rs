@@ -16,14 +16,17 @@ use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
 use tidb_base::mysql::{self, SQLMode};
+use tidb_base::tls::{TlsConnectionState, tls_cipher_to_string};
 use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_mysql_protocol::{
     ColumnDef, ColumnType, ConnectionInfo, OkInfo, Response, ResultSet as PocResultSet,
-    SessionFactory as _, SessionHandler as _, SqlError, Value,
+    SessionHandler as _, SqlError, Value,
 };
 use tidb_parser::ParseOptions;
+use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
+use tidb_privilege::UserPrivileges;
 use tidb_server::column::Info;
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet as ServerResultSet};
 use tidb_server::resultset::ResultSet as TiDBResultSet;
@@ -419,8 +422,11 @@ impl IDriver for PocDriver {
         capability: u32,
         collation: u8,
         dbname: &str,
-        _tls_state: Option<()>,
+        tls_state: Option<Arc<TlsConnectionState>>,
     ) -> Result<Box<dyn QueryCtx>, Error> {
+        let tls_cipher = tls_state
+            .as_deref()
+            .map(|s| tls_cipher_to_string(s.cipher_suite).to_owned());
         let info = ConnectionInfo {
             connection_id: conn_id,
             user: String::new(),
@@ -430,19 +436,20 @@ impl IDriver for PocDriver {
             database: (!dbname.is_empty()).then(|| dbname.to_owned()),
             collation,
             capability,
-            tls_cipher: None,
+            tls_cipher,
         };
         let mut session = self
             .factory
-            .open_session(&info)
+            .open_unauthenticated_session(&info)
             .map_err(sql_error_to_base)?;
         if let Some(router) = &mut session.router {
             let ns = router.new_stack_mut().session_mut();
+            ns.vars_mut().tls_connection_state = tls_state.as_ref().map(Arc::clone);
             ns.set_collation(i32::from(collation))?;
             ns.set_client_capability(capability);
             ns.set_connection_id(conn_id);
         }
-        Ok(Box::new(PocSessionCtx::new(session)))
+        Ok(Box::new(PocSessionCtx::new_with_tls(session, tls_state)))
     }
 }
 
@@ -456,6 +463,7 @@ pub struct PocSessionCtx {
     last_ok: OkInfo,
     last_was_new_stack: bool,
     last_parse_duration: Duration,
+    tls_state: Option<Arc<TlsConnectionState>>,
     fallback_in_bytes: AtomicU64,
     fallback_out_bytes: AtomicU64,
 }
@@ -463,32 +471,20 @@ pub struct PocSessionCtx {
 impl PocSessionCtx {
     /// Wraps an already-opened [`Session`].
     pub fn new(session: Session) -> Self {
+        Self::new_with_tls(session, None)
+    }
+
+    /// Wraps an already-opened [`Session`] with an optional [`TlsConnectionState`].
+    pub fn new_with_tls(session: Session, tls_state: Option<Arc<TlsConnectionState>>) -> Self {
         Self {
             session,
             last_ok: OkInfo::default(),
             last_was_new_stack: false,
             last_parse_duration: Duration::ZERO,
+            tls_state,
             fallback_in_bytes: AtomicU64::new(0),
             fallback_out_bytes: AtomicU64::new(0),
         }
-    }
-
-    /// Configures `collation`, `capability`, and `conn_id` on an already-authenticated
-    /// [`Session`] (whose `open_session` + `use_db` ran during handshake) and wraps it in a
-    /// [`PocSessionCtx`].
-    pub fn from_authenticated_session(
-        mut session: Session,
-        conn_id: u64,
-        capability: u32,
-        collation: u8,
-    ) -> Result<Box<dyn QueryCtx>, Error> {
-        if let Some(router) = &mut session.router {
-            let ns = router.new_stack_mut().session_mut();
-            ns.set_collation(i32::from(collation))?;
-            ns.set_client_capability(capability);
-            ns.set_connection_id(conn_id);
-        }
-        Ok(Box::new(Self::new(session)))
     }
 
     /// Borrows the underlying [`Session`].
@@ -632,6 +628,185 @@ impl QueryCtx for PocSessionCtx {
                 .get_session_or_global_system_var("character_set_client");
         }
         Ok(self.session.state.charset.clone())
+    }
+
+    fn get_global_system_var(&self, name: &str) -> Result<String, Error> {
+        if let Some(se) = self.as_tidb_session() {
+            return se.vars().global_vars_accessor.get_global_sys_var(name);
+        }
+        Ok(tidb_sessionctx::variable::get_sys_var(name)
+            .map(|sv| sv.value.clone())
+            .unwrap_or_default())
+    }
+
+    fn match_identity(&self, user: &str, host: &str) -> Result<(String, String), Error> {
+        let Some(privs) = self.session.state.shared.privileges.as_ref() else {
+            return Ok((user.to_owned(), host.to_owned()));
+        };
+        let up = UserPrivileges::new("", "", Arc::clone(privs.handle()));
+        up.match_identity(user, host, true)
+            .ok_or_else(|| tidb_base::errors::new("user not found"))
+    }
+
+    fn auth_plugin_for_user(&self, auth_user: &str, auth_host: &str) -> Result<String, Error> {
+        let Some(privs) = self.session.state.shared.privileges.as_ref() else {
+            return Ok(mysql::AuthNativePassword.to_owned());
+        };
+        let up = UserPrivileges::new("", "", Arc::clone(privs.handle()));
+        up.get_auth_plugin_for_connection(auth_user, auth_host)
+    }
+
+    fn auth(
+        &mut self,
+        user: &UserIdentity,
+        auth_data: &[u8],
+        salt: &[u8],
+        is_unix_socket: bool,
+    ) -> Result<(), Error> {
+        let Some(handle) = self
+            .session
+            .state
+            .shared
+            .privileges
+            .as_ref()
+            .map(|p| Arc::clone(p.handle()))
+        else {
+            let verified = user.username == self.session.state.shared.user
+                && self
+                    .session
+                    .state
+                    .shared
+                    .credential
+                    .verify_native(salt, auth_data);
+            if !verified {
+                let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
+                return Err(
+                    tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                        user.username.clone(),
+                        user.hostname.clone(),
+                        has_pwd
+                    )),
+                );
+            }
+            let auth_user = user.username.clone();
+            let auth_host = "%".to_owned();
+            self.session.state.raw_user = user.username.clone();
+            self.session.state.peer_host = user.hostname.clone();
+            self.session.state.user = format!("{}@{}", user.username, user.hostname);
+            self.session.state.auth_user = auth_user.clone();
+            self.session.state.auth_host = auth_host.clone();
+            self.session.state.current_user = format!("{auth_user}@{auth_host}");
+            self.session.state.reopen.info.user = user.username.clone();
+            self.session.state.reopen.info.peer = user.hostname.clone();
+            self.session.state.reopen.info.auth_user = Some(auth_user.clone());
+            self.session.state.reopen.info.auth_host = Some(auth_host.clone());
+            if let Some(se) = self.as_tidb_session_mut() {
+                se.vars_mut().user = Some(UserIdentity {
+                    username: user.username.clone(),
+                    hostname: user.hostname.clone(),
+                    current_user: false,
+                    auth_username: auth_user,
+                    auth_hostname: auth_host,
+                    auth_plugin: user.auth_plugin.clone(),
+                });
+            }
+            return Ok(());
+        };
+        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
+        let Some((auth_user, auth_host)) = up.match_identity(&user.username, &user.hostname, true)
+        else {
+            let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
+            return Err(
+                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                    user.username.clone(),
+                    user.hostname.clone(),
+                    has_pwd
+                )),
+            );
+        };
+        let info = up.connection_verification(
+            user,
+            &auth_user,
+            &auth_host,
+            auth_data,
+            salt,
+            self.tls_state.as_deref(),
+            is_unix_socket,
+            None,
+        )?;
+        up.auth_success(&auth_user, &auth_host);
+        let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
+        let pm: tidb_privilege::PrivilegeManagerRef = Arc::new(up);
+        self.session.state.raw_user = user.username.clone();
+        self.session.state.peer_host = user.hostname.clone();
+        self.session.state.user = format!("{}@{}", user.username, user.hostname);
+        self.session.state.auth_user = auth_user.clone();
+        self.session.state.auth_host = auth_host.clone();
+        self.session.state.current_user = format!("{auth_user}@{auth_host}");
+        self.session.state.reopen.info.user = user.username.clone();
+        self.session.state.reopen.info.peer = user.hostname.clone();
+        self.session.state.reopen.info.auth_user = Some(auth_user.clone());
+        self.session.state.reopen.info.auth_host = Some(auth_host.clone());
+        self.session.state.privilege_manager = Some(Arc::clone(&pm));
+        self.session.state.active_roles = default_roles.clone();
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.set_privilege_manager(Some(pm));
+            let vars = se.vars_mut();
+            vars.user = Some(UserIdentity {
+                username: user.username.clone(),
+                hostname: user.hostname.clone(),
+                current_user: false,
+                auth_username: auth_user,
+                auth_hostname: auth_host,
+                auth_plugin: user.auth_plugin.clone(),
+            });
+            vars.active_roles = default_roles;
+            if tidb_sessionctx::variable::tidb_vars::EnableResourceControl
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && !info.resource_group_name.is_empty()
+            {
+                vars.resource_group_name = info.resource_group_name;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_port(&mut self, port: &str) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().port = port.to_owned();
+        }
+    }
+
+    fn set_compression_level(&mut self, level: i32) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().compression_level = i64::from(level);
+        }
+    }
+
+    fn set_compression_algorithm(&mut self, alg: isize) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().compression_algorithm = alg as i64;
+        }
+    }
+
+    fn has_connection_admin_priv(&self) -> bool {
+        if let Some(se) = self.as_tidb_session()
+            && let Some(pm) = se.privilege_manager()
+        {
+            return pm.request_dynamic_verification(
+                &se.vars().active_roles,
+                "CONNECTION_ADMIN",
+                false,
+            );
+        }
+        if let Some(pm) = self.session.state.privilege_manager.as_ref() {
+            return pm.request_dynamic_verification(
+                &self.session.state.active_roles,
+                "CONNECTION_ADMIN",
+                false,
+            );
+        }
+        false
     }
 
     fn set_client_capability(&mut self, capability: u32) {
@@ -1015,6 +1190,49 @@ mod tests {
                 .session_mut()
                 .vars_mut()
                 .get_session_or_global_system_var("character_set_client")
+        }
+        fn get_global_system_var(&self, name: &str) -> Result<String, Error> {
+            self.router
+                .new_stack()
+                .session()
+                .vars()
+                .global_vars_accessor
+                .get_global_sys_var(name)
+        }
+        fn match_identity(&self, user: &str, host: &str) -> Result<(String, String), Error> {
+            Ok((user.to_owned(), host.to_owned()))
+        }
+        fn auth_plugin_for_user(&self, _u: &str, _h: &str) -> Result<String, Error> {
+            Ok(mysql::AuthNativePassword.to_owned())
+        }
+        fn auth(
+            &mut self,
+            _user: &UserIdentity,
+            _auth_data: &[u8],
+            _salt: &[u8],
+            _is_unix_socket: bool,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        fn set_port(&mut self, port: &str) {
+            self.router.new_stack_mut().session_mut().vars_mut().port = port.to_owned();
+        }
+        fn set_compression_level(&mut self, level: i32) {
+            self.router
+                .new_stack_mut()
+                .session_mut()
+                .vars_mut()
+                .compression_level = i64::from(level);
+        }
+        fn set_compression_algorithm(&mut self, alg: isize) {
+            self.router
+                .new_stack_mut()
+                .session_mut()
+                .vars_mut()
+                .compression_algorithm = alg as i64;
+        }
+        fn has_connection_admin_priv(&self) -> bool {
+            false
         }
         fn set_client_capability(&mut self, capability: u32) {
             self.router

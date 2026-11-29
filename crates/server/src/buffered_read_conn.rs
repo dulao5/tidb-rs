@@ -147,6 +147,9 @@ pub struct BufferedReadConn {
     reader: Arc<Mutex<InnerBufReader>>,
     writer: parking_lot::Mutex<Option<DynWrite>>,
     remote_addr: String,
+    local_addr: String,
+    is_unix_socket: bool,
+    socket_cred_uid: Option<u32>,
 }
 
 impl BufferedReadConn {
@@ -165,8 +168,28 @@ impl BufferedReadConn {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        Self::new_with_addrs(conn, remote_addr, "127.0.0.1:4000")
+    }
+
+    /// Creates a buffered connection wrapper with explicit remote and local address strings.
+    // glue: constructor preserving remote and local addresses for PeerHost
+    pub fn new_with_addrs<S>(
+        conn: S,
+        remote_addr: impl Into<String>,
+        local_addr: impl Into<String>,
+    ) -> Arc<Self>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         let (r, w) = tokio::io::split(conn);
-        Self::from_split(Box::new(r), Box::new(w), remote_addr)
+        Self::from_split_full(
+            Box::new(r),
+            Box::new(w),
+            remote_addr,
+            local_addr,
+            false,
+            None,
+        )
     }
 
     /// Creates a buffered connection wrapper from pre-split read and write halves
@@ -177,28 +200,81 @@ impl BufferedReadConn {
         writer: DynWrite,
         remote_addr: impl Into<String>,
     ) -> Arc<Self> {
+        Self::from_split_full(reader, writer, remote_addr, "127.0.0.1:4000", false, None)
+    }
+
+    /// Creates a buffered connection wrapper from pre-split halves with full address and
+    /// Unix socket metadata.
+    // glue: full split-half constructor preserving local_addr and SO_PEERCRED uid
+    pub fn from_split_full(
+        reader: DynRead,
+        writer: DynWrite,
+        remote_addr: impl Into<String>,
+        local_addr: impl Into<String>,
+        is_unix_socket: bool,
+        socket_cred_uid: Option<u32>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             reader: Arc::new(Mutex::new(InnerBufReader::new(reader, DEFAULT_READER_SIZE))),
             writer: parking_lot::Mutex::new(Some(writer)),
             remote_addr: remote_addr.into(),
+            local_addr: local_addr.into(),
+            is_unix_socket,
+            socket_cred_uid,
         })
     }
 
     /// Creates a buffered connection wrapper from a Tokio TCP stream using true OS split halves.
-    // glue: TcpStream constructor with peer address
+    // glue: TcpStream constructor with peer and local addresses
     pub fn from_tcp(stream: tokio::net::TcpStream) -> Arc<Self> {
-        let addr = stream
+        let remote = stream
             .peer_addr()
             .map(|a| a.to_string())
             .unwrap_or_default();
+        let local = stream
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
         let (r, w) = stream.into_split();
-        Self::from_split(Box::new(r), Box::new(w), addr)
+        Self::from_split_full(Box::new(r), Box::new(w), remote, local, false, None)
+    }
+
+    /// Creates a buffered connection wrapper from a Tokio Unix domain socket stream, reading
+    /// peer credentials (`SO_PEERCRED` `uid`) for `auth_socket`.
+    // glue: UnixStream constructor reading peer_cred().uid()
+    pub fn from_unix(stream: tokio::net::UnixStream) -> Arc<Self> {
+        let uid = stream.peer_cred().ok().map(|cred| cred.uid());
+        let local = stream
+            .local_addr()
+            .ok()
+            .and_then(|a| a.as_pathname().map(|p| p.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let (r, w) = stream.into_split();
+        Self::from_split_full(Box::new(r), Box::new(w), String::new(), local, true, uid)
     }
 
     /// Returns the remote peer address string (empty if unavailable).
     // glue: remote address accessor for clientConn.String()
     pub fn remote_addr(&self) -> &str {
         &self.remote_addr
+    }
+
+    /// Returns the local socket address string (empty if unavailable).
+    // glue: local address accessor for clientConn.PeerHost()
+    pub fn local_addr(&self) -> &str {
+        &self.local_addr
+    }
+
+    /// Returns whether this connection arrived over a Unix domain socket.
+    // glue: Unix socket flag accessor
+    pub fn is_unix_socket(&self) -> bool {
+        self.is_unix_socket
+    }
+
+    /// Returns the `SO_PEERCRED` peer UID on Unix domain sockets, if available.
+    // glue: Unix socket peer UID accessor
+    pub fn socket_cred_uid(&self) -> Option<u32> {
+        self.socket_cred_uid
     }
 
     /// Takes ownership of the write half (consumed once when attaching a `PacketIO`).
@@ -297,6 +373,9 @@ impl BufferedReadConn {
                     reader,
                     writer: inner.writer,
                     remote_addr: inner.remote_addr,
+                    local_addr: inner.local_addr,
+                    is_unix_socket: inner.is_unix_socket,
+                    socket_cred_uid: inner.socket_cred_uid,
                 }));
             }
         };

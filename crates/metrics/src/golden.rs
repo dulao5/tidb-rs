@@ -125,6 +125,13 @@ pub const TIDB: &[GoMetric] = &[
         "R:pkg/metrics/server.go:162",
     ),
     m(
+        "tidb_server_handshake_error_total",
+        Counter,
+        &[],
+        None,
+        "R:pkg/metrics/server.go:219",
+    ),
+    m(
         "tidb_server_multi_query_num",
         Histogram,
         &[],

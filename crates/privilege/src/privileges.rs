@@ -5,17 +5,214 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, LazyLock};
 
+use tidb_base::dbterror::ClassPrivilege;
+use tidb_base::gostd::time as gotime;
 use tidb_base::mysql::{
-    AlterPriv, CreatePriv, CreateViewPriv, DeletePriv, DropPriv, ExecutePriv, IndexPriv,
+    self, AlterPriv, CreatePriv, CreateViewPriv, DeletePriv, DropPriv, ExecutePriv, IndexPriv,
     InsertPriv, LockTablesPriv, PrivilegeType, ProcessPriv, ReferencesPriv, SelectPriv,
     ShowViewPriv, UpdatePriv,
 };
+use tidb_base::tls::{SanType, TlsConnectionState, tls_cipher_to_string};
+use tidb_base::{Error, errno, errors, go_args};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::{X509Certificate, X509Name, parse_x509_certificate};
 
 use crate::PrivilegeManager;
-use crate::cache::Handle;
+use crate::auth_crypto::{check_hashing_password, check_scrambled_password, decode_password};
+use crate::cache::{GlobalPrivRecord, Handle, PasswordExpireStatus, SslType, UserRecord};
+use crate::tidb_auth_token::{DEFAULT_TOKEN_LIFE, GLOBAL_JWKS, JwksImpl, check_auth_token_claims};
+
+/// Access denied error (`1045`, Go `privileges.ErrAccessDenied`).
+pub static ErrAccessDenied: LazyLock<Error> =
+    LazyLock::new(|| ClassPrivilege.new_std(errno::ErrAccessDenied));
+
+/// Account locked error (`3118`, Go `privileges.errAccountHasBeenLocked`).
+pub static ErrAccountHasBeenLocked: LazyLock<Error> =
+    LazyLock::new(|| ClassPrivilege.new_std(errno::ErrAccountHasBeenLocked));
+
+/// Password expired login error (`1862`, Go `privileges.ErrMustChangePasswordLogin`).
+pub static ErrMustChangePasswordLogin: LazyLock<Error> =
+    LazyLock::new(|| ClassPrivilege.new_std(errno::ErrMustChangePasswordLogin));
+
+/// Result returned by [`UserPrivileges::connection_verification`] (Go `privilege.VerificationInfo`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerificationInfo {
+    /// Whether authentication failed specifically because of a wrong password.
+    pub failed_due_to_wrong_password: bool,
+    /// Whether the session should enter sandbox mode (always `false` on the read-only node per D04.1 §6).
+    pub in_sandbox_mode: bool,
+    /// Resource group configured on the user account (`mysql.user.User_attributes->>"$.resource_group"`).
+    pub resource_group_name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckResult {
+    NotCheck,
+    Pass,
+    Fail,
+}
+
+/// Maps an X.509 OID string to its OpenSSL `X509_NAME_oneline` short name, matching Go
+/// `pkg/util/misc.go` `pkixAttributeTypeNames`.
+// glue: Go pkixAttributeTypeNames lookup
+fn pkix_attribute_type_name(oid: &str) -> Option<&'static str> {
+    match oid {
+        "2.5.4.6" => Some("C"),
+        "2.5.4.10" => Some("O"),
+        "2.5.4.11" => Some("OU"),
+        "2.5.4.3" => Some("CN"),
+        "2.5.4.5" => Some("SERIALNUMBER"),
+        "2.5.4.7" => Some("L"),
+        "2.5.4.8" => Some("ST"),
+        "2.5.4.9" => Some("STREET"),
+        "2.5.4.17" => Some("POSTALCODE"),
+        "1.2.840.113549.1.9.1" => Some("emailAddress"),
+        _ => None,
+    }
+}
+
+/// Formats an X.509 Distinguished Name in OpenSSL `X509_NAME_oneline` format (`/C=.../O=.../CN=...`),
+/// matching Go `pkg/util/misc.go` `X509NameOnline` (including UTF-16BE `BMPString` and ISO-8859-1
+/// `T61String` decoding).
+// go: pkg/util/misc.go X509NameOnline L1
+pub fn x509_name_online(name: &X509Name<'_>) -> String {
+    const ASN1_TAG_T61_STRING: u32 = 20;
+    const ASN1_TAG_UNIVERSAL_STRING: u32 = 28;
+    const ASN1_TAG_BMP_STRING: u32 = 30;
+
+    let mut parts = Vec::new();
+    for attr in name.iter_attributes() {
+        let oid = attr.attr_type().to_id_string();
+        if let Some(short_name) = pkix_attribute_type_name(&oid) {
+            let tag = attr.attr_value().tag().0;
+            let val = if matches!(
+                tag,
+                ASN1_TAG_T61_STRING | ASN1_TAG_UNIVERSAL_STRING | ASN1_TAG_BMP_STRING
+            ) {
+                decode_x509_attr_fallback(tag, attr.attr_value().data)
+            } else {
+                match attr.as_str() {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => decode_x509_attr_fallback(tag, attr.attr_value().data),
+                }
+            };
+            parts.push(format!("{short_name}={val}"));
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("/{}", parts.join("/"))
+}
+
+// glue: decodes ASN.1 T61String (ISO-8859-1, tag 20), BMPString (UTF-16BE with trailing NUL
+// stripped per Go encoding/asn1, tag 30), and UniversalString (UTF-32BE, tag 28)
+fn decode_x509_attr_fallback(tag: u32, data: &[u8]) -> String {
+    const ASN1_TAG_T61_STRING: u32 = 20;
+    const ASN1_TAG_UNIVERSAL_STRING: u32 = 28;
+    const ASN1_TAG_BMP_STRING: u32 = 30;
+    if tag == ASN1_TAG_T61_STRING {
+        return data.iter().map(|&b| char::from(b)).collect();
+    }
+    if tag == ASN1_TAG_BMP_STRING && data.len().is_multiple_of(2) {
+        let trimmed = if data.len() >= 2 && data[data.len() - 1] == 0 && data[data.len() - 2] == 0 {
+            &data[..data.len() - 2]
+        } else {
+            data
+        };
+        let units: Vec<u16> = trimmed
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if tag == ASN1_TAG_UNIVERSAL_STRING && data.len().is_multiple_of(4) {
+        return data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| char::from_u32(u32::from_be_bytes(*c)).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    String::from_utf8_lossy(data).into_owned()
+}
+
+/// Checks certificate Subject Alternative Names (`URI`, `DNS`, `IP`) against `sans`
+/// (Go `pkg/privilege/privileges/privileges.go` `checkCertSAN`).
+// go: checkCertSAN L1
+pub fn check_cert_san(
+    priv_rec: &GlobalPrivRecord,
+    cert: &X509Certificate<'_>,
+    sans: &BTreeMap<SanType, Vec<String>>,
+) -> bool {
+    let mut uris = Vec::new();
+    let mut dns_names = Vec::new();
+    let mut ip_addrs = Vec::new();
+    if let Ok(Some(san_ext)) = cert.subject_alternative_name() {
+        for gn in &san_ext.value.general_names {
+            match gn {
+                GeneralName::URI(u) => uris.push((*u).to_owned()),
+                GeneralName::DNSName(d) => dns_names.push((*d).to_owned()),
+                GeneralName::IPAddress(bytes) => match bytes.len() {
+                    4 => {
+                        let ip = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+                        ip_addrs.push(ip.to_string());
+                    }
+                    16 => {
+                        let mut octets = [0u8; 16];
+                        octets.copy_from_slice(bytes);
+                        let v6 = Ipv6Addr::from(octets);
+                        if let Some(v4) = v6.to_ipv4_mapped() {
+                            ip_addrs.push(v4.to_string());
+                        } else {
+                            ip_addrs.push(v6.to_string());
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    // log-skip: pkg/privilege/privileges/privileges.go:878 SanType enum is exhaustive (URI/DNS/IP only)
+    for (typ, require_or) in sans {
+        let given: &[String] = match typ {
+            SanType::Uri => &uris,
+            SanType::Dns => &dns_names,
+            SanType::Ip => &ip_addrs,
+        };
+        let mut given_match_one = false;
+        'outer: for req in require_or {
+            for give in given {
+                if req == give {
+                    given_match_one = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !given_match_one {
+            let given_refs: Vec<&str> = given.iter().map(String::as_str).collect();
+            tidb_base::log_info!(
+                "ssl check failure for subject",
+                "user" => priv_rec.base.user.as_str(),
+                "host" => priv_rec.base.host.as_str(),
+                "require" => priv_rec.priv_.san.as_str(),
+                "given" => given_refs.as_slice(),
+                "type" => typ.as_str(),
+            );
+            return false;
+        }
+    }
+    true
+}
 
 const INFORMATION_SCHEMA_LOWER: &str = "information_schema";
 const PERFORMANCE_SCHEMA_LOWER: &str = "performance_schema";
@@ -55,6 +252,458 @@ impl UserPrivileges {
             skip_with_grant: false,
             is_metric_table: None,
         }
+    }
+
+    /// Matches `(user, host)` against `mysql.user` returning `(auth_user, auth_host, matched)`.
+    // go: UserPrivileges.MatchIdentity L1
+    pub fn match_identity(
+        &self,
+        user: &str,
+        host: &str,
+        skip_name_resolve: bool,
+    ) -> Option<(String, String)> {
+        if self.skip_with_grant {
+            return Some((user.to_owned(), host.to_owned()));
+        }
+        let mysql_priv = self.handle.get();
+        let rec = mysql_priv.match_identity(user, host, skip_name_resolve)?;
+        Some((rec.base.user.clone(), rec.base.host.clone()))
+    }
+
+    /// Returns the authentication plugin configured for `(auth_user, auth_host)`.
+    ///
+    /// Returns `Ok(String::new())` when `authentication_string` is empty and plugin is not
+    /// `auth_socket` (signaling empty-password fallback to `mysql_native_password`), matching
+    /// Go `UserPrivileges.GetAuthPluginForConnection`.
+    // go: UserPrivileges.GetAuthPluginForConnection L2 (extension authPlugins omitted per #448)
+    pub fn get_auth_plugin_for_connection(&self, user: &str, host: &str) -> Result<String, Error> {
+        if self.skip_with_grant {
+            return Ok(mysql::AuthNativePassword.to_owned());
+        }
+        let mysql_priv = self.handle.get();
+        let Some(record) = mysql_priv.connection_verification(user, host) else {
+            return Err(errors::new("Failed to get user record"));
+        };
+        if matches!(
+            record.auth_plugin.as_str(),
+            mysql::AuthTiDBAuthToken | mysql::AuthLDAPSASL | mysql::AuthLDAPSimple
+        ) {
+            return Ok(record.auth_plugin.clone());
+        }
+        if record.auth_string.is_empty() && record.auth_plugin != mysql::AuthSocket {
+            return Ok(String::new());
+        }
+        if self.is_valid_hash(record) {
+            return Ok(record.auth_plugin.clone());
+        }
+        Err(errors::new("Failed to get plugin for user"))
+    }
+
+    /// Checks whether `record.auth_string` has a valid length for `record.auth_plugin`.
+    // go: UserPrivileges.isValidHash L1
+    pub fn is_valid_hash(&self, record: &UserRecord) -> bool {
+        let pwd = &record.auth_string;
+        if pwd.is_empty() {
+            return true;
+        }
+        match record.auth_plugin.as_str() {
+            mysql::AuthNativePassword => {
+                if pwd.len() == (mysql::PWDHashLen as usize) + 1 {
+                    return true;
+                }
+                tidb_base::log_error!(
+                    "the password from the mysql.user table does not match the definition of a mysql_native_password",
+                    "user" => record.base.user.as_str(),
+                    "plugin" => record.auth_plugin.as_str(),
+                    "hash_length" => pwd.len() as i64,
+                );
+                false
+            }
+            mysql::AuthCachingSha2Password => {
+                if pwd.len() == mysql::SHAPWDHashLen as usize {
+                    return true;
+                }
+                tidb_base::log_error!(
+                    "the password from the mysql.user table does not match the definition of a caching_sha2_password",
+                    "user" => record.base.user.as_str(),
+                    "plugin" => record.auth_plugin.as_str(),
+                    "hash_length" => pwd.len() as i64,
+                );
+                false
+            }
+            mysql::AuthTiDBSM3Password => {
+                if pwd.len() == mysql::SM3PWDHashLen as usize {
+                    return true;
+                }
+                tidb_base::log_error!(
+                    "the password from the mysql.user table does not match the definition of a tidb_sm3_password",
+                    "user" => record.base.user.as_str(),
+                    "plugin" => record.auth_plugin.as_str(),
+                    "hash_length" => pwd.len() as i64,
+                );
+                false
+            }
+            mysql::AuthSocket
+            | mysql::AuthTiDBAuthToken
+            | mysql::AuthLDAPSimple
+            | mysql::AuthLDAPSASL => true,
+            _ => {
+                tidb_base::log_error!(
+                    "user password from the mysql.user table not like a known hash format",
+                    "user" => record.base.user.as_str(),
+                    "plugin" => record.auth_plugin.as_str(),
+                    "hash_length" => pwd.len() as i64,
+                );
+                false
+            }
+        }
+    }
+
+    /// Evaluates `mysql.global_priv` TLS / X509 / CIPHER / ISSUER / SUBJECT / SAN constraints
+    /// against `tls_state` (Go `UserPrivileges.checkSSL`).
+    // go: UserPrivileges.checkSSL L1
+    pub fn check_ssl(
+        &self,
+        priv_rec: &GlobalPrivRecord,
+        tls_state: Option<&TlsConnectionState>,
+    ) -> bool {
+        if priv_rec.broken {
+            tidb_base::log_info!(
+                "ssl check failure, due to broken global_priv record",
+                "user" => priv_rec.base.user.as_str(),
+                "host" => priv_rec.base.host.as_str(),
+            );
+            return false;
+        }
+        match priv_rec.priv_.ssl_type {
+            SslType::NotSpecified | SslType::None => true,
+            SslType::Any => {
+                let r = tls_state.is_some();
+                if !r {
+                    tidb_base::log_info!(
+                        "ssl check failure, require ssl but not use ssl",
+                        "user" => priv_rec.base.user.as_str(),
+                        "host" => priv_rec.base.host.as_str(),
+                    );
+                }
+                r
+            }
+            SslType::X509 => {
+                let Some(tls) = tls_state else {
+                    tidb_base::log_info!(
+                        "ssl check failure, require x509 but not use ssl",
+                        "user" => priv_rec.base.user.as_str(),
+                        "host" => priv_rec.base.host.as_str(),
+                    );
+                    return false;
+                };
+                let has_cert = tls.verified_chains_der.iter().any(|c| !c.is_empty());
+                if !has_cert {
+                    tidb_base::log_info!(
+                        "ssl check failure, require x509 but no verified cert",
+                        "user" => priv_rec.base.user.as_str(),
+                        "host" => priv_rec.base.host.as_str(),
+                    );
+                }
+                has_cert
+            }
+            SslType::Specified => {
+                let Some(tls) = tls_state else {
+                    tidb_base::log_info!(
+                        "ssl check failure, require subject/issuer/cipher but not use ssl",
+                        "user" => priv_rec.base.user.as_str(),
+                        "host" => priv_rec.base.host.as_str(),
+                    );
+                    return false;
+                };
+                if !priv_rec.priv_.ssl_cipher.is_empty() {
+                    let given_cipher = tls_cipher_to_string(tls.cipher_suite);
+                    if priv_rec.priv_.ssl_cipher != given_cipher {
+                        tidb_base::log_info!(
+                            "ssl check failure for cipher",
+                            "user" => priv_rec.base.user.as_str(),
+                            "host" => priv_rec.base.host.as_str(),
+                            "require" => priv_rec.priv_.ssl_cipher.as_str(),
+                            "given" => given_cipher,
+                        );
+                        return false;
+                    }
+                }
+                let mut has_cert = false;
+                let mut match_issuer = CheckResult::NotCheck;
+                let mut match_subject = CheckResult::NotCheck;
+                let mut match_san = CheckResult::NotCheck;
+                for chain in &tls.verified_chains_der {
+                    let Some(leaf_der) = chain.first() else {
+                        continue;
+                    };
+                    let Ok((_, cert)) = parse_x509_certificate(leaf_der) else {
+                        continue;
+                    };
+                    if !priv_rec.priv_.x509_issuer.is_empty() {
+                        let given = x509_name_online(cert.issuer());
+                        if priv_rec.priv_.x509_issuer == given {
+                            match_issuer = CheckResult::Pass;
+                        } else if match_issuer == CheckResult::NotCheck {
+                            match_issuer = CheckResult::Fail;
+                            tidb_base::log_info!(
+                                "ssl check failure for issuer",
+                                "user" => priv_rec.base.user.as_str(),
+                                "host" => priv_rec.base.host.as_str(),
+                                "require" => priv_rec.priv_.x509_issuer.as_str(),
+                                "given" => given.as_str(),
+                            );
+                        }
+                    }
+                    if !priv_rec.priv_.x509_subject.is_empty() {
+                        let given = x509_name_online(cert.subject());
+                        if priv_rec.priv_.x509_subject == given {
+                            match_subject = CheckResult::Pass;
+                        } else if match_subject == CheckResult::NotCheck {
+                            match_subject = CheckResult::Fail;
+                            tidb_base::log_info!(
+                                "ssl check failure for subject",
+                                "user" => priv_rec.base.user.as_str(),
+                                "host" => priv_rec.base.host.as_str(),
+                                "require" => priv_rec.priv_.x509_subject.as_str(),
+                                "given" => given.as_str(),
+                            );
+                        }
+                    }
+                    if !priv_rec.priv_.sans.is_empty() {
+                        let match_one = check_cert_san(priv_rec, &cert, &priv_rec.priv_.sans);
+                        if match_one {
+                            match_san = CheckResult::Pass;
+                        } else if match_san == CheckResult::NotCheck {
+                            match_san = CheckResult::Fail;
+                        }
+                    }
+                    has_cert = true;
+                }
+                let ok = has_cert
+                    && match_issuer != CheckResult::Fail
+                    && match_subject != CheckResult::Fail
+                    && match_san != CheckResult::Fail;
+                if !ok && !has_cert {
+                    tidb_base::log_info!(
+                        "ssl check failure, require issuer/subject/SAN but no verified cert",
+                        "user" => priv_rec.base.user.as_str(),
+                        "host" => priv_rec.base.host.as_str(),
+                    );
+                }
+                ok
+            }
+        }
+    }
+
+    /// Verifies client credentials, SSL/X509/SAN requirements, account lock state (`3118`),
+    /// and password expiration (`1862` / `InvalidConfig` -> `1045`).
+    ///
+    /// Enforces:
+    /// - `D03.1-D1(a)`: accounts with failed-login lockout policies fail closed (`1045`).
+    /// - `D03.1-D2(a)` / `R39`: `caching_sha2_password` & `tidb_sm3_password` non-empty passwords
+    ///   require TLS or Unix domain socket (`1045` on plain TCP).
+    /// - `D03.1-D2(b)`: LDAP plugins fail closed (`1045`).
+    /// - `D03.1-D4(a)`: `tidb_session_token` fails closed (`1045`).
+    /// - `#538` follow-up #1: locked accounts log Go's INFO line with `(auth_user, auth_host)`
+    ///   before returning `3118`.
+    /// - `#538` follow-up #2: `check_password_expired_at` runs after password and lock checks;
+    ///   `Expired` returns `1862`, `InvalidConfig` returns `1045`.
+    ///
+    /// Pass `jwks = None` to use [`GLOBAL_JWKS`] (production default).
+    // go: UserPrivileges.ConnectionVerification L2 (D03.1-D1/D2/D4 fail-closed policies, R39 unified TLS+Unix channel, R40 ring JWKS, #538 follow-ups)
+    #[allow(clippy::too_many_arguments)]
+    pub fn connection_verification(
+        &mut self,
+        user: &UserIdentity,
+        auth_user: &str,
+        auth_host: &str,
+        authentication: &[u8],
+        salt: &[u8],
+        tls_state: Option<&TlsConnectionState>,
+        is_unix_socket: bool,
+        jwks: Option<&JwksImpl>,
+    ) -> Result<VerificationInfo, Error> {
+        let now = gotime::now();
+        let jwks = jwks.unwrap_or(&GLOBAL_JWKS);
+        let mut info = VerificationInfo::default();
+        if self.skip_with_grant {
+            self.user = auth_user.to_owned();
+            self.host = auth_host.to_owned();
+            return Ok(info);
+        }
+
+        let has_password = if authentication.is_empty() {
+            "NO"
+        } else {
+            "YES"
+        };
+        let access_denied = || {
+            ErrAccessDenied.fast_gen_by_args(go_args!(
+                user.username.clone(),
+                user.hostname.clone(),
+                has_password
+            ))
+        };
+
+        let mysql_priv = self.handle.get();
+        let Some(record) = mysql_priv.connection_verification(auth_user, auth_host) else {
+            tidb_base::log_warn!(
+                "get authUser privilege record fail",
+                "authUser" => auth_user,
+                "authHost" => auth_host,
+            );
+            return Err(access_denied());
+        };
+
+        // D03.1-D1(a): accounts configured with FAILED_LOGIN_ATTEMPTS / PASSWORD_LOCK_TIME
+        // fail closed on the read-only node.
+        if record.has_failed_login_policy {
+            return Err(access_denied());
+        }
+
+        if let Some(global_priv) = mysql_priv.match_global_priv(auth_user, auth_host)
+            && !self.check_ssl(global_priv, tls_state)
+        {
+            tidb_base::log_warn!(
+                "global priv check ssl fail",
+                "authUser" => auth_user,
+                "authHost" => auth_host,
+            );
+            return Err(access_denied());
+        }
+
+        let pwd = &record.auth_string;
+        if !self.is_valid_hash(record) {
+            return Err(access_denied());
+        }
+
+        if user.auth_plugin == mysql::AuthTiDBSessionToken {
+            // log-skip: pkg/privilege/privileges/privileges.go:649 tidb_session_token deferred per D03.1-D4(a) (fail-closed 1045)
+            return Err(access_denied());
+        } else if record.auth_plugin == mysql::AuthTiDBAuthToken {
+            if authentication.is_empty() {
+                tidb_base::log_warn!("empty authentication");
+                return Err(access_denied());
+            }
+            let raw_token = &authentication[..authentication.len() - 1];
+            let token_string = String::from_utf8_lossy(raw_token);
+            let claims = match jwks.check_sig_with_retry(&token_string, 1) {
+                Ok(c) => c,
+                Err(err) => {
+                    tidb_base::log_warn!("verify JWT failed", "error" => &err);
+                    return Err(access_denied());
+                }
+            };
+            if let Err(err) = check_auth_token_claims(&claims, record, DEFAULT_TOKEN_LIFE) {
+                tidb_base::log_warn!("check claims failed", "error" => &err);
+                return Err(access_denied());
+            }
+        } else if record.auth_plugin == mysql::AuthLDAPSASL {
+            // log-skip: pkg/privilege/privileges/privileges.go:673 LDAP SASL deferred per D03.1-D2(b) (fail-closed 1045)
+            return Err(access_denied());
+        } else if record.auth_plugin == mysql::AuthLDAPSimple {
+            // log-skip: pkg/privilege/privileges/privileges.go:678 LDAP Simple deferred per D03.1-D2(b) (fail-closed 1045)
+            return Err(access_denied());
+        } else if record.auth_plugin == mysql::AuthSocket {
+            let socket_user = String::from_utf8_lossy(authentication);
+            if socket_user.as_ref() != auth_user && socket_user.as_ref() != pwd.as_str() {
+                tidb_base::log_warn!(
+                    "Failed socket auth",
+                    "authUser" => auth_user,
+                    "socket_user" => socket_user.as_ref(),
+                    "authentication_string" => pwd.as_str(),
+                );
+                return Err(access_denied());
+            }
+        } else if !pwd.is_empty() && !authentication.is_empty() {
+            match record.auth_plugin.as_str() {
+                mysql::AuthNativePassword => {
+                    let hpwd = match decode_password(pwd) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            tidb_base::log_warn!("decode password string failed", "error" => &err);
+                            info.failed_due_to_wrong_password = true;
+                            return Err(access_denied());
+                        }
+                    };
+                    if !check_scrambled_password(salt, &hpwd, authentication) {
+                        info.failed_due_to_wrong_password = true;
+                        return Err(access_denied());
+                    }
+                }
+                mysql::AuthCachingSha2Password | mysql::AuthTiDBSM3Password => {
+                    // Ruling R39 / D03.1-D2(a): non-empty password verification for
+                    // caching_sha2_password and tidb_sm3_password requires TLS or Unix socket.
+                    if tls_state.is_none() && !is_unix_socket {
+                        info.failed_due_to_wrong_password = true;
+                        return Err(access_denied());
+                    }
+                    let auth_str = String::from_utf8_lossy(authentication);
+                    let auth_ok = match check_hashing_password(
+                        pwd.as_bytes(),
+                        &auth_str,
+                        &record.auth_plugin,
+                    ) {
+                        Ok(ok) => ok,
+                        Err(err) => {
+                            tidb_base::log_error!(
+                                "Failed to check caching_sha2_password",
+                                "error" => &err,
+                            );
+                            false
+                        }
+                    };
+                    if !auth_ok {
+                        info.failed_due_to_wrong_password = true;
+                        return Err(access_denied());
+                    }
+                }
+                _ => {
+                    tidb_base::log_warn!(
+                        "unknown authentication plugin",
+                        "authUser" => auth_user,
+                        "plugin" => record.auth_plugin.as_str(),
+                    );
+                    return Err(access_denied());
+                }
+            }
+        } else if !pwd.is_empty() || !authentication.is_empty() {
+            info.failed_due_to_wrong_password = true;
+            return Err(access_denied());
+        }
+
+        // #538 follow-up #1: log Go's exact INFO message using the matched (auth_user, auth_host)
+        // before returning 3118 (bound to a variable to satisfy Rule B).
+        if record.account_locked {
+            let msg = format!(
+                "Access denied for authUser '{auth_user}'@'{auth_host}'. Account is locked."
+            );
+            tidb_base::log_info!(&msg);
+            return Err(ErrAccountHasBeenLocked
+                .fast_gen_by_args(go_args!(user.username.clone(), user.hostname.clone())));
+        }
+
+        if !record.resource_group.is_empty() {
+            info.resource_group_name = record.resource_group.clone();
+        }
+
+        // #538 follow-up #2: evaluate password expiration after password and lock checks.
+        // Expired returns 1862; InvalidConfig fails closed with 1045 per D04.1 §6.2 #8.
+        match mysql_priv.check_password_expired_at(record, &now) {
+            PasswordExpireStatus::Active => Ok(info),
+            PasswordExpireStatus::Expired => {
+                Err(ErrMustChangePasswordLogin.gen_with_stack_by_args(vec![]))
+            }
+            PasswordExpireStatus::InvalidConfig => Err(access_denied()),
+        }
+    }
+
+    /// Binds `(auth_user, auth_host)` onto this `UserPrivileges` instance after authentication succeeds.
+    // go: UserPrivileges.AuthSuccess L1
+    pub fn auth_success(&mut self, auth_user: &str, auth_host: &str) {
+        self.user = auth_user.to_owned();
+        self.host = auth_host.to_owned();
     }
 }
 
@@ -554,5 +1203,314 @@ mod tests {
         // Non-ASCII case folding: `db_cyr.ТАБ` matches query on `db_cyr.таб`.
         let u_cyr = UserPrivileges::new("u_cyr", "%", handle);
         assert!(u_cyr.request_verification(&[], "db_cyr", "таб", "*", SelectPriv));
+    }
+
+    #[test]
+    fn connection_verification_followups_538_and_fail_closed_policies() {
+        use crate::auth_crypto::{
+            encode_native_password, new_hash_password, scramble_native_password,
+        };
+        use crate::cache::GlobalPrivRecord;
+
+        let salt = *b"12345678901234567890";
+        let mut mp = MySQLPrivilege::new();
+
+        // 1) Locked account with wildcard host + wrong vs right password (#538 follow-up #1: 1045 -> 3118)
+        mp.add_user(
+            UserRecord::new("10.0.%", "u_locked", SelectPriv)
+                .with_auth_string(encode_native_password("secret"))
+                .with_account_locked(true),
+        );
+        // 2) Account with InvalidConfig password_lifetime (#538 follow-up #2: checked after password & lock)
+        mp.add_user(
+            UserRecord::new("%", "u_invalid_exp", SelectPriv)
+                .with_auth_string(encode_native_password("secret"))
+                .with_password_lifetime_invalid(true),
+        );
+        // 3) Account that is BOTH locked AND InvalidConfig -> must return 3118 before InvalidConfig 1045!
+        mp.add_user(
+            UserRecord::new("%", "u_locked_and_invalid", SelectPriv)
+                .with_auth_string(encode_native_password("secret"))
+                .with_account_locked(true)
+                .with_password_lifetime_invalid(true),
+        );
+        // 4) Expired password -> 1862 after password check
+        mp.add_user(
+            UserRecord::new("%", "u_expired", SelectPriv)
+                .with_auth_string(encode_native_password("secret"))
+                .with_password_expired(true),
+        );
+        // 5) Failed login policy (D03.1-D1(a)) -> fail-closed 1045
+        mp.add_user(
+            UserRecord::new("%", "u_lockpolicy", SelectPriv)
+                .with_auth_string(encode_native_password("secret"))
+                .with_failed_login_policy(true),
+        );
+        // 6) LDAP (D03.1-D2(b)) -> fail-closed 1045
+        mp.add_user(
+            UserRecord::new("%", "u_ldap", SelectPriv).with_auth_plugin(mysql::AuthLDAPSimple),
+        );
+        // 7) caching_sha2_password & tidb_sm3_password (R39)
+        mp.add_user(
+            UserRecord::new("%", "u_sha2", SelectPriv)
+                .with_auth_plugin(mysql::AuthCachingSha2Password)
+                .with_auth_string(new_hash_password("pw", mysql::AuthCachingSha2Password)),
+        );
+        mp.add_user(
+            UserRecord::new("%", "u_sm3", SelectPriv)
+                .with_auth_plugin(mysql::AuthTiDBSM3Password)
+                .with_auth_string(new_hash_password("pw", mysql::AuthTiDBSM3Password)),
+        );
+        // 8) Broken global_priv -> 1045
+        mp.add_user(UserRecord::new("%", "u_broken_gp", SelectPriv));
+        mp.add_global_priv(GlobalPrivRecord::new("u_broken_gp", "%", true, true));
+
+        let handle = Arc::new(Handle::new(mp));
+        let mut up = UserPrivileges::new("", "", handle);
+        let good_scramble = scramble_native_password(&salt, "secret");
+        let bad_scramble = scramble_native_password(&salt, "wrong");
+
+        let make_uid = |name: &str, host: &str, plugin: &str| UserIdentity {
+            username: name.to_owned(),
+            hostname: host.to_owned(),
+            auth_plugin: plugin.to_owned(),
+            ..Default::default()
+        };
+
+        // Wrong password on locked account -> 1045
+        let err = up
+            .connection_verification(
+                &make_uid("u_locked", "10.0.1.5", mysql::AuthNativePassword),
+                "u_locked",
+                "10.0.%",
+                &bad_scramble,
+                &salt,
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrAccessDenied as isize);
+
+        // Right password on locked account -> 3118
+        let err = up
+            .connection_verification(
+                &make_uid("u_locked", "10.0.1.5", mysql::AuthNativePassword),
+                "u_locked",
+                "10.0.%",
+                &good_scramble,
+                &salt,
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrAccountHasBeenLocked as isize);
+
+        // Locked + InvalidConfig -> 3118 precedes InvalidConfig (1045) (#538 follow-up #2)
+        let err = up
+            .connection_verification(
+                &make_uid(
+                    "u_locked_and_invalid",
+                    "127.0.0.1",
+                    mysql::AuthNativePassword,
+                ),
+                "u_locked_and_invalid",
+                "%",
+                &good_scramble,
+                &salt,
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrAccountHasBeenLocked as isize);
+
+        // InvalidConfig alone -> 1045 fail-closed
+        let err = up
+            .connection_verification(
+                &make_uid("u_invalid_exp", "127.0.0.1", mysql::AuthNativePassword),
+                "u_invalid_exp",
+                "%",
+                &good_scramble,
+                &salt,
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrAccessDenied as isize);
+
+        // Expired password -> 1862
+        let err = up
+            .connection_verification(
+                &make_uid("u_expired", "127.0.0.1", mysql::AuthNativePassword),
+                "u_expired",
+                "%",
+                &good_scramble,
+                &salt,
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrMustChangePasswordLogin as isize);
+
+        // D03.1-D1(a) failed login policy -> 1045
+        let err = up
+            .connection_verification(
+                &make_uid("u_lockpolicy", "127.0.0.1", mysql::AuthNativePassword),
+                "u_lockpolicy",
+                "%",
+                &good_scramble,
+                &salt,
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrAccessDenied as isize);
+
+        // D03.1-D2(b) LDAP -> 1045
+        let err = up
+            .connection_verification(
+                &make_uid("u_ldap", "127.0.0.1", mysql::AuthLDAPSimple),
+                "u_ldap",
+                "%",
+                b"pw",
+                &salt,
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrAccessDenied as isize);
+
+        // D03.1-D4(a) tidb_session_token -> 1045
+        let err = up
+            .connection_verification(
+                &make_uid("u_expired", "127.0.0.1", mysql::AuthTiDBSessionToken),
+                "u_expired",
+                "%",
+                b"tok",
+                &salt,
+                None,
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrAccessDenied as isize);
+
+        // R39: caching_sha2_password & tidb_sm3_password fail on plain TCP, succeed on TLS or Unix socket.
+        let tls = TlsConnectionState {
+            handshake_complete: true,
+            version: tidb_base::tls::TLS_VERSION_13,
+            cipher_suite: 0x1301,
+            verified_chains_der: vec![],
+        };
+        for (user, plugin) in [
+            ("u_sha2", mysql::AuthCachingSha2Password),
+            ("u_sm3", mysql::AuthTiDBSM3Password),
+        ] {
+            let err = up
+                .connection_verification(
+                    &make_uid(user, "127.0.0.1", plugin),
+                    user,
+                    "%",
+                    b"pw",
+                    &salt,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), errno::ErrAccessDenied as isize);
+            assert!(
+                up.connection_verification(
+                    &make_uid(user, "127.0.0.1", plugin),
+                    user,
+                    "%",
+                    b"pw",
+                    &salt,
+                    Some(&tls),
+                    false,
+                    None,
+                )
+                .is_ok()
+            );
+            assert!(
+                up.connection_verification(
+                    &make_uid(user, "localhost", plugin),
+                    user,
+                    "%",
+                    b"pw",
+                    &salt,
+                    None,
+                    true,
+                    None,
+                )
+                .is_ok()
+            );
+        }
+
+        // Broken global_priv -> 1045
+        let err = up
+            .connection_verification(
+                &make_uid("u_broken_gp", "127.0.0.1", mysql::AuthNativePassword),
+                "u_broken_gp",
+                "%",
+                &[],
+                &salt,
+                Some(&tls),
+                false,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrAccessDenied as isize);
+    }
+
+    #[test]
+    fn x509_bmp_and_t61_string_decoding() {
+        use x509_parser::prelude::FromDer as _;
+
+        let bmp_foo = [0x00, b'F', 0x00, b'o', 0x00, b'o'];
+        assert_eq!(decode_x509_attr_fallback(30, &bmp_foo), "Foo");
+        // BMPString trailing NUL (`00 00`) stripped per Go encoding/asn1.parseBMPString.
+        let bmp_nul = [0x00, b'a', 0x00, b'b', 0x00, 0x00];
+        assert_eq!(decode_x509_attr_fallback(30, &bmp_nul), "ab");
+        // T61String (tag 0x14) decoded as ISO-8859-1 / Latin-1.
+        let t61_mueller = [b'M', 0xfc, b'l', b'l', b'e', b'r'];
+        assert_eq!(decode_x509_attr_fallback(0x14, &t61_mueller), "Müller");
+        let univ_hi = [0, 0, 0, b'H', 0, 0, 0, b'i'];
+        assert_eq!(decode_x509_attr_fallback(28, &univ_hi), "Hi");
+
+        // Verify end-to-end DER X509Name -> x509_name_online for CN with BMPString and T61String.
+        fn build_cn_der(tag: u8, val: &[u8]) -> Vec<u8> {
+            // OID 2.5.4.3 (CN): 06 03 55 04 03
+            let oid = [0x06, 0x03, 0x55, 0x04, 0x03];
+            let mut atv_body = Vec::new();
+            atv_body.extend_from_slice(&oid);
+            atv_body.push(tag);
+            atv_body.push(val.len() as u8);
+            atv_body.extend_from_slice(val);
+            // SEQUENCE (ATV)
+            let mut atv = vec![0x30, atv_body.len() as u8];
+            atv.extend_from_slice(&atv_body);
+            // SET (RDN)
+            let mut rdn = vec![0x31, atv.len() as u8];
+            rdn.extend_from_slice(&atv);
+            // SEQUENCE (Name)
+            let mut name = vec![0x30, rdn.len() as u8];
+            name.extend_from_slice(&rdn);
+            name
+        }
+
+        let der_bmp = build_cn_der(0x1e, &bmp_nul);
+        let (_, name_bmp) = X509Name::from_der(&der_bmp).unwrap();
+        assert_eq!(x509_name_online(&name_bmp), "/CN=ab");
+
+        let der_t61 = build_cn_der(0x14, &t61_mueller);
+        let (_, name_t61) = X509Name::from_der(&der_t61).unwrap();
+        assert_eq!(x509_name_online(&name_t61), "/CN=Müller");
     }
 }

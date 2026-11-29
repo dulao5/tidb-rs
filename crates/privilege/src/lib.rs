@@ -5,6 +5,8 @@
 //! System-table loading (`LoadAll` via `sqlexec`), connection authentication plugins, LDAP, and
 //! session tokens belong to later D04.1 parts.
 
+#![deny(unsafe_code)]
+#![warn(clippy::clone_on_ref_ptr)]
 #![allow(non_upper_case_globals)]
 
 use std::sync::Arc;
@@ -12,14 +14,20 @@ use std::sync::Arc;
 use tidb_base::mysql::PrivilegeType;
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
 
+pub mod auth_crypto;
 pub mod cache;
 pub mod privileges;
+pub mod tidb_auth_token;
 
 pub use cache::{
-    BaseRecord, ColumnsPrivRecord, DbRecord, DynamicPrivRecord, GlobalPrivRecord, Handle,
-    MySQLPrivilege, PasswordExpireStatus, TablesPrivRecord, UserRecord,
+    BaseRecord, ColumnsPrivRecord, DbRecord, DynamicPrivRecord, GlobalPrivRecord, GlobalPrivValue,
+    Handle, MySQLPrivilege, PasswordExpireStatus, SslType, TablesPrivRecord, UserRecord,
 };
-pub use privileges::UserPrivileges;
+pub use privileges::{
+    ErrAccessDenied, ErrAccountHasBeenLocked, ErrMustChangePasswordLogin, UserPrivileges,
+    VerificationInfo,
+};
+pub use tidb_auth_token::{GLOBAL_JWKS, JwksImpl};
 
 /// Go `privilege.Manager` verification surface read by the planner, preprocessor, and session.
 // glue: interface privilege.Manager (verification subset for D04.1 R29-R32)
