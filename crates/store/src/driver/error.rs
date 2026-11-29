@@ -225,21 +225,42 @@ fn extract_key_err(key_err: &kvrpcpb::KeyError) -> ClientGoError<'_> {
 
 /// Translates a `SqlKiller` signal interrupted at the store/coprocessor boundary into Go's
 /// `store/driver/error/error.go:126-142` (`ToTiDBErr` for `tikverr.ErrQueryInterruptedWithSignal`).
+///
+/// When `conn_id` is `Some(id)`, formats `8175`/`8176` with the real `[conn=<id>]`; when `None`,
+/// falls back to Go's `-1` placeholder.
 // go-part: ToTiDBErr L1 (ErrQueryInterruptedWithSignal arms)
-pub fn store_signal_to_error(signal: KillSignal) -> Error {
+pub fn store_signal_to_error_with_conn(signal: KillSignal, conn_id: Option<u64>) -> Error {
     match signal {
         QueryInterrupted => ErrQueryInterrupted.clone(),
         MaxExecTimeExceeded => exeerrors::ErrMaxExecTimeExceeded.gen_with_stack_by_args(vec![]),
-        QueryMemoryExceeded => {
-            exeerrors::ErrMemoryExceedForQuery.gen_with_stack_by_args(go_args![-1i64])
-        }
-        ServerMemoryExceeded => {
-            exeerrors::ErrMemoryExceedForInstance.gen_with_stack_by_args(go_args![-1i64])
-        }
+        QueryMemoryExceeded => match conn_id {
+            Some(id) => exeerrors::ErrMemoryExceedForQuery.gen_with_stack_by_args(go_args![id]),
+            None => exeerrors::ErrMemoryExceedForQuery.gen_with_stack_by_args(go_args![-1i64]),
+        },
+        ServerMemoryExceeded => match conn_id {
+            Some(id) => exeerrors::ErrMemoryExceedForInstance.gen_with_stack_by_args(go_args![id]),
+            None => exeerrors::ErrMemoryExceedForInstance.gen_with_stack_by_args(go_args![-1i64]),
+        },
         RunawayQueryExceeded => exeerrors::ErrResourceGroupQueryRunawayInterrupted
             .fast_gen_by_args(go_args!["exceed tidb side"]),
         _ => ErrQueryInterrupted.clone(),
     }
+}
+
+/// Translates a `SqlKiller` signal woken via [`tidb_runtime::KillCancel`] using its bound
+/// session `conn_id` (falling back to `-1` only when unbound).
+// glue: store cancellation error preserving live session ConnID
+pub fn store_signal_to_error_for_cancel(
+    kc: Option<&tidb_runtime::KillCancel>,
+    signal: KillSignal,
+) -> Error {
+    store_signal_to_error_with_conn(signal, kc.and_then(tidb_runtime::KillCancel::conn_id))
+}
+
+/// Translates a `SqlKiller` signal with no connection ID context (`[conn=-1]` for `8175`/`8176`).
+// go-part: ToTiDBErr L1 (ErrQueryInterruptedWithSignal arms)
+pub fn store_signal_to_error(signal: KillSignal) -> Error {
+    store_signal_to_error_with_conn(signal, None)
 }
 
 /// ToTiDBErr checks and converts a tikv error to a tidb error.
@@ -431,6 +452,24 @@ mod tests {
         assert_eq!(
             e8253.to_string(),
             "[executor:8253]Query execution was interrupted, identified as runaway query [exceed tidb side]"
+        );
+
+        // Bound KillCancel carries the live session ConnID into 8175 / 8176 errors.
+        let killer = tidb_memory::sqlkiller::SqlKiller::new();
+        killer
+            .conn_id
+            .store(10_485_852, std::sync::atomic::Ordering::SeqCst);
+        let kc =
+            tidb_runtime::KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
+        let bound_8175 = store_signal_to_error_for_cancel(Some(&kc), QueryMemoryExceeded);
+        assert!(
+            bound_8175.to_string().ends_with("[conn=10485852]"),
+            "expected real conn id, got: {bound_8175}"
+        );
+        let bound_8176 = store_signal_to_error_for_cancel(Some(&kc), ServerMemoryExceeded);
+        assert!(
+            bound_8176.to_string().ends_with("[conn=10485852]"),
+            "expected real conn id, got: {bound_8176}"
         );
     }
 }

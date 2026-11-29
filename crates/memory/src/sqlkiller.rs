@@ -60,8 +60,9 @@ pub struct SqlKiller {
     /// Go `Signal` (accessed with atomics). Shared: the coprocessor client of the session
     /// reads it (Go `tikv.Variables.Killed = &SQLKiller.Signal`, [`SqlKiller::signal_handle`]).
     pub signal: Arc<AtomicU32>,
-    /// Go `ConnID`.
-    pub conn_id: AtomicU64,
+    /// Go `ConnID`. Shared with [`KillCancel`] so store/coprocessor cancellations format the
+    /// live `[conn=<id>]` on `8175` / `8176`.
+    pub conn_id: Arc<AtomicU64>,
     /// Go `FinishFuncLock` + `Finish`: the lock guards the callback (L2: one `Mutex<Option<_>>`).
     finish: Mutex<Option<FinishFn>>,
     /// Go `InWriteResultSet`.
@@ -69,6 +70,9 @@ pub struct SqlKiller {
     /// Go `lastCheckTime atomic.Pointer[time.Time]`: an atomic time, nil or a point in time
     /// ([`AtomicInstant`]).
     last_check_time: AtomicInstant,
+    /// Per-statement / per-second throttle for `8176` NeedKill WARN logs so high-frequency
+    /// Rust checkpoints do not flood logs while still logging immediately on first receipt.
+    last_server_mem_kill_log: AtomicInstant,
     /// Go `IsConnectionAlive`.
     pub is_connection_alive: ArcSwapOption<AliveFn>,
     on_kill: ArcSwapOption<FinishFn>,
@@ -168,6 +172,12 @@ impl SqlKiller {
     // glue: Go's pointer to the Signal field
     pub fn signal_handle(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.signal)
+    }
+
+    /// Shared connection ID handle paired with [`Self::signal_handle`] for `KillCancel`.
+    // glue: shared atomic handle so KillCancel formats live [conn=<id>] on 8175/8176
+    pub fn conn_id_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.conn_id)
     }
 
     /// Runs `f` after a successful `SendKillSignal` (N3 3.3 item 2, `M-GOCTX`): `ExecCtx`
@@ -295,10 +305,18 @@ impl SqlKiller {
         let status = self.signal.load(SeqCst);
         let err = self.get_kill_error(status);
         if status == ServerMemoryExceeded {
-            tidb_base::log_warn!(
-                "global memory controller, NeedKill signal is received successfully",
-                "conn" => self.conn_id.load(SeqCst),
-            );
+            let now = Instant::now();
+            let should_log = match self.last_server_mem_kill_log.load() {
+                None => true,
+                Some(last) => now.duration_since(last) >= Duration::from_secs(1),
+            };
+            if should_log {
+                self.last_server_mem_kill_log.store(Some(now));
+                tidb_base::log_warn!(
+                    "global memory controller, NeedKill signal is received successfully",
+                    "conn" => self.conn_id.load(SeqCst),
+                );
+            }
         }
         match err {
             Some(e) => Err(e),
@@ -326,6 +344,7 @@ impl SqlKiller {
             tidb_base::log_warn!("kill finished", "conn" => self.conn_id.load(SeqCst));
         }
         self.last_check_time.store(None);
+        self.last_server_mem_kill_log.store(None);
         if let Some(f) = self.on_reset.load().as_ref() {
             f();
         }

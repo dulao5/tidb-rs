@@ -97,7 +97,7 @@ TiKV 的做法（`release-8.5` 分支）可以直接作为模板：
 2. **增加一个可复位的会话级唤醒通道（`M-GOCTX`，2026-11-28 由负责人 `zhigang-du` 确认修订，见 [runtime-control.md](runtime-control.md) §3.2、§7.1 决策 9）**：`SendKillSignal` 成功后通过 `KillCancel`（绑定 `SqlKiller.signal` + `watch` 通知，随 `SqlKiller::reset()` 同步清除，唤醒后必须二次校验 `signal != 0` 以兼容 `SLEEP()`/`Detach`/`Reset` 的合法复位，避免假唤醒）唤醒阻塞中的等待。所有等待都经过 `ctx.send` / `ctx.recv`（或存储层 `select!`），内部监听 `KillCancel` 与算子子令牌；直接调用无取消的 channel `send` / `recv` 被 lint 禁止。这样被 kill 的语句不会卡在 channel 上等到下一个检查点，关闭时也不会因为某个 worker 卡在没人读的 channel 上而 join 不返回。
 3. **检查点保持 Go 的位置**：`exec::next` 前后（`HandleSQLKillerSignal`）、`HandleKillSignal` 调用点、内存检查点（第二部分 3.3）、KV 层读取 `Killed`。不新增检查点，除非某个长循环在 Go 中依赖 `Consume` 的 panic 来中断（这种情况在该块 plan 中登记）。
 4. **算子级不可复位子令牌（2026-11-28 修订，见 [runtime-control.md](runtime-control.md) §3.2、§7.1 决策 9）**：每个算子自己的 `closeCh/finishCh` 继续存在（关闭语义不同于 kill：比如 Limit 提前结束），映射为算子私有的不可复位 `ChildToken`，与会话级可复位的 `KillCancel` 分层（`ChildToken` 取消不伪造 `1317`）。
-5. **周期巡检沿用 Go L1（2026-11-28 由负责人 `zhigang-du` 确认修订，取代原 `M-TICK` 独立定时器方案，见 [runtime-control.md](runtime-control.md) §3.5、§7.1 决策 9）**：三个周期巡检均按 Go L1 实现——`max_execution_time` 随 `ExpensiveQueryHandle` 100ms 巡检统一触发（避免与 60s/600s 慢查巡检产生双路径竞态和日志时机偏差）、`SQLKiller` 按 1s 节流执行连接存活探活、`servermemorylimit` 按 100ms 采样 jemalloc `resident`（底层 `memstats` 300ms TTL 刷新）。不再另起每语句独立 deadline 定时器。
+5. **周期巡检沿用 Go L1（2026-11-28 由负责人 `zhigang-du` 确认修订，取代原 `M-TICK` 独立定时器方案，见 [runtime-control.md](runtime-control.md) §3.5、§7.1 决策 9）**：三个周期巡检均按 Go L1 实现——`max_execution_time` 随 `ExpensiveQueryHandle` 100ms 巡检统一触发（避免与 60s/600s 慢查巡检产生双路径竞态和日志时机偏差）、`SQLKiller` 按 1s 节流执行连接存活探活、`servermemorylimit` 按 100ms 采样 jemalloc `stats.allocated`（`MemStats.heap_inuse`，底层 `memstats` 300ms TTL 刷新）。不再另起每语句独立 deadline 定时器。
 
 #### 3.4 错误边界
 
@@ -363,7 +363,7 @@ err?;
 1. **执行模型**：async `Next` + 专用的固定大小任务池（方案 d，3.1）。第一步用专用 tokio 运行时，是否换 yatp 由高并发分析负载下的点查 p99 基准决定。
 2. **池的上限策略**：固定线程数；语句默认排队，排队上限可配置，超限报新的错误码并打指标（3.1 第 8 条）。（2026-11-06 由 3.6 的 Q1 细化：默认 = Go `token-limit`；拒绝是功能例外。）
 3. **Go runtime 专属变量与列**（`tidb_server_memory_limit_gc_trigger`、`tidb_enable_gogc_tuner`、`tidb_gogc_tuner_*`、`tidb_enable_reuse_chunk`、`tidb_memory_usage_alarm_*` 的 profile 输出、`MEMORY_USAGE.GC_LAST/GC_TOTAL`）：读取返回 Go 默认值；设为默认值时接受；设为其他值时接受并返回 warning "has no effect in tidb-rs"；GC 列返回 NULL/0。完整清单在 N8 中维护。
-4. **实例内存的度量**：限额判断用 jemalloc 的 `resident`（更接近 OOM 风险），归属用 `allocated`，两者都导出指标。
+4. **实例内存的度量**（2026-11-28 集群 E2E 验证后修订）：限额判断改用 jemalloc 的 `stats.allocated`（`MemStats.heap_inuse`，对齐 Go `HeapInuse` 语义，避免大扫描释放后 jemalloc 滞留 dirty/muzzy 页使 `resident` 保持高位进而误杀后续查询）；归属同样用 `allocated`，`resident` 与 `allocated` 两者仍均导出指标（详见 [runtime-control.md](runtime-control.md) §6 第 1 项）。
 5. **数值类测试**：改写为性质测试、允许重新标定配额（3.5）。
 6. **点查快速路径**：先不做；但把"是否经过 ExecPool"设计成调度上的选择，而不是另一套执行器，实测后切换不需要改算子代码。
 7. **（2026-11-28，项目负责人 `zhigang-du` 确认 `#542` / `#545`）数据面单一 `ExecPool` + 控制面独立 2 线程 `ControlRuntime`**：数据面保持单一运行时、语句不交接；集群控制面与后台看门狗（含独立轻量 `ctrl_kv`、`SchemaSync`/`PrivilegeSync`/`SysVarSync`、`/status`+gRPC、`ExpensiveQueryHandle`、`ServerMemoryLimitHandle`、`StoreLiveness`）隔离至专用 2 线程 `ControlRuntime`（修订 3.1 第 2 条，详见 [runtime-control.md](runtime-control.md) §7.1 决策 8）。

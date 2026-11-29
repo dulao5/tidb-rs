@@ -81,13 +81,15 @@ impl Drop for Inner {
 
 impl SysVarSync {
     /// Starts the loop on a thread of its own and, with PD endpoints, the etcd watch of
-    /// `/tidb/sysvars` on the current tokio runtime (it must be called inside one: the
-    /// table is read through `kv` on it). Returns at once; the first rebuild runs on the
-    /// loop's thread.
+    /// `/tidb/sysvars` explicitly on `ctrl_handle` (`#474 R-5`, `#542 Part 4`). Returns at once;
+    /// the first rebuild runs on the loop's thread using `ctrl_handle` for all KV/etcd I/O.
     // glue: the read-only node's start of Domain.LoadSysVarCacheLoop (D06.5 spec §8.1)
-    pub fn start(kv: KvClient, pd_endpoints: Vec<String>) -> SysVarSync {
-        let rt = tokio::runtime::Handle::current();
-        let fetch_rt = rt.clone();
+    pub fn start(
+        kv: KvClient,
+        pd_endpoints: Vec<String>,
+        ctrl_handle: tokio::runtime::Handle,
+    ) -> SysVarSync {
+        let fetch_rt = ctrl_handle.clone();
         let tidb_table = Arc::new(RwLock::new(HashMap::new()));
         let tidb_writer = Arc::clone(&tidb_table);
         let fetch: Fetch = Box::new(move || {
@@ -97,13 +99,13 @@ impl SysVarSync {
         });
         let notifier = EtcdNotifier {
             etcd: None,
-            rt: rt.clone(),
+            rt: ctrl_handle.clone(),
         };
         let (sync, events) =
             SysVarSync::start_with_tables(fetch, tidb_table, notifier, SYS_VAR_CACHE_PERIOD);
         if !pd_endpoints.is_empty() {
             let stop = sync.inner.stop.subscribe();
-            rt.spawn(watch_loop(pd_endpoints, events, stop));
+            ctrl_handle.spawn(watch_loop(pd_endpoints, events, stop));
         }
         tidb_base::log_info!("sysvar cache loader started (mysql.global_variables)");
         sync
@@ -189,6 +191,10 @@ fn run(
     tidb_metrics::sysvar_cache_loaded(false);
     let mut rebuild = || {
         cache.rebuild(None, &mut *fetch)?;
+        // Sync the 5 read-only global memory/OOM/log atomics without running write/DDL/PD hooks.
+        tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
+            cache.global_var(name).ok()
+        });
         if !std::mem::replace(&mut built, true) {
             tidb_metrics::sysvar_cache_loaded(true);
             tidb_base::log_info!("global variables loaded from mysql.global_variables");
@@ -381,10 +387,21 @@ mod tests {
         panic!("condition not reached");
     }
 
+    static SYSVAR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn stop_and_join(sync: SysVarSync) {
+        let thread = sync.inner.thread.lock().take();
+        drop(sync);
+        if let Some(thread) = thread {
+            thread.join().unwrap();
+        }
+    }
+
     /// The first rebuild fails (TiKV unreachable): the node keeps running with the cache
     /// unbuilt, and the next event (here the timer) builds it.
     #[test]
     fn failed_first_load_is_retried_and_the_cache_stays_unbuilt_meanwhile() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -404,6 +421,7 @@ mod tests {
         events.send(LoopEvent::Tick).unwrap();
         eventually(|| !sync.cache().needs_rebuild());
         assert_eq!(sync.cache().global_var("sql_mode").unwrap(), "ANSI_QUOTES");
+        stop_and_join(sync);
     }
 
     /// A watch event (a `SET GLOBAL` on another instance) rebuilds the cache with the
@@ -411,6 +429,7 @@ mod tests {
     /// rebuilds too; the timer rebuilds without an event; dropping the handle ends the loop.
     #[test]
     fn watch_events_and_the_timer_rebuild_and_drop_ends_the_loop() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -451,8 +470,103 @@ mod tests {
         let (timed, _tx) = SysVarSync::start_with(fetch, notifier(&rt), Duration::from_millis(20));
         eventually(|| !timed.cache().needs_rebuild());
 
-        let thread = sync.inner.thread.lock().take().unwrap();
-        drop(sync);
-        thread.join().unwrap();
+        stop_and_join(timed);
+        stop_and_join(sync);
+    }
+
+    #[test]
+    fn rebuild_syncs_five_readonly_memory_globals() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let prev_limit = tidb_memory::tracker::ServerMemoryLimit.load(SeqCst);
+        let prev_text = tidb_memory::tracker::ServerMemoryLimitOriginText.load_full();
+        let prev_min = tidb_memory::tracker::ServerMemoryLimitSessMinSize.load(SeqCst);
+        let prev_oom = tidb_sessionctx::variable::tidb_vars::OOMAction.load();
+        let prev_tmp = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(SeqCst);
+        let prev_qlen = tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(SeqCst);
+
+        let fetch: Fetch = Box::new(|| {
+            Ok(HashMap::from([
+                ("tidb_server_memory_limit".to_owned(), "1GB".to_owned()),
+                (
+                    "tidb_server_memory_limit_sess_min_size".to_owned(),
+                    "268435456".to_owned(),
+                ),
+                ("tidb_mem_oom_action".to_owned(), "LOG".to_owned()),
+                (
+                    "tidb_enable_tmp_storage_on_oom".to_owned(),
+                    "OFF".to_owned(),
+                ),
+                ("tidb_query_log_max_len".to_owned(), "2048".to_owned()),
+            ]))
+        });
+        let (sync, _tx) = SysVarSync::start_with(fetch, notifier(&rt), Duration::from_secs(3600));
+        eventually(|| {
+            !sync.cache().needs_rebuild()
+                && tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(SeqCst) == 2048
+        });
+
+        assert_eq!(
+            tidb_memory::tracker::ServerMemoryLimit.load(SeqCst),
+            1 << 30
+        );
+        assert_eq!(
+            tidb_memory::tracker::ServerMemoryLimitSessMinSize.load(SeqCst),
+            268435456
+        );
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::OOMAction.load(),
+            "LOG"
+        );
+        assert!(!tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(SeqCst));
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(SeqCst),
+            2048
+        );
+
+        stop_and_join(sync);
+
+        tidb_memory::tracker::ServerMemoryLimit.store(prev_limit, SeqCst);
+        tidb_memory::tracker::ServerMemoryLimitOriginText.store(prev_text);
+        tidb_memory::tracker::ServerMemoryLimitSessMinSize.store(prev_min, SeqCst);
+        tidb_sessionctx::variable::tidb_vars::OOMAction.store(prev_oom);
+        tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.store(prev_tmp, SeqCst);
+        tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.store(prev_qlen, SeqCst);
+    }
+
+    #[test]
+    fn sysvar_fetch_and_notifier_run_on_explicit_control_runtime() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
+        let ctrl_rt = tidb_runtime::ControlRuntime::new().unwrap();
+        let ctrl_handle = ctrl_rt.handle();
+
+        let observed_thread = Arc::new(Mutex::new(String::new()));
+        let observed = Arc::clone(&observed_thread);
+        let fetch_rt = ctrl_handle.clone();
+        let fetch: Fetch = Box::new(move || {
+            let thread_name = fetch_rt.block_on(async {
+                tokio::spawn(async { std::thread::current().name().unwrap_or("").to_owned() })
+                    .await
+                    .unwrap()
+            });
+            *observed.lock() = thread_name;
+            Ok(table("STRICT_TRANS_TABLES"))
+        });
+        let notifier = EtcdNotifier {
+            etcd: None,
+            rt: ctrl_handle,
+        };
+        let (sync, _tx) = SysVarSync::start_with(fetch, notifier, Duration::from_secs(3600));
+        eventually(|| !sync.cache().needs_rebuild());
+        assert_eq!(
+            sync.cache().global_var("sql_mode").unwrap(),
+            "STRICT_TRANS_TABLES"
+        );
+        assert_eq!(observed_thread.lock().as_str(), "tidb-rs-ctrl");
+
+        stop_and_join(sync);
+        ctrl_rt.shutdown_timeout(Duration::from_secs(2));
     }
 }

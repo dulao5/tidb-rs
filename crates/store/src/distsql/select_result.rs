@@ -66,7 +66,10 @@ impl CheckpointHook for KillCheckHook<'_> {
         if let Some(kc) = self.kill_cancel
             && kc.is_killed()
         {
-            return Err(crate::driver::error::store_signal_to_error(kc.signal()));
+            return Err(crate::driver::error::store_signal_to_error_for_cancel(
+                Some(kc),
+                kc.signal(),
+            ));
         }
         Ok(())
     }

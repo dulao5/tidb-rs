@@ -288,6 +288,28 @@ static SERVER_EVENT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 static SERVER_EVENT_KILL: LazyLock<IntCounter> =
     LazyLock::new(|| SERVER_EVENT_TOTAL.with_label_values(&["kill"]));
 
+static ONGOING_TXN_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "executor", "ongoing_txn_duration_seconds"),
+        "Bucketed histogram of processing time (s) of ongoing transactions.",
+        exp_buckets(60.0, 2.0, 15),
+        &["type"],
+    )
+});
+static ONGOING_TXN_DURATION_INTERNAL: LazyLock<Histogram> =
+    LazyLock::new(|| ONGOING_TXN_DURATION.with_label_values(&["internal"]));
+static ONGOING_TXN_DURATION_GENERAL: LazyLock<Histogram> =
+    LazyLock::new(|| ONGOING_TXN_DURATION.with_label_values(&[GENERAL]));
+
+/// Returns the total sample count recorded for `tidb_executor_ongoing_txn_duration_seconds`.
+pub fn ongoing_txn_duration_sample_count(internal: bool) -> u64 {
+    if internal {
+        ONGOING_TXN_DURATION_INTERNAL.get_sample_count()
+    } else {
+        ONGOING_TXN_DURATION_GENERAL.get_sample_count()
+    }
+}
+
 static PLAN_CACHE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter_vec(
         ("tidb", "server", "plan_cache_total"),
@@ -915,6 +937,15 @@ pub fn distsql_query_with_labels(label: &str, sql_type: &str, paging: bool, d: D
 /// Observe `tidb_distsql_partial_num` (Go `metrics.DistSQLPartialCountHistogram`).
 pub fn distsql_partial_num(n: f64) {
     DISTSQL_PARTIAL_NUM.observe(n);
+}
+
+/// Observe `tidb_executor_ongoing_txn_duration_seconds` (Go `metrics.OngoingTxnDurationHistogram`).
+pub fn observe_ongoing_txn_duration(internal: bool, seconds: f64) {
+    if internal {
+        ONGOING_TXN_DURATION_INTERNAL.observe(seconds);
+    } else {
+        ONGOING_TXN_DURATION_GENERAL.observe(seconds);
+    }
 }
 
 #[cfg(test)]

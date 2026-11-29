@@ -26,6 +26,7 @@ tidb-log = { workspace = true }
 tidb-executor = { workspace = true }
 tidb-planner = { workspace = true }
 tidb-server = { workspace = true }
+tidb-session = { workspace = true }
 tidb-sessionctx = { workspace = true }
 tidb-distsql = { workspace = true }
 poc-domain = { workspace = true }

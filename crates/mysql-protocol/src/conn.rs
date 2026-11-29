@@ -1440,6 +1440,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static, H: SessionHandler> Conn
                     .ok_or_else(|| SqlError::unknown_stmt(id, "stmt_reset"))?;
                 stmt.long_data.iter_mut().for_each(|d| *d = None);
                 stmt.last_params.clear();
+                self.handler.reset_stmt(id);
                 self.write_ok(&OkInfo::default()).await
             }
             command::SET_OPTION => {

@@ -4,8 +4,7 @@
 //! by VS1-14: the session calls them before `Compile` (spec `specs/D05.3-session/spec.md`
 //! §2.4). The executors of the file come with VS1-35.
 //!
-//! Not ported here, each the business of another block (spec §2.4): the session memory and
-//! disk trackers and the OOM action (`SessionVars.MemTracker`, A1), the ANALYZE tracker
+//! Not ported here, each the business of another block (spec §2.4): the ANALYZE tracker
 //! (ANALYZE is delegated to Go TiDB), the SQL digest of an `EXECUTE`'s statement (not
 //! computed, `parser.NormalizeDigest`), Top SQL and pprof labels (D14.2), the index usage collector (D11.2), the CTE / union-scan maps (their
 //! executors are not ported: nothing to clear), and the plan cache switches (D13.1). Statements outside the
@@ -591,6 +590,7 @@ pub fn reset_context_of_stmt(
     text: &str,
 ) -> Result<(), Error> {
     // log-skip: ResetContextOfStmt:925 panics are caught at the task boundary (M-PANIC)
+    let log_hook = ctx.mem_exceed_log_hook();
     let killer = ctx.sql_killer();
     let vars = ctx.get_session_vars_mut();
     let restore: Vec<(String, String)> = vars
@@ -641,7 +641,17 @@ pub fn reset_context_of_stmt(
 
     sc.sysdate_is_now = vars.sysdate_is_now;
 
-    // vars.MemTracker / vars.DiskTracker: the session trackers are A1's (not in SessionVars).
+    let _ = vars.mem_root.detach();
+    vars.mem_root.unbind_actions();
+    vars.mem_root.set_bytes_limit(vars.mem_quota_query);
+    vars.mem_root.reset_max_consumed();
+    let _ = vars.disk_root.detach();
+    vars.disk_root.reset_max_consumed();
+    vars.mem_root
+        .session_id
+        .store(vars.connection_id, Ordering::SeqCst);
+    vars.mem_root.set_killer(Some(Arc::clone(&killer)));
+    vars.disk_root.set_killer(Some(Arc::clone(&killer)));
     killer.reset();
     killer.conn_id.store(vars.connection_id, Ordering::SeqCst);
 
@@ -652,9 +662,54 @@ pub fn reset_context_of_stmt(
         _ => None,
     };
     sc.init_mem_tracker(LabelForSQLText, -1);
-    // The OOM action (variable.OOMAction) and sc.MemTracker.AttachTo(vars.MemTracker): A1.
+    let oom_action = tidb_sessionctx::variable::tidb_vars::OOMAction.load();
+    if oom_action.eq_ignore_ascii_case(tidb_sessionctx::variable::OOMActionCancel) {
+        let action =
+            tidb_memory::action::PanicOnExceed::new(vars.mem_root.killer(), vars.connection_id);
+        action.set_log_hook(log_hook);
+        vars.mem_root.set_action_on_exceed(Some(action));
+    } else {
+        let action = tidb_memory::action::LogOnExceed::new(vars.connection_id);
+        action.set_log_hook(log_hook);
+        vars.mem_root.set_action_on_exceed(Some(action));
+    }
+    if let Some(stmt_mem) = &sc.mem_tracker {
+        stmt_mem
+            .session_id
+            .store(vars.connection_id, Ordering::SeqCst);
+        let _ = stmt_mem.attach_to(&vars.mem_root);
+    }
     sc.init_disk_tracker(LabelForSQLText, -1);
-    // EnableTmpStorageOnOOM: the disk tracker is attached to the session's (A1).
+    if tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(Ordering::SeqCst)
+        && let Some(stmt_disk) = &sc.disk_tracker
+    {
+        let _ = stmt_disk.attach_to(&vars.disk_root);
+    }
+
+    // Guard early returns inside reset_context_of_stmt before `vars.set_stmt_ctx(sc_arc)` so
+    // `mem_root.children` / `disk_root.children` never leak strong `Arc<Tracker>` references.
+    struct ResetTrackerGuard {
+        mem: Option<Arc<Tracker>>,
+        disk: Option<Arc<Tracker>>,
+        armed: bool,
+    }
+    impl Drop for ResetTrackerGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Some(t) = &self.mem {
+                    let _ = t.detach_without_resetting_killer();
+                }
+                if let Some(t) = &self.disk {
+                    let _ = t.detach_without_resetting_killer();
+                }
+            }
+        }
+    }
+    let mut tracker_guard = ResetTrackerGuard {
+        mem: sc.mem_tracker.clone(),
+        disk: sc.disk_tracker.clone(),
+        armed: true,
+    };
 
     // EXECUTE: Go's second GetPreparedStmt finds the same statement. `isWeakConsistencyRead`
     // of the EXECUTE node reads the statement again (planner IsReadOnly), so it is evaluated
@@ -819,6 +874,7 @@ pub fn reset_context_of_stmt(
     vars.sys_error_count = err_count;
     vars.sys_warning_count = warn_count;
     vars.exchange_chunk_status();
+    tracker_guard.armed = false;
     vars.set_stmt_ctx(sc_arc);
     vars.prev_found_in_plan_cache = vars.found_in_plan_cache;
     vars.found_in_plan_cache = false;

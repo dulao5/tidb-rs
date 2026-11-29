@@ -30,6 +30,7 @@ pub mod exec_result;
 pub mod expensive_query;
 pub mod glue;
 pub mod metrics;
+pub mod server_memory_limit;
 pub mod session;
 pub mod sessionexpr;
 pub mod tidb;

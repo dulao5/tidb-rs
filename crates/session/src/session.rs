@@ -37,7 +37,9 @@ use tidb_planner::core::plan_cache_utils::{
     PlanCacheStmt, PlanCacheStmtRef, get_prepared_stmt, session_plan_cache_key,
 };
 use tidb_runtime::cancel::KillCancel;
-use tidb_sessionctx::session_mgr::{OOMAlarmVariablesInfo, ProcessInfo, SessionManager};
+use tidb_sessionctx::session_mgr::{
+    AtomicUnixTime, OOMAlarmVariablesInfo, ProcessInfo, SessionManager,
+};
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_sessionctx::variable::session_methods::prepare_dedup_cache_key;
 use tidb_sessionctx::variable::session_state::TxnInfoSchema;
@@ -836,9 +838,10 @@ impl SessionCore {
         let vars = &self.sctx.vars;
         let sc = vars.stmt_ctx_arc();
         let mut cur_txn_start_ts = 0;
-        let cur_txn_create_time = None;
+        let mut cur_txn_create_time = None;
         if command != tidb_base::mysql::ComSleep || vars.in_txn() {
             cur_txn_start_ts = vars.state.txn_ctx.start_ts;
+            cur_txn_create_time = vars.state.txn_ctx.create_time;
         }
         if vars.snapshot_ts != 0 {
             cur_txn_start_ts = vars.snapshot_ts;
@@ -848,6 +851,7 @@ impl SessionCore {
         } else {
             Some(Arc::clone(&vars.sql_cpu_usages))
         };
+        let stats_info = format_stats_info(self.sctx.current_plan.as_ref());
         let old_pi = self.sctx.process_info.load();
         let time = match old_pi.as_deref() {
             Some(old) if old.info == sql && old.command == command => old.time,
@@ -890,25 +894,72 @@ impl SessionCore {
             resource_group_name: sc.resource_group_name.clone(),
             cur_txn_start_ts,
             cur_txn_create_time,
-            expensive_log_time: None,
-            expensive_txn_log_time: old_pi
-                .as_deref()
-                .filter(|old| old.cur_txn_start_ts != 0 && old.cur_txn_start_ts == cur_txn_start_ts)
-                .and_then(|old| old.expensive_txn_log_time),
+            expensive_log_time: AtomicUnixTime::none(),
+            expensive_txn_log_time: AtomicUnixTime::from_option(
+                old_pi
+                    .as_deref()
+                    .filter(|old| {
+                        old.cur_txn_start_ts != 0 && old.cur_txn_start_ts == cur_txn_start_ts
+                    })
+                    .and_then(|old| old.expensive_txn_log_time.load()),
+            ),
             // Keep vars.stmt_ctx unshared (strong_count == 1) so Compiler/PlanBuilder/ExecStmt
             // can continue calling vars.stmt_ctx_mut().
             stmt_ctx: None,
-            mem_tracker: sc.mem_tracker.clone(),
-            disk_tracker: sc.disk_tracker.clone(),
+            mem_tracker: Some(Arc::clone(&vars.mem_root)),
+            disk_tracker: Some(Arc::clone(&vars.disk_root)),
             sql_cpu_usage,
             runtime_stats_coll: sc.runtime_stats_coll.clone(),
-            table_ids: Vec::new(),
-            index_names: Vec::new(),
-            stats_info: String::new(),
+            sync_exec_details: Some(Arc::clone(&sc.sync_exec_details)),
+            in_restricted_sql: sc.in_restricted_sql,
+            affected_rows: sc.affected_rows(),
+            table_ids: sc.table_ids.clone(),
+            index_names: sc.index_names.clone(),
+            stats_info,
             oom_alarm_variables_info,
         };
+        if command == tidb_base::mysql::ComSleep {
+            self.sctx.current_plan = None;
+        }
         self.sctx.process_info.store(Some(Arc::new(pi)));
     }
+}
+
+/// Formats `plannercore.GetStatsInfo(plan)` into Go's `GenLogFields` `stats` string
+/// (`table:pseudo` when version == 0, else `table:<version>`, comma-separated).
+// go-part: pkg/planner/core/util.go GetStatsInfo + pkg/util/util.go GenLogFields
+fn format_stats_info(plan: Option<&Plan>) -> String {
+    let Some(plan) = plan else {
+        return String::new();
+    };
+    let mut stats_infos = HashMap::new();
+    let collect_ok =
+        tidb_base::panic_guard::catch_unwind_silent(std::panic::AssertUnwindSafe(|| {
+            tidb_planner::core::physical_plans::collect_plan_stats_version(
+                plan.as_ref(),
+                &mut stats_infos,
+            );
+        }))
+        .is_ok();
+    if !collect_ok || stats_infos.is_empty() {
+        return String::new();
+    }
+    let mut entries: Vec<(&String, &u64)> = stats_infos.iter().collect();
+    entries.sort_unstable_by_key(|(a, _)| *a);
+    let mut buf = String::new();
+    for (i, (k, v)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            buf.push(',');
+        }
+        buf.push_str(k);
+        buf.push(':');
+        if *v == 0 {
+            buf.push_str("pseudo");
+        } else {
+            buf.push_str(&v.to_string());
+        }
+    }
+    buf
 }
 
 /// The getters of the session's contexts and of the server's objects that blocks not ported
@@ -933,11 +984,7 @@ impl SessionCore {
                 enable_chunk_rpc: vars.enable_chunk_rpc,
                 original_sql: sc.original_sql.clone(),
                 kv_vars: self.sctx.copr_vars(),
-                // glue: A1 session-tracker gap (same as D12.3): the new stack has no session
-                // tracker yet, so this passes the statement tracker (limit -1); CopIterator's
-                // rate-limit OOM action does not fire under tidb_enable_rate_limit_action=ON
-                // until A1 session tracker wiring lands (D07.3 spec §7 item 18).
-                session_mem_tracker: sc.mem_tracker.clone(),
+                session_mem_tracker: Some(Arc::clone(&vars.mem_root)),
                 location: sc.time_zone(),
                 runtime_stats_coll: sc.runtime_stats_coll.clone(),
                 sql_killer: Some(Arc::clone(&self.sctx.killer)),
@@ -1095,6 +1142,7 @@ impl SessionCore {
         let mut updated = (*old).clone();
         let vars = &self.sctx.vars;
         updated.cur_txn_start_ts = vars.state.txn_ctx.start_ts;
+        updated.cur_txn_create_time = vars.state.txn_ctx.create_time;
         if vars.snapshot_ts != 0 {
             updated.cur_txn_start_ts = vars.snapshot_ts;
         }
@@ -1129,6 +1177,13 @@ impl SessionContext for SessionCore {
     // glue: SessionManager accessor for KILL execution (N0 inversion)
     fn session_manager(&self) -> Option<Arc<dyn SessionManager>> {
         self.sctx.session_manager.clone()
+    }
+    // glue: ExpensiveQueryHandle.LogOnQueryExceedMemQuota hook on SessionContext (N0 rank 14)
+    fn mem_exceed_log_hook(&self) -> Option<tidb_memory::action::LogHook> {
+        let sm = self.sctx.session_manager.clone();
+        Some(Arc::new(move |conn_id| {
+            crate::expensive_query::log_on_query_exceed_mem_quota_with_sm(sm.as_deref(), conn_id);
+        }))
     }
     // glue: interface method sessiontxn.TxnManager.GetStmtReadTS
     fn get_stmt_read_ts(&mut self) -> BoxFuture<'_, Result<u64, Error>> {
@@ -1409,7 +1464,8 @@ impl Session {
         let mut vars = SessionVars::new(global);
         let killer = SqlKiller::new();
         killer.conn_id.store(vars.connection_id, Ordering::SeqCst);
-        let kill_cancel = KillCancel::new(killer.signal_handle());
+        vars.mem_root.set_killer(Some(Arc::clone(&killer)));
+        let kill_cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
         {
             let notify_kill = kill_cancel.clone();
             killer.set_on_kill(Some(Box::new(move || notify_kill.notify())));
@@ -1566,6 +1622,11 @@ impl Session {
         killer
             .conn_id
             .store(self.core.sctx.vars.connection_id, Ordering::SeqCst);
+        self.core
+            .sctx
+            .vars
+            .mem_root
+            .set_killer(Some(Arc::clone(&killer)));
         self.core.sctx.killer = killer;
         self.core.sctx.kill_cancel = kill_cancel;
         self.core.sctx.session_manager = session_manager;
@@ -1613,6 +1674,7 @@ impl Session {
         scope: tidb_executor::simple::StatementScope,
     ) -> Result<(), Error> {
         tidb_executor::select::reset_context_of_stmt(&mut self.core, stmt, sql)?;
+        let _guard = StmtTrackerGuard::new(self.core.sctx.vars.stmt_ctx_arc());
         let cache = self.core.sctx.instance_plan_cache.clone();
         tidb_executor::simple::execute_admin_flush_plan_cache(
             &mut self.core.sctx.vars,
@@ -1687,11 +1749,9 @@ impl Session {
         self.core.sctx.rollback_txn_state_in(true);
         self.core.txn_manager.on_txn_end(&self.core.sctx);
         self.core.sctx.vars.withdraw_all_prepared_stmt();
-        self.core
-            .sctx
-            .vars
-            .stmt_ctx()
-            .detach_without_resetting_killer();
+        self.core.sctx.vars.stmt_ctx().detach_mem_disk_tracker();
+        let _ = self.core.sctx.vars.mem_root.detach();
+        let _ = self.core.sctx.vars.disk_root.detach();
         self.core.sctx.process_info.store(None);
         // stmtStats.SetFinished: D14.2. ClearDiskFullOpt: write option.
     }
@@ -1728,13 +1788,28 @@ impl Session {
         // defer OnStmtEnd / tracker detach on early return or future drop before RecordSet handoff.
         let mut guard = OnStmtEnd {
             se: self,
-            detach_tracker: true,
+            detach_mode: TrackerDetachMode::Full,
         };
-        validate_statement_in_txn(&guard.se.core.sctx.vars, &stmt_node)?;
-        validate_statement_read_only_in_staleness(&guard.se.core.sctx.vars, &stmt_node)?;
+        if let Err(err) = validate_statement_in_txn(&guard.se.core.sctx.vars, &stmt_node) {
+            if tidb_base::blocked::blocked_by(&err).is_some() {
+                guard.detach_mode = TrackerDetachMode::KeepKiller;
+            }
+            return Err(err);
+        }
+        if let Err(err) =
+            validate_statement_read_only_in_staleness(&guard.se.core.sctx.vars, &stmt_node)
+        {
+            if tidb_base::blocked::blocked_by(&err).is_some() {
+                guard.detach_mode = TrackerDetachMode::KeepKiller;
+            }
+            return Err(err);
+        }
 
         // Uncorrelated subqueries will execute once when building plan, so we reset process
-        // info before building plan.
+        // info before building plan. Match Go `session.go:2082` (`stmtNode.Text()`, which is
+        // empty for binary `COM_STMT_EXECUTE`): `ExecStmt::exec` / `point_get` later updates
+        // `ProcessInfo` with the unpacked SQL text and `max_execution_time`, resetting `pi.time`
+        // so planning time is not charged to execution time.
         guard.se.core.sctx.current_plan = None; // reset current plan
         guard
             .se
@@ -1742,9 +1817,16 @@ impl Session {
             .set_process_info(text, SystemTime::now(), cmd_byte, 0);
         guard.se.core.sctx.txn.on_stmt_start(&digest);
         let res = guard.se.execute_stmt_started(stmt_node).await;
-        if let Ok(Some(_)) = &res {
-            // Ownership of closing/detaching the tracker transfers to the open RecordSet.
-            guard.detach_tracker = false;
+        match &res {
+            Ok(Some(_)) => {
+                // Ownership of closing/detaching the tracker transfers to the open RecordSet.
+                guard.detach_mode = TrackerDetachMode::Skip;
+            }
+            Err(err) if tidb_base::blocked::blocked_by(err).is_some() => {
+                // Preserve any in-flight SqlKiller signal for legal Blocked router fallback.
+                guard.detach_mode = TrackerDetachMode::KeepKiller;
+            }
+            _ => {}
         }
         res
     }
@@ -2030,7 +2112,13 @@ impl Session {
         let res = prepare_exec.next(core);
         // Rollback even if err is nil.
         core.rollback_on_error();
-        core.sctx.vars.stmt_ctx().detach_without_resetting_killer();
+        let mut tracker_guard = StmtTrackerGuard::new(core.sctx.vars.stmt_ctx_arc());
+        if let Err(err) = &res
+            && tidb_base::blocked::blocked_by(err).is_some()
+        {
+            tracker_guard.keep_killer();
+        }
+        drop(tracker_guard);
         res?;
 
         // Store the result in the dedup cache for future Prepares of the same SQL
@@ -2160,11 +2248,54 @@ pub enum ResolvedStmt<'a> {
     Prepared(PlanCacheStmtRef),
 }
 
+/// RAII guard detaching a statement's memory and disk trackers from the session root on drop.
+///
+/// `mem_root.children` / `disk_root.children` hold strong `Arc<Tracker>` references, so
+/// dropping a `StatementContext` never auto-detaches; this guard guarantees zero leaks on early
+/// returns, errors, or async future drops.
+pub(crate) struct StmtTrackerGuard {
+    stmt_ctx: Arc<tidb_sessionctx::stmtctx::StatementContext>,
+    mode: TrackerDetachMode,
+}
+
+impl StmtTrackerGuard {
+    pub(crate) fn new(stmt_ctx: Arc<tidb_sessionctx::stmtctx::StatementContext>) -> Self {
+        Self {
+            stmt_ctx,
+            mode: TrackerDetachMode::Full,
+        }
+    }
+
+    pub(crate) fn keep_killer(&mut self) {
+        self.mode = TrackerDetachMode::KeepKiller;
+    }
+}
+
+impl Drop for StmtTrackerGuard {
+    fn drop(&mut self) {
+        match self.mode {
+            TrackerDetachMode::Skip => {}
+            TrackerDetachMode::Full => self.stmt_ctx.detach_mem_disk_tracker(),
+            TrackerDetachMode::KeepKiller => self.stmt_ctx.detach_without_resetting_killer(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackerDetachMode {
+    /// Detachment ownership transferred to an open `RecordSet`.
+    Skip,
+    /// Full Go `DetachMemDiskTracker` (detaches from session root and resets `SqlKiller`).
+    Full,
+    /// Detach without resetting `SqlKiller` (legal `Blocked` fallback preserves in-flight KILL).
+    KeepKiller,
+}
+
 /// The deferred `OnStmtEnd`s of `ExecuteStmt` (Go: `defer s.txn.onStmtEnd()`, `defer
 /// sessiontxn.GetTxnManager(s).OnStmtEnd()`, plus tracker detach on early return / drop).
 struct OnStmtEnd<'a> {
     se: &'a mut Session,
-    detach_tracker: bool,
+    detach_mode: TrackerDetachMode,
 }
 
 impl Drop for OnStmtEnd<'_> {
@@ -2172,13 +2303,19 @@ impl Drop for OnStmtEnd<'_> {
     fn drop(&mut self) {
         self.se.core.sctx.txn.on_stmt_end();
         self.se.core.txn_manager.on_stmt_end();
-        if self.detach_tracker {
-            self.se
-                .core
-                .sctx
-                .vars
-                .stmt_ctx()
-                .detach_without_resetting_killer();
+        match self.detach_mode {
+            TrackerDetachMode::Skip => {}
+            TrackerDetachMode::Full => {
+                self.se.core.sctx.vars.stmt_ctx().detach_mem_disk_tracker();
+            }
+            TrackerDetachMode::KeepKiller => {
+                self.se
+                    .core
+                    .sctx
+                    .vars
+                    .stmt_ctx()
+                    .detach_without_resetting_killer();
+            }
         }
     }
 }

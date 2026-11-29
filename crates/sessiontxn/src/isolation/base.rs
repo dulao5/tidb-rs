@@ -141,6 +141,7 @@ impl BaseTxnContextProvider {
         self.info_schema = Some(is.clone());
         let vars = sctx.get_session_vars_mut();
         let mut txn_ctx = TransactionContext::default();
+        txn_ctx.create_time = Some(std::time::SystemTime::now());
         txn_ctx.info_schema = Some(TxnInfoSchema(is));
         txn_ctx.txn_scope = vars.check_and_get_txn_scope();
         self.on_initialize_txn_ctx(&mut txn_ctx);

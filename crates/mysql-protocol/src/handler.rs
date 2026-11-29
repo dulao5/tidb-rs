@@ -216,6 +216,9 @@ pub trait SessionHandler: Send + 'static {
 
     /// Updates `ProcessInfo` at command completion (`command::SLEEP`).
     fn set_process_info_command(&mut self, _sql: &str, _command: u8) {}
+
+    /// Notification that `COM_STMT_RESET` was processed for `stmt_id`.
+    fn reset_stmt(&mut self, _stmt_id: u32) {}
 }
 
 /// Creates sessions and looks up accounts. Shared by all connections.

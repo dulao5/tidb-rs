@@ -79,36 +79,56 @@ struct Inner {
 impl PrivilegeSync {
     /// Performs the initial load of `mysql.*` privilege tables from TiKV (failing fast on error)
     /// and starts the background etcd `/tidb/privilege` + `/tidb/sysvars` watchers and periodic
-    /// refresh loops.
+    /// refresh loops on the current Tokio runtime.
+    ///
+    /// Production callers should prefer [`PrivilegeSync::start_on`] with
+    /// `ControlRuntime::handle()`.
     pub async fn start(kv: KvClient, pd_endpoints: Vec<String>) -> Result<Self> {
-        let initial = load_privileges_from_kv(&kv).await?;
-        let handle = Arc::new(Handle::new(initial));
-        let (stop, _) = tokio::sync::watch::channel(false);
-        let has_etcd = !pd_endpoints.is_empty();
-        let inner = Arc::new(Inner {
-            kv,
-            handle,
-            reload_lock: tokio::sync::Mutex::new(()),
-            reset_tick: Notify::new(),
-            reset_sysvar_tick: Notify::new(),
-            stop,
-        });
-        if has_etcd {
-            tokio::spawn(inner.clone().watch_loop(pd_endpoints));
-        }
-        let tick = if has_etcd {
-            PRIVILEGE_REFRESH_TICK_WITH_ETCD
-        } else {
-            PRIVILEGE_REFRESH_TICK_NO_ETCD
-        };
-        tokio::spawn(inner.clone().periodic_refresh_loop(tick));
-        tokio::spawn(
-            inner
-                .clone()
-                .periodic_sysvar_refresh_loop(SYS_VAR_CACHE_PERIOD),
-        );
-        tidb_base::log_info!("cluster privilege cache loaded from mysql.*");
-        Ok(Self { inner })
+        Self::start_on(kv, pd_endpoints, tokio::runtime::Handle::current()).await
+    }
+
+    /// Performs the initial load of `mysql.*` privilege tables from TiKV (failing fast on error)
+    /// and spawns the background etcd `/tidb/privilege` + `/tidb/sysvars` watchers and periodic
+    /// refresh loops explicitly onto `ctrl_handle` (`#474 R-5`, `#542 Part 4`).
+    pub async fn start_on(
+        kv: KvClient,
+        pd_endpoints: Vec<String>,
+        ctrl_handle: tokio::runtime::Handle,
+    ) -> Result<Self> {
+        let handle_for_tasks = ctrl_handle.clone();
+        ctrl_handle
+            .spawn(async move {
+                let initial = load_privileges_from_kv(&kv).await?;
+                let handle = Arc::new(Handle::new(initial));
+                let (stop, _) = tokio::sync::watch::channel(false);
+                let has_etcd = !pd_endpoints.is_empty();
+                let inner = Arc::new(Inner {
+                    kv,
+                    handle,
+                    reload_lock: tokio::sync::Mutex::new(()),
+                    reset_tick: Notify::new(),
+                    reset_sysvar_tick: Notify::new(),
+                    stop,
+                });
+                if has_etcd {
+                    handle_for_tasks.spawn(inner.clone().watch_loop(pd_endpoints));
+                }
+                let tick = if has_etcd {
+                    PRIVILEGE_REFRESH_TICK_WITH_ETCD
+                } else {
+                    PRIVILEGE_REFRESH_TICK_NO_ETCD
+                };
+                handle_for_tasks.spawn(inner.clone().periodic_refresh_loop(tick));
+                handle_for_tasks.spawn(
+                    inner
+                        .clone()
+                        .periodic_sysvar_refresh_loop(SYS_VAR_CACHE_PERIOD),
+                );
+                tidb_base::log_info!("cluster privilege cache loaded from mysql.*");
+                Ok(Self { inner })
+            })
+            .await
+            .map_err(|e| Error::Other(format!("privilege sync startup task failed: {e}")))?
     }
 
     /// Returns the live lock-free [`Handle`] shared by all sessions.

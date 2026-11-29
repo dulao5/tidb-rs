@@ -483,6 +483,16 @@ impl ServerIdLease {
         }
     }
 
+    /// Spawns [`Self::run_keeper`] explicitly onto `ctrl_handle` (`#474 R-5`, `#542 Part 4`).
+    pub fn spawn_keeper_on(
+        self: Arc<Self>,
+        ctrl_handle: &tokio::runtime::Handle,
+        stop: tokio::sync::watch::Receiver<bool>,
+        on_restored: Arc<dyn Fn() + Send + Sync>,
+    ) -> tokio::task::JoinHandle<()> {
+        ctrl_handle.spawn(self.run_keeper(stop, on_restored))
+    }
+
     /// Runs Go's `serverIDKeeper` loop until `stop` transitions to `true`.
     // go: Domain.serverIDKeeper L2 (no panic recover loop; republishes ServerInfo via callback)
     pub async fn run_keeper(

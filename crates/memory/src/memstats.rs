@@ -7,7 +7,7 @@
 //! | Go `runtime.MemStats` | jemalloc | Meaning |
 //! |---|---|---|
 //! | `HeapAlloc` | `stats.allocated` | bytes in live allocations |
-//! | `HeapInuse` | `stats.active` | bytes in active pages (≥ allocated) |
+//! | `HeapInuse` | `stats.allocated` | live allocated heap bytes (drops immediately on free, unlike `resident`/`active` retained pages) |
 //! | `HeapSys` | `stats.mapped` | bytes mapped from the OS for the heap |
 //! | `Sys` | `stats.resident` | resident bytes of the allocator |
 //!
@@ -41,19 +41,19 @@ pub struct MemStats {
 /// Go `globalMstats`.
 #[derive(Debug)]
 struct GlobalMstats {
-    #[allow(dead_code)]
     ts: Instant,
     m: MemStats,
 }
 
 static stats: ArcSwapOption<GlobalMstats> = ArcSwapOption::const_empty();
 
-/// The cached heap statistics, read once if never read (Go `ReadMemStats`).
+/// The cached heap statistics, refreshed when older than [`ReadMemInterval`] (300ms) or
+/// never read (Go `ReadMemStats` + domain `ReadMemInterval` cadence).
 // go: ReadMemStats L1
 pub fn read_mem_stats() -> MemStats {
     match stats.load().as_ref() {
-        Some(s) => s.m,
-        None => force_read_mem_stats(),
+        Some(s) if s.ts.elapsed() < ReadMemInterval => s.m,
+        _ => force_read_mem_stats(),
     }
 }
 
@@ -74,10 +74,33 @@ fn jemalloc_stats() -> MemStats {
     use tikv_jemalloc_ctl::stats as js;
     let _ = epoch::advance();
     let read = |r: tikv_jemalloc_ctl::Result<usize>| r.map(|v| v as u64).unwrap_or(0);
+    let allocated = read(js::allocated::read());
     MemStats {
-        heap_alloc: read(js::allocated::read()),
-        heap_inuse: read(js::active::read()),
+        heap_alloc: allocated,
+        heap_inuse: allocated,
         heap_sys: read(js::mapped::read()),
         sys: read(js::resident::read()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_mem_stats_refreshes_after_read_mem_interval() {
+        let _ = force_read_mem_stats();
+        let ts1 = stats.load().as_ref().expect("cached").ts;
+        let _ = read_mem_stats();
+        let ts2 = stats.load().as_ref().expect("cached").ts;
+        assert_eq!(ts1, ts2, "must reuse cached stats within 300ms TTL");
+
+        std::thread::sleep(ReadMemInterval + Duration::from_millis(25));
+        let _ = read_mem_stats();
+        let ts3 = stats.load().as_ref().expect("cached").ts;
+        assert!(
+            ts3 > ts1,
+            "read_mem_stats must refresh after ReadMemInterval (300ms)"
+        );
     }
 }

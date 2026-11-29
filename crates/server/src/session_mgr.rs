@@ -46,7 +46,7 @@ impl ConnControl {
     pub fn new(conn_id: u64) -> Arc<Self> {
         let killer = SqlKiller::new();
         killer.conn_id.store(conn_id, Ordering::SeqCst);
-        let kill_cancel = KillCancel::new(killer.signal_handle());
+        let kill_cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
         {
             let notify = kill_cancel.clone();
             killer.set_on_kill(Some(Box::new(move || notify.notify())));

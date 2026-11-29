@@ -12,14 +12,17 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::SeqCst;
 
 use tokio::sync::watch;
 
-/// Session-level, resettable cancellation token bound to `SqlKiller.signal`.
+/// Session-level, resettable cancellation token bound to `SqlKiller.signal` (and optionally
+/// `SqlKiller.conn_id` so lower store/coprocessor layers format `[conn=<id>]` on `8175`/`8176`).
 #[derive(Clone, Debug)]
 pub struct KillCancel {
     signal: Arc<AtomicU32>,
+    conn_id: Option<Arc<AtomicU64>>,
     notify_tx: Arc<watch::Sender<u64>>,
 }
 
@@ -37,8 +40,28 @@ impl KillCancel {
         let (tx, _) = watch::channel(0u64);
         Self {
             signal,
+            conn_id: None,
             notify_tx: Arc::new(tx),
         }
+    }
+
+    /// Creates a `KillCancel` bound to both `signal` (`killer.signal_handle()`) and
+    /// `conn_id` (`killer.conn_id_handle()`).
+    // glue: N3 §3.3 item 2 (carry live session ConnID into store cancellation errors)
+    pub fn with_conn_id(signal: Arc<AtomicU32>, conn_id: Arc<AtomicU64>) -> Self {
+        let (tx, _) = watch::channel(0u64);
+        Self {
+            signal,
+            conn_id: Some(conn_id),
+            notify_tx: Arc::new(tx),
+        }
+    }
+
+    /// Returns the bound session connection ID, if attached.
+    // glue: N3 §3.3 item 2
+    #[inline]
+    pub fn conn_id(&self) -> Option<u64> {
+        self.conn_id.as_ref().map(|c| c.load(SeqCst))
     }
 
     /// Returns true when the underlying `SqlKiller` signal is non-zero.
