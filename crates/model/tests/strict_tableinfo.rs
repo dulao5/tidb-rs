@@ -17,8 +17,8 @@ fn real_v858_tableinfo_fixtures_pass_strict_decode_with_zero_warnings() {
     files.sort();
     assert_eq!(
         files.len(),
-        10,
-        "expected 10 real TiDB v8.5.8 JSON fixtures"
+        23,
+        "expected 23 real TiDB v8.5.8 JSON fixtures (11 core systables + 12 full-feature tables)"
     );
 
     for path in files {
@@ -234,4 +234,67 @@ fn strict_decode_rejects_nonzero_unknown_fields_in_partition_and_view() {
         .unmarshal_json_strict(&serde_json::to_vec(&view).unwrap())
         .unwrap_err();
     assert!(err.to_string().contains("NewDefinerAttr"), "{err}");
+
+    // Negative strict-JSON tests for PolicyRefInfo.name (table-level AND partition.definitions[]).
+    let placement_base: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "vectors/v8.5.8/real_tableinfo/v858_test_t_placement.json"
+    ))
+    .unwrap();
+
+    let mut tbl_policy = placement_base.clone();
+    tbl_policy["policy_ref_info"]["name"]
+        .as_object_mut()
+        .unwrap()
+        .insert("TablePolicyExt".into(), serde_json::json!(1));
+    let mut tp = TableInfo::default();
+    let err = tp
+        .unmarshal_json_strict(&serde_json::to_vec(&tbl_policy).unwrap())
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("policy_ref_info.name.TablePolicyExt"),
+        "{err}"
+    );
+
+    let mut part_policy = placement_base;
+    part_policy["partition"]["definitions"][0]["policy_ref_info"]["name"]
+        .as_object_mut()
+        .unwrap()
+        .insert("PartPolicyExt".into(), serde_json::json!("v9"));
+    let mut pp = TableInfo::default();
+    let err = pp
+        .unmarshal_json_strict(&serde_json::to_vec(&part_policy).unwrap())
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("partition.definitions.policy_ref_info.name.PartPolicyExt"),
+        "{err}"
+    );
+}
+
+#[test]
+fn strict_decode_checks_stats_options_column_list_leaf_cistr() {
+    let mut t = TableInfo {
+        id: 201,
+        name: tidb_parser::model::CIStr::new("t_stats"),
+        version: 5,
+        stats_options: Some(Box::new(tidb_model::StatsOptions {
+            column_list: Some(vec![tidb_parser::model::CIStr::new("a")]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let mut v: serde_json::Value = serde_json::from_str(&t.marshal_json().unwrap()).unwrap();
+    v["stats_options"]["column_list"][0]
+        .as_object_mut()
+        .unwrap()
+        .insert("StatsColExt".into(), serde_json::json!(true));
+    let err = t
+        .unmarshal_json_strict(&serde_json::to_vec(&v).unwrap())
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("stats_options.column_list.StatsColExt"),
+        "{err}"
+    );
 }

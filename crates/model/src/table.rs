@@ -1042,6 +1042,22 @@ fn check_field_type_field(
     d.check_raw_object(val, &tidb_parser::types::FieldType::JSON_NAMES, &path);
 }
 
+fn check_policy_ref_strict(
+    d: &mut tidb_base::gostd::json::Decoder,
+    members: &[(String, tidb_base::gostd::json::Raw)],
+    prefix: &[&'static str],
+) {
+    let Some(tidb_base::gostd::json::Raw::Object(prm, _)) =
+        find_json_member(members, "policy_ref_info")
+    else {
+        return;
+    };
+    let mut path = Vec::with_capacity(prefix.len() + 1);
+    path.extend_from_slice(prefix);
+    path.push("policy_ref_info");
+    check_cistr_field(d, prm, "name", &path);
+}
+
 fn check_partition_defs_leaf_objects(
     d: &mut tidb_base::gostd::json::Decoder,
     part_members: &[(String, tidb_base::gostd::json::Raw)],
@@ -1054,6 +1070,7 @@ fn check_partition_defs_leaf_objects(
     for def in defs {
         if let tidb_base::gostd::json::Raw::Object(dm, _) = def {
             check_cistr_field(d, dm, "name", &["partition", field]);
+            check_policy_ref_strict(d, dm, &["partition", field]);
         }
     }
 }
@@ -1069,6 +1086,7 @@ fn check_table_info_leaf_objects_strict(
         return;
     };
     check_cistr_field(d, members, "name", &[]);
+    check_policy_ref_strict(d, members, &[]);
 
     if let Some(Raw::Array(cols, _)) = find_json_member(members, "cols") {
         for col in cols {
