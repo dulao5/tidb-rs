@@ -25,11 +25,11 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ---
 
-## 待决策跟踪（实施阻塞前确认）
+## 负责人已决事项（`approver: zhigang-du`, 2026-11-29）
 
-- [ ] **D03.1-D1**：只读节点处理 `FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME` 策略（建议 `(a)` 保持 fail-closed `1045`；若选 `(b)` 则只读跳过写计次并登记兼容文档）
-- [ ] **D03.1-D2**：`2a` 统一 `caching_sha2_password` & `tidb_sm3_password` 非空密码通道（建议 `(a)` 统一允许 TLS 或 Unix socket，更新 `D04.1 §6.2 #8`）；`2b` LDAP 延后不引外部库（建议 `(a)`）；`2c` `tidb_auth_token` 复用 `ring` 而对 `ES512`（P-521）fail-closed（建议 `(a)`）
-- [ ] **D03.1-D3**：`3a` 将 `--auto-tls` 默认对齐改为 `false`（`#473`）并确认 `auto-tls` 用 `rcgen` ECDSA P-256（忽略 `rsa-key-size`，建议 `(a)`）；`3b` 确认接受 `rustls` TLS 1.2 仅含 AEAD + ECDHE 套件的长期安全差异（建议 `(a)`）
-- [ ] **D03.1-D4**：`tidb_session_token` 与 `EncodeSessionStates`/`DecodeSessionStates` 推迟至 `ADR 0009 Mode 1/4` + `D12.12` 一并启用（建议 `(a)`，若选 `(b)` 则 Part 2b/2d 目标调整为 `256/301`）
-- [ ] **D03.1-D5**：Part 2e Zstd 外部依赖选型（§9.1(d)，`Cargo.lock` 尚无 zstd 库）：`(a)`（推荐）批准 Part 2e 引入 `zstd` 依赖交付完整 `zlib` + `zstd`；或 `(b)` 先仅交付零新依赖的 `zlib` 压缩并延后 `zstd`
-- [ ] **D03.1-D6**：`COM_SHUTDOWN` / `SHUTDOWN` 在只读节点上的语义：`(a)`（推荐）校验 `ShutdownPriv` 后触发当前只读节点本地优雅停机（对齐 Go `executeShutdown`）；或 `(b)` 只读节点直接拒绝（`1290`/不支持）并登记 §6 差异
+- [x] **D03.1-D1**：选 `(a)` — 配置了 `FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME` 的账号在只读节点保持 fail-closed `1045`
+- [x] **D03.1-D2**：`2a` 选 `(a)`（统一 `caching_sha2_password` & `tidb_sm3_password` 非空密码允许 TLS 或 Unix socket，拒绝普通 TCP，登记 `R39` 并同步更新 `D04.1 §6.2 #8`）；`2b` 选 `(a)`（LDAP 延后不引外部库）；`2c` 选 `(a)`（`tidb_auth_token` 复用 `ring`，`ES512` fail-closed，登记 `R40`）
+- [x] **D03.1-D3**：`3a` 选 `(a)`（`--auto-tls` 默认改为 `false` 解决 `#473`，自签证书沿用 `rcgen` ECDSA P-256 并忽略 `rsa-key-size`，登记 `R41`）；`3b` 选 `(a)`（永久接受 `rustls` TLS 1.2 仅含 AEAD + ECDHE 套件，登记 `R38`）
+- [x] **D03.1-D4**：选 `(a)` — `tidb_session_token` 与 `EncodeSessionStates`/`DecodeSessionStates` 推迟至 `ADR 0009 Mode 1/4` + `D12.12` 一并启用（D03.1 目标锁定 `254/301`）
+- [x] **D03.1-D5**：选 `(a)` — 批准 Part 2e 引入 `zstd` 并结合 CPU 加速后端（`zstd` / `zlib-ng`），完整交付 `zlib` + `zstd` 压缩
+- [x] **D03.1-D6**：选 `(a)` — `COM_SHUTDOWN` / `SHUTDOWN` 照 Go 校验 `ShutdownPriv` 后触发当前只读节点本地优雅停机

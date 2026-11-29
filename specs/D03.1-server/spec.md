@@ -305,7 +305,7 @@
 
 - **目标函数集**：新增 **12** 个 Go 函数（`internal/packetio.go` 9 个、`conn.go` `compressionStats.*` + `init` 3 个）→ 累计 **212/301**。
 - **核心设计**：
-  1. **能力协商与依赖决策（受 `D03.1-D5` 支配）**：按 **D03.1-D5** 确认 Zstd 外部依赖方案——若选 **(a)**（推荐），同时开启 `ClientCompress`（zlib 级别 6）与 `ClientZstdCompressionAlgorithm`（zstd 级别取自客户端 `HandshakeResponse` 尾字节，默认 3），且同时带双位时按 `conn.go:365-372` 优先 zlib；若选 **(b)**，Part 2e 先仅以 `flate2` 实现与置位 `ClientCompress`（zlib），暂不宣告 `ClientZstdCompressionAlgorithm`。握手最终 OK 包仍以**非压缩**发出，从下一条命令起切换压缩流。
+  1. **能力协商与依赖决策（已决 `D03.1-D5 = (a)`，`zhigang-du` 2026-11-29）**：批准在 Part 2e 引入官方 `zstd` 依赖（并将 `flate2` / `zlib-ng` 与 `zstd` 配合 CPU 加速后端，C FFI 隔离在独立小适配器模块内），同时开启 `ClientCompress`（zlib 级别 6）与 `ClientZstdCompressionAlgorithm`（zstd 级别取自客户端 `HandshakeResponse` 尾字节，默认 3），且同时带双位时按 `conn.go:365-372` 优先 zlib。握手最终 OK 包仍以**非压缩**发出，从下一条命令起切换压缩流。
   2. **7 字节压缩包头协议**：
      - `[0..3]` `compressedLength`（小端 24 位）、`[3]` `compressedSequence`、`[4..7]` `uncompressedLength`（小端 24 位）；
      - 写入缓冲按 `maxCompressedSize = 1 MiB` 分片并在超出时触发内部 `Flush()`；载荷 `<= minCompressLength (50)` 时不压缩，`uncompressedLength = 0` 且直接发送原文；`> 50` 字节时使用 zlib-6 或 zstd-N 压缩并写实际 `uncompressedLength`。
@@ -517,35 +517,35 @@
 | 1 | 预处理首轮 `EXECUTE` 结果列缓存 | `tidbResultSet.SetPreparedStmt` 缓存首轮 `EXECUTE` 的列定义，参数改绑不同类型时输出错位或错值 | 禁用该缓存，每次 `EXECUTE` 按当次参数重新计算列元数据 | **`R19` / `R20`**（`#367`，宪法第一条 2 裁定） |
 | 2 | `SQLKiller.Reset` 并发竞态 | `LoadUint32` + `StoreUint32` 非原子清除，高并发下可能丢失新到 `KILL` | 单次原子 `swap`（来自上游 `#70776`） | **`R4`**（宪法第一条 2 例外） |
 | 3 | 版本号与 `Welcome to TiDB.` | `v8.5.8` / `8.0.11-TiDB-v8.5.8`、含 `GoVersion` | `v8.5.8+tidb-rs.<7位hash>` / `8.0.11-TiDB-v8.5.8+tidb-rs.<7位hash>`、`GoVersion=""` 且新增 `Rust Version` | **`R35`**（`D00.3` 裁定） |
-| 4 | `caching_sha2_password` 与 `tidb_sm3_password` 非空密码通道 | 允许未加密普通 TCP 传明文密码校验 | **两插件统一严格拒绝普通明文 TCP（报 `1045`）**；是否允许 Unix socket 由 **D03.1-D2(a)** 统一裁定（推荐统一允许 TLS 或 Unix socket） | **D03.1-D2(a)**、`D04.1 §6.2 #8`、`#534` |
+| 4 | `caching_sha2_password` 与 `tidb_sm3_password` 非空密码通道 | 允许未加密普通 TCP 传明文密码校验 | **两插件统一允许 TLS 或 Unix socket，严格拒绝普通明文 TCP（报 `1045`）**（同步更新 `D04.1 §6.2 #8` 仅放开 Unix socket） | **`R39`**（**D03.1-D2(a)** 已决，`zhigang-du` 2026-11-29） |
 | 5 | 密码过期沙盒模式与 `InvalidConfig` | `disconnect_on_expired_password = OFF` 时进入沙盒；`default_password_lifetime` 不可解析返 `1105` | 只读节点**不支持沙盒模式**（固定 `1862`）；`InvalidConfig` 保持 `D04.1 §6.2 #8` 已核准 fail-closed `1045`（调至密码与锁之后） | `D04.1 §6.2 #8`、`#538` |
-| 6 | 失败登录锁定 `FAILED_LOGIN_ATTEMPTS` | 写事务持久化更新 `mysql.user.User_attributes` | 只读节点不可写 `mysql.user`（**见 D03.1-D1**，现按 `D04.1` fail-closed `1045`） | 只读节点写限制（D03.1-D1） |
-| 7 | LDAP、`LOAD DATA LOCAL`、`PLAN REPLAYER`、`LOAD STATS`、`COM_SHUTDOWN` | 全功能支持（`COM_SHUTDOWN` 校验 `ShutdownPriv` 后触发本地进程退出） | LDAP 延后（**D03.1-D2(b)**）；写类语句拒为 `1290`/`1836`/`1792`/`1235`；`COM_SHUTDOWN` 由 **D03.1-D6** 裁定（若选 `(b)` 则只读拒绝并入本表） | 只读节点定位 / `D03.1-D6` |
-| 8 | `tidb_session_token` 与会话状态迁移（`Encode/DecodeSessionStates`） | 随时开放 | 若按 **D03.1-D4(a)**，暂保持 fail-closed 并延期至 `ADR 0009 Mode 1/4` + `D12.12` 一并开放 | `ADR 0009` D8 & Rule 11 |
-| 9 | `auto-tls` 自签私钥算法与 `security.rsa-key-size` | 使用 RSA-4096（受 `security.rsa-key-size` 控制） | 使用 ECDSA P-256（沿用 `rcgen` + `ring`，不新引入 `rsa` 依赖）；**`security.rsa-key-size`（默认 4096）被忽略** | **D03.1-D3(a)**、`crates/mysql-protocol/src/tls.rs:90` |
+| 6 | 失败登录锁定 `FAILED_LOGIN_ATTEMPTS` | 写事务持久化更新 `mysql.user.User_attributes` | 只读节点不可写 `mysql.user`，保持 `D04.1` fail-closed `1045` | **D03.1-D1(a)** 已决（`zhigang-du` 2026-11-29） |
+| 7 | LDAP、`LOAD DATA LOCAL`、`PLAN REPLAYER`、`LOAD STATS` | 全功能支持（注：`COM_SHUTDOWN` 已决 `D03.1-D6(a)` 照 Go 校验 `ShutdownPriv` 后触发本节点优雅停机，无差异） | LDAP 延后保持 fail-closed `1045`；写类语句拒为 `1290`/`1836`/`1792`/`1235` | **D03.1-D2(b)** / **D03.1-D6(a)** 已决（`zhigang-du` 2026-11-29） |
+| 8 | `tidb_session_token` 与会话状态迁移（`Encode/DecodeSessionStates`） | 随时开放 | 暂保持 fail-closed 并延期至 `ADR 0009 Mode 1/4` + `D12.12` 一并开放 | **D03.1-D4(a)** 已决（`zhigang-du` 2026-11-29）、`ADR 0009` D8 |
+| 9 | `auto-tls` 自签私钥算法与 `security.rsa-key-size` | 使用 RSA-4096（受 `security.rsa-key-size` 控制） | `--auto-tls` 默认改为与 Go 一致的 `false`（`#473`）；开启时使用 ECDSA P-256（沿用 `rcgen` + `ring`，不新引入 `rsa` 依赖），**`security.rsa-key-size`（默认 4096）被忽略** | **`R41`**（**D03.1-D3(a)** 已决，`zhigang-du` 2026-11-29） |
 | 10 | `pprof` SQL 标签、审计插件、扩展框架、`--new-stack` `blocked` 错误 | Go `runtime/pprof` 标签、审计插件即时生效 | `pprof` 归 `N9`（`R11`）；审计与 `extension.go` 暂以 `TODO(audit-plugin #448)` 保留；`blocked` 桩错保留 `1235` | `R11` / `#448` / 宪章第五条 |
 | 11 | 畸形二进制包 / `NotFixedDec` panic 表现 | Go 运行时越界或空指针解引用触发 `Run()` 恢复并报 `1105` | 维持 Part 1 §4.4 约定，在相同输入点主动 panic 并被 `clientConn.Run` 统一恢复为 `1105` 关连接 | Part 1 §4.4 / `panic_recover.rs` |
 | 12 | `servermemorylimit` `Succ:` 顺序与实例内存统计 | Go `servermemorylimit.go:128-130` CAS 序缺陷与 `HeapInuse` | 维持 `#568` / `#569` 既定对齐（`jemalloc stats.allocated`） | `runtime-control.md` §6 |
-| 13 | TLS 1.2 密码套件集合（影响 `Ssl_cipher` / `Ssl_cipher_list`） | `tls.CipherSuites()` 排除 3DES 后仍包含 AES-CBC 与 static-RSA 套件 | `rustls` **仅支持 AEAD + ECDHE 套件**，不支持 AES-CBC 与 static-RSA（相应在 `Ssl_cipher_list` 与握手协商中不可用） | **D03.1-D3(b)**（宪法第一条 2 / §9.1(a) 安全差异） |
-| 14 | `tidb_auth_token` JWT `ES512`（P-521）算法 | `lestrrat-go/jwx v2.0.21` 全支持 `RS*`/`PS*`/`ES256/384/512`/`EdDSA`/`HS*` | 复用 `ring 0.17.14` 覆盖 `RS*`/`PS*`/`ES256`/`ES384`/`EdDSA`/`HS*`；**`ES512`（P-521）暂不支持并 fail-closed 拒签** | **D03.1-D2(c)**（`ring` 算法集合边界） |
-| 15 | 压缩能力位 `ClientCompress \| ClientZstdCompressionAlgorithm` | 默认握手即在服务端宣告压缩能力位 | **Part 2a–2d 过渡期间暂不置位**，Part 2e 起开放 `ClientCompress`（若 `D03.1-D5(b)` 选延迟则 zstd 能力位持续关闭） | §3.1 / **D03.1-D5** |
+| 13 | TLS 1.2 密码套件集合（影响 `Ssl_cipher` / `Ssl_cipher_list`） | `tls.CipherSuites()` 排除 3DES 后仍包含 AES-CBC 与 static-RSA 套件 | `rustls` **仅支持 AEAD + ECDHE 套件**，不支持 AES-CBC 与 static-RSA（相应在 `Ssl_cipher_list` 与握手协商中不可用） | **`R38`**（**D03.1-D3(b)** 已决，`zhigang-du` 2026-11-29） |
+| 14 | `tidb_auth_token` JWT `ES512`（P-521）算法 | `lestrrat-go/jwx v2.0.21` 全支持 `RS*`/`PS*`/`ES256/384/512`/`EdDSA`/`HS*` | 复用 `ring 0.17.14` 覆盖 `RS*`/`PS*`/`ES256`/`ES384`/`EdDSA`/`HS*`；**`ES512`（P-521）暂不支持并 fail-closed 拒签** | **`R40`**（**D03.1-D2(c)** 已决，`zhigang-du` 2026-11-29） |
+| 15 | 压缩能力位 `ClientCompress \| ClientZstdCompressionAlgorithm` | 默认握手即在服务端宣告压缩能力位 | **Part 2a–2d 过渡期间暂不置位**，Part 2e 起同时开放 `ClientCompress`（zlib/`zlib-ng`）与 `ClientZstdCompressionAlgorithm`（`zstd`） | §3.1 / **D03.1-D5(a)** 已决 |
 
 ---
 
 ## 7. 决策点（严格按宪章第九条划分）
 
-### 7.1 需要负责人决定（宪章第九条 1）
+### 7.1 负责人已决事项（宪章第九条 1，全部于 2026-11-29 确认）
 
-仅以下 **6 项**涉及用户长期可见的行为偏差、默认值变更、范围裁剪或新增外部依赖决策，按宪章第九条 1 提请项目负责人确认：
+以下 **6 项**均已由项目负责人 **`zhigang-du`** 于 **2026-11-29** 按维护者推荐方案全部批准，相关长期差异已同步登记至 [rulings.toml](../../docs/testing/rulings.toml)（`R38`–`R41`）：
 
-| # | 问题 | 选项 | 维护者建议与依据 |
+| # | 议题 | 结论（`approver: zhigang-du`, 2026-11-29） | 裁定与落地要求 |
 |---|---|---|---|
-| **D03.1-D1** | **只读节点上配置了 `FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME` 的账号如何处理**（§9.1(a)/(c)：只读节点无法按 Go `session.go:2928-2965` 向 `mysql.user` 持久化写入失败计数和自动解锁） | **(a)** 保持 `D04.1 §6.2 #8` 现有 fail-closed 策略：对配置了失败锁定策略的账号在只读节点一律拒为 `1045`，避免无写入权限导致防爆破形同虚设；<br>**(b)** 若账号未达阈值且未被锁，允许验证密码登录，仅跳过只读节点本地写计数（依赖 Go 写节点记账）；<br>**(c)** 仅在只读节点进程内存独立计数（多实例不共享、重启丢失） | 推荐 **(a)**（安全兜底优先，零"虚假已锁"错觉）；如用户明确需要用带锁定策略的账号直连只读节点做报表（模式 2/3），可选 **(b)** 并登记兼容说明。 |
-| **D03.1-D2** | **认证插件统一通道边界、LDAP 归属与 `tidb_auth_token` 算法边界**（§9.1(a)/(c)/(d)） | **子项 2a（`caching_sha2_password` 与 `tidb_sm3_password` 非空密码通道，两插件严格一致）**：**(a)** 统一允许 **TLS 或 Unix socket**，拒绝明文 TCP（`1045`，并同步更新 `D04.1 §6.2 #8` 仅放开 Unix socket）；**(b)** 统一 **TLS-only**（同时拒绝明文 TCP 与 Unix socket）。<br>**子项 2b（`authentication_ldap_simple` / `sasl`）**：**(a)** 在 P2/只读阶段整项延后，保持 fail-closed（`1045`）且不引入外部 LDAP 库；**(b)** 本块引入 LDAP 客户端库。<br>**子项 2c（`tidb_auth_token` JWT `ES512`/P-521）**：**(a)** 仅使用 `Cargo.lock` 已有的 `ring` 覆盖 `RS256/384/512`、`PS256/384/512`、`ES256/384`、`EdDSA(OKP)`、`HS256/384/512(oct)`，对 `ES512` fail-closed（登记 §6 差异）；**(b)** 额外引入支持 P-521 的密码学 crate | 推荐 **2a 选 (a)**（兼顾本地 Unix socket 运维体验与防明文窃听，且消除两插件口径分裂）；**2b 选 (a)**；**2c 选 (a)**（零新增外部加密依赖）。 |
-| **D03.1-D3** | **`--auto-tls` 默认开关、自签证书算法与 TLS 1.2 密码套件集合**（`#473`，§9.1(a)/(d)） | **子项 3a（`--auto-tls` 与证书算法）**：**(a)** 将 `--auto-tls` 默认值改为与 Go v8.5.8 及 `defaults_gen.rs:123` 一致的 **`false`**，同时确认 `auto-tls` 沿用 `rcgen` ECDSA P-256（忽略 `security.rsa-key-size`，不新引入 `rsa` 依赖）；**(b)** 保持当前 PoC 默认 `true`；**(c)** 引入 `rsa` 依赖改发 RSA-4096。<br>**子项 3b（TLS 1.2 密码套件差异）**：**(a)** 永久接受 `rustls` 仅提供 AEAD + ECDHE TLS 1.2 套件（不支持 Go 保留的 AES-CBC / static-RSA 套件，见 §6 第 13 项）；**(b)** 更换 TLS 后端以兼容老客户端 AES-CBC | 推荐 **3a 选 (a)**（解决 `#473` 且零新依赖）；**3b 选 (a)**（AES-CBC/static-RSA 在安全上已淘汰，接受为 §9.1(a) 安全差异）。 |
-| **D03.1-D4** | **`tidb_session_token` 与 `EncodeSessionStates` / `DecodeSessionStates` 是否提前到本块**（§9.1(c)，`ADR 0009` 模式 1/4 前置） | **(a)** 按 `ADR 0009` D8（模式 `2 → 3 → 1 → 4`）与 `Rule 11`：D03.1 阶段保持 `tidb_session_token` fail-closed（`1045`），并将 `driver_tidb` 的 2 个 `SessionStates` 函数推迟到 `D12.12`（`SHOW/SET SESSION_STATES`）及模式 1/4 一并启用；<br>**(b)** 在 D03.1 Part 2b/2d 提前实现 `tidb_session_token` 签名验证与 `PreparedStmt` 状态编解码 | 推荐 **(a)**（在 `D12.12` 与模式 1/4 未就绪前，保持跳过密码与过期校验的特权插件关闭更安全且无死代码；若选 **(b)** 仅在 Part 2b/2d 多迁入 2 个函数，目标 `254 → 256`）。 |
-| **D03.1-D5** | **Part 2e 协议压缩 Zstd 外部依赖选型**（§9.1(d)，当前 `Cargo.lock` 零 zstd crate） | **(a)** 批准在 Part 2e 引入官方 `zstd` crate（或经验证可用的纯 Rust zstd 编解码器；若用 C 绑定 `zstd` 则将 FFI 隔离在独立小适配器模块或显式局部豁免 `#![deny(unsafe_code)]`），同时交付 `zlib` + `zstd` 完整压缩对齐 Go v8.5.8；<br>**(b)** Part 2e 先仅使用 `Cargo.lock` 既有的 `flate2` 实现 `zlib`（暂不置位 `ClientZstdCompressionAlgorithm`），延后 `zstd` 至后续独立批准 | 推荐 **(a)**（保证 `--compression-algorithms=zlib,zstd` 与新版 MySQL/Connector 客户端全协议对齐；CI 构建环境已有 C 工具链）。 |
-| **D03.1-D6** | **`COM_SHUTDOWN` / `SHUTDOWN` 在只读节点上的行为**（§9.1(a)/(c)） | **(a)** 按 Go v8.5.8 `pkg/planner/core/planbuilder.go:3961` + `pkg/executor/simple.go:3060` 校验 `ShutdownPriv` 权限后，触发**当前只读节点的本地优雅停机流程**（记 `"execute shutdown statement"` `[conn]`，仅停止本节点）；<br>**(b)** 在只读节点直接拒绝 `COM_SHUTDOWN` / `SHUTDOWN`（报 `1290`/不支持），并记入 §6 已知差异 | 推荐 **(a)**（有 `SHUTDOWN` 权限的管理员仅停当前只读节点，不改集群共享状态且与 Go 行为 100% 一致）。 |
+| **D03.1-D1** | **只读节点上配置了 `FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME` 的账号处理**（§9.1(a)/(c)） | **已决：选 (a)** — 保持 `D04.1 §6.2 #8` fail-closed 策略，配置了失败锁定策略的账号在只读节点一律拒为 `1045`。 | 无写权限下避免防爆破失效；保持 fail-closed `1045`。 |
+| **D03.1-D2** | **认证插件统一通道边界、LDAP 归属与 `tidb_auth_token` 算法边界**（§9.1(a)/(c)/(d)） | **已决：2a 选 (a)、2b 选 (a)、2c 选 (a)**。<br>• `2a`：`caching_sha2_password` 与 `tidb_sm3_password` 非空密码通道统一允许 **TLS 或 Unix socket**，拒绝明文 TCP（`1045`）；<br>• `2b`：`authentication_ldap_simple` / `sasl` 延后，保持 fail-closed `1045` 且不引 LDAP 依赖；<br>• `2c`：`tidb_auth_token` 使用 `ring` 覆盖 `RS*`/`PS*`/`ES256`/`ES384`/`EdDSA`/`HS*`，`ES512`（P-521）fail-closed 拒绝。 | 已登记 **`R39`**（`2a`，Part 2b 同步更新 `D04.1 §6.2 #8` 对 Unix socket 的例外）与 **`R40`**（`2c`）。 |
+| **D03.1-D3** | **`--auto-tls` 默认开关、自签证书算法与 TLS 1.2 密码套件集合**（`#473`，§9.1(a)/(d)） | **已决：3a 选 (a)、3b 选 (a)**。<br>• `3a`：`--auto-tls` 默认值改为与 Go 一致的 **`false`**（解决 `#473`），自签证书沿用 `rcgen` ECDSA P-256（忽略 `security.rsa-key-size`，不引 `rsa` 依赖）；<br>• `3b`：永久接受 `rustls` TLS 1.2 仅支持 AEAD + ECDHE 套件（不含 AES-CBC / static-RSA）。 | 已登记 **`R41`**（`3a`）与 **`R38`**（`3b`），落地时同步更新 `docs/compatibility.md`。 |
+| **D03.1-D4** | **`tidb_session_token` 与 `EncodeSessionStates` / `DecodeSessionStates` 时机**（§9.1(c)） | **已决：选 (a)** — 保持 `tidb_session_token` fail-closed（`1045`），2 个 `SessionStates` 函数推迟至 `ADR 0009 Mode 1/4` + `D12.12` 一并启用。 | D03.1 `converge` 目标锁定为 `254/301`（收口 `254/254`）。 |
+| **D03.1-D5** | **Part 2e 协议压缩 Zstd / Zlib 外部依赖选型**（§9.1(d)） | **已决：选 (a)** — 批准 Part 2e 引入 `zstd` 依赖，完整交付 `zlib` + `zstd` 压缩对齐 Go v8.5.8；并采用带 CPU 加速后端的 `zstd` 与 `zlib-ng`（如 `flate2` 的 `zlib-ng` feature，C FFI 隔离在独立小适配器模块内）。 | Part 2e 同时开启 `ClientCompress` 与 `ClientZstdCompressionAlgorithm`。 |
+| **D03.1-D6** | **`COM_SHUTDOWN` / `SHUTDOWN` 在只读节点上的行为**（§9.1(a)/(c)） | **已决：选 (a)** — 按 Go v8.5.8 校验 `ShutdownPriv` 权限后触发当前只读节点的本地优雅停机流程（仅停止本节点）。 | 与 Go 行为 100% 一致，无额外差异。 |
 
 ### 7.2 维护者已定（宪章第九条 2）
 
