@@ -11,7 +11,7 @@ use tidb_expr_pushdown::infer_pushdown::{
 };
 use tidb_kv::kv::Client;
 use tidb_privilege::PrivilegeManagerRef;
-use tidb_sessionctx::context::InstancePlanCache;
+use tidb_sessionctx::context::{DomainAccessor, InstancePlanCache};
 use tidb_sessionctx::exprctx::{
     BuildContextRef, EvalContextRef, ExprContext, ExprContextRef, with_null_reject_check,
 };
@@ -61,6 +61,8 @@ pub struct PlanCtx<'s> {
     pub privilege_manager: Option<PrivilegeManagerRef>,
     /// `p.SCtx().GetSessionManager()`: session registry used by `KILL` privilege checks.
     pub session_manager: Option<Arc<dyn SessionManager>>,
+    /// `domain.GetDomain(sctx)` via `N0` interface inversion (`GetLatestIndexInfo`, MDL fallback).
+    pub domain_accessor: Option<Arc<dyn DomainAccessor>>,
 }
 
 /// `HasDirtyContent(tid)` of the session.
@@ -94,6 +96,8 @@ pub struct SessionPlanCtx {
     pub privilege_manager: Option<PrivilegeManagerRef>,
     /// `sctx.GetSessionManager()` (`None`: no session manager bound).
     pub session_manager: Option<Arc<dyn SessionManager>>,
+    /// `domain.GetDomain(sctx)` (`None`: no domain bound).
+    pub domain_accessor: Option<Arc<dyn DomainAccessor>>,
 }
 
 impl SessionPlanCtx {
@@ -108,6 +112,7 @@ impl SessionPlanCtx {
         ctx.instance_plan_cache = self.instance_plan_cache.as_ref().map(Arc::clone);
         ctx.privilege_manager = self.privilege_manager.as_ref().map(Arc::clone);
         ctx.session_manager = self.session_manager.as_ref().map(Arc::clone);
+        ctx.domain_accessor = self.domain_accessor.as_ref().map(Arc::clone);
         ctx
     }
 
@@ -124,6 +129,7 @@ impl SessionPlanCtx {
             instance_plan_cache: ctx.instance_plan_cache.as_ref().map(Arc::clone),
             privilege_manager: ctx.privilege_manager.as_ref().map(Arc::clone),
             session_manager: ctx.session_manager.as_ref().map(Arc::clone),
+            domain_accessor: ctx.domain_accessor.as_ref().map(Arc::clone),
         }
     }
 }
@@ -143,6 +149,7 @@ impl<'s> PlanCtx<'s> {
             instance_plan_cache: None,
             privilege_manager: None,
             session_manager: None,
+            domain_accessor: None,
         }
     }
 

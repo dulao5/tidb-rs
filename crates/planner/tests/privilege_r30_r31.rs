@@ -268,6 +268,7 @@ fn plan_as_user(
         instance_plan_cache: None,
         privilege_manager: pm,
         session_manager: None,
+        domain_accessor: None,
     };
     optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn)?;
     Ok(())

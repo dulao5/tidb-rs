@@ -93,11 +93,20 @@ pub fn with_preprocessor_return(ret: PreprocessorReturn) -> PreprocessOpt {
 }
 
 /// The session's domain InfoSchema (Go `domain.GetDomain(sctx).InfoSchema()`), read by the
-/// metadata lock (see the module doc). Without it, a statement that has to take the lock
-/// stops at a boundary stub (`blocked-by:D06.5`, the session's domain).
+/// metadata lock (see the module doc). When omitted, `try_lock_mdl_inner` falls back to
+/// [`with_domain_accessor`] if provided.
 // glue: domain.GetDomain(sctx) for the preprocessor (M-CTX)
 pub fn with_domain_info_schema(is: Arc<dyn InfoSchemaLookup>) -> PreprocessOpt {
     Box::new(move |p| p.domain_info_schema = Some(is))
+}
+
+/// The session's [`DomainAccessor`](tidb_sessionctx::context::DomainAccessor) fallback for
+/// metadata-lock table lookup when no pre-snapshotted `domain_info_schema` is passed.
+// glue: domain.GetDomain(sctx) fallback for the preprocessor (M-CTX)
+pub fn with_domain_accessor(
+    domain: Arc<dyn tidb_sessionctx::context::DomainAccessor>,
+) -> PreprocessOpt {
+    Box::new(move |p| p.domain_accessor = Some(domain))
 }
 
 /// The session's privilege manager (`privilege.GetPrivilegeManager(sctx)`), used by
@@ -167,6 +176,7 @@ pub fn preprocess(
         err: None,
         resolve_ctx: node.get_resolve_context(),
         domain_info_schema: None,
+        domain_accessor: None,
         privilege_manager: None,
     };
     for opt_fn in preprocess_opt {
@@ -300,6 +310,8 @@ pub struct Preprocessor<'a> {
     resolve_ctx: ContextRef,
     /// The session's domain InfoSchema ([`with_domain_info_schema`]).
     domain_info_schema: Option<Arc<dyn InfoSchemaLookup>>,
+    /// The session's domain accessor fallback ([`with_domain_accessor`]).
+    domain_accessor: Option<Arc<dyn tidb_sessionctx::context::DomainAccessor>>,
     /// The session's privilege manager ([`with_privilege_manager`]).
     privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
 }
@@ -653,7 +665,10 @@ impl Preprocessor<'_> {
 
         if self.flag & IN_CREATE_OR_DROP_TABLE > 0 {
             // The table may not exist in create table or drop table statement (DDL, D09.0
-            // outside VS1-10; the repair check needs domainutil.RepairInfo, D06.5).
+            // outside VS1-10; repair mode is permanently disabled in tidb-rs).
+            if let Err(err) = check_not_in_repair() {
+                self.err = Some(err);
+            }
             return;
         }
         // repairStmt: admin repair table A create table B ... (outside VS1-10).
@@ -692,12 +707,14 @@ impl Preprocessor<'_> {
                 }
             };
             let domain_is = self.domain_info_schema.clone();
+            let domain_accessor = self.domain_accessor.clone();
             match try_lock_mdl_and_update_schema_if_necessary(
                 self.vars,
                 &tidb_parser::model::CIStr::new(&tn.schema.l()),
                 table,
                 is.as_ref(),
                 domain_is.as_deref(),
+                domain_accessor.as_deref(),
             ) {
                 Ok(t) => table = t,
                 Err(err) => {
@@ -1025,10 +1042,11 @@ pub fn get_table_refs_alias(table_refs: &ResultSetNode) -> Option<&ast::CIStr> {
     None
 }
 
-/// `preprocessor.checkNotInRepair`: `domainutil.RepairInfo` (D06.5).
-// glue: stub of preprocessor.checkNotInRepair, blocked-by:D06.5 (domainutil.RepairInfo)
+/// `preprocessor.checkNotInRepair`: repair mode (`domainutil.RepairInfo`) is permanently
+/// disabled in tidb-rs (`D06.5` spec §2.0.1 / §6 #5).
+// go: preprocessor.checkNotInRepair L2 (repair mode is permanently disabled in tidb-rs)
 pub fn check_not_in_repair() -> Result<(), Error> {
-    Err(blocked("D06.5", "repair mode (domainutil.RepairInfo)"))
+    Ok(())
 }
 
 /// `preprocessor.hasAutoConvertWarning` reads a column definition (`ast.ColumnDef`, DDL; not
@@ -1058,8 +1076,8 @@ pub fn has_auto_convert_warning() -> Result<(), Error> {
 /// [`remove_lock_ddl_jobs`].
 ///
 /// Differences (boundary stubs):
-/// - `domain.GetDomain(sctx)` is the domain InfoSchema the caller hands in (the module doc);
-///   without one, the lock branch is `blocked-by:D06.5` (the session's domain).
+/// - `domain.GetDomain(sctx)` uses the domain InfoSchema handed in when present, falling back to
+///   `domain_accessor.latest_table_by_name_resident(...)` when `domain_is` is `None`.
 /// - Global temporary tables (`skipLock`, `SessionExtendedInfoSchema.MdlTables`) are
 ///   `blocked-by:D06.3` (part 2: the session-extended InfoSchema).
 /// - `table.TableFromMeta(autoid.NewAllocatorsFromTblInfo(...))`: the planner uses the
@@ -1079,9 +1097,18 @@ pub fn try_lock_mdl_and_update_schema_if_necessary(
     tbl: Arc<tidb_model::TableInfo>,
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
+    domain_accessor: Option<&dyn tidb_sessionctx::context::DomainAccessor>,
 ) -> Result<Arc<tidb_model::TableInfo>, Error> {
     let mut locked_id: i64 = 0;
-    let mut res = try_lock_mdl_inner(vars, db_name, tbl, is, domain_is, &mut locked_id);
+    let mut res = try_lock_mdl_inner(
+        vars,
+        db_name,
+        tbl,
+        is,
+        domain_is,
+        domain_accessor,
+        &mut locked_id,
+    );
 
     // defer:
     // if the table is not in public state, avoid running any queries on it. This verification is actually
@@ -1116,6 +1143,7 @@ fn try_lock_mdl_inner(
     tbl: Arc<tidb_model::TableInfo>,
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
+    domain_accessor: Option<&dyn tidb_sessionctx::context::DomainAccessor>,
     locked_id: &mut i64,
 ) -> Result<Arc<tidb_model::TableInfo>, Error> {
     let mut skip_lock = false;
@@ -1160,12 +1188,34 @@ fn try_lock_mdl_inner(
     // In this case, this TiDB wrongly gets the mdl lock.
     mdl.0.lock().insert(table_info.id, 0);
     *locked_id = table_info.id;
-    let Some(domain_schema) = domain_is else {
-        // glue: blocked-by:D06.5 (domain.GetDomain(sctx): no domain InfoSchema was handed in)
-        return Err(blocked("D06.5", "the session's domain (metadata lock)"));
+    let (domain_schema_ver, mut tbl) = if let Some(domain_schema) = domain_is {
+        let ver = domain_schema.schema_meta_version();
+        let t = domain_schema.table_by_name(db_name, &table_info.name)?;
+        (ver, t)
+    } else if let Some(accessor) = domain_accessor {
+        let ver = accessor
+            .latest_schema_version()
+            .ok_or_else(|| tidb_base::errors::new("domain not found for ctx"))?;
+        match accessor.latest_table_by_name_resident(db_name, &table_info.name) {
+            tidb_sessionctx::context::LatestTableByNameLookup::Found(t) => (ver, t),
+            tidb_sessionctx::context::LatestTableByNameLookup::NotFound => {
+                return Err(
+                    tidb_infoschema::error::ErrTableNotExists.fast_gen_by_args(vec![
+                        Arg::from(db_name.o.clone()),
+                        Arg::from(table_info.name.o.clone()),
+                    ]),
+                );
+            }
+            tidb_sessionctx::context::LatestTableByNameLookup::NotResident { schema_version } => {
+                return Err(crate::util::domainmisc::latest_table_not_resident_error(
+                    table_info.id,
+                    schema_version,
+                ));
+            }
+        }
+    } else {
+        return Err(tidb_base::errors::new("domain not found for ctx"));
     };
-    let domain_schema_ver = domain_schema.schema_meta_version();
-    let mut tbl = domain_schema.table_by_name(db_name, &table_info.name)?;
     mdl.0.lock().insert(tbl.id, domain_schema_ver);
     *locked_id = tbl.id;
     // Check the table change, if adding new public index or modify a column, we need to handle them.

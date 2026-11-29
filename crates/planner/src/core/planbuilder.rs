@@ -766,10 +766,9 @@ fn check_auto_force_index_look_up_push_down(
 /// of the table name (`USE / FORCE / IGNORE INDEX`) are applied as Go applies them; the
 /// planner has no comment-style hints yet (`tableHints`, D13.3: `NO_INDEX_LOOKUP_PUSHDOWN`,
 /// `/*+ USE_INDEX(...) */` and the like). Boundary stubs (D09.1 spec §5): `HYPO_INDEX` hints
-/// are `blocked-by:D13.3`; hypothetical indexes and TiFlash replicas (EXPLAIN only) and
-/// reading the newest index states from the domain (`check`: a connection reading for update
-/// or under READ COMMITTED) are `blocked-by:D10.2`.
-// go: getPossibleAccessPaths L2 (no comment-style hints yet; hypothetical indexes and the newest index states are boundary stubs; the paths a hint picks are indexes into publicPaths instead of shared pointers)
+/// are `blocked-by:D13.3`; hypothetical indexes and TiFlash replicas (EXPLAIN only) are
+/// `blocked-by:D10.2`.
+// go: getPossibleAccessPaths L2 (no comment-style hints yet; hypothetical indexes are boundary stubs; the paths a hint picks are indexes into publicPaths instead of shared pointers)
 pub fn get_possible_access_paths(
     vars: &mut SessionVars,
     index_hints: &[IndexHint],
@@ -777,6 +776,7 @@ pub fn get_possible_access_paths(
     db_name: &CIStr,
     check: bool,
     has_flag_partition_processor: bool,
+    domain_accessor: Option<&dyn tidb_sessionctx::context::DomainAccessor>,
 ) -> Result<Vec<AccessPath>, Error> {
     let mut public_paths: Vec<AccessPath> =
         Vec::with_capacity(tbl_info.indices.iter().flatten().count() + 2);
@@ -812,6 +812,8 @@ pub fn get_possible_access_paths(
 
     let mut check = check || vars.is_isolation(ReadCommitted);
     check = check && vars.connection_id > 0;
+    let mut latest_indexes: Option<std::collections::HashMap<i64, Arc<tidb_model::IndexInfo>>> =
+        None;
 
     // When NO_INDEX_LOOKUP_PUSHDOWN hint is specified, we should set `forceNoIndexLookUpPushDown = true` to avoid
     // using index look up push down even if other hint or system variable `tidb_index_lookup_pushdown_policy`
@@ -828,13 +830,23 @@ pub fn get_possible_access_paths(
             if tbl_info.is_common_handle && index.primary {
                 continue;
             }
+            if check && latest_indexes.is_none() {
+                let (indexes, should_check) = crate::util::domainmisc::get_latest_index_info(
+                    domain_accessor,
+                    tbl_info.id,
+                    0,
+                )?;
+                latest_indexes = indexes;
+                check = should_check;
+            }
             if check {
-                // latestIndexes, check, err = domainmisc.GetLatestIndexInfo(ctx, tblInfo.ID, 0)
-                // glue: blocked-by:D10.2 (domainmisc.GetLatestIndexInfo: the newest index states for reads for update / READ COMMITTED)
-                return Err(blocked(
-                    "D10.2",
-                    "the newest index states of the domain (GetLatestIndexInfo) for a read for update or under READ COMMITTED",
-                ));
+                let ok = latest_indexes
+                    .as_ref()
+                    .and_then(|m| m.get(&index.id))
+                    .is_some_and(|latest_idx| latest_idx.state == StatePublic);
+                if !ok {
+                    continue;
+                }
             }
             if index.vector_info.is_some() {
                 // Because the value of `TiFlashReplica.Available` changes as the user modify replica, it is not ideal if the state of index changes accordingly.

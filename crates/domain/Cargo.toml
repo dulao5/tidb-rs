@@ -18,14 +18,18 @@ etcd = ["dep:etcd-client"]
 tidb-base = { workspace = true }
 # Compile-time git hash and release version metadata (R35).
 tidb-log = { workspace = true }
+# CIStr table/schema identifiers for DomainAccessor.
+tidb-parser = { workspace = true }
 # kv.Storage / Snapshot / Version, the read-timeout option (D07.0).
 tidb-kv = { workspace = true }
 # DBInfo / SchemaDiff / ActionType (D06.1).
 tidb-model = { workspace = true }
 # meta.Reader, the InfoSchema v2 builder and InfoCache (D06.2, D06.3).
 tidb-infoschema = { workspace = true }
-# tidb_schema_cache_size, tidb_schema_version_cache_limit, SessionManager, GCMaxWaitTime.
+# tidb_schema_cache_size, tidb_schema_version_cache_limit, SessionManager, GCMaxWaitTime, DomainAccessor.
 tidb-sessionctx = { workspace = true }
+# Shared SysVarCache for Domain.GetSessionCache / Domain.GetGlobalVar.
+tidb-systable = { workspace = true }
 # Domain.m (Reload runs once at a time, held across the loads' awaits); the instance plan
 # cache's background loops (time, rt); InfoSyncer etcd & Prometheus HTTP helpers (net, io-util).
 tokio = { workspace = true, features = ["sync", "time", "rt", "net", "io-util"] }
@@ -42,8 +46,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "macros", "rt"] }
-# CIStr / FieldType of the test tables.
-tidb-parser = { workspace = true }
 
 [lints]
 workspace = true

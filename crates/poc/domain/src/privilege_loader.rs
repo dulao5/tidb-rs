@@ -542,6 +542,18 @@ pub(crate) async fn scan_table_records(
     Ok(pairs)
 }
 
+/// Returns `true` if `table_id` has at least one record key `t<table_id>_r...` at snapshot `ts`
+/// (equivalent to `SELECT 1 FROM mysql.<table> LIMIT 1`).
+pub(crate) async fn table_has_any_record(kv: &KvClient, ts: u64, table_id: i64) -> Result<bool> {
+    let start = tc::gen_table_record_prefix(table_id);
+    let end = start.prefix_next();
+    let pairs = kv
+        .snapshot(ts)
+        .scan(KeyRange::new(start.0, end.0), 1)
+        .await?;
+    Ok(!pairs.is_empty())
+}
+
 /// Precomputed table metadata for decoding multiple rows of one `mysql.*` table without
 /// rebuilding the column type map on every row.
 struct RowDecoder<'a> {

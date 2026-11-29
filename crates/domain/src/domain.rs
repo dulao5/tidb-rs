@@ -20,11 +20,18 @@
 //! - `schemaFilter` (cross-keyspace, next-gen) and `domainutil.RepairInfo` (repair mode, a
 //!   Go TiDB startup option) are not used by tidb-rs: both are always off.
 //! - Failpoints and `infoschema_metrics.LoadSchema*` are not ported.
+// go-exception: X deferFn.add (only used by Go for InfoSchema v1/v2 switch; tidb-rs has only InfoSchema v2, spec §1.2)
+// go-exception: X deferFn.check (only used by Go for InfoSchema v1/v2 switch; tidb-rs has only InfoSchema v2, spec §1.2)
+// go-exception: EXC.A3 Domain.ExpiredTimeStamp4PC (session-level plan cache excluded by exception A3, spec §1.2)
+// go-exception: EXC.A3 Domain.SetExpiredTimeStamp4PC (session-level plan cache excluded by exception A3, spec §1.2)
+// go-exception: X Domain.GetScope (Domain is not registered as a statusvar Statistics provider; zero non-test callers in Go v8.5.8)
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
 use tidb_infoschema::autoid::Requirement;
@@ -40,12 +47,54 @@ use tidb_model::{
     ActionSetTiFlashReplica, ActionType, ActionUpdateTiFlashReplicaStatus, DBInfo, PolicyInfo,
     ResourceGroupInfo, SchemaDiff,
 };
+use tidb_parser::model::CIStr;
+use tidb_sessionctx::context::{DomainAccessor, LatestTableByNameLookup, LatestTableLookup};
 use tidb_sessionctx::variable::tidb_vars::{SchemaCacheSize, SchemaVersionCacheLimit};
+use tidb_systable::sysvar_cache::SysVarCache;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
 use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
+
+/// Default server ID for standalone deployment (`serverIDForStandalone` in Go `domain.go:1380`).
+const SERVER_ID_FOR_STANDALONE: u64 = 1;
+
+/// Async callback used by [`Domain::init`] to acquire a cluster-unique `/tidb/server_id/<id>`.
+pub type AcquireServerIdFn = Arc<dyn Fn() -> BoxFuture<'static, Result<u64, Error>> + Send + Sync>;
+
+/// Async callback used by [`Domain::close`] to release the node's `/tidb/server_id/<id>` before stopping loops.
+pub type ReleaseServerIdFn = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Callback invoked once during [`Domain::close`] (`Domain.SetOnClose`).
+type OnCloseFn = Box<dyn FnOnce() + Send + Sync>;
+
+/// Configuration for [`Domain::init`].
+#[derive(Default)]
+pub struct DomainInitConfig {
+    /// Optional [`InfoSyncer`] attached and initialized during [`Domain::init`].
+    pub info_syncer: Option<Arc<InfoSyncer>>,
+    /// Optional [`SchemaSyncer`] attached and initialized during [`Domain::init`].
+    pub schema_syncer: Option<Arc<dyn SchemaSyncer>>,
+    /// When `true`, skips registering `/topology/tidb/<ip>:<listening_port>/{info,ttl}`.
+    pub skip_register_to_dashboard: bool,
+    /// Set to `true` when an external registration owner (e.g., `poc-domain::SchemaSync` in
+    /// Phase 0/1) already holds etcd registration for this node.
+    ///
+    /// Enforces the single-registration-ownership invariant: `Domain` refuses to attach or start
+    /// its own `InfoSyncer` / `SchemaSyncer` when `external_registration_owner` is `true`.
+    pub external_registration_owner: bool,
+    /// Requests enabling any cluster owner election (DDL / stats / bindinfo / autoid).
+    ///
+    /// Enforces the startup no-owner-election hard assertion (`N11` §4.1): a read-only `tidb-rs`
+    /// node MUST NEVER campaign for any owner role, so `true` always fails [`Domain::init`].
+    pub enable_owner_election: bool,
+    /// Optional cluster `/tidb/server_id/<id>` acquisition callback (Go `domain.go:1472-1482`).
+    pub acquire_server_id: Option<AcquireServerIdFn>,
+    /// Optional cluster `/tidb/server_id/<id>` release callback invoked on [`Domain::close`] before stopping loops (Go `domain.go:1282`).
+    pub release_server_id: Option<ReleaseServerIdFn>,
+}
 
 /// Default schema lease for `tidb-rs` (owner decision `D5 = (b)`, `D06.5` spec §6 #14): `15s`
 /// (`loadSchemaInLoop` tick interval `7.5s`). Go TiDB v8.5.8 defaults to `45s`.
@@ -117,11 +166,35 @@ pub struct Domain {
     schema_syncer: RwLock<Option<Arc<dyn SchemaSyncer>>>,
     /// Optional gate guarding MDL-OFF `update_self_version` reports (coexisting PoC drain).
     self_version_gate: RwLock<Option<SelfVersionGate>>,
-    /// Shutdown signal (`do.exit` in Go) stopping `loadSchemaInLoop`, `mustRestartSyncer`,
-    /// and `mustReload`.
+    /// Optional node-side `InfoSyncer` (`do.info` in Go).
+    info: RwLock<Option<Arc<InfoSyncer>>>,
+    /// Whether `/topology/tidb/<ip>:<listening_port>` registration is disabled.
+    skip_register_to_dashboard: AtomicBool,
+    /// Whether an external owner (`poc-domain::SchemaSync`) holds etcd registration.
+    external_registration_owner: AtomicBool,
+    /// Read-only invariant: owner election is always disabled (`false`).
+    owner_election_enabled: AtomicBool,
+    /// Cluster-unique server ID (`do.serverID` in Go).
+    server_id: AtomicU64,
+    /// `1` when `/tidb/server_id` acquisition failed / lost PD connection (`do.isLostConnectionToPD`).
+    is_lost_connection_to_pd: AtomicU32,
+    /// Optional cluster `/tidb/server_id/<id>` release callback invoked during [`Domain::close`].
+    release_server_id: Mutex<Option<ReleaseServerIdFn>>,
+    /// Optional callback invoked once during [`Domain::close`] (`do.onClose`).
+    on_close: Mutex<Option<OnCloseFn>>,
+    /// Shared system variable cache (`mysql.global_variables`, D06.5 spec §8).
+    sys_var_cache: RwLock<Arc<SysVarCache>>,
+    /// Shared `mysql.tidb` key-value snapshot (`tidb_gc_*`, etc.).
+    tidb_table: RwLock<Arc<RwLock<HashMap<String, String>>>>,
+    /// Shutdown signal (`do.exit` in Go) stopping `loadSchemaInLoop`, `infoSyncerKeeper`,
+    /// `topologySyncerKeeper`, `mustRestartSyncer`, and `mustReload`.
     exit_tx: watch::Sender<bool>,
     /// Background task handle for [`Domain::load_schema_in_loop`].
     schema_loop_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Background task handle for [`Domain::info_syncer_keeper`].
+    info_keeper_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Background task handle for [`Domain::topology_syncer_keeper`].
+    topology_keeper_handle: Mutex<Option<JoinHandle<()>>>,
     /// `m`: Reload runs once at a time (held across the loads' awaits).
     m: tokio::sync::Mutex<()>,
     /// `instancePlanCache`: set once by `InitInstancePlanCache` (plan_cache.rs).
@@ -160,8 +233,20 @@ pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) ->
         schema_validator,
         schema_syncer: RwLock::new(None),
         self_version_gate: RwLock::new(None),
+        info: RwLock::new(None),
+        skip_register_to_dashboard: AtomicBool::new(false),
+        external_registration_owner: AtomicBool::new(false),
+        owner_election_enabled: AtomicBool::new(false),
+        server_id: AtomicU64::new(0),
+        is_lost_connection_to_pd: AtomicU32::new(0),
+        release_server_id: Mutex::new(None),
+        on_close: Mutex::new(None),
+        sys_var_cache: RwLock::new(Arc::new(SysVarCache::new())),
+        tidb_table: RwLock::new(Arc::new(RwLock::new(HashMap::new()))),
         exit_tx,
         schema_loop_handle: Mutex::new(None),
+        info_keeper_handle: Mutex::new(None),
+        topology_keeper_handle: Mutex::new(None),
         requirement,
         store,
         m: tokio::sync::Mutex::new(()),
@@ -794,28 +879,349 @@ impl Domain {
         }));
     }
 
-    /// Signals `exit`, waits for [`Domain::load_schema_in_loop`] to exit (bounded to 5s), and
-    /// closes the attached [`SchemaSyncer`] (if any).
-    // glue: graceful lifecycle shutdown for loadSchemaInLoop and SchemaSyncer
+    /// Asserts read-only startup invariants:
+    /// 1. No cluster owner election (DDL / stats / bindinfo / autoid) may be enabled (`N11` §4.1).
+    /// 2. Single registration ownership: if an external owner (e.g. `poc-domain::SchemaSync`) owns
+    ///    etcd registration, this `Domain` must not hold an active `InfoSyncer` or `SchemaSyncer`.
+    // glue: startup no-owner-election and single-registration-ownership assertions
+    fn assert_startup_invariants(
+        &self,
+        enable_owner_election: bool,
+        external_registration_owner: bool,
+        has_info_syncer: bool,
+        has_schema_syncer: bool,
+    ) -> Result<(), Error> {
+        if enable_owner_election || self.owner_election_enabled.load(Ordering::SeqCst) {
+            return Err(tidb_base::errors::new(
+                "read-only tidb-rs domain forbids owner election (DDL/stats/bindinfo/autoid)",
+            ));
+        }
+        if external_registration_owner && (has_info_syncer || has_schema_syncer) {
+            return Err(tidb_base::errors::new(
+                "single-registration-ownership violation: external registration owner already holds etcd registration",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Initializes the [`Domain`]: enforces read-only invariants, optionally initializes attached
+    /// `InfoSyncer` / `SchemaSyncer` and acquires `/tidb/server_id`, performs the initial schema
+    /// reload, and re-reloads if the initial reload exceeded `schema_lease / 2`.
+    // go: Domain.Init L2 (read-only node: no DDL/owner-election/resource-group/autoid; enforces startup no-owner-election and single-registration-ownership invariants)
+    pub async fn init(&self, cfg: DomainInitConfig) -> Result<(), Error> {
+        let has_info = cfg.info_syncer.is_some() || self.info_syncer().is_some();
+        let has_syncer = cfg.schema_syncer.is_some() || self.schema_syncer().is_some();
+        self.assert_startup_invariants(
+            cfg.enable_owner_election,
+            cfg.external_registration_owner,
+            has_info,
+            has_syncer,
+        )?;
+        self.external_registration_owner
+            .store(cfg.external_registration_owner, Ordering::SeqCst);
+        self.skip_register_to_dashboard
+            .store(cfg.skip_register_to_dashboard, Ordering::SeqCst);
+
+        // step 1: prepare the info/schema syncer which domain reload needed.
+        if let Some(info) = cfg.info_syncer {
+            info.init(cfg.skip_register_to_dashboard).await?;
+            *self.info.write() = Some(info);
+        }
+        if let Some(syncer) = cfg.schema_syncer {
+            syncer.init().await?;
+            *self.schema_syncer.write() = Some(syncer);
+        }
+
+        if let Some(release_fn) = cfg.release_server_id {
+            *self.release_server_id.lock() = Some(release_fn);
+        }
+
+        // step 2: initialize global kill server ID if requested.
+        if let Some(acquire_fn) = cfg.acquire_server_id {
+            match acquire_fn().await {
+                Err(err) => {
+                    tidb_base::log_error!("acquire serverID failed", "error" => &err);
+                    self.is_lost_connection_to_pd.store(1, Ordering::SeqCst);
+                }
+                Ok(id) => {
+                    self.server_id.store(id, Ordering::SeqCst);
+                    if let Some(info) = self.info_syncer() {
+                        info.store_server_info().await?;
+                    }
+                    self.is_lost_connection_to_pd.store(0, Ordering::SeqCst);
+                }
+            }
+        } else if !has_info && self.server_id.load(Ordering::SeqCst) == 0 {
+            self.server_id
+                .store(SERVER_ID_FOR_STANDALONE, Ordering::SeqCst);
+        }
+
+        let start_reload_time = Instant::now();
+        // step 3: domain reload the infoSchema.
+        self.reload().await?;
+
+        let sub = start_reload_time.elapsed();
+        // The reload operation takes more than schemaLease / 2 and a new reload was not performed,
+        // the next query may respond with ErrInfoSchemaExpired. Do a new reload to refresh lease.
+        if !self.schema_lease.is_zero() && sub > self.schema_lease / 2 {
+            tidb_base::log_warn!(
+                "loading schema and starting ddl take a long time, we do a new reload",
+                "take time" => sub,
+            );
+            self.reload().await?;
+        }
+        Ok(())
+    }
+
+    /// Starts the [`Domain`]'s background loops on `handle` after re-asserting startup invariants.
+    // go: Domain.Start L2 (read-only node: spawns schema, infoSyncer, and topologySyncer loops without DDL/owner/write-path workers)
+    pub fn start(self: &Arc<Self>, handle: &tokio::runtime::Handle) -> Result<(), Error> {
+        self.assert_startup_invariants(
+            false,
+            self.external_registration_owner.load(Ordering::SeqCst),
+            self.info_syncer().is_some(),
+            self.schema_syncer().is_some(),
+        )?;
+
+        if self.schema_syncer().is_some() {
+            self.start_load_schema_loop(handle);
+        }
+        if self.info_syncer().is_some() {
+            {
+                let mut slot = self.info_keeper_handle.lock();
+                if slot.is_none() {
+                    let domain = Arc::clone(self);
+                    *slot = Some(handle.spawn(async move {
+                        domain.info_syncer_keeper().await;
+                    }));
+                }
+            }
+            if !self.skip_register_to_dashboard.load(Ordering::SeqCst) {
+                let mut slot = self.topology_keeper_handle.lock();
+                if slot.is_none() {
+                    let domain = Arc::clone(self);
+                    *slot = Some(handle.spawn(async move {
+                        domain.topology_syncer_keeper().await;
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Close closes the Domain and releases its resources (bounding background loop shutdown to 5s).
+    // go: Domain.Close L2 (read-only node omits DDL/TTL/runaway/stats/BR write-path handles; intentional #576 / D06.5 spec §6 decision: removes topology info on shutdown instead of relying on TTL)
     pub async fn close(&self) {
+        let start_time = Instant::now();
+        // log-skip: pkg/domain/domain.go:1268 ttlJobManager write-path is not ported (read-only node)
+        // log-skip: pkg/domain/domain.go:1277 ttlJobManager write-path is not ported (read-only node)
+        // log-skip: pkg/domain/domain.go:1279 ttlJobManager write-path is not ported (read-only node)
+        let info = self.info_syncer();
+        if let Some(info) = &info {
+            info.remove_server_info().await;
+            info.remove_min_start_ts().await;
+        }
+        // Release `/tidb/server_id/<id>` before signaling `exit_tx` / stopping keepers (Go `domain.go:1282`).
+        let release_fn = self.release_server_id.lock().take();
+        if let Some(release_fn) = release_fn {
+            release_fn().await;
+        }
         self.exit_tx.send_replace(true);
-        let handle = self.schema_loop_handle.lock().take();
-        if let Some(mut h) = handle
-            && tokio::time::timeout(Duration::from_secs(5), &mut h)
+        let handles = [
+            self.schema_loop_handle.lock().take(),
+            self.info_keeper_handle.lock().take(),
+            self.topology_keeper_handle.lock().take(),
+        ];
+        for mut h in handles.into_iter().flatten() {
+            if tokio::time::timeout(Duration::from_secs(5), &mut h)
                 .await
                 .is_err()
-        {
-            h.abort();
-            let _ = h.await;
+            {
+                h.abort();
+                let _ = h.await;
+            }
+        }
+        if let Some(info) = &info {
+            // Intentional #576 / D06.5 spec §6 decision (see Domain::close's `// go:` note):
+            // Go relies on topology TTL to expire on shutdown, whereas tidb-rs explicitly removes
+            // `/topology/tidb/<ip>:<port>/{info,ttl}` once `topologySyncerKeeper` has stopped.
+            if !self.skip_register_to_dashboard.load(Ordering::SeqCst) {
+                info.remove_topology_info().await;
+            }
+            info.close_session().await;
         }
         if let Some(syncer) = self.schema_syncer() {
             syncer.close().await;
         }
+        if let Some(on_close) = self.on_close.lock().take() {
+            on_close();
+        }
+        tidb_base::log_info!("domain closed", "take time" => start_time.elapsed());
+    }
+
+    /// `InfoSyncer` returns the attached [`InfoSyncer`], if any.
+    // go: Domain.InfoSyncer L1
+    pub fn info_syncer(&self) -> Option<Arc<InfoSyncer>> {
+        self.info.read().as_ref().map(Arc::clone)
+    }
+
+    /// `SetOnClose` registers a callback invoked once when [`Domain::close`] finishes.
+    // go: Domain.SetOnClose L1
+    pub fn set_on_close(&self, on_close: impl FnOnce() + Send + Sync + 'static) {
+        *self.on_close.lock() = Some(Box::new(on_close));
+    }
+
+    /// Synchronizes `server_id` and `is_lost_connection_to_pd` from the active cluster lease keeper.
+    // glue: sync server_id and PD loss flag when ServerIdLease reconnects or loses connectivity
+    pub fn sync_server_id(&self, id: u64, lost_pd: bool) {
+        self.server_id.store(id, Ordering::SeqCst);
+        self.is_lost_connection_to_pd
+            .store(u32::from(lost_pd), Ordering::SeqCst);
+    }
+
+    /// Returns the node's acquired server ID (`0` before initialization or on failure).
+    // go: Domain.ServerID L1
+    pub fn server_id(&self) -> u64 {
+        self.server_id.load(Ordering::SeqCst)
+    }
+
+    /// Returns whether `/tidb/server_id` acquisition reported lost PD connectivity.
+    // go: Domain.IsLostConnectionToPD L1
+    pub fn is_lost_connection_to_pd(&self) -> bool {
+        self.is_lost_connection_to_pd.load(Ordering::SeqCst) != 0
+    }
+
+    /// Wires a shared [`SysVarCache`] into this [`Domain`].
+    // glue: shared SysVarCache wiring from SysVarSync
+    pub fn set_sys_var_cache(&self, cache: Arc<SysVarCache>) {
+        *self.sys_var_cache.write() = cache;
+    }
+
+    /// Returns the domain's [`SysVarCache`].
+    // glue: shared SysVarCache accessor
+    pub fn sys_var_cache(&self) -> Arc<SysVarCache> {
+        Arc::clone(&self.sys_var_cache.read())
+    }
+
+    /// Wires a shared `mysql.tidb` snapshot map into this [`Domain`].
+    // glue: shared mysql.tidb snapshot wiring from SysVarSync
+    pub fn set_tidb_table(&self, table: Arc<RwLock<HashMap<String, String>>>) {
+        *self.tidb_table.write() = table;
+    }
+
+    /// Returns the domain's `mysql.tidb` snapshot map.
+    // glue: shared mysql.tidb snapshot accessor
+    pub fn tidb_table(&self) -> Arc<RwLock<HashMap<String, String>>> {
+        Arc::clone(&self.tidb_table.read())
+    }
+
+    /// Reads a key from the domain's synced `mysql.tidb` snapshot, returning an empty-result
+    /// error when absent so `varsutil` falls back to its default.
+    // glue: mysql.tidb snapshot lookup on Domain
+    pub fn get_tidb_table_value(&self, name: &str) -> Result<String, Error> {
+        let table = self.tidb_table();
+        if let Some(val) = table.read().get(name).cloned() {
+            return Ok(val);
+        }
+        Err(tidb_base::errors::new("empty result"))
+    }
+
+    /// `GetSessionCache` gets a copy of the session sysvar cache.
+    // go: pkg/domain/sysvar_cache.go Domain.GetSessionCache L2 (delegates to shared SysVarCache without blocking TiKV rebuild on a session)
+    pub fn get_session_cache(&self) -> Result<HashMap<String, String>, Error> {
+        let cache = self.sys_var_cache();
+        if cache.needs_rebuild() {
+            return Err(tidb_base::errors::new(
+                "the global variables of the cluster are not loaded yet (mysql.global_variables)",
+            ));
+        }
+        Ok(cache.session_cache())
+    }
+
+    /// `GetGlobalVar` gets an individual global var from the sysvar cache.
+    // go: pkg/domain/sysvar_cache.go Domain.GetGlobalVar L2 (delegates to shared SysVarCache without blocking TiKV rebuild on a session)
+    pub fn get_global_var(&self, name: &str) -> Result<String, Error> {
+        // log-skip: pkg/domain/sysvar_cache.go:81 emitted by delegated SysVarCache::global_var in crates/systable/src/sysvar_cache.rs
+        let cache = self.sys_var_cache();
+        if cache.needs_rebuild() {
+            return Err(tidb_base::errors::new(
+                "the global variables of the cluster are not loaded yet (mysql.global_variables)",
+            ));
+        }
+        cache.global_var(name)
+    }
+
+    /// Background keeper reporting `minstartts` and restarting the `InfoSyncer` etcd session.
+    // go: Domain.infoSyncerKeeper L1
+    pub async fn info_syncer_keeper(&self) {
+        if let Some(info) = self.info_syncer() {
+            let mut ticker = tokio::time::interval(ReportInterval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            let mut exit_rx = self.exit_tx.subscribe();
+            loop {
+                let mut done_rx = info.done();
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut exit_rx) => {
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        info.report_min_start_ts(self.store.as_ref()).await;
+                    }
+                    _ = wait_watch_true(&mut done_rx) => {
+                        tidb_base::log_info!("server info syncer need to restart");
+                        if let Err(err) = info.restart().await {
+                            tidb_base::log_error!("server info syncer restart failed", "error" => &err);
+                            tokio::task::yield_now().await;
+                        } else {
+                            tidb_base::log_info!("server info syncer restarted");
+                        }
+                    }
+                }
+            }
+        }
+        tidb_base::log_info!("infoSyncerKeeper exited.");
+    }
+
+    /// Background keeper refreshing `/topology/tidb` TTL and restarting its etcd session.
+    // go: Domain.topologySyncerKeeper L1
+    pub async fn topology_syncer_keeper(&self) {
+        if let Some(info) = self.info_syncer() {
+            let mut ticker = tokio::time::interval(TopologyTimeToRefresh);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            let mut exit_rx = self.exit_tx.subscribe();
+            loop {
+                let mut done_rx = info.topology_done();
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut exit_rx) => {
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        if let Err(err) = info.store_topology_info().await {
+                            tidb_base::log_error!("refresh topology in loop failed", "error" => &err);
+                        }
+                    }
+                    _ = wait_watch_true(&mut done_rx) => {
+                        tidb_base::log_info!("server topology syncer need to restart");
+                        if let Err(err) = info.restart_topology().await {
+                            tidb_base::log_error!("server topology syncer restart failed", "error" => &err);
+                            tokio::task::yield_now().await;
+                        } else {
+                            tidb_base::log_info!("server topology syncer restarted");
+                        }
+                    }
+                }
+            }
+        }
+        tidb_base::log_info!("topologySyncerKeeper exited.");
     }
 
     /// Background schema reload loop driven by `schema_lease / 2` ticks, etcd
     /// `/tidb/ddl/global_schema_version` watch notifications, and etcd session expiry.
-    // go: Domain.loadSchemaInLoop L2 (deferFn.check, refreshMDLCheckTableInfo, and mdlCheckCh land in Part 2c-2 / Part 2e)
+    // go: Domain.loadSchemaInLoop L2 (refreshMDLCheckTableInfo and mdlCheckCh land in Part 2e)
     pub async fn load_schema_in_loop(&self) {
         let Some(syncer) = self.schema_syncer() else {
             return;
@@ -961,6 +1367,46 @@ impl Domain {
             return true;
         }
         false
+    }
+}
+
+impl DomainAccessor for Domain {
+    // glue: N0 DomainAccessor.latest_schema_version
+    fn latest_schema_version(&self) -> Option<i64> {
+        self.info_schema().map(|is| is.schema_meta_version())
+    }
+
+    // glue: N0 DomainAccessor.latest_table_by_id_resident
+    fn latest_table_by_id_resident(&self, table_id: i64) -> LatestTableLookup {
+        let Some(is) = self.info_schema() else {
+            return LatestTableLookup::NotFound;
+        };
+        let schema_version = is.schema_meta_version();
+        match is.table_by_id_resident(table_id) {
+            Ok(Some(tbl)) => LatestTableLookup::Found(Arc::clone(tbl.meta())),
+            Ok(None) => LatestTableLookup::NotFound,
+            Err(()) => LatestTableLookup::NotResident {
+                table_id,
+                schema_version,
+            },
+        }
+    }
+
+    // glue: N0 DomainAccessor.latest_table_by_name_resident
+    fn latest_table_by_name_resident(
+        &self,
+        schema: &CIStr,
+        table: &CIStr,
+    ) -> LatestTableByNameLookup {
+        let Some(is) = self.info_schema() else {
+            return LatestTableByNameLookup::NotFound;
+        };
+        let schema_version = is.schema_meta_version();
+        match is.table_by_name_resident(schema, table) {
+            Ok(Some(tbl)) => LatestTableByNameLookup::Found(Arc::clone(tbl.meta())),
+            Ok(None) => LatestTableByNameLookup::NotResident { schema_version },
+            Err(_) => LatestTableByNameLookup::NotFound,
+        }
     }
 }
 

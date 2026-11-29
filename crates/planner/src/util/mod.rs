@@ -5,6 +5,7 @@
 pub mod column;
 pub mod coreusage;
 pub mod costusage;
+pub mod domainmisc;
 pub mod explain_misc;
 pub mod fixcontrol;
 pub mod handle_cols;

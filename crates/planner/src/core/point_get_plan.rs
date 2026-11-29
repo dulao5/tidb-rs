@@ -1140,7 +1140,7 @@ fn collect_where_col_names(expr: &Expr, tbl_alias: &CIStr, out: &mut Vec<String>
 
 /// `tblName *resolve.TableNameW` of Go is the resolved name plus the AST fields Go reads
 /// through the embedded `*ast.TableName` (`Schema`, `PartitionNames`, `IndexHints`).
-// go: checkTblIndexForPointPlan L2 (the latest-schema check of FOR UPDATE / read committed needs the domain: blocked-by:D06.5)
+// go: checkTblIndexForPointPlan L1
 #[allow(clippy::too_many_arguments)]
 fn check_tbl_index_for_point_plan<T>(
     ctx: &mut PlanCtx<'_>,
@@ -1158,8 +1158,7 @@ fn check_tbl_index_for_point_plan<T>(
 ) -> Result<Option<PointGetPlan>, Error> {
     let mut check = check || ctx.vars.is_isolation(ReadCommitted);
     check = check && ctx.vars.connection_id > 0;
-    // log-skip: checkTblIndexForPointPlan:1569 domainmisc.GetLatestIndexInfo is blocked-by:D06.5
-    // log-skip: checkTblIndexForPointPlan:1589 domainmisc.GetLatestIndexInfo is blocked-by:D06.5
+    let mut latest_indexes: Option<std::collections::HashMap<i64, Arc<IndexInfo>>> = None;
 
     let tbl = &tbl_name.table_info;
     let mut db_name = tbl_name_schema.l.clone();
@@ -1195,13 +1194,36 @@ fn check_tbl_index_for_point_plan<T>(
             }
         }
         if is_table_dual {
+            if check && latest_indexes.is_none() {
+                match crate::util::domainmisc::get_latest_index_info(
+                    ctx.domain_accessor.as_deref(),
+                    tbl.id,
+                    0,
+                ) {
+                    Ok((indexes, should_check)) => {
+                        latest_indexes = indexes;
+                        check = should_check;
+                    }
+                    Err(err)
+                        if crate::util::domainmisc::is_latest_table_not_resident(&err)
+                            .is_some() =>
+                    {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        tidb_base::log_warn!("get information schema failed", "error" => &err);
+                        return Ok(None);
+                    }
+                }
+            }
             if check {
-                // domainmisc.GetLatestIndexInfo: the index in the latest schema.
-                // glue: blocked-by:D06.5 (domainmisc.GetLatestIndexInfo)
-                return Err(blocked(
-                    "D06.5",
-                    "GetLatestIndexInfo (the latest schema of a point get in FOR UPDATE / READ COMMITTED)",
-                ));
+                let ok = latest_indexes
+                    .as_ref()
+                    .and_then(|m| m.get(&idx_info.id))
+                    .is_some_and(|latest_idx| latest_idx.state == StatePublic);
+                if !ok {
+                    continue;
+                }
             }
             // R29 (spec §5.2 item 5): use resolved lowercase `db_name` rather than possibly empty `tbl_name_schema.o`.
             let mut p = new_point_get_plan(ctx, &db_name, schema, tbl, names);
@@ -1212,12 +1234,35 @@ fn check_tbl_index_for_point_plan<T>(
         else {
             continue;
         };
+        if check && latest_indexes.is_none() {
+            match crate::util::domainmisc::get_latest_index_info(
+                ctx.domain_accessor.as_deref(),
+                tbl.id,
+                0,
+            ) {
+                Ok((indexes, should_check)) => {
+                    latest_indexes = indexes;
+                    check = should_check;
+                }
+                Err(err)
+                    if crate::util::domainmisc::is_latest_table_not_resident(&err).is_some() =>
+                {
+                    return Err(err);
+                }
+                Err(err) => {
+                    tidb_base::log_warn!("get information schema failed", "error" => &err);
+                    return Ok(None);
+                }
+            }
+        }
         if check {
-            // glue: blocked-by:D06.5 (domainmisc.GetLatestIndexInfo)
-            return Err(blocked(
-                "D06.5",
-                "GetLatestIndexInfo (the latest schema of a point get in FOR UPDATE / READ COMMITTED)",
-            ));
+            let ok = latest_indexes
+                .as_ref()
+                .and_then(|m| m.get(&idx_info.id))
+                .is_some_and(|latest_idx| latest_idx.state == StatePublic);
+            if !ok {
+                continue;
+            }
         }
         let mut p = new_point_get_plan(ctx, &db_name, schema, tbl, names);
         p.index_info = Some(Arc::clone(idx_info));

@@ -51,6 +51,7 @@ use super::{BoxFut, NewPrepared, NewStack};
 pub struct ClusterGlobals {
     cache: Arc<SysVarCache>,
     tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
+    domain: Option<Arc<tidb_domain::Domain>>,
     /// The session the type validation of a global value runs on (Go validates on the
     /// calling session, which the accessor cannot reach from inside it; made at the first
     /// read, D06.5 spec §8.2).
@@ -63,6 +64,7 @@ impl ClusterGlobals {
         ClusterGlobals {
             cache,
             tidb_table: None,
+            domain: None,
             scratch: Mutex::new(None),
         }
     }
@@ -79,6 +81,13 @@ impl ClusterGlobals {
         tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
     ) -> Self {
         self.tidb_table = tidb_table;
+        self
+    }
+
+    /// Attach an optional ported [`tidb_domain::Domain`] so `get_tidb_table_value` delegates
+    /// through `Domain::get_tidb_table_value`.
+    pub(crate) fn with_domain_opt(mut self, domain: Option<Arc<tidb_domain::Domain>>) -> Self {
+        self.domain = domain;
         self
     }
 
@@ -129,15 +138,35 @@ impl GlobalVarAccessor for ClusterGlobals {
             tidb_base::log_info!("sysvar does not exist. sysvar cache may be stale", "name" => name);
             return Err(ErrUnknownSystemVar.gen_with_stack_by_args(vec![name.to_owned().into()]));
         };
-        if self.cache.needs_rebuild() {
-            return Err(ClusterGlobals::not_loaded());
-        }
-        let sys_var = match self.cache.global_var(name) {
-            Ok(v) => v,
-            Err(_) => {
-                // The sysvar exists, but there is no cache entry yet.
-                tidb_base::log_info!("sysvar not in cache yet. sysvar cache may be stale", "name" => name);
-                return Ok(sv.value.clone());
+        let sys_var = match &self.domain {
+            Some(domain)
+                if Arc::ptr_eq(&domain.sys_var_cache(), &self.cache)
+                    || self.cache.needs_rebuild() =>
+            {
+                if domain.sys_var_cache().needs_rebuild() {
+                    return Err(ClusterGlobals::not_loaded());
+                }
+                match domain.get_global_var(name) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // The sysvar exists, but there is no cache entry yet.
+                        tidb_base::log_info!("sysvar not in cache yet. sysvar cache may be stale", "name" => name);
+                        return Ok(sv.value.clone());
+                    }
+                }
+            }
+            _ => {
+                if self.cache.needs_rebuild() {
+                    return Err(ClusterGlobals::not_loaded());
+                }
+                match self.cache.global_var(name) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // The sysvar exists, but there is no cache entry yet.
+                        tidb_base::log_info!("sysvar not in cache yet. sysvar cache may be stale", "name" => name);
+                        return Ok(sv.value.clone());
+                    }
+                }
             }
         };
         // It might have been written from an earlier TiDB version, so we should do type
@@ -146,7 +175,8 @@ impl GlobalVarAccessor for ClusterGlobals {
         let vars = scratch.get_or_insert_with(|| {
             Box::new(SessionVars::new(Box::new(
                 ClusterGlobals::new(Arc::clone(&self.cache))
-                    .with_tidb_table_opt(self.tidb_table.clone()),
+                    .with_tidb_table_opt(self.tidb_table.clone())
+                    .with_domain_opt(self.domain.clone()),
             )))
         });
         let (sys_var, err) = sv.validate_from_type(vars, &sys_var, ScopeGlobal);
@@ -159,8 +189,11 @@ impl GlobalVarAccessor for ClusterGlobals {
     fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
         Err(blocked("D06.5", "SET GLOBAL in the new session"))
     }
-    // glue: reads synced mysql.tidb snapshot (returns empty-result error when missing so varsutil uses default)
+    // glue: delegates through Domain::get_tidb_table_value when attached, else reads synced mysql.tidb snapshot
     fn get_tidb_table_value(&self, name: &str) -> Result<String, Error> {
+        if let Some(domain) = &self.domain {
+            return domain.get_tidb_table_value(name);
+        }
         if let Some(table) = &self.tidb_table
             && let Some(val) = table.read().get(name).cloned()
         {
@@ -174,6 +207,15 @@ impl GlobalVarAccessor for ClusterGlobals {
     }
     // glue: Domain.GetSessionCache through the accessor (after the loader's rebuild; a cache never built is an error, D06.5 spec §8.2)
     fn session_cache(&self) -> Option<Result<HashMap<String, String>, Error>> {
+        if let Some(domain) = &self.domain
+            && (Arc::ptr_eq(&domain.sys_var_cache(), &self.cache) || self.cache.needs_rebuild())
+        {
+            return Some(
+                domain
+                    .get_session_cache()
+                    .map_err(|_| ClusterGlobals::not_loaded()),
+            );
+        }
         if self.cache.needs_rebuild() {
             return Some(Err(ClusterGlobals::not_loaded()));
         }
@@ -285,8 +327,11 @@ impl NewSession {
             tidb_planner::core::plan_cache_instance::register_instance_plan_cache_factory();
             d.init_instance_plan_cache();
         }
-        let accessor =
-            Box::new(ClusterGlobals::new(Arc::clone(&globals)).with_tidb_table_opt(tidb_table));
+        let accessor = Box::new(
+            ClusterGlobals::new(Arc::clone(&globals))
+                .with_tidb_table_opt(tidb_table)
+                .with_domain_opt(domain.clone()),
+        );
         let ts_tracker = Arc::new(Mutex::new(None));
         let ts_guards = Arc::new(Mutex::new(Vec::new()));
         let mut session = match store {
@@ -300,6 +345,7 @@ impl NewSession {
             }
             None => Session::new(Dialect::MySQL, accessor),
         };
+        session.set_domain(domain.clone());
         session.set_instance_plan_cache(domain.as_ref().and_then(|d| d.get_instance_plan_cache()));
         session.set_exec_pool(pool);
         NewSession {

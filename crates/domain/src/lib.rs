@@ -16,8 +16,9 @@ pub mod schema_validator;
 pub mod syncer;
 
 pub use domain::{
-    DEFAULT_SCHEMA_LEASE, Domain, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange,
-    SelfVersionGate, new_domain, new_domain_with_lease,
+    AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, Domain, DomainInitConfig, ErrInfoSchemaChanged,
+    ErrInfoSchemaExpired, RelatedSchemaChange, ReleaseServerIdFn, SelfVersionGate, new_domain,
+    new_domain_with_lease,
 };
 #[cfg(feature = "etcd")]
 pub use infosync::EtcdClientBackend;

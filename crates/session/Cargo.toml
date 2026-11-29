@@ -25,6 +25,7 @@ tidb-privilege = { workspace = true }
 # Datum parameters.
 tidb-types = { workspace = true }
 # Planner and executors (VS1-10…VS1-15).
+tidb-domain = { workspace = true }
 tidb-planner = { workspace = true }
 tidb-executor = { workspace = true }
 # The transaction context providers (D05.4).

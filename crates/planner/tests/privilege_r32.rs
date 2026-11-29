@@ -220,6 +220,7 @@ fn plan_as(
         instance_plan_cache: None,
         privilege_manager: Some(pm),
         session_manager: None,
+        domain_accessor: None,
     };
     let (_plan, names) = optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn)?;
     Ok(names)
