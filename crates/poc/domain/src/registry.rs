@@ -376,10 +376,10 @@ impl Registry {
         })
     }
 
-    /// Controls whether the registry's internal `SchemaValidator` emits Prometheus metrics.
-    /// Disabled when `tidb_domain::Domain` is active so metrics are not double-counted.
-    pub(crate) fn set_validator_emit_metrics(&self, enabled: bool) {
-        self.lock().health.validator.set_emit_metrics(enabled);
+    /// Controls whether the registry's internal `SchemaValidator` emits structured logs.
+    /// Disabled when `tidb_domain::Domain` is active so logs are not duplicated.
+    pub(crate) fn set_validator_emit_logs(&self, enabled: bool) {
+        self.lock().health.validator.set_emit_logs(enabled);
     }
 
     /// Active `start_ts` tracker reported to `/tidb/server/minstartts/<ddl_id>`.

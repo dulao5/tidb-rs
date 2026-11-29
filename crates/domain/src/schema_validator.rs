@@ -64,6 +64,7 @@ struct Expire {
 struct SchemaValidatorInner {
     is_started: bool,
     emit_metrics: bool,
+    emit_logs: bool,
     latest_schema_ver: i64,
     restart_schema_ver: i64,
     latest_schema_expire: Option<Expire>,
@@ -94,6 +95,8 @@ impl fmt::Debug for SchemaValidator {
     }
 }
 
+/// Produces an independent read-only snapshot of the validator's current state; a clone
+/// must not be driven (`update`/`stop`/`restart`).
 impl Clone for SchemaValidator {
     // glue: value-cloning snapshot of SchemaValidator state (used by poc-domain Health)
     fn clone(&self) -> Self {
@@ -119,6 +122,7 @@ pub fn new_schema_validator(
         inner: RwLock::new(SchemaValidatorInner {
             is_started: true,
             emit_metrics: true,
+            emit_logs: true,
             latest_schema_ver: 0,
             restart_schema_ver: 0,
             latest_schema_expire: None,
@@ -135,6 +139,13 @@ impl SchemaValidator {
     pub fn set_emit_metrics(&self, enabled: bool) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.emit_metrics = enabled;
+    }
+
+    /// Controls whether this validator emits structured logs. Defaults to `true`.
+    // glue: allow secondary transition adapters (e.g. poc-domain) to avoid duplicate logs
+    pub fn set_emit_logs(&self, enabled: bool) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.emit_logs = enabled;
     }
 
     /// Registers the callback invoked when `Update` processes `ActionFlashbackCluster`.
@@ -154,8 +165,10 @@ impl SchemaValidator {
     /// `Stop` stops checking the validity of transactions.
     // go: schemaValidator.Stop L1
     pub fn stop(&self) {
-        tidb_base::log_info!("the schema validator stops");
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if inner.emit_logs {
+            tidb_base::log_info!("the schema validator stops");
+        }
         if inner.emit_metrics {
             tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_STOP);
         }
@@ -180,10 +193,12 @@ impl SchemaValidator {
 
     // go-part: schemaValidator.Restart
     fn restart_inner(&self, loaded_ver: Option<i64>) {
-        tidb_base::log_info!("the schema validator restarts");
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if inner.emit_metrics {
             tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_RESTART);
+        }
+        if inner.emit_logs {
+            tidb_base::log_info!("the schema validator restarts");
         }
         inner.is_started = true;
         if let Some(ver) = loaded_ver {
@@ -239,7 +254,9 @@ impl SchemaValidator {
         let (flashback_killer, flashback_count) = {
             let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             if !inner.is_started {
-                tidb_base::log_info!("the schema validator stopped before updating");
+                if inner.emit_logs {
+                    tidb_base::log_info!("the schema validator stopped before updating");
+                }
                 return;
             }
 
@@ -278,13 +295,15 @@ impl SchemaValidator {
                         flashback_count += 1;
                     }
                 }
-                tidb_base::log_debug!(
-                    "update schema validator",
-                    "oldVer" => old_ver,
-                    "currVer" => curr_ver,
-                    "changedTableIDs" => tbl_ids,
-                    "changedActionTypes" => action_types,
-                );
+                if inner.emit_logs {
+                    tidb_base::log_debug!(
+                        "update schema validator",
+                        "oldVer" => old_ver,
+                        "currVer" => curr_ver,
+                        "changedTableIDs" => tbl_ids,
+                        "changedActionTypes" => action_types,
+                    );
+                }
             }
 
             let killer = if flashback_count > 0 {
@@ -328,7 +347,9 @@ impl SchemaValidatorInner {
             if self.emit_metrics {
                 tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_CACHE_EMPTY);
             }
-            tidb_base::log_info!("schema change history is empty", "currVer" => curr_ver);
+            if self.emit_logs {
+                tidb_base::log_info!("schema change history is empty", "currVer" => curr_ver);
+            }
             return true;
         }
         let newer_deltas = self.find_newer_deltas(curr_ver);
@@ -336,13 +357,15 @@ impl SchemaValidatorInner {
             if self.emit_metrics {
                 tidb_metrics::load_schema_inc(tidb_metrics::SCHEMA_VALIDATOR_CACHE_MISS);
             }
-            let deltas_json = encode_deltas_json(newer_deltas);
-            tidb_base::log_info!(
-                "the schema version is much older than the latest version",
-                "currVer" => curr_ver,
-                "latestSchemaVer" => self.latest_schema_ver,
-                "deltas" => LogValue::JsonBytes(&deltas_json),
-            );
+            if self.emit_logs {
+                let deltas_json = encode_deltas_json(newer_deltas);
+                tidb_base::log_info!(
+                    "the schema version is much older than the latest version",
+                    "currVer" => curr_ver,
+                    "latestSchemaVer" => self.latest_schema_ver,
+                    "deltas" => LogValue::JsonBytes(&deltas_json),
+                );
+            }
             return true;
         }
 
@@ -352,7 +375,7 @@ impl SchemaValidatorInner {
             let mut affected = false;
             for (i, &tbl_id) in item.related_ids.iter().enumerate() {
                 for &related_tbl_id in table_ids {
-                    if tbl_id == related_tbl_id || related_tbl_id == -1 || tbl_id == -1 {
+                    if tbl_id == related_tbl_id || related_tbl_id == -1 {
                         // If actionType >= 64, the left shift evaluates to 0 as in Go.
                         let act = item.related_actions.get(i).copied().unwrap_or(0);
                         let bit = if act < 64 { 1u64 << act } else { 0 };
@@ -366,14 +389,16 @@ impl SchemaValidatorInner {
             }
         }
         if !changed_tbl_map.is_empty() {
-            let mut tbl_ids: Vec<i64> = changed_tbl_map.keys().copied().collect();
-            tbl_ids.sort_unstable();
-            tidb_base::log_info!(
-                "schema of tables in the transaction are changed",
-                "conflicted table IDs" => tbl_ids.as_slice(),
-                "transaction schema" => curr_ver,
-                "schema versions that changed the tables" => changed_schema_vers.as_slice(),
-            );
+            if self.emit_logs {
+                let mut tbl_ids: Vec<i64> = changed_tbl_map.keys().copied().collect();
+                tbl_ids.sort_unstable();
+                tidb_base::log_info!(
+                    "schema of tables in the transaction are changed",
+                    "conflicted table IDs" => tbl_ids.as_slice(),
+                    "transaction schema" => curr_ver,
+                    "schema versions that changed the tables" => changed_schema_vers.as_slice(),
+                );
+            }
             return true;
         }
         false
@@ -484,15 +509,19 @@ impl SchemaValidator {
     ) -> (Option<RelatedSchemaChange>, CheckResult) {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         if !inner.is_started {
-            tidb_base::log_info!("the schema validator stopped before checking");
+            if inner.emit_logs {
+                tidb_base::log_info!("the schema validator stopped before checking");
+            }
             return (None, CheckResult::Unknown);
         }
 
         if schema_ver < inner.restart_schema_ver {
-            tidb_base::log_info!(
-                "the schema version is too old, TiDB and PD maybe unhealthy after the transaction started",
-                "schemaVer" => schema_ver,
-            );
+            if inner.emit_logs {
+                tidb_base::log_info!(
+                    "the schema version is too old, TiDB and PD maybe unhealthy after the transaction started",
+                    "schemaVer" => schema_ver,
+                );
+            }
             return (None, CheckResult::Fail);
         }
 
@@ -502,11 +531,13 @@ impl SchemaValidator {
             // related_physical_table_ids to check only the schema version.
             // When a transaction only contains DML on temporary tables, it passes Some(&[]).
             let Some(table_ids) = related_physical_table_ids else {
-                tidb_base::log_info!(
-                    "the related physical table ID is empty",
-                    "schemaVer" => schema_ver,
-                    "latestSchemaVer" => inner.latest_schema_ver,
-                );
+                if inner.emit_logs {
+                    tidb_base::log_info!(
+                        "the related physical table ID is empty",
+                        "schemaVer" => schema_ver,
+                        "latestSchemaVer" => inner.latest_schema_ver,
+                    );
+                }
                 return (None, CheckResult::Fail);
             };
 
@@ -533,7 +564,9 @@ impl SchemaValidatorInner {
     fn enqueue(&mut self, schema_version: i64, change: Option<&RelatedSchemaChange>) {
         let max_cnt = get_max_delta_schema_count();
         if max_cnt <= 0 {
-            tidb_base::log_info!("the schema validator enqueue", "delta max count" => max_cnt);
+            if self.emit_logs {
+                tidb_base::log_info!("the schema validator enqueue", "delta max count" => max_cnt);
+            }
             return;
         }
         let max_cnt_usize = max_cnt as usize;
@@ -561,11 +594,13 @@ impl SchemaValidatorInner {
         }
 
         if self.delta_schema_infos.len() > max_cnt_usize {
-            tidb_base::log_info!(
-                "the schema validator enqueue, queue is too long",
-                "delta max count" => max_cnt,
-                "remove schema version" => self.delta_schema_infos[0].schema_version,
-            );
+            if self.emit_logs {
+                tidb_base::log_info!(
+                    "the schema validator enqueue, queue is too long",
+                    "delta max count" => max_cnt,
+                    "remove schema version" => self.delta_schema_infos[0].schema_version,
+                );
+            }
             self.delta_schema_infos.remove(0);
         }
     }
@@ -597,23 +632,21 @@ fn contain_in(last_delta: &DeltaSchemaInfo, cur_delta: &DeltaSchemaInfo) -> bool
     true
 }
 
-/// Serializes delta entries as compact JSON bytes for `zap.Reflect("deltas", newerDeltas)`.
+/// Serializes delta entries as compact JSON bytes matching Go `zap.Reflect("deltas", newerDeltas)`.
+/// Because Go's `deltaSchemaInfo` has only unexported fields, `encoding/json` serializes each
+/// element as `{}` (e.g. `[{},{}]`).
 // glue: JSON encoding for DeltaSchemaInfo log field
 fn encode_deltas_json(deltas: &[DeltaSchemaInfo]) -> Vec<u8> {
-    use std::fmt::Write as _;
-    let mut out = String::from("[");
-    for (idx, d) in deltas.iter().enumerate() {
+    let mut out = Vec::with_capacity(2 + deltas.len().saturating_mul(3));
+    out.push(b'[');
+    for idx in 0..deltas.len() {
         if idx > 0 {
-            out.push(',');
+            out.push(b',');
         }
-        let _ = write!(
-            out,
-            "{{\"schemaVersion\":{},\"relatedIDs\":{:?},\"relatedActions\":{:?}}}",
-            d.schema_version, d.related_ids, d.related_actions
-        );
+        out.extend_from_slice(b"{}");
     }
-    out.push(']');
-    out.into_bytes()
+    out.push(b']');
+    out
 }
 
 #[cfg(test)]
@@ -918,8 +951,9 @@ mod tests {
             CheckResult::Fail
         );
 
-        // Flashback delta with tbl_id == -1 conflicts with any non-empty table_ids,
-        // while empty &[] still passes.
+        // Go only matches `tblID == relatedTblID || relatedTblID == -1`: a flashback delta
+        // carrying `phy_tbl_ids = [-1]` does NOT conflict with concrete table IDs (e.g. [999]),
+        // whereas a transaction passing the untracked-tables sentinel `[-1]` does conflict.
         v.update(
             ts(4_000),
             12,
@@ -928,6 +962,10 @@ mod tests {
         );
         assert_eq!(
             v.check(ts(4_000), 12, Some(&[999]), true).1,
+            CheckResult::Succ
+        );
+        assert_eq!(
+            v.check(ts(4_000), 12, Some(&[-1]), true).1,
             CheckResult::Fail
         );
         assert_eq!(v.check(ts(4_000), 12, Some(&[]), true).1, CheckResult::Succ);

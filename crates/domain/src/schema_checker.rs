@@ -36,6 +36,8 @@ impl SchemaVer for IntSchemaVer {
 }
 
 /// `SchemaOutOfDateRetryInterval`: backoff time in milliseconds before retrying (default 500 ms).
+/// Stored as integer milliseconds (sub-millisecond values truncate) rather than Go's nanosecond
+/// `atomic.Duration`.
 pub static SCHEMA_OUT_OF_DATE_RETRY_INTERVAL_MS: AtomicU64 = AtomicU64::new(500);
 
 /// `SchemaOutOfDateRetryTimes`: max retry count when the schema is out of date (default 10).

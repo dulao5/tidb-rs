@@ -39,11 +39,15 @@ pub(crate) struct SchemaValidator(tidb_domain::SchemaValidator);
 
 impl SchemaValidator {
     pub(crate) fn new(lease: Duration) -> SchemaValidator {
-        SchemaValidator(tidb_domain::new_schema_validator(lease, None))
+        let inner = tidb_domain::new_schema_validator(lease, None);
+        // Never emit Prometheus metrics from the PoC registry adapter: Go's schema validator
+        // metrics are owned exclusively by `tidb_domain::Domain` (`--new-stack != off`).
+        inner.set_emit_metrics(false);
+        SchemaValidator(inner)
     }
 
-    pub(crate) fn set_emit_metrics(&self, enabled: bool) {
-        self.0.set_emit_metrics(enabled);
+    pub(crate) fn set_emit_logs(&self, enabled: bool) {
+        self.0.set_emit_logs(enabled);
     }
 
     pub(crate) fn is_started(&self) -> bool {

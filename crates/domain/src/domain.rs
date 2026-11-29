@@ -600,6 +600,9 @@ impl Domain {
 
     /// `Reload` after `do.store.CurrentVersion`: the PoC domain's sync loop passes the
     /// timestamp of its own reload (module doc).
+    ///
+    /// Note: `start_time` begins after acquiring `self.m` and excludes the caller's TSO fetch
+    /// (`CurrentVersion`), whereas Go's `Reload` starts `startTime` before `CurrentVersion`.
     // go-part: Domain.Reload
     pub async fn reload_at(&self, mut version: u64) -> Result<ReloadResult, Error> {
         // Lock here for only once at the same time.
