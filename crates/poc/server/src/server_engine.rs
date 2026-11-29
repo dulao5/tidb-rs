@@ -813,6 +813,38 @@ mod tests {
             .await;
         });
 
+        // Ensure the server & any active client connections are torn down even if an assertion
+        // panics, so sibling tests (e.g. `serves_metrics_status_and_404`) never see leaked conns.
+        struct ServerCleanup {
+            stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            session_mgr: Arc<ServerSessionManager>,
+        }
+        impl Drop for ServerCleanup {
+            fn drop(&mut self) {
+                if let Some(tx) = self.stop_tx.take() {
+                    let _ = tx.send(());
+                }
+                self.session_mgr.kill_all_connections();
+            }
+        }
+        let mut cleanup = ServerCleanup {
+            stop_tx: Some(stop_tx),
+            session_mgr: Arc::clone(&session_mgr),
+        };
+
+        async fn poll_until<T>(mut f: impl FnMut() -> Option<T>, desc: &str) -> T {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(v) = f() {
+                    return v;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("timed out waiting for {desc}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
         let base_caps = mysql::ClientProtocol41
             | mysql::ClientSecureConnection
             | mysql::ClientPluginAuth
@@ -836,10 +868,18 @@ mod tests {
         let (_seq, ok) = read_pkt(&mut c).await;
         assert_eq!(ok[0], mysql::OKHeader);
 
-        // Live ProcessInfo for alice is visible immediately in ServerSessionManager!
-        let plist = session_mgr.show_process_list();
-        assert_eq!(plist.len(), 1);
-        let (&conn_id, pi_alice) = plist.iter().next().unwrap();
+        // Live ProcessInfo for alice appears right after handshake OK (Go has the same window
+        // between writeOK and s.clients[id] = cc, so poll with a short timeout).
+        let (conn_id, pi_alice) = poll_until(
+            || {
+                let plist = session_mgr.show_process_list();
+                (plist.len() == 1)
+                    .then(|| plist.into_iter().next())
+                    .flatten()
+            },
+            "alice ProcessInfo registration",
+        )
+        .await;
         assert_eq!(pi_alice.user, "alice");
         assert_eq!(pi_alice.command, mysql::ComSleep);
         let ctrl_alice = session_mgr.get_conn(conn_id).unwrap();
@@ -859,16 +899,22 @@ mod tests {
         let (_seq, ok_cu) = read_pkt(&mut c).await;
         assert_eq!(ok_cu[0], mysql::OKHeader);
 
-        let ctrl_bob = session_mgr.get_conn(conn_id).unwrap();
-        assert!(
-            !Arc::ptr_eq(&ctrl_alice.killer, &ctrl_bob.killer),
-            "COM_CHANGE_USER must re-register the new session's SqlKiller"
-        );
+        let (ctrl_bob, pi_bob) = poll_until(
+            || {
+                let ctrl = session_mgr.get_conn(conn_id)?;
+                let pi = session_mgr.get_process_info(conn_id)?;
+                (!Arc::ptr_eq(&ctrl_alice.killer, &ctrl.killer)
+                    && pi.user == "bob"
+                    && pi.command == mysql::ComSleep)
+                    .then_some((ctrl, pi))
+            },
+            "bob ConnControl/ProcessInfo after COM_CHANGE_USER",
+        )
+        .await;
         assert!(
             Arc::ptr_eq(&ctrl_alice.wait_shutdown, &ctrl_bob.wait_shutdown),
             "per-connection wait_shutdown must be preserved across COM_CHANGE_USER"
         );
-        let pi_bob = session_mgr.get_process_info(conn_id).unwrap();
         assert_eq!(pi_bob.user, "bob");
         assert_eq!(pi_bob.command, mysql::ComSleep);
 
@@ -878,16 +924,22 @@ mod tests {
         let (_seq, ok_reset) = read_pkt(&mut c).await;
         assert_eq!(ok_reset[0], mysql::OKHeader);
 
-        let ctrl_reset = session_mgr.get_conn(conn_id).unwrap();
-        assert!(
-            !Arc::ptr_eq(&ctrl_bob.killer, &ctrl_reset.killer),
-            "COM_RESET_CONNECTION must re-register the fresh session's SqlKiller"
-        );
+        let (ctrl_reset, pi_reset) = poll_until(
+            || {
+                let ctrl = session_mgr.get_conn(conn_id)?;
+                let pi = session_mgr.get_process_info(conn_id)?;
+                (!Arc::ptr_eq(&ctrl_bob.killer, &ctrl.killer)
+                    && pi.user == "bob"
+                    && pi.command == mysql::ComSleep)
+                    .then_some((ctrl, pi))
+            },
+            "reset ConnControl/ProcessInfo after COM_RESET_CONNECTION",
+        )
+        .await;
         assert!(
             Arc::ptr_eq(&ctrl_bob.wait_shutdown, &ctrl_reset.wait_shutdown),
             "per-connection wait_shutdown must be preserved across COM_RESET_CONNECTION"
         );
-        let pi_reset = session_mgr.get_process_info(conn_id).unwrap();
         assert_eq!(pi_reset.user, "bob");
         assert_eq!(pi_reset.command, mysql::ComSleep);
 
@@ -914,10 +966,21 @@ mod tests {
         )
         .await
         .expect("KILL CONNECTION must close client stream");
-        assert!(eof_res.is_err(), "expected EOF after KILL CONNECTION");
+        drop(c);
 
-        let _ = stop_tx.send(());
+        // Stop the server and wait for connection teardown BEFORE final assertions so a panic
+        // never leaks an active connection gauge into sibling tests.
+        if let Some(tx) = cleanup.stop_tx.take() {
+            let _ = tx.send(());
+        }
         let _ = srv_task.await;
+        poll_until(
+            || session_mgr.show_process_list().is_empty().then_some(()),
+            "empty processlist on teardown",
+        )
+        .await;
+        drop(cleanup);
         drop(rt);
+        assert!(eof_res.is_err(), "expected EOF after KILL CONNECTION");
     }
 }
