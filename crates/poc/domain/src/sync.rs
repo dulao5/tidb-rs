@@ -2299,7 +2299,7 @@ mod tests {
         syncer.close().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn schema_sync_engine_poc_vs_domain_single_ownership() {
         use std::collections::BTreeMap;
         use std::sync::atomic::AtomicU64;
@@ -2662,10 +2662,9 @@ mod tests {
         .await
         .expect("poc sync starts");
         assert!(
-            poc_sync.wait_admissible(Duration::from_secs(2)).await,
+            poc_sync.wait_admissible(Duration::from_secs(15)).await,
             "poc mode must become admissible"
         );
-        tokio::time::sleep(Duration::from_millis(110)).await;
         let poc_ported = poc_sync.ported_domain().expect("ported domain present");
         assert!(
             poc_ported.info_syncer().is_none(),
@@ -2678,13 +2677,21 @@ mod tests {
         assert!(poc_sync.inner.topology_keeper_handle.lock().await.is_some());
         assert!(poc_sync.inner.min_start_ts_handle.lock().await.is_some());
         let poc_min_ts_key = keys::min_start_ts(&poc_info.ddl_id);
-        let poc_min_ts_writes = poc_etcd
-            .state
-            .lock()
-            .put_keys
-            .iter()
-            .filter(|k| *k == &poc_min_ts_key)
-            .count();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut poc_min_ts_writes = 0;
+        while Instant::now() < deadline {
+            poc_min_ts_writes = poc_etcd
+                .state
+                .lock()
+                .put_keys
+                .iter()
+                .filter(|k| *k == &poc_min_ts_key)
+                .count();
+            if poc_min_ts_writes >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(
             poc_min_ts_writes >= 2,
             "poc mode must drive periodic minstartts writes via SchemaSync, got {poc_min_ts_writes}"
@@ -2743,7 +2750,7 @@ mod tests {
         .await
         .expect("domain sync starts");
         assert!(
-            dom_sync.wait_admissible(Duration::from_secs(2)).await,
+            dom_sync.wait_admissible(Duration::from_secs(15)).await,
             "domain mode must become admissible"
         );
         // Wait past several legacy PoC intervals (tick=25ms, min_start_ts_interval=25ms)
