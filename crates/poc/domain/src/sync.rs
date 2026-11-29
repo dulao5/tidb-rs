@@ -86,6 +86,8 @@ pub struct SyncConfig {
     pub min_start_ts_interval: Duration,
     /// Optional global sysvar cache for reading live `tidb_gc_max_wait_time` (defaults to 86400s).
     pub sys_var_cache: Option<Arc<tidb_systable::sysvar_cache::SysVarCache>>,
+    /// Live server session manager wired into `InfoSyncer::report_min_start_ts` (Rule 11).
+    pub session_mgr: Option<Arc<dyn tidb_sessionctx::session_mgr::SessionManager>>,
     /// When `true`, skips registering `/topology/tidb/<ip>:<listening_port>/{info,ttl}` (D1
     /// defaults to `false`: register with `"role": "read-only"`).
     pub skip_register_to_dashboard: bool,
@@ -107,6 +109,7 @@ impl std::fmt::Debug for SyncConfig {
             .field("enable_32bits_conn_id", &self.enable_32bits_conn_id)
             .field("min_start_ts_interval", &self.min_start_ts_interval)
             .field("has_sys_var_cache", &self.sys_var_cache.is_some())
+            .field("has_session_mgr", &self.session_mgr.is_some())
             .field(
                 "skip_register_to_dashboard",
                 &self.skip_register_to_dashboard,
@@ -134,8 +137,28 @@ impl SyncConfig {
             kill_all_connections: None,
             min_start_ts_interval: DEFAULT_MIN_START_TS_INTERVAL,
             sys_var_cache: None,
+            session_mgr: None,
             skip_register_to_dashboard: false,
         }
+    }
+}
+
+/// Fallback empty `SessionManager` used when `SyncConfig::session_mgr` is not supplied
+/// (e.g. standalone `poc-domain` tests), so `InfoSyncer::report_min_start_ts` still runs
+/// across `MinStartTsTracker`, `InfoCache`, and `get_min_inner_txn_start_ts`.
+struct EmptySessionManager;
+
+impl tidb_sessionctx::session_mgr::SessionManager for EmptySessionManager {
+    fn show_process_list(&self) -> HashMap<u64, Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+        HashMap::new()
+    }
+    fn get_process_info(&self, _id: u64) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+        None
+    }
+    fn kill(&self, _connection_id: u64, _query: bool, _max_execution_time: bool, _runaway: bool) {}
+    fn kill_all_connections(&self) {}
+    fn server_id(&self) -> u64 {
+        0
     }
 }
 
@@ -148,6 +171,7 @@ struct Registration {
 struct Inner {
     cfg: SyncConfig,
     kv: KvClient,
+    storage: crate::ported_domain::PocStorage,
     etcd: EtcdClient,
     ctrl_handle: tokio::runtime::Handle,
     registry: Arc<Registry>,
@@ -161,13 +185,15 @@ struct Inner {
     sync_loop_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     /// Cluster-unique `/tidb/server_id/<id>` lease handle when global kill is enabled.
     server_id_lease: Option<Arc<ServerIdLease>>,
-    server_id: std::sync::atomic::AtomicU64,
+    server_id: Arc<std::sync::atomic::AtomicU64>,
     labels: parking_lot::RwLock<std::collections::BTreeMap<String, String>>,
-    /// Ported `InfoSyncer` handling `/topology/tidb/<ip>:<listening_port>/{info,ttl}` and
-    /// `ServerInfoProvider` cluster discovery without duplicating `/tidb/server/info/<ddl_id>`.
+    /// Ported `InfoSyncer` handling `/topology/tidb/<ip>:<listening_port>/{info,ttl}`,
+    /// 4-way `ReportMinStartTS`, cached `GetDDLOwnerFn`, and `ServerInfoProvider` cluster
+    /// discovery without duplicating `/tidb/server/info/<ddl_id>` registration.
     info_syncer: Arc<tidb_domain::infosync::InfoSyncer>,
     server_id_keeper_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     topology_keeper_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    ddl_owner_watcher_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     wake: Notify,
     stalled: AtomicBool,
     stop: tokio::sync::watch::Sender<bool>,
@@ -242,23 +268,16 @@ impl SchemaSync {
                     None
                 };
                 let initial_server_id = cfg.info.server_id;
+                let server_id_atomic =
+                    Arc::new(std::sync::atomic::AtomicU64::new(initial_server_id));
                 let mut initial_labels = cfg.info.labels.clone();
                 crate::serverinfo::enforce_read_only_label(&mut initial_labels);
                 let mut initial_info = cfg.info.clone();
                 initial_info.labels = initial_labels.clone();
-                let etcd_backend = Arc::new(
-                    tidb_domain::infosync::EtcdClientBackend::new(
-                        etcd.clone(),
-                        cfg.pd_endpoints.clone(),
-                    )
-                    .with_runtime_handle(handle.clone()),
-                );
-                let info_syncer = tidb_domain::infosync::InfoSyncer::new_unregistered(
-                    initial_info,
-                    Some(Arc::clone(&etcd_backend) as Arc<dyn tidb_domain::infosync::EtcdBackend>),
-                    Some(etcd_backend as Arc<dyn tidb_domain::infosync::EtcdBackend>),
-                    None,
-                );
+                let sid_for_getter = Arc::clone(&server_id_atomic);
+                initial_info.server_id_getter =
+                    Some(Arc::new(move || sid_for_getter.load(Ordering::SeqCst)));
+
                 let (stop, _) = tokio::sync::watch::channel(false);
                 let registry = Registry::new(cfg.limits);
                 let ported = crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
@@ -272,37 +291,70 @@ impl SchemaSync {
                     // (PoC's adapter never emits Prometheus metrics in any mode).
                     registry.set_validator_emit_logs(false);
                 }
+
+                let etcd_backend = Arc::new(
+                    tidb_domain::infosync::EtcdClientBackend::new(
+                        etcd.clone(),
+                        cfg.pd_endpoints.clone(),
+                    )
+                    .with_runtime_handle(handle.clone()),
+                );
+                let info_cache = ported
+                    .as_ref()
+                    .map(|d| d.info_cache_arc() as Arc<dyn tidb_domain::infosync::InfoSchemaMinTs>);
+                let info_syncer = tidb_domain::infosync::InfoSyncer::new_unregistered(
+                    initial_info,
+                    Some(Arc::clone(&etcd_backend) as Arc<dyn tidb_domain::infosync::EtcdBackend>),
+                    Some(etcd_backend as Arc<dyn tidb_domain::infosync::EtcdBackend>),
+                    info_cache,
+                );
+                let session_mgr = cfg
+                    .session_mgr
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(EmptySessionManager));
+                info_syncer.set_session_manager(session_mgr);
+                let tracker_for_syncer = Arc::clone(registry.min_start_ts_tracker());
+                info_syncer.set_extra_min_start_ts_fn(Some(Arc::new(move || {
+                    tracker_for_syncer.active_start_ts()
+                })));
+
                 let skip_topology = cfg.skip_register_to_dashboard;
+                let storage = crate::ported_domain::PocStorage::new(kv.clone());
                 let inner = Arc::new(Inner {
                     registry,
                     ported,
                     cfg,
                     kv,
+                    storage,
                     etcd,
                     ctrl_handle: handle.clone(),
                     registration: tokio::sync::Mutex::new(None),
                     sync_loop_handle: tokio::sync::Mutex::new(None),
                     server_id_lease: server_id_lease.clone(),
-                    server_id: std::sync::atomic::AtomicU64::new(initial_server_id),
+                    server_id: server_id_atomic,
                     labels: parking_lot::RwLock::new(initial_labels),
                     info_syncer: Arc::clone(&info_syncer),
                     server_id_keeper_handle: tokio::sync::Mutex::new(None),
                     topology_keeper_handle: tokio::sync::Mutex::new(None),
+                    ddl_owner_watcher_handle: tokio::sync::Mutex::new(None),
                     wake: Notify::new(),
                     stalled: AtomicBool::new(false),
                     stop: stop.clone(),
                 });
                 if !skip_topology {
-                    if let Err(e) = inner.info_syncer.restart_topology().await {
-                        let err_str = e.to_string();
-                        tidb_base::log_error!(
-                            "store topology info failed",
-                            "error" => err_str.as_str(),
-                        );
-                    }
+                    // Fail startup on topology registration error, matching Go `InfoSyncer.Init`.
+                    inner
+                        .info_syncer
+                        .restart_topology()
+                        .await
+                        .map_err(|e| Error::Other(format!("store topology info: {e}")))?;
                     let topo_handle = inner.ctrl_handle.spawn(inner.clone().topology_keeper());
                     *inner.topology_keeper_handle.lock().await = Some(topo_handle);
                 }
+                let ddl_owner_handle = inner
+                    .ctrl_handle
+                    .spawn(Arc::clone(&inner.info_syncer).watch_ddl_owner_loop(stop.subscribe()));
+                *inner.ddl_owner_watcher_handle.lock().await = Some(ddl_owner_handle);
                 if let Some(lease) = server_id_lease {
                     let inner_for_restore = Arc::clone(&inner);
                     let lease_for_restore = Arc::clone(&lease);
@@ -365,61 +417,37 @@ impl SchemaSync {
         &self.inner.cfg.info.ddl_id
     }
 
-    /// Updates dynamic server labels (preserving `"role": "read-only"`) and republishes
-    /// `/tidb/server/info/<ddl_id>` if currently registered.
+    /// Updates dynamic server labels (preserving `"role": "read-only"`), republishes
+    /// `/tidb/server/info/<ddl_id>` under the active registration lease, and refreshes
+    /// `/topology/tidb/<ip>:<listening_port>/info` via the shared `InfoSyncer` (single etcd PUT).
     pub async fn update_server_labels(
         &self,
         labels: std::collections::BTreeMap<String, String>,
     ) -> Result<()> {
-        let mut merged = self.inner.labels.read().clone();
-        let mut changed = false;
-        for (k, v) in labels {
-            if k == crate::serverinfo::READ_ONLY_LABEL_KEY {
-                continue;
-            }
-            if merged.get(&k).map(String::as_str) != Some(v.as_str()) {
-                changed = true;
-                merged.insert(k, v);
-            }
-        }
-        if merged
-            .get(crate::serverinfo::READ_ONLY_LABEL_KEY)
-            .map(String::as_str)
-            != Some(crate::serverinfo::READ_ONLY_LABEL_VALUE)
-        {
-            changed = true;
-            crate::serverinfo::enforce_read_only_label(&mut merged);
-        }
-        if !changed {
-            return Ok(());
-        }
-        let lease = self
-            .inner
-            .registration
-            .lock()
+        self.inner
+            .info_syncer
+            .update_server_label_inner(&labels)
             .await
-            .as_ref()
-            .map(|r| r.lease);
-        if let Some(lease) = lease {
-            let mut info = self.inner.current_info();
-            info.labels = merged.clone();
-            timeout(self.inner.etcd().put(
-                info.key(),
-                info.to_json(),
-                Some(PutOptions::new().with_lease(lease)),
-            ))
-            .await?;
-        }
-        *self.inner.labels.write() = merged.clone();
-        self.inner.info_syncer.set_local_labels(merged);
-        if !self.inner.cfg.skip_register_to_dashboard {
-            self.inner
-                .info_syncer
-                .store_topology_info()
-                .await
-                .map_err(|e| Error::Other(e.to_string()))?;
-        }
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let updated = self
+            .inner
+            .info_syncer
+            .get_local_server_info()
+            .labels
+            .clone();
+        *self.inner.labels.write() = updated;
         Ok(())
+    }
+
+    /// Returns the live [`tidb_domain::infosync::InfoSyncer`] owned by this `SchemaSync` so the
+    /// server can install it as the process-global `InfoSyncer` and `ServerInfoProvider`.
+    pub fn info_syncer(&self) -> Arc<tidb_domain::infosync::InfoSyncer> {
+        Arc::clone(&self.inner.info_syncer)
+    }
+
+    /// Returns the zero-blocking cached DDL owner callback backed by `watch_ddl_owner_loop`.
+    pub fn ddl_owner_fn(&self) -> tidb_domain::infosync::GetDDLOwnerFn {
+        self.inner.info_syncer.ddl_owner_fn()
     }
 
     /// Returns a [`tidb_kv::ServerInfoProvider`] backed by this `SchemaSync`'s `InfoSyncer`
@@ -480,6 +508,14 @@ impl SchemaSync {
                 let started = Instant::now();
                 inner.stop.send_replace(true);
                 inner.wake.notify_one();
+                if let Some(mut ddl_w) = inner.ddl_owner_watcher_handle.lock().await.take()
+                    && tokio::time::timeout(Duration::from_secs(5), &mut ddl_w)
+                        .await
+                        .is_err()
+                {
+                    ddl_w.abort();
+                    let _ = ddl_w.await;
+                }
                 if let Some(mut topo) = inner.topology_keeper_handle.lock().await.take()
                     && tokio::time::timeout(Duration::from_secs(5), &mut topo)
                         .await
@@ -1023,13 +1059,8 @@ impl Inner {
             .ctrl_handle
             .spawn(self.clone().keep_alive(lease, epoch));
         *reg = Some(Registration { lease, keepalive });
-        if let Err(e) = self.report_min_start_ts_with_lease(lease).await {
-            let err_str = e.to_string();
-            tidb_base::log_warn!(
-                "reporting initial minStartTS in etcd failed",
-                "error" => err_str.as_str(),
-            );
-        }
+        self.info_syncer.set_external_lease(Some(lease));
+        self.report_min_start_ts_via_infosync().await;
         let lease_hex = format!("{lease:x}");
         tidb_base::log_info!(
             "registered in etcd",
@@ -1073,6 +1104,7 @@ impl Inner {
                     Ok(Ok(Some(_))) => {
                         let lease_hex = format!("{lease:x}");
                         tidb_base::log_warn!("lease expired", "lease" => lease_hex.as_str());
+                        self.info_syncer.set_external_lease(None);
                         self.registry.lease_lost(epoch);
                         return;
                     }
@@ -1135,42 +1167,27 @@ impl Inner {
             if self.stopped() {
                 break;
             }
-            if let Err(e) = self.report_min_start_ts_now().await {
-                let err_str = e.to_string();
-                tidb_base::log_warn!(
-                    "update minStartTS failed",
-                    "error" => err_str.as_str(),
-                );
-            }
+            let _ = self.report_min_start_ts_now().await;
         }
     }
 
     async fn report_min_start_ts_now(&self) -> Result<Option<u64>> {
-        let lease = self.registration.lock().await.as_ref().map(|r| r.lease);
-        let Some(lease) = lease else {
+        if self.registration.lock().await.is_none() || !self.registry.is_registered() {
             return Ok(None);
-        };
-        let min_ts = self.report_min_start_ts_with_lease(lease).await?;
+        }
+        let min_ts = self.report_min_start_ts_via_infosync().await;
         Ok(Some(min_ts))
     }
 
-    async fn report_min_start_ts_with_lease(&self, lease: i64) -> Result<u64> {
-        let current_ts = self.kv.current_ts().await?;
+    /// Delegates 4-way `ReportMinStartTS` to the ported `InfoSyncer` (processlist + cursors +
+    /// internal sessions + `InfoCache` + `MinStartTsTracker` + `get_min_inner_txn_start_ts`),
+    /// using the synchronized active registration lease.
+    async fn report_min_start_ts_via_infosync(&self) -> u64 {
         let gc_max_wait_secs = gc_max_wait_time_secs(self.cfg.sys_var_cache.as_deref());
-        let min_ts = self
-            .registry
-            .min_start_ts_tracker()
-            .compute(current_ts, gc_max_wait_secs);
-        if !self.registry.is_registered() {
-            return Ok(min_ts);
-        }
-        timeout(self.etcd().put(
-            keys::min_start_ts(&self.cfg.info.ddl_id),
-            min_ts.to_string(),
-            Some(PutOptions::new().with_lease(lease)),
-        ))
-        .await?;
-        Ok(min_ts)
+        tidb_sessionctx::variable::tidb_vars::GCMaxWaitTime
+            .store(gc_max_wait_secs, Ordering::SeqCst);
+        self.info_syncer.report_min_start_ts(&self.storage).await;
+        self.info_syncer.get_min_start_ts()
     }
 
     /// Leave synced mode (new epoch: in-flight synced statements' results are refused) and
@@ -1178,6 +1195,7 @@ impl Inner {
     /// `minstartts` keys.
     async fn deregister(&self, why: &str) {
         let mut reg = self.registration.lock().await;
+        self.info_syncer.set_external_lease(None);
         let was = self.registry.deregister();
         if let Some(ported) = &self.ported {
             on_ported_deregistered(ported.schema_validator(), was, why);

@@ -4714,4 +4714,33 @@ fn prepare_stmt_and_execute_respect_session_sql_mode() {
     assert_eq!(blocked_by(&concat), Some("D08.6"), "{concat}");
 }
 
+#[test]
+fn session_core_forwards_live_ddl_owner_fn_to_table_reader_context() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tidb_executor::glue::SessionContext as _;
+    use tidb_executor::table_reader::new_table_reader_executor_context;
+
+    let store = MockStore::new(1);
+    let mut s = session(&store);
+    assert!(s.core.get_ddl_owner_fn().is_none());
+    let ctx_before = new_table_reader_executor_context(&s.core).unwrap();
+    assert!(ctx_before.get_ddl_owner.is_none());
+
+    let owner_id = Arc::new(AtomicU64::new(42));
+    let owner_id_cb = Arc::clone(&owner_id);
+    s.set_ddl_owner_fn(Some(Arc::new(move |_ctx| {
+        Ok(owner_id_cb.load(Ordering::SeqCst))
+    })));
+
+    let ctx_after = new_table_reader_executor_context(&s.core).unwrap();
+    let cb = ctx_after
+        .get_ddl_owner
+        .expect("table_reader context must receive live GetDDLOwnerFn");
+    let kv_ctx = tidb_kv::Context::background();
+    assert_eq!(cb(&kv_ctx).unwrap(), 42);
+
+    owner_id.store(99, Ordering::SeqCst);
+    assert_eq!(cb(&kv_ctx).unwrap(), 99);
+}
+
 mod sbtest_results;

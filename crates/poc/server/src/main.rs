@@ -531,12 +531,16 @@ fn main() {
                 tidb_cfg.enable_32bits_connection_id,
             );
             let ip = advertise_ip(&args, &effective_host);
+            let lease_str = tidb_base::gostd::time::duration_string(
+                args.lease.as_nanos().min(i64::MAX as u128) as i64,
+            );
             let info = ServerInfo::new(
                 ip.to_string(),
                 u32::from(effective_port),
                 u32::from(advertised_status_port),
             )
             .with_version(config.server_version.clone())
+            .with_lease(lease_str)
             .with_labels(tidb_cfg.labels.clone().unwrap_or_default())
             .with_disable_rpc(!has_status_server);
             let mut cfg = SyncConfig::new(args.pd.clone(), info, dag.clone());
@@ -560,12 +564,15 @@ fn main() {
                 }));
             }
             cfg.sys_var_cache = Some(std::sync::Arc::clone(sys_vars.cache()));
+            cfg.session_mgr =
+                Some(std::sync::Arc::clone(&mgr) as std::sync::Arc<dyn SessionManager>);
             cfg.skip_register_to_dashboard = tidb_cfg.skip_register_to_dashboard;
             let sync = SchemaSync::start_on(ctrl_kv.clone(), cfg, ctrl_handle.clone())
                 .await
                 .map_err(|e| std::io::Error::other(format!("start schema sync: {e}")))?;
-            // Wire global ServerInfoProvider for `kv.TiDB` coprocessor fanout (D07.2-1).
-            tidb_kv::set_global_server_info_provider(sync.server_info_provider());
+            // Install the live SchemaSync InfoSyncer as both process-global InfoSyncer and
+            // tidb_kv::ServerInfoProvider (D06.5 Part 2b, D07.2-1).
+            tidb_domain::infosync::set_global_info_syncer(Some(sync.info_syncer()));
             if tidb_cfg.enable_global_kill {
                 let sid = sync.server_id();
                 mgr.set_server_id(sid, sid != 0 && !sync.is_lost_connection_to_pd());
@@ -701,19 +708,21 @@ fn main() {
                     let sync = sync_for_labels.clone();
                     let ctrl = ctrl_for_labels.clone();
                     Box::pin(async move {
-                        let task_res = ctrl
-                            .spawn(async move {
-                                let res = sync
-                                    .update_server_labels(labels.clone())
-                                    .await
-                                    .map_err(|e| e.to_string());
-                                if tidb_domain::infosync::get_global_info_syncer().is_ok() {
-                                    let _ =
-                                        tidb_domain::infosync::update_server_label(&labels).await;
+                        struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+                        impl<T> Drop for AbortOnDrop<T> {
+                            fn drop(&mut self) {
+                                if let Some(h) = self.0.take() {
+                                    h.abort();
                                 }
-                                res
-                            })
-                            .await;
+                            }
+                        }
+                        let mut guard = AbortOnDrop(Some(ctrl.spawn(async move {
+                            sync.update_server_labels(labels)
+                                .await
+                                .map_err(|e| e.to_string())
+                        })));
+                        let task_res = guard.0.as_mut().expect("handle present").await;
+                        guard.0 = None;
                         match task_res {
                             Ok(r) => r,
                             Err(e) => Err(format!("label update task failed: {e}")),
@@ -804,7 +813,7 @@ fn main() {
         sys_vars.shutdown();
         if let Some(sync) = &sync {
             sync.shutdown().await;
-            tidb_kv::clear_global_server_info_provider();
+            tidb_domain::infosync::clear_global_info_syncer();
         }
         // Step 5 (async portion): stop StoreLiveness probes and drop control-plane clients
         // before returning to the main thread to shut down `ControlRuntime` and `ExecPool`.

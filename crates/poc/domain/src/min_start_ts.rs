@@ -89,6 +89,11 @@ impl MinStartTsTracker {
         self.state.lock().active.len()
     }
 
+    /// Snapshot of all currently tracked active `start_ts` values for `InfoSyncer::report_min_start_ts`.
+    pub fn active_start_ts(&self) -> Vec<u64> {
+        self.state.lock().active.values().copied().collect()
+    }
+
     /// Computes the node's `minStartTS` given `current_ts` from PD and `gc_max_wait_secs`
     /// (`tidb_gc_max_wait_time`).
     pub fn compute(&self, current_ts: u64, gc_max_wait_secs: i64) -> u64 {

@@ -193,6 +193,13 @@ impl Domain {
         &self.info_cache
     }
 
+    /// Returns a cloned `Arc` handle to this domain's [`InfoCache`] (for `InfoSyncer`
+    /// `ReportMinStartTS` wiring).
+    // glue: Arc accessor for Domain.info_cache
+    pub fn info_cache_arc(&self) -> Arc<InfoCache> {
+        Arc::clone(&self.info_cache)
+    }
+
     /// Returns this domain's [`SchemaValidator`].
     // glue: accessor for Go field Domain.SchemaValidator
     pub fn schema_validator(&self) -> &Arc<SchemaValidator> {

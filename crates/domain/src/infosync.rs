@@ -132,6 +132,15 @@ pub const RequestPDMaxRetry: usize = 3;
 
 /// Default etcd session TTL in seconds (Go `pkg/ddl/util/util.go:67`).
 pub const SESSION_TTL: i64 = 90;
+/// Default timeout for `PutKVToEtcd` / `getOwnerInfo` (Go `pkg/ddl/util/util.go:54`).
+pub const DDL_KEY_OP_DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Retry interval for `PutKVToEtcd` / `getOwnerInfo` (Go `pkg/ddl/util/util.go:56`).
+pub const DDL_KEY_OP_RETRY_INTERVAL: Duration = Duration::from_millis(30);
+/// Retry interval for `util.NewSession` (Go `pkg/util/etcd.go:35`).
+pub const NEW_SESSION_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// Log throttle period in failed attempts for `util.NewSession` (`3s / 200ms = 15`,
+/// Go `pkg/util/etcd.go:36`).
+pub const NEW_SESSION_LOG_INTERVAL_CNT: usize = 15;
 /// Default retry count for creating an etcd session (Go `util.NewSessionDefaultRetryCnt`).
 pub const NEW_SESSION_DEFAULT_RETRY_CNT: usize = 3;
 /// Etcd prefix for DDL foreground owner election (Go `ddl.DDLOwnerKey`).
@@ -215,9 +224,9 @@ where
 /// Dynamic getter returning the node's current `server_id`.
 pub type ServerIdGetter = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Optional extra start_ts source merged into `ReportMinStartTS` (for PoC `MinStartTsTracker`
-/// during transition).
-pub type ExtraMinStartTsFn = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+/// Optional extra active `start_ts` source merged into `ReportMinStartTS` (for PoC
+/// `MinStartTsTracker` during transition).
+pub type ExtraMinStartTsFn = Arc<dyn Fn() -> Vec<u64> + Send + Sync>;
 
 /// Zero-blocking cached DDL owner server ID lookup (`crates/executor/src/table_reader.rs`).
 pub type GetDDLOwnerFn = Arc<dyn Fn(&tidb_kv::Context) -> Result<u64, Error> + Send + Sync>;
@@ -365,6 +374,13 @@ impl ServerInfo {
         self
     }
 
+    /// Overrides the advertised schema lease string (e.g. `"15s"`, `"45s"`).
+    // glue: builder helper for ServerInfo.lease
+    pub fn with_lease(mut self, lease: String) -> Self {
+        self.lease = lease;
+        self
+    }
+
     /// Overrides `server_id` advertised in `/tidb/server/info/<ddl_id>`.
     // glue: builder helper for ServerInfo.server_id
     pub fn with_server_id(mut self, server_id: u64) -> Self {
@@ -452,6 +468,10 @@ impl ServerInfo {
     }
 
     /// Marshals `ServerInfo` into JSON bytes, refreshing `server_id` from `server_id_getter`.
+    ///
+    /// Note: `serde_json` does not apply Go `encoding/json`'s default HTML escaping for `<`, `>`,
+    /// `&`, U+2028, or U+2029; standard JSON parsers (including Go `json.Unmarshal`) decode both
+    /// identically, and standard `ServerInfo`/`TopologyInfo` fields do not contain those characters.
     // go: ServerInfo.Marshal L1
     pub fn marshal(&mut self) -> Result<Vec<u8>, Error> {
         if let Some(getter) = &self.server_id_getter {
@@ -787,43 +807,71 @@ impl EtcdBackend for EtcdClientBackend {
         let mut cli = self.client.clone();
         let rt_handle = self.keepalive_handle.clone();
         Box::pin(async move {
-            let grant = tokio::time::timeout(
-                Duration::from_secs(5),
-                cli.lease_grant(ttl_secs.max(1), None),
-            )
-            .await
-            .map_err(|_| errors::new("context deadline exceeded"))?
-            .map_err(|e| errors::new(e.to_string()))?;
+            let ttl_secs = ttl_secs.max(1);
+            let grant =
+                tokio::time::timeout(Duration::from_secs(5), cli.lease_grant(ttl_secs, None))
+                    .await
+                    .map_err(|_| errors::new("context deadline exceeded"))?
+                    .map_err(|e| errors::new(e.to_string()))?;
             let lease_id = grant.id();
-            let (mut keeper, mut stream) = cli
-                .lease_keep_alive(lease_id)
-                .await
-                .map_err(|e| errors::new(e.to_string()))?;
+            let effective_ttl = grant.ttl().max(1) as u64;
+            let initial_stream =
+                tokio::time::timeout(Duration::from_secs(5), cli.lease_keep_alive(lease_id))
+                    .await
+                    .map_err(|_| errors::new("context deadline exceeded"))?
+                    .map_err(|e| errors::new(e.to_string()))?;
             let (done_tx, done_rx) = watch::channel(false);
-            let (stop_tx, mut stop_rx) = watch::channel(false);
-            let keepalive_interval = Duration::from_secs(((ttl_secs.max(3) / 3) as u64).max(1));
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let ttl_dur = Duration::from_secs(effective_ttl);
+            let keepalive_interval = Duration::from_secs((effective_ttl / 3).max(1));
+            let stream_state = Arc::new(tokio::sync::Mutex::new(Some(initial_stream)));
             let fut = async move {
-                let mut tick = tokio::time::interval(keepalive_interval);
-                tick.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = stop_rx.changed() => {
-                            if *stop_rx.borrow() {
-                                break;
+                run_lease_keepalive_loop(
+                    ttl_dur,
+                    keepalive_interval,
+                    Duration::from_secs(1),
+                    stop_rx,
+                    done_tx,
+                    move || {
+                        let mut cli = cli.clone();
+                        let stream_state = Arc::clone(&stream_state);
+                        async move {
+                            let mut guard = stream_state.lock().await;
+                            if guard.is_none() {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    cli.lease_keep_alive(lease_id),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(pair)) => *guard = Some(pair),
+                                    _ => return KeepAliveOutcome::TransientError,
+                                }
                             }
-                        }
-                        _ = tick.tick() => {
+                            let Some((keeper, stream)) = guard.as_mut() else {
+                                return KeepAliveOutcome::TransientError;
+                            };
                             if keeper.keep_alive().await.is_err() {
-                                break;
+                                *guard = None;
+                                return KeepAliveOutcome::TransientError;
                             }
-                            match tokio::time::timeout(Duration::from_secs(5), stream.message()).await {
-                                Ok(Ok(Some(resp))) if resp.ttl() > 0 => {}
-                                _ => break,
+                            match tokio::time::timeout(Duration::from_secs(5), stream.message())
+                                .await
+                            {
+                                Ok(Ok(Some(resp))) if resp.ttl() > 0 => KeepAliveOutcome::Renewed,
+                                Ok(Ok(Some(_))) => {
+                                    *guard = None;
+                                    KeepAliveOutcome::Expired
+                                }
+                                _ => {
+                                    *guard = None;
+                                    KeepAliveOutcome::TransientError
+                                }
                             }
                         }
-                    }
-                }
-                let _ = done_tx.send(true);
+                    },
+                )
+                .await;
             };
             if let Some(handle) = rt_handle {
                 handle.spawn(fut);
@@ -875,10 +923,88 @@ impl EtcdBackend for EtcdClientBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Etcd retry helpers (Go pkg/ddl/util/util.go PutKVToEtcd / DeleteKeyFromEtcd)
+// Etcd keepalive resilience & retry helpers (Go pkg/ddl/util/util.go & pkg/util/etcd.go)
 // ---------------------------------------------------------------------------
 
-// glue: retry wrapper mirroring util.PutKVToEtcd
+/// Outcome of one keepalive probe in [`run_lease_keepalive_loop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(feature = "etcd", test)), allow(dead_code))]
+pub(crate) enum KeepAliveOutcome {
+    /// Lease renewed with remaining TTL > 0.
+    Renewed,
+    /// Server confirmed lease expired (TTL <= 0): end session immediately.
+    Expired,
+    /// Transient transport/timeout/stream error: retry until `last_ok.elapsed() >= ttl`.
+    TransientError,
+}
+
+/// Runs a lease keepalive loop resilient to transient transport errors, keeping the session
+/// alive and retrying until either `stop_rx` triggers, the server reports expiration, or
+/// `ttl` elapses since the last successful renewal (`last_ok`).
+// glue: TTL-bounded keepalive retry loop resilient to transient etcd blips
+#[cfg_attr(not(any(feature = "etcd", test)), allow(dead_code))]
+pub(crate) async fn run_lease_keepalive_loop<F, Fut>(
+    ttl: Duration,
+    interval: Duration,
+    retry_delay: Duration,
+    mut stop_rx: watch::Receiver<bool>,
+    done_tx: watch::Sender<bool>,
+    mut probe: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = KeepAliveOutcome>,
+{
+    let mut last_ok = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
+        if *stop_rx.borrow() {
+            break;
+        }
+        loop {
+            match probe().await {
+                KeepAliveOutcome::Renewed => {
+                    last_ok = tokio::time::Instant::now();
+                    break;
+                }
+                KeepAliveOutcome::Expired => {
+                    let _ = done_tx.send(true);
+                    return;
+                }
+                KeepAliveOutcome::TransientError => {
+                    if last_ok.elapsed() >= ttl {
+                        let _ = done_tx.send(true);
+                        return;
+                    }
+                    let remaining = ttl.saturating_sub(last_ok.elapsed());
+                    let wait = retry_delay.min(remaining);
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() {
+                                let _ = done_tx.send(true);
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                    if last_ok.elapsed() >= ttl {
+                        let _ = done_tx.send(true);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let _ = done_tx.send(true);
+}
+
+// glue: retry wrapper mirroring pkg/ddl/util/util.go:343-368 PutKVToEtcd
 async fn put_kv_to_etcd(
     etcd: &dyn EtcdBackend,
     retry_cnt: usize,
@@ -887,21 +1013,26 @@ async fn put_kv_to_etcd(
     lease: Option<i64>,
 ) -> Result<(), Error> {
     let mut last_err = None;
-    for attempt in 0..retry_cnt.max(1) {
-        match etcd.put(key, val, lease, keyOpDefaultTimeout).await {
+    for i in 0..retry_cnt.max(1) {
+        match etcd.put(key, val, lease, DDL_KEY_OP_DEFAULT_TIMEOUT).await {
             Ok(()) => return Ok(()),
             Err(err) => {
+                tidb_base::log_warn!(
+                    "etcd-cli put kv failed",
+                    "key" => key,
+                    "value" => val,
+                    "error" => &err,
+                    "retryCnt" => i,
+                );
                 last_err = Some(err);
-                if attempt + 1 < retry_cnt {
-                    tokio::time::sleep(RequestRetryInterval).await;
-                }
+                tokio::time::sleep(DDL_KEY_OP_RETRY_INTERVAL).await;
             }
         }
     }
     Err(last_err.unwrap_or_else(|| errors::new("put kv to etcd failed")))
 }
 
-// glue: retry wrapper mirroring util.DeleteKeyFromEtcd
+// glue: retry wrapper mirroring pkg/ddl/util/util.go:276-289 DeleteKeyFromEtcd (no sleep)
 async fn delete_key_from_etcd(
     etcd: &dyn EtcdBackend,
     key: &str,
@@ -909,18 +1040,56 @@ async fn delete_key_from_etcd(
     timeout: Duration,
 ) -> Result<(), Error> {
     let mut last_err = None;
-    for attempt in 0..retry_cnt.max(1) {
+    for i in 0..retry_cnt.max(1) {
         match etcd.delete(key, timeout).await {
             Ok(()) => return Ok(()),
             Err(err) => {
+                tidb_base::log_warn!(
+                    "etcd-cli delete key failed",
+                    "key" => key,
+                    "error" => &err,
+                    "retryCnt" => i,
+                );
                 last_err = Some(err);
-                if attempt + 1 < retry_cnt {
-                    tokio::time::sleep(RequestRetryInterval).await;
-                }
             }
         }
     }
     Err(last_err.unwrap_or_else(|| errors::new("delete key from etcd failed")))
+}
+
+// glue: retry wrapper mirroring pkg/util/etcd.go:45-86 util.NewSession
+async fn new_etcd_session(
+    etcd: &dyn EtcdBackend,
+    log_prefix: &str,
+    retry_cnt: usize,
+    ttl_secs: i64,
+) -> Result<EtcdSession, Error> {
+    let mut last_err = None;
+    for failed_cnt in 0..retry_cnt.max(1) {
+        match etcd.new_session(ttl_secs).await {
+            Ok(s) => return Ok(s),
+            Err(err) => {
+                if failed_cnt % NEW_SESSION_LOG_INTERVAL_CNT == 0 {
+                    tidb_base::log_warn!(
+                        "failed to new session to etcd",
+                        "ownerInfo" => log_prefix,
+                        "error" => &err,
+                    );
+                }
+                last_err = Some(err);
+                tokio::time::sleep(NEW_SESSION_RETRY_INTERVAL).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| errors::new("new etcd session failed")))
+}
+
+// glue: awaits an optional mpsc::Receiver or pends forever when None
+async fn recv_opt(rx: &mut Option<mpsc::Receiver<()>>) -> Option<()> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -939,11 +1108,21 @@ pub fn split_owner_values(val: &[u8]) -> (&[u8], u8) {
     (owner_id, op)
 }
 
-/// Lock-free cache holding the current DDL owner's `server_id` (`0` = unknown / not yet loaded)
+/// Formats `owner.OpType` identically to Go `pkg/owner/manager.go:110-117`.
+// glue: Go owner.OpType.String() for get owner log parity
+fn owner_op_str(op: u8) -> &'static str {
+    match op {
+        1 => "sync upgrading state",
+        _ => "none",
+    }
+}
+
+/// Non-blocking in-memory cache holding the latest DDL owner `server_id` (including `0`,
+/// matching Go) or the exact Go lookup error (`"election: no leader"`, `"[info-syncer] get ..."`),
 /// so synchronous `TableReaderExecutor::build_kv_req` reads it with zero I/O (`N3 M-BLOCK`).
 #[derive(Clone, Default)]
 pub struct DdlOwnerCache {
-    server_id: Arc<AtomicU64>,
+    state: Arc<RwLock<Option<Result<u64, Error>>>>,
 }
 
 impl DdlOwnerCache {
@@ -951,35 +1130,40 @@ impl DdlOwnerCache {
     // glue: constructor for DdlOwnerCache
     pub fn new() -> Self {
         Self {
-            server_id: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(RwLock::new(None)),
         }
     }
 
-    /// Updates the cached DDL owner `server_id` (`None` clears the cache to `0`).
-    // glue: atomic setter for cached DDL owner server_id
-    pub fn store(&self, server_id: Option<u64>) {
-        self.server_id
-            .store(server_id.unwrap_or(0), Ordering::SeqCst);
+    /// Updates the cached DDL owner lookup result (preserving exact Go errors and allowing
+    /// `Ok(0)` when the owner has `server_id == 0`).
+    // glue: setter for cached DDL owner Result<u64, Error>
+    pub fn store_result(&self, res: Result<u64, Error>) {
+        *self.state.write() = Some(res);
     }
 
-    /// Returns the cached DDL owner `server_id`, or `None` if unknown.
-    // glue: atomic getter for cached DDL owner server_id
+    /// Updates the cached DDL owner `server_id` (`None` clears the cache).
+    // glue: convenience setter for cached DDL owner server_id
+    pub fn store(&self, server_id: Option<u64>) {
+        *self.state.write() = server_id.map(Ok);
+    }
+
+    /// Returns the cached DDL owner `server_id`, or `None` if uncached or last lookup errored.
+    // glue: getter for cached DDL owner server_id
     pub fn load(&self) -> Option<u64> {
-        let id = self.server_id.load(Ordering::SeqCst);
-        (id != 0).then_some(id)
+        match self.state.read().as_ref() {
+            Some(Ok(id)) => Some(*id),
+            _ => None,
+        }
     }
 
     /// Returns a synchronous, zero-blocking [`GetDDLOwnerFn`] closure reading from this cache.
     // glue: builds synchronous GetDDLOwnerFn for TableReaderExecutorContext
     pub fn ddl_owner_fn(&self) -> GetDDLOwnerFn {
-        let slot = Arc::clone(&self.server_id);
-        Arc::new(move |_ctx: &tidb_kv::Context| {
-            let id = slot.load(Ordering::SeqCst);
-            if id != 0 {
-                Ok(id)
-            } else {
-                Err(errors::new("DDL owner is not available in cache"))
-            }
+        let slot = Arc::clone(&self.state);
+        Arc::new(move |_ctx: &tidb_kv::Context| match slot.read().as_ref() {
+            Some(Ok(id)) => Ok(*id),
+            Some(Err(err)) => Err(err.clone()),
+            None => Err(errors::new("election: no leader")),
         })
     }
 }
@@ -1016,6 +1200,12 @@ pub fn set_global_info_syncer(is: Option<Arc<InfoSyncer>>) {
     *GLOBAL_INFO_SYNCER.write() = is;
 }
 
+/// Clears the process-global [`InfoSyncer`] and `tidb_kv::ServerInfoProvider` hook.
+// glue: shutdown/test helper for clearing global InfoSyncer
+pub fn clear_global_info_syncer() {
+    set_global_info_syncer(None);
+}
+
 // ---------------------------------------------------------------------------
 // InfoSyncer
 // ---------------------------------------------------------------------------
@@ -1036,7 +1226,12 @@ pub struct InfoSyncer {
     min_start_ts_path: String,
     session_mgr: RwLock<Option<Arc<dyn SessionManager>>>,
     session: RwLock<Option<EtcdSession>>,
+    /// External etcd lease synchronized from `poc-domain::SchemaSync` during transition so
+    /// `store_min_start_ts` / `update_server_label` bind to the live registration lease.
+    external_lease: RwLock<Option<i64>>,
     topology_session: RwLock<Option<EtcdSession>>,
+    /// Keeps `done()` / `topology_done()` receivers permanently pending when `etcd_cli` is `None`.
+    never_done_tx: watch::Sender<bool>,
     prometheus_cache: RwLock<PrometheusCache>,
     info_cache: Option<Arc<dyn InfoSchemaMinTs>>,
     extra_min_start_ts: RwLock<Option<ExtraMinStartTsFn>>,
@@ -1060,6 +1255,7 @@ impl InfoSyncer {
     ) -> Arc<Self> {
         enforce_read_only_label(&mut info.labels);
         let id = info.ddl_id.clone();
+        let (never_done_tx, _) = watch::channel(false);
         Arc::new(Self {
             etcd_cli,
             unprefixed_etcd_cli,
@@ -1069,7 +1265,9 @@ impl InfoSyncer {
             min_start_ts_path: format!("{ServerMinStartTSPath}/{id}"),
             session_mgr: RwLock::new(None),
             session: RwLock::new(None),
+            external_lease: RwLock::new(None),
             topology_session: RwLock::new(None),
+            never_done_tx,
             prometheus_cache: RwLock::new(PrometheusCache {
                 addr: String::new(),
                 modify_time: None,
@@ -1079,6 +1277,24 @@ impl InfoSyncer {
             http_get: RwLock::new(default_http_get_fn()),
             ddl_owner_cache: DdlOwnerCache::new(),
         })
+    }
+
+    /// Synchronizes an external registration lease (owned by `poc-domain::SchemaSync` during
+    /// transition) so `store_server_info`, `store_min_start_ts`, and `update_server_label` bind
+    /// to the active etcd lease.
+    // glue: external registration lease hook for poc-domain transition
+    pub fn set_external_lease(&self, lease: Option<i64>) {
+        *self.external_lease.write() = lease;
+    }
+
+    /// Returns the active etcd lease from `self.session` or `self.external_lease`.
+    // glue: resolves active registration lease without allowing lease-less writes
+    fn active_lease(&self) -> Option<i64> {
+        self.session
+            .read()
+            .as_ref()
+            .map(EtcdSession::lease)
+            .or_else(|| *self.external_lease.read())
     }
 
     /// Updates local in-memory labels while enforcing `"role": "read-only"` (`D1`), without
@@ -1165,24 +1381,21 @@ impl InfoSyncer {
     }
 
     /// Queries `/tidb/ddl/fg/owner` (`WithFirstCreate()`), splits `<ddl_id>_<op>`, maps `ddl_id`
-    /// to `server_id` via [`Self::get_all_server_info`], and updates the local DDL owner cache.
+    /// to `server_id` via [`Self::get_server_info_by_id`], and updates the local DDL owner cache
+    /// (preserving Go's exact errors and allowing `server_id == 0`).
     // glue: async DDL owner cache refresh (mirrors pkg/owner/manager.go:475-506)
     pub async fn refresh_ddl_owner_once(&self) -> Result<u64, Error> {
         let Some(etcd) = self.etcd_cli.as_deref() else {
             let local = self.get_local_server_info();
             let sid = local.current_server_id();
-            self.ddl_owner_cache.store((sid != 0).then_some(sid));
-            return if sid != 0 {
-                Ok(sid)
-            } else {
-                Err(errors::new("election: no leader"))
-            };
+            self.ddl_owner_cache.store_result(Ok(sid));
+            return Ok(sid);
         };
         let mut last_err = None;
         let mut kvs = None;
-        for attempt in 0..3usize {
+        for i in 0..3usize {
             match etcd
-                .get(DDL_OWNER_KEY, true, true, keyOpDefaultTimeout)
+                .get(DDL_OWNER_KEY, true, true, DDL_KEY_OP_DEFAULT_TIMEOUT)
                 .await
             {
                 Ok(found) => {
@@ -1190,49 +1403,63 @@ impl InfoSyncer {
                     break;
                 }
                 Err(err) => {
+                    tidb_base::log_info!(
+                        "etcd-cli get owner info failed",
+                        "key" => DDL_OWNER_KEY,
+                        "retryCnt" => i,
+                        "error" => &err,
+                    );
                     last_err = Some(err);
-                    if attempt + 1 < 3 {
-                        tokio::time::sleep(RequestRetryInterval).await;
-                    }
+                    tokio::time::sleep(DDL_KEY_OP_RETRY_INTERVAL).await;
                 }
             }
         }
         let kvs = match kvs {
             Some(v) => v,
             None => {
-                return Err(
-                    last_err.unwrap_or_else(|| errors::new("etcd-cli get owner info failed"))
-                );
+                let err = last_err.unwrap_or_else(|| errors::new("etcd-cli get owner info failed"));
+                tidb_base::log_warn!("etcd-cli get owner info failed", "error" => &err);
+                self.ddl_owner_cache.store_result(Err(err.clone()));
+                return Err(err);
             }
         };
         if kvs.is_empty() {
-            self.ddl_owner_cache.store(None);
-            return Err(errors::new("election: no leader"));
+            let err = errors::new("election: no leader");
+            self.ddl_owner_cache.store_result(Err(err.clone()));
+            return Err(err);
         }
-        let (owner_id_bytes, _op) = split_owner_values(&kvs[0].value);
-        let owner_ddl_id = std::str::from_utf8(owner_id_bytes)
-            .map_err(|e| errors::new(format!("invalid ddl owner id utf-8: {e}")))?;
-        let servers = self.get_all_server_info().await?;
-        let Some(owner_info) = servers.get(owner_ddl_id) else {
-            self.ddl_owner_cache.store(None);
-            return Err(errors::new(format!(
-                "ddl owner {owner_ddl_id} not found in server info"
-            )));
+        let owner_key = String::from_utf8_lossy(&kvs[0].key);
+        let (owner_id_bytes, op) = split_owner_values(&kvs[0].value);
+        let owner_ddl_id = match std::str::from_utf8(owner_id_bytes) {
+            Ok(id) => id,
+            Err(e) => {
+                let err = errors::new(format!("invalid ddl owner id utf-8: {e}"));
+                self.ddl_owner_cache.store_result(Err(err.clone()));
+                return Err(err);
+            }
+        };
+        tidb_base::log_info!(
+            "get owner",
+            "owner key" => owner_key.as_ref(),
+            "ownerID" => owner_ddl_id,
+            "op" => owner_op_str(op),
+        );
+        let owner_info = match self.get_server_info_by_id(owner_ddl_id).await {
+            Ok(info) => info,
+            Err(err) => {
+                self.ddl_owner_cache.store_result(Err(err.clone()));
+                return Err(err);
+            }
         };
         let sid = owner_info.current_server_id();
-        self.ddl_owner_cache.store((sid != 0).then_some(sid));
-        if sid != 0 {
-            Ok(sid)
-        } else {
-            Err(errors::new(format!(
-                "ddl owner {owner_ddl_id} has server_id 0"
-            )))
-        }
+        self.ddl_owner_cache.store_result(Ok(sid));
+        Ok(sid)
     }
 
-    /// Background loop watching `/tidb/ddl/fg/owner` (plus 30s fallback refresh) to keep
-    /// [`Self::ddl_owner_fn`] up to date without blocking `TableReaderExecutor::build_kv_req`.
-    // glue: async DDL owner watch loop (D06.5 spec §2.2 #2, §2.3.2 #4)
+    /// Background loop watching BOTH `/tidb/ddl/fg/owner` and `/tidb/server/info` (plus 30s
+    /// fallback refresh) to keep [`Self::ddl_owner_fn`] up to date without blocking
+    /// `TableReaderExecutor::build_kv_req`.
+    // glue: async DDL owner + server info watch loop (D06.5 spec §2.2 #2, §2.3.2 #4)
     pub async fn watch_ddl_owner_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let _ = self.refresh_ddl_owner_once().await;
         let mut fallback = tokio::time::interval(ReportInterval);
@@ -1241,25 +1468,39 @@ impl InfoSyncer {
             if *stop.borrow() {
                 break;
             }
-            let watch_rx = match self.etcd_cli.as_deref() {
-                Some(etcd) => etcd.watch_prefix(DDL_OWNER_KEY).await.ok(),
-                None => None,
+            let (mut owner_rx, mut info_rx) = match self.etcd_cli.as_deref() {
+                Some(etcd) => (
+                    etcd.watch_prefix(DDL_OWNER_KEY).await.ok(),
+                    etcd.watch_prefix(ServerInformationPath).await.ok(),
+                ),
+                None => (None, None),
             };
-            match watch_rx {
-                Some(mut rx) => loop {
+            if owner_rx.is_some() || info_rx.is_some() {
+                loop {
                     tokio::select! {
                         _ = stop.changed() => {
                             if *stop.borrow() {
                                 return;
                             }
                         }
-                        ev = rx.recv() => {
+                        ev = recv_opt(&mut owner_rx) => {
                             match ev {
                                 Some(()) => {
                                     let _ = self.refresh_ddl_owner_once().await;
                                 }
                                 None => {
-                                    // Watch closed: reconnect after brief backoff.
+                                    // Owner watch closed: reconnect after brief backoff.
+                                    break;
+                                }
+                            }
+                        }
+                        ev = recv_opt(&mut info_rx) => {
+                            match ev {
+                                Some(()) => {
+                                    let _ = self.refresh_ddl_owner_once().await;
+                                }
+                                None => {
+                                    // Server-info watch closed: reconnect after brief backoff.
                                     break;
                                 }
                             }
@@ -1268,17 +1509,16 @@ impl InfoSyncer {
                             let _ = self.refresh_ddl_owner_once().await;
                         }
                     }
-                },
-                None => {
-                    tokio::select! {
-                        _ = stop.changed() => {
-                            if *stop.borrow() {
-                                return;
-                            }
+                }
+            } else {
+                tokio::select! {
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            return;
                         }
-                        _ = fallback.tick() => {
-                            let _ = self.refresh_ddl_owner_once().await;
-                        }
+                    }
+                    _ = fallback.tick() => {
+                        let _ = self.refresh_ddl_owner_once().await;
                     }
                 }
             }
@@ -1335,16 +1575,18 @@ impl InfoSyncer {
         let Some(etcd) = self.etcd_cli.as_deref() else {
             return Ok(());
         };
+        let Some(lease) = self.active_lease() else {
+            return Err(errors::new("infoSyncer session is not initialized"));
+        };
         let mut info = (*self.get_local_server_info()).clone_info();
         let info_buf = info.marshal()?;
         let payload = String::from_utf8(info_buf).map_err(|e| errors::new(e.to_string()))?;
-        let lease = self.session.read().as_ref().map(EtcdSession::lease);
         put_kv_to_etcd(
             etcd,
             keyOpDefaultRetryCnt,
             &self.server_info_path,
             &payload,
-            lease,
+            Some(lease),
         )
         .await
     }
@@ -1369,6 +1611,9 @@ impl InfoSyncer {
 
     /// Stores `/topology/tidb/<ip>:<listening_port>/info` (NO lease) and initializes `/ttl`
     /// (45s lease).
+    ///
+    /// Note: as with [`ServerInfo::marshal`], `serde_json` does not HTML-escape `<`, `>`, `&`,
+    /// or U+2028/U+2029, which standard JSON decoders (including Go `json.Unmarshal`) accept.
     // go: InfoSyncer.StoreTopologyInfo L1
     pub async fn store_topology_info(&self) -> Result<(), Error> {
         let Some(etcd) = self.etcd_cli.as_deref() else {
@@ -1399,14 +1644,16 @@ impl InfoSyncer {
         let Some(etcd) = self.unprefixed_etcd_cli.as_deref() else {
             return Ok(());
         };
-        let lease = self.session.read().as_ref().map(EtcdSession::lease);
+        let Some(lease) = self.active_lease() else {
+            return Err(errors::new("infoSyncer session is not initialized"));
+        };
         let val = self.min_start_ts.load(Ordering::SeqCst).to_string();
         put_kv_to_etcd(
             etcd,
             keyOpDefaultRetryCnt,
             &self.min_start_ts_path,
             &val,
-            lease,
+            Some(lease),
         )
         .await
     }
@@ -1478,13 +1725,15 @@ impl InfoSyncer {
             }
         }
 
-        // Optional transition hook (PoC MinStartTsTracker).
-        if let Some(extra_fn) = self.extra_min_start_ts.read().as_ref().map(Arc::clone)
-            && let Some(extra_ts) = extra_fn()
-            && extra_ts > start_ts_lower_limit
-            && extra_ts < min_start_ts
-        {
-            min_start_ts = extra_ts;
+        // Optional transition hook (PoC MinStartTsTracker): clone Arc and release read lock
+        // before invoking the callback.
+        let extra_fn = self.extra_min_start_ts.read().as_ref().map(Arc::clone);
+        if let Some(extra_fn) = extra_fn {
+            for extra_ts in extra_fn() {
+                if extra_ts > start_ts_lower_limit && extra_ts < min_start_ts {
+                    min_start_ts = extra_ts;
+                }
+            }
         }
 
         for inner_ts in inner_session_start_ts_list {
@@ -1527,8 +1776,7 @@ impl InfoSyncer {
     // go: InfoSyncer.Done L2 (tokio::sync::watch::Receiver<bool> for Go <-chan struct{})
     pub fn done(&self) -> watch::Receiver<bool> {
         if self.etcd_cli.is_none() {
-            let (_tx, rx) = watch::channel(false);
-            return rx;
+            return self.never_done_tx.subscribe();
         }
         match self.session.read().as_ref() {
             Some(s) => s.done(),
@@ -1543,8 +1791,7 @@ impl InfoSyncer {
     // go: InfoSyncer.TopologyDone L2 (tokio::sync::watch::Receiver<bool> for Go <-chan struct{})
     pub fn topology_done(&self) -> watch::Receiver<bool> {
         if self.etcd_cli.is_none() {
-            let (_tx, rx) = watch::channel(false);
-            return rx;
+            return self.never_done_tx.subscribe();
         }
         match self.topology_session.read().as_ref() {
             Some(s) => s.done(),
@@ -1596,30 +1843,8 @@ impl InfoSyncer {
         let Some(etcd) = self.etcd_cli.as_deref() else {
             return Ok(());
         };
-        let mut last_err = None;
-        let mut new_sess = None;
-        for attempt in 0..retry_cnt.max(1) {
-            match etcd.new_session(SESSION_TTL).await {
-                Ok(s) => {
-                    new_sess = Some(s);
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt + 1 < retry_cnt {
-                        tokio::time::sleep(RequestRetryInterval).await;
-                    }
-                }
-            }
-        }
-        let session = match new_sess {
-            Some(s) => s,
-            None => {
-                return Err(
-                    last_err.unwrap_or_else(|| errors::new("new server info etcd session failed"))
-                );
-            }
-        };
+        let log_prefix = format!("[Info-syncer] {}", self.server_info_path);
+        let session = new_etcd_session(etcd, &log_prefix, retry_cnt, SESSION_TTL).await?;
         *self.session.write() = Some(session);
         self.store_server_info().await
     }
@@ -1632,30 +1857,12 @@ impl InfoSyncer {
         let Some(etcd) = self.etcd_cli.as_deref() else {
             return Ok(());
         };
-        let mut last_err = None;
-        let mut new_sess = None;
-        for attempt in 0..retry_cnt.max(1) {
-            match etcd.new_session(TopologySessionTTL).await {
-                Ok(s) => {
-                    new_sess = Some(s);
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt + 1 < retry_cnt {
-                        tokio::time::sleep(RequestRetryInterval).await;
-                    }
-                }
-            }
-        }
-        let session = match new_sess {
-            Some(s) => s,
-            None => {
-                return Err(
-                    last_err.unwrap_or_else(|| errors::new("new topology etcd session failed"))
-                );
-            }
-        };
+        let info = self.get_local_server_info();
+        let log_prefix = format!(
+            "[topology-syncer] {TopologyInformationPath}/{}",
+            join_host_port(&info.ip, info.listening_port)
+        );
+        let session = new_etcd_session(etcd, &log_prefix, retry_cnt, TopologySessionTTL).await?;
         *self.topology_session.write() = Some(session);
         self.store_topology_info().await
     }
@@ -1667,6 +1874,14 @@ impl InfoSyncer {
         let Some(etcd) = self.etcd_cli.as_deref() else {
             return Ok(());
         };
+        let Some(lease) = self
+            .topology_session
+            .read()
+            .as_ref()
+            .map(EtcdSession::lease)
+        else {
+            return Err(errors::new("topology session is not initialized"));
+        };
         let info = self.get_local_server_info();
         let key = format!(
             "{TopologyInformationPath}/{}/ttl",
@@ -1677,12 +1892,7 @@ impl InfoSyncer {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
             .to_string();
-        let lease = self
-            .topology_session
-            .read()
-            .as_ref()
-            .map(EtcdSession::lease);
-        put_kv_to_etcd(etcd, keyOpDefaultRetryCnt, &key, &nanos, lease).await
+        put_kv_to_etcd(etcd, keyOpDefaultRetryCnt, &key, &nanos, Some(lease)).await
     }
 
     // go: InfoSyncer.getPrometheusAddr L2 (injectable async HTTP GET instead of blocking net/http)
@@ -1889,24 +2099,26 @@ impl InfoSyncer {
         if !changed {
             return Ok(());
         }
+        let Some(lease) = self.active_lease() else {
+            return Err(errors::new("infoSyncer session is not initialized"));
+        };
         let mut info = (*self.get_local_server_info()).clone_info();
         info.labels = dynamic_info.labels.clone();
         let info_buf = info.marshal()?;
         let payload = String::from_utf8(info_buf).map_err(|e| errors::new(e.to_string()))?;
-        let lease = self.session.read().as_ref().map(EtcdSession::lease);
         put_kv_to_etcd(
             etcd,
             keyOpDefaultRetryCnt,
             &self.server_info_path,
             &payload,
-            lease,
+            Some(lease),
         )
         .await?;
         // Only update in-memory DynamicServerInfo after etcd PUT succeeds.
         self.set_dynamic_server_info(dynamic_info);
         // Keep `/topology/tidb/<ip>:<listening_port>/info` labels in sync when enabled.
         if self.topology_session.read().is_some() {
-            let _ = self.store_topology_info().await;
+            self.store_topology_info().await?;
         }
         Ok(())
     }
@@ -1973,6 +2185,7 @@ pub async fn global_info_syncer_init(
     info_cache: Option<Arc<dyn InfoSchemaMinTs>>,
 ) -> Result<Arc<InfoSyncer>, Error> {
     let info = get_server_info(&id, server_id_getter);
+    let (never_done_tx, _) = watch::channel(false);
     let syncer = Arc::new(InfoSyncer {
         etcd_cli,
         unprefixed_etcd_cli,
@@ -1982,7 +2195,9 @@ pub async fn global_info_syncer_init(
         min_start_ts_path: format!("{ServerMinStartTSPath}/{id}"),
         session_mgr: RwLock::new(None),
         session: RwLock::new(None),
+        external_lease: RwLock::new(None),
         topology_session: RwLock::new(None),
+        never_done_tx,
         prometheus_cache: RwLock::new(PrometheusCache {
             addr: String::new(),
             modify_time: None,
@@ -2344,7 +2559,7 @@ mod tests {
         fail_put: bool,
         fail_get_remaining: usize,
         put_count: usize,
-        watch_senders: Vec<mpsc::Sender<()>>,
+        watch_senders: Vec<(String, mpsc::Sender<()>)>,
     }
 
     struct MockEtcd {
@@ -2369,7 +2584,13 @@ mod tests {
             let rev = st.next_create_rev;
             st.next_create_rev += 1;
             st.kvs.insert(key.to_owned(), (val.to_vec(), None, rev));
-            st.watch_senders.retain(|tx| tx.try_send(()).is_ok());
+            st.watch_senders.retain(|(prefix, tx)| {
+                if key.starts_with(prefix) {
+                    tx.try_send(()).is_ok()
+                } else {
+                    !tx.is_closed()
+                }
+            });
         }
 
         fn get_raw(&self, key: &str) -> Option<(Vec<u8>, Option<i64>)> {
@@ -2457,8 +2678,14 @@ mod tests {
                 st.put_count += 1;
                 let rev = st.next_create_rev;
                 st.next_create_rev += 1;
-                st.kvs.insert(key, (value, lease, rev));
-                st.watch_senders.retain(|tx| tx.try_send(()).is_ok());
+                st.kvs.insert(key.clone(), (value, lease, rev));
+                st.watch_senders.retain(|(prefix, tx)| {
+                    if key.starts_with(prefix) {
+                        tx.try_send(()).is_ok()
+                    } else {
+                        !tx.is_closed()
+                    }
+                });
                 Ok(())
             })
         }
@@ -2493,10 +2720,11 @@ mod tests {
             })
         }
 
-        fn watch_prefix(&self, _prefix: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
+        fn watch_prefix(&self, prefix: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
+            let prefix = prefix.to_owned();
             Box::pin(async move {
                 let (tx, rx) = mpsc::channel(16);
-                self.state.lock().watch_senders.push(tx);
+                self.state.lock().watch_senders.push((prefix, tx));
                 Ok(rx)
             })
         }
@@ -2596,6 +2824,7 @@ mod tests {
     #[test]
     fn server_info_go_json_round_trip_and_null_labels() {
         let go_json = r#"{"version":"8.0.11-TiDB-v8.5.8","git_hash":"8b857efa20363d50a8fa2ea7dd9809a85a61b115","ddl_id":"f989950c-7c23-42e3-84c0-42c797d4063c","ip":"127.0.0.1","listening_port":29000,"status_port":35080,"lease":"45s","start_timestamp":1793090405,"server_id":841,"labels":{}}"#;
+        let expected_with_disable_rpc = r#"{"version":"8.0.11-TiDB-v8.5.8","git_hash":"8b857efa20363d50a8fa2ea7dd9809a85a61b115","ddl_id":"f989950c-7c23-42e3-84c0-42c797d4063c","ip":"127.0.0.1","listening_port":29000,"status_port":35080,"lease":"45s","start_timestamp":1793090405,"server_id":841,"labels":{},"disable_rpc":false}"#;
         let mut info = ServerInfo::default();
         info.unmarshal(go_json.as_bytes()).unwrap();
         assert_eq!(info.ddl_id, "f989950c-7c23-42e3-84c0-42c797d4063c");
@@ -2604,24 +2833,22 @@ mod tests {
         assert!(!info.disable_rpc);
 
         let encoded = String::from_utf8(info.marshal().unwrap()).unwrap();
-        assert_eq!(encoded.replace(r#","disable_rpc":false"#, ""), go_json);
+        assert_eq!(encoded, expected_with_disable_rpc);
 
         // Dynamic server_id_getter refreshes server_id on marshal().
         let dyn_sid = Arc::new(AtomicU64::new(1001));
         let getter_sid = Arc::clone(&dyn_sid);
         info.server_id_getter = Some(Arc::new(move || getter_sid.load(Ordering::SeqCst)));
-        let b1 = info.marshal().unwrap();
-        assert!(
-            String::from_utf8(b1)
-                .unwrap()
-                .contains(r#""server_id":1001"#)
+        let b1 = String::from_utf8(info.marshal().unwrap()).unwrap();
+        assert_eq!(
+            b1,
+            expected_with_disable_rpc.replace(r#""server_id":841"#, r#""server_id":1001"#)
         );
         dyn_sid.store(2002, Ordering::SeqCst);
-        let b2 = info.marshal().unwrap();
-        assert!(
-            String::from_utf8(b2)
-                .unwrap()
-                .contains(r#""server_id":2002"#)
+        let b2 = String::from_utf8(info.marshal().unwrap()).unwrap();
+        assert_eq!(
+            b2,
+            expected_with_disable_rpc.replace(r#""server_id":841"#, r#""server_id":2002"#)
         );
 
         // Go nil map encodes as `"labels":null`, which must deserialize as empty BTreeMap.
@@ -2630,7 +2857,24 @@ mod tests {
         parsed.unmarshal(null_labels_json.as_bytes()).unwrap();
         assert!(parsed.labels.is_empty());
         let reencoded = String::from_utf8(parsed.marshal().unwrap()).unwrap();
-        assert!(reencoded.contains(r#""labels":{}"#));
+        assert_eq!(reencoded, expected_with_disable_rpc);
+
+        // Whole-value JSON equality for locally constructed ServerInfo with role=read-only,
+        // custom lease, and disable_rpc.
+        let mut local = ServerInfo::new("10.0.0.1".to_owned(), 4000, 10080)
+            .with_server_id(42)
+            .with_lease("30s".to_owned())
+            .with_labels(BTreeMap::from([("zone".to_owned(), "us-east".to_owned())]));
+        local.version = "8.0.11-TiDB-v8.5.8".to_owned();
+        local.git_hash = "deadbeef".to_owned();
+        local.ddl_id = "00000000-0000-4000-8000-000000000001".to_owned();
+        local.start_timestamp = 1700000000;
+        local.disable_rpc = true;
+        let local_json = String::from_utf8(local.marshal().unwrap()).unwrap();
+        assert_eq!(
+            local_json,
+            r#"{"version":"8.0.11-TiDB-v8.5.8","git_hash":"deadbeef","ddl_id":"00000000-0000-4000-8000-000000000001","ip":"10.0.0.1","listening_port":4000,"status_port":10080,"lease":"30s","start_timestamp":1700000000,"server_id":42,"labels":{"role":"read-only","zone":"us-east"},"disable_rpc":true}"#
+        );
     }
 
     #[tokio::test]
@@ -2686,14 +2930,27 @@ mod tests {
             topo.labels.get("role").map(String::as_str),
             Some("read-only")
         );
+        let expected_topo_json = format!(
+            r#"{{"version":{},"git_hash":{},"ip":"2001:db8::10","status_port":10080,"deploy_path":{},"start_timestamp":{},"labels":{{"role":"read-only","zone":"us-east"}}}}"#,
+            serde_json::to_string(&topo.version).unwrap(),
+            serde_json::to_string(&topo.git_hash).unwrap(),
+            serde_json::to_string(&topo.deploy_path).unwrap(),
+            topo.start_timestamp,
+        );
+        assert_eq!(
+            std::str::from_utf8(&topo_bytes).unwrap(),
+            expected_topo_json
+        );
 
         // /topology/tidb/[2001:db8::10]:4000/ttl has a 45s lease and numeric Unix nanos.
         let (ttl_bytes, ttl_lease) = etcd
             .get_raw("/topology/tidb/[2001:db8::10]:4000/ttl")
             .unwrap();
         assert!(ttl_lease.is_some(), "topology /ttl must have a lease");
-        let nanos: u128 = std::str::from_utf8(&ttl_bytes).unwrap().parse().unwrap();
+        let ttl_str = std::str::from_utf8(&ttl_bytes).unwrap();
+        let nanos: u128 = ttl_str.parse().unwrap();
         assert!(nanos > 0);
+        assert_eq!(ttl_str, nanos.to_string());
 
         // GetAllTiDBTopology returns the record.
         let all_topos = syncer.get_all_tidb_topology().await.unwrap();
@@ -2875,9 +3132,9 @@ mod tests {
         syncer.report_min_start_ts(&store).await;
         assert_eq!(syncer.get_min_start_ts(), cursor_ts);
 
-        // Extra start_ts hook (e.g. PoC MinStartTsTracker) wins if lower.
+        // Extra start_ts hook (e.g. PoC MinStartTsTracker) skips ancient ts and wins if lower.
         let extra_ts = (now_ms - 250_000) << 18;
-        syncer.set_extra_min_start_ts_fn(Some(Arc::new(move || Some(extra_ts))));
+        syncer.set_extra_min_start_ts_fn(Some(Arc::new(move || vec![too_old_ts, extra_ts])));
         syncer.report_min_start_ts(&store).await;
         assert_eq!(syncer.get_min_start_ts(), extra_ts);
 
@@ -3116,5 +3373,226 @@ mod tests {
         assert!(etcd.get_raw("/tidb/server/info/ddl-skip-topo").is_some());
         assert!(etcd.get_raw("/topology/tidb/10.0.0.12:4000/info").is_none());
         assert!(etcd.get_raw("/topology/tidb/10.0.0.12:4000/ttl").is_none());
+    }
+
+    #[tokio::test]
+    async fn keepalive_loop_survives_transient_errors_and_expires_after_ttl() {
+        let ttl = Duration::from_millis(120);
+        let interval = Duration::from_millis(20);
+        let retry_delay = Duration::from_millis(10);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_probe = Arc::clone(&attempts);
+        let renewed_tx = Arc::new(tokio::sync::Notify::new());
+        let renewed_probe = Arc::clone(&renewed_tx);
+        let handle = tokio::spawn(run_lease_keepalive_loop(
+            ttl,
+            interval,
+            retry_delay,
+            stop_rx,
+            done_tx,
+            move || {
+                let n = attempts_probe.fetch_add(1, Ordering::SeqCst);
+                let renewed_probe = Arc::clone(&renewed_probe);
+                async move {
+                    // First 3 attempts fail transiently (< TTL), 4th succeeds and resets last_ok;
+                    // all subsequent attempts fail continuously until TTL expires.
+                    if n < 3 {
+                        KeepAliveOutcome::TransientError
+                    } else if n == 3 {
+                        renewed_probe.notify_one();
+                        KeepAliveOutcome::Renewed
+                    } else {
+                        KeepAliveOutcome::TransientError
+                    }
+                }
+            },
+        ));
+
+        // Wait until the 4th probe succeeds after 3 transient errors: done MUST remain false.
+        tokio::time::timeout(Duration::from_secs(2), renewed_tx.notified())
+            .await
+            .expect("probe 4 must recover after transient errors");
+        assert!(
+            !*done_rx.borrow(),
+            "transient errors shorter than TTL must NOT end session"
+        );
+        assert!(attempts.load(Ordering::SeqCst) >= 4);
+
+        // Subsequent continuous failures past TTL MUST end the loop and signal done == true.
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("loop must exit once TTL expires")
+            .unwrap();
+        assert!(
+            *done_rx.borrow(),
+            "prolonged failure past TTL must signal done"
+        );
+        drop(stop_tx);
+
+        // Server-reported expiration (TTL <= 0) must end session immediately without waiting TTL.
+        let (stop_tx2, stop_rx2) = watch::channel(false);
+        let (done_tx2, done_rx2) = watch::channel(false);
+        let h2 = tokio::spawn(run_lease_keepalive_loop(
+            Duration::from_secs(60),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            stop_rx2,
+            done_tx2,
+            || async { KeepAliveOutcome::Expired },
+        ));
+        tokio::time::timeout(Duration::from_secs(1), h2)
+            .await
+            .expect("Expired must terminate immediately")
+            .unwrap();
+        assert!(*done_rx2.borrow());
+        drop(stop_tx2);
+    }
+
+    #[tokio::test]
+    async fn lease_less_writes_return_error_and_perform_zero_etcd_puts() {
+        let etcd = MockEtcd::new(vec!["http://127.0.0.1:2379".to_owned()]);
+        let info = ServerInfo::new("10.0.0.20".to_owned(), 4000, 10080).with_server_id(20);
+        let syncer = InfoSyncer::new_unregistered(
+            info,
+            Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+            Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+            None,
+        );
+        // No session and no external lease -> every leased write MUST fail with 0 etcd PUTs.
+        assert_eq!(
+            syncer.store_server_info().await.unwrap_err().to_string(),
+            "infoSyncer session is not initialized"
+        );
+        assert_eq!(
+            syncer.store_min_start_ts().await.unwrap_err().to_string(),
+            "infoSyncer session is not initialized"
+        );
+        let new_labels = BTreeMap::from([("tier".to_owned(), "gold".to_owned())]);
+        assert_eq!(
+            syncer
+                .update_server_label_inner(&new_labels)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "infoSyncer session is not initialized"
+        );
+        assert_eq!(
+            syncer
+                .update_topology_aliveness()
+                .await
+                .unwrap_err()
+                .to_string(),
+            "topology session is not initialized"
+        );
+        assert_eq!(etcd.put_count(), 0);
+
+        // Once external lease is wired (as SchemaSync does), min_start_ts and label writes succeed
+        // using that lease (never lease = None).
+        syncer.set_external_lease(Some(777));
+        syncer.store_min_start_ts().await.unwrap();
+        let (_, min_ts_lease) = etcd.get_raw(&syncer.min_start_ts_path).unwrap();
+        assert_eq!(min_ts_lease, Some(777));
+
+        syncer.update_server_label_inner(&new_labels).await.unwrap();
+        let (_, info_lease) = etcd.get_raw(&syncer.server_info_path).unwrap();
+        assert_eq!(info_lease, Some(777));
+    }
+
+    #[tokio::test]
+    async fn done_and_topology_done_stay_pending_when_etcd_is_none() {
+        let info = ServerInfo::new("127.0.0.1".to_owned(), 4000, 10080).with_server_id(1);
+        let syncer = InfoSyncer::new_unregistered(info, None, None, None);
+
+        let mut done_rx = syncer.done();
+        let mut topo_done_rx = syncer.topology_done();
+        assert!(!*done_rx.borrow());
+        assert!(!*topo_done_rx.borrow());
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), done_rx.changed())
+                .await
+                .is_err(),
+            "done().changed() must remain pending when etcd_cli is None"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), topo_done_rx.changed())
+                .await
+                .is_err(),
+            "topology_done().changed() must remain pending when etcd_cli is None"
+        );
+    }
+
+    #[tokio::test]
+    async fn ddl_owner_cache_preserves_go_errors_allows_server_id_zero_and_watches_server_info() {
+        let etcd = MockEtcd::new(vec!["http://127.0.0.1:2379".to_owned()]);
+        let local_info = ServerInfo::new("10.0.0.1".to_owned(), 4000, 10080).with_server_id(10);
+        let syncer = InfoSyncer::new_unregistered(
+            local_info,
+            Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+            Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+            None,
+        );
+        let owner_fn = syncer.ddl_owner_fn();
+        let kv_ctx = tidb_kv::Context::background();
+
+        // 1) No owner key -> preserves Go's "election: no leader".
+        let err = syncer.refresh_ddl_owner_once().await.unwrap_err();
+        assert_eq!(err.to_string(), "election: no leader");
+        assert_eq!(
+            owner_fn(&kv_ctx).unwrap_err().to_string(),
+            "election: no leader"
+        );
+
+        // 2) Owner key exists but ServerInfo missing -> preserves "[info-syncer] get ... failed".
+        let peer_id = "peer-owner-0";
+        etcd.insert_raw("/tidb/ddl/fg/owner/1001", format!("{peer_id}_0").as_bytes());
+        let err = syncer.refresh_ddl_owner_once().await.unwrap_err();
+        let expected_missing =
+            format!("[info-syncer] get {ServerInformationPath}/{peer_id} failed");
+        assert_eq!(err.to_string(), expected_missing);
+        assert_eq!(owner_fn(&kv_ctx).unwrap_err().to_string(), expected_missing);
+
+        // 3) Start watch_ddl_owner_loop, then publish peer ServerInfo with server_id == 0:
+        //    the /tidb/server/info watch MUST trigger an immediate refresh (no 30s wait) and
+        //    allow server_id == 0!
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let loop_handle = tokio::spawn(Arc::clone(&syncer).watch_ddl_owner_loop(stop_rx));
+        // Deterministically wait until BOTH prefix watches (/tidb/ddl/fg/owner and
+        // /tidb/server/info) have been established before inserting peer ServerInfo.
+        for _ in 0..200 {
+            if etcd.state.lock().watch_senders.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            etcd.state.lock().watch_senders.len() >= 2,
+            "watch_ddl_owner_loop must register watches on both DDL owner and ServerInfo prefixes"
+        );
+
+        let mut peer_info = ServerInfo::new("10.0.0.2".to_owned(), 4000, 10080).with_server_id(0);
+        peer_info.ddl_id = peer_id.to_owned();
+        etcd.insert_raw(&peer_info.key(), peer_info.to_json().as_bytes());
+
+        // Wait up to 500ms for immediate server-info watch refresh.
+        let mut got_zero = false;
+        for _ in 0..50 {
+            if owner_fn(&kv_ctx).ok() == Some(0) {
+                got_zero = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            got_zero,
+            "server-info watch must immediately refresh owner and allow server_id == 0"
+        );
+        assert_eq!(syncer.cached_ddl_owner_server_id(), Some(0));
+
+        let _ = stop_tx.send(true);
+        loop_handle.await.unwrap();
     }
 }

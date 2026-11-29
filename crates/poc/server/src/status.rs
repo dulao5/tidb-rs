@@ -262,10 +262,11 @@ async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Bo
     };
 
     if !posted.is_empty() {
-        let mut merged = tidb_base::config::get_global_config()
+        let old_labels = tidb_base::config::get_global_config()
             .labels
             .clone()
             .unwrap_or_default();
+        let mut merged = old_labels.clone();
         for (k, v) in posted {
             if k != tidb_domain::infosync::READ_ONLY_LABEL_KEY {
                 merged.insert(k, v);
@@ -278,7 +279,7 @@ async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Bo
                 Ok(res) => res,
                 Err(_) => Err("context deadline exceeded".to_owned()),
             }
-        } else if tidb_domain::infosync::get_global_info_syncer().is_ok() {
+        } else {
             match tokio::time::timeout(
                 Duration::from_secs(10),
                 tidb_domain::infosync::update_server_label(&merged),
@@ -289,14 +290,13 @@ async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Bo
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(_) => Err("context deadline exceeded".to_owned()),
             }
-        } else {
-            Ok(())
         };
         if let Err(err_str) = update_res {
-            let labels_json = serde_json::to_string(&merged).unwrap_or_default();
+            // Match Go tikv_handler.go:2013: log the previous `cfg.Labels` before overwriting.
+            let old_labels_json = serde_json::to_string(&old_labels).unwrap_or_default();
             tidb_base::log_error!(
                 "update etcd labels failed",
-                "labels" => labels_json.as_str(),
+                "labels" => old_labels_json.as_str(),
                 "error" => err_str.as_str(),
             );
         }
@@ -311,7 +311,8 @@ async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Bo
         .clone()
         .unwrap_or_default();
     tidb_domain::infosync::enforce_read_only_label(&mut current);
-    match serde_json::to_string_pretty(&current) {
+    // Match Go `handler.WriteData` (`pkg/server/handler/util.go:85`): `json.MarshalIndent(data, "", " ")`.
+    match format_labels_json_indent_1(&current) {
         Ok(js) => response(StatusCode::OK, "application/json", js),
         Err(e) => response(
             StatusCode::BAD_REQUEST,
@@ -319,6 +320,28 @@ async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Bo
             e.to_string(),
         ),
     }
+}
+
+/// Formats a `BTreeMap<String, String>` with 1-space indentation matching Go's
+/// `json.MarshalIndent(data, "", " ")` (`pkg/server/handler/util.go:85`).
+fn format_labels_json_indent_1(
+    labels: &BTreeMap<String, String>,
+) -> Result<String, serde_json::Error> {
+    if labels.is_empty() {
+        return Ok("{}".to_owned());
+    }
+    let mut out = String::from("{\n");
+    for (i, (k, v)) in labels.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        out.push(' ');
+        out.push_str(&serde_json::to_string(k)?);
+        out.push_str(": ");
+        out.push_str(&serde_json::to_string(v)?);
+    }
+    out.push_str("\n}");
+    Ok(out)
 }
 
 /// `POST /settings` with form fields `log_level=<lv>` and/or `tidb_general_log=<0|1|off|on>`
@@ -1217,7 +1240,8 @@ mod tests {
             "{bad_resp}"
         );
 
-        // 3. POST /labels merges labels, preserves role=read-only, and returns pretty JSON.
+        // 3. POST /labels merges labels, preserves role=read-only, and returns 1-space-indented JSON
+        //    matching Go `json.MarshalIndent(data, "", " ")` (`pkg/server/handler/util.go:85`).
         let ok_resp = post_json(addr, "/labels", r#"{"zone":"az1","role":"read-write"}"#).await;
         assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "{ok_resp}");
         assert!(
@@ -1225,11 +1249,10 @@ mod tests {
             "{ok_resp}"
         );
         let body = ok_resp.split("\r\n\r\n").nth(1).unwrap();
-        assert!(body.contains('\n'), "expected pretty-printed JSON: {body}");
-        let parsed: BTreeMap<String, String> = serde_json::from_str(body).unwrap();
-        assert_eq!(parsed.get("dc").map(String::as_str), Some("east"));
-        assert_eq!(parsed.get("zone").map(String::as_str), Some("az1"));
-        assert_eq!(parsed.get("role").map(String::as_str), Some("read-only"));
+        assert_eq!(
+            body,
+            "{\n \"dc\": \"east\",\n \"role\": \"read-only\",\n \"zone\": \"az1\"\n}"
+        );
 
         {
             let calls = received.lock().unwrap();

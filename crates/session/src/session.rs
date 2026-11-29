@@ -142,6 +142,8 @@ pub struct SessCtx {
     pub(crate) exec_pool: Option<tidb_runtime::pool::ExecPool>,
     /// `privilege.GetPrivilegeManager(s)` (D04.1); `None` when unbound.
     pub(crate) privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
+    /// Cached zero-blocking DDL owner lookup returning the owner's `server_id` (D06.5 Part 2b).
+    pub(crate) ddl_owner_fn: Option<tidb_executor::table_reader::GetDDLOwnerFn>,
 }
 
 /// `sessionctx.SessionPlanCache` (`plannercore.NewLRUPlanCache`): the cache is the plan-cache
@@ -1301,6 +1303,10 @@ impl SessionContext for SessionCore {
     fn exec_pool(&self) -> Option<tidb_runtime::pool::ExecPool> {
         self.sctx.exec_pool.clone()
     }
+    // glue: cached non-blocking DDLOwner lookup into TableReaderExecutor (D06.5 Part 2b)
+    fn get_ddl_owner_fn(&self) -> Option<tidb_executor::table_reader::GetDDLOwnerFn> {
+        self.sctx.ddl_owner_fn.as_ref().map(Arc::clone)
+    }
 }
 
 impl tidb_sessiontxn::TxnManager for SessionCore {
@@ -1504,6 +1510,7 @@ impl Session {
                     instance_plan_cache: None,
                     exec_pool: None,
                     privilege_manager: None,
+                    ddl_owner_fn: None,
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -1521,6 +1528,13 @@ impl Session {
     // glue: N3 ExecPool handle of the session (N3-A1 §3.1)
     pub fn set_exec_pool(&mut self, pool: Option<tidb_runtime::pool::ExecPool>) {
         self.core.sctx.exec_pool = pool;
+    }
+
+    /// Sets the cached zero-blocking DDL owner lookup passed into `TableReaderExecutor`
+    /// (`SessionContext::get_ddl_owner_fn`, D06.5 Part 2b).
+    // glue: live DDL owner cache hook wired from SchemaSync/InfoSyncer
+    pub fn set_ddl_owner_fn(&mut self, f: Option<tidb_executor::table_reader::GetDDLOwnerFn>) {
+        self.core.sctx.ddl_owner_fn = f;
     }
 
     /// Binds the privilege manager (`privilege.BindPrivilegeManager(s, pm)`, D04.1).
