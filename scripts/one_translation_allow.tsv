@@ -2,7 +2,6 @@
 # finding: <kind> TAB <key fields> TAB <number of sites> TAB <reason>. Lines are only removed
 # (duplicate resolved) or their count lowered; a new duplicate, or a new site of a known one,
 # is fixed or marked `// go-dup: <reason>` at the site, not added here.
-dep	client-go oracle.GetTimeFromTS	2	baseline 2026-11-21: copies in kv, poc/domain; to consolidate into one crate
 dep	github.com/BurntSushi/toml@v1.5.0.parser.valueDatetime	2	baseline 2026-11-21: copies in base; to consolidate into one crate
 dep	github.com/pingcap/tidb/pkg/sessionctx/variable.GlobalSlowLogRateLimiter	2	baseline 2026-11-21: 2 sites in one file (crates/sessionctx/src/variable/hook_state.rs), per-type or per-call-site variants; review
 dep	github.com/pingcap/tidb/pkg/util/topsql/state.GlobalState	2	baseline 2026-11-21: 2 sites in one file (crates/sessionctx/src/variable/hook_state.rs), per-type or per-call-site variants; review

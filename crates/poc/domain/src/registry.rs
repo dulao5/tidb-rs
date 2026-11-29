@@ -330,7 +330,9 @@ impl StmtGuard {
     /// never a transaction's `start_ts`. `None` means a MaxTS point get. D05.4 (explicit
     /// transactions) must not pass a transaction's `start_ts` here: the lease bounds the
     /// schema's age at the moment of the read, not at the transaction's start.
-    // go: SchemaChecker.CheckBySchemaVer L2 (async sleep; re-checks the fencing on every try; falls back instead of ErrInfoSchemaExpired)
+    ///
+    /// Retries asynchronously on `CheckResult::Unknown`, re-checking fencing on every attempt,
+    /// and falls back instead of returning `ErrInfoSchemaExpired`.
     pub async fn check_results(&self, txn_ts: Option<u64>) -> ResultCheck {
         let retry = self.registry.limits.schema_check_retry;
         for _ in 0..retry.times {
@@ -372,6 +374,12 @@ impl Registry {
             admitted: AtomicU64::new(0),
             counters: Mutex::default(),
         })
+    }
+
+    /// Controls whether the registry's internal `SchemaValidator` emits structured logs.
+    /// Disabled when `tidb_domain::Domain` is active so logs are not duplicated.
+    pub(crate) fn set_validator_emit_logs(&self, enabled: bool) {
+        self.lock().health.validator.set_emit_logs(enabled);
     }
 
     /// Active `start_ts` tracker reported to `/tidb/server/minstartts/<ddl_id>`.
@@ -536,7 +544,6 @@ impl Registry {
     /// A reload succeeded at the TSO `lease_grant_ts`, requested at `requested_at`; `old_ver`
     /// is the version loaded before it, and `full_load` whether it loaded a new schema (every
     /// load is a full one here). Renews the schema lease even if the version did not change.
-    // go-part: Domain.Reload (`SchemaValidator.Reset` on a full load, then `Update`)
     pub(crate) fn reloaded(
         &self,
         lease_grant_ts: u64,

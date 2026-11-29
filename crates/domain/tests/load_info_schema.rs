@@ -97,3 +97,65 @@ async fn large_gap_is_a_full_reload() {
     assert!(r.changes.is_none(), "a full load");
     assert!(has_table(&r.is, "sbtest2").await);
 }
+
+#[tokio::test]
+async fn reload_at_drives_schema_validator_and_checker() {
+    let store = Arc::new(MvccStore::default());
+    let t1 = table(110, "sbtest1");
+    let d1 = create_diff(1, 110);
+    let ts1 = 1_000u64 << 18;
+    store
+        .states
+        .write()
+        .push((ts1, Arc::new(state(1, &[&t1], std::slice::from_ref(&d1)))));
+
+    let domain = tidb_domain::new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        std::time::Duration::from_secs(5),
+    );
+    // Before first reload, lease is not established.
+    assert_eq!(
+        domain.schema_validator().check(ts1, 0, Some(&[]), false).1,
+        tidb_domain::CheckResult::Unknown
+    );
+
+    // Full load resets and updates validator at ts1.
+    domain.reload_at(ts1).await.unwrap();
+    let checker_v1_unrelated = tidb_domain::new_schema_checker(&domain, 1, Some(vec![110]), true);
+    assert!(checker_v1_unrelated.check(ts1).await.1.is_ok());
+
+    // Diff load to version 2 touches table 111.
+    let t2 = table(111, "sbtest2");
+    let d2 = create_diff(2, 111);
+    let ts2 = 2_000u64 << 18;
+    store
+        .states
+        .write()
+        .push((ts2, Arc::new(state(2, &[&t1, &t2], &[d1, d2]))));
+    domain.reload_at(ts2).await.unwrap();
+
+    // Table 110 is unaffected by diff 2 -> passes; table 111 changed -> ErrInfoSchemaChanged.
+    assert!(checker_v1_unrelated.check(ts2).await.1.is_ok());
+    let checker_v1_changed = tidb_domain::new_schema_checker(&domain, 1, Some(vec![111]), true);
+    let err = checker_v1_changed.check(ts2).await.1.unwrap_err();
+    assert_eq!(err.code(), tidb_base::errno::ErrInfoSchemaChanged as isize);
+
+    // Cache hit at ts3 renews the lease past ts2 + 5s.
+    let ts3 = 6_000u64 << 18;
+    let r = domain.reload_at(ts3).await.unwrap();
+    assert!(r.hit_cache);
+    let checker_v2 = tidb_domain::new_schema_checker(&domain, 2, Some(vec![111]), true);
+    assert!(checker_v2.check(8_000u64 << 18).await.1.is_ok());
+
+    // Restart reads Domain's latest InfoSchema version (2), so version 1 fails even for
+    // unrelated tables.
+    domain.schema_validator().stop();
+    domain.schema_validator().restart();
+    assert_eq!(
+        domain
+            .schema_validator()
+            .check(ts3, 1, Some(&[110]), false)
+            .1,
+        tidb_domain::CheckResult::Fail
+    );
+}

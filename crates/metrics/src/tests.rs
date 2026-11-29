@@ -81,3 +81,39 @@ fn command_labels_follow_go() {
     assert_eq!(command_label(0x09), "9");
     assert_eq!(command_label(0x1f), "31");
 }
+
+#[test]
+fn domain_and_schema_lease_metrics_match_go() {
+    lease_expire_time_set(1_700_000_045.0);
+    load_schema_inc(SCHEMA_VALIDATOR_STOP);
+    load_schema_inc(SCHEMA_VALIDATOR_RESTART);
+    load_schema_inc(SCHEMA_VALIDATOR_RESET);
+    load_schema_inc(SCHEMA_VALIDATOR_CACHE_EMPTY);
+    load_schema_inc(SCHEMA_VALIDATOR_CACHE_MISS);
+    load_schema_inc(LOAD_SCHEMA_SUCC);
+    load_schema_inc(LOAD_SCHEMA_FAILED);
+    schema_lease_error_inc(SCHEMA_LEASE_ERROR_CHANGED);
+    schema_lease_error_inc(SCHEMA_LEASE_ERROR_OUTDATED);
+
+    let text = gather_text();
+    for want in [
+        "# HELP tidb_domain_lease_expire_time When the last time the lease is expired, it is in seconds",
+        "# TYPE tidb_domain_lease_expire_time gauge",
+        "tidb_domain_lease_expire_time 1.700000045e+09",
+        "# HELP tidb_domain_load_schema_total Counter of load schema",
+        "# TYPE tidb_domain_load_schema_total counter",
+        r#"tidb_domain_load_schema_total{type="stop"} 1"#,
+        r#"tidb_domain_load_schema_total{type="restart"} 1"#,
+        r#"tidb_domain_load_schema_total{type="reset"} 1"#,
+        r#"tidb_domain_load_schema_total{type="cache_empty"} 1"#,
+        r#"tidb_domain_load_schema_total{type="cache_miss"} 1"#,
+        r#"tidb_domain_load_schema_total{type="succ"} 1"#,
+        r#"tidb_domain_load_schema_total{type="failed"} 1"#,
+        "# HELP tidb_session_schema_lease_error_total Counter of schema lease error",
+        "# TYPE tidb_session_schema_lease_error_total counter",
+        r#"tidb_session_schema_lease_error_total{type="changed"} 1"#,
+        r#"tidb_session_schema_lease_error_total{type="outdated"} 1"#,
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}

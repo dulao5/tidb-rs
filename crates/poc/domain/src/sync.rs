@@ -230,11 +230,21 @@ impl SchemaSync {
                 };
                 let initial_server_id = cfg.info.server_id;
                 let (stop, _) = tokio::sync::watch::channel(false);
+                let registry = Registry::new(cfg.limits);
+                let ported = crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
+                    crate::ported_domain::new_ported_domain_with_lease(
+                        kv.clone(),
+                        cfg.limits.schema_lease,
+                    )
+                });
+                if ported.is_some() {
+                    // `Domain`'s validator is the sole log emitter when `--new-stack != off`
+                    // (PoC's adapter never emits Prometheus metrics in any mode).
+                    registry.set_validator_emit_logs(false);
+                }
                 let inner = Arc::new(Inner {
-                    registry: Registry::new(cfg.limits),
-                    ported: crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
-                        crate::ported_domain::new_ported_domain(kv.clone())
-                    }),
+                    registry,
+                    ported,
                     cfg,
                     kv,
                     etcd,
@@ -574,32 +584,37 @@ impl Inner {
     async fn reload(&self) -> Result<()> {
         let requested_at = Instant::now();
         let ts = self.kv.current_ts().await?;
-        let mut snapshot = self.kv.snapshot(ts);
-        let version = MetaReader::new(&mut snapshot)
-            .schema_version_with_non_empty_diff()
-            .await?;
-        let loaded = self.registry.loaded_version();
-        let old_version = loaded.unwrap_or(0);
-        let full_load = loaded.is_none_or(|loaded| loaded < version);
-        if full_load {
-            let started = Instant::now();
-            let schema = InfoSchema::load(&mut snapshot).await?;
-            let version = schema.version();
-            self.registry.install(Arc::new(schema), Instant::now());
-            self.registry.count(|s| s.reloads += 1);
-            tidb_base::log_info!(
-                "schema loaded",
-                "version" => version,
-                "elapsed" => started.elapsed(),
-            );
+        let poc_res: Result<()> = async {
+            let mut snapshot = self.kv.snapshot(ts);
+            let version = MetaReader::new(&mut snapshot)
+                .schema_version_with_non_empty_diff()
+                .await?;
+            let loaded = self.registry.loaded_version();
+            let old_version = loaded.unwrap_or(0);
+            let full_load = loaded.is_none_or(|loaded| loaded < version);
+            if full_load {
+                let started = Instant::now();
+                let schema = InfoSchema::load(&mut snapshot).await?;
+                let version = schema.version();
+                self.registry.install(Arc::new(schema), Instant::now());
+                self.registry.count(|s| s.reloads += 1);
+                tidb_base::log_info!(
+                    "schema loaded",
+                    "version" => version,
+                    "elapsed" => started.elapsed(),
+                );
+            }
+            self.registry
+                .reloaded(ts, requested_at, old_version, full_load);
+            Ok(())
         }
-        self.registry
-            .reloaded(ts, requested_at, old_version, full_load);
+        .await;
         // The ported domain loads the same version at the same timestamp (VS1 plan §4.1): a
         // diff load from its cached version, or a full load. A failure leaves the new stack
         // on its older version; the router sends statements to the PoC until a later reload
         // of the ported domain succeeds (`Registry::new_stack_schema_version`), even when the
-        // versions compare equal.
+        // versions compare equal. Also run when the PoC meta load failed after obtaining `ts`
+        // so `Domain` records `tidb_domain_load_schema_total{type="failed"}`.
         if let Some(ported) = &self.ported {
             let r = ported.reload_at(ts).await;
             if let Err(e) = &r {
@@ -610,7 +625,7 @@ impl Inner {
             }
             self.registry.ported_reloaded(r.is_ok());
         }
-        Ok(())
+        poc_res
     }
 
     /// Pending DDL job steps this node must acknowledge (Go: `refreshMDLCheckTableInfo`): rows
@@ -825,6 +840,9 @@ impl Inner {
             return Err(e);
         }
         let epoch = self.registry.registered(Instant::now(), deadline);
+        if let Some(ported) = &self.ported {
+            on_ported_registered(ported.schema_validator());
+        }
         let keepalive = self
             .ctrl_handle
             .spawn(self.clone().keep_alive(lease, epoch));
@@ -985,6 +1003,9 @@ impl Inner {
     async fn deregister(&self, why: &str) {
         let mut reg = self.registration.lock().await;
         let was = self.registry.deregister();
+        if let Some(ported) = &self.ported {
+            on_ported_deregistered(ported.schema_validator(), was, why);
+        }
         let Some(r) = reg.take() else {
             if was {
                 tidb_base::log_warn!("deregistered (no lease held)", "why" => why);
@@ -1023,6 +1044,32 @@ impl Inner {
     }
 }
 
+/// Synchronizes the ported domain's `SchemaValidator` when etcd registration completes.
+///
+/// Go never calls `Restart` on initial startup registration — only after `Stop` when
+/// reconnecting (`syncer.Done()`).
+fn on_ported_registered(validator: &tidb_domain::SchemaValidator) {
+    if !validator.is_started() {
+        validator.restart();
+    }
+    // ADR 0005 glue: forget_lease waits for the post-registration reload to renew the lease;
+    // Go keeps the old expiry in Restart.
+    validator.forget_lease();
+}
+
+/// Synchronizes the ported domain's `SchemaValidator` on deregistration.
+///
+/// Go only calls `Stop` on session loss (never on `Close`/shutdown and never twice).
+fn on_ported_deregistered(
+    validator: &tidb_domain::SchemaValidator,
+    was_registered: bool,
+    why: &str,
+) {
+    if was_registered && why != "shutdown" {
+        validator.stop();
+    }
+}
+
 fn int(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Int(i) => Some(*i),
@@ -1037,5 +1084,103 @@ async fn timeout<T>(
     match tokio::time::timeout(ETCD_OP_TIMEOUT, f).await {
         Ok(r) => Ok(r?),
         Err(_) => Err(Error::Timeout),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Serializes tests that assert on process-global `tidb_domain_load_schema_total` counters.
+    static METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn ported_validator_lifecycle_matches_go_stop_and_restart_rules() {
+        let _guard = METRIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let v = tidb_domain::new_schema_validator(Duration::from_secs(45), Some(Arc::new(|| 12)));
+        let ts = 1_000u64 << 18;
+        v.update(ts, 0, 12, None);
+
+        let stop_0 = tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP);
+        let restart_0 = tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESTART);
+
+        // (i) Initial startup registration does NOT call restart() and clears pre-reg lease.
+        on_ported_registered(&v);
+        assert!(v.is_started());
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESTART),
+            restart_0
+        );
+        assert_eq!(
+            v.check(ts, 12, Some(&[]), false).1,
+            tidb_domain::CheckResult::Unknown
+        );
+
+        // (ii) deregister("shutdown") does NOT call stop().
+        on_ported_deregistered(&v, true, "shutdown");
+        assert!(v.is_started());
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP),
+            stop_0
+        );
+
+        // (iii) deregister("lost") when was_registered == false does NOT call stop().
+        on_ported_deregistered(&v, false, "not keeping up with the cluster");
+        assert!(v.is_started());
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP),
+            stop_0
+        );
+
+        // (iv) deregister("lost") with was_registered == true -> stop() once; re-register -> restart() once.
+        on_ported_deregistered(&v, true, "not keeping up with the cluster");
+        assert!(!v.is_started());
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP),
+            stop_0 + 1
+        );
+        // A duplicate deregister with was_registered == false is a no-op.
+        on_ported_deregistered(&v, false, "not keeping up with the cluster");
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP),
+            stop_0 + 1
+        );
+
+        on_ported_registered(&v);
+        assert!(v.is_started());
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESTART),
+            restart_0 + 1
+        );
+    }
+
+    #[test]
+    fn poc_registry_validator_never_emits_prometheus_metrics() {
+        let _guard = METRIC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = Instant::now();
+        let r = Registry::new(Limits::default());
+        let reset_before = tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET);
+        let stop_before = tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP);
+        let restart_before =
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESTART);
+
+        r.registered(t0, t0 + Duration::from_secs(90));
+        r.reloaded(1_000u64 << 18, t0, 0, true);
+        r.deregister();
+
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESET),
+            reset_before
+        );
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_STOP),
+            stop_before
+        );
+        assert_eq!(
+            tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESTART),
+            restart_before
+        );
     }
 }
