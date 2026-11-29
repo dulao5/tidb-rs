@@ -15,6 +15,8 @@ use codec::prelude::NumberEncoder;
 pub const META_PREFIX: &[u8] = b"m";
 /// String key holding the global schema version (Go: `mSchemaVersionKey`).
 pub const SCHEMA_VERSION_KEY: &[u8] = b"SchemaVersionKey";
+/// String key holding the metadata lock enable flag (`"1"` / `"0"`, Go: `mMetaDataLock`).
+pub const METADATA_LOCK_KEY: &[u8] = b"metadataLock";
 /// Hash of all databases, field `DB:{id}` (Go: `mDBs`).
 pub const DBS_KEY: &[u8] = b"DBs";
 
