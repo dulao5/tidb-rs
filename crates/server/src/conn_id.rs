@@ -14,7 +14,7 @@ use tidb_sessionctx::globalconn::{
 };
 
 /// Allocates and recycles MySQL protocol connection IDs.
-// go: globalconn.Allocator L1
+// glue: Go globalconn.Allocator interface
 pub trait ConnIdAllocator: Send + Sync {
     /// Returns the next unique connection ID.
     // glue: interface method Allocator.NextID
@@ -28,7 +28,7 @@ pub trait ConnIdAllocator: Send + Sync {
 }
 
 /// Simple auto-incrementing connection ID allocator when global kill is disabled.
-// go: SimpleAllocator L1
+// glue: Go globalconn.SimpleAllocator struct
 pub struct SimpleAllocator {
     next_id: AtomicU64,
 }
@@ -90,6 +90,7 @@ impl LocalPool32 {
         }
     }
 
+    // glue: allocate next 32-bit local connection ID
     fn get(&mut self) -> Option<u64> {
         let id = if self.next_fresh <= self.max_id {
             let id = self.next_fresh;
@@ -102,6 +103,7 @@ impl LocalPool32 {
         Some(id)
     }
 
+    // glue: recycle a 32-bit local connection ID
     fn put(&mut self, val: u64) -> bool {
         if !self.in_use.remove(&val) {
             return false;
@@ -110,10 +112,12 @@ impl LocalPool32 {
         true
     }
 
+    // glue: free slot count matching LockFreeCircularPool.Len()
     fn free_len(&self) -> usize {
         (self.max_id as usize).saturating_sub(self.in_use.len())
     }
 
+    // glue: pool capacity matching LockFreeCircularPool.Cap()
     fn cap(&self) -> usize {
         self.max_id as usize
     }
@@ -126,6 +130,7 @@ struct AutoIncPool64 {
 }
 
 impl AutoIncPool64 {
+    // glue: 64-bit auto-increment pool constructor
     fn new(cap: u64) -> Self {
         Self {
             last_id: 0,
@@ -134,6 +139,7 @@ impl AutoIncPool64 {
         }
     }
 
+    // glue: allocate next 64-bit local connection ID
     fn get(&mut self) -> Option<u64> {
         const TRIES: usize = 10;
         for _ in 0..TRIES {
@@ -147,6 +153,7 @@ impl AutoIncPool64 {
         None
     }
 
+    // glue: release 64-bit local connection ID
     fn put(&mut self, id: u64) {
         self.existed.remove(&id);
     }
@@ -155,7 +162,7 @@ impl AutoIncPool64 {
 /// Cluster-unique connection ID allocator embedding `server_id`.
 ///
 /// Standalone `server_id = 1` produces first connection ID `2097154` (`(1 << 21) | (1 << 1)`).
-// go: GlobalAllocator L2 (lazy 32-bit pool avoids 8 MiB upfront allocation while matching Go ID sequence)
+// glue: Go globalconn.GlobalAllocator struct (lazy 32-bit pool avoids 8 MiB upfront allocation while matching Go ID sequence)
 pub struct GlobalAllocator {
     is_64bits: AtomicBool,
     server_id_getter: Arc<dyn Fn() -> u64 + Send + Sync>,

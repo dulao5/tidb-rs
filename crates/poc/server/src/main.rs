@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod rpc;
+mod server_engine;
 mod status;
 
 use std::net::IpAddr;
@@ -154,6 +155,10 @@ struct Args {
     /// TIDB_RS_NEW_STACK, when set, overrides this flag.
     #[arg(long, default_value = "off", value_parser = ["off", "fallback", "strict"])]
     new_stack: String,
+    /// MySQL protocol engine: `poc` (legacy `tidb-mysql-protocol`, default) or `server`
+    /// (ported `tidb-server` `BufferedReadConn` + `PacketIO` + `ClientConn` transport).
+    #[arg(long, default_value = "poc", value_parser = ["poc", "server"])]
+    protocol_engine: String,
     /// Record which engine ran each connection's last statement and serve it on the status
     /// port as `GET /debug/route?conn=<id>` (the test harness's coverage census, #260; off by
     /// default). TIDB_RS_ROUTE_TRACE=1 turns it on too.
@@ -367,6 +372,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Err(e) = validate_protocol_engine_tls(&args.protocol_engine, tls.is_some()) {
+        // Fail fast rather than silently dropping TLS and letting PREFERRED clients fall back to
+        // plaintext before D03.1 Part 2b ports `upgradeToTLS`.
+        let err_str = e.to_string();
+        tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
+        let _ = tidb_log::sync();
+        std::process::exit(2);
+    }
     let config = ServerConfig {
         server_version: server_ver.clone(),
         default_auth_plugin: args.default_auth_plugin.clone(),
@@ -798,10 +811,25 @@ fn main() {
         // Step 2: drop MySQL TCP listener -> DrainClients(15s, 1s) -> KillAllConnections()
         // while watchdogs, `/tidb/server/info`, `minstartts`, `all_schema_versions`,
         // `mdlCheckLoop`, and `/tidb/server_id` stay alive throughout the drain window.
-        let serve_res = Server::new(config, factory)
-            .with_runtime(pool, admission)
-            .serve(listener, shutdown)
-            .await;
+        let serve_res = if args.protocol_engine == "server" {
+            tidb_base::log_info!(
+                "MySQL protocol engine set to ported tidb-server transport (Part 2a bootstrap)",
+            );
+            server_engine::serve(
+                listener,
+                config,
+                factory,
+                std::sync::Arc::clone(&session_mgr),
+                pool,
+                shutdown,
+            )
+            .await
+        } else {
+            Server::new(config, factory)
+                .with_runtime(pool, admission)
+                .serve(listener, shutdown)
+                .await
+        };
         // Step 3: stop and join the 100ms watchdogs (<= 5s) cleanly after Server::serve exits.
         let _ = stop_watchdogs_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), eq_done_rx).await;
@@ -995,6 +1023,22 @@ fn tls_config(args: &Args) -> std::io::Result<Option<TlsConfig>> {
     Ok(Some(config))
 }
 
+/// Reject `--protocol-engine=server` when TLS is configured (via `--ssl-cert`/`--ssl-key` or
+/// `--auto-tls=true`) so `PREFERRED` clients never silently downgrade to plaintext before Part 2b
+/// ports `upgradeToTLS`.
+fn validate_protocol_engine_tls(
+    protocol_engine: &str,
+    tls_configured: bool,
+) -> std::io::Result<()> {
+    if protocol_engine == "server" && tls_configured {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--protocol-engine=server does not support TLS yet (pass --auto-tls=false without --ssl-cert/--ssl-key for plaintext, or use --protocol-engine=poc for TLS; Part 2b adds upgradeToTLS)",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering::SeqCst;
@@ -1002,7 +1046,20 @@ mod tests {
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::tidb_vars::ForcePriority;
 
-    use super::{apply_startup_global_vars, system_hostname};
+    use super::{apply_startup_global_vars, system_hostname, validate_protocol_engine_tls};
+
+    #[test]
+    fn protocol_engine_server_rejects_tls_at_startup() {
+        let err = validate_protocol_engine_tls("server", true)
+            .expect_err("server engine must fail fast when TLS is configured");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("--protocol-engine=server"));
+
+        validate_protocol_engine_tls("server", false)
+            .expect("server engine without TLS must be allowed");
+        validate_protocol_engine_tls("poc", true).expect("poc engine with TLS must be allowed");
+        validate_protocol_engine_tls("poc", false).expect("poc engine without TLS must be allowed");
+    }
 
     #[test]
     fn startup_global_vars_match_config() {

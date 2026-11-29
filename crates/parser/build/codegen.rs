@@ -365,6 +365,22 @@ pub fn generate(grammar_src: &str, want_dump: bool) -> Generated {
         "pub fn take_start(v: V) -> StartT {{ match v {{ V::T{sv}(x) => x, _ => unreachable!() }} }}"
     )
     .unwrap();
+    let stmt_list_rule = grm
+        .iter_rules()
+        .find(|&r| grm.rule_name_str(r) == "StatementList")
+        .expect("grammar must have a StatementList rule");
+    let slv = rule_var[usize::from(stmt_list_rule)];
+    writeln!(
+        c,
+        "pub const STMT_LIST_LHS: u16 = {};",
+        usize::from(stmt_list_rule)
+    )
+    .unwrap();
+    writeln!(
+        c,
+        "pub fn stmt_list_len(v: &V) -> usize {{ match v {{ V::T{slv}(x) => x.len(), _ => unreachable!() }} }}"
+    )
+    .unwrap();
 
     let mut token_ids: Vec<(String, u32)> = grm
         .iter_tidxs()

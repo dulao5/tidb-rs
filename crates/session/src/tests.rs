@@ -4743,4 +4743,56 @@ fn session_core_forwards_live_ddl_owner_fn_to_table_reader_context() {
     assert_eq!(cb(&kv_ctx).unwrap(), 99);
 }
 
+#[test]
+fn set_collation_sets_charset_and_collation_and_rejects_unknown_id() {
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+
+    // Valid collations update character_set_{client,connection,results} and collation_connection.
+    for (co_id, expected_cs, expected_co) in [
+        (45, "utf8mb4", "utf8mb4_general_ci"),
+        (46, "utf8mb4", "utf8mb4_bin"),
+        (33, "utf8", "utf8_general_ci"),
+        (47, "latin1", "latin1_bin"),
+        (63, "binary", "binary"),
+    ] {
+        s.set_collation(co_id).unwrap();
+        assert_eq!(
+            s.vars_mut()
+                .get_session_or_global_system_var("character_set_client")
+                .unwrap(),
+            expected_cs,
+            "co_id={co_id}"
+        );
+        assert_eq!(
+            s.vars_mut()
+                .get_session_or_global_system_var("character_set_connection")
+                .unwrap(),
+            expected_cs,
+            "co_id={co_id}"
+        );
+        assert_eq!(
+            s.vars_mut()
+                .get_session_or_global_system_var("character_set_results")
+                .unwrap(),
+            expected_cs,
+            "co_id={co_id}"
+        );
+        assert_eq!(
+            s.vars_mut()
+                .get_session_or_global_system_var("collation_connection")
+                .unwrap(),
+            expected_co,
+            "co_id={co_id}"
+        );
+    }
+
+    // Unknown collation ID returns Go's "Unknown collation id <id>" error.
+    let err = s.set_collation(99_999).expect_err("unknown collation ID");
+    assert!(
+        err.to_string().contains("Unknown collation id 99999"),
+        "unexpected error: {err}"
+    );
+}
+
 mod sbtest_results;

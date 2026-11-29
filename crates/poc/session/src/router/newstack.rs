@@ -27,7 +27,9 @@ use tidb_mysql_protocol::{
 };
 use tidb_parser::ast;
 use tidb_server::column::{Info, ResultEncoder, convert_column_info};
-use tidb_server::conn::{ResultPackets, init_input_encoder, write_result_set};
+use tidb_server::conn::{ResultPackets, init_input_encoder_for_session, write_result_set_buffered};
+use tidb_server::driver::QueryStmt;
+use tidb_server::driver_tidb::TiDBContext;
 use tidb_server::resultset::ResultSet;
 use tidb_session::exec_result::ExecStmtResult;
 use tidb_session::{Dialect, Session};
@@ -211,7 +213,7 @@ impl<O: Oracle> Oracle for TrackedOracle<O> {
     }
 }
 
-struct ClearGuards(Arc<Mutex<Vec<StartTsGuard>>>);
+pub(crate) struct ClearGuards(pub(crate) Arc<Mutex<Vec<StartTsGuard>>>);
 
 impl Drop for ClearGuards {
     fn drop(&mut self) {
@@ -219,9 +221,10 @@ impl Drop for ClearGuards {
     }
 }
 
-/// The ported stack of one connection.
+/// The ported stack of one connection, owning a single [`TiDBContext`] (and therefore a single
+/// `tidb_session::Session`) shared by both the VS1 router and [`crate::server_driver::PocSessionCtx`].
 pub struct NewSession {
-    session: Session,
+    ctx: TiDBContext,
     /// The ported domain the InfoSchema comes from (`None` without schema sync).
     domain: Option<Arc<tidb_domain::Domain>>,
     /// Go's `clientConn.rsEncoder`: the result encoder of the last result set (`None`
@@ -296,13 +299,23 @@ impl NewSession {
         session.set_instance_plan_cache(domain.as_ref().and_then(|d| d.get_instance_plan_cache()));
         session.set_exec_pool(pool);
         NewSession {
-            session,
+            ctx: TiDBContext::from_session(session),
             domain,
             rs_encoder: None,
             globals,
             ts_tracker,
             ts_guards,
         }
+    }
+
+    /// Borrows the single [`TiDBContext`] owned by this session.
+    pub fn tidb_ctx(&self) -> &TiDBContext {
+        &self.ctx
+    }
+
+    /// Mutably borrows the single [`TiDBContext`] owned by this session.
+    pub fn tidb_ctx_mut(&mut self) -> &mut TiDBContext {
+        &mut self.ctx
     }
 }
 
@@ -314,17 +327,18 @@ impl Default for NewSession {
 
 impl NewStack for NewSession {
     fn session(&self) -> &Session {
-        &self.session
+        self.ctx.session()
     }
 
     fn session_mut(&mut self) -> &mut Session {
-        &mut self.session
+        self.ctx.session_mut()
     }
 
     fn info_schema_version(&self) -> Option<i64> {
         self.domain.as_ref()?;
         Some(
-            self.session
+            self.ctx
+                .session()
                 .sctx()
                 .get_domain_info_schema()
                 .schema_meta_version(),
@@ -337,8 +351,19 @@ impl NewStack for NewSession {
 
     fn refresh_info_schema(&mut self) {
         if let Some(is) = self.domain.as_ref().and_then(|d| d.info_schema()) {
-            self.session.set_domain_info_schema(is);
+            self.ctx.session_mut().set_domain_info_schema(is);
         }
+    }
+
+    fn ts_guards(&self) -> Option<Arc<Mutex<Vec<StartTsGuard>>>> {
+        Some(Arc::clone(&self.ts_guards))
+    }
+
+    fn execute_streaming<'a>(
+        &'a mut self,
+        stmt: QueryStmt,
+    ) -> BoxFut<'a, Result<Option<ResultSet>, Error>> {
+        Box::pin(async move { self.ctx.execute_stmt(stmt).await })
     }
 
     fn execute<'a>(
@@ -348,7 +373,7 @@ impl NewStack for NewSession {
     ) -> BoxFut<'a, Result<Response, Error>> {
         Box::pin(async move {
             let _clear = ClearGuards(Arc::clone(&self.ts_guards));
-            let rs = self.session.execute_stmt(stmt, sql).await?;
+            let rs = self.ctx.session_mut().execute_stmt(stmt, sql).await?;
             self.write_result(rs, false).await
         })
     }
@@ -357,7 +382,7 @@ impl NewStack for NewSession {
         Box::pin(async move {
             let _clear = ClearGuards(Arc::clone(&self.ts_guards));
             // Go `TiDBContext.Prepare`: the statement, then its columns (ConvertColumnInfo).
-            let info = self.session.prepare_stmt(sql).await?;
+            let info = self.ctx.session_mut().prepare_stmt(sql).await?;
             let columns: Vec<Info> = info.fields.iter().map(convert_column_info).collect();
             // Go `writePrepare`: the definitions are dumped with the connection's current
             // result encoder (the default one before the first result set).
@@ -392,7 +417,7 @@ impl NewStack for NewSession {
             let n = params.len();
             let mut binary_params = vec![tidb_expression::param::BinaryParam::default(); n];
             if n > 0 {
-                let enc = init_input_encoder(&mut self.session);
+                let enc = init_input_encoder_for_session(self.ctx.session_mut());
                 let mut bound = raw.bound.clone();
                 bound.resize(n, None);
                 tidb_server::params::parse_binary_params(
@@ -404,17 +429,21 @@ impl NewStack for NewSession {
                     Some(&enc),
                 )?;
             }
-            let type_ctx = self.session.vars().stmt_ctx().type_ctx();
+            let type_ctx = self.ctx.session().vars().stmt_ctx().type_ctx();
             let args = tidb_expression::util::exec_binary_param(&type_ctx, &binary_params)?;
             // The session takes the constants' values (its EXECUTE is D02.2 / D13.1).
             let args = args.into_iter().map(|c| c.value).collect();
-            let rs = self.session.execute_prepared_stmt(stmt_id, args).await?;
+            let rs = self
+                .ctx
+                .session_mut()
+                .execute_prepared_stmt(stmt_id, args)
+                .await?;
             self.write_result(rs, true).await
         })
     }
 
     fn close(&mut self, stmt_id: u32) {
-        let _ = self.session.drop_prepared_stmt(stmt_id);
+        let _ = self.ctx.session_mut().drop_prepared_stmt(stmt_id);
     }
 }
 
@@ -429,7 +458,7 @@ impl NewSession {
         binary: bool,
     ) -> Result<Response, Error> {
         let Some(rs) = rs else {
-            let sc = self.session.vars().stmt_ctx();
+            let sc = self.ctx.session().vars().stmt_ctx();
             return Ok(Response::Ok(OkInfo {
                 affected_rows: sc.affected_rows(),
                 last_insert_id: sc.last_insert_id(),
@@ -439,15 +468,15 @@ impl NewSession {
         };
         let mut trs = ResultSet::new(rs);
         let mut out = ResultPackets::default();
-        let r = write_result_set(
-            &mut self.session,
+        let r = write_result_set_buffered(
+            self.ctx.session_mut(),
             &mut trs,
             binary,
             &mut self.rs_encoder,
             &mut out,
         )
         .await;
-        if let Err(e) = trs.close(&mut self.session).await {
+        if let Err(e) = trs.close(self.ctx.session_mut()).await {
             tidb_base::log_warn!("close result set", "error" => &e);
         }
         r?;
@@ -455,7 +484,7 @@ impl NewSession {
             columns: out.infos.into_iter().map(column_def).collect(),
             column_packets: out.columns,
             rows: out.rows,
-            warnings: self.session.vars().stmt_ctx().warning_count(),
+            warnings: self.ctx.session().vars().stmt_ctx().warning_count(),
         }))
     }
 }

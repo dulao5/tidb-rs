@@ -1,7 +1,7 @@
 [package]
 name = "tidb-server"
 version = "0.0.0"
-description = "Port of Go TiDB v8.5.8 pkg/server (block D03.1, part 1): result encoding (column definitions, text and binary rows) and binary statement parameters"
+description = "Port of Go TiDB v8.5.8 pkg/server (block D03.1): MySQL wire transport, PacketIO, BufferedReadConn, streaming writeResultSet, driver traits, ClientConn, and result encoding"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -16,30 +16,36 @@ tidb-parser = { workspace = true }
 tidb-chunk = { workspace = true }
 # Values written into rows; FieldType helpers.
 tidb-types = { workspace = true }
+# Execution details (StmtExecDetails.write_sql_resp_duration).
+tidb-execdetails = { workspace = true }
+# Storage interface (TiDBDriver).
+tidb-kv = { workspace = true }
 # The binary parameters (pkg/param) and ExecBinaryParam.
 tidb-expression = { workspace = true }
 # ResultField (ConvertColumnInfo).
 tidb-executor = { workspace = true }
-# The session the result set belongs to (driver_tidb: TiDBContext → session).
+# The session the result set belongs to (driver_tidb: TiDBContext -> session).
 tidb-session = { workspace = true }
-# The instance variable system_time_zone (setSystemTimeZoneVariable).
+# The instance variable system_time_zone (setSystemTimeZoneVariable) and SessionVars.
 tidb-sessionctx = { workspace = true }
+# Oracle / session transaction provider types (TiDBDriver).
+tidb-sessiontxn = { workspace = true }
 # Shared cancellation primitives, SQL killer, and kill metrics (ranks 1 & 2 < 16).
 tidb-runtime = { workspace = true }
 tidb-memory = { workspace = true }
 tidb-metrics = { workspace = true }
 arc-swap = "1"
+async-trait = { workspace = true }
 parking_lot = "0.12"
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 flate2 = "1.0"
 futures = { workspace = true }
 tidb-infoschema = { workspace = true }
-tidb-kv = { workspace = true }
 tidb-log = { workspace = true }
 tidb-model = { workspace = true }
-tidb-sessiontxn = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]

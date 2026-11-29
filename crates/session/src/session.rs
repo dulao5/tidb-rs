@@ -1114,11 +1114,26 @@ impl SessionCore {
         self.sctx.session_manager = sm;
     }
 
-    /// `SetCollation(coID)`: the handshake's collation.
-    // glue: stub of session.SetCollation, blocked-by:D02.2 (charset.GetCharsetInfoByID; the router syncs SET NAMES)
+    /// `SetCollation(coID)`: sets the connection's charset and collation variables.
+    // go: session.SetCollation L1
     pub fn set_collation(&mut self, co_id: i32) -> Result<(), Error> {
-        let _ = co_id;
-        Err(blocked("D02.2", "charset.GetCharsetInfoByID"))
+        let (cs, co, err) = tidb_parser::gocharset::get_charset_info_by_id(co_id as isize);
+        err?;
+        // If new collations are enabled, switch to the default
+        // collation if this one is not supported.
+        let co = tidb_types::collate::substitute_missing_collation_to_default(&co);
+        for v in [
+            tidb_sessionctx::variable::names::CharacterSetClient,
+            tidb_sessionctx::variable::names::CharacterSetConnection,
+            tidb_sessionctx::variable::names::CharacterSetResults,
+        ] {
+            let res = self.sctx.vars.set_system_var_without_validation(v, &cs);
+            tidb_base::terror::log(res.err().as_ref());
+        }
+        self.sctx.vars.set_system_var_without_validation(
+            tidb_sessionctx::variable::names::CollationConnection,
+            &co,
+        )
     }
 
     /// Legacy recorded `SetProcessInfo` args for unit tests.
@@ -1603,6 +1618,24 @@ impl Session {
     // glue: N3 §3.3 KillCancel paired with SqlKiller
     pub fn kill_cancel(&self) -> KillCancel {
         self.core.sctx.kill_cancel.clone()
+    }
+
+    /// Sets the session's charset and collation from a MySQL collation ID.
+    // glue: delegator to SessionCore::set_collation
+    pub fn set_collation(&mut self, co_id: i32) -> Result<(), Error> {
+        self.core.set_collation(co_id)
+    }
+
+    /// Sets the session's connection ID and syncs `SqlKiller::conn_id`.
+    // glue: delegator to SessCtx::set_connection_id
+    pub fn set_connection_id(&mut self, conn_id: u64) {
+        self.core.sctx.set_connection_id(conn_id);
+    }
+
+    /// Sets the client's MySQL capability flags on the session.
+    // glue: delegator to SessCtx::set_client_capability
+    pub fn set_client_capability(&mut self, capability: u32) {
+        self.core.sctx.set_client_capability(capability);
     }
 
     /// Attaches the server's [`SessionManager`] for `KILL` execution and process list tracking.

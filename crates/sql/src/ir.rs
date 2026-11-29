@@ -388,26 +388,8 @@ pub fn parse_one_with(sql: &str, opts: &tidb_parser::ParseOptions) -> Result<ast
 
 /// TiDB's syntax error (1064) for a parse error, or the TiDB error a grammar action appended.
 fn parse_error(sql: &str, e: &tidb_parser::ParseError) -> SqlError {
-    use tidb_parser::ParseError;
-    let near = |pos: usize| -> String {
-        let rest = sql.get(pos..).unwrap_or("");
-        let near: String = rest.chars().take(80).collect();
-        near
-    };
-    let msg = match e {
-        ParseError::Syntax { pos, .. } | ParseError::Lex { pos, .. } => {
-            let line = sql[..(*pos).min(sql.len())].matches('\n').count() + 1;
-            format!(
-                "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {pos} near \"{}\" ",
-                near(*pos)
-            )
-        }
-        // A TiDB error a grammar action appended keeps its code (Go's `util.SyntaxError`
-        // passes a terror with a stack through): `SET NAMES nosuch` is 1115.
-        ParseError::Semantic(d) if d.code != 0 => return SqlError::new(d.code, d.msg.clone()),
-        ParseError::Semantic(d) => d.msg.clone(),
-    };
-    SqlError::new(1064, msg)
+    let (code, msg) = tidb_parser::format_parse_error_parts(sql, e);
+    SqlError::new(code, msg)
 }
 
 /// Lower one parsed statement. `sql` is the text it was parsed from (field texts are slices

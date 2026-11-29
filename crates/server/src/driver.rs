@@ -1,0 +1,275 @@
+//! go-file: pkg/server/driver.go
+//!
+//! Async protocol-execution traits (`IDriver`, `QueryCtx`, `PreparedStatement`, and `ResultSet`)
+//! decoupling the MySQL wire connection (`ClientConn`) from both the layered `TiDBContext`
+//! and the coexistence-period `PocSessionCtx`.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tidb_base::Error;
+use tidb_base::contextutil::SQLWarn;
+use tidb_chunk::chunk::Chunk;
+use tidb_memory::sqlkiller::SqlKiller;
+use tidb_parser::ast::Stmt;
+use tidb_parser::types::FieldType;
+use tidb_session::Session;
+use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+use tidb_types::datum::Datum;
+
+use crate::column::Info;
+
+/// One parsed SQL statement paired with its original SQL text slice.
+#[derive(Debug)]
+pub struct QueryStmt {
+    pub node: Box<Stmt>,
+    pub raw_sql: String,
+}
+
+/// Factory interface that opens a per-connection query execution context.
+#[async_trait]
+pub trait IDriver: Send + Sync {
+    /// Opens a query execution context for a newly accepted connection.
+    // glue: async trait method for IDriver.OpenCtx
+    async fn open_ctx(
+        &self,
+        conn_id: u64,
+        capability: u32,
+        collation: u8,
+        dbname: &str,
+        tls_state: Option<()>,
+    ) -> Result<Box<dyn QueryCtx>, Error>;
+}
+
+/// Streaming row source returned by statement execution.
+///
+/// Methods receive the owning [`QueryCtx`] per call so implementations backed by
+/// `tidb_session::Session` borrow the session directly with zero `Arc<Mutex<_>>`
+/// overhead and zero borrow conflicts with `ClientConn`'s transport state.
+#[async_trait]
+pub trait ResultSet: Send {
+    /// Allocates a new chunk matching the result set's column schema.
+    // glue: trait method for ResultSet.NewChunk
+    fn new_chunk(&mut self) -> Result<Chunk, Error>;
+
+    /// Fetches the next batch of rows into `req` (0 rows signals end of stream).
+    // glue: async trait method for ResultSet.Next
+    async fn next(&mut self, ctx: &mut dyn QueryCtx, req: &mut Chunk) -> Result<(), Error>;
+
+    /// Finalizes statement execution after all rows have been read.
+    // glue: async trait method for ResultSet.Finish
+    async fn finish(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error>;
+
+    /// Closes the result set and releases its underlying resources.
+    // glue: async trait method for ResultSet.Close
+    async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error>;
+
+    /// Returns whether `close` has already been called.
+    // glue: trait method for ResultSet.IsClosed
+    fn is_closed(&self) -> bool;
+
+    /// Returns the protocol column metadata for this result set.
+    // glue: trait method for ResultSet.Columns
+    fn columns<'a>(&'a mut self, ctx: &dyn QueryCtx) -> Result<&'a [Info], Error>;
+
+    /// Returns the underlying parser `FieldType`s of the result columns.
+    // glue: trait method for ResultSet.FieldTypes
+    fn field_types(&mut self, ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error>;
+
+    /// Attempts to detach the underlying record set for server-side cursor execution.
+    // glue: trait method for ResultSet.TryDetach
+    fn try_detach(&mut self, ctx: &dyn QueryCtx) -> Result<bool, Error>;
+}
+
+/// Interface for managing a MySQL binary-protocol prepared statement.
+#[async_trait]
+pub trait PreparedStatement: Send {
+    /// Returns the statement ID.
+    // glue: interface method PreparedStatement.ID
+    fn id(&self) -> u32;
+
+    /// Executes the prepared statement with bound arguments.
+    // glue: interface method PreparedStatement.Execute
+    async fn execute(
+        &mut self,
+        ctx: &mut dyn QueryCtx,
+        args: Vec<Datum>,
+    ) -> Result<Option<Box<dyn ResultSet>>, Error>;
+
+    /// Appends `COM_STMT_SEND_LONG_DATA` bytes to `param_id`.
+    // glue: interface method PreparedStatement.AppendParam
+    fn append_param(&mut self, param_id: usize, data: &[u8]) -> Result<(), Error>;
+
+    /// Verifies accumulated long data does not exceed `max_allowed_packet` or memory quota.
+    // glue: interface method PreparedStatement.CheckLongDataSize
+    fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error>;
+
+    /// Returns the number of parameter placeholders.
+    // glue: interface method PreparedStatement.NumParams
+    fn num_params(&self) -> usize;
+
+    /// Returns currently bound long-data parameter buffers.
+    // glue: interface method PreparedStatement.BoundParams
+    fn bound_params(&self) -> &[Option<Vec<u8>>];
+
+    /// Records the parameter type bytes received on `COM_STMT_EXECUTE`.
+    // glue: interface method PreparedStatement.SetParamsType
+    fn set_params_type(&mut self, params_type: Vec<u8>);
+
+    /// Returns the recorded parameter type bytes.
+    // glue: interface method PreparedStatement.GetParamsType
+    fn get_params_type(&self) -> &[u8];
+
+    /// Stores a cursor result set for subsequent `COM_STMT_FETCH` calls.
+    // glue: interface method PreparedStatement.StoreResultSet
+    fn store_result_set(&mut self, rs: Option<Box<dyn ResultSet>>);
+
+    /// Returns the stored cursor result set, if any.
+    // glue: interface method PreparedStatement.GetResultSet
+    fn get_result_set(&mut self) -> Option<&mut dyn ResultSet>;
+
+    /// Resets bound parameters and closes any active cursor state.
+    // glue: interface method PreparedStatement.Reset
+    fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error>;
+
+    /// Closes the prepared statement and frees all associated resources.
+    // glue: interface method PreparedStatement.Close
+    fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error>;
+
+    /// Returns whether this statement currently has an active cursor.
+    // glue: interface method PreparedStatement.GetCursorActive
+    fn get_cursor_active(&self) -> bool;
+
+    /// Sets whether this statement currently has an active cursor.
+    // glue: interface method PreparedStatement.SetCursorActive
+    fn set_cursor_active(&mut self, active: bool);
+
+    /// Stores a materialized row container owned by an active cursor.
+    // glue: interface method PreparedStatement.StoreRowContainer
+    fn store_row_container(&mut self, container: Option<Box<dyn Any + Send>>);
+
+    /// Returns the stored row container, if any.
+    // glue: interface method PreparedStatement.GetRowContainer
+    fn get_row_container(&self) -> Option<&(dyn Any + Send)>;
+
+    /// Returns the original SQL text of this prepared statement.
+    // glue: accessor for handle_stmt_fetch SetProcessInfo
+    fn sql(&self) -> &str;
+}
+
+/// Per-connection execution context used by [`crate::conn::ClientConn`].
+#[async_trait]
+pub trait QueryCtx: Send {
+    /// Returns the MySQL server status bitmask (`SERVER_STATUS_*`).
+    // glue: QueryCtx status accessor
+    fn status(&self) -> u16;
+
+    /// Returns the last statement's info message (`OK` packet info).
+    // glue: QueryCtx last_message accessor
+    fn last_message(&self) -> String;
+
+    /// Returns the number of rows affected by the last statement.
+    // glue: QueryCtx affected_rows accessor
+    fn affected_rows(&self) -> u64;
+
+    /// Returns the last insert ID generated by the last statement.
+    // glue: QueryCtx last_insert_id accessor
+    fn last_insert_id(&self) -> u64;
+
+    /// Returns warnings collected on the current statement context.
+    // glue: QueryCtx warnings accessor
+    fn warnings(&self) -> Vec<SQLWarn>;
+
+    /// Returns the count of warnings on the current statement context.
+    // glue: QueryCtx warning_count accessor
+    fn warning_count(&self) -> u16;
+
+    /// Returns the live `@@session.max_allowed_packet` value.
+    // glue: QueryCtx max_allowed_packet accessor
+    fn max_allowed_packet(&self) -> u64;
+
+    /// Returns the session's connection ID.
+    // glue: QueryCtx connection_id accessor
+    fn connection_id(&self) -> u64;
+
+    /// Returns the session alias (`@@tidb_session_alias`) for structured logs.
+    // glue: QueryCtx session_alias accessor
+    fn session_alias(&self) -> String;
+
+    /// Returns the active redaction mode (`@@tidb_redact_log`).
+    // glue: QueryCtx enable_redact_log accessor
+    fn enable_redact_log(&self) -> String;
+
+    /// Updates `SessionVars.connection_status` alongside `ClientConn.status`.
+    // glue: QueryCtx connection_status updater
+    fn set_connection_status(&mut self, status: i32);
+
+    /// Adds incoming packet bytes to `SessionVars.in_packet_bytes`.
+    // glue: QueryCtx in_packet_bytes counter
+    fn add_in_packet_bytes(&self, bytes: u64);
+
+    /// Adds outgoing packet bytes to `SessionVars.out_packet_bytes`.
+    // glue: QueryCtx out_packet_bytes counter
+    fn add_out_packet_bytes(&self, bytes: u64);
+
+    /// Reads `@@character_set_results` for `init_result_encoder`.
+    // glue: QueryCtx character_set_results accessor
+    fn get_character_set_results(&mut self) -> Result<String, Error>;
+
+    /// Reads `@@character_set_client` for `init_input_encoder`.
+    // glue: QueryCtx character_set_client accessor
+    fn get_character_set_client(&mut self) -> Result<String, Error>;
+
+    /// Sets the client's capability bitmask on the session.
+    // glue: QueryCtx set_client_capability
+    fn set_client_capability(&mut self, capability: u32);
+
+    /// Applies the handshake collation ID to the session's charset/collation variables.
+    // glue: QueryCtx set_collation
+    fn set_collation(&mut self, co_id: i32) -> Result<(), Error>;
+
+    /// Attaches or clears the server's `SessionManager`.
+    // glue: QueryCtx set_session_manager
+    fn set_session_manager(&mut self, sm: Option<Arc<dyn SessionManager>>);
+
+    /// Returns the current `ProcessInfo` snapshot, if any.
+    // glue: QueryCtx show_process
+    fn show_process(&self) -> Option<Arc<ProcessInfo>>;
+
+    /// Returns the shared `SqlKiller` handle for this connection/session.
+    // glue: QueryCtx sql_killer accessor
+    fn sql_killer(&self) -> Arc<SqlKiller>;
+
+    /// Parses one SQL string (possibly multi-statement) into AST statements and parser warnings.
+    // glue: QueryCtx parse
+    fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error>;
+
+    /// Executes one parsed statement and optionally returns a streaming [`ResultSet`].
+    // glue: QueryCtx execute_stmt
+    async fn execute_stmt(&mut self, stmt: QueryStmt) -> Result<Option<Box<dyn ResultSet>>, Error>;
+
+    /// Closes the underlying session and releases its resources.
+    // glue: QueryCtx close
+    fn close(&mut self) -> Result<(), Error>;
+
+    /// Borrows the underlying layered `tidb_session::Session`, when backed by one.
+    // glue: zero-lock Session borrow for TiDBResultSet
+    fn as_tidb_session(&self) -> Option<&Session> {
+        None
+    }
+
+    /// Mutably borrows the underlying layered `tidb_session::Session`, when backed by one.
+    // glue: zero-lock mutable Session borrow for TiDBResultSet
+    fn as_tidb_session_mut(&mut self) -> Option<&mut Session> {
+        None
+    }
+
+    /// Downcast hook for driver-specific adapters (such as `PocSessionCtx`).
+    // glue: Any downcast hook
+    fn as_any(&self) -> &dyn Any;
+
+    /// Mutable downcast hook for driver-specific adapters (such as `PocSessionCtx`).
+    // glue: mutable Any downcast hook
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}

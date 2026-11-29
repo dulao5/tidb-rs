@@ -51,5 +51,9 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 # Wire TiKV shim redaction hook to tidb_base::errors::redact_log_enabled_load() at startup (D00.3 Batch 4).
 log_wrappers = { workspace = true }
 
+[dev-dependencies]
+tidb-privilege = { workspace = true }
+tokio = { version = "1", features = ["io-util"] }
+
 [lints]
 workspace = true

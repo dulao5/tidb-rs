@@ -30,14 +30,15 @@ pub mod value;
 
 pub use auth::{AccountAuth, CachingSha2Hash, Credential};
 pub use conn::{
-    QUERY_LOG_MAX_LEN, current_query_log_max_len, err_str_for_log, format_sql_for_conn_log,
-    format_stmt_execute_sql_for_log,
+    HandshakeAccepted, HandshakeFuture, HandshakeIo, QUERY_LOG_MAX_LEN, current_query_log_max_len,
+    err_str_for_log, format_sql_for_conn_log, format_stmt_execute_sql_for_log, handshake_plain,
 };
 pub use error::SqlError;
 pub use handler::{
     ConnectionInfo, EncodedResultSet, OkInfo, PreparedInfo, RawParams, Response, ResultSet,
     SessionFactory, SessionHandler,
 };
+pub use packet::PacketError;
 pub use params::Param;
 pub use server::{Server, ServerConfig};
 pub use value::{ColumnDef, ColumnType, DateTime, Duration, Value};
