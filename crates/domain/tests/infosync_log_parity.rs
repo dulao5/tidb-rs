@@ -1,9 +1,18 @@
 //! Whole-line log parity tests for `infosync` etcd/owner/PD helpers matching Go TiDB v8.5.8:
 //! - `pkg/ddl/util/util.go`: `"etcd-cli put kv failed"`, `"etcd-cli delete key failed"`
+//!   (emitted via `logutil.DDLLogger()` with `[category=ddl]`)
 //! - `pkg/util/etcd.go`: `"failed to new session to etcd"`
 //! - `pkg/owner/manager.go`: `"etcd-cli get owner info failed"` (INFO retries + WARN final),
-//!   `"get owner"`
+//!   `"get owner"` (emitted via `m.logCtx` with `["owner info"="[ddl] /tidb/ddl/fg/owner ownerManager <id>"]`,
+//!   and `"get owner"` is emitted ONLY on query-time `ddl_owner_fn()` lookup, never during
+//!   background refresh)
 //! - `pkg/domain/infosync/info.go`: `"response not 200"`
+//!
+//! Note (D06.5 Part 2b): `store_server_info`, `remove_min_start_ts`, and `restart` are ported
+//! here as Part 2c groundwork (in Part 2b `/tidb/server/info/<ddl_id>` initial registration and
+//! shutdown deletion remain owned by `poc-domain::SchemaSync`). `put_kv_to_etcd`,
+//! `delete_key_from_etcd`, `new_etcd_session`, and `DdlOwnerCache` are live in production via
+//! topology registration/shutdown, `POST /labels`, `report_min_start_ts`, and `watch_ddl_owner_loop`.
 //!
 //! Standalone test binary because `tidb_log::init_logger_with_sinks` installs the global logger.
 
@@ -140,7 +149,9 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
     );
     syncer.set_external_lease(Some(99));
 
-    // 1. PutKVToEtcd: keyOpDefaultRetryCnt=5 attempts (retryCnt=0..5) with WARN "etcd-cli put kv failed".
+    // 1. PutKVToEtcd (DDLLogger -> [category=ddl]): keyOpDefaultRetryCnt=5 attempts (retryCnt=0..5).
+    //    `store_server_info` exercises the shared `put_kv_to_etcd` helper (Part 2c groundwork; live
+    //    Part 2b callers are `update_server_label_inner`, `store_min_start_ts`, `store_topology_info`).
     *etcd.fail_put.lock() = true;
     assert!(syncer.store_server_info().await.is_err());
     *etcd.fail_put.lock() = false;
@@ -153,13 +164,14 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
     let expected_puts: Vec<String> = (0..5)
         .map(|i| {
             format!(
-                r#"[WARN] [infosync.rs:<LINE>] ["etcd-cli put kv failed"] [key=/tidb/server/info/node-1] [value={quoted_val}] [error="boom put"] [retryCnt={i}]"#
+                r#"[WARN] [infosync.rs:<LINE>] ["etcd-cli put kv failed"] [category=ddl] [key=/tidb/server/info/node-1] [value={quoted_val}] [error="boom put"] [retryCnt={i}]"#
             )
         })
         .collect();
     assert_eq!(lines, expected_puts);
 
-    // 2. DeleteKeyFromEtcd: keyOpDefaultRetryCnt=5 attempts (retryCnt=0..5) with WARN "etcd-cli delete key failed".
+    // 2. DeleteKeyFromEtcd (DDLLogger -> [category=ddl]): keyOpDefaultRetryCnt=5 attempts (retryCnt=0..5).
+    //    `remove_min_start_ts` is Part 2c groundwork; live Part 2b caller is `remove_topology_info`.
     *etcd.fail_delete.lock() = true;
     syncer.remove_min_start_ts().await;
     *etcd.fail_delete.lock() = false;
@@ -171,7 +183,7 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
     let mut expected_dels: Vec<String> = (0..5)
         .map(|i| {
             format!(
-                r#"[WARN] [infosync.rs:<LINE>] ["etcd-cli delete key failed"] [key=/tidb/server/minstartts/node-1] [error="boom del"] [retryCnt={i}]"#
+                r#"[WARN] [infosync.rs:<LINE>] ["etcd-cli delete key failed"] [category=ddl] [key=/tidb/server/minstartts/node-1] [error="boom del"] [retryCnt={i}]"#
             )
         })
         .collect();
@@ -181,6 +193,7 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
     assert_eq!(lines, expected_dels);
 
     // 3. util.NewSession: logged once on failedCnt=0 (logIntervalCnt=15) across 3 retries.
+    //    `restart` is Part 2c groundwork; live Part 2b caller is `restart_topology`.
     *etcd.fail_session.lock() = true;
     assert!(syncer.restart().await.is_err());
     *etcd.fail_session.lock() = false;
@@ -196,7 +209,7 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
         ]
     );
 
-    // 4a. owner.getOwnerInfo failure: 3 INFO retries + 1 WARN final line.
+    // 4a. owner.getOwnerInfo failure: 3 INFO retries + 1 WARN final line, all with ["owner info"=...].
     *etcd.fail_get.lock() = true;
     assert!(syncer.refresh_ddl_owner_once().await.is_err());
     *etcd.fail_get.lock() = false;
@@ -208,14 +221,15 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
     assert_eq!(
         lines,
         vec![
-            r#"[INFO] [infosync.rs:<LINE>] ["etcd-cli get owner info failed"] [key=/tidb/ddl/fg/owner] [retryCnt=0] [error="boom get"]"#,
-            r#"[INFO] [infosync.rs:<LINE>] ["etcd-cli get owner info failed"] [key=/tidb/ddl/fg/owner] [retryCnt=1] [error="boom get"]"#,
-            r#"[INFO] [infosync.rs:<LINE>] ["etcd-cli get owner info failed"] [key=/tidb/ddl/fg/owner] [retryCnt=2] [error="boom get"]"#,
-            r#"[WARN] [infosync.rs:<LINE>] ["etcd-cli get owner info failed"] [error="boom get"]"#,
+            r#"[INFO] [infosync.rs:<LINE>] ["etcd-cli get owner info failed"] ["owner info"="[ddl] /tidb/ddl/fg/owner ownerManager node-1"] [key=/tidb/ddl/fg/owner] [retryCnt=0] [error="boom get"]"#,
+            r#"[INFO] [infosync.rs:<LINE>] ["etcd-cli get owner info failed"] ["owner info"="[ddl] /tidb/ddl/fg/owner ownerManager node-1"] [key=/tidb/ddl/fg/owner] [retryCnt=1] [error="boom get"]"#,
+            r#"[INFO] [infosync.rs:<LINE>] ["etcd-cli get owner info failed"] ["owner info"="[ddl] /tidb/ddl/fg/owner ownerManager node-1"] [key=/tidb/ddl/fg/owner] [retryCnt=2] [error="boom get"]"#,
+            r#"[WARN] [infosync.rs:<LINE>] ["etcd-cli get owner info failed"] ["owner info"="[ddl] /tidb/ddl/fg/owner ownerManager node-1"] [error="boom get"]"#,
         ]
     );
 
-    // 4b. owner.getOwnerInfo success: INFO "get owner" with op="none" and op="sync upgrading state".
+    // 4b. Background `refresh_ddl_owner_once` stays silent (ZERO "get owner" INFO spam on an idle node);
+    //     INFO "get owner" with ["owner info"=...] is emitted ONLY when a query consumes `ddl_owner_fn`.
     let mut peer = ServerInfo::new("10.0.0.2".to_owned(), 4000, 10080).with_server_id(7);
     peer.ddl_id = "owner-2".to_owned();
     *etcd.server_kvs.lock() = vec![EtcdKv {
@@ -227,12 +241,22 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
         value: b"owner-2_0".to_vec(),
     }];
     assert_eq!(syncer.refresh_ddl_owner_once().await.unwrap(), 7);
+    assert!(
+        sink.take().is_empty(),
+        "background refresh_ddl_owner_once must not emit INFO 'get owner'"
+    );
+
+    let owner_fn = syncer.ddl_owner_fn();
+    let kv_ctx = tidb_kv::Context::background();
+    assert_eq!(owner_fn(&kv_ctx).unwrap(), 7);
 
     *etcd.owner_kvs.lock() = vec![EtcdKv {
         key: b"/tidb/ddl/fg/owner/1002".to_vec(),
         value: vec![b'o', b'w', b'n', b'e', b'r', b'-', b'2', b'_', 1],
     }];
     assert_eq!(syncer.refresh_ddl_owner_once().await.unwrap(), 7);
+    assert_eq!(owner_fn(&kv_ctx).unwrap(), 7);
+
     let lines: Vec<String> = String::from_utf8(sink.take())
         .unwrap()
         .lines()
@@ -241,8 +265,8 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
     assert_eq!(
         lines,
         vec![
-            r#"[INFO] [infosync.rs:<LINE>] ["get owner"] ["owner key"=/tidb/ddl/fg/owner/1001] [ownerID=owner-2] [op=none]"#,
-            r#"[INFO] [infosync.rs:<LINE>] ["get owner"] ["owner key"=/tidb/ddl/fg/owner/1002] [ownerID=owner-2] [op="sync upgrading state"]"#,
+            r#"[INFO] [infosync.rs:<LINE>] ["get owner"] ["owner info"="[ddl] /tidb/ddl/fg/owner ownerManager node-1"] ["owner key"=/tidb/ddl/fg/owner/1001] [ownerID=owner-2] [op=none]"#,
+            r#"[INFO] [infosync.rs:<LINE>] ["get owner"] ["owner info"="[ddl] /tidb/ddl/fg/owner ownerManager node-1"] ["owner key"=/tidb/ddl/fg/owner/1002] [ownerID=owner-2] [op="sync upgrading state"]"#,
         ]
     );
 

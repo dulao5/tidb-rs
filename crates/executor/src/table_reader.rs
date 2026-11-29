@@ -642,11 +642,10 @@ impl TableReaderExecutor {
             let is_common_handle = tbl.meta().is_common_handle;
             builder.set_handle_ranges(Some(&self.ctx.dctx), tid, is_common_handle, ranges);
         }
-        // TODO(D10.11): port GetClusterTableCopDestination (Go only requests DDLOwner when
-        // destination == DDLOwner, not for all-TiDB cluster tables) and move this boundary
-        // into build_table_reader's pre-Open guards.
         if let Some(tbl) = &self.table
             && tbl.type_().is_cluster_table()
+            && tidb_infoschema::cluster::get_cluster_table_cop_destination(&tbl.meta().name.l)
+                == tidb_infoschema::cluster::ClusterTableCopDestination::DDLOwner
         {
             if self.ctx.get_ddl_owner.is_some() {
                 let server_id = self.ctx.get_ddl_owner(ctx)?;
@@ -1888,5 +1887,125 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn table_reader_pipeline_and_kill_multi_thread() {
         run_pipeline_with_kill_check().await;
+    }
+
+    #[test]
+    fn cluster_table_build_kv_req_routes_only_tiflash_replica_to_ddl_owner() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tidb_infoschema::autoid::Allocators;
+        use tidb_infoschema::table::{
+            CachedTable, ColumnRef, IndexRef, PartitionedTable, PhysicalTable, Table, Type,
+        };
+        use tidb_kv::Key;
+        use tidb_parser::model::CIStr;
+
+        struct ClusterTableWrapper {
+            inner: TableRef,
+        }
+
+        impl Table for ClusterTableWrapper {
+            fn cols(&self) -> &[ColumnRef] {
+                self.inner.cols()
+            }
+            fn visible_cols(&self) -> &[ColumnRef] {
+                self.inner.visible_cols()
+            }
+            fn hidden_cols(&self) -> &[ColumnRef] {
+                self.inner.hidden_cols()
+            }
+            fn writable_cols(&self) -> &[ColumnRef] {
+                self.inner.writable_cols()
+            }
+            fn deletable_cols(&self) -> &[ColumnRef] {
+                self.inner.deletable_cols()
+            }
+            fn full_hidden_cols_and_visible_cols(&self) -> &[ColumnRef] {
+                self.inner.full_hidden_cols_and_visible_cols()
+            }
+            fn indices(&self) -> &[IndexRef] {
+                self.inner.indices()
+            }
+            fn deletable_indices(&self) -> &[IndexRef] {
+                self.inner.deletable_indices()
+            }
+            fn record_prefix(&self) -> &Key {
+                self.inner.record_prefix()
+            }
+            fn index_prefix(&self) -> &Key {
+                self.inner.index_prefix()
+            }
+            fn allocators(&self) -> Allocators {
+                self.inner.allocators()
+            }
+            fn meta(&self) -> &Arc<TableInfo> {
+                self.inner.meta()
+            }
+            fn type_(&self) -> Type {
+                tidb_infoschema::table::ClusterTable
+            }
+            fn get_partitioned_table(&self) -> Option<&dyn PartitionedTable> {
+                self.inner.get_partitioned_table()
+            }
+            fn as_physical_table(&self) -> Option<&dyn PhysicalTable> {
+                self.inner.as_physical_table()
+            }
+            fn as_cached_table(&self) -> Option<&dyn CachedTable> {
+                self.inner.as_cached_table()
+            }
+            fn mem_size(&self) -> u64 {
+                self.inner.mem_size()
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let owner_calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&owner_calls);
+        let owner_fn: GetDDLOwnerFn = Arc::new(move |_| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(77)
+        });
+
+        let kv_ctx = tidb_kv::Context::background();
+
+        // 1. CLUSTER_PROCESSLIST -> AllTiDB: tidb_server_id stays 0 and get_ddl_owner is NOT called.
+        let mut proc_info = test_table_info(101, false);
+        Arc::make_mut(&mut proc_info).name = CIStr::new("CLUSTER_PROCESSLIST");
+        let proc_tbl: TableRef = Arc::new(ClusterTableWrapper {
+            inner: mock_table_from_meta(proc_info).unwrap(),
+        });
+        let s = MockSession::new(10);
+        let mut proc_reader = bare_reader(
+            &s,
+            proc_tbl,
+            vec![],
+            false,
+            false,
+            SelectResultHook::default(),
+        );
+        proc_reader.ctx.get_ddl_owner = Some(Arc::clone(&owner_fn));
+        let proc_req = proc_reader.build_kv_req(&kv_ctx, &[]).unwrap();
+        assert_eq!(proc_req.tidb_server_id, 0);
+        assert_eq!(owner_calls.load(Ordering::SeqCst), 0);
+
+        // 2. TIFLASH_REPLICA -> DDLOwner: invokes get_ddl_owner and sets tidb_server_id = 77.
+        let mut tiflash_info = test_table_info(102, false);
+        Arc::make_mut(&mut tiflash_info).name = CIStr::new("TIFLASH_REPLICA");
+        let tiflash_tbl: TableRef = Arc::new(ClusterTableWrapper {
+            inner: mock_table_from_meta(tiflash_info).unwrap(),
+        });
+        let mut tiflash_reader = bare_reader(
+            &s,
+            tiflash_tbl,
+            vec![],
+            false,
+            false,
+            SelectResultHook::default(),
+        );
+        tiflash_reader.ctx.get_ddl_owner = Some(owner_fn);
+        let tiflash_req = tiflash_reader.build_kv_req(&kv_ctx, &[]).unwrap();
+        assert_eq!(tiflash_req.tidb_server_id, 77);
+        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
     }
 }

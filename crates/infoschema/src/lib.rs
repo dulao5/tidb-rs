@@ -36,6 +36,7 @@ pub mod builder;
 pub mod builder_misc;
 pub mod bundle_builder;
 pub mod cache;
+pub mod cluster;
 pub mod context;
 pub mod error;
 pub mod infoschema;

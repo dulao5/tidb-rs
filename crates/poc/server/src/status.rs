@@ -322,11 +322,20 @@ async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Bo
     }
 }
 
-/// Formats a `BTreeMap<String, String>` with 1-space indentation matching Go's
-/// `json.MarshalIndent(data, "", " ")` (`pkg/server/handler/util.go:85`).
+/// Formats a `BTreeMap<String, String>` with 1-space indentation and Go HTML escaping
+/// (`<`, `>`, `&`, U+2028, U+2029), matching Go's `json.MarshalIndent(data, "", " ")`
+/// (`pkg/server/handler/util.go:85`).
 fn format_labels_json_indent_1(
     labels: &BTreeMap<String, String>,
 ) -> Result<String, serde_json::Error> {
+    fn encode_go_json_str(s: &str) -> Result<String, serde_json::Error> {
+        Ok(serde_json::to_string(s)?
+            .replace('<', r"\u003c")
+            .replace('>', r"\u003e")
+            .replace('&', r"\u0026")
+            .replace('\u{2028}', r"\u2028")
+            .replace('\u{2029}', r"\u2029"))
+    }
     if labels.is_empty() {
         return Ok("{}".to_owned());
     }
@@ -336,9 +345,9 @@ fn format_labels_json_indent_1(
             out.push_str(",\n");
         }
         out.push(' ');
-        out.push_str(&serde_json::to_string(k)?);
+        out.push_str(&encode_go_json_str(k)?);
         out.push_str(": ");
-        out.push_str(&serde_json::to_string(v)?);
+        out.push_str(&encode_go_json_str(v)?);
     }
     out.push_str("\n}");
     Ok(out)
@@ -1264,5 +1273,17 @@ mod tests {
         let _ = tx.send(());
         let _ = handle.await;
         tidb_base::config::store_global_config(prev_cfg);
+    }
+
+    #[test]
+    fn format_labels_json_indent_1_matches_go_html_escaping() {
+        let mut labels = BTreeMap::new();
+        labels.insert("a<b>&c".to_owned(), "x<y>&z\u{2028}\u{2029}".to_owned());
+        labels.insert("role".to_owned(), "read-only".to_owned());
+        let encoded = format_labels_json_indent_1(&labels).unwrap();
+        assert_eq!(
+            encoded,
+            "{\n \"a\\u003cb\\u003e\\u0026c\": \"x\\u003cy\\u003e\\u0026z\\u2028\\u2029\",\n \"role\": \"read-only\"\n}"
+        );
     }
 }
