@@ -21,9 +21,9 @@ use crate::schema_validator::SchemaCheckError;
 use crate::schema_validator::SchemaCheckRetry;
 use crate::schema_validator::SchemaValidator;
 
-/// Default schema lease (Go: `config.DefSchemaLease`, the `--lease` flag): 45 s.
-pub const DEF_SCHEMA_LEASE: Duration =
-    Duration::from_nanos(tidb_base::config::DefSchemaLease as u64);
+/// Default schema lease for `tidb-rs` (owner decision `D5 = (b)`, `D06.5` spec §6 #14): 15 s
+/// (Go TiDB v8.5.8 defaults `--lease` to 45 s).
+pub const DEF_SCHEMA_LEASE: Duration = tidb_domain::DEFAULT_SCHEMA_LEASE;
 
 /// Bounds of the health state machine.
 #[derive(Clone, Copy, Debug)]
@@ -948,12 +948,18 @@ mod tests {
     }
 
     /// #136: the meta region's leader is on a killed TiKV, so reloads fail for ~12 s. With
-    /// Go's 45 s schema lease the node keeps admitting statements on the cached schema and
-    /// stays registered; both end only when the lease runs out.
+    /// Go's 45 s schema lease (and with tidb-rs's default 15 s lease per D5 = (b)) the node
+    /// keeps admitting statements on the cached schema and stays registered; both end only
+    /// when the lease runs out.
     #[test]
     fn failing_reloads_within_the_lease_keep_admitting() {
         let t0 = Instant::now();
-        let r = Registry::new(Limits::default());
+        let go_45s = Limits {
+            schema_lease: 45 * S,
+            max_staleness: 45 * S,
+            ..Limits::default()
+        };
+        let r = Registry::new(go_45s);
         r.install(schema(10), t0);
         r.registered(t0, t0 + 90 * S);
         r.reloaded(tso(0.0), t0, 10, false);
@@ -970,8 +976,8 @@ mod tests {
         r.reloaded(tso(12.0), t0 + 12 * S, 10, false);
         r.cycle_completed(t0 + 12 * S);
         assert!(r.admissible(t0 + 50 * S));
-        // No reload for a whole lease: stop admitting, then deregister.
-        let r = Registry::new(Limits::default());
+        // No reload for a whole lease (45 s): stop admitting, then deregister.
+        let r = Registry::new(go_45s);
         r.install(schema(10), t0);
         r.registered(t0, t0 + 1000 * S);
         r.reloaded(tso(0.0), t0, 10, false);
@@ -979,6 +985,18 @@ mod tests {
         assert!(r.admissible(t0 + 44 * S));
         assert!(!r.admissible(t0 + 45 * S));
         assert!(r.should_deregister(t0 + 45 * S));
+
+        // Same invariant under the default 15 s lease (D5 = (b)): 12 s failover stays
+        // admissible; 15 s without reload expires and deregisters.
+        let r = Registry::new(Limits::default());
+        r.install(schema(10), t0);
+        r.registered(t0, t0 + 1000 * S);
+        r.reloaded(tso(0.0), t0, 10, false);
+        r.cycle_completed(t0);
+        assert!(r.admissible(t0 + 12 * S));
+        assert!(r.admissible(t0 + 14 * S));
+        assert!(!r.admissible(t0 + 15 * S));
+        assert!(r.should_deregister(t0 + 15 * S));
     }
 
     /// Lucky's invariant on #136: admission window <= registration window. At every instant
@@ -1076,7 +1094,8 @@ mod tests {
     #[test]
     fn max_staleness_must_cover_the_lease() {
         assert!(Limits::default().check().is_ok());
-        assert_eq!(Limits::default().schema_lease, Duration::from_secs(45));
+        assert_eq!(Limits::default().schema_lease, Duration::from_secs(15));
+        assert_eq!(Limits::default().max_staleness, Duration::from_secs(15));
         let short = Limits {
             max_staleness: 5 * S,
             ..Limits::default()

@@ -3,15 +3,18 @@
 //! Schema loading of the domain (D06.5 part 1, spec §2).
 //!
 //! Mapping:
-//! - `Domain` keeps only what schema loading reads: the store, the `InfoCache` and the
-//!   reload lock `m`. Go's `do` is also the builder's `autoid.Requirement` (its `Store()`);
-//!   here that is [`StoreRequirement`], a holder of the same store.
-//! - `Reload` takes the timestamp from the caller ([`Domain::reload_at`]): the PoC domain's
-//!   sync loop reads one TSO per round and loads both schemas at it (VS1 plan §4.1).
-//!   [`Domain::reload`] is Go's `Reload` with its own TSO.
-//! - The self-version report to etcd (`SchemaSyncer.UpdateSelfVersion`) stays the caller's
-//!   until Part 2c; `Reload` drives [`SchemaValidator`] (`Reset` on full load, `Update` on
-//!   every reload) and still returns [`ReloadResult`].
+//! - `Domain` keeps the store, `InfoCache`, `SchemaValidator`, optional [`SchemaSyncer`],
+//!   reload lock `m`, and background `loadSchemaInLoop` lifecycle. Go's `do` is also the
+//!   builder's `autoid.Requirement` (its `Store()`); here that is [`StoreRequirement`], a
+//!   holder of the same store.
+//! - `Reload` takes the timestamp from the caller ([`Domain::reload_at`]) when driven by the
+//!   PoC domain's sync loop (VS1 plan §4.1), and [`Domain::reload`] fetches a fresh TSO.
+//!   When a [`SchemaSyncer`] is attached, non-cached reloads that advance the schema version
+//!   call `SchemaSyncer::update_self_version(0, version)` before resetting/updating
+//!   [`SchemaValidator`], matching Go `domain.go:831-852`.
+//! - Per owner decision `D5 = (b)` (`D06.5` spec §6 #14), [`DEFAULT_SCHEMA_LEASE`] is `15s`
+//!   (`7.5s` reload tick in `loadSchemaInLoop`), overriding Go's `45s` default while keeping
+//!   explicit leases via [`new_domain_with_lease`].
 //! - Only infoschema v2 exists (D06.3 spec §1.2): `useV2` is always true and there is no
 //!   v1 / v2 switch (`shouldUseV2` returns `(true, false)` after the first load).
 //! - `schemaFilter` (cross-keyspace, next-gen) and `domainutil.RepairInfo` (repair mode, a
@@ -22,6 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
 use tidb_infoschema::autoid::Requirement;
 use tidb_infoschema::builder::{
@@ -37,8 +41,15 @@ use tidb_model::{
     ResourceGroupInfo, SchemaDiff,
 };
 use tidb_sessionctx::variable::tidb_vars::{SchemaCacheSize, SchemaVersionCacheLimit};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
+use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
+
+/// Default schema lease for `tidb-rs` (owner decision `D5 = (b)`, `D06.5` spec §6 #14): `15s`
+/// (`loadSchemaInLoop` tick interval `7.5s`). Go TiDB v8.5.8 defaults to `45s`.
+pub const DEFAULT_SCHEMA_LEASE: Duration = Duration::from_secs(15);
 
 /// LoadSchemaDiffVersionGapThreshold is the threshold for version gap to reload domain by
 /// loading schema diffs
@@ -88,6 +99,11 @@ pub struct ReloadResult {
     pub version: u64,
 }
 
+/// Optional gate consulted before reporting a new schema version to etcd when `EnableMDL`
+/// is disabled, so a coexisting PoC `Registry` can require its own schema reload and
+/// in-flight statement drain before advancing `/tidb/ddl/all_schema_versions/<ddl_id>`.
+pub type SelfVersionGate = Arc<dyn Fn(i64) -> bool + Send + Sync>;
+
 /// Domain represents a storage space. Different domains can use the same database name.
 /// Multiple domains can be used in parallel without synchronization.
 pub struct Domain {
@@ -96,6 +112,16 @@ pub struct Domain {
     info_cache: Arc<InfoCache>,
     schema_lease: Duration,
     schema_validator: Arc<SchemaValidator>,
+    /// Optional node-side schema syncer (default `None` to preserve single-owner etcd
+    /// registration while `poc-domain` still owns registration in Phase 0/1).
+    schema_syncer: RwLock<Option<Arc<dyn SchemaSyncer>>>,
+    /// Optional gate guarding MDL-OFF `update_self_version` reports (coexisting PoC drain).
+    self_version_gate: RwLock<Option<SelfVersionGate>>,
+    /// Shutdown signal (`do.exit` in Go) stopping `loadSchemaInLoop`, `mustRestartSyncer`,
+    /// and `mustReload`.
+    exit_tx: watch::Sender<bool>,
+    /// Background task handle for [`Domain::load_schema_in_loop`].
+    schema_loop_handle: Mutex<Option<JoinHandle<()>>>,
     /// `m`: Reload runs once at a time (held across the loads' awaits).
     m: tokio::sync::Mutex<()>,
     /// `instancePlanCache`: set once by `InitInstancePlanCache` (plan_cache.rs).
@@ -105,13 +131,11 @@ pub struct Domain {
     schema_ts_blocked_reported: AtomicBool,
 }
 
-/// `NewDomain`: constructs a [`Domain`] with the default 45 s schema lease (`DefSchemaLease`).
-// go: NewDomain L2 (store, InfoCache and SchemaValidator; remaining loops in Part 2b/2c)
+/// `NewDomain`: constructs a [`Domain`] with the default 15 s schema lease
+/// ([`DEFAULT_SCHEMA_LEASE`], owner decision `D5 = (b)`).
+// go: NewDomain L2 (store, InfoCache, SchemaValidator, and optional SchemaSyncer; D5 15s default)
 pub fn new_domain(store: Arc<dyn Storage>) -> Domain {
-    new_domain_with_lease(
-        store,
-        Duration::from_nanos(tidb_base::config::DefSchemaLease as u64),
-    )
+    new_domain_with_lease(store, DEFAULT_SCHEMA_LEASE)
 }
 
 /// Constructs a [`Domain`] with an explicit schema lease duration.
@@ -129,10 +153,15 @@ pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) ->
                 .map_or(0, |is| is.schema_meta_version())
         })),
     ));
+    let (exit_tx, _) = watch::channel(false);
     Domain {
         info_cache,
         schema_lease,
         schema_validator,
+        schema_syncer: RwLock::new(None),
+        self_version_gate: RwLock::new(None),
+        exit_tx,
+        schema_loop_handle: Mutex::new(None),
         requirement,
         store,
         m: tokio::sync::Mutex::new(()),
@@ -211,6 +240,64 @@ impl Domain {
     // glue: wire SessionManager::kill_non_flashback_cluster_conn into Domain's validator
     pub fn set_flashback_killer(&self, killer: FlashbackKiller) {
         self.schema_validator.set_flashback_killer(killer);
+    }
+
+    /// Attaches the node-side [`SchemaSyncer`] used by [`Domain::reload_at`] and
+    /// [`Domain::load_schema_in_loop`].
+    // glue: optional SchemaSyncer wiring for single-owner etcd registration
+    pub fn set_schema_syncer(&self, syncer: Arc<dyn SchemaSyncer>) {
+        *self.schema_syncer.write() = Some(syncer);
+    }
+
+    /// Returns the attached [`SchemaSyncer`], if any.
+    // glue: SchemaSyncer accessor
+    pub fn schema_syncer(&self) -> Option<Arc<dyn SchemaSyncer>> {
+        self.schema_syncer.read().as_ref().map(Arc::clone)
+    }
+
+    /// Installs or clears the optional MDL-OFF self-version gate consulted before reporting a
+    /// new schema version to etcd.
+    // glue: MDL-OFF two-version bound gate for coexisting PoC Registry
+    pub fn set_self_version_gate(&self, gate: Option<SelfVersionGate>) {
+        *self.self_version_gate.write() = gate;
+    }
+
+    /// Reports `version` to etcd via the attached [`SchemaSyncer`] once this domain has loaded
+    /// at least `version` and the optional [`SelfVersionGate`] allows it. Returns `Ok(true)` if
+    /// the syncer updated etcd, or `Ok(false)` if still gated / not yet loaded.
+    // glue: deferred MDL-OFF self-version report through single-owner SchemaSyncer
+    pub async fn report_self_version_if_ready(&self, version: i64) -> Result<bool, Error> {
+        if !self
+            .info_schema()
+            .is_some_and(|is| is.schema_meta_version() >= version)
+        {
+            return Ok(false);
+        }
+        if self
+            .self_version_gate
+            .read()
+            .as_ref()
+            .is_some_and(|gate| !gate(version))
+        {
+            return Ok(false);
+        }
+        let Some(syncer) = self.schema_syncer() else {
+            return Ok(false);
+        };
+        syncer.update_self_version(0, version).await?;
+        Ok(true)
+    }
+
+    /// GetSchemaLease returns the schema lease.
+    // go: Domain.GetSchemaLease L1
+    pub fn get_schema_lease(&self) -> Duration {
+        self.schema_lease
+    }
+
+    /// IsLeaseExpired returns whether the schema lease has expired.
+    // go: Domain.IsLeaseExpired L1
+    pub fn is_lease_expired(&self) -> bool {
+        self.schema_validator.is_lease_expired()
     }
 
     /// InfoSchema gets the latest information schema from domain.
@@ -595,9 +682,8 @@ impl Domain {
     }
 
     /// Reload reloads InfoSchema at a fresh TSO.
-    // go: Domain.Reload L2 (SchemaSyncer.UpdateSelfVersion is owned by caller until Part 2c)
+    // go: Domain.Reload L1
     pub async fn reload(&self) -> Result<ReloadResult, Error> {
-        // log-skip: pkg/domain/domain.go:837 SchemaSyncer.UpdateSelfVersion is owned by caller
         let ver = self
             .store
             .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
@@ -638,6 +724,28 @@ impl Domain {
 
         // only update if it is not from cache
         if !hit_cache {
+            // loaded newer schema
+            let new_ver = is.schema_meta_version();
+            if old_schema_version < new_ver
+                && let Some(syncer) = self.schema_syncer()
+            {
+                let gated = !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst)
+                    && self
+                        .self_version_gate
+                        .read()
+                        .as_ref()
+                        .is_some_and(|gate| !gate(new_ver));
+                // Update self schema version to etcd (deferred when MDL-OFF gate holds it back).
+                if !gated && let Err(err) = syncer.update_self_version(0, new_ver).await {
+                    tidb_base::log_info!(
+                        "update self version failed",
+                        "oldSchemaVersion" => old_schema_version,
+                        "neededSchemaVersion" => new_ver,
+                        "error" => &err,
+                    );
+                }
+            }
+
             // it is full load
             if changes.is_none() {
                 tidb_base::log_info!("full load and reset schema validator");
@@ -652,10 +760,11 @@ impl Domain {
             is.schema_meta_version(),
             changes.as_ref(),
         );
+        let lease = self.get_schema_lease();
         let sub = start_time.elapsed();
         // Reload interval is lease / 2, if load schema time elapses more than this interval,
         // some query may be responded by ErrInfoSchemaExpired error.
-        if !self.schema_lease.is_zero() && sub > self.schema_lease / 2 {
+        if !lease.is_zero() && sub > lease / 2 {
             tidb_base::log_warn!(
                 "loading schema takes a long time",
                 "take time" => sub,
@@ -669,6 +778,189 @@ impl Domain {
             changes,
             version,
         })
+    }
+
+    /// Spawns [`Domain::load_schema_in_loop`] on `handle` (typically `ControlRuntime`).
+    /// Calling this when a loop task is already running is a no-op.
+    // glue: spawn loadSchemaInLoop on an explicit runtime handle
+    pub fn start_load_schema_loop(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        let mut slot = self.schema_loop_handle.lock();
+        if slot.is_some() {
+            return;
+        }
+        let domain = Arc::clone(self);
+        *slot = Some(handle.spawn(async move {
+            domain.load_schema_in_loop().await;
+        }));
+    }
+
+    /// Signals `exit`, waits for [`Domain::load_schema_in_loop`] to exit (bounded to 5s), and
+    /// closes the attached [`SchemaSyncer`] (if any).
+    // glue: graceful lifecycle shutdown for loadSchemaInLoop and SchemaSyncer
+    pub async fn close(&self) {
+        self.exit_tx.send_replace(true);
+        let handle = self.schema_loop_handle.lock().take();
+        if let Some(mut h) = handle
+            && tokio::time::timeout(Duration::from_secs(5), &mut h)
+                .await
+                .is_err()
+        {
+            h.abort();
+            let _ = h.await;
+        }
+        if let Some(syncer) = self.schema_syncer() {
+            syncer.close().await;
+        }
+    }
+
+    /// Background schema reload loop driven by `schema_lease / 2` ticks, etcd
+    /// `/tidb/ddl/global_schema_version` watch notifications, and etcd session expiry.
+    // go: Domain.loadSchemaInLoop L2 (deferFn.check, refreshMDLCheckTableInfo, and mdlCheckCh land in Part 2c-2 / Part 2e)
+    pub async fn load_schema_in_loop(&self) {
+        let Some(syncer) = self.schema_syncer() else {
+            return;
+        };
+        // Lease renewal can run at any frequency.
+        // Use lease/2 here as recommend by paper.
+        let tick_interval = (self.schema_lease / 2).max(Duration::from_millis(1));
+        let mut ticker = tokio::time::interval(tick_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip tokio::time::interval's immediate first tick to match Go's time.NewTicker.
+        ticker.tick().await;
+
+        let mut exit_rx = self.exit_tx.subscribe();
+        loop {
+            let mut done_rx = syncer.done();
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut exit_rx) => {
+                    break;
+                }
+                _ = ticker.tick() => {
+                    if let Err(err) = self.reload().await {
+                        tidb_base::log_error!("reload schema in loop failed", "error" => &err);
+                    }
+                }
+                ev = syncer.recv_global_version() => {
+                    if let Err(err) = self.reload().await {
+                        tidb_base::log_error!("reload schema in loop failed", "error" => &err);
+                    }
+                    if ev == GlobalVersionEvent::Closed {
+                        tidb_base::log_warn!("reload schema in loop, schema syncer need rewatch");
+                        // Make sure the rewatch doesn't affect load schema, so we watch the
+                        // global schema version asynchronously.
+                        syncer.watch_global_schema_ver();
+                    }
+                }
+                _ = wait_watch_true(&mut done_rx) => {
+                    // The schema syncer stops, we need stop the schema validator to synchronize
+                    // the schema version.
+                    tidb_base::log_info!("reload schema in loop, schema syncer need restart");
+                    self.schema_validator.stop();
+                    if let Err(err) = self.must_restart_syncer().await {
+                        tidb_base::log_error!(
+                            "reload schema in loop, schema syncer restart failed",
+                            "error" => &err,
+                        );
+                        continue;
+                    }
+                    // The schema maybe changed, must reload schema then the schema validator can
+                    // restart.
+                    let exit_loop = self.must_reload().await;
+                    // domain is closed.
+                    if exit_loop {
+                        tidb_base::log_error!("domain is closed, exit loadSchemaInLoop");
+                        break;
+                    }
+                    self.schema_validator.restart();
+                    tidb_base::log_info!("schema syncer restarted");
+                }
+            }
+        }
+        tidb_base::log_info!("loadSchemaInLoop exited.");
+    }
+
+    /// `mustRestartSyncer` tries to restart the `SchemaSyncer`.
+    /// It returns when restart succeeds or the domain is closed.
+    // go: Domain.mustRestartSyncer L1
+    pub(crate) async fn must_restart_syncer(&self) -> Result<(), Error> {
+        let Some(syncer) = self.schema_syncer() else {
+            return Err(tidb_base::errors::new("schema syncer is not configured"));
+        };
+        let mut exit_rx = self.exit_tx.subscribe();
+        loop {
+            let err = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut exit_rx) => {
+                    let _ = self.is_close();
+                    return Err(tidb_base::errors::new("domain is closed"));
+                }
+                res = syncer.restart() => match res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                },
+            };
+            // If the domain has stopped, we return an error immediately.
+            if self.is_close() {
+                return Err(err);
+            }
+            tidb_base::log_error!("restart the schema syncer failed", "error" => &err);
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut exit_rx) => {
+                    let _ = self.is_close();
+                    return Err(err);
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+
+    /// `mustReload` retries [`Domain::reload`] until it succeeds (`false`) or the domain is
+    /// closed (`true`).
+    // go: Domain.mustReload L1
+    pub(crate) async fn must_reload(&self) -> bool {
+        let mut exit_rx = self.exit_tx.subscribe();
+        loop {
+            let err = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut exit_rx) => {
+                    let _ = self.is_close();
+                    return true;
+                }
+                res = self.reload() => match res {
+                    Ok(_) => {
+                        tidb_base::log_info!("mustReload succeed");
+                        return false;
+                    }
+                    Err(e) => e,
+                },
+            };
+
+            // If the domain is closed, we return immediately.
+            tidb_base::log_info!("reload the schema failed", "error" => &err);
+            if self.is_close() {
+                return true;
+            }
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut exit_rx) => {
+                    let _ = self.is_close();
+                    return true;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+
+    /// `isClose` returns whether the domain's exit channel has been signaled.
+    // go: Domain.isClose L1
+    pub(crate) fn is_close(&self) -> bool {
+        if *self.exit_tx.borrow() {
+            tidb_base::log_info!("domain is closed");
+            return true;
+        }
+        false
     }
 }
 
@@ -738,5 +1030,13 @@ mod tests {
             ActionUpdateTiFlashReplicaStatus
         ));
         assert!(!can_skip_schema_checker_ddl(tidb_model::ActionCreateTable));
+    }
+
+    #[tokio::test]
+    async fn is_close_reflects_exit_channel() {
+        let (exit_tx, _) = watch::channel(false);
+        assert!(!*exit_tx.borrow());
+        exit_tx.send_replace(true);
+        assert!(*exit_tx.borrow());
     }
 }

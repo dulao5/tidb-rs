@@ -117,3 +117,58 @@ fn domain_and_schema_lease_metrics_match_go() {
         assert!(text.contains(want), "missing {want}\n{text}");
     }
 }
+
+#[test]
+fn ddl_syncer_metrics_match_go() {
+    assert_eq!(ret_label(true), "ok");
+    assert_eq!(ret_label(false), "err");
+
+    let init_ok_before = deploy_syncer_sample_count(SYNCER_INIT, true);
+    let restart_err_before = deploy_syncer_sample_count(SYNCER_RESTART, false);
+    let clear_ok_before = deploy_syncer_sample_count(SYNCER_CLEAR, true);
+    let rewatch_ok_before = deploy_syncer_sample_count(SYNCER_REWATCH, true);
+    let self_ok_before = update_self_version_sample_count(true);
+    let self_err_before = update_self_version_sample_count(false);
+
+    deploy_syncer_duration(SYNCER_INIT, true, Duration::from_millis(5));
+    deploy_syncer_duration(SYNCER_RESTART, false, Duration::from_millis(12));
+    deploy_syncer_duration(SYNCER_CLEAR, true, Duration::from_millis(2));
+    deploy_syncer_duration(SYNCER_REWATCH, true, Duration::from_millis(3));
+    update_self_version_duration(true, Duration::from_millis(4));
+    update_self_version_duration(false, Duration::from_millis(9));
+
+    assert_eq!(
+        deploy_syncer_sample_count(SYNCER_INIT, true),
+        init_ok_before + 1
+    );
+    assert_eq!(
+        deploy_syncer_sample_count(SYNCER_RESTART, false),
+        restart_err_before + 1
+    );
+    assert_eq!(
+        deploy_syncer_sample_count(SYNCER_CLEAR, true),
+        clear_ok_before + 1
+    );
+    assert_eq!(
+        deploy_syncer_sample_count(SYNCER_REWATCH, true),
+        rewatch_ok_before + 1
+    );
+    assert_eq!(update_self_version_sample_count(true), self_ok_before + 1);
+    assert_eq!(update_self_version_sample_count(false), self_err_before + 1);
+
+    let text = gather_text();
+    for want in [
+        "# HELP tidb_ddl_deploy_syncer_duration_seconds Bucketed histogram of processing time (s) of deploy syncer",
+        "# TYPE tidb_ddl_deploy_syncer_duration_seconds histogram",
+        r#"tidb_ddl_deploy_syncer_duration_seconds_count{result="ok",type="init"}"#,
+        r#"tidb_ddl_deploy_syncer_duration_seconds_count{result="err",type="restart"}"#,
+        r#"tidb_ddl_deploy_syncer_duration_seconds_count{result="ok",type="clear"}"#,
+        r#"tidb_ddl_deploy_syncer_duration_seconds_count{result="ok",type="rewatch"}"#,
+        "# HELP tidb_ddl_update_self_ver_duration_seconds Bucketed histogram of processing time (s) of update self version",
+        "# TYPE tidb_ddl_update_self_ver_duration_seconds histogram",
+        r#"tidb_ddl_update_self_ver_duration_seconds_count{result="ok"}"#,
+        r#"tidb_ddl_update_self_ver_duration_seconds_count{result="err"}"#,
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}

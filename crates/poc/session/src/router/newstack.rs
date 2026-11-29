@@ -274,8 +274,12 @@ impl NewSession {
         tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
     ) -> NewSession {
         if let Some(d) = &domain {
-            // Go's bootstrap (`InitMDLVariable`); idempotent, so done with each session.
-            tidb_session::session::init_mdl_variable();
+            // Only apply Go's bootstrap default (`InitMDLVariable` -> ON) when `SysVarCache` has
+            // not loaded `tidb_enable_metadata_lock` from `mysql.global_variables`, so opening a
+            // new session never overwrites a live cluster `SET GLOBAL tidb_enable_metadata_lock = OFF`.
+            if globals.global_var("tidb_enable_metadata_lock").is_err() {
+                tidb_session::session::init_mdl_variable();
+            }
             // Go's `init` of planner/core (`domain.NewInstancePlanCache`) and the domain's
             // `InitInstancePlanCache` at start; both idempotent, so done with each session.
             tidb_planner::core::plan_cache_instance::register_instance_plan_cache_factory();

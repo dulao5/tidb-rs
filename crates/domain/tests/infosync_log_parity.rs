@@ -103,6 +103,16 @@ impl EtcdBackend for ScriptedEtcd {
         })
     }
 
+    fn put_mono_once(
+        &self,
+        _key: &str,
+        _value: &str,
+        _lease: Option<i64>,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, Result<bool, Error>> {
+        Box::pin(async { Ok(true) })
+    }
+
     fn delete(&self, _key: &str, _timeout: Duration) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
             if *self.fail_delete.lock() {
@@ -124,6 +134,13 @@ impl EtcdBackend for ScriptedEtcd {
 
     fn revoke_lease(&self, _lease_id: i64, _timeout: Duration) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn watch_key(&self, _key: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
+        Box::pin(async {
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(rx)
+        })
     }
 
     fn watch_prefix(&self, _prefix: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
