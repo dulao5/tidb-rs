@@ -289,6 +289,17 @@ static SERVER_EVENT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 static SERVER_EVENT_KILL: LazyLock<IntCounter> =
     LazyLock::new(|| SERVER_EVENT_TOTAL.with_label_values(&["kill"]));
 
+static HANDSHAKE_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new("handshake_error_total", "Counter of hand shake error.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
 static ONGOING_TXN_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram_vec(
         ("tidb", "executor", "ongoing_txn_duration_seconds"),
@@ -640,6 +651,7 @@ fn register_all() {
     }
     LazyLock::force(&EXECUTE_ERROR_TOTAL);
     LazyLock::force(&SERVER_EVENT_KILL);
+    LazyLock::force(&HANDSHAKE_ERROR_TOTAL);
     for t in ["prepared", "non-prepared"] {
         PLAN_CACHE_TOTAL.with_label_values(&[t]);
     }
@@ -776,6 +788,16 @@ pub fn server_event_kill() {
 /// Current `tidb_server_event_total{type="kill"}` (tests).
 pub fn server_event_kill_total() -> u64 {
     SERVER_EVENT_KILL.get()
+}
+
+/// Go `metrics.HandShakeErrorCounter.Inc()`.
+pub fn handshake_error_inc() {
+    HANDSHAKE_ERROR_TOTAL.inc();
+}
+
+/// Current `tidb_server_handshake_error_total` value (tests).
+pub fn handshake_error_total() -> u64 {
+    HANDSHAKE_ERROR_TOTAL.get()
 }
 
 pub fn disconnected(how: Disconnect) {

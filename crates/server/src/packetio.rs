@@ -209,6 +209,14 @@ impl PacketIO {
         }
     }
 
+    /// Detaches the write half back into the bound [`BufferedReadConn`] and releases this
+    /// `PacketIO`'s `Arc` reference so the caller can unwrap the stream for TLS upgrade.
+    // glue: releases PacketIO's Arc<BufferedReadConn> with writer restored for TLS upgrade
+    pub fn take_conn_for_upgrade(&mut self) -> Option<Arc<BufferedReadConn>> {
+        self.detach_writer_to_conn();
+        self.buf_read_conn.take()
+    }
+
     /// Sets the per-packet read timeout (`Duration::ZERO` disables timeouts and waits indefinitely).
     // go: PacketIO.SetReadTimeout L1
     pub fn set_read_timeout(&mut self, timeout: Duration) {

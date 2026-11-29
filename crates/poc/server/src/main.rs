@@ -77,8 +77,8 @@ struct Args {
           value_parser = [auth_plugin::MYSQL_NATIVE_PASSWORD, auth_plugin::CACHING_SHA2_PASSWORD])]
     default_auth_plugin: String,
     /// Generate a self-signed certificate at startup when --ssl-cert/--ssl-key are not given
-    /// (TiDB's security.auto-tls). `--auto-tls=false` disables TLS in that case.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    /// (TiDB's security.auto-tls, default false per D03.1-D3(a) / R41 / #473).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     auto_tls: bool,
     /// PEM certificate (chain) for TLS connections (TiDB security.ssl-cert).
     #[arg(long, requires = "ssl_key")]
@@ -994,7 +994,19 @@ mod tests {
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::tidb_vars::ForcePriority;
 
-    use super::{apply_startup_global_vars, system_hostname, validate_protocol_engine_tls};
+    use super::{
+        Args, apply_startup_global_vars, system_hostname, validate_protocol_engine_tls,
+    };
+    use clap::Parser as _;
+
+    #[test]
+    fn cli_auto_tls_default_is_false_per_r41() {
+        let args = Args::parse_from(["tidb-server"]);
+        assert!(
+            !args.auto_tls,
+            "R41 / #473: --auto-tls must default to false"
+        );
+    }
 
     #[test]
     fn protocol_engine_server_rejects_tls_at_startup() {

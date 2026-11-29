@@ -94,44 +94,14 @@ pub fn get_status_vars(
     Ok(status_vars)
 }
 
-/// tlsCiphers / util.TLSCipher2String: the supported ciphers in Go's order, with their
-/// OpenSSL names.
-#[allow(non_upper_case_globals)]
-static tlsCiphers: &[&str] = &[
-    "RC4-SHA",
-    "DES-CBC3-SHA",
-    "AES128-SHA",
-    "AES256-SHA",
-    "AES128-SHA256",
-    "AES128-GCM-SHA256",
-    "AES256-GCM-SHA384",
-    "ECDHE-ECDSA-RC4-SHA",
-    "ECDHE-ECDSA-AES128-SHA",
-    "ECDHE-ECDSA-AES256-SHA",
-    "ECDHE-RSA-RC4-SHA",
-    "ECDHE-RSA-DES-CBC3-SHA",
-    "ECDHE-RSA-AES128-SHA",
-    "ECDHE-RSA-AES256-SHA",
-    "ECDHE-ECDSA-AES128-SHA256",
-    "ECDHE-RSA-AES128-SHA256",
-    "ECDHE-RSA-AES128-GCM-SHA256",
-    "ECDHE-ECDSA-AES128-GCM-SHA256",
-    "ECDHE-RSA-AES256-GCM-SHA384",
-    "ECDHE-ECDSA-AES256-GCM-SHA384",
-    "ECDHE-RSA-CHACHA20-POLY1305",
-    "ECDHE-ECDSA-CHACHA20-POLY1305",
-    "TLS_AES_128_GCM_SHA256",
-    "TLS_AES_256_GCM_SHA384",
-    "TLS_CHACHA20_POLY1305_SHA256",
-];
-
-/// tlsSupportedCiphers: every cipher name followed by ':' (statusvar.go init).
-// go: pkg/sessionctx/variable/statusvar.go init L2 (cipher list built lazily; the default provider is registered in statisticsList's initializer)
+/// tlsSupportedCiphers: every cipher name supported by `rustls` followed by ':' (ruling `R38`:
+/// TLS 1.2 AEAD + ECDHE suites and TLS 1.3 suites only; legacy AES-CBC / static-RSA excluded).
+// go: pkg/sessionctx/variable/statusvar.go init L2 (ruling R38: reflects the 9 rustls AEAD+ECDHE TLS 1.2 & TLS 1.3 suites; default provider is registered in statisticsList's initializer)
 #[allow(non_upper_case_globals)]
 static tlsSupportedCiphers: LazyLock<String> = LazyLock::new(|| {
     let mut b = String::new();
-    for v in tlsCiphers {
-        b.push_str(v);
+    for &id in tidb_base::tls::RUSTLS_SUPPORTED_CIPHER_IDS {
+        b.push_str(tidb_base::tls::tls_cipher_to_string(id));
         b.push(':');
     }
     b
@@ -172,7 +142,7 @@ impl Statistics for DefaultStatusStat {
             .expect("known status variable")
     }
 
-    // go: defaultStatusStat.Stats L2 (the TLS state of the D05.2 stub has no cipher / version: Go's zero values)
+    // go: defaultStatusStat.Stats L2 (ruling R38: Ssl_cipher_list reflects the 9 rustls TLS 1.2 AEAD+ECDHE & TLS 1.3 suites)
     fn stats(
         &self,
         vars: Option<&SessionVars>,
@@ -190,22 +160,116 @@ impl Statistics for DefaultStatusStat {
             StatusValue::Int(ConnectAttrsLost.load(std::sync::atomic::Ordering::SeqCst)),
         );
         if let Some(vars) = vars
-            && vars.tls_connection_state.is_some()
+            && let Some(tls_state) = vars.tls_connection_state.as_deref()
         {
-            {
-                // util.TLSCipher2String(CipherSuite 0) and tlsVersionString[Version 0]: unknown.
-                status_vars.insert("Ssl_cipher".to_owned(), StatusValue::Str(String::new()));
-                status_vars.insert(
-                    "Ssl_cipher_list".to_owned(),
-                    StatusValue::Str(tlsSupportedCiphers.clone()),
-                );
-                status_vars.insert("Ssl_verify_mode".to_owned(), StatusValue::Int(0x01 | 0x04));
-                status_vars.insert(
-                    "Ssl_version".to_owned(),
-                    StatusValue::Str("unknown_tls_version".to_owned()),
-                );
-            }
+            status_vars.insert(
+                "Ssl_cipher".to_owned(),
+                StatusValue::Str(
+                    tidb_base::tls::tls_cipher_to_string(tls_state.cipher_suite).to_owned(),
+                ),
+            );
+            status_vars.insert(
+                "Ssl_cipher_list".to_owned(),
+                StatusValue::Str(tlsSupportedCiphers.clone()),
+            );
+            status_vars.insert("Ssl_verify_mode".to_owned(), StatusValue::Int(0x01 | 0x04));
+            status_vars.insert(
+                "Ssl_version".to_owned(),
+                StatusValue::Str(
+                    tidb_base::tls::tls_version_to_string(tls_state.version).to_owned(),
+                ),
+            );
         }
         Ok(status_vars)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::variable::session::GlobalVarAccessor;
+    use tidb_base::tls::{TLS_VERSION_12, TLS_VERSION_13, TlsConnectionState};
+
+    struct DummyGlobalAccessor;
+    impl GlobalVarAccessor for DummyGlobalAccessor {
+        fn get_global_sys_var(&self, _name: &str) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(
+            &mut self,
+            _name: &str,
+            _val: &str,
+            _update_local: bool,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _name: &str) -> Result<String, tidb_base::Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(
+            &mut self,
+            _name: &str,
+            _val: &str,
+            _comment: &str,
+        ) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn r38_tls_status_vars_report_cipher_version_and_rustls_cipher_list() {
+        let mut vars = SessionVars::new(Box::new(DummyGlobalAccessor));
+        let plain = get_status_vars(Some(&vars)).unwrap();
+        assert_eq!(plain["Ssl_cipher"].value, StatusValue::Str(String::new()));
+        assert_eq!(
+            plain["Ssl_cipher_list"].value,
+            StatusValue::Str(String::new())
+        );
+        assert_eq!(plain["Ssl_verify_mode"].value, StatusValue::Int(0));
+        assert_eq!(plain["Ssl_version"].value, StatusValue::Str(String::new()));
+
+        vars.tls_connection_state = Some(Arc::new(TlsConnectionState {
+            handshake_complete: true,
+            version: TLS_VERSION_13,
+            cipher_suite: 0x1301,
+            verified_chains_der: vec![],
+        }));
+        let tls13 = get_status_vars(Some(&vars)).unwrap();
+        assert_eq!(
+            tls13["Ssl_cipher"].value,
+            StatusValue::Str("TLS_AES_128_GCM_SHA256".to_owned())
+        );
+        assert_eq!(
+            tls13["Ssl_version"].value,
+            StatusValue::Str("TLSv1.3".to_owned())
+        );
+        assert_eq!(tls13["Ssl_verify_mode"].value, StatusValue::Int(5));
+        let StatusValue::Str(list) = &tls13["Ssl_cipher_list"].value else {
+            panic!("Ssl_cipher_list must be a string");
+        };
+        let entries: Vec<&str> = list.split(':').filter(|s| !s.is_empty()).collect();
+        assert_eq!(entries.len(), 9, "R38: exactly 9 rustls suites");
+        assert!(entries.contains(&"ECDHE-RSA-AES128-GCM-SHA256"));
+        assert!(entries.contains(&"TLS_AES_128_GCM_SHA256"));
+        // Legacy AES-CBC and static-RSA suites must not be advertised under R38.
+        assert!(!entries.contains(&"AES128-SHA"));
+        assert!(!entries.contains(&"AES128-GCM-SHA256"));
+        assert!(!entries.contains(&"RC4-SHA"));
+
+        vars.tls_connection_state = Some(Arc::new(TlsConnectionState {
+            handshake_complete: true,
+            version: TLS_VERSION_12,
+            cipher_suite: 0xc02b,
+            verified_chains_der: vec![],
+        }));
+        let tls12 = get_status_vars(Some(&vars)).unwrap();
+        assert_eq!(
+            tls12["Ssl_cipher"].value,
+            StatusValue::Str("ECDHE-ECDSA-AES128-GCM-SHA256".to_owned())
+        );
+        assert_eq!(
+            tls12["Ssl_version"].value,
+            StatusValue::Str("TLSv1.2".to_owned())
+        );
     }
 }

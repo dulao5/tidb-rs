@@ -18,6 +18,7 @@ use tidb_base::mysql::{
     InsertPriv, PrivilegeType, ProcessPriv, ReferencesPriv, SelectPriv, ShowDBPriv, ShowViewPriv,
     SuperPriv, TriggerPriv, UpdatePriv, UsagePriv,
 };
+use tidb_base::tls::SanType;
 use tidb_parser::auth::RoleIdentity;
 use tidb_types::stringutil::{compile_pattern_binary, do_match_binary};
 
@@ -255,6 +256,12 @@ pub struct UserRecord {
     /// (fails closed as [`PasswordExpireStatus::InvalidConfig`]).
     pub password_lifetime_invalid: bool,
     pub has_failed_login_policy: bool,
+    /// `mysql.user.User_attributes->>"$.metadata.email"` (used by `tidb_auth_token`).
+    pub email: String,
+    /// `mysql.user.Token_issuer` (used by `tidb_auth_token`).
+    pub auth_token_issuer: String,
+    /// `mysql.user.User_attributes->>"$.resource_group"`.
+    pub resource_group: String,
 }
 
 impl UserRecord {
@@ -275,6 +282,9 @@ impl UserRecord {
             password_lifetime: None,
             password_lifetime_invalid: false,
             has_failed_login_policy: false,
+            email: String::new(),
+            auth_token_issuer: String::new(),
+            resource_group: String::new(),
         }
     }
 
@@ -338,17 +348,141 @@ impl UserRecord {
         self.has_failed_login_policy = has_policy;
         self
     }
+
+    /// Sets `mysql.user.User_attributes->>"$.metadata.email"` (for `tidb_auth_token`).
+    // glue: builder helper for email
+    pub fn with_email(mut self, email: impl Into<String>) -> Self {
+        self.email = email.into();
+        self
+    }
+
+    /// Sets `mysql.user.Token_issuer` (for `tidb_auth_token`).
+    // glue: builder helper for auth_token_issuer
+    pub fn with_auth_token_issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.auth_token_issuer = issuer.into();
+        self
+    }
+
+    /// Sets `mysql.user.User_attributes->>"$.resource_group"`.
+    // glue: builder helper for resource_group
+    pub fn with_resource_group(mut self, group: impl Into<String>) -> Self {
+        self.resource_group = group.into();
+        self
+    }
+}
+
+/// SSL requirement level stored in `mysql.global_priv` JSON (`ssl_type`), matching Go `SSLType`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i8)]
+pub enum SslType {
+    /// `-1`: not explicitly specified (treated identically to `None`).
+    NotSpecified = -1,
+    /// `0`: no SSL requirement (`REQUIRE NONE`).
+    #[default]
+    None = 0,
+    /// `1`: require TLS without client certificate verification (`REQUIRE SSL`).
+    Any = 1,
+    /// `2`: require TLS with a verified client certificate (`REQUIRE X509`).
+    X509 = 2,
+    /// `3`: require TLS plus specified `CIPHER`, `ISSUER`, `SUBJECT`, and/or `SAN`.
+    Specified = 3,
+}
+
+impl SslType {
+    /// Converts the numeric JSON `ssl_type` field into [`SslType`].
+    // glue: JSON integer to SslType mapping
+    pub fn from_i64(v: i64) -> Option<Self> {
+        match v {
+            -1 => Some(SslType::NotSpecified),
+            0 => Some(SslType::None),
+            1 => Some(SslType::Any),
+            2 => Some(SslType::X509),
+            3 => Some(SslType::Specified),
+            _ => None,
+        }
+    }
+
+    /// Converts [`SslType`] back to its MySQL/TiDB JSON integer representation.
+    // glue: SslType to JSON integer
+    pub fn as_i64(self) -> i64 {
+        self as i64
+    }
+}
+
+/// Structured TLS / X509 / SAN requirement decoded from `mysql.global_priv.Priv`
+/// (Go `GlobalPrivValue`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlobalPrivValue {
+    pub ssl_type: SslType,
+    pub ssl_cipher: String,
+    pub x509_issuer: String,
+    pub x509_subject: String,
+    pub san: String,
+    pub sans: BTreeMap<SanType, Vec<String>>,
+}
+
+impl GlobalPrivValue {
+    /// Returns whether this value enforces any SSL/TLS requirement (`Any`, `X509`, or `Specified`).
+    // glue: compatibility predicate for require_ssl
+    pub fn requires_ssl(&self) -> bool {
+        matches!(
+            self.ssl_type,
+            SslType::Any | SslType::X509 | SslType::Specified
+        ) || !self.ssl_cipher.is_empty()
+            || !self.x509_issuer.is_empty()
+            || !self.x509_subject.is_empty()
+            || !self.san.is_empty()
+    }
+
+    /// Returns the SQL `REQUIRE` clause description string (Go `GlobalPrivValue.RequireStr`).
+    // go: GlobalPrivValue.RequireStr L1
+    pub fn require_str(&self) -> String {
+        match self.ssl_type {
+            SslType::Any => "SSL".to_owned(),
+            SslType::X509 => "X509".to_owned(),
+            SslType::Specified => {
+                let mut parts = Vec::new();
+                if !self.ssl_cipher.is_empty() {
+                    parts.push("CIPHER".to_owned());
+                    parts.push(format!("'{}'", self.ssl_cipher));
+                }
+                if !self.x509_issuer.is_empty() {
+                    parts.push("ISSUER".to_owned());
+                    parts.push(format!("'{}'", self.x509_issuer));
+                }
+                if !self.x509_subject.is_empty() {
+                    parts.push("SUBJECT".to_owned());
+                    parts.push(format!("'{}'", self.x509_subject));
+                }
+                if !self.san.is_empty() {
+                    parts.push("SAN".to_owned());
+                    parts.push(format!("'{}'", self.san));
+                }
+                if parts.is_empty() {
+                    "NONE".to_owned()
+                } else {
+                    parts.join(" ")
+                }
+            }
+            SslType::NotSpecified | SslType::None => "NONE".to_owned(),
+        }
+    }
 }
 
 /// GlobalPrivRecord represents a row in `mysql.global_priv` (TLS/SSL/X509/SAN requirements).
 #[derive(Clone, Debug)]
 pub struct GlobalPrivRecord {
     pub base: BaseRecord,
+    pub priv_: GlobalPrivValue,
+    /// Legacy summary flag preserved for PoC auth compatibility (`true` if any SSL/X509/SAN
+    /// requirement is configured or the record is broken).
     pub require_ssl: bool,
     pub broken: bool,
 }
 
 impl GlobalPrivRecord {
+    /// Legacy constructor preserved for PoC tests and callers that only specify `require_ssl`
+    /// and `broken`.
     // glue: constructor
     pub fn new(
         user: impl Into<String>,
@@ -356,8 +490,34 @@ impl GlobalPrivRecord {
         require_ssl: bool,
         broken: bool,
     ) -> Self {
+        let ssl_type = if require_ssl {
+            SslType::Any
+        } else {
+            SslType::None
+        };
         Self {
             base: BaseRecord::new(user, host),
+            priv_: GlobalPrivValue {
+                ssl_type,
+                ..GlobalPrivValue::default()
+            },
+            require_ssl,
+            broken,
+        }
+    }
+
+    /// Full constructor storing the parsed [`GlobalPrivValue`] (SSL/X509/CIPHER/ISSUER/SUBJECT/SAN).
+    // glue: full GlobalPrivValue constructor
+    pub fn with_priv(
+        user: impl Into<String>,
+        host: impl Into<String>,
+        priv_: GlobalPrivValue,
+        broken: bool,
+    ) -> Self {
+        let require_ssl = broken || priv_.requires_ssl();
+        Self {
+            base: BaseRecord::new(user, host),
+            priv_,
             require_ssl,
             broken,
         }
@@ -902,6 +1062,24 @@ impl MySQLPrivilege {
             .get(user)?
             .iter()
             .find(|r| r.base.matches(user, host))
+    }
+
+    /// Matches `(user, host)` against `mysql.user` records using Go's host-specificity order.
+    // go: MySQLPrivilege.matchIdentity L2 (reverse-DNS net.LookupAddr omitted per D04.1 §6.2 #8)
+    pub fn match_identity(
+        &self,
+        user: &str,
+        host: &str,
+        _skip_name_resolve: bool,
+    ) -> Option<&UserRecord> {
+        // log-skip: pkg/privilege/privileges/cache.go:1463 reverse-DNS net.LookupAddr omitted per D04.1 §6.2 #8
+        self.match_user(user, host)
+    }
+
+    /// Looks up the exact `(user, host)` entry in `mysql.user` (used after `match_identity`).
+    // go: MySQLPrivilege.connectionVerification L1
+    pub fn connection_verification(&self, user: &str, host: &str) -> Option<&UserRecord> {
+        self.user.get(user)?.iter().find(|r| r.base.host == host)
     }
 
     // go: MySQLPrivilege.matchGlobalPriv L1

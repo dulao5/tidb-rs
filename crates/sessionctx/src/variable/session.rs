@@ -90,8 +90,8 @@ pub struct SessionVars {
     pub fields: super::session_fields::SessionVarsFields,
     /// TimeZone is the time zone of the session (`nil`: the system location).
     pub time_zone: Option<Arc<Location>>,
-    /// TLSConnectionState is the TLS state of the connection (only its presence is read here).
-    pub tls_connection_state: Option<()>,
+    /// TLSConnectionState is the TLS state of the connection (rank-0 `tidb_base::tls::TlsConnectionState`).
+    pub tls_connection_state: Option<Arc<tidb_base::tls::TlsConnectionState>>,
     /// The non-scalar fields of Go's `SessionVars` that the session hooks use (D05.2 T6).
     pub state: SessionState,
     /// StartTime is the start time of the last query.

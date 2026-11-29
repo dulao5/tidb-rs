@@ -10,11 +10,14 @@ use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
 use tidb_base::mysql::SQLMode;
+use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
-use tidb_parser::ParseOptions;
+use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
+use tidb_parser::{ParseError, ParseOptions};
+use tidb_privilege::{GLOBAL_JWKS, Handle as PrivHandle, JwksImpl, UserPrivileges};
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
@@ -31,6 +34,8 @@ pub struct TiDBDriver {
     store: Arc<dyn Storage>,
     oracle: Arc<dyn Oracle>,
     global_vars: GlobalVarsFactory,
+    priv_handle: Option<Arc<PrivHandle>>,
+    jwks: Option<Arc<JwksImpl>>,
 }
 
 impl TiDBDriver {
@@ -45,7 +50,24 @@ impl TiDBDriver {
             store,
             oracle,
             global_vars,
+            priv_handle: None,
+            jwks: None,
         }
+    }
+
+    /// Attaches a cluster privilege [`PrivHandle`] used for handshake authentication and
+    /// per-session privilege checks.
+    // glue: privilege handle builder
+    pub fn with_privilege_handle(mut self, handle: Arc<PrivHandle>) -> Self {
+        self.priv_handle = Some(handle);
+        self
+    }
+
+    /// Attaches a custom [`JwksImpl`] (defaults to [`GLOBAL_JWKS`] when unset; useful in tests).
+    // glue: custom JWKS builder for tidb_auth_token tests
+    pub fn with_jwks(mut self, jwks: Arc<JwksImpl>) -> Self {
+        self.jwks = Some(jwks);
+        self
     }
 
     /// Opens a new [`TiDBContext`] configured with connection ID, capability, collation, and TLS state.
@@ -56,7 +78,7 @@ impl TiDBDriver {
         capability: u32,
         collation: u8,
         _dbname: &str,
-        tls_state: Option<()>,
+        tls_state: Option<Arc<TlsConnectionState>>,
     ) -> Result<TiDBContext, Error> {
         let accessor = (self.global_vars)();
         let mut se = Session::with_store(
@@ -69,7 +91,10 @@ impl TiDBDriver {
         se.set_collation(i32::from(collation))?;
         se.set_client_capability(capability);
         se.set_connection_id(conn_id);
-        Ok(TiDBContext::from_session(se))
+        let mut ctx = TiDBContext::from_session(se);
+        ctx.priv_handle = self.priv_handle.as_ref().map(Arc::clone);
+        ctx.jwks = self.jwks.as_ref().map(Arc::clone);
+        Ok(ctx)
     }
 }
 
@@ -82,7 +107,7 @@ impl IDriver for TiDBDriver {
         capability: u32,
         collation: u8,
         dbname: &str,
-        tls_state: Option<()>,
+        tls_state: Option<Arc<TlsConnectionState>>,
     ) -> Result<Box<dyn QueryCtx>, Error> {
         let tc = self.open_tidb_ctx(conn_id, capability, collation, dbname, tls_state)?;
         Ok(Box::new(tc))
@@ -92,13 +117,19 @@ impl IDriver for TiDBDriver {
 /// Layered query execution context wrapping a single `tidb_session::Session`.
 pub struct TiDBContext {
     session: Session,
+    priv_handle: Option<Arc<PrivHandle>>,
+    jwks: Option<Arc<JwksImpl>>,
 }
 
 impl TiDBContext {
     /// Wraps an already-constructed `tidb_session::Session` directly without creating a second one.
     // glue: allows poc-session::NewSession to own a single Session inside TiDBContext
     pub fn from_session(session: Session) -> Self {
-        Self { session }
+        Self {
+            session,
+            priv_handle: None,
+            jwks: None,
+        }
     }
 
     /// Borrows the underlying `tidb_session::Session`.
@@ -246,6 +277,160 @@ impl QueryCtx for TiDBContext {
         self.session
             .vars_mut()
             .get_session_or_global_system_var("character_set_client")
+    }
+
+    // glue: QueryCtx.get_global_system_var
+    fn get_global_system_var(&self, name: &str) -> Result<String, Error> {
+        self.session
+            .vars()
+            .global_vars_accessor
+            .get_global_sys_var(name)
+    }
+
+    // glue: QueryCtx.match_identity
+    fn match_identity(&self, user: &str, host: &str) -> Result<(String, String), Error> {
+        let Some(handle) = self.priv_handle.as_ref() else {
+            return Ok((user.to_owned(), host.to_owned()));
+        };
+        let up = UserPrivileges::new("", "", Arc::clone(handle));
+        up.match_identity(user, host, true)
+            .ok_or_else(|| tidb_base::errors::new("user not found"))
+    }
+
+    // glue: QueryCtx.auth_plugin_for_user
+    fn auth_plugin_for_user(&self, auth_user: &str, auth_host: &str) -> Result<String, Error> {
+        let Some(handle) = self.priv_handle.as_ref() else {
+            return Ok(tidb_base::mysql::AuthNativePassword.to_owned());
+        };
+        let up = UserPrivileges::new("", "", Arc::clone(handle));
+        up.get_auth_plugin_for_connection(auth_user, auth_host)
+    }
+
+    // glue: QueryCtx.auth
+    fn auth(
+        &mut self,
+        user: &UserIdentity,
+        auth_data: &[u8],
+        salt: &[u8],
+        is_unix_socket: bool,
+    ) -> Result<(), Error> {
+        let Some(handle) = self.priv_handle.as_ref().map(Arc::clone) else {
+            let mut bound = user.clone();
+            if bound.auth_username.is_empty() {
+                bound.auth_username = bound.username.clone();
+            }
+            if bound.auth_hostname.is_empty() {
+                bound.auth_hostname = bound.hostname.clone();
+            }
+            self.session.vars_mut().user = Some(bound);
+            return Ok(());
+        };
+
+        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
+        let Some((auth_user, auth_host)) = up.match_identity(&user.username, &user.hostname, true)
+        else {
+            let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
+            return Err(
+                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                    user.username.clone(),
+                    user.hostname.clone(),
+                    has_pwd
+                )),
+            );
+        };
+
+        let tls_state = self
+            .session
+            .vars()
+            .tls_connection_state
+            .as_ref()
+            .map(Arc::clone);
+        let jwks = self.jwks.as_deref().unwrap_or(&*GLOBAL_JWKS);
+        let now = tidb_base::gostd::time::now();
+        let info = up.connection_verification_with_jwks(
+            user,
+            &auth_user,
+            &auth_host,
+            auth_data,
+            salt,
+            tls_state.as_deref(),
+            is_unix_socket,
+            jwks,
+            &now,
+            std::time::SystemTime::now(),
+        )?;
+        up.auth_success(&auth_user, &auth_host);
+        let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
+        self.session.set_privilege_manager(Some(Arc::new(up)));
+        let vars = self.session.vars_mut();
+        vars.user = Some(UserIdentity {
+            username: user.username.clone(),
+            hostname: user.hostname.clone(),
+            current_user: false,
+            auth_username: auth_user,
+            auth_hostname: auth_host,
+            auth_plugin: user.auth_plugin.clone(),
+        });
+        vars.active_roles = default_roles;
+        if !info.resource_group_name.is_empty() {
+            vars.resource_group_name = info.resource_group_name;
+        }
+        Ok(())
+    }
+
+    // glue: QueryCtx.auth_without_verification
+    fn auth_without_verification(&mut self, user: &UserIdentity) -> bool {
+        let Some(handle) = self.priv_handle.as_ref().map(Arc::clone) else {
+            self.session.vars_mut().user = Some(user.clone());
+            return true;
+        };
+        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
+        let auth_user = if user.auth_username.is_empty() {
+            user.username.as_str()
+        } else {
+            user.auth_username.as_str()
+        };
+        let auth_host = if user.auth_hostname.is_empty() {
+            user.hostname.as_str()
+        } else {
+            user.auth_hostname.as_str()
+        };
+        if !up.get_auth_without_verification(auth_user, auth_host) {
+            return false;
+        }
+        let default_roles = handle.get().get_default_roles(&up.user, &up.host);
+        self.session.set_privilege_manager(Some(Arc::new(up)));
+        let vars = self.session.vars_mut();
+        vars.user = Some(user.clone());
+        vars.active_roles = default_roles;
+        true
+    }
+
+    // glue: QueryCtx.set_port
+    fn set_port(&mut self, port: &str) {
+        self.session.vars_mut().port = port.to_owned();
+    }
+
+    // glue: QueryCtx.set_compression_level
+    fn set_compression_level(&mut self, level: i32) {
+        self.session.vars_mut().compression_level = i64::from(level);
+    }
+
+    // glue: QueryCtx.set_compression_algorithm
+    fn set_compression_algorithm(&mut self, alg: isize) {
+        self.session.vars_mut().compression_algorithm = alg as i64;
+    }
+
+    // glue: QueryCtx.has_connection_admin_priv
+    fn has_connection_admin_priv(&self) -> bool {
+        let Some(pm) = self.session.privilege_manager() else {
+            return false;
+        };
+        pm.request_dynamic_verification(
+            &self.session.vars().active_roles,
+            "CONNECTION_ADMIN",
+            false,
+        )
     }
 
     // glue: QueryCtx.set_client_capability
