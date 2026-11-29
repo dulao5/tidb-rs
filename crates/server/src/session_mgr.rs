@@ -87,7 +87,30 @@ impl ConnControl {
         })
     }
 
+    /// Creates a [`ConnControl`] bound to an existing `Session`'s `killer`, wiring `KillCancel`
+    /// notifications and an empty `process_info` slot.
+    // glue: wraps an existing session SqlKiller for ServerSessionManager registration
+    pub fn from_killer(conn_id: u64, killer: Arc<SqlKiller>) -> Arc<Self> {
+        killer.conn_id.store(conn_id, Ordering::SeqCst);
+        let kill_cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
+        {
+            let notify = kill_cancel.clone();
+            killer.set_on_kill(Some(Box::new(move || notify.notify())));
+        }
+        {
+            let notify = kill_cancel.clone();
+            killer.set_on_reset(Some(Box::new(move || notify.on_reset())));
+        }
+        Self::from_parts(
+            conn_id,
+            killer,
+            kill_cancel,
+            Arc::new(ArcSwapOption::empty()),
+        )
+    }
+
     /// Replaces the per-statement `finish_cancel` child token and returns the installed token.
+    // glue: per-statement finish cancellation token installation
     pub fn install_finish_cancel(&self) -> Arc<ChildToken> {
         let token = Arc::new(ChildToken::new());
         self.finish_cancel.store(Some(Arc::clone(&token)));
@@ -98,11 +121,13 @@ impl ConnControl {
     }
 
     /// Clears the active per-statement `finish_cancel` token.
+    // glue: clears active per-statement finish cancellation token
     pub fn clear_finish_cancel(&self) {
         self.finish_cancel.store(None);
     }
 
     /// Returns `true` if `KILL CONNECTION` has requested closing this connection.
+    // glue: checks connection shutdown flag or token
     pub fn is_wait_shutdown(&self) -> bool {
         self.wait_shutdown.load(Ordering::SeqCst) || self.conn_shutdown.is_cancelled()
     }
@@ -174,6 +199,7 @@ impl ServerSessionManager {
     }
 
     /// Creates a [`ServerSessionManager`] with a custom [`ConnIdAllocator`].
+    // glue: custom allocator constructor
     pub fn with_allocator(
         server_id: u64,
         valid: bool,
@@ -190,6 +216,7 @@ impl ServerSessionManager {
     }
 
     /// Updates `server_id` and whether the node currently holds a valid `/tidb/server_id` lease.
+    // glue: server_id lease update hook
     pub fn set_server_id(&self, id: u64, valid: bool) {
         if !self.global_kill_enabled {
             return;
@@ -200,26 +227,31 @@ impl ServerSessionManager {
 
     /// Returns `true` when global kill is enabled and this node lacks a valid `/tidb/server_id`
     /// lease (Go `Domain.IsLostConnectionToPD` + `Server.Run` reject-connection check).
+    // glue: PD server_id lease check
     pub fn is_lost_connection_to_pd(&self) -> bool {
         self.global_kill_enabled && !self.valid_server_id.load(Ordering::SeqCst)
     }
 
     /// Installs the cross-node `KILL` RPC dispatcher (`killRemoteConn`).
+    // glue: remote kill hook installer
     pub fn set_remote_kill_hook(&self, hook: RemoteKillFn) {
         self.remote_kill.store(Some(Arc::new(hook)));
     }
 
     /// Allocates the next connection ID.
+    // glue: connection ID allocation helper
     pub fn next_conn_id(&self) -> u64 {
         self.allocator.next_id()
     }
 
     /// Releases a connection ID back to the allocator.
+    // glue: connection ID release helper
     pub fn release_conn_id(&self, conn_id: u64) {
         self.allocator.release(conn_id);
     }
 
     /// Allocates a new connection ID, creates its [`ConnControl`], and registers it.
+    // glue: connection allocation and registration helper
     pub fn register_new_conn(&self) -> Arc<ConnControl> {
         let conn_id = self.next_conn_id();
         let ctrl = ConnControl::new(conn_id);
@@ -228,29 +260,33 @@ impl ServerSessionManager {
     }
 
     /// Registers a [`ConnControl`] under its `conn_id`.
+    // glue: connection map insertion
     pub fn register_conn(&self, ctrl: Arc<ConnControl>) {
         self.clients.write().insert(ctrl.conn_id, ctrl);
     }
 
     /// Removes `conn_id` from the registry and releases it back to the ID pool.
+    // glue: connection map removal and ID release
     pub fn unregister_conn(&self, conn_id: u64) {
         self.clients.write().remove(&conn_id);
         self.release_conn_id(conn_id);
     }
 
     /// Looks up [`ConnControl`] by `conn_id`.
+    // glue: connection lookup by ID
     pub fn get_conn(&self, conn_id: u64) -> Option<Arc<ConnControl>> {
         self.clients.read().get(&conn_id).cloned()
     }
 
     /// Returns the number of active registered connections.
+    // glue: active connection count accessor
     pub fn client_count(&self) -> usize {
         self.clients.read().len()
     }
 }
 
 /// Signals `SqlKiller`, cancels any statement/connection tokens, and invokes `FinishResultSet`.
-// go: server.killQuery L2 (also cancels FinishCancel/KillCancel tokens for async wakeups)
+// go: killQuery L2 (also cancels FinishCancel/KillCancel tokens for async wakeups)
 fn kill_query(conn: &ConnControl, max_execution_time: bool, runaway: bool) {
     if runaway {
         conn.killer.send_kill_signal(RunawayQueryExceeded);
@@ -340,7 +376,7 @@ impl SessionManager for ServerSessionManager {
         ServerSessionManager::is_lost_connection_to_pd(self)
     }
 
-    // go: SimpleExec.killRemoteConn L2 (hooked into status-port RPC client)
+    // glue: SimpleExec.killRemoteConn bridge hooked into status-port RPC client
     fn kill_remote_conn(
         &self,
         target_server_id: u64,

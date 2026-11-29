@@ -2594,6 +2594,7 @@ dependencies = [
  "tidb-metrics",
  "tidb-mysql-protocol",
  "tidb-planner",
+ "tidb-privilege",
  "tidb-runtime",
  "tidb-server",
  "tidb-session",
@@ -2608,6 +2609,7 @@ name = "poc-session"
 version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
+ "async-trait",
  "etcd-client",
  "futures",
  "parking_lot 0.12.5",
@@ -2615,6 +2617,7 @@ dependencies = [
  "poc-executor",
  "poc-kv",
  "tidb-base",
+ "tidb-chunk",
  "tidb-distsql",
  "tidb-domain",
  "tidb-executor",
@@ -4134,12 +4137,14 @@ name = "tidb-server"
 version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
+ "async-trait",
  "flate2",
  "futures",
  "parking_lot 0.12.5",
  "serde_json",
  "tidb-base",
  "tidb-chunk",
+ "tidb-execdetails",
  "tidb-executor",
  "tidb-expression",
  "tidb-infoschema",

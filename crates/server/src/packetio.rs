@@ -1,0 +1,633 @@
+//! go-file: pkg/server/internal/packetio.go
+//!
+//! MySQL wire packet reader/writer with 16 KiB write buffering, `0xffffff` multi-packet
+//! splitting/reassembly, dynamic `max_allowed_packet` enforcement, per-packet read timeout,
+//! and `conn_shutdown` cancellation for `KILL CONNECTION`.
+
+use std::future::Future;
+use std::io;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use tidb_base::{Error, errors, go_args, mysql, terror};
+use tidb_runtime::cancel::ChildToken;
+use tidb_sessionctx::variable::tidb_defs::DefMaxAllowedPacket;
+use tokio::io::{AsyncWriteExt, BufWriter};
+
+use crate::buffered_read_conn::{BufferedReadConn, DynWrite};
+use crate::err::{ErrInvalidSequence, ErrNetPacketTooLarge};
+
+/// Default write buffer capacity (16 KiB), matching Go `defaultWriterSize`.
+pub const DEFAULT_WRITER_SIZE: usize = 16 * 1024;
+
+/// Sentinel error matching Go `io.EOF` (0 bytes read before EOF in `io.ReadFull`).
+pub static ERR_EOF: LazyLock<Error> = LazyLock::new(|| errors::new("EOF"));
+
+/// Sentinel error matching Go `io.ErrUnexpectedEOF` (partial read before EOF in `io.ReadFull`).
+pub static ERR_UNEXPECTED_EOF: LazyLock<Error> = LazyLock::new(|| errors::new("unexpected EOF"));
+
+/// Sentinel error matching Go `net.Error` timeout (`i/o timeout`).
+///
+/// Part 2c can wrap this sentinel with address-formatted `read tcp <local>-><remote>: i/o timeout`
+/// for the `read packet timeout` log while [`is_timeout_error`] continues matching via
+/// `ERR_IO_TIMEOUT.equal(err)`.
+pub static ERR_IO_TIMEOUT: LazyLock<Error> = LazyLock::new(|| errors::new("i/o timeout"));
+
+/// Helper for reading and writing MySQL protocol packets over a [`BufferedReadConn`].
+pub struct PacketIO {
+    buf_read_conn: Option<Arc<BufferedReadConn>>,
+    buf_writer: Option<BufWriter<DynWrite>>,
+    read_timeout: Duration,
+    /// Maximum allowed logical packet payload size in `read_packet`.
+    max_allowed_packet: u64,
+    /// Accumulated payload bytes across multi-packet fragments of the current `read_packet`.
+    accumulated_length: u64,
+    compression_algorithm: isize,
+    sequence: Arc<AtomicU8>,
+    /// Per-connection shutdown token cancelled on `KILL CONNECTION` / `KillAllConnections`.
+    /// Never cancelled on `KILL QUERY`, so result-set packet frames are never torn.
+    conn_shutdown: Option<ChildToken>,
+}
+
+// glue: map std::io::Error into sentinel-preserving tidb_base::Error
+fn io_err_to_tidb(err: io::Error) -> Error {
+    match err.kind() {
+        io::ErrorKind::TimedOut => ERR_IO_TIMEOUT.share(),
+        io::ErrorKind::UnexpectedEof => ERR_UNEXPECTED_EOF.share(),
+        _ => errors::new(err.to_string()),
+    }
+}
+
+// glue: cancel an async I/O future on KILL CONNECTION without tearing KILL QUERY frames
+async fn io_with_shutdown<T, F>(shutdown: Option<&ChildToken>, fut: F) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    match shutdown {
+        Some(tok) => {
+            if tok.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout"));
+            }
+            tokio::select! {
+                biased;
+                () = tok.cancelled() => Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")),
+                res = fut => res,
+            }
+        }
+        None => fut.await,
+    }
+}
+
+// glue: apply optional read timeout (Duration::ZERO = wait forever) + conn_shutdown cancellation
+async fn read_with_timeout_and_shutdown<T, F>(
+    timeout: Duration,
+    shutdown: Option<&ChildToken>,
+    fut: F,
+) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    if timeout.is_zero() {
+        io_with_shutdown(shutdown, fut).await
+    } else {
+        let timed = async move {
+            tokio::time::timeout(timeout, fut)
+                .await
+                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "i/o timeout")))
+        };
+        io_with_shutdown(shutdown, timed).await
+    }
+}
+
+/// Returns `true` when `err` is the [`ERR_EOF`] sentinel (Go `io.EOF`).
+// glue: structured EOF error predicate
+pub fn is_eof_error(err: &Error) -> bool {
+    ERR_EOF.equal(err)
+}
+
+/// Returns `true` when `err` is the [`ERR_UNEXPECTED_EOF`] sentinel (Go `io.ErrUnexpectedEOF`).
+// glue: structured unexpected-EOF error predicate
+pub fn is_unexpected_eof_error(err: &Error) -> bool {
+    ERR_UNEXPECTED_EOF.equal(err)
+}
+
+/// Returns `true` when `err` is (or wraps) the [`ERR_IO_TIMEOUT`] sentinel (`io::ErrorKind::TimedOut`).
+// glue: structured timeout error predicate
+pub fn is_timeout_error(err: &Error) -> bool {
+    ERR_IO_TIMEOUT.equal(err)
+}
+
+impl PacketIO {
+    /// Creates a new [`PacketIO`] bound to `buf_read_conn` with default `max_allowed_packet`.
+    // go: NewPacketIO L1
+    pub fn new(buf_read_conn: Arc<BufferedReadConn>) -> Self {
+        let mut p = Self {
+            buf_read_conn: None,
+            buf_writer: None,
+            read_timeout: Duration::ZERO,
+            max_allowed_packet: DefMaxAllowedPacket,
+            accumulated_length: 0,
+            compression_algorithm: mysql::CompressionNone,
+            sequence: Arc::new(AtomicU8::new(0)),
+            conn_shutdown: None,
+        };
+        p.set_buffered_read_conn(buf_read_conn);
+        p.set_max_allowed_packet(DefMaxAllowedPacket);
+        p
+    }
+
+    /// Creates a [`PacketIO`] backed only by `buf_writer` (for unit tests).
+    // go: NewPacketIOForTest L1
+    pub fn new_for_test(buf_writer: BufWriter<DynWrite>) -> Self {
+        let mut p = Self {
+            buf_read_conn: None,
+            buf_writer: None,
+            read_timeout: Duration::ZERO,
+            max_allowed_packet: DefMaxAllowedPacket,
+            accumulated_length: 0,
+            compression_algorithm: mysql::CompressionNone,
+            sequence: Arc::new(AtomicU8::new(0)),
+            conn_shutdown: None,
+        };
+        p.set_buf_writer(buf_writer);
+        p
+    }
+
+    /// Attaches a per-connection shutdown token cancelled on `KILL CONNECTION` / `KillAllConnections`.
+    // glue: binds ConnControl::conn_shutdown to interrupt blocked network I/O
+    pub fn set_conn_shutdown(&mut self, token: Option<ChildToken>) {
+        self.conn_shutdown = token;
+    }
+
+    /// Returns the shared atomic sequence counter handle.
+    // glue: accessor for shared sequence counter
+    pub fn sequence_handle(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.sequence)
+    }
+
+    /// Returns the current packet sequence number.
+    // go: PacketIO.Sequence L1
+    pub fn sequence(&self) -> u8 {
+        self.sequence.load(Ordering::SeqCst)
+    }
+
+    /// Sets the current packet sequence number.
+    // go: PacketIO.SetSequence L1
+    pub fn set_sequence(&mut self, s: u8) {
+        self.sequence.store(s, Ordering::SeqCst);
+    }
+
+    /// Sets the underlying buffered writer.
+    // go: PacketIO.SetBufWriter L1
+    pub fn set_buf_writer(&mut self, buf_writer: BufWriter<DynWrite>) {
+        self.buf_writer = Some(buf_writer);
+    }
+
+    /// Replaces the writer wrapped inside the 16 KiB buffered writer.
+    // go: PacketIO.ResetBufWriter L1
+    pub fn reset_buf_writer(&mut self, writer: DynWrite) {
+        self.buf_writer = Some(BufWriter::with_capacity(DEFAULT_WRITER_SIZE, writer));
+    }
+
+    /// Binds a new [`BufferedReadConn`] and resets the 16 KiB write buffer onto its write half,
+    /// preserving the current packet sequence number.
+    // go: PacketIO.SetBufferedReadConn L1
+    pub fn set_buffered_read_conn(&mut self, buf_read_conn: Arc<BufferedReadConn>) {
+        if let Some(writer) = buf_read_conn.take_writer() {
+            self.buf_writer = Some(BufWriter::with_capacity(DEFAULT_WRITER_SIZE, writer));
+        }
+        self.buf_read_conn = Some(buf_read_conn);
+    }
+
+    /// Detaches the write half from the internal `BufWriter` and returns it back into the
+    /// bound [`BufferedReadConn`], enabling TLS upgrade rewind.
+    // glue: returns write half to BufferedReadConn before TLS upgrade
+    pub fn detach_writer_to_conn(&mut self) {
+        if let (Some(conn), Some(bw)) = (&self.buf_read_conn, self.buf_writer.take()) {
+            conn.put_writer(bw.into_inner());
+        }
+    }
+
+    /// Sets the per-packet read timeout (`Duration::ZERO` disables timeouts and waits indefinitely).
+    // go: PacketIO.SetReadTimeout L1
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read_timeout = timeout;
+    }
+
+    // go: PacketIO.readOnePacket L2 (compression reader path deferred to Part 2e; uses async tokio timeout + conn_shutdown cancellation)
+    async fn read_one_packet(&mut self) -> Result<Vec<u8>, Error> {
+        let Some(conn) = self.buf_read_conn.as_ref().map(Arc::clone) else {
+            return Err(errors::new("PacketIO has no BufferedReadConn"));
+        };
+
+        let mut header = [0u8; 4];
+        let got_header = read_with_timeout_and_shutdown(
+            self.read_timeout,
+            self.conn_shutdown.as_ref(),
+            conn.read_full_or_eof(&mut header),
+        )
+        .await
+        .map_err(io_err_to_tidb)?;
+        if !got_header {
+            return Err(ERR_EOF.share());
+        }
+
+        let length = (u32::from(header[0])
+            | (u32::from(header[1]) << 8)
+            | (u32::from(header[2]) << 16)) as usize;
+
+        let sequence = header[3];
+        let expected = self.sequence();
+        if sequence != expected {
+            let err = ErrInvalidSequence.gen_with_stack(
+                "invalid sequence, received %d while expecting %d",
+                go_args!(sequence, expected),
+            );
+            if self.compression_algorithm == mysql::CompressionNone {
+                return Err(err);
+            }
+            // To be compatible with MariaDB Connector/J 2.x,
+            // ignore sequence check and print a log when compression protocol is active.
+            terror::log(Some(&err));
+        }
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+
+        // Accumulated payload length exceeds the limit.
+        self.accumulated_length = self.accumulated_length.saturating_add(length as u64);
+        if self.accumulated_length > self.max_allowed_packet {
+            terror::log(Some(&*ErrNetPacketTooLarge));
+            return Err(ErrNetPacketTooLarge.clone());
+        }
+
+        let mut data = vec![0u8; length];
+        if length > 0 {
+            let got_body = read_with_timeout_and_shutdown(
+                self.read_timeout,
+                self.conn_shutdown.as_ref(),
+                conn.read_full_or_eof(&mut data),
+            )
+            .await
+            .map_err(io_err_to_tidb)?;
+            if !got_body {
+                // Match Go `io.ReadFull(r, data)`: EOF after 0 body bytes returns `io.EOF`,
+                // while EOF after 1..len body bytes returns `io.ErrUnexpectedEOF` above.
+                return Err(ERR_EOF.share());
+            }
+        }
+
+        Ok(data)
+    }
+
+    /// Sets the maximum allowed logical packet size in bytes.
+    // go: PacketIO.SetMaxAllowedPacket L1
+    pub fn set_max_allowed_packet(&mut self, max_allowed_packet: u64) {
+        self.max_allowed_packet = max_allowed_packet;
+    }
+
+    /// Returns the currently configured maximum allowed packet size in bytes.
+    // glue: accessor for tests and diagnostics
+    pub fn max_allowed_packet(&self) -> u64 {
+        self.max_allowed_packet
+    }
+
+    /// Reads one complete logical MySQL packet, reassembling multi-packet payloads (`0xffffff`).
+    // go: PacketIO.ReadPacket L1
+    pub async fn read_packet(&mut self) -> Result<Vec<u8>, Error> {
+        self.accumulated_length = 0;
+        let mut data = self.read_one_packet().await?;
+
+        let max_payload = mysql::MaxPayloadLen as usize;
+        if data.len() < max_payload {
+            tidb_metrics::packet_in(data.len());
+            return Ok(data);
+        }
+
+        // Handle multi-packet payload.
+        loop {
+            let buf = self.read_one_packet().await?;
+            let buf_len = buf.len();
+            data.extend_from_slice(&buf);
+            if buf_len < max_payload {
+                break;
+            }
+        }
+
+        tidb_metrics::packet_in(data.len());
+        Ok(data)
+    }
+
+    /// Writes a packet whose first 4 bytes are reserved for the MySQL packet header.
+    ///
+    /// Payloads of length `>= MaxPayloadLen` (`0xffffff`) are automatically split across
+    /// multiple packets, including a trailing 0-byte packet when the length is an exact multiple.
+    // go: PacketIO.WritePacket L2 (compression writer path deferred to Part 2e; honors conn_shutdown cancellation)
+    pub async fn write_packet(&mut self, data: &mut [u8]) -> Result<(), Error> {
+        debug_assert!(
+            data.len() >= 4,
+            "write_packet expects 4 reserved header bytes"
+        );
+        if data.len() < 4 {
+            return Err(mysql::ErrBadConn.clone());
+        }
+        let mut length = data.len() - 4;
+        tidb_metrics::packet_out(data.len());
+
+        let max_payload_len = mysql::MaxPayloadLen as usize;
+        let Some(writer) = self.buf_writer.as_mut() else {
+            return Err(mysql::ErrBadConn.clone());
+        };
+        let shutdown = self.conn_shutdown.as_ref();
+        let mut slice = data;
+
+        while length >= max_payload_len {
+            let seq = self.sequence.load(Ordering::SeqCst);
+            slice[3] = seq;
+            slice[0] = 0xff;
+            slice[1] = 0xff;
+            slice[2] = 0xff;
+
+            if io_with_shutdown(shutdown, writer.write_all(&slice[..4 + max_payload_len]))
+                .await
+                .is_err()
+            {
+                return Err(mysql::ErrBadConn.clone());
+            }
+            self.sequence.fetch_add(1, Ordering::SeqCst);
+            length -= max_payload_len;
+            slice = &mut slice[max_payload_len..];
+        }
+
+        let seq = self.sequence.load(Ordering::SeqCst);
+        slice[3] = seq;
+        slice[0] = (length & 0xff) as u8;
+        slice[1] = ((length >> 8) & 0xff) as u8;
+        slice[2] = ((length >> 16) & 0xff) as u8;
+
+        if let Err(io_err) = io_with_shutdown(shutdown, writer.write_all(slice)).await {
+            let err = io_err_to_tidb(io_err);
+            terror::log(Some(&err));
+            return Err(mysql::ErrBadConn.clone());
+        }
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Flushes buffered outgoing packets to the underlying network transport.
+    // go: PacketIO.Flush L2 (compression flush path deferred to Part 2e; honors conn_shutdown cancellation)
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        let Some(writer) = self.buf_writer.as_mut() else {
+            return Ok(());
+        };
+        io_with_shutdown(self.conn_shutdown.as_ref(), writer.flush())
+            .await
+            .map_err(io_err_to_tidb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn single_packet_roundtrip_and_sequence_mismatch() {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let mut client = PacketIO::new(BufferedReadConn::new(client_io));
+
+        let mut req = vec![
+            0,
+            0,
+            0,
+            0,
+            mysql::ComQuery,
+            b'S',
+            b'E',
+            b'L',
+            b'E',
+            b'C',
+            b'T',
+        ];
+        client.write_packet(&mut req).await.unwrap();
+        client.flush().await.unwrap();
+        assert_eq!(client.sequence(), 1);
+
+        let got = server.read_packet().await.unwrap();
+        assert_eq!(got, b"\x03SELECT");
+        assert_eq!(server.sequence(), 1);
+
+        // Wrong sequence must fail with ErrInvalidSequence (8052) and exact Go message.
+        client.set_sequence(9);
+        let mut bad = vec![0, 0, 0, 0, 0xaa];
+        client.write_packet(&mut bad).await.unwrap();
+        client.flush().await.unwrap();
+
+        let err = server.read_packet().await.expect_err("sequence mismatch");
+        assert_eq!(err.code(), tidb_base::errno::ErrInvalidSequence as isize);
+        assert_eq!(
+            err.to_string(),
+            "[server:8052]invalid sequence, received 9 while expecting 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_and_unexpected_eof_match_go_io_read_full() {
+        // 1. 0 bytes before EOF on header -> ERR_EOF.
+        let (server_io, client_io) = tokio::io::duplex(64);
+        drop(client_io);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let err = server.read_packet().await.unwrap_err();
+        assert!(is_eof_error(&err), "expected ERR_EOF, got {err}");
+        assert!(!is_unexpected_eof_error(&err));
+
+        // 2. Partial header (2 bytes) before EOF -> ERR_UNEXPECTED_EOF.
+        let (server_io, mut client_io) = tokio::io::duplex(64);
+        client_io.write_all(&[5, 0]).await.unwrap();
+        drop(client_io);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let err = server.read_packet().await.unwrap_err();
+        assert!(
+            is_unexpected_eof_error(&err),
+            "expected ERR_UNEXPECTED_EOF, got {err}"
+        );
+
+        // 3. Complete header (len=5) + 0 body bytes before EOF -> Go io.ReadFull returns io.EOF.
+        let (server_io, mut client_io) = tokio::io::duplex(64);
+        client_io.write_all(&[5, 0, 0, 0]).await.unwrap();
+        drop(client_io);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let err = server.read_packet().await.unwrap_err();
+        assert!(is_eof_error(&err), "expected ERR_EOF, got {err}");
+
+        // 4. Complete header (len=5) + 2 body bytes before EOF -> ERR_UNEXPECTED_EOF.
+        let (server_io, mut client_io) = tokio::io::duplex(64);
+        client_io
+            .write_all(&[5, 0, 0, 0, b'a', b'b'])
+            .await
+            .unwrap();
+        drop(client_io);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let err = server.read_packet().await.unwrap_err();
+        assert!(
+            is_unexpected_eof_error(&err),
+            "expected ERR_UNEXPECTED_EOF, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multipacket_exact_multiple_of_max_payload_emits_zero_length_trailer() {
+        let max_len = mysql::MaxPayloadLen as usize; // 0xffffff
+        // Exact multiple (1 * 0xffffff) MUST emit 2 wire frames: [0xffffff, seq=0] + [0, seq=1].
+        let (server_io, mut client_io) = tokio::io::duplex(256 * 1024);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let reader_task = tokio::spawn(async move {
+            let mut total_payload = 0usize;
+            let mut frames = Vec::new();
+            loop {
+                let mut hdr = [0u8; 4];
+                client_io.read_exact(&mut hdr).await.unwrap();
+                let len = (u32::from(hdr[0]) | (u32::from(hdr[1]) << 8) | (u32::from(hdr[2]) << 16))
+                    as usize;
+                let seq = hdr[3];
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    client_io.read_exact(&mut body).await.unwrap();
+                }
+                total_payload += len;
+                frames.push((len, seq));
+                if len < max_len {
+                    break;
+                }
+            }
+            (frames, total_payload)
+        });
+
+        let mut pkt = vec![0x5a_u8; 4 + max_len];
+        server.write_packet(&mut pkt).await.unwrap();
+        server.flush().await.unwrap();
+
+        let (frames, total) = reader_task.await.unwrap();
+        assert_eq!(frames, vec![(max_len, 0), (0, 1)]);
+        assert_eq!(total, max_len);
+        assert_eq!(server.sequence(), 2);
+    }
+
+    #[tokio::test]
+    async fn multipacket_reassembly_and_dynamic_max_allowed_packet() {
+        let max_len = mysql::MaxPayloadLen as usize;
+        let payload_len = max_len + 128;
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let mut client = PacketIO::new(BufferedReadConn::new(client_io));
+
+        let writer_task = tokio::spawn(async move {
+            let mut pkt = vec![0x33_u8; 4 + payload_len];
+            pkt[4] = 0x11;
+            pkt[4 + payload_len - 1] = 0x22;
+            client.write_packet(&mut pkt).await.unwrap();
+            client.flush().await.unwrap();
+            client
+        });
+
+        server.set_max_allowed_packet((payload_len + 16) as u64);
+        let got = server.read_packet().await.unwrap();
+        assert_eq!(got.len(), payload_len);
+        assert_eq!(got[0], 0x11);
+        assert_eq!(got[payload_len - 1], 0x22);
+        assert_eq!(server.sequence(), 2);
+
+        // Now lower max_allowed_packet dynamically and verify 1153 + exact message is returned immediately.
+        let mut client = writer_task.await.unwrap();
+        server.set_max_allowed_packet(64);
+        let mut big = vec![0x77_u8; 4 + 128];
+        client.write_packet(&mut big).await.unwrap();
+        client.flush().await.unwrap();
+
+        let err = server
+            .read_packet()
+            .await
+            .expect_err("must reject > max_allowed_packet");
+        assert_eq!(err.code(), tidb_base::errno::ErrNetPacketTooLarge as isize);
+        assert_eq!(
+            err.to_string(),
+            "[server:1153]Got a packet bigger than 'max_allowed_packet' bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_timeout_and_zero_infinite_and_conn_shutdown() {
+        let (server_io, mut client_io) = tokio::io::duplex(4096);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+
+        // Non-zero read timeout fires with structured ERR_IO_TIMEOUT sentinel.
+        server.set_read_timeout(Duration::from_millis(30));
+        let err = server.read_packet().await.expect_err("must time out");
+        assert!(is_timeout_error(&err), "expected ERR_IO_TIMEOUT, got {err}");
+
+        // Zero read timeout waits indefinitely until data arrives.
+        server.set_read_timeout(Duration::ZERO);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client_io
+                .write_all(&[2, 0, 0, 0, b'o', b'k'])
+                .await
+                .unwrap();
+            client_io
+        });
+        let data = server.read_packet().await.unwrap();
+        assert_eq!(data, b"ok");
+        let _client_io = writer.await.unwrap();
+
+        // conn_shutdown cancels a blocked read_packet immediately with ERR_IO_TIMEOUT.
+        let shutdown = ChildToken::new();
+        server.set_conn_shutdown(Some(shutdown.clone()));
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            shutdown.cancel();
+        });
+        let err = server
+            .read_packet()
+            .await
+            .expect_err("conn_shutdown must cancel read");
+        assert!(is_timeout_error(&err), "expected ERR_IO_TIMEOUT, got {err}");
+        cancel_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_writer_helpers_and_sequence_preservation_on_conn_replace() {
+        let (server_io, mut client_io) = tokio::io::duplex(4096);
+        let mut pkt = PacketIO::new_for_test(BufWriter::with_capacity(
+            DEFAULT_WRITER_SIZE,
+            Box::new(server_io),
+        ));
+        let mut msg = vec![0, 0, 0, 0, b'a', b'b'];
+        pkt.write_packet(&mut msg).await.unwrap();
+        pkt.flush().await.unwrap();
+        let mut wire = [0u8; 6];
+        client_io.read_exact(&mut wire).await.unwrap();
+        assert_eq!(&wire, &[2, 0, 0, 0, b'a', b'b']);
+        assert_eq!(pkt.sequence(), 1);
+
+        // Replacing BufferedReadConn preserves sequence number (used by TLS upgrade).
+        let (server_io2, mut client_io2) = tokio::io::duplex(4096);
+        pkt.set_buffered_read_conn(BufferedReadConn::new(server_io2));
+        assert_eq!(pkt.sequence(), 1);
+        let mut msg2 = vec![0, 0, 0, 0, b'c'];
+        pkt.write_packet(&mut msg2).await.unwrap();
+        pkt.flush().await.unwrap();
+        let mut wire2 = [0u8; 5];
+        client_io2.read_exact(&mut wire2).await.unwrap();
+        assert_eq!(&wire2, &[1, 0, 0, 1, b'c']);
+
+        // ResetBufWriter replaces writer cleanly.
+        let (server_io3, mut client_io3) = tokio::io::duplex(4096);
+        pkt.reset_buf_writer(Box::new(server_io3));
+        let mut msg3 = vec![0, 0, 0, 0, b'd'];
+        pkt.write_packet(&mut msg3).await.unwrap();
+        pkt.flush().await.unwrap();
+        let mut wire3 = [0u8; 5];
+        client_io3.read_exact(&mut wire3).await.unwrap();
+        assert_eq!(&wire3, &[1, 0, 0, 2, b'd']);
+    }
+}

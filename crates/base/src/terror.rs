@@ -346,6 +346,24 @@ fn get_mysql_error_code(e: &Error) -> u16 {
     e.code() as u16
 }
 
+/// Looks up a registered [`ErrClass`] owning `code` in the authoritative [`ErrClassToMySQLCodes`]
+/// registry (checking `ClassServer` first when a code belongs to `ClassServer`, then scanning the
+/// sorted registry).
+// glue: registry-backed reverse lookup for PoC SqlError -> normalized terror::Error bridge
+pub fn class_for_mysql_code(code: u16) -> Option<ErrClass> {
+    let target = code as isize;
+    if ErrClassToMySQLCodes
+        .get(&ClassServer)
+        .is_some_and(|codes| codes.binary_search(&target).is_ok())
+    {
+        return Some(ClassServer);
+    }
+    ErrClassToMySQLCodes
+        .iter()
+        .find(|(_, codes)| codes.binary_search(&target).is_ok())
+        .map(|(&class, _)| class)
+}
+
 /// ErrCritical is the critical error class.
 pub static ErrCritical: std::sync::LazyLock<Error> = std::sync::LazyLock::new(|| {
     ClassGlobal.new_std_err(

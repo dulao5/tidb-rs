@@ -5,7 +5,9 @@
 use std::sync::OnceLock;
 
 use crate::{
-    actions::{EOF, PROD_LEN, PROD_LHS, REDUCERS, StartT, V, take_start},
+    actions::{
+        EOF, PROD_LEN, PROD_LHS, REDUCERS, STMT_LIST_LHS, StartT, V, stmt_list_len, take_start,
+    },
     actions_rt::SrcText,
     ctx::Ctx,
     lexer::Tok,
@@ -93,11 +95,12 @@ impl Tables {
 }
 
 pub enum Outcome {
-    Ok(StartT),
-    /// No action for the token at this index of the token slice (`== len` for end of input).
-    Syntax {
-        tok_index: usize,
+    Ok {
+        stmts: StartT,
+        stmt_spans: Vec<Span>,
     },
+    /// No action for the token at this index of the token slice (`== len` for end of input).
+    Syntax { tok_index: usize },
     /// An action called `ctx.fail()` (goyacc `return 1`): parsing stopped right after that
     /// reduction. The error is in `ctx.errors`.
     Aborted,
@@ -109,6 +112,7 @@ pub struct Driver {
     states: Vec<u32>,
     vals: Vec<V>,
     spans: Vec<(u32, u32)>,
+    stmt_spans: Vec<Span>,
 }
 
 impl Driver {
@@ -121,9 +125,12 @@ impl Driver {
         self.states.clear();
         self.vals.clear();
         self.spans.clear();
+        self.stmt_spans.clear();
         self.states.push(t.start);
         let mut i = 0usize;
         let eof_pos = src.len() as u32;
+        // Mirrors Go `Scanner.stmtStartPos` (`pkg/parser/lexer.go:115-127`).
+        let mut stmt_start_pos = 0usize;
         loop {
             let (tid, ts, te) = match toks.get(i) {
                 Some(tk) => (tk.id, tk.start as u32, tk.end as u32),
@@ -159,7 +166,27 @@ impl Driver {
                         self.spans[len - 1].1 as usize,
                     )
                 };
+                let is_stmt_list = PROD_LHS[p] == STMT_LIST_LHS;
                 REDUCERS[p](&mut self.vals, &lx, span, ctx);
+                if is_stmt_list
+                    && let Some(top) = self.vals.last()
+                    && stmt_list_len(top) > self.stmt_spans.len()
+                {
+                    // Exact port of Go `Scanner.stmtText()` (`pkg/parser/lexer.go:115-127`,
+                    // invoked from `StatementList` actions at `parser.y:12481,12491`):
+                    // `te` is the reader offset right after the lookahead token (`';'` or EOF).
+                    let mut end_pos = te as usize;
+                    let bytes = src.as_bytes();
+                    if end_pos > 0 && bytes[end_pos - 1] == b'\n' {
+                        end_pos -= 1;
+                    }
+                    if stmt_start_pos < end_pos && bytes[stmt_start_pos] == b'\n' {
+                        stmt_start_pos += 1;
+                    }
+                    let start = stmt_start_pos.min(end_pos);
+                    self.stmt_spans.push(Span::new(start, end_pos));
+                    stmt_start_pos = end_pos;
+                }
                 self.spans.truncate(len - n);
                 self.spans.push((span.start() as u32, span.end() as u32));
                 self.states.truncate(self.states.len() - n);
@@ -169,7 +196,10 @@ impl Driver {
                     return Outcome::Aborted;
                 }
             } else if a == ACCEPT {
-                return Outcome::Ok(take_start(self.vals.pop().unwrap()));
+                return Outcome::Ok {
+                    stmts: take_start(self.vals.pop().unwrap()),
+                    stmt_spans: std::mem::take(&mut self.stmt_spans),
+                };
             } else {
                 return Outcome::Syntax { tok_index: i };
             }

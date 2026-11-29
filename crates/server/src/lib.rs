@@ -1,31 +1,35 @@
-//! Port of Go TiDB v8.5.8 `pkg/server` (block D03.1; N0 rank 16), part 1 (VS1 work item
-//! "result encoding and the prepared-statement protocol on the new stack"): what turns
-//! the new session's results into MySQL protocol packets and the binary parameters of
-//! `COM_STMT_EXECUTE` into values.
+//! Port of Go TiDB v8.5.8 `pkg/server` (block D03.1; N0 rank 16): MySQL wire transport,
+//! `BufferedReadConn`, `PacketIO`, async `IDriver` / `QueryCtx` / `PreparedStatement` /
+//! `ResultSet` traits, `TiDBDriver` / `TiDBContext`, `ClientConn` with streaming
+//! `writeResultSet`, connection ID allocation, session manager, and result/parameter encoding.
 //!
-//! - [`dump`]: length-encoded integers and strings, binary TIME / DATETIME
-//!   (`internal/dump`);
-//! - [`column`], [`convert`], [`result_encoder`]: column definitions, `DumpTextRow` /
-//!   `DumpBinaryRow`, `ConvertColumnInfo`, the result encoder for
-//!   `@@character_set_results` (`internal/column`);
-//! - [`util`]: `AppendFormatFloat`, length-encoded parsing, the input decoder
-//!   (`internal/util`);
-//! - [`params`]: `parseBinaryParams` (`conn_stmt_params.go`);
-//! - [`resultset`]: the result set over the session's result (`internal/resultset`);
-//! - [`conn`]: `writeResultSet` / `writeChunks` / `writeColumnInfo` into packet payloads;
-//! - [`server`]: `setSystemTimeZoneVariable` of the server start (`server.go`).
-//!
-//! The connection loop, handshake and authentication stay with the PoC
-//! (`tidb-mysql-protocol`) until part 2 (spec `specs/D03.1-server/spec.md`).
+//! - [`buffered_read_conn`]: buffered async stream with non-blocking `is_alive` probe
+//!   (`internal/util/buffered_read_conn.go`);
+//! - [`packetio`]: 16 KiB buffered packet framing, `0xffffff` splitting, dynamic
+//!   `max_allowed_packet`, read timeout, and `conn_shutdown` cancellation (`internal/packetio.go`);
+//! - [`err`]: `dbterror.ClassServer` error definitions (`err/error.go`);
+//! - [`driver`], [`driver_tidb`]: async driver/context/resultset traits and layered TiDB
+//!   session implementation (`driver.go`, `driver_tidb.go`);
+//! - [`conn`]: `ClientConn` transport, response packets, and streaming `writeResultSet`
+//!   (`conn.go`);
+//! - [`dump`], [`column`], [`convert`], [`result_encoder`], [`util`], [`params`],
+//!   [`resultset`]: MySQL protocol encoding and binary parameter parsing;
+//! - [`server`], [`session_mgr`], [`conn_id`]: server lifecycle, kill dispatch, and global
+//!   connection ID allocation.
 #![deny(unsafe_code)]
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`.
 #![warn(clippy::clone_on_ref_ptr)]
 
+pub mod buffered_read_conn;
 pub mod column;
 pub mod conn;
 pub mod conn_id;
 pub mod convert;
+pub mod driver;
+pub mod driver_tidb;
 pub mod dump;
+pub mod err;
+pub mod packetio;
 pub mod params;
 pub mod result_encoder;
 pub mod resultset;

@@ -197,12 +197,12 @@ pub(crate) async fn run<S, F>(
         mgr: mgr.clone(),
         conn_id: connection_id,
     };
-    let accepted = Instant::now();
+    let accepted_at = Instant::now();
     let io = PacketIo::new(MaybeTls::Plain(stream), config.max_allowed_packet);
-    let mut conn = match handshake(io, &peer, connection_id, config, factory).await {
-        Ok((mut io, (handler, capability, user))) => {
+    let accepted = match handshake(io, &peer, connection_id, config, factory).await {
+        Ok((mut io, accepted)) => {
             io.flush_counts();
-            let ctrl = handler.conn_control();
+            let ctrl = accepted.session.conn_control();
             if let Some(ctrl_ref) = &ctrl {
                 io.set_conn_shutdown(ctrl_ref.conn_shutdown.clone()).await;
             }
@@ -211,39 +211,27 @@ pub(crate) async fn run<S, F>(
             }
             Conn {
                 io,
-                capability,
-                handler,
+                capability: accepted.capability,
+                handler: accepted.session,
                 ctrl,
                 peer: peer.clone(),
-                user,
+                user: accepted.user,
                 last_sql: String::new(),
                 stmts: HashMap::new(),
                 next_stmt_id: 1,
                 started,
-                last_active: accepted,
+                last_active: accepted_at,
                 admission,
                 token: None,
                 status,
             }
         }
-        Err(HandshakeError::Eof) => {
-            tidb_base::log_debug!(
-                "EOF",
-                "conn" => connection_id,
-                "remote addr" => peer.as_str(),
-            );
-            return;
-        }
-        Err(HandshakeError::Other(e)) => {
-            tidb_base::log_warn!(
-                "Server.onConn handshake",
-                "conn" => connection_id,
-                "error" => e.as_str(),
-                "remote addr" => peer.as_str(),
-            );
+        Err(err) => {
+            log_handshake_error(connection_id, &peer, err);
             return;
         }
     };
+    let mut conn = accepted;
     tidb_base::log_debug!(
         "new connection",
         "conn" => connection_id,
@@ -333,12 +321,42 @@ impl Drop for ConnectionGauge {
     }
 }
 
+/// Boxed future type used by [`HandshakeIo`].
+pub type HandshakeFuture<'a, T> = futures::future::BoxFuture<'a, T>;
+
+/// Minimal packet transport abstraction allowing both legacy `PacketIo` and ported
+/// `tidb-server::ClientConn` (D03.1 Part 2a) to run the exact same Go-aligned handshake,
+/// authentication, `use_db`, and handshake-error logging path with zero code duplication.
+pub trait HandshakeIo: Send {
+    fn read_packet(&mut self) -> HandshakeFuture<'_, Result<Vec<u8>, PacketError>>;
+    fn write_packet<'a>(&'a mut self, payload: &'a [u8]) -> HandshakeFuture<'a, io::Result<()>>;
+    fn flush(&mut self) -> HandshakeFuture<'_, io::Result<()>>;
+    fn sequence(&self) -> u8;
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> HandshakeIo for PacketIo<S> {
+    fn read_packet(&mut self) -> futures::future::BoxFuture<'_, Result<Vec<u8>, PacketError>> {
+        Box::pin(PacketIo::read_packet(self))
+    }
+
+    fn write_packet<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+    ) -> futures::future::BoxFuture<'a, io::Result<()>> {
+        Box::pin(PacketIo::write_packet(self, payload))
+    }
+
+    fn flush(&mut self) -> futures::future::BoxFuture<'_, io::Result<()>> {
+        Box::pin(PacketIo::flush(self))
+    }
+
+    fn sequence(&self) -> u8 {
+        PacketIo::sequence(self)
+    }
+}
+
 /// Writes an ERR packet (`#` + SQLSTATE only for 4.1 clients).
-async fn write_err<S: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut PacketIo<S>,
-    capability: u32,
-    e: &SqlError,
-) -> io::Result<()> {
+async fn write_err<I: HandshakeIo>(io: &mut I, capability: u32, e: &SqlError) -> io::Result<()> {
     let mut b = Vec::with_capacity(16 + e.message.len());
     b.push(header::ERR);
     b.extend_from_slice(&e.code.to_le_bytes());
@@ -352,8 +370,8 @@ async fn write_err<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Sends a handshake ERR packet and logs write failures like Go `conn.go:324-327`.
-async fn write_handshake_err<S: AsyncRead + AsyncWrite + Unpin>(
-    io: &mut PacketIo<S>,
+async fn write_handshake_err<I: HandshakeIo>(
+    io: &mut I,
     capability: u32,
     connection_id: u64,
     e: &SqlError,
@@ -368,13 +386,82 @@ async fn write_handshake_err<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// The session, effective capability flags, and authenticated username.
-type Accepted<F> = (<F as SessionFactory>::Session, u32, String);
+/// Result of a completed MySQL handshake (including authentication, `open_session`, `use_db`,
+/// and the final `OK` packet).
+pub struct HandshakeAccepted<S> {
+    pub session: S,
+    pub capability: u32,
+    pub collation: u8,
+    pub user: String,
+    pub database: Option<String>,
+}
+
+type Accepted<F> = HandshakeAccepted<<F as SessionFactory>::Session>;
 
 /// Handshake failure classification matching Go `Server.onConn` (`server.go:702-712`).
 enum HandshakeError {
     Eof,
     Other(String),
+}
+
+fn log_handshake_error(connection_id: u64, peer: &str, err: HandshakeError) {
+    match err {
+        HandshakeError::Eof => {
+            tidb_base::log_debug!(
+                "EOF",
+                "conn" => connection_id,
+                "remote addr" => peer,
+            );
+        }
+        HandshakeError::Other(e) => {
+            tidb_base::log_warn!(
+                "Server.onConn handshake",
+                "conn" => connection_id,
+                "error" => e.as_str(),
+                "remote addr" => peer,
+            );
+        }
+    }
+}
+
+/// Runs the exact Go-aligned plain-TCP handshake, authentication, `open_session`, `use_db`, and
+/// `OK`/error packet & log sequence over any [`HandshakeIo`] transport (shared by `Server` and
+/// `--protocol-engine=server` until D03.1 Part 2b ports `ClientConn::handshake()`).
+pub async fn handshake_plain<I, F>(
+    io: &mut I,
+    peer: &str,
+    connection_id: u64,
+    config: &ServerConfig,
+    factory: &F,
+) -> Option<HandshakeAccepted<F::Session>>
+where
+    I: HandshakeIo,
+    F: SessionFactory,
+{
+    let mut plain_cfg = config.clone();
+    plain_cfg.tls = None;
+    match handshake_inner(io, peer, connection_id, &plain_cfg, factory).await {
+        Ok(Outcome::Done(accepted)) => {
+            tidb_base::log_debug!(
+                "new connection",
+                "conn" => connection_id,
+                "remoteAddr" => peer,
+            );
+            Some(accepted)
+        }
+        Ok(Outcome::Upgrade { .. }) => {
+            log_handshake_error(
+                connection_id,
+                peer,
+                HandshakeError::Other("TLS upgrade without TLS config".into()),
+            );
+            None
+        }
+        Err(err) => {
+            log_handshake_error(connection_id, peer, err);
+            None
+        }
+    }
 }
 
 impl From<io::Error> for HandshakeError {
@@ -411,7 +498,7 @@ async fn handshake<S, F>(
     factory: &F,
 ) -> Result<(PacketIo<MaybeTls<S>>, Accepted<F>), HandshakeError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
     F: SessionFactory,
 {
     let outcome = handshake_inner(&mut io, peer, connection_id, config, factory).await?;
@@ -482,15 +569,15 @@ enum Outcome<F: SessionFactory> {
 }
 
 /// Sends the initial handshake and handles the first client packet.
-async fn handshake_inner<S, F>(
-    io: &mut PacketIo<MaybeTls<S>>,
+async fn handshake_inner<I, F>(
+    io: &mut I,
     peer: &str,
     connection_id: u64,
     config: &ServerConfig,
     factory: &F,
 ) -> Result<Outcome<F>, HandshakeError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    I: HandshakeIo,
     F: SessionFactory,
 {
     let salt = generate_salt();
@@ -566,8 +653,8 @@ where
 
 /// Parses the handshake response, authenticates and opens the session.
 #[allow(clippy::too_many_arguments)]
-async fn authenticate<S, F>(
-    io: &mut PacketIo<MaybeTls<S>>,
+async fn authenticate<I, F>(
+    io: &mut I,
     data: &[u8],
     salt: &[u8; crate::auth::SALT_LEN],
     peer: &str,
@@ -577,7 +664,7 @@ async fn authenticate<S, F>(
     tls_cipher: Option<String>,
 ) -> Result<Accepted<F>, HandshakeError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    I: HandshakeIo,
     F: SessionFactory,
 {
     // Go pkg/server/conn.go:574-583: log malformed response / missing ClientProtocol41 before parse.
@@ -862,7 +949,13 @@ where
         );
         return Err(HandshakeError::from(e));
     }
-    Ok((handler, capability, resp.user))
+    Ok(HandshakeAccepted {
+        session: handler,
+        capability,
+        collation: resp.collation,
+        user: resp.user,
+        database: resp.database,
+    })
 }
 
 /// Go `pkg/types/datum.go:2445` `isPrintable`: valid UTF-8 with no Unicode control characters.
