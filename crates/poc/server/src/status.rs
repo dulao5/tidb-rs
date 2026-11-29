@@ -1004,7 +1004,14 @@ mod tests {
             handle.await.unwrap();
 
             let captured = String::from_utf8(sink.take()).unwrap();
-            let lines: Vec<String> = captured.lines().map(normalize_status_caller_line).collect();
+            // `tidb_log::init_logger_with_sinks` installs a process-global sink, so sibling
+            // `poc-server` binary tests running in parallel (e.g., `main.rs` lease-validation
+            // warnings) can emit unrelated lines into `sink`. Filter to `[status.rs:<line>]`.
+            let lines: Vec<String> = captured
+                .lines()
+                .map(normalize_status_caller_line)
+                .filter(|line| line.contains("[status.rs:<line>]"))
+                .collect();
             let (want_listen_field, want_accept_addr) = if expect_unspecified {
                 (
                     format!(r#"["listening on addr"=0.0.0.0:{port}]"#),
