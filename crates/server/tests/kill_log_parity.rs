@@ -7,12 +7,14 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
+use async_trait::async_trait;
 use parking_lot::Mutex;
 use tidb_base::Error;
 use tidb_base::config::LogConfig;
-use tidb_base::mysql::TypeLonglong;
+use tidb_base::mysql::{ComQuery, TypeLonglong};
+use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
 use tidb_infoschema::InfoSchemaV2;
 use tidb_kv::Context;
 use tidb_kv::key::Key;
@@ -29,8 +31,11 @@ use tidb_memory::sqlkiller::{
 };
 use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
+use tidb_parser::types::FieldType;
 use tidb_server::buffered_read_conn::BufferedReadConn;
+use tidb_server::column::Info;
 use tidb_server::conn::ClientConn;
+use tidb_server::driver::{QueryCtx, ResultSet as ServerResultSet};
 use tidb_server::driver_tidb::TiDBContext;
 use tidb_server::resultset::ResultSet;
 use tidb_server::session_mgr::ServerSessionManager;
@@ -318,6 +323,77 @@ fn normalize_panic_line(line: &str) -> String {
     format!("{head} [stack=\"<STACK>\"{tail}")
 }
 
+enum ScriptedOutcome {
+    PanicErr(Error),
+    PanicStr(&'static str),
+    ReturnNextErr(Error),
+}
+
+struct ScriptedResultSet {
+    cols: Vec<Info>,
+    field_types: Vec<FieldType>,
+    outcome: ScriptedOutcome,
+    closed: bool,
+}
+
+impl ScriptedResultSet {
+    fn new(outcome: ScriptedOutcome) -> Self {
+        let ft = tidb_types::field_type::new_field_type(TypeLonglong);
+        let col = Info {
+            name: "a".to_owned(),
+            org_name: "a".to_owned(),
+            tp: TypeLonglong,
+            ..Default::default()
+        };
+        Self {
+            cols: vec![col],
+            field_types: vec![ft],
+            outcome,
+            closed: false,
+        }
+    }
+}
+
+#[async_trait]
+impl ServerResultSet for ScriptedResultSet {
+    fn new_chunk(&mut self) -> Result<Chunk, Error> {
+        Ok(new_chunk_with_capacity(&self.field_types, 1))
+    }
+
+    async fn next(&mut self, _ctx: &mut dyn QueryCtx, _req: &mut Chunk) -> Result<(), Error> {
+        match &self.outcome {
+            ScriptedOutcome::PanicErr(err) => std::panic::panic_any(err.clone()),
+            ScriptedOutcome::PanicStr(msg) => panic!("{msg}"),
+            ScriptedOutcome::ReturnNextErr(err) => Err(err.clone()),
+        }
+    }
+
+    async fn finish(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn close(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.closed = true;
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn columns<'a>(&'a mut self, _ctx: &dyn QueryCtx) -> Result<&'a [Info], Error> {
+        Ok(&self.cols)
+    }
+
+    fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
+        Ok(self.field_types.clone())
+    }
+
+    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
+        Ok(false)
+    }
+}
+
 #[tokio::test]
 async fn server_kill_and_write_result_set_panic_logs_match_go_whole_line() {
     let sink = MemorySink::new();
@@ -422,7 +498,8 @@ async fn server_kill_and_write_result_set_panic_logs_match_go_whole_line() {
         let _ = code;
     }
 
-    // 2. Verify streaming ClientConn::write_result_set ERROR "write query result panic" across all 5 signals (conn.go:2364).
+    // 2. Verify streaming ClientConn::write_result_set ERROR "write query result panic" across
+    // real panics vs normal returned errors (conn.go:2349-2365).
     let hook: KillHook = Arc::new(Mutex::new(None));
     let store = Arc::new(MockStore(Arc::clone(&hook)));
     let mut se = Session::with_store(
@@ -444,8 +521,93 @@ async fn server_kill_and_write_result_set_panic_logs_match_go_whole_line() {
     cc.set_conn(BufferedReadConn::new(server_io));
     cc.set_ctx(Some(Box::new(TiDBContext::from_session(se))));
 
+    let sql = "SELECT a FROM test.t";
+    let mut last_pkt = Vec::with_capacity(1 + sql.len());
+    last_pkt.push(ComQuery);
+    last_pkt.extend_from_slice(sql.as_bytes());
+    cc.set_last_packet(last_pkt);
+
+    // 2a. Real panics: 1317/3024/8175/8176 are caught and emit exact Go ERROR line;
+    // 8253 and non-error panics are rethrown with ZERO log lines.
     for &(sig, _, _, _, code, err_text) in cases {
-        let sql = "SELECT a FROM test.t";
+        let _ = sink.take();
+        let panic_err = SqlKiller::error_for_signal(sig, 2_097_154).expect("valid kill signal");
+        let mut rs = ScriptedResultSet::new(ScriptedOutcome::PanicErr(panic_err));
+        if sig == RunawayQueryExceeded {
+            let outer = tidb_base::panic_guard::catch_unwind_future(
+                cc.write_result_set(&mut rs, false, 0, 0, None),
+            )
+            .await;
+            assert!(outer.is_err(), "8253 panic must be rethrown");
+            let lines: Vec<String> = String::from_utf8(sink.take())
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                lines,
+                Vec::<String>::new(),
+                "8253 rethrown panic must emit zero log lines"
+            );
+        } else {
+            let (retryable, res) = cc.write_result_set(&mut rs, false, 0, 0, None).await;
+            assert!(!retryable);
+            let err = res.expect_err("must recover runtime kill/oom panic as Err");
+            assert_eq!(err.code(), code as isize);
+            let lines: Vec<String> = String::from_utf8(sink.take())
+                .unwrap()
+                .lines()
+                .map(normalize_panic_line)
+                .collect();
+            assert_eq!(
+                lines,
+                vec![format!(
+                    "[ERROR] [conn.rs:<LINE>] [\"write query result panic\"] [conn=2097154] [session_alias=alias1] [lastSQL=\"SELECT a FROM test.t\"] [stack=\"<STACK>\"] [recover=\"{err_text}\"]"
+                )]
+            );
+        }
+    }
+
+    // Non-error panic is rethrown with ZERO log lines.
+    {
+        let _ = sink.take();
+        let mut rs = ScriptedResultSet::new(ScriptedOutcome::PanicStr("unexpected bug"));
+        let outer = tidb_base::panic_guard::catch_unwind_future(
+            cc.write_result_set(&mut rs, false, 0, 0, None),
+        )
+        .await;
+        assert!(outer.is_err(), "non-error panic must be rethrown");
+        let lines: Vec<String> = String::from_utf8(sink.take())
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines, Vec::<String>::new());
+    }
+
+    // 2b. Normal returned Err from rs.next() and rs.finish() must NEVER emit
+    // "write query result panic" (even for kill/oom codes).
+    for &(sig, _, _, _, code, err_text) in cases {
+        // Returned Err from rs.next(): retryable=true, zero log lines.
+        let _ = sink.take();
+        let next_err = SqlKiller::error_for_signal(sig, 2_097_154).expect("valid kill signal");
+        let mut next_rs = ScriptedResultSet::new(ScriptedOutcome::ReturnNextErr(next_err));
+        let (retryable, res) = cc.write_result_set(&mut next_rs, false, 0, 0, None).await;
+        assert!(retryable);
+        assert_eq!(res.expect_err("returned next err").code(), code as isize);
+        let lines: Vec<String> = String::from_utf8(sink.take())
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            Vec::<String>::new(),
+            "normal returned Err from rs.next() must emit zero log lines"
+        );
+
+        // Returned Err from rs.finish() / Response::close(): retryable=false, ONLY
+        // "kill initiated" (no "write query result panic").
         let stmt = tidb_parser::parse(sql, &Default::default())
             .unwrap()
             .stmts
@@ -463,33 +625,30 @@ async fn server_kill_and_write_result_set_panic_logs_match_go_whole_line() {
         let killer = cc.get_ctx().unwrap().sql_killer();
         *hook.lock() = Some((Arc::clone(&killer), sig));
         let _ = sink.take();
-        let (_retryable, res) = cc.write_result_set(&mut rs, false, 0, 0, None).await;
-        let err = res.expect_err("must report runtime kill/oom/runaway error");
+        let (retryable, res) = cc.write_result_set(&mut rs, false, 0, 0, None).await;
+        assert!(!retryable);
+        let err = res.expect_err("must report finish error");
         assert_eq!(err.code(), code as isize);
-        let raw_logs = String::from_utf8(sink.take()).unwrap();
-        let panic_lines: Vec<String> = raw_logs
+        let lines: Vec<String> = String::from_utf8(sink.take())
+            .unwrap()
             .lines()
-            .filter(|l| l.contains("write query result panic"))
-            .map(normalize_panic_line)
+            .map(normalize_caller)
             .collect();
-        if sig == RunawayQueryExceeded {
-            assert!(
-                panic_lines.is_empty(),
-                "8253 must not emit write query result panic, got {panic_lines:?}"
-            );
-        } else {
-            assert_eq!(
-                panic_lines,
-                vec![format!(
-                    "[ERROR] [conn.rs:<LINE>] [\"write query result panic\"] [conn=2097154] [session_alias=alias1] [lastSQL=\"SELECT a FROM test.t\"] [stack=\"<STACK>\"] [recover=\"{err_text}\"]"
-                )]
-            );
-        }
+        assert_eq!(
+            lines,
+            vec![
+                format!(
+                    "[WARN] [sqlkiller.rs:<LINE>] [\"kill initiated\"] [\"connection ID\"=2097154] [reason=\"{err_text}\"]"
+                ),
+                "[WARN] [adapter.rs:<LINE>] [\"kill, this SQL might be stuck in the network stack while writing packets to the client.\"] [\"connection ID\"=2097154]"
+                    .to_owned(),
+            ],
+            "normal returned Err from rs.finish() must NOT emit write query result panic"
+        );
         tidb_server::driver::ResultSet::close(&mut rs, cc.get_ctx_mut().unwrap())
             .await
             .unwrap();
         killer.reset();
         let _ = sink.take();
-        let _ = AtomicBool::new(false).load(Ordering::SeqCst);
     }
 }

@@ -6,8 +6,8 @@
 
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use tidb_base::{Error, errors, go_args, mysql, terror};
@@ -20,6 +20,19 @@ use crate::err::{ErrInvalidSequence, ErrNetPacketTooLarge};
 
 /// Default write buffer capacity (16 KiB), matching Go `defaultWriterSize`.
 pub const DEFAULT_WRITER_SIZE: usize = 16 * 1024;
+
+/// Sentinel error matching Go `io.EOF` (0 bytes read before EOF in `io.ReadFull`).
+pub static ERR_EOF: LazyLock<Error> = LazyLock::new(|| errors::new("EOF"));
+
+/// Sentinel error matching Go `io.ErrUnexpectedEOF` (partial read before EOF in `io.ReadFull`).
+pub static ERR_UNEXPECTED_EOF: LazyLock<Error> = LazyLock::new(|| errors::new("unexpected EOF"));
+
+/// Sentinel error matching Go `net.Error` timeout (`i/o timeout`).
+///
+/// Part 2c can wrap this sentinel with address-formatted `read tcp <local>-><remote>: i/o timeout`
+/// for the `read packet timeout` log while [`is_timeout_error`] continues matching via
+/// `ERR_IO_TIMEOUT.equal(err)`.
+pub static ERR_IO_TIMEOUT: LazyLock<Error> = LazyLock::new(|| errors::new("i/o timeout"));
 
 /// Helper for reading and writing MySQL protocol packets over a [`BufferedReadConn`].
 pub struct PacketIO {
@@ -35,6 +48,15 @@ pub struct PacketIO {
     /// Per-connection shutdown token cancelled on `KILL CONNECTION` / `KillAllConnections`.
     /// Never cancelled on `KILL QUERY`, so result-set packet frames are never torn.
     conn_shutdown: Option<ChildToken>,
+}
+
+// glue: map std::io::Error into sentinel-preserving tidb_base::Error
+fn io_err_to_tidb(err: io::Error) -> Error {
+    match err.kind() {
+        io::ErrorKind::TimedOut => ERR_IO_TIMEOUT.share(),
+        io::ErrorKind::UnexpectedEof => ERR_UNEXPECTED_EOF.share(),
+        _ => errors::new(err.to_string()),
+    }
 }
 
 // glue: cancel an async I/O future on KILL CONNECTION without tearing KILL QUERY frames
@@ -78,10 +100,22 @@ where
     }
 }
 
-/// Returns `true` when `err` represents a clean connection EOF (Go `io.EOF`).
-// glue: clean EOF detection for connection loop / handshake error handling
+/// Returns `true` when `err` is the [`ERR_EOF`] sentinel (Go `io.EOF`).
+// glue: structured EOF error predicate
 pub fn is_eof_error(err: &Error) -> bool {
-    err.to_string() == "EOF"
+    ERR_EOF.equal(err)
+}
+
+/// Returns `true` when `err` is the [`ERR_UNEXPECTED_EOF`] sentinel (Go `io.ErrUnexpectedEOF`).
+// glue: structured unexpected-EOF error predicate
+pub fn is_unexpected_eof_error(err: &Error) -> bool {
+    ERR_UNEXPECTED_EOF.equal(err)
+}
+
+/// Returns `true` when `err` is (or wraps) the [`ERR_IO_TIMEOUT`] sentinel (`io::ErrorKind::TimedOut`).
+// glue: structured timeout error predicate
+pub fn is_timeout_error(err: &Error) -> bool {
+    ERR_IO_TIMEOUT.equal(err)
 }
 
 impl PacketIO {
@@ -194,9 +228,9 @@ impl PacketIO {
             conn.read_full_or_eof(&mut header),
         )
         .await
-        .map_err(|e| errors::new(e.to_string()))?;
+        .map_err(io_err_to_tidb)?;
         if !got_header {
-            return Err(errors::new("EOF"));
+            return Err(ERR_EOF.share());
         }
 
         let length = (u32::from(header[0])
@@ -234,9 +268,11 @@ impl PacketIO {
                 conn.read_full_or_eof(&mut data),
             )
             .await
-            .map_err(|e| errors::new(e.to_string()))?;
+            .map_err(io_err_to_tidb)?;
             if !got_body {
-                return Err(errors::new("unexpected EOF"));
+                // Match Go `io.ReadFull(r, data)`: EOF after 0 body bytes returns `io.EOF`,
+                // while EOF after 1..len body bytes returns `io.ErrUnexpectedEOF` above.
+                return Err(ERR_EOF.share());
             }
         }
 
@@ -329,7 +365,7 @@ impl PacketIO {
         slice[2] = ((length >> 16) & 0xff) as u8;
 
         if let Err(io_err) = io_with_shutdown(shutdown, writer.write_all(slice)).await {
-            let err = errors::new(io_err.to_string());
+            let err = io_err_to_tidb(io_err);
             terror::log(Some(&err));
             return Err(mysql::ErrBadConn.clone());
         }
@@ -345,7 +381,7 @@ impl PacketIO {
         };
         io_with_shutdown(self.conn_shutdown.as_ref(), writer.flush())
             .await
-            .map_err(|e| errors::new(e.to_string()))
+            .map_err(io_err_to_tidb)
     }
 }
 
@@ -381,7 +417,7 @@ mod tests {
         assert_eq!(got, b"\x03SELECT");
         assert_eq!(server.sequence(), 1);
 
-        // Wrong sequence must fail with ErrInvalidSequence (8052).
+        // Wrong sequence must fail with ErrInvalidSequence (8052) and exact Go message.
         client.set_sequence(9);
         let mut bad = vec![0, 0, 0, 0, 0xaa];
         client.write_packet(&mut bad).await.unwrap();
@@ -389,6 +425,54 @@ mod tests {
 
         let err = server.read_packet().await.expect_err("sequence mismatch");
         assert_eq!(err.code(), tidb_base::errno::ErrInvalidSequence as isize);
+        assert_eq!(
+            err.to_string(),
+            "[server:8052]invalid sequence, received 9 while expecting 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_and_unexpected_eof_match_go_io_read_full() {
+        // 1. 0 bytes before EOF on header -> ERR_EOF.
+        let (server_io, client_io) = tokio::io::duplex(64);
+        drop(client_io);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let err = server.read_packet().await.unwrap_err();
+        assert!(is_eof_error(&err), "expected ERR_EOF, got {err}");
+        assert!(!is_unexpected_eof_error(&err));
+
+        // 2. Partial header (2 bytes) before EOF -> ERR_UNEXPECTED_EOF.
+        let (server_io, mut client_io) = tokio::io::duplex(64);
+        client_io.write_all(&[5, 0]).await.unwrap();
+        drop(client_io);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let err = server.read_packet().await.unwrap_err();
+        assert!(
+            is_unexpected_eof_error(&err),
+            "expected ERR_UNEXPECTED_EOF, got {err}"
+        );
+
+        // 3. Complete header (len=5) + 0 body bytes before EOF -> Go io.ReadFull returns io.EOF.
+        let (server_io, mut client_io) = tokio::io::duplex(64);
+        client_io.write_all(&[5, 0, 0, 0]).await.unwrap();
+        drop(client_io);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let err = server.read_packet().await.unwrap_err();
+        assert!(is_eof_error(&err), "expected ERR_EOF, got {err}");
+
+        // 4. Complete header (len=5) + 2 body bytes before EOF -> ERR_UNEXPECTED_EOF.
+        let (server_io, mut client_io) = tokio::io::duplex(64);
+        client_io
+            .write_all(&[5, 0, 0, 0, b'a', b'b'])
+            .await
+            .unwrap();
+        drop(client_io);
+        let mut server = PacketIO::new(BufferedReadConn::new(server_io));
+        let err = server.read_packet().await.unwrap_err();
+        assert!(
+            is_unexpected_eof_error(&err),
+            "expected ERR_UNEXPECTED_EOF, got {err}"
+        );
     }
 
     #[tokio::test]
@@ -453,7 +537,7 @@ mod tests {
         assert_eq!(got[payload_len - 1], 0x22);
         assert_eq!(server.sequence(), 2);
 
-        // Now lower max_allowed_packet dynamically and verify 1153 is returned immediately.
+        // Now lower max_allowed_packet dynamically and verify 1153 + exact message is returned immediately.
         let mut client = writer_task.await.unwrap();
         server.set_max_allowed_packet(64);
         let mut big = vec![0x77_u8; 4 + 128];
@@ -465,6 +549,10 @@ mod tests {
             .await
             .expect_err("must reject > max_allowed_packet");
         assert_eq!(err.code(), tidb_base::errno::ErrNetPacketTooLarge as isize);
+        assert_eq!(
+            err.to_string(),
+            "[server:1153]Got a packet bigger than 'max_allowed_packet' bytes"
+        );
     }
 
     #[tokio::test]
@@ -472,10 +560,10 @@ mod tests {
         let (server_io, mut client_io) = tokio::io::duplex(4096);
         let mut server = PacketIO::new(BufferedReadConn::new(server_io));
 
-        // Non-zero read timeout fires when peer sends nothing.
+        // Non-zero read timeout fires with structured ERR_IO_TIMEOUT sentinel.
         server.set_read_timeout(Duration::from_millis(30));
         let err = server.read_packet().await.expect_err("must time out");
-        assert!(err.to_string().contains("i/o timeout"), "got: {err}");
+        assert!(is_timeout_error(&err), "expected ERR_IO_TIMEOUT, got {err}");
 
         // Zero read timeout waits indefinitely until data arrives.
         server.set_read_timeout(Duration::ZERO);
@@ -491,7 +579,7 @@ mod tests {
         assert_eq!(data, b"ok");
         let _client_io = writer.await.unwrap();
 
-        // conn_shutdown cancels a blocked read_packet immediately.
+        // conn_shutdown cancels a blocked read_packet immediately with ERR_IO_TIMEOUT.
         let shutdown = ChildToken::new();
         server.set_conn_shutdown(Some(shutdown.clone()));
         let cancel_task = tokio::spawn(async move {
@@ -502,7 +590,7 @@ mod tests {
             .read_packet()
             .await
             .expect_err("conn_shutdown must cancel read");
-        assert!(err.to_string().contains("i/o timeout"), "got: {err}");
+        assert!(is_timeout_error(&err), "expected ERR_IO_TIMEOUT, got {err}");
         cancel_task.await.unwrap();
     }
 

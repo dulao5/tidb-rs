@@ -16,7 +16,6 @@ use tidb_memory::sqlkiller::{
     ServerMemoryExceeded, SqlKiller,
 };
 use tidb_parser::types::FieldType;
-use tidb_runtime::cancel::ChildToken;
 use tidb_server::buffered_read_conn::BufferedReadConn;
 use tidb_server::column::Info;
 use tidb_server::conn::{
@@ -25,7 +24,9 @@ use tidb_server::conn::{
 };
 use tidb_server::driver::{QueryCtx, ResultSet as ServerResultSet};
 use tidb_server::driver_tidb::TiDBContext;
+use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
 use tidb_session::{Dialect, Session};
+use tidb_sessionctx::session_mgr::SessionManager;
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -249,37 +250,107 @@ async fn streaming_write_result_set_over_16_mib_sends_first_packets_before_later
 }
 
 #[tokio::test]
+async fn streaming_single_row_over_16_mib_splits_and_reassembles_0xffffff_packets() {
+    // Single row > MaxPayloadLen (0xffffff = 16_777_215 bytes) must split across multiple
+    // MySQL packets on the wire and reassemble identically end-to-end through ClientConn.
+    let row_bytes = (mysql::MaxPayloadLen as usize) + 4096;
+    let gate_release = Arc::new(Notify::new());
+    let (server_io, mut client_io) = tokio::io::duplex(256 * 1024);
+
+    let mut cc = ClientConn::new(102);
+    cc.set_capability(ClientProtocol41 | ClientDeprecateEOF);
+    cc.set_conn(BufferedReadConn::new(server_io));
+    cc.set_ctx(Some(Box::new(new_tidb_ctx(102))));
+
+    let mut rs = StreamingBarrierResultSet::new(1, 1, row_bytes, 99, gate_release);
+
+    let client_task = tokio::spawn(async move {
+        let (seq0, body0) = read_wire_packet(&mut client_io).await.unwrap();
+        assert_eq!(seq0, 0);
+        assert_eq!(body0, vec![1]);
+
+        let (seq1, _col_def) = read_wire_packet(&mut client_io).await.unwrap();
+        assert_eq!(seq1, 1);
+
+        // First segment of the >16 MiB row must be exactly MaxPayloadLen (0xffffff).
+        let (seq2, seg1) = read_wire_packet(&mut client_io).await.unwrap();
+        assert_eq!(seq2, 2);
+        assert_eq!(seg1.len(), mysql::MaxPayloadLen as usize);
+
+        // Second segment carries the remaining bytes (< 0xffffff).
+        let (seq3, seg2) = read_wire_packet(&mut client_io).await.unwrap();
+        assert_eq!(seq3, 3);
+        assert!(seg2.len() < mysql::MaxPayloadLen as usize);
+
+        let (seq4, eof) = read_wire_packet(&mut client_io).await.unwrap();
+        assert_eq!(seq4, 4);
+        assert_eq!(eof[0], mysql::EOFHeader);
+
+        // Reassemble and verify length-encoded string header + payload bytes.
+        let mut full = Vec::with_capacity(seg1.len() + seg2.len());
+        full.extend_from_slice(&seg1);
+        full.extend_from_slice(&seg2);
+        // For length >= 16 MiB (0x0100_0000), length-encoded int is 0xfe + 8-byte LE u64.
+        assert_eq!(full[0], 0xfe);
+        let decoded_len = u64::from_le_bytes(full[1..9].try_into().unwrap()) as usize;
+        assert_eq!(decoded_len, row_bytes);
+        let payload = &full[9..];
+        assert_eq!(payload.len(), row_bytes);
+        assert!(payload.iter().all(|&b| b == b'X'));
+    });
+
+    let (retryable, res) = cc
+        .write_result_set(&mut rs, false, ServerStatusAutocommit, 0, None)
+        .await;
+    assert!(!retryable);
+    res.expect("single row > 16 MiB write_result_set must succeed");
+    client_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn kill_query_during_write_result_set_exits_at_packet_boundary_without_tearing_frames() {
     let gate_release = Arc::new(Notify::new());
     let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
-    let conn_shutdown = ChildToken::new();
-    let finish_cancel = Arc::new(ChildToken::new());
 
-    let mut cc = ClientConn::new(202);
+    let mgr = ServerSessionManager::new_standalone();
+    let conn_id = mgr.next_conn_id();
+    let tidb_ctx = new_tidb_ctx(conn_id);
+    let killer = tidb_ctx.sql_killer();
+    let ctrl = ConnControl::from_parts(
+        conn_id,
+        Arc::clone(&killer),
+        tidb_runtime::cancel::KillCancel::with_conn_id(
+            killer.signal_handle(),
+            killer.conn_id_handle(),
+        ),
+        Arc::new(arc_swap::ArcSwapOption::empty()),
+    );
+    mgr.register_conn(Arc::clone(&ctrl));
+    let finish_cancel = ctrl.install_finish_cancel();
+
+    let mut cc = ClientConn::new(conn_id);
     cc.set_capability(ClientProtocol41 | ClientDeprecateEOF);
-    cc.set_conn_shutdown(Some(conn_shutdown.clone()));
+    cc.set_conn_shutdown(Some(ctrl.conn_shutdown.clone()));
     cc.set_finish_cancel(Some(Arc::clone(&finish_cancel)));
     cc.set_conn(BufferedReadConn::new(server_io));
-    cc.set_ctx(Some(Box::new(new_tidb_ctx(202))));
+    cc.set_ctx(Some(Box::new(tidb_ctx)));
 
-    let killer = cc.get_ctx().unwrap().sql_killer();
-    // Gate at chunk #3; client reads first 20 rows then triggers KILL QUERY + unblocks gate.
+    // Gate at chunk #3; client reads first 20 packets then fires ServerSessionManager::kill
+    // (KILL QUERY) and unblocks gate.
     let mut rs = StreamingBarrierResultSet::new(10, 16, 4096, 3, Arc::clone(&gate_release));
 
-    let killer_c = Arc::clone(&killer);
-    let fc_c = Arc::clone(&finish_cancel);
+    let mgr_c = Arc::clone(&mgr);
     let gate_c = Arc::clone(&gate_release);
     let client_task = tokio::spawn(async move {
         let mut expected_seq = 0u8;
         let mut packets = 0usize;
-        // Read column count + col def + some rows, then fire KILL QUERY.
+        // Read column count + col def + some rows, then fire ServerSessionManager::kill.
         while let Ok((seq, body)) = read_wire_packet(&mut client_io).await {
             assert_eq!(seq, expected_seq, "packet sequence must never skip or tear");
             expected_seq = expected_seq.wrapping_add(1);
             packets += 1;
             if packets == 20 {
-                killer_c.send_kill_signal(QueryInterrupted);
-                fc_c.cancel();
+                mgr_c.kill(conn_id, true, false, false);
                 gate_c.notify_one();
             }
             if body.first() == Some(&mysql::ErrHeader) {
@@ -300,13 +371,80 @@ async fn kill_query_during_write_result_set_exits_at_packet_boundary_without_tea
 
     // KILL QUERY must NOT cancel conn_shutdown, so writing the ERR packet afterwards works
     // cleanly on the exact next packet boundary with unbroken framing!
-    assert!(!conn_shutdown.is_cancelled());
+    assert!(!ctrl.conn_shutdown.is_cancelled());
+    assert!(finish_cancel.is_cancelled());
     cc.write_error(&err, None).await.unwrap();
     drop(cc);
 
     let (packets, err_code) = client_task.await.unwrap();
     assert!(packets >= 20, "expected >=20 intact frames before kill");
     assert_eq!(err_code, Some(errno::ErrQueryInterrupted));
+    mgr.unregister_conn(conn_id);
+}
+
+#[tokio::test]
+async fn set_finish_func_cancels_write_result_set_via_finish_result_set_and_clears_on_drop() {
+    let gate_release = Arc::new(Notify::new());
+    let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+
+    // Do NOT set a manual finish_cancel token on ClientConn: prove ClientConn::write_result_set
+    // wires SqlKiller::set_finish_func / clear_finish_func itself!
+    let mut cc = ClientConn::new(203);
+    cc.set_capability(ClientProtocol41 | ClientDeprecateEOF);
+    cc.set_conn(BufferedReadConn::new(server_io));
+    cc.set_ctx(Some(Box::new(new_tidb_ctx(203))));
+
+    let killer = cc.get_ctx().unwrap().sql_killer();
+    // 6 chunks * 4 rows * 4096 B: first 2 chunks (32 KiB) exceed PacketIO's 16 KiB write buffer
+    // so client receives >=6 packets before producer blocks at chunk #2.
+    let mut rs = StreamingBarrierResultSet::new(6, 4, 4096, 2, Arc::clone(&gate_release));
+
+    let killer_c = Arc::clone(&killer);
+    let gate_c = Arc::clone(&gate_release);
+    let client_task = tokio::spawn(async move {
+        let mut packets = 0usize;
+        while let Ok((_seq, _body)) = read_wire_packet(&mut client_io).await {
+            packets += 1;
+            if packets == 6 {
+                // Trigger ONLY SqlKiller::finish_result_set() (no signal stored).
+                killer_c.finish_result_set();
+                gate_c.notify_one();
+            }
+        }
+        packets
+    });
+
+    let (retryable, res) = cc
+        .write_result_set(&mut rs, false, ServerStatusAutocommit, 0, None)
+        .await;
+    assert!(!retryable);
+    let err = res.expect_err("finish_result_set callback must cancel write_result_set");
+    assert_eq!(err.code(), errno::ErrQueryInterrupted as isize);
+
+    // Guard must have cleared finish_func on exit so subsequent finish_result_set() is a no-op
+    // and next write_result_set succeeds cleanly.
+    killer.finish_result_set();
+    assert!(!killer.in_write_result_set.load(Ordering::SeqCst));
+    drop(cc);
+    let _ = client_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn cursor_fetch_returns_d031_blocked_stub_error() {
+    let (server_io, _client_io) = tokio::io::duplex(4096);
+    let mut cc = ClientConn::new(204);
+    cc.set_conn(BufferedReadConn::new(server_io));
+    cc.set_ctx(Some(Box::new(new_tidb_ctx(204))));
+    let mut rs = ScriptedResultSet::new(NextBehavior::ReturnErr {
+        fail_on_call: 99,
+        err: tidb_base::errors::new("unused"),
+    });
+    let (retryable, res) = cc
+        .write_result_set(&mut rs, true, mysql::ServerStatusCursorExists, 10, None)
+        .await;
+    assert!(!retryable);
+    let err = res.expect_err("cursor fetch must return blocked stub error");
+    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D03.1"));
 }
 
 enum NextBehavior {
@@ -511,9 +649,10 @@ async fn client_conn_dynamic_max_allowed_packet_status_cas_and_response_packets(
     );
 
     // String() and GetLastStmtInConn formatting.
-    assert!(cc.conn_string().contains("id:505"));
-    assert!(cc.conn_string().contains("addr:127.0.0.1:50000"));
-    assert!(cc.conn_string().contains("user:root"));
+    assert_eq!(
+        cc.conn_string(),
+        "id:505, addr:127.0.0.1:50000 status:10, collation:utf8mb4_bin, user:root"
+    );
     cc.set_last_packet(b"\x03SELECT 1".to_vec());
     assert_eq!(GetLastStmtInConn::new(&cc).format(), "SELECT 1");
 

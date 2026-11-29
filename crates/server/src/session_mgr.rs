@@ -87,6 +87,28 @@ impl ConnControl {
         })
     }
 
+    /// Creates a [`ConnControl`] bound to an existing `Session`'s `killer`, wiring `KillCancel`
+    /// notifications and an empty `process_info` slot.
+    // glue: wraps an existing session SqlKiller for ServerSessionManager registration
+    pub fn from_killer(conn_id: u64, killer: Arc<SqlKiller>) -> Arc<Self> {
+        killer.conn_id.store(conn_id, Ordering::SeqCst);
+        let kill_cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
+        {
+            let notify = kill_cancel.clone();
+            killer.set_on_kill(Some(Box::new(move || notify.notify())));
+        }
+        {
+            let notify = kill_cancel.clone();
+            killer.set_on_reset(Some(Box::new(move || notify.on_reset())));
+        }
+        Self::from_parts(
+            conn_id,
+            killer,
+            kill_cancel,
+            Arc::new(ArcSwapOption::empty()),
+        )
+    }
+
     /// Replaces the per-statement `finish_cancel` child token and returns the installed token.
     // glue: per-statement finish cancellation token installation
     pub fn install_finish_cancel(&self) -> Arc<ChildToken> {

@@ -13,8 +13,8 @@ use tidb_base::mysql::SQLMode;
 use tidb_chunk::chunk::Chunk;
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
+use tidb_parser::ParseOptions;
 use tidb_parser::types::FieldType;
-use tidb_parser::{ParseError, ParseOptions};
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
@@ -161,27 +161,6 @@ impl TiDBContext {
     }
 }
 
-// glue: format tidb_parser::ParseError into a MySQL 1064/semantic tidb_base::Error
-fn format_parse_error(sql: &str, err: ParseError) -> Error {
-    match err {
-        ParseError::Syntax { pos, .. } | ParseError::Lex { pos, .. } => {
-            let safe_pos = pos.min(sql.len());
-            let line = sql[..safe_pos].matches('\n').count() + 1;
-            let near: String = sql.get(safe_pos..).unwrap_or("").chars().take(80).collect();
-            let msg = format!(
-                "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {pos} near \"{near}\" "
-            );
-            tidb_base::terror::ClassParser.synthesize(tidb_base::errno::ErrParse, msg)
-        }
-        ParseError::Semantic(d) if d.code != 0 => {
-            tidb_base::terror::ClassParser.synthesize(d.code, d.msg)
-        }
-        ParseError::Semantic(d) => {
-            tidb_base::terror::ClassParser.synthesize(tidb_base::errno::ErrParse, d.msg)
-        }
-    }
-}
-
 #[async_trait]
 impl QueryCtx for TiDBContext {
     // glue: QueryCtx.status
@@ -232,11 +211,6 @@ impl QueryCtx for TiDBContext {
     // glue: QueryCtx.enable_redact_log
     fn enable_redact_log(&self) -> String {
         self.session.vars().enable_redact_log.clone()
-    }
-
-    // glue: QueryCtx.original_sql
-    fn original_sql(&self) -> String {
-        self.session.vars().stmt_ctx().original_sql.clone()
     }
 
     // glue: QueryCtx.set_connection_status
@@ -306,25 +280,35 @@ impl QueryCtx for TiDBContext {
             window_functions: vars.enable_window_function,
             sql_mode: SQLMode(vars.sql_mode),
         };
-        let out = tidb_parser::parse(sql, &opts).map_err(|e| format_parse_error(sql, e))?;
+        let out =
+            tidb_parser::parse(sql, &opts).map_err(|e| tidb_parser::format_parse_error(sql, &e))?;
         let warns = out
             .warnings
-            .into_iter()
+            .iter()
             .map(|d| SQLWarn {
                 level: WarnLevelWarning.into(),
                 err: if d.code != 0 {
-                    tidb_base::terror::ClassParser.synthesize(d.code, d.msg)
+                    tidb_base::terror::ClassParser.synthesize(d.code, d.msg.clone())
                 } else {
-                    tidb_base::errors::new(d.msg)
+                    tidb_base::errors::new(d.msg.clone())
                 },
             })
             .collect();
+        let spans = out.stmt_spans;
         let stmts = out
             .stmts
             .into_iter()
-            .map(|node| QueryStmt {
-                node: Box::new(node),
-                raw_sql: sql.to_owned(),
+            .enumerate()
+            .map(|(idx, node)| {
+                let raw_sql = spans
+                    .get(idx)
+                    .and_then(|sp| sql.get(sp.start()..sp.end()))
+                    .unwrap_or(sql)
+                    .to_owned();
+                QueryStmt {
+                    node: Box::new(node),
+                    raw_sql,
+                }
             })
             .collect();
         Ok((stmts, warns))

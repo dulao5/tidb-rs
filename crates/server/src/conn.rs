@@ -34,15 +34,17 @@ pub const CONN_STATUS_SHUTDOWN: i32 = 2;
 /// Connection status: notified by server (`KILL CONNECTION` / drain) to close.
 pub const CONN_STATUS_WAIT_SHUTDOWN: i32 = 3;
 
-/// RAII guard restoring `SqlKiller.in_write_result_set` and connection-alive probe on drop.
+/// RAII guard restoring `SqlKiller.in_write_result_set`, finish callback, and connection-alive
+/// probe on drop.
 struct WriteResultGuard {
     killer: Arc<SqlKiller>,
     clear_alive: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Drop for WriteResultGuard {
-    // glue: restore in_write_result_set and clear alive probe on normal exit, cancel, or unwind
+    // glue: restore in_write_result_set, finish callback, and alive probe on exit, cancel, or unwind
     fn drop(&mut self) {
+        self.killer.clear_finish_func();
         self.killer
             .in_write_result_set
             .store(false, Ordering::SeqCst);
@@ -50,13 +52,6 @@ impl Drop for WriteResultGuard {
             clear();
         }
     }
-}
-
-/// Internal classification distinguishing `rs.next()` errors (which preserve `first_next` and
-/// do not log `"write query result panic"`) from post-fetch / write / `rs.finish()` errors.
-enum WriteChunkErr {
-    FromNext(Error),
-    FromWrite(Error),
 }
 
 /// Represents a MySQL client connection and its protocol transport state.
@@ -432,7 +427,7 @@ impl ClientConn {
     /// Wraps execution in [`tidb_base::panic_guard::catch_unwind_future`] matching Go's
     /// `defer recover()`: catches only the 4 runtime kill/OOM codes (`1317`/`3024`/`8175`/`8176`),
     /// logs Go's exact `ERROR "write query result panic"`, and rethrows all other panics.
-    // go: clientConn.writeResultSet L2 (cursor branch lands in Part 2d; catches 4 runtime codes via catch_unwind_future and logs Go panic line)
+    // go: clientConn.writeResultSet L2 (cursor branch is a D03.1 Part 2d stub; catches 4 runtime codes via catch_unwind_future and logs Go panic line)
     pub async fn write_result_set(
         &mut self,
         rs: &mut dyn driver::ResultSet,
@@ -442,18 +437,22 @@ impl ClientConn {
         mut stmt_detail: Option<&mut StmtExecDetails>,
     ) -> (bool, Result<(), Error>) {
         if mysql::has_cursor_exists_flag(server_status) {
-            return (
-                false,
-                Err(tidb_base::errors::new(
-                    "cursor fetch is not enabled until D03.1 Part 2d",
-                )),
-            );
+            let err = tidb_base::blocked::blocked("D03.1", "cursor fetch (Part 2d)");
+            return (false, Err(err));
         }
 
         self.init_result_encoder();
 
+        let finish_tok = self
+            .finish_cancel
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(ChildToken::new()));
+
         let _write_guard = self.ctx.as_ref().map(|ctx| {
             let killer = ctx.sql_killer();
+            let finish_tok_for_killer = Arc::clone(&finish_tok);
+            killer.set_finish_func(Box::new(move || finish_tok_for_killer.cancel()));
             killer.in_write_result_set.store(true, Ordering::SeqCst);
             let clear_alive = self.set_sql_killer_connection_alive();
             WriteResultGuard {
@@ -463,44 +462,34 @@ impl ClientConn {
         });
 
         let fut_res = tidb_base::panic_guard::catch_unwind_future(async {
-            let first_next = self
-                .write_chunks_inner(rs, binary, server_status, stmt_detail.as_deref_mut())
-                .await?;
-            self.flush(stmt_detail)
-                .await
-                .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
-            Ok::<bool, (bool, WriteChunkErr)>(first_next)
+            let (retryable, res) = self
+                .write_chunks_with_cancel(
+                    rs,
+                    binary,
+                    server_status,
+                    stmt_detail.as_deref_mut(),
+                    Some(&finish_tok),
+                )
+                .await;
+            if let Err(err) = res {
+                return (retryable, Err(err));
+            }
+            (false, self.flush(stmt_detail).await)
         })
         .await;
 
-        let recovered_err: Option<(Error, Option<String>)> = match fut_res {
-            Ok(Ok(first_next)) => {
+        let (err, bt) = match fut_res {
+            Ok(res) => {
                 if let Some(enc) = self.rs_encoder.as_mut() {
                     enc.clean();
                 }
-                return (first_next, Ok(()));
-            }
-            Ok(Err((first_next, WriteChunkErr::FromNext(err)))) => {
-                if let Some(enc) = self.rs_encoder.as_mut() {
-                    enc.clean();
-                }
-                return (first_next, Err(err));
-            }
-            Ok(Err((_, WriteChunkErr::FromWrite(err)))) => {
-                if tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(&err) {
-                    Some((err, None))
-                } else {
-                    if let Some(enc) = self.rs_encoder.as_mut() {
-                        enc.clean();
-                    }
-                    return (false, Err(err));
-                }
+                return res;
             }
             Err((payload, bt)) => {
                 if let Some(err) = payload.downcast_ref::<Error>()
                     && tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err)
                 {
-                    Some((err.clone(), bt))
+                    (err.clone(), bt)
                 } else {
                     if let Some(enc) = self.rs_encoder.as_mut() {
                         enc.clean();
@@ -514,7 +503,6 @@ impl ClientConn {
         if let Some(enc) = self.rs_encoder.as_mut() {
             enc.clean();
         }
-        let (err, bt) = recovered_err.expect("only runtime kill/oom errors reach panic log path");
         let (conn_id, session_alias, last_sql) = self.write_result_panic_log_fields();
         let stack = bt.unwrap_or_else(|| {
             tidb_base::errors::format_backtrace_string(&std::backtrace::Backtrace::force_capture())
@@ -546,7 +534,7 @@ impl ClientConn {
     }
 
     /// Streams chunks from `rs` into `PacketIO`, returning `(first_next, Result<(), Error>)`.
-    // go: clientConn.writeChunks L2 (also checks packet-boundary kill/finish_cancel to avoid torn frames)
+    // go: clientConn.writeChunks L2 (checks kill/finish_cancel once per chunk boundary to avoid torn frames)
     pub async fn write_chunks(
         &mut self,
         rs: &mut dyn driver::ResultSet,
@@ -554,45 +542,44 @@ impl ClientConn {
         server_status: u16,
         stmt_detail: Option<&mut StmtExecDetails>,
     ) -> (bool, Result<(), Error>) {
-        match self
-            .write_chunks_inner(rs, binary, server_status, stmt_detail)
+        self.write_chunks_with_cancel(rs, binary, server_status, stmt_detail, None)
             .await
-        {
-            Ok(first_next) => (first_next, Ok(())),
-            Err((first_next, WriteChunkErr::FromNext(err)))
-            | Err((first_next, WriteChunkErr::FromWrite(err))) => (first_next, Err(err)),
-        }
     }
 
-    // glue: shared streaming body of write_result_set and write_chunks preserving FromNext vs FromWrite classification
-    async fn write_chunks_inner(
+    // glue: shared streaming body of write_result_set and write_chunks with chunk-boundary kill check
+    async fn write_chunks_with_cancel(
         &mut self,
         rs: &mut dyn driver::ResultSet,
         binary: bool,
         server_status: u16,
         mut stmt_detail: Option<&mut StmtExecDetails>,
-    ) -> Result<bool, (bool, WriteChunkErr)> {
+        finish_tok: Option<&ChildToken>,
+    ) -> (bool, Result<(), Error>) {
         let mut data = Vec::with_capacity(1024);
         data.resize(4, 0);
-        let mut req = rs
-            .new_chunk()
-            .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
+        let mut req = match rs.new_chunk() {
+            Ok(chunk) => chunk,
+            Err(err) => return (false, Err(err)),
+        };
         let mut got_column_info = false;
         let mut first_next = true;
 
         loop {
-            self.check_kill_boundary(first_next)?;
+            if let Err(err) = self.check_kill_boundary(finish_tok) {
+                return (first_next, Err(err));
+            }
 
             {
                 let Some(ctx) = self.ctx.as_deref_mut() else {
-                    return Err((
-                        first_next,
-                        WriteChunkErr::FromWrite(errors::new("clientConn has no QueryCtx")),
-                    ));
+                    return (first_next, Err(errors::new("clientConn has no QueryCtx")));
                 };
-                rs.next(ctx, &mut req)
-                    .await
-                    .map_err(|e| (first_next, WriteChunkErr::FromNext(e)))?;
+                if let Err(err) = rs.next(ctx, &mut req).await {
+                    return (first_next, Err(err));
+                }
+            }
+
+            if let Err(err) = self.check_kill_boundary(finish_tok) {
+                return (first_next, Err(err));
             }
 
             if !got_column_info {
@@ -601,23 +588,24 @@ impl ClientConn {
                 let start = stmt_detail.as_ref().map(|_| Instant::now());
                 let cols_owned: Vec<Info> = {
                     let Some(ctx) = self.ctx.as_deref() else {
-                        return Err((
-                            false,
-                            WriteChunkErr::FromWrite(errors::new("clientConn has no QueryCtx")),
-                        ));
+                        return (false, Err(errors::new("clientConn has no QueryCtx")));
                     };
-                    rs.columns(ctx)
-                        .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?
-                        .to_vec()
+                    match rs.columns(ctx) {
+                        Ok(cols) => cols.to_vec(),
+                        Err(err) => return (false, Err(err)),
+                    }
                 };
-                self.write_column_info(&cols_owned)
-                    .await
-                    .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
+                if let Err(err) = self.write_column_info(&cols_owned).await {
+                    return (false, Err(err));
+                }
                 if self.capability & mysql::ClientDeprecateEOF == 0 {
                     // Metadata only needs EOF marker for old clients without ClientDeprecateEOF.
-                    self.write_eof(server_status, stmt_detail.as_deref_mut())
+                    if let Err(err) = self
+                        .write_eof(server_status, stmt_detail.as_deref_mut())
                         .await
-                        .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
+                    {
+                        return (false, Err(err));
+                    }
                 }
                 if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start) {
                     detail.write_sql_resp_duration = detail
@@ -635,21 +623,15 @@ impl ClientConn {
 
             let start = stmt_detail.as_ref().map(|_| Instant::now());
             for i in 0..row_count {
-                // Check KILL QUERY / finish_cancel strictly between complete packet writes
-                // so no MySQL frame is ever torn mid-packet.
-                self.check_kill_boundary(false)?;
-
                 data.truncate(4);
                 {
                     let Some(ctx) = self.ctx.as_deref() else {
-                        return Err((
-                            false,
-                            WriteChunkErr::FromWrite(errors::new("clientConn has no QueryCtx")),
-                        ));
+                        return (false, Err(errors::new("clientConn has no QueryCtx")));
                     };
-                    let columns = rs
-                        .columns(ctx)
-                        .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
+                    let columns = match rs.columns(ctx) {
+                        Ok(cols) => cols,
+                        Err(err) => return (false, Err(err)),
+                    };
                     let row = req.get_row(i);
                     let enc = self.rs_encoder.as_mut();
                     let dump_res = if binary {
@@ -657,11 +639,13 @@ impl ClientConn {
                     } else {
                         dump_text_row(&mut data, columns, &row, enc)
                     };
-                    dump_res.map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
+                    if let Err(err) = dump_res {
+                        return (false, Err(err));
+                    }
                 }
-                self.write_packet(&mut data)
-                    .await
-                    .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
+                if let Err(err) = self.write_packet(&mut data).await {
+                    return (false, Err(err));
+                }
             }
             if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start) {
                 detail.write_sql_resp_duration = detail
@@ -672,26 +656,26 @@ impl ClientConn {
 
         {
             let Some(ctx) = self.ctx.as_deref_mut() else {
-                return Err((
-                    false,
-                    WriteChunkErr::FromWrite(errors::new("clientConn has no QueryCtx")),
-                ));
+                return (false, Err(errors::new("clientConn has no QueryCtx")));
             };
-            rs.finish(ctx)
-                .await
-                .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
+            if let Err(err) = rs.finish(ctx).await {
+                return (false, Err(err));
+            }
         }
 
         let start = stmt_detail.as_ref().map(|_| Instant::now());
-        self.write_eof(server_status, stmt_detail.as_deref_mut())
+        if let Err(err) = self
+            .write_eof(server_status, stmt_detail.as_deref_mut())
             .await
-            .map_err(|e| (false, WriteChunkErr::FromWrite(e)))?;
+        {
+            return (false, Err(err));
+        }
         if let (Some(detail), Some(s)) = (stmt_detail, start) {
             detail.write_sql_resp_duration = detail
                 .write_sql_resp_duration
                 .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
         }
-        Ok(false)
+        (false, Ok(()))
     }
 
     /// Binds (or replaces) the underlying [`BufferedReadConn`], creating `PacketIO` on first
@@ -712,28 +696,27 @@ impl ClientConn {
         }
     }
 
-    // glue: packet-boundary kill / finish_cancel check
-    fn check_kill_boundary(&self, first_next: bool) -> Result<(), (bool, WriteChunkErr)> {
-        if let Some(ctx) = self.ctx.as_ref() {
-            let killer = ctx.sql_killer();
-            if let Err(err) = killer.handle_signal() {
-                return Err((first_next, WriteChunkErr::FromNext(err)));
-            }
-            if self
+    // glue: chunk-boundary kill / finish_cancel check
+    fn check_kill_boundary(&self, finish_tok: Option<&ChildToken>) -> Result<(), Error> {
+        let cancelled = finish_tok.is_some_and(|tok| tok.is_cancelled())
+            || self
                 .finish_cancel
                 .as_ref()
-                .is_some_and(|tok| tok.is_cancelled())
-            {
-                let err = SqlKiller::signal_to_error(QueryInterrupted, ctx.connection_id());
-                return Err((first_next, WriteChunkErr::FromNext(err)));
+                .is_some_and(|tok| tok.is_cancelled());
+        if let Some(ctx) = self.ctx.as_ref() {
+            let killer = ctx.sql_killer();
+            killer.handle_signal()?;
+            if cancelled {
+                return Err(SqlKiller::signal_to_error(
+                    QueryInterrupted,
+                    ctx.connection_id(),
+                ));
             }
-        } else if self
-            .finish_cancel
-            .as_ref()
-            .is_some_and(|tok| tok.is_cancelled())
-        {
-            let err = SqlKiller::signal_to_error(QueryInterrupted, self.connection_id);
-            return Err((first_next, WriteChunkErr::FromNext(err)));
+        } else if cancelled {
+            return Err(SqlKiller::signal_to_error(
+                QueryInterrupted,
+                self.connection_id,
+            ));
         }
         Ok(())
     }
@@ -749,19 +732,7 @@ impl ClientConn {
             .as_ref()
             .map(|c| c.session_alias())
             .unwrap_or_default();
-        let last_sql = if !self.last_packet.is_empty() {
-            GetLastStmtInConn::new(self).format()
-        } else if let Some(ctx) = self.ctx.as_ref() {
-            let raw = ctx.original_sql();
-            if raw.is_empty() {
-                String::new()
-            } else {
-                let normalized = tidb_parser::normalize(&raw, &ctx.enable_redact_log());
-                tidb_executor::adapter::format_sql(&normalized)
-            }
-        } else {
-            String::new()
-        };
+        let last_sql = GetLastStmtInConn::new(self).format();
         (conn_id, session_alias, last_sql)
     }
 
@@ -1010,13 +981,11 @@ pub async fn write_result_set_buffered(
     let mut got_column_info = false;
     let mut first_next = true;
 
-    let res: Result<bool, WriteChunkErr> = async {
+    let res: Result<bool, Error> = async {
         loop {
-            rs.next(se, &mut req)
-                .await
-                .map_err(WriteChunkErr::FromNext)?;
+            rs.next(se, &mut req).await?;
             if !got_column_info {
-                let cols = rs.columns(se).map_err(WriteChunkErr::FromWrite)?;
+                let cols = rs.columns(se)?;
                 for v in cols {
                     let mut data = Vec::with_capacity(128);
                     v.dump(&mut data, Some(enc));
@@ -1029,48 +998,23 @@ pub async fn write_result_set_buffered(
                 break;
             }
             first_next = false;
-            let columns = rs.columns(se).map_err(WriteChunkErr::FromWrite)?;
+            let columns = rs.columns(se)?;
             for i in 0..row_count {
                 let mut data = Vec::with_capacity(64);
                 if binary {
-                    dump_binary_row(&mut data, columns, &req.get_row(i), Some(enc))
-                        .map_err(WriteChunkErr::FromWrite)?;
+                    dump_binary_row(&mut data, columns, &req.get_row(i), Some(enc))?;
                 } else {
-                    dump_text_row(&mut data, columns, &req.get_row(i), Some(enc))
-                        .map_err(WriteChunkErr::FromWrite)?;
+                    dump_text_row(&mut data, columns, &req.get_row(i), Some(enc))?;
                 }
                 out.rows.push(data);
             }
         }
         out.infos = rs.take_columns();
-        rs.finish(se).await.map_err(WriteChunkErr::FromWrite)?;
+        rs.finish(se).await?;
         Ok(first_next)
     }
     .await;
 
     enc.clean();
-    match res {
-        Ok(first) => Ok(first),
-        Err(WriteChunkErr::FromNext(err)) => Err(err),
-        Err(WriteChunkErr::FromWrite(err)) => {
-            if tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(&err) {
-                let vars = se.vars();
-                let normalized =
-                    tidb_parser::normalize(&vars.stmt_ctx().original_sql, &vars.enable_redact_log);
-                let last_sql = tidb_executor::adapter::format_sql(&normalized);
-                let stack = tidb_base::errors::format_backtrace_string(
-                    &std::backtrace::Backtrace::force_capture(),
-                );
-                tidb_base::log_error!(
-                    "write query result panic",
-                    "conn" => vars.connection_id,
-                    "session_alias" => vars.session_alias.as_str(),
-                    "lastSQL" => last_sql.as_str(),
-                    "stack" => stack.as_str(),
-                    "recover" => &err,
-                );
-            }
-            Err(err)
-        }
-    }
+    res
 }

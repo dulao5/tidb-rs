@@ -10,6 +10,7 @@
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tidb_base::Error;
@@ -21,8 +22,8 @@ use tidb_mysql_protocol::{
     ColumnDef, ColumnType, ConnectionInfo, OkInfo, Response, ResultSet as PocResultSet,
     SessionFactory as _, SessionHandler as _, SqlError, Value,
 };
+use tidb_parser::ParseOptions;
 use tidb_parser::types::FieldType;
-use tidb_parser::{ParseError, ParseOptions};
 use tidb_server::column::Info;
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet as ServerResultSet};
 use tidb_server::resultset::ResultSet as TiDBResultSet;
@@ -45,27 +46,6 @@ fn sql_error_to_base(err: SqlError) -> Error {
         return src;
     }
     tidb_base::terror::ClassServer.synthesize(err.code, err.message)
-}
-
-/// Formats a `tidb_parser::ParseError` into a MySQL 1064 / semantic `tidb_base::Error`.
-fn format_parse_error(sql: &str, err: ParseError) -> Error {
-    match err {
-        ParseError::Syntax { pos, .. } | ParseError::Lex { pos, .. } => {
-            let safe_pos = pos.min(sql.len());
-            let line = sql[..safe_pos].matches('\n').count() + 1;
-            let near: String = sql.get(safe_pos..).unwrap_or("").chars().take(80).collect();
-            let msg = format!(
-                "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {pos} near \"{near}\" "
-            );
-            tidb_base::terror::ClassParser.synthesize(tidb_base::errno::ErrParse, msg)
-        }
-        ParseError::Semantic(d) if d.code != 0 => {
-            tidb_base::terror::ClassParser.synthesize(d.code, d.msg)
-        }
-        ParseError::Semantic(d) => {
-            tidb_base::terror::ClassParser.synthesize(tidb_base::errno::ErrParse, d.msg)
-        }
-    }
 }
 
 /// Converts a PoC [`ColumnDef`] to `tidb-server`'s [`Info`] metadata struct.
@@ -470,6 +450,7 @@ pub struct PocSessionCtx {
     session: Session,
     last_ok: OkInfo,
     last_was_new_stack: bool,
+    last_parse_duration: Duration,
     fallback_in_bytes: AtomicU64,
     fallback_out_bytes: AtomicU64,
 }
@@ -481,6 +462,7 @@ impl PocSessionCtx {
             session,
             last_ok: OkInfo::default(),
             last_was_new_stack: false,
+            last_parse_duration: Duration::ZERO,
             fallback_in_bytes: AtomicU64::new(0),
             fallback_out_bytes: AtomicU64::new(0),
         }
@@ -580,12 +562,6 @@ impl QueryCtx for PocSessionCtx {
         self.session.redact_mode().to_owned()
     }
 
-    fn original_sql(&self) -> String {
-        self.as_tidb_session()
-            .map(|se| se.vars().stmt_ctx().original_sql.clone())
-            .unwrap_or_default()
-    }
-
     fn set_connection_status(&mut self, status: i32) {
         if let Some(se) = self.as_tidb_session_mut() {
             se.vars_mut().connection_status = status;
@@ -681,25 +657,53 @@ impl QueryCtx for PocSessionCtx {
                 .parse_options()
                 .map_err(sql_error_to_base)?
         };
-        let out = tidb_parser::parse(sql, &opts).map_err(|e| format_parse_error(sql, e))?;
+        let start = Instant::now();
+        let out = match tidb_parser::parse(sql, &opts) {
+            Ok(out) => out,
+            Err(e) => {
+                let (code, msg) = tidb_parser::format_parse_error_parts(sql, &e);
+                let base_err = tidb_parser::format_parse_error(sql, &e);
+                let sqle = SqlError::new(code, msg).with_source_err(base_err);
+                if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
+                    let wrapped = router.handle_parse_error(&mut self.session.state, sql, sqle);
+                    return Err(sql_error_to_base(wrapped));
+                }
+                let wrapped = crate::router::log_and_wrap_parse_error(
+                    self.session.state.connection_id,
+                    self.session.session_alias(),
+                    self.session.redact_mode(),
+                    sql,
+                    sqle,
+                );
+                return Err(sql_error_to_base(wrapped));
+            }
+        };
+        let parse_dur = start.elapsed();
+        tidb_metrics::parse_duration(parse_dur);
+        self.last_parse_duration = parse_dur;
+
         let warns = out
             .warnings
-            .into_iter()
+            .iter()
             .map(|d| SQLWarn {
                 level: WarnLevelWarning.into(),
                 err: if d.code != 0 {
-                    tidb_base::terror::ClassParser.synthesize(d.code, d.msg)
+                    tidb_base::terror::ClassParser.synthesize(d.code, d.msg.clone())
                 } else {
-                    tidb_base::errors::new(d.msg)
+                    tidb_base::errors::new(d.msg.clone())
                 },
             })
+            .collect();
+        let stmt_texts: Vec<String> = (0..out.stmts.len())
+            .map(|idx| out.stmt_text(sql, idx).to_owned())
             .collect();
         let stmts = out
             .stmts
             .into_iter()
-            .map(|node| QueryStmt {
+            .zip(stmt_texts)
+            .map(|(node, raw_sql)| QueryStmt {
                 node: Box::new(node),
-                raw_sql: sql.to_owned(),
+                raw_sql,
             })
             .collect();
         Ok((stmts, warns))
@@ -710,9 +714,10 @@ impl QueryCtx for PocSessionCtx {
         stmt: QueryStmt,
     ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
         let raw_sql = stmt.raw_sql.clone();
+        let parse_dur = std::mem::take(&mut self.last_parse_duration);
         let resp = if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
             match router
-                .try_query_streaming(&mut self.session.state, stmt)
+                .try_query_streaming(&mut self.session.state, stmt, parse_dur)
                 .await
             {
                 StreamingOutcome::ResultSet(rs, guards) => {
@@ -757,17 +762,9 @@ impl QueryCtx for PocSessionCtx {
                 };
                 Ok(Some(Box::new(MaterializedResultSet::new(rs))))
             }
-            Response::Encoded(enc) => {
-                self.last_ok = OkInfo {
-                    warnings: enc.warnings,
-                    ..OkInfo::default()
-                };
-                Ok(Some(Box::new(MaterializedResultSet::new(PocResultSet {
-                    columns: enc.columns,
-                    rows: Vec::new(),
-                    warnings: enc.warnings,
-                }))))
-            }
+            Response::Encoded(_) => Err(tidb_base::errors::new(
+                "unexpected pre-encoded Response::Encoded on PocSessionCtx fallback path",
+            )),
         }
     }
 
@@ -835,6 +832,8 @@ mod tests {
         values: PocValues,
         set_applied: usize,
         poc_runs: usize,
+        last_parse_dur: Option<Duration>,
+        last_poc_is_select: Option<bool>,
     }
 
     impl StubPoc {
@@ -848,6 +847,8 @@ mod tests {
                 },
                 set_applied: 0,
                 poc_runs: 0,
+                last_parse_dur: None,
+                last_poc_is_select: None,
             }
         }
     }
@@ -868,9 +869,12 @@ mod tests {
         fn begin_command(&mut self) {
             self.set_applied = 0;
         }
-        fn start_statement(&mut self, _: StmtType, _: Duration) {}
+        fn start_statement(&mut self, _: StmtType, parse: Duration) {
+            self.last_parse_dur = Some(parse);
+        }
         fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
             self.poc_runs += 1;
+            self.last_poc_is_select = Some(matches!(lowered.stmt, tidb_sql::Statement::Select(_)));
             let resp = match &lowered.stmt {
                 tidb_sql::Statement::Set(assigns) => {
                     self.set_applied = assigns.len();
@@ -901,6 +905,7 @@ mod tests {
     pub(super) struct TestDualStackCtx {
         pub(super) router: Router,
         pub(super) poc: StubPoc,
+        pub(super) last_parse_dur: Duration,
     }
 
     #[async_trait]
@@ -944,9 +949,6 @@ mod tests {
         }
         fn enable_redact_log(&self) -> String {
             "OFF".to_owned()
-        }
-        fn original_sql(&self) -> String {
-            String::new()
         }
         fn set_connection_status(&mut self, status: i32) {
             self.router
@@ -1010,14 +1012,28 @@ mod tests {
             self.router.new_stack().session().sql_killer()
         }
         fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
-            let out = tidb_parser::parse(sql, &ParseOptions::default())
-                .map_err(|e| format_parse_error(sql, e))?;
+            let start = Instant::now();
+            let out = match tidb_parser::parse(sql, &ParseOptions::default()) {
+                Ok(out) => out,
+                Err(e) => {
+                    let (code, msg) = tidb_parser::format_parse_error_parts(sql, &e);
+                    let base_err = tidb_parser::format_parse_error(sql, &e);
+                    let sqle = SqlError::new(code, msg).with_source_err(base_err);
+                    let wrapped = self.router.handle_parse_error(&mut self.poc, sql, sqle);
+                    return Err(sql_error_to_base(wrapped));
+                }
+            };
+            self.last_parse_dur = start.elapsed().max(Duration::from_nanos(1));
+            let stmt_texts: Vec<String> = (0..out.stmts.len())
+                .map(|idx| out.stmt_text(sql, idx).to_owned())
+                .collect();
             Ok((
                 out.stmts
                     .into_iter()
-                    .map(|node| QueryStmt {
+                    .zip(stmt_texts)
+                    .map(|(node, raw_sql)| QueryStmt {
                         node: Box::new(node),
-                        raw_sql: sql.to_owned(),
+                        raw_sql,
                     })
                     .collect(),
                 Vec::new(),
@@ -1027,7 +1043,12 @@ mod tests {
             &mut self,
             stmt: QueryStmt,
         ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
-            match self.router.try_query_streaming(&mut self.poc, stmt).await {
+            let parse_dur = std::mem::take(&mut self.last_parse_dur);
+            match self
+                .router
+                .try_query_streaming(&mut self.poc, stmt, parse_dur)
+                .await
+            {
                 StreamingOutcome::ResultSet(rs, guards) => {
                     Ok(Some(Box::new(StreamingNewStackResultSet {
                         inner: rs,
@@ -1040,7 +1061,9 @@ mod tests {
                 StreamingOutcome::Poc(r) => match r.map_err(sql_error_to_base)? {
                     Response::Ok(_) => Ok(None),
                     Response::ResultSet(rs) => Ok(Some(Box::new(MaterializedResultSet::new(rs)))),
-                    Response::Encoded(_) => Ok(None),
+                    Response::Encoded(_) => Err(tidb_base::errors::new(
+                        "unexpected pre-encoded Response::Encoded on PocSessionCtx fallback path",
+                    )),
                 },
             }
         }
@@ -1077,7 +1100,11 @@ mod tests {
 
         let poc = StubPoc::new();
         let router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
-        let ctx = TestDualStackCtx { router, poc };
+        let ctx = TestDualStackCtx {
+            router,
+            poc,
+            last_parse_dur: Duration::ZERO,
+        };
 
         let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
         let mut cc = ClientConn::new(77);
@@ -1259,5 +1286,71 @@ mod tests {
         assert!(row_pkt.windows(3).any(|w| w == b"abc"));
         let (_, eof) = read_packet(&mut client_io).await;
         assert_eq!(eof[0], mysql::EOFHeader);
+    }
+
+    #[tokio::test]
+    async fn multi_statement_parse_slices_individual_raw_sql_for_fallback_and_records_parse_errors()
+    {
+        let ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let poc = StubPoc::new();
+        let router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
+        let mut ctx = TestDualStackCtx {
+            router,
+            poc,
+            last_parse_dur: Duration::ZERO,
+        };
+
+        // Multi-statement batch: stmt 0 (`SELECT 1`) runs on new stack, stmt 1 (`SELECT 2`
+        // under cost_model_version=1) hits Blocked (EXC.B) and falls back to PoC — proving PoC
+        // re-parses ONLY stmt 1's own SQL instead of the entire multi-statement batch!
+        let (stmts, warns) = ctx.parse("SELECT 1; SELECT 2; SHOW VARIABLES").unwrap();
+        assert!(warns.is_empty());
+        assert_eq!(stmts.len(), 3);
+        assert_eq!(stmts[0].raw_sql, "SELECT 1");
+        assert_eq!(stmts[1].raw_sql, "SELECT 2");
+        assert_eq!(stmts[2].raw_sql, "SHOW VARIABLES");
+
+        let mut iter = stmts.into_iter();
+        let mut rs0 = ctx
+            .execute_stmt(iter.next().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        rs0.close(&mut ctx).await.unwrap();
+        assert_eq!(ctx.router.last_stmt().engine, Engine::New);
+        assert!(ctx.poc.last_parse_dur.unwrap() > Duration::ZERO);
+
+        // Stmt 1 falls back from Route::New -> Blocked (EXC.B) -> PoC re-parse of ONLY "SELECT 2"
+        // (would fail with 1235 multi-statement error if raw_sql were the whole batch!).
+        ctx.as_tidb_session_mut()
+            .unwrap()
+            .vars_mut()
+            .cost_model_version = 1;
+        let mut rs1 = ctx
+            .execute_stmt(iter.next().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        rs1.close(&mut ctx).await.unwrap();
+        assert_eq!(ctx.poc.last_poc_is_select, Some(true));
+        assert_eq!(ctx.router.last_stmt().engine, Engine::Poc);
+
+        // Stmt 2 routes directly to PoC.
+        let mut rs2 = ctx
+            .execute_stmt(iter.next().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        rs2.close(&mut ctx).await.unwrap();
+        assert_eq!(ctx.poc.last_poc_is_select, Some(false));
+
+        // Parse error updates router LastStmtInfo and emits Go-exact within-line column 1064.
+        let err = ctx.parse("SELECT 1\nFROM ???").unwrap_err();
+        assert_eq!(err.code(), tidb_base::errno::ErrParse as isize);
+        let msg = String::from_utf8_lossy(&err.get_msg()).into_owned();
+        assert_eq!(
+            msg,
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 2 column 6 near \"???\" "
+        );
     }
 }

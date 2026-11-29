@@ -391,10 +391,33 @@ fn fallback_after_open(before: u64, after: u64) -> bool {
 
 /// A statement for the new stack.
 enum NewOp<'a> {
-    /// `COM_QUERY`: the statement (handed over, D05.3 spec §9.2) and its text.
+    /// `COM_QUERY` (buffered): the statement (handed over, D05.3 spec §9.2) and its text.
     Query(ast::Stmt, &'a str),
+    /// `COM_QUERY` (streaming `tidb-server` path).
+    QueryStreaming(tidb_server::driver::QueryStmt),
     /// `COM_STMT_EXECUTE` of the new session's statement.
     Execute(u32, &'a [Param], &'a RawParams),
+}
+
+/// Unified outcome of [`Router::try_new_core`].
+enum NewExecOutcome {
+    Buffered(Response),
+    Streaming(
+        Option<tidb_server::resultset::ResultSet>,
+        Option<newstack::ClearGuards>,
+    ),
+}
+
+/// Internal unified outcome of [`Router::query_parsed_core`].
+enum QueryCoreOutcome {
+    Buffered(Result<Response, SqlError>),
+    StreamingResultSet(
+        tidb_server::resultset::ResultSet,
+        Option<newstack::ClearGuards>,
+    ),
+    StreamingOk,
+    StreamingError(Error),
+    Poc(Result<Response, SqlError>),
 }
 
 /// The routing state of one session.
@@ -833,151 +856,215 @@ impl Router {
         self.end_of_command(poc);
     }
 
+    /// Records a SQL parse error matching Go `session.Parse` (`session.go:1583-1592`):
+    /// logs `WARN "parse SQL failed"`, appends the error warning to whichever engine owns
+    /// the previous statement context, and updates `LastStmtInfo` without calling
+    /// `ResetContextOfStmt`. Non-parser rejections (empty query 1065, multi-stmt 1235) go
+    /// through [`Self::fail`].
+    pub(crate) fn handle_parse_error(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        sql: &str,
+        e: SqlError,
+    ) -> SqlError {
+        if !matches!(e.code, 1064 | 1115 | 1273) {
+            let _ = self.fail(poc, e.clone());
+            return e;
+        }
+        let restricted = self.new.session().vars().in_restricted_sql;
+        let wrapped = if !restricted {
+            let vars = self.new.session().vars();
+            log_and_wrap_parse_error(
+                self.conn_id,
+                &vars.session_alias,
+                &vars.enable_redact_log,
+                sql,
+                e,
+            )
+        } else {
+            e
+        };
+        if !restricted {
+            let err_warn = parse_error_warn(&wrapped);
+            match self.last.engine {
+                Engine::New => {
+                    self.new
+                        .session_mut()
+                        .vars_mut()
+                        .stmt_ctx()
+                        .append_error(err_warn);
+                }
+                Engine::Poc => {
+                    poc.append_error_warning(tidb_base::contextutil::SQLWarn {
+                        level: tidb_base::contextutil::WarnLevelError.into(),
+                        err: err_warn,
+                    });
+                    self.poc_dirty = true;
+                }
+            }
+        }
+        self.last = LastStmtInfo::from_parse_error(&self.last, !restricted);
+        self.last.apply_to(self.new.session_mut().vars_mut());
+        wrapped
+    }
+
     /// Executes `stmt` via the VS1 router on the streaming `tidb-server` path:
-    /// - `Route::New` runs on the single embedded `TiDBContext` and returns a streaming `ResultSet`
-    ///   without buffering rows into `ResultPackets`.
-    /// - `Route::Poc`, `ADMIN FLUSH PLAN_CACHE`, and fallback-mode `Blocked` statements execute
-    ///   once through the PoC path (syncing `SET`/`USE`/`LastStmtInfo` cleanly, with no double routing).
+    /// shares the exact same routing, checkpoint, fallback, and `ADMIN FLUSH PLAN_CACHE` logic
+    /// as [`Router::query`] via [`Self::query_parsed_core`].
     pub(crate) async fn try_query_streaming(
         &mut self,
         poc: &mut dyn PocEngine,
         stmt: tidb_server::driver::QueryStmt,
+        parse: Duration,
     ) -> StreamingOutcome {
         self.new.refresh_info_schema();
         self.ensure_globals();
+        let sql = stmt.raw_sql;
+        match self
+            .query_parsed_core(poc, *stmt.node, &sql, parse, true)
+            .await
+        {
+            QueryCoreOutcome::StreamingResultSet(rs, guards) => {
+                // `finish_streaming_new` runs when the caller finishes or closes `rs`.
+                StreamingOutcome::ResultSet(rs, guards)
+            }
+            QueryCoreOutcome::StreamingOk => {
+                self.flush_poc_warnings(poc);
+                self.end_of_command(poc);
+                StreamingOutcome::Ok
+            }
+            QueryCoreOutcome::StreamingError(err) => {
+                self.flush_poc_warnings(poc);
+                self.end_of_command(poc);
+                StreamingOutcome::Error(err)
+            }
+            QueryCoreOutcome::Poc(res) | QueryCoreOutcome::Buffered(res) => {
+                self.flush_poc_warnings(poc);
+                self.end_of_command(poc);
+                StreamingOutcome::Poc(res)
+            }
+        }
+    }
+
+    /// Single shared routing & execution core for both buffered [`Router::query`] and streaming
+    /// [`Router::try_query_streaming`].
+    async fn query_parsed_core(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        stmt: ast::Stmt,
+        sql: &str,
+        parse: Duration,
+        streaming: bool,
+    ) -> QueryCoreOutcome {
         self.cursor = false;
         poc.begin_command();
-
-        let sql = stmt.raw_sql.clone();
-        if let Some(scope) = admin_flush_plan_cache_scope(&stmt.node) {
-            poc.start_statement(StmtType::General, Duration::ZERO);
+        if let Some(scope) = admin_flush_plan_cache_scope(&stmt) {
+            // The plan cache lives in the new stack (the plan-cache exception A3, decision 8):
+            // the new session runs the statement in every mode (the prototype has no plan
+            // cache and fences ADMIN statements).
+            poc.start_statement(StmtType::General, parse);
             self.note(Engine::New.label(), "ok");
             let r = self
                 .new
                 .session_mut()
-                .admin_flush_plan_cache(&stmt.node, &sql, scope);
+                .admin_flush_plan_cache(&stmt, sql, scope);
             if r.is_ok() && !poc.in_txn() {
                 self.new
                     .session_mut()
                     .vars_mut()
                     .set_txn_isolation_level_one_shot_state_for_next_txn();
             }
-            self.finish_streaming_new(poc);
-            return match r {
-                Ok(()) => StreamingOutcome::Ok,
-                Err(e) => StreamingOutcome::Error(e),
+            self.finish_new(poc);
+            return if streaming {
+                match r {
+                    Ok(()) => QueryCoreOutcome::StreamingOk,
+                    Err(e) => QueryCoreOutcome::StreamingError(e),
+                }
+            } else {
+                QueryCoreOutcome::Buffered(match r {
+                    Ok(()) => Ok(Response::Ok(OkInfo {
+                        warnings: u16::try_from(self.last.warning_count).unwrap_or(u16::MAX),
+                        ..OkInfo::default()
+                    })),
+                    // Go's `writeError`: an `errors.New` error is ErrUnknown (1105).
+                    Err(e) => Err(sql_error(&e)),
+                })
             };
         }
 
+        let opts = self.parse_options();
         let mut started = false;
-        let poc_stmt = match self.route(&stmt.node, poc, false) {
-            Route::Poc(reason) => {
-                self.note(Engine::Poc.label(), reason.label());
-                *stmt.node
-            }
+        let poc_stmt = match self.route(&stmt, poc, false) {
             Route::New => {
-                poc.start_statement(StmtType::Select, Duration::ZERO);
+                poc.start_statement(StmtType::Select, parse);
                 started = true;
                 let fallback = self.mode != NewStackMode::Strict;
-                self.new.session_mut().finish_unfinished_stmt().await;
-                if !self.new.session().is_idle() {
-                    tidb_base::log_error!(
-                        "VS1 router bug: the new session is not idle at the start of a statement; the PoC runs it",
-                    );
-                    let label = Reason::NotIdle.label();
-                    self.note(
-                        if fallback {
-                            Engine::Poc.label()
-                        } else {
-                            NOWHERE
-                        },
-                        label,
-                    );
-                    *stmt.node
+                let op = if streaming {
+                    NewOp::QueryStreaming(tidb_server::driver::QueryStmt {
+                        node: Box::new(stmt),
+                        raw_sql: sql.to_owned(),
+                    })
                 } else {
-                    let cp = self.new.session().checkpoint();
-                    if self.poc_dirty {
-                        self.last
-                            .apply_reset_inputs(self.new.session_mut().vars_mut());
+                    NewOp::Query(stmt, sql)
+                };
+                match self.try_new_core(poc, op, fallback).await {
+                    Ok(Ok(NewExecOutcome::Buffered(resp))) => {
+                        return QueryCoreOutcome::Buffered(Ok(resp));
                     }
-                    let executed = self.new.executed_stmts();
-                    let guards = self.new.ts_guards().map(newstack::ClearGuards);
-                    match self.new.execute_streaming(stmt).await {
-                        Ok(Some(rs)) => {
-                            drop(cp);
-                            self.note(Engine::New.label(), "ok");
-                            return StreamingOutcome::ResultSet(rs, guards);
-                        }
-                        Ok(None) => {
-                            drop(cp);
-                            drop(guards);
-                            self.finish_streaming_new(poc);
-                            self.note(Engine::New.label(), "ok");
-                            return StreamingOutcome::Ok;
-                        }
-                        Err(e) => {
-                            drop(guards);
-                            match blocked_by(&e) {
-                                Some(block)
-                                    if fallback_after_open(executed, self.new.executed_stmts()) =>
-                                {
-                                    tidb_base::log_error!(
-                                        "VS1 router bug: blocked after the new stack's executors opened",
-                                        "block" => block,
-                                    );
-                                    self.note(Engine::New.label(), "bug_blocked_after_open");
-                                    drop(cp);
-                                    self.finish_streaming_new(poc);
-                                    return StreamingOutcome::Error(e);
-                                }
-                                Some(block) => {
-                                    let block = block.to_owned();
-                                    if let Err(restore_err) = self.new.session_mut().restore(cp) {
-                                        self.note(Engine::New.label(), "error");
-                                        return StreamingOutcome::Error(restore_err);
-                                    }
-                                    if fallback {
-                                        self.note(Engine::Poc.label(), &block);
-                                        let opts = self.parse_options();
-                                        match tidb_sql::ir::parse_one_with(&sql, &opts) {
-                                            Ok(reparsed) => reparsed,
-                                            Err(pe) => {
-                                                self.flush_poc_warnings(poc);
-                                                self.end_of_command(poc);
-                                                return StreamingOutcome::Poc(Err(pe));
-                                            }
-                                        }
-                                    } else {
-                                        self.note(NOWHERE, &block);
-                                        let err = tidb_base::blocked::blocked(
-                                            &block,
-                                            "this statement on the new stack",
-                                        );
-                                        let _ = self.fail(poc, sql_error(&err));
-                                        self.flush_poc_warnings(poc);
-                                        self.end_of_command(poc);
-                                        return StreamingOutcome::Error(err);
-                                    }
-                                }
-                                None => {
-                                    drop(cp);
-                                    self.finish_streaming_new(poc);
-                                    self.note(Engine::New.label(), "error");
-                                    return StreamingOutcome::Error(e);
-                                }
-                            }
+                    Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
+                        return QueryCoreOutcome::StreamingResultSet(rs, guards);
+                    }
+                    Ok(Ok(NewExecOutcome::Streaming(None, _))) => {
+                        return QueryCoreOutcome::StreamingOk;
+                    }
+                    Ok(Err(e)) => {
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(e)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sql_error(&e)))
+                        };
+                    }
+                    Err(NotRun::Unrestorable(e)) => {
+                        return if streaming {
+                            let err = tidb_base::terror::ClassServer.synthesize(e.code, e.message);
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(e))
+                        };
+                    }
+                    Err(NotRun::NotIdle) => {}
+                    Err(NotRun::Blocked(block)) => {
+                        if self.mode == NewStackMode::Strict {
+                            let err = tidb_base::blocked::blocked(
+                                &block,
+                                "this statement on the new stack",
+                            );
+                            let sqle = sql_error(&err);
+                            let _ = self.fail(poc, sqle.clone());
+                            return if streaming {
+                                QueryCoreOutcome::StreamingError(err)
+                            } else {
+                                QueryCoreOutcome::Buffered(Err(sqle))
+                            };
                         }
                     }
                 }
+                // The new stack took the statement (its `Compile` writes to it, D05.3 spec
+                // §9.2): the PoC lowers a new parse of the same text. Only statements that
+                // fall back are parsed twice.
+                match tidb_sql::ir::parse_one_with(sql, &opts) {
+                    Ok(reparsed) => reparsed,
+                    Err(pe) => return QueryCoreOutcome::Poc(Err(pe)),
+                }
+            }
+            Route::Poc(reason) => {
+                self.note(Engine::Poc.label(), reason.label());
+                stmt
             }
         };
 
-        let res = self
-            .run_poc_stmt(poc, &poc_stmt, &sql, Duration::ZERO, started)
-            .await;
-        self.flush_poc_warnings(poc);
-        self.end_of_command(poc);
-        StreamingOutcome::Poc(res)
+        let res = self.run_poc_stmt(poc, &poc_stmt, sql, parse, started).await;
+        QueryCoreOutcome::Poc(res)
     }
 
     /// Runs a routed/fallback statement on the PoC engine and synchronizes `SET`/`USE`/warnings
@@ -990,6 +1077,8 @@ impl Router {
         parse: Duration,
         started: bool,
     ) -> Result<Response, SqlError> {
+        // A write in the PoC's read-only transaction (D05.4 spec §6.2): the statements of a
+        // transaction stay on the PoC (step 0), so this is the only place it is checked.
         if let Some(e) = poc.txn_write_error(stmt) {
             return self.fail(poc, e);
         }
@@ -1003,6 +1092,10 @@ impl Router {
         if lowered.param_count > 0 {
             return self.fail(poc, crate::param_in_query());
         }
+        // §4.5: SHOW WARNINGS / SHOW ERRORS go to the engine that ran the previous
+        // statement. Go's SHOW WARNINGS keeps the previous statement's warnings (its
+        // `ResetContextOfStmt` copies them), so the previous statement stays the new stack's
+        // while `ROW_COUNT()` resets to `0` and `FOUND_ROWS()` updates to the warning rows.
         if let Statement::ShowWarnings { errors } = &lowered.stmt
             && self.last.engine == Engine::New
         {
@@ -1019,6 +1112,8 @@ impl Router {
         let globals_loaded = self.globals_loaded;
         let vars = self.new.session_mut().vars_mut();
         match &lowered.stmt {
+            // A failing SET keeps the assignments before the failing one (Go's
+            // `SetExecutor.Next`), so the new session gets those too.
             Statement::Set(assignments) => {
                 let applied = if result.is_ok() {
                     assignments.len()
@@ -1101,17 +1196,13 @@ impl Router {
         self.stmt_ended = true;
     }
 
-    /// Runs `op` on the new stack with a checkpoint. `Ok(Ok(resp))` / `Ok(Err(e))`: the new
-    /// stack answered (`e` is a Go-ported error, returned as it is); `Err(block)`: blocked
-    /// before any executor opened, the new session restored (§4.6). `fallback`: the PoC will
-    /// run the statement after a `Blocked` (the metric's engine is `poc`; otherwise `none`:
-    /// the statement gets 1235 and runs nowhere).
-    async fn try_new(
+    /// Runs `op` on the new stack with a checkpoint (shared by buffered and streaming paths).
+    async fn try_new_core(
         &mut self,
         poc: &mut dyn PocEngine,
         op: NewOp<'_>,
         fallback: bool,
-    ) -> Result<Result<Response, SqlError>, NotRun> {
+    ) -> Result<Result<NewExecOutcome, Error>, NotRun> {
         // A result dropped before it was closed is finished first: the checkpoint must not
         // undo that finish (spec §2.3).
         self.new.session_mut().finish_unfinished_stmt().await;
@@ -1136,15 +1227,45 @@ impl Router {
         }
         let executed = self.new.executed_stmts();
         let r = match op {
-            NewOp::Query(stmt, sql) => self.new.execute(stmt, sql).await,
-            NewOp::Execute(id, params, raw) => self.new.execute_prepared(id, params, raw).await,
+            NewOp::Query(stmt, sql) => self
+                .new
+                .execute(stmt, sql)
+                .await
+                .map(NewExecOutcome::Buffered),
+            NewOp::QueryStreaming(stmt) => {
+                let guards = self.new.ts_guards().map(newstack::ClearGuards);
+                match self.new.execute_streaming(stmt).await {
+                    Ok(rs) => Ok(NewExecOutcome::Streaming(rs, guards)),
+                    Err(e) => {
+                        drop(guards);
+                        Err(e)
+                    }
+                }
+            }
+            NewOp::Execute(id, params, raw) => self
+                .new
+                .execute_prepared(id, params, raw)
+                .await
+                .map(NewExecOutcome::Buffered),
         };
         match r {
-            Ok(resp) => {
+            Ok(NewExecOutcome::Buffered(resp)) => {
                 drop(cp);
                 self.finish_new(poc);
                 self.note(Engine::New.label(), "ok");
-                Ok(Ok(resp))
+                Ok(Ok(NewExecOutcome::Buffered(resp)))
+            }
+            Ok(NewExecOutcome::Streaming(Some(rs), guards)) => {
+                drop(cp);
+                self.note(Engine::New.label(), "ok");
+                Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards)))
+            }
+            Ok(NewExecOutcome::Streaming(None, guards)) => {
+                drop(cp);
+                drop(guards);
+                self.finish_new(poc);
+                self.note(Engine::New.label(), "ok");
+                Ok(Ok(NewExecOutcome::Streaming(None, None)))
             }
             Err(e) => match blocked_by(&e) {
                 Some(block) if fallback_after_open(executed, self.new.executed_stmts()) => {
@@ -1160,7 +1281,7 @@ impl Router {
                     self.note(Engine::New.label(), "bug_blocked_after_open");
                     drop(cp);
                     self.finish_new(poc);
-                    Ok(Err(sql_error(&e)))
+                    Ok(Err(e))
                 }
                 Some(block) => {
                     debug_assert!(
@@ -1186,9 +1307,25 @@ impl Router {
                     drop(cp);
                     self.finish_new(poc);
                     self.note(Engine::New.label(), "error");
-                    Ok(Err(sql_error(&e)))
+                    Ok(Err(e))
                 }
             },
+        }
+    }
+
+    /// Buffered wrapper around [`Self::try_new_core`] for `COM_STMT_EXECUTE`.
+    async fn try_new(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        op: NewOp<'_>,
+        fallback: bool,
+    ) -> Result<Result<Response, SqlError>, NotRun> {
+        match self.try_new_core(poc, op, fallback).await? {
+            Ok(NewExecOutcome::Buffered(resp)) => Ok(Ok(resp)),
+            Ok(NewExecOutcome::Streaming(..)) => {
+                unreachable!("try_new only dispatches buffered ops")
+            }
+            Err(e) => Ok(Err(sql_error(&e))),
         }
     }
 
@@ -1257,7 +1394,6 @@ impl Router {
         r
     }
 
-    /// Parser options synced with the session's `tidb_enable_window_function`.
     /// [`Router::query`] before the transaction-end check.
     async fn query_inner(
         &mut self,
@@ -1270,180 +1406,18 @@ impl Router {
         let start = Instant::now();
         let stmt = match tidb_sql::ir::parse_one_with(sql, &opts) {
             Ok(s) => s,
-            Err(e) => {
-                // Go `session.Parse` (`session.go:1583-1592`) appends syntax/semantic parse errors
-                // (`ErrParse` 1064, `ErrUnknownCharacterSet` 1115, `ErrUnknownCollation` 1273) to
-                // the previous statement context without calling `ResetContextOfStmt`. Other
-                // prototype parser rejections (empty query 1065, multi-stmt 1235) use `self.fail`.
-                if !matches!(e.code, 1064 | 1115 | 1273) {
-                    return self.fail(poc, e);
-                }
-                let restricted = self.new.session().vars().in_restricted_sql;
-                let wrapped = if !restricted {
-                    let vars = self.new.session().vars();
-                    log_and_wrap_parse_error(
-                        self.conn_id,
-                        &vars.session_alias,
-                        &vars.enable_redact_log,
-                        sql,
-                        e,
-                    )
-                } else {
-                    e
-                };
-                if !restricted {
-                    let err_warn = parse_error_warn(&wrapped);
-                    match self.last.engine {
-                        Engine::New => {
-                            self.new
-                                .session_mut()
-                                .vars_mut()
-                                .stmt_ctx()
-                                .append_error(err_warn);
-                        }
-                        Engine::Poc => {
-                            poc.append_error_warning(tidb_base::contextutil::SQLWarn {
-                                level: tidb_base::contextutil::WarnLevelError.into(),
-                                err: err_warn,
-                            });
-                            self.poc_dirty = true;
-                        }
-                    }
-                }
-                self.last = LastStmtInfo::from_parse_error(&self.last, !restricted);
-                self.last.apply_to(self.new.session_mut().vars_mut());
-                return Err(wrapped);
-            }
+            Err(e) => return Err(self.handle_parse_error(poc, sql, e)),
         };
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);
-        if let Some(scope) = admin_flush_plan_cache_scope(&stmt) {
-            // The plan cache lives in the new stack (the plan-cache exception A3, decision 8):
-            // the new session runs the statement in every mode (the prototype has no plan
-            // cache and fences ADMIN statements).
-            poc.start_statement(StmtType::General, parse);
-            self.note(Engine::New.label(), "ok");
-            let r = self
-                .new
-                .session_mut()
-                .admin_flush_plan_cache(&stmt, sql, scope);
-            if r.is_ok() && !poc.in_txn() {
-                self.new
-                    .session_mut()
-                    .vars_mut()
-                    .set_txn_isolation_level_one_shot_state_for_next_txn();
+        match self.query_parsed_core(poc, stmt, sql, parse, false).await {
+            QueryCoreOutcome::Buffered(res) | QueryCoreOutcome::Poc(res) => res,
+            QueryCoreOutcome::StreamingResultSet(..)
+            | QueryCoreOutcome::StreamingOk
+            | QueryCoreOutcome::StreamingError(_) => {
+                unreachable!("query_inner only dispatches buffered mode")
             }
-            self.finish_new(poc);
-            return match r {
-                Ok(()) => Ok(Response::Ok(OkInfo {
-                    warnings: u16::try_from(self.last.warning_count).unwrap_or(u16::MAX),
-                    ..OkInfo::default()
-                })),
-                // Go's `writeError`: an `errors.New` error is ErrUnknown (1105).
-                Err(e) => Err(sql_error(&e)),
-            };
         }
-        let mut started = false;
-        let stmt = match self.route(&stmt, poc, false) {
-            Route::New => {
-                poc.start_statement(StmtType::Select, parse);
-                started = true;
-                let fallback = self.mode != NewStackMode::Strict;
-                match self.try_new(poc, NewOp::Query(stmt, sql), fallback).await {
-                    Ok(answered) => return answered,
-                    Err(NotRun::Unrestorable(e)) => return Err(e),
-                    Err(NotRun::NotIdle) => {}
-                    Err(NotRun::Blocked(block)) => {
-                        if self.mode == NewStackMode::Strict {
-                            return self.fail(
-                                poc,
-                                sql_error(&tidb_base::blocked::blocked(
-                                    &block,
-                                    "this statement on the new stack",
-                                )),
-                            );
-                        }
-                    }
-                }
-                // The new stack took the statement (its `Compile` writes to it, D05.3 spec
-                // §9.2): the PoC lowers a new parse of the same text. Only statements that
-                // fall back are parsed twice.
-                tidb_sql::ir::parse_one_with(sql, &opts)?
-            }
-            Route::Poc(reason) => {
-                self.note(Engine::Poc.label(), reason.label());
-                stmt
-            }
-        };
-        // A write in the PoC's read-only transaction (D05.4 spec §6.2): the statements of a
-        // transaction stay on the PoC (step 0), so this is the only place it is checked.
-        if let Some(e) = poc.txn_write_error(&stmt) {
-            return self.fail(poc, e);
-        }
-        let lowered = match tidb_sql::ir::lower_statement(&stmt, sql) {
-            Ok(l) => l,
-            Err(e) => return self.fail(poc, e),
-        };
-        if !started {
-            poc.start_statement(crate::stmt_type(&lowered.stmt), parse);
-        }
-        if lowered.param_count > 0 {
-            return self.fail(poc, crate::param_in_query());
-        }
-        // §4.5: SHOW WARNINGS / SHOW ERRORS go to the engine that ran the previous
-        // statement. Go's SHOW WARNINGS keeps the previous statement's warnings (its
-        // `ResetContextOfStmt` copies them), so the previous statement stays the new stack's
-        // while `ROW_COUNT()` resets to `0` and `FOUND_ROWS()` updates to the warning rows.
-        if let Statement::ShowWarnings { errors } = &lowered.stmt
-            && self.last.engine == Engine::New
-        {
-            let rs = self.new_stack_warnings(*errors);
-            self.last.affected_rows = 0;
-            self.last.found_rows = rs.rows.len() as u64;
-            let vars = self.new.session_mut().vars_mut();
-            self.last.apply_to(vars);
-            vars.stmt_ctx_mut().in_select_stmt = false;
-            return Ok(Response::ResultSet(rs));
-        }
-        poc.set_prev_stmt(&self.last);
-        let result = poc.run(&lowered).await;
-        let globals_loaded = self.globals_loaded;
-        let vars = self.new.session_mut().vars_mut();
-        match &lowered.stmt {
-            // A failing SET keeps the assignments before the failing one (Go's
-            // `SetExecutor.Next`), so the new session gets those too.
-            Statement::Set(assignments) => {
-                let applied = if result.is_ok() {
-                    assignments.len()
-                } else {
-                    poc.set_applied().min(assignments.len())
-                };
-                sync::sync_set(
-                    vars,
-                    &mut self.diverged,
-                    &mut self.pending_defaults,
-                    globals_loaded,
-                    &assignments[..applied],
-                    &poc.values(),
-                )
-            }
-            Statement::Use(_) if result.is_ok() => sync::sync_db(vars, &poc.values()),
-            _ => {}
-        }
-        if matches!(lowered.stmt, Statement::ShowWarnings { .. }) {
-            self.record_poc_stmt(LastStmtInfo::from_poc_show_warnings(&self.last, &result));
-            if let Some(one_shot) = poc.isolation_one_shot() {
-                self.new
-                    .session_mut()
-                    .vars_mut()
-                    .state
-                    .txn_isolation_level_one_shot = one_shot;
-            }
-        } else {
-            let is_select = matches!(lowered.stmt, Statement::Select(_));
-            self.finish_poc(poc, &result, is_select);
-        }
-        result
     }
 
     /// The rows of `SHOW WARNINGS` (`errors`: `SHOW ERRORS`) for a previous statement the

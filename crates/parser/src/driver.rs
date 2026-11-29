@@ -5,7 +5,9 @@
 use std::sync::OnceLock;
 
 use crate::{
-    actions::{EOF, PROD_LEN, PROD_LHS, REDUCERS, StartT, V, take_start},
+    actions::{
+        EOF, PROD_LEN, PROD_LHS, REDUCERS, STMT_LIST_LHS, StartT, V, stmt_list_len, take_start,
+    },
     actions_rt::SrcText,
     ctx::Ctx,
     lexer::Tok,
@@ -93,11 +95,12 @@ impl Tables {
 }
 
 pub enum Outcome {
-    Ok(StartT),
-    /// No action for the token at this index of the token slice (`== len` for end of input).
-    Syntax {
-        tok_index: usize,
+    Ok {
+        stmts: StartT,
+        stmt_spans: Vec<Span>,
     },
+    /// No action for the token at this index of the token slice (`== len` for end of input).
+    Syntax { tok_index: usize },
     /// An action called `ctx.fail()` (goyacc `return 1`): parsing stopped right after that
     /// reduction. The error is in `ctx.errors`.
     Aborted,
@@ -109,6 +112,7 @@ pub struct Driver {
     states: Vec<u32>,
     vals: Vec<V>,
     spans: Vec<(u32, u32)>,
+    stmt_spans: Vec<Span>,
 }
 
 impl Driver {
@@ -121,6 +125,7 @@ impl Driver {
         self.states.clear();
         self.vals.clear();
         self.spans.clear();
+        self.stmt_spans.clear();
         self.states.push(t.start);
         let mut i = 0usize;
         let eof_pos = src.len() as u32;
@@ -159,7 +164,22 @@ impl Driver {
                         self.spans[len - 1].1 as usize,
                     )
                 };
+                let is_stmt_list = PROD_LHS[p] == STMT_LIST_LHS;
+                let stmt_span = if is_stmt_list && n > 0 {
+                    Span::new(
+                        self.spans[len - 1].0 as usize,
+                        self.spans[len - 1].1 as usize,
+                    )
+                } else {
+                    Span::new(0, 0)
+                };
                 REDUCERS[p](&mut self.vals, &lx, span, ctx);
+                if is_stmt_list
+                    && let Some(top) = self.vals.last()
+                    && stmt_list_len(top) > self.stmt_spans.len()
+                {
+                    self.stmt_spans.push(stmt_span);
+                }
                 self.spans.truncate(len - n);
                 self.spans.push((span.start() as u32, span.end() as u32));
                 self.states.truncate(self.states.len() - n);
@@ -169,7 +189,10 @@ impl Driver {
                     return Outcome::Aborted;
                 }
             } else if a == ACCEPT {
-                return Outcome::Ok(take_start(self.vals.pop().unwrap()));
+                return Outcome::Ok {
+                    stmts: take_start(self.vals.pop().unwrap()),
+                    stmt_spans: std::mem::take(&mut self.stmt_spans),
+                };
             } else {
                 return Outcome::Syntax { tok_index: i };
             }

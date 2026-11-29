@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod rpc;
+mod server_engine;
 mod status;
 
 use std::net::IpAddr;
@@ -154,6 +155,10 @@ struct Args {
     /// TIDB_RS_NEW_STACK, when set, overrides this flag.
     #[arg(long, default_value = "off", value_parser = ["off", "fallback", "strict"])]
     new_stack: String,
+    /// MySQL protocol engine: `poc` (legacy `tidb-mysql-protocol`, default) or `server`
+    /// (ported `tidb-server` `BufferedReadConn` + `PacketIO` + `ClientConn` transport).
+    #[arg(long, default_value = "poc", value_parser = ["poc", "server"])]
+    protocol_engine: String,
     /// Record which engine ran each connection's last statement and serve it on the status
     /// port as `GET /debug/route?conn=<id>` (the test harness's coverage census, #260; off by
     /// default). TIDB_RS_ROUTE_TRACE=1 turns it on too.
@@ -747,10 +752,25 @@ fn main() {
         // Step 2: drop MySQL TCP listener -> DrainClients(15s, 1s) -> KillAllConnections()
         // while watchdogs, `/tidb/server/info`, `minstartts`, `all_schema_versions`,
         // `mdlCheckLoop`, and `/tidb/server_id` stay alive throughout the drain window.
-        let serve_res = Server::new(config, factory)
-            .with_runtime(pool, admission)
-            .serve(listener, shutdown)
-            .await;
+        let serve_res = if args.protocol_engine == "server" {
+            tidb_base::log_info!(
+                "MySQL protocol engine set to ported tidb-server transport (Part 2a bootstrap)",
+            );
+            server_engine::serve(
+                listener,
+                poc_session::server_driver::PocDriver::new(factory),
+                std::sync::Arc::clone(&session_mgr),
+                config.server_version.clone(),
+                pool,
+                shutdown,
+            )
+            .await
+        } else {
+            Server::new(config, factory)
+                .with_runtime(pool, admission)
+                .serve(listener, shutdown)
+                .await
+        };
         // Step 3: stop and join the 100ms watchdogs (<= 5s) cleanly after Server::serve exits.
         let _ = stop_watchdogs_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), eq_done_rx).await;

@@ -201,10 +201,6 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx enable_redact_log accessor
     fn enable_redact_log(&self) -> String;
 
-    /// Returns the original SQL of the current statement context.
-    // glue: QueryCtx original_sql accessor
-    fn original_sql(&self) -> String;
-
     /// Updates `SessionVars.connection_status` alongside `ClientConn.status`.
     // glue: QueryCtx connection_status updater
     fn set_connection_status(&mut self, status: i32);

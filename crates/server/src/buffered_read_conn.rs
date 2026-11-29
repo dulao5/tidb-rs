@@ -1,7 +1,8 @@
 //! go-file: pkg/server/internal/util/buffered_read_conn.go
 //!
-//! Buffered async connection wrapper with split read/write halves and a synchronous,
-//! non-blocking liveness probe for `SqlKiller::is_connection_alive`.
+//! Buffered async connection wrapper with split read/write halves, Go-compatible looping
+//! `Peek(n)` up to the 16 KiB buffer capacity, and a synchronous, non-blocking liveness
+//! probe for `SqlKiller::is_connection_alive`.
 
 use std::io;
 use std::pin::Pin;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use tidb_memory::sqlkiller::AliveFn;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 
 /// DefaultReaderSize is the default size of the read buffer (16 KiB).
@@ -20,10 +21,130 @@ pub type DynRead = Box<dyn AsyncRead + Send + Unpin>;
 /// Type-erased async write half owned by [`BufferedReadConn`] until handed to [`crate::packetio::PacketIO`].
 pub type DynWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
+/// Internal fixed-capacity buffered reader supporting Go `bufio.Reader.Peek(n)` semantics
+/// (looping reads until `n` bytes are buffered or EOF) and non-blocking `poll_read` liveness.
+pub(crate) struct InnerBufReader {
+    inner: DynRead,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl InnerBufReader {
+    // glue: fixed-capacity buffered reader constructor
+    fn new(inner: DynRead, cap: usize) -> Self {
+        Self {
+            inner,
+            buf: vec![0u8; cap],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    // glue: unread buffered bytes slice
+    fn buffer(&self) -> &[u8] {
+        &self.buf[self.pos..self.filled]
+    }
+
+    // glue: advance buffered read cursor
+    fn consume(&mut self, amt: usize) {
+        self.pos += amt;
+        if self.pos >= self.filled {
+            self.pos = 0;
+            self.filled = 0;
+        }
+    }
+
+    // glue: shift unread buffered bytes to offset 0 to reclaim tail space for Peek(n)
+    fn compact(&mut self) {
+        if self.pos > 0 {
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.filled -= self.pos;
+            self.pos = 0;
+        }
+    }
+
+    // glue: buffered async read
+    async fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let avail = self.filled - self.pos;
+        if avail > 0 {
+            let n = avail.min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.consume(n);
+            return Ok(n);
+        }
+        if out.len() >= self.buf.len() {
+            return self.inner.read(out).await;
+        }
+        self.pos = 0;
+        self.filled = self.inner.read(&mut self.buf).await?;
+        let n = self.filled.min(out.len());
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+
+    // glue: Go bufio.Reader.Peek(n) — loops until at least n bytes are buffered or EOF
+    async fn peek(&mut self, n: usize) -> io::Result<Vec<u8>> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bufio: buffer full",
+            ));
+        }
+        while self.filled - self.pos < n {
+            self.compact();
+            let got = self.inner.read(&mut self.buf[self.filled..]).await?;
+            if got == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
+            }
+            self.filled += got;
+        }
+        Ok(self.buf[self.pos..self.pos + n].to_vec())
+    }
+
+    // glue: non-blocking liveness probe preserving any newly read bytes in the buffer
+    fn poll_is_alive(&mut self) -> i32 {
+        if self.pos < self.filled {
+            return 1;
+        }
+        self.pos = 0;
+        self.filled = 0;
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut read_buf = ReadBuf::new(&mut self.buf);
+        match Pin::new(&mut self.inner).poll_read(&mut cx, &mut read_buf) {
+            Poll::Pending => 1,
+            Poll::Ready(Err(_)) => 0,
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    0
+                } else {
+                    self.filled = n;
+                    1
+                }
+            }
+        }
+    }
+
+    // glue: extract remaining unread bytes and underlying DynRead for TLS rewind
+    fn into_parts(self) -> (Vec<u8>, DynRead) {
+        let buffered = self.buf[self.pos..self.filled].to_vec();
+        (buffered, self.inner)
+    }
+}
+
 /// A buffered async connection wrapper supporting split read/write halves,
 /// non-blocking liveness checks, and TLS handshake buffer extraction.
 pub struct BufferedReadConn {
-    reader: Arc<Mutex<BufReader<DynRead>>>,
+    reader: Arc<Mutex<InnerBufReader>>,
     writer: parking_lot::Mutex<Option<DynWrite>>,
     remote_addr: String,
 }
@@ -57,10 +178,7 @@ impl BufferedReadConn {
         remote_addr: impl Into<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            reader: Arc::new(Mutex::new(BufReader::with_capacity(
-                DEFAULT_READER_SIZE,
-                reader,
-            ))),
+            reader: Arc::new(Mutex::new(InnerBufReader::new(reader, DEFAULT_READER_SIZE))),
             writer: parking_lot::Mutex::new(Some(writer)),
             remote_addr: remote_addr.into(),
         })
@@ -102,11 +220,11 @@ impl BufferedReadConn {
         guard.read(buf).await
     }
 
-    /// Reads exactly `buf.len()` bytes from the buffered connection.
-    ///
-    /// Returns `Ok(true)` if all bytes were read, `Ok(false)` on clean EOF at byte 0,
-    /// or `Err(UnexpectedEof)` if EOF occurs mid-read.
-    // glue: exact-read helper distinguishing clean EOF (0 bytes) from UnexpectedEof
+    /// Reads exactly `buf.len()` bytes matching Go `io.ReadFull`:
+    /// - `Ok(true)` if all `buf.len()` bytes were read,
+    /// - `Ok(false)` on EOF with **0 bytes** read (Go `io.EOF`),
+    /// - `Err(UnexpectedEof)` on EOF after `0 < n < buf.len()` bytes (Go `io.ErrUnexpectedEOF`).
+    // glue: Go io.ReadFull helper distinguishing 0-byte EOF from partial UnexpectedEof
     pub(crate) async fn read_full_or_eof(&self, buf: &mut [u8]) -> io::Result<bool> {
         let mut guard = self.reader.lock().await;
         let mut offset = 0;
@@ -126,26 +244,12 @@ impl BufferedReadConn {
         Ok(true)
     }
 
-    /// Peeks `n` bytes from the buffered connection without consuming them.
+    /// Peeks `n` bytes from the buffered connection without consuming them, looping reads
+    /// into the internal buffer until `n` bytes are available or EOF (matching Go `bufio.Peek`).
     // go: BufferedReadConn.Peek L1
     pub async fn peek(&self, n: usize) -> io::Result<Vec<u8>> {
-        if n == 0 {
-            return Ok(Vec::new());
-        }
         let mut guard = self.reader.lock().await;
-        if guard.buffer().len() >= n {
-            return Ok(guard.buffer()[..n].to_vec());
-        }
-        if guard.buffer().is_empty() {
-            let filled = guard.fill_buf().await?;
-            if filled.len() >= n {
-                return Ok(filled[..n].to_vec());
-            }
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"));
-        }
-        // Buffer already holds 1..n bytes; without shifting or consuming we cannot read more
-        // from BufReader directly, so report EOF if fewer than n bytes are buffered.
-        Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF"))
+        guard.peek(n).await
     }
 
     /// Detects whether the connection is still alive without blocking.
@@ -153,22 +257,12 @@ impl BufferedReadConn {
     /// - `< 0` (`-1`): unknown (reader lock is currently held by an active read).
     /// - `0`: not alive (EOF or read error).
     /// - `1`: still alive (buffered data available or socket would block / pending).
-    // go: BufferedReadConn.IsAlive L2 (non-blocking AsyncBufRead::poll_fill_buf with Waker::noop instead of 30us SetReadDeadline + Peek)
+    // go: BufferedReadConn.IsAlive L2 (non-blocking poll_read with Waker::noop instead of 30us SetReadDeadline + Peek)
     pub fn is_alive(&self) -> i32 {
         let Ok(mut guard) = self.reader.try_lock() else {
             return -1;
         };
-        if !guard.buffer().is_empty() {
-            return 1;
-        }
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        match Pin::new(&mut *guard).poll_fill_buf(&mut cx) {
-            Poll::Ready(Ok([])) => 0,
-            Poll::Ready(Ok(_)) => 1,
-            Poll::Ready(Err(_)) => 0,
-            Poll::Pending => 1,
-        }
+        guard.poll_is_alive()
     }
 
     /// Builds a synchronous [`AliveFn`] probe suitable for `SqlKiller.is_connection_alive`.
@@ -206,9 +300,7 @@ impl BufferedReadConn {
                 }));
             }
         };
-        let buf_reader = reader_mutex.into_inner();
-        let buffered = buf_reader.buffer().to_vec();
-        let raw_reader = buf_reader.into_inner();
+        let (buffered, raw_reader) = reader_mutex.into_inner().into_parts();
         let raw_writer = inner.writer.into_inner();
         Ok((buffered, raw_reader, raw_writer))
     }
@@ -216,7 +308,7 @@ impl BufferedReadConn {
     /// Exposes the internal reader mutex for tests verifying contention (`is_alive() == -1`).
     // glue: reader mutex accessor for testing try_lock contention
     #[cfg(test)]
-    pub(crate) fn reader_mutex(&self) -> &Arc<Mutex<BufReader<DynRead>>> {
+    pub(crate) fn reader_mutex(&self) -> &Arc<Mutex<InnerBufReader>> {
         &self.reader
     }
 }
@@ -269,5 +361,36 @@ mod tests {
         let (buffered, _r, w) = conn.into_parts().ok().expect("exclusive Arc unwinds");
         assert!(buffered.is_empty());
         assert!(w.is_some());
+    }
+
+    #[tokio::test]
+    async fn peek_loops_across_fragmented_segments_and_rejects_oversized_request() {
+        let (server, mut client) = tokio::io::duplex(4096);
+        let conn = BufferedReadConn::new(server);
+
+        // First fragment has only 2 bytes, second fragment arrives asynchronously with 4 more.
+        client.write_all(b"ab").await.unwrap();
+        // Prime the buffer with the first 2 bytes via peek(2).
+        assert_eq!(conn.peek(2).await.unwrap(), b"ab");
+
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            client.write_all(b"cdef").await.unwrap();
+            client
+        });
+
+        // Peek(6) must loop until all 6 bytes are buffered without losing "ab".
+        assert_eq!(conn.peek(6).await.unwrap(), b"abcdef");
+        let mut out = [0u8; 6];
+        assert_eq!(conn.read(&mut out).await.unwrap(), 6);
+        assert_eq!(&out, b"abcdef");
+
+        // Requesting more than DEFAULT_READER_SIZE returns InvalidInput ("bufio: buffer full").
+        let err = conn
+            .peek(DEFAULT_READER_SIZE + 1)
+            .await
+            .expect_err("oversized peek must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _client = writer.await.unwrap();
     }
 }
