@@ -8,34 +8,45 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
+use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
 use tidb_base::gofmt::Arg;
 use tidb_base::tls::TlsConnectionState;
 use tidb_base::{Error, errno, errors, go_args, mysql, terror};
 use tidb_execdetails::execdetails::StmtExecDetails;
 use tidb_memory::sqlkiller::{QueryInterrupted, SqlKiller};
+use tidb_parser::ast;
 use tidb_parser::auth::UserIdentity;
+use tidb_runtime::admission::Token;
 use tidb_runtime::cancel::ChildToken;
 use tidb_session::Session;
 use tidb_sessionctx::variable::names::InitConnect;
-use tidb_sessionctx::variable::tidb_defs::{DefHostname, DefaultAuthPlugin};
+use tidb_sessionctx::variable::session::SessionVars;
+use tidb_sessionctx::variable::session_methods::{
+    ConnTypeSocket, ConnTypeTLS, ConnTypeUnixSocket, ConnectionInfo,
+};
+use tidb_sessionctx::variable::tidb_defs::{DefHostname, DefWaitTimeout, DefaultAuthPlugin};
+use tidb_sessionctx::variable::varsutil::{OffInt, OnInt};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::buffered_read_conn::BufferedReadConn;
 use crate::column::{Info, ResultEncoder, dump_binary_row, dump_text_row};
-use crate::driver::{self, QueryCtx};
+use crate::driver::{self, QueryCtx, QueryStmt};
 use crate::dump;
 use crate::err::{
-    ErrAccessDenied, ErrAccessDeniedNoPassword, ErrNewAbortingConnection, ErrNotSupportedAuthMode,
-    ErrSecureTransportRequired,
+    ErrAccessDenied, ErrAccessDeniedNoPassword, ErrMultiStatementDisabled,
+    ErrNewAbortingConnection, ErrNotSupportedAuthMode, ErrSecureTransportRequired,
+    ErrServerShutdown,
 };
 use crate::packetio::{PacketIO, is_eof_error};
 use crate::parse::{self, Response41};
 use crate::resultset::ResultSet as TiDBResultSet;
 use crate::server::Server;
 use crate::tls::{RewindDuplex, TlsServerConfig, extract_tls_connection_state};
-use crate::util::{InputDecoder, length_encoded_int_size};
+use crate::util::{InputDecoder, length_encoded_int_size, parse_null_term_string};
 
 /// Connection status: actively dispatching / executing a command.
 pub const CONN_STATUS_DISPATCHING: i32 = 0;
@@ -66,6 +77,25 @@ impl Drop for WriteResultGuard {
     }
 }
 
+/// RAII guard ensuring `SqlKiller::reset` and statement-admission token release run on normal
+/// exit, error, cancellation, or unwind during `ClientConn::dispatch`.
+struct DispatchGuard {
+    server: Option<Arc<Server>>,
+    token: Option<Token>,
+    killer: Option<Arc<SqlKiller>>,
+}
+
+impl Drop for DispatchGuard {
+    // glue: release token and reset SqlKiller at dispatch exit
+    fn drop(&mut self) {
+        if let Some(killer) = self.killer.take() {
+            killer.reset();
+        }
+        if let (Some(server), Some(tok)) = (self.server.take(), self.token.take()) {
+            server.release_token_handle(tok);
+        }
+    }
+}
 /// Represents a MySQL client connection and its protocol transport state.
 pub struct ClientConn {
     pkt: Option<PacketIO>,
@@ -97,6 +127,12 @@ pub struct ClientConn {
     finish_cancel: Option<Arc<ChildToken>>,
     /// Per-connection shutdown token attached to `PacketIO` for `KILL CONNECTION`.
     conn_shutdown: Option<ChildToken>,
+    /// Per-dispatch cancellation token cancelled by `cancel_dispatch`.
+    dispatch_cancel: parking_lot::RwLock<Option<CancellationToken>>,
+    /// Ensures `close_conn` runs at most once (Go `closeOnce`).
+    closed: AtomicBool,
+    /// Notified when `ClientConn::run` exits (Go `close(cc.quit)`).
+    quit: Arc<Notify>,
     /// Optional OS username override for `auth_socket` unit tests (Go `mockOSUserForAuthSocketTest`).
     #[cfg(test)]
     mock_os_user: Option<String>,
@@ -126,6 +162,130 @@ fn trim_nul_bytes(data: &[u8]) -> Vec<u8> {
         .rposition(|&b| b != 0)
         .map_or(start, |idx| idx + 1);
     data[start..end].to_vec()
+}
+
+// glue: detect i/o timeout errors from PacketIO::read_packet
+fn is_timeout_error(err: &Error) -> bool {
+    err.to_string().contains("i/o timeout")
+}
+
+// glue: Go metrics.ExecuteErrorToLabel(err)
+fn execute_error_to_label(err: &Error) -> String {
+    if err.is_normalized() {
+        err.rfc_code().into_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+// glue: check whether err matches Go parser.ErrParse (code 1064)
+fn is_err_parse(err: &Error) -> bool {
+    err.is_normalized() && err.code() == errno::ErrParse as isize
+}
+
+/// Formats an error for the `err` field of `"command dispatched failed"`, matching Go
+/// `pkg/server/conn.go:1241-1257` (`errStrForLog`):
+/// - When `redact_mode != "OFF"` and error is `ErrParse` (1064): fixed redaction message.
+/// - For `ErrKeyExists` (1062), `ErrParse` (1064), or `ErrTableNotExists` (1146): message only,
+///   without stack trace.
+/// - For all other errors: `errors::error_stack(err)` (full stack regardless of
+///   `disable-error-stack`).
+// go: errStrForLog L1
+pub fn err_str_for_log(err: &Error, redact_mode: &str) -> Vec<u8> {
+    if redact_mode != errors::RedactLogDisable && is_err_parse(err) {
+        return b"fail to parse SQL, and must redact the whole error when enable log redaction"
+            .to_vec();
+    }
+    if tidb_kv::error::ErrKeyExists.equal(err)
+        || is_err_parse(err)
+        || tidb_infoschema::error::ErrTableNotExists.equal(err)
+    {
+        // Do not log stack for duplicated entry / parse / table-not-exists error.
+        err.error()
+    } else {
+        errors::error_stack(err)
+    }
+}
+
+/// Idempotently closes `cc`, releasing its connection ID, closing the underlying transport,
+/// decrementing `tidb_server_connections{resource_group}`, and closing its `QueryCtx`.
+// go: closeConn L1
+pub fn close_conn(cc: &mut ClientConn) -> Result<(), Error> {
+    if cc.closed.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    if cc.connection_id > 0 {
+        if let Some(server) = cc.server.as_ref() {
+            server.release_conn_id(cc.connection_id);
+        }
+        cc.connection_id = 0;
+    }
+    // Drop PacketIO before closing BufferedReadConn so the write half disconnects immediately.
+    cc.pkt = None;
+    if let Some(buf_conn) = cc.buf_read_conn.as_ref()
+        && let Err(io_err) = buf_conn.close()
+    {
+        let err = errors::new(io_err.to_string());
+        tidb_base::log_debug!("could not close connection", "error" => &err);
+    }
+    if let Some(ctx) = cc.ctx.as_deref_mut() {
+        let rg = ctx.resource_group_name();
+        tidb_metrics::connection_dec(&rg);
+        ctx.close()
+    } else {
+        tidb_metrics::connection_dec(tidb_metrics::DEFAULT_RESOURCE_GROUP);
+        Ok(())
+    }
+}
+
+/// Reports whether a connection-alive probe should be installed during statement execution
+/// (only autocommit, non-transaction DML statements), matching Go `conn.go:2087-2104`.
+// go: shouldInstallConnectionAliveDuringExecute L2 (unported DML AST nodes matched via Node.kind)
+pub fn should_install_connection_alive_during_execute(
+    stmt: &ast::Stmt,
+    sess_vars: &SessionVars,
+) -> bool {
+    if !sess_vars.is_autocommit() || sess_vars.in_txn() {
+        return false;
+    }
+    if let ast::Stmt::Execute(exec_stmt) = stmt {
+        let Some(entry) = sess_vars
+            .state
+            .prepared_stmts
+            .get(&exec_stmt.prep_stmt_id)
+            .or_else(|| {
+                sess_vars
+                    .state
+                    .prepared_stmt_name_to_id
+                    .get(&exec_stmt.name)
+                    .and_then(|id| sess_vars.state.prepared_stmts.get(id))
+            })
+        else {
+            return false;
+        };
+        let Some(plan_cache_stmt) =
+            entry.downcast_ref::<parking_lot::Mutex<tidb_executor::glue::PlanCacheStmt>>()
+        else {
+            return false;
+        };
+        let guard = plan_cache_stmt.lock();
+        return is_dml_stmt(&guard.prepared_ast.stmt);
+    }
+    is_dml_stmt(stmt)
+}
+
+// glue: checks whether an AST statement is INSERT / REPLACE / UPDATE / DELETE
+fn is_dml_stmt(stmt: &ast::Stmt) -> bool {
+    let ast::Stmt::Unported(node) = stmt else {
+        return false;
+    };
+    node.kind.starts_with("InsertIntoStmt#")
+        || node.kind.starts_with("ReplaceIntoStmt#")
+        || node.kind.starts_with("UpdateStmt#")
+        || node.kind.starts_with("UpdateStmtNoWith#")
+        || node.kind.starts_with("DeleteFromStmt#")
+        || node.kind.starts_with("DeleteWithoutUsingStmt#")
+        || node.kind.starts_with("DeleteWithUsingStmt#")
 }
 
 // glue: net.SplitHostPort equivalent handling IPv4, IPv6 `[::1]:port`, and hostnames
@@ -177,6 +337,9 @@ impl ClientConn {
             input_decoder: None,
             finish_cancel: None,
             conn_shutdown: None,
+            dispatch_cancel: parking_lot::RwLock::new(None),
+            closed: AtomicBool::new(false),
+            quit: Arc::new(Notify::new()),
             #[cfg(test)]
             mock_os_user: None,
         }
@@ -416,6 +579,52 @@ impl ClientConn {
         Ok(())
     }
 
+    /// Re-entrantly removes this connection from the server registry and closes it via
+    /// [`close_conn`].
+    // go: clientConn.Close L2 (DDL temp-index-write metric omitted on read-only node)
+    pub fn close(&mut self) -> Result<(), Error> {
+        if let Some(server) = self.server.as_ref() {
+            server.remove_client(self.connection_id);
+        }
+        close_conn(self)
+    }
+
+    /// Removes this connection from the server registry and closes it via [`close_conn`].
+    // go: clientConn.closeWithoutLock L1
+    pub fn close_without_lock(&mut self) -> Result<(), Error> {
+        if let Some(server) = self.server.as_ref() {
+            server.remove_client(self.connection_id);
+        }
+        close_conn(self)
+    }
+
+    /// Returns the active session's resource group name, defaulting to `"default"`.
+    // go: clientConn.currentResourceGroupName L1
+    pub fn current_resource_group_name(&self) -> String {
+        if let Some(ctx) = self.ctx.as_ref() {
+            let name = ctx.resource_group_name();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        tidb_metrics::DEFAULT_RESOURCE_GROUP.to_owned()
+    }
+
+    /// Moves the `tidb_server_connections` gauge from `old_group` to the current resource group.
+    // go: clientConn.moveResourceGroupCounter L1
+    pub fn move_resource_group_counter(&self, old_group: &str) {
+        let old = if old_group.is_empty() {
+            tidb_metrics::DEFAULT_RESOURCE_GROUP
+        } else {
+            old_group
+        };
+        let new_group = self.current_resource_group_name();
+        if old != new_group {
+            tidb_metrics::connection_dec(old);
+            tidb_metrics::connection_inc(&new_group);
+        }
+    }
+
     /// Writes the server's initial MySQL v10 handshake greeting packet.
     ///
     /// Opens a temporary session to enforce the 1st `max-connections` (`1040`) check point and
@@ -519,6 +728,46 @@ impl ClientConn {
             return Ok(());
         };
         pkt.write_packet(data).await
+    }
+
+    /// Returns the active idle read timeout in seconds: `tidb_idle_transaction_timeout` when in
+    /// a transaction and `> 0`, otherwise `wait_timeout` (`0` means infinite wait).
+    // go: clientConn.getWaitTimeout L1
+    pub fn get_wait_timeout(&self) -> u64 {
+        if let Some(ctx) = self.ctx.as_ref()
+            && ctx.in_txn()
+        {
+            let idle_txn = ctx.idle_transaction_timeout();
+            if idle_txn > 0 {
+                return idle_txn as u64;
+            }
+        }
+        self.get_session_vars_wait_timeout()
+    }
+
+    /// Reads the session variable `wait_timeout`, falling back to `DefWaitTimeout` (`28800`) on
+    /// missing or malformed values.
+    // go: clientConn.getSessionVarsWaitTimeout L1
+    pub fn get_session_vars_wait_timeout(&self) -> u64 {
+        let Some(ctx) = self.ctx.as_ref() else {
+            return DefWaitTimeout as u64;
+        };
+        let (val_str, exists) = ctx.get_system_var("wait_timeout");
+        if !exists {
+            return DefWaitTimeout as u64;
+        }
+        match val_str.parse::<u64>() {
+            Ok(v) => v,
+            Err(e) => {
+                let err = errors::new(e.to_string());
+                tidb_base::log_warn!(
+                    "get sysval wait_timeout failed, use default value",
+                    "conn" => self.connection_id,
+                    "error" => &err,
+                );
+                DefWaitTimeout as u64
+            }
+        }
     }
 
     /// Reads the client's `SSLRequest` (optional) and `HandshakeResponse41`, upgrades to TLS
@@ -839,6 +1088,15 @@ impl ClientConn {
         Ok(trim_nul_bytes(&data))
     }
 
+    /// Formats the session's `inTxn` and `autocommit` flags (`"inTxn:0, autocommit:1"`).
+    // go: clientConn.SessionStatusToString L1
+    pub fn session_status_to_string(&self) -> String {
+        let status = self.ctx.as_ref().map_or(0, |c| c.status());
+        let in_txn = u8::from((status & mysql::ServerStatusInTrans) > 0);
+        let auto_commit = u8::from((status & mysql::ServerStatusAutocommit) > 0);
+        format!("inTxn:{in_txn}, autocommit:{auto_commit}")
+    }
+
     /// Opens a fresh [`QueryCtx`] from the server driver and checks `instance.max-connections` (`1040`).
     // go: clientConn.openSession L1
     pub async fn open_session(&mut self) -> Result<(), Error> {
@@ -1145,6 +1403,460 @@ impl ClientConn {
         Ok(())
     }
 
+    /// Runs the MySQL connection command loop (`Dispatching <=> Reading`), enforcing idle
+    /// timeouts (`wait_timeout` / `tidb_idle_transaction_timeout`), graceful shutdown drain
+    /// between transactions, panic recovery via [`tidb_base::panic_guard::catch_unwind_future`],
+    /// structured error logging, metrics, and connection cleanup on exit.
+    // go: clientConn.Run L2 (uses catch_unwind_future instead of Go defer recover; omits OpenTracing/chunkAlloc)
+    pub async fn run(&mut self) {
+        let loop_res = tidb_base::panic_guard::catch_unwind_future(async {
+            loop {
+                if self
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.is_in_shutdown_mode())
+                    && !self.ctx.as_ref().is_some_and(|c| c.in_txn())
+                {
+                    return;
+                }
+
+                if !self.compare_and_swap_status(CONN_STATUS_DISPATCHING, CONN_STATUS_READING)
+                    || self.get_status() == CONN_STATUS_WAIT_SHUTDOWN
+                    || self
+                        .conn_shutdown
+                        .as_ref()
+                        .is_some_and(|tok| tok.is_cancelled())
+                {
+                    return;
+                }
+
+                let wait_timeout = self.get_wait_timeout();
+                if let Some(pkt) = self.pkt.as_mut() {
+                    pkt.set_read_timeout(Duration::from_secs(wait_timeout));
+                }
+                let start = Instant::now();
+                let conn_shutdown = self.conn_shutdown.clone();
+                let read_res = match conn_shutdown {
+                    Some(tok) => {
+                        tokio::select! {
+                            biased;
+                            _ = tok.cancelled() => {
+                                tidb_base::log_info!(
+                                    "read packet timeout because of killed connection",
+                                    "conn" => self.connection_id,
+                                );
+                                tidb_metrics::disconnected(tidb_metrics::Disconnect::Error);
+                                return;
+                            }
+                            res = self.read_packet() => res,
+                        }
+                    }
+                    None => self.read_packet().await,
+                };
+                let data = match read_res {
+                    Ok(d) => d,
+                    Err(err) => {
+                        if !is_eof_error(&err) {
+                            if is_timeout_error(&err) {
+                                if self.get_status() == CONN_STATUS_WAIT_SHUTDOWN
+                                    || self
+                                        .conn_shutdown
+                                        .as_ref()
+                                        .is_some_and(|tok| tok.is_cancelled())
+                                {
+                                    tidb_base::log_info!(
+                                        "read packet timeout because of killed connection",
+                                        "conn" => self.connection_id,
+                                    );
+                                } else {
+                                    let idle_time = start.elapsed();
+                                    tidb_base::log_info!(
+                                        "read packet timeout, close this connection",
+                                        "conn" => self.connection_id,
+                                        "idle" => idle_time,
+                                        "waitTimeout" => wait_timeout,
+                                        "error" => &err,
+                                    );
+                                }
+                            } else if err.code() == errno::ErrNetPacketTooLarge as isize {
+                                if let Err(write_err) = self.write_error(&err, None).await {
+                                    terror::log(Some(&write_err));
+                                }
+                            } else {
+                                let err_stack = errors::error_stack(&err);
+                                if !String::from_utf8_lossy(&err_stack)
+                                    .contains("use of closed network connection")
+                                {
+                                    tidb_base::log_warn!(
+                                        "read packet failed, close this connection",
+                                        "conn" => self.connection_id,
+                                        "error" => &err,
+                                    );
+                                }
+                            }
+                        }
+                        tidb_metrics::disconnected(tidb_metrics::Disconnect::Error);
+                        return;
+                    }
+                };
+
+                if !self.compare_and_swap_status(CONN_STATUS_READING, CONN_STATUS_DISPATCHING) {
+                    return;
+                }
+
+                if self
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.is_in_shutdown_mode())
+                    && !self.ctx.as_ref().is_some_and(|c| c.in_txn())
+                {
+                    return;
+                }
+
+                let start_time = Instant::now();
+                let dispatch_res = self.dispatch(&data).await;
+                if let Err(err) = dispatch_res {
+                    // TODO(audit-plugin #448): Go calls cc.audit(context.Background(), plugin.Error) at pkg/server/conn.go:1189
+                    if is_eof_error(&err) {
+                        self.add_metrics(data[0], start_time, None);
+                        tidb_metrics::disconnected(tidb_metrics::Disconnect::Ok);
+                        return;
+                    } else if terror::ErrResultUndetermined.equal(&err) {
+                        tidb_base::log_warn!(
+                            "result undetermined, close this connection",
+                            "conn" => self.connection_id,
+                            "error" => &err,
+                        );
+                        tidb_metrics::disconnected(tidb_metrics::Disconnect::Undetermined);
+                        return;
+                    } else if terror::ErrCritical.equal(&err) {
+                        tidb_metrics::critical_error_inc();
+                        tidb_base::log_fatal!(
+                            "critical error, stop the server",
+                            "conn" => self.connection_id,
+                            "error" => &err,
+                        );
+                        let _ = tidb_base::structured_log::logger().sync();
+                        if let Some(server) = self.server.as_ref() {
+                            server.handle_critical_error();
+                        }
+                        return;
+                    }
+
+                    let (txn_mode, db_names, rg, session_alias, timestamp, redact_mode) =
+                        match self.ctx.as_ref() {
+                            Some(ctx) => (
+                                ctx.readable_txn_mode(),
+                                ctx.db_names(),
+                                ctx.resource_group_name(),
+                                ctx.session_alias(),
+                                ctx.txn_timestamp(),
+                                ctx.enable_redact_log(),
+                            ),
+                            None => (
+                                String::new(),
+                                vec![String::new()],
+                                tidb_metrics::DEFAULT_RESOURCE_GROUP.to_owned(),
+                                String::new(),
+                                0,
+                                errors::RedactLogDisable.to_owned(),
+                            ),
+                        };
+
+                    let err_label = execute_error_to_label(&err);
+                    for db_name in &db_names {
+                        tidb_metrics::execute_error_inc(&err_label, db_name, &rg);
+                    }
+
+                    if err.code() == errno::ErrLockAcquireFailAndNoWaitSet as isize {
+                        tidb_base::log_debug!(
+                            "Expected error for FOR UPDATE NOWAIT",
+                            "conn" => self.connection_id,
+                            "error" => &err,
+                        );
+                    } else {
+                        let conn_info = self.conn_string();
+                        let cmd_name = mysql::Command2Str.get(&data[0]).copied().unwrap_or("");
+                        let status_str = self.session_status_to_string();
+                        let last_sql = GetLastStmtInConn::new(self).format();
+                        let err_bytes = err_str_for_log(&err, &redact_mode);
+                        tidb_base::log_info!(
+                            "command dispatched failed",
+                            "conn" => self.connection_id,
+                            "session_alias" => session_alias.as_str(),
+                            "connInfo" => conn_info.as_str(),
+                            "command" => cmd_name,
+                            "status" => status_str.as_str(),
+                            "sql" => last_sql.as_str(),
+                            "txn_mode" => txn_mode.as_str(),
+                            "timestamp" => timestamp,
+                            "err" => err_bytes.as_slice(),
+                        );
+                    }
+
+                    if let Err(err1) = self.write_error(&err, None).await {
+                        terror::log(Some(&err1));
+                    }
+                    self.add_metrics(data[0], start_time, Some(&err));
+                } else {
+                    self.add_metrics(data[0], start_time, None);
+                }
+
+                if let Some(pkt) = self.pkt.as_mut() {
+                    pkt.set_sequence(0);
+                    pkt.set_compressed_sequence(0);
+                }
+            }
+        })
+        .await;
+
+        if let Err((payload, bt)) = loop_res {
+            let err_msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else if let Some(e) = payload.downcast_ref::<Error>() {
+                e.to_string()
+            } else {
+                "panic".to_owned()
+            };
+            let session_alias = self
+                .ctx
+                .as_ref()
+                .map(|c| c.session_alias())
+                .unwrap_or_default();
+            let last_sql = GetLastStmtInConn::new(self).format();
+            let stack = bt.unwrap_or_else(|| {
+                tidb_base::errors::format_backtrace_string(
+                    &std::backtrace::Backtrace::force_capture(),
+                )
+            });
+            tidb_base::log_error!(
+                "connection running loop panic",
+                "conn" => self.connection_id,
+                "session_alias" => session_alias.as_str(),
+                "lastSQL" => last_sql.as_str(),
+                "err" => err_msg.as_str(),
+                "stack" => stack.as_str(),
+            );
+            let err = errors::new(err_msg);
+            if let Err(write_err) = self.write_error(&err, None).await {
+                terror::log(Some(&write_err));
+            }
+            tidb_metrics::panicked(tidb_metrics::PANIC_SESSION);
+        }
+
+        if self.get_status() != CONN_STATUS_SHUTDOWN
+            && let Err(err) = self.close()
+        {
+            terror::log(Some(&err));
+        }
+        self.quit.notify_waiters();
+    }
+
+    /// Records command totals, query duration, RPC count, and processed keys in `tidb-metrics`,
+    /// skipping DDL queries (`LastExecuteDDL`), matching Go `conn.go:1259-1306`.
+    // go: clientConn.addMetrics L2 (omits TxnWriteThroughputSLI write-throughput metric)
+    pub fn add_metrics(&self, cmd: u8, start_time: Instant, err: Option<&Error>) {
+        if cmd == mysql::ComQuery && self.ctx.as_ref().is_some_and(|c| c.is_last_execute_ddl()) {
+            return;
+        }
+        let resource_group_name = self.current_resource_group_name();
+        tidb_metrics::query_total_inc(cmd, err.is_none(), &resource_group_name);
+
+        let cost = start_time.elapsed();
+        let (sql_type, stmt_rg, db_names, req_count, processed_keys) = match self.ctx.as_ref() {
+            Some(ctx) => {
+                let st = ctx.stmt_type();
+                let sql_type = if st.is_empty() {
+                    tidb_metrics::GENERAL.to_owned()
+                } else {
+                    st
+                };
+                let (req_cnt, processed) = ctx.exec_details_metrics();
+                (
+                    sql_type,
+                    ctx.stmt_resource_group_name(),
+                    ctx.db_names(),
+                    req_cnt,
+                    processed,
+                )
+            }
+            None => (
+                tidb_metrics::GENERAL.to_owned(),
+                resource_group_name,
+                vec![String::new()],
+                0,
+                None,
+            ),
+        };
+
+        for db_name in &db_names {
+            tidb_metrics::observe_query_duration(&sql_type, db_name, &stmt_rg, cost);
+            tidb_metrics::observe_query_rpc_count(&sql_type, db_name, req_count as f64);
+            if let Some(keys) = processed_keys {
+                tidb_metrics::observe_query_processed_keys(&sql_type, db_name, keys as f64);
+            }
+        }
+    }
+
+    /// Dispatches one MySQL protocol command packet (`data[0]` = `COM_*` opcode), acquiring an
+    /// admission token, refreshing `InputDecoder` for non-UTF-8 charsets, updating `ProcessInfo`,
+    /// and resetting `SqlKiller` and packet counters on exit.
+    // go: clientConn.dispatch L2 (prepared/cursor COM_STMT_* commands land in Part 2d; omits pprof/TopSQL/OpenTracing)
+    pub async fn dispatch(&mut self, data: &[u8]) -> Result<(), Error> {
+        let now_instant = Instant::now();
+        let now_sys = SystemTime::now();
+        let in_txn = self
+            .ctx
+            .as_ref()
+            .is_some_and(|c| (c.status() & mysql::ServerStatusInTrans) > 0);
+        tidb_metrics::command_started(
+            now_instant.saturating_duration_since(self.last_active),
+            in_txn,
+        );
+
+        let cancel_tok = CancellationToken::new();
+        *self.dispatch_cancel.write() = Some(cancel_tok);
+
+        self.last_packet = data.to_vec();
+        let cmd = data[0];
+        let mut payload = &data[1..];
+
+        let token = match self.server.as_ref().map(Arc::clone) {
+            Some(server) => Some(server.acquire_token().await),
+            None => None,
+        };
+        let killer = self.ctx.as_ref().map(|c| c.sql_killer());
+        if let Some(k) = killer.as_ref() {
+            k.reset();
+        }
+        let _guard = DispatchGuard {
+            server: self.server.as_ref().map(Arc::clone),
+            token,
+            killer,
+        };
+
+        if let Some(ctx) = self.ctx.as_deref_mut()
+            && cmd < mysql::ComEnd
+        {
+            ctx.set_command_value(cmd);
+        }
+
+        // For ComQuery / ComStmtPrepare, strip optional single trailing NUL byte (Go issue #1989 / #39132).
+        if matches!(cmd, mysql::ComQuery | mysql::ComStmtPrepare) && payload.last() == Some(&0) {
+            payload = &payload[..payload.len() - 1];
+        }
+
+        // Refresh InputDecoder from @@character_set_client for text commands (#187).
+        let data_str = if matches!(
+            cmd,
+            mysql::ComInitDB | mysql::ComQuery | mysql::ComFieldList | mysql::ComStmtPrepare
+        ) {
+            self.init_input_encoder();
+            let decoded = match self.input_decoder.as_ref() {
+                Some(dec) => dec.decode_input(payload),
+                None => payload.to_vec(),
+            };
+            String::from_utf8_lossy(&decoded).into_owned()
+        } else {
+            String::new()
+        };
+
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            match cmd {
+                mysql::ComPing
+                | mysql::ComStmtClose
+                | mysql::ComStmtSendLongData
+                | mysql::ComStmtReset
+                | mysql::ComSetOption
+                | mysql::ComChangeUser => {
+                    ctx.set_process_info("", now_sys, cmd, 0);
+                }
+                mysql::ComInitDB => {
+                    let info = format!("use {data_str}");
+                    ctx.set_process_info(&info, now_sys, cmd, 0);
+                }
+                _ => {}
+            }
+        }
+
+        let res = match cmd {
+            mysql::ComQuit => Err(crate::packetio::ERR_EOF.share()),
+            mysql::ComInitDB => match self.use_db(&data_str).await {
+                Ok(()) => self.write_ok(None).await,
+                Err(err) => Err(err),
+            },
+            mysql::ComQuery => self.handle_query(&data_str).await,
+            mysql::ComFieldList => self.handle_field_list(&data_str).await,
+            mysql::ComRefresh => {
+                // Match Go conn.go:1423: index payload[0] directly (empty payload panics and
+                // is recovered by ClientConn::run as 1105).
+                let sub_cmd = payload[0];
+                self.handle_refresh(sub_cmd).await
+            }
+            mysql::ComShutdown => {
+                self.handle_query("SHUTDOWN").await?;
+                self.write_ok(None).await
+            }
+            mysql::ComStatistics => self.write_stats().await,
+            mysql::ComPing => {
+                if self.server.as_ref().is_none_or(|s| s.is_healthy()) {
+                    self.write_ok(None).await
+                } else {
+                    Err(ErrServerShutdown.clone())
+                }
+            }
+            mysql::ComChangeUser => self.handle_change_user(payload).await,
+            mysql::ComSetOption => self.handle_set_option(payload).await,
+            mysql::ComResetConnection => self.handle_reset_connection().await,
+            _ => Err(terror::ClassServer.synthesize(
+                errno::ErrUnknown,
+                format!("command {cmd} not supported now"),
+            )),
+        };
+
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.set_process_info("", now_sys, mysql::ComSleep, 0);
+            ctx.reset_packet_bytes();
+        }
+        *self.dispatch_cancel.write() = None;
+        self.last_active = Instant::now();
+        res
+    }
+
+    /// Writes the `COM_STATISTICS` (`0x09`) server statistics string packet matching Go
+    /// `pkg/server/conn.go:1468-1489`.
+    // go: clientConn.writeStats L1
+    pub async fn write_stats(&mut self) -> Result<(), Error> {
+        let mut uptime: i64 = 0;
+        if let Some(server) = self.server.as_ref() {
+            match server.start_timestamp() {
+                Err(err) => {
+                    tidb_base::log_error!(
+                        "Failed to get ServerInfo for uptime status",
+                        "error" => &err,
+                    );
+                }
+                Ok(start_ts) => {
+                    let now_secs = SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    uptime = now_secs.saturating_sub(start_ts);
+                }
+            }
+        }
+        let msg = format!(
+            "Uptime: {uptime}  Threads: 0  Questions: 0  Slow queries: 0  Opens: 0  Flush tables: 0  Open tables: 0  Queries per second avg: 0.000"
+        );
+        let mut data = Vec::with_capacity(4 + msg.len());
+        data.extend_from_slice(&[0u8; 4]);
+        data.extend_from_slice(msg.as_bytes());
+        self.write_packet(&mut data).await?;
+        self.flush(None).await
+    }
+
     /// Switches the active database by parsing and executing `use \`<db>\``.
     // go: clientConn.useDB L1
     pub async fn use_db(&mut self, db: &str) -> Result<(), Error> {
@@ -1325,6 +2037,203 @@ impl ClientConn {
             dump::uint16(&mut data, server_status);
         }
         self.write_packet(&mut data).await
+    }
+
+    /// Parses and executes a SQL query string (single or multi-statement), enforcing
+    /// `CLIENT_MULTI_STATEMENTS` / `tidb_multi_statement_mode` (`OFF` -> `8130`, `WARN` ->
+    /// `8130` warning, `ON` -> allow) and setting `SERVER_MORE_RESULTS_EXISTS` on non-final
+    /// statements, matching Go `pkg/server/conn.go:1747-1863`.
+    // go: clientConn.handleQuery L2 (omits write-path prefetchPointPlanKeys and TiFlash fallback)
+    pub async fn handle_query(&mut self, sql: &str) -> Result<(), Error> {
+        let (stmts, mut parser_warns) = {
+            let ctx = self
+                .ctx
+                .as_deref_mut()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            ctx.parse(sql)?
+        };
+
+        if stmts.is_empty() {
+            return self.write_ok(None).await;
+        }
+
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.set_in_multi_stmts(false);
+        }
+
+        if stmts.len() > 1 {
+            let capabilities = self
+                .ctx
+                .as_ref()
+                .map(|c| c.client_capability())
+                .filter(|&cap| cap != 0)
+                .unwrap_or(self.capability);
+            if capabilities & mysql::ClientMultiStatements == 0 {
+                let mode = self
+                    .ctx
+                    .as_ref()
+                    .map_or(OffInt, |c| c.multi_statement_mode());
+                if mode == OffInt {
+                    return Err(ErrMultiStatementDisabled.clone());
+                } else if mode != OnInt {
+                    parser_warns.push(SQLWarn {
+                        level: WarnLevelWarning.into(),
+                        err: ErrMultiStatementDisabled.clone(),
+                    });
+                }
+            }
+            if let Some(ctx) = self.ctx.as_deref_mut() {
+                ctx.set_in_multi_stmts(true);
+            }
+            tidb_metrics::multi_query(stmts.len());
+        }
+
+        let total = stmts.len();
+        for (i, stmt) in stmts.into_iter().enumerate() {
+            let is_last = i + 1 == total;
+            let (_retryable, res) = self.handle_stmt(stmt, &parser_warns, is_last).await;
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Cancels the active command dispatch token, if any (Go `conn.go:2078-2085`).
+    // go: clientConn.cancelDispatch L1
+    pub fn cancel_dispatch(&self) {
+        let tok = self.dispatch_cancel.read().clone();
+        if let Some(t) = tok {
+            t.cancel();
+        }
+    }
+
+    /// Executes one parsed statement, attaching `parser_warns` to the final statement or setting
+    /// `SERVER_MORE_RESULTS_EXISTS` on non-final statements, and streams any `ResultSet` or OK
+    /// response packet (Go `pkg/server/conn.go:2108-2196`).
+    // go: clientConn.handleStmt L2 (read-only node omits LOAD DATA LOCAL / file-transfer branches)
+    pub async fn handle_stmt(
+        &mut self,
+        stmt: QueryStmt,
+        warns: &[SQLWarn],
+        last_stmt: bool,
+    ) -> (bool, Result<(), Error>) {
+        // TODO(audit-plugin #448): Go calls cc.audit(context.Background(), plugin.Starting) at pkg/server/conn.go:2116
+
+        let mut stmt_detail = StmtExecDetails::default();
+        let checking_alive = self
+            .ctx
+            .as_ref()
+            .and_then(|c| c.as_tidb_session())
+            .is_some_and(|se| {
+                should_install_connection_alive_during_execute(&stmt.node, se.vars())
+            });
+        let mut clear_alive = if checking_alive {
+            Some(self.set_sql_killer_connection_alive())
+        } else {
+            None
+        };
+
+        let exec_res = match self.ctx.as_deref_mut() {
+            Some(ctx) => ctx.execute_stmt(stmt).await,
+            None => Err(errors::new("clientConn has no QueryCtx")),
+        };
+
+        let mut rs = match exec_res {
+            Ok(rs) => {
+                if rs.is_none()
+                    && let Some(clear) = clear_alive.take()
+                {
+                    clear();
+                }
+                rs
+            }
+            Err(err) => {
+                if let Some(clear) = clear_alive.take() {
+                    clear();
+                }
+                if let Some(ctx) = self.ctx.as_ref() {
+                    ctx.detach_mem_disk_tracker();
+                }
+                return (true, Err(err));
+            }
+        };
+
+        let mut status = self.ctx.as_ref().map_or(0, |c| c.status());
+        if last_stmt {
+            if let Some(ctx) = self.ctx.as_deref_mut() {
+                ctx.append_warnings(warns);
+            }
+        } else {
+            status |= mysql::ServerMoreResultsExists;
+        }
+
+        if let Some(mut result_set) = rs.take() {
+            if self.get_status() == CONN_STATUS_SHUTDOWN {
+                if let Some(ctx) = self.ctx.as_deref_mut() {
+                    let _ = result_set.close(ctx).await;
+                }
+                if let Some(clear) = clear_alive.take() {
+                    clear();
+                }
+                return (
+                    false,
+                    Err(tidb_base::dbterror::exeerrors::ErrQueryInterrupted.clone()),
+                );
+            }
+
+            let res = self
+                .write_result_set(&mut *result_set, false, status, 0, Some(&mut stmt_detail))
+                .await;
+            if let Some(ctx) = self.ctx.as_deref_mut() {
+                let _ = result_set.close(ctx).await;
+            }
+            if let Some(clear) = clear_alive.take() {
+                clear();
+            }
+            return match res {
+                (_, Ok(())) => (false, Ok(())),
+                (retryable, Err(err)) => (retryable, Err(err)),
+            };
+        }
+
+        if let Some(clear) = clear_alive.take() {
+            clear();
+        }
+        let res = self
+            .write_ok_with(mysql::OKHeader, true, status, Some(&mut stmt_detail))
+            .await;
+        (false, res)
+    }
+
+    /// Handles `COM_FIELD_LIST` (`0x04`): returns column definitions (with default values) for
+    /// the requested table followed by an EOF packet (Go `pkg/server/conn.go:2319-2339`).
+    // go: clientConn.handleFieldList L1
+    pub async fn handle_field_list(&mut self, sql: &str) -> Result<(), Error> {
+        let table = sql.split('\0').next().unwrap_or("");
+        let columns = {
+            let ctx = self
+                .ctx
+                .as_deref_mut()
+                .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            ctx.field_list(table).await?
+        };
+        let mut data = Vec::with_capacity(1024);
+        data.resize(4, 0);
+        self.init_result_encoder();
+        let write_res = async {
+            for col in &columns {
+                data.truncate(4);
+                col.dump_with_default(&mut data, self.rs_encoder.as_mut());
+                self.write_packet(&mut data).await?;
+            }
+            let status = self.ctx.as_ref().map_or(0, |c| c.status());
+            self.write_eof(status, None).await?;
+            self.flush(None).await
+        }
+        .await;
+        if let Some(enc) = self.rs_encoder.as_mut() {
+            enc.clean();
+        }
+        write_res
     }
 
     /// Installs a synchronous connection-liveness probe on the session's `SqlKiller` and returns
@@ -1609,6 +2518,217 @@ impl ClientConn {
                 .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
         }
         (false, Ok(()))
+    }
+
+    /// Handles `COM_CHANGE_USER` (`0x11`): parses credentials, skips the 2-byte charset without
+    /// changing `self.collation`, re-checks `max-connections` (`1040`), authenticates with
+    /// `zstd_level = 0`, and rolls back completely to the previous session on any error
+    /// (Go `pkg/server/conn.go:2592-2670`).
+    // go: clientConn.handleChangeUser L1
+    pub async fn handle_change_user(&mut self, data: &[u8]) -> Result<(), Error> {
+        let old_resource_group = self.current_resource_group_name();
+        let old_user = self.user.clone();
+        let old_dbname = self.dbname.clone();
+        let old_auth_plugin = self.auth_plugin.clone();
+
+        let (user_bytes, rest) = parse_null_term_string(data);
+        let new_user = String::from_utf8_lossy(user_bytes.unwrap_or_default()).into_owned();
+        if rest.is_empty() {
+            return Err(mysql::ErrMalformPacket.clone());
+        }
+        let pass_len = usize::from(rest[0]);
+        let rest = &rest[1..];
+        if pass_len > rest.len() {
+            return Err(mysql::ErrMalformPacket.clone());
+        }
+        let pass = rest[..pass_len].to_vec();
+        let rest = &rest[pass_len..];
+        let (db_bytes, mut rest) = parse_null_term_string(rest);
+        let new_dbname = String::from_utf8_lossy(db_bytes.unwrap_or_default()).into_owned();
+        let mut plugin_name = String::new();
+        if !rest.is_empty() {
+            // Skip 2-byte character set without mutating cc.collation.
+            if self.capability & mysql::ClientProtocol41 > 0 && rest.len() >= 2 {
+                rest = &rest[2..];
+            }
+            if self.capability & mysql::ClientPluginAuth > 0 && !rest.is_empty() {
+                let (plugin_bytes, _) = parse_null_term_string(rest);
+                plugin_name =
+                    String::from_utf8_lossy(plugin_bytes.unwrap_or_default()).into_owned();
+            }
+        }
+
+        let mut old_ctx = self.ctx.take();
+        self.user = new_user;
+        self.dbname = new_dbname;
+
+        let switch_res: Result<(), Error> = async {
+            self.open_session().await?;
+            let mut fake_resp = Response41 {
+                auth: pass,
+                auth_plugin: plugin_name,
+                capability: self.capability,
+                zstd_level: 0,
+                ..Response41::default()
+            };
+            if !fake_resp.auth_plugin.is_empty() {
+                let new_pass = self.check_auth_plugin(&mut fake_resp).await?;
+                if !new_pass.is_empty() {
+                    fake_resp.auth = new_pass;
+                }
+            }
+            self.open_session_and_do_auth(
+                &fake_resp.auth,
+                &fake_resp.auth_plugin,
+                fake_resp.zstd_level,
+            )
+            .await
+        }
+        .await;
+
+        if let Err(err) = switch_res {
+            if let Some(mut new_ctx) = self.ctx.take()
+                && let Err(close_err) = new_ctx.close()
+            {
+                tidb_base::log_debug!(
+                    "close new context failed",
+                    "conn" => self.connection_id,
+                    "error" => &close_err,
+                );
+            }
+            self.set_ctx(old_ctx);
+            self.user = old_user;
+            self.dbname = old_dbname;
+            self.auth_plugin = old_auth_plugin;
+            return Err(err);
+        }
+
+        if let Some(mut old) = old_ctx.take()
+            && let Err(close_err) = old.close()
+        {
+            tidb_base::log_debug!(
+                "close old context failed",
+                "conn" => self.connection_id,
+                "error" => &close_err,
+            );
+        }
+        self.move_resource_group_counter(&old_resource_group);
+        self.handle_common_connection_reset().await
+    }
+
+    /// Handles `COM_RESET_CONNECTION` (`0x1f`): closes the current session, opens a fresh
+    /// session for the same `UserIdentity` without password re-verification, restores `self.dbname`
+    /// (`conn_db`), and sends OK (Go `pkg/server/conn.go:2672-2702`).
+    // go: clientConn.handleResetConnection L1
+    pub async fn handle_reset_connection(&mut self) -> Result<(), Error> {
+        let old_resource_group = self.current_resource_group_name();
+        let user = self.ctx.as_ref().and_then(|c| c.user()).unwrap_or_default();
+
+        if let Some(mut old_ctx) = self.ctx.take()
+            && let Err(close_err) = old_ctx.close()
+        {
+            tidb_base::log_debug!(
+                "close old context failed",
+                "conn" => self.connection_id,
+                "error" => &close_err,
+            );
+        }
+
+        let server = self
+            .server
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| errors::new("clientConn has no Server"))?;
+        let tidb_ctx = server
+            .driver()
+            .open_ctx(
+                self.connection_id,
+                self.capability,
+                self.collation,
+                &self.dbname,
+                self.tls_state.as_ref().map(Arc::clone),
+            )
+            .await?;
+        self.set_ctx(Some(tidb_ctx));
+        self.move_resource_group_counter(&old_resource_group);
+
+        let auth_ok = self
+            .ctx
+            .as_deref_mut()
+            .is_some_and(|c| c.auth_without_verification(&user));
+        if !auth_ok {
+            return Err(errors::new("Could not reset connection"));
+        }
+
+        if !self.dbname.is_empty() {
+            let db = self.dbname.clone();
+            self.use_db(&db).await?;
+        }
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.set_session_manager(Some(server.session_manager()));
+        }
+
+        self.handle_common_connection_reset().await
+    }
+
+    /// Populates `SessionVars.connection_info` after `COM_CHANGE_USER` or `COM_RESET_CONNECTION`
+    /// and writes the OK response (Go `pkg/server/conn.go:2704-2724`).
+    // go: clientConn.handleCommonConnectionReset L2 (audit plugin hook marked #448)
+    pub async fn handle_common_connection_reset(&mut self) -> Result<(), Error> {
+        let conn_info = self.build_connection_info();
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.set_connection_info(conn_info);
+        }
+        // TODO(audit-plugin #448): Go calls plugin.ForeachPlugin(plugin.Audit, plugin.ChangeUser, connInfo) at pkg/server/conn.go:2709-2719
+        self.write_ok(None).await
+    }
+
+    /// Handles `COM_REFRESH` (`0x07`): executes `"FLUSH PRIVILEGES"` for subcommand `0x01`
+    /// (triggering local read-only privilege reload) and writes OK (Go `conn.go:2727-2734`).
+    // go: clientConn.handleRefresh L1
+    pub async fn handle_refresh(&mut self, sub_command: u8) -> Result<(), Error> {
+        if sub_command == 0x01 {
+            self.handle_query("FLUSH PRIVILEGES").await?;
+        }
+        self.write_ok(None).await
+    }
+
+    // glue: builds ConnectionInfo snapshot (full go: clientConn.connectInfo lands in server.rs Part 2f)
+    fn build_connection_info(&self) -> ConnectionInfo {
+        let (conn_type, ssl_version) = if self.is_unix_socket {
+            (ConnTypeUnixSocket.to_owned(), String::new())
+        } else if let Some(tls) = self.tls_state.as_ref() {
+            let ver = match tls.version {
+                tidb_base::tls::TLS_VERSION_12 => "TLSv1.2".to_owned(),
+                tidb_base::tls::TLS_VERSION_13 => "TLSv1.3".to_owned(),
+                other => format!("Unknown TLS version: {other}"),
+            };
+            (ConnTypeTLS.to_owned(), ver)
+        } else {
+            (ConnTypeSocket.to_owned(), String::new())
+        };
+        let global_cfg = tidb_base::config::get_global_config();
+        ConnectionInfo {
+            connection_id: self.connection_id,
+            connection_type: conn_type,
+            host: self.peer_host.clone(),
+            client_ip: self.peer_host.clone(),
+            client_port: self.peer_port.clone(),
+            server_id: 1,
+            server_ip: self.server_host.clone(),
+            server_port: i64::from(self.server.as_ref().map_or(4000, |s| s.port())),
+            duration: 0.0,
+            user: self.user.clone(),
+            server_os_login_user: String::new(),
+            os_version: String::new(),
+            client_version: String::new(),
+            server_version: tidb_log::release_version(&global_cfg),
+            ssl_version,
+            pid: i64::from(std::process::id()),
+            db: self.dbname.clone(),
+            auth_method: self.auth_plugin.clone(),
+            attributes: self.attrs.clone(),
+        }
     }
 
     /// Binds (or replaces) the underlying [`BufferedReadConn`], creating `PacketIO` on first
@@ -1931,11 +3051,23 @@ impl<'a> GetLastStmtInConn<'a> {
         }
         let cmd = self.cc.last_packet[0];
         let data = &self.cc.last_packet[1..];
+        let decode_text = |bytes: &[u8]| -> String {
+            if let Some(dec) = self.cc.input_decoder.as_ref() {
+                String::from_utf8_lossy(&dec.decode_input(bytes)).into_owned()
+            } else {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        };
         match cmd {
-            mysql::ComInitDB => format!("Use {}", String::from_utf8_lossy(data)),
-            mysql::ComFieldList => format!("ListFields {}", String::from_utf8_lossy(data)),
+            mysql::ComInitDB => format!("Use {}", decode_text(data)),
+            mysql::ComFieldList => format!("ListFields {}", decode_text(data)),
             mysql::ComQuery | mysql::ComStmtPrepare => {
-                let raw = String::from_utf8_lossy(data);
+                let trimmed = if data.last() == Some(&0) {
+                    &data[..data.len() - 1]
+                } else {
+                    data
+                };
+                let raw = decode_text(trimmed);
                 let redact = self
                     .cc
                     .ctx

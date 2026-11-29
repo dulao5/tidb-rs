@@ -279,6 +279,35 @@ static EXECUTE_ERROR_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+static CRITICAL_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new("critical_error_total", "Counter of critical errors.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
+static QUERY_RPC_COUNT: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "server", "query_statement_rpc_count"),
+        "Bucketed histogram of execution rpc count of handled query statements.",
+        exp_buckets(1.0, 1.5, 23),
+        &["sql_type", "db"],
+    )
+});
+
+static QUERY_PROCESSED_KEYS: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "server", "query_statement_processed_keys"),
+        "Bucketed histogram of processed key count during the scan of handled query statements.",
+        exp_buckets(1.0, 2.0, 32),
+        &["sql_type", "db"],
+    )
+});
+
 static SERVER_EVENT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter_vec(
         ("tidb", "server", "event_total"),
@@ -650,6 +679,9 @@ fn register_all() {
         DISCONNECTION_TOTAL.with_label_values(&[r]);
     }
     LazyLock::force(&EXECUTE_ERROR_TOTAL);
+    LazyLock::force(&CRITICAL_ERROR_TOTAL);
+    LazyLock::force(&QUERY_RPC_COUNT);
+    LazyLock::force(&QUERY_PROCESSED_KEYS);
     LazyLock::force(&SERVER_EVENT_KILL);
     LazyLock::force(&HANDSHAKE_ERROR_TOTAL);
     for t in ["prepared", "non-prepared"] {
@@ -754,17 +786,45 @@ pub fn connection_closed() {
     CONNECTIONS_DEFAULT.dec();
 }
 
+/// Increment `tidb_server_connections{resource_group}`.
+pub fn connection_inc(resource_group: &str) {
+    if resource_group.is_empty() || resource_group == DEFAULT_RESOURCE_GROUP {
+        CONNECTIONS_DEFAULT.inc();
+    } else {
+        CONNECTIONS.with_label_values(&[resource_group]).inc();
+    }
+}
+
+/// Decrement `tidb_server_connections{resource_group}`.
+pub fn connection_dec(resource_group: &str) {
+    if resource_group.is_empty() || resource_group == DEFAULT_RESOURCE_GROUP {
+        CONNECTIONS_DEFAULT.dec();
+    } else {
+        CONNECTIONS.with_label_values(&[resource_group]).dec();
+    }
+}
+
+/// Current `tidb_server_connections{resource_group}` (tests).
+pub fn connections_for_group(resource_group: &str) -> i64 {
+    if resource_group.is_empty() || resource_group == DEFAULT_RESOURCE_GROUP {
+        CONNECTIONS_DEFAULT.get()
+    } else {
+        CONNECTIONS.with_label_values(&[resource_group]).get()
+    }
+}
+
 /// Current `tidb_server_connections` (Go's `/status` reports the live connection count).
 pub fn connections() -> i64 {
     CONNECTIONS_DEFAULT.get()
 }
 
 /// Why a connection ended (Go `server/metrics`: `ok` after COM_QUIT, `error` when reading the
-/// next command failed, including EOF without COM_QUIT).
+/// next command failed, including EOF without COM_QUIT, `undetermined` on `ErrResultUndetermined`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disconnect {
     Ok,
     Error,
+    Undetermined,
 }
 
 /// Go `metrics.LabelSession`: the `type` of a panic recovered in a connection's loop.
@@ -800,12 +860,106 @@ pub fn handshake_error_total() -> u64 {
     HANDSHAKE_ERROR_TOTAL.get()
 }
 
+/// Go `metrics.CriticalErrorCounter.Add(1)`.
+pub fn critical_error_inc() {
+    CRITICAL_ERROR_TOTAL.inc();
+}
+
+/// Current `tidb_server_critical_error_total` value (tests).
+pub fn critical_error_total() -> u64 {
+    CRITICAL_ERROR_TOTAL.get()
+}
+
 pub fn disconnected(how: Disconnect) {
     let label = match how {
         Disconnect::Ok => "ok",
         Disconnect::Error => "error",
+        Disconnect::Undetermined => "undetermined",
     };
     DISCONNECTION_TOTAL.with_label_values(&[label]).inc();
+}
+
+/// Current `tidb_server_disconnection_total{result}` value (tests).
+pub fn disconnection_total(how: Disconnect) -> u64 {
+    let label = match how {
+        Disconnect::Ok => "ok",
+        Disconnect::Error => "error",
+        Disconnect::Undetermined => "undetermined",
+    };
+    DISCONNECTION_TOTAL.with_label_values(&[label]).get()
+}
+
+/// Pre-initializes the server metrics children (`server/metrics.InitMetricsVars`).
+pub fn init_server_metrics_vars() {
+    for cmd in NAMED_COMMANDS {
+        query_total_child(cmd, true);
+        query_total_child(cmd, false);
+    }
+    for r in ["ok", "error", "undetermined"] {
+        DISCONNECTION_TOTAL.with_label_values(&[r]);
+    }
+    LazyLock::force(&CONN_IDLE_NOT_IN_TXN);
+    LazyLock::force(&CONN_IDLE_IN_TXN);
+    LazyLock::force(&PACKET_IN);
+    LazyLock::force(&PACKET_OUT);
+}
+
+/// Increments `tidb_server_query_total{type, result, resource_group}`.
+pub fn query_total_inc(cmd: u8, ok: bool, resource_group: &str) {
+    if resource_group.is_empty() || resource_group == DEFAULT_RESOURCE_GROUP {
+        query_total_child(cmd, ok).inc();
+    } else {
+        QUERY_TOTAL
+            .with_label_values(&[
+                command_label(cmd),
+                if ok { "OK" } else { "Error" },
+                resource_group,
+            ])
+            .inc();
+    }
+}
+
+/// Observes `tidb_server_handle_query_duration_seconds{sql_type, db, resource_group}`.
+pub fn observe_query_duration(sql_type: &str, db: &str, resource_group: &str, elapsed: Duration) {
+    let rg = if resource_group.is_empty() {
+        DEFAULT_RESOURCE_GROUP
+    } else {
+        resource_group
+    };
+    QUERY_DURATION
+        .with_label_values(&[sql_type, db, rg])
+        .observe(elapsed.as_secs_f64());
+}
+
+/// Observes `tidb_server_query_statement_rpc_count{sql_type, db}`.
+pub fn observe_query_rpc_count(sql_type: &str, db: &str, count: f64) {
+    QUERY_RPC_COUNT
+        .with_label_values(&[sql_type, db])
+        .observe(count);
+}
+
+/// Observes `tidb_server_query_statement_processed_keys{sql_type, db}`.
+pub fn observe_query_processed_keys(sql_type: &str, db: &str, keys: f64) {
+    QUERY_PROCESSED_KEYS
+        .with_label_values(&[sql_type, db])
+        .observe(keys);
+}
+
+/// Increments `tidb_server_execute_error_total{type, db, resource_group}`.
+pub fn execute_error_inc(err_label: &str, db: &str, resource_group: &str) {
+    let rg = if resource_group.is_empty() {
+        DEFAULT_RESOURCE_GROUP
+    } else {
+        resource_group
+    };
+    EXECUTE_ERROR_TOTAL
+        .with_label_values(&[err_label, db, rg])
+        .inc();
+}
+
+/// Current `tidb_server_multi_query_num` sample count (tests).
+pub fn multi_query_sample_count() -> u64 {
+    MULTI_QUERY_NUM.get_sample_count()
 }
 
 fn query_total_child(cmd: u8, ok: bool) -> &'static IntCounter {

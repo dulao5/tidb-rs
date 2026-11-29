@@ -271,6 +271,12 @@ impl ServerSessionManager {
         self.clients.write().insert(ctrl.conn_id, ctrl);
     }
 
+    /// Removes `conn_id` from the registry without releasing its connection ID.
+    // glue: connection map removal (Go delete(s.clients, id))
+    pub fn remove_client(&self, conn_id: u64) {
+        self.clients.write().remove(&conn_id);
+    }
+
     /// Removes `conn_id` from the registry and releases it back to the ID pool.
     // glue: connection map removal and ID release
     pub fn unregister_conn(&self, conn_id: u64) {

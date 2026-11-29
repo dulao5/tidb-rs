@@ -771,6 +771,62 @@ impl QueryCtx for PocSessionCtx {
         Ok(())
     }
 
+    fn auth_without_verification(&mut self, user: &UserIdentity) -> bool {
+        let Some(handle) = self
+            .session
+            .state
+            .shared
+            .privileges
+            .as_ref()
+            .map(|p| Arc::clone(p.handle()))
+        else {
+            self.session.state.raw_user = user.username.clone();
+            self.session.state.peer_host = user.hostname.clone();
+            self.session.state.user = format!("{}@{}", user.username, user.hostname);
+            if let Some(se) = self.as_tidb_session_mut() {
+                se.vars_mut().user = Some(user.clone());
+            }
+            return true;
+        };
+        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
+        let auth_user = if user.auth_username.is_empty() {
+            user.username.as_str()
+        } else {
+            user.auth_username.as_str()
+        };
+        let auth_host = if user.auth_hostname.is_empty() {
+            user.hostname.as_str()
+        } else {
+            user.auth_hostname.as_str()
+        };
+        if !up.get_auth_without_verification(auth_user, auth_host) {
+            return false;
+        }
+        let matched_user = up.user.clone();
+        let matched_host = up.host.clone();
+        let default_roles = handle.get().get_default_roles(&matched_user, &matched_host);
+        let pm: tidb_privilege::PrivilegeManagerRef = Arc::new(up);
+        self.session.state.raw_user = user.username.clone();
+        self.session.state.peer_host = user.hostname.clone();
+        self.session.state.user = format!("{}@{}", user.username, user.hostname);
+        self.session.state.auth_user = matched_user.clone();
+        self.session.state.auth_host = matched_host.clone();
+        self.session.state.current_user = format!("{matched_user}@{matched_host}");
+        self.session.state.reopen.info.user = user.username.clone();
+        self.session.state.reopen.info.peer = user.hostname.clone();
+        self.session.state.reopen.info.auth_user = Some(matched_user);
+        self.session.state.reopen.info.auth_host = Some(matched_host);
+        self.session.state.privilege_manager = Some(Arc::clone(&pm));
+        self.session.state.active_roles = default_roles.clone();
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.set_privilege_manager(Some(pm));
+            let vars = se.vars_mut();
+            vars.user = Some(user.clone());
+            vars.active_roles = default_roles;
+        }
+        true
+    }
+
     fn set_port(&mut self, port: &str) {
         if let Some(se) = self.as_tidb_session_mut() {
             se.vars_mut().port = port.to_owned();
@@ -975,6 +1031,197 @@ impl QueryCtx for PocSessionCtx {
             router.new_stack_mut().session_mut().close();
         }
         Ok(())
+    }
+
+    fn user(&self) -> Option<UserIdentity> {
+        if let Some(se) = self.as_tidb_session()
+            && let Some(u) = se.vars().user.clone()
+        {
+            return Some(u);
+        }
+        (!self.session.state.user.is_empty()).then(|| UserIdentity {
+            username: self.session.state.user.clone(),
+            hostname: self.session.state.reopen.info.peer.clone(),
+            current_user: false,
+            auth_username: self
+                .session
+                .state
+                .reopen
+                .info
+                .auth_user
+                .clone()
+                .unwrap_or_else(|| self.session.state.user.clone()),
+            auth_hostname: self
+                .session
+                .state
+                .reopen
+                .info
+                .auth_host
+                .clone()
+                .unwrap_or_else(|| self.session.state.reopen.info.peer.clone()),
+            auth_plugin: String::new(),
+        })
+    }
+
+    fn resource_group_name(&self) -> String {
+        self.as_tidb_session()
+            .map(|se| se.vars().resource_group_name.clone())
+            .unwrap_or_default()
+    }
+
+    fn client_capability(&self) -> u32 {
+        if let Some(se) = self.as_tidb_session() {
+            return se.vars().client_capability;
+        }
+        self.session.state.reopen.info.capability
+    }
+
+    fn in_txn(&self) -> bool {
+        if self.session.state.txn.is_some() {
+            return true;
+        }
+        self.as_tidb_session().is_some_and(|se| se.vars().in_txn())
+    }
+
+    fn idle_transaction_timeout(&self) -> i64 {
+        self.as_tidb_session()
+            .map(|se| se.vars().idle_transaction_timeout)
+            .unwrap_or(0)
+    }
+
+    fn get_system_var(&self, name: &str) -> (String, bool) {
+        if let Some(se) = self.as_tidb_session() {
+            return se.vars().get_system_var(name);
+        }
+        if let Some(s) = self.session.state.default_vars.as_ref() {
+            return s.vars().get_system_var(name);
+        }
+        (String::new(), false)
+    }
+
+    fn multi_statement_mode(&self) -> i64 {
+        self.as_tidb_session()
+            .map(|se| se.vars().multi_statement_mode)
+            .unwrap_or(0)
+    }
+
+    fn set_in_multi_stmts(&mut self, in_multi: bool) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().in_multi_stmts = in_multi;
+        }
+    }
+
+    fn append_warnings(&mut self, warns: &[SQLWarn]) {
+        if let Some(se) = self.as_tidb_session() {
+            se.vars().stmt_ctx().append_warnings(warns);
+        }
+        self.session.state.warnings.extend(warns.iter().cloned());
+    }
+
+    fn detach_mem_disk_tracker(&self) {
+        if let Some(se) = self.as_tidb_session() {
+            se.vars().stmt_ctx().detach_mem_disk_tracker();
+        }
+    }
+
+    fn readable_txn_mode(&self) -> String {
+        self.as_tidb_session()
+            .map(|se| se.vars().get_readable_txn_mode())
+            .unwrap_or_else(|| "PESSIMISTIC".to_owned())
+    }
+
+    fn txn_timestamp(&self) -> u64 {
+        if let Some(se) = self.as_tidb_session() {
+            let txn_ctx = &se.vars().state.txn_ctx;
+            if txn_ctx.start_ts != 0 {
+                return txn_ctx.start_ts;
+            }
+            if txn_ctx.stale_read_ts != 0 {
+                return txn_ctx.stale_read_ts;
+            }
+        }
+        0
+    }
+
+    fn stmt_type(&self) -> String {
+        self.as_tidb_session()
+            .map(|se| se.vars().stmt_ctx().stmt_type.clone())
+            .unwrap_or_default()
+    }
+
+    fn stmt_resource_group_name(&self) -> String {
+        if let Some(se) = self.as_tidb_session() {
+            let rg = se.vars().stmt_ctx().resource_group_name.clone();
+            if !rg.is_empty() {
+                return rg;
+            }
+            return se.vars().resource_group_name.clone();
+        }
+        String::new()
+    }
+
+    fn exec_details_metrics(&self) -> (u64, Option<u64>) {
+        if let Some(se) = self.as_tidb_session() {
+            let ed = se.vars().stmt_ctx().get_exec_details();
+            let req_cnt = u64::try_from(ed.request_count).unwrap_or(0);
+            let processed = ed
+                .scan_detail
+                .as_ref()
+                .map(|sd| u64::try_from(sd.processed_keys).unwrap_or(0));
+            return (req_cnt, processed);
+        }
+        (0, None)
+    }
+
+    fn set_command_value(&mut self, cmd: u8) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.set_command_value(cmd);
+        }
+    }
+
+    fn set_process_info(
+        &mut self,
+        sql: &str,
+        t: std::time::SystemTime,
+        command: u8,
+        max_execution_time: u64,
+    ) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.set_process_info(sql, t, command, max_execution_time);
+        }
+    }
+
+    fn reset_packet_bytes(&self) {
+        if let Some(se) = self.as_tidb_session() {
+            se.vars().in_packet_bytes.store(0, Ordering::Relaxed);
+            se.vars().out_packet_bytes.store(0, Ordering::Relaxed);
+        } else {
+            self.fallback_in_bytes.store(0, Ordering::Relaxed);
+            self.fallback_out_bytes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn set_connection_info(
+        &mut self,
+        info: tidb_sessionctx::variable::session_methods::ConnectionInfo,
+    ) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().connection_info = Some(info);
+        }
+    }
+
+    async fn field_list(&mut self, table: &str) -> Result<Vec<Info>, Error> {
+        if let Some(se) = self.as_tidb_session_mut() {
+            let fields = se.field_list(table).await?;
+            return Ok(fields
+                .iter()
+                .map(tidb_server::convert::convert_column_info)
+                .collect());
+        }
+        Err(tidb_base::terror::ClassSchema.synthesize(
+            tidb_base::errno::ErrNoSuchTable,
+            format!("Table '{table}' doesn't exist"),
+        ))
     }
 
     fn as_tidb_session(&self) -> Option<&tidb_session::Session> {

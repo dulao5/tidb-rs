@@ -11,11 +11,8 @@ use tidb_types::field_type::UnspecifiedLength;
 
 use crate::column::Info;
 
-/// ConvertColumnInfo converts `*ast.ResultField` to `*Info`
-///
-/// Go reads `fld.Column` (a `ColumnInfo`); the Rust `ResultField` carries its `FieldType`
-/// (`column_type`) and name, which is everything read here except the default value.
-// go: ConvertColumnInfo L2 (DefaultValue: ResultField has no ColumnInfo, only COM_FIELD_LIST sends it)
+/// ConvertColumnInfo converts `*ast.ResultField` to `*Info`.
+// go: ConvertColumnInfo L1
 pub fn convert_column_info(fld: &ResultField) -> Info {
     let col = &fld.column_type;
     let mut ci = Info {
@@ -26,7 +23,10 @@ pub fn convert_column_info(fld: &ResultField) -> Info {
         flag: col.get_flag() as u16,
         charset: u16::from(charset_name_to_id(col.get_charset())),
         tp: col.get_type(),
-        default_value: None,
+        default_value: fld
+            .default_value
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b).into_owned()),
         ..Info::default()
     };
 

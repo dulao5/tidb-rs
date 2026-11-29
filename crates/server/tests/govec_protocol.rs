@@ -198,6 +198,7 @@ fn op_convert(a: &[Value]) -> Value {
         table_name: CIStr::new(f["table"].as_str().unwrap()),
         table_as_name: CIStr::new(f["table_as"].as_str().unwrap()),
         db_name: CIStr::new(f["db"].as_str().unwrap()),
+        default_value: None,
     };
     let ci = convert_column_info(&fld);
     json!({"schema": ci.schema, "table": ci.table, "org_table": ci.org_table, "name": ci.name,
