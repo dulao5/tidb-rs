@@ -136,6 +136,21 @@ impl Reason {
     }
 }
 
+/// Outcome of [`Router::try_query_streaming`] for `PocSessionCtx`.
+pub(crate) enum StreamingOutcome {
+    /// Streaming new-stack result set (caller finishes router state on `finish`/`close`).
+    ResultSet(
+        tidb_server::resultset::ResultSet,
+        Option<newstack::ClearGuards>,
+    ),
+    /// Statement completed on the new stack with no result set (send OK).
+    Ok,
+    /// Statement was routed to or fell back to the PoC engine.
+    Poc(Result<Response, SqlError>),
+    /// Authoritative error returned directly by the new stack (or strict-mode 1235).
+    Error(Error),
+}
+
 /// Where steps 0–2 send a statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -182,6 +197,27 @@ pub trait NewStack: Send {
         stmt: ast::Stmt,
         sql: &'a str,
     ) -> BoxFut<'a, Result<Response, Error>>;
+    /// Streaming `COM_QUERY` for `tidb-server`'s `ClientConn::write_result_set` path:
+    /// executes on the single embedded `TiDBContext` and yields the live `ResultSet`
+    /// without buffering rows into `ResultPackets`.
+    fn execute_streaming<'a>(
+        &'a mut self,
+        stmt: tidb_server::driver::QueryStmt,
+    ) -> BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>> {
+        let _ = stmt;
+        Box::pin(async {
+            Err(tidb_base::blocked::blocked(
+                "D03.1",
+                "streaming execution on this NewStack",
+            ))
+        })
+    }
+    /// Active autocommit `StartTsGuard` list for streaming execution cleanup on Drop.
+    fn ts_guards(
+        &self,
+    ) -> Option<std::sync::Arc<parking_lot::Mutex<Vec<poc_domain::StartTsGuard>>>> {
+        None
+    }
     /// `COM_STMT_PREPARE` of `sql` (Go's `PrepareStmt` parses the text itself).
     fn prepare<'a>(&'a mut self, sql: &'a str) -> BoxFut<'a, Result<NewPrepared, Error>>;
     /// `COM_STMT_EXECUTE` of statement `stmt_id` (the new session's id). `raw` is the
@@ -782,12 +818,239 @@ impl Router {
     }
 
     /// The new stack finished a statement: record its state and copy it to the PoC side.
-    fn finish_new(&mut self, poc: &mut dyn PocEngine) {
+    pub(crate) fn finish_new(&mut self, poc: &mut dyn PocEngine) {
         let vars = self.new.session().vars();
         self.last = LastStmtInfo::from_new(vars);
         poc.set_isolation_one_shot(vars.state.txn_isolation_level_one_shot.clone());
         self.poc_dirty = false;
         self.stmt_ended = true;
+    }
+
+    /// Finalizes router state after a streaming new-stack result set finishes or closes.
+    pub(crate) fn finish_streaming_new(&mut self, poc: &mut dyn PocEngine) {
+        self.finish_new(poc);
+        self.flush_poc_warnings(poc);
+        self.end_of_command(poc);
+    }
+
+    /// Executes `stmt` via the VS1 router on the streaming `tidb-server` path:
+    /// - `Route::New` runs on the single embedded `TiDBContext` and returns a streaming `ResultSet`
+    ///   without buffering rows into `ResultPackets`.
+    /// - `Route::Poc`, `ADMIN FLUSH PLAN_CACHE`, and fallback-mode `Blocked` statements execute
+    ///   once through the PoC path (syncing `SET`/`USE`/`LastStmtInfo` cleanly, with no double routing).
+    pub(crate) async fn try_query_streaming(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        stmt: tidb_server::driver::QueryStmt,
+    ) -> StreamingOutcome {
+        self.new.refresh_info_schema();
+        self.ensure_globals();
+        self.cursor = false;
+        poc.begin_command();
+
+        let sql = stmt.raw_sql.clone();
+        if let Some(scope) = admin_flush_plan_cache_scope(&stmt.node) {
+            poc.start_statement(StmtType::General, Duration::ZERO);
+            self.note(Engine::New.label(), "ok");
+            let r = self
+                .new
+                .session_mut()
+                .admin_flush_plan_cache(&stmt.node, &sql, scope);
+            if r.is_ok() && !poc.in_txn() {
+                self.new
+                    .session_mut()
+                    .vars_mut()
+                    .set_txn_isolation_level_one_shot_state_for_next_txn();
+            }
+            self.finish_streaming_new(poc);
+            return match r {
+                Ok(()) => StreamingOutcome::Ok,
+                Err(e) => StreamingOutcome::Error(e),
+            };
+        }
+
+        let mut started = false;
+        let poc_stmt = match self.route(&stmt.node, poc, false) {
+            Route::Poc(reason) => {
+                self.note(Engine::Poc.label(), reason.label());
+                *stmt.node
+            }
+            Route::New => {
+                poc.start_statement(StmtType::Select, Duration::ZERO);
+                started = true;
+                let fallback = self.mode != NewStackMode::Strict;
+                self.new.session_mut().finish_unfinished_stmt().await;
+                if !self.new.session().is_idle() {
+                    tidb_base::log_error!(
+                        "VS1 router bug: the new session is not idle at the start of a statement; the PoC runs it",
+                    );
+                    let label = Reason::NotIdle.label();
+                    self.note(
+                        if fallback {
+                            Engine::Poc.label()
+                        } else {
+                            NOWHERE
+                        },
+                        label,
+                    );
+                    *stmt.node
+                } else {
+                    let cp = self.new.session().checkpoint();
+                    if self.poc_dirty {
+                        self.last
+                            .apply_reset_inputs(self.new.session_mut().vars_mut());
+                    }
+                    let executed = self.new.executed_stmts();
+                    let guards = self.new.ts_guards().map(newstack::ClearGuards);
+                    match self.new.execute_streaming(stmt).await {
+                        Ok(Some(rs)) => {
+                            drop(cp);
+                            self.note(Engine::New.label(), "ok");
+                            return StreamingOutcome::ResultSet(rs, guards);
+                        }
+                        Ok(None) => {
+                            drop(cp);
+                            drop(guards);
+                            self.finish_streaming_new(poc);
+                            self.note(Engine::New.label(), "ok");
+                            return StreamingOutcome::Ok;
+                        }
+                        Err(e) => {
+                            drop(guards);
+                            match blocked_by(&e) {
+                                Some(block)
+                                    if fallback_after_open(executed, self.new.executed_stmts()) =>
+                                {
+                                    tidb_base::log_error!(
+                                        "VS1 router bug: blocked after the new stack's executors opened",
+                                        "block" => block,
+                                    );
+                                    self.note(Engine::New.label(), "bug_blocked_after_open");
+                                    drop(cp);
+                                    self.finish_streaming_new(poc);
+                                    return StreamingOutcome::Error(e);
+                                }
+                                Some(block) => {
+                                    let block = block.to_owned();
+                                    if let Err(restore_err) = self.new.session_mut().restore(cp) {
+                                        self.note(Engine::New.label(), "error");
+                                        return StreamingOutcome::Error(restore_err);
+                                    }
+                                    if fallback {
+                                        self.note(Engine::Poc.label(), &block);
+                                        let opts = self.parse_options();
+                                        match tidb_sql::ir::parse_one_with(&sql, &opts) {
+                                            Ok(reparsed) => reparsed,
+                                            Err(pe) => {
+                                                self.flush_poc_warnings(poc);
+                                                self.end_of_command(poc);
+                                                return StreamingOutcome::Poc(Err(pe));
+                                            }
+                                        }
+                                    } else {
+                                        self.note(NOWHERE, &block);
+                                        let err = tidb_base::blocked::blocked(
+                                            &block,
+                                            "this statement on the new stack",
+                                        );
+                                        let _ = self.fail(poc, sql_error(&err));
+                                        self.flush_poc_warnings(poc);
+                                        self.end_of_command(poc);
+                                        return StreamingOutcome::Error(err);
+                                    }
+                                }
+                                None => {
+                                    drop(cp);
+                                    self.finish_streaming_new(poc);
+                                    self.note(Engine::New.label(), "error");
+                                    return StreamingOutcome::Error(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let res = self
+            .run_poc_stmt(poc, &poc_stmt, &sql, Duration::ZERO, started)
+            .await;
+        self.flush_poc_warnings(poc);
+        self.end_of_command(poc);
+        StreamingOutcome::Poc(res)
+    }
+
+    /// Runs a routed/fallback statement on the PoC engine and synchronizes `SET`/`USE`/warnings
+    /// back into the single embedded new-stack session.
+    async fn run_poc_stmt(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        stmt: &ast::Stmt,
+        sql: &str,
+        parse: Duration,
+        started: bool,
+    ) -> Result<Response, SqlError> {
+        if let Some(e) = poc.txn_write_error(stmt) {
+            return self.fail(poc, e);
+        }
+        let lowered = match tidb_sql::ir::lower_statement(stmt, sql) {
+            Ok(l) => l,
+            Err(e) => return self.fail(poc, e),
+        };
+        if !started {
+            poc.start_statement(crate::stmt_type(&lowered.stmt), parse);
+        }
+        if lowered.param_count > 0 {
+            return self.fail(poc, crate::param_in_query());
+        }
+        if let Statement::ShowWarnings { errors } = &lowered.stmt
+            && self.last.engine == Engine::New
+        {
+            let rs = self.new_stack_warnings(*errors);
+            self.last.affected_rows = 0;
+            self.last.found_rows = rs.rows.len() as u64;
+            let vars = self.new.session_mut().vars_mut();
+            self.last.apply_to(vars);
+            vars.stmt_ctx_mut().in_select_stmt = false;
+            return Ok(Response::ResultSet(rs));
+        }
+        poc.set_prev_stmt(&self.last);
+        let result = poc.run(&lowered).await;
+        let globals_loaded = self.globals_loaded;
+        let vars = self.new.session_mut().vars_mut();
+        match &lowered.stmt {
+            Statement::Set(assignments) => {
+                let applied = if result.is_ok() {
+                    assignments.len()
+                } else {
+                    poc.set_applied().min(assignments.len())
+                };
+                sync::sync_set(
+                    vars,
+                    &mut self.diverged,
+                    &mut self.pending_defaults,
+                    globals_loaded,
+                    &assignments[..applied],
+                    &poc.values(),
+                )
+            }
+            Statement::Use(_) if result.is_ok() => sync::sync_db(vars, &poc.values()),
+            _ => {}
+        }
+        if matches!(lowered.stmt, Statement::ShowWarnings { .. }) {
+            self.record_poc_stmt(LastStmtInfo::from_poc_show_warnings(&self.last, &result));
+            if let Some(one_shot) = poc.isolation_one_shot() {
+                self.new
+                    .session_mut()
+                    .vars_mut()
+                    .state
+                    .txn_isolation_level_one_shot = one_shot;
+            }
+        } else {
+            let is_select = matches!(lowered.stmt, Statement::Select(_));
+            self.finish_poc(poc, &result, is_select);
+        }
+        result
     }
 
     /// After a command: if a statement ran and no transaction is open on either side, the

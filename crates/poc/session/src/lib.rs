@@ -26,6 +26,7 @@ pub mod constant;
 pub mod plan_cache;
 pub mod privilege;
 pub mod router;
+pub mod server_driver;
 mod show;
 pub mod timing;
 mod txn;

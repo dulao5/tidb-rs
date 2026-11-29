@@ -29,8 +29,9 @@ use tidb_memory::sqlkiller::{
 };
 use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
-use tidb_server::column::ResultEncoder;
-use tidb_server::conn::{ResultPackets, write_result_set};
+use tidb_server::buffered_read_conn::BufferedReadConn;
+use tidb_server::conn::ClientConn;
+use tidb_server::driver_tidb::TiDBContext;
 use tidb_server::resultset::ResultSet;
 use tidb_server::session_mgr::ServerSessionManager;
 use tidb_session::{Dialect, Session};
@@ -421,7 +422,7 @@ async fn server_kill_and_write_result_set_panic_logs_match_go_whole_line() {
         let _ = code;
     }
 
-    // 2. Verify write_result_set ERROR "write query result panic" across all 5 signals (conn.go:2364).
+    // 2. Verify streaming ClientConn::write_result_set ERROR "write query result panic" across all 5 signals (conn.go:2364).
     let hook: KillHook = Arc::new(Mutex::new(None));
     let store = Arc::new(MockStore(Arc::clone(&hook)));
     let mut se = Session::with_store(
@@ -438,25 +439,32 @@ async fn server_kill_and_write_result_set_panic_logs_match_go_whole_line() {
     let is = test_info_schema().await;
     se.set_domain_info_schema(is);
 
+    let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
+    let mut cc = ClientConn::new(2_097_154);
+    cc.set_conn(BufferedReadConn::new(server_io));
+    cc.set_ctx(Some(Box::new(TiDBContext::from_session(se))));
+
     for &(sig, _, _, _, code, err_text) in cases {
         let sql = "SELECT a FROM test.t";
         let stmt = tidb_parser::parse(sql, &Default::default())
             .unwrap()
             .stmts
             .remove(0);
-        let exec_rs = se
+        let exec_rs = cc
+            .get_ctx_mut()
+            .unwrap()
+            .as_tidb_session_mut()
+            .unwrap()
             .execute_stmt(stmt, sql)
             .await
             .unwrap()
             .expect("result set");
         let mut rs = ResultSet::new(exec_rs);
-        let mut enc: Option<ResultEncoder> = None;
-        let mut out = ResultPackets::default();
-        *hook.lock() = Some((se.sql_killer(), sig));
+        let killer = cc.get_ctx().unwrap().sql_killer();
+        *hook.lock() = Some((Arc::clone(&killer), sig));
         let _ = sink.take();
-        let err = write_result_set(&mut se, &mut rs, false, &mut enc, &mut out)
-            .await
-            .expect_err("must report runtime kill/oom/runaway error");
+        let (_retryable, res) = cc.write_result_set(&mut rs, false, 0, 0, None).await;
+        let err = res.expect_err("must report runtime kill/oom/runaway error");
         assert_eq!(err.code(), code as isize);
         let raw_logs = String::from_utf8(sink.take()).unwrap();
         let panic_lines: Vec<String> = raw_logs
@@ -477,8 +485,10 @@ async fn server_kill_and_write_result_set_panic_logs_match_go_whole_line() {
                 )]
             );
         }
-        rs.close(&mut se).await.unwrap();
-        se.sql_killer().reset();
+        tidb_server::driver::ResultSet::close(&mut rs, cc.get_ctx_mut().unwrap())
+            .await
+            .unwrap();
+        killer.reset();
         let _ = sink.take();
         let _ = AtomicBool::new(false).load(Ordering::SeqCst);
     }

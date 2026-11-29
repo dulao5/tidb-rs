@@ -124,6 +124,10 @@ pub struct SessionVars {
     /// Persistent session-root disk tracker (`SessionVars.DiskTracker`,
     /// `label = LabelForSession`).
     pub disk_root: Arc<tidb_memory::tracker::Tracker>,
+    /// InPacketBytes records the total incoming packet bytes from clients for current session.
+    pub in_packet_bytes: std::sync::atomic::AtomicU64,
+    /// OutPacketBytes records the total outgoing packet bytes to clients for current session.
+    pub out_packet_bytes: std::sync::atomic::AtomicU64,
 }
 
 /// The value type of the session's statement caches (Go `any`: planner objects).
@@ -413,6 +417,8 @@ impl SessionVars {
             active_roles: Vec::new(),
             mem_root,
             disk_root,
+            in_packet_bytes: std::sync::atomic::AtomicU64::new(0),
+            out_packet_bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
