@@ -1044,7 +1044,10 @@ fn is_context_done_err(err: &Error) -> bool {
         || msg.contains("client connection is closing")
 }
 
-// glue: retry wrapper mirroring pkg/ddl/util/util.go:343-368 PutKVToEtcd (logutil.DDLLogger -> category=ddl)
+// glue: retry wrapper mirroring pkg/ddl/util/util.go:343-368 PutKVToEtcd (logutil.DDLLogger -> category=ddl).
+// Note: Go checks only the *parent* ctx.Err() at the top of each iteration, never the per-attempt
+// 2s childCtx timeout ("context deadline exceeded"), so transient per-attempt PUT timeouts always
+// retry up to `retry_cnt` times.
 async fn put_kv_to_etcd(
     etcd: &dyn EtcdBackend,
     retry_cnt: usize,
@@ -1065,9 +1068,6 @@ async fn put_kv_to_etcd(
                     "error" => &err,
                     "retryCnt" => i,
                 );
-                if is_context_done_err(&err) {
-                    return Err(err);
-                }
                 last_err = Some(err);
                 tokio::time::sleep(DDL_KEY_OP_RETRY_INTERVAL).await;
             }
@@ -3800,5 +3800,87 @@ mod tests {
             1,
             "contextDone error must stop retries immediately without looping"
         );
+    }
+
+    #[tokio::test]
+    async fn put_kv_to_etcd_retries_per_attempt_deadline_exceeded() {
+        struct FlakyTimeoutEtcd {
+            fail_first_n: usize,
+            calls: AtomicUsize,
+        }
+        impl EtcdBackend for FlakyTimeoutEtcd {
+            fn endpoints(&self) -> Vec<String> {
+                vec!["http://127.0.0.1:2379".to_owned()]
+            }
+            fn get(
+                &self,
+                _key: &str,
+                _prefix: bool,
+                _first_create: bool,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, Result<Vec<EtcdKv>, Error>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn put(
+                &self,
+                _key: &str,
+                _value: &str,
+                _lease: Option<i64>,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, Result<(), Error>> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n < self.fail_first_n {
+                        Err(errors::new("context deadline exceeded"))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+            fn delete(&self, _key: &str, _timeout: Duration) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn new_session(&self, _ttl_secs: i64) -> BoxFuture<'_, Result<EtcdSession, Error>> {
+                Box::pin(async { Err(errors::new("unused")) })
+            }
+            fn revoke_lease(
+                &self,
+                _lease_id: i64,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, Result<(), Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn watch_prefix(
+                &self,
+                _prefix: &str,
+            ) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
+                Box::pin(async {
+                    let (_tx, rx) = mpsc::channel(1);
+                    Ok(rx)
+                })
+            }
+        }
+
+        // Two per-attempt "context deadline exceeded" timeouts followed by Ok must succeed on
+        // attempt 3 (matching Go PutKVToEtcd, ddl/util/util.go:343-368).
+        let recovering = FlakyTimeoutEtcd {
+            fail_first_n: 2,
+            calls: AtomicUsize::new(0),
+        };
+        put_kv_to_etcd(&recovering, 5, "/tidb/test/k", "v", None)
+            .await
+            .expect("per-attempt deadline exceeded must be retried until Ok");
+        assert_eq!(recovering.calls.load(Ordering::SeqCst), 3);
+
+        // Persistent per-attempt timeouts must exhaust all 5 retries.
+        let persistent = FlakyTimeoutEtcd {
+            fail_first_n: 10,
+            calls: AtomicUsize::new(0),
+        };
+        let err = put_kv_to_etcd(&persistent, 5, "/tidb/test/k", "v", None)
+            .await
+            .expect_err("expected error after exhausting retries");
+        assert_eq!(err.to_string(), "context deadline exceeded");
+        assert_eq!(persistent.calls.load(Ordering::SeqCst), 5);
     }
 }

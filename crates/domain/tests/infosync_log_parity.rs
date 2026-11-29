@@ -44,6 +44,8 @@ fn normalize_line(l: &str) -> String {
 #[derive(Default)]
 struct ScriptedEtcd {
     fail_put: Mutex<bool>,
+    put_deadline_failures_remaining: Mutex<usize>,
+    put_calls: Mutex<usize>,
     fail_delete: Mutex<bool>,
     fail_session: Mutex<bool>,
     fail_get: Mutex<bool>,
@@ -86,6 +88,14 @@ impl EtcdBackend for ScriptedEtcd {
         _timeout: Duration,
     ) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
+            *self.put_calls.lock() += 1;
+            {
+                let mut rem = self.put_deadline_failures_remaining.lock();
+                if *rem > 0 {
+                    *rem -= 1;
+                    return Err(errors::new("context deadline exceeded"));
+                }
+            }
             if *self.fail_put.lock() {
                 return Err(errors::new("boom put"));
             }
@@ -169,6 +179,26 @@ async fn infosync_etcd_owner_and_pd_log_lines_match_go_verbatim() {
         })
         .collect();
     assert_eq!(lines, expected_puts);
+
+    // 1b. PutKVToEtcd per-attempt "context deadline exceeded" retries until Ok (Go ddl/util/util.go:343-368):
+    //     2 timeouts followed by Ok succeeds after 3 attempts and emits exactly 2 WARN lines.
+    *etcd.put_calls.lock() = 0;
+    *etcd.put_deadline_failures_remaining.lock() = 2;
+    assert!(syncer.store_server_info().await.is_ok());
+    assert_eq!(*etcd.put_calls.lock(), 3);
+    let lines: Vec<String> = String::from_utf8(sink.take())
+        .unwrap()
+        .lines()
+        .map(normalize_line)
+        .collect();
+    let expected_timeout_puts: Vec<String> = (0..2)
+        .map(|i| {
+            format!(
+                r#"[WARN] [infosync.rs:<LINE>] ["etcd-cli put kv failed"] [category=ddl] [key=/tidb/server/info/node-1] [value={quoted_val}] [error="context deadline exceeded"] [retryCnt={i}]"#
+            )
+        })
+        .collect();
+    assert_eq!(lines, expected_timeout_puts);
 
     // 2. DeleteKeyFromEtcd (DDLLogger -> [category=ddl]): keyOpDefaultRetryCnt=5 attempts (retryCnt=0..5).
     //    `remove_min_start_ts` is Part 2c groundwork; live Part 2b caller is `remove_topology_info`.
