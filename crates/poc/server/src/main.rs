@@ -124,10 +124,11 @@ struct Args {
     /// warning) with --status-port 0.
     #[arg(long)]
     advertise_status_port: Option<u16>,
-    /// Schema lease (Go's `--lease`, a Go duration such as `45s`): synced statements use the
-    /// cached schema while the last successful reload is at most one lease old (measured in
-    /// TSO, Go's `SchemaValidator`); later reads fall back to the per-statement schema check.
-    #[arg(long, value_name = "DURATION", default_value = "45s", value_parser = parse_go_duration)]
+    /// Schema lease (Go's `--lease`, a Go duration such as `15s` or `45s`; defaults to `15s`
+    /// per D5 = (b) / D06.5 spec §6 #14): synced statements use the cached schema while the
+    /// last successful reload is at most one lease old (measured in TSO, Go's `SchemaValidator`);
+    /// later reads fall back to the per-statement schema check.
+    #[arg(long, value_name = "DURATION", default_value = "15s", value_parser = parse_go_duration)]
     lease: Duration,
     /// The node deregisters (DDL stops waiting for it) when it has completed no reload + MDL
     /// cycle for SECS, or has lagged the cluster's schema version for SECS; statements then
@@ -159,6 +160,10 @@ struct Args {
     /// (ported `tidb-server` `BufferedReadConn` + `PacketIO` + `ClientConn` transport).
     #[arg(long, default_value = "poc", value_parser = ["poc", "server"])]
     protocol_engine: String,
+    /// Schema sync engine (D06.5 spec §3 Phase 0): `poc` (legacy `poc-domain` sync loop,
+    /// default) or `domain` (ported `tidb-domain` `EtcdSchemaSyncer` + `Domain::load_schema_in_loop`).
+    #[arg(long, default_value = "poc", value_parser = ["poc", "domain"])]
+    schema_sync_engine: String,
     /// Record which engine ran each connection's last statement and serve it on the status
     /// port as `GET /debug/route?conn=<id>` (the test harness's coverage census, #260; off by
     /// default). TIDB_RS_ROUTE_TRACE=1 turns it on too.
@@ -189,6 +194,21 @@ fn parse_go_duration(s: &str) -> Result<Duration, String> {
         return Err(format!("the schema lease must be positive, got {s:?}"));
     }
     Ok(Duration::from_nanos(ns as u64))
+}
+
+/// Validates startup `--lease` and `--schema-sync-max-staleness` bounds (`max_staleness >= lease`,
+/// `D5 = (b)` / `D06.5` spec §6 #14).
+// glue: fail-fast startup validation before connecting to PD/TiKV
+fn validate_schema_lease_limits(
+    schema_lease: Duration,
+    max_staleness: Duration,
+) -> Result<(), String> {
+    let limits = poc_domain::Limits {
+        schema_lease,
+        max_staleness,
+        ..poc_domain::Limits::default()
+    };
+    limits.check()
 }
 
 /// `--new-stack`, overridden by `TIDB_RS_NEW_STACK` (vertical-slice plan §4.3).
@@ -272,6 +292,11 @@ fn main() {
             if is_cli("keyspace_name") && !args.keyspace_name.is_empty() {
                 cfg.keyspace_name.clone_from(&args.keyspace_name);
             }
+            if is_cli("lease") || !has_config_file {
+                cfg.lease = tidb_base::gostd::time::duration_string(
+                    args.lease.as_nanos().min(i64::MAX as u128) as i64,
+                );
+            }
             // Match Go cmd/tidb-server/main.go:774 & :284 (`setGlobalVars` / `UpdateTempStoragePath`)
             // so `loaded config` carries resolved socket and tmp-storage-path values.
             cfg.socket = cfg.socket.replace("{Port}", &cfg.port.to_string());
@@ -325,6 +350,35 @@ fn main() {
     });
     tidb_log::print_tidb_info(&tidb_cfg);
 
+    let effective_lease = if is_cli("lease") || !has_config_file {
+        args.lease
+    } else {
+        match parse_go_duration(&tidb_cfg.lease) {
+            Ok(d) => d,
+            Err(e) => {
+                tidb_base::log_error!(
+                    "invalid schema lease in config",
+                    "lease" => tidb_cfg.lease.as_str(),
+                    "error" => e.as_str(),
+                );
+                let _ = tidb_log::sync();
+                std::process::exit(2);
+            }
+        }
+    };
+    let effective_max_staleness = args
+        .schema_sync_max_staleness
+        .map_or(effective_lease, Duration::from_secs_f64);
+    if args.schema_sync
+        && let Err(e) = validate_schema_lease_limits(effective_lease, effective_max_staleness)
+    {
+        tidb_base::log_error!(
+            "invalid schema sync lease configuration",
+            "error" => e.as_str(),
+        );
+        let _ = tidb_log::sync();
+        std::process::exit(2);
+    }
     let effective_host = tidb_cfg.host.clone();
     let effective_port = u16::try_from(tidb_cfg.port).unwrap_or(args.port);
     let effective_status_host = if tidb_cfg.status.status_host.is_empty() {
@@ -545,7 +599,7 @@ fn main() {
             );
             let ip = advertise_ip(&args, &effective_host);
             let lease_str = tidb_base::gostd::time::duration_string(
-                args.lease.as_nanos().min(i64::MAX as u128) as i64,
+                effective_lease.as_nanos().min(i64::MAX as u128) as i64,
             );
             let info = ServerInfo::new(
                 ip.to_string(),
@@ -557,13 +611,12 @@ fn main() {
             .with_labels(tidb_cfg.labels.clone().unwrap_or_default())
             .with_disable_rpc(!has_status_server);
             let mut cfg = SyncConfig::new(args.pd.clone(), info, dag.clone());
-            cfg.limits.schema_lease = args.lease;
-            cfg.limits.max_staleness = args
-                .schema_sync_max_staleness
-                .map_or(args.lease, Duration::from_secs_f64);
+            cfg.limits.schema_lease = effective_lease;
+            cfg.limits.max_staleness = effective_max_staleness;
             cfg.stall_file = args.schema_sync_stall_file.clone();
             // The new stack's InfoSchema (the ported domain) only when the new stack is on.
             cfg.ported_domain = new_stack.uses_ported_domain();
+            cfg.use_domain_sync_loop = args.schema_sync_engine == "domain";
             cfg.acquire_server_id = tidb_cfg.enable_global_kill;
             cfg.enable_32bits_conn_id = tidb_cfg.enable_32bits_connection_id;
             if tidb_cfg.enable_global_kill {
@@ -1041,12 +1094,17 @@ fn validate_protocol_engine_tls(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use std::sync::atomic::Ordering::SeqCst;
+    use std::time::Duration;
 
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::tidb_vars::ForcePriority;
 
-    use super::{apply_startup_global_vars, system_hostname, validate_protocol_engine_tls};
+    use super::{
+        Args, apply_startup_global_vars, system_hostname, validate_protocol_engine_tls,
+        validate_schema_lease_limits,
+    };
 
     #[test]
     fn protocol_engine_server_rejects_tls_at_startup() {
@@ -1059,6 +1117,73 @@ mod tests {
             .expect("server engine without TLS must be allowed");
         validate_protocol_engine_tls("poc", true).expect("poc engine with TLS must be allowed");
         validate_protocol_engine_tls("poc", false).expect("poc engine without TLS must be allowed");
+    }
+
+    #[test]
+    fn default_schema_lease_is_15s_and_max_staleness_validated() {
+        let args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
+        assert_eq!(args.lease, Duration::from_secs(15));
+        assert_eq!(
+            tidb_base::gostd::time::duration_string(
+                args.lease.as_nanos().min(i64::MAX as u128) as i64
+            ),
+            "15s"
+        );
+        assert_eq!(
+            tidb_base::gostd::time::duration_string(
+                Duration::from_secs(45).as_nanos().min(i64::MAX as u128) as i64
+            ),
+            "45s"
+        );
+        assert_eq!(
+            tidb_base::gostd::time::duration_string(
+                Duration::from_millis(500).as_nanos().min(i64::MAX as u128) as i64
+            ),
+            "500ms"
+        );
+
+        // Default max_staleness == lease (15s) passes; max_staleness < lease is rejected.
+        assert!(validate_schema_lease_limits(args.lease, args.lease).is_ok());
+        assert!(validate_schema_lease_limits(args.lease, Duration::from_secs(30)).is_ok());
+        let err = validate_schema_lease_limits(args.lease, Duration::from_secs(10)).unwrap_err();
+        assert!(err.contains("must not be shorter"), "{err}");
+    }
+
+    #[test]
+    fn schema_sync_engine_cli_parsing() {
+        let default_args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
+        assert_eq!(default_args.schema_sync_engine, "poc");
+
+        let domain_args = Args::try_parse_from([
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--schema-sync-engine",
+            "domain",
+        ])
+        .unwrap();
+        assert_eq!(domain_args.schema_sync_engine, "domain");
+
+        let poc_args = Args::try_parse_from([
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--schema-sync-engine=poc",
+        ])
+        .unwrap();
+        assert_eq!(poc_args.schema_sync_engine, "poc");
+
+        let invalid = Args::try_parse_from([
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--schema-sync-engine",
+            "invalid",
+        ]);
+        assert!(
+            invalid.is_err(),
+            "unknown schema-sync-engine must be rejected"
+        );
     }
 
     #[test]

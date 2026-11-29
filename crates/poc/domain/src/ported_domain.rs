@@ -239,7 +239,7 @@ impl Snapshot for PocSnapshot {
     fn set_option(&self, _: isize, _: OptionValue) {}
 }
 
-/// The ported domain over the PoC's TiKV client (default 45 s schema lease).
+/// The ported domain over the PoC's TiKV client (default 15 s schema lease per D5 = (b)).
 pub fn new_ported_domain(kv: KvClient) -> Arc<tidb_domain::Domain> {
     Arc::new(tidb_domain::new_domain(Arc::new(PocStorage::new(kv))))
 }

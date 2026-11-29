@@ -543,6 +543,38 @@ static LOAD_SCHEMA_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
 });
 
 // ---------------------------------------------------------------------------------------------
+// tidb_ddl_* (Go pkg/metrics/ddl.go).
+
+/// Go `metrics.Syncer*` `type` label values for `tidb_ddl_deploy_syncer_duration_seconds`.
+pub const SYNCER_INIT: &str = "init";
+pub const SYNCER_RESTART: &str = "restart";
+pub const SYNCER_CLEAR: &str = "clear";
+pub const SYNCER_REWATCH: &str = "rewatch";
+
+/// Go `metrics.RetLabel(err)`: `"ok"` on success, `"err"` on failure.
+pub fn ret_label(ok: bool) -> &'static str {
+    if ok { "ok" } else { "err" }
+}
+
+static DEPLOY_SYNCER_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "ddl", "deploy_syncer_duration_seconds"),
+        "Bucketed histogram of processing time (s) of deploy syncer",
+        exp_buckets(0.001, 2.0, 20), // 1ms ~ 524s
+        &["type", "result"],
+    )
+});
+
+static UPDATE_SELF_VERSION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
+    histogram_vec(
+        ("tidb", "ddl", "update_self_ver_duration_seconds"),
+        "Bucketed histogram of processing time (s) of update self version",
+        exp_buckets(0.001, 2.0, 20), // 1ms ~ 524s
+        &["result"],
+    )
+});
+
+// ---------------------------------------------------------------------------------------------
 // tidb_executor_* (Go pkg/metrics/executor.go).
 
 static EXPENSIVE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -666,6 +698,8 @@ fn register_all() {
     LazyLock::force(&SCHEMA_LEASE_ERROR_COUNTER);
     LazyLock::force(&LEASE_EXPIRE_TIME);
     LazyLock::force(&LOAD_SCHEMA_COUNTER);
+    LazyLock::force(&DEPLOY_SYNCER_HISTOGRAM);
+    LazyLock::force(&UPDATE_SELF_VERSION_HISTOGRAM);
     LazyLock::force(&EXPENSIVE_CHILDREN);
     LazyLock::force(&STATEMENT_TOTAL);
     LazyLock::force(&DISTSQL_QUERY);
@@ -1026,6 +1060,36 @@ pub fn schema_lease_error_inc(typ: &str) {
 /// Current value of `tidb_session_schema_lease_error_total{type}` (tests).
 pub fn schema_lease_error_total(typ: &str) -> u64 {
     SCHEMA_LEASE_ERROR_COUNTER.with_label_values(&[typ]).get()
+}
+
+/// Observe `tidb_ddl_deploy_syncer_duration_seconds{type, result}` (Go
+/// `metrics.DeploySyncerHistogram.WithLabelValues(typ, metrics.RetLabel(err)).Observe(...)`).
+pub fn deploy_syncer_duration(typ: &str, ok: bool, elapsed: Duration) {
+    DEPLOY_SYNCER_HISTOGRAM
+        .with_label_values(&[typ, ret_label(ok)])
+        .observe(elapsed.as_secs_f64());
+}
+
+/// Sample count of `tidb_ddl_deploy_syncer_duration_seconds{type, result}` (tests).
+pub fn deploy_syncer_sample_count(typ: &str, ok: bool) -> u64 {
+    DEPLOY_SYNCER_HISTOGRAM
+        .with_label_values(&[typ, ret_label(ok)])
+        .get_sample_count()
+}
+
+/// Observe `tidb_ddl_update_self_ver_duration_seconds{result}` (Go
+/// `metrics.UpdateSelfVersionHistogram.WithLabelValues(metrics.RetLabel(err)).Observe(...)`).
+pub fn update_self_version_duration(ok: bool, elapsed: Duration) {
+    UPDATE_SELF_VERSION_HISTOGRAM
+        .with_label_values(&[ret_label(ok)])
+        .observe(elapsed.as_secs_f64());
+}
+
+/// Sample count of `tidb_ddl_update_self_ver_duration_seconds{result}` (tests).
+pub fn update_self_version_sample_count(ok: bool) -> u64 {
+    UPDATE_SELF_VERSION_HISTOGRAM
+        .with_label_values(&[ret_label(ok)])
+        .get_sample_count()
 }
 
 #[cfg(test)]

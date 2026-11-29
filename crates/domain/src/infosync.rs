@@ -358,7 +358,8 @@ impl ServerInfo {
             ip,
             listening_port,
             status_port,
-            lease: "45s".to_owned(),
+            // D5 = (b) (D06.5 spec §6 #14): default schema lease is 15s.
+            lease: "15s".to_owned(),
             start_timestamp,
             server_id: 0,
             labels,
@@ -367,17 +368,17 @@ impl ServerInfo {
         }
     }
 
+    /// Overrides the advertised schema lease duration string (e.g. `"15s"`, `"45s"`).
+    // glue: builder helper for ServerInfo.lease
+    pub fn with_lease(mut self, lease: String) -> Self {
+        self.lease = lease;
+        self
+    }
+
     /// Overrides the advertised MySQL/TiDB version string.
     // glue: builder helper for ServerInfo.version
     pub fn with_version(mut self, version: String) -> Self {
         self.version = version;
-        self
-    }
-
-    /// Overrides the advertised schema lease string (e.g. `"15s"`, `"45s"`).
-    // glue: builder helper for ServerInfo.lease
-    pub fn with_lease(mut self, lease: String) -> Self {
-        self.lease = lease;
         self
     }
 
@@ -670,6 +671,18 @@ pub trait EtcdBackend: Send + Sync {
         timeout: Duration,
     ) -> BoxFuture<'_, Result<(), Error>>;
 
+    /// Atomically reads `key`'s current `ModRevision` and executes
+    /// `Txn.If(ModRevision(key) == prev_rev).Then(Put(key, value, lease))` under `timeout`.
+    /// Returns `Ok(true)` if the compare-and-swap succeeded, `Ok(false)` on CAS contention.
+    // glue: single attempt of util.PutKVToEtcdMono (Get + ModRevision CAS Txn)
+    fn put_mono_once(
+        &self,
+        key: &str,
+        value: &str,
+        lease: Option<i64>,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<bool, Error>>;
+
     /// Deletes `key`.
     // glue: clientv3.Client.Delete
     fn delete(&self, key: &str, timeout: Duration) -> BoxFuture<'_, Result<(), Error>>;
@@ -681,6 +694,10 @@ pub trait EtcdBackend: Send + Sync {
     /// Revokes an active etcd lease immediately.
     // glue: clientv3.Client.Revoke
     fn revoke_lease(&self, lease_id: i64, timeout: Duration) -> BoxFuture<'_, Result<(), Error>>;
+
+    /// Watches exact `key` and sends `()` on the channel whenever `key` changes.
+    // glue: clientv3.Client.Watch (exact key)
+    fn watch_key(&self, key: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>>;
 
     /// Watches `prefix` and sends `()` on the channel whenever any key under `prefix` changes.
     // glue: clientv3.Client.Watch(WithPrefix)
@@ -789,6 +806,40 @@ impl EtcdBackend for EtcdClientBackend {
         })
     }
 
+    // glue: EtcdClientBackend.put_mono_once
+    fn put_mono_once(
+        &self,
+        key: &str,
+        value: &str,
+        lease: Option<i64>,
+        timeout: Duration,
+    ) -> BoxFuture<'_, Result<bool, Error>> {
+        let mut cli = self.client.clone();
+        let key = key.to_owned();
+        let value = value.to_owned();
+        Box::pin(async move {
+            tokio::time::timeout(timeout, async move {
+                let resp = cli
+                    .get(key.clone(), None)
+                    .await
+                    .map_err(|e| errors::new(e.to_string()))?;
+                let prev_rev = resp.kvs().first().map_or(0, |kv| kv.mod_revision());
+                let put_opts = lease.map(|id| PutOptions::new().with_lease(id));
+                let txn = etcd_client::Txn::new()
+                    .when([etcd_client::Compare::mod_revision(
+                        key.clone(),
+                        etcd_client::CompareOp::Equal,
+                        prev_rev,
+                    )])
+                    .and_then([etcd_client::TxnOp::put(key, value, put_opts)]);
+                let txn_resp = cli.txn(txn).await.map_err(|e| errors::new(e.to_string()))?;
+                Ok(txn_resp.succeeded())
+            })
+            .await
+            .map_err(|_| errors::new("context deadline exceeded"))?
+        })
+    }
+
     // glue: EtcdClientBackend.delete
     fn delete(&self, key: &str, timeout: Duration) -> BoxFuture<'_, Result<(), Error>> {
         let mut cli = self.client.clone();
@@ -886,19 +937,54 @@ impl EtcdBackend for EtcdClientBackend {
         })
     }
 
+    // glue: EtcdClientBackend.watch_key
+    fn watch_key(&self, key: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
+        let mut cli = self.client.clone();
+        let key = key.to_owned();
+        let rt_handle = self.keepalive_handle.clone();
+        Box::pin(async move {
+            let (watcher, mut stream) = cli
+                .watch(key, None)
+                .await
+                .map_err(|e| errors::new(e.to_string()))?;
+            let (tx, rx) = mpsc::channel(16);
+            let fut = async move {
+                let _keep_watcher = watcher;
+                while let Ok(Some(resp)) = stream.message().await {
+                    if resp.canceled() {
+                        break;
+                    }
+                    if !resp.events().is_empty() && tx.try_send(()).is_err() && tx.is_closed() {
+                        break;
+                    }
+                }
+            };
+            if let Some(handle) = rt_handle {
+                handle.spawn(fut);
+            } else {
+                tokio::spawn(fut);
+            }
+            Ok(rx)
+        })
+    }
+
     // glue: EtcdClientBackend.watch_prefix
     fn watch_prefix(&self, prefix: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
         let mut cli = self.client.clone();
         let prefix = prefix.to_owned();
         let rt_handle = self.keepalive_handle.clone();
         Box::pin(async move {
-            let (_watcher, mut stream) = cli
+            let (watcher, mut stream) = cli
                 .watch(prefix, Some(etcd_client::WatchOptions::new().with_prefix()))
                 .await
                 .map_err(|e| errors::new(e.to_string()))?;
             let (tx, rx) = mpsc::channel(16);
             let fut = async move {
+                let _keep_watcher = watcher;
                 while let Ok(Some(resp)) = stream.message().await {
+                    if resp.canceled() {
+                        break;
+                    }
                     if !resp.events().is_empty() && tx.try_send(()).is_err() && tx.is_closed() {
                         break;
                     }
@@ -2796,6 +2882,20 @@ mod tests {
             })
         }
 
+        fn put_mono_once(
+            &self,
+            key: &str,
+            value: &str,
+            lease: Option<i64>,
+            timeout: Duration,
+        ) -> BoxFuture<'_, Result<bool, Error>> {
+            let fut = self.put(key, value, lease, timeout);
+            Box::pin(async move {
+                fut.await?;
+                Ok(true)
+            })
+        }
+
         fn delete(&self, key: &str, _timeout: Duration) -> BoxFuture<'_, Result<(), Error>> {
             let key = key.to_owned();
             Box::pin(async move {
@@ -2823,6 +2923,15 @@ mod tests {
                 let mut st = self.state.lock();
                 st.kvs.retain(|_, (_, lease, _)| *lease != Some(lease_id));
                 Ok(())
+            })
+        }
+
+        fn watch_key(&self, key: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
+            let key = key.to_owned();
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(16);
+                self.state.lock().watch_senders.push((key, tx));
+                Ok(rx)
             })
         }
 
@@ -3764,6 +3873,15 @@ mod tests {
             ) -> BoxFuture<'_, Result<(), Error>> {
                 Box::pin(async { Ok(()) })
             }
+            fn put_mono_once(
+                &self,
+                _key: &str,
+                _value: &str,
+                _lease: Option<i64>,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, Result<bool, Error>> {
+                Box::pin(async { Ok(true) })
+            }
             fn delete(&self, _key: &str, _timeout: Duration) -> BoxFuture<'_, Result<(), Error>> {
                 Box::pin(async { Ok(()) })
             }
@@ -3777,6 +3895,12 @@ mod tests {
                 _timeout: Duration,
             ) -> BoxFuture<'_, Result<(), Error>> {
                 Box::pin(async { Ok(()) })
+            }
+            fn watch_key(&self, _key: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
+                Box::pin(async {
+                    let (_tx, rx) = mpsc::channel(1);
+                    Ok(rx)
+                })
             }
             fn watch_prefix(
                 &self,
@@ -3837,6 +3961,15 @@ mod tests {
                     }
                 })
             }
+            fn put_mono_once(
+                &self,
+                _key: &str,
+                _value: &str,
+                _lease: Option<i64>,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, Result<bool, Error>> {
+                Box::pin(async { Ok(true) })
+            }
             fn delete(&self, _key: &str, _timeout: Duration) -> BoxFuture<'_, Result<(), Error>> {
                 Box::pin(async { Ok(()) })
             }
@@ -3849,6 +3982,12 @@ mod tests {
                 _timeout: Duration,
             ) -> BoxFuture<'_, Result<(), Error>> {
                 Box::pin(async { Ok(()) })
+            }
+            fn watch_key(&self, _key: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
+                Box::pin(async {
+                    let (_tx, rx) = mpsc::channel(1);
+                    Ok(rx)
+                })
             }
             fn watch_prefix(
                 &self,

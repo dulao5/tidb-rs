@@ -72,6 +72,11 @@ pub struct SyncConfig {
     /// Build and reload the ported domain (D06.5 part 1) for the new stack: only when the
     /// new stack is on (`--new-stack` not `off`). Off by default.
     pub ported_domain: bool,
+    /// Opt-in Phase 0 switch (`--schema-sync-engine=domain`, D06.5 spec §3): hand ownership of
+    /// `/tidb/ddl/all_schema_versions/<ddl_id>`, `/tidb/ddl/global_schema_version` watch, and
+    /// `Domain::load_schema_in_loop` to `tidb-domain`'s `EtcdSchemaSyncer` + `Domain`.
+    /// Off (`false`) by default.
+    pub use_domain_sync_loop: bool,
     /// Acquire and maintain `/tidb/server_id/<id>` lease for cluster global KILL.
     pub acquire_server_id: bool,
     /// Prefer 32-bit global connection IDs (`[1, 2047]`) before upgrading to 64-bit.
@@ -105,6 +110,7 @@ impl std::fmt::Debug for SyncConfig {
             .field("dag", &self.dag)
             .field("stall_file", &self.stall_file)
             .field("ported_domain", &self.ported_domain)
+            .field("use_domain_sync_loop", &self.use_domain_sync_loop)
             .field("acquire_server_id", &self.acquire_server_id)
             .field("enable_32bits_conn_id", &self.enable_32bits_conn_id)
             .field("min_start_ts_interval", &self.min_start_ts_interval)
@@ -130,6 +136,7 @@ impl SyncConfig {
             dag,
             stall_file: None,
             ported_domain: false,
+            use_domain_sync_loop: false,
             acquire_server_id: false,
             enable_32bits_conn_id: true,
             server_id_timing: ServerIdTiming::default(),
@@ -280,14 +287,17 @@ impl SchemaSync {
 
                 let (stop, _) = tokio::sync::watch::channel(false);
                 let registry = Registry::new(cfg.limits);
-                let ported = crate::ported_domain::ported_domain_if(cfg.ported_domain, || {
-                    crate::ported_domain::new_ported_domain_with_lease(
-                        kv.clone(),
-                        cfg.limits.schema_lease,
-                    )
-                });
+                let ported = crate::ported_domain::ported_domain_if(
+                    should_build_ported_domain(&cfg),
+                    || {
+                        crate::ported_domain::new_ported_domain_with_lease(
+                            kv.clone(),
+                            cfg.limits.schema_lease,
+                        )
+                    },
+                );
                 if ported.is_some() {
-                    // `Domain`'s validator is the sole log emitter when `--new-stack != off`
+                    // `Domain`'s validator is the sole log emitter when `ported` is active
                     // (PoC's adapter never emits Prometheus metrics in any mode).
                     registry.set_validator_emit_logs(false);
                 }
@@ -305,7 +315,7 @@ impl SchemaSync {
                 let info_syncer = tidb_domain::infosync::InfoSyncer::new_unregistered(
                     initial_info,
                     Some(Arc::clone(&etcd_backend) as Arc<dyn tidb_domain::infosync::EtcdBackend>),
-                    Some(etcd_backend as Arc<dyn tidb_domain::infosync::EtcdBackend>),
+                    Some(Arc::clone(&etcd_backend) as Arc<dyn tidb_domain::infosync::EtcdBackend>),
                     info_cache,
                 );
                 let session_mgr = cfg
@@ -341,13 +351,38 @@ impl SchemaSync {
                     stalled: AtomicBool::new(false),
                     stop: stop.clone(),
                 });
+                if inner.cfg.use_domain_sync_loop
+                    && let Some(ported) = &inner.ported
+                {
+                    let syncer = Arc::new(
+                        tidb_domain::new_etcd_syncer(
+                            Arc::clone(&etcd_backend)
+                                as Arc<dyn tidb_domain::infosync::EtcdBackend>,
+                            inner.cfg.info.ddl_id.clone(),
+                        )
+                        .with_runtime_handle(inner.ctrl_handle.clone()),
+                    );
+                    syncer
+                        .init()
+                        .await
+                        .map_err(|e| Error::Other(format!("init schema syncer: {e}")))?;
+                    ported.set_schema_syncer(syncer as Arc<dyn tidb_domain::SchemaSyncer>);
+                    if let Err(e) = ported.reload().await {
+                        ported.close().await;
+                        return Err(Error::Other(format!("initial domain schema reload: {e}")));
+                    }
+                    inner.registry.ported_reloaded(!ported.is_lease_expired());
+                }
                 if !skip_topology {
                     // Fail startup on topology registration error, matching Go `InfoSyncer.Init`.
-                    inner
-                        .info_syncer
-                        .restart_topology()
-                        .await
-                        .map_err(|e| Error::Other(format!("store topology info: {e}")))?;
+                    if let Err(e) = inner.info_syncer.restart_topology().await {
+                        if inner.cfg.use_domain_sync_loop
+                            && let Some(ported) = &inner.ported
+                        {
+                            ported.close().await;
+                        }
+                        return Err(Error::Other(format!("store topology info: {e}")));
+                    }
                     let topo_handle = inner.ctrl_handle.spawn(inner.clone().topology_keeper());
                     *inner.topology_keeper_handle.lock().await = Some(topo_handle);
                 }
@@ -371,9 +406,13 @@ impl SchemaSync {
                         lease.spawn_keeper_on(&inner.ctrl_handle, stop.subscribe(), on_restored);
                     *inner.server_id_keeper_handle.lock().await = Some(keeper_handle);
                 }
-                inner
-                    .ctrl_handle
-                    .spawn(inner.clone().watch_global_version());
+                if should_spawn_poc_global_watch(&inner.cfg) {
+                    inner
+                        .ctrl_handle
+                        .spawn(inner.clone().watch_global_version());
+                } else if let Some(ported) = &inner.ported {
+                    ported.start_load_schema_loop(&inner.ctrl_handle);
+                }
                 let loop_handle = inner.ctrl_handle.spawn(inner.clone().sync_loop());
                 *inner.sync_loop_handle.lock().await = Some(loop_handle);
                 inner.ctrl_handle.spawn(inner.clone().watchdog());
@@ -541,6 +580,11 @@ impl SchemaSync {
                 if let Some(loop_h) = inner.sync_loop_handle.lock().await.take() {
                     let _ = tokio::time::timeout(Duration::from_secs(5), loop_h).await;
                 }
+                if inner.cfg.use_domain_sync_loop
+                    && let Some(ported) = &inner.ported
+                {
+                    ported.close().await;
+                }
                 inner.deregister("shutdown").await;
                 tidb_base::log_info!("domain closed", "take time" => started.elapsed());
             })
@@ -707,7 +751,9 @@ impl Inner {
                 }
             }
             if self.stopped() {
-                tidb_base::log_info!("loadSchemaInLoop exited.");
+                if !self.cfg.use_domain_sync_loop {
+                    tidb_base::log_info!("loadSchemaInLoop exited.");
+                }
                 return;
             }
             if self.is_stalled() {
@@ -758,7 +804,8 @@ impl Inner {
             let mut ok = true;
             let mut self_pending = false;
             let loaded = self.registry.loaded_version();
-            if loaded > self_version_put
+            if should_poc_put_self_version(&self.cfg)
+                && loaded > self_version_put
                 && let Some(v) = loaded
             {
                 if !self.registry.drained_below(v) {
@@ -826,14 +873,20 @@ impl Inner {
         // versions compare equal. Also run when the PoC meta load failed after obtaining `ts`
         // so `Domain` records `tidb_domain_load_schema_total{type="failed"}`.
         if let Some(ported) = &self.ported {
-            let r = ported.reload_at(ts).await;
-            if let Err(e) = &r {
-                tidb_base::log_warn!(
-                    "reloading the ported domain's InfoSchema failed",
-                    "error" => e,
-                );
+            if self.cfg.use_domain_sync_loop {
+                // `Domain::load_schema_in_loop` drives `ported.reload()` independently; reflect
+                // its live lease health in `Registry` without double-reloading `ported`.
+                self.registry.ported_reloaded(!ported.is_lease_expired());
+            } else {
+                let r = ported.reload_at(ts).await;
+                if let Err(e) = &r {
+                    tidb_base::log_warn!(
+                        "reloading the ported domain's InfoSchema failed",
+                        "error" => e,
+                    );
+                }
+                self.registry.ported_reloaded(r.is_ok());
             }
-            self.registry.ported_reloaded(r.is_ok());
         }
         poc_res
     }
@@ -995,7 +1048,11 @@ impl Inner {
     }
 
     /// `all_schema_versions/<ddl_id>` = loaded version, bound to the lease.
+    /// Skipped when `use_domain_sync_loop` is enabled (`EtcdSchemaSyncer` owns the key).
     async fn put_self_version(&self, version: i64) -> Result<()> {
+        if !should_poc_put_self_version(&self.cfg) {
+            return Ok(());
+        }
         let lease = self.registration.lock().await.as_ref().map(|r| r.lease);
         let Some(lease) = lease else {
             return Ok(());
@@ -1009,8 +1066,8 @@ impl Inner {
         Ok(())
     }
 
-    /// Register: a lease, the server-info record and `all_schema_versions/<ddl_id>` under it,
-    /// and a keepalive task.
+    /// Register: a lease, the server-info record (and `all_schema_versions/<ddl_id>` unless
+    /// `use_domain_sync_loop` delegates it to `EtcdSchemaSyncer`) under it, and a keepalive task.
     async fn register(self: &Arc<Self>) -> Result<()> {
         let mut reg = self.registration.lock().await;
         if self.registry.is_registered() || self.stopped() {
@@ -1030,21 +1087,16 @@ impl Inner {
         let lease = grant.id();
         let deadline = sent + Duration::from_secs(grant.ttl().max(0) as u64);
         let info_rec = self.current_info();
-        let info_key = info_rec.key();
-        let info = info_rec.to_json();
         let version = self.registry.loaded_version().unwrap_or(0);
+        let put_pairs = poc_registration_puts(&self.cfg, &info_rec, version);
         let puts = async {
-            timeout(
-                self.etcd()
-                    .put(info_key, info, Some(PutOptions::new().with_lease(lease))),
-            )
-            .await?;
-            timeout(self.etcd().put(
-                keys::self_schema_version(&self.cfg.info.ddl_id),
-                version.to_string(),
-                Some(PutOptions::new().with_lease(lease)),
-            ))
-            .await?;
+            for (key, val) in put_pairs {
+                timeout(
+                    self.etcd()
+                        .put(key, val, Some(PutOptions::new().with_lease(lease))),
+                )
+                .await?;
+            }
             Ok::<(), Error>(())
         };
         if let Err(e) = puts.await {
@@ -1052,7 +1104,9 @@ impl Inner {
             return Err(e);
         }
         let epoch = self.registry.registered(Instant::now(), deadline);
-        if let Some(ported) = &self.ported {
+        if !self.cfg.use_domain_sync_loop
+            && let Some(ported) = &self.ported
+        {
             on_ported_registered(ported.schema_validator());
         }
         let keepalive = self
@@ -1197,7 +1251,9 @@ impl Inner {
         let mut reg = self.registration.lock().await;
         self.info_syncer.set_external_lease(None);
         let was = self.registry.deregister();
-        if let Some(ported) = &self.ported {
+        if !self.cfg.use_domain_sync_loop
+            && let Some(ported) = &self.ported
+        {
             on_ported_deregistered(ported.schema_validator(), was, why);
         }
         let Some(r) = reg.take() else {
@@ -1217,11 +1273,13 @@ impl Inner {
                     "error" => err_str.as_str(),
                 );
                 let _ = timeout(self.etcd().delete(self.cfg.info.key(), None)).await;
-                let _ = timeout(
-                    self.etcd()
-                        .delete(keys::self_schema_version(&self.cfg.info.ddl_id), None),
-                )
-                .await;
+                if should_poc_put_self_version(&self.cfg) {
+                    let _ = timeout(
+                        self.etcd()
+                            .delete(keys::self_schema_version(&self.cfg.info.ddl_id), None),
+                    )
+                    .await;
+                }
                 let _ = timeout(
                     self.etcd()
                         .delete(keys::min_start_ts(&self.cfg.info.ddl_id), None),
@@ -1236,6 +1294,43 @@ impl Inner {
         );
         self.wake.notify_one();
     }
+}
+
+/// Whether `SchemaSync` builds `tidb_domain::Domain` (either for the new stack or for
+/// `--schema-sync-engine=domain`).
+fn should_build_ported_domain(cfg: &SyncConfig) -> bool {
+    cfg.ported_domain || cfg.use_domain_sync_loop
+}
+
+/// Whether `poc-domain` spawns its own `/tidb/ddl/global_schema_version` watcher.
+/// When `use_domain_sync_loop == true`, `EtcdSchemaSyncer` exclusively owns that watch.
+fn should_spawn_poc_global_watch(cfg: &SyncConfig) -> bool {
+    !cfg.use_domain_sync_loop
+}
+
+/// Whether `poc-domain` owns writing/deleting `/tidb/ddl/all_schema_versions/<ddl_id>`.
+/// When `use_domain_sync_loop == true`, `EtcdSchemaSyncer` exclusively owns that key.
+fn should_poc_put_self_version(cfg: &SyncConfig) -> bool {
+    !cfg.use_domain_sync_loop
+}
+
+/// Computes the `(key, value)` pairs `poc-domain::register` writes under its etcd lease.
+/// Enforces the single-registration ownership invariant (D06.5 spec §2.3.1 & §3):
+/// when `use_domain_sync_loop == true`, `poc-domain` writes only `/tidb/server/info/<ddl_id>`
+/// and never `/tidb/ddl/all_schema_versions/<ddl_id>`.
+fn poc_registration_puts(
+    cfg: &SyncConfig,
+    info: &ServerInfo,
+    version: i64,
+) -> Vec<(String, String)> {
+    let mut puts = vec![(info.key(), info.to_json())];
+    if should_poc_put_self_version(cfg) {
+        puts.push((
+            keys::self_schema_version(&cfg.info.ddl_id),
+            version.to_string(),
+        ));
+    }
+    puts
 }
 
 /// Synchronizes the ported domain's `SchemaValidator` when etcd registration completes.
@@ -1376,5 +1471,232 @@ mod tests {
             tidb_metrics::load_schema_total(tidb_metrics::SCHEMA_VALIDATOR_RESTART),
             restart_before
         );
+    }
+
+    #[test]
+    fn single_registration_ownership_separates_poc_and_domain_sync_loop() {
+        let info = ServerInfo::new("127.0.0.1".to_owned(), 4001, 10081);
+        let self_ver_key = keys::self_schema_version(&info.ddl_id);
+        let server_info_key = info.key();
+
+        // Phase 0 default (`--schema-sync-engine=poc`): PoC owns both keys and global watch.
+        let poc_cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            info.clone(),
+            DagContext::select_utc(),
+        );
+        assert!(!poc_cfg.use_domain_sync_loop);
+        assert!(!should_build_ported_domain(&poc_cfg));
+        assert!(should_spawn_poc_global_watch(&poc_cfg));
+        assert!(should_poc_put_self_version(&poc_cfg));
+        let poc_puts = poc_registration_puts(&poc_cfg, &info, 42);
+        let poc_keys: Vec<&str> = poc_puts.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            poc_keys,
+            vec![server_info_key.as_str(), self_ver_key.as_str()]
+        );
+        assert_eq!(poc_puts[1].1, "42");
+
+        // Opt-in `--schema-sync-engine=domain`: Domain + EtcdSchemaSyncer exclusively own
+        // `/tidb/ddl/all_schema_versions/<ddl_id>` and `/tidb/ddl/global_schema_version`;
+        // PoC builds `ported` even with `ported_domain == false` and writes only `/tidb/server/info/<ddl_id>`.
+        let mut domain_cfg = poc_cfg.clone();
+        domain_cfg.use_domain_sync_loop = true;
+        assert!(should_build_ported_domain(&domain_cfg));
+        assert!(!should_spawn_poc_global_watch(&domain_cfg));
+        assert!(!should_poc_put_self_version(&domain_cfg));
+        let domain_puts = poc_registration_puts(&domain_cfg, &info, 42);
+        let domain_keys: Vec<&str> = domain_puts.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(domain_keys, vec![server_info_key.as_str()]);
+        assert!(
+            !domain_keys.contains(&self_ver_key.as_str()),
+            "PoC must not write {self_ver_key} when use_domain_sync_loop is enabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_sync_loop_owns_self_version_key_disjoint_from_poc_registration() {
+        use std::collections::BTreeMap;
+
+        use futures::future::BoxFuture;
+        use tidb_domain::infosync::{EtcdBackend, EtcdKv, EtcdSession};
+        use tokio::sync::{mpsc, watch};
+
+        #[derive(Default)]
+        struct RecordingEtcdState {
+            kvs: BTreeMap<String, (Vec<u8>, Option<i64>)>,
+            watch_keys: Vec<String>,
+            revoked_leases: Vec<i64>,
+            next_lease: i64,
+        }
+
+        struct RecordingEtcd {
+            state: parking_lot::Mutex<RecordingEtcdState>,
+        }
+
+        impl EtcdBackend for RecordingEtcd {
+            fn endpoints(&self) -> Vec<String> {
+                vec!["127.0.0.1:2379".to_owned()]
+            }
+
+            fn new_session(
+                &self,
+                _ttl_secs: i64,
+            ) -> BoxFuture<'_, std::result::Result<EtcdSession, tidb_base::Error>> {
+                Box::pin(async move {
+                    let mut st = self.state.lock();
+                    st.next_lease += 1;
+                    let lease = st.next_lease;
+                    let (_done_tx, done_rx) = watch::channel(false);
+                    let (stop_tx, _stop_rx) = watch::channel(false);
+                    Ok(EtcdSession::new(lease, done_rx, Some(stop_tx)))
+                })
+            }
+
+            fn put(
+                &self,
+                key: &str,
+                val: &str,
+                lease: Option<i64>,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                let key = key.to_owned();
+                let val = val.as_bytes().to_vec();
+                Box::pin(async move {
+                    self.state.lock().kvs.insert(key, (val, lease));
+                    Ok(())
+                })
+            }
+
+            fn get(
+                &self,
+                key: &str,
+                _prefix: bool,
+                _first_create: bool,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<Vec<EtcdKv>, tidb_base::Error>> {
+                let key = key.to_owned();
+                Box::pin(async move {
+                    let st = self.state.lock();
+                    let kvs = st
+                        .kvs
+                        .get(&key)
+                        .map(|(v, _)| EtcdKv {
+                            key: key.into_bytes(),
+                            value: v.clone(),
+                        })
+                        .into_iter()
+                        .collect();
+                    Ok(kvs)
+                })
+            }
+
+            fn delete(
+                &self,
+                key: &str,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                let key = key.to_owned();
+                Box::pin(async move {
+                    self.state.lock().kvs.remove(&key);
+                    Ok(())
+                })
+            }
+
+            fn revoke_lease(
+                &self,
+                lease_id: i64,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                Box::pin(async move {
+                    self.state.lock().revoked_leases.push(lease_id);
+                    Ok(())
+                })
+            }
+
+            fn watch_prefix(
+                &self,
+                prefix: &str,
+            ) -> BoxFuture<'_, std::result::Result<mpsc::Receiver<()>, tidb_base::Error>>
+            {
+                let prefix = prefix.to_owned();
+                Box::pin(async move {
+                    self.state.lock().watch_keys.push(prefix);
+                    let (_tx, rx) = mpsc::channel(1);
+                    Ok(rx)
+                })
+            }
+
+            fn watch_key(
+                &self,
+                key: &str,
+            ) -> BoxFuture<'_, std::result::Result<mpsc::Receiver<()>, tidb_base::Error>>
+            {
+                let key = key.to_owned();
+                Box::pin(async move {
+                    self.state.lock().watch_keys.push(key);
+                    let (_tx, rx) = mpsc::channel(1);
+                    Ok(rx)
+                })
+            }
+
+            fn put_mono_once(
+                &self,
+                key: &str,
+                val: &str,
+                lease: Option<i64>,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<bool, tidb_base::Error>> {
+                let key = key.to_owned();
+                let val = val.as_bytes().to_vec();
+                Box::pin(async move {
+                    self.state.lock().kvs.insert(key, (val, lease));
+                    Ok(true)
+                })
+            }
+        }
+
+        let info = ServerInfo::new("127.0.0.1".to_owned(), 4001, 10081);
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            info.clone(),
+            DagContext::select_utc(),
+        );
+        cfg.use_domain_sync_loop = true;
+
+        let etcd = Arc::new(RecordingEtcd {
+            state: parking_lot::Mutex::new(RecordingEtcdState::default()),
+        });
+        let syncer = Arc::new(
+            tidb_domain::new_etcd_syncer(
+                Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+                info.ddl_id.clone(),
+            )
+            .with_runtime_handle(tokio::runtime::Handle::current()),
+        );
+        syncer.init().await.expect("syncer init succeeds");
+
+        let syncer_keys: Vec<String> = etcd.state.lock().kvs.keys().cloned().collect();
+        let self_ver_key = keys::self_schema_version(&info.ddl_id);
+        assert_eq!(syncer_keys, vec![self_ver_key.clone()]);
+        assert_eq!(
+            etcd.state.lock().watch_keys,
+            vec![tidb_domain::DDLGlobalSchemaVersion.to_owned()]
+        );
+
+        let poc_puts = poc_registration_puts(&cfg, &info, 7);
+        for (k, _) in &poc_puts {
+            assert!(
+                !syncer_keys.contains(k),
+                "PoC registration key {k} must be disjoint from EtcdSchemaSyncer keys {syncer_keys:?}"
+            );
+        }
+
+        syncer.close().await;
+        assert!(
+            !etcd.state.lock().kvs.contains_key(&self_ver_key),
+            "syncer close must remove {self_ver_key}"
+        );
+        assert_eq!(etcd.state.lock().revoked_leases, vec![1]);
     }
 }

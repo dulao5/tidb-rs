@@ -3,6 +3,8 @@
 //! Part 1 (specs/D06.5-domain, VS1-17): schema loading (`domain`).
 //! Part 2a (VS1-17b): [`schema_validator`] and [`schema_checker`], driven by [`domain::Domain::reload_at`].
 //! Part 2b (`T2b`): [`infosync`] (`InfoSyncer`, `ServerInfo`, topology, 4-way `minstartts`, cached `DDLOwner`).
+//! Part 2c (`T2c`, VS1-17b 20/20): [`syncer`] (`EtcdSchemaSyncer`, `SchemaSyncer`) and
+//! [`domain::Domain::load_schema_in_loop`].
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`.
 #![warn(clippy::clone_on_ref_ptr)]
 
@@ -11,10 +13,11 @@ pub mod infosync;
 pub mod plan_cache;
 pub mod schema_checker;
 pub mod schema_validator;
+pub mod syncer;
 
 pub use domain::{
-    Domain, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange, new_domain,
-    new_domain_with_lease,
+    DEFAULT_SCHEMA_LEASE, Domain, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange,
+    new_domain, new_domain_with_lease,
 };
 #[cfg(feature = "etcd")]
 pub use infosync::EtcdClientBackend;
@@ -34,6 +37,11 @@ pub use schema_checker::{
 };
 pub use schema_validator::{
     CheckResult, FlashbackKiller, SchemaValidator, SchemaVerGetter, new_schema_validator,
+};
+pub use syncer::{
+    DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
+    EtcdSchemaSyncer, GlobalVersionEvent, InitialVersion, KEY_OP_DEFAULT_RETRY_CNT,
+    KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, SchemaSyncer, new_etcd_syncer,
 };
 
 /// Serializes unit tests in this crate that mutate or assert on process-global state
