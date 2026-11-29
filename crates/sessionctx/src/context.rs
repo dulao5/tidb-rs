@@ -40,6 +40,62 @@ impl std::fmt::Display for BasicCtxType {
     }
 }
 
+/// Outcome of a synchronous in-memory lookup of a table by ID from the domain's latest
+/// InfoSchema (`N0` interface inversion at rank 7, avoiding any dependency on `tidb-infoschema`).
+#[derive(Clone, Debug)]
+pub enum LatestTableLookup {
+    /// Table exists in the latest schema and is resident in the SIEVE table cache.
+    Found(std::sync::Arc<tidb_model::TableInfo>),
+    /// Table does not exist in the latest schema (or no schema is loaded yet).
+    NotFound,
+    /// Table exists in the latest schema metadata, but its `TableInfo` is not currently resident
+    /// in the SIEVE table cache; the async session layer must warm it and retry.
+    NotResident { table_id: i64, schema_version: i64 },
+}
+
+/// Outcome of a synchronous in-memory lookup of a table by `(db, table)` name from the domain's
+/// latest InfoSchema (`N0` interface inversion at rank 7).
+#[derive(Clone, Debug)]
+pub enum LatestTableByNameLookup {
+    /// Table exists in the latest schema and is resident in the SIEVE table cache.
+    Found(std::sync::Arc<tidb_model::TableInfo>),
+    /// Table does not exist in the latest schema (or no schema is loaded yet).
+    NotFound,
+    /// Table exists in the latest schema metadata, but its `TableInfo` is not currently resident
+    /// in the SIEVE table cache.
+    NotResident { schema_version: i64 },
+}
+
+/// Narrow synchronous domain accessor (`N0` interface inversion at rank 7, avoiding any
+/// dependency on `tidb-infoschema` rank 9 or `tidb-domain` rank 12).
+// glue: N0 interface inversion for domain.Domain access from planner and session
+pub trait DomainAccessor: Send + Sync {
+    /// Returns the latest loaded schema version, if any.
+    // glue: Domain.InfoSchema().SchemaMetaVersion()
+    fn latest_schema_version(&self) -> Option<i64>;
+
+    /// Looks up a table by ID in the domain's latest InfoSchema without blocking on TiKV.
+    // glue: Domain.InfoSchema().TableByID (in-memory resident lookup)
+    fn latest_table_by_id_resident(&self, table_id: i64) -> LatestTableLookup;
+
+    /// Looks up a table by `(schema, table)` name in the domain's latest InfoSchema without
+    /// blocking on TiKV.
+    // glue: Domain.InfoSchema().TableByName (in-memory resident lookup)
+    fn latest_table_by_name_resident(
+        &self,
+        schema: &tidb_parser::model::CIStr,
+        table: &tidb_parser::model::CIStr,
+    ) -> LatestTableByNameLookup;
+
+    /// Returns a value from the domain's synced `mysql.tidb` snapshot.
+    // glue: mysql.tidb snapshot lookup through Domain
+    fn get_tidb_table_value(&self, name: &str) -> Result<String, tidb_base::Error>;
+
+    /// Concrete implementation downcast.
+    // glue: Go type assertion of domain.Domain
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
 /// InstancePlanCache represents the instance/node level plan cache.
 ///
 /// Go types `Get` / `Put` with `any` (the value is the planner's `*PlanCacheValue`, the

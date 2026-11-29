@@ -830,6 +830,7 @@ fn plan_as(user: &str, sql: &str) -> Result<(), Error> {
         instance_plan_cache: None,
         privilege_manager: Some(pm),
         session_manager: None,
+        domain_accessor: None,
     };
     optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn).map(|_| ())
 }

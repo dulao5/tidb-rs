@@ -496,6 +496,7 @@ impl SessionContext for ReplaySession {
             instance_plan_cache: None,
             privilege_manager: None,
             session_manager: None,
+            domain_accessor: None,
         }
     }
 }

@@ -203,6 +203,7 @@ impl SessionContext for MockSession {
             instance_plan_cache: None,
             privilege_manager: None,
             session_manager: None,
+            domain_accessor: None,
         }
     }
     fn get_snapshot_with_stmt_read_ts(

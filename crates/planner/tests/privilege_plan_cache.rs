@@ -171,6 +171,7 @@ fn parts_with(
         instance_plan_cache: Some(cache),
         privilege_manager: Some(pm),
         session_manager: None,
+        domain_accessor: None,
     }
 }
 

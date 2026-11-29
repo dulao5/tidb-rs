@@ -218,6 +218,7 @@ fn execute_checks_the_parameter_count_and_sets_the_values_in_order() {
         &Is(1),
         None,
         None,
+        None,
         &mut s,
         &[new_int_datum(1)],
     )
@@ -227,6 +228,7 @@ fn execute_checks_the_parameter_count_and_sets_the_values_in_order() {
         &mut v,
         false,
         &Is(1),
+        None,
         None,
         None,
         &mut s,
@@ -255,6 +257,7 @@ fn execute_after_a_schema_change_preprocesses_again() {
         &Is(2),
         None,
         None,
+        None,
         &mut s,
         &[Datum::default()],
     )
@@ -270,6 +273,7 @@ fn execute_after_a_schema_change_preprocesses_again() {
         &Is(2),
         None,
         None,
+        None,
         &mut s,
         &[Datum::default()],
     )
@@ -277,7 +281,8 @@ fn execute_after_a_schema_change_preprocesses_again() {
     assert!(s.point_get.executor.is_some());
 
     let mut s = stmt("select * from (select 1) a, (select 2) a", vec![], 1);
-    let e = plan_cache_preprocess(&mut v, false, &Is(2), None, None, &mut s, &[]).unwrap_err();
+    let e =
+        plan_cache_preprocess(&mut v, false, &Is(2), None, None, None, &mut s, &[]).unwrap_err();
     assert_eq!(e.code(), 8113, "{e}");
     assert_eq!(
         String::from_utf8_lossy(&e.get_msg()),
@@ -501,6 +506,7 @@ fn metadata_lock_skips_as_go() {
             Arc::clone(&ti),
             &OneTable(ver, Arc::clone(&ti)),
             None,
+            None,
         )
         .unwrap();
         assert!(Arc::ptr_eq(&r, &ti), "{name}");
@@ -511,15 +517,16 @@ fn metadata_lock_skips_as_go() {
     let mut v = mdl_vars(false, false);
     let mut g = mdl_table(1);
     g.temp_table_type = tidb_model::TempTableGlobal;
-    let e = lock(&mut v, &db, Arc::new(g), &is, Some(&is)).unwrap_err();
+    let e = lock(&mut v, &db, Arc::new(g), &is, Some(&is), None).unwrap_err();
     assert_eq!(blocked_by(&e), Some("D06.3"));
     assert_eq!(mdl_map(&v), vec![]);
 }
 
 /// A statement that is not an autocommit read (PREPARE's fresh statement context, a
 /// statement of an explicit transaction) registers the table at the domain's version; a
-/// table already registered is not looked up again. Without the session's domain the
-/// statement stops at a boundary stub and the 0 written first is deleted (Go's `defer`).
+/// table already registered is not looked up again. Without a domain InfoSchema or
+/// `DomainAccessor`, the statement returns a non-blocked `"domain not found for ctx"` error
+/// and deletes the placeholder 0 (Go's `defer`).
 #[test]
 fn metadata_lock_registers_at_the_domain_version() {
     use crate::core::preprocess::try_lock_mdl_and_update_schema_if_necessary as lock;
@@ -528,25 +535,26 @@ fn metadata_lock_registers_at_the_domain_version() {
     let is = OneTable(5, Arc::clone(&t));
     for (read_only, in_txn) in [(false, false), (true, true), (false, true)] {
         let mut v = mdl_vars(read_only, in_txn);
-        let r = lock(&mut v, &db, Arc::clone(&t), &is, Some(&is)).unwrap();
+        let r = lock(&mut v, &db, Arc::clone(&t), &is, Some(&is), None).unwrap();
         assert!(Arc::ptr_eq(&r, &t));
         assert_eq!(mdl_map(&v), vec![(10, 5)]);
         // Registered already: kept as it is, even if the domain moved on.
         let newer = OneTable(6, Arc::new(mdl_table(2)));
-        lock(&mut v, &db, Arc::clone(&t), &is, Some(&newer)).unwrap();
+        lock(&mut v, &db, Arc::clone(&t), &is, Some(&newer), None).unwrap();
         assert_eq!(mdl_map(&v), vec![(10, 5)]);
     }
-    // No domain: blocked, and the placeholder 0 is removed again.
+    // Neither domain_is nor domain_accessor: non-blocked error, placeholder 0 removed.
     let mut v = mdl_vars(false, false);
-    let e = lock(&mut v, &db, Arc::clone(&t), &is, None).unwrap_err();
-    assert_eq!(blocked_by(&e), Some("D06.5"));
+    let e = lock(&mut v, &db, Arc::clone(&t), &is, None, None).unwrap_err();
+    assert_eq!(blocked_by(&e), None);
+    assert!(e.to_string().contains("domain not found for ctx"), "{e}");
     assert_eq!(mdl_map(&v), vec![]);
     // The domain has a newer definition of the table than the transaction's InfoSchema:
     // the session-extended InfoSchema that would carry it is not ported (blocked).
     let mut n = mdl_table(1);
     n.update_ts = 9;
     let newer = OneTable(6, Arc::new(n));
-    let e = lock(&mut v, &db, Arc::clone(&t), &is, Some(&newer)).unwrap_err();
+    let e = lock(&mut v, &db, Arc::clone(&t), &is, Some(&newer), None).unwrap_err();
     assert_eq!(blocked_by(&e), Some("D06.3"));
     assert_eq!(mdl_map(&v), vec![]);
     // A table that is not public: ErrTableNotExists with the database and table names.
@@ -555,11 +563,64 @@ fn metadata_lock_registers_at_the_domain_version() {
     let np = Arc::new(np);
     let mut v = mdl_vars(false, false);
     let d = OneTable(5, Arc::clone(&np));
-    let e = lock(&mut v, &db, Arc::clone(&np), &d, Some(&d)).unwrap_err();
+    let e = lock(&mut v, &db, Arc::clone(&np), &d, Some(&d), None).unwrap_err();
     assert_eq!(e.code(), 1146, "{e}");
     assert_eq!(e.to_string(), "[schema:1146]Table 'test.t' doesn't exist");
     assert_eq!(mdl_map(&v), vec![]);
     assert!(!v.stmt_ctx().related_table_ids.contains(&10));
+}
+
+#[test]
+fn metadata_lock_falls_back_to_domain_accessor_when_domain_is_none() {
+    use crate::core::preprocess::try_lock_mdl_and_update_schema_if_necessary as lock;
+    use tidb_sessionctx::context::{DomainAccessor, LatestTableByNameLookup, LatestTableLookup};
+
+    struct MockDomainAccessor {
+        ver: i64,
+        tbl: Arc<tidb_model::TableInfo>,
+    }
+
+    impl DomainAccessor for MockDomainAccessor {
+        fn latest_schema_version(&self) -> Option<i64> {
+            Some(self.ver)
+        }
+        fn latest_table_by_id_resident(&self, table_id: i64) -> LatestTableLookup {
+            if table_id == self.tbl.id {
+                LatestTableLookup::Found(Arc::clone(&self.tbl))
+            } else {
+                LatestTableLookup::NotFound
+            }
+        }
+        fn latest_table_by_name_resident(
+            &self,
+            _schema: &CIStr,
+            table: &CIStr,
+        ) -> LatestTableByNameLookup {
+            if table.l == self.tbl.name.l {
+                LatestTableByNameLookup::Found(Arc::clone(&self.tbl))
+            } else {
+                LatestTableByNameLookup::NotFound
+            }
+        }
+        fn get_tidb_table_value(&self, _name: &str) -> Result<String, Error> {
+            Err(tidb_base::errors::new("empty result"))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let db = CIStr::new("test");
+    let t = Arc::new(mdl_table(1));
+    let is = OneTable(5, Arc::clone(&t));
+    let accessor = MockDomainAccessor {
+        ver: 9,
+        tbl: Arc::clone(&t),
+    };
+    let mut v = mdl_vars(false, false);
+    let r = lock(&mut v, &db, Arc::clone(&t), &is, None, Some(&accessor)).unwrap();
+    assert!(Arc::ptr_eq(&r, &t));
+    assert_eq!(mdl_map(&v), vec![(10, 9)]);
 }
 
 /// The table-change check: an index that became public after the transaction's InfoSchema
@@ -738,6 +799,7 @@ fn test_parts() -> crate::planctx::SessionPlanCtx {
         instance_plan_cache: None,
         privilege_manager: None,
         session_manager: None,
+        domain_accessor: None,
     }
 }
 

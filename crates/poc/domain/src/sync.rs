@@ -93,6 +93,8 @@ pub struct SyncConfig {
     pub sys_var_cache: Option<Arc<tidb_systable::sysvar_cache::SysVarCache>>,
     /// Live server session manager wired into `InfoSyncer::report_min_start_ts` (Rule 11).
     pub session_mgr: Option<Arc<dyn tidb_sessionctx::session_mgr::SessionManager>>,
+    /// Optional shared `mysql.tidb` snapshot map wired into the ported `Domain`.
+    pub tidb_table: Option<Arc<parking_lot::RwLock<HashMap<String, String>>>>,
     /// When `true`, skips registering `/topology/tidb/<ip>:<listening_port>/{info,ttl}` (D1
     /// defaults to `false`: register with `"role": "read-only"`).
     pub skip_register_to_dashboard: bool,
@@ -116,6 +118,7 @@ impl std::fmt::Debug for SyncConfig {
             .field("min_start_ts_interval", &self.min_start_ts_interval)
             .field("has_sys_var_cache", &self.sys_var_cache.is_some())
             .field("has_session_mgr", &self.session_mgr.is_some())
+            .field("has_tidb_table", &self.tidb_table.is_some())
             .field(
                 "skip_register_to_dashboard",
                 &self.skip_register_to_dashboard,
@@ -145,6 +148,7 @@ impl SyncConfig {
             min_start_ts_interval: DEFAULT_MIN_START_TS_INTERVAL,
             sys_var_cache: None,
             session_mgr: None,
+            tidb_table: None,
             skip_register_to_dashboard: false,
         }
     }
@@ -290,10 +294,17 @@ impl SchemaSync {
                 let ported = crate::ported_domain::ported_domain_if(
                     should_build_ported_domain(&cfg),
                     || {
-                        crate::ported_domain::new_ported_domain_with_lease(
+                        let domain = crate::ported_domain::new_ported_domain_with_lease(
                             kv.clone(),
                             cfg.limits.schema_lease,
-                        )
+                        );
+                        if let Some(cache) = &cfg.sys_var_cache {
+                            domain.set_sys_var_cache(Arc::clone(cache));
+                        }
+                        if let Some(table) = &cfg.tidb_table {
+                            domain.set_tidb_table(Arc::clone(table));
+                        }
+                        domain
                     },
                 );
                 if ported.is_some() {
@@ -327,7 +338,6 @@ impl SchemaSync {
                 info_syncer.set_extra_min_start_ts_fn(Some(Arc::new(move || {
                     tracker_for_syncer.active_start_ts()
                 })));
-
                 let skip_topology = cfg.skip_register_to_dashboard;
                 let storage = crate::ported_domain::PocStorage::new(kv.clone());
                 let inner = Arc::new(Inner {

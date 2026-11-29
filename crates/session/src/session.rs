@@ -113,8 +113,9 @@ pub struct SessCtx {
     pub(crate) process_info: Arc<ArcSwapOption<ProcessInfo>>,
     store: Arc<dyn Storage>,
     oracle: Arc<dyn Oracle>,
-    /// `domain.GetDomain(s).InfoSchema()`: the domain is D06.5 (VS1-17 feeds it); until then
-    /// an empty v2 InfoSchema.
+    /// `domain.GetDomain(s)`: the domain bound to this session (`None` in standalone unit tests).
+    pub(crate) domain: Option<Arc<tidb_domain::Domain>>,
+    /// `domain.GetDomain(s).InfoSchema()`: the domain's InfoSchema snapshot used by the session.
     domain_is: InfoSchemaRef,
     /// `mu.values`.
     values: HashMap<String, Box<dyn Any + Send>>,
@@ -194,9 +195,13 @@ const _: () = {
     send::<ast::Stmt>();
 };
 
+/// Upper bound on synchronous SIEVE-miss compile retries after warming `Domain::info_schema`.
+const MAX_SIEVE_MISS_RETRIES: usize = 8;
+
 /// Loads the tables `stmt` names into the table cache of the session's InfoSchema
-/// (`InfoSchema.TableByName`, which refills the cache), so that the synchronous planner
-/// finds them there (D06.3 spec §11.2). Errors are left to the planner's own lookup.
+/// (`InfoSchema.TableByName`, which refills the cache), and also into the live domain
+/// InfoSchema when its version differs, so that the synchronous planner finds them there
+/// (D06.3 spec §11.2, D06.5 Part 2c). Errors are left to the planner's own lookup.
 // glue: the table loads before planning (D06.3 spec §11.2)
 pub fn load_stmt_tables(
     sctx: &SessCtx,
@@ -215,19 +220,49 @@ pub fn load_stmt_tables(
             })
             .collect();
     let is = sctx.get_info_schema();
-    load_tables(is, names)
+    let live_domain_is = sctx
+        .domain
+        .as_ref()
+        .and_then(|d| d.info_schema())
+        .filter(|live| live.schema_meta_version() != is.schema_meta_version());
+    async move {
+        load_tables(is, &names).await;
+        if let Some(live) = live_domain_is {
+            load_tables(live, &names).await;
+        }
+    }
 }
 
 // glue: the table loads before planning (D06.3 spec §11.2)
-async fn load_tables(is: InfoSchemaRef, names: Vec<(String, String)>) {
+async fn load_tables(is: InfoSchemaRef, names: &[(String, String)]) {
     for (schema, table) in names {
         let _ = is
             .table_by_name(
                 tidb_infoschema::infoschema_v2::Ctx::background(),
-                &tidb_parser::model::CIStr::new(&schema),
-                &tidb_parser::model::CIStr::new(&table),
+                &tidb_parser::model::CIStr::new(schema),
+                &tidb_parser::model::CIStr::new(table),
             )
             .await;
+    }
+}
+
+/// Loads `table_id` into the live domain InfoSchema's SIEVE table cache after a synchronous
+/// `GetLatestIndexInfo` or MDL fallback cache miss.
+// glue: async SIEVE warm-up for bounded compile retry
+fn warm_domain_table(
+    sctx: &SessCtx,
+    table_id: i64,
+) -> impl std::future::Future<Output = bool> + Send + use<> {
+    let live_is = sctx.domain.as_ref().and_then(|d| d.info_schema());
+    async move {
+        let Some(live_is) = live_is else {
+            return false;
+        };
+        let ctx = tidb_infoschema::infoschema_v2::with_refill_option(
+            tidb_infoschema::infoschema_v2::Ctx::background(),
+            true,
+        );
+        live_is.table_by_id(ctx, table_id).await.is_some()
     }
 }
 
@@ -702,6 +737,14 @@ impl SessionCtx for SessCtx {
     fn get_oracle(&self) -> Arc<dyn Oracle> {
         Arc::clone(&self.oracle)
     }
+    // glue: N0 interface inversion for Domain.GetSnapshotInfoSchema
+    fn snapshot_schema_provider(
+        &self,
+    ) -> Option<Arc<dyn tidb_sessiontxn::sctx::SnapshotSchemaProvider>> {
+        self.domain
+            .as_ref()
+            .map(|d| Arc::clone(d) as Arc<dyn tidb_sessiontxn::sctx::SnapshotSchemaProvider>)
+    }
 }
 
 impl SessionCore {
@@ -1097,9 +1140,9 @@ impl SessionCore {
     }
 
     /// `GetDomain()`.
-    // glue: stub of session.GetDomain, blocked-by:D06.5 (the domain)
-    pub fn get_domain(&self) -> Result<(), Error> {
-        Err(blocked("D06.5", "the domain of the new session"))
+    // go: session.GetDomain L1
+    pub fn get_domain(&self) -> Option<Arc<tidb_domain::Domain>> {
+        self.sctx.domain.as_ref().map(Arc::clone)
     }
 
     /// `GetSessionManager()`.
@@ -1169,10 +1212,17 @@ impl SessionCore {
 }
 
 /// `getSnapshotInfoSchema(s, snapshotTS)`: the InfoSchema at `tidb_snapshot`.
-// glue: stub of getSnapshotInfoSchema, blocked-by:D06.5 (domain.GetSnapshotInfoSchema; tidb_snapshot runs on the PoC)
-pub fn get_snapshot_info_schema(snapshot_ts: u64) -> Result<InfoSchemaRef, Error> {
-    let _ = snapshot_ts;
-    Err(blocked("D06.5", "the InfoSchema at tidb_snapshot"))
+// go: getSnapshotInfoSchema L2 (no local temporary table attachment: D06.3 T9 / D06.4)
+pub fn get_snapshot_info_schema(
+    sctx: &SessCtx,
+    snapshot_ts: u64,
+) -> impl std::future::Future<Output = Result<InfoSchemaRef, Error>> + Send + use<> {
+    let provider = tidb_sessiontxn::sctx::SessionCtx::snapshot_schema_provider(sctx);
+    async move {
+        let provider =
+            provider.ok_or_else(|| tidb_base::errors::new("domain not found for ctx"))?;
+        provider.get_snapshot_info_schema(snapshot_ts).await
+    }
 }
 
 impl SessionContext for SessionCore {
@@ -1301,6 +1351,11 @@ impl SessionContext for SessionCore {
             instance_plan_cache: self.sctx.instance_plan_cache.clone(),
             privilege_manager: self.sctx.privilege_manager.clone(),
             session_manager: self.sctx.session_manager.clone(),
+            domain_accessor: self
+                .sctx
+                .domain
+                .as_ref()
+                .map(|d| Arc::clone(d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>),
         }
     }
     // glue: interface method sessiontxn.TxnManager.GetSnapshotWithStmtReadTS
@@ -1509,6 +1564,7 @@ impl Session {
                     process_info: Arc::new(ArcSwapOption::empty()),
                     store,
                     oracle,
+                    domain: None,
                     domain_is: Arc::new(tidb_infoschema::infoschema_v2::new_info_schema_v2(
                         None,
                         None,
@@ -1697,6 +1753,12 @@ impl Session {
     // glue: stand-in for the domain's InfoSchema (D06.5, VS1-17)
     pub fn set_domain_info_schema(&mut self, is: InfoSchemaRef) {
         self.core.sctx.domain_is = is;
+    }
+
+    /// Binds the [`tidb_domain::Domain`] to this session (`domain.GetDomain(s)`).
+    // glue: session Domain binding (D06.5 Part 2c)
+    pub fn set_domain(&mut self, domain: Option<Arc<tidb_domain::Domain>>) {
+        self.core.sctx.domain = domain;
     }
 
     /// Hands the session the domain's instance plan cache (`domain.GetDomain(s)`'s, the
@@ -1938,7 +2000,31 @@ impl Session {
         // Transform abstract syntax tree to a physical plan(stored in executor.ExecStmt).
         let compiler = Compiler;
         // The statement is handed over to Compile, which freezes it after planning (spec §9.2).
-        let stmt = compiler.compile(&mut self.core, stmt_node, &text);
+        // On a synchronous SIEVE table-cache miss in `GetLatestIndexInfo` / MDL fallback, warm
+        // the missing table asynchronously in the live domain InfoSchema and retry (bounded).
+        let mut pending_stmt = Some(stmt_node);
+        let mut retries = 0usize;
+        let stmt = loop {
+            let cur_stmt = pending_stmt
+                .take()
+                .expect("stmt_node present before compile");
+            match compiler.compile_retryable(&mut self.core, cur_stmt, &text) {
+                Ok(exec_stmt) => break Ok(exec_stmt),
+                Err((Some(returned_stmt), err))
+                    if retries < MAX_SIEVE_MISS_RETRIES
+                        && let Some(tid) =
+                            tidb_planner::util::domainmisc::is_latest_table_not_resident(&err) =>
+                {
+                    retries += 1;
+                    if !warm_domain_table(&self.core.sctx, tid).await {
+                        break Err(err);
+                    }
+                    self.core.reset_plan_ctx();
+                    pending_stmt = Some(returned_stmt);
+                }
+                Err((_, err)) => break Err(err),
+            }
+        };
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
         // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
         let stmt = match stmt {
@@ -2156,8 +2242,22 @@ impl Session {
             load.await;
         }
 
-        let mut prepare_exec = new_prepare_exec(sql);
-        let res = prepare_exec.next(core);
+        let mut retries = 0usize;
+        let (prepare_exec, res) = loop {
+            let mut prepare_exec = new_prepare_exec(sql);
+            let res = prepare_exec.next(core);
+            if let Err(err) = &res
+                && retries < MAX_SIEVE_MISS_RETRIES
+                && let Some(tid) = tidb_planner::util::domainmisc::is_latest_table_not_resident(err)
+            {
+                retries += 1;
+                if warm_domain_table(&core.sctx, tid).await {
+                    core.reset_plan_ctx();
+                    continue;
+                }
+            }
+            break (prepare_exec, res);
+        };
         // Rollback even if err is nil.
         core.rollback_on_error();
         let mut tracker_guard = StmtTrackerGuard::new(core.sctx.vars.stmt_ctx_arc());

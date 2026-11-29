@@ -9,6 +9,7 @@
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod domain;
+pub mod domainctx;
 pub mod infosync;
 pub mod plan_cache;
 pub mod schema_checker;
@@ -16,9 +17,11 @@ pub mod schema_validator;
 pub mod syncer;
 
 pub use domain::{
-    DEFAULT_SCHEMA_LEASE, Domain, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange,
-    SelfVersionGate, new_domain, new_domain_with_lease,
+    AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, Domain, DomainInitConfig, ErrInfoSchemaChanged,
+    ErrInfoSchemaExpired, RelatedSchemaChange, SelfVersionGate, SysProcesses, new_domain,
+    new_domain_with_lease,
 };
+pub use domainctx::get_domain;
 #[cfg(feature = "etcd")]
 pub use infosync::EtcdClientBackend;
 pub use infosync::{
