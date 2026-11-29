@@ -111,6 +111,7 @@ impl Session {
         vars.set_stmt_ctx(cp.stmt_ctx);
         vars.fields = *cp.fields;
         vars.state.restore_keeping_shared_cells(*cp.state);
+        vars.sync_live_mdl();
         vars.last_query_info = cp.last_query_info;
         Ok(())
     }

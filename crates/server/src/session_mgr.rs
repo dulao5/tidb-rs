@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
@@ -15,7 +16,7 @@ use tidb_memory::sqlkiller::{
 };
 use tidb_runtime::cancel::{ChildToken, KillCancel};
 use tidb_sessionctx::session_mgr::{
-    InternalSession, KillRemoteFuture, ProcessInfo, SessionManager,
+    InternalSession, KillRemoteFuture, ProcessInfo, SessionManager, SessionMdlState,
 };
 
 use crate::conn_id::{ConnIdAllocator, GlobalAllocator, SimpleAllocator};
@@ -41,6 +42,8 @@ pub struct ConnControl {
     pub wait_shutdown: Arc<AtomicBool>,
     /// Live lock-free process list entry shared with sessions running on this connection.
     pub process_info: Arc<ArcSwapOption<ProcessInfo>>,
+    /// Live per-session MDL state slots inspected by [`ServerSessionManager::check_old_running_txn`].
+    pub live_mdl_slots: Arc<RwLock<Vec<Arc<parking_lot::Mutex<SessionMdlState>>>>>,
 }
 
 impl ConnControl {
@@ -66,6 +69,7 @@ impl ConnControl {
             conn_shutdown: ChildToken::new(),
             wait_shutdown: Arc::new(AtomicBool::new(false)),
             process_info: Arc::new(ArcSwapOption::empty()),
+            live_mdl_slots: Arc::new(RwLock::new(Vec::new())),
         })
     }
 
@@ -110,6 +114,7 @@ impl ConnControl {
             conn_shutdown,
             wait_shutdown,
             process_info,
+            live_mdl_slots: Arc::new(RwLock::new(Vec::new())),
         })
     }
 
@@ -168,6 +173,8 @@ pub struct ServerSessionManager {
     clients: RwLock<HashMap<u64, Arc<ConnControl>>>,
     internal_sessions: RwLock<BTreeMap<usize, Arc<dyn InternalSession>>>,
     remote_kill: ArcSwapOption<RemoteKillFn>,
+    /// Throttle timestamp for periodic `"old running transaction block DDL"` INFO logs (Go `printMDLLogTime`).
+    print_mdl_log_time: parking_lot::Mutex<Option<Instant>>,
 }
 
 impl ServerSessionManager {
@@ -188,6 +195,7 @@ impl ServerSessionManager {
             clients: RwLock::new(HashMap::new()),
             internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
+            print_mdl_log_time: parking_lot::Mutex::new(None),
         })
     }
 
@@ -224,6 +232,7 @@ impl ServerSessionManager {
             clients: RwLock::new(HashMap::new()),
             internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
+            print_mdl_log_time: parking_lot::Mutex::new(None),
         })
     }
 
@@ -242,6 +251,7 @@ impl ServerSessionManager {
             clients: RwLock::new(HashMap::new()),
             internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
+            print_mdl_log_time: parking_lot::Mutex::new(None),
         })
     }
 
@@ -447,6 +457,45 @@ impl SessionManager for ServerSessionManager {
         }
         ts_list
     }
+
+    // go: Server.CheckOldRunningTxn L2 (iterates ConnControl live_mdl_slots across both PoC and layered sessions)
+    fn check_old_running_txn(
+        &self,
+        jobs_ver_map: &mut HashMap<i64, i64>,
+        jobs_ids_map: &HashMap<i64, String>,
+    ) {
+        if jobs_ver_map.is_empty() {
+            return;
+        }
+        let parsed_ids = tidb_session::session::parse_job_table_ids(jobs_ids_map);
+        let print_log = {
+            let mut last = self.print_mdl_log_time.lock();
+            let now = Instant::now();
+            let should =
+                last.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(10));
+            if should {
+                *last = Some(now);
+            }
+            should
+        };
+        let clients = self.clients.read();
+        for conn in clients.values() {
+            let slots = conn.live_mdl_slots.read();
+            for slot in slots.iter() {
+                if jobs_ver_map.is_empty() {
+                    return;
+                }
+                let state = slot.lock().clone();
+                tidb_session::session::remove_lock_ddl_jobs_from_state(
+                    &state,
+                    conn.conn_id,
+                    jobs_ver_map,
+                    &parsed_ids,
+                    print_log,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -577,5 +626,63 @@ mod tests {
 
         mgr.delete_internal_session(1);
         assert_eq!(mgr.get_internal_session_start_ts_list(), vec![50]);
+    }
+
+    #[test]
+    fn check_old_running_txn_filters_live_mdl_slots_and_throttles_logs() {
+        use parking_lot::Mutex;
+        use std::time::SystemTime;
+        use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
+
+        let mgr = ServerSessionManager::new_standalone();
+        let c1 = mgr.register_new_conn();
+        let c2 = mgr.register_new_conn();
+
+        let rel = RelatedTableForMDL::default();
+        rel.0.lock().insert(110, 5);
+        let slot1 = Arc::new(Mutex::new(SessionMdlState {
+            in_restricted_sql: false,
+            start_ts: 0,
+            create_time: Some(SystemTime::now() - Duration::from_secs(120)),
+            related_table_for_mdl: Some(rel),
+        }));
+        c1.live_mdl_slots.write().push(Arc::clone(&slot1));
+        c2.live_mdl_slots
+            .write()
+            .push(Arc::new(Mutex::new(SessionMdlState::default())));
+
+        let base_jobs: HashMap<i64, i64> = [(10, 6), (11, 5), (12, 6)].into_iter().collect();
+        let job_ids: HashMap<i64, String> = [
+            (10, "110".to_owned()),
+            (11, "110".to_owned()),
+            (12, "200".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+
+        assert!(mgr.print_mdl_log_time.lock().is_none());
+        let mut jobs = base_jobs.clone();
+        mgr.check_old_running_txn(&mut jobs, &job_ids);
+        assert_eq!(jobs, HashMap::from([(11, 5), (12, 6)]));
+        let first_ts = mgr
+            .print_mdl_log_time
+            .lock()
+            .expect("first sweep sets 10s print throttle timestamp");
+
+        // Subsequent sweep inside 10s keeps print_mdl_log_time unchanged (throttled).
+        let mut jobs2 = base_jobs.clone();
+        mgr.check_old_running_txn(&mut jobs2, &job_ids);
+        assert_eq!(jobs2, HashMap::from([(11, 5), (12, 6)]));
+        assert_eq!(*mgr.print_mdl_log_time.lock(), Some(first_ts));
+
+        // Clearing slot1 releases job 10 immediately.
+        {
+            let mut st = slot1.lock();
+            st.related_table_for_mdl = None;
+            st.create_time = None;
+        }
+        let mut jobs3 = base_jobs.clone();
+        mgr.check_old_running_txn(&mut jobs3, &job_ids);
+        assert_eq!(jobs3, base_jobs);
     }
 }

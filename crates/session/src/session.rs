@@ -624,7 +624,7 @@ impl SessCtx {
     async fn commit_txn_state(&mut self) -> Result<(), Error> {
         let err = self.do_commit_with_retry().await;
         // commit details / TTL metrics: the write path.
-        self.vars.state.txn_ctx.cleanup();
+        self.vars.cleanup_txn_ctx();
         self.vars.cleanup_txn_read_ts_if_used();
         err
     }
@@ -647,7 +647,7 @@ impl SessCtx {
             self.clean_retry_info();
         }
         self.txn.change_to_invalid();
-        self.vars.state.txn_ctx.cleanup();
+        self.vars.cleanup_txn_ctx();
         self.vars.cleanup_txn_read_ts_if_used();
         self.vars.set_in_txn(false);
         // metrics.DDLRollbackTempIndexWrite: DDL (delegated).
@@ -2794,66 +2794,141 @@ pub(crate) async fn run_stmt(
     err.map(|()| None)
 }
 
+/// Parses `jobs_ids_map` (`jobID -> "id1,id2,..."`) into a `HashMap<i64, HashSet<i64>>`
+/// once per [`SessionManager::check_old_running_txn`] sweep (Go: `util.Str2Int64Map`).
+// glue: parsed table-ID sets shared across CheckOldRunningTxn session iteration
+pub fn parse_job_table_ids(
+    job2ids: &HashMap<i64, String>,
+) -> HashMap<i64, std::collections::HashSet<i64>> {
+    job2ids
+        .iter()
+        .map(|(&job_id, raw)| {
+            let ids = raw
+                .split(',')
+                .filter_map(|p| p.trim().parse::<i64>().ok())
+                .collect();
+            (job_id, ids)
+        })
+        .collect()
+}
+
+/// RemoveLockDDLJobs over a live [`SessionMdlState`](tidb_sessionctx::session_mgr::SessionMdlState)
+/// snapshot shared with `ConnControl`, removing DDL jobs whose table IDs overlap a session's held
+/// MDL lock at an older schema version and emitting Go's `old running transaction block DDL` logs.
+// go: RemoveLockDDLJobs L2 (operates on SessionMdlState snapshot shared with ConnControl)
+pub fn remove_lock_ddl_jobs_from_state(
+    state: &tidb_sessionctx::session_mgr::SessionMdlState,
+    connection_id: u64,
+    job2ver: &mut HashMap<i64, i64>,
+    job2ids: &HashMap<i64, std::collections::HashSet<i64>>,
+    print_log: bool,
+) {
+    if state.in_restricted_sql || job2ver.is_empty() {
+        return;
+    }
+    let Some(mdl) = &state.related_table_for_mdl else {
+        return;
+    };
+    let mdl_snapshot: Vec<(i64, i64)> = mdl.0.lock().iter().map(|(&k, &v)| (k, v)).collect();
+    if mdl_snapshot.is_empty() {
+        return;
+    }
+    let elapsed_time = if state.start_ts != 0 {
+        let start_time = tidb_kv::txn::get_time_from_ts(state.start_ts);
+        SystemTime::now()
+            .duration_since(start_time)
+            .unwrap_or_default()
+    } else if let Some(ct) = state.create_time {
+        SystemTime::now().duration_since(ct).unwrap_or_default()
+    } else {
+        std::time::Duration::ZERO
+    };
+    for (tbl_id, value) in mdl_snapshot {
+        job2ver.retain(|&job_id, &mut ver| {
+            let blocked = job2ids
+                .get(&job_id)
+                .is_some_and(|ids| ids.contains(&tbl_id))
+                && value < ver;
+            if blocked {
+                if elapsed_time > std::time::Duration::from_secs(60) && print_log {
+                    tidb_base::log_info!(
+                        "old running transaction block DDL",
+                        "table ID" => tbl_id,
+                        "jobID" => job_id,
+                        "connection ID" => connection_id,
+                        "elapsed time" => elapsed_time,
+                    );
+                } else {
+                    tidb_base::log_debug!(
+                        "old running transaction block DDL",
+                        "table ID" => tbl_id,
+                        "jobID" => job_id,
+                        "connection ID" => connection_id,
+                        "elapsed time" => elapsed_time,
+                    );
+                }
+            }
+            !blocked
+        });
+    }
+}
+
 /// RemoveLockDDLJobs removes the DDL jobs which doesn't get the metadata lock from job2ver.
 ///
-/// Go's DDL check loop (`domain.mdlCheckLoop`) calls it for every session of the node and
-/// reports a job as done on this node only if no session still uses an older schema version
-/// of the job's tables. Ported per Go (`session.go:4936-4961`; the gaps of Go's rule are
-/// recorded in #252, `go-gap`). `job2ids` holds each job's table IDs (Go passes the
-/// comma-separated string and parses it here, `util.Str2Int64Map`). Has no production caller
-/// yet (`mdlCheckLoop` / [`report_metadata_locks`] is `blocked-by:D06.5`); `print_log` is kept
-/// so the long-blocking-txn logs can be enabled when wired.
-// go: RemoveLockDDLJobs L2 (no production caller yet; long-blocking-txn logs blocked-by:D06.5)
+/// Go's DDL check loop (`domain.mdlCheckLoop` -> `CheckOldRunningTxn`) calls it for every session
+/// of the node and reports a job as done on this node only if no session still uses an older
+/// schema version of the job's tables (`pkg/session/session.go:4936-4961`).
+// glue: SessionVars wrapper delegating to remove_lock_ddl_jobs_from_state
 pub fn remove_lock_ddl_jobs(
     vars: &SessionVars,
     job2ver: &mut HashMap<i64, i64>,
     job2ids: &HashMap<i64, std::collections::HashSet<i64>>,
     print_log: bool,
 ) {
-    let _ = print_log;
-    if vars.in_restricted_sql {
-        return;
-    }
-    let Some(mdl) = vars.state.txn_ctx.related_table_for_mdl() else {
-        return;
+    let state = tidb_sessionctx::session_mgr::SessionMdlState {
+        in_restricted_sql: vars.in_restricted_sql,
+        start_ts: vars.state.txn_ctx.start_ts,
+        create_time: vars.state.txn_ctx.create_time,
+        related_table_for_mdl: vars.state.txn_ctx.related_table_for_mdl().cloned(),
     };
-    for (tbl_id, value) in mdl.0.lock().iter() {
-        // log-skip: RemoveLockDDLJobs:4953 no production caller yet (mdlCheckLoop is blocked-by:D06.5)
-        // log-skip: RemoveLockDDLJobs:4955 no production caller yet (mdlCheckLoop is blocked-by:D06.5)
-        job2ver.retain(|job_id, ver| {
-            let holds = job2ids.get(job_id).is_some_and(|ids| ids.contains(tbl_id));
-            !(holds && *value < *ver)
-        });
-    }
+    remove_lock_ddl_jobs_from_state(&state, vars.connection_id, job2ver, job2ids, print_log);
 }
 
-/// The hook through which this node's metadata-lock report would include the new-stack
-/// sessions (Go: the domain's `mdlCheckLoop` → `CheckOldRunningTxn` → [`remove_lock_ddl_jobs`]
-/// over every session). Not wired in this version: the cluster report of this node is still
-/// made by the prototype (`crates/poc/domain`, from its own admission registry), which does
-/// not see the registrations of new-stack sessions. Consequences, until the hook lands:
-/// - the DDL owner does not wait for a `PREPARE` running on the new stack (looser than Go;
-///   the statement's table lookups use one InfoSchema version and the router compares it
-///   with the prototype's);
-/// - the router must not send DML or explicit transactions to the new stack (VS1 tasks,
-///   completion conditions), because their registrations last across statements.
-// glue: stub of the new-stack MDL reporting hook (domain.mdlCheckLoop over new-stack sessions), blocked-by:D06.5 (the domain's MDL check loop is still the prototype's)
-pub fn report_metadata_locks() -> Result<(), Error> {
-    Err(blocked(
-        "D06.5",
-        "reporting the metadata locks of new-stack sessions to the cluster",
-    ))
+/// Filters `job2ver` against a session's held metadata locks using `jobs_ids_map` (`jobID ->
+/// comma-separated table IDs`) via [`remove_lock_ddl_jobs`].
+///
+/// Preserves `R13`: new-stack autocommit reads and `EXECUTE` do not populate
+/// `related_table_for_mdl`, leaving `job2ver` untouched.
+// glue: per-session metadata-lock check helper wired via SessionManager::check_old_running_txn
+pub fn report_metadata_locks(
+    vars: &SessionVars,
+    job2ver: &mut HashMap<i64, i64>,
+    job2ids: &HashMap<i64, String>,
+    print_log: bool,
+) {
+    let parsed_ids = parse_job_table_ids(job2ids);
+    remove_lock_ddl_jobs(vars, job2ver, &parsed_ids, print_log);
 }
 
 /// InitMDLVariable initializes the metadata lock variable (`tidb_enable_metadata_lock`, read
 /// by each new transaction into `TxnCtx.EnableMDL`).
 ///
-/// Go reads the `MetadataLock` key of the meta (`meta.Mutator.GetMetadataLock`) at bootstrap
-/// and writes `true` when it is unset. Reading the meta at bootstrap is the domain's start-up
-/// (D06.5); until then the new stack assumes Go's default, on (v8.5.8 clusters are
-/// bootstrapped with it; `SET GLOBAL tidb_enable_metadata_lock` runs on the prototype).
-// glue: stub of InitMDLVariable, blocked-by:D06.5 (the meta read at bootstrap; Go's default ON is assumed)
-pub fn init_mdl_variable() {
-    tidb_sessionctx::variable::tidb_vars::EnableMDL
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+/// Reads the persisted `MetadataLock` key from TiKV snapshot meta (`Mutator::get_metadata_lock`)
+/// without writing meta when absent (read-only node invariant). When absent (`isNull`), keeps
+/// `DefTiDBEnableMDL` (`true`) and logs Go's `"metadata lock is null"` warning.
+// go: InitMDLVariable L2 (read-only node reads snapshot MetadataLock without calling SetMetadataLock)
+pub async fn init_mdl_variable(store: &dyn Storage) -> Result<(), Error> {
+    let ver = store
+        .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
+        .await?;
+    let snap = store.get_snapshot(ver);
+    let m = tidb_infoschema::meta::new_reader(snap);
+    let (mut enable, is_null, err) = m.get_metadata_lock().await;
+    err?;
+    if is_null {
+        enable = tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL;
+        tidb_base::log_warn!("metadata lock is null");
+    }
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(enable, Ordering::SeqCst);
+    Ok(())
 }

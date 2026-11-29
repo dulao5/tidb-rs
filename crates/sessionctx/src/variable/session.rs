@@ -130,6 +130,8 @@ pub struct SessionVars {
     pub out_packet_bytes: std::sync::atomic::AtomicU64,
     /// ConnectionInfo stores client connection metadata (Go `SessionVars.ConnectionInfo`).
     pub connection_info: Option<super::session_methods::ConnectionInfo>,
+    /// Live metadata-lock snapshot shared with `ServerSessionManager::check_old_running_txn`.
+    pub live_mdl: Arc<parking_lot::Mutex<crate::session_mgr::SessionMdlState>>,
 }
 
 /// The value type of the session's statement caches (Go `any`: planner objects).
@@ -422,7 +424,33 @@ impl SessionVars {
             in_packet_bytes: std::sync::atomic::AtomicU64::new(0),
             out_packet_bytes: std::sync::atomic::AtomicU64::new(0),
             connection_info: None,
+            live_mdl: Arc::new(parking_lot::Mutex::new(
+                crate::session_mgr::SessionMdlState::default(),
+            )),
         }
+    }
+
+    /// Returns a cloned handle to the live metadata-lock snapshot shared with `SessionManager`.
+    // glue: live MDL slot accessor for ConnControl binding
+    pub fn live_mdl_slot(&self) -> Arc<parking_lot::Mutex<crate::session_mgr::SessionMdlState>> {
+        Arc::clone(&self.live_mdl)
+    }
+
+    /// Synchronizes the current `txn_ctx` and `in_restricted_sql` fields into `live_mdl`.
+    // glue: updates lock-free-readable MDL snapshot for background CheckOldRunningTxn
+    pub fn sync_live_mdl(&self) {
+        let mut slot = self.live_mdl.lock();
+        slot.in_restricted_sql = self.in_restricted_sql;
+        slot.start_ts = self.state.txn_ctx.start_ts;
+        slot.create_time = self.state.txn_ctx.create_time;
+        slot.related_table_for_mdl = self.state.txn_ctx.related_table_for_mdl.clone();
+    }
+
+    /// Cleans up `state.txn_ctx` and refreshes `live_mdl`.
+    // glue: TransactionContext::cleanup + live MDL synchronization
+    pub fn cleanup_txn_ctx(&mut self) {
+        self.state.txn_ctx.cleanup();
+        self.sync_live_mdl();
     }
 
     /// GetSessionOrGlobalSystemVar gets a system variable.

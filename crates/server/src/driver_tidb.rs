@@ -21,7 +21,7 @@ use tidb_parser::types::FieldType;
 use tidb_privilege::{Handle as PrivHandle, UserPrivileges};
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::{Dialect, Session};
-use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
 use tidb_sessiontxn::sctx::Oracle;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint};
@@ -827,6 +827,11 @@ impl QueryCtx for TiDBContext {
     // glue: QueryCtx.as_tidb_session_mut
     fn as_tidb_session_mut(&mut self) -> Option<&mut Session> {
         Some(&mut self.session)
+    }
+
+    // glue: QueryCtx.live_mdl_slots
+    fn live_mdl_slots(&self) -> Vec<Arc<parking_lot::Mutex<SessionMdlState>>> {
+        vec![self.session.vars().live_mdl_slot()]
     }
 
     // glue: QueryCtx.as_any

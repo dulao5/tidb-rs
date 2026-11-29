@@ -3794,6 +3794,8 @@ dependencies = [
  "tidb-parser",
  "tidb-sessionctx",
  "tidb-systable",
+ "tidb-tablecodec",
+ "tidb-types",
  "tokio",
  "uuid 1.28.0",
 ]

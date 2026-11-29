@@ -32,7 +32,7 @@ use tidb_runtime::cancel::KillCancel;
 use tidb_server::column::Info;
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet as ServerResultSet};
 use tidb_server::resultset::ResultSet as TiDBResultSet;
-use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
 use tidb_sessionctx::variable::tidb_defs::DefMaxAllowedPacket;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 use tidb_types::enum_type::Enum;
@@ -908,6 +908,10 @@ impl QueryCtx for PocSessionCtx {
 
     fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
         Arc::clone(&self.session.state.ctrl.process_info)
+    }
+
+    fn live_mdl_slots(&self) -> Vec<Arc<parking_lot::Mutex<SessionMdlState>>> {
+        self.session.state.ctrl.live_mdl_slots.read().clone()
     }
 
     fn on_stmt_error_for_next_action(
@@ -1901,5 +1905,63 @@ mod tests {
             msg,
             "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 2 column 7 near \"???\" "
         );
+    }
+
+    #[test]
+    fn tidb_context_and_query_ctx_propagate_live_mdl_slots_to_server_session_manager() {
+        use std::collections::HashMap;
+        use std::time::SystemTime;
+        use tidb_base::tls::TlsConnectionState;
+        use tidb_server::driver_tidb::TiDBContext;
+        use tidb_server::session_mgr::ServerSessionManager;
+        use tidb_session::{Dialect, Session};
+        use tidb_sessionctx::session_mgr::SessionManager;
+
+        struct StubDriver;
+        #[async_trait]
+        impl IDriver for StubDriver {
+            async fn open_ctx(
+                &self,
+                _: u64,
+                _: u32,
+                _: u8,
+                _: &str,
+                _: Option<Arc<TlsConnectionState>>,
+            ) -> Result<Box<dyn QueryCtx>, Error> {
+                unreachable!()
+            }
+        }
+
+        let mgr = ServerSessionManager::new_standalone();
+        let server = tidb_server::server::Server::new(Arc::new(StubDriver), Arc::clone(&mgr), None);
+        let mut se = Session::new(
+            Dialect::MySQL,
+            Box::new(crate::router::newstack::ClusterGlobals::compiled_defaults()),
+        );
+        se.vars_mut().connection_id = 55;
+        se.vars_mut()
+            .get_related_table_for_mdl()
+            .0
+            .lock()
+            .insert(110, 2);
+        se.vars_mut().state.txn_ctx.create_time = Some(SystemTime::now());
+        se.vars().sync_live_mdl();
+
+        let tc = TiDBContext::from_session(se);
+        let (server_io, _client_io) = tokio::io::duplex(1024);
+        let mut cc =
+            ClientConn::with_server(55, Arc::clone(&server), BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(tc)));
+        cc.sync_session_manager_registration();
+
+        let job_ids = HashMap::from([(1i64, "110".to_owned()), (2i64, "200".to_owned())]);
+        let mut jobs = HashMap::from([(1i64, 3i64), (2i64, 3i64)]);
+        mgr.check_old_running_txn(&mut jobs, &job_ids);
+        assert_eq!(
+            jobs,
+            HashMap::from([(2i64, 3i64)]),
+            "ClientConn registration must wire TiDBContext live_mdl_slots into ServerSessionManager"
+        );
+        mgr.unregister_conn(55);
     }
 }

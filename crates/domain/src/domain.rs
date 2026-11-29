@@ -51,10 +51,14 @@ use tidb_parser::model::CIStr;
 use tidb_sessionctx::context::{DomainAccessor, LatestTableByNameLookup, LatestTableLookup};
 use tidb_sessionctx::variable::tidb_vars::{SchemaCacheSize, SchemaVersionCacheLimit};
 use tidb_systable::sysvar_cache::SysVarCache;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
+use crate::mdl::{
+    DEFAULT_MDL_CHECK_LOOK_DURATION, DualStackMdlFilter, MDL_JOB_CACHE_LIMIT, MdlCheckTableInfo,
+    MinJobIDRefresher, read_mdl_check_table_info,
+};
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
 use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
 
@@ -186,11 +190,26 @@ pub struct Domain {
     sys_var_cache: RwLock<Arc<SysVarCache>>,
     /// Shared `mysql.tidb` key-value snapshot (`tidb_gc_*`, etc.).
     tidb_table: RwLock<Arc<RwLock<HashMap<String, String>>>>,
+    /// Read-only minimal pending DDL `job_id` refresher (`do.minJobIDRefresher`).
+    min_job_id_refresher: Arc<MinJobIDRefresher>,
+    /// Snapshot of pending MDL checks from `mysql.tidb_mdl_info` (`do.mdlCheckTableInfo`).
+    mdl_check_table_info: Arc<Mutex<MdlCheckTableInfo>>,
+    /// Capacity-1 wakeup channel notifying `mdl_check_loop` after `refresh_mdl_check_table_info`.
+    mdl_check_tx: mpsc::Sender<()>,
+    mdl_check_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Check period for `mdl_check_loop` (Go `mdlCheckLookDuration = 50ms`).
+    mdl_check_duration: RwLock<Duration>,
+    /// Optional dual-stack MDL filter callback for coexisting PoC consumers (`#549` #1).
+    dual_stack_mdl_filter: RwLock<Option<DualStackMdlFilter>>,
     /// Shutdown signal (`do.exit` in Go) stopping `loadSchemaInLoop`, `infoSyncerKeeper`,
     /// `topologySyncerKeeper`, `mustRestartSyncer`, and `mustReload`.
     exit_tx: watch::Sender<bool>,
     /// Background task handle for [`Domain::load_schema_in_loop`].
     schema_loop_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Background task handle for [`MinJobIDRefresher::start`].
+    min_job_id_handle: Mutex<Option<JoinHandle<()>>>,
+    /// Background task handle for [`Domain::mdl_check_loop`].
+    mdl_check_handle: Mutex<Option<JoinHandle<()>>>,
     /// Background task handle for [`Domain::info_syncer_keeper`].
     info_keeper_handle: Mutex<Option<JoinHandle<()>>>,
     /// Background task handle for [`Domain::topology_syncer_keeper`].
@@ -227,6 +246,7 @@ pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) ->
         })),
     ));
     let (exit_tx, _) = watch::channel(false);
+    let (mdl_check_tx, mdl_check_rx) = mpsc::channel(1);
     Domain {
         info_cache,
         schema_lease,
@@ -243,8 +263,16 @@ pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) ->
         on_close: Mutex::new(None),
         sys_var_cache: RwLock::new(Arc::new(SysVarCache::new())),
         tidb_table: RwLock::new(Arc::new(RwLock::new(HashMap::new()))),
+        min_job_id_refresher: Arc::new(MinJobIDRefresher::new()),
+        mdl_check_table_info: Arc::new(Mutex::new(MdlCheckTableInfo::default())),
+        mdl_check_tx,
+        mdl_check_rx: Mutex::new(Some(mdl_check_rx)),
+        mdl_check_duration: RwLock::new(DEFAULT_MDL_CHECK_LOOK_DURATION),
+        dual_stack_mdl_filter: RwLock::new(None),
         exit_tx,
         schema_loop_handle: Mutex::new(None),
+        min_job_id_handle: Mutex::new(None),
+        mdl_check_handle: Mutex::new(None),
         info_keeper_handle: Mutex::new(None),
         topology_keeper_handle: Mutex::new(None),
         requirement,
@@ -345,6 +373,54 @@ impl Domain {
     // glue: MDL-OFF two-version bound gate for coexisting PoC Registry
     pub fn set_self_version_gate(&self, gate: Option<SelfVersionGate>) {
         *self.self_version_gate.write() = gate;
+    }
+
+    /// Installs or clears the optional dual-stack MDL filter callback consulted by
+    /// [`Domain::mdl_check_loop`] to withhold MDL ACKs while coexisting PoC consumers lag or
+    /// hold active statements/transactions (`#549` #1).
+    // glue: dual-stack MDL filter for coexisting PoC consumers
+    pub fn set_dual_stack_mdl_filter(&self, filter: Option<DualStackMdlFilter>) {
+        *self.dual_stack_mdl_filter.write() = filter;
+    }
+
+    /// Sends a non-blocking wakeup signal to [`Domain::mdl_check_loop`] (Go `mdlCheckCh`).
+    // glue: non-blocking wakeup on Go mdlCheckCh
+    pub fn notify_mdl_check(&self) {
+        let _ = self.mdl_check_tx.try_send(());
+    }
+
+    /// Returns this domain's read-only [`MinJobIDRefresher`].
+    // glue: read-only MinJobIDRefresher accessor
+    pub fn min_job_id_refresher(&self) -> &Arc<MinJobIDRefresher> {
+        &self.min_job_id_refresher
+    }
+
+    /// Configures the periodic check interval used by [`Domain::mdl_check_loop`] (defaults to
+    /// [`DEFAULT_MDL_CHECK_LOOK_DURATION`], `50ms`).
+    // glue: configurable mdl_check_loop tick interval for testing
+    pub fn set_mdl_check_duration(&self, duration: Duration) {
+        *self.mdl_check_duration.write() = duration.max(Duration::from_millis(1));
+    }
+
+    /// Returns a snapshot of the cached `mdl_check_table_info`.
+    // glue: snapshot accessor for Domain::mdl_check_table_info
+    pub fn mdl_check_table_info(&self) -> MdlCheckTableInfo {
+        self.mdl_check_table_info.lock().clone()
+    }
+
+    /// Initializes `EnableMDL` from the snapshot meta `MetadataLock` key at `version` without
+    /// writing meta when absent (read-only node invariant).
+    // glue: read-only EnableMDL initialization from snapshot mMetaDataLock during Domain::init
+    async fn init_mdl_variable_at(&self, version: u64) -> Result<(), Error> {
+        let m = self.get_snapshot_meta(version);
+        let (mut enable, is_null, err) = m.get_metadata_lock().await;
+        err?;
+        if is_null {
+            enable = tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL;
+            tidb_base::log_warn!("metadata lock is null");
+        }
+        tidb_sessionctx::variable::tidb_vars::EnableMDL.store(enable, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Reports `version` to etcd via the attached [`SchemaSyncer`] once this domain has loaded
@@ -957,8 +1033,13 @@ impl Domain {
         }
 
         let start_reload_time = Instant::now();
-        // step 3: domain reload the infoSchema.
-        self.reload().await?;
+        // step 3: initialize EnableMDL from snapshot meta (read-only) and domain reload InfoSchema.
+        let ver = self
+            .store
+            .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
+            .await?;
+        self.init_mdl_variable_at(ver.ver).await?;
+        self.reload_at(ver.ver).await?;
 
         let sub = start_reload_time.elapsed();
         // The reload operation takes more than schemaLease / 2 and a new reload was not performed,
@@ -974,7 +1055,7 @@ impl Domain {
     }
 
     /// Starts the [`Domain`]'s background loops on `handle` after re-asserting startup invariants.
-    // go: Domain.Start L2 (read-only node: spawns schema, infoSyncer, and topologySyncer loops without DDL/owner/write-path workers)
+    // go: Domain.Start L2 (read-only node: spawns schema, minJobIDRefresher, mdlCheck, infoSyncer, and topologySyncer loops without DDL/owner/write-path workers)
     pub fn start(self: &Arc<Self>, handle: &tokio::runtime::Handle) -> Result<(), Error> {
         self.assert_startup_invariants(
             false,
@@ -984,7 +1065,29 @@ impl Domain {
         )?;
 
         if self.schema_syncer().is_some() {
+            {
+                let mut slot = self.min_job_id_handle.lock();
+                if slot.is_none() {
+                    let domain = Arc::clone(self);
+                    *slot = Some(handle.spawn(async move {
+                        let mut exit_rx = domain.exit_tx.subscribe();
+                        domain
+                            .min_job_id_refresher
+                            .start(&domain.store, &domain.info_cache, &mut exit_rx)
+                            .await;
+                    }));
+                }
+            }
             self.start_load_schema_loop(handle);
+            {
+                let mut slot = self.mdl_check_handle.lock();
+                if slot.is_none() {
+                    let domain = Arc::clone(self);
+                    *slot = Some(handle.spawn(async move {
+                        domain.mdl_check_loop().await;
+                    }));
+                }
+            }
         }
         if self.info_syncer().is_some() {
             {
@@ -1029,6 +1132,8 @@ impl Domain {
         self.exit_tx.send_replace(true);
         let handles = [
             self.schema_loop_handle.lock().take(),
+            self.mdl_check_handle.lock().take(),
+            self.min_job_id_handle.lock().take(),
             self.info_keeper_handle.lock().take(),
             self.topology_keeper_handle.lock().take(),
         ];
@@ -1219,9 +1324,157 @@ impl Domain {
         tidb_base::log_info!("topologySyncerKeeper exited.");
     }
 
+    /// Refreshes `mdl_check_table_info` from `mysql.tidb_mdl_info` using `min_job_id_refresher`
+    /// and the current loaded schema version.
+    // go: Domain.refreshMDLCheckTableInfo L2 (read-only tidb-tablecodec scan; no sysSessionPool)
+    pub async fn refresh_mdl_check_table_info(&self) {
+        // log-skip: pkg/domain/domain.go:1023 no sysSessionPool (read-only tidb-tablecodec scan)
+        let Some(is) = self.info_schema() else {
+            return;
+        };
+        let domain_schema_ver = is.schema_meta_version();
+        let min_job_id = self.min_job_id_refresher.get_curr_min_job_id();
+        match read_mdl_check_table_info(
+            self.store.as_ref(),
+            is.as_ref(),
+            min_job_id,
+            domain_schema_ver,
+        )
+        .await
+        {
+            Err(err) => {
+                tidb_base::log_warn!("get mdl info from tidb_mdl_info failed", "error" => &err);
+            }
+            Ok(fresh) => {
+                let mut tbl_info = self.mdl_check_table_info.lock();
+                *tbl_info = fresh;
+            }
+        }
+    }
+
+    /// Periodically checks pending MDL jobs against running transactions and coexisting PoC
+    /// consumers, reporting ready job versions to etcd (`PutKVToEtcdMono`, no lease).
+    // go: Domain.mdlCheckLoop L2 (enforces SessionManager + dual-stack PoC consumer parity)
+    pub async fn mdl_check_loop(&self) {
+        let Some(rx) = self.mdl_check_rx.lock().take() else {
+            return;
+        };
+        let mut rx_guard = RestoreMdlRx {
+            slot: &self.mdl_check_rx,
+            rx: Some(rx),
+        };
+        let look_duration = (*self.mdl_check_duration.read()).max(Duration::from_millis(1));
+        let mut ticker = tokio::time::interval(look_duration);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip tokio::time::interval's immediate first tick to match Go's time.Tick.
+        ticker.tick().await;
+
+        let mut exit_rx = self.exit_tx.subscribe();
+        let mut save_max_schema_version: i64 = 0;
+        let mut job_need_to_sync = false;
+        let mut job_cache: HashMap<i64, i64> = HashMap::with_capacity(MDL_JOB_CACHE_LIMIT);
+
+        loop {
+            let rx = rx_guard.rx.as_mut().expect("mdl_check_rx held by loop");
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut exit_rx) => {
+                    return;
+                }
+                maybe = rx.recv() => {
+                    if maybe.is_none() {
+                        return;
+                    }
+                }
+                _ = ticker.tick() => {}
+            }
+
+            if !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst) {
+                continue;
+            }
+
+            let (job_need_to_check_cnt, mut jobs_ver_map, jobs_ids_map) = {
+                let info = self.mdl_check_table_info.lock();
+                let max_ver = info.newest_ver;
+                if max_ver > save_max_schema_version {
+                    save_max_schema_version = max_ver;
+                } else if !job_need_to_sync {
+                    // Schema doesn't change, and no job to check in the last run.
+                    continue;
+                }
+                let cnt = info.jobs_ver_map.len();
+                if cnt == 0 {
+                    job_need_to_sync = false;
+                    continue;
+                }
+                (cnt, info.jobs_ver_map.clone(), info.jobs_ids_map.clone())
+            };
+
+            job_need_to_sync = true;
+
+            match self
+                .info_syncer()
+                .and_then(|info| info.get_session_manager())
+            {
+                None => {
+                    tidb_base::log_info!("session manager is nil");
+                }
+                Some(sm) => {
+                    sm.check_old_running_txn(&mut jobs_ver_map, &jobs_ids_map);
+                }
+            }
+
+            if let Some(filter) = self.dual_stack_mdl_filter.read().as_ref().map(Arc::clone) {
+                filter(&mut jobs_ver_map, &jobs_ids_map);
+            }
+
+            let domain_schema_ver = self.info_schema().map_or(0, |is| is.schema_meta_version());
+            jobs_ver_map.retain(|_, &mut ver| domain_schema_ver >= ver);
+
+            if jobs_ver_map.len() == job_need_to_check_cnt {
+                job_need_to_sync = false;
+            }
+
+            // Try to gc jobCache.
+            if job_cache.len() > MDL_JOB_CACHE_LIMIT {
+                job_cache = HashMap::with_capacity(MDL_JOB_CACHE_LIMIT);
+            }
+
+            let Some(syncer) = self.schema_syncer() else {
+                job_need_to_sync = true;
+                continue;
+            };
+
+            let mut ready_jobs: Vec<(i64, i64)> = jobs_ver_map.into_iter().collect();
+            ready_jobs.sort_unstable_by_key(|&(job_id, _)| job_id);
+            for (job_id, ver) in ready_jobs {
+                if job_cache.get(&job_id).is_some_and(|&cver| cver >= ver) {
+                    // Already update, skip it.
+                    continue;
+                }
+                tidb_base::log_info!(
+                    "mdl gets lock, update self version to owner",
+                    "jobID" => job_id,
+                    "version" => ver,
+                );
+                if let Err(err) = syncer.update_self_version(job_id, ver).await {
+                    job_need_to_sync = true;
+                    tidb_base::log_warn!(
+                        "mdl gets lock, update self version to owner failed",
+                        "jobID" => job_id,
+                        "version" => ver,
+                        "error" => &err,
+                    );
+                } else {
+                    job_cache.insert(job_id, ver);
+                }
+            }
+        }
+    }
+
     /// Background schema reload loop driven by `schema_lease / 2` ticks, etcd
     /// `/tidb/ddl/global_schema_version` watch notifications, and etcd session expiry.
-    // go: Domain.loadSchemaInLoop L2 (refreshMDLCheckTableInfo and mdlCheckCh land in Part 2e)
+    // go: Domain.loadSchemaInLoop L2 (no failpoints or deferFn)
     pub async fn load_schema_in_loop(&self) {
         let Some(syncer) = self.schema_syncer() else {
             return;
@@ -1235,6 +1488,8 @@ impl Domain {
         ticker.tick().await;
 
         let mut exit_rx = self.exit_tx.subscribe();
+        self.refresh_mdl_check_table_info().await;
+        self.notify_mdl_check();
         loop {
             let mut done_rx = syncer.done();
             tokio::select! {
@@ -1282,6 +1537,8 @@ impl Domain {
                     tidb_base::log_info!("schema syncer restarted");
                 }
             }
+            self.refresh_mdl_check_table_info().await;
+            self.notify_mdl_check();
         }
         tidb_base::log_info!("loadSchemaInLoop exited.");
     }
@@ -1367,6 +1624,19 @@ impl Domain {
             return true;
         }
         false
+    }
+}
+
+/// Restores `mdl_check_rx` when [`Domain::mdl_check_loop`] exits so tests can inspect or restart it.
+struct RestoreMdlRx<'a> {
+    slot: &'a Mutex<Option<mpsc::Receiver<()>>>,
+    rx: Option<mpsc::Receiver<()>>,
+}
+
+impl Drop for RestoreMdlRx<'_> {
+    // glue: return mdl_check_rx when mdl_check_loop exits
+    fn drop(&mut self) {
+        *self.slot.lock() = self.rx.take();
     }
 }
 
