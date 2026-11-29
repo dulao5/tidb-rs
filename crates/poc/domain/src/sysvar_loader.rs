@@ -294,25 +294,37 @@ fn run(
         }
     };
     let mut rebuild = || {
-        let res = cache.rebuild(None, &mut *fetch);
+        // Sync `tidb_enable_metadata_lock` into `EnableMDL` BEFORE publishing the new
+        // `SysVarCache` snapshot, and pin the cached `tidb_enable_metadata_lock` entry to the
+        // effective live `EnableMDL` value (matching Go `sysvar.go:1520` `GetGlobal -> EnableMDL.Load()`).
+        // When a switch is refused due to running DDL jobs, `@@GLOBAL.tidb_enable_metadata_lock`
+        // and `SHOW GLOBAL VARIABLES` continue reporting the node's active mode instead of leaking
+        // the unapplied `mysql.global_variables` row.
+        let is_initial = !built;
+        let mut fetch_with_mdl = || -> Result<HashMap<String, String>, tidb_base::Error> {
+            let mut rows = fetch()?;
+            let mdl_snapshot = *mdl_state.lock();
+            let desired_mdl = rows.get("tidb_enable_metadata_lock").map_or(
+                tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL,
+                |v| tidb_sessionctx::variable::varsutil::tidb_opt_on(v),
+            );
+            let effective_mdl = sync_enable_mdl(is_initial, desired_mdl, mdl_snapshot);
+            rows.insert(
+                "tidb_enable_metadata_lock".to_owned(),
+                tidb_sessionctx::variable::varsutil::bool_to_on_off(effective_mdl).to_owned(),
+            );
+            Ok(rows)
+        };
+        let res = cache.rebuild(None, &mut fetch_with_mdl);
         if let Err(e) = res {
             signal_first_attempt();
             return Err(e);
         }
-        let mdl_snapshot = *mdl_state.lock();
         // Sync the 5 read-only global memory/OOM/log atomics AND `require_secure_transport`
         // without running write/DDL/PD hooks.
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
             cache.global_var(name).ok()
         });
-        // Sync `tidb_enable_metadata_lock` into `EnableMDL` matching Go's `InitMDLVariable`
-        // (meta `mMetaDataLock` on initial load) + `SwitchMDL` (refuse mode switch while
-        // `mysql.tidb_ddl_job` has running DDL jobs).
-        let desired_mdl = cache.global_var("tidb_enable_metadata_lock").ok().map_or(
-            tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL,
-            |v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v),
-        );
-        sync_enable_mdl(!built, desired_mdl, mdl_snapshot);
         let require_tls = cache
             .global_var("require_secure_transport")
             .ok()
@@ -379,8 +391,10 @@ fn run(
 /// - On any mode transition (`EnableMDL != desired_mdl`), refuses the switch while DDL jobs
 ///   are running (`has_running_ddl_jobs`), preserving the node's current mode until a
 ///   subsequent rebuild observes `mysql.tidb_ddl_job` empty.
+///
+/// Returns the effective live `EnableMDL` value after applying the guard.
 // glue: Go's InitMDLVariable (pkg/session/session.go:3573-3596) + ddl.SwitchMDL (pkg/ddl/ddl.go:1209-1252) read-only guard
-fn sync_enable_mdl(is_initial: bool, desired_mdl: bool, mdl_state: MdlClusterState) {
+fn sync_enable_mdl(is_initial: bool, desired_mdl: bool, mdl_state: MdlClusterState) -> bool {
     use tidb_sessionctx::variable::{tidb_defs::DefTiDBEnableMDL, tidb_vars::EnableMDL};
 
     if is_initial {
@@ -390,22 +404,25 @@ fn sync_enable_mdl(is_initial: bool, desired_mdl: bool, mdl_state: MdlClusterSta
 
     let current_mdl = EnableMDL.load(Ordering::SeqCst);
     if current_mdl == desired_mdl {
-        return;
+        return current_mdl;
     }
 
     if mdl_state.has_running_ddl_jobs {
+        let err = tidb_base::errors::new("please wait for all jobs done");
         tidb_base::log_error!(
             "load global variable tidb_enable_metadata_lock error",
-            "error" => "please wait for all jobs done",
+            "error" => &err,
         );
-        return;
+        return current_mdl;
     }
 
     EnableMDL.store(desired_mdl, Ordering::SeqCst);
     tidb_base::log_info!(
         "switch metadata lock feature",
+        "category" => "ddl",
         "enable" => desired_mdl,
     );
+    desired_mdl
 }
 
 /// Scans `mysql.global_variables`, `mysql.tidb` (`tidb_gc_*`), the meta `mMetaDataLock` key,
@@ -875,6 +892,14 @@ mod tests {
             tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             "ON -> OFF must be refused while a DDL job is running"
         );
+        assert_eq!(
+            sync.cache()
+                .global_var("tidb_enable_metadata_lock")
+                .ok()
+                .as_deref(),
+            Some("ON"),
+            "SysVarCache must keep reporting ON while ON -> OFF is refused"
+        );
 
         // Once the DDL job finishes, the next rebuild switches EnableMDL to OFF.
         {
@@ -887,6 +912,14 @@ mod tests {
         assert!(
             !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             "ON -> OFF must apply once DDL jobs finish"
+        );
+        assert_eq!(
+            sync.cache()
+                .global_var("tidb_enable_metadata_lock")
+                .ok()
+                .as_deref(),
+            Some("OFF"),
+            "SysVarCache must report OFF once ON -> OFF applies"
         );
 
         // Remote switches MDL OFF -> ON while a DDL job is running: must refuse the switch.
@@ -905,6 +938,14 @@ mod tests {
             !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             "OFF -> ON must be refused while a DDL job is running"
         );
+        assert_eq!(
+            sync.cache()
+                .global_var("tidb_enable_metadata_lock")
+                .ok()
+                .as_deref(),
+            Some("OFF"),
+            "SysVarCache must keep reporting OFF while OFF -> ON is refused"
+        );
 
         // Once the DDL job finishes, the next rebuild switches EnableMDL to ON.
         {
@@ -917,6 +958,14 @@ mod tests {
         assert!(
             tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             "OFF -> ON must apply once DDL jobs finish"
+        );
+        assert_eq!(
+            sync.cache()
+                .global_var("tidb_enable_metadata_lock")
+                .ok()
+                .as_deref(),
+            Some("ON"),
+            "SysVarCache must report ON once OFF -> ON applies"
         );
 
         stop_and_join(sync);

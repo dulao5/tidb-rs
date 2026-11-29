@@ -733,11 +733,13 @@ fn main() {
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let err_str = e.to_string();
+                    // Go cleans up (`closeDDLOwnerMgrDomainAndStorage`) before `log.Fatal`
+                    // (`cmd/tidb-server/main.go:866-868`); Rust logs FATAL first and then
+                    // shuts down handles so the fatal line is flushed even if teardown stalls.
                     let bt = std::backtrace::Backtrace::force_capture().to_string();
                     tidb_base::log_fatal!(
                         "failed to create the server",
-                        "error" => err_str.as_str(),
+                        "error" => &e,
                         "stack" => bt.as_str(),
                     );
                     sys_vars.shutdown();
@@ -1136,11 +1138,13 @@ fn main() {
                             Ok(())
                         },
                         |err| {
-                            let err_str = err.to_string();
+                            // Go cleans up (`closeDDLOwnerMgrDomainAndStorage`) before `log.Fatal`
+                            // (`cmd/tidb-server/main.go:866-868`); Rust logs FATAL first and then
+                            // shuts down handles so the fatal line is flushed even if teardown stalls.
                             let bt = std::backtrace::Backtrace::force_capture().to_string();
                             tidb_base::log_fatal!(
                                 "failed to create the server",
-                                "error" => err_str.as_str(),
+                                "error" => &err,
                                 "stack" => bt.as_str(),
                             );
                             priv_sync_for_fatal.shutdown();
