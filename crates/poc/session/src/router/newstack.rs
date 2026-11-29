@@ -138,9 +138,9 @@ impl GlobalVarAccessor for ClusterGlobals {
             tidb_base::log_info!("sysvar does not exist. sysvar cache may be stale", "name" => name);
             return Err(ErrUnknownSystemVar.gen_with_stack_by_args(vec![name.to_owned().into()]));
         };
-        // Both `domain.sys_var_cache()` and `self.cache` hold immutable `Arc<SysVarCache>`
-        // snapshots published atomically by `Domain::set_sys_var_cache`; falling back to the
-        // domain's latest snapshot when this session-captured cache still `needs_rebuild()` is
+        // `domain.sys_var_cache()` swaps atomic `Arc`s on rebuild, while `SysVarCache` protects
+        // its internal global/session `Arc` maps under its own `RwLock`; falling back to the
+        // domain's latest cache when this session-captured cache still `needs_rebuild()` is
         // race-free and picks up the cluster rebuild without blocking on KV I/O.
         let sys_var = match &self.domain {
             Some(domain)
@@ -211,8 +211,8 @@ impl GlobalVarAccessor for ClusterGlobals {
     }
     // glue: Domain.GetSessionCache through the accessor (after the loader's rebuild; a cache never built is an error, D06.5 spec §8.2)
     fn session_cache(&self) -> Option<Result<HashMap<String, String>, Error>> {
-        // Same invariant as `get_global_sys_var`: immutable `Arc<SysVarCache>` snapshots allow
-        // delegating cleanly to `domain` when this session's initial `Arc` still `needs_rebuild()`.
+        // Same invariant as `get_global_sys_var`: `SysVarCache` protects its internal `Arc` maps
+        // under its own `RwLock`, allowing lock-safe delegation when `self.cache` still `needs_rebuild()`.
         if let Some(domain) = &self.domain
             && (Arc::ptr_eq(&domain.sys_var_cache(), &self.cache) || self.cache.needs_rebuild())
         {

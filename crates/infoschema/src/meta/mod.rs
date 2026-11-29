@@ -19,10 +19,8 @@
 mod autoid;
 mod reader;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
-
-use parking_lot::Mutex;
 
 use regex::bytes::Regex;
 use tidb_base::Error;
@@ -30,6 +28,7 @@ use tidb_base::dbterror::ClassMeta;
 use tidb_base::errno;
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::strconv;
+use tidb_base::incompatible_metadata::DedupLogSet;
 use tidb_base::mysql;
 use tidb_model::DBInfo;
 use tidb_model::GoCopy;
@@ -221,21 +220,13 @@ pub struct StrictDbTablesScan {
     pub incompatible: Vec<StrictIncompatibleTable>,
 }
 
-static LOGGED_UNKNOWN_ZERO_FIELDS: LazyLock<Mutex<HashSet<(i64, String)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static LOGGED_UNKNOWN_ZERO_FIELDS: LazyLock<DedupLogSet<(i64, String)>> =
+    LazyLock::new(DedupLogSet::new);
 
 /// Logs a process-deduplicated `WARN` when strict decoding tolerates an unknown zero-value field.
 pub fn log_unknown_zero_field_once(t: &TableInfo, field: &str) {
     let key = (t.id, field.to_owned());
-    let should_log = {
-        let mut logged = LOGGED_UNKNOWN_ZERO_FIELDS.lock();
-        if logged.len() >= 4096 {
-            !logged.contains(&key)
-        } else {
-            logged.insert(key)
-        }
-    };
-    if should_log {
+    if LOGGED_UNKNOWN_ZERO_FIELDS.should_log(key, "unknown_zero_fields") {
         tidb_base::log_warn!(
             "detected unknown zero-value metadata field",
             "table" => t.name.o.as_str(),
@@ -652,20 +643,10 @@ pub fn decode_element(b: &[u8]) -> Result<Element, Error> {
 }
 
 impl Mutator {
-    /// Configures whether `TableInfo` JSON decoding enforces D06.5 Part 2d strict unknown-field rules.
-    pub fn set_strict_meta_decode(&mut self, strict: bool) {
-        self.strict_meta_decode = strict;
-    }
-
     /// Builder-style helper returning `self` with `strict_meta_decode` enabled/disabled.
     pub fn with_strict_meta_decode(mut self, strict: bool) -> Self {
         self.strict_meta_decode = strict;
         self
-    }
-
-    /// Returns whether `TableInfo` JSON decoding enforces strict unknown-field rules.
-    pub fn strict_meta_decode(&self) -> bool {
-        self.strict_meta_decode
     }
 
     fn decode_table_info_bytes(&self, value: &[u8]) -> (TableInfo, Result<(), Error>) {
@@ -1027,16 +1008,11 @@ impl Mutator {
                     } else {
                         tb_info.name.clone()
                     };
-                    let detail = format!(
-                        "TableInfo version {} exceeds supported maximum {}",
-                        tb_info.version,
-                        tidb_model::TableInfoVersion5
-                    );
                     let err = tidb_base::incompatible_metadata::incompatible_table_err(
                         db_name,
                         &tbl_name.o,
                         Some(tb_info.version),
-                        &detail,
+                        "",
                     );
                     scan.incompatible.push(StrictIncompatibleTable {
                         table_id: tb_info.id,
@@ -1047,11 +1023,16 @@ impl Mutator {
                     return Ok(());
                 }
 
+                // Match Go's `GetAllNameToIDAndTheMustLoadedTableInfo` (`NameExtractRegexp`
+                // extracts `"O"`, despite Go calling the regex `nameLRegex`) so mixed-case
+                // `SchemaSimpleTableInfos` and must-load tables behave identically to Go.
                 let id_for_map = tb_info.id;
-                let key_name = if !tb_info.name.o.is_empty() {
+                let key_name = if !regex_name.is_empty() {
+                    regex_name.into_bytes()
+                } else if !tb_info.name.o.is_empty() {
                     tb_info.name.o.as_bytes().to_vec()
                 } else {
-                    regex_name.into_bytes()
+                    tb_info.name.l.as_bytes().to_vec()
                 };
                 scan.name2_id.insert(key_name, id_for_map);
                 let must_load = is_table_info_must_load_impl(value, true, &checkAttributesInOrder);

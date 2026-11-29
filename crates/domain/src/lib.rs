@@ -47,11 +47,9 @@ pub use syncer::{
     new_etcd_syncer,
 };
 pub use upgrade_guard::{
-    EXPECTED_MAX_BOOTSTRAP_VERSION, EXPECTED_MAX_TIDB_MAJOR, EXPECTED_MAX_TIDB_MINOR,
-    EXPECTED_MAX_TIDB_VERSION_LABEL, OnNodeRefusalFn, SystableSource, UpgradeGuard,
-    classify_systable_error, classify_systable_error_msg, decode_and_validate_core_systable,
-    extract_core_systable_from_error, is_newer_tidb_version, parse_tidb_major_minor,
-    validate_core_systable_schema,
+    BootstrapSource, OnNodeRefusalFn, SystableSource, UpgradeGuard, classify_systable_error,
+    classify_systable_error_msg, decode_and_validate_core_systable,
+    extract_core_systable_from_error, validate_core_systable_schema,
 };
 
 /// Serializes unit tests in this crate that mutate or assert on process-global state

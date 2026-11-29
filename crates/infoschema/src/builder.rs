@@ -843,10 +843,13 @@ fn handle_incompatible_apply_table(
         .map(|t| t.name.o.clone())
         .or_else(|| b.is.table_item_by_id(table_id).map(|ti| ti.table_name.o))
         .unwrap_or_else(|| format!("(Table ID {table_id})"));
+    let version_opt = (version
+        > tidb_base::incompatible_metadata::MAX_SUPPORTED_TABLE_INFO_VERSION)
+        .then_some(version);
     if tidb_base::incompatible_metadata::is_core_systable(&db_info.name.l, &tbl_name) {
         log_incompatible_table_once(
             "systable",
-            &db_info.name.l,
+            &db_info.name.o,
             &tbl_name,
             table_id,
             version,
@@ -855,7 +858,7 @@ fn handle_incompatible_apply_table(
         return Err(tidb_base::incompatible_metadata::incompatible_systable_err(
             &db_info.name.o,
             &tbl_name,
-            (version > 0).then_some(version),
+            version_opt,
             detail,
         ));
     }
@@ -863,8 +866,8 @@ fn handle_incompatible_apply_table(
         .info_data
         .record_incompatible_table(IncompatibleTableEntry {
             table_id,
-            db_name: db_info.name.l.clone(),
-            table_name: to_lower(&tbl_name),
+            db_name: db_info.name.o.clone(),
+            table_name: tbl_name,
             version,
             error: detail.to_owned(),
         });
@@ -893,7 +896,7 @@ pub(crate) async fn apply_create_table(
                 table_id,
                 tbl_info.as_ref(),
                 version,
-                &err.to_string(),
+                &tidb_base::incompatible_metadata::bare_detail(&err),
             )?;
             return Ok(affected);
         }
@@ -909,18 +912,13 @@ pub(crate) async fn apply_create_table(
     };
 
     if tbl_info.version > tidb_model::TableInfoVersion5 {
-        let detail = format!(
-            "TableInfo version {} exceeds supported maximum {}",
-            tbl_info.version,
-            tidb_model::TableInfoVersion5
-        );
         handle_incompatible_apply_table(
             b,
             db_info,
             table_id,
             Some(&tbl_info),
             tbl_info.version,
-            &detail,
+            "",
         )?;
         return Ok(affected);
     }
@@ -1124,30 +1122,25 @@ impl Builder {
             di.deprecated.tables.take().into_iter().flatten().collect();
         for t in &deprecated_tables {
             if self.refuse_unknown_actions && t.version > tidb_model::TableInfoVersion5 {
-                let detail = format!(
-                    "TableInfo version {} exceeds supported maximum {}",
-                    t.version,
-                    tidb_model::TableInfoVersion5
-                );
                 if tidb_base::incompatible_metadata::is_core_systable(&di.name.l, &t.name.l) {
                     log_incompatible_table_once(
-                        "systable", &di.name.l, &t.name.o, t.id, t.version, &detail,
+                        "systable", &di.name.o, &t.name.o, t.id, t.version, "",
                     );
                     return Err(tidb_base::incompatible_metadata::incompatible_systable_err(
                         &di.name.o,
                         &t.name.o,
                         Some(t.version),
-                        &detail,
+                        "",
                     ));
                 }
                 let _ = self
                     .info_data
                     .record_incompatible_table(IncompatibleTableEntry {
                         table_id: t.id,
-                        db_name: di.name.l.clone(),
-                        table_name: t.name.l.clone(),
+                        db_name: di.name.o.clone(),
+                        table_name: t.name.o.clone(),
                         version: t.version,
-                        error: detail,
+                        error: String::new(),
                     });
                 if let Some(m) = &mut di.table_name2_id {
                     m.remove(&t.name.l);
@@ -1176,6 +1169,7 @@ impl Builder {
                 && !m.is_empty()
             {
                 m.remove(&t.name.l);
+                m.remove(&t.name.o);
             }
 
             let tbl_info = tbl.meta();

@@ -189,9 +189,14 @@ async fn cluster_privilege_sync_auth_and_etcd_watch() {
     let new_collation = poc_session::detect_new_collation(&kv, &schema)
         .await
         .unwrap();
-    let priv_sync = poc_domain::PrivilegeSync::start(kv.clone(), vec![pd])
-        .await
-        .unwrap();
+    let priv_sync = poc_domain::PrivilegeSync::start_on_with_guard(
+        kv.clone(),
+        vec![pd],
+        tokio::runtime::Handle::current(),
+        None,
+    )
+    .await
+    .unwrap();
     let factory = Factory::new(Shared {
         kv,
         schema,

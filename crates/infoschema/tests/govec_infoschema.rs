@@ -763,3 +763,184 @@ fn readers_at_a_fixed_version_while_the_builder_writes() {
     let rounds: usize = readers.into_iter().map(|r| r.join().expect("reader")).sum();
     assert!(rounds > 0);
 }
+
+#[test]
+fn strict_scan_mixed_case_tables_match_go_lenient_path() {
+    use tidb_infoschema::structure::new_structure;
+    use tidb_model::{
+        ColumnInfo, PartitionDefinition, PartitionInfo, StatePublic, TableLockInfo,
+        TableLockStatePublic,
+    };
+    use tidb_parser::model::PartitionTypeRange;
+    use tidb_parser::types::FieldType;
+
+    let col_id = ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: FieldType::new(tidb_base::mysql::TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    };
+    // Mixed-case must-load table (`T_Full`, partitioned) and non-must-load table (`T_Simple`).
+    let t_full = TableInfo {
+        id: 101,
+        name: CIStr::new("T_Full"),
+        columns: Some(vec![Arc::new(col_id.clone())]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 1,
+        partition: Some(Box::new(PartitionInfo {
+            type_: PartitionTypeRange,
+            expr: "`id`".to_owned(),
+            enable: true,
+            definitions: Some(vec![PartitionDefinition {
+                id: 1001,
+                name: CIStr::new("p0"),
+                less_than: Some(vec!["MAXVALUE".to_owned()]),
+                ..Default::default()
+            }]),
+            num: 1,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let t_simple = TableInfo {
+        id: 102,
+        name: CIStr::new("T_Simple"),
+        columns: Some(vec![Arc::new(col_id.clone())]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 1,
+        ..Default::default()
+    };
+    // Second must-load trigger via `Lock` attribute as well (`T_Lock`).
+    let t_lock = TableInfo {
+        id: 103,
+        name: CIStr::new("T_Lock"),
+        columns: Some(vec![Arc::new(col_id)]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 1,
+        lock: Some(Box::new(TableLockInfo {
+            state: TableLockStatePublic,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+
+    let db = DBInfo {
+        id: 10,
+        name: CIStr::new("Mixed_DB"),
+        charset: "utf8mb4".into(),
+        collate: "utf8mb4_bin".into(),
+        state: StatePublic,
+        ..Default::default()
+    };
+
+    let s = new_structure(Arc::new(MemSnap::from_pairs(std::iter::empty())), b"m");
+    let mut pairs = vec![(
+        s.encode_hash_data_key(b"DBs", &meta::db_key_of(db.id)),
+        db.marshal_json().unwrap().into_bytes(),
+    )];
+    for t in [&t_full, &t_simple, &t_lock] {
+        pairs.push((
+            s.encode_hash_data_key(&meta::db_key_of(db.id), &meta::table_key_of(t.id)),
+            t.marshal_json().unwrap().into_bytes(),
+        ));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let snap = Arc::new(MemSnap::from_pairs(pairs));
+    let store = Arc::new(MvccStore::default());
+    store.states.write().push((10, Arc::clone(&snap)));
+    let req: Arc<dyn Requirement> = Arc::new(Req(Arc::clone(&store)));
+
+    let (lenient_is, strict_is, lenient_n2id, strict_n2id) = block_on(async {
+        let m = meta::new_reader(snap);
+
+        // Path A: Go-matched lenient path (`get_all_name_to_id_and_the_must_loaded_table_info`).
+        let (name2_id_a, must_a, err_a) = m
+            .get_all_name_to_id_and_the_must_loaded_table_info(db.id)
+            .await;
+        err_a.unwrap();
+        let mut db_a = db.clone();
+        db_a.table_name2_id = Some(
+            name2_id_a
+                .iter()
+                .map(|(k, v)| (String::from_utf8_lossy(k).into_owned(), *v))
+                .collect(),
+        );
+        db_a.deprecated.tables = Some(must_a.into_iter().map(Arc::new).collect());
+        let data_a = new_data();
+        let mut builder_a = new_builder(Some(Arc::clone(&req)), None, data_a);
+        builder_a
+            .init_with_db_infos(vec![db_a], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is_a = builder_a.build(10).await;
+
+        // Path B: Strict full reload scan (`scan_db_tables_strict`).
+        let scan = m
+            .scan_db_tables_strict(db.id, &db.name.o, false)
+            .await
+            .unwrap();
+        assert!(scan.incompatible.is_empty());
+        let name2_id_b = scan.name2_id.clone();
+        let mut db_b = db.clone();
+        db_b.table_name2_id = Some(
+            scan.name2_id
+                .into_iter()
+                .map(|(k, v)| (String::from_utf8_lossy(&k).into_owned(), v))
+                .collect(),
+        );
+        db_b.deprecated.tables = Some(scan.must_load_tables.into_iter().map(Arc::new).collect());
+        let data_b = new_data();
+        let mut builder_b = new_builder(Some(Arc::clone(&req)), None, data_b);
+        builder_b
+            .init_with_db_infos(vec![db_b], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is_b = builder_b.build(10).await;
+
+        (is_a, is_b, name2_id_a, name2_id_b)
+    });
+
+    assert_eq!(strict_n2id, lenient_n2id);
+    assert!(strict_n2id.contains_key(b"T_Full".as_slice()));
+    assert!(strict_n2id.contains_key(b"T_Simple".as_slice()));
+    assert!(strict_n2id.contains_key(b"T_Lock".as_slice()));
+
+    let mut simple_a: Vec<_> = lenient_is
+        .schema_simple_table_infos(&CIStr::new("mixed_db"))
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.id, t.name.o, t.name.l))
+        .collect();
+    let mut simple_b: Vec<_> = strict_is
+        .schema_simple_table_infos(&CIStr::new("mixed_db"))
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.id, t.name.o, t.name.l))
+        .collect();
+    simple_a.sort_by_key(|x| x.0);
+    simple_b.sort_by_key(|x| x.0);
+    assert_eq!(simple_a, simple_b);
+    assert_eq!(
+        simple_b,
+        vec![
+            (101, "T_Full".to_owned(), "t_full".to_owned()),
+            (102, "T_Simple".to_owned(), "t_simple".to_owned()),
+            (103, "T_Lock".to_owned(), "t_lock".to_owned()),
+        ]
+    );
+
+    let full_tbl = block_on(strict_is.table_by_name(
+        Ctx::background(),
+        &CIStr::new("Mixed_DB"),
+        &CIStr::new("t_full"),
+    ))
+    .unwrap();
+    assert_eq!(full_tbl.meta().id, 101);
+    assert_eq!(full_tbl.meta().name.o, "T_Full");
+}

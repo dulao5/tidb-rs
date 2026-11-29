@@ -218,6 +218,8 @@ struct Inner {
     ddl_owner_watcher_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     /// Shared D06.5 Part 2d L1–L4 mixed-cluster upgrade guard.
     upgrade_guard: Arc<tidb_domain::UpgradeGuard>,
+    /// Throttles L1 peer `/tidb/server/info/*` checks to `cfg.limits.schema_lease`.
+    last_l1_peer_check: parking_lot::Mutex<Option<Instant>>,
     wake: Notify,
     stalled: AtomicBool,
     stop: tokio::sync::watch::Sender<bool>,
@@ -436,6 +438,7 @@ impl SchemaSync {
             min_start_ts_handle: tokio::sync::Mutex::new(None),
             ddl_owner_watcher_handle: tokio::sync::Mutex::new(None),
             upgrade_guard: Arc::clone(&upgrade_guard),
+            last_l1_peer_check: parking_lot::Mutex::new(None),
             wake: Notify::new(),
             stalled: AtomicBool::new(false),
             stop: stop.clone(),
@@ -1017,7 +1020,74 @@ impl Inner {
         let mut force_full = true;
         let mut last_full: Option<Instant> = None;
         let mut handled_refusal_gen = 0u64;
+        let probe_base = self.cfg.limits.schema_lease.max(Duration::from_millis(1));
+        let probe_max = probe_base.max(Duration::from_secs(60));
+        let mut refusal_backoff = probe_base;
+        let mut next_refusal_probe: Option<Instant> = None;
         loop {
+            if self.upgrade_guard.is_refused() {
+                self.revoke_and_deregister_for_refusal(&mut handled_refusal_gen)
+                    .await;
+                let probe_schema = !self.cfg.use_domain_sync_loop
+                    && self.upgrade_guard.needs_schema_recovery_probe();
+                let probe_mdl = self.upgrade_guard.has_mdl_refusal();
+                if (probe_schema || probe_mdl) && next_refusal_probe.is_none() {
+                    refusal_backoff = probe_base;
+                    next_refusal_probe = Some(Instant::now() + refusal_backoff);
+                } else if !probe_schema && !probe_mdl {
+                    next_refusal_probe = None;
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => {}
+                    _ = self.upgrade_guard.notified_recovered() => {
+                        refusal_backoff = probe_base;
+                        next_refusal_probe = None;
+                        force_full = true;
+                        continue;
+                    }
+                    _ = self.upgrade_guard.notified_refusal() => {
+                        continue;
+                    }
+                    _ = async {
+                        if let Some(deadline) = next_refusal_probe {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))
+                                .await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        self.run_refusal_recovery_probe(probe_schema, probe_mdl)
+                            .await;
+                        if self.upgrade_guard.is_refused() {
+                            let still_probe_schema = !self.cfg.use_domain_sync_loop
+                                && self.upgrade_guard.needs_schema_recovery_probe();
+                            let still_probe_mdl = self.upgrade_guard.has_mdl_refusal();
+                            if still_probe_schema || still_probe_mdl {
+                                refusal_backoff = (refusal_backoff.saturating_mul(2)).min(probe_max);
+                                next_refusal_probe = Some(Instant::now() + refusal_backoff);
+                            } else {
+                                next_refusal_probe = None;
+                            }
+                        } else {
+                            refusal_backoff = probe_base;
+                            next_refusal_probe = None;
+                            force_full = true;
+                        }
+                        continue;
+                    }
+                }
+                if self.stopped() {
+                    if !self.cfg.use_domain_sync_loop {
+                        tidb_base::log_info!("loadSchemaInLoop exited.");
+                    }
+                    return;
+                }
+                continue;
+            }
+            refusal_backoff = probe_base;
+            next_refusal_probe = None;
+
             if !force_full {
                 let delay = if pending {
                     self.cfg.mdl_recheck
@@ -1038,15 +1108,10 @@ impl Inner {
                 }
                 return;
             }
-            if self.upgrade_guard.is_refused()
-                && (self.registry.is_registered()
-                    || self.upgrade_guard.refusal_generation() != handled_refusal_gen)
-            {
-                handled_refusal_gen = self.upgrade_guard.refusal_generation();
-                if let Some(ported) = &self.ported {
-                    ported.revoke_sessions_for_refusal().await;
-                }
-                self.deregister("incompatible cluster metadata").await;
+            if self.upgrade_guard.is_refused() {
+                self.revoke_and_deregister_for_refusal(&mut handled_refusal_gen)
+                    .await;
+                continue;
             }
             if self.is_stalled() {
                 force_full = false;
@@ -1062,20 +1127,14 @@ impl Inner {
                     let err_str = e.to_string();
                     tidb_base::log_warn!("schema reload failed", "error" => err_str.as_str());
                     if self.upgrade_guard.is_refused() {
-                        handled_refusal_gen = self.upgrade_guard.refusal_generation();
-                        if let Some(ported) = &self.ported {
-                            ported.revoke_sessions_for_refusal().await;
-                        }
-                        self.deregister("incompatible cluster metadata").await;
+                        self.revoke_and_deregister_for_refusal(&mut handled_refusal_gen)
+                            .await;
                     }
                     continue;
                 }
                 if self.upgrade_guard.is_refused() {
-                    handled_refusal_gen = self.upgrade_guard.refusal_generation();
-                    if let Some(ported) = &self.ported {
-                        ported.revoke_sessions_for_refusal().await;
-                    }
-                    self.deregister("incompatible cluster metadata").await;
+                    self.revoke_and_deregister_for_refusal(&mut handled_refusal_gen)
+                        .await;
                     continue;
                 }
                 if !self.registry.is_registered() {
@@ -1119,11 +1178,8 @@ impl Inner {
                             "error" => err_str.as_str(),
                         );
                         if self.upgrade_guard.is_refused() {
-                            handled_refusal_gen = self.upgrade_guard.refusal_generation();
-                            if let Some(ported) = &self.ported {
-                                ported.revoke_sessions_for_refusal().await;
-                            }
-                            self.deregister("incompatible cluster metadata").await;
+                            self.revoke_and_deregister_for_refusal(&mut handled_refusal_gen)
+                                .await;
                         }
                         continue;
                     }
@@ -1186,6 +1242,10 @@ impl Inner {
     /// changed (Go: `Domain.Reload` calls `SchemaValidator.Update` "despite it is cache or
     /// not").
     async fn reload(&self) -> Result<()> {
+        self.reload_with_options(false).await
+    }
+
+    async fn reload_with_options(&self, force_poc_full: bool) -> Result<()> {
         let requested_at = Instant::now();
         let (ts, poc_res) = if let Some(kv) = &self.kv {
             let ts = kv.current_ts().await?;
@@ -1196,7 +1256,7 @@ impl Inner {
                     .await?;
                 let loaded = self.registry.loaded_version();
                 let old_version = loaded.unwrap_or(0);
-                let full_load = loaded.is_none_or(|loaded| loaded < version);
+                let full_load = force_poc_full || loaded.is_none_or(|loaded| loaded < version);
                 if full_load {
                     let started = Instant::now();
                     let schema = InfoSchema::load(&mut snapshot).await?;
@@ -1264,6 +1324,91 @@ impl Inner {
         poc_res
     }
 
+    async fn run_refusal_recovery_probe(&self, probe_schema: bool, probe_mdl: bool) {
+        if probe_mdl {
+            match self.probe_mdl_schema_only().await {
+                Ok(()) => {
+                    let should_reload = self.kv.is_some()
+                        || probe_schema
+                        || (self.ported.is_some() && !self.cfg.use_domain_sync_loop);
+                    if should_reload && let Err(e) = self.reload_with_options(true).await {
+                        let err_str = e.to_string();
+                        tidb_base::log_warn!(
+                            "MDL recovery reload failed; keeping refusal active",
+                            "error" => err_str.as_str(),
+                        );
+                        return;
+                    }
+                    if !self.upgrade_guard.needs_schema_recovery_probe() {
+                        self.upgrade_guard
+                            .clear_systable_refusal(tidb_domain::SystableSource::Mdl);
+                    }
+                }
+                Err(e) => {
+                    let err_str = e.to_string();
+                    tidb_base::log_warn!(
+                        "MDL schema-only recovery probe failed",
+                        "error" => err_str.as_str(),
+                    );
+                }
+            }
+            return;
+        }
+        if probe_schema && let Err(e) = self.reload_with_options(true).await {
+            let err_str = e.to_string();
+            tidb_base::log_warn!(
+                "refusal recovery schema probe failed",
+                "error" => err_str.as_str(),
+            );
+        }
+    }
+
+    async fn probe_mdl_schema_only(&self) -> Result<()> {
+        if let Some(kv) = &self.kv {
+            let ts = kv.current_ts().await?;
+            let _ = crate::privilege_loader::load_mysql_table_infos_filtered(
+                kv,
+                ts,
+                &["tidb_mdl_info"],
+            )
+            .await?;
+            return Ok(());
+        }
+        let ver = self
+            .storage
+            .current_version("")
+            .await
+            .map_err(|e| Error::Other(e.to_string()))?;
+        let snap = self.storage.get_snapshot(ver);
+        let prefix = tidb_meta::keys::hash_data_prefix(&tidb_meta::keys::db_key(1));
+        let upper = tidb_meta::keys::prefix_next(&prefix);
+        let mut it = snap
+            .iter(
+                &tidb_kv::key::Key(prefix.clone()),
+                &tidb_kv::key::Key(upper),
+            )
+            .await
+            .map_err(Error::Base)?;
+        let mut pairs = Vec::new();
+        while it.valid() {
+            pairs.push((it.key().0.clone(), it.value().to_vec()));
+            it.next().await.map_err(Error::Base)?;
+        }
+        if !pairs.is_empty() {
+            let _ = crate::privilege_loader::decode_mysql_table_infos_pairs(
+                pairs,
+                &prefix,
+                &["tidb_mdl_info"],
+            )?;
+        }
+        if let Some(schema) = self.registry.schema()
+            && let Some(mdl_tbl) = schema.table_by_name("mysql", "tidb_mdl_info")
+        {
+            validate_poc_mdl_table_schema(&mdl_tbl)?;
+        }
+        Ok(())
+    }
+
     /// Pending DDL job steps this node must acknowledge (Go: `refreshMDLCheckTableInfo`): rows
     /// of `mysql.tidb_mdl_info` at a fresh TSO whose version is not newer than the loaded
     /// schema. Read through the node's own planner and executor, with the loaded schema.
@@ -1275,6 +1420,20 @@ impl Inner {
                 Ok(jobs)
             }
             Err(e) => {
+                if let Some(base_err) = e.as_base_error() {
+                    if tidb_base::incompatible_metadata::is_incompatible_metadata(base_err)
+                        || tidb_base::incompatible_metadata::is_strict_json_metadata_error(base_err)
+                    {
+                        self.upgrade_guard.trigger_systable_refusal_error(
+                            tidb_domain::SystableSource::Mdl,
+                            Some("tidb_mdl_info"),
+                            0,
+                            0,
+                            base_err,
+                        );
+                    }
+                    return Err(e);
+                }
                 let msg = e.to_string();
                 if let Some(sys_err) =
                     tidb_domain::classify_systable_error_msg("mysql", "tidb_mdl_info", &msg)
@@ -1284,13 +1443,12 @@ impl Inner {
                         .schema()
                         .and_then(|s| s.table_by_name("mysql", "tidb_mdl_info"))
                         .map_or((0, 0), |t| (t.id, t.version));
-                    self.upgrade_guard.trigger_systable_refusal(
+                    self.upgrade_guard.trigger_systable_refusal_error(
                         tidb_domain::SystableSource::Mdl,
-                        "mysql",
-                        "tidb_mdl_info",
+                        Some("tidb_mdl_info"),
                         tid,
                         tver,
-                        &sys_err.to_string(),
+                        &sys_err,
                     );
                 }
                 Err(e)
@@ -1305,7 +1463,13 @@ impl Inner {
         let Some(schema) = self.registry.schema() else {
             return Ok(Vec::new());
         };
-        if let Some(mdl_tbl) = schema.table_by_name("mysql", "tidb_mdl_info") {
+        let ts = kv.current_ts().await?;
+        let strict_tables =
+            crate::privilege_loader::load_mysql_table_infos_filtered(kv, ts, &["tidb_mdl_info"])
+                .await?;
+        if !strict_tables.contains_key("tidb_mdl_info")
+            && let Some(mdl_tbl) = schema.table_by_name("mysql", "tidb_mdl_info")
+        {
             validate_poc_mdl_table_schema(&mdl_tbl)?;
         }
         let lowered = tidb_sql::parse_and_lower(
@@ -1323,7 +1487,6 @@ impl Inner {
                 describe_only: false,
             },
         )?;
-        let ts = kv.current_ts().await?;
         let mut snapshot = kv.snapshot(ts);
         let cx = ExecContext {
             dag: self.cfg.dag.clone(),
@@ -1611,7 +1774,9 @@ impl Inner {
         });
         self.info_syncer.set_external_lease(Some(lease));
         self.report_min_start_ts_via_infosync().await;
-        let _ = self.info_syncer.get_all_server_info().await;
+        if self.should_run_l1_peer_check() {
+            self.info_syncer.observe_peer_versions_once().await;
+        }
         let lease_hex = format!("{lease:x}");
         tidb_base::log_info!(
             "registered in etcd",
@@ -1704,6 +1869,20 @@ impl Inner {
         }
     }
 
+    fn should_run_l1_peer_check(&self) -> bool {
+        let interval = self.cfg.limits.schema_lease;
+        if interval.is_zero() {
+            return true;
+        }
+        let mut last = self.last_l1_peer_check.lock();
+        if last.is_none_or(|t| t.elapsed() >= interval) {
+            *last = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
     async fn report_min_start_ts_loop(self: Arc<Self>) {
         let mut stop = self.stop.subscribe();
         let period = self
@@ -1721,8 +1900,12 @@ impl Inner {
             if self.stopped() {
                 break;
             }
-            let _ = self.report_min_start_ts_now().await;
-            let _ = self.info_syncer.get_all_server_info().await;
+            if !self.upgrade_guard.is_refused() {
+                let _ = self.report_min_start_ts_now().await;
+                if self.should_run_l1_peer_check() {
+                    self.info_syncer.observe_peer_versions_once().await;
+                }
+            }
         }
     }
 
@@ -1749,10 +1932,27 @@ impl Inner {
         self.info_syncer.get_min_start_ts()
     }
 
+    async fn revoke_and_deregister_for_refusal(&self, handled_refusal_gen: &mut u64) {
+        let cur_gen = self.upgrade_guard.refusal_generation();
+        if !self.registry.is_registered() && cur_gen == *handled_refusal_gen && cur_gen != 0 {
+            return;
+        }
+        *handled_refusal_gen = cur_gen;
+        if let Some(ported) = &self.ported {
+            ported.revoke_sessions_for_refusal().await;
+        }
+        self.deregister_with_wake("incompatible cluster metadata", false)
+            .await;
+    }
+
     /// Leave synced mode (new epoch: in-flight synced statements' results are refused) and
     /// revoke the lease, which deletes the server-info, `all_schema_versions`, and
     /// `minstartts` keys.
     async fn deregister(&self, why: &str) {
+        self.deregister_with_wake(why, true).await;
+    }
+
+    async fn deregister_with_wake(&self, why: &str, wake_sync_loop: bool) {
         let mut reg = self.registration.lock().await;
         let was = self.registry.deregister();
         if self.cfg.use_domain_sync_loop {
@@ -1760,7 +1960,9 @@ impl Inner {
             if was {
                 tidb_base::log_warn!("deregistered from etcd", "why" => why);
             }
-            self.wake.notify_one();
+            if wake_sync_loop {
+                self.wake.notify_one();
+            }
             return;
         }
         self.info_syncer.set_external_lease(None);
@@ -1832,7 +2034,9 @@ impl Inner {
             "why" => why,
             "elapsed" => started.elapsed(),
         );
-        self.wake.notify_one();
+        if wake_sync_loop {
+            self.wake.notify_one();
+        }
     }
 }
 
@@ -1840,24 +2044,20 @@ fn validate_poc_mdl_table_schema(tbl: &tidb_meta::model::TableInfo) -> Result<()
     use tidb_base::incompatible_metadata::incompatible_systable_err;
     use tidb_base::mysql;
     if tbl.version > tidb_model::TableInfoVersion5 {
-        return Err(Error::Other(
-            incompatible_systable_err(
-                "mysql",
-                "tidb_mdl_info",
-                Some(tbl.version),
-                &format!(
-                    "TableInfo version {} exceeds supported maximum {}",
-                    tbl.version,
-                    tidb_model::TableInfoVersion5
-                ),
-            )
-            .to_string(),
-        ));
+        return Err(Error::Base(incompatible_systable_err(
+            "mysql",
+            "tidb_mdl_info",
+            Some(tbl.version),
+            "",
+        )));
     }
     for (col_name, expect_int) in [("job_id", true), ("version", true), ("table_ids", false)] {
         let Some(col) = tbl.find_column(col_name) else {
-            return Err(Error::Other(format!(
-                "required column '{col_name}' missing from mysql.tidb_mdl_info"
+            return Err(Error::Base(incompatible_systable_err(
+                "mysql",
+                "tidb_mdl_info",
+                None,
+                &format!("required column '{col_name}' missing"),
             )));
         };
         let tp = col.field_type.tp;
@@ -1883,8 +2083,11 @@ fn validate_poc_mdl_table_schema(tbl: &tidb_meta::model::TableInfo) -> Result<()
             )
         };
         if !ok {
-            return Err(Error::Other(format!(
-                "incompatible core column '{col_name}' field type {tp} on mysql.tidb_mdl_info"
+            return Err(Error::Base(incompatible_systable_err(
+                "mysql",
+                "tidb_mdl_info",
+                None,
+                &format!("incompatible core column '{col_name}' field type {tp}"),
             )));
         }
     }
@@ -3058,5 +3261,457 @@ mod tests {
             tidb_domain::classify_systable_error_msg("mysql", "tidb_mdl_info", "TiKV RPC timeout")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn poc_mode_mdl_refusal_rollback_auto_recovery_and_backoff() {
+        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.lock().await;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        use futures::future::BoxFuture;
+        use tidb_domain::infosync::{EtcdBackend, EtcdKv, EtcdSession};
+        use tidb_infoschema::meta;
+        use tidb_infoschema::structure::new_structure;
+        use tidb_kv::Context as KvContext;
+        use tidb_kv::error::ErrNotExist;
+        use tidb_kv::key::Key;
+        use tidb_kv::kv::{
+            BatchGetOption, BatchGetter, Client as KvClientTrait, GetOption, Getter,
+            Iterator as KvIterator, KvFuture, OptionValue, Retriever, Snapshot, Storage,
+            Transaction, TxnOption, ValueEntry, new_value_entry,
+        };
+        use tidb_kv::version::{Version, new_version};
+        use tidb_model::{
+            ActionCreateTable, ColumnInfo, DBInfo, SchemaDiff, StatePublic, TableInfo,
+        };
+        use tidb_parser::model::CIStr;
+        use tidb_parser::types::FieldType;
+        use tokio::sync::{mpsc, watch};
+
+        type Pairs = BTreeMap<Vec<u8>, Vec<u8>>;
+        struct MemSnap(Pairs);
+        impl Getter for MemSnap {
+            fn get<'a>(
+                &'a self,
+                _: &'a KvContext,
+                k: &'a Key,
+                _: &'a [GetOption],
+            ) -> KvFuture<'a, ValueEntry> {
+                let r = match self.0.get(&k.0) {
+                    Some(v) => Ok(new_value_entry(v.clone(), 0)),
+                    None => Err(ErrNotExist.clone()),
+                };
+                Box::pin(async move { r })
+            }
+        }
+        struct MemIter {
+            pairs: Vec<(Vec<u8>, Vec<u8>)>,
+            idx: usize,
+            key: Key,
+        }
+        impl KvIterator for MemIter {
+            fn valid(&self) -> bool {
+                self.idx < self.pairs.len()
+            }
+            fn key(&self) -> &Key {
+                &self.key
+            }
+            fn value(&self) -> &[u8] {
+                self.pairs.get(self.idx).map_or(&[], |p| p.1.as_slice())
+            }
+            fn next(&mut self) -> KvFuture<'_, ()> {
+                self.idx += 1;
+                self.key = Key(self
+                    .pairs
+                    .get(self.idx)
+                    .map(|p| p.0.clone())
+                    .unwrap_or_default());
+                Box::pin(async { Ok(()) })
+            }
+            fn close(&mut self) {}
+        }
+        impl Retriever for MemSnap {
+            fn iter<'a: 'f, 'f>(
+                &'a self,
+                k: &'f Key,
+                upper: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                let pairs: Vec<_> = self
+                    .0
+                    .range(k.0.clone()..)
+                    .take_while(|(key, _)| {
+                        upper.0.is_empty() || key.as_slice() < upper.0.as_slice()
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let key = Key(pairs.first().map(|p| p.0.clone()).unwrap_or_default());
+                Box::pin(async move {
+                    Ok(Box::new(MemIter { pairs, idx: 0, key }) as Box<dyn KvIterator + 'a>)
+                })
+            }
+            fn iter_reverse<'a: 'f, 'f>(
+                &'a self,
+                _: &'f Key,
+                _: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                unimplemented!()
+            }
+        }
+        impl BatchGetter for MemSnap {
+            fn batch_get<'a>(
+                &'a self,
+                _: &'a KvContext,
+                _: &'a [Key],
+                _: &'a [BatchGetOption],
+            ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+                unimplemented!()
+            }
+        }
+        impl Snapshot for MemSnap {
+            fn set_option(&self, _: isize, _: OptionValue) {}
+        }
+
+        struct SwappableStorage {
+            snap: parking_lot::RwLock<Arc<MemSnap>>,
+            ts: AtomicU64,
+            snapshot_calls: AtomicUsize,
+        }
+        impl Storage for SwappableStorage {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                unimplemented!()
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                self.snapshot_calls.fetch_add(1, Ordering::AcqRel);
+                Arc::clone(&*self.snap.read()) as Arc<dyn Snapshot>
+            }
+            fn get_client(&self) -> Arc<dyn KvClientTrait> {
+                unimplemented!()
+            }
+            fn close(&self) -> std::result::Result<(), tidb_base::Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                "swappable-test-store".to_owned()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                let ts = self.ts.fetch_add(1 << 18, Ordering::SeqCst);
+                Box::pin(async move { Ok(new_version(ts)) })
+            }
+            fn name(&self) -> String {
+                "swappable-test-store".to_owned()
+            }
+            fn describe(&self) -> String {
+                "swappable-test-store".to_owned()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+        }
+
+        struct SimpleEtcd {
+            revoked: parking_lot::Mutex<Vec<i64>>,
+            kvs: parking_lot::Mutex<BTreeMap<String, (String, Option<i64>)>>,
+            next_lease: AtomicU64,
+        }
+        impl EtcdBackend for SimpleEtcd {
+            fn endpoints(&self) -> Vec<String> {
+                vec!["127.0.0.1:2379".to_owned()]
+            }
+            fn new_session(
+                &self,
+                _ttl_secs: i64,
+            ) -> BoxFuture<'_, std::result::Result<EtcdSession, tidb_base::Error>> {
+                Box::pin(async move {
+                    let lease = self.next_lease.fetch_add(1, Ordering::SeqCst) as i64 + 1;
+                    let (_d_tx, d_rx) = watch::channel(false);
+                    let (s_tx, _s_rx) = watch::channel(false);
+                    Ok(EtcdSession::new(lease, d_rx, Some(s_tx)))
+                })
+            }
+            fn put(
+                &self,
+                k: &str,
+                v: &str,
+                l: Option<i64>,
+                _: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                let (k, v) = (k.to_owned(), v.to_owned());
+                Box::pin(async move {
+                    self.kvs.lock().insert(k, (v, l));
+                    Ok(())
+                })
+            }
+            fn get(
+                &self,
+                k: &str,
+                prefix: bool,
+                _: bool,
+                _: Duration,
+            ) -> BoxFuture<'_, std::result::Result<Vec<EtcdKv>, tidb_base::Error>> {
+                let k = k.to_owned();
+                Box::pin(async move {
+                    Ok(self
+                        .kvs
+                        .lock()
+                        .iter()
+                        .filter(|(key, _)| {
+                            if prefix {
+                                key.starts_with(&k)
+                            } else {
+                                key.as_str() == k
+                            }
+                        })
+                        .map(|(key, (val, _))| EtcdKv {
+                            key: key.as_bytes().to_vec(),
+                            value: val.as_bytes().to_vec(),
+                        })
+                        .collect())
+                })
+            }
+            fn delete(
+                &self,
+                k: &str,
+                _: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                let k = k.to_owned();
+                Box::pin(async move {
+                    self.kvs.lock().remove(&k);
+                    Ok(())
+                })
+            }
+            fn revoke_lease(
+                &self,
+                lease: i64,
+                _: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                Box::pin(async move {
+                    self.revoked.lock().push(lease);
+                    self.kvs.lock().retain(|_, (_, l)| *l != Some(lease));
+                    Ok(())
+                })
+            }
+            fn watch_prefix(
+                &self,
+                _: &str,
+            ) -> BoxFuture<'_, std::result::Result<mpsc::Receiver<()>, tidb_base::Error>>
+            {
+                Box::pin(async {
+                    let (_tx, rx) = mpsc::channel(1);
+                    Ok(rx)
+                })
+            }
+            fn watch_key(
+                &self,
+                _: &str,
+            ) -> BoxFuture<'_, std::result::Result<mpsc::Receiver<()>, tidb_base::Error>>
+            {
+                Box::pin(async {
+                    let (_tx, rx) = mpsc::channel(1);
+                    Ok(rx)
+                })
+            }
+            fn put_mono_once(
+                &self,
+                k: &str,
+                v: &str,
+                l: Option<i64>,
+                _: Duration,
+            ) -> BoxFuture<'_, std::result::Result<bool, tidb_base::Error>> {
+                let (k, v) = (k.to_owned(), v.to_owned());
+                Box::pin(async move {
+                    self.kvs.lock().insert(k, (v, l));
+                    Ok(true)
+                })
+            }
+        }
+
+        let make_snap = |mdl_json: String| -> Arc<MemSnap> {
+            let s = new_structure(Arc::new(MemSnap(Pairs::new())), b"m");
+            let mysql_db = DBInfo {
+                id: 1,
+                name: CIStr::new("mysql"),
+                charset: "utf8mb4".into(),
+                collate: "utf8mb4_bin".into(),
+                state: StatePublic,
+                ..Default::default()
+            };
+            let diff = SchemaDiff {
+                version: 1,
+                type_: ActionCreateTable,
+                schema_id: 1,
+                table_id: 11,
+                ..Default::default()
+            };
+            let mut pairs = Pairs::new();
+            pairs.insert(
+                s.encode_hash_data_key(b"DBs", &meta::db_key_of(1)),
+                mysql_db.marshal_json().unwrap().into_bytes(),
+            );
+            pairs.insert(
+                s.encode_hash_data_key(&meta::db_key_of(1), &meta::table_key_of(11)),
+                mdl_json.into_bytes(),
+            );
+            pairs.insert(s.encode_string_data_key(b"SchemaVersionKey"), b"1".to_vec());
+            pairs.insert(
+                s.encode_string_data_key(b"Diff:1"),
+                diff.marshal_json().unwrap().into_bytes(),
+            );
+            Arc::new(MemSnap(pairs))
+        };
+
+        let col = |id: i64, name: &str, tp: u8| {
+            Arc::new(ColumnInfo {
+                id,
+                name: CIStr::new(name),
+                offset: (id - 1) as isize,
+                field_type: FieldType::new(tp),
+                state: StatePublic,
+                ..Default::default()
+            })
+        };
+        let valid_mdl = TableInfo {
+            id: 11,
+            name: CIStr::new("tidb_mdl_info"),
+            columns: Some(vec![
+                col(1, "job_id", tidb_base::mysql::TypeLonglong),
+                col(2, "version", tidb_base::mysql::TypeLonglong),
+                col(3, "table_ids", tidb_base::mysql::TypeVarchar),
+            ]),
+            state: StatePublic,
+            version: 5,
+            max_column_id: 3,
+            ..Default::default()
+        };
+        let valid_mdl_json = valid_mdl.marshal_json().unwrap();
+        let bad_mdl_json = format!(
+            "{},\"future_mdl_feat\":true}}",
+            valid_mdl_json.trim_end().strip_suffix('}').unwrap()
+        );
+
+        let storage = Arc::new(SwappableStorage {
+            snap: parking_lot::RwLock::new(make_snap(valid_mdl_json.clone())),
+            ts: AtomicU64::new(1000 << 18),
+            snapshot_calls: AtomicUsize::new(0),
+        });
+        let etcd = Arc::new(SimpleEtcd {
+            revoked: parking_lot::Mutex::new(Vec::new()),
+            kvs: parking_lot::Mutex::new(BTreeMap::new()),
+            next_lease: AtomicU64::new(0),
+        });
+
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4010, 10090),
+            DagContext::select_utc(),
+        );
+        cfg.ported_domain = true;
+        cfg.use_domain_sync_loop = false;
+        cfg.tick = Duration::from_millis(20);
+        cfg.mdl_recheck = Duration::from_millis(10);
+        cfg.limits.schema_lease = Duration::from_millis(80);
+        cfg.limits.max_staleness = Duration::from_secs(15);
+
+        let sync = SchemaSync::start_with_backends_inner(
+            None,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            None,
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            cfg,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("start SchemaSync");
+        assert!(sync.wait_admissible(Duration::from_secs(5)).await);
+
+        // 1. Trigger L4 Privilege-only refusal: PoC mode MUST revoke once and do ZERO schema
+        // reloads while only Privilege/SysVar is refused (`needs_schema_recovery_probe == false`).
+        etcd.revoked.lock().clear();
+        let snaps_before_priv = storage.snapshot_calls.load(Ordering::Acquire);
+        sync.upgrade_guard().trigger_systable_refusal(
+            tidb_domain::SystableSource::Privilege,
+            "mysql",
+            "user",
+            3,
+            6,
+            "",
+        );
+        let wait_revoked = tokio::time::timeout(Duration::from_secs(1), async {
+            while etcd.revoked.lock().len() != 1 || sync.inner.registry.is_registered() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        wait_revoked
+            .await
+            .expect("Privilege refusal must deregister");
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(etcd.revoked.lock().len(), 1);
+        assert_eq!(
+            storage.snapshot_calls.load(Ordering::Acquire),
+            snaps_before_priv,
+            "Privilege-only refusal must not trigger PoC schema reloads"
+        );
+        sync.upgrade_guard()
+            .clear_systable_refusal(tidb_domain::SystableSource::Privilege);
+        assert!(sync.wait_admissible(Duration::from_secs(2)).await);
+
+        // 2. Trigger SystableSource::Mdl refusal (strict JSON unknown field on tidb_mdl_info):
+        //    swap storage to bad MDL first, verify single lease revocation, exponential backoff
+        //    (low snapshot count during refusal window), then rollback -> auto-recovery!
+        *storage.snap.write() = make_snap(bad_mdl_json.clone());
+        etcd.revoked.lock().clear();
+        let err = tidb_domain::decode_and_validate_core_systable(
+            bad_mdl_json.as_bytes(),
+            11,
+            Some("tidb_mdl_info"),
+        )
+        .unwrap_err();
+        sync.upgrade_guard().trigger_systable_refusal_error(
+            tidb_domain::SystableSource::Mdl,
+            Some("tidb_mdl_info"),
+            11,
+            5,
+            &err,
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while etcd.revoked.lock().len() != 1 || sync.inner.registry.is_registered() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("Mdl refusal must deregister");
+
+        let snaps_at_mdl = storage.snapshot_calls.load(Ordering::Acquire);
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        let snaps_during_mdl = storage.snapshot_calls.load(Ordering::Acquire) - snaps_at_mdl;
+        assert_eq!(
+            etcd.revoked.lock().len(),
+            1,
+            "active Mdl refusal must not repeat etcd revocations"
+        );
+        assert!(
+            (1..=4).contains(&snaps_during_mdl),
+            "Mdl refusal probe must use exponential backoff instead of busy-spin, got {snaps_during_mdl}"
+        );
+        assert!(sync.upgrade_guard().has_mdl_refusal());
+
+        // Restore clean `mysql.tidb_mdl_info` -> background backoff probe auto-recovers!
+        *storage.snap.write() = make_snap(valid_mdl_json);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sync.upgrade_guard().is_refused() || !sync.inner.registry.is_registered() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Mdl refusal must auto-recover on rollback");
+        assert!(!sync.upgrade_guard().has_mdl_refusal());
+        assert!(sync.upgrade_guard().check_admission().is_ok());
+        assert_eq!(
+            crate::read_unknown_metadata_gauge(tidb_metrics::UNKNOWN_META_SYSTABLE),
+            0
+        );
+
+        sync.shutdown().await;
     }
 }

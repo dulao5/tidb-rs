@@ -830,11 +830,6 @@ pub fn unknown_metadata_set(kind: &str, value: i64) {
     UNKNOWN_METADATA.with_label_values(&[kind]).set(value);
 }
 
-/// Reads the current value of `tidbrs_unknown_metadata{kind}`.
-pub fn unknown_metadata_get(kind: &str) -> i64 {
-    UNKNOWN_METADATA.with_label_values(&[kind]).get()
-}
-
 /// Every registered metric in Go's text format (the body of `GET /metrics`).
 pub fn gather_text() -> String {
     encode::encode_text(&prometheus::gather())

@@ -22,8 +22,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "etcd")]
@@ -38,6 +38,7 @@ use tidb_base::errno::{
 };
 use tidb_base::errors::{self, Error};
 use tidb_base::gofmt::Arg;
+use tidb_base::incompatible_metadata::DedupLogSet;
 use tidb_kv::kv::{KvFuture, Storage};
 use tidb_kv::txn_scope_var::GlobalTxnScope;
 use tidb_kv::{ServerInfoProvider, TiDBServerEndpoint};
@@ -1405,6 +1406,8 @@ impl DdlOwnerCache {
 // ---------------------------------------------------------------------------
 
 static GLOBAL_INFO_SYNCER: RwLock<Option<Arc<InfoSyncer>>> = RwLock::new(None);
+static WARNED_PEER_JSON_DECODE: LazyLock<DedupLogSet<(String, String)>> =
+    LazyLock::new(DedupLogSet::new);
 
 /// Returns the process-global [`InfoSyncer`], or `"infoSyncer is not initialized"`.
 // go: getGlobalInfoSyncer L1
@@ -1542,8 +1545,21 @@ impl InfoSyncer {
         };
         let mut versions = Vec::with_capacity(kvs.len());
         for kv in kvs {
-            if let Ok(info) = serde_json::from_slice::<ServerInfo>(&kv.value) {
-                versions.push(info.version);
+            match serde_json::from_slice::<ServerInfo>(&kv.value) {
+                Ok(info) => versions.push(info.version),
+                Err(e) => {
+                    let key_str = String::from_utf8_lossy(&kv.key).into_owned();
+                    let err_str = e.to_string();
+                    if WARNED_PEER_JSON_DECODE
+                        .should_log((key_str.clone(), err_str.clone()), "l1_peer_json_decode")
+                    {
+                        tidb_base::log_warn!(
+                            "failed to decode peer /tidb/server/info JSON during L1 version check",
+                            "key" => key_str.as_str(),
+                            "error" => err_str.as_str(),
+                        );
+                    }
+                }
             }
         }
         guard.observe_peer_versions(versions.iter().map(String::as_str));

@@ -31,11 +31,14 @@ use std::time::Duration;
 use etcd_client::{Client as EtcdClient, ConnectOptions, WatchOptions};
 use poc_kv::{KeyRange, KvClient};
 use tidb_base::gostd::time::{Location, utc};
-use tidb_base::incompatible_metadata::is_core_systable;
+use tidb_base::incompatible_metadata::{
+    bare_msg, incompatible_systable_err, is_core_systable, is_incompatible_metadata,
+    is_strict_json_metadata_error,
+};
 use tidb_base::mysql::{PrivilegeType, new_priv_from_column, new_priv_from_set_enum};
 use tidb_domain::{
-    SystableSource, UpgradeGuard, classify_systable_error_msg, decode_and_validate_core_systable,
-    extract_core_systable_from_error,
+    SystableSource, UpgradeGuard, classify_systable_error, classify_systable_error_msg,
+    decode_and_validate_core_systable, extract_core_systable_from_error,
 };
 use tidb_meta::keys as meta_keys;
 use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
@@ -87,43 +90,9 @@ struct Inner {
 }
 
 impl PrivilegeSync {
-    /// Performs the initial load of `mysql.*` privilege tables from TiKV (failing fast on error)
-    /// and starts the background etcd `/tidb/privilege` + `/tidb/sysvars` watchers and periodic
-    /// refresh loops on the current Tokio runtime.
-    ///
-    /// Production callers should prefer [`PrivilegeSync::start_on`] with
-    /// `ControlRuntime::handle()`.
-    pub async fn start(kv: KvClient, pd_endpoints: Vec<String>) -> Result<Self> {
-        Self::start_on_with_guard(kv, pd_endpoints, tokio::runtime::Handle::current(), None).await
-    }
-
-    /// Variant of [`Self::start`] wiring a shared D06.5 Part 2d [`UpgradeGuard`].
-    pub async fn start_with_guard(
-        kv: KvClient,
-        pd_endpoints: Vec<String>,
-        upgrade_guard: Option<Arc<UpgradeGuard>>,
-    ) -> Result<Self> {
-        Self::start_on_with_guard(
-            kv,
-            pd_endpoints,
-            tokio::runtime::Handle::current(),
-            upgrade_guard,
-        )
-        .await
-    }
-
-    /// Performs the initial load of `mysql.*` privilege tables from TiKV (failing fast on error)
-    /// and spawns the background etcd `/tidb/privilege` + `/tidb/sysvars` watchers and periodic
-    /// refresh loops explicitly onto `ctrl_handle` (`#474 R-5`, `#542 Part 4`).
-    pub async fn start_on(
-        kv: KvClient,
-        pd_endpoints: Vec<String>,
-        ctrl_handle: tokio::runtime::Handle,
-    ) -> Result<Self> {
-        Self::start_on_with_guard(kv, pd_endpoints, ctrl_handle, None).await
-    }
-
-    /// Variant of [`Self::start_on`] wiring a shared D06.5 Part 2d [`UpgradeGuard`].
+    /// Performs the initial load of `mysql.*` privilege tables from TiKV (failing fast on error),
+    /// wires a shared D06.5 Part 2d [`UpgradeGuard`], and spawns the background etcd
+    /// `/tidb/privilege` + `/tidb/sysvars` watchers and periodic refresh loops onto `ctrl_handle`.
     pub async fn start_on_with_guard(
         kv: KvClient,
         pd_endpoints: Vec<String>,
@@ -596,25 +565,47 @@ pub(crate) fn apply_privilege_reload_outcome(
             }
         }
         Err(e) => {
+            if let Some(base_err) = e.as_base_error() {
+                let tbl_opt = extract_core_systable_from_error(&bare_msg(base_err))
+                    .or((!is_full).then_some("global_variables"));
+                if (is_incompatible_metadata(base_err) || is_strict_json_metadata_error(base_err))
+                    || tbl_opt
+                        .and_then(|tbl| classify_systable_error("mysql", tbl, base_err))
+                        .is_some()
+                {
+                    if is_full {
+                        full_priv_incompat.store(true, Ordering::Release);
+                    } else {
+                        pwd_var_incompat.store(true, Ordering::Release);
+                    }
+                    guard.trigger_systable_refusal_error(
+                        SystableSource::Privilege,
+                        tbl_opt,
+                        0,
+                        0,
+                        base_err,
+                    );
+                }
+                return;
+            }
             let msg = e.to_string();
-            let tbl_name = extract_core_systable_from_error(&msg).unwrap_or(if is_full {
-                "user"
-            } else {
-                "global_variables"
-            });
+            let tbl_opt =
+                extract_core_systable_from_error(&msg).or((!is_full).then_some("global_variables"));
+            let Some(tbl_name) = tbl_opt else {
+                return;
+            };
             if let Some(sys_err) = classify_systable_error_msg("mysql", tbl_name, &msg) {
                 if is_full {
                     full_priv_incompat.store(true, Ordering::Release);
                 } else {
                     pwd_var_incompat.store(true, Ordering::Release);
                 }
-                guard.trigger_systable_refusal(
+                guard.trigger_systable_refusal_error(
                     SystableSource::Privilege,
-                    "mysql",
-                    tbl_name,
+                    Some(tbl_name),
                     0,
                     0,
-                    &sys_err.to_string(),
+                    &sys_err,
                 );
             }
         }
@@ -655,8 +646,7 @@ pub(crate) fn decode_mysql_table_infos_pairs(
             .as_deref()
             .is_none_or(|n| is_core_systable("mysql", n));
         let t = if check_strict {
-            decode_and_validate_core_systable(&v, table_id, lower_name.as_deref())
-                .map_err(|e| Error::Other(e.to_string()))?
+            decode_and_validate_core_systable(&v, table_id, lower_name.as_deref())?
         } else {
             // Non-core `mysql.*` tables (e.g. `mysql.tidb_ddl_job`) stay lenient so unrelated
             // extensions never trigger L4 node refusal.
@@ -790,9 +780,16 @@ fn require_col(tbl: &TableInfo, name_lower: &str) -> Result<i64> {
         .find(|c| c.name.l == name_lower)
         .map(|c| c.id)
         .ok_or_else(|| {
-            Error::Other(format!(
-                "required column '{name_lower}' missing from mysql.{}",
-                tbl.name.l
+            let tbl_display = if tbl.name.o.is_empty() {
+                tbl.name.l.as_str()
+            } else {
+                tbl.name.o.as_str()
+            };
+            Error::Base(incompatible_systable_err(
+                "mysql",
+                tbl_display,
+                None,
+                &format!("required column '{name_lower}' missing"),
             ))
         })
 }
@@ -2369,7 +2366,7 @@ mod tests {
                 .unwrap_err();
         assert!(err.to_string().contains("future_nonzero"), "{err}");
 
-        // TableInfo version > 5 on core mysql.user fails.
+        // TableInfo version > 5 on core mysql.user fails with typed 1105 L4 message.
         let mut user_v6 = user_tbl.clone();
         user_v6.version = 6;
         let err = decode_mysql_table_infos_pairs(
@@ -2378,7 +2375,11 @@ mod tests {
             &["user"],
         )
         .unwrap_err();
-        assert!(err.to_string().contains("TableInfo version 6"), "{err}");
+        let base_v6 = err.as_base_error().expect("typed L4 base error");
+        assert_eq!(
+            String::from_utf8_lossy(&tidb_base::terror::to_sql_error(base_v6).message),
+            "tidb-rs v8.5.8 cannot read metadata written by a newer TiDB: incompatible table metadata for mysql.user (version 6)"
+        );
 
         // Missing required column on core mysql.user fails.
         let mut user_missing_col = user_tbl;
@@ -2394,9 +2395,7 @@ mod tests {
 
     #[test]
     fn privilege_reload_outcome_tracks_full_vs_lightweight_and_transient_errors() {
-        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK.blocking_lock();
         let guard = UpgradeGuard::new();
         let full_flag = AtomicBool::new(false);
         let pwd_flag = AtomicBool::new(false);
@@ -2411,19 +2410,50 @@ mod tests {
         );
         assert!(!guard.is_refused());
 
-        // Genuine mysql.user schema error activates L4 refusal.
+        // Row/handle decode failures are treated as transient (keep previous snapshot, no L4 refusal).
         apply_privilege_reload_outcome(
             &guard,
             true,
             &full_flag,
             &pwd_flag,
             &Err(Error::Other(
-                "required column 'authentication_string' missing from mysql.user".to_owned(),
+                "decode row of mysql.user: corrupt datum".to_owned(),
             )),
+        );
+        assert!(!guard.is_refused());
+        apply_privilege_reload_outcome(
+            &guard,
+            true,
+            &full_flag,
+            &pwd_flag,
+            &Err(Error::Other(
+                "decode handle of mysql.user: short key".to_owned(),
+            )),
+        );
+        assert!(!guard.is_refused());
+
+        // Genuine mysql.user schema error activates L4 refusal cleanly without nested [rfc].
+        apply_privilege_reload_outcome(
+            &guard,
+            true,
+            &full_flag,
+            &pwd_flag,
+            &Err(Error::Base(incompatible_systable_err(
+                "mysql",
+                "user",
+                None,
+                "required column 'authentication_string' missing",
+            ))),
         );
         assert!(guard.is_refused());
         assert_eq!(
-            tidb_metrics::unknown_metadata_get(tidb_metrics::UNKNOWN_META_SYSTABLE),
+            String::from_utf8_lossy(
+                &tidb_base::terror::to_sql_error(&guard.check_admission().unwrap_err()).message
+            ),
+            "tidb-rs v8.5.8 cannot read metadata written by a newer TiDB: incompatible table metadata for mysql.user: required column 'authentication_string' missing"
+        );
+        assert_eq!(
+            crate::read_unknown_metadata_gauge(tidb_metrics::UNKNOWN_META_SYSTABLE),
             1
         );
 
@@ -2435,7 +2465,7 @@ mod tests {
         apply_privilege_reload_outcome(&guard, true, &full_flag, &pwd_flag, &Ok(()));
         assert!(!guard.is_refused());
         assert_eq!(
-            tidb_metrics::unknown_metadata_get(tidb_metrics::UNKNOWN_META_SYSTABLE),
+            crate::read_unknown_metadata_gauge(tidb_metrics::UNKNOWN_META_SYSTABLE),
             0
         );
     }

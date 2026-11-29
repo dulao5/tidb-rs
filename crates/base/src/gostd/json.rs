@@ -835,37 +835,14 @@ impl Decoder {
         Decoder::default()
     }
 
-    /// Creates a strict metadata decoder enforcing D06.5 Part 2d (`D7 = (a1)`) zero-value
-    /// tolerance for unknown struct fields.
-    pub fn new_strict() -> Decoder {
-        Decoder {
-            strict: true,
-            ..Decoder::default()
-        }
-    }
-
-    /// Creates a strict metadata decoder over `data`.
+    /// Creates a strict metadata decoder over `data`, enforcing D06.5 Part 2d (`D7 = (a1)`)
+    /// zero-value tolerance for unknown struct fields.
     pub fn new_strict_with_source(data: &[u8]) -> Decoder {
         Decoder {
             source: Some(data.into()),
             strict: true,
             ..Decoder::default()
         }
-    }
-
-    /// Returns whether strict unknown-field checking is active.
-    pub fn is_strict(&self) -> bool {
-        self.strict
-    }
-
-    /// Returns the deduplicated paths of unknown zero-value fields encountered in strict mode.
-    pub fn unknown_zero_fields(&self) -> &[String] {
-        &self.unknown_zero_fields
-    }
-
-    /// Returns the deduplicated paths of unknown non-zero-value fields encountered in strict mode.
-    pub fn unknown_nonzero_fields(&self) -> &[String] {
-        &self.unknown_nonzero_fields
     }
 
     /// Checks a JSON object's members against `names` under the active `self.fields` path,
@@ -1687,7 +1664,7 @@ mod strict_tests {
             "z_null": null
         }"#;
         let raw = unmarshal_raw(zero_cases).unwrap();
-        let mut d = Decoder::new_strict();
+        let mut d = Decoder::new_strict_with_source(zero_cases);
         let mut known = 0i64;
         d.object(&raw, "S", "S", &["known"], |d, i, v| {
             if i == 0 {
@@ -1723,7 +1700,7 @@ mod strict_tests {
         ];
         for data in bad_cases {
             let raw = unmarshal_raw(data).unwrap();
-            let mut d = Decoder::new_strict();
+            let mut d = Decoder::new_strict_with_source(data);
             let mut k = 0i64;
             d.object(&raw, "S", "S", &["known"], |d, i, v| {
                 if i == 0 {

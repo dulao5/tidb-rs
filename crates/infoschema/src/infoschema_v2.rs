@@ -18,9 +18,9 @@
 
 #![allow(non_upper_case_globals)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -29,6 +29,9 @@ use futures::future::{BoxFuture, Shared};
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
 use tidb_base::gofmt::Arg;
+use tidb_base::incompatible_metadata::{
+    DedupLogSet, MAX_SUPPORTED_TABLE_INFO_VERSION, bare_detail,
+};
 use tidb_base::terror;
 use tidb_kv::option::TiKVClientReadTimeout;
 use tidb_kv::version::new_version;
@@ -176,6 +179,9 @@ pub struct Data {
     /// without poisoning other tables or degrading to `1146 Table doesn't exist`.
     incompatible_by_id: RwLock<HashMap<i64, IncompatibleTableEntry>>,
     incompatible_by_name: RwLock<HashMap<(String, String), i64>>,
+    /// Only live `Domain.info_cache.data` should publish `tidbrs_unknown_metadata{kind="table"}`;
+    /// throwaway snapshot `Data` instances keep this `false`.
+    publish_incompatible_table_gauge: AtomicBool,
 }
 
 /// Isolated incompatible table metadata record (D06.5 Part 2d Layer 3).
@@ -188,8 +194,8 @@ pub struct IncompatibleTableEntry {
     pub error: String,
 }
 
-static LOGGED_INCOMPATIBLE_TABLE_ERRORS: LazyLock<Mutex<HashSet<(String, i64, u16)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static LOGGED_INCOMPATIBLE_TABLE_ERRORS: LazyLock<DedupLogSet<(String, i64, u16)>> =
+    LazyLock::new(DedupLogSet::new);
 
 /// Emits process-deduplicated L3/L4 `ERROR "cannot read metadata written by a newer TiDB: incompatible table metadata"`.
 pub fn log_incompatible_table_once(
@@ -201,15 +207,16 @@ pub fn log_incompatible_table_once(
     error: &str,
 ) {
     let key = (kind.to_owned(), table_id, table_version);
-    let should_log = {
-        let mut logged = LOGGED_INCOMPATIBLE_TABLE_ERRORS.lock();
-        if logged.len() >= 4096 {
-            !logged.contains(&key)
+    if LOGGED_INCOMPATIBLE_TABLE_ERRORS.should_log(key, "incompatible_table_errors") {
+        let log_err;
+        let err_field = if error.is_empty() && table_version > MAX_SUPPORTED_TABLE_INFO_VERSION {
+            log_err = format!(
+                "TableInfo version {table_version} exceeds supported maximum {MAX_SUPPORTED_TABLE_INFO_VERSION}"
+            );
+            log_err.as_str()
         } else {
-            logged.insert(key)
-        }
-    };
-    if should_log {
+            error
+        };
         tidb_base::log_error!(
             "cannot read metadata written by a newer TiDB: incompatible table metadata",
             "kind" => kind,
@@ -217,7 +224,7 @@ pub fn log_incompatible_table_once(
             "table" => table,
             "tableID" => table_id,
             "tableVersion" => i64::from(table_version),
-            "error" => error,
+            "error" => err_field,
         );
     }
 }
@@ -326,31 +333,32 @@ pub fn new_data() -> Arc<Data> {
         recent_min_ts: AtomicU64::new(0),
         incompatible_by_id: RwLock::new(HashMap::new()),
         incompatible_by_name: RwLock::new(HashMap::new()),
+        publish_incompatible_table_gauge: AtomicBool::new(false),
     })
 }
 
 impl Data {
-    /// Synchronizes `tidbrs_unknown_metadata{kind="table"}` with the current incompatible table count.
-    pub fn sync_incompatible_table_gauge(&self) {
-        let count = self.incompatible_by_id.read().len() as i64;
-        tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_TABLE, count);
+    /// Marks this [`Data`] instance as the live node `InfoCache.data` owner allowed to update
+    /// `tidbrs_unknown_metadata{kind="table"}` (throwaway snapshot instances stay isolated).
+    pub fn enable_incompatible_table_gauge(&self) {
+        self.publish_incompatible_table_gauge
+            .store(true, Ordering::Release);
     }
 
-    /// Returns the number of currently L3-isolated incompatible tables.
-    pub fn incompatible_table_count(&self) -> usize {
-        self.incompatible_by_id.read().len()
-    }
-
-    /// Returns snapshots of all currently L3-isolated incompatible table entries.
-    pub fn incompatible_tables(&self) -> Vec<IncompatibleTableEntry> {
-        self.incompatible_by_id.read().values().cloned().collect()
+    fn publish_table_gauge_count(&self, count: usize) {
+        if self
+            .publish_incompatible_table_gauge
+            .load(Ordering::Acquire)
+        {
+            tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_TABLE, count as i64);
+        }
     }
 
     /// Records a Layer 3 incompatible table entry, logs once per `(kind, table_id, version)`,
-    /// updates `tidbrs_unknown_metadata{kind="table"}`, and returns the `1105 (HY000)` error.
-    pub fn record_incompatible_table(&self, mut entry: IncompatibleTableEntry) -> Error {
-        entry.db_name = tidb_base::gostd::to_lower(&entry.db_name);
-        entry.table_name = tidb_base::gostd::to_lower(&entry.table_name);
+    /// updates `tidbrs_unknown_metadata{kind="table"}` when live, and returns the `1105 (HY000)` error.
+    pub fn record_incompatible_table(&self, entry: IncompatibleTableEntry) -> Error {
+        let db_l = tidb_base::gostd::to_lower(&entry.db_name);
+        let tbl_l = tidb_base::gostd::to_lower(&entry.table_name);
         log_incompatible_table_once(
             "table",
             &entry.db_name,
@@ -362,21 +370,23 @@ impl Data {
         let err = tidb_base::incompatible_metadata::incompatible_table_err(
             &entry.db_name,
             &entry.table_name,
-            (entry.version > 0).then_some(entry.version),
+            (entry.version > MAX_SUPPORTED_TABLE_INFO_VERSION).then_some(entry.version),
             &entry.error,
         );
+        let tid = entry.table_id;
         let mut by_id = self.incompatible_by_id.write();
         let mut by_name = self.incompatible_by_name.write();
-        if let Some(prev) = by_id.insert(entry.table_id, entry.clone())
-            && by_name
-                .get(&(prev.db_name.clone(), prev.table_name.clone()))
-                .copied()
-                == Some(entry.table_id)
-        {
-            by_name.remove(&(prev.db_name, prev.table_name));
+        if let Some(prev) = by_id.insert(tid, entry) {
+            let prev_key = (
+                tidb_base::gostd::to_lower(&prev.db_name),
+                tidb_base::gostd::to_lower(&prev.table_name),
+            );
+            if by_name.get(&prev_key).copied() == Some(tid) {
+                by_name.remove(&prev_key);
+            }
         }
-        by_name.insert((entry.db_name, entry.table_name), entry.table_id);
-        tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_TABLE, by_id.len() as i64);
+        by_name.insert((db_l, tbl_l), tid);
+        self.publish_table_gauge_count(by_id.len());
         err
     }
 
@@ -387,11 +397,14 @@ impl Data {
             return;
         };
         let mut by_name = self.incompatible_by_name.write();
-        let key = (prev.db_name, prev.table_name);
+        let key = (
+            tidb_base::gostd::to_lower(&prev.db_name),
+            tidb_base::gostd::to_lower(&prev.table_name),
+        );
         if by_name.get(&key).copied() == Some(table_id) {
             by_name.remove(&key);
         }
-        tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_TABLE, by_id.len() as i64);
+        self.publish_table_gauge_count(by_id.len());
     }
 
     /// Clears all Layer 3 incompatible markers belonging to schema `db_name`.
@@ -401,32 +414,30 @@ impl Data {
         let mut by_name = self.incompatible_by_name.write();
         let doomed: Vec<(i64, String)> = by_id
             .iter()
-            .filter(|(_, e)| e.db_name == db_lower)
-            .map(|(&id, e)| (id, e.table_name.clone()))
+            .filter(|(_, e)| tidb_base::gostd::to_lower(&e.db_name) == db_lower)
+            .map(|(&id, e)| (id, tidb_base::gostd::to_lower(&e.table_name)))
             .collect();
         if doomed.is_empty() {
             return;
         }
-        for (id, tbl) in doomed {
+        for (id, tbl_l) in doomed {
             by_id.remove(&id);
-            let key = (db_lower.clone(), tbl);
+            let key = (db_lower.clone(), tbl_l);
             if by_name.get(&key).copied() == Some(id) {
                 by_name.remove(&key);
             }
         }
-        tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_TABLE, by_id.len() as i64);
+        self.publish_table_gauge_count(by_id.len());
     }
 
     /// Atomically replaces all Layer 3 incompatible table markers during a strict full reload
-    /// and syncs `tidbrs_unknown_metadata{kind="table"}`.
+    /// and syncs `tidbrs_unknown_metadata{kind="table"}` when live.
     pub fn replace_incompatible_tables(&self, entries: Vec<IncompatibleTableEntry>) {
         for entry in &entries {
-            let db_l = tidb_base::gostd::to_lower(&entry.db_name);
-            let tbl_l = tidb_base::gostd::to_lower(&entry.table_name);
             log_incompatible_table_once(
                 "table",
-                &db_l,
-                &tbl_l,
+                &entry.db_name,
+                &entry.table_name,
                 entry.table_id,
                 entry.version,
                 &entry.error,
@@ -436,16 +447,17 @@ impl Data {
         let mut by_name = self.incompatible_by_name.write();
         by_id.clear();
         by_name.clear();
-        for mut entry in entries {
-            entry.db_name = tidb_base::gostd::to_lower(&entry.db_name);
-            entry.table_name = tidb_base::gostd::to_lower(&entry.table_name);
+        for entry in entries {
             by_name.insert(
-                (entry.db_name.clone(), entry.table_name.clone()),
+                (
+                    tidb_base::gostd::to_lower(&entry.db_name),
+                    tidb_base::gostd::to_lower(&entry.table_name),
+                ),
                 entry.table_id,
             );
             by_id.insert(entry.table_id, entry);
         }
-        tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_TABLE, by_id.len() as i64);
+        self.publish_table_gauge_count(by_id.len());
     }
 
     /// Returns the explicit `1105 (HY000)` error if `db_name.table_name` is isolated by Layer 3.
@@ -466,7 +478,7 @@ impl Data {
         Some(tidb_base::incompatible_metadata::incompatible_table_err(
             &entry.db_name,
             &entry.table_name,
-            (entry.version > 0).then_some(entry.version),
+            (entry.version > MAX_SUPPORTED_TABLE_INFO_VERSION).then_some(entry.version),
             &entry.error,
         ))
     }
@@ -2128,7 +2140,7 @@ async fn load_table_info_once(
                     .as_ref()
                     .filter(|t| !t.name.o.is_empty())
                     .map_or_else(|| tbl_hint.clone(), |t| t.name.o.clone());
-                let detail = err.to_string();
+                let detail = bare_detail(&err);
                 if tidb_base::incompatible_metadata::is_core_systable(&db_hint, &actual_tbl) {
                     log_incompatible_table_once(
                         "systable",
@@ -2141,7 +2153,7 @@ async fn load_table_info_once(
                     return Err(tidb_base::incompatible_metadata::incompatible_systable_err(
                         &db_hint,
                         &actual_tbl,
-                        (version > 0).then_some(version),
+                        (version > MAX_SUPPORTED_TABLE_INFO_VERSION).then_some(version),
                         &detail,
                     ));
                 }
@@ -2171,11 +2183,6 @@ async fn load_table_info_once(
             } else {
                 tbl_info.name.o.clone()
             };
-            let detail = format!(
-                "TableInfo version {} exceeds supported maximum {}",
-                tbl_info.version,
-                tidb_model::TableInfoVersion5
-            );
             if tidb_base::incompatible_metadata::is_core_systable(&db_hint, &actual_tbl) {
                 log_incompatible_table_once(
                     "systable",
@@ -2183,13 +2190,13 @@ async fn load_table_info_once(
                     &actual_tbl,
                     tbl_id,
                     tbl_info.version,
-                    &detail,
+                    "",
                 );
                 return Err(tidb_base::incompatible_metadata::incompatible_systable_err(
                     &db_hint,
                     &actual_tbl,
                     Some(tbl_info.version),
-                    &detail,
+                    "",
                 ));
             }
             return Err(data.record_incompatible_table(IncompatibleTableEntry {
@@ -2197,7 +2204,7 @@ async fn load_table_info_once(
                 db_name: db_hint,
                 table_name: actual_tbl,
                 version: tbl_info.version,
-                error: detail,
+                error: String::new(),
             }));
         }
 

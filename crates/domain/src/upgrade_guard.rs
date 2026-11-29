@@ -11,15 +11,15 @@
 //!   `mysql.tidb`, 8 privilege tables, `mysql.tidb_mdl_info`); distinguishes transient KV/network
 //!   errors from genuine schema/column/JSON incompatibility and triggers node-level refusal.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
 use tidb_base::incompatible_metadata::{
-    CORE_SYSTABLE_NAMES, IncompatibleMetadataKind, incompatible_systable_err, is_core_systable,
-    is_incompatible_metadata, is_strict_json_metadata_error, node_refusal_err,
+    CORE_SYSTABLE_NAMES, DedupLogSet, IncompatibleMetadataKind, bare_detail, bare_msg,
+    incompatible_systable_err, is_core_systable, is_incompatible_metadata,
+    is_strict_json_metadata_error, node_refusal_err, strip_incompat_detail,
     unknown_schema_diff_err,
 };
 use tidb_base::mysql;
@@ -28,34 +28,23 @@ use tidb_model::{ColumnInfo, TableInfo, TableInfoVersion5};
 use tokio::sync::Notify;
 
 /// Current Go TiDB v8.5.8 bootstrap schema version (`currentBootstrapVersion = version232`).
-pub const EXPECTED_MAX_BOOTSTRAP_VERSION: i64 = 232;
+const EXPECTED_MAX_BOOTSTRAP_VERSION: i64 = 232;
 /// Expected maximum TiDB major version supported without L1 peer warning.
-pub const EXPECTED_MAX_TIDB_MAJOR: u64 = 8;
+const EXPECTED_MAX_TIDB_MAJOR: u64 = 8;
 /// Expected maximum TiDB minor version within major `8` supported without L1 peer warning.
-pub const EXPECTED_MAX_TIDB_MINOR: u64 = 5;
+const EXPECTED_MAX_TIDB_MINOR: u64 = 5;
 /// Expected maximum TiDB version label logged in L1 peer warnings.
-pub const EXPECTED_MAX_TIDB_VERSION_LABEL: &str = "v8.5.x";
+const EXPECTED_MAX_TIDB_VERSION_LABEL: &str = "v8.5.x";
 
-const MAX_DEDUP_ENTRIES: usize = 4096;
-
-static WARNED_L1_METADATA: LazyLock<Mutex<HashSet<(String, String)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-static LOGGED_DIFF_REFUSALS: LazyLock<Mutex<HashSet<(i64, i64)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static WARNED_L1_METADATA: LazyLock<DedupLogSet<(String, String)>> =
+    LazyLock::new(DedupLogSet::new);
+static LOGGED_DIFF_REFUSALS: LazyLock<DedupLogSet<(i64, i64)>> = LazyLock::new(DedupLogSet::new);
 
 /// Emits a process-deduplicated L1 `"detected newer cluster metadata"` WARN log.
 // glue: D06.5 Part 2d L1 process-deduplicated WARN logger
 fn warn_l1_once(kind: &str, version_str: &str, emit: impl FnOnce()) {
     let key = (kind.to_owned(), version_str.to_owned());
-    let should_log = {
-        let mut set = WARNED_L1_METADATA.lock();
-        if set.len() >= MAX_DEDUP_ENTRIES {
-            !set.contains(&key)
-        } else {
-            set.insert(key)
-        }
-    };
-    if should_log {
+    if WARNED_L1_METADATA.should_log(key, "l1_metadata_warnings") {
         emit();
     }
 }
@@ -63,16 +52,7 @@ fn warn_l1_once(kind: &str, version_str: &str, emit: impl FnOnce()) {
 /// Emits a process-deduplicated L2 `"cannot read metadata written by a newer TiDB: unknown schema diff type"` ERROR log.
 // glue: D06.5 Part 2d L2 process-deduplicated ERROR logger
 fn log_diff_refusal_once(diff_type: i64, schema_version: i64) {
-    let key = (diff_type, schema_version);
-    let should_log = {
-        let mut set = LOGGED_DIFF_REFUSALS.lock();
-        if set.len() >= MAX_DEDUP_ENTRIES {
-            !set.contains(&key)
-        } else {
-            set.insert(key)
-        }
-    };
-    if should_log {
+    if LOGGED_DIFF_REFUSALS.should_log((diff_type, schema_version), "l2_diff_refusals") {
         tidb_base::log_error!(
             "cannot read metadata written by a newer TiDB: unknown schema diff type",
             "diffType" => diff_type,
@@ -81,18 +61,13 @@ fn log_diff_refusal_once(diff_type: i64, schema_version: i64) {
     }
 }
 
-/// Parses `(major, minor)` from a TiDB version string such as `"8.0.11-TiDB-v8.5.8"`,
-/// `"8.0.11-TiDB-v8.6.0-alpha"`, or `"v9.0.0"`.
+/// Parses `(major, minor)` from a TiDB server version string containing `"-TiDB-"` (such as
+/// `"8.0.11-TiDB-v8.5.8"` or `"8.0.11-TiDB-v8.6.0-alpha"`). Strings without `"-TiDB-"` return
+/// `None` so custom non-TiDB `server-version` banners never cause L1 false positives.
 // glue: D06.5 Part 2d L1 TiDB release version parser
-pub fn parse_tidb_major_minor(version: &str) -> Option<(u64, u64)> {
+fn parse_tidb_major_minor(version: &str) -> Option<(u64, u64)> {
     let trimmed = version.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let tidb_part = match trimmed.split_once("-TiDB-") {
-        Some((_, suffix)) => suffix,
-        None => trimmed,
-    };
+    let (_, tidb_part) = trimmed.split_once("-TiDB-")?;
     let rest = tidb_part.trim_start().trim_start_matches(['v', 'V']);
     let mut parts = rest.split('.');
     let maj_str = parts.next()?;
@@ -109,7 +84,7 @@ pub fn parse_tidb_major_minor(version: &str) -> Option<(u64, u64)> {
 
 /// Returns `true` when `version` represents a TiDB major.minor release newer than `v8.5.x`.
 // glue: D06.5 Part 2d L1 major/minor comparison
-pub fn is_newer_tidb_version(version: &str) -> bool {
+fn is_newer_tidb_version(version: &str) -> bool {
     parse_tidb_major_minor(version)
         .is_some_and(|(maj, min)| (maj, min) > (EXPECTED_MAX_TIDB_MAJOR, EXPECTED_MAX_TIDB_MINOR))
 }
@@ -135,6 +110,11 @@ impl RefusalSlots {
             || self.systable_mdl.is_some()
     }
 
+    // glue: returns whether any refusal slot needing background sync/MDL probe is active
+    fn needs_any_recovery_probe(&self) -> bool {
+        self.diff.is_some() || self.systable_schema.is_some() || self.systable_mdl.is_some()
+    }
+
     // glue: returns whether any L2 or L4 node refusal slot is active
     fn is_refused(&self) -> bool {
         self.diff.is_some() || self.has_systable_refusal()
@@ -152,9 +132,31 @@ impl RefusalSlots {
     }
 }
 
+/// Identifies which subsystem reported an L1 bootstrap schema version (`mysql.tidb` or meta).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapSource {
+    Meta,
+    DomainTidbTable,
+    SysVarLoader,
+    PocSession,
+}
+
+impl BootstrapSource {
+    // glue: maps BootstrapSource to fixed array slot index
+    fn idx(self) -> usize {
+        match self {
+            Self::Meta => 0,
+            Self::DomainTidbTable => 1,
+            Self::SysVarLoader => 2,
+            Self::PocSession => 3,
+        }
+    }
+}
+
 /// Process/node coordinator for D06.5 Part 2d L1–L4 mixed-cluster rolling upgrade protection.
 pub struct UpgradeGuard {
     slots: RwLock<RefusalSlots>,
+    bootstrap_sources: Mutex<[bool; 4]>,
     refusal_gen: AtomicU64,
     refusal_notify: Notify,
     recovery_notify: Notify,
@@ -174,6 +176,7 @@ impl UpgradeGuard {
     pub fn new() -> Self {
         Self {
             slots: RwLock::new(RefusalSlots::default()),
+            bootstrap_sources: Mutex::new([false; 4]),
             refusal_gen: AtomicU64::new(0),
             refusal_notify: Notify::new(),
             recovery_notify: Notify::new(),
@@ -187,19 +190,21 @@ impl UpgradeGuard {
         *self.on_refusal.lock() = cb;
     }
 
-    /// Evaluates L1 bootstrap version from `mysql.tidb.tidb_server_version`.
-    // glue: D06.5 Part 2d L1 raw string bootstrap version observer
-    pub fn observe_bootstrap_version(&self, raw: &str) {
+    /// Evaluates L1 bootstrap version from `mysql.tidb.tidb_server_version` for a named source
+    /// and publishes the logical OR across all sources to `tidbrs_unknown_metadata{kind="bootstrap"}`.
+    // glue: D06.5 Part 2d L1 source-scoped raw string bootstrap version observer
+    pub fn observe_bootstrap_version_for(&self, source: BootstrapSource, raw: &str) {
         if let Ok(ver) = raw.trim().parse::<i64>() {
-            self.observe_bootstrap_version_i64(ver);
+            self.observe_bootstrap_version_i64_for(source, ver);
         }
     }
 
-    /// Evaluates L1 bootstrap version integer and sets `tidbrs_unknown_metadata{kind="bootstrap"}`.
-    // glue: D06.5 Part 2d L1 bootstrap version observer
-    pub fn observe_bootstrap_version_i64(&self, ver: i64) {
-        if ver > EXPECTED_MAX_BOOTSTRAP_VERSION {
-            tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_BOOTSTRAP, 1);
+    /// Evaluates L1 bootstrap version integer for a named source and sets
+    /// `tidbrs_unknown_metadata{kind="bootstrap"}` to the logical OR across all sources.
+    // glue: D06.5 Part 2d L1 source-scoped bootstrap version observer
+    fn observe_bootstrap_version_i64_for(&self, source: BootstrapSource, ver: i64) {
+        let is_newer = ver > EXPECTED_MAX_BOOTSTRAP_VERSION;
+        if is_newer {
             let ver_str = ver.to_string();
             warn_l1_once(tidb_metrics::UNKNOWN_META_BOOTSTRAP, &ver_str, || {
                 tidb_base::log_warn!(
@@ -209,17 +214,24 @@ impl UpgradeGuard {
                     "expectedMax" => EXPECTED_MAX_BOOTSTRAP_VERSION,
                 );
             });
-        } else {
-            tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_BOOTSTRAP, 0);
         }
+        let any_newer = {
+            let mut flags = self.bootstrap_sources.lock();
+            flags[source.idx()] = is_newer;
+            flags.iter().any(|&b| b)
+        };
+        tidb_metrics::unknown_metadata_set(
+            tidb_metrics::UNKNOWN_META_BOOTSTRAP,
+            i64::from(any_newer),
+        );
     }
 
-    /// Evaluates L1 meta bootstrap version only when non-zero (avoids clobbering live `mysql.tidb`
-    /// observation when KV `mBootstrapKey` is unset/`0`).
+    /// Evaluates L1 meta bootstrap version only when non-zero (avoids overwriting live
+    /// observations when KV `mBootstrapKey` is unset/`0`).
     // glue: D06.5 Part 2d L1 meta bootstrap key observer
     pub fn observe_meta_bootstrap_version_if_set(&self, ver: i64) {
         if ver > 0 {
-            self.observe_bootstrap_version_i64(ver);
+            self.observe_bootstrap_version_i64_for(BootstrapSource::Meta, ver);
         }
     }
 
@@ -249,12 +261,19 @@ impl UpgradeGuard {
     pub fn trigger_diff_refusal(&self, diff_type: i64, schema_version: i64) -> Error {
         log_diff_refusal_once(diff_type, schema_version);
         let err = unknown_schema_diff_err(diff_type);
-        {
+        let (was_refused, newly_needs_probe) = {
             let mut slots = self.slots.write();
+            let prev = slots.is_refused();
+            let prev_probe = slots.needs_any_recovery_probe();
             slots.diff = Some(err.clone());
-        }
+            (prev, !prev_probe && slots.needs_any_recovery_probe())
+        };
         tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_DIFF, 1);
-        self.fire_refusal_notifications();
+        if !was_refused {
+            self.fire_refusal_notifications();
+        } else if newly_needs_probe {
+            self.refusal_notify.notify_waiters();
+        }
         err
     }
 
@@ -275,6 +294,37 @@ impl UpgradeGuard {
         }
     }
 
+    /// Triggers L4 core system table node-level refusal for the specified subsystem source,
+    /// preserving the typed `Error` cleanly without nested `[rfc]` prefixes.
+    // glue: D06.5 Part 2d L4 typed systable node-level refusal trigger
+    pub fn trigger_systable_refusal_error(
+        &self,
+        source: SystableSource,
+        table_hint: Option<&str>,
+        table_id: i64,
+        table_version: u16,
+        src_err: &Error,
+    ) -> Error {
+        let detail = bare_detail(src_err);
+        let tbl_name = table_hint
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_core_systable_from_error(&bare_msg(src_err)))
+            .unwrap_or("<scan>");
+        if is_incompatible_metadata(src_err) {
+            log_incompatible_table_once(
+                tidb_metrics::UNKNOWN_META_SYSTABLE,
+                "mysql",
+                tbl_name,
+                table_id,
+                table_version,
+                &detail,
+            );
+            let node_err = node_refusal_err(IncompatibleMetadataKind::SysTable, &bare_msg(src_err));
+            return self.record_systable_slot(source, node_err);
+        }
+        self.trigger_systable_refusal(source, "mysql", tbl_name, table_id, table_version, &detail)
+    }
+
     /// Triggers L4 core system table node-level refusal for the specified subsystem source.
     // glue: D06.5 Part 2d L4 systable node-level refusal trigger
     pub fn trigger_systable_refusal(
@@ -286,35 +336,41 @@ impl UpgradeGuard {
         table_version: u16,
         detail: &str,
     ) -> Error {
+        let clean_detail = strip_incompat_detail(detail);
+        let version_opt = (table_version > TableInfoVersion5).then_some(table_version);
         log_incompatible_table_once(
             tidb_metrics::UNKNOWN_META_SYSTABLE,
             db,
             table,
             table_id,
             table_version,
-            detail,
+            &clean_detail,
         );
-        let err = node_refusal_err(
-            IncompatibleMetadataKind::SysTable,
-            &incompatible_systable_err(
-                db,
-                table,
-                (table_version > 0).then_some(table_version),
-                detail,
-            )
-            .to_string(),
-        );
-        {
+        let inner = incompatible_systable_err(db, table, version_opt, &clean_detail);
+        let err = node_refusal_err(IncompatibleMetadataKind::SysTable, &bare_msg(&inner));
+        self.record_systable_slot(source, err)
+    }
+
+    // glue: stores active refusal into subsystem slot and notifies only on admissible -> refused transition
+    fn record_systable_slot(&self, source: SystableSource, err: Error) -> Error {
+        let (was_refused, newly_needs_probe) = {
             let mut slots = self.slots.write();
+            let prev = slots.is_refused();
+            let prev_probe = slots.needs_any_recovery_probe();
             match source {
                 SystableSource::Schema => slots.systable_schema = Some(err.clone()),
                 SystableSource::SysVar => slots.systable_sysvar = Some(err.clone()),
                 SystableSource::Privilege => slots.systable_privilege = Some(err.clone()),
                 SystableSource::Mdl => slots.systable_mdl = Some(err.clone()),
             }
-        }
+            (prev, !prev_probe && slots.needs_any_recovery_probe())
+        };
         tidb_metrics::unknown_metadata_set(tidb_metrics::UNKNOWN_META_SYSTABLE, 1);
-        self.fire_refusal_notifications();
+        if !was_refused {
+            self.fire_refusal_notifications();
+        } else if newly_needs_probe {
+            self.refusal_notify.notify_waiters();
+        }
         err
     }
 
@@ -360,6 +416,20 @@ impl UpgradeGuard {
     // glue: checks whether L2 unknown diff refusal is active
     pub fn has_diff_refusal(&self) -> bool {
         self.slots.read().diff.is_some()
+    }
+
+    /// Returns `true` when L2 diff or L4 `Schema` systable refusal requires periodic strict full
+    /// reload probes (excluding pure `SysVar`/`Privilege`/`Mdl` slots).
+    // glue: checks whether schema-level strict recovery probe is needed during refusal
+    pub fn needs_schema_recovery_probe(&self) -> bool {
+        let slots = self.slots.read();
+        slots.diff.is_some() || slots.systable_schema.is_some()
+    }
+
+    /// Returns `true` when the `mysql.tidb_mdl_info` L4 slot is currently refused.
+    // glue: checks whether L4 MDL systable refusal is active
+    pub fn has_mdl_refusal(&self) -> bool {
+        self.slots.read().systable_mdl.is_some()
     }
 
     /// Returns the active node-level refusal generation counter (incremented on every refusal event).
@@ -560,24 +630,25 @@ pub fn validate_core_systable_schema(tbl: &TableInfo) -> Result<(), Error> {
     if !is_core_systable("mysql", &tbl_lower) {
         return Ok(());
     }
+    let tbl_display = if tbl.name.o.is_empty() {
+        tbl_lower.as_str()
+    } else {
+        tbl.name.o.as_str()
+    };
     if tbl.version > TableInfoVersion5 {
-        let detail = format!(
-            "TableInfo version {} exceeds supported maximum {}",
-            tbl.version, TableInfoVersion5
-        );
         return Err(incompatible_systable_err(
             "mysql",
-            &tbl_lower,
+            tbl_display,
             Some(tbl.version),
-            &detail,
+            "",
         ));
     }
     let cols = tbl.columns.as_deref().unwrap_or(&[]);
     if cols.is_empty() {
         return Err(incompatible_systable_err(
             "mysql",
-            &tbl_lower,
-            Some(tbl.version),
+            tbl_display,
+            None,
             "missing column definitions",
         ));
     }
@@ -590,8 +661,8 @@ pub fn validate_core_systable_schema(tbl: &TableInfo) -> Result<(), Error> {
             );
             return Err(incompatible_systable_err(
                 "mysql",
-                &tbl_lower,
-                Some(tbl.version),
+                tbl_display,
+                None,
                 &detail,
             ));
         }
@@ -601,8 +672,8 @@ pub fn validate_core_systable_schema(tbl: &TableInfo) -> Result<(), Error> {
             let detail = format!("required column '{col_name}' missing");
             return Err(incompatible_systable_err(
                 "mysql",
-                &tbl_lower,
-                Some(tbl.version),
+                tbl_display,
+                None,
                 &detail,
             ));
         };
@@ -611,8 +682,8 @@ pub fn validate_core_systable_schema(tbl: &TableInfo) -> Result<(), Error> {
             let detail = format!("incompatible core column '{}' field type {}", col_name, tp);
             return Err(incompatible_systable_err(
                 "mysql",
-                &tbl_lower,
-                Some(tbl.version),
+                tbl_display,
+                None,
                 &detail,
             ));
         }
@@ -631,16 +702,21 @@ pub fn decode_and_validate_core_systable(
 ) -> Result<TableInfo, Error> {
     let mut t = TableInfo::default();
     let warns = t.unmarshal_json_strict(raw).map_err(|e| {
-        let name = if !t.name.l.is_empty() {
+        let name = if !t.name.o.is_empty() {
+            t.name.o.clone()
+        } else if !t.name.l.is_empty() {
             t.name.l.clone()
         } else {
-            tbl_hint.unwrap_or("(unknown)").to_owned()
+            tbl_hint
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("(Table ID {table_id})"))
         };
+        let detail = bare_detail(&e);
         incompatible_systable_err(
             "mysql",
             &name,
-            (t.version > 0).then_some(t.version),
-            &format!("corrupted TableInfo JSON in mysql.{name} (table_id={table_id}): {e}"),
+            (t.version > TableInfoVersion5).then_some(t.version),
+            &detail,
         )
     })?;
     for w in warns {
@@ -651,14 +727,15 @@ pub fn decode_and_validate_core_systable(
 }
 
 /// Extracts a matching Layer 4 core system table name referenced in an error message
-/// (e.g. `mysql.user` -> `"user"`).
+/// (e.g. `mysql.user` -> `"user"`, case-insensitive on the table suffix).
 // glue: D06.5 Part 2d L4 error table name extractor
 pub fn extract_core_systable_from_error(msg: &str) -> Option<&'static str> {
+    let lower = msg.to_ascii_lowercase();
     for &name in CORE_SYSTABLE_NAMES {
         let needle = format!("mysql.{name}");
-        for (idx, _) in msg.match_indices(&needle) {
+        for (idx, _) in lower.match_indices(&needle) {
             let after = idx + needle.len();
-            let boundary_ok = msg[after..]
+            let boundary_ok = lower[after..]
                 .chars()
                 .next()
                 .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
@@ -672,20 +749,28 @@ pub fn extract_core_systable_from_error(msg: &str) -> Option<&'static str> {
 
 /// Distinguishes genuine L4 schema/metadata incompatibility on a core system table from transient
 /// KV/network errors. Returns `Some(err)` ONLY when the error indicates schema/metadata/JSON
-/// incompatibility (never for transient TiKV/network/timeout errors).
+/// incompatibility (never for transient TiKV/network/timeout/row-decode errors).
 // glue: D06.5 Part 2d L4 transient vs metadata incompatibility error classifier
 pub fn classify_systable_error(db: &str, table: &str, err: &Error) -> Option<Error> {
     if !is_core_systable(db, table) {
         return None;
     }
-    if is_incompatible_metadata(err) || is_strict_json_metadata_error(err) {
+    if is_incompatible_metadata(err) {
         return Some(err.clone());
     }
-    classify_systable_error_msg(db, table, &err.to_string())
+    if is_strict_json_metadata_error(err) {
+        return Some(incompatible_systable_err(
+            db,
+            table,
+            None,
+            &bare_detail(err),
+        ));
+    }
+    classify_systable_error_msg(db, table, &bare_msg(err))
 }
 
 /// Message-based L4 schema/metadata incompatibility classifier for callers using wrapped string
-/// errors (`poc_domain::Error`).
+/// errors (`poc_domain::Error`). Row/handle decode errors are treated as transient (not refusal).
 // glue: D06.5 Part 2d L4 string error classifier
 pub fn classify_systable_error_msg(db: &str, table: &str, msg: &str) -> Option<Error> {
     if !is_core_systable(db, table) {
@@ -695,6 +780,7 @@ pub fn classify_systable_error_msg(db: &str, table: &str, msg: &str) -> Option<E
         && (msg.contains("Unknown column") || msg.contains("doesn't exist"));
     let is_meta_incompat = msg.contains("cannot read metadata written by a newer TiDB")
         || msg.contains("unknown field")
+        || msg.contains("unknown non-zero metadata field")
         || msg.contains("TableInfo version")
         || msg.contains("corrupted TableInfo JSON")
         || msg.contains("missing column definitions")
@@ -702,12 +788,10 @@ pub fn classify_systable_error_msg(db: &str, table: &str, msg: &str) -> Option<E
         || msg.contains("has no variable_name")
         || msg.contains("incompatible core column")
         || msg.contains("unsupported column field type")
-        || msg.contains("decode row of mysql.")
-        || msg.contains("decode handle of mysql.")
-        || msg.contains("decode handle datums of mysql.")
         || mdl_col_err;
     if is_meta_incompat {
-        Some(incompatible_systable_err(db, table, None, msg))
+        let clean = strip_incompat_detail(msg);
+        Some(incompatible_systable_err(db, table, None, &clean))
     } else {
         None
     }
@@ -739,7 +823,10 @@ mod tests {
             parse_tidb_major_minor("8.0.11-TiDB-v8.6.0-alpha"),
             Some((8, 6))
         );
-        assert_eq!(parse_tidb_major_minor("v9.0.0"), Some((9, 0)));
+        assert_eq!(parse_tidb_major_minor("8.0.11-TiDB-v9.0.0"), Some((9, 0)));
+        assert_eq!(parse_tidb_major_minor("9.0.1-custom-mysql"), None);
+        assert_eq!(parse_tidb_major_minor("v9.0.0"), None);
+        assert!(!is_newer_tidb_version("9.0.1-custom-mysql"));
         assert!(!is_newer_tidb_version("8.0.11-TiDB-v8.5.8"));
         assert!(!is_newer_tidb_version("8.0.11-TiDB-v8.5.99"));
         assert!(is_newer_tidb_version("8.0.11-TiDB-v8.6.0"));
@@ -795,6 +882,19 @@ mod tests {
     #[test]
     fn transient_vs_metadata_error_classification() {
         assert!(classify_systable_error_msg("mysql", "user", "TiKV region timeout").is_none());
+        // Row/handle decode failures are transient (keep previous snapshot, no L4 refusal).
+        assert!(
+            classify_systable_error_msg("mysql", "user", "decode row of mysql.user: invalid datum")
+                .is_none()
+        );
+        assert!(
+            classify_systable_error_msg(
+                "mysql",
+                "user",
+                "decode handle of mysql.user: short handle"
+            )
+            .is_none()
+        );
         assert!(
             classify_systable_error_msg(
                 "mysql",
@@ -812,5 +912,33 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn bootstrap_gauge_ors_across_sources_and_no_bump_when_already_refused() {
+        let _metric_lock = crate::TEST_GLOBAL_LOCK.blocking_lock();
+        let g = UpgradeGuard::new();
+        g.observe_bootstrap_version_i64_for(BootstrapSource::Meta, 233);
+        // Stale 232 from DomainTidbTable MUST NOT clear Meta's 233!
+        g.observe_bootstrap_version_i64_for(BootstrapSource::DomainTidbTable, 232);
+        let text = tidb_metrics::gather_text();
+        assert!(
+            text.contains(r#"tidbrs_unknown_metadata{kind="bootstrap"} 1"#),
+            "{text}"
+        );
+        // Clearing Meta as well brings the OR back to 0.
+        g.observe_bootstrap_version_i64_for(BootstrapSource::Meta, 232);
+        let text = tidb_metrics::gather_text();
+        assert!(
+            text.contains(r#"tidbrs_unknown_metadata{kind="bootstrap"} 0"#),
+            "{text}"
+        );
+
+        // Refusal generation bumps ONLY on admissible -> refused transition.
+        let _ = g.trigger_diff_refusal(250, 1);
+        assert_eq!(g.refusal_generation(), 1);
+        let _ = g.trigger_diff_refusal(251, 2);
+        let _ = g.trigger_systable_refusal(SystableSource::Schema, "mysql", "user", 4, 6, "");
+        assert_eq!(g.refusal_generation(), 1);
     }
 }

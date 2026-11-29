@@ -1396,16 +1396,11 @@ impl PocState {
         if let Some(tbl) = is.table_by_name(db, table)
             && tbl.version > tidb_base::incompatible_metadata::MAX_SUPPORTED_TABLE_INFO_VERSION
         {
-            let detail = format!(
-                "TableInfo version {} exceeds supported maximum {}",
-                tbl.version,
-                tidb_base::incompatible_metadata::MAX_SUPPORTED_TABLE_INFO_VERSION
-            );
             let err = tidb_base::incompatible_metadata::incompatible_table_err(
                 db,
-                table,
+                &tbl.name.o,
                 Some(tbl.version),
-                &detail,
+                "",
             );
             return Err(router::sql_error(&err));
         }
@@ -3049,7 +3044,7 @@ impl TidbTable {
     pub fn observe_upgrade_guard(&self, guard: &tidb_domain::UpgradeGuard) {
         if let Some(Some(raw)) = self.value("tidb_server_version") {
             let ver = String::from_utf8_lossy(raw);
-            guard.observe_bootstrap_version(&ver);
+            guard.observe_bootstrap_version_for(tidb_domain::BootstrapSource::PocSession, &ver);
         }
     }
 

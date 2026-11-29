@@ -188,9 +188,6 @@ fn unknown_metadata_gauge_has_expected_name_and_kinds() {
     unknown_metadata_set(UNKNOWN_META_TABLE, 3);
     unknown_metadata_set(UNKNOWN_META_SYSTABLE, 1);
 
-    assert_eq!(unknown_metadata_get(UNKNOWN_META_BOOTSTRAP), 1);
-    assert_eq!(unknown_metadata_get(UNKNOWN_META_TABLE), 3);
-
     let text = gather_text();
     for want in [
         "# HELP tidbrs_unknown_metadata",
