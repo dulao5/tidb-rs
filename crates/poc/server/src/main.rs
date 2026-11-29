@@ -812,6 +812,7 @@ fn main() {
             cfg.sys_var_cache = Some(std::sync::Arc::clone(sys_vars.cache()));
             cfg.session_mgr =
                 Some(std::sync::Arc::clone(&mgr) as std::sync::Arc<dyn SessionManager>);
+            cfg.tidb_table = Some(sys_vars.tidb_table());
             cfg.skip_register_to_dashboard = tidb_cfg.skip_register_to_dashboard;
             let sync = SchemaSync::start_on(ctrl_kv.clone(), cfg, ctrl_handle.clone())
                 .await

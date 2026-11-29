@@ -6434,6 +6434,7 @@ impl<'ast> PlanBuilder<'ast> {
             tbl,
             &*is.0,
             self.domain_is.as_ref().map(|d| &*d.0),
+            ctx.domain_accessor.as_deref(),
         )?;
 
         // b.isCreateView && tableInfo.TempTableType == model.TempTableLocal: CREATE VIEW (D09.15).
@@ -6468,6 +6469,7 @@ impl<'ast> PlanBuilder<'ast> {
             &db_name,
             self.is_for_update_read,
             self.opt_flag & crate::core::rule::logical_rules::FlagPartitionProcessor > 0,
+            ctx.domain_accessor.as_deref(),
         )?;
 
         if table_info.is_view() {

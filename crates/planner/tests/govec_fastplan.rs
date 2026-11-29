@@ -48,15 +48,12 @@ use tidb_types::field_name::NameSlice;
 /// The records answered by each boundary stub, and Go's outcome for them.
 ///
 /// - D02.2: optimizer hints in comments are not in the Rust AST;
-/// - D06.5: the latest-schema check of FOR UPDATE / READ COMMITTED with a connection (Go's
-///   mock session has no domain and returns no plan);
 /// - D10.1: `PhysicalTableDual`;
 /// - D10.8: `WHERE ... IN (...)` that may become a `BatchPointGetPlan`;
 /// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`).
 const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
     ("D02.2", "Point_Get", 13),
     ("D02.2", "nil", 17),
-    ("D06.5", "nil", 26),
     ("D10.1", "TableDual", 62),
     ("D10.8", "Batch_Point_Get", 11),
     ("D10.8", "nil", 3),

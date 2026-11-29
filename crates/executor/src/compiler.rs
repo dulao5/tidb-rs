@@ -76,7 +76,11 @@ fn preprocess(
     if let Some(d) = domain_is {
         opts.push(with_domain_info_schema(d.snapshot()));
     }
-    if let Some(pm) = sctx.get_plan_ctx().privilege_manager {
+    let plan_ctx = sctx.get_plan_ctx();
+    if let Some(da) = plan_ctx.domain_accessor {
+        opts.push(tidb_planner::core::preprocess::with_domain_accessor(da));
+    }
+    if let Some(pm) = plan_ctx.privilege_manager {
         opts.push(tidb_planner::core::preprocess::with_privilege_manager(pm));
     }
     let (ret, res) =
@@ -146,8 +150,22 @@ impl Compiler {
         stmt_node: ast::Stmt,
         text: &str,
     ) -> Result<ExecStmt, Error> {
+        self.compile_retryable(sctx, stmt_node, text)
+            .map_err(|(_, err)| err)
+    }
+
+    /// Like [`Compiler::compile`], returning `Err((Some(stmt_node), err))` when compilation stops
+    /// before freezing `stmt_node` into an `Arc` (used by `tidb-session` for bounded async SIEVE
+    /// table-cache warm-up retries on concurrent DDL).
+    // go-part: Compiler.Compile
+    pub fn compile_retryable(
+        &self,
+        sctx: &mut dyn SessionContext,
+        stmt_node: ast::Stmt,
+        text: &str,
+    ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
         let res = self.compile_inner(sctx, stmt_node, text);
-        if let Err(err) = &res
+        if let Err((_, err)) = &res
             && tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err)
         {
             let vars = sctx.get_session_vars();
@@ -172,26 +190,48 @@ impl Compiler {
         sctx: &mut dyn SessionContext,
         mut stmt_node: ast::Stmt,
         text: &str,
-    ) -> Result<ExecStmt, Error> {
+    ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
         let is_read_only =
-            tidb_planner::optimize::is_read_only(&stmt_node, sctx.get_session_vars())?;
+            match tidb_planner::optimize::is_read_only(&stmt_node, sctx.get_session_vars()) {
+                Ok(v) => v,
+                Err(e) => return Err((Some(stmt_node), e)),
+            };
         sctx.get_session_vars_mut().stmt_ctx_mut().is_read_only = is_read_only;
 
         // Do preprocess and validate.
-        check_execute_using(&stmt_node)?;
-        let mut node_w = new_node_w(&mut stmt_node);
-        node_w.set_text(text);
-        let txn_is = sctx.get_txn_info_schema();
+        if let Err(e) = check_execute_using(&stmt_node) {
+            return Err((Some(stmt_node), e));
+        }
         let domain_is = sctx.get_domain_info_schema();
-        preprocess(sctx, &mut node_w, txn_is.as_ref(), domain_is.as_ref())?;
-
-        let is = sctx.get_txn_info_schema();
-        // handle the execute statement
-        let prepared_obj = get_prepared_stmt(sctx, node_w.node)?;
-        // Build the final physical plan.
-        let (final_plan, names) =
-            planner_optimize(sctx, &mut node_w, is.as_ref(), domain_is.as_ref())?;
-        drop(node_w);
+        let (is, prepared_obj, final_plan, names) = {
+            let mut node_w = new_node_w(&mut stmt_node);
+            node_w.set_text(text);
+            let txn_is = sctx.get_txn_info_schema();
+            let prep_res = preprocess(sctx, &mut node_w, txn_is.as_ref(), domain_is.as_ref());
+            if let Err(e) = prep_res {
+                drop(node_w);
+                return Err((Some(stmt_node), e));
+            }
+            let is = sctx.get_txn_info_schema();
+            // handle the execute statement
+            let prepared_obj = match get_prepared_stmt(sctx, node_w.node) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(node_w);
+                    return Err((Some(stmt_node), e));
+                }
+            };
+            // Build the final physical plan.
+            let (final_plan, names) =
+                match planner_optimize(sctx, &mut node_w, is.as_ref(), domain_is.as_ref()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(node_w);
+                        return Err((Some(stmt_node), e));
+                    }
+                };
+            (is, prepared_obj, final_plan, names)
+        };
         // The planner is done writing: from here on the statement is shared (ExecStmt, the
         // transaction manager), D05.3 spec §9.2.
         let stmt_node = Arc::new(stmt_node);
@@ -269,8 +309,10 @@ impl Compiler {
             (None, Some(e)) => e.plan.as_ref(),
             (None, None) => None,
         };
-        if let Some(p) = advised {
-            sctx.advise_optimize_with_plan_and_then_warm_up(p)?;
+        if let Some(p) = advised
+            && let Err(e) = sctx.advise_optimize_with_plan_and_then_warm_up(p)
+        {
+            return Err((None, e));
         }
 
         Ok(stmt)

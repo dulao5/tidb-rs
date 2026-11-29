@@ -67,3 +67,4 @@ R38	-	none	protocol
 R39	-	none	protocol
 R40	-	none	protocol
 R41	-	none	protocol
+R42	-	none	default schema lease (15s vs 45s)

@@ -73,11 +73,13 @@ pub fn set_parameter_values_into_sctx(vars: &mut SessionVars, is_non_prep: bool,
 /// (A3). Step 6 (`TblInfo2UnionScan` of dirty tables) is the write path: a read-only session
 /// has no dirty table.
 // go: planCachePreprocess L2 (step 5 deletes cached plans: A3; step 6 is the write path)
+#[allow(clippy::too_many_arguments)]
 pub fn plan_cache_preprocess(
     vars: &mut SessionVars,
     is_non_prepared: bool,
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
+    domain_accessor: Option<&Arc<dyn tidb_sessionctx::context::DomainAccessor>>,
     pm: Option<&tidb_privilege::PrivilegeManagerRef>,
     stmt: &mut PlanCacheStmt,
     params: &[Datum],
@@ -118,12 +120,15 @@ pub fn plan_cache_preprocess(
             Arc::clone(&tbl),
             is,
             domain_is,
+            domain_accessor.map(|d| d.as_ref()),
         ) {
             Ok(t) => t,
             Err(err) => {
-                // A boundary stub stops the statement (the PoC answers) instead of being
-                // logged like Go's errors (D13.1 spec §3.3).
-                if blocked_by(&err).is_some() {
+                // A boundary stub or SIEVE-miss sentinel stops the statement (the PoC or async
+                // warm-up retry handles it) instead of being logged like Go's errors (D13.1 spec §3.3).
+                if blocked_by(&err).is_some()
+                    || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                {
                     return Err(err);
                 }
                 tidb_base::log_warn!(
@@ -170,6 +175,11 @@ pub fn plan_cache_preprocess(
         if let Some(d) = domain_is {
             opts.push(with_domain_info_schema(d.snapshot()));
         }
+        if let Some(da) = domain_accessor {
+            opts.push(crate::core::preprocess::with_domain_accessor(Arc::clone(
+                da,
+            )));
+        }
         if let Some(pm) = pm {
             opts.push(crate::core::preprocess::with_privilege_manager(Arc::clone(
                 pm,
@@ -177,7 +187,9 @@ pub fn plan_cache_preprocess(
         }
         let (_, res) = preprocess(vars, &mut node_w, opts);
         if let Err(err) = res {
-            if blocked_by(&err).is_some() {
+            if blocked_by(&err).is_some()
+                || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+            {
                 return Err(err);
             }
             return Err(schema_change_caused_error(&err));
@@ -227,6 +239,7 @@ pub fn get_plan_from_plan_cache(
         is_non_prepared,
         is,
         domain_is,
+        parts.domain_accessor.as_ref(),
         parts.privilege_manager.as_ref(),
         stmt,
         params,

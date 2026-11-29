@@ -325,6 +325,9 @@ fn run(
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
             cache.global_var(name).ok()
         });
+        let gc_max_wait_secs = crate::min_start_ts::gc_max_wait_time_secs(Some(cache));
+        tidb_sessionctx::variable::tidb_vars::GCMaxWaitTime
+            .store(gc_max_wait_secs, Ordering::SeqCst);
         let require_tls = cache
             .global_var("require_secure_transport")
             .ok()

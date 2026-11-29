@@ -607,3 +607,19 @@ rationale = "Owner decision (2026-11-29, D03.1-D3(a) option A): keeps zero new R
 approver = "zhigang-du"
 approved = "2026-11-29"
 reopen = "Owner changes the decision or a client requires RSA auto-TLS certificates."
+
+# ---- D06.5 domain & schema sync (owner decision 2026-11-29, D5 = (b)) ----
+
+[[ruling]]
+id = "R42"
+name = "default-schema-lease-15s"
+class = "divergence"
+plane = "behaviour"
+layer = "none"
+test = "crates/domain/tests/load_schema_loop.rs::default_lease_is_15s_and_syncer_is_none_by_default"
+source = "Constitution Article 9.1 (owner decision 2026-11-29, D5 = (b)); specs/D06.5-domain/spec.md §6 item 14 and §7.1 D5; docs/compatibility.md Deliberate deviations"
+evidence = "In Go TiDB v8.5.8 (pkg/config/config.go), --lease defaults to 45s (loadSchemaInLoop tick interval 22.5s). tidb-rs defaults --lease / DEFAULT_SCHEMA_LEASE to 15s (loadSchemaInLoop tick interval 7.5s) while still honoring explicit --lease flags and validating max_staleness >= lease at startup."
+rationale = "Owner decision (2026-11-29, D5 = (b)): a 15s default schema lease provides faster detection of schema sync stalls and lease expiry on read-only nodes while remaining configurable via --lease."
+approver = "zhigang-du"
+approved = "2026-11-29"
+reopen = "Owner changes the default lease decision or a mixed-cluster operational requirement mandates 45s by default."

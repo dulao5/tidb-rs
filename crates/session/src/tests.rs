@@ -2144,6 +2144,7 @@ fn autocommit_read_registers_nothing_explicit_txn_does() {
         Arc::clone(&tbl),
         is.as_ref(),
         Some(is.as_ref()),
+        None,
     )
     .unwrap();
     assert!(Arc::ptr_eq(&t, &tbl));
@@ -2160,6 +2161,7 @@ fn autocommit_read_registers_nothing_explicit_txn_does() {
         tbl,
         is.as_ref(),
         Some(is.as_ref()),
+        None,
     )
     .unwrap();
     assert_eq!(mdl_entries(&s), Some(vec![(110, 1)]));
