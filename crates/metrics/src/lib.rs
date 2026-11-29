@@ -328,6 +328,33 @@ static SERVER_EVENT_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 });
 static SERVER_EVENT_KILL: LazyLock<IntCounter> =
     LazyLock::new(|| SERVER_EVENT_TOTAL.with_label_values(&["kill"]));
+static SERVER_EVENT_START: LazyLock<IntCounter> =
+    LazyLock::new(|| SERVER_EVENT_TOTAL.with_label_values(&["server-start"]));
+static SERVER_EVENT_STOP: LazyLock<IntCounter> =
+    LazyLock::new(|| SERVER_EVENT_TOTAL.with_label_values(&["server-stop"]));
+
+static CONFIG_STATUS: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
+    register(
+        prometheus::GaugeVec::new(
+            Opts::new("status", "Status of the TiDB server configurations.")
+                .namespace("tidb")
+                .subsystem("config"),
+            &["type"],
+        )
+        .expect("valid metric"),
+    )
+});
+
+static INTERNAL_SESSIONS: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new("internal_sessions", "The total count of internal sessions.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
 
 static HANDSHAKE_ERROR_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     register(
@@ -727,6 +754,12 @@ fn register_all() {
     LazyLock::force(&QUERY_RPC_COUNT);
     LazyLock::force(&QUERY_PROCESSED_KEYS);
     LazyLock::force(&SERVER_EVENT_KILL);
+    LazyLock::force(&SERVER_EVENT_START);
+    LazyLock::force(&SERVER_EVENT_STOP);
+    for t in ["token-limit", "max_connections"] {
+        CONFIG_STATUS.with_label_values(&[t]);
+    }
+    LazyLock::force(&INTERNAL_SESSIONS);
     LazyLock::force(&HANDSHAKE_ERROR_TOTAL);
     for t in ["prepared", "non-prepared"] {
         PLAN_CACHE_TOTAL.with_label_values(&[t]);
@@ -933,6 +966,46 @@ pub fn server_event_kill() {
 /// Current `tidb_server_event_total{type="kill"}` (tests).
 pub fn server_event_kill_total() -> u64 {
     SERVER_EVENT_KILL.get()
+}
+
+/// Go `metrics.ServerEventCounter.WithLabelValues(metrics.ServerStart).Inc()`.
+pub fn server_event_start() {
+    SERVER_EVENT_START.inc();
+}
+
+/// Current `tidb_server_event_total{type="server-start"}` (tests).
+pub fn server_event_start_total() -> u64 {
+    SERVER_EVENT_START.get()
+}
+
+/// Go `metrics.ServerEventCounter.WithLabelValues(metrics.ServerStop).Inc()`.
+pub fn server_event_stop() {
+    SERVER_EVENT_STOP.inc();
+}
+
+/// Current `tidb_server_event_total{type="server-stop"}` (tests).
+pub fn server_event_stop_total() -> u64 {
+    SERVER_EVENT_STOP.get()
+}
+
+/// Sets `tidb_config_status{type}` (`metrics.ConfigStatus.WithLabelValues(typ).Set(val)`).
+pub fn config_status_set(typ: &str, val: f64) {
+    CONFIG_STATUS.with_label_values(&[typ]).set(val);
+}
+
+/// Current `tidb_config_status{type}` value (tests).
+pub fn config_status(typ: &str) -> f64 {
+    CONFIG_STATUS.with_label_values(&[typ]).get()
+}
+
+/// Sets `tidb_server_internal_sessions` (`metrics.InternalSessions.Set(float64(count))`).
+pub fn internal_sessions_set(count: usize) {
+    INTERNAL_SESSIONS.set(count as f64);
+}
+
+/// Current `tidb_server_internal_sessions` value (tests).
+pub fn internal_sessions() -> f64 {
+    INTERNAL_SESSIONS.get()
 }
 
 /// Go `metrics.HandShakeErrorCounter.Inc()`.

@@ -22,6 +22,7 @@ use tidb_base::mysql::{
 use tidb_execdetails::execdetails::{RuntimeStatsColl, SyncExecDetails};
 use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_memory::tracker::Tracker;
+use tidb_parser::auth::UserIdentity;
 
 use crate::stmtctx::StatementContext;
 
@@ -242,6 +243,19 @@ impl fmt::Display for ProcessInfo {
     }
 }
 
+/// Snapshot of an active user transaction for `INFORMATION_SCHEMA.TIDB_TRX`
+/// (Go `pkg/session/txninfo.TxnInfo` subset exposed across `SessionManager` at rank 7).
+#[derive(Clone, Debug, Default)]
+pub struct TxnInfoSnapshot {
+    pub connection_id: u64,
+    pub username: String,
+    pub current_db: String,
+    pub start_ts: u64,
+    pub state: String,
+    pub current_sql_digest: String,
+    pub process_info: Option<Arc<ProcessInfo>>,
+}
+
 /// Future returned by [`SessionManager::kill_remote_conn`].
 pub type KillRemoteFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
 
@@ -269,8 +283,9 @@ pub struct SessionMdlState {
 }
 
 /// Session management interface used by `KILL`, `max_execution_time`, `ServerMemoryLimit`,
-/// `ExpensiveQuery` monitoring, and MDL checks (`N0` interface inversion at rank 7).
-// go-part: SessionManager L2 (omits TLS/DDL helpers not yet wired here)
+/// `ExpensiveQuery`, `TIDB_TRX`, `SESSION_CONNECT_ATTRS`, MDL checks, and internal session
+/// tracking (`N0` interface inversion at rank 7).
+// go-part: SessionManager L1
 pub trait SessionManager: Send + Sync {
     // glue: interface method util.SessionManager.ShowProcessList
     fn show_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>>;
@@ -286,6 +301,30 @@ pub trait SessionManager: Send + Sync {
 
     // glue: interface method util.SessionManager.ServerID
     fn server_id(&self) -> u64;
+
+    /// Returns active transaction snapshots across all user client connections (`TIDB_TRX`).
+    // glue: interface method util.SessionManager.ShowTxnList
+    fn show_txn_list(&self) -> Vec<TxnInfoSnapshot> {
+        Vec::new()
+    }
+
+    /// Merges TiDB CPU time into the active SQL statement of `conn_id` (`ProcessCPUTimeUpdater`).
+    // glue: interface method util.SessionManager.UpdateProcessCPUTime
+    fn update_process_cpu_time(&self, _conn_id: u64, _sql_id: u64, _cpu_time: Duration) {}
+
+    /// Returns client connection attributes keyed by connection ID, optionally filtered by `user`.
+    // glue: interface method util.SessionManager.GetConAttrs
+    fn get_con_attrs(&self, _user: Option<&UserIdentity>) -> HashMap<u64, HashMap<String, String>> {
+        HashMap::new()
+    }
+
+    /// Kills all client connections that are not executing `FLASHBACK CLUSTER TO TIMESTAMP`.
+    // glue: interface method util.SessionManager.KillNonFlashbackClusterConn
+    fn kill_non_flashback_cluster_conn(&self) {}
+
+    /// Kills background system processes tracked on this node.
+    // glue: interface method util.SessionManager.KillSysProcesses
+    fn kill_sys_processes(&self) {}
 
     /// Returns `true` when this node's `server_id` is uniquely owned and safe for matching
     /// local global connection IDs (`true` for standalone `server_id = 1`; in cluster mode,
@@ -320,6 +359,12 @@ pub trait SessionManager: Send + Sync {
     /// Registers an internal session for `minstartts` reporting.
     // glue: interface method util.SessionManager.StoreInternalSession
     fn store_internal_session(&self, _se: Arc<dyn InternalSession>) {}
+
+    /// Returns whether `se_id` is currently registered as an internal session.
+    // glue: interface method util.SessionManager.ContainsInternalSession
+    fn contains_internal_session(&self, _se_id: usize) -> bool {
+        false
+    }
 
     /// Removes a previously registered internal session by its identifier.
     // glue: interface method util.SessionManager.DeleteInternalSession

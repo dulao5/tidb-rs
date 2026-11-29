@@ -38,6 +38,11 @@ fn exposition_matches_go_definitions() {
     critical_error_inc();
     prepared_stmts_set(2);
     server_event_kill();
+    server_event_start();
+    server_event_stop();
+    config_status_set("token-limit", 1000.0);
+    config_status_set("max_connections", 0.0);
+    internal_sessions_set(3);
     command_finished(0x17, StmtType::Select, Duration::from_millis(1), None);
     token_released();
     command_finished(
@@ -55,6 +60,11 @@ fn exposition_matches_go_definitions() {
         r#"tidb_server_query_total{resource_group="default",result="Error",type="Query"} 1"#,
         r#"tidb_server_execute_error_total{db="",resource_group="default",type="planner:1146"} 1"#,
         r#"tidb_server_event_total{type="kill"} 1"#,
+        r#"tidb_server_event_total{type="server-start"} 1"#,
+        r#"tidb_server_event_total{type="server-stop"} 1"#,
+        r#"tidb_config_status{type="token-limit"} 1000"#,
+        r#"tidb_config_status{type="max_connections"} 0"#,
+        "tidb_server_internal_sessions 3",
         r#"tidb_executor_statement_total{db="",resource_group="default",type="Select"} 1"#,
         r#"tidb_session_transaction_duration_seconds_count{scope="general",txn_mode="optimistic",type="commit"} 1"#,
         r#"tidb_distsql_handle_query_duration_seconds_count{copr_type="paging",sql_type="general",type="dag"} 1"#,

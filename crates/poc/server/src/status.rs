@@ -16,6 +16,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -62,6 +63,9 @@ pub struct StatusInfo {
     pub label_updater: Option<LabelUpdater>,
     /// Shared rolling-upgrade guard checked by `GET /status` (`#589 Option A`).
     pub upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
+    /// Shared health flag (`false` during graceful shutdown causes `GET /status` to return HTTP 500,
+    /// matching Go `http_status.go:590-593` and coordinating with `tidb-server`'s `COM_PING` 1053).
+    pub health: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for StatusInfo {
@@ -73,6 +77,7 @@ impl std::fmt::Debug for StatusInfo {
             .field("has_session_mgr", &self.session_mgr.is_some())
             .field("has_label_updater", &self.label_updater.is_some())
             .field("has_upgrade_guard", &self.upgrade_guard.is_some())
+            .field("healthy", &self.health.load(Ordering::SeqCst))
             .finish()
     }
 }
@@ -202,7 +207,9 @@ async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
             tidb_metrics::gather_text(),
         ),
         (_, "/status") => {
-            if info.upgrade_guard.as_ref().is_some_and(|g| g.is_refused()) {
+            if !info.health.load(Ordering::SeqCst)
+                || info.upgrade_guard.as_ref().is_some_and(|g| g.is_refused())
+            {
                 response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "application/json",
@@ -669,6 +676,7 @@ pub(crate) mod tests {
             session_mgr,
             label_updater: None,
             upgrade_guard,
+            health: Arc::new(AtomicBool::new(true)),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1019,6 +1027,7 @@ pub(crate) mod tests {
                 session_mgr: None,
                 label_updater: None,
                 upgrade_guard: None,
+                health: Arc::new(AtomicBool::new(true)),
             };
             let handle = tokio::spawn(async move {
                 serve(listener, info, async move {
@@ -1100,6 +1109,7 @@ pub(crate) mod tests {
                     session_mgr: Some(Arc::clone(&mgr)),
                     label_updater: None,
                     upgrade_guard: None,
+                    health: Arc::new(AtomicBool::new(true)),
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
                 let status_ctrl = ctrl_handle.clone();
@@ -1260,6 +1270,7 @@ pub(crate) mod tests {
             session_mgr: None,
             label_updater: Some(updater),
             upgrade_guard: None,
+            health: Arc::new(AtomicBool::new(true)),
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1419,5 +1430,42 @@ pub(crate) mod tests {
         );
 
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_returns_500_when_shared_health_flips_false() {
+        let _guard = STATUS_SERVER_LOCK.lock().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let health = Arc::new(AtomicBool::new(true));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let info = StatusInfo {
+            version: "8.0.11-TiDB-v8.5.8+tidb-rs".to_owned(),
+            git_hash: "test".to_owned(),
+            listen_host: "127.0.0.1".to_owned(),
+            session_mgr: None,
+            label_updater: None,
+            upgrade_guard: None,
+            health: Arc::clone(&health),
+        };
+        let handle = tokio::spawn(serve(listener, info, async move {
+            let _ = stop_rx.await;
+        }));
+
+        let ok_resp = get(addr, "/status").await;
+        assert!(
+            ok_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 while healthy, got: {ok_resp}"
+        );
+
+        health.store(false, Ordering::SeqCst);
+        let unhealthy_resp = get(addr, "/status").await;
+        assert!(
+            unhealthy_resp.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "expected 500 while unhealthy, got: {unhealthy_resp}"
+        );
+
+        let _ = stop_tx.send(());
+        handle.await.unwrap();
     }
 }

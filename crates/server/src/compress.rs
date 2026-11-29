@@ -37,7 +37,8 @@ pub fn normalize_zstd_level(level: i32) -> i32 {
 /// Even with a known input size, raw libzstd level 22 costs ~0.3 s CPU per 1 MiB chunk; bounding
 /// the encoder effort prevents client-controlled `--zstd-compression-level=22` connections from
 /// exhausting server CPU or memory while keeping wire frames 100% standard Zstandard.
-// go-gap: Go uses klauspost EncoderLevelFromZstd four-tier mapping (1..2 -> fastest, 3..5 -> default, 6..9 -> better, 10..22 -> best); map to bounded libzstd levels 1/3/7/11 (compressed bytes are not part of the parity contract)
+// glue: bounded four-tier zstd effort mapping matching Go klauspost EncoderLevelFromZstd
+// go-gap: Go uses klauspost EncoderLevelFromZstd four-tier mapping (1..2 -> fastest, 3..5 -> default, 6..9 -> better, 10..22 -> best); level 0 maps to 3 (MySQL default) here whereas Go's EncoderLevelFromZstd(0) returns SpeedFastest (compressed wire bytes are not part of the parity contract)
 pub fn map_zstd_encoder_level(level: i32) -> i32 {
     match normalize_zstd_level(level) {
         ..=2 => 1,

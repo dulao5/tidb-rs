@@ -262,6 +262,8 @@ pub struct UserRecord {
     pub auth_token_issuer: String,
     /// `mysql.user.User_attributes->>"$.resource_group"`.
     pub resource_group: String,
+    /// `mysql.user.max_user_connections` (`0` = inherit global `@@max_user_connections`).
+    pub max_user_connections: i64,
 }
 
 impl UserRecord {
@@ -285,6 +287,7 @@ impl UserRecord {
             email: String::new(),
             auth_token_issuer: String::new(),
             resource_group: String::new(),
+            max_user_connections: 0,
         }
     }
 
@@ -367,6 +370,13 @@ impl UserRecord {
     // glue: builder helper for resource_group
     pub fn with_resource_group(mut self, group: impl Into<String>) -> Self {
         self.resource_group = group.into();
+        self
+    }
+
+    /// Sets `mysql.user.max_user_connections`.
+    // glue: builder helper for max_user_connections
+    pub fn with_max_user_connections(mut self, max_user_connections: i64) -> Self {
+        self.max_user_connections = max_user_connections;
         self
     }
 }

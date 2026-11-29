@@ -1023,6 +1023,15 @@ impl QueryCtx for TiDBContext {
         up.get_auth_plugin_for_connection(auth_user, auth_host)
     }
 
+    // glue: QueryCtx.get_user_resources
+    fn get_user_resources(&self, auth_user: &str, auth_host: &str) -> Result<i64, Error> {
+        let Some(handle) = self.priv_handle.as_ref() else {
+            return Ok(0);
+        };
+        let up = UserPrivileges::new("", "", Arc::clone(handle));
+        up.get_user_resources(auth_user, auth_host)
+    }
+
     // glue: QueryCtx.auth
     fn auth(
         &mut self,
@@ -1461,6 +1470,46 @@ impl QueryCtx for TiDBContext {
         vars.stmt_ctx().set_warnings(Vec::new());
         vars.sys_error_count = 0;
         vars.sys_warning_count = 0;
+    }
+
+    // glue: QueryCtx.sql_cpu_usages
+    fn sql_cpu_usages(&self) -> Option<Arc<tidb_execdetails::ppcpuusage::SQLCPUUsages>> {
+        Some(Arc::clone(&self.session.vars().sql_cpu_usages))
+    }
+
+    // glue: QueryCtx.txn_info_snapshot
+    fn txn_info_snapshot(&self) -> Option<tidb_sessionctx::session_mgr::TxnInfoSnapshot> {
+        let pi = self.session.show_process()?;
+        let start_ts = self.session.vars().state.txn_ctx.start_ts;
+        if start_ts == 0 {
+            return None;
+        }
+        Some(tidb_sessionctx::session_mgr::TxnInfoSnapshot {
+            connection_id: self.session.vars().connection_id,
+            username: pi.user.clone(),
+            current_db: pi.db.clone(),
+            start_ts,
+            state: "Normal".to_owned(),
+            current_sql_digest: pi.digest.clone(),
+            process_info: Some(pi),
+        })
+    }
+
+    // glue: QueryCtx.related_table_for_mdl
+    fn related_table_for_mdl(
+        &self,
+    ) -> Option<tidb_sessionctx::variable::session_state::RelatedTableForMDL> {
+        self.session
+            .vars()
+            .state
+            .txn_ctx
+            .related_table_for_mdl()
+            .cloned()
+    }
+
+    // glue: QueryCtx.in_restricted_sql
+    fn in_restricted_sql(&self) -> bool {
+        self.session.vars().in_restricted_sql
     }
 
     // glue: QueryCtx.as_tidb_session

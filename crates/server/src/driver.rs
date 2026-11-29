@@ -13,6 +13,7 @@ use tidb_base::Error;
 use tidb_base::contextutil::SQLWarn;
 use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
+use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_expression::param::BinaryParam;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
@@ -21,7 +22,8 @@ use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;
-use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
+use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState, TxnInfoSnapshot};
+use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 
 use crate::column::Info;
@@ -563,6 +565,37 @@ pub trait QueryCtx: Send {
     // glue: zero-lock mutable Session borrow for TiDBResultSet
     fn as_tidb_session_mut(&mut self) -> Option<&mut Session> {
         None
+    }
+
+    /// Returns `mysql.user.max_user_connections` for `(auth_user, auth_host)` via
+    /// `PrivilegeManager::get_user_resources` (default `0` = inherit global `@@max_user_connections`).
+    // glue: QueryCtx get_user_resources
+    fn get_user_resources(&self, _auth_user: &str, _auth_host: &str) -> Result<i64, Error> {
+        Ok(0)
+    }
+
+    /// Returns the shared `SQLCPUUsages` handle for `Server::UpdateProcessCPUTime`.
+    // glue: QueryCtx sql_cpu_usages accessor
+    fn sql_cpu_usages(&self) -> Option<Arc<SQLCPUUsages>> {
+        None
+    }
+
+    /// Returns a snapshot of the active transaction for `Server::ShowTxnList` (`TIDB_TRX`).
+    // glue: QueryCtx txn_info_snapshot accessor
+    fn txn_info_snapshot(&self) -> Option<TxnInfoSnapshot> {
+        None
+    }
+
+    /// Returns the session's `RelatedTableForMDL` map (if allocated) for `CheckOldRunningTxn`.
+    // glue: QueryCtx related_table_for_mdl accessor
+    fn related_table_for_mdl(&self) -> Option<RelatedTableForMDL> {
+        None
+    }
+
+    /// Returns whether this session is in restricted SQL mode (exempt from MDL blocking).
+    // glue: QueryCtx in_restricted_sql accessor
+    fn in_restricted_sql(&self) -> bool {
+        false
     }
 
     /// Downcast hook for driver-specific adapters (such as `PocSessionCtx`).

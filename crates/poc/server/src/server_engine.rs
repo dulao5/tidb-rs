@@ -11,7 +11,6 @@
 //! into the live `tidb-server` binary.
 
 use std::future::Future;
-use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,62 +22,22 @@ use tidb_server::session_mgr::ServerSessionManager;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tokio::net::{TcpListener, UnixListener};
 
-/// Removes a stale Unix domain socket file before binding, matching Go `pkg/server/server.go`
-/// `cleanupStaleSocket`:
-/// - checks `symlink_metadata` first and refuses to touch non-socket paths (regular files,
-///   directories, symlinks, FIFOs, devices);
-/// - returns `AddrInUse` if a live listener responds on the socket;
-/// - removes the stale socket file on any connect error.
-// go: pkg/server/server.go cleanupStaleSocket L1
+/// Removes a stale Unix domain socket file before binding by delegating to
+/// [`tidb_server::server::cleanup_stale_socket`] and mapping its error text into `std::io::Error`.
+// glue: delegates stale Unix socket cleanup to canonical tidb_server::server::cleanup_stale_socket
 pub(crate) fn cleanup_stale_socket(path: &Path) -> std::io::Result<()> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let ft = meta.file_type();
-    if !ft.is_socket() {
-        let desc = if ft.is_file() {
-            "regular file"
-        } else if ft.is_dir() {
-            "directory"
-        } else if ft.is_symlink() {
-            "symbolic link"
-        } else if ft.is_fifo() {
-            "named pipe"
-        } else if ft.is_block_device() {
-            "block device"
-        } else if ft.is_char_device() {
-            "char device"
+    let path_str = path.to_string_lossy();
+    tidb_server::server::cleanup_stale_socket(&path_str).map_err(|err| {
+        let msg = err.to_string();
+        let kind = if msg.contains("exists and is functional") {
+            std::io::ErrorKind::AddrInUse
+        } else if msg.contains("instead of a socket file") {
+            std::io::ErrorKind::InvalidInput
         } else {
-            "non-socket file"
+            std::io::ErrorKind::Other
         };
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "the specified socket file {} is a {desc} instead of a socket file",
-                path.display()
-            ),
-        ));
-    }
-    match std::os::unix::net::UnixStream::connect(path) {
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!(
-                "unix socket {} exists and is functional, not removing it",
-                path.display()
-            ),
-        )),
-        Err(_) => std::fs::remove_file(path).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "failed to cleanup stale Unix socket file {}: {e}",
-                    path.display()
-                ),
-            )
-        }),
-    }
+        std::io::Error::new(kind, msg)
+    })
 }
 
 /// Accepts MySQL TCP and/or Unix domain socket connections and serves each using the ported
@@ -183,17 +142,37 @@ pub(crate) async fn serve_conn_server_engine(
         cleanup_conn(&mut cc, &session_mgr, conn_id);
         return;
     }
+    if let Err(err) = cc.increase_user_connections_count() {
+        let remote_addr = cc.remote_addr();
+        tidb_base::log_warn!(
+            "failed to increase the count of connections",
+            "conn" => conn_id,
+            "error" => &err,
+            "remote addr" => remote_addr.as_str(),
+        );
+        cleanup_conn(&mut cc, &session_mgr, conn_id);
+        return;
+    }
     cc.sync_session_manager_registration();
+    let conn_info = cc.connect_info();
     if let Some(ctx) = cc.get_ctx_mut() {
         ctx.set_session_manager(Some(Arc::clone(&session_mgr) as Arc<dyn SessionManager>));
+        ctx.set_connection_info(conn_info);
     }
+    cc.sync_conn_control();
     tidb_metrics::connection_inc(&cc.current_resource_group_name());
 
     // 2. Run ported Part 2c command loop (`ClientConn::run`).
     cc.run().await;
 
-    // `cc.run()` calls `cc.close()` (removing the client, releasing `conn_id`, decrementing
-    // `tidb_server_connections`, and closing `ctx`). Guard against any pre-shutdown exit path.
+    // `ClientConn::run()` skips `cc.close()` when `KillAllConnections` already set
+    // `CONN_STATUS_SHUTDOWN` (matching Go `conn.go:1084` + `Server.onConn` `defer closeConn`),
+    // so always call idempotent `cc.close()` here to guarantee `tidb_server_connections`
+    // decrement, `ctx.close()`, and `conn_id` release.
+    cc.decrease_user_connection_count();
+    if let Err(err) = cc.close() {
+        tidb_base::terror::log(Some(&err));
+    }
     session_mgr.remove_client(conn_id);
 }
 

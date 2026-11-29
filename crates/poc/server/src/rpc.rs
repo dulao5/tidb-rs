@@ -941,6 +941,7 @@ mod tests {
             session_mgr: Some(Arc::clone(&mgr)),
             label_updater: None,
             upgrade_guard: None,
+            health: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         let status_task = tokio::spawn(async move {
             crate::status::serve(listener, info, async move {

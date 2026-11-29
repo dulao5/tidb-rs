@@ -336,7 +336,7 @@ impl PacketIO {
             match cr.read(&mut buf[offset..], timeout, shutdown).await {
                 Ok(0) => {
                     empty_reads += 1;
-                    // go-exception: bounded DoS guard matching Go bufio.Reader maxConsecutiveEmptyReads=100; Go io.ReadFull keeps reading zero-length frames indefinitely
+                    // go-gap: bounded DoS guard matching Go bufio.Reader maxConsecutiveEmptyReads=100; Go io.ReadFull keeps reading zero-length frames indefinitely
                     if empty_reads >= 100 {
                         return Err(errors::new("multiple Read calls return no data or error"));
                     }
@@ -762,7 +762,7 @@ impl CompressedReader {
 
             let expected = self.compressed_sequence.load(Ordering::SeqCst);
             if compressed_sequence != expected {
-                // go-exception: Go passes `cr.compressedSequence` (*uint8 pointer) to `%d`, printing a memory address; print the dereferenced expected sequence byte instead
+                // go-gap: Go passes `cr.compressedSequence` (*uint8 pointer) to `%d`, printing a memory address; print the dereferenced expected sequence byte instead
                 return Err(ErrInvalidSequence.gen_with_stack(
                     "invalid compressed sequence, received %d while expecting %d",
                     go_args!(compressed_sequence, expected),

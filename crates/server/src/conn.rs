@@ -24,9 +24,6 @@ use tidb_runtime::cancel::ChildToken;
 use tidb_session::Session;
 use tidb_sessionctx::variable::names::InitConnect;
 use tidb_sessionctx::variable::session::SessionVars;
-use tidb_sessionctx::variable::session_methods::{
-    ConnTypeSocket, ConnTypeTLS, ConnTypeUnixSocket, ConnectionInfo,
-};
 use tidb_sessionctx::variable::statusvar::{Statistics, StatusValue, register_statistics};
 use tidb_sessionctx::variable::tidb_defs::{DefHostname, DefWaitTimeout, DefaultAuthPlugin};
 use tidb_sessionctx::variable::varsutil::{OffInt, OnInt};
@@ -95,7 +92,7 @@ impl Drop for DispatchGuard {
             killer.reset();
         }
         if let (Some(server), Some(tok)) = (self.server.take(), self.token.take()) {
-            server.release_token_handle(tok);
+            server.release_token(tok);
         }
     }
 }
@@ -103,27 +100,28 @@ impl Drop for DispatchGuard {
 pub struct ClientConn {
     pkt: Option<PacketIO>,
     buf_read_conn: Option<Arc<BufferedReadConn>>,
-    server: Option<Arc<Server>>,
+    pub(crate) server: Option<Arc<Server>>,
     capability: u32,
     pub(crate) connection_id: u64,
-    user: String,
-    dbname: String,
-    salt: [u8; 20],
+    pub(crate) user: String,
+    pub(crate) dbname: String,
+    pub(crate) salt: [u8; 20],
     last_packet: Vec<u8>,
     pub(crate) ctx: Option<Box<dyn QueryCtx>>,
-    attrs: HashMap<String, String>,
-    peer_host: String,
-    peer_port: String,
-    server_host: String,
-    status: AtomicI32,
+    pub(crate) attrs: HashMap<String, String>,
+    pub(crate) peer_host: String,
+    pub(crate) peer_port: String,
+    pub(crate) server_host: String,
+    status: Arc<AtomicI32>,
+    in_txn: Arc<AtomicBool>,
     last_code: u16,
     collation: u8,
     last_active: Instant,
-    auth_plugin: String,
-    is_unix_socket: bool,
-    socket_cred_uid: Option<u32>,
-    pp_enabled: bool,
-    tls_state: Option<Arc<TlsConnectionState>>,
+    pub(crate) auth_plugin: String,
+    pub(crate) is_unix_socket: bool,
+    pub(crate) socket_cred_uid: Option<u32>,
+    pub(crate) pp_enabled: bool,
+    pub(crate) tls_state: Option<Arc<TlsConnectionState>>,
     pub(crate) rs_encoder: Option<ResultEncoder>,
     pub(crate) input_decoder: Option<InputDecoder>,
     /// Per-statement cancellation token checked at packet boundaries during streaming writes.
@@ -134,9 +132,15 @@ pub struct ClientConn {
     /// (shared with [`ConnControl::wait_shutdown`] across `ctx` swaps).
     wait_shutdown: Arc<AtomicBool>,
     /// Per-dispatch cancellation token cancelled by `cancel_dispatch`.
-    dispatch_cancel: parking_lot::RwLock<Option<CancellationToken>>,
+    dispatch_cancel: Arc<parking_lot::RwLock<Option<CancellationToken>>>,
+    /// Shared per-connection control handle registered in `ServerSessionManager`.
+    conn_ctrl: Option<Arc<ConnControl>>,
+    /// Key counted in `Server::user_resource` (`user.String()`, Go `countedUser`).
+    counted_user: String,
     /// Ensures `close_conn` runs at most once (Go `closeOnce`).
     closed: AtomicBool,
+    /// Set to `true` before notifying [`Self::quit`] when `ClientConn::run` exits.
+    quit_done: Arc<AtomicBool>,
     /// Notified when `ClientConn::run` exits (Go `close(cc.quit)`).
     quit: Arc<Notify>,
     /// Optional OS username override for `auth_socket` unit tests (Go `mockOSUserForAuthSocketTest`).
@@ -331,7 +335,8 @@ impl ClientConn {
             peer_host: String::new(),
             peer_port: String::new(),
             server_host: String::new(),
-            status: AtomicI32::new(CONN_STATUS_DISPATCHING),
+            status: Arc::new(AtomicI32::new(CONN_STATUS_DISPATCHING)),
+            in_txn: Arc::new(AtomicBool::new(false)),
             last_code: 0,
             collation: mysql::DefaultCollationID as u8,
             last_active: Instant::now(),
@@ -345,8 +350,11 @@ impl ClientConn {
             finish_cancel: None,
             conn_shutdown: Some(ChildToken::new()),
             wait_shutdown: Arc::new(AtomicBool::new(false)),
-            dispatch_cancel: parking_lot::RwLock::new(None),
+            dispatch_cancel: Arc::new(parking_lot::RwLock::new(None)),
+            conn_ctrl: None,
+            counted_user: String::new(),
             closed: AtomicBool::new(false),
+            quit_done: Arc::new(AtomicBool::new(false)),
             quit: Arc::new(Notify::new()),
             #[cfg(test)]
             mock_os_user: None,
@@ -394,20 +402,14 @@ impl ClientConn {
     /// `KILL CONNECTION` state intact across `ctx` swaps (`COM_CHANGE_USER`,
     /// `COM_RESET_CONNECTION`, and `COM_CHANGE_USER` failure rollback).
     // glue: ServerSessionManager ConnControl sync across handshake and ctx swaps
-    pub fn sync_session_manager_registration(&self) {
-        let (Some(server), Some(ctx)) = (self.server.as_ref(), self.ctx.as_ref()) else {
+    pub fn sync_session_manager_registration(&mut self) {
+        let Some(server) = self.server.clone() else {
             return;
         };
-        let conn_shutdown = self.conn_shutdown.clone().unwrap_or_default();
-        let ctrl = ConnControl::from_parts_with_shutdown(
-            self.connection_id,
-            ctx.sql_killer(),
-            ctx.kill_cancel(),
-            ctx.process_info_slot(),
-            conn_shutdown,
-            Arc::clone(&self.wait_shutdown),
-        );
-        *ctrl.live_mdl_slots.write() = ctx.live_mdl_slots();
+        if self.ctx.is_none() {
+            return;
+        }
+        let ctrl = self.ensure_conn_control();
         server.server_session_manager().register_conn(ctrl);
     }
 
@@ -422,7 +424,7 @@ impl ClientConn {
             .buf_read_conn
             .as_ref()
             .map(|c| c.remote_addr())
-            .unwrap_or("");
+            .unwrap_or_default();
         let status = self.ctx.as_ref().map_or(0, |c| c.status());
         format!(
             "id:{}, addr:{} status:{:b}, collation:{}, user:{}",
@@ -1158,7 +1160,7 @@ impl ClientConn {
             )
             .await?;
         self.set_ctx(Some(ctx));
-        server.check_connection_count_limit()?;
+        server.check_connection_count()?;
         Ok(())
     }
 
@@ -1331,7 +1333,7 @@ impl ClientConn {
         let remote_addr = self
             .buf_read_conn
             .as_ref()
-            .map(|c| c.remote_addr().to_owned())
+            .map(|c| c.remote_addr())
             .unwrap_or_default();
         let (host, port) = split_host_port(&remote_addr).map_err(|_| {
             ErrAccessDenied.gen_with_stack_by_args(go_args!(
@@ -1346,7 +1348,7 @@ impl ClientConn {
         let local_addr = self
             .buf_read_conn
             .as_ref()
-            .map(|c| c.local_addr().to_owned())
+            .map(|c| c.local_addr())
             .unwrap_or_default();
         let (server_host, _) = split_host_port(&local_addr).map_err(|_| {
             ErrAccessDenied.gen_with_stack_by_args(go_args!(
@@ -1456,6 +1458,7 @@ impl ClientConn {
     pub async fn run(&mut self) {
         let loop_res = tidb_base::panic_guard::catch_unwind_future(async {
             loop {
+                self.sync_conn_control();
                 if self
                     .server
                     .as_ref()
@@ -1698,6 +1701,7 @@ impl ClientConn {
         {
             terror::log(Some(&err));
         }
+        self.quit_done.store(true, Ordering::SeqCst);
         self.quit.notify_waiters();
     }
 
@@ -1771,7 +1775,7 @@ impl ClientConn {
         let mut payload = &data[1..];
 
         let token = match self.server.as_ref().map(Arc::clone) {
-            Some(server) => Some(server.acquire_token().await),
+            Some(server) => Some(server.get_token().await),
             None => None,
         };
         let killer = self.ctx.as_ref().map(|c| c.sql_killer());
@@ -2891,11 +2895,12 @@ impl ClientConn {
     /// and writes the OK response (Go `pkg/server/conn.go:2704-2724`).
     // go: clientConn.handleCommonConnectionReset L2 (audit plugin hook marked #448)
     pub async fn handle_common_connection_reset(&mut self) -> Result<(), Error> {
-        let conn_info = self.build_connection_info();
+        let conn_info = self.connect_info();
         if let Some(ctx) = self.ctx.as_deref_mut() {
             ctx.set_connection_info(conn_info);
             ctx.set_process_info("", SystemTime::now(), mysql::ComSleep, 0);
         }
+        self.sync_conn_control();
         // TODO(audit-plugin #448): Go calls plugin.ForeachPlugin(plugin.Audit, plugin.ChangeUser, connInfo) at pkg/server/conn.go:2709-2719
         self.write_ok(None).await
     }
@@ -2908,44 +2913,6 @@ impl ClientConn {
             self.handle_query("FLUSH PRIVILEGES").await?;
         }
         self.write_ok(None).await
-    }
-
-    // glue: builds ConnectionInfo snapshot (full go: clientConn.connectInfo lands in server.rs Part 2f)
-    fn build_connection_info(&self) -> ConnectionInfo {
-        let (conn_type, ssl_version) = if self.is_unix_socket {
-            (ConnTypeUnixSocket.to_owned(), String::new())
-        } else if let Some(tls) = self.tls_state.as_ref() {
-            let ver = match tls.version {
-                tidb_base::tls::TLS_VERSION_12 => "TLSv1.2".to_owned(),
-                tidb_base::tls::TLS_VERSION_13 => "TLSv1.3".to_owned(),
-                other => format!("Unknown TLS version: {other}"),
-            };
-            (ConnTypeTLS.to_owned(), ver)
-        } else {
-            (ConnTypeSocket.to_owned(), String::new())
-        };
-        let global_cfg = tidb_base::config::get_global_config();
-        ConnectionInfo {
-            connection_id: self.connection_id,
-            connection_type: conn_type,
-            host: self.peer_host.clone(),
-            client_ip: self.peer_host.clone(),
-            client_port: self.peer_port.clone(),
-            server_id: 1,
-            server_ip: self.server_host.clone(),
-            server_port: i64::from(self.server.as_ref().map_or(4000, |s| s.port())),
-            duration: 0.0,
-            user: self.user.clone(),
-            server_os_login_user: String::new(),
-            os_version: String::new(),
-            client_version: String::new(),
-            server_version: tidb_log::release_version(&global_cfg),
-            ssl_version,
-            pid: i64::from(std::process::id()),
-            db: self.dbname.clone(),
-            auth_method: self.auth_plugin.clone(),
-            attributes: self.attrs.clone(),
-        }
     }
 
     /// Binds (or replaces) the underlying [`BufferedReadConn`], creating `PacketIO` on first
@@ -2978,8 +2945,7 @@ impl ClientConn {
             .or(pkt_conn)
             .ok_or_else(|| errors::new("clientConn has no BufferedReadConn for TLS upgrade"))?;
 
-        let remote_addr = conn.remote_addr().to_owned();
-        let local_addr = conn.local_addr().to_owned();
+        let addr_slot = conn.addr_slot();
         let is_unix_socket = conn.is_unix_socket();
         let socket_cred_uid = conn.socket_cred_uid();
 
@@ -3000,11 +2966,10 @@ impl ClientConn {
         self.tls_state = Some(Arc::new(state));
 
         let (r, w) = tokio::io::split(tls_stream);
-        let upgraded = BufferedReadConn::from_split_full(
+        let upgraded = BufferedReadConn::from_split_with_addr_slot(
             Box::new(r),
             Box::new(w),
-            remote_addr,
-            local_addr,
+            addr_slot,
             is_unix_socket,
             socket_cred_uid,
         );
@@ -3202,11 +3167,121 @@ impl ClientConn {
 
     /// Returns the remote peer address string (empty if unavailable).
     // glue: remote address accessor
-    pub fn remote_addr(&self) -> &str {
+    pub fn remote_addr(&self) -> String {
         self.buf_read_conn
             .as_ref()
             .map(|c| c.remote_addr())
-            .unwrap_or("")
+            .unwrap_or_default()
+    }
+
+    /// Attaches a shared [`ConnControl`] so `Server` / `SessionManager` hooks observe live status,
+    /// `in_txn`, `quit`, `ProcessInfo`, `SQLCPUUsages`, `TxnInfo`, MDL tables, and `GetConAttrs`.
+    // glue: binds shared ConnControl to ClientConn
+    pub fn attach_conn_control(&mut self, ctrl: Arc<ConnControl>) {
+        self.status = Arc::clone(&ctrl.status);
+        self.in_txn = Arc::clone(&ctrl.in_txn);
+        self.quit_done = Arc::clone(&ctrl.quit_done);
+        self.quit = Arc::clone(&ctrl.quit);
+        self.dispatch_cancel = Arc::clone(&ctrl.dispatch_cancel);
+        self.wait_shutdown = Arc::clone(&ctrl.wait_shutdown);
+        self.set_conn_shutdown(Some(ctrl.conn_shutdown.clone()));
+        self.conn_ctrl = Some(ctrl);
+    }
+
+    /// Returns the attached [`ConnControl`], creating one bound to `connection_id` and the active
+    /// `QueryCtx`'s `SqlKiller`, `KillCancel`, and `ProcessInfo` slot if absent (or upgrading its
+    /// session link when `ctx` changes across `COM_CHANGE_USER` / `COM_RESET_CONNECTION`), while
+    /// preserving the connection's persistent `conn_shutdown`, `wait_shutdown`, `status`, `in_txn`,
+    /// `quit`, and `dispatch_cancel` handles.
+    // glue: ensures ConnControl exists and shares QueryCtx's SqlKiller for registerConn
+    pub(crate) fn ensure_conn_control(&mut self) -> Arc<ConnControl> {
+        if let Some(ctx) = self.ctx.as_ref() {
+            let killer = ctx.sql_killer();
+            let already_bound = self
+                .conn_ctrl
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.killer, &killer));
+            if !already_bound {
+                let conn_shutdown = self.conn_shutdown.clone().unwrap_or_default();
+                let ctrl = ConnControl::from_client_parts(
+                    self.connection_id,
+                    killer,
+                    ctx.kill_cancel(),
+                    ctx.process_info_slot(),
+                    conn_shutdown,
+                    Arc::clone(&self.wait_shutdown),
+                    Arc::clone(&self.status),
+                    Arc::clone(&self.in_txn),
+                    Arc::clone(&self.quit_done),
+                    Arc::clone(&self.quit),
+                    Arc::clone(&self.dispatch_cancel),
+                );
+                let mdl_slots = ctx.live_mdl_slots();
+                if !mdl_slots.is_empty() {
+                    *ctrl.live_mdl_slots.write() = mdl_slots;
+                }
+                self.set_conn_shutdown(Some(ctrl.conn_shutdown.clone()));
+                self.conn_ctrl = Some(Arc::clone(&ctrl));
+                self.sync_conn_control();
+                return ctrl;
+            }
+        }
+        if let Some(ctrl) = self.conn_ctrl.as_ref() {
+            self.sync_conn_control();
+            return Arc::clone(ctrl);
+        }
+        let ctrl = ConnControl::new(self.connection_id);
+        self.attach_conn_control(Arc::clone(&ctrl));
+        self.sync_conn_control();
+        ctrl
+    }
+
+    /// Synchronizes live `QueryCtx` metadata (`in_txn`, `ProcessInfo`, `SQLCPUUsages`,
+    /// `TxnInfoSnapshot`, `RelatedTableForMDL`, `live_mdl_slots`, `user`/`peer_host`/`attrs`)
+    /// into [`ConnControl`].
+    // glue: mirrors session state into lock-free ConnControl
+    pub fn sync_conn_control(&self) {
+        let Some(ctrl) = self.conn_ctrl.as_ref() else {
+            return;
+        };
+        ctrl.set_client_meta(&self.user, &self.peer_host, &self.attrs);
+        if let Some(ctx) = self.ctx.as_ref() {
+            ctrl.in_txn.store(ctx.in_txn(), Ordering::SeqCst);
+            ctrl.in_restricted_sql
+                .store(ctx.in_restricted_sql(), Ordering::SeqCst);
+            if let Some(pi) = ctx.show_process() {
+                ctrl.process_info.store(Some(pi));
+            }
+            if let Some(cpu) = ctx.sql_cpu_usages() {
+                ctrl.sql_cpu_usages.store(Some(cpu));
+            }
+            ctrl.txn_info_snapshot
+                .store(ctx.txn_info_snapshot().map(Arc::new));
+            ctrl.related_table_for_mdl
+                .store(ctx.related_table_for_mdl().map(Arc::new));
+            let mdl_slots = ctx.live_mdl_slots();
+            if !mdl_slots.is_empty() {
+                *ctrl.live_mdl_slots.write() = mdl_slots;
+            }
+        }
+    }
+
+    /// Stores the user key counted in `Server::user_resource`.
+    // glue: counted_user setter for user_connections.rs
+    pub(crate) fn set_counted_user(&mut self, user: String) {
+        self.counted_user = user;
+    }
+
+    /// Takes and clears the counted user key for idempotent decrement.
+    // glue: counted_user taker for user_connections.rs
+    pub(crate) fn take_counted_user(&mut self) -> String {
+        std::mem::take(&mut self.counted_user)
+    }
+
+    /// Enables or disables PROXY protocol address refresh on this connection.
+    // glue: pp_enabled setter for Server.newConn
+    pub fn set_pp_enabled(&mut self, enabled: bool) {
+        self.pp_enabled = enabled;
     }
 
     /// Returns the negotiated TLS connection state, if upgraded to TLS.

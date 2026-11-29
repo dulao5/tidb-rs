@@ -980,6 +980,8 @@ fn main() {
                 let _ = sml_done_tx.send(());
             });
         }
+        let health = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let graceful_wait_secs = u64::try_from(tidb_cfg.graceful_wait_before_shutdown).unwrap_or(0);
         let (stop_status, status_stopped) = tokio::sync::oneshot::channel::<()>();
         let (status_done_tx, status_done_rx) = tokio::sync::oneshot::channel::<()>();
         if let Some(status_listener) = status_listener {
@@ -1022,6 +1024,7 @@ fn main() {
                 session_mgr: Some(std::sync::Arc::clone(&session_mgr)),
                 label_updater,
                 upgrade_guard: Some(std::sync::Arc::clone(&upgrade_guard)),
+                health: std::sync::Arc::clone(&health),
             };
             let status_ctrl = ctrl_handle.clone();
             ctrl_handle.spawn(async move {
@@ -1037,12 +1040,14 @@ fn main() {
                 let _ = status_done_tx.send(());
             });
         }
-        // Step 1 of Go 5-step graceful shutdown: listen for exit signals (or local COM_SHUTDOWN)
-        // and stop `/status` HTTP + gRPC (<= 5s) on ControlRuntime so a saturated ExecPool never
-        // delays signal handling or health-probe shutdown.
+        // Step 1 of Go 5-step graceful shutdown: listen for exit signals (or local COM_SHUTDOWN),
+        // flip shared `health` to `false` (`/status` immediately returns 500), wait
+        // `graceful-wait-before-shutdown`, and stop `/status` HTTP + gRPC (<= 5s) on ControlRuntime
+        // so a saturated ExecPool never delays signal handling or health-probe shutdown.
         let (serve_shutdown_tx, serve_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let local_shutdown_notify = std::sync::Arc::new(tokio::sync::Notify::new());
         let local_shutdown_waiter = std::sync::Arc::clone(&local_shutdown_notify);
+        let health_for_signal = std::sync::Arc::clone(&health);
         ctrl_handle.spawn(async move {
             let wait_signal = async {
                 let mut sig_term =
@@ -1072,6 +1077,15 @@ fn main() {
                 );
             }
             tidb_base::log_info!("setting tidb-server to report unhealthy (shutting-down)");
+            health_for_signal.store(false, std::sync::atomic::Ordering::SeqCst);
+            if graceful_wait_secs > 0 {
+                let wait_time = Duration::from_secs(graceful_wait_secs);
+                tidb_base::log_info!(
+                    "waiting for stray connections before starting shutdown process",
+                    "waitTime" => wait_time,
+                );
+                tokio::time::sleep(wait_time).await;
+            }
             let _ = stop_status.send(());
             if has_status_server {
                 let _ = tokio::time::timeout(Duration::from_secs(5), status_done_rx).await;

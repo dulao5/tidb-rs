@@ -951,6 +951,14 @@ impl QueryCtx for PocSessionCtx {
         up.get_auth_plugin_for_connection(auth_user, auth_host)
     }
 
+    fn get_user_resources(&self, auth_user: &str, auth_host: &str) -> Result<i64, Error> {
+        let Some(privs) = self.session.state.shared.privileges.as_ref() else {
+            return Ok(0);
+        };
+        let up = UserPrivileges::new("", "", Arc::clone(privs.handle()));
+        up.get_user_resources(auth_user, auth_host)
+    }
+
     fn auth(
         &mut self,
         user: &UserIdentity,

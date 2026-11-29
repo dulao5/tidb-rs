@@ -13,6 +13,8 @@ use tidb_memory::sqlkiller::AliveFn;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 
+use crate::proxy_protocol::ProxyAddrSlot;
+
 /// DefaultReaderSize is the default size of the read buffer (16 KiB).
 pub const DEFAULT_READER_SIZE: usize = 16 * 1024;
 
@@ -146,8 +148,7 @@ impl InnerBufReader {
 pub struct BufferedReadConn {
     reader: Arc<Mutex<InnerBufReader>>,
     writer: parking_lot::Mutex<Option<DynWrite>>,
-    remote_addr: String,
-    local_addr: String,
+    addr_slot: Arc<ProxyAddrSlot>,
     is_unix_socket: bool,
     socket_cred_uid: Option<u32>,
 }
@@ -214,11 +215,29 @@ impl BufferedReadConn {
         is_unix_socket: bool,
         socket_cred_uid: Option<u32>,
     ) -> Arc<Self> {
+        Self::from_split_with_addr_slot(
+            reader,
+            writer,
+            ProxyAddrSlot::new(remote_addr, local_addr),
+            is_unix_socket,
+            socket_cred_uid,
+        )
+    }
+
+    /// Creates a buffered connection wrapper from pre-split halves sharing a dynamic
+    /// [`ProxyAddrSlot`] (updated lazily on first read when PROXY protocol is active).
+    // glue: split-half constructor with shared ProxyAddrSlot
+    pub fn from_split_with_addr_slot(
+        reader: DynRead,
+        writer: DynWrite,
+        addr_slot: Arc<ProxyAddrSlot>,
+        is_unix_socket: bool,
+        socket_cred_uid: Option<u32>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             reader: Arc::new(Mutex::new(InnerBufReader::new(reader, DEFAULT_READER_SIZE))),
             writer: parking_lot::Mutex::new(Some(writer)),
-            remote_addr: remote_addr.into(),
-            local_addr: local_addr.into(),
+            addr_slot,
             is_unix_socket,
             socket_cred_uid,
         })
@@ -255,14 +274,20 @@ impl BufferedReadConn {
 
     /// Returns the remote peer address string (empty if unavailable).
     // glue: remote address accessor for clientConn.String()
-    pub fn remote_addr(&self) -> &str {
-        &self.remote_addr
+    pub fn remote_addr(&self) -> String {
+        self.addr_slot.remote_addr()
     }
 
     /// Returns the local socket address string (empty if unavailable).
     // glue: local address accessor for clientConn.PeerHost()
-    pub fn local_addr(&self) -> &str {
-        &self.local_addr
+    pub fn local_addr(&self) -> String {
+        self.addr_slot.local_addr()
+    }
+
+    /// Returns the shared [`ProxyAddrSlot`] backing `remote_addr` and `local_addr`.
+    // glue: shared ProxyAddrSlot accessor for TLS upgrade preservation
+    pub fn addr_slot(&self) -> Arc<ProxyAddrSlot> {
+        Arc::clone(&self.addr_slot)
     }
 
     /// Returns whether this connection arrived over a Unix domain socket.
@@ -379,8 +404,7 @@ impl BufferedReadConn {
                 return Err(Arc::new(Self {
                     reader,
                     writer: inner.writer,
-                    remote_addr: inner.remote_addr,
-                    local_addr: inner.local_addr,
+                    addr_slot: inner.addr_slot,
                     is_unix_socket: inner.is_unix_socket,
                     socket_cred_uid: inner.socket_cred_uid,
                 }));
