@@ -360,6 +360,7 @@ impl Factory {
                         .map(|m| m as Arc<dyn SessionManager>),
                     Arc::clone(&ctrl.process_info),
                 );
+                ns.set_ddl_owner_fn(self.shared.sync.as_ref().map(|s| s.ddl_owner_fn()));
                 if let Some(pm) = privilege_manager {
                     ns.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
                         username: info.user.clone(),

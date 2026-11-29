@@ -7,32 +7,43 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Real etcd v3 client backend (`EtcdClientBackend`), enabled by cluster-connected crates so
+# pure-Rust Go-ported crate CI jobs stay free of `protoc` build dependencies.
+etcd = ["dep:etcd-client"]
+
 [dependencies]
 # Errors (M-ERR), config (TreatOldVersionUTF8AsUTF8MB4).
 tidb-base = { workspace = true }
+# Compile-time git hash and release version metadata (R35).
+tidb-log = { workspace = true }
 # kv.Storage / Snapshot / Version, the read-timeout option (D07.0).
 tidb-kv = { workspace = true }
 # DBInfo / SchemaDiff / ActionType (D06.1).
 tidb-model = { workspace = true }
 # meta.Reader, the InfoSchema v2 builder and InfoCache (D06.2, D06.3).
 tidb-infoschema = { workspace = true }
-# tidb_schema_cache_size, tidb_schema_version_cache_limit.
+# tidb_schema_cache_size, tidb_schema_version_cache_limit, SessionManager, GCMaxWaitTime.
 tidb-sessionctx = { workspace = true }
 # Domain.m (Reload runs once at a time, held across the loads' awaits); the instance plan
-# cache's background loops (time, rt).
-tokio = { workspace = true, features = ["sync", "time", "rt"] }
+# cache's background loops (time, rt); InfoSyncer etcd & Prometheus HTTP helpers (net, io-util).
+tokio = { workspace = true, features = ["sync", "time", "rt", "net", "io-util"] }
 # The instance plan cache gauges.
 tidb-metrics = { workspace = true }
 # The concurrent fetch of schema groups (errgroup).
 futures = { workspace = true }
+# InfoSyncer etcd registration, topology, minstartts, and DDL owner watch (D06.5 Part 2b).
+etcd-client = { version = "0.14", features = ["tls"], optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "macros", "rt"] }
-parking_lot = "0.12"
 # CIStr / FieldType of the test tables.
 tidb-parser = { workspace = true }
-# Captures the schema-loading warnings in a test (schema_ts_warning.rs).
-tidb-log = { workspace = true }
 
 [lints]
 workspace = true

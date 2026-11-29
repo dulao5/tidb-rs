@@ -33,7 +33,7 @@ tidb-privilege = { workspace = true }
 tidb-tablecodec = { workspace = true }
 tidb-types = { workspace = true }
 # The ported domain (D06.5 part 1) and the kv.Storage it reads through (ported_domain.rs).
-tidb-domain = { workspace = true }
+tidb-domain = { workspace = true, features = ["etcd"] }
 # The sysvar cache loader's `tidbrs_sysvar_cache_loaded` gauge (D06.5 spec §8.3).
 tidb-metrics = { workspace = true }
 tidb-kv = { workspace = true }

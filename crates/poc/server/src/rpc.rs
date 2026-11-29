@@ -23,8 +23,9 @@
 //! - Other methods: `Unimplemented`, as grpc-go answers an unknown method. Go also serves
 //!   `CoprocessorStream`, `BatchCommands` (client-go batches only to TiKV),
 //!   `ReportMPPTaskStatus` (TiFlash reports to the coordinating TiDB, never this node) and
-//!   TopSQL's `TopSQLPubSub` (ng-monitoring finds TiDBs in `/topology/tidb`, which tidb-rs
-//!   does not write).
+//!   TopSQL's `TopSQLPubSub` (tidb-rs registers `/topology/tidb/<ip>:<listening_port>/{info,ttl}`
+//!   with `"role": "read-only"` by default per D1 unless `skip-register-to-dashboard = true`,
+//!   and does not serve `TopSQLPubSub`).
 //!
 //! There is no gRPC server stack here: the requests arrive in the status server's hyper
 //! service (Go uses cmux on one port the same way), and the few kvproto messages are declared
@@ -938,6 +939,7 @@ mod tests {
             git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
             listen_host: format!("127.0.0.1:{status_port}"),
             session_mgr: Some(Arc::clone(&mgr)),
+            label_updater: None,
         };
         let status_task = tokio::spawn(async move {
             crate::status::serve(listener, info, async move {

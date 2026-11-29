@@ -1,122 +1,12 @@
-//! The server-info record a TiDB node publishes at `/tidb/server/info/<ddl_id>` (Go:
-//! `pkg/domain/infosync/info.go`, `ServerInfo`).
-//!
-//! Every Go TiDB reads the whole prefix and aborts if *any* value fails to unmarshal, and the
-//! DDL owner keys its wait set by the JSON `ddl_id` (not the etcd key), de-duplicated by
-//! `ip:listening_port` with the newest `start_timestamp` winning. So the JSON must have Go's
-//! field names and types, `ddl_id` must equal the key suffix, and `ip:listening_port` must be
-//! unique and real. See `docs/adr/0005-schema-sync.md`.
+//! Re-export of the authoritative `ServerInfo` wire schema from `tidb-domain::infosync`
+//! (D06.5 Part 2b, spec §2.2), eliminating the PoC duplicate struct definition while keeping
+//! all existing `poc-domain` / `poc-server` / `poc-session` call sites and D1 `"role": "read-only"`
+//! label semantics intact.
 
-use std::collections::BTreeMap;
-
-use serde::Deserialize;
-use serde::Serialize;
-
-/// MySQL version prefix TiDB advertises (Go: `mysql.ServerVersion`).
-pub const MYSQL_VERSION: &str = "8.0.11";
-/// The Go TiDB release whose cluster protocol this node implements. Go's DDL uses job
-/// version 2 only if every server reports a TiDB version >= 8.4.0 after `-TiDB-`.
-pub const TIDB_RELEASE: &str = env!("TIDB_RS_RELEASE_VERSION");
-/// Commit this binary was built from (`git rev-parse HEAD`, or `None`, or `TIDB_RS_GIT_HASH`).
-pub const GIT_HASH: &str = env!("TIDB_RS_GIT_HASH");
-
-/// Go `ServerInfo` JSON. Field order follows Go's `encoding/json` output (embedded
-/// `StaticServerInfo{ServerVersionInfo, ...}`, then `DynamicServerInfo`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServerInfo {
-    pub version: String,
-    pub git_hash: String,
-    pub ddl_id: String,
-    pub ip: String,
-    pub listening_port: u32,
-    pub status_port: u32,
-    /// Display only (Go: the schema lease, e.g. `"45s"`).
-    pub lease: String,
-    /// Unix seconds.
-    pub start_timestamp: i64,
-    /// 0: no `/tidb/server_id` registration, so global KILL never routes here.
-    pub server_id: u64,
-    pub labels: BTreeMap<String, String>,
-    /// Not in v8.5 (ignored there); newer TiDB skips nodes with it for TiDB-to-TiDB RPC.
-    #[serde(default)]
-    pub disable_rpc: bool,
-}
-
-/// `8.0.11-TiDB-<TIDB_RS_RELEASE_VERSION>` (default `8.0.11-TiDB-v8.5.8+tidb-rs.<short hash>`,
-/// ruling R35 / owner decision D1 = A1): uses SemVer build metadata with at most one hyphen so
-/// Go `br/pkg/version` and `infoschema.FormatTiDBVersion` compare it as equal to `8.5.8`.
-pub fn version_string() -> String {
-    format!("{MYSQL_VERSION}-TiDB-{TIDB_RELEASE}")
-}
-
-/// A fresh DDL id: a random UUIDv4, as Go's `ownerManager` uses.
-pub fn new_ddl_id() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
-impl ServerInfo {
-    /// The record of this node. `status_port` is advertised but nothing listens there (see the
-    /// ADR): Go's cluster-table fan-out then fails fast with a warning.
-    pub fn new(ip: String, listening_port: u32, status_port: u32) -> ServerInfo {
-        let start_timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        ServerInfo {
-            version: version_string(),
-            git_hash: GIT_HASH.to_owned(),
-            ddl_id: new_ddl_id(),
-            ip,
-            listening_port,
-            status_port,
-            lease: "45s".to_owned(),
-            start_timestamp,
-            server_id: 0,
-            labels: BTreeMap::new(),
-            disable_rpc: true,
-        }
-    }
-
-    /// Override the advertised MySQL/TiDB version string (e.g. when `server-version` is set).
-    pub fn with_version(mut self, version: String) -> Self {
-        self.version = version;
-        self
-    }
-
-    /// Override `server_id` advertised in `/tidb/server/info/<ddl_id>`.
-    pub fn with_server_id(mut self, server_id: u64) -> Self {
-        self.server_id = server_id;
-        self
-    }
-
-    /// Control `disable_rpc` (`false` when the status-port gRPC service is active).
-    pub fn with_disable_rpc(mut self, disable_rpc: bool) -> Self {
-        self.disable_rpc = disable_rpc;
-        self
-    }
-
-    /// Returns the HTTP/2 status-port base URL (`http://ip:status_port`) when RPC is enabled.
-    pub fn rpc_base_url(&self) -> Option<String> {
-        if self.disable_rpc || self.status_port == 0 || self.ip.is_empty() {
-            return None;
-        }
-        let host = self.ip.trim_matches(|c| c == '[' || c == ']');
-        if host.contains(':') {
-            Some(format!("http://[{host}]:{}", self.status_port))
-        } else {
-            Some(format!("http://{host}:{}", self.status_port))
-        }
-    }
-
-    /// The etcd key (`/tidb/server/info/<ddl_id>`).
-    pub fn key(&self) -> String {
-        format!("{}{}", crate::keys::SERVER_INFO_PREFIX, self.ddl_id)
-    }
-
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("ServerInfo serializes")
-    }
-}
+pub use tidb_domain::infosync::{
+    GIT_HASH, MYSQL_VERSION, READ_ONLY_LABEL_KEY, READ_ONLY_LABEL_VALUE, ServerInfo, TIDB_RELEASE,
+    enforce_read_only_label, new_ddl_id, version_string,
+};
 
 #[cfg(test)]
 mod tests {
@@ -177,7 +67,7 @@ mod tests {
         assert_eq!(got, expected);
         assert_eq!(ours["server_id"], 0);
         assert_eq!(ours["disable_rpc"], true);
-        assert_eq!(ours["labels"], serde_json::json!({}));
+        assert_eq!(ours["labels"], serde_json::json!({"role": "read-only"}));
         assert!(info.key().ends_with(&info.ddl_id));
         assert!(info.key().starts_with("/tidb/server/info/"));
         // A UUIDv4 like Go's.

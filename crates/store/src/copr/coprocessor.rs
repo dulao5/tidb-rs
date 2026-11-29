@@ -193,6 +193,9 @@ pub struct BuildCopTaskOpt<'a, C: TiKVRegionCache> {
     pub ignore_tikv_client_read_timeout: bool,
     /// failpoint `setRangesPerTask` (tests only); `rangesPerTask` otherwise.
     pub ranges_per_task_limit: usize,
+    /// Optional explicit server-info provider for `kv.TiDB` requests (falls back to
+    /// [`tidb_kv::global_server_info_provider`]).
+    pub server_info_provider: Option<Arc<dyn tidb_kv::ServerInfoProvider>>,
 }
 
 impl<'a, C: TiKVRegionCache> BuildCopTaskOpt<'a, C> {
@@ -207,6 +210,7 @@ impl<'a, C: TiKVRegionCache> BuildCopTaskOpt<'a, C> {
             elapsed: None,
             ignore_tikv_client_read_timeout: false,
             ranges_per_task_limit: rangesPerTask,
+            server_info_provider: None,
         }
     }
 }
@@ -222,7 +226,7 @@ pub async fn build_cop_tasks<C: TiKVRegionCache>(
     let start = Instant::now();
     let cmd_type = CmdCop;
     if req.store_type == TiDB {
-        return build_tidb_mem_cop_tasks(ranges, req);
+        return build_tidb_mem_cop_tasks(ranges, req, opt.server_info_provider.as_deref()).await;
     }
     let ranges_len = ranges.len();
     // something went wrong, disable hints to avoid out of range index.
@@ -579,19 +583,57 @@ impl<C: TiKVRegionCache> BatchStoreTaskBuilder<'_, C> {
     }
 }
 
+/// Formats `host` and `port` like Go's `net.JoinHostPort`, wrapping IPv6 hosts in `[...]`.
+// go-std: net.JoinHostPort L1
+fn join_host_port(host: &str, port: u32) -> String {
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    if trimmed.contains(':') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
 /// Tasks for the coprocessor of the TiDB servers themselves (memory tables of the
 /// cluster), one per server.
-///
-/// Boundary stub: the server list is `infosync.GetAllServerInfo` (D06.5). Until then a
-/// request to `kv.TiDB` fails with this error instead of reading nothing.
-// glue: boundary stub (blocked-by:D06.5 infosync.GetAllServerInfo; constitution §4.3)
-pub(crate) fn build_tidb_mem_cop_tasks(
-    _ranges: &KeyRanges,
-    _req: &Request,
+// go: buildTiDBMemCopTasks L1 [M-MAPORDER]
+pub(crate) async fn build_tidb_mem_cop_tasks(
+    ranges: &KeyRanges,
+    req: &Request,
+    explicit_provider: Option<&dyn tidb_kv::ServerInfoProvider>,
 ) -> Result<Vec<CopTask>, Error> {
-    Err(Error::plain(
-        "coprocessor on TiDB servers needs infosync.GetAllServerInfo, which is not ported yet (D06.5)",
-    ))
+    let global_provider;
+    let provider: &dyn tidb_kv::ServerInfoProvider = match explicit_provider {
+        Some(p) => p,
+        None => {
+            global_provider = tidb_kv::global_server_info_provider();
+            match global_provider.as_deref() {
+                Some(p) => p,
+                None => return Err(tidb_base::errors::new("infoSyncer is not initialized")),
+            }
+        }
+    };
+    let mut servers = provider.get_all_server_info().await?;
+    // Deterministic ordering across runs (M-MAPORDER).
+    servers.sort_by(|a, b| a.ddl_id.cmp(&b.ddl_id));
+    let cmd_type = CmdCop;
+    let mut tasks = Vec::with_capacity(servers.len());
+    for ser in &servers {
+        if req.tidb_server_id > 0 && req.tidb_server_id != ser.server_id {
+            continue;
+        }
+        let store_addr = join_host_port(&ser.ip, ser.status_port);
+        tasks.push(CopTask {
+            ranges: ranges.clone(),
+            resp_chan: Some(RespChan::new(2)),
+            cmd_type,
+            store_type: req.store_type,
+            store_addr,
+            row_count_hint: -1,
+            ..Default::default()
+        });
+    }
+    Ok(tasks)
 }
 
 // go: reverseTasks L1
@@ -1045,6 +1087,7 @@ impl<S: TiKVStore> CopClient<S> {
             let mut opt = BuildCopTaskOpt::new(&req, &cache);
             opt.resp_chan = req.keep_order;
             opt.elapsed = Some(&mut elapsed);
+            opt.server_info_provider = self.store.server_info_provider();
             if try_row_hint {
                 opt.row_hints = hints.as_deref();
             }
@@ -2221,6 +2264,7 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             let cache = self.shared.store.get_region_cache();
             let mut opt = BuildCopTaskOpt::new(&self.shared.req, &cache);
             opt.ignore_tikv_client_read_timeout = true;
+            opt.server_info_provider = self.shared.store.server_info_provider();
             let remains = build_cop_tasks(bo, &task.ranges, &mut opt).await?;
             let batched = task.batch_task_list.take();
             return Ok((
@@ -2396,6 +2440,7 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
                 let cache = self.shared.store.get_region_cache();
                 let mut opt = BuildCopTaskOpt::new(&self.shared.req, &cache);
                 opt.ignore_tikv_client_read_timeout = true;
+                opt.server_info_provider = self.shared.store.server_info_provider();
                 match build_cop_tasks(bo, &task.ranges, &mut opt).await {
                     Ok(remains) => remain_tasks.extend(remains),
                     Err(e) => return Err((e, batch_resp_list)),
