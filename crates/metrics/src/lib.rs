@@ -263,6 +263,17 @@ static DISCONNECTION_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
+static PREPARED_STMTS: LazyLock<Gauge> = LazyLock::new(|| {
+    register(
+        Gauge::with_opts(
+            Opts::new("prepared_stmts", "number of prepared statements.")
+                .namespace("tidb")
+                .subsystem("server"),
+        )
+        .expect("valid metric"),
+    )
+});
+
 static PANIC_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter_vec(
         ("tidb", "server", "panic_total"),
@@ -710,6 +721,7 @@ fn register_all() {
     for r in ["ok", "error", "undetermined"] {
         DISCONNECTION_TOTAL.with_label_values(&[r]);
     }
+    LazyLock::force(&PREPARED_STMTS);
     LazyLock::force(&EXECUTE_ERROR_TOTAL);
     LazyLock::force(&CRITICAL_ERROR_TOTAL);
     LazyLock::force(&QUERY_RPC_COUNT);
@@ -765,7 +777,7 @@ static ROUTE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 });
 
 /// A statement routed to `engine` (`new` / `poc`, or `none`: answered 1235, run nowhere) for `reason` (`ok`, `error`, `session`,
-/// `schema_lease`, `schema_version`, `kind`, `ast`, or the block of a boundary stub).
+/// `schema_lease`, `schema_version`, `schema_uninitialized`, `kind`, `ast`, or the block of a boundary stub).
 pub fn route(engine: &str, reason: &str) {
     ROUTE_TOTAL.with_label_values(&[engine, reason]).inc();
 }
@@ -902,6 +914,16 @@ pub fn critical_error_inc() {
 /// Current `tidb_server_critical_error_total` value (tests).
 pub fn critical_error_total() -> u64 {
     CRITICAL_ERROR_TOTAL.get()
+}
+
+/// Sets `tidb_server_prepared_stmts` (`metrics.PreparedStmtGauge.Set(float64(n))`).
+pub fn prepared_stmts_set(count: i64) {
+    PREPARED_STMTS.set(count as f64);
+}
+
+/// Current `tidb_server_prepared_stmts` value (tests).
+pub fn prepared_stmts() -> f64 {
+    PREPARED_STMTS.get()
 }
 
 pub fn disconnected(how: Disconnect) {

@@ -4855,4 +4855,58 @@ fn on_stmt_error_for_next_action_and_retry_path_wire_to_txn_manager() {
     s.core.rollback_txn();
 }
 
+#[test]
+fn execute_prepared_stmt_binary_uses_current_type_ctx_and_keeps_truncation_warning() {
+    use tidb_expression::param::BinaryParam;
+
+    let _serial = PREPARED_COUNT.lock();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+
+    // Prepare `SELECT ?`, then reset context with a non-SELECT (`SHOW VARIABLES`) whose
+    // `reset_context_of_stmt` sets `ignore_truncate_err = true` (leaving `truncate_as_warning = false`)
+    // and attach a stale warning to prove `reset_context_of_stmt` runs before `exec_binary_param`.
+    let info = block_on(s.prepare_stmt("SELECT ?")).unwrap();
+    let show_stmt = tidb_parser::parse("SHOW VARIABLES", &tidb_parser::ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    tidb_executor::select::reset_context_of_stmt(s.core_mut(), &show_stmt, "SHOW VARIABLES")
+        .unwrap();
+    s.vars_mut()
+        .stmt_ctx()
+        .append_warning(tidb_base::errors::new("stale warning"));
+    assert!(!s.vars().stmt_ctx().type_flags().truncate_as_warning());
+    assert!(s.vars().stmt_ctx().type_flags().ignore_truncate_err());
+
+    let over_precise = format!("0.{}", "1".repeat(90)).into_bytes();
+    let bin = vec![BinaryParam {
+        tp: tidb_base::mysql::TypeNewDecimal,
+        is_unsigned: false,
+        is_null: false,
+        val: over_precise,
+    }];
+    let rs = block_on(s.execute_prepared_stmt_binary(info.stmt_id, bin))
+        .unwrap()
+        .expect("result set");
+    assert!(s.vars().stmt_ctx().type_flags().truncate_as_warning());
+    let warns = s.vars().stmt_ctx().get_warnings();
+    assert!(
+        warns
+            .iter()
+            .all(|w| !w.err.to_string().contains("stale warning")),
+        "reset_context_of_stmt must clear prior statement warnings: {warns:?}"
+    );
+    assert_eq!(
+        warns[0].err.code(),
+        tidb_base::mysql::WarnDataTruncated as isize,
+        "expected ExecBinaryParam WarnDataTruncated (1265), got: {warns:?}"
+    );
+    block_on(rs.close(&mut s)).unwrap();
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+}
+
 mod sbtest_results;

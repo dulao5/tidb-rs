@@ -26,6 +26,7 @@ pub mod conn;
 pub mod conn_id;
 pub mod conn_stmt;
 pub mod convert;
+pub mod cursor;
 pub mod driver;
 pub mod driver_tidb;
 pub mod dump;

@@ -78,6 +78,12 @@ impl ResultSet {
         self.closed
     }
 
+    /// `OnFetchReturned` implements `FetchNotifier::on_fetch_returned`.
+    // go: tidbResultSet.OnFetchReturned L2 (ExecStmtResult does not implement FetchNotifier until D12.12)
+    pub fn on_fetch_returned(&mut self) {
+        // When D12.12 adds FetchNotifier to detached ExecStmtResult, forward here.
+    }
+
     /// Columns gets result columns.
     // go: tidbResultSet.Columns L2 (no prepared statement's column cache: D13.1)
     pub fn columns(&mut self, se: &Session) -> Result<&[Info], Error> {

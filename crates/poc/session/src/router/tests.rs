@@ -3579,3 +3579,76 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     assert_eq!(rows[0], vec![Some("1".to_owned()), Some("1".to_owned())]);
     assert_eq!(r.new.session().vars().stmt_ctx().prev_affected_rows, -1);
 }
+
+#[test]
+fn prepare_with_uninitialized_schema_uses_schema_uninitialized_reason() {
+    struct UninitSchemaNew(NewSession);
+    impl NewStack for UninitSchemaNew {
+        fn session(&self) -> &tidb_session::Session {
+            self.0.session()
+        }
+        fn session_mut(&mut self) -> &mut tidb_session::Session {
+            self.0.session_mut()
+        }
+        fn info_schema_version(&self) -> Option<i64> {
+            self.0.info_schema_version()
+        }
+        fn refresh_info_schema(&mut self) {
+            self.0.refresh_info_schema();
+        }
+        fn can_prepare(&self) -> bool {
+            false
+        }
+        fn execute<'a>(
+            &'a mut self,
+            stmt: tidb_parser::ast::Stmt,
+            sql: &'a str,
+        ) -> BoxFut<'a, Result<Response, tidb_base::Error>> {
+            self.0.execute(stmt, sql)
+        }
+        fn prepare<'a>(
+            &'a mut self,
+            sql: &'a str,
+        ) -> BoxFut<'a, Result<NewPrepared, tidb_base::Error>> {
+            self.0.prepare(sql)
+        }
+        fn execute_prepared<'a>(
+            &'a mut self,
+            stmt_id: u32,
+            params: &'a [Param],
+            raw: &'a RawParams,
+        ) -> BoxFut<'a, Result<Response, tidb_base::Error>> {
+            self.0.execute_prepared(stmt_id, params, raw)
+        }
+        fn close(&mut self, stmt_id: u32) {
+            self.0.close(stmt_id);
+        }
+    }
+
+    super::trace::enable();
+    let conn = 7_000_991;
+    let mut p = poc();
+    let mut r = Router::new(
+        NewStackMode::Fallback,
+        Box::new(UninitSchemaNew(NewSession::with_globals(
+            None,
+            None,
+            None,
+            compiled_defaults_cache(),
+            None,
+        ))),
+        &p.values(),
+    );
+    r.set_connection_id(conn);
+    block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+    assert_eq!(Reason::SchemaUninitialized.label(), "schema_uninitialized");
+    assert_eq!(r.owner(1), Some(&Owner::Poc(Reason::SchemaUninitialized)));
+
+    let res = block_on(r.execute(&mut p, 1, vec![]));
+    assert_eq!(rows(&res).map(|x| x.0), Some(3));
+    let last = super::trace::get(conn);
+    assert_eq!(
+        (last.engine, last.reason.as_str()),
+        (Engine::Poc.label(), "schema_uninitialized")
+    );
+}
