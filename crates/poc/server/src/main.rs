@@ -919,18 +919,23 @@ fn main() {
             ) = server_tls_state.expect("server_tls_state initialized for --protocol-engine=server");
             let driver: std::sync::Arc<dyn tidb_server::driver::IDriver> =
                 std::sync::Arc::new(poc_session::server_driver::PocDriver::new(factory));
+            let server_ready =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(initial_loaded));
             let tidb_server = tidb_server::server::Server::new_with_sysvar_ready(
                 driver,
                 std::sync::Arc::clone(&session_mgr),
                 srv_tls,
-                sys_vars.loaded_flag(),
+                std::sync::Arc::clone(&server_ready),
             );
             // One-shot startup catch-up ONLY when `wait_initial_load` timed out before the first
             // `mysql.global_variables` load completed. Matches Go `sysvar.go:1281`: runtime
             // `SET GLOBAL require_secure_transport` toggles only update the atomic and NEVER
             // rebuild TLS `ClientAuth` or regenerate `auto-tls` certificates.
-            if !initial_loaded && tidb_server.get_tls_config().is_some() {
+            // TCP readiness (`server_ready`) stays `false` until this catch-up finishes so no TCP
+            // handshake can observe stale `ClientAuth` or bypass persisted `require_secure_transport`.
+            if !initial_loaded {
                 let srv_for_reload = std::sync::Arc::clone(&tidb_server);
+                let server_ready_for_cb = std::sync::Arc::clone(&server_ready);
                 let ca_r = ssl_ca.clone();
                 let key_r = ssl_key.clone();
                 let cert_r = ssl_cert.clone();
@@ -940,8 +945,14 @@ fn main() {
                 let run_catchup = std::sync::Arc::new(move || {
                     let cur = tidb_sessionctx::variable::hook_state::RequireSecureTransport
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    try_startup_tls_catchup(&armed, initial_require_tls, cur, |rst| {
-                        match tidb_server::tls::load_tls_certificates(
+                    let has_tls = srv_for_reload.get_tls_config().is_some();
+                    try_startup_tls_catchup(
+                        &armed,
+                        &server_ready_for_cb,
+                        has_tls,
+                        initial_require_tls,
+                        cur,
+                        |rst| match tidb_server::tls::load_tls_certificates(
                             &ca_r,
                             &key_r,
                             &cert_r,
@@ -958,8 +969,8 @@ fn main() {
                                     "error" => &err,
                                 );
                             }
-                        }
-                    });
+                        },
+                    );
                 });
                 let cb_catchup = std::sync::Arc::clone(&run_catchup);
                 sys_vars.set_on_rebuild(std::sync::Arc::new(move |_cache| {
@@ -1092,14 +1103,19 @@ fn resolve_server_listen_targets(
     Ok((tcp, unix))
 }
 
-/// One-shot startup catch-up helper for TLS `ClientAuth` when `wait_initial_load` timed out.
+/// One-shot startup catch-up helper for TLS `ClientAuth` and TCP readiness when
+/// `wait_initial_load` timed out.
 ///
 /// Disarms itself atomically on the first invocation so subsequent runtime
 /// `SET GLOBAL require_secure_transport` toggles never rebuild TLS `ClientAuth` or regenerate
-/// `auto-tls` certificates.
+/// `auto-tls` certificates. Publishes `server_ready = true` strictly AFTER any TLS rebuild
+/// completes (and only from the single invocation that disarmed `armed`) so no TCP login can
+/// race ahead of the TLS config swap.
 // glue: one-shot startup TLS ClientAuth catch-up
 fn try_startup_tls_catchup<F>(
     armed: &std::sync::atomic::AtomicBool,
+    server_ready: &std::sync::atomic::AtomicBool,
+    has_tls: bool,
     initial_rst: bool,
     current_rst: bool,
     rebuild: F,
@@ -1110,11 +1126,14 @@ where
     if !armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
         return false;
     }
-    if current_rst != initial_rst {
+    let rebuilt = if has_tls && current_rst != initial_rst {
         rebuild(current_rst);
-        return true;
-    }
-    false
+        true
+    } else {
+        false
+    };
+    server_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    rebuilt
 }
 
 /// Resolves the host name to publish in the `hostname` global system variable.
@@ -1359,47 +1378,98 @@ mod tests {
     }
 
     #[test]
-    fn startup_tls_catchup_is_one_shot_and_ignores_runtime_toggles() {
+    fn startup_tls_catchup_is_one_shot_and_gates_server_ready() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-        // Case 1: initial load timed out with rst=false, first load delivers rst=true -> rebuilds once.
+        // Case 1: initial load timed out with rst=false and TLS enabled; first load delivers
+        // rst=true -> rebuilds once while `server_ready` stays `false`, then sets `server_ready = true`.
         let armed = AtomicBool::new(true);
+        let ready = AtomicBool::new(false);
         let rebuilds = AtomicUsize::new(0);
         let mut last_seen = None;
-        assert!(super::try_startup_tls_catchup(&armed, false, true, |rst| {
-            rebuilds.fetch_add(1, SeqCst);
-            last_seen = Some(rst);
-        }));
+        assert!(super::try_startup_tls_catchup(
+            &armed,
+            &ready,
+            true,
+            false,
+            true,
+            |rst| {
+                assert!(
+                    !ready.load(SeqCst),
+                    "server_ready must stay false until TLS catch-up rebuild finishes"
+                );
+                // A concurrent invocation losing `armed.swap(false)` while rebuild is in flight
+                // MUST NOT prematurely flip `server_ready` to true.
+                assert!(!super::try_startup_tls_catchup(
+                    &armed,
+                    &ready,
+                    true,
+                    false,
+                    true,
+                    |_| {
+                        rebuilds.fetch_add(1, SeqCst);
+                    }
+                ));
+                assert!(
+                    !ready.load(SeqCst),
+                    "concurrent caller must not set server_ready before rebuild finishes"
+                );
+                rebuilds.fetch_add(1, SeqCst);
+                last_seen = Some(rst);
+            }
+        ));
+        assert!(
+            ready.load(SeqCst),
+            "server_ready must be true immediately after catch-up finishes"
+        );
         assert_eq!(rebuilds.load(SeqCst), 1);
         assert_eq!(last_seen, Some(true));
         // Subsequent runtime toggles MUST NOT rebuild TLS.
         assert!(!super::try_startup_tls_catchup(
             &armed,
+            &ready,
+            true,
             false,
             false,
             |_| {
                 rebuilds.fetch_add(1, SeqCst);
             }
         ));
-        assert!(!super::try_startup_tls_catchup(&armed, false, true, |_| {
-            rebuilds.fetch_add(1, SeqCst);
-        }));
+        assert!(!super::try_startup_tls_catchup(
+            &armed,
+            &ready,
+            true,
+            false,
+            true,
+            |_| {
+                rebuilds.fetch_add(1, SeqCst);
+            }
+        ));
         assert_eq!(rebuilds.load(SeqCst), 1);
 
-        // Case 2: initial load timed out with rst=false, first load confirms rst=false -> no rebuild,
-        // AND disarms so later runtime `SET GLOBAL require_secure_transport = ON` never rebuilds.
+        // Case 2: initial load timed out with rst=false, first load confirms rst=false -> no
+        // rebuild, flips `server_ready = true`, and disarms so later runtime toggles never rebuild.
         let armed2 = AtomicBool::new(true);
+        let ready2 = AtomicBool::new(false);
         let rebuilds2 = AtomicUsize::new(0);
         assert!(!super::try_startup_tls_catchup(
             &armed2,
+            &ready2,
+            true,
             false,
             false,
             |_| {
                 rebuilds2.fetch_add(1, SeqCst);
             }
         ));
+        assert!(
+            ready2.load(SeqCst),
+            "server_ready must become true even when cur == initial_require_tls"
+        );
         assert!(!super::try_startup_tls_catchup(
             &armed2,
+            &ready2,
+            true,
             false,
             true,
             |_| {
@@ -1407,6 +1477,28 @@ mod tests {
             }
         ));
         assert_eq!(rebuilds2.load(SeqCst), 0);
+
+        // Case 3: TLS disabled (`has_tls = false`) and initial load timed out -> skips TLS rebuild
+        // even when `cur != initial_require_tls`, and sets `server_ready = true` so plain TCP
+        // logins unblock once `RequireSecureTransport` has been loaded.
+        let armed3 = AtomicBool::new(true);
+        let ready3 = AtomicBool::new(false);
+        let rebuilds3 = AtomicUsize::new(0);
+        assert!(!super::try_startup_tls_catchup(
+            &armed3,
+            &ready3,
+            false,
+            false,
+            true,
+            |_| {
+                rebuilds3.fetch_add(1, SeqCst);
+            }
+        ));
+        assert!(
+            ready3.load(SeqCst),
+            "server_ready must become true when TLS is disabled after first sysvar load"
+        );
+        assert_eq!(rebuilds3.load(SeqCst), 0);
     }
 
     #[test]

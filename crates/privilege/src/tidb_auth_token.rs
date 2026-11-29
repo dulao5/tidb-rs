@@ -22,9 +22,6 @@ use crate::cache::UserRecord;
 /// Default token lifetime window from `iat` (Go `privileges.go` `defaultTokenLife = 15 * time.Minute`).
 pub const DEFAULT_TOKEN_LIFE: Duration = Duration::from_secs(15 * 60);
 
-/// Unix seconds of Go's zero `time.Time{}` (`0001-01-01T00:00:00Z`).
-const GO_ZERO_TIME_UNIX: i64 = -62_135_596_800;
-
 /// Validated, pre-decoded JWK entry matching `jwx/v2/jwk.ParseKey` strictness.
 #[derive(Clone, Debug)]
 struct JwkEntry {
@@ -87,14 +84,7 @@ fn parse_req_jwk_bytes(map: &Map<String, Value>, field: &str) -> Result<Vec<u8>,
 fn parse_req_jwk_crv(map: &Map<String, Value>) -> Result<String, Error> {
     match map.get("crv") {
         None => Err(errors::new("required field crv is missing")),
-        Some(Value::String(s))
-            if matches!(
-                s.as_str(),
-                "P-256" | "P-384" | "P-521" | "Ed25519" | "Ed448" | "X25519" | "X448"
-            ) =>
-        {
-            Ok(s.clone())
-        }
+        Some(Value::String(s)) => Ok(s.clone()),
         Some(_) => Err(errors::new("invalid jwa.EllipticCurveAlgorithm value")),
     }
 }
@@ -469,8 +459,8 @@ fn parse_numeric_date(val: &Value) -> Option<(i64, u32)> {
 /// Validates and normalizes registered JWT claims matching Go `jwx v2.0.21`
 /// `stdToken.UnmarshalJSON` (`jwt/token_gen.go:388-474`):
 /// - `iss`, `sub`, `jti`: string or `null` (`null` normalizes to `""`);
-/// - `aud`: string, array of strings, or `null` (`null` removed);
-/// - `exp`, `nbf`, `iat`: valid `NumericDate` or `null` (`null` = Go zero `time.Time{}`).
+/// - `aud`: string or array of strings (`null` is rejected by `StringList.UnmarshalJSON`);
+/// - `exp`, `nbf`, `iat`: valid `NumericDate` (`null` is rejected by `NumericDate.UnmarshalJSON`).
 // glue: jwx v2.0.21 jwt.stdToken.UnmarshalJSON claim type validation
 fn validate_and_normalize_jwt_claims(claims: &mut Map<String, Value>) -> Result<(), Error> {
     for key in ["iss", "sub", "jti"] {
@@ -489,9 +479,6 @@ fn validate_and_normalize_jwt_claims(claims: &mut Map<String, Value>) -> Result<
 
     match claims.get("aud") {
         None | Some(Value::String(_)) => {}
-        Some(Value::Null) => {
-            claims.remove("aud");
-        }
         Some(Value::Array(items)) => {
             if !items.iter().all(Value::is_string) {
                 return Err(errors::new(
@@ -507,15 +494,12 @@ fn validate_and_normalize_jwt_claims(claims: &mut Map<String, Value>) -> Result<
     }
 
     for key in ["exp", "nbf", "iat"] {
-        match claims.get(key) {
-            None | Some(Value::Null) => {}
-            Some(v) => {
-                if parse_numeric_date(v).is_none() {
-                    return Err(errors::new(format!(
-                        "failed to decode value for key {key}: invalid NumericDate"
-                    )));
-                }
-            }
+        if let Some(v) = claims.get(key)
+            && parse_numeric_date(v).is_none()
+        {
+            return Err(errors::new(format!(
+                "failed to decode value for key {key}: invalid NumericDate"
+            )));
         }
     }
 
@@ -568,11 +552,8 @@ fn check_auth_token_claims_inner(
     let now_pair = (now_dur.as_secs() as i64, now_dur.subsec_nanos());
 
     let iat_val = claims.get("iat").ok_or_else(|| errors::new("lack 'iat'"))?;
-    let (iat_secs, iat_nanos) = match iat_val {
-        Value::Null => (GO_ZERO_TIME_UNIX, 0),
-        other => parse_numeric_date(other)
-            .ok_or_else(|| errors::new(format!("iat: {other} is not a value of time.Time")))?,
-    };
+    let (iat_secs, iat_nanos) = parse_numeric_date(iat_val)
+        .ok_or_else(|| errors::new(format!("iat: {iat_val} is not a value of time.Time")))?;
     let total_nanos = u64::from(iat_nanos) + u64::from(token_life.subsec_nanos());
     let carry_secs = (total_nanos / 1_000_000_000) as i64;
     let life_nanos = (total_nanos % 1_000_000_000) as u32;
@@ -590,11 +571,8 @@ fn check_auth_token_claims_inner(
     }
 
     let exp_val = claims.get("exp").ok_or_else(|| errors::new("lack 'exp'"))?;
-    let (exp_secs, exp_nanos) = match exp_val {
-        Value::Null => (GO_ZERO_TIME_UNIX, 0),
-        other => parse_numeric_date(other)
-            .ok_or_else(|| errors::new(format!("exp: {other} is not a value of time.Time")))?,
-    };
+    let (exp_secs, exp_nanos) = parse_numeric_date(exp_val)
+        .ok_or_else(|| errors::new(format!("exp: {exp_val} is not a value of time.Time")))?;
     if now_pair > (exp_secs, exp_nanos) {
         return Err(errors::new("the token has been expired"));
     }
@@ -1305,17 +1283,27 @@ mod tests {
             })
         };
 
-        // Invalid registered claim types must fail check_sig_with_retry (matching jwt.UnmarshalJSON).
+        // Invalid registered claim types (including JSON `null` for `aud`, `nbf`, `iat`, `exp`)
+        // must fail both `validate_and_normalize_jwt_claims` and `check_sig_with_retry`.
         for bad_payload in [
             json!({"sub": "alice", "aud": 123}),
             json!({"sub": "alice", "aud": ["ok", 123]}),
+            json!({"sub": "alice", "aud": null}),
             json!({"sub": "alice", "nbf": "garbage"}),
+            json!({"sub": "alice", "nbf": null}),
+            json!({"sub": "alice", "iat": null}),
+            json!({"sub": "alice", "exp": null}),
             json!({"sub": "alice", "jti": 1}),
             json!({"sub": 123}),
             json!({"iss": 123}),
             json!({"exp": 1e20}),
             json!({"iat": "-5"}),
         ] {
+            let mut map = bad_payload.as_object().unwrap().clone();
+            assert!(
+                validate_and_normalize_jwt_claims(&mut map).is_err(),
+                "payload {bad_payload} must be rejected by validate_and_normalize_jwt_claims"
+            );
             let tok = sign(bad_payload.clone());
             assert!(
                 jwks.check_sig_with_retry(&tok, 0).is_err(),
@@ -1323,18 +1311,20 @@ mod tests {
             );
         }
 
-        // Valid `aud` (string, array of strings, null) and `"sub": null` normalization to `""`.
+        // Valid `aud` (string or array of strings) and `"iss"/"sub"/"jti": null` normalization to `""`.
         let tok_sub_null = sign(json!({
+            "iss": null,
             "sub": null,
             "email": "alice@example.com",
             "aud": ["a", "b"],
-            "nbf": null,
             "jti": null,
             "iat": 1_700_000_000,
             "exp": 1_700_000_300,
         }));
         let claims = jwks.check_sig_with_retry(&tok_sub_null, 0).unwrap();
+        assert_eq!(claims["iss"], Value::String(String::new()));
         assert_eq!(claims["sub"], Value::String(String::new()));
+        assert_eq!(claims["jti"], Value::String(String::new()));
         let rec = UserRecord::new("%", "alice", PrivilegeType(0)).with_email("alice@example.com");
         let err = check_auth_token_claims_inner(
             &claims,
@@ -1344,6 +1334,56 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "Wrong 'sub': ");
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn jwks_accepts_unknown_crv_at_parse_time_and_rejects_at_verify_time() {
+        let secret = b"valid-sibling-signing-key-01234567";
+        let jwks_doc = json!({
+            "keys": [
+                {"kty": "EC", "kid": "weird", "alg": "ES256", "crv": "P-999", "x": "AA", "y": "AA"},
+                {"kty": "OKP", "kid": "weird2", "alg": "EdDSA", "crv": "foo", "x": "AA"},
+                {"kty": "EC", "kid": "weird-no-alg", "crv": "P-999", "x": "AA", "y": "AA"},
+                {"kty": "oct", "kid": "good", "alg": "HS256", "k": URL_SAFE_NO_PAD.encode(secret)}
+            ]
+        });
+        let path = write_temp_jwks("unknown_crv", &jwks_doc);
+        let jwks = JwksImpl::new();
+        jwks.set_filepath(path.to_string_lossy().as_ref());
+        // Matches jwx v2.0.21: unknown EC/OKP `crv` strings load cleanly alongside valid keys.
+        jwks.load().unwrap();
+
+        let tok_good = make_jwt(
+            json!({"alg": "HS256", "kid": "good"}),
+            json!({"sub": "alice"}),
+            |msg| {
+                let hk = hmac::Key::new(hmac::HMAC_SHA256, secret);
+                hmac::sign(&hk, msg).as_ref().to_vec()
+            },
+        );
+        assert_eq!(
+            jwks.check_sig_with_retry(&tok_good, 0).unwrap()["sub"],
+            "alice"
+        );
+
+        // Tokens targeting unknown-curve keys must be rejected at verify time.
+        for (alg, kid) in [
+            ("ES256", "weird"),
+            ("EdDSA", "weird2"),
+            ("ES256", "weird-no-alg"),
+        ] {
+            let tok_bad = make_jwt(
+                json!({"alg": alg, "kid": kid}),
+                json!({"sub": "alice"}),
+                |_| vec![0u8; 64],
+            );
+            assert!(
+                jwks.verify(tok_bad.as_bytes()).is_err(),
+                "token targeting unknown-curve key {kid} must fail verification"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -1370,9 +1410,10 @@ mod tests {
             json!({"keys": [good_key, {"kty": "RSA", "kid": "bad", "e": "AQAB"}]}),
             json!({"keys": [good_key, {"kty": "RSA", "kid": "bad", "n": "!!!", "e": "AQAB"}]}),
             json!({"keys": [good_key, {"kty": "EC", "kid": "bad", "crv": "P-256", "x": "AAAA"}]}),
-            json!({"keys": [good_key, {"kty": "EC", "kid": "bad", "crv": "P-999", "x": "AAAA", "y": "BBBB"}]}),
+            json!({"keys": [good_key, {"kty": "EC", "kid": "bad", "x": "AAAA", "y": "BBBB"}]}),
+            json!({"keys": [good_key, {"kty": "EC", "kid": "bad", "crv": 123, "x": "AAAA", "y": "BBBB"}]}),
             json!({"keys": [good_key, {"kty": "OKP", "kid": "bad", "crv": "Ed25519"}]}),
-            json!({"keys": [good_key, {"kty": "OKP", "kid": "bad", "crv": "BadCurve", "x": "AAAA"}]}),
+            json!({"keys": [good_key, {"kty": "OKP", "kid": "bad", "crv": null, "x": "AAAA"}]}),
             json!({"keys": [good_key, {"kty": "oct", "kid": "bad", "alg": "HS256"}]}),
             json!({"keys": [good_key, {"kty": "oct", "kid": "bad", "alg": "HS256", "k": "!!!"}]}),
         ] {
