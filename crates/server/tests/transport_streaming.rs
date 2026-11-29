@@ -430,7 +430,7 @@ async fn set_finish_func_cancels_write_result_set_via_finish_result_set_and_clea
 }
 
 #[tokio::test]
-async fn cursor_fetch_returns_d031_blocked_stub_error() {
+async fn cursor_fetch_on_non_cursor_resultset_returns_error() {
     let (server_io, _client_io) = tokio::io::duplex(4096);
     let mut cc = ClientConn::new(204);
     cc.set_conn(BufferedReadConn::new(server_io));
@@ -443,8 +443,11 @@ async fn cursor_fetch_returns_d031_blocked_stub_error() {
         .write_result_set(&mut rs, true, mysql::ServerStatusCursorExists, 10, None)
         .await;
     assert!(!retryable);
-    let err = res.expect_err("cursor fetch must return blocked stub error");
-    assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D03.1"));
+    let err = res.expect_err("cursor fetch on non-CursorResultSet must error");
+    assert!(
+        err.to_string().contains("this cursor is not a resultSet"),
+        "got: {err}"
+    );
 }
 
 enum NextBehavior {

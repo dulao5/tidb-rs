@@ -103,12 +103,12 @@ pub struct ClientConn {
     buf_read_conn: Option<Arc<BufferedReadConn>>,
     server: Option<Arc<Server>>,
     capability: u32,
-    connection_id: u64,
+    pub(crate) connection_id: u64,
     user: String,
     dbname: String,
     salt: [u8; 20],
     last_packet: Vec<u8>,
-    ctx: Option<Box<dyn QueryCtx>>,
+    pub(crate) ctx: Option<Box<dyn QueryCtx>>,
     attrs: HashMap<String, String>,
     peer_host: String,
     peer_port: String,
@@ -122,8 +122,8 @@ pub struct ClientConn {
     socket_cred_uid: Option<u32>,
     pp_enabled: bool,
     tls_state: Option<Arc<TlsConnectionState>>,
-    rs_encoder: Option<ResultEncoder>,
-    input_decoder: Option<InputDecoder>,
+    pub(crate) rs_encoder: Option<ResultEncoder>,
+    pub(crate) input_decoder: Option<InputDecoder>,
     /// Per-statement cancellation token checked at packet boundaries during streaming writes.
     finish_cancel: Option<Arc<ChildToken>>,
     /// Per-connection shutdown token attached to `PacketIO` for `KILL CONNECTION`.
@@ -1737,7 +1737,7 @@ impl ClientConn {
     /// Dispatches one MySQL protocol command packet (`data[0]` = `COM_*` opcode), acquiring an
     /// admission token, refreshing `InputDecoder` for non-UTF-8 charsets, updating `ProcessInfo`,
     /// and resetting `SqlKiller` and packet counters on exit.
-    // go: clientConn.dispatch L2 (prepared/cursor COM_STMT_* commands land in Part 2d; omits pprof/TopSQL/OpenTracing)
+    // go: clientConn.dispatch L2 (omits pprof/TopSQL/OpenTracing)
     pub async fn dispatch(&mut self, data: &[u8]) -> Result<(), Error> {
         let now_instant = Instant::now();
         let now_sys = SystemTime::now();
@@ -1786,7 +1786,7 @@ impl ClientConn {
         // commands (#187, #582): never substitute U+FFFD or fall back to raw bytes on decode error.
         let text_res = if matches!(
             cmd,
-            mysql::ComInitDB | mysql::ComQuery | mysql::ComFieldList
+            mysql::ComInitDB | mysql::ComQuery | mysql::ComFieldList | mysql::ComStmtPrepare
         ) {
             self.init_input_encoder();
             match self.input_decoder.as_ref() {
@@ -1849,15 +1849,13 @@ impl ClientConn {
                         }
                     }
                     mysql::ComChangeUser => self.handle_change_user(payload).await,
-                    mysql::ComStmtPrepare
-                    | mysql::ComStmtExecute
-                    | mysql::ComStmtFetch
-                    | mysql::ComStmtClose
-                    | mysql::ComStmtReset
-                    | mysql::ComStmtSendLongData => {
-                        Err(tidb_base::blocked::blocked("D03.1", "COM_STMT_* (Part 2d)"))
-                    }
+                    mysql::ComStmtPrepare => self.handle_stmt_prepare(&data_str).await,
+                    mysql::ComStmtExecute => self.handle_stmt_execute(payload).await,
+                    mysql::ComStmtSendLongData => self.handle_stmt_send_long_data(payload),
+                    mysql::ComStmtClose => self.handle_stmt_close(payload).await,
+                    mysql::ComStmtReset => self.handle_stmt_reset(payload).await,
                     mysql::ComSetOption => self.handle_set_option(payload).await,
+                    mysql::ComStmtFetch => self.handle_stmt_fetch(payload).await,
                     mysql::ComResetConnection => self.handle_reset_connection().await,
                     _ => Err(terror::ClassServer.synthesize(
                         errno::ErrUnknown,
@@ -2032,6 +2030,9 @@ impl ClientConn {
                 &[],
                 vec![Arg::go_string(e.get_msg())],
             )
+        } else if e.is_normalized() && e.rfc_code().starts_with("mysql:") {
+            let code = u16::try_from(e.code()).unwrap_or(mysql::ErrUnknown);
+            mysql::new_errf(code, "%s", &[], vec![Arg::go_string(e.get_msg())])
         } else if e.is_normalized() {
             terror::to_sql_error(e)
         } else {
@@ -2369,20 +2370,15 @@ impl ClientConn {
     /// Wraps execution in [`tidb_base::panic_guard::catch_unwind_future`] matching Go's
     /// `defer recover()`: catches only the 4 runtime kill/OOM codes (`1317`/`3024`/`8175`/`8176`),
     /// logs Go's exact `ERROR "write query result panic"`, and rethrows all other panics.
-    // go: clientConn.writeResultSet L2 (cursor branch is a D03.1 Part 2d stub; catches 4 runtime codes via catch_unwind_future and logs Go panic line)
+    // go: clientConn.writeResultSet L2 (catches 4 runtime codes via catch_unwind_future and logs Go panic line)
     pub async fn write_result_set(
         &mut self,
         rs: &mut dyn driver::ResultSet,
         binary: bool,
         server_status: u16,
-        _fetch_size: usize,
+        fetch_size: usize,
         mut stmt_detail: Option<&mut StmtExecDetails>,
     ) -> (bool, Result<(), Error>) {
-        if mysql::has_cursor_exists_flag(server_status) {
-            let err = tidb_base::blocked::blocked("D03.1", "cursor fetch (Part 2d)");
-            return (false, Err(err));
-        }
-
         self.init_result_encoder();
 
         let finish_tok = self
@@ -2404,6 +2400,24 @@ impl ClientConn {
         });
 
         let fut_res = tidb_base::panic_guard::catch_unwind_future(async {
+            if mysql::has_cursor_exists_flag(server_status) {
+                let Some(crs) = rs.as_cursor_mut() else {
+                    return (false, Err(errors::new("this cursor is not a resultSet")));
+                };
+                if let Err(err) = self
+                    .write_chunks_with_fetch_size_with_cancel(
+                        crs,
+                        server_status,
+                        fetch_size,
+                        stmt_detail.as_deref_mut(),
+                        Some(&finish_tok),
+                    )
+                    .await
+                {
+                    return (false, Err(err));
+                }
+                return (false, self.flush(stmt_detail).await);
+            }
             let (retryable, res) = self
                 .write_chunks_with_cancel(
                     rs,
@@ -2614,6 +2628,114 @@ impl ClientConn {
                 .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
         }
         (false, Ok(()))
+    }
+
+    /// Writes up to `fetch_size` binary-protocol rows from a server-side [`crate::cursor::CursorResultSet`]
+    /// and emits the terminating EOF packet (`SERVER_STATUS_CURSOR_EXISTS` while rows remain, or
+    /// `SERVER_STATUS_LAST_ROW_SEND` once exhausted), matching Go `conn.go:2511-2569`.
+    // go: clientConn.writeChunksWithFetchSize L1
+    pub async fn write_chunks_with_fetch_size(
+        &mut self,
+        rs: &mut dyn crate::cursor::CursorResultSet,
+        server_status: u16,
+        fetch_size: usize,
+        stmt_detail: Option<&mut StmtExecDetails>,
+    ) -> Result<(), Error> {
+        self.write_chunks_with_fetch_size_with_cancel(
+            rs,
+            server_status,
+            fetch_size,
+            stmt_detail,
+            None,
+        )
+        .await
+    }
+
+    // glue: shared cursor fetch streaming body checking finish_tok / kill signal at row boundaries
+    async fn write_chunks_with_fetch_size_with_cancel(
+        &mut self,
+        rs: &mut dyn crate::cursor::CursorResultSet,
+        mut server_status: u16,
+        fetch_size: usize,
+        mut stmt_detail: Option<&mut StmtExecDetails>,
+        finish_tok: Option<&ChildToken>,
+    ) -> Result<(), Error> {
+        let mut data = Vec::with_capacity(1024);
+        data.resize(4, 0);
+        let start = stmt_detail.as_ref().map(|_| Instant::now());
+
+        let columns: Vec<Info> = {
+            let Some(ctx) = self.ctx.as_deref() else {
+                return Err(errors::new("clientConn has no QueryCtx"));
+            };
+            rs.columns(ctx)?.to_vec()
+        };
+
+        let mut sent = 0usize;
+        while sent < fetch_size {
+            self.check_kill_boundary(finish_tok)?;
+            let has_row = {
+                let Some(ctx) = self.ctx.as_deref_mut() else {
+                    return Err(errors::new("clientConn has no QueryCtx"));
+                };
+                rs.get_row_iterator().current(ctx).await
+            };
+            if !has_row {
+                break;
+            }
+            data.truncate(4);
+            {
+                let row = rs.get_row_iterator().current_row();
+                let enc = self.rs_encoder.as_mut();
+                dump_binary_row(&mut data, &columns, &row, enc)?;
+            }
+            self.write_packet(&mut data).await?;
+            {
+                let Some(ctx) = self.ctx.as_deref_mut() else {
+                    return Err(errors::new("clientConn has no QueryCtx"));
+                };
+                rs.get_row_iterator().next(ctx).await;
+            }
+            sent += 1;
+        }
+        if let Some(err) = rs.get_row_iterator().error() {
+            return Err(err.clone());
+        }
+
+        // Tell the client COM_STMT_FETCH has finished by setting proper serverStatus.
+        let at_end = {
+            let Some(ctx) = self.ctx.as_deref_mut() else {
+                return Err(errors::new("clientConn has no QueryCtx"));
+            };
+            !rs.get_row_iterator().current(ctx).await
+        };
+        if let Some(err) = rs.get_row_iterator().error() {
+            return Err(err.clone());
+        }
+        if at_end {
+            server_status &= !mysql::ServerStatusCursorExists;
+            server_status |= mysql::ServerStatusLastRowSend;
+        }
+
+        // Don't include the time consumed by `on_fetch_returned()` in `WriteSQLRespDuration`.
+        if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start) {
+            detail.write_sql_resp_duration = detail
+                .write_sql_resp_duration
+                .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
+        }
+
+        rs.on_fetch_returned();
+
+        let start = stmt_detail.as_ref().map(|_| Instant::now());
+        let res = self
+            .write_eof(server_status, stmt_detail.as_deref_mut())
+            .await;
+        if let (Some(detail), Some(s)) = (stmt_detail, start) {
+            detail.write_sql_resp_duration = detail
+                .write_sql_resp_duration
+                .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
+        }
+        res
     }
 
     /// Handles `COM_CHANGE_USER` (`0x11`): parses credentials, skips the 2-byte charset without
@@ -3147,7 +3269,7 @@ impl<'a> GetLastStmtInConn<'a> {
     }
 
     /// Formats the connection's last command packet for redacted logging.
-    // go: getLastStmtInConn.String L2 (preparedStmt2String expands in Part 2d with TiDBStatement)
+    // go: getLastStmtInConn.String L1
     pub fn format(&self) -> String {
         if self.cc.last_packet.is_empty() {
             return String::new();
@@ -3182,8 +3304,7 @@ impl<'a> GetLastStmtInConn<'a> {
             }
             mysql::ComStmtExecute | mysql::ComStmtFetch if data.len() >= 4 => {
                 let stmt_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let cmd_str = mysql::Command2Str.get(&cmd).copied().unwrap_or("Stmt");
-                format!("{cmd_str} {stmt_id}")
+                tidb_executor::adapter::format_sql(&self.cc.prepared_stmt_to_string(stmt_id))
             }
             mysql::ComStmtClose | mysql::ComStmtReset if data.len() >= 4 => {
                 let stmt_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);

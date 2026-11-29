@@ -263,7 +263,10 @@ mod tests {
         String::from_utf8(bytes).expect("hash_crypt output is ASCII")
     }
 
-    struct TestDriver(Arc<PrivHandle>);
+    struct TestDriver(
+        Arc<PrivHandle>,
+        Arc<tidb_infoschema::infoschema_v2::InfoSchemaV2>,
+    );
 
     #[async_trait]
     impl IDriver for TestDriver {
@@ -276,6 +279,7 @@ mod tests {
             tls_state: Option<Arc<TlsConnectionState>>,
         ) -> Result<Box<dyn QueryCtx>, tidb_base::Error> {
             let mut se = Session::new(Dialect::MySQL, Box::new(TestGlobalAccessor));
+            se.set_domain_info_schema(Arc::clone(&self.1));
             se.vars_mut().tls_connection_state = tls_state;
             se.set_collation(i32::from(collation))?;
             se.set_client_capability(capability);
@@ -413,7 +417,7 @@ mod tests {
         u16::from_le_bytes([pkt[1], pkt[2]])
     }
 
-    fn test_driver_with_privileges() -> Arc<dyn IDriver> {
+    async fn test_driver_with_privileges() -> Arc<dyn IDriver> {
         let mut mp = MySQLPrivilege::new();
         let mut add = |u: &str, plugin: &str, auth_str: String, locked: bool, expired: bool| {
             let mut rec = UserRecord::new("%", u, mysql::SelectPriv | mysql::SuperPriv);
@@ -459,7 +463,12 @@ mod tests {
             false,
         );
         let handle = Arc::new(PrivHandle::new(mp));
-        Arc::new(TestDriver(handle))
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is = Arc::new(b.build(1).await);
+        Arc::new(TestDriver(handle, is))
     }
 
     #[derive(Debug)]
@@ -514,7 +523,7 @@ mod tests {
         assert!(auto_reload);
         assert!(tls_cfg.is_some());
 
-        let driver = test_driver_with_privileges();
+        let driver = test_driver_with_privileges().await;
         let session_mgr = ServerSessionManager::new_standalone();
         let srv = Server::new(driver, Arc::clone(&session_mgr), tls_cfg);
 
@@ -793,10 +802,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    // Ensure the server & any active client connections are torn down even if an assertion
+    // panics, so sibling tests (e.g. `serves_metrics_status_and_404`) never see leaked conns.
+    struct ServerCleanup {
+        stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        session_mgr: Arc<ServerSessionManager>,
+    }
+    impl Drop for ServerCleanup {
+        fn drop(&mut self) {
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            self.session_mgr.kill_all_connections();
+        }
+    }
+
+    async fn poll_until<T>(mut f: impl FnMut() -> Option<T>, desc: &str) -> T {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("timed out waiting for {desc}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test]
     async fn server_engine_resyncs_conn_control_across_change_user_and_reset_connection() {
         let _guard = crate::status::tests::STATUS_SERVER_LOCK.lock().await;
-        let driver = test_driver_with_privileges();
+        let driver = test_driver_with_privileges().await;
         let session_mgr = ServerSessionManager::new_standalone();
         let srv = Server::new(driver, Arc::clone(&session_mgr), None);
 
@@ -813,37 +850,10 @@ mod tests {
             .await;
         });
 
-        // Ensure the server & any active client connections are torn down even if an assertion
-        // panics, so sibling tests (e.g. `serves_metrics_status_and_404`) never see leaked conns.
-        struct ServerCleanup {
-            stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
-            session_mgr: Arc<ServerSessionManager>,
-        }
-        impl Drop for ServerCleanup {
-            fn drop(&mut self) {
-                if let Some(tx) = self.stop_tx.take() {
-                    let _ = tx.send(());
-                }
-                self.session_mgr.kill_all_connections();
-            }
-        }
         let mut cleanup = ServerCleanup {
             stop_tx: Some(stop_tx),
             session_mgr: Arc::clone(&session_mgr),
         };
-
-        async fn poll_until<T>(mut f: impl FnMut() -> Option<T>, desc: &str) -> T {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                if let Some(v) = f() {
-                    return v;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    panic!("timed out waiting for {desc}");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        }
 
         let base_caps = mysql::ClientProtocol41
             | mysql::ClientSecureConnection
@@ -982,5 +992,314 @@ mod tests {
         drop(cleanup);
         drop(rt);
         assert!(eof_res.is_err(), "expected EOF after KILL CONNECTION");
+    }
+
+    #[tokio::test]
+    async fn server_engine_part2d_prepared_statements_and_cursors_end_to_end() {
+        let _guard = crate::status::tests::STATUS_SERVER_LOCK.lock().await;
+        let driver = test_driver_with_privileges().await;
+        let session_mgr = ServerSessionManager::new_standalone();
+        let srv = Server::new(driver, Arc::clone(&session_mgr), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig::default()).unwrap();
+        let pool = rt.pool().clone();
+        let mgr_for_srv = Arc::clone(&session_mgr);
+        let srv_task = tokio::spawn(async move {
+            let _ = serve(Some(listener), None, srv, mgr_for_srv, pool, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+        let mut cleanup = ServerCleanup {
+            stop_tx: Some(stop_tx),
+            session_mgr: Arc::clone(&session_mgr),
+        };
+
+        let base_caps = mysql::ClientProtocol41
+            | mysql::ClientSecureConnection
+            | mysql::ClientPluginAuth
+            | mysql::ClientLongPassword
+            | mysql::ClientDeprecateEOF;
+
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let (seq, greeting) = read_pkt(&mut c).await;
+        assert_eq!(seq, 0);
+        let salt = extract_salt(&greeting);
+        let auth = native_scramble(&salt, "s3cr3t");
+        let resp = build_handshake_resp(
+            base_caps,
+            "alice",
+            &auth,
+            None,
+            Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
+        );
+        write_pkt(&mut c, 1, &resp).await;
+        let (_seq, ok) = read_pkt(&mut c).await;
+        assert_eq!(ok[0], mysql::OKHeader);
+
+        // 1. Strict SQL text decoding rejects invalid UTF-8 in COM_STMT_PREPARE (matching COM_QUERY).
+        let mut bad_prep = vec![mysql::ComStmtPrepare];
+        bad_prep.extend_from_slice(&[0xff, 0xfe]);
+        write_pkt(&mut c, 0, &bad_prep).await;
+        let (_, bad_err) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&bad_err), 1105);
+
+        // 2. COM_STMT_PREPARE ("SELECT ? + 1") -> COM_STMT_PREPARE_OK + param meta + col meta.
+        let mut prep_add = vec![mysql::ComStmtPrepare];
+        prep_add.extend_from_slice(b"SELECT ? + 1");
+        write_pkt(&mut c, 0, &prep_add).await;
+        let (_, hdr) = read_pkt(&mut c).await;
+        assert_eq!(hdr[0], 0);
+        let stmt_add = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+        let num_cols = u16::from_le_bytes([hdr[5], hdr[6]]);
+        let num_params = u16::from_le_bytes([hdr[7], hdr[8]]);
+        assert_eq!((num_cols, num_params), (1, 1));
+        let _ = read_pkt(&mut c).await; // param def
+        let _ = read_pkt(&mut c).await; // col def
+
+        // 3. Standard COM_STMT_EXECUTE: NEW_PARAMS_BOUND_FLAG=1 (? = 41), then 0 (? = 99).
+        let build_exec =
+            |stmt_id: u32, flags: u8, null_bitmap: &[u8], new_bound: Option<(&[u8], &[u8])>| {
+                let mut p = Vec::new();
+                p.push(mysql::ComStmtExecute);
+                p.extend_from_slice(&stmt_id.to_le_bytes());
+                p.push(flags);
+                p.extend_from_slice(&1u32.to_le_bytes());
+                p.extend_from_slice(null_bitmap);
+                if let Some((types, vals)) = new_bound {
+                    if types.is_empty() {
+                        p.push(0);
+                    } else {
+                        p.push(1);
+                        p.extend_from_slice(types);
+                    }
+                    p.extend_from_slice(vals);
+                }
+                p
+            };
+
+        write_pkt(
+            &mut c,
+            0,
+            &build_exec(
+                stmt_add,
+                0,
+                &[0x00],
+                Some((&[mysql::TypeLonglong, 0x00], &41i64.to_le_bytes())),
+            ),
+        )
+        .await;
+        let (_, col_cnt) = read_pkt(&mut c).await;
+        assert_eq!(col_cnt, vec![1]);
+        let _ = read_pkt(&mut c).await;
+        let (_, row1) = read_pkt(&mut c).await;
+        let (_, eof1) = read_pkt(&mut c).await;
+        assert_eq!(i64::from_le_bytes(row1[2..10].try_into().unwrap()), 42);
+        assert_eq!(eof1[0], mysql::EOFHeader);
+
+        // Reuse bound parameter type (NEW_PARAMS_BOUND_FLAG = 0) with ? = 99 -> 100.
+        write_pkt(
+            &mut c,
+            0,
+            &build_exec(stmt_add, 0, &[0x00], Some((&[], &99i64.to_le_bytes()))),
+        )
+        .await;
+        let _ = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+        let (_, row2) = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+        assert_eq!(i64::from_le_bytes(row2[2..10].try_into().unwrap()), 100);
+
+        // 4. COM_STMT_SEND_LONG_DATA (concat + empty chunk + RESET).
+        let mut prep_echo = vec![mysql::ComStmtPrepare];
+        prep_echo.extend_from_slice(b"SELECT ?");
+        write_pkt(&mut c, 0, &prep_echo).await;
+        let (_, hdr_e) = read_pkt(&mut c).await;
+        assert_eq!(hdr_e[0], 0);
+        let stmt_echo = u32::from_le_bytes([hdr_e[1], hdr_e[2], hdr_e[3], hdr_e[4]]);
+        let _ = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+
+        let build_long_data = |stmt_id: u32, param_id: u16, payload: &[u8]| {
+            let mut p = Vec::with_capacity(7 + payload.len());
+            p.push(mysql::ComStmtSendLongData);
+            p.extend_from_slice(&stmt_id.to_le_bytes());
+            p.extend_from_slice(&param_id.to_le_bytes());
+            p.extend_from_slice(payload);
+            p
+        };
+
+        write_pkt(&mut c, 0, &build_long_data(stmt_echo, 0, b"hel")).await;
+        write_pkt(&mut c, 0, &build_long_data(stmt_echo, 0, b"lo")).await;
+        write_pkt(
+            &mut c,
+            0,
+            &build_exec(
+                stmt_echo,
+                0,
+                &[0x00],
+                Some((&[mysql::TypeVarString, 0x00], &[])),
+            ),
+        )
+        .await;
+        let _ = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+        let (_, row_ld) = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+        assert_eq!(&row_ld[2..], b"\x05hello");
+
+        // Send long data then COM_STMT_RESET -> bound long data is cleared (next NULL param yields SQL NULL).
+        write_pkt(&mut c, 0, &build_long_data(stmt_echo, 0, b"stale")).await;
+        let mut reset_pkt = vec![mysql::ComStmtReset];
+        reset_pkt.extend_from_slice(&stmt_echo.to_le_bytes());
+        write_pkt(&mut c, 0, &reset_pkt).await;
+        let (_, ok_reset) = read_pkt(&mut c).await;
+        assert_eq!(ok_reset[0], mysql::OKHeader);
+
+        write_pkt(
+            &mut c,
+            0,
+            &build_exec(
+                stmt_echo,
+                0,
+                &[0x01],
+                Some((&[mysql::TypeVarString, 0x00], &[])),
+            ),
+        )
+        .await;
+        let _ = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+        let (_, row_null) = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+        assert_ne!(
+            row_null[1] & 0x04,
+            0,
+            "COM_STMT_RESET must clear bound long data so NULL bitmap yields SQL NULL"
+        );
+
+        // 5. CURSOR_TYPE_READ_ONLY + COM_STMT_FETCH (CURSOR_EXISTS -> LAST_ROW_SEND) + COM_STMT_RESET.
+        write_pkt(
+            &mut c,
+            0,
+            &build_exec(
+                stmt_add,
+                mysql::CursorTypeReadOnly as u8,
+                &[0x00],
+                Some((&[mysql::TypeLonglong, 0x00], &500i64.to_le_bytes())),
+            ),
+        )
+        .await;
+        let (_, ccnt) = read_pkt(&mut c).await;
+        assert_eq!(ccnt, vec![1]);
+        let _ = read_pkt(&mut c).await;
+        let (_, eof_cur0) = read_pkt(&mut c).await;
+        assert_eq!(eof_cur0[0], mysql::EOFHeader);
+        let status_cur0 = u16::from_le_bytes([eof_cur0[3], eof_cur0[4]]);
+        assert_ne!(status_cur0 & mysql::ServerStatusCursorExists, 0);
+
+        let build_fetch = |stmt_id: u32, fetch_size: u32| {
+            let mut p = Vec::with_capacity(9);
+            p.push(mysql::ComStmtFetch);
+            p.extend_from_slice(&stmt_id.to_le_bytes());
+            p.extend_from_slice(&fetch_size.to_le_bytes());
+            p
+        };
+
+        // Fetch 0 rows: cursor stays open with SERVER_STATUS_CURSOR_EXISTS set.
+        write_pkt(&mut c, 0, &build_fetch(stmt_add, 0)).await;
+        let (_, eof_cur1) = read_pkt(&mut c).await;
+        let status_cur1 = u16::from_le_bytes([eof_cur1[3], eof_cur1[4]]);
+        assert_ne!(status_cur1 & mysql::ServerStatusCursorExists, 0);
+        assert_eq!(status_cur1 & mysql::ServerStatusLastRowSend, 0);
+
+        // Fetch remaining row: transitions CURSOR_EXISTS -> LAST_ROW_SEND.
+        write_pkt(&mut c, 0, &build_fetch(stmt_add, 10)).await;
+        let (_, row_cur) = read_pkt(&mut c).await;
+        let (_, eof_cur2) = read_pkt(&mut c).await;
+        assert_eq!(i64::from_le_bytes(row_cur[2..10].try_into().unwrap()), 501);
+        let status_cur2 = u16::from_le_bytes([eof_cur2[3], eof_cur2[4]]);
+        assert_eq!(status_cur2 & mysql::ServerStatusCursorExists, 0);
+        assert_ne!(status_cur2 & mysql::ServerStatusLastRowSend, 0);
+
+        // Re-open cursor and verify COM_STMT_RESET closes it (subsequent COM_STMT_FETCH -> 1326).
+        write_pkt(
+            &mut c,
+            0,
+            &build_exec(
+                stmt_add,
+                mysql::CursorTypeReadOnly as u8,
+                &[0x00],
+                Some((&[], &7i64.to_le_bytes())),
+            ),
+        )
+        .await;
+        let _ = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+        let _ = read_pkt(&mut c).await;
+
+        let mut reset_add = vec![mysql::ComStmtReset];
+        reset_add.extend_from_slice(&stmt_add.to_le_bytes());
+        write_pkt(&mut c, 0, &reset_add).await;
+        let (_, ok_reset_add) = read_pkt(&mut c).await;
+        assert_eq!(ok_reset_add[0], mysql::OKHeader);
+
+        write_pkt(&mut c, 0, &build_fetch(stmt_add, 1)).await;
+        let (_, err_closed_cur) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&err_closed_cur), 1326);
+
+        // 6. COM_STMT_CLOSE removes statement silently -> next EXECUTE returns 1243.
+        let mut close_add = vec![mysql::ComStmtClose];
+        close_add.extend_from_slice(&stmt_add.to_le_bytes());
+        write_pkt(&mut c, 0, &close_add).await;
+        write_pkt(
+            &mut c,
+            0,
+            &build_exec(stmt_add, 0, &[0x00], Some((&[], &1i64.to_le_bytes()))),
+        )
+        .await;
+        let (_, err_1243) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&err_1243), 1243);
+
+        // Unknown stmt_id directly returns MySQL error 1243.
+        write_pkt(&mut c, 0, &build_exec(999_999, 0, &[], None)).await;
+        let (_, err_unknown) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&err_unknown), 1243);
+
+        // 7. COM_RESET_CONNECTION clears remaining prepared statements (`stmt_echo` -> 1243).
+        write_pkt(&mut c, 0, &[mysql::ComResetConnection]).await;
+        let (_, ok_conn_reset) = read_pkt(&mut c).await;
+        assert_eq!(ok_conn_reset[0], mysql::OKHeader);
+
+        write_pkt(
+            &mut c,
+            0,
+            &build_exec(
+                stmt_echo,
+                0,
+                &[0x00],
+                Some((&[mysql::TypeLonglong, 0x00], &1i64.to_le_bytes())),
+            ),
+        )
+        .await;
+        let (_, err_after_reset) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&err_after_reset), 1243);
+
+        write_pkt(&mut c, 0, &[mysql::ComQuit]).await;
+        drop(c);
+
+        if let Some(tx) = cleanup.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = srv_task.await;
+        poll_until(
+            || session_mgr.show_process_list().is_empty().then_some(()),
+            "empty processlist after Part 2d teardown",
+        )
+        .await;
+        drop(cleanup);
+        drop(rt);
     }
 }

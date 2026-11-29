@@ -36,6 +36,7 @@ fn exposition_matches_go_definitions() {
     observe_query_rpc_count("general", "", 3.0);
     observe_query_processed_keys("general", "", 128.0);
     critical_error_inc();
+    prepared_stmts_set(2);
     server_event_kill();
     command_finished(0x17, StmtType::Select, Duration::from_millis(1), None);
     token_released();
@@ -73,6 +74,7 @@ fn exposition_matches_go_definitions() {
         r#"tidb_server_query_statement_rpc_count_count{db="",sql_type="general"} 1"#,
         r#"tidb_server_query_statement_processed_keys_count{db="",sql_type="general"} 1"#,
         "tidb_server_critical_error_total 1",
+        "tidb_server_prepared_stmts 2",
     ] {
         assert!(text.contains(want), "missing {want}\n{text}");
     }

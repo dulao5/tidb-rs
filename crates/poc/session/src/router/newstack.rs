@@ -338,6 +338,14 @@ impl NewStack for NewSession {
         self.ctx.session_mut()
     }
 
+    fn tidb_ctx(&self) -> Option<&TiDBContext> {
+        Some(&self.ctx)
+    }
+
+    fn tidb_ctx_mut(&mut self) -> Option<&mut TiDBContext> {
+        Some(&mut self.ctx)
+    }
+
     fn info_schema_version(&self) -> Option<i64> {
         self.domain.as_ref()?;
         Some(
@@ -361,6 +369,15 @@ impl NewStack for NewSession {
 
     fn ts_guards(&self) -> Option<Arc<Mutex<Vec<StartTsGuard>>>> {
         Some(Arc::clone(&self.ts_guards))
+    }
+
+    fn can_prepare(&self) -> bool {
+        self.ctx
+            .session()
+            .sctx()
+            .get_domain_info_schema()
+            .schema_meta_version()
+            > 0
     }
 
     fn execute_streaming<'a>(
@@ -443,6 +460,24 @@ impl NewStack for NewSession {
                 .execute_prepared_stmt(stmt_id, args)
                 .await?;
             self.write_result(rs, true).await
+        })
+    }
+
+    fn execute_prepared_streaming<'a>(
+        &'a mut self,
+        stmt_id: u32,
+        args: Vec<tidb_types::datum::Datum>,
+    ) -> BoxFut<'a, Result<Option<ResultSet>, Error>> {
+        Box::pin(async move {
+            let Some(rs) = self
+                .ctx
+                .session_mut()
+                .execute_prepared_stmt(stmt_id, args)
+                .await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(ResultSet::new(rs)))
         })
     }
 

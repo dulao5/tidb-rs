@@ -177,6 +177,14 @@ pub trait NewStack: Send {
     fn session(&self) -> &tidb_session::Session;
     /// The new session, for writing (sync, checkpoint restore).
     fn session_mut(&mut self) -> &mut tidb_session::Session;
+    /// Borrows the embedded `TiDBContext` when backed by `NewSession`.
+    fn tidb_ctx(&self) -> Option<&tidb_server::driver_tidb::TiDBContext> {
+        None
+    }
+    /// Mutably borrows the embedded `TiDBContext` when backed by `NewSession`.
+    fn tidb_ctx_mut(&mut self) -> Option<&mut tidb_server::driver_tidb::TiDBContext> {
+        None
+    }
     /// The version of the InfoSchema the new stack would plan with, `None` while it has none.
     fn info_schema_version(&self) -> Option<i64>;
     /// A command starts: take the domain's newest InfoSchema. The version compared in step 0
@@ -218,6 +226,11 @@ pub trait NewStack: Send {
     ) -> Option<std::sync::Arc<parking_lot::Mutex<Vec<poc_domain::StartTsGuard>>>> {
         None
     }
+    /// Whether prepared statements can be compiled on this new stack without hitting an
+    /// uninitialized `schema_version == 0` guard in `new_plan_cache_key`.
+    fn can_prepare(&self) -> bool {
+        true
+    }
     /// `COM_STMT_PREPARE` of `sql` (Go's `PrepareStmt` parses the text itself).
     fn prepare<'a>(&'a mut self, sql: &'a str) -> BoxFut<'a, Result<NewPrepared, Error>>;
     /// `COM_STMT_EXECUTE` of statement `stmt_id` (the new session's id). `raw` is the
@@ -229,6 +242,21 @@ pub trait NewStack: Send {
         params: &'a [Param],
         raw: &'a RawParams,
     ) -> BoxFut<'a, Result<Response, Error>>;
+    /// Streaming `COM_STMT_EXECUTE` for `tidb-server`'s `ClientConn::write_result_set` /
+    /// cursor fetch path: executes on the single embedded `TiDBContext` and yields the live
+    /// `ResultSet` without buffering rows into `ResultPackets`.
+    fn execute_prepared_streaming<'a>(
+        &'a mut self,
+        stmt_id: u32,
+        args: Vec<tidb_types::datum::Datum>,
+    ) -> BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>> {
+        let _ = (stmt_id, args);
+        Box::pin(async {
+            Err(tidb_base::errors::new(
+                "streaming prepared execution not implemented on this NewStack",
+            ))
+        })
+    }
     /// The new session's count of statements whose executors were built and opened (plan
     /// §4.3: a `Blocked` after that is a bug).
     fn executed_stmts(&self) -> u64 {
@@ -395,8 +423,26 @@ enum NewOp<'a> {
     Query(ast::Stmt, &'a str),
     /// `COM_QUERY` (streaming `tidb-server` path).
     QueryStreaming(tidb_server::driver::QueryStmt),
-    /// `COM_STMT_EXECUTE` of the new session's statement.
+    /// `COM_STMT_EXECUTE` of the new session's statement (buffered).
     Execute(u32, &'a [Param], &'a RawParams),
+    /// `COM_STMT_EXECUTE` of the new session's statement (streaming `tidb-server` path).
+    ExecuteStreaming(u32, Vec<tidb_types::datum::Datum>),
+}
+
+/// Prepared-execution parameter source shared by buffered [`Router::execute`] and streaming
+/// [`Router::try_execute_prepared_streaming`].
+enum ExecParams<'a> {
+    Poc(Vec<Param>, &'a RawParams),
+    Datums(Vec<tidb_types::datum::Datum>),
+}
+
+impl ExecParams<'_> {
+    fn into_poc_params(self) -> Result<Vec<Param>, SqlError> {
+        match self {
+            ExecParams::Poc(params, _) => Ok(params),
+            ExecParams::Datums(datums) => crate::server_driver::datums_to_params(&datums),
+        }
+    }
 }
 
 /// Unified outcome of [`Router::try_new_core`].
@@ -1248,6 +1294,16 @@ impl Router {
                 .execute_prepared(id, params, raw)
                 .await
                 .map(NewExecOutcome::Buffered),
+            NewOp::ExecuteStreaming(id, args) => {
+                let guards = self.new.ts_guards().map(newstack::ClearGuards);
+                match self.new.execute_prepared_streaming(id, args).await {
+                    Ok(rs) => Ok(NewExecOutcome::Streaming(rs, guards)),
+                    Err(e) => {
+                        drop(guards);
+                        Err(e)
+                    }
+                }
+            }
         };
         match r {
             Ok(NewExecOutcome::Buffered(resp)) => {
@@ -1314,23 +1370,7 @@ impl Router {
         }
     }
 
-    /// Buffered wrapper around [`Self::try_new_core`] for `COM_STMT_EXECUTE`.
-    async fn try_new(
-        &mut self,
-        poc: &mut dyn PocEngine,
-        op: NewOp<'_>,
-        fallback: bool,
-    ) -> Result<Result<Response, SqlError>, NotRun> {
-        match self.try_new_core(poc, op, fallback).await? {
-            Ok(NewExecOutcome::Buffered(resp)) => Ok(Ok(resp)),
-            Ok(NewExecOutcome::Streaming(..)) => {
-                unreachable!("try_new only dispatches buffered ops")
-            }
-            Err(e) => Ok(Err(sql_error(&e))),
-        }
-    }
-
-    /// `COM_STMT_PREPARE` on the new stack, guarded like [`Router::try_new`]: an unfinished
+    /// `COM_STMT_PREPARE` on the new stack, guarded like [`Router::try_new_core`]: an unfinished
     /// statement is finished first, a busy session is not tried (a router bug), and a
     /// `Blocked` restores the session to its state before the PREPARE (§4.6; after it the new
     /// session equals one that never saw the PREPARE). `Ok(Err(e))`: a Go-ported error.
@@ -1486,7 +1526,14 @@ impl Router {
         // cluster's.
         let candidate = Self::candidate(&stmt, true)
             .and_then(|()| self.globals_check())
-            .and_then(|()| self.schema_check(poc));
+            .and_then(|()| self.schema_check(poc))
+            .and_then(|()| {
+                if self.new.can_prepare() {
+                    Ok(())
+                } else {
+                    Err(Reason::SchemaLease)
+                }
+            });
         let new = match candidate {
             Ok(()) => match self.try_prepare_new(sql).await {
                 Ok(r) => Ok(r),
@@ -1619,89 +1666,200 @@ impl Router {
     ) -> Result<Response, SqlError> {
         self.new.refresh_info_schema();
         self.ensure_globals();
-        let r = self.execute_inner(poc, stmt_id, params).await;
+        let raw = std::mem::take(&mut self.raw_params);
+        let outcome = self
+            .execute_inner_core(poc, stmt_id, ExecParams::Poc(params, &raw), false)
+            .await;
         self.flush_poc_warnings(poc);
         self.end_of_command(poc);
-        r
+        match outcome {
+            QueryCoreOutcome::Buffered(res) | QueryCoreOutcome::Poc(res) => res,
+            QueryCoreOutcome::StreamingResultSet(..)
+            | QueryCoreOutcome::StreamingOk
+            | QueryCoreOutcome::StreamingError(_) => {
+                unreachable!("Router::execute only dispatches buffered mode")
+            }
+        }
     }
 
-    /// [`Router::execute`] before the transaction-end check.
-    async fn execute_inner(
+    /// Streaming `COM_STMT_EXECUTE` for `tidb-server`'s `PocSessionCtx`: shares the exact same
+    /// routing, checkpoint, fallback, and `check_columns` logic as [`Router::execute`].
+    ///
+    /// Unlike the buffered [`Router::execute`] path used by `tidb-mysql-protocol`,
+    /// `tidb-server`'s `ClientConn::execute_with_cursor` implements `CURSOR_TYPE_READ_ONLY`
+    /// over any returned [`ServerResultSet`] (both new-stack streaming and PoC fallback), so
+    /// `self.cursor` is cleared here rather than forcing a step-0 fallback to PoC.
+    pub(crate) async fn try_execute_prepared_streaming(
         &mut self,
         poc: &mut dyn PocEngine,
         stmt_id: u32,
-        params: Vec<Param>,
-    ) -> Result<Response, SqlError> {
-        let raw = std::mem::take(&mut self.raw_params);
+        datums: Vec<tidb_types::datum::Datum>,
+    ) -> StreamingOutcome {
+        self.new.refresh_info_schema();
+        self.ensure_globals();
+        self.cursor = false;
+        match self
+            .execute_inner_core(poc, stmt_id, ExecParams::Datums(datums), true)
+            .await
+        {
+            QueryCoreOutcome::StreamingResultSet(rs, guards) => {
+                // `finish_streaming_new` runs when the caller finishes or closes `rs`.
+                StreamingOutcome::ResultSet(rs, guards)
+            }
+            QueryCoreOutcome::StreamingOk => {
+                self.flush_poc_warnings(poc);
+                self.end_of_command(poc);
+                StreamingOutcome::Ok
+            }
+            QueryCoreOutcome::StreamingError(err) => {
+                self.flush_poc_warnings(poc);
+                self.end_of_command(poc);
+                StreamingOutcome::Error(err)
+            }
+            QueryCoreOutcome::Poc(res) | QueryCoreOutcome::Buffered(res) => {
+                self.flush_poc_warnings(poc);
+                self.end_of_command(poc);
+                StreamingOutcome::Poc(res)
+            }
+        }
+    }
+
+    /// Shared core for buffered [`Router::execute`] and streaming
+    /// [`Router::try_execute_prepared_streaming`].
+    async fn execute_inner_core(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        stmt_id: u32,
+        exec_params: ExecParams<'_>,
+        streaming: bool,
+    ) -> QueryCoreOutcome {
         let owner = self.owners.get(&stmt_id).cloned();
         let result = match owner {
             // Unknown here: the PoC reports Go's error for an unknown statement.
             None => {
                 poc.set_prev_stmt(&self.last);
-                poc.execute(stmt_id, params).await
+                match exec_params.into_poc_params() {
+                    Ok(params) => poc.execute(stmt_id, params).await,
+                    Err(e) => Err(e),
+                }
             }
             Some(Owner::Poc(reason)) => match reason {
                 Reason::Blocked(block) if self.mode == NewStackMode::Strict => {
                     self.note(NOWHERE, &block);
                     self.cursor = false;
-                    return self.fail(
-                        poc,
-                        sql_error(&tidb_base::blocked::blocked(
-                            &block,
-                            "this prepared statement on the new stack",
-                        )),
+                    let err = tidb_base::blocked::blocked(
+                        &block,
+                        "this prepared statement on the new stack",
                     );
+                    let sqle = sql_error(&err);
+                    let _ = self.fail(poc, sqle.clone());
+                    return if streaming {
+                        QueryCoreOutcome::StreamingError(err)
+                    } else {
+                        QueryCoreOutcome::Buffered(Err(sqle))
+                    };
                 }
                 reason => {
                     self.note(Engine::Poc.label(), reason.label());
                     poc.set_prev_stmt(&self.last);
-                    poc.execute(stmt_id, params).await
+                    match exec_params.into_poc_params() {
+                        Ok(params) => poc.execute(stmt_id, params).await,
+                        Err(e) => Err(e),
+                    }
                 }
             },
             Some(Owner::Both { new_id, columns }) => {
                 if let Some(c) = self.session_condition(poc) {
                     self.note(Engine::Poc.label(), Reason::Session(c).label());
                     poc.set_prev_stmt(&self.last);
-                    poc.execute(stmt_id, params).await
+                    match exec_params.into_poc_params() {
+                        Ok(params) => poc.execute(stmt_id, params).await,
+                        Err(e) => Err(e),
+                    }
                 } else if let Err(reason) = self.schema_check(poc) {
                     self.note(Engine::Poc.label(), reason.label());
                     poc.set_prev_stmt(&self.last);
-                    poc.execute(stmt_id, params).await
+                    match exec_params.into_poc_params() {
+                        Ok(params) => poc.execute(stmt_id, params).await,
+                        Err(e) => Err(e),
+                    }
                 } else {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
                     poc.begin_command();
                     let fallback = self.mode != NewStackMode::Strict;
-                    match self
-                        .try_new(poc, NewOp::Execute(new_id, &params, &raw), fallback)
-                        .await
-                    {
-                        Ok(answered) => {
-                            poc.start_statement(StmtType::Select, Duration::ZERO);
-                            self.cursor = false;
-                            return answered;
+                    let (new_res, fallback_datums) = match exec_params {
+                        ExecParams::Poc(params, raw) => {
+                            let res = self
+                                .try_new_core(poc, NewOp::Execute(new_id, &params, raw), fallback)
+                                .await;
+                            (res, Ok(params))
                         }
-                        Err(NotRun::Unrestorable(e)) => {
+                        ExecParams::Datums(datums) => {
+                            let fb = if fallback { Some(datums.clone()) } else { None };
+                            let res = self
+                                .try_new_core(
+                                    poc,
+                                    NewOp::ExecuteStreaming(new_id, datums),
+                                    fallback,
+                                )
+                                .await;
+                            (
+                                res,
+                                fb.ok_or_else(|| {
+                                    SqlError::unknown("unexpected fallback in strict mode")
+                                })
+                                .and_then(|d| crate::server_driver::datums_to_params(&d)),
+                            )
+                        }
+                    };
+                    match new_res {
+                        Ok(Ok(NewExecOutcome::Buffered(resp))) => {
                             poc.start_statement(StmtType::Select, Duration::ZERO);
                             self.cursor = false;
-                            return Err(sql_error(&e));
+                            return QueryCoreOutcome::Buffered(Ok(resp));
+                        }
+                        Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
+                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            self.cursor = false;
+                            return QueryCoreOutcome::StreamingResultSet(rs, guards);
+                        }
+                        Ok(Ok(NewExecOutcome::Streaming(None, _))) => {
+                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            self.cursor = false;
+                            return QueryCoreOutcome::StreamingOk;
+                        }
+                        Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
+                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            self.cursor = false;
+                            return if streaming {
+                                QueryCoreOutcome::StreamingError(e)
+                            } else {
+                                QueryCoreOutcome::Buffered(Err(sql_error(&e)))
+                            };
                         }
                         Err(NotRun::Blocked(block)) if self.mode == NewStackMode::Strict => {
                             poc.start_statement(StmtType::Select, Duration::ZERO);
                             self.cursor = false;
-                            return self.fail(
-                                poc,
-                                sql_error(&tidb_base::blocked::blocked(
-                                    &block,
-                                    "this prepared statement on the new stack",
-                                )),
+                            let err = tidb_base::blocked::blocked(
+                                &block,
+                                "this prepared statement on the new stack",
                             );
+                            let sqle = sql_error(&err);
+                            let _ = self.fail(poc, sqle.clone());
+                            return if streaming {
+                                QueryCoreOutcome::StreamingError(err)
+                            } else {
+                                QueryCoreOutcome::Buffered(Err(sqle))
+                            };
                         }
                         Err(_) => {
                             poc.set_prev_stmt(&self.last);
-                            let r = poc.execute(stmt_id, params).await;
-                            match r {
-                                Ok(resp) => check_columns(&columns, &resp).map(|()| resp),
+                            match fallback_datums {
+                                Ok(params) => match poc.execute(stmt_id, params).await {
+                                    Ok(resp) => check_columns(&columns, &resp).map(|()| resp),
+                                    Err(e) => Err(e),
+                                },
                                 Err(e) => Err(e),
                             }
                         }
@@ -1728,29 +1886,72 @@ impl Router {
                 self.cursor = false;
                 if let Some((reason, why)) = why {
                     self.note(NOWHERE, reason.label());
-                    return self.fail(poc, nothing_to_fall_back(&why));
+                    return QueryCoreOutcome::Buffered(self.fail(poc, nothing_to_fall_back(&why)));
                 }
                 poc.begin_command();
-                let r = self
-                    .try_new(poc, NewOp::Execute(new_id, &params, &raw), false)
-                    .await;
+                let op = match exec_params {
+                    ExecParams::Poc(params, raw) => {
+                        let r = self
+                            .try_new_core(poc, NewOp::Execute(new_id, &params, raw), false)
+                            .await;
+                        poc.start_statement(StmtType::Select, Duration::ZERO);
+                        return match r {
+                            Ok(Ok(NewExecOutcome::Buffered(answered))) => {
+                                QueryCoreOutcome::Buffered(Ok(answered))
+                            }
+                            Ok(Ok(NewExecOutcome::Streaming(..))) => {
+                                unreachable!("buffered NewOp::Execute returned streaming")
+                            }
+                            Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
+                                QueryCoreOutcome::Buffered(Err(sql_error(&e)))
+                            }
+                            Err(NotRun::Blocked(block)) => {
+                                QueryCoreOutcome::Buffered(self.fail(
+                                    poc,
+                                    nothing_to_fall_back(&format!("blocked-by:{block}")),
+                                ))
+                            }
+                            Err(NotRun::NotIdle) => QueryCoreOutcome::Buffered(
+                                self.fail(poc, nothing_to_fall_back("the new session is not idle")),
+                            ),
+                        };
+                    }
+                    ExecParams::Datums(datums) => NewOp::ExecuteStreaming(new_id, datums),
+                };
+                let r = self.try_new_core(poc, op, false).await;
                 poc.start_statement(StmtType::Select, Duration::ZERO);
                 return match r {
-                    Ok(answered) => answered,
-                    Err(NotRun::Blocked(block)) => {
-                        self.fail(poc, nothing_to_fall_back(&format!("blocked-by:{block}")))
+                    Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
+                        QueryCoreOutcome::StreamingResultSet(rs, guards)
                     }
-                    Err(NotRun::NotIdle) => {
-                        self.fail(poc, nothing_to_fall_back("the new session is not idle"))
+                    Ok(Ok(NewExecOutcome::Streaming(None, _))) => QueryCoreOutcome::StreamingOk,
+                    Ok(Ok(NewExecOutcome::Buffered(..))) => {
+                        unreachable!("streaming NewOp::ExecuteStreaming returned buffered")
                     }
-                    Err(NotRun::Unrestorable(e)) => Err(sql_error(&e)),
+                    Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
+                        QueryCoreOutcome::StreamingError(e)
+                    }
+                    Err(NotRun::Blocked(block)) => QueryCoreOutcome::Buffered(
+                        self.fail(poc, nothing_to_fall_back(&format!("blocked-by:{block}"))),
+                    ),
+                    Err(NotRun::NotIdle) => QueryCoreOutcome::Buffered(
+                        self.fail(poc, nothing_to_fall_back("the new session is not idle")),
+                    ),
                 };
             }
         };
         self.cursor = false;
         let is_select = self.select_stmts.contains(&stmt_id);
         self.finish_poc(poc, &result, is_select);
-        result
+        QueryCoreOutcome::Poc(result)
+    }
+
+    /// Returns the new-stack statement ID for `stmt_id`, if the new stack owns or shares it.
+    pub(crate) fn new_stack_stmt_id(&self, stmt_id: u32) -> Option<u32> {
+        match self.owners.get(&stmt_id) {
+            Some(Owner::Both { new_id, .. } | Owner::New { new_id }) => Some(*new_id),
+            _ => None,
+        }
     }
 
     /// `COM_STMT_CLOSE`: to the owner, to both when both prepared it. As Go
