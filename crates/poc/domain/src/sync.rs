@@ -354,19 +354,34 @@ impl SchemaSync {
                 if inner.cfg.use_domain_sync_loop
                     && let Some(ported) = &inner.ported
                 {
+                    let inner_for_wake = Arc::clone(&inner);
                     let syncer = Arc::new(
                         tidb_domain::new_etcd_syncer(
                             Arc::clone(&etcd_backend)
                                 as Arc<dyn tidb_domain::infosync::EtcdBackend>,
                             inner.cfg.info.ddl_id.clone(),
                         )
-                        .with_runtime_handle(inner.ctrl_handle.clone()),
+                        .with_runtime_handle(inner.ctrl_handle.clone())
+                        .with_on_global_version(Arc::new(move || {
+                            inner_for_wake.wake.notify_one();
+                        })),
                     );
                     syncer
                         .init()
                         .await
                         .map_err(|e| Error::Other(format!("init schema syncer: {e}")))?;
                     ported.set_schema_syncer(syncer as Arc<dyn tidb_domain::SchemaSyncer>);
+                    // Preserve the two-version bound under MDL OFF while PoC statements coexist:
+                    // hold back `all_schema_versions/<ddl_id>` until PoC is unstalled, has loaded
+                    // `ver`, and has drained all in-flight statements below `ver`.
+                    let inner_for_gate = Arc::clone(&inner);
+                    ported.set_self_version_gate(Some(Arc::new(move |ver| {
+                        domain_self_version_gate_ready(
+                            inner_for_gate.is_stalled(),
+                            &inner_for_gate.registry,
+                            ver,
+                        )
+                    })));
                     if let Err(e) = ported.reload().await {
                         ported.close().await;
                         return Err(Error::Other(format!("initial domain schema reload: {e}")));
@@ -783,7 +798,9 @@ impl Inner {
                             );
                         }
                     }
-                    self_version_put = self.registry.loaded_version();
+                    if should_poc_put_self_version(&self.cfg) {
+                        self_version_put = self.registry.loaded_version();
+                    }
                     continue;
                 }
                 match self.read_mdl_jobs().await {
@@ -804,15 +821,31 @@ impl Inner {
             let mut ok = true;
             let mut self_pending = false;
             let loaded = self.registry.loaded_version();
-            if should_poc_put_self_version(&self.cfg)
-                && loaded > self_version_put
+            if loaded > self_version_put
                 && let Some(v) = loaded
             {
-                if !self.registry.drained_below(v) {
-                    self_pending = true;
-                } else {
-                    match self.put_self_version(v).await {
-                        Ok(()) => self_version_put = loaded,
+                if should_poc_put_self_version(&self.cfg) {
+                    if !self.registry.drained_below(v) {
+                        self_pending = true;
+                    } else {
+                        match self.put_self_version(v).await {
+                            Ok(()) => self_version_put = loaded,
+                            Err(e) => {
+                                ok = false;
+                                let err_str = e.to_string();
+                                tidb_base::log_warn!(
+                                    "updating all_schema_versions failed",
+                                    "error" => err_str.as_str(),
+                                );
+                            }
+                        }
+                    }
+                } else if !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst)
+                    && let Some(ported) = &self.ported
+                {
+                    match ported.report_self_version_if_ready(v).await {
+                        Ok(true) => self_version_put = loaded,
+                        Ok(false) => self_pending = true,
                         Err(e) => {
                             ok = false;
                             let err_str = e.to_string();
@@ -1296,6 +1329,14 @@ impl Inner {
     }
 }
 
+/// Two-version bound gate for `--schema-sync-engine=domain` when MDL is OFF:
+/// `Domain::reload_at` must not advance `/tidb/ddl/all_schema_versions/<ddl_id>` past `ver`
+/// while the sync loop is stalled, the PoC `Registry` has not yet loaded `ver`, or any
+/// in-flight PoC statement is still executing on a schema version `< ver`.
+fn domain_self_version_gate_ready(stalled: bool, registry: &Registry, ver: i64) -> bool {
+    !stalled && registry.loaded_version().is_some_and(|lv| lv >= ver) && registry.drained_below(ver)
+}
+
 /// Whether `SchemaSync` builds `tidb_domain::Domain` (either for the new stack or for
 /// `--schema-sync-engine=domain`).
 fn should_build_ported_domain(cfg: &SyncConfig) -> bool {
@@ -1698,5 +1739,158 @@ mod tests {
             "syncer close must remove {self_ver_key}"
         );
         assert_eq!(etcd.state.lock().revoked_leases, vec![1]);
+    }
+
+    #[test]
+    fn domain_self_version_gate_holds_back_until_poc_loaded_drained_and_unstalled() {
+        let t0 = Instant::now();
+        let r = Registry::new(Limits::default());
+        // Nothing loaded yet -> gate denies v10.
+        assert!(!domain_self_version_gate_ready(false, &r, 10));
+
+        r.install(Arc::new(InfoSchema::new(10, vec![])), t0);
+        r.registered(t0, t0 + Duration::from_secs(90));
+        r.reloaded(1_000u64 << 18, t0, 0, true);
+        r.cycle_completed(t0);
+
+        // Admit an in-flight PoC statement on v10.
+        let lease = r.admit(t0).expect("admitted synced statement on v10");
+        assert!(domain_self_version_gate_ready(false, &r, 10));
+        // Stalled holds back even v10.
+        assert!(!domain_self_version_gate_ready(true, &r, 10));
+        // PoC has not loaded v11 yet -> gate denies v11.
+        assert!(!domain_self_version_gate_ready(false, &r, 11));
+
+        // PoC loads v11, but in-flight statement still holds v10 -> gate MUST still deny v11.
+        r.install(Arc::new(InfoSchema::new(11, vec![])), t0);
+        assert!(!domain_self_version_gate_ready(false, &r, 11));
+
+        // Once the in-flight statement drains, gate permits v11 (unless stalled).
+        drop(lease);
+        assert!(!domain_self_version_gate_ready(true, &r, 11));
+        assert!(domain_self_version_gate_ready(false, &r, 11));
+    }
+
+    #[tokio::test]
+    async fn domain_single_global_watch_wakes_poc_notify_immediately() {
+        use futures::future::BoxFuture;
+        use tidb_domain::infosync::{EtcdBackend, EtcdKv, EtcdSession};
+        use tokio::sync::{mpsc, watch};
+
+        struct WatchEtcd {
+            watch_keys: parking_lot::Mutex<Vec<String>>,
+            watch_tx: parking_lot::Mutex<Option<mpsc::Sender<()>>>,
+        }
+
+        impl EtcdBackend for WatchEtcd {
+            fn endpoints(&self) -> Vec<String> {
+                vec!["127.0.0.1:2379".to_owned()]
+            }
+            fn new_session(
+                &self,
+                _ttl_secs: i64,
+            ) -> BoxFuture<'_, std::result::Result<EtcdSession, tidb_base::Error>> {
+                Box::pin(async {
+                    let (_d_tx, d_rx) = watch::channel(false);
+                    let (s_tx, _s_rx) = watch::channel(false);
+                    Ok(EtcdSession::new(7, d_rx, Some(s_tx)))
+                })
+            }
+            fn put(
+                &self,
+                _key: &str,
+                _val: &str,
+                _lease: Option<i64>,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn get(
+                &self,
+                _key: &str,
+                _prefix: bool,
+                _first_create: bool,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<Vec<EtcdKv>, tidb_base::Error>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn delete(
+                &self,
+                _key: &str,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn revoke_lease(
+                &self,
+                _lease_id: i64,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn watch_prefix(
+                &self,
+                key: &str,
+            ) -> BoxFuture<'_, std::result::Result<mpsc::Receiver<()>, tidb_base::Error>>
+            {
+                self.watch_key(key)
+            }
+            fn watch_key(
+                &self,
+                key: &str,
+            ) -> BoxFuture<'_, std::result::Result<mpsc::Receiver<()>, tidb_base::Error>>
+            {
+                let key = key.to_owned();
+                Box::pin(async move {
+                    self.watch_keys.lock().push(key);
+                    let (tx, rx) = mpsc::channel(4);
+                    *self.watch_tx.lock() = Some(tx);
+                    Ok(rx)
+                })
+            }
+            fn put_mono_once(
+                &self,
+                _key: &str,
+                _val: &str,
+                _lease: Option<i64>,
+                _timeout: Duration,
+            ) -> BoxFuture<'_, std::result::Result<bool, tidb_base::Error>> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+
+        let etcd = Arc::new(WatchEtcd {
+            watch_keys: parking_lot::Mutex::new(Vec::new()),
+            watch_tx: parking_lot::Mutex::new(None),
+        });
+        let wake = Arc::new(Notify::new());
+        let wake_cb = Arc::clone(&wake);
+        let syncer = tidb_domain::new_etcd_syncer(
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            "wake-test-node",
+        )
+        .with_runtime_handle(tokio::runtime::Handle::current())
+        .with_on_global_version(Arc::new(move || {
+            wake_cb.notify_one();
+        }));
+        syncer.init().await.unwrap();
+        assert_eq!(
+            *etcd.watch_keys.lock(),
+            vec![tidb_domain::DDLGlobalSchemaVersion.to_owned()]
+        );
+
+        let notified = wake.notified();
+        let tx = etcd.watch_tx.lock().clone().unwrap();
+        tx.send(()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("single watch event must immediately wake PoC Notify");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), syncer.recv_global_version())
+                .await
+                .unwrap(),
+            tidb_domain::GlobalVersionEvent::Updated
+        );
+        syncer.close().await;
     }
 }

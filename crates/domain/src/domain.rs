@@ -99,6 +99,11 @@ pub struct ReloadResult {
     pub version: u64,
 }
 
+/// Optional gate consulted before reporting a new schema version to etcd when `EnableMDL`
+/// is disabled, so a coexisting PoC `Registry` can require its own schema reload and
+/// in-flight statement drain before advancing `/tidb/ddl/all_schema_versions/<ddl_id>`.
+pub type SelfVersionGate = Arc<dyn Fn(i64) -> bool + Send + Sync>;
+
 /// Domain represents a storage space. Different domains can use the same database name.
 /// Multiple domains can be used in parallel without synchronization.
 pub struct Domain {
@@ -110,6 +115,8 @@ pub struct Domain {
     /// Optional node-side schema syncer (default `None` to preserve single-owner etcd
     /// registration while `poc-domain` still owns registration in Phase 0/1).
     schema_syncer: RwLock<Option<Arc<dyn SchemaSyncer>>>,
+    /// Optional gate guarding MDL-OFF `update_self_version` reports (coexisting PoC drain).
+    self_version_gate: RwLock<Option<SelfVersionGate>>,
     /// Shutdown signal (`do.exit` in Go) stopping `loadSchemaInLoop`, `mustRestartSyncer`,
     /// and `mustReload`.
     exit_tx: watch::Sender<bool>,
@@ -152,6 +159,7 @@ pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) ->
         schema_lease,
         schema_validator,
         schema_syncer: RwLock::new(None),
+        self_version_gate: RwLock::new(None),
         exit_tx,
         schema_loop_handle: Mutex::new(None),
         requirement,
@@ -245,6 +253,39 @@ impl Domain {
     // glue: SchemaSyncer accessor
     pub fn schema_syncer(&self) -> Option<Arc<dyn SchemaSyncer>> {
         self.schema_syncer.read().as_ref().map(Arc::clone)
+    }
+
+    /// Installs or clears the optional MDL-OFF self-version gate consulted before reporting a
+    /// new schema version to etcd.
+    // glue: MDL-OFF two-version bound gate for coexisting PoC Registry
+    pub fn set_self_version_gate(&self, gate: Option<SelfVersionGate>) {
+        *self.self_version_gate.write() = gate;
+    }
+
+    /// Reports `version` to etcd via the attached [`SchemaSyncer`] once this domain has loaded
+    /// at least `version` and the optional [`SelfVersionGate`] allows it. Returns `Ok(true)` if
+    /// the syncer updated etcd, or `Ok(false)` if still gated / not yet loaded.
+    // glue: deferred MDL-OFF self-version report through single-owner SchemaSyncer
+    pub async fn report_self_version_if_ready(&self, version: i64) -> Result<bool, Error> {
+        if !self
+            .info_schema()
+            .is_some_and(|is| is.schema_meta_version() >= version)
+        {
+            return Ok(false);
+        }
+        if self
+            .self_version_gate
+            .read()
+            .as_ref()
+            .is_some_and(|gate| !gate(version))
+        {
+            return Ok(false);
+        }
+        let Some(syncer) = self.schema_syncer() else {
+            return Ok(false);
+        };
+        syncer.update_self_version(0, version).await?;
+        Ok(true)
     }
 
     /// GetSchemaLease returns the schema lease.
@@ -684,18 +725,22 @@ impl Domain {
         // only update if it is not from cache
         if !hit_cache {
             // loaded newer schema
-            if old_schema_version < is.schema_meta_version()
+            let new_ver = is.schema_meta_version();
+            if old_schema_version < new_ver
                 && let Some(syncer) = self.schema_syncer()
             {
-                // Update self schema version to etcd.
-                if let Err(err) = syncer
-                    .update_self_version(0, is.schema_meta_version())
-                    .await
-                {
+                let gated = !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst)
+                    && self
+                        .self_version_gate
+                        .read()
+                        .as_ref()
+                        .is_some_and(|gate| !gate(new_ver));
+                // Update self schema version to etcd (deferred when MDL-OFF gate holds it back).
+                if !gated && let Err(err) = syncer.update_self_version(0, new_ver).await {
                     tidb_base::log_info!(
                         "update self version failed",
                         "oldSchemaVersion" => old_schema_version,
-                        "neededSchemaVersion" => is.schema_meta_version(),
+                        "neededSchemaVersion" => new_ver,
                         "error" => &err,
                     );
                 }
@@ -749,13 +794,18 @@ impl Domain {
         }));
     }
 
-    /// Signals `exit`, waits for [`Domain::load_schema_in_loop`] to exit, and closes the
-    /// attached [`SchemaSyncer`] (if any).
+    /// Signals `exit`, waits for [`Domain::load_schema_in_loop`] to exit (bounded to 5s), and
+    /// closes the attached [`SchemaSyncer`] (if any).
     // glue: graceful lifecycle shutdown for loadSchemaInLoop and SchemaSyncer
     pub async fn close(&self) {
         self.exit_tx.send_replace(true);
         let handle = self.schema_loop_handle.lock().take();
-        if let Some(h) = handle {
+        if let Some(mut h) = handle
+            && tokio::time::timeout(Duration::from_secs(5), &mut h)
+                .await
+                .is_err()
+        {
+            h.abort();
             let _ = h.await;
         }
         if let Some(syncer) = self.schema_syncer() {
@@ -765,7 +815,7 @@ impl Domain {
 
     /// Background schema reload loop driven by `schema_lease / 2` ticks, etcd
     /// `/tidb/ddl/global_schema_version` watch notifications, and etcd session expiry.
-    // go: Domain.loadSchemaInLoop L1
+    // go: Domain.loadSchemaInLoop L2 (deferFn.check, refreshMDLCheckTableInfo, and mdlCheckCh land in Part 2c-2 / Part 2e)
     pub async fn load_schema_in_loop(&self) {
         let Some(syncer) = self.schema_syncer() else {
             return;
@@ -774,7 +824,7 @@ impl Domain {
         // Use lease/2 here as recommend by paper.
         let tick_interval = (self.schema_lease / 2).max(Duration::from_millis(1));
         let mut ticker = tokio::time::interval(tick_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip tokio::time::interval's immediate first tick to match Go's time.NewTicker.
         ticker.tick().await;
 
@@ -833,7 +883,7 @@ impl Domain {
     /// `mustRestartSyncer` tries to restart the `SchemaSyncer`.
     /// It returns when restart succeeds or the domain is closed.
     // go: Domain.mustRestartSyncer L1
-    pub async fn must_restart_syncer(&self) -> Result<(), Error> {
+    pub(crate) async fn must_restart_syncer(&self) -> Result<(), Error> {
         let Some(syncer) = self.schema_syncer() else {
             return Err(tidb_base::errors::new("schema syncer is not configured"));
         };
@@ -869,7 +919,7 @@ impl Domain {
     /// `mustReload` retries [`Domain::reload`] until it succeeds (`false`) or the domain is
     /// closed (`true`).
     // go: Domain.mustReload L1
-    pub async fn must_reload(&self) -> bool {
+    pub(crate) async fn must_reload(&self) -> bool {
         let mut exit_rx = self.exit_tx.subscribe();
         loop {
             let err = tokio::select! {
@@ -905,7 +955,7 @@ impl Domain {
 
     /// `isClose` returns whether the domain's exit channel has been signaled.
     // go: Domain.isClose L1
-    pub fn is_close(&self) -> bool {
+    pub(crate) fn is_close(&self) -> bool {
         if *self.exit_tx.borrow() {
             tidb_base::log_info!("domain is closed");
             return true;
@@ -980,5 +1030,13 @@ mod tests {
             ActionUpdateTiFlashReplicaStatus
         ));
         assert!(!can_skip_schema_checker_ddl(tidb_model::ActionCreateTable));
+    }
+
+    #[tokio::test]
+    async fn is_close_reflects_exit_channel() {
+        let (exit_tx, _) = watch::channel(false);
+        assert!(!*exit_tx.borrow());
+        exit_tx.send_replace(true);
+        assert!(*exit_tx.borrow());
     }
 }

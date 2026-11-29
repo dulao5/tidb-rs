@@ -124,12 +124,12 @@ struct Args {
     /// warning) with --status-port 0.
     #[arg(long)]
     advertise_status_port: Option<u16>,
-    /// Schema lease (Go's `--lease`, a Go duration such as `15s` or `45s`; defaults to `15s`
-    /// per D5 = (b) / D06.5 spec §6 #14): synced statements use the cached schema while the
+    /// Schema lease (Go's `--lease`, a Go duration such as `15s`, `45s`, or `45`; defaults to
+    /// `15s` per D5 = (b) / D06.5 spec §6 #14): synced statements use the cached schema while the
     /// last successful reload is at most one lease old (measured in TSO, Go's `SchemaValidator`);
     /// later reads fall back to the per-statement schema check.
-    #[arg(long, value_name = "DURATION", default_value = "15s", value_parser = parse_go_duration)]
-    lease: Duration,
+    #[arg(long, value_name = "DURATION", default_value = "15s")]
+    lease: String,
     /// The node deregisters (DDL stops waiting for it) when it has completed no reload + MDL
     /// cycle for SECS, or has lagged the cluster's schema version for SECS; statements then
     /// fall back until it is in sync again. Default and minimum: the schema lease, so the
@@ -186,14 +186,63 @@ struct Args {
     log_slow_query: String,
 }
 
-/// `--lease`: Go's `time.ParseDuration`; the lease must be positive.
-// glue: clap value parser
-fn parse_go_duration(s: &str) -> Result<Duration, String> {
-    let ns = tidb_base::gostd::time::parse_duration(s)?;
+/// Parses a TiDB `lease` string (`cmd/tidb-server/main.go:463-472,712-719`):
+/// tries Go `time.ParseDuration(s)`, retries `format!("{s}s")` (so bare `"45"` -> `45s`),
+/// warns and falls back to [`tidb_domain::DEFAULT_SCHEMA_LEASE`] (`15s`, D5 = (b)) when `<= 0`,
+/// and returns `Err` for unparsable strings.
+// go: parseLease L2 (D5=(b): non-positive lease falls back to 15s default instead of Go's 45s)
+fn parse_lease(s: &str) -> Result<Duration, String> {
+    let ns = tidb_base::gostd::time::parse_duration(s)
+        .or_else(|_| tidb_base::gostd::time::parse_duration(&format!("{s}s")))?;
     if ns <= 0 {
-        return Err(format!("the schema lease must be positive, got {s:?}"));
+        tidb_base::log_warn!(
+            "schema lease is invalid, use default value",
+            "lease" => s,
+        );
+        return Ok(tidb_domain::DEFAULT_SCHEMA_LEASE);
     }
     Ok(Duration::from_nanos(ns as u64))
+}
+
+/// Returns whether a TOML config document explicitly defines a top-level `lease` key (before the
+/// first `[section]` table header). Used so `--config x.toml` without `lease` still honors
+/// `tidb-rs`'s `15s` default (`D5 = (b)`) instead of Go's generated `45s` `Config::default()`.
+fn toml_sets_top_level_lease(src: &str) -> bool {
+    let mut in_multiline: Option<&str> = None;
+    for raw_line in src.lines() {
+        let mut line = raw_line;
+        if let Some(delim) = in_multiline {
+            if let Some(idx) = line.find(delim) {
+                in_multiline = None;
+                line = &line[idx + delim.len()..];
+            } else {
+                continue;
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            return false;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let key = lhs.trim();
+            if key == "lease" || key == "\"lease\"" || key == "'lease'" {
+                return true;
+            }
+            let rhs_trimmed = rhs.trim_start();
+            for delim in ["\"\"\"", "'''"] {
+                if let Some(after_open) = rhs_trimmed.strip_prefix(delim)
+                    && !after_open.contains(delim)
+                {
+                    in_multiline = Some(delim);
+                    break;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Validates startup `--lease` and `--schema-sync-max-staleness` bounds (`max_staleness >= lease`,
@@ -230,6 +279,11 @@ fn main() {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let has_config_file = args.config.is_some();
+    let config_sets_lease = args
+        .config
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|s| toml_sets_top_level_lease(&s));
     if let Err(tidb_base::config::InitializeExit::Exit(code)) = tidb_base::config::initialize_config(
         &conf_path,
         args.config_check,
@@ -292,9 +346,13 @@ fn main() {
             if is_cli("keyspace_name") && !args.keyspace_name.is_empty() {
                 cfg.keyspace_name.clone_from(&args.keyspace_name);
             }
-            if is_cli("lease") || !has_config_file {
+            if is_cli("lease") {
+                cfg.lease.clone_from(&args.lease);
+            } else if !config_sets_lease {
                 cfg.lease = tidb_base::gostd::time::duration_string(
-                    args.lease.as_nanos().min(i64::MAX as u128) as i64,
+                    tidb_domain::DEFAULT_SCHEMA_LEASE
+                        .as_nanos()
+                        .min(i64::MAX as u128) as i64,
                 );
             }
             // Match Go cmd/tidb-server/main.go:774 & :284 (`setGlobalVars` / `UpdateTempStoragePath`)
@@ -350,20 +408,16 @@ fn main() {
     });
     tidb_log::print_tidb_info(&tidb_cfg);
 
-    let effective_lease = if is_cli("lease") || !has_config_file {
-        args.lease
-    } else {
-        match parse_go_duration(&tidb_cfg.lease) {
-            Ok(d) => d,
-            Err(e) => {
-                tidb_base::log_error!(
-                    "invalid schema lease in config",
-                    "lease" => tidb_cfg.lease.as_str(),
-                    "error" => e.as_str(),
-                );
-                let _ = tidb_log::sync();
-                std::process::exit(2);
-            }
+    let effective_lease = match parse_lease(&tidb_cfg.lease) {
+        Ok(d) => d,
+        Err(e) => {
+            tidb_base::log_fatal!(
+                "invalid lease duration",
+                "lease" => tidb_cfg.lease.as_str(),
+                "error" => e.as_str(),
+            );
+            let _ = tidb_log::sync();
+            std::process::exit(1);
         }
     };
     let effective_max_staleness = args
@@ -1102,8 +1156,8 @@ mod tests {
     use tidb_sessionctx::variable::tidb_vars::ForcePriority;
 
     use super::{
-        Args, apply_startup_global_vars, system_hostname, validate_protocol_engine_tls,
-        validate_schema_lease_limits,
+        Args, apply_startup_global_vars, parse_lease, system_hostname, toml_sets_top_level_lease,
+        validate_protocol_engine_tls, validate_schema_lease_limits,
     };
 
     #[test]
@@ -1122,30 +1176,37 @@ mod tests {
     #[test]
     fn default_schema_lease_is_15s_and_max_staleness_validated() {
         let args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
-        assert_eq!(args.lease, Duration::from_secs(15));
-        assert_eq!(
-            tidb_base::gostd::time::duration_string(
-                args.lease.as_nanos().min(i64::MAX as u128) as i64
-            ),
-            "15s"
-        );
-        assert_eq!(
-            tidb_base::gostd::time::duration_string(
-                Duration::from_secs(45).as_nanos().min(i64::MAX as u128) as i64
-            ),
-            "45s"
-        );
-        assert_eq!(
-            tidb_base::gostd::time::duration_string(
-                Duration::from_millis(500).as_nanos().min(i64::MAX as u128) as i64
-            ),
-            "500ms"
-        );
+        assert_eq!(args.lease, "15s");
+        let parsed = parse_lease(&args.lease).unwrap();
+        assert_eq!(parsed, Duration::from_secs(15));
+
+        // Go cmd/tidb-server/main.go:463-472,712-719 parity:
+        // - bare seconds retry (`"45"` -> 45s)
+        assert_eq!(parse_lease("45").unwrap(), Duration::from_secs(45));
+        assert_eq!(parse_lease("45s").unwrap(), Duration::from_secs(45));
+        assert_eq!(parse_lease("500ms").unwrap(), Duration::from_millis(500));
+        // - <= 0 warns and falls back to tidb-rs default (15s)
+        assert_eq!(parse_lease("0s").unwrap(), Duration::from_secs(15));
+        assert_eq!(parse_lease("0").unwrap(), Duration::from_secs(15));
+        assert_eq!(parse_lease("-5s").unwrap(), Duration::from_secs(15));
+        // - invalid string returns Err (caller logs FATAL "invalid lease duration")
+        assert!(parse_lease("not-a-duration").is_err());
+
+        // TOML top-level `lease` detection so `--config x.toml` without `lease` defaults to 15s.
+        assert!(!toml_sets_top_level_lease(""));
+        assert!(!toml_sets_top_level_lease(
+            "# lease = \"45s\"\n[log]\nlevel = \"info\"\nlease = \"45s\"\n"
+        ));
+        assert!(toml_sets_top_level_lease("lease = \"45s\"\n[log]\n"));
+        assert!(toml_sets_top_level_lease("\"lease\" = \"45\"\n"));
+        assert!(toml_sets_top_level_lease(
+            "desc = \"\"\"\n[not_a_section]\n\"\"\"\nlease = \"30s\"\n"
+        ));
 
         // Default max_staleness == lease (15s) passes; max_staleness < lease is rejected.
-        assert!(validate_schema_lease_limits(args.lease, args.lease).is_ok());
-        assert!(validate_schema_lease_limits(args.lease, Duration::from_secs(30)).is_ok());
-        let err = validate_schema_lease_limits(args.lease, Duration::from_secs(10)).unwrap_err();
+        assert!(validate_schema_lease_limits(parsed, parsed).is_ok());
+        assert!(validate_schema_lease_limits(parsed, Duration::from_secs(30)).is_ok());
+        let err = validate_schema_lease_limits(parsed, Duration::from_secs(10)).unwrap_err();
         assert!(err.contains("must not be shorter"), "{err}");
     }
 

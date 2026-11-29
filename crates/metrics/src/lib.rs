@@ -552,7 +552,7 @@ pub const SYNCER_CLEAR: &str = "clear";
 pub const SYNCER_REWATCH: &str = "rewatch";
 
 /// Go `metrics.RetLabel(err)`: `"ok"` on success, `"err"` on failure.
-pub fn ret_label(ok: bool) -> &'static str {
+pub(crate) fn ret_label(ok: bool) -> &'static str {
     if ok { "ok" } else { "err" }
 }
 

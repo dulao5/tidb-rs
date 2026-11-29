@@ -17,7 +17,7 @@ pub mod syncer;
 
 pub use domain::{
     DEFAULT_SCHEMA_LEASE, Domain, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange,
-    new_domain, new_domain_with_lease,
+    SelfVersionGate, new_domain, new_domain_with_lease,
 };
 #[cfg(feature = "etcd")]
 pub use infosync::EtcdClientBackend;
@@ -41,7 +41,8 @@ pub use schema_validator::{
 pub use syncer::{
     DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
     EtcdSchemaSyncer, GlobalVersionEvent, InitialVersion, KEY_OP_DEFAULT_RETRY_CNT,
-    KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, SchemaSyncer, new_etcd_syncer,
+    KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, OnGlobalVersionFn, SchemaSyncer,
+    new_etcd_syncer,
 };
 
 /// Serializes unit tests in this crate that mutate or assert on process-global state

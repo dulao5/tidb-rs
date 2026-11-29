@@ -2,7 +2,7 @@
 //!
 //! Node-side schema version syncer (`D06.5` Part 2c, spec §2.3.1).
 //!
-//! Ports only the 8 node-side follower methods of `pkg/ddl/schemaver/syncer.go`
+//! Ports only the 9 node-side follower methods of `pkg/ddl/schemaver/syncer.go`
 //! (`NewEtcdSyncer`, `Init`, `Restart`, `UpdateSelfVersion`, `GlobalVersionCh`,
 //! `WatchGlobalSchemaVer`, `Done`, `removeSelfVersionPath`, `Close`) backed by
 //! [`EtcdBackend`]. DDL owner-only methods (`OwnerUpdateGlobalVersion`,
@@ -13,8 +13,9 @@
 //! - `Init` strictly SKIPS Go's `Txn.If(CreateRevision(DDLGlobalSchemaVersion) == 0).Then(Put("0"))`
 //!   CAS write; `tidb-rs` only watches `/tidb/ddl/global_schema_version`.
 //! - Both `Init` and `Restart` unconditionally write `/tidb/ddl/all_schema_versions/<ddl_id> = "0"`
-//!   attached to the 90s etcd session lease regardless of `EnableMDL`, so online
-//!   `SET GLOBAL tidb_enable_metadata_lock = OFF` transitions stay safe.
+//!   attached to the 90s etcd session lease regardless of `EnableMDL`, matching Go's baseline
+//!   protocol once live cluster `tidb_enable_metadata_lock` tracking replaces the `init_mdl_variable`
+//!   stub in Part 2e.
 
 // Keep Go package-level constant names (M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -29,7 +30,10 @@ use tidb_base::errors::{self, Error};
 use tidb_sessionctx::variable::tidb_vars::EnableMDL;
 use tokio::sync::{mpsc, watch};
 
-use crate::infosync::{EtcdBackend, EtcdSession, NEW_SESSION_DEFAULT_RETRY_CNT};
+use crate::infosync::{
+    EtcdBackend, EtcdSession, NEW_SESSION_DEFAULT_RETRY_CNT, NEW_SESSION_RETRY_INTERVAL,
+    delete_key_from_etcd, new_etcd_session_with_cancel,
+};
 
 /// Initial schema version written to `/tidb/ddl/all_schema_versions/<ddl_id>` on init/restart.
 pub const InitialVersion: &str = "0";
@@ -124,15 +128,26 @@ pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Guard that resets an `AtomicBool` flag to `false` on drop.
-// glue: RAII guard for deduplicating concurrent rewatches
-struct ClearFlagOnDrop {
+/// Callback invoked on every `/tidb/ddl/global_schema_version` watch update event.
+pub type OnGlobalVersionFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Guard that resets the rewatching flag and observes `tidb_ddl_deploy_syncer_duration_seconds`
+/// (`type="rewatch", result="ok"`) once per `rewatch` task, matching Go's `defer` in
+/// `WatchGlobalSchemaVer`.
+// glue: RAII guard for deduplicating concurrent rewatches and recording rewatch duration on exit
+struct RewatchGuard {
     flag: Arc<AtomicBool>,
+    start_time: Instant,
 }
 
-impl Drop for ClearFlagOnDrop {
-    // glue: release rewatching flag on task exit
+impl Drop for RewatchGuard {
+    // glue: release rewatching flag and record rewatch metric on task exit
     fn drop(&mut self) {
+        tidb_metrics::deploy_syncer_duration(
+            tidb_metrics::SYNCER_REWATCH,
+            true,
+            self.start_time.elapsed(),
+        );
         self.flag.store(false, Ordering::Release);
     }
 }
@@ -144,6 +159,7 @@ struct GlobalVerWatcher {
     event_tx: mpsc::Sender<GlobalVersionEvent>,
     rewatching: Arc<AtomicBool>,
     cancel_forwarder: Mutex<Option<watch::Sender<bool>>>,
+    on_global_version: RwLock<Option<OnGlobalVersionFn>>,
 }
 
 impl GlobalVerWatcher {
@@ -155,7 +171,13 @@ impl GlobalVerWatcher {
             event_tx,
             rewatching: Arc::new(AtomicBool::new(false)),
             cancel_forwarder: Mutex::new(None),
+            on_global_version: RwLock::new(None),
         }
+    }
+
+    // glue: set optional global-version fan-out callback
+    fn set_on_global_version(&self, cb: OnGlobalVersionFn) {
+        *self.on_global_version.write() = Some(cb);
     }
 
     // glue: install a backend watch receiver and spawn its forwarding task
@@ -170,6 +192,7 @@ impl GlobalVerWatcher {
             prev.send_replace(true);
         }
         let event_tx = self.event_tx.clone();
+        let on_global_version = self.on_global_version.read().as_ref().map(Arc::clone);
         let fut = async move {
             loop {
                 tokio::select! {
@@ -179,6 +202,9 @@ impl GlobalVerWatcher {
                     ev = backend_rx.recv() => {
                         match ev {
                             Some(()) => {
+                                if let Some(cb) = &on_global_version {
+                                    cb();
+                                }
                                 // Coalesce bursts while preserving at least one pending reload.
                                 let _ = event_tx.try_send(GlobalVersionEvent::Updated);
                             }
@@ -238,8 +264,10 @@ impl GlobalVerWatcher {
         let flag = Arc::clone(&self.rewatching);
         let spawn_handle = rt_handle.clone();
         let fut = async move {
-            let _guard = ClearFlagOnDrop { flag };
-            let start_time = Instant::now();
+            let _guard = RewatchGuard {
+                flag,
+                start_time: Instant::now(),
+            };
             loop {
                 if *closed_rx.borrow_and_update() {
                     return;
@@ -252,12 +280,10 @@ impl GlobalVerWatcher {
                 match watch_res {
                     Ok(backend_rx) => {
                         watcher.install_receiver(backend_rx, closed_rx, rt_handle);
-                        tidb_metrics::deploy_syncer_duration(
-                            tidb_metrics::SYNCER_REWATCH,
-                            true,
-                            start_time.elapsed(),
+                        tidb_base::log_info!(
+                            "syncer rewatch global info finished",
+                            "category" => "ddl",
                         );
-                        tidb_base::log_info!("syncer rewatch global info finished");
                         return;
                     }
                     Err(_) => {
@@ -305,6 +331,7 @@ pub struct EtcdSchemaSyncer {
     closed_tx: watch::Sender<bool>,
     rt_handle: Option<tokio::runtime::Handle>,
     rewatch_retry_interval: Duration,
+    session_retry_interval: Duration,
 }
 
 /// `NewEtcdSyncer` creates a node-side [`EtcdSchemaSyncer`].
@@ -324,6 +351,7 @@ pub fn new_etcd_syncer(etcd: Arc<dyn EtcdBackend>, ddl_id: impl Into<String>) ->
         closed_tx,
         rt_handle: None,
         rewatch_retry_interval: DEFAULT_REWATCH_RETRY_INTERVAL,
+        session_retry_interval: NEW_SESSION_RETRY_INTERVAL,
     }
 }
 
@@ -336,11 +364,28 @@ impl EtcdSchemaSyncer {
         self
     }
 
+    /// Registers a callback invoked on every `/tidb/ddl/global_schema_version` watch event,
+    /// allowing coexisting consumers (such as `poc-domain`'s `Registry`) to wake immediately
+    /// while keeping a single etcd watch.
+    // glue: single-watch wake fan-out for coexisting PoC Registry
+    pub fn with_on_global_version(self, cb: OnGlobalVersionFn) -> Self {
+        self.watcher.set_on_global_version(cb);
+        self
+    }
+
     /// Overrides the backoff between failed rewatch attempts (for deterministic tests).
     // glue: test hook for fast rewatch retry
     #[cfg(test)]
     fn with_rewatch_retry_interval(mut self, interval: Duration) -> Self {
         self.rewatch_retry_interval = interval;
+        self
+    }
+
+    /// Overrides `util.NewSession` retry backoff (default 200ms) for fast deterministic tests.
+    // glue: test hook for fast session retry
+    #[cfg(test)]
+    fn with_session_retry_interval(mut self, interval: Duration) -> Self {
+        self.session_retry_interval = interval;
         self
     }
 
@@ -371,36 +416,53 @@ impl EtcdSchemaSyncer {
     // glue: inner body of etcdSyncer.Init
     async fn init_inner(&self) -> Result<(), Error> {
         let mut closed_rx = self.closed_tx.subscribe();
-        let session = new_session_with_retry(
+        let log_prefix = format!("[ddl-syncer] {}", self.self_schema_ver_path);
+        let session = new_etcd_session_with_cancel(
             self.etcd.as_ref(),
-            NEW_SESSION_DEFAULT_RETRY_CNT,
+            &log_prefix,
+            Some(NEW_SESSION_DEFAULT_RETRY_CNT),
             DDL_SESSION_TTL,
-            &mut closed_rx,
+            self.session_retry_interval,
+            Some(&mut closed_rx),
         )
         .await?;
         let lease_id = session.lease();
         *self.session.write() = Some(session);
 
-        self.watcher
+        if let Err(err) = self
+            .watcher
             .watch(
                 self.etcd.as_ref(),
                 DDLGlobalSchemaVersion,
                 self.closed_tx.subscribe(),
                 self.rt_handle.clone(),
             )
-            .await?;
+            .await
+        {
+            if let Some(s) = self.session.write().take() {
+                s.stop();
+            }
+            return Err(err);
+        }
 
-        // Unconditionally write selfSchemaVerPath = "0" on the lease regardless of EnableMDL
-        // so an online `SET GLOBAL tidb_enable_metadata_lock = OFF` transition stays safe.
-        put_kv_to_etcd(
+        // Unconditionally write selfSchemaVerPath = "0" on the lease regardless of EnableMDL.
+        if let Err(err) = put_kv_to_etcd(
             self.etcd.as_ref(),
-            KEY_OP_DEFAULT_RETRY_CNT,
+            Some(KEY_OP_DEFAULT_RETRY_CNT),
             &self.self_schema_ver_path,
             InitialVersion,
             Some(lease_id),
             &mut closed_rx,
         )
         .await
+        {
+            self.watcher.stop();
+            if let Some(s) = self.session.write().take() {
+                s.stop();
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// `Done` returns a watch receiver that signals `true` (or closes) when the active etcd
@@ -431,11 +493,15 @@ impl EtcdSchemaSyncer {
     // glue: inner body of etcdSyncer.Restart
     async fn restart_inner(&self) -> Result<(), Error> {
         let mut closed_rx = self.closed_tx.subscribe();
-        let session = new_session_with_retry(
+        let log_prefix = format!("[ddl-syncer] {}", self.self_schema_ver_path);
+        // Go syncer.go:252: util.NewSessionRetryUnlimited
+        let session = new_etcd_session_with_cancel(
             self.etcd.as_ref(),
-            NEW_SESSION_DEFAULT_RETRY_CNT,
+            &log_prefix,
+            None,
             DDL_SESSION_TTL,
-            &mut closed_rx,
+            self.session_retry_interval,
+            Some(&mut closed_rx),
         )
         .await?;
         let lease_id = session.lease();
@@ -443,12 +509,13 @@ impl EtcdSchemaSyncer {
             old.stop();
         }
 
-        // Unconditionally write selfSchemaVerPath = "0" on the new lease regardless of EnableMDL.
+        // Unconditionally write selfSchemaVerPath = "0" on the new lease regardless of EnableMDL
+        // with Go syncer.go:260 `putKeyRetryUnlimited` bounded by `KEY_OP_DEFAULT_TIMEOUT` (2s).
         tokio::time::timeout(
             KEY_OP_DEFAULT_TIMEOUT,
             put_kv_to_etcd(
                 self.etcd.as_ref(),
-                KEY_OP_DEFAULT_RETRY_CNT,
+                None,
                 &self.self_schema_ver_path,
                 InitialVersion,
                 Some(lease_id),
@@ -503,43 +570,38 @@ impl EtcdSchemaSyncer {
                 .as_ref()
                 .map(EtcdSession::lease)
                 .ok_or_else(|| errors::new("schema syncer session is not initialized"))?;
-            put_kv_to_etcd(
-                self.etcd.as_ref(),
-                KEY_OP_DEFAULT_RETRY_CNT,
-                &self.self_schema_ver_path,
-                &ver,
-                Some(lease_id),
-                &mut closed_rx,
+            // Go syncer.go:287: `putKeyRetryUnlimited` bounded by `KEY_OP_DEFAULT_TIMEOUT` (2s).
+            tokio::time::timeout(
+                KEY_OP_DEFAULT_TIMEOUT,
+                put_kv_to_etcd(
+                    self.etcd.as_ref(),
+                    None,
+                    &self.self_schema_ver_path,
+                    &ver,
+                    Some(lease_id),
+                    &mut closed_rx,
+                ),
             )
             .await
+            .map_err(|_| errors::new("context deadline exceeded"))
+            .and_then(|r| r)
         };
         tidb_metrics::update_self_version_duration(res.is_ok(), start_time.elapsed());
         res
     }
 
-    /// `removeSelfVersionPath` deletes `/tidb/ddl/all_schema_versions/<ddl_id>` and revokes
-    /// the active etcd session lease.
+    /// `removeSelfVersionPath` deletes `/tidb/ddl/all_schema_versions/<ddl_id>` and observes
+    /// `tidb_ddl_deploy_syncer_duration_seconds{type="clear"}`.
     // go: etcdSyncer.removeSelfVersionPath L1
     pub async fn remove_self_version_path(&self) -> Result<(), Error> {
         let start_time = Instant::now();
-        let delete_res = delete_key_from_etcd(
-            &self.self_schema_ver_path,
+        let res = delete_key_from_etcd(
             self.etcd.as_ref(),
+            &self.self_schema_ver_path,
             KEY_OP_DEFAULT_RETRY_CNT,
             KEY_OP_DEFAULT_TIMEOUT,
         )
         .await;
-        let taken_session = self.session.write().take();
-        let revoke_res = if let Some(session) = taken_session {
-            let lease_id = session.lease();
-            session.stop();
-            self.etcd
-                .revoke_lease(lease_id, KEY_OP_DEFAULT_TIMEOUT)
-                .await
-        } else {
-            Ok(())
-        };
-        let res = delete_res.and(revoke_res);
         tidb_metrics::deploy_syncer_duration(
             tidb_metrics::SYNCER_CLEAR,
             res.is_ok(),
@@ -548,13 +610,28 @@ impl EtcdSchemaSyncer {
         res
     }
 
-    /// `Close` stops the watcher and removes this node's self-version path from etcd.
+    /// `Close` stops the watcher, removes this node's self-version path from etcd, and stops /
+    /// revokes the active etcd session lease.
     // go: etcdSyncer.Close L1
     pub async fn close(&self) {
         self.closed_tx.send_replace(true);
         self.watcher.stop();
         if let Err(err) = self.remove_self_version_path().await {
-            tidb_base::log_error!("remove self version path failed", "error" => &err);
+            tidb_base::log_error!(
+                "remove self version path failed",
+                "category" => "ddl",
+                "error" => &err,
+            );
+        }
+        // glue: stop keepalive and revoke lease on close outside SYNCER_CLEAR timing
+        let taken_session = self.session.write().take();
+        if let Some(session) = taken_session {
+            let lease_id = session.lease();
+            session.stop();
+            let _ = self
+                .etcd
+                .revoke_lease(lease_id, KEY_OP_DEFAULT_TIMEOUT)
+                .await;
         }
     }
 }
@@ -605,51 +682,23 @@ impl SchemaSyncer for EtcdSchemaSyncer {
 // Etcd retry helpers (mirroring pkg/ddl/util/util.go)
 // ---------------------------------------------------------------------------
 
-// glue: exit-aware util.NewSession retry wrapper
-async fn new_session_with_retry(
-    etcd: &dyn EtcdBackend,
-    retry_cnt: usize,
-    ttl_secs: i64,
-    closed_rx: &mut watch::Receiver<bool>,
-) -> Result<EtcdSession, Error> {
-    let mut last_err = None;
-    for attempt in 0..retry_cnt.max(1) {
-        if *closed_rx.borrow_and_update() {
-            return Err(errors::new("schema syncer is closed"));
-        }
-        let res = tokio::select! {
-            biased;
-            _ = wait_watch_true(closed_rx) => return Err(errors::new("schema syncer is closed")),
-            res = etcd.new_session(ttl_secs) => res,
-        };
-        match res {
-            Ok(session) => return Ok(session),
-            Err(err) => {
-                last_err = Some(err);
-                if attempt + 1 < retry_cnt {
-                    tokio::select! {
-                        biased;
-                        _ = wait_watch_true(closed_rx) => return Err(errors::new("schema syncer is closed")),
-                        _ = tokio::time::sleep(KEY_OP_RETRY_INTERVAL) => {}
-                    }
-                }
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| errors::new("create etcd session failed")))
-}
-
-// glue: util.PutKVToEtcd retry wrapper
+// glue: util.PutKVToEtcd retry wrapper (`retry_cnt = None` mirrors `putKeyRetryUnlimited`)
 async fn put_kv_to_etcd(
     etcd: &dyn EtcdBackend,
-    retry_cnt: usize,
+    retry_cnt: Option<usize>,
     key: &str,
     val: &str,
     lease: Option<i64>,
     closed_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), Error> {
     let mut last_err = None;
-    for attempt in 0..retry_cnt.max(1) {
+    let mut attempt = 0usize;
+    loop {
+        if let Some(max) = retry_cnt
+            && attempt >= max.max(1)
+        {
+            break;
+        }
         if *closed_rx.borrow_and_update() {
             return Err(errors::new("schema syncer is closed"));
         }
@@ -658,18 +707,21 @@ async fn put_kv_to_etcd(
             Err(err) => {
                 tidb_base::log_warn!(
                     "etcd-cli put kv failed",
+                    "category" => "ddl",
                     "key" => key,
                     "value" => val,
                     "error" => &err,
                     "retryCnt" => attempt,
                 );
                 last_err = Some(err);
-                if attempt + 1 < retry_cnt {
-                    tokio::select! {
-                        biased;
-                        _ = wait_watch_true(closed_rx) => return Err(errors::new("schema syncer is closed")),
-                        _ = tokio::time::sleep(KEY_OP_RETRY_INTERVAL) => {}
-                    }
+                attempt += 1;
+                if retry_cnt.is_some_and(|max| attempt >= max.max(1)) {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(closed_rx) => return Err(errors::new("schema syncer is closed")),
+                    _ = tokio::time::sleep(KEY_OP_RETRY_INTERVAL) => {}
                 }
             }
         }
@@ -701,6 +753,7 @@ async fn put_kv_to_etcd_mono(
         };
         tidb_base::log_warn!(
             "etcd-cli put kv failed",
+            "category" => "ddl",
             "key" => key,
             "value" => val,
             "error" => &err,
@@ -716,31 +769,6 @@ async fn put_kv_to_etcd_mono(
         }
     }
     Err(last_err.unwrap_or_else(|| errors::new("put kv mono to etcd failed")))
-}
-
-// glue: util.DeleteKeyFromEtcd retry wrapper
-async fn delete_key_from_etcd(
-    key: &str,
-    etcd: &dyn EtcdBackend,
-    retry_cnt: usize,
-    timeout: Duration,
-) -> Result<(), Error> {
-    let mut last_err = None;
-    for attempt in 0..retry_cnt.max(1) {
-        match etcd.delete(key, timeout).await {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                tidb_base::log_warn!(
-                    "etcd-cli delete key failed",
-                    "key" => key,
-                    "error" => &err,
-                    "retryCnt" => attempt,
-                );
-                last_err = Some(err);
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| errors::new("delete key from etcd failed")))
 }
 
 #[cfg(test)]
@@ -770,13 +798,18 @@ mod tests {
         next_lease_id: i64,
         session_ttls: Vec<i64>,
         session_done_txs: Vec<watch::Sender<bool>>,
+        session_stop_rxs: Vec<watch::Receiver<bool>>,
         revoked_leases: Vec<i64>,
         watch_keys: Vec<String>,
         watch_senders: Vec<Option<mpsc::Sender<()>>>,
         fail_watch_remaining: usize,
         fail_mono_cas_remaining: usize,
+        fail_session_remaining: usize,
+        fail_plain_put_remaining: usize,
+        fail_revoke: bool,
         mono_put_calls: usize,
         plain_put_calls: usize,
+        session_calls: usize,
     }
 
     struct MockSyncerEtcd {
@@ -881,6 +914,10 @@ mod tests {
             Box::pin(async move {
                 let mut st = self.state.lock();
                 st.plain_put_calls += 1;
+                if st.fail_plain_put_remaining > 0 {
+                    st.fail_plain_put_remaining -= 1;
+                    return Err(errors::new("injected plain put failure"));
+                }
                 st.kvs.insert(key, (value, lease));
                 Ok(())
             })
@@ -918,12 +955,19 @@ mod tests {
         fn new_session(&self, ttl_secs: i64) -> BoxFuture<'_, Result<EtcdSession, Error>> {
             Box::pin(async move {
                 let mut st = self.state.lock();
+                st.session_calls += 1;
+                if st.fail_session_remaining > 0 {
+                    st.fail_session_remaining -= 1;
+                    return Err(errors::new("injected session failure"));
+                }
                 st.next_lease_id += 1;
                 let lease_id = st.next_lease_id;
                 st.session_ttls.push(ttl_secs);
                 let (done_tx, done_rx) = watch::channel(false);
+                let (stop_tx, stop_rx) = watch::channel(false);
                 st.session_done_txs.push(done_tx);
-                Ok(EtcdSession::new(lease_id, done_rx, None))
+                st.session_stop_rxs.push(stop_rx);
+                Ok(EtcdSession::new(lease_id, done_rx, Some(stop_tx)))
             })
         }
 
@@ -934,6 +978,9 @@ mod tests {
         ) -> BoxFuture<'_, Result<(), Error>> {
             Box::pin(async move {
                 let mut st = self.state.lock();
+                if st.fail_revoke {
+                    return Err(errors::new("injected revoke failure"));
+                }
                 st.revoked_leases.push(lease_id);
                 st.kvs.retain(|_, (_, lease)| *lease != Some(lease_id));
                 Ok(())
@@ -1073,7 +1120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_self_version_path_deletes_key_and_revokes_lease() {
+    async fn remove_self_version_path_deletes_key_only_and_close_revokes_lease() {
         let _lock = TEST_GLOBAL_LOCK.lock().await;
         let _mdl = EnableMdlGuard::set(false);
         let etcd = MockSyncerEtcd::new();
@@ -1081,16 +1128,118 @@ mod tests {
         syncer.init().await.unwrap();
         let lease_id = syncer.lease_id().unwrap();
 
+        // Even if lease revoke fails, remove_self_version_path only deletes the key and
+        // records SYNCER_CLEAR ok (matching Go etcdSyncer.removeSelfVersionPath).
+        etcd.state.lock().fail_revoke = true;
         let clear_before =
             tidb_metrics::deploy_syncer_sample_count(tidb_metrics::SYNCER_CLEAR, true);
         syncer.remove_self_version_path().await.unwrap();
         assert_eq!(etcd.get_kv("/tidb/ddl/all_schema_versions/node-4"), None);
-        assert_eq!(etcd.state.lock().revoked_leases, vec![lease_id]);
-        assert!(syncer.lease_id().is_none());
+        assert!(etcd.state.lock().revoked_leases.is_empty());
+        assert_eq!(syncer.lease_id(), Some(lease_id));
         assert_eq!(
             tidb_metrics::deploy_syncer_sample_count(tidb_metrics::SYNCER_CLEAR, true),
             clear_before + 1
         );
+
+        // close() stops the session and revokes its lease outside remove_self_version_path.
+        etcd.state.lock().fail_revoke = false;
+        syncer.close().await;
+        assert_eq!(etcd.state.lock().revoked_leases, vec![lease_id]);
+        assert!(syncer.lease_id().is_none());
+        assert!(*etcd.state.lock().session_stop_rxs[0].borrow());
+    }
+
+    #[tokio::test]
+    async fn restart_and_mdl_off_update_retry_past_three_transient_failures() {
+        let _lock = TEST_GLOBAL_LOCK.lock().await;
+        let _mdl = EnableMdlGuard::set(false);
+        let etcd = MockSyncerEtcd::new();
+        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-retry")
+            .with_session_retry_interval(Duration::from_millis(5));
+        syncer.init().await.unwrap();
+
+        // Restart uses NewSessionRetryUnlimited + putKeyRetryUnlimited (bounded by 2s timeout):
+        // 4 transient session failures and 4 transient put failures must both recover.
+        {
+            let mut st = etcd.state.lock();
+            st.fail_session_remaining = 4;
+            st.fail_plain_put_remaining = 4;
+        }
+        syncer.restart().await.unwrap();
+        assert_eq!(etcd.state.lock().session_calls, 1 + 5);
+        assert_eq!(
+            etcd.get_kv("/tidb/ddl/all_schema_versions/node-retry"),
+            Some(("0".to_owned(), syncer.lease_id()))
+        );
+
+        // UpdateSelfVersion with MDL OFF also uses putKeyRetryUnlimited bounded by 2s timeout.
+        etcd.state.lock().fail_plain_put_remaining = 4;
+        syncer.update_self_version(0, 99).await.unwrap();
+        assert_eq!(
+            etcd.get_kv("/tidb/ddl/all_schema_versions/node-retry"),
+            Some(("99".to_owned(), syncer.lease_id()))
+        );
+
+        syncer.close().await;
+    }
+
+    #[tokio::test]
+    async fn init_failure_on_watch_stops_and_clears_created_session() {
+        let _lock = TEST_GLOBAL_LOCK.lock().await;
+        let etcd = MockSyncerEtcd::new();
+        etcd.state.lock().fail_watch_remaining = 1;
+        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-fail-init");
+
+        assert!(syncer.init().await.is_err());
+        assert!(syncer.lease_id().is_none());
+        assert!(
+            *etcd.state.lock().session_stop_rxs[0].borrow(),
+            "session created before failed watch must be stopped"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_global_version_callback_fires_and_canceled_rewatch_records_metric() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _lock = TEST_GLOBAL_LOCK.lock().await;
+        let etcd = MockSyncerEtcd::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let syncer = new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, "node-wake")
+            .with_on_global_version(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            }))
+            .with_rewatch_retry_interval(Duration::from_millis(50));
+        syncer.init().await.unwrap();
+
+        etcd.send_watch_event();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), syncer.recv_global_version())
+                .await
+                .unwrap(),
+            GlobalVersionEvent::Updated
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // Close mid-rewatch -> RewatchGuard still records SYNCER_REWATCH ok once.
+        etcd.state.lock().fail_watch_remaining = 100;
+        let rewatch_before =
+            tidb_metrics::deploy_syncer_sample_count(tidb_metrics::SYNCER_REWATCH, true);
+        syncer.watch_global_schema_ver();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        syncer.close().await;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while tidb_metrics::deploy_syncer_sample_count(tidb_metrics::SYNCER_REWATCH, true)
+            == rewatch_before
+        {
+            assert!(
+                Instant::now() < deadline,
+                "canceled rewatch must record SYNCER_REWATCH metric"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]

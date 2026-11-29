@@ -1163,14 +1163,14 @@ async fn put_kv_to_etcd(
 }
 
 // glue: retry wrapper mirroring pkg/ddl/util/util.go:276-289 DeleteKeyFromEtcd (no sleep, category=ddl)
-async fn delete_key_from_etcd(
+pub(crate) async fn delete_key_from_etcd(
     etcd: &dyn EtcdBackend,
     key: &str,
     retry_cnt: usize,
     timeout: Duration,
 ) -> Result<(), Error> {
     let mut last_err = None;
-    for i in 0..retry_cnt {
+    for i in 0..retry_cnt.max(1) {
         match etcd.delete(key, timeout).await {
             Ok(()) => return Ok(()),
             Err(err) => {
@@ -1195,12 +1195,54 @@ async fn new_etcd_session(
     retry_cnt: usize,
     ttl_secs: i64,
 ) -> Result<EtcdSession, Error> {
+    new_etcd_session_with_cancel(
+        etcd,
+        log_prefix,
+        Some(retry_cnt),
+        ttl_secs,
+        NEW_SESSION_RETRY_INTERVAL,
+        None,
+    )
+    .await
+}
+
+// glue: shared util.NewSession retry wrapper supporting unlimited retries (`retry_cnt = None`)
+// and cancellation via `closed_rx` (used by both `InfoSyncer` and `EtcdSchemaSyncer`).
+pub(crate) async fn new_etcd_session_with_cancel(
+    etcd: &dyn EtcdBackend,
+    log_prefix: &str,
+    retry_cnt: Option<usize>,
+    ttl_secs: i64,
+    retry_interval: Duration,
+    mut closed_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<EtcdSession, Error> {
     let mut last_err = None;
-    for failed_cnt in 0..retry_cnt {
-        match etcd.new_session(ttl_secs).await {
+    let mut failed_cnt = 0usize;
+    loop {
+        if let Some(max) = retry_cnt
+            && failed_cnt >= max.max(1)
+        {
+            break;
+        }
+        if let Some(rx) = closed_rx.as_deref_mut()
+            && *rx.borrow_and_update()
+        {
+            return Err(errors::new("context canceled"));
+        }
+        let res = match closed_rx.as_deref_mut() {
+            Some(rx) => tokio::select! {
+                biased;
+                _ = crate::syncer::wait_watch_true(rx) => {
+                    return Err(errors::new("context canceled"));
+                }
+                r = etcd.new_session(ttl_secs) => r,
+            },
+            None => etcd.new_session(ttl_secs).await,
+        };
+        match res {
             Ok(s) => return Ok(s),
             Err(err) => {
-                if failed_cnt % NEW_SESSION_LOG_INTERVAL_CNT == 0 {
+                if failed_cnt.is_multiple_of(NEW_SESSION_LOG_INTERVAL_CNT) {
                     tidb_base::log_warn!(
                         "failed to new session to etcd",
                         "ownerInfo" => log_prefix,
@@ -1211,7 +1253,20 @@ async fn new_etcd_session(
                     return Err(err);
                 }
                 last_err = Some(err);
-                tokio::time::sleep(NEW_SESSION_RETRY_INTERVAL).await;
+                failed_cnt += 1;
+                if retry_cnt.is_some_and(|max| failed_cnt >= max.max(1)) {
+                    break;
+                }
+                match closed_rx.as_deref_mut() {
+                    Some(rx) => tokio::select! {
+                        biased;
+                        _ = crate::syncer::wait_watch_true(rx) => {
+                            return Err(errors::new("context canceled"));
+                        }
+                        _ = tokio::time::sleep(retry_interval) => {}
+                    },
+                    None => tokio::time::sleep(retry_interval).await,
+                }
             }
         }
     }

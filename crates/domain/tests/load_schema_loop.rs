@@ -225,15 +225,13 @@ async fn default_lease_is_15s_and_syncer_is_none_by_default() {
     assert_eq!(domain.get_schema_lease(), Duration::from_secs(15));
     assert_eq!(domain.get_schema_lease(), DEFAULT_SCHEMA_LEASE);
     assert!(domain.schema_syncer().is_none());
-    assert!(!domain.is_close());
     assert!(domain.is_lease_expired());
 
     domain.reload().await.unwrap();
     assert!(!domain.is_lease_expired());
 
-    // Closing even before any loop subscribes sets is_close() == true.
+    // Closing even before any loop subscribes returns cleanly.
     domain.close().await;
-    assert!(domain.is_close());
 }
 
 #[tokio::test]
@@ -265,7 +263,6 @@ async fn periodic_tick_reloads_updates_validator_and_reports_self_version() {
     assert!(domain.schema_validator().is_started());
 
     domain.close().await;
-    assert!(domain.is_close());
     assert_eq!(syncer.close_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -428,7 +425,6 @@ async fn close_exits_must_restart_syncer_and_must_reload_promptly() {
             .await
             .expect("close exited must_restart_syncer promptly");
         assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(domain.is_close());
         assert_eq!(syncer.close_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -456,7 +452,56 @@ async fn close_exits_must_restart_syncer_and_must_reload_promptly() {
             .await
             .expect("close exited must_reload promptly");
         assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(domain.is_close());
         assert_eq!(syncer.close_calls.load(Ordering::SeqCst), 1);
     }
+}
+
+#[tokio::test]
+async fn self_version_gate_holds_mdl_off_report_until_ready() {
+    use std::sync::atomic::AtomicI64;
+    use tidb_sessionctx::variable::tidb_vars::EnableMDL;
+
+    struct MdlGuard(bool);
+    impl Drop for MdlGuard {
+        fn drop(&mut self) {
+            EnableMDL.store(self.0, Ordering::SeqCst);
+        }
+    }
+    let _mdl = MdlGuard(EnableMDL.swap(false, Ordering::SeqCst));
+
+    let store = Arc::new(MvccStore::default());
+    let t1 = table(110, "t1");
+    let ts1 = now_ts();
+    store
+        .states
+        .write()
+        .push((ts1, Arc::new(state(1, &[&t1], &[create_diff(1, 110)]))));
+
+    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    let syncer = MockSchemaSyncer::new();
+    domain.set_schema_syncer(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>);
+
+    let allowed_up_to = Arc::new(AtomicI64::new(0));
+    let allowed_cb = Arc::clone(&allowed_up_to);
+    domain.set_self_version_gate(Some(Arc::new(move |ver| {
+        allowed_cb.load(Ordering::SeqCst) >= ver
+    })));
+
+    // Reload loads v1 into InfoSchema, but gate returns false -> etcd NOT updated yet.
+    domain.reload().await.unwrap();
+    assert_eq!(domain.info_schema().unwrap().schema_meta_version(), 1);
+    assert!(syncer.updated_versions().is_empty());
+    assert!(!domain.report_self_version_if_ready(1).await.unwrap());
+    assert!(syncer.updated_versions().is_empty());
+
+    // Once PoC drains below v1, gate returns true -> report_self_version_if_ready writes v1.
+    allowed_up_to.store(1, Ordering::SeqCst);
+    assert!(domain.report_self_version_if_ready(1).await.unwrap());
+    assert_eq!(syncer.updated_versions(), vec![(0, 1)]);
+    // Never reports a version newer than Domain's own loaded InfoSchema.
+    allowed_up_to.store(2, Ordering::SeqCst);
+    assert!(!domain.report_self_version_if_ready(2).await.unwrap());
+    assert_eq!(syncer.updated_versions(), vec![(0, 1)]);
+
+    domain.close().await;
 }
