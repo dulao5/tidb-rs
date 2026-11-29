@@ -21,11 +21,11 @@ use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_mysql_protocol::{
     ColumnDef, ColumnType, ConnectionInfo, OkInfo, Response, ResultSet as PocResultSet,
-    SessionFactory as _, SessionHandler as _, SqlError, Value,
+    SessionHandler as _, SqlError, Value,
 };
+use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
-use tidb_parser::{ParseError, ParseOptions};
 use tidb_privilege::{GLOBAL_JWKS, UserPrivileges};
 use tidb_server::column::Info;
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet as ServerResultSet};
@@ -440,7 +440,7 @@ impl IDriver for PocDriver {
         };
         let mut session = self
             .factory
-            .open_session(&info)
+            .open_unauthenticated_session(&info)
             .map_err(sql_error_to_base)?;
         if let Some(router) = &mut session.router {
             let ns = router.new_stack_mut().session_mut();
@@ -485,24 +485,6 @@ impl PocSessionCtx {
             fallback_in_bytes: AtomicU64::new(0),
             fallback_out_bytes: AtomicU64::new(0),
         }
-    }
-
-    /// Configures `collation`, `capability`, and `conn_id` on an already-authenticated
-    /// [`Session`] (whose `open_session` + `use_db` ran during handshake) and wraps it in a
-    /// [`PocSessionCtx`].
-    pub fn from_authenticated_session(
-        mut session: Session,
-        conn_id: u64,
-        capability: u32,
-        collation: u8,
-    ) -> Result<Box<dyn QueryCtx>, Error> {
-        if let Some(router) = &mut session.router {
-            let ns = router.new_stack_mut().session_mut();
-            ns.set_collation(i32::from(collation))?;
-            ns.set_client_capability(capability);
-            ns.set_connection_id(conn_id);
-        }
-        Ok(Box::new(Self::new(session)))
     }
 
     /// Borrows the underlying [`Session`].
@@ -689,8 +671,45 @@ impl QueryCtx for PocSessionCtx {
             .as_ref()
             .map(|p| Arc::clone(p.handle()))
         else {
-            self.session.state.user = user.username.clone();
+            let verified = user.username == self.session.state.shared.user
+                && self
+                    .session
+                    .state
+                    .shared
+                    .credential
+                    .verify_native(salt, auth_data);
+            if !verified {
+                let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
+                return Err(
+                    tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                        user.username.clone(),
+                        user.hostname.clone(),
+                        has_pwd
+                    )),
+                );
+            }
+            let auth_user = user.username.clone();
+            let auth_host = "%".to_owned();
+            self.session.state.raw_user = user.username.clone();
+            self.session.state.peer_host = user.hostname.clone();
+            self.session.state.user = format!("{}@{}", user.username, user.hostname);
+            self.session.state.auth_user = auth_user.clone();
+            self.session.state.auth_host = auth_host.clone();
+            self.session.state.current_user = format!("{auth_user}@{auth_host}");
+            self.session.state.reopen.info.user = user.username.clone();
             self.session.state.reopen.info.peer = user.hostname.clone();
+            self.session.state.reopen.info.auth_user = Some(auth_user.clone());
+            self.session.state.reopen.info.auth_host = Some(auth_host.clone());
+            if let Some(se) = self.as_tidb_session_mut() {
+                se.vars_mut().user = Some(UserIdentity {
+                    username: user.username.clone(),
+                    hostname: user.hostname.clone(),
+                    current_user: false,
+                    auth_username: auth_user,
+                    auth_hostname: auth_host,
+                    auth_plugin: user.auth_plugin.clone(),
+                });
+            }
             return Ok(());
         };
         let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
@@ -721,8 +740,16 @@ impl QueryCtx for PocSessionCtx {
         up.auth_success(&auth_user, &auth_host);
         let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
         let pm: tidb_privilege::PrivilegeManagerRef = Arc::new(up);
-        self.session.state.user = user.username.clone();
+        self.session.state.raw_user = user.username.clone();
+        self.session.state.peer_host = user.hostname.clone();
+        self.session.state.user = format!("{}@{}", user.username, user.hostname);
+        self.session.state.auth_user = auth_user.clone();
+        self.session.state.auth_host = auth_host.clone();
+        self.session.state.current_user = format!("{auth_user}@{auth_host}");
+        self.session.state.reopen.info.user = user.username.clone();
         self.session.state.reopen.info.peer = user.hostname.clone();
+        self.session.state.reopen.info.auth_user = Some(auth_user.clone());
+        self.session.state.reopen.info.auth_host = Some(auth_host.clone());
         self.session.state.privilege_manager = Some(Arc::clone(&pm));
         self.session.state.active_roles = default_roles.clone();
         if let Some(se) = self.as_tidb_session_mut() {
@@ -753,7 +780,14 @@ impl QueryCtx for PocSessionCtx {
             .as_ref()
             .map(|p| Arc::clone(p.handle()))
         else {
-            self.session.state.user = user.username.clone();
+            let auth_user = user.username.clone();
+            let auth_host = "%".to_owned();
+            self.session.state.raw_user = user.username.clone();
+            self.session.state.peer_host = user.hostname.clone();
+            self.session.state.user = format!("{}@{}", user.username, user.hostname);
+            self.session.state.auth_user = auth_user.clone();
+            self.session.state.auth_host = auth_host.clone();
+            self.session.state.current_user = format!("{auth_user}@{auth_host}");
             return true;
         };
         let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
@@ -770,8 +804,20 @@ impl QueryCtx for PocSessionCtx {
         if !up.get_auth_without_verification(auth_user, auth_host) {
             return false;
         }
-        let default_roles = handle.get().get_default_roles(&up.user, &up.host);
+        let matched_user = up.user.clone();
+        let matched_host = up.host.clone();
+        let default_roles = handle.get().get_default_roles(&matched_user, &matched_host);
         let pm: tidb_privilege::PrivilegeManagerRef = Arc::new(up);
+        self.session.state.raw_user = user.username.clone();
+        self.session.state.peer_host = user.hostname.clone();
+        self.session.state.user = format!("{}@{}", user.username, user.hostname);
+        self.session.state.auth_user = matched_user.clone();
+        self.session.state.auth_host = matched_host.clone();
+        self.session.state.current_user = format!("{matched_user}@{matched_host}");
+        self.session.state.reopen.info.user = user.username.clone();
+        self.session.state.reopen.info.peer = user.hostname.clone();
+        self.session.state.reopen.info.auth_user = Some(matched_user);
+        self.session.state.reopen.info.auth_host = Some(matched_host);
         self.session.state.privilege_manager = Some(Arc::clone(&pm));
         self.session.state.active_roles = default_roles.clone();
         if let Some(se) = self.as_tidb_session_mut() {

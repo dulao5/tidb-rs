@@ -354,33 +354,91 @@ fn main() {
         let _ = tidb_log::sync();
         std::process::exit(2);
     }
-    let tls = match tls_config(&args) {
-        Ok(tls) => tls,
-        Err(e) => {
-            // Like TiDB: invalid configured certificates halt startup rather than silently
-            // downgrading connections.
-            let err_str = e.to_string();
-            tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
-            let _ = tidb_log::sync();
-            std::process::exit(2);
-        }
+    let (poc_tls, server_tls_state) = if args.protocol_engine == "server" {
+        let ssl_ca = args
+            .ssl_ca
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tidb_cfg.security.ssl_ca.clone());
+        let ssl_cert = args
+            .ssl_cert
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tidb_cfg.security.ssl_cert.clone());
+        let ssl_key = args
+            .ssl_key
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| tidb_cfg.security.ssl_key.clone());
+        let auto_tls = args.auto_tls || tidb_cfg.security.auto_tls;
+        let rsa_key_size = usize::try_from(tidb_cfg.security.rsa_key_size).unwrap_or(4096);
+        let require_secure_transport =
+            tidb_sessionctx::variable::hook_state::RequireSecureTransport
+                .load(std::sync::atomic::Ordering::SeqCst);
+        let (srv_tls, auto_reload) = match tidb_server::tls::load_tls_certificates(
+            &ssl_ca,
+            &ssl_key,
+            &ssl_cert,
+            auto_tls,
+            rsa_key_size,
+            &tidb_cfg.security.min_tls_version,
+            &tidb_cfg.temp_storage_path,
+            require_secure_transport,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Like TiDB: invalid configured certificates halt startup rather than silently
+                // downgrading connections.
+                let err_str = e.to_string();
+                tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
+                let _ = tidb_log::sync();
+                std::process::exit(2);
+            }
+        };
+        (
+            None,
+            Some((
+                srv_tls,
+                auto_reload,
+                ssl_ca,
+                ssl_key,
+                ssl_cert,
+                auto_tls,
+                rsa_key_size,
+            )),
+        )
+    } else {
+        let tls = match tls_config(&args) {
+            Ok(tls) => tls,
+            Err(e) => {
+                // Like TiDB: invalid configured certificates halt startup rather than silently
+                // downgrading connections.
+                let err_str = e.to_string();
+                tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
+                let _ = tidb_log::sync();
+                std::process::exit(2);
+            }
+        };
+        (tls, None)
     };
-    if let Err(e) = validate_protocol_engine_tls(&args.protocol_engine, tls.is_some()) {
-        // Fail fast rather than silently dropping TLS and letting PREFERRED clients fall back to
-        // plaintext before D03.1 Part 2b ports `upgradeToTLS`.
-        let err_str = e.to_string();
-        tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
-        let _ = tidb_log::sync();
-        std::process::exit(2);
-    }
+    let tls_enabled = poc_tls.is_some()
+        || server_tls_state
+            .as_ref()
+            .is_some_and(|(srv_tls, ..)| srv_tls.is_some());
     let config = ServerConfig {
         server_version: server_ver.clone(),
         default_auth_plugin: args.default_auth_plugin.clone(),
-        tls,
+        tls: poc_tls,
         ..ServerConfig::default()
     };
     apply_startup_global_vars(&tidb_cfg, effective_port);
-    if config.tls.is_some() {
+    tidb_sessionctx::variable::set_sys_var(
+        "default_authentication_plugin",
+        &args.default_auth_plugin,
+    );
+    if let Some((Some(_), _, ref ca, ref key, ref cert, ..)) = server_tls_state {
+        tidb_server::server::set_ssl_variable(ca, key, cert);
+    } else if config.tls.is_some() {
         tidb_sessionctx::variable::set_sys_var("have_ssl", "YES");
         tidb_sessionctx::variable::set_sys_var("have_openssl", "YES");
         if let Some(p) = &args.ssl_cert {
@@ -624,7 +682,7 @@ fn main() {
             user: args.user.clone(),
             credential: Credential::native_from_password(&args.password),
             server_version: config.server_version.clone(),
-            tls_enabled: config.tls.is_some(),
+            tls_enabled,
         })
         .with_new_stack(new_stack)
         .map_err(std::io::Error::other)?
@@ -762,17 +820,64 @@ fn main() {
         // `mdlCheckLoop`, and `/tidb/server_id` stay alive throughout the drain window.
         let serve_res = if args.protocol_engine == "server" {
             tidb_base::log_info!(
-                "MySQL protocol engine set to ported tidb-server transport (Part 2a bootstrap)",
+                "MySQL protocol engine set to ported tidb-server transport (Part 2b handshake + TLS)",
             );
-            server_engine::serve(
+            let (
+                srv_tls,
+                auto_reload,
+                ssl_ca,
+                ssl_key,
+                ssl_cert,
+                auto_tls,
+                rsa_key_size,
+            ) = server_tls_state.expect("server_tls_state initialized for --protocol-engine=server");
+            let driver: std::sync::Arc<dyn tidb_server::driver::IDriver> =
+                std::sync::Arc::new(poc_session::server_driver::PocDriver::new(factory));
+            let tidb_server = tidb_server::server::Server::new(
+                driver,
+                std::sync::Arc::clone(&session_mgr),
+                srv_tls,
+            );
+            tidb_server.set_max_connections(tidb_cfg.max_server_connections);
+            let bg_cancel = tokio_util::sync::CancellationToken::new();
+            let auto_tls_handle = if auto_reload {
+                Some(tidb_server::tls::spawn_auto_tls_rotation(
+                    &ctrl_handle,
+                    bg_cancel.clone(),
+                    std::sync::Arc::clone(&tidb_server),
+                    tidb_server::tls::AutoTlsRotationConfig {
+                        ssl_ca,
+                        ssl_key,
+                        ssl_cert,
+                        auto_tls,
+                        rsa_key_size,
+                        min_tls_version: tidb_cfg.security.min_tls_version.clone(),
+                        temp_storage_path: tidb_cfg.temp_storage_path.clone(),
+                        interval: tidb_server::tls::AUTO_TLS_ROTATION_INTERVAL,
+                    },
+                ))
+            } else {
+                None
+            };
+            tidb_server::tls::init_jwks_reload(
+                &ctrl_handle,
+                bg_cancel.clone(),
+                &tidb_cfg.security.auth_token_jwks,
+                &tidb_cfg.security.auth_token_refresh_interval,
+            );
+            let res = server_engine::serve(
                 listener,
-                config,
-                factory,
+                tidb_server,
                 std::sync::Arc::clone(&session_mgr),
                 pool,
                 shutdown,
             )
-            .await
+            .await;
+            bg_cancel.cancel();
+            if let Some(handle) = auto_tls_handle {
+                let _ = handle.await;
+            }
+            res
         } else {
             Server::new(config, factory)
                 .with_runtime(pool, admission)
@@ -971,22 +1076,6 @@ fn tls_config(args: &Args) -> std::io::Result<Option<TlsConfig>> {
     Ok(Some(config))
 }
 
-/// Reject `--protocol-engine=server` when TLS is configured (via `--ssl-cert`/`--ssl-key` or
-/// `--auto-tls=true`) so `PREFERRED` clients never silently downgrade to plaintext before Part 2b
-/// ports `upgradeToTLS`.
-fn validate_protocol_engine_tls(
-    protocol_engine: &str,
-    tls_configured: bool,
-) -> std::io::Result<()> {
-    if protocol_engine == "server" && tls_configured {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "--protocol-engine=server does not support TLS yet (pass --auto-tls=false without --ssl-cert/--ssl-key for plaintext, or use --protocol-engine=poc for TLS; Part 2b adds upgradeToTLS)",
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering::SeqCst;
@@ -994,9 +1083,7 @@ mod tests {
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::tidb_vars::ForcePriority;
 
-    use super::{
-        Args, apply_startup_global_vars, system_hostname, validate_protocol_engine_tls,
-    };
+    use super::{Args, apply_startup_global_vars, system_hostname};
     use clap::Parser as _;
 
     #[test]
@@ -1006,19 +1093,6 @@ mod tests {
             !args.auto_tls,
             "R41 / #473: --auto-tls must default to false"
         );
-    }
-
-    #[test]
-    fn protocol_engine_server_rejects_tls_at_startup() {
-        let err = validate_protocol_engine_tls("server", true)
-            .expect_err("server engine must fail fast when TLS is configured");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("--protocol-engine=server"));
-
-        validate_protocol_engine_tls("server", false)
-            .expect("server engine without TLS must be allowed");
-        validate_protocol_engine_tls("poc", true).expect("poc engine with TLS must be allowed");
-        validate_protocol_engine_tls("poc", false).expect("poc engine without TLS must be allowed");
     }
 
     #[test]

@@ -217,15 +217,30 @@ impl SessionFactory for Factory {
     }
 
     fn open_session(&self, info: &ConnectionInfo) -> Result<Session, SqlError> {
-        self.open_session_with_ctrl(info, ConnControl::new(info.connection_id))
+        self.open_session_with_ctrl(info, ConnControl::new(info.connection_id), false)
     }
 }
 
 impl Factory {
+    /// Opens an unauthenticated [`Session`] for `tidb-server`'s `IDriver::open_ctx` lifecycle,
+    /// where Go TiDB opens the session *before* running `QueryCtx::auth` (and also opens a
+    /// temporary session during `writeInitialHandshake` to read
+    /// `@@global.default_authentication_plugin`).
+    ///
+    /// When cluster privileges are active, attaches a fail-closed empty-identity
+    /// `UserPrivileges` until `PocSessionCtx::auth` (or `auth_without_verification`) completes.
+    pub(crate) fn open_unauthenticated_session(
+        &self,
+        info: &ConnectionInfo,
+    ) -> Result<Session, SqlError> {
+        self.open_session_with_ctrl(info, ConnControl::new(info.connection_id), true)
+    }
+
     fn open_session_with_ctrl(
         &self,
         info: &ConnectionInfo,
         ctrl: Arc<ConnControl>,
+        allow_unauthenticated: bool,
     ) -> Result<Session, SqlError> {
         let (raw_host, port) = match info.peer.rsplit_once(':') {
             Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
@@ -252,19 +267,26 @@ impl Factory {
         let (auth_user, auth_host, active_roles, privilege_manager) =
             if let Some(privs) = &self.shared.privileges {
                 // Bind the exact `(auth_user, auth_host)` matched during `authenticate` with no
-                // TOCTOU re-match and no `(user, "%")` fallback; fail closed if absent.
-                let (Some(au), Some(ah)) = (&info.auth_user, &info.auth_host) else {
+                // TOCTOU re-match and no `(user, "%")` fallback; fail closed if absent unless
+                // opened by `PocDriver::open_ctx` prior to `QueryCtx::auth`.
+                if let (Some(au), Some(ah)) = (&info.auth_user, &info.auth_host) {
+                    let snap = privs.handle().get();
+                    let roles = snap.get_default_roles(au, ah);
+                    let pm: tidb_privilege::PrivilegeManagerRef =
+                        Arc::new(tidb_privilege::UserPrivileges::new(
+                            au.clone(),
+                            ah.clone(),
+                            Arc::clone(privs.handle()),
+                        ));
+                    (au.clone(), ah.clone(), roles, Some(pm))
+                } else if allow_unauthenticated {
+                    let pm: tidb_privilege::PrivilegeManagerRef = Arc::new(
+                        tidb_privilege::UserPrivileges::new("", "", Arc::clone(privs.handle())),
+                    );
+                    (String::new(), String::new(), Vec::new(), Some(pm))
+                } else {
                     return Err(SqlError::access_denied(&info.user, host, false));
-                };
-                let snap = privs.handle().get();
-                let roles = snap.get_default_roles(au, ah);
-                let pm: tidb_privilege::PrivilegeManagerRef =
-                    Arc::new(tidb_privilege::UserPrivileges::new(
-                        au.clone(),
-                        ah.clone(),
-                        Arc::clone(privs.handle()),
-                    ));
-                (au.clone(), ah.clone(), roles, Some(pm))
+                }
             } else {
                 (info.user.clone(), "%".to_owned(), Vec::new(), None)
             };
@@ -2307,11 +2329,11 @@ impl SessionHandler for Session {
         // Preserve the connection's live `ConnControl` so `ServerSessionManager` and `KILL`
         // stay bound to this connection after reset.
         let ctrl = Arc::clone(&self.state.ctrl);
-        let new = self
-            .state
-            .reopen
-            .factory
-            .open_session_with_ctrl(&self.state.reopen.info, ctrl)?;
+        let new = self.state.reopen.factory.open_session_with_ctrl(
+            &self.state.reopen.info,
+            ctrl,
+            false,
+        )?;
         *self = new;
         // `cc.dbname` survives the reset even when the `USE` below fails.
         self.state.conn_db.clone_from(&db);

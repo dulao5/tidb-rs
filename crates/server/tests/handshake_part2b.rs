@@ -173,9 +173,6 @@ impl QueryCtx for TestQueryCtx {
     fn enable_redact_log(&self) -> String {
         "OFF".to_owned()
     }
-    fn original_sql(&self) -> String {
-        String::new()
-    }
     fn set_connection_status(&mut self, _status: i32) {}
     fn add_in_packet_bytes(&self, _bytes: u64) {}
     fn add_out_packet_bytes(&self, _bytes: u64) {}

@@ -14,9 +14,9 @@ use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
+use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
-use tidb_parser::{ParseError, ParseOptions};
 use tidb_privilege::{GLOBAL_JWKS, Handle as PrivHandle, JwksImpl, UserPrivileges};
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
@@ -130,6 +130,13 @@ impl TiDBContext {
             priv_handle: None,
             jwks: None,
         }
+    }
+
+    /// Attaches a privilege handle for handshake authentication.
+    // glue: privilege handle builder for TiDBContext
+    pub fn with_privilege_handle(mut self, handle: Arc<PrivHandle>) -> Self {
+        self.priv_handle = Some(handle);
+        self
     }
 
     /// Borrows the underlying `tidb_session::Session`.

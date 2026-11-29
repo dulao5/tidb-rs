@@ -2573,6 +2573,7 @@ dependencies = [
 name = "poc-server"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "clap 4.6.7",
  "flate2",
@@ -2585,6 +2586,7 @@ dependencies = [
  "poc-session",
  "prost",
  "protobuf",
+ "rustls",
  "serde_json",
  "tidb-base",
  "tidb-distsql",
@@ -2602,6 +2604,8 @@ dependencies = [
  "tikv-jemallocator",
  "tipb",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
 ]
 
 [[package]]
