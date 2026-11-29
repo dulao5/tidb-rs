@@ -549,3 +549,57 @@ rationale = "Owner decision (2026-11-28): fix it. The true difference, 922337203
 approver = "zhigang-du"
 approved = "2026-11-28"
 reopen = "Baseline upgraded to a Go TiDB version that reports this overflow, or owner changes the decision; set layer/unit/stmt if a test layer starts running 0 - (-9223372036854775808) on signed operands."
+
+# ---- D03.1 connection & protocol (owner decisions 2026-11-29, #573 / #574; decided, not yet implemented) ----
+
+[[ruling]]
+id = "R38"
+name = "tls12-aead-ecdhe-only-ciphersuites"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+source = "Constitution Article 1 item 2 (security exception) and Article 9.1 (owner decision 2026-11-29, D03.1-D3(b) option A); specs/D03.1-server/spec.md §2.2, §6 item 13 and §7.1 D03.1-D3; #573, #574"
+evidence = "In Go TiDB v8.5.8 (pkg/util/misc.go:542-551), TLS 1.2 enables tls.CipherSuites() minus the two 3DES suites, which still includes AES-CBC and static-RSA cipher suites. tidb-rs uses rustls, which supports only AEAD + forward-secret ECDHE suites under TLS 1.2, so legacy AES-CBC and static-RSA suites are absent from Ssl_cipher_list and cannot be negotiated."
+rationale = "Owner decision (2026-11-29, D03.1-D3(b) option A): AES-CBC and static-RSA suites are cryptographically obsolete; restricting TLS 1.2 to AEAD + ECDHE suites is an accepted permanent security improvement."
+approver = "zhigang-du"
+approved = "2026-11-29"
+reopen = "Owner changes the decision or a required legacy client cannot negotiate TLS 1.2 AEAD + ECDHE suites; wire test once D03.1 Part 2b is implemented."
+
+[[ruling]]
+id = "R39"
+name = "auth-cleartext-plugins-require-tls-or-unix-socket"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+source = "Constitution Article 1 item 2 (security exception) and Article 9.1 (owner decision 2026-11-29, D03.1-D2(a) option A); specs/D03.1-server/spec.md §2.2, §6 item 4 and §7.1 D03.1-D2; specs/D04.1-privilege/spec.md §6.2 item 8; #534, #573, #574"
+evidence = "In Go TiDB v8.5.8 (pkg/server/conn.go:714-769), caching_sha2_password and tidb_sm3_password allow non-empty cleartext password verification over unencrypted plain TCP. tidb-rs unifies both plugins to allow non-empty password authentication over TLS or local Unix domain socket while rejecting plain TCP with error 1045 (updating D04.1 §6.2 item 8 for Unix sockets, matching Go require_secure_transport and MySQL)."
+rationale = "Owner decision (2026-11-29, D03.1-D2(a) option A): prevents cleartext password transmission over untrusted TCP networks while preserving local Unix socket usability with one consistent rule across both plugins."
+approver = "zhigang-du"
+approved = "2026-11-29"
+reopen = "Owner changes the decision; wire test once D03.1 Part 2b is implemented and update specs/D04.1-privilege/spec.md §6.2 item 8."
+
+[[ruling]]
+id = "R40"
+name = "auth-token-jwks-ring-algorithms-no-es512"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+source = "Constitution Article 9.1 (owner decision 2026-11-29, D03.1-D2(c) option A); specs/D03.1-server/spec.md §2.2, §6 item 14 and §7.1 D03.1-D2; #573, #574"
+evidence = "In Go TiDB v8.5.8 (pkg/privilege/privileges/tidb_auth_token.go), jwx v2.0.21 jws.Verify supports RS256/384/512, PS256/384/512, ES256/384/512, EdDSA (OKP), and HS256/384/512 (oct). tidb-rs verifies JWKS tokens using ring 0.17.14 covering all of those except ES512 (P-521), which fails closed with authentication error 1045."
+rationale = "Owner decision (2026-11-29, D03.1-D2(c) option A): avoids adding a new P-521 cryptographic crate while covering all standard RSA, ECDSA P-256/P-384, Ed25519, and HMAC JWS algorithms."
+approver = "zhigang-du"
+approved = "2026-11-29"
+reopen = "ring adds P-521 support, a user requires ES512 JWKS tokens, or owner changes the decision; wire test once D03.1 Part 2b is implemented."
+
+[[ruling]]
+id = "R41"
+name = "auto-tls-ecdsa-p256-ignores-rsa-key-size"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+source = "Constitution Article 9.1 (owner decision 2026-11-29, D03.1-D3(a) option A); specs/D03.1-server/spec.md §2.2, §6 item 9 and §7.1 D03.1-D3; #473, #573, #574"
+evidence = "In Go TiDB v8.5.8 (pkg/util/misc.go:475-495), --auto-tls (default false) generates an RSA self-signed certificate sized by security.rsa-key-size (default 4096). tidb-rs aligns the --auto-tls default to false (#473) and generates self-signed ECDSA P-256 certificates using rcgen + ring, ignoring security.rsa-key-size."
+rationale = "Owner decision (2026-11-29, D03.1-D3(a) option A): keeps zero new RSA keygen crate dependencies while delivering modern TLS 1.2/1.3 self-signed certificates."
+approver = "zhigang-du"
+approved = "2026-11-29"
+reopen = "Owner changes the decision or a client requires RSA auto-TLS certificates; wire test once D03.1 Part 2b is implemented."

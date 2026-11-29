@@ -1,9 +1,35 @@
 # D03.1 连接与协议（tasks）
 
-第 1 部分（VS1-16，结果编码与预处理语句协议，[spec](spec.md)）待评审。下面是从其他块移交来的条目。
+状态截至 2026-11-28（完整规格见 [spec.md](spec.md)）。第 1 部分（`VS1-16`，结果编码与二进制参数）已落地；第 2 部分（Parts 2a–2g）经 `#573` 排定接管全部 MySQL 线协议连接、认证、命令、游标、压缩、生命周期与 `crates/mysql-protocol` 退役工作。
 
 ## 从 P1 继承
 
 P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的块。每个函数在 tracker 的豁免表中写的是"owned by <本块>"，本块完成前要移植并由 govec 覆盖（或改为正式豁免），然后从 tracker 豁免表中删除。
 
 - [x] P1-1 （D08.12）二进制协议参数（COM_STMT_EXECUTE，`conn_stmt.go` 的 `parseBinaryParams`）：`ExecBinaryParam`、`binaryDate`、`binaryDateTime`、`binaryDuration`、`binaryDurationWithMS`、`binaryTimestamp`、`binaryTimestampWithTZ`（第 1 部分完成：`tidb-expression` 的 `util.rs`，govec `protocol` 领域覆盖，tracker 豁免已删除）
+
+---
+
+## 第 1 部分与第 2 部分里程碑
+
+| 阶段 | 任务 | 完成条件与关键交付 | 目标 `converge` | 状态 |
+|---|---|---|---|---|
+| **Part 1** | `VS1-16`：结果集行/列编码、`ConvertColumnInfo`、`ResultEncoder`、`InputDecoder`、`parseBinaryParams`、`setSystemTimeZoneVariable` 及 3 处路由/恢复规则 | `govec_protocol` 3,830 条全一致、`panic_recover.rs` 绿、路由器不回退、无 `blocked-by:D03.1` 桩 | 45/96 `VS1-16`（合计 53/301） | 完成 |
+| **Part 2a** | 核心线传输与驱动抽象：`PacketIO`（拆分读/写、16 KiB 缓冲、`0xffffff` 拆包、每包动态 `MaxAllowedPacket` 收口 `#215`）、`BufferedReadConn`（非阻塞 `is_alive`）、流式 `writeResultSet`/`writeChunks`（用 `tidb_base::panic_guard::catch_unwind_future` 消去内存物化并保留 `first_next` 与包边界中断）、`#[async_trait]` 异步边界（`IDriver`/`QueryCtx`/`PreparedStatement` 16+1/`ResultSet` + `QueryStmt` 解析载体）、内嵌 `TiDBContext` 的 `PocSessionCtx`（Rule 11 无死代码）、解桩 `SessionCore::set_collation`、修复 `session_mgr.rs:253` `killQuery` tag 及 14 个胶水标注 + `conn_id.rs` `D00.3` 注解 + 清理 tracker `stubs.tsv:311,319` 过期条目 + 更新 `crates/server/Cargo.toml:4` 描述 | 新栈 `TiDBContext->TiDBResultSet` 大结果集 > 16 MiB 恒定内存流式透传（PoC 回退走 `MaterializedResultSet`）；`KILL QUERY` 包边界退出不撕裂帧；`SET max_allowed_packet` 即时生效；`PocSessionCtx` 双栈委托跑通 | **96/301**（+42 新函数 + 1 `killQuery` 修复） | 未开始 |
+| **Part 2b** | 握手与安全认证：`parse.rs`（`HandshakeResponse` `<2`/`<32` 字节报 `1105`、缺 `ClientProtocol41` 报 `1251` + `ClientConnectAtts` 1 MiB/`_truncated`/`size==0`）、两次 `1040` 检查与 `onConn` 双写、`@@global.require_secure_transport`（`3159`；无 TLS 配置跳过）、`authSwitchRequest`（含空密码切换）、TLS 1.2/1.3（`security.tls-version` + `ClientAuth` 策略）、`auto-tls`（`<tmp-storage-path>/{cert,key}.pem` + 30 天 `ControlRuntime` 轮转 + 忽略 `rsa-key-size`，按 `D03.1-D3` 默认 `false` `#473` + ECDSA P-256）、`Update/GetTLSConfig`、`REQUIRE SSL/X509/ISSUER/SUBJECT/CIPHER/SAN`（仅落 `tidb-server` + rank-0 `tidb_base::TlsConnectionState` + `tidb-privilege` `GlobalPrivRecord`/`x509-parser` + `TLSCipher2String`）、处理 `#538` 2 项 follow-ups（`3118` Rule-B INFO、`InvalidConfig` 守 `D04.1` `1045`）、`D03.1-D2(a)` 统一 `caching_sha2_password` & `tidb_sm3_password`、Unix `localhost` + `auth_socket`（保留 `1698`）、`tidb_auth_token`（本地 JWKS + `ring` `RS*/PS*/ES256/ES384/EdDSA/HS*`、`ES512` per `D2(c)`）、`init_connect`（`1184`，OK 前） | 7 类主流 MySQL 驱动握手与 TLS 互通；`ClientAuth`/X509/SAN 与 Go 错误日志一致；`3118`/`1862`/`1045`/`1184`/`1105`/`1251` 黄金日志过 `check_log_parity.py --go-tree` | **123/301**（+27 函数） | 未开始 |
+| **Part 2c** | 命令循环与常用 `COM_*`：`clientConn::Run`/`dispatch`（状态 CAS、`wait_timeout` [含 `0` 无限等] 与 `tidb_idle_transaction_timeout` 修复 `D05.4` #14、Q1 `Admission`、`tidb_base::panic_guard::catch_unwind_future` 恢复、`errStrForLog`、9 字段 `command dispatched failed`）、接入 `InputDecoder`（解锁 `#187` 6 条非 UTF-8 用例）、`COM_QUIT`/`INIT_DB`/`QUERY`（`\0` 尾裁剪、多语句 `OFF` 报 **`8130`**/`WARN` 追加 `8130`/`ON`、`SERVER_MORE_RESULTS_EXISTS`）/`FIELD_LIST`（跨 crate 扩展 `ResultField.default_value` + `Session::field_list`）/`REFRESH`（`0x01` 本地权限重载 + 空 payload panic）/`SHUTDOWN`（按 **`D03.1-D6`**）/`STATISTICS`/`PING`/`CHANGE_USER`（跳 `charset`、`ZstdLevel=0`、复检 `1040`、回滚保护）/`RESET_CONNECTION`（保留 `conn_db`）/`SET_OPTION`、`stat.rs`（`GetScope` 返回 `ScopeGlobal\|ScopeSession`，含 `Uptime`）与 `metrics.rs`（`metrics/metrics.go`）、`// TODO(audit-plugin #448)` 全挂点 | 全命令线协议集成测试；多语句 `8130`/状态位、回滚 `COM_CHANGE_USER`、非 UTF-8 连接、`SHOW SESSION STATUS LIKE 'Uptime'`、`wait_timeout` 超时断连实测通过；`check_log_parity.py` Rule A/B/C=0 | **153/301**（+30 函数） | 未开始 |
+| **Part 2d** | 预处理语句与游标：`COM_STMT_{PREPARE,EXECUTE,SEND_LONG_DATA,CLOSE,RESET}`、`COM_STMT_FETCH`（`maxFetchSize=1024`）、`TiDBStatement`（16 trait + `sql` + `release_bound_long_data`：`SendLongData` 对齐 `MaxAllowedPacket` + `MemTracker` 延迟至 `EXECUTE` 报 `1153`/`8175`、**严守 `R19`/`R20` 禁止列缓存**）、Eager `RowContainerCursor`（含 OOM 落盘 action）与 Lazy 游标接口 `cursor.rs`（11 函数） | 预处理重绑参数类型、`LongData` 超限/内存超限、`CURSOR_TYPE_READ_ONLY` 多批 `FETCH`、`CURSOR_EXISTS -> LAST_ROW_SEND` 与 Go 结果及状态位逐字节一致 | **200/301**（+47 函数） | 未开始 |
+| **Part 2e** | 协议压缩：`compressedReader`/`Writer`（7B 压缩头、`minCompressLength = 50`、`1 MiB` 切块、zlib-6 优先于 zstd-N [按 **D03.1-D5** 决策]、双序号同步/归零、MariaDB Connector/J 2.x 非严格内序号日志兼容）、`compressionStats` 状态变量（`ScopeSession`）、`CLIENT_COMPRESS` / `CLIENT_ZSTD_COMPRESSION_ALGORITHM` 能力开启 | `mysql --compress`、`--compression-algorithms=zlib,zstd`、多种 zstd level 下大包及多包读写、`SHOW STATUS LIKE 'Compression%'` 实测通过 | **212/301**（+12 函数） | 未开始 |
+| **Part 2f** | `Server` 生命周期与系统接口：`NewServer`/`Run`、TCP（默认 dual-stack，支持 `enable-tcp4-only`）/`tcp-keep-alive`/`tcp-no-delay`、Unix socket（`cleanupStaleSocket` + `SO_PEERCRED`）与 `#473` listen 日志、PROXY protocol v1/v2、`max_connections`(`1040` 三检查点 + 双写契约)/`user_connections.go`（同步扩展 `tidb-privilege` `GetUserResources` & 更新 `specs/D04.1-privilege/spec.md:408`；`user.String()` 键、首连必放行、握手 OK 后仅记 WARN 断开）、停机全序（`poc-server/src/status.rs` 共享 `health` → `/status` 500 & `COM_PING 1053` → `graceful-wait-before-shutdown` → 停 HTTP/RPC & 监听 → `DrainClients` → `KillAllConnections` → 释放 etcd/`ControlRuntime`，取代 `D00.3:365` 旧注）、`SessionManager` 全部钩子（`ShowTxnList`/`GetConAttrs`/`CheckOldRunningTxn`/`KillNonFlashbackClusterConn`/内部会话指标）与缺失 Server Prometheus 指标 | 静态 + 集群测试：Unix socket+`auth_socket`、PROXY v1/v2、高并发连接上限、首连/超限 `max_user_connections`、混部 `SIGTERM` 优雅停机无断请求、Global `KILL`、DDL MDL 检查 | **254/301**（+42 函数，另 47 项闭集外登记） | 未开始 |
+| **Part 2g** | 灰度切流与彻底退役 PoC 协议层：Parts 2a–2f CI 双跑 `--protocol-engine=poc|server` 验证（PoC 保持冻结）并迁全量测试至 `tidb-server`、删 `poc-session` 4 处 `// glue:` 并清理 **全部 5 个 legacy crates**（`poc-server`、`poc-session`、`poc-domain`、`poc-executor`、`tidb-sql`）引用后单 PR 删除整包及 `layers.toml`/`Cargo.toml` 登记；提交 `tidb-rs-tracker` 对 47 项闭集外函数的重划/豁免（6 `D03.2` + 34 `X` + 5 豁免 + 2 `D12.12`） | `tools/weekly` + `tools/ab` 全绿；`crates/mysql-protocol` 删除且 `check_layers.py`、全套 CI 脚本与 `converge.py --block D03.1` 达 **100%（254/254）** 通过 | **`254/301`（`254/254` 归零）** | 未开始 |
+
+---
+
+## 负责人已决事项（`approver: zhigang-du`, 2026-11-29）
+
+- [x] **D03.1-D1**：选 `(a)` — 配置了 `FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME` 的账号在只读节点保持 fail-closed `1045`
+- [x] **D03.1-D2**：`2a` 选 `(a)`（统一 `caching_sha2_password` & `tidb_sm3_password` 非空密码允许 TLS 或 Unix socket，拒绝普通 TCP，登记 `R39` 并同步更新 `D04.1 §6.2 #8`）；`2b` 选 `(a)`（LDAP 延后不引外部库）；`2c` 选 `(a)`（`tidb_auth_token` 复用 `ring`，`ES512` fail-closed，登记 `R40`）
+- [x] **D03.1-D3**：`3a` 选 `(a)`（`--auto-tls` 默认改为 `false` 解决 `#473`，自签证书沿用 `rcgen` ECDSA P-256 并忽略 `rsa-key-size`，登记 `R41`）；`3b` 选 `(a)`（永久接受 `rustls` TLS 1.2 仅含 AEAD + ECDHE 套件，登记 `R38`）
+- [x] **D03.1-D4**：选 `(a)` — `tidb_session_token` 与 `EncodeSessionStates`/`DecodeSessionStates` 推迟至 `ADR 0009 Mode 1/4` + `D12.12` 一并启用（D03.1 目标锁定 `254/301`）
+- [x] **D03.1-D5**：选 `(a)` — 批准 Part 2e 引入 `zstd` 并结合 CPU 加速后端（`zstd` / `zlib-ng`），完整交付 `zlib` + `zstd` 压缩
+- [x] **D03.1-D6**：选 `(a)` — `COM_SHUTDOWN` / `SHUTDOWN` 照 Go 校验 `ShutdownPriv` 后触发当前只读节点本地优雅停机

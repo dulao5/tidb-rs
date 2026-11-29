@@ -63,3 +63,7 @@ R34	-	none	logging
 R35	-	none	version banner
 R36	-	none	privileges
 R37	MinusInt	tikv-oracle	signed BIGINT 0 - (-9223372036854775808) now returns the out-of-range error (1690) that TiKV IntIntMinus (checked_sub) returns; the oracle covers MinusInt and finds no mismatch on it
+R38	-	none	protocol
+R39	-	none	protocol
+R40	-	none	protocol
+R41	-	none	protocol
