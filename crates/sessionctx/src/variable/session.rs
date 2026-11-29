@@ -128,6 +128,8 @@ pub struct SessionVars {
     pub in_packet_bytes: std::sync::atomic::AtomicU64,
     /// OutPacketBytes records the total outgoing packet bytes to clients for current session.
     pub out_packet_bytes: std::sync::atomic::AtomicU64,
+    /// ConnectionInfo stores client connection metadata (Go `SessionVars.ConnectionInfo`).
+    pub connection_info: Option<super::session_methods::ConnectionInfo>,
 }
 
 /// The value type of the session's statement caches (Go `any`: planner objects).
@@ -419,6 +421,7 @@ impl SessionVars {
             disk_root,
             in_packet_bytes: std::sync::atomic::AtomicU64::new(0),
             out_packet_bytes: std::sync::atomic::AtomicU64::new(0),
+            connection_info: None,
         }
     }
 

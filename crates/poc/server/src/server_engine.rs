@@ -1,25 +1,25 @@
-//! Part 2b MySQL server loop for `--protocol-engine=server`.
+//! Part 2c MySQL server loop for `--protocol-engine=server`.
 //!
 //! Wires `tidb-server`'s `Server`, `BufferedReadConn`, `PacketIO`, `ClientConn::handshake()`
 //! (TLS 1.2/1.3 `upgradeToTLS`, `auto-tls`, `mysql_native_password`, `caching_sha2_password`,
 //! `tidb_sm3_password`, `tidb_auth_token`, `auth_socket`, `REQUIRE SSL/X509/SAN`,
 //! `CONNECT_WITH_DB` `use_db`, `init_connect`, and `1040` connection-count checks), `QueryCtx`
-//! (`PocSessionCtx`), and streaming `ClientConn::write_result_set` into the live `tidb-server`
-//! binary. Full `COM_*` command dispatch (`ClientConn::run`) lands in Part 2c.
+//! (`PocSessionCtx`), streaming `ClientConn::write_result_set`, and full Part 2c `ClientConn::run()`
+//! command loop (`COM_QUIT`, `COM_INIT_DB`, `COM_QUERY` + multi-statements, `COM_FIELD_LIST`,
+//! `COM_REFRESH`, `COM_SHUTDOWN`, `COM_STATISTICS`, `COM_PING`, `COM_CHANGE_USER`,
+//! `COM_SET_OPTION`, `COM_RESET_CONNECTION`, charset decode/encode, metrics, and panic recovery)
+//! into the live `tidb-server` binary.
 
 use std::future::Future;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tidb_base::mysql;
 use tidb_runtime::ExecPool;
 use tidb_server::buffered_read_conn::BufferedReadConn;
-use tidb_server::conn::{
-    CONN_STATUS_DISPATCHING, CONN_STATUS_READING, CONN_STATUS_SHUTDOWN, ClientConn,
-};
+use tidb_server::conn::{CONN_STATUS_SHUTDOWN, ClientConn};
 use tidb_server::server::Server;
-use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
+use tidb_server::session_mgr::ServerSessionManager;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tokio::net::{TcpListener, UnixListener};
 
@@ -108,6 +108,8 @@ where
     loop {
         tokio::select! {
             _ = &mut shutdown => {
+                server.set_health(false);
+                server.set_in_shutdown_mode(true);
                 session_mgr.kill_all_connections();
                 break;
             }
@@ -150,13 +152,14 @@ where
 
 /// Serves one MySQL client connection over [`BufferedReadConn`] using [`ClientConn`].
 ///
-/// Lifecycle (Part 2b; command loop replaced by Part 2c `ClientConn::run()`):
+/// Lifecycle (Part 2c):
 /// 1. Run ported [`ClientConn::handshake`] (initial v10 greeting, optional `SSLRequest` +
 ///    `upgradeToTLS`, `HandshakeResponse41`, plugin auth / `AuthSwitchRequest` / `AuthMoreData`,
 ///    `REQUIRE SSL/X509/SAN`, `CONNECT_WITH_DB` `use_db`, `init_connect`, `1040` checks, and Go
 ///    handshake logs via [`Server::handle_handshake_result`]).
-/// 2. Register connection control with `ServerSessionManager` and run the Part 2a/2b command loop
-///    (`COM_QUIT`, `COM_PING`, streaming `COM_QUERY`).
+/// 2. Register connection control with `ServerSessionManager`, increment `tidb_server_connections`,
+///    and run the ported Part 2c [`ClientConn::run`] command loop (which also handles panic
+///    recovery and `ClientConn::close` / `close_conn` cleanup).
 pub(crate) async fn serve_conn_server_engine(
     conn: Arc<BufferedReadConn>,
     server: Arc<Server>,
@@ -176,115 +179,22 @@ pub(crate) async fn serve_conn_server_engine(
         return;
     }
 
-    let Some(killer) = cc.get_ctx().map(|c| c.sql_killer()) else {
+    if cc.get_ctx().is_none() {
         cleanup_conn(&mut cc, &session_mgr, conn_id);
         return;
-    };
-    let ctrl = ConnControl::from_killer(conn_id, killer);
-    session_mgr.register_conn(Arc::clone(&ctrl));
-    cc.set_conn_shutdown(Some(ctrl.conn_shutdown.clone()));
+    }
+    cc.sync_session_manager_registration();
     if let Some(ctx) = cc.get_ctx_mut() {
         ctx.set_session_manager(Some(Arc::clone(&session_mgr) as Arc<dyn SessionManager>));
     }
+    tidb_metrics::connection_inc(&cc.current_resource_group_name());
 
-    // 2. Part 2a/2b command loop (replaced by Part 2c ClientConn::run / dispatch).
-    while !ctrl.is_wait_shutdown() {
-        if let Some(pkt) = cc.pkt_mut() {
-            pkt.set_sequence(0);
-        }
-        cc.set_status(CONN_STATUS_READING);
-        let data = match cc.read_packet().await {
-            Ok(data) => data,
-            Err(_) => break,
-        };
-        cc.set_status(CONN_STATUS_DISPATCHING);
-        if data.is_empty() {
-            break;
-        }
+    // 2. Run ported Part 2c command loop (`ClientConn::run`).
+    cc.run().await;
 
-        let cmd = data[0];
-        let payload = &data[1..];
-        match cmd {
-            mysql::ComQuit => break,
-            mysql::ComPing => {
-                if cc.write_ok(None).await.is_err() {
-                    break;
-                }
-            }
-            mysql::ComQuery => {
-                let finish_cancel = ctrl.install_finish_cancel();
-                cc.set_finish_cancel(Some(finish_cancel));
-                cc.set_last_packet(data.clone());
-                let sql = String::from_utf8_lossy(payload).into_owned();
-                let write_ok = handle_query(&mut cc, &sql).await;
-                cc.set_finish_cancel(None);
-                ctrl.clear_finish_cancel();
-                ctrl.killer.reset();
-                if !write_ok {
-                    break;
-                }
-            }
-            _ => {
-                let err = tidb_server::err::ErrNotAllowedCommand.clone();
-                if cc.write_error(&err, None).await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-
-    cleanup_conn(&mut cc, &session_mgr, conn_id);
-}
-
-async fn handle_query(cc: &mut ClientConn, sql: &str) -> bool {
-    let parsed = match cc.get_ctx_mut() {
-        Some(ctx) => ctx.parse(sql),
-        None => return false,
-    };
-    let (stmts, _warns) = match parsed {
-        Ok(res) => res,
-        Err(err) => return cc.write_error(&err, None).await.is_ok(),
-    };
-    if stmts.is_empty() {
-        return cc.write_ok(None).await.is_ok();
-    }
-    let total = stmts.len();
-    for (idx, stmt) in stmts.into_iter().enumerate() {
-        let more = idx + 1 < total;
-        let exec_res = match cc.get_ctx_mut() {
-            Some(ctx) => ctx.execute_stmt(stmt).await,
-            None => return false,
-        };
-        let mut status = cc.get_ctx().map_or(0, |c| c.status());
-        if more {
-            status |= mysql::ServerMoreResultsExists;
-        }
-        match exec_res {
-            Ok(Some(mut rs)) => {
-                let (_retryable, write_res) =
-                    cc.write_result_set(&mut *rs, false, status, 0, None).await;
-                if let Some(ctx) = cc.get_ctx_mut() {
-                    let _ = rs.close(ctx).await;
-                }
-                if let Err(err) = write_res {
-                    return cc.write_error(&err, None).await.is_ok();
-                }
-            }
-            Ok(None) => {
-                if cc
-                    .write_ok_with(mysql::OKHeader, !more, status, None)
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-            Err(err) => {
-                return cc.write_error(&err, None).await.is_ok();
-            }
-        }
-    }
-    true
+    // `cc.run()` calls `cc.close()` (removing the client, releasing `conn_id`, decrementing
+    // `tidb_server_connections`, and closing `ctx`). Guard against any pre-shutdown exit path.
+    session_mgr.remove_client(conn_id);
 }
 
 fn cleanup_conn(cc: &mut ClientConn, session_mgr: &ServerSessionManager, conn_id: u64) {
@@ -310,6 +220,7 @@ mod tests {
     use tidb_server::session_mgr::ServerSessionManager;
     use tidb_server::tls::load_tls_certificates;
     use tidb_session::{Dialect, Session};
+    use tidb_sessionctx::session_mgr::SessionManager;
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::session::GlobalVarAccessor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -520,6 +431,13 @@ mod tests {
             false,
         );
         add(
+            "bob",
+            auth_plugin::MYSQL_NATIVE_PASSWORD,
+            test_encode_native("b0b_pw"),
+            false,
+            false,
+        );
+        add(
             "locked_u",
             auth_plugin::MYSQL_NATIVE_PASSWORD,
             test_encode_native("pass"),
@@ -586,6 +504,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_engine_part2b_handshake_plaintext_and_tls_end_to_end() {
+        let _guard = crate::status::tests::STATUS_SERVER_LOCK.lock().await;
         let tmp =
             std::env::temp_dir().join(format!("tidb_rs_srv_engine_2b_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
@@ -661,8 +580,15 @@ mod tests {
             assert_eq!((seq, eof[0]), (4, mysql::EOFHeader));
 
             write_pkt(&mut c, 0, &[mysql::ComStatistics]).await;
+            let (seq, stats) = read_pkt(&mut c).await;
+            assert_eq!(seq, 1);
+            assert!(
+                String::from_utf8_lossy(&stats).contains("Uptime:"),
+                "COM_STATISTICS should return Uptime stats"
+            );
+            write_pkt(&mut c, 0, &[0xfe]).await;
             let (_seq, err) = read_pkt(&mut c).await;
-            assert_eq!(parse_err_code(&err), tidb_base::errno::ErrNotAllowedCommand);
+            assert_eq!(parse_err_code(&err), tidb_base::errno::ErrUnknown);
             write_pkt(&mut c, 0, &[mysql::ComQuit]).await;
         }
 
@@ -786,6 +712,28 @@ mod tests {
             write_pkt(&mut u, 0, &[mysql::ComPing]).await;
             let (seq, ok) = read_pkt(&mut u).await;
             assert_eq!((seq, ok[0]), (1, mysql::OKHeader));
+
+            // Part 2c live ClientConn::run() command checks over real Unix socket:
+            // COM_STATISTICS returns "Uptime: ..." string packet.
+            write_pkt(&mut u, 0, &[mysql::ComStatistics]).await;
+            let (seq, stats_pkt) = read_pkt(&mut u).await;
+            assert_eq!(seq, 1);
+            let stats_str = String::from_utf8_lossy(&stats_pkt);
+            assert!(
+                stats_str.contains("Uptime:"),
+                "expected COM_STATISTICS Uptime output, got: {stats_str}"
+            );
+
+            // COM_SET_OPTION(0 = enable multi-statements) returns EOF packet (0xfe).
+            write_pkt(&mut u, 0, &[mysql::ComSetOption, 0, 0]).await;
+            let (seq, eof) = read_pkt(&mut u).await;
+            assert_eq!((seq, eof[0]), (1, mysql::EOFHeader));
+
+            // COM_RESET_CONNECTION re-opens session without password check and returns OK.
+            write_pkt(&mut u, 0, &[mysql::ComResetConnection]).await;
+            let (seq, ok) = read_pkt(&mut u).await;
+            assert_eq!((seq, ok[0]), (1, mysql::OKHeader));
+
             write_pkt(&mut u, 0, &[mysql::ComQuit]).await;
         }
 
@@ -843,5 +791,196 @@ mod tests {
         assert!(!sock.exists(), "stale socket should be removed");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn server_engine_resyncs_conn_control_across_change_user_and_reset_connection() {
+        let _guard = crate::status::tests::STATUS_SERVER_LOCK.lock().await;
+        let driver = test_driver_with_privileges();
+        let session_mgr = ServerSessionManager::new_standalone();
+        let srv = Server::new(driver, Arc::clone(&session_mgr), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig::default()).unwrap();
+        let pool = rt.pool().clone();
+        let mgr_for_srv = Arc::clone(&session_mgr);
+        let srv_task = tokio::spawn(async move {
+            let _ = serve(Some(listener), None, srv, mgr_for_srv, pool, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+
+        // Ensure the server & any active client connections are torn down even if an assertion
+        // panics, so sibling tests (e.g. `serves_metrics_status_and_404`) never see leaked conns.
+        struct ServerCleanup {
+            stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+            session_mgr: Arc<ServerSessionManager>,
+        }
+        impl Drop for ServerCleanup {
+            fn drop(&mut self) {
+                if let Some(tx) = self.stop_tx.take() {
+                    let _ = tx.send(());
+                }
+                self.session_mgr.kill_all_connections();
+            }
+        }
+        let mut cleanup = ServerCleanup {
+            stop_tx: Some(stop_tx),
+            session_mgr: Arc::clone(&session_mgr),
+        };
+
+        async fn poll_until<T>(mut f: impl FnMut() -> Option<T>, desc: &str) -> T {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(v) = f() {
+                    return v;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("timed out waiting for {desc}");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        let base_caps = mysql::ClientProtocol41
+            | mysql::ClientSecureConnection
+            | mysql::ClientPluginAuth
+            | mysql::ClientLongPassword
+            | mysql::ClientDeprecateEOF;
+
+        // 1. Connect via serve_conn_server_engine as alice.
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let (seq, greeting) = read_pkt(&mut c).await;
+        assert_eq!(seq, 0);
+        let salt = extract_salt(&greeting);
+        let auth = native_scramble(&salt, "s3cr3t");
+        let resp = build_handshake_resp(
+            base_caps,
+            "alice",
+            &auth,
+            None,
+            Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
+        );
+        write_pkt(&mut c, 1, &resp).await;
+        let (_seq, ok) = read_pkt(&mut c).await;
+        assert_eq!(ok[0], mysql::OKHeader);
+
+        // Live ProcessInfo for alice appears right after handshake OK (Go has the same window
+        // between writeOK and s.clients[id] = cc, so poll with a short timeout).
+        let (conn_id, pi_alice) = poll_until(
+            || {
+                let plist = session_mgr.show_process_list();
+                (plist.len() == 1)
+                    .then(|| plist.into_iter().next())
+                    .flatten()
+            },
+            "alice ProcessInfo registration",
+        )
+        .await;
+        assert_eq!(pi_alice.user, "alice");
+        assert_eq!(pi_alice.command, mysql::ComSleep);
+        let ctrl_alice = session_mgr.get_conn(conn_id).unwrap();
+
+        // 2. COM_CHANGE_USER to bob -> ServerSessionManager re-registers bob's ConnControl,
+        //    shares persistent conn_shutdown/wait_shutdown, and exposes bob's live ProcessInfo.
+        let mut cu = vec![mysql::ComChangeUser];
+        cu.extend_from_slice(b"bob\0");
+        let bob_auth = native_scramble(&salt, "b0b_pw");
+        cu.push(bob_auth.len() as u8);
+        cu.extend_from_slice(&bob_auth);
+        cu.push(0); // empty db
+        cu.extend_from_slice(&45u16.to_le_bytes());
+        cu.extend_from_slice(auth_plugin::MYSQL_NATIVE_PASSWORD.as_bytes());
+        cu.push(0);
+        write_pkt(&mut c, 0, &cu).await;
+        let (_seq, ok_cu) = read_pkt(&mut c).await;
+        assert_eq!(ok_cu[0], mysql::OKHeader);
+
+        let (ctrl_bob, pi_bob) = poll_until(
+            || {
+                let ctrl = session_mgr.get_conn(conn_id)?;
+                let pi = session_mgr.get_process_info(conn_id)?;
+                (!Arc::ptr_eq(&ctrl_alice.killer, &ctrl.killer)
+                    && pi.user == "bob"
+                    && pi.command == mysql::ComSleep)
+                    .then_some((ctrl, pi))
+            },
+            "bob ConnControl/ProcessInfo after COM_CHANGE_USER",
+        )
+        .await;
+        assert!(
+            Arc::ptr_eq(&ctrl_alice.wait_shutdown, &ctrl_bob.wait_shutdown),
+            "per-connection wait_shutdown must be preserved across COM_CHANGE_USER"
+        );
+        assert_eq!(pi_bob.user, "bob");
+        assert_eq!(pi_bob.command, mysql::ComSleep);
+
+        // 3. COM_RESET_CONNECTION -> ServerSessionManager re-registers the reset session's
+        //    ConnControl, preserves on_kill/on_reset hooks + wait_shutdown, and updates ProcessInfo.
+        write_pkt(&mut c, 0, &[mysql::ComResetConnection]).await;
+        let (_seq, ok_reset) = read_pkt(&mut c).await;
+        assert_eq!(ok_reset[0], mysql::OKHeader);
+
+        let (ctrl_reset, pi_reset) = poll_until(
+            || {
+                let ctrl = session_mgr.get_conn(conn_id)?;
+                let pi = session_mgr.get_process_info(conn_id)?;
+                (!Arc::ptr_eq(&ctrl_bob.killer, &ctrl.killer)
+                    && pi.user == "bob"
+                    && pi.command == mysql::ComSleep)
+                    .then_some((ctrl, pi))
+            },
+            "reset ConnControl/ProcessInfo after COM_RESET_CONNECTION",
+        )
+        .await;
+        assert!(
+            Arc::ptr_eq(&ctrl_bob.wait_shutdown, &ctrl_reset.wait_shutdown),
+            "per-connection wait_shutdown must be preserved across COM_RESET_CONNECTION"
+        );
+        assert_eq!(pi_reset.user, "bob");
+        assert_eq!(pi_reset.command, mysql::ComSleep);
+
+        // 4. KILL QUERY sets signal and triggers the session's original KillCancel (on_kill hook
+        //    was NOT overwritten!), while keeping the connection alive for COM_PING.
+        let kc_wait = ctrl_reset.kill_cancel.clone();
+        session_mgr.kill(conn_id, true, false, false);
+        tokio::time::timeout(std::time::Duration::from_secs(1), kc_wait.cancelled())
+            .await
+            .expect("session's own KillCancel must wake on KILL QUERY after COM_RESET_CONNECTION");
+        assert_ne!(ctrl_reset.killer.get_kill_signal(), 0);
+        assert!(!ctrl_reset.is_wait_shutdown());
+
+        write_pkt(&mut c, 0, &[mysql::ComPing]).await;
+        let (_seq, ok_ping) = read_pkt(&mut c).await;
+        assert_eq!(ok_ping[0], mysql::OKHeader);
+
+        // 5. KILL CONNECTION closes the TCP connection via the persistent conn_shutdown token.
+        session_mgr.kill(conn_id, false, false, false);
+        let mut eof_buf = [0u8; 4];
+        let eof_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            c.read_exact(&mut eof_buf),
+        )
+        .await
+        .expect("KILL CONNECTION must close client stream");
+        drop(c);
+
+        // Stop the server and wait for connection teardown BEFORE final assertions so a panic
+        // never leaks an active connection gauge into sibling tests.
+        if let Some(tx) = cleanup.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = srv_task.await;
+        poll_until(
+            || session_mgr.show_process_list().is_empty().then_some(()),
+            "empty processlist on teardown",
+        )
+        .await;
+        drop(cleanup);
+        drop(rt);
+        assert!(eof_res.is_err(), "expected EOF after KILL CONNECTION");
     }
 }

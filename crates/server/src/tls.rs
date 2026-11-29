@@ -58,6 +58,9 @@ pub struct TlsServerConfig {
     /// When `false`, [`extract_tls_connection_state`] leaves `verified_chains_der` empty.
     pub has_client_ca: bool,
     pub client_auth_mode: ClientAuthMode,
+    /// DER-encoded server certificate chain (first element is the leaf certificate), used by
+    /// `stat.rs` to report `Ssl_server_not_before` / `Ssl_server_not_after`.
+    pub certs_der: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for TlsServerConfig {
@@ -422,6 +425,7 @@ pub fn load_tls_certificates(
         "cipherNames" => ENABLED_GO_CIPHER_NAMES,
     );
 
+    let certs_der: Vec<Vec<u8>> = certs.iter().map(|c| c.as_ref().to_vec()).collect();
     let server_config = builder_with_auth
         .with_single_cert(certs, private_key)
         .map_err(|_| {
@@ -435,6 +439,7 @@ pub fn load_tls_certificates(
             server_config: Arc::new(server_config),
             has_client_ca,
             client_auth_mode,
+            certs_der,
         })),
         auto_reload,
     ))

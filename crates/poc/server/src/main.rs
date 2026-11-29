@@ -1025,10 +1025,12 @@ fn main() {
                 let _ = status_done_tx.send(());
             });
         }
-        // Step 1 of Go 5-step graceful shutdown: listen for exit signals and stop `/status`
-        // HTTP + gRPC (<= 5s) on ControlRuntime so a saturated ExecPool never delays signal
-        // handling or health-probe shutdown.
+        // Step 1 of Go 5-step graceful shutdown: listen for exit signals (or local COM_SHUTDOWN)
+        // and stop `/status` HTTP + gRPC (<= 5s) on ControlRuntime so a saturated ExecPool never
+        // delays signal handling or health-probe shutdown.
         let (serve_shutdown_tx, serve_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let local_shutdown_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let local_shutdown_waiter = std::sync::Arc::clone(&local_shutdown_notify);
         ctrl_handle.spawn(async move {
             let wait_signal = async {
                 let mut sig_term =
@@ -1045,6 +1047,7 @@ fn main() {
                     _ = sig_term.recv() => "terminated",
                     _ = sig_hup.recv() => "hangup",
                     _ = sig_quit.recv() => "quit",
+                    _ = local_shutdown_waiter.notified() => "shutdown",
                 };
                 tidb_base::log_info!("got signal to exit", "signal" => sig_name);
                 Ok::<(), std::io::Error>(())
@@ -1071,7 +1074,7 @@ fn main() {
         // `mdlCheckLoop`, and `/tidb/server_id` stay alive throughout the drain window.
         let serve_res = if args.protocol_engine == "server" {
             tidb_base::log_info!(
-                "MySQL protocol engine set to ported tidb-server transport (Part 2b handshake + TLS)",
+                "MySQL protocol engine set to ported tidb-server transport (Part 2c command loop + handshake + TLS)",
             );
             let (
                 srv_tls,
@@ -1094,6 +1097,12 @@ fn main() {
                 srv_tls,
                 std::sync::Arc::clone(&server_ready),
             );
+            tidb_server.set_port(tidb_cfg.port as u16);
+            tidb_server.set_token_limit(tidb_cfg.token_limit as usize);
+            let shutdown_notify_hook = std::sync::Arc::clone(&local_shutdown_notify);
+            tidb_server.set_shutdown_hook(Some(std::sync::Arc::new(move || {
+                shutdown_notify_hook.notify_one();
+            })));
             // One-shot startup catch-up ONLY when `wait_initial_load` timed out before the first
             // `mysql.global_variables` load completed. Matches Go `sysvar.go:1281`: runtime
             // `SET GLOBAL require_secure_transport` toggles only update the atomic and NEVER

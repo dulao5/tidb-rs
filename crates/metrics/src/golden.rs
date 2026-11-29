@@ -104,6 +104,20 @@ pub const TIDB: &[GoMetric] = &[
         "R:pkg/metrics/server.go:92",
     ),
     m(
+        "tidb_server_query_statement_rpc_count",
+        Histogram,
+        &["sql_type", "db"],
+        Some((1.0, 1.5, 23)),
+        "R:pkg/metrics/server.go:101",
+    ),
+    m(
+        "tidb_server_query_statement_processed_keys",
+        Histogram,
+        &["sql_type", "db"],
+        Some((1.0, 2.0, 32)),
+        "R:pkg/metrics/server.go:110",
+    ),
+    m(
         "tidb_server_conn_idle_duration_seconds",
         Histogram,
         &["in_txn"],
@@ -116,6 +130,13 @@ pub const TIDB: &[GoMetric] = &[
         &["type", "db", "resource_group"],
         None,
         "R:pkg/metrics/server.go:150",
+    ),
+    m(
+        "tidb_server_critical_error_total",
+        Counter,
+        &[],
+        None,
+        "R:pkg/metrics/server.go:158",
     ),
     m(
         "tidb_server_event_total",
