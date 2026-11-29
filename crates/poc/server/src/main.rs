@@ -733,11 +733,13 @@ fn main() {
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let err_str = e.to_string();
+                    // Go cleans up (`closeDDLOwnerMgrDomainAndStorage`) before `log.Fatal`
+                    // (`cmd/tidb-server/main.go:866-868`); Rust logs FATAL first and then
+                    // shuts down handles so the fatal line is flushed even if teardown stalls.
                     let bt = std::backtrace::Backtrace::force_capture().to_string();
                     tidb_base::log_fatal!(
                         "failed to create the server",
-                        "error" => err_str.as_str(),
+                        "error" => &e,
                         "stack" => bt.as_str(),
                     );
                     sys_vars.shutdown();
@@ -1111,6 +1113,9 @@ fn main() {
             if !initial_loaded {
                 let srv_for_reload = std::sync::Arc::clone(&tidb_server);
                 let server_ready_for_cb = std::sync::Arc::clone(&server_ready);
+                let priv_sync_for_fatal = priv_sync.clone();
+                let kv_for_fatal = kv_for_shutdown.clone();
+                let ctrl_kv_for_fatal = ctrl_kv.clone();
                 let ca_r = ssl_ca.clone();
                 let key_r = ssl_key.clone();
                 let cert_r = ssl_cert.clone();
@@ -1127,23 +1132,35 @@ fn main() {
                         has_tls,
                         initial_require_tls,
                         cur,
-                        |rst| match tidb_server::tls::load_tls_certificates(
-                            &ca_r,
-                            &key_r,
-                            &cert_r,
-                            auto_tls,
-                            rsa_key_size,
-                            &min_ver_r,
-                            &tmp_r,
-                            rst,
-                        ) {
-                            Ok((new_tls, _)) => srv_for_reload.update_tls_config(new_tls),
-                            Err(err) => {
-                                tidb_base::log_warn!(
-                                    "failed to reload TLS config after initial require_secure_transport load",
-                                    "error" => &err,
-                                );
-                            }
+                        |rst| {
+                            let (new_tls, _) = tidb_server::tls::load_tls_certificates(
+                                &ca_r,
+                                &key_r,
+                                &cert_r,
+                                auto_tls,
+                                rsa_key_size,
+                                &min_ver_r,
+                                &tmp_r,
+                                rst,
+                            )?;
+                            srv_for_reload.update_tls_config(new_tls);
+                            Ok(())
+                        },
+                        |err| {
+                            // Go cleans up (`closeDDLOwnerMgrDomainAndStorage`) before `log.Fatal`
+                            // (`cmd/tidb-server/main.go:866-868`); Rust logs FATAL first and then
+                            // shuts down handles so the fatal line is flushed even if teardown stalls.
+                            let bt = std::backtrace::Backtrace::force_capture().to_string();
+                            tidb_base::log_fatal!(
+                                "failed to create the server",
+                                "error" => &err,
+                                "stack" => bt.as_str(),
+                            );
+                            priv_sync_for_fatal.shutdown();
+                            kv_for_fatal.shutdown_liveness();
+                            ctrl_kv_for_fatal.shutdown_liveness();
+                            let _ = tidb_log::sync();
+                            std::process::exit(1);
                         },
                     );
                 });
@@ -1285,25 +1302,34 @@ fn resolve_server_listen_targets(
 /// Disarms itself atomically on the first invocation so subsequent runtime
 /// `SET GLOBAL require_secure_transport` toggles never rebuild TLS `ClientAuth` or regenerate
 /// `auto-tls` certificates. Publishes `server_ready = true` strictly AFTER any TLS rebuild
-/// completes (and only from the single invocation that disarmed `armed`) so no TCP login can
+/// succeeds (and only from the single invocation that disarmed `armed`) so no TCP login can
 /// race ahead of the TLS config swap.
+///
+/// If `rebuild` fails, matches Go `NewServer` / `createServer` (`pkg/server/server.go:271-273`,
+/// `cmd/tidb-server/main.go:866-869`): leaves `server_ready = false` permanently and invokes
+/// `on_fatal(err)` to halt startup with Go's exact error rather than serving with stale TLS.
 // glue: one-shot startup TLS ClientAuth catch-up
-fn try_startup_tls_catchup<F>(
+fn try_startup_tls_catchup<F, OnFatal>(
     armed: &std::sync::atomic::AtomicBool,
     server_ready: &std::sync::atomic::AtomicBool,
     has_tls: bool,
     initial_rst: bool,
     current_rst: bool,
     rebuild: F,
+    on_fatal: OnFatal,
 ) -> bool
 where
-    F: FnOnce(bool),
+    F: FnOnce(bool) -> Result<(), tidb_base::Error>,
+    OnFatal: FnOnce(tidb_base::Error),
 {
     if !armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
         return false;
     }
     let rebuilt = if has_tls && current_rst != initial_rst {
-        rebuild(current_rst);
+        if let Err(err) = rebuild(current_rst) {
+            on_fatal(err);
+            return false;
+        }
         true
     } else {
         false
@@ -1642,6 +1668,7 @@ mod tests {
         let ready = AtomicBool::new(false);
         let rebuilds = AtomicUsize::new(0);
         let mut last_seen = None;
+        let panic_fatal = |err: tidb_base::Error| panic!("unexpected fatal error: {err}");
         assert!(super::try_startup_tls_catchup(
             &armed,
             &ready,
@@ -1663,7 +1690,9 @@ mod tests {
                     true,
                     |_| {
                         rebuilds.fetch_add(1, SeqCst);
-                    }
+                        Ok(())
+                    },
+                    panic_fatal,
                 ));
                 assert!(
                     !ready.load(SeqCst),
@@ -1671,7 +1700,9 @@ mod tests {
                 );
                 rebuilds.fetch_add(1, SeqCst);
                 last_seen = Some(rst);
-            }
+                Ok(())
+            },
+            panic_fatal,
         ));
         assert!(
             ready.load(SeqCst),
@@ -1688,7 +1719,9 @@ mod tests {
             false,
             |_| {
                 rebuilds.fetch_add(1, SeqCst);
-            }
+                Ok(())
+            },
+            panic_fatal,
         ));
         assert!(!super::try_startup_tls_catchup(
             &armed,
@@ -1698,7 +1731,9 @@ mod tests {
             true,
             |_| {
                 rebuilds.fetch_add(1, SeqCst);
-            }
+                Ok(())
+            },
+            panic_fatal,
         ));
         assert_eq!(rebuilds.load(SeqCst), 1);
 
@@ -1715,7 +1750,9 @@ mod tests {
             false,
             |_| {
                 rebuilds2.fetch_add(1, SeqCst);
-            }
+                Ok(())
+            },
+            panic_fatal,
         ));
         assert!(
             ready2.load(SeqCst),
@@ -1729,7 +1766,9 @@ mod tests {
             true,
             |_| {
                 rebuilds2.fetch_add(1, SeqCst);
-            }
+                Ok(())
+            },
+            panic_fatal,
         ));
         assert_eq!(rebuilds2.load(SeqCst), 0);
 
@@ -1747,13 +1786,154 @@ mod tests {
             true,
             |_| {
                 rebuilds3.fetch_add(1, SeqCst);
-            }
+                Ok(())
+            },
+            panic_fatal,
         ));
         assert!(
             ready3.load(SeqCst),
             "server_ready must become true when TLS is disabled after first sysvar load"
         );
         assert_eq!(rebuilds3.load(SeqCst), 0);
+    }
+
+    /// Matching Go `NewServer` / `createServer` (`pkg/server/server.go:271-273`,
+    /// `cmd/tidb-server/main.go:866-869`): if `load_tls_certificates` fails during the startup
+    /// TLS catch-up, `server_ready` must stay `false`, `on_fatal` must receive Go's exact error,
+    /// and subsequent rebuilds must never flip `server_ready` to `true`.
+    #[test]
+    fn startup_tls_catchup_failure_keeps_server_unready_and_exits_with_go_error() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        // Case 1: missing certificate file -> Go `open <path>: no such file or directory`.
+        let missing_cert = std::env::temp_dir().join(format!(
+            "tidb-rs-issue-580-missing-cert-{}.pem",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing_cert);
+        let missing_cert_str = missing_cert.to_string_lossy().into_owned();
+
+        let armed = AtomicBool::new(true);
+        let ready = AtomicBool::new(false);
+        let fatal_calls = AtomicUsize::new(0);
+        let mut fatal_err = None;
+        assert!(!super::try_startup_tls_catchup(
+            &armed,
+            &ready,
+            true,
+            false,
+            true,
+            |rst| {
+                tidb_server::tls::load_tls_certificates(
+                    "",
+                    &missing_cert_str,
+                    &missing_cert_str,
+                    false,
+                    4096,
+                    "TLSv1.2",
+                    "",
+                    rst,
+                )
+                .map(|_| ())
+            },
+            |err| {
+                assert!(
+                    !ready.load(SeqCst),
+                    "server_ready must stay false when on_fatal is called"
+                );
+                fatal_calls.fetch_add(1, SeqCst);
+                fatal_err = Some(err.to_string());
+            },
+        ));
+        assert!(
+            !ready.load(SeqCst),
+            "server_ready must remain false after startup TLS catch-up failure"
+        );
+        assert_eq!(fatal_calls.load(SeqCst), 1);
+        assert_eq!(
+            fatal_err.as_deref(),
+            Some(format!("open {missing_cert_str}: no such file or directory").as_str()),
+            "on_fatal must receive Go's exact LoadTLSCertificates error"
+        );
+
+        // Subsequent rebuilds (even if they would succeed or skip rebuilding) must NEVER flip
+        // `server_ready` to `true` or re-run rebuild/on_fatal.
+        let later_rebuilds = AtomicUsize::new(0);
+        assert!(!super::try_startup_tls_catchup(
+            &armed,
+            &ready,
+            true,
+            false,
+            false,
+            |_| {
+                later_rebuilds.fetch_add(1, SeqCst);
+                Ok(())
+            },
+            |_| {
+                fatal_calls.fetch_add(1, SeqCst);
+            },
+        ));
+        assert!(!super::try_startup_tls_catchup(
+            &armed,
+            &ready,
+            true,
+            false,
+            true,
+            |_| {
+                later_rebuilds.fetch_add(1, SeqCst);
+                Ok(())
+            },
+            |_| {
+                fatal_calls.fetch_add(1, SeqCst);
+            },
+        ));
+        assert!(
+            !ready.load(SeqCst),
+            "subsequent rebuilds must not flip server_ready to true after fatal TLS failure"
+        );
+        assert_eq!(later_rebuilds.load(SeqCst), 0);
+        assert_eq!(fatal_calls.load(SeqCst), 1);
+
+        // Case 2: corrupted PEM file -> Go `tls: failed to find any PEM data in certificate input`.
+        let bad_cert = std::env::temp_dir().join(format!(
+            "tidb-rs-issue-580-bad-cert-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&bad_cert, b"not-a-valid-pem").unwrap();
+        let bad_cert_str = bad_cert.to_string_lossy().into_owned();
+
+        let armed2 = AtomicBool::new(true);
+        let ready2 = AtomicBool::new(false);
+        let mut fatal_err2 = None;
+        assert!(!super::try_startup_tls_catchup(
+            &armed2,
+            &ready2,
+            true,
+            false,
+            true,
+            |rst| {
+                tidb_server::tls::load_tls_certificates(
+                    "",
+                    &bad_cert_str,
+                    &bad_cert_str,
+                    false,
+                    4096,
+                    "TLSv1.2",
+                    "",
+                    rst,
+                )
+                .map(|_| ())
+            },
+            |err| {
+                fatal_err2 = Some(err.to_string());
+            },
+        ));
+        let _ = std::fs::remove_file(&bad_cert);
+        assert!(!ready2.load(SeqCst));
+        assert_eq!(
+            fatal_err2.as_deref(),
+            Some("tls: failed to find any PEM data in certificate input")
+        );
     }
 
     #[test]
