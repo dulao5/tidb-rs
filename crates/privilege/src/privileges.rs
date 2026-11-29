@@ -705,6 +705,28 @@ impl UserPrivileges {
         self.user = auth_user.to_owned();
         self.host = auth_host.to_owned();
     }
+
+    /// Authenticates without password verification (used by `COM_RESET_CONNECTION`).
+    // go: UserPrivileges.GetAuthWithoutVerification L1
+    pub fn get_auth_without_verification(&mut self, user: &str, host: &str) -> bool {
+        if self.skip_with_grant {
+            self.user = user.to_owned();
+            self.host = host.to_owned();
+            return true;
+        }
+        let mysql_priv = self.handle.get();
+        let Some(record) = mysql_priv.connection_verification(user, host) else {
+            tidb_base::log_error!(
+                "get user privilege record fail",
+                "user" => user,
+                "host" => host,
+            );
+            return false;
+        };
+        self.user = user.to_owned();
+        self.host = record.base.host.clone();
+        true
+    }
 }
 
 impl PrivilegeManager for UserPrivileges {

@@ -202,6 +202,9 @@ pub struct ResultField {
     pub table_name: CIStr,
     pub table_as_name: CIStr,
     pub db_name: CIStr,
+    /// Optional column default value bytes formatted like Go `fmt.Sprintf("%v", Column.GetDefaultValue())`
+    /// (used by `COM_FIELD_LIST`).
+    pub default_value: Option<Vec<u8>>,
 }
 
 /// `plannercore.PlanCacheStmt` (D13.1): its `PointGet.Executor` holds the cached point get

@@ -283,6 +283,7 @@ pub fn format_sql_for_conn_log(sql: &str, max_len: usize) -> String {
 ///   no stack trace.
 /// - For all other errors: `errors.ErrorStack(err)` (full stack regardless of
 ///   `disable-error-stack`).
+// go-dup: legacy mysql-protocol copy; canonical port lives in tidb-server/src/conn.rs (retired in Part 2g)
 // go: errStrForLog L1
 pub fn err_str_for_log(err: &SqlError, redact_mode: &str) -> Vec<u8> {
     const ERR_KEY_EXISTS: u16 = 1062;

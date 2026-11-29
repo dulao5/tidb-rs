@@ -13,6 +13,10 @@ use super::session::SessionVars;
 use super::tidb_vars::{ConnectAttrsLongestSeen, ConnectAttrsLost};
 use super::variable::{ScopeFlag, ScopeGlobal, ScopeSession};
 
+/// DefaultStatusVarScopeFlag is the default scope of status variables (`ScopeGlobal | ScopeSession`).
+#[allow(non_upper_case_globals)]
+pub const DefaultStatusVarScopeFlag: ScopeFlag = ScopeFlag(ScopeGlobal.0 | ScopeSession.0);
+
 /// A status value (Go `any`): the kinds the providers produce.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StatusValue {

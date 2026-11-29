@@ -4795,4 +4795,62 @@ fn set_collation_sets_charset_and_collation_and_rejects_unknown_id() {
     );
 }
 
+#[test]
+fn on_stmt_error_for_next_action_and_retry_path_wire_to_txn_manager() {
+    use tidb_sessiontxn::{
+        EnterNewTxnRequest, EnterNewTxnType, StmtErrorAction, StmtErrorHandlePoint,
+    };
+
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.vars_mut()
+        .set_system_var("tidb_skip_isolation_level_check", "1")
+        .unwrap();
+    s.vars_mut()
+        .set_system_var("transaction_isolation", "READ-COMMITTED")
+        .unwrap();
+    let req = EnterNewTxnRequest {
+        tp: EnterNewTxnType::EnterNewTxnDefault,
+        provider: None,
+        txn_mode: "PESSIMISTIC".to_owned(),
+        causal_consistency_only: false,
+        stale_read_ts: 0,
+    };
+    block_on(s.core.txn_manager.enter_new_txn(&mut s.core.sctx, req)).unwrap();
+
+    // Non-RC-check_ts or non-conflict error -> StmtActionNoIdea.
+    let (action, res) = s.on_stmt_error_for_next_action(
+        StmtErrorHandlePoint::StmtErrAfterQuery,
+        tidb_kv::error::ErrWriteConflict.clone(),
+    );
+    assert_eq!(action, StmtErrorAction::StmtActionNoIdea);
+    assert!(res.is_ok());
+
+    // RC read with rc_check_ts = true and ErrWriteConflict -> StmtActionRetryReady.
+    s.vars_mut().stmt_ctx_mut().rc_check_ts = true;
+    let (action, res) = s.on_stmt_error_for_next_action(
+        StmtErrorHandlePoint::StmtErrAfterQuery,
+        tidb_kv::error::ErrWriteConflict.clone(),
+    );
+    assert_eq!(action, StmtErrorAction::StmtActionRetryReady);
+    assert!(res.is_ok());
+
+    // When RetryInfo.retrying == true, on_txn_manager_stmt_start_or_retry invokes OnStmtRetry
+    // (which does not record a new "stmt start" event).
+    let stmt = tidb_parser::parse("SELECT 1", &tidb_parser::ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    let events_before = s.core.txn_manager.events.as_ref().map_or(0, Vec::len);
+    s.vars_mut().state.retry_info.retrying = true;
+    s.core.on_txn_manager_stmt_start_or_retry(&stmt).unwrap();
+    assert_eq!(
+        s.core.txn_manager.events.as_ref().map_or(0, Vec::len),
+        events_before
+    );
+    s.vars_mut().state.retry_info.retrying = false;
+    s.core.rollback_txn();
+}
+
 mod sbtest_results;

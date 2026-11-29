@@ -24,6 +24,8 @@ tidb-kv = { workspace = true }
 tidb-expression = { workspace = true }
 # ResultField (ConvertColumnInfo).
 tidb-executor = { workspace = true }
+# InfoSchema / ErrTableNotExists (COM_FIELD_LIST and errStrForLog).
+tidb-infoschema = { workspace = true }
 # The session the result set belongs to (driver_tidb: TiDBContext -> session).
 tidb-session = { workspace = true }
 # The instance variable system_time_zone (setSystemTimeZoneVariable) and SessionVars.
@@ -47,6 +49,7 @@ time = "0.3"
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 tokio-util = "0.7"
+x509-parser = "0.18"
 
 [dev-dependencies]
 base64 = "0.22"
@@ -55,7 +58,6 @@ serde_json = { workspace = true }
 sha1 = "0.10"
 flate2 = "1.0"
 futures = { workspace = true }
-tidb-infoschema = { workspace = true }
 tidb-model = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 

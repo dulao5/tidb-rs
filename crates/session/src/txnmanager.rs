@@ -68,7 +68,7 @@ pub struct TxnManager {
     ctx_provider: Option<Box<dyn TxnContextProvider>>,
 
     // used for slow transaction logs
-    events: Option<Vec<Event>>,
+    pub(crate) events: Option<Vec<Event>>,
     last_instant: Instant,
     enter_txn_instant: Instant,
 }

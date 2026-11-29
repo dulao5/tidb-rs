@@ -290,6 +290,7 @@ pub(crate) fn col_names2_result_fields(
             table_name: names[i].orig_tbl_name.clone(),
             table_as_name: names[i].tbl_name.clone(),
             db_name,
+            default_value: None,
         };
         // This is for compatibility.
         // See issue https://github.com/pingcap/tidb/issues/10513 .
