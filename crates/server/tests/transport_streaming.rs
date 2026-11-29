@@ -161,10 +161,6 @@ impl ServerResultSet for StreamingBarrierResultSet {
     fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
         Ok(self.field_types.clone())
     }
-
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(false)
-    }
 }
 
 #[tokio::test]
@@ -531,10 +527,6 @@ impl ServerResultSet for ScriptedResultSet {
 
     fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
         Ok(self.field_types.clone())
-    }
-
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(false)
     }
 }
 

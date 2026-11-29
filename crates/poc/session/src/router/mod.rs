@@ -110,6 +110,9 @@ pub enum Reason {
     /// has expired, the node is not registered, or the ported domain's last reload failed
     /// ([`PocEngine::admissible_schema_version`] is `None`).
     SchemaLease,
+    /// Step 0 (PREPARE): the new stack's InfoSchema has not loaded any metadata version yet
+    /// (`schema_meta_version() == 0`).
+    SchemaUninitialized,
     /// Step 1: not a `SELECT`.
     Kind,
     /// Step 2: the AST pre-check (the detail is for tests and logs).
@@ -128,6 +131,7 @@ impl Reason {
             Reason::Session(_) => "session",
             Reason::SchemaVersion => "schema_version",
             Reason::SchemaLease => "schema_lease",
+            Reason::SchemaUninitialized => "schema_uninitialized",
             Reason::Kind => "kind",
             Reason::Ast(_) => "ast",
             Reason::Blocked(block) => block,
@@ -243,12 +247,13 @@ pub trait NewStack: Send {
         raw: &'a RawParams,
     ) -> BoxFut<'a, Result<Response, Error>>;
     /// Streaming `COM_STMT_EXECUTE` for `tidb-server`'s `ClientConn::write_result_set` /
-    /// cursor fetch path: executes on the single embedded `TiDBContext` and yields the live
-    /// `ResultSet` without buffering rows into `ResultPackets`.
+    /// cursor fetch path: executes on the single embedded `TiDBContext`, evaluating
+    /// `BinaryParam` values inside `Session::execute_stmt` after `reset_context_of_stmt`, and
+    /// yields the live `ResultSet` without buffering rows into `ResultPackets`.
     fn execute_prepared_streaming<'a>(
         &'a mut self,
         stmt_id: u32,
-        args: Vec<tidb_types::datum::Datum>,
+        args: Vec<tidb_expression::param::BinaryParam>,
     ) -> BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>> {
         let _ = (stmt_id, args);
         Box::pin(async {
@@ -317,6 +322,26 @@ pub trait PocEngine: Send {
         stmt_id: u32,
         params: Vec<Param>,
     ) -> BoxFut<'_, Result<Response, SqlError>>;
+    /// Streaming-protocol `COM_STMT_EXECUTE` passing raw `BinaryParam` values so `PocState`
+    /// evaluates them after `reset_warnings` with the current statement's `TypeContext`.
+    fn execute_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> BoxFut<'_, Result<Response, SqlError>> {
+        let type_ctx = tidb_types::context::DefaultStmtNoWarningContext.clone();
+        match tidb_expression::util::exec_binary_param(&type_ctx, &params) {
+            Ok(consts) => {
+                let datums: Vec<tidb_types::datum::Datum> =
+                    consts.into_iter().map(|c| c.value).collect();
+                match crate::server_driver::datums_to_params(&datums) {
+                    Ok(params) => self.execute(stmt_id, params),
+                    Err(e) => Box::pin(async move { Err(e) }),
+                }
+            }
+            Err(e) => Box::pin(async move { Err(sql_error(&e)) }),
+        }
+    }
     /// `COM_STMT_CLOSE`.
     fn close(&mut self, stmt_id: u32);
     /// A statement started that the PoC did not run (the router answered it itself, or the
@@ -386,7 +411,7 @@ fn admin_flush_plan_cache_scope(stmt: &ast::Stmt) -> Option<tidb_executor::simpl
 
 /// Who owns a prepared statement (§4.7, the four combinations).
 #[derive(Clone, Debug, PartialEq)]
-enum Owner {
+pub(crate) enum Owner {
     /// Prepared on both sides: executes on the new stack, falls back once per `Blocked`.
     Both {
         new_id: u32,
@@ -426,21 +451,21 @@ enum NewOp<'a> {
     /// `COM_STMT_EXECUTE` of the new session's statement (buffered).
     Execute(u32, &'a [Param], &'a RawParams),
     /// `COM_STMT_EXECUTE` of the new session's statement (streaming `tidb-server` path).
-    ExecuteStreaming(u32, Vec<tidb_types::datum::Datum>),
+    ExecuteStreaming(u32, Vec<tidb_expression::param::BinaryParam>),
 }
 
 /// Prepared-execution parameter source shared by buffered [`Router::execute`] and streaming
 /// [`Router::try_execute_prepared_streaming`].
 enum ExecParams<'a> {
     Poc(Vec<Param>, &'a RawParams),
-    Datums(Vec<tidb_types::datum::Datum>),
+    Binary(Vec<tidb_expression::param::BinaryParam>),
 }
 
 impl ExecParams<'_> {
-    fn into_poc_params(self) -> Result<Vec<Param>, SqlError> {
+    async fn run_poc(self, poc: &mut dyn PocEngine, stmt_id: u32) -> Result<Response, SqlError> {
         match self {
-            ExecParams::Poc(params, _) => Ok(params),
-            ExecParams::Datums(datums) => crate::server_driver::datums_to_params(&datums),
+            ExecParams::Poc(params, _) => poc.execute(stmt_id, params).await,
+            ExecParams::Binary(params) => poc.execute_binary(stmt_id, params).await,
         }
     }
 }
@@ -1521,9 +1546,10 @@ impl Router {
         }
         // Not on the new stack when the InfoSchema versions differ: its column definitions
         // would come from another version, and a later fallback would fail check_columns.
-        // Nor when the schema lease is not admissible (step 0). Nor before the session's global
-        // variables are loaded (step 0): its variables, `sql_mode` included, are not the
-        // cluster's.
+        // Nor when the schema lease is not admissible (step 0). Nor before the new stack's
+        // InfoSchema has loaded a metadata version (`schema_meta_version() == 0`). Nor before
+        // the session's global variables are loaded (step 0): its variables, `sql_mode`
+        // included, are not the cluster's.
         let candidate = Self::candidate(&stmt, true)
             .and_then(|()| self.globals_check())
             .and_then(|()| self.schema_check(poc))
@@ -1531,7 +1557,7 @@ impl Router {
                 if self.new.can_prepare() {
                     Ok(())
                 } else {
-                    Err(Reason::SchemaLease)
+                    Err(Reason::SchemaUninitialized)
                 }
             });
         let new = match candidate {
@@ -1693,13 +1719,13 @@ impl Router {
         &mut self,
         poc: &mut dyn PocEngine,
         stmt_id: u32,
-        datums: Vec<tidb_types::datum::Datum>,
+        args: Vec<tidb_expression::param::BinaryParam>,
     ) -> StreamingOutcome {
         self.new.refresh_info_schema();
         self.ensure_globals();
         self.cursor = false;
         match self
-            .execute_inner_core(poc, stmt_id, ExecParams::Datums(datums), true)
+            .execute_inner_core(poc, stmt_id, ExecParams::Binary(args), true)
             .await
         {
             QueryCoreOutcome::StreamingResultSet(rs, guards) => {
@@ -1738,10 +1764,7 @@ impl Router {
             // Unknown here: the PoC reports Go's error for an unknown statement.
             None => {
                 poc.set_prev_stmt(&self.last);
-                match exec_params.into_poc_params() {
-                    Ok(params) => poc.execute(stmt_id, params).await,
-                    Err(e) => Err(e),
-                }
+                exec_params.run_poc(poc, stmt_id).await
             }
             Some(Owner::Poc(reason)) => match reason {
                 Reason::Blocked(block) if self.mode == NewStackMode::Strict => {
@@ -1762,55 +1785,36 @@ impl Router {
                 reason => {
                     self.note(Engine::Poc.label(), reason.label());
                     poc.set_prev_stmt(&self.last);
-                    match exec_params.into_poc_params() {
-                        Ok(params) => poc.execute(stmt_id, params).await,
-                        Err(e) => Err(e),
-                    }
+                    exec_params.run_poc(poc, stmt_id).await
                 }
             },
             Some(Owner::Both { new_id, columns }) => {
                 if let Some(c) = self.session_condition(poc) {
                     self.note(Engine::Poc.label(), Reason::Session(c).label());
                     poc.set_prev_stmt(&self.last);
-                    match exec_params.into_poc_params() {
-                        Ok(params) => poc.execute(stmt_id, params).await,
-                        Err(e) => Err(e),
-                    }
+                    exec_params.run_poc(poc, stmt_id).await
                 } else if let Err(reason) = self.schema_check(poc) {
                     self.note(Engine::Poc.label(), reason.label());
                     poc.set_prev_stmt(&self.last);
-                    match exec_params.into_poc_params() {
-                        Ok(params) => poc.execute(stmt_id, params).await,
-                        Err(e) => Err(e),
-                    }
+                    exec_params.run_poc(poc, stmt_id).await
                 } else {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
                     poc.begin_command();
                     let fallback = self.mode != NewStackMode::Strict;
-                    let (new_res, fallback_datums) = match exec_params {
+                    let (new_res, fallback_exec) = match exec_params {
                         ExecParams::Poc(params, raw) => {
                             let res = self
                                 .try_new_core(poc, NewOp::Execute(new_id, &params, raw), fallback)
                                 .await;
-                            (res, Ok(params))
+                            (res, Some(ExecParams::Poc(params, raw)))
                         }
-                        ExecParams::Datums(datums) => {
-                            let fb = if fallback { Some(datums.clone()) } else { None };
+                        ExecParams::Binary(args) => {
+                            let fb = if fallback { Some(args.clone()) } else { None };
                             let res = self
-                                .try_new_core(
-                                    poc,
-                                    NewOp::ExecuteStreaming(new_id, datums),
-                                    fallback,
-                                )
+                                .try_new_core(poc, NewOp::ExecuteStreaming(new_id, args), fallback)
                                 .await;
-                            (
-                                res,
-                                fb.ok_or_else(|| {
-                                    SqlError::unknown("unexpected fallback in strict mode")
-                                })
-                                .and_then(|d| crate::server_driver::datums_to_params(&d)),
-                            )
+                            (res, fb.map(ExecParams::Binary))
                         }
                     };
                     match new_res {
@@ -1855,12 +1859,14 @@ impl Router {
                         }
                         Err(_) => {
                             poc.set_prev_stmt(&self.last);
-                            match fallback_datums {
-                                Ok(params) => match poc.execute(stmt_id, params).await {
+                            match fallback_exec {
+                                Some(fb) => match fb.run_poc(poc, stmt_id).await {
                                     Ok(resp) => check_columns(&columns, &resp).map(|()| resp),
                                     Err(e) => Err(e),
                                 },
-                                Err(e) => Err(e),
+                                None => {
+                                    Err(SqlError::unknown("unexpected fallback in strict mode"))
+                                }
                             }
                         }
                     }
@@ -1916,7 +1922,7 @@ impl Router {
                             ),
                         };
                     }
-                    ExecParams::Datums(datums) => NewOp::ExecuteStreaming(new_id, datums),
+                    ExecParams::Binary(args) => NewOp::ExecuteStreaming(new_id, args),
                 };
                 let r = self.try_new_core(poc, op, false).await;
                 poc.start_statement(StmtType::Select, Duration::ZERO);
@@ -1989,7 +1995,7 @@ impl Router {
 
     /// The owner of a prepared statement, for tests.
     #[cfg(test)]
-    fn owner(&self, stmt_id: u32) -> Option<&Owner> {
+    pub(crate) fn owner(&self, stmt_id: u32) -> Option<&Owner> {
         self.owners.get(&stmt_id)
     }
 }

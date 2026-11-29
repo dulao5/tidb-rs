@@ -217,10 +217,6 @@ impl ResultSet for SingleStringRs {
             .map(|_| tidb_types::field_type::new_field_type(mysql::TypeVarString))
             .collect())
     }
-
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(false)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -299,10 +295,6 @@ impl ResultSet for PartialFailRs {
         Ok(vec![tidb_types::field_type::new_field_type(
             mysql::TypeVarString,
         )])
-    }
-
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(false)
     }
 }
 

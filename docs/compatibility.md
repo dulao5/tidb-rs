@@ -79,6 +79,13 @@ Owner decisions of 2026-11-29 ([#573](https://github.com/dulao5/tidb-rs/issues/5
 
 **Known gap — whole-payload `@@character_set_client` decoding ([tidb-rs #582](https://github.com/dulao5/tidb-rs/issues/582)):** Go v8.5.8 passes raw `COM_QUERY` / `COM_STMT_PREPARE` / `COM_INIT_DB` / `COM_FIELD_LIST` bytes directly to its lexer (`pkg/server/conn.go`), which performs per-token `CharsetClient` conversion and allows arbitrary bytes inside binary/non-UTF-8 string tokens without failing valid SQL around them. Because `tidb-parser` currently takes `&str`, `tidb-server` strictly decodes and UTF-8-validates the entire text payload upfront in `ClientConn::dispatch` (`InputDecoder::decode_input_strict`), returning an error (`1300` for invalid non-UTF-8 charset byte sequences such as invalid `gbk`, or `1105 invalid UTF-8 in SQL text` for invalid UTF-8) instead of silently substituting `U+FFFD` or falling back to raw bytes. Tracking alignment with Go's per-token lexer conversion is deferred to [tidb-rs #582](https://github.com/dulao5/tidb-rs/issues/582).
 
+### Prepared statements and server-side cursors (D03.1 Part 2d, temporary gaps)
+
+| Feature | v8.5.8 behavior | tidb-rs behavior | Tracking / lift condition |
+|---|---|---|---|
+| Cursor row container OOM spill (`CursorRowContainer`) | Spills materialized cursor chunks to encrypted/checksummed temporary disk storage (`chunk.ListInDisk`) when exceeding the query memory quota and `tidb_enable_tmp_storage_on_oom` is enabled. | Keeps materialized cursor rows strictly in memory tracked by the session's `MemTracker` (`LabelForCursorFetch`); no temporary disk spill is performed on OOM, so the session's configured OOM action (`tidb_mem_oom_action`: `CANCEL` / `LOG`) applies directly on memory pressure. | Temporary until block `D01.10` ports `chunk.ListInDisk` (`0600` + `O_EXCL`, encryption, and checksum) and `tidb-server` reuses it. |
+| `tidb_enable_lazy_cursor_fetch` | When `ON` and the record set supports detaching, cursor `COM_STMT_EXECUTE` keeps the detached record set open and pulls chunks lazily on `COM_STMT_FETCH`. | `tidb_enable_lazy_cursor_fetch` behaves as `OFF` (all cursors use eager fetch, materializing rows into `CursorRowContainer` during `COM_STMT_EXECUTE`). | Temporary until block `D12.12` implements `ExecStmtResult::TryDetach` and lazy cursor execution can be wired. |
+
 ## New stack (first vertical slice) differences
 
 | Area | v8.5.8 behavior | tidb-rs behavior | Reason |

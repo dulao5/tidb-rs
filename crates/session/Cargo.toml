@@ -26,6 +26,7 @@ tidb-privilege = { workspace = true }
 tidb-types = { workspace = true }
 # Planner and executors (VS1-10…VS1-15).
 tidb-domain = { workspace = true }
+tidb-expression = { workspace = true }
 tidb-planner = { workspace = true }
 tidb-executor = { workspace = true }
 # The transaction context providers (D05.4).
@@ -49,7 +50,6 @@ tokio = { workspace = true, features = ["sync", "time"] }
 # Rows of the mock store (the point get executor reuse tests).
 tidb-tablecodec = { workspace = true }
 tidb-codec = { workspace = true }
-tidb-expression = { workspace = true }
 # The pseudo statistics table the plan replayer capture records.
 tidb-statistics = { workspace = true }
 tidb-executor = { workspace = true, features = ["test-util"] }

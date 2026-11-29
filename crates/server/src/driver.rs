@@ -13,6 +13,7 @@ use tidb_base::Error;
 use tidb_base::contextutil::SQLWarn;
 use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
+use tidb_expression::param::BinaryParam;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
 use tidb_parser::ast::Stmt;
@@ -22,8 +23,6 @@ use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
-use tidb_types::context::Context as TypeContext;
-use tidb_types::datum::Datum;
 
 use crate::column::Info;
 use crate::cursor::{CursorResultSet, CursorRowContainer};
@@ -85,10 +84,6 @@ pub trait ResultSet: Send {
     // glue: trait method for ResultSet.FieldTypes
     fn field_types(&mut self, ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error>;
 
-    /// Attempts to detach the underlying record set for server-side cursor execution.
-    // glue: trait method for ResultSet.TryDetach
-    fn try_detach(&mut self, ctx: &dyn QueryCtx) -> Result<bool, Error>;
-
     /// Invoked after `COM_STMT_FETCH` completes a batch (Go `FetchNotifier.OnFetchReturned`).
     // glue: FetchNotifier hook on ResultSet
     fn on_fetch_returned(&mut self) {}
@@ -107,12 +102,13 @@ pub trait PreparedStatement: Send {
     // glue: interface method PreparedStatement.ID
     fn id(&self) -> u32;
 
-    /// Executes the prepared statement with bound arguments.
+    /// Executes the prepared statement with raw binary-protocol arguments, evaluated inside the
+    /// session after `reset_context_of_stmt` using the statement's `TypeContext`.
     // glue: interface method PreparedStatement.Execute
     async fn execute(
         &mut self,
         ctx: &mut dyn QueryCtx,
-        args: Vec<Datum>,
+        args: Vec<BinaryParam>,
     ) -> Result<Option<Box<dyn ResultSet>>, Error>;
 
     /// Appends `COM_STMT_SEND_LONG_DATA` bytes to `param_id`.
@@ -534,40 +530,16 @@ pub trait QueryCtx: Send {
         None
     }
 
-    /// Returns the session disk tracker (`SessionVars.disk_root`), if available.
-    // glue: QueryCtx disk_tracker accessor
-    fn disk_tracker(&self) -> Option<Arc<Tracker>> {
-        None
-    }
-
     /// Returns `@@tidb_mem_quota_query` (`<= 0` means unlimited).
     // glue: QueryCtx mem_quota_query accessor
     fn mem_quota_query(&self) -> i64 {
         -1
     }
 
-    /// Returns `@@tidb_init_chunk_size`.
-    // glue: QueryCtx init_chunk_size accessor
-    fn init_chunk_size(&self) -> usize {
-        32
-    }
-
     /// Returns `@@tidb_max_chunk_size`.
     // glue: QueryCtx max_chunk_size accessor
     fn max_chunk_size(&self) -> usize {
         1024
-    }
-
-    /// Returns `@@tidb_enable_lazy_cursor_fetch`.
-    // glue: QueryCtx enable_lazy_cursor_fetch accessor
-    fn enable_lazy_cursor_fetch(&self) -> bool {
-        false
-    }
-
-    /// Returns the current statement `TypeContext` for `ExecBinaryParam`.
-    // glue: QueryCtx type_ctx accessor
-    fn type_ctx(&self) -> TypeContext {
-        tidb_types::context::DefaultStmtNoWarningContext.clone()
     }
 
     /// Prepares session state at the start of `COM_STMT_FETCH` (resetting start time,

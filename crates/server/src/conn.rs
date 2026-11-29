@@ -2405,12 +2405,11 @@ impl ClientConn {
                     return (false, Err(errors::new("this cursor is not a resultSet")));
                 };
                 if let Err(err) = self
-                    .write_chunks_with_fetch_size_with_cancel(
+                    .write_chunks_with_fetch_size(
                         crs,
                         server_status,
                         fetch_size,
                         stmt_detail.as_deref_mut(),
-                        Some(&finish_tok),
                     )
                     .await
                 {
@@ -2637,28 +2636,9 @@ impl ClientConn {
     pub async fn write_chunks_with_fetch_size(
         &mut self,
         rs: &mut dyn crate::cursor::CursorResultSet,
-        server_status: u16,
-        fetch_size: usize,
-        stmt_detail: Option<&mut StmtExecDetails>,
-    ) -> Result<(), Error> {
-        self.write_chunks_with_fetch_size_with_cancel(
-            rs,
-            server_status,
-            fetch_size,
-            stmt_detail,
-            None,
-        )
-        .await
-    }
-
-    // glue: shared cursor fetch streaming body checking finish_tok / kill signal at row boundaries
-    async fn write_chunks_with_fetch_size_with_cancel(
-        &mut self,
-        rs: &mut dyn crate::cursor::CursorResultSet,
         mut server_status: u16,
         fetch_size: usize,
         mut stmt_detail: Option<&mut StmtExecDetails>,
-        finish_tok: Option<&ChildToken>,
     ) -> Result<(), Error> {
         let mut data = Vec::with_capacity(1024);
         data.resize(4, 0);
@@ -2673,7 +2653,6 @@ impl ClientConn {
 
         let mut sent = 0usize;
         while sent < fetch_size {
-            self.check_kill_boundary(finish_tok)?;
             let has_row = {
                 let Some(ctx) = self.ctx.as_deref_mut() else {
                     return Err(errors::new("clientConn has no QueryCtx"));

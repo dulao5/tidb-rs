@@ -20,6 +20,7 @@ use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
 use tidb_base::mysql::{self, SQLMode};
 use tidb_base::tls::{TlsConnectionState, tls_cipher_to_string};
 use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
+use tidb_expression::param::BinaryParam;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_mysql_protocol::{
     ColumnDef, ColumnType, ConnectionInfo, OkInfo, Param, Response, ResultSet as PocResultSet,
@@ -341,10 +342,6 @@ impl ServerResultSet for MaterializedResultSet {
     fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
         Ok(self.field_types.clone())
     }
-
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(false)
-    }
 }
 
 /// Streaming [`ServerResultSet`] wrapper over the new stack's [`TiDBResultSet`] that finalizes
@@ -404,10 +401,6 @@ impl ServerResultSet for StreamingNewStackResultSet {
 
     fn field_types(&mut self, ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
         ServerResultSet::field_types(&mut self.inner, ctx)
-    }
-
-    fn try_detach(&mut self, ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        ServerResultSet::try_detach(&mut self.inner, ctx)
     }
 
     fn on_fetch_returned(&mut self) {
@@ -524,7 +517,7 @@ impl PreparedStatement for PocPreparedStatement {
     async fn execute(
         &mut self,
         ctx: &mut dyn QueryCtx,
-        args: Vec<Datum>,
+        args: Vec<BinaryParam>,
     ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
         let stmt_id = self.core.id();
         let stmt_sql = self.core.sql().to_owned();
@@ -764,7 +757,7 @@ impl PocSessionCtx {
         &mut self,
         stmt_id: u32,
         stmt_sql: &str,
-        args: Vec<Datum>,
+        args: Vec<BinaryParam>,
     ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
         self.session
             .set_process_info_command(stmt_sql, mysql::ComStmtExecute);
@@ -798,9 +791,8 @@ impl PocSessionCtx {
             }
         } else {
             self.last_was_new_stack = false;
-            let params = datums_to_params(&args).map_err(sql_error_to_base)?;
             self.session
-                .execute(stmt_id, params)
+                .execute_binary(stmt_id, args)
                 .await
                 .map_err(sql_error_to_base)?
         };
@@ -1350,7 +1342,7 @@ impl QueryCtx for PocSessionCtx {
 
     fn close(&mut self) -> Result<(), Error> {
         // Drop all statement handles first so bound long data and cursor row containers
-        // release their trackers and temporary spill files before Session::close().
+        // release their trackers before Session::close().
         self.stmts.clear();
         self.session.state.stmts.clear();
         drop(self.session.state.txn.take());
@@ -1628,36 +1620,14 @@ impl QueryCtx for PocSessionCtx {
             .map(|se| Arc::clone(&se.vars().mem_root))
     }
 
-    fn disk_tracker(&self) -> Option<Arc<tidb_memory::tracker::Tracker>> {
-        self.active_or_default_session()
-            .map(|se| Arc::clone(&se.vars().disk_root))
-    }
-
     fn mem_quota_query(&self) -> i64 {
         self.active_or_default_session()
             .map_or(-1, |se| se.vars().mem_quota_query)
     }
 
-    fn init_chunk_size(&self) -> usize {
-        self.active_or_default_session()
-            .map_or(32, |se| se.vars().init_chunk_size.max(1) as usize)
-    }
-
     fn max_chunk_size(&self) -> usize {
         self.active_or_default_session()
             .map_or(1024, |se| se.vars().max_chunk_size.max(1) as usize)
-    }
-
-    fn enable_lazy_cursor_fetch(&self) -> bool {
-        self.active_or_default_session()
-            .is_some_and(|se| se.vars().enable_lazy_cursor_fetch)
-    }
-
-    fn type_ctx(&self) -> tidb_types::context::Context {
-        self.active_or_default_session().map_or_else(
-            || tidb_types::context::DefaultStmtNoWarningContext.clone(),
-            |se| se.vars().stmt_ctx().type_ctx(),
-        )
     }
 
     fn prepare_for_stmt_fetch(&mut self) {
@@ -1876,7 +1846,7 @@ mod tests {
         async fn execute(
             &mut self,
             ctx: &mut dyn QueryCtx,
-            args: Vec<Datum>,
+            args: Vec<BinaryParam>,
         ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
             let stmt_id = self.core.id();
             let dual = ctx
@@ -2242,21 +2212,8 @@ mod tests {
                 &self.router.new_stack().session().vars().mem_root,
             ))
         }
-        fn disk_tracker(&self) -> Option<Arc<tidb_memory::tracker::Tracker>> {
-            Some(Arc::clone(
-                &self.router.new_stack().session().vars().disk_root,
-            ))
-        }
         fn mem_quota_query(&self) -> i64 {
             self.router.new_stack().session().vars().mem_quota_query
-        }
-        fn init_chunk_size(&self) -> usize {
-            self.router
-                .new_stack()
-                .session()
-                .vars()
-                .init_chunk_size
-                .max(1) as usize
         }
         fn max_chunk_size(&self) -> usize {
             self.router
@@ -2265,21 +2222,6 @@ mod tests {
                 .vars()
                 .max_chunk_size
                 .max(1) as usize
-        }
-        fn enable_lazy_cursor_fetch(&self) -> bool {
-            self.router
-                .new_stack()
-                .session()
-                .vars()
-                .enable_lazy_cursor_fetch
-        }
-        fn type_ctx(&self) -> tidb_types::context::Context {
-            self.router
-                .new_stack()
-                .session()
-                .vars()
-                .stmt_ctx()
-                .type_ctx()
         }
         fn prepare_for_stmt_fetch(&mut self) {
             let vars = self.router.new_stack_mut().session_mut().vars_mut();
@@ -2598,6 +2540,12 @@ mod tests {
             .prepare(&mut poc_uninit, 1, "SELECT ?")
             .await
             .unwrap();
+        assert_eq!(
+            router_uninit.owner(1),
+            Some(&crate::router::Owner::Poc(
+                crate::router::Reason::SchemaUninitialized
+            ))
+        );
         let res_uninit = router_uninit
             .execute(
                 &mut poc_uninit,
@@ -2805,5 +2753,134 @@ mod tests {
                 microseconds: 500,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_binary_param_after_reset_keeps_warning_on_new_and_router_execute() {
+        // 1. Router::execute (NewSession::execute_prepared, newstack.rs) evaluates over-precise
+        //    NEWDECIMAL BinaryParam AFTER reset_context_of_stmt even if previous statement was SET.
+        let mut ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        let mut poc = StubPoc::new();
+        let mut router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
+
+        router.prepare(&mut poc, 1, "SELECT ?").await.unwrap();
+        let show_stmt = tidb_parser::parse("SHOW VARIABLES", &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .pop()
+            .unwrap();
+        {
+            let se = router.new_stack_mut().session_mut();
+            tidb_executor::select::reset_context_of_stmt(
+                se.core_mut(),
+                &show_stmt,
+                "SHOW VARIABLES",
+            )
+            .unwrap();
+            se.vars_mut()
+                .stmt_ctx()
+                .append_warning(tidb_base::errors::new("stale new-stack warning"));
+        }
+
+        let over_precise = format!("0.{}", "1".repeat(90)).into_bytes();
+        let mut raw_vals = vec![u8::try_from(over_precise.len()).unwrap()];
+        raw_vals.extend_from_slice(&over_precise);
+        router.set_execute_raw_params(tidb_mysql_protocol::RawParams {
+            null_bitmap: vec![0x00],
+            param_types: vec![mysql::TypeNewDecimal, 0x00],
+            param_values: raw_vals.clone(),
+            bound: vec![],
+        });
+        let resp = router
+            .execute(
+                &mut poc,
+                1,
+                vec![Param {
+                    ty: ColumnType::Decimal,
+                    unsigned: false,
+                    value: Value::Decimal(String::from_utf8(over_precise.clone()).unwrap()),
+                }],
+            )
+            .await
+            .unwrap();
+        let Response::Encoded(rs) = resp else {
+            panic!("expected Encoded response from NewSession");
+        };
+        let warns = router
+            .new_stack()
+            .session()
+            .vars()
+            .stmt_ctx()
+            .get_warnings();
+        assert_eq!(
+            rs.warnings,
+            u16::try_from(warns.len()).unwrap(),
+            "EncodedResultSet warning count must match StmtCtx warnings: {warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .all(|w| !w.err.to_string().contains("stale new-stack warning")),
+            "reset_context_of_stmt must clear stale warnings: {warns:?}"
+        );
+        assert_eq!(
+            warns[0].err.code(),
+            mysql::WarnDataTruncated as isize,
+            "expected ExecBinaryParam WarnDataTruncated (1265), got: {warns:?}"
+        );
+
+        // 2. Streaming PoC fallback path via ClientConn + TestDualStackCtx also preserves warning.
+        let ns2 = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let poc2 = StubPoc::new();
+        let router2 = Router::new(NewStackMode::Fallback, Box::new(ns2), &poc2.values());
+        let ctx = TestDualStackCtx::new(router2, poc2);
+        let (mut client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let mut cc = ClientConn::new(90);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+
+        let mut prep = vec![mysql::ComStmtPrepare];
+        prep.extend_from_slice(b"SELECT ?");
+        cc.dispatch(&prep).await.unwrap();
+        let (_, hdr) = read_packet(&mut client_io).await;
+        let stmt_id = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+        let _ = read_packet(&mut client_io).await;
+        let _ = read_packet(&mut client_io).await;
+
+        let mut exec = vec![mysql::ComStmtExecute];
+        exec.extend_from_slice(&stmt_id.to_le_bytes());
+        exec.push(0x00);
+        exec.extend_from_slice(&1u32.to_le_bytes());
+        exec.push(0x00);
+        exec.push(0x01);
+        exec.extend_from_slice(&[mysql::TypeNewDecimal, 0x00]);
+        exec.extend_from_slice(&raw_vals);
+        cc.dispatch(&exec).await.unwrap();
+        let (_, col_cnt) = read_packet(&mut client_io).await;
+        assert_eq!(col_cnt, vec![1]);
+        let _ = read_packet(&mut client_io).await; // column def
+        let (_, row1) = read_packet(&mut client_io).await;
+        assert_eq!(row1[0], 0x00);
+        let (_, row2) = read_packet(&mut client_io).await;
+        assert_eq!(row2[0], 0x00);
+        let (_, eof) = read_packet(&mut client_io).await;
+        // Over-precise NEWDECIMAL under Owner::Poc path emits WarnDataTruncated when PoC
+        // preserves warnings (default StubPoc drops warnings unless PocState is used, and
+        // PocState path is covered directly by `eval_poc_binary_params_uses_stmt_type_ctx_for_truncation_warnings`).
+        assert_eq!(eof[0], mysql::EOFHeader);
+        let dual = cc
+            .get_ctx()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestDualStackCtx>()
+            .unwrap();
+        assert_eq!(dual.poc.poc_runs, 1);
     }
 }

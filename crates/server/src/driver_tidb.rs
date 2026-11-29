@@ -16,6 +16,7 @@ use tidb_base::go_args;
 use tidb_base::mysql::{self, SQLMode};
 use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
+use tidb_expression::param::BinaryParam;
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
@@ -30,8 +31,6 @@ use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
 use tidb_sessiontxn::sctx::Oracle;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint};
-use tidb_types::context::Context as TypeContext;
-use tidb_types::datum::Datum;
 
 use crate::column::Info;
 use crate::cursor::{CursorResultSet, CursorRowContainer};
@@ -317,7 +316,6 @@ impl PreparedStmtCore {
 
         if let Some(rc) = self.row_container.take() {
             let _ = rc.get_mem_tracker().detach();
-            let _ = rc.get_disk_tracker().detach();
             rc.close()?;
         }
 
@@ -396,14 +394,17 @@ impl TiDBStatement {
     pub async fn execute(
         &mut self,
         ctx: &mut dyn QueryCtx,
-        args: Vec<Datum>,
+        args: Vec<BinaryParam>,
     ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
         let se = ctx.as_tidb_session_mut().ok_or_else(|| {
             tidb_base::errors::new(
                 "TiDBStatement requires a QueryCtx backed by tidb_session::Session",
             )
         })?;
-        let Some(tidb_record_set) = se.execute_prepared_stmt(self.core.id(), args).await? else {
+        let Some(tidb_record_set) = se
+            .execute_prepared_stmt_binary(self.core.id(), args)
+            .await?
+        else {
             return Ok(None);
         };
         Ok(Some(Box::new(crate::resultset::ResultSet::new(
@@ -555,7 +556,7 @@ impl PreparedStatement for TiDBStatement {
     async fn execute(
         &mut self,
         ctx: &mut dyn QueryCtx,
-        args: Vec<Datum>,
+        args: Vec<BinaryParam>,
     ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
         TiDBStatement::execute(self, ctx, args).await
     }
@@ -1443,34 +1444,14 @@ impl QueryCtx for TiDBContext {
         Some(Arc::clone(&self.session.vars().mem_root))
     }
 
-    // glue: QueryCtx.disk_tracker
-    fn disk_tracker(&self) -> Option<Arc<Tracker>> {
-        Some(Arc::clone(&self.session.vars().disk_root))
-    }
-
     // glue: QueryCtx.mem_quota_query
     fn mem_quota_query(&self) -> i64 {
         self.session.vars().mem_quota_query
     }
 
-    // glue: QueryCtx.init_chunk_size
-    fn init_chunk_size(&self) -> usize {
-        self.session.vars().init_chunk_size.max(1) as usize
-    }
-
     // glue: QueryCtx.max_chunk_size
     fn max_chunk_size(&self) -> usize {
         self.session.vars().max_chunk_size.max(1) as usize
-    }
-
-    // glue: QueryCtx.enable_lazy_cursor_fetch
-    fn enable_lazy_cursor_fetch(&self) -> bool {
-        self.session.vars().enable_lazy_cursor_fetch
-    }
-
-    // glue: QueryCtx.type_ctx
-    fn type_ctx(&self) -> TypeContext {
-        self.session.vars().stmt_ctx().type_ctx()
     }
 
     // glue: QueryCtx.prepare_for_stmt_fetch
@@ -1563,16 +1544,6 @@ impl driver::ResultSet for crate::resultset::ResultSet {
             )
         })?;
         crate::resultset::ResultSet::field_types(self, se)
-    }
-
-    // glue: driver::ResultSet bridge for crate::resultset::ResultSet::try_detach
-    fn try_detach(&mut self, ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        let se = ctx.as_tidb_session().ok_or_else(|| {
-            tidb_base::errors::new(
-                "TiDBResultSet requires a QueryCtx backed by tidb_session::Session",
-            )
-        })?;
-        crate::resultset::ResultSet::try_detach(self, se)
     }
 
     // glue: driver::ResultSet bridge for crate::resultset::ResultSet::on_fetch_returned

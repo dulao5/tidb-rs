@@ -9,11 +9,12 @@
 //! - Server-side eager `RowContainerCursor`: `CURSOR_TYPE_READ_ONLY` multi-batch `COM_STMT_FETCH`,
 //!   `SERVER_STATUS_CURSOR_EXISTS` (`0x40`) -> `SERVER_STATUS_LAST_ROW_SEND` (`0x80`) transitions,
 //!   exact-boundary and empty-result fetches, `1326` after exhaustion, `FOR_UPDATE`/`SCROLLABLE`
-//!   rejection, `maxFetchSize = 1024` clamping, and OOM disk spill + readback + cleanup
-//! - Server-side lazy cursor (`WrapWithLazyCursor` + `execute_with_lazy_cursor`): on-demand chunk
-//!   pulling, `FetchNotifier::on_fetch_returned`, error reset, and close
+//!   rejection, `maxFetchSize = 1024` clamping, and in-memory `MemTracker` accounting + OOM action
+//! - `tidb_enable_lazy_cursor_fetch` behaves as `OFF` (all cursors use eager fetch until D12.12)
+//! - Binary parameter evaluation after `reset_context_of_stmt` (preserving `TypeContext` & warnings)
 //! - `COM_STMT_RESET` (clears active cursor + long data, returns OK, keeps statement reusable)
-//!   and `COM_STMT_CLOSE` (`< 4` bytes ignored, valid close silent, subsequent execute returns `1243`)
+//!   and `COM_STMT_CLOSE` (`< 4` bytes ignored, valid close silent, close error retains handle,
+//!   subsequent execute returns `1243`)
 //! - `tidb_server_prepared_stmts` metric synchronization and `GetLastStmtInConn` / `preparedStmt2String`
 
 use std::any::Any;
@@ -26,6 +27,7 @@ use tidb_base::contextutil::SQLWarn;
 use tidb_base::mysql;
 use tidb_base::{Error, errors};
 use tidb_chunk::chunk::{self, Chunk};
+use tidb_expression::param::BinaryParam;
 use tidb_infoschema::infoschema_v2::new_data;
 use tidb_infoschema::new_builder;
 use tidb_kv::context::Context;
@@ -36,7 +38,7 @@ use tidb_kv::kv::{
     Transaction, TxnOption, ValueEntry,
 };
 use tidb_kv::version::Version;
-use tidb_memory::action::{DefCursorFetchSpillPriority, PanicOnExceed, new_action_with_priority};
+use tidb_memory::action::PanicOnExceed;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::{LabelForCursorFetch, new_tracker};
 use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
@@ -52,7 +54,6 @@ use tidb_server::driver_tidb::{GlobalVarsFactory, TiDBDriver};
 use tidb_server::parse;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
-use tidb_types::datum::Datum;
 use tidb_types::field_type::new_field_type;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -101,6 +102,17 @@ fn parse_eof_status(pkt: &[u8], deprecate_eof: bool) -> u16 {
     } else {
         // Legacy EOF: [0xfe, warnings(2B), status(2B)]
         u16::from_le_bytes([pkt[3], pkt[4]])
+    }
+}
+
+fn parse_eof_warnings(pkt: &[u8], deprecate_eof: bool) -> u16 {
+    assert_eq!(pkt[0], mysql::EOFHeader, "expected EOF packet, got {pkt:?}");
+    if deprecate_eof {
+        // OK-with-0xfe header: [0xfe, affected=0(1B), last_insert_id=0(1B), status(2B), warnings(2B)]
+        u16::from_le_bytes([pkt[5], pkt[6]])
+    } else {
+        // Legacy EOF: [0xfe, warnings(2B), status(2B)]
+        u16::from_le_bytes([pkt[1], pkt[2]])
     }
 }
 
@@ -857,7 +869,7 @@ async fn eager_cursor_multi_batch_fetch_status_transitions_and_reset() {
     let next_calls = Arc::new(AtomicUsize::new(0));
     let fetch_notifies = Arc::new(AtomicUsize::new(0));
     let closed_flag = Arc::new(AtomicBool::new(false));
-    let ctx = LazyMockCtx {
+    let ctx = CursorMockCtx {
         status: mysql::ServerStatusAutocommit,
         killer: SqlKiller::new(),
         stmts: HashMap::new(),
@@ -866,8 +878,7 @@ async fn eager_cursor_multi_batch_fetch_status_transitions_and_reset() {
         next_calls: Arc::clone(&next_calls),
         fetch_notifies: Arc::clone(&fetch_notifies),
         closed_flag: Arc::clone(&closed_flag),
-        fail_on_batch: None,
-        enable_lazy: false,
+        fail_close_once: Arc::new(AtomicBool::new(false)),
     };
 
     let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
@@ -1080,31 +1091,23 @@ fn stmt_fetch_cmd_clamps_to_1024_and_rejects_malformed() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Eager CursorRowContainer OOM disk spill + readback + cleanup
+// 5. Eager CursorRowContainer in-memory MemTracker accounting + session OOM action
 // ---------------------------------------------------------------------------
 
 #[test]
-fn cursor_row_container_oom_spill_and_readback() {
+fn cursor_row_container_in_memory_mem_tracker_and_oom_action() {
     let fts = vec![
         new_field_type(mysql::TypeLonglong),
         new_field_type(mysql::TypeVarString),
     ];
-    let root_mem = new_tracker(0, 4096); // 4 KiB quota
-    let root_disk = new_tracker(0, -1);
-    let panic_action = PanicOnExceed::new(None, 77);
-    root_mem.set_action_on_exceed(Some(panic_action));
 
+    // 1. Under sufficient quota: chunks stay in memory, charge MemTracker (LabelForCursorFetch),
+    //    read back identically via CursorRowContainerReader, and close() releases all bytes.
+    let root_mem = new_tracker(0, 64 * 1024);
     let rc = CursorRowContainer::new(fts.clone(), 16);
     rc.get_mem_tracker().attach_to(&root_mem).unwrap();
     rc.get_mem_tracker().set_label(LabelForCursorFetch).unwrap();
-    rc.get_disk_tracker().attach_to(&root_disk).unwrap();
-    rc.get_disk_tracker()
-        .set_label(LabelForCursorFetch)
-        .unwrap();
-    let spill_action = new_action_with_priority(rc.action_spill(), DefCursorFetchSpillPriority);
-    root_mem.fallback_old_and_set_new_action(Some(spill_action));
 
-    // Add 4 chunks of 10 rows each with 200-byte strings (~8 KiB total > 4 KiB quota).
     for batch in 0..4i64 {
         let mut chk = chunk::new(&fts, 10, 10);
         for row in 0..10i64 {
@@ -1115,22 +1118,13 @@ fn cursor_row_container_oom_spill_and_readback() {
         }
         rc.add(chk).unwrap();
     }
-
-    assert!(
-        rc.is_spilled(),
-        "expected CursorRowContainer to spill to disk under 4 KiB memory quota"
-    );
+    assert_eq!(rc.num_chunks(), 4);
+    assert!(rc.get_mem_tracker().bytes_consumed() > 0);
     assert_eq!(
         rc.get_mem_tracker().bytes_consumed(),
-        0,
-        "spilled container must release in-memory bytes"
-    );
-    assert!(
-        rc.get_disk_tracker().bytes_consumed() > 0,
-        "spilled container must account bytes on disk tracker"
+        root_mem.bytes_consumed()
     );
 
-    // Read all 40 rows back from spilled disk file via CursorRowContainerReader.
     let mut reader = CursorRowContainerReader::new(Arc::clone(&rc));
     let mut read_ids = Vec::new();
     while reader.has_current() {
@@ -1145,34 +1139,66 @@ fn cursor_row_container_oom_spill_and_readback() {
     assert_eq!(read_ids, (0..40i64).collect::<Vec<_>>());
     reader.close();
 
-    // Closing container releases disk bytes and detaches trackers.
     rc.close().unwrap();
-    assert_eq!(rc.get_disk_tracker().bytes_consumed(), 0);
-    assert_eq!(root_disk.bytes_consumed(), 0);
+    assert_eq!(rc.get_mem_tracker().bytes_consumed(), 0);
+    assert_eq!(root_mem.bytes_consumed(), 0);
+
+    // 2. Under tight quota: exceeding memory triggers session OOM action cleanly (no disk spill).
+    let tight_mem = new_tracker(0, 4096); // 4 KiB quota
+    let killer = SqlKiller::new();
+    let panic_action = PanicOnExceed::new(Some(killer), 77);
+    tight_mem.set_action_on_exceed(Some(panic_action));
+    let rc_oom = CursorRowContainer::new(fts.clone(), 16);
+    rc_oom.get_mem_tracker().attach_to(&tight_mem).unwrap();
+    rc_oom
+        .get_mem_tracker()
+        .set_label(LabelForCursorFetch)
+        .unwrap();
+
+    let mut oom_err = None;
+    for batch in 0..4i64 {
+        let mut chk = chunk::new(&fts, 10, 10);
+        for row in 0..10i64 {
+            let id = batch * 10 + row;
+            chk.append_int64(0, id);
+            let s = format!("row-{id:04}-{}", "z".repeat(200));
+            chk.append_string(1, s.as_bytes());
+        }
+        if let Err(err) = rc_oom.add(chk) {
+            oom_err = Some(err);
+            break;
+        }
+    }
+    let err = oom_err.expect("expected session OOM action to fail CursorRowContainer::add");
+    assert_eq!(
+        err.code(),
+        tidb_base::errno::ErrMemoryExceedForQuery as isize,
+        "got: {err}"
+    );
+    rc_oom.close().unwrap();
+    assert_eq!(tight_mem.bytes_consumed(), 0);
 }
 
 // ---------------------------------------------------------------------------
-// 6. Lazy Cursor (WrapWithLazyCursor + execute_with_lazy_cursor) end-to-end
+// 6. Eager cursor behavior with lazy cursor deferred (D12.12) & handle_stmt_close
 // ---------------------------------------------------------------------------
 
-struct DetachableTestRs {
+struct CursorTestRs {
     batches: Vec<Vec<i64>>,
     batch_idx: usize,
     next_calls: Arc<AtomicUsize>,
     fetch_notifies: Arc<AtomicUsize>,
     closed_flag: Arc<AtomicBool>,
-    fail_on_batch: Option<usize>,
     infos: Vec<Info>,
     fts: Vec<FieldType>,
 }
 
-impl DetachableTestRs {
+impl CursorTestRs {
     fn new(
         batches: Vec<Vec<i64>>,
         next_calls: Arc<AtomicUsize>,
         fetch_notifies: Arc<AtomicUsize>,
         closed_flag: Arc<AtomicBool>,
-        fail_on_batch: Option<usize>,
     ) -> Self {
         let fts = vec![new_field_type(mysql::TypeLonglong)];
         let infos = vec![Info {
@@ -1189,7 +1215,6 @@ impl DetachableTestRs {
             next_calls,
             fetch_notifies,
             closed_flag,
-            fail_on_batch,
             infos,
             fts,
         }
@@ -1197,7 +1222,7 @@ impl DetachableTestRs {
 }
 
 #[async_trait]
-impl ResultSet for DetachableTestRs {
+impl ResultSet for CursorTestRs {
     fn new_chunk(&mut self) -> Result<Chunk, Error> {
         Ok(chunk::new(&self.fts, 4, 4))
     }
@@ -1206,9 +1231,6 @@ impl ResultSet for DetachableTestRs {
         req.reset();
         let idx = self.batch_idx;
         self.next_calls.fetch_add(1, Ordering::SeqCst);
-        if self.fail_on_batch == Some(idx) {
-            return Err(errors::new("injected lazy fetch error"));
-        }
         if idx < self.batches.len() {
             for &v in &self.batches[idx] {
                 req.append_int64(0, v);
@@ -1239,44 +1261,39 @@ impl ResultSet for DetachableTestRs {
         Ok(self.fts.clone())
     }
 
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(true)
-    }
-
     fn on_fetch_returned(&mut self) {
         self.fetch_notifies.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-struct LazyTestStmt {
+struct CursorTestStmt {
     id: u32,
     sql: String,
     batches: Vec<Vec<i64>>,
     next_calls: Arc<AtomicUsize>,
     fetch_notifies: Arc<AtomicUsize>,
     closed_flag: Arc<AtomicBool>,
-    fail_on_batch: Option<usize>,
+    fail_close_once: Arc<AtomicBool>,
     rs: Option<Box<dyn CursorResultSet>>,
     rc: Option<Arc<CursorRowContainer>>,
     cursor_active: bool,
 }
 
 #[async_trait]
-impl PreparedStatement for LazyTestStmt {
+impl PreparedStatement for CursorTestStmt {
     fn id(&self) -> u32 {
         self.id
     }
     async fn execute(
         &mut self,
         _ctx: &mut dyn QueryCtx,
-        _args: Vec<Datum>,
+        _args: Vec<BinaryParam>,
     ) -> Result<Option<Box<dyn ResultSet>>, Error> {
-        Ok(Some(Box::new(DetachableTestRs::new(
+        Ok(Some(Box::new(CursorTestRs::new(
             self.batches.clone(),
             Arc::clone(&self.next_calls),
             Arc::clone(&self.fetch_notifies),
             Arc::clone(&self.closed_flag),
-            self.fail_on_batch,
         ))))
     }
     fn append_param(&mut self, _ctx: &dyn QueryCtx, _id: usize, _data: &[u8]) -> Result<(), Error> {
@@ -1313,6 +1330,9 @@ impl PreparedStatement for LazyTestStmt {
         Ok(())
     }
     async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        if self.fail_close_once.swap(false, Ordering::SeqCst) {
+            return Err(errors::new("injected close failure"));
+        }
         self.reset(ctx).await
     }
     fn get_cursor_active(&self) -> bool {
@@ -1332,7 +1352,7 @@ impl PreparedStatement for LazyTestStmt {
     }
 }
 
-struct LazyMockCtx {
+struct CursorMockCtx {
     status: u16,
     killer: Arc<SqlKiller>,
     stmts: HashMap<u32, Box<dyn PreparedStatement>>,
@@ -1341,12 +1361,11 @@ struct LazyMockCtx {
     next_calls: Arc<AtomicUsize>,
     fetch_notifies: Arc<AtomicUsize>,
     closed_flag: Arc<AtomicBool>,
-    fail_on_batch: Option<usize>,
-    enable_lazy: bool,
+    fail_close_once: Arc<AtomicBool>,
 }
 
 #[async_trait]
-impl QueryCtx for LazyMockCtx {
+impl QueryCtx for CursorMockCtx {
     fn status(&self) -> u16 {
         self.status
     }
@@ -1443,14 +1462,14 @@ impl QueryCtx for LazyMockCtx {
         };
         self.stmts.insert(
             id,
-            Box::new(LazyTestStmt {
+            Box::new(CursorTestStmt {
                 id,
                 sql: sql.to_owned(),
                 batches: self.batches.clone(),
                 next_calls: Arc::clone(&self.next_calls),
                 fetch_notifies: Arc::clone(&self.fetch_notifies),
                 closed_flag: Arc::clone(&self.closed_flag),
-                fail_on_batch: self.fail_on_batch,
+                fail_close_once: Arc::clone(&self.fail_close_once),
                 rs: None,
                 rc: None,
                 cursor_active: false,
@@ -1474,9 +1493,6 @@ impl QueryCtx for LazyMockCtx {
             self.status &= !flag;
         }
     }
-    fn enable_lazy_cursor_fetch(&self) -> bool {
-        self.enable_lazy
-    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1486,154 +1502,227 @@ impl QueryCtx for LazyMockCtx {
 }
 
 #[tokio::test]
-async fn lazy_cursor_pulls_chunks_on_demand_and_notifies_fetch_return() {
-    let next_calls = Arc::new(AtomicUsize::new(0));
-    let fetch_notifies = Arc::new(AtomicUsize::new(0));
-    let closed_flag = Arc::new(AtomicBool::new(false));
-    let ctx = LazyMockCtx {
-        status: mysql::ServerStatusAutocommit,
-        killer: SqlKiller::new(),
-        stmts: HashMap::new(),
-        next_id: 0,
-        batches: vec![vec![10, 20], vec![30, 40], vec![50]],
-        next_calls: Arc::clone(&next_calls),
-        fetch_notifies: Arc::clone(&fetch_notifies),
-        closed_flag: Arc::clone(&closed_flag),
-        fail_on_batch: None,
-        enable_lazy: true,
-    };
-
+async fn lazy_cursor_flag_executes_eagerly_and_closes_result_set() {
+    // 1. Even with @@tidb_enable_lazy_cursor_fetch = ON on a real TiDBDriver connection,
+    //    cursor execution runs eagerly and returns all rows via COM_STMT_FETCH.
     let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
-    let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let mut cc = ClientConn::new(2001);
-    cc.set_capability(cap);
-    cc.set_conn(BufferedReadConn::new(server));
-    cc.set_ctx(Some(Box::new(ctx)));
-    let task = tokio::spawn(async move {
-        cc.run().await;
-    });
+    let (mut client, task) =
+        open_tidb_conn_with_vars(2001, cap, |vars| vars.enable_lazy_cursor_fetch = true).await;
 
-    let (stmt_id, _, _) = prepare_on_wire(&mut client, b"SELECT v FROM t", true).await;
-
-    // EXECUTE with CURSOR_TYPE_READ_ONLY: lazy cursor must NOT call rs.next() upfront!
-    send_pkt(
-        &mut client,
-        0,
-        &build_stmt_execute(stmt_id, mysql::CursorTypeReadOnly as u8, &[], None),
-    )
-    .await;
-    let _ = recv_pkt(&mut client).await; // col count
+    let (stmt_id, _, _) = prepare_on_wire(&mut client, b"SELECT ?", true).await;
+    let exec = build_stmt_execute(
+        stmt_id,
+        mysql::CursorTypeReadOnly as u8,
+        &[0x00],
+        Some((&[mysql::TypeLonglong, 0x00], &919i64.to_le_bytes())),
+    );
+    send_pkt(&mut client, 0, &exec).await;
+    let (_, count_pkt) = recv_pkt(&mut client).await;
+    assert_eq!(count_pkt, vec![1]);
     let _ = recv_pkt(&mut client).await; // col def
     let (_, eof0) = recv_pkt(&mut client).await;
     assert_ne!(
         parse_eof_status(&eof0, true) & mysql::ServerStatusCursorExists,
         0
     );
-    assert_eq!(
-        next_calls.load(Ordering::SeqCst),
-        0,
-        "lazy cursor must not materialize chunks during EXECUTE"
-    );
-    assert!(!closed_flag.load(Ordering::SeqCst));
 
-    // Fetch 1 row -> pulls only batch 0 ([10, 20]), sends 10, keeps cursor open.
     send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 1)).await;
-    let (_, r0) = recv_pkt(&mut client).await;
+    let (_, row) = recv_pkt(&mut client).await;
+    assert_eq!(i64::from_le_bytes(row[2..10].try_into().unwrap()), 919);
     let (_, eof1) = recv_pkt(&mut client).await;
-    assert_eq!(i64::from_le_bytes(r0[2..10].try_into().unwrap()), 10);
-    assert_ne!(
-        parse_eof_status(&eof1, true) & mysql::ServerStatusCursorExists,
-        0
-    );
-    assert_eq!(next_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fetch_notifies.load(Ordering::SeqCst), 1);
-
-    // Fetch 3 rows -> sends 20, 30, 40 (pulls batch 1 & peeks batch 2).
-    send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 3)).await;
-    for want in [20i64, 30, 40] {
-        let (_, r) = recv_pkt(&mut client).await;
-        assert_eq!(i64::from_le_bytes(r[2..10].try_into().unwrap()), want);
-    }
-    let (_, eof2) = recv_pkt(&mut client).await;
-    assert_ne!(
-        parse_eof_status(&eof2, true) & mysql::ServerStatusCursorExists,
-        0
-    );
-    assert_eq!(fetch_notifies.load(Ordering::SeqCst), 2);
-    assert!(!closed_flag.load(Ordering::SeqCst));
-
-    // Fetch remaining row 50 -> transitions to LAST_ROW_SEND and closes detached rs.
-    send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 5)).await;
-    let (_, r4) = recv_pkt(&mut client).await;
-    let (_, eof3) = recv_pkt(&mut client).await;
-    assert_eq!(i64::from_le_bytes(r4[2..10].try_into().unwrap()), 50);
-    let s3 = parse_eof_status(&eof3, true);
-    assert_eq!(s3 & mysql::ServerStatusCursorExists, 0);
-    assert_ne!(s3 & mysql::ServerStatusLastRowSend, 0);
-    assert_eq!(fetch_notifies.load(Ordering::SeqCst), 3);
-    assert!(
-        closed_flag.load(Ordering::SeqCst),
-        "lazy cursor must close detached ResultSet when exhausted"
-    );
+    let s1 = parse_eof_status(&eof1, true);
+    assert_eq!(s1 & mysql::ServerStatusCursorExists, 0);
+    assert_ne!(s1 & mysql::ServerStatusLastRowSend, 0);
 
     send_pkt(&mut client, 0, &[mysql::ComQuit]).await;
     task.await.unwrap();
-}
 
-#[tokio::test]
-async fn lazy_cursor_fetch_error_resets_and_closes_cursor() {
+    // 2. Verify via CursorMockCtx that EXECUTE eagerly drains and closes the ResultSet.
     let next_calls = Arc::new(AtomicUsize::new(0));
     let fetch_notifies = Arc::new(AtomicUsize::new(0));
     let closed_flag = Arc::new(AtomicBool::new(false));
-    let ctx = LazyMockCtx {
+    let mock_ctx = CursorMockCtx {
         status: mysql::ServerStatusAutocommit,
         killer: SqlKiller::new(),
         stmts: HashMap::new(),
         next_id: 0,
-        batches: vec![vec![1], vec![2]],
+        batches: vec![vec![10, 20]],
         next_calls: Arc::clone(&next_calls),
         fetch_notifies: Arc::clone(&fetch_notifies),
         closed_flag: Arc::clone(&closed_flag),
-        fail_on_batch: Some(0),
-        enable_lazy: true,
+        fail_close_once: Arc::new(AtomicBool::new(false)),
     };
-
-    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
-    let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let mut cc = ClientConn::new(2002);
-    cc.set_capability(cap);
-    cc.set_conn(BufferedReadConn::new(server));
-    cc.set_ctx(Some(Box::new(ctx)));
-    let task = tokio::spawn(async move {
-        cc.run().await;
+    let (mut mock_client, mock_server) = tokio::io::duplex(16 * 1024);
+    let mut mock_cc = ClientConn::new(2011);
+    mock_cc.set_capability(cap);
+    mock_cc.set_conn(BufferedReadConn::new(mock_server));
+    mock_cc.set_ctx(Some(Box::new(mock_ctx)));
+    let mock_task = tokio::spawn(async move {
+        mock_cc.run().await;
     });
-
-    let (stmt_id, _, _) = prepare_on_wire(&mut client, b"SELECT v FROM t", true).await;
+    let (mock_id, _, _) = prepare_on_wire(&mut mock_client, b"SELECT v FROM t", true).await;
     send_pkt(
-        &mut client,
+        &mut mock_client,
         0,
-        &build_stmt_execute(stmt_id, mysql::CursorTypeReadOnly as u8, &[], None),
+        &build_stmt_execute(mock_id, mysql::CursorTypeReadOnly as u8, &[], None),
     )
     .await;
-    let _ = recv_pkt(&mut client).await;
-    let _ = recv_pkt(&mut client).await;
+    let _ = recv_pkt(&mut mock_client).await;
+    let _ = recv_pkt(&mut mock_client).await;
+    let _ = recv_pkt(&mut mock_client).await;
+    assert!(
+        closed_flag.load(Ordering::SeqCst),
+        "cursor EXECUTE must drain and close ResultSet eagerly"
+    );
+    assert!(next_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(fetch_notifies.load(Ordering::SeqCst), 1);
+    send_pkt(&mut mock_client, 0, &[mysql::ComQuit]).await;
+    mock_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn handle_stmt_close_restores_statement_when_close_fails() {
+    let ctx = CursorMockCtx {
+        status: mysql::ServerStatusAutocommit,
+        killer: SqlKiller::new(),
+        stmts: HashMap::new(),
+        next_id: 0,
+        batches: vec![vec![1]],
+        next_calls: Arc::new(AtomicUsize::new(0)),
+        fetch_notifies: Arc::new(AtomicUsize::new(0)),
+        closed_flag: Arc::new(AtomicBool::new(false)),
+        fail_close_once: Arc::new(AtomicBool::new(true)),
+    };
+
+    let (mut client, server) = tokio::io::duplex(16 * 1024);
+    let mut cc = ClientConn::new(2002);
+    cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+    cc.set_conn(BufferedReadConn::new(server));
+    cc.set_ctx(Some(Box::new(ctx)));
+
+    cc.dispatch(&{
+        let mut p = vec![mysql::ComStmtPrepare];
+        p.extend_from_slice(b"SELECT 1");
+        p
+    })
+    .await
+    .unwrap();
+    let (_, hdr) = recv_pkt(&mut client).await;
+    let stmt_id = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
     let _ = recv_pkt(&mut client).await;
 
-    // FETCH hits injected error on batch 0 -> returns ERR packet and resets/closes cursor!
-    send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 1)).await;
-    let (_, err_pkt) = recv_pkt(&mut client).await;
-    let (code, _, msg) = parse_err_code_state_msg(&err_pkt);
-    assert_eq!(code, 1105);
-    assert!(msg.contains("injected lazy fetch error"), "got: {msg}");
-    assert!(closed_flag.load(Ordering::SeqCst));
+    let close_pkt = build_stmt_close(stmt_id);
+    // First close fails: handle MUST stay registered in ctx.stmts.
+    let err = cc.dispatch(&close_pkt).await.unwrap_err();
+    assert!(
+        err.to_string().contains("injected close failure"),
+        "got: {err}"
+    );
+    assert!(
+        cc.get_ctx().unwrap().get_statement(stmt_id).is_some(),
+        "statement handle must not be lost when close() returns Err"
+    );
 
-    // Next FETCH returns 1326 because cursor was reset by the error handler.
-    send_pkt(&mut client, 0, &build_stmt_fetch(stmt_id, 1)).await;
-    let (_, err_pkt) = recv_pkt(&mut client).await;
-    assert_eq!(parse_err_code_state_msg(&err_pkt).0, 1326);
+    // Second close succeeds and removes the handle.
+    cc.dispatch(&close_pkt).await.unwrap();
+    assert!(cc.get_ctx().unwrap().get_statement(stmt_id).is_none());
+}
 
-    send_pkt(&mut client, 0, &[mysql::ComQuit]).await;
-    task.await.unwrap();
+#[tokio::test]
+async fn stmt_execute_binary_param_uses_current_type_ctx_and_preserves_warnings() {
+    let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = test_info_schema().await;
+    let driver =
+        TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory).with_info_schema(is);
+    let ctx = driver
+        .open_ctx(
+            2003,
+            mysql::ClientProtocol41 | mysql::ClientDeprecateEOF,
+            mysql::DefaultCollationID as u8,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let mut cc = ClientConn::new(2003);
+    cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+    cc.set_conn(BufferedReadConn::new(server));
+    cc.set_ctx(Some(ctx));
+
+    // Prepare SELECT ? first, then install a non-SELECT StatementContext whose
+    // `reset_context_of_stmt` sets `ignore_truncate_err = true` and `truncate_as_warning = false`,
+    // plus a stale prior warning. Before Should-Fix 1, `ExecBinaryParam` ran with that stale
+    // `TypeContext` (suppressing truncation warnings) and any emitted warnings were wiped by
+    // `reset_context_of_stmt`.
+    let mut prep_pkt = vec![mysql::ComStmtPrepare];
+    prep_pkt.extend_from_slice(b"SELECT ?");
+    cc.dispatch(&prep_pkt).await.unwrap();
+    let (_, hdr) = recv_pkt(&mut client).await;
+    let stmt_id = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    let _ = recv_pkt(&mut client).await; // param meta
+    let _ = recv_pkt(&mut client).await; // col meta
+
+    let show_stmt = tidb_parser::parse("SHOW VARIABLES", &tidb_parser::ParseOptions::default())
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    {
+        let se = cc.get_ctx_mut().unwrap().as_tidb_session_mut().unwrap();
+        tidb_executor::select::reset_context_of_stmt(se.core_mut(), &show_stmt, "SHOW VARIABLES")
+            .unwrap();
+        se.vars_mut()
+            .stmt_ctx()
+            .append_warning(errors::new("stale previous warning"));
+        assert!(!se.vars().stmt_ctx().type_flags().truncate_as_warning());
+        assert!(se.vars().stmt_ctx().type_flags().ignore_truncate_err());
+    }
+
+    // Execute SELECT ? with an over-precise NEWDECIMAL (> 81 digits -> ErrTruncated ->
+    // WarnDataTruncated 1265 when SELECT's `truncate_as_warning` TypeContext is active).
+    let over_precise = format!("0.{}", "1".repeat(90));
+    let mut param_bytes = vec![u8::try_from(over_precise.len()).unwrap()];
+    param_bytes.extend_from_slice(over_precise.as_bytes());
+    let exec_pkt = build_stmt_execute(
+        stmt_id,
+        0,
+        &[0x00],
+        Some((&[mysql::TypeNewDecimal, 0x00], &param_bytes)),
+    );
+    cc.dispatch(&exec_pkt).await.unwrap();
+    let _ = recv_pkt(&mut client).await; // col count
+    let _ = recv_pkt(&mut client).await; // col def
+    let _ = recv_pkt(&mut client).await; // binary row
+    let (_, eof) = recv_pkt(&mut client).await;
+    let warns = cc.get_ctx().unwrap().warnings();
+    assert_eq!(
+        parse_eof_warnings(&eof, true),
+        u16::try_from(warns.len()).unwrap(),
+        "wire EOF packet warning count must match StmtCtx warnings ({warns:?})"
+    );
+    assert!(
+        warns
+            .iter()
+            .all(|w| !w.err.to_string().contains("stale previous warning")),
+        "prior warning must be wiped by reset_context_of_stmt, got: {warns:?}"
+    );
+    assert_eq!(
+        warns[0].err.code(),
+        mysql::WarnDataTruncated as isize,
+        "expected ExecBinaryParam WarnDataTruncated (1265), got: {warns:?}"
+    );
+    assert!(
+        cc.get_ctx()
+            .unwrap()
+            .as_tidb_session()
+            .unwrap()
+            .vars()
+            .stmt_ctx()
+            .type_flags()
+            .truncate_as_warning()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,7 +1811,7 @@ async fn execute_plan_cache_stmt_retries_and_replaces_txn_err_via_on_stmt_error(
         async fn execute(
             &mut self,
             ctx: &mut dyn QueryCtx,
-            _args: Vec<Datum>,
+            _args: Vec<BinaryParam>,
         ) -> Result<Option<Box<dyn ResultSet>>, Error> {
             let retries = ctx
                 .as_any()

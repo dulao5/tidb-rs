@@ -5,21 +5,17 @@
 //! `COM_STMT_FETCH`, and `COM_SET_OPTION`).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use tidb_base::{Error, errors, go_args, mysql, redact};
 use tidb_execdetails::execdetails::StmtExecDetails;
 use tidb_expression::param::BinaryParam;
-use tidb_memory::action::{DefCursorFetchSpillPriority, new_action_with_priority};
 use tidb_memory::tracker::LabelForCursorFetch;
 use tidb_planner::core::plan_cache_utils::PlanCacheStmtRef;
-use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 
 use crate::conn::{ClientConn, should_install_connection_alive_during_execute};
 use crate::cursor::{
-    CursorResultSet, CursorRowContainer, CursorRowContainerReader, wrap_with_lazy_cursor,
-    wrap_with_row_container_cursor,
+    CursorResultSet, CursorRowContainer, CursorRowContainerReader, wrap_with_row_container_cursor,
 };
 use crate::driver::{PreparedStatement, ResultSet};
 use crate::dump;
@@ -261,8 +257,9 @@ impl ClientConn {
         Ok(())
     }
 
-    /// Evaluates binary arguments, clears any left-over active cursor, executes `stmt`, and
-    /// streams either cursor metadata or binary rows to the client (`conn_stmt.go:273-371`).
+    /// Clears any left-over active cursor, executes `stmt` (evaluating `args` inside the
+    /// session after `reset_context_of_stmt`), and streams either cursor metadata or binary rows
+    /// to the client (`conn_stmt.go:273-371`).
     ///
     /// Strictly obeys `R19` / `R20`: never calls `SetPreparedStmt` or caches column metadata
     /// across re-executions.
@@ -285,7 +282,6 @@ impl ClientConn {
             }
             if let Some(rc) = stmt.get_row_container().cloned() {
                 let _ = rc.get_mem_tracker().detach();
-                let _ = rc.get_disk_tracker().detach();
                 if let Err(err) = rc.close() {
                     tidb_base::log_error!(
                         "Fail to close rowContainer before executing statement. May cause resource leak",
@@ -321,32 +317,8 @@ impl ClientConn {
             None
         };
 
-        // Evaluate binary parameters into typed Datums via ExecBinaryParam.
-        let type_ctx = self.ctx.as_ref().map_or_else(
-            || tidb_types::context::DefaultStmtNoWarningContext.clone(),
-            |c| c.type_ctx(),
-        );
-        let datums = match tidb_expression::util::exec_binary_param(&type_ctx, args) {
-            Ok(consts) => consts.into_iter().map(|c| c.value).collect::<Vec<_>>(),
-            Err(err) => {
-                if let Some(clear) = clear_alive.take() {
-                    clear();
-                }
-                if let Some(ctx) = self.ctx.as_ref() {
-                    ctx.detach_mem_disk_tracker();
-                }
-                return (
-                    true,
-                    Err(errors::annotate(
-                        err,
-                        self.prepared_stmt_to_string_with(stmt_id, Some(&*stmt)),
-                    )),
-                );
-            }
-        };
-
         let exec_res = match self.ctx.as_deref_mut() {
-            Some(ctx) => stmt.execute(ctx, datums).await,
+            Some(ctx) => stmt.execute(ctx, args.to_vec()).await,
             None => Err(errors::new("clientConn has no QueryCtx")),
         };
 
@@ -387,7 +359,7 @@ impl ClientConn {
         // metadata is always freshly computed from this execution's result fields.
 
         if use_cursor {
-            let (_lazy, res) = self.execute_with_cursor(stmt, rs).await;
+            let res = self.execute_with_cursor(stmt, rs).await;
             if let Some(clear) = clear_alive.take() {
                 clear();
             }
@@ -416,35 +388,27 @@ impl ClientConn {
         (false, Ok(()))
     }
 
-    /// Opens a server-side cursor on `stmt` for `rs`: attempts lazy detached cursor fetch when
-    /// `tidb_enable_lazy_cursor_fetch` is enabled, otherwise materializes all rows into a
-    /// spillable [`CursorRowContainer`] and closes `rs` (`conn_stmt.go:373-460`).
-    // go: clientConn.executeWithCursor L1
+    /// Opens an eager server-side cursor on `stmt` for `rs`, materializing all rows into an
+    /// in-memory [`CursorRowContainer`] (tracked by the session `MemTracker`) and closing `rs`
+    /// (`conn_stmt.go:373-460`).
+    ///
+    /// Lazy cursor fetch (`tidb_enable_lazy_cursor_fetch`) behaves as `OFF` until `D12.12`
+    /// implements `ExecStmtResult::TryDetach`, and cursor disk spill is deferred until
+    /// `D01.10` ports `chunk.ListInDisk` (see `docs/compatibility.md`).
+    // go: clientConn.executeWithCursor L2 (omits lazy cursor path until D12.12 implements ExecStmtResult::TryDetach)
     pub async fn execute_with_cursor(
         &mut self,
         stmt: &mut dyn PreparedStatement,
         mut rs: Box<dyn ResultSet>,
-    ) -> (bool, Result<(), Error>) {
-        let enable_lazy = self
-            .ctx
-            .as_ref()
-            .is_some_and(|c| c.enable_lazy_cursor_fetch());
-        if enable_lazy {
-            let (ok, returned_rs, lazy_res) = self.execute_with_lazy_cursor(stmt, rs).await;
-            if ok {
-                return (true, lazy_res);
-            }
-            rs = returned_rs.expect("execute_with_lazy_cursor returns rs when ok is false");
-        }
-
+    ) -> Result<(), Error> {
         self.init_result_encoder();
 
-        let (field_types, max_chunk_size, mem_root, disk_root) = {
+        let (field_types, max_chunk_size, mem_root) = {
             let Some(ctx) = self.ctx.as_deref() else {
                 if let Some(enc) = self.rs_encoder.as_mut() {
                     enc.clean();
                 }
-                return (false, Err(errors::new("clientConn has no QueryCtx")));
+                return Err(errors::new("clientConn has no QueryCtx"));
             };
             let fts = match rs.field_types(ctx) {
                 Ok(fts) => fts,
@@ -455,15 +419,10 @@ impl ClientConn {
                     if let Some(enc) = self.rs_encoder.as_mut() {
                         enc.clean();
                     }
-                    return (false, Err(err));
+                    return Err(err);
                 }
             };
-            (
-                fts,
-                ctx.max_chunk_size(),
-                ctx.mem_tracker(),
-                ctx.disk_tracker(),
-            )
+            (fts, ctx.max_chunk_size(), ctx.mem_tracker())
         };
 
         let row_container = CursorRowContainer::new(field_types.clone(), max_chunk_size);
@@ -472,19 +431,6 @@ impl ClientConn {
             let _ = row_container
                 .get_mem_tracker()
                 .set_label(LabelForCursorFetch);
-        }
-        if let Some(disk_root) = disk_root.as_ref() {
-            let _ = row_container.get_disk_tracker().attach_to(disk_root);
-            let _ = row_container
-                .get_disk_tracker()
-                .set_label(LabelForCursorFetch);
-        }
-        if EnableTmpStorageOnOOM.load(Ordering::SeqCst)
-            && let Some(mem_root) = mem_root.as_ref()
-        {
-            let action =
-                new_action_with_priority(row_container.action_spill(), DefCursorFetchSpillPriority);
-            mem_root.fallback_old_and_set_new_action(Some(action));
         }
         // Store row_container in stmt immediately so it is cleaned up even if execution unwinds.
         stmt.store_row_container(Some(Arc::clone(&row_container)));
@@ -530,7 +476,6 @@ impl ClientConn {
         if let Err(err) = eager_res {
             stmt.store_row_container(None);
             let _ = row_container.get_mem_tracker().detach();
-            let _ = row_container.get_disk_tracker().detach();
             if let Err(close_err) = row_container.close() {
                 tidb_base::log_error!(
                     "Fail to close rowContainer in error handler. May cause resource leak",
@@ -539,72 +484,13 @@ impl ClientConn {
                     "close-error" => &close_err,
                 );
             }
-            return (false, Err(err));
+            return Err(err);
         }
 
-        (false, Ok(()))
+        Ok(())
     }
 
-    /// Attempts to detach `rs` and wrap it in a lazy cursor (`conn_stmt.go:466-476`).
-    ///
-    /// Returns `(false, Some(rs), Ok(()))` when `rs` cannot detach so the caller can fall back
-    /// to eager materialization, or `(true, None, res)` once `rs` has been taken for lazy cursor
-    /// execution.
-    // go: clientConn.executeWithLazyCursor L1
-    pub async fn execute_with_lazy_cursor(
-        &mut self,
-        stmt: &mut dyn PreparedStatement,
-        mut rs: Box<dyn ResultSet>,
-    ) -> (bool, Option<Box<dyn ResultSet>>, Result<(), Error>) {
-        let detached = match self.ctx.as_deref() {
-            Some(ctx) => rs.try_detach(ctx),
-            None => {
-                return (
-                    false,
-                    Some(rs),
-                    Err(errors::new("clientConn has no QueryCtx")),
-                );
-            }
-        };
-        match detached {
-            Ok(true) => {}
-            Ok(false) => return (false, Some(rs), Ok(())),
-            Err(err) => return (false, Some(rs), Err(err)),
-        }
-
-        let (columns, field_types, init_chunk_size, max_chunk_size) = {
-            let Some(ctx) = self.ctx.as_deref() else {
-                return (true, None, Err(errors::new("clientConn has no QueryCtx")));
-            };
-            let cols = match rs.columns(ctx) {
-                Ok(c) => c.to_vec(),
-                Err(err) => {
-                    if let Some(ctx_mut) = self.ctx.as_deref_mut() {
-                        let _ = rs.close(ctx_mut).await;
-                    }
-                    return (true, None, Err(err));
-                }
-            };
-            let fts = match rs.field_types(ctx) {
-                Ok(f) => f,
-                Err(err) => {
-                    if let Some(ctx_mut) = self.ctx.as_deref_mut() {
-                        let _ = rs.close(ctx_mut).await;
-                    }
-                    return (true, None, Err(err));
-                }
-            };
-            (cols, fts, ctx.init_chunk_size(), ctx.max_chunk_size())
-        };
-
-        self.init_result_encoder();
-        let crs = wrap_with_lazy_cursor(rs, columns, field_types, init_chunk_size, max_chunk_size);
-        let res = self.write_execute_result_with_cursor(stmt, crs).await;
-        if let Some(enc) = self.rs_encoder.as_mut() {
-            enc.clean();
-        }
-        (true, None, res)
-    }
+    // go-exception: D12.12 clientConn.executeWithLazyCursor (ExecStmtResult::try_detach is blocked-by:D12.12)
 
     /// Stores `rs` on `stmt`, activates the cursor, and sends column metadata + EOF (carrying
     /// `SERVER_STATUS_CURSOR_EXISTS`) to the client (`conn_stmt.go:480-502`).
@@ -770,6 +656,13 @@ impl ClientConn {
                 Some(ctx) => stmt.close(ctx).await,
                 None => Ok(()),
             };
+            // Match Go `delete(ts.ctx.stmts, id)` only on close success so a failed Reset
+            // does not silently lose the statement handle from `stmts`.
+            if err.is_err()
+                && let Some(ctx) = self.ctx.as_deref_mut()
+            {
+                ctx.put_statement(stmt);
+            }
             // TODO(audit-plugin #448): Go calls cc.audit(context.WithValue(context.Background(), plugin.PrepareStmtIDCtxKey, uint32(stmtID)), plugin.Completed) at pkg/server/conn_stmt.go:584
             return err;
         }
