@@ -20,8 +20,12 @@
 //! - `schemaFilter` (cross-keyspace, next-gen) and `domainutil.RepairInfo` (repair mode, a
 //!   Go TiDB startup option) are not used by tidb-rs: both are always off.
 //! - Failpoints and `infoschema_metrics.LoadSchema*` are not ported.
+// go-exception: X deferFn.add (only used by Go for InfoSchema v1/v2 switch; tidb-rs has only InfoSchema v2, spec §1.2)
+// go-exception: X deferFn.check (only used by Go for InfoSchema v1/v2 switch; tidb-rs has only InfoSchema v2, spec §1.2)
+// go-exception: EXC.A3 Domain.ExpiredTimeStamp4PC (session-level plan cache excluded by exception A3, spec §1.2)
+// go-exception: EXC.A3 Domain.SetExpiredTimeStamp4PC (session-level plan cache excluded by exception A3, spec §1.2)
+// go-exception: X Domain.GetScope (Domain is not registered as a statusvar Statistics provider; zero non-test callers in Go v8.5.8)
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -39,22 +43,14 @@ use tidb_infoschema::meta::{self, Mutator};
 use tidb_infoschema::{InfoCache, InfoSchemaV2, new_builder, new_cache, new_data};
 use tidb_kv::kv::{Snapshot, Storage};
 use tidb_kv::version::new_version;
-use tidb_memory::sqlkiller::QueryInterrupted;
 use tidb_model::{
     ActionSetTiFlashReplica, ActionType, ActionUpdateTiFlashReplicaStatus, DBInfo, PolicyInfo,
     ResourceGroupInfo, SchemaDiff,
 };
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::context::{DomainAccessor, LatestTableByNameLookup, LatestTableLookup};
-use tidb_sessionctx::session_mgr::{ProcessInfo, SysProcTracker, TrackProc};
-use tidb_sessionctx::variable::ScopeFlag;
-use tidb_sessionctx::variable::statusvar::DefaultStatusVarScopeFlag;
 use tidb_sessionctx::variable::tidb_vars::{SchemaCacheSize, SchemaVersionCacheLimit};
-use tidb_sessiontxn::sctx::{InfoSchemaRef as TxnInfoSchemaRef, SnapshotSchemaProvider};
 use tidb_systable::sysvar_cache::SysVarCache;
-use tidb_types::core_time::ZeroCoreTime;
-use tidb_types::fsp::DefaultFsp;
-use tidb_types::time::{Time, new_time};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -68,44 +64,11 @@ const SERVER_ID_FOR_STANDALONE: u64 = 1;
 /// Async callback used by [`Domain::init`] to acquire a cluster-unique `/tidb/server_id/<id>`.
 pub type AcquireServerIdFn = Arc<dyn Fn() -> BoxFuture<'static, Result<u64, Error>> + Send + Sync>;
 
+/// Async callback used by [`Domain::close`] to release the node's `/tidb/server_id/<id>` before stopping loops.
+pub type ReleaseServerIdFn = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
 /// Callback invoked once during [`Domain::close`] (`Domain.SetOnClose`).
 type OnCloseFn = Box<dyn FnOnce() + Send + Sync>;
-
-/// Deferred cleanup record executed by [`DeferFn::check`] once `fire` has elapsed.
-struct DeferFnRecord {
-    fn_: Box<dyn FnOnce() + Send + Sync>,
-    fire: Instant,
-}
-
-/// Deferred function queue checked on each `loadSchemaInLoop` tick (`deferFn` in Go `domain.go:234`).
-#[derive(Default)]
-struct DeferFn {
-    mu: Mutex<Vec<DeferFnRecord>>,
-}
-
-impl DeferFn {
-    /// Registers `fn_` to execute after `fire`.
-    // go: deferFn.add L1
-    fn add(&self, fn_: Box<dyn FnOnce() + Send + Sync>, fire: Instant) {
-        self.mu.lock().push(DeferFnRecord { fn_, fire });
-    }
-
-    /// Invokes and removes every deferred callback whose `fire` time has passed.
-    // go: deferFn.check L1
-    fn check(&self) {
-        let now = Instant::now();
-        let mut data = self.mu.lock();
-        let mut remaining = Vec::with_capacity(data.len());
-        for record in data.drain(..) {
-            if now > record.fire {
-                (record.fn_)();
-            } else {
-                remaining.push(record);
-            }
-        }
-        *data = remaining;
-    }
-}
 
 /// Configuration for [`Domain::init`].
 #[derive(Default)]
@@ -129,72 +92,8 @@ pub struct DomainInitConfig {
     pub enable_owner_election: bool,
     /// Optional cluster `/tidb/server_id/<id>` acquisition callback (Go `domain.go:1472-1482`).
     pub acquire_server_id: Option<AcquireServerIdFn>,
-}
-
-/// SysProcesses holds the system processes tracked on this [`Domain`] (`domain.go:3524`).
-#[derive(Default)]
-pub struct SysProcesses {
-    mu: RwLock<HashMap<u64, Arc<dyn TrackProc>>>,
-}
-
-impl SysProcesses {
-    /// Creates an empty [`SysProcesses`] registry.
-    // glue: Go SysProcesses initializer
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl SysProcTracker for SysProcesses {
-    /// Track tracks the sys process into procMap.
-    // go: SysProcesses.Track L1
-    fn track(&self, id: u64, proc: Arc<dyn TrackProc>) -> Result<(), Error> {
-        let mut map = self.mu.write();
-        if let Some(old_proc) = map.get(&id)
-            && !Arc::ptr_eq(old_proc, &proc)
-        {
-            return Err(tidb_base::errors::new(format!("The ID is in use: {id}")));
-        }
-        proc.set_connection_id(id);
-        proc.sql_killer().reset();
-        map.insert(id, proc);
-        Ok(())
-    }
-
-    /// UnTrack removes the sys process from procMap.
-    // go: SysProcesses.UnTrack L1
-    fn untrack(&self, id: u64) {
-        let mut map = self.mu.write();
-        if let Some(proc) = map.remove(&id) {
-            proc.set_connection_id(0);
-            proc.sql_killer().reset();
-        }
-    }
-
-    /// GetSysProcessList gets list of system ProcessInfo.
-    // go: SysProcesses.GetSysProcessList L1
-    fn get_sys_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
-        let map = self.mu.read();
-        let mut rs = HashMap::new();
-        for (&conn_id, proc) in map.iter() {
-            // if session is still tracked in this map, it's not returned to sysSessionPool yet
-            if let Some(pi) = proc.show_process()
-                && pi.id == conn_id
-            {
-                rs.insert(conn_id, pi);
-            }
-        }
-        rs
-    }
-
-    /// KillSysProcess kills sys process with specified ID.
-    // go: SysProcesses.KillSysProcess L1
-    fn kill_sys_process(&self, id: u64) {
-        let map = self.mu.write();
-        if let Some(proc) = map.get(&id) {
-            proc.sql_killer().send_kill_signal(QueryInterrupted);
-        }
-    }
+    /// Optional cluster `/tidb/server_id/<id>` release callback invoked on [`Domain::close`] before stopping loops (Go `domain.go:1282`).
+    pub release_server_id: Option<ReleaseServerIdFn>,
 }
 
 /// Default schema lease for `tidb-rs` (owner decision `D5 = (b)`, `D06.5` spec §6 #14): `15s`
@@ -279,12 +178,8 @@ pub struct Domain {
     server_id: AtomicU64,
     /// `1` when `/tidb/server_id` acquisition failed / lost PD connection (`do.isLostConnectionToPD`).
     is_lost_connection_to_pd: AtomicU32,
-    /// Plan cache expiration timestamp (`do.expiredTimeStamp4PC` in Go).
-    expired_time_stamp_4pc: RwLock<Time>,
-    /// Deferred cleanup queue checked on each `loadSchemaInLoop` tick (`do.deferFn`).
-    defer_fn: DeferFn,
-    /// Tracked internal system processes (`do.sysProcesses`).
-    sys_processes: Arc<SysProcesses>,
+    /// Optional cluster `/tidb/server_id/<id>` release callback invoked during [`Domain::close`].
+    release_server_id: Mutex<Option<ReleaseServerIdFn>>,
     /// Optional callback invoked once during [`Domain::close`] (`do.onClose`).
     on_close: Mutex<Option<OnCloseFn>>,
     /// Shared system variable cache (`mysql.global_variables`, D06.5 spec §8).
@@ -344,13 +239,7 @@ pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) ->
         owner_election_enabled: AtomicBool::new(false),
         server_id: AtomicU64::new(0),
         is_lost_connection_to_pd: AtomicU32::new(0),
-        expired_time_stamp_4pc: RwLock::new(new_time(
-            ZeroCoreTime,
-            tidb_base::mysql::TypeTimestamp,
-            DefaultFsp,
-        )),
-        defer_fn: DeferFn::default(),
-        sys_processes: Arc::new(SysProcesses::new()),
+        release_server_id: Mutex::new(None),
         on_close: Mutex::new(None),
         sys_var_cache: RwLock::new(Arc::new(SysVarCache::new())),
         tidb_table: RwLock::new(Arc::new(RwLock::new(HashMap::new()))),
@@ -1043,6 +932,10 @@ impl Domain {
             *self.schema_syncer.write() = Some(syncer);
         }
 
+        if let Some(release_fn) = cfg.release_server_id {
+            *self.release_server_id.lock() = Some(release_fn);
+        }
+
         // step 2: initialize global kill server ID if requested.
         if let Some(acquire_fn) = cfg.acquire_server_id {
             match acquire_fn().await {
@@ -1058,7 +951,7 @@ impl Domain {
                     self.is_lost_connection_to_pd.store(0, Ordering::SeqCst);
                 }
             }
-        } else if self.server_id.load(Ordering::SeqCst) == 0 {
+        } else if !has_info && self.server_id.load(Ordering::SeqCst) == 0 {
             self.server_id
                 .store(SERVER_ID_FOR_STANDALONE, Ordering::SeqCst);
         }
@@ -1117,18 +1010,21 @@ impl Domain {
     }
 
     /// Close closes the Domain and releases its resources (bounding background loop shutdown to 5s).
-    // go: Domain.Close L2 (read-only node omits DDL/TTL/runaway/stats/BR write-path handles)
+    // go: Domain.Close L2 (read-only node omits DDL/TTL/runaway/stats/BR write-path handles; intentional #576 / D06.5 spec §6 decision: removes topology info on shutdown instead of relying on TTL)
     pub async fn close(&self) {
         let start_time = Instant::now();
         // log-skip: pkg/domain/domain.go:1268 ttlJobManager write-path is not ported (read-only node)
         // log-skip: pkg/domain/domain.go:1277 ttlJobManager write-path is not ported (read-only node)
         // log-skip: pkg/domain/domain.go:1279 ttlJobManager write-path is not ported (read-only node)
-        if let Some(info) = self.info_syncer() {
+        let info = self.info_syncer();
+        if let Some(info) = &info {
             info.remove_server_info().await;
             info.remove_min_start_ts().await;
-            if !self.skip_register_to_dashboard.load(Ordering::SeqCst) {
-                info.remove_topology_info().await;
-            }
+        }
+        // Release `/tidb/server_id/<id>` before signaling `exit_tx` / stopping keepers (Go `domain.go:1282`).
+        let release_fn = self.release_server_id.lock().take();
+        if let Some(release_fn) = release_fn {
+            release_fn().await;
         }
         self.exit_tx.send_replace(true);
         let handles = [
@@ -1145,6 +1041,15 @@ impl Domain {
                 let _ = h.await;
             }
         }
+        if let Some(info) = &info {
+            // Intentional #576 / D06.5 spec §6 decision (see Domain::close's `// go:` note):
+            // Go relies on topology TTL to expire on shutdown, whereas tidb-rs explicitly removes
+            // `/topology/tidb/<ip>:<port>/{info,ttl}` once `topologySyncerKeeper` has stopped.
+            if !self.skip_register_to_dashboard.load(Ordering::SeqCst) {
+                info.remove_topology_info().await;
+            }
+            info.close_session().await;
+        }
         if let Some(syncer) = self.schema_syncer() {
             syncer.close().await;
         }
@@ -1154,35 +1059,10 @@ impl Domain {
         tidb_base::log_info!("domain closed", "take time" => start_time.elapsed());
     }
 
-    /// `ExpiredTimeStamp4PC` gets the plan cache expiration timestamp from the domain.
-    // go: Domain.ExpiredTimeStamp4PC L1
-    pub fn expired_time_stamp_4pc(&self) -> Time {
-        *self.expired_time_stamp_4pc.read()
-    }
-
-    /// `SetExpiredTimeStamp4PC` sets the plan cache expiration timestamp on the domain.
-    // go: Domain.SetExpiredTimeStamp4PC L1
-    pub fn set_expired_time_stamp_4pc(&self, time: Time) {
-        *self.expired_time_stamp_4pc.write() = time;
-    }
-
     /// `InfoSyncer` returns the attached [`InfoSyncer`], if any.
     // go: Domain.InfoSyncer L1
     pub fn info_syncer(&self) -> Option<Arc<InfoSyncer>> {
         self.info.read().as_ref().map(Arc::clone)
-    }
-
-    /// Attaches an [`InfoSyncer`] to this [`Domain`].
-    // glue: InfoSyncer setter
-    pub fn set_info_syncer(&self, info: Arc<InfoSyncer>) {
-        *self.info.write() = Some(info);
-    }
-
-    /// `GetScope` gets the status variables scope (always [`DefaultStatusVarScopeFlag`]).
-    // go: Domain.GetScope L1
-    pub fn get_scope(&self, _status: &str) -> ScopeFlag {
-        // Now domain status variables scope are all default scope.
-        DefaultStatusVarScopeFlag
     }
 
     /// `SetOnClose` registers a callback invoked once when [`Domain::close`] finishes.
@@ -1191,32 +1071,22 @@ impl Domain {
         *self.on_close.lock() = Some(Box::new(on_close));
     }
 
-    /// `SysProcTracker` returns the system processes tracker for this domain.
-    // go: Domain.SysProcTracker L1
-    pub fn sys_proc_tracker(&self) -> Arc<dyn SysProcTracker> {
-        Arc::clone(&self.sys_processes) as Arc<dyn SysProcTracker>
-    }
-
-    /// Registers a deferred callback executed by `loadSchemaInLoop` after `fire`.
-    // glue: public entry to deferFn.add
-    pub fn add_defer_fn(&self, fn_: Box<dyn FnOnce() + Send + Sync>, fire: Instant) {
-        self.defer_fn.add(fn_, fire);
-    }
-
-    /// Checks and runs any due deferred callbacks immediately.
-    // glue: public entry to deferFn.check
-    pub fn check_defer_fn(&self) {
-        self.defer_fn.check();
+    /// Synchronizes `server_id` and `is_lost_connection_to_pd` from the active cluster lease keeper.
+    // glue: sync server_id and PD loss flag when ServerIdLease reconnects or loses connectivity
+    pub fn sync_server_id(&self, id: u64, lost_pd: bool) {
+        self.server_id.store(id, Ordering::SeqCst);
+        self.is_lost_connection_to_pd
+            .store(u32::from(lost_pd), Ordering::SeqCst);
     }
 
     /// Returns the node's acquired server ID (`0` before initialization or on failure).
-    // glue: accessor for Domain.server_id
+    // go: Domain.ServerID L1
     pub fn server_id(&self) -> u64 {
         self.server_id.load(Ordering::SeqCst)
     }
 
     /// Returns whether `/tidb/server_id` acquisition reported lost PD connectivity.
-    // glue: accessor for Domain.is_lost_connection_to_pd
+    // go: Domain.IsLostConnectionToPD L1
     pub fn is_lost_connection_to_pd(&self) -> bool {
         self.is_lost_connection_to_pd.load(Ordering::SeqCst) != 0
     }
@@ -1376,7 +1246,6 @@ impl Domain {
                     if let Err(err) = self.reload().await {
                         tidb_base::log_error!("reload schema in loop failed", "error" => &err);
                     }
-                    self.defer_fn.check();
                 }
                 ev = syncer.recv_global_version() => {
                     if let Err(err) = self.reload().await {
@@ -1538,26 +1407,6 @@ impl DomainAccessor for Domain {
             Ok(None) => LatestTableByNameLookup::NotResident { schema_version },
             Err(_) => LatestTableByNameLookup::NotFound,
         }
-    }
-
-    // glue: N0 DomainAccessor.get_tidb_table_value
-    fn get_tidb_table_value(&self, name: &str) -> Result<String, Error> {
-        Domain::get_tidb_table_value(self, name)
-    }
-
-    // glue: N0 DomainAccessor.as_any
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-impl SnapshotSchemaProvider for Domain {
-    // glue: N0 SnapshotSchemaProvider.get_snapshot_info_schema
-    fn get_snapshot_info_schema(
-        &self,
-        snapshot_ts: u64,
-    ) -> BoxFuture<'_, Result<TxnInfoSchemaRef, Error>> {
-        Box::pin(async move { Domain::get_snapshot_info_schema(self, snapshot_ts).await })
     }
 }
 

@@ -665,7 +665,10 @@ impl Preprocessor<'_> {
 
         if self.flag & IN_CREATE_OR_DROP_TABLE > 0 {
             // The table may not exist in create table or drop table statement (DDL, D09.0
-            // outside VS1-10; the repair check needs domainutil.RepairInfo, D06.5).
+            // outside VS1-10; repair mode is permanently disabled in tidb-rs).
+            if let Err(err) = check_not_in_repair() {
+                self.err = Some(err);
+            }
             return;
         }
         // repairStmt: admin repair table A create table B ... (outside VS1-10).

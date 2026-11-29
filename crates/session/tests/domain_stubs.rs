@@ -1,16 +1,19 @@
-//! Integration tests for D06.5 Part 2c-2 session boundary unstubbing:
+//! Integration tests for D06.5 Part 2c-2 session boundary:
 //! - `SessionCore::get_domain`
-//! - `get_snapshot_info_schema` via `SnapshotSchemaProvider`
+//! - `get_snapshot_info_schema` (`blocked-by:D06.5` until `tidb_snapshot` runs on new stack)
 //! - SIEVE cache `NotResident` miss + bounded async warm-up retry in `Session::execute_stmt`
 //!   and `Session::prepare_stmt`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
+use tidb_base::blocked::blocked_by;
+use tidb_base::errno;
 use tidb_base::mysql::{self, TypeLonglong};
-use tidb_domain::new_domain;
+use tidb_domain::{Domain, new_domain};
 use tidb_infoschema::meta;
 use tidb_infoschema::structure::new_structure;
 use tidb_kv::Context;
@@ -146,6 +149,19 @@ impl Snapshot for MemSnap {
     fn set_option(&self, _: isize, _: OptionValue) {}
 }
 
+struct EmptyCoprResponse;
+impl Response for EmptyCoprResponse {
+    fn next<'a>(
+        &'a mut self,
+        _: &'a Context,
+    ) -> KvFuture<'a, Option<Box<dyn tidb_kv::kv::ResultSubset>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn close(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 struct NoopClient;
 impl Client for NoopClient {
     fn send(
@@ -155,7 +171,7 @@ impl Client for NoopClient {
         _: Option<OptionValue>,
         _: &ClientSendOption,
     ) -> Box<dyn Response> {
-        unimplemented!("point-get tests do not send coprocessor requests")
+        Box::new(EmptyCoprResponse)
     }
     fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
         false
@@ -409,72 +425,34 @@ fn create_diff(version: i64, table_id: i64) -> SchemaDiff {
 }
 
 #[tokio::test]
-async fn session_get_domain_and_get_snapshot_info_schema() {
+async fn session_get_domain_and_snapshot_stub() {
     let store = Arc::new(MvccStore::default());
     let t1 = table_with_unique_index(110, "t1", 1);
-    let t2 = table_with_unique_index(111, "t2", 1);
     let d1 = create_diff(1, 110);
-    let d2 = create_diff(2, 111);
     store.states.write().push((
         10,
         Arc::new(build_meta_state(1, &[&t1], std::slice::from_ref(&d1))),
     ));
-    store
-        .states
-        .write()
-        .push((20, Arc::new(build_meta_state(2, &[&t1, &t2], &[d1, d2]))));
 
     let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
-    domain.reload_at(20).await.unwrap();
+    domain.reload_at(10).await.unwrap();
 
     let mut session = Session::with_store(
         Dialect::MySQL,
         Box::new(DefaultGlobals),
         Arc::clone(&store) as Arc<dyn Storage>,
-        Arc::new(ConstOracle(20)),
+        Arc::new(ConstOracle(10)),
     );
     assert!(session.core().get_domain().is_none());
-    assert!(get_snapshot_info_schema(session.sctx(), 10).await.is_err());
 
     session.set_domain(Some(Arc::clone(&domain)));
     let got_dom = session.core().get_domain().expect("domain bound");
     assert!(Arc::ptr_eq(&got_dom, &domain));
 
-    let snap_v1 = get_snapshot_info_schema(session.sctx(), 10).await.unwrap();
-    assert_eq!(snap_v1.schema_meta_version(), 1);
-    assert!(
-        snap_v1
-            .table_by_name(
-                tidb_infoschema::infoschema_v2::Ctx::background(),
-                &CIStr::new("test"),
-                &CIStr::new("t1"),
-            )
-            .await
-            .is_ok()
-    );
-    assert!(
-        snap_v1
-            .table_by_name(
-                tidb_infoschema::infoschema_v2::Ctx::background(),
-                &CIStr::new("test"),
-                &CIStr::new("t2"),
-            )
-            .await
-            .is_err()
-    );
-
-    let snap_v2 = get_snapshot_info_schema(session.sctx(), 20).await.unwrap();
-    assert_eq!(snap_v2.schema_meta_version(), 2);
-    assert!(
-        snap_v2
-            .table_by_name(
-                tidb_infoschema::infoschema_v2::Ctx::background(),
-                &CIStr::new("test"),
-                &CIStr::new("t2"),
-            )
-            .await
-            .is_ok()
-    );
+    let Err(err) = get_snapshot_info_schema(10) else {
+        panic!("expected blocked error");
+    };
+    assert_eq!(blocked_by(&err), Some("D06.5"));
 }
 
 #[tokio::test]
@@ -584,4 +562,531 @@ async fn sieve_miss_warms_domain_table_and_retries_execute_and_prepare() {
         fresh_domain2.latest_table_by_id_resident(110),
         LatestTableLookup::Found(_)
     ));
+}
+
+#[tokio::test]
+async fn dropped_table_sieve_miss_follows_not_exist_path_without_error_leak() {
+    let store = Arc::new(MvccStore::default());
+    let t1_v1 = table_with_unique_index(113, "t1", 1);
+    let t1_v2 = table_with_unique_index(113, "t1", 2);
+    let d1 = create_diff(1, 113);
+    let d2 = create_diff(2, 113);
+    store.states.write().push((
+        10,
+        Arc::new(build_meta_state(1, &[&t1_v1], std::slice::from_ref(&d1))),
+    ));
+    store.states.write().push((
+        20,
+        Arc::new(build_meta_state(2, &[&t1_v2], &[d1.clone(), d2.clone()])),
+    ));
+
+    let v1_domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    let r1 = v1_domain.reload_at(10).await.unwrap();
+    r1.is
+        .table_by_name(
+            tidb_infoschema::infoschema_v2::Ctx::background(),
+            &CIStr::new("test"),
+            &CIStr::new("t1"),
+        )
+        .await
+        .unwrap();
+
+    // Load v2 into `fresh_domain` (t1 is in table_map at v2, not resident in SIEVE cache).
+    let fresh_domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    fresh_domain.reload_at(20).await.unwrap();
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(113),
+        LatestTableLookup::NotResident {
+            table_id: 113,
+            schema_version: 2
+        }
+    ));
+
+    // Simulate table 113 being dropped before async warm_domain_table loads it from KV.
+    {
+        let mut states = store.states.write();
+        states.pop();
+        states.push((20, Arc::new(build_meta_state(2, &[], &[d1, d2]))));
+    }
+
+    let mut session = Session::with_store(
+        Dialect::MySQL,
+        Box::new(DefaultGlobals),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::new(ConstOracle(20)),
+    );
+    session.set_domain(Some(Arc::clone(&fresh_domain)));
+    session.set_domain_info_schema(Arc::clone(&r1.is));
+    session.vars_mut().current_db = "test".to_owned();
+    session.vars_mut().connection_id = 1;
+    session
+        .vars_mut()
+        .set_system_var("tx_isolation", "READ-COMMITTED")
+        .unwrap();
+
+    // Execute path: hits SIEVE miss -> warm returns false -> CheckedDomainAccessor returns
+    // NotFound -> Go's `latestTblExist == false` path skips idx_u with zero error leak.
+    let sql = "SELECT id, u FROM test.t1 WHERE u = 7";
+    let stmt = parse(sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .into_iter()
+        .next()
+        .unwrap();
+    let res = session.execute_stmt(stmt, sql).await.expect(
+        "dropped table during SIEVE warm-up must follow latestTblExist == false without error",
+    );
+    if let Some(rs) = res {
+        rs.close(&mut session).await.unwrap();
+    }
+
+    // Prepare path: also succeeds cleanly without leaking internal sentinel text or 1105.
+    let prep = session
+        .prepare_stmt("SELECT id, u FROM test.t1 WHERE u = ?")
+        .await
+        .expect("prepare on dropped-table SIEVE miss must not leak error");
+    let ps = session
+        .core()
+        .vars()
+        .get_prepared_stmt_by_id(prep.stmt_id)
+        .unwrap();
+    let ps = ps
+        .downcast_ref::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
+        .unwrap();
+    // Since latest_indexes was empty (check=true, latestTblExist==false), idx_u is not eligible for PointGet.
+    assert!(ps.lock().point_get.column_infos.is_none());
+}
+
+#[tokio::test]
+async fn sieve_miss_exhausting_eight_retries_returns_infoschema_changed() {
+    struct RacyDdlSnap {
+        inner: Arc<MemSnap>,
+        ts: u64,
+        domain: Arc<Mutex<Option<Arc<Domain>>>>,
+        in_reload: Arc<AtomicUsize>,
+        warm_loads: Arc<AtomicUsize>,
+    }
+
+    impl Getter for RacyDdlSnap {
+        fn get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            k: &'a Key,
+            opts: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            let s = new_structure(Arc::new(MemSnap(Pairs::new())), b"m");
+            let expected_key =
+                s.encode_hash_data_key(&meta::db_key_of(DB_ID), &meta::table_key_of(112));
+            let is_table_meta = k.0 == expected_key;
+            let fut = self.inner.get(ctx, k, opts);
+            let domain = self.domain.lock().clone();
+            let in_reload = Arc::clone(&self.in_reload);
+            let warm_loads = Arc::clone(&self.warm_loads);
+            let cur_ts = self.ts;
+            Box::pin(async move {
+                let res = fut.await;
+                if is_table_meta
+                    && let Some(dom) = domain
+                    && in_reload.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    warm_loads.fetch_add(1, Ordering::SeqCst);
+                    let _ = dom.reload_at(cur_ts + 10).await;
+                    in_reload.store(0, Ordering::SeqCst);
+                } else if is_table_meta {
+                    in_reload.fetch_sub(1, Ordering::SeqCst);
+                }
+                res
+            })
+        }
+    }
+
+    impl Retriever for RacyDdlSnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            upper: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            self.inner.iter(k, upper)
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            upper: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            self.inner.iter_reverse(k, upper)
+        }
+    }
+
+    impl BatchGetter for RacyDdlSnap {
+        fn batch_get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            keys: &'a [Key],
+            opts: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            self.inner.batch_get(ctx, keys, opts)
+        }
+    }
+
+    impl Snapshot for RacyDdlSnap {
+        fn set_option(&self, k: isize, v: OptionValue) {
+            self.inner.set_option(k, v)
+        }
+    }
+
+    struct RacyDdlStore {
+        base: Arc<MvccStore>,
+        domain: Arc<Mutex<Option<Arc<Domain>>>>,
+        in_reload: Arc<AtomicUsize>,
+        warm_loads: Arc<AtomicUsize>,
+    }
+
+    impl Storage for RacyDdlStore {
+        fn begin<'a>(&'a self, opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            self.base.begin(opts)
+        }
+        fn get_snapshot(&self, ver: Version) -> Arc<dyn Snapshot> {
+            let states = self.base.states.read();
+            let (ts, inner) = states
+                .iter()
+                .rev()
+                .find(|(ts, _)| *ts <= ver.ver)
+                .map(|(ts, s)| (*ts, Arc::clone(s)))
+                .unwrap_or_else(|| (ver.ver, Arc::new(MemSnap(Pairs::new()))));
+            Arc::new(RacyDdlSnap {
+                inner,
+                ts,
+                domain: Arc::clone(&self.domain),
+                in_reload: Arc::clone(&self.in_reload),
+                warm_loads: Arc::clone(&self.warm_loads),
+            })
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            self.base.get_client()
+        }
+        fn close(&self) -> Result<(), Error> {
+            self.base.close()
+        }
+        fn uuid(&self) -> String {
+            self.base.uuid()
+        }
+        fn current_version<'a>(&'a self, scope: &'a str) -> KvFuture<'a, Version> {
+            self.base.current_version(scope)
+        }
+        fn name(&self) -> String {
+            self.base.name()
+        }
+        fn describe(&self) -> String {
+            self.base.describe()
+        }
+        fn get_min_safe_ts(&self, scope: &str) -> u64 {
+            self.base.get_min_safe_ts(scope)
+        }
+    }
+
+    let base = Arc::new(MvccStore::default());
+    let mut all_diffs = Vec::new();
+    for ver in 1..=12i64 {
+        let mut diff = create_diff(ver, 112);
+        if ver >= 2 {
+            // Force full load in Domain::reload_at so every version advances t1's SIEVE key
+            // (`schema_version = ver`) and leaves t1 non-resident after each reload.
+            diff.regenerate_schema_map = true;
+        }
+        all_diffs.push(diff);
+        let t1 = table_with_unique_index(112, "t1", ver as u64);
+        base.states.write().push((
+            (ver as u64) * 10,
+            Arc::new(build_meta_state(ver, &[&t1], &all_diffs)),
+        ));
+    }
+
+    let v1_domain = Arc::new(new_domain(Arc::clone(&base) as Arc<dyn Storage>));
+    let r1 = v1_domain.reload_at(10).await.unwrap();
+    r1.is
+        .table_by_name(
+            tidb_infoschema::infoschema_v2::Ctx::background(),
+            &CIStr::new("test"),
+            &CIStr::new("t1"),
+        )
+        .await
+        .unwrap();
+
+    let domain_slot = Arc::new(Mutex::new(None));
+    let warm_loads = Arc::new(AtomicUsize::new(0));
+    let racy_store = Arc::new(RacyDdlStore {
+        base: Arc::clone(&base),
+        domain: Arc::clone(&domain_slot),
+        in_reload: Arc::new(AtomicUsize::new(0)),
+        warm_loads: Arc::clone(&warm_loads),
+    });
+
+    let racy_domain = Arc::new(new_domain(Arc::clone(&racy_store) as Arc<dyn Storage>));
+    racy_domain.reload_at(20).await.unwrap();
+    *domain_slot.lock() = Some(Arc::clone(&racy_domain));
+
+    let mut session = Session::with_store(
+        Dialect::MySQL,
+        Box::new(DefaultGlobals),
+        Arc::clone(&base) as Arc<dyn Storage>,
+        Arc::new(ConstOracle(20)),
+    );
+    session.set_domain(Some(Arc::clone(&v1_domain)));
+    session.set_domain_info_schema(Arc::clone(&r1.is));
+    session.vars_mut().current_db = "test".to_owned();
+    session.vars_mut().connection_id = 1;
+    session
+        .vars_mut()
+        .set_system_var("tx_isolation", "READ-COMMITTED")
+        .unwrap();
+
+    // Prepare on v1, then switch to racy_domain (v2, non-resident) so Execute skips
+    // `load_stmt_tables` and exercises all 8 compile retries inside `handle_sieve_miss_retry`.
+    let prep = session
+        .prepare_stmt("SELECT id, u FROM test.t1 WHERE u = ?")
+        .await
+        .unwrap();
+    session.set_domain(Some(Arc::clone(&racy_domain)));
+
+    let Err(err) = session
+        .execute_prepared_stmt(prep.stmt_id, vec![new_int_datum(7)])
+        .await
+    else {
+        panic!("exhausting 8 SIEVE retries must fail cleanly");
+    };
+    assert_eq!(warm_loads.load(Ordering::SeqCst), 8);
+    assert_eq!(err.code(), errno::ErrInfoSchemaChanged as isize);
+    assert_ne!(err.code(), 1105);
+    assert!(
+        !err.to_string().contains("latest table not resident"),
+        "internal sentinel text leaked: {err}"
+    );
+}
+
+#[tokio::test]
+async fn compile_retry_truncates_warnings_without_duplication() {
+    struct OneShotRacySnap {
+        inner: Arc<MemSnap>,
+        domain: Arc<Mutex<Option<Arc<Domain>>>>,
+        fired: Arc<AtomicUsize>,
+    }
+
+    impl Getter for OneShotRacySnap {
+        fn get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            k: &'a Key,
+            opts: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            let s = new_structure(Arc::new(MemSnap(Pairs::new())), b"m");
+            let expected_key =
+                s.encode_hash_data_key(&meta::db_key_of(DB_ID), &meta::table_key_of(111));
+            let is_table_meta = k.0 == expected_key;
+            let fut = self.inner.get(ctx, k, opts);
+            let domain = self.domain.lock().clone();
+            let fired = Arc::clone(&self.fired);
+            Box::pin(async move {
+                let res = fut.await;
+                if is_table_meta
+                    && let Some(dom) = domain
+                    && fired.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    let _ = dom.reload_at(30).await;
+                }
+                res
+            })
+        }
+    }
+
+    impl Retriever for OneShotRacySnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            upper: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            self.inner.iter(k, upper)
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            k: &'f Key,
+            upper: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            self.inner.iter_reverse(k, upper)
+        }
+    }
+
+    impl BatchGetter for OneShotRacySnap {
+        fn batch_get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            keys: &'a [Key],
+            opts: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            self.inner.batch_get(ctx, keys, opts)
+        }
+    }
+
+    impl Snapshot for OneShotRacySnap {
+        fn set_option(&self, k: isize, v: OptionValue) {
+            self.inner.set_option(k, v)
+        }
+    }
+
+    struct OneShotRacyStore {
+        base: Arc<MvccStore>,
+        domain: Arc<Mutex<Option<Arc<Domain>>>>,
+        fired: Arc<AtomicUsize>,
+    }
+
+    impl Storage for OneShotRacyStore {
+        fn begin<'a>(&'a self, opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            self.base.begin(opts)
+        }
+        fn get_snapshot(&self, ver: Version) -> Arc<dyn Snapshot> {
+            let states = self.base.states.read();
+            let inner = states
+                .iter()
+                .rev()
+                .find(|(ts, _)| *ts <= ver.ver)
+                .map(|(_, s)| Arc::clone(s))
+                .unwrap_or_else(|| Arc::new(MemSnap(Pairs::new())));
+            Arc::new(OneShotRacySnap {
+                inner,
+                domain: Arc::clone(&self.domain),
+                fired: Arc::clone(&self.fired),
+            })
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            self.base.get_client()
+        }
+        fn close(&self) -> Result<(), Error> {
+            self.base.close()
+        }
+        fn uuid(&self) -> String {
+            self.base.uuid()
+        }
+        fn current_version<'a>(&'a self, scope: &'a str) -> KvFuture<'a, Version> {
+            self.base.current_version(scope)
+        }
+        fn name(&self) -> String {
+            self.base.name()
+        }
+        fn describe(&self) -> String {
+            self.base.describe()
+        }
+        fn get_min_safe_ts(&self, scope: &str) -> u64 {
+            self.base.get_min_safe_ts(scope)
+        }
+    }
+
+    let base = Arc::new(MvccStore::default());
+    let t1_v1 = table_with_unique_index(111, "t1", 1);
+    let t1_v2 = table_with_unique_index(111, "t1", 2);
+    let t1_v3 = table_with_unique_index(111, "t1", 3);
+    let d1 = create_diff(1, 111);
+    let d2 = create_diff(2, 111);
+    let mut d3 = create_diff(3, 111);
+    d3.regenerate_schema_map = true;
+    base.states.write().push((
+        10,
+        Arc::new(build_meta_state(1, &[&t1_v1], std::slice::from_ref(&d1))),
+    ));
+    base.states.write().push((
+        20,
+        Arc::new(build_meta_state(2, &[&t1_v2], &[d1.clone(), d2.clone()])),
+    ));
+    base.states
+        .write()
+        .push((30, Arc::new(build_meta_state(3, &[&t1_v3], &[d1, d2, d3]))));
+
+    let v1_domain = Arc::new(new_domain(Arc::clone(&base) as Arc<dyn Storage>));
+    let r1 = v1_domain.reload_at(10).await.unwrap();
+    r1.is
+        .table_by_name(
+            tidb_infoschema::infoschema_v2::Ctx::background(),
+            &CIStr::new("test"),
+            &CIStr::new("t1"),
+        )
+        .await
+        .unwrap();
+
+    let domain_slot = Arc::new(Mutex::new(None));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let racy_store = Arc::new(OneShotRacyStore {
+        base: Arc::clone(&base),
+        domain: Arc::clone(&domain_slot),
+        fired: Arc::clone(&fired),
+    });
+    let fresh_domain = Arc::new(new_domain(Arc::clone(&racy_store) as Arc<dyn Storage>));
+    fresh_domain.reload_at(20).await.unwrap();
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(111),
+        LatestTableLookup::NotResident {
+            table_id: 111,
+            schema_version: 2
+        }
+    ));
+    *domain_slot.lock() = Some(Arc::clone(&fresh_domain));
+
+    let mut session = Session::with_store(
+        Dialect::MySQL,
+        Box::new(DefaultGlobals),
+        Arc::clone(&base) as Arc<dyn Storage>,
+        Arc::new(ConstOracle(20)),
+    );
+    session.set_domain(Some(Arc::clone(&fresh_domain)));
+    session.set_domain_info_schema(Arc::clone(&r1.is));
+    session.vars_mut().current_db = "test".to_owned();
+    session.vars_mut().connection_id = 1;
+    session
+        .vars_mut()
+        .set_system_var("tx_isolation", "READ-COMMITTED")
+        .unwrap();
+    // Enable warning-producing SQL_CALC_FOUND_ROWS in `preprocess` BEFORE PointGet/planbuilder
+    // hits the v3 SIEVE miss triggered right after `load_stmt_tables`.
+    session
+        .vars_mut()
+        .set_system_var("tidb_enable_noop_functions", "WARN")
+        .unwrap();
+
+    let sql = "SELECT SQL_CALC_FOUND_ROWS id, u FROM test.t1 WHERE u = 7";
+    let stmt1 = parse(sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .into_iter()
+        .next()
+        .unwrap();
+    let res1 = session.execute_stmt(stmt1, sql).await.unwrap();
+    if let Some(rs) = res1 {
+        rs.close(&mut session).await.unwrap();
+    }
+    assert_eq!(fired.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        fresh_domain.latest_table_by_id_resident(111),
+        LatestTableLookup::Found(_)
+    ));
+    let warnings_after_retry = session.vars().stmt_ctx().get_warnings();
+    assert_eq!(
+        warnings_after_retry.len(),
+        1,
+        "expected exactly 1 SQL_CALC_FOUND_ROWS warning after SIEVE retry truncation, got {warnings_after_retry:?}"
+    );
+
+    // Baseline single compile with t1 now warm in v3 SIEVE cache.
+    let stmt2 = parse(sql, &ParseOptions::default())
+        .unwrap()
+        .stmts
+        .into_iter()
+        .next()
+        .unwrap();
+    let res2 = session.execute_stmt(stmt2, sql).await.unwrap();
+    if let Some(rs) = res2 {
+        rs.close(&mut session).await.unwrap();
+    }
+    let warnings_single_compile = session.vars().stmt_ctx().get_warnings();
+    assert_eq!(
+        warnings_after_retry.len(),
+        warnings_single_compile.len(),
+        "SIEVE-miss compile retry must not duplicate warnings: retry={warnings_after_retry:?} single={warnings_single_compile:?}"
+    );
 }

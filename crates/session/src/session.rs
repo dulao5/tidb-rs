@@ -115,6 +115,8 @@ pub struct SessCtx {
     oracle: Arc<dyn Oracle>,
     /// `domain.GetDomain(s)`: the domain bound to this session (`None` in standalone unit tests).
     pub(crate) domain: Option<Arc<tidb_domain::Domain>>,
+    /// Table IDs confirmed absent during an active SIEVE-miss compile retry (dropped between lookup and warm-up).
+    pub(crate) nonexistent_domain_tables: std::collections::HashSet<i64>,
     /// `domain.GetDomain(s).InfoSchema()`: the domain's InfoSchema snapshot used by the session.
     domain_is: InfoSchemaRef,
     /// `mu.values`.
@@ -263,6 +265,106 @@ fn warm_domain_table(
             true,
         );
         live_is.table_by_id(ctx, table_id).await.is_some()
+    }
+}
+
+/// Captures the main and extra warning counts on the active `StatementContext` before compile.
+// glue: warning snapshot before SIEVE-miss retry loop
+fn stmt_warn_counts(sctx: &SessCtx) -> (i64, i64) {
+    let sc = sctx.vars.stmt_ctx();
+    (
+        sc.warn_handler().warning_count(),
+        sc.extra_warn_handler.warning_count(),
+    )
+}
+
+/// Handles a typed SIEVE-miss sentinel error returned while compiling or preparing a statement.
+///
+/// Returns `Some(Ok(()))` after warming `Domain::info_schema` (or recording a dropped table in
+/// `nonexistent_domain_tables`), truncating appended warnings back to `(warn_count_before,
+/// extra_warn_count_before)` and resetting `plan_ctx` for retry. Returns `Some(Err(mapped))`
+/// when retries are exhausted or warming fails without a live domain InfoSchema, and `None` when
+/// `err` is not a SIEVE-miss sentinel.
+// glue: shared bounded SIEVE-miss retry & warning-truncation handler for ExecuteStmt and PrepareStmt
+async fn handle_sieve_miss_retry(
+    core: &mut SessionCore,
+    err: &Error,
+    retries: &mut usize,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+) -> Option<Result<(), Error>> {
+    let tid = tidb_planner::util::domainmisc::is_latest_table_not_resident(err)?;
+    if *retries >= MAX_SIEVE_MISS_RETRIES {
+        tidb_base::log_warn!(
+            "SIEVE table cache miss retries exhausted during compile",
+            "table_id" => tid,
+            "retries" => *retries,
+            "error" => err,
+        );
+        return Some(Err(tidb_domain::ErrInfoSchemaChanged.clone()));
+    }
+    *retries += 1;
+    let warmed = warm_domain_table(&core.sctx, tid).await;
+    if !warmed {
+        let has_live_is = core
+            .sctx
+            .domain
+            .as_ref()
+            .and_then(|d| d.info_schema())
+            .is_some();
+        if !has_live_is || !core.sctx.nonexistent_domain_tables.insert(tid) {
+            tidb_base::log_warn!(
+                "SIEVE table cache warm-up failed without live domain InfoSchema",
+                "table_id" => tid,
+                "retries" => *retries,
+                "error" => err,
+            );
+            return Some(Err(tidb_domain::ErrInfoSchemaChanged.clone()));
+        }
+    }
+    {
+        let sc = core.sctx.vars.stmt_ctx();
+        let _ = sc.truncate_warnings(warn_count_before);
+        let _ = sc
+            .extra_warn_handler
+            .truncate_warnings(extra_warn_count_before);
+    }
+    core.reset_plan_ctx();
+    Some(Ok(()))
+}
+
+/// [`DomainAccessor`] wrapper that maps table IDs confirmed absent during an active SIEVE-miss
+/// retry to [`LatestTableLookup::NotFound`] (Go's `latestTblExist == false` path).
+// glue: adapter for dropped-table handling after warm_domain_table returns false
+struct CheckedDomainAccessor {
+    inner: Arc<tidb_domain::Domain>,
+    nonexistent_tables: std::collections::HashSet<i64>,
+}
+
+impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
+    // glue: delegates to Domain.latest_schema_version
+    fn latest_schema_version(&self) -> Option<i64> {
+        self.inner.latest_schema_version()
+    }
+
+    // glue: returns NotFound for table IDs confirmed absent during retry, else delegates to Domain
+    fn latest_table_by_id_resident(
+        &self,
+        table_id: i64,
+    ) -> tidb_sessionctx::context::LatestTableLookup {
+        if self.nonexistent_tables.contains(&table_id) {
+            return tidb_sessionctx::context::LatestTableLookup::NotFound;
+        }
+        self.inner.latest_table_by_id_resident(table_id)
+    }
+
+    // glue: delegates to Domain.latest_table_by_name_resident
+    fn latest_table_by_name_resident(
+        &self,
+        schema: &tidb_parser::model::CIStr,
+        table: &tidb_parser::model::CIStr,
+    ) -> tidb_sessionctx::context::LatestTableByNameLookup {
+        self.inner.latest_table_by_name_resident(schema, table)
     }
 }
 
@@ -737,14 +839,6 @@ impl SessionCtx for SessCtx {
     fn get_oracle(&self) -> Arc<dyn Oracle> {
         Arc::clone(&self.oracle)
     }
-    // glue: N0 interface inversion for Domain.GetSnapshotInfoSchema
-    fn snapshot_schema_provider(
-        &self,
-    ) -> Option<Arc<dyn tidb_sessiontxn::sctx::SnapshotSchemaProvider>> {
-        self.domain
-            .as_ref()
-            .map(|d| Arc::clone(d) as Arc<dyn tidb_sessiontxn::sctx::SnapshotSchemaProvider>)
-    }
 }
 
 impl SessionCore {
@@ -1212,17 +1306,10 @@ impl SessionCore {
 }
 
 /// `getSnapshotInfoSchema(s, snapshotTS)`: the InfoSchema at `tidb_snapshot`.
-// go: getSnapshotInfoSchema L2 (no local temporary table attachment: D06.3 T9 / D06.4)
-pub fn get_snapshot_info_schema(
-    sctx: &SessCtx,
-    snapshot_ts: u64,
-) -> impl std::future::Future<Output = Result<InfoSchemaRef, Error>> + Send + use<> {
-    let provider = tidb_sessiontxn::sctx::SessionCtx::snapshot_schema_provider(sctx);
-    async move {
-        let provider =
-            provider.ok_or_else(|| tidb_base::errors::new("domain not found for ctx"))?;
-        provider.get_snapshot_info_schema(snapshot_ts).await
-    }
+// glue: stub of getSnapshotInfoSchema, blocked-by:D06.5 (domain.GetSnapshotInfoSchema; tidb_snapshot runs on the PoC)
+pub fn get_snapshot_info_schema(snapshot_ts: u64) -> Result<InfoSchemaRef, Error> {
+    let _ = snapshot_ts;
+    Err(blocked("D06.5", "the InfoSchema at tidb_snapshot"))
 }
 
 impl SessionContext for SessionCore {
@@ -1351,11 +1438,16 @@ impl SessionContext for SessionCore {
             instance_plan_cache: self.sctx.instance_plan_cache.clone(),
             privilege_manager: self.sctx.privilege_manager.clone(),
             session_manager: self.sctx.session_manager.clone(),
-            domain_accessor: self
-                .sctx
-                .domain
-                .as_ref()
-                .map(|d| Arc::clone(d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>),
+            domain_accessor: self.get_domain().map(|d| {
+                if self.sctx.nonexistent_domain_tables.is_empty() {
+                    Arc::clone(&d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
+                } else {
+                    Arc::new(CheckedDomainAccessor {
+                        inner: d,
+                        nonexistent_tables: self.sctx.nonexistent_domain_tables.clone(),
+                    }) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
+                }
+            }),
         }
     }
     // glue: interface method sessiontxn.TxnManager.GetSnapshotWithStmtReadTS
@@ -1565,6 +1657,7 @@ impl Session {
                     store,
                     oracle,
                     domain: None,
+                    nonexistent_domain_tables: std::collections::HashSet::new(),
                     domain_is: Arc::new(tidb_infoschema::infoschema_v2::new_info_schema_v2(
                         None,
                         None,
@@ -2002,6 +2095,8 @@ impl Session {
         // The statement is handed over to Compile, which freezes it after planning (spec §9.2).
         // On a synchronous SIEVE table-cache miss in `GetLatestIndexInfo` / MDL fallback, warm
         // the missing table asynchronously in the live domain InfoSchema and retry (bounded).
+        self.core.sctx.nonexistent_domain_tables.clear();
+        let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&self.core.sctx);
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let stmt = loop {
@@ -2010,21 +2105,39 @@ impl Session {
                 .expect("stmt_node present before compile");
             match compiler.compile_retryable(&mut self.core, cur_stmt, &text) {
                 Ok(exec_stmt) => break Ok(exec_stmt),
-                Err((Some(returned_stmt), err))
-                    if retries < MAX_SIEVE_MISS_RETRIES
-                        && let Some(tid) =
-                            tidb_planner::util::domainmisc::is_latest_table_not_resident(&err) =>
-                {
-                    retries += 1;
-                    if !warm_domain_table(&self.core.sctx, tid).await {
-                        break Err(err);
+                Err((Some(returned_stmt), err)) => {
+                    match handle_sieve_miss_retry(
+                        &mut self.core,
+                        &err,
+                        &mut retries,
+                        warn_count_before,
+                        extra_warn_count_before,
+                    )
+                    .await
+                    {
+                        Some(Ok(())) => {
+                            pending_stmt = Some(returned_stmt);
+                        }
+                        Some(Err(mapped)) => break Err(mapped),
+                        None => break Err(err),
                     }
-                    self.core.reset_plan_ctx();
-                    pending_stmt = Some(returned_stmt);
                 }
-                Err((_, err)) => break Err(err),
+                Err((None, err)) => {
+                    if let Some(tid) =
+                        tidb_planner::util::domainmisc::is_latest_table_not_resident(&err)
+                    {
+                        tidb_base::log_warn!(
+                            "SIEVE table cache miss without recoverable statement AST",
+                            "table_id" => tid,
+                            "error" => &err,
+                        );
+                        break Err(tidb_domain::ErrInfoSchemaChanged.clone());
+                    }
+                    break Err(err);
+                }
             }
         };
+        self.core.sctx.nonexistent_domain_tables.clear();
         // The resource group hint check (StmtCtx.ResourceGroupName): resource control, N10.
         // log-skip: session.ExecuteStmt:2118 resource group hint check is blocked-by:N10
         let stmt = match stmt {
@@ -2242,22 +2355,30 @@ impl Session {
             load.await;
         }
 
+        core.sctx.nonexistent_domain_tables.clear();
+        let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&core.sctx);
         let mut retries = 0usize;
         let (prepare_exec, res) = loop {
             let mut prepare_exec = new_prepare_exec(sql);
             let res = prepare_exec.next(core);
-            if let Err(err) = &res
-                && retries < MAX_SIEVE_MISS_RETRIES
-                && let Some(tid) = tidb_planner::util::domainmisc::is_latest_table_not_resident(err)
+            let Err(err) = res else {
+                break (prepare_exec, res);
+            };
+            match handle_sieve_miss_retry(
+                core,
+                &err,
+                &mut retries,
+                warn_count_before,
+                extra_warn_count_before,
+            )
+            .await
             {
-                retries += 1;
-                if warm_domain_table(&core.sctx, tid).await {
-                    core.reset_plan_ctx();
-                    continue;
-                }
+                Some(Ok(())) => continue,
+                Some(Err(mapped)) => break (prepare_exec, Err(mapped)),
+                None => break (prepare_exec, Err(err)),
             }
-            break (prepare_exec, res);
         };
+        core.sctx.nonexistent_domain_tables.clear();
         // Rollback even if err is nil.
         core.rollback_on_error();
         let mut tracker_guard = StmtTrackerGuard::new(core.sctx.vars.stmt_ctx_arc());

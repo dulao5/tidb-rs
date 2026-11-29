@@ -285,6 +285,9 @@ fn run(
             |v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v),
         );
         tidb_sessionctx::variable::tidb_vars::EnableMDL.store(enable_mdl, Ordering::SeqCst);
+        let gc_max_wait_secs = crate::min_start_ts::gc_max_wait_time_secs(Some(cache));
+        tidb_sessionctx::variable::tidb_vars::GCMaxWaitTime
+            .store(gc_max_wait_secs, Ordering::SeqCst);
         let require_tls = cache
             .global_var("require_secure_transport")
             .ok()

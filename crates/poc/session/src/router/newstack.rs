@@ -138,15 +138,35 @@ impl GlobalVarAccessor for ClusterGlobals {
             tidb_base::log_info!("sysvar does not exist. sysvar cache may be stale", "name" => name);
             return Err(ErrUnknownSystemVar.gen_with_stack_by_args(vec![name.to_owned().into()]));
         };
-        if self.cache.needs_rebuild() {
-            return Err(ClusterGlobals::not_loaded());
-        }
-        let sys_var = match self.cache.global_var(name) {
-            Ok(v) => v,
-            Err(_) => {
-                // The sysvar exists, but there is no cache entry yet.
-                tidb_base::log_info!("sysvar not in cache yet. sysvar cache may be stale", "name" => name);
-                return Ok(sv.value.clone());
+        let sys_var = match &self.domain {
+            Some(domain)
+                if Arc::ptr_eq(&domain.sys_var_cache(), &self.cache)
+                    || self.cache.needs_rebuild() =>
+            {
+                if domain.sys_var_cache().needs_rebuild() {
+                    return Err(ClusterGlobals::not_loaded());
+                }
+                match domain.get_global_var(name) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // The sysvar exists, but there is no cache entry yet.
+                        tidb_base::log_info!("sysvar not in cache yet. sysvar cache may be stale", "name" => name);
+                        return Ok(sv.value.clone());
+                    }
+                }
+            }
+            _ => {
+                if self.cache.needs_rebuild() {
+                    return Err(ClusterGlobals::not_loaded());
+                }
+                match self.cache.global_var(name) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // The sysvar exists, but there is no cache entry yet.
+                        tidb_base::log_info!("sysvar not in cache yet. sysvar cache may be stale", "name" => name);
+                        return Ok(sv.value.clone());
+                    }
+                }
             }
         };
         // It might have been written from an earlier TiDB version, so we should do type
@@ -187,6 +207,15 @@ impl GlobalVarAccessor for ClusterGlobals {
     }
     // glue: Domain.GetSessionCache through the accessor (after the loader's rebuild; a cache never built is an error, D06.5 spec §8.2)
     fn session_cache(&self) -> Option<Result<HashMap<String, String>, Error>> {
+        if let Some(domain) = &self.domain
+            && (Arc::ptr_eq(&domain.sys_var_cache(), &self.cache) || self.cache.needs_rebuild())
+        {
+            return Some(
+                domain
+                    .get_session_cache()
+                    .map_err(|_| ClusterGlobals::not_loaded()),
+            );
+        }
         if self.cache.needs_rebuild() {
             return Some(Err(ClusterGlobals::not_loaded()));
         }
@@ -287,9 +316,6 @@ impl NewSession {
         tidb_table: Option<Arc<RwLock<HashMap<String, String>>>>,
     ) -> NewSession {
         if let Some(d) = &domain {
-            if let Some(tbl) = &tidb_table {
-                d.set_tidb_table(Arc::clone(tbl));
-            }
             // Only apply Go's bootstrap default (`InitMDLVariable` -> ON) when `SysVarCache` has
             // not loaded `tidb_enable_metadata_lock` from `mysql.global_variables`, so opening a
             // new session never overwrites a live cluster `SET GLOBAL tidb_enable_metadata_lock = OFF`.

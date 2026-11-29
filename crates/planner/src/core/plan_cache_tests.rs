@@ -602,12 +602,6 @@ fn metadata_lock_falls_back_to_domain_accessor_when_domain_is_none() {
                 LatestTableByNameLookup::NotFound
             }
         }
-        fn get_tidb_table_value(&self, _name: &str) -> Result<String, Error> {
-            Err(tidb_base::errors::new("empty result"))
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
     }
 
     let db = CIStr::new("test");

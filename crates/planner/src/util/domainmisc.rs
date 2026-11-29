@@ -6,33 +6,52 @@
 //! in `tidb-session`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use tidb_base::Error;
+use tidb_base::errno;
+use tidb_base::errors::{self, Error};
+use tidb_base::gofmt::Arg;
 use tidb_model::IndexInfo;
 use tidb_sessionctx::context::{DomainAccessor, LatestTableLookup};
 
-/// Sentinel prefix carried in the error returned when a table exists in the domain's latest
+/// Internal RFC code identifying a synchronous SIEVE table-cache miss in [`get_latest_index_info`]
+/// or MDL fallback.
+const ERR_LATEST_TABLE_NOT_RESIDENT_RFC: &str = "internal:domainmisc:LatestTableNotResident";
+
+/// Typed sentinel error prototype returned when a table exists in the domain's latest
 /// InfoSchema v2 metadata but is not currently resident in the SIEVE table cache.
-const LATEST_TABLE_NOT_RESIDENT_PREFIX: &str = "latest table not resident in infoschema cache: ";
+#[allow(non_upper_case_globals)]
+static ErrLatestTableNotResident: LazyLock<Error> = LazyLock::new(|| {
+    errors::normalize(
+        "latest table not resident in infoschema cache: table_id=%d schema_version=%d",
+        [
+            errors::rfc_code_text(ERR_LATEST_TABLE_NOT_RESIDENT_RFC),
+            errors::mysql_error_code(errno::ErrInfoSchemaChanged as isize),
+        ],
+    )
+});
 
 /// Constructs the SIEVE-miss sentinel error for `table_id` at `schema_version`.
-// glue: SIEVE cache miss sentinel for synchronous GetLatestIndexInfo and MDL fallback
+// glue: typed SIEVE cache miss sentinel for synchronous GetLatestIndexInfo and MDL fallback
 pub fn latest_table_not_resident_error(table_id: i64, schema_version: i64) -> Error {
-    tidb_base::errors::new(format!(
-        "{LATEST_TABLE_NOT_RESIDENT_PREFIX}table_id={table_id} schema_version={schema_version}"
-    ))
+    ErrLatestTableNotResident.gen_with_stack_by_args(vec![
+        Arg::Int(table_id, "int64"),
+        Arg::Int(schema_version, "int64"),
+    ])
 }
 
-/// Extracts the missing `table_id` if `err` is a SIEVE-miss sentinel from
-/// [`get_latest_index_info`] or MDL fallback.
-// glue: SIEVE cache miss sentinel parser for async session retry
-pub fn is_latest_table_not_resident(err: &Error) -> Option<i64> {
-    let msg = err.to_string();
-    let rest = msg.strip_prefix(LATEST_TABLE_NOT_RESIDENT_PREFIX)?;
-    let tid_part = rest.strip_prefix("table_id=")?;
-    let tid_str = tid_part.split_whitespace().next()?;
-    tid_str.parse::<i64>().ok()
+/// Extracts the missing `table_id` if `err` (or any cause in its `cause()` chain) is the typed
+/// SIEVE-miss sentinel from [`get_latest_index_info`] or MDL fallback.
+// glue: typed SIEVE cache miss sentinel detector for async session retry
+pub fn is_latest_table_not_resident(mut err: &Error) -> Option<i64> {
+    loop {
+        if err.equal(&ErrLatestTableNotResident)
+            && let Some(Arg::Int(table_id, _)) = err.args().first()
+        {
+            return Some(*table_id);
+        }
+        err = err.cause()?;
+    }
 }
 
 /// Map of index ID to latest [`IndexInfo`] returned by [`get_latest_index_info`].
@@ -74,7 +93,6 @@ pub fn get_latest_index_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::any::Any;
 
     use tidb_model::{IndexInfo, StateDeleteOnly, StatePublic, TableInfo};
     use tidb_parser::model::CIStr;
@@ -115,12 +133,6 @@ mod tests {
             _table: &CIStr,
         ) -> LatestTableByNameLookup {
             LatestTableByNameLookup::NotFound
-        }
-        fn get_tidb_table_value(&self, _name: &str) -> Result<String, Error> {
-            Err(tidb_base::errors::new("empty result"))
-        }
-        fn as_any(&self) -> &dyn Any {
-            self
         }
     }
 
@@ -219,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn get_latest_index_info_not_resident_returns_parseable_sentinel() {
+    fn get_latest_index_info_not_resident_returns_typed_sentinel_and_survives_wrapping() {
         let dom = MockDomain {
             ver: Some(9),
             lookup: LatestTableLookup::NotResident {
@@ -229,8 +241,28 @@ mod tests {
         };
         let err = get_latest_index_info(Some(&dom), 42, 0).unwrap_err();
         assert_eq!(is_latest_table_not_resident(&err), Some(42));
+        // Must survive errors::trace, errors::annotate, and Error::wrap.
         assert_eq!(
-            is_latest_table_not_resident(&tidb_base::errors::new("other error")),
+            is_latest_table_not_resident(&errors::trace(err.clone())),
+            Some(42)
+        );
+        assert_eq!(
+            is_latest_table_not_resident(&errors::annotate(err.clone(), "outer ctx")),
+            Some(42)
+        );
+        assert_eq!(
+            is_latest_table_not_resident(&errors::new("outer wrapper").wrap(err)),
+            Some(42)
+        );
+        // Plain text errors (even with the formatted message) must NOT match.
+        assert_eq!(
+            is_latest_table_not_resident(&errors::new(
+                "latest table not resident in infoschema cache: table_id=42 schema_version=9"
+            )),
+            None
+        );
+        assert_eq!(
+            is_latest_table_not_resident(&errors::new("other error")),
             None
         );
     }

@@ -1923,6 +1923,19 @@ impl InfoSyncer {
         }
     }
 
+    /// Stops the server-info etcd keepalive task and revokes its session lease during domain shutdown.
+    // glue: clean server-info session lease teardown on Domain::close
+    pub async fn close_session(&self) {
+        let sess = self.session.write().take();
+        let Some(sess) = sess else {
+            return;
+        };
+        sess.stop();
+        if let Some(etcd) = self.etcd_cli.as_deref() {
+            let _ = etcd.revoke_lease(sess.lease(), keyOpDefaultTimeout).await;
+        }
+    }
+
     /// Computes the 4-way minimum active start timestamp across user sessions (plus cursors),
     /// internal sessions, `InfoCache` recent TS, and `tidb_kv::txn::get_min_inner_txn_start_ts`,
     /// clamped by `GCMaxWaitTime`, and stores it to `/tidb/server/minstartts/<ddl_id>`.

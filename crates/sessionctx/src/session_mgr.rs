@@ -21,7 +21,6 @@ use tidb_base::mysql::{
 };
 use tidb_execdetails::execdetails::{RuntimeStatsColl, SyncExecDetails};
 use tidb_execdetails::ppcpuusage::SQLCPUUsages;
-use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
 
 use crate::stmtctx::StatementContext;
@@ -320,43 +319,6 @@ pub trait SessionManager: Send + Sync {
     fn get_internal_session_start_ts_list(&self) -> Vec<u64> {
         Vec::new()
     }
-}
-
-/// System-process handle tracked by [`SysProcTracker`] (`pkg/sessionctx/sysproctrack.TrackProc`,
-/// placed in `tidb-sessionctx` rank 7 via `N0` interface inversion).
-// glue: interface sysproctrack.TrackProc
-pub trait TrackProc: Send + Sync {
-    /// Updates the tracked session's connection ID (`GetSessionVars().ConnectionID = id`).
-    // glue: TrackProc.GetSessionVars().ConnectionID setter
-    fn set_connection_id(&self, id: u64);
-
-    /// Returns the tracked session's SQL killer (`GetSessionVars().SQLKiller`).
-    // glue: TrackProc.GetSessionVars().SQLKiller accessor
-    fn sql_killer(&self) -> Arc<SqlKiller>;
-
-    /// Returns the live [`ProcessInfo`] snapshot for this tracked system process.
-    // glue: interface method sysproctrack.TrackProc.ShowProcess
-    fn show_process(&self) -> Option<Arc<ProcessInfo>>;
-}
-
-/// System-process registry implemented by `Domain.SysProcesses` (`pkg/sessionctx/sysproctrack.Tracker`).
-// glue: interface sysproctrack.Tracker
-pub trait SysProcTracker: Send + Sync {
-    /// Registers `proc` under `id`, rejecting duplicate IDs held by a different process.
-    // glue: interface method sysproctrack.Tracker.Track
-    fn track(&self, id: u64, proc: Arc<dyn TrackProc>) -> Result<(), Error>;
-
-    /// Removes `id` from tracking and resets its connection ID and SQL killer.
-    // glue: interface method sysproctrack.Tracker.UnTrack
-    fn untrack(&self, id: u64);
-
-    /// Returns live [`ProcessInfo`] entries for all currently tracked system processes.
-    // glue: interface method sysproctrack.Tracker.GetSysProcessList
-    fn get_sys_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>>;
-
-    /// Sends `QueryInterrupted` to the tracked system process with `id`, if present.
-    // glue: interface method sysproctrack.Tracker.KillSysProcess
-    fn kill_sys_process(&self, id: u64);
 }
 
 #[cfg(test)]

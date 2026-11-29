@@ -1,34 +1,26 @@
 //! Integration tests for D06.5 Part 2c-2 `Domain` runtime helpers:
-//! `Init`, `Start`, `Close`, `GetDomain`, `SysProcesses`, `deferFn`,
-//! `ExpiredTimeStamp4PC`, `GetScope`, `SetOnClose`, `infoSyncerKeeper`,
-//! `topologySyncerKeeper`, `GetSessionCache`, `GetGlobalVar`, and `get_tidb_table_value`.
+//! `Init`, `Start`, `Close`, `ServerID`, `IsLostConnectionToPD`, `SetOnClose`,
+//! `infoSyncerKeeper`, `topologySyncerKeeper`, `GetSessionCache`, `GetGlobalVar`,
+//! and `get_tidb_table_value`.
 
 mod common;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{MvccStore, create_diff, state, table};
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
-use tidb_base::contextutil::ValueStoreContext;
 use tidb_domain::infosync::{EtcdBackend, EtcdKv, EtcdSession, InfoSyncer, ServerInfo};
 use tidb_domain::{
-    DomainInitConfig, GlobalVersionEvent, SchemaSyncer, get_domain, new_domain,
-    new_domain_with_lease,
+    DomainInitConfig, GlobalVersionEvent, SchemaSyncer, new_domain, new_domain_with_lease,
 };
 use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
 use tidb_kv::version::Version;
-use tidb_memory::sqlkiller::{QueryInterrupted, SqlKiller};
-use tidb_sessionctx::session_mgr::{ProcessInfo, TrackProc};
-use tidb_sessionctx::variable::statusvar::DefaultStatusVarScopeFlag;
 use tidb_systable::sysvar_cache::SysVarCache;
-use tidb_types::fsp::DefaultFsp;
-use tidb_types::time::{from_date_checked, new_time};
 use tokio::sync::{mpsc, watch};
 
 fn now_ts() -> u64 {
@@ -399,6 +391,8 @@ async fn start_and_close_invoke_on_close_and_shutdown_keepers() {
         });
     }
 
+    let release_called = Arc::new(AtomicUsize::new(0));
+    let release_counter = Arc::clone(&release_called);
     domain
         .init(DomainInitConfig {
             info_syncer: Some(Arc::clone(&info)),
@@ -407,6 +401,12 @@ async fn start_and_close_invoke_on_close_and_shutdown_keepers() {
             external_registration_owner: false,
             enable_owner_election: false,
             acquire_server_id: Some(Arc::new(|| Box::pin(async { Ok(7) }))),
+            release_server_id: Some(Arc::new(move || {
+                let c = Arc::clone(&release_counter);
+                Box::pin(async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                })
+            })),
         })
         .await
         .unwrap();
@@ -421,195 +421,154 @@ async fn start_and_close_invoke_on_close_and_shutdown_keepers() {
     tokio::time::timeout(Duration::from_secs(2), domain.close())
         .await
         .expect("Domain::close must shut down all keepers promptly");
+    assert_eq!(release_called.load(Ordering::SeqCst), 1);
     assert_eq!(syncer.close_calls.load(Ordering::SeqCst), 1);
     assert_eq!(on_close_called.load(Ordering::SeqCst), 1);
 }
 
-struct MockTrackProc {
-    conn_id: AtomicU64,
-    killer: Arc<SqlKiller>,
-    show_id_override: Mutex<Option<u64>>,
-    hide_process: AtomicBool,
-}
-
-impl MockTrackProc {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            conn_id: AtomicU64::new(0),
-            killer: Arc::new(SqlKiller::default()),
-            show_id_override: Mutex::new(None),
-            hide_process: AtomicBool::new(false),
-        })
-    }
-}
-
-impl TrackProc for MockTrackProc {
-    fn set_connection_id(&self, id: u64) {
-        self.conn_id.store(id, Ordering::SeqCst);
-    }
-
-    fn sql_killer(&self) -> Arc<SqlKiller> {
-        Arc::clone(&self.killer)
-    }
-
-    fn show_process(&self) -> Option<Arc<ProcessInfo>> {
-        if self.hide_process.load(Ordering::SeqCst) {
-            return None;
-        }
-        let id = self
-            .show_id_override
-            .lock()
-            .unwrap_or_else(|| self.conn_id.load(Ordering::SeqCst));
-        Some(Arc::new(ProcessInfo {
-            id,
-            user: "sys".to_owned(),
-            ..Default::default()
-        }))
-    }
-}
-
-#[test]
-fn sys_processes_track_duplicate_untrack_list_and_kill() {
-    let store = single_table_store();
-    let domain = new_domain(Arc::clone(&store) as Arc<dyn Storage>);
-    let tracker = domain.sys_proc_tracker();
-
-    let p1 = MockTrackProc::new();
-    let p2 = MockTrackProc::new();
-    let p3 = MockTrackProc::new();
-
-    // Track p1 under ID 100.
-    tracker
-        .track(100, Arc::clone(&p1) as Arc<dyn TrackProc>)
-        .unwrap();
-    assert_eq!(p1.conn_id.load(Ordering::SeqCst), 100);
-
-    // Re-tracking the same Arc under ID 100 succeeds.
-    tracker
-        .track(100, Arc::clone(&p1) as Arc<dyn TrackProc>)
-        .unwrap();
-
-    // Tracking a different proc under the same ID 100 fails with Go's exact error text.
-    let err = tracker
-        .track(100, Arc::clone(&p2) as Arc<dyn TrackProc>)
-        .unwrap_err();
-    assert_eq!(err.to_string(), "The ID is in use: 100");
-
-    // Track p2 under 200 (mismatched ShowProcess ID) and p3 under 300 (None ShowProcess).
-    tracker
-        .track(200, Arc::clone(&p2) as Arc<dyn TrackProc>)
-        .unwrap();
-    *p2.show_id_override.lock() = Some(999);
-    tracker
-        .track(300, Arc::clone(&p3) as Arc<dyn TrackProc>)
-        .unwrap();
-    p3.hide_process.store(true, Ordering::SeqCst);
-
-    let list = tracker.get_sys_process_list();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list.get(&100).unwrap().id, 100);
-
-    // KillSysProcess sends QueryInterrupted.
-    tracker.kill_sys_process(100);
-    assert_eq!(p1.killer.signal.load(Ordering::SeqCst), QueryInterrupted);
-
-    // UnTrack clears connection_id, resets killer, and removes from list.
-    tracker.untrack(100);
-    assert_eq!(p1.conn_id.load(Ordering::SeqCst), 0);
-    assert_eq!(p1.killer.signal.load(Ordering::SeqCst), 0);
-    assert!(tracker.get_sys_process_list().is_empty());
-}
-
 #[tokio::test]
-async fn defer_fn_add_and_check_in_load_schema_loop() {
+async fn close_releases_server_id_before_signaling_exit_and_stopping_keepers() {
+    struct DropRecorder(Arc<Mutex<Vec<&'static str>>>);
+    impl Drop for DropRecorder {
+        fn drop(&mut self) {
+            self.0.lock().push("schema_loop_exited");
+        }
+    }
+
+    struct OrderedSyncer {
+        events: Arc<Mutex<Vec<&'static str>>>,
+        done_tx: watch::Sender<bool>,
+    }
+
+    impl SchemaSyncer for OrderedSyncer {
+        fn init(&self) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn recv_global_version(&self) -> BoxFuture<'_, GlobalVersionEvent> {
+            let guard = DropRecorder(Arc::clone(&self.events));
+            Box::pin(async move {
+                let _keep = guard;
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+        fn watch_global_schema_ver(&self) {}
+        fn update_self_version(
+            &self,
+            _job_id: i64,
+            _version: i64,
+        ) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn done(&self) -> watch::Receiver<bool> {
+            self.done_tx.subscribe()
+        }
+        fn restart(&self) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.events.lock().push("syncer_close");
+            })
+        }
+    }
+
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     let store = single_table_store();
+    let etcd = MemEtcd::new();
+    let server_info = ServerInfo::new("127.0.0.1".to_owned(), 4000, 10080);
+    let ddl_id = server_info.ddl_id.clone();
+    let info = InfoSyncer::new_unregistered(
+        server_info,
+        Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+        Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+        None,
+    );
+    let (done_tx, _) = watch::channel(false);
+    let syncer = Arc::new(OrderedSyncer {
+        events: Arc::clone(&events),
+        done_tx,
+    });
     let domain = Arc::new(new_domain_with_lease(
         Arc::clone(&store) as Arc<dyn Storage>,
-        Duration::from_millis(30),
+        Duration::from_secs(5),
     ));
 
-    // Direct check: past callback fires, future callback stays queued.
-    let fired_now = Arc::new(AtomicBool::new(false));
-    let fired_later = Arc::new(AtomicBool::new(false));
-    {
-        let flag = Arc::clone(&fired_now);
-        domain.add_defer_fn(
-            Box::new(move || flag.store(true, Ordering::SeqCst)),
-            Instant::now() - Duration::from_millis(1),
-        );
-    }
-    {
-        let flag = Arc::clone(&fired_later);
-        domain.add_defer_fn(
-            Box::new(move || flag.store(true, Ordering::SeqCst)),
-            Instant::now() + Duration::from_millis(25),
-        );
-    }
-    domain.check_defer_fn();
-    assert!(fired_now.load(Ordering::SeqCst));
-    assert!(!fired_later.load(Ordering::SeqCst));
+    let events_on_close = Arc::clone(&events);
+    domain.set_on_close(move || {
+        events_on_close.lock().push("on_close");
+    });
 
-    // Start load_schema_in_loop: tick invokes defer_fn.check() and fires the queued callback.
-    let syncer = SimpleMockSyncer::new();
-    domain.set_schema_syncer(syncer as Arc<dyn SchemaSyncer>);
-    domain.start_load_schema_loop(&tokio::runtime::Handle::current());
+    let events_rel = Arc::clone(&events);
+    let dom_weak = Arc::downgrade(&domain);
+    let server_id_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rel_flag = Arc::clone(&server_id_released);
+    domain
+        .init(DomainInitConfig {
+            info_syncer: Some(Arc::clone(&info)),
+            schema_syncer: Some(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>),
+            skip_register_to_dashboard: false,
+            external_registration_owner: false,
+            enable_owner_election: false,
+            acquire_server_id: Some(Arc::new(|| Box::pin(async { Ok(99) }))),
+            release_server_id: Some(Arc::new(move || {
+                let events_rel = Arc::clone(&events_rel);
+                let dom_weak = dom_weak.clone();
+                let rel_flag = Arc::clone(&rel_flag);
+                Box::pin(async move {
+                    // Sleep briefly so if exit_tx had already fired, `schema_loop_exited` would
+                    // run before this completes.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    events_rel.lock().push("release_server_id");
+                    rel_flag.store(true, Ordering::SeqCst);
+                    if let Some(d) = dom_weak.upgrade() {
+                        d.sync_server_id(0, false);
+                    }
+                })
+            })),
+        })
+        .await
+        .unwrap();
+    assert_eq!(domain.server_id(), 99);
+    assert!(
+        etcd.kv
+            .lock()
+            .contains_key(&format!("/tidb/server/info/{ddl_id}"))
+    );
 
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while !fired_later.load(Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "deferFn did not fire on tick");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    domain.start(&tokio::runtime::Handle::current()).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
     domain.close().await;
-}
 
-#[test]
-fn expired_timestamp_4pc_and_get_scope() {
-    let store = single_table_store();
-    let domain = new_domain(Arc::clone(&store) as Arc<dyn Storage>);
-
-    assert!(domain.expired_time_stamp_4pc().is_zero());
-    let (core, ok) = from_date_checked(2026, 11, 29, 12, 34, 56, 0);
-    assert!(ok);
-    let ts = new_time(core, tidb_base::mysql::TypeTimestamp, DefaultFsp);
-    domain.set_expired_time_stamp_4pc(ts);
-    assert_eq!(domain.expired_time_stamp_4pc(), ts);
-
-    assert_eq!(domain.get_scope("anything"), DefaultStatusVarScopeFlag);
-}
-
-struct MockValueStoreCtx {
-    domain: Option<Arc<dyn Any + Send + Sync>>,
-}
-
-impl ValueStoreContext for MockValueStoreCtx {
-    fn set_value(&self, _key: &'static str, _value: Arc<dyn Any + Send + Sync>) {}
-    fn value(&self, _key: &'static str) -> Option<Arc<dyn Any + Send + Sync>> {
-        None
-    }
-    fn clear_value(&self, _key: &'static str) {}
-    fn get_domain(&self) -> Option<Arc<dyn Any + Send + Sync>> {
-        self.domain.as_ref().map(Arc::clone)
-    }
-}
-
-#[test]
-fn get_domain_extracts_domain_from_value_store_context() {
-    let store = single_table_store();
-    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
-
-    let ctx_some = MockValueStoreCtx {
-        domain: Some(Arc::clone(&domain) as Arc<dyn Any + Send + Sync>),
-    };
-    let extracted = get_domain(&ctx_some).expect("should extract Domain");
-    assert!(Arc::ptr_eq(&extracted, &domain));
-
-    let ctx_none = MockValueStoreCtx { domain: None };
-    assert!(get_domain(&ctx_none).is_none());
-
-    let ctx_wrong = MockValueStoreCtx {
-        domain: Some(Arc::new(42u64)),
-    };
-    assert!(get_domain(&ctx_wrong).is_none());
+    assert!(server_id_released.load(Ordering::SeqCst));
+    assert_eq!(domain.server_id(), 0);
+    assert!(
+        !etcd
+            .kv
+            .lock()
+            .contains_key(&format!("/tidb/server/info/{ddl_id}"))
+    );
+    assert!(
+        !etcd
+            .kv
+            .lock()
+            .contains_key("/topology/tidb/127.0.0.1:4000/info")
+    );
+    let recorded = events.lock().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "release_server_id",
+            "schema_loop_exited",
+            "syncer_close",
+            "on_close"
+        ],
+        "release_server_id must complete BEFORE signaling exit_tx and shutting down keepers"
+    );
 }
 
 #[test]

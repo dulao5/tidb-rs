@@ -86,14 +86,6 @@ pub trait DomainAccessor: Send + Sync {
         schema: &tidb_parser::model::CIStr,
         table: &tidb_parser::model::CIStr,
     ) -> LatestTableByNameLookup;
-
-    /// Returns a value from the domain's synced `mysql.tidb` snapshot.
-    // glue: mysql.tidb snapshot lookup through Domain
-    fn get_tidb_table_value(&self, name: &str) -> Result<String, tidb_base::Error>;
-
-    /// Concrete implementation downcast.
-    // glue: Go type assertion of domain.Domain
-    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 /// InstancePlanCache represents the instance/node level plan cache.

@@ -61,19 +61,6 @@ pub trait LazyTxn: Send {
     fn is_pipelined(&self) -> bool;
 }
 
-/// Narrow asynchronous provider for `Domain::get_snapshot_info_schema` (`N0` interface
-/// inversion at rank 11, avoiding any dependency from `tidb-sessiontxn` on `tidb-domain`
-/// rank 12).
-// glue: N0 interface inversion for Domain.GetSnapshotInfoSchema
-pub trait SnapshotSchemaProvider: Send + Sync {
-    /// Returns the InfoSchema at `snapshot_ts`.
-    // glue: Domain.GetSnapshotInfoSchema
-    fn get_snapshot_info_schema(
-        &self,
-        snapshot_ts: u64,
-    ) -> BoxFuture<'_, Result<InfoSchemaRef, Error>>;
-}
-
 /// `sessionctx.Context`: the methods sessiontxn calls (implemented by the session, D05.3).
 pub trait SessionCtx: Send {
     // glue: interface method sessionctx.Context.GetSessionVars
@@ -105,11 +92,6 @@ pub trait SessionCtx: Send {
     /// `GetStore().GetOracle()`.
     // glue: interface method kv.Storage.GetOracle (D07.1)
     fn get_oracle(&self) -> Arc<dyn Oracle>;
-    /// `domain.GetDomain(sctx)` as a [`SnapshotSchemaProvider`] for `GetSnapshotInfoSchema`.
-    // glue: N0 interface inversion for Domain.GetSnapshotInfoSchema
-    fn snapshot_schema_provider(&self) -> Option<Arc<dyn SnapshotSchemaProvider>> {
-        None
-    }
 }
 
 /// A statement node as sessiontxn inspects it (Go `ast.StmtNode`, passed to the planner).
