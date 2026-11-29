@@ -12,7 +12,6 @@ name = "tidb-server"
 path = "src/main.rs"
 
 [dependencies]
-async-trait = { workspace = true }
 bytes = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 http-body-util = "0.1"

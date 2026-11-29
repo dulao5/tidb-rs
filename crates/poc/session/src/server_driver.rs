@@ -41,35 +41,16 @@ const MATERIALIZED_BATCH_SIZE: usize = 1024;
 
 /// Converts a PoC [`SqlError`] back into a [`tidb_base::Error`] preserving any originating
 /// Go-ported error and its code.
-/// Converts a PoC [`SqlError`] into a normalized [`tidb_base::Error`] using the registered
-/// `terror::ErrClass` that owns `err.code`, so `terror::to_sql_error` preserves exact wire codes
-/// (e.g. `1045`, `1862`, `3118`, `1235`, `1251`, `1146`).
+/// Converts a PoC [`SqlError`] into a normalized [`tidb_base::Error`] using the authoritative
+/// `terror::class_for_mysql_code` registry lookup so `terror::to_sql_error` preserves exact wire
+/// codes (`1045`, `1862`, `3118`, `1235`, `1251`, `1146`, etc.).
 pub fn sql_error_to_base(err: SqlError) -> Error {
     if let Some(src) = err.source_err {
         return src;
     }
-    let code = err.code;
-    let class = [
-        tidb_base::terror::ClassServer,
-        tidb_base::terror::ClassPrivilege,
-        tidb_base::terror::ClassExecutor,
-        tidb_base::terror::ClassSchema,
-        tidb_base::terror::ClassParser,
-        tidb_base::terror::ClassVariable,
-        tidb_base::terror::ClassExpression,
-        tidb_base::terror::ClassOptimizer,
-        tidb_base::terror::ClassDDL,
-        tidb_base::terror::ClassTable,
-        tidb_base::terror::ClassKV,
-    ]
-    .into_iter()
-    .find(|c| {
-        tidb_base::terror::ErrClassToMySQLCodes
-            .get(c)
-            .is_some_and(|codes| codes.binary_search(&(code as isize)).is_ok())
-    })
-    .unwrap_or(tidb_base::terror::ClassServer);
-    class.synthesize(code, err.message)
+    let class =
+        tidb_base::terror::class_for_mysql_code(err.code).unwrap_or(tidb_base::terror::ClassServer);
+    class.synthesize(err.code, err.message)
 }
 
 /// Converts a PoC [`ColumnDef`] to `tidb-server`'s [`Info`] metadata struct.
@@ -428,34 +409,6 @@ impl PocDriver {
     pub fn new(factory: Factory) -> Self {
         Self { factory }
     }
-
-    /// Looks up the authentication credential and matched `(auth_user, auth_host)` for
-    /// `(user, host)` through the same Go-ported privilege lookup used by `tidb-mysql-protocol`.
-    pub async fn lookup_account(
-        &self,
-        user: &str,
-        host: &str,
-    ) -> Option<tidb_mysql_protocol::auth::AccountAuth> {
-        use tidb_mysql_protocol::SessionFactory as _;
-        self.factory.lookup_account(user, host).await
-    }
-
-    /// Opens a [`PocSessionCtx`] using an already-authenticated [`ConnectionInfo`] whose
-    /// `auth_user` / `auth_host` were populated strictly from a verified [`Self::lookup_account`]
-    /// match.
-    pub fn open_authenticated_ctx(
-        &self,
-        info: &ConnectionInfo,
-    ) -> Result<Box<dyn QueryCtx>, Error> {
-        let mut session = self.factory.open_session(info).map_err(sql_error_to_base)?;
-        if let Some(router) = &mut session.router {
-            let ns = router.new_stack_mut().session_mut();
-            ns.set_collation(i32::from(info.collation))?;
-            ns.set_client_capability(info.capability);
-            ns.set_connection_id(info.connection_id);
-        }
-        Ok(Box::new(PocSessionCtx::new(session)))
-    }
 }
 
 #[async_trait]
@@ -518,6 +471,24 @@ impl PocSessionCtx {
             fallback_in_bytes: AtomicU64::new(0),
             fallback_out_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Configures `collation`, `capability`, and `conn_id` on an already-authenticated
+    /// [`Session`] (whose `open_session` + `use_db` ran during handshake) and wraps it in a
+    /// [`PocSessionCtx`].
+    pub fn from_authenticated_session(
+        mut session: Session,
+        conn_id: u64,
+        capability: u32,
+        collation: u8,
+    ) -> Result<Box<dyn QueryCtx>, Error> {
+        if let Some(router) = &mut session.router {
+            let ns = router.new_stack_mut().session_mut();
+            ns.set_collation(i32::from(collation))?;
+            ns.set_client_capability(capability);
+            ns.set_connection_id(conn_id);
+        }
+        Ok(Box::new(Self::new(session)))
     }
 
     /// Borrows the underlying [`Session`].

@@ -758,9 +758,9 @@ fn main() {
             );
             server_engine::serve(
                 listener,
-                poc_session::server_driver::PocDriver::new(factory),
+                config,
+                factory,
                 std::sync::Arc::clone(&session_mgr),
-                config.server_version.clone(),
                 pool,
                 shutdown,
             )
