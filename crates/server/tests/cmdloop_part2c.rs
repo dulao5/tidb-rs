@@ -1050,7 +1050,9 @@ async fn multi_statement_modes_and_com_set_option_and_trailing_nul() {
 // ---------------------------------------------------------------------------
 
 // Serializes tests in this binary that run COM_CHANGE_USER against the process-global
-// `instance.max_connections` config mutated by the 1040 rollback test below.
+// `instance.max_connections` config mutated by the 1040 rollback test below. Any new test
+// touching `instance.max_connections` or exercising `1040` connection-count checks must
+// acquire this lock.
 static GLOBAL_MAX_CONN_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct ResetMaxConnectionsGuard;

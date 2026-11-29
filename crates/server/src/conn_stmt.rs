@@ -426,9 +426,14 @@ impl ClientConn {
         };
 
         let row_container = CursorRowContainer::new(field_types.clone(), max_chunk_size);
-        // Set the label BEFORE attaching to `mem_root`: `Tracker::set_label` calls `detach()`,
-        // which clears `action_on_exceed` on a session root tracker (`is_root_tracker_of_sess`)
-        // for any non-MemDB child, which would otherwise silently disable `PanicOnExceed` (8175).
+        // Intentional divergence from upstream Go (go-exception — do NOT revert to match Go):
+        // Upstream Go TiDB v8.5.8 (`pkg/server/conn_stmt.go:398-399`) calls `AttachTo` before
+        // `SetLabel`. On our `vars.MemTracker`, `Tracker::set_label` calls `detach()`, which
+        // clears `action_on_exceed` on a session root tracker (`is_root_tracker_of_sess`) for
+        // any non-MemDB child. Go masks that wipe when `EnableTmpStorageOnOOM` later installs
+        // a spill action, whereas for our in-memory-only cursor OOM enforcement it would
+        // silently disable `PanicOnExceed` (error 8175). Keep `set_label(LabelForCursorFetch)`
+        // strictly before `attach_to(mem_root)`.
         let _ = row_container
             .get_mem_tracker()
             .set_label(LabelForCursorFetch);
