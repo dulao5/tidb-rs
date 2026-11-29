@@ -960,3 +960,183 @@ pub struct ReferredFKInfo {
     pub child_table: CIStr,
     pub child_fk_name: CIStr,
 }
+
+impl TableInfo {
+    /// Strictly unmarshals `TableInfo` JSON under D06.5 Part 2d policy (`D7 = (a1)`):
+    ///
+    /// - Unknown fields whose JSON value is a zero value (`null`, `0`, `0.0`, `""`, `false`, `[]`,
+    ///   `{}`) are allowed and returned in the `Vec<String>` list so callers can emit
+    ///   deduplicated warnings without breaking rolling v8.5.x patch upgrades.
+    /// - Unknown fields with non-zero JSON values fail strict decoding with a structured error
+    ///   naming the offending field(s) (even while `decode_json` still populates `self.id`,
+    ///   `self.name`, `self.version`, and `self.state` for diagnostic logging/isolation).
+    pub fn unmarshal_json_strict(&mut self, data: &[u8]) -> Result<Vec<String>, Error> {
+        let v = tidb_base::gostd::json::unmarshal_raw(data)
+            .map_err(|e| tidb_base::incompatible_metadata::strict_json_decode_err(&e))?;
+        let mut d = tidb_base::gostd::json::Decoder::new_strict_with_source(data);
+        self.decode_json(&mut d, &v);
+        check_table_info_leaf_objects_strict(&mut d, &v);
+        d.finish_strict()
+            .map_err(|e| tidb_base::incompatible_metadata::strict_json_decode_err(&e.to_string()))
+    }
+}
+
+fn find_json_member<'a>(
+    members: &'a [(String, tidb_base::gostd::json::Raw)],
+    field: &'static str,
+) -> Option<&'a tidb_base::gostd::json::Raw> {
+    if let Some((_, val)) = members.iter().find(|(k, _)| k == field) {
+        return Some(val);
+    }
+    members
+        .iter()
+        .find(|(k, _)| tidb_base::gostd::json::find_field(&[field], k).is_some())
+        .map(|(_, val)| val)
+}
+
+fn check_cistr_slice(
+    d: &mut tidb_base::gostd::json::Decoder,
+    members: &[(String, tidb_base::gostd::json::Raw)],
+    field: &'static str,
+    prefix: &[&'static str],
+) {
+    let Some(tidb_base::gostd::json::Raw::Array(elems, _)) = find_json_member(members, field)
+    else {
+        return;
+    };
+    let mut path = Vec::with_capacity(prefix.len() + 1);
+    path.extend_from_slice(prefix);
+    path.push(field);
+    for elem in elems {
+        d.check_raw_object(elem, CIStr::JSON_FIELDS, &path);
+    }
+}
+
+fn check_cistr_field(
+    d: &mut tidb_base::gostd::json::Decoder,
+    members: &[(String, tidb_base::gostd::json::Raw)],
+    field: &'static str,
+    prefix: &[&'static str],
+) {
+    let Some(val) = find_json_member(members, field) else {
+        return;
+    };
+    let mut path = Vec::with_capacity(prefix.len() + 1);
+    path.extend_from_slice(prefix);
+    path.push(field);
+    d.check_raw_object(val, CIStr::JSON_FIELDS, &path);
+}
+
+fn check_field_type_field(
+    d: &mut tidb_base::gostd::json::Decoder,
+    members: &[(String, tidb_base::gostd::json::Raw)],
+    field: &'static str,
+    prefix: &[&'static str],
+) {
+    let Some(val) = find_json_member(members, field) else {
+        return;
+    };
+    let mut path = Vec::with_capacity(prefix.len() + 1);
+    path.extend_from_slice(prefix);
+    path.push(field);
+    d.check_raw_object(val, &tidb_parser::types::FieldType::JSON_NAMES, &path);
+}
+
+fn check_partition_defs_leaf_objects(
+    d: &mut tidb_base::gostd::json::Decoder,
+    part_members: &[(String, tidb_base::gostd::json::Raw)],
+    field: &'static str,
+) {
+    let Some(tidb_base::gostd::json::Raw::Array(defs, _)) = find_json_member(part_members, field)
+    else {
+        return;
+    };
+    for def in defs {
+        if let tidb_base::gostd::json::Raw::Object(dm, _) = def {
+            check_cistr_field(d, dm, "name", &["partition", field]);
+        }
+    }
+}
+
+/// Checks nested leaf structs whose generated `decode_json` creates a local `Decoder`
+/// (`CIStr` and `FieldType`) so unknown non-zero fields inside leaf objects are also caught.
+fn check_table_info_leaf_objects_strict(
+    d: &mut tidb_base::gostd::json::Decoder,
+    v: &tidb_base::gostd::json::Raw,
+) {
+    use tidb_base::gostd::json::Raw;
+    let Raw::Object(members, _) = v else {
+        return;
+    };
+    check_cistr_field(d, members, "name", &[]);
+
+    if let Some(Raw::Array(cols, _)) = find_json_member(members, "cols") {
+        for col in cols {
+            if let Raw::Object(cm, _) = col {
+                check_cistr_field(d, cm, "name", &["cols"]);
+                check_field_type_field(d, cm, "type", &["cols"]);
+                check_field_type_field(d, cm, "changing_type", &["cols"]);
+            }
+        }
+    }
+
+    if let Some(Raw::Array(idxs, _)) = find_json_member(members, "index_info") {
+        for idx in idxs {
+            if let Raw::Object(im, _) = idx {
+                check_cistr_field(d, im, "idx_name", &["index_info"]);
+                check_cistr_field(d, im, "tbl_name", &["index_info"]);
+                for sub in ["idx_cols", "affect_column"] {
+                    if let Some(Raw::Array(icols, _)) = find_json_member(im, sub) {
+                        for ic in icols {
+                            if let Raw::Object(icm, _) = ic {
+                                check_cistr_field(d, icm, "name", &["index_info", sub]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(Raw::Array(cons, _)) = find_json_member(members, "constraint_info") {
+        for con in cons {
+            if let Raw::Object(cm, _) = con {
+                check_cistr_field(d, cm, "constraint_name", &["constraint_info"]);
+                check_cistr_field(d, cm, "tbl_name", &["constraint_info"]);
+                check_cistr_slice(d, cm, "constraint_cols", &["constraint_info"]);
+            }
+        }
+    }
+
+    if let Some(Raw::Array(fks, _)) = find_json_member(members, "fk_info") {
+        for fk in fks {
+            if let Raw::Object(fm, _) = fk {
+                check_cistr_field(d, fm, "fk_name", &["fk_info"]);
+                check_cistr_field(d, fm, "ref_schema", &["fk_info"]);
+                check_cistr_field(d, fm, "ref_table", &["fk_info"]);
+                check_cistr_slice(d, fm, "ref_cols", &["fk_info"]);
+                check_cistr_slice(d, fm, "cols", &["fk_info"]);
+            }
+        }
+    }
+
+    if let Some(Raw::Object(pm, _)) = find_json_member(members, "partition") {
+        check_cistr_slice(d, pm, "columns", &["partition"]);
+        check_cistr_slice(d, pm, "ddl_columns", &["partition"]);
+        check_partition_defs_leaf_objects(d, pm, "definitions");
+        check_partition_defs_leaf_objects(d, pm, "adding_definitions");
+        check_partition_defs_leaf_objects(d, pm, "dropping_definitions");
+    }
+
+    if let Some(Raw::Object(vm, _)) = find_json_member(members, "view") {
+        check_cistr_slice(d, vm, "view_cols", &["view"]);
+    }
+
+    if let Some(Raw::Object(sm, _)) = find_json_member(members, "stats_options") {
+        check_cistr_slice(d, sm, "column_list", &["stats_options"]);
+    }
+
+    if let Some(Raw::Object(tm, _)) = find_json_member(members, "ttl_info") {
+        check_cistr_field(d, tm, "column", &["ttl_info"]);
+    }
+}

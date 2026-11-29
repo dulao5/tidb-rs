@@ -3909,6 +3909,7 @@ dependencies = [
  "tidb-codec",
  "tidb-expression",
  "tidb-kv",
+ "tidb-metrics",
  "tidb-model",
  "tidb-parser",
  "tidb-sessionctx",

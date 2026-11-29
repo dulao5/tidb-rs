@@ -685,6 +685,8 @@ fn main() {
         let tidb_table = poc_session::TidbTable::read(&kv, &schema)
             .await
             .map_err(|e| std::io::Error::other(format!("read mysql.tidb: {e}")))?;
+        let upgrade_guard = std::sync::Arc::new(tidb_domain::UpgradeGuard::new());
+        tidb_table.observe_upgrade_guard(&upgrade_guard);
         let new_collation = tidb_table.new_collation_enabled();
         // Go: `BootstrapSession` reads mysql.tidb system_tz (failing when it is missing),
         // then the server start runs `setSystemTimeZoneVariable`.
@@ -706,8 +708,12 @@ fn main() {
         // the sysvar cache the loader keeps in step with the cluster, as Go's domain does
         // (D06.5 spec §8), in every `--new-stack` mode. Started before `SchemaSync` so
         // `tidb_gc_max_wait_time` is visible to `minstartts` reporting from the first tick.
-        let sys_vars =
-            poc_domain::SysVarSync::start(ctrl_kv.clone(), args.pd.clone(), ctrl_handle.clone());
+        let sys_vars = poc_domain::SysVarSync::start_with_guard(
+            ctrl_kv.clone(),
+            args.pd.clone(),
+            ctrl_handle.clone(),
+            Some(std::sync::Arc::clone(&upgrade_guard)),
+        );
         // Wait for the initial `mysql.global_variables` load attempt so persisted
         // `require_secure_transport` is synced into `RequireSecureTransport` BEFORE
         // `load_tls_certificates` chooses `ClientAuth` (matching Go `BootstrapSession` -> `NewServer`).
@@ -814,6 +820,7 @@ fn main() {
                 Some(std::sync::Arc::clone(&mgr) as std::sync::Arc<dyn SessionManager>);
             cfg.tidb_table = Some(sys_vars.tidb_table());
             cfg.skip_register_to_dashboard = tidb_cfg.skip_register_to_dashboard;
+            cfg.upgrade_guard = Some(std::sync::Arc::clone(&upgrade_guard));
             let sync = SchemaSync::start_on(ctrl_kv.clone(), cfg, ctrl_handle.clone())
                 .await
                 .map_err(|e| std::io::Error::other(format!("start schema sync: {e}")))?;
@@ -858,10 +865,11 @@ fn main() {
                 None,
             )
         };
-        let priv_sync = poc_domain::PrivilegeSync::start_on(
+        let priv_sync = poc_domain::PrivilegeSync::start_on_with_guard(
             ctrl_kv.clone(),
             args.pd.clone(),
             ctrl_handle.clone(),
+            Some(std::sync::Arc::clone(&upgrade_guard)),
         )
         .await
         .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
@@ -882,7 +890,8 @@ fn main() {
         .map_err(std::io::Error::other)?
         .with_sys_var_cache(std::sync::Arc::clone(sys_vars.cache()))
         .with_tidb_table(sys_vars.tidb_table())
-        .with_session_manager(std::sync::Arc::clone(&session_mgr));
+        .with_session_manager(std::sync::Arc::clone(&session_mgr))
+        .with_upgrade_guard(std::sync::Arc::clone(&upgrade_guard));
         if new_stack != poc_session::router::NewStackMode::Off {
             let mode_str = format!("{new_stack:?}");
             tidb_base::log_info!(

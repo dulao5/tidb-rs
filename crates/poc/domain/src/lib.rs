@@ -81,3 +81,7 @@ impl From<tidb_mysql_protocol::SqlError> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Serializes unit tests in this crate asserting on process-global `tidbrs_unknown_metadata`.
+#[cfg(test)]
+pub(crate) static UPGRADE_METRIC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

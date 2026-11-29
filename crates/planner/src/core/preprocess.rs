@@ -803,7 +803,9 @@ impl Preprocessor<'_> {
         match is.table_by_name(&s_name, &tidb_parser::model::CIStr::new(&tn.name.o)) {
             Ok(tbl) => Ok(tbl),
             Err(err) => {
-                if tidb_base::blocked::blocked_by(&err).is_some() {
+                if tidb_base::blocked::blocked_by(&err).is_some()
+                    || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                {
                     return Err(err);
                 }
                 if let Some(pm) = self.privilege_manager.as_deref() {

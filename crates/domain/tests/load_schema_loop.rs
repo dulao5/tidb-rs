@@ -196,6 +196,12 @@ impl SchemaSyncer for MockSchemaSyncer {
         Box::pin(async { Ok(()) })
     }
 
+    fn revoke_session(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.done_tx.lock().send_replace(true);
+        })
+    }
+
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.close_calls.fetch_add(1, Ordering::SeqCst);

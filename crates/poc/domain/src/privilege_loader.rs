@@ -25,12 +25,18 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use etcd_client::{Client as EtcdClient, ConnectOptions, WatchOptions};
 use poc_kv::{KeyRange, KvClient};
 use tidb_base::gostd::time::{Location, utc};
+use tidb_base::incompatible_metadata::is_core_systable;
 use tidb_base::mysql::{PrivilegeType, new_priv_from_column, new_priv_from_set_enum};
+use tidb_domain::{
+    SystableSource, UpgradeGuard, classify_systable_error_msg, decode_and_validate_core_systable,
+    extract_core_systable_from_error,
+};
 use tidb_meta::keys as meta_keys;
 use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
 use tidb_parser::types::FieldType;
@@ -67,6 +73,10 @@ pub struct PrivilegeSync {
 struct Inner {
     kv: KvClient,
     handle: Arc<Handle>,
+    /// Shared D06.5 Part 2d L4 core systable upgrade guard (if wired from server/sync).
+    upgrade_guard: Option<Arc<UpgradeGuard>>,
+    full_priv_incompat: AtomicBool,
+    pwd_var_incompat: AtomicBool,
     /// Serializes reloads so an older snapshot can never overwrite a newer one.
     reload_lock: tokio::sync::Mutex<()>,
     /// Notified after each watch-triggered privilege reload so the periodic timer resets.
@@ -84,7 +94,22 @@ impl PrivilegeSync {
     /// Production callers should prefer [`PrivilegeSync::start_on`] with
     /// `ControlRuntime::handle()`.
     pub async fn start(kv: KvClient, pd_endpoints: Vec<String>) -> Result<Self> {
-        Self::start_on(kv, pd_endpoints, tokio::runtime::Handle::current()).await
+        Self::start_on_with_guard(kv, pd_endpoints, tokio::runtime::Handle::current(), None).await
+    }
+
+    /// Variant of [`Self::start`] wiring a shared D06.5 Part 2d [`UpgradeGuard`].
+    pub async fn start_with_guard(
+        kv: KvClient,
+        pd_endpoints: Vec<String>,
+        upgrade_guard: Option<Arc<UpgradeGuard>>,
+    ) -> Result<Self> {
+        Self::start_on_with_guard(
+            kv,
+            pd_endpoints,
+            tokio::runtime::Handle::current(),
+            upgrade_guard,
+        )
+        .await
     }
 
     /// Performs the initial load of `mysql.*` privilege tables from TiKV (failing fast on error)
@@ -94,6 +119,16 @@ impl PrivilegeSync {
         kv: KvClient,
         pd_endpoints: Vec<String>,
         ctrl_handle: tokio::runtime::Handle,
+    ) -> Result<Self> {
+        Self::start_on_with_guard(kv, pd_endpoints, ctrl_handle, None).await
+    }
+
+    /// Variant of [`Self::start_on`] wiring a shared D06.5 Part 2d [`UpgradeGuard`].
+    pub async fn start_on_with_guard(
+        kv: KvClient,
+        pd_endpoints: Vec<String>,
+        ctrl_handle: tokio::runtime::Handle,
+        upgrade_guard: Option<Arc<UpgradeGuard>>,
     ) -> Result<Self> {
         let handle_for_tasks = ctrl_handle.clone();
         ctrl_handle
@@ -105,6 +140,9 @@ impl PrivilegeSync {
                 let inner = Arc::new(Inner {
                     kv,
                     handle,
+                    upgrade_guard,
+                    full_priv_incompat: AtomicBool::new(false),
+                    pwd_var_incompat: AtomicBool::new(false),
                     reload_lock: tokio::sync::Mutex::new(()),
                     reset_tick: Notify::new(),
                     reset_sysvar_tick: Notify::new(),
@@ -155,24 +193,55 @@ impl Inner {
 
     async fn reload(&self) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let next = load_privileges_from_kv(&self.kv).await?;
-        self.handle.replace(next);
-        Ok(())
+        let res = load_privileges_from_kv(&self.kv).await;
+        match res {
+            Ok(next) => {
+                self.handle.replace(next);
+                self.report_reload_outcome(true, &Ok(()));
+                Ok(())
+            }
+            Err(e) => {
+                let outcome = Err(e);
+                self.report_reload_outcome(true, &outcome);
+                outcome
+            }
+        }
     }
 
     /// Lightweight refresh of `@@global.default_password_lifetime` from `mysql.global_variables`,
     /// triggered by etcd `/tidb/sysvars` (`SET GLOBAL`) notifications and the 30s fallback tick.
     async fn reload_default_password_lifetime(&self) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let next = load_default_password_lifetime_from_kv(&self.kv).await?;
-        let cur = self.handle.get();
-        if cur.default_password_lifetime() == next {
-            return Ok(());
+        match load_default_password_lifetime_from_kv(&self.kv).await {
+            Ok(next) => {
+                self.report_reload_outcome(false, &Ok(()));
+                let cur = self.handle.get();
+                if cur.default_password_lifetime() == next {
+                    return Ok(());
+                }
+                let mut updated = (*cur).clone();
+                updated.set_default_password_lifetime_opt(next);
+                self.handle.replace(updated);
+                Ok(())
+            }
+            Err(e) => {
+                let outcome = Err(e);
+                self.report_reload_outcome(false, &outcome);
+                outcome
+            }
         }
-        let mut updated = (*cur).clone();
-        updated.set_default_password_lifetime_opt(next);
-        self.handle.replace(updated);
-        Ok(())
+    }
+
+    fn report_reload_outcome(&self, is_full: bool, res: &Result<()>) {
+        if let Some(guard) = &self.upgrade_guard {
+            apply_privilege_reload_outcome(
+                guard,
+                is_full,
+                &self.full_priv_incompat,
+                &self.pwd_var_incompat,
+                res,
+            );
+        }
     }
 
     async fn periodic_refresh_loop(self: Arc<Self>, tick: Duration) {
@@ -211,6 +280,17 @@ impl Inner {
                         let err_str = e.to_string();
                         tidb_base::log_warn!(
                             "periodic default_password_lifetime reload failed; keeping previous value",
+                            "error" => err_str.as_str(),
+                        );
+                    }
+                    // When an L4 privilege metadata refusal is active, also re-probe full privilege
+                    // tables every 30s so cluster rollback/repair auto-recovers promptly.
+                    if self.full_priv_incompat.load(Ordering::Acquire)
+                        && let Err(e) = self.reload().await
+                    {
+                        let err_str = e.to_string();
+                        tidb_base::log_warn!(
+                            "recovery privilege reload failed; keeping refusal active",
                             "error" => err_str.as_str(),
                         );
                     }
@@ -493,6 +573,54 @@ async fn load_mysql_table_infos(kv: &KvClient, ts: u64) -> Result<HashMap<String
     load_mysql_table_infos_filtered(kv, ts, LOADED_MYSQL_TABLES).await
 }
 
+/// Updates L4 privilege refusal state on `UpgradeGuard` without losing track of transient vs
+/// genuine metadata errors across full privilege vs lightweight `global_variables` reloads.
+pub(crate) fn apply_privilege_reload_outcome(
+    guard: &UpgradeGuard,
+    is_full: bool,
+    full_priv_incompat: &AtomicBool,
+    pwd_var_incompat: &AtomicBool,
+    res: &Result<()>,
+) {
+    match res {
+        Ok(()) => {
+            if is_full {
+                full_priv_incompat.store(false, Ordering::Release);
+            } else {
+                pwd_var_incompat.store(false, Ordering::Release);
+            }
+            if !full_priv_incompat.load(Ordering::Acquire)
+                && !pwd_var_incompat.load(Ordering::Acquire)
+            {
+                guard.clear_systable_refusal(SystableSource::Privilege);
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let tbl_name = extract_core_systable_from_error(&msg).unwrap_or(if is_full {
+                "user"
+            } else {
+                "global_variables"
+            });
+            if let Some(sys_err) = classify_systable_error_msg("mysql", tbl_name, &msg) {
+                if is_full {
+                    full_priv_incompat.store(true, Ordering::Release);
+                } else {
+                    pwd_var_incompat.store(true, Ordering::Release);
+                }
+                guard.trigger_systable_refusal(
+                    SystableSource::Privilege,
+                    "mysql",
+                    tbl_name,
+                    0,
+                    0,
+                    &sys_err.to_string(),
+                );
+            }
+        }
+    }
+}
+
 pub(crate) async fn load_mysql_table_infos_filtered(
     kv: &KvClient,
     ts: u64,
@@ -501,25 +629,45 @@ pub(crate) async fn load_mysql_table_infos_filtered(
     let prefix = meta_keys::hash_data_prefix(&meta_keys::db_key(MYSQL_DB_ID));
     let range = KeyRange::new(prefix.clone(), meta_keys::prefix_next(&prefix));
     let pairs = kv.snapshot(ts).scan_all(range).await?;
+    decode_mysql_table_infos_pairs(pairs, &prefix, wanted)
+}
+
+pub(crate) fn decode_mysql_table_infos_pairs(
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    prefix: &[u8],
+    wanted: &[&str],
+) -> Result<HashMap<String, TableInfo>> {
     let mut out = HashMap::new();
     for (k, v) in pairs {
-        let Some(field) = meta_keys::decode_hash_field(&k, &prefix) else {
+        let Some(field) = meta_keys::decode_hash_field(&k, prefix) else {
             continue;
         };
         let Some(table_id) = meta_keys::parse_table_key(&field) else {
             continue;
         };
-        if let Some(lower_name) = peek_mysql_table_lower_name(&v)
-            && !wanted.contains(&lower_name.as_str())
+        let lower_name = peek_mysql_table_lower_name(&v);
+        if let Some(lower) = lower_name.as_deref()
+            && !wanted.contains(&lower)
         {
             continue;
         }
-        let mut t = TableInfo::default();
-        t.unmarshal_json(&v).map_err(|e| {
-            Error::Other(format!(
-                "corrupted TableInfo JSON in mysql meta (table_id={table_id}): {e}"
-            ))
-        })?;
+        let check_strict = lower_name
+            .as_deref()
+            .is_none_or(|n| is_core_systable("mysql", n));
+        let t = if check_strict {
+            decode_and_validate_core_systable(&v, table_id, lower_name.as_deref())
+                .map_err(|e| Error::Other(e.to_string()))?
+        } else {
+            // Non-core `mysql.*` tables (e.g. `mysql.tidb_ddl_job`) stay lenient so unrelated
+            // extensions never trigger L4 node refusal.
+            let mut tbl = TableInfo::default();
+            tbl.unmarshal_json(&v).map_err(|e| {
+                Error::Other(format!(
+                    "corrupted TableInfo JSON in mysql meta (table_id={table_id}): {e}"
+                ))
+            })?;
+            tbl
+        };
         if t.state == StatePublic && wanted.contains(&t.name.l.as_str()) {
             out.insert(t.name.l.clone(), t);
         }
@@ -2152,6 +2300,143 @@ mod tests {
         assert!(
             broken,
             "invalid earlier case-folded duplicate key must mark broken"
+        );
+    }
+
+    #[test]
+    fn decode_mysql_table_infos_strict_json_and_non_core_ddl_job() {
+        use tidb_parser::model::CIStr;
+        let prefix = meta_keys::hash_data_prefix(&meta_keys::db_key(MYSQL_DB_ID));
+        let make_pair = |id: i64, json: String| {
+            let key = meta_keys::hash_data_key(
+                &meta_keys::db_key(MYSQL_DB_ID),
+                &meta_keys::table_key(id),
+            );
+            (key, json.into_bytes())
+        };
+        let user_tbl = TableInfo {
+            id: 3,
+            name: CIStr::new("user"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "authentication_string"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let valid_json = user_tbl.marshal_json().unwrap();
+        let zero_json = format!(
+            "{},\"future_zero_str\":\"\",\"future_zero_bool\":false}}",
+            valid_json.trim_end().strip_suffix('}').unwrap()
+        );
+        let nonzero_json = format!(
+            "{},\"future_nonzero\":true}}",
+            valid_json.trim_end().strip_suffix('}').unwrap()
+        );
+        let ddl_job_tbl = TableInfo {
+            id: 99,
+            name: CIStr::new("tidb_ddl_job"),
+            columns: Some(vec![char_col(1, 0, "job_meta")]),
+            state: StatePublic,
+            version: 6,
+            ..Default::default()
+        };
+        let ddl_job_nonzero = format!(
+            "{},\"future_ddl_feature\":42}}",
+            ddl_job_tbl
+                .marshal_json()
+                .unwrap()
+                .trim_end()
+                .strip_suffix('}')
+                .unwrap()
+        );
+
+        // Zero-value unknown field on core mysql.user + non-zero/v6 on non-core tidb_ddl_job succeed.
+        let decoded = decode_mysql_table_infos_pairs(
+            vec![make_pair(3, zero_json), make_pair(99, ddl_job_nonzero)],
+            &prefix,
+            &["user", "tidb_ddl_job"],
+        )
+        .unwrap();
+        assert!(decoded.contains_key("user"));
+        assert!(decoded.contains_key("tidb_ddl_job"));
+
+        // Non-zero unknown field on core mysql.user fails strictly.
+        let err =
+            decode_mysql_table_infos_pairs(vec![make_pair(3, nonzero_json)], &prefix, &["user"])
+                .unwrap_err();
+        assert!(err.to_string().contains("future_nonzero"), "{err}");
+
+        // TableInfo version > 5 on core mysql.user fails.
+        let mut user_v6 = user_tbl.clone();
+        user_v6.version = 6;
+        let err = decode_mysql_table_infos_pairs(
+            vec![make_pair(3, user_v6.marshal_json().unwrap())],
+            &prefix,
+            &["user"],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("TableInfo version 6"), "{err}");
+
+        // Missing required column on core mysql.user fails.
+        let mut user_missing_col = user_tbl;
+        user_missing_col.columns = Some(vec![char_col(1, 0, "Host")]);
+        let err = decode_mysql_table_infos_pairs(
+            vec![make_pair(3, user_missing_col.marshal_json().unwrap())],
+            &prefix,
+            &["user"],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("required column"), "{err}");
+    }
+
+    #[test]
+    fn privilege_reload_outcome_tracks_full_vs_lightweight_and_transient_errors() {
+        let _metric_lock = crate::UPGRADE_METRIC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let guard = UpgradeGuard::new();
+        let full_flag = AtomicBool::new(false);
+        let pwd_flag = AtomicBool::new(false);
+
+        // Transient KV error leaves UpgradeGuard admissible.
+        apply_privilege_reload_outcome(
+            &guard,
+            true,
+            &full_flag,
+            &pwd_flag,
+            &Err(Error::Other("TiKV region timeout".to_owned())),
+        );
+        assert!(!guard.is_refused());
+
+        // Genuine mysql.user schema error activates L4 refusal.
+        apply_privilege_reload_outcome(
+            &guard,
+            true,
+            &full_flag,
+            &pwd_flag,
+            &Err(Error::Other(
+                "required column 'authentication_string' missing from mysql.user".to_owned(),
+            )),
+        );
+        assert!(guard.is_refused());
+        assert_eq!(
+            tidb_metrics::unknown_metadata_get(tidb_metrics::UNKNOWN_META_SYSTABLE),
+            1
+        );
+
+        // Lightweight global_variables success MUST NOT clear active full-privilege refusal.
+        apply_privilege_reload_outcome(&guard, false, &full_flag, &pwd_flag, &Ok(()));
+        assert!(guard.is_refused());
+
+        // Full privilege reload success clears L4 refusal cleanly.
+        apply_privilege_reload_outcome(&guard, true, &full_flag, &pwd_flag, &Ok(()));
+        assert!(!guard.is_refused());
+        assert_eq!(
+            tidb_metrics::unknown_metadata_get(tidb_metrics::UNKNOWN_META_SYSTABLE),
+            0
         );
     }
 }

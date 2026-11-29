@@ -103,7 +103,9 @@ pub fn plan_cache_preprocess(
                 let tbl_by_name = is
                     .table_by_name(&stmt.db_name[i], &stmt.tbls[i].name)
                     .map_err(|err| {
-                        if blocked_by(&err).is_some() {
+                        if blocked_by(&err).is_some()
+                            || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+                        {
                             return err;
                         }
                         schema_change_caused_error(&err)
@@ -127,6 +129,7 @@ pub fn plan_cache_preprocess(
                 // A boundary stub or SIEVE-miss sentinel stops the statement (the PoC or async
                 // warm-up retry handles it) instead of being logged like Go's errors (D13.1 spec §3.3).
                 if blocked_by(&err).is_some()
+                    || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
                     || crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
                 {
                     return Err(err);

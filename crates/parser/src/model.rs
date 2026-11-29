@@ -242,6 +242,9 @@ pub struct CIStr {
 }
 
 impl CIStr {
+    /// The encoding/json field names of `CIStr`.
+    pub const JSON_FIELDS: &'static [&'static str] = &["O", "L"];
+
     /// String implements fmt.Stringer interface.
     // go: CIStr.String L1 [M-NAME]
     pub fn to_string(&self) -> &str {

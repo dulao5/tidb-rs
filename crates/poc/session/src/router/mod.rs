@@ -47,6 +47,7 @@ pub mod trace;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tidb_base::Error;
@@ -466,6 +467,8 @@ pub struct Router {
     poc_warnings_stale: bool,
     /// The connection's id, for the route trace ([`trace`]).
     conn_id: u64,
+    /// Shared D06.5 Part 2d L2/L4 node-level refusal admission gate.
+    upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
 }
 
 /// A new-stack error as the client sees it: the code, SQLSTATE and message Go's
@@ -648,6 +651,7 @@ impl Router {
             stmt_ended: false,
             poc_warnings_stale: false,
             conn_id: 0,
+            upgrade_guard: None,
         };
         r.ensure_globals();
         let names = [tidb_sql::ir::SetAssignment::Names {
@@ -714,6 +718,19 @@ impl Router {
     pub fn set_connection_id(&mut self, id: u64) {
         self.conn_id = id;
         self.new.session_mut().vars_mut().connection_id = id;
+    }
+
+    /// Installs the shared D06.5 Part 2d [`tidb_domain::UpgradeGuard`] for statement admission.
+    pub fn set_upgrade_guard(&mut self, guard: Option<Arc<tidb_domain::UpgradeGuard>>) {
+        self.upgrade_guard = guard;
+    }
+
+    /// Checks whether the node is currently refusing admission due to L2/L4 incompatible metadata.
+    fn check_admission(&self) -> Result<(), Error> {
+        if let Some(guard) = &self.upgrade_guard {
+            guard.check_admission()?;
+        }
+        Ok(())
     }
 
     /// A routing decision: `tidbrs_route_total{engine, reason}` and the route trace.
@@ -921,6 +938,10 @@ impl Router {
         self.ensure_globals();
         self.cursor = false;
         poc.begin_command();
+        if let Err(err) = self.check_admission() {
+            self.end_of_command(poc);
+            return StreamingOutcome::Error(err);
+        }
         let sql = stmt.raw_sql;
         match self
             .query_parsed_core(poc, *stmt.node, &sql, parse, true)
@@ -1403,6 +1424,9 @@ impl Router {
     ) -> Result<Response, SqlError> {
         self.cursor = false;
         poc.begin_command();
+        if let Err(err) = self.check_admission() {
+            return self.fail(poc, sql_error(&err));
+        }
         let opts = self.parse_options();
         let start = Instant::now();
         let stmt = match tidb_sql::ir::parse_one_with(sql, &opts) {
@@ -1471,6 +1495,10 @@ impl Router {
         stmt_id: u32,
         sql: &str,
     ) -> Result<PreparedInfo, SqlError> {
+        if let Err(err) = self.check_admission() {
+            poc.clear_warnings();
+            return Err(sql_error(&err));
+        }
         let opts = self.parse_options();
         let stmt = tidb_sql::ir::parse_one_with(sql, &opts)?;
         // A write in the PoC's read-only transaction (D05.4 spec §6.2): 1792 at PREPARE, since
@@ -1577,7 +1605,7 @@ impl Router {
             // The decision is synchronous: load the statement's tables first, as the new
             // session does before planning.
             let load = tidb_session::session::load_stmt_tables(self.new.session().sctx(), stmt);
-            load.await;
+            load.await.map_err(|e| sql_error(&e))?;
         }
         self.decide_cacheability(with_is, stmt)
     }
@@ -1633,6 +1661,9 @@ impl Router {
         params: Vec<Param>,
     ) -> Result<Response, SqlError> {
         let raw = std::mem::take(&mut self.raw_params);
+        if let Err(err) = self.check_admission() {
+            return self.fail(poc, sql_error(&err));
+        }
         let owner = self.owners.get(&stmt_id).cloned();
         let result = match owner {
             // Unknown here: the PoC reports Go's error for an unknown statement.

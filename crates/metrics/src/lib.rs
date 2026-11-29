@@ -748,6 +748,9 @@ fn register_all() {
     LazyLock::force(&STATEMENT_TOTAL);
     LazyLock::force(&DISTSQL_QUERY);
     LazyLock::force(&DISTSQL_PARTIAL_NUM);
+    for kind in UNKNOWN_META_KINDS {
+        UNKNOWN_METADATA.with_label_values(&[kind]);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -789,6 +792,47 @@ static SYSVAR_CACHE_LOADED: LazyLock<IntGauge> = LazyLock::new(|| {
 /// The sysvar cache was built (`true`) or not yet (`false`).
 pub fn sysvar_cache_loaded(loaded: bool) {
     SYSVAR_CACHE_LOADED.set(i64::from(loaded));
+}
+
+/// Labels for `tidbrs_unknown_metadata{kind}` (D06.5 Part 2d mixed-cluster rolling upgrade).
+pub const UNKNOWN_META_BOOTSTRAP: &str = "bootstrap";
+pub const UNKNOWN_META_PEER: &str = "peer";
+pub const UNKNOWN_META_DIFF: &str = "diff";
+pub const UNKNOWN_META_TABLE: &str = "table";
+pub const UNKNOWN_META_SYSTABLE: &str = "systable";
+pub const UNKNOWN_META_KINDS: [&str; 5] = [
+    UNKNOWN_META_BOOTSTRAP,
+    UNKNOWN_META_PEER,
+    UNKNOWN_META_DIFF,
+    UNKNOWN_META_TABLE,
+    UNKNOWN_META_SYSTABLE,
+];
+
+/// `tidbrs_unknown_metadata{kind}`: 1 when newer incompatible cluster metadata is active for
+/// `bootstrap` | `peer` | `diff` | `systable`, or count of currently incompatible tables for
+/// `kind="table"`.
+static UNKNOWN_METADATA: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "unknown_metadata",
+                "Status (0/1) or incompatible table count (kind=\"table\") of newer cluster metadata.",
+            )
+            .namespace("tidbrs"),
+            &["kind"],
+        )
+        .expect("valid metric"),
+    )
+});
+
+/// Sets `tidbrs_unknown_metadata{kind}` (0/1 for global/node layers, count for `kind="table"`).
+pub fn unknown_metadata_set(kind: &str, value: i64) {
+    UNKNOWN_METADATA.with_label_values(&[kind]).set(value);
+}
+
+/// Reads the current value of `tidbrs_unknown_metadata{kind}`.
+pub fn unknown_metadata_get(kind: &str) -> i64 {
+    UNKNOWN_METADATA.with_label_values(&[kind]).get()
 }
 
 /// Every registered metric in Go's text format (the body of `GET /metrics`).

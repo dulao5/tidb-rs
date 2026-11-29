@@ -34,11 +34,15 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
+use tidb_base::incompatible_metadata::{
+    IncompatibleMetadataKind, incompatible_metadata_kind, is_core_systable,
+    is_incompatible_metadata, is_strict_json_metadata_error, unknown_schema_diff_action,
+};
 use tidb_infoschema::autoid::Requirement;
 use tidb_infoschema::builder::{
     convert_charset_collate_to_lower_case_if_need, convert_old_version_utf8_to_utf8mb4_if_need,
 };
-use tidb_infoschema::infoschema_v2::is_special_db;
+use tidb_infoschema::infoschema_v2::{IncompatibleTableEntry, is_special_db};
 use tidb_infoschema::meta::{self, Mutator};
 use tidb_infoschema::{InfoCache, InfoSchemaV2, new_builder, new_cache, new_data};
 use tidb_kv::kv::{Snapshot, Storage};
@@ -57,6 +61,9 @@ use tokio::task::JoinHandle;
 use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
 use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
+use crate::upgrade_guard::{
+    SystableSource, UpgradeGuard, classify_systable_error, validate_core_systable_schema,
+};
 
 /// Default server ID for standalone deployment (`serverIDForStandalone` in Go `domain.go:1380`).
 const SERVER_ID_FOR_STANDALONE: u64 = 1;
@@ -153,6 +160,56 @@ pub struct ReloadResult {
 /// in-flight statement drain before advancing `/tidb/ddl/all_schema_versions/<ddl_id>`.
 pub type SelfVersionGate = Arc<dyn Fn(i64) -> bool + Send + Sync>;
 
+#[derive(Clone, Debug)]
+struct StrictSystableFailure {
+    table: String,
+    table_id: i64,
+    table_version: u16,
+    detail: String,
+}
+
+#[derive(Default)]
+struct StrictScanReport {
+    incompatible: Mutex<Vec<IncompatibleTableEntry>>,
+    systable_error: Mutex<Option<StrictSystableFailure>>,
+}
+
+impl StrictScanReport {
+    // glue: D06.5 Part 2d L4 strict scan failure recorder
+    fn record_systable_failure(
+        &self,
+        table: String,
+        table_id: i64,
+        table_version: u16,
+        detail: String,
+    ) {
+        let mut slot = self.systable_error.lock();
+        if slot.is_none() {
+            *slot = Some(StrictSystableFailure {
+                table,
+                table_id,
+                table_version,
+                detail,
+            });
+        }
+    }
+}
+
+enum DiffLoadFailure {
+    UnknownDiff {
+        action_type: i64,
+        schema_version: i64,
+    },
+    Other(Error),
+}
+
+impl From<Error> for DiffLoadFailure {
+    // glue: Error to DiffLoadFailure conversion
+    fn from(err: Error) -> Self {
+        Self::Other(err)
+    }
+}
+
 /// Domain represents a storage space. Different domains can use the same database name.
 /// Multiple domains can be used in parallel without synchronization.
 pub struct Domain {
@@ -202,6 +259,12 @@ pub struct Domain {
         std::sync::OnceLock<Arc<dyn tidb_sessionctx::context::InstancePlanCache>>,
     /// Whether the blocked schema ts lookup was logged (`report_schema_ts_blocked`).
     schema_ts_blocked_reported: AtomicBool,
+    /// Shared L1–L4 mixed-cluster rolling upgrade protection guard (D06.5 Part 2d).
+    upgrade_guard: Arc<UpgradeGuard>,
+    /// Forces the next live `load_info_schema` to run unified Strict Full Reload (e.g., on `Syncer::Restart`).
+    force_strict_full_reload: AtomicBool,
+    /// Tracks whether active `InfoSyncer`/`SchemaSyncer` leases were revoked due to node refusal.
+    sessions_revoked_by_refusal: AtomicBool,
 }
 
 /// `NewDomain`: constructs a [`Domain`] with the default 15 s schema lease
@@ -214,6 +277,16 @@ pub fn new_domain(store: Arc<dyn Storage>) -> Domain {
 /// Constructs a [`Domain`] with an explicit schema lease duration.
 // glue: NewDomain with explicit schema lease
 pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) -> Domain {
+    new_domain_with_lease_and_guard(store, schema_lease, Arc::new(UpgradeGuard::new()))
+}
+
+/// Constructs a [`Domain`] with an explicit schema lease duration and shared [`UpgradeGuard`].
+// glue: NewDomain with explicit schema lease and shared UpgradeGuard
+pub fn new_domain_with_lease_and_guard(
+    store: Arc<dyn Storage>,
+    schema_lease: Duration,
+    upgrade_guard: Arc<UpgradeGuard>,
+) -> Domain {
     let capacity = SchemaVersionCacheLimit.load(Ordering::SeqCst).max(0) as usize;
     let requirement: Arc<dyn Requirement> = Arc::new(StoreRequirement(Arc::clone(&store)));
     let info_cache = Arc::new(new_cache(Some(Arc::clone(&requirement)), capacity));
@@ -252,6 +325,9 @@ pub fn new_domain_with_lease(store: Arc<dyn Storage>, schema_lease: Duration) ->
         m: tokio::sync::Mutex::new(()),
         instance_plan_cache: std::sync::OnceLock::new(),
         schema_ts_blocked_reported: AtomicBool::new(false),
+        upgrade_guard,
+        force_strict_full_reload: AtomicBool::new(false),
+        sessions_revoked_by_refusal: AtomicBool::new(false),
     }
 }
 
@@ -318,6 +394,93 @@ impl Domain {
     // glue: accessor for Go field Domain.SchemaValidator
     pub fn schema_validator(&self) -> &Arc<SchemaValidator> {
         &self.schema_validator
+    }
+
+    /// Returns this domain's shared [`UpgradeGuard`] (D06.5 Part 2d L1–L4 protection).
+    // glue: D06.5 Part 2d UpgradeGuard accessor
+    pub fn upgrade_guard(&self) -> &Arc<UpgradeGuard> {
+        &self.upgrade_guard
+    }
+
+    /// Returns `true` when L2 or L4 node-level refusal is active on this domain.
+    // glue: D06.5 Part 2d node refusal state check
+    pub fn is_node_refused(&self) -> bool {
+        self.upgrade_guard.is_refused()
+    }
+
+    /// Returns the active `1105 (HY000)` node-level refusal error, if any.
+    // glue: D06.5 Part 2d node refusal error accessor
+    pub fn node_refusal_error(&self) -> Option<Error> {
+        self.upgrade_guard.refusal_error()
+    }
+
+    /// Returns the explicit `1105 (HY000)` Layer 3 incompatible table error for `db.table`, if any.
+    // glue: D06.5 Part 2d L3 incompatible table lookup by name
+    pub fn incompatible_table_error_by_name(&self, db: &str, table: &str) -> Option<Error> {
+        self.info_schema()
+            .and_then(|is| is.data().incompatible_error_by_name(db, table))
+    }
+
+    /// Marks that the schema syncer restarted so the next live reload runs a unified strict
+    /// full reload (D06.5 Part 2d L2).
+    // glue: D06.5 Part 2d Syncer::Restart strict full reload trigger
+    pub fn mark_syncer_restarted(&self) {
+        self.force_strict_full_reload.store(true, Ordering::Release);
+    }
+
+    /// Stops schema validation and revokes BOTH `/tidb/server/info/<ddl_id>` and syncer etcd
+    /// sessions upon L2/L4 node-level refusal so cluster DDL owners never stall on this node.
+    // glue: D06.5 Part 2d dual-lease revocation on node refusal
+    pub async fn revoke_sessions_for_refusal(&self) {
+        self.schema_validator.stop();
+        self.sessions_revoked_by_refusal
+            .store(true, Ordering::Release);
+        if let Some(info) = self.info_syncer() {
+            info.revoke_lease_for_refusal().await;
+        }
+        if let Some(syncer) = self.schema_syncer() {
+            syncer.revoke_session().await;
+        }
+    }
+
+    /// Re-establishes syncer/info sessions and restarts the validator once all node-level
+    /// refusals have cleared after recovery.
+    // glue: D06.5 Part 2d post-refusal session recovery helper
+    async fn recover_sessions_after_refusal(&self, new_ver: Option<i64>) {
+        if self.is_node_refused() {
+            return;
+        }
+        if !self
+            .sessions_revoked_by_refusal
+            .swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Some(syncer) = self.schema_syncer()
+            && *syncer.done().borrow()
+        {
+            if let Err(err) = syncer.restart().await {
+                self.sessions_revoked_by_refusal
+                    .store(true, Ordering::Release);
+                tidb_base::log_error!(
+                    "reload schema in loop, schema syncer restart failed",
+                    "error" => &err,
+                );
+                return;
+            }
+            if let Some(ver) = new_ver
+                && ver > 0
+            {
+                let _ = syncer.update_self_version(0, ver).await;
+            }
+        }
+        if let Some(info) = self.info_syncer()
+            && let Err(err) = info.restart_if_done().await
+        {
+            tidb_base::log_error!("server info syncer restart failed", "error" => &err);
+        }
+        self.schema_validator.restart();
+        tidb_base::log_info!("schema syncer restarted");
     }
 
     /// Registers the callback invoked on `ActionFlashbackCluster` to kill non-flashback
@@ -438,7 +601,16 @@ impl Domain {
             tidb_kv::option::TiKVClientReadTimeout,
             Box::new(3000u64), // 3000ms.
         );
-        let m = meta::new_reader(snapshot);
+        let m = meta::new_reader(snapshot).with_strict_meta_decode(true);
+        if !is_snapshot {
+            if let (ver, Ok(())) = m.get_bootstrap_version().await {
+                self.upgrade_guard
+                    .observe_meta_bootstrap_version_if_set(ver);
+            }
+            if let Some(ver) = self.tidb_table().read().get("tidb_server_version").cloned() {
+                self.upgrade_guard.observe_bootstrap_version(&ver);
+            }
+        }
         let needed_schema_version = m.get_schema_version_with_non_empty_diff().await?;
         // fetch the commit timestamp of the schema diff
         let schema_ts = match self
@@ -477,7 +649,14 @@ impl Domain {
         }
         let (_use_v2, is_v1_v2_switch) =
             should_use_v2(enable_v2, old_info_schema.as_deref(), is_snapshot);
-        if let Some(is) = self.info_cache.get_by_version(needed_schema_version) {
+        let restart_forced =
+            !is_snapshot && self.force_strict_full_reload.swap(false, Ordering::AcqRel);
+        let currently_refused = !is_snapshot && self.is_node_refused();
+        if !restart_forced
+            && !currently_refused
+            && current_schema_version != 0
+            && let Some(is) = self.info_cache.get_by_version(needed_schema_version)
+        {
             // Copy the infoschema V2 instance and update its ts.
             // For example, the DDL run 30 minutes ago, GC happened 10 minutes ago. If we use
             // that infoschema it would get error "GC life time is shorter than transaction
@@ -499,8 +678,11 @@ impl Domain {
         // 2. It is newer than the current one, so it will be "the current one" after this function call.
         // 3. There are less 100 diffs.
         // 4. No regenerated schema diff.
+        let mut unknown_diff_trigger: Option<(i64, i64)> = None;
         let start_time = Instant::now();
         if !is_v1_v2_switch
+            && !restart_forced
+            && !currently_refused
             && current_schema_version != 0
             && needed_schema_version > current_schema_version
             && needed_schema_version - current_schema_version
@@ -527,30 +709,172 @@ impl Domain {
                     );
                     return Ok((is, false, current_schema_version, Some(related_changes)));
                 }
-                // We can fall back to full load, don't need to return the error.
-                Err(e) => tidb_base::log_error!("failed to load schema diff", "error" => &e),
+                Err(DiffLoadFailure::UnknownDiff {
+                    action_type,
+                    schema_version,
+                }) => {
+                    // D06.5 Part 2d L2: NEVER silently fall back to lenient reload on an unknown
+                    // diff type. Run unified Strict Full Reload (L3 + L4) to determine whether the
+                    // incompatible object is already gone (self-heal) or node refusal is required.
+                    unknown_diff_trigger = Some((action_type, schema_version));
+                }
+                // Non-unknown diff load failure: fall through to strict full reload.
+                Err(DiffLoadFailure::Other(e)) => {
+                    tidb_base::log_error!("failed to load schema diff", "error" => &e);
+                }
             }
         }
 
         // log-skip: pkg/domain/domain.go:375 failpoint mock-load-schema-long-time not ported
-        // full load.
-        let schemas = self.fetch_all_schemas_with_tables(&m).await?;
-        let policies = self.fetch_policies(&m).await?;
-        let resource_groups = self.fetch_resource_groups(&m).await?;
+        // Unified Strict Full Reload (live loads collect L3/L4 results; snapshots stay isolated).
+        if is_snapshot {
+            let schemas = self.fetch_all_schemas_with_tables(&m).await?;
+            let policies = self.fetch_policies(&m).await?;
+            let resource_groups = self.fetch_resource_groups(&m).await?;
+            let data = new_data();
+            let mut builder = new_builder(Some(Arc::clone(&self.requirement)), None, data);
+            builder.set_refuse_unknown_actions(true);
+            builder
+                .init_with_db_infos(schemas, policies, resource_groups, needed_schema_version)
+                .await?;
+            let is = Arc::new(builder.build(start_ts).await);
+            self.info_cache.insert(Arc::clone(&is), schema_ts);
+            return Ok((is, false, current_schema_version, None));
+        }
 
-        let data = if is_snapshot {
-            // Use a NewData() to avoid adding the snapshot schema to the infoschema history.
-            // Not adding snapshot schema to history can avoid such cases (see Go).
-            new_data()
-        } else {
-            Arc::clone(&self.info_cache.data)
+        self.load_info_schema_strict(
+            &m,
+            needed_schema_version,
+            current_schema_version,
+            start_ts,
+            schema_ts,
+            start_time,
+            unknown_diff_trigger,
+        )
+        .await
+    }
+
+    /// Unified Strict Full Reload shared across L2 unknown DDL diff, cold start `Init`,
+    /// `Syncer::Restart`, `gap >= 10000`, and refusal recovery probes (D06.5 Part 2d).
+    // go-part: Domain.loadInfoSchema
+    #[allow(clippy::too_many_arguments)]
+    async fn load_info_schema_strict(
+        &self,
+        m: &Mutator,
+        needed_schema_version: i64,
+        current_schema_version: i64,
+        start_ts: u64,
+        schema_ts: u64,
+        start_time: Instant,
+        unknown_diff_trigger: Option<(i64, i64)>,
+    ) -> Result<LoadResult, Error> {
+        let report = StrictScanReport::default();
+        let schemas = match self
+            .fetch_all_schemas_with_tables_with_report(m, Some(&report))
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some((diff_type, diff_ver)) = unknown_diff_trigger {
+                    return Err(self.upgrade_guard.trigger_diff_refusal(diff_type, diff_ver));
+                }
+                if (is_incompatible_metadata(&err) || is_strict_json_metadata_error(&err))
+                    && let Some(sys_err) = classify_systable_error("mysql", "user", &err)
+                {
+                    return Err(self.upgrade_guard.trigger_systable_refusal(
+                        SystableSource::Schema,
+                        "mysql",
+                        "(unknown)",
+                        0,
+                        0,
+                        &sys_err.to_string(),
+                    ));
+                }
+                return Err(err);
+            }
         };
-        // sysFacHack (the DDL's session factory): tidb-rs runs no DDL.
-        let mut builder = new_builder(Some(Arc::clone(&self.requirement)), None, data);
-        builder
+
+        let systable_fail = report.systable_error.lock().take();
+        let l3_entries = std::mem::take(&mut *report.incompatible.lock());
+
+        if let Some((diff_type, diff_ver)) = unknown_diff_trigger {
+            if systable_fail.is_some() || !l3_entries.is_empty() {
+                return Err(self.upgrade_guard.trigger_diff_refusal(diff_type, diff_ver));
+            }
+            tidb_base::log_warn!(
+                "skipping historical unknown schema diff after strict full reload",
+                "diffType" => diff_type,
+                "schemaVersion" => diff_ver,
+            );
+        }
+
+        if let Some(fail) = systable_fail {
+            return Err(self.upgrade_guard.trigger_systable_refusal(
+                SystableSource::Schema,
+                "mysql",
+                &fail.table,
+                fail.table_id,
+                fail.table_version,
+                &fail.detail,
+            ));
+        }
+
+        if !l3_entries.is_empty() && self.upgrade_guard.has_diff_refusal() {
+            let err = self
+                .upgrade_guard
+                .refusal_error()
+                .unwrap_or_else(|| tidb_base::incompatible_metadata::unknown_schema_diff_err(0));
+            return Err(err);
+        }
+
+        let policies = match self.fetch_policies(m).await {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some((diff_type, diff_ver)) = unknown_diff_trigger {
+                    return Err(self.upgrade_guard.trigger_diff_refusal(diff_type, diff_ver));
+                }
+                return Err(err);
+            }
+        };
+        let resource_groups = match self.fetch_resource_groups(m).await {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some((diff_type, diff_ver)) = unknown_diff_trigger {
+                    return Err(self.upgrade_guard.trigger_diff_refusal(diff_type, diff_ver));
+                }
+                return Err(err);
+            }
+        };
+
+        let data = Arc::clone(&self.info_cache.data);
+        let mut builder = new_builder(Some(Arc::clone(&self.requirement)), None, Arc::clone(&data));
+        builder.set_refuse_unknown_actions(true);
+        if let Err(err) = builder
             .init_with_db_infos(schemas, policies, resource_groups, needed_schema_version)
-            .await?;
+            .await
+        {
+            if let Some((diff_type, diff_ver)) = unknown_diff_trigger {
+                return Err(self.upgrade_guard.trigger_diff_refusal(diff_type, diff_ver));
+            }
+            if incompatible_metadata_kind(&err) == Some(IncompatibleMetadataKind::SysTable) {
+                return Err(self.upgrade_guard.trigger_systable_refusal(
+                    SystableSource::Schema,
+                    "mysql",
+                    "(core systable)",
+                    0,
+                    0,
+                    &err.to_string(),
+                ));
+            }
+            return Err(err);
+        }
+
         let is = Arc::new(builder.build(start_ts).await);
+        data.replace_incompatible_tables(l3_entries);
+        self.upgrade_guard.clear_diff_refusal();
+        self.upgrade_guard
+            .clear_systable_refusal(SystableSource::Schema);
+
         tidb_base::log_info!(
             "full load InfoSchema success",
             "isV2" => true,
@@ -618,18 +942,34 @@ impl Domain {
     /// are futures polled together (the meta reads are the I/O).
     // go: Domain.fetchAllSchemasWithTables L2 (schemaFilter is off; the groups are joined futures)
     async fn fetch_all_schemas_with_tables(&self, m: &Mutator) -> Result<Vec<DBInfo>, Error> {
+        self.fetch_all_schemas_with_tables_with_report(m, None)
+            .await
+    }
+
+    // glue: D06.5 Part 2d strict-aware fetchAllSchemasWithTables shared by strict and snapshot loads
+    async fn fetch_all_schemas_with_tables_with_report(
+        &self,
+        m: &Mutator,
+        report: Option<&StrictScanReport>,
+    ) -> Result<Vec<DBInfo>, Error> {
         let all_schemas = m.list_databases().await?;
         if all_schemas.is_empty() {
             return Ok(Vec::new());
         }
 
         let splitted_schemas = self.split_for_concurrent_fetch(all_schemas);
-        let fetched = futures::future::try_join_all(
-            splitted_schemas
-                .into_iter()
-                .map(|schemas| self.fetch_schemas_with_tables(schemas, m)),
-        )
-        .await?;
+        let fetched =
+            futures::future::try_join_all(splitted_schemas.into_iter().map(
+                |schemas| match report {
+                    Some(rep) => futures::future::Either::Left(
+                        self.fetch_schemas_with_tables_with_report(schemas, m, Some(rep)),
+                    ),
+                    None => {
+                        futures::future::Either::Right(self.fetch_schemas_with_tables(schemas, m))
+                    }
+                },
+            ))
+            .await?;
         Ok(fetched.into_iter().flatten().collect())
     }
 
@@ -657,13 +997,74 @@ impl Domain {
     // go: Domain.fetchSchemasWithTables L2 (always the v2 fetch; repair mode is off)
     async fn fetch_schemas_with_tables(
         &self,
+        schemas: Vec<DBInfo>,
+        m: &Mutator,
+    ) -> Result<Vec<DBInfo>, Error> {
+        self.fetch_schemas_with_tables_with_report(schemas, m, None)
+            .await
+    }
+
+    // glue: D06.5 Part 2d strict-aware fetchSchemasWithTables collecting L3 and L4 diagnostics
+    async fn fetch_schemas_with_tables_with_report(
+        &self,
         mut schemas: Vec<DBInfo>,
         m: &Mutator,
+        report: Option<&StrictScanReport>,
     ) -> Result<Vec<DBInfo>, Error> {
         let treat_old_utf8 =
             tidb_base::config::get_global_config().treat_old_version_utf8_as_utf8mb4;
         for di in &mut schemas {
-            let mut tables = if !is_special_db(&di.name.l) {
+            let mut tables = if let Some(rep) = report {
+                let is_special = is_special_db(&di.name.l);
+                let is_mysql = di.name.l == "mysql";
+                let scan = m
+                    .scan_db_tables_strict(di.id, &di.name.o, is_special || is_mysql)
+                    .await?;
+                for inc in scan.incompatible {
+                    if is_mysql
+                        && (is_core_systable("mysql", &inc.table_name.l)
+                            || inc.table_name.l.starts_with("(table id "))
+                    {
+                        rep.record_systable_failure(
+                            inc.table_name.o.clone(),
+                            inc.table_id,
+                            inc.table_info.version,
+                            inc.error.to_string(),
+                        );
+                    } else {
+                        rep.incompatible.lock().push(IncompatibleTableEntry {
+                            table_id: inc.table_id,
+                            db_name: di.name.l.clone(),
+                            table_name: inc.table_name.l,
+                            version: inc.table_info.version,
+                            error: inc.error.to_string(),
+                        });
+                    }
+                }
+                if is_mysql {
+                    for t in &scan.extra_checked_tables {
+                        if let Err(err) = validate_core_systable_schema(t) {
+                            rep.record_systable_failure(
+                                t.name.o.clone(),
+                                t.id,
+                                t.version,
+                                err.to_string(),
+                            );
+                        }
+                    }
+                }
+                if is_special {
+                    scan.extra_checked_tables
+                } else {
+                    di.table_name2_id = Some(
+                        scan.name2_id
+                            .into_iter()
+                            .map(|(k, v)| (String::from_utf8_lossy(&k).into_owned(), v))
+                            .collect(),
+                    );
+                    scan.must_load_tables
+                }
+            } else if !is_special_db(&di.name.l) {
                 let (name2_id, special_table_infos, err) = m
                     .get_all_name_to_id_and_the_must_loaded_table_info(di.id)
                     .await;
@@ -705,12 +1106,12 @@ impl Domain {
         mut used_version: i64,
         new_version: i64,
         start_ts: u64,
-    ) -> Result<(InfoSchemaV2, RelatedSchemaChange, Vec<String>), Error> {
+    ) -> Result<(InfoSchemaV2, RelatedSchemaChange, Vec<String>), DiffLoadFailure> {
         let mut diffs: Vec<SchemaDiff> = Vec::new();
         while used_version < new_version {
             used_version += 1;
             let (diff, err) = m.get_schema_diff(used_version).await;
-            err?;
+            err.map_err(DiffLoadFailure::Other)?;
             let Some(diff) = diff else {
                 // Empty diff means the txn of generating schema version is committed, but the txn of `runDDLJob` is not or fail.
                 // It is safe to skip the empty diff because the infoschema is new enough and consistent.
@@ -729,24 +1130,40 @@ impl Domain {
             None,
             Arc::clone(&self.info_cache.data),
         );
-        let latest = self
-            .info_cache
-            .get_latest()
-            .ok_or_else(|| tidb_base::errors::new("no InfoSchema to apply the schema diffs to"))?;
-        builder.init_with_old_info_schema(&latest)?;
+        let latest = self.info_cache.get_latest().ok_or_else(|| {
+            DiffLoadFailure::Other(tidb_base::errors::new(
+                "no InfoSchema to apply the schema diffs to",
+            ))
+        })?;
+        builder
+            .init_with_old_info_schema(&latest)
+            .map_err(DiffLoadFailure::Other)?;
 
         builder = builder.with_store(Arc::clone(&self.store));
         builder.set_delta_update_bundles();
+        // D06.5 Part 2d L2: explicitly reject unknown DDL action types instead of Go's default branch.
+        builder.set_refuse_unknown_actions(true);
         let mut phy_tbl_ids = Vec::with_capacity(diffs.len());
         let mut actions = Vec::with_capacity(diffs.len());
         let mut diff_types = Vec::with_capacity(diffs.len());
         for diff in &diffs {
             if diff.regenerate_schema_map {
-                return Err(tidb_base::errors::new(
+                return Err(DiffLoadFailure::Other(tidb_base::errors::new(
                     "Meets a schema diff with RegenerateSchemaMap flag",
-                ));
+                )));
             }
-            let ids = builder.apply_diff(m, diff).await?;
+            let ids = match builder.apply_diff(m, diff).await {
+                Ok(ids) => ids,
+                Err(err) => {
+                    if let Some(action_type) = unknown_schema_diff_action(&err) {
+                        return Err(DiffLoadFailure::UnknownDiff {
+                            action_type,
+                            schema_version: diff.version,
+                        });
+                    }
+                    return Err(DiffLoadFailure::Other(err));
+                }
+            };
             if can_skip_schema_checker_ddl(diff.type_) {
                 continue;
             }
@@ -756,6 +1173,32 @@ impl Domain {
         }
 
         let is = builder.build(start_ts).await;
+        // Validate any updated L4 core system tables in `mysql` DB before adopting diff result.
+        if let Some(mysql_db) = is.schema_by_name(&CIStr::new("mysql")) {
+            let mut checked_ids = Vec::new();
+            for diff in &diffs {
+                if diff.schema_id == mysql_db.id && diff.table_id > 0 {
+                    checked_ids.push(diff.table_id);
+                }
+                for opt in diff.affected_opts.iter().flatten() {
+                    if opt.schema_id == mysql_db.id && opt.table_id > 0 {
+                        checked_ids.push(opt.table_id);
+                    }
+                }
+            }
+            for tid in checked_ids {
+                let is_in_mysql = is
+                    .table_item_by_id(tid)
+                    .is_some_and(|item| item.db_name.l == "mysql");
+                if is_in_mysql
+                    && let Ok(Some(tbl)) = is
+                        .table_by_id_checked(tidb_infoschema::infoschema_v2::Ctx::background(), tid)
+                        .await
+                {
+                    validate_core_systable_schema(tbl.meta()).map_err(DiffLoadFailure::Other)?;
+                }
+            }
+        }
         Ok((
             is,
             RelatedSchemaChange {
@@ -786,6 +1229,7 @@ impl Domain {
         // Lock here for only once at the same time.
         let _guard = self.m.lock().await;
         let start_time = Instant::now();
+        let was_refused = self.is_node_refused();
 
         let mut res = self.load_info_schema(version, false).await;
         if let Err(e) = &res {
@@ -803,48 +1247,64 @@ impl Domain {
             }
             Err(e) => {
                 tidb_metrics::load_schema_inc(tidb_metrics::LOAD_SCHEMA_FAILED);
+                if self.is_node_refused() {
+                    self.revoke_sessions_for_refusal().await;
+                }
                 return Err(e);
             }
         };
 
-        // only update if it is not from cache
-        if !hit_cache {
-            // loaded newer schema
-            let new_ver = is.schema_meta_version();
-            if old_schema_version < new_ver
-                && let Some(syncer) = self.schema_syncer()
-            {
-                let gated = !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst)
-                    && self
-                        .self_version_gate
-                        .read()
-                        .as_ref()
-                        .is_some_and(|gate| !gate(new_ver));
-                // Update self schema version to etcd (deferred when MDL-OFF gate holds it back).
-                if !gated && let Err(err) = syncer.update_self_version(0, new_ver).await {
-                    tidb_base::log_info!(
-                        "update self version failed",
-                        "oldSchemaVersion" => old_schema_version,
-                        "neededSchemaVersion" => new_ver,
-                        "error" => &err,
-                    );
+        if !self.is_node_refused() {
+            if was_refused || self.sessions_revoked_by_refusal.load(Ordering::Acquire) {
+                self.recover_sessions_after_refusal(Some(is.schema_meta_version()))
+                    .await;
+            }
+            // only update if it is not from cache
+            if !hit_cache {
+                // loaded newer schema
+                let new_ver = is.schema_meta_version();
+                if old_schema_version < new_ver
+                    && let Some(syncer) = self.schema_syncer()
+                {
+                    let gated = !tidb_sessionctx::variable::tidb_vars::EnableMDL
+                        .load(Ordering::SeqCst)
+                        && self
+                            .self_version_gate
+                            .read()
+                            .as_ref()
+                            .is_some_and(|gate| !gate(new_ver));
+                    // Update self schema version to etcd (deferred when MDL-OFF gate holds it back).
+                    if !gated && let Err(err) = syncer.update_self_version(0, new_ver).await {
+                        tidb_base::log_info!(
+                            "update self version failed",
+                            "oldSchemaVersion" => old_schema_version,
+                            "neededSchemaVersion" => new_ver,
+                            "error" => &err,
+                        );
+                    }
+                }
+
+                // it is full load
+                if changes.is_none() {
+                    tidb_base::log_info!("full load and reset schema validator");
+                    self.schema_validator.reset();
                 }
             }
 
-            // it is full load
-            if changes.is_none() {
-                tidb_base::log_info!("full load and reset schema validator");
-                self.schema_validator.reset();
+            if let Some(info) = self.info_syncer() {
+                info.observe_peer_versions_once().await;
             }
-        }
 
-        // lease renew, so it must be executed despite it is cache or not
-        self.schema_validator.update(
-            version,
-            old_schema_version,
-            is.schema_meta_version(),
-            changes.as_ref(),
-        );
+            // lease renew, so it must be executed despite it is cache or not
+            self.schema_validator.update(
+                version,
+                old_schema_version,
+                is.schema_meta_version(),
+                changes.as_ref(),
+            );
+        } else {
+            self.revoke_sessions_for_refusal().await;
+        }
         let lease = self.get_schema_lease();
         let sub = start_time.elapsed();
         // Reload interval is lease / 2, if load schema time elapses more than this interval,
@@ -924,8 +1384,12 @@ impl Domain {
 
         // step 1: prepare the info/schema syncer which domain reload needed.
         if let Some(info) = cfg.info_syncer {
+            info.set_upgrade_guard(Some(Arc::clone(&self.upgrade_guard)));
             info.init(cfg.skip_register_to_dashboard).await?;
+            let _ = info.get_all_server_info().await;
             *self.info.write() = Some(info);
+        } else if let Some(info) = self.info_syncer() {
+            info.set_upgrade_guard(Some(Arc::clone(&self.upgrade_guard)));
         }
         if let Some(syncer) = cfg.schema_syncer {
             syncer.init().await?;
@@ -951,7 +1415,12 @@ impl Domain {
                     self.is_lost_connection_to_pd.store(0, Ordering::SeqCst);
                 }
             }
-        } else if !has_info && self.server_id.load(Ordering::SeqCst) == 0 {
+        } else if !has_info && !has_syncer && self.server_id.load(Ordering::SeqCst) == 0 {
+            // Standalone fallback (mirrors Go `domain.go:1483-1486`, where Go assigns
+            // `serverIDForStandalone = 1` only when `EnableGlobalKill` is enabled and no etcd
+            // client is configured). Unreachable in production cluster mode because cluster nodes
+            // always attach `InfoSyncer`/`SchemaSyncer` (and `acquire_server_id` when global kill
+            // is enabled).
             self.server_id
                 .store(SERVER_ID_FOR_STANDALONE, Ordering::SeqCst);
         }
@@ -1160,6 +1629,7 @@ impl Domain {
             ticker.tick().await;
             let mut exit_rx = self.exit_tx.subscribe();
             loop {
+                let refused = self.is_node_refused();
                 let mut done_rx = info.done();
                 tokio::select! {
                     biased;
@@ -1167,15 +1637,31 @@ impl Domain {
                         break;
                     }
                     _ = ticker.tick() => {
-                        info.report_min_start_ts(self.store.as_ref()).await;
+                        if !self.is_node_refused() {
+                            info.report_min_start_ts(self.store.as_ref()).await;
+                            let _ = info.get_all_server_info().await;
+                        }
                     }
-                    _ = wait_watch_true(&mut done_rx) => {
-                        tidb_base::log_info!("server info syncer need to restart");
-                        if let Err(err) = info.restart().await {
+                    _ = self.upgrade_guard.notified_recovered() => {
+                        if !self.is_node_refused() && let Err(err) = info.restart_if_done().await {
                             tidb_base::log_error!("server info syncer restart failed", "error" => &err);
-                            tokio::task::yield_now().await;
+                        }
+                    }
+                    _ = async {
+                        if refused {
+                            std::future::pending::<()>().await;
                         } else {
-                            tidb_base::log_info!("server info syncer restarted");
+                            wait_watch_true(&mut done_rx).await;
+                        }
+                    } => {
+                        if !self.is_node_refused() {
+                            tidb_base::log_info!("server info syncer need to restart");
+                            if let Err(err) = info.restart().await {
+                                tidb_base::log_error!("server info syncer restart failed", "error" => &err);
+                                tokio::task::yield_now().await;
+                            } else {
+                                tidb_base::log_info!("server info syncer restarted");
+                            }
                         }
                     }
                 }
@@ -1235,12 +1721,31 @@ impl Domain {
         ticker.tick().await;
 
         let mut exit_rx = self.exit_tx.subscribe();
+        let mut handled_refusal_gen = 0;
         loop {
+            let refused = self.is_node_refused();
+            if refused && self.upgrade_guard.refusal_generation() != handled_refusal_gen {
+                handled_refusal_gen = self.upgrade_guard.refusal_generation();
+                self.revoke_sessions_for_refusal().await;
+            } else if !refused && self.sessions_revoked_by_refusal.load(Ordering::Acquire) {
+                let ver = self.info_schema().map(|is| is.schema_meta_version());
+                self.recover_sessions_after_refusal(ver).await;
+            }
             let mut done_rx = syncer.done();
             tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut exit_rx) => {
                     break;
+                }
+                _ = self.upgrade_guard.notified_refusal() => {
+                    handled_refusal_gen = self.upgrade_guard.refusal_generation();
+                    self.revoke_sessions_for_refusal().await;
+                }
+                _ = self.upgrade_guard.notified_recovered() => {
+                    if !self.is_node_refused() {
+                        let ver = self.info_schema().map(|is| is.schema_meta_version());
+                        self.recover_sessions_after_refusal(ver).await;
+                    }
                 }
                 _ = ticker.tick() => {
                     if let Err(err) = self.reload().await {
@@ -1258,7 +1763,16 @@ impl Domain {
                         syncer.watch_global_schema_ver();
                     }
                 }
-                _ = wait_watch_true(&mut done_rx) => {
+                _ = async {
+                    if refused {
+                        std::future::pending::<()>().await;
+                    } else {
+                        wait_watch_true(&mut done_rx).await;
+                    }
+                } => {
+                    if self.is_node_refused() {
+                        continue;
+                    }
                     // The schema syncer stops, we need stop the schema validator to synchronize
                     // the schema version.
                     tidb_base::log_info!("reload schema in loop, schema syncer need restart");
@@ -1270,6 +1784,8 @@ impl Domain {
                         );
                         continue;
                     }
+                    // Unified Strict Full Reload on Syncer::Restart (D06.5 Part 2d L2).
+                    self.mark_syncer_restarted();
                     // The schema maybe changed, must reload schema then the schema validator can
                     // restart.
                     let exit_loop = self.must_reload().await;
@@ -1278,8 +1794,10 @@ impl Domain {
                         tidb_base::log_error!("domain is closed, exit loadSchemaInLoop");
                         break;
                     }
-                    self.schema_validator.restart();
-                    tidb_base::log_info!("schema syncer restarted");
+                    if !self.is_node_refused() {
+                        self.schema_validator.restart();
+                        tidb_base::log_info!("schema syncer restarted");
+                    }
                 }
             }
         }
@@ -1295,6 +1813,11 @@ impl Domain {
         };
         let mut exit_rx = self.exit_tx.subscribe();
         loop {
+            if self.is_node_refused() {
+                return Err(self
+                    .node_refusal_error()
+                    .unwrap_or_else(|| tidb_base::errors::new("node refused")));
+            }
             let err = tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut exit_rx) => {
@@ -1343,6 +1866,11 @@ impl Domain {
                 },
             };
 
+            if self.is_node_refused() {
+                // Node entered L2/L4 refusal: leases are already revoked; return to outer
+                // loop for low-frequency recovery probes instead of 200ms spinning.
+                return false;
+            }
             // If the domain is closed, we return immediately.
             tidb_base::log_info!("reload the schema failed", "error" => &err);
             if self.is_close() {
@@ -1407,6 +1935,17 @@ impl DomainAccessor for Domain {
             Ok(None) => LatestTableByNameLookup::NotResident { schema_version },
             Err(_) => LatestTableByNameLookup::NotFound,
         }
+    }
+
+    // glue: D06.5 Part 2d DomainAccessor.check_admission
+    fn check_admission(&self) -> Result<(), Error> {
+        self.upgrade_guard.check_admission()
+    }
+
+    // glue: D06.5 Part 2d DomainAccessor.incompatible_table_error_by_id
+    fn incompatible_table_error_by_id(&self, table_id: i64) -> Option<Error> {
+        self.info_schema()
+            .and_then(|is| is.data().incompatible_error_by_id(table_id))
     }
 }
 

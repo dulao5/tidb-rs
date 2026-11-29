@@ -14,11 +14,12 @@ pub mod plan_cache;
 pub mod schema_checker;
 pub mod schema_validator;
 pub mod syncer;
+pub mod upgrade_guard;
 
 pub use domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, Domain, DomainInitConfig, ErrInfoSchemaChanged,
     ErrInfoSchemaExpired, RelatedSchemaChange, ReleaseServerIdFn, SelfVersionGate, new_domain,
-    new_domain_with_lease,
+    new_domain_with_lease, new_domain_with_lease_and_guard,
 };
 #[cfg(feature = "etcd")]
 pub use infosync::EtcdClientBackend;
@@ -44,6 +45,13 @@ pub use syncer::{
     EtcdSchemaSyncer, GlobalVersionEvent, InitialVersion, KEY_OP_DEFAULT_RETRY_CNT,
     KEY_OP_DEFAULT_TIMEOUT, KEY_OP_RETRY_INTERVAL, OnGlobalVersionFn, SchemaSyncer,
     new_etcd_syncer,
+};
+pub use upgrade_guard::{
+    EXPECTED_MAX_BOOTSTRAP_VERSION, EXPECTED_MAX_TIDB_MAJOR, EXPECTED_MAX_TIDB_MINOR,
+    EXPECTED_MAX_TIDB_VERSION_LABEL, OnNodeRefusalFn, SystableSource, UpgradeGuard,
+    classify_systable_error, classify_systable_error_msg, decode_and_validate_core_systable,
+    extract_core_systable_from_error, is_newer_tidb_version, parse_tidb_major_minor,
+    validate_core_systable_schema,
 };
 
 /// Serializes unit tests in this crate that mutate or assert on process-global state

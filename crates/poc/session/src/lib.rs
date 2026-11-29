@@ -126,6 +126,8 @@ pub struct Factory {
     session_mgr: Option<Arc<ServerSessionManager>>,
     /// Shared snapshot of `mysql.tidb` (`tidb_gc_*`), updated alongside `new_globals`.
     tidb_table: Option<Arc<parking_lot::RwLock<HashMap<String, String>>>>,
+    /// Shared D06.5 Part 2d L2/L4 node-level refusal admission gate.
+    upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
 }
 
 impl Factory {
@@ -137,6 +139,7 @@ impl Factory {
             new_globals: None,
             session_mgr: None,
             tidb_table: None,
+            upgrade_guard: None,
         }
     }
 
@@ -180,6 +183,21 @@ impl Factory {
     ) -> Factory {
         self.tidb_table = Some(tidb_table);
         self
+    }
+
+    /// Attaches the shared D06.5 Part 2d [`tidb_domain::UpgradeGuard`] for statement admission.
+    pub fn with_upgrade_guard(mut self, guard: Arc<tidb_domain::UpgradeGuard>) -> Factory {
+        self.upgrade_guard = Some(guard);
+        self
+    }
+
+    fn effective_upgrade_guard(&self) -> Option<Arc<tidb_domain::UpgradeGuard>> {
+        self.upgrade_guard.clone().or_else(|| {
+            self.shared
+                .sync
+                .as_ref()
+                .map(|s| Arc::clone(s.upgrade_guard()))
+        })
     }
 
     /// The state shared by this factory's sessions.
@@ -335,6 +353,7 @@ impl Factory {
                 .collect(),
             globals: self.new_globals.clone(),
             tidb_table: self.tidb_table.clone(),
+            upgrade_guard: self.effective_upgrade_guard(),
             default_vars_loaded: false,
             timer: Timer::default(),
             mdl: None,
@@ -397,6 +416,7 @@ impl Factory {
             }
             let mut r = Router::new(self.new_stack, new, &state.poc_values());
             r.set_connection_id(state.connection_id);
+            r.set_upgrade_guard(self.effective_upgrade_guard());
             Some(Box::new(r))
         } else {
             None
@@ -518,6 +538,8 @@ struct PocState {
     globals: Option<Arc<tidb_systable::sysvar_cache::SysVarCache>>,
     /// Shared snapshot of `mysql.tidb` (`tidb_gc_*`), updated alongside `globals`.
     tidb_table: Option<Arc<parking_lot::RwLock<HashMap<String, String>>>>,
+    /// Shared D06.5 Part 2d L2/L4 node-level refusal admission gate.
+    upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
     /// `default_vars` holds the cluster's global values (not the compiled defaults).
     default_vars_loaded: bool,
     /// Phase timing (`timing`), off by default.
@@ -1356,6 +1378,40 @@ impl PocState {
         }
     }
 
+    fn check_l3_table_incompat(&self, sel: &Select, is: &InfoSchema) -> Result<(), SqlError> {
+        let Some(from) = &sel.from else {
+            return Ok(());
+        };
+        let db = if from.schema.is_empty() {
+            let Some(cur) = self.current_db.as_deref() else {
+                return Ok(());
+            };
+            cur
+        } else {
+            from.schema.as_str()
+        };
+        let table = from.name.as_str();
+        self.check_l3_table_by_name(db, table)
+            .map_err(|e| router::sql_error(&e))?;
+        if let Some(tbl) = is.table_by_name(db, table)
+            && tbl.version > tidb_base::incompatible_metadata::MAX_SUPPORTED_TABLE_INFO_VERSION
+        {
+            let detail = format!(
+                "TableInfo version {} exceeds supported maximum {}",
+                tbl.version,
+                tidb_base::incompatible_metadata::MAX_SUPPORTED_TABLE_INFO_VERSION
+            );
+            let err = tidb_base::incompatible_metadata::incompatible_table_err(
+                db,
+                table,
+                Some(tbl.version),
+                &detail,
+            );
+            return Err(router::sql_error(&err));
+        }
+        Ok(())
+    }
+
     fn plan(
         &self,
         sel: &Select,
@@ -1363,6 +1419,7 @@ impl PocState {
         params: &[Literal],
     ) -> Result<tidb_sql::Plan, SqlError> {
         let start = Instant::now();
+        self.check_l3_table_incompat(sel, is)?;
         // Match Go's `preprocess -> build_logical_plan -> check_privilege` order:
         // 1. Preprocess R31 missing-table check (1142 before 1146).
         if let Some(pm) = &self.privilege_manager {
@@ -2492,6 +2549,29 @@ impl Session {
 }
 
 impl PocState {
+    pub(crate) fn check_admission(&self) -> Result<(), tidb_base::Error> {
+        if let Some(guard) = &self.upgrade_guard {
+            guard.check_admission()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_l3_table_by_name(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<(), tidb_base::Error> {
+        if db.is_empty() || table.is_empty() {
+            return Ok(());
+        }
+        if let Some(domain) = self.shared.sync.as_ref().and_then(|s| s.ported_domain())
+            && let Some(err) = domain.incompatible_table_error_by_name(db, table)
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn parse_options(&mut self) -> Result<tidb_parser::ParseOptions, SqlError> {
         let vars = self.default_vars()?;
         Ok(tidb_parser::ParseOptions {
@@ -2504,6 +2584,7 @@ impl PocState {
         self.mdl = None;
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
+        self.check_admission().map_err(|e| router::sql_error(&e))?;
         let opts = self.parse_options()?;
         let start = Instant::now();
         let stmt = match tidb_sql::ir::parse_one_with(sql, &opts) {
@@ -2585,6 +2666,7 @@ impl PocState {
     /// prepare-time plan-cache decision with Go's default variables and no InfoSchema
     /// ([`plan_cache`], #512).
     async fn prepare_inner(&mut self, stmt_id: u32, sql: &str) -> Result<PreparedInfo, SqlError> {
+        self.check_admission().map_err(|e| router::sql_error(&e))?;
         // A parse error comes before Go's `ResetContextOfStmt` (`PrepareExec.Next`): the
         // warnings stay.
         let opts = self.parse_options()?;
@@ -2694,6 +2776,7 @@ impl PocState {
                 // Resolve names now, like Go's prepare: preprocess missing-table R31 check,
                 // then plan build (unknown tables/columns & semantic checks), then privilege check.
                 let is = self.name_schema().await?;
+                self.check_l3_table_incompat(sel, &is)?;
                 if let Some(pm) = &self.privilege_manager {
                     privilege::check_poc_missing_table_privilege(
                         pm.as_ref(),
@@ -2766,6 +2849,7 @@ impl PocState {
     ) -> Result<Response, SqlError> {
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
+        self.check_admission().map_err(|e| router::sql_error(&e))?;
         let (lowered, reason) = self
             .stmts
             .get(&stmt_id)
@@ -2958,6 +3042,15 @@ impl TidbTable {
     /// Missing row: old framework.
     pub fn new_collation_enabled(&self) -> bool {
         matches!(self.value("new_collation_enabled"), Some(Some(b)) if b.eq_ignore_ascii_case(b"true"))
+    }
+
+    /// Feeds `mysql.tidb.tidb_server_version` into [`tidb_domain::UpgradeGuard`] for Layer 1
+    /// bootstrap baseline observation (warn-only; never blocks queries).
+    pub fn observe_upgrade_guard(&self, guard: &tidb_domain::UpgradeGuard) {
+        if let Some(Some(raw)) = self.value("tidb_server_version") {
+            let ver = String::from_utf8_lossy(raw);
+            guard.observe_bootstrap_version(&ver);
+        }
     }
 
     /// Loads the cluster's system time zone: `system_tz`, written at bootstrap from

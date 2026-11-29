@@ -1469,6 +1469,8 @@ pub struct InfoSyncer {
     extra_min_start_ts: RwLock<Option<ExtraMinStartTsFn>>,
     http_get: RwLock<HttpGetFn>,
     ddl_owner_cache: DdlOwnerCache,
+    upgrade_guard: RwLock<Option<Arc<crate::upgrade_guard::UpgradeGuard>>>,
+    restart_lock: tokio::sync::Mutex<()>,
 }
 
 impl InfoSyncer {
@@ -1508,7 +1510,43 @@ impl InfoSyncer {
             extra_min_start_ts: RwLock::new(None),
             http_get: RwLock::new(default_http_get_fn()),
             ddl_owner_cache: DdlOwnerCache::new(),
+            upgrade_guard: RwLock::new(None),
+            restart_lock: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Attaches the [`crate::upgrade_guard::UpgradeGuard`] notified with L1 peer versions
+    /// whenever [`Self::get_all_server_info`] reads cluster `/tidb/server/info/*` entries.
+    // glue: D06.5 Part 2d L1 peer version observer wiring
+    pub fn set_upgrade_guard(&self, guard: Option<Arc<crate::upgrade_guard::UpgradeGuard>>) {
+        *self.upgrade_guard.write() = guard;
+    }
+
+    /// Checks peer `/tidb/server/info/*` versions once with a single short-timeout etcd read
+    /// (for non-blocking L1 observation on `Domain::reload_at`).
+    // glue: D06.5 Part 2d L1 fast peer version check on Reload
+    pub async fn observe_peer_versions_once(&self) {
+        let Some(guard) = self.upgrade_guard.read().as_ref().map(Arc::clone) else {
+            return;
+        };
+        let Some(etcd) = self.etcd_cli.as_deref() else {
+            let local = self.get_local_server_info();
+            guard.observe_peer_versions(std::iter::once(local.version.as_str()));
+            return;
+        };
+        let Ok(kvs) = etcd
+            .get(ServerInformationPath, true, false, keyOpDefaultTimeout)
+            .await
+        else {
+            return;
+        };
+        let mut versions = Vec::with_capacity(kvs.len());
+        for kv in kvs {
+            if let Ok(info) = serde_json::from_slice::<ServerInfo>(&kv.value) {
+                versions.push(info.version);
+            }
+        }
+        guard.observe_peer_versions(versions.iter().map(String::as_str));
     }
 
     /// Synchronizes an external registration lease (owned by `poc-domain::SchemaSync` during
@@ -1798,22 +1836,30 @@ impl InfoSyncer {
 
     // go: InfoSyncer.getAllServerInfo L1
     pub async fn get_all_server_info(&self) -> Result<HashMap<String, ServerInfo>, Error> {
-        let mut all_info = HashMap::new();
-        let Some(etcd) = self.etcd_cli.as_deref() else {
-            let info = self.get_local_server_info();
-            let fresh =
-                get_server_info(&info.ddl_id, info.server_id_getter.as_ref().map(Arc::clone));
-            all_info.insert(info.ddl_id.clone(), fresh);
-            return Ok(all_info);
+        let all_info = match self.etcd_cli.as_deref() {
+            None => {
+                let mut local_map = HashMap::new();
+                let info = self.get_local_server_info();
+                let fresh =
+                    get_server_info(&info.ddl_id, info.server_id_getter.as_ref().map(Arc::clone));
+                local_map.insert(info.ddl_id.clone(), fresh);
+                local_map
+            }
+            Some(etcd) => {
+                get_info(
+                    etcd,
+                    ServerInformationPath,
+                    keyOpDefaultRetryCnt,
+                    keyOpDefaultTimeout,
+                    true,
+                )
+                .await?
+            }
         };
-        get_info(
-            etcd,
-            ServerInformationPath,
-            keyOpDefaultRetryCnt,
-            keyOpDefaultTimeout,
-            true,
-        )
-        .await
+        if let Some(guard) = self.upgrade_guard.read().as_ref().map(Arc::clone) {
+            guard.observe_peer_versions(all_info.values().map(|s| s.version.as_str()));
+        }
+        Ok(all_info)
     }
 
     /// Stores self server info JSON into `/tidb/server/info/<ddl_id>` under the active session lease.
@@ -1923,7 +1969,20 @@ impl InfoSyncer {
         }
     }
 
-    /// Stops the server-info etcd keepalive task and revokes its session lease during domain shutdown.
+    /// Removes `/tidb/server/info/<ddl_id>` and `/tidb/server/minstartts/<ddl_id>` and revokes
+    /// the active server-info lease on L2/L4 node-level refusal so cluster DDL owners never
+    /// stall waiting for a refused node; [`Self::restart`] re-creates the lease on recovery.
+    // glue: dual-lease revocation on L2/L4 refusal
+    pub async fn revoke_lease_for_refusal(&self) {
+        self.remove_server_info().await;
+        self.remove_min_start_ts().await;
+        self.close_session().await;
+    }
+
+    /// Stops the server-info etcd keepalive task and proactively revokes its session lease on
+    /// shutdown (Go deletes `/tidb/server/info/<ddl_id>` via `RemoveServerInfo` and drops its
+    /// session; proactively revoking the lease matches Go's observable removal without waiting
+    /// for the 90s TTL to expire).
     // glue: clean server-info session lease teardown on Domain::close
     pub async fn close_session(&self) {
         let sess = self.session.write().take();
@@ -2065,8 +2124,25 @@ impl InfoSyncer {
     /// Restarts the server-info etcd session and re-stores `/tidb/server/info/<ddl_id>`.
     // go: InfoSyncer.Restart L1
     pub async fn restart(&self) -> Result<(), Error> {
+        let _guard = self.restart_lock.lock().await;
         self.new_session_and_store_server_info(NEW_SESSION_DEFAULT_RETRY_CNT)
             .await
+    }
+
+    /// Restarts the server-info etcd session only if `self.done()` indicates no active session
+    /// (serialized by `restart_lock` to avoid racing concurrent recovery in `reload_at` and
+    /// `info_syncer_keeper`).
+    // glue: idempotent post-refusal InfoSyncer session recovery
+    pub async fn restart_if_done(&self) -> Result<(), Error> {
+        if self.etcd_cli.is_none() {
+            return Ok(());
+        }
+        let _guard = self.restart_lock.lock().await;
+        if *self.done().borrow() {
+            self.new_session_and_store_server_info(NEW_SESSION_DEFAULT_RETRY_CNT)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Restarts the topology etcd session and re-stores `/topology/tidb/<ip>:<listening_port>/{info,ttl}`.
@@ -2105,7 +2181,9 @@ impl InfoSyncer {
         };
         let log_prefix = format!("[Info-syncer] {}", self.server_info_path);
         let session = new_etcd_session(etcd, &log_prefix, retry_cnt, SESSION_TTL).await?;
-        *self.session.write() = Some(session);
+        if let Some(old) = self.session.write().replace(session) {
+            old.stop();
+        }
         self.store_server_info().await
     }
 
@@ -2466,6 +2544,8 @@ pub async fn global_info_syncer_init(
         extra_min_start_ts: RwLock::new(None),
         http_get: RwLock::new(default_http_get_fn()),
         ddl_owner_cache: DdlOwnerCache::new(),
+        upgrade_guard: RwLock::new(None),
+        restart_lock: tokio::sync::Mutex::new(()),
     });
     syncer.init(skip_register_to_dashboard).await?;
     set_global_info_syncer(Some(Arc::clone(&syncer)));

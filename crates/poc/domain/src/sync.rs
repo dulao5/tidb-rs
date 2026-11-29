@@ -98,6 +98,9 @@ pub struct SyncConfig {
     /// When `true`, skips registering `/topology/tidb/<ip>:<listening_port>/{info,ttl}` (D1
     /// defaults to `false`: register with `"role": "read-only"`).
     pub skip_register_to_dashboard: bool,
+    /// Shared D06.5 Part 2d mixed-cluster upgrade guard coordinating L1–L4 across `Domain`,
+    /// `InfoSyncer`, `SchemaSync`, `SysVarSync`, `PrivilegeSync`, and session admission.
+    pub upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
 }
 
 impl std::fmt::Debug for SyncConfig {
@@ -123,6 +126,7 @@ impl std::fmt::Debug for SyncConfig {
                 "skip_register_to_dashboard",
                 &self.skip_register_to_dashboard,
             )
+            .field("has_upgrade_guard", &self.upgrade_guard.is_some())
             .finish()
     }
 }
@@ -150,6 +154,7 @@ impl SyncConfig {
             session_mgr: None,
             tidb_table: None,
             skip_register_to_dashboard: false,
+            upgrade_guard: None,
         }
     }
 }
@@ -211,6 +216,8 @@ struct Inner {
     topology_keeper_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     min_start_ts_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     ddl_owner_watcher_handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// Shared D06.5 Part 2d L1–L4 mixed-cluster upgrade guard.
+    upgrade_guard: Arc<tidb_domain::UpgradeGuard>,
     wake: Notify,
     stalled: AtomicBool,
     stop: tokio::sync::watch::Sender<bool>,
@@ -299,11 +306,16 @@ impl SchemaSync {
         let released_flag = Arc::new(AtomicBool::new(false));
         let (stop, _) = tokio::sync::watch::channel(false);
         let registry = Registry::new(cfg.limits);
+        let upgrade_guard = cfg
+            .upgrade_guard
+            .clone()
+            .unwrap_or_else(|| Arc::new(tidb_domain::UpgradeGuard::new()));
         let ported =
             crate::ported_domain::ported_domain_if(should_build_ported_domain(&cfg), || {
-                let domain = Arc::new(tidb_domain::new_domain_with_lease(
+                let domain = Arc::new(tidb_domain::new_domain_with_lease_and_guard(
                     Arc::clone(&storage),
                     cfg.limits.schema_lease,
+                    Arc::clone(&upgrade_guard),
                 ));
                 if let Some(cache) = &cfg.sys_var_cache {
                     domain.set_sys_var_cache(Arc::clone(cache));
@@ -392,6 +404,7 @@ impl SchemaSync {
             Some(Arc::clone(&etcd_backend)),
             info_cache,
         );
+        info_syncer.set_upgrade_guard(Some(Arc::clone(&upgrade_guard)));
         let session_mgr = cfg
             .session_mgr
             .clone()
@@ -422,10 +435,17 @@ impl SchemaSync {
             topology_keeper_handle: tokio::sync::Mutex::new(None),
             min_start_ts_handle: tokio::sync::Mutex::new(None),
             ddl_owner_watcher_handle: tokio::sync::Mutex::new(None),
+            upgrade_guard: Arc::clone(&upgrade_guard),
             wake: Notify::new(),
             stalled: AtomicBool::new(false),
             stop: stop.clone(),
         });
+        let weak_inner = Arc::downgrade(&inner);
+        upgrade_guard.set_on_refusal(Some(Arc::new(move || {
+            if let Some(inner) = weak_inner.upgrade() {
+                inner.wake.notify_one();
+            }
+        })));
 
         if use_domain {
             // `--schema-sync-engine=domain`: `Domain` is the SOLE owner of `InfoSyncer` sessions
@@ -634,6 +654,11 @@ impl SchemaSync {
 
     pub fn registry(&self) -> &Arc<Registry> {
         &self.inner.registry
+    }
+
+    /// Returns the shared D06.5 Part 2d [`tidb_domain::UpgradeGuard`].
+    pub fn upgrade_guard(&self) -> &Arc<tidb_domain::UpgradeGuard> {
+        &self.inner.upgrade_guard
     }
 
     /// Active `start_ts` tracker reported to `/tidb/server/minstartts/<ddl_id>`.
@@ -991,6 +1016,7 @@ impl Inner {
         let mut pending = false;
         let mut force_full = true;
         let mut last_full: Option<Instant> = None;
+        let mut handled_refusal_gen = 0u64;
         loop {
             if !force_full {
                 let delay = if pending {
@@ -1000,6 +1026,8 @@ impl Inner {
                 };
                 tokio::select! {
                     _ = self.wake.notified() => force_full = true,
+                    _ = self.upgrade_guard.notified_refusal() => {}
+                    _ = self.upgrade_guard.notified_recovered() => force_full = true,
                     _ = tokio::time::sleep(delay) => {}
                     _ = stop.changed() => {}
                 }
@@ -1009,6 +1037,16 @@ impl Inner {
                     tidb_base::log_info!("loadSchemaInLoop exited.");
                 }
                 return;
+            }
+            if self.upgrade_guard.is_refused()
+                && (self.registry.is_registered()
+                    || self.upgrade_guard.refusal_generation() != handled_refusal_gen)
+            {
+                handled_refusal_gen = self.upgrade_guard.refusal_generation();
+                if let Some(ported) = &self.ported {
+                    ported.revoke_sessions_for_refusal().await;
+                }
+                self.deregister("incompatible cluster metadata").await;
             }
             if self.is_stalled() {
                 force_full = false;
@@ -1023,6 +1061,21 @@ impl Inner {
                 if let Err(e) = self.reload().await {
                     let err_str = e.to_string();
                     tidb_base::log_warn!("schema reload failed", "error" => err_str.as_str());
+                    if self.upgrade_guard.is_refused() {
+                        handled_refusal_gen = self.upgrade_guard.refusal_generation();
+                        if let Some(ported) = &self.ported {
+                            ported.revoke_sessions_for_refusal().await;
+                        }
+                        self.deregister("incompatible cluster metadata").await;
+                    }
+                    continue;
+                }
+                if self.upgrade_guard.is_refused() {
+                    handled_refusal_gen = self.upgrade_guard.refusal_generation();
+                    if let Some(ported) = &self.ported {
+                        ported.revoke_sessions_for_refusal().await;
+                    }
+                    self.deregister("incompatible cluster metadata").await;
                     continue;
                 }
                 if !self.registry.is_registered() {
@@ -1065,11 +1118,18 @@ impl Inner {
                             "reading mysql.tidb_mdl_info failed",
                             "error" => err_str.as_str(),
                         );
+                        if self.upgrade_guard.is_refused() {
+                            handled_refusal_gen = self.upgrade_guard.refusal_generation();
+                            if let Some(ported) = &self.ported {
+                                ported.revoke_sessions_for_refusal().await;
+                            }
+                            self.deregister("incompatible cluster metadata").await;
+                        }
                         continue;
                     }
                 }
             }
-            if !self.registry.is_registered() {
+            if self.upgrade_guard.is_refused() || !self.registry.is_registered() {
                 continue;
             }
             let mut ok = true;
@@ -1208,12 +1268,46 @@ impl Inner {
     /// of `mysql.tidb_mdl_info` at a fresh TSO whose version is not newer than the loaded
     /// schema. Read through the node's own planner and executor, with the loaded schema.
     async fn read_mdl_jobs(&self) -> Result<Vec<MdlJob>> {
+        match self.read_mdl_jobs_inner().await {
+            Ok(jobs) => {
+                self.upgrade_guard
+                    .clear_systable_refusal(tidb_domain::SystableSource::Mdl);
+                Ok(jobs)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if let Some(sys_err) =
+                    tidb_domain::classify_systable_error_msg("mysql", "tidb_mdl_info", &msg)
+                {
+                    let (tid, tver) = self
+                        .registry
+                        .schema()
+                        .and_then(|s| s.table_by_name("mysql", "tidb_mdl_info"))
+                        .map_or((0, 0), |t| (t.id, t.version));
+                    self.upgrade_guard.trigger_systable_refusal(
+                        tidb_domain::SystableSource::Mdl,
+                        "mysql",
+                        "tidb_mdl_info",
+                        tid,
+                        tver,
+                        &sys_err.to_string(),
+                    );
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn read_mdl_jobs_inner(&self) -> Result<Vec<MdlJob>> {
         let Some(kv) = &self.kv else {
             return Ok(Vec::new());
         };
         let Some(schema) = self.registry.schema() else {
             return Ok(Vec::new());
         };
+        if let Some(mdl_tbl) = schema.table_by_name("mysql", "tidb_mdl_info") {
+            validate_poc_mdl_table_schema(&mdl_tbl)?;
+        }
         let lowered = tidb_sql::parse_and_lower(
             "SELECT job_id, version, table_ids FROM mysql.tidb_mdl_info",
         )?;
@@ -1413,6 +1507,11 @@ impl Inner {
     /// etcd sessions and keys, so this only mirrors active session liveness into `Registry`.
     async fn register(self: &Arc<Self>) -> Result<()> {
         let mut reg = self.registration.lock().await;
+        if self.upgrade_guard.is_refused() {
+            return Err(Error::Other(
+                "node refused due to incompatible cluster metadata".to_owned(),
+            ));
+        }
         if self.registry.is_registered() || self.stopped() {
             return Ok(());
         }
@@ -1512,6 +1611,7 @@ impl Inner {
         });
         self.info_syncer.set_external_lease(Some(lease));
         self.report_min_start_ts_via_infosync().await;
+        let _ = self.info_syncer.get_all_server_info().await;
         let lease_hex = format!("{lease:x}");
         tidb_base::log_info!(
             "registered in etcd",
@@ -1622,6 +1722,7 @@ impl Inner {
                 break;
             }
             let _ = self.report_min_start_ts_now().await;
+            let _ = self.info_syncer.get_all_server_info().await;
         }
     }
 
@@ -1733,6 +1834,61 @@ impl Inner {
         );
         self.wake.notify_one();
     }
+}
+
+fn validate_poc_mdl_table_schema(tbl: &tidb_meta::model::TableInfo) -> Result<()> {
+    use tidb_base::incompatible_metadata::incompatible_systable_err;
+    use tidb_base::mysql;
+    if tbl.version > tidb_model::TableInfoVersion5 {
+        return Err(Error::Other(
+            incompatible_systable_err(
+                "mysql",
+                "tidb_mdl_info",
+                Some(tbl.version),
+                &format!(
+                    "TableInfo version {} exceeds supported maximum {}",
+                    tbl.version,
+                    tidb_model::TableInfoVersion5
+                ),
+            )
+            .to_string(),
+        ));
+    }
+    for (col_name, expect_int) in [("job_id", true), ("version", true), ("table_ids", false)] {
+        let Some(col) = tbl.find_column(col_name) else {
+            return Err(Error::Other(format!(
+                "required column '{col_name}' missing from mysql.tidb_mdl_info"
+            )));
+        };
+        let tp = col.field_type.tp;
+        let ok = if expect_int {
+            matches!(
+                tp,
+                mysql::TypeTiny
+                    | mysql::TypeShort
+                    | mysql::TypeInt24
+                    | mysql::TypeLong
+                    | mysql::TypeLonglong
+            )
+        } else {
+            matches!(
+                tp,
+                mysql::TypeVarchar
+                    | mysql::TypeVarString
+                    | mysql::TypeString
+                    | mysql::TypeTinyBlob
+                    | mysql::TypeBlob
+                    | mysql::TypeMediumBlob
+                    | mysql::TypeLongBlob
+            )
+        };
+        if !ok {
+            return Err(Error::Other(format!(
+                "incompatible core column '{col_name}' field type {tp} on mysql.tidb_mdl_info"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Two-version bound gate for `--schema-sync-engine=domain` when MDL is OFF:
@@ -2846,5 +3002,61 @@ mod tests {
             }
             assert_eq!(st.revoked_leases.len(), 3);
         }
+    }
+
+    #[test]
+    fn poc_sync_mdl_validator_rejects_bad_schema_and_leaves_transient_errors_alone() {
+        use tidb_base::mysql;
+        use tidb_meta::model::{CIStr as MetaCIStr, ColumnInfo, FieldType, SchemaState, TableInfo};
+
+        let col = |id: i64, name: &str, tp: u8| ColumnInfo {
+            id,
+            name: MetaCIStr {
+                o: name.to_owned(),
+                l: name.to_ascii_lowercase(),
+            },
+            field_type: FieldType {
+                tp,
+                ..Default::default()
+            },
+            state: SchemaState::Public,
+            ..Default::default()
+        };
+        let valid_mdl = TableInfo {
+            id: 11,
+            name: MetaCIStr {
+                o: "tidb_mdl_info".to_owned(),
+                l: "tidb_mdl_info".to_owned(),
+            },
+            columns: vec![
+                col(1, "job_id", mysql::TypeLonglong),
+                col(2, "version", mysql::TypeLonglong),
+                col(3, "table_ids", mysql::TypeVarchar),
+            ],
+            state: SchemaState::Public,
+            version: 5,
+            ..Default::default()
+        };
+        assert!(validate_poc_mdl_table_schema(&valid_mdl).is_ok());
+
+        let mut bad_v6 = valid_mdl.clone();
+        bad_v6.version = 6;
+        let err_v6 = validate_poc_mdl_table_schema(&bad_v6).unwrap_err();
+        assert!(
+            tidb_domain::classify_systable_error_msg("mysql", "tidb_mdl_info", &err_v6.to_string())
+                .is_some()
+        );
+
+        let mut bad_type = valid_mdl;
+        bad_type.columns[0].field_type.tp = mysql::TypeVarchar;
+        let err_tp = validate_poc_mdl_table_schema(&bad_type).unwrap_err();
+        assert!(
+            tidb_domain::classify_systable_error_msg("mysql", "tidb_mdl_info", &err_tp.to_string())
+                .is_some()
+        );
+        assert!(
+            tidb_domain::classify_systable_error_msg("mysql", "tidb_mdl_info", "TiKV RPC timeout")
+                .is_none()
+        );
     }
 }
