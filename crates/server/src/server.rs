@@ -312,6 +312,12 @@ impl Server {
         Arc::clone(&self.session_mgr) as Arc<dyn SessionManager>
     }
 
+    /// Returns the concrete [`ServerSessionManager`] for connection registration.
+    // glue: ServerSessionManager accessor for ClientConn registration sync
+    pub fn server_session_manager(&self) -> &Arc<ServerSessionManager> {
+        &self.session_mgr
+    }
+
     /// Returns the current active connection count (Go `Server.ConnectionCount` = `len(s.clients)`).
     // glue: active connection count accessor
     pub fn active_connection_count(&self) -> usize {

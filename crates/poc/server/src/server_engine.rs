@@ -19,7 +19,7 @@ use tidb_runtime::ExecPool;
 use tidb_server::buffered_read_conn::BufferedReadConn;
 use tidb_server::conn::{CONN_STATUS_SHUTDOWN, ClientConn};
 use tidb_server::server::Server;
-use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
+use tidb_server::session_mgr::ServerSessionManager;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tokio::net::{TcpListener, UnixListener};
 
@@ -179,13 +179,11 @@ pub(crate) async fn serve_conn_server_engine(
         return;
     }
 
-    let Some(killer) = cc.get_ctx().map(|c| c.sql_killer()) else {
+    if cc.get_ctx().is_none() {
         cleanup_conn(&mut cc, &session_mgr, conn_id);
         return;
-    };
-    let ctrl = ConnControl::from_killer(conn_id, killer);
-    session_mgr.register_conn(Arc::clone(&ctrl));
-    cc.set_conn_shutdown(Some(ctrl.conn_shutdown.clone()));
+    }
+    cc.sync_session_manager_registration();
     if let Some(ctx) = cc.get_ctx_mut() {
         ctx.set_session_manager(Some(Arc::clone(&session_mgr) as Arc<dyn SessionManager>));
     }
@@ -222,6 +220,7 @@ mod tests {
     use tidb_server::session_mgr::ServerSessionManager;
     use tidb_server::tls::load_tls_certificates;
     use tidb_session::{Dialect, Session};
+    use tidb_sessionctx::session_mgr::SessionManager;
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::session::GlobalVarAccessor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -428,6 +427,13 @@ mod tests {
             "alice",
             auth_plugin::MYSQL_NATIVE_PASSWORD,
             test_encode_native("s3cr3t"),
+            false,
+            false,
+        );
+        add(
+            "bob",
+            auth_plugin::MYSQL_NATIVE_PASSWORD,
+            test_encode_native("b0b_pw"),
             false,
             false,
         );
@@ -785,5 +791,133 @@ mod tests {
         assert!(!sock.exists(), "stale socket should be removed");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn server_engine_resyncs_conn_control_across_change_user_and_reset_connection() {
+        let _guard = crate::status::tests::STATUS_SERVER_LOCK.lock().await;
+        let driver = test_driver_with_privileges();
+        let session_mgr = ServerSessionManager::new_standalone();
+        let srv = Server::new(driver, Arc::clone(&session_mgr), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig::default()).unwrap();
+        let pool = rt.pool().clone();
+        let mgr_for_srv = Arc::clone(&session_mgr);
+        let srv_task = tokio::spawn(async move {
+            let _ = serve(Some(listener), None, srv, mgr_for_srv, pool, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+
+        let base_caps = mysql::ClientProtocol41
+            | mysql::ClientSecureConnection
+            | mysql::ClientPluginAuth
+            | mysql::ClientLongPassword
+            | mysql::ClientDeprecateEOF;
+
+        // 1. Connect via serve_conn_server_engine as alice.
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let (seq, greeting) = read_pkt(&mut c).await;
+        assert_eq!(seq, 0);
+        let salt = extract_salt(&greeting);
+        let auth = native_scramble(&salt, "s3cr3t");
+        let resp = build_handshake_resp(
+            base_caps,
+            "alice",
+            &auth,
+            None,
+            Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
+        );
+        write_pkt(&mut c, 1, &resp).await;
+        let (_seq, ok) = read_pkt(&mut c).await;
+        assert_eq!(ok[0], mysql::OKHeader);
+
+        // Live ProcessInfo for alice is visible immediately in ServerSessionManager!
+        let plist = session_mgr.show_process_list();
+        assert_eq!(plist.len(), 1);
+        let (&conn_id, pi_alice) = plist.iter().next().unwrap();
+        assert_eq!(pi_alice.user, "alice");
+        assert_eq!(pi_alice.command, mysql::ComSleep);
+        let ctrl_alice = session_mgr.get_conn(conn_id).unwrap();
+
+        // 2. COM_CHANGE_USER to bob -> ServerSessionManager re-registers bob's ConnControl,
+        //    shares persistent conn_shutdown/wait_shutdown, and exposes bob's live ProcessInfo.
+        let mut cu = vec![mysql::ComChangeUser];
+        cu.extend_from_slice(b"bob\0");
+        let bob_auth = native_scramble(&salt, "b0b_pw");
+        cu.push(bob_auth.len() as u8);
+        cu.extend_from_slice(&bob_auth);
+        cu.push(0); // empty db
+        cu.extend_from_slice(&45u16.to_le_bytes());
+        cu.extend_from_slice(auth_plugin::MYSQL_NATIVE_PASSWORD.as_bytes());
+        cu.push(0);
+        write_pkt(&mut c, 0, &cu).await;
+        let (_seq, ok_cu) = read_pkt(&mut c).await;
+        assert_eq!(ok_cu[0], mysql::OKHeader);
+
+        let ctrl_bob = session_mgr.get_conn(conn_id).unwrap();
+        assert!(
+            !Arc::ptr_eq(&ctrl_alice.killer, &ctrl_bob.killer),
+            "COM_CHANGE_USER must re-register the new session's SqlKiller"
+        );
+        assert!(
+            Arc::ptr_eq(&ctrl_alice.wait_shutdown, &ctrl_bob.wait_shutdown),
+            "per-connection wait_shutdown must be preserved across COM_CHANGE_USER"
+        );
+        let pi_bob = session_mgr.get_process_info(conn_id).unwrap();
+        assert_eq!(pi_bob.user, "bob");
+        assert_eq!(pi_bob.command, mysql::ComSleep);
+
+        // 3. COM_RESET_CONNECTION -> ServerSessionManager re-registers the reset session's
+        //    ConnControl, preserves on_kill/on_reset hooks + wait_shutdown, and updates ProcessInfo.
+        write_pkt(&mut c, 0, &[mysql::ComResetConnection]).await;
+        let (_seq, ok_reset) = read_pkt(&mut c).await;
+        assert_eq!(ok_reset[0], mysql::OKHeader);
+
+        let ctrl_reset = session_mgr.get_conn(conn_id).unwrap();
+        assert!(
+            !Arc::ptr_eq(&ctrl_bob.killer, &ctrl_reset.killer),
+            "COM_RESET_CONNECTION must re-register the fresh session's SqlKiller"
+        );
+        assert!(
+            Arc::ptr_eq(&ctrl_bob.wait_shutdown, &ctrl_reset.wait_shutdown),
+            "per-connection wait_shutdown must be preserved across COM_RESET_CONNECTION"
+        );
+        let pi_reset = session_mgr.get_process_info(conn_id).unwrap();
+        assert_eq!(pi_reset.user, "bob");
+        assert_eq!(pi_reset.command, mysql::ComSleep);
+
+        // 4. KILL QUERY sets signal and triggers the session's original KillCancel (on_kill hook
+        //    was NOT overwritten!), while keeping the connection alive for COM_PING.
+        let kc_wait = ctrl_reset.kill_cancel.clone();
+        session_mgr.kill(conn_id, true, false, false);
+        tokio::time::timeout(std::time::Duration::from_secs(1), kc_wait.cancelled())
+            .await
+            .expect("session's own KillCancel must wake on KILL QUERY after COM_RESET_CONNECTION");
+        assert_ne!(ctrl_reset.killer.get_kill_signal(), 0);
+        assert!(!ctrl_reset.is_wait_shutdown());
+
+        write_pkt(&mut c, 0, &[mysql::ComPing]).await;
+        let (_seq, ok_ping) = read_pkt(&mut c).await;
+        assert_eq!(ok_ping[0], mysql::OKHeader);
+
+        // 5. KILL CONNECTION closes the TCP connection via the persistent conn_shutdown token.
+        session_mgr.kill(conn_id, false, false, false);
+        let mut eof_buf = [0u8; 4];
+        let eof_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            c.read_exact(&mut eof_buf),
+        )
+        .await
+        .expect("KILL CONNECTION must close client stream");
+        assert!(eof_res.is_err(), "expected EOF after KILL CONNECTION");
+
+        let _ = stop_tx.send(());
+        let _ = srv_task.await;
+        drop(rt);
     }
 }

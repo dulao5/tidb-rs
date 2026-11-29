@@ -45,6 +45,7 @@ use crate::packetio::{PacketIO, is_eof_error};
 use crate::parse::{self, Response41};
 use crate::resultset::ResultSet as TiDBResultSet;
 use crate::server::Server;
+use crate::session_mgr::ConnControl;
 use crate::tls::{RewindDuplex, TlsServerConfig, extract_tls_connection_state};
 use crate::util::{InputDecoder, length_encoded_int_size, parse_null_term_string};
 
@@ -127,6 +128,9 @@ pub struct ClientConn {
     finish_cancel: Option<Arc<ChildToken>>,
     /// Per-connection shutdown token attached to `PacketIO` for `KILL CONNECTION`.
     conn_shutdown: Option<ChildToken>,
+    /// Per-connection flag marking that `KILL CONNECTION` requested loop exit after cleanup
+    /// (shared with [`ConnControl::wait_shutdown`] across `ctx` swaps).
+    wait_shutdown: Arc<AtomicBool>,
     /// Per-dispatch cancellation token cancelled by `cancel_dispatch`.
     dispatch_cancel: parking_lot::RwLock<Option<CancellationToken>>,
     /// Ensures `close_conn` runs at most once (Go `closeOnce`).
@@ -336,7 +340,8 @@ impl ClientConn {
             rs_encoder: None,
             input_decoder: None,
             finish_cancel: None,
-            conn_shutdown: None,
+            conn_shutdown: Some(ChildToken::new()),
+            wait_shutdown: Arc::new(AtomicBool::new(false)),
             dispatch_cancel: parking_lot::RwLock::new(None),
             closed: AtomicBool::new(false),
             quit: Arc::new(Notify::new()),
@@ -376,6 +381,30 @@ impl ClientConn {
     // go: clientConn.SetCtx L1
     pub fn set_ctx(&mut self, ctx: Option<Box<dyn QueryCtx>>) {
         self.ctx = ctx;
+    }
+
+    /// Registers (or refreshes) this connection's [`ConnControl`] in [`ServerSessionManager`]
+    /// using the active session's own `SqlKiller`, `KillCancel`, and `ProcessInfo` slot paired
+    /// with this connection's persistent `conn_shutdown` token and `wait_shutdown` flag.
+    ///
+    /// Preserves the session's own `on_kill`/`on_reset` hooks and keeps per-connection
+    /// `KILL CONNECTION` state intact across `ctx` swaps (`COM_CHANGE_USER`,
+    /// `COM_RESET_CONNECTION`, and `COM_CHANGE_USER` failure rollback).
+    // glue: ServerSessionManager ConnControl sync across handshake and ctx swaps
+    pub fn sync_session_manager_registration(&self) {
+        let (Some(server), Some(ctx)) = (self.server.as_ref(), self.ctx.as_ref()) else {
+            return;
+        };
+        let conn_shutdown = self.conn_shutdown.clone().unwrap_or_default();
+        let ctrl = ConnControl::from_parts_with_shutdown(
+            self.connection_id,
+            ctx.sql_killer(),
+            ctx.kill_cancel(),
+            ctx.process_info_slot(),
+            conn_shutdown,
+            Arc::clone(&self.wait_shutdown),
+        );
+        server.server_session_manager().register_conn(ctrl);
     }
 
     /// Formats connection summary matching Go `clientConn.String()`.
@@ -1167,8 +1196,11 @@ impl ClientConn {
             self.use_db(&db).await?;
         }
 
-        if let (Some(server), Some(ctx)) = (self.server.as_ref(), self.ctx.as_deref_mut()) {
-            ctx.set_session_manager(Some(server.session_manager()));
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            if let Some(server) = self.server.as_ref() {
+                ctx.set_session_manager(Some(server.session_manager()));
+            }
+            ctx.set_process_info("", SystemTime::now(), mysql::ComSleep, 0);
         }
         Ok(())
     }
@@ -1407,7 +1439,7 @@ impl ClientConn {
     /// timeouts (`wait_timeout` / `tidb_idle_transaction_timeout`), graceful shutdown drain
     /// between transactions, panic recovery via [`tidb_base::panic_guard::catch_unwind_future`],
     /// structured error logging, metrics, and connection cleanup on exit.
-    // go: clientConn.Run L2 (uses catch_unwind_future instead of Go defer recover; omits OpenTracing/chunkAlloc)
+    // go: clientConn.Run L2 (uses catch_unwind_future instead of Go defer recover; omits OpenTracing/chunkAlloc; panic ERR 1105 writes the Rust panic string, e.g. "index out of bounds: ...", whereas Go writes "runtime error: index out of range ...")
     pub async fn run(&mut self) {
         let loop_res = tidb_base::panic_guard::catch_unwind_future(async {
             loop {
@@ -1422,6 +1454,7 @@ impl ClientConn {
 
                 if !self.compare_and_swap_status(CONN_STATUS_DISPATCHING, CONN_STATUS_READING)
                     || self.get_status() == CONN_STATUS_WAIT_SHUTDOWN
+                    || self.wait_shutdown.load(Ordering::SeqCst)
                     || self
                         .conn_shutdown
                         .as_ref()
@@ -1459,6 +1492,7 @@ impl ClientConn {
                         if !is_eof_error(&err) {
                             if is_timeout_error(&err) {
                                 if self.get_status() == CONN_STATUS_WAIT_SHUTDOWN
+                                    || self.wait_shutdown.load(Ordering::SeqCst)
                                     || self
                                         .conn_shutdown
                                         .as_ref()
@@ -1748,72 +1782,89 @@ impl ClientConn {
             payload = &payload[..payload.len() - 1];
         }
 
-        // Refresh InputDecoder from @@character_set_client for text commands (#187).
-        let data_str = if matches!(
+        // Refresh InputDecoder from @@character_set_client and strictly decode/validate SQL text
+        // commands (#187, #582): never substitute U+FFFD or fall back to raw bytes on decode error.
+        let text_res = if matches!(
             cmd,
-            mysql::ComInitDB | mysql::ComQuery | mysql::ComFieldList | mysql::ComStmtPrepare
+            mysql::ComInitDB | mysql::ComQuery | mysql::ComFieldList
         ) {
             self.init_input_encoder();
-            let decoded = match self.input_decoder.as_ref() {
-                Some(dec) => dec.decode_input(payload),
-                None => payload.to_vec(),
-            };
-            String::from_utf8_lossy(&decoded).into_owned()
+            match self.input_decoder.as_ref() {
+                Some(dec) => dec.decode_input_strict(payload),
+                None => std::str::from_utf8(payload)
+                    .map(str::to_owned)
+                    .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
+            }
         } else {
-            String::new()
+            Ok(String::new())
         };
 
-        if let Some(ctx) = self.ctx.as_deref_mut() {
-            match cmd {
-                mysql::ComPing
-                | mysql::ComStmtClose
-                | mysql::ComStmtSendLongData
-                | mysql::ComStmtReset
-                | mysql::ComSetOption
-                | mysql::ComChangeUser => {
-                    ctx.set_process_info("", now_sys, cmd, 0);
+        let res = match text_res {
+            Err(err) => Err(err),
+            Ok(data_str) => {
+                if let Some(ctx) = self.ctx.as_deref_mut() {
+                    match cmd {
+                        mysql::ComPing
+                        | mysql::ComStmtClose
+                        | mysql::ComStmtSendLongData
+                        | mysql::ComStmtReset
+                        | mysql::ComSetOption
+                        | mysql::ComChangeUser => {
+                            ctx.set_process_info("", now_sys, cmd, 0);
+                        }
+                        mysql::ComInitDB => {
+                            let info = format!("use {data_str}");
+                            ctx.set_process_info(&info, now_sys, cmd, 0);
+                        }
+                        _ => {}
+                    }
                 }
-                mysql::ComInitDB => {
-                    let info = format!("use {data_str}");
-                    ctx.set_process_info(&info, now_sys, cmd, 0);
-                }
-                _ => {}
-            }
-        }
 
-        let res = match cmd {
-            mysql::ComQuit => Err(crate::packetio::ERR_EOF.share()),
-            mysql::ComInitDB => match self.use_db(&data_str).await {
-                Ok(()) => self.write_ok(None).await,
-                Err(err) => Err(err),
-            },
-            mysql::ComQuery => self.handle_query(&data_str).await,
-            mysql::ComFieldList => self.handle_field_list(&data_str).await,
-            mysql::ComRefresh => {
-                // Match Go conn.go:1423: index payload[0] directly (empty payload panics and
-                // is recovered by ClientConn::run as 1105).
-                let sub_cmd = payload[0];
-                self.handle_refresh(sub_cmd).await
-            }
-            mysql::ComShutdown => {
-                self.handle_query("SHUTDOWN").await?;
-                self.write_ok(None).await
-            }
-            mysql::ComStatistics => self.write_stats().await,
-            mysql::ComPing => {
-                if self.server.as_ref().is_none_or(|s| s.is_healthy()) {
-                    self.write_ok(None).await
-                } else {
-                    Err(ErrServerShutdown.clone())
+                match cmd {
+                    mysql::ComQuit => Err(crate::packetio::ERR_EOF.share()),
+                    mysql::ComInitDB => match self.use_db(&data_str).await {
+                        Ok(()) => self.write_ok(None).await,
+                        Err(err) => Err(err),
+                    },
+                    mysql::ComQuery => self.handle_query(&data_str).await,
+                    mysql::ComFieldList => self.handle_field_list(&data_str).await,
+                    mysql::ComRefresh => {
+                        // Match Go conn.go:1423: index payload[0] directly (empty payload panics and
+                        // is recovered by ClientConn::run as 1105; Rust writes the Rust panic message
+                        // "index out of bounds: ...", whereas Go writes
+                        // "runtime error: index out of range [0] with length 0").
+                        let sub_cmd = payload[0];
+                        self.handle_refresh(sub_cmd).await
+                    }
+                    mysql::ComShutdown => {
+                        self.handle_query("SHUTDOWN").await?;
+                        self.write_ok(None).await
+                    }
+                    mysql::ComStatistics => self.write_stats().await,
+                    mysql::ComPing => {
+                        if self.server.as_ref().is_none_or(|s| s.is_healthy()) {
+                            self.write_ok(None).await
+                        } else {
+                            Err(ErrServerShutdown.clone())
+                        }
+                    }
+                    mysql::ComChangeUser => self.handle_change_user(payload).await,
+                    mysql::ComStmtPrepare
+                    | mysql::ComStmtExecute
+                    | mysql::ComStmtFetch
+                    | mysql::ComStmtClose
+                    | mysql::ComStmtReset
+                    | mysql::ComStmtSendLongData => {
+                        Err(tidb_base::blocked::blocked("D03.1", "COM_STMT_* (Part 2d)"))
+                    }
+                    mysql::ComSetOption => self.handle_set_option(payload).await,
+                    mysql::ComResetConnection => self.handle_reset_connection().await,
+                    _ => Err(terror::ClassServer.synthesize(
+                        errno::ErrUnknown,
+                        format!("command {cmd} not supported now"),
+                    )),
                 }
             }
-            mysql::ComChangeUser => self.handle_change_user(payload).await,
-            mysql::ComSetOption => self.handle_set_option(payload).await,
-            mysql::ComResetConnection => self.handle_reset_connection().await,
-            _ => Err(terror::ClassServer.synthesize(
-                errno::ErrUnknown,
-                format!("command {cmd} not supported now"),
-            )),
         };
 
         if let Some(ctx) = self.ctx.as_deref_mut() {
@@ -2062,6 +2113,7 @@ impl ClientConn {
         }
 
         if stmts.len() > 1 {
+            // Fall back to cc.capability when 0 (synthetic contexts leaving SessionVars.ClientCapability unset); matches Go whenever the session sets it.
             let capabilities = self
                 .ctx
                 .as_ref()
@@ -2089,12 +2141,56 @@ impl ClientConn {
         }
 
         let total = stmts.len();
+        let mut final_res = Ok(());
         for (i, stmt) in stmts.into_iter().enumerate() {
             let is_last = i + 1 == total;
-            let (_retryable, res) = self.handle_stmt(stmt, &parser_warns, is_last).await;
-            res?;
+            let raw_sql = stmt.raw_sql.clone();
+            let (retryable, res) = self.handle_stmt(stmt, &parser_warns, is_last).await;
+            if let Err(mut err) = res {
+                let (action, txn_res) = match self.ctx.as_deref_mut() {
+                    Some(ctx) => ctx.on_stmt_error_for_next_action(
+                        tidb_sessiontxn::StmtErrorHandlePoint::StmtErrAfterQuery,
+                        err.clone(),
+                    ),
+                    None => tidb_sessiontxn::error_action(err.clone()),
+                };
+                if let Err(txn_err) = txn_res {
+                    err = txn_err;
+                    final_res = Err(err);
+                    break;
+                }
+                if retryable && action == tidb_sessiontxn::StmtErrorAction::StmtActionRetryReady {
+                    let retry_stmt = {
+                        let ctx = self
+                            .ctx
+                            .as_deref_mut()
+                            .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+                        let mut reparsed = ctx.parse(&raw_sql)?.0;
+                        reparsed
+                            .drain(..)
+                            .next()
+                            .ok_or_else(|| errors::new("retry statement missing after reparse"))?
+                    };
+                    if let Some(ctx) = self.ctx.as_deref_mut() {
+                        ctx.set_retrying(true);
+                    }
+                    let (_retryable2, retry_res) =
+                        self.handle_stmt(retry_stmt, &parser_warns, is_last).await;
+                    if let Some(ctx) = self.ctx.as_deref_mut() {
+                        ctx.set_retrying(false);
+                    }
+                    if let Err(retry_err) = retry_res {
+                        final_res = Err(retry_err);
+                        break;
+                    }
+                    continue;
+                }
+                // TiFlash fallback on ErrTiFlashServerTimeout / IsolationReadEngines is omitted (L2 above).
+                final_res = Err(err);
+                break;
+            }
         }
-        Ok(())
+        final_res
     }
 
     /// Cancels the active command dispatch token, if any (Go `conn.go:2078-2085`).
@@ -2600,6 +2696,7 @@ impl ClientConn {
             self.user = old_user;
             self.dbname = old_dbname;
             self.auth_plugin = old_auth_plugin;
+            self.sync_session_manager_registration();
             return Err(err);
         }
 
@@ -2613,6 +2710,7 @@ impl ClientConn {
             );
         }
         self.move_resource_group_counter(&old_resource_group);
+        self.sync_session_manager_registration();
         self.handle_common_connection_reset().await
     }
 
@@ -2651,6 +2749,7 @@ impl ClientConn {
             .await?;
         self.set_ctx(Some(tidb_ctx));
         self.move_resource_group_counter(&old_resource_group);
+        self.sync_session_manager_registration();
 
         let auth_ok = self
             .ctx
@@ -2659,13 +2758,16 @@ impl ClientConn {
         if !auth_ok {
             return Err(errors::new("Could not reset connection"));
         }
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            if !self.peer_port.is_empty() {
+                ctx.set_port(&self.peer_port);
+            }
+            ctx.set_session_manager(Some(server.session_manager()));
+        }
 
         if !self.dbname.is_empty() {
             let db = self.dbname.clone();
             self.use_db(&db).await?;
-        }
-        if let Some(ctx) = self.ctx.as_deref_mut() {
-            ctx.set_session_manager(Some(server.session_manager()));
         }
 
         self.handle_common_connection_reset().await
@@ -2678,6 +2780,7 @@ impl ClientConn {
         let conn_info = self.build_connection_info();
         if let Some(ctx) = self.ctx.as_deref_mut() {
             ctx.set_connection_info(conn_info);
+            ctx.set_process_info("", SystemTime::now(), mysql::ComSleep, 0);
         }
         // TODO(audit-plugin #448): Go calls plugin.ForeachPlugin(plugin.Audit, plugin.ChangeUser, connInfo) at pkg/server/conn.go:2709-2719
         self.write_ok(None).await

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
@@ -27,11 +28,13 @@ use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_privilege::UserPrivileges;
+use tidb_runtime::cancel::KillCancel;
 use tidb_server::column::Info;
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet as ServerResultSet};
 use tidb_server::resultset::ResultSet as TiDBResultSet;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::tidb_defs::DefMaxAllowedPacket;
+use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 use tidb_types::enum_type::Enum;
 use tidb_types::mydecimal::MyDecimal;
 use tidb_types::set_type::Set;
@@ -828,6 +831,7 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn set_port(&mut self, port: &str) {
+        self.session.state.peer_port = port.to_owned();
         if let Some(se) = self.as_tidb_session_mut() {
             se.vars_mut().port = port.to_owned();
         }
@@ -896,6 +900,38 @@ impl QueryCtx for PocSessionCtx {
 
     fn sql_killer(&self) -> Arc<SqlKiller> {
         Arc::clone(&self.session.state.ctrl.killer)
+    }
+
+    fn kill_cancel(&self) -> KillCancel {
+        self.session.state.ctrl.kill_cancel.clone()
+    }
+
+    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+        Arc::clone(&self.session.state.ctrl.process_info)
+    }
+
+    fn on_stmt_error_for_next_action(
+        &mut self,
+        point: StmtErrorHandlePoint,
+        err: Error,
+    ) -> (StmtErrorAction, Result<(), Error>) {
+        if self.last_was_new_stack
+            && let Some(se) = self.as_tidb_session_mut()
+        {
+            return se.on_stmt_error_for_next_action(point, err);
+        }
+        error_action(err)
+    }
+
+    fn set_retrying(&mut self, retrying: bool) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().state.retry_info.retrying = retrying;
+        }
+    }
+
+    fn is_retrying(&self) -> bool {
+        self.as_tidb_session()
+            .is_some_and(|se| se.vars().state.retry_info.retrying)
     }
 
     fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
@@ -972,6 +1008,8 @@ impl QueryCtx for PocSessionCtx {
         // once per `COM_QUERY` and stays visible to every statement in a multi-statement batch
         // until the next `parse()` overwrites it.
         let parse_dur = self.last_parse_duration;
+        self.session
+            .set_process_info_command(&raw_sql, mysql::ComQuery);
         let resp = if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
             match router
                 .try_query_streaming(&mut self.session.state, stmt, parse_dur)
@@ -1029,6 +1067,8 @@ impl QueryCtx for PocSessionCtx {
         drop(self.session.state.txn.take());
         if let Some(router) = &mut self.session.router {
             router.new_stack_mut().session_mut().close();
+        } else {
+            self.session.state.ctrl.process_info.store(None);
         }
         Ok(())
     }
@@ -1188,6 +1228,8 @@ impl QueryCtx for PocSessionCtx {
     ) {
         if let Some(se) = self.as_tidb_session_mut() {
             se.set_process_info(sql, t, command, max_execution_time);
+        } else {
+            self.session.set_process_info_command(sql, command);
         }
     }
 

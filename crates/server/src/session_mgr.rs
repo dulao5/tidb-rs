@@ -36,8 +36,9 @@ pub struct ConnControl {
     pub finish_cancel: Arc<ArcSwapOption<ChildToken>>,
     /// Per-connection shutdown token cancelled on `KILL CONNECTION` or `KillAllConnections`.
     pub conn_shutdown: ChildToken,
-    /// Marks whether `KILL CONNECTION` has requested loop exit after current command cleanup.
-    pub wait_shutdown: AtomicBool,
+    /// Marks whether `KILL CONNECTION` has requested loop exit after current command cleanup
+    /// (shared across session swaps on the same connection).
+    pub wait_shutdown: Arc<AtomicBool>,
     /// Live lock-free process list entry shared with sessions running on this connection.
     pub process_info: Arc<ArcSwapOption<ProcessInfo>>,
 }
@@ -63,7 +64,7 @@ impl ConnControl {
             kill_cancel,
             finish_cancel: Arc::new(ArcSwapOption::empty()),
             conn_shutdown: ChildToken::new(),
-            wait_shutdown: AtomicBool::new(false),
+            wait_shutdown: Arc::new(AtomicBool::new(false)),
             process_info: Arc::new(ArcSwapOption::empty()),
         })
     }
@@ -77,14 +78,37 @@ impl ConnControl {
         kill_cancel: KillCancel,
         process_info: Arc<ArcSwapOption<ProcessInfo>>,
     ) -> Arc<Self> {
+        Self::from_parts_with_shutdown(
+            conn_id,
+            killer,
+            kill_cancel,
+            process_info,
+            ChildToken::new(),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Creates a [`ConnControl`] bound to an existing session's `killer`, `kill_cancel`, and
+    /// `process_info` slot while preserving the connection's persistent `conn_shutdown` token and
+    /// `wait_shutdown` flag across `ctx` swaps (`COM_CHANGE_USER` / `COM_RESET_CONNECTION`),
+    /// without overwriting the session's `on_kill` / `on_reset` hooks.
+    // glue: shared control over session killer/process_info and connection shutdown state
+    pub fn from_parts_with_shutdown(
+        conn_id: u64,
+        killer: Arc<SqlKiller>,
+        kill_cancel: KillCancel,
+        process_info: Arc<ArcSwapOption<ProcessInfo>>,
+        conn_shutdown: ChildToken,
+        wait_shutdown: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         killer.conn_id.store(conn_id, Ordering::SeqCst);
         Arc::new(Self {
             conn_id,
             killer,
             kill_cancel,
             finish_cancel: Arc::new(ArcSwapOption::empty()),
-            conn_shutdown: ChildToken::new(),
-            wait_shutdown: AtomicBool::new(false),
+            conn_shutdown,
+            wait_shutdown,
             process_info,
         })
     }

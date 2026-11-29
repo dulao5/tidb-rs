@@ -7,6 +7,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::SQLWarn;
@@ -16,8 +17,10 @@ use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::ast::Stmt;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
+use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 use tidb_types::datum::Datum;
 
 use crate::column::Info;
@@ -288,6 +291,41 @@ pub trait QueryCtx: Send {
     /// Returns the shared `SqlKiller` handle for this connection/session.
     // glue: QueryCtx sql_killer accessor
     fn sql_killer(&self) -> Arc<SqlKiller>;
+
+    /// Returns the resettable `KillCancel` paired with [`Self::sql_killer`].
+    // glue: QueryCtx kill_cancel accessor for ConnControl registration
+    fn kill_cancel(&self) -> KillCancel {
+        let killer = self.sql_killer();
+        KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle())
+    }
+
+    /// Returns the session's live lock-free `ProcessInfo` slot shared with
+    /// `ServerSessionManager`.
+    // glue: QueryCtx process_info_slot accessor for ConnControl registration
+    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+        Arc::new(ArcSwapOption::empty())
+    }
+
+    /// Advises `ClientConn::handle_query` on the next action after a statement error
+    /// (`sessiontxn.GetTxnManager(sctx).OnStmtErrorForNextAction`).
+    // glue: QueryCtx on_stmt_error_for_next_action (Go conn.go:1824)
+    fn on_stmt_error_for_next_action(
+        &mut self,
+        _point: StmtErrorHandlePoint,
+        err: Error,
+    ) -> (StmtErrorAction, Result<(), Error>) {
+        error_action(err)
+    }
+
+    /// Sets `SessionVars.RetryInfo.Retrying` around a transparent statement retry.
+    // glue: QueryCtx set_retrying (Go conn.go:1831-1833)
+    fn set_retrying(&mut self, _retrying: bool) {}
+
+    /// Returns `SessionVars.RetryInfo.Retrying`.
+    // glue: QueryCtx is_retrying accessor
+    fn is_retrying(&self) -> bool {
+        false
+    }
 
     /// Parses one SQL string (possibly multi-statement) into AST statements and parser warnings.
     // glue: QueryCtx parse

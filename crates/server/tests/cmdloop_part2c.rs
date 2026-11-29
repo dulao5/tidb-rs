@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::contextutil::SQLWarn;
 use tidb_base::mysql::{self, PrivilegeType, ReloadPriv, SelectPriv, ShutdownPriv};
@@ -38,6 +39,7 @@ use tidb_parser::types::FieldType;
 use tidb_privilege::{
     Handle as PrivHandle, MySQLPrivilege, PrivilegeManager as _, UserPrivileges, UserRecord,
 };
+use tidb_runtime::cancel::KillCancel;
 use tidb_server::buffered_read_conn::BufferedReadConn;
 use tidb_server::column::Info;
 use tidb_server::conn::{ClientConn, should_install_connection_alive_during_execute};
@@ -46,6 +48,7 @@ use tidb_server::driver_tidb::TiDBDriver;
 use tidb_server::server::Server;
 use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
 use tidb_server::tls::load_tls_certificates;
+use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action, retry_ready};
 
 fn encode_native_password(pwd: &str) -> String {
     use sha1::Digest as _;
@@ -224,6 +227,85 @@ impl ResultSet for SingleStringRs {
 // Configurable Mock Driver & QueryCtx for protocol/command tests
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StmtErrorTestMode {
+    None,
+    RetryOnce,
+    AlwaysRetry,
+    ReplaceErr,
+    RetryNonRetryableResultSet,
+}
+
+struct PartialFailRs {
+    emitted: bool,
+    closed: bool,
+    infos: Vec<Info>,
+}
+
+impl PartialFailRs {
+    fn new() -> Self {
+        Self {
+            emitted: false,
+            closed: false,
+            infos: vec![Info {
+                name: "v".to_owned(),
+                org_name: "v".to_owned(),
+                column_length: 256,
+                charset: mysql::DefaultCollationID as u16,
+                tp: mysql::TypeVarString,
+                ..Info::default()
+            }],
+        }
+    }
+}
+
+#[async_trait]
+impl ResultSet for PartialFailRs {
+    fn new_chunk(&mut self) -> Result<Chunk, Error> {
+        Ok(new_chunk_with_capacity(
+            &[tidb_types::field_type::new_field_type(mysql::TypeVarString)],
+            4,
+        ))
+    }
+
+    async fn next(&mut self, _ctx: &mut dyn QueryCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.reset();
+        if !self.emitted {
+            self.emitted = true;
+            req.append_bytes(0, b"first_chunk");
+            return Ok(());
+        }
+        Err(tidb_kv::error::ErrWriteConflict.clone())
+    }
+
+    async fn finish(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn close(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.closed = true;
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn columns<'a>(&'a mut self, _ctx: &dyn QueryCtx) -> Result<&'a [Info], Error> {
+        Ok(&self.infos)
+    }
+
+    fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
+        Ok(vec![tidb_types::field_type::new_field_type(
+            mysql::TypeVarString,
+        )])
+    }
+
+    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
+        Ok(false)
+    }
+}
+
 struct CmdTestDriver {
     priv_handle: Arc<PrivHandle>,
     last_compression_level: Arc<AtomicI32>,
@@ -234,6 +316,10 @@ struct CmdTestDriver {
     server_slot: Arc<parking_lot::RwLock<Option<Arc<Server>>>>,
     default_wait_timeout: Arc<parking_lot::RwLock<String>>,
     default_idle_txn_timeout: Arc<AtomicI32>,
+    query_started_notify: Arc<tokio::sync::Notify>,
+    stmt_error_mode: Arc<parking_lot::Mutex<StmtErrorTestMode>>,
+    seen_retrying_states: Arc<parking_lot::Mutex<Vec<bool>>>,
+    retrying_attempts: Arc<AtomicUsize>,
 }
 
 impl CmdTestDriver {
@@ -248,6 +334,10 @@ impl CmdTestDriver {
             server_slot: Arc::new(parking_lot::RwLock::new(None)),
             default_wait_timeout: Arc::new(parking_lot::RwLock::new("28800".to_owned())),
             default_idle_txn_timeout: Arc::new(AtomicI32::new(0)),
+            query_started_notify: Arc::new(tokio::sync::Notify::new()),
+            stmt_error_mode: Arc::new(parking_lot::Mutex::new(StmtErrorTestMode::None)),
+            seen_retrying_states: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            retrying_attempts: Arc::new(AtomicUsize::new(0)),
         })
     }
 }
@@ -268,6 +358,9 @@ struct CmdTestCtx {
     wait_timeout: String,
     idle_txn_timeout: i64,
     killer: Arc<SqlKiller>,
+    kill_cancel: KillCancel,
+    process_info: Arc<ArcSwapOption<ProcessInfo>>,
+    retrying: bool,
     driver: Arc<CmdTestDriver>,
 }
 
@@ -283,6 +376,17 @@ impl IDriver for CmdTestDriver {
     ) -> Result<Box<dyn QueryCtx>, Error> {
         let wt = self.default_wait_timeout.read().clone();
         let idle_txn = i64::from(self.default_idle_txn_timeout.load(Ordering::SeqCst));
+        let killer = SqlKiller::new();
+        killer.conn_id.store(conn_id, Ordering::SeqCst);
+        let kill_cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
+        {
+            let notify = kill_cancel.clone();
+            killer.set_on_kill(Some(Box::new(move || notify.notify())));
+        }
+        {
+            let notify = kill_cancel.clone();
+            killer.set_on_reset(Some(Box::new(move || notify.on_reset())));
+        }
         Ok(Box::new(CmdTestCtx {
             conn_id,
             capability,
@@ -298,7 +402,10 @@ impl IDriver for CmdTestDriver {
             charset_results: "utf8mb4".to_owned(),
             wait_timeout: wt,
             idle_txn_timeout: idle_txn,
-            killer: SqlKiller::new(),
+            killer,
+            kill_cancel,
+            process_info: Arc::new(ArcSwapOption::empty()),
+            retrying: false,
             driver: Arc::new(CmdTestDriver {
                 priv_handle: Arc::clone(&self.priv_handle),
                 last_compression_level: Arc::clone(&self.last_compression_level),
@@ -309,6 +416,10 @@ impl IDriver for CmdTestDriver {
                 server_slot: Arc::clone(&self.server_slot),
                 default_wait_timeout: Arc::clone(&self.default_wait_timeout),
                 default_idle_txn_timeout: Arc::clone(&self.default_idle_txn_timeout),
+                query_started_notify: Arc::clone(&self.query_started_notify),
+                stmt_error_mode: Arc::clone(&self.stmt_error_mode),
+                seen_retrying_states: Arc::clone(&self.seen_retrying_states),
+                retrying_attempts: Arc::clone(&self.retrying_attempts),
             }),
         }))
     }
@@ -447,10 +558,65 @@ impl QueryCtx for CmdTestCtx {
     }
     fn set_session_manager(&mut self, _sm: Option<Arc<dyn SessionManager>>) {}
     fn show_process(&self) -> Option<Arc<ProcessInfo>> {
-        None
+        self.process_info.load_full()
     }
     fn sql_killer(&self) -> Arc<SqlKiller> {
         Arc::clone(&self.killer)
+    }
+    fn kill_cancel(&self) -> KillCancel {
+        self.kill_cancel.clone()
+    }
+    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+        Arc::clone(&self.process_info)
+    }
+    fn set_process_info(&mut self, sql: &str, t: SystemTime, command: u8, max_execution_time: u64) {
+        let user = self
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_default();
+        let host = self
+            .user
+            .as_ref()
+            .map(|u| u.hostname.clone())
+            .unwrap_or_default();
+        self.process_info.store(Some(Arc::new(ProcessInfo {
+            id: self.conn_id,
+            user,
+            host,
+            db: self.current_db.clone(),
+            command,
+            time: t,
+            state: self.status,
+            info: sql.to_owned(),
+            max_execution_time,
+            ..ProcessInfo::default()
+        })));
+    }
+    fn on_stmt_error_for_next_action(
+        &mut self,
+        point: StmtErrorHandlePoint,
+        err: Error,
+    ) -> (StmtErrorAction, Result<(), Error>) {
+        if point != StmtErrorHandlePoint::StmtErrAfterQuery {
+            return error_action(err);
+        }
+        match *self.driver.stmt_error_mode.lock() {
+            StmtErrorTestMode::None => error_action(err),
+            StmtErrorTestMode::RetryOnce
+            | StmtErrorTestMode::AlwaysRetry
+            | StmtErrorTestMode::RetryNonRetryableResultSet => retry_ready(),
+            StmtErrorTestMode::ReplaceErr => (
+                StmtErrorAction::StmtActionError,
+                Err(tidb_kv::error::ErrWriteConflict.clone()),
+            ),
+        }
+    }
+    fn set_retrying(&mut self, retrying: bool) {
+        self.retrying = retrying;
+    }
+    fn is_retrying(&self) -> bool {
+        self.retrying
     }
     fn user(&self) -> Option<UserIdentity> {
         self.user.clone()
@@ -506,7 +672,9 @@ impl QueryCtx for CmdTestCtx {
     }
     async fn execute_stmt(&mut self, stmt: QueryStmt) -> Result<Option<Box<dyn ResultSet>>, Error> {
         self.warnings.clear();
+        self.set_process_info(&stmt.raw_sql, SystemTime::now(), mysql::ComQuery, 0);
         self.driver.seen_queries.lock().push(stmt.raw_sql.clone());
+        self.driver.seen_retrying_states.lock().push(self.retrying);
 
         match &*stmt.node {
             tidb_parser::ast::Stmt::Use(u) => {
@@ -568,6 +736,53 @@ impl QueryCtx for CmdTestCtx {
             }
             tidb_parser::ast::Stmt::Select(_) => {
                 let sql = stmt.raw_sql.as_str();
+                if sql.contains("SLEEP") {
+                    self.driver.query_started_notify.notify_waiters();
+                    tokio::select! {
+                        _ = self.kill_cancel.cancelled() => {
+                            self.killer.handle_signal()?;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    }
+                    self.killer.handle_signal()?;
+                    return Ok(Some(Box::new(SingleStringRs::new(
+                        &["sleep"],
+                        vec![vec!["0".to_owned()]],
+                    ))));
+                }
+                if sql.contains("RETRY_TEST") {
+                    let attempt = self.driver.retrying_attempts.fetch_add(1, Ordering::SeqCst);
+                    let mode = *self.driver.stmt_error_mode.lock();
+                    match mode {
+                        StmtErrorTestMode::RetryOnce if !self.retrying && attempt == 0 => {
+                            return Err(tidb_kv::error::ErrWriteConflict.clone());
+                        }
+                        StmtErrorTestMode::RetryOnce => {
+                            return Ok(Some(Box::new(SingleStringRs::new(
+                                &["v"],
+                                vec![vec!["retried".to_owned()]],
+                            ))));
+                        }
+                        StmtErrorTestMode::AlwaysRetry => {
+                            return Err(terror::ClassOptimizer.synthesize(
+                                errno::ErrUnknown,
+                                if self.retrying {
+                                    "retry_still_failed"
+                                } else {
+                                    "initial_fail"
+                                },
+                            ));
+                        }
+                        StmtErrorTestMode::ReplaceErr => {
+                            return Err(terror::ClassOptimizer
+                                .synthesize(errno::ErrUnknown, "original_err"));
+                        }
+                        StmtErrorTestMode::RetryNonRetryableResultSet => {
+                            return Ok(Some(Box::new(PartialFailRs::new())));
+                        }
+                        StmtErrorTestMode::None => {}
+                    }
+                }
                 if sql.contains("FAIL_SECOND") {
                     return Err(terror::ClassOptimizer.synthesize(errno::ErrUnknown, "boom"));
                 }
@@ -671,6 +886,7 @@ fn start_conn(
     cc.set_dbname(db);
     cc.set_salt(salt);
     cc.set_ctx(Some(ctx));
+    cc.sync_session_manager_registration();
     let handle = tokio::spawn(async move {
         cc.run().await;
     });
@@ -702,6 +918,7 @@ async fn open_authed_ctx(
         scramble_native_password(salt, pwd).to_vec()
     };
     ctx.auth(&uid, &auth, salt, false).unwrap();
+    ctx.set_process_info("", SystemTime::now(), mysql::ComSleep, 0);
     ctx
 }
 
@@ -1471,4 +1688,379 @@ async fn wait_timeout_zero_infinite_and_idle_txn_timeout_and_shutdown_drain() {
     assert!(should_install_connection_alive_during_execute(&del, &vars));
     vars.set_in_txn(true);
     assert!(!should_install_connection_alive_during_execute(&ins, &vars));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Review #581 Must-Fix 1: Reject invalid UTF-8 / invalid GBK decode instead of U+FFFD or fallback
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_replacement() {
+    let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
+    let driver = CmdTestDriver::new(mp);
+    let mgr = ServerSessionManager::new_simple();
+    let server = Server::new(
+        Arc::clone(&driver) as Arc<dyn IDriver>,
+        Arc::clone(&mgr),
+        None,
+    );
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let salt = [b'u'; 20];
+    let ctx = open_authed_ctx(&driver, 40, cap, "root", "", &salt, "test").await;
+    let (mut cli, task) = start_conn(server, 40, cap, "root", "test", salt, ctx);
+
+    // 1. Under utf8mb4: invalid UTF-8 bytes (`0xFF 0xFE`) in COM_QUERY, COM_INIT_DB, COM_FIELD_LIST
+    //    must fail instead of substituting U+FFFD.
+    let mut bad_utf8_query = vec![mysql::ComQuery];
+    bad_utf8_query.extend_from_slice(b"INSERT INTO t(b) VALUES ('\xff\xfe')");
+    send_pkt(&mut cli, 0, &bad_utf8_query).await;
+    let (_, err_utf8) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_utf8), errno::ErrUnknown);
+    assert!(
+        String::from_utf8_lossy(&err_utf8).contains("invalid UTF-8 in SQL text"),
+        "expected strict invalid UTF-8 error, got: {:?}",
+        String::from_utf8_lossy(&err_utf8)
+    );
+    assert!(
+        driver.seen_queries.lock().is_empty(),
+        "invalid UTF-8 SQL must not reach execution or contain U+FFFD"
+    );
+
+    let mut bad_utf8_init_db = vec![mysql::ComInitDB];
+    bad_utf8_init_db.extend_from_slice(b"db_\xff\xfe");
+    send_pkt(&mut cli, 0, &bad_utf8_init_db).await;
+    let (_, err_db) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_db), errno::ErrUnknown);
+
+    let mut bad_utf8_fl = vec![mysql::ComFieldList];
+    bad_utf8_fl.extend_from_slice(b"tbl_\xff\xfe\0");
+    send_pkt(&mut cli, 0, &bad_utf8_fl).await;
+    let (_, err_fl) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_fl), errno::ErrUnknown);
+
+    // 2. Under gbk: valid GBK decodes cleanly, while invalid GBK sequences fail with 1300
+    //    (ErrInvalidCharacterString) instead of falling back to raw bytes or U+FFFD.
+    send_pkt(&mut cli, 0, b"\x03SET character_set_client = 'gbk'").await;
+    let (_, ok) = recv_pkt(&mut cli).await;
+    assert_eq!(ok[0], mysql::OKHeader);
+
+    let mut valid_gbk = vec![mysql::ComQuery];
+    valid_gbk.extend_from_slice(b"SELECT '\xd6\xd0\xce\xc4'");
+    send_pkt(&mut cli, 0, &valid_gbk).await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    let (_, row) = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    assert_eq!(&row[1..], "中文".as_bytes());
+    assert_eq!(
+        driver.seen_queries.lock().last().map(String::as_str),
+        Some("SELECT '中文'")
+    );
+
+    let seen_before = driver.seen_queries.lock().len();
+    for bad_bytes in [
+        b"SELECT '\xff\xfe'".as_slice(),
+        b"SELECT '\x81\x00'".as_slice(),
+        b"SELECT '\xd6'".as_slice(),
+    ] {
+        let mut pkt = vec![mysql::ComQuery];
+        pkt.extend_from_slice(bad_bytes);
+        send_pkt(&mut cli, 0, &pkt).await;
+        let (_, err_gbk) = recv_pkt(&mut cli).await;
+        assert_eq!(
+            parse_err_code(&err_gbk),
+            mysql::ErrInvalidCharacterString,
+            "invalid GBK {bad_bytes:?} must return 1300"
+        );
+    }
+    assert_eq!(
+        driver.seen_queries.lock().len(),
+        seen_before,
+        "invalid GBK queries must never fall back or reach parse/execute"
+    );
+
+    let mut bad_gbk_init_db = vec![mysql::ComInitDB];
+    bad_gbk_init_db.extend_from_slice(b"db_\xff");
+    send_pkt(&mut cli, 0, &bad_gbk_init_db).await;
+    let (_, err_gbk_db) = recv_pkt(&mut cli).await;
+    assert_eq!(
+        parse_err_code(&err_gbk_db),
+        mysql::ErrInvalidCharacterString
+    );
+
+    let mut bad_gbk_fl = vec![mysql::ComFieldList];
+    bad_gbk_fl.extend_from_slice(b"tbl_\xff\0");
+    send_pkt(&mut cli, 0, &bad_gbk_fl).await;
+    let (_, err_gbk_fl) = recv_pkt(&mut cli).await;
+    assert_eq!(
+        parse_err_code(&err_gbk_fl),
+        mysql::ErrInvalidCharacterString
+    );
+
+    send_pkt(&mut cli, 0, &[mysql::ComQuit]).await;
+    task.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 7. Review #581 Must-Fix 2: Live ProcessInfo & KILL QUERY / KILL CONNECTION across ctx swaps
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn conn_control_resyncs_across_change_user_rollback_and_reset_connection() {
+    let mp = build_privilege(vec![
+        make_user("alice", "pw1", SelectPriv, "default"),
+        make_user("bob", "pw2", SelectPriv, "default"),
+    ]);
+    let driver = CmdTestDriver::new(mp);
+    let mgr = ServerSessionManager::new_simple();
+    let server = Server::new(
+        Arc::clone(&driver) as Arc<dyn IDriver>,
+        Arc::clone(&mgr),
+        None,
+    );
+    let salt = [b'k'; 20];
+    let cap = mysql::ClientProtocol41 | mysql::ClientPluginAuth | mysql::ClientDeprecateEOF;
+    let conn_id = 50u64;
+    let ctx = open_authed_ctx(&driver, conn_id, cap, "alice", "pw1", &salt, "db1").await;
+    let (mut cli, task) = start_conn(Arc::clone(&server), conn_id, cap, "alice", "db1", salt, ctx);
+
+    // 1. Live ProcessInfo visible immediately via show_process_list / get_process_info.
+    let pi0 = mgr
+        .get_process_info(conn_id)
+        .expect("ProcessInfo must be visible after handshake/registration");
+    assert_eq!(pi0.user, "alice");
+    assert_eq!(pi0.db, "db1");
+    assert!(mgr.show_process_list().contains_key(&conn_id));
+
+    let build_change_user = |user: &str, pwd: &str, db: &str| {
+        let mut p = vec![mysql::ComChangeUser];
+        p.extend_from_slice(user.as_bytes());
+        p.push(0);
+        let auth = scramble_native_password(&salt, pwd);
+        p.push(auth.len() as u8);
+        p.extend_from_slice(&auth);
+        p.extend_from_slice(db.as_bytes());
+        p.push(0);
+        p.extend_from_slice(&45u16.to_le_bytes());
+        p.extend_from_slice(mysql::AuthNativePassword.as_bytes());
+        p.push(0);
+        p
+    };
+
+    // 2. Failed COM_CHANGE_USER rolls back and restores alice's ConnControl.
+    send_pkt(&mut cli, 0, &build_change_user("bob", "WRONG", "db2")).await;
+    let (_, err_1045) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_1045), errno::ErrAccessDenied);
+    let pi_after_fail = mgr.get_process_info(conn_id).unwrap();
+    assert_eq!(pi_after_fail.user, "alice");
+    assert_eq!(pi_after_fail.db, "db1");
+
+    // Helper: run blocking SELECT SLEEP(10), verify live ProcessInfo, and interrupt via KILL QUERY.
+    async fn run_blocking_and_kill_query(
+        cli: &mut tokio::io::DuplexStream,
+        driver: &CmdTestDriver,
+        mgr: &ServerSessionManager,
+        conn_id: u64,
+        expected_user: &str,
+        expected_db: &str,
+    ) {
+        let notified = driver.query_started_notify.notified();
+        send_pkt(cli, 0, b"\x03SELECT SLEEP(10)").await;
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("blocking query should start");
+
+        let pi = mgr
+            .get_process_info(conn_id)
+            .expect("live ProcessInfo during running query");
+        assert_eq!(pi.user, expected_user);
+        assert_eq!(pi.db, expected_db);
+        assert_eq!(pi.command, mysql::ComQuery);
+        assert_eq!(pi.info, "SELECT SLEEP(10)");
+        assert!(mgr.show_process_list().contains_key(&conn_id));
+
+        mgr.kill(conn_id, true, false, false);
+        let (_, err_kill) = tokio::time::timeout(Duration::from_secs(2), recv_pkt(cli))
+            .await
+            .expect("KILL QUERY must interrupt running query");
+        assert_eq!(parse_err_code(&err_kill), errno::ErrQueryInterrupted);
+        assert!(
+            String::from_utf8_lossy(&err_kill).contains("Query execution was interrupted"),
+            "unexpected 1317 message: {:?}",
+            String::from_utf8_lossy(&err_kill)
+        );
+    }
+
+    run_blocking_and_kill_query(&mut cli, &driver, &mgr, conn_id, "alice", "db1").await;
+
+    // 3. Successful COM_CHANGE_USER to bob@db2 -> ProcessInfo updates & KILL QUERY works.
+    send_pkt(&mut cli, 0, &build_change_user("bob", "pw2", "db2")).await;
+    let (_, ok_cu) = recv_pkt(&mut cli).await;
+    assert_eq!(ok_cu[0], mysql::OKHeader);
+    let pi_bob = mgr.get_process_info(conn_id).unwrap();
+    assert_eq!(pi_bob.user, "bob");
+    assert_eq!(pi_bob.db, "db2");
+    run_blocking_and_kill_query(&mut cli, &driver, &mgr, conn_id, "bob", "db2").await;
+
+    // 4. COM_RESET_CONNECTION -> ProcessInfo stays live & KILL QUERY works on the fresh session.
+    send_pkt(&mut cli, 0, &[mysql::ComResetConnection]).await;
+    let (_, ok_reset) = recv_pkt(&mut cli).await;
+    assert_eq!(ok_reset[0], mysql::OKHeader);
+    run_blocking_and_kill_query(&mut cli, &driver, &mgr, conn_id, "bob", "db2").await;
+
+    // 5. KILL CONNECTION after ctx swaps still cancels persistent conn_shutdown / wait_shutdown.
+    mgr.kill(conn_id, false, false, false);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("KILL CONNECTION must close connection even after ctx swaps")
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 8. Review #581 Must-Fix 3: OnStmtErrorForNextAction(StmtErrAfterQuery) retry & txn_err
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn handle_query_retries_once_on_stmt_action_retry_ready_and_replaces_txn_err() {
+    let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
+    let driver = CmdTestDriver::new(mp);
+    let mgr = ServerSessionManager::new_simple();
+    let server = Server::new(
+        Arc::clone(&driver) as Arc<dyn IDriver>,
+        Arc::clone(&mgr),
+        None,
+    );
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let salt = [b'r'; 20];
+    let ctx = open_authed_ctx(&driver, 60, cap, "root", "", &salt, "test").await;
+    let (mut cli, task) = start_conn(server, 60, cap, "root", "test", salt, ctx);
+
+    // 1. StmtActionRetryReady triggers 1-shot retry with RetryInfo.retrying = true, then resets false.
+    *driver.stmt_error_mode.lock() = StmtErrorTestMode::RetryOnce;
+    driver.retrying_attempts.store(0, Ordering::SeqCst);
+    driver.seen_retrying_states.lock().clear();
+
+    send_pkt(&mut cli, 0, b"\x03SELECT 'RETRY_TEST'").await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    let (_, row) = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    assert_eq!(row, b"\x07retried");
+    assert_eq!(*driver.seen_retrying_states.lock(), vec![false, true]);
+
+    // Verify retrying was reset to false after the retry succeeded.
+    *driver.stmt_error_mode.lock() = StmtErrorTestMode::None;
+    driver.seen_retrying_states.lock().clear();
+    send_pkt(&mut cli, 0, b"\x03SELECT 'ok'").await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    assert_eq!(*driver.seen_retrying_states.lock(), vec![false]);
+
+    // 2. If retry also fails, it returns the retry error without looping and resets retrying = false.
+    *driver.stmt_error_mode.lock() = StmtErrorTestMode::AlwaysRetry;
+    driver.retrying_attempts.store(0, Ordering::SeqCst);
+    driver.seen_retrying_states.lock().clear();
+    send_pkt(&mut cli, 0, b"\x03SELECT 'RETRY_TEST'").await;
+    let (_, err_retry_fail) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_retry_fail), errno::ErrUnknown);
+    assert!(String::from_utf8_lossy(&err_retry_fail).contains("retry_still_failed"));
+    assert_eq!(*driver.seen_retrying_states.lock(), vec![false, true]);
+
+    *driver.stmt_error_mode.lock() = StmtErrorTestMode::None;
+    driver.seen_retrying_states.lock().clear();
+    send_pkt(&mut cli, 0, b"\x03SELECT 'after_fail'").await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    assert_eq!(*driver.seen_retrying_states.lock(), vec![false]);
+
+    // 3. txn_err returned by OnStmtErrorForNextAction replaces original statement error.
+    *driver.stmt_error_mode.lock() = StmtErrorTestMode::ReplaceErr;
+    send_pkt(&mut cli, 0, b"\x03SELECT 'RETRY_TEST'").await;
+    let (_, err_replaced) = recv_pkt(&mut cli).await;
+    assert_eq!(
+        parse_err_code(&err_replaced),
+        errno::ErrWriteConflict,
+        "expected replaced ErrWriteConflict (9007), got {:?}",
+        String::from_utf8_lossy(&err_replaced)
+    );
+
+    // 4. Non-retryable ResultSet failure (after first chunk flushed) must NOT retry even on RetryReady.
+    *driver.stmt_error_mode.lock() = StmtErrorTestMode::RetryNonRetryableResultSet;
+    driver.retrying_attempts.store(0, Ordering::SeqCst);
+    send_pkt(&mut cli, 0, b"\x03SELECT 'RETRY_TEST'").await;
+    let _ = recv_pkt(&mut cli).await; // col_count
+    let _ = recv_pkt(&mut cli).await; // col_def
+    let (_, first_row) = recv_pkt(&mut cli).await;
+    assert_eq!(first_row, b"\x0bfirst_chunk");
+    let (_, err_mid_stream) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_mid_stream), errno::ErrWriteConflict);
+    assert_eq!(
+        driver.retrying_attempts.load(Ordering::SeqCst),
+        1,
+        "non-retryable mid-stream failure must not trigger retry"
+    );
+
+    send_pkt(&mut cli, 0, &[mysql::ComQuit]).await;
+    task.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 9. Review #581 Must-Fix 4: COM_STMT_* returns blocked(D03.1) 1235 vs unknown opcode 1105
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn com_stmt_opcodes_return_blocked_1235_and_unknown_opcode_returns_1105() {
+    let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
+    let driver = CmdTestDriver::new(mp);
+    let mgr = ServerSessionManager::new_simple();
+    let server = Server::new(
+        Arc::clone(&driver) as Arc<dyn IDriver>,
+        Arc::clone(&mgr),
+        None,
+    );
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let salt = [b'b'; 20];
+    let ctx = open_authed_ctx(&driver, 70, cap, "root", "", &salt, "test").await;
+    let (mut cli, task) = start_conn(server, 70, cap, "root", "test", salt, ctx);
+
+    for (cmd, payload) in [
+        (mysql::ComStmtPrepare, b"SELECT 1".as_slice()),
+        (mysql::ComStmtExecute, &[1, 0, 0, 0][..]),
+        (mysql::ComStmtFetch, &[1, 0, 0, 0, 1, 0, 0, 0][..]),
+        (mysql::ComStmtClose, &[1, 0, 0, 0][..]),
+        (mysql::ComStmtReset, &[1, 0, 0, 0][..]),
+        (mysql::ComStmtSendLongData, &[1, 0, 0, 0, 0, 0][..]),
+    ] {
+        let mut pkt = vec![cmd];
+        pkt.extend_from_slice(payload);
+        send_pkt(&mut cli, 0, &pkt).await;
+        let (_, err_pkt) = recv_pkt(&mut cli).await;
+        assert_eq!(
+            parse_err_code(&err_pkt),
+            errno::ErrNotSupportedYet,
+            "cmd {cmd} must return 1235 ErrNotSupportedYet"
+        );
+        let msg = String::from_utf8_lossy(&err_pkt);
+        assert!(
+            msg.contains("blocked-by:D03.1"),
+            "cmd {cmd} must report blocked-by:D03.1, got: {msg:?}"
+        );
+    }
+
+    // Opcode that Go itself rejects with ErrUnknown ("command %d not supported now").
+    send_pkt(&mut cli, 0, &[0xfe]).await;
+    let (_, err_unk) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_unk), errno::ErrUnknown);
+    assert!(
+        String::from_utf8_lossy(&err_unk).contains("command 254 not supported now"),
+        "unexpected unknown command error: {:?}",
+        String::from_utf8_lossy(&err_unk)
+    );
+
+    send_pkt(&mut cli, 0, &[mysql::ComQuit]).await;
+    task.await.unwrap();
 }

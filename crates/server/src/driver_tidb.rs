@@ -6,6 +6,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
@@ -18,10 +19,12 @@ use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_privilege::{Handle as PrivHandle, UserPrivileges};
+use tidb_runtime::cancel::KillCancel;
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
 use tidb_sessiontxn::sctx::Oracle;
+use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint};
 
 use crate::column::Info;
 use crate::driver::{self, IDriver, QueryCtx, QueryStmt};
@@ -573,6 +576,35 @@ impl QueryCtx for TiDBContext {
     // glue: QueryCtx.sql_killer
     fn sql_killer(&self) -> Arc<SqlKiller> {
         self.session.sql_killer()
+    }
+
+    // glue: QueryCtx.kill_cancel
+    fn kill_cancel(&self) -> KillCancel {
+        self.session.kill_cancel()
+    }
+
+    // glue: QueryCtx.process_info_slot
+    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+        self.session.process_info_slot()
+    }
+
+    // glue: QueryCtx.on_stmt_error_for_next_action
+    fn on_stmt_error_for_next_action(
+        &mut self,
+        point: StmtErrorHandlePoint,
+        err: Error,
+    ) -> (StmtErrorAction, Result<(), Error>) {
+        self.session.on_stmt_error_for_next_action(point, err)
+    }
+
+    // glue: QueryCtx.set_retrying
+    fn set_retrying(&mut self, retrying: bool) {
+        self.session.vars_mut().state.retry_info.retrying = retrying;
+    }
+
+    // glue: QueryCtx.is_retrying
+    fn is_retrying(&self) -> bool {
+        self.session.vars().state.retry_info.retrying
     }
 
     // glue: QueryCtx.parse

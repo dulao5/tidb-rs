@@ -781,7 +781,7 @@ impl SessionCore {
     }
 
     /// PrepareTxnCtx begins a transaction, and creates a new transaction context.
-    // go: session.PrepareTxnCtx L2 (RetryInfo.Retrying is the write path, always false)
+    // go: session.PrepareTxnCtx L2 (omits BulkDMLEnabled: write path)
     pub async fn prepare_txn_ctx(&mut self) -> Result<(), Error> {
         if self.sctx.txn.valid_or_pending() {
             return Ok(());
@@ -798,7 +798,9 @@ impl SessionCore {
             txn_mode = Pessimistic;
         }
 
-        // sessionVars.RetryInfo.Retrying: the retry of optimistic writes, always false.
+        if vars.state.retry_info.retrying {
+            txn_mode = Pessimistic;
+        }
 
         self.txn_manager
             .enter_new_txn(
@@ -814,9 +816,14 @@ impl SessionCore {
             .await
     }
 
-    // go: session.onTxnManagerStmtStartOrRetry L2 (RetryInfo.Retrying is the write path)
-    fn on_txn_manager_stmt_start_or_retry(&mut self, node: &ast::Stmt) -> Result<(), Error> {
-        // if s.sessionVars.RetryInfo.Retrying { return OnStmtRetry(ctx) }: never.
+    // go: session.onTxnManagerStmtStartOrRetry L1
+    pub(crate) fn on_txn_manager_stmt_start_or_retry(
+        &mut self,
+        node: &ast::Stmt,
+    ) -> Result<(), Error> {
+        if self.sctx.vars.state.retry_info.retrying {
+            return self.txn_manager.on_stmt_retry(&mut self.sctx);
+        }
         self.txn_manager.on_stmt_start(&mut self.sctx, Some(node))
     }
 
@@ -1644,6 +1651,19 @@ impl Session {
     // glue: N3 §3.3 KillCancel paired with SqlKiller
     pub fn kill_cancel(&self) -> KillCancel {
         self.core.sctx.kill_cancel.clone()
+    }
+
+    /// Advises the connection loop on the next action after a statement error
+    /// (`sessiontxn.GetTxnManager(sctx).OnStmtErrorForNextAction`).
+    // go-part: txnManager.OnStmtErrorForNextAction (exposed on Session for ClientConn::handle_query)
+    pub fn on_stmt_error_for_next_action(
+        &mut self,
+        point: tidb_sessiontxn::StmtErrorHandlePoint,
+        err: Error,
+    ) -> (tidb_sessiontxn::StmtErrorAction, Result<(), Error>) {
+        let core = &mut self.core;
+        core.txn_manager
+            .on_stmt_error_for_next_action(&mut core.sctx, point, err)
     }
 
     /// Sets the session's charset and collation from a MySQL collation ID.
