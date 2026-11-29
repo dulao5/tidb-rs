@@ -879,6 +879,7 @@ async fn eager_cursor_multi_batch_fetch_status_transitions_and_reset() {
         fetch_notifies: Arc::clone(&fetch_notifies),
         closed_flag: Arc::clone(&closed_flag),
         fail_close_once: Arc::new(AtomicBool::new(false)),
+        mem_root: None,
     };
 
     let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
@@ -1104,9 +1105,13 @@ fn cursor_row_container_in_memory_mem_tracker_and_oom_action() {
     // 1. Under sufficient quota: chunks stay in memory, charge MemTracker (LabelForCursorFetch),
     //    read back identically via CursorRowContainerReader, and close() releases all bytes.
     let root_mem = new_tracker(0, 64 * 1024);
+    root_mem
+        .is_root_tracker_of_sess
+        .store(true, Ordering::SeqCst);
+    root_mem.set_killer(Some(SqlKiller::new()));
     let rc = CursorRowContainer::new(fts.clone(), 16);
-    rc.get_mem_tracker().attach_to(&root_mem).unwrap();
     rc.get_mem_tracker().set_label(LabelForCursorFetch).unwrap();
+    rc.get_mem_tracker().attach_to(&root_mem).unwrap();
 
     for batch in 0..4i64 {
         let mut chk = chunk::new(&fts, 10, 10);
@@ -1143,17 +1148,23 @@ fn cursor_row_container_in_memory_mem_tracker_and_oom_action() {
     assert_eq!(rc.get_mem_tracker().bytes_consumed(), 0);
     assert_eq!(root_mem.bytes_consumed(), 0);
 
-    // 2. Under tight quota: exceeding memory triggers session OOM action cleanly (no disk spill).
+    // 2. Under tight quota on a real session root tracker (`is_root_tracker_of_sess = true`):
+    //    setting `LabelForCursorFetch` before `attach_to` preserves `PanicOnExceed` so
+    //    exceeding memory triggers session OOM action (8175) cleanly (no disk spill).
     let tight_mem = new_tracker(0, 4096); // 4 KiB quota
+    tight_mem
+        .is_root_tracker_of_sess
+        .store(true, Ordering::SeqCst);
     let killer = SqlKiller::new();
+    tight_mem.set_killer(Some(Arc::clone(&killer)));
     let panic_action = PanicOnExceed::new(Some(killer), 77);
     tight_mem.set_action_on_exceed(Some(panic_action));
     let rc_oom = CursorRowContainer::new(fts.clone(), 16);
-    rc_oom.get_mem_tracker().attach_to(&tight_mem).unwrap();
     rc_oom
         .get_mem_tracker()
         .set_label(LabelForCursorFetch)
         .unwrap();
+    rc_oom.get_mem_tracker().attach_to(&tight_mem).unwrap();
 
     let mut oom_err = None;
     for batch in 0..4i64 {
@@ -1362,6 +1373,7 @@ struct CursorMockCtx {
     fetch_notifies: Arc<AtomicUsize>,
     closed_flag: Arc<AtomicBool>,
     fail_close_once: Arc<AtomicBool>,
+    mem_root: Option<Arc<tidb_memory::tracker::Tracker>>,
 }
 
 #[async_trait]
@@ -1493,6 +1505,9 @@ impl QueryCtx for CursorMockCtx {
             self.status &= !flag;
         }
     }
+    fn mem_tracker(&self) -> Option<Arc<tidb_memory::tracker::Tracker>> {
+        self.mem_root.clone()
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1551,6 +1566,7 @@ async fn lazy_cursor_flag_executes_eagerly_and_closes_result_set() {
         fetch_notifies: Arc::clone(&fetch_notifies),
         closed_flag: Arc::clone(&closed_flag),
         fail_close_once: Arc::new(AtomicBool::new(false)),
+        mem_root: None,
     };
     let (mut mock_client, mock_server) = tokio::io::duplex(16 * 1024);
     let mut mock_cc = ClientConn::new(2011);
@@ -1592,6 +1608,7 @@ async fn handle_stmt_close_restores_statement_when_close_fails() {
         fetch_notifies: Arc::new(AtomicUsize::new(0)),
         closed_flag: Arc::new(AtomicBool::new(false)),
         fail_close_once: Arc::new(AtomicBool::new(true)),
+        mem_root: None,
     };
 
     let (mut client, server) = tokio::io::duplex(16 * 1024);
@@ -2083,4 +2100,72 @@ async fn execute_plan_cache_stmt_retries_and_replaces_txn_err_via_on_stmt_error(
     cc2.set_ctx(Some(Box::new(ctx2)));
     let err = cc2.dispatch(&exec_pkt).await.unwrap_err();
     assert!(err.to_string().contains("replaced txn error"), "got: {err}");
+}
+
+#[tokio::test]
+async fn cursor_execute_preserves_session_root_oom_action_8175() {
+    // Regression: execute_with_cursor must call set_label(LabelForCursorFetch) BEFORE
+    // attach_to(mem_root). When mem_root has `is_root_tracker_of_sess = true` (as in real
+    // SessionVars), calling set_label after attach_to detaches the child and clears
+    // `action_on_exceed` on mem_root, silently bypassing PanicOnExceed (8175).
+    let killer = SqlKiller::new();
+    let mem_root = new_tracker(0, 256); // 256 B quota; 8 chunks x 4 INT64 rows easily exceed it
+    mem_root
+        .is_root_tracker_of_sess
+        .store(true, Ordering::SeqCst);
+    mem_root.set_killer(Some(Arc::clone(&killer)));
+    mem_root.set_action_on_exceed(Some(PanicOnExceed::new(Some(Arc::clone(&killer)), 4003)));
+
+    let batches: Vec<Vec<i64>> = (0..8)
+        .map(|b| vec![b * 4, b * 4 + 1, b * 4 + 2, b * 4 + 3])
+        .collect();
+    let ctx = CursorMockCtx {
+        status: mysql::ServerStatusAutocommit,
+        killer: Arc::clone(&killer),
+        stmts: HashMap::new(),
+        next_id: 0,
+        batches,
+        next_calls: Arc::new(AtomicUsize::new(0)),
+        fetch_notifies: Arc::new(AtomicUsize::new(0)),
+        closed_flag: Arc::new(AtomicBool::new(false)),
+        fail_close_once: Arc::new(AtomicBool::new(false)),
+        mem_root: Some(Arc::clone(&mem_root)),
+    };
+
+    let (mut client, server) = tokio::io::duplex(16 * 1024);
+    let mut cc = ClientConn::new(4003);
+    cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+    cc.set_conn(BufferedReadConn::new(server));
+    cc.set_ctx(Some(Box::new(ctx)));
+
+    let mut prep_pkt = vec![mysql::ComStmtPrepare];
+    prep_pkt.extend_from_slice(b"SELECT v FROM big");
+    cc.dispatch(&prep_pkt).await.unwrap();
+    let (_, ok) = recv_pkt(&mut client).await;
+    assert_eq!(ok[0], mysql::OKHeader);
+    let stmt_id = u32::from_le_bytes([ok[1], ok[2], ok[3], ok[4]]);
+    let _ = recv_pkt(&mut client).await; // 1 column def
+
+    let exec_pkt = build_stmt_execute(stmt_id, mysql::CursorTypeReadOnly as u8, &[], None);
+    let err = cc.dispatch(&exec_pkt).await.unwrap_err();
+    assert_eq!(
+        err.code(),
+        tidb_base::errno::ErrMemoryExceedForQuery as isize,
+        "expected 8175 OOM cancel on cursor materialization, got: {err}"
+    );
+    assert_eq!(
+        mem_root.bytes_consumed(),
+        0,
+        "failed cursor materialization must release RowContainer memory"
+    );
+    // Statement remains registered with no active cursor: COM_STMT_FETCH returns 1326.
+    let mut fetch_pkt = vec![mysql::ComStmtFetch];
+    fetch_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+    fetch_pkt.extend_from_slice(&1u32.to_le_bytes());
+    let fetch_err = cc.dispatch(&fetch_pkt).await.unwrap_err();
+    assert_eq!(
+        fetch_err.code(),
+        mysql::ErrSpCursorNotOpen as isize,
+        "failed cursor open must leave statement registered without active cursor, got: {fetch_err}"
+    );
 }

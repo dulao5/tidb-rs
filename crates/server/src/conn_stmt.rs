@@ -426,11 +426,14 @@ impl ClientConn {
         };
 
         let row_container = CursorRowContainer::new(field_types.clone(), max_chunk_size);
+        // Set the label BEFORE attaching to `mem_root`: `Tracker::set_label` calls `detach()`,
+        // which clears `action_on_exceed` on a session root tracker (`is_root_tracker_of_sess`)
+        // for any non-MemDB child, which would otherwise silently disable `PanicOnExceed` (8175).
+        let _ = row_container
+            .get_mem_tracker()
+            .set_label(LabelForCursorFetch);
         if let Some(mem_root) = mem_root.as_ref() {
             let _ = row_container.get_mem_tracker().attach_to(mem_root);
-            let _ = row_container
-                .get_mem_tracker()
-                .set_label(LabelForCursorFetch);
         }
         // Store row_container in stmt immediately so it is cleaned up even if execution unwinds.
         stmt.store_row_container(Some(Arc::clone(&row_container)));
