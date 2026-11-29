@@ -131,7 +131,7 @@ pub fn parse_and_check_san(san: &str) -> Result<BTreeMap<SanType, Vec<String>>, 
             "IP" => SanType::Ip,
             _ => {
                 return Err(errors::new(format!(
-                    "unsupported SAN key {k_upper}, current only support [URI, DNS, IP]"
+                    "unsupported SAN key {k_upper}, current only support map[DNS:{{}} IP:{{}} URI:{{}}]"
                 )));
             }
         };

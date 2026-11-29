@@ -17,7 +17,7 @@ use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
-use tidb_privilege::{GLOBAL_JWKS, Handle as PrivHandle, JwksImpl, UserPrivileges};
+use tidb_privilege::{Handle as PrivHandle, UserPrivileges};
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
@@ -34,8 +34,6 @@ pub struct TiDBDriver {
     store: Arc<dyn Storage>,
     oracle: Arc<dyn Oracle>,
     global_vars: GlobalVarsFactory,
-    priv_handle: Option<Arc<PrivHandle>>,
-    jwks: Option<Arc<JwksImpl>>,
 }
 
 impl TiDBDriver {
@@ -50,24 +48,7 @@ impl TiDBDriver {
             store,
             oracle,
             global_vars,
-            priv_handle: None,
-            jwks: None,
         }
-    }
-
-    /// Attaches a cluster privilege [`PrivHandle`] used for handshake authentication and
-    /// per-session privilege checks.
-    // glue: privilege handle builder
-    pub fn with_privilege_handle(mut self, handle: Arc<PrivHandle>) -> Self {
-        self.priv_handle = Some(handle);
-        self
-    }
-
-    /// Attaches a custom [`JwksImpl`] (defaults to [`GLOBAL_JWKS`] when unset; useful in tests).
-    // glue: custom JWKS builder for tidb_auth_token tests
-    pub fn with_jwks(mut self, jwks: Arc<JwksImpl>) -> Self {
-        self.jwks = Some(jwks);
-        self
     }
 
     /// Opens a new [`TiDBContext`] configured with connection ID, capability, collation, and TLS state.
@@ -91,10 +72,7 @@ impl TiDBDriver {
         se.set_collation(i32::from(collation))?;
         se.set_client_capability(capability);
         se.set_connection_id(conn_id);
-        let mut ctx = TiDBContext::from_session(se);
-        ctx.priv_handle = self.priv_handle.as_ref().map(Arc::clone);
-        ctx.jwks = self.jwks.as_ref().map(Arc::clone);
-        Ok(ctx)
+        Ok(TiDBContext::from_session(se))
     }
 }
 
@@ -118,7 +96,6 @@ impl IDriver for TiDBDriver {
 pub struct TiDBContext {
     session: Session,
     priv_handle: Option<Arc<PrivHandle>>,
-    jwks: Option<Arc<JwksImpl>>,
 }
 
 impl TiDBContext {
@@ -128,7 +105,6 @@ impl TiDBContext {
         Self {
             session,
             priv_handle: None,
-            jwks: None,
         }
     }
 
@@ -321,22 +297,21 @@ impl QueryCtx for TiDBContext {
         salt: &[u8],
         is_unix_socket: bool,
     ) -> Result<(), Error> {
+        let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
         let Some(handle) = self.priv_handle.as_ref().map(Arc::clone) else {
-            let mut bound = user.clone();
-            if bound.auth_username.is_empty() {
-                bound.auth_username = bound.username.clone();
-            }
-            if bound.auth_hostname.is_empty() {
-                bound.auth_hostname = bound.hostname.clone();
-            }
-            self.session.vars_mut().user = Some(bound);
-            return Ok(());
+            // Fail closed when no privilege handle is attached.
+            return Err(
+                tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
+                    user.username.clone(),
+                    user.hostname.clone(),
+                    has_pwd
+                )),
+            );
         };
 
         let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
         let Some((auth_user, auth_host)) = up.match_identity(&user.username, &user.hostname, true)
         else {
-            let has_pwd = if auth_data.is_empty() { "NO" } else { "YES" };
             return Err(
                 tidb_privilege::ErrAccessDenied.fast_gen_by_args(tidb_base::go_args!(
                     user.username.clone(),
@@ -352,9 +327,7 @@ impl QueryCtx for TiDBContext {
             .tls_connection_state
             .as_ref()
             .map(Arc::clone);
-        let jwks = self.jwks.as_deref().unwrap_or(&*GLOBAL_JWKS);
-        let now = tidb_base::gostd::time::now();
-        let info = up.connection_verification_with_jwks(
+        let info = up.connection_verification(
             user,
             &auth_user,
             &auth_host,
@@ -362,9 +335,7 @@ impl QueryCtx for TiDBContext {
             salt,
             tls_state.as_deref(),
             is_unix_socket,
-            jwks,
-            &now,
-            std::time::SystemTime::now(),
+            None,
         )?;
         up.auth_success(&auth_user, &auth_host);
         let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
@@ -379,38 +350,13 @@ impl QueryCtx for TiDBContext {
             auth_plugin: user.auth_plugin.clone(),
         });
         vars.active_roles = default_roles;
-        if !info.resource_group_name.is_empty() {
+        if tidb_sessionctx::variable::tidb_vars::EnableResourceControl
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && !info.resource_group_name.is_empty()
+        {
             vars.resource_group_name = info.resource_group_name;
         }
         Ok(())
-    }
-
-    // glue: QueryCtx.auth_without_verification
-    fn auth_without_verification(&mut self, user: &UserIdentity) -> bool {
-        let Some(handle) = self.priv_handle.as_ref().map(Arc::clone) else {
-            self.session.vars_mut().user = Some(user.clone());
-            return true;
-        };
-        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
-        let auth_user = if user.auth_username.is_empty() {
-            user.username.as_str()
-        } else {
-            user.auth_username.as_str()
-        };
-        let auth_host = if user.auth_hostname.is_empty() {
-            user.hostname.as_str()
-        } else {
-            user.auth_hostname.as_str()
-        };
-        if !up.get_auth_without_verification(auth_user, auth_host) {
-            return false;
-        }
-        let default_roles = handle.get().get_default_roles(&up.user, &up.host);
-        self.session.set_privilege_manager(Some(Arc::new(up)));
-        let vars = self.session.vars_mut();
-        vars.user = Some(user.clone());
-        vars.active_roles = default_roles;
-        true
     }
 
     // glue: QueryCtx.set_port

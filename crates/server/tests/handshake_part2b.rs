@@ -22,9 +22,7 @@ use tidb_base::tls::{SanType, TlsConnectionState, parse_and_check_san};
 use tidb_base::{Error, errno, errors, mysql};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::auth::UserIdentity;
-use tidb_privilege::auth_crypto::{
-    encode_native_password, new_hash_password, scramble_native_password,
-};
+use tidb_privilege::auth_crypto::{hash_crypt, sha256_hash, sm3_hash};
 use tidb_privilege::{
     DynamicPrivRecord, GlobalPrivRecord, GlobalPrivValue, Handle as PrivHandle, JwksImpl,
     MySQLPrivilege, PrivilegeManager as _, SslType, UserPrivileges, UserRecord,
@@ -33,14 +31,54 @@ use tidb_server::buffered_read_conn::BufferedReadConn;
 use tidb_server::conn::ClientConn;
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet};
 use tidb_server::server::{Server, set_ssl_variable};
-use tidb_server::session_mgr::ServerSessionManager;
-use tidb_server::tls::{ClientAuthMode, load_tls_certificates};
+use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
+use tidb_server::tls::{AUTO_CERT_COMMON_NAME, ClientAuthMode, load_tls_certificates};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::get_sys_var;
 use tidb_sessionctx::variable::hook_state::RequireSecureTransport;
 use tidb_sessionctx::variable::statusvar::{StatusValue, get_status_vars};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+
+fn encode_native_password(pwd: &str) -> String {
+    use sha1::Digest as _;
+    if pwd.is_empty() {
+        return String::new();
+    }
+    let s1 = sha1::Sha1::digest(pwd.as_bytes());
+    let s2 = sha1::Sha1::digest(s1);
+    let mut out = String::with_capacity(41);
+    out.push('*');
+    for b in s2 {
+        out.push_str(&format!("{b:02X}"));
+    }
+    out
+}
+
+fn scramble_native_password(salt: &[u8], pwd: &str) -> [u8; 20] {
+    use sha1::Digest as _;
+    let s1 = sha1::Sha1::digest(pwd.as_bytes());
+    let s2 = sha1::Sha1::digest(s1);
+    let mut h = sha1::Sha1::new();
+    h.update(salt);
+    h.update(s2);
+    let mask = h.finalize();
+    let mut out = [0u8; 20];
+    for i in 0..20 {
+        out[i] = s1[i] ^ mask[i];
+    }
+    out
+}
+
+fn new_hash_password(pwd: &str, plugin: &str) -> String {
+    let salt = b"01234567890123456789";
+    let bytes = match plugin {
+        mysql::AuthCachingSha2Password => hash_crypt(pwd, salt, 5000, sha256_hash),
+        mysql::AuthTiDBSM3Password => hash_crypt(pwd, salt, 5000, sm3_hash),
+        _ => panic!("unsupported test plugin {plugin}"),
+    };
+    String::from_utf8(bytes).unwrap()
+}
 
 /// Serialize tests touching process-global `RequireSecureTransport`.
 static GLOBAL_RST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -219,13 +257,7 @@ impl QueryCtx for TestQueryCtx {
                 )),
             );
         };
-        let jwks = self
-            .driver
-            .jwks
-            .as_deref()
-            .unwrap_or(&*tidb_privilege::GLOBAL_JWKS);
-        let now = tidb_base::gostd::time::now();
-        let _info = up.connection_verification_with_jwks(
+        let _info = up.connection_verification(
             user,
             &auth_user,
             &auth_host,
@@ -233,9 +265,7 @@ impl QueryCtx for TestQueryCtx {
             salt,
             self.tls_state.as_deref(),
             is_unix_socket,
-            jwks,
-            &now,
-            std::time::SystemTime::now(),
+            self.driver.jwks.as_deref(),
         )?;
         up.auth_success(&auth_user, &auth_host);
         self.active_roles = self
@@ -245,9 +275,6 @@ impl QueryCtx for TestQueryCtx {
             .get_default_roles(&auth_user, &auth_host);
         self.up = Some(Arc::new(up));
         Ok(())
-    }
-    fn auth_without_verification(&mut self, _user: &UserIdentity) -> bool {
-        true
     }
     fn set_port(&mut self, port: &str) {
         self.port = port.to_owned();
@@ -776,12 +803,19 @@ fn r41_auto_tls_ecdsa_p256_persists_0600_and_ignores_rsa_key_size() {
     let key_pem = std::fs::read_to_string(&key_path).unwrap();
     assert!(key_pem.contains("BEGIN PRIVATE KEY"));
 
-    // Verify certificate CN matches Go TiDB.
+    // Verify certificate CN matches Go TiDB (`TiDB_Server_Auto_Generated_Server_Certificate`).
     let certs: Vec<_> = CertificateDer::pem_file_iter(&cert_path)
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(certs.len(), 1);
+    assert!(
+        certs[0]
+            .as_ref()
+            .windows(AUTO_CERT_COMMON_NAME.len())
+            .any(|w| w == AUTO_CERT_COMMON_NAME.as_bytes()),
+        "auto-tls cert DER must carry Go's CommonName"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -830,9 +864,12 @@ fn tls_four_client_auth_modes_and_server_reload() {
     let mgr = ServerSessionManager::new_simple();
     let server = Server::new(driver, mgr, None);
     assert!(server.get_tls_config().is_none());
+    assert_eq!(server.capability() & mysql::ClientSSL, 0);
     server.update_tls_config(c4);
     assert!(server.get_tls_config().is_some());
-    assert_ne!(server.capability() & mysql::ClientSSL, 0);
+    // Go `Server.UpdateTLSConfig` (server.go:954-956) only swaps the TLS config pointer and
+    // does NOT mutate `capability`.
+    assert_eq!(server.capability() & mysql::ClientSSL, 0);
 
     set_ssl_variable(ca, key, cert);
     assert_eq!(get_sys_var("have_ssl").unwrap().value, "YES");
@@ -1265,9 +1302,10 @@ async fn handshake_require_secure_transport_and_1040_checkpoints() {
     // 3) 1st 1040 check point (in writeInitialHandshake): single 1040 written by handle_handshake_result,
     //    handshake_error_total does NOT increment.
     {
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 1);
+        let dummy = ConnControl::from_killer(999, SqlKiller::new());
+        mgr.register_conn(Arc::clone(&dummy));
         let server = Server::new(Arc::clone(&driver), Arc::clone(&mgr), None);
-        server.set_max_connections(1);
-        server.set_extra_connection_count(1);
         let err_before = tidb_metrics::handshake_error_total();
 
         let (srv_stream, mut cli) = tcp_pair().await;
@@ -1289,13 +1327,14 @@ async fn handshake_require_secure_transport_and_1040_checkpoints() {
             err_before,
             "1040 must NOT increment tidb_server_handshake_error_total"
         );
+        mgr.unregister_conn(999);
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 0);
     }
 
     // 4) 2nd 1040 check point (after greeting sent, before checkAuthPlugin): Go double-write contract.
     {
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 1);
         let server = Server::new(Arc::clone(&driver), Arc::clone(&mgr), None);
-        server.set_max_connections(1);
-        server.set_extra_connection_count(0);
         let err_before = tidb_metrics::handshake_error_total();
 
         let (srv_stream, mut cli) = tcp_pair().await;
@@ -1312,7 +1351,8 @@ async fn handshake_require_secure_transport_and_1040_checkpoints() {
         // Wait for initial greeting (1st check point passed with 0 active conns).
         let _ = read_mysql_packet(&mut cli).await;
         // Now saturate max_connections before sending HandshakeResponse so 2nd check point hits 1040!
-        server.set_extra_connection_count(1);
+        let dummy = ConnControl::from_killer(1000, SqlKiller::new());
+        mgr.register_conn(Arc::clone(&dummy));
         let cap = mysql::ClientProtocol41 | mysql::ClientSecureConnection | mysql::ClientPluginAuth;
         let resp = build_handshake_response(cap, "root", &[], "", mysql::AuthNativePassword);
         write_mysql_packet(&mut cli, 1, &resp).await;
@@ -1323,6 +1363,37 @@ async fn handshake_require_secure_transport_and_1040_checkpoints() {
         assert_eq!(parse_err_code(&err2), errno::ErrConCount);
         assert!(h.await.unwrap().is_err());
         assert_eq!(tidb_metrics::handshake_error_total(), err_before);
+        mgr.unregister_conn(1000);
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 0);
+    }
+
+    // 5) Pre-bootstrap gate: when sysvar_ready is false, TCP logins fail closed with 3159
+    //    until the first mysql.global_variables rebuild completes.
+    {
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = Server::new_with_sysvar_ready(
+            Arc::clone(&driver),
+            Arc::clone(&mgr),
+            None,
+            Arc::clone(&ready),
+        );
+        let (srv_stream, mut cli) = tcp_pair().await;
+        let srv = Arc::clone(&server);
+        let h = tokio::spawn(async move {
+            let mut cc = ClientConn::with_server(
+                35,
+                Arc::clone(&srv),
+                BufferedReadConn::from_tcp(srv_stream),
+            );
+            cc.handshake().await
+        });
+        let _ = read_mysql_packet(&mut cli).await;
+        let cap = mysql::ClientProtocol41 | mysql::ClientSecureConnection | mysql::ClientPluginAuth;
+        let resp = build_handshake_response(cap, "root", &[], "", mysql::AuthNativePassword);
+        write_mysql_packet(&mut cli, 1, &resp).await;
+        let (_seq, err_pkt) = read_mysql_packet(&mut cli).await;
+        assert_eq!(parse_err_code(&err_pkt), errno::ErrSecureTransportRequired);
+        assert!(h.await.unwrap().is_err());
     }
 }
 
@@ -1341,14 +1412,19 @@ async fn handshake_auth_socket_tidb_auth_token_and_init_connect() {
     std::fs::write(
         &jwks_path,
         serde_json::to_vec(&json!({
-            "keys": [{"kty": "oct", "kid": "t1", "k": URL_SAFE_NO_PAD.encode(hmac_secret)}]
+            "keys": [{"kty": "oct", "kid": "t1", "alg": "HS256", "k": URL_SAFE_NO_PAD.encode(hmac_secret)}]
         }))
         .unwrap(),
     )
     .unwrap();
     let jwks = Arc::new(JwksImpl::new());
-    jwks.set_filepath(jwks_path.to_string_lossy().as_ref());
-    jwks.load().unwrap();
+    jwks.load_jwks_for_auth_token(
+        None,
+        None,
+        jwks_path.to_string_lossy().as_ref(),
+        std::time::Duration::ZERO,
+    )
+    .unwrap();
 
     let current_os_user = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
         .unwrap()
@@ -1359,6 +1435,11 @@ async fn handshake_auth_socket_tidb_auth_token_and_init_connect() {
     // auth_socket user matching current OS user on localhost
     mp.add_user(
         UserRecord::new("localhost", &current_os_user, mysql::SelectPriv)
+            .with_auth_plugin(mysql::AuthSocket),
+    );
+    // auth_socket user NOT matching current OS user on localhost
+    mp.add_user(
+        UserRecord::new("localhost", "definitely_not_this_user", mysql::SelectPriv)
             .with_auth_plugin(mysql::AuthSocket),
     );
     // tidb_auth_token user
@@ -1408,20 +1489,24 @@ async fn handshake_auth_socket_tidb_auth_token_and_init_connect() {
         assert_eq!(ok_pkt[0], mysql::OKHeader);
         h.await.unwrap().unwrap();
     }
-    // Mismatched OS user via mock_os_user -> 1045
+    // Mismatched OS user via real SO_PEERCRED -> 1045
     {
         let mut cli = UnixStream::connect(&sock_path).await.unwrap();
         let (srv_stream, _) = ul.accept().await.unwrap();
         let srv = Arc::clone(&server);
         let h = tokio::spawn(async move {
             let mut cc = ClientConn::with_server(41, srv, BufferedReadConn::from_unix(srv_stream));
-            cc.set_mock_os_user(Some("definitely_not_this_user".to_owned()));
             cc.handshake().await
         });
         let _ = read_mysql_packet(&mut cli).await;
         let cap = mysql::ClientProtocol41 | mysql::ClientSecureConnection | mysql::ClientPluginAuth;
-        let resp =
-            build_handshake_response(cap, &current_os_user, &[], "", mysql::AuthNativePassword);
+        let resp = build_handshake_response(
+            cap,
+            "definitely_not_this_user",
+            &[],
+            "",
+            mysql::AuthNativePassword,
+        );
         write_mysql_packet(&mut cli, 1, &resp).await;
         let (_seq, err_pkt) = read_mysql_packet(&mut cli).await;
         assert_eq!(parse_err_code(&err_pkt), errno::ErrAccessDenied);

@@ -27,6 +27,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -58,10 +59,23 @@ pub struct SysVarSync {
     inner: Arc<Inner>,
 }
 
+/// Optional hook invoked right after each successful `SysVarCache::rebuild` (used by
+/// `--protocol-engine=server` to rebuild TLS `ClientAuth` when `require_secure_transport` changes).
+pub type OnRebuildCallback = Arc<dyn Fn(&SysVarCache) + Send + Sync>;
+
 struct Inner {
     cache: Arc<SysVarCache>,
     /// Cached key-value rows of `mysql.tidb` (`tidb_gc_*` variables).
     tidb_table: Arc<RwLock<HashMap<String, String>>>,
+    /// Becomes `true` once `mysql.global_variables` has been loaded and read-only globals synced
+    /// at least once.
+    loaded: Arc<AtomicBool>,
+    /// Becomes `true` after the very first rebuild attempt finishes (success or failure).
+    first_attempt_done: Arc<AtomicBool>,
+    /// Wakes `wait_initial_load` when `first_attempt_done` transitions to `true`.
+    first_attempt_notify: Arc<tokio::sync::Notify>,
+    /// Optional callback invoked after every successful rebuild.
+    on_rebuild: Arc<Mutex<Option<OnRebuildCallback>>>,
     /// Wakes the loop (watch events come from the watch task's clone; `Exit` from here).
     events: Mutex<Sender<LoopEvent>>,
     /// Stops the watch task.
@@ -135,17 +149,41 @@ impl SysVarSync {
         period: Duration,
     ) -> (SysVarSync, Sender<LoopEvent>) {
         let cache = Arc::new(SysVarCache::new());
+        let loaded = Arc::new(AtomicBool::new(false));
+        let first_attempt_done = Arc::new(AtomicBool::new(false));
+        let first_attempt_notify = Arc::new(tokio::sync::Notify::new());
+        let on_rebuild: Arc<Mutex<Option<OnRebuildCallback>>> = Arc::new(Mutex::new(None));
         let (tx, rx) = std::sync::mpsc::channel();
         let (stop, _) = tokio::sync::watch::channel(false);
         let loop_cache = Arc::clone(&cache);
+        let loop_loaded = Arc::clone(&loaded);
+        let loop_first_done = Arc::clone(&first_attempt_done);
+        let loop_first_notify = Arc::clone(&first_attempt_notify);
+        let loop_on_rebuild = Arc::clone(&on_rebuild);
         let thread = std::thread::Builder::new()
             .name("sysvar-cache".to_owned())
-            .spawn(move || run(&loop_cache, fetch, &rx, period, &notifier))
+            .spawn(move || {
+                run(
+                    &loop_cache,
+                    fetch,
+                    &rx,
+                    period,
+                    &notifier,
+                    &loop_loaded,
+                    &loop_first_done,
+                    &loop_first_notify,
+                    &loop_on_rebuild,
+                )
+            })
             .expect("spawn the sysvar cache thread");
         let sync = SysVarSync {
             inner: Arc::new(Inner {
                 cache,
                 tidb_table,
+                loaded,
+                first_attempt_done,
+                first_attempt_notify,
+                on_rebuild,
                 events: Mutex::new(tx.clone()),
                 stop,
                 thread: Mutex::new(Some(thread)),
@@ -157,6 +195,30 @@ impl SysVarSync {
     /// The cache every new session reads its global values from.
     pub fn cache(&self) -> &Arc<SysVarCache> {
         &self.inner.cache
+    }
+
+    /// Shared readiness flag that becomes `true` after the first successful sysvar cache rebuild
+    /// and read-only global atomic sync (including `require_secure_transport`).
+    pub fn loaded_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.loaded)
+    }
+
+    /// Waits up to `timeout` for the very first rebuild attempt to complete (success or failure),
+    /// so startup TLS loading sees persisted `require_secure_transport` on a healthy cluster.
+    pub async fn wait_initial_load(&self, timeout: Duration) {
+        if self.inner.first_attempt_done.load(Ordering::Acquire) {
+            return;
+        }
+        let notified = self.inner.first_attempt_notify.notified();
+        if self.inner.first_attempt_done.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, notified).await;
+    }
+
+    /// Installs a callback invoked synchronously after every successful `SysVarCache::rebuild`.
+    pub fn set_on_rebuild(&self, cb: OnRebuildCallback) {
+        *self.inner.on_rebuild.lock() = Some(cb);
     }
 
     /// Shared snapshot of `mysql.tidb` (`tidb_gc_*`), updated alongside `cache`.
@@ -176,12 +238,17 @@ impl SysVarSync {
 /// which stops the server; here the node keeps running with the cache unbuilt (new
 /// sessions stay on the PoC) and the loop starts again at the next event (D06.5 spec §8.3).
 // glue: the loop's I/O (events from the channel, the 30 s timer, sleeping) and its restart after a failed first rebuild
+#[allow(clippy::too_many_arguments)]
 fn run(
     cache: &SysVarCache,
     mut fetch: Fetch,
     rx: &Receiver<LoopEvent>,
     period: Duration,
     notifier: &EtcdNotifier,
+    loaded: &AtomicBool,
+    first_attempt_done: &AtomicBool,
+    first_attempt_notify: &tokio::sync::Notify,
+    on_rebuild: &Mutex<Option<OnRebuildCallback>>,
 ) {
     // Go's rebuildSysVarCache(ctx) on the loop's session; no hook session: no SetGlobal hook
     // runs (D06.5 spec §8.4). The first success is logged once (after a failed start it
@@ -189,12 +256,34 @@ fn run(
     // `tidbrs_sysvar_cache_loaded` is 0 until then.
     let mut built = false;
     tidb_metrics::sysvar_cache_loaded(false);
+    let signal_first_attempt = || {
+        if !first_attempt_done.swap(true, Ordering::AcqRel) {
+            first_attempt_notify.notify_waiters();
+        }
+    };
     let mut rebuild = || {
-        cache.rebuild(None, &mut *fetch)?;
-        // Sync the 5 read-only global memory/OOM/log atomics without running write/DDL/PD hooks.
+        let res = cache.rebuild(None, &mut *fetch);
+        if let Err(e) = res {
+            signal_first_attempt();
+            return Err(e);
+        }
+        // Sync the 5 read-only global memory/OOM/log atomics AND `require_secure_transport`
+        // without running write/DDL/PD hooks.
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
             cache.global_var(name).ok()
         });
+        let require_tls = cache
+            .global_var("require_secure_transport")
+            .ok()
+            .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v));
+        tidb_sessionctx::variable::hook_state::RequireSecureTransport
+            .store(require_tls, Ordering::SeqCst);
+        let cb = on_rebuild.lock().as_ref().map(Arc::clone);
+        if let Some(cb) = cb {
+            cb(cache);
+        }
+        loaded.store(true, Ordering::Release);
+        signal_first_attempt();
         if !std::mem::replace(&mut built, true) {
             tidb_metrics::sysvar_cache_loaded(true);
             tidb_base::log_info!("global variables loaded from mysql.global_variables");
@@ -568,5 +657,59 @@ mod tests {
 
         stop_and_join(sync);
         ctrl_rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sysvar_rebuild_syncs_require_secure_transport_and_fires_callback() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
+        let prev_rst = tidb_sessionctx::variable::hook_state::RequireSecureTransport
+            .swap(false, Ordering::SeqCst);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let notifier = EtcdNotifier {
+            etcd: None,
+            rt: rt.handle().clone(),
+        };
+        let on_flag = Arc::new(AtomicBool::new(true));
+        let on_flag_fetch = Arc::clone(&on_flag);
+        let fetch: Fetch = Box::new(move || {
+            let mut m = HashMap::new();
+            m.insert(
+                "require_secure_transport".to_owned(),
+                if on_flag_fetch.load(Ordering::SeqCst) {
+                    "ON".to_owned()
+                } else {
+                    "OFF".to_owned()
+                },
+            );
+            Ok(m)
+        });
+        let (sync, tx) = SysVarSync::start_with(fetch, notifier, Duration::from_secs(3600));
+        let cb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cb_hits_ref = Arc::clone(&cb_hits);
+        sync.set_on_rebuild(Arc::new(move |_| {
+            cb_hits_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+        rt.block_on(sync.wait_initial_load(Duration::from_secs(2)));
+        assert!(sync.loaded_flag().load(Ordering::Acquire));
+        assert!(
+            tidb_sessionctx::variable::hook_state::RequireSecureTransport.load(Ordering::SeqCst),
+            "persisted require_secure_transport=ON must sync into RequireSecureTransport atomic"
+        );
+
+        // Toggle to OFF and trigger a watch rebuild.
+        on_flag.store(false, Ordering::SeqCst);
+        tx.send(LoopEvent::Watch).unwrap();
+        eventually(|| {
+            !tidb_sessionctx::variable::hook_state::RequireSecureTransport.load(Ordering::SeqCst)
+        });
+        assert!(cb_hits.load(Ordering::SeqCst) >= 1);
+
+        stop_and_join(sync);
+        tidb_sessionctx::variable::hook_state::RequireSecureTransport
+            .store(prev_rst, Ordering::SeqCst);
     }
 }

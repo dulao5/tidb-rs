@@ -21,7 +21,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, ProtocolVersion, SignatureScheme};
 use tidb_base::tls::{TLS_VERSION_12, TLS_VERSION_13, TlsConnectionState};
 use tidb_base::{Error, errors};
-use tidb_privilege::{GLOBAL_JWKS, JwksImpl};
+use tidb_privilege::GLOBAL_JWKS;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
@@ -148,6 +148,51 @@ impl ClientCertVerifier for RequestClientCertVerifier {
     }
 }
 
+/// Returns the OS hostname matching Go `os.Hostname()` (`uname`/`gethostname`), with a fallback
+/// to `/proc/sys/kernel/hostname` and `"localhost"`.
+// glue: Go os.Hostname() equivalent for auto-tls certificate SAN
+fn os_hostname() -> String {
+    if let Ok(os_str) = nix::unistd::gethostname() {
+        let s = os_str.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "localhost".to_owned()
+}
+
+/// Formats a file read error matching Go's `os.ReadFile` (`open <path>: no such file or directory`).
+// glue: Go os.ReadFile error string for TLS certificate loading
+fn format_open_error(path: &Path, err: &io::Error) -> Error {
+    let detail = match err.kind() {
+        io::ErrorKind::NotFound => "no such file or directory".to_owned(),
+        io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+        _ => err.to_string(),
+    };
+    errors::new(format!("open {}: {detail}", path.display()))
+}
+
+/// Go `tls.CipherSuites()` names enabled by `rustls` (R38: AEAD + forward-secret ECDHE under TLS
+/// 1.2 plus TLS 1.3), in Go's exact `tls.CipherSuites()` order.
+const ENABLED_GO_CIPHER_NAMES: &[&str] = &[
+    "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+    "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+    "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+];
+
 /// Generates a self-signed ECDSA P-256 certificate (ignoring `rsa_key_size` per ruling `R41`),
 /// writes `<cert_path>` and `<key_path>` (mode `0600`), and logs Go's `INFO "TLS Certificates created"`.
 // glue: Go pkg/util/misc.go CreateCertificates (ECDSA P-256 per R41)
@@ -169,17 +214,12 @@ pub fn create_self_signed_tls_certificates(
             .map_err(|e| errors::new(format!("create key directory failed: {e}")))?;
     }
 
-    let hostname = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "localhost".to_owned());
-    let mut san_names = vec![hostname.clone()];
-    if hostname != "localhost" {
-        san_names.push("localhost".to_owned());
-    }
+    let hostname = os_hostname();
+    let san_names = vec![hostname];
 
     let mut params = rcgen::CertificateParams::new(san_names)
         .map_err(|e| errors::new(format!("build auto-tls certificate params failed: {e}")))?;
+    params.serial_number = Some(rcgen::SerialNumber::from(1u64));
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
         .distinguished_name
@@ -270,20 +310,30 @@ pub fn load_tls_certificates(
         (Path::new(cert), Path::new(key))
     };
 
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .and_then(|iter| iter.collect::<Result<Vec<_>, _>>())
-        .map_err(|e| {
-            let err = errors::new(format!("{}: {e}", cert_path.display()));
+    let cert_bytes = std::fs::read(cert_path).map_err(|e| {
+        let err = format_open_error(cert_path, &e);
+        tidb_base::log_warn!("load x509 failed", "error" => &err);
+        err
+    })?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            let err = errors::new("tls: failed to find any PEM data in certificate input");
             tidb_base::log_warn!("load x509 failed", "error" => &err);
             err
         })?;
     if certs.is_empty() {
-        let err = errors::new(format!("{}: no certificate found", cert_path.display()));
+        let err = errors::new("tls: failed to find any PEM data in certificate input");
         tidb_base::log_warn!("load x509 failed", "error" => &err);
         return Err(err);
     }
-    let private_key = PrivateKeyDer::from_pem_file(key_path).map_err(|e| {
-        let err = errors::new(format!("{}: {e}", key_path.display()));
+    let key_bytes = std::fs::read(key_path).map_err(|e| {
+        let err = format_open_error(key_path, &e);
+        tidb_base::log_warn!("load x509 failed", "error" => &err);
+        err
+    })?;
+    let private_key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|_| {
+        let err = errors::new("tls: failed to find any PEM data in key input");
         tidb_base::log_warn!("load x509 failed", "error" => &err);
         err
     })?;
@@ -308,7 +358,7 @@ pub fn load_tls_certificates(
     let mut has_client_ca = false;
     let (builder_with_auth, client_auth_mode) = if !ca.is_empty() {
         let ca_bytes = std::fs::read(ca).map_err(|e| {
-            let err = errors::new(format!("{ca}: {e}"));
+            let err = format_open_error(Path::new(ca), &e);
             tidb_base::log_warn!("read file failed", "error" => &err);
             err
         })?;
@@ -366,22 +416,19 @@ pub fn load_tls_certificates(
     };
 
     // Ruling R38: rustls ring provider supports only AEAD+ECDHE TLS 1.2 & TLS 1.3 suites.
-    let tls13_only = min_tls_version == "TLSv1.3";
-    let cipher_names: Vec<String> = provider
-        .cipher_suites
-        .iter()
-        .filter(|cs| !tls13_only || cs.version() == &rustls::version::TLS13)
-        .map(|cs| format!("{:?}", cs.suite()))
-        .collect();
-    let cipher_name_refs: Vec<&str> = cipher_names.iter().map(String::as_str).collect();
+    // Match Go `pkg/util/misc.go:542-555`: log all enabled Go cipher suite names in Go order.
     tidb_base::log_info!(
         "Enabled ciphersuites",
-        "cipherNames" => cipher_name_refs.as_slice(),
+        "cipherNames" => ENABLED_GO_CIPHER_NAMES,
     );
 
     let server_config = builder_with_auth
         .with_single_cert(certs, private_key)
-        .map_err(|e| errors::new(format!("configure TLS certificate failed: {e}")))?;
+        .map_err(|e| {
+            let err = errors::new(format!("tls: private key does not match public key ({e})"));
+            tidb_base::log_warn!("load x509 failed", "error" => &err);
+            err
+        })?;
 
     Ok((
         Some(Arc::new(TlsServerConfig {
@@ -462,7 +509,9 @@ pub fn init_jwks_reload(
     }
     let interval = match tidb_base::gostd::time::parse_duration(refresh_interval_str) {
         Ok(ns) if ns > 0 => Duration::from_nanos(ns as u64),
-        _ => {
+        // Go: non-positive interval disables periodic refresh without logging a parse error.
+        Ok(_) => Duration::ZERO,
+        Err(_) => {
             tidb_base::log_error!(
                 "Fail to parse security.auth-token-refresh-interval. Use default value",
                 "security.auth-token-refresh-interval" => refresh_interval_str,
@@ -471,39 +520,6 @@ pub fn init_jwks_reload(
         }
     };
     if GLOBAL_JWKS
-        .load_static_jwks_for_auth_token(Some(runtime), Some(cancel), jwks_path, interval)
-        .is_err()
-    {
-        tidb_base::log_error!(
-            "Fail to load JWKS from the path",
-            "jwks" => jwks_path,
-        );
-    }
-}
-
-/// Testable variant of [`init_jwks_reload`] targeting a caller-provided [`JwksImpl`].
-// glue: testable JWKS reload wiring
-pub fn init_jwks_reload_with(
-    jwks: &Arc<JwksImpl>,
-    runtime: &tokio::runtime::Handle,
-    cancel: CancellationToken,
-    jwks_path: &str,
-    refresh_interval_str: &str,
-) {
-    if jwks_path.is_empty() {
-        return;
-    }
-    let interval = match tidb_base::gostd::time::parse_duration(refresh_interval_str) {
-        Ok(ns) if ns > 0 => Duration::from_nanos(ns as u64),
-        _ => {
-            tidb_base::log_error!(
-                "Fail to parse security.auth-token-refresh-interval. Use default value",
-                "security.auth-token-refresh-interval" => refresh_interval_str,
-            );
-            DEFAULT_AUTH_TOKEN_REFRESH_INTERVAL
-        }
-    };
-    if jwks
         .load_jwks_for_auth_token(Some(runtime), Some(cancel), jwks_path, interval)
         .is_err()
     {

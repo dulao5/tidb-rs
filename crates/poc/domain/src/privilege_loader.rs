@@ -961,66 +961,114 @@ pub fn decode_mysql_global_priv(
         let host = col_str(&row, Some(host_id)).to_lowercase();
         let user = col_str(&row, Some(user_id));
         let priv_data = col_str(&row, Some(priv_id));
-        let (priv_val, broken) = if priv_data.is_empty() {
-            (GlobalPrivValue::default(), false)
-        } else {
-            match serde_json::from_str::<serde_json::Value>(&priv_data) {
-                Ok(serde_json::Value::Object(map)) => {
-                    let ssl_type_raw = map.get("ssl_type").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let mut broken = false;
-                    let ssl_type = match SslType::from_i64(ssl_type_raw) {
+        let (priv_val, broken) = parse_global_priv_json(&priv_data, &user, &host);
+        out.push_global_priv(GlobalPrivRecord::with_priv(user, host, priv_val, broken));
+    }
+    Ok(())
+}
+
+/// Decodes `mysql.global_priv.Priv` JSON matching Go's `encoding/json.Unmarshal` semantics:
+/// - empty string or JSON `null` -> default (`SslType::None`), not broken;
+/// - JSON object keys match exact lowercase first, else case-insensitively (e.g. `SSL_TYPE`);
+/// - JSON `null` for an individual field keeps its default value (not broken);
+/// - any field type mismatch, invalid `ssl_type`, invalid SAN, or non-object/malformed JSON
+///   marks the record broken (`broken = true`) and logs Go's error line.
+// glue: Go json.Unmarshal semantics for mysql.global_priv.Priv
+fn parse_global_priv_json(priv_data: &str, user: &str, host: &str) -> (GlobalPrivValue, bool) {
+    if priv_data.is_empty() {
+        return (GlobalPrivValue::default(), false);
+    }
+    let log_broken = || {
+        tidb_base::log_error!(
+            "one user global priv data is broken, forbidden login until data be fixed",
+            "user" => user,
+            "host" => host,
+        );
+    };
+    let val = match serde_json::from_str::<serde_json::Value>(priv_data) {
+        Ok(v) => v,
+        Err(_) => {
+            log_broken();
+            return (GlobalPrivValue::default(), true);
+        }
+    };
+    match val {
+        serde_json::Value::Null => (GlobalPrivValue::default(), false),
+        serde_json::Value::Object(map) => {
+            // Go encoding/json matches exact key name first, else case-insensitive ASCII match.
+            let lookup = |target: &str| -> Option<&serde_json::Value> {
+                if let Some(v) = map.get(target) {
+                    return Some(v);
+                }
+                map.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                    .map(|(_, v)| v)
+            };
+
+            let mut broken = false;
+            let ssl_type = match lookup("ssl_type") {
+                None | Some(serde_json::Value::Null) => SslType::None,
+                Some(serde_json::Value::Number(n)) => {
+                    match n.as_i64().and_then(SslType::from_i64) {
                         Some(st) => st,
                         None => {
                             broken = true;
                             SslType::None
                         }
-                    };
-                    let str_field = |key: &str| {
-                        map.get(key)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_owned()
-                    };
-                    let ssl_cipher = str_field("ssl_cipher");
-                    let x509_issuer = str_field("x509_issuer");
-                    let x509_subject = str_field("x509_subject");
-                    let san = str_field("san");
-                    let sans = if !san.is_empty() {
-                        match tidb_base::tls::parse_and_check_san(&san) {
-                            Ok(parsed) => parsed,
-                            Err(_) => {
-                                broken = true;
-                                std::collections::BTreeMap::new()
-                            }
-                        }
-                    } else {
+                    }
+                }
+                Some(_) => {
+                    broken = true;
+                    SslType::None
+                }
+            };
+
+            let mut str_field = |key: &str| -> String {
+                match lookup(key) {
+                    None | Some(serde_json::Value::Null) => String::new(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(_) => {
+                        broken = true;
+                        String::new()
+                    }
+                }
+            };
+            let ssl_cipher = str_field("ssl_cipher");
+            let x509_issuer = str_field("x509_issuer");
+            let x509_subject = str_field("x509_subject");
+            let san = str_field("san");
+            let sans = if !broken && !san.is_empty() {
+                match tidb_base::tls::parse_and_check_san(&san) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        broken = true;
                         std::collections::BTreeMap::new()
-                    };
-                    (
-                        GlobalPrivValue {
-                            ssl_type,
-                            ssl_cipher,
-                            x509_issuer,
-                            x509_subject,
-                            san,
-                            sans,
-                        },
-                        broken,
-                    )
+                    }
                 }
-                _ => {
-                    tidb_base::log_error!(
-                        "one user global priv data is broken, forbidden login until data be fixed",
-                        "user" => user.as_str(),
-                        "host" => host.as_str(),
-                    );
-                    (GlobalPrivValue::default(), true)
-                }
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            if broken {
+                log_broken();
+                return (GlobalPrivValue::default(), true);
             }
-        };
-        out.push_global_priv(GlobalPrivRecord::with_priv(user, host, priv_val, broken));
+            (
+                GlobalPrivValue {
+                    ssl_type,
+                    ssl_cipher,
+                    x509_issuer,
+                    x509_subject,
+                    san,
+                    sans,
+                },
+                false,
+            )
+        }
+        _ => {
+            log_broken();
+            (GlobalPrivValue::default(), true)
+        }
     }
-    Ok(())
 }
 
 /// Decodes scanned TiKV records of `mysql.db` into `out`.
@@ -1981,5 +2029,31 @@ mod tests {
         let gp_bad = mp.match_global_priv("u_bad_san", "127.0.0.1").unwrap();
         assert!(gp_bad.broken);
         assert!(gp_bad.require_ssl);
+    }
+
+    #[test]
+    fn parse_global_priv_json_matches_go_json_unmarshal_strictness() {
+        // Case-insensitive key matching (`SSL_TYPE` -> SslType::Any, not broken).
+        let (val, broken) = parse_global_priv_json(r#"{"SSL_TYPE":1}"#, "u1", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::Any);
+
+        // Top-level `null` and field-level `null` -> defaults, NOT broken (Go json.Unmarshal).
+        let (val, broken) = parse_global_priv_json("null", "u2", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::None);
+        let (val, broken) =
+            parse_global_priv_json(r#"{"ssl_type":null,"ssl_cipher":null}"#, "u2", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::None);
+        assert!(val.ssl_cipher.is_empty());
+
+        // Type mismatches mark the record broken (login denied, matching Go).
+        let (_, broken) = parse_global_priv_json(r#"{"ssl_type":"1"}"#, "u3", "%");
+        assert!(broken, "string ssl_type must mark global_priv broken");
+        let (_, broken) = parse_global_priv_json(r#"{"ssl_cipher":123}"#, "u4", "%");
+        assert!(broken, "numeric ssl_cipher must mark global_priv broken");
+        let (_, broken) = parse_global_priv_json(r#"{"san":true}"#, "u5", "%");
+        assert!(broken, "bool san must mark global_priv broken");
     }
 }

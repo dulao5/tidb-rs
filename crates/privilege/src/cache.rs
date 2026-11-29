@@ -401,12 +401,6 @@ impl SslType {
             _ => None,
         }
     }
-
-    /// Converts [`SslType`] back to its MySQL/TiDB JSON integer representation.
-    // glue: SslType to JSON integer
-    pub fn as_i64(self) -> i64 {
-        self as i64
-    }
 }
 
 /// Structured TLS / X509 / SAN requirement decoded from `mysql.global_priv.Priv`
@@ -432,40 +426,6 @@ impl GlobalPrivValue {
             || !self.x509_issuer.is_empty()
             || !self.x509_subject.is_empty()
             || !self.san.is_empty()
-    }
-
-    /// Returns the SQL `REQUIRE` clause description string (Go `GlobalPrivValue.RequireStr`).
-    // go: GlobalPrivValue.RequireStr L1
-    pub fn require_str(&self) -> String {
-        match self.ssl_type {
-            SslType::Any => "SSL".to_owned(),
-            SslType::X509 => "X509".to_owned(),
-            SslType::Specified => {
-                let mut parts = Vec::new();
-                if !self.ssl_cipher.is_empty() {
-                    parts.push("CIPHER".to_owned());
-                    parts.push(format!("'{}'", self.ssl_cipher));
-                }
-                if !self.x509_issuer.is_empty() {
-                    parts.push("ISSUER".to_owned());
-                    parts.push(format!("'{}'", self.x509_issuer));
-                }
-                if !self.x509_subject.is_empty() {
-                    parts.push("SUBJECT".to_owned());
-                    parts.push(format!("'{}'", self.x509_subject));
-                }
-                if !self.san.is_empty() {
-                    parts.push("SAN".to_owned());
-                    parts.push(format!("'{}'", self.san));
-                }
-                if parts.is_empty() {
-                    "NONE".to_owned()
-                } else {
-                    parts.join(" ")
-                }
-            }
-            SslType::NotSpecified | SslType::None => "NONE".to_owned(),
-        }
     }
 }
 

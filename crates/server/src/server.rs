@@ -5,7 +5,7 @@
 //! (full `Server.Run` / listener / shutdown lifecycle lands in Part 2f).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use arc_swap::ArcSwapOption;
 use tidb_base::{Error, mysql};
@@ -71,10 +71,9 @@ pub struct Server {
     capability: AtomicU32,
     tls_config: ArcSwapOption<TlsServerConfig>,
     session_mgr: Arc<ServerSessionManager>,
-    max_connections: AtomicU32,
-    /// Optional explicit active-connection count override (in addition to `session_mgr.client_count()`)
-    /// for Part 2b connection-limit tests before Part 2f wires full `Server.Run`.
-    extra_connection_count: AtomicU32,
+    /// Indicates whether `mysql.global_variables` (including `require_secure_transport`) has been
+    /// loaded at least once. TCP handshakes fail closed while `false`.
+    sysvar_ready: Arc<AtomicBool>,
 }
 
 impl Server {
@@ -85,27 +84,55 @@ impl Server {
         session_mgr: Arc<ServerSessionManager>,
         tls_config: Option<Arc<TlsServerConfig>>,
     ) -> Arc<Self> {
+        Self::new_with_sysvar_ready(
+            driver,
+            session_mgr,
+            tls_config,
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    /// Creates a [`Server`] with an explicit `sysvar_ready` gate (production `poc-server` passes
+    /// `SysVarSync::loaded_flag()`).
+    // glue: Part 2b Server constructor with SysVarSync readiness gate
+    pub fn new_with_sysvar_ready(
+        driver: Arc<dyn IDriver>,
+        session_mgr: Arc<ServerSessionManager>,
+        tls_config: Option<Arc<TlsServerConfig>>,
+        sysvar_ready: Arc<AtomicBool>,
+    ) -> Arc<Self> {
         let mut cap = DEFAULT_CAPABILITY;
         if tls_config.is_some() {
             cap |= mysql::ClientSSL;
+            let client_verification_enabled = tidb_sessionctx::variable::get_sys_var("ssl_ca")
+                .is_some_and(|v| !v.value.is_empty());
+            tidb_base::log_info!(
+                "mysql protocol server secure connection is enabled",
+                "client verification enabled" => client_verification_enabled,
+            );
         }
         Arc::new(Self {
             driver,
             capability: AtomicU32::new(cap),
             tls_config: ArcSwapOption::new(tls_config),
             session_mgr,
-            max_connections: AtomicU32::new(0),
-            extra_connection_count: AtomicU32::new(0),
+            sysvar_ready,
         })
     }
 
-    /// Atomically replaces the server's active TLS configuration (used by `ALTER INSTANCE RELOAD TLS`
-    /// and 30-day `auto-tls` rotation).
+    /// Returns whether cluster global sysvars have been loaded at least once.
+    // glue: pre-bootstrap require_secure_transport readiness check
+    pub fn is_sysvar_ready(&self) -> bool {
+        self.sysvar_ready.load(Ordering::Acquire)
+    }
+
+    /// Atomically replaces the server's active TLS configuration (used by `ALTER INSTANCE RELOAD TLS`,
+    /// 30-day `auto-tls` rotation, and live `require_secure_transport` reloads).
+    ///
+    /// Matches Go `Server.UpdateTLSConfig` (`server.go:954-956`): only swaps the TLS config pointer
+    /// without mutating `capability`.
     // go: Server.UpdateTLSConfig L1
     pub fn update_tls_config(&self, cfg: Option<Arc<TlsServerConfig>>) {
-        if cfg.is_some() {
-            self.capability.fetch_or(mysql::ClientSSL, Ordering::SeqCst);
-        }
         self.tls_config.store(cfg);
     }
 
@@ -127,43 +154,25 @@ impl Server {
         self.capability.load(Ordering::SeqCst)
     }
 
-    /// Updates the server capability bitmask directly.
-    // glue: capability setter
-    pub fn set_capability(&self, cap: u32) {
-        self.capability.store(cap, Ordering::SeqCst);
-    }
-
     /// Returns the server's [`SessionManager`] handle.
     // glue: SessionManager accessor
     pub fn session_manager(&self) -> Arc<dyn SessionManager> {
         Arc::clone(&self.session_mgr) as Arc<dyn SessionManager>
     }
 
-    /// Configures `instance.max-connections` (`0` = unlimited).
-    // glue: max_connections setter
-    pub fn set_max_connections(&self, max_conns: u32) {
-        self.max_connections.store(max_conns, Ordering::SeqCst);
-    }
-
-    /// Sets an additional active-connection count for connection-limit testing.
-    // glue: active connection count test helper
-    pub fn set_extra_connection_count(&self, count: u32) {
-        self.extra_connection_count.store(count, Ordering::SeqCst);
-    }
-
-    /// Returns the current active connection count.
+    /// Returns the current active connection count (Go `Server.ConnectionCount` = `len(s.clients)`).
     // glue: active connection count accessor
     pub fn active_connection_count(&self) -> usize {
-        self.session_mgr
-            .client_count()
-            .saturating_add(self.extra_connection_count.load(Ordering::SeqCst) as usize)
+        self.session_mgr.client_count()
     }
 
-    /// Enforces `instance.max-connections` (`1040` `ErrConCount`), matching Go
-    /// `Server.checkConnectionCount` (full `go:` annotation moves here in Part 2f).
+    /// Enforces live `config.GetGlobalConfig().Instance.MaxConnections` (`1040` `ErrConCount`),
+    /// matching Go `Server.checkConnectionCount` (which reflects `SET GLOBAL max_connections`).
     // glue: Go Server.checkConnectionCount (Part 2b handshake check points)
     pub fn check_connection_count_limit(&self) -> Result<(), Error> {
-        let max_conns = self.max_connections.load(Ordering::SeqCst);
+        let max_conns = tidb_base::config::get_global_config()
+            .instance
+            .max_connections;
         if max_conns == 0 {
             return Ok(());
         }

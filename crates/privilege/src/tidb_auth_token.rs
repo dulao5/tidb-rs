@@ -56,7 +56,9 @@ struct JwkEntry {
 
 #[derive(Debug, Deserialize)]
 struct JwsHeader {
-    alg: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    alg: Option<String>,
     #[serde(default)]
     kid: Option<String>,
 }
@@ -71,7 +73,7 @@ pub struct JwksImpl {
 }
 
 /// Global JWKS store used by `tidb_auth_token` authentication (Go `privileges.GlobalJWKS`).
-pub static GLOBAL_JWKS: LazyLock<JwksImpl> = LazyLock::new(JwksImpl::new);
+pub static GLOBAL_JWKS: LazyLock<Arc<JwksImpl>> = LazyLock::new(|| Arc::new(JwksImpl::new()));
 
 impl JwksImpl {
     /// Creates an empty [`JwksImpl`] with no loaded keys.
@@ -83,7 +85,8 @@ impl JwksImpl {
         }
     }
 
-    /// Loads (or reloads) the JWKS JSON document from the configured local file path.
+    /// Loads (or reloads) the JWKS JSON document (either a `{"keys":[...]}` set or a single
+    /// JWK object, matching `jwx/v2/jwk.Parse`) from the configured local file path.
     // go: JWKSImpl.load L1
     pub fn load(&self) -> Result<(), Error> {
         let path = self.filepath.read().clone();
@@ -92,15 +95,38 @@ impl JwksImpl {
         }
         let raw = std::fs::read(&path)
             .map_err(|e| errors::new(format!("failed to read JWKS file '{path}': {e}")))?;
-        let doc: JwksDocument = serde_json::from_slice(&raw)
+        let val: Value = serde_json::from_slice(&raw)
             .map_err(|e| errors::new(format!("failed to parse JWKS JSON: {e}")))?;
-        self.set.store(Some(Arc::new(doc.keys)));
+        let keys = match val {
+            Value::Object(ref map) if map.contains_key("keys") => {
+                let doc: JwksDocument = serde_json::from_value(val)
+                    .map_err(|e| errors::new(format!("failed to parse JWKS JSON: {e}")))?;
+                doc.keys
+            }
+            Value::Object(ref map) if map.contains_key("kty") => {
+                let entry: JwkEntry = serde_json::from_value(val)
+                    .map_err(|e| errors::new(format!("failed to parse single JWK JSON: {e}")))?;
+                vec![entry]
+            }
+            _ => {
+                return Err(errors::new(
+                    "failed to parse JWKS JSON: expected JWK set with 'keys' or single JWK with 'kty'",
+                ));
+            }
+        };
+        self.set.store(Some(Arc::new(keys)));
         Ok(())
     }
 
     /// Verifies a compact JWS token against the currently loaded JWKS, returning the decoded
     /// payload bytes on success.
-    // go: JWKSImpl.verify L2 (ruling R40: verifies RS*/PS*/ES256/ES384/EdDSA/HS* with ring; ES512 fails closed)
+    ///
+    /// Matches Go `jwx v2.0.21` `jws.Verify(..., jws.WithKeySet(set))` defaults:
+    /// - requires non-empty `kid` in the JWS header;
+    /// - selects only the first JWK with matching `kid`;
+    /// - requires non-empty `alg` on the selected JWK (no algorithm inference);
+    /// - verifies using the selected JWK's `alg`.
+    // go: JWKSImpl.verify L2 (ruling R40: verifies RS*/PS*/ES256/ES384/EdDSA/HS* with ring; ES512 and RSA <2048/>8192 fail closed)
     pub fn verify(&self, token_bytes: &[u8]) -> Result<Vec<u8>, Error> {
         let keys = self
             .set
@@ -119,11 +145,14 @@ impl JwksImpl {
             .map_err(|e| errors::new(format!("invalid JWS header base64: {e}")))?;
         let header: JwsHeader = serde_json::from_slice(&header_bytes)
             .map_err(|e| errors::new(format!("invalid JWS header JSON: {e}")))?;
-        if header.alg == "ES512" {
-            return Err(errors::new(
-                "unsupported JWS algorithm ES512 (P-521 not supported, ruling R40)",
-            ));
-        }
+
+        let want_kid = header
+            .kid
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                errors::new("failed to find matching key: no key ID (\"kid\") specified in token")
+            })?;
 
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(sig_b64)
@@ -134,49 +163,48 @@ impl JwksImpl {
 
         let signing_input = format!("{header_b64}.{payload_b64}");
 
-        let mut matched_any = false;
-        let mut last_err: Option<Error> = None;
-        for key in keys.iter() {
-            // Skip encryption-only keys (`use == "enc"`).
-            if let Some(key_use) = &key.key_use
-                && key_use != "sig"
-            {
-                continue;
-            }
-            // Match `kid` when specified by JWT header (jwx WithKeySet semantics).
-            if let Some(want_kid) = &header.kid
-                && key.kid.as_deref() != Some(want_kid.as_str())
-            {
-                continue;
-            }
-            // If the JWK pins an `alg`, it must match the token header `alg`.
-            if let Some(key_alg) = &key.alg
-                && key_alg != &header.alg
-            {
-                continue;
-            }
-            if !key_compatible_with_alg(key, &header.alg) {
-                continue;
-            }
-            matched_any = true;
-            match verify_jws_with_key(key, &header.alg, signing_input.as_bytes(), &sig_bytes) {
-                Ok(()) => return Ok(payload_bytes),
-                Err(e) => last_err = Some(e),
-            }
+        // jwx v2.0.21 WithKeySet: LookupKeyID returns ONLY the first key matching `kid`.
+        let Some(key) = keys.iter().find(|k| k.kid.as_deref() == Some(want_kid)) else {
+            return Err(errors::new(format!(
+                "failed to find matching key: key with kid {want_kid:?} not found"
+            )));
+        };
+
+        // Skip encryption-only keys (`use != "sig"`).
+        if let Some(key_use) = &key.key_use
+            && key_use != "sig"
+        {
+            return Err(errors::new(
+                "could not verify message using any of the signatures or keys",
+            ));
         }
 
-        if !matched_any {
-            return Err(errors::new(format!(
-                "no matching JWK found for alg '{}' kid {:?}",
-                header.alg, header.kid
-            )));
+        // jwx v2.0.21 WithKeySet defaults to requireAlg / inferAlgorithm=false: key MUST carry `alg`.
+        let key_alg = key
+            .alg
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| {
+                errors::new("could not verify message using any of the signatures or keys")
+            })?;
+        if key_alg == "ES512" {
+            return Err(errors::new(
+                "unsupported JWS algorithm ES512 (P-521 not supported, ruling R40)",
+            ));
         }
-        Err(last_err.unwrap_or_else(|| errors::new("JWS signature verification failed")))
+        if !key_compatible_with_alg(key, key_alg) {
+            return Err(errors::new(
+                "could not verify message using any of the signatures or keys",
+            ));
+        }
+
+        verify_jws_with_key(key, key_alg, signing_input.as_bytes(), &sig_bytes)?;
+        Ok(payload_bytes)
     }
 
-    /// Configures `jwks_path`, performs an initial local load, and (when `runtime` and `cancel`
-    /// are provided) spawns a background periodic refresh task onto `runtime` (e.g.
-    /// `ControlRuntime::handle()`).
+    /// Configures `jwks_path`, performs an initial local load, and (when `runtime`, `cancel`,
+    /// and a positive `interval` are provided) spawns a background periodic refresh task onto
+    /// `runtime` (e.g. `ControlRuntime::handle()`).
     // go: JWKSImpl.LoadJWKS4AuthToken L2 (runs periodic refresh on an explicit tokio Handle + CancellationToken instead of a raw goroutine + WaitGroup)
     pub fn load_jwks_for_auth_token(
         self: &Arc<Self>,
@@ -187,7 +215,9 @@ impl JwksImpl {
     ) -> Result<(), Error> {
         let jwks_path = jwks_path.into();
         *self.filepath.write() = jwks_path.clone();
-        if let (Some(rt), Some(tok)) = (runtime, cancel) {
+        if !interval.is_zero()
+            && let (Some(rt), Some(tok)) = (runtime, cancel)
+        {
             let this = Arc::clone(self);
             let path_for_task = jwks_path;
             rt.spawn(async move {
@@ -212,44 +242,10 @@ impl JwksImpl {
         self.load()
     }
 
-    /// Loads `jwks_path` into a static [`JwksImpl`] (such as [`GLOBAL_JWKS`]) and optionally
-    /// spawns its periodic reload task onto `runtime`.
-    // glue: &'static Self variant for GLOBAL_JWKS without Arc wrapping
-    pub fn load_static_jwks_for_auth_token(
-        &'static self,
-        runtime: Option<&tokio::runtime::Handle>,
-        cancel: Option<CancellationToken>,
-        jwks_path: impl Into<String>,
-        interval: Duration,
-    ) -> Result<(), Error> {
-        let jwks_path = jwks_path.into();
-        *self.filepath.write() = jwks_path.clone();
-        if let (Some(rt), Some(tok)) = (runtime, cancel) {
-            let path_for_task = jwks_path;
-            rt.spawn(async move {
-                let mut ticker = tokio::time::interval(interval);
-                ticker.tick().await;
-                loop {
-                    tokio::select! {
-                        () = tok.cancelled() => return,
-                        _ = ticker.tick() => {}
-                    }
-                    if self.load().is_err() {
-                        tidb_base::log_error!(
-                            "Fail to load JWKS",
-                            "path" => path_for_task.as_str(),
-                            "interval" => interval,
-                        );
-                    }
-                }
-            });
-        }
-        self.load()
-    }
-
-    /// Sets the filepath directly (helper for synchronous unit tests and direct reload).
+    /// Sets the filepath directly (helper for synchronous unit tests).
     // glue: filepath setter
-    pub fn set_filepath(&self, path: impl Into<String>) {
+    #[cfg(test)]
+    pub(crate) fn set_filepath(&self, path: impl Into<String>) {
         *self.filepath.write() = path.into();
     }
 
@@ -303,6 +299,45 @@ impl Default for JwksImpl {
     }
 }
 
+/// Formats a claim value for Go-compatible error messages (`Wrong 'sub': bob`, without extra
+/// quotes for strings).
+// glue: Go %s/%v formatting for JWT claim mismatch errors
+fn format_claim_value(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Parses a JWT `NumericDate` claim (`iat`/`exp`) matching `jwx/v2/types.NumericDate`:
+/// accepts JSON numbers, numeric strings (truncated to whole seconds), and RFC 3339 strings
+/// (truncated to whole seconds).
+// glue: jwx/v2 NumericDate parser
+fn parse_numeric_date(val: &Value) -> Option<i64> {
+    match val {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.trunc() as i64)
+        }),
+        Value::String(s) => s
+            .parse::<i64>()
+            .ok()
+            .or_else(|| {
+                s.parse::<f64>()
+                    .ok()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.trunc() as i64)
+            })
+            .or_else(|| {
+                tidb_base::gostd::time::Time::parse_strict_rfc3339(s)
+                    .ok()
+                    .map(|t| t.unix())
+            }),
+        _ => None,
+    }
+}
+
 /// Validates JWT `sub`, `email`, `iat` (within `token_life`), `exp`, and `iss` claims against
 /// `record` at the current system time.
 // go: pkg/privilege/privileges/privileges.go checkAuthTokenClaims L1
@@ -311,12 +346,11 @@ pub fn check_auth_token_claims(
     record: &UserRecord,
     token_life: Duration,
 ) -> Result<(), Error> {
-    check_auth_token_claims_at(claims, record, token_life, SystemTime::now())
+    check_auth_token_claims_inner(claims, record, token_life, SystemTime::now())
 }
 
-/// Deterministic variant of [`check_auth_token_claims`] accepting an explicit `now` instant.
-// glue: testable time-parameterized checkAuthTokenClaims
-pub fn check_auth_token_claims_at(
+// glue: time-parameterized helper for check_auth_token_claims
+fn check_auth_token_claims_inner(
     claims: &Map<String, Value>,
     record: &UserRecord,
     token_life: Duration,
@@ -325,43 +359,58 @@ pub fn check_auth_token_claims_at(
     match claims.get("sub") {
         None => return Err(errors::new("lack 'sub'")),
         Some(Value::String(sub)) if sub == &record.base.user => {}
-        Some(other) => return Err(errors::new(format!("Wrong 'sub': {other}"))),
+        Some(other) => {
+            return Err(errors::new(format!(
+                "Wrong 'sub': {}",
+                format_claim_value(other)
+            )));
+        }
     }
 
     match claims.get("email") {
         None => return Err(errors::new("lack 'email'")),
         Some(Value::String(email)) if email == &record.email => {}
-        Some(other) => return Err(errors::new(format!("Wrong 'email': {other}"))),
+        Some(other) => {
+            return Err(errors::new(format!(
+                "Wrong 'email': {}",
+                format_claim_value(other)
+            )));
+        }
     }
 
-    let now_secs = now
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs_f64();
+    let now_dur = now.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    let now_pair = (now_dur.as_secs() as i64, now_dur.subsec_nanos());
 
     let iat_val = claims.get("iat").ok_or_else(|| errors::new("lack 'iat'"))?;
-    let iat_secs = iat_val
-        .as_f64()
+    let iat_secs = parse_numeric_date(iat_val)
         .ok_or_else(|| errors::new(format!("iat: {iat_val} is not a value of time.Time")))?;
-    if now_secs > iat_secs + token_life.as_secs_f64() {
+    let life_end = (
+        iat_secs.saturating_add(token_life.as_secs() as i64),
+        token_life.subsec_nanos(),
+    );
+    if now_pair > life_end {
         return Err(errors::new("the token has been out of its life time"));
     }
-    if now_secs < iat_secs {
+    if now_pair < (iat_secs, 0) {
         return Err(errors::new("the token is issued at a future time"));
     }
 
     let exp_val = claims.get("exp").ok_or_else(|| errors::new("lack 'exp'"))?;
-    let exp_secs = exp_val
-        .as_f64()
+    let exp_secs = parse_numeric_date(exp_val)
         .ok_or_else(|| errors::new(format!("exp: {exp_val} is not a value of time.Time")))?;
-    if now_secs > exp_secs {
+    if now_pair > (exp_secs, 0) {
         return Err(errors::new("the token has been expired"));
     }
 
     // `iss` is not required if `token_issuer` is empty in `mysql.user`.
     match claims.get("iss") {
         Some(Value::String(iss)) if iss == &record.auth_token_issuer => {}
-        Some(other) => return Err(errors::new(format!("Wrong 'iss': {other}"))),
+        Some(other) => {
+            return Err(errors::new(format!(
+                "Wrong 'iss': {}",
+                format_claim_value(other)
+            )));
+        }
         None if !record.auth_token_issuer.is_empty() => return Err(errors::new("lack 'iss'")),
         None => {}
     }
@@ -619,12 +668,22 @@ mod tests {
 
         let jwks_doc = json!({
             "keys": [
-                { "kty": "RSA", "kid": "rsa-1", "use": "sig", "n": rsa_n, "e": rsa_e },
-                { "kty": "EC", "crv": "P-256", "kid": "ec256", "use": "sig", "x": p256_x, "y": p256_y },
-                { "kty": "EC", "crv": "P-384", "kid": "ec384", "use": "sig", "x": p384_x, "y": p384_y },
-                { "kty": "OKP", "crv": "Ed25519", "kid": "ed1", "use": "sig", "x": ed_x },
-                { "kty": "oct", "kid": "hm1", "use": "sig", "k": hmac_k },
-                { "kty": "EC", "crv": "P-521", "kid": "ec521", "use": "sig", "x": "AAAA", "y": "BBBB" }
+                { "kty": "RSA", "kid": "rsa-rs256", "alg": "RS256", "use": "sig", "n": rsa_n, "e": rsa_e },
+                { "kty": "RSA", "kid": "rsa-rs384", "alg": "RS384", "use": "sig", "n": rsa_n, "e": rsa_e },
+                { "kty": "RSA", "kid": "rsa-rs512", "alg": "RS512", "use": "sig", "n": rsa_n, "e": rsa_e },
+                { "kty": "RSA", "kid": "rsa-ps256", "alg": "PS256", "use": "sig", "n": rsa_n, "e": rsa_e },
+                { "kty": "RSA", "kid": "rsa-ps384", "alg": "PS384", "use": "sig", "n": rsa_n, "e": rsa_e },
+                { "kty": "RSA", "kid": "rsa-ps512", "alg": "PS512", "use": "sig", "n": rsa_n, "e": rsa_e },
+                { "kty": "EC", "crv": "P-256", "kid": "ec256", "alg": "ES256", "use": "sig", "x": p256_x, "y": p256_y },
+                { "kty": "EC", "crv": "P-384", "kid": "ec384", "alg": "ES384", "use": "sig", "x": p384_x, "y": p384_y },
+                { "kty": "OKP", "crv": "Ed25519", "kid": "ed1", "alg": "EdDSA", "use": "sig", "x": ed_x },
+                { "kty": "oct", "kid": "hm256", "alg": "HS256", "use": "sig", "k": hmac_k },
+                { "kty": "oct", "kid": "hm384", "alg": "HS384", "use": "sig", "k": hmac_k },
+                { "kty": "oct", "kid": "hm512", "alg": "HS512", "use": "sig", "k": hmac_k },
+                { "kty": "oct", "kid": "no-alg", "use": "sig", "k": hmac_k },
+                { "kty": "oct", "kid": "dup-kid", "alg": "HS256", "use": "sig", "k": URL_SAFE_NO_PAD.encode(b"wrong-first-key-0123456789012345") },
+                { "kty": "oct", "kid": "dup-kid", "alg": "HS256", "use": "sig", "k": hmac_k },
+                { "kty": "EC", "crv": "P-521", "kid": "ec521", "alg": "ES512", "use": "sig", "x": "AAAA", "y": "BBBB" }
             ]
         });
         let path = write_temp_jwks("r40", &jwks_doc);
@@ -635,26 +694,23 @@ mod tests {
         let payload = json!({ "sub": "alice", "email": "alice@example.com" });
 
         // RS256 / RS384 / RS512 / PS256 / PS384 / PS512
-        for (alg, padding) in [
+        for (alg, kid, padding) in [
             (
                 "RS256",
+                "rsa-rs256",
                 &RSA_PKCS1_SHA256 as &dyn ring::signature::RsaEncoding,
             ),
-            ("RS384", &RSA_PKCS1_SHA384),
-            ("RS512", &RSA_PKCS1_SHA512),
-            ("PS256", &RSA_PSS_SHA256),
-            ("PS384", &RSA_PSS_SHA384),
-            ("PS512", &RSA_PSS_SHA512),
+            ("RS384", "rsa-rs384", &RSA_PKCS1_SHA384),
+            ("RS512", "rsa-rs512", &RSA_PKCS1_SHA512),
+            ("PS256", "rsa-ps256", &RSA_PSS_SHA256),
+            ("PS384", "rsa-ps384", &RSA_PSS_SHA384),
+            ("PS512", "rsa-ps512", &RSA_PSS_SHA512),
         ] {
-            let tok = make_jwt(
-                json!({"alg": alg, "kid": "rsa-1"}),
-                payload.clone(),
-                |msg| {
-                    let mut sig = vec![0u8; rsa_kp.public().modulus_len()];
-                    rsa_kp.sign(padding, &rng, msg, &mut sig).unwrap();
-                    sig
-                },
-            );
+            let tok = make_jwt(json!({"alg": alg, "kid": kid}), payload.clone(), |msg| {
+                let mut sig = vec![0u8; rsa_kp.public().modulus_len()];
+                rsa_kp.sign(padding, &rng, msg, &mut sig).unwrap();
+                sig
+            });
             let claims = jwks.check_sig_with_retry(&tok, 0).unwrap();
             assert_eq!(claims["sub"], "alice", "alg {alg} must verify");
         }
@@ -693,17 +749,70 @@ mod tests {
         );
 
         // HS256 / HS384 / HS512
-        for (alg, halg) in [
-            ("HS256", hmac::HMAC_SHA256),
-            ("HS384", hmac::HMAC_SHA384),
-            ("HS512", hmac::HMAC_SHA512),
+        for (alg, kid, halg) in [
+            ("HS256", "hm256", hmac::HMAC_SHA256),
+            ("HS384", "hm384", hmac::HMAC_SHA384),
+            ("HS512", "hm512", hmac::HMAC_SHA512),
         ] {
-            let tok = make_jwt(json!({"alg": alg, "kid": "hm1"}), payload.clone(), |msg| {
+            let tok = make_jwt(json!({"alg": alg, "kid": kid}), payload.clone(), |msg| {
                 let k = hmac::Key::new(halg, hmac_secret);
                 hmac::sign(&k, msg).as_ref().to_vec()
             });
             assert_eq!(jwks.check_sig_with_retry(&tok, 0).unwrap()["sub"], "alice");
         }
+
+        // jwx v2.0.21 WithKeySet negative checks:
+        // 1. Token without `kid` MUST be rejected.
+        let tok_no_kid = make_jwt(json!({"alg": "HS256"}), payload.clone(), |msg| {
+            let k = hmac::Key::new(hmac::HMAC_SHA256, hmac_secret);
+            hmac::sign(&k, msg).as_ref().to_vec()
+        });
+        assert!(
+            jwks.verify(tok_no_kid.as_bytes()).is_err(),
+            "token without kid must be rejected (jwx requireKid=true)"
+        );
+
+        // 2. JWK without `alg` MUST be rejected.
+        let tok_no_alg = make_jwt(
+            json!({"alg": "HS256", "kid": "no-alg"}),
+            payload.clone(),
+            |msg| {
+                let k = hmac::Key::new(hmac::HMAC_SHA256, hmac_secret);
+                hmac::sign(&k, msg).as_ref().to_vec()
+            },
+        );
+        assert!(
+            jwks.verify(tok_no_alg.as_bytes()).is_err(),
+            "JWK without alg must be rejected (jwx inferAlgorithm=false)"
+        );
+
+        // 3. Duplicate `kid`: only the first key is tried (second key is NOT tried).
+        let tok_dup = make_jwt(
+            json!({"alg": "HS256", "kid": "dup-kid"}),
+            payload.clone(),
+            |msg| {
+                let k = hmac::Key::new(hmac::HMAC_SHA256, hmac_secret);
+                hmac::sign(&k, msg).as_ref().to_vec()
+            },
+        );
+        assert!(
+            jwks.verify(tok_dup.as_bytes()).is_err(),
+            "duplicate kid must check first key only (jwx LookupKeyID)"
+        );
+
+        // 4. Header `alg` != key `alg`: verified using the key's `alg` (jwx behavior).
+        let tok_key_alg = make_jwt(
+            json!({"alg": "HS512", "kid": "hm256"}),
+            payload.clone(),
+            |msg| {
+                let k = hmac::Key::new(hmac::HMAC_SHA256, hmac_secret);
+                hmac::sign(&k, msg).as_ref().to_vec()
+            },
+        );
+        assert_eq!(
+            jwks.check_sig_with_retry(&tok_key_alg, 0).unwrap()["sub"],
+            "alice"
+        );
 
         // Ruling R40: ES512 (P-521) MUST fail closed.
         let tok_es512 = make_jwt(json!({"alg": "ES512", "kid": "ec521"}), payload, |_| {
@@ -734,8 +843,61 @@ mod tests {
             "iss": "issuer-a",
         });
         assert!(
-            check_auth_token_claims_at(valid.as_object().unwrap(), &rec, DEFAULT_TOKEN_LIFE, now)
-                .is_ok()
+            check_auth_token_claims_inner(
+                valid.as_object().unwrap(),
+                &rec,
+                DEFAULT_TOKEN_LIFE,
+                now
+            )
+            .is_ok()
+        );
+
+        // String epoch, RFC3339, and fractional iat truncation (jwx NumericDate).
+        let string_and_frac = json!({
+            "sub": "alice",
+            "email": "alice@example.com",
+            "iat": (now_s as f64) + 0.4,
+            "exp": "1999999999",
+            "iss": "issuer-a",
+        });
+        assert!(
+            check_auth_token_claims_inner(
+                string_and_frac.as_object().unwrap(),
+                &rec,
+                DEFAULT_TOKEN_LIFE,
+                now
+            )
+            .is_ok()
+        );
+        let rfc3339_claims = json!({
+            "sub": "alice",
+            "email": "alice@example.com",
+            "iat": "2023-11-14T22:13:00Z",
+            "exp": "2023-11-14T22:20:00Z",
+            "iss": "issuer-a",
+        });
+        assert!(
+            check_auth_token_claims_inner(
+                rfc3339_claims.as_object().unwrap(),
+                &rec,
+                DEFAULT_TOKEN_LIFE,
+                now
+            )
+            .is_ok()
+        );
+
+        // Claim mismatch log text must NOT quote string values (`Wrong 'sub': bob`).
+        let bad_sub = json!({"sub": "bob", "email": "alice@example.com", "iat": now_s, "exp": now_s + 60, "iss": "issuer-a"});
+        assert_eq!(
+            check_auth_token_claims_inner(
+                bad_sub.as_object().unwrap(),
+                &rec,
+                DEFAULT_TOKEN_LIFE,
+                now
+            )
+            .unwrap_err()
+            .to_string(),
+            "Wrong 'sub': bob"
         );
 
         // Wrong sub / email / iss / expired iat (>15m) / future iat / expired exp
@@ -749,17 +911,44 @@ mod tests {
             json!({"sub": "alice", "email": "alice@example.com", "iat": now_s, "exp": now_s + 60, "iss": "issuer-b"}),
         ] {
             assert!(
-                check_auth_token_claims_at(bad.as_object().unwrap(), &rec, DEFAULT_TOKEN_LIFE, now)
-                    .is_err()
+                check_auth_token_claims_inner(
+                    bad.as_object().unwrap(),
+                    &rec,
+                    DEFAULT_TOKEN_LIFE,
+                    now
+                )
+                .is_err()
             );
         }
 
-        // Rotation retry: load key1, overwrite file with key2, check_sig_with_retry(tok2, 1) succeeds.
+        // Single-JWK file (without "keys" wrapper) loads as a 1-key set (jwx jwk.Parse).
         let k1 = b"key-one-012345678901234567890123";
+        let single_path = write_temp_jwks(
+            "single",
+            &json!({"kty": "oct", "kid": "solo", "alg": "HS256", "k": URL_SAFE_NO_PAD.encode(k1)}),
+        );
+        let solo_jwks = JwksImpl::new();
+        solo_jwks.set_filepath(single_path.to_string_lossy().as_ref());
+        solo_jwks.load().unwrap();
+        let tok_solo = make_jwt(
+            json!({"alg": "HS256", "kid": "solo"}),
+            json!({"sub": "alice"}),
+            |msg| {
+                let hk = hmac::Key::new(hmac::HMAC_SHA256, k1);
+                hmac::sign(&hk, msg).as_ref().to_vec()
+            },
+        );
+        assert_eq!(
+            solo_jwks.check_sig_with_retry(&tok_solo, 0).unwrap()["sub"],
+            "alice"
+        );
+        let _ = std::fs::remove_dir_all(single_path.parent().unwrap());
+
+        // Rotation retry: load key1, overwrite file with key2, check_sig_with_retry(tok2, 1) succeeds.
         let k2 = b"key-two-012345678901234567890123";
         let path = write_temp_jwks(
             "rotate",
-            &json!({"keys": [{"kty": "oct", "kid": "k1", "k": URL_SAFE_NO_PAD.encode(k1)}]}),
+            &json!({"keys": [{"kty": "oct", "kid": "k1", "alg": "HS256", "k": URL_SAFE_NO_PAD.encode(k1)}]}),
         );
         let jwks = JwksImpl::new();
         jwks.set_filepath(path.to_string_lossy().as_ref());
@@ -768,7 +957,7 @@ mod tests {
         std::fs::write(
             &path,
             serde_json::to_vec(
-                &json!({"keys": [{"kty": "oct", "kid": "k2", "k": URL_SAFE_NO_PAD.encode(k2)}]}),
+                &json!({"keys": [{"kty": "oct", "kid": "k2", "alg": "HS256", "k": URL_SAFE_NO_PAD.encode(k2)}]}),
             )
             .unwrap(),
         )

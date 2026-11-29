@@ -245,10 +245,6 @@ pub trait QueryCtx: Send {
         is_unix_socket: bool,
     ) -> Result<(), Error>;
 
-    /// Authenticates `user` without password verification (used by `COM_RESET_CONNECTION`).
-    // glue: QueryCtx auth_without_verification
-    fn auth_without_verification(&mut self, user: &UserIdentity) -> bool;
-
     /// Records the client peer port string on the session.
     // glue: QueryCtx set_port
     fn set_port(&mut self, port: &str);

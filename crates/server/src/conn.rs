@@ -98,18 +98,22 @@ pub struct ClientConn {
     /// Per-connection shutdown token attached to `PacketIO` for `KILL CONNECTION`.
     conn_shutdown: Option<ChildToken>,
     /// Optional OS username override for `auth_socket` unit tests (Go `mockOSUserForAuthSocketTest`).
+    #[cfg(test)]
     mock_os_user: Option<String>,
 }
 
-// glue: generate a 20-byte MySQL handshake salt avoiding NUL bytes (Go randomBuf)
+// glue: generate a 20-byte MySQL handshake salt matching Go fastrand.Buf(20) (bytes in 1..=126 excluding '$')
 fn generate_handshake_salt() -> [u8; 20] {
+    let mut raw = [0u8; 80];
+    getrandom::fill(&mut raw).expect("OS RNG failed when generating MySQL handshake salt");
     let mut salt = [0u8; 20];
-    let _ = getrandom::fill(&mut salt);
-    for b in &mut salt {
-        *b &= 0x7f;
-        if *b == 0 || *b == b'$' {
-            *b = b'a';
+    for (i, dst) in salt.iter_mut().enumerate() {
+        let word = u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+        let mut b = ((u64::from(word) * 127) >> 32) as u8;
+        if b == 0 || b == b'$' {
+            b += 1;
         }
+        *dst = b;
     }
     salt
 }
@@ -173,6 +177,7 @@ impl ClientConn {
             input_decoder: None,
             finish_cancel: None,
             conn_shutdown: None,
+            #[cfg(test)]
             mock_os_user: None,
         }
     }
@@ -469,12 +474,7 @@ impl ClientConn {
                 .ctx
                 .as_ref()
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-            let val = ctx.get_global_system_var(DefaultAuthPlugin)?;
-            if val.is_empty() {
-                mysql::AuthNativePassword.to_owned()
-            } else {
-                val
-            }
+            ctx.get_global_system_var(DefaultAuthPlugin)?
         };
         self.auth_plugin = def_auth_plugin.clone();
         data.extend_from_slice(def_auth_plugin.as_bytes());
@@ -578,6 +578,14 @@ impl ClientConn {
         }
 
         // TODO(audit-plugin #448): Go calls cc.server.checkAuditPlugin(cc) (plugin.PreAuth) at pkg/server/conn.go:599 when PROXY protocol is enabled
+
+        // Close the pre-bootstrap window: before `mysql.global_variables` has loaded at least once,
+        // `require_secure_transport` is unknown, so fail closed on TCP logins.
+        if !self.is_unix_socket && self.server.as_ref().is_some_and(|s| !s.is_sysvar_ready()) {
+            let err = ErrSecureTransportRequired.fast_gen_by_args(vec![]);
+            terror::log(Some(&err));
+            return Err(err);
+        }
 
         if resp.capability & mysql::ClientSSL > 0 {
             let tls_cfg = self.server.as_ref().and_then(|s| s.get_tls_config());
@@ -717,8 +725,8 @@ impl ClientConn {
         const REQUEST_RSA_PUB_KEY: u8 = 2;
         const FAST_AUTH_FAIL: u8 = 4;
 
-        // Empty password (`[]` or `[0x00]`): skip FastAuthFail (matches Go #40831 and #534).
-        if resp.auth.is_empty() || resp.auth == [0x00] {
+        // Empty password (`[]`): skip FastAuthFail (matches Go #40831).
+        if resp.auth.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -779,7 +787,7 @@ impl ClientConn {
         const REQUEST_RSA_PUB_KEY: u8 = 2;
         const FAST_AUTH_FAIL: u8 = 4;
 
-        if resp.auth.is_empty() || resp.auth == [0x00] {
+        if resp.auth.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -1691,6 +1699,7 @@ impl ClientConn {
 
     // glue: resolve OS username from Unix SO_PEERCRED uid (with optional test override)
     fn resolve_unix_socket_username(&self) -> Result<String, Error> {
+        #[cfg(test)]
         if let Some(mock) = self.mock_os_user.as_ref() {
             return Ok(mock.clone());
         }
@@ -1698,8 +1707,8 @@ impl ClientConn {
             .socket_cred_uid
             .ok_or_else(|| errors::new("Unix socket peer credentials unavailable"))?;
         let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
-            .map_err(|e| errors::new(format!("failed to lookup uid {uid}: {e}")))?
-            .ok_or_else(|| errors::new(format!("unknown uid {uid}")))?;
+            .map_err(|e| errors::new(format!("user: lookup userid {uid}: {e}")))?
+            .ok_or_else(|| errors::new(format!("user: unknown userid {uid}")))?;
         Ok(user.name)
     }
 
@@ -1889,6 +1898,7 @@ impl ClientConn {
 
     /// Overrides the OS username resolved for Unix `auth_socket` (Go `mockOSUserForAuthSocketTest`).
     // glue: auth_socket OS username override for tests
+    #[cfg(test)]
     pub fn set_mock_os_user(&mut self, user: Option<String>) {
         self.mock_os_user = user;
     }

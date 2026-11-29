@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
-use std::time::SystemTime;
 
 use tidb_base::dbterror::ClassPrivilege;
 use tidb_base::gostd::time as gotime;
@@ -26,9 +25,7 @@ use x509_parser::prelude::{X509Certificate, X509Name, parse_x509_certificate};
 use crate::PrivilegeManager;
 use crate::auth_crypto::{check_hashing_password, check_scrambled_password, decode_password};
 use crate::cache::{GlobalPrivRecord, Handle, PasswordExpireStatus, SslType, UserRecord};
-use crate::tidb_auth_token::{
-    DEFAULT_TOKEN_LIFE, GLOBAL_JWKS, JwksImpl, check_auth_token_claims_at,
-};
+use crate::tidb_auth_token::{DEFAULT_TOKEN_LIFE, GLOBAL_JWKS, JwksImpl, check_auth_token_claims};
 
 /// Access denied error (`1045`, Go `privileges.ErrAccessDenied`).
 pub static ErrAccessDenied: LazyLock<Error> =
@@ -80,7 +77,7 @@ fn pkix_attribute_type_name(oid: &str) -> Option<&'static str> {
 }
 
 /// Formats an X.509 Distinguished Name in OpenSSL `X509_NAME_oneline` format (`/C=.../O=.../CN=...`),
-/// matching Go `pkg/util/misc.go` `X509NameOnline`.
+/// matching Go `pkg/util/misc.go` `X509NameOnline` (including UTF-16BE `BMPString` decoding).
 // go: pkg/util/misc.go X509NameOnline L1
 pub fn x509_name_online(name: &X509Name<'_>) -> String {
     let mut parts = Vec::new();
@@ -89,7 +86,9 @@ pub fn x509_name_online(name: &X509Name<'_>) -> String {
         if let Some(short_name) = pkix_attribute_type_name(&oid) {
             let val = match attr.as_str() {
                 Ok(s) => s.to_owned(),
-                Err(_) => String::from_utf8_lossy(attr.attr_value().data).into_owned(),
+                Err(_) => {
+                    decode_x509_attr_fallback(attr.attr_value().tag().0, attr.attr_value().data)
+                }
             };
             parts.push(format!("{short_name}={val}"));
         }
@@ -98,6 +97,30 @@ pub fn x509_name_online(name: &X509Name<'_>) -> String {
         return String::new();
     }
     format!("/{}", parts.join("/"))
+}
+
+// glue: decodes ASN.1 BMPString (UTF-16BE, tag 30) and UniversalString (UTF-32BE, tag 28)
+fn decode_x509_attr_fallback(tag: u32, data: &[u8]) -> String {
+    const ASN1_TAG_UNIVERSAL_STRING: u32 = 28;
+    const ASN1_TAG_BMP_STRING: u32 = 30;
+    if tag == ASN1_TAG_BMP_STRING && data.len().is_multiple_of(2) {
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if tag == ASN1_TAG_UNIVERSAL_STRING && data.len().is_multiple_of(4) {
+        return data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| char::from_u32(u32::from_be_bytes(*c)).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+    }
+    String::from_utf8_lossy(data).into_owned()
 }
 
 /// Checks certificate Subject Alternative Names (`URI`, `DNS`, `IP`) against `sans`
@@ -124,7 +147,12 @@ pub fn check_cert_san(
                     16 => {
                         let mut octets = [0u8; 16];
                         octets.copy_from_slice(bytes);
-                        ip_addrs.push(Ipv6Addr::from(octets).to_string());
+                        let v6 = Ipv6Addr::from(octets);
+                        if let Some(v4) = v6.to_ipv4_mapped() {
+                            ip_addrs.push(v4.to_string());
+                        } else {
+                            ip_addrs.push(v6.to_string());
+                        }
                     }
                     _ => {}
                 },
@@ -448,37 +476,7 @@ impl UserPrivileges {
     }
 
     /// Verifies client credentials, SSL/X509/SAN requirements, account lock state (`3118`),
-    /// and password expiration (`1862` / `InvalidConfig` -> `1045`) using [`GLOBAL_JWKS`] and
-    /// the current wall clock.
-    // glue: convenience wrapper over connection_verification_with_jwks
-    #[allow(clippy::too_many_arguments)]
-    pub fn connection_verification(
-        &mut self,
-        user: &UserIdentity,
-        auth_user: &str,
-        auth_host: &str,
-        authentication: &[u8],
-        salt: &[u8],
-        tls_state: Option<&TlsConnectionState>,
-        is_unix_socket: bool,
-    ) -> Result<VerificationInfo, Error> {
-        let now = gotime::now();
-        self.connection_verification_with_jwks(
-            user,
-            auth_user,
-            auth_host,
-            authentication,
-            salt,
-            tls_state,
-            is_unix_socket,
-            &GLOBAL_JWKS,
-            &now,
-            SystemTime::now(),
-        )
-    }
-
-    /// Full connection verification implementation with injectable `jwks`, `now`, and `token_now`
-    /// for deterministic tests.
+    /// and password expiration (`1862` / `InvalidConfig` -> `1045`).
     ///
     /// Enforces:
     /// - `D03.1-D1(a)`: accounts with failed-login lockout policies fail closed (`1045`).
@@ -490,9 +488,11 @@ impl UserPrivileges {
     ///   before returning `3118`.
     /// - `#538` follow-up #2: `check_password_expired_at` runs after password and lock checks;
     ///   `Expired` returns `1862`, `InvalidConfig` returns `1045`.
+    ///
+    /// Pass `jwks = None` to use [`GLOBAL_JWKS`] (production default).
     // go: UserPrivileges.ConnectionVerification L2 (D03.1-D1/D2/D4 fail-closed policies, R39 unified TLS+Unix channel, R40 ring JWKS, #538 follow-ups)
     #[allow(clippy::too_many_arguments)]
-    pub fn connection_verification_with_jwks(
+    pub fn connection_verification(
         &mut self,
         user: &UserIdentity,
         auth_user: &str,
@@ -501,10 +501,10 @@ impl UserPrivileges {
         salt: &[u8],
         tls_state: Option<&TlsConnectionState>,
         is_unix_socket: bool,
-        jwks: &JwksImpl,
-        now: &gotime::Time,
-        token_now: SystemTime,
+        jwks: Option<&JwksImpl>,
     ) -> Result<VerificationInfo, Error> {
+        let now = gotime::now();
+        let jwks = jwks.unwrap_or(&GLOBAL_JWKS);
         let mut info = VerificationInfo::default();
         if self.skip_with_grant {
             self.user = auth_user.to_owned();
@@ -565,7 +565,7 @@ impl UserPrivileges {
                 tidb_base::log_warn!("empty authentication");
                 return Err(access_denied());
             }
-            let raw_token = authentication.strip_suffix(b"\0").unwrap_or(authentication);
+            let raw_token = &authentication[..authentication.len() - 1];
             let token_string = String::from_utf8_lossy(raw_token);
             let claims = match jwks.check_sig_with_retry(&token_string, 1) {
                 Ok(c) => c,
@@ -574,9 +574,7 @@ impl UserPrivileges {
                     return Err(access_denied());
                 }
             };
-            if let Err(err) =
-                check_auth_token_claims_at(&claims, record, DEFAULT_TOKEN_LIFE, token_now)
-            {
+            if let Err(err) = check_auth_token_claims(&claims, record, DEFAULT_TOKEN_LIFE) {
                 tidb_base::log_warn!("check claims failed", "error" => &err);
                 return Err(access_denied());
             }
@@ -671,7 +669,7 @@ impl UserPrivileges {
 
         // #538 follow-up #2: evaluate password expiration after password and lock checks.
         // Expired returns 1862; InvalidConfig fails closed with 1045 per D04.1 §6.2 #8.
-        match mysql_priv.check_password_expired_at(record, now) {
+        match mysql_priv.check_password_expired_at(record, &now) {
             PasswordExpireStatus::Active => Ok(info),
             PasswordExpireStatus::Expired => {
                 Err(ErrMustChangePasswordLogin.gen_with_stack_by_args(vec![]))
@@ -685,28 +683,6 @@ impl UserPrivileges {
     pub fn auth_success(&mut self, auth_user: &str, auth_host: &str) {
         self.user = auth_user.to_owned();
         self.host = auth_host.to_owned();
-    }
-
-    /// Authenticates without password verification (used by `COM_RESET_CONNECTION`).
-    // go: UserPrivileges.GetAuthWithoutVerification L1
-    pub fn get_auth_without_verification(&mut self, user: &str, host: &str) -> bool {
-        if self.skip_with_grant {
-            self.user = user.to_owned();
-            self.host = host.to_owned();
-            return true;
-        }
-        let mysql_priv = self.handle.get();
-        let Some(record) = mysql_priv.connection_verification(user, host) else {
-            tidb_base::log_error!(
-                "get user privilege record fail",
-                "user" => user,
-                "host" => host,
-            );
-            return false;
-        };
-        self.user = user.to_owned();
-        self.host = record.base.host.clone();
-        true
     }
 }
 
@@ -1290,6 +1266,7 @@ mod tests {
                 &salt,
                 None,
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccessDenied as isize);
@@ -1304,6 +1281,7 @@ mod tests {
                 &salt,
                 None,
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccountHasBeenLocked as isize);
@@ -1322,6 +1300,7 @@ mod tests {
                 &salt,
                 None,
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccountHasBeenLocked as isize);
@@ -1336,6 +1315,7 @@ mod tests {
                 &salt,
                 None,
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccessDenied as isize);
@@ -1350,6 +1330,7 @@ mod tests {
                 &salt,
                 None,
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrMustChangePasswordLogin as isize);
@@ -1364,6 +1345,7 @@ mod tests {
                 &salt,
                 None,
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccessDenied as isize);
@@ -1378,6 +1360,7 @@ mod tests {
                 &salt,
                 None,
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccessDenied as isize);
@@ -1392,6 +1375,7 @@ mod tests {
                 &salt,
                 None,
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccessDenied as isize);
@@ -1416,6 +1400,7 @@ mod tests {
                     &salt,
                     None,
                     false,
+                    None,
                 )
                 .unwrap_err();
             assert_eq!(err.code(), errno::ErrAccessDenied as isize);
@@ -1428,6 +1413,7 @@ mod tests {
                     &salt,
                     Some(&tls),
                     false,
+                    None,
                 )
                 .is_ok()
             );
@@ -1440,6 +1426,7 @@ mod tests {
                     &salt,
                     None,
                     true,
+                    None,
                 )
                 .is_ok()
             );
@@ -1455,8 +1442,17 @@ mod tests {
                 &salt,
                 Some(&tls),
                 false,
+                None,
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccessDenied as isize);
+    }
+
+    #[test]
+    fn x509_bmp_string_decodes_utf16be() {
+        let bmp_foo = [0x00, b'F', 0x00, b'o', 0x00, b'o'];
+        assert_eq!(decode_x509_attr_fallback(30, &bmp_foo), "Foo");
+        let univ_hi = [0, 0, 0, b'H', 0, 0, 0, b'i'];
+        assert_eq!(decode_x509_attr_fallback(28, &univ_hi), "Hi");
     }
 }

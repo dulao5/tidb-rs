@@ -45,6 +45,17 @@ fn is_standard_conn_attr(key: &str) -> bool {
 struct ConnAttrKV {
     key: String,
     value: String,
+    raw_size: i64,
+}
+
+#[derive(Debug)]
+enum AttrDecodeError {
+    /// Truncated/empty length-encoded integer header -> Go's `ParseLengthEncodedInt` panics
+    /// (`"handshake panic"` + `ErrMalformPacket`).
+    Panic,
+    /// `ParseLengthEncodedBytes` hit EOF on the payload body -> Go logs `WARN "parse attrs failed"`
+    /// and continues handshake.
+    Eof(Error),
 }
 
 struct DecodedConnAttrs {
@@ -132,10 +143,8 @@ pub fn handshake_response_body(
         if packet.capability & mysql::ClientPluginAuthLenencClientData > 0 {
             let first = *data.get(off).ok_or(BodyError::OutOfBounds)?;
             if first == 0x01 {
-                // No auth data (MySQL 5.7 client sends 0x01 0x00).
-                if off + 2 > data.len() {
-                    return Err(BodyError::OutOfBounds);
-                }
+                // No auth data (MySQL 5.7 client sends 0x01 0x00; Go advances offset += 2 without
+                // eagerly failing on a short tail unless a subsequent field reads past data.len()).
                 off += 2;
             } else {
                 let (num, is_null, int_off) =
@@ -173,13 +182,18 @@ pub fn handshake_response_body(
         }
 
         if packet.capability & mysql::ClientPluginAuth > 0 {
-            let idx = find_nul(data, off).ok_or(BodyError::OutOfBounds)?;
-            let s = off;
-            let f = off + idx;
-            if s < f {
-                packet.auth_plugin = String::from_utf8_lossy(&data[s..f]).into_owned();
+            if off > data.len() {
+                return Err(BodyError::OutOfBounds);
             }
-            off += idx + 1;
+            // Go `bytes.IndexByte(data[offset:], 0)` returns -1 when no NUL terminator is present,
+            // leaving `AuthPlugin = ""` and `offset += 0` so login continues.
+            if let Some(idx) = find_nul(data, off) {
+                if idx > 0 {
+                    packet.auth_plugin =
+                        String::from_utf8_lossy(&data[off..off + idx]).into_owned();
+                }
+                off += idx + 1;
+            }
         }
 
         if packet.capability & mysql::ClientConnectAtts > 0 {
@@ -217,7 +231,10 @@ pub fn handshake_response_body(
                         packet.attrs = attrs;
                         off = end;
                     }
-                    Err(err) => {
+                    Err(AttrDecodeError::Panic) => {
+                        return Err(BodyError::OutOfBounds);
+                    }
+                    Err(AttrDecodeError::Eof(err)) => {
                         tidb_base::log_warn!(
                             "parse attrs failed",
                             "conn" => conn_id,
@@ -253,7 +270,7 @@ pub fn handshake_response_body(
 
 /// Decodes `CLIENT_CONNECT_ATTRS` and applies `performance_schema_session_connect_attrs_size`.
 // go: parseAttrs L1
-pub fn parse_attrs(data: &[u8]) -> Result<(HashMap<String, String>, String), Error> {
+fn parse_attrs(data: &[u8]) -> Result<(HashMap<String, String>, String), AttrDecodeError> {
     let limit = ConnectAttrsSize.load(Ordering::SeqCst);
     if limit == 0 {
         return Ok((HashMap::new(), String::new()));
@@ -263,7 +280,7 @@ pub fn parse_attrs(data: &[u8]) -> Result<(HashMap<String, String>, String), Err
 }
 
 // go: decodeConnAttrs L1
-fn decode_conn_attrs(data: &[u8]) -> Result<DecodedConnAttrs, Error> {
+fn decode_conn_attrs(data: &[u8]) -> Result<DecodedConnAttrs, AttrDecodeError> {
     let mut decoded = DecodedConnAttrs {
         items: Vec::new(),
         total_size: 0,
@@ -273,28 +290,29 @@ fn decode_conn_attrs(data: &[u8]) -> Result<DecodedConnAttrs, Error> {
 
     while pos < data.len() {
         let Some((_, _, _)) = try_parse_lenenc_int(&data[pos..]) else {
-            return Err(errors::new("EOF"));
+            return Err(AttrDecodeError::Panic);
         };
         let (key_opt, _, off, err) = parse_length_encoded_bytes(&data[pos..]);
         if err.is_err() {
-            return Err(errors::new("EOF"));
+            return Err(AttrDecodeError::Eof(errors::new("EOF")));
         }
         pos += off;
         let key_bytes = key_opt.unwrap_or(&[]);
 
         let Some((_, _, _)) = try_parse_lenenc_int(&data[pos..]) else {
-            return Err(errors::new("EOF"));
+            return Err(AttrDecodeError::Panic);
         };
         let (val_opt, _, off, err) = parse_length_encoded_bytes(&data[pos..]);
         if err.is_err() {
-            return Err(errors::new("EOF"));
+            return Err(AttrDecodeError::Eof(errors::new("EOF")));
         }
         pos += off;
         let val_bytes = val_opt.unwrap_or(&[]);
 
         let key_str = String::from_utf8_lossy(key_bytes).into_owned();
         let val_str = String::from_utf8_lossy(val_bytes).into_owned();
-        decoded.total_size += (key_bytes.len() as i64) + (val_bytes.len() as i64);
+        let raw_size = (key_bytes.len() as i64) + (val_bytes.len() as i64);
+        decoded.total_size += raw_size;
         if !decoded.has_deprecated_underscore_attr
             && key_str.starts_with('_')
             && !is_standard_conn_attr(&key_str)
@@ -304,6 +322,7 @@ fn decode_conn_attrs(data: &[u8]) -> Result<DecodedConnAttrs, Error> {
         decoded.items.push(ConnAttrKV {
             key: key_str,
             value: val_str,
+            raw_size,
         });
     }
 
@@ -323,7 +342,7 @@ fn apply_conn_attrs_policy_and_metrics(
     let mut truncated = false;
 
     for item in decoded.items {
-        let kv_size = (item.key.len() as i64) + (item.value.len() as i64);
+        let kv_size = item.raw_size;
         total_size += kv_size;
         if total_size > effective_limit {
             if !truncated {
@@ -506,5 +525,56 @@ mod tests {
         let pos = handshake_response_header(3, &mut resp, &pkt).unwrap();
         let err = handshake_response_body(3, &mut resp, &pkt, pos).unwrap_err();
         assert!(err.to_string().contains("1 MiB hard limit"));
+    }
+
+    #[test]
+    fn auth_plugin_without_trailing_nul_and_malformed_attrs_panic_vs_eof() {
+        let _guard = ATTR_LOCK.lock().unwrap();
+        ConnectAttrsSize.store(4096, Ordering::SeqCst);
+
+        // 1) Missing NUL terminator after auth plugin name: Go leaves auth_plugin empty and logs in.
+        let mut pkt = Vec::new();
+        let cap = mysql::ClientProtocol41 | mysql::ClientSecureConnection | mysql::ClientPluginAuth;
+        pkt.extend_from_slice(&cap.to_le_bytes());
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+        pkt.push(45);
+        pkt.extend_from_slice(&[0u8; 23]);
+        pkt.extend_from_slice(b"alice\0\0mysql_native_password"); // no trailing NUL
+        let mut resp = Response41::default();
+        let pos = handshake_response_header(4, &mut resp, &pkt).unwrap();
+        handshake_response_body(4, &mut resp, &pkt, pos)
+            .expect("missing NUL after auth plugin must succeed like Go");
+        assert_eq!(resp.user, "alice");
+        assert_eq!(resp.auth_plugin, "");
+
+        // 2) Connect attrs with key present but missing value lenenc-int -> Go panics -> ErrMalformPacket.
+        let mut pkt_panic = Vec::new();
+        let cap_attrs =
+            mysql::ClientProtocol41 | mysql::ClientSecureConnection | mysql::ClientConnectAtts;
+        pkt_panic.extend_from_slice(&cap_attrs.to_le_bytes());
+        pkt_panic.extend_from_slice(&0u32.to_le_bytes());
+        pkt_panic.push(45);
+        pkt_panic.extend_from_slice(&[0u8; 23]);
+        pkt_panic.extend_from_slice(b"u\0\0");
+        // attrs length = 2: key len=1, key='a', value len missing -> ParseLengthEncodedInt panics.
+        pkt_panic.extend_from_slice(&[2, 1, b'a']);
+        let mut resp2 = Response41::default();
+        let pos2 = handshake_response_header(5, &mut resp2, &pkt_panic).unwrap();
+        let err2 = handshake_response_body(5, &mut resp2, &pkt_panic, pos2).unwrap_err();
+        assert_eq!(err2.code(), mysql::ErrMalformPacket.code());
+
+        // 3) Connect attrs with value length present but truncated value bytes -> EOF -> WARN + Ok(()).
+        let mut pkt_eof = Vec::new();
+        pkt_eof.extend_from_slice(&cap_attrs.to_le_bytes());
+        pkt_eof.extend_from_slice(&0u32.to_le_bytes());
+        pkt_eof.push(45);
+        pkt_eof.extend_from_slice(&[0u8; 23]);
+        pkt_eof.extend_from_slice(b"u\0\0");
+        // attrs length = 4: key='a', val len=5, only 1 byte 'x' present -> ParseLengthEncodedBytes EOF.
+        pkt_eof.extend_from_slice(&[4, 1, b'a', 5, b'x']);
+        let mut resp3 = Response41::default();
+        let pos3 = handshake_response_header(6, &mut resp3, &pkt_eof).unwrap();
+        handshake_response_body(6, &mut resp3, &pkt_eof, pos3)
+            .expect("truncated attr value bytes should log WARN and continue like Go");
     }
 }

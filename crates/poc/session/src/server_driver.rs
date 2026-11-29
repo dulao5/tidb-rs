@@ -26,7 +26,7 @@ use tidb_mysql_protocol::{
 use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
-use tidb_privilege::{GLOBAL_JWKS, UserPrivileges};
+use tidb_privilege::UserPrivileges;
 use tidb_server::column::Info;
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet as ServerResultSet};
 use tidb_server::resultset::ResultSet as TiDBResultSet;
@@ -724,8 +724,7 @@ impl QueryCtx for PocSessionCtx {
                 )),
             );
         };
-        let now = tidb_base::gostd::time::now();
-        let info = up.connection_verification_with_jwks(
+        let info = up.connection_verification(
             user,
             &auth_user,
             &auth_host,
@@ -733,9 +732,7 @@ impl QueryCtx for PocSessionCtx {
             salt,
             self.tls_state.as_deref(),
             is_unix_socket,
-            &GLOBAL_JWKS,
-            &now,
-            std::time::SystemTime::now(),
+            None,
         )?;
         up.auth_success(&auth_user, &auth_host);
         let default_roles = handle.get().get_default_roles(&auth_user, &auth_host);
@@ -764,69 +761,14 @@ impl QueryCtx for PocSessionCtx {
                 auth_plugin: user.auth_plugin.clone(),
             });
             vars.active_roles = default_roles;
-            if !info.resource_group_name.is_empty() {
+            if tidb_sessionctx::variable::tidb_vars::EnableResourceControl
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && !info.resource_group_name.is_empty()
+            {
                 vars.resource_group_name = info.resource_group_name;
             }
         }
         Ok(())
-    }
-
-    fn auth_without_verification(&mut self, user: &UserIdentity) -> bool {
-        let Some(handle) = self
-            .session
-            .state
-            .shared
-            .privileges
-            .as_ref()
-            .map(|p| Arc::clone(p.handle()))
-        else {
-            let auth_user = user.username.clone();
-            let auth_host = "%".to_owned();
-            self.session.state.raw_user = user.username.clone();
-            self.session.state.peer_host = user.hostname.clone();
-            self.session.state.user = format!("{}@{}", user.username, user.hostname);
-            self.session.state.auth_user = auth_user.clone();
-            self.session.state.auth_host = auth_host.clone();
-            self.session.state.current_user = format!("{auth_user}@{auth_host}");
-            return true;
-        };
-        let mut up = UserPrivileges::new("", "", Arc::clone(&handle));
-        let auth_user = if user.auth_username.is_empty() {
-            user.username.as_str()
-        } else {
-            user.auth_username.as_str()
-        };
-        let auth_host = if user.auth_hostname.is_empty() {
-            user.hostname.as_str()
-        } else {
-            user.auth_hostname.as_str()
-        };
-        if !up.get_auth_without_verification(auth_user, auth_host) {
-            return false;
-        }
-        let matched_user = up.user.clone();
-        let matched_host = up.host.clone();
-        let default_roles = handle.get().get_default_roles(&matched_user, &matched_host);
-        let pm: tidb_privilege::PrivilegeManagerRef = Arc::new(up);
-        self.session.state.raw_user = user.username.clone();
-        self.session.state.peer_host = user.hostname.clone();
-        self.session.state.user = format!("{}@{}", user.username, user.hostname);
-        self.session.state.auth_user = matched_user.clone();
-        self.session.state.auth_host = matched_host.clone();
-        self.session.state.current_user = format!("{matched_user}@{matched_host}");
-        self.session.state.reopen.info.user = user.username.clone();
-        self.session.state.reopen.info.peer = user.hostname.clone();
-        self.session.state.reopen.info.auth_user = Some(matched_user);
-        self.session.state.reopen.info.auth_host = Some(matched_host);
-        self.session.state.privilege_manager = Some(Arc::clone(&pm));
-        self.session.state.active_roles = default_roles.clone();
-        if let Some(se) = self.as_tidb_session_mut() {
-            se.set_privilege_manager(Some(pm));
-            let vars = se.vars_mut();
-            vars.user = Some(user.clone());
-            vars.active_roles = default_roles;
-        }
-        true
     }
 
     fn set_port(&mut self, port: &str) {
@@ -1271,9 +1213,6 @@ mod tests {
             _is_unix_socket: bool,
         ) -> Result<(), Error> {
             Ok(())
-        }
-        fn auth_without_verification(&mut self, _user: &UserIdentity) -> bool {
-            true
         }
         fn set_port(&mut self, port: &str) {
             self.router.new_stack_mut().session_mut().vars_mut().port = port.to_owned();

@@ -16,6 +16,7 @@ pub const SALT_LENGTH: usize = 20;
 /// Iteration multiplier for `$A$` hex round counts (`ITERATION_MULTIPLIER`).
 pub const ITERATION_MULTIPLIER: usize = 1000;
 /// Default round multiplier for newly generated `$A$` hashes (5 * 1000 = 5000).
+#[cfg(test)]
 const DEFAULT_ROUNDS: usize = 5;
 /// Upper bound on parsed `$A$` iteration count to prevent CPU DoS from malformed hashes
 /// (matches MySQL `MAX_ITERATIONS` = 0xFFF * 1000 = 4,095,000).
@@ -27,17 +28,17 @@ const B64T: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop
 // mysql_native_password
 // ---------------------------------------------------------------------------
 
-/// Decodes a `mysql_native_password` stored hash (`*<40 hex chars>`) into 20 raw SHA-1 bytes.
+/// Decodes a `mysql_native_password` stored hash (`[*]<40 hex chars>`) into 20 raw SHA-1 bytes.
 // go: pkg/parser/auth/auth.go DecodePassword L1
 pub fn decode_password(pwd: &str) -> Result<[u8; 20], Error> {
     let bytes = pwd.as_bytes();
     if bytes.is_empty() {
         return Ok([0u8; 20]);
     }
-    if bytes.len() != (mysql::PWDHashLen as usize) + 1 || bytes[0] != b'*' {
+    let hex_part = bytes.strip_prefix(b"*").unwrap_or(bytes);
+    if hex_part.len() != (mysql::PWDHashLen as usize) {
         return Err(errors::new("invalid password hash format"));
     }
-    let hex_part = &bytes[1..];
     let mut out = [0u8; 20];
     for (i, chunk) in hex_part.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0]).ok_or_else(|| errors::new("invalid hex in password hash"))?;
@@ -59,7 +60,8 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 /// Encodes a plaintext password as a `mysql_native_password` stored hash (`*<40 UPPER HEX>`).
 // go: pkg/parser/auth/auth.go EncodePassword L1
-pub fn encode_native_password(pwd: &str) -> String {
+#[cfg(test)]
+pub(crate) fn encode_native_password(pwd: &str) -> String {
     if pwd.is_empty() {
         return String::new();
     }
@@ -75,7 +77,8 @@ pub fn encode_native_password(pwd: &str) -> String {
 
 /// Computes the 20-byte `mysql_native_password` client scramble for `pwd` and `salt`.
 // glue: client-side scramble helper (SHA1(pwd) XOR SHA1(salt || SHA1(SHA1(pwd))))
-pub fn scramble_native_password(salt: &[u8], pwd: &str) -> [u8; 20] {
+#[cfg(test)]
+pub(crate) fn scramble_native_password(salt: &[u8], pwd: &str) -> [u8; 20] {
     let stage1 = Sha1::digest(pwd.as_bytes());
     let stage2 = Sha1::digest(stage1);
     let mut hasher = Sha1::new();
@@ -456,14 +459,15 @@ pub fn check_hashing_password(pwhash: &[u8], password: &str, plugin: &str) -> Re
 
 /// Generates a new `$A$005$...` password hash for `caching_sha2_password` or `tidb_sm3_password`.
 // go: pkg/parser/auth/caching_sha2.go NewHashPassword L1
-pub fn new_hash_password(pwd: &str, plugin: &str) -> String {
+#[cfg(test)]
+pub(crate) fn new_hash_password(pwd: &str, plugin: &str) -> String {
     let mut salt = [0u8; SALT_LENGTH];
-    let _ = getrandom::fill(&mut salt);
+    getrandom::fill(&mut salt).expect("OS RNG failed in test new_hash_password");
     for b in &mut salt {
         *b &= 0x7f;
         while *b == b'$' || *b == 0 {
             let mut tmp = [0u8; 1];
-            let _ = getrandom::fill(&mut tmp);
+            getrandom::fill(&mut tmp).expect("OS RNG failed in test new_hash_password");
             *b = tmp[0] & 0x7f;
         }
     }

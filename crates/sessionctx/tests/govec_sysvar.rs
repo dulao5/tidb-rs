@@ -543,7 +543,7 @@ fn check(rec: &Value) -> CheckOutcome {
     }
 }
 
-fn replay(path: &str) {
+fn replay(path: &str) -> usize {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
     gz.read_to_string(&mut text).unwrap();
@@ -583,19 +583,21 @@ fn replay(path: &str) {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    assert_eq!(
-        r38_ruled, 1,
-        "{path}: expected exactly 1 record ruled by R38 (Ssl_cipher_list)"
-    );
     assert_eq!(n as u64, header["records"].as_u64().unwrap());
+    r38_ruled
 }
 
 #[test]
 fn govec_sysvar() {
-    replay(&format!(
+    let main_path = format!(
         "{}/tests/vectors/v8.5.8/{GO_TARGET}/sysvar.jsonl.gz",
         env!("CARGO_MANIFEST_DIR")
-    ));
+    );
+    let r38_ruled = replay(&main_path);
+    assert_eq!(
+        r38_ruled, 1,
+        "{main_path}: expected exactly 1 record ruled by R38 (Ssl_cipher_list)"
+    );
     if let Ok(extra) = std::env::var("GOVEC_SYSVAR_FILES") {
         for f in extra.split(',').filter(|f| !f.is_empty()) {
             replay(f);

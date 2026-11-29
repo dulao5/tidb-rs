@@ -8,6 +8,7 @@
 //! binary. Full `COM_*` command dispatch (`ClientConn::run`) lands in Part 2c.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tidb_base::mysql;
@@ -19,12 +20,31 @@ use tidb_server::conn::{
 use tidb_server::server::Server;
 use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
 use tidb_sessionctx::session_mgr::SessionManager;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UnixListener};
 
-/// Accepts MySQL TCP connections and serves each using the ported `tidb-server` transport and
-/// Part 2b [`ClientConn::handshake`] (including TLS 1.2/1.3 upgrade) until `shutdown` resolves.
+/// Removes a stale Unix domain socket file before binding (matching Go `cleanupStaleSocket`),
+/// returning `AddrInUse` if an active server is already listening on `path`.
+pub(crate) fn cleanup_stale_socket(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("socket {} is already in use", path.display()),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Accepts MySQL TCP and/or Unix domain socket connections and serves each using the ported
+/// `tidb-server` transport and Part 2b [`ClientConn::handshake`] (including TLS 1.2/1.3 upgrade
+/// and Unix `SO_PEERCRED` `auth_socket` / R39) until `shutdown` resolves.
 pub(crate) async fn serve<Fut>(
-    listener: TcpListener,
+    tcp_listener: Option<TcpListener>,
+    unix_listener: Option<(UnixListener, PathBuf)>,
     server: Arc<Server>,
     session_mgr: Arc<ServerSessionManager>,
     pool: ExecPool,
@@ -34,6 +54,8 @@ where
     Fut: Future<Output = ()>,
 {
     tokio::pin!(shutdown);
+    let unix_path = unix_listener.as_ref().map(|(_, p)| p.clone());
+    let unix_sock = unix_listener.map(|(l, _)| l);
 
     loop {
         tokio::select! {
@@ -41,18 +63,39 @@ where
                 session_mgr.kill_all_connections();
                 break;
             }
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
+            accepted = async {
+                match tcp_listener.as_ref() {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (stream, _peer) = accepted?;
                 let _ = stream.set_nodelay(true);
                 let conn = BufferedReadConn::from_tcp(stream);
-                let peer_addr = peer.to_string();
                 let server = Arc::clone(&server);
                 let session_mgr = Arc::clone(&session_mgr);
                 pool.spawn("mysql-conn", async move {
-                    serve_conn_server_engine(conn, peer_addr, server, session_mgr).await;
+                    serve_conn_server_engine(conn, server, session_mgr).await;
+                });
+            }
+            accepted = async {
+                match unix_sock.as_ref() {
+                    Some(l) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (stream, _peer) = accepted?;
+                let conn = BufferedReadConn::from_unix(stream);
+                let server = Arc::clone(&server);
+                let session_mgr = Arc::clone(&session_mgr);
+                pool.spawn("mysql-unix-conn", async move {
+                    serve_conn_server_engine(conn, server, session_mgr).await;
                 });
             }
         }
+    }
+    if let Some(path) = unix_path {
+        let _ = std::fs::remove_file(path);
     }
     Ok(())
 }
@@ -68,14 +111,11 @@ where
 ///    (`COM_QUIT`, `COM_PING`, streaming `COM_QUERY`).
 pub(crate) async fn serve_conn_server_engine(
     conn: Arc<BufferedReadConn>,
-    peer_addr: String,
     server: Arc<Server>,
     session_mgr: Arc<ServerSessionManager>,
 ) {
     let conn_id = session_mgr.next_conn_id();
-    let host = peer_host(&peer_addr).into_owned();
     let mut cc = ClientConn::with_server(conn_id, Arc::clone(&server), conn);
-    cc.set_peer_host(host);
 
     // 1. Run ported Part 2b `ClientConn::handshake()` (plaintext or TLS 1.2/1.3).
     let hs_res = cc.handshake().await;
@@ -207,19 +247,6 @@ fn cleanup_conn(cc: &mut ClientConn, session_mgr: &ServerSessionManager, conn_id
     session_mgr.unregister_conn(conn_id);
 }
 
-fn peer_host(peer: &str) -> std::borrow::Cow<'_, str> {
-    let raw = match peer.rsplit_once(':') {
-        Some((host, _)) => host.trim_start_matches('[').trim_end_matches(']'),
-        None => peer,
-    };
-    if let Ok(std::net::IpAddr::V6(v6)) = raw.parse::<std::net::IpAddr>()
-        && let Some(v4) = v6.to_ipv4_mapped()
-    {
-        return std::borrow::Cow::Owned(v4.to_string());
-    }
-    std::borrow::Cow::Borrowed(raw)
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -228,9 +255,6 @@ mod tests {
     use tidb_base::mysql;
     use tidb_base::tls::TlsConnectionState;
     use tidb_mysql_protocol::constants::{auth_plugin, header};
-    use tidb_privilege::auth_crypto::{
-        encode_native_password, new_hash_password, scramble_native_password,
-    };
     use tidb_privilege::{Handle as PrivHandle, MySQLPrivilege, UserRecord};
     use tidb_server::driver::{IDriver, QueryCtx};
     use tidb_server::driver_tidb::TiDBContext;
@@ -241,7 +265,44 @@ mod tests {
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::session::GlobalVarAccessor;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+
+    fn test_encode_native(pwd: &str) -> String {
+        use sha1::Digest as _;
+        if pwd.is_empty() {
+            return String::new();
+        }
+        let s1 = sha1::Sha1::digest(pwd.as_bytes());
+        let s2 = sha1::Sha1::digest(s1);
+        let mut out = String::with_capacity(41);
+        out.push('*');
+        for b in s2 {
+            out.push_str(&format!("{b:02X}"));
+        }
+        out
+    }
+
+    fn test_scramble_native(salt: &[u8], pwd: &str) -> Vec<u8> {
+        use sha1::Digest as _;
+        let s1 = sha1::Sha1::digest(pwd.as_bytes());
+        let s2 = sha1::Sha1::digest(s1);
+        let mut h = sha1::Sha1::new();
+        h.update(salt);
+        h.update(s2);
+        let mask = h.finalize();
+        (0..20).map(|i| s1[i] ^ mask[i]).collect()
+    }
+
+    fn test_hash_sha2(pwd: &str) -> String {
+        let salt = b"01234567890123456789";
+        let bytes = tidb_privilege::auth_crypto::hash_crypt(
+            pwd,
+            salt,
+            5000,
+            tidb_privilege::auth_crypto::sha256_hash,
+        );
+        String::from_utf8(bytes).expect("hash_crypt output is ASCII")
+    }
 
     struct TestDriver(Arc<PrivHandle>);
 
@@ -337,7 +398,7 @@ mod tests {
         if password.is_empty() {
             return Vec::new();
         }
-        scramble_native_password(salt, password).to_vec()
+        test_scramble_native(salt, password)
     }
 
     fn build_handshake_resp(
@@ -406,28 +467,28 @@ mod tests {
         add(
             "alice",
             auth_plugin::MYSQL_NATIVE_PASSWORD,
-            encode_native_password("s3cr3t"),
+            test_encode_native("s3cr3t"),
             false,
             false,
         );
         add(
             "locked_u",
             auth_plugin::MYSQL_NATIVE_PASSWORD,
-            encode_native_password("pass"),
+            test_encode_native("pass"),
             true,
             false,
         );
         add(
             "expired_u",
             auth_plugin::MYSQL_NATIVE_PASSWORD,
-            encode_native_password("pass"),
+            test_encode_native("pass"),
             false,
             true,
         );
         add(
             "sha2_pw",
             auth_plugin::CACHING_SHA2_PASSWORD,
-            new_hash_password("secret", auth_plugin::CACHING_SHA2_PASSWORD),
+            test_hash_sha2("secret"),
             false,
             false,
         );
@@ -492,13 +553,24 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let sock_path = tmp.join("tidb-test.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let unix_listener = UnixListener::bind(&sock_path).unwrap();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig::default()).unwrap();
         let pool = rt.pool().clone();
+        let sock_path_for_srv = sock_path.clone();
         let srv_task = tokio::spawn(async move {
-            let _ = serve(listener, srv, session_mgr, pool, async {
-                let _ = stop_rx.await;
-            })
+            let _ = serve(
+                Some(listener),
+                Some((unix_listener, sock_path_for_srv)),
+                srv,
+                session_mgr,
+                pool,
+                async {
+                    let _ = stop_rx.await;
+                },
+            )
             .await;
         });
 
@@ -633,8 +705,48 @@ mod tests {
             write_pkt(&mut tls_stream, 0, &[mysql::ComQuit]).await;
         }
 
+        // 4. Real Unix domain socket login with `caching_sha2_password` (R39 Unix branch).
+        {
+            let mut u = UnixStream::connect(&sock_path).await.unwrap();
+            let (seq, _greeting) = read_pkt(&mut u).await;
+            assert_eq!(seq, 0);
+            let resp = build_handshake_resp(
+                base_caps,
+                "sha2_pw",
+                &[2u8; 32],
+                None,
+                Some(auth_plugin::CACHING_SHA2_PASSWORD),
+            );
+            write_pkt(&mut u, 1, &resp).await;
+            // Server advertised mysql_native_password -> sends AuthSwitchRequest to caching_sha2_password.
+            let (seq, sw) = read_pkt(&mut u).await;
+            assert_eq!(seq, 2);
+            assert_eq!(sw[0], header::AUTH_SWITCH_REQUEST);
+            write_pkt(&mut u, 3, &[2u8; 32]).await;
+            let (seq, more) = read_pkt(&mut u).await;
+            assert_eq!(seq, 4);
+            assert_eq!(
+                more,
+                vec![
+                    header::AUTH_MORE_DATA,
+                    auth_plugin::CACHING_SHA2_PERFORM_FULL_AUTH
+                ]
+            );
+            write_pkt(&mut u, 5, b"secret\0").await;
+            let (seq, ok) = read_pkt(&mut u).await;
+            assert_eq!((seq, ok[0]), (6, mysql::OKHeader));
+            write_pkt(&mut u, 0, &[mysql::ComPing]).await;
+            let (seq, ok) = read_pkt(&mut u).await;
+            assert_eq!((seq, ok[0]), (1, mysql::OKHeader));
+            write_pkt(&mut u, 0, &[mysql::ComQuit]).await;
+        }
+
         let _ = stop_tx.send(());
         let _ = srv_task.await;
+        assert!(
+            !sock_path.exists(),
+            "socket file should be removed on shutdown"
+        );
         drop(rt);
         let _ = std::fs::remove_dir_all(&tmp);
     }

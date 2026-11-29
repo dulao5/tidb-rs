@@ -63,6 +63,10 @@ struct Args {
     /// Port to listen on (4001 avoids clashing with a Go TiDB on 4000).
     #[arg(short = 'P', long, default_value_t = 4001)]
     port: u16,
+    /// Unix domain socket path for MySQL client connections (Go `--socket`, default
+    /// `"/tmp/tidb-{Port}.sock"`; pass `--socket ""` to disable).
+    #[arg(long)]
+    socket: Option<String>,
     /// Legacy single-account username flag (kept for CLI compatibility; authentication reads
     /// `mysql.user` from the cluster).
     #[arg(long, default_value = "root")]
@@ -272,6 +276,14 @@ fn main() {
             if is_cli("keyspace_name") && !args.keyspace_name.is_empty() {
                 cfg.keyspace_name.clone_from(&args.keyspace_name);
             }
+            if let Some(ref sock) = args.socket {
+                cfg.socket.clone_from(sock);
+            }
+            // Match Go cmd/tidb-server/main.go:673: propagate legacy max-server-connections to
+            // instance.max-connections when instance.max-connections is unset.
+            if cfg.instance.max_connections == 0 && cfg.max_server_connections > 0 {
+                cfg.instance.max_connections = cfg.max_server_connections;
+            }
             // Match Go cmd/tidb-server/main.go:774 & :284 (`setGlobalVars` / `UpdateTempStoragePath`)
             // so `loaded config` carries resolved socket and tmp-storage-path values.
             cfg.socket = cfg.socket.replace("{Port}", &cfg.port.to_string());
@@ -320,27 +332,60 @@ fn main() {
 
     let effective_host = tidb_cfg.host.clone();
     let effective_port = u16::try_from(tidb_cfg.port).unwrap_or(args.port);
+    let explicit_socket = args.socket.is_some();
+    let effective_socket = if args.protocol_engine == "server" {
+        if tidb_cfg.socket.is_empty() || (!explicit_socket && effective_port == 0) {
+            None
+        } else {
+            Some(PathBuf::from(&tidb_cfg.socket))
+        }
+    } else {
+        None
+    };
+    let listen_tcp = if args.protocol_engine == "server" {
+        !effective_host.is_empty() && (effective_port != 0 || effective_socket.is_none())
+    } else {
+        true
+    };
     let effective_status_host = if tidb_cfg.status.status_host.is_empty() {
-        effective_host.clone()
+        if effective_host.is_empty() {
+            "127.0.0.1".to_owned()
+        } else {
+            effective_host.clone()
+        }
     } else {
         tidb_cfg.status.status_host.clone()
     };
     let effective_status_port =
         u16::try_from(tidb_cfg.status.status_port).unwrap_or(args.status_port);
-    let addr: SocketAddr = match format!("{effective_host}:{effective_port}").parse() {
-        Ok(a) => a,
-        Err(e) => {
-            let err_str = e.to_string();
-            tidb_base::log_error!(
-                "invalid listen address",
-                "host" => effective_host.as_str(),
-                "port" => u64::from(effective_port),
-                "error" => err_str.as_str(),
-            );
-            let _ = tidb_log::sync();
-            std::process::exit(2);
+    let addr: Option<SocketAddr> = if listen_tcp {
+        match format!("{effective_host}:{effective_port}").parse() {
+            Ok(a) => Some(a),
+            Err(e) => {
+                let err_str = e.to_string();
+                tidb_base::log_error!(
+                    "invalid listen address",
+                    "host" => effective_host.as_str(),
+                    "port" => u64::from(effective_port),
+                    "error" => err_str.as_str(),
+                );
+                let _ = tidb_log::sync();
+                std::process::exit(2);
+            }
         }
+    } else {
+        None
     };
+    if args.protocol_engine == "server" && addr.is_none() && effective_socket.is_none() {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        tidb_base::log_fatal!(
+            "failed to create the server",
+            "error" => "Server not configured to listen on either -socket or -host and -port",
+            "stack" => bt.as_str(),
+        );
+        let _ = tidb_log::sync();
+        std::process::exit(1);
+    }
     let new_stack = match new_stack_mode(&args.new_stack) {
         Ok(m) => m,
         Err(e) => {
@@ -354,7 +399,22 @@ fn main() {
         let _ = tidb_log::sync();
         std::process::exit(2);
     }
-    let (poc_tls, server_tls_state) = if args.protocol_engine == "server" {
+    let poc_tls = if args.protocol_engine == "server" {
+        None
+    } else {
+        match tls_config(&args) {
+            Ok(tls) => tls,
+            Err(e) => {
+                // Like TiDB: invalid configured certificates halt startup rather than silently
+                // downgrading connections.
+                let err_str = e.to_string();
+                tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
+                let _ = tidb_log::sync();
+                std::process::exit(2);
+            }
+        }
+    };
+    let server_tls_paths = if args.protocol_engine == "server" {
         let ssl_ca = args
             .ssl_ca
             .as_ref()
@@ -372,59 +432,11 @@ fn main() {
             .unwrap_or_else(|| tidb_cfg.security.ssl_key.clone());
         let auto_tls = args.auto_tls || tidb_cfg.security.auto_tls;
         let rsa_key_size = usize::try_from(tidb_cfg.security.rsa_key_size).unwrap_or(4096);
-        let require_secure_transport =
-            tidb_sessionctx::variable::hook_state::RequireSecureTransport
-                .load(std::sync::atomic::Ordering::SeqCst);
-        let (srv_tls, auto_reload) = match tidb_server::tls::load_tls_certificates(
-            &ssl_ca,
-            &ssl_key,
-            &ssl_cert,
-            auto_tls,
-            rsa_key_size,
-            &tidb_cfg.security.min_tls_version,
-            &tidb_cfg.temp_storage_path,
-            require_secure_transport,
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                // Like TiDB: invalid configured certificates halt startup rather than silently
-                // downgrading connections.
-                let err_str = e.to_string();
-                tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
-                let _ = tidb_log::sync();
-                std::process::exit(2);
-            }
-        };
-        (
-            None,
-            Some((
-                srv_tls,
-                auto_reload,
-                ssl_ca,
-                ssl_key,
-                ssl_cert,
-                auto_tls,
-                rsa_key_size,
-            )),
-        )
+        Some((ssl_ca, ssl_key, ssl_cert, auto_tls, rsa_key_size))
     } else {
-        let tls = match tls_config(&args) {
-            Ok(tls) => tls,
-            Err(e) => {
-                // Like TiDB: invalid configured certificates halt startup rather than silently
-                // downgrading connections.
-                let err_str = e.to_string();
-                tidb_base::log_error!("failed to set up TLS", "error" => err_str.as_str());
-                let _ = tidb_log::sync();
-                std::process::exit(2);
-            }
-        };
-        (tls, None)
+        None
     };
-    let tls_enabled = poc_tls.is_some()
-        || server_tls_state
-            .as_ref()
-            .is_some_and(|(srv_tls, ..)| srv_tls.is_some());
+    let poc_tls_enabled = poc_tls.is_some();
     let config = ServerConfig {
         server_version: server_ver.clone(),
         default_auth_plugin: args.default_auth_plugin.clone(),
@@ -436,9 +448,7 @@ fn main() {
         "default_authentication_plugin",
         &args.default_auth_plugin,
     );
-    if let Some((Some(_), _, ref ca, ref key, ref cert, ..)) = server_tls_state {
-        tidb_server::server::set_ssl_variable(ca, key, cert);
-    } else if config.tls.is_some() {
+    if config.tls.is_some() {
         tidb_sessionctx::variable::set_sys_var("have_ssl", "YES");
         tidb_sessionctx::variable::set_sys_var("have_openssl", "YES");
         if let Some(p) = &args.ssl_cert {
@@ -513,6 +523,7 @@ fn main() {
     let ctrl_handle = ctrl_rt.handle();
     let pool = runtime.pool().clone();
     poc_kv::register_client_metrics();
+    let socket_for_err = tidb_cfg.socket.clone();
     let result = runtime.block_on(async move {
         // Bind the status port on ControlRuntime so its TCP listener reactor and accepted
         // connections live on `tidb-rs-ctrl`, never on `ExecPool`.
@@ -587,6 +598,62 @@ fn main() {
         // `tidb_gc_max_wait_time` is visible to `minstartts` reporting from the first tick.
         let sys_vars =
             poc_domain::SysVarSync::start(ctrl_kv.clone(), args.pd.clone(), ctrl_handle.clone());
+        // Wait for the initial `mysql.global_variables` load attempt so persisted
+        // `require_secure_transport` is synced into `RequireSecureTransport` BEFORE
+        // `load_tls_certificates` chooses `ClientAuth` (matching Go `BootstrapSession` -> `NewServer`).
+        let server_tls_state = if let Some((ssl_ca, ssl_key, ssl_cert, auto_tls, rsa_key_size)) =
+            server_tls_paths
+        {
+            sys_vars.wait_initial_load(Duration::from_secs(5)).await;
+            let require_secure_transport =
+                tidb_sessionctx::variable::hook_state::RequireSecureTransport
+                    .load(std::sync::atomic::Ordering::SeqCst);
+            let (srv_tls, auto_reload) = match tidb_server::tls::load_tls_certificates(
+                &ssl_ca,
+                &ssl_key,
+                &ssl_cert,
+                auto_tls,
+                rsa_key_size,
+                &tidb_cfg.security.min_tls_version,
+                &tidb_cfg.temp_storage_path,
+                require_secure_transport,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let err_str = e.to_string();
+                    let bt = std::backtrace::Backtrace::force_capture().to_string();
+                    tidb_base::log_fatal!(
+                        "failed to create the server",
+                        "error" => err_str.as_str(),
+                        "stack" => bt.as_str(),
+                    );
+                    sys_vars.shutdown();
+                    kv_for_shutdown.shutdown_liveness();
+                    ctrl_kv.shutdown_liveness();
+                    let _ = tidb_log::sync();
+                    std::process::exit(1);
+                }
+            };
+            if srv_tls.is_some() {
+                tidb_server::server::set_ssl_variable(&ssl_ca, &ssl_key, &ssl_cert);
+            }
+            Some((
+                srv_tls,
+                auto_reload,
+                ssl_ca,
+                ssl_key,
+                ssl_cert,
+                auto_tls,
+                rsa_key_size,
+                require_secure_transport,
+            ))
+        } else {
+            None
+        };
+        let tls_enabled = poc_tls_enabled
+            || server_tls_state
+                .as_ref()
+                .is_some_and(|(srv_tls, ..)| srv_tls.is_some());
         let (session_mgr, sync) = if args.schema_sync {
             let mgr = tidb_server::session_mgr::ServerSessionManager::new_with_config(
                 0,
@@ -700,7 +767,33 @@ fn main() {
             poc_session::router::trace::enable();
             tidb_base::log_info!("route trace on: GET /debug/route?conn=<id> on the status port",);
         }
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let tcp_listener = match addr {
+            Some(a) => {
+                let l = tokio::net::TcpListener::bind(a).await?;
+                if args.protocol_engine == "server" {
+                    let addr_str = a.to_string();
+                    tidb_base::log_info!(
+                        "server is running MySQL protocol",
+                        "addr" => addr_str.as_str(),
+                    );
+                }
+                Some(l)
+            }
+            None => None,
+        };
+        let unix_listener = match effective_socket {
+            Some(sock_path) => {
+                server_engine::cleanup_stale_socket(&sock_path)?;
+                let l = tokio::net::UnixListener::bind(&sock_path)?;
+                let sock_str = sock_path.to_string_lossy();
+                tidb_base::log_info!(
+                    "server is running MySQL protocol",
+                    "socket" => sock_str.as_ref(),
+                );
+                Some((l, sock_path))
+            }
+            None => None,
+        };
         let (stop_watchdogs_tx, stop_watchdogs_rx) = tokio::sync::watch::channel(false);
         if args.stmt_timing > 0 {
             poc_session::timing::set_enabled(true);
@@ -830,15 +923,53 @@ fn main() {
                 ssl_cert,
                 auto_tls,
                 rsa_key_size,
+                initial_require_tls,
             ) = server_tls_state.expect("server_tls_state initialized for --protocol-engine=server");
             let driver: std::sync::Arc<dyn tidb_server::driver::IDriver> =
                 std::sync::Arc::new(poc_session::server_driver::PocDriver::new(factory));
-            let tidb_server = tidb_server::server::Server::new(
+            let tidb_server = tidb_server::server::Server::new_with_sysvar_ready(
                 driver,
                 std::sync::Arc::clone(&session_mgr),
                 srv_tls,
+                sys_vars.loaded_flag(),
             );
-            tidb_server.set_max_connections(tidb_cfg.max_server_connections);
+            // Rebuild TLS ClientAuth live whenever persisted `require_secure_transport` changes
+            // (including when the initial rebuild succeeded after startup).
+            {
+                let srv_for_reload = std::sync::Arc::clone(&tidb_server);
+                let ca_r = ssl_ca.clone();
+                let key_r = ssl_key.clone();
+                let cert_r = ssl_cert.clone();
+                let min_ver_r = tidb_cfg.security.min_tls_version.clone();
+                let tmp_r = tidb_cfg.temp_storage_path.clone();
+                let last_req_tls = std::sync::atomic::AtomicBool::new(initial_require_tls);
+                sys_vars.set_on_rebuild(std::sync::Arc::new(move |_cache| {
+                    let cur = tidb_sessionctx::variable::hook_state::RequireSecureTransport
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if last_req_tls.swap(cur, std::sync::atomic::Ordering::SeqCst) != cur
+                        && srv_for_reload.get_tls_config().is_some()
+                    {
+                        match tidb_server::tls::load_tls_certificates(
+                            &ca_r,
+                            &key_r,
+                            &cert_r,
+                            auto_tls,
+                            rsa_key_size,
+                            &min_ver_r,
+                            &tmp_r,
+                            cur,
+                        ) {
+                            Ok((new_tls, _)) => srv_for_reload.update_tls_config(new_tls),
+                            Err(err) => {
+                                tidb_base::log_warn!(
+                                    "failed to reload TLS config after require_secure_transport change",
+                                    "error" => &err,
+                                );
+                            }
+                        }
+                    }
+                }));
+            }
             let bg_cancel = tokio_util::sync::CancellationToken::new();
             let auto_tls_handle = if auto_reload {
                 Some(tidb_server::tls::spawn_auto_tls_rotation(
@@ -866,7 +997,8 @@ fn main() {
                 &tidb_cfg.security.auth_token_refresh_interval,
             );
             let res = server_engine::serve(
-                listener,
+                tcp_listener,
+                unix_listener,
                 tidb_server,
                 std::sync::Arc::clone(&session_mgr),
                 pool,
@@ -879,6 +1011,7 @@ fn main() {
             }
             res
         } else {
+            let listener = tcp_listener.expect("tcp_listener bound for --protocol-engine=poc");
             Server::new(config, factory)
                 .with_runtime(pool, admission)
                 .serve(listener, shutdown)
@@ -914,7 +1047,7 @@ fn main() {
     drop(runtime);
     let _ = tidb_log::sync();
     if let Err(e) = result {
-        let addr_str = addr.to_string();
+        let addr_str = addr.map_or_else(|| socket_for_err, |a| a.to_string());
         let err_str = e.to_string();
         tidb_base::log_error!(
             "server failed",
