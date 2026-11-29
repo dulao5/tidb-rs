@@ -2573,6 +2573,7 @@ dependencies = [
 name = "poc-server"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "clap 4.6.7",
  "flate2",
@@ -2585,7 +2586,9 @@ dependencies = [
  "poc-session",
  "prost",
  "protobuf",
+ "rustls",
  "serde_json",
+ "sha1 0.10.7",
  "tidb-base",
  "tidb-distsql",
  "tidb-domain",
@@ -2604,6 +2607,8 @@ dependencies = [
  "tikv-jemallocator",
  "tipb",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
 ]
 
 [[package]]
@@ -4100,9 +4105,21 @@ name = "tidb-privilege"
 version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "parking_lot 0.12.5",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2",
+ "subtle",
  "tidb-base",
  "tidb-parser",
  "tidb-types",
+ "tokio",
+ "tokio-util",
+ "x509-parser",
 ]
 
 [[package]]
@@ -4144,10 +4161,17 @@ version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
  "async-trait",
+ "base64 0.22.1",
  "flate2",
  "futures",
+ "getrandom 0.3.4",
+ "nix",
  "parking_lot 0.12.5",
+ "rcgen",
+ "ring",
+ "rustls",
  "serde_json",
+ "sha1 0.10.7",
  "tidb-base",
  "tidb-chunk",
  "tidb-execdetails",
@@ -4160,12 +4184,16 @@ dependencies = [
  "tidb-metrics",
  "tidb-model",
  "tidb-parser",
+ "tidb-privilege",
  "tidb-runtime",
  "tidb-session",
  "tidb-sessionctx",
  "tidb-sessiontxn",
  "tidb-types",
+ "time 0.3.55",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
 ]
 
 [[package]]

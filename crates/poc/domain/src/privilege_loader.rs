@@ -35,8 +35,8 @@ use tidb_meta::keys as meta_keys;
 use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
 use tidb_parser::types::FieldType;
 use tidb_privilege::{
-    ColumnsPrivRecord, DbRecord, DynamicPrivRecord, GlobalPrivRecord, Handle, MySQLPrivilege,
-    TablesPrivRecord, UserRecord,
+    ColumnsPrivRecord, DbRecord, DynamicPrivRecord, GlobalPrivRecord, GlobalPrivValue, Handle,
+    MySQLPrivilege, SslType, TablesPrivRecord, UserRecord,
 };
 use tidb_systable::session_io::{MYSQL_DB_ID, SYS_VAR_CACHE_KEY, SYS_VAR_CACHE_PERIOD};
 use tidb_tablecodec::tablecodec as tc;
@@ -726,48 +726,63 @@ fn decode_password_lifetime(row: &HashMap<i64, Datum>, col_id: Option<i64>) -> (
     }
 }
 
-/// Checks whether `mysql.user.User_attributes` JSON carries a failed-login lockout policy or
-/// auto-locked state (`$.Password_locking.{failed_login_attempts,password_lock_time_days,
-/// auto_account_locked}`). Unparseable non-empty JSON fails closed (`true`).
-fn has_failed_login_policy_in_attrs(row: &HashMap<i64, Datum>, col_id: Option<i64>) -> bool {
+/// Extracts `(has_failed_login_policy, email, resource_group)` from `mysql.user.User_attributes`
+/// JSON (`$.Password_locking.*`, `$.metadata.email`, `$.resource_group`). Unparseable non-empty
+/// JSON fails closed (`has_failed_login_policy = true`).
+fn decode_user_attributes(
+    row: &HashMap<i64, Datum>,
+    col_id: Option<i64>,
+) -> (bool, String, String) {
     let Some(d) = col_id.and_then(|id| row.get(&id)) else {
-        return false;
+        return (false, String::new(), String::new());
     };
     if d.is_null() {
-        return false;
+        return (false, String::new(), String::new());
     }
     let raw = datum_string(d);
     if raw.trim().is_empty() {
-        return false;
+        return (false, String::new(), String::new());
     }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return true; // fail closed on unparseable JSON
+        return (true, String::new(), String::new()); // fail closed on unparseable JSON
     };
-    let Some(locking) = val.get("Password_locking") else {
-        return false;
+    let email = val
+        .get("metadata")
+        .and_then(|m| m.get("email"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let resource_group = val
+        .get("resource_group")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let has_policy = match val.get("Password_locking") {
+        None => false,
+        Some(locking) if locking.is_null() => false,
+        Some(locking) => {
+            let Some(obj) = locking.as_object() else {
+                return (true, email, resource_group);
+            };
+            let attempts = obj
+                .get("failed_login_attempts")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let lock_days = obj
+                .get("password_lock_time_days")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let auto_locked = match obj.get("auto_account_locked") {
+                Some(serde_json::Value::Bool(b)) => *b,
+                Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("Y") || s == "1",
+                Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+                Some(serde_json::Value::Null) | None => false,
+                Some(_) => true,
+            };
+            attempts > 0 || lock_days != 0 || auto_locked
+        }
     };
-    if locking.is_null() {
-        return false;
-    }
-    let Some(obj) = locking.as_object() else {
-        return true;
-    };
-    let attempts = obj
-        .get("failed_login_attempts")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let lock_days = obj
-        .get("password_lock_time_days")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let auto_locked = match obj.get("auto_account_locked") {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("Y") || s == "1",
-        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
-        Some(serde_json::Value::Null) | None => false,
-        Some(_) => true,
-    };
-    attempts > 0 || lock_days != 0 || auto_locked
+    (has_policy, email, resource_group)
 }
 
 /// Converts a MySQL `SET` column string (e.g. `"Select,Insert,Update"`) into a [`PrivilegeType`]
@@ -816,6 +831,7 @@ pub fn decode_mysql_user(
     let auth_id = require_col(tbl, "authentication_string")?;
     let locked_id = optional_col(tbl, "account_locked");
     let plugin_id = optional_col(tbl, "plugin");
+    let token_issuer_id = optional_col(tbl, "token_issuer");
     let pwd_expired_id = optional_col(tbl, "password_expired");
     let pwd_last_changed_id = optional_col(tbl, "password_last_changed");
     let pwd_lifetime_id = optional_col(tbl, "password_lifetime");
@@ -839,12 +855,14 @@ pub fn decode_mysql_user(
         let user = col_str(&row, Some(user_id));
         let auth_string = col_str(&row, Some(auth_id));
         let plugin = col_str(&row, plugin_id);
+        let token_issuer = col_str(&row, token_issuer_id);
         let account_locked = col_str(&row, locked_id).eq_ignore_ascii_case("Y");
         let password_expired = col_str(&row, pwd_expired_id).eq_ignore_ascii_case("Y");
         let password_last_changed = decode_password_last_changed(&row, pwd_last_changed_id);
         let (password_lifetime, password_lifetime_invalid) =
             decode_password_lifetime(&row, pwd_lifetime_id);
-        let has_failed_login_policy = has_failed_login_policy_in_attrs(&row, user_attrs_id);
+        let (has_failed_login_policy, email, resource_group) =
+            decode_user_attributes(&row, user_attrs_id);
         let mut privs = 0u64;
         for &(cid, p) in &priv_cols {
             if col_str(&row, Some(cid)).eq_ignore_ascii_case("Y") {
@@ -855,6 +873,9 @@ pub fn decode_mysql_user(
             UserRecord::new(host, user, PrivilegeType(privs))
                 .with_auth_string(auth_string)
                 .with_auth_plugin(plugin)
+                .with_auth_token_issuer(token_issuer)
+                .with_email(email)
+                .with_resource_group(resource_group)
                 .with_account_locked(account_locked)
                 .with_password_expired(password_expired)
                 .with_password_last_changed(password_last_changed)
@@ -940,39 +961,175 @@ pub fn decode_mysql_global_priv(
         let host = col_str(&row, Some(host_id)).to_lowercase();
         let user = col_str(&row, Some(user_id));
         let priv_data = col_str(&row, Some(priv_id));
-        let (require_ssl, broken) = if priv_data.is_empty() {
-            (false, false)
-        } else {
-            match serde_json::from_str::<serde_json::Value>(&priv_data) {
-                Ok(serde_json::Value::Object(map)) => {
-                    // Go `SSLType`: -1 = NotSpecified, 0 = None, 1 = Any (SSL), 2 = X509,
-                    // 3 = Specified (CIPHER/ISSUER/SUBJECT/SAN).
-                    let ssl_type = map.get("ssl_type").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let non_empty_str = |key: &str| {
-                        map.get(key)
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|s| !s.is_empty())
-                    };
-                    let req = ssl_type > 0
-                        || non_empty_str("ssl_cipher")
-                        || non_empty_str("x509_issuer")
-                        || non_empty_str("x509_subject")
-                        || non_empty_str("san");
-                    (req, false)
-                }
-                _ => {
-                    tidb_base::log_warn!(
-                        "mysql.global_priv JSON is broken; forbidding login until fixed",
-                        "user" => user.as_str(),
-                        "host" => host.as_str(),
-                    );
-                    (true, true)
-                }
-            }
-        };
-        out.push_global_priv(GlobalPrivRecord::new(user, host, require_ssl, broken));
+        let (priv_val, broken) = parse_global_priv_json(&priv_data, &user, &host);
+        out.push_global_priv(GlobalPrivRecord::with_priv(user, host, priv_val, broken));
     }
     Ok(())
+}
+
+/// Unicode simple case-folding match against an ASCII lowercase target, matching Go
+/// `encoding/json`'s `strings.EqualFold` field-name matching (including Latin long s `ſ` -> `s`
+/// and Kelvin sign `K` -> `k`).
+// glue: Go strings.EqualFold against ASCII lowercase JSON struct tags
+fn go_equal_fold_ascii(key: &str, ascii_lower_target: &str) -> bool {
+    let mut key_chars = key.chars();
+    let mut target_bytes = ascii_lower_target.bytes();
+    loop {
+        match (key_chars.next(), target_bytes.next()) {
+            (None, None) => return true,
+            (Some(c), Some(t)) => {
+                let folded = match c {
+                    '\u{017F}' => 's',
+                    '\u{212A}' => 'k',
+                    other => other.to_ascii_lowercase(),
+                };
+                if folded != char::from(t) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Streaming `serde::Deserialize` target for `mysql.global_priv.Priv` matching Go's
+/// `encoding/json.Unmarshal` semantics on `privileges.GlobalPrivValue`:
+/// - accepts JSON `null` (default values) or a JSON object;
+/// - visits every `(key, value)` entry in exact document order using Go Unicode case folding;
+/// - validates every matching occurrence's type strictly (so `{"ssl_type":"x","ssl_type":1}`
+///   fails on `"x"` rather than ignoring it);
+/// - overwrites on each subsequent matching occurrence (last key in document order wins, so
+///   `{"ssl_type":1,"SSL_TYPE":2}` yields `SslType::X509`);
+/// - treats per-field `null` as a no-op (matching Go `encoding/json`).
+struct RawGlobalPrivJson {
+    ssl_type: SslType,
+    ssl_cipher: String,
+    x509_issuer: String,
+    x509_subject: String,
+    san: String,
+}
+
+impl Default for RawGlobalPrivJson {
+    fn default() -> Self {
+        Self {
+            ssl_type: SslType::None,
+            ssl_cipher: String::new(),
+            x509_issuer: String::new(),
+            x509_subject: String::new(),
+            san: String::new(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawGlobalPrivJson {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct GlobalPrivVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for GlobalPrivVisitor {
+            type Value = RawGlobalPrivJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object or null for mysql.global_priv.Priv")
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(RawGlobalPrivJson::default())
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = RawGlobalPrivJson::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if go_equal_fold_ascii(&key, "ssl_type") {
+                        if let Some(n) = map.next_value::<Option<i64>>()? {
+                            out.ssl_type = SslType::from_i64(n).ok_or_else(|| {
+                                serde::de::Error::custom(format!("invalid ssl_type {n}"))
+                            })?;
+                        }
+                    } else if go_equal_fold_ascii(&key, "ssl_cipher") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.ssl_cipher = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "x509_issuer") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.x509_issuer = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "x509_subject") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.x509_subject = s;
+                        }
+                    } else if go_equal_fold_ascii(&key, "san") {
+                        if let Some(s) = map.next_value::<Option<String>>()? {
+                            out.san = s;
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(GlobalPrivVisitor)
+    }
+}
+
+/// Decodes `mysql.global_priv.Priv` JSON matching Go's `encoding/json.Unmarshal` semantics:
+/// - empty string or JSON `null` -> default (`SslType::None`), not broken;
+/// - JSON object keys match case-insensitively (Unicode case folding) in document order, with
+///   the last matching key winning and every matching occurrence strictly type-checked;
+/// - JSON `null` for an individual field is a no-op (not broken);
+/// - any field type mismatch, invalid `ssl_type`, invalid SAN, or non-object/malformed JSON
+///   marks the record broken (`broken = true`) and logs Go's error line.
+// glue: Go json.Unmarshal semantics for mysql.global_priv.Priv
+fn parse_global_priv_json(priv_data: &str, user: &str, host: &str) -> (GlobalPrivValue, bool) {
+    if priv_data.is_empty() {
+        return (GlobalPrivValue::default(), false);
+    }
+    let log_broken = || {
+        tidb_base::log_error!(
+            "one user global priv data is broken, forbidden login until data be fixed",
+            "user" => user,
+            "host" => host,
+        );
+    };
+    let raw = match serde_json::from_str::<RawGlobalPrivJson>(priv_data) {
+        Ok(v) => v,
+        Err(_) => {
+            log_broken();
+            return (GlobalPrivValue::default(), true);
+        }
+    };
+    let sans = if !raw.san.is_empty() {
+        match tidb_base::tls::parse_and_check_san(&raw.san) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                log_broken();
+                return (GlobalPrivValue::default(), true);
+            }
+        }
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    (
+        GlobalPrivValue {
+            ssl_type: raw.ssl_type,
+            ssl_cipher: raw.ssl_cipher,
+            x509_issuer: raw.x509_issuer,
+            x509_subject: raw.x509_subject,
+            san: raw.san,
+            sans,
+        },
+        false,
+    )
 }
 
 /// Decodes scanned TiKV records of `mysql.db` into `out`.
@@ -1831,5 +1988,158 @@ mod tests {
         };
         let mut mp_bad = MySQLPrivilege::new();
         assert!(decode_mysql_user(&bad_user_tbl, &[], &mut mp_bad).is_err());
+    }
+
+    #[test]
+    fn decode_part2b_user_attrs_and_global_priv_x509_san() {
+        use tidb_base::tls::SanType;
+        use tidb_privilege::cache::SslType;
+
+        let user_tbl = TableInfo {
+            id: 50,
+            name: CIStr::new("user"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "authentication_string"),
+                char_col(4, 3, "plugin"),
+                char_col(5, 4, "User_attributes"),
+                char_col(6, 5, "Token_issuer"),
+            ]),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let user_rows = vec![encode_v2_record(
+            50,
+            1,
+            &[1, 2, 3, 4, 5, 6],
+            &[
+                new_string_datum("%".to_owned()),
+                new_string_datum("u_jwt".to_owned()),
+                new_string_datum(String::new()),
+                new_string_datum("tidb_auth_token".to_owned()),
+                new_string_datum(
+                    r#"{"metadata":{"email":"alice@example.com"},"resource_group":"rg1"}"#
+                        .to_owned(),
+                ),
+                new_string_datum("https://issuer.example.com".to_owned()),
+            ],
+        )];
+        let mut mp = MySQLPrivilege::new();
+        decode_mysql_user(&user_tbl, &user_rows, &mut mp).unwrap();
+        let rec = mp.match_user("u_jwt", "127.0.0.1").unwrap();
+        assert_eq!(rec.email, "alice@example.com");
+        assert_eq!(rec.auth_token_issuer, "https://issuer.example.com");
+        assert_eq!(rec.resource_group, "rg1");
+
+        let gp_tbl = TableInfo {
+            id: 51,
+            name: CIStr::new("global_priv"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "Priv"),
+            ]),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let gp_rows = vec![
+            encode_v2_record(
+                51,
+                1,
+                &[1, 2, 3],
+                &[
+                    new_string_datum("%".to_owned()),
+                    new_string_datum("u_san".to_owned()),
+                    new_string_datum(
+                        r#"{"ssl_type":3,"ssl_cipher":"TLS_AES_256_GCM_SHA384","x509_issuer":"/C=US/O=PingCAP/CN=CA","x509_subject":"/CN=u_san","san":"URI:spiffe://cluster.local/ns/default/sa/u_san,DNS:u.local"}"#
+                            .to_owned(),
+                    ),
+                ],
+            ),
+            encode_v2_record(
+                51,
+                2,
+                &[1, 2, 3],
+                &[
+                    new_string_datum("%".to_owned()),
+                    new_string_datum("u_bad_san".to_owned()),
+                    new_string_datum(r#"{"ssl_type":3,"san":"INVALID:foo"}"#.to_owned()),
+                ],
+            ),
+        ];
+        decode_mysql_global_priv(&gp_tbl, &gp_rows, &mut mp).unwrap();
+        let gp_san = mp.match_global_priv("u_san", "127.0.0.1").unwrap();
+        assert!(!gp_san.broken);
+        assert!(gp_san.require_ssl);
+        assert_eq!(gp_san.priv_.ssl_type, SslType::Specified);
+        assert_eq!(gp_san.priv_.ssl_cipher, "TLS_AES_256_GCM_SHA384");
+        assert_eq!(gp_san.priv_.x509_issuer, "/C=US/O=PingCAP/CN=CA");
+        assert_eq!(gp_san.priv_.x509_subject, "/CN=u_san");
+        assert_eq!(
+            gp_san.priv_.sans.get(&SanType::Uri),
+            Some(&vec![
+                "spiffe://cluster.local/ns/default/sa/u_san".to_owned()
+            ])
+        );
+        assert_eq!(
+            gp_san.priv_.sans.get(&SanType::Dns),
+            Some(&vec!["u.local".to_owned()])
+        );
+
+        let gp_bad = mp.match_global_priv("u_bad_san", "127.0.0.1").unwrap();
+        assert!(gp_bad.broken);
+        assert!(gp_bad.require_ssl);
+    }
+
+    #[test]
+    fn parse_global_priv_json_matches_go_json_unmarshal_strictness() {
+        // Case-insensitive key matching (`SSL_TYPE` -> SslType::Any, not broken).
+        let (val, broken) = parse_global_priv_json(r#"{"SSL_TYPE":1}"#, "u1", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::Any);
+
+        // Top-level `null` and field-level `null` -> defaults, NOT broken (Go json.Unmarshal).
+        let (val, broken) = parse_global_priv_json("null", "u2", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::None);
+        let (val, broken) =
+            parse_global_priv_json(r#"{"ssl_type":null,"ssl_cipher":null}"#, "u2", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::None);
+        assert!(val.ssl_cipher.is_empty());
+
+        // Type mismatches mark the record broken (login denied, matching Go).
+        let (_, broken) = parse_global_priv_json(r#"{"ssl_type":"1"}"#, "u3", "%");
+        assert!(broken, "string ssl_type must mark global_priv broken");
+        let (_, broken) = parse_global_priv_json(r#"{"ssl_cipher":123}"#, "u4", "%");
+        assert!(broken, "numeric ssl_cipher must mark global_priv broken");
+        let (_, broken) = parse_global_priv_json(r#"{"san":true}"#, "u5", "%");
+        assert!(broken, "bool san must mark global_priv broken");
+
+        // Duplicate keys differing only in case: last matching key in document order wins
+        // (matching Go encoding/json.Unmarshal).
+        let (val, broken) = parse_global_priv_json(r#"{"ssl_type":1,"SSL_TYPE":2}"#, "u6", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::X509);
+        let (val, broken) = parse_global_priv_json(r#"{"SSL_TYPE":2,"ssl_type":1}"#, "u6", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::Any);
+        // Unicode case folding (Latin small letter long s `\u017f` -> `s`).
+        let (val, broken) = parse_global_priv_json("{\"\u{017F}sl_type\":2}", "u6", "%");
+        assert!(!broken);
+        assert_eq!(val.ssl_type, SslType::X509);
+
+        // Invalid type on an earlier duplicate key MUST still mark the record broken.
+        let (_, broken) = parse_global_priv_json(r#"{"ssl_type":"x","ssl_type":1}"#, "u7", "%");
+        assert!(
+            broken,
+            "invalid earlier duplicate key must fail json unmarshal and mark broken"
+        );
+        let (_, broken) = parse_global_priv_json(r#"{"SSL_TYPE":"x","ssl_type":1}"#, "u7", "%");
+        assert!(
+            broken,
+            "invalid earlier case-folded duplicate key must mark broken"
+        );
     }
 }

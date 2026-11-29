@@ -136,7 +136,9 @@ fn fresh_vars(c: &Value) -> SessionVars {
         }
     }
     if c["tls"].as_bool() == Some(true) {
-        vars.tls_connection_state = Some(());
+        vars.tls_connection_state = Some(std::sync::Arc::new(
+            tidb_base::tls::TlsConnectionState::default(),
+        ));
     }
     if c["nompp"].as_bool() == Some(true) {
         vars.set_allow_mpp_execution(false);
@@ -424,7 +426,9 @@ fn exec(op: &str, args: &[Value]) -> (Value, Option<Error>, Vec<Error>) {
         "status_vars" => {
             let mut vars = SessionVars::new(Box::new(MockGlobalAccessor::new()));
             if args[0].as_bool() == Some(true) {
-                vars.tls_connection_state = Some(());
+                vars.tls_connection_state = Some(std::sync::Arc::new(
+                    tidb_base::tls::TlsConnectionState::default(),
+                ));
             }
             let m = statusvar::get_status_vars(Some(&vars)).unwrap();
             let mut keys: Vec<&String> = m.keys().collect();
@@ -449,23 +453,71 @@ fn panic_msg(p: Box<dyn Any + Send>) -> String {
     "?".to_owned()
 }
 
-fn check(rec: &Value) -> Option<String> {
+/// Checks whether `out` differs from Go's `want` strictly as ruling R38 specifies:
+/// `status_vars([true])` emits the 9 `rustls` AEAD+ECDHE TLS 1.2 & TLS 1.3 cipher suites
+/// in `Ssl_cipher_list` instead of Go's 25-suite list.
+fn is_r38_status_vars_diff(op: &str, args: &[Value], got: &Value, want: &Value) -> bool {
+    if op != "status_vars" || args != [json!(true)] {
+        return false;
+    }
+    let (Some(got_rows), Some(want_rows)) = (got.as_array(), want.as_array()) else {
+        return false;
+    };
+    if got_rows.len() != want_rows.len() {
+        return false;
+    }
+    let expected_r38: String = tidb_base::tls::RUSTLS_SUPPORTED_CIPHER_IDS
+        .iter()
+        .map(|&id| format!("{}:", tidb_base::tls::tls_cipher_to_string(id)))
+        .collect();
+    let mut saw_cipher_list = false;
+    for (g, w) in got_rows.iter().zip(want_rows.iter()) {
+        if g == w {
+            continue;
+        }
+        if g.get(0) == Some(&json!("Ssl_cipher_list"))
+            && w.get(0) == Some(&json!("Ssl_cipher_list"))
+            && g.get(1) == w.get(1)
+            && g.get(2) == Some(&json!(expected_r38))
+        {
+            saw_cipher_list = true;
+        } else {
+            return false;
+        }
+    }
+    saw_cipher_list
+}
+
+enum CheckOutcome {
+    Match,
+    RuledR38,
+    Diff(String),
+}
+
+fn check(rec: &Value) -> CheckOutcome {
     let op = rec["op"].as_str().unwrap();
     let args = rec["args"].as_array().unwrap();
     let want_err = &rec["err"];
     let got = catch_unwind(AssertUnwindSafe(|| exec(op, args)));
     if want_err["name"] == "panic" {
         return match got {
-            Err(_) => None,
-            Ok((out, err, _)) => Some(format!("Go panics, Rust returned {out} / {err:?}")),
+            Err(_) => CheckOutcome::Match,
+            Ok((out, err, _)) => {
+                CheckOutcome::Diff(format!("Go panics, Rust returned {out} / {err:?}"))
+            }
         };
     }
     let (out, err, warns) = match got {
         Ok(v) => v,
-        Err(p) => return Some(format!("Rust panicked: {}", panic_msg(p))),
+        Err(p) => return CheckOutcome::Diff(format!("Rust panicked: {}", panic_msg(p))),
     };
+    let mut ruled_r38 = false;
     if out != rec["out"] {
-        return Some(format!("out: got {out}, want {}", rec["out"]));
+        if is_r38_status_vars_diff(op, args, &out, &rec["out"]) {
+            ruled_r38 = true;
+        } else {
+            return CheckOutcome::Diff(format!("out: got {out}, want {}", rec["out"]));
+        }
     }
     let got_err = err.as_ref().map(msg);
     let want = if want_err.is_null() {
@@ -474,7 +526,7 @@ fn check(rec: &Value) -> Option<String> {
         Some(want_err["msg"].clone())
     };
     if got_err != want {
-        return Some(format!("err: got {got_err:?}, want {want:?}"));
+        return CheckOutcome::Diff(format!("err: got {got_err:?}, want {want:?}"));
     }
     let got_w: Vec<Value> = warns.iter().map(msg).collect();
     let want_w: Vec<Value> = rec["warnings"]
@@ -482,12 +534,16 @@ fn check(rec: &Value) -> Option<String> {
         .map(|a| a.iter().map(|w| w["msg"].clone()).collect())
         .unwrap_or_default();
     if got_w != want_w {
-        return Some(format!("warnings: got {got_w:?}, want {want_w:?}"));
+        return CheckOutcome::Diff(format!("warnings: got {got_w:?}, want {want_w:?}"));
     }
-    None
+    if ruled_r38 {
+        CheckOutcome::RuledR38
+    } else {
+        CheckOutcome::Match
+    }
 }
 
-fn replay(path: &str) {
+fn replay(path: &str) -> usize {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
     gz.read_to_string(&mut text).unwrap();
@@ -499,16 +555,20 @@ fn replay(path: &str) {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let mut fails = vec![];
+    let mut r38_ruled = 0usize;
     let mut n = 0;
     for line in lines {
         n += 1;
         let rec: Value = serde_json::from_str(line).unwrap();
-        if let Some(why) = check(&rec) {
-            let mut l = line.to_owned();
-            l.truncate(400);
-            let mut why = why;
-            why.truncate(1200);
-            fails.push(format!("{l}\n    {why}"));
+        match check(&rec) {
+            CheckOutcome::Match => {}
+            CheckOutcome::RuledR38 => r38_ruled += 1,
+            CheckOutcome::Diff(mut why) => {
+                let mut l = line.to_owned();
+                l.truncate(400);
+                why.truncate(1200);
+                fails.push(format!("{l}\n    {why}"));
+            }
         }
     }
     std::panic::set_hook(prev);
@@ -524,14 +584,20 @@ fn replay(path: &str) {
             .join("\n")
     );
     assert_eq!(n as u64, header["records"].as_u64().unwrap());
+    r38_ruled
 }
 
 #[test]
 fn govec_sysvar() {
-    replay(&format!(
+    let main_path = format!(
         "{}/tests/vectors/v8.5.8/{GO_TARGET}/sysvar.jsonl.gz",
         env!("CARGO_MANIFEST_DIR")
-    ));
+    );
+    let r38_ruled = replay(&main_path);
+    assert_eq!(
+        r38_ruled, 1,
+        "{main_path}: expected exactly 1 record ruled by R38 (Ssl_cipher_list)"
+    );
     if let Ok(extra) = std::env::var("GOVEC_SYSVAR_FILES") {
         for f in extra.split(',').filter(|f| !f.is_empty()) {
             replay(f);
