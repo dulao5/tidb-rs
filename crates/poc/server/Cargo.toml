@@ -28,7 +28,7 @@ tidb-planner = { workspace = true }
 tidb-server = { workspace = true }
 tidb-session = { workspace = true }
 tidb-sessionctx = { workspace = true }
-tidb-domain = { workspace = true }
+tidb-domain = { workspace = true, features = ["etcd"] }
 tidb-kv = { workspace = true }
 tidb-distsql = { workspace = true }
 poc-domain = { workspace = true }

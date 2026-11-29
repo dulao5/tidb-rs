@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "etcd")]
 use etcd_client::{GetOptions, PutOptions, SortOrder, SortTarget};
 use futures::future::BoxFuture;
 use parking_lot::RwLock;
@@ -667,6 +668,7 @@ pub trait EtcdBackend: Send + Sync {
 }
 
 /// Production [`EtcdBackend`] backed by `etcd_client::Client`.
+#[cfg(feature = "etcd")]
 #[derive(Clone)]
 pub struct EtcdClientBackend {
     client: etcd_client::Client,
@@ -674,6 +676,7 @@ pub struct EtcdClientBackend {
     keepalive_handle: Option<tokio::runtime::Handle>,
 }
 
+#[cfg(feature = "etcd")]
 impl EtcdClientBackend {
     /// Wraps an `etcd_client::Client` and its endpoint list.
     // glue: EtcdClientBackend constructor
@@ -700,6 +703,7 @@ impl EtcdClientBackend {
     }
 }
 
+#[cfg(feature = "etcd")]
 impl EtcdBackend for EtcdClientBackend {
     // glue: EtcdClientBackend.endpoints
     fn endpoints(&self) -> Vec<String> {

@@ -16,11 +16,12 @@ pub use domain::{
     Domain, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange, new_domain,
     new_domain_with_lease,
 };
+#[cfg(feature = "etcd")]
+pub use infosync::EtcdClientBackend;
 pub use infosync::{
-    DdlOwnerCache, DynamicServerInfo, EtcdBackend, EtcdClientBackend, EtcdKv, EtcdSession,
-    GetDDLOwnerFn, InfoSchemaMinTs, InfoSyncer, PdHttpResponse, READ_ONLY_LABEL_KEY,
-    READ_ONLY_LABEL_VALUE, ServerInfo, ServerVersionInfo, TiCDCInfo, TiProxyServerInfo,
-    TopologyInfo,
+    DdlOwnerCache, DynamicServerInfo, EtcdBackend, EtcdKv, EtcdSession, GetDDLOwnerFn,
+    InfoSchemaMinTs, InfoSyncer, PdHttpResponse, READ_ONLY_LABEL_KEY, READ_ONLY_LABEL_VALUE,
+    ServerInfo, ServerVersionInfo, TiCDCInfo, TiProxyServerInfo, TopologyInfo,
 };
 pub use plan_cache::{
     apply_instance_plan_cache_limits, instance_plan_cache_limits, set_new_instance_plan_cache,

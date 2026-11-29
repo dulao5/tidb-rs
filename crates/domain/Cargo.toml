@@ -7,6 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Real etcd v3 client backend (`EtcdClientBackend`), enabled by cluster-connected crates so
+# pure-Rust Go-ported crate CI jobs stay free of `protoc` build dependencies.
+etcd = ["dep:etcd-client"]
+
 [dependencies]
 # Errors (M-ERR), config (TreatOldVersionUTF8AsUTF8MB4).
 tidb-base = { workspace = true }
@@ -28,7 +34,7 @@ tidb-metrics = { workspace = true }
 # The concurrent fetch of schema groups (errgroup).
 futures = { workspace = true }
 # InfoSyncer etcd registration, topology, minstartts, and DDL owner watch (D06.5 Part 2b).
-etcd-client = { version = "0.14", features = ["tls"] }
+etcd-client = { version = "0.14", features = ["tls"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 parking_lot = "0.12"
