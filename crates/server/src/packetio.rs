@@ -178,6 +178,10 @@ impl PacketIO {
         self.sequence.store(s, Ordering::SeqCst);
     }
 
+    /// Resets the compressed packet sequence number (full compression wire path lands in Part 2e).
+    // glue: Part 2c sequence reset hook (becomes PacketIO.SetCompressedSequence in Part 2e)
+    pub fn set_compressed_sequence(&mut self, _s: u8) {}
+
     /// Sets the underlying buffered writer.
     // go: PacketIO.SetBufWriter L1
     pub fn set_buf_writer(&mut self, buf_writer: BufWriter<DynWrite>) {

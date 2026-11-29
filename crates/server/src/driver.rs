@@ -7,6 +7,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::SQLWarn;
@@ -16,8 +17,10 @@ use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::ast::Stmt;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
+use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 use tidb_types::datum::Datum;
 
 use crate::column::Info;
@@ -245,6 +248,13 @@ pub trait QueryCtx: Send {
         is_unix_socket: bool,
     ) -> Result<(), Error>;
 
+    /// Re-authenticates an already-authenticated user without re-checking credentials
+    /// (used by `COM_RESET_CONNECTION`).
+    // glue: QueryCtx auth_without_verification
+    fn auth_without_verification(&mut self, _user: &UserIdentity) -> bool {
+        false
+    }
+
     /// Records the client peer port string on the session.
     // glue: QueryCtx set_port
     fn set_port(&mut self, port: &str);
@@ -282,6 +292,41 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx sql_killer accessor
     fn sql_killer(&self) -> Arc<SqlKiller>;
 
+    /// Returns the resettable `KillCancel` paired with [`Self::sql_killer`].
+    // glue: QueryCtx kill_cancel accessor for ConnControl registration
+    fn kill_cancel(&self) -> KillCancel {
+        let killer = self.sql_killer();
+        KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle())
+    }
+
+    /// Returns the session's live lock-free `ProcessInfo` slot shared with
+    /// `ServerSessionManager`.
+    // glue: QueryCtx process_info_slot accessor for ConnControl registration
+    fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
+        Arc::new(ArcSwapOption::empty())
+    }
+
+    /// Advises `ClientConn::handle_query` on the next action after a statement error
+    /// (`sessiontxn.GetTxnManager(sctx).OnStmtErrorForNextAction`).
+    // glue: QueryCtx on_stmt_error_for_next_action (Go conn.go:1824)
+    fn on_stmt_error_for_next_action(
+        &mut self,
+        _point: StmtErrorHandlePoint,
+        err: Error,
+    ) -> (StmtErrorAction, Result<(), Error>) {
+        error_action(err)
+    }
+
+    /// Sets `SessionVars.RetryInfo.Retrying` around a transparent statement retry.
+    // glue: QueryCtx set_retrying (Go conn.go:1831-1833)
+    fn set_retrying(&mut self, _retrying: bool) {}
+
+    /// Returns `SessionVars.RetryInfo.Retrying`.
+    // glue: QueryCtx is_retrying accessor
+    fn is_retrying(&self) -> bool {
+        false
+    }
+
     /// Parses one SQL string (possibly multi-statement) into AST statements and parser warnings.
     // glue: QueryCtx parse
     fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error>;
@@ -293,6 +338,136 @@ pub trait QueryCtx: Send {
     /// Closes the underlying session and releases its resources.
     // glue: QueryCtx close
     fn close(&mut self) -> Result<(), Error>;
+
+    /// Returns the authenticated `UserIdentity`, if any (`SessionVars.user`).
+    // glue: QueryCtx user accessor
+    fn user(&self) -> Option<UserIdentity> {
+        None
+    }
+
+    /// Returns the active resource group name (`SessionVars.resource_group_name`).
+    // glue: QueryCtx resource_group_name accessor
+    fn resource_group_name(&self) -> String {
+        String::new()
+    }
+
+    /// Returns the client capability bitmask stored on `SessionVars`.
+    // glue: QueryCtx client_capability accessor
+    fn client_capability(&self) -> u32 {
+        0
+    }
+
+    /// Returns whether the session is currently in a transaction (`SessionVars.in_txn()`).
+    // glue: QueryCtx in_txn accessor
+    fn in_txn(&self) -> bool {
+        (self.status() & tidb_base::mysql::ServerStatusInTrans) > 0
+    }
+
+    /// Returns `@@tidb_idle_transaction_timeout` in seconds (`0` = disabled).
+    // glue: QueryCtx idle_transaction_timeout accessor
+    fn idle_transaction_timeout(&self) -> i64 {
+        0
+    }
+
+    /// Returns a session system variable (`SessionVars.get_system_var`).
+    // glue: QueryCtx get_system_var accessor
+    fn get_system_var(&self, _name: &str) -> (String, bool) {
+        (String::new(), false)
+    }
+
+    /// Returns `@@tidb_multi_statement_mode` (`0` = OFF, `1` = ON, `2` = WARN).
+    // glue: QueryCtx multi_statement_mode accessor
+    fn multi_statement_mode(&self) -> i64 {
+        0
+    }
+
+    /// Sets `SessionVars.in_multi_stmts`.
+    // glue: QueryCtx set_in_multi_stmts updater
+    fn set_in_multi_stmts(&mut self, _in_multi: bool) {}
+
+    /// Appends parser/command warnings to the current statement context.
+    // glue: QueryCtx append_warnings updater
+    fn append_warnings(&mut self, _warns: &[SQLWarn]) {}
+
+    /// Detaches statement memory/disk trackers on execution error (`StmtCtx.DetachMemDiskTracker`).
+    // glue: QueryCtx detach_mem_disk_tracker
+    fn detach_mem_disk_tracker(&self) {}
+
+    /// Returns readable transaction mode (`"OPTIMISTIC"` / `"PESSIMISTIC"`).
+    // glue: QueryCtx readable_txn_mode accessor
+    fn readable_txn_mode(&self) -> String {
+        "OPTIMISTIC".to_owned()
+    }
+
+    /// Returns the active transaction `StartTS`, falling back to `StaleReadTs` when `0`.
+    // glue: QueryCtx txn_timestamp accessor
+    fn txn_timestamp(&self) -> u64 {
+        0
+    }
+
+    /// Returns the current statement type label (`StmtCtx.StmtType`) for metrics.
+    // glue: QueryCtx stmt_type accessor
+    fn stmt_type(&self) -> String {
+        String::new()
+    }
+
+    /// Returns the statement-level resource group name (`StmtCtx.ResourceGroupName`), if set.
+    // glue: QueryCtx stmt_resource_group_name accessor
+    fn stmt_resource_group_name(&self) -> String {
+        self.resource_group_name()
+    }
+
+    /// Returns `(request_count, Option<processed_keys>)` from `StmtCtx.GetExecDetails()` for metrics.
+    // glue: QueryCtx exec_details_metrics accessor
+    fn exec_details_metrics(&self) -> (u64, Option<u64>) {
+        (0, None)
+    }
+
+    /// Returns the database names touched by the current statement (Go `session.GetDBNames`).
+    // glue: QueryCtx db_names accessor
+    fn db_names(&self) -> Vec<String> {
+        vec![String::new()]
+    }
+
+    /// Returns `true` when the last executed `COM_QUERY` was a DDL statement (`LastExecuteDDL`).
+    // glue: QueryCtx is_last_execute_ddl accessor
+    fn is_last_execute_ddl(&self) -> bool {
+        false
+    }
+
+    /// Sets the active MySQL command byte (`SessionVars.command_value`).
+    // glue: QueryCtx set_command_value updater
+    fn set_command_value(&mut self, _cmd: u8) {}
+
+    /// Updates `ProcessInfo` for the current command (`Session.SetProcessInfo`).
+    // glue: QueryCtx set_process_info updater
+    fn set_process_info(
+        &mut self,
+        _sql: &str,
+        _t: std::time::SystemTime,
+        _command: u8,
+        _max_execution_time: u64,
+    ) {
+    }
+
+    /// Resets `in_packet_bytes` and `out_packet_bytes` counters to `0` at dispatch exit.
+    // glue: QueryCtx reset_packet_bytes
+    fn reset_packet_bytes(&self) {}
+
+    /// Stores connection metadata (`SessionVars.connection_info`) on reset/change-user.
+    // glue: QueryCtx set_connection_info updater
+    fn set_connection_info(
+        &mut self,
+        _info: tidb_sessionctx::variable::session_methods::ConnectionInfo,
+    ) {
+    }
+
+    /// Returns column definitions (including default values) for `COM_FIELD_LIST`.
+    // glue: QueryCtx field_list
+    async fn field_list(&mut self, table: &str) -> Result<Vec<Info>, Error> {
+        Err(tidb_infoschema::error::ErrTableNotExists
+            .fast_gen_by_args(tidb_base::go_args!("", table.to_owned())))
+    }
 
     /// Borrows the underlying layered `tidb_session::Session`, when backed by one.
     // glue: zero-lock Session borrow for TiDBResultSet

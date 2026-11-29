@@ -5,10 +5,12 @@
 //! (full `Server.Run` / listener / shutdown lifecycle lands in Part 2f).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
-use tidb_base::{Error, mysql};
+use tidb_base::{Error, errors, mysql};
+use tidb_runtime::admission::{Token, TokenLimiter};
 use tidb_sessionctx::session_mgr::SessionManager;
 
 use crate::conn::ClientConn;
@@ -17,6 +19,9 @@ use crate::err::ErrConCount;
 use crate::packetio::is_eof_error;
 use crate::session_mgr::ServerSessionManager;
 use crate::tls::TlsServerConfig;
+
+/// Callback invoked when a local `SHUTDOWN` command is authorized or a critical error occurs.
+pub type LifecycleHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Default MySQL capability flags advertised by TiDB during handshake (Go `defaultCapability`,
 /// excluding compression bits until Part 2e).
@@ -74,11 +79,19 @@ pub struct Server {
     /// Indicates whether `mysql.global_variables` (including `require_secure_transport`) has been
     /// loaded at least once. TCP handshakes fail closed while `false`.
     sysvar_ready: Arc<AtomicBool>,
+    health: AtomicBool,
+    in_shutdown_mode: AtomicBool,
+    /// Server start unix timestamp in seconds (negative value simulates missing `ServerInfo`).
+    start_timestamp: AtomicI64,
+    port: AtomicU16,
+    concurrent_limiter: parking_lot::RwLock<TokenLimiter>,
+    shutdown_hook: ArcSwapOption<LifecycleHook>,
+    critical_error_hook: ArcSwapOption<LifecycleHook>,
 }
 
 impl Server {
     /// Creates a [`Server`] with `driver`, default capability flags, and an optional TLS config.
-    // glue: Part 2b Server constructor (full NewServer lands in Part 2f)
+    // glue: Part 2b/2c Server constructor (full NewServer lands in Part 2f)
     pub fn new(
         driver: Arc<dyn IDriver>,
         session_mgr: Arc<ServerSessionManager>,
@@ -94,13 +107,14 @@ impl Server {
 
     /// Creates a [`Server`] with an explicit `sysvar_ready` gate (production `poc-server` passes
     /// `SysVarSync::loaded_flag()`).
-    // glue: Part 2b Server constructor with SysVarSync readiness gate
+    // glue: Part 2b/2c Server constructor with SysVarSync readiness gate
     pub fn new_with_sysvar_ready(
         driver: Arc<dyn IDriver>,
         session_mgr: Arc<ServerSessionManager>,
         tls_config: Option<Arc<TlsServerConfig>>,
         sysvar_ready: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        crate::metrics::init();
         let mut cap = DEFAULT_CAPABILITY;
         if tls_config.is_some() {
             cap |= mysql::ClientSSL;
@@ -111,12 +125,23 @@ impl Server {
                 "client verification enabled" => client_verification_enabled,
             );
         }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         Arc::new(Self {
             driver,
             capability: AtomicU32::new(cap),
             tls_config: ArcSwapOption::new(tls_config),
             session_mgr,
             sysvar_ready,
+            health: AtomicBool::new(true),
+            in_shutdown_mode: AtomicBool::new(false),
+            start_timestamp: AtomicI64::new(now_secs),
+            port: AtomicU16::new(4000),
+            concurrent_limiter: parking_lot::RwLock::new(TokenLimiter::new(1000)),
+            shutdown_hook: ArcSwapOption::empty(),
+            critical_error_hook: ArcSwapOption::empty(),
         })
     }
 
@@ -124,6 +149,133 @@ impl Server {
     // glue: pre-bootstrap require_secure_transport readiness check
     pub fn is_sysvar_ready(&self) -> bool {
         self.sysvar_ready.load(Ordering::Acquire)
+    }
+
+    /// Returns whether the server is healthy (`COM_PING` returns OK when true, `1053` when false).
+    // glue: health flag accessor
+    pub fn is_healthy(&self) -> bool {
+        self.health.load(Ordering::SeqCst)
+    }
+
+    /// Updates the server's health flag (`false` during shutdown drain).
+    // glue: health flag setter
+    pub fn set_health(&self, healthy: bool) {
+        self.health.store(healthy, Ordering::SeqCst);
+    }
+
+    /// Returns whether the server has entered graceful shutdown drain mode.
+    // glue: shutdown mode accessor
+    pub fn is_in_shutdown_mode(&self) -> bool {
+        self.in_shutdown_mode.load(Ordering::SeqCst)
+    }
+
+    /// Updates the server's shutdown drain mode flag.
+    // glue: shutdown mode setter
+    pub fn set_in_shutdown_mode(&self, shutting_down: bool) {
+        self.in_shutdown_mode.store(shutting_down, Ordering::SeqCst);
+    }
+
+    /// Returns the server's start timestamp (unix seconds), or an error if unavailable.
+    // glue: ServerInfo.StartTimestamp accessor for stat.rs and writeStats
+    pub fn start_timestamp(&self) -> Result<i64, Error> {
+        let ts = self.start_timestamp.load(Ordering::SeqCst);
+        if ts < 0 {
+            return Err(errors::new("server info is not initialized"));
+        }
+        Ok(ts)
+    }
+
+    /// Overrides the server's start timestamp (`< 0` simulates missing `ServerInfo` in tests).
+    // glue: start_timestamp setter for tests and Server startup
+    pub fn set_start_timestamp(&self, unix_secs: i64) {
+        self.start_timestamp.store(unix_secs, Ordering::SeqCst);
+    }
+
+    /// Returns the MySQL listener port reported in `ConnectionInfo`.
+    // glue: server port accessor
+    pub fn port(&self) -> u16 {
+        self.port.load(Ordering::SeqCst)
+    }
+
+    /// Sets the MySQL listener port reported in `ConnectionInfo`.
+    // glue: server port setter
+    pub fn set_port(&self, port: u16) {
+        self.port.store(port, Ordering::SeqCst);
+    }
+
+    /// Configures `token-limit` (clamped to `[1, 1 << 20]`, matching Go `Config.Valid`).
+    // glue: token limiter configuration
+    pub fn set_token_limit(&self, limit: usize) {
+        let count = if limit == 0 { 1000 } else { limit.min(1 << 20) };
+        *self.concurrent_limiter.write() = TokenLimiter::new(count);
+    }
+
+    /// Acquires one statement-admission token and records `tidb_server_tokens` and
+    /// `tidb_server_get_token_duration_seconds` (full `go: Server.getToken` lands in Part 2f).
+    // glue: token acquisition for clientConn.dispatch
+    pub async fn acquire_token(&self) -> Token {
+        let limiter = self.concurrent_limiter.read().clone();
+        let start = Instant::now();
+        let tok = limiter.get().await;
+        tidb_metrics::token_acquired(start.elapsed());
+        tok
+    }
+
+    /// Releases a statement-admission token and decrements `tidb_server_tokens`
+    /// (full `go: Server.releaseToken` lands in Part 2f).
+    // glue: token release for clientConn.dispatch
+    pub fn release_token_handle(&self, token: Token) {
+        let limiter = self.concurrent_limiter.read().clone();
+        limiter.put(token);
+        tidb_metrics::token_released();
+    }
+
+    /// Installs a hook triggered when an authorized `SHUTDOWN` / `COM_SHUTDOWN` executes
+    /// (D03.1-D6(a): local graceful shutdown of this read-only node).
+    // glue: local shutdown hook installer
+    pub fn set_shutdown_hook(&self, hook: Option<LifecycleHook>) {
+        self.shutdown_hook.store(hook.map(Arc::new));
+    }
+
+    /// Triggers local graceful shutdown on this node (`health = false`, `in_shutdown_mode = true`,
+    /// and invokes any installed shutdown hook).
+    // glue: local graceful shutdown trigger for D03.1-D6(a)
+    pub fn trigger_local_shutdown(&self) {
+        self.health.store(false, Ordering::SeqCst);
+        self.in_shutdown_mode.store(true, Ordering::SeqCst);
+        if let Some(hook) = self.shutdown_hook.load_full() {
+            hook();
+        }
+    }
+
+    /// Installs an optional callback invoked instead of `std::process::exit(1)` when
+    /// `ErrCritical` fires (used in tests so critical-error handling can be verified safely).
+    // glue: critical error test hook installer
+    pub fn set_critical_error_hook(&self, hook: Option<LifecycleHook>) {
+        self.critical_error_hook.store(hook.map(Arc::new));
+    }
+
+    /// Handles `ErrCritical` after logging `[FATAL]`: invokes any installed test hook, or
+    /// exits the process with code `1` in production.
+    // glue: critical error termination handler
+    pub fn handle_critical_error(&self) {
+        if let Some(hook) = self.critical_error_hook.load_full() {
+            hook();
+            return;
+        }
+        std::process::exit(1);
+    }
+
+    /// Removes `conn_id` from the server's active client registry without releasing its ID.
+    // glue: client registry removal for clientConn.Close
+    pub fn remove_client(&self, conn_id: u64) {
+        self.session_mgr.remove_client(conn_id);
+    }
+
+    /// Releases `conn_id` back to the connection ID allocator.
+    // glue: connection ID release for closeConn
+    pub fn release_conn_id(&self, conn_id: u64) {
+        self.session_mgr.release_conn_id(conn_id);
     }
 
     /// Atomically replaces the server's active TLS configuration (used by `ALTER INSTANCE RELOAD TLS`,
@@ -158,6 +310,12 @@ impl Server {
     // glue: SessionManager accessor
     pub fn session_manager(&self) -> Arc<dyn SessionManager> {
         Arc::clone(&self.session_mgr) as Arc<dyn SessionManager>
+    }
+
+    /// Returns the concrete [`ServerSessionManager`] for connection registration.
+    // glue: ServerSessionManager accessor for ClientConn registration sync
+    pub fn server_session_manager(&self) -> &Arc<ServerSessionManager> {
+        &self.session_mgr
     }
 
     /// Returns the current active connection count (Go `Server.ConnectionCount` = `len(s.clients)`).

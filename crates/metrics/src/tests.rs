@@ -33,6 +33,9 @@ fn exposition_matches_go_definitions() {
     distsql_query_with_labels("dag", "internal", false, Duration::from_millis(3));
     distsql_partial_num(4.0);
     multi_query(2);
+    observe_query_rpc_count("general", "", 3.0);
+    observe_query_processed_keys("general", "", 128.0);
+    critical_error_inc();
     server_event_kill();
     command_finished(0x17, StmtType::Select, Duration::from_millis(1), None);
     token_released();
@@ -67,6 +70,9 @@ fn exposition_matches_go_definitions() {
         r#"tidb_server_connections{resource_group="default"} 0"#,
         r#"tidb_server_plan_cache_miss_total{type="prepared"} 1"#,
         r#"tidb_executor_expensive_total{type="SortExec"} 1"#,
+        r#"tidb_server_query_statement_rpc_count_count{db="",sql_type="general"} 1"#,
+        r#"tidb_server_query_statement_processed_keys_count{db="",sql_type="general"} 1"#,
+        "tidb_server_critical_error_total 1",
     ] {
         assert!(text.contains(want), "missing {want}\n{text}");
     }

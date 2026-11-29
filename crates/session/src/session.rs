@@ -231,6 +231,32 @@ async fn load_tables(is: InfoSchemaRef, names: Vec<(String, String)>) {
     }
 }
 
+// glue: formats ColumnInfo::get_default_value() identically to Go fmt.Sprintf("%v", v) for COM_FIELD_LIST
+fn format_column_default_value(val: tidb_model::DefaultValueRef<'_>) -> Option<Vec<u8>> {
+    use tidb_base::gostd::json::Value;
+    use tidb_model::{AnyValue, DefaultValueRef};
+    match val {
+        DefaultValueRef::Bytes(b) => Some(b.to_vec()),
+        DefaultValueRef::Value(AnyValue::GoString(b)) => Some(b.clone()),
+        DefaultValueRef::Value(AnyValue::Value(v)) => match v {
+            Value::Null => None,
+            Value::Bool(b) => Some(if *b {
+                b"true".to_vec()
+            } else {
+                b"false".to_vec()
+            }),
+            Value::Int(i) => Some(i.to_string().into_bytes()),
+            Value::Number(f) => {
+                let mut buf = Vec::new();
+                tidb_base::gostd::strconv::append_float(&mut buf, *f, b'g', -1, 64);
+                Some(buf)
+            }
+            Value::String(s) => Some(s.as_bytes().to_vec()),
+            other => Some(format!("{other:?}").into_bytes()),
+        },
+    }
+}
+
 impl SessCtx {
     // go: session.GetSessionVars L1
     pub fn get_session_vars(&self) -> &SessionVars {
@@ -755,7 +781,7 @@ impl SessionCore {
     }
 
     /// PrepareTxnCtx begins a transaction, and creates a new transaction context.
-    // go: session.PrepareTxnCtx L2 (RetryInfo.Retrying is the write path, always false)
+    // go: session.PrepareTxnCtx L2 (omits BulkDMLEnabled: write path)
     pub async fn prepare_txn_ctx(&mut self) -> Result<(), Error> {
         if self.sctx.txn.valid_or_pending() {
             return Ok(());
@@ -772,7 +798,9 @@ impl SessionCore {
             txn_mode = Pessimistic;
         }
 
-        // sessionVars.RetryInfo.Retrying: the retry of optimistic writes, always false.
+        if vars.state.retry_info.retrying {
+            txn_mode = Pessimistic;
+        }
 
         self.txn_manager
             .enter_new_txn(
@@ -788,9 +816,14 @@ impl SessionCore {
             .await
     }
 
-    // go: session.onTxnManagerStmtStartOrRetry L2 (RetryInfo.Retrying is the write path)
-    fn on_txn_manager_stmt_start_or_retry(&mut self, node: &ast::Stmt) -> Result<(), Error> {
-        // if s.sessionVars.RetryInfo.Retrying { return OnStmtRetry(ctx) }: never.
+    // go: session.onTxnManagerStmtStartOrRetry L1
+    pub(crate) fn on_txn_manager_stmt_start_or_retry(
+        &mut self,
+        node: &ast::Stmt,
+    ) -> Result<(), Error> {
+        if self.sctx.vars.state.retry_info.retrying {
+            return self.txn_manager.on_stmt_retry(&mut self.sctx);
+        }
         self.txn_manager.on_stmt_start(&mut self.sctx, Some(node))
     }
 
@@ -1620,6 +1653,19 @@ impl Session {
         self.core.sctx.kill_cancel.clone()
     }
 
+    /// Advises the connection loop on the next action after a statement error
+    /// (`sessiontxn.GetTxnManager(sctx).OnStmtErrorForNextAction`).
+    // go-part: txnManager.OnStmtErrorForNextAction (exposed on Session for ClientConn::handle_query)
+    pub fn on_stmt_error_for_next_action(
+        &mut self,
+        point: tidb_sessiontxn::StmtErrorHandlePoint,
+        err: Error,
+    ) -> (tidb_sessiontxn::StmtErrorAction, Result<(), Error>) {
+        let core = &mut self.core;
+        core.txn_manager
+            .on_stmt_error_for_next_action(&mut core.sctx, point, err)
+    }
+
     /// Sets the session's charset and collation from a MySQL collation ID.
     // glue: delegator to SessionCore::set_collation
     pub fn set_collation(&mut self, co_id: i32) -> Result<(), Error> {
@@ -1636,6 +1682,90 @@ impl Session {
     // glue: delegator to SessCtx::set_client_capability
     pub fn set_client_capability(&mut self, capability: u32) {
         self.core.sctx.set_client_capability(capability);
+    }
+
+    /// Sets the active MySQL command byte (`SessionVars.command_value`).
+    // glue: delegator to SessCtx::set_command_value
+    pub fn set_command_value(&mut self, command: u8) {
+        self.core.sctx.set_command_value(command);
+    }
+
+    /// Updates the session's `ProcessInfo` snapshot for `SHOW PROCESSLIST`.
+    // glue: delegator to SessionCore::set_process_info
+    pub fn set_process_info(
+        &mut self,
+        sql: &str,
+        t: SystemTime,
+        command: u8,
+        max_execution_time: u64,
+    ) {
+        self.core
+            .set_process_info(sql, t, command, max_execution_time);
+    }
+
+    /// Reads an arbitrary session value attached via `SetValue`.
+    // glue: delegator to SessCtx::value
+    pub fn value(&self, key: &str) -> Option<&(dyn Any + Send)> {
+        self.core.sctx.value(key)
+    }
+
+    /// Returns the column field list for `table_name` in the session's current database
+    /// (Go `session.FieldList`, `pkg/session/session.go:440-469`), enforcing `AllPrivMask`
+    /// (`1142` `ErrTableaccessDenied`) and populating each column's formatted default value.
+    // go: session.FieldList L1
+    pub async fn field_list(
+        &mut self,
+        table_name: &str,
+    ) -> Result<Vec<tidb_executor::glue::ResultField>, Error> {
+        let is = self.core.sctx.get_info_schema();
+        let db_name = tidb_parser::model::CIStr::new(&self.vars().current_db);
+        let t_name = tidb_parser::model::CIStr::new(table_name);
+        if let Some(pm) = self.privilege_manager()
+            && let Some(user) = self.vars().user.as_ref()
+            && !pm.request_verification(
+                &self.vars().active_roles,
+                &db_name.o,
+                &t_name.o,
+                "",
+                tidb_base::mysql::AllPrivMask,
+            )
+        {
+            let (u, h) = if !user.auth_username.is_empty() && !user.auth_hostname.is_empty() {
+                (user.auth_username.as_str(), user.auth_hostname.as_str())
+            } else {
+                (user.username.as_str(), user.hostname.as_str())
+            };
+            return Err(tidb_base::dbterror::plannererrors::ErrTableaccessDenied
+                .gen_with_stack_by_args(tidb_base::go_args!(
+                    "SELECT",
+                    u.to_owned(),
+                    h.to_owned(),
+                    table_name.to_owned()
+                )));
+        }
+        let table = is
+            .table_by_name(
+                tidb_infoschema::infoschema_v2::Ctx::background(),
+                &db_name,
+                &t_name,
+            )
+            .await?;
+        let cols = table.cols();
+        let table_meta = table.meta();
+        let mut fields = Vec::with_capacity(cols.len());
+        for col in cols {
+            fields.push(tidb_executor::glue::ResultField {
+                column_type: col.info.field_type.clone(),
+                column_name: col.info.name.clone(),
+                column_as_name: col.info.name.clone(),
+                empty_org_name: false,
+                table_name: table_meta.name.clone(),
+                table_as_name: t_name.clone(),
+                db_name: db_name.clone(),
+                default_value: format_column_default_value(col.info.get_default_value()),
+            });
+        }
+        Ok(fields)
     }
 
     /// Attaches the server's [`SessionManager`] for `KILL` execution and process list tracking.

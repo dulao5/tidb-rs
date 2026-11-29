@@ -32,6 +32,7 @@ tidb-sessiontxn = { workspace = true }
 # kv.Storage / kv.Transaction (D07.0), the coprocessor client's variables (D07.2).
 tidb-kv = { workspace = true }
 tidb-store = { workspace = true }
+tidb-model = { workspace = true }
 tidb-infoschema = { workspace = true }
 tidb-chunk = { workspace = true }
 # The SQL killer (N2 SessionShared).
@@ -44,7 +45,6 @@ parking_lot = "0.12"
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
-tidb-model = { workspace = true }
 # Rows of the mock store (the point get executor reuse tests).
 tidb-tablecodec = { workspace = true }
 tidb-codec = { workspace = true }

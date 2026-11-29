@@ -599,7 +599,7 @@ fn status_json(info: &StatusInfo) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
@@ -618,7 +618,8 @@ mod tests {
 
     /// Serializes tests that invoke `serve` so `status_shutdown_warns_include_bound_addr`'s
     /// process-global `MemorySink` never observes log lines from sibling status-server tests.
-    static STATUS_SERVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static STATUS_SERVER_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     struct TestServer {
         addr: std::net::SocketAddr,
@@ -677,6 +678,8 @@ mod tests {
         tidb_metrics::statement(tidb_metrics::StmtType::Select);
         tidb_metrics::distsql_query(d, true);
         tidb_metrics::command_finished(0x03, tidb_metrics::StmtType::Select, d, Some("unknown"));
+        tidb_metrics::observe_query_rpc_count("general", "", 1.0);
+        tidb_metrics::observe_query_processed_keys("general", "", 1.0);
         let metrics = get(addr, "/metrics").await;
         assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
         assert!(metrics.contains("text/plain; version=0.0.4"), "{metrics}");
@@ -1005,8 +1008,7 @@ mod tests {
 
             let captured = String::from_utf8(sink.take()).unwrap();
             // `tidb_log::init_logger_with_sinks` installs a process-global sink, so sibling
-            // `poc-server` binary tests running in parallel (e.g., `main.rs` lease-validation
-            // warnings) can emit unrelated lines into `sink`. Filter to `[status.rs:<line>]`.
+            // `poc-server` binary tests running in parallel can emit unrelated lines here.
             let lines: Vec<String> = captured
                 .lines()
                 .map(normalize_status_caller_line)

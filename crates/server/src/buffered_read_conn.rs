@@ -361,6 +361,13 @@ impl BufferedReadConn {
         bytes
     }
 
+    /// Drops the stored write half (if held by this wrapper) so the underlying peer observes EOF.
+    // glue: close connection helper for closeConn
+    pub fn close(&self) -> io::Result<()> {
+        let _ = self.writer.lock().take();
+        Ok(())
+    }
+
     /// Consumes this connection when exclusively owned, returning `(buffered_bytes, reader, writer)`.
     /// Used for TLS rewind when upgrading an active connection.
     // glue: TLS upgrade stream deconstruction
