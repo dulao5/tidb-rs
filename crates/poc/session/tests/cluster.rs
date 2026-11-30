@@ -499,23 +499,43 @@ async fn read_only_transactions_read_one_snapshot() {
         .unwrap();
     let select = format!("SELECT id FROM {TXN_DB}.t ORDER BY id");
     let insert = |id: i64| go_sql(&port, &format!("INSERT INTO {TXN_DB}.t VALUES ({id})"));
+    fn query_ids<'a>(
+        session: &'a mut poc_session::Session,
+        select: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<i64>> + Send + 'a>> {
+        Box::pin(read_cluster_ids(session, select))
+    }
+    fn query_ok<'a>(
+        session: &'a mut poc_session::Session,
+        sql: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            session
+                .query(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        })
+    }
+    fn query_raw<'a>(
+        session: &'a mut poc_session::Session,
+        sql: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Response, tidb_mysql_protocol::SqlError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(session.query(sql))
+    }
     macro_rules! ids {
-        () => {{
-            let (_, r) = rows(session.query(&select).await.unwrap());
-            r.into_iter()
-                .map(|row| match &row[..] {
-                    [Value::Int(id)] => *id,
-                    other => panic!("unexpected row {other:?}"),
-                })
-                .collect::<Vec<i64>>()
-        }};
+        () => {
+            query_ids(&mut session, &select).await
+        };
     }
     macro_rules! ok {
         ($sql:expr) => {
-            session
-                .query($sql)
-                .await
-                .unwrap_or_else(|e| panic!("{}: {e:?}", $sql));
+            query_ok(&mut session, $sql).await
         };
     }
     assert_eq!(session.status_flags() & (AUTOCOMMIT | IN_TRANS), AUTOCOMMIT);
@@ -526,8 +546,7 @@ async fn read_only_transactions_read_one_snapshot() {
     assert_eq!(ids!(), [1]);
     insert(2);
     assert_eq!(ids!(), [1]);
-    let e = session
-        .query(&format!("INSERT INTO {TXN_DB}.t VALUES (9)"))
+    let e = query_raw(&mut session, &format!("INSERT INTO {TXN_DB}.t VALUES (9)"))
         .await
         .unwrap_err();
     assert_eq!(
@@ -539,8 +558,7 @@ async fn read_only_transactions_read_one_snapshot() {
         ),
         "{e:?}"
     );
-    let e = session
-        .query(&format!("{select} FOR UPDATE"))
+    let e = query_raw(&mut session, &format!("{select} FOR UPDATE"))
         .await
         .unwrap_err();
     assert_eq!(e.code, 1792, "{e:?}");
@@ -553,7 +571,11 @@ async fn read_only_transactions_read_one_snapshot() {
     // = 1 commits it.
     ok!("SET autocommit = 0");
     assert_eq!(session.status_flags() & (AUTOCOMMIT | IN_TRANS), 0);
-    let (_, r) = rows(session.query("SELECT @@autocommit").await.unwrap());
+    let (_, r) = rows(
+        query_raw(&mut session, "SELECT @@autocommit")
+            .await
+            .unwrap(),
+    );
     assert_eq!(r, vec![vec![Value::Int(0)]]);
     assert_eq!(session.status_flags() & IN_TRANS, 0);
     assert_eq!(ids!(), [1, 2]);
@@ -574,8 +596,7 @@ async fn read_only_transactions_read_one_snapshot() {
 
     // With default globals (tidb_enable_noop_functions = OFF), START TRANSACTION READ ONLY
     // returns 1235 like Go v8.5.8; START TRANSACTION READ WRITE starts a transaction.
-    let e = session
-        .query("START TRANSACTION READ ONLY")
+    let e = query_raw(&mut session, "START TRANSACTION READ ONLY")
         .await
         .unwrap_err();
     assert_eq!(
@@ -622,7 +643,11 @@ async fn read_only_transactions_read_one_snapshot() {
     assert_eq!(ids!(), [1, 2, 3, 4, 5, 6, 7]);
     session.reset_connection().await.unwrap();
     assert_eq!(session.status_flags() & (AUTOCOMMIT | IN_TRANS), AUTOCOMMIT);
-    let (_, r) = rows(session.query("SELECT @@autocommit").await.unwrap());
+    let (_, r) = rows(
+        query_raw(&mut session, "SELECT @@autocommit")
+            .await
+            .unwrap(),
+    );
     assert_eq!(r, vec![vec![Value::Int(1)]]);
     assert_eq!(ids!(), [1, 2, 3, 4, 5, 6, 7, 8]);
     ok!("BEGIN");
@@ -634,10 +659,10 @@ async fn read_only_transactions_read_one_snapshot() {
     let current_db = "SELECT DATABASE()";
     session.use_db(TXN_DB).await.unwrap();
     ok!("USE mysql");
-    let (_, r) = rows(session.query(current_db).await.unwrap());
+    let (_, r) = rows(query_raw(&mut session, current_db).await.unwrap());
     assert_eq!(r, vec![vec![Value::Bytes(b"mysql".to_vec())]]);
     session.reset_connection().await.unwrap();
-    let (_, r) = rows(session.query(current_db).await.unwrap());
+    let (_, r) = rows(query_raw(&mut session, current_db).await.unwrap());
     assert_eq!(r, vec![vec![Value::Bytes(TXN_DB.as_bytes().to_vec())]]);
 
     go_sql(&port, &format!("DROP DATABASE {TXN_DB}"));

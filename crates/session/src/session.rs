@@ -1700,12 +1700,13 @@ impl Session {
             let notify_reset = kill_cancel.clone();
             killer.set_on_reset(Some(Box::new(move || notify_reset.on_reset())));
         }
+        let txn = LazyTxn::with_kill(killer.signal_handle(), kill_cancel.clone());
         vars.set_status_flag(tidb_base::mysql::ServerStatusAutocommit, true);
         Session {
             core: SessionCore {
                 sctx: SessCtx {
                     vars,
-                    txn: LazyTxn::default(),
+                    txn,
                     store_wired,
                     killer,
                     kill_cancel,
