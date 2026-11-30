@@ -178,8 +178,11 @@ tidb-server = { path = "crates/server" }
 # `TransactionClient::current_timestamp_async` (client-rust#28, merged, #460); merged-away
 # region cache misses treated as EpochNotMatch without PD `get_region_by_id` retry
 # (client-rust#29, merged, #511); StoreLiveness runtime handle injection and explicit
-# shutdown for ControlRuntime isolation (client-rust#30, merged, #542 Part 4).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "3d14660f20a1116611626b0e78612171e9314851", default-features = false, features = ["client-go-metrics"] }
+# shutdown for ControlRuntime isolation (client-rust#30, merged, #542 Part 4); owned
+# streaming forward/reverse `KVScanner`, `ScanOptions`, `PageStatus`, and full `Context`
+# forwarding (`not_fill_cache`, `task_id`, `resource_group_tag`, `resource_group_name`)
+# (CR-PR1, merged).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "1e8bfd9f2fb7178f1ff95346d1cae14423103631", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

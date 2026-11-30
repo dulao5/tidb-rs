@@ -53,8 +53,11 @@ tidb-infoschema = { workspace = true }
 [dev-dependencies]
 # Whole-line log parity golden tests for tidb-store.
 tidb-log = { workspace = true }
-# Multi-threaded runtime for the drop test.
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+# Multi-threaded runtime and in-process gRPC PD/TiKV test double for streaming scan & #481 tests.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["http2", "server-auto", "tokio"] }
 # The govec vectors are committed as .jsonl.gz.
 flate2 = "1.0"
 

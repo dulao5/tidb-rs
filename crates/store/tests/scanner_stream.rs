@@ -1,0 +1,1157 @@
+//! Integration tests for streaming `TikvSnapshot` / `TikvTxn` scans, `SafePointCache`,
+//! `RCCheckTS` rejection, `SnapshotInterceptor`, `KillCancel`, local per-attempt
+//! `TiKVClientReadTimeout` (`#481` recovery), and `TikvTxn::set_vars`.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
+
+use bytes::{BufMut, Bytes, BytesMut};
+use http_body_util::BodyExt as _;
+use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use parking_lot::Mutex;
+use prost::Message as _;
+use tidb_base::Error;
+use tidb_kv::kv::{
+    BatchGetOption, GetOption, Iterator as KvIterator, KvFuture, PriorityHigh, RCCheckTS, Snapshot,
+    SnapshotInterceptor, TxnOption, ValueEntry,
+};
+use tidb_kv::option::{
+    ExplicitRequestSourceType, InternalTxnMeta, IsolationLevel, NotFillCache, Priority,
+    RequestSourceInternal, RequestSourceType, ResourceGroupName, ResourceGroupTag, SampleStep,
+    ScanBatchSize, SnapInterceptor, TaskID, TiKVClientReadTimeout,
+};
+use tidb_kv::version::new_version;
+use tidb_kv::{Context, Key};
+use tidb_memory::sqlkiller::{KillSignal, MaxExecTimeExceeded, QueryInterrupted, SqlKiller};
+use tidb_runtime::KillCancel;
+use tidb_store::SafePointCache;
+use tidb_store::driver::TikvStore;
+use tikv_client::proto::{kvrpcpb, metapb, pdpb};
+use tikv_client::{BatchConfig, Config, TransactionClient};
+use tokio::net::TcpListener;
+
+#[derive(Default)]
+struct GrpcBody {
+    data: Option<Bytes>,
+    trailers: Option<HeaderMap>,
+}
+
+impl GrpcBody {
+    fn with_trailers(data: Bytes, trailers: HeaderMap) -> Self {
+        Self {
+            data: Some(data).filter(|d| !d.is_empty()),
+            trailers: Some(trailers),
+        }
+    }
+}
+
+impl hyper::body::Body for GrpcBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let this = self.get_mut();
+        let frame = match this.data.take() {
+            Some(d) => Some(Frame::data(d)),
+            None => this.trailers.take().map(Frame::trailers),
+        };
+        Poll::Ready(frame.map(Ok))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none() && self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let len = self.data.as_ref().map_or(0, |d| d.len() as u64);
+        if self.trailers.is_some() {
+            let mut hint = SizeHint::new();
+            hint.set_lower(len);
+            hint
+        } else {
+            SizeHint::with_exact(len)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedContext {
+    method: &'static str,
+    priority: i32,
+    request_source: String,
+    not_fill_cache: bool,
+    task_id: u64,
+    resource_group_tag: Vec<u8>,
+    resource_group_name: String,
+    max_execution_duration_ms: u64,
+    scan_reverse: bool,
+    scan_limit: u32,
+    scan_sample_step: u32,
+}
+
+impl RecordedContext {
+    fn from_proto(
+        method: &'static str,
+        ctx: Option<&kvrpcpb::Context>,
+        scan_reverse: bool,
+        scan_limit: u32,
+        scan_sample_step: u32,
+    ) -> Self {
+        let c = ctx.cloned().unwrap_or_default();
+        Self {
+            method,
+            priority: c.priority,
+            request_source: c.request_source,
+            not_fill_cache: c.not_fill_cache,
+            task_id: c.task_id,
+            resource_group_tag: c.resource_group_tag,
+            resource_group_name: c
+                .resource_control_context
+                .map(|r| r.resource_group_name)
+                .unwrap_or_default(),
+            max_execution_duration_ms: c.max_execution_duration_ms,
+            scan_reverse,
+            scan_limit,
+            scan_sample_step,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MockState {
+    data: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    locked_keys: Mutex<HashMap<Vec<u8>, kvrpcpb::KeyError>>,
+    recorded: Mutex<Vec<RecordedContext>>,
+    scan_delays: Mutex<VecDeque<Duration>>,
+    get_delays: Mutex<VecDeque<Duration>>,
+    scan_errors: Mutex<VecDeque<kvrpcpb::KeyError>>,
+    scan_calls: AtomicU64,
+    on_scan_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+struct MockCluster {
+    store: TikvStore,
+    safe_point: Arc<SafePointCache>,
+    state: Arc<MockState>,
+    _tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl MockCluster {
+    async fn start(split_keys: &[&[u8]]) -> Self {
+        let state = Arc::new(MockState::default());
+        let leader = metapb::Peer {
+            id: 101,
+            store_id: 1,
+            ..Default::default()
+        };
+
+        let mut enc_splits: Vec<Vec<u8>> = split_keys
+            .iter()
+            .map(|k| tikv_client::Key::from(k.to_vec()).to_encoded().into())
+            .collect();
+        enc_splits.sort();
+
+        let mut regions = Vec::new();
+        for idx in 0..=enc_splits.len() {
+            let start_key = if idx == 0 {
+                Vec::new()
+            } else {
+                enc_splits[idx - 1].clone()
+            };
+            let end_key = if idx < enc_splits.len() {
+                enc_splits[idx].clone()
+            } else {
+                Vec::new()
+            };
+            regions.push(metapb::Region {
+                id: (idx + 1) as u64,
+                start_key,
+                end_key,
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 1,
+                    version: 1,
+                }),
+                peers: vec![leader.clone()],
+                ..Default::default()
+            });
+        }
+
+        let tikv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tikv_addr = tikv_listener.local_addr().unwrap().to_string();
+        let tikv_state = Arc::clone(&state);
+        let tikv_task = spawn_grpc_server(tikv_listener, move |path, payload| {
+            let state = Arc::clone(&tikv_state);
+            async move { handle_tikv_rpc(&state, &path, payload).await }
+        });
+
+        let pd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_addr = pd_listener.local_addr().unwrap().to_string();
+        let pd_addr_copy = pd_addr.clone();
+        let pd_task = spawn_grpc_server(pd_listener, move |path, payload| {
+            let pd_addr = pd_addr_copy.clone();
+            let tikv_addr = tikv_addr.clone();
+            let regions = regions.clone();
+            let leader = leader.clone();
+            async move { handle_pd_rpc(&pd_addr, &tikv_addr, &regions, &leader, &path, payload) }
+        });
+
+        let cfg = Config::default().with_batch(BatchConfig {
+            max_batch_size: 0,
+            ..Default::default()
+        });
+        let client = TransactionClient::new_with_config(vec![pd_addr], cfg)
+            .await
+            .unwrap();
+        let safe_point = Arc::new(SafePointCache::new());
+        safe_point.update(0, Instant::now());
+        let store = TikvStore::new_with_safe_point(Arc::new(client), None, Arc::clone(&safe_point))
+            .unwrap();
+
+        Self {
+            store,
+            safe_point,
+            state,
+            _tasks: vec![tikv_task, pd_task],
+        }
+    }
+
+    fn set_kv(&self, k: &[u8], v: &[u8]) {
+        self.state.data.lock().insert(k.to_vec(), v.to_vec());
+    }
+
+    fn take_recorded(&self) -> Vec<RecordedContext> {
+        std::mem::take(&mut *self.state.recorded.lock())
+    }
+}
+
+fn spawn_grpc_server<F, Fut>(listener: TcpListener, handler: F) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(String, Bytes) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Vec<u8>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let handler = handler.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        assert!(
+                            body.len() >= 5 && body[0] == 0,
+                            "expected uncompressed gRPC frame for {path}"
+                        );
+                        let msg_len =
+                            u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+                        let payload = body.slice(5..5 + msg_len);
+                        let resp_msg = handler(path, payload).await;
+                        let mut framed = BytesMut::with_capacity(5 + resp_msg.len());
+                        framed.put_u8(0);
+                        framed.put_u32(resp_msg.len() as u32);
+                        framed.put_slice(&resp_msg);
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                        let mut resp =
+                            Response::new(GrpcBody::with_trailers(framed.freeze(), trailers));
+                        *resp.status_mut() = StatusCode::OK;
+                        resp.headers_mut()
+                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                        Ok::<_, Infallible>(resp)
+                    }
+                });
+                let _ = auto::Builder::new(TokioExecutor::new())
+                    .http2_only()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    })
+}
+
+fn handle_pd_rpc(
+    pd_addr: &str,
+    tikv_addr: &str,
+    regions: &[metapb::Region],
+    leader: &metapb::Peer,
+    path: &str,
+    payload: Bytes,
+) -> Vec<u8> {
+    let header = Some(pdpb::ResponseHeader {
+        cluster_id: 42,
+        ..Default::default()
+    });
+    match path {
+        "/pdpb.PD/GetMembers" => {
+            let member = pdpb::Member {
+                member_id: 1,
+                client_urls: vec![pd_addr.to_owned()],
+                ..Default::default()
+            };
+            pdpb::GetMembersResponse {
+                header,
+                members: vec![member.clone()],
+                leader: Some(member),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+        "/pdpb.PD/GetRegion" => {
+            let req = pdpb::GetRegionRequest::decode(payload).unwrap();
+            let region = regions
+                .iter()
+                .find(|r| {
+                    r.start_key <= req.region_key
+                        && (r.end_key.is_empty() || req.region_key < r.end_key)
+                })
+                .cloned()
+                .unwrap();
+            pdpb::GetRegionResponse {
+                header,
+                region: Some(region),
+                leader: Some(leader.clone()),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+        "/pdpb.PD/GetPrevRegion" => {
+            let req = pdpb::GetRegionRequest::decode(payload).unwrap();
+            let region = if req.region_key.is_empty() {
+                regions.last().cloned().unwrap()
+            } else {
+                regions
+                    .iter()
+                    .find(|r| {
+                        r.start_key < req.region_key
+                            && (r.end_key.is_empty() || req.region_key <= r.end_key)
+                    })
+                    .cloned()
+                    .unwrap()
+            };
+            pdpb::GetRegionResponse {
+                header,
+                region: Some(region),
+                leader: Some(leader.clone()),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+        "/pdpb.PD/GetStore" => {
+            let req = pdpb::GetStoreRequest::decode(payload).unwrap();
+            pdpb::GetStoreResponse {
+                header,
+                store: Some(metapb::Store {
+                    id: req.store_id,
+                    address: tikv_addr.to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+        other => panic!("unexpected PD RPC: {other}"),
+    }
+}
+
+async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u8> {
+    match path {
+        "/tikvpb.Tikv/KvGet" => {
+            let req = kvrpcpb::GetRequest::decode(payload).unwrap();
+            state.recorded.lock().push(RecordedContext::from_proto(
+                "get",
+                req.context.as_ref(),
+                false,
+                0,
+                0,
+            ));
+            let delay = state.get_delays.lock().pop_front();
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            let val = state.data.lock().get(&req.key).cloned().unwrap_or_default();
+            kvrpcpb::GetResponse {
+                value: val,
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+        "/tikvpb.Tikv/KvBatchGet" => {
+            let req = kvrpcpb::BatchGetRequest::decode(payload).unwrap();
+            state.recorded.lock().push(RecordedContext::from_proto(
+                "batch_get",
+                req.context.as_ref(),
+                false,
+                0,
+                0,
+            ));
+            let data = state.data.lock();
+            let pairs = req
+                .keys
+                .into_iter()
+                .filter_map(|k| {
+                    data.get(&k).map(|v| kvrpcpb::KvPair {
+                        key: k,
+                        value: v.clone(),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            kvrpcpb::BatchGetResponse {
+                pairs,
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+        "/tikvpb.Tikv/KvScan" => {
+            let req = kvrpcpb::ScanRequest::decode(payload).unwrap();
+            state.scan_calls.fetch_add(1, Ordering::SeqCst);
+            state.recorded.lock().push(RecordedContext::from_proto(
+                "scan",
+                req.context.as_ref(),
+                req.reverse,
+                req.limit,
+                req.sample_step,
+            ));
+            if let Some(hook) = state.on_scan_hook.lock().take() {
+                hook();
+            }
+            let delay = state.scan_delays.lock().pop_front();
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(err) = state.scan_errors.lock().pop_front() {
+                return kvrpcpb::ScanResponse {
+                    error: Some(err),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+            }
+            let data = state.data.lock();
+            let locks = state.locked_keys.lock();
+            let step = usize::try_from(req.sample_step.max(1)).unwrap_or(1);
+            let to_pair = |(key, value): (&Vec<u8>, &Vec<u8>)| {
+                if let Some(err) = locks.get(key) {
+                    kvrpcpb::KvPair {
+                        error: Some(err.clone()),
+                        key: key.clone(),
+                        value: Vec::new(),
+                        ..Default::default()
+                    }
+                } else {
+                    kvrpcpb::KvPair {
+                        key: key.clone(),
+                        value: if req.key_only {
+                            Vec::new()
+                        } else {
+                            value.clone()
+                        },
+                        ..Default::default()
+                    }
+                }
+            };
+            let pairs = if !req.reverse {
+                data.range(req.start_key.clone()..)
+                    .take_while(|(k, _)| {
+                        req.end_key.is_empty() || k.as_slice() < req.end_key.as_slice()
+                    })
+                    .step_by(step)
+                    .take(req.limit as usize)
+                    .map(to_pair)
+                    .collect()
+            } else {
+                let iter: Box<dyn Iterator<Item = (&Vec<u8>, &Vec<u8>)>> =
+                    if req.start_key.is_empty() {
+                        Box::new(data.range(req.end_key.clone()..).rev())
+                    } else if req.end_key.as_slice() < req.start_key.as_slice() {
+                        Box::new(data.range(req.end_key.clone()..req.start_key.clone()).rev())
+                    } else {
+                        Box::new(std::iter::empty())
+                    };
+                iter.step_by(step)
+                    .take(req.limit as usize)
+                    .map(to_pair)
+                    .collect()
+            };
+            kvrpcpb::ScanResponse {
+                pairs,
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+        other => panic!("unexpected TiKV RPC: {other}"),
+    }
+}
+
+async fn drain_iter(mut it: Box<dyn KvIterator + '_>) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Error> {
+    let mut out = Vec::new();
+    while it.valid() {
+        out.push((it.key().0.clone(), it.value().to_vec()));
+        it.next().await?;
+    }
+    assert!(!it.valid());
+    assert!(it.key().is_empty());
+    assert!(it.value().is_empty());
+    it.close();
+    assert!(!it.valid());
+    assert!(it.key().is_empty());
+    assert!(it.value().is_empty());
+    Ok(out)
+}
+
+#[tokio::test]
+async fn streaming_forward_reverse_bounds_and_multi_region() {
+    let cluster = MockCluster::start(&[b"g", b"p"]).await;
+    let seed = [
+        (b"a1".as_slice(), b"va1".as_slice()),
+        (b"a2\0", b"va2z"),
+        (b"g", b"vg"),
+        (b"h1", b"vh1"),
+        (b"p", b"vp"),
+        (b"z9\0", b"vz9z"),
+    ];
+    for (k, v) in seed {
+        cluster.set_kv(k, v);
+    }
+
+    let snap = cluster.store.get_snapshot(new_version(100));
+    snap.set_option(ScanBatchSize, Box::new(2isize));
+
+    // Full forward scan across 3 regions with batch_size=2.
+    let got_fwd = drain_iter(snap.iter(&Key::default(), &Key::default()).await.unwrap())
+        .await
+        .unwrap();
+    let expected_fwd: Vec<(Vec<u8>, Vec<u8>)> =
+        seed.iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
+    assert_eq!(got_fwd, expected_fwd);
+
+    // Lazy paging check: creating the iterator fetches only the first page before stepping.
+    let before = cluster.state.scan_calls.load(Ordering::SeqCst);
+    let mut partial = snap.iter(&Key::default(), &Key::default()).await.unwrap();
+    assert!(partial.valid());
+    assert_eq!(cluster.state.scan_calls.load(Ordering::SeqCst) - before, 1);
+    partial.close();
+
+    // Exact trailing-`\0` bounds: [a2\0, z9\0) must include a2\0 and exclude z9\0.
+    let bounded = drain_iter(
+        snap.iter(&Key(b"a2\0".to_vec()), &Key(b"z9\0".to_vec()))
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bounded,
+        vec![
+            (b"a2\0".to_vec(), b"va2z".to_vec()),
+            (b"g".to_vec(), b"vg".to_vec()),
+            (b"h1".to_vec(), b"vh1".to_vec()),
+            (b"p".to_vec(), b"vp".to_vec()),
+        ]
+    );
+
+    // Reverse across 3 regions (covering GetPrevRegion + empty start_key on region 1).
+    let got_rev = drain_iter(
+        snap.iter_reverse(&Key::default(), &Key::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let expected_rev: Vec<(Vec<u8>, Vec<u8>)> = expected_fwd.iter().cloned().rev().collect();
+    assert_eq!(got_rev, expected_rev);
+
+    // Bounded reverse: [g, p) -> h1, g.
+    let bounded_rev = drain_iter(
+        snap.iter_reverse(&Key(b"p".to_vec()), &Key(b"g".to_vec()))
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bounded_rev,
+        vec![
+            (b"h1".to_vec(), b"vh1".to_vec()),
+            (b"g".to_vec(), b"vg".to_vec()),
+        ]
+    );
+
+    // Crossed / equal bounds issue zero RPCs and yield invalid iterator.
+    let rpcs_before = cluster.state.scan_calls.load(Ordering::SeqCst);
+    let mut empty_fwd = snap
+        .iter(&Key(b"k".to_vec()), &Key(b"k".to_vec()))
+        .await
+        .unwrap();
+    assert!(!empty_fwd.valid());
+    assert!(empty_fwd.key().is_empty());
+    assert!(empty_fwd.value().is_empty());
+    assert!(empty_fwd.next().await.is_err());
+
+    let mut empty_rev = snap
+        .iter_reverse(&Key(b"b".to_vec()), &Key(b"c".to_vec()))
+        .await
+        .unwrap();
+    assert!(!empty_rev.valid());
+    assert!(empty_rev.next().await.is_err());
+    assert_eq!(cluster.state.scan_calls.load(Ordering::SeqCst), rpcs_before);
+}
+
+#[tokio::test]
+async fn context_forwarding_and_max_ts_no_client_cache() {
+    let cluster = MockCluster::start(&[b"m"]).await;
+    cluster.set_kv(b"k1", b"v1");
+    cluster.set_kv(b"k2", b"v2");
+
+    let snap = cluster.store.get_snapshot(new_version(200));
+    snap.set_option(Priority, Box::new(PriorityHigh));
+    snap.set_option(RequestSourceInternal, Box::new(true));
+    snap.set_option(RequestSourceType, Box::new(InternalTxnMeta.to_owned()));
+    snap.set_option(ExplicitRequestSourceType, Box::new("meta_sync".to_owned()));
+    snap.set_option(NotFillCache, Box::new(true));
+    snap.set_option(TaskID, Box::new(4242u64));
+    snap.set_option(ResourceGroupTag, Box::new(b"tag1".to_vec()));
+    snap.set_option(ResourceGroupName, Box::new("rg_meta".to_owned()));
+    snap.set_option(SampleStep, Box::new(1u32));
+    snap.set_option(ScanBatchSize, Box::new(32isize));
+    snap.set_option(TiKVClientReadTimeout, Box::new(750u64));
+
+    let ctx = Context::background();
+    assert_eq!(
+        snap.get(&ctx, &Key(b"k1".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v1"
+    );
+    let _ = snap
+        .batch_get(&ctx, &[Key(b"k1".to_vec()), Key(b"k2".to_vec())], &[])
+        .await
+        .unwrap();
+    let _ = drain_iter(
+        snap.iter_reverse(&Key(b"z".to_vec()), &Key(b"a".to_vec()))
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let rec = cluster.take_recorded();
+    assert!(rec.len() >= 3);
+    for (idx, r) in rec.iter().enumerate() {
+        assert_eq!(r.priority, kvrpcpb::CommandPri::High as i32, "idx {idx}");
+        assert_eq!(r.request_source, "internal_others_meta_sync", "idx {idx}");
+        assert!(r.not_fill_cache, "idx {idx}");
+        assert_eq!(r.task_id, 4242, "idx {idx}");
+        assert_eq!(r.resource_group_tag, b"tag1", "idx {idx}");
+        assert_eq!(r.resource_group_name, "rg_meta", "idx {idx}");
+        if r.method == "scan" {
+            // client-go `scan.go:265` uses ReadTimeoutMedium (60s) on ScanRequest and never
+            // inherits `snapshot.read_timeout` (750ms); `TiKVClientReadTimeout` is enforced
+            // locally per attempt in `KVStreamScanner`.
+            assert_eq!(r.max_execution_duration_ms, 60_000, "idx {idx}");
+            assert!(r.scan_reverse);
+            assert_eq!(r.scan_limit, 32);
+            assert_eq!(r.scan_sample_step, 1);
+        } else {
+            assert_eq!(r.max_execution_duration_ms, 750, "idx {idx}");
+        }
+    }
+
+    // MaxTS snapshots never reuse cached Get / Scan results when data updates on TiKV,
+    // and retain client-rust's automatic High priority for MaxTS point gets.
+    let max_snap = cluster.store.get_snapshot(new_version(u64::MAX));
+    assert_eq!(
+        max_snap
+            .get(&ctx, &Key(b"k1".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v1"
+    );
+    cluster.set_kv(b"k1", b"v1-updated");
+    assert_eq!(
+        max_snap
+            .get(&ctx, &Key(b"k1".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v1-updated"
+    );
+    let scanned = drain_iter(
+        max_snap
+            .iter(&Key(b"k1".to_vec()), &Key(b"k2".to_vec()))
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scanned, vec![(b"k1".to_vec(), b"v1-updated".to_vec())]);
+
+    let max_rec = cluster.take_recorded();
+    assert_eq!(max_rec[0].method, "get");
+    assert_eq!(max_rec[0].priority, kvrpcpb::CommandPri::High as i32);
+    assert_eq!(max_rec[1].method, "get");
+    assert_eq!(max_rec[1].priority, kvrpcpb::CommandPri::High as i32);
+}
+
+#[tokio::test]
+async fn safepoint_check_visibility_enforced_on_empty_and_nonempty_scan_pages() {
+    let cluster = MockCluster::start(&[b"m"]).await;
+    cluster.set_kv(b"b1", b"vb1");
+    cluster.set_kv(b"n1", b"vn1");
+
+    // 1. Safe point behind snapshot TS fails with 9006 even on 0-row range scan!
+    cluster.safe_point.update(500, Instant::now());
+    let old_snap = cluster.store.get_snapshot(new_version(100));
+    let err_empty = match old_snap
+        .iter(&Key(b"z0".to_vec()), &Key(b"z9".to_vec()))
+        .await
+    {
+        Ok(_) => panic!("expected 9006 on 0-row scan"),
+        Err(e) => e,
+    };
+    assert_eq!(err_empty.code(), tidb_base::errno::ErrGCTooEarly as isize);
+
+    let err_rev_empty = match old_snap
+        .iter_reverse(&Key(b"z9".to_vec()), &Key(b"z0".to_vec()))
+        .await
+    {
+        Ok(_) => panic!("expected 9006 on 0-row reverse scan"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        err_rev_empty.code(),
+        tidb_base::errno::ErrGCTooEarly as isize
+    );
+
+    // 2. Non-empty first page passes, then GC safe point advances before second page RPC -> 9006!
+    cluster.safe_point.update(50, Instant::now());
+    let snap = cluster.store.get_snapshot(new_version(100));
+    snap.set_option(ScanBatchSize, Box::new(2isize));
+    let mut it = snap.iter(&Key::default(), &Key::default()).await.unwrap();
+    assert!(it.valid());
+    assert_eq!(it.key().0, b"b1");
+    cluster.safe_point.update(200, Instant::now());
+    let page2_err = it.next().await.unwrap_err();
+    assert_eq!(page2_err.code(), tidb_base::errno::ErrGCTooEarly as isize);
+
+    // 3. Stale SafePointCache (>99s) fails with 9001 on 0-row scan.
+    cluster
+        .safe_point
+        .update(0, Instant::now() - Duration::from_secs(120));
+    let stale_err = match snap.iter(&Key(b"z0".to_vec()), &Key(b"z9".to_vec())).await {
+        Ok(_) => panic!("expected 9001 when safe point cache expired"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        stale_err.code(),
+        tidb_base::errno::ErrPDServerTimeout as isize
+    );
+}
+
+#[tokio::test]
+async fn rc_check_ts_rejected_and_pair_lock_error_mapped() {
+    let cluster = MockCluster::start(&[b"m"]).await;
+    cluster.set_kv(b"k1", b"v1");
+    cluster.set_kv(b"k2", b""); // empty resolved value -> skipped by scanner
+    cluster.set_kv(b"k3", b"v3");
+
+    // RCCheckTS rejected with zero RPCs on get, batch_get, iter, iter_reverse.
+    let snap = cluster.store.get_snapshot(new_version(100));
+    snap.set_option(IsolationLevel, Box::new(RCCheckTS));
+    let ctx = Context::background();
+    assert!(snap.get(&ctx, &Key(b"k1".to_vec()), &[]).await.is_err());
+    assert!(
+        snap.batch_get(&ctx, &[Key(b"k1".to_vec())], &[])
+            .await
+            .is_err()
+    );
+    assert!(snap.iter(&Key::default(), &Key::default()).await.is_err());
+    assert!(
+        snap.iter_reverse(&Key::default(), &Key::default())
+            .await
+            .is_err()
+    );
+    assert!(cluster.take_recorded().is_empty());
+
+    // Pair-level lock with resolved value `k1` and resolved empty value `k2` (skipped).
+    let lock_for = |k: &[u8]| kvrpcpb::KeyError {
+        locked: Some(kvrpcpb::LockInfo {
+            key: k.to_vec(),
+            primary_lock: b"pk".to_vec(),
+            lock_version: 200, // lock_version > start_ts => resolved via single-key Get without TXN check
+            lock_ttl: 5000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    {
+        let mut locks = cluster.state.locked_keys.lock();
+        locks.insert(b"k1".to_vec(), lock_for(b"k1"));
+        locks.insert(b"k2".to_vec(), lock_for(b"k2"));
+    }
+    let si_snap = cluster.store.get_snapshot(new_version(100));
+    let pairs = drain_iter(
+        si_snap
+            .iter(&Key::default(), &Key::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pairs,
+        vec![
+            (b"k1".to_vec(), b"v1".to_vec()),
+            (b"k3".to_vec(), b"v3".to_vec()),
+        ]
+    );
+
+    // Non-lock response KeyError (retryable) maps via extract_key_err to ErrTxnRetryable.
+    cluster.state.locked_keys.lock().clear();
+    cluster
+        .state
+        .scan_errors
+        .lock()
+        .push_back(kvrpcpb::KeyError {
+            retryable: "stale retryable".to_owned(),
+            ..Default::default()
+        });
+    let err = match si_snap.iter(&Key::default(), &Key::default()).await {
+        Ok(_) => panic!("expected retryable KeyError"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("stale retryable"), "{err}");
+}
+
+#[tokio::test]
+async fn snapshot_interceptor_non_recursive_and_short_lived_keys() {
+    #[derive(Default)]
+    struct SpyInterceptor {
+        events: Mutex<Vec<&'static str>>,
+    }
+
+    impl SnapshotInterceptor for SpyInterceptor {
+        fn on_get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            snap: &'a dyn Snapshot,
+            k: &'a Key,
+            options: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            self.events.lock().push("on_get");
+            Box::pin(async move {
+                if k.is_empty() {
+                    return Err(Error::plain("MockErrOnGet"));
+                }
+                snap.get(ctx, k, options).await
+            })
+        }
+
+        fn on_batch_get<'a>(
+            &'a self,
+            ctx: &'a Context,
+            snap: &'a dyn Snapshot,
+            keys: &'a [Key],
+            options: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            self.events.lock().push("on_batch_get");
+            Box::pin(async move {
+                if keys.is_empty() {
+                    return Err(Error::plain("MockErrOnBatchGet"));
+                }
+                snap.batch_get(ctx, keys, options).await
+            })
+        }
+
+        fn on_iter<'a: 'f, 'f>(
+            &'f self,
+            snap: &'a dyn Snapshot,
+            k: &'f Key,
+            upper_bound: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            self.events.lock().push("on_iter");
+            Box::pin(async move {
+                if k.is_empty() {
+                    return Err(Error::plain("MockErrOnIter"));
+                }
+                snap.iter(k, upper_bound).await
+            })
+        }
+
+        fn on_iter_reverse<'a: 'f, 'f>(
+            &'f self,
+            snap: &'a dyn Snapshot,
+            k: &'f Key,
+            lower_bound: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            self.events.lock().push("on_iter_reverse");
+            Box::pin(async move {
+                if k.is_empty() {
+                    return Err(Error::plain("MockErrOnIterReverse"));
+                }
+                snap.iter_reverse(k, lower_bound).await
+            })
+        }
+    }
+
+    let cluster = MockCluster::start(&[b"m"]).await;
+    cluster.set_kv(b"k1", b"v1");
+    cluster.set_kv(b"k2", b"v2");
+    cluster.set_kv(b"k3", b"v3");
+
+    let snap = cluster.store.get_snapshot(new_version(100));
+    let spy = Arc::new(SpyInterceptor::default());
+    snap.set_option(
+        SnapInterceptor,
+        Box::new(Arc::clone(&spy) as Arc<dyn SnapshotInterceptor>),
+    );
+
+    let ctx = Context::background();
+    assert_eq!(
+        snap.get(&ctx, &Key(b"k1".to_vec()), &[])
+            .await
+            .unwrap()
+            .value,
+        b"v1"
+    );
+    assert_eq!(
+        snap.get(&ctx, &Key::default(), &[])
+            .await
+            .unwrap_err()
+            .to_string(),
+        "MockErrOnGet"
+    );
+    let bg = snap
+        .batch_get(&ctx, &[Key(b"k2".to_vec()), Key(b"k3".to_vec())], &[])
+        .await
+        .unwrap();
+    assert_eq!(bg.len(), 2);
+
+    // Keys dropped immediately after `iter().await` while iterator lives for `'a`.
+    let iter = {
+        let k = Key(b"k1".to_vec());
+        let upper = Key(b"k3".to_vec());
+        snap.iter(&k, &upper).await.unwrap()
+    };
+    assert_eq!(
+        drain_iter(iter).await.unwrap(),
+        vec![
+            (b"k1".to_vec(), b"v1".to_vec()),
+            (b"k2".to_vec(), b"v2".to_vec())
+        ]
+    );
+
+    let rev_iter = {
+        let k = Key(b"k3".to_vec());
+        let lower = Key(b"k1".to_vec());
+        snap.iter_reverse(&k, &lower).await.unwrap()
+    };
+    assert_eq!(
+        drain_iter(rev_iter).await.unwrap(),
+        vec![
+            (b"k2".to_vec(), b"v2".to_vec()),
+            (b"k1".to_vec(), b"v1".to_vec())
+        ]
+    );
+
+    // Setting SnapInterceptor on TikvTxn intercepts both `iter` and `iter_reverse` non-recursively.
+    let mut txn = cluster
+        .store
+        .begin(&[TxnOption::StartTS(100)])
+        .await
+        .unwrap();
+    txn.set_option(
+        SnapInterceptor,
+        Box::new(Arc::clone(&spy) as Arc<dyn SnapshotInterceptor>),
+    );
+    let txn_fwd = drain_iter(
+        txn.iter(&Key(b"k1".to_vec()), &Key(b"k3".to_vec()))
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        txn_fwd,
+        vec![
+            (b"k1".to_vec(), b"v1".to_vec()),
+            (b"k2".to_vec(), b"v2".to_vec())
+        ]
+    );
+
+    assert_eq!(
+        match snap.iter(&Key::default(), &Key::default()).await {
+            Ok(_) => panic!("expected MockErrOnIter"),
+            Err(e) => e.to_string(),
+        },
+        "MockErrOnIter"
+    );
+    assert_eq!(
+        match snap.iter_reverse(&Key::default(), &Key::default()).await {
+            Ok(_) => panic!("expected MockErrOnIterReverse"),
+            Err(e) => e.to_string(),
+        },
+        "MockErrOnIterReverse"
+    );
+
+    assert_eq!(
+        *spy.events.lock(),
+        vec![
+            "on_get",
+            "on_get",
+            "on_batch_get",
+            "on_iter",
+            "on_iter_reverse",
+            "on_iter",
+            "on_iter",
+            "on_iter_reverse",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn kill_cancel_aborts_inflight_scan_page_and_local_read_timeout_enables_retry_recovery() {
+    // 1. KillCancel mid-scan (page 2 stalled -> cancelled immediately).
+    let cluster = MockCluster::start(&[b"m"]).await;
+    cluster.set_kv(b"a1", b"va1");
+    cluster.set_kv(b"z1", b"vz1");
+
+    let killer = SqlKiller::new();
+    let kill_cancel = KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle());
+    let notify = kill_cancel.clone();
+    killer.set_on_kill(Some(Box::new(move || notify.notify())));
+
+    // Bind kill handles via TikvTxn::set_vars and configure ScanBatchSize on its snapshot.
+    let mut txn = cluster
+        .store
+        .begin(&[TxnOption::StartTS(100)])
+        .await
+        .unwrap();
+    txn.get_snapshot()
+        .set_option(ScanBatchSize, Box::new(2isize));
+    txn.set_vars(tidb_kv::copr::Variables {
+        backoff_weight: 2,
+        killed: Some(killer.signal_handle()),
+        kill_cancel: Some(kill_cancel.clone()),
+    });
+    let mut txn_it = txn.iter(&Key::default(), &Key::default()).await.unwrap();
+    assert!(txn_it.valid());
+    assert_eq!(txn_it.key().0, b"a1");
+
+    // Stall page 2 far beyond test duration and cancel mid-flight.
+    cluster
+        .state
+        .scan_delays
+        .lock()
+        .push_back(Duration::from_secs(10));
+    let killer_clone = Arc::clone(&killer);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        killer_clone.send_kill_signal(KillSignal::from(QueryInterrupted));
+    });
+    let t0 = Instant::now();
+    let cancel_err = txn_it.next().await.unwrap_err();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "elapsed: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        cancel_err.code(),
+        tidb_base::errno::ErrQueryInterrupted as isize
+    );
+
+    // Also test MaxExecTimeExceeded signal mapping via TikvSnapshot KVStreamScanner.
+    killer.reset();
+    let killer_clone = Arc::clone(&killer);
+    cluster
+        .state
+        .scan_delays
+        .lock()
+        .push_back(Duration::from_secs(10));
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        killer_clone.send_kill_signal(MaxExecTimeExceeded);
+    });
+    let t0 = Instant::now();
+    let max_err = match txn.iter_reverse(&Key::default(), &Key::default()).await {
+        Ok(_) => panic!("expected kill cancel during initial reverse page"),
+        Err(e) => e,
+    };
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "elapsed: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(max_err.code(), 3024);
+
+    // 2. #481 regression guard: stalled first page/get exceeding TiKVClientReadTimeout fails locally
+    //    within the snapshot timeout instead of waiting 30s/60s, allowing budgeted retry recovery.
+    cluster.state.scan_delays.lock().clear();
+    cluster
+        .state
+        .scan_delays
+        .lock()
+        .push_back(Duration::from_millis(2500));
+    let read_start = Instant::now();
+    let mut attempts = 0usize;
+    let recovered = loop {
+        attempts += 1;
+        let probe_snap = cluster.store.get_snapshot(new_version(100));
+        probe_snap.set_option(Priority, Box::new(PriorityHigh));
+        probe_snap.set_option(RequestSourceInternal, Box::new(true));
+        probe_snap.set_option(RequestSourceType, Box::new(InternalTxnMeta.to_owned()));
+        probe_snap.set_option(TiKVClientReadTimeout, Box::new(150u64));
+        match probe_snap.iter(&Key::default(), &Key::default()).await {
+            Ok(it) => break drain_iter(it).await.unwrap(),
+            Err(err) => {
+                assert!(
+                    attempts == 1 && read_start.elapsed() < Duration::from_millis(1200),
+                    "attempt {attempts} took too long ({:?}): {err}",
+                    read_start.elapsed()
+                );
+                assert!(err.to_string().contains("timed out"), "{err}");
+            }
+        }
+    };
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        recovered,
+        vec![
+            (b"a1".to_vec(), b"va1".to_vec()),
+            (b"z1".to_vec(), b"vz1".to_vec()),
+        ]
+    );
+
+    // Same local per-attempt timeout guarantee for TikvSnapshot::get.
+    cluster
+        .state
+        .get_delays
+        .lock()
+        .push_back(Duration::from_millis(2500));
+    let fast_snap = cluster.store.get_snapshot(new_version(100));
+    fast_snap.set_option(TiKVClientReadTimeout, Box::new(150u64));
+    let ctx = Context::background();
+    let t_get = Instant::now();
+    let get_err = fast_snap
+        .get(&ctx, &Key(b"a1".to_vec()), &[])
+        .await
+        .unwrap_err();
+    assert!(t_get.elapsed() < Duration::from_millis(1200));
+    assert!(get_err.to_string().contains("timed out"), "{get_err}");
+}

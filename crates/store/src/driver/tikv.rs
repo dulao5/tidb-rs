@@ -1,49 +1,54 @@
-//! The client-go surface `pkg/store/driver` calls for point reads (`tikv.KVStore`,
-//! `txnsnapshot.KVSnapshot`), over the client-rust fork.
+//! The client-go surface `pkg/store/driver` calls for point reads and streaming range scans
+//! (`tikv.KVStore`, `txnsnapshot.KVSnapshot`, `txnsnapshot.Scanner`), over the client-rust fork.
 //!
 //! client-go is replaced by client-rust (L3, ADR 0008) and is not ported function by
 //! function; this module is the boundary, as `copr::tikv` is for the coprocessor client. The
-//! snapshot keeps client-go's options (`SetXxx`) and reads through one client-rust
-//! [`tikv_client::Snapshot`] at its timestamp, so the lock sets of the reads stay attached to
-//! the snapshot's `start_ts` (N11 §4.5).
+//! snapshot keeps client-go's options (`SetXxx`) and reads through [`tikv_client::Snapshot`]
+//! at its timestamp so lock hints stay attached to `start_ts` (N11 §4.5).
 //!
-//! What client-rust does not have, compared with client-go's `KVSnapshot`
-//! (`specs/D07.1-store/client-go-parity.md`):
+//! Forwarding and boundary semantics:
 //!
-//! - priority, not-fill-cache, replica read, sample step, task ID, staleness, store labels,
-//!   resource group tag and name, request source and the load-based replica read threshold
-//!   are kept but not sent: client-rust has no per-request knob for them (MaxTS point gets
-//!   are sent at high priority by client-rust itself);
-//! - the RC-check-TS isolation level (TiKV reports a newer version as a write conflict) is
-//!   refused at read time, so that a read with it is never silently an SI read (N11 §4.4,
-//!   constitution §5); RC reads are sent as SI reads, which resolve locks instead of
-//!   ignoring them (same result, possibly slower);
-//! - no commit TS in the result (`WithReturnCommitTS` fails as client-go fails when TiKV
-//!   returns none);
-//! - GC safe-point visibility is checked after reads via [`SafePointCache`] (`CheckVisibility`);
-//! - the reads of one snapshot are serialized (client-go allows concurrent ones).
+//! - `priority`, `request_source`, `not_fill_cache`, `task_id`, `sample_step`,
+//!   `scan_batch_size`, `resource_group_tag`, and `resource_group_name` are forwarded onto
+//!   `TransactionOptions` / `ScanOptions`; `read_timeout` (`tikv_client_read_timeout`) is
+//!   forwarded onto `TransactionOptions` for `Get`/`BatchGet` (matching client-go `scan.go:265`,
+//!   `ScanRequest` never puts `read_timeout` on wire `max_execution_duration_ms`);
+//! - `replica_read`, `match_store_labels`, `read_replica_scope`, `is_staleness`, and
+//!   `load_based_replica_read_threshold` are kept until client-rust replica-read support lands;
+//! - the RC-check-TS isolation level is refused explicitly at read time (`RCCheckTS`), never
+//!   silently downgraded to SI;
+//! - `WithReturnCommitTS` fails as client-go fails when no commit TS is returned;
+//! - GC safe-point visibility (`SafePointCache::check_visibility`) is enforced on `Get`,
+//!   `BatchGet`, and every scan page RPC response (including empty pages);
+//! - `TiKVClientReadTimeout` is also enforced locally per attempt (`tokio::time::timeout`) on
+//!   `Get`, `BatchGet`, and every scan page / pair lock-resolution RPC;
+//! - reads on one snapshot serialize on `inner` (scanners take an owned `KVScanner` and drop the
+//!   mutex before async RPCs); `u64::MAX` snapshots rebuild on every read without caching.
 
 // client-go identifiers for the constants (M-GONAME).
 #![allow(non_upper_case_globals)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use tidb_base::Error;
-use tidb_kv::Context;
 use tidb_kv::context::RequestSource;
 use tidb_kv::kv::{BatchGetOption, GetOption, ValueEntry};
 use tidb_kv::option::ReplicaReadType;
-use tikv_client::proto::metapb;
+use tidb_kv::{Context, Key};
+use tidb_runtime::KillCancel;
+use tikv_client::proto::{kvrpcpb, metapb};
 use tikv_client::{
-    Backoff, RetryOptions, Timestamp, TimestampExt, TransactionClient, TransactionOptions,
+    Backoff, BoundRange, KVScanner, PageStatus, RetryOptions, ScanOptions, Timestamp, TimestampExt,
+    TransactionClient, TransactionOptions,
 };
 
-#[cfg(test)]
-use super::error::store_signal_to_error;
-use super::error::{TiKVError, store_signal_to_error_for_cancel};
+use super::error::{TiKVError, store_signal_to_error, store_signal_to_error_for_cancel};
 use super::safepoint::SafePointCache;
 use crate::copr::tikv::Variables;
+
+static EMPTY_KEY: Key = Key(Vec::new());
 
 /// client-go `txnsnapshot.getMaxBackoff` / `batchGetMaxBackoff` (ms).
 const getMaxBackoff: i64 = 20_000;
@@ -331,6 +336,16 @@ impl KVTxn {
         self.snapshot.set_explicit_request_source_type(tp);
     }
 
+    // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.SetVars
+    pub fn set_vars(&mut self, vars: Variables) {
+        self.snapshot.set_vars(vars);
+    }
+
+    // go-l3: ADR-0008 client-go txnkv/transaction KVTxn.GetVars
+    pub fn get_vars(&self) -> Variables {
+        self.snapshot.get_vars()
+    }
+
     /// `Commit`: an invalid transaction is `ErrInvalidTxn`; otherwise the transaction is
     /// closed and, its MemDB being empty, the committer has no mutation and returns at once
     /// (`committer.mutations.Len() == 0`). There are no pessimistic locks to roll back: the
@@ -425,6 +440,71 @@ impl Default for SnapshotOptions {
     }
 }
 
+/// Shared cancellation and local per-attempt `TiKVClientReadTimeout` wrapper around client-rust
+/// RPCs, preventing stalled regions from falling back to client-rust's 30s/60s defaults.
+// glue: N3 cancellation + local per-attempt TiKVClientReadTimeout enforcement
+async fn run_with_cancel_and_timeout<T, F>(
+    kill_cancel: Option<&KillCancel>,
+    killed: Option<&Arc<AtomicU32>>,
+    read_timeout: Option<Duration>,
+    fut: F,
+) -> Result<T, TiKVError>
+where
+    F: std::future::Future<Output = tikv_client::Result<T>>,
+{
+    let timeout = read_timeout.filter(|d| !d.is_zero());
+    let killed_err = |kc: Option<&KillCancel>, sig: u32| -> TiKVError {
+        if let Some(kc) = kc {
+            TiKVError::Plain(store_signal_to_error_for_cancel(Some(kc), kc.signal()))
+        } else {
+            TiKVError::Plain(store_signal_to_error(sig))
+        }
+    };
+    let timed_out_err = |d: Duration| -> TiKVError {
+        TiKVError::Client(Box::new(tikv_client::Error::StringError(format!(
+            "KV read timed out after {}ms",
+            d.as_millis()
+        ))))
+    };
+
+    if let Some(kc) = kill_cancel
+        && kc.is_killed()
+    {
+        return Err(killed_err(Some(kc), 0));
+    }
+    if let Some(k) = killed {
+        let sig = k.load(Ordering::Relaxed);
+        if sig != 0 {
+            return Err(killed_err(kill_cancel, sig));
+        }
+    }
+
+    match (kill_cancel, timeout) {
+        (Some(kc), Some(d)) => {
+            tokio::select! {
+                biased;
+                _ = kc.cancelled() => Err(killed_err(Some(kc), 0)),
+                timed = tokio::time::timeout(d, fut) => match timed {
+                    Ok(res) => res.map_err(TiKVError::from),
+                    Err(_) => Err(timed_out_err(d)),
+                },
+            }
+        }
+        (Some(kc), None) => {
+            tokio::select! {
+                biased;
+                _ = kc.cancelled() => Err(killed_err(Some(kc), 0)),
+                res = fut => res.map_err(TiKVError::from),
+            }
+        }
+        (None, Some(d)) => match tokio::time::timeout(d, fut).await {
+            Ok(res) => res.map_err(TiKVError::from),
+            Err(_) => Err(timed_out_err(d)),
+        },
+        (None, None) => fut.await.map_err(TiKVError::from),
+    }
+}
+
 /// client-go `txnsnapshot.KVSnapshot` over a client-rust snapshot.
 pub struct KVSnapshot {
     store: Arc<KVStore>,
@@ -435,12 +515,28 @@ pub struct KVSnapshot {
 }
 
 impl KVSnapshot {
-    /// A client-rust snapshot for the current options: client-go's budget per read
-    /// (`NewBackofferWithVars(getMaxBackoff, s.vars)`, client-rust#12), for region errors and
-    /// lock waits alike, and `tikv_client_read_timeout`.
-    // glue: builds the client-rust snapshot the reads go through
-    fn new_client_snapshot(&self) -> tikv_client::Snapshot {
-        let o = self.opts.lock().clone();
+    // glue: maps Priority to optional client-rust CommandPri (preserving None on PriorityNormal so MaxTS keeps High)
+    fn command_priority(priority: Priority) -> Option<kvrpcpb::CommandPri> {
+        match priority {
+            Priority::Normal => None,
+            Priority::Low => Some(kvrpcpb::CommandPri::Low),
+            Priority::High => Some(kvrpcpb::CommandPri::High),
+        }
+    }
+
+    // glue: formats RequestSource into optional wire Context.request_source
+    fn wire_request_source(source: &RequestSource) -> Option<String> {
+        if *source == RequestSource::default() {
+            None
+        } else {
+            Some(crate::copr::tikv::get_request_source(source))
+        }
+    }
+
+    /// Maps `SnapshotOptions` to `tikv_client::TransactionOptions` (priority, request_source,
+    /// not_fill_cache, task_id, resource_group_tag/name, backoff budget, and read_timeout).
+    // glue: translates SnapshotOptions into client-rust TransactionOptions
+    fn transaction_options(o: &SnapshotOptions) -> TransactionOptions {
         let mut max_sleep = getMaxBackoff;
         if o.vars.backoff_weight > 0 {
             max_sleep = max_sleep.wrapping_mul(o.vars.backoff_weight);
@@ -448,10 +544,26 @@ impl KVSnapshot {
         let budget = Backoff::time_budget(max_sleep.max(0) as u64);
         let mut options = TransactionOptions::new_optimistic()
             .read_only()
-            .retry_options(RetryOptions::new(budget.clone(), budget));
+            .retry_options(RetryOptions::new(budget.clone(), budget))
+            .priority(Self::command_priority(o.priority))
+            .request_source(Self::wire_request_source(&o.request_source))
+            .not_fill_cache(o.not_fill_cache)
+            .task_id(o.task_id)
+            .resource_group_tag(o.resource_group_tag.clone())
+            .resource_group_name(o.resource_group_name.clone());
         if !o.read_timeout.is_zero() {
             options = options.read_timeout(Some(o.read_timeout));
         }
+        options
+    }
+
+    /// A client-rust snapshot for the current options: client-go's budget per read
+    /// (`NewBackofferWithVars(getMaxBackoff, s.vars)`, client-rust#12), for region errors and
+    /// lock waits alike, and `tikv_client_read_timeout`.
+    // glue: builds the client-rust snapshot the reads go through
+    fn new_client_snapshot(&self) -> tikv_client::Snapshot {
+        let o = self.opts.lock().clone();
+        let options = Self::transaction_options(&o);
         self.store
             .client
             .snapshot(Timestamp::from_version(o.version), options)
@@ -519,28 +631,27 @@ impl KVSnapshot {
     ) -> Result<ValueEntry, TiKVError> {
         let return_commit_ts = options.contains(&GetOption::ReturnCommitTS);
         self.check_supported()?;
-        let version = self.version();
-        let value = match ctx.kill_cancel() {
-            Some(kc) => {
-                tokio::select! {
-                    biased;
-                    _ = kc.cancelled() => {
-                        return Err(TiKVError::Plain(store_signal_to_error_for_cancel(
-                            Some(kc),
-                            kc.signal(),
-                        )));
-                    }
-                    res = async {
-                        let mut inner = self.inner.lock().await;
-                        self.client_snapshot(&mut inner).get(k.to_vec()).await
-                    } => res?,
-                }
-            }
-            None => {
-                let mut inner = self.inner.lock().await;
-                self.client_snapshot(&mut inner).get(k.to_vec()).await?
-            }
+        let (version, read_timeout, kill_cancel, killed) = {
+            let o = self.opts.lock();
+            (
+                o.version,
+                (!o.read_timeout.is_zero()).then_some(o.read_timeout),
+                ctx.kill_cancel()
+                    .cloned()
+                    .or_else(|| o.vars.kill_cancel.clone()),
+                o.vars.killed.clone(),
+            )
         };
+        let value = run_with_cancel_and_timeout(
+            kill_cancel.as_ref(),
+            killed.as_ref(),
+            read_timeout,
+            async {
+                let mut inner = self.inner.lock().await;
+                self.client_snapshot(&mut inner).get(k.to_vec()).await
+            },
+        )
+        .await?;
         self.store.check_visibility(version)?;
         let entry = match value {
             Some(v) if !v.is_empty() => tidb_kv::kv::new_value_entry(v, 0),
@@ -564,31 +675,30 @@ impl KVSnapshot {
             return Ok(m);
         }
         self.check_supported()?;
-        let version = self.version();
-        let pairs: Vec<tikv_client::KvPair> = match ctx.kill_cancel() {
-            Some(kc) => {
-                tokio::select! {
-                    biased;
-                    _ = kc.cancelled() => {
-                        return Err(TiKVError::Plain(store_signal_to_error_for_cancel(
-                            Some(kc),
-                            kc.signal(),
-                        )));
-                    }
-                    res = async {
-                        let mut inner = self.inner.lock().await;
-                        self.client_snapshot(&mut inner).batch_get(keys.to_vec()).await
-                    } => res?.collect(),
-                }
-            }
-            None => {
+        let (version, read_timeout, kill_cancel, killed) = {
+            let o = self.opts.lock();
+            (
+                o.version,
+                (!o.read_timeout.is_zero()).then_some(o.read_timeout),
+                ctx.kill_cancel()
+                    .cloned()
+                    .or_else(|| o.vars.kill_cancel.clone()),
+                o.vars.killed.clone(),
+            )
+        };
+        let pairs: Vec<tikv_client::KvPair> = run_with_cancel_and_timeout(
+            kill_cancel.as_ref(),
+            killed.as_ref(),
+            read_timeout,
+            async {
                 let mut inner = self.inner.lock().await;
                 self.client_snapshot(&mut inner)
                     .batch_get(keys.to_vec())
-                    .await?
-                    .collect()
-            }
-        };
+                    .await
+            },
+        )
+        .await?
+        .collect();
         self.store.check_visibility(version)?;
         for pair in pairs {
             let (k, v) = (Vec::<u8>::from(pair.0), pair.1);
@@ -599,6 +709,87 @@ impl KVSnapshot {
             m.insert(k, tidb_kv::kv::new_value_entry(v, 0));
         }
         Ok(m)
+    }
+
+    /// Opens a streaming forward (`reverse = false`) or reverse (`reverse = true`) scanner over
+    /// `[start, end)` (`end` empty = unbounded) and positions it on the first entry.
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.Iter / IterReverse
+    pub async fn scan_stream(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        reverse: bool,
+    ) -> Result<KVStreamScanner, TiKVError> {
+        self.scan_stream_with_context(&Context::background(), start, end, reverse)
+            .await
+    }
+
+    /// Context-aware variant of [`Self::scan_stream`] honoring `ctx.kill_cancel`.
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.Iter / IterReverse (with Context)
+    pub async fn scan_stream_with_context(
+        &self,
+        ctx: &Context,
+        start: &[u8],
+        end: &[u8],
+        reverse: bool,
+    ) -> Result<KVStreamScanner, TiKVError> {
+        self.check_supported()?;
+        if !end.is_empty() && start >= end {
+            return Ok(KVStreamScanner::empty(
+                Arc::clone(&self.store),
+                self.version(),
+            ));
+        }
+
+        let o = self.opts.lock().clone();
+        let read_timeout = (!o.read_timeout.is_zero()).then_some(o.read_timeout);
+        let kill_cancel = ctx.kill_cancel().cloned().or(o.vars.kill_cancel);
+        let range = BoundRange::new(
+            std::ops::Bound::Included(tikv_client::Key::from(start.to_vec())),
+            if end.is_empty() {
+                std::ops::Bound::Unbounded
+            } else {
+                std::ops::Bound::Excluded(tikv_client::Key::from(end.to_vec()))
+            },
+        );
+        let batch_size = if o.scan_batch_size <= 0 {
+            256
+        } else {
+            o.scan_batch_size.min(u32::MAX as isize) as u32
+        };
+        // Match client-go `txnsnapshot/scan.go:265`: scans never set wire `max_execution_duration_ms`
+        // from `snapshot.read_timeout` (only `Get`/`BatchGet` do); `KVStreamScanner` still enforces
+        // `read_timeout` locally per page/pair attempt via `run_with_cancel_and_timeout`.
+        let scan_opts = ScanOptions::default()
+            .reverse(reverse)
+            .batch_size(batch_size)
+            .sample_step(o.sample_step)
+            .not_fill_cache(o.not_fill_cache)
+            .task_id(o.task_id)
+            .resource_group_tag(o.resource_group_tag)
+            .resource_group_name(o.resource_group_name)
+            .priority(Self::command_priority(o.priority))
+            .request_source(Self::wire_request_source(&o.request_source));
+
+        // Acquire the snapshot lock only long enough to construct the owned KVScanner (0 RPCs)
+        // and drop the MutexGuard before running network RPCs.
+        let scanner = {
+            let mut inner = self.inner.lock().await;
+            self.client_snapshot(&mut inner)
+                .scanner_with_options(range, scan_opts)
+        };
+
+        let mut stream = KVStreamScanner {
+            store: Arc::clone(&self.store),
+            version: o.version,
+            read_timeout,
+            kill_cancel,
+            killed: o.vars.killed,
+            scanner: Some(scanner),
+            current: None,
+        };
+        stream.next().await?;
+        Ok(stream)
     }
 
     /// The snapshot's timestamp (`KVSnapshot.version`).
@@ -615,11 +806,13 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetPriority
     pub fn set_priority(&self, priority: Priority) {
         self.opts.lock().priority = priority;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetNotFillCache
     pub fn set_not_fill_cache(&self, b: bool) {
         self.opts.lock().not_fill_cache = b;
+        self.invalidate();
     }
 
     /// `SetSnapshotTS` resets the timestamp for reads (and the lock sets with it).
@@ -644,6 +837,7 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetTaskID
     pub fn set_task_id(&self, id: u64) {
         self.opts.lock().task_id = id;
+        self.invalidate();
     }
 
     /// `SetRuntimeStats`: whether stats are collected (client-rust has no
@@ -666,6 +860,7 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetResourceGroupTag
     pub fn set_resource_group_tag(&self, tag: Vec<u8>) {
         self.opts.lock().resource_group_tag = tag;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetReadReplicaScope
@@ -676,16 +871,19 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetRequestSourceInternal
     pub fn set_request_source_internal(&self, internal: bool) {
         self.opts.lock().request_source.request_source_internal = internal;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetRequestSourceType
     pub fn set_request_source_type(&self, tp: String) {
         self.opts.lock().request_source.request_source_type = tp;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetExplicitRequestSourceType
     pub fn set_explicit_request_source_type(&self, tp: String) {
         self.opts.lock().request_source.explicit_request_source_type = tp;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetScanBatchSize
@@ -696,6 +894,7 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetResourceGroupName
     pub fn set_resource_group_name(&self, name: String) {
         self.opts.lock().resource_group_name = name;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetLoadBasedReplicaReadThreshold
@@ -710,9 +909,22 @@ impl KVSnapshot {
         self.invalidate();
     }
 
+    /// `SetVars`: updates `Variables` (`backoff_weight`, `killed`, `kill_cancel`).
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetVars
+    pub fn set_vars(&self, vars: Variables) {
+        self.opts.lock().vars = vars;
+        self.invalidate();
+    }
+
+    /// `GetVars`: returns a clone of the snapshot's [`Variables`].
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.GetVars
+    pub fn get_vars(&self) -> Variables {
+        self.opts.lock().vars.clone()
+    }
+
     /// Makes the next read build a client-rust snapshot with the new options (a read in
     /// flight keeps its snapshot; Go's setters race with reads the same way).
-    // glue: rebuild after SetSnapshotTS / SetKVReadTimeout
+    // glue: rebuild after snapshot options affecting TransactionOptions change
     fn invalidate(&self) {
         let mut o = self.opts.lock();
         o.generation = o.generation.wrapping_add(1);
@@ -738,6 +950,159 @@ impl KVSnapshot {
             *inner = Some((generation, self.new_client_snapshot()));
         }
         &mut inner.as_mut().expect("just built").1
+    }
+}
+
+/// client-go `txnsnapshot.Scanner` over an owned client-rust [`KVScanner`].
+pub struct KVStreamScanner {
+    store: Arc<KVStore>,
+    version: u64,
+    read_timeout: Option<Duration>,
+    kill_cancel: Option<KillCancel>,
+    killed: Option<Arc<AtomicU32>>,
+    scanner: Option<KVScanner>,
+    current: Option<(Key, Vec<u8>)>,
+}
+
+impl KVStreamScanner {
+    // glue: creates an immediately invalid empty scanner (0 RPCs)
+    fn empty(store: Arc<KVStore>, version: u64) -> Self {
+        Self {
+            store,
+            version,
+            read_timeout: None,
+            kill_cancel: None,
+            killed: None,
+            scanner: None,
+            current: None,
+        }
+    }
+
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot Scanner.Valid
+    pub fn valid(&self) -> bool {
+        self.current.is_some()
+    }
+
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot Scanner.Key
+    pub fn key(&self) -> &Key {
+        self.current.as_ref().map_or(&EMPTY_KEY, |(k, _)| k)
+    }
+
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot Scanner.Value
+    pub fn value(&self) -> &[u8] {
+        self.current.as_ref().map_or(&[], |(_, v)| v.as_slice())
+    }
+
+    /// `Scanner.Next`: advances to the next entry or invalidates on EOF / error.
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot Scanner.Next
+    pub async fn next(&mut self) -> Result<(), TiKVError> {
+        self.current = None;
+        let Some(mut scanner) = self.scanner.take() else {
+            return Err(TiKVError::Plain(Error::plain(
+                "scanner iterator is invalid",
+            )));
+        };
+        let kill_cancel = self.kill_cancel.clone();
+        let killed = self.killed.clone();
+        let read_timeout = self.read_timeout;
+        loop {
+            if let Some(kc) = kill_cancel.as_ref()
+                && kc.is_killed()
+            {
+                scanner.close();
+                return Err(TiKVError::Plain(store_signal_to_error_for_cancel(
+                    Some(kc),
+                    kc.signal(),
+                )));
+            }
+            if let Some(k) = killed.as_ref() {
+                let sig = k.load(Ordering::Relaxed);
+                if sig != 0 {
+                    scanner.close();
+                    return Err(TiKVError::Plain(store_signal_to_error(sig)));
+                }
+            }
+
+            if scanner.current_page_remaining() > 0 {
+                let needs_rpc = scanner.next_pair_needs_lock_resolution();
+                let res = if needs_rpc {
+                    run_with_cancel_and_timeout(
+                        kill_cancel.as_ref(),
+                        killed.as_ref(),
+                        read_timeout,
+                        scanner.next_in_page(),
+                    )
+                    .await
+                } else {
+                    scanner.next_in_page().await.map_err(TiKVError::from)
+                };
+                match res {
+                    Ok(Some(pair)) => {
+                        if needs_rpc && let Err(err) = self.store.check_visibility(self.version) {
+                            scanner.close();
+                            return Err(err);
+                        }
+                        self.current = Some((Key(Vec::<u8>::from(pair.0)), pair.1));
+                        self.scanner = Some(scanner);
+                        return Ok(());
+                    }
+                    Ok(None) => {
+                        if needs_rpc && let Err(err) = self.store.check_visibility(self.version) {
+                            scanner.close();
+                            return Err(err);
+                        }
+                        if !scanner.has_more_pages() {
+                            scanner.close();
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => {
+                        scanner.close();
+                        return Err(err);
+                    }
+                }
+            } else if !scanner.has_more_pages() {
+                scanner.close();
+                return Ok(());
+            }
+
+            let status = match run_with_cancel_and_timeout(
+                kill_cancel.as_ref(),
+                killed.as_ref(),
+                read_timeout,
+                scanner.next_page(),
+            )
+            .await
+            {
+                Ok(status) => status,
+                Err(err) => {
+                    scanner.close();
+                    return Err(err);
+                }
+            };
+            match status {
+                PageStatus::Fetched { .. } => {
+                    // client-go scan.go:293-296: check GC visibility on every page RPC
+                    // (including 0-row pages).
+                    if let Err(err) = self.store.check_visibility(self.version) {
+                        scanner.close();
+                        return Err(err);
+                    }
+                }
+                PageStatus::Exhausted => {
+                    scanner.close();
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // go-l3: ADR-0008 client-go txnkv/txnsnapshot Scanner.Close
+    pub fn close(&mut self) {
+        self.current = None;
+        if let Some(mut scanner) = self.scanner.take() {
+            scanner.close();
+        }
     }
 }
 
@@ -868,5 +1233,66 @@ mod tests {
                 "{tidb_err}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_options_forward_to_transaction_options_and_scale_backoff_weight() {
+        let defaults = SnapshotOptions::default();
+        let default_budget = Backoff::time_budget(40_000);
+        let expected_default = TransactionOptions::new_optimistic()
+            .read_only()
+            .retry_options(RetryOptions::new(default_budget.clone(), default_budget));
+        assert_eq!(KVSnapshot::transaction_options(&defaults), expected_default);
+
+        let weighted = SnapshotOptions {
+            priority: Priority::High,
+            request_source: RequestSource {
+                request_source_internal: true,
+                request_source_type: tidb_kv::option::InternalTxnMeta.to_owned(),
+                explicit_request_source_type: String::new(),
+            },
+            not_fill_cache: true,
+            task_id: 9001,
+            resource_group_tag: b"meta-tag".to_vec(),
+            resource_group_name: "rg_sys".to_owned(),
+            read_timeout: Duration::from_millis(1200),
+            vars: Variables {
+                backoff_weight: 3,
+                killed: None,
+                kill_cancel: None,
+            },
+            ..Default::default()
+        };
+        let weighted_budget = Backoff::time_budget(60_000);
+        let expected_weighted = TransactionOptions::new_optimistic()
+            .read_only()
+            .retry_options(RetryOptions::new(weighted_budget.clone(), weighted_budget))
+            .priority(Some(kvrpcpb::CommandPri::High))
+            .request_source(Some("internal_others".to_owned()))
+            .not_fill_cache(true)
+            .task_id(9001)
+            .resource_group_tag(b"meta-tag".to_vec())
+            .resource_group_name("rg_sys")
+            .read_timeout(Some(Duration::from_millis(1200)));
+        assert_eq!(
+            KVSnapshot::transaction_options(&weighted),
+            expected_weighted
+        );
+
+        let weight_one = SnapshotOptions {
+            vars: Variables {
+                backoff_weight: 1,
+                killed: None,
+                kill_cancel: None,
+            },
+            ..Default::default()
+        };
+        let budget_20s = Backoff::time_budget(20_000);
+        assert_eq!(
+            KVSnapshot::transaction_options(&weight_one),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(RetryOptions::new(budget_20s.clone(), budget_20s))
+        );
     }
 }

@@ -100,4 +100,5 @@ this sql_mode \(PAD_CHAR_TO_FULL_LENGTH changes CHAR results\)
 this unary operator
 this unary operator in SHOW VARIABLES
 this variable expression
+tidb_replica_read='.*' \(only 'leader' is supported\)
 user variables

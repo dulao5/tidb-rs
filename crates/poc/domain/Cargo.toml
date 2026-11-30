@@ -34,6 +34,8 @@ tidb-tablecodec = { workspace = true }
 tidb-types = { workspace = true }
 # The ported domain (D06.5 part 1) and the kv.Storage it reads through (ported_domain.rs).
 tidb-domain = { workspace = true, features = ["etcd"] }
+# The ported TiKV store driver embedded by PocStorage (D07.1 Part 2a).
+tidb-store = { workspace = true }
 # The sysvar cache loader's `tidbrs_sysvar_cache_loaded` gauge (D06.5 spec §8.3).
 tidb-metrics = { workspace = true }
 tidb-kv = { workspace = true }
@@ -51,6 +53,12 @@ tidb-tablecodec = { workspace = true }
 tidb-types = { workspace = true }
 tidb-memory = { workspace = true }
 tidb-runtime = { workspace = true }
+# In-process HTTP/2 gRPC PD/TiKV test double for PocStorage -> TikvStore #481 regression test.
+bytes = { workspace = true }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["http2", "server-auto", "tokio"] }
+prost = "0.13"
 
 [lints]
 workspace = true
