@@ -44,6 +44,7 @@ pub use crate::registry::Registry;
 pub use crate::registry::ResultCheck;
 pub use crate::registry::StmtGuard;
 pub use crate::registry::SyncStats;
+pub use crate::registry::TxnMdlGuard;
 pub use crate::schema_validator::SchemaCheckError;
 pub use crate::schema_validator::SchemaCheckRetry;
 pub use crate::server_id::{ServerIdLease, ServerIdTiming, find_server_rpc_url};
@@ -94,6 +95,10 @@ impl From<tidb_mysql_protocol::SqlError> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Serializes tests in this crate that mutate or assert on process-global `EnableMDL`.
+#[cfg(test)]
+pub(crate) static TEST_ENABLE_MDL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reads `tidbrs_unknown_metadata{kind="<kind>"}` from Prometheus text output for unit tests.
 #[cfg(test)]

@@ -786,11 +786,17 @@ impl SessionVars {
     /// GetRelatedTableForMDL gets the related table for metadata lock.
     // go: SessionVars.GetRelatedTableForMDL L1
     pub fn get_related_table_for_mdl(&mut self) -> super::session_state::RelatedTableForMDL {
-        self.state
+        let inserted = self.state.txn_ctx.related_table_for_mdl.is_none();
+        let mdl = self
+            .state
             .txn_ctx
             .related_table_for_mdl
             .get_or_insert_with(Default::default)
-            .clone()
+            .clone();
+        if inserted {
+            self.sync_live_mdl();
+        }
+        mdl
     }
 
     /// ClearRelatedTableForMDL clears the related table for MDL.
@@ -800,6 +806,7 @@ impl SessionVars {
     // go: SessionVars.ClearRelatedTableForMDL L1
     pub fn clear_related_table_for_mdl(&mut self) {
         self.state.txn_ctx.related_table_for_mdl = None;
+        self.sync_live_mdl();
     }
 
     /// EnableForceInlineCTE returns the session variable enableForceInlineCTE

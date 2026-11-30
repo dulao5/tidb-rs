@@ -748,6 +748,7 @@ pub fn reset_context_of_stmt(
     // pushing them down to TiKV as flags.
 
     sc.in_restricted_sql = vars.in_restricted_sql;
+    vars.sync_live_mdl();
     let sql_mode = SQLMode(vars.sql_mode);
 
     let mut err_levels = sc.err_levels();

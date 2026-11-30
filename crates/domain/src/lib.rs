@@ -5,11 +5,14 @@
 //! Part 2b (`T2b`): [`infosync`] (`InfoSyncer`, `ServerInfo`, topology, 4-way `minstartts`, cached `DDLOwner`).
 //! Part 2c (`T2c`, VS1-17b 20/20): [`syncer`] (`EtcdSchemaSyncer`, `SchemaSyncer`) and
 //! [`domain::Domain::load_schema_in_loop`].
+//! Part 2e (`T2e`): [`mdl`] (`MinJobIDRefresher`, `MdlCheckTableInfo`,
+//! [`domain::Domain::refresh_mdl_check_table_info`], [`domain::Domain::mdl_check_loop`]).
 // N13 rule 5 (M-SHARE): a clone of an `Arc` is written `Arc::clone(&x)`.
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod domain;
 pub mod infosync;
+pub mod mdl;
 pub mod plan_cache;
 pub mod schema_checker;
 pub mod schema_validator;
@@ -27,6 +30,10 @@ pub use infosync::{
     DdlOwnerCache, DynamicServerInfo, EtcdBackend, EtcdKv, EtcdSession, GetDDLOwnerFn,
     InfoSchemaMinTs, InfoSyncer, PdHttpResponse, READ_ONLY_LABEL_KEY, READ_ONLY_LABEL_VALUE,
     ServerInfo, ServerVersionInfo, TiCDCInfo, TiProxyServerInfo, TopologyInfo,
+};
+pub use mdl::{
+    DEFAULT_MDL_CHECK_LOOK_DURATION, DEFAULT_MIN_JOB_ID_REFRESH_INTERVAL, DualStackMdlFilter,
+    MdlCheckTableInfo, MinJobIDRefresher, get_min_job_id,
 };
 pub use plan_cache::{
     apply_instance_plan_cache_limits, instance_plan_cache_limits, set_new_instance_plan_cache,

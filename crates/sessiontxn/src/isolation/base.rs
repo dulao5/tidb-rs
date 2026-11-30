@@ -149,6 +149,7 @@ impl BaseTxnContextProvider {
         if EnableMDL.load(SeqCst) {
             vars.state.txn_ctx.enable_mdl = true;
         }
+        vars.sync_live_mdl();
 
         let valid = sctx.txn().valid();
         self.is_txn_prepared = valid || sctx.has_prepared_txn_future();
@@ -344,6 +345,7 @@ impl BaseTxnContextProvider {
             let start_ts = sctx.txn().start_ts();
             let vars = sctx.get_session_vars_mut();
             vars.state.txn_ctx.start_ts = start_ts;
+            vars.sync_live_mdl();
 
             if self.enter_new_txn_type == EnterNewTxnType::EnterNewTxnBeforeStmt
                 && !vars.is_autocommit()

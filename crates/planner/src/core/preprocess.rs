@@ -1074,8 +1074,8 @@ pub fn has_auto_convert_warning() -> Result<(), Error> {
 /// - DML and statements of explicit transactions: registered until the transaction ends.
 ///
 /// Reporting the registrations to the cluster (Go `RemoveLockDDLJobs`, which the domain's
-/// MDL check loop runs over all sessions) is not wired for new-stack sessions yet: see
-/// [`remove_lock_ddl_jobs`].
+/// MDL check loop runs over all sessions via `SessionManager::check_old_running_txn`) uses
+/// `tidb_session::session::remove_lock_ddl_jobs_from_state`.
 ///
 /// Differences (boundary stubs):
 /// - `domain.GetDomain(sctx)` uses the domain InfoSchema handed in when present, falling back to

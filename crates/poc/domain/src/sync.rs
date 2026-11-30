@@ -586,6 +586,17 @@ impl SchemaSync {
                     ver,
                 )
             })));
+            // Enforce dual-stack MDL invariants across active schema consumers and PoC
+            // explicit read-only transactions when MDL is ON (`#549` #1).
+            let inner_for_mdl = Arc::clone(&inner);
+            ported.set_dual_stack_mdl_filter(Some(Arc::new(move |jobs_ver_map, jobs_ids_map| {
+                filter_dual_stack_mdl_jobs(
+                    inner_for_mdl.is_stalled(),
+                    &inner_for_mdl.registry,
+                    jobs_ver_map,
+                    jobs_ids_map,
+                );
+            })));
             let reg_on_close = Arc::clone(&inner.registry);
             ported.set_on_close(move || {
                 let _ = reg_on_close.deregister();
@@ -863,6 +874,11 @@ impl SchemaSync {
     pub fn set_stalled(&self, stalled: bool) {
         self.inner.stalled.store(stalled, Ordering::SeqCst);
         self.inner.wake.notify_one();
+        if self.inner.cfg.use_domain_sync_loop
+            && let Some(ported) = &self.inner.ported
+        {
+            ported.notify_mdl_check();
+        }
     }
 
     /// Wait until statements can use synced mode (or `timeout` passes).
@@ -1137,7 +1153,8 @@ impl Inner {
                     .await;
                 let probe_schema = !self.cfg.use_domain_sync_loop
                     && self.upgrade_guard.needs_schema_recovery_probe();
-                let probe_mdl = self.upgrade_guard.has_mdl_refusal();
+                let probe_mdl =
+                    !self.cfg.use_domain_sync_loop && self.upgrade_guard.has_mdl_refusal();
                 backoff.on_refused(tokio::time::Instant::now(), probe_schema || probe_mdl);
             } else {
                 backoff.on_non_refused(tokio::time::Instant::now());
@@ -1162,7 +1179,8 @@ impl Inner {
             if refused {
                 let probe_schema = !self.cfg.use_domain_sync_loop
                     && self.upgrade_guard.needs_schema_recovery_probe();
-                let probe_mdl = self.upgrade_guard.has_mdl_refusal();
+                let probe_mdl =
+                    !self.cfg.use_domain_sync_loop && self.upgrade_guard.has_mdl_refusal();
                 if self.registry.is_registered()
                     || (self.upgrade_guard.refusal_generation() != handled_refusal_gen
                         && self.upgrade_guard.refusal_generation() != 0)
@@ -1193,8 +1211,8 @@ impl Inner {
                                 .await;
                             let still_refused = self.upgrade_guard.is_refused();
                             let still_need = still_refused
-                                && ((!self.cfg.use_domain_sync_loop
-                                    && self.upgrade_guard.needs_schema_recovery_probe())
+                                && !self.cfg.use_domain_sync_loop
+                                && (self.upgrade_guard.needs_schema_recovery_probe()
                                     || self.upgrade_guard.has_mdl_refusal());
                             backoff.on_probe_finished(
                                 tokio::time::Instant::now(),
@@ -1300,20 +1318,27 @@ impl Inner {
                     }
                     self.registry
                         .lease_renewed(epoch, started + self.cfg.lease_ttl);
-                }
-                match self.read_mdl_jobs().await {
-                    Ok(j) => jobs = j,
-                    Err(e) => {
-                        let err_str = e.to_string();
-                        tidb_base::log_warn!(
-                            "reading mysql.tidb_mdl_info failed",
-                            "error" => err_str.as_str(),
-                        );
-                        if self.upgrade_guard.is_refused() {
-                            self.revoke_and_deregister_for_refusal(&mut handled_refusal_gen)
-                                .await;
+                    // Rule 11 single owner: `Domain::mdl_check_loop` exclusively reads
+                    // `mysql.tidb_mdl_info` and reports `/tidb/ddl/all_schema_by_job_versions`.
+                    // Wake it immediately after PoC Registry's reload so parity-held jobs proceed.
+                    if let Some(ported) = &self.ported {
+                        ported.notify_mdl_check();
+                    }
+                } else {
+                    match self.read_mdl_jobs().await {
+                        Ok(j) => jobs = j,
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            tidb_base::log_warn!(
+                                "reading mysql.tidb_mdl_info failed",
+                                "error" => err_str.as_str(),
+                            );
+                            if self.upgrade_guard.is_refused() {
+                                self.revoke_and_deregister_for_refusal(&mut handled_refusal_gen)
+                                    .await;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
             }
@@ -1359,7 +1384,12 @@ impl Inner {
                     }
                 }
             }
-            let (still_pending, report_ok) = self.report(&jobs, &mut reported).await;
+            let (still_pending, report_ok) = if self.cfg.use_domain_sync_loop {
+                // Rule 11 single owner: suppress PoC `report()` when `Domain` owns MDL loop.
+                (false, true)
+            } else {
+                self.report(&jobs, &mut reported).await
+            };
             pending = still_pending || self_pending;
             if full && ok && report_ok {
                 self.registry.cycle_completed(started);
@@ -2181,6 +2211,50 @@ fn validate_poc_mdl_table_schema(tbl: &tidb_meta::model::TableInfo) -> Result<()
 /// in-flight PoC statement is still executing on a schema version `< ver`.
 fn domain_self_version_gate_ready(stalled: bool, registry: &Registry, ver: i64) -> bool {
     !stalled && registry.loaded_version().is_some_and(|lv| lv >= ver) && registry.drained_below(ver)
+}
+
+/// Phase 2 dual-stack MDL filter for `--schema-sync-engine=domain`:
+/// 1. Withholds jobs if the PoC sync loop is stalled or PoC `Registry` has not yet loaded
+///    `job.version` (version parity across all active schema consumers).
+/// 2. Withholds jobs held back by in-flight synced PoC statements (`Registry::entries`) or
+///    active PoC explicit read-only transactions (`Registry::txn_locks`, `#549` #1).
+fn filter_dual_stack_mdl_jobs(
+    stalled: bool,
+    registry: &Registry,
+    jobs_ver_map: &mut HashMap<i64, i64>,
+    jobs_ids_map: &HashMap<i64, String>,
+) {
+    if jobs_ver_map.is_empty() {
+        return;
+    }
+    if stalled {
+        jobs_ver_map.clear();
+        return;
+    }
+    let Some(poc_loaded) = registry.loaded_version() else {
+        jobs_ver_map.clear();
+        return;
+    };
+    jobs_ver_map.retain(|_, &mut ver| poc_loaded >= ver);
+    if jobs_ver_map.is_empty() {
+        return;
+    }
+    let ordered: Vec<MdlJob> = jobs_ver_map
+        .iter()
+        .map(|(&job_id, &version)| MdlJob {
+            job_id,
+            version,
+            table_ids: jobs_ids_map
+                .get(&job_id)
+                .map_or_else(Vec::new, |s| MdlJob::parse_table_ids(s)),
+        })
+        .collect();
+    let ready = registry.jobs_ready(&ordered);
+    for (job, is_ready) in ordered.into_iter().zip(ready) {
+        if !is_ready {
+            jobs_ver_map.remove(&job.job_id);
+        }
+    }
 }
 
 /// Whether `SchemaSync` builds `tidb_domain::Domain` (either for the new stack or for
@@ -3051,6 +3125,7 @@ mod tests {
         pub struct RecordedEtcdState {
             pub kvs: BTreeMap<String, (String, Option<i64>)>,
             pub put_keys: Vec<String>,
+            pub put_mono_keys: Vec<String>,
             pub watch_keys: Vec<String>,
             pub sessions_created: usize,
             pub revoked_leases: Vec<i64>,
@@ -3224,6 +3299,7 @@ mod tests {
                 Box::pin(async move {
                     let mut st = self.state.lock();
                     st.put_keys.push(key.clone());
+                    st.put_mono_keys.push(key.clone());
                     st.kvs.insert(key, (val_str, lease));
                     Ok(true)
                 })
@@ -3316,6 +3392,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn schema_sync_engine_poc_vs_domain_single_ownership() {
+        let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.lock().await;
+        let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst);
+        struct RestoreMdl(bool);
+        impl Drop for RestoreMdl {
+            fn drop(&mut self) {
+                tidb_sessionctx::variable::tidb_vars::EnableMDL.store(self.0, Ordering::SeqCst);
+            }
+        }
+        let _restore_mdl = RestoreMdl(prev_mdl);
         use test_support::{RecordedEtcd, StorageSyncKv, SwappableStorage, build_snap};
         use tidb_domain::infosync::EtcdBackend;
         use tidb_kv::kv::Storage;
@@ -3538,6 +3623,318 @@ mod tests {
             }
             assert_eq!(st.revoked_leases.len(), 3);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn domain_mdl_loop_single_owner_and_dual_stack_withhold_release() {
+        use test_support::{MemSnap, Pairs, RecordedEtcd, StorageSyncKv, SwappableStorage};
+        use tidb_base::mysql::{PriKeyFlag, TypeLonglong, TypeString};
+        use tidb_domain::infosync::EtcdBackend;
+        use tidb_infoschema::meta;
+        use tidb_infoschema::structure::new_structure;
+        use tidb_kv::key::{Handle, IntHandle};
+        use tidb_kv::kv::Storage;
+        use tidb_model::{
+            ActionCreateTable, ColumnInfo, DBInfo, SchemaDiff, StatePublic, TableInfo,
+        };
+        use tidb_parser::model::CIStr;
+        use tidb_parser::types::FieldType;
+        use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+        use tidb_tablecodec::rowcodec::Encoder;
+        use tidb_tablecodec::tablecodec as tc;
+        use tidb_types::datum::Datum;
+
+        let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.lock().await;
+        let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst);
+        struct RestoreMdl(bool);
+        impl Drop for RestoreMdl {
+            fn drop(&mut self) {
+                tidb_sessionctx::variable::tidb_vars::EnableMDL.store(self.0, Ordering::SeqCst);
+            }
+        }
+        let _restore_mdl = RestoreMdl(prev_mdl);
+
+        struct BlockerSm(parking_lot::Mutex<bool>);
+        impl SessionManager for BlockerSm {
+            fn show_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
+                HashMap::new()
+            }
+            fn get_process_info(&self, _: u64) -> Option<Arc<ProcessInfo>> {
+                None
+            }
+            fn kill(&self, _: u64, _: bool, _: bool, _: bool) {}
+            fn kill_all_connections(&self) {}
+            fn server_id(&self) -> u64 {
+                1
+            }
+            fn check_old_running_txn(
+                &self,
+                jobs_ver_map: &mut HashMap<i64, i64>,
+                jobs_ids_map: &HashMap<i64, String>,
+            ) {
+                if *self.0.lock() {
+                    jobs_ver_map.retain(|&jid, _| {
+                        !jobs_ids_map
+                            .get(&jid)
+                            .is_some_and(|s| s.split(',').any(|p| p.trim() == "10"))
+                    });
+                }
+            }
+        }
+
+        let col = |id: i64, name: &str, tp: u8, pk: bool| {
+            let mut ft = FieldType::new(tp);
+            if pk {
+                ft.set_flag(PriKeyFlag);
+            }
+            Arc::new(ColumnInfo {
+                id,
+                name: CIStr::new(name),
+                offset: (id - 1) as isize,
+                field_type: ft,
+                state: StatePublic,
+                ..Default::default()
+            })
+        };
+        let s = new_structure(Arc::new(MemSnap(Pairs::new())), b"m");
+        let mut pairs = Pairs::new();
+        let mysql_db = DBInfo {
+            id: 1,
+            name: CIStr::new("mysql"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let test_db = DBInfo {
+            id: 2,
+            name: CIStr::new("test"),
+            charset: "utf8mb4".into(),
+            collate: "utf8mb4_bin".into(),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let ddl_job_tbl = TableInfo {
+            id: 51,
+            name: CIStr::new("tidb_ddl_job"),
+            columns: Some(vec![col(1, "job_id", TypeLonglong, true)]),
+            pk_is_handle: true,
+            state: StatePublic,
+            version: 1,
+            max_column_id: 1,
+            ..Default::default()
+        };
+        let mdl_info_tbl = TableInfo {
+            id: 52,
+            name: CIStr::new("tidb_mdl_info"),
+            columns: Some(vec![
+                col(1, "job_id", TypeLonglong, true),
+                col(2, "version", TypeLonglong, false),
+                col(3, "table_ids", TypeString, false),
+            ]),
+            pk_is_handle: true,
+            state: StatePublic,
+            version: 1,
+            max_column_id: 3,
+            ..Default::default()
+        };
+        pairs.insert(
+            s.encode_hash_data_key(b"DBs", &meta::db_key_of(1)),
+            mysql_db.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(
+            s.encode_hash_data_key(b"DBs", &meta::db_key_of(2)),
+            test_db.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(1), &meta::table_key_of(51)),
+            ddl_job_tbl.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(1), &meta::table_key_of(52)),
+            mdl_info_tbl.marshal_json().unwrap().into_bytes(),
+        );
+        let t1_tbl = TableInfo {
+            id: 10,
+            name: CIStr::new("t1"),
+            columns: Some(vec![col(1, "id", TypeLonglong, true)]),
+            pk_is_handle: true,
+            state: StatePublic,
+            version: 1,
+            max_column_id: 1,
+            ..Default::default()
+        };
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(2), &meta::table_key_of(10)),
+            t1_tbl.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(s.encode_string_data_key(b"SchemaVersionKey"), b"1".to_vec());
+        pairs.insert(s.encode_string_data_key(b"metadataLock"), b"1".to_vec());
+        let diff = SchemaDiff {
+            version: 1,
+            type_: ActionCreateTable,
+            schema_id: 2,
+            table_id: 10,
+            ..Default::default()
+        };
+        pairs.insert(
+            s.encode_string_data_key(b"Diff:1"),
+            diff.marshal_json().unwrap().into_bytes(),
+        );
+
+        let store = Arc::new(SwappableStorage::new(Arc::new(MemSnap(pairs.clone()))));
+        let kv: Arc<dyn SyncKvBackend> = Arc::new(StorageSyncKv::new(Arc::clone(&store)));
+        let etcd = RecordedEtcd::new();
+        let sm = Arc::new(BlockerSm(parking_lot::Mutex::new(true)));
+        let info = ServerInfo::new("127.0.0.1".to_owned(), 4010, 10090);
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            info.clone(),
+            DagContext::select_utc(),
+        );
+        cfg.ported_domain = true;
+        cfg.use_domain_sync_loop = true;
+        cfg.tick = Duration::from_millis(25);
+        cfg.mdl_recheck = Duration::from_millis(10);
+        cfg.limits.schema_lease = Duration::from_secs(15);
+        cfg.limits.max_staleness = Duration::from_secs(15);
+        cfg.session_mgr = Some(Arc::clone(&sm) as Arc<dyn SessionManager>);
+
+        let sync = SchemaSync::start_with_backends_inner(
+            kv,
+            Arc::clone(&store) as Arc<dyn Storage>,
+            None,
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            cfg,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("domain sync starts");
+        assert!(sync.wait_admissible(Duration::from_secs(5)).await);
+
+        let dom = sync.ported_domain().expect("ported domain present");
+        dom.set_mdl_check_duration(Duration::from_millis(15));
+        dom.min_job_id_refresher()
+            .set_refresh_interval(Duration::from_millis(20));
+
+        // Open a PoC explicit read-only transaction at v1 holding table 20 before DDL lands;
+        // job 10 (table 10) is held by BlockerSm.
+        let poc_txn_guard = sync.registry().register_txn_mdl();
+        poc_txn_guard.lock_table(20, 1);
+
+        // Advance schema to v2 and insert pending MDL rows for jobs 10 & 11 at version 2.
+        pairs.insert(s.encode_string_data_key(b"SchemaVersionKey"), b"2".to_vec());
+        let diff2 = SchemaDiff {
+            version: 2,
+            type_: ActionCreateTable,
+            schema_id: 2,
+            table_id: 10,
+            ..Default::default()
+        };
+        pairs.insert(
+            s.encode_string_data_key(b"Diff:2"),
+            diff2.marshal_json().unwrap().into_bytes(),
+        );
+        pairs.insert(
+            tc::encode_row_key_with_handle(51, &Handle::Int(IntHandle(10))).0,
+            Vec::new(),
+        );
+        for (jid, tbl_ids) in [(10i64, "10"), (11i64, "20")] {
+            let mut d_ver = Datum::default();
+            d_ver.set_int64(2);
+            let mut d_tbls = Datum::default();
+            d_tbls.set_string(tbl_ids.as_bytes().to_vec(), "utf8mb4_bin".to_owned());
+            let mut enc = Encoder::default();
+            enc.enable = true;
+            let val =
+                tc::encode_row(None, &[d_ver, d_tbls], &[2, 3], None, Some(&mut enc)).unwrap();
+            pairs.insert(
+                tc::encode_row_key_with_handle(52, &Handle::Int(IntHandle(jid))).0,
+                val,
+            );
+        }
+        *store.snap.write() = Arc::new(MemSnap(pairs));
+        dom.reload().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if sync.registry().loaded_version() == Some(2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sync.registry().loaded_version(), Some(2));
+        dom.refresh_mdl_check_table_info().await;
+        dom.notify_mdl_check();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let job10_key = keys::job_schema_version(10, &info.ddl_id);
+        let job11_key = keys::job_schema_version(11, &info.ddl_id);
+        {
+            let st = etcd.state.lock();
+            assert!(
+                !st.kvs.contains_key(&job10_key),
+                "SessionManager blocker must withhold job 10"
+            );
+            assert!(
+                !st.kvs.contains_key(&job11_key),
+                "PoC TxnMdlGuard must withhold job 11"
+            );
+            assert_eq!(
+                sync.registry().stats().mdl_reports,
+                0,
+                "SchemaSync::report must be suppressed in domain mode"
+            );
+        }
+
+        // Release SessionManager blocker -> ONLY job 10 is written ONCE by Domain::mdl_check_loop.
+        *sm.0.lock() = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if etcd.state.lock().kvs.contains_key(&job10_key) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        {
+            let st = etcd.state.lock();
+            assert_eq!(
+                st.put_mono_keys.iter().filter(|k| *k == &job10_key).count(),
+                1,
+                "Domain::mdl_check_loop must write job 10 exactly once"
+            );
+            assert!(
+                !st.kvs.contains_key(&job11_key),
+                "job 11 must remain withheld while PoC TxnMdlGuard stays open"
+            );
+        }
+
+        // Drop PoC TxnMdlGuard -> job 11 is written ONCE by Domain::mdl_check_loop.
+        drop(poc_txn_guard);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if etcd.state.lock().kvs.contains_key(&job11_key) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        {
+            let st = etcd.state.lock();
+            assert_eq!(
+                st.put_mono_keys.iter().filter(|k| *k == &job11_key).count(),
+                1,
+                "Domain::mdl_check_loop must write job 11 exactly once"
+            );
+            assert_eq!(
+                sync.registry().stats().mdl_reports,
+                0,
+                "legacy SchemaSync::report must remain completely suppressed in domain mode"
+            );
+        }
+
+        sync.shutdown().await;
     }
 
     #[test]

@@ -35,6 +35,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 use poc_domain::Admission;
@@ -42,6 +43,7 @@ use poc_domain::ResultCheck;
 use poc_domain::SchemaSync;
 use poc_domain::StartTsGuard;
 use poc_domain::StmtGuard;
+use poc_domain::TxnMdlGuard;
 use poc_executor::ExecContext;
 use poc_kv::KvClient;
 use tidb_base::contextutil::SQLWarn;
@@ -66,7 +68,9 @@ use tidb_mysql_protocol::Value;
 use tidb_mysql_protocol::constants::collation;
 use tidb_planner::core::common_plans::SimpleKillStmt;
 use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
-use tidb_sessionctx::session_mgr::{OOMAlarmVariablesInfo, ProcessInfo, SessionManager};
+use tidb_sessionctx::session_mgr::{
+    OOMAlarmVariablesInfo, ProcessInfo, SessionManager, SessionMdlState,
+};
 use tidb_sql::Lowered;
 use tidb_sql::PlanContext;
 use tidb_sql::Statement;
@@ -320,10 +324,12 @@ impl Factory {
             redact_sql: tidb_base::errors::redact_log_enabled_load().to_owned(),
             ..ProcessInfo::default()
         })));
+        let poc_live_mdl = Arc::new(parking_lot::Mutex::new(SessionMdlState::default()));
         let state = PocState {
             shared: self.shared.clone(),
             session_mgr: self.session_mgr.clone(),
             ctrl: Arc::clone(&ctrl),
+            poc_live_mdl: Arc::clone(&poc_live_mdl),
             current_db: None,
             conn_db: None,
             raw_user: info.user.clone(),
@@ -417,8 +423,11 @@ impl Factory {
             let mut r = Router::new(self.new_stack, new, &state.poc_values());
             r.set_connection_id(state.connection_id);
             r.set_upgrade_guard(self.effective_upgrade_guard());
+            *ctrl.live_mdl_slots.write() =
+                vec![poc_live_mdl, r.new_stack().session().vars().live_mdl_slot()];
             Some(Box::new(r))
         } else {
+            *ctrl.live_mdl_slots.write() = vec![poc_live_mdl];
             None
         };
         Ok(Session { state, router })
@@ -427,6 +436,7 @@ impl Factory {
 
 impl Drop for PocState {
     fn drop(&mut self) {
+        drop(self.txn.take());
         router::trace::forget(self.connection_id);
     }
 }
@@ -488,6 +498,9 @@ struct PocState {
     shared: Arc<Shared>,
     session_mgr: Option<Arc<ServerSessionManager>>,
     ctrl: Arc<ConnControl>,
+    /// Live MDL state slot for PoC explicit read-only transactions (`#549` #1),
+    /// exposed via `ctrl.live_mdl_slots` to `ServerSessionManager::check_old_running_txn`.
+    poc_live_mdl: Arc<parking_lot::Mutex<SessionMdlState>>,
     /// Current database as given to `USE` (Go `CurrentDB`).
     current_db: Option<String>,
     /// The connection's database (Go `clientConn.dbname`): set only by the handshake and
@@ -1038,6 +1051,17 @@ impl PocState {
             .and_then(|s| s.min_start_ts_tracker().register(start_ts))
     }
 
+    fn register_txn_mdl(&self) -> Option<TxnMdlGuard> {
+        self.shared
+            .sync
+            .as_ref()
+            .map(|s| s.registry().register_txn_mdl())
+    }
+
+    fn enable_mdl(&self) -> bool {
+        tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst)
+    }
+
     /// A start timestamp and the schema visible at it.
     async fn begin_read(&mut self) -> Result<(u64, Arc<InfoSchema>), SqlError> {
         let ts = self.shared.kv.current_ts().await.map_err(kv_error)?;
@@ -1273,15 +1297,18 @@ impl PocState {
             let vars = self.default_session()?.vars();
             let mode = txn::lazy_txn_mode(&vars.txn_mode);
             let isolation = vars.isolation_level_for_new_txn();
-            self.txn = Some(PocTxn::new(
-                mode,
-                &isolation,
-                read_ts,
-                created,
-                stmt_guard.take(),
-            ));
+            let mdl_guard = self.register_txn_mdl();
+            let enable_mdl = self.enable_mdl();
+            self.txn = Some(
+                PocTxn::new(mode, &isolation, read_ts, created, stmt_guard.take()).with_mdl(
+                    enable_mdl,
+                    Arc::clone(&self.poc_live_mdl),
+                    mdl_guard,
+                ),
+            );
         }
         if let Some(t) = &mut self.txn {
+            t.lock_table(plan.table.id, is.version());
             t.read_with(read_ts, &is);
         }
         drop(stmt_guard);
@@ -1341,7 +1368,15 @@ impl PocState {
         self.check_killed()?;
         self.timer.mark(Phase::Tso);
         let ts_guard = self.track_start_ts(start_ts);
-        self.txn = Some(PocTxn::new(&mode, &isolation, start_ts, created, ts_guard));
+        let mdl_guard = self.register_txn_mdl();
+        let enable_mdl = self.enable_mdl();
+        self.txn = Some(
+            PocTxn::new(&mode, &isolation, start_ts, created, ts_guard).with_mdl(
+                enable_mdl,
+                Arc::clone(&self.poc_live_mdl),
+                mdl_guard,
+            ),
+        );
         Ok(())
     }
 
@@ -1524,6 +1559,9 @@ impl PocState {
             self.check_killed()?;
             let _ts_guard = self.track_start_ts(start_ts);
             let plan = self.plan(sel, &is, params)?;
+            if let Some(t) = &self.txn {
+                t.lock_table(plan.table.id, is.version());
+            }
             self.timer.set_kind(Kind::of(&plan));
             self.timer.mark(Phase::Plan);
             let rows = self.read_source(&plan, &is, start_ts).await?;
@@ -1646,6 +1684,9 @@ impl PocState {
         self.check_killed()?;
         self.timer.mark(Phase::Schema);
         let plan = self.plan(sel, &is, params)?;
+        if let Some(t) = &self.txn {
+            t.lock_table(plan.table.id, is.version());
+        }
         self.timer.set_kind(Kind::of(&plan));
         self.timer.mark(Phase::Plan);
         let rows = self.read_source(&plan, &is, start_ts).await?;
@@ -2814,6 +2855,9 @@ impl PocState {
                         sel,
                         &is,
                     )?;
+                }
+                if let Some(t) = &self.txn {
+                    t.lock_table(plan.table.id, is.version());
                 }
                 columns = plan.columns;
                 for c in &mut columns {
@@ -5466,6 +5510,90 @@ mod kill_and_guard_tests {
             "8176 from SqlKiller must carry real conn_id, got: {killer_8176}"
         );
         ctrl.killer.reset();
+    }
+
+    #[test]
+    fn poc_txn_mdl_tracking_blocks_and_releases_on_end_or_drop() {
+        let mgr = ServerSessionManager::new_standalone();
+        let ctrl = mgr.register_new_conn();
+        let poc_live_mdl = Arc::new(parking_lot::Mutex::new(SessionMdlState::default()));
+        ctrl.live_mdl_slots.write().push(Arc::clone(&poc_live_mdl));
+
+        let reg = poc_domain::Registry::new(poc_domain::Limits::default());
+        let job_defs = [
+            poc_domain::MdlJob {
+                job_id: 1,
+                version: 6,
+                table_ids: vec![110],
+            },
+            poc_domain::MdlJob {
+                job_id: 2,
+                version: 5,
+                table_ids: vec![110],
+            },
+            poc_domain::MdlJob {
+                job_id: 3,
+                version: 6,
+                table_ids: vec![200],
+            },
+        ];
+        let job_ver_base: HashMap<i64, i64> = [(1, 6), (2, 5), (3, 6)].into_iter().collect();
+        let job_ids_map: HashMap<i64, String> = [
+            (1, "110".to_owned()),
+            (2, "110".to_owned()),
+            (3, "200".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+
+        // 1. Open explicit PoC read-only txn with EnableMDL=true (#549 #1): locks oldest schema_ver per table.
+        let t1 = PocTxn::new("PESSIMISTIC", "REPEATABLE-READ", 100, Instant::now(), None).with_mdl(
+            true,
+            Arc::clone(&poc_live_mdl),
+            Some(reg.register_txn_mdl()),
+        );
+        t1.lock_table(110, 5);
+        t1.lock_table(110, 7); // keeps oldest version 5
+
+        let mut check_sm = job_ver_base.clone();
+        mgr.check_old_running_txn(&mut check_sm, &job_ids_map);
+        assert_eq!(check_sm, HashMap::from([(2, 5), (3, 6)]));
+        assert_eq!(reg.jobs_ready(&job_defs), vec![false, true, true]);
+
+        // COMMIT ends PocTxn -> drops live slot + Registry TxnMdlGuard immediately.
+        t1.end(TxnEnd::Commit);
+        let mut check_after_commit = job_ver_base.clone();
+        mgr.check_old_running_txn(&mut check_after_commit, &job_ids_map);
+        assert_eq!(check_after_commit, job_ver_base);
+        assert_eq!(reg.jobs_ready(&job_defs), vec![true, true, true]);
+
+        // 2. Dropping PocTxn directly (e.g. reset_connection / close) also releases immediately.
+        let t2 = PocTxn::new("OPTIMISTIC", "REPEATABLE-READ", 200, Instant::now(), None).with_mdl(
+            true,
+            Arc::clone(&poc_live_mdl),
+            Some(reg.register_txn_mdl()),
+        );
+        t2.lock_table(110, 4);
+        assert_eq!(reg.jobs_ready(&job_defs), vec![false, false, true]);
+        drop(t2);
+        let mut check_after_drop = job_ver_base.clone();
+        mgr.check_old_running_txn(&mut check_after_drop, &job_ids_map);
+        assert_eq!(check_after_drop, job_ver_base);
+        assert_eq!(reg.jobs_ready(&job_defs), vec![true, true, true]);
+
+        // 3. When EnableMDL=false at txn start, no MDL table locks are recorded.
+        let t_off = PocTxn::new("OPTIMISTIC", "REPEATABLE-READ", 300, Instant::now(), None)
+            .with_mdl(
+                false,
+                Arc::clone(&poc_live_mdl),
+                Some(reg.register_txn_mdl()),
+            );
+        t_off.lock_table(110, 1);
+        let mut check_off = job_ver_base.clone();
+        mgr.check_old_running_txn(&mut check_off, &job_ids_map);
+        assert_eq!(check_off, job_ver_base);
+        assert_eq!(reg.jobs_ready(&job_defs), vec![true, true, true]);
+        drop(t_off);
     }
 
     #[test]

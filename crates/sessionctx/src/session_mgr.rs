@@ -257,8 +257,19 @@ pub trait InternalSession: Send + Sync {
     fn start_ts(&self) -> u64;
 }
 
+/// Live session metadata-lock snapshot shared with [`SessionManager`] so background MDL checks
+/// (`check_old_running_txn`) inspect active locks without blocking on async session locks.
+// glue: N0 snapshot of session vars/txn MDL state for SessionManager::check_old_running_txn
+#[derive(Clone, Debug, Default)]
+pub struct SessionMdlState {
+    pub in_restricted_sql: bool,
+    pub start_ts: u64,
+    pub create_time: Option<SystemTime>,
+    pub related_table_for_mdl: Option<crate::variable::session_state::RelatedTableForMDL>,
+}
+
 /// Session management interface used by `KILL`, `max_execution_time`, `ServerMemoryLimit`,
-/// and `ExpensiveQuery` monitoring (`N0` interface inversion at rank 7).
+/// `ExpensiveQuery` monitoring, and MDL checks (`N0` interface inversion at rank 7).
 // go-part: SessionManager L2 (omits TLS/DDL helpers not yet wired here)
 pub trait SessionManager: Send + Sync {
     // glue: interface method util.SessionManager.ShowProcessList
@@ -318,6 +329,16 @@ pub trait SessionManager: Send + Sync {
     // glue: interface method util.SessionManager.GetInternalSessionStartTSList
     fn get_internal_session_start_ts_list(&self) -> Vec<u64> {
         Vec::new()
+    }
+
+    /// Filters `jobs_ver_map`, deleting any DDL job blocked by an active session transaction
+    /// holding an older schema version on one of its tables in `jobs_ids_map`.
+    // glue: interface method util.SessionManager.CheckOldRunningTxn
+    fn check_old_running_txn(
+        &self,
+        _jobs_ver_map: &mut HashMap<i64, i64>,
+        _jobs_ids_map: &HashMap<i64, String>,
+    ) {
     }
 }
 

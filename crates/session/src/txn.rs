@@ -384,6 +384,7 @@ impl LazyTxn {
                 tidb_base::log_warn!("active transaction fail", "error" => &err);
                 self.cleanup();
                 vars.state.txn_ctx.start_ts = 0;
+                vars.sync_live_mdl();
                 return Err(err);
             }
         }

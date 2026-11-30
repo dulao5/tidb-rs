@@ -21,7 +21,7 @@ use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;
-use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
+use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 
 use crate::column::Info;
@@ -329,6 +329,12 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx process_info_slot accessor for ConnControl registration
     fn process_info_slot(&self) -> Arc<ArcSwapOption<ProcessInfo>> {
         Arc::new(ArcSwapOption::empty())
+    }
+
+    /// Returns the session's live MDL state slots shared with `ServerSessionManager`.
+    // glue: QueryCtx live_mdl_slots accessor for ConnControl registration
+    fn live_mdl_slots(&self) -> Vec<Arc<parking_lot::Mutex<SessionMdlState>>> {
+        Vec::new()
     }
 
     /// Advises `ClientConn::handle_query` on the next action after a statement error

@@ -24,9 +24,12 @@
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use poc_domain::StartTsGuard;
+use parking_lot::Mutex;
+use poc_domain::{StartTsGuard, TxnMdlGuard};
 use tidb_meta::InfoSchema;
 pub(crate) use tidb_metrics::TxnEnd;
+use tidb_sessionctx::session_mgr::SessionMdlState;
+use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
 
 /// Go's `ast.Pessimistic` (the value `tidb_txn_mode` and `BEGIN PESSIMISTIC` give).
 const PESSIMISTIC: &str = "PESSIMISTIC";
@@ -93,7 +96,6 @@ pub(crate) fn begin_txn_mode<'a>(begin_mode: &'a str, tidb_txn_mode: &'a str) ->
 
 /// A transaction of the prototype session, from its activation (the start ts was taken: Go's
 /// `txn.Valid()` and `InTxn`) to its end.
-#[derive(Debug)]
 pub(crate) struct PocTxn {
     rule: ReadTsRule,
     /// `TxnCtx.IsPessimistic`: the `txn_mode` label of the transaction metrics.
@@ -111,6 +113,36 @@ pub(crate) struct PocTxn {
     /// Keeps `start_ts` registered in [`poc_domain::MinStartTsTracker`] while this
     /// transaction is open; unregistered automatically on drop in every exit path.
     _ts_guard: Option<StartTsGuard>,
+    /// Snapshot of `EnableMDL` when this transaction started (`TxnCtx.EnableMDL`).
+    enable_mdl: bool,
+    /// Accessed `(table_id -> oldest_schema_ver)` held by this transaction until it ends (`#549` #1).
+    related_tables: Option<RelatedTableForMDL>,
+    /// Live session MDL state slot registered in `ConnControl::live_mdl_slots`.
+    poc_live_mdl: Option<Arc<Mutex<SessionMdlState>>>,
+    /// Keeps `(table_id -> oldest_schema_ver)` registered in `poc_domain::Registry`; cleared on drop.
+    mdl_guard: Option<TxnMdlGuard>,
+}
+
+impl std::fmt::Debug for PocTxn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PocTxn")
+            .field("rule", &self.rule)
+            .field("pessimistic", &self.pessimistic)
+            .field("start_ts", &self.start_ts)
+            .field("enable_mdl", &self.enable_mdl)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PocTxn {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.poc_live_mdl {
+            let mut st = slot.lock();
+            st.start_ts = 0;
+            st.create_time = None;
+            st.related_table_for_mdl = None;
+        }
+    }
 }
 
 impl PocTxn {
@@ -132,6 +164,47 @@ impl PocTxn {
             create_time: SystemTime::now(),
             start_schema: None,
             _ts_guard: ts_guard,
+            enable_mdl: false,
+            related_tables: None,
+            poc_live_mdl: None,
+            mdl_guard: None,
+        }
+    }
+
+    /// Attaches live MDL state tracking (`ConnControl::live_mdl_slots` + `poc_domain::Registry`)
+    /// to this explicit/autocommit-0 transaction (`#549` #1).
+    pub(crate) fn with_mdl(
+        mut self,
+        enable_mdl: bool,
+        live_mdl: Arc<Mutex<SessionMdlState>>,
+        mdl_guard: Option<TxnMdlGuard>,
+    ) -> Self {
+        self.enable_mdl = enable_mdl;
+        let rel = enable_mdl.then(RelatedTableForMDL::default);
+        {
+            let mut st = live_mdl.lock();
+            st.in_restricted_sql = false;
+            st.start_ts = self.start_ts;
+            st.create_time = Some(self.create_time);
+            st.related_table_for_mdl = rel.clone();
+        }
+        self.related_tables = rel;
+        self.poc_live_mdl = Some(live_mdl);
+        self.mdl_guard = mdl_guard;
+        self
+    }
+
+    /// Records `table_id` locked at `schema_ver` for the duration of this transaction (`#549` #1),
+    /// retaining the oldest observed schema version per table (Go `Preprocess` `RelatedTableForMDL`).
+    pub(crate) fn lock_table(&self, table_id: i64, schema_ver: i64) {
+        if !self.enable_mdl || schema_ver <= 0 {
+            return;
+        }
+        if let Some(rel) = &self.related_tables {
+            rel.0.lock().entry(table_id).or_insert(schema_ver);
+        }
+        if let Some(guard) = &self.mdl_guard {
+            guard.lock_table(table_id, schema_ver);
         }
     }
 

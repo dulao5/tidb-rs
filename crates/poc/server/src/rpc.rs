@@ -940,6 +940,7 @@ mod tests {
             listen_host: format!("127.0.0.1:{status_port}"),
             session_mgr: Some(Arc::clone(&mgr)),
             label_updater: None,
+            upgrade_guard: None,
         };
         let status_task = tokio::spawn(async move {
             crate::status::serve(listener, info, async move {

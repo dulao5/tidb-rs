@@ -858,6 +858,7 @@ mod tests {
     #[test]
     fn syncs_enable_mdl_from_global_variables() {
         let _guard = SYSVAR_TEST_LOCK.lock();
+        let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.blocking_lock();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -906,6 +907,7 @@ mod tests {
     #[test]
     fn refuses_enable_mdl_switch_while_ddl_jobs_are_running() {
         let _guard = SYSVAR_TEST_LOCK.lock();
+        let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.blocking_lock();
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -1046,6 +1048,7 @@ mod tests {
     #[test]
     fn initial_load_honors_meta_mdl_and_guards_mismatch_during_ddl() {
         let _guard = SYSVAR_TEST_LOCK.lock();
+        let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.blocking_lock();
         let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst);
 
         // Starting on an MDL=OFF cluster while a DDL job is running must adopt meta_mdl=false.

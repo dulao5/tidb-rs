@@ -448,7 +448,8 @@ fn sbtest_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
 /// The real new session, with an InfoSchema that has `test.sbtest1`.
 fn real(mode: NewStackMode, poc: &FakePoc) -> Router {
     // `tidb_enable_metadata_lock` on, as on a cluster (Go's default).
-    tidb_session::session::init_mdl_variable();
+    tidb_sessionctx::variable::tidb_vars::EnableMDL
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut new = NewSession::new(None, None, None, compiled_defaults_cache());
     new.session_mut()
         .set_domain_info_schema(sbtest_info_schema());
@@ -3251,7 +3252,8 @@ fn decode_binary_rows(resp: Response) -> (Vec<ColumnDef>, Vec<Vec<Option<String>
 /// `1193`, `8136`).
 #[test]
 fn new_stack_serves_system_variables_and_connect_queries() {
-    tidb_session::session::init_mdl_variable();
+    tidb_sessionctx::variable::tidb_vars::EnableMDL
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let cache = cluster_cache(&[
         ("sql_mode", "STRICT_TRANS_TABLES"),
         ("time_zone", "+02:00"),
@@ -3479,7 +3481,8 @@ fn set_default_before_globals_loaded_resolves_without_divergence() {
 /// resetting `ROW_COUNT()`, active `Engine` (for `SHOW WARNINGS`), or accumulated warnings.
 #[test]
 fn parse_error_preserves_last_stmt_and_appends_error() {
-    tidb_session::session::init_mdl_variable();
+    tidb_sessionctx::variable::tidb_vars::EnableMDL
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let cache = compiled_defaults_cache();
     let mut p = poc();
     p.show_warnings_enabled = true;
@@ -3622,7 +3625,8 @@ fn router_refuses_all_entry_points_with_1105_when_upgrade_guard_refused() {
 
 #[test]
 fn router_surfaces_l3_1105_on_incompatible_table_while_allowing_other_tables() {
-    tidb_session::session::init_mdl_variable();
+    tidb_sessionctx::variable::tidb_vars::EnableMDL
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let cache = compiled_defaults_cache();
     let mut p = poc();
 

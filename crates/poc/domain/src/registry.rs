@@ -205,6 +205,8 @@ struct State {
     /// longer return results, and no longer hold back MDL reports.
     epoch: u64,
     entries: HashMap<u64, Entry>,
+    /// Active explicit/autocommit-0 read-only transaction table locks (`txn_id -> {table_id -> oldest schema_ver}`), `#549` #1.
+    txn_locks: HashMap<u64, HashMap<i64, i64>>,
     next_id: u64,
     /// The ported domain's (the new stack's) last reload failed, and none has succeeded
     /// since.
@@ -258,6 +260,33 @@ pub struct StmtGuard {
     epoch: u64,
     /// Version of the schema the statement uses.
     version: i64,
+}
+
+/// Registry entry of an open explicit read-only transaction holding metadata locks across statements
+/// (`BEGIN` / `START TRANSACTION` / lazy `autocommit = 0`, `#549` #1); removed automatically on drop.
+pub struct TxnMdlGuard {
+    registry: Arc<Registry>,
+    id: u64,
+}
+
+impl TxnMdlGuard {
+    /// Records `table_id` locked at `schema_ver` for the duration of this transaction, keeping
+    /// the oldest observed version per table (matching Go `Preprocess` `RelatedTableForMDL`).
+    pub fn lock_table(&self, table_id: i64, schema_ver: i64) {
+        if schema_ver <= 0 {
+            return;
+        }
+        let mut state = self.registry.lock();
+        if let Some(tables) = state.txn_locks.get_mut(&self.id) {
+            tables.entry(table_id).or_insert(schema_ver);
+        }
+    }
+}
+
+impl Drop for TxnMdlGuard {
+    fn drop(&mut self) {
+        self.registry.lock().txn_locks.remove(&self.id);
+    }
 }
 
 /// Outcome of [`StmtGuard::check_results`].
@@ -365,6 +394,7 @@ impl Registry {
                 health: Health::new(&limits),
                 epoch: 0,
                 entries: HashMap::new(),
+                txn_locks: HashMap::new(),
                 next_id: 0,
                 ported_reload_failed: false,
                 new_stack_paused: false,
@@ -636,20 +666,40 @@ impl Registry {
         was
     }
 
+    /// Registers an open read-only transaction so its accessed tables withhold MDL ACKs
+    /// across statements until [`TxnMdlGuard`] is dropped (`#549` #1).
+    pub fn register_txn_mdl(self: &Arc<Self>) -> TxnMdlGuard {
+        let mut state = self.lock();
+        let id = state.next_id;
+        state.next_id += 1;
+        state.txn_locks.insert(id, HashMap::new());
+        TxnMdlGuard {
+            registry: Arc::clone(self),
+            id,
+        }
+    }
+
     /// For each job: whether this node may report it (Go: `RemoveLockDDLJobs`). A job is
-    /// held back while a statement of the current epoch uses a schema older than the job's
-    /// version and reads one of its tables (or has not been planned yet).
-    pub(crate) fn jobs_ready(&self, jobs: &[MdlJob]) -> Vec<bool> {
+    /// held back while a statement of the current epoch or an active explicit transaction uses
+    /// a schema older than the job's version and reads one of its tables (or has not been
+    /// planned yet).
+    pub fn jobs_ready(&self, jobs: &[MdlJob]) -> Vec<bool> {
         let state = self.lock();
         jobs.iter()
             .map(|job| {
-                !state.entries.values().any(|e| {
+                let blocked_by_entry = state.entries.values().any(|e| {
                     e.epoch == state.epoch
                         && e.version < job.version
                         && e.tables
                             .as_ref()
                             .is_none_or(|t| t.iter().any(|id| job.table_ids.contains(id)))
-                })
+                });
+                let blocked_by_txn = state.txn_locks.values().any(|tables| {
+                    tables.iter().any(|(table_id, &ver)| {
+                        ver < job.version && job.table_ids.contains(table_id)
+                    })
+                });
+                !blocked_by_entry && !blocked_by_txn
             })
             .collect()
     }
@@ -1175,5 +1225,32 @@ mod tests {
         assert_eq!(MdlJob::parse_table_ids("112"), vec![112]);
         assert_eq!(MdlJob::parse_table_ids(""), Vec::<i64>::new());
         assert_eq!(MdlJob::parse_table_ids("1,x,3"), vec![1, 3]);
+    }
+
+    #[test]
+    fn txn_mdl_guard_withholds_overlapping_jobs_and_clears_on_drop() {
+        let t0 = Instant::now();
+        let r = healthy(t0);
+        let job = |job_id, version, tables: &[i64]| MdlJob {
+            job_id,
+            version,
+            table_ids: tables.to_vec(),
+        };
+        let txn_guard = r.register_txn_mdl();
+        // Keep oldest observed schema version per table (10 stays 10 even if 11 locked later).
+        txn_guard.lock_table(100, 10);
+        txn_guard.lock_table(100, 11);
+        assert_eq!(
+            r.jobs_ready(&[job(1, 11, &[100]), job(2, 10, &[100]), job(3, 11, &[200]),]),
+            vec![false, true, true],
+            "active explicit txn must withhold only newer DDL jobs overlapping its locked tables"
+        );
+        // Dropping TxnMdlGuard releases the MDL lock immediately.
+        drop(txn_guard);
+        assert_eq!(
+            r.jobs_ready(&[job(1, 11, &[100])]),
+            vec![true],
+            "dropping TxnMdlGuard must release all table locks"
+        );
     }
 }

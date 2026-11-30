@@ -404,6 +404,7 @@ impl ClientConn {
             conn_shutdown,
             Arc::clone(&self.wait_shutdown),
         );
+        *ctrl.live_mdl_slots.write() = ctx.live_mdl_slots();
         server.server_session_manager().register_conn(ctrl);
     }
 

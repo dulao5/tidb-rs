@@ -63,6 +63,7 @@ fn now_ts() -> u64 {
 /// Lease-aware in-memory [`EtcdBackend`] tracking leased keys, revocations, peer gets, and key watchers.
 struct LeaseMemEtcd {
     kv: Mutex<BTreeMap<String, (String, Option<i64>)>>,
+    put_keys: Mutex<Vec<String>>,
     next_lease: AtomicI64,
     sessions: Mutex<HashMap<i64, watch::Sender<bool>>>,
     revoked_leases: Mutex<Vec<i64>>,
@@ -77,6 +78,7 @@ impl LeaseMemEtcd {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             kv: Mutex::new(BTreeMap::new()),
+            put_keys: Mutex::new(Vec::new()),
             next_lease: AtomicI64::new(100),
             sessions: Mutex::new(HashMap::new()),
             revoked_leases: Mutex::new(Vec::new()),
@@ -94,6 +96,14 @@ impl LeaseMemEtcd {
 
     fn contains_key(&self, key: &str) -> bool {
         self.kv.lock().contains_key(key)
+    }
+
+    fn clear_put_keys(&self) {
+        self.put_keys.lock().clear();
+    }
+
+    fn put_keys(&self) -> Vec<String> {
+        self.put_keys.lock().clone()
     }
 
     fn revoked_leases(&self) -> Vec<i64> {
@@ -170,6 +180,7 @@ impl EtcdBackend for LeaseMemEtcd {
                 return Err(tidb_base::errors::new("requested lease not found"));
             }
             self.kv.lock().insert(k.clone(), (v, lease));
+            self.put_keys.lock().push(k.clone());
             self.notify_watchers(&k);
             Ok(())
         })
@@ -2339,59 +2350,55 @@ async fn domain_info_syncer_keeper_recovers_immediately_when_sysvar_clears_durin
     domain.close().await;
 }
 
+struct PausingSchemaSyncer {
+    inner: Arc<dyn tidb_domain::SchemaSyncer>,
+    pause_next_restart: AtomicBool,
+    restart_entered: tokio::sync::Notify,
+    release_restart: tokio::sync::Notify,
+}
+
+impl tidb_domain::SchemaSyncer for PausingSchemaSyncer {
+    fn init(&self) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.init()
+    }
+    fn recv_global_version(&self) -> BoxFuture<'_, tidb_domain::GlobalVersionEvent> {
+        self.inner.recv_global_version()
+    }
+    fn watch_global_schema_ver(&self) {
+        self.inner.watch_global_schema_ver();
+    }
+    fn update_self_version(&self, job_id: i64, version: i64) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.update_self_version(job_id, version)
+    }
+    fn done(&self) -> watch::Receiver<bool> {
+        self.inner.done()
+    }
+    fn restart(&self) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            if self.pause_next_restart.swap(false, Ordering::AcqRel) {
+                let n = self.release_restart.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+                self.restart_entered.notify_waiters();
+                n.await;
+            }
+            self.inner.restart().await
+        })
+    }
+    fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
+        self.inner.remove_self_version_path()
+    }
+    fn revoke_session(&self) -> BoxFuture<'_, ()> {
+        self.inner.revoke_session()
+    }
+    fn close(&self) -> BoxFuture<'_, ()> {
+        self.inner.close()
+    }
+}
+
 #[tokio::test]
 async fn domain_recover_vs_revoke_race_never_leaves_refused_node_registered() {
     use tidb_domain::SchemaSyncer as _;
-
-    struct PausingSchemaSyncer {
-        inner: Arc<dyn tidb_domain::SchemaSyncer>,
-        pause_next_restart: AtomicBool,
-        restart_entered: tokio::sync::Notify,
-        release_restart: tokio::sync::Notify,
-    }
-
-    impl tidb_domain::SchemaSyncer for PausingSchemaSyncer {
-        fn init(&self) -> BoxFuture<'_, Result<(), Error>> {
-            self.inner.init()
-        }
-        fn recv_global_version(&self) -> BoxFuture<'_, tidb_domain::GlobalVersionEvent> {
-            self.inner.recv_global_version()
-        }
-        fn watch_global_schema_ver(&self) {
-            self.inner.watch_global_schema_ver();
-        }
-        fn update_self_version(
-            &self,
-            job_id: i64,
-            version: i64,
-        ) -> BoxFuture<'_, Result<(), Error>> {
-            self.inner.update_self_version(job_id, version)
-        }
-        fn done(&self) -> watch::Receiver<bool> {
-            self.inner.done()
-        }
-        fn restart(&self) -> BoxFuture<'_, Result<(), Error>> {
-            Box::pin(async move {
-                if self.pause_next_restart.swap(false, Ordering::AcqRel) {
-                    let n = self.release_restart.notified();
-                    tokio::pin!(n);
-                    n.as_mut().enable();
-                    self.restart_entered.notify_waiters();
-                    n.await;
-                }
-                self.inner.restart().await
-            })
-        }
-        fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
-            self.inner.remove_self_version_path()
-        }
-        fn revoke_session(&self) -> BoxFuture<'_, ()> {
-            self.inner.revoke_session()
-        }
-        fn close(&self) -> BoxFuture<'_, ()> {
-            self.inner.close()
-        }
-    }
 
     let _lock = METRIC_TEST_LOCK.lock().await;
     let store = Arc::new(RawStore::default());
@@ -2719,5 +2726,140 @@ async fn force_strict_full_reload_preserved_on_transient_error_during_sysvar_ref
         .err()
         .expect("t_bad must be isolated after force_strict_full_reload survived SysVar refusal");
     assert_err_1105(&bad_err, "t_bad");
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn info_syncer_keeper_skips_republish_while_sessions_revoked_by_refusal() {
+    use tidb_domain::SchemaSyncer as _;
+
+    let _lock = METRIC_TEST_LOCK.lock().await;
+    let store = Arc::new(RawStore::default());
+    let t1 = table(110, "t1");
+    store.states.write().push((
+        now_ts(),
+        build_raw_snap(
+            1,
+            &[(2, "test", vec![(110, t1.marshal_json().unwrap())])],
+            &[create_diff(1, 110)],
+            None,
+        ),
+    ));
+
+    let etcd = LeaseMemEtcd::new();
+    let server_info = ServerInfo::new("127.0.0.1".into(), 4000, 10080).with_server_id(64);
+    let ddl_id = server_info.ddl_id.clone();
+    let info_path = format!("/tidb/server/info/{ddl_id}");
+    let syncer_path = format!("/tidb/ddl/all_schema_versions/{ddl_id}");
+    let info = InfoSyncer::new_unregistered(
+        server_info,
+        Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+        None,
+        None,
+    );
+    let inner_syncer = Arc::new(
+        new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, ddl_id)
+            .with_runtime_handle(tokio::runtime::Handle::current()),
+    );
+    let pausing_syncer = Arc::new(PausingSchemaSyncer {
+        inner: inner_syncer,
+        pause_next_restart: AtomicBool::new(false),
+        restart_entered: tokio::sync::Notify::new(),
+        release_restart: tokio::sync::Notify::new(),
+    });
+
+    let guard = Arc::new(tidb_domain::UpgradeGuard::new());
+    let domain = Arc::new(new_domain_with_lease_and_guard(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_secs(30),
+        Arc::clone(&guard),
+    ));
+    domain
+        .init(DomainInitConfig {
+            info_syncer: Some(Arc::clone(&info)),
+            schema_syncer: Some(Arc::clone(&pausing_syncer) as Arc<dyn tidb_domain::SchemaSyncer>),
+            skip_register_to_dashboard: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(etcd.contains_key(&info_path));
+    assert!(etcd.contains_key(&syncer_path));
+
+    // Start only `info_syncer_keeper` first so we can verify deterministically that it does not
+    // race ahead to republish `/tidb/server/info` before `load_schema_in_loop` restores `SchemaSyncer`.
+    domain.start_info_syncer_keeper(&tokio::runtime::Handle::current());
+    etcd.clear_put_keys();
+
+    guard.trigger_systable_refusal(
+        tidb_domain::SystableSource::SysVar,
+        "mysql",
+        "global_variables",
+        1,
+        6,
+        "",
+    );
+    wait_until(Duration::from_secs(2), || {
+        domain.is_sessions_revoked_by_refusal()
+            && *info.done().borrow()
+            && *pausing_syncer.done().borrow()
+            && !etcd.contains_key(&info_path)
+            && !etcd.contains_key(&syncer_path)
+    })
+    .await;
+
+    // Clear refusal while `sessions_revoked_by_refusal` is still true and `load_schema_in_loop`
+    // has not run `recover_sessions_after_refusal` yet. Even across >200ms keeper wait ticks,
+    // `/tidb/server/info` MUST NOT be republished ahead of `/tidb/ddl/all_schema_versions`.
+    guard.clear_systable_refusal(tidb_domain::SystableSource::SysVar);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(domain.is_sessions_revoked_by_refusal());
+    assert!(!etcd.contains_key(&info_path));
+    assert!(!etcd.contains_key(&syncer_path));
+    assert!(etcd.put_keys().is_empty());
+
+    // Now start `load_schema_in_loop` with `SchemaSyncer::restart()` paused before restoring
+    // `/tidb/ddl/all_schema_versions`; `info_syncer_keeper` must stay quiescent until recovery completes.
+    let restart_entered = pausing_syncer.restart_entered.notified();
+    tokio::pin!(restart_entered);
+    restart_entered.as_mut().enable();
+    pausing_syncer
+        .pause_next_restart
+        .store(true, Ordering::Release);
+    domain.start_load_schema_loop(&tokio::runtime::Handle::current());
+    tokio::time::timeout(Duration::from_secs(2), restart_entered)
+        .await
+        .expect("recover_sessions_after_refusal must reach SchemaSyncer::restart");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(domain.is_sessions_revoked_by_refusal());
+    assert!(!etcd.contains_key(&info_path));
+    assert!(!etcd.contains_key(&syncer_path));
+
+    // Release `SchemaSyncer::restart()` -> `recover_sessions_after_refusal` restores `SchemaSyncer`
+    // before `InfoSyncer` and wakes `info_syncer_keeper` without hot-looping.
+    pausing_syncer.release_restart.notify_waiters();
+    wait_until(Duration::from_secs(2), || {
+        !domain.is_sessions_revoked_by_refusal()
+            && !*info.done().borrow()
+            && !*pausing_syncer.done().borrow()
+            && etcd.contains_key(&syncer_path)
+            && etcd.contains_key(&info_path)
+    })
+    .await;
+
+    let keys = etcd.put_keys();
+    let syncer_pos = keys
+        .iter()
+        .position(|k| k == &syncer_path)
+        .expect("syncer path must be restored after refusal");
+    let info_pos = keys
+        .iter()
+        .position(|k| k == &info_path)
+        .expect("info path must be restored after refusal");
+    assert!(
+        syncer_pos < info_pos,
+        "SchemaSyncer ({syncer_path}) must be registered before InfoSyncer ({info_path}); puts={keys:?}"
+    );
+
     domain.close().await;
 }

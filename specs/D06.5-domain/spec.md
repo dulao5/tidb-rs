@@ -462,6 +462,9 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 2. **Go 节点对 `tidb-rs` `status_port` 的 RPC 扇出与 `mysql.tidb_mdl_view` 可见性差异**：
    - 当 `tidb-rs` 注册入 `/tidb/server/info/<ddl_id>` 且置 `disable_rpc = false` 时，同集群 Go TiDB 节点执行 `CLUSTER_*` 系统表、`mysql.tidb_mdl_view` 与 `FLUSH STATS_DELTA` 会通过 `status_port` 的 gRPC `Coprocessor` 向本机扇出 `TypeTableScan` / `TypeKill` 请求；
    - 当前 `crates/poc/server/src/rpc.rs`（`#562`）已实现 `ExecType::TypeKill`（支持跨节点 Global KILL）及合法 RPC 应答外壳，但对 **`TypeTableScan` 返回空表**；因此：**正在阻塞 Go DDL 的 `tidb-rs` 事务与 MDL 锁在 `mysql.tidb_mdl_view` 中不可见**，直至 `D12.13` / `D03.2` 补齐集群内存表 `status_port` RPC（已记入 §6 已知差异）。
+3. **HTTP `/status` 与 L2/L4 节点级拒服健康检查（`#589 Option A`，对照 `pkg/server/http_status.go:590-593`）**：
+   - `StatusInfo` 共享节点唯一的 `Arc<UpgradeGuard>`（`--schema-sync-engine=domain` 与 `--schema-sync-engine=poc` 均生效）：当 `UpgradeGuard::is_refused()` 为真（L2 或 L4 节点级拒服生效）时，`GET /status` 返回 **`500 Internal Server Error`**（`content-type: application/json`，空响应体），供 TiProxy 与负载均衡器即时摘除流量；待自愈清除节点级拒服后自动恢复 `200 OK` JSON；
+   - `GET /metrics` 保持 **`200 OK`**（持续导出 `tidbrs_unknown_metadata` 指标供监控采集），`/topology/tidb/<ip>:<listening_port>` 亦保持活跃不变。
 
 ### 4.3 Wire 错误码、Warning 与超时阈值
 
@@ -588,7 +591,7 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 | 4 | **`SchemaCacheSize = 0`（无上限 v2）与无 v1/v2 切换；`changeSchemaCacheSize` 仅本地生效** | 永久（`R9`） | v8.5.8 允许 v1（`domain.go:602`）；`changeSchemaCacheSize`（`domain_sysvars.go:153-163`）先写 TiKV meta 再改内存容量 | 仅存在 v2 且 `0` 代表无上限缓存（D06.3 §5.6），已记 `docs/compatibility.md`；`tidb-rs` 仅随 `SysVarCache` 本地更新 `InfoCache` 容量，绝不写 TiKV meta。 |
 | 5 | **禁用 `domainutil.RepairInfo`、`ActionUnlockTable` memcache 与 `schemaFilter`；暂缓 `closestReplicaRead`** | 永久 / 阶段阻塞（`N11 D10`） | 支持 repair mode、`mem_cache.Delete`（`schema_validator.go:160-162`）、`schemaFilter`（`domain.go:293-420`）与 `closestReplicaReadCheckLoop`（`domain.go:1622-1746`） | 只读节点不修复元数据、不开启写路径 memcache（`ActionUnlockTable` 清理为 no-op/`X`）、不支持 keyspace（N11 §1）；`closestReplicaReadCheckLoop` 因 `N11 D10` 暂拒 `closest-adaptive` 而暂缓。 |
 | 6 | **新栈 `PREPARE` 与显式事务均保持读不查 lease（`#252` `go-gap`）** | 跟随 Go（`R13` & **`D4 = (a)` 已决**） | 只在写事务提交查 lease，只读提交与 autocommit 不查 lease 也不锁 MDL（`session.go:510-513`, `preprocess.go:2101`） | 新栈严格跟随 Go（不做 lease 失效后自动 stale read 降级，`R13` 不改）；在 PoC 退役前的过渡期，PoC 与路由器准入仍维持 TSO 级 lease 检查（`#475`/`#483`）。 |
-| 7 | **PoC 显式只读事务在接管前暂不报 MDL（`#549` 第 1 项；`minstartts` 已由 `#550` 解决）** | 临时（Part 2e / `D12.12` 消除） | 所有显式事务均参与 MDL 与 `minstartts` | `#550` 已合入 `minstartts` 上报（[D05.4 spec](../D05.4-sessiontxn/spec.md) §6.5 第 2 条）；仅 PoC 显式只读事务暂不上报 MDL，由 Part 2e 统一扫描与 `D12.12` 接管显式事务彻底关闭 `#549`。 |
+| 7 | **PoC 显式只读事务首次访问表按事务快照 schema 规划（`#549` 剩余差异；`minstartts` 与 MDL 阻塞已分别由 `#550` / Part 2e 解决）** | 临时（至 `D12.12` 接管显式事务） | 显式事务首次访问某表时，Go `tryLockMDLAndUpdateSchemaIfNecessary`（`preprocess.go:2104-2175`）先记 0 再用 **domain 最新**表结构规划并按 `domainSchemaVer` 上锁：`BEGIN;` 后另一节点 `ADD COLUMN c` 再 `SELECT * FROM t` 可看到新列 `c`；若已公开列被改动则报 `8028` | `#550` 已解决 `minstartts`，Part 2e 已补齐 PoC 显式只读事务的 MDL 持锁与阻塞 DDL（按 `start_ts` 读受 `min_start_ts` 保护数据一致），但 PoC 路径仍按事务快照 schema 规划并按该版本加锁，存在上述可见列/`8028` 差异，继续由 `#549` 跟踪并随 `D12.12` 迁入新栈后消除。 |
 | 8 | **`getTimestampForSchemaVersionWithNonEmptyDiff` 与 `gc_old_version` 暂时为桩** | 临时（Part 2g 消除） | TiKV store 下取真实 MVCC 提交 TS 并异步 GC 旧条目（`domain.go:432`） | Part 2g 前取 `0`（仅首次记 WARN `#484`）且不清理 `Data` 旧 version 索引项（SIEVE 仍受控）。 |
 | 9 | **`SysVarSync` 首载失败不终止启动、不跑写钩子与非阻塞读取（`#539` §8.4 合集）** | 永久/局部临时 | 启动首载失败进程直接退出（`session.go:3723`）；`rebuild` 跑全量 `SetGlobal` 钩子；新会话缓存空时同步阻塞 rebuild；校验告警进语句；无 `tidbrs_sysvar_cache_loaded` | 首载失败不终止节点、路由挡回 PoC（`off` 用默认）；不跑写 meta/写 PD 钩子，仅同步只读原子量与 `domain_sysvars` 只读项；新会话不阻塞读 TiKV；Part 2c 起补全 `tidb_domain_load_sysvarcache_total` 与 etcd TLS。 |
 | 10 | **PoC 回退 `SET x = DEFAULT` 用编译默认、ControlRuntime 隔离与无内部 SQL** | 临时 / 架构优化 | 统一共用连接池、`SysSessionPool` 跑 restricted SQL；无 PoC/新栈两份会话状态 | PoC 退役后 `SET x = DEFAULT` 统一读集群全局变量；`ControlRuntime` + `ctrl_kv`（Part 2f）提供比 Go 更强的控制面隔离；MDL 扫描直读 `tidb-tablecodec`（Part 2e）。 |
@@ -626,6 +629,7 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 5. **Etcd Watch 收拢（3+1）、`MinJobIDRefresher` 只读扫描与 `changeSchemaCacheSize` 本地半边拆分（§2.3.2、§2.3.3、§2.5）**：单一 `EtcdClient` 复用 3 条 Go 原生 watch + 1 条 `/tidb/ddl/fg/owner` 缓存辅助 watch（消除重复 `/tidb/sysvars` watcher 并补齐 etcd TLS）；`refreshMDLCheckTableInfo` 搭配 `10s` `MinJobIDRefresher` 均走 `tidb-tablecodec`（不硬编码 `0`、不依赖 Restricted SQL）；`changeSchemaCacheSize` 照 `SwitchMDL` 仅同步本地 `InfoCache` 容量而不写 TiKV meta。
 6. **L3/L4 `unmarshal_json_strict` 仅对 `Domain` reload 启用（§2.4）**：保障 L1 测试、`govec` 向量及对端 `ServerInfo` 解码零变动；统一 L2 未知 diff、冷启动、`Restart`、`gap >= 10000` 执行严格全量重检逻辑。
 7. **`#539`（`#521`）既定内部规则（§2.0.4）**：`SysVarSync` 全模式启用、首载失败不致命、后续命令重试加载、`off` 模式默认兜底、`SetGlobal` 写副作用钩子留由 `#537` 分类跟进。
+8. **HTTP `/status` 联动 `UpgradeGuard::is_refused()` 返回 500（`#589 Option A`，§4.2 #3）**：`StatusInfo` 共享节点 `Arc<UpgradeGuard>`（`domain` 与 `poc` 引擎均生效），在 L2/L4 节点级拒服期间对 `GET /status` 返回 `500 Internal Server Error`（`content-type: application/json`，空响应体，对齐 Go `pkg/server/http_status.go:590-593`），恢复后即时还原 `200 OK` JSON；`/metrics`（`200 OK`）与 `/topology/tidb` 保持不变。
 
 ### 7.3 本文所用 ID
 
