@@ -28,7 +28,6 @@ use tidb_tablecodec::tablecodec as tc;
 use tidb_types::datum::{Datum, KindInt64, KindUint64};
 use tokio::sync::watch;
 
-use crate::domain::DEFAULT_SCHEMA_LEASE;
 use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
 use crate::syncer::wait_watch_true;
 use crate::upgrade_guard::validate_core_systable_schema;
@@ -106,14 +105,8 @@ impl MinJobIDRefresher {
         exit_rx: &mut watch::Receiver<bool>,
     ) {
         let default_policy = RwLock::new(MetaReadPolicy::default());
-        self.start_with_policy(
-            store,
-            info_cache,
-            &default_policy,
-            DEFAULT_SCHEMA_LEASE,
-            exit_rx,
-        )
-        .await;
+        self.start_with_policy(store, info_cache, &default_policy, exit_rx)
+            .await;
     }
 
     /// Runs the background loop refreshing `min_job_id` under `Domain`'s live [`MetaReadPolicy`]
@@ -124,7 +117,6 @@ impl MinJobIDRefresher {
         store: &Arc<dyn Storage>,
         info_cache: &Arc<InfoCache>,
         policy: &RwLock<MetaReadPolicy>,
-        schema_lease: Duration,
         exit_rx: &mut watch::Receiver<bool>,
     ) {
         loop {
@@ -132,14 +124,8 @@ impl MinJobIDRefresher {
                 return;
             }
             let cur_policy = policy.read().clone();
-            self.refresh_with_policy(
-                store.as_ref(),
-                info_cache,
-                &cur_policy,
-                schema_lease,
-                Some(exit_rx),
-            )
-            .await;
+            self.refresh_with_policy(store.as_ref(), info_cache, &cur_policy)
+                .await;
 
             let interval = *self.refresh_interval.read();
             tokio::select! {
@@ -154,36 +140,19 @@ impl MinJobIDRefresher {
     /// decreasing it when all jobs finish.
     // go: MinJobIDRefresher.refresh L1
     pub async fn refresh(&self, store: &dyn Storage, info_cache: &InfoCache) {
-        self.refresh_with_policy(
-            store,
-            info_cache,
-            &MetaReadPolicy::default(),
-            DEFAULT_SCHEMA_LEASE,
-            None,
-        )
-        .await;
+        self.refresh_with_policy(store, info_cache, &MetaReadPolicy::default())
+            .await;
     }
 
-    // glue: parameterized MinJobIDRefresher.refresh carrying MetaReadPolicy
+    // glue: parameterized MinJobIDRefresher.refresh carrying MetaReadPolicy (single attempt, matching Go min_job_id.go; next loop tick retries)
     async fn refresh_with_policy(
         &self,
         store: &dyn Storage,
         info_cache: &InfoCache,
         policy: &MetaReadPolicy,
-        schema_lease: Duration,
-        exit_rx: Option<&mut watch::Receiver<bool>>,
     ) {
         let curr_min_id = self.curr_min_job_id.load(Ordering::SeqCst);
-        match get_min_job_id_with_policy(
-            store,
-            info_cache,
-            curr_min_id,
-            policy,
-            schema_lease,
-            exit_rx,
-        )
-        .await
-        {
+        match get_min_job_id_with_policy(store, info_cache, curr_min_id, policy).await {
             Err(err) => {
                 tidb_base::log_info!("get min job ID failed", "error" => &err);
             }
@@ -209,20 +178,16 @@ pub async fn get_min_job_id(
         info_cache,
         prev_min_job_id,
         &MetaReadPolicy::default(),
-        DEFAULT_SCHEMA_LEASE,
-        None,
     )
     .await
 }
 
-// glue: parameterized get_min_job_id enforcing PriorityHigh, InternalTxnMeta, probe timeout, and bounded retry
+// glue: parameterized single-attempt get_min_job_id enforcing PriorityHigh, InternalTxnMeta, and Probe timeout (next loop tick retries)
 async fn get_min_job_id_with_policy(
     store: &dyn Storage,
     info_cache: &InfoCache,
     prev_min_job_id: i64,
     policy: &MetaReadPolicy,
-    schema_lease: Duration,
-    exit_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<i64, Error> {
     let is = info_cache
         .get_latest()
@@ -241,82 +206,68 @@ async fn get_min_job_id_with_policy(
         .find(|c| c.name.l == "job_id")
         .ok_or_else(|| tidb_base::errors::new("mysql.tidb_ddl_job has no job_id column"))?;
 
-    policy
-        .retry_budgeted(
-            schema_lease,
-            exit_rx,
-            MetaReadPolicy::is_retryable_meta_error,
-            || async {
-                let ver = store.current_version(GlobalTxnScope).await?;
-                let snap = store.get_snapshot(ver);
-                policy.apply_snapshot_options(
-                    snap.as_ref(),
-                    MetaReadTier::Probe,
-                    tidb_kv::option::InternalTxnMeta,
-                );
+    let ver = store.current_version(GlobalTxnScope).await?;
+    let snap = store.get_snapshot(ver);
+    policy.apply_snapshot_options(
+        snap.as_ref(),
+        MetaReadTier::Probe,
+        tidb_kv::option::InternalTxnMeta,
+    );
 
-                if tbl.pk_is_handle && !tbl.is_common_handle {
-                    let start = tc::encode_row_key_with_handle(
-                        tbl.id,
-                        &Handle::Int(IntHandle(prev_min_job_id)),
-                    );
-                    let end = tc::gen_table_record_prefix(tbl.id).prefix_next();
-                    let mut it = snap.iter(&start, &end).await?;
-                    let mut min_id = 0i64;
-                    while it.valid() {
-                        let key_bytes = &it.key().0;
-                        if tc::is_record_key(key_bytes) {
-                            let handle = tc::decode_row_key(key_bytes)?;
-                            if handle.is_int() {
-                                min_id = handle.int_value();
-                                break;
-                            }
-                        }
-                        it.next().await?;
-                    }
-                    it.close();
-                    return Ok(min_id);
+    if tbl.pk_is_handle && !tbl.is_common_handle {
+        let start =
+            tc::encode_row_key_with_handle(tbl.id, &Handle::Int(IntHandle(prev_min_job_id)));
+        let end = tc::gen_table_record_prefix(tbl.id).prefix_next();
+        let mut it = snap.iter(&start, &end).await?;
+        let mut min_id = 0i64;
+        while it.valid() {
+            let key_bytes = &it.key().0;
+            if tc::is_record_key(key_bytes) {
+                let handle = tc::decode_row_key(key_bytes)?;
+                if handle.is_int() {
+                    min_id = handle.int_value();
+                    break;
                 }
+            }
+            it.next().await?;
+        }
+        it.close();
+        return Ok(min_id);
+    }
 
-                // Fallback scan for synthetic non-int-handle layouts: decode rows and compute min(job_id).
-                let start = tc::gen_table_record_prefix(tbl.id);
-                let end = start.prefix_next();
-                let col_types: HashMap<i64, &FieldType> = [(job_id_col.id, &job_id_col.field_type)]
-                    .into_iter()
-                    .collect();
-                let handle_cols = handle_col_ids(tbl);
-                let loc = utc();
-                let mut it = snap.iter(&start, &end).await?;
-                let mut min_opt: Option<i64> = None;
-                while it.valid() {
-                    let key_bytes = &it.key().0;
-                    if tc::is_record_key(key_bytes) {
-                        let row = decode_record_datums(
-                            key_bytes,
-                            it.value(),
-                            &col_types,
-                            &handle_cols,
-                            &loc,
-                        )?;
-                        if let Some(d) = row.get(&job_id_col.id) {
-                            let id = datum_as_i64(d)?;
-                            if id >= prev_min_job_id {
-                                min_opt = Some(min_opt.map_or(id, |cur| cur.min(id)));
-                            }
-                        }
-                    }
-                    it.next().await?;
+    // Fallback scan for synthetic non-int-handle layouts: decode rows and compute min(job_id).
+    let start = tc::gen_table_record_prefix(tbl.id);
+    let end = start.prefix_next();
+    let col_types: HashMap<i64, &FieldType> = [(job_id_col.id, &job_id_col.field_type)]
+        .into_iter()
+        .collect();
+    let handle_cols = handle_col_ids(tbl);
+    let loc = utc();
+    let mut it = snap.iter(&start, &end).await?;
+    let mut min_opt: Option<i64> = None;
+    while it.valid() {
+        let key_bytes = &it.key().0;
+        if tc::is_record_key(key_bytes) {
+            let row = decode_record_datums(key_bytes, it.value(), &col_types, &handle_cols, &loc)?;
+            if let Some(d) = row.get(&job_id_col.id) {
+                let id = datum_as_i64(d)?;
+                if id >= prev_min_job_id {
+                    min_opt = Some(min_opt.map_or(id, |cur| cur.min(id)));
                 }
-                it.close();
-                Ok(min_opt.unwrap_or(0))
-            },
-        )
-        .await
+            }
+        }
+        it.next().await?;
+    }
+    it.close();
+    Ok(min_opt.unwrap_or(0))
 }
 
 /// Scans `mysql.tidb_mdl_info` at a fresh TSO via `tidb-tablecodec`, seeking `job_id >= min_job_id`
 /// and keeping rows whose `version <= domain_schema_ver` (`SELECT job_id, version, table_ids
 /// FROM mysql.tidb_mdl_info WHERE job_id >= min_job_id AND version <= domain_schema_ver`).
+///
+/// Single attempt with `PriorityHigh`, `InternalTxnMeta`, and `Probe` timeout (matching Go
+/// `domain.go:1039-1042` so a failing MDL read never stalls `load_schema_in_loop`).
 // glue: read-only mysql.tidb_mdl_info scan for Domain::refresh_mdl_check_table_info
 pub(crate) async fn read_mdl_check_table_info(
     store: &dyn Storage,
@@ -324,8 +275,6 @@ pub(crate) async fn read_mdl_check_table_info(
     min_job_id: i64,
     domain_schema_ver: i64,
     policy: &MetaReadPolicy,
-    schema_lease: Duration,
-    exit_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<MdlCheckTableInfo, Error> {
     let tbl_ref = is
         .table_by_name(
@@ -336,134 +285,114 @@ pub(crate) async fn read_mdl_check_table_info(
         .await?;
     validate_core_systable_schema(tbl_ref.meta())?;
 
-    policy
-        .retry_budgeted(
-            schema_lease,
-            exit_rx,
-            MetaReadPolicy::is_retryable_meta_error,
-            || async {
-                let ver = store.current_version(GlobalTxnScope).await?;
-                let snap: Arc<dyn Snapshot> = store.get_snapshot(ver);
-                policy.apply_snapshot_options(
-                    snap.as_ref(),
-                    MetaReadTier::Probe,
-                    tidb_kv::option::InternalTxnMeta,
-                );
+    let ver = store.current_version(GlobalTxnScope).await?;
+    let snap: Arc<dyn Snapshot> = store.get_snapshot(ver);
+    policy.apply_snapshot_options(
+        snap.as_ref(),
+        MetaReadTier::Probe,
+        tidb_kv::option::InternalTxnMeta,
+    );
 
-                // Validate live KV metadata for `mysql.tidb_mdl_info` under strict JSON decoding when
-                // `mysql` metadata exists in `snap`, distinguishing transient KV errors from schema/JSON
-                // incompatibility (D06.5 §2.4 & §2.5).
-                let live_tbl = if let Some(mysql_db) = is.schema_by_name(&CIStr::new("mysql")) {
-                    let m = meta::new_reader(Arc::clone(&snap)).with_strict_meta_decode(true);
-                    match m.get_table(mysql_db.id, tbl_ref.meta().id).await {
-                        (Some(fresh), Ok(())) => {
-                            validate_core_systable_schema(&fresh)?;
-                            Some(fresh)
-                        }
-                        (None, Ok(())) => None,
-                        (tbl_opt, Err(err)) => {
-                            if is_incompatible_metadata(&err) || is_strict_json_metadata_error(&err)
-                            {
-                                let ver_opt = tbl_opt
-                                    .as_ref()
-                                    .filter(|t| t.version > MAX_SUPPORTED_TABLE_INFO_VERSION)
-                                    .map(|t| t.version);
-                                return Err(incompatible_systable_err(
-                                    "mysql",
-                                    "tidb_mdl_info",
-                                    ver_opt,
-                                    &bare_detail(&err),
-                                ));
-                            }
-                            if !meta::ErrDBNotExists.equal(&err) {
-                                return Err(err);
-                            }
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let tbl = live_tbl.as_ref().unwrap_or_else(|| tbl_ref.meta().as_ref());
-                let cols = tbl.columns.as_deref().unwrap_or(&[]);
-                let job_id_col = cols.iter().find(|c| c.name.l == "job_id").ok_or_else(|| {
-                    tidb_base::errors::new("mysql.tidb_mdl_info has no job_id column")
-                })?;
-                let version_col = cols.iter().find(|c| c.name.l == "version").ok_or_else(|| {
-                    tidb_base::errors::new("mysql.tidb_mdl_info has no version column")
-                })?;
-                let table_ids_col =
-                    cols.iter()
-                        .find(|c| c.name.l == "table_ids")
-                        .ok_or_else(|| {
-                            tidb_base::errors::new("mysql.tidb_mdl_info has no table_ids column")
-                        })?;
-
-                let col_types: HashMap<i64, &FieldType> = [job_id_col, version_col, table_ids_col]
-                    .into_iter()
-                    .map(|c| (c.id, &c.field_type))
-                    .collect();
-                let handle_cols = handle_col_ids(tbl);
-                let loc = utc();
-
-                let (start, end): (Key, Key) = if tbl.pk_is_handle && !tbl.is_common_handle {
-                    (
-                        tc::encode_row_key_with_handle(tbl.id, &Handle::Int(IntHandle(min_job_id))),
-                        tc::gen_table_record_prefix(tbl.id).prefix_next(),
-                    )
-                } else {
-                    let s = tc::gen_table_record_prefix(tbl.id);
-                    let e = s.prefix_next();
-                    (s, e)
-                };
-
-                let mut it = snap.iter(&start, &end).await?;
-                let mut jobs_ver_map = HashMap::new();
-                let mut jobs_ids_map = HashMap::new();
-                while it.valid() {
-                    let key_bytes = &it.key().0;
-                    if tc::is_record_key(key_bytes) {
-                        let row = decode_record_datums(
-                            key_bytes,
-                            it.value(),
-                            &col_types,
-                            &handle_cols,
-                            &loc,
-                        )?;
-                        let job_id = row
-                            .get(&job_id_col.id)
-                            .ok_or_else(|| {
-                                tidb_base::errors::new("tidb_mdl_info row missing job_id")
-                            })
-                            .and_then(datum_as_i64)?;
-                        let version = row
-                            .get(&version_col.id)
-                            .ok_or_else(|| {
-                                tidb_base::errors::new("tidb_mdl_info row missing version")
-                            })
-                            .and_then(datum_as_i64)?;
-                        if job_id >= min_job_id && version <= domain_schema_ver {
-                            let table_ids = row
-                                .get(&table_ids_col.id)
-                                .filter(|d| !d.is_null())
-                                .map(|d| String::from_utf8_lossy(d.get_string()).into_owned())
-                                .unwrap_or_default();
-                            jobs_ver_map.insert(job_id, version);
-                            jobs_ids_map.insert(job_id, table_ids);
-                        }
-                    }
-                    it.next().await?;
+    // Validate live KV metadata for `mysql.tidb_mdl_info` under strict JSON decoding when
+    // `mysql` metadata exists in `snap`, distinguishing transient KV errors from schema/JSON
+    // incompatibility (D06.5 §2.4 & §2.5).
+    let live_tbl = if let Some(mysql_db) = is.schema_by_name(&CIStr::new("mysql")) {
+        let m = meta::new_reader(Arc::clone(&snap)).with_strict_meta_decode(true);
+        match m.get_table(mysql_db.id, tbl_ref.meta().id).await {
+            (Some(fresh), Ok(())) => {
+                validate_core_systable_schema(&fresh)?;
+                Some(fresh)
+            }
+            (None, Ok(())) => None,
+            (tbl_opt, Err(err)) => {
+                if is_incompatible_metadata(&err) || is_strict_json_metadata_error(&err) {
+                    let ver_opt = tbl_opt
+                        .as_ref()
+                        .filter(|t| t.version > MAX_SUPPORTED_TABLE_INFO_VERSION)
+                        .map(|t| t.version);
+                    return Err(incompatible_systable_err(
+                        "mysql",
+                        "tidb_mdl_info",
+                        ver_opt,
+                        &bare_detail(&err),
+                    ));
                 }
-                it.close();
+                if !meta::ErrDBNotExists.equal(&err) {
+                    return Err(err);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let tbl = live_tbl.as_ref().unwrap_or_else(|| tbl_ref.meta().as_ref());
+    let cols = tbl.columns.as_deref().unwrap_or(&[]);
+    let job_id_col = cols
+        .iter()
+        .find(|c| c.name.l == "job_id")
+        .ok_or_else(|| tidb_base::errors::new("mysql.tidb_mdl_info has no job_id column"))?;
+    let version_col = cols
+        .iter()
+        .find(|c| c.name.l == "version")
+        .ok_or_else(|| tidb_base::errors::new("mysql.tidb_mdl_info has no version column"))?;
+    let table_ids_col = cols
+        .iter()
+        .find(|c| c.name.l == "table_ids")
+        .ok_or_else(|| tidb_base::errors::new("mysql.tidb_mdl_info has no table_ids column"))?;
 
-                Ok(MdlCheckTableInfo {
-                    newest_ver: domain_schema_ver,
-                    jobs_ver_map,
-                    jobs_ids_map,
-                })
-            },
+    let col_types: HashMap<i64, &FieldType> = [job_id_col, version_col, table_ids_col]
+        .into_iter()
+        .map(|c| (c.id, &c.field_type))
+        .collect();
+    let handle_cols = handle_col_ids(tbl);
+    let loc = utc();
+
+    let (start, end): (Key, Key) = if tbl.pk_is_handle && !tbl.is_common_handle {
+        (
+            tc::encode_row_key_with_handle(tbl.id, &Handle::Int(IntHandle(min_job_id))),
+            tc::gen_table_record_prefix(tbl.id).prefix_next(),
         )
-        .await
+    } else {
+        let s = tc::gen_table_record_prefix(tbl.id);
+        let e = s.prefix_next();
+        (s, e)
+    };
+
+    let mut it = snap.iter(&start, &end).await?;
+    let mut jobs_ver_map = HashMap::new();
+    let mut jobs_ids_map = HashMap::new();
+    while it.valid() {
+        let key_bytes = &it.key().0;
+        if tc::is_record_key(key_bytes) {
+            let row = decode_record_datums(key_bytes, it.value(), &col_types, &handle_cols, &loc)?;
+            let job_id = row
+                .get(&job_id_col.id)
+                .ok_or_else(|| tidb_base::errors::new("tidb_mdl_info row missing job_id"))
+                .and_then(datum_as_i64)?;
+            let version = row
+                .get(&version_col.id)
+                .ok_or_else(|| tidb_base::errors::new("tidb_mdl_info row missing version"))
+                .and_then(datum_as_i64)?;
+            if job_id >= min_job_id && version <= domain_schema_ver {
+                let table_ids = row
+                    .get(&table_ids_col.id)
+                    .filter(|d| !d.is_null())
+                    .map(|d| String::from_utf8_lossy(d.get_string()).into_owned())
+                    .unwrap_or_default();
+                jobs_ver_map.insert(job_id, version);
+                jobs_ids_map.insert(job_id, table_ids);
+            }
+        }
+        it.next().await?;
+    }
+    it.close();
+
+    Ok(MdlCheckTableInfo {
+        newest_ver: domain_schema_ver,
+        jobs_ver_map,
+        jobs_ids_map,
+    })
 }
 
 /// Decodes row value columns and merges primary-key handle column(s) when omitted from the value.

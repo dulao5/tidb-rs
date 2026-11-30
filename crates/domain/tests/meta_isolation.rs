@@ -472,18 +472,30 @@ async fn domain_tags_priority_internal_source_and_tiered_timeouts_only_on_contro
             && c.opts.timeout_ms == Some(1000)
     }));
 
-    // Direct `get_snapshot_meta` also tags PriorityHigh + InternalTxnMeta + 1000ms.
+    // User-facing `get_snapshot_meta` matches Go (`domain.go:301` + `meta.NewReader`):
+    // single-attempt 3000ms timeout with default (Normal / None) priority (no PriorityHigh).
     let m = domain.get_snapshot_meta(20);
     let _ = m.get_schema_version().await;
     let meta_calls = store.take_calls();
     assert_eq!(meta_calls.len(), 1);
-    assert_eq!(meta_calls[0].opts.priority, Some(PriorityHigh));
+    assert_eq!(meta_calls[0].opts.priority, None);
     assert_eq!(meta_calls[0].opts.request_source_internal, Some(true));
     assert_eq!(
         meta_calls[0].opts.request_source_type.as_deref(),
         Some(tidb_kv::option::InternalTxnMeta)
     );
-    assert_eq!(meta_calls[0].opts.timeout_ms, Some(1000));
+    assert_eq!(meta_calls[0].opts.timeout_ms, Some(3000));
+
+    // User-facing snapshot schema load (`is_snapshot = true`) also uses Go's single-attempt
+    // 3000ms timeout without PriorityHigh or control-plane retry loops.
+    let _ = domain.load_info_schema(20, true).await.unwrap();
+    let snap_load_calls = store.take_calls();
+    assert!(!snap_load_calls.is_empty());
+    assert!(snap_load_calls.iter().all(|c| {
+        c.opts.priority.is_none()
+            && c.opts.request_source_internal == Some(true)
+            && c.opts.timeout_ms == Some(3000)
+    }));
 
     // Normal user data-plane snapshot gets none of the control-plane isolation options.
     let user_snap = store.get_snapshot(new_version(20));
@@ -682,7 +694,8 @@ async fn mdl_reads_and_init_mdl_variable_apply_priority_internal_source_and_retr
     }));
 
     // Refreshing `mysql.tidb_mdl_info` uses Probe tier (1000ms) + PriorityHigh + InternalTxnMeta
-    // and retries transient scan timeouts cleanly.
+    // as a single attempt (matching Go `domain.go:1039-1042` so a failing MDL read never stalls
+    // `load_schema_in_loop`; the next loop tick performs the retry).
     *store.state.fail_on.lock() = Some(TransientFailureRule {
         remaining_gets: 0,
         remaining_iters: 1,
@@ -693,6 +706,12 @@ async fn mdl_reads_and_init_mdl_variable_apply_priority_internal_source_and_retr
         store.state.fail_on.lock().as_ref().unwrap().remaining_iters,
         0
     );
+    assert!(
+        domain.mdl_check_table_info().jobs_ver_map.is_empty(),
+        "single-attempt MDL refresh logs and returns without inline retry stall"
+    );
+    // Next loop tick succeeds cleanly with Probe tier + PriorityHigh + InternalTxnMeta.
+    domain.refresh_mdl_check_table_info().await;
     let info = domain.mdl_check_table_info();
     assert_eq!(info.jobs_ver_map.get(&77).copied(), Some(1));
     let mdl_calls = store.take_calls();

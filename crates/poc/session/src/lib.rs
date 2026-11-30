@@ -3230,35 +3230,70 @@ pub async fn detect_new_collation(kv: &KvClient, schema: &SchemaCache) -> Result
     Ok(TidbTable::read(kv, schema).await?.new_collation_enabled())
 }
 
+/// Whether a startup `mysql.tidb` read failure is transient (e.g. busy TiKV / per-try read
+/// timeout) and safe to retry within `MetaReadPolicy::retry_budgeted`.
+fn is_retryable_tidb_table_error(err: &SqlError) -> bool {
+    !matches!(
+        err.code,
+        tidb_base::errno::ErrNoSuchTable
+            | tidb_base::errno::ErrBadDB
+            | tidb_base::errno::ErrParse
+            | tidb_base::errno::ErrNotSupportedYet
+            | tidb_base::errno::ErrResultIsEmpty
+            | tidb_base::errno::ErrBadField
+    )
+}
+
+/// Retries a startup `mysql.tidb` read attempt under `policy` so a single stalled TiKV chunk
+/// during a busy-cluster restart does not immediately abort node boot.
+async fn read_tidb_table_rows_with_policy<F, Fut>(
+    policy: &tidb_domain::MetaReadPolicy,
+    schema_lease: Duration,
+    op: F,
+) -> Result<Vec<Vec<Value>>, SqlError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Vec<Value>>, SqlError>>,
+{
+    policy
+        .retry_budgeted(schema_lease, None, is_retryable_tidb_table_error, op)
+        .await
+}
+
 /// The rows `(VARIABLE_NAME, VARIABLE_VALUE)` of `mysql.tidb` at a fresh TSO.
 async fn tidb_table_rows(kv: &KvClient, schema: &SchemaCache) -> Result<Vec<Vec<Value>>, SqlError> {
-    let ts = kv.current_ts().await.map_err(kv_error)?;
-    let is = schema.info_schema_at(ts).await.map_err(kv_error)?;
-    let lowered =
-        tidb_sql::parse_and_lower("SELECT VARIABLE_NAME, VARIABLE_VALUE FROM mysql.tidb")?;
-    let Statement::Select(sel) = &lowered.stmt else {
-        unreachable!("a SELECT")
-    };
-    let plan = tidb_sql::plan_select(
-        sel,
-        &is,
-        PlanContext {
-            current_db: None,
-            params: &[],
-            describe_only: false,
-        },
-    )?;
-    let mut snapshot = kv.snapshot_with_options(
-        ts,
-        poc_kv::ReadOptions::internal_meta(Some(Duration::from_secs(3))),
-    );
-    let cx = ExecContext {
-        dag: DagContext::select_utc(),
-        schema_version: is.version(),
-        killer: None,
-        kill_cancel: None,
-    };
-    poc_executor::execute(&plan, &mut snapshot, &cx).await
+    let policy = tidb_domain::MetaReadPolicy::default();
+    let per_try_timeout = policy.timeout_for(tidb_domain::MetaReadTier::FullLoad);
+    read_tidb_table_rows_with_policy(&policy, tidb_domain::DEFAULT_SCHEMA_LEASE, || async {
+        let ts = kv.current_ts().await.map_err(kv_error)?;
+        let is = schema.info_schema_at(ts).await.map_err(kv_error)?;
+        let lowered =
+            tidb_sql::parse_and_lower("SELECT VARIABLE_NAME, VARIABLE_VALUE FROM mysql.tidb")?;
+        let Statement::Select(sel) = &lowered.stmt else {
+            unreachable!("a SELECT")
+        };
+        let plan = tidb_sql::plan_select(
+            sel,
+            &is,
+            PlanContext {
+                current_db: None,
+                params: &[],
+                describe_only: false,
+            },
+        )?;
+        let mut snapshot = kv.snapshot_with_options(
+            ts,
+            poc_kv::ReadOptions::internal_meta(Some(per_try_timeout)),
+        );
+        let cx = ExecContext {
+            dag: DagContext::select_utc(),
+            schema_version: is.version(),
+            killer: None,
+            kill_cancel: None,
+        };
+        poc_executor::execute(&plan, &mut snapshot, &cx).await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -5628,5 +5663,67 @@ mod kill_and_guard_tests {
         let mut set_warns = Vec::new();
         let _ = eval_poc_binary_params(s.vars(), &set_stmt, &bin, &mut set_warns).unwrap();
         assert!(set_warns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_tidb_table_read_retries_after_stalled_first_attempt_and_fails_fast_on_sql_err()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let policy = tidb_domain::MetaReadPolicy {
+            probe_timeout: Duration::from_millis(30),
+            full_load_timeout: Duration::from_millis(40),
+            retry_backoffs: vec![Duration::from_millis(5), Duration::from_millis(10)],
+            jitter_percent: 0,
+            max_retry_budget: Some(Duration::from_secs(2)),
+        };
+
+        // 1. First attempt stalls past per-try timeout and returns a KV timeout error;
+        //    second attempt succeeds cleanly instead of aborting node startup.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let timeout = policy.timeout_for(tidb_domain::MetaReadTier::FullLoad);
+        let rows = read_tidb_table_rows_with_policy(&policy, Duration::from_secs(15), || {
+            let attempts = Arc::clone(&attempts_cb);
+            async move {
+                let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    match tokio::time::timeout(timeout, tokio::time::sleep(Duration::from_secs(5)))
+                        .await
+                    {
+                        Ok(()) => unreachable!(),
+                        Err(_) => Err(SqlError::new(
+                            tidb_base::errno::ErrUnknown,
+                            format!("KV read timed out after {}ms", timeout.as_millis()),
+                        )),
+                    }
+                } else {
+                    Ok(vec![vec![Value::from("system_tz"), Value::from("UTC")]])
+                }
+            }
+        })
+        .await
+        .expect("second attempt should recover after stalled first attempt");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], Value::from("system_tz"));
+
+        // 2. Deterministic SQL errors (e.g. ErrNoSuchTable) fail fast without burning retries.
+        let sql_attempts = Arc::new(AtomicUsize::new(0));
+        let sql_attempts_cb = Arc::clone(&sql_attempts);
+        let err = read_tidb_table_rows_with_policy(&policy, Duration::from_secs(15), || {
+            let attempts = Arc::clone(&sql_attempts_cb);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(SqlError::new(
+                    tidb_base::errno::ErrNoSuchTable,
+                    "Table 'mysql.tidb' doesn't exist",
+                ))
+            }
+        })
+        .await
+        .expect_err("missing table should fail immediately");
+        assert_eq!(err.code, tidb_base::errno::ErrNoSuchTable);
+        assert_eq!(sql_attempts.load(Ordering::SeqCst), 1);
     }
 }

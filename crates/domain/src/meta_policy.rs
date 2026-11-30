@@ -290,7 +290,7 @@ mod tests {
                 Duration::from_millis(10),
             ],
             jitter_percent: 20,
-            max_retry_budget: Some(Duration::from_millis(100)),
+            max_retry_budget: Some(Duration::from_secs(2)),
         };
 
         let attempts = AtomicUsize::new(0);

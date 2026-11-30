@@ -676,7 +676,7 @@ impl Domain {
                 Some(&mut exit_rx),
                 MetaReadPolicy::is_retryable_meta_error,
                 || async {
-                    let m = self.get_snapshot_meta(version);
+                    let m = self.meta_reader_at(version, MetaReadTier::Probe, false);
                     let (enable, is_null, err) = m.get_metadata_lock().await;
                     err?;
                     Ok((enable, is_null))
@@ -740,6 +740,13 @@ impl Domain {
         meta::new_reader(snapshot).with_strict_meta_decode(strict)
     }
 
+    // glue: helper for Domain::get_snapshot_meta and snapshot schema loads (single-attempt 3s timeout, default data-plane priority, domain.go:301)
+    fn snapshot_meta_reader_at(&self, start_ts: u64, strict: bool) -> Mutator {
+        let snapshot: Arc<dyn Snapshot> = self.store.get_snapshot(new_version(start_ts));
+        snapshot.set_option(tidb_kv::option::TiKVClientReadTimeout, Box::new(3_000u64));
+        meta::new_reader(snapshot).with_strict_meta_decode(strict)
+    }
+
     /// GetSchemaLease returns the schema lease.
     // go: Domain.GetSchemaLease L1
     pub fn get_schema_lease(&self) -> Duration {
@@ -767,7 +774,7 @@ impl Domain {
     /// GetSnapshotMeta gets a new snapshot meta at startTS.
     // go: Domain.GetSnapshotMeta L1
     pub fn get_snapshot_meta(&self, start_ts: u64) -> Mutator {
-        self.meta_reader_at(start_ts, MetaReadTier::Probe, false)
+        self.snapshot_meta_reader_at(start_ts, false)
     }
 
     /// GetSnapshotInfoSchema gets a snapshot information schema.
@@ -874,11 +881,16 @@ impl Domain {
         let mut exit_rx = self.exit_tx.subscribe();
 
         let (needed_schema_version, probe_m) = loop {
-            let probe_m = self.meta_reader_at(start_ts, MetaReadTier::Probe, true);
+            let probe_m = if is_snapshot {
+                self.snapshot_meta_reader_at(start_ts, true)
+            } else {
+                self.meta_reader_at(start_ts, MetaReadTier::Probe, true)
+            };
             match probe_m.get_schema_version_with_non_empty_diff().await {
                 Ok(v) => break (v, probe_m),
                 Err(err) => {
-                    if MetaReadPolicy::is_retryable_meta_error(&err)
+                    if !is_snapshot
+                        && MetaReadPolicy::is_retryable_meta_error(&err)
                         && self
                             .wait_meta_retry(policy, &mut retry_idx, retry_started, &mut exit_rx)
                             .await
@@ -1008,7 +1020,8 @@ impl Domain {
                         break;
                     }
                     Err(DiffLoadFailure::Other(e)) => {
-                        if MetaReadPolicy::is_retryable_meta_error(&e)
+                        if !is_snapshot
+                            && MetaReadPolicy::is_retryable_meta_error(&e)
                             && !is_non_retryable_diff_error(&e)
                             && self
                                 .wait_meta_retry(
@@ -1031,65 +1044,42 @@ impl Domain {
         }
 
         // log-skip: pkg/domain/domain.go:375 failpoint mock-load-schema-long-time not ported
-        // Unified Strict Full Reload (live loads collect L3/L4 results; snapshots stay isolated).
+        // Unified Strict Full Reload (live loads collect L3/L4 results; snapshots stay isolated
+        // with Go's single-attempt 3s GetSnapshotMeta behavior, domain.go:301).
+        if is_snapshot {
+            let full_m = self.snapshot_meta_reader_at(start_ts, true);
+            let snap_report = StrictScanReport::default();
+            let schemas = self
+                .fetch_all_schemas_with_tables(&full_m, &snap_report)
+                .await?;
+            if let Some(fail) = snap_report.systable_error.lock().take() {
+                return Err(incompatible_systable_err(
+                    "mysql",
+                    &fail.table,
+                    (fail.table_version > MAX_SUPPORTED_TABLE_INFO_VERSION)
+                        .then_some(fail.table_version),
+                    &fail.detail,
+                ));
+            }
+            let l3_entries = std::mem::take(&mut *snap_report.incompatible.lock());
+            let policies = self.fetch_policies(&full_m).await?;
+            let resource_groups = self.fetch_resource_groups(&full_m).await?;
+            // Throwaway snapshot `Data` never enables live `kind="table"` gauge updates.
+            let data = new_data();
+            let mut builder =
+                new_builder(Some(Arc::clone(&self.requirement)), None, Arc::clone(&data));
+            builder.set_refuse_unknown_actions(true);
+            builder
+                .init_with_db_infos(schemas, policies, resource_groups, needed_schema_version)
+                .await?;
+            data.replace_incompatible_tables(l3_entries);
+            let is = Arc::new(builder.build(start_ts).await);
+            self.info_cache.insert(Arc::clone(&is), schema_ts);
+            return Ok((is, false, current_schema_version, None));
+        }
+
         loop {
             let full_m = self.meta_reader_at(start_ts, MetaReadTier::FullLoad, true);
-            if is_snapshot {
-                let res: Result<LoadResult, Error> = async {
-                    let snap_report = StrictScanReport::default();
-                    let schemas = self
-                        .fetch_all_schemas_with_tables(&full_m, &snap_report)
-                        .await?;
-                    if let Some(fail) = snap_report.systable_error.lock().take() {
-                        return Err(incompatible_systable_err(
-                            "mysql",
-                            &fail.table,
-                            (fail.table_version > MAX_SUPPORTED_TABLE_INFO_VERSION)
-                                .then_some(fail.table_version),
-                            &fail.detail,
-                        ));
-                    }
-                    let l3_entries = std::mem::take(&mut *snap_report.incompatible.lock());
-                    let policies = self.fetch_policies(&full_m).await?;
-                    let resource_groups = self.fetch_resource_groups(&full_m).await?;
-                    // Throwaway snapshot `Data` never enables live `kind="table"` gauge updates.
-                    let data = new_data();
-                    let mut builder =
-                        new_builder(Some(Arc::clone(&self.requirement)), None, Arc::clone(&data));
-                    builder.set_refuse_unknown_actions(true);
-                    builder
-                        .init_with_db_infos(
-                            schemas,
-                            policies,
-                            resource_groups,
-                            needed_schema_version,
-                        )
-                        .await?;
-                    data.replace_incompatible_tables(l3_entries);
-                    let is = Arc::new(builder.build(start_ts).await);
-                    self.info_cache.insert(Arc::clone(&is), schema_ts);
-                    Ok((is, false, current_schema_version, None))
-                }
-                .await;
-                match res {
-                    Ok(ok) => return Ok(ok),
-                    Err(e) => {
-                        if MetaReadPolicy::is_retryable_meta_error(&e)
-                            && self
-                                .wait_meta_retry(
-                                    policy,
-                                    &mut retry_idx,
-                                    retry_started,
-                                    &mut exit_rx,
-                                )
-                                .await
-                        {
-                            continue;
-                        }
-                        return Err(e);
-                    }
-                }
-            }
 
             match self
                 .load_info_schema_strict(
@@ -1857,7 +1847,6 @@ impl Domain {
                                 &domain.store,
                                 &domain.info_cache,
                                 &domain.meta_read_policy,
-                                domain.schema_lease,
                                 &mut exit_rx,
                             )
                             .await;
@@ -2282,15 +2271,12 @@ impl Domain {
         let domain_schema_ver = is.schema_meta_version();
         let min_job_id = self.min_job_id_refresher.get_curr_min_job_id();
         let policy = self.meta_read_policy();
-        let mut exit_rx = self.exit_tx.subscribe();
         match read_mdl_check_table_info(
             self.store.as_ref(),
             is.as_ref(),
             min_job_id,
             domain_schema_ver,
             &policy,
-            self.schema_lease,
-            Some(&mut exit_rx),
         )
         .await
         {

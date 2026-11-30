@@ -388,6 +388,12 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 
 **默认组合建议（维护者决定）**：默认启用 **1 + 2（分级短超时与快速重试）+ 4（`ControlRuntime` + `ctrl_kv`）**，并把 **3（连续失败后可控降级）** 作为 `Domain` 可配置读策略，经 `T4b` `#481` 第 1 项实测结果校准阈值。
 
+> **Part 2f 落地细则与日志口径补充**：
+> - **第 1 项全路径透传**：通过 `dulao5/client-rust#31` 在 `TransactionOptions` 增加 `priority` 与 `request_source`，默认快照路径的 `get`/`get_at_max_ts`/`batch_get`/`scan`/`scanner` 以及 coprocessor 请求均把 `CommandPri::High` 与内部 `RequestSource`（`InternalTxnMeta` / `InternalTxnPrivilege` / `InternalTxnSysVar`，按 Go TiDB v8.5.8 常量映射为 `internal_others`）真实写入 `kvrpcpb::Context` 发往 TiKV；用户正常数据面快照不设置上述隔离字段。
+> - **面向用户的历史快照路径保持 Go 行为**：`Domain::get_snapshot_meta` 与 `load_info_schema(..., is_snapshot = true)`（服务 `tidb_snapshot` / `AS OF`）保持 Go `domain.go:301` 的单次 `3s` 超时与普通数据面优先级/来源，不进入控制面重试循环。
+> - **MDL / `MinJobIDRefresher` 循环内单次尝试**：`refresh_mdl_check_table_info` 与 `MinJobIDRefresher::refresh` 携带 `PriorityHigh`、`InternalTxnMeta` 与 `1s` Probe 超时，但单次失败即按 Go（`domain.go:1039-1042`、`min_job_id.go`）打日志返回，由外层主循环下一拍重试，避免在 `load_schema_in_loop` 内同步退避拖慢 schema reload 节拍。
+> - **本地单次超时错误文本**：`poc-kv` 在单次尝试触发 `tokio::time::timeout` 时返回 `KV read timed out after <N>ms`；当预算内全部重试耗尽时，该文本会出现在控制面失败日志（如 `reload schema in loop failed`、`sysvar cache rebuild failed`、`privilege reload failed`）中。
+
 #### 2.6.3 `#481` 第 3 项：Schema Lease 失效后的只读降级（已决 `D4 = (a)`：`zhigang-du` 2026-11-29，**不启用**）
 
 负责人已于 2026-11-29 裁决 **`D4 = (a)`**：维持已决裁决 **`R13`（`#252`）** 不变，与 Go v8.5.8 保持一致——**不在后 PoC 只读路径实现 schema lease 失效后的自动 Stale Read 降级**（亦不新增 `--schema-stale-degrade` 或 `tidbrs_schema_stale_degraded` 指标）；过渡期 PoC 沿用既有 `500ms × 10` 重试后回退 `ADR 0003` 的行为。以下原方案 5 项不变量仅作历史设计归档，Part 2f **不予实施**（如未来重新立项，须重新走 §9.1 审批并修订 `R13`）：

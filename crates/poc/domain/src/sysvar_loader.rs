@@ -592,14 +592,16 @@ async fn fetch_cluster_sysvar_state_with_backend(
             )
             .await?;
             let Some(tbl) = tables.get("global_variables") else {
-                return Err(crate::Error::Other(
+                return Err(crate::Error::NonRetryableMeta(
                     "mysql.global_variables not found in the cluster's metadata".to_owned(),
                 ));
             };
             let gv_rows =
                 scan_table_records_with_options(kv, ts, tbl.id, &sysvar_data_opts).await?;
             let globals = decode_global_variables(tbl, &gv_rows).map_err(|e| {
-                crate::Error::Other(tag_sysvar_decode_error("global_variables", e).to_string())
+                crate::Error::NonRetryableMeta(
+                    tag_sysvar_decode_error("global_variables", e).to_string(),
+                )
             })?;
             let tidb = match tables.get("tidb") {
                 Some(tidb_tbl) => {
@@ -607,7 +609,9 @@ async fn fetch_cluster_sysvar_state_with_backend(
                         scan_table_records_with_options(kv, ts, tidb_tbl.id, &sysvar_data_opts)
                             .await?;
                     decode_global_variables(tidb_tbl, &tidb_rows).map_err(|e| {
-                        crate::Error::Other(tag_sysvar_decode_error("tidb", e).to_string())
+                        crate::Error::NonRetryableMeta(
+                            tag_sysvar_decode_error("tidb", e).to_string(),
+                        )
                     })?
                 }
                 None => HashMap::new(),

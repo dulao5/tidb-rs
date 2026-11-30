@@ -61,19 +61,21 @@ pub struct KeyRange {
 
 /// Per-snapshot / per-read execution options carried by [`KvSnapshot`].
 ///
-/// Forwarding behavior onto `tikv_client` (pinned `dulao5/client-rust` rev `0ddfbda`):
+/// Forwarding behavior onto `tikv_client` (pinned `dulao5/client-rust` rev `3d14660` / PR #31):
 /// - `timeout`: forwarded to `TransactionOptions::read_timeout` (setting TiKV's
 ///   `Context.max_execution_duration_ms` and first-attempt RPC timeout on `get` / `batch_get`)
 ///   AND enforced locally around each `get`, `batch_get`, `scan`, and coprocessor chunk wait via
 ///   `tokio::time::timeout`, because `tikv_client` retries drop `read_timeout` back to default
 ///   30s/60s and `scan` ignores `TransactionOptions::read_timeout`.
-/// - `priority`, `request_source`, `replica_read`: forwarded to `tidb_store::driver`
-///   (`TikvSnapshot::set_option` when `TIDB_RS_POINT_GET=store-driver`) and onto coprocessor
-///   `CopRequest` (`kvrpcpb::Context::{priority, request_source}` supported natively on wire),
-///   while retained in `ReadOptions` for transactional `tikv_client::Snapshot` reads because
-///   `tikv_client` does not expose `CommandPri`, `RequestSource`, or `ReplicaRead` setters on
-///   ordinary `TransactionOptions` / `Snapshot` RPCs (outside hardcoded `CommandPri::High` in
-///   `get_at_max_ts`).
+/// - `priority` and `request_source`: forwarded natively onto `TransactionOptions::{priority,
+///   request_source}` (propagating `kvrpcpb::Context::{priority, request_source}` on all
+///   transactional `get`, `get_at_max_ts`, `batch_get`, `scan`, and `scanner` RPCs to TiKV),
+///   onto `CopRequest` for coprocessor RPCs, and onto `tidb_store::driver` when
+///   `TIDB_RS_POINT_GET=store-driver` is enabled. Note: lock-resolution helper RPCs
+///   (`CheckTxnStatus` / `ResolveLock`) issued internally by `tikv_client` during read lock
+///   resolution still use default context.
+/// - `replica_read`: forwarded to `tidb_store::driver` and `CopRequest`; control-plane reads keep
+///   `ReplicaReadLeader` (per D06.5 owner decision D4 = (a)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadOptions {
     /// Request priority (`tidb_kv::kv::PriorityNormal` / `PriorityLow` / `PriorityHigh`).
@@ -152,8 +154,43 @@ impl ReadOptions {
     }
 
     /// Formats the wire `kvrpcpb::Context.request_source` string using client-go rules.
+    /// Formats the canonical TiDB/TiKV `Context.request_source` string (e.g. `"internal_others"`
+    /// for `InternalTxnMeta` / `InternalTxnPrivilege` / `InternalTxnSysVar`, or `"internal_ddl"`).
     pub fn effective_request_source(&self) -> String {
         tidb_store::copr::tikv::get_request_source(&self.request_source)
+    }
+
+    /// Maps `self.priority` to an optional `kvrpcpb::CommandPri` override for `TransactionOptions`
+    /// (`None` for `PriorityNormal` so default data-plane reads and `u64::MAX` gets keep their
+    /// built-in priorities).
+    pub fn command_priority(&self) -> Option<tikv_client::proto::kvrpcpb::CommandPri> {
+        match self.priority {
+            tidb_kv::kv::PriorityHigh => Some(tikv_client::proto::kvrpcpb::CommandPri::High),
+            tidb_kv::kv::PriorityLow => Some(tikv_client::proto::kvrpcpb::CommandPri::Low),
+            _ => None,
+        }
+    }
+
+    /// Returns the non-empty wire `Context.request_source` when `self.request_source` was set,
+    /// or `None` for default data-plane snapshots.
+    pub fn wire_request_source(&self) -> Option<String> {
+        if self.request_source == Default::default() {
+            None
+        } else {
+            Some(self.effective_request_source())
+        }
+    }
+
+    /// Builds read-only `tikv_client::TransactionOptions` carrying `timeout`, `priority`, and
+    /// `request_source` so transactional snapshot `get`/`batch_get`/`scan`/`scanner` RPCs send
+    /// them on the wire to TiKV.
+    pub fn to_transaction_options(&self, retry: tikv_client::RetryOptions) -> TransactionOptions {
+        TransactionOptions::new_optimistic()
+            .read_only()
+            .retry_options(retry)
+            .read_timeout(self.timeout.filter(|d| !d.is_zero()))
+            .priority(self.command_priority())
+            .request_source(self.wire_request_source())
     }
 }
 
@@ -659,10 +696,7 @@ impl KvClient {
     /// priority, internal request source, replica-read preference, and per-try read timeout).
     pub fn snapshot_with_options(&self, ts: u64, mut read_options: ReadOptions) -> KvSnapshot {
         read_options.timeout = read_options.timeout.filter(|d| !d.is_zero());
-        let options = TransactionOptions::new_optimistic()
-            .read_only()
-            .retry_options(self.retry.clone())
-            .read_timeout(read_options.timeout);
+        let options = read_options.to_transaction_options(self.retry.clone());
         let driver = self.driver.as_ref().map(|kv| {
             let snap = tidb_store::driver::txn::snapshot::new_snapshot(kv.get_snapshot(ts));
             apply_read_options_to_driver(&snap, &read_options);
@@ -1025,5 +1059,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok, 99);
+    }
+
+    #[test]
+    fn read_options_to_transaction_options_forwards_priority_and_request_source() {
+        let retry = tidb_retry_options();
+        let meta = ReadOptions::internal_meta(Some(Duration::from_secs(1)));
+        assert_eq!(
+            meta.command_priority(),
+            Some(tikv_client::proto::kvrpcpb::CommandPri::High)
+        );
+        assert_eq!(
+            meta.wire_request_source().as_deref(),
+            Some("internal_others")
+        );
+        assert_eq!(
+            meta.to_transaction_options(retry.clone()),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(retry.clone())
+                .read_timeout(Some(Duration::from_secs(1)))
+                .priority(Some(tikv_client::proto::kvrpcpb::CommandPri::High))
+                .request_source(Some("internal_others".to_owned()))
+        );
+
+        let priv_opts = ReadOptions::internal_control(
+            tidb_kv::option::InternalTxnPrivilege,
+            Some(Duration::from_secs(5)),
+        );
+        assert_eq!(
+            priv_opts.wire_request_source().as_deref(),
+            Some("internal_others")
+        );
+
+        let ddl_opts = ReadOptions::internal_control(
+            tidb_kv::option::InternalTxnDDL,
+            Some(Duration::from_secs(2)),
+        );
+        assert_eq!(
+            ddl_opts.wire_request_source().as_deref(),
+            Some("internal_ddl")
+        );
+
+        let plain = ReadOptions::default();
+        assert_eq!(plain.command_priority(), None);
+        assert_eq!(plain.wire_request_source(), None);
+        assert_eq!(
+            plain.to_transaction_options(retry.clone()),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(retry)
+                .read_timeout(None)
+                .priority(None)
+                .request_source(None)
+        );
     }
 }

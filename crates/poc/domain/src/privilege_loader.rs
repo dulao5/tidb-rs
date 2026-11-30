@@ -486,26 +486,14 @@ pub(crate) fn is_retryable_poc_error(err: &Error) -> bool {
             }
             !matches!(kv_err, poc_kv::Error::KeyError(_))
         }
-        Error::Meta(_) | Error::Sql(_) => false,
+        Error::Meta(_) | Error::Sql(_) | Error::NonRetryableMeta(_) => false,
         Error::Etcd(_) | Error::Timeout => true,
         Error::Other(msg) => {
             let dummy = tidb_base::errors::new(msg.clone());
-            if !MetaReadPolicy::is_retryable_meta_error(&dummy) {
-                return false;
-            }
-            if extract_core_systable_from_error(msg)
-                .and_then(|tbl| classify_systable_error_msg("mysql", tbl, msg))
-                .is_some()
-            {
-                return false;
-            }
-            !(msg.contains("corrupted TableInfo JSON")
-                || msg.contains("not found in cluster metadata")
-                || msg.contains("not found in the cluster's metadata")
-                || msg.contains("decode row of mysql.")
-                || msg.contains("decode handle of mysql.")
-                || msg.contains("decode handle datums of mysql.")
-                || msg.contains("table metadata missing"))
+            MetaReadPolicy::is_retryable_meta_error(&dummy)
+                && extract_core_systable_from_error(msg)
+                    .and_then(|tbl| classify_systable_error_msg("mysql", tbl, msg))
+                    .is_none()
         }
     }
 }
@@ -544,7 +532,7 @@ pub(crate) async fn load_privileges_from_backend(
 
             // `mysql.user` is mandatory (matching Go `MySQLPrivilege.LoadAll`).
             let user_tbl = tables.get("user").ok_or_else(|| {
-                Error::Other("mysql.user table not found in cluster metadata".to_owned())
+                Error::NonRetryableMeta("mysql.user table not found in cluster metadata".to_owned())
             })?;
             let user_rows =
                 scan_table_records_with_options(kv, ts, user_tbl.id, &data_opts).await?;
@@ -834,7 +822,7 @@ pub(crate) fn decode_mysql_table_infos_pairs(
             // extensions never trigger L4 node refusal.
             let mut tbl = TableInfo::default();
             tbl.unmarshal_json(&v).map_err(|e| {
-                Error::Other(format!(
+                Error::NonRetryableMeta(format!(
                     "corrupted TableInfo JSON in mysql meta (table_id={table_id}): {e}"
                 ))
             })?;
@@ -898,13 +886,15 @@ impl<'a> RowDecoder<'a> {
     }
 
     fn decode(&self, key: &[u8], val: &[u8]) -> Result<HashMap<i64, Datum>> {
-        let row = tc::decode_row_to_datum_map(val, &self.col_types, Some(&self.loc))
-            .map_err(|e| Error::Other(format!("decode row of mysql.{}: {e}", self.table_name)))?;
+        let row =
+            tc::decode_row_to_datum_map(val, &self.col_types, Some(&self.loc)).map_err(|e| {
+                Error::NonRetryableMeta(format!("decode row of mysql.{}: {e}", self.table_name))
+            })?;
         if self.handle_col_ids.is_empty() {
             return Ok(row);
         }
         let handle = tc::decode_row_key(key).map_err(|e| {
-            Error::Other(format!("decode handle of mysql.{}: {e}", self.table_name))
+            Error::NonRetryableMeta(format!("decode handle of mysql.{}: {e}", self.table_name))
         })?;
         let (merged, res) = tc::decode_handle_to_datum_map(
             Some(&handle),
@@ -914,7 +904,7 @@ impl<'a> RowDecoder<'a> {
             Some(row),
         );
         res.map_err(|e| {
-            Error::Other(format!(
+            Error::NonRetryableMeta(format!(
                 "decode handle datums of mysql.{}: {e}",
                 self.table_name
             ))
