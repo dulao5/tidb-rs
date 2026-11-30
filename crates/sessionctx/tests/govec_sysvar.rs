@@ -488,9 +488,39 @@ fn is_r38_status_vars_diff(op: &str, args: &[Value], got: &Value, want: &Value) 
     saw_cipher_list
 }
 
+/// Checks whether `rec` differs from Go's expectation strictly as ruling R44 specifies:
+/// `SysVar::validate` rejects every valid non-`leader` enum value of `tidb_replica_read`
+/// with `1235` (`ErrNotSupportedYet`) for both `SESSION` and `GLOBAL` scopes while keeping the
+/// normalized enum string and preserving `1231` for invalid values.
+fn is_r44_replica_read_validate_diff(
+    op: &str,
+    args: &[Value],
+    got_out: &Value,
+    got_err: Option<&Error>,
+    rec: &Value,
+) -> bool {
+    if op != "validate" || args.first().and_then(Value::as_str) != Some("tidb_replica_read") {
+        return false;
+    }
+    if !rec["err"].is_null() || got_out != &rec["out"] {
+        return false;
+    }
+    let Some(norm) = got_out.get("v").and_then(Value::as_str) else {
+        return false;
+    };
+    if norm == "leader" {
+        return false;
+    }
+    let want_msg = format!(
+        "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='{norm}' (only 'leader' is supported)'"
+    );
+    got_err.is_some_and(|e| String::from_utf8_lossy(&e.error()) == want_msg)
+}
+
 enum CheckOutcome {
     Match,
     RuledR38,
+    RuledR44,
     Diff(String),
 }
 
@@ -512,6 +542,7 @@ fn check(rec: &Value) -> CheckOutcome {
         Err(p) => return CheckOutcome::Diff(format!("Rust panicked: {}", panic_msg(p))),
     };
     let mut ruled_r38 = false;
+    let mut ruled_r44 = false;
     if out != rec["out"] {
         if is_r38_status_vars_diff(op, args, &out, &rec["out"]) {
             ruled_r38 = true;
@@ -526,7 +557,11 @@ fn check(rec: &Value) -> CheckOutcome {
         Some(want_err["msg"].clone())
     };
     if got_err != want {
-        return CheckOutcome::Diff(format!("err: got {got_err:?}, want {want:?}"));
+        if is_r44_replica_read_validate_diff(op, args, &out, err.as_ref(), rec) {
+            ruled_r44 = true;
+        } else {
+            return CheckOutcome::Diff(format!("err: got {got_err:?}, want {want:?}"));
+        }
     }
     let got_w: Vec<Value> = warns.iter().map(msg).collect();
     let want_w: Vec<Value> = rec["warnings"]
@@ -538,12 +573,14 @@ fn check(rec: &Value) -> CheckOutcome {
     }
     if ruled_r38 {
         CheckOutcome::RuledR38
+    } else if ruled_r44 {
+        CheckOutcome::RuledR44
     } else {
         CheckOutcome::Match
     }
 }
 
-fn replay(path: &str) -> usize {
+fn replay(path: &str) -> (usize, usize) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
     gz.read_to_string(&mut text).unwrap();
@@ -556,6 +593,7 @@ fn replay(path: &str) -> usize {
     std::panic::set_hook(Box::new(|_| {}));
     let mut fails = vec![];
     let mut r38_ruled = 0usize;
+    let mut r44_ruled = 0usize;
     let mut n = 0;
     for line in lines {
         n += 1;
@@ -563,6 +601,7 @@ fn replay(path: &str) -> usize {
         match check(&rec) {
             CheckOutcome::Match => {}
             CheckOutcome::RuledR38 => r38_ruled += 1,
+            CheckOutcome::RuledR44 => r44_ruled += 1,
             CheckOutcome::Diff(mut why) => {
                 let mut l = line.to_owned();
                 l.truncate(400);
@@ -584,7 +623,7 @@ fn replay(path: &str) -> usize {
             .join("\n")
     );
     assert_eq!(n as u64, header["records"].as_u64().unwrap());
-    r38_ruled
+    (r38_ruled, r44_ruled)
 }
 
 #[test]
@@ -593,14 +632,107 @@ fn govec_sysvar() {
         "{}/tests/vectors/v8.5.8/{GO_TARGET}/sysvar.jsonl.gz",
         env!("CARGO_MANIFEST_DIR")
     );
-    let r38_ruled = replay(&main_path);
+    let (r38_ruled, r44_ruled) = replay(&main_path);
     assert_eq!(
         r38_ruled, 1,
         "{main_path}: expected exactly 1 record ruled by R38 (Ssl_cipher_list)"
     );
+    assert_eq!(
+        r44_ruled, 40,
+        "{main_path}: expected exactly 40 records ruled by R44 (tidb_replica_read non-leader)"
+    );
     if let Ok(extra) = std::env::var("GOVEC_SYSVAR_FILES") {
         for f in extra.split(',').filter(|f| !f.is_empty()) {
             replay(f);
+        }
+    }
+}
+
+/// Ruling R44 (Constitution Art. 5 / specs/D07.1-store/spec.md §7.2 D07.1-D2):
+/// `tidb_replica_read` accepts only `leader` (`0`, case-insensitive) and rejects every other
+/// valid Go v8.5.8 enum value (including `learner` and ordinals `1..=6`) at `SysVar::validate`
+/// time with `1235` (`ErrNotSupportedYet`) for both `SESSION` and `GLOBAL` scopes, while keeping
+/// `1231` (`ErrWrongValueForVar`) for invalid values and leaving the session unchanged.
+#[test]
+fn r44_tidb_replica_read_rejects_non_leader_with_1235() {
+    let sv = get_sys_var("tidb_replica_read").expect("tidb_replica_read registered");
+    let mut vars = fresh_vars(&json!({}));
+
+    // Accepted values: leader / LEADER / 0.
+    for val in ["leader", "LEADER", "Leader", "0"] {
+        let (norm, res) = sv.validate(&mut vars, val, ScopeSession);
+        assert_eq!(norm, "leader", "session validate({val})");
+        assert!(res.is_ok(), "session validate({val}): {res:?}");
+        assert!(
+            vars.set_system_var("tidb_replica_read", val).is_ok(),
+            "set_system_var({val})"
+        );
+        assert_eq!(vars.get_system_var("tidb_replica_read").0, "leader");
+        assert_eq!(vars.get_replica_read(), tidb_kv::option::ReplicaReadLeader);
+
+        let (norm_g, res_g) = sv.validate(&mut vars, val, ScopeGlobal);
+        assert_eq!(norm_g, "leader", "global validate({val})");
+        assert!(res_g.is_ok(), "global validate({val}): {res_g:?}");
+        // Global SET of 'leader' still hits the read-only node's SET GLOBAL 1235.
+        let g_err = vars
+            .set_global_sys_var("tidb_replica_read", val)
+            .expect_err("SET GLOBAL rejected on read-only node");
+        assert!(
+            String::from_utf8_lossy(&g_err.error()).contains("SET GLOBAL on tidb-rs"),
+            "global leader err: {}",
+            String::from_utf8_lossy(&g_err.error())
+        );
+    }
+
+    // Valid non-leader enum values (names, mixed case, ordinals 1..=6, including learner) -> 1235.
+    for (input, canonical) in [
+        ("prefer-leader", "prefer-leader"),
+        ("PREFER-LEADER", "prefer-leader"),
+        ("1", "prefer-leader"),
+        ("follower", "follower"),
+        ("FOLLOWER", "follower"),
+        ("2", "follower"),
+        ("leader-and-follower", "leader-and-follower"),
+        ("3", "leader-and-follower"),
+        ("closest-replicas", "closest-replicas"),
+        ("4", "closest-replicas"),
+        ("closest-adaptive", "closest-adaptive"),
+        ("5", "closest-adaptive"),
+        ("learner", "learner"),
+        ("LEARNER", "learner"),
+        ("6", "learner"),
+    ] {
+        let want_msg = format!(
+            "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='{canonical}' (only 'leader' is supported)'"
+        );
+        for scope in [ScopeSession, ScopeGlobal] {
+            let (norm, res) = sv.validate(&mut vars, input, scope);
+            assert_eq!(norm, canonical, "validate({input}, {scope:?})");
+            let err = res.expect_err("non-leader must be rejected");
+            assert_eq!(String::from_utf8_lossy(&err.error()), want_msg);
+        }
+        let s_err = vars
+            .set_system_var("tidb_replica_read", input)
+            .expect_err("session set must reject non-leader");
+        assert_eq!(String::from_utf8_lossy(&s_err.error()), want_msg);
+        let g_err = vars
+            .set_global_sys_var("tidb_replica_read", input)
+            .expect_err("global set must reject non-leader");
+        assert_eq!(String::from_utf8_lossy(&g_err.error()), want_msg);
+        // Session remains at 'leader' and usable after each rejection.
+        assert_eq!(vars.get_system_var("tidb_replica_read").0, "leader");
+        assert_eq!(vars.get_replica_read(), tidb_kv::option::ReplicaReadLeader);
+    }
+
+    // Invalid values still return Go's 1231 (ErrWrongValueForVar), never 1235.
+    for bad in ["", "invalid", "7", "-1", "ON", "OFF", " leader"] {
+        let want_msg = format!(
+            "[variable:1231]Variable 'tidb_replica_read' can't be set to the value of '{bad}'"
+        );
+        for scope in [ScopeSession, ScopeGlobal] {
+            let (_, res) = sv.validate(&mut vars, bad, scope);
+            let err = res.expect_err("invalid value must fail with 1231");
+            assert_eq!(String::from_utf8_lossy(&err.error()), want_msg);
         }
     }
 }
