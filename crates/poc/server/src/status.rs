@@ -2,7 +2,8 @@
 //!
 //! - `GET /metrics`: Prometheus text exposition of every metric (`tidb_metrics::gather_text`).
 //! - `GET /status`: `{"connections":N,"version":"...","git_hash":"..."}` like Go's
-//!   `/status` (without Go's `status.init_stats_percentage`: there are no statistics here).
+//!   `/status` (without Go's `status.init_stats_percentage`: there are no statistics here), or HTTP
+//!   `500 Internal Server Error` with an empty body while L2/L4 node refusal is active.
 //!
 //! Every other path answers `404 page not found` (Go's `http.NotFound` text). The listener
 //! speaks HTTP/1.1 and HTTP/2 (prior knowledge). HTTP/2 requests with a gRPC content type go
@@ -59,6 +60,8 @@ pub struct StatusInfo {
     pub session_mgr: Option<Arc<tidb_server::session_mgr::ServerSessionManager>>,
     /// Optional etcd label updater invoked by `POST /labels`.
     pub label_updater: Option<LabelUpdater>,
+    /// Shared rolling-upgrade guard checked by `GET /status` (`#589 Option A`).
+    pub upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
 }
 
 impl std::fmt::Debug for StatusInfo {
@@ -69,6 +72,7 @@ impl std::fmt::Debug for StatusInfo {
             .field("listen_host", &self.listen_host)
             .field("has_session_mgr", &self.session_mgr.is_some())
             .field("has_label_updater", &self.label_updater.is_some())
+            .field("has_upgrade_guard", &self.upgrade_guard.is_some())
             .finish()
     }
 }
@@ -197,7 +201,17 @@ async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
             tidb_metrics::encode::CONTENT_TYPE,
             tidb_metrics::gather_text(),
         ),
-        (_, "/status") => response(StatusCode::OK, "application/json", status_json(info)),
+        (_, "/status") => {
+            if info.upgrade_guard.as_ref().is_some_and(|g| g.is_refused()) {
+                response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "application/json",
+                    String::new(),
+                )
+            } else {
+                response(StatusCode::OK, "application/json", status_json(info))
+            }
+        }
         (_, "/debug/route") => route_trace(req.uri().query()),
         (_, "/labels") => handle_labels(req, info).await,
         (&Method::POST, "/settings") => handle_settings(req).await,
@@ -635,8 +649,9 @@ pub(crate) mod tests {
         }
     }
 
-    async fn start_with_mgr(
+    async fn start_with_options(
         session_mgr: Option<Arc<tidb_server::session_mgr::ServerSessionManager>>,
+        upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
     ) -> TestServer {
         let guard = STATUS_SERVER_LOCK.lock().await;
         tidb_metrics::init(&tidb_metrics::ServerFacts {
@@ -653,6 +668,7 @@ pub(crate) mod tests {
             listen_host: "127.0.0.1".to_owned(),
             session_mgr,
             label_updater: None,
+            upgrade_guard,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -663,6 +679,12 @@ pub(crate) mod tests {
             handle,
             _guard: guard,
         }
+    }
+
+    async fn start_with_mgr(
+        session_mgr: Option<Arc<tidb_server::session_mgr::ServerSessionManager>>,
+    ) -> TestServer {
+        start_with_options(session_mgr, None).await
     }
 
     async fn start() -> TestServer {
@@ -996,6 +1018,7 @@ pub(crate) mod tests {
                 listen_host: bind_host.to_owned(),
                 session_mgr: None,
                 label_updater: None,
+                upgrade_guard: None,
             };
             let handle = tokio::spawn(async move {
                 serve(listener, info, async move {
@@ -1076,6 +1099,7 @@ pub(crate) mod tests {
                     listen_host: "127.0.0.1".to_owned(),
                     session_mgr: Some(Arc::clone(&mgr)),
                     label_updater: None,
+                    upgrade_guard: None,
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
                 let status_ctrl = ctrl_handle.clone();
@@ -1235,6 +1259,7 @@ pub(crate) mod tests {
             listen_host: "127.0.0.1".to_owned(),
             session_mgr: None,
             label_updater: Some(updater),
+            upgrade_guard: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1294,5 +1319,105 @@ pub(crate) mod tests {
             encoded,
             "{\n \"a\\u003cb\\u003e\\u0026c\": \"x\\u003cy\\u003e\\u0026z\\u2028\\u2029\",\n \"role\": \"read-only\"\n}"
         );
+    }
+
+    #[tokio::test]
+    async fn status_returns_500_when_upgrade_guard_refused_and_recovers() {
+        let upgrade_guard = Arc::new(tidb_domain::UpgradeGuard::new());
+        // `start_with_options` holds `STATUS_SERVER_LOCK` for the lifetime of `TestServer`.
+        let srv = start_with_options(None, Some(Arc::clone(&upgrade_guard))).await;
+        let addr = srv.addr;
+
+        // 1. Healthy: GET /status -> 200 OK JSON, GET /metrics -> 200 OK.
+        let status = get(addr, "/status").await;
+        assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+        assert!(
+            status.contains("content-type: application/json"),
+            "{status}"
+        );
+        assert!(
+            status.ends_with(
+                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc"}"#
+            ),
+            "{status}"
+        );
+        let metrics = get(addr, "/metrics").await;
+        assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
+
+        // 2. Refused via L2 diff refusal: GET /status -> 500 Internal Server Error + empty body,
+        //    GET /metrics -> still 200 OK.
+        upgrade_guard.trigger_diff_refusal(250, 100);
+        assert!(upgrade_guard.is_refused());
+        let refused_l2 = get(addr, "/status").await;
+        assert!(
+            refused_l2.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "{refused_l2}"
+        );
+        assert!(
+            refused_l2.contains("content-type: application/json"),
+            "{refused_l2}"
+        );
+        assert_eq!(
+            refused_l2.split("\r\n\r\n").nth(1),
+            Some(""),
+            "500 /status response must have empty body matching Go: {refused_l2:?}"
+        );
+        let metrics_l2 = get(addr, "/metrics").await;
+        assert!(metrics_l2.starts_with("HTTP/1.1 200 OK"), "{metrics_l2}");
+
+        // Recover L2 -> GET /status returns 200 OK JSON again.
+        upgrade_guard.clear_diff_refusal();
+        assert!(!upgrade_guard.is_refused());
+        let recovered_l2 = get(addr, "/status").await;
+        assert!(
+            recovered_l2.starts_with("HTTP/1.1 200 OK"),
+            "{recovered_l2}"
+        );
+        assert!(
+            recovered_l2.ends_with(
+                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc"}"#
+            ),
+            "{recovered_l2}"
+        );
+
+        // 3. Refused via L4 systable refusal: GET /status -> 500 empty body, GET /metrics -> 200 OK.
+        upgrade_guard.trigger_systable_refusal(
+            tidb_domain::SystableSource::SysVar,
+            "mysql",
+            "global_variables",
+            1,
+            6,
+            "incompatible sysvar schema",
+        );
+        assert!(upgrade_guard.is_refused());
+        let refused_l4 = get(addr, "/status").await;
+        assert!(
+            refused_l4.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "{refused_l4}"
+        );
+        assert!(
+            refused_l4.contains("content-type: application/json"),
+            "{refused_l4}"
+        );
+        assert_eq!(refused_l4.split("\r\n\r\n").nth(1), Some(""));
+        let metrics_l4 = get(addr, "/metrics").await;
+        assert!(metrics_l4.starts_with("HTTP/1.1 200 OK"), "{metrics_l4}");
+
+        // 4. Recovered from L4: GET /status -> 200 OK JSON again.
+        upgrade_guard.clear_systable_refusal(tidb_domain::SystableSource::SysVar);
+        assert!(!upgrade_guard.is_refused());
+        let recovered_l4 = get(addr, "/status").await;
+        assert!(
+            recovered_l4.starts_with("HTTP/1.1 200 OK"),
+            "{recovered_l4}"
+        );
+        assert!(
+            recovered_l4.ends_with(
+                r#"{"connections":0,"version":"8.0.11-TiDB-v8.5.8-tidb-rs","git_hash":"abc"}"#
+            ),
+            "{recovered_l4}"
+        );
+
+        srv.shutdown().await;
     }
 }

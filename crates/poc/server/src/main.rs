@@ -1021,6 +1021,7 @@ fn main() {
                 listen_host: effective_status_host.clone(),
                 session_mgr: Some(std::sync::Arc::clone(&session_mgr)),
                 label_updater,
+                upgrade_guard: Some(std::sync::Arc::clone(&upgrade_guard)),
             };
             let status_ctrl = ctrl_handle.clone();
             ctrl_handle.spawn(async move {

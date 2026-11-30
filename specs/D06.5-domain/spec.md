@@ -462,6 +462,9 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 2. **Go 节点对 `tidb-rs` `status_port` 的 RPC 扇出与 `mysql.tidb_mdl_view` 可见性差异**：
    - 当 `tidb-rs` 注册入 `/tidb/server/info/<ddl_id>` 且置 `disable_rpc = false` 时，同集群 Go TiDB 节点执行 `CLUSTER_*` 系统表、`mysql.tidb_mdl_view` 与 `FLUSH STATS_DELTA` 会通过 `status_port` 的 gRPC `Coprocessor` 向本机扇出 `TypeTableScan` / `TypeKill` 请求；
    - 当前 `crates/poc/server/src/rpc.rs`（`#562`）已实现 `ExecType::TypeKill`（支持跨节点 Global KILL）及合法 RPC 应答外壳，但对 **`TypeTableScan` 返回空表**；因此：**正在阻塞 Go DDL 的 `tidb-rs` 事务与 MDL 锁在 `mysql.tidb_mdl_view` 中不可见**，直至 `D12.13` / `D03.2` 补齐集群内存表 `status_port` RPC（已记入 §6 已知差异）。
+3. **HTTP `/status` 与 L2/L4 节点级拒服健康检查（`#589 Option A`，对照 `pkg/server/http_status.go:590-593`）**：
+   - `StatusInfo` 共享节点唯一的 `Arc<UpgradeGuard>`（`--schema-sync-engine=domain` 与 `--schema-sync-engine=poc` 均生效）：当 `UpgradeGuard::is_refused()` 为真（L2 或 L4 节点级拒服生效）时，`GET /status` 返回 **`500 Internal Server Error`**（`content-type: application/json`，空响应体），供 TiProxy 与负载均衡器即时摘除流量；待自愈清除节点级拒服后自动恢复 `200 OK` JSON；
+   - `GET /metrics` 保持 **`200 OK`**（持续导出 `tidbrs_unknown_metadata` 指标供监控采集），`/topology/tidb/<ip>:<listening_port>` 亦保持活跃不变。
 
 ### 4.3 Wire 错误码、Warning 与超时阈值
 
@@ -626,6 +629,7 @@ Go TiDB v8.5.8 在滚动升级时假定自己最终会被升级替换，因此�
 5. **Etcd Watch 收拢（3+1）、`MinJobIDRefresher` 只读扫描与 `changeSchemaCacheSize` 本地半边拆分（§2.3.2、§2.3.3、§2.5）**：单一 `EtcdClient` 复用 3 条 Go 原生 watch + 1 条 `/tidb/ddl/fg/owner` 缓存辅助 watch（消除重复 `/tidb/sysvars` watcher 并补齐 etcd TLS）；`refreshMDLCheckTableInfo` 搭配 `10s` `MinJobIDRefresher` 均走 `tidb-tablecodec`（不硬编码 `0`、不依赖 Restricted SQL）；`changeSchemaCacheSize` 照 `SwitchMDL` 仅同步本地 `InfoCache` 容量而不写 TiKV meta。
 6. **L3/L4 `unmarshal_json_strict` 仅对 `Domain` reload 启用（§2.4）**：保障 L1 测试、`govec` 向量及对端 `ServerInfo` 解码零变动；统一 L2 未知 diff、冷启动、`Restart`、`gap >= 10000` 执行严格全量重检逻辑。
 7. **`#539`（`#521`）既定内部规则（§2.0.4）**：`SysVarSync` 全模式启用、首载失败不致命、后续命令重试加载、`off` 模式默认兜底、`SetGlobal` 写副作用钩子留由 `#537` 分类跟进。
+8. **HTTP `/status` 联动 `UpgradeGuard::is_refused()` 返回 500（`#589 Option A`，§4.2 #3）**：`StatusInfo` 共享节点 `Arc<UpgradeGuard>`（`domain` 与 `poc` 引擎均生效），在 L2/L4 节点级拒服期间对 `GET /status` 返回 `500 Internal Server Error`（`content-type: application/json`，空响应体，对齐 Go `pkg/server/http_status.go:590-593`），恢复后即时还原 `200 OK` JSON；`/metrics`（`200 OK`）与 `/topology/tidb` 保持不变。
 
 ### 7.3 本文所用 ID
 
