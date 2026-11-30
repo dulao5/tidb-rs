@@ -46,6 +46,7 @@ pub static ERR_IO_TIMEOUT: LazyLock<Error> = LazyLock::new(|| errors::new("i/o t
 pub struct PacketIO {
     buf_read_conn: Option<Arc<BufferedReadConn>>,
     buf_writer: Option<BufWriter<DynWrite>>,
+    buf_writer_cap: usize,
     compressed_writer: Option<CompressedWriter>,
     compressed_reader: Option<CompressedReader>,
     read_timeout: Duration,
@@ -137,6 +138,7 @@ impl PacketIO {
         let mut p = Self {
             buf_read_conn: None,
             buf_writer: None,
+            buf_writer_cap: 0,
             compressed_writer: None,
             compressed_reader: None,
             read_timeout: Duration::ZERO,
@@ -159,6 +161,7 @@ impl PacketIO {
         let mut p = Self {
             buf_read_conn: None,
             buf_writer: None,
+            buf_writer_cap: 0,
             compressed_writer: None,
             compressed_reader: None,
             read_timeout: Duration::ZERO,
@@ -231,12 +234,14 @@ impl PacketIO {
     /// Sets the underlying buffered writer.
     // go: PacketIO.SetBufWriter L1
     pub fn set_buf_writer(&mut self, buf_writer: BufWriter<DynWrite>) {
+        self.buf_writer_cap = 0;
         self.buf_writer = Some(buf_writer);
     }
 
     /// Replaces the writer wrapped inside the 16 KiB buffered writer.
     // go: PacketIO.ResetBufWriter L1
     pub fn reset_buf_writer(&mut self, writer: DynWrite) {
+        self.buf_writer_cap = DEFAULT_WRITER_SIZE;
         self.buf_writer = Some(BufWriter::with_capacity(DEFAULT_WRITER_SIZE, writer));
     }
 
@@ -252,6 +257,7 @@ impl PacketIO {
         self.compression_algorithm = ca;
 
         let raw_writer = if let Some(bw) = self.buf_writer.take() {
+            self.buf_writer_cap = 0;
             Some(bw.into_inner())
         } else {
             self.compressed_writer
@@ -261,6 +267,7 @@ impl PacketIO {
 
         if ca == mysql::CompressionNone {
             if let Some(w) = raw_writer {
+                self.buf_writer_cap = DEFAULT_WRITER_SIZE;
                 self.buf_writer = Some(BufWriter::with_capacity(DEFAULT_WRITER_SIZE, w));
             }
             self.compressed_writer = None;
@@ -286,6 +293,7 @@ impl PacketIO {
     // go: PacketIO.SetBufferedReadConn L1
     pub fn set_buffered_read_conn(&mut self, buf_read_conn: Arc<BufferedReadConn>) {
         if let Some(writer) = buf_read_conn.take_writer() {
+            self.buf_writer_cap = DEFAULT_WRITER_SIZE;
             self.buf_writer = Some(BufWriter::with_capacity(DEFAULT_WRITER_SIZE, writer));
         }
         self.buf_read_conn = Some(buf_read_conn);
@@ -359,20 +367,41 @@ impl PacketIO {
 
     // go: PacketIO.readOnePacket L2 (uses async tokio timeout + conn_shutdown cancellation)
     async fn read_one_packet(&mut self) -> Result<Vec<u8>, Error> {
+        let mut data = Vec::new();
+        self.read_one_packet_into(&mut data, false).await?;
+        Ok(data)
+    }
+
+    // glue: read one MySQL frame directly into caller buffer, skipping timer/select when already buffered
+    async fn read_one_packet_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        append: bool,
+    ) -> Result<usize, Error> {
         let mut header = [0u8; 4];
         if self.compression_algorithm == mysql::CompressionNone {
-            let Some(conn) = self.buf_read_conn.as_ref().map(Arc::clone) else {
+            if self
+                .conn_shutdown
+                .as_ref()
+                .is_some_and(ChildToken::is_cancelled)
+            {
+                return Err(ERR_IO_TIMEOUT.share());
+            }
+            let Some(conn_ref) = self.buf_read_conn.as_ref() else {
                 return Err(errors::new("PacketIO has no BufferedReadConn"));
             };
-            let got_header = read_with_timeout_and_shutdown(
-                self.read_timeout,
-                self.conn_shutdown.as_ref(),
-                conn.read_full_or_eof(&mut header),
-            )
-            .await
-            .map_err(io_err_to_tidb)?;
-            if !got_header {
-                return Err(ERR_EOF.share());
+            if !conn_ref.try_read_buffered_exact(&mut header) {
+                let conn = Arc::clone(conn_ref);
+                let got_header = read_with_timeout_and_shutdown(
+                    self.read_timeout,
+                    self.conn_shutdown.as_ref(),
+                    conn.read_full_or_eof(&mut header),
+                )
+                .await
+                .map_err(io_err_to_tidb)?;
+                if !got_header {
+                    return Err(ERR_EOF.share());
+                }
             }
         } else {
             let got_header = self.read_compressed_full(&mut header, false).await?;
@@ -408,33 +437,51 @@ impl PacketIO {
             return Err(ErrNetPacketTooLarge.clone());
         }
 
-        let mut data = vec![0u8; length];
+        let base = if append {
+            out.len()
+        } else {
+            out.clear();
+            0
+        };
         if length > 0 {
+            out.resize(base + length, 0);
             if self.compression_algorithm == mysql::CompressionNone {
-                let Some(conn) = self.buf_read_conn.as_ref().map(Arc::clone) else {
+                if self
+                    .conn_shutdown
+                    .as_ref()
+                    .is_some_and(ChildToken::is_cancelled)
+                {
+                    return Err(ERR_IO_TIMEOUT.share());
+                }
+                let Some(conn_ref) = self.buf_read_conn.as_ref() else {
                     return Err(errors::new("PacketIO has no BufferedReadConn"));
                 };
-                let got_body = read_with_timeout_and_shutdown(
-                    self.read_timeout,
-                    self.conn_shutdown.as_ref(),
-                    conn.read_full_or_eof(&mut data),
-                )
-                .await
-                .map_err(io_err_to_tidb)?;
-                if !got_body {
-                    // Match Go `io.ReadFull(r, data)`: EOF after 0 body bytes returns `io.EOF`,
-                    // while EOF after 1..len body bytes returns `io.ErrUnexpectedEOF` above.
-                    return Err(ERR_EOF.share());
+                if !conn_ref.try_read_buffered_exact(&mut out[base..base + length]) {
+                    let conn = Arc::clone(conn_ref);
+                    let got_body = read_with_timeout_and_shutdown(
+                        self.read_timeout,
+                        self.conn_shutdown.as_ref(),
+                        conn.read_full_or_eof(&mut out[base..base + length]),
+                    )
+                    .await
+                    .map_err(io_err_to_tidb)?;
+                    if !got_body {
+                        // Match Go `io.ReadFull(r, data)`: EOF after 0 body bytes returns `io.EOF`,
+                        // while EOF after 1..len body bytes returns `io.ErrUnexpectedEOF` above.
+                        return Err(ERR_EOF.share());
+                    }
                 }
             } else {
-                let got_body = self.read_compressed_full(&mut data, false).await?;
+                let got_body = self
+                    .read_compressed_full(&mut out[base..base + length], false)
+                    .await?;
                 if !got_body {
                     return Err(ERR_EOF.share());
                 }
             }
         }
 
-        Ok(data)
+        Ok(length)
     }
 
     /// Sets the maximum allowed logical packet size in bytes.
@@ -463,16 +510,38 @@ impl PacketIO {
 
         // Handle multi-packet payload.
         loop {
-            let buf = self.read_one_packet().await?;
-            let buf_len = buf.len();
-            data.extend_from_slice(&buf);
-            if buf_len < max_payload {
+            let chunk_len = self.read_one_packet_into(&mut data, true).await?;
+            if chunk_len < max_payload {
                 break;
             }
         }
 
         tidb_metrics::packet_in(data.len());
         Ok(data)
+    }
+
+    /// Reads one complete logical MySQL packet into `data`, reusing its heap allocation.
+    // glue: buffer-reusing read_packet for ClientConn command loop
+    pub(crate) async fn read_packet_into(&mut self, data: &mut Vec<u8>) -> Result<(), Error> {
+        self.accumulated_length = 0;
+        let first_len = self.read_one_packet_into(data, false).await?;
+
+        let max_payload = mysql::MaxPayloadLen as usize;
+        if first_len < max_payload {
+            tidb_metrics::packet_in(data.len());
+            return Ok(());
+        }
+
+        // Handle multi-packet payload.
+        loop {
+            let chunk_len = self.read_one_packet_into(data, true).await?;
+            if chunk_len < max_payload {
+                break;
+            }
+        }
+
+        tidb_metrics::packet_in(data.len());
+        Ok(())
     }
 
     /// Writes a packet whose first 4 bytes are reserved for the MySQL packet header.
@@ -494,8 +563,12 @@ impl PacketIO {
         let max_payload_len = mysql::MaxPayloadLen as usize;
         let compressed = self.compression_algorithm != mysql::CompressionNone;
         let shutdown = self.conn_shutdown.as_ref();
+        if !compressed && shutdown.is_some_and(ChildToken::is_cancelled) {
+            return Err(mysql::ErrBadConn.clone());
+        }
         let mut slice = data;
 
+        let buf_writer_cap = self.buf_writer_cap;
         while length >= max_payload_len {
             let seq = self.sequence.load(Ordering::SeqCst);
             slice[3] = seq;
@@ -515,10 +588,13 @@ impl PacketIO {
                 let Some(writer) = self.buf_writer.as_mut() else {
                     return Err(mysql::ErrBadConn.clone());
                 };
-                if io_with_shutdown(shutdown, writer.write_all(&slice[..4 + max_payload_len]))
-                    .await
-                    .is_err()
-                {
+                let frame = &slice[..4 + max_payload_len];
+                let res = if writer.buffer().len() + frame.len() <= buf_writer_cap {
+                    writer.write_all(frame).await
+                } else {
+                    io_with_shutdown(shutdown, writer.write_all(frame)).await
+                };
+                if res.is_err() {
                     return Err(mysql::ErrBadConn.clone());
                 }
             }
@@ -552,7 +628,12 @@ impl PacketIO {
         let Some(writer) = self.buf_writer.as_mut() else {
             return Err(mysql::ErrBadConn.clone());
         };
-        if let Err(io_err) = io_with_shutdown(shutdown, writer.write_all(slice)).await {
+        let write_res = if writer.buffer().len() + slice.len() <= buf_writer_cap {
+            writer.write_all(slice).await
+        } else {
+            io_with_shutdown(shutdown, writer.write_all(slice)).await
+        };
+        if let Err(io_err) = write_res {
             let err = io_err_to_tidb(io_err);
             terror::log(Some(&err));
             return Err(mysql::ErrBadConn.clone());

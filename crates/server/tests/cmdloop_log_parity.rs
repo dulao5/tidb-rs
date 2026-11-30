@@ -408,10 +408,48 @@ async fn part2c_command_loop_and_err_str_for_log_whole_line_parity() {
         ]
     );
 
-    // 2c. 1690 overflow -> includes escaped stack trace in [err="...\n..."].
+    // 2b-marker. Redact MARKER wraps literals in single guillemets (`\u{2039}...\u{203a}`).
+    write_client_packet(&mut client_io, 0, b"\x03SET REDACT MARKER").await;
+    let _ = read_server_packet(&mut client_io).await;
+    let _ = sink.take();
+    write_client_packet(&mut client_io, 0, b"\x03SELECT 'pw' BAD SYNTAX").await;
+    let (_, resp) = read_server_packet(&mut client_io).await;
+    assert_eq!(resp[0], mysql::ErrHeader);
+    let lines: Vec<String> = String::from_utf8(sink.take())
+        .unwrap()
+        .lines()
+        .map(normalize_line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "[INFO] [conn.rs:<LINE>] [\"command dispatched failed\"] [conn=7] [session_alias=app_ro] \
+             [connInfo=\"id:7, addr:127.0.0.1:54321 status:10, collation:utf8mb4_bin, user:root\"] \
+             [command=Query] [status=\"inTxn:0, autocommit:1\"] [sql=\"select \u{2039}pw\u{203a} `bad` `syntax`\"] \
+             [txn_mode=PESSIMISTIC] [timestamp=445566] \
+             [err=\"fail to parse SQL, and must redact the whole error when enable log redaction\"]"
+        ]
+    );
+
+    // 2c. 1690 overflow -> includes escaped stack trace in [err="...\n..."], and multiline SQL
+    //     folds newlines to single spaces.
     write_client_packet(&mut client_io, 0, b"\x03SET REDACT OFF").await;
     let _ = read_server_packet(&mut client_io).await;
     let _ = sink.take();
+    write_client_packet(&mut client_io, 0, b"\x03SELECT\n  1,\n  BAD SYNTAX").await;
+    let (_, resp) = read_server_packet(&mut client_io).await;
+    assert_eq!(resp[0], mysql::ErrHeader);
+    let ml_lines: Vec<String> = String::from_utf8(sink.take())
+        .unwrap()
+        .lines()
+        .map(normalize_line)
+        .collect();
+    assert_eq!(ml_lines.len(), 1);
+    assert!(
+        ml_lines[0].contains("[sql=\"SELECT   1,   BAD SYNTAX\"]"),
+        "expected multiline SQL folded to single spaces: {}",
+        ml_lines[0]
+    );
     write_client_packet(&mut client_io, 0, b"\x03ERR OVERFLOW").await;
     let (_, resp) = read_server_packet(&mut client_io).await;
     assert_eq!(resp[0], mysql::ErrHeader);

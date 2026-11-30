@@ -321,6 +321,24 @@ impl BufferedReadConn {
         guard.read(buf).await
     }
 
+    /// Synchronous fast path copying `out.len()` already-buffered bytes without async locking
+    /// or timer registration; returns `false` if locked or fewer than `out.len()` bytes are buffered.
+    // glue: synchronous fast path copying already-buffered bytes without async lock or timer
+    pub(crate) fn try_read_buffered_exact(&self, out: &mut [u8]) -> bool {
+        if out.is_empty() {
+            return true;
+        }
+        let Ok(mut guard) = self.reader.try_lock() else {
+            return false;
+        };
+        if guard.filled - guard.pos < out.len() {
+            return false;
+        }
+        out.copy_from_slice(&guard.buf[guard.pos..guard.pos + out.len()]);
+        guard.consume(out.len());
+        true
+    }
+
     /// Reads exactly `buf.len()` bytes matching Go `io.ReadFull`:
     /// - `Ok(true)` if all `buf.len()` bytes were read,
     /// - `Ok(false)` on EOF with **0 bytes** read (Go `io.EOF`),

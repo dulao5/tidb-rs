@@ -59,6 +59,7 @@ zstd = "0.13"
 
 [dev-dependencies]
 base64 = "0.22"
+mysql_async = { version = "0.37", default-features = false, features = ["minimal", "ring", "rustls-tls", "tls12"] }
 ring = "0.17"
 serde_json = { workspace = true }
 sha1 = "0.10"

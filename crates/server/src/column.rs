@@ -145,6 +145,42 @@ fn dump_type(tp: u8) -> u8 {
     }
 }
 
+/// Formats a signed 64-bit integer in base 10 into `buf`, returning the formatted byte slice.
+// glue: zero-alloc decimal formatter for dump_text_row and materialized row writers
+pub fn format_i64_ascii(buf: &mut [u8; 24], val: i64) -> &[u8] {
+    let neg = val < 0;
+    let abs = val.unsigned_abs();
+    let len = format_u64_ascii_tail(buf, abs);
+    if neg {
+        let start = buf.len() - len - 1;
+        buf[start] = b'-';
+        &buf[start..]
+    } else {
+        &buf[buf.len() - len..]
+    }
+}
+
+/// Formats an unsigned 64-bit integer in base 10 into `buf`, returning the formatted byte slice.
+// glue: zero-alloc unsigned decimal formatter for dump_text_row and materialized row writers
+pub fn format_u64_ascii(buf: &mut [u8; 24], val: u64) -> &[u8] {
+    let len = format_u64_ascii_tail(buf, val);
+    &buf[buf.len() - len..]
+}
+
+// glue: writes unsigned decimal digits at tail of scratch array and returns byte length
+fn format_u64_ascii_tail(buf: &mut [u8; 24], mut val: u64) -> usize {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    buf.len() - pos
+}
+
 /// DumpTextRow dumps a row to bytes.
 // go: DumpTextRow L1
 pub fn dump_text_row(
@@ -161,7 +197,8 @@ pub fn dump_text_row(
             &mut own
         }
     };
-    let mut tmp: Vec<u8> = Vec::with_capacity(20);
+    let mut tmp: Vec<u8> = Vec::new();
+    let mut int_buf = [0u8; 24];
     for (i, col) in columns.iter().enumerate() {
         if row.is_null(i) {
             buffer.push(0xfb);
@@ -169,28 +206,31 @@ pub fn dump_text_row(
         }
         match col.tp {
             TypeTiny | TypeShort | TypeInt24 | TypeLong => {
-                tmp.clear();
-                tmp.extend_from_slice(row.get_int64(i).to_string().as_bytes());
-                dump::length_encoded_string(buffer, &tmp);
+                dump::length_encoded_string(
+                    buffer,
+                    format_i64_ascii(&mut int_buf, row.get_int64(i)),
+                );
             }
             TypeYear => {
                 let year = row.get_int64(i);
-                tmp.clear();
                 if year == 0 {
-                    tmp.extend_from_slice(b"0000");
+                    dump::length_encoded_string(buffer, b"0000");
                 } else {
-                    tmp.extend_from_slice(year.to_string().as_bytes());
+                    dump::length_encoded_string(buffer, format_i64_ascii(&mut int_buf, year));
                 }
-                dump::length_encoded_string(buffer, &tmp);
             }
             TypeLonglong => {
-                tmp.clear();
                 if has_unsigned_flag(columns[i].flag as usize) {
-                    tmp.extend_from_slice(row.get_uint64(i).to_string().as_bytes());
+                    dump::length_encoded_string(
+                        buffer,
+                        format_u64_ascii(&mut int_buf, row.get_uint64(i)),
+                    );
                 } else {
-                    tmp.extend_from_slice(row.get_int64(i).to_string().as_bytes());
+                    dump::length_encoded_string(
+                        buffer,
+                        format_i64_ascii(&mut int_buf, row.get_int64(i)),
+                    );
                 }
-                dump::length_encoded_string(buffer, &tmp);
             }
             TypeFloat => {
                 let mut prec = -1;

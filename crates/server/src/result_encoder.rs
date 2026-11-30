@@ -24,9 +24,12 @@ pub struct ResultEncoder {
     /// dataEncoding can be updated to match the column data charset (Go: nil until the
     /// first `UpdateDataEncoding`).
     data_encoding: Option<Encoding>,
+    /// Cached column charset ID corresponding to `data_encoding`.
+    last_data_chs_id: Option<u16>,
     /// chsName and encoding are unchanged after the initialization from session variable
     /// @@character_set_results.
     chs_name: String,
+    chs_id: u16,
     is_binary: bool,
     is_null: bool,
     data_is_binary: bool,
@@ -38,12 +41,20 @@ impl ResultEncoder {
     pub fn new(chs: &str) -> ResultEncoder {
         ResultEncoder {
             chs_name: chs.to_owned(),
+            chs_id: u16::from(charset_name_to_id(chs)),
             encoding: find_encoding_take_utf8_as_noop(chs),
             data_encoding: None,
+            last_data_chs_id: None,
             is_binary: chs == CharsetBin,
             is_null: chs.is_empty(),
             data_is_binary: false,
         }
+    }
+
+    /// Returns the charset name this encoder was initialized for.
+    // glue: accessor avoiding re-allocation when @@character_set_results is unchanged
+    pub fn charset_name(&self) -> &str {
+        &self.chs_name
     }
 
     /// Clean prevent the ResultEncoder from holding too much memory.
@@ -53,9 +64,15 @@ impl ResultEncoder {
     /// UpdateDataEncoding updates the data encoding.
     // go: ResultEncoder.UpdateDataEncoding L1
     pub fn update_data_encoding(&mut self, chs_id: u16) {
+        if self.last_data_chs_id == Some(chs_id) {
+            return;
+        }
         let (chs, _, err) = get_charset_info_by_id(chs_id as isize);
         if let Err(err) = err {
             tidb_base::log_warn!("unknown charset ID", "error" => &err);
+            self.last_data_chs_id = None;
+        } else {
+            self.last_data_chs_id = Some(chs_id);
         }
         self.data_encoding = Some(find_encoding_take_utf8_as_noop(&chs));
         self.data_is_binary = chs_id == u16::from(BinaryDefaultCollationID);
@@ -73,7 +90,7 @@ impl ResultEncoder {
         if charset == u16::from(BinaryDefaultCollationID) {
             return u16::from(BinaryDefaultCollationID);
         }
-        u16::from(charset_name_to_id(&self.chs_name))
+        self.chs_id
     }
 
     /// EncodeMeta encodes bytes for meta info like column names.

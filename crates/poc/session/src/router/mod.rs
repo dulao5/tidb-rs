@@ -356,6 +356,14 @@ pub trait PocEngine: Send {
             Err(e) => Box::pin(async move { Err(sql_error(&e)) }),
         }
     }
+    /// Borrow-friendly `execute_binary` avoiding parameter vector clones on hot paths.
+    fn execute_binary_ref<'a>(
+        &'a mut self,
+        stmt_id: u32,
+        params: &'a [tidb_expression::param::BinaryParam],
+    ) -> BoxFut<'a, Result<Response, SqlError>> {
+        self.execute_binary(stmt_id, params.to_vec())
+    }
     /// `COM_STMT_CLOSE`.
     fn close(&mut self, stmt_id: u32);
     /// A statement started that the PoC did not run (the router answered it itself, or the
@@ -465,21 +473,21 @@ enum NewOp<'a> {
     /// `COM_STMT_EXECUTE` of the new session's statement (buffered).
     Execute(u32, &'a [Param], &'a RawParams),
     /// `COM_STMT_EXECUTE` of the new session's statement (streaming `tidb-server` path).
-    ExecuteStreaming(u32, Vec<tidb_expression::param::BinaryParam>),
+    ExecuteStreaming(u32, &'a [tidb_expression::param::BinaryParam]),
 }
 
 /// Prepared-execution parameter source shared by buffered [`Router::execute`] and streaming
 /// [`Router::try_execute_prepared_streaming`].
 enum ExecParams<'a> {
     Poc(Vec<Param>, &'a RawParams),
-    Binary(Vec<tidb_expression::param::BinaryParam>),
+    Binary(&'a [tidb_expression::param::BinaryParam]),
 }
 
 impl ExecParams<'_> {
     async fn run_poc(self, poc: &mut dyn PocEngine, stmt_id: u32) -> Result<Response, SqlError> {
         match self {
             ExecParams::Poc(params, _) => poc.execute(stmt_id, params).await,
-            ExecParams::Binary(params) => poc.execute_binary(stmt_id, params).await,
+            ExecParams::Binary(params) => poc.execute_binary_ref(stmt_id, params).await,
         }
     }
 }
@@ -1355,7 +1363,7 @@ impl Router {
                 .map(NewExecOutcome::Buffered),
             NewOp::ExecuteStreaming(id, args) => {
                 let guards = self.new.ts_guards().map(newstack::ClearGuards);
-                match self.new.execute_prepared_streaming(id, args).await {
+                match self.new.execute_prepared_streaming(id, args.to_vec()).await {
                     Ok(rs) => Ok(NewExecOutcome::Streaming(rs, guards)),
                     Err(e) => {
                         drop(guards);
@@ -1760,7 +1768,7 @@ impl Router {
         &mut self,
         poc: &mut dyn PocEngine,
         stmt_id: u32,
-        args: Vec<tidb_expression::param::BinaryParam>,
+        args: &[tidb_expression::param::BinaryParam],
     ) -> StreamingOutcome {
         self.new.refresh_info_schema();
         self.ensure_globals();
@@ -1860,11 +1868,10 @@ impl Router {
                             (res, Some(ExecParams::Poc(params, raw)))
                         }
                         ExecParams::Binary(args) => {
-                            let fb = if fallback { Some(args.clone()) } else { None };
                             let res = self
                                 .try_new_core(poc, NewOp::ExecuteStreaming(new_id, args), fallback)
                                 .await;
-                            (res, fb.map(ExecParams::Binary))
+                            (res, fallback.then_some(ExecParams::Binary(args)))
                         }
                     };
                     match new_res {
