@@ -376,6 +376,7 @@ tidb-rs 是只读节点（宪章 §4.3），Rust 的 `kv.Transaction` 没有 `Se
 | 5 | **`GetOldestSchemaVersion` / `domain` 跨层经 `MvccStorage` 投影** | L2（`N0` 分层） | `helper` 接口直接暴露 Go `Storage` 与 `*kvrpcpb.MvccGetByKeyResponse` | `Helper` 在 `tidb-store` 暴露完整 proto 响应，`tidb-kv` 暴露精简 `MvccStorage` DTO 供 rank 9 `tidb-infoschema` 与 rank 12 `tidb-domain` 无环调用，外部可观测结果完全一致。 |
 | 6 | **PD-HTTP / HotRegion / `GetMvccByEncodedKey` / `GetLockWaits` 等 31 个函数延后** | 阶段性延后（Rule 11） | `helper.go`（30）与 `tikv_driver.go::GetLockWaits`（1）由 HTTP/内存表/统计/杂项函数调用 | 在 `D08.9`、`D03.2`、`D12.13`（`DATA_LOCK_WAITS` 等）、`D11` 移植前不引入死代码。 |
 | 7 | **`tidb_replica_read` 与 `tidb_rc_read_check_ts` 暂态策略** | 临时拒收（宪章第五条，§7.2 `D07.1-D2`/`D3`） | 支持全部 replica read 与 `RCCheckTS` | 依据宪章第五条，在 `RR-4..7` 与 `CR-PR3` + `D05.4` 落地前显式拒收 `1235`（禁止静默忽略）；已同步更正 `docs/compatibility.md`。 |
+| 8 | **`KVStreamScanner` 本地单次 `TiKVClientReadTimeout` 同样作用于用户会话快照 `Iter`/`IterReverse`（`#599` `go-gap`）** | **`go-gap`**（L2/L3，Part 2a 引入，保留） | `pkg/executor/builder.go:2262` 在用户快照上也设置了 `tikv_client_read_timeout`，但 `client-go/txnkv/txnsnapshot/scan.go` 在扫描路径并不按该值强制超时，慢于 `tikv_client_read_timeout` 的单页扫描在 Go 中仍会继续等待并成功 | `tidb-rs` 在 `KVStreamScanner` 每页拉取与 pair 锁解析中统一执行本地单次 `tokio::time::timeout(TiKVClientReadTimeout)`，以满足共用 `TikvStore` 路径下 `Domain` 元数据扫描对 `#481`/`#591`（1s/5s 有界重试）的硬约束；结果是若用户会话设置了 `tikv_client_read_timeout` 且触发了快照 `Iter`/`IterReverse` 慢页，在 `tidb-rs` 会按该值超时报错而 Go 会成功（用户 SQL 极少直接走快照 `Iter`，维持此统一实现以避免控制面与数据面扫描分叉）。 |
 
 ---
 

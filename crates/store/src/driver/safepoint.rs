@@ -49,6 +49,7 @@ pub struct SafePointCache {
 }
 
 impl Default for SafePointCache {
+    // glue: Rust Default impl delegating to SafePointCache::new
     fn default() -> Self {
         Self::new()
     }
@@ -76,11 +77,13 @@ impl SafePointCache {
     }
 
     /// Returns the currently cached safe point TSO.
+    // glue: accessor of cached safe point TSO
     pub fn safe_point(&self) -> u64 {
         self.state.lock().safe_point
     }
 
     /// Returns when the cache was last updated.
+    // glue: accessor of last safe point refresh instant
     pub fn updated_at(&self) -> Instant {
         self.state.lock().updated_at
     }

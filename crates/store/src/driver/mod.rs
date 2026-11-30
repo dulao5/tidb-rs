@@ -12,6 +12,7 @@
 
 pub mod backoff;
 pub mod error;
+pub mod helper;
 pub mod safepoint;
 pub mod tikv;
 pub mod txn;
@@ -21,7 +22,9 @@ use std::sync::Arc;
 use safepoint::SafePointCache;
 
 use tidb_base::Error;
-use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+use tidb_kv::kv::{
+    Client, KvFuture, MvccInfo, MvccStorage, Snapshot, Storage, Transaction, TxnOption,
+};
 use tidb_kv::version::{Version, new_version};
 use tidb_runtime::pool::ExecPool;
 use tikv_client::TransactionClient;
@@ -206,5 +209,25 @@ impl Storage for TikvStore {
             "{}",
             tidb_base::blocked::blocked("D07.1", "the minimal safe ts of the stores (stale read)")
         )
+    }
+    // glue: N0 dependency inversion exposing MvccStorage from TikvStore
+    fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
+        Some(self)
+    }
+}
+
+impl MvccStorage for TikvStore {
+    // glue: delegates tidb_kv::kv::MvccStorage to store/helper Helper.GetMvccByEncodedKeyWithTS
+    fn get_mvcc_by_encoded_key_with_ts<'a>(
+        &'a self,
+        encoded_key: &'a [u8],
+        start_ts: u64,
+    ) -> KvFuture<'a, MvccInfo> {
+        Box::pin(async move {
+            let resp = helper::new_helper(self)
+                .get_mvcc_by_encoded_key_with_ts(encoded_key, start_ts)
+                .await?;
+            Ok(helper::project_mvcc_info(resp.info.unwrap_or_default()))
+        })
     }
 }

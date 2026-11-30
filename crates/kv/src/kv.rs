@@ -844,6 +844,50 @@ pub enum TxnOption {
     TxnScope(String),
 }
 
+/// MVCC write record type (`kvrpcpb::Op` projection, pure Rust without proto dependencies).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MvccWriteType {
+    #[default]
+    Put,
+    Delete,
+    Lock,
+    Rollback,
+    Unknown(i32),
+}
+
+/// One MVCC write entry returned by [`MvccStorage::get_mvcc_by_encoded_key_with_ts`]
+/// (projected from `kvrpcpb::MvccWrite` so lower-rank crates do not depend on proto crates).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccWrite {
+    pub write_type: MvccWriteType,
+    pub start_ts: u64,
+    pub commit_ts: u64,
+    pub short_value: Vec<u8>,
+}
+
+/// MVCC metadata returned by [`MvccStorage::get_mvcc_by_encoded_key_with_ts`]
+/// (projected from `kvrpcpb::MvccInfo` for `N0` rank 9/12 callers such as `tidb-infoschema`
+/// and `tidb-domain`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccInfo {
+    pub has_lock: bool,
+    pub writes: Vec<MvccWrite>,
+}
+
+/// Narrow MVCC lookup interface exposed from [`Storage::mvcc_storage`] so lower-rank crates
+/// (`tidb-infoschema`, `tidb-domain`) can query TiKV MVCC metadata without depending on
+/// `tidb-store` or proto crates (`N0` `layers.toml`, `specs/D07.1-store/spec.md` §1.4).
+pub trait MvccStorage: Send + Sync {
+    // glue: N0 dependency inversion for store/helper Helper.GetMvccByEncodedKeyWithTS
+    /// Returns the MVCC info for `encoded_key`, resolving any blocking lock at `start_ts`
+    /// when `start_ts > 0`.
+    fn get_mvcc_by_encoded_key_with_ts<'a>(
+        &'a self,
+        encoded_key: &'a [u8],
+        start_ts: u64,
+    ) -> KvFuture<'a, MvccInfo>;
+}
+
 /// Storage defines the interface for storage.
 /// Isolation should be at least SI(SNAPSHOT ISOLATION)
 ///
@@ -881,6 +925,11 @@ pub trait Storage: Send + Sync {
     // glue: Go interface method Storage.GetMinSafeTS
     /// GetMinSafeTS return the minimal SafeTS of the storage with given txnScope.
     fn get_min_safe_ts(&self, txn_scope: &str) -> u64;
+    // glue: N0 dependency inversion for Go `store.(helper.Storage)` type assertion
+    /// Returns the MVCC storage handle if this storage backs TiKV MVCC debug lookups.
+    fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
+        None
+    }
 }
 
 /// FnKeyCmp is the function for iterator the keys
