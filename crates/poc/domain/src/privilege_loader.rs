@@ -1151,6 +1151,23 @@ fn priv_from_col_name(col: &ColumnInfo) -> Option<PrivilegeType> {
     ok.then_some(p)
 }
 
+/// Decodes `mysql.user.max_user_connections` (`INT` / `BIGINT` / unsigned), defaulting to `0`
+/// when NULL, missing, or negative.
+#[allow(non_upper_case_globals)]
+fn decode_max_user_connections(row: &HashMap<i64, Datum>, col_id: Option<i64>) -> i64 {
+    let Some(d) = col_id.and_then(|id| row.get(&id)) else {
+        return 0;
+    };
+    if d.is_null() {
+        return 0;
+    }
+    match d.kind() {
+        KindInt64 => d.get_int64().max(0),
+        KindUint64 => i64::try_from(d.get_uint64()).unwrap_or(i64::MAX),
+        _ => 0,
+    }
+}
+
 /// Decodes scanned TiKV records of `mysql.user` into `out`.
 pub fn decode_mysql_user(
     tbl: &TableInfo,
@@ -1167,6 +1184,7 @@ pub fn decode_mysql_user(
     let pwd_last_changed_id = optional_col(tbl, "password_last_changed");
     let pwd_lifetime_id = optional_col(tbl, "password_lifetime");
     let user_attrs_id = optional_col(tbl, "user_attributes");
+    let max_user_conns_id = optional_col(tbl, "max_user_connections");
     let priv_cols: Vec<(i64, PrivilegeType)> = tbl
         .columns
         .as_deref()
@@ -1194,6 +1212,7 @@ pub fn decode_mysql_user(
             decode_password_lifetime(&row, pwd_lifetime_id);
         let (has_failed_login_policy, email, resource_group) =
             decode_user_attributes(&row, user_attrs_id);
+        let max_user_connections = decode_max_user_connections(&row, max_user_conns_id);
         let mut privs = 0u64;
         for &(cid, p) in &priv_cols {
             if col_str(&row, Some(cid)).eq_ignore_ascii_case("Y") {
@@ -1207,6 +1226,7 @@ pub fn decode_mysql_user(
                 .with_auth_token_issuer(token_issuer)
                 .with_email(email)
                 .with_resource_group(resource_group)
+                .with_max_user_connections(max_user_connections)
                 .with_account_locked(account_locked)
                 .with_password_expired(password_expired)
                 .with_password_last_changed(password_last_changed)

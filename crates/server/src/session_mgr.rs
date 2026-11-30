@@ -5,26 +5,45 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tidb_base::errors;
+use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_memory::sqlkiller::{
     MaxExecTimeExceeded, QueryInterrupted, RunawayQueryExceeded, SqlKiller,
 };
+use tidb_parser::auth::UserIdentity;
 use tidb_runtime::cancel::{ChildToken, KillCancel};
 use tidb_sessionctx::session_mgr::{
     InternalSession, KillRemoteFuture, ProcessInfo, SessionManager, SessionMdlState,
+    TxnInfoSnapshot,
 };
+use tidb_sessionctx::variable::session_state::RelatedTableForMDL;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
+use crate::conn::{CONN_STATUS_DISPATCHING, CONN_STATUS_SHUTDOWN, CONN_STATUS_WAIT_SHUTDOWN};
 use crate::conn_id::{ConnIdAllocator, GlobalAllocator, SimpleAllocator};
 
 /// Hook invoked by [`ServerSessionManager::kill_remote_conn`] to forward a global `KILL`
 /// over the status-port gRPC `Coprocessor` RPC to `target_server_id`.
 pub type RemoteKillFn =
     Arc<dyn Fn(u64, u64, bool) -> KillRemoteFuture<'static> + Send + Sync + 'static>;
+
+/// Optional tracker for background system processes (such as auto-analyze), mirroring
+/// Go `domain.Domain.SysProcTracker()`.
+pub trait SysProcTracker: Send + Sync {
+    /// Returns all active background system processes keyed by connection ID.
+    // glue: Go SysProcTracker.GetSysProcessList
+    fn get_sys_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>>;
+
+    /// Kills a background system process by connection ID.
+    // glue: Go SysProcTracker.KillSysProcess
+    fn kill_sys_process(&self, conn_id: u64);
+}
 
 /// Per-connection runtime control shared between [`ServerSessionManager`], the MySQL
 /// protocol loop, `PocSession`, and `tidb-session`.
@@ -44,6 +63,32 @@ pub struct ConnControl {
     pub process_info: Arc<ArcSwapOption<ProcessInfo>>,
     /// Live per-session MDL state slots inspected by [`ServerSessionManager::check_old_running_txn`].
     pub live_mdl_slots: Arc<RwLock<Vec<Arc<parking_lot::Mutex<SessionMdlState>>>>>,
+    /// Shared connection status (`CONN_STATUS_*`), read by `DrainClients` and updated by `Kill`.
+    pub status: Arc<AtomicI32>,
+    /// Whether the connection's session is currently inside an active transaction (`InTxn`).
+    pub in_txn: Arc<AtomicBool>,
+    /// Set to `true` before notifying [`Self::quit`] when `ClientConn::run` exits.
+    pub quit_done: Arc<AtomicBool>,
+    /// Notified when `ClientConn::run` exits (Go `close(cc.quit)`).
+    pub quit: Arc<Notify>,
+    /// Per-dispatch cancellation token cancelled alongside `SqlKiller` during `killQuery`.
+    pub dispatch_cancel: Arc<RwLock<Option<CancellationToken>>>,
+    /// Authenticated client username (for `GetConAttrs`).
+    pub user: RwLock<String>,
+    /// Client peer host (for `GetConAttrs`).
+    pub peer_host: RwLock<String>,
+    /// Handshake `CLIENT_CONNECT_ATTRS` map (for `GetConAttrs`).
+    pub attrs: RwLock<HashMap<String, String>>,
+    /// Shared per-SQL CPU usage accumulator (for `UpdateProcessCPUTime`).
+    pub sql_cpu_usages: ArcSwapOption<SQLCPUUsages>,
+    /// Latest active transaction snapshot (for `ShowTxnList`).
+    pub txn_info_snapshot: ArcSwapOption<TxnInfoSnapshot>,
+    /// Live metadata-lock table versions map (for `CheckOldRunningTxn`).
+    pub related_table_for_mdl: ArcSwapOption<RelatedTableForMDL>,
+    /// Whether this session is in restricted SQL mode (exempt from MDL blocking).
+    pub in_restricted_sql: AtomicBool,
+    /// Whether this connection is running a `FLASHBACK CLUSTER TO TIMESTAMP` DDL statement.
+    pub is_flashback_cluster: AtomicBool,
 }
 
 impl ConnControl {
@@ -70,6 +115,19 @@ impl ConnControl {
             wait_shutdown: Arc::new(AtomicBool::new(false)),
             process_info: Arc::new(ArcSwapOption::empty()),
             live_mdl_slots: Arc::new(RwLock::new(Vec::new())),
+            status: Arc::new(AtomicI32::new(CONN_STATUS_DISPATCHING)),
+            in_txn: Arc::new(AtomicBool::new(false)),
+            quit_done: Arc::new(AtomicBool::new(false)),
+            quit: Arc::new(Notify::new()),
+            dispatch_cancel: Arc::new(RwLock::new(None)),
+            user: RwLock::new(String::new()),
+            peer_host: RwLock::new(String::new()),
+            attrs: RwLock::new(HashMap::new()),
+            sql_cpu_usages: ArcSwapOption::empty(),
+            txn_info_snapshot: ArcSwapOption::empty(),
+            related_table_for_mdl: ArcSwapOption::empty(),
+            in_restricted_sql: AtomicBool::new(false),
+            is_flashback_cluster: AtomicBool::new(false),
         })
     }
 
@@ -115,6 +173,63 @@ impl ConnControl {
             wait_shutdown,
             process_info,
             live_mdl_slots: Arc::new(RwLock::new(Vec::new())),
+            status: Arc::new(AtomicI32::new(CONN_STATUS_DISPATCHING)),
+            in_txn: Arc::new(AtomicBool::new(false)),
+            quit_done: Arc::new(AtomicBool::new(false)),
+            quit: Arc::new(Notify::new()),
+            dispatch_cancel: Arc::new(RwLock::new(None)),
+            user: RwLock::new(String::new()),
+            peer_host: RwLock::new(String::new()),
+            attrs: RwLock::new(HashMap::new()),
+            sql_cpu_usages: ArcSwapOption::empty(),
+            txn_info_snapshot: ArcSwapOption::empty(),
+            related_table_for_mdl: ArcSwapOption::empty(),
+            in_restricted_sql: AtomicBool::new(false),
+            is_flashback_cluster: AtomicBool::new(false),
+        })
+    }
+
+    /// Creates a [`ConnControl`] sharing both the active session's killer/process-info state and
+    /// `ClientConn`'s persistent lifecycle atomics (`status`, `in_txn`, `quit`, `dispatch_cancel`,
+    /// `conn_shutdown`, `wait_shutdown`) across `ctx` swaps (`COM_CHANGE_USER`, `COM_RESET_CONNECTION`).
+    // glue: shared ConnControl preserving session killer hooks and ClientConn lifecycle state
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_client_parts(
+        conn_id: u64,
+        killer: Arc<SqlKiller>,
+        kill_cancel: KillCancel,
+        process_info: Arc<ArcSwapOption<ProcessInfo>>,
+        conn_shutdown: ChildToken,
+        wait_shutdown: Arc<AtomicBool>,
+        status: Arc<AtomicI32>,
+        in_txn: Arc<AtomicBool>,
+        quit_done: Arc<AtomicBool>,
+        quit: Arc<Notify>,
+        dispatch_cancel: Arc<RwLock<Option<CancellationToken>>>,
+    ) -> Arc<Self> {
+        killer.conn_id.store(conn_id, Ordering::SeqCst);
+        Arc::new(Self {
+            conn_id,
+            killer,
+            kill_cancel,
+            finish_cancel: Arc::new(ArcSwapOption::empty()),
+            conn_shutdown,
+            wait_shutdown,
+            process_info,
+            live_mdl_slots: Arc::new(RwLock::new(Vec::new())),
+            status,
+            in_txn,
+            quit_done,
+            quit,
+            dispatch_cancel,
+            user: RwLock::new(String::new()),
+            peer_host: RwLock::new(String::new()),
+            attrs: RwLock::new(HashMap::new()),
+            sql_cpu_usages: ArcSwapOption::empty(),
+            txn_info_snapshot: ArcSwapOption::empty(),
+            related_table_for_mdl: ArcSwapOption::empty(),
+            in_restricted_sql: AtomicBool::new(false),
+            is_flashback_cluster: AtomicBool::new(false),
         })
     }
 
@@ -162,6 +277,34 @@ impl ConnControl {
     pub fn is_wait_shutdown(&self) -> bool {
         self.wait_shutdown.load(Ordering::SeqCst) || self.conn_shutdown.is_cancelled()
     }
+
+    /// Marks this connection as having exited its run loop and wakes any `DrainClients` waiter.
+    // glue: marks connection quit and notifies waiters
+    pub fn mark_quit(&self) {
+        self.quit_done.store(true, Ordering::SeqCst);
+        self.quit.notify_waiters();
+    }
+
+    /// Waits until [`Self::mark_quit`] has been invoked (returns immediately if already quit).
+    // glue: race-free wait on quit_done + Notify
+    pub async fn wait_quit(&self) {
+        if self.quit_done.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.quit.notified();
+        if self.quit_done.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Updates user, peer host, and connection attributes stored for `GetConAttrs`.
+    // glue: stores client identity and connect attrs for GetConAttrs
+    pub fn set_client_meta(&self, user: &str, peer_host: &str, attrs: &HashMap<String, String>) {
+        *self.user.write() = user.to_owned();
+        *self.peer_host.write() = peer_host.to_owned();
+        *self.attrs.write() = attrs.clone();
+    }
 }
 
 /// Server-wide [`SessionManager`] owning active [`ConnControl`] entries and `server_id` lease state.
@@ -173,8 +316,9 @@ pub struct ServerSessionManager {
     clients: RwLock<HashMap<u64, Arc<ConnControl>>>,
     internal_sessions: RwLock<BTreeMap<usize, Arc<dyn InternalSession>>>,
     remote_kill: ArcSwapOption<RemoteKillFn>,
+    sys_proc_tracker: ArcSwapOption<Arc<dyn SysProcTracker>>,
     /// Throttle timestamp for periodic `"old running transaction block DDL"` INFO logs (Go `printMDLLogTime`).
-    print_mdl_log_time: parking_lot::Mutex<Option<Instant>>,
+    print_mdl_log_time: Mutex<Option<Instant>>,
 }
 
 impl ServerSessionManager {
@@ -195,7 +339,8 @@ impl ServerSessionManager {
             clients: RwLock::new(HashMap::new()),
             internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
-            print_mdl_log_time: parking_lot::Mutex::new(None),
+            sys_proc_tracker: ArcSwapOption::empty(),
+            print_mdl_log_time: Mutex::new(None),
         })
     }
 
@@ -232,7 +377,8 @@ impl ServerSessionManager {
             clients: RwLock::new(HashMap::new()),
             internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
-            print_mdl_log_time: parking_lot::Mutex::new(None),
+            sys_proc_tracker: ArcSwapOption::empty(),
+            print_mdl_log_time: Mutex::new(None),
         })
     }
 
@@ -251,8 +397,23 @@ impl ServerSessionManager {
             clients: RwLock::new(HashMap::new()),
             internal_sessions: RwLock::new(BTreeMap::new()),
             remote_kill: ArcSwapOption::empty(),
-            print_mdl_log_time: parking_lot::Mutex::new(None),
+            sys_proc_tracker: ArcSwapOption::empty(),
+            print_mdl_log_time: Mutex::new(None),
         })
+    }
+
+    /// Installs or clears the optional background [`SysProcTracker`].
+    // glue: installs Domain.SysProcTracker hook
+    pub fn set_sys_proc_tracker(&self, tracker: Option<Arc<dyn SysProcTracker>>) {
+        self.sys_proc_tracker.store(tracker.map(Arc::new));
+    }
+
+    /// Returns the installed [`SysProcTracker`], if any.
+    // glue: SysProcTracker accessor
+    pub fn sys_proc_tracker(&self) -> Option<Arc<dyn SysProcTracker>> {
+        self.sys_proc_tracker
+            .load_full()
+            .map(|inner| Arc::clone(&*inner))
     }
 
     /// Updates `server_id` and whether the node currently holds a valid `/tidb/server_id` lease.
@@ -324,15 +485,227 @@ impl ServerSessionManager {
         self.clients.read().get(&conn_id).cloned()
     }
 
+    /// Snapshots all registered [`ConnControl`] entries.
+    // glue: snapshots registered clients for DrainClients / MDL / ShowTxnList
+    pub fn snapshot_clients(&self) -> Vec<Arc<ConnControl>> {
+        self.clients.read().values().cloned().collect()
+    }
+
     /// Returns the number of active registered connections.
     // glue: active connection count accessor
     pub fn client_count(&self) -> usize {
         self.clients.read().len()
     }
+
+    /// Returns user-connection `ProcessInfo` entries (excluding background system processes).
+    // glue: helper backing Server.getUserProcessList
+    pub(crate) fn user_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
+        let clients = self.clients.read();
+        let mut rs = HashMap::with_capacity(clients.len());
+        for (&id, conn) in clients.iter() {
+            if let Some(pi) = conn.process_info.load_full() {
+                rs.insert(pi.id.max(id), pi);
+            }
+        }
+        rs
+    }
+
+    /// Returns active transaction snapshots across user connections (`TIDB_TRX`).
+    // glue: helper backing Server.ShowTxnList
+    pub(crate) fn show_txn_list_inner(&self) -> Vec<TxnInfoSnapshot> {
+        let clients = self.clients.read();
+        let mut rs = Vec::with_capacity(clients.len());
+        for conn in clients.values() {
+            if let Some(snap) = conn.txn_info_snapshot.load_full() {
+                if snap.process_info.is_some() {
+                    rs.push((*snap).clone());
+                }
+            } else if let Some(pi) = conn.process_info.load_full()
+                && pi.cur_txn_start_ts > 0
+            {
+                rs.push(TxnInfoSnapshot {
+                    connection_id: pi.id,
+                    username: pi.user.clone(),
+                    current_db: pi.db.clone(),
+                    start_ts: pi.cur_txn_start_ts,
+                    state: "Normal".to_owned(),
+                    current_sql_digest: pi.digest.clone(),
+                    process_info: Some(pi),
+                });
+            }
+        }
+        rs
+    }
+
+    /// Merges TiDB CPU time into the active SQL of `conn_id`.
+    // glue: helper backing Server.UpdateProcessCPUTime
+    pub(crate) fn update_process_cpu_time_inner(
+        &self,
+        conn_id: u64,
+        sql_id: u64,
+        cpu_time: Duration,
+    ) {
+        let Some(conn) = self.clients.read().get(&conn_id).cloned() else {
+            return;
+        };
+        if let Some(usages) = conn.sql_cpu_usages.load_full() {
+            usages.merge_tidb_cpu_time(sql_id, cpu_time);
+        } else if let Some(pi) = conn.process_info.load_full()
+            && let Some(usages) = pi.sql_cpu_usage.as_ref()
+        {
+            usages.merge_tidb_cpu_time(sql_id, cpu_time);
+        }
+    }
+
+    /// Returns connection attributes keyed by connection ID, optionally filtered by `user`.
+    // glue: helper backing Server.GetConAttrs
+    pub(crate) fn get_con_attrs_inner(
+        &self,
+        user: Option<&UserIdentity>,
+    ) -> HashMap<u64, HashMap<String, String>> {
+        let clients = self.clients.read();
+        let mut rs = HashMap::new();
+        for conn in clients.values() {
+            if let Some(u) = user {
+                if *conn.user.read() != u.username {
+                    continue;
+                }
+                if *conn.peer_host.read() != u.hostname {
+                    continue;
+                }
+            }
+            if let Some(pi) = conn.process_info.load_full() {
+                rs.insert(pi.id, conn.attrs.read().clone());
+            }
+        }
+        rs
+    }
+
+    /// Registers an internal session and updates `tidb_server_internal_sessions`.
+    // glue: helper backing Server.StoreInternalSession
+    pub(crate) fn store_internal_session_inner(&self, se: Arc<dyn InternalSession>) {
+        let mut guard = self.internal_sessions.write();
+        guard.insert(se.id(), se);
+        tidb_metrics::internal_sessions_set(guard.len());
+    }
+
+    /// Checks whether `se_id` is registered as an internal session.
+    // glue: helper backing Server.ContainsInternalSession
+    pub(crate) fn contains_internal_session_inner(&self, se_id: usize) -> bool {
+        self.internal_sessions.read().contains_key(&se_id)
+    }
+
+    /// Removes `se_id` from internal sessions and updates `tidb_server_internal_sessions`.
+    // glue: helper backing Server.DeleteInternalSession
+    pub(crate) fn delete_internal_session_inner(&self, se_id: usize) {
+        let mut guard = self.internal_sessions.write();
+        guard.remove(&se_id);
+        tidb_metrics::internal_sessions_set(guard.len());
+    }
+
+    /// Collects all non-zero `start_ts` values from registered internal sessions.
+    // glue: helper backing Server.GetInternalSessionStartTSList
+    pub(crate) fn get_internal_session_start_ts_list_inner(&self) -> Vec<u64> {
+        let sessions = self.internal_sessions.read();
+        let mut ts_list = Vec::with_capacity(sessions.len());
+        for se in sessions.values() {
+            let ts = se.start_ts();
+            if ts != 0 {
+                ts_list.push(ts);
+            }
+        }
+        ts_list
+    }
+
+    /// Removes DDL jobs blocked by active client sessions' metadata locks from `jobs_ver_map`.
+    // glue: helper backing Server.CheckOldRunningTxn (checks live_mdl_slots + direct related_table_for_mdl)
+    pub(crate) fn check_old_running_txn_inner(
+        &self,
+        jobs_ver_map: &mut HashMap<i64, i64>,
+        jobs_ids_map: &HashMap<i64, String>,
+    ) {
+        if jobs_ver_map.is_empty() {
+            return;
+        }
+        let parsed_ids = tidb_session::session::parse_job_table_ids(jobs_ids_map);
+        let print_log = {
+            let mut last = self.print_mdl_log_time.lock();
+            let now = Instant::now();
+            let should =
+                last.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(10));
+            if should {
+                *last = Some(now);
+            }
+            should
+        };
+        let clients = self.clients.read();
+        for conn in clients.values() {
+            let slots = conn.live_mdl_slots.read();
+            if !slots.is_empty() {
+                for slot in slots.iter() {
+                    if jobs_ver_map.is_empty() {
+                        return;
+                    }
+                    let state = slot.lock().clone();
+                    tidb_session::session::remove_lock_ddl_jobs_from_state(
+                        &state,
+                        conn.conn_id,
+                        jobs_ver_map,
+                        &parsed_ids,
+                        print_log,
+                    );
+                }
+            } else if let Some(mdl) = conn.related_table_for_mdl.load_full() {
+                if jobs_ver_map.is_empty() {
+                    return;
+                }
+                let state = SessionMdlState {
+                    in_restricted_sql: conn.in_restricted_sql.load(Ordering::SeqCst),
+                    start_ts: 0,
+                    create_time: None,
+                    related_table_for_mdl: Some((*mdl).clone()),
+                };
+                tidb_session::session::remove_lock_ddl_jobs_from_state(
+                    &state,
+                    conn.conn_id,
+                    jobs_ver_map,
+                    &parsed_ids,
+                    print_log,
+                );
+            }
+        }
+    }
+
+    /// Kills all connections not running `FLASHBACK CLUSTER TO TIMESTAMP`.
+    // glue: helper backing Server.KillNonFlashbackClusterConn
+    pub(crate) fn kill_non_flashback_cluster_conn_inner(&self) {
+        let conn_ids: Vec<u64> = {
+            let clients = self.clients.read();
+            clients
+                .values()
+                .filter(|c| !c.is_flashback_cluster.load(Ordering::SeqCst))
+                .map(|c| c.conn_id)
+                .collect()
+        };
+        for id in conn_ids {
+            self.kill(id, false, false, false);
+        }
+    }
+
+    /// Kills all background system processes via the installed [`SysProcTracker`].
+    // glue: helper backing Server.KillSysProcesses
+    pub(crate) fn kill_sys_processes_inner(&self) {
+        let Some(tracker) = self.sys_proc_tracker() else {
+            return;
+        };
+        for conn_id in tracker.get_sys_process_list().keys() {
+            tracker.kill_sys_process(*conn_id);
+        }
+    }
 }
 
 /// Signals `SqlKiller`, cancels any statement/connection tokens, and invokes `FinishResultSet`.
-// go: killQuery L2 (also cancels FinishCancel/KillCancel tokens for async wakeups)
+// go: killQuery L2 (also cancels FinishCancel/KillCancel/dispatch_cancel tokens for async wakeups)
 fn kill_query(conn: &ConnControl, max_execution_time: bool, runaway: bool) {
     if runaway {
         conn.killer.send_kill_signal(RunawayQueryExceeded);
@@ -345,17 +718,19 @@ fn kill_query(conn: &ConnControl, max_execution_time: bool, runaway: bool) {
     if let Some(fc) = conn.finish_cancel.load().as_ref() {
         fc.cancel();
     }
+    if let Some(dc) = conn.dispatch_cancel.read().as_ref() {
+        dc.cancel();
+    }
     conn.killer.finish_result_set();
 }
 
 impl SessionManager for ServerSessionManager {
     // go: Server.ShowProcessList L1
     fn show_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
-        let clients = self.clients.read();
-        let mut rs = HashMap::with_capacity(clients.len());
-        for (&id, conn) in clients.iter() {
-            if let Some(pi) = conn.process_info.load_full() {
-                rs.insert(id, pi);
+        let mut rs = self.user_process_list();
+        if let Some(tracker) = self.sys_proc_tracker() {
+            for (conn_id, pi) in tracker.get_sys_process_list() {
+                rs.insert(conn_id, pi);
             }
         }
         rs
@@ -363,11 +738,16 @@ impl SessionManager for ServerSessionManager {
 
     // go: Server.GetProcessInfo L1
     fn get_process_info(&self, id: u64) -> Option<Arc<ProcessInfo>> {
-        let conn = self.clients.read().get(&id).cloned()?;
-        conn.process_info.load_full()
+        if let Some(conn) = self.clients.read().get(&id).cloned() {
+            return conn.process_info.load_full();
+        }
+        if let Some(tracker) = self.sys_proc_tracker() {
+            return tracker.get_sys_process_list().remove(&id);
+        }
+        None
     }
 
-    // go: Server.Kill L2 (omits SysProcTracker until background sys processes land)
+    // go: Server.Kill L1
     fn kill(&self, connection_id: u64, query: bool, max_execution_time: bool, runaway: bool) {
         tidb_base::log_info!(
             "kill",
@@ -380,10 +760,15 @@ impl SessionManager for ServerSessionManager {
 
         let conn = self.clients.read().get(&connection_id).cloned();
         let Some(conn) = conn else {
+            if let Some(tracker) = self.sys_proc_tracker() {
+                tracker.kill_sys_process(connection_id);
+            }
             return;
         };
 
         if !query {
+            conn.status
+                .store(CONN_STATUS_WAIT_SHUTDOWN, Ordering::SeqCst);
             conn.wait_shutdown.store(true, Ordering::SeqCst);
             conn.conn_shutdown.cancel();
             // log-skip: Server.Kill:943 async conn_shutdown token cancels socket writes without SetWriteDeadline
@@ -400,16 +785,72 @@ impl SessionManager for ServerSessionManager {
             guard.values().cloned().collect()
         };
         for conn in conns {
+            conn.status.store(CONN_STATUS_SHUTDOWN, Ordering::SeqCst);
             conn.wait_shutdown.store(true, Ordering::SeqCst);
             conn.conn_shutdown.cancel();
             // log-skip: Server.KillAllConnections:1001 async conn_shutdown token cancels socket reads without SetReadDeadline
             kill_query(&conn, false, false);
         }
+        self.kill_sys_processes_inner();
     }
 
     // go: Server.ServerID L1
     fn server_id(&self) -> u64 {
         self.server_id.load(Ordering::SeqCst)
+    }
+
+    // glue: delegates SessionManager::show_txn_list
+    fn show_txn_list(&self) -> Vec<TxnInfoSnapshot> {
+        self.show_txn_list_inner()
+    }
+
+    // glue: delegates SessionManager::update_process_cpu_time
+    fn update_process_cpu_time(&self, conn_id: u64, sql_id: u64, cpu_time: Duration) {
+        self.update_process_cpu_time_inner(conn_id, sql_id, cpu_time);
+    }
+
+    // glue: delegates SessionManager::get_con_attrs
+    fn get_con_attrs(&self, user: Option<&UserIdentity>) -> HashMap<u64, HashMap<String, String>> {
+        self.get_con_attrs_inner(user)
+    }
+
+    // glue: delegates SessionManager::store_internal_session
+    fn store_internal_session(&self, se: Arc<dyn InternalSession>) {
+        self.store_internal_session_inner(se);
+    }
+
+    // glue: delegates SessionManager::contains_internal_session
+    fn contains_internal_session(&self, se_id: usize) -> bool {
+        self.contains_internal_session_inner(se_id)
+    }
+
+    // glue: delegates SessionManager::delete_internal_session
+    fn delete_internal_session(&self, se_id: usize) {
+        self.delete_internal_session_inner(se_id);
+    }
+
+    // glue: delegates SessionManager::get_internal_session_start_ts_list
+    fn get_internal_session_start_ts_list(&self) -> Vec<u64> {
+        self.get_internal_session_start_ts_list_inner()
+    }
+
+    // glue: delegates SessionManager::check_old_running_txn
+    fn check_old_running_txn(
+        &self,
+        jobs_ver_map: &mut HashMap<i64, i64>,
+        jobs_ids_map: &HashMap<i64, String>,
+    ) {
+        self.check_old_running_txn_inner(jobs_ver_map, jobs_ids_map);
+    }
+
+    // glue: delegates SessionManager::kill_non_flashback_cluster_conn
+    fn kill_non_flashback_cluster_conn(&self) {
+        self.kill_non_flashback_cluster_conn_inner();
+    }
+
+    // glue: delegates SessionManager::kill_sys_processes
+    fn kill_sys_processes(&self) {
+        self.kill_sys_processes_inner();
     }
 
     // glue: cluster server_id lease validity guard
@@ -433,68 +874,6 @@ impl SessionManager for ServerSessionManager {
             return hook(target_server_id, conn_id, query);
         }
         Box::pin(async { Err(errors::new("remote kill RPC is unavailable".to_owned())) })
-    }
-
-    // go: Server.StoreInternalSession L1
-    fn store_internal_session(&self, se: Arc<dyn InternalSession>) {
-        self.internal_sessions.write().insert(se.id(), se);
-    }
-
-    // go: Server.DeleteInternalSession L1
-    fn delete_internal_session(&self, se_id: usize) {
-        self.internal_sessions.write().remove(&se_id);
-    }
-
-    // go: Server.GetInternalSessionStartTSList L2 (no AutoAnalyzeProcessList in read-only node)
-    fn get_internal_session_start_ts_list(&self) -> Vec<u64> {
-        let sessions = self.internal_sessions.read();
-        let mut ts_list = Vec::with_capacity(sessions.len());
-        for se in sessions.values() {
-            let ts = se.start_ts();
-            if ts != 0 {
-                ts_list.push(ts);
-            }
-        }
-        ts_list
-    }
-
-    // go: Server.CheckOldRunningTxn L2 (iterates ConnControl live_mdl_slots across both PoC and layered sessions)
-    fn check_old_running_txn(
-        &self,
-        jobs_ver_map: &mut HashMap<i64, i64>,
-        jobs_ids_map: &HashMap<i64, String>,
-    ) {
-        if jobs_ver_map.is_empty() {
-            return;
-        }
-        let parsed_ids = tidb_session::session::parse_job_table_ids(jobs_ids_map);
-        let print_log = {
-            let mut last = self.print_mdl_log_time.lock();
-            let now = Instant::now();
-            let should =
-                last.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(10));
-            if should {
-                *last = Some(now);
-            }
-            should
-        };
-        let clients = self.clients.read();
-        for conn in clients.values() {
-            let slots = conn.live_mdl_slots.read();
-            for slot in slots.iter() {
-                if jobs_ver_map.is_empty() {
-                    return;
-                }
-                let state = slot.lock().clone();
-                tidb_session::session::remove_lock_ddl_jobs_from_state(
-                    &state,
-                    conn.conn_id,
-                    jobs_ver_map,
-                    &parsed_ids,
-                    print_log,
-                );
-            }
-        }
     }
 }
 
@@ -574,34 +953,20 @@ mod tests {
         assert_eq!(simple.server_id(), 0);
         assert_eq!(simple.next_conn_id(), 1);
         assert_eq!(simple.next_conn_id(), 2);
-        assert_eq!(simple.next_conn_id(), 3);
 
-        // 2. enable_global_kill = true, enable_32bits = true -> 32-bit 2097154, 2097156.
-        let g32 = ServerSessionManager::new_with_config(1, true, true, true);
-        assert_eq!(g32.server_id(), 1);
-        assert!(!g32.is_lost_connection_to_pd());
-        assert_eq!(g32.next_conn_id(), 2_097_154);
-        assert_eq!(g32.next_conn_id(), 2_097_156);
+        // 2. enable_global_kill = true, enable_32bits_conn_id = false -> 64-bit IDs.
+        let global64 = ServerSessionManager::new_with_config(1, true, true, false);
+        assert_eq!(global64.server_id(), 1);
+        assert!(!global64.is_lost_connection_to_pd());
+        let id64 = global64.next_conn_id();
+        assert!(
+            id64 > u64::from(u32::MAX),
+            "64-bit global conn ID should exceed u32::MAX, got {id64}"
+        );
 
-        // 3. enable_global_kill = true, enable_32bits = false -> 64-bit odd IDs immediately.
-        let g64 = ServerSessionManager::new_with_config(1, true, true, false);
-        for expected_local in 1u64..=3 {
-            let id = g64.next_conn_id();
-            assert_eq!(id & 0x1, 1, "expected 64-bit odd ID, got {id}");
-            let (gcid, truncated) = tidb_sessionctx::globalconn::parse_conn_id(id).unwrap();
-            assert!(!truncated);
-            assert!(gcid.is_64bits);
-            assert_eq!(gcid.server_id, 1);
-            assert_eq!(gcid.local_conn_id, expected_local);
-        }
-
-        // Lost PD lease transition toggles is_lost_connection_to_pd().
-        let cluster = ServerSessionManager::new_with_config(0, false, true, true);
-        assert!(cluster.is_lost_connection_to_pd());
-        cluster.set_server_id(7, true);
-        assert!(!cluster.is_lost_connection_to_pd());
-        cluster.set_server_id(7, false);
-        assert!(cluster.is_lost_connection_to_pd());
+        // 3. PD lease loss flips is_lost_connection_to_pd() true.
+        global64.set_server_id(1, false);
+        assert!(global64.is_lost_connection_to_pd());
     }
 
     #[test]

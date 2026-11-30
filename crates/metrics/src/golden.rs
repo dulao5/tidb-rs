@@ -146,6 +146,20 @@ pub const TIDB: &[GoMetric] = &[
         "R:pkg/metrics/server.go:162",
     ),
     m(
+        "tidb_config_status",
+        Gauge,
+        &["type"],
+        None,
+        "R:pkg/metrics/server.go:324",
+    ),
+    m(
+        "tidb_server_internal_sessions",
+        Gauge,
+        &[],
+        None,
+        "R:pkg/metrics/server.go:398",
+    ),
+    m(
         "tidb_server_handshake_error_total",
         Counter,
         &[],

@@ -82,6 +82,12 @@ pub trait PrivilegeManager: Send + Sync {
     /// DBIsVisible returns true if the database is visible to the current user.
     // glue: interface method Manager.DBIsVisible
     fn db_is_visible(&self, active_roles: &[RoleIdentity], db: &str) -> bool;
+
+    /// GetUserResources returns `mysql.user.max_user_connections` for `(user, host)`.
+    // glue: interface method Manager.GetUserResources
+    fn get_user_resources(&self, _user: &str, _host: &str) -> Result<i64, tidb_base::Error> {
+        Ok(0)
+    }
 }
 
 /// Shared reference to a [`PrivilegeManager`].

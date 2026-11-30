@@ -270,6 +270,28 @@ impl UserPrivileges {
         Some((rec.base.user.clone(), rec.base.host.clone()))
     }
 
+    /// Gets the maximum number of concurrent connections configured on `mysql.user` for `(user, host)`
+    /// (Go `UserPrivileges.GetUserResources`, `pkg/privilege/privileges/privileges.go:336-351`).
+    // go: UserPrivileges.GetUserResources L1
+    pub fn get_user_resources(&self, user: &str, host: &str) -> Result<i64, Error> {
+        if self.skip_with_grant {
+            return Ok(0);
+        }
+        let mysql_priv = self.handle.get();
+        let Some(record) = mysql_priv.connection_verification(user, host) else {
+            tidb_base::log_error!(
+                "get user privilege record fail",
+                "user" => user,
+                "host" => host,
+            );
+            return Err(errors::new("failed to get user record"));
+        };
+        if self.is_valid_hash(record) {
+            return Ok(record.max_user_connections);
+        }
+        Err(errors::new("failed to get max user connections"))
+    }
+
     /// Returns the authentication plugin configured for `(auth_user, auth_host)`.
     ///
     /// Returns `Ok(String::new())` when `authentication_string` is empty and plugin is not
@@ -892,6 +914,11 @@ impl PrivilegeManager for UserPrivileges {
             }
         }
         false
+    }
+
+    // glue: delegates PrivilegeManager::get_user_resources to UserPrivileges::get_user_resources
+    fn get_user_resources(&self, user: &str, host: &str) -> Result<i64, Error> {
+        UserPrivileges::get_user_resources(self, user, host)
     }
 }
 
