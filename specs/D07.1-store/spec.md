@@ -18,7 +18,7 @@
 | `docs/adr/0008-client-rust-replaces-client-go.md` & `specs/D07.1-store/client-go-parity.md` | 确立 `dulao5/client-rust` 对 client-go 的 L3 同源替换边界：client-go 函数不逐个移植也不计入 tracker 覆盖率；已落地 `Backoff::time_budget`（P0-1）、30s/60s 超时与 `max_execution_duration_ms`（P0-2）、无 4 MiB 限制（P0-3）、TSO 断流恢复与防失活唤醒（P0-4/P0-4b）、`StoreLiveness`、20+ 项 `BatchCommands` 流（`batch-commands.md`）、R1–R12 锁解析（`lock-resolver.md` / `mixed-cluster-locks.md`）与 `TransactionOptions::{priority, request_source}`（`3d14660`）。`ReplicaRead`（`RR-1`–`RR-7`）、RegionCache TTL/`CurrentRegions` 与 RU 拦截器（`N10`）仍沿既有路线图独立推进。 |
 | `layers.toml`（`N0` 分层规则） | `tidb-store`（rank 11）严禁被低层 `tidb-infoschema`（rank 9，`D06.2`/`D06.3`）或 `tidb-sessionctx`（rank 7，`D00.1`）依赖，也严禁依赖高层 `tidb-domain`（rank 12）或 legacy `poc-*`。跨层调用统一经 `tidb-kv`（rank 5）窄 trait 倒置（见 §1.4）。 |
 | `specs/D06.2-meta/spec.md` & `specs/D06.5-domain/spec.md` §2.6.2, §2.7 | `D06.2 Part 2`（`GetOldestSchemaVersion`）与 `D06.5 Part 2g`（淘汰 `PocStorage`、切换流式 `KvIterator`、补实 `get_timestamp_for_schema_version_with_non_empty_diff`、驱动 `InfoCache::gc_old_version`）直接等待本文交付流式迭代器与 `store/helper` MVCC 读取。 |
-| `specs/D05.4-sessiontxn/spec.md` & `specs/exceptions/N11-cluster-readts/spec.md` §4.4, §6 | 锁提示（`resolved_locks` / `committed_locks`）按 `(start_ts)` 挂在快照上，不跨 TSO 复用；`N11` §6 中的 `D9`（低精度 TSO 后台刷新）、`D10`（`tidb_replica_read`）、`D11`（`tidb_rc_read_check_ts`）均在 `rulings.toml` 尚无正式条目，由本文 §7.1 与 `D05.4`/`D07.1` 对账并呈报确认。 |
+| `specs/D05.4-sessiontxn/spec.md` & `specs/exceptions/N11-cluster-readts/spec.md` §4.4, §6 | 锁提示（`resolved_locks` / `committed_locks`）按 `(start_ts)` 挂在快照上，不跨 TSO 复用；`N11` §6 中的 `D9`（低精度 TSO 后台刷新）、`D10`（`tidb_replica_read`）、`D11`（`tidb_rc_read_check_ts`）经维护者（2026-11-30）确认均属 Go 对齐或宪章第五条临时拒收，由本文 §7.2 统一落地。 |
 | `specs/D07.1-store/fault-scenarios.md` & `docs/adr/0006-metrics.md` | 真实 3-TiKV 故障注入校验基线（`kill_tikv`、`net_cut`、`wide_rows` 等）与 `tidb_tikvclient_*` / `pd_client_*` 指标体系；`docs/compatibility.md` 记录用户可见差异。 |
 | `crates/sql/tests/fences.rs:48,61` & `crates/sessionctx/src/variable/session_state.rs:187` | 既成事实：只读节点在 SQL 围栏层已将 `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` 按写路径（`X`）拦截返回 `1235`，`TransactionContext.Cleanup` 注释亦已将 Savepoint 标定为写路径 `X`。 |
 
@@ -372,40 +372,39 @@ tidb-rs 是只读节点（宪章 §4.3），Rust 的 `kv.Transaction` 没有 `Se
 | 1 | **MemDB 与写事务全部不移植** | 永久（宪章 §4.3） | `unionstore_driver.go`（27 函数）、`txn_driver.go` 写/加锁/fair-locking（22 函数）、`StartGCWorker`、`WithTxnLocalLatches`、`GetMemCache` | 只读节点仅保留 `EmptyMemBuffer` 与读选项；所有写操作在 SQL 围栏层与 trait 边界拒绝。`UnionIter` 按 L1 移植以便若未来引入局部只读/临时状态可直接合并，当前固定合并 `EmptyIterator` 与 `TikvScanner`。 |
 | 2 | **`client-rust` L3 内部机制差异** | L3（`ADR 0008`） | client-go 采用 goroutine `Backoffer`、4 路并行并发扫区预加载、内嵌 `trace` 拦截器与全局 `mc.cache` | 使用 `client-rust` 异步状态机、`RemoteScanner` 单 region 逐页拉取、时间预算 `Backoff`、`KVStore::check_visibility`（本地 `SafePointCache`）与共享底层连接；`SourceStmt` 追踪注入延至 `D14.0`。 |
 | 3 | **同一个 `KVSnapshot` 上读操作互斥串行，MaxTS 禁用局部读缓存** | L2 / L3（Part 1 保留） | client-go 允许并发读、不缓存 `Get` 结果（除悲观锁） | `KVSnapshot.inner` 使用异步互斥锁；`ts == u64::MAX` 每次重建底层 snapshot 防止读缓存返回陈旧值。`KVScanner` 已拆出独立所有权，不长时间占用该锁。 |
-| 4 | **`GetMvccByEncodedKeyWithTS` 空/过期低精度 TSO 刷新（`go-gap`）** | **`go-gap`**（L3，Part 2b 过渡至 Part 2c `CR-PR3` 后消解） | `helper.go:168-178` 调用 `GetLowResolutionTimestamp`（默认由后台 2s 协程保底非空）；若遇到缓存未就绪或落后 `startTS`，Go 返回 `"Snapshot ts=... is larger than latest allocated ts=..., lock could not be resolved"`（`Domain` 打 WARN 并回退 `schema_ts = 0`） | 在 `CR-PR3` 补齐后台刷新前，`client-rust` 仅维持被动 2s `LowResolutionTs` 缓存；Part 2b 引入 `low_resolution_ts_or_refresh` 会在空/过期分支改变可观测行为（Go 可能失败而 tidb-rs 取回新 TSO 继续清锁）。**严格不变量**：**仅当缓存为空（`None`）或已过期（`> 2s`）时才向 PD 刷新 1 次 TSO**；**当缓存持有未过期（`<= 2s`）但旧于 `start_ts` 的有效时间戳时绝不刷新**，严格沿用 Go 的出错与回退路径。待 `CR-PR3` 按 §7.1 `D07.1-D1` 合入后台循环后此差异即收口。 |
+| 4 | **`GetMvccByEncodedKeyWithTS` 空/过期低精度 TSO 刷新（`go-gap`）** | **`go-gap`**（L3，Part 2b 过渡至 Part 2c `CR-PR3` 后消解） | `helper.go:168-178` 调用 `GetLowResolutionTimestamp`（默认由后台 2s 协程保底非空）；若遇到缓存未就绪或落后 `startTS`，Go 返回 `"Snapshot ts=... is larger than latest allocated ts=..., lock could not be resolved"`（`Domain` 打 WARN 并回退 `schema_ts = 0`） | 在 `CR-PR3` 补齐后台刷新前，`client-rust` 仅维持被动 2s `LowResolutionTs` 缓存；Part 2b 引入 `low_resolution_ts_or_refresh` 会在空/过期分支改变可观测行为（Go 可能失败而 tidb-rs 取回新 TSO 继续清锁）。**严格不变量**：**仅当缓存为空（`None`）或已过期（`> 2s`）时才向 PD 刷新 1 次 TSO**；**当缓存持有未过期（`<= 2s`）但旧于 `start_ts` 的有效时间戳时绝不刷新**，严格沿用 Go 的出错与回退路径。待 `CR-PR3` 按 §7.2 `D07.1-D1` 合入后台循环后此差异即收口。 |
 | 5 | **`GetOldestSchemaVersion` / `domain` 跨层经 `MvccStorage` 投影** | L2（`N0` 分层） | `helper` 接口直接暴露 Go `Storage` 与 `*kvrpcpb.MvccGetByKeyResponse` | `Helper` 在 `tidb-store` 暴露完整 proto 响应，`tidb-kv` 暴露精简 `MvccStorage` DTO 供 rank 9 `tidb-infoschema` 与 rank 12 `tidb-domain` 无环调用，外部可观测结果完全一致。 |
 | 6 | **PD-HTTP / HotRegion / `GetMvccByEncodedKey` / `GetLockWaits` 等 31 个函数延后** | 阶段性延后（Rule 11） | `helper.go`（30）与 `tikv_driver.go::GetLockWaits`（1）由 HTTP/内存表/统计/杂项函数调用 | 在 `D08.9`、`D03.2`、`D12.13`（`DATA_LOCK_WAITS` 等）、`D11` 移植前不引入死代码。 |
-| 7 | **`tidb_replica_read` 与 `tidb_rc_read_check_ts` 暂态策略** | 见 §7.1（继承 `N11 D10`/`D11`） | 支持全部 replica read 与 `RCCheckTS` | 待 `client-go-parity.md` `RR-1`–`RR-7` 与 `CR-PR3` `RcCheckTs` 落地期间的行为策略，需按 §7.1 确认并统一更新 `docs/compatibility.md`。 |
+| 7 | **`tidb_replica_read` 与 `tidb_rc_read_check_ts` 暂态策略** | 临时拒收（宪章第五条，§7.2 `D07.1-D2`/`D3`） | 支持全部 replica read 与 `RCCheckTS` | 依据宪章第五条，在 `RR-4..7` 与 `CR-PR3` + `D05.4` 落地前显式拒收 `1235`（禁止静默忽略）；已同步更正 `docs/compatibility.md`。 |
 
 ---
 
 ## 7. 决策（严格遵守 `CONSTITUTION.md` 第九章）
 
-> **结论先行**：**Part 2a 与 Part 2b 均不存在新的阻塞性 `CONSTITUTION.md` §9.1 负责人待决项**——两期均严格按 Go v8.5.8（L1）与既有 `ADR 0008`（L3）实现，可直接随前置 `CR-PR1` / `CR-PR2` 启动开发。**仅 Part 2c 涉及 `N11` 已标注归属 `D05.4`/`D07.1` 的 3 项既有 `§9.1` 历史遗留决策（至今尚未进 `rulings.toml`）**，汇整于 §7.1 供一次性拍板；其余包划分、接口抽象、tracker 重划与阶段排序均属 §7.2 维护者权限。
+> **结论先行**：**本规格全三期（Part 2a / 2b / 2c）无任何需要负责人裁决的 `CONSTITUTION.md` §9.1 条目**——全部设计均严格对齐 Go v8.5.8（L1）、既有 `ADR 0008`（L3）或依据宪章第五条对未实现能力临时显式拒收（`1235`），无新增永久差异，也不改动已决裁定。原 `N11 §6` 遗留的 `D07.1-D1`/`D2`/`D3` 经维护者（2026-11-30）确认均归入 `§7.2 维护者已定`。
 
 ### 7.1 需要负责人决定（`CONSTITUTION.md` §9.1）
 
-| # | 议题与背景 | 选项 | 维护者建议与依据 |
-|---|---|---|---|
-| **`D07.1-D1`**（继承 `N11 D9`） | **低精度 TSO 后台刷新（`PdOracle.GetLowResolutionTimestamp` 与 `tidb_low_resolution_tso`）**<br>当前 `client-rust` 的 `LowResolutionTs` 仅在业务查询附带取 TSO 时被动记录（2s 过期），无后台定期刷新循环（Part 1 遇到 `tidb_low_resolution_tso=ON` 返回 `blocked`）。是否要在 Part 2c（`CR-PR3`）按 Go 加入可由 `tidb_low_resolution_tso_update_interval`（10–60000 ms）控制的后台刷新循环？ | **(a)** 保持被动缓存（超过 2s 无 TSO 时由首条低精度读同步取 1 次 TSO，偏离 Go "0 TSO RTT" 与稳定延迟特性，且需在 `docs/compatibility.md` 记录）；<br>**(b)** 照 Go 加入按需/可配后台刷新循环（仅在开启 `tidb_low_resolution_tso` 或存在 stale read 时以 `tidb_low_resolution_tso_update_interval` 周期刷新），关闭开关时无额外 PD 请求。 | **建议选 (b)**（与 `N11 §6 D9` 一致）：实现简单且完全消除用户可见的偶发 TSO RTT 毛刺，在默认关闭场景下也不增加集群 PD 压力。 |
-| **`D07.1-D2`**（继承 `N11 D10` & 修复文档口径矛盾） | **`tidb_replica_read` 与 `tikv_client_read_timeout` 在 `RR-1`–`RR-7` 完成前的用户可见策略**<br>当前存在文档与规范矛盾：`docs/compatibility.md:102` 记为"接受但静默读 leader"，而 `N11 D10` 与 `client-go-parity.md §3.1.4` 要求依宪章第五条对非 `leader` 取值报错；另外 `client-go-parity.md` §3.1.4 曾记录优先 `RR-1..RR-3`（短超时切 follower），但 `rulings.toml` 尚无对应临时裁决。 | **(a)** 维持静默读 leader 直至 `RR-4..7` 完成；<br>**(b)** 遵循宪章第五条与 `N11 D10`：`RR-4..7` 合入前，`SET tidb_replica_read` 为非 `leader` 值直接报错 `1235`（`ErrNotSupportedYet`，`learner` 保持 Go 兼容警告或报错）；待 `RR-1..RR-3` 落地后，`tikv_client_read_timeout` 完整实现慢 leader 切 follower 重试；在此期间同步更新 `docs/compatibility.md` 与 `rulings.toml`（若需临时放行）。 | **建议选 (b)**：守住宪章第五条“不支持不静默忽略”，明确与 `client-go-parity.md §3.1` 进度解耦——**Part 2a/2b 不等待 `RR-1..RR-7`**，立即解除 `D06.2`/`D06.5` 阻塞。 |
-| **`D07.1-D3`**（继承 `N11 D11`） | **`tidb_rc_read_check_ts` 在 `CR-PR3` 完成前的用户可见策略**<br>悲观 RC 事务开启 `tidb_rc_read_check_ts = ON` 时，若不随请求发送 `IsolationLevel::RcCheckTs` 就会退化为 stale read。目前 `crates/session/src/glue` / `sessiontxn` 报 `1235`，`KVSnapshot::check_supported` 报内部错误 `1105`。是否确认：**在 `CR-PR3`（含 `D05.4` 遇 `WriteConflict` 重试循环）合入前，统一在 `SET tidb_rc_read_check_ts = ON` 或执行阶段按 `1235` 显式拒绝**（之后对齐 Go 支持）？ | **(a)** 先在 `1235` 严格拒绝（`N11 §6 D11` 方案 (b)），待 `CR-PR3` + `D05.4 Part 2` 就绪后切换为完整支持（方案 (a)）；<br>**(b)** 永久不支持（`X`）`tidb_rc_read_check_ts`。 | **建议选 (a)**：既绝对避免错结果（stale read），又保留与 Go v8.5.8 最终完整对齐路径。 |
+无。
 
-### 7.2 维护者已定（`CONSTITUTION.md` §9.2，不改变用户可见语义）
+### 7.2 维护者已定（`CONSTITUTION.md` §9.2）
 
-1. **三阶段增量拆分与默认真调原则**：按 `Part 2a`（流式扫描 + `UnionIter` + 已有 `priority`/`request_source` 透传，默认经 `PocStorage::get_snapshot` 与 `poc-session` 新栈直接运行）→ `Part 2b`（`helper` `NewHelper` + `GetMvccByEncodedKeyWithTS`，默认经 `PocStorage::mvcc_storage()` 即时消除 `domain.rs:1258` 桩并解除 `D06.2`/`D06.5` 阻塞）→ `Part 2c`（`store.rs` / `etcd.rs` / `TiKVDriver` / `TikvStore::uuid` / `options.rs` / `P1-1` 与 tracker 归零）顺序执行，严格保证每一期合入 `main` 时都有默认启用的真实生产路径（Rule 11）。
-2. **`N0` `layers.toml` 接口倒置方案**：在 `tidb-kv`（rank 5）新增 `MvccStorage`、`Oracle`（与 `sessiontxn` 统一）、`Driver`、`EtcdBackend` 窄 trait 及默认返回 `None` 的 `Storage` 扩展方法；修改 `SnapshotInterceptor::{on_iter, on_iter_reverse}` 生命周期为 `<'a: 'f, 'f>`，不改动任何低层 crate 的依赖有向图。
-3. **`tidb-store` 的 `etcd` Cargo Feature 门控**：沿用 `crates/domain/Cargo.toml` 模式，把 `etcd-client` 置于可选 feature `etcd` 之下，保持纯 Rust 模块单元测试 CI 免受 `protoc` 构建依赖影响。
-4. **控制面与数据面物理隔离保留**：`TiKVDriver::open_with_options` 通过 `DriverOption` 注入 `ExecPool`、`ControlRuntime` 与共享 `SafePointCache`，保证重构为标准 `store::new` 入口时不破坏 `#474 R-5` 控制面防饿死不变量。
-5. **109 项非移植 / 延迟函数的 tracker 归属清理**：
+1. **`D07.1-D1 → (b)`（继承 `N11 D9`：低精度 TSO 后台刷新）**：在 Part 2c（`CR-PR3`）按 Go 实现受 `tidb_low_resolution_tso_update_interval`（`10–60000 ms`）控制的按需/可配后台刷新循环（仅在开启 `tidb_low_resolution_tso` 或存在 stale read 时周期刷新，关闭开关时零额外 PD 请求）。对齐 Go 行为，无用户可见永久差异。
+2. **`D07.1-D2 → (b)`（继承 `N11 D10` & 修正 `docs/compatibility.md`：`tidb_replica_read` 与 `tikv_client_read_timeout`）**：宪章第五条已明确禁止静默忽略不支持的值；当前“接受但静默读 leader”属违背第五条的缺陷而非可选项。在 `client-go-parity.md` §3.1 `RR-4..7` 落地前，非 `leader` 的 `tidb_replica_read` 取值须按 `1235`（`ErrNotSupportedYet`）显式拒绝（如需临时测试豁免，在 `rulings.toml` 引用宪章第五条登记）；`RR-1..3` 落地后，`tikv_client_read_timeout` 完整实现慢 leader 切 follower 重试。**Part 2a/2b 与 `RR-1..7` 解耦**，并同步更正 `docs/compatibility.md`。
+3. **`D07.1-D3 → (a)`（继承 `N11 D11`：`tidb_rc_read_check_ts` 临时显式拒收）**：在 `CR-PR3`（`IsolationLevel::RcCheckTs`）与 `D05.4 Part 2`（遇 `WriteConflict` 重试循环）合入前，统一在 `SET tidb_rc_read_check_ts = ON` 或执行阶段以 `1235` 显式拒绝，防止静默退化为 stale read 产生错结果；就绪后切换为与 Go v8.5.8 完整一致的支持。
+4. **三阶段增量拆分与默认真调原则**：按 `Part 2a`（流式扫描 + `UnionIter` + 已有 `priority`/`request_source` 透传 + 本地按次 `TiKVClientReadTimeout`，默认经 `PocStorage::get_snapshot` 与 `poc-session` 新栈直接运行）→ `Part 2b`（`helper` `NewHelper` + `GetMvccByEncodedKeyWithTS`，默认经 `PocStorage::mvcc_storage()` 即时消除 `domain.rs:1258` 桩并解除 `D06.2`/`D06.5` 阻塞）→ `Part 2c`（`store.rs` / `etcd.rs` / `TiKVDriver` / `TikvStore::uuid` / `options.rs` / `P1-1` 与 tracker 归零）顺序执行，严格保证每一期合入 `main` 时都有默认启用的真实生产路径（Rule 11）。
+5. **`N0` `layers.toml` 接口倒置方案**：在 `tidb-kv`（rank 5）新增 `MvccStorage`、`Oracle`（与 `sessiontxn` 统一）、`Driver`、`EtcdBackend` 窄 trait 及默认返回 `None` 的 `Storage` 扩展方法；修改 `SnapshotInterceptor::{on_iter, on_iter_reverse}` 生命周期为 `<'a: 'f, 'f>`，不改动任何低层 crate 的依赖有向图。
+6. **`tidb-store` 的 `etcd` Cargo Feature 门控**：沿用 `crates/domain/Cargo.toml` 模式，把 `etcd-client` 置于可选 feature `etcd` 之下，保持纯 Rust 模块单元测试 CI 免受 `protoc` 构建依赖影响。
+7. **控制面与数据面物理隔离保留**：`TiKVDriver::open_with_options` 通过 `DriverOption` 注入 `ExecPool`、`ControlRuntime` 与共享 `SafePointCache`，保证重构为标准 `store::new` 入口时不破坏 `#474 R-5` 控制面防饿死不变量。
+8. **109 项非移植 / 延迟函数的 tracker 归属清理**：
    - `unionstore_driver.go`（27）、`txn_driver.go` 写路径（22）、`tikv_driver.go` 写/委托/死桩/零调用（8，含 `WithTiKVClientConfig` 与 `WithPDClientConfig`）、`P1-2` Savepoints（6）全部登记为只读节点永久 `X`；
    - `tikvStore.GetMPPClient`（1）与 `helper.go` TiFlash 4 项登记 `DEF.MPP`；
    - `pdtypes/region_tree.go`（4，Go v8.5.8 仅 `pkg/lightning/backend/local/localhelper_test.go` 调用，零非测试调用方）与 `pdtypes/typeutil.go`（10，零非测试调用方）共 14 项登记 `X`；
    - `helper.go` 其余 30 项（`Helper.GetMvccByEncodedKey` 与 29 个 PD-HTTP / HotRegion / RegionFrameRange / `GetMvccByStartTs`）按 Rule 11 延后并重划归属至真实调用块（`D08.9`/`D03.2`/`D12.13`/`D11`）；
    - `tikvStore.GetLockWaits`（1 项）单独延迟归属 **`D12.13`（`DATA_LOCK_WAITS`）**；
    - `injectTraceClient.{SendRequest, SendRequestAsync}`（2 项）标为 L3 `ADR 0008` / 延迟至 `D14.0`。
-6. **`GetMvccByEncodedKeyWithTS` 空/过期低精度 TSO 刷新（`go-gap`，§6 #4）**：在 `CR-PR3` 后台刷新就绪前，仅当 `LowResolutionTs` 缓存为空或已过期（`> 2s`）时拉取 1 次 TSO 并刷入缓存；缓存持有未过期（`<= 2s`）但 `< start_ts` 的有效值时严格不刷新，保证触发与 Go 一致的出错路径。
-7. **`UnwiredStore` 收口与 `safepoint.rs` 注解补齐**：确认 `crates/session/src/glue.rs` `UnwiredStore` 仅服务 `Session::new` 测试路径后，将其限于 `#[cfg(test)]`（从 `stubs.tsv` 消除 10 条历史桩）；同步补齐 `safepoint.rs` 3 处 `// glue:` 注解。
+9. **`GetMvccByEncodedKeyWithTS` 空/过期低精度 TSO 刷新（`go-gap`，§6 #4）**：在 `CR-PR3` 后台刷新就绪前，仅当 `LowResolutionTs` 缓存为空或已过期（`> 2s`）时拉取 1 次 TSO 并刷入缓存；缓存持有未过期（`<= 2s`）但 `< start_ts` 的有效值时严格不刷新，保证触发与 Go 一致的出错路径。
+10. **`UnwiredStore` 收口与 `safepoint.rs` 注解补齐**：确认 `crates/session/src/glue.rs` `UnwiredStore` 仅服务 `Session::new` 测试路径后，将其限于 `#[cfg(test)]`（从 `stubs.tsv` 消除 10 条历史桩）；同步补齐 `safepoint.rs` 3 处 `// glue:` 注解。
 
 ### 7.3 本文所用 ID
 
