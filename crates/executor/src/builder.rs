@@ -943,6 +943,9 @@ impl ExecutorBuilder {
         };
 
         let sess_vars = sctx.get_session_vars();
+        // glue: Go sets kv.ReplicaRead on the snapshot in pkg/sessiontxn/isolation/base.go:439/449
+        // rather than in executorBuilder.getSnapshot; forwarding it here ensures PointGet and
+        // other snapshot reads enforce R44 consistently.
         let replica_read_type = sess_vars.get_replica_read();
         snapshot.set_option(kvopt::ReplicaRead, Box::new(replica_read_type));
         snapshot.set_option(
