@@ -589,7 +589,7 @@ impl PacketIO {
                     return Err(mysql::ErrBadConn.clone());
                 };
                 let frame = &slice[..4 + max_payload_len];
-                let res = if writer.buffer().len() + frame.len() <= buf_writer_cap {
+                let res = if writer.buffer().len() + frame.len() < buf_writer_cap {
                     writer.write_all(frame).await
                 } else {
                     io_with_shutdown(shutdown, writer.write_all(frame)).await
@@ -628,7 +628,7 @@ impl PacketIO {
         let Some(writer) = self.buf_writer.as_mut() else {
             return Err(mysql::ErrBadConn.clone());
         };
-        let write_res = if writer.buffer().len() + slice.len() <= buf_writer_cap {
+        let write_res = if writer.buffer().len() + slice.len() < buf_writer_cap {
             writer.write_all(slice).await
         } else {
             io_with_shutdown(shutdown, writer.write_all(slice)).await
@@ -1153,5 +1153,61 @@ mod tests {
             seq,
         );
         assert!(cr.close().is_ok());
+    }
+
+    #[tokio::test]
+    async fn write_packet_exact_buf_writer_capacity_honors_conn_shutdown() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct StalledWriter;
+
+        impl tokio::io::AsyncWrite for StalledWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut pkt = PacketIO::new_for_test(BufWriter::with_capacity(
+            DEFAULT_WRITER_SIZE,
+            Box::new(StalledWriter),
+        ));
+        let shutdown = ChildToken::new();
+        pkt.set_conn_shutdown(Some(shutdown.clone()));
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            shutdown.cancel();
+        });
+
+        let mut frame = vec![0xab_u8; DEFAULT_WRITER_SIZE];
+        let start = tokio::time::Instant::now();
+        let err = pkt
+            .write_packet(&mut frame)
+            .await
+            .expect_err("exact buf_writer_cap write must cancel on conn_shutdown");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(
+            mysql::ErrBadConn.equal(&err),
+            "expected ErrBadConn, got {err}"
+        );
+        cancel_task.await.unwrap();
     }
 }

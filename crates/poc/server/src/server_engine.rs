@@ -1210,6 +1210,35 @@ mod tests {
     /// without TiKV storage while delegating `SELECT` / handshake / auth to real `TiDBContext`.
     struct TxnTestCtx(TiDBContext);
 
+    impl TxnTestCtx {
+        async fn execute_stmt_with_source_inner(
+            &mut self,
+            stmt: tidb_server::driver::QueryStmt,
+            source_sql: Option<&str>,
+        ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
+            let sql_lower = stmt.raw_sql.trim().to_ascii_lowercase();
+            if sql_lower == "begin" {
+                self.0
+                    .session_mut()
+                    .vars_mut()
+                    .set_status_flag(mysql::ServerStatusInTrans, true);
+                return Ok(None);
+            }
+            if sql_lower == "commit" {
+                self.0
+                    .session_mut()
+                    .vars_mut()
+                    .set_status_flag(mysql::ServerStatusInTrans, false);
+                return Ok(None);
+            }
+            let rs = match source_sql {
+                Some(src) => self.0.execute_stmt_with_source(stmt, src).await?,
+                None => self.0.execute_stmt(stmt).await?,
+            };
+            Ok(rs.map(|r| Box::new(r) as Box<dyn tidb_server::driver::ResultSet>))
+        }
+    }
+
     #[async_trait]
     impl QueryCtx for TxnTestCtx {
         fn status(&self) -> u16 {
@@ -1355,23 +1384,15 @@ mod tests {
             &mut self,
             stmt: tidb_server::driver::QueryStmt,
         ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
-            let sql_lower = stmt.raw_sql.trim().to_ascii_lowercase();
-            if sql_lower == "begin" {
-                self.0
-                    .session_mut()
-                    .vars_mut()
-                    .set_status_flag(mysql::ServerStatusInTrans, true);
-                return Ok(None);
-            }
-            if sql_lower == "commit" {
-                self.0
-                    .session_mut()
-                    .vars_mut()
-                    .set_status_flag(mysql::ServerStatusInTrans, false);
-                return Ok(None);
-            }
-            let rs = self.0.execute_stmt(stmt).await?;
-            Ok(rs.map(|r| Box::new(r) as Box<dyn tidb_server::driver::ResultSet>))
+            self.execute_stmt_with_source_inner(stmt, None).await
+        }
+        async fn execute_stmt_with_source(
+            &mut self,
+            stmt: tidb_server::driver::QueryStmt,
+            source_sql: &str,
+        ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
+            self.execute_stmt_with_source_inner(stmt, Some(source_sql))
+                .await
         }
         fn close(&mut self) -> Result<(), tidb_base::Error> {
             self.0.close()

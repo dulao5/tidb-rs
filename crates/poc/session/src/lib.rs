@@ -2330,15 +2330,21 @@ impl Session {
     }
 
     /// Executes an already-parsed single SQL statement in `--new-stack=off` mode without calling
-    /// `tidb_parser::parse` a second time.
+    /// `tidb_parser::parse` a second time. `span_sql` is the full query text passed to
+    /// `tidb_parser::parse` so AST `Span` offsets remain valid for multi-statements and
+    /// trimmed leading whitespace.
     pub(crate) async fn query_parsed(
         &mut self,
         stmt: &tidb_parser::ast::Stmt,
         sql: &str,
+        span_sql: &str,
         parse_dur: Duration,
     ) -> Result<Response, SqlError> {
         router::trace::record(self.state.connection_id, "poc", "new_stack_off");
-        let r = self.state.query_parsed_inner(stmt, sql, parse_dur).await;
+        let r = self
+            .state
+            .query_parsed_inner(stmt, sql, span_sql, parse_dur)
+            .await;
         self.state.prev_stmt = match &r {
             Err(e)
                 if self.state.stmt.stmt_type.is_none() && matches!(e.code, 1064 | 1115 | 1273) =>
@@ -2695,13 +2701,14 @@ impl PocState {
         };
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);
-        self.lower_and_run_parsed(&stmt, sql, parse).await
+        self.lower_and_run_parsed(&stmt, sql, sql, parse).await
     }
 
     async fn query_parsed_inner(
         &mut self,
         stmt: &tidb_parser::ast::Stmt,
         sql: &str,
+        span_sql: &str,
         parse: Duration,
     ) -> Result<Response, SqlError> {
         self.timer.begin();
@@ -2709,20 +2716,21 @@ impl PocState {
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
         self.check_admission().map_err(|e| router::sql_error(&e))?;
-        self.lower_and_run_parsed(stmt, sql, parse).await
+        self.lower_and_run_parsed(stmt, sql, span_sql, parse).await
     }
 
     async fn lower_and_run_parsed(
         &mut self,
         stmt: &tidb_parser::ast::Stmt,
         sql: &str,
+        span_sql: &str,
         parse: Duration,
     ) -> Result<Response, SqlError> {
         // A write in a read-only transaction (D05.4 spec §6.2), or a statement the prototype
         // does not lower: Go would have started it.
         let lowered = match self
             .txn_write_error(stmt)
-            .map_or_else(|| tidb_sql::ir::lower_statement(stmt, sql), Err)
+            .map_or_else(|| tidb_sql::ir::lower_statement(stmt, span_sql), Err)
         {
             Ok(l) => l,
             Err(e) => {

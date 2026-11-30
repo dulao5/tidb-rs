@@ -116,6 +116,20 @@ fn parse_eof_warnings(pkt: &[u8], deprecate_eof: bool) -> u16 {
     }
 }
 
+fn parse_column_name(col_pkt: &[u8]) -> String {
+    let mut pos = 0usize;
+    for idx in 0..5 {
+        let (len, _, n) = tidb_server::util::parse_length_encoded_int(&col_pkt[pos..]);
+        let start = pos + n;
+        let end = start + len as usize;
+        if idx == 4 {
+            return String::from_utf8_lossy(&col_pkt[start..end]).into_owned();
+        }
+        pos = end;
+    }
+    unreachable!()
+}
+
 fn parse_column_type(col_pkt: &[u8]) -> u8 {
     // ColumnDefinition41: 6 length-encoded strings (catalog, schema, table, org_table, name, org_name),
     // then 0x0c, charset(2B), column_length(4B), column_type(1B).
@@ -449,11 +463,11 @@ async fn open_tidb_conn(
     open_tidb_conn_with_vars(conn_id, capability, |_| {}).await
 }
 
-async fn open_tidb_conn_with_vars(
+async fn open_tidb_ctx_with_vars(
     conn_id: u64,
     capability: u32,
     configure: impl FnOnce(&mut tidb_sessionctx::variable::session::SessionVars),
-) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+) -> tidb_server::driver_tidb::TiDBContext {
     let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
     let is = test_info_schema().await;
     let driver =
@@ -471,6 +485,15 @@ async fn open_tidb_conn_with_vars(
         .load_common_global_variables_if_needed()
         .unwrap();
     configure(ctx.session_mut().vars_mut());
+    ctx
+}
+
+async fn open_tidb_conn_with_vars(
+    conn_id: u64,
+    capability: u32,
+    configure: impl FnOnce(&mut tidb_sessionctx::variable::session::SessionVars),
+) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+    let ctx = open_tidb_ctx_with_vars(conn_id, capability, configure).await;
     let (client, server) = tokio::io::duplex(256 * 1024);
     let mut cc = ClientConn::new(conn_id);
     cc.set_capability(capability);
@@ -854,6 +877,210 @@ async fn send_long_data_concat_empty_chunk_and_deferred_1153_8175() {
 
     send_pkt(&mut client_oom, 0, &[mysql::ComQuit]).await;
     task_oom.await.unwrap();
+
+    // Regression (Must #1): single-chunk oversized COM_STMT_SEND_LONG_DATA sets
+    // bound_params_too_large while bound_params[0] remains None; EXECUTE returns 1153,
+    // needs_reset() MUST return true so reset clears the flag and subsequent plain EXECUTE succeeds.
+    let (server_io_1153, mut client_io_1153) = tokio::io::duplex(32 * 1024);
+    let ctx_1153 = open_tidb_ctx_with_vars(1009, cap, |vars| {
+        vars.max_allowed_packet = 1024;
+    })
+    .await;
+    let mut cc_1153 = ClientConn::new(1009);
+    cc_1153.set_capability(cap);
+    cc_1153.set_conn(BufferedReadConn::new(server_io_1153));
+    cc_1153.set_ctx(Some(Box::new(ctx_1153)));
+
+    cc_1153
+        .dispatch(&[&[mysql::ComStmtPrepare][..], b"SELECT ?"].concat())
+        .await
+        .unwrap();
+    let (_, prep_ok) = recv_pkt(&mut client_io_1153).await;
+    let prep_id = u32::from_le_bytes([prep_ok[1], prep_ok[2], prep_ok[3], prep_ok[4]]);
+    let _ = recv_pkt(&mut client_io_1153).await;
+    let _ = recv_pkt(&mut client_io_1153).await;
+
+    // Single chunk (1200 > 1024) sets bound_params_too_large with bound_params[0] == None!
+    cc_1153
+        .dispatch(&build_stmt_send_long_data(prep_id, 0, &[b'a'; 1200]))
+        .await
+        .unwrap();
+    assert!(
+        cc_1153
+            .get_ctx()
+            .unwrap()
+            .get_statement(prep_id)
+            .unwrap()
+            .bound_params()
+            .iter()
+            .all(Option::is_none),
+        "single oversized chunk must leave bound_params[0] as None"
+    );
+    let exec_err_1153 = cc_1153
+        .dispatch(&build_stmt_execute(
+            prep_id,
+            0,
+            &[0x01],
+            Some((&[mysql::TypeVarString, 0x00], &[])),
+        ))
+        .await
+        .expect_err("first EXECUTE must fail with 1153");
+    assert_eq!(exec_err_1153.code(), 1153);
+
+    // Subsequent plain inline EXECUTE (without another SEND_LONG_DATA!) MUST succeed!
+    cc_1153
+        .dispatch(&build_stmt_execute(
+            prep_id,
+            0,
+            &[0x00],
+            Some((&[mysql::TypeLonglong, 0x00], &42i64.to_le_bytes())),
+        ))
+        .await
+        .expect("subsequent plain EXECUTE must not stay poisoned by 1153");
+    let (_, rows_1153, _) = recv_binary_resultset(&mut client_io_1153, true).await;
+    assert_eq!(
+        i64::from_le_bytes(rows_1153[0][2..10].try_into().unwrap()),
+        42
+    );
+
+    // Also test malformed EXECUTE after valid SEND_LONG_DATA: reset still clears bound_params!
+    cc_1153
+        .dispatch(&build_stmt_send_long_data(prep_id, 0, b"stale"))
+        .await
+        .unwrap();
+    let mut malformed = vec![mysql::ComStmtExecute];
+    malformed.extend_from_slice(&prep_id.to_le_bytes());
+    malformed.push(0x00);
+    malformed.extend_from_slice(&1u32.to_le_bytes());
+    // Missing null_bitmap / new_params_bound -> ErrMalformPacket before parse_binary_params.
+    let mal_err = cc_1153
+        .dispatch(&malformed)
+        .await
+        .expect_err("truncated EXECUTE must return ErrMalformPacket");
+    assert_eq!(mal_err.code(), mysql::ErrMalformPacket.code());
+    assert!(
+        cc_1153
+            .get_ctx()
+            .unwrap()
+            .get_statement(prep_id)
+            .unwrap()
+            .bound_params()
+            .iter()
+            .all(Option::is_none),
+        "malformed EXECUTE must still trigger stmt.reset() to clear bound long data"
+    );
+
+    // Full ClientConn::run() wire test: single-chunk SEND_LONG_DATA hitting mem_quota_query
+    // leaves bound_params[0] == None -> EXECUTE returns 8175 -> subsequent plain EXECUTE succeeds!
+    let (mut client_single_oom, task_single_oom) = open_tidb_conn_with_vars(1010, cap, |vars| {
+        vars.mem_quota_query = 1024;
+    })
+    .await;
+    let (stmt_single_oom, _, _) = prepare_on_wire(&mut client_single_oom, b"SELECT ?", true).await;
+    send_pkt(
+        &mut client_single_oom,
+        0,
+        &build_stmt_send_long_data(stmt_single_oom, 0, &[b'q'; 1200]),
+    )
+    .await;
+    send_pkt(
+        &mut client_single_oom,
+        0,
+        &build_stmt_execute(
+            stmt_single_oom,
+            0,
+            &[0x01],
+            Some((&[mysql::TypeVarString, 0x00], &[])),
+        ),
+    )
+    .await;
+    let (_, err_8175) = recv_pkt(&mut client_single_oom).await;
+    assert_eq!(parse_err_code_state_msg(&err_8175).0, 8175);
+
+    send_pkt(
+        &mut client_single_oom,
+        0,
+        &build_stmt_execute(
+            stmt_single_oom,
+            0,
+            &[0x00],
+            Some((&[mysql::TypeLonglong, 0x00], &99i64.to_le_bytes())),
+        ),
+    )
+    .await;
+    let (_, rows_oom_ok, _) = recv_binary_resultset(&mut client_single_oom, true).await;
+    assert_eq!(
+        i64::from_le_bytes(rows_oom_ok[0][2..10].try_into().unwrap()),
+        99
+    );
+    send_pkt(&mut client_single_oom, 0, &[mysql::ComQuit]).await;
+    task_single_oom.await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_stmt_and_leading_newline_column_names_on_tidb_context() {
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF | mysql::ClientMultiStatements;
+    let (mut client, task) = open_tidb_conn(1011, cap).await;
+
+    // 1. Multi-statement over ClientConn::run() wire.
+    let mut query1 = vec![mysql::ComQuery];
+    query1.extend_from_slice(b"SELECT 1; SELECT 1+1");
+    send_pkt(&mut client, 0, &query1).await;
+    let (_, c1) = recv_pkt(&mut client).await;
+    assert_eq!(c1, vec![1]);
+    let (_, col1) = recv_pkt(&mut client).await;
+    assert_eq!(parse_column_name(&col1), "1");
+    let _ = recv_pkt(&mut client).await; // row
+    let _ = recv_pkt(&mut client).await; // eof (MORE_RESULTS_EXISTS)
+
+    let (_, c2) = recv_pkt(&mut client).await;
+    assert_eq!(c2, vec![1]);
+    let (_, col2) = recv_pkt(&mut client).await;
+    assert_eq!(parse_column_name(&col2), "1+1");
+    let _ = recv_pkt(&mut client).await; // row
+    let _ = recv_pkt(&mut client).await; // eof
+
+    // 2. Leading newline over ClientConn::run() wire.
+    let mut query2 = vec![mysql::ComQuery];
+    query2.extend_from_slice(b"\nSELECT 1+1");
+    send_pkt(&mut client, 0, &query2).await;
+    let (_, c3) = recv_pkt(&mut client).await;
+    assert_eq!(c3, vec![1]);
+    let (_, col3) = recv_pkt(&mut client).await;
+    assert_eq!(parse_column_name(&col3), "1+1");
+    let _ = recv_pkt(&mut client).await; // row
+    let _ = recv_pkt(&mut client).await; // eof
+
+    send_pkt(&mut client, 0, &[mysql::ComQuit]).await;
+    task.await.unwrap();
+
+    // 3. Direct TiDBContext::parse() + TiDBContext::execute_stmt() (uses last_parsed_sql).
+    let mut ctx = open_tidb_ctx_with_vars(1012, cap, |_| {}).await;
+    let (stmts, _) = ctx.parse("SELECT 1; SELECT 1+1").unwrap();
+    assert_eq!(stmts.len(), 2);
+    let mut iter = stmts.into_iter();
+    let mut rs0 = ctx
+        .execute_stmt(iter.next().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    rs0.close(ctx.session_mut()).await.unwrap();
+    let mut rs1 = ctx
+        .execute_stmt(iter.next().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rs1.columns(ctx.session()).unwrap()[0].name, "1+1");
+    rs1.close(ctx.session_mut()).await.unwrap();
+
+    let (stmts_nl, _) = ctx.parse("\nSELECT 1+1").unwrap();
+    let mut rs_nl = ctx
+        .execute_stmt(stmts_nl.into_iter().next().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rs_nl.columns(ctx.session()).unwrap()[0].name, "1+1");
+    rs_nl.close(ctx.session_mut()).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------

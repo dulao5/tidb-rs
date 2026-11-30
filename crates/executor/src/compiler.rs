@@ -164,7 +164,21 @@ impl Compiler {
         stmt_node: ast::Stmt,
         text: &str,
     ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
-        let res = self.compile_inner(sctx, stmt_node, text);
+        self.compile_retryable_with_span(sctx, stmt_node, text, text)
+    }
+
+    /// Like [`Compiler::compile_retryable`], using `span_text` for AST `Span` resolution (when
+    /// parser byte offsets index the full multi-statement or untrimmed query text) while keeping
+    /// `text` as the per-statement `ExecStmt::text` and diagnostic SQL text.
+    // go-part: Compiler.Compile
+    pub fn compile_retryable_with_span(
+        &self,
+        sctx: &mut dyn SessionContext,
+        stmt_node: ast::Stmt,
+        text: &str,
+        span_text: &str,
+    ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
+        let res = self.compile_inner(sctx, stmt_node, text, span_text);
         if let Err((_, err)) = &res
             && tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err)
         {
@@ -190,6 +204,7 @@ impl Compiler {
         sctx: &mut dyn SessionContext,
         mut stmt_node: ast::Stmt,
         text: &str,
+        span_text: &str,
     ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
         let is_read_only =
             match tidb_planner::optimize::is_read_only(&stmt_node, sctx.get_session_vars()) {
@@ -205,7 +220,7 @@ impl Compiler {
         let domain_is = sctx.get_domain_info_schema();
         let (is, prepared_obj, final_plan, names) = {
             let mut node_w = new_node_w(&mut stmt_node);
-            node_w.set_text(text);
+            node_w.set_text(span_text);
             let txn_is = sctx.get_txn_info_schema();
             let prep_res = preprocess(sctx, &mut node_w, txn_is.as_ref(), domain_is.as_ref());
             if let Err(e) = prep_res {

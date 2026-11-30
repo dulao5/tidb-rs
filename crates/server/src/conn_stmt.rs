@@ -158,45 +158,54 @@ impl ClientConn {
             let inner_res = async {
                 if num_params > 0 {
                     let null_bitmap_len = (num_params + 7) >> 3;
-                    if data.len() < pos + null_bitmap_len + 1 {
-                        return Err(mysql::ErrMalformPacket.clone());
-                    }
-                    let null_bitmaps = &data[pos..pos + null_bitmap_len];
-                    pos += null_bitmap_len;
-
-                    // new param bound flag
-                    let param_values = if data[pos] == 1 {
-                        pos += 1;
-                        if data.len() < pos + (num_params << 1) {
-                            return Err(mysql::ErrMalformPacket.clone());
-                        }
-                        let param_types = &data[pos..pos + (num_params << 1)];
-                        pos += num_params << 1;
-                        // Save parameter types for subsequent executes with new-params-bound-flag == 0.
-                        if stmt.get_params_type() != param_types {
-                            stmt.set_params_type(param_types.to_vec());
-                        }
-                        &data[pos..]
+                    let parse_err = if data.len() < pos + null_bitmap_len + 1 {
+                        Err(mysql::ErrMalformPacket.clone())
                     } else {
-                        &data[pos + 1..]
-                    };
+                        let null_bitmaps = &data[pos..pos + null_bitmap_len];
+                        pos += null_bitmap_len;
 
-                    let mut parse_err = match self.ctx.as_deref() {
-                        Some(ctx) => stmt.check_long_data_size(ctx),
-                        None => Err(errors::new("clientConn has no QueryCtx")),
+                        // new param bound flag
+                        let param_values_res = if data[pos] == 1 {
+                            pos += 1;
+                            if data.len() < pos + (num_params << 1) {
+                                Err(mysql::ErrMalformPacket.clone())
+                            } else {
+                                let param_types = &data[pos..pos + (num_params << 1)];
+                                pos += num_params << 1;
+                                // Save parameter types for subsequent executes with new-params-bound-flag == 0.
+                                if stmt.get_params_type() != param_types {
+                                    stmt.set_params_type(param_types.to_vec());
+                                }
+                                Ok(&data[pos..])
+                            }
+                        } else {
+                            Ok(&data[pos + 1..])
+                        };
+
+                        match param_values_res {
+                            Err(err) => Err(err),
+                            Ok(param_values) => {
+                                let mut res = match self.ctx.as_deref() {
+                                    Some(ctx) => stmt.check_long_data_size(ctx),
+                                    None => Err(errors::new("clientConn has no QueryCtx")),
+                                };
+                                if res.is_ok() {
+                                    res = parse_binary_params(
+                                        &mut args[..num_params],
+                                        stmt.bound_params(),
+                                        null_bitmaps,
+                                        stmt.get_params_type(),
+                                        param_values,
+                                        self.input_decoder.as_ref(),
+                                    );
+                                }
+                                res
+                            }
+                        }
                     };
-                    if parse_err.is_ok() {
-                        parse_err = parse_binary_params(
-                            &mut args[..num_params],
-                            stmt.bound_params(),
-                            null_bitmaps,
-                            stmt.get_params_type(),
-                            param_values,
-                            self.input_decoder.as_ref(),
-                        );
-                    }
-                    // Always reset bound long data after reading it, even on error.
-                    let needs_reset = self.ctx.as_deref().is_some_and(|c| stmt.needs_reset(c));
+                    // Always reset bound long data/error flags after reading them, even on parse error.
+                    let needs_reset = parse_err.is_err()
+                        || self.ctx.as_deref().is_some_and(|c| stmt.needs_reset(c));
                     if needs_reset
                         && let Some(ctx) = self.ctx.as_deref_mut()
                         && let Err(err_reset) = stmt.reset(ctx).await
@@ -231,6 +240,17 @@ impl ClientConn {
         }
         .await;
 
+        if exec_res.is_err()
+            && self.ctx.as_deref().is_some_and(|c| stmt.needs_reset(c))
+            && let Some(ctx) = self.ctx.as_deref_mut()
+            && let Err(err_reset) = stmt.reset(ctx).await
+        {
+            tidb_base::log_warn!(
+                "fail to reset statement after EXECUTE error",
+                "conn" => self.connection_id,
+                "error" => &err_reset,
+            );
+        }
         if use_cursor && let Some(ctx) = self.ctx.as_deref_mut() {
             ctx.set_status_flag(mysql::ServerStatusCursorExists, false);
         }

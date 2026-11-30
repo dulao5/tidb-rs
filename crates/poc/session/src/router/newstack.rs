@@ -435,6 +435,14 @@ impl NewStack for NewSession {
         Box::pin(async move { self.ctx.execute_stmt(stmt).await })
     }
 
+    fn execute_streaming_with_source<'a>(
+        &'a mut self,
+        stmt: QueryStmt,
+        source_sql: &'a str,
+    ) -> BoxFut<'a, Result<Option<ResultSet>, Error>> {
+        Box::pin(async move { self.ctx.execute_stmt_with_source(stmt, source_sql).await })
+    }
+
     fn execute<'a>(
         &'a mut self,
         stmt: ast::Stmt,

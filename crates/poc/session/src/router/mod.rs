@@ -225,6 +225,15 @@ pub trait NewStack: Send {
             ))
         })
     }
+    /// Streaming `COM_QUERY` passing the full-query source SQL for AST `Span` resolution
+    /// on multi-statements and trimmed leading whitespace.
+    fn execute_streaming_with_source<'a>(
+        &'a mut self,
+        stmt: tidb_server::driver::QueryStmt,
+        _source_sql: &'a str,
+    ) -> BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>> {
+        self.execute_streaming(stmt)
+    }
     /// Active autocommit `StartTsGuard` list for streaming execution cleanup on Drop.
     fn ts_guards(
         &self,
@@ -468,8 +477,8 @@ fn fallback_after_open(before: u64, after: u64) -> bool {
 enum NewOp<'a> {
     /// `COM_QUERY` (buffered): the statement (handed over, D05.3 spec §9.2) and its text.
     Query(ast::Stmt, &'a str),
-    /// `COM_QUERY` (streaming `tidb-server` path).
-    QueryStreaming(tidb_server::driver::QueryStmt),
+    /// `COM_QUERY` (streaming `tidb-server` path), paired with the full query text for spans.
+    QueryStreaming(tidb_server::driver::QueryStmt, &'a str),
     /// `COM_STMT_EXECUTE` of the new session's statement (buffered).
     Execute(u32, &'a [Param], &'a RawParams),
     /// `COM_STMT_EXECUTE` of the new session's statement (streaming `tidb-server` path).
@@ -1020,10 +1029,15 @@ impl Router {
     /// Executes `stmt` via the VS1 router on the streaming `tidb-server` path:
     /// shares the exact same routing, checkpoint, fallback, and `ADMIN FLUSH PLAN_CACHE` logic
     /// as [`Router::query`] via [`Self::query_parsed_core`].
+    ///
+    /// `span_sql` carries the full string passed to `tidb_parser::parse` (`None` when
+    /// `stmt.raw_sql` itself is the full input) so AST `Span`s index valid offsets on
+    /// multi-statements and whitespace-trimmed statements.
     pub(crate) async fn try_query_streaming(
         &mut self,
         poc: &mut dyn PocEngine,
         stmt: tidb_server::driver::QueryStmt,
+        span_sql: Option<&str>,
         parse: Duration,
     ) -> StreamingOutcome {
         self.new.refresh_info_schema();
@@ -1035,8 +1049,9 @@ impl Router {
             return StreamingOutcome::Error(err);
         }
         let sql = stmt.raw_sql;
+        let span_sql = span_sql.unwrap_or(&sql);
         match self
-            .query_parsed_core(poc, *stmt.node, &sql, parse, true)
+            .query_parsed_core(poc, *stmt.node, &sql, span_sql, parse, true)
             .await
         {
             QueryCoreOutcome::StreamingResultSet(rs, guards) => {
@@ -1069,6 +1084,7 @@ impl Router {
         poc: &mut dyn PocEngine,
         stmt: ast::Stmt,
         sql: &str,
+        span_sql: &str,
         parse: Duration,
         streaming: bool,
     ) -> QueryCoreOutcome {
@@ -1109,16 +1125,19 @@ impl Router {
 
         let opts = self.parse_options();
         let mut started = false;
-        let poc_stmt = match self.route(&stmt, poc, false) {
+        let (poc_stmt, poc_span_sql) = match self.route(&stmt, poc, false) {
             Route::New => {
                 poc.start_statement(StmtType::Select, parse);
                 started = true;
                 let fallback = self.mode != NewStackMode::Strict;
                 let op = if streaming {
-                    NewOp::QueryStreaming(tidb_server::driver::QueryStmt {
-                        node: Box::new(stmt),
-                        raw_sql: sql.to_owned(),
-                    })
+                    NewOp::QueryStreaming(
+                        tidb_server::driver::QueryStmt {
+                            node: Box::new(stmt),
+                            raw_sql: sql.to_owned(),
+                        },
+                        span_sql,
+                    )
                 } else {
                     NewOp::Query(stmt, sql)
                 };
@@ -1164,20 +1183,22 @@ impl Router {
                     }
                 }
                 // The new stack took the statement (its `Compile` writes to it, D05.3 spec
-                // §9.2): the PoC lowers a new parse of the same text. Only statements that
-                // fall back are parsed twice.
+                // §9.2): the PoC lowers a new parse of the same statement text. Only statements
+                // that fall back are parsed twice, and the new AST's spans index into `sql`.
                 match tidb_sql::ir::parse_one_with(sql, &opts) {
-                    Ok(reparsed) => reparsed,
+                    Ok(reparsed) => (reparsed, sql),
                     Err(pe) => return QueryCoreOutcome::Poc(Err(pe)),
                 }
             }
             Route::Poc(reason) => {
                 self.note(Engine::Poc.label(), reason.label());
-                stmt
+                (stmt, span_sql)
             }
         };
 
-        let res = self.run_poc_stmt(poc, &poc_stmt, sql, parse, started).await;
+        let res = self
+            .run_poc_stmt(poc, &poc_stmt, poc_span_sql, parse, started)
+            .await;
         QueryCoreOutcome::Poc(res)
     }
 
@@ -1187,7 +1208,7 @@ impl Router {
         &mut self,
         poc: &mut dyn PocEngine,
         stmt: &ast::Stmt,
-        sql: &str,
+        span_sql: &str,
         parse: Duration,
         started: bool,
     ) -> Result<Response, SqlError> {
@@ -1196,7 +1217,7 @@ impl Router {
         if let Some(e) = poc.txn_write_error(stmt) {
             return self.fail(poc, e);
         }
-        let lowered = match tidb_sql::ir::lower_statement(stmt, sql) {
+        let lowered = match tidb_sql::ir::lower_statement(stmt, span_sql) {
             Ok(l) => l,
             Err(e) => return self.fail(poc, e),
         };
@@ -1346,9 +1367,9 @@ impl Router {
                 .execute(stmt, sql)
                 .await
                 .map(NewExecOutcome::Buffered),
-            NewOp::QueryStreaming(stmt) => {
+            NewOp::QueryStreaming(stmt, span_sql) => {
                 let guards = self.new.ts_guards().map(newstack::ClearGuards);
-                match self.new.execute_streaming(stmt).await {
+                match self.new.execute_streaming_with_source(stmt, span_sql).await {
                     Ok(rs) => Ok(NewExecOutcome::Streaming(rs, guards)),
                     Err(e) => {
                         drop(guards);
@@ -1521,7 +1542,10 @@ impl Router {
         };
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);
-        match self.query_parsed_core(poc, stmt, sql, parse, false).await {
+        match self
+            .query_parsed_core(poc, stmt, sql, sql, parse, false)
+            .await
+        {
             QueryCoreOutcome::Buffered(res) | QueryCoreOutcome::Poc(res) => res,
             QueryCoreOutcome::StreamingResultSet(..)
             | QueryCoreOutcome::StreamingOk

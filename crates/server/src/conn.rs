@@ -1758,6 +1758,9 @@ impl ClientConn {
                 if self.write_buf.capacity() > 64 * 1024 {
                     self.write_buf = Vec::new();
                 }
+                if self.last_packet.capacity() > 64 * 1024 {
+                    self.last_packet = Vec::new();
+                }
 
                 if let Some(pkt) = self.pkt.as_mut() {
                     pkt.set_sequence(0);
@@ -1886,6 +1889,9 @@ impl ClientConn {
         *self.dispatch_cancel.write() = Some(cancel_tok);
 
         self.last_packet.clear();
+        if self.last_packet.capacity() > 64 * 1024 && data.len() <= 64 * 1024 {
+            self.last_packet = Vec::with_capacity(data.len());
+        }
         self.last_packet.extend_from_slice(data);
         let cmd = data[0];
         let mut payload = &data[1..];
@@ -2289,7 +2295,9 @@ impl ClientConn {
             } else {
                 None
             };
-            let (retryable, res) = self.handle_stmt(stmt, &parser_warns, is_last).await;
+            let (retryable, res) = self
+                .handle_stmt_with_source(stmt, &parser_warns, is_last, Some(sql))
+                .await;
             if let Err(mut err) = res {
                 let (action, txn_res) = match self.ctx.as_deref_mut() {
                     Some(ctx) => ctx.on_stmt_error_for_next_action(
@@ -2319,8 +2327,14 @@ impl ClientConn {
                     if let Some(ctx) = self.ctx.as_deref_mut() {
                         ctx.set_retrying(true);
                     }
-                    let (_retryable2, retry_res) =
-                        self.handle_stmt(retry_stmt, &parser_warns, is_last).await;
+                    let (_retryable2, retry_res) = self
+                        .handle_stmt_with_source(
+                            retry_stmt,
+                            &parser_warns,
+                            is_last,
+                            Some(retry_src),
+                        )
+                        .await;
                     if let Some(ctx) = self.ctx.as_deref_mut() {
                         ctx.set_retrying(false);
                     }
@@ -2356,6 +2370,18 @@ impl ClientConn {
         warns: &[SQLWarn],
         last_stmt: bool,
     ) -> (bool, Result<(), Error>) {
+        self.handle_stmt_with_source(stmt, warns, last_stmt, None)
+            .await
+    }
+
+    // go-part: clientConn.handleStmt L2
+    async fn handle_stmt_with_source(
+        &mut self,
+        stmt: QueryStmt,
+        warns: &[SQLWarn],
+        last_stmt: bool,
+        source_sql: Option<&str>,
+    ) -> (bool, Result<(), Error>) {
         // TODO(audit-plugin #448): Go calls cc.audit(context.Background(), plugin.Starting) at pkg/server/conn.go:2116
 
         let mut stmt_detail = StmtExecDetails::default();
@@ -2371,9 +2397,10 @@ impl ClientConn {
             None
         };
 
-        let exec_res = match self.ctx.as_deref_mut() {
-            Some(ctx) => ctx.execute_stmt(stmt).await,
-            None => Err(errors::new("clientConn has no QueryCtx")),
+        let exec_res = match (self.ctx.as_deref_mut(), source_sql) {
+            (Some(ctx), Some(src)) => ctx.execute_stmt_with_source(stmt, src).await,
+            (Some(ctx), None) => ctx.execute_stmt(stmt).await,
+            (None, _) => Err(errors::new("clientConn has no QueryCtx")),
         };
 
         let mut rs = match exec_res {
@@ -2770,12 +2797,22 @@ impl ClientConn {
                     return (false, Err(err));
                 }
             }
-            direct.clear_closed();
             self.restore_write_buf(data);
             if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start_rows) {
                 detail.write_sql_resp_duration = detail
                     .write_sql_resp_duration
                     .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
+            }
+            {
+                let Some(ctx) = self.ctx.as_deref_mut() else {
+                    return (false, Err(errors::new("clientConn has no QueryCtx")));
+                };
+                if let Err(err) = rs.finish(ctx).await {
+                    return (false, Err(err));
+                }
+            }
+            if let Some(direct) = rs.as_direct_row_source() {
+                direct.clear_closed();
             }
             let start_eof = stmt_detail.as_ref().map(|_| Instant::now());
             if let Err(err) = self
@@ -3943,4 +3980,67 @@ pub async fn write_result_set_buffered(
 
     enc.clean();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn last_packet_capacity_shrinks_after_large_packet() {
+        let (server_io, mut client_io) = tokio::io::duplex(256 * 1024);
+        let mut cc = ClientConn::new(42);
+        cc.set_capability(mysql::ClientProtocol41);
+        cc.set_conn(BufferedReadConn::new(server_io));
+
+        // 1. Direct dispatch() > 64 KiB retains last_packet until next small packet, then shrinks.
+        let big_payload = vec![mysql::ComPing; 100 * 1024];
+        cc.dispatch(&big_payload).await.unwrap();
+        assert!(cc.last_packet.capacity() > 64 * 1024);
+        let mut ack = [0u8; 4 + 7];
+        client_io.read_exact(&mut ack).await.unwrap();
+
+        cc.dispatch(&[mysql::ComPing]).await.unwrap();
+        assert!(
+            cc.last_packet.capacity() <= 64 * 1024,
+            "last_packet capacity must shrink after <=64 KiB packet, got {}",
+            cc.last_packet.capacity()
+        );
+        client_io.read_exact(&mut ack).await.unwrap();
+
+        // 2. ClientConn::run() shrinks last_packet immediately at the end of a > 64 KiB iteration.
+        cc.pkt_mut().unwrap().set_sequence(0);
+        let mut big_wire = Vec::with_capacity(4 + 90 * 1024);
+        let len = 90 * 1024;
+        big_wire.extend_from_slice(&[
+            (len & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            ((len >> 16) & 0xff) as u8,
+            0,
+        ]);
+        big_wire.push(mysql::ComPing);
+        big_wire.resize(4 + len, 0);
+
+        let reader_handle = tokio::spawn(async move {
+            client_io.write_all(&big_wire).await.unwrap();
+            client_io.flush().await.unwrap();
+            let mut ok = [0u8; 11];
+            client_io.read_exact(&mut ok).await.unwrap();
+            assert_eq!(ok[4], mysql::OKHeader);
+            client_io
+                .write_all(&[1, 0, 0, 0, mysql::ComQuit])
+                .await
+                .unwrap();
+            client_io.flush().await.unwrap();
+        });
+
+        cc.run().await;
+        reader_handle.await.unwrap();
+        assert!(
+            cc.last_packet.capacity() <= 64 * 1024,
+            "run() loop must shrink last_packet capacity after >64 KiB packet, got {}",
+            cc.last_packet.capacity()
+        );
+    }
 }

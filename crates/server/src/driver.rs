@@ -457,6 +457,17 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx execute_stmt
     async fn execute_stmt(&mut self, stmt: QueryStmt) -> Result<Option<Box<dyn ResultSet>>, Error>;
 
+    /// Executes one parsed statement with the original full query string passed to [`Self::parse`],
+    /// preserving whole-query AST `Span` offsets on multi-statements and trimmed leading whitespace.
+    // glue: QueryCtx execute_stmt_with_source
+    async fn execute_stmt_with_source(
+        &mut self,
+        stmt: QueryStmt,
+        _source_sql: &str,
+    ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+        self.execute_stmt(stmt).await
+    }
+
     /// Closes the underlying session and releases its resources.
     // glue: QueryCtx close
     fn close(&mut self) -> Result<(), Error>;

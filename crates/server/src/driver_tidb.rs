@@ -263,6 +263,19 @@ impl PreparedStmtCore {
         self.bound_params_mem_quota_exceeded = false;
     }
 
+    /// Returns whether bound long data, deferred size/quota error flags, or active cursor state
+    /// require [`Self::reset`] before/during `COM_STMT_EXECUTE`.
+    // glue: shared PreparedStatement.needs_reset helper
+    pub fn needs_reset(&self) -> bool {
+        self.bound_params_too_large
+            || self.bound_params_mem_quota_exceeded
+            || self.bound_long_data_bytes > 0
+            || self.rs.is_some()
+            || self.has_active_cursor
+            || self.row_container.is_some()
+            || self.bound_params.iter().any(Option::is_some)
+    }
+
     /// Returns the number of parameter placeholders.
     // glue: parameter count accessor
     pub fn num_params(&self) -> usize {
@@ -570,10 +583,7 @@ impl PreparedStatement for TiDBStatement {
 
     // glue: PreparedStatement.needs_reset
     fn needs_reset(&self, _ctx: &dyn QueryCtx) -> bool {
-        self.core.bound_params().iter().any(Option::is_some)
-            || self.core.has_result_set()
-            || self.core.get_cursor_active()
-            || self.core.get_row_container().is_some()
+        self.core.needs_reset()
     }
 
     // glue: PreparedStatement.append_param
@@ -718,6 +728,7 @@ pub struct TiDBContext {
     priv_handle: Option<Arc<PrivHandle>>,
     shutdown_hook: Option<ShutdownHook>,
     reload_privileges_hook: Option<ReloadPrivilegesHook>,
+    last_parsed_sql: Option<Arc<str>>,
 }
 
 impl TiDBContext {
@@ -730,6 +741,7 @@ impl TiDBContext {
             priv_handle: None,
             shutdown_hook: None,
             reload_privileges_hook: None,
+            last_parsed_sql: None,
         }
     }
 
@@ -776,6 +788,26 @@ impl TiDBContext {
         &mut self,
         stmt: QueryStmt,
     ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        self.execute_stmt_inner(stmt, None).await
+    }
+
+    /// Executes a parsed statement with explicit full-query `source_sql` for AST `Span`
+    /// resolution while keeping `stmt.raw_sql` as per-statement text.
+    // glue: TiDBContext.ExecuteStmt with full-query source SQL for multi-statement spans
+    pub async fn execute_stmt_with_source(
+        &mut self,
+        stmt: QueryStmt,
+        source_sql: &str,
+    ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        self.execute_stmt_inner(stmt, Some(source_sql)).await
+    }
+
+    // glue: shared body of TiDBContext::execute_stmt and execute_stmt_with_source
+    async fn execute_stmt_inner(
+        &mut self,
+        stmt: QueryStmt,
+        source_sql: Option<&str>,
+    ) -> Result<Option<crate::resultset::ResultSet>, Error> {
         if let Some(res) = self.try_execute_server_admin_stmt(&stmt.node) {
             return match res {
                 Ok(()) => Ok(None),
@@ -785,7 +817,14 @@ impl TiDBContext {
                 }
             };
         }
-        let rs = match self.session.execute_stmt(*stmt.node, &stmt.raw_sql).await {
+        let span_sql = source_sql
+            .or(self.last_parsed_sql.as_deref())
+            .unwrap_or(&stmt.raw_sql);
+        let rs = match self
+            .session
+            .execute_stmt_with_span_sql(*stmt.node, &stmt.raw_sql, span_sql)
+            .await
+        {
             Ok(rs) => rs,
             Err(err) => {
                 self.session.vars().stmt_ctx().append_error(err.clone());
@@ -1324,6 +1363,11 @@ impl QueryCtx for TiDBContext {
             })
             .collect();
         let spans = out.stmt_spans;
+        let is_exact_single = out.stmts.len() == 1
+            && spans
+                .first()
+                .is_some_and(|sp| sp.start() == 0 && sp.end() == sql.len());
+        self.last_parsed_sql = (!is_exact_single).then(|| Arc::from(sql));
         let stmts = out
             .stmts
             .into_iter()
@@ -1349,6 +1393,16 @@ impl QueryCtx for TiDBContext {
         stmt: QueryStmt,
     ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
         let rs = TiDBContext::execute_stmt(self, stmt).await?;
+        Ok(rs.map(|r| Box::new(r) as Box<dyn driver::ResultSet>))
+    }
+
+    // glue: QueryCtx.execute_stmt_with_source delegating to TiDBContext::execute_stmt_with_source
+    async fn execute_stmt_with_source(
+        &mut self,
+        stmt: QueryStmt,
+        source_sql: &str,
+    ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
+        let rs = TiDBContext::execute_stmt_with_source(self, stmt, source_sql).await?;
         Ok(rs.map(|r| Box::new(r) as Box<dyn driver::ResultSet>))
     }
 
