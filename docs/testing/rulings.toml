@@ -623,3 +623,19 @@ rationale = "Owner decision (2026-11-29, D5 = (b)): a 15s default schema lease p
 approver = "zhigang-du"
 approved = "2026-11-29"
 reopen = "Owner changes the default lease decision or a mixed-cluster operational requirement mandates 45s by default."
+
+# ---- Status port plaintext /health probe under cluster TLS (owner decision 2026-11-30, #594) ----
+
+[[ruling]]
+id = "R43"
+name = "status-plaintext-health-endpoint"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+test = "crates/poc/server/src/status.rs::cluster_tls_plaintext_health_check_matrix"
+source = "Constitution Article 9.1 (owner decision 2026-11-30, #594); docs/compatibility.md Deliberate deviations"
+evidence = "Go TiDB v8.5.8 exposes /status on the status port without a dedicated /health endpoint, and when cluster TLS is enabled every status-port connection requires TLS (and client certificates when cluster-verify-cn is set), preventing plaintext L7 load-balancer health probes. tidb-rs adds a status-only GET /health endpoint (200 OK or 500 Internal Server Error with an empty body and identical health semantics to /status) plus an opt-in status.plaintext-health-check option (default false). With the default false, the status port adds only the /health route (over HTTPS under cluster TLS, or HTTP without TLS) and exposes no plaintext path under cluster TLS; when enabled under cluster TLS, non-TLS connections are handled by a strict plaintext path that serves only exact GET /health (HTTP/1.0 or HTTP/1.1) and immediately closes any other request with 400 Bad Request without exposing /status, /metrics, or other endpoints."
+rationale = "Owner decision (2026-11-30, #594): lets external load balancers probe node health over plain HTTP in cluster-TLS deployments without distributing cluster client certificates or exposing /status, /metrics, or gRPC over plaintext, while keeping default behavior Go-identical."
+approver = "zhigang-du"
+approved = "2026-11-30"
+reopen = "Upstream TiDB adds an equivalent plaintext health probe with different endpoint or config semantics, or owner changes the decision."

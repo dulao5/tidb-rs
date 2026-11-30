@@ -3,17 +3,25 @@
 //! - `GET /metrics`: Prometheus text exposition of every metric (`tidb_metrics::gather_text`).
 //! - `GET /status`: `{"connections":N,"version":"...","git_hash":"..."}` like Go's
 //!   `/status` (without Go's `status.init_stats_percentage`: there are no statistics here), or HTTP
-//!   `500 Internal Server Error` with an empty body while L2/L4 node refusal is active.
+//!   `500 Internal Server Error` with an empty body while L2/L4 node refusal or graceful shutdown
+//!   is active.
+//! - `GET /health`: status-only health check (`200 OK` or `500 Internal Server Error`, empty body,
+//!   `Content-Length: 0`, exact same health semantics as `/status`; `#594`, ruling `R43`).
 //!
 //! Every other path answers `404 page not found` (Go's `http.NotFound` text). The listener
-//! speaks HTTP/1.1 and HTTP/2 (prior knowledge). HTTP/2 requests with a gRPC content type go
-//! to `rpc` (Go's cmux splits the port the same way): the TiDB coprocessor and diagnostics
-//! services that Go TiDB calls on every node's status port (issue #161,
-//! `docs/adr/0006-metrics.md`).
+//! speaks HTTP/1.1 and HTTP/2 (prior knowledge), optionally wrapped in cluster TLS
+//! (`security.cluster-ssl-ca`, `cluster-ssl-cert`, `cluster-ssl-key`, `cluster-verify-cn`, matching
+//! Go `pkg/server/http_status.go:104-115, 550-567`). When cluster TLS is enabled and
+//! `status.plaintext-health-check = true` (default `false`), non-TLS connections are routed to a
+//! strict plaintext handler that serves ONLY `GET /health` and immediately closes any other
+//! request with `400 Bad Request`. HTTP/2 requests with a gRPC content type go to `rpc` (Go's cmux
+//! splits the port the same way): the TiDB coprocessor and diagnostics services that Go TiDB calls
+//! on every node's status port (issue #161, `docs/adr/0006-metrics.md`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,8 +45,28 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
-use tokio::net::TcpListener;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
+use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
+
+/// TLS record content type for Handshake (`ClientHello`).
+const TLS_HANDSHAKE_RECORD_TYPE: u8 = 0x16;
+/// Bound on first-byte sniff and plaintext `/health` header read/write so stalled probes cannot
+/// leak tasks on `ControlRuntime`.
+const PLAINTEXT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound on TLS handshake completion on the status port.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum HTTP header size accepted by the strict plaintext `/health` handler.
+const MAX_PLAINTEXT_HEADER_BYTES: usize = 8 * 1024;
 
 /// Async callback invoked by `POST /labels` to publish updated labels to etcd.
 pub type LabelUpdater = Arc<
@@ -61,11 +89,27 @@ pub struct StatusInfo {
     pub session_mgr: Option<Arc<tidb_server::session_mgr::ServerSessionManager>>,
     /// Optional etcd label updater invoked by `POST /labels`.
     pub label_updater: Option<LabelUpdater>,
-    /// Shared rolling-upgrade guard checked by `GET /status` (`#589 Option A`).
+    /// Shared rolling-upgrade guard checked by `GET /status` and `GET /health` (`#589 Option A`).
     pub upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
-    /// Shared health flag (`false` during graceful shutdown causes `GET /status` to return HTTP 500,
-    /// matching Go `http_status.go:590-593` and coordinating with `tidb-server`'s `COM_PING` 1053).
+    /// Shared health flag (`false` during graceful shutdown causes `GET /status` and `GET /health`
+    /// to return HTTP 500, matching Go `http_status.go:590-593` and coordinating with
+    /// `tidb-server`'s `COM_PING` 1053).
     pub health: Arc<AtomicBool>,
+    /// Optional cluster TLS server config (`security.cluster-ssl-{ca,cert,key}` and
+    /// `security.cluster-verify-cn`, matching Go `pkg/server/http_status.go:104-115, 550-567`).
+    pub cluster_tls: Option<Arc<rustls::ServerConfig>>,
+    /// Opt-in plaintext `GET /health` probe support when cluster TLS is enabled
+    /// (`status.plaintext-health-check`, default `false`, `#594`, ruling `R43`).
+    pub plaintext_health_check: bool,
+}
+
+impl StatusInfo {
+    /// Returns `true` when the node is serving requests (not shutting down and not refusing
+    /// requests under rolling-upgrade schema incompatibility).
+    pub fn is_healthy(&self) -> bool {
+        self.health.load(Ordering::SeqCst)
+            && self.upgrade_guard.as_ref().is_none_or(|g| !g.is_refused())
+    }
 }
 
 impl std::fmt::Debug for StatusInfo {
@@ -78,8 +122,247 @@ impl std::fmt::Debug for StatusInfo {
             .field("has_label_updater", &self.label_updater.is_some())
             .field("has_upgrade_guard", &self.upgrade_guard.is_some())
             .field("healthy", &self.health.load(Ordering::SeqCst))
+            .field("has_cluster_tls", &self.cluster_tls.is_some())
+            .field("plaintext_health_check", &self.plaintext_health_check)
             .finish()
     }
+}
+
+/// Wraps `WebPkiClientVerifier` with `security.cluster-verify-cn` Subject Common Name checking,
+/// matching Go `Server.SetCNChecker` (`pkg/server/http_status.go:550-567`).
+struct ClusterCnClientCertVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    allowed_cns: HashSet<String>,
+    raw_cns: Vec<String>,
+}
+
+impl std::fmt::Debug for ClusterCnClientCertVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterCnClientCertVerifier")
+            .field("allowed_cns", &self.allowed_cns)
+            .finish()
+    }
+}
+
+impl ClientCertVerifier for ClusterCnClientCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        let (_, cert) = x509_parser::parse_x509_certificate(end_entity.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        // Go `pkix.Name.FillFromRDNSequence` stores the last CN attribute in `Subject.CommonName`.
+        let leaf_cn = cert
+            .subject()
+            .iter_common_name()
+            .last()
+            .and_then(|attr| attr.as_str().ok());
+        if leaf_cn.is_some_and(|cn| self.allowed_cns.contains(cn)) {
+            Ok(verified)
+        } else {
+            let expected = format!("[{}]", self.raw_cns.join(" "));
+            Err(rustls::Error::General(format!(
+                "client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: {expected}",
+            )))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
+}
+
+/// Reloads the status-port cluster certificate/key pair from disk on every TLS handshake,
+/// matching Go `client-go/config/security.go:84-102` (`GetCertificate`).
+struct ReloadingClusterCertResolver {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    provider: Arc<CryptoProvider>,
+}
+
+impl std::fmt::Debug for ReloadingClusterCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadingClusterCertResolver")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .finish()
+    }
+}
+
+impl ReloadingClusterCertResolver {
+    fn load(&self) -> Result<Arc<CertifiedKey>, String> {
+        let cert_bytes = std::fs::read(&self.cert_path).map_err(|e| {
+            format!(
+                "could not load cluster cert {}: {e}",
+                self.cert_path.display()
+            )
+        })?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                format!(
+                    "could not parse cluster cert {}: {e}",
+                    self.cert_path.display()
+                )
+            })?;
+        if certs.is_empty() {
+            return Err(format!(
+                "could not load cluster cert {}: no PEM certificates found",
+                self.cert_path.display()
+            ));
+        }
+
+        let key_bytes = std::fs::read(&self.key_path).map_err(|e| {
+            format!(
+                "could not load cluster key {}: {e}",
+                self.key_path.display()
+            )
+        })?;
+        let private_key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| {
+            format!(
+                "could not parse cluster key {}: {e}",
+                self.key_path.display()
+            )
+        })?;
+
+        let certified_key = CertifiedKey::from_der(certs, private_key, &self.provider)
+            .map_err(|e| format!("could not load cluster key pair: {e}"))?;
+        certified_key
+            .keys_match()
+            .map_err(|e| format!("could not load cluster key pair: {e}"))?;
+        Ok(Arc::new(certified_key))
+    }
+}
+
+impl ResolvesServerCert for ReloadingClusterCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        match self.load() {
+            Ok(certified_key) => Some(certified_key),
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "reload cluster TLS certificate failed",
+                    "error" => err.as_str(),
+                );
+                None
+            }
+        }
+    }
+}
+
+/// Builds the status-port cluster TLS configuration from `[security]`, matching Go
+/// `ClusterSecurity().ToTLSConfig()` + `Server.SetCNChecker()`
+/// (`pkg/server/http_status.go:104-115, 550-567`).
+///
+/// Returns `Ok(None)` when `security.cluster-ssl-ca` is empty (cluster TLS disabled).
+pub fn build_cluster_tls_config(
+    security: &tidb_base::config::Security,
+) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
+    if security.cluster_ssl_ca.is_empty() {
+        return Ok(None);
+    }
+
+    let ca_path = Path::new(&security.cluster_ssl_ca);
+    let ca_bytes = std::fs::read(ca_path)
+        .map_err(|e| format!("could not read ca certificate {}: {e}", ca_path.display()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    let mut added = 0usize;
+    for cert_res in CertificateDer::pem_slice_iter(&ca_bytes) {
+        if let Ok(c) = cert_res
+            && roots.add(c).is_ok()
+        {
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return Err("failed to append ca certs".to_owned());
+    }
+
+    // go-exception: Go `client-go/config/security.go:84-103` leaves `Certificates`/`GetCertificate`
+    // unset when `cluster-ssl-ca` is set without `cluster-ssl-cert`/`cluster-ssl-key`, so Go starts
+    // the TLS listener and fails every handshake; `tidb-rs` fails fast at startup instead.
+    if security.cluster_ssl_cert.is_empty() || security.cluster_ssl_key.is_empty() {
+        return Err(
+            "cluster-ssl-cert and cluster-ssl-key must be set when cluster-ssl-ca is configured"
+                .to_owned(),
+        );
+    }
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cert_resolver = Arc::new(ReloadingClusterCertResolver {
+        cert_path: PathBuf::from(&security.cluster_ssl_cert),
+        key_path: PathBuf::from(&security.cluster_ssl_key),
+        provider: Arc::clone(&provider),
+    });
+    // Pre-validate certificate/key loading at startup (Go `client-go/config/security.go:93-96`).
+    cert_resolver.load()?;
+
+    // Go `ClusterSecurity().ToTLSConfig()` never applies `security.min-tls-version` to the status
+    // port; keep the default TLS 1.2 + TLS 1.3 protocol versions here.
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| format!("configure cluster TLS protocol versions failed: {e}"))?;
+
+    let verify_cn = security.cluster_verify_cn.as_deref().unwrap_or(&[]);
+    let builder_with_auth = if !verify_cn.is_empty() {
+        let allowed_cns: HashSet<String> = verify_cn.iter().map(|s| s.trim().to_owned()).collect();
+        let inner =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+                .build()
+                .map_err(|e| format!("build cluster client cert verifier failed: {e}"))?;
+        let verifier = Arc::new(ClusterCnClientCertVerifier {
+            inner,
+            allowed_cns,
+            raw_cns: verify_cn.to_vec(),
+        });
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+
+    let mut server_config = builder_with_auth.with_cert_resolver(cert_resolver);
+    // Match Go `pkg/server/http_status.go:113`: prefer http/1.1 then h2 for status/gRPC cmux.
+    server_config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
+    Ok(Some(Arc::new(server_config)))
 }
 
 /// Go's `net.JoinHostPort(host, port)`: wraps IPv6 literals (containing `:`) in `[...]`.
@@ -137,6 +420,10 @@ pub async fn serve_on(
             None
         }
     };
+    let tls_acceptor = info
+        .cluster_tls
+        .as_ref()
+        .map(|cfg| TlsAcceptor::from(Arc::clone(cfg)));
     let info = Arc::new(info);
     let mut conns = JoinSet::new();
     tokio::pin!(shutdown);
@@ -155,32 +442,51 @@ pub async fn serve_on(
             },
         };
         let info = Arc::clone(&info);
-        let peer_ip = peer.ip().to_string();
+        let tls_acceptor = tls_acceptor.clone();
         conns.spawn_on(
             async move {
-                let service = service_fn(move |req| {
-                    let info = Arc::clone(&info);
-                    let peer_ip = peer_ip.clone();
-                    async move {
-                        let resp = if crate::rpc::is_grpc(&req) {
-                            crate::rpc::serve(req, info.session_mgr.as_deref(), &peer_ip).await
-                        } else {
-                            handle(req, &info).await
-                        };
-                        Ok::<_, Infallible>(resp)
+                match tls_acceptor {
+                    None => {
+                        serve_http_connection(stream, info, peer).await;
                     }
-                });
-                if let Err(e) = auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await
-                {
-                    let peer_str = peer.to_string();
-                    let err_str = e.to_string();
-                    tidb_base::log_debug!(
-                        "status connection ended with an error",
-                        "peer" => peer_str.as_str(),
-                        "error" => err_str.as_str(),
-                    );
+                    Some(acceptor) if !info.plaintext_health_check => {
+                        serve_tls_connection(stream, acceptor, info, peer).await;
+                    }
+                    Some(acceptor) => {
+                        let mut first_byte = [0u8; 1];
+                        match tokio::time::timeout(
+                            PLAINTEXT_PROBE_TIMEOUT,
+                            stream.peek(&mut first_byte),
+                        )
+                        .await
+                        {
+                            Ok(Ok(1)) if first_byte[0] == TLS_HANDSHAKE_RECORD_TYPE => {
+                                serve_tls_connection(stream, acceptor, info, peer).await;
+                            }
+                            Ok(Ok(1)) => {
+                                serve_plaintext_health_only(stream, &info).await;
+                            }
+                            Ok(Ok(_)) => {
+                                // Peer closed before sending any byte (e.g. TCP L4 probe).
+                            }
+                            Ok(Err(e)) => {
+                                let peer_str = peer.to_string();
+                                let err_str = e.to_string();
+                                tidb_base::log_debug!(
+                                    "status connection peek failed",
+                                    "peer" => peer_str.as_str(),
+                                    "error" => err_str.as_str(),
+                                );
+                            }
+                            Err(_) => {
+                                let peer_str = peer.to_string();
+                                tidb_base::log_debug!(
+                                    "status connection peek timed out",
+                                    "peer" => peer_str.as_str(),
+                                );
+                            }
+                        }
+                    }
                 }
             },
             &ctrl_handle,
@@ -199,17 +505,158 @@ pub async fn serve_on(
     tidb_base::log_warn!("start status/rpc server error", "error" => &accept_err);
 }
 
+async fn serve_tls_connection(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    info: Arc<StatusInfo>,
+    peer: std::net::SocketAddr,
+) {
+    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+        Ok(Ok(tls_stream)) => {
+            serve_http_connection(tls_stream, info, peer).await;
+        }
+        Ok(Err(e)) => {
+            let peer_str = peer.to_string();
+            let err_str = e.to_string();
+            tidb_base::log_debug!(
+                "status tls handshake failed",
+                "peer" => peer_str.as_str(),
+                "error" => err_str.as_str(),
+            );
+        }
+        Err(_) => {
+            let peer_str = peer.to_string();
+            tidb_base::log_debug!(
+                "status tls handshake timed out",
+                "peer" => peer_str.as_str(),
+            );
+        }
+    }
+}
+
+async fn serve_http_connection<S>(stream: S, info: Arc<StatusInfo>, peer: std::net::SocketAddr)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let peer_ip = peer.ip().to_string();
+    let service = service_fn(move |req| {
+        let info = Arc::clone(&info);
+        let peer_ip = peer_ip.clone();
+        async move {
+            let resp = if crate::rpc::is_grpc(&req) {
+                crate::rpc::serve(req, info.session_mgr.as_deref(), &peer_ip).await
+            } else {
+                handle(req, &info).await
+            };
+            Ok::<_, Infallible>(resp)
+        }
+    });
+    if let Err(e) = auto::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+    {
+        let peer_str = peer.to_string();
+        let err_str = e.to_string();
+        tidb_base::log_debug!(
+            "status connection ended with an error",
+            "peer" => peer_str.as_str(),
+            "error" => err_str.as_str(),
+        );
+    }
+}
+
+/// Strict plaintext health-only handler used when cluster TLS is enabled together with
+/// `status.plaintext-health-check = true` (`#594`, ruling `R43`).
+///
+/// Serves ONLY exact `GET /health` (`HTTP/1.0` or `HTTP/1.1`) with an empty body (`200 OK` when
+/// healthy, `500 Internal Server Error` when refusing/shutting down). Every other method, path,
+/// query string, or malformed request receives `400 Bad Request` and the connection is closed
+/// immediately (`Connection: close`, single request per connection).
+async fn serve_plaintext_health_only(mut stream: TcpStream, info: &StatusInfo) {
+    const RESP_200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const RESP_500: &[u8] =
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const RESP_400: &[u8] =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    let deadline = tokio::time::Instant::now() + PLAINTEXT_PROBE_TIMEOUT;
+    let mut buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 1024];
+    let mut headers_complete = false;
+    let mut malformed = false;
+
+    while buf.len() < MAX_PLAINTEXT_HEADER_BYTES {
+        let remaining = MAX_PLAINTEXT_HEADER_BYTES - buf.len();
+        let to_read = remaining.min(tmp.len());
+        let chunk = &mut tmp[..to_read];
+        match tokio::time::timeout_at(deadline, stream.read(chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                // Fast-fail clearly non-HTTP bytes (e.g. non-TLS binary probes) without waiting
+                // for the full header timeout.
+                if !buf[0].is_ascii_uppercase() {
+                    malformed = true;
+                    break;
+                }
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    headers_complete = true;
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(_) => return,
+        }
+    }
+
+    if buf.is_empty() {
+        return;
+    }
+
+    let resp = if !malformed && headers_complete && is_valid_plaintext_health_request(&buf) {
+        if info.is_healthy() {
+            RESP_200
+        } else {
+            RESP_500
+        }
+    } else {
+        RESP_400
+    };
+
+    let _ = tokio::time::timeout(PLAINTEXT_PROBE_TIMEOUT, async {
+        stream.write_all(resp).await?;
+        stream.flush().await?;
+        stream.shutdown().await
+    })
+    .await;
+}
+
+/// Returns `true` iff `header_bytes` begins with an exact `GET /health HTTP/1.1` or
+/// `GET /health HTTP/1.0` request line (rejecting query strings, extra path segments, other
+/// methods, HTTP/2 prior knowledge, and malformed framing).
+fn is_valid_plaintext_health_request(header_bytes: &[u8]) -> bool {
+    let Some(crlf_pos) = header_bytes.windows(2).position(|w| w == b"\r\n") else {
+        return false;
+    };
+    let request_line = &header_bytes[..crlf_pos];
+    request_line == b"GET /health HTTP/1.1" || request_line == b"GET /health HTTP/1.0"
+}
+
 async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
     match (req.method(), req.uri().path()) {
+        (&Method::GET, "/health") => {
+            if info.is_healthy() {
+                empty_response(StatusCode::OK)
+            } else {
+                empty_response(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        }
         (_, "/metrics") => response(
             StatusCode::OK,
             tidb_metrics::encode::CONTENT_TYPE,
             tidb_metrics::gather_text(),
         ),
         (_, "/status") => {
-            if !info.health.load(Ordering::SeqCst)
-                || info.upgrade_guard.as_ref().is_some_and(|g| g.is_refused())
-            {
+            if !info.is_healthy() {
                 response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "application/json",
@@ -228,6 +675,12 @@ async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
             "404 page not found\n".to_owned(),
         ),
     }
+}
+
+fn empty_response(status: StatusCode) -> Response<Body> {
+    let mut resp = Response::new(Body::empty());
+    *resp.status_mut() = status;
+    resp
 }
 
 /// `POST /labels` (Go `pkg/server/http_status.go:249`, `tikv_handler.go:1988-2022`).
@@ -677,6 +1130,8 @@ pub(crate) mod tests {
             label_updater: None,
             upgrade_guard,
             health: Arc::new(AtomicBool::new(true)),
+            cluster_tls: None,
+            plaintext_health_check: false,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1028,6 +1483,8 @@ pub(crate) mod tests {
                 label_updater: None,
                 upgrade_guard: None,
                 health: Arc::new(AtomicBool::new(true)),
+                cluster_tls: None,
+                plaintext_health_check: false,
             };
             let handle = tokio::spawn(async move {
                 serve(listener, info, async move {
@@ -1110,6 +1567,8 @@ pub(crate) mod tests {
                     label_updater: None,
                     upgrade_guard: None,
                     health: Arc::new(AtomicBool::new(true)),
+                    cluster_tls: None,
+                    plaintext_health_check: false,
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
                 let status_ctrl = ctrl_handle.clone();
@@ -1271,6 +1730,8 @@ pub(crate) mod tests {
             label_updater: Some(updater),
             upgrade_guard: None,
             health: Arc::new(AtomicBool::new(true)),
+            cluster_tls: None,
+            plaintext_health_check: false,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1447,6 +1908,8 @@ pub(crate) mod tests {
             label_updater: None,
             upgrade_guard: None,
             health: Arc::clone(&health),
+            cluster_tls: None,
+            plaintext_health_check: false,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = stop_rx.await;
@@ -1467,5 +1930,687 @@ pub(crate) mod tests {
 
         let _ = stop_tx.send(());
         handle.await.unwrap();
+    }
+
+    async fn send_raw(addr: std::net::SocketAddr, payload: &[u8]) -> std::io::Result<String> {
+        let mut s = tokio::net::TcpStream::connect(addr).await?;
+        s.write_all(payload).await?;
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    struct ClusterTestPki {
+        dir: std::path::PathBuf,
+        ca_path: String,
+        server_cert_path: String,
+        server_key_path: String,
+        ca_der: CertificateDer<'static>,
+        valid_client_cert: CertificateDer<'static>,
+        valid_client_key_der: Vec<u8>,
+        wrong_cn_client_cert: CertificateDer<'static>,
+        wrong_cn_client_key_der: Vec<u8>,
+        untrusted_client_cert: CertificateDer<'static>,
+        untrusted_client_key_der: Vec<u8>,
+    }
+
+    impl Drop for ClusterTestPki {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn make_cluster_test_pki(tag: &str, valid_cn: &str) -> ClusterTestPki {
+        let dir =
+            std::env::temp_dir().join(format!("tidb-rs-status-tls-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_ca = |cn: &str| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            (params, key, cert)
+        };
+
+        let make_client = |cn: &str, issuer: &rcgen::Issuer<'_, &rcgen::KeyPair>| {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = params.signed_by(&key, issuer).unwrap();
+            (
+                CertificateDer::from(cert.der().to_vec()),
+                key.serialize_der(),
+            )
+        };
+
+        let (ca_params, ca_key, ca_cert) = make_ca("TiDB Cluster Test CA");
+        let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let mut srv_params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        srv_params.distinguished_name = rcgen::DistinguishedName::new();
+        srv_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "localhost");
+        srv_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+        let server_cert_path = dir.join("server-cert.pem");
+        let server_key_path = dir.join("server-key.pem");
+        std::fs::write(&server_cert_path, srv_cert.pem()).unwrap();
+        std::fs::write(&server_key_path, srv_key.serialize_pem()).unwrap();
+
+        let (valid_client_cert, valid_client_key_der) = make_client(valid_cn, &ca_issuer);
+        let (wrong_cn_client_cert, wrong_cn_client_key_der) =
+            make_client("unauthorized-cn", &ca_issuer);
+
+        let (other_ca_params, other_ca_key, _other_ca_cert) = make_ca("Untrusted CA");
+        let other_ca_issuer = rcgen::Issuer::from_params(&other_ca_params, &other_ca_key);
+        let (untrusted_client_cert, untrusted_client_key_der) =
+            make_client(valid_cn, &other_ca_issuer);
+
+        ClusterTestPki {
+            dir,
+            ca_path: ca_path.to_string_lossy().into_owned(),
+            server_cert_path: server_cert_path.to_string_lossy().into_owned(),
+            server_key_path: server_key_path.to_string_lossy().into_owned(),
+            ca_der: CertificateDer::from(ca_cert.der().to_vec()),
+            valid_client_cert,
+            valid_client_key_der,
+            wrong_cn_client_cert,
+            wrong_cn_client_key_der,
+            untrusted_client_cert,
+            untrusted_client_key_der,
+        }
+    }
+
+    fn make_tls_client_config(
+        ca_der: &CertificateDer<'static>,
+        client_auth: Option<(&CertificateDer<'static>, &[u8])>,
+        alpn: &[&[u8]],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        let mut cfg = match client_auth {
+            Some((cert, key_der)) => builder
+                .with_client_auth_cert(
+                    vec![cert.clone()],
+                    PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        key_der.to_vec(),
+                    )),
+                )
+                .unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        Arc::new(cfg)
+    }
+
+    async fn https_get(
+        addr: std::net::SocketAddr,
+        client_cfg: Arc<rustls::ClientConfig>,
+        path: &str,
+    ) -> std::io::Result<String> {
+        let connector = tokio_rustls::TlsConnector::from(client_cfg);
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(sni, tcp).await?;
+        tls.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        tls.flush().await?;
+        let mut out = String::new();
+        tls.read_to_string(&mut out).await?;
+        Ok(out)
+    }
+
+    async fn start_tls_server(
+        cluster_tls: Option<Arc<rustls::ServerConfig>>,
+        plaintext_health_check: bool,
+        upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
+        health: Option<Arc<AtomicBool>>,
+    ) -> TestServer {
+        let guard = STATUS_SERVER_LOCK.lock().await;
+        tidb_metrics::init(&tidb_metrics::ServerFacts {
+            version: "v8.5.8-tidb-rs-test".to_owned(),
+            git_hash: "abc".to_owned(),
+            maxprocs: 4,
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let info = StatusInfo {
+            version: "8.0.11-TiDB-v8.5.8-tidb-rs".to_owned(),
+            git_hash: "abc".to_owned(),
+            listen_host: "127.0.0.1".to_owned(),
+            session_mgr: None,
+            label_updater: None,
+            upgrade_guard,
+            health: health.unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
+            cluster_tls,
+            plaintext_health_check,
+        };
+        let handle = tokio::spawn(serve(listener, info, async move {
+            let _ = rx.await;
+        }));
+        TestServer {
+            addr,
+            stop: tx,
+            handle,
+            _guard: guard,
+        }
+    }
+
+    #[test]
+    fn build_cluster_tls_config_validation() {
+        let mut sec = tidb_base::config::new_config().security;
+        assert!(build_cluster_tls_config(&sec).unwrap().is_none());
+
+        sec.cluster_ssl_ca = "/nonexistent/tidb-rs-ca.pem".to_owned();
+        assert!(build_cluster_tls_config(&sec).is_err());
+
+        let pki = make_cluster_test_pki("validate", "tidb-client");
+        sec.cluster_ssl_ca = pki.ca_path.clone();
+        sec.cluster_ssl_cert.clear();
+        sec.cluster_ssl_key.clear();
+        assert!(build_cluster_tls_config(&sec).is_err());
+
+        sec.cluster_ssl_cert = pki.server_cert_path.clone();
+        sec.cluster_ssl_key = pki.server_key_path.clone();
+        assert!(build_cluster_tls_config(&sec).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_plain_http_tracks_refusal_and_shutdown() {
+        let upgrade_guard = Arc::new(tidb_domain::UpgradeGuard::new());
+        let health = Arc::new(AtomicBool::new(true));
+        let srv = start_tls_server(
+            None,
+            false,
+            Some(Arc::clone(&upgrade_guard)),
+            Some(Arc::clone(&health)),
+        )
+        .await;
+        let addr = srv.addr;
+
+        // Healthy: 200 OK + empty body + Content-Length: 0.
+        let ok = get(addr, "/health").await;
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.contains("content-length: 0\r\n"), "{ok}");
+        assert_eq!(ok.split("\r\n\r\n").nth(1), Some(""));
+
+        // Refused via UpgradeGuard: 500 Internal Server Error + empty body.
+        upgrade_guard.trigger_diff_refusal(250, 100);
+        let refused = get(addr, "/health").await;
+        assert!(
+            refused.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "{refused}"
+        );
+        assert!(refused.contains("content-length: 0\r\n"), "{refused}");
+        assert_eq!(refused.split("\r\n\r\n").nth(1), Some(""));
+        upgrade_guard.clear_diff_refusal();
+
+        // Shutting down (`health == false`): both /health and /status return 500 + empty body.
+        health.store(false, Ordering::Release);
+        let shutting_health = get(addr, "/health").await;
+        assert!(
+            shutting_health.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "{shutting_health}"
+        );
+        assert_eq!(shutting_health.split("\r\n\r\n").nth(1), Some(""));
+        let shutting_status = get(addr, "/status").await;
+        assert!(
+            shutting_status.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "{shutting_status}"
+        );
+        assert_eq!(shutting_status.split("\r\n\r\n").nth(1), Some(""));
+
+        health.store(true, Ordering::Release);
+        let recovered = get(addr, "/health").await;
+        assert!(recovered.starts_with("HTTP/1.1 200 OK"), "{recovered}");
+        assert_eq!(recovered.split("\r\n\r\n").nth(1), Some(""));
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cluster_tls_default_disabled_plaintext_health_check() {
+        let pki = make_cluster_test_pki("default-off", "tidb-client");
+        let mut sec = tidb_base::config::new_config().security;
+        sec.cluster_ssl_ca = pki.ca_path.clone();
+        sec.cluster_ssl_cert = pki.server_cert_path.clone();
+        sec.cluster_ssl_key = pki.server_key_path.clone();
+        sec.cluster_verify_cn = Some(vec![" tidb-client ".to_owned()]);
+        let tls_cfg = build_cluster_tls_config(&sec).unwrap().unwrap();
+
+        let srv = start_tls_server(Some(tls_cfg), false, None, None).await;
+        let addr = srv.addr;
+
+        // 1. Plain HTTP GET /health fails TLS handshake (must NOT get 200 OK).
+        let plain = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        if let Ok(resp) = plain {
+            assert!(
+                !resp.starts_with("HTTP/1.1 200"),
+                "plaintext /health must not succeed when plaintext-health-check=false: {resp:?}"
+            );
+        }
+
+        // 2. HTTPS with valid client cert succeeds on /health, /status, and /metrics.
+        let valid_cli = make_tls_client_config(
+            &pki.ca_der,
+            Some((&pki.valid_client_cert, &pki.valid_client_key_der)),
+            &[b"http/1.1"],
+        );
+        let health = https_get(addr, Arc::clone(&valid_cli), "/health")
+            .await
+            .expect("HTTPS /health with valid client cert");
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+        assert_eq!(health.split("\r\n\r\n").nth(1), Some(""));
+
+        let status = https_get(addr, Arc::clone(&valid_cli), "/status")
+            .await
+            .expect("HTTPS /status with valid client cert");
+        assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+        assert!(status.contains("\"connections\""), "{status}");
+
+        let metrics = https_get(addr, valid_cli, "/metrics")
+            .await
+            .expect("HTTPS /metrics with valid client cert");
+        assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
+
+        // 3. HTTPS without client cert fails when cluster-verify-cn is set.
+        let no_cert_cli = make_tls_client_config(&pki.ca_der, None, &[b"http/1.1"]);
+        assert!(
+            https_get(addr, no_cert_cli, "/health").await.is_err(),
+            "HTTPS without client cert must fail under cluster-verify-cn"
+        );
+
+        // 4. HTTPS with wrong CN fails.
+        let wrong_cn_cli = make_tls_client_config(
+            &pki.ca_der,
+            Some((&pki.wrong_cn_client_cert, &pki.wrong_cn_client_key_der)),
+            &[b"http/1.1"],
+        );
+        assert!(
+            https_get(addr, wrong_cn_cli, "/health").await.is_err(),
+            "HTTPS with wrong CN must fail under cluster-verify-cn"
+        );
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cluster_tls_plaintext_health_check_matrix() {
+        let pki = make_cluster_test_pki("plaintext-on", "tidb-client");
+        let mut sec = tidb_base::config::new_config().security;
+        sec.cluster_ssl_ca = pki.ca_path.clone();
+        sec.cluster_ssl_cert = pki.server_cert_path.clone();
+        sec.cluster_ssl_key = pki.server_key_path.clone();
+        sec.cluster_verify_cn = Some(vec!["tidb-client".to_owned()]);
+        let tls_cfg = build_cluster_tls_config(&sec).unwrap().unwrap();
+
+        let upgrade_guard = Arc::new(tidb_domain::UpgradeGuard::new());
+        let health = Arc::new(AtomicBool::new(true));
+        let srv = start_tls_server(
+            Some(tls_cfg),
+            true,
+            Some(Arc::clone(&upgrade_guard)),
+            Some(Arc::clone(&health)),
+        )
+        .await;
+        let addr = srv.addr;
+
+        const WANT_200: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const WANT_500: &str =
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const WANT_400: &str =
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+        // 1. Plain HTTP/1.1 and HTTP/1.0 GET /health succeed with 200 OK and empty body.
+        let r11 = send_raw(addr, b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(r11, WANT_200);
+        let r10 = send_raw(addr, b"GET /health HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(r10, WANT_200);
+
+        // 2. Refusal and graceful shutdown flip plaintext GET /health to 500 Internal Server Error.
+        upgrade_guard.trigger_diff_refusal(250, 100);
+        assert_eq!(
+            send_raw(addr, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap(),
+            WANT_500
+        );
+        upgrade_guard.clear_diff_refusal();
+        assert_eq!(
+            send_raw(addr, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap(),
+            WANT_200
+        );
+
+        health.store(false, Ordering::Release);
+        assert_eq!(
+            send_raw(addr, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap(),
+            WANT_500
+        );
+        health.store(true, Ordering::Release);
+        assert_eq!(
+            send_raw(addr, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap(),
+            WANT_200
+        );
+
+        // 3. Plain HTTP requests to ANY other path/method/query/protocol return 400 Bad Request
+        //    and close immediately (never leaking /status, /metrics, or other endpoints).
+        for bad_req in [
+            &b"GET /status HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            &b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            &b"POST /health HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HEAD /health HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            &b"GET /health?x=1 HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            &b"GET /health/extra HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            &b"GET /health/../status HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+            &b"bad-non-http-bytes\r\n"[..],
+        ] {
+            let resp = send_raw(addr, bad_req).await.unwrap();
+            assert_eq!(
+                resp,
+                WANT_400,
+                "unexpected plaintext response for {:?}",
+                String::from_utf8_lossy(bad_req)
+            );
+        }
+
+        // 4. Keep-alive pipelining cannot smuggle a second request (/status) after GET /health.
+        let pipelined = send_raw(
+            addr,
+            b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\nGET /status HTTP/1.1\r\nHost: x\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(pipelined, WANT_200);
+
+        // 5. HTTPS with valid client cert (matching cluster-verify-cn) serves /status, /metrics,
+        //    /health, and HTTP/2 gRPC seamlessly over the same port.
+        let valid_cli = make_tls_client_config(
+            &pki.ca_der,
+            Some((&pki.valid_client_cert, &pki.valid_client_key_der)),
+            &[b"http/1.1"],
+        );
+        let status = https_get(addr, Arc::clone(&valid_cli), "/status")
+            .await
+            .unwrap();
+        assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+        assert!(status.contains("\"connections\""), "{status}");
+
+        let metrics = https_get(addr, Arc::clone(&valid_cli), "/metrics")
+            .await
+            .unwrap();
+        assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
+
+        let tls_health = https_get(addr, valid_cli, "/health").await.unwrap();
+        assert!(tls_health.starts_with("HTTP/1.1 200 OK"), "{tls_health}");
+        assert_eq!(tls_health.split("\r\n\r\n").nth(1), Some(""));
+
+        // Verify HTTP/2 gRPC over TLS also works with ALPN h2 + valid client cert.
+        let valid_h2_cli = make_tls_client_config(
+            &pki.ca_der,
+            Some((&pki.valid_client_cert, &pki.valid_client_key_der)),
+            &[b"h2"],
+        );
+        let connector = tokio_rustls::TlsConnector::from(valid_h2_cli);
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls_stream = connector.connect(sni, tcp).await.unwrap();
+        let (mut send, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let framed = vec![0u8, 0, 0, 0, 2, 8, 1];
+        let req = Request::post(format!("https://localhost{}", crate::rpc::SERVER_INFO))
+            .version(hyper::Version::HTTP_2)
+            .header(CONTENT_TYPE, "application/grpc")
+            .header("te", "trailers")
+            .body(http_body_util::Full::new(Bytes::from(framed)))
+            .unwrap();
+        let resp = send.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let collected = resp.into_body().collect().await.unwrap();
+        assert_eq!(collected.trailers().unwrap()["grpc-status"], "0");
+
+        // 6. HTTPS without client cert, with wrong CN, or with untrusted CA all fail handshake.
+        let no_cert_cli = make_tls_client_config(&pki.ca_der, None, &[b"http/1.1"]);
+        assert!(https_get(addr, no_cert_cli, "/status").await.is_err());
+
+        let wrong_cn_cli = make_tls_client_config(
+            &pki.ca_der,
+            Some((&pki.wrong_cn_client_cert, &pki.wrong_cn_client_key_der)),
+            &[b"http/1.1"],
+        );
+        assert!(https_get(addr, wrong_cn_cli, "/status").await.is_err());
+
+        let untrusted_cli = make_tls_client_config(
+            &pki.ca_der,
+            Some((&pki.untrusted_client_cert, &pki.untrusted_client_key_der)),
+            &[b"http/1.1"],
+        );
+        assert!(https_get(addr, untrusted_cli, "/status").await.is_err());
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cluster_tls_without_verify_cn_allows_https_without_client_cert() {
+        let pki = make_cluster_test_pki("no-verify-cn", "tidb-client");
+        let mut sec = tidb_base::config::new_config().security;
+        sec.cluster_ssl_ca = pki.ca_path.clone();
+        sec.cluster_ssl_cert = pki.server_cert_path.clone();
+        sec.cluster_ssl_key = pki.server_key_path.clone();
+        sec.cluster_verify_cn = None;
+        let tls_cfg = build_cluster_tls_config(&sec).unwrap().unwrap();
+
+        let srv = start_tls_server(Some(tls_cfg), true, None, None).await;
+        let addr = srv.addr;
+
+        // HTTPS without client cert succeeds when cluster-verify-cn is empty (Go parity).
+        let no_cert_cli = make_tls_client_config(&pki.ca_der, None, &[b"http/1.1"]);
+        let status = https_get(addr, Arc::clone(&no_cert_cli), "/status")
+            .await
+            .unwrap();
+        assert!(status.starts_with("HTTP/1.1 200 OK"), "{status}");
+        let health = https_get(addr, no_cert_cli, "/health").await.unwrap();
+        assert!(health.starts_with("HTTP/1.1 200 OK"), "{health}");
+        assert_eq!(health.split("\r\n\r\n").nth(1), Some(""));
+
+        // Plaintext /health still succeeds while plaintext /status is rejected with 400.
+        assert_eq!(
+            send_raw(addr, b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap(),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            send_raw(addr, b"GET /status HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap(),
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cluster_tls_hot_reloads_server_cert_on_handshake() {
+        let dir = std::env::temp_dir().join(format!(
+            "tidb-rs-status-tls-hot-reload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.distinguished_name = rcgen::DistinguishedName::new();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Hot Reload CA");
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let write_server_cert = |cn: &str, serial: u64, cert_path: &Path, key_path: &Path| {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+            params.serial_number = Some(rcgen::SerialNumber::from(serial));
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = params.signed_by(&key, &ca_issuer).unwrap();
+            std::fs::write(cert_path, cert.pem()).unwrap();
+            std::fs::write(key_path, key.serialize_pem()).unwrap();
+            cert.der().to_vec()
+        };
+
+        let server_cert_path = dir.join("server-cert.pem");
+        let server_key_path = dir.join("server-key.pem");
+        let cert1_der = write_server_cert("tidb-status-v1", 1, &server_cert_path, &server_key_path);
+
+        let mut sec = tidb_base::config::new_config().security;
+        sec.cluster_ssl_ca = ca_path.to_string_lossy().into_owned();
+        sec.cluster_ssl_cert = server_cert_path.to_string_lossy().into_owned();
+        sec.cluster_ssl_key = server_key_path.to_string_lossy().into_owned();
+        // Should #1: `security.min-tls-version = "TLSv1.3"` must NOT restrict status-port cluster TLS.
+        sec.min_tls_version = "TLSv1.3".to_owned();
+        let tls_cfg = build_cluster_tls_config(&sec).unwrap().unwrap();
+
+        let srv = start_tls_server(Some(tls_cfg), false, None, None).await;
+        let addr = srv.addr;
+
+        let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+        let connect_and_leaf_cn = |client_cfg: Arc<rustls::ClientConfig>| async move {
+            let connector = tokio_rustls::TlsConnector::from(client_cfg);
+            let tcp = tokio::net::TcpStream::connect(addr).await?;
+            let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await?;
+            let leaf_der = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|c| c.as_ref().to_vec())
+                .expect("server leaf certificate present");
+            let (_, parsed) = x509_parser::parse_x509_certificate(&leaf_der).unwrap();
+            let cn = parsed
+                .subject()
+                .iter_common_name()
+                .last()
+                .and_then(|a| a.as_str().ok())
+                .unwrap()
+                .to_owned();
+            tls.write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            tls.flush().await?;
+            let mut out = String::new();
+            tls.read_to_string(&mut out).await?;
+            assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+            Ok::<(Vec<u8>, String), std::io::Error>((leaf_der, cn))
+        };
+
+        // 1. Initial handshake receives cert v1 (and TLS 1.2 client succeeds despite min_tls_version="TLSv1.3").
+        let mut roots_tls12 = rustls::RootCertStore::empty();
+        roots_tls12.add(ca_der.clone()).unwrap();
+        let tls12_cli = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots_tls12)
+            .with_no_client_auth(),
+        );
+        let (seen1_der, seen1_cn) = connect_and_leaf_cn(tls12_cli).await.unwrap();
+        assert_eq!(seen1_der, cert1_der);
+        assert_eq!(seen1_cn, "tidb-status-v1");
+
+        // 2. Rewrite cert/key on disk with v2 while server is running (no restart).
+        let cert2_der = write_server_cert("tidb-status-v2", 2, &server_cert_path, &server_key_path);
+        assert_ne!(cert1_der, cert2_der);
+        let cli_v2 = make_tls_client_config(&ca_der, None, &[b"http/1.1"]);
+        let (seen2_der, seen2_cn) = connect_and_leaf_cn(cli_v2).await.unwrap();
+        assert_eq!(seen2_der, cert2_der);
+        assert_eq!(seen2_cn, "tidb-status-v2");
+
+        // 3. Corrupted key on disk fails handshake cleanly; restoring v3 recovers immediately.
+        std::fs::write(&server_key_path, "not-a-valid-pem-key").unwrap();
+        let cli_bad = make_tls_client_config(&ca_der, None, &[b"http/1.1"]);
+        assert!(connect_and_leaf_cn(cli_bad).await.is_err());
+
+        let cert3_der = write_server_cert("tidb-status-v3", 3, &server_cert_path, &server_key_path);
+        let cli_v3 = make_tls_client_config(&ca_der, None, &[b"http/1.1"]);
+        let (seen3_der, seen3_cn) = connect_and_leaf_cn(cli_v3).await.unwrap();
+        assert_eq!(seen3_der, cert3_der);
+        assert_eq!(seen3_cn, "tidb-status-v3");
+
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cluster_verify_cn_mismatch_error_uses_go_slice_format() {
+        let pki = make_cluster_test_pki("cn-err-fmt", "alpha");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+        let raw_cns = vec!["alpha".to_owned(), "beta".to_owned()];
+        let allowed_cns = raw_cns.iter().cloned().collect();
+        let verifier = ClusterCnClientCertVerifier {
+            inner,
+            allowed_cns,
+            raw_cns,
+        };
+        let err = verifier
+            .verify_client_cert(&pki.wrong_cn_client_cert, &[], UnixTime::now())
+            .unwrap_err();
+        match err {
+            rustls::Error::General(msg) => assert_eq!(
+                msg,
+                "client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: [alpha beta]"
+            ),
+            other => panic!("expected rustls::Error::General, got: {other:?}"),
+        }
     }
 }

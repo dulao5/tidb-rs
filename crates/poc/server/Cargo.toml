@@ -47,19 +47,21 @@ poc-session = { workspace = true }
 # N3 runtime: ExecPool, statement admission, stall detection.
 tidb-runtime = { workspace = true }
 tikv-jemallocator = { workspace = true }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal"] }
 tokio-util = "0.7"
+# Status-port cluster TLS (security.cluster-ssl-ca/cert/key + cluster-verify-cn, #594).
+rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
+x509-parser = "0.18"
 # Wire TiKV shim redaction hook to tidb_base::errors::redact_log_enabled_load() at startup (D00.3 Batch 4).
 log_wrappers = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 sha1 = "0.10"
 tidb-infoschema = { workspace = true }
 tidb-privilege = { workspace = true }
-tokio = { version = "1", features = ["io-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }
 
 [lints]
 workspace = true
