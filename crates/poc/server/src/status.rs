@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,10 +46,12 @@ use hyper_util::rt::TokioExecutor;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto;
 use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
-use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -176,9 +178,9 @@ impl ClientCertVerifier for ClusterCnClientCertVerifier {
         if leaf_cn.is_some_and(|cn| self.allowed_cns.contains(cn)) {
             Ok(verified)
         } else {
+            let expected = format!("[{}]", self.raw_cns.join(" "));
             Err(rustls::Error::General(format!(
-                "client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: {:?}",
-                self.raw_cns
+                "client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: {expected}",
             )))
         }
     }
@@ -210,6 +212,83 @@ impl ClientCertVerifier for ClusterCnClientCertVerifier {
     }
 }
 
+/// Reloads the status-port cluster certificate/key pair from disk on every TLS handshake,
+/// matching Go `client-go/config/security.go:84-102` (`GetCertificate`).
+struct ReloadingClusterCertResolver {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    provider: Arc<CryptoProvider>,
+}
+
+impl std::fmt::Debug for ReloadingClusterCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadingClusterCertResolver")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .finish()
+    }
+}
+
+impl ReloadingClusterCertResolver {
+    fn load(&self) -> Result<Arc<CertifiedKey>, String> {
+        let cert_bytes = std::fs::read(&self.cert_path).map_err(|e| {
+            format!(
+                "could not load cluster cert {}: {e}",
+                self.cert_path.display()
+            )
+        })?;
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                format!(
+                    "could not parse cluster cert {}: {e}",
+                    self.cert_path.display()
+                )
+            })?;
+        if certs.is_empty() {
+            return Err(format!(
+                "could not load cluster cert {}: no PEM certificates found",
+                self.cert_path.display()
+            ));
+        }
+
+        let key_bytes = std::fs::read(&self.key_path).map_err(|e| {
+            format!(
+                "could not load cluster key {}: {e}",
+                self.key_path.display()
+            )
+        })?;
+        let private_key = PrivateKeyDer::from_pem_slice(&key_bytes).map_err(|e| {
+            format!(
+                "could not parse cluster key {}: {e}",
+                self.key_path.display()
+            )
+        })?;
+
+        let certified_key = CertifiedKey::from_der(certs, private_key, &self.provider)
+            .map_err(|e| format!("could not load cluster key pair: {e}"))?;
+        certified_key
+            .keys_match()
+            .map_err(|e| format!("could not load cluster key pair: {e}"))?;
+        Ok(Arc::new(certified_key))
+    }
+}
+
+impl ResolvesServerCert for ReloadingClusterCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        match self.load() {
+            Ok(certified_key) => Some(certified_key),
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "reload cluster TLS certificate failed",
+                    "error" => err.as_str(),
+                );
+                None
+            }
+        }
+    }
+}
+
 /// Builds the status-port cluster TLS configuration from `[security]`, matching Go
 /// `ClusterSecurity().ToTLSConfig()` + `Server.SetCNChecker()`
 /// (`pkg/server/http_status.go:104-115, 550-567`).
@@ -238,6 +317,9 @@ pub fn build_cluster_tls_config(
         return Err("failed to append ca certs".to_owned());
     }
 
+    // go-exception: Go `client-go/config/security.go:84-103` leaves `Certificates`/`GetCertificate`
+    // unset when `cluster-ssl-ca` is set without `cluster-ssl-cert`/`cluster-ssl-key`, so Go starts
+    // the TLS listener and fails every handshake; `tidb-rs` fails fast at startup instead.
     if security.cluster_ssl_cert.is_empty() || security.cluster_ssl_key.is_empty() {
         return Err(
             "cluster-ssl-cert and cluster-ssl-key must be set when cluster-ssl-ca is configured"
@@ -245,41 +327,19 @@ pub fn build_cluster_tls_config(
         );
     }
 
-    let cert_path = Path::new(&security.cluster_ssl_cert);
-    let cert_bytes = std::fs::read(cert_path)
-        .map_err(|e| format!("could not load cluster cert {}: {e}", cert_path.display()))?;
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("could not parse cluster cert {}: {e}", cert_path.display()))?;
-    if certs.is_empty() {
-        return Err(format!(
-            "could not load cluster cert {}: no PEM certificates found",
-            cert_path.display()
-        ));
-    }
-
-    let key_path = Path::new(&security.cluster_ssl_key);
-    let key_bytes = std::fs::read(key_path)
-        .map_err(|e| format!("could not load cluster key {}: {e}", key_path.display()))?;
-    let private_key = PrivateKeyDer::from_pem_slice(&key_bytes)
-        .map_err(|e| format!("could not parse cluster key {}: {e}", key_path.display()))?;
-
-    let versions: &[&'static rustls::SupportedProtocolVersion] =
-        match security.min_tls_version.as_str() {
-            "" | "TLSv1.2" => &[&rustls::version::TLS13, &rustls::version::TLS12],
-            "TLSv1.3" => &[&rustls::version::TLS13],
-            other => {
-                tidb_base::log_warn!(
-                    "Invalid TLS version, using default instead",
-                    "tls-version" => other,
-                );
-                &[&rustls::version::TLS13, &rustls::version::TLS12]
-            }
-        };
-
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cert_resolver = Arc::new(ReloadingClusterCertResolver {
+        cert_path: PathBuf::from(&security.cluster_ssl_cert),
+        key_path: PathBuf::from(&security.cluster_ssl_key),
+        provider: Arc::clone(&provider),
+    });
+    // Pre-validate certificate/key loading at startup (Go `client-go/config/security.go:93-96`).
+    cert_resolver.load()?;
+
+    // Go `ClusterSecurity().ToTLSConfig()` never applies `security.min-tls-version` to the status
+    // port; keep the default TLS 1.2 + TLS 1.3 protocol versions here.
     let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_protocol_versions(versions)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| format!("configure cluster TLS protocol versions failed: {e}"))?;
 
     let verify_cn = security.cluster_verify_cn.as_deref().unwrap_or(&[]);
@@ -299,9 +359,7 @@ pub fn build_cluster_tls_config(
         builder.with_no_client_auth()
     };
 
-    let mut server_config = builder_with_auth
-        .with_single_cert(certs, private_key)
-        .map_err(|e| format!("could not load cluster key pair: {e}"))?;
+    let mut server_config = builder_with_auth.with_cert_resolver(cert_resolver);
     // Match Go `pkg/server/http_status.go:113`: prefer http/1.1 then h2 for status/gRPC cmux.
     server_config.alpn_protocols = vec![b"http/1.1".to_vec(), b"h2".to_vec()];
     Ok(Some(Arc::new(server_config)))
@@ -2406,5 +2464,153 @@ pub(crate) mod tests {
         );
 
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cluster_tls_hot_reloads_server_cert_on_handshake() {
+        let dir = std::env::temp_dir().join(format!(
+            "tidb-rs-status-tls-hot-reload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.distinguished_name = rcgen::DistinguishedName::new();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Hot Reload CA");
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let write_server_cert = |cn: &str, serial: u64, cert_path: &Path, key_path: &Path| {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+            params.serial_number = Some(rcgen::SerialNumber::from(serial));
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = params.signed_by(&key, &ca_issuer).unwrap();
+            std::fs::write(cert_path, cert.pem()).unwrap();
+            std::fs::write(key_path, key.serialize_pem()).unwrap();
+            cert.der().to_vec()
+        };
+
+        let server_cert_path = dir.join("server-cert.pem");
+        let server_key_path = dir.join("server-key.pem");
+        let cert1_der = write_server_cert("tidb-status-v1", 1, &server_cert_path, &server_key_path);
+
+        let mut sec = tidb_base::config::new_config().security;
+        sec.cluster_ssl_ca = ca_path.to_string_lossy().into_owned();
+        sec.cluster_ssl_cert = server_cert_path.to_string_lossy().into_owned();
+        sec.cluster_ssl_key = server_key_path.to_string_lossy().into_owned();
+        // Should #1: `security.min-tls-version = "TLSv1.3"` must NOT restrict status-port cluster TLS.
+        sec.min_tls_version = "TLSv1.3".to_owned();
+        let tls_cfg = build_cluster_tls_config(&sec).unwrap().unwrap();
+
+        let srv = start_tls_server(Some(tls_cfg), false, None, None).await;
+        let addr = srv.addr;
+
+        let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+        let connect_and_leaf_cn = |client_cfg: Arc<rustls::ClientConfig>| async move {
+            let connector = tokio_rustls::TlsConnector::from(client_cfg);
+            let tcp = tokio::net::TcpStream::connect(addr).await?;
+            let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut tls = connector.connect(sni, tcp).await?;
+            let leaf_der = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|c| c.as_ref().to_vec())
+                .expect("server leaf certificate present");
+            let (_, parsed) = x509_parser::parse_x509_certificate(&leaf_der).unwrap();
+            let cn = parsed
+                .subject()
+                .iter_common_name()
+                .last()
+                .and_then(|a| a.as_str().ok())
+                .unwrap()
+                .to_owned();
+            tls.write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            tls.flush().await?;
+            let mut out = String::new();
+            tls.read_to_string(&mut out).await?;
+            assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
+            Ok::<(Vec<u8>, String), std::io::Error>((leaf_der, cn))
+        };
+
+        // 1. Initial handshake receives cert v1 (and TLS 1.2 client succeeds despite min_tls_version="TLSv1.3").
+        let mut roots_tls12 = rustls::RootCertStore::empty();
+        roots_tls12.add(ca_der.clone()).unwrap();
+        let tls12_cli = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots_tls12)
+            .with_no_client_auth(),
+        );
+        let (seen1_der, seen1_cn) = connect_and_leaf_cn(tls12_cli).await.unwrap();
+        assert_eq!(seen1_der, cert1_der);
+        assert_eq!(seen1_cn, "tidb-status-v1");
+
+        // 2. Rewrite cert/key on disk with v2 while server is running (no restart).
+        let cert2_der = write_server_cert("tidb-status-v2", 2, &server_cert_path, &server_key_path);
+        assert_ne!(cert1_der, cert2_der);
+        let cli_v2 = make_tls_client_config(&ca_der, None, &[b"http/1.1"]);
+        let (seen2_der, seen2_cn) = connect_and_leaf_cn(cli_v2).await.unwrap();
+        assert_eq!(seen2_der, cert2_der);
+        assert_eq!(seen2_cn, "tidb-status-v2");
+
+        // 3. Corrupted key on disk fails handshake cleanly; restoring v3 recovers immediately.
+        std::fs::write(&server_key_path, "not-a-valid-pem-key").unwrap();
+        let cli_bad = make_tls_client_config(&ca_der, None, &[b"http/1.1"]);
+        assert!(connect_and_leaf_cn(cli_bad).await.is_err());
+
+        let cert3_der = write_server_cert("tidb-status-v3", 3, &server_cert_path, &server_key_path);
+        let cli_v3 = make_tls_client_config(&ca_der, None, &[b"http/1.1"]);
+        let (seen3_der, seen3_cn) = connect_and_leaf_cn(cli_v3).await.unwrap();
+        assert_eq!(seen3_der, cert3_der);
+        assert_eq!(seen3_cn, "tidb-status-v3");
+
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cluster_verify_cn_mismatch_error_uses_go_slice_format() {
+        let pki = make_cluster_test_pki("cn-err-fmt", "alpha");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .unwrap();
+        let raw_cns = vec!["alpha".to_owned(), "beta".to_owned()];
+        let allowed_cns = raw_cns.iter().cloned().collect();
+        let verifier = ClusterCnClientCertVerifier {
+            inner,
+            allowed_cns,
+            raw_cns,
+        };
+        let err = verifier
+            .verify_client_cert(&pki.wrong_cn_client_cert, &[], UnixTime::now())
+            .unwrap_err();
+        match err {
+            rustls::Error::General(msg) => assert_eq!(
+                msg,
+                "client certificate authentication failed. The Common Name from the client certificate was not found in the configuration cluster-verify-cn with value: [alpha beta]"
+            ),
+            other => panic!("expected rustls::Error::General, got: {other:?}"),
+        }
     }
 }
