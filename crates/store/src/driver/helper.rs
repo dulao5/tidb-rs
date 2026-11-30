@@ -202,6 +202,9 @@ impl Helper {
                     return Err(errors::new(err_msg));
                 }
 
+                // go-pitfall: when API v2 keyspace is enabled, MvccGetByKey returns a physical
+                // prefixed lock.primary that resolve_lock_info would re-encode (matching Go
+                // codec_v2 decoding only RegionError); tidb-rs does not configure keyspace yet.
                 let lock = kvrpcpb::LockInfo {
                     key: encoded_key.to_vec(),
                     primary_lock: lock_info.primary.clone(),
@@ -379,9 +382,8 @@ mod tests {
     }
 
     async fn log_sink() -> (tokio::sync::MutexGuard<'static, ()>, Arc<MemorySink>) {
-        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         static SINK: OnceLock<Arc<MemorySink>> = OnceLock::new();
-        let guard = LOCK.lock().await;
+        let guard = crate::driver::TEST_REDACT_LOCK.lock().await;
         let sink = Arc::clone(SINK.get_or_init(|| {
             let sink = MemorySink::new();
             let cfg = LogConfig {
@@ -491,8 +493,15 @@ mod tests {
 
     #[tokio::test]
     async fn non_empty_resp_error_returns_error_and_redacts_warn_log() {
+        struct ResetRedact;
+        impl Drop for ResetRedact {
+            fn drop(&mut self) {
+                redact::init_redact(false);
+            }
+        }
         let (_guard, sink) = log_sink().await;
         redact::init_redact(true);
+        let _reset = ResetRedact;
         let backend = MockBackend::new();
         backend.push_mvcc(Ok(kvrpcpb::MvccGetByKeyResponse {
             error: "key not found in region".to_owned(),

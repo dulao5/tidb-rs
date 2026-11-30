@@ -594,7 +594,7 @@ mod tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
-    use tidb_session::{Dialect, Session};
+    use tidb_session::Session;
     use tidb_systable::sysvar_cache::SysVarCache;
 
     use super::*;
@@ -616,7 +616,7 @@ mod tests {
                 .collect();
             ClusterGlobals::new(Arc::new(cache)).with_tidb_table(Arc::new(RwLock::new(tidb_map)))
         };
-        let mut s = Session::new(Dialect::MySQL, Box::new(globals));
+        let mut s = crate::router::newstack::new_test_session(Box::new(globals));
         s.load_common_global_variables_if_needed().unwrap();
         s
     }

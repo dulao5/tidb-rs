@@ -386,6 +386,35 @@ async fn run_async(
             .is_some_and(|v| tidb_sessionctx::variable::varsutil::tidb_opt_on(&v));
         tidb_sessionctx::variable::hook_state::RequireSecureTransport
             .store(require_tls, Ordering::SeqCst);
+        let tso_interval_ms = cache
+            .global_var("tidb_low_resolution_tso_update_interval")
+            .ok()
+            .map(|v| {
+                tidb_sessionctx::variable::varsutil::tidb_opt_int64(
+                    &v,
+                    tidb_sessionctx::variable::tidb_defs::DefTiDBLowResolutionTSOUpdateInterval,
+                )
+                .clamp(10, 60_000) as u32
+            })
+            .unwrap_or(
+                tidb_sessionctx::variable::tidb_defs::DefTiDBLowResolutionTSOUpdateInterval as u32,
+            );
+        let prev_tso_ms = tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
+            .swap(tso_interval_ms, Ordering::SeqCst);
+        if is_initial || prev_tso_ms != tso_interval_ms {
+            let cb = tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval
+                .read()
+                .clone();
+            if let Some(cb) = cb
+                && let Err(err) = cb(Duration::from_millis(u64::from(tso_interval_ms)))
+            {
+                tidb_base::log_warn!(
+                    "failed to apply tidb_low_resolution_tso_update_interval",
+                    "interval_ms" => tso_interval_ms,
+                    "error" => &err,
+                );
+            }
+        }
         // Publish `loaded = true` BEFORE checking `on_rebuild` so a caller that installs
         // `set_on_rebuild` and then checks `is_loaded()` cannot miss the first load.
         loaded.store(true, Ordering::SeqCst);
@@ -1264,6 +1293,106 @@ mod tests {
         stop_and_join(&rt, sync);
         tidb_sessionctx::variable::hook_state::RequireSecureTransport
             .store(prev_rst, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn sysvar_rebuild_syncs_low_resolution_tso_update_interval_and_invokes_hook() {
+        let _guard = SYSVAR_TEST_LOCK.lock();
+
+        type TsoIntervalHookFn = dyn Fn(Duration) -> Result<(), Error> + Send + Sync;
+        struct RestoreHook {
+            prev_ms: u32,
+            prev_cb: Option<Arc<TsoIntervalHookFn>>,
+        }
+        impl Drop for RestoreHook {
+            fn drop(&mut self) {
+                tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
+                    .store(self.prev_ms, Ordering::SeqCst);
+                *tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval.write() =
+                    self.prev_cb.take();
+            }
+        }
+
+        let prev_ms = tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
+            .load(Ordering::SeqCst);
+        let prev_cb = tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval
+            .write()
+            .take();
+        let _restore = RestoreHook { prev_ms, prev_cb };
+
+        let recorded = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let recorded_cb = Arc::clone(&recorded);
+        *tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval.write() =
+            Some(Arc::new(move |interval| {
+                recorded_cb.lock().push(interval);
+                Ok(())
+            }));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let configured_ms = Arc::new(Mutex::new("750".to_owned()));
+        let configured_fetch = Arc::clone(&configured_ms);
+        let fetch = sync_fetch(move || {
+            let mut m = HashMap::new();
+            m.insert(
+                "tidb_low_resolution_tso_update_interval".to_owned(),
+                configured_fetch.lock().clone(),
+            );
+            Ok(m)
+        });
+        let (sync, tx) = SysVarSync::start_with(fetch, rt.handle(), Duration::from_secs(3600));
+        rt.block_on(sync.wait_initial_load(Duration::from_secs(2)));
+        assert!(sync.is_loaded());
+        assert_eq!(
+            tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
+                .load(Ordering::SeqCst),
+            750
+        );
+        assert_eq!(*recorded.lock(), vec![Duration::from_millis(750)]);
+
+        // Unchanged reload does not emit a duplicate hook callback.
+        let calls_before = Arc::new(AtomicUsize::new(0));
+        let calls_before_cb = Arc::clone(&calls_before);
+        sync.set_on_rebuild(Arc::new(move |_| {
+            calls_before_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        tx.send(LoopEvent::Watch).unwrap();
+        eventually_on(&rt, || calls_before.load(SeqCst) >= 1);
+        assert_eq!(*recorded.lock(), vec![Duration::from_millis(750)]);
+
+        // Changed value updates the atomic and invokes the hook with the new duration.
+        *configured_ms.lock() = "1500".to_owned();
+        tx.send(LoopEvent::Watch).unwrap();
+        eventually_on(&rt, || {
+            tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
+                .load(Ordering::SeqCst)
+                == 1500
+        });
+        assert_eq!(
+            *recorded.lock(),
+            vec![Duration::from_millis(750), Duration::from_millis(1500)]
+        );
+
+        // Below-minimum value is clamped to 10ms before storing and forwarding.
+        *configured_ms.lock() = "5".to_owned();
+        tx.send(LoopEvent::Watch).unwrap();
+        eventually_on(&rt, || {
+            tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
+                .load(Ordering::SeqCst)
+                == 10
+        });
+        assert_eq!(
+            *recorded.lock(),
+            vec![
+                Duration::from_millis(750),
+                Duration::from_millis(1500),
+                Duration::from_millis(10),
+            ]
+        );
+
+        stop_and_join(&rt, sync);
     }
 
     #[test]

@@ -547,8 +547,57 @@ fn watchdog_and_oom_golden_log_parity_and_behavior() {
             Ok(())
         }
     }
-    let mut sess =
-        tidb_session::Session::new(tidb_session::Dialect::MySQL, Box::new(DefaultGlobals));
+    struct MockTestStore;
+    impl tidb_sessiontxn::sctx::Oracle for MockTestStore {
+        fn get_timestamp_async(&self, _: &str) -> tidb_sessiontxn::sctx::TsFuture {
+            Box::pin(async { Ok(1) })
+        }
+        fn get_low_resolution_timestamp_async(&self, _: &str) -> tidb_sessiontxn::sctx::TsFuture {
+            Box::pin(async { Ok(1) })
+        }
+    }
+    impl tidb_kv::kv::Storage for MockTestStore {
+        fn begin<'a>(
+            &'a self,
+            _: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+        fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            unreachable!()
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            unreachable!()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "mock".to_owned()
+        }
+        fn current_version<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            Box::pin(async { Ok(tidb_kv::version::new_version(1)) })
+        }
+        fn name(&self) -> String {
+            "mock".to_owned()
+        }
+        fn describe(&self) -> String {
+            "mock".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+    }
+    let mock_store = Arc::new(MockTestStore);
+    let mut sess = tidb_session::Session::with_store(
+        tidb_session::Dialect::MySQL,
+        Box::new(DefaultGlobals),
+        Arc::clone(&mock_store) as Arc<dyn tidb_kv::kv::Storage>,
+        mock_store,
+    );
     sess.vars_mut().connection_id = 8801;
     sess.vars_mut().user = Some(tidb_parser::auth::UserIdentity {
         username: "root".to_owned(),

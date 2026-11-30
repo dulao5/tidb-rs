@@ -295,9 +295,8 @@ impl Transaction for TikvTxn {
                 .set_pessimistic(assert_type::<bool>(&val, "Pessimistic")),
             o::SnapshotTS => snap.set_snapshot_ts(assert_type::<u64>(&val, "SnapshotTS")),
             o::ReplicaRead => {
-                // options.GetTiKVReplicaReadType: client-rust has no replica read, the
-                // snapshot keeps TiDB's type (as the snapshot's SetOption).
-                snap.set_replica_read(assert_type::<ReplicaReadType>(&val, "ReplicaRead"));
+                let t = assert_type::<ReplicaReadType>(&val, "ReplicaRead");
+                snap.set_replica_read(crate::driver::options::get_tikv_replica_read_type(t));
             }
             o::TaskID => snap.set_task_id(assert_type::<u64>(&val, "TaskID")),
             o::CollectRuntimeStats => {

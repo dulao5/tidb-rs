@@ -349,7 +349,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
-        let mut session = crate::plan_cache::compiled_defaults_session().unwrap();
+        let mut session = crate::router::newstack::new_test_session(Box::new(
+            crate::router::newstack::ClusterGlobals::compiled_defaults(),
+        ));
+        session.load_common_global_variables_if_needed().unwrap();
         session
             .vars_mut()
             .set_system_var_without_validation("collation_connection", "utf8mb4_general_ci")
@@ -651,7 +654,7 @@ mod tests {
             let cache = tidb_systable::sysvar_cache::SysVarCache::new();
             cache.rebuild(None, &mut || Ok(table.clone())).unwrap();
             let globals = crate::router::newstack::ClusterGlobals::new(Arc::new(cache));
-            let mut s = tidb_session::Session::new(tidb_session::Dialect::MySQL, Box::new(globals));
+            let mut s = crate::router::newstack::new_test_session(Box::new(globals));
             s.load_common_global_variables_if_needed().unwrap();
             s
         };

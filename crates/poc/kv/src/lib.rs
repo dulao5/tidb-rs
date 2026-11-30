@@ -621,6 +621,28 @@ impl KvClient {
         Ok(self)
     }
 
+    /// Builds a [`KvClient`] sharing the underlying `TransactionClient` and [`SafePointCache`]
+    /// of a driver-opened [`tidb_store::driver::TikvStore`] (`store::new`), running its
+    /// coprocessor workers on `pool` with zero extra PD/TiKV connections (`Rule 11`).
+    pub fn from_driver_store(
+        store: &tidb_store::driver::TikvStore,
+        pool: tidb_runtime::pool::ExecPool,
+    ) -> Result<KvClient> {
+        let inner = store.client().as_ref().clone();
+        let safe_point = Arc::clone(store.safe_point_cache());
+        let driver = driver_point_gets().then(|| Arc::clone(store.kv_store()));
+        let copr = Arc::new(copr_store(&inner, Some(pool.clone()), &safe_point)?);
+        Ok(KvClient {
+            inner,
+            retry: tidb_retry_options(),
+            driver,
+            copr,
+            pool: Some(pool),
+            safe_point,
+            _safe_point_checker: None,
+        })
+    }
+
     /// The ExecPool of [`with_exec_pool`](KvClient::with_exec_pool), if any: the new stack's
     /// sessions start their executors' tasks on it (N3 ExecPool).
     pub fn exec_pool(&self) -> Option<tidb_runtime::pool::ExecPool> {

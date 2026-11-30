@@ -3,16 +3,13 @@
 //!
 //! - [`StmtNode`] / [`PhysicalPlanInfo`]: the AST and the physical plan as sessiontxn sees
 //!   them (`sctx::StmtInfo`, `sctx::PlanInfo`; D05.4 spec §2).
-//! - [`UnwiredStore`]: `kv.Storage` / `oracle.Oracle` until the store driver's `Begin` and
-//!   `GetOracle` are ported (D07.1); the PoC wiring uses it (spec §1.2).
+//! - [`StoreOracle`]: adapter from [`tidb_store::driver::tikv::PdOracle`] to sessiontxn's `Oracle`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::time::Duration;
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
-use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
-use tidb_kv::version::Version;
+use tidb_kv::kv::Oracle as KvOracle;
 use tidb_parser::ast;
 use tidb_planner::{PhysicalKind, PhysicalPlan};
 use tidb_sessionctx::variable::session::SessionVars;
@@ -137,118 +134,123 @@ impl Oracle for StoreOracle {
                 .map_err(tidb_store::driver::error::to_tidb_err)
         })
     }
-}
-
-/// The error of the unwired store.
-// glue: the error of the stand-in
-fn unwired() -> Error {
-    blocked(
-        "D07.1",
-        "the store driver's kv.Storage and oracle in the new session",
-    )
-}
-
-/// `kv.Storage` and `oracle.Oracle` before the store driver's `Begin` / `GetOracle` exist.
-#[derive(Default)]
-pub struct UnwiredStore;
-
-impl Oracle for UnwiredStore {
-    // glue: stub, blocked-by:D07.1 (the store driver's oracle: Oracle.GetTimestampAsync)
-    fn get_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
-        Box::pin(async { Err(unwired()) })
+    // glue: dispatch (client-go pdOracle.SetLowResolutionTimestampUpdateInterval)
+    fn set_low_resolution_timestamp_update_interval(
+        &self,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        KvOracle::set_low_resolution_timestamp_update_interval(&self.0, interval)
     }
-    // glue: stub, blocked-by:D07.1 (the store driver's oracle: Oracle.GetLowResolutionTimestampAsync)
-    fn get_low_resolution_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
-        Box::pin(async { Err(unwired()) })
-    }
-}
-
-impl Storage for UnwiredStore {
-    // glue: stub, blocked-by:D07.1 (the store driver's Begin: Storage.Begin)
-    fn begin<'a>(&'a self, _opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
-        Box::pin(async { Err(unwired()) })
-    }
-    // glue: stub, blocked-by:D07.1 (the store driver's snapshot: Storage.GetSnapshot)
-    fn get_snapshot(&self, _ver: Version) -> Arc<dyn Snapshot> {
-        Arc::new(UnwiredSnapshot)
-    }
-    // glue: stub, blocked-by:D07.1 (the store driver's client: Storage.GetClient)
-    fn get_client(&self) -> Arc<dyn Client> {
-        panic!("{}", unwired())
-    }
-    // glue: stand-in (nothing to close)
-    fn close(&self) -> Result<(), Error> {
-        Ok(())
-    }
-    // glue: stand-in
-    fn uuid(&self) -> String {
-        "unwired".to_owned()
-    }
-    // glue: stub, blocked-by:D07.1 (the store driver's oracle: Storage.CurrentVersion)
-    fn current_version<'a>(&'a self, _txn_scope: &'a str) -> KvFuture<'a, Version> {
-        Box::pin(async { Err(unwired()) })
-    }
-    // glue: stand-in
-    fn name(&self) -> String {
-        "unwired".to_owned()
-    }
-    // glue: stand-in
-    fn describe(&self) -> String {
-        "the store of the new session before D07.1".to_owned()
-    }
-    // glue: stand-in
-    fn get_min_safe_ts(&self, _txn_scope: &str) -> u64 {
-        0
-    }
-}
-
-/// A snapshot of the unwired store: every read fails.
-struct UnwiredSnapshot;
-
-impl tidb_kv::kv::Getter for UnwiredSnapshot {
-    // glue: stub, blocked-by:D07.1 (the store driver's snapshot: Snapshot.Get)
-    fn get<'a>(
+    // glue: dispatch (client-go pdOracle.ValidateReadTS)
+    fn validate_read_ts<'a>(
         &'a self,
-        _: &'a tidb_kv::Context,
-        _: &'a tidb_kv::key::Key,
-        _: &'a [tidb_kv::kv::GetOption],
-    ) -> KvFuture<'a, tidb_kv::kv::ValueEntry> {
-        Box::pin(async { Err(unwired()) })
+        ctx: &'a tidb_kv::Context,
+        read_ts: u64,
+        is_stale_read: bool,
+        txn_scope: &'a str,
+    ) -> tidb_kv::kv::KvFuture<'a, ()> {
+        KvOracle::validate_read_ts(&self.0, ctx, read_ts, is_stale_read, txn_scope)
     }
 }
 
-impl tidb_kv::kv::Retriever for UnwiredSnapshot {
-    // glue: stub, blocked-by:D07.1 (the store driver's snapshot: Snapshot.Iter)
-    fn iter<'a: 'f, 'f>(
-        &'a self,
-        _: &'f tidb_kv::key::Key,
-        _: &'f tidb_kv::key::Key,
-    ) -> KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
-        Box::pin(async { Err(unwired()) })
-    }
-    // glue: stub, blocked-by:D07.1 (the store driver's snapshot: Snapshot.IterReverse)
-    fn iter_reverse<'a: 'f, 'f>(
-        &'a self,
-        _: &'f tidb_kv::key::Key,
-        _: &'f tidb_kv::key::Key,
-    ) -> KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
-        Box::pin(async { Err(unwired()) })
-    }
-}
+#[cfg(test)]
+pub(crate) mod unwired {
+    use std::collections::HashMap;
+    use std::sync::Arc;
 
-impl tidb_kv::kv::BatchGetter for UnwiredSnapshot {
-    // glue: stub, blocked-by:D07.1 (the store driver's snapshot: Snapshot.BatchGet)
-    fn batch_get<'a>(
-        &'a self,
-        _: &'a tidb_kv::Context,
-        _: &'a [tidb_kv::key::Key],
-        _: &'a [tidb_kv::kv::BatchGetOption],
-    ) -> KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
-        Box::pin(async { Err(unwired()) })
-    }
-}
+    use tidb_base::Error;
+    use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+    use tidb_kv::version::Version;
+    use tidb_sessiontxn::sctx::{Oracle, TsFuture};
 
-impl Snapshot for UnwiredSnapshot {
-    // glue: stand-in (options of a snapshot that never reads)
-    fn set_option(&self, _opt: isize, _val: tidb_kv::kv::OptionValue) {}
+    fn unwired() -> Error {
+        tidb_base::errors::new("unwired test store")
+    }
+
+    #[derive(Default)]
+    pub(crate) struct UnwiredStore;
+
+    impl Oracle for UnwiredStore {
+        fn get_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
+            Box::pin(async { Err(unwired()) })
+        }
+        fn get_low_resolution_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
+            Box::pin(async { Err(unwired()) })
+        }
+    }
+
+    impl Storage for UnwiredStore {
+        fn begin<'a>(&'a self, _opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            Box::pin(async { Err(unwired()) })
+        }
+        fn get_snapshot(&self, _ver: Version) -> Arc<dyn Snapshot> {
+            Arc::new(UnwiredSnapshot)
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            panic!("{}", unwired())
+        }
+        fn close(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "unwired".to_owned()
+        }
+        fn current_version<'a>(&'a self, _txn_scope: &'a str) -> KvFuture<'a, Version> {
+            Box::pin(async { Err(unwired()) })
+        }
+        fn name(&self) -> String {
+            "unwired".to_owned()
+        }
+        fn describe(&self) -> String {
+            "test unwired storage".to_owned()
+        }
+        fn get_min_safe_ts(&self, _txn_scope: &str) -> u64 {
+            0
+        }
+    }
+
+    struct UnwiredSnapshot;
+
+    impl tidb_kv::kv::Getter for UnwiredSnapshot {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a tidb_kv::key::Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            Box::pin(async { Err(unwired()) })
+        }
+    }
+
+    impl tidb_kv::kv::Retriever for UnwiredSnapshot {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::key::Key,
+            _: &'f tidb_kv::key::Key,
+        ) -> KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(unwired()) })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::key::Key,
+            _: &'f tidb_kv::key::Key,
+        ) -> KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(unwired()) })
+        }
+    }
+
+    impl tidb_kv::kv::BatchGetter for UnwiredSnapshot {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [tidb_kv::key::Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+            Box::pin(async { Err(unwired()) })
+        }
+    }
+
+    impl Snapshot for UnwiredSnapshot {
+        fn set_option(&self, _opt: isize, _val: tidb_kv::kv::OptionValue) {}
+    }
 }

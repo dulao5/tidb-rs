@@ -18,7 +18,7 @@ use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_kv::Context;
 use tidb_kv::kv::{
-    Client, KvFuture, MvccStorage, OptionValue, Snapshot, Storage, Transaction, TxnOption,
+    Client, KvFuture, MvccStorage, OptionValue, Oracle, Snapshot, Storage, Transaction, TxnOption,
 };
 use tidb_kv::version::{Version, new_version};
 
@@ -80,8 +80,11 @@ impl Storage for PocStorage {
     fn describe(&self) -> String {
         "the PoC's TiKV client delegating snapshots to TikvStore".to_owned()
     }
-    fn get_min_safe_ts(&self, _: &str) -> u64 {
-        0
+    fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+        self.store.get_min_safe_ts(txn_scope)
+    }
+    fn get_oracle(&self) -> Option<Arc<dyn Oracle>> {
+        Storage::get_oracle(&self.store)
     }
     fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
         self.store.mvcc_storage()

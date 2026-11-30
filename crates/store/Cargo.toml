@@ -1,11 +1,17 @@
 [package]
 name = "tidb-store"
 version = "0.0.0"
-description = "Port of Go TiDB v8.5.8 pkg/store (blocks D07.1-D07.4); so far the store driver's point reads (D07.1 part 1) and the coprocessor client pkg/store/copr (block D07.2)"
+description = "Port of Go TiDB v8.5.8 pkg/store (blocks D07.1-D07.4): storage driver, MVCC helper, etcd discovery, and coprocessor/distsql client"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[features]
+default = []
+# Real etcd v3 client backend (`crates/store/src/etcd.rs`), enabled by cluster-connected
+# crates (`poc-server`, `poc-domain`) so default CI stays `protoc`-free.
+etcd = ["dep:etcd-client"]
 
 [dependencies]
 # Errors (M-ERR), kv.StoreType.
@@ -49,6 +55,11 @@ tidb-codec = { workspace = true }
 tidb-sessionctx = { workspace = true }
 tidb-expression = { workspace = true }
 tidb-infoschema = { workspace = true }
+
+# PD GetMembers gRPC discovery for TikvStore::EtcdAddrs without extra external crates.
+tonic = { version = "0.12", default-features = false, features = ["tls", "transport"] }
+# Optional etcd v3 client factory for PD embedded etcd discovery (`pkg/store/etcd.go`).
+etcd-client = { version = "0.14", features = ["tls"], optional = true }
 
 [dev-dependencies]
 # Whole-line log parity golden tests for tidb-store.

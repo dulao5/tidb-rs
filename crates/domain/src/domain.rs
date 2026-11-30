@@ -344,7 +344,7 @@ pub fn new_domain_with_lease_and_guard(
     ));
     let (exit_tx, _) = watch::channel(false);
     let (mdl_check_tx, mdl_check_rx) = mpsc::channel(1);
-    Domain {
+    let domain = Domain {
         info_cache,
         schema_lease,
         schema_validator,
@@ -388,7 +388,9 @@ pub fn new_domain_with_lease_and_guard(
         sessions_recovered_notify: tokio::sync::Notify::new(),
         last_l1_bootstrap_check: Mutex::new(None),
         last_l1_peer_check: Mutex::new(None),
-    }
+    };
+    domain.init_domain_sys_vars();
+    domain
 }
 
 /// `mathutil.Divide2Batches`: split `total` into `batches` sizes differing by at most one.

@@ -101,40 +101,31 @@ impl WarnAppender for Sink {
     }
 }
 
-/// A session with the compiled default global values (Go's defaults): the input of the
+/// `SessionVars` with the compiled default global values (Go's defaults): the input of the
 /// plan-cache decision while the cluster's global variables are not loaded (D06.5 spec
 /// §8.3), and of the router's probe of a rejected value.
-// glue: a session over ClusterGlobals::compiled_defaults (D06.5 spec §8.3)
-pub(crate) fn compiled_defaults_session() -> Result<tidb_session::Session, SqlError> {
-    let mut s = tidb_session::Session::new(
-        tidb_session::Dialect::MySQL,
-        Box::new(crate::router::newstack::ClusterGlobals::compiled_defaults()),
-    );
-    s.load_common_global_variables_if_needed()
+// glue: SessionVars over ClusterGlobals::compiled_defaults (D06.5 spec §8.3)
+pub(crate) fn compiled_defaults_vars() -> Result<SessionVars, SqlError> {
+    let mut vars = SessionVars::new(Box::new(
+        crate::router::newstack::ClusterGlobals::compiled_defaults(),
+    ));
+    tidb_session::session::load_common_global_variables(&mut vars)
         .map_err(|e| crate::router::sql_error(&e))?;
-    Ok(s)
+    Ok(vars)
 }
 
 #[cfg(test)]
 mod tests {
-    use tidb_session::{Dialect, Session};
-
     use super::*;
-    use crate::router::newstack::ClusterGlobals;
 
-    /// A session with Go's default variables, as the off-mode PREPARE uses.
-    fn defaults() -> Session {
-        let mut s = Session::new(
-            Dialect::MySQL,
-            Box::new(ClusterGlobals::compiled_defaults()),
-        );
-        s.load_common_global_variables_if_needed().unwrap();
-        s
+    /// `SessionVars` with Go's default variables, as the off-mode PREPARE uses.
+    fn defaults() -> SessionVars {
+        compiled_defaults_vars().unwrap()
     }
 
-    fn decide(s: &Session, sql: &str) -> PrepareCacheability {
+    fn decide(vars: &SessionVars, sql: &str) -> PrepareCacheability {
         let stmt = tidb_sql::ir::parse_one(sql).unwrap();
-        prepare_time_cacheability(s.vars(), &stmt, None).unwrap()
+        prepare_time_cacheability(vars, &stmt, None).unwrap()
     }
 
     fn texts(warns: &[SQLWarn]) -> Vec<(String, String)> {
@@ -200,8 +191,7 @@ mod tests {
     #[test]
     fn plan_cache_disabled() {
         let mut s = defaults();
-        s.vars_mut()
-            .set_system_var("tidb_enable_prepared_plan_cache", "OFF")
+        s.set_system_var("tidb_enable_prepared_plan_cache", "OFF")
             .unwrap();
         let c = decide(&s, "SELECT 1");
         assert_eq!(c.reason, "plan cache is disabled");
@@ -325,7 +315,7 @@ mod tests {
                 continue;
             };
             let lowered = tidb_sql::ir::lower_statement(&stmt, sql);
-            let decision = prepare_time_cacheability(s.vars(), &stmt, None);
+            let decision = prepare_time_cacheability(&s, &stmt, None);
             if let Err(e) = &decision {
                 boundary += 1;
                 assert!(

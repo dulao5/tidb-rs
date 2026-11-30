@@ -351,12 +351,8 @@ mod tests {
 
     #[test]
     fn one_shot_isolation_applies_only_to_next_txn() {
-        let mut s = tidb_session::Session::new(
-            tidb_session::Dialect::MySQL,
-            Box::new(crate::router::newstack::ClusterGlobals::compiled_defaults()),
-        );
-        s.load_common_global_variables_if_needed().unwrap();
-        let vars = s.vars_mut();
+        let mut vars_owned = crate::plan_cache::compiled_defaults_vars().unwrap();
+        let vars = &mut vars_owned;
         // Emulate `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` outside txn -> OneShotUse.
         let sv = tidb_sessionctx::variable::get_sys_var("tx_isolation_one_shot").unwrap();
         sv.set_session_from_hook(vars, "READ-COMMITTED").unwrap();
