@@ -15,15 +15,13 @@ use futures::future::BoxFuture;
 use tidb_base::Error;
 use tidb_infoschema::InfoSchemaV2;
 use tidb_kv::kv::{OptionValue, Snapshot, Storage};
+pub use tidb_kv::kv::{Oracle, TsFuture};
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_state::KVVars;
 
 /// The information schema of a transaction (Go `infoschema.InfoSchema`). The interface
 /// comes with D06.3 part 2 (T9); until then the v2 InfoSchema itself.
 pub type InfoSchemaRef = Arc<InfoSchemaV2>;
-
-/// A timestamp future (Go `oracle.Future`): waited once.
-pub type TsFuture = BoxFuture<'static, Result<u64, Error>>;
 
 /// The future a transaction is prepared with (`LazyTxn.PrepareTSFuture`): Go passes an
 /// `oracle.Future`; the two kinds sessiontxn passes.
@@ -32,16 +30,6 @@ pub enum TxnTsFuture {
     Constant(u64),
     /// A TSO request (`newOracleFuture`).
     Oracle(TsFuture),
-}
-
-/// `oracle.Oracle`: the TSO client of the store (client-go; client-rust, ADR 0008).
-pub trait Oracle: Send + Sync {
-    /// `GetTimestampAsync(ctx, &oracle.Option{TxnScope: scope})`.
-    // glue: interface method oracle.Oracle.GetTimestampAsync
-    fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture;
-    /// `GetLowResolutionTimestampAsync(ctx, &oracle.Option{TxnScope: scope})`.
-    // glue: interface method oracle.Oracle.GetLowResolutionTimestampAsync
-    fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture;
 }
 
 /// The session's transaction (`*session.LazyTxn` as `kv.Transaction`): the methods

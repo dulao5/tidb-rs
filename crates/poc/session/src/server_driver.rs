@@ -1194,10 +1194,11 @@ impl PocSessionCtx {
         self.response_to_server_result(resp)
     }
 
-    /// Borrows the active new-stack `Session` or, when `--new-stack=off`, the PoC's
-    /// `default_vars` session holding synced variables and trackers.
-    fn active_or_default_session(&self) -> Option<&tidb_session::Session> {
+    /// Borrows the active new-stack session variables or, when `--new-stack=off`, the PoC's
+    /// `default_vars` holding synced variables and trackers.
+    fn active_or_default_vars(&self) -> Option<&tidb_sessionctx::variable::session::SessionVars> {
         self.as_tidb_session()
+            .map(|se| se.vars())
             .or(self.session.state.default_vars.as_deref())
     }
 
@@ -1335,7 +1336,7 @@ impl QueryCtx for PocSessionCtx {
             .state
             .default_vars
             .as_ref()
-            .map_or(DefMaxAllowedPacket, |s| s.vars().max_allowed_packet)
+            .map_or(DefMaxAllowedPacket, |v| v.max_allowed_packet)
     }
 
     fn connection_id(&self) -> u64 {
@@ -1428,9 +1429,9 @@ impl QueryCtx for PocSessionCtx {
                 None => Some(DefWaitTimeout as u64),
             };
         }
-        if let Some(s) = self.session.state.default_vars.as_ref() {
-            return match s.vars().systems().get("wait_timeout") {
-                Some(v) => v.parse::<u64>().ok(),
+        if let Some(v) = self.session.state.default_vars.as_ref() {
+            return match v.systems().get("wait_timeout") {
+                Some(val) => val.parse::<u64>().ok(),
                 None => Some(DefWaitTimeout as u64),
             };
         }
@@ -1957,8 +1958,8 @@ impl QueryCtx for PocSessionCtx {
         if let Some(se) = self.as_tidb_session() {
             return se.vars().get_system_var(name);
         }
-        if let Some(s) = self.session.state.default_vars.as_ref() {
-            return s.vars().get_system_var(name);
+        if let Some(v) = self.session.state.default_vars.as_ref() {
+            return v.get_system_var(name);
         }
         (String::new(), false)
     }
@@ -2160,18 +2161,18 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::tracker::Tracker>> {
-        self.active_or_default_session()
-            .map(|se| Arc::clone(&se.vars().mem_root))
+        self.active_or_default_vars()
+            .map(|v| Arc::clone(&v.mem_root))
     }
 
     fn mem_quota_query(&self) -> i64 {
-        self.active_or_default_session()
-            .map_or(-1, |se| se.vars().mem_quota_query)
+        self.active_or_default_vars()
+            .map_or(-1, |v| v.mem_quota_query)
     }
 
     fn max_chunk_size(&self) -> usize {
-        self.active_or_default_session()
-            .map_or(1024, |se| se.vars().max_chunk_size.max(1) as usize)
+        self.active_or_default_vars()
+            .map_or(1024, |v| v.max_chunk_size.max(1) as usize)
     }
 
     fn prepare_for_stmt_fetch(&mut self) {
@@ -2183,8 +2184,7 @@ impl QueryCtx for PocSessionCtx {
             vars.sys_warning_count = 0;
         } else {
             self.session.state.warnings.clear();
-            if let Some(se) = self.session.state.default_vars.as_deref_mut() {
-                let vars = se.vars_mut();
+            if let Some(vars) = self.session.state.default_vars.as_deref_mut() {
                 vars.start_time = tidb_base::gostd::time::now();
                 vars.stmt_ctx().set_warnings(Vec::new());
                 vars.sys_error_count = 0;
@@ -3018,10 +3018,9 @@ mod tests {
         let se = ns.tidb_ctx().session();
         let _ = se;
         cc.set_ctx(Some(Box::new(TiDBContext::from_session(
-            tidb_session::Session::new(
-                tidb_session::Dialect::MySQL,
-                Box::new(crate::router::newstack::ClusterGlobals::compiled_defaults()),
-            ),
+            crate::router::newstack::new_test_session(Box::new(
+                crate::router::newstack::ClusterGlobals::compiled_defaults(),
+            )),
         ))));
 
         let (_, res) = cc
@@ -3126,7 +3125,6 @@ mod tests {
         use tidb_base::tls::TlsConnectionState;
         use tidb_server::driver_tidb::TiDBContext;
         use tidb_server::session_mgr::ServerSessionManager;
-        use tidb_session::{Dialect, Session};
         use tidb_sessionctx::session_mgr::SessionManager;
 
         struct StubDriver;
@@ -3146,10 +3144,9 @@ mod tests {
 
         let mgr = ServerSessionManager::new_standalone();
         let server = tidb_server::server::Server::new(Arc::new(StubDriver), Arc::clone(&mgr), None);
-        let mut se = Session::new(
-            Dialect::MySQL,
-            Box::new(crate::router::newstack::ClusterGlobals::compiled_defaults()),
-        );
+        let mut se = crate::router::newstack::new_test_session(Box::new(
+            crate::router::newstack::ClusterGlobals::compiled_defaults(),
+        ));
         se.vars_mut().connection_id = 55;
         se.vars_mut()
             .get_related_table_for_mdl()
@@ -3737,10 +3734,9 @@ mod tests {
         use tokio::io::AsyncWriteExt as _;
 
         // 1. Direct PocPreparedStatement check with single oversized chunk (bound_params stays None).
-        let mut session = tidb_session::Session::new(
-            tidb_session::Dialect::MySQL,
-            Box::new(crate::router::newstack::ClusterGlobals::compiled_defaults()),
-        );
+        let mut session = crate::router::newstack::new_test_session(Box::new(
+            crate::router::newstack::ClusterGlobals::compiled_defaults(),
+        ));
         session.load_common_global_variables_if_needed().unwrap();
         session.vars_mut().max_allowed_packet = 1024;
         let mut tidb_ctx = TiDBContext::from_session(session);

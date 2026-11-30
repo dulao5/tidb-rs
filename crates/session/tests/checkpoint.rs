@@ -8,10 +8,54 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_base::errors;
 use tidb_base::mysql::ServerStatusInTrans;
+use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+use tidb_kv::version::{Version, new_version};
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::stmtctx::new_stmt_ctx;
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
+use tidb_sessiontxn::sctx::{Oracle, TsFuture};
 use tidb_types::datum::new_int_datum;
+
+struct MockTestStore;
+
+impl Oracle for MockTestStore {
+    fn get_timestamp_async(&self, _: &str) -> TsFuture {
+        Box::pin(async { Ok(1) })
+    }
+    fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
+        Box::pin(async { Ok(1) })
+    }
+}
+
+impl Storage for MockTestStore {
+    fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+        Box::pin(async { Err(tidb_base::errors::new("unused")) })
+    }
+    fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+        unreachable!()
+    }
+    fn get_client(&self) -> Arc<dyn Client> {
+        unreachable!()
+    }
+    fn close(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn uuid(&self) -> String {
+        "mock".to_owned()
+    }
+    fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+        Box::pin(async { Ok(new_version(1)) })
+    }
+    fn name(&self) -> String {
+        "mock".to_owned()
+    }
+    fn describe(&self) -> String {
+        "mock".to_owned()
+    }
+    fn get_min_safe_ts(&self, _: &str) -> u64 {
+        0
+    }
+}
 
 struct Defaults;
 
@@ -33,7 +77,14 @@ impl GlobalVarAccessor for Defaults {
 }
 
 fn session() -> Session {
-    let mut s = Session::new(Dialect::MySQL, Box::new(Defaults));
+    let store = Arc::new(MockTestStore);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        store,
+    );
+    s.set_store_wired_for_test(false);
     // Some state left by earlier statements.
     s.vars_mut().last_found_rows = 3;
     s.vars()

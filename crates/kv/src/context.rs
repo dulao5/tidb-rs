@@ -27,6 +27,8 @@ pub struct Context {
     request_source: Option<RequestSource>,
     /// Session-level cancellation wakeup bound to `SqlKiller.signal`.
     kill_cancel: Option<KillCancel>,
+    /// `ctx.Value(oracles.ValidateReadTSForTidbSnapshot{}) != nil`.
+    validate_read_ts_for_tidb_snapshot: bool,
 }
 
 impl Context {
@@ -42,6 +44,7 @@ impl Context {
         Context {
             request_source: Some(source),
             kill_cancel: self.kill_cancel.clone(),
+            validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
         }
     }
 
@@ -51,6 +54,18 @@ impl Context {
         Context {
             request_source: self.request_source.clone(),
             kill_cancel: Some(cancel),
+            validate_read_ts_for_tidb_snapshot: self.validate_read_ts_for_tidb_snapshot,
+        }
+    }
+
+    /// `context.WithValue(ctx, oracles.ValidateReadTSForTidbSnapshot{}, struct{}{})`
+    /// (M-GOCTX).
+    // go-dep: github.com/tikv/client-go/v2/oracle/oracles.ValidateReadTSForTidbSnapshot L1 [M-GOCTX]
+    pub fn with_validate_read_ts_for_tidb_snapshot(&self, enabled: bool) -> Context {
+        Context {
+            request_source: self.request_source.clone(),
+            kill_cancel: self.kill_cancel.clone(),
+            validate_read_ts_for_tidb_snapshot: enabled,
         }
     }
 
@@ -64,6 +79,12 @@ impl Context {
     // glue: N3 §3.3 session cancellation propagation
     pub fn kill_cancel(&self) -> Option<&KillCancel> {
         self.kill_cancel.as_ref()
+    }
+
+    /// `ctx.Value(oracles.ValidateReadTSForTidbSnapshot{}) != nil` (M-GOCTX).
+    // glue: Go ctx.Value(ValidateReadTSForTidbSnapshot{}) reader (M-GOCTX)
+    pub fn validate_read_ts_for_tidb_snapshot(&self) -> bool {
+        self.validate_read_ts_for_tidb_snapshot
     }
 }
 

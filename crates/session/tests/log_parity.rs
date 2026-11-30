@@ -9,10 +9,86 @@ use std::sync::atomic::Ordering;
 
 use tidb_base::Error;
 use tidb_base::config::LogConfig;
+use tidb_kv::kv::{
+    Client, ClientSendOption, KvFuture, OptionValue, Request, Response, ResultSubset, Snapshot,
+    Storage, Transaction, TxnOption,
+};
+use tidb_kv::version::{Version, new_version};
 use tidb_log::sink::MemorySink;
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
 use tidb_sessionctx::variable::tidb_vars::ProcessGeneralLog;
+use tidb_sessiontxn::sctx::{Oracle, TsFuture};
+
+struct MockTestClient;
+
+impl Client for MockTestClient {
+    fn send(
+        &self,
+        _: &tidb_kv::Context,
+        _: &Request,
+        _: Option<OptionValue>,
+        _: &ClientSendOption,
+    ) -> Box<dyn Response> {
+        struct ErrResp;
+        impl Response for ErrResp {
+            fn next<'a>(
+                &'a mut self,
+                _: &'a tidb_kv::Context,
+            ) -> KvFuture<'a, Option<Box<dyn ResultSubset>>> {
+                Box::pin(async { Err(tidb_base::errors::new("unused")) })
+            }
+            fn close(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+        Box::new(ErrResp)
+    }
+    fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
+        false
+    }
+}
+
+struct MockTestStore;
+
+impl Oracle for MockTestStore {
+    fn get_timestamp_async(&self, _: &str) -> TsFuture {
+        Box::pin(async { Ok(1) })
+    }
+    fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
+        Box::pin(async { Ok(1) })
+    }
+}
+
+impl Storage for MockTestStore {
+    fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+        Box::pin(async { Err(tidb_base::errors::new("unused")) })
+    }
+    fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+        unreachable!()
+    }
+    fn get_client(&self) -> Arc<dyn Client> {
+        Arc::new(MockTestClient)
+    }
+    fn close(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn uuid(&self) -> String {
+        "mock".to_owned()
+    }
+    fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+        Box::pin(async { Ok(new_version(1)) })
+    }
+    fn name(&self) -> String {
+        "mock".to_owned()
+    }
+    fn describe(&self) -> String {
+        "mock".to_owned()
+    }
+    fn get_min_safe_ts(&self, _: &str) -> u64 {
+        0
+    }
+}
 
 struct Defaults;
 
@@ -69,7 +145,13 @@ async fn general_log_and_prepared_stmt_not_found_match_go_whole_line() {
     let general_log = Arc::clone(&general_sink);
     tidb_log::init_logger_with_sinks(&cfg, "", main_log, Some(general_log)).unwrap();
 
-    let mut s = Session::new(Dialect::MySQL, Box::new(Defaults));
+    let store = Arc::new(MockTestStore);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        store,
+    );
     s.vars_mut().connection_id = 7;
     s.vars_mut()
         .set_system_var("tidb_session_alias", "s1")

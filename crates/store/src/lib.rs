@@ -9,6 +9,9 @@
 pub mod copr;
 pub mod distsql;
 pub mod driver;
+#[cfg(feature = "etcd")]
+pub mod etcd;
+pub mod store;
 pub mod util;
 
 pub use driver::safepoint::SafePointCache;

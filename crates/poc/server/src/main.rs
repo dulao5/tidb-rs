@@ -676,18 +676,59 @@ fn main() {
             .map_err(|e| {
                 std::io::Error::other(format!("connect control-plane KV to PD {:?}: {e}", args.pd))
             })?;
-        // Data-plane KV client stays on ExecPool (`batch.rs` & data-plane RPCs), while its
-        // background StoreLiveness and GC safe-point checker run on ControlRuntime.
-        let kv = KvClient::connect_with_control(
-            args.pd.clone(),
-            args.tikv_connections,
-            Some(ctrl_handle.clone()),
-        )
-        .await
-        .map_err(|e| std::io::Error::other(format!("connect to PD {:?}: {e}", args.pd)))?
-        // The coprocessor client's workers run on the ExecPool (D07.2, N3 M-GO).
-        .with_exec_pool(pool.clone())
-        .map_err(|e| std::io::Error::other(format!("coprocessor client: {e}")))?;
+        // Register and open the canonical data-plane TiKV Storage driver via `store::register`
+        // + `store::new("tikv://...")` (Rule 11), preserving ExecPool, ControlRuntime, and
+        // shared SafePointCache isolation (#474 R-5).
+        let driver = tidb_store::driver::TiKVDriver::new().with_options([
+            tidb_store::driver::with_security(tidb_cfg.security.cluster_security()),
+            tidb_store::driver::with_tikv_connections(args.tikv_connections),
+            tidb_store::driver::with_exec_pool(pool.clone()),
+            tidb_store::driver::with_control_handle(ctrl_handle.clone()),
+            tidb_store::driver::with_shared_safe_point(std::sync::Arc::clone(
+                ctrl_kv.safe_point_cache(),
+            )),
+        ]);
+        tidb_store::store::register("tikv", std::sync::Arc::new(driver))
+            .map_err(|e| std::io::Error::other(format!("register tikv store driver: {e}")))?;
+        let store_path = if tidb_cfg.keyspace_name.is_empty() {
+            format!("tikv://{}", args.pd.join(","))
+        } else {
+            format!(
+                "tikv://{}?keyspaceName={}",
+                args.pd.join(","),
+                tidb_cfg.keyspace_name
+            )
+        };
+        let storage = tidb_store::store::new(&store_path)
+            .await
+            .map_err(|e| std::io::Error::other(format!("open tikv storage {store_path}: {e}")))?;
+        let data_store = storage
+            .into_any_arc()
+            .and_then(|any| any.downcast::<tidb_store::driver::TikvStore>().ok())
+            .ok_or_else(|| {
+                std::io::Error::other("registered tikv driver did not return TikvStore")
+            })?;
+        let data_store_for_fatal = std::sync::Arc::clone(&data_store);
+        let data_store_for_catchup = std::sync::Arc::clone(&data_store);
+        let data_store_for_shutdown = std::sync::Arc::clone(&data_store);
+        // Exercise `etcd::new_etcd_cli` (`PD GetMembers` discovery + `tls_config`) on
+        // ControlRuntime so tonic HTTP/2 I/O never touches ExecPool (#474 R-5).
+        let etcd_probe_store = std::sync::Arc::clone(&data_store);
+        let etcd_probe = ctrl_handle
+            .spawn(async move { tidb_store::etcd::new_etcd_cli(etcd_probe_store.as_ref()).await })
+            .await
+            .map_err(|e| std::io::Error::other(format!("etcd discovery task failed: {e}")))?;
+        match etcd_probe {
+            Ok(Some(etcd_cli)) => drop(etcd_cli),
+            Ok(None) => tidb_base::log_debug!("tikv store returned no etcd endpoints"),
+            Err(err) => tidb_base::log_warn!(
+                "etcd client check from tikv store backend failed",
+                "error" => &err,
+            ),
+        }
+        install_low_resolution_tso_hook(std::sync::Arc::downgrade(&data_store));
+        let kv = KvClient::from_driver_store(&data_store, pool.clone())
+            .map_err(|e| std::io::Error::other(format!("coprocessor client: {e}")))?;
         let kv_for_shutdown = kv.clone();
         let schema = SchemaCache::new(kv.clone());
         let ctrl_schema = SchemaCache::new(ctrl_kv.clone());
@@ -758,6 +799,7 @@ fn main() {
                         "stack" => bt.as_str(),
                     );
                     sys_vars.shutdown();
+                    let _ = data_store_for_fatal.close();
                     kv_for_shutdown.shutdown_liveness();
                     ctrl_kv.shutdown_liveness();
                     let _ = tidb_log::sync();
@@ -882,6 +924,20 @@ fn main() {
         )
         .await
         .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
+        // `Domain::init_domain_sys_vars` (inside `SchemaSync::start_on`) sets the process-wide
+        // callback to `PocStorage`; chain `data_store` behind it so both data-plane and
+        // control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`.
+        if sync.is_some() {
+            install_low_resolution_tso_hook(std::sync::Arc::downgrade(&data_store));
+            let tso_ms = tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if tso_ms > 0 {
+                let _ = tidb_kv::kv::Oracle::set_low_resolution_timestamp_update_interval(
+                    &data_store.get_oracle(),
+                    Duration::from_millis(u64::from(tso_ms)),
+                );
+            }
+        }
         let factory = Factory::new(Shared {
             kv,
             schema,
@@ -895,8 +951,7 @@ fn main() {
             server_version: config.server_version.clone(),
             tls_enabled,
         })
-        .with_new_stack(new_stack)
-        .map_err(std::io::Error::other)?
+        .with_new_stack_store(new_stack, std::sync::Arc::clone(&data_store))
         .with_sys_var_cache(std::sync::Arc::clone(sys_vars.cache()))
         .with_tidb_table(sys_vars.tidb_table())
         .with_session_manager(std::sync::Arc::clone(&session_mgr))
@@ -1056,6 +1111,7 @@ fn main() {
                 let srv_for_reload = std::sync::Arc::clone(&tidb_server);
                 let server_ready_for_cb = std::sync::Arc::clone(&server_ready);
                 let priv_sync_for_fatal = priv_sync.clone();
+                let data_store_for_fatal = std::sync::Arc::clone(&data_store_for_catchup);
                 let kv_for_fatal = kv_for_shutdown.clone();
                 let ctrl_kv_for_fatal = ctrl_kv.clone();
                 let ca_r = ssl_ca.clone();
@@ -1099,6 +1155,7 @@ fn main() {
                                 "stack" => bt.as_str(),
                             );
                             priv_sync_for_fatal.shutdown();
+                            let _ = data_store_for_fatal.close();
                             kv_for_fatal.shutdown_liveness();
                             ctrl_kv_for_fatal.shutdown_liveness();
                             let _ = tidb_log::sync();
@@ -1334,8 +1391,10 @@ fn main() {
             sync.shutdown().await;
             tidb_domain::infosync::clear_global_info_syncer();
         }
-        // Step 5 (async portion): stop StoreLiveness probes and drop control-plane clients
-        // before returning to the main thread to shut down `ControlRuntime` and `ExecPool`.
+        // Step 5 (async portion): stop StoreLiveness probes, remove from `mc.cache`, and drop
+        // data/control-plane clients before returning to the main thread to shut down
+        // `ControlRuntime` and `ExecPool`.
+        let _ = data_store_for_shutdown.close();
         kv_for_shutdown.shutdown_liveness();
         ctrl_kv.shutdown_liveness();
         drop(sync);
@@ -1343,6 +1402,7 @@ fn main() {
         drop(sys_vars);
         drop(ctrl_kv);
         drop(kv_for_shutdown);
+        drop(data_store_for_shutdown);
         // TODO(audit-plugin #448): Go calls plugin.Shutdown(context.Background()) here (cmd/tidb-server/main.go:926).
         serve_res
     });
@@ -1362,6 +1422,26 @@ fn main() {
         let _ = tidb_log::sync();
         std::process::exit(1);
     }
+}
+
+fn install_low_resolution_tso_hook(store: std::sync::Weak<tidb_store::driver::TikvStore>) {
+    let prev = tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval
+        .read()
+        .clone();
+    let cb: std::sync::Arc<dyn Fn(Duration) -> Result<(), tidb_base::Error> + Send + Sync> =
+        std::sync::Arc::new(move |interval: Duration| {
+            if let Some(prev) = &prev {
+                prev(interval)?;
+            }
+            if let Some(store) = store.upgrade() {
+                tidb_kv::kv::Oracle::set_low_resolution_timestamp_update_interval(
+                    &store.get_oracle(),
+                    interval,
+                )?;
+            }
+            Ok(())
+        });
+    *tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval.write() = Some(cb);
 }
 
 struct PocDomainHooks {

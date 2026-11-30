@@ -3,8 +3,6 @@
 //! Block D00.1 holds two functions of this file: `basicCtxType.String` and
 //! `ValidateSnapshotReadTS`. The `sessionctx.Context` interface itself is the session (N2 §3.1:
 //! `Session` owning `SessionVars`, `Arc<StmtCtx>` and the shared parts) and comes with D05.3.
-//! `ValidateSnapshotReadTS` needs `kv.Storage.GetOracle` (the oracle client, D07.1) and is
-//! exempted until then.
 
 // Constants keep their Go names (mapping rule M-GONAME).
 #![allow(non_upper_case_globals)]
@@ -178,5 +176,163 @@ pub fn apply_instance_plan_cache_limits() {
         if cur_soft != soft_limit || cur_hard != hard_limit {
             cache.set_limits(soft_limit, hard_limit);
         }
+    }
+}
+
+/// ValidateSnapshotReadTS strictly validates that readTS does not exceed the PD timestamp.
+/// For read requests to the storage, the check can be implicitly performed when sending the RPC request. So this
+/// function is only needed when it's not proper to delay the check to when RPC requests are being sent (e.g., `BEGIN`
+/// statements that don't make reading operation immediately).
+// go: ValidateSnapshotReadTS L1 [M-GOCTX]
+pub async fn validate_snapshot_read_ts(
+    ctx: &tidb_kv::Context,
+    store: &dyn tidb_kv::kv::Storage,
+    read_ts: u64,
+    is_stale_read: bool,
+) -> Result<(), tidb_base::Error> {
+    let Some(oracle) = store.get_oracle() else {
+        return Err(tidb_base::errors::new(
+            "cannot validate snapshot read TS: storage provides no oracle",
+        ));
+    };
+    oracle
+        .validate_read_ts(
+            ctx,
+            read_ts,
+            is_stale_read,
+            tidb_kv::txn_scope_var::GlobalTxnScope,
+        )
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    use tidb_kv::kv::{
+        Client, KvFuture, Oracle, Snapshot, Storage, Transaction, TsFuture, TxnOption,
+    };
+    use tidb_kv::version::Version;
+
+    use super::*;
+
+    fn poll_ready<F: Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("expected future to be ready synchronously"),
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingOracle {
+        calls: Mutex<Vec<(u64, bool, String, bool)>>,
+        fail: bool,
+    }
+
+    impl Oracle for RecordingOracle {
+        fn get_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
+            Box::pin(async { Ok(100) })
+        }
+        fn get_low_resolution_timestamp_async(&self, _txn_scope: &str) -> TsFuture {
+            Box::pin(async { Ok(100) })
+        }
+        fn validate_read_ts<'a>(
+            &'a self,
+            ctx: &'a tidb_kv::Context,
+            read_ts: u64,
+            is_stale_read: bool,
+            txn_scope: &'a str,
+        ) -> KvFuture<'a, ()> {
+            self.calls.lock().unwrap().push((
+                read_ts,
+                is_stale_read,
+                txn_scope.to_owned(),
+                ctx.validate_read_ts_for_tidb_snapshot(),
+            ));
+            let fail = self.fail;
+            Box::pin(async move {
+                if fail {
+                    Err(tidb_base::errors::new("future read ts"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    struct OracleStore(Option<Arc<dyn Oracle>>);
+
+    impl Storage for OracleStore {
+        fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            unimplemented!()
+        }
+        fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+            unimplemented!()
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            unimplemented!()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "oracle-store".to_owned()
+        }
+        fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+            unimplemented!()
+        }
+        fn name(&self) -> String {
+            "mock".to_owned()
+        }
+        fn describe(&self) -> String {
+            "mock".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+        fn get_oracle(&self) -> Option<Arc<dyn Oracle>> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn validate_snapshot_read_ts_forwards_to_oracle_and_rejects_missing_oracle() {
+        let oracle = Arc::new(RecordingOracle::default());
+        let store = OracleStore(Some(Arc::clone(&oracle) as Arc<dyn Oracle>));
+        let ctx = tidb_kv::Context::background().with_validate_read_ts_for_tidb_snapshot(true);
+
+        poll_ready(validate_snapshot_read_ts(&ctx, &store, 42, false)).unwrap();
+        poll_ready(validate_snapshot_read_ts(
+            &tidb_kv::Context::background(),
+            &store,
+            99,
+            true,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            *oracle.calls.lock().unwrap(),
+            vec![
+                (42, false, "global".to_owned(), true),
+                (99, true, "global".to_owned(), false),
+            ]
+        );
+
+        let failing_store = OracleStore(Some(Arc::new(RecordingOracle {
+            calls: Mutex::default(),
+            fail: true,
+        })));
+        let err =
+            poll_ready(validate_snapshot_read_ts(&ctx, &failing_store, 123, false)).unwrap_err();
+        assert!(err.to_string().contains("future read ts"), "{err}");
+
+        let no_oracle = OracleStore(None);
+        let err = poll_ready(validate_snapshot_read_ts(&ctx, &no_oracle, 123, false)).unwrap_err();
+        assert!(err.to_string().contains("no oracle"), "{err}");
     }
 }

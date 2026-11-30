@@ -141,6 +141,139 @@ mod tests {
         String::from_utf8(bytes).expect("hash_crypt output is ASCII")
     }
 
+    struct MockTestClient;
+
+    impl tidb_kv::kv::Client for MockTestClient {
+        fn send(
+            &self,
+            _: &tidb_kv::Context,
+            _: &tidb_kv::kv::Request,
+            _: Option<tidb_kv::kv::OptionValue>,
+            _: &tidb_kv::kv::ClientSendOption,
+        ) -> Box<dyn tidb_kv::kv::Response> {
+            struct ErrResp;
+            impl tidb_kv::kv::Response for ErrResp {
+                fn next<'a>(
+                    &'a mut self,
+                    _: &'a tidb_kv::Context,
+                ) -> tidb_kv::kv::KvFuture<'a, Option<Box<dyn tidb_kv::kv::ResultSubset>>>
+                {
+                    Box::pin(async { Err(tidb_base::errors::new("unused")) })
+                }
+                fn close(&mut self) -> Result<(), tidb_base::Error> {
+                    Ok(())
+                }
+            }
+            Box::new(ErrResp)
+        }
+        fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
+            false
+        }
+    }
+
+    struct MockTestSnapshot;
+
+    impl tidb_kv::kv::Getter for MockTestSnapshot {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a tidb_kv::Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+    }
+
+    impl tidb_kv::kv::Retriever for MockTestSnapshot {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+    }
+
+    impl tidb_kv::kv::BatchGetter for MockTestSnapshot {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [tidb_kv::Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, std::collections::HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>>
+        {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+    }
+
+    impl tidb_kv::kv::Snapshot for MockTestSnapshot {
+        fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
+    }
+
+    struct MockTestStore;
+
+    impl tidb_kv::kv::Oracle for MockTestStore {
+        fn get_timestamp_async(&self, _: &str) -> tidb_kv::kv::TsFuture {
+            Box::pin(async { Ok(1) })
+        }
+        fn get_low_resolution_timestamp_async(&self, _: &str) -> tidb_kv::kv::TsFuture {
+            Box::pin(async { Ok(1) })
+        }
+    }
+
+    impl tidb_kv::kv::Storage for MockTestStore {
+        fn begin<'a>(
+            &'a self,
+            _: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            Box::pin(async { Err(tidb_base::errors::new("unused")) })
+        }
+        fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            Arc::new(MockTestSnapshot)
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            Arc::new(MockTestClient)
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "mock".to_owned()
+        }
+        fn current_version<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            Box::pin(async { Ok(tidb_kv::version::new_version(1)) })
+        }
+        fn name(&self) -> String {
+            "mock".to_owned()
+        }
+        fn describe(&self) -> String {
+            "mock".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+    }
+
+    fn new_test_session() -> Session {
+        let store = Arc::new(MockTestStore);
+        Session::with_store(
+            Dialect::MySQL,
+            Box::new(TestGlobalAccessor),
+            Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+            store,
+        )
+    }
+
     struct TestDriver(
         Arc<PrivHandle>,
         Arc<tidb_infoschema::infoschema_v2::InfoSchemaV2>,
@@ -156,7 +289,7 @@ mod tests {
             _dbname: &str,
             tls_state: Option<Arc<TlsConnectionState>>,
         ) -> Result<Box<dyn QueryCtx>, tidb_base::Error> {
-            let mut se = Session::new(Dialect::MySQL, Box::new(TestGlobalAccessor));
+            let mut se = new_test_session();
             se.set_domain_info_schema(Arc::clone(&self.1));
             se.vars_mut().tls_connection_state = tls_state;
             se.set_collation(i32::from(collation))?;
@@ -1444,7 +1577,7 @@ mod tests {
             _dbname: &str,
             tls_state: Option<Arc<TlsConnectionState>>,
         ) -> Result<Box<dyn QueryCtx>, tidb_base::Error> {
-            let mut se = Session::new(Dialect::MySQL, Box::new(TestGlobalAccessor));
+            let mut se = new_test_session();
             se.set_domain_info_schema(Arc::clone(&self.0.1));
             se.vars_mut().tls_connection_state = tls_state;
             se.set_collation(i32::from(collation))?;

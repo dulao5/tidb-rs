@@ -52,7 +52,9 @@ use tidb_sessiontxn::{EnterNewTxnRequest, EnterNewTxnType};
 use tidb_types::datum::Datum;
 
 use crate::exec_result::{ExecStmtResult, RunningStmt};
-use crate::glue::{PhysicalPlanInfo, UnwiredStore};
+use crate::glue::PhysicalPlanInfo;
+#[cfg(test)]
+use crate::glue::unwired::UnwiredStore;
 use crate::tidb::finish_stmt;
 use crate::txn::{LazyTxn, TxnFuture};
 use crate::txnmanager::{Optimistic, Pessimistic, TxnManager, new_txn_manager};
@@ -102,8 +104,7 @@ pub struct SessCtx {
     /// The session variables: the only source of truth for session state (VS1 plan §4.1).
     pub vars: SessionVars,
     pub(crate) txn: LazyTxn,
-    /// Whether the store is a wired one (`with_store`): the stand-in [`UnwiredStore`] has no
-    /// client (the store driver's, D07.1), so the planning context gets none.
+    /// Whether the store is a wired one (`with_store`).
     pub(crate) store_wired: bool,
     /// `SessionVars.SQLKiller`: the shared part of N2 (`SessionShared`).
     pub(crate) killer: Arc<SqlKiller>,
@@ -769,41 +770,12 @@ impl SessCtx {
     // go: session.loadCommonGlobalVariablesIfNeeded L2 (domain.GetSessionCache through the accessor, D06.5 spec §8.2)
     #[allow(clippy::collapsible_if)] // Go's nested ifs
     fn load_common_global_variables_if_needed(&mut self) -> Result<(), Error> {
-        let vars = &mut self.vars;
         if self.common_global_loaded {
             return Ok(());
         }
         // log-skip: session.loadCommonGlobalVariablesIfNeeded:4154 bootstrap/upgrade Initing branch does not apply to new session
         self.common_global_loaded = true;
-
-        // Deep copy sessionvar cache
-        let session_cache = match vars.global_vars_accessor.session_cache() {
-            Some(cache) => cache?,
-            None => session_cache(vars)?,
-        };
-        for (var_name, var_val) in &session_cache {
-            if !vars.get_system_var(var_name).1 {
-                if let Err(err) = vars.set_system_var_with_relaxed_validation(var_name, var_val) {
-                    if tidb_sessionctx::variable::error::ErrUnknownSystemVar.equal(&err) {
-                        continue; // sessionCache is stale; sysvar has likely been unregistered
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        // when client set Capability Flags CLIENT_INTERACTIVE, init wait_timeout with interactive_timeout
-        //
-        // Not reachable on the new stack yet: nothing passes the handshake's capabilities to
-        // the new session (`set_client_capability` has no caller; the PoC's connection keeps
-        // them), so `client_capability` is 0 and `wait_timeout` keeps its global value.
-        if vars.client_capability & tidb_base::mysql::ClientInteractive > 0 {
-            // variable.InteractiveTimeout / variable.WaitTimeout
-            let (var_val, ok) = vars.get_system_var("interactive_timeout");
-            if ok {
-                vars.set_system_var("wait_timeout", &var_val)?;
-            }
-        }
-        Ok(())
+        load_common_global_variables(&mut self.vars)
     }
 
     /// The coprocessor client's per-session values (`tikv.Variables`, Go's
@@ -817,6 +789,38 @@ impl SessCtx {
             kill_cancel: Some(self.kill_cancel.clone()),
         }
     }
+}
+
+/// Copies the global values of the session variables from `vars.global_vars_accessor` into
+/// `vars`, running each variable's `SetSession` hook (used by `Session` and prototype
+/// `SessionVars` caches).
+// glue: shared core of Session::load_common_global_variables_if_needed
+#[allow(clippy::collapsible_if)] // Go's nested ifs
+pub fn load_common_global_variables(vars: &mut SessionVars) -> Result<(), Error> {
+    // Deep copy sessionvar cache
+    let session_cache = match vars.global_vars_accessor.session_cache() {
+        Some(cache) => cache?,
+        None => session_cache(vars)?,
+    };
+    for (var_name, var_val) in &session_cache {
+        if !vars.get_system_var(var_name).1 {
+            if let Err(err) = vars.set_system_var_with_relaxed_validation(var_name, var_val) {
+                if tidb_sessionctx::variable::error::ErrUnknownSystemVar.equal(&err) {
+                    continue; // sessionCache is stale; sysvar has likely been unregistered
+                }
+                return Err(err);
+            }
+        }
+    }
+    // when client set Capability Flags CLIENT_INTERACTIVE, init wait_timeout with interactive_timeout
+    if vars.client_capability & tidb_base::mysql::ClientInteractive > 0 {
+        // variable.InteractiveTimeout / variable.WaitTimeout
+        let (var_val, ok) = vars.get_system_var("interactive_timeout");
+        if ok {
+            vars.set_system_var("wait_timeout", &var_val)?;
+        }
+    }
+    Ok(())
 }
 
 /// `domain.GetDomain(s).GetSessionCache()` for an accessor that has no sysvar cache (the
@@ -1652,10 +1656,9 @@ pub fn sql_for_log(sql: &str) -> String {
 }
 
 impl Session {
-    /// A session with Go's default variables. `global` answers the global values of system
-    /// variables (Go's `GlobalVarAccessor`, the domain's sysvar cache). The store is
-    /// [`UnwiredStore`] until the store driver is wired (spec §1.2).
-    // glue: stand-in for createSession / CreateSession4Test (D05.3)
+    /// A test session with Go's default variables over an unwired test store.
+    // glue: test-only stand-in for createSession / CreateSession4Test (D05.3)
+    #[cfg(test)]
     pub fn new(dialect: Dialect, global: Box<dyn GlobalVarAccessor>) -> Session {
         let store = Arc::new(UnwiredStore);
         Session::build(
@@ -1676,6 +1679,13 @@ impl Session {
         oracle: Arc<dyn Oracle>,
     ) -> Session {
         Session::build(dialect, global, store, oracle, true)
+    }
+
+    /// Marks whether this session exposes a wired KV/coprocessor client (for downstream test mocks).
+    // glue: test-only helper for downstream crate tests simulating an unwired store
+    #[doc(hidden)]
+    pub fn set_store_wired_for_test(&mut self, wired: bool) {
+        self.core.sctx.store_wired = wired;
     }
 
     /// The session over `store` / `oracle`; `store_wired` tells whether the store has a client.

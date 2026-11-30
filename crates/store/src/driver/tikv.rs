@@ -20,8 +20,10 @@
 //! - `WithReturnCommitTS` fails as client-go fails when no commit TS is returned;
 //! - GC safe-point visibility (`SafePointCache::check_visibility`) is enforced on `Get`,
 //!   `BatchGet`, and every scan page RPC response (including empty pages);
-//! - `TiKVClientReadTimeout` is also enforced locally per attempt (`tokio::time::timeout`) on
-//!   `Get`, `BatchGet`, and every scan page / pair lock-resolution RPC;
+//! - `TiKVClientReadTimeout` is enforced locally per attempt (`tokio::time::timeout`) on
+//!   `Get`, `BatchGet`, and internal/control-plane scans (`RequestSourceInternal == true`,
+//!   keeping `#591` bounded retries). External/user-session scans follow client-go `scan.go`
+//!   with no local per-page timeout;
 //! - reads on one snapshot serialize on `inner` (scanners take an owned `KVScanner` and drop the
 //!   mutex before async RPCs); `u64::MAX` snapshots rebuild on every read without caching.
 
@@ -34,8 +36,7 @@ use std::time::Duration;
 
 use tidb_base::Error;
 use tidb_kv::context::RequestSource;
-use tidb_kv::kv::{BatchGetOption, GetOption, ValueEntry};
-use tidb_kv::option::ReplicaReadType;
+use tidb_kv::kv::{BatchGetOption, GetOption, KvFuture, Oracle, TsFuture, ValueEntry};
 use tidb_kv::{Context, Key};
 use tidb_runtime::KillCancel;
 use tikv_client::proto::{kvrpcpb, metapb};
@@ -69,6 +70,18 @@ pub enum Priority {
     Normal,
     Low,
     High,
+}
+
+/// client-go `kv.ReplicaReadType` (`client-go/kv/store_vars.go:58-70`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StoreReplicaReadType {
+    #[default]
+    Leader = 0,
+    Follower = 1,
+    Mixed = 2,
+    Learner = 3,
+    PreferLeader = 4,
 }
 
 /// client-go `tikv.KVStore`: the client-rust transaction client.
@@ -161,6 +174,36 @@ impl KVStore {
             store: self.clone(),
         }
     }
+
+    /// Cluster ID captured during the PD handshake (0 extra RPCs).
+    // go-l3: ADR-0008 client-go tikv KVStore.ClusterID / PD cluster ID
+    pub fn cluster_id(&self) -> u64 {
+        self.client.cluster_id()
+    }
+
+    /// Cached minimum safe TS for `txn_scope` (`CR-PR3` `SafeTsCache`).
+    // go-l3: ADR-0008 client-go tikv KVStore.GetMinSafeTS
+    pub fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+        self.client.get_min_safe_ts(txn_scope)
+    }
+
+    /// Refreshes per-store `safe_ts` values once (`StoreSafeTS`).
+    // go-l3: ADR-0008 client-go tikv KVStore.updateSafeTS
+    pub async fn update_safe_ts(&self) -> Result<(), TiKVError> {
+        self.client.update_safe_ts().await.map_err(TiKVError::from)
+    }
+
+    /// Enables or disables periodic background `SafeTsCache` refreshing.
+    // go-l3: ADR-0008 client-go SafeTsCache background refresh control
+    pub fn set_safe_ts_refresh_enabled(&self, enabled: bool) {
+        self.client.set_safe_ts_refresh_enabled(enabled);
+    }
+
+    /// Enables or disables periodic background `LowResolutionTs` refreshing.
+    // go-l3: ADR-0008 client-go LowResolutionTs background refresh control
+    pub fn set_low_resolution_ts_refresh_enabled(&self, enabled: bool) {
+        self.client.set_low_resolution_ts_refresh_enabled(enabled);
+    }
 }
 
 /// client-go `oracle.GlobalTxnScope`.
@@ -195,15 +238,121 @@ impl PdOracle {
         Ok(self.store.client.current_timestamp_async().await?.version())
     }
 
-    /// `GetLowResolutionTimestamp`: client-go keeps the last TSO, refreshed in the
-    /// background every `tidb_low_resolution_tso_update_interval`; client-rust has no such
-    /// cache, so a read with `tidb_low_resolution_tso = ON` cannot get Go's timestamp. The
-    /// variable is not in the router's synced set, so such a session never reaches the new
-    /// stack (VS1 plan §4.3 step 0); a caller that does gets this error, never a newer TSO.
-    // glue: client-go pdOracle.GetLowResolutionTimestamp (L3 boundary) needs the last TSO, blocked-by:D07.1 (client-rust keeps none)
-    pub async fn get_low_resolution_timestamp(&self, _txn_scope: &str) -> Result<u64, TiKVError> {
-        let why = "the low-resolution TSO of the PD oracle (client-rust keeps no last TSO)";
-        Err(TiKVError::Plain(tidb_base::blocked::blocked("D07.1", why)))
+    /// `GetLowResolutionTimestamp`: returns the cached low-resolution TSO (populated by recent
+    /// TSO fetches or opt-in background refresh), refreshing once if empty or older than 2 s.
+    /// Non-global `txn_scope` is rejected like Go (`pd.go:580`).
+    // go-l3: ADR-0008 client-go oracle/oracles pdOracle.GetLowResolutionTimestamp
+    pub async fn get_low_resolution_timestamp(&self, txn_scope: &str) -> Result<u64, TiKVError> {
+        if !txn_scope.is_empty() && txn_scope != GlobalTxnScope {
+            return Err(TiKVError::Plain(Error::plain(format!(
+                "get low resolution timestamp fail, invalid txnScope = {txn_scope}"
+            ))));
+        }
+        Ok(self
+            .store
+            .client
+            .low_resolution_ts_or_refresh()
+            .await?
+            .version())
+    }
+
+    /// `SetLowResolutionTimestampUpdateInterval`: updates the periodic refresh interval on
+    /// `LowResolutionTs` (`10ms..=60_000ms`), logging when the effective interval changes
+    /// (`client-go/oracle/oracles/pd.go:567`).
+    // go-l3: ADR-0008 client-go oracle/oracles pdOracle.SetLowResolutionTimestampUpdateInterval
+    pub fn set_low_resolution_timestamp_update_interval(
+        &self,
+        interval: Duration,
+    ) -> Result<(), TiKVError> {
+        let previous = self.store.client.low_resolution_ts_update_interval();
+        self.store
+            .client
+            .set_low_resolution_ts_update_interval(interval)?;
+        let new_interval = self.store.client.low_resolution_ts_update_interval();
+        if new_interval != previous {
+            tidb_base::log_info!(
+                "updated low resolution ts update interval",
+                "previous" => previous,
+                "new" => new_interval,
+                "prevAdaptiveUpdateInterval" => previous,
+                "adaptiveUpdateIntervalUpdated" => true,
+            );
+        }
+        Ok(())
+    }
+
+    /// `ValidateReadTS`: verifies `read_ts` does not exceed PD's latest allocated TSO
+    /// (`client-go/oracle/oracles/pd.go:667-714`), preserving `ErrFutureTSRead` /
+    /// `ErrLatestStaleRead` / out-of-range error strings verbatim.
+    // go-l3: ADR-0008 client-go oracle/oracles pdOracle.ValidateReadTS
+    pub async fn validate_read_ts(
+        &self,
+        ctx: &Context,
+        read_ts: u64,
+        is_stale_read: bool,
+        _txn_scope: &str,
+    ) -> Result<(), Error> {
+        if read_ts >= i64::MAX as u64 && read_ts < u64::MAX {
+            return Err(Error::plain(format!(
+                "MaxInt64 <= readTS < MaxUint64, readTS={read_ts}"
+            )));
+        }
+        if !ctx.validate_read_ts_for_tidb_snapshot() && !is_stale_read {
+            return Ok(());
+        }
+        self.store
+            .client
+            .validate_read_ts(read_ts, is_stale_read)
+            .await
+            .map_err(|e| Error::plain(e.to_string()))
+    }
+}
+
+impl Oracle for PdOracle {
+    // glue: dispatch (client-go pdOracle.GetTimestampAsync)
+    fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+        let oracle = self.clone();
+        let scope = txn_scope.to_owned();
+        Box::pin(async move {
+            oracle
+                .get_timestamp_async(&scope)
+                .await
+                .map_err(super::error::to_tidb_err)
+        })
+    }
+
+    // glue: dispatch (client-go pdOracle.GetLowResolutionTimestampAsync)
+    fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture {
+        let oracle = self.clone();
+        let scope = txn_scope.to_owned();
+        Box::pin(async move {
+            oracle
+                .get_low_resolution_timestamp(&scope)
+                .await
+                .map_err(super::error::to_tidb_err)
+        })
+    }
+
+    // glue: dispatch (client-go pdOracle.SetLowResolutionTimestampUpdateInterval)
+    fn set_low_resolution_timestamp_update_interval(
+        &self,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        PdOracle::set_low_resolution_timestamp_update_interval(self, interval)
+            .map_err(super::error::to_tidb_err)
+    }
+
+    // glue: dispatch (client-go pdOracle.ValidateReadTS)
+    fn validate_read_ts<'a>(
+        &'a self,
+        ctx: &'a Context,
+        read_ts: u64,
+        is_stale_read: bool,
+        txn_scope: &'a str,
+    ) -> KvFuture<'a, ()> {
+        Box::pin(async move {
+            PdOracle::validate_read_ts(self, ctx, read_ts, is_stale_read, txn_scope).await
+        })
     }
 }
 
@@ -393,7 +542,7 @@ struct SnapshotOptions {
     isolation_level: IsoLevel,
     priority: Priority,
     not_fill_cache: bool,
-    replica_read_type: ReplicaReadType,
+    replica_read_type: StoreReplicaReadType,
     sample_step: u32,
     task_id: u64,
     collect_runtime_stats: bool,
@@ -419,7 +568,7 @@ impl Default for SnapshotOptions {
             isolation_level: IsoLevel::SI,
             priority: Priority::Normal,
             not_fill_cache: false,
-            replica_read_type: tidb_kv::option::ReplicaReadLeader,
+            replica_read_type: StoreReplicaReadType::Leader,
             sample_step: 0,
             task_id: 0,
             collect_runtime_stats: false,
@@ -726,7 +875,11 @@ impl KVSnapshot {
         }
 
         let o = self.opts.lock().clone();
-        let read_timeout = (!o.read_timeout.is_zero()).then_some(o.read_timeout);
+        // Enforce local per-page `TiKVClientReadTimeout` ONLY for internal/control-plane meta scans
+        // (`MetaReadPolicy`, `#591`). User-session scans follow client-go `txnsnapshot/scan.go:265`
+        // with no local per-page timeout.
+        let read_timeout = (o.request_source.request_source_internal && !o.read_timeout.is_zero())
+            .then_some(o.read_timeout);
         let kill_cancel = ctx.kill_cancel().cloned().or(o.vars.kill_cancel);
         let range = BoundRange::new(
             std::ops::Bound::Included(tikv_client::Key::from(start.to_vec())),
@@ -742,8 +895,8 @@ impl KVSnapshot {
             o.scan_batch_size.min(u32::MAX as isize) as u32
         };
         // Match client-go `txnsnapshot/scan.go:265`: scans never set wire `max_execution_duration_ms`
-        // from `snapshot.read_timeout` (only `Get`/`BatchGet` do); `KVStreamScanner` still enforces
-        // `read_timeout` locally per page/pair attempt via `run_with_cancel_and_timeout`.
+        // from `snapshot.read_timeout` (only `Get`/`BatchGet` do); `KVStreamScanner` enforces local
+        // per-page `read_timeout` only on internal/meta scans (`#591`).
         let scan_opts = ScanOptions::default()
             .reverse(reverse)
             .batch_size(batch_size)
@@ -809,7 +962,7 @@ impl KVSnapshot {
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetReplicaRead
-    pub fn set_replica_read(&self, read_type: ReplicaReadType) {
+    pub fn set_replica_read(&self, read_type: StoreReplicaReadType) {
         self.opts.lock().replica_read_type = read_type;
     }
 
