@@ -28,6 +28,7 @@ use tidb_tablecodec::tablecodec as tc;
 use tidb_types::datum::{Datum, KindInt64, KindUint64};
 use tokio::sync::watch;
 
+use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
 use crate::syncer::wait_watch_true;
 use crate::upgrade_guard::validate_core_systable_schema;
 
@@ -103,11 +104,28 @@ impl MinJobIDRefresher {
         info_cache: &Arc<InfoCache>,
         exit_rx: &mut watch::Receiver<bool>,
     ) {
+        let default_policy = RwLock::new(MetaReadPolicy::default());
+        self.start_with_policy(store, info_cache, &default_policy, exit_rx)
+            .await;
+    }
+
+    /// Runs the background loop refreshing `min_job_id` under `Domain`'s live [`MetaReadPolicy`]
+    /// and `schema_lease`.
+    // glue: parameterized MinJobIDRefresher.Start carrying MetaReadPolicy
+    pub(crate) async fn start_with_policy(
+        &self,
+        store: &Arc<dyn Storage>,
+        info_cache: &Arc<InfoCache>,
+        policy: &RwLock<MetaReadPolicy>,
+        exit_rx: &mut watch::Receiver<bool>,
+    ) {
         loop {
             if *exit_rx.borrow() {
                 return;
             }
-            self.refresh(store.as_ref(), info_cache).await;
+            let cur_policy = policy.read().clone();
+            self.refresh_with_policy(store.as_ref(), info_cache, &cur_policy)
+                .await;
 
             let interval = *self.refresh_interval.read();
             tokio::select! {
@@ -122,8 +140,19 @@ impl MinJobIDRefresher {
     /// decreasing it when all jobs finish.
     // go: MinJobIDRefresher.refresh L1
     pub async fn refresh(&self, store: &dyn Storage, info_cache: &InfoCache) {
+        self.refresh_with_policy(store, info_cache, &MetaReadPolicy::default())
+            .await;
+    }
+
+    // glue: parameterized MinJobIDRefresher.refresh carrying MetaReadPolicy (single attempt, matching Go min_job_id.go; next loop tick retries)
+    async fn refresh_with_policy(
+        &self,
+        store: &dyn Storage,
+        info_cache: &InfoCache,
+        policy: &MetaReadPolicy,
+    ) {
         let curr_min_id = self.curr_min_job_id.load(Ordering::SeqCst);
-        match get_min_job_id(store, info_cache, curr_min_id).await {
+        match get_min_job_id_with_policy(store, info_cache, curr_min_id, policy).await {
             Err(err) => {
                 tidb_base::log_info!("get min job ID failed", "error" => &err);
             }
@@ -144,6 +173,22 @@ pub async fn get_min_job_id(
     info_cache: &InfoCache,
     prev_min_job_id: i64,
 ) -> Result<i64, Error> {
+    get_min_job_id_with_policy(
+        store,
+        info_cache,
+        prev_min_job_id,
+        &MetaReadPolicy::default(),
+    )
+    .await
+}
+
+// glue: parameterized single-attempt get_min_job_id enforcing PriorityHigh, InternalTxnMeta, and Probe timeout (next loop tick retries)
+async fn get_min_job_id_with_policy(
+    store: &dyn Storage,
+    info_cache: &InfoCache,
+    prev_min_job_id: i64,
+    policy: &MetaReadPolicy,
+) -> Result<i64, Error> {
     let is = info_cache
         .get_latest()
         .ok_or_else(|| tidb_base::errors::new("infoschema is not initialized"))?;
@@ -163,7 +208,11 @@ pub async fn get_min_job_id(
 
     let ver = store.current_version(GlobalTxnScope).await?;
     let snap = store.get_snapshot(ver);
-    snap.set_option(tidb_kv::option::TiKVClientReadTimeout, Box::new(3000u64));
+    policy.apply_snapshot_options(
+        snap.as_ref(),
+        MetaReadTier::Probe,
+        tidb_kv::option::InternalTxnMeta,
+    );
 
     if tbl.pk_is_handle && !tbl.is_common_handle {
         let start =
@@ -216,12 +265,16 @@ pub async fn get_min_job_id(
 /// Scans `mysql.tidb_mdl_info` at a fresh TSO via `tidb-tablecodec`, seeking `job_id >= min_job_id`
 /// and keeping rows whose `version <= domain_schema_ver` (`SELECT job_id, version, table_ids
 /// FROM mysql.tidb_mdl_info WHERE job_id >= min_job_id AND version <= domain_schema_ver`).
+///
+/// Single attempt with `PriorityHigh`, `InternalTxnMeta`, and `Probe` timeout (matching Go
+/// `domain.go:1039-1042` so a failing MDL read never stalls `load_schema_in_loop`).
 // glue: read-only mysql.tidb_mdl_info scan for Domain::refresh_mdl_check_table_info
 pub(crate) async fn read_mdl_check_table_info(
     store: &dyn Storage,
     is: &InfoSchemaV2,
     min_job_id: i64,
     domain_schema_ver: i64,
+    policy: &MetaReadPolicy,
 ) -> Result<MdlCheckTableInfo, Error> {
     let tbl_ref = is
         .table_by_name(
@@ -234,7 +287,11 @@ pub(crate) async fn read_mdl_check_table_info(
 
     let ver = store.current_version(GlobalTxnScope).await?;
     let snap: Arc<dyn Snapshot> = store.get_snapshot(ver);
-    snap.set_option(tidb_kv::option::TiKVClientReadTimeout, Box::new(3000u64));
+    policy.apply_snapshot_options(
+        snap.as_ref(),
+        MetaReadTier::Probe,
+        tidb_kv::option::InternalTxnMeta,
+    );
 
     // Validate live KV metadata for `mysql.tidb_mdl_info` under strict JSON decoding when
     // `mysql` metadata exists in `snap`, distinguishing transient KV errors from schema/JSON

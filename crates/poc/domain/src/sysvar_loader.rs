@@ -5,12 +5,12 @@
 //! etcd watch event of `/tidb/sysvars` (the key a `SET GLOBAL` on any instance puts) and
 //! every 30 s, and every new session copies the session values from it
 //! (`loadCommonGlobalVariablesIfNeeded`). Here the cache is tidb-systable's ported
-//! [`SysVarCache`], the loop is the ported [`load_sys_var_cache_loop`] (run on a thread of
-//! its own, because it blocks between events), and this module supplies its I/O:
+//! [`SysVarCache`], driven asynchronously directly on the control-plane runtime
+//! (`ControlRuntime`), and this module supplies its I/O:
 //!
 //! - `fetchTableValues`: the records of `mysql.global_variables` scanned at a fresh TSO and
 //!   decoded ([`decode_global_variables`]);
-//! - the etcd watch: a task on the runtime forwards each watch event to the loop and
+//! - the etcd watch: a task on `ControlRuntime` forwards each watch event to the loop and
 //!   reports a closed watch, then watches again by itself.
 //!
 //! Differences from Go (D06.5 spec §8.4):
@@ -28,35 +28,35 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 use etcd_client::{Client as EtcdClient, ConnectOptions};
+use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
-use poc_kv::KvClient;
+use poc_kv::{KvClient, ReadOptions};
 use tidb_base::Error;
 use tidb_base::incompatible_metadata::bare_msg;
 use tidb_domain::{
-    BootstrapSource, SystableSource, UpgradeGuard, classify_systable_error,
-    extract_core_systable_from_error,
+    BootstrapSource, DEFAULT_SCHEMA_LEASE, MetaReadPolicy, SystableSource, UpgradeGuard,
+    classify_systable_error, extract_core_systable_from_error,
 };
-use tidb_systable::session_io::{
-    LoopEvent, SYS_VAR_CACHE_KEY, SYS_VAR_CACHE_PERIOD, load_sys_var_cache_loop,
-};
+use tidb_systable::session_io::{LoopEvent, SYS_VAR_CACHE_KEY, SYS_VAR_CACHE_PERIOD};
 use tidb_systable::sysvar_cache::{SysVarCache, decode_global_variables};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
 
 use crate::privilege_loader::{
-    load_mysql_table_infos_filtered, scan_table_records, table_has_any_record,
+    PrivilegeKvBackend, is_retryable_poc_error, load_mysql_table_infos_filtered_with_options,
+    scan_table_records_with_options, table_has_any_record_with_options,
 };
-use crate::systable_io::EtcdNotifier;
 
 /// Timeout of connecting to etcd and of creating the watch.
 const ETCD_OP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest wait between two attempts to watch etcd.
 const MAX_WATCH_BACKOFF: Duration = Duration::from_secs(30);
 
-/// `fetchTableValues` as the loop calls it (blocking).
-type Fetch = Box<dyn FnMut() -> Result<HashMap<String, String>, Error> + Send>;
+/// Async `fetchTableValues` executed directly on `ControlRuntime`.
+type Fetch = Box<dyn FnMut() -> BoxFuture<'static, Result<HashMap<String, String>, Error>> + Send>;
 
 /// MDL cluster state read at the same TSO as `mysql.global_variables`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,12 +97,12 @@ struct Inner {
     /// Optional callback invoked after every successful rebuild.
     on_rebuild: Arc<Mutex<Option<OnRebuildCallback>>>,
     /// Wakes the loop (watch events come from the watch task's clone; `Exit` from here).
-    events: Mutex<Sender<LoopEvent>>,
-    /// Stops the watch task.
+    events: Mutex<UnboundedSender<LoopEvent>>,
+    /// Stops both the main loop and watch tasks.
     stop: tokio::sync::watch::Sender<bool>,
-    /// The loop's thread (joined only by tests).
+    /// Main loop task running on `ControlRuntime` (`tidb-rs-ctrl`).
     #[cfg_attr(not(test), allow(dead_code))]
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for Inner {
@@ -114,38 +114,49 @@ impl Drop for Inner {
 }
 
 impl SysVarSync {
-    /// Starts the loop on a thread of its own with optional D06.5 Part 2d [`UpgradeGuard`], and
-    /// with PD endpoints watches `/tidb/sysvars` explicitly on `ctrl_handle` (`#474 R-5`,
-    /// `#542 Part 4`). Returns at once; the first rebuild runs on the loop's thread using
-    /// `ctrl_handle` for all KV/etcd I/O.
-    // glue: the read-only node's start of Domain.LoadSysVarCacheLoop (D06.5 spec §8.1)
+    /// Starts the loop directly on `ctrl_handle` (`ControlRuntime`, `tidb-rs-ctrl`) with optional
+    /// D06.5 Part 2d [`UpgradeGuard`], and with PD endpoints watches `/tidb/sysvars` explicitly on
+    /// `ctrl_handle`. Returns at once; the first rebuild runs asynchronously on `ctrl_handle`.
+    // glue: the read-only node's start of Domain.LoadSysVarCacheLoop (D06.5 spec §8.1, ControlRuntime isolated)
     pub fn start_with_guard(
         kv: KvClient,
         pd_endpoints: Vec<String>,
         ctrl_handle: tokio::runtime::Handle,
         upgrade_guard: Option<Arc<UpgradeGuard>>,
     ) -> SysVarSync {
-        let fetch_rt = ctrl_handle.clone();
         let tidb_table = Arc::new(RwLock::new(HashMap::new()));
         let tidb_writer = Arc::clone(&tidb_table);
         let mdl_state = Arc::new(Mutex::new(MdlClusterState::default()));
         let mdl_writer = Arc::clone(&mdl_state);
+        let policy = MetaReadPolicy::default();
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let fetch_stop = stop.clone();
         let fetch: Fetch = Box::new(move || {
-            let (globals, tidb, mdl) = fetch_rt.block_on(fetch_cluster_sysvar_state(&kv))?;
-            *tidb_writer.write() = tidb;
-            *mdl_writer.lock() = mdl;
-            Ok(globals)
+            let kv = kv.clone();
+            let tidb_writer = Arc::clone(&tidb_writer);
+            let mdl_writer = Arc::clone(&mdl_writer);
+            let policy = policy.clone();
+            let mut stop_rx = fetch_stop.subscribe();
+            Box::pin(async move {
+                let (globals, tidb, mdl) = fetch_cluster_sysvar_state_with_backend(
+                    &kv,
+                    &policy,
+                    DEFAULT_SCHEMA_LEASE,
+                    Some(&mut stop_rx),
+                )
+                .await?;
+                *tidb_writer.write() = tidb;
+                *mdl_writer.lock() = mdl;
+                Ok(globals)
+            })
         });
-        let notifier = EtcdNotifier {
-            etcd: None,
-            rt: ctrl_handle.clone(),
-        };
-        let (sync, events) = SysVarSync::start_with_tables_and_guard(
+        let (sync, events) = Self::start_with_tables_and_guard(
             fetch,
             tidb_table,
             mdl_state,
-            notifier,
             SYS_VAR_CACHE_PERIOD,
+            &ctrl_handle,
+            stop,
             upgrade_guard,
         );
         if !pd_endpoints.is_empty() {
@@ -156,21 +167,23 @@ impl SysVarSync {
         sync
     }
 
-    /// The loop over `fetch`, waking every `period` without an event; returns the handle
-    /// and a sender of loop events (the watch's).
-    // glue: the loop's thread and its event channel (D06.5 spec §8.1)
+    /// The async loop over `fetch`, waking every `period` without an event; returns the handle
+    /// and a sender of loop events.
+    // glue: the loop's ControlRuntime task and its event channel (D06.5 spec §8.1)
     #[cfg(test)]
     fn start_with(
         fetch: Fetch,
-        notifier: EtcdNotifier,
+        ctrl_handle: &tokio::runtime::Handle,
         period: Duration,
-    ) -> (SysVarSync, Sender<LoopEvent>) {
+    ) -> (SysVarSync, UnboundedSender<LoopEvent>) {
+        let (stop, _) = tokio::sync::watch::channel(false);
         Self::start_with_tables_and_guard(
             fetch,
             Arc::new(RwLock::new(HashMap::new())),
             Arc::new(Mutex::new(MdlClusterState::default())),
-            notifier,
             period,
+            ctrl_handle,
+            stop,
             None,
         )
     }
@@ -179,42 +192,41 @@ impl SysVarSync {
         fetch: Fetch,
         tidb_table: Arc<RwLock<HashMap<String, String>>>,
         mdl_state: Arc<Mutex<MdlClusterState>>,
-        notifier: EtcdNotifier,
         period: Duration,
+        ctrl_handle: &tokio::runtime::Handle,
+        stop: tokio::sync::watch::Sender<bool>,
         upgrade_guard: Option<Arc<UpgradeGuard>>,
-    ) -> (SysVarSync, Sender<LoopEvent>) {
+    ) -> (SysVarSync, UnboundedSender<LoopEvent>) {
         let cache = Arc::new(SysVarCache::new());
         let loaded = Arc::new(AtomicBool::new(false));
         let first_attempt_done = Arc::new(AtomicBool::new(false));
         let first_attempt_notify = Arc::new(tokio::sync::Notify::new());
         let on_rebuild: Arc<Mutex<Option<OnRebuildCallback>>> = Arc::new(Mutex::new(None));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (stop, _) = tokio::sync::watch::channel(false);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let loop_cache = Arc::clone(&cache);
         let loop_tidb_table = Arc::clone(&tidb_table);
         let loop_loaded = Arc::clone(&loaded);
         let loop_first_done = Arc::clone(&first_attempt_done);
         let loop_first_notify = Arc::clone(&first_attempt_notify);
         let loop_on_rebuild = Arc::clone(&on_rebuild);
-        let thread = std::thread::Builder::new()
-            .name("sysvar-cache".to_owned())
-            .spawn(move || {
-                run(
-                    &loop_cache,
-                    fetch,
-                    &loop_tidb_table,
-                    &mdl_state,
-                    &rx,
-                    period,
-                    &notifier,
-                    &loop_loaded,
-                    &loop_first_done,
-                    &loop_first_notify,
-                    &loop_on_rebuild,
-                    upgrade_guard.as_deref(),
-                )
-            })
-            .expect("spawn the sysvar cache thread");
+        let stop_rx = stop.subscribe();
+        let task = ctrl_handle.spawn(async move {
+            run_async(
+                loop_cache,
+                fetch,
+                loop_tidb_table,
+                mdl_state,
+                rx,
+                stop_rx,
+                period,
+                loop_loaded,
+                loop_first_done,
+                loop_first_notify,
+                loop_on_rebuild,
+                upgrade_guard,
+            )
+            .await
+        });
         let sync = SysVarSync {
             inner: Arc::new(Inner {
                 cache,
@@ -225,7 +237,7 @@ impl SysVarSync {
                 on_rebuild,
                 events: Mutex::new(tx.clone()),
                 stop,
-                thread: Mutex::new(Some(thread)),
+                task: Mutex::new(Some(task)),
             }),
         };
         (sync, tx)
@@ -277,30 +289,34 @@ impl SysVarSync {
     }
 }
 
-/// The loop's thread: Go's `LoadSysVarCacheLoop` (the ported [`load_sys_var_cache_loop`])
-/// with the rebuild over `fetch`. Go returns the first rebuild's error to the bootstrap,
-/// which stops the server; here the node keeps running with the cache unbuilt (new
-/// sessions stay on the PoC) and the loop starts again at the next event (D06.5 spec §8.3).
-// glue: the loop's I/O (events from the channel, the 30 s timer, sleeping) and its restart after a failed first rebuild
+async fn wait_stop_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Async sysvar refresh task running directly on `ControlRuntime` (`Domain.LoadSysVarCacheLoop`):
+/// rebuilds at startup, on every etcd `/tidb/sysvars` watch event, and every 30 s until
+/// shutdown. A failed initial rebuild leaves `SysVarCache` unbuilt (so new sessions fall back
+/// until healthy) and retries on subsequent events without blocking any OS thread.
+// glue: async ControlRuntime loop replacing standalone sysvar-cache OS thread
 #[allow(clippy::too_many_arguments)]
-fn run(
-    cache: &SysVarCache,
+async fn run_async(
+    cache: Arc<SysVarCache>,
     mut fetch: Fetch,
-    tidb_table: &RwLock<HashMap<String, String>>,
-    mdl_state: &Mutex<MdlClusterState>,
-    rx: &Receiver<LoopEvent>,
+    tidb_table: Arc<RwLock<HashMap<String, String>>>,
+    mdl_state: Arc<Mutex<MdlClusterState>>,
+    mut rx: UnboundedReceiver<LoopEvent>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
     period: Duration,
-    notifier: &EtcdNotifier,
-    loaded: &AtomicBool,
-    first_attempt_done: &AtomicBool,
-    first_attempt_notify: &tokio::sync::Notify,
-    on_rebuild: &Mutex<Option<OnRebuildCallback>>,
-    upgrade_guard: Option<&UpgradeGuard>,
+    loaded: Arc<AtomicBool>,
+    first_attempt_done: Arc<AtomicBool>,
+    first_attempt_notify: Arc<tokio::sync::Notify>,
+    on_rebuild: Arc<Mutex<Option<OnRebuildCallback>>>,
+    upgrade_guard: Option<Arc<UpgradeGuard>>,
 ) {
-    // Go's rebuildSysVarCache(ctx) on the loop's session; no hook session: no SetGlobal hook
-    // runs (D06.5 spec §8.4). The first success is logged once (after a failed start it
-    // ends the time in which new sessions stay on the PoC).
-    // `tidbrs_sysvar_cache_loaded` is 0 until then.
     let mut built = false;
     tidb_metrics::sysvar_cache_loaded(false);
     let signal_first_attempt = || {
@@ -308,49 +324,49 @@ fn run(
             first_attempt_notify.notify_waiters();
         }
     };
-    let mut rebuild = || {
-        // Sync `tidb_enable_metadata_lock` into `EnableMDL` BEFORE publishing the new
-        // `SysVarCache` snapshot, and pin the cached `tidb_enable_metadata_lock` entry to the
-        // effective live `EnableMDL` value (matching Go `sysvar.go:1520` `GetGlobal -> EnableMDL.Load()`).
-        // When a switch is refused due to running DDL jobs, `@@GLOBAL.tidb_enable_metadata_lock`
-        // and `SHOW GLOBAL VARIABLES` continue reporting the node's active mode instead of leaking
-        // the unapplied `mysql.global_variables` row.
+    let mut rebuild = async || {
         let is_initial = !built;
-        let mut fetch_with_mdl = || -> Result<HashMap<String, String>, tidb_base::Error> {
-            let mut rows = fetch()?;
-            let mdl_snapshot = *mdl_state.lock();
-            let desired_mdl = rows.get("tidb_enable_metadata_lock").map_or(
-                tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL,
-                |v| tidb_sessionctx::variable::varsutil::tidb_opt_on(v),
-            );
-            let effective_mdl = sync_enable_mdl(is_initial, desired_mdl, mdl_snapshot);
-            rows.insert(
-                "tidb_enable_metadata_lock".to_owned(),
-                tidb_sessionctx::variable::varsutil::bool_to_on_off(effective_mdl).to_owned(),
-            );
-            Ok(rows)
-        };
-        let res = cache.rebuild(None, &mut fetch_with_mdl);
-        if let Err(e) = res {
-            if let Some(guard) = upgrade_guard {
-                let msg = bare_msg(&e);
-                let tbl_opt = extract_core_systable_from_error(&msg);
-                if let Some(tbl_name) = tbl_opt
-                    && let Some(sys_err) = classify_systable_error("mysql", tbl_name, &e)
-                {
-                    guard.trigger_systable_refusal_error(
-                        SystableSource::SysVar,
-                        Some(tbl_name),
-                        0,
-                        0,
-                        &sys_err,
-                    );
+        let mut rows = match fetch().await {
+            Ok(rows) => rows,
+            Err(e) => {
+                if let Some(guard) = upgrade_guard.as_deref() {
+                    let msg = bare_msg(&e);
+                    let tbl_opt = extract_core_systable_from_error(&msg);
+                    if let Some(tbl_name) = tbl_opt
+                        && let Some(sys_err) = classify_systable_error("mysql", tbl_name, &e)
+                    {
+                        guard.trigger_systable_refusal_error(
+                            SystableSource::SysVar,
+                            Some(tbl_name),
+                            0,
+                            0,
+                            &sys_err,
+                        );
+                    }
                 }
+                signal_first_attempt();
+                return Err(e);
             }
+        };
+        let mdl_snapshot = *mdl_state.lock();
+        let desired_mdl = rows.get("tidb_enable_metadata_lock").map_or(
+            tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL,
+            |v| tidb_sessionctx::variable::varsutil::tidb_opt_on(v),
+        );
+        let effective_mdl = sync_enable_mdl(is_initial, desired_mdl, mdl_snapshot);
+        rows.insert(
+            "tidb_enable_metadata_lock".to_owned(),
+            tidb_sessionctx::variable::varsutil::bool_to_on_off(effective_mdl).to_owned(),
+        );
+        let mut once = Some(rows);
+        let res = cache.rebuild(None, &mut || {
+            Ok(once.take().expect("SysVarCache::rebuild calls fetch once"))
+        });
+        if let Err(e) = res {
             signal_first_attempt();
             return Err(e);
         }
-        if let Some(guard) = upgrade_guard {
+        if let Some(guard) = upgrade_guard.as_deref() {
             if let Some(ver) = tidb_table.read().get("tidb_server_version").cloned() {
                 guard.observe_bootstrap_version_for(BootstrapSource::SysVarLoader, &ver);
             }
@@ -361,7 +377,7 @@ fn run(
         tidb_sessionctx::variable::session::sync_readonly_memory_globals(|name| {
             cache.global_var(name).ok()
         });
-        let gc_max_wait_secs = crate::min_start_ts::gc_max_wait_time_secs(Some(cache));
+        let gc_max_wait_secs = crate::min_start_ts::gc_max_wait_time_secs(Some(&cache));
         tidb_sessionctx::variable::tidb_vars::GCMaxWaitTime
             .store(gc_max_wait_secs, Ordering::SeqCst);
         let require_tls = cache
@@ -375,7 +391,7 @@ fn run(
         loaded.store(true, Ordering::SeqCst);
         let cb = on_rebuild.lock().as_ref().map(Arc::clone);
         if let Some(cb) = cb {
-            cb(cache);
+            cb(&cache);
         }
         signal_first_attempt();
         if !std::mem::replace(&mut built, true) {
@@ -384,25 +400,27 @@ fn run(
         }
         Ok(())
     };
-    let mut next = || {
-        let event = match rx.recv_timeout(period) {
-            Ok(event) => event,
-            Err(RecvTimeoutError::Timeout) => LoopEvent::Tick,
-            Err(RecvTimeoutError::Disconnected) => LoopEvent::Exit,
+
+    let next_event = async |rx: &mut UnboundedReceiver<LoopEvent>,
+                            stop_rx: &mut tokio::sync::watch::Receiver<bool>| {
+        if *stop_rx.borrow() {
+            return LoopEvent::Exit;
+        }
+        let event = tokio::select! {
+            biased;
+            _ = wait_stop_true(stop_rx) => LoopEvent::Exit,
+            ev = rx.recv() => ev.unwrap_or(LoopEvent::Exit),
+            _ = tokio::time::sleep(period) => LoopEvent::Tick,
         };
-        // Go logs this after its select for a watch event and for the timer alike
-        // (`domain.go` line 2084).
         if matches!(event, LoopEvent::Watch | LoopEvent::Tick) {
             tidb_base::log_debug!("Rebuilding sysvar cache from etcd watch event.");
         }
         event
     };
-    // The watch task watches again by itself after it reported a closed watch.
-    let mut rewatch = || {};
-    let mut sleep = std::thread::sleep;
+
     let mut warned = false;
     loop {
-        match load_sys_var_cache_loop(&mut rebuild, &mut next, &mut rewatch, &mut sleep, notifier) {
+        match rebuild().await {
             Ok(()) => break,
             Err(e) => {
                 // Logged once, not at every retry (maintainer decision on #521).
@@ -412,10 +430,40 @@ fn run(
                         "error" => &e,
                     );
                 }
-                if next() == LoopEvent::Exit {
-                    break;
+                if next_event(&mut rx, &mut stop_rx).await == LoopEvent::Exit {
+                    tidb_base::log_info!("LoadSysVarCacheLoop exited.");
+                    return;
                 }
             }
+        }
+    }
+
+    let mut count: u64 = 0;
+    loop {
+        match next_event(&mut rx, &mut stop_rx).await {
+            LoopEvent::Exit => break,
+            LoopEvent::WatchClosed => {
+                count += 1;
+                if count > 10 {
+                    let cancelled = tokio::select! {
+                        biased;
+                        _ = wait_stop_true(&mut stop_rx) => true,
+                        _ = tokio::time::sleep(Duration::from_secs(count)) => false,
+                    };
+                    if cancelled {
+                        break;
+                    }
+                }
+                if let Err(e) = rebuild().await {
+                    tidb_base::log_warn!("LoadSysVarCacheLoop failed", "error" => &e);
+                }
+                continue;
+            }
+            LoopEvent::Watch | LoopEvent::Tick => {}
+        }
+        count = 0;
+        if let Err(e) = rebuild().await {
+            tidb_base::log_warn!("LoadSysVarCacheLoop failed", "error" => &e);
         }
     }
     tidb_base::log_info!("LoadSysVarCacheLoop exited.");
@@ -483,11 +531,38 @@ fn into_base_error(e: crate::Error) -> tidb_base::Error {
     }
 }
 
+pub(crate) trait SysVarKvBackend: PrivilegeKvBackend {
+    fn get_with_options(
+        &self,
+        ts: u64,
+        key: Vec<u8>,
+        options: &ReadOptions,
+    ) -> BoxFuture<'_, crate::Result<Option<Vec<u8>>>>;
+}
+
+impl SysVarKvBackend for KvClient {
+    fn get_with_options(
+        &self,
+        ts: u64,
+        key: Vec<u8>,
+        options: &ReadOptions,
+    ) -> BoxFuture<'_, crate::Result<Option<Vec<u8>>>> {
+        let kv = self.clone();
+        let opts = options.clone();
+        Box::pin(async move { Ok(kv.snapshot_with_options(ts, opts).get(key).await?) })
+    }
+}
+
 /// Scans `mysql.global_variables`, `mysql.tidb` (`tidb_gc_*`), the meta `mMetaDataLock` key,
-/// and checks whether `mysql.tidb_ddl_job` has any running DDL jobs — all at a single fresh TSO.
+/// and checks whether `mysql.tidb_ddl_job` has any running DDL jobs — all at a single fresh TSO,
+/// tagged with `PriorityHigh`, internal `RequestSource`, tiered read timeouts, and bounded retry
+/// inside `schema_lease`.
 // glue: the scan behind Domain.fetchTableValues, mysql.tidb reads, InitMDLVariable meta read, and SwitchMDL job check
-async fn fetch_cluster_sysvar_state(
-    kv: &KvClient,
+async fn fetch_cluster_sysvar_state_with_backend(
+    kv: &dyn SysVarKvBackend,
+    policy: &MetaReadPolicy,
+    schema_lease: Duration,
+    exit_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) -> Result<
     (
         HashMap<String, String>,
@@ -496,59 +571,78 @@ async fn fetch_cluster_sysvar_state(
     ),
     Error,
 > {
-    let ts = kv
-        .current_ts()
+    let sysvar_probe_opts = ReadOptions::internal_control(
+        tidb_kv::option::InternalTxnSysVar,
+        Some(policy.probe_timeout),
+    );
+    let sysvar_data_opts = ReadOptions::internal_control(
+        tidb_kv::option::InternalTxnSysVar,
+        Some(policy.full_load_timeout),
+    );
+    let mdl_meta_opts = ReadOptions::internal_meta(Some(policy.probe_timeout));
+
+    policy
+        .retry_budgeted(schema_lease, exit_rx, is_retryable_poc_error, || async {
+            let ts = kv.current_ts().await?;
+            let tables = load_mysql_table_infos_filtered_with_options(
+                kv,
+                ts,
+                &["global_variables", "tidb", "tidb_ddl_job"],
+                &sysvar_probe_opts,
+            )
+            .await?;
+            let Some(tbl) = tables.get("global_variables") else {
+                return Err(crate::Error::NonRetryableMeta(
+                    "mysql.global_variables not found in the cluster's metadata".to_owned(),
+                ));
+            };
+            let gv_rows =
+                scan_table_records_with_options(kv, ts, tbl.id, &sysvar_data_opts).await?;
+            let globals = decode_global_variables(tbl, &gv_rows).map_err(|e| {
+                crate::Error::NonRetryableMeta(
+                    tag_sysvar_decode_error("global_variables", e).to_string(),
+                )
+            })?;
+            let tidb = match tables.get("tidb") {
+                Some(tidb_tbl) => {
+                    let tidb_rows =
+                        scan_table_records_with_options(kv, ts, tidb_tbl.id, &sysvar_data_opts)
+                            .await?;
+                    decode_global_variables(tidb_tbl, &tidb_rows).map_err(|e| {
+                        crate::Error::NonRetryableMeta(
+                            tag_sysvar_decode_error("tidb", e).to_string(),
+                        )
+                    })?
+                }
+                None => HashMap::new(),
+            };
+            let meta_mdl = kv
+                .get_with_options(
+                    ts,
+                    tidb_meta::keys::string_data_key(tidb_meta::keys::METADATA_LOCK_KEY),
+                    &mdl_meta_opts,
+                )
+                .await?
+                .filter(|v| !v.is_empty())
+                .map(|v| v == b"1");
+            let has_running_ddl_jobs = match tables.get("tidb_ddl_job") {
+                Some(job_tbl) => {
+                    table_has_any_record_with_options(kv, ts, job_tbl.id, &sysvar_probe_opts)
+                        .await?
+                }
+                None => false,
+            };
+            Ok((
+                globals,
+                tidb,
+                MdlClusterState {
+                    meta_mdl,
+                    has_running_ddl_jobs,
+                },
+            ))
+        })
         .await
-        .map_err(|e| into_base_error(e.into()))?;
-    let tables =
-        load_mysql_table_infos_filtered(kv, ts, &["global_variables", "tidb", "tidb_ddl_job"])
-            .await
-            .map_err(into_base_error)?;
-    let Some(tbl) = tables.get("global_variables") else {
-        return Err(tidb_base::errors::new(
-            "mysql.global_variables not found in the cluster's metadata",
-        ));
-    };
-    let globals = decode_global_variables(
-        tbl,
-        &scan_table_records(kv, ts, tbl.id)
-            .await
-            .map_err(into_base_error)?,
-    )
-    .map_err(|e| tag_sysvar_decode_error("global_variables", e))?;
-    let tidb = match tables.get("tidb") {
-        Some(tidb_tbl) => decode_global_variables(
-            tidb_tbl,
-            &scan_table_records(kv, ts, tidb_tbl.id)
-                .await
-                .map_err(into_base_error)?,
-        )
-        .map_err(|e| tag_sysvar_decode_error("tidb", e))?,
-        None => HashMap::new(),
-    };
-    let meta_mdl = kv
-        .snapshot(ts)
-        .get(tidb_meta::keys::string_data_key(
-            tidb_meta::keys::METADATA_LOCK_KEY,
-        ))
-        .await
-        .map_err(|e| into_base_error(e.into()))?
-        .filter(|v| !v.is_empty())
-        .map(|v| v == b"1");
-    let has_running_ddl_jobs = match tables.get("tidb_ddl_job") {
-        Some(job_tbl) => table_has_any_record(kv, ts, job_tbl.id)
-            .await
-            .map_err(into_base_error)?,
-        None => false,
-    };
-    Ok((
-        globals,
-        tidb,
-        MdlClusterState {
-            meta_mdl,
-            has_running_ddl_jobs,
-        },
-    ))
+        .map_err(into_base_error)
 }
 
 /// The etcd watch of `/tidb/sysvars` (Go: `do.etcdClient.Watch(ctx, sysVarCacheKey)`): every
@@ -559,7 +653,7 @@ async fn fetch_cluster_sysvar_state(
 // glue: the etcd I/O of Domain.LoadSysVarCacheLoop
 async fn watch_loop(
     pd_endpoints: Vec<String>,
-    events: Sender<LoopEvent>,
+    events: UnboundedSender<LoopEvent>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -601,7 +695,7 @@ enum WatchEnd {
 // glue: one etcd watch stream of Domain.LoadSysVarCacheLoop
 async fn watch_once(
     pd_endpoints: &[String],
-    events: &Sender<LoopEvent>,
+    events: &UnboundedSender<LoopEvent>,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     backoff: &mut Duration,
 ) -> crate::Result<WatchEnd> {
@@ -647,38 +741,55 @@ async fn watch_once(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+    use poc_kv::KeyRange;
+
     use super::*;
+    use crate::privilege_loader::KvPairsFuture;
 
     fn table(sql_mode: &str) -> HashMap<String, String> {
         [("sql_mode".to_owned(), sql_mode.to_owned())].into()
     }
 
-    fn notifier(rt: &tokio::runtime::Runtime) -> EtcdNotifier {
-        EtcdNotifier {
-            etcd: None,
-            rt: rt.handle().clone(),
-        }
+    fn sync_fetch(
+        mut f: impl FnMut() -> Result<HashMap<String, String>, Error> + Send + 'static,
+    ) -> Fetch {
+        Box::new(move || {
+            let res = f();
+            Box::pin(async move { res })
+        })
     }
 
-    /// Waits (up to 60 s: the first WARN resolves an error's backtrace, which takes seconds
-    /// on a CI runner with debug info) until `f` holds.
-    fn eventually(f: impl Fn() -> bool) {
+    /// Drives a `current_thread` (or `multi_thread`) runtime until `f()` holds.
+    fn eventually_on(rt: &tokio::runtime::Runtime, f: impl Fn() -> bool) {
         for _ in 0..6000 {
             if f() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+        }
+        panic!("condition not reached");
+    }
+
+    /// Polls until `f()` holds while `ControlRuntime` drives tasks on its own background worker.
+    fn eventually_ctrl(f: impl Fn() -> bool) {
+        for _ in 0..6000 {
+            if f() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
         panic!("condition not reached");
     }
 
     static SYSVAR_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn stop_and_join(sync: SysVarSync) {
-        let thread = sync.inner.thread.lock().take();
+    fn stop_and_join(rt: &tokio::runtime::Runtime, sync: SysVarSync) {
+        let task = sync.inner.task.lock().take();
         drop(sync);
-        if let Some(thread) = thread {
-            thread.join().unwrap();
+        if let Some(task) = task {
+            rt.block_on(task).unwrap();
         }
     }
 
@@ -688,25 +799,25 @@ mod tests {
     fn failed_first_load_is_retried_and_the_cache_stays_unbuilt_meanwhile() {
         let _guard = SYSVAR_TEST_LOCK.lock();
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&calls);
-        let fetch: Fetch = Box::new(move || {
+        let fetch = sync_fetch(move || {
             if c.fetch_add(1, SeqCst) == 0 {
                 Err(tidb_base::errors::new("TiKV unreachable"))
             } else {
                 Ok(table("ANSI_QUOTES"))
             }
         });
-        let (sync, events) =
-            SysVarSync::start_with(fetch, notifier(&rt), Duration::from_secs(3600));
-        eventually(|| calls.load(SeqCst) >= 1);
+        let (sync, events) = SysVarSync::start_with(fetch, rt.handle(), Duration::from_secs(3600));
+        eventually_on(&rt, || calls.load(SeqCst) >= 1);
         assert!(sync.cache().needs_rebuild());
         events.send(LoopEvent::Tick).unwrap();
-        eventually(|| !sync.cache().needs_rebuild());
+        eventually_on(&rt, || !sync.cache().needs_rebuild());
         assert_eq!(sync.cache().global_var("sql_mode").unwrap(), "ANSI_QUOTES");
-        stop_and_join(sync);
+        stop_and_join(&rt, sync);
     }
 
     /// A watch event (a `SET GLOBAL` on another instance) rebuilds the cache with the
@@ -716,53 +827,54 @@ mod tests {
     fn watch_events_and_the_timer_rebuild_and_drop_ends_the_loop() {
         let _guard = SYSVAR_TEST_LOCK.lock();
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
         let value = Arc::new(Mutex::new(Ok::<_, String>("".to_owned())));
         let v = Arc::clone(&value);
         let calls = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&calls);
-        let fetch: Fetch = Box::new(move || {
+        let fetch = sync_fetch(move || {
             c.fetch_add(1, SeqCst);
             match &*v.lock() {
                 Ok(m) => Ok(table(m)),
                 Err(e) => Err(tidb_base::errors::new(e.clone())),
             }
         });
-        let (sync, events) =
-            SysVarSync::start_with(fetch, notifier(&rt), Duration::from_secs(3600));
-        eventually(|| !sync.cache().needs_rebuild());
+        let (sync, events) = SysVarSync::start_with(fetch, rt.handle(), Duration::from_secs(3600));
+        eventually_on(&rt, || !sync.cache().needs_rebuild());
         let cache = Arc::clone(sync.cache());
         let sql_mode = || cache.global_var("sql_mode").unwrap();
         assert_eq!(sql_mode(), "");
 
         *value.lock() = Ok("PIPES_AS_CONCAT".to_owned());
         events.send(LoopEvent::Watch).unwrap();
-        eventually(|| sql_mode() == "PIPES_AS_CONCAT");
+        eventually_on(&rt, || sql_mode() == "PIPES_AS_CONCAT");
 
         let before = calls.load(SeqCst);
         *value.lock() = Err("scan failed".to_owned());
         events.send(LoopEvent::Watch).unwrap();
-        eventually(|| calls.load(SeqCst) > before);
+        eventually_on(&rt, || calls.load(SeqCst) > before);
         assert_eq!(sql_mode(), "PIPES_AS_CONCAT");
 
         *value.lock() = Ok("ANSI_QUOTES".to_owned());
         events.send(LoopEvent::WatchClosed).unwrap();
-        eventually(|| sql_mode() == "ANSI_QUOTES");
+        eventually_on(&rt, || sql_mode() == "ANSI_QUOTES");
 
         // The timer: a loop with a short period rebuilds by itself.
-        let fetch: Fetch = Box::new(|| Ok(table("REAL_AS_FLOAT")));
-        let (timed, _tx) = SysVarSync::start_with(fetch, notifier(&rt), Duration::from_millis(20));
-        eventually(|| !timed.cache().needs_rebuild());
+        let fetch = sync_fetch(|| Ok(table("REAL_AS_FLOAT")));
+        let (timed, _tx) = SysVarSync::start_with(fetch, rt.handle(), Duration::from_millis(20));
+        eventually_on(&rt, || !timed.cache().needs_rebuild());
 
-        stop_and_join(timed);
-        stop_and_join(sync);
+        stop_and_join(&rt, timed);
+        stop_and_join(&rt, sync);
     }
 
     #[test]
     fn rebuild_syncs_five_readonly_memory_globals() {
         let _guard = SYSVAR_TEST_LOCK.lock();
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
         let prev_limit = tidb_memory::tracker::ServerMemoryLimit.load(SeqCst);
@@ -772,7 +884,7 @@ mod tests {
         let prev_tmp = tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM.load(SeqCst);
         let prev_qlen = tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(SeqCst);
 
-        let fetch: Fetch = Box::new(|| {
+        let fetch = sync_fetch(|| {
             Ok(HashMap::from([
                 ("tidb_server_memory_limit".to_owned(), "1GB".to_owned()),
                 (
@@ -787,8 +899,8 @@ mod tests {
                 ("tidb_query_log_max_len".to_owned(), "2048".to_owned()),
             ]))
         });
-        let (sync, _tx) = SysVarSync::start_with(fetch, notifier(&rt), Duration::from_secs(3600));
-        eventually(|| {
+        let (sync, _tx) = SysVarSync::start_with(fetch, rt.handle(), Duration::from_secs(3600));
+        eventually_on(&rt, || {
             !sync.cache().needs_rebuild()
                 && tidb_sessionctx::variable::tidb_vars::QueryLogMaxLen.load(SeqCst) == 2048
         });
@@ -811,7 +923,7 @@ mod tests {
             2048
         );
 
-        stop_and_join(sync);
+        stop_and_join(&rt, sync);
 
         tidb_memory::tracker::ServerMemoryLimit.store(prev_limit, SeqCst);
         tidb_memory::tracker::ServerMemoryLimitOriginText.store(prev_text);
@@ -822,36 +934,33 @@ mod tests {
     }
 
     #[test]
-    fn sysvar_fetch_and_notifier_run_on_explicit_control_runtime() {
+    fn sysvar_fetch_and_loop_run_directly_on_explicit_control_runtime() {
         let _guard = SYSVAR_TEST_LOCK.lock();
         let ctrl_rt = tidb_runtime::ControlRuntime::new().unwrap();
         let ctrl_handle = ctrl_rt.handle();
 
         let observed_thread = Arc::new(Mutex::new(String::new()));
         let observed = Arc::clone(&observed_thread);
-        let fetch_rt = ctrl_handle.clone();
         let fetch: Fetch = Box::new(move || {
-            let thread_name = fetch_rt.block_on(async {
-                tokio::spawn(async { std::thread::current().name().unwrap_or("").to_owned() })
-                    .await
-                    .unwrap()
-            });
-            *observed.lock() = thread_name;
-            Ok(table("STRICT_TRANS_TABLES"))
+            let observed = Arc::clone(&observed);
+            Box::pin(async move {
+                *observed.lock() = std::thread::current().name().unwrap_or("").to_owned();
+                Ok(table("STRICT_TRANS_TABLES"))
+            })
         });
-        let notifier = EtcdNotifier {
-            etcd: None,
-            rt: ctrl_handle,
-        };
-        let (sync, _tx) = SysVarSync::start_with(fetch, notifier, Duration::from_secs(3600));
-        eventually(|| !sync.cache().needs_rebuild());
+        let (sync, _tx) = SysVarSync::start_with(fetch, &ctrl_handle, Duration::from_secs(3600));
+        eventually_ctrl(|| !sync.cache().needs_rebuild());
         assert_eq!(
             sync.cache().global_var("sql_mode").unwrap(),
             "STRICT_TRANS_TABLES"
         );
         assert_eq!(observed_thread.lock().as_str(), "tidb-rs-ctrl");
 
-        stop_and_join(sync);
+        let task = sync.inner.task.lock().take();
+        drop(sync);
+        if let Some(task) = task {
+            ctrl_handle.block_on(task).unwrap();
+        }
         ctrl_rt.shutdown_timeout(Duration::from_secs(2));
     }
 
@@ -860,21 +969,22 @@ mod tests {
         let _guard = SYSVAR_TEST_LOCK.lock();
         let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.blocking_lock();
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
         let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst);
 
         let val = Arc::new(Mutex::new(Some("OFF".to_owned())));
         let val_f = Arc::clone(&val);
-        let fetch: Fetch = Box::new(move || {
+        let fetch = sync_fetch(move || {
             let mut m = table("STRICT_TRANS_TABLES");
             if let Some(v) = val_f.lock().clone() {
                 m.insert("tidb_enable_metadata_lock".to_owned(), v);
             }
             Ok(m)
         });
-        let (sync, tx) = SysVarSync::start_with(fetch, notifier(&rt), Duration::from_secs(3600));
-        eventually(|| {
+        let (sync, tx) = SysVarSync::start_with(fetch, rt.handle(), Duration::from_secs(3600));
+        eventually_on(&rt, || {
             !sync.cache().needs_rebuild()
                 && !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst)
         });
@@ -883,20 +993,24 @@ mod tests {
         // Flip to ON -> watch event updates EnableMDL to true.
         *val.lock() = Some("ON".to_owned());
         tx.send(LoopEvent::Watch).unwrap();
-        eventually(|| tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+        eventually_on(&rt, || {
+            tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst)
+        });
         assert!(tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
 
         // Absent from mysql.global_variables -> defaults to DefTiDBEnableMDL (true).
         tidb_sessionctx::variable::tidb_vars::EnableMDL.store(false, SeqCst);
         *val.lock() = None;
         tx.send(LoopEvent::Watch).unwrap();
-        eventually(|| tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
+        eventually_on(&rt, || {
+            tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst)
+        });
         assert_eq!(
             tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL
         );
 
-        stop_and_join(sync);
+        stop_and_join(&rt, sync);
         tidb_sessionctx::variable::tidb_vars::EnableMDL.store(prev_mdl, SeqCst);
     }
 
@@ -909,6 +1023,7 @@ mod tests {
         let _guard = SYSVAR_TEST_LOCK.lock();
         let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.blocking_lock();
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap();
         let prev_mdl = tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst);
@@ -929,22 +1044,26 @@ mod tests {
         let mdl_state = Arc::new(Mutex::new(MdlClusterState::default()));
         let mdl_writer = Arc::clone(&mdl_state);
         let fx = Arc::clone(&fixture);
-        let fetch: Fetch = Box::new(move || {
+        let fetch = sync_fetch(move || {
             let f = fx.lock();
             *mdl_writer.lock() = f.mdl_state;
             let mut m = table(&f.sql_mode);
             m.insert("tidb_enable_metadata_lock".to_owned(), f.mdl_var.clone());
             Ok(m)
         });
+        let (stop, _) = tokio::sync::watch::channel(false);
         let (sync, tx) = SysVarSync::start_with_tables_and_guard(
             fetch,
             Arc::new(RwLock::new(HashMap::new())),
             mdl_state,
-            notifier(&rt),
             Duration::from_secs(3600),
+            rt.handle(),
+            stop,
             None,
         );
-        eventually(|| sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN1"));
+        eventually_on(&rt, || {
+            sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN1")
+        });
         assert!(tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst));
 
         // Remote switches MDL ON -> OFF while a DDL job is running: must refuse the switch.
@@ -958,7 +1077,9 @@ mod tests {
             };
         }
         tx.send(LoopEvent::Watch).unwrap();
-        eventually(|| sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN2"));
+        eventually_on(&rt, || {
+            sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN2")
+        });
         assert!(
             tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             "ON -> OFF must be refused while a DDL job is running"
@@ -979,7 +1100,9 @@ mod tests {
             f.mdl_state.has_running_ddl_jobs = false;
         }
         tx.send(LoopEvent::Tick).unwrap();
-        eventually(|| sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN3"));
+        eventually_on(&rt, || {
+            sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN3")
+        });
         assert!(
             !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             "ON -> OFF must apply once DDL jobs finish"
@@ -1004,7 +1127,9 @@ mod tests {
             };
         }
         tx.send(LoopEvent::Watch).unwrap();
-        eventually(|| sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN4"));
+        eventually_on(&rt, || {
+            sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN4")
+        });
         assert!(
             !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             "OFF -> ON must be refused while a DDL job is running"
@@ -1025,7 +1150,9 @@ mod tests {
             f.mdl_state.has_running_ddl_jobs = false;
         }
         tx.send(LoopEvent::Tick).unwrap();
-        eventually(|| sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN5"));
+        eventually_on(&rt, || {
+            sync.cache().global_var("sql_mode").ok().as_deref() == Some("GEN5")
+        });
         assert!(
             tidb_sessionctx::variable::tidb_vars::EnableMDL.load(SeqCst),
             "OFF -> ON must apply once DDL jobs finish"
@@ -1039,7 +1166,7 @@ mod tests {
             "SysVarCache must report ON once OFF -> ON applies"
         );
 
-        stop_and_join(sync);
+        stop_and_join(&rt, sync);
         tidb_sessionctx::variable::tidb_vars::EnableMDL.store(prev_mdl, SeqCst);
     }
 
@@ -1099,13 +1226,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let notifier = EtcdNotifier {
-            etcd: None,
-            rt: rt.handle().clone(),
-        };
         let on_flag = Arc::new(AtomicBool::new(true));
         let on_flag_fetch = Arc::clone(&on_flag);
-        let fetch: Fetch = Box::new(move || {
+        let fetch = sync_fetch(move || {
             let mut m = HashMap::new();
             m.insert(
                 "require_secure_transport".to_owned(),
@@ -1117,8 +1240,8 @@ mod tests {
             );
             Ok(m)
         });
-        let (sync, tx) = SysVarSync::start_with(fetch, notifier, Duration::from_secs(3600));
-        let cb_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sync, tx) = SysVarSync::start_with(fetch, rt.handle(), Duration::from_secs(3600));
+        let cb_hits = Arc::new(AtomicUsize::new(0));
         let cb_hits_ref = Arc::clone(&cb_hits);
         sync.set_on_rebuild(Arc::new(move |_| {
             cb_hits_ref.fetch_add(1, Ordering::SeqCst);
@@ -1133,12 +1256,12 @@ mod tests {
         // Toggle to OFF and trigger a watch rebuild.
         on_flag.store(false, Ordering::SeqCst);
         tx.send(LoopEvent::Watch).unwrap();
-        eventually(|| {
+        eventually_on(&rt, || {
             !tidb_sessionctx::variable::hook_state::RequireSecureTransport.load(Ordering::SeqCst)
         });
-        assert!(cb_hits.load(Ordering::SeqCst) >= 1);
+        assert!(cb_hits.load(SeqCst) >= 1);
 
-        stop_and_join(sync);
+        stop_and_join(&rt, sync);
         tidb_sessionctx::variable::hook_state::RequireSecureTransport
             .store(prev_rst, Ordering::SeqCst);
     }
@@ -1158,7 +1281,7 @@ mod tests {
         let fail_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
         // 0 = healthy, 1 = transient KV timeout, 2 = transient row decode error, 3 = L4 schema incompat.
         let fail_mode_fetch = Arc::clone(&fail_mode);
-        let fetch: Fetch = Box::new(move || match fail_mode_fetch.load(Ordering::SeqCst) {
+        let fetch = sync_fetch(move || match fail_mode_fetch.load(Ordering::SeqCst) {
             0 => Ok(table("NO_ENGINE_SUBSTITUTION")),
             1 => Err(tidb_base::errors::new("TiKV region timeout")),
             2 => Err(tidb_base::errors::new(
@@ -1172,12 +1295,14 @@ mod tests {
             )),
         });
         let guard = Arc::new(UpgradeGuard::new());
+        let (stop, _) = tokio::sync::watch::channel(false);
         let (sync, tx) = SysVarSync::start_with_tables_and_guard(
             fetch,
             Arc::clone(&tidb_table),
             Arc::new(Mutex::new(MdlClusterState::default())),
-            notifier(&rt),
             Duration::from_secs(3600),
+            rt.handle(),
+            stop,
             Some(Arc::clone(&guard)),
         );
         rt.block_on(sync.wait_initial_load(Duration::from_secs(2)));
@@ -1193,7 +1318,7 @@ mod tests {
             .write()
             .insert("tidb_server_version".to_owned(), "232".to_owned());
         tx.send(LoopEvent::Tick).unwrap();
-        eventually(|| {
+        eventually_on(&rt, || {
             crate::read_unknown_metadata_gauge(tidb_metrics::UNKNOWN_META_BOOTSTRAP) == 0
         });
         assert!(!guard.is_refused());
@@ -1201,7 +1326,9 @@ mod tests {
         // Transient KV failure preserves existing SysVarCache snapshot and NEVER triggers L4.
         fail_mode.store(1, Ordering::SeqCst);
         tx.send(LoopEvent::Tick).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        });
         assert!(!guard.is_refused());
         assert_eq!(
             sync.cache().global_var("sql_mode").ok().as_deref(),
@@ -1211,7 +1338,9 @@ mod tests {
         // Row-decode failure is ALSO transient: retains previous SysVarCache and does NOT refuse!
         fail_mode.store(2, Ordering::SeqCst);
         tx.send(LoopEvent::Tick).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        });
         assert!(!guard.is_refused());
         assert_eq!(
             sync.cache().global_var("sql_mode").ok().as_deref(),
@@ -1221,7 +1350,7 @@ mod tests {
         // Genuine core schema incompatibility triggers L4 node refusal (1105).
         fail_mode.store(3, Ordering::SeqCst);
         tx.send(LoopEvent::Tick).unwrap();
-        eventually(|| guard.is_refused());
+        eventually_on(&rt, || guard.is_refused());
         let err = guard.check_admission().unwrap_err();
         assert_eq!(tidb_base::terror::to_sql_error(&err).code, 1105);
         assert_eq!(
@@ -1236,12 +1365,254 @@ mod tests {
         // Cluster repair clears L4 refusal automatically on the next tick.
         fail_mode.store(0, Ordering::SeqCst);
         tx.send(LoopEvent::Tick).unwrap();
-        eventually(|| !guard.is_refused());
+        eventually_on(&rt, || !guard.is_refused());
         assert_eq!(
             crate::read_unknown_metadata_gauge(tidb_metrics::UNKNOWN_META_SYSTABLE),
             0
         );
 
-        stop_and_join(sync);
+        stop_and_join(&rt, sync);
+    }
+
+    struct RecordingSysVarBackend {
+        recorded: Mutex<Vec<(&'static str, ReadOptions)>>,
+        transient_failures_left: AtomicUsize,
+        meta_pairs: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+        gv_rows: Vec<(Vec<u8>, Vec<u8>)>,
+        gv_table_id: i64,
+        ddl_job_table_id: i64,
+        ts_calls: AtomicUsize,
+    }
+
+    impl PrivilegeKvBackend for RecordingSysVarBackend {
+        fn current_ts(&self) -> BoxFuture<'_, crate::Result<u64>> {
+            self.ts_calls.fetch_add(1, SeqCst);
+            Box::pin(async { Ok(99) })
+        }
+
+        fn scan_all_with_options(
+            &self,
+            _ts: u64,
+            range: KeyRange,
+            options: &ReadOptions,
+        ) -> KvPairsFuture<'_> {
+            let meta_prefix = tidb_meta::keys::hash_data_prefix(&tidb_meta::keys::db_key(
+                tidb_systable::session_io::MYSQL_DB_ID,
+            ));
+            let is_meta = range.start == meta_prefix;
+            self.recorded
+                .lock()
+                .push((if is_meta { "meta" } else { "records" }, options.clone()));
+            if is_meta
+                && self
+                    .transient_failures_left
+                    .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return Box::pin(async {
+                    Err(crate::Error::Kv(poc_kv::Error::Unavailable(Box::new(
+                        tikv_client::Error::StringError("KV read timed out after 1000ms".into()),
+                    ))))
+                });
+            }
+            let pairs = if is_meta {
+                self.meta_pairs.lock().clone()
+            } else if range.start
+                == tidb_tablecodec::tablecodec::gen_table_record_prefix(self.gv_table_id).0
+            {
+                self.gv_rows.clone()
+            } else {
+                Vec::new()
+            };
+            Box::pin(async move { Ok(pairs) })
+        }
+
+        fn scan_limit_with_options(
+            &self,
+            _ts: u64,
+            range: KeyRange,
+            _limit: u32,
+            options: &ReadOptions,
+        ) -> KvPairsFuture<'_> {
+            self.recorded.lock().push(("ddl_limit", options.clone()));
+            let has = range.start
+                == tidb_tablecodec::tablecodec::gen_table_record_prefix(self.ddl_job_table_id).0;
+            Box::pin(async move {
+                Ok(if has {
+                    vec![(vec![1], vec![2])]
+                } else {
+                    Vec::new()
+                })
+            })
+        }
+    }
+
+    impl SysVarKvBackend for RecordingSysVarBackend {
+        fn get_with_options(
+            &self,
+            _ts: u64,
+            _key: Vec<u8>,
+            options: &ReadOptions,
+        ) -> BoxFuture<'_, crate::Result<Option<Vec<u8>>>> {
+            self.recorded.lock().push(("mdl_key", options.clone()));
+            Box::pin(async { Ok(Some(b"1".to_vec())) })
+        }
+    }
+
+    #[test]
+    fn sysvar_cluster_fetch_applies_priority_source_tiered_timeouts_and_retry() {
+        use tidb_base::mysql::TypeVarchar;
+        use tidb_model::{ColumnInfo, StatePublic, TableInfo};
+        use tidb_parser::model::CIStr;
+        use tidb_parser::types::FieldType;
+        use tidb_types::datum::new_string_datum;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let col = |id: i64, offset: isize, name: &str| {
+            let ft = FieldType::new(TypeVarchar);
+            Arc::new(ColumnInfo {
+                id,
+                name: CIStr::new(name),
+                offset,
+                field_type: ft,
+                state: StatePublic,
+                ..Default::default()
+            })
+        };
+        let gv_tbl = TableInfo {
+            id: 21,
+            name: CIStr::new("global_variables"),
+            columns: Some(vec![
+                col(1, 0, "VARIABLE_NAME"),
+                col(2, 1, "VARIABLE_VALUE"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let ddl_tbl = TableInfo {
+            id: 22,
+            name: CIStr::new("tidb_ddl_job"),
+            columns: Some(vec![col(1, 0, "job_meta")]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let row_key = tidb_tablecodec::tablecodec::encode_row_key_with_handle(
+            21,
+            &tidb_kv::key::Handle::Int(tidb_kv::key::IntHandle(1)),
+        );
+        let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
+        enc.enable = true;
+        let row_val = tidb_tablecodec::tablecodec::encode_row(
+            Some(&tidb_base::gostd::time::utc()),
+            &[
+                new_string_datum("sql_mode".to_owned()),
+                new_string_datum("STRICT_ALL_TABLES".to_owned()),
+            ],
+            &[1, 2],
+            None,
+            Some(&mut enc),
+        )
+        .unwrap();
+        let make_meta = |id: i64, json: String| {
+            let key = tidb_meta::keys::hash_data_key(
+                &tidb_meta::keys::db_key(tidb_systable::session_io::MYSQL_DB_ID),
+                &tidb_meta::keys::table_key(id),
+            );
+            (key, json.into_bytes())
+        };
+        let backend = RecordingSysVarBackend {
+            recorded: Mutex::new(Vec::new()),
+            transient_failures_left: AtomicUsize::new(2),
+            meta_pairs: Mutex::new(vec![
+                make_meta(21, gv_tbl.marshal_json().unwrap()),
+                make_meta(22, ddl_tbl.marshal_json().unwrap()),
+            ]),
+            gv_rows: vec![(row_key.0, row_val)],
+            gv_table_id: 21,
+            ddl_job_table_id: 22,
+            ts_calls: AtomicUsize::new(0),
+        };
+        let fast_policy = MetaReadPolicy {
+            probe_timeout: Duration::from_secs(1),
+            full_load_timeout: Duration::from_secs(5),
+            retry_backoffs: vec![
+                Duration::from_millis(2),
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+            ],
+            jitter_percent: 0,
+            max_retry_budget: None,
+        };
+
+        rt.block_on(async {
+            let (globals, _tidb, mdl) = fetch_cluster_sysvar_state_with_backend(
+                &backend,
+                &fast_policy,
+                Duration::from_secs(15),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                globals.get("sql_mode").map(String::as_str),
+                Some("STRICT_ALL_TABLES")
+            );
+            assert_eq!(mdl.meta_mdl, Some(true));
+            assert!(mdl.has_running_ddl_jobs);
+            assert_eq!(backend.ts_calls.load(SeqCst), 3);
+
+            let recorded = std::mem::take(&mut *backend.recorded.lock());
+            for (kind, opts) in recorded {
+                assert_eq!(opts.priority, tidb_kv::kv::PriorityHigh, "{kind}");
+                assert!(opts.request_source.request_source_internal, "{kind}");
+                match kind {
+                    "meta" | "ddl_limit" => {
+                        assert_eq!(
+                            opts.request_source.request_source_type,
+                            tidb_kv::option::InternalTxnSysVar
+                        );
+                        assert_eq!(opts.timeout, Some(Duration::from_secs(1)));
+                    }
+                    "mdl_key" => {
+                        assert_eq!(
+                            opts.request_source.request_source_type,
+                            tidb_kv::option::InternalTxnMeta
+                        );
+                        assert_eq!(opts.timeout, Some(Duration::from_secs(1)));
+                    }
+                    "records" => {
+                        assert_eq!(
+                            opts.request_source.request_source_type,
+                            tidb_kv::option::InternalTxnSysVar
+                        );
+                        assert_eq!(opts.timeout, Some(Duration::from_secs(5)));
+                    }
+                    other => panic!("unexpected kind {other}"),
+                }
+            }
+
+            // L4 incompatibility must fail fast in 1 attempt without retrying.
+            let mut bad_gv = gv_tbl;
+            bad_gv.version = 6;
+            *backend.meta_pairs.lock() = vec![make_meta(21, bad_gv.marshal_json().unwrap())];
+            backend.ts_calls.store(0, SeqCst);
+            let err = fetch_cluster_sysvar_state_with_backend(
+                &backend,
+                &fast_policy,
+                Duration::from_secs(15),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(tidb_base::incompatible_metadata::is_incompatible_metadata(
+                &err
+            ));
+            assert_eq!(backend.ts_calls.load(SeqCst), 1);
+        });
     }
 }

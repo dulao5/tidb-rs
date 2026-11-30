@@ -20,7 +20,7 @@ use etcd_client::TxnOp;
 use etcd_client::WatchOptions;
 use futures::future::BoxFuture;
 use poc_executor::ExecContext;
-use poc_kv::KvClient;
+use poc_kv::{KvClient, ReadOptions};
 use tidb_distsql::DagContext;
 use tidb_meta::InfoSchema;
 use tidb_meta::MetaReader;
@@ -102,6 +102,8 @@ pub struct SyncConfig {
     /// Shared D06.5 Part 2d mixed-cluster upgrade guard coordinating L1–L4 across `Domain`,
     /// `InfoSyncer`, `SchemaSync`, `SysVarSync`, `PrivilegeSync`, and session admission.
     pub upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
+    /// Control-plane metadata read isolation, tiered timeout, and bounded retry policy.
+    pub meta_read_policy: tidb_domain::MetaReadPolicy,
 }
 
 impl std::fmt::Debug for SyncConfig {
@@ -128,6 +130,7 @@ impl std::fmt::Debug for SyncConfig {
                 &self.skip_register_to_dashboard,
             )
             .field("has_upgrade_guard", &self.upgrade_guard.is_some())
+            .field("meta_read_policy", &self.meta_read_policy)
             .finish()
     }
 }
@@ -156,6 +159,7 @@ impl SyncConfig {
             tidb_table: None,
             skip_register_to_dashboard: false,
             upgrade_guard: None,
+            meta_read_policy: tidb_domain::MetaReadPolicy::default(),
         }
     }
 }
@@ -188,18 +192,21 @@ pub(crate) trait SyncKvBackend: Send + Sync {
         &'a self,
         ts: u64,
         wanted: &'a [&'a str],
+        policy: &'a tidb_domain::MetaReadPolicy,
     ) -> BoxFuture<'a, Result<HashMap<String, tidb_model::TableInfo>>>;
-    fn load_poc_schema(
-        &self,
+    fn load_poc_schema<'a>(
+        &'a self,
         ts: u64,
         loaded_version: Option<i64>,
         force_full: bool,
-    ) -> BoxFuture<'_, Result<(i64, Option<InfoSchema>)>>;
+        policy: &'a tidb_domain::MetaReadPolicy,
+    ) -> BoxFuture<'a, Result<(i64, Option<InfoSchema>)>>;
     fn read_mdl_rows<'a>(
         &'a self,
         ts: u64,
         schema: &'a InfoSchema,
         dag: &'a DagContext,
+        policy: &'a tidb_domain::MetaReadPolicy,
     ) -> BoxFuture<'a, Result<Vec<Vec<Value>>>>;
 }
 
@@ -213,27 +220,36 @@ impl SyncKvBackend for KvClient {
         &'a self,
         ts: u64,
         wanted: &'a [&'a str],
+        policy: &'a tidb_domain::MetaReadPolicy,
     ) -> BoxFuture<'a, Result<HashMap<String, tidb_model::TableInfo>>> {
-        Box::pin(crate::privilege_loader::load_mysql_table_infos_filtered(
-            self, ts, wanted,
-        ))
+        let opts = ReadOptions::internal_meta(Some(policy.probe_timeout));
+        Box::pin(async move {
+            crate::privilege_loader::load_mysql_table_infos_filtered_with_options(
+                self, ts, wanted, &opts,
+            )
+            .await
+        })
     }
 
-    fn load_poc_schema(
-        &self,
+    fn load_poc_schema<'a>(
+        &'a self,
         ts: u64,
         loaded_version: Option<i64>,
         force_full: bool,
-    ) -> BoxFuture<'_, Result<(i64, Option<InfoSchema>)>> {
+        policy: &'a tidb_domain::MetaReadPolicy,
+    ) -> BoxFuture<'a, Result<(i64, Option<InfoSchema>)>> {
         let kv = self.clone();
+        let probe_opts = ReadOptions::internal_meta(Some(policy.probe_timeout));
+        let full_opts = ReadOptions::internal_meta(Some(policy.full_load_timeout));
         Box::pin(async move {
-            let mut snapshot = kv.snapshot(ts);
-            let version = MetaReader::new(&mut snapshot)
+            let mut probe_snapshot = kv.snapshot_with_options(ts, probe_opts);
+            let version = MetaReader::new(&mut probe_snapshot)
                 .schema_version_with_non_empty_diff()
                 .await?;
             let full_load = force_full || loaded_version.is_none_or(|loaded| loaded < version);
             let schema = if full_load {
-                Some(InfoSchema::load(&mut snapshot).await?)
+                let mut full_snapshot = kv.snapshot_with_options(ts, full_opts);
+                Some(InfoSchema::load(&mut full_snapshot).await?)
             } else {
                 None
             };
@@ -246,8 +262,10 @@ impl SyncKvBackend for KvClient {
         ts: u64,
         schema: &'a InfoSchema,
         dag: &'a DagContext,
+        policy: &'a tidb_domain::MetaReadPolicy,
     ) -> BoxFuture<'a, Result<Vec<Vec<Value>>>> {
         let kv = self.clone();
+        let opts = ReadOptions::internal_meta(Some(policy.probe_timeout));
         Box::pin(async move {
             let lowered = tidb_sql::parse_and_lower(
                 "SELECT job_id, version, table_ids FROM mysql.tidb_mdl_info",
@@ -264,7 +282,7 @@ impl SyncKvBackend for KvClient {
                     describe_only: false,
                 },
             )?;
-            let mut snapshot = kv.snapshot(ts);
+            let mut snapshot = kv.snapshot_with_options(ts, opts);
             let cx = ExecContext {
                 dag: dag.clone(),
                 schema_version: schema.version(),
@@ -427,6 +445,8 @@ impl SchemaSync {
                 if let Some(table) = &cfg.tidb_table {
                     domain.set_tidb_table(Arc::clone(table));
                 }
+                domain.set_ctrl_handle(ctrl_handle.clone());
+                domain.set_meta_read_policy(cfg.meta_read_policy.clone());
                 domain
             });
         if ported.is_some() {
@@ -1409,28 +1429,42 @@ impl Inner {
 
     async fn reload_with_options(&self, force_poc_full: bool) -> Result<()> {
         let requested_at = Instant::now();
-        let ts = self.kv.current_ts().await?;
-        let poc_res: Result<()> = async {
-            let loaded = self.registry.loaded_version();
-            let old_version = loaded.unwrap_or(0);
-            let (_, maybe_schema) = self.kv.load_poc_schema(ts, loaded, force_poc_full).await?;
-            let full_load = maybe_schema.is_some();
-            if let Some(schema) = maybe_schema {
-                let started = Instant::now();
-                let version = schema.version();
-                self.registry.install(Arc::new(schema), Instant::now());
-                self.registry.count(|s| s.reloads += 1);
-                tidb_base::log_info!(
-                    "schema loaded",
-                    "version" => version,
-                    "elapsed" => started.elapsed(),
-                );
-            }
-            self.registry
-                .reloaded(ts, requested_at, old_version, full_load);
-            Ok(())
-        }
-        .await;
+        let last_ts = parking_lot::Mutex::new(None);
+        let mut stop_rx = self.stop.subscribe();
+        let poc_res: Result<()> = self
+            .cfg
+            .meta_read_policy
+            .retry_budgeted(
+                self.cfg.limits.schema_lease,
+                Some(&mut stop_rx),
+                crate::privilege_loader::is_retryable_poc_error,
+                || async {
+                    let ts = self.kv.current_ts().await?;
+                    *last_ts.lock() = Some(ts);
+                    let loaded = self.registry.loaded_version();
+                    let old_version = loaded.unwrap_or(0);
+                    let (_, maybe_schema) = self
+                        .kv
+                        .load_poc_schema(ts, loaded, force_poc_full, &self.cfg.meta_read_policy)
+                        .await?;
+                    let full_load = maybe_schema.is_some();
+                    if let Some(schema) = maybe_schema {
+                        let started = Instant::now();
+                        let version = schema.version();
+                        self.registry.install(Arc::new(schema), Instant::now());
+                        self.registry.count(|s| s.reloads += 1);
+                        tidb_base::log_info!(
+                            "schema loaded",
+                            "version" => version,
+                            "elapsed" => started.elapsed(),
+                        );
+                    }
+                    self.registry
+                        .reloaded(ts, requested_at, old_version, full_load);
+                    Ok(())
+                },
+            )
+            .await;
         // The ported domain loads the same version at the same timestamp (VS1 plan §4.1): a
         // diff load from its cached version, or a full load. A failure leaves the new stack
         // on its older version; the router sends statements to the PoC until a later reload
@@ -1438,11 +1472,12 @@ impl Inner {
         // versions compare equal. Also run when the PoC meta load failed after obtaining `ts`
         // so `Domain` records `tidb_domain_load_schema_total{type="failed"}`.
         if let Some(ported) = &self.ported {
+            let maybe_ts = *last_ts.lock();
             if self.cfg.use_domain_sync_loop {
                 // `Domain::load_schema_in_loop` drives `ported.reload()` independently; reflect
                 // its live lease health in `Registry` without double-reloading `ported`.
                 self.registry.ported_reloaded(!ported.is_lease_expired());
-            } else {
+            } else if let Some(ts) = maybe_ts {
                 let r = ported.reload_at(ts).await;
                 if let Err(e) = &r {
                     tidb_base::log_warn!(
@@ -1451,6 +1486,8 @@ impl Inner {
                     );
                 }
                 self.registry.ported_reloaded(r.is_ok());
+            } else if poc_res.is_err() {
+                self.registry.ported_reloaded(false);
             }
         }
         poc_res
@@ -1503,7 +1540,7 @@ impl Inner {
     async fn validate_mdl_table_at(&self, ts: u64) -> Result<()> {
         let strict_tables = self
             .kv
-            .load_mysql_table_infos(ts, &["tidb_mdl_info"])
+            .load_mysql_table_infos(ts, &["tidb_mdl_info"], &self.cfg.meta_read_policy)
             .await?;
         if !strict_tables.contains_key("tidb_mdl_info")
             && let Some(schema) = self.registry.schema()
@@ -1515,8 +1552,19 @@ impl Inner {
     }
 
     async fn probe_mdl_schema_only(&self) -> Result<()> {
-        let ts = self.kv.current_ts().await?;
-        self.validate_mdl_table_at(ts).await
+        let mut stop_rx = self.stop.subscribe();
+        self.cfg
+            .meta_read_policy
+            .retry_budgeted(
+                self.cfg.limits.schema_lease,
+                Some(&mut stop_rx),
+                crate::privilege_loader::is_retryable_poc_error,
+                || async {
+                    let ts = self.kv.current_ts().await?;
+                    self.validate_mdl_table_at(ts).await
+                },
+            )
+            .await
     }
 
     /// Pending DDL job steps this node must acknowledge (Go: `refreshMDLCheckTableInfo`): rows
@@ -1570,9 +1618,23 @@ impl Inner {
         let Some(schema) = self.registry.schema() else {
             return Ok(Vec::new());
         };
-        let ts = self.kv.current_ts().await?;
-        self.validate_mdl_table_at(ts).await?;
-        let rows = self.kv.read_mdl_rows(ts, &schema, &self.cfg.dag).await?;
+        let mut stop_rx = self.stop.subscribe();
+        let rows = self
+            .cfg
+            .meta_read_policy
+            .retry_budgeted(
+                self.cfg.limits.schema_lease,
+                Some(&mut stop_rx),
+                crate::privilege_loader::is_retryable_poc_error,
+                || async {
+                    let ts = self.kv.current_ts().await?;
+                    self.validate_mdl_table_at(ts).await?;
+                    self.kv
+                        .read_mdl_rows(ts, &schema, &self.cfg.dag, &self.cfg.meta_read_policy)
+                        .await
+                },
+            )
+            .await?;
         let loaded = schema.version();
         let mut jobs = Vec::new();
         for row in rows {
@@ -2985,7 +3047,10 @@ mod tests {
             }
         }
 
-        struct SnapMetaReader(Arc<SwappableStorage>);
+        struct SnapMetaReader {
+            storage: Arc<SwappableStorage>,
+            policy: tidb_domain::MetaReadPolicy,
+        }
 
         impl privilege_loader::MetaKvReader for SnapMetaReader {
             fn scan_all(
@@ -2994,7 +3059,12 @@ mod tests {
                 range: KeyRange,
             ) -> BoxFuture<'_, Result<Vec<(Vec<u8>, Vec<u8>)>>> {
                 Box::pin(async move {
-                    let snap = self.0.get_snapshot(new_version(ts));
+                    let snap = self.storage.get_snapshot(new_version(ts));
+                    self.policy.apply_snapshot_options(
+                        snap.as_ref(),
+                        tidb_domain::MetaReadTier::Probe,
+                        tidb_kv::option::InternalTxnMeta,
+                    );
                     let mut it = snap
                         .iter(&Key(range.start), &Key(range.end))
                         .await
@@ -3034,23 +3104,35 @@ mod tests {
                 &'a self,
                 ts: u64,
                 wanted: &'a [&'a str],
+                policy: &'a tidb_domain::MetaReadPolicy,
             ) -> BoxFuture<'a, Result<HashMap<String, TableInfo>>> {
+                let policy = policy.clone();
                 Box::pin(async move {
-                    let reader = SnapMetaReader(Arc::clone(&self.storage));
+                    let reader = SnapMetaReader {
+                        storage: Arc::clone(&self.storage),
+                        policy,
+                    };
                     privilege_loader::load_mysql_table_infos_filtered_with(&reader, ts, wanted)
                         .await
                 })
             }
 
-            fn load_poc_schema(
-                &self,
+            fn load_poc_schema<'a>(
+                &'a self,
                 ts: u64,
                 loaded_version: Option<i64>,
                 force_full: bool,
-            ) -> BoxFuture<'_, Result<(i64, Option<InfoSchema>)>> {
+                policy: &'a tidb_domain::MetaReadPolicy,
+            ) -> BoxFuture<'a, Result<(i64, Option<InfoSchema>)>> {
+                let policy = policy.clone();
                 Box::pin(async move {
-                    let snap = self.storage.get_snapshot(new_version(ts));
-                    let reader = meta::new_reader(Arc::clone(&snap));
+                    let probe_snap = self.storage.get_snapshot(new_version(ts));
+                    policy.apply_snapshot_options(
+                        probe_snap.as_ref(),
+                        tidb_domain::MetaReadTier::Probe,
+                        tidb_kv::option::InternalTxnMeta,
+                    );
+                    let reader = meta::new_reader(Arc::clone(&probe_snap));
                     let version = reader
                         .get_schema_version_with_non_empty_diff()
                         .await
@@ -3059,9 +3141,15 @@ mod tests {
                     if !full_load {
                         return Ok((version, None));
                     }
+                    let full_snap = self.storage.get_snapshot(new_version(ts));
+                    policy.apply_snapshot_options(
+                        full_snap.as_ref(),
+                        tidb_domain::MetaReadTier::FullLoad,
+                        tidb_kv::option::InternalTxnMeta,
+                    );
                     let db_prefix = tidb_meta::keys::hash_data_prefix(tidb_meta::keys::DBS_KEY);
                     let db_upper = tidb_meta::keys::prefix_next(&db_prefix);
-                    let mut it = snap
+                    let mut it = full_snap
                         .iter(&Key(db_prefix), &Key(db_upper))
                         .await
                         .map_err(Error::Base)?;
@@ -3072,7 +3160,7 @@ mod tests {
                         let tbl_prefix =
                             tidb_meta::keys::hash_data_prefix(&tidb_meta::keys::db_key(db.id));
                         let tbl_upper = tidb_meta::keys::prefix_next(&tbl_prefix);
-                        let mut tbl_it = snap
+                        let mut tbl_it = full_snap
                             .iter(&Key(tbl_prefix), &Key(tbl_upper))
                             .await
                             .map_err(Error::Base)?;
@@ -3096,6 +3184,7 @@ mod tests {
                 _ts: u64,
                 schema: &'a InfoSchema,
                 _dag: &'a DagContext,
+                _policy: &'a tidb_domain::MetaReadPolicy,
             ) -> BoxFuture<'a, Result<Vec<Vec<Value>>>> {
                 Box::pin(async move {
                     if schema.schema_by_name("mysql").is_none() {
@@ -4307,6 +4396,258 @@ mod tests {
                 st.kvs
             );
         }
+
+        sync.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn poc_schema_sync_applies_tiered_policy_retries_transient_and_skips_l4() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use test_support::{RecordedEtcd, valid_mdl_table};
+        use tidb_base::incompatible_metadata::incompatible_systable_err;
+        use tidb_domain::infosync::EtcdBackend;
+        use tidb_kv::kv::{
+            BatchGetOption, BatchGetter, Client, GetOption, Getter, Iterator as KvIterator,
+            KvFuture, OptionValue, Retriever, Snapshot, Storage, Transaction, TxnOption,
+            ValueEntry,
+        };
+        use tidb_kv::version::{Version, new_version};
+
+        struct DummyStorage;
+        impl Storage for DummyStorage {
+            fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+                unimplemented!()
+            }
+            fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+                struct EmptySnap;
+                impl Getter for EmptySnap {
+                    fn get<'a>(
+                        &'a self,
+                        _: &'a tidb_kv::Context,
+                        _: &'a tidb_kv::key::Key,
+                        _: &'a [GetOption],
+                    ) -> KvFuture<'a, ValueEntry> {
+                        Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+                    }
+                }
+                impl BatchGetter for EmptySnap {
+                    fn batch_get<'a>(
+                        &'a self,
+                        _: &'a tidb_kv::Context,
+                        _: &'a [tidb_kv::key::Key],
+                        _: &'a [BatchGetOption],
+                    ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+                        Box::pin(async { Ok(HashMap::new()) })
+                    }
+                }
+                impl Retriever for EmptySnap {
+                    fn iter<'a: 'f, 'f>(
+                        &'a self,
+                        _: &'f tidb_kv::key::Key,
+                        _: &'f tidb_kv::key::Key,
+                    ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                        unimplemented!()
+                    }
+                    fn iter_reverse<'a: 'f, 'f>(
+                        &'a self,
+                        _: &'f tidb_kv::key::Key,
+                        _: &'f tidb_kv::key::Key,
+                    ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                        unimplemented!()
+                    }
+                }
+                impl Snapshot for EmptySnap {
+                    fn set_option(&self, _: isize, _: OptionValue) {}
+                }
+                Arc::new(EmptySnap)
+            }
+            fn get_client(&self) -> Arc<dyn Client> {
+                unimplemented!()
+            }
+            fn close(&self) -> std::result::Result<(), tidb_base::Error> {
+                Ok(())
+            }
+            fn uuid(&self) -> String {
+                String::new()
+            }
+            fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+                Box::pin(async { Ok(new_version(100)) })
+            }
+            fn name(&self) -> String {
+                String::new()
+            }
+            fn describe(&self) -> String {
+                String::new()
+            }
+            fn get_min_safe_ts(&self, _: &str) -> u64 {
+                0
+            }
+        }
+
+        struct FlakySyncKv {
+            schema_calls: AtomicUsize,
+            mdl_meta_calls: AtomicUsize,
+            mdl_row_calls: AtomicUsize,
+            fail_schema_times: AtomicUsize,
+            fail_mdl_transient_times: AtomicUsize,
+            fail_mdl_l4: AtomicBool,
+            recorded_policies: parking_lot::Mutex<Vec<(Duration, Duration)>>,
+        }
+
+        impl SyncKvBackend for FlakySyncKv {
+            fn current_ts(&self) -> BoxFuture<'_, Result<u64>> {
+                Box::pin(async { Ok(42) })
+            }
+            fn load_mysql_table_infos<'a>(
+                &'a self,
+                _ts: u64,
+                _wanted: &'a [&'a str],
+                policy: &'a tidb_domain::MetaReadPolicy,
+            ) -> BoxFuture<'a, Result<HashMap<String, tidb_model::TableInfo>>> {
+                self.recorded_policies
+                    .lock()
+                    .push((policy.probe_timeout, policy.full_load_timeout));
+                self.mdl_meta_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_mdl_l4.load(Ordering::Acquire) {
+                    return Box::pin(async {
+                        Err(Error::Base(incompatible_systable_err(
+                            "mysql",
+                            "tidb_mdl_info",
+                            Some(6),
+                            "",
+                        )))
+                    });
+                }
+                if self
+                    .fail_mdl_transient_times
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Box::pin(async {
+                        Err(Error::Kv(poc_kv::Error::Unavailable(Box::new(
+                            tikv_client::Error::StringError(
+                                "KV read timed out after 1000ms".into(),
+                            ),
+                        ))))
+                    });
+                }
+                let mdl_tbl = valid_mdl_table();
+                let mut out = HashMap::new();
+                out.insert("tidb_mdl_info".to_owned(), mdl_tbl);
+                Box::pin(async move { Ok(out) })
+            }
+            fn load_poc_schema<'a>(
+                &'a self,
+                _ts: u64,
+                _loaded_version: Option<i64>,
+                _force_full: bool,
+                policy: &'a tidb_domain::MetaReadPolicy,
+            ) -> BoxFuture<'a, Result<(i64, Option<InfoSchema>)>> {
+                self.recorded_policies
+                    .lock()
+                    .push((policy.probe_timeout, policy.full_load_timeout));
+                self.schema_calls.fetch_add(1, Ordering::SeqCst);
+                if self
+                    .fail_schema_times
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Box::pin(async {
+                        Err(Error::Kv(poc_kv::Error::Unavailable(Box::new(
+                            tikv_client::Error::StringError(
+                                "KV read timed out after 1000ms".into(),
+                            ),
+                        ))))
+                    });
+                }
+                Box::pin(async { Ok((1, Some(InfoSchema::new(1, vec![])))) })
+            }
+            fn read_mdl_rows<'a>(
+                &'a self,
+                _ts: u64,
+                _schema: &'a InfoSchema,
+                _dag: &'a DagContext,
+                policy: &'a tidb_domain::MetaReadPolicy,
+            ) -> BoxFuture<'a, Result<Vec<Vec<Value>>>> {
+                self.recorded_policies
+                    .lock()
+                    .push((policy.probe_timeout, policy.full_load_timeout));
+                self.mdl_row_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(Vec::new()) })
+            }
+        }
+
+        let flaky = Arc::new(FlakySyncKv {
+            schema_calls: AtomicUsize::new(0),
+            mdl_meta_calls: AtomicUsize::new(0),
+            mdl_row_calls: AtomicUsize::new(0),
+            fail_schema_times: AtomicUsize::new(2),
+            fail_mdl_transient_times: AtomicUsize::new(0),
+            fail_mdl_l4: AtomicBool::new(false),
+            recorded_policies: parking_lot::Mutex::new(Vec::new()),
+        });
+        let etcd = RecordedEtcd::new();
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4015, 10095),
+            DagContext::select_utc(),
+        );
+        cfg.ported_domain = false;
+        cfg.use_domain_sync_loop = false;
+        cfg.skip_register_to_dashboard = true;
+        cfg.tick = Duration::from_secs(60);
+        cfg.limits.schema_lease = Duration::from_secs(15);
+        cfg.meta_read_policy = tidb_domain::MetaReadPolicy {
+            probe_timeout: Duration::from_secs(1),
+            full_load_timeout: Duration::from_secs(5),
+            retry_backoffs: vec![
+                Duration::from_millis(2),
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+            ],
+            jitter_percent: 0,
+            max_retry_budget: None,
+        };
+
+        let sync = SchemaSync::start_with_backends_inner(
+            Arc::clone(&flaky) as Arc<dyn SyncKvBackend>,
+            Arc::new(DummyStorage) as Arc<dyn tidb_kv::kv::Storage>,
+            None,
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            cfg,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("start SchemaSync");
+        assert!(sync.wait_admissible(Duration::from_secs(3)).await);
+        assert!(flaky.schema_calls.load(Ordering::SeqCst) >= 3);
+        assert!(
+            flaky
+                .recorded_policies
+                .lock()
+                .iter()
+                .all(|&(probe, full)| probe == Duration::from_secs(1)
+                    && full == Duration::from_secs(5))
+        );
+
+        // Transient timeout inside `read_mdl_jobs_inner` retries and succeeds.
+        flaky.mdl_meta_calls.store(0, Ordering::SeqCst);
+        flaky.mdl_row_calls.store(0, Ordering::SeqCst);
+        flaky.fail_mdl_transient_times.store(2, Ordering::SeqCst);
+        let jobs = sync.inner.read_mdl_jobs_inner().await.unwrap();
+        assert!(jobs.is_empty());
+        assert_eq!(flaky.mdl_meta_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(flaky.mdl_row_calls.load(Ordering::SeqCst), 1);
+
+        // L4 incompatibility inside `probe_mdl_schema_only` and `read_mdl_jobs_inner` skips retry (1 call each).
+        flaky.fail_mdl_l4.store(true, Ordering::SeqCst);
+        flaky.mdl_meta_calls.store(0, Ordering::SeqCst);
+        assert!(sync.inner.probe_mdl_schema_only().await.is_err());
+        assert_eq!(flaky.mdl_meta_calls.load(Ordering::SeqCst), 1);
+        flaky.mdl_meta_calls.store(0, Ordering::SeqCst);
+        assert!(sync.inner.read_mdl_jobs_inner().await.is_err());
+        assert_eq!(flaky.mdl_meta_calls.load(Ordering::SeqCst), 1);
 
         sync.shutdown().await;
     }

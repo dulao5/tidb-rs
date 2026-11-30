@@ -30,10 +30,11 @@ use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
 use tidb_base::gofmt::Arg;
 use tidb_base::incompatible_metadata::{
-    DedupLogSet, MAX_SUPPORTED_TABLE_INFO_VERSION, bare_detail,
+    DedupLogSet, MAX_SUPPORTED_TABLE_INFO_VERSION, bare_detail, is_incompatible_metadata,
 };
 use tidb_base::terror;
-use tidb_kv::option::TiKVClientReadTimeout;
+use tidb_kv::kv::PriorityHigh;
+use tidb_kv::option::{Priority, TiKVClientReadTimeout};
 use tidb_kv::version::new_version;
 use tidb_model::{
     DBInfo, FKVersion1, PartitionDefinition, ReferredFKInfo, SchemaDiff, TableInfo, TableNameInfo,
@@ -1698,8 +1699,9 @@ impl InfoSchemaV2 {
             .as_ref()
             .expect("infoschema v2 needs an autoid.Requirement to read meta");
         let snapshot = r.store().get_snapshot(new_version(self.ts));
+        snapshot.set_option(Priority, Box::new(PriorityHigh));
         // Using the KV timeout read feature to address the issue of potential DDL lease expiration when
-        // the meta region leader is slow.
+        // the meta region leader is slow. Keep 3000ms for full DB table scans.
         snapshot.set_option(TiKVClientReadTimeout, Box::new(3000u64)); // 3000ms.
         meta::new_reader(snapshot)
     }
@@ -2118,11 +2120,13 @@ async fn load_table_info_once(
             format!("(Table ID {tbl_id})"),
         )
     });
+    let mut transient_retry = 0usize;
+    const TRANSIENT_BACKOFFS_MS: [u64; 3] = [200, 500, 1000];
     loop {
         let snapshot = r.store().get_snapshot(new_version(ts));
-        // Using the KV timeout read feature to address the issue of potential DDL lease expiration when
-        // the meta region leader is slow.
-        snapshot.set_option(TiKVClientReadTimeout, Box::new(3000u64)); // 3000ms.
+        snapshot.set_option(Priority, Box::new(PriorityHigh));
+        // Short 1s per-try timeout for single-table meta backfill; fast retries recover within lease.
+        snapshot.set_option(TiKVClientReadTimeout, Box::new(1000u64));
         let m = meta::new_reader(snapshot).with_strict_meta_decode(true);
 
         let (tbl_info, err) = m.get_table(db_id, tbl_id).await;
@@ -2164,6 +2168,17 @@ async fn load_table_info_once(
                     version,
                     error: detail,
                 }));
+            }
+            let non_retryable = is_incompatible_metadata(&err)
+                || ErrDBNotExists.equal(&err)
+                || ErrTableNotExists.equal(&err)
+                || tidb_base::blocked::blocked_by(&err).is_some()
+                || u16::try_from(err.code()).ok() == Some(tidb_base::errno::ErrGCTooEarly);
+            if !non_retryable && transient_retry < TRANSIENT_BACKOFFS_MS.len() {
+                let delay = Duration::from_millis(TRANSIENT_BACKOFFS_MS[transient_retry]);
+                transient_retry += 1;
+                tokio::time::sleep(delay).await;
+                continue;
             }
 
             return Err(err);
@@ -3023,5 +3038,203 @@ mod tests {
             got(data.get_table_referred_foreign_keys("db", "p", 5)),
             vec![rfk("db", "t", "fk3")]
         );
+    }
+
+    #[derive(Default)]
+    struct RecordedSnapshotOptions {
+        priority: Option<isize>,
+        internal: Option<bool>,
+        source_type: Option<String>,
+        timeout_ms: Option<u64>,
+    }
+
+    struct RecordingSnap {
+        recorded: Arc<Mutex<Vec<RecordedSnapshotOptions>>>,
+        pairs: BTreeMap<Vec<u8>, Vec<u8>>,
+        idx: usize,
+    }
+
+    impl Getter for RecordingSnap {
+        fn get<'a>(
+            &'a self,
+            _: &'a KvContext,
+            k: &'a Key,
+            _: &'a [GetOption],
+        ) -> KvFuture<'a, ValueEntry> {
+            let res = match self.pairs.get(&k.0) {
+                Some(v) => Ok(tidb_kv::kv::new_value_entry(v.clone(), 0)),
+                None => Err(tidb_kv::error::ErrNotExist.clone()),
+            };
+            Box::pin(async move { res })
+        }
+    }
+
+    impl Retriever for RecordingSnap {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f Key,
+            _: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            unimplemented!()
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f Key,
+            _: &'f Key,
+        ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+            unimplemented!()
+        }
+    }
+
+    impl BatchGetter for RecordingSnap {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a KvContext,
+            _: &'a [Key],
+            _: &'a [BatchGetOption],
+        ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+            unimplemented!()
+        }
+    }
+
+    impl Snapshot for RecordingSnap {
+        fn set_option(&self, opt: isize, val: OptionValue) {
+            let mut list = self.recorded.lock();
+            let entry = &mut list[self.idx];
+            match opt {
+                tidb_kv::option::Priority => entry.priority = val.downcast_ref::<isize>().copied(),
+                tidb_kv::option::RequestSourceInternal => {
+                    entry.internal = val.downcast_ref::<bool>().copied();
+                }
+                tidb_kv::option::RequestSourceType => {
+                    entry.source_type = val.downcast_ref::<String>().cloned();
+                }
+                tidb_kv::option::TiKVClientReadTimeout => {
+                    entry.timeout_ms = val.downcast_ref::<u64>().copied();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    struct RecordingStore {
+        recorded: Arc<Mutex<Vec<RecordedSnapshotOptions>>>,
+        pairs: BTreeMap<Vec<u8>, Vec<u8>>,
+    }
+
+    impl Storage for RecordingStore {
+        fn begin<'a>(&'a self, _: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
+            unimplemented!()
+        }
+        fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
+            let mut list = self.recorded.lock();
+            let idx = list.len();
+            list.push(RecordedSnapshotOptions::default());
+            Arc::new(RecordingSnap {
+                recorded: Arc::clone(&self.recorded),
+                pairs: self.pairs.clone(),
+                idx,
+            })
+        }
+        fn get_client(&self) -> Arc<dyn Client> {
+            unimplemented!()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            String::new()
+        }
+        fn current_version<'a>(&'a self, _: &'a str) -> KvFuture<'a, Version> {
+            unimplemented!()
+        }
+        fn name(&self) -> String {
+            String::new()
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+    }
+
+    struct RecordingReq(Arc<RecordingStore>);
+
+    impl Requirement for RecordingReq {
+        fn store(&self) -> Arc<dyn Storage> {
+            Arc::clone(&self.0) as Arc<dyn Storage>
+        }
+    }
+
+    #[test]
+    fn snapshot_reader_and_load_table_info_set_priority_source_and_tiered_timeouts() {
+        let data = new_data();
+        let db = DBInfo {
+            id: 2001,
+            name: ci("test"),
+            ..Default::default()
+        };
+        data.add_db(1, db.clone());
+        data.add_name_only(TableItem {
+            db_name: ci("test"),
+            db_id: 2001,
+            table_name: ci("t1"),
+            table_id: 2002,
+            schema_version: 1,
+            tomb: false,
+        });
+        let s = crate::structure::new_structure(
+            Arc::new(RecordingSnap {
+                recorded: Arc::new(Mutex::new(vec![RecordedSnapshotOptions::default()])),
+                pairs: BTreeMap::new(),
+                idx: 0,
+            }),
+            b"m",
+        );
+        let mut pairs = BTreeMap::new();
+        pairs.insert(
+            s.encode_hash_data_key(b"DBs", &meta::db_key_of(2001)),
+            db.marshal_json().unwrap().into_bytes(),
+        );
+        let tbl = TableInfo {
+            id: 2002,
+            name: ci("t1"),
+            state: tidb_model::StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        pairs.insert(
+            s.encode_hash_data_key(&meta::db_key_of(2001), &meta::table_key_of(2002)),
+            tbl.marshal_json().unwrap().into_bytes(),
+        );
+        let store = Arc::new(RecordingStore {
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            pairs,
+        });
+        let mut is = new_info_schema_v2(
+            Some(Arc::new(RecordingReq(Arc::clone(&store)))),
+            None,
+            Arc::clone(&data),
+        );
+        Arc::make_mut(&mut is.misc).schema_meta_version = 1;
+
+        // 1. Full DB list reader uses PriorityHigh, InternalTxnMeta, 3000ms.
+        let _ = is.snapshot_reader();
+        // 2. On-demand single-table backfill uses PriorityHigh, InternalTxnMeta, 1000ms.
+        let loaded = futures::executor::block_on(is.table_by_id(Ctx::background(), 2002)).unwrap();
+        assert_eq!(loaded.meta().id, 2002);
+
+        let recorded = store.recorded.lock();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].priority, Some(PriorityHigh));
+        assert_eq!(recorded[0].internal, Some(true));
+        assert_eq!(recorded[0].source_type.as_deref(), Some("others"));
+        assert_eq!(recorded[0].timeout_ms, Some(3000));
+
+        assert_eq!(recorded[1].priority, Some(PriorityHigh));
+        assert_eq!(recorded[1].internal, Some(true));
+        assert_eq!(recorded[1].source_type.as_deref(), Some("others"));
+        assert_eq!(recorded[1].timeout_ms, Some(1000));
     }
 }

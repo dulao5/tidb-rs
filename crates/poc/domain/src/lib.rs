@@ -67,6 +67,9 @@ pub enum Error {
     Base(#[from] tidb_base::Error),
     #[error("{0}")]
     Sql(String),
+    /// Deterministic metadata/JSON/systable-decode failure that must fail fast without retrying.
+    #[error("{0}")]
+    NonRetryableMeta(String),
     #[error("{0}")]
     Other(String),
 }

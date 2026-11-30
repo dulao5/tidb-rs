@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use etcd_client::{Client as EtcdClient, ConnectOptions, WatchOptions};
 use futures::future::BoxFuture;
-use poc_kv::{KeyRange, KvClient};
+use poc_kv::{KeyRange, KvClient, ReadOptions};
 use tidb_base::gostd::time::{Location, utc};
 use tidb_base::incompatible_metadata::{
     bare_msg, incompatible_systable_err, is_core_systable, is_incompatible_metadata,
@@ -38,8 +38,9 @@ use tidb_base::incompatible_metadata::{
 };
 use tidb_base::mysql::{PrivilegeType, new_priv_from_column, new_priv_from_set_enum};
 use tidb_domain::{
-    SystableSource, UpgradeGuard, classify_systable_error, classify_systable_error_msg,
-    decode_and_validate_core_systable, extract_core_systable_from_error,
+    DEFAULT_SCHEMA_LEASE, MetaReadPolicy, SystableSource, UpgradeGuard, classify_systable_error,
+    classify_systable_error_msg, decode_and_validate_core_systable,
+    extract_core_systable_from_error,
 };
 use tidb_meta::keys as meta_keys;
 use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
@@ -163,7 +164,14 @@ impl Inner {
 
     async fn reload(&self) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        let res = load_privileges_from_kv(&self.kv).await;
+        let mut stop_rx = self.stop.subscribe();
+        let res = load_privileges_from_backend(
+            &self.kv,
+            &MetaReadPolicy::default(),
+            DEFAULT_SCHEMA_LEASE,
+            Some(&mut stop_rx),
+        )
+        .await;
         match res {
             Ok(next) => {
                 self.handle.replace(next);
@@ -182,7 +190,15 @@ impl Inner {
     /// triggered by etcd `/tidb/sysvars` (`SET GLOBAL`) notifications and the 30s fallback tick.
     async fn reload_default_password_lifetime(&self) -> Result<()> {
         let _guard = self.reload_lock.lock().await;
-        match load_default_password_lifetime_from_kv(&self.kv).await {
+        let mut stop_rx = self.stop.subscribe();
+        match load_default_password_lifetime_from_backend(
+            &self.kv,
+            &MetaReadPolicy::default(),
+            DEFAULT_SCHEMA_LEASE,
+            Some(&mut stop_rx),
+        )
+        .await
+        {
             Ok(next) => {
                 self.report_reload_outcome(false, &Ok(()));
                 let cur = self.handle.get();
@@ -458,49 +474,103 @@ async fn drain_watch_burst(
     Ok(batched)
 }
 
-/// Loads all `mysql.*` privilege tables from TiKV at a single consistent TSO snapshot.
-pub async fn load_privileges_from_kv(kv: &KvClient) -> Result<MySQLPrivilege> {
-    let ts = kv.current_ts().await?;
-    let tables = load_mysql_table_infos(kv, ts).await?;
-
-    let mut mp = MySQLPrivilege::new();
-
-    // `mysql.user` is mandatory (matching Go `MySQLPrivilege.LoadAll`).
-    let user_tbl = tables
-        .get("user")
-        .ok_or_else(|| Error::Other("mysql.user table not found in cluster metadata".to_owned()))?;
-    let user_rows = scan_table_records(kv, ts, user_tbl.id).await?;
-    decode_mysql_user(user_tbl, &user_rows, &mut mp)?;
-
-    // Remaining tables (7 privilege tables + `mysql.global_variables` for
-    // `default_password_lifetime`): load if present; fail the whole snapshot on decode/KV error.
-    type DecoderFn = fn(&TableInfo, &[(Vec<u8>, Vec<u8>)], &mut MySQLPrivilege) -> Result<()>;
-    for (name, decoder) in [
-        ("global_priv", decode_mysql_global_priv as DecoderFn),
-        ("db", decode_mysql_db),
-        ("tables_priv", decode_mysql_tables_priv),
-        ("columns_priv", decode_mysql_columns_priv),
-        ("global_grants", decode_mysql_global_grants),
-        ("default_roles", decode_mysql_default_roles),
-        ("role_edges", decode_mysql_role_edges),
-        ("global_variables", decode_mysql_global_variables),
-    ] {
-        match tables.get(name) {
-            Some(tbl) => {
-                let rows = scan_table_records(kv, ts, tbl.id).await?;
-                decoder(tbl, &rows, &mut mp)?;
+/// Returns `true` for transient KV/network/timeout errors during control-plane metadata &
+/// privilege/sysvar scans, and `false` for deterministic metadata/JSON/systable/decode failures
+/// that must fail immediately without burning retry budget inside `schema_lease`.
+pub(crate) fn is_retryable_poc_error(err: &Error) -> bool {
+    match err {
+        Error::Base(base) => MetaReadPolicy::is_retryable_meta_error(base),
+        Error::Kv(kv_err) => {
+            if let Some(base) = kv_err.as_tidb_error() {
+                return MetaReadPolicy::is_retryable_meta_error(base);
             }
-            None => {
-                tidb_base::log_warn!(
-                    "optional mysql privilege table not found in metadata",
-                    "table" => name,
-                );
-            }
+            !matches!(kv_err, poc_kv::Error::KeyError(_))
+        }
+        Error::Meta(_) | Error::Sql(_) | Error::NonRetryableMeta(_) => false,
+        Error::Etcd(_) | Error::Timeout => true,
+        Error::Other(msg) => {
+            let dummy = tidb_base::errors::new(msg.clone());
+            MetaReadPolicy::is_retryable_meta_error(&dummy)
+                && extract_core_systable_from_error(msg)
+                    .and_then(|tbl| classify_systable_error_msg("mysql", tbl, msg))
+                    .is_none()
         }
     }
+}
 
-    mp.sort_all();
-    Ok(mp)
+/// Loads all `mysql.*` privilege tables from TiKV at a single consistent TSO snapshot.
+pub async fn load_privileges_from_kv(kv: &KvClient) -> Result<MySQLPrivilege> {
+    load_privileges_from_backend(kv, &MetaReadPolicy::default(), DEFAULT_SCHEMA_LEASE, None).await
+}
+
+pub(crate) async fn load_privileges_from_backend(
+    kv: &dyn PrivilegeKvBackend,
+    policy: &MetaReadPolicy,
+    schema_lease: Duration,
+    exit_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) -> Result<MySQLPrivilege> {
+    let meta_opts = ReadOptions::internal_control(
+        tidb_kv::option::InternalTxnPrivilege,
+        Some(policy.probe_timeout),
+    );
+    let data_opts = ReadOptions::internal_control(
+        tidb_kv::option::InternalTxnPrivilege,
+        Some(policy.full_load_timeout),
+    );
+    policy
+        .retry_budgeted(schema_lease, exit_rx, is_retryable_poc_error, || async {
+            let ts = kv.current_ts().await?;
+            let tables = load_mysql_table_infos_filtered_with_options(
+                kv,
+                ts,
+                LOADED_MYSQL_TABLES,
+                &meta_opts,
+            )
+            .await?;
+
+            let mut mp = MySQLPrivilege::new();
+
+            // `mysql.user` is mandatory (matching Go `MySQLPrivilege.LoadAll`).
+            let user_tbl = tables.get("user").ok_or_else(|| {
+                Error::NonRetryableMeta("mysql.user table not found in cluster metadata".to_owned())
+            })?;
+            let user_rows =
+                scan_table_records_with_options(kv, ts, user_tbl.id, &data_opts).await?;
+            decode_mysql_user(user_tbl, &user_rows, &mut mp)?;
+
+            // Remaining tables (7 privilege tables + `mysql.global_variables` for
+            // `default_password_lifetime`): load if present; fail the whole snapshot on decode/KV error.
+            type DecoderFn =
+                fn(&TableInfo, &[(Vec<u8>, Vec<u8>)], &mut MySQLPrivilege) -> Result<()>;
+            for (name, decoder) in [
+                ("global_priv", decode_mysql_global_priv as DecoderFn),
+                ("db", decode_mysql_db),
+                ("tables_priv", decode_mysql_tables_priv),
+                ("columns_priv", decode_mysql_columns_priv),
+                ("global_grants", decode_mysql_global_grants),
+                ("default_roles", decode_mysql_default_roles),
+                ("role_edges", decode_mysql_role_edges),
+                ("global_variables", decode_mysql_global_variables),
+            ] {
+                match tables.get(name) {
+                    Some(tbl) => {
+                        let rows =
+                            scan_table_records_with_options(kv, ts, tbl.id, &data_opts).await?;
+                        decoder(tbl, &rows, &mut mp)?;
+                    }
+                    None => {
+                        tidb_base::log_warn!(
+                            "optional mysql privilege table not found in metadata",
+                            "table" => name,
+                        );
+                    }
+                }
+            }
+
+            mp.sort_all();
+            Ok(mp)
+        })
+        .await
 }
 
 /// Lowercase names of `mysql.*` tables actually loaded by [`load_privileges_from_kv`].
@@ -528,19 +598,46 @@ fn peek_mysql_table_lower_name(raw: &[u8]) -> Option<String> {
 
 /// Loads only `@@global.default_password_lifetime` from `mysql.global_variables` at a fresh TSO.
 pub async fn load_default_password_lifetime_from_kv(kv: &KvClient) -> Result<Option<u64>> {
-    let ts = kv.current_ts().await?;
-    let tables = load_mysql_table_infos_filtered(kv, ts, &["global_variables"]).await?;
-    let Some(tbl) = tables.get("global_variables") else {
-        return Ok(Some(0));
-    };
-    let rows = scan_table_records(kv, ts, tbl.id).await?;
-    parse_default_password_lifetime(tbl, &rows)
+    load_default_password_lifetime_from_backend(
+        kv,
+        &MetaReadPolicy::default(),
+        DEFAULT_SCHEMA_LEASE,
+        None,
+    )
+    .await
 }
 
-/// Reads `TableInfo` entries for [`LOADED_MYSQL_TABLES`] under `mysql` DB metadata at `ts`.
-/// Fails hard on corrupted JSON for any target table rather than silently treating it as missing.
-async fn load_mysql_table_infos(kv: &KvClient, ts: u64) -> Result<HashMap<String, TableInfo>> {
-    load_mysql_table_infos_filtered(kv, ts, LOADED_MYSQL_TABLES).await
+pub(crate) async fn load_default_password_lifetime_from_backend(
+    kv: &dyn PrivilegeKvBackend,
+    policy: &MetaReadPolicy,
+    schema_lease: Duration,
+    exit_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<u64>> {
+    let meta_opts = ReadOptions::internal_control(
+        tidb_kv::option::InternalTxnPrivilege,
+        Some(policy.probe_timeout),
+    );
+    let data_opts = ReadOptions::internal_control(
+        tidb_kv::option::InternalTxnPrivilege,
+        Some(policy.full_load_timeout),
+    );
+    policy
+        .retry_budgeted(schema_lease, exit_rx, is_retryable_poc_error, || async {
+            let ts = kv.current_ts().await?;
+            let tables = load_mysql_table_infos_filtered_with_options(
+                kv,
+                ts,
+                &["global_variables"],
+                &meta_opts,
+            )
+            .await?;
+            let Some(tbl) = tables.get("global_variables") else {
+                return Ok(Some(0));
+            };
+            let rows = scan_table_records_with_options(kv, ts, tbl.id, &data_opts).await?;
+            parse_default_password_lifetime(tbl, &rows)
+        })
+        .await
 }
 
 /// Updates L4 privilege refusal state on `UpgradeGuard` without losing track of transient vs
@@ -615,17 +712,64 @@ pub(crate) fn apply_privilege_reload_outcome(
 
 pub(crate) type KvPairsFuture<'a> = BoxFuture<'a, Result<Vec<(Vec<u8>, Vec<u8>)>>>;
 
+#[cfg(test)]
 pub(crate) trait MetaKvReader: Send + Sync {
     fn scan_all(&self, ts: u64, range: KeyRange) -> KvPairsFuture<'_>;
 }
 
-impl MetaKvReader for KvClient {
-    fn scan_all(&self, ts: u64, range: KeyRange) -> KvPairsFuture<'_> {
+pub(crate) trait PrivilegeKvBackend: Send + Sync {
+    fn current_ts(&self) -> BoxFuture<'_, Result<u64>>;
+    fn scan_all_with_options(
+        &self,
+        ts: u64,
+        range: KeyRange,
+        options: &ReadOptions,
+    ) -> KvPairsFuture<'_>;
+    fn scan_limit_with_options(
+        &self,
+        ts: u64,
+        range: KeyRange,
+        limit: u32,
+        options: &ReadOptions,
+    ) -> KvPairsFuture<'_>;
+}
+
+impl PrivilegeKvBackend for KvClient {
+    fn current_ts(&self) -> BoxFuture<'_, Result<u64>> {
         let kv = self.clone();
-        Box::pin(async move { Ok(kv.snapshot(ts).scan_all(range).await?) })
+        Box::pin(async move { Ok(kv.current_ts().await?) })
+    }
+
+    fn scan_all_with_options(
+        &self,
+        ts: u64,
+        range: KeyRange,
+        options: &ReadOptions,
+    ) -> KvPairsFuture<'_> {
+        let kv = self.clone();
+        let opts = options.clone();
+        Box::pin(async move { Ok(kv.snapshot_with_options(ts, opts).scan_all(range).await?) })
+    }
+
+    fn scan_limit_with_options(
+        &self,
+        ts: u64,
+        range: KeyRange,
+        limit: u32,
+        options: &ReadOptions,
+    ) -> KvPairsFuture<'_> {
+        let kv = self.clone();
+        let opts = options.clone();
+        Box::pin(async move {
+            Ok(kv
+                .snapshot_with_options(ts, opts)
+                .scan(range, limit)
+                .await?)
+        })
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn load_mysql_table_infos_filtered_with(
     kv: &dyn MetaKvReader,
     ts: u64,
@@ -637,12 +781,16 @@ pub(crate) async fn load_mysql_table_infos_filtered_with(
     decode_mysql_table_infos_pairs(pairs, &prefix, wanted)
 }
 
-pub(crate) async fn load_mysql_table_infos_filtered(
-    kv: &KvClient,
+pub(crate) async fn load_mysql_table_infos_filtered_with_options(
+    kv: &dyn PrivilegeKvBackend,
     ts: u64,
     wanted: &[&str],
+    options: &ReadOptions,
 ) -> Result<HashMap<String, TableInfo>> {
-    load_mysql_table_infos_filtered_with(kv, ts, wanted).await
+    let prefix = meta_keys::hash_data_prefix(&meta_keys::db_key(MYSQL_DB_ID));
+    let range = KeyRange::new(prefix.clone(), meta_keys::prefix_next(&prefix));
+    let pairs = kv.scan_all_with_options(ts, range, options).await?;
+    decode_mysql_table_infos_pairs(pairs, &prefix, wanted)
 }
 
 pub(crate) fn decode_mysql_table_infos_pairs(
@@ -674,7 +822,7 @@ pub(crate) fn decode_mysql_table_infos_pairs(
             // extensions never trigger L4 node refusal.
             let mut tbl = TableInfo::default();
             tbl.unmarshal_json(&v).map_err(|e| {
-                Error::Other(format!(
+                Error::NonRetryableMeta(format!(
                     "corrupted TableInfo JSON in mysql meta (table_id={table_id}): {e}"
                 ))
             })?;
@@ -687,29 +835,31 @@ pub(crate) fn decode_mysql_table_infos_pairs(
     Ok(out)
 }
 
-/// Scans all record keys `t<table_id>_r...` of `table_id` at snapshot `ts`.
-pub(crate) async fn scan_table_records(
-    kv: &KvClient,
+/// Scans all record keys `t<table_id>_r...` of `table_id` at snapshot `ts` with explicit options.
+pub(crate) async fn scan_table_records_with_options(
+    kv: &dyn PrivilegeKvBackend,
     ts: u64,
     table_id: i64,
+    options: &ReadOptions,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let start = tc::gen_table_record_prefix(table_id);
     let end = start.prefix_next();
-    let pairs = kv
-        .snapshot(ts)
-        .scan_all(KeyRange::new(start.0, end.0))
-        .await?;
-    Ok(pairs)
+    kv.scan_all_with_options(ts, KeyRange::new(start.0, end.0), options)
+        .await
 }
 
 /// Returns `true` if `table_id` has at least one record key `t<table_id>_r...` at snapshot `ts`
 /// (equivalent to `SELECT 1 FROM mysql.<table> LIMIT 1`).
-pub(crate) async fn table_has_any_record(kv: &KvClient, ts: u64, table_id: i64) -> Result<bool> {
+pub(crate) async fn table_has_any_record_with_options(
+    kv: &dyn PrivilegeKvBackend,
+    ts: u64,
+    table_id: i64,
+    options: &ReadOptions,
+) -> Result<bool> {
     let start = tc::gen_table_record_prefix(table_id);
     let end = start.prefix_next();
     let pairs = kv
-        .snapshot(ts)
-        .scan(KeyRange::new(start.0, end.0), 1)
+        .scan_limit_with_options(ts, KeyRange::new(start.0, end.0), 1, options)
         .await?;
     Ok(!pairs.is_empty())
 }
@@ -736,13 +886,15 @@ impl<'a> RowDecoder<'a> {
     }
 
     fn decode(&self, key: &[u8], val: &[u8]) -> Result<HashMap<i64, Datum>> {
-        let row = tc::decode_row_to_datum_map(val, &self.col_types, Some(&self.loc))
-            .map_err(|e| Error::Other(format!("decode row of mysql.{}: {e}", self.table_name)))?;
+        let row =
+            tc::decode_row_to_datum_map(val, &self.col_types, Some(&self.loc)).map_err(|e| {
+                Error::NonRetryableMeta(format!("decode row of mysql.{}: {e}", self.table_name))
+            })?;
         if self.handle_col_ids.is_empty() {
             return Ok(row);
         }
         let handle = tc::decode_row_key(key).map_err(|e| {
-            Error::Other(format!("decode handle of mysql.{}: {e}", self.table_name))
+            Error::NonRetryableMeta(format!("decode handle of mysql.{}: {e}", self.table_name))
         })?;
         let (merged, res) = tc::decode_handle_to_datum_map(
             Some(&handle),
@@ -752,7 +904,7 @@ impl<'a> RowDecoder<'a> {
             Some(row),
         );
         res.map_err(|e| {
-            Error::Other(format!(
+            Error::NonRetryableMeta(format!(
                 "decode handle datums of mysql.{}: {e}",
                 self.table_name
             ))
@@ -2490,5 +2642,270 @@ mod tests {
             crate::read_unknown_metadata_gauge(tidb_metrics::UNKNOWN_META_SYSTABLE),
             0
         );
+    }
+
+    type TestRecordMap = HashMap<i64, Vec<(Vec<u8>, Vec<u8>)>>;
+
+    struct RecordingPrivilegeBackend {
+        recorded: parking_lot::Mutex<Vec<(String, ReadOptions)>>,
+        transient_failures_left: std::sync::atomic::AtomicUsize,
+        meta_pairs: parking_lot::Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+        record_pairs: parking_lot::Mutex<TestRecordMap>,
+        ts_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RecordingPrivilegeBackend {
+        fn new(meta_pairs: Vec<(Vec<u8>, Vec<u8>)>, record_pairs: TestRecordMap) -> Self {
+            Self {
+                recorded: parking_lot::Mutex::new(Vec::new()),
+                transient_failures_left: std::sync::atomic::AtomicUsize::new(0),
+                meta_pairs: parking_lot::Mutex::new(meta_pairs),
+                record_pairs: parking_lot::Mutex::new(record_pairs),
+                ts_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PrivilegeKvBackend for RecordingPrivilegeBackend {
+        fn current_ts(&self) -> BoxFuture<'_, Result<u64>> {
+            self.ts_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(42) })
+        }
+
+        fn scan_all_with_options(
+            &self,
+            _ts: u64,
+            range: KeyRange,
+            options: &ReadOptions,
+        ) -> KvPairsFuture<'_> {
+            let meta_prefix = meta_keys::hash_data_prefix(&meta_keys::db_key(MYSQL_DB_ID));
+            let is_meta = range.start == meta_prefix;
+            let label = if is_meta {
+                "meta".to_owned()
+            } else {
+                "records".to_owned()
+            };
+            self.recorded.lock().push((label, options.clone()));
+            if is_meta
+                && self
+                    .transient_failures_left
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| n.checked_sub(1),
+                    )
+                    .is_ok()
+            {
+                return Box::pin(async {
+                    Err(Error::Kv(poc_kv::Error::Unavailable(Box::new(
+                        tikv_client::Error::StringError("KV read timed out after 1000ms".into()),
+                    ))))
+                });
+            }
+            let pairs = if is_meta {
+                self.meta_pairs.lock().clone()
+            } else {
+                let mut matched = Vec::new();
+                for (tid, rows) in self.record_pairs.lock().iter() {
+                    if tc::gen_table_record_prefix(*tid).0 == range.start {
+                        matched = rows.clone();
+                        break;
+                    }
+                }
+                matched
+            };
+            Box::pin(async move { Ok(pairs) })
+        }
+
+        fn scan_limit_with_options(
+            &self,
+            _ts: u64,
+            range: KeyRange,
+            _limit: u32,
+            options: &ReadOptions,
+        ) -> KvPairsFuture<'_> {
+            self.recorded
+                .lock()
+                .push(("limit".to_owned(), options.clone()));
+            let mut matched = Vec::new();
+            for (tid, rows) in self.record_pairs.lock().iter() {
+                if tc::gen_table_record_prefix(*tid).0 == range.start {
+                    if let Some(first) = rows.first() {
+                        matched.push(first.clone());
+                    }
+                    break;
+                }
+            }
+            Box::pin(async move { Ok(matched) })
+        }
+    }
+
+    #[test]
+    fn privilege_loads_apply_priority_internal_source_tiered_timeouts_and_retry() {
+        use tidb_parser::model::CIStr;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make_pair = |id: i64, json: String| {
+            let key = meta_keys::hash_data_key(
+                &meta_keys::db_key(MYSQL_DB_ID),
+                &meta_keys::table_key(id),
+            );
+            (key, json.into_bytes())
+        };
+        let user_tbl = TableInfo {
+            id: 3,
+            name: CIStr::new("user"),
+            columns: Some(vec![
+                char_col(1, 0, "Host"),
+                char_col(2, 1, "User"),
+                char_col(3, 2, "authentication_string"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let gv_tbl = TableInfo {
+            id: 4,
+            name: CIStr::new("global_variables"),
+            columns: Some(vec![
+                char_col(1, 0, "VARIABLE_NAME"),
+                char_col(2, 1, "VARIABLE_VALUE"),
+            ]),
+            state: StatePublic,
+            version: 5,
+            ..Default::default()
+        };
+        let user_rows = vec![encode_v2_record(
+            3,
+            1,
+            &[1, 2, 3],
+            &[
+                new_string_datum("%".to_owned()),
+                new_string_datum("root".to_owned()),
+                new_string_datum(String::new()),
+            ],
+        )];
+        let gv_rows = vec![encode_v2_record(
+            4,
+            1,
+            &[1, 2],
+            &[
+                new_string_datum("default_password_lifetime".to_owned()),
+                new_string_datum("90".to_owned()),
+            ],
+        )];
+        let backend = RecordingPrivilegeBackend::new(
+            vec![
+                make_pair(3, user_tbl.marshal_json().unwrap()),
+                make_pair(4, gv_tbl.marshal_json().unwrap()),
+            ],
+            HashMap::from([(3, user_rows), (4, gv_rows)]),
+        );
+        backend
+            .transient_failures_left
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let fast_policy = MetaReadPolicy {
+            probe_timeout: Duration::from_secs(1),
+            full_load_timeout: Duration::from_secs(5),
+            retry_backoffs: vec![
+                Duration::from_millis(2),
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+            ],
+            jitter_percent: 0,
+            max_retry_budget: None,
+        };
+
+        rt.block_on(async {
+            let mp =
+                load_privileges_from_backend(&backend, &fast_policy, Duration::from_secs(15), None)
+                    .await
+                    .unwrap();
+            assert!(mp.match_user("root", "127.0.0.1").is_some());
+            assert_eq!(mp.default_password_lifetime(), Some(90));
+            assert_eq!(
+                backend.ts_calls.load(std::sync::atomic::Ordering::SeqCst),
+                3
+            );
+
+            let recorded = std::mem::take(&mut *backend.recorded.lock());
+            let meta_opts: Vec<_> = recorded
+                .iter()
+                .filter(|(k, _)| k == "meta")
+                .map(|(_, o)| o)
+                .collect();
+            let rec_opts: Vec<_> = recorded
+                .iter()
+                .filter(|(k, _)| k == "records")
+                .map(|(_, o)| o)
+                .collect();
+            assert!(!meta_opts.is_empty());
+            assert!(!rec_opts.is_empty());
+            for o in meta_opts {
+                assert_eq!(o.priority, tidb_kv::kv::PriorityHigh);
+                assert!(o.request_source.request_source_internal);
+                assert_eq!(
+                    o.request_source.request_source_type,
+                    tidb_kv::option::InternalTxnPrivilege
+                );
+                assert_eq!(o.timeout, Some(Duration::from_secs(1)));
+            }
+            for o in rec_opts {
+                assert_eq!(o.priority, tidb_kv::kv::PriorityHigh);
+                assert!(o.request_source.request_source_internal);
+                assert_eq!(
+                    o.request_source.request_source_type,
+                    tidb_kv::option::InternalTxnPrivilege
+                );
+                assert_eq!(o.timeout, Some(Duration::from_secs(5)));
+            }
+
+            // Lightweight default_password_lifetime probe also applies tiered options and retries.
+            backend
+                .ts_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            backend
+                .transient_failures_left
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            let pwd = load_default_password_lifetime_from_backend(
+                &backend,
+                &fast_policy,
+                Duration::from_secs(15),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pwd, Some(90));
+            assert_eq!(
+                backend.ts_calls.load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
+
+            // L4 incompatible systable fails in 1 attempt without retrying.
+            let mut bad_user = user_tbl;
+            bad_user.version = 6;
+            *backend.meta_pairs.lock() = vec![make_pair(3, bad_user.marshal_json().unwrap())];
+            backend
+                .ts_calls
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let err =
+                load_privileges_from_backend(&backend, &fast_policy, Duration::from_secs(15), None)
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.as_base_error()
+                    .is_some_and(tidb_base::incompatible_metadata::is_incompatible_metadata),
+                "expected L4 error, got {err}"
+            );
+            assert_eq!(
+                backend.ts_calls.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+        });
     }
 }
