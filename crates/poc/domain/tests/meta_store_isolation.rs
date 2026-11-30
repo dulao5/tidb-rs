@@ -472,6 +472,10 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
         ]
     );
 
+    // Match client-go `txnsnapshot/scan.go:265` and `#591`'s `poc-kv` scan semantics:
+    // `ScanRequest` keeps the default 60s `ReadTimeoutMedium` on the wire while `KVStreamScanner`
+    // enforces `MetaReadTier::Probe` (1s) / `FullLoad` (5s) locally per attempt (`elapsed < 2s`
+    // above proves the 1s local Probe timeout fired instead of stalling 2.5s or 60s).
     let recorded = state.recorded_scans.lock().clone();
     assert_eq!(recorded.len(), 2);
     assert_eq!(
@@ -479,7 +483,7 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
         RecordedScan {
             priority: kvrpcpb::CommandPri::High as i32,
             request_source: "internal_others".to_owned(),
-            max_execution_duration_ms: 1000,
+            max_execution_duration_ms: 60_000,
         }
     );
     assert_eq!(
@@ -487,7 +491,7 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
         RecordedScan {
             priority: kvrpcpb::CommandPri::High as i32,
             request_source: "internal_others".to_owned(),
-            max_execution_duration_ms: 5000,
+            max_execution_duration_ms: 60_000,
         }
     );
 
