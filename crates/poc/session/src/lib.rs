@@ -1203,6 +1203,25 @@ impl PocState {
             }
             return Ok(rs);
         }
+        // Constitution Art. 5 / D07.1-D2 (ruling R44): in a mixed cluster where a Go TiDB node
+        // persisted a non-`leader` global `tidb_replica_read` (loaded with relaxed validation on
+        // session connect), reject table reads with 1235 instead of silently reading the leader.
+        // Read `vars.replica_read` directly because `default_vars.stmt_ctx().is_read_only` is not
+        // set on the PoC path (every PoC SELECT is read-only). Constant SELECTs (such as
+        // `SELECT @@tidb_replica_read`) and `SET tidb_replica_read = 'leader'` remain allowed so
+        // operators can inspect and recover the session.
+        let vars = self.default_session()?.vars();
+        if vars.replica_read != 0 {
+            let raw = vars.get_system_var("tidb_replica_read").0;
+            let name = if raw.is_empty() {
+                "non-leader"
+            } else {
+                raw.as_str()
+            };
+            return Err(SqlError::not_supported(format!(
+                "tidb_replica_read='{name}' (only 'leader' is supported)"
+            )));
+        }
         let (plan, rows) = if self.txn_context()? {
             self.txn_read(sel, params).await?
         } else {

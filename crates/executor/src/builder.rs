@@ -944,6 +944,7 @@ impl ExecutorBuilder {
 
         let sess_vars = sctx.get_session_vars();
         let replica_read_type = sess_vars.get_replica_read();
+        snapshot.set_option(kvopt::ReplicaRead, Box::new(replica_read_type));
         snapshot.set_option(
             kvopt::ReadReplicaScope,
             Box::new(self.read_replica_scope.clone()),
@@ -2515,5 +2516,97 @@ mod tests {
             b.err.unwrap().to_string(),
             "a TopN plan that is not a *core.PhysicalTopN"
         );
+    }
+
+    /// Ruling R44: `ExecutorBuilder::get_snapshot` forwards `kvopt::ReplicaRead` to the
+    /// snapshot for both relaxed-loaded mixed-cluster global `tidb_replica_read` and
+    /// `/*+ READ_CONSISTENT_REPLICA() */` statement hints so `KVSnapshot::check_supported`
+    /// rejects non-leader PointGet/BatchPointGet/snapshot reads with `1235`.
+    #[tokio::test]
+    async fn get_snapshot_forwards_replica_read_from_relaxed_global_and_hint() {
+        use parking_lot::Mutex;
+        use tidb_kv::context::Context;
+        use tidb_kv::key::Key;
+        use tidb_kv::kv::{
+            BatchGetOption, BatchGetter, GetOption, Getter, Iterator as KvIterator, KvFuture,
+            Retriever, Snapshot, ValueEntry,
+        };
+        use tidb_kv::option::ReplicaReadFollower;
+
+        struct RecordingSnap {
+            replica_read: Mutex<Option<ReplicaReadType>>,
+        }
+        impl Getter for RecordingSnap {
+            fn get<'a>(
+                &'a self,
+                _: &'a Context,
+                _: &'a Key,
+                _: &'a [GetOption],
+            ) -> KvFuture<'a, ValueEntry> {
+                Box::pin(async { Err(Error::plain("unused")) })
+            }
+        }
+        impl Retriever for RecordingSnap {
+            fn iter<'a: 'f, 'f>(
+                &'a self,
+                _: &'f Key,
+                _: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                Box::pin(async { Err(Error::plain("unused")) })
+            }
+            fn iter_reverse<'a: 'f, 'f>(
+                &'a self,
+                _: &'f Key,
+                _: &'f Key,
+            ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+                Box::pin(async { Err(Error::plain("unused")) })
+            }
+        }
+        impl BatchGetter for RecordingSnap {
+            fn batch_get<'a>(
+                &'a self,
+                _: &'a Context,
+                _: &'a [Key],
+                _: &'a [BatchGetOption],
+            ) -> KvFuture<'a, std::collections::HashMap<Vec<u8>, ValueEntry>> {
+                Box::pin(async { Err(Error::plain("unused")) })
+            }
+        }
+        impl Snapshot for RecordingSnap {
+            fn set_option(&self, opt: isize, val: Box<dyn std::any::Any + Send + Sync>) {
+                if opt == kvopt::ReplicaRead
+                    && let Some(&rr) = val.downcast_ref::<ReplicaReadType>()
+                {
+                    *self.replica_read.lock() = Some(rr);
+                }
+            }
+        }
+
+        // Case 1: relaxed-loaded mixed-cluster global value ('follower').
+        let snap1 = Arc::new(RecordingSnap {
+            replica_read: Mutex::new(None),
+        });
+        let mut s = MockSession::new(100);
+        s.vars.stmt_ctx_mut().is_read_only = true;
+        s.vars
+            .set_system_var_with_relaxed_validation("tidb_replica_read", "follower")
+            .unwrap();
+        s.snapshot = Some(Arc::clone(&snap1) as Arc<dyn Snapshot>);
+        let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+        b.get_snapshot(&mut s).await.unwrap();
+        assert_eq!(*snap1.replica_read.lock(), Some(ReplicaReadFollower));
+
+        // Case 2: session stays 'leader', statement carries READ_CONSISTENT_REPLICA hint.
+        let snap2 = Arc::new(RecordingSnap {
+            replica_read: Mutex::new(None),
+        });
+        let mut s = MockSession::new(100);
+        s.vars.stmt_ctx_mut().is_read_only = true;
+        s.vars.stmt_ctx_mut().stmt_hints.has_replica_read_hint = true;
+        s.vars.stmt_ctx_mut().stmt_hints.replica_read = ReplicaReadFollower.0;
+        s.snapshot = Some(Arc::clone(&snap2) as Arc<dyn Snapshot>);
+        let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+        b.get_snapshot(&mut s).await.unwrap();
+        assert_eq!(*snap2.replica_read.lock(), Some(ReplicaReadFollower));
     }
 }

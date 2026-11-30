@@ -151,6 +151,21 @@ impl ReplicaReadType {
     pub fn is_closest_read(self) -> bool {
         self == ReplicaReadClosest
     }
+
+    /// Canonical `tidb_replica_read` string for error reporting (ruling R44).
+    // glue: formats ReplicaReadType as the canonical tidb_replica_read enum string
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplicaReadLeader => "leader",
+            ReplicaReadFollower => "follower",
+            ReplicaReadMixed => "leader-and-follower",
+            ReplicaReadClosest => "closest-replicas",
+            ReplicaReadClosestAdaptive => "closest-adaptive",
+            ReplicaReadLearner => "learner",
+            ReplicaReadPreferLeader => "prefer-leader",
+            _ => "unknown",
+        }
+    }
 }
 
 /// GetInternalSourceType get internal source
