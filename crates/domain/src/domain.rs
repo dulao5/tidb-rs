@@ -289,8 +289,6 @@ pub struct Domain {
     /// `instancePlanCache`: set once by `InitInstancePlanCache` (plan_cache.rs).
     pub(crate) instance_plan_cache:
         std::sync::OnceLock<Arc<dyn tidb_sessionctx::context::InstancePlanCache>>,
-    /// Whether the blocked schema ts lookup was logged (`report_schema_ts_blocked`).
-    schema_ts_blocked_reported: AtomicBool,
     /// Shared L1–L4 mixed-cluster rolling upgrade protection guard (D06.5 Part 2d).
     upgrade_guard: Arc<UpgradeGuard>,
     /// Forces the next live `load_info_schema` to run unified Strict Full Reload (e.g., on `Syncer::Restart`).
@@ -382,7 +380,6 @@ pub fn new_domain_with_lease_and_guard(
         plan_cache_handles: Mutex::new(Vec::new()),
         meta_read_policy: RwLock::new(MetaReadPolicy::default()),
         instance_plan_cache: std::sync::OnceLock::new(),
-        schema_ts_blocked_reported: AtomicBool::new(false),
         upgrade_guard,
         force_strict_full_reload: AtomicBool::new(false),
         sessions_revoked_by_refusal: AtomicBool::new(false),
@@ -911,13 +908,6 @@ impl Domain {
             .await
         {
             Ok(ts) => ts,
-            // The stub below returns `blocked(...)` on every load (once a second from the
-            // sync loop). Go warns on every failure, which with TiKV normally never happens;
-            // the blocked lookup is reported once per domain instead of on every load.
-            Err(e) if tidb_base::blocked::blocked_by(&e).is_some() => {
-                self.report_schema_ts_blocked(&e, needed_schema_version);
-                0
-            }
             Err(e) => {
                 tidb_base::log_warn!(
                     "failed to get schema version",
@@ -1250,42 +1240,27 @@ impl Domain {
     }
 
     /// Returns the timestamp of a schema version, which is the commit timestamp of the
-    /// schema diff. Go reads it with `store/helper`'s `GetMvccByEncodedKeyWithTS` (TiKV's
-    /// MVCC debug API, part of the store driver D07.1, not ported); a store that is not a
-    /// `helper.Storage` gets "cannot get store from domain", and the caller uses 0. Until
-    /// the helper is ported this returns [`tidb_base::blocked::blocked`], which the caller reports
-    /// once ([`Domain::report_schema_ts_blocked`]) and then also uses 0.
-    // glue: stub of Domain.getTimestampForSchemaVersionWithNonEmptyDiff, blocked-by:D07.1 (store/helper GetMvccByEncodedKeyWithTS: the commit ts of the schema diff)
+    /// schema diff.
+    // go: Domain.getTimestampForSchemaVersionWithNonEmptyDiff L2 (N0 MvccStorage trait instead of Go store.(helper.Storage))
     async fn get_timestamp_for_schema_version_with_non_empty_diff(
         &self,
         m: &Mutator,
         version: i64,
-        _start_ts: u64,
+        start_ts: u64,
     ) -> Result<u64, Error> {
-        let _ = m.encode_schema_diff_key(version);
-        Err(tidb_base::blocked::blocked(
-            "D07.1",
-            "the commit ts of a schema version (TiKV MVCC API of store/helper)",
-        ))
-    }
-
-    /// Logs once per domain that the commit ts of schema versions is not available: the
-    /// first schema load at startup reaches the stub above, and every later load (once a
-    /// second) would otherwise log the same warning again.
-    // glue: log-once report of the stubbed schema ts lookup above (no Go counterpart)
-    fn report_schema_ts_blocked(&self, err: &Error, version: i64) {
-        if self
-            .schema_ts_blocked_reported
-            .swap(true, Ordering::Relaxed)
-        {
-            return;
+        if let Some(mvcc) = self.store.mvcc_storage() {
+            let encoded_key = m.encode_schema_diff_key(version);
+            let mvcc_info = mvcc
+                .get_mvcc_by_encoded_key_with_ts(&encoded_key, start_ts)
+                .await?;
+            if mvcc_info.writes.is_empty() {
+                return Err(tidb_base::errors::new(
+                    "There is no Write MVCC info for the schema version",
+                ));
+            }
+            return Ok(mvcc_info.writes[0].commit_ts);
         }
-        tidb_base::log_warn!(
-            "schema version commit ts is not available, logged once",
-            "error" => err,
-            "version" => version,
-            "reason" => "store/helper GetMvccByEncodedKeyWithTS (TiKV MVCC API) is not ported; schema versions are cached with ts 0, so a snapshot read loads its schema again",
-        );
+        Err(tidb_base::errors::new("cannot get store from domain"))
     }
 
     // go: Domain.fetchPolicies L1

@@ -5,9 +5,10 @@
 //!
 //! [`PocStorage`] embeds [`tidb_store::driver::TikvStore`] constructed from
 //! [`KvClient::store_driver`] (sharing the same `client-rust` client and `SafePointCache` with
-//! zero extra connections) and delegates `get_snapshot` directly to `TikvStore::get_snapshot`, so
-//! schema loads and MDL scans run over streaming `TikvSnapshot` / `TikvScanner` with full
-//! `MetaReadPolicy` control-plane options and per-attempt `TiKVClientReadTimeout`.
+//! zero extra connections) and delegates `get_snapshot` and `mvcc_storage` directly to
+//! `TikvStore`, so schema loads and MDL scans run over streaming `TikvSnapshot` / `TikvScanner`
+//! with full `MetaReadPolicy` control-plane options, per-attempt `TiKVClientReadTimeout`, and
+//! real MVCC commit timestamps for schema diffs.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +17,9 @@ use poc_kv::KvClient;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_kv::Context;
-use tidb_kv::kv::{Client, KvFuture, OptionValue, Snapshot, Storage, Transaction, TxnOption};
+use tidb_kv::kv::{
+    Client, KvFuture, MvccStorage, OptionValue, Snapshot, Storage, Transaction, TxnOption,
+};
 use tidb_kv::version::{Version, new_version};
 
 fn kv_err(e: poc_kv::Error) -> Error {
@@ -79,6 +82,9 @@ impl Storage for PocStorage {
     }
     fn get_min_safe_ts(&self, _: &str) -> u64 {
         0
+    }
+    fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
+        self.store.mvcc_storage()
     }
 }
 
