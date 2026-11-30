@@ -536,12 +536,13 @@ mod tests {
         let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig::default()).unwrap();
         let pool = rt.pool().clone();
         let sock_path_for_srv = sock_path.clone();
+        let mgr_for_srv = Arc::clone(&session_mgr);
         let srv_task = tokio::spawn(async move {
             let _ = serve(
                 Some(listener),
                 Some((unix_listener, sock_path_for_srv)),
                 srv,
-                session_mgr,
+                mgr_for_srv,
                 pool,
                 async {
                     let _ = stop_rx.await;
@@ -549,6 +550,11 @@ mod tests {
             )
             .await;
         });
+
+        let mut cleanup = ServerCleanup {
+            stop_tx: Some(stop_tx),
+            session_mgr: Arc::clone(&session_mgr),
+        };
 
         let base_caps = mysql::ClientProtocol41
             | mysql::ClientSecureConnection
@@ -746,12 +752,25 @@ mod tests {
             write_pkt(&mut u, 0, &[mysql::ComQuit]).await;
         }
 
-        let _ = stop_tx.send(());
+        if let Some(tx) = cleanup.stop_tx.take() {
+            let _ = tx.send(());
+        }
         let _ = srv_task.await;
+        // Wait for spawned connection tasks to run `close_conn` (both `remove_client` and
+        // `tidb_metrics::connection_dec`) before dropping `rt` and releasing `STATUS_SERVER_LOCK`.
+        poll_until(
+            || {
+                (session_mgr.show_process_list().is_empty() && tidb_metrics::connections() == 0)
+                    .then_some(())
+            },
+            "empty processlist and zero connection gauge on Part 2b teardown",
+        )
+        .await;
         assert!(
             !sock_path.exists(),
             "socket file should be removed on shutdown"
         );
+        drop(cleanup);
         drop(rt);
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -985,8 +1004,11 @@ mod tests {
         }
         let _ = srv_task.await;
         poll_until(
-            || session_mgr.show_process_list().is_empty().then_some(()),
-            "empty processlist on teardown",
+            || {
+                (session_mgr.show_process_list().is_empty() && tidb_metrics::connections() == 0)
+                    .then_some(())
+            },
+            "empty processlist and zero connection gauge on teardown",
         )
         .await;
         drop(cleanup);
@@ -1295,8 +1317,11 @@ mod tests {
         }
         let _ = srv_task.await;
         poll_until(
-            || session_mgr.show_process_list().is_empty().then_some(()),
-            "empty processlist after Part 2d teardown",
+            || {
+                (session_mgr.show_process_list().is_empty() && tidb_metrics::connections() == 0)
+                    .then_some(())
+            },
+            "empty processlist and zero connection gauge after Part 2d teardown",
         )
         .await;
         drop(cleanup);
