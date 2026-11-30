@@ -6,10 +6,13 @@
 
 | 对象 | 版本 |
 |---|---|
-| client-go | `c3b5079`（TiDB v8.5.8 所用，tracker `govec/go.mod`） |
+| client-go | `github.com/tikv/client-go/v2 v2.0.8-0.20260803075849-c3b50791b9fb`（提交 `c3b50791b9fb`，TiDB v8.5.8 所用：其 `go.mod:121`，哈希见 `go.sum:866`） |
+| PD client | `github.com/tikv/pd/client v0.0.0-20260804033407-85a975a5ca78`（提交 `85a975a5ca78`，`go.mod:122`、`go.sum:868`） |
 | TiDB | v8.5.8（`v1.1.0-beta.0.20260827064614-8b857efa2036`），用于 TiDB 侧的调用方和系统变量 |
 | client-rust | `dulao5/client-rust` 分支 `tidb-rs/metrics` @ `94442ea`（含 R1–R6、R12） |
 | tidb-rs 侧配置 | PoC `crates/poc/kv/src/lib.rs`：`tidb_retry_options()`（region 退避 48 次，约 20.5 s；lock 退避 16 次）、`--tikv-connections`（默认 4）。超时和消息上限未设置，用 client-rust 默认值 |
+
+**client-go 和 PD client 的代码一律读 `scripts/client-go-reference.sh` 取得的树**（[reference-tree.md](../../docs/porting/reference-tree.md) §2）：脚本按 TiDB v8.5.8 参照树的 `go.mod` 取上面两个版本的模块 zip，用其 `go.sum` 的 `h1:` 哈希校验后解开。从现在起，本表引用的 client-go / PD client 路径和行号只以这棵树为准，不引用 client-go 的其他提交或本地克隆。（2026-11-30 前写入本表的行号没有逐条对这棵树复核；改动某一项时顺便核对。）
 
 路径记法：`G` = client-go 的 `internal/locate/`，其他 client-go 路径写全；`R` = client-rust 的 `src/`；TiDB 路径以 `pkg/` 开头。
 

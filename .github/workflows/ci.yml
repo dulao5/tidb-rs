@@ -162,6 +162,9 @@ jobs:
   # recorded sha256 and commit, the tree built from it passes `--check` (which never fetches),
   # and the lock agrees with the baseline written in CONSTITUTION.md article 1. The archive is
   # fetched only when the cache for this lock is empty (scripts/tidb-reference.sh verifies it).
+  # The same job pins the client-go and PD client modules that this TiDB uses: their zips must
+  # have the h1 hashes of the pinned go.sum (scripts/client-go-reference.sh), and the extracted
+  # trees must still hash to them.
   reference-tree:
     name: reference tree lock
     runs-on: ubuntu-24.04
@@ -175,6 +178,14 @@ jobs:
         run: scripts/tidb-reference.sh --check || scripts/tidb-reference.sh
       - name: tidb-reference.sh --check
         run: scripts/tidb-reference.sh --check
+      # The module trees live in ~/.cache/tidb-rs/gomod, inside the cache above (their versions
+      # follow tidb-reference.lock); a cache saved before they existed fetches them each run.
+      - name: fetch and verify client-go and PD client (only when not cached)
+        run: scripts/client-go-reference.sh --check || scripts/client-go-reference.sh
+      - name: client-go-reference.sh --check
+        run: scripts/client-go-reference.sh --check
+      - name: client-go-reference.sh tests (tampered zip, edited tree)
+        run: scripts/test_client_go_reference.sh
       # Every matched ruling's example is a statement of the pinned integration tests that its
       # match rule covers (docs/testing/rulings.md): a rule that cannot match anything is red.
       - name: divergence ledger examples

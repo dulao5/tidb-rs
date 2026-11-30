@@ -34,7 +34,57 @@
 
 更换基线：改 lock 的四行，运行脚本，按上游同步流程（[sync-drill-8.5.x.md](sync-drill-8.5.x.md)）处理，同时更新宪章第一条和 tracker 的 `govec/go.mod`。
 
-## 2. 共享的 cargo 构建目录
+## 2. client-go 与 PD client 参照树
+
+状态：2026-11-30 起生效（#597）。client-rust 替代 client-go（[ADR 0008](../adr/0008-client-rust-replaces-client-go.md)）时，对照的 Go 代码必须是 TiDB v8.5.8 实际编译进去的那一版 client-go 和 PD client，不能是 client-go 的 master 或别的提交。
+
+**规则**：对照 client-go / PD client 的 spec、评审和工具，一律读 `scripts/client-go-reference.sh` 取得的树，只引用这棵树里的路径和行号。
+
+版本和哈希**不另存**：脚本从 Go 参照树（§1）的 `go.mod` 读出两个模块的版本，从 `go.sum` 读出它们的模块哈希（`h1:`），所以 `tidb-reference.lock` 一改，这两个模块跟着变，没有第二份要同步的数据。目前（TiDB v8.5.8）是：
+
+| 模块 | 版本（`go.mod`） | 哈希（`go.sum`） |
+|---|---|---|
+| `github.com/tikv/client-go/v2` | `v2.0.8-0.20260803075849-c3b50791b9fb`（:121） | `h1:1WCvEFubCqIkvKQo8q8SGsQce0dXp+lAWKoSFsww1MM=`（:866） |
+| `github.com/tikv/pd/client` | `v0.0.0-20260804033407-85a975a5ca78`（:122） | `h1:QvsJcN4iEicVrTKY42NbrNW/WjBcNCHRmiwEZ1NulCg=`（:868） |
+
+（伪版本最后一段是 client-go / PD 仓库的提交号前 12 位，即 client-go `c3b50791b9fb`、PD `85a975a5ca78`。）
+
+校验方法和 Go 自己的一样：模块 zip 里每个文件算 sha256，按文件名排序，写成 `<sha256>  <模块>@<版本>/<路径>` 一行一个，整段再算 sha256 并做 base64，就是 `go.sum` 的 `h1:`（`golang.org/x/mod/sumdb/dirhash` 的 Hash1）。脚本用 python3 实现，不需要装 Go。下载的 zip 必须先与 `go.sum` 一致才解开；解开的树再算一遍，也必须一致。
+
+| 命令 | 作用 |
+|---|---|
+| `scripts/client-go-reference.sh` | 没有就从 Go 模块代理（`proxy.golang.org`）下载 zip、校验、解开，打印两棵树的路径（client-go 在前，一行一个） |
+| `scripts/client-go-reference.sh client-go` / `pd-client` | 只处理并打印其中一个 |
+| `scripts/client-go-reference.sh --check` | 只检查，从不下载：树缺失、过期，或任何文件被改过、多出或少了（重新算哈希）时退出码 1 |
+| `TIDB_REFERENCE_MIRROR=release` | 与 §1 相同的备用来源：从本仓库的 release `reference-client-go-<TiDB tag>`（现在是 `reference-client-go-v8.5.8`）用 `gh api` 下载附件 `client-go-<版本>.zip`、`pd-client-<版本>.zip`，校验方法不变。附件就是模块代理上原样的 zip |
+| `CLIENT_GO_REFERENCE_PROXY=<URL>` | 换一个 Go 模块代理（也可以是 `file://` 目录，测试用） |
+| `CLIENT_GO_REFERENCE_CACHE=<目录>` | 放 zip 和树的目录，默认 `<TIDB_REFERENCE_CACHE>/gomod`，即 `~/.cache/tidb-rs/gomod` |
+
+树的根就是模块根（`<树>/internal/locate/region_cache.go`），和 §1 一样是只读的，带一个 `.client-go-reference-stamp` 记录它来自哪个模块、版本和哈希。注意模块 zip 不含仓库里自成模块的子目录（例如 client-go 的 `integration_tests/`、PD 仓库中 `client/` 以外的部分），也不含 git 历史。
+
+在 shell 里取路径：`cg=$(scripts/client-go-reference.sh client-go)`，然后读 `$cg/internal/locate/...`。
+
+CI `ci.yml` 的 `reference tree lock` 任务也覆盖这两个模块：取得（缓存里没有时下载并校验）、`--check`，再运行 `scripts/test_client_go_reference.sh`（用本地 `file://` 代理确认：干净的下载能通过，被改过的 zip 被拒绝，树中改动或多出的文件让 `--check` 失败）。
+
+### 和更新的 client-go 比较
+
+TiDB 升级、或者想知道 client-go 之后改了什么（例如 client-rust 要跟进某个修复）时，用同样的模块 zip 取新版本，再和参照树比较，不要拿一个停在 master 的本地克隆当基准：
+
+```sh
+cg=$(scripts/client-go-reference.sh client-go)
+new=v2.0.8-0.<时间>-<12 位提交号>        # 新 TiDB 的 go.mod 中的版本，或 client-go 的某个伪版本
+mkdir -p /tmp/cg-new && cd /tmp/cg-new
+curl -fsSLO "https://proxy.golang.org/github.com/tikv/client-go/v2/@v/$new.zip"
+unzip -q "$new.zip"
+git diff --no-index --stat "$cg" "github.com/tikv/client-go/v2@$new"
+git diff --no-index "$cg/internal/locate" "github.com/tikv/client-go/v2@$new/internal/locate"
+```
+
+装了 Go 时，也可以用 `go mod download -json github.com/tikv/client-go/v2@$new` 取得解开的目录（输出中的 `Dir`），它的 `Sum` 应该和新 TiDB 的 `go.sum` 一致。比较时会多出 `.client-go-reference-stamp` 一个文件，忽略即可。用 git 克隆比较两个提交（`git diff c3b50791b9fb <新提交> -- internal/locate`）也行，但要知道克隆里有 zip 中没有的子模块目录。
+
+**更换基线**：client-go 和 PD client 的版本只随 TiDB 的基线一起换（§1 "更换基线"）。改完 `tidb-reference.lock` 后运行一次脚本即可；用 release 备用来源的环境，需要维护者先把新版本的两个 zip（从模块代理原样下载）上传到 release `reference-client-go-<新 tag>`。引用 client-go 的 spec（如 [client-go-parity.md](../../specs/D07.1-store/client-go-parity.md)）按上面的比较逐项复核行号。
+
+## 3. 共享的 cargo 构建目录
 
 **规则**：同一台机器上的所有 worktree 共用一个 target 目录，不各自生成完整的 target（每个约 10 GB 以上）。
 
