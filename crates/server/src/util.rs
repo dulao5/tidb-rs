@@ -96,15 +96,22 @@ impl InputDecoder {
     /// whole payload upfront (tracked in `#582`).
     // glue: strict whole-payload text decode until tidb-parser supports per-token charset lexing (#582)
     pub fn decode_input_strict(&self, src: &[u8]) -> Result<String, Error> {
+        self.decode_input_strict_cow(src).map(Cow::into_owned)
+    }
+
+    /// Strictly decodes command payload bytes into validated UTF-8, borrowing `src` without
+    /// allocation whenever `encoding` is a UTF-8/UTF-8MB4 no-op.
+    // glue: zero-alloc borrowed UTF-8 fast path for decode_input_strict
+    pub fn decode_input_strict_cow<'a>(&self, src: &'a [u8]) -> Result<Cow<'a, str>, Error> {
         let (result, err) = self.encoding.transform(src, OpDecode);
         err?;
         match result {
             Cow::Borrowed(bytes) => std::str::from_utf8(bytes)
-                .map(str::to_owned)
+                .map(Cow::Borrowed)
                 .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
-            Cow::Owned(bytes) => {
-                String::from_utf8(bytes).map_err(|_| errors::new("invalid UTF-8 in SQL text"))
-            }
+            Cow::Owned(bytes) => String::from_utf8(bytes)
+                .map(Cow::Owned)
+                .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
         }
     }
 }

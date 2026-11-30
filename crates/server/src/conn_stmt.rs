@@ -33,8 +33,7 @@ impl ClientConn {
             None => return Err(errors::new("clientConn has no QueryCtx")),
         };
 
-        let mut data = Vec::with_capacity(128);
-        data.resize(4, 0);
+        let mut data = self.take_write_buf();
 
         // status ok
         data.push(0);
@@ -49,7 +48,11 @@ impl ClientConn {
         // warning count
         data.extend_from_slice(&[0, 0]);
 
-        self.write_packet(&mut data).await?;
+        let ok_res = self.write_packet(&mut data).await;
+        if let Err(err) = ok_res {
+            self.restore_write_buf(data);
+            return Err(err);
+        }
 
         self.init_result_encoder();
         let write_meta: Result<(), Error> = async {
@@ -57,7 +60,10 @@ impl ClientConn {
                 for param in &params {
                     data.truncate(4);
                     param.dump(&mut data, self.rs_encoder.as_mut());
-                    self.write_packet(&mut data).await?;
+                    if let Some(ctx) = self.ctx.as_deref() {
+                        ctx.add_out_packet_bytes(data.len() as u64);
+                    }
+                    Self::write_packet_parts(self.pkt.as_mut(), &mut data).await?;
                 }
                 if self.capability() & mysql::ClientDeprecateEOF == 0 {
                     let status = self.ctx.as_ref().map_or(0, |c| c.status());
@@ -69,7 +75,10 @@ impl ClientConn {
                 for col in &columns {
                     data.truncate(4);
                     col.dump(&mut data, self.rs_encoder.as_mut());
-                    self.write_packet(&mut data).await?;
+                    if let Some(ctx) = self.ctx.as_deref() {
+                        ctx.add_out_packet_bytes(data.len() as u64);
+                    }
+                    Self::write_packet_parts(self.pkt.as_mut(), &mut data).await?;
                 }
                 if self.capability() & mysql::ClientDeprecateEOF == 0 {
                     let status = self.ctx.as_ref().map_or(0, |c| c.status());
@@ -79,6 +88,7 @@ impl ClientConn {
             Ok(())
         }
         .await;
+        self.restore_write_buf(data);
         if let Some(enc) = self.rs_encoder.as_mut() {
             enc.clean();
         }
@@ -143,67 +153,104 @@ impl ClientConn {
 
             self.init_input_encoder();
             let num_params = stmt.num_params();
-            let mut args = vec![BinaryParam::default(); num_params];
-            if num_params > 0 {
-                let null_bitmap_len = (num_params + 7) >> 3;
-                if data.len() < pos + null_bitmap_len + 1 {
-                    return Err(mysql::ErrMalformPacket.clone());
-                }
-                let null_bitmaps = &data[pos..pos + null_bitmap_len];
-                pos += null_bitmap_len;
+            let mut args = std::mem::take(&mut self.stmt_args);
+            args.resize_with(num_params, BinaryParam::default);
+            let inner_res = async {
+                if num_params > 0 {
+                    let null_bitmap_len = (num_params + 7) >> 3;
+                    let parse_err = if data.len() < pos + null_bitmap_len + 1 {
+                        Err(mysql::ErrMalformPacket.clone())
+                    } else {
+                        let null_bitmaps = &data[pos..pos + null_bitmap_len];
+                        pos += null_bitmap_len;
 
-                // new param bound flag
-                let param_values = if data[pos] == 1 {
-                    pos += 1;
-                    if data.len() < pos + (num_params << 1) {
-                        return Err(mysql::ErrMalformPacket.clone());
+                        // new param bound flag
+                        let param_values_res = if data[pos] == 1 {
+                            pos += 1;
+                            if data.len() < pos + (num_params << 1) {
+                                Err(mysql::ErrMalformPacket.clone())
+                            } else {
+                                let param_types = &data[pos..pos + (num_params << 1)];
+                                pos += num_params << 1;
+                                // Save parameter types for subsequent executes with new-params-bound-flag == 0.
+                                if stmt.get_params_type() != param_types {
+                                    stmt.set_params_type(param_types.to_vec());
+                                }
+                                Ok(&data[pos..])
+                            }
+                        } else {
+                            Ok(&data[pos + 1..])
+                        };
+
+                        match param_values_res {
+                            Err(err) => Err(err),
+                            Ok(param_values) => {
+                                let mut res = match self.ctx.as_deref() {
+                                    Some(ctx) => stmt.check_long_data_size(ctx),
+                                    None => Err(errors::new("clientConn has no QueryCtx")),
+                                };
+                                if res.is_ok() {
+                                    res = parse_binary_params(
+                                        &mut args[..num_params],
+                                        stmt.bound_params(),
+                                        null_bitmaps,
+                                        stmt.get_params_type(),
+                                        param_values,
+                                        self.input_decoder.as_ref(),
+                                    );
+                                }
+                                res
+                            }
+                        }
+                    };
+                    // Always reset bound long data/error flags after reading them, even on parse error.
+                    let needs_reset = parse_err.is_err()
+                        || self.ctx.as_deref().is_some_and(|c| stmt.needs_reset(c));
+                    if needs_reset
+                        && let Some(ctx) = self.ctx.as_deref_mut()
+                        && let Err(err_reset) = stmt.reset(ctx).await
+                    {
+                        tidb_base::log_warn!(
+                            "fail to reset statement in EXECUTE command",
+                            "conn" => self.connection_id,
+                            "error" => &err_reset,
+                        );
                     }
-                    let param_types = &data[pos..pos + (num_params << 1)];
-                    pos += num_params << 1;
-                    // Save parameter types for subsequent executes with new-params-bound-flag == 0.
-                    stmt.set_params_type(param_types.to_vec());
-                    &data[pos..]
-                } else {
-                    &data[pos + 1..]
-                };
+                    if let Err(err) = parse_err {
+                        return Err(errors::annotate(
+                            err,
+                            self.prepared_stmt_to_string_with(stmt_id, Some(&*stmt)),
+                        ));
+                    }
+                }
 
-                let mut parse_err = match self.ctx.as_deref() {
-                    Some(ctx) => stmt.check_long_data_size(ctx),
-                    None => Err(errors::new("clientConn has no QueryCtx")),
-                };
-                if parse_err.is_ok() {
-                    parse_err = parse_binary_params(
-                        &mut args,
-                        stmt.bound_params(),
-                        null_bitmaps,
-                        stmt.get_params_type(),
-                        param_values,
-                        self.input_decoder.as_ref(),
-                    );
-                }
-                // Always reset bound long data after reading it, even on error.
-                if let Some(ctx) = self.ctx.as_deref_mut()
-                    && let Err(err_reset) = stmt.reset(ctx).await
-                {
-                    tidb_base::log_warn!(
-                        "fail to reset statement in EXECUTE command",
-                        "conn" => self.connection_id,
-                        "error" => &err_reset,
-                    );
-                }
-                if let Err(err) = parse_err {
-                    return Err(errors::annotate(
-                        err,
-                        self.prepared_stmt_to_string_with(stmt_id, Some(&*stmt)),
-                    ));
-                }
+                self.execute_plan_cache_stmt_ref(&mut *stmt, &args[..num_params], use_cursor)
+                    .await
             }
-
-            self.execute_plan_cache_stmt(&mut *stmt, args, use_cursor)
-                .await
+            .await;
+            if args.capacity() <= 256 {
+                for p in &mut args {
+                    if p.val.capacity() > 4096 {
+                        p.val = Vec::new();
+                    }
+                }
+                self.stmt_args = args;
+            }
+            inner_res
         }
         .await;
 
+        if exec_res.is_err()
+            && self.ctx.as_deref().is_some_and(|c| stmt.needs_reset(c))
+            && let Some(ctx) = self.ctx.as_deref_mut()
+            && let Err(err_reset) = stmt.reset(ctx).await
+        {
+            tidb_base::log_warn!(
+                "fail to reset statement after EXECUTE error",
+                "conn" => self.connection_id,
+                "error" => &err_reset,
+            );
+        }
         if use_cursor && let Some(ctx) = self.ctx.as_deref_mut() {
             ctx.set_status_flag(mysql::ServerStatusCursorExists, false);
         }
@@ -221,9 +268,20 @@ impl ClientConn {
         args: Vec<BinaryParam>,
         use_cursor: bool,
     ) -> Result<(), Error> {
+        self.execute_plan_cache_stmt_ref(stmt, &args, use_cursor)
+            .await
+    }
+
+    // glue: borrow-friendly executePlanCacheStmt reusing caller scratch params without extra Vec clone
+    async fn execute_plan_cache_stmt_ref(
+        &mut self,
+        stmt: &mut dyn PreparedStatement,
+        args: &[BinaryParam],
+        use_cursor: bool,
+    ) -> Result<(), Error> {
         let mut stmt_detail = StmtExecDetails::default();
         let (retryable, err) = self
-            .execute_prepared_stmt_and_write_result(stmt, &args, use_cursor, &mut stmt_detail)
+            .execute_prepared_stmt_and_write_result(stmt, args, use_cursor, &mut stmt_detail)
             .await;
         if let Err(err) = err {
             let (action, txn_res) = match self.ctx.as_deref_mut() {
@@ -241,7 +299,7 @@ impl ClientConn {
                 let (_retryable2, retry_res) = self
                     .execute_prepared_stmt_and_write_result(
                         stmt,
-                        &args,
+                        args,
                         use_cursor,
                         &mut stmt_detail,
                     )
@@ -296,52 +354,52 @@ impl ClientConn {
         }
 
         // Check whether connection-alive probe should run during execution.
-        let checking_alive = stmt
-            .cache_stmt_id()
-            .and_then(|cache_id| self.prepared_stmt_id_to_cache_prepared_stmt(cache_id).0)
-            .is_some_and(|ps| {
-                self.ctx
-                    .as_ref()
-                    .and_then(|c| c.as_tidb_session())
-                    .is_some_and(|se| {
-                        let guard = ps.lock();
-                        should_install_connection_alive_during_execute(
-                            &guard.prepared_ast.stmt,
-                            se.vars(),
-                        )
-                    })
-            });
-        let mut clear_alive = if checking_alive {
-            Some(self.set_sql_killer_connection_alive())
+        let checking_alive = self
+            .ctx
+            .as_ref()
+            .is_some_and(|c| c.check_connection_alive_during_execute())
+            || stmt
+                .cache_stmt_id()
+                .and_then(|cache_id| self.prepared_stmt_id_to_cache_prepared_stmt(cache_id).0)
+                .is_some_and(|ps| {
+                    self.ctx
+                        .as_ref()
+                        .and_then(|c| c.as_tidb_session())
+                        .is_some_and(|se| {
+                            let guard = ps.lock();
+                            should_install_connection_alive_during_execute(
+                                &guard.prepared_ast.stmt,
+                                se.vars(),
+                            )
+                        })
+                });
+        let mut alive_guard = if checking_alive {
+            self.install_connection_alive_guard()
         } else {
             None
         };
 
         let exec_res = match self.ctx.as_deref_mut() {
-            Some(ctx) => stmt.execute(ctx, args.to_vec()).await,
+            Some(ctx) => stmt.execute_ref(ctx, args).await,
             None => Err(errors::new("clientConn has no QueryCtx")),
         };
 
         let mut rs = match exec_res {
             Ok(Some(rs)) => {
                 if !checking_alive {
-                    clear_alive = Some(self.set_sql_killer_connection_alive());
+                    alive_guard = self.install_connection_alive_guard();
                 }
                 rs
             }
             Ok(None) => {
-                if let Some(clear) = clear_alive.take() {
-                    clear();
-                }
+                drop(alive_guard.take());
                 if use_cursor && let Some(ctx) = self.ctx.as_deref_mut() {
                     ctx.set_status_flag(mysql::ServerStatusCursorExists, false);
                 }
                 return (false, self.write_ok(Some(stmt_detail)).await);
             }
             Err(err) => {
-                if let Some(clear) = clear_alive.take() {
-                    clear();
-                }
+                drop(alive_guard.take());
                 if let Some(ctx) = self.ctx.as_ref() {
                     ctx.detach_mem_disk_tracker();
                 }
@@ -360,9 +418,7 @@ impl ClientConn {
 
         if use_cursor {
             let res = self.execute_with_cursor(stmt, rs).await;
-            if let Some(clear) = clear_alive.take() {
-                clear();
-            }
+            drop(alive_guard.take());
             return (false, res);
         }
 
@@ -370,12 +426,12 @@ impl ClientConn {
         let (retryable, write_res) = self
             .write_result_set(&mut *rs, true, status, 0, Some(stmt_detail))
             .await;
-        if let Some(ctx) = self.ctx.as_deref_mut() {
+        if !rs.is_closed()
+            && let Some(ctx) = self.ctx.as_deref_mut()
+        {
             let _ = rs.close(ctx).await;
         }
-        if let Some(clear) = clear_alive.take() {
-            clear();
-        }
+        drop(alive_guard.take());
         if let Err(err) = write_res {
             return (
                 retryable,

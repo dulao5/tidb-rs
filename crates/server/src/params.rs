@@ -49,12 +49,12 @@ pub fn parse_binary_params(
         // if params had received via ComStmtSendLongData, use them directly.
         // ref https://dev.mysql.com/doc/internals/en/com-stmt-send-long-data.html
         // see clientConn#handleStmtSendLongData
+        params[i].tp = TypeBlob;
+        params[i].is_unsigned = false;
+        params[i].is_null = false;
         if let Some(bound) = &bound_params[i] {
-            params[i] = BinaryParam {
-                tp: TypeBlob,
-                val: bound.clone(),
-                ..BinaryParam::default()
-            };
+            params[i].val.clear();
+            params[i].val.extend_from_slice(bound);
 
             // The legacy logic is kept: if the `paramTypes` somehow didn't contain the type
             // information, it will be treated as BLOB type. We didn't return
@@ -70,7 +70,6 @@ pub fn parse_binary_params(
                     }
                     TypeBlob | TypeTinyBlob | TypeMediumBlob | TypeLongBlob => {
                         params[i].tp = tp;
-                        params[i].val = bound.clone();
                     }
                     _ => {}
                 }
@@ -83,10 +82,8 @@ pub fn parse_binary_params(
         // notice: some client(e.g. mariadb) will set nullBitMap even if data had be sent via
         // ComStmtSendLongData, so this check need place after boundParam's check.
         if null_bitmap[i >> 3] & (1 << (i % 8)) > 0 {
-            params[i] = BinaryParam {
-                tp: TypeNull,
-                ..BinaryParam::default()
-            };
+            params[i].tp = TypeNull;
+            params[i].val.clear();
             continue;
         }
 
@@ -153,14 +150,14 @@ pub fn parse_binary_params(
             panic!("slice bounds out of range [{pos}:{end}]");
         }
         let end = end as usize;
-        params[i] = BinaryParam {
-            tp,
-            is_unsigned,
-            is_null,
-            val: param_values[pos..end].to_vec(),
-        };
+        params[i].tp = tp;
+        params[i].is_unsigned = is_unsigned;
+        params[i].is_null = is_null;
+        params[i].val.clear();
         if decode_with_decoder {
-            params[i].val = enc.decode_input(&params[i].val);
+            params[i].val = enc.decode_input(&param_values[pos..end]);
+        } else {
+            params[i].val.extend_from_slice(&param_values[pos..end]);
         }
         pos += length as usize;
     }

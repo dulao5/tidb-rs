@@ -2125,8 +2125,21 @@ impl Session {
     // go: session.ExecuteStmt L2 (no Top SQL / plan replayer / optimizer debug trace / resource group hint check: D14.2, D13.x, N10; see spec §4)
     pub async fn execute_stmt(
         &mut self,
+        stmt_node: ast::Stmt,
+        text: &str,
+    ) -> Result<Option<ExecStmtResult>, Error> {
+        self.execute_stmt_with_span_sql(stmt_node, text, text).await
+    }
+
+    /// Executes `stmt_node` like [`Self::execute_stmt`], using `span_sql` to resolve AST `Span`
+    /// offsets (which index into the full query text passed to `tidb_parser::parse`) while
+    /// keeping `text` as the per-statement SQL text for `original_sql`, `ProcessInfo`, and logs.
+    // go-part: session.ExecuteStmt
+    pub async fn execute_stmt_with_span_sql(
+        &mut self,
         mut stmt_node: ast::Stmt,
         text: &str,
+        span_sql: &str,
     ) -> Result<Option<ExecStmtResult>, Error> {
         if let Some(dom) = &self.core.sctx.domain {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
@@ -2194,7 +2207,7 @@ impl Session {
             .core
             .set_process_info(text, SystemTime::now(), cmd_byte, 0);
         guard.se.core.sctx.txn.on_stmt_start(&digest);
-        let res = guard.se.execute_stmt_started(stmt_node).await;
+        let res = guard.se.execute_stmt_started(stmt_node, span_sql).await;
         match &res {
             Ok(Some(_)) => {
                 // Ownership of closing/detaching the tracker transfers to the open RecordSet.
@@ -2245,6 +2258,7 @@ impl Session {
     async fn execute_stmt_started(
         &mut self,
         stmt_node: ast::Stmt,
+        span_sql: &str,
     ) -> Result<Option<ExecStmtResult>, Error> {
         self.core.on_txn_manager_stmt_start_or_retry(&stmt_node)?;
 
@@ -2278,7 +2292,7 @@ impl Session {
             let cur_stmt = pending_stmt
                 .take()
                 .expect("stmt_node present before compile");
-            match compiler.compile_retryable(&mut self.core, cur_stmt, &text) {
+            match compiler.compile_retryable_with_span(&mut self.core, cur_stmt, &text, span_sql) {
                 Ok(exec_stmt) => break Ok(exec_stmt),
                 Err((Some(returned_stmt), err)) => {
                     match handle_sieve_miss_retry(

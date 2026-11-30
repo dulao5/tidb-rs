@@ -97,6 +97,39 @@ pub trait ResultSet: Send {
     fn as_cursor_mut(&mut self) -> Option<&mut dyn CursorResultSet> {
         None
     }
+
+    /// Returns a direct materialized row serializer when rows are already in memory, skipping
+    /// intermediate `Chunk` allocation and extra `next()` round trips.
+    // glue: optional zero-chunk fast path for pre-materialized result sets
+    fn as_direct_row_source(&mut self) -> Option<&mut dyn DirectRowSource> {
+        None
+    }
+}
+
+/// Optional zero-chunk wire serializer for pre-materialized result sets.
+pub trait DirectRowSource: Send {
+    /// Returns the protocol column metadata slice without cloning.
+    // glue: direct column metadata accessor
+    fn columns(&self) -> &[Info];
+
+    /// Returns the total number of materialized rows.
+    // glue: direct row count accessor
+    fn num_rows(&self) -> usize;
+
+    /// Appends one wire-formatted row (`binary = true` for binary protocol, `false` for text)
+    /// into `buf`.
+    // glue: direct row serializer avoiding Chunk materialization
+    fn write_row(
+        &self,
+        row_idx: usize,
+        binary: bool,
+        buf: &mut Vec<u8>,
+        encoder: Option<&mut crate::column::ResultEncoder>,
+    ) -> Result<(), Error>;
+
+    /// Releases stored rows and marks the owning result set closed.
+    // glue: direct materialized state cleanup
+    fn clear_closed(&mut self);
 }
 
 /// Interface for managing a MySQL binary-protocol prepared statement.
@@ -114,6 +147,24 @@ pub trait PreparedStatement: Send {
         ctx: &mut dyn QueryCtx,
         args: Vec<BinaryParam>,
     ) -> Result<Option<Box<dyn ResultSet>>, Error>;
+
+    /// Executes the prepared statement borrowing `args`, avoiding cloning `Vec<BinaryParam>`
+    /// when the underlying engine consumes slices directly.
+    // glue: borrow-friendly PreparedStatement.Execute fast path
+    async fn execute_ref(
+        &mut self,
+        ctx: &mut dyn QueryCtx,
+        args: &[BinaryParam],
+    ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+        self.execute(ctx, args.to_vec()).await
+    }
+
+    /// Returns whether `COM_STMT_EXECUTE` needs `reset(ctx)` (bound long data, active cursor, or
+    /// engine-side reset state).
+    // glue: fast check avoiding boxed async reset future when nothing needs resetting
+    fn needs_reset(&self, _ctx: &dyn QueryCtx) -> bool {
+        true
+    }
 
     /// Appends `COM_STMT_SEND_LONG_DATA` bytes to `param_id`.
     // glue: interface method PreparedStatement.AppendParam
@@ -251,9 +302,35 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx character_set_results accessor
     fn get_character_set_results(&mut self) -> Result<String, Error>;
 
+    /// Zero-alloc lookup of `@@character_set_results` when already cached (`None` falls back to
+    /// [`Self::get_character_set_results`]).
+    // glue: zero-alloc character_set_results lookup
+    fn character_set_results_fast(&self) -> Option<&str> {
+        None
+    }
+
     /// Reads `@@character_set_client` for `init_input_encoder`.
     // glue: QueryCtx character_set_client accessor
     fn get_character_set_client(&mut self) -> Result<String, Error>;
+
+    /// Zero-alloc lookup of `@@character_set_client` when already cached (`None` falls back to
+    /// [`Self::get_character_set_client`]).
+    // glue: zero-alloc character_set_client lookup
+    fn character_set_client_fast(&self) -> Option<&str> {
+        None
+    }
+
+    /// Zero-alloc lookup of `@@wait_timeout` in seconds (`None` falls back to [`Self::get_system_var`]).
+    // glue: zero-alloc wait_timeout lookup
+    fn fast_wait_timeout(&self) -> Option<u64> {
+        None
+    }
+
+    /// Zero-alloc fast path for `ClientConn::add_metrics`; returns `true` when metrics were recorded.
+    // glue: zero-alloc command metrics hook
+    fn try_add_metrics(&self, _cmd: u8, _cost: std::time::Duration, _err: Option<&Error>) -> bool {
+        false
+    }
 
     /// Reads a global system variable (e.g. `default_authentication_plugin`, `init_connect`).
     // glue: QueryCtx get_global_system_var
@@ -328,6 +405,16 @@ pub trait QueryCtx: Send {
         KillCancel::with_conn_id(killer.signal_handle(), killer.conn_id_handle())
     }
 
+    /// Returns whether `ClientConn` should install the non-blocking socket-liveness probe on
+    /// `SqlKiller` during `execute_stmt` / `PreparedStatement::execute` even for non-DML
+    /// statements (needed by `PocQueryCtx` when materializing buffered `SELECT`s before returning
+    /// a `ResultSet`). Pure streaming `TiDBContext` keeps the default `false` (Go installs during
+    /// `execute_stmt` only for autocommit non-txn DML and during `write_result_set` for `SELECT`).
+    // glue: allows buffered QueryCtx (PocQueryCtx) to detect peer disconnect during SELECT execution
+    fn check_connection_alive_during_execute(&self) -> bool {
+        false
+    }
+
     /// Returns the session's live lock-free `ProcessInfo` slot shared with
     /// `ServerSessionManager`.
     // glue: QueryCtx process_info_slot accessor for ConnControl registration
@@ -369,6 +456,17 @@ pub trait QueryCtx: Send {
     /// Executes one parsed statement and optionally returns a streaming [`ResultSet`].
     // glue: QueryCtx execute_stmt
     async fn execute_stmt(&mut self, stmt: QueryStmt) -> Result<Option<Box<dyn ResultSet>>, Error>;
+
+    /// Executes one parsed statement with the original full query string passed to [`Self::parse`],
+    /// preserving whole-query AST `Span` offsets on multi-statements and trimmed leading whitespace.
+    // glue: QueryCtx execute_stmt_with_source
+    async fn execute_stmt_with_source(
+        &mut self,
+        stmt: QueryStmt,
+        _source_sql: &str,
+    ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+        self.execute_stmt(stmt).await
+    }
 
     /// Closes the underlying session and releases its resources.
     // glue: QueryCtx close

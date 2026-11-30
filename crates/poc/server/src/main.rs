@@ -165,9 +165,10 @@ struct Args {
     /// TIDB_RS_NEW_STACK, when set, overrides this flag.
     #[arg(long, default_value = "off", value_parser = ["off", "fallback", "strict"])]
     new_stack: String,
-    /// MySQL protocol engine: `poc` (legacy `tidb-mysql-protocol`, default) or `server`
-    /// (ported `tidb-server` `BufferedReadConn` + `PacketIO` + `ClientConn` transport).
-    #[arg(long, default_value = "poc", value_parser = ["poc", "server"])]
+    /// MySQL protocol engine: `server` (ported `tidb-server` `BufferedReadConn`, `PacketIO`,
+    /// and `ClientConn` transport, default) or `poc` (temporary emergency rollback to legacy
+    /// `tidb-mysql-protocol`, retired in Part 2g-2).
+    #[arg(long, default_value = "server", value_parser = ["poc", "server"])]
     protocol_engine: String,
     /// Schema sync engine (D06.5 spec §3 Phase 0): `poc` (legacy `poc-domain` sync loop,
     /// default) or `domain` (ported `tidb-domain` `EtcdSchemaSyncer` + `Domain::load_schema_in_loop`).
@@ -1697,6 +1698,40 @@ mod tests {
             invalid.is_err(),
             "unknown schema-sync-engine must be rejected"
         );
+    }
+
+    #[test]
+    fn protocol_engine_cli_parsing_defaults_to_server_with_poc_rollback() {
+        let default_args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
+        assert_eq!(default_args.protocol_engine, "server");
+
+        let server_args = Args::try_parse_from([
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--protocol-engine",
+            "server",
+        ])
+        .unwrap();
+        assert_eq!(server_args.protocol_engine, "server");
+
+        let poc_args = Args::try_parse_from([
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--protocol-engine=poc",
+        ])
+        .unwrap();
+        assert_eq!(poc_args.protocol_engine, "poc");
+
+        let invalid = Args::try_parse_from([
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--protocol-engine",
+            "invalid",
+        ]);
+        assert!(invalid.is_err(), "unknown protocol-engine must be rejected");
     }
 
     #[test]

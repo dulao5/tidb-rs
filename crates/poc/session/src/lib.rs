@@ -2314,17 +2314,51 @@ fn params_to_literals(params: Vec<Param>) -> Result<Vec<Literal>, SqlError> {
 }
 
 impl Session {
-    /// Executes a binary-protocol prepared statement using raw `BinaryParam` values when the
-    /// router is disabled (`--new-stack=off`), evaluating parameters after `reset_warnings`
+    /// Executes a binary-protocol prepared statement using borrowed raw `BinaryParam` values when
+    /// the router is disabled (`--new-stack=off`), evaluating parameters after `reset_warnings`
     /// with the current statement's `TypeContext` to preserve truncation warnings.
-    pub(crate) async fn execute_binary(
+    pub(crate) async fn execute_binary_ref(
         &mut self,
         stmt_id: u32,
-        params: Vec<tidb_expression::param::BinaryParam>,
+        params: &[tidb_expression::param::BinaryParam],
     ) -> Result<Response, SqlError> {
         router::trace::record(self.state.connection_id, "poc", "new_stack_off");
-        let r = self.state.execute_inner_binary(stmt_id, params).await;
+        let r = self.state.execute_inner_binary_ref(stmt_id, params).await;
         self.state.finish_off_execute(&r);
+        self.state.stmt.failed = r.is_err();
+        r
+    }
+
+    /// Executes an already-parsed single SQL statement in `--new-stack=off` mode without calling
+    /// `tidb_parser::parse` a second time. `span_sql` is the full query text passed to
+    /// `tidb_parser::parse` so AST `Span` offsets remain valid for multi-statements and
+    /// trimmed leading whitespace.
+    pub(crate) async fn query_parsed(
+        &mut self,
+        stmt: &tidb_parser::ast::Stmt,
+        sql: &str,
+        span_sql: &str,
+        parse_dur: Duration,
+    ) -> Result<Response, SqlError> {
+        router::trace::record(self.state.connection_id, "poc", "new_stack_off");
+        let r = self
+            .state
+            .query_parsed_inner(stmt, sql, span_sql, parse_dur)
+            .await;
+        self.state.prev_stmt = match &r {
+            Err(e)
+                if self.state.stmt.stmt_type.is_none() && matches!(e.code, 1064 | 1115 | 1273) =>
+            {
+                router::LastStmtInfo::from_parse_error(&self.state.prev_stmt, true)
+            }
+            _ if self.state.stmt.show_warnings => {
+                router::LastStmtInfo::from_poc_show_warnings(&self.state.prev_stmt, &r)
+            }
+            _ => {
+                let is_select = self.state.stmt.stmt_type == Some(StmtType::Select);
+                router::LastStmtInfo::from_poc_stmt(&self.state.prev_stmt, &r, is_select)
+            }
+        };
         self.state.stmt.failed = r.is_err();
         r
     }
@@ -2558,15 +2592,28 @@ impl SessionHandler for Session {
             dv.vars_mut().command_value = u32::from(command);
         }
         let status = self.status_flags();
-        let redact = self.redact_mode().to_owned();
-        let alias = self.session_alias().to_owned();
         let (ts, create_time) = if command != tidb_base::mysql::ComSleep || self.is_in_txn() {
             (self.txn_timestamp(), self.txn_create_time())
         } else {
             (0, None)
         };
+        let redact = if let Some(router) = &self.router {
+            router
+                .new_stack()
+                .session()
+                .vars()
+                .enable_redact_log
+                .as_str()
+        } else {
+            tidb_base::errors::redact_log_enabled_load()
+        };
+        let alias = if let Some(router) = &self.router {
+            router.new_stack().session().vars().session_alias.as_str()
+        } else {
+            ""
+        };
         self.state
-            .update_process_info(sql, command, status, &redact, &alias, ts, create_time, 0);
+            .update_process_info(sql, command, status, redact, alias, ts, create_time, 0);
     }
 }
 
@@ -2652,11 +2699,38 @@ impl PocState {
                 return Err(e);
             }
         };
+        let parse = start.elapsed();
+        tidb_metrics::parse_duration(parse);
+        self.lower_and_run_parsed(&stmt, sql, sql, parse).await
+    }
+
+    async fn query_parsed_inner(
+        &mut self,
+        stmt: &tidb_parser::ast::Stmt,
+        sql: &str,
+        span_sql: &str,
+        parse: Duration,
+    ) -> Result<Response, SqlError> {
+        self.timer.begin();
+        self.mdl = None;
+        self.stmt.stmt_type = None;
+        self.stmt.show_warnings = false;
+        self.check_admission().map_err(|e| router::sql_error(&e))?;
+        self.lower_and_run_parsed(stmt, sql, span_sql, parse).await
+    }
+
+    async fn lower_and_run_parsed(
+        &mut self,
+        stmt: &tidb_parser::ast::Stmt,
+        sql: &str,
+        span_sql: &str,
+        parse: Duration,
+    ) -> Result<Response, SqlError> {
         // A write in a read-only transaction (D05.4 spec §6.2), or a statement the prototype
         // does not lower: Go would have started it.
         let lowered = match self
-            .txn_write_error(&stmt)
-            .map_or_else(|| tidb_sql::ir::lower_statement(&stmt, sql), Err)
+            .txn_write_error(stmt)
+            .map_or_else(|| tidb_sql::ir::lower_statement(stmt, span_sql), Err)
         {
             Ok(l) => l,
             Err(e) => {
@@ -2680,8 +2754,6 @@ impl PocState {
                 return Err(e);
             }
         };
-        let parse = start.elapsed();
-        tidb_metrics::parse_duration(parse);
         self.stmt.start(stmt_type(&lowered.stmt), parse);
         self.stmt.show_warnings = matches!(lowered.stmt, Statement::ShowWarnings { .. });
         self.timer.mark(Phase::Parse);
@@ -2894,9 +2966,102 @@ impl PocState {
     }
 }
 
-enum PocExecArgs {
+enum PocExecArgs<'a> {
     Params(Vec<Param>),
-    Binary(Vec<tidb_expression::param::BinaryParam>),
+    Binary(&'a [tidb_expression::param::BinaryParam]),
+}
+
+// glue: direct fixed-width numeric/null BinaryParam -> Literal fast path matching exec_binary_param + param_literal
+#[allow(non_upper_case_globals)]
+fn try_eval_scalar_binary_params(
+    bin_params: &[tidb_expression::param::BinaryParam],
+) -> Option<Vec<Literal>> {
+    use tidb_base::mysql::*;
+
+    let mut out = Vec::with_capacity(bin_params.len());
+    for p in bin_params {
+        if p.tp == TypeNull {
+            out.push(Literal::Null);
+            continue;
+        }
+        if p.is_null {
+            return None;
+        }
+        let lit = match p.tp {
+            TypeTiny => {
+                let [b] = p.val.as_slice() else {
+                    return None;
+                };
+                if p.is_unsigned {
+                    Literal::UInt(u64::from(*b))
+                } else {
+                    Literal::Int(i64::from(*b as i8))
+                }
+            }
+            TypeShort | TypeYear => {
+                let bytes: [u8; 2] = p.val.as_slice().try_into().ok()?;
+                let v = u16::from_le_bytes(bytes);
+                if p.is_unsigned {
+                    Literal::UInt(u64::from(v))
+                } else {
+                    Literal::Int(i64::from(v as i16))
+                }
+            }
+            TypeInt24 | TypeLong => {
+                let bytes: [u8; 4] = p.val.as_slice().try_into().ok()?;
+                let v = u32::from_le_bytes(bytes);
+                if p.is_unsigned {
+                    Literal::UInt(u64::from(v))
+                } else {
+                    Literal::Int(i64::from(v as i32))
+                }
+            }
+            TypeLonglong => {
+                let bytes: [u8; 8] = p.val.as_slice().try_into().ok()?;
+                let v = u64::from_le_bytes(bytes);
+                if p.is_unsigned {
+                    Literal::UInt(v)
+                } else {
+                    Literal::Int(v as i64)
+                }
+            }
+            TypeFloat => {
+                let bytes: [u8; 4] = p.val.as_slice().try_into().ok()?;
+                Literal::Float(f64::from(f32::from_bits(u32::from_le_bytes(bytes))))
+            }
+            TypeDouble => {
+                let bytes: [u8; 8] = p.val.as_slice().try_into().ok()?;
+                Literal::Float(f64::from_bits(u64::from_le_bytes(bytes)))
+            }
+            _ => return None,
+        };
+        out.push(lit);
+    }
+    Some(out)
+}
+
+// glue: direct Datum -> Literal conversion avoiding intermediate Vec<Param> allocation
+#[allow(non_upper_case_globals)]
+fn datum_to_literal(d: &tidb_types::datum::Datum) -> Result<Literal, SqlError> {
+    use tidb_types::datum::*;
+    Ok(match d.kind() {
+        KindNull => Literal::Null,
+        KindInt64 => Literal::Int(d.get_int64()),
+        KindUint64 => Literal::UInt(d.get_uint64()),
+        KindFloat32 => Literal::Float(f64::from(d.get_float32())),
+        KindFloat64 => Literal::Float(d.get_float64()),
+        KindMysqlDecimal => Literal::Decimal(
+            String::from_utf8_lossy(&d.get_mysql_decimal().to_string()).into_owned(),
+        ),
+        KindString | KindBytes => Literal::Str(
+            String::from_utf8(d.get_bytes().to_vec())
+                .map_err(|_| SqlError::not_supported("non-UTF-8 string parameters"))?,
+        ),
+        KindMysqlTime | KindMysqlDuration => {
+            return Err(SqlError::not_supported("date/time parameters"));
+        }
+        _ => return Err(SqlError::unknown("unexpected datum parameter kind")),
+    })
 }
 
 // glue: PoC-path compatibility helper that evaluates raw `BinaryParam` values under a
@@ -2940,25 +3105,30 @@ fn eval_poc_binary_params(
     let eval = tidb_expression::util::exec_binary_param(&type_ctx, bin_params);
     warnings.extend(handler.get_warnings());
     let consts = eval.map_err(|e| router::sql_error(&e))?;
-    let datums: Vec<tidb_types::datum::Datum> = consts.into_iter().map(|c| c.value).collect();
-    let poc_params = server_driver::datums_to_params(&datums)?;
-    params_to_literals(poc_params)
+    consts.iter().map(|c| datum_to_literal(&c.value)).collect()
 }
 
 impl PocState {
     async fn execute_inner_with(
         &mut self,
         stmt_id: u32,
-        args: PocExecArgs,
+        args: PocExecArgs<'_>,
     ) -> Result<Response, SqlError> {
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
         self.check_admission().map_err(|e| router::sql_error(&e))?;
-        let (lowered, reason) = self
-            .stmts
-            .get(&stmt_id)
-            .map(|s| (Arc::clone(&s.lowered), s.plan_cache_reason.clone()))
-            .ok_or_else(|| SqlError::unknown_stmt(stmt_id, "stmt_execute"))?;
+        let (lowered, reason) = {
+            let s = self
+                .stmts
+                .get(&stmt_id)
+                .ok_or_else(|| SqlError::unknown_stmt(stmt_id, "stmt_execute"))?;
+            let reason = if s.plan_cache_reason.is_empty() {
+                None
+            } else {
+                Some(s.plan_cache_reason.clone())
+            };
+            (Arc::clone(&s.lowered), reason)
+        };
         self.timer.begin();
         self.mdl = None;
         let start = Instant::now();
@@ -2973,18 +3143,30 @@ impl PocState {
         let params = if let Some(params) = pre_params {
             params
         } else {
-            let mut eval_warns = Vec::new();
             let bin = bin_params.expect("binary args present when pre_params is None");
-            let eval = {
-                let vars = self.default_vars()?;
-                eval_poc_binary_params(vars, &lowered.stmt, &bin, &mut eval_warns)
-            };
-            self.warnings.extend(eval_warns);
-            eval?
+            if let Some(fast) = try_eval_scalar_binary_params(bin) {
+                let needs_default_vars = self.default_vars.is_none()
+                    || (!self.default_vars_loaded
+                        && self.globals.as_ref().is_some_and(|c| !c.needs_rebuild()));
+                if needs_default_vars {
+                    self.default_vars()?;
+                }
+                fast
+            } else {
+                let mut eval_warns = Vec::new();
+                let eval = {
+                    let vars = self.default_vars()?;
+                    eval_poc_binary_params(vars, &lowered.stmt, bin, &mut eval_warns)
+                };
+                self.warnings.extend(eval_warns);
+                eval?
+            }
         };
         // Go's `GetPlanFromPlanCache` warns `skip prepared plan-cache: <reason>` on every
         // EXECUTE of a statement prepared as uncacheable (#512).
-        self.warnings.extend(plan_cache::execute_warnings(&reason));
+        if let Some(reason) = reason {
+            self.warnings.extend(plan_cache::execute_warnings(&reason));
+        }
         // No plan cache: every execute plans again (Go counts a prepared plan cache miss).
         tidb_metrics::plan_cache_miss_prepared();
         self.timer.mark(Phase::Parse);
@@ -3004,6 +3186,15 @@ impl PocState {
         &mut self,
         stmt_id: u32,
         params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> Result<Response, SqlError> {
+        self.execute_inner_with(stmt_id, PocExecArgs::Binary(&params))
+            .await
+    }
+
+    async fn execute_inner_binary_ref(
+        &mut self,
+        stmt_id: u32,
+        params: &[tidb_expression::param::BinaryParam],
     ) -> Result<Response, SqlError> {
         self.execute_inner_with(stmt_id, PocExecArgs::Binary(params))
             .await
@@ -3080,7 +3271,6 @@ impl router::PocEngine for PocState {
         self.mdl = None;
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
-        self.stmt.show_warnings = false;
     }
 
     fn start_statement(&mut self, kind: StmtType, parse: Duration) {
@@ -3117,6 +3307,14 @@ impl router::PocEngine for PocState {
         params: Vec<tidb_expression::param::BinaryParam>,
     ) -> router::BoxFut<'_, Result<Response, SqlError>> {
         Box::pin(self.execute_inner_binary(stmt_id, params))
+    }
+
+    fn execute_binary_ref<'a>(
+        &'a mut self,
+        stmt_id: u32,
+        params: &'a [tidb_expression::param::BinaryParam],
+    ) -> router::BoxFut<'a, Result<Response, SqlError>> {
+        Box::pin(self.execute_inner_binary_ref(stmt_id, params))
     }
 
     fn close(&mut self, stmt_id: u32) {
@@ -5729,5 +5927,101 @@ mod kill_and_guard_tests {
         .expect_err("missing table should fail immediately");
         assert_eq!(err.code, tidb_base::errno::ErrNoSuchTable);
         assert_eq!(sql_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn try_eval_scalar_binary_params_matches_eval_poc_binary_params() {
+        use tidb_expression::param::BinaryParam;
+        let s = tidb_session::Session::new(
+            tidb_session::Dialect::MySQL,
+            Box::new(router::newstack::ClusterGlobals::compiled_defaults()),
+        );
+        let stmt = tidb_sql::parse_and_lower("SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?")
+            .unwrap()
+            .stmt;
+        let scalars = vec![
+            BinaryParam {
+                tp: tidb_base::mysql::TypeNull,
+                is_unsigned: false,
+                is_null: true,
+                val: vec![],
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeTiny,
+                is_unsigned: false,
+                is_null: false,
+                val: vec![(-42i8) as u8],
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeTiny,
+                is_unsigned: true,
+                is_null: false,
+                val: vec![250u8],
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeShort,
+                is_unsigned: false,
+                is_null: false,
+                val: (-1234i16).to_le_bytes().to_vec(),
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeYear,
+                is_unsigned: true,
+                is_null: false,
+                val: 2026u16.to_le_bytes().to_vec(),
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeLong,
+                is_unsigned: false,
+                is_null: false,
+                val: (-99_001i32).to_le_bytes().to_vec(),
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeLonglong,
+                is_unsigned: true,
+                is_null: false,
+                val: (u64::MAX - 3).to_le_bytes().to_vec(),
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeLonglong,
+                is_unsigned: false,
+                is_null: false,
+                val: (i64::MIN + 9).to_le_bytes().to_vec(),
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeFloat,
+                is_unsigned: false,
+                is_null: false,
+                val: 3.25f32.to_le_bytes().to_vec(),
+            },
+            BinaryParam {
+                tp: tidb_base::mysql::TypeDouble,
+                is_unsigned: false,
+                is_null: false,
+                val: (-123.5f64).to_le_bytes().to_vec(),
+            },
+        ];
+
+        let fast = try_eval_scalar_binary_params(&scalars).expect("scalar fast path");
+        let mut warns = Vec::new();
+        let slow = eval_poc_binary_params(s.vars(), &stmt, &scalars, &mut warns).unwrap();
+        assert!(warns.is_empty());
+        assert_eq!(fast, slow);
+
+        // Non-null TypeNull? No: NULL with non-Null type (e.g. TypeLong + is_null=true) falls back cleanly
+        let non_scalar = vec![BinaryParam {
+            tp: tidb_base::mysql::TypeLong,
+            is_unsigned: false,
+            is_null: true,
+            val: vec![],
+        }];
+        assert!(try_eval_scalar_binary_params(&non_scalar).is_none());
+        let str_param = vec![BinaryParam {
+            tp: tidb_base::mysql::TypeVarchar,
+            is_unsigned: false,
+            is_null: false,
+            val: b"abc".to_vec(),
+        }];
+        assert!(try_eval_scalar_binary_params(&str_param).is_none());
     }
 }

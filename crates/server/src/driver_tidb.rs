@@ -29,6 +29,7 @@ use tidb_runtime::cancel::KillCancel;
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
+use tidb_sessionctx::variable::tidb_defs::DefWaitTimeout;
 use tidb_sessiontxn::sctx::Oracle;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint};
 
@@ -262,6 +263,19 @@ impl PreparedStmtCore {
         self.bound_params_mem_quota_exceeded = false;
     }
 
+    /// Returns whether bound long data, deferred size/quota error flags, or active cursor state
+    /// require [`Self::reset`] before/during `COM_STMT_EXECUTE`.
+    // glue: shared PreparedStatement.needs_reset helper
+    pub fn needs_reset(&self) -> bool {
+        self.bound_params_too_large
+            || self.bound_params_mem_quota_exceeded
+            || self.bound_long_data_bytes > 0
+            || self.rs.is_some()
+            || self.has_active_cursor
+            || self.row_container.is_some()
+            || self.bound_params.iter().any(Option::is_some)
+    }
+
     /// Returns the number of parameter placeholders.
     // glue: parameter count accessor
     pub fn num_params(&self) -> usize {
@@ -296,6 +310,12 @@ impl PreparedStmtCore {
     // glue: cursor result set accessor
     pub fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
         self.rs.as_deref_mut()
+    }
+
+    /// Returns whether a cursor result set is currently stored on this statement.
+    // glue: read-only check whether cursor result set is attached
+    pub fn has_result_set(&self) -> bool {
+        self.rs.is_some()
     }
 
     /// Takes ownership of the stored cursor result set temporarily.
@@ -561,6 +581,11 @@ impl PreparedStatement for TiDBStatement {
         TiDBStatement::execute(self, ctx, args).await
     }
 
+    // glue: PreparedStatement.needs_reset
+    fn needs_reset(&self, _ctx: &dyn QueryCtx) -> bool {
+        self.core.needs_reset()
+    }
+
     // glue: PreparedStatement.append_param
     fn append_param(
         &mut self,
@@ -703,6 +728,7 @@ pub struct TiDBContext {
     priv_handle: Option<Arc<PrivHandle>>,
     shutdown_hook: Option<ShutdownHook>,
     reload_privileges_hook: Option<ReloadPrivilegesHook>,
+    last_parsed_sql: Option<Arc<str>>,
 }
 
 impl TiDBContext {
@@ -715,6 +741,7 @@ impl TiDBContext {
             priv_handle: None,
             shutdown_hook: None,
             reload_privileges_hook: None,
+            last_parsed_sql: None,
         }
     }
 
@@ -761,6 +788,26 @@ impl TiDBContext {
         &mut self,
         stmt: QueryStmt,
     ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        self.execute_stmt_inner(stmt, None).await
+    }
+
+    /// Executes a parsed statement with explicit full-query `source_sql` for AST `Span`
+    /// resolution while keeping `stmt.raw_sql` as per-statement text.
+    // glue: TiDBContext.ExecuteStmt with full-query source SQL for multi-statement spans
+    pub async fn execute_stmt_with_source(
+        &mut self,
+        stmt: QueryStmt,
+        source_sql: &str,
+    ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        self.execute_stmt_inner(stmt, Some(source_sql)).await
+    }
+
+    // glue: shared body of TiDBContext::execute_stmt and execute_stmt_with_source
+    async fn execute_stmt_inner(
+        &mut self,
+        stmt: QueryStmt,
+        source_sql: Option<&str>,
+    ) -> Result<Option<crate::resultset::ResultSet>, Error> {
         if let Some(res) = self.try_execute_server_admin_stmt(&stmt.node) {
             return match res {
                 Ok(()) => Ok(None),
@@ -770,7 +817,14 @@ impl TiDBContext {
                 }
             };
         }
-        let rs = match self.session.execute_stmt(*stmt.node, &stmt.raw_sql).await {
+        let span_sql = source_sql
+            .or(self.last_parsed_sql.as_deref())
+            .unwrap_or(&stmt.raw_sql);
+        let rs = match self
+            .session
+            .execute_stmt_with_span_sql(*stmt.node, &stmt.raw_sql, span_sql)
+            .await
+        {
             Ok(rs) => rs,
             Err(err) => {
                 self.session.vars().stmt_ctx().append_error(err.clone());
@@ -989,11 +1043,87 @@ impl QueryCtx for TiDBContext {
             .get_session_or_global_system_var("character_set_results")
     }
 
+    // glue: QueryCtx.character_set_results_fast
+    fn character_set_results_fast(&self) -> Option<&str> {
+        self.session
+            .vars()
+            .systems()
+            .get("character_set_results")
+            .map(String::as_str)
+    }
+
     // glue: QueryCtx.get_character_set_client
     fn get_character_set_client(&mut self) -> Result<String, Error> {
         self.session
             .vars_mut()
             .get_session_or_global_system_var("character_set_client")
+    }
+
+    // glue: QueryCtx.character_set_client_fast
+    fn character_set_client_fast(&self) -> Option<&str> {
+        self.session
+            .vars()
+            .systems()
+            .get("character_set_client")
+            .map(String::as_str)
+    }
+
+    // glue: QueryCtx.fast_wait_timeout
+    fn fast_wait_timeout(&self) -> Option<u64> {
+        match self.session.vars().systems().get("wait_timeout") {
+            Some(s) => s.parse::<u64>().ok(),
+            None => Some(DefWaitTimeout as u64),
+        }
+    }
+
+    // glue: QueryCtx.try_add_metrics
+    fn try_add_metrics(&self, cmd: u8, cost: std::time::Duration, err: Option<&Error>) -> bool {
+        if cmd == mysql::ComQuery && self.is_last_execute_ddl() {
+            return true;
+        }
+        let vars = self.session.vars();
+        let rg = if vars.resource_group_name.is_empty() {
+            tidb_metrics::DEFAULT_RESOURCE_GROUP
+        } else {
+            vars.resource_group_name.as_str()
+        };
+        tidb_metrics::query_total_inc(cmd, err.is_none(), rg);
+        let sc = vars.stmt_ctx();
+        let sql_type = if sc.stmt_type.is_empty() {
+            tidb_metrics::GENERAL
+        } else {
+            sc.stmt_type.as_str()
+        };
+        let stmt_rg = if sc.resource_group_name.is_empty() {
+            vars.resource_group_name.as_str()
+        } else {
+            sc.resource_group_name.as_str()
+        };
+        let ed = sc.get_exec_details();
+        let req_count = u64::try_from(ed.request_count).unwrap_or(0) as f64;
+        let processed_keys = ed
+            .scan_detail
+            .as_ref()
+            .map(|sd| u64::try_from(sd.processed_keys).unwrap_or(0) as f64);
+        if !tidb_base::config::get_global_config()
+            .status
+            .record_db_label
+        {
+            tidb_metrics::observe_query_duration(sql_type, "", stmt_rg, cost);
+            tidb_metrics::observe_query_rpc_count(sql_type, "", req_count);
+            if let Some(keys) = processed_keys {
+                tidb_metrics::observe_query_processed_keys(sql_type, "", keys);
+            }
+            return true;
+        }
+        for db_name in &self.db_names() {
+            tidb_metrics::observe_query_duration(sql_type, db_name, stmt_rg, cost);
+            tidb_metrics::observe_query_rpc_count(sql_type, db_name, req_count);
+            if let Some(keys) = processed_keys {
+                tidb_metrics::observe_query_processed_keys(sql_type, db_name, keys);
+            }
+        }
+        true
     }
 
     // glue: QueryCtx.get_global_system_var
@@ -1233,6 +1363,11 @@ impl QueryCtx for TiDBContext {
             })
             .collect();
         let spans = out.stmt_spans;
+        let is_exact_single = out.stmts.len() == 1
+            && spans
+                .first()
+                .is_some_and(|sp| sp.start() == 0 && sp.end() == sql.len());
+        self.last_parsed_sql = (!is_exact_single).then(|| Arc::from(sql));
         let stmts = out
             .stmts
             .into_iter()
@@ -1258,6 +1393,16 @@ impl QueryCtx for TiDBContext {
         stmt: QueryStmt,
     ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
         let rs = TiDBContext::execute_stmt(self, stmt).await?;
+        Ok(rs.map(|r| Box::new(r) as Box<dyn driver::ResultSet>))
+    }
+
+    // glue: QueryCtx.execute_stmt_with_source delegating to TiDBContext::execute_stmt_with_source
+    async fn execute_stmt_with_source(
+        &mut self,
+        stmt: QueryStmt,
+        source_sql: &str,
+    ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
+        let rs = TiDBContext::execute_stmt_with_source(self, stmt, source_sql).await?;
         Ok(rs.map(|r| Box::new(r) as Box<dyn driver::ResultSet>))
     }
 
@@ -1377,8 +1522,9 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.is_last_execute_ddl
     fn is_last_execute_ddl(&self) -> bool {
-        let key = tidb_sessionctx::context::LastExecuteDDL.to_string();
-        self.session.value(&key).is_some()
+        self.session
+            .value(tidb_session::session::LastExecuteDDL)
+            .is_some()
     }
 
     // glue: QueryCtx.set_command_value

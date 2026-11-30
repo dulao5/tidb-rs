@@ -5,6 +5,7 @@
 //! (`writeResultSet`, `writeChunks`, `writeColumnInfo`), connection status CAS, and SQL killer
 //! liveness probes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -16,7 +17,8 @@ use tidb_base::gofmt::Arg;
 use tidb_base::tls::TlsConnectionState;
 use tidb_base::{Error, errno, errors, go_args, mysql, terror};
 use tidb_execdetails::execdetails::StmtExecDetails;
-use tidb_memory::sqlkiller::{QueryInterrupted, SqlKiller};
+use tidb_expression::param::BinaryParam;
+use tidb_memory::sqlkiller::{AliveFn, QueryInterrupted, SqlKiller};
 use tidb_parser::ast;
 use tidb_parser::auth::UserIdentity;
 use tidb_runtime::admission::Token;
@@ -57,11 +59,29 @@ pub const CONN_STATUS_SHUTDOWN: i32 = 2;
 /// Connection status: notified by server (`KILL CONNECTION` / drain) to close.
 pub const CONN_STATUS_WAIT_SHUTDOWN: i32 = 3;
 
+/// Zero-alloc RAII guard restoring `SqlKiller.is_connection_alive` on drop.
+pub(crate) struct ConnectionAliveGuard {
+    killer: Arc<SqlKiller>,
+    probe: Arc<AliveFn>,
+}
+
+impl Drop for ConnectionAliveGuard {
+    // glue: restore is_connection_alive probe on exit, error, cancel, or unwind
+    fn drop(&mut self) {
+        let current = self.killer.is_connection_alive.load();
+        if let Some(cur) = current.as_ref()
+            && Arc::ptr_eq(cur, &self.probe)
+        {
+            self.killer.is_connection_alive.store(None);
+        }
+    }
+}
+
 /// RAII guard restoring `SqlKiller.in_write_result_set`, finish callback, and connection-alive
 /// probe on drop.
 struct WriteResultGuard {
     killer: Arc<SqlKiller>,
-    clear_alive: Option<Box<dyn FnOnce() + Send>>,
+    _alive_guard: ConnectionAliveGuard,
 }
 
 impl Drop for WriteResultGuard {
@@ -71,9 +91,6 @@ impl Drop for WriteResultGuard {
         self.killer
             .in_write_result_set
             .store(false, Ordering::SeqCst);
-        if let Some(clear) = self.clear_alive.take() {
-            clear();
-        }
     }
 }
 
@@ -98,7 +115,7 @@ impl Drop for DispatchGuard {
 }
 /// Represents a MySQL client connection and its protocol transport state.
 pub struct ClientConn {
-    pkt: Option<PacketIO>,
+    pub(crate) pkt: Option<PacketIO>,
     buf_read_conn: Option<Arc<BufferedReadConn>>,
     pub(crate) server: Option<Arc<Server>>,
     capability: u32,
@@ -124,6 +141,15 @@ pub struct ClientConn {
     pub(crate) tls_state: Option<Arc<TlsConnectionState>>,
     pub(crate) rs_encoder: Option<ResultEncoder>,
     pub(crate) input_decoder: Option<InputDecoder>,
+    input_decoder_charset: String,
+    pub(crate) write_buf: Vec<u8>,
+    pub(crate) stmt_args: Vec<BinaryParam>,
+    cached_alive_probe: Option<Arc<AliveFn>>,
+    reusable_dispatch_cancel: Option<CancellationToken>,
+    fallback_finish_cancel: Option<Arc<ChildToken>>,
+    conn_ctrl_static_synced: AtomicBool,
+    conn_ctrl_shares_process_info: AtomicBool,
+    conn_ctrl_had_txn_state: AtomicBool,
     /// Per-statement cancellation token checked at packet boundaries during streaming writes.
     finish_cancel: Option<Arc<ChildToken>>,
     /// Per-connection shutdown token attached to `PacketIO` for `KILL CONNECTION`.
@@ -347,6 +373,15 @@ impl ClientConn {
             tls_state: None,
             rs_encoder: None,
             input_decoder: None,
+            input_decoder_charset: String::new(),
+            write_buf: Vec::new(),
+            stmt_args: Vec::new(),
+            cached_alive_probe: None,
+            reusable_dispatch_cancel: None,
+            fallback_finish_cancel: None,
+            conn_ctrl_static_synced: AtomicBool::new(false),
+            conn_ctrl_shares_process_info: AtomicBool::new(false),
+            conn_ctrl_had_txn_state: AtomicBool::new(false),
             finish_cancel: None,
             conn_shutdown: Some(ChildToken::new()),
             wait_shutdown: Arc::new(AtomicBool::new(false)),
@@ -392,6 +427,13 @@ impl ClientConn {
     // go: clientConn.SetCtx L1
     pub fn set_ctx(&mut self, ctx: Option<Box<dyn QueryCtx>>) {
         self.ctx = ctx;
+        self.rs_encoder = None;
+        self.input_decoder = None;
+        self.input_decoder_charset.clear();
+        self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
+        self.conn_ctrl_shares_process_info
+            .store(false, Ordering::Relaxed);
+        self.conn_ctrl_had_txn_state.store(false, Ordering::Relaxed);
     }
 
     /// Registers (or refreshes) this connection's [`ConnControl`] in [`ServerSessionManager`]
@@ -744,6 +786,13 @@ impl ClientConn {
     /// (closes `#215`), and accounts incoming bytes on `SessionVars.in_packet_bytes`.
     // go: clientConn.readPacket L1
     pub async fn read_packet(&mut self) -> Result<Vec<u8>, Error> {
+        let mut data = Vec::new();
+        self.read_packet_into(&mut data).await?;
+        Ok(data)
+    }
+
+    // glue: buffer-reusing read_packet for ClientConn::run command loop
+    pub(crate) async fn read_packet_into(&mut self, data: &mut Vec<u8>) -> Result<(), Error> {
         let max_allowed = self.ctx.as_ref().map(|c| c.max_allowed_packet());
         let Some(pkt) = self.pkt.as_mut() else {
             return Err(errors::new("clientConn has no PacketIO"));
@@ -751,11 +800,11 @@ impl ClientConn {
         if let Some(limit) = max_allowed {
             pkt.set_max_allowed_packet(limit);
         }
-        let data = pkt.read_packet().await?;
+        pkt.read_packet_into(data).await?;
         if let Some(ctx) = self.ctx.as_ref() {
             ctx.add_in_packet_bytes(data.len() as u64);
         }
-        Ok(data)
+        Ok(())
     }
 
     /// Writes one MySQL packet (with 4 leading header bytes) and accounts outgoing bytes on
@@ -765,10 +814,34 @@ impl ClientConn {
         if let Some(ctx) = self.ctx.as_ref() {
             ctx.add_out_packet_bytes(data.len() as u64);
         }
-        let Some(pkt) = self.pkt.as_mut() else {
+        Self::write_packet_parts(self.pkt.as_mut(), data).await
+    }
+
+    // glue: split-borrow helper writing packet without borrowing self.ctx across .await
+    pub(crate) async fn write_packet_parts(
+        pkt: Option<&mut PacketIO>,
+        data: &mut [u8],
+    ) -> Result<(), Error> {
+        let Some(pkt) = pkt else {
             return Ok(());
         };
         pkt.write_packet(data).await
+    }
+
+    // glue: borrows reusable 4-byte-prefixed scratch buffer from ClientConn
+    pub(crate) fn take_write_buf(&mut self) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.write_buf);
+        buf.clear();
+        buf.resize(4, 0);
+        buf
+    }
+
+    // glue: returns scratch write buffer to ClientConn, shrinking oversized allocations
+    pub(crate) fn restore_write_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 64 * 1024 {
+            buf = Vec::new();
+        }
+        self.write_buf = buf;
     }
 
     /// Returns the active idle read timeout in seconds: `tidb_idle_transaction_timeout` when in
@@ -793,6 +866,9 @@ impl ClientConn {
         let Some(ctx) = self.ctx.as_ref() else {
             return DefWaitTimeout as u64;
         };
+        if let Some(secs) = ctx.fast_wait_timeout() {
+            return secs;
+        }
         let (val_str, exists) = ctx.get_system_var("wait_timeout");
         if !exists {
             return DefWaitTimeout as u64;
@@ -924,6 +1000,7 @@ impl ClientConn {
         self.dbname = resp.db_name.clone();
         self.collation = resp.collation;
         self.attrs = resp.attrs.clone();
+        self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
         if let Some(pkt) = self.pkt.as_mut() {
             pkt.set_zstd_level(resp.zstd_level);
         }
@@ -1018,8 +1095,8 @@ impl ClientConn {
         const REQUEST_RSA_PUB_KEY: u8 = 2;
         const FAST_AUTH_FAIL: u8 = 4;
 
-        // Empty password (`[]`): skip FastAuthFail (matches Go #40831).
-        if resp.auth.is_empty() {
+        // Empty password (`[]` or libmysqlclient's `[0x00]`): skip FastAuthFail (matches Go #40831).
+        if resp.auth.is_empty() || resp.auth == [0] {
             return Ok(Vec::new());
         }
 
@@ -1080,7 +1157,7 @@ impl ClientConn {
         const REQUEST_RSA_PUB_KEY: u8 = 2;
         const FAST_AUTH_FAIL: u8 = 4;
 
-        if resp.auth.is_empty() {
+        if resp.auth.is_empty() || resp.auth == [0] {
             return Ok(Vec::new());
         }
 
@@ -1328,6 +1405,7 @@ impl ClientConn {
         if self.is_unix_socket {
             self.peer_host = DefHostname.to_owned();
             self.server_host = DefHostname.to_owned();
+            self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
             return Ok((self.peer_host.clone(), String::new()));
         }
         let remote_addr = self
@@ -1344,6 +1422,7 @@ impl ClientConn {
         })?;
         self.peer_host = host.to_owned();
         self.peer_port = port.to_owned();
+        self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
 
         let local_addr = self
             .buf_read_conn
@@ -1373,6 +1452,21 @@ impl ClientConn {
     /// Initializes `rs_encoder` from `@@character_set_results` (empty if reading fails).
     // go: clientConn.initResultEncoder L1
     pub fn init_result_encoder(&mut self) {
+        if let Some(chs) = self
+            .ctx
+            .as_deref()
+            .and_then(QueryCtx::character_set_results_fast)
+        {
+            if self
+                .rs_encoder
+                .as_ref()
+                .is_some_and(|enc| enc.charset_name() == chs)
+            {
+                return;
+            }
+            self.rs_encoder = Some(ResultEncoder::new(chs));
+            return;
+        }
         let chs = match self.ctx.as_deref_mut() {
             Some(ctx) => match ctx.get_character_set_results() {
                 Ok(chs) => chs,
@@ -1386,12 +1480,32 @@ impl ClientConn {
             },
             None => String::new(),
         };
+        if self
+            .rs_encoder
+            .as_ref()
+            .is_some_and(|enc| enc.charset_name() == chs)
+        {
+            return;
+        }
         self.rs_encoder = Some(ResultEncoder::new(&chs));
     }
 
     /// Initializes `input_decoder` from `@@character_set_client` (empty if reading fails).
     // go: clientConn.initInputEncoder L1
     pub fn init_input_encoder(&mut self) {
+        if let Some(chs) = self
+            .ctx
+            .as_deref()
+            .and_then(QueryCtx::character_set_client_fast)
+        {
+            if self.input_decoder.is_some() && self.input_decoder_charset == chs {
+                return;
+            }
+            self.input_decoder_charset.clear();
+            self.input_decoder_charset.push_str(chs);
+            self.input_decoder = Some(InputDecoder::new(chs));
+            return;
+        }
         let chs = match self.ctx.as_deref_mut() {
             Some(ctx) => match ctx.get_character_set_client() {
                 Ok(chs) => chs,
@@ -1405,7 +1519,11 @@ impl ClientConn {
             },
             None => String::new(),
         };
+        if self.input_decoder.is_some() && self.input_decoder_charset == chs {
+            return;
+        }
         self.input_decoder = Some(InputDecoder::new(&chs));
+        self.input_decoder_charset = chs;
     }
 
     /// Executes `@@global.init_connect` statements during handshake unless empty or skipped by
@@ -1457,8 +1575,9 @@ impl ClientConn {
     // go: clientConn.Run L2 (uses catch_unwind_future instead of Go defer recover; omits OpenTracing/chunkAlloc; panic ERR 1105 writes the Rust panic string, e.g. "index out of bounds: ...", whereas Go writes "runtime error: index out of range ...")
     pub async fn run(&mut self) {
         let loop_res = tidb_base::panic_guard::catch_unwind_future(async {
+            let mut read_buf = Vec::with_capacity(256);
             loop {
-                self.sync_conn_control();
+                self.sync_conn_control_fast();
                 if self
                     .server
                     .as_ref()
@@ -1484,71 +1603,51 @@ impl ClientConn {
                     pkt.set_read_timeout(Duration::from_secs(wait_timeout));
                 }
                 let start = Instant::now();
-                let conn_shutdown = self.conn_shutdown.clone();
-                let read_res = match conn_shutdown {
-                    Some(tok) => {
-                        tokio::select! {
-                            biased;
-                            _ = tok.cancelled() => {
+                let read_res = self.read_packet_into(&mut read_buf).await;
+                if let Err(err) = read_res {
+                    if !is_eof_error(&err) {
+                        if is_timeout_error(&err) {
+                            if self.get_status() == CONN_STATUS_WAIT_SHUTDOWN
+                                || self.wait_shutdown.load(Ordering::SeqCst)
+                                || self
+                                    .conn_shutdown
+                                    .as_ref()
+                                    .is_some_and(|tok| tok.is_cancelled())
+                            {
                                 tidb_base::log_info!(
                                     "read packet timeout because of killed connection",
                                     "conn" => self.connection_id,
                                 );
-                                tidb_metrics::disconnected(tidb_metrics::Disconnect::Error);
-                                return;
-                            }
-                            res = self.read_packet() => res,
-                        }
-                    }
-                    None => self.read_packet().await,
-                };
-                let data = match read_res {
-                    Ok(d) => d,
-                    Err(err) => {
-                        if !is_eof_error(&err) {
-                            if is_timeout_error(&err) {
-                                if self.get_status() == CONN_STATUS_WAIT_SHUTDOWN
-                                    || self.wait_shutdown.load(Ordering::SeqCst)
-                                    || self
-                                        .conn_shutdown
-                                        .as_ref()
-                                        .is_some_and(|tok| tok.is_cancelled())
-                                {
-                                    tidb_base::log_info!(
-                                        "read packet timeout because of killed connection",
-                                        "conn" => self.connection_id,
-                                    );
-                                } else {
-                                    let idle_time = start.elapsed();
-                                    tidb_base::log_info!(
-                                        "read packet timeout, close this connection",
-                                        "conn" => self.connection_id,
-                                        "idle" => idle_time,
-                                        "waitTimeout" => wait_timeout,
-                                        "error" => &err,
-                                    );
-                                }
-                            } else if err.code() == errno::ErrNetPacketTooLarge as isize {
-                                if let Err(write_err) = self.write_error(&err, None).await {
-                                    terror::log(Some(&write_err));
-                                }
                             } else {
-                                let err_stack = errors::error_stack(&err);
-                                if !String::from_utf8_lossy(&err_stack)
-                                    .contains("use of closed network connection")
-                                {
-                                    tidb_base::log_warn!(
-                                        "read packet failed, close this connection",
-                                        "conn" => self.connection_id,
-                                        "error" => &err,
-                                    );
-                                }
+                                let idle_time = start.elapsed();
+                                tidb_base::log_info!(
+                                    "read packet timeout, close this connection",
+                                    "conn" => self.connection_id,
+                                    "idle" => idle_time,
+                                    "waitTimeout" => wait_timeout,
+                                    "error" => &err,
+                                );
+                            }
+                        } else if err.code() == errno::ErrNetPacketTooLarge as isize {
+                            if let Err(write_err) = self.write_error(&err, None).await {
+                                terror::log(Some(&write_err));
+                            }
+                        } else {
+                            let err_stack = errors::error_stack(&err);
+                            if !String::from_utf8_lossy(&err_stack)
+                                .contains("use of closed network connection")
+                            {
+                                tidb_base::log_warn!(
+                                    "read packet failed, close this connection",
+                                    "conn" => self.connection_id,
+                                    "error" => &err,
+                                );
                             }
                         }
-                        tidb_metrics::disconnected(tidb_metrics::Disconnect::Error);
-                        return;
                     }
-                };
+                    tidb_metrics::disconnected(tidb_metrics::Disconnect::Error);
+                    return;
+                }
 
                 if !self.compare_and_swap_status(CONN_STATUS_READING, CONN_STATUS_DISPATCHING) {
                     return;
@@ -1564,11 +1663,12 @@ impl ClientConn {
                 }
 
                 let start_time = Instant::now();
-                let dispatch_res = self.dispatch(&data).await;
+                let cmd = read_buf[0];
+                let dispatch_res = self.dispatch(&read_buf).await;
                 if let Err(err) = dispatch_res {
                     // TODO(audit-plugin #448): Go calls cc.audit(context.Background(), plugin.Error) at pkg/server/conn.go:1189
                     if is_eof_error(&err) {
-                        self.add_metrics(data[0], start_time, None);
+                        self.add_metrics(cmd, start_time, None);
                         tidb_metrics::disconnected(tidb_metrics::Disconnect::Ok);
                         return;
                     } else if terror::ErrResultUndetermined.equal(&err) {
@@ -1626,7 +1726,7 @@ impl ClientConn {
                         );
                     } else {
                         let conn_info = self.conn_string();
-                        let cmd_name = mysql::Command2Str.get(&data[0]).copied().unwrap_or("");
+                        let cmd_name = mysql::Command2Str.get(&cmd).copied().unwrap_or("");
                         let status_str = self.session_status_to_string();
                         let last_sql = GetLastStmtInConn::new(self).format();
                         let err_bytes = err_str_for_log(&err, &redact_mode);
@@ -1647,9 +1747,19 @@ impl ClientConn {
                     if let Err(err1) = self.write_error(&err, None).await {
                         terror::log(Some(&err1));
                     }
-                    self.add_metrics(data[0], start_time, Some(&err));
+                    self.add_metrics(cmd, start_time, Some(&err));
                 } else {
-                    self.add_metrics(data[0], start_time, None);
+                    self.add_metrics(cmd, start_time, None);
+                }
+
+                if read_buf.capacity() > 64 * 1024 {
+                    read_buf = Vec::with_capacity(256);
+                }
+                if self.write_buf.capacity() > 64 * 1024 {
+                    self.write_buf = Vec::new();
+                }
+                if self.last_packet.capacity() > 64 * 1024 {
+                    self.last_packet = Vec::new();
                 }
 
                 if let Some(pkt) = self.pkt.as_mut() {
@@ -1709,13 +1819,18 @@ impl ClientConn {
     /// skipping DDL queries (`LastExecuteDDL`), matching Go `conn.go:1259-1306`.
     // go: clientConn.addMetrics L2 (omits TxnWriteThroughputSLI write-throughput metric)
     pub fn add_metrics(&self, cmd: u8, start_time: Instant, err: Option<&Error>) {
+        let cost = start_time.elapsed();
+        if let Some(ctx) = self.ctx.as_ref()
+            && ctx.try_add_metrics(cmd, cost, err)
+        {
+            return;
+        }
         if cmd == mysql::ComQuery && self.ctx.as_ref().is_some_and(|c| c.is_last_execute_ddl()) {
             return;
         }
         let resource_group_name = self.current_resource_group_name();
         tidb_metrics::query_total_inc(cmd, err.is_none(), &resource_group_name);
 
-        let cost = start_time.elapsed();
         let (sql_type, stmt_rg, db_names, req_count, processed_keys) = match self.ctx.as_ref() {
             Some(ctx) => {
                 let st = ctx.stmt_type();
@@ -1767,10 +1882,17 @@ impl ClientConn {
             in_txn,
         );
 
-        let cancel_tok = CancellationToken::new();
+        let cancel_tok = match self.reusable_dispatch_cancel.take() {
+            Some(tok) if !tok.is_cancelled() => tok,
+            _ => CancellationToken::new(),
+        };
         *self.dispatch_cancel.write() = Some(cancel_tok);
 
-        self.last_packet = data.to_vec();
+        self.last_packet.clear();
+        if self.last_packet.capacity() > 64 * 1024 && data.len() <= 64 * 1024 {
+            self.last_packet = Vec::with_capacity(data.len());
+        }
+        self.last_packet.extend_from_slice(data);
         let cmd = data[0];
         let mut payload = &data[1..];
 
@@ -1807,13 +1929,13 @@ impl ClientConn {
         ) {
             self.init_input_encoder();
             match self.input_decoder.as_ref() {
-                Some(dec) => dec.decode_input_strict(payload),
+                Some(dec) => dec.decode_input_strict_cow(payload),
                 None => std::str::from_utf8(payload)
-                    .map(str::to_owned)
+                    .map(Cow::Borrowed)
                     .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
             }
         } else {
-            Ok(String::new())
+            Ok(Cow::Borrowed(""))
         };
 
         let res = match text_res {
@@ -1886,7 +2008,11 @@ impl ClientConn {
             ctx.set_process_info("", now_sys, mysql::ComSleep, 0);
             ctx.reset_packet_bytes();
         }
-        *self.dispatch_cancel.write() = None;
+        if let Some(tok) = self.dispatch_cancel.write().take()
+            && !tok.is_cancelled()
+        {
+            self.reusable_dispatch_cancel = Some(tok);
+        }
         self.last_active = Instant::now();
         res
     }
@@ -2011,8 +2137,7 @@ impl ClientConn {
             0
         };
 
-        let mut data = Vec::with_capacity(4 + 32 + enclen);
-        data.extend_from_slice(&[0u8; 4]);
+        let mut data = self.take_write_buf();
         data.push(header);
         dump::length_encoded_int(&mut data, affected_rows);
         dump::length_encoded_int(&mut data, last_insert_id);
@@ -2026,7 +2151,9 @@ impl ClientConn {
             dump::length_encoded_string(&mut data, msg.as_bytes());
         }
 
-        self.write_packet(&mut data).await?;
+        let write_res = self.write_packet(&mut data).await;
+        self.restore_write_buf(data);
+        write_res?;
         if flush {
             return self.flush(stmt_detail).await;
         }
@@ -2063,8 +2190,7 @@ impl ClientConn {
 
         self.last_code = m.code;
         let code = m.code;
-        let mut data = Vec::with_capacity(4 + 16 + m.message.len());
-        data.extend_from_slice(&[0u8; 4]);
+        let mut data = self.take_write_buf();
         data.push(mysql::ErrHeader);
         data.push((m.code & 0xff) as u8);
         data.push((m.code >> 8) as u8);
@@ -2075,6 +2201,7 @@ impl ClientConn {
         data.extend_from_slice(&m.message);
 
         let write_res = self.write_packet(&mut data).await;
+        self.restore_write_buf(data);
         let res = match write_res {
             Ok(()) => self.flush(stmt_detail).await,
             Err(err) => Err(err),
@@ -2098,14 +2225,15 @@ impl ClientConn {
         }
 
         let warn_cnt = self.ctx.as_ref().map_or(0, |c| c.warning_count());
-        let mut data = Vec::with_capacity(4 + 9);
-        data.extend_from_slice(&[0u8; 4]);
+        let mut data = self.take_write_buf();
         data.push(mysql::EOFHeader);
         if self.capability & mysql::ClientProtocol41 > 0 {
             dump::uint16(&mut data, warn_cnt);
             dump::uint16(&mut data, server_status);
         }
-        self.write_packet(&mut data).await
+        let res = self.write_packet(&mut data).await;
+        self.restore_write_buf(data);
+        res
     }
 
     /// Parses and executes a SQL query string (single or multi-statement), enforcing
@@ -2162,8 +2290,14 @@ impl ClientConn {
         let mut final_res = Ok(());
         for (i, stmt) in stmts.into_iter().enumerate() {
             let is_last = i + 1 == total;
-            let raw_sql = stmt.raw_sql.clone();
-            let (retryable, res) = self.handle_stmt(stmt, &parser_warns, is_last).await;
+            let raw_sql = if total > 1 {
+                Some(stmt.raw_sql.clone())
+            } else {
+                None
+            };
+            let (retryable, res) = self
+                .handle_stmt_with_source(stmt, &parser_warns, is_last, Some(sql))
+                .await;
             if let Err(mut err) = res {
                 let (action, txn_res) = match self.ctx.as_deref_mut() {
                     Some(ctx) => ctx.on_stmt_error_for_next_action(
@@ -2178,12 +2312,13 @@ impl ClientConn {
                     break;
                 }
                 if retryable && action == tidb_sessiontxn::StmtErrorAction::StmtActionRetryReady {
+                    let retry_src = raw_sql.as_deref().unwrap_or(sql);
                     let retry_stmt = {
                         let ctx = self
                             .ctx
                             .as_deref_mut()
                             .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-                        let mut reparsed = ctx.parse(&raw_sql)?.0;
+                        let mut reparsed = ctx.parse(retry_src)?.0;
                         reparsed
                             .drain(..)
                             .next()
@@ -2192,8 +2327,14 @@ impl ClientConn {
                     if let Some(ctx) = self.ctx.as_deref_mut() {
                         ctx.set_retrying(true);
                     }
-                    let (_retryable2, retry_res) =
-                        self.handle_stmt(retry_stmt, &parser_warns, is_last).await;
+                    let (_retryable2, retry_res) = self
+                        .handle_stmt_with_source(
+                            retry_stmt,
+                            &parser_warns,
+                            is_last,
+                            Some(retry_src),
+                        )
+                        .await;
                     if let Some(ctx) = self.ctx.as_deref_mut() {
                         ctx.set_retrying(false);
                     }
@@ -2214,8 +2355,7 @@ impl ClientConn {
     /// Cancels the active command dispatch token, if any (Go `conn.go:2078-2085`).
     // go: clientConn.cancelDispatch L1
     pub fn cancel_dispatch(&self) {
-        let tok = self.dispatch_cancel.read().clone();
-        if let Some(t) = tok {
+        if let Some(t) = self.dispatch_cancel.read().as_ref() {
             t.cancel();
         }
     }
@@ -2230,40 +2370,48 @@ impl ClientConn {
         warns: &[SQLWarn],
         last_stmt: bool,
     ) -> (bool, Result<(), Error>) {
+        self.handle_stmt_with_source(stmt, warns, last_stmt, None)
+            .await
+    }
+
+    // go-part: clientConn.handleStmt L2
+    async fn handle_stmt_with_source(
+        &mut self,
+        stmt: QueryStmt,
+        warns: &[SQLWarn],
+        last_stmt: bool,
+        source_sql: Option<&str>,
+    ) -> (bool, Result<(), Error>) {
         // TODO(audit-plugin #448): Go calls cc.audit(context.Background(), plugin.Starting) at pkg/server/conn.go:2116
 
         let mut stmt_detail = StmtExecDetails::default();
-        let checking_alive = self
-            .ctx
-            .as_ref()
-            .and_then(|c| c.as_tidb_session())
-            .is_some_and(|se| {
-                should_install_connection_alive_during_execute(&stmt.node, se.vars())
-            });
-        let mut clear_alive = if checking_alive {
-            Some(self.set_sql_killer_connection_alive())
+        let checking_alive = self.ctx.as_ref().is_some_and(|c| {
+            c.check_connection_alive_during_execute()
+                || c.as_tidb_session().is_some_and(|se| {
+                    should_install_connection_alive_during_execute(&stmt.node, se.vars())
+                })
+        });
+        let mut alive_guard = if checking_alive {
+            self.install_connection_alive_guard()
         } else {
             None
         };
 
-        let exec_res = match self.ctx.as_deref_mut() {
-            Some(ctx) => ctx.execute_stmt(stmt).await,
-            None => Err(errors::new("clientConn has no QueryCtx")),
+        let exec_res = match (self.ctx.as_deref_mut(), source_sql) {
+            (Some(ctx), Some(src)) => ctx.execute_stmt_with_source(stmt, src).await,
+            (Some(ctx), None) => ctx.execute_stmt(stmt).await,
+            (None, _) => Err(errors::new("clientConn has no QueryCtx")),
         };
 
         let mut rs = match exec_res {
             Ok(rs) => {
-                if rs.is_none()
-                    && let Some(clear) = clear_alive.take()
-                {
-                    clear();
+                if rs.is_none() {
+                    drop(alive_guard.take());
                 }
                 rs
             }
             Err(err) => {
-                if let Some(clear) = clear_alive.take() {
-                    clear();
-                }
+                drop(alive_guard.take());
                 if let Some(ctx) = self.ctx.as_ref() {
                     ctx.detach_mem_disk_tracker();
                 }
@@ -2282,12 +2430,12 @@ impl ClientConn {
 
         if let Some(mut result_set) = rs.take() {
             if self.get_status() == CONN_STATUS_SHUTDOWN {
-                if let Some(ctx) = self.ctx.as_deref_mut() {
+                if !result_set.is_closed()
+                    && let Some(ctx) = self.ctx.as_deref_mut()
+                {
                     let _ = result_set.close(ctx).await;
                 }
-                if let Some(clear) = clear_alive.take() {
-                    clear();
-                }
+                drop(alive_guard.take());
                 return (
                     false,
                     Err(tidb_base::dbterror::exeerrors::ErrQueryInterrupted.clone()),
@@ -2297,21 +2445,19 @@ impl ClientConn {
             let res = self
                 .write_result_set(&mut *result_set, false, status, 0, Some(&mut stmt_detail))
                 .await;
-            if let Some(ctx) = self.ctx.as_deref_mut() {
+            if !result_set.is_closed()
+                && let Some(ctx) = self.ctx.as_deref_mut()
+            {
                 let _ = result_set.close(ctx).await;
             }
-            if let Some(clear) = clear_alive.take() {
-                clear();
-            }
+            drop(alive_guard.take());
             return match res {
                 (_, Ok(())) => (false, Ok(())),
                 (retryable, Err(err)) => (retryable, Err(err)),
             };
         }
 
-        if let Some(clear) = clear_alive.take() {
-            clear();
-        }
+        drop(alive_guard.take());
         let res = self
             .write_ok_with(mysql::OKHeader, true, status, Some(&mut stmt_detail))
             .await;
@@ -2330,20 +2476,23 @@ impl ClientConn {
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
             ctx.field_list(table).await?
         };
-        let mut data = Vec::with_capacity(1024);
-        data.resize(4, 0);
+        let mut data = self.take_write_buf();
         self.init_result_encoder();
         let write_res = async {
             for col in &columns {
                 data.truncate(4);
                 col.dump_with_default(&mut data, self.rs_encoder.as_mut());
-                self.write_packet(&mut data).await?;
+                if let Some(ctx) = self.ctx.as_deref() {
+                    ctx.add_out_packet_bytes(data.len() as u64);
+                }
+                Self::write_packet_parts(self.pkt.as_mut(), &mut data).await?;
             }
             let status = self.ctx.as_ref().map_or(0, |c| c.status());
             self.write_eof(status, None).await?;
             self.flush(None).await
         }
         .await;
+        self.restore_write_buf(data);
         if let Some(enc) = self.rs_encoder.as_mut() {
             enc.clean();
         }
@@ -2358,9 +2507,12 @@ impl ClientConn {
             return Box::new(|| {});
         };
         let killer = ctx.sql_killer();
-        let probe = match self.buf_read_conn.as_ref() {
-            Some(conn) => Arc::new(conn.is_alive_probe()),
-            None => Arc::new(Box::new(|| true) as tidb_memory::sqlkiller::AliveFn),
+        let probe = match self.cached_alive_probe.as_ref() {
+            Some(p) => Arc::clone(p),
+            None => match self.buf_read_conn.as_ref() {
+                Some(conn) => Arc::new(conn.is_alive_probe()),
+                None => Arc::new(Box::new(|| true) as AliveFn),
+            },
         };
         killer.is_connection_alive.store(Some(Arc::clone(&probe)));
         Box::new(move || {
@@ -2371,6 +2523,24 @@ impl ClientConn {
                 killer.is_connection_alive.store(None);
             }
         })
+    }
+
+    // glue: zero-alloc installation of cached connection-alive probe returning stack guard
+    pub(crate) fn install_connection_alive_guard(&mut self) -> Option<ConnectionAliveGuard> {
+        let killer = self.ctx.as_ref()?.sql_killer();
+        let probe = match self.cached_alive_probe.as_ref() {
+            Some(p) => Arc::clone(p),
+            None => {
+                let p = match self.buf_read_conn.as_ref() {
+                    Some(conn) => Arc::new(conn.is_alive_probe()),
+                    None => Arc::new(Box::new(|| true) as AliveFn),
+                };
+                self.cached_alive_probe = Some(Arc::clone(&p));
+                p
+            }
+        };
+        killer.is_connection_alive.store(Some(Arc::clone(&probe)));
+        Some(ConnectionAliveGuard { killer, probe })
     }
 
     /// Returns whether the underlying connection is still alive (treating unknown `-1` as alive).
@@ -2398,23 +2568,34 @@ impl ClientConn {
     ) -> (bool, Result<(), Error>) {
         self.init_result_encoder();
 
-        let finish_tok = self
-            .finish_cancel
-            .as_ref()
-            .map(Arc::clone)
-            .unwrap_or_else(|| Arc::new(ChildToken::new()));
+        let finish_tok = if let Some(tok) = self.finish_cancel.as_ref() {
+            Arc::clone(tok)
+        } else {
+            match self.fallback_finish_cancel.as_ref() {
+                Some(tok) if !tok.is_cancelled() => Arc::clone(tok),
+                _ => {
+                    let tok = Arc::new(ChildToken::new());
+                    self.fallback_finish_cancel = Some(Arc::clone(&tok));
+                    tok
+                }
+            }
+        };
 
-        let _write_guard = self.ctx.as_ref().map(|ctx| {
-            let killer = ctx.sql_killer();
+        let _write_guard = if self.ctx.is_some() {
+            let alive_guard = self
+                .install_connection_alive_guard()
+                .expect("ctx checked above");
+            let killer = Arc::clone(&alive_guard.killer);
             let finish_tok_for_killer = Arc::clone(&finish_tok);
             killer.set_finish_func(Box::new(move || finish_tok_for_killer.cancel()));
             killer.in_write_result_set.store(true, Ordering::SeqCst);
-            let clear_alive = self.set_sql_killer_connection_alive();
-            WriteResultGuard {
+            Some(WriteResultGuard {
                 killer,
-                clear_alive: Some(clear_alive),
-            }
-        });
+                _alive_guard: alive_guard,
+            })
+        } else {
+            None
+        };
 
         let fut_res = tidb_base::panic_guard::catch_unwind_future(async {
             if mysql::has_cursor_exists_flag(server_status) {
@@ -2490,19 +2671,43 @@ impl ClientConn {
         (false, Err(err))
     }
 
+    // glue: split-borrow helper writing column count and column info packets into reused buffer
+    async fn write_column_info_parts(
+        pkt: &mut Option<PacketIO>,
+        rs_encoder: &mut Option<ResultEncoder>,
+        data: &mut Vec<u8>,
+        columns: &[Info],
+    ) -> (u64, Result<(), Error>) {
+        let mut bytes_out = 0u64;
+        data.resize(4, 0);
+        dump::length_encoded_int(data, columns.len() as u64);
+        bytes_out += data.len() as u64;
+        if let Err(err) = Self::write_packet_parts(pkt.as_mut(), data).await {
+            return (bytes_out, Err(err));
+        }
+        for col in columns {
+            data.truncate(4);
+            col.dump(data, rs_encoder.as_mut());
+            bytes_out += data.len() as u64;
+            if let Err(err) = Self::write_packet_parts(pkt.as_mut(), data).await {
+                return (bytes_out, Err(err));
+            }
+        }
+        (bytes_out, Ok(()))
+    }
+
     /// Writes the column-count packet followed by one column-definition packet per column.
     // go: clientConn.writeColumnInfo L1
     pub async fn write_column_info(&mut self, columns: &[Info]) -> Result<(), Error> {
-        let mut data = Vec::with_capacity(1024);
-        data.extend_from_slice(&[0u8; 4]);
-        dump::length_encoded_int(&mut data, columns.len() as u64);
-        self.write_packet(&mut data).await?;
-        for col in columns {
-            data.truncate(4);
-            col.dump(&mut data, self.rs_encoder.as_mut());
-            self.write_packet(&mut data).await?;
+        let mut data = self.take_write_buf();
+        let (bytes_out, res) =
+            Self::write_column_info_parts(&mut self.pkt, &mut self.rs_encoder, &mut data, columns)
+                .await;
+        if let Some(ctx) = self.ctx.as_deref() {
+            ctx.add_out_packet_bytes(bytes_out);
         }
-        Ok(())
+        self.restore_write_buf(data);
+        res
     }
 
     /// Streams chunks from `rs` into `PacketIO`, returning `(first_next, Result<(), Error>)`.
@@ -2527,25 +2732,127 @@ impl ClientConn {
         mut stmt_detail: Option<&mut StmtExecDetails>,
         finish_tok: Option<&ChildToken>,
     ) -> (bool, Result<(), Error>) {
-        let mut data = Vec::with_capacity(1024);
-        data.resize(4, 0);
+        if let Some(direct) = rs.as_direct_row_source() {
+            if let Err(err) = self.check_kill_boundary(finish_tok) {
+                return (true, Err(err));
+            }
+            let mut data = self.take_write_buf();
+            let start_meta = stmt_detail.as_ref().map(|_| Instant::now());
+            let (bytes_out, meta_res) = Self::write_column_info_parts(
+                &mut self.pkt,
+                &mut self.rs_encoder,
+                &mut data,
+                direct.columns(),
+            )
+            .await;
+            if let Some(ctx) = self.ctx.as_deref() {
+                ctx.add_out_packet_bytes(bytes_out);
+            }
+            if let Err(err) = meta_res {
+                self.restore_write_buf(data);
+                return (false, Err(err));
+            }
+            if self.capability & mysql::ClientDeprecateEOF == 0 {
+                self.restore_write_buf(data);
+                if let Err(err) = self
+                    .write_eof(server_status, stmt_detail.as_deref_mut())
+                    .await
+                {
+                    return (false, Err(err));
+                }
+                data = self.take_write_buf();
+            }
+            if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start_meta) {
+                detail.write_sql_resp_duration = detail
+                    .write_sql_resp_duration
+                    .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
+            }
+
+            let total_rows = direct.num_rows();
+            let start_rows = if total_rows > 0 {
+                stmt_detail.as_ref().map(|_| Instant::now())
+            } else {
+                None
+            };
+            for row_idx in 0..total_rows {
+                if row_idx > 0
+                    && row_idx % 1024 == 0
+                    && let Err(err) = self.check_kill_boundary(finish_tok)
+                {
+                    self.restore_write_buf(data);
+                    return (false, Err(err));
+                }
+                data.truncate(4);
+                if let Err(err) =
+                    direct.write_row(row_idx, binary, &mut data, self.rs_encoder.as_mut())
+                {
+                    self.restore_write_buf(data);
+                    return (false, Err(err));
+                }
+                if let Some(ctx) = self.ctx.as_deref() {
+                    ctx.add_out_packet_bytes(data.len() as u64);
+                }
+                if let Err(err) = Self::write_packet_parts(self.pkt.as_mut(), &mut data).await {
+                    self.restore_write_buf(data);
+                    return (false, Err(err));
+                }
+            }
+            self.restore_write_buf(data);
+            if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start_rows) {
+                detail.write_sql_resp_duration = detail
+                    .write_sql_resp_duration
+                    .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
+            }
+            {
+                let Some(ctx) = self.ctx.as_deref_mut() else {
+                    return (false, Err(errors::new("clientConn has no QueryCtx")));
+                };
+                if let Err(err) = rs.finish(ctx).await {
+                    return (false, Err(err));
+                }
+            }
+            if let Some(direct) = rs.as_direct_row_source() {
+                direct.clear_closed();
+            }
+            let start_eof = stmt_detail.as_ref().map(|_| Instant::now());
+            if let Err(err) = self
+                .write_eof(server_status, stmt_detail.as_deref_mut())
+                .await
+            {
+                return (false, Err(err));
+            }
+            if let (Some(detail), Some(s)) = (stmt_detail, start_eof) {
+                detail.write_sql_resp_duration = detail
+                    .write_sql_resp_duration
+                    .saturating_add(i64::try_from(s.elapsed().as_nanos()).unwrap_or(i64::MAX));
+            }
+            return (false, Ok(()));
+        }
+
+        let mut data = self.take_write_buf();
         let mut req = match rs.new_chunk() {
             Ok(chunk) => chunk,
-            Err(err) => return (false, Err(err)),
+            Err(err) => {
+                self.restore_write_buf(data);
+                return (false, Err(err));
+            }
         };
         let mut got_column_info = false;
         let mut first_next = true;
 
         loop {
             if let Err(err) = self.check_kill_boundary(finish_tok) {
+                self.restore_write_buf(data);
                 return (first_next, Err(err));
             }
 
             {
                 let Some(ctx) = self.ctx.as_deref_mut() else {
+                    self.restore_write_buf(data);
                     return (first_next, Err(errors::new("clientConn has no QueryCtx")));
                 };
                 if let Err(err) = rs.next(ctx, &mut req).await {
+                    self.restore_write_buf(data);
                     return (first_next, Err(err));
                 }
             }
@@ -2554,26 +2861,45 @@ impl ClientConn {
                 // We need to call Next before we get columns.
                 // Otherwise, we will get incorrect columns info.
                 let start = stmt_detail.as_ref().map(|_| Instant::now());
-                let cols_owned: Vec<Info> = {
-                    let Some(ctx) = self.ctx.as_deref() else {
-                        return (false, Err(errors::new("clientConn has no QueryCtx")));
+                let cols_res = {
+                    let cols_slice = {
+                        let Some(ctx_ref) = self.ctx.as_deref() else {
+                            self.restore_write_buf(data);
+                            return (false, Err(errors::new("clientConn has no QueryCtx")));
+                        };
+                        rs.columns(ctx_ref)
                     };
-                    match rs.columns(ctx) {
-                        Ok(cols) => cols.to_vec(),
-                        Err(err) => return (false, Err(err)),
+                    match cols_slice {
+                        Ok(cols) => {
+                            let (bytes_out, res) = Self::write_column_info_parts(
+                                &mut self.pkt,
+                                &mut self.rs_encoder,
+                                &mut data,
+                                cols,
+                            )
+                            .await;
+                            if let Some(ctx) = self.ctx.as_deref() {
+                                ctx.add_out_packet_bytes(bytes_out);
+                            }
+                            res
+                        }
+                        Err(err) => Err(err),
                     }
                 };
-                if let Err(err) = self.write_column_info(&cols_owned).await {
+                if let Err(err) = cols_res {
+                    self.restore_write_buf(data);
                     return (false, Err(err));
                 }
                 if self.capability & mysql::ClientDeprecateEOF == 0 {
                     // Metadata only needs EOF marker for old clients without ClientDeprecateEOF.
+                    self.restore_write_buf(data);
                     if let Err(err) = self
                         .write_eof(server_status, stmt_detail.as_deref_mut())
                         .await
                     {
                         return (false, Err(err));
                     }
+                    data = self.take_write_buf();
                 }
                 if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start) {
                     detail.write_sql_resp_duration = detail
@@ -2592,26 +2918,32 @@ impl ClientConn {
             let start = stmt_detail.as_ref().map(|_| Instant::now());
             for i in 0..row_count {
                 data.truncate(4);
-                {
+                let dump_res = {
                     let Some(ctx) = self.ctx.as_deref() else {
+                        self.restore_write_buf(data);
                         return (false, Err(errors::new("clientConn has no QueryCtx")));
                     };
-                    let columns = match rs.columns(ctx) {
-                        Ok(cols) => cols,
-                        Err(err) => return (false, Err(err)),
-                    };
-                    let row = req.get_row(i);
-                    let enc = self.rs_encoder.as_mut();
-                    let dump_res = if binary {
-                        dump_binary_row(&mut data, columns, &row, enc)
-                    } else {
-                        dump_text_row(&mut data, columns, &row, enc)
-                    };
-                    if let Err(err) = dump_res {
-                        return (false, Err(err));
+                    match rs.columns(ctx) {
+                        Ok(columns) => {
+                            let row = req.get_row(i);
+                            if binary {
+                                dump_binary_row(&mut data, columns, &row, self.rs_encoder.as_mut())
+                            } else {
+                                dump_text_row(&mut data, columns, &row, self.rs_encoder.as_mut())
+                            }
+                        }
+                        Err(err) => Err(err),
                     }
+                };
+                if let Err(err) = dump_res {
+                    self.restore_write_buf(data);
+                    return (false, Err(err));
                 }
-                if let Err(err) = self.write_packet(&mut data).await {
+                if let Some(ctx) = self.ctx.as_deref() {
+                    ctx.add_out_packet_bytes(data.len() as u64);
+                }
+                if let Err(err) = Self::write_packet_parts(self.pkt.as_mut(), &mut data).await {
+                    self.restore_write_buf(data);
                     return (false, Err(err));
                 }
             }
@@ -2622,6 +2954,7 @@ impl ClientConn {
             }
         }
 
+        self.restore_write_buf(data);
         {
             let Some(ctx) = self.ctx.as_deref_mut() else {
                 return (false, Err(errors::new("clientConn has no QueryCtx")));
@@ -2919,6 +3252,7 @@ impl ClientConn {
     /// attach or preserving the packet sequence number when replacing it (e.g. TLS upgrade).
     // go: clientConn.setConn L1
     pub fn set_conn(&mut self, conn: Arc<BufferedReadConn>) {
+        self.cached_alive_probe = None;
         self.buf_read_conn = Some(Arc::clone(&conn));
         match self.pkt.as_mut() {
             None => {
@@ -2938,6 +3272,7 @@ impl ClientConn {
     /// the negotiated [`TlsConnectionState`].
     // go: clientConn.upgradeToTLS L1
     pub async fn upgrade_to_tls(&mut self, tls_cfg: Arc<TlsServerConfig>) -> Result<(), Error> {
+        self.cached_alive_probe = None;
         let pkt_conn = self.pkt.as_mut().and_then(|p| p.take_conn_for_upgrade());
         let conn = self
             .buf_read_conn
@@ -3076,12 +3411,14 @@ impl ClientConn {
     // glue: setter
     pub fn set_user(&mut self, user: impl Into<String>) {
         self.user = user.into();
+        self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
     }
 
     /// Sets the peer host string for metrics/logging.
     // glue: setter
     pub fn set_peer_host(&mut self, host: impl Into<String>) {
         self.peer_host = host.into();
+        self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
     }
 
     /// Sets the connection collation byte.
@@ -3186,6 +3523,10 @@ impl ClientConn {
         self.wait_shutdown = Arc::clone(&ctrl.wait_shutdown);
         self.set_conn_shutdown(Some(ctrl.conn_shutdown.clone()));
         self.conn_ctrl = Some(ctrl);
+        self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
+        self.conn_ctrl_shares_process_info
+            .store(false, Ordering::Relaxed);
+        self.conn_ctrl_had_txn_state.store(false, Ordering::Relaxed);
     }
 
     /// Returns the attached [`ConnControl`], creating one bound to `connection_id` and the active
@@ -3222,11 +3563,13 @@ impl ClientConn {
                 }
                 self.set_conn_shutdown(Some(ctrl.conn_shutdown.clone()));
                 self.conn_ctrl = Some(Arc::clone(&ctrl));
+                self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
                 self.sync_conn_control();
                 return ctrl;
             }
         }
         if let Some(ctrl) = self.conn_ctrl.as_ref() {
+            self.conn_ctrl_static_synced.store(false, Ordering::Relaxed);
             self.sync_conn_control();
             return Arc::clone(ctrl);
         }
@@ -3246,23 +3589,65 @@ impl ClientConn {
         };
         ctrl.set_client_meta(&self.user, &self.peer_host, &self.attrs);
         if let Some(ctx) = self.ctx.as_ref() {
-            ctrl.in_txn.store(ctx.in_txn(), Ordering::SeqCst);
+            let shares_pi = Arc::ptr_eq(&ctrl.process_info, &ctx.process_info_slot());
+            self.conn_ctrl_shares_process_info
+                .store(shares_pi, Ordering::Relaxed);
+            let in_txn = ctx.in_txn();
+            ctrl.in_txn.store(in_txn, Ordering::SeqCst);
             ctrl.in_restricted_sql
                 .store(ctx.in_restricted_sql(), Ordering::SeqCst);
-            if let Some(pi) = ctx.show_process() {
+            if !shares_pi && let Some(pi) = ctx.show_process() {
                 ctrl.process_info.store(Some(pi));
             }
             if let Some(cpu) = ctx.sql_cpu_usages() {
                 ctrl.sql_cpu_usages.store(Some(cpu));
             }
-            ctrl.txn_info_snapshot
-                .store(ctx.txn_info_snapshot().map(Arc::new));
-            ctrl.related_table_for_mdl
-                .store(ctx.related_table_for_mdl().map(Arc::new));
+            let snap = ctx.txn_info_snapshot();
+            let mdl = ctx.related_table_for_mdl();
+            self.conn_ctrl_had_txn_state
+                .store(in_txn || snap.is_some() || mdl.is_some(), Ordering::Relaxed);
+            ctrl.txn_info_snapshot.store(snap.map(Arc::new));
+            ctrl.related_table_for_mdl.store(mdl.map(Arc::new));
             let mdl_slots = ctx.live_mdl_slots();
             if !mdl_slots.is_empty() {
                 *ctrl.live_mdl_slots.write() = mdl_slots;
             }
+            self.conn_ctrl_static_synced.store(true, Ordering::Release);
+        }
+    }
+
+    // glue: zero-alloc per-loop ConnControl sync updating dynamic txn/process flags without cloning client meta
+    fn sync_conn_control_fast(&self) {
+        if !self.conn_ctrl_static_synced.load(Ordering::Relaxed) {
+            self.sync_conn_control();
+            return;
+        }
+        let Some(ctrl) = self.conn_ctrl.as_ref() else {
+            return;
+        };
+        let Some(ctx) = self.ctx.as_ref() else {
+            return;
+        };
+        let in_txn = ctx.in_txn();
+        if ctrl.in_txn.load(Ordering::Relaxed) != in_txn {
+            ctrl.in_txn.store(in_txn, Ordering::SeqCst);
+        }
+        let restricted = ctx.in_restricted_sql();
+        if ctrl.in_restricted_sql.load(Ordering::Relaxed) != restricted {
+            ctrl.in_restricted_sql.store(restricted, Ordering::SeqCst);
+        }
+        if !self.conn_ctrl_shares_process_info.load(Ordering::Relaxed)
+            && let Some(pi) = ctx.show_process()
+        {
+            ctrl.process_info.store(Some(pi));
+        }
+        if in_txn || self.conn_ctrl_had_txn_state.load(Ordering::Relaxed) {
+            let snap = ctx.txn_info_snapshot();
+            let mdl = ctx.related_table_for_mdl();
+            self.conn_ctrl_had_txn_state
+                .store(in_txn || snap.is_some() || mdl.is_some(), Ordering::Relaxed);
+            ctrl.txn_info_snapshot.store(snap.map(Arc::new));
+            ctrl.related_table_for_mdl.store(mdl.map(Arc::new));
         }
     }
 
@@ -3595,4 +3980,67 @@ pub async fn write_result_set_buffered(
 
     enc.clean();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn last_packet_capacity_shrinks_after_large_packet() {
+        let (server_io, mut client_io) = tokio::io::duplex(256 * 1024);
+        let mut cc = ClientConn::new(42);
+        cc.set_capability(mysql::ClientProtocol41);
+        cc.set_conn(BufferedReadConn::new(server_io));
+
+        // 1. Direct dispatch() > 64 KiB retains last_packet until next small packet, then shrinks.
+        let big_payload = vec![mysql::ComPing; 100 * 1024];
+        cc.dispatch(&big_payload).await.unwrap();
+        assert!(cc.last_packet.capacity() > 64 * 1024);
+        let mut ack = [0u8; 4 + 7];
+        client_io.read_exact(&mut ack).await.unwrap();
+
+        cc.dispatch(&[mysql::ComPing]).await.unwrap();
+        assert!(
+            cc.last_packet.capacity() <= 64 * 1024,
+            "last_packet capacity must shrink after <=64 KiB packet, got {}",
+            cc.last_packet.capacity()
+        );
+        client_io.read_exact(&mut ack).await.unwrap();
+
+        // 2. ClientConn::run() shrinks last_packet immediately at the end of a > 64 KiB iteration.
+        cc.pkt_mut().unwrap().set_sequence(0);
+        let mut big_wire = Vec::with_capacity(4 + 90 * 1024);
+        let len = 90 * 1024;
+        big_wire.extend_from_slice(&[
+            (len & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            ((len >> 16) & 0xff) as u8,
+            0,
+        ]);
+        big_wire.push(mysql::ComPing);
+        big_wire.resize(4 + len, 0);
+
+        let reader_handle = tokio::spawn(async move {
+            client_io.write_all(&big_wire).await.unwrap();
+            client_io.flush().await.unwrap();
+            let mut ok = [0u8; 11];
+            client_io.read_exact(&mut ok).await.unwrap();
+            assert_eq!(ok[4], mysql::OKHeader);
+            client_io
+                .write_all(&[1, 0, 0, 0, mysql::ComQuit])
+                .await
+                .unwrap();
+            client_io.flush().await.unwrap();
+        });
+
+        cc.run().await;
+        reader_handle.await.unwrap();
+        assert!(
+            cc.last_packet.capacity() <= 64 * 1024,
+            "run() loop must shrink last_packet capacity after >64 KiB packet, got {}",
+            cc.last_packet.capacity()
+        );
+    }
 }

@@ -18,10 +18,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
-use tidb_mysql_protocol::codec::Reader;
-use tidb_mysql_protocol::constants::{capability, header};
-use tidb_mysql_protocol::handshake::encode_handshake_response;
-use tidb_mysql_protocol::packet::PacketIo;
+use tidb_base::mysql;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const DB: &str = "tidb_rs_proc_it";
@@ -368,91 +366,177 @@ fn etcd_key_exists(pd: &str, key: &str) -> bool {
         .is_some_and(|kvs| !kvs.is_empty())
 }
 
+fn read_lenenc_int(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *buf.get(*pos)?;
+    *pos += 1;
+    match first {
+        0..=0xfa => Some(u64::from(first)),
+        0xfb => None,
+        0xfc => {
+            let b = buf.get(*pos..*pos + 2)?;
+            *pos += 2;
+            Some(u64::from(u16::from_le_bytes([b[0], b[1]])))
+        }
+        0xfd => {
+            let b = buf.get(*pos..*pos + 3)?;
+            *pos += 3;
+            Some(u64::from(b[0]) | (u64::from(b[1]) << 8) | (u64::from(b[2]) << 16))
+        }
+        0xfe => {
+            let b = buf.get(*pos..*pos + 8)?;
+            *pos += 8;
+            Some(u64::from_le_bytes(b.try_into().ok()?))
+        }
+        0xff => None,
+    }
+}
+
+fn encode_handshake_response(caps: u32, user: &str, plugin: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + user.len() + plugin.len());
+    out.extend_from_slice(&caps.to_le_bytes());
+    out.extend_from_slice(&(64u32 << 20).to_le_bytes());
+    out.push(45);
+    out.extend_from_slice(&[0u8; 23]);
+    out.extend_from_slice(user.as_bytes());
+    out.push(0);
+    out.push(0);
+    out.extend_from_slice(plugin.as_bytes());
+    out.push(0);
+    out
+}
+
 struct MiniMysqlClient {
-    io: PacketIo<TcpStream>,
+    stream: TcpStream,
+    seq: u8,
 }
 
 impl MiniMysqlClient {
+    async fn read_packet(&mut self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+            let mut hdr = [0u8; 4];
+            self.stream
+                .read_exact(&mut hdr)
+                .await
+                .map_err(|e| e.to_string())?;
+            let len =
+                usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+            self.seq = hdr[3].wrapping_add(1);
+            let start = out.len();
+            out.resize(start + len, 0);
+            if len > 0 {
+                self.stream
+                    .read_exact(&mut out[start..])
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            if len < 0x00ff_ffff {
+                return Ok(out);
+            }
+        }
+    }
+
+    async fn write_packet(&mut self, payload: &[u8]) -> Result<(), String> {
+        let mut offset = 0;
+        loop {
+            let chunk_len = (payload.len() - offset).min(0x00ff_ffff);
+            let hdr = [
+                (chunk_len & 0xff) as u8,
+                ((chunk_len >> 8) & 0xff) as u8,
+                ((chunk_len >> 16) & 0xff) as u8,
+                self.seq,
+            ];
+            self.seq = self.seq.wrapping_add(1);
+            self.stream
+                .write_all(&hdr)
+                .await
+                .map_err(|e| e.to_string())?;
+            if chunk_len > 0 {
+                self.stream
+                    .write_all(&payload[offset..offset + chunk_len])
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            offset += chunk_len;
+            if chunk_len < 0x00ff_ffff {
+                break;
+            }
+        }
+        self.stream.flush().await.map_err(|e| e.to_string())
+    }
+
     async fn connect(port: u16) -> Result<Self, String> {
         let stream = TcpStream::connect(("127.0.0.1", port))
             .await
             .map_err(|e| format!("connect: {e}"))?;
-        let mut io = PacketIo::new(stream, 64 * 1024 * 1024);
-        let _hs = io
+        let mut cli = Self { stream, seq: 0 };
+        let _hs = cli
             .read_packet()
             .await
             .map_err(|e| format!("read handshake: {e}"))?;
-        let cap = capability::CLIENT_PROTOCOL_41
-            | capability::CLIENT_SECURE_CONNECTION
-            | capability::CLIENT_PLUGIN_AUTH
-            | capability::CLIENT_DEPRECATE_EOF;
-        let auth = encode_handshake_response(cap, "root", &[], None, "mysql_native_password");
-        io.write_packet(&auth)
+        let cap = mysql::ClientProtocol41
+            | mysql::ClientSecureConnection
+            | mysql::ClientPluginAuth
+            | mysql::ClientDeprecateEOF;
+        let auth = encode_handshake_response(cap, "root", mysql::AuthNativePassword);
+        cli.write_packet(&auth)
             .await
             .map_err(|e| format!("write auth: {e}"))?;
-        io.flush().await.map_err(|e| format!("flush auth: {e}"))?;
-        let reply = io
+        let reply = cli
             .read_packet()
             .await
             .map_err(|e| format!("read auth reply: {e}"))?;
-        if reply.first() != Some(&header::OK) {
+        if reply.first() != Some(&mysql::OKHeader) {
             return Err(format!("auth failed: {reply:?}"));
         }
-        Ok(Self { io })
+        Ok(cli)
     }
 
     async fn query(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
-        self.io.reset_sequence();
+        self.seq = 0;
         let mut cmd = Vec::with_capacity(1 + sql.len());
-        cmd.push(0x03); // COM_QUERY
+        cmd.push(mysql::ComQuery);
         cmd.extend_from_slice(sql.as_bytes());
-        self.io
-            .write_packet(&cmd)
+        self.write_packet(&cmd)
             .await
             .map_err(|e| format!("write {sql}: {e}"))?;
-        self.io
-            .flush()
-            .await
-            .map_err(|e| format!("flush {sql}: {e}"))?;
         let first = self
-            .io
             .read_packet()
             .await
             .map_err(|e| format!("read {sql}: {e}"))?;
         match first.first().copied() {
-            Some(header::OK) => Ok(Vec::new()),
-            Some(header::ERR) => Err(format!("ERR on {sql}: {first:?}")),
+            Some(mysql::OKHeader) => Ok(Vec::new()),
+            Some(mysql::ErrHeader) => Err(format!("ERR on {sql}: {first:?}")),
             _ => {
-                let mut r = Reader::new(&first);
-                let ncols = r.lenenc_int().ok().flatten().unwrap_or(0) as usize;
+                let mut pos = 0;
+                let ncols = read_lenenc_int(&first, &mut pos).unwrap_or(0) as usize;
                 for _ in 0..ncols {
-                    self.io
-                        .read_packet()
+                    self.read_packet()
                         .await
                         .map_err(|e| format!("col {sql}: {e}"))?;
                 }
                 let mut rows = Vec::new();
                 loop {
                     let pkt = self
-                        .io
                         .read_packet()
                         .await
                         .map_err(|e| format!("row {sql}: {e}"))?;
-                    if pkt.first() == Some(&header::ERR) {
+                    if pkt.first() == Some(&mysql::ErrHeader) {
                         return Err(format!("row ERR on {sql}: {pkt:?}"));
                     }
-                    if pkt.first() == Some(&header::EOF) && pkt.len() < 9 {
+                    if pkt.first() == Some(&mysql::EOFHeader) && pkt.len() < 9 {
                         break;
                     }
-                    let mut rr = Reader::new(&pkt);
+                    let mut rpos = 0;
                     let mut row = Vec::with_capacity(ncols);
                     for _ in 0..ncols {
-                        row.push(
-                            rr.lenenc_str()
-                                .ok()
-                                .flatten()
-                                .map(|b| String::from_utf8_lossy(b).into_owned()),
-                        );
+                        let cell = read_lenenc_int(&pkt, &mut rpos).and_then(|len| {
+                            let end = rpos.checked_add(len as usize)?;
+                            let slice = pkt.get(rpos..end)?;
+                            rpos = end;
+                            Some(String::from_utf8_lossy(slice).into_owned())
+                        });
+                        row.push(cell);
                     }
                     rows.push(row);
                 }
