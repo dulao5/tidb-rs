@@ -2,7 +2,8 @@
 //!
 //! MySQL wire packet reader/writer with 16 KiB write buffering, `0xffffff` multi-packet
 //! splitting/reassembly, dynamic `max_allowed_packet` enforcement, per-packet read timeout,
-//! and `conn_shutdown` cancellation for `KILL CONNECTION`.
+//! `conn_shutdown` cancellation for `KILL CONNECTION`, and MySQL compressed protocol
+//! (zlib / zstd 7-byte framing, `minCompressLength = 50`, `1 MiB` chunking, dual sequence).
 
 use std::future::Future;
 use std::io;
@@ -16,10 +17,17 @@ use tidb_sessionctx::variable::tidb_defs::DefMaxAllowedPacket;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::buffered_read_conn::{BufferedReadConn, DynWrite};
+use crate::compress::{
+    DEFAULT_ZSTD_LEVEL, compress_payload_async, decompress_payload_async, validate_algorithm,
+};
 use crate::err::{ErrInvalidSequence, ErrNetPacketTooLarge};
 
 /// Default write buffer capacity (16 KiB), matching Go `defaultWriterSize`.
 pub const DEFAULT_WRITER_SIZE: usize = 16 * 1024;
+/// Maximum uncompressed chunk size per compressed packet (1 MiB), matching Go `maxCompressedSize`.
+pub const MAX_COMPRESSED_SIZE: usize = 1_048_576;
+/// Minimum payload length before compression is applied (50 bytes), matching Go `minCompressLength`.
+pub const MIN_COMPRESS_LENGTH: usize = 50;
 
 /// Sentinel error matching Go `io.EOF` (0 bytes read before EOF in `io.ReadFull`).
 pub static ERR_EOF: LazyLock<Error> = LazyLock::new(|| errors::new("EOF"));
@@ -38,13 +46,17 @@ pub static ERR_IO_TIMEOUT: LazyLock<Error> = LazyLock::new(|| errors::new("i/o t
 pub struct PacketIO {
     buf_read_conn: Option<Arc<BufferedReadConn>>,
     buf_writer: Option<BufWriter<DynWrite>>,
+    compressed_writer: Option<CompressedWriter>,
+    compressed_reader: Option<CompressedReader>,
     read_timeout: Duration,
     /// Maximum allowed logical packet payload size in `read_packet`.
     max_allowed_packet: u64,
     /// Accumulated payload bytes across multi-packet fragments of the current `read_packet`.
     accumulated_length: u64,
     compression_algorithm: isize,
+    zstd_level: i32,
     sequence: Arc<AtomicU8>,
+    compressed_sequence: Arc<AtomicU8>,
     /// Per-connection shutdown token cancelled on `KILL CONNECTION` / `KillAllConnections`.
     /// Never cancelled on `KILL QUERY`, so result-set packet frames are never torn.
     conn_shutdown: Option<ChildToken>,
@@ -125,11 +137,15 @@ impl PacketIO {
         let mut p = Self {
             buf_read_conn: None,
             buf_writer: None,
+            compressed_writer: None,
+            compressed_reader: None,
             read_timeout: Duration::ZERO,
             max_allowed_packet: DefMaxAllowedPacket,
             accumulated_length: 0,
             compression_algorithm: mysql::CompressionNone,
+            zstd_level: DEFAULT_ZSTD_LEVEL,
             sequence: Arc::new(AtomicU8::new(0)),
+            compressed_sequence: Arc::new(AtomicU8::new(0)),
             conn_shutdown: None,
         };
         p.set_buffered_read_conn(buf_read_conn);
@@ -143,15 +159,31 @@ impl PacketIO {
         let mut p = Self {
             buf_read_conn: None,
             buf_writer: None,
+            compressed_writer: None,
+            compressed_reader: None,
             read_timeout: Duration::ZERO,
             max_allowed_packet: DefMaxAllowedPacket,
             accumulated_length: 0,
             compression_algorithm: mysql::CompressionNone,
+            zstd_level: DEFAULT_ZSTD_LEVEL,
             sequence: Arc::new(AtomicU8::new(0)),
+            compressed_sequence: Arc::new(AtomicU8::new(0)),
             conn_shutdown: None,
         };
         p.set_buf_writer(buf_writer);
         p
+    }
+
+    /// Sets the Zstandard compression level used when `CompressionZstd` is enabled.
+    // go: PacketIO.SetZstdLevel L1
+    pub fn set_zstd_level(&mut self, level: i32) {
+        self.zstd_level = level;
+        if let Some(cw) = self.compressed_writer.as_mut() {
+            cw.zstd_level = level;
+        }
+        if let Some(cr) = self.compressed_reader.as_mut() {
+            cr.zstd_level = level;
+        }
     }
 
     /// Attaches a per-connection shutdown token cancelled on `KILL CONNECTION` / `KillAllConnections`.
@@ -178,9 +210,23 @@ impl PacketIO {
         self.sequence.store(s, Ordering::SeqCst);
     }
 
-    /// Resets the compressed packet sequence number (full compression wire path lands in Part 2e).
-    // glue: Part 2c sequence reset hook (becomes PacketIO.SetCompressedSequence in Part 2e)
-    pub fn set_compressed_sequence(&mut self, _s: u8) {}
+    /// Sets the compressed packet sequence number.
+    // go: PacketIO.SetCompressedSequence L1
+    pub fn set_compressed_sequence(&mut self, s: u8) {
+        self.compressed_sequence.store(s, Ordering::SeqCst);
+    }
+
+    /// Returns the current compressed packet sequence number.
+    // glue: accessor for compressed sequence counter in tests
+    pub fn compressed_sequence(&self) -> u8 {
+        self.compressed_sequence.load(Ordering::SeqCst)
+    }
+
+    /// Returns the active compression algorithm (`CompressionNone`, `CompressionZlib`, `CompressionZstd`).
+    // glue: accessor for active compression algorithm in tests
+    pub fn compression_algorithm(&self) -> isize {
+        self.compression_algorithm
+    }
 
     /// Sets the underlying buffered writer.
     // go: PacketIO.SetBufWriter L1
@@ -194,6 +240,47 @@ impl PacketIO {
         self.buf_writer = Some(BufWriter::with_capacity(DEFAULT_WRITER_SIZE, writer));
     }
 
+    /// Enables or switches wire protocol compression on this [`PacketIO`].
+    ///
+    /// Flushes any remaining buffered uncompressed bytes before switching the write half
+    /// into [`CompressedWriter`] and installing [`CompressedReader`].
+    // go: PacketIO.SetCompressionAlgorithm L1
+    pub async fn set_compression_algorithm(&mut self, ca: isize) {
+        if let Some(bw) = self.buf_writer.as_mut() {
+            let _ = bw.flush().await;
+        }
+        self.compression_algorithm = ca;
+
+        let raw_writer = if let Some(bw) = self.buf_writer.take() {
+            Some(bw.into_inner())
+        } else {
+            self.compressed_writer
+                .take()
+                .map(CompressedWriter::into_inner)
+        };
+
+        if ca == mysql::CompressionNone {
+            if let Some(w) = raw_writer {
+                self.buf_writer = Some(BufWriter::with_capacity(DEFAULT_WRITER_SIZE, w));
+            }
+            self.compressed_writer = None;
+            self.compressed_reader = None;
+            return;
+        }
+
+        if let Some(w) = raw_writer {
+            let mut cw = new_compressed_writer(w, ca, Arc::clone(&self.compressed_sequence));
+            cw.zstd_level = self.zstd_level;
+            self.compressed_writer = Some(cw);
+        }
+        if let Some(conn) = self.buf_read_conn.as_ref() {
+            let mut cr =
+                new_compressed_reader(Arc::clone(conn), ca, Arc::clone(&self.compressed_sequence));
+            cr.zstd_level = self.zstd_level;
+            self.compressed_reader = Some(cr);
+        }
+    }
+
     /// Binds a new [`BufferedReadConn`] and resets the 16 KiB write buffer onto its write half,
     /// preserving the current packet sequence number.
     // go: PacketIO.SetBufferedReadConn L1
@@ -204,12 +291,16 @@ impl PacketIO {
         self.buf_read_conn = Some(buf_read_conn);
     }
 
-    /// Detaches the write half from the internal `BufWriter` and returns it back into the
-    /// bound [`BufferedReadConn`], enabling TLS upgrade rewind.
+    /// Detaches the write half from the internal `BufWriter` (or `CompressedWriter`) and returns
+    /// it back into the bound [`BufferedReadConn`], enabling TLS upgrade rewind.
     // glue: returns write half to BufferedReadConn before TLS upgrade
     pub fn detach_writer_to_conn(&mut self) {
-        if let (Some(conn), Some(bw)) = (&self.buf_read_conn, self.buf_writer.take()) {
-            conn.put_writer(bw.into_inner());
+        if let Some(conn) = &self.buf_read_conn {
+            if let Some(bw) = self.buf_writer.take() {
+                conn.put_writer(bw.into_inner());
+            } else if let Some(cw) = self.compressed_writer.take() {
+                conn.put_writer(cw.into_inner());
+            }
         }
     }
 
@@ -218,6 +309,7 @@ impl PacketIO {
     // glue: releases PacketIO's Arc<BufferedReadConn> with writer restored for TLS upgrade
     pub fn take_conn_for_upgrade(&mut self) -> Option<Arc<BufferedReadConn>> {
         self.detach_writer_to_conn();
+        self.compressed_reader = None;
         self.buf_read_conn.take()
     }
 
@@ -227,22 +319,66 @@ impl PacketIO {
         self.read_timeout = timeout;
     }
 
-    // go: PacketIO.readOnePacket L2 (compression reader path deferred to Part 2e; uses async tokio timeout + conn_shutdown cancellation)
-    async fn read_one_packet(&mut self) -> Result<Vec<u8>, Error> {
-        let Some(conn) = self.buf_read_conn.as_ref().map(Arc::clone) else {
-            return Err(errors::new("PacketIO has no BufferedReadConn"));
+    // glue: io.ReadFull equivalent over CompressedReader distinguishing clean EOF vs unexpected EOF
+    async fn read_compressed_full(
+        &mut self,
+        buf: &mut [u8],
+        eof_is_unexpected: bool,
+    ) -> Result<bool, Error> {
+        let Some(cr) = self.compressed_reader.as_mut() else {
+            return Err(errors::new("PacketIO has no compressedReader"));
         };
+        let timeout = self.read_timeout;
+        let shutdown = self.conn_shutdown.as_ref();
+        let mut offset = 0usize;
+        let mut empty_reads = 0usize;
+        while offset < buf.len() {
+            match cr.read(&mut buf[offset..], timeout, shutdown).await {
+                Ok(0) => {
+                    empty_reads += 1;
+                    // go-exception: bounded DoS guard matching Go bufio.Reader maxConsecutiveEmptyReads=100; Go io.ReadFull keeps reading zero-length frames indefinitely
+                    if empty_reads >= 100 {
+                        return Err(errors::new("multiple Read calls return no data or error"));
+                    }
+                }
+                Ok(n) => {
+                    empty_reads = 0;
+                    offset += n;
+                }
+                Err(err) if is_eof_error(&err) => {
+                    if offset == 0 && !eof_is_unexpected {
+                        return Ok(false);
+                    }
+                    return Err(ERR_UNEXPECTED_EOF.share());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(true)
+    }
 
+    // go: PacketIO.readOnePacket L2 (uses async tokio timeout + conn_shutdown cancellation)
+    async fn read_one_packet(&mut self) -> Result<Vec<u8>, Error> {
         let mut header = [0u8; 4];
-        let got_header = read_with_timeout_and_shutdown(
-            self.read_timeout,
-            self.conn_shutdown.as_ref(),
-            conn.read_full_or_eof(&mut header),
-        )
-        .await
-        .map_err(io_err_to_tidb)?;
-        if !got_header {
-            return Err(ERR_EOF.share());
+        if self.compression_algorithm == mysql::CompressionNone {
+            let Some(conn) = self.buf_read_conn.as_ref().map(Arc::clone) else {
+                return Err(errors::new("PacketIO has no BufferedReadConn"));
+            };
+            let got_header = read_with_timeout_and_shutdown(
+                self.read_timeout,
+                self.conn_shutdown.as_ref(),
+                conn.read_full_or_eof(&mut header),
+            )
+            .await
+            .map_err(io_err_to_tidb)?;
+            if !got_header {
+                return Err(ERR_EOF.share());
+            }
+        } else {
+            let got_header = self.read_compressed_full(&mut header, false).await?;
+            if !got_header {
+                return Err(ERR_EOF.share());
+            }
         }
 
         let length = (u32::from(header[0])
@@ -274,17 +410,27 @@ impl PacketIO {
 
         let mut data = vec![0u8; length];
         if length > 0 {
-            let got_body = read_with_timeout_and_shutdown(
-                self.read_timeout,
-                self.conn_shutdown.as_ref(),
-                conn.read_full_or_eof(&mut data),
-            )
-            .await
-            .map_err(io_err_to_tidb)?;
-            if !got_body {
-                // Match Go `io.ReadFull(r, data)`: EOF after 0 body bytes returns `io.EOF`,
-                // while EOF after 1..len body bytes returns `io.ErrUnexpectedEOF` above.
-                return Err(ERR_EOF.share());
+            if self.compression_algorithm == mysql::CompressionNone {
+                let Some(conn) = self.buf_read_conn.as_ref().map(Arc::clone) else {
+                    return Err(errors::new("PacketIO has no BufferedReadConn"));
+                };
+                let got_body = read_with_timeout_and_shutdown(
+                    self.read_timeout,
+                    self.conn_shutdown.as_ref(),
+                    conn.read_full_or_eof(&mut data),
+                )
+                .await
+                .map_err(io_err_to_tidb)?;
+                if !got_body {
+                    // Match Go `io.ReadFull(r, data)`: EOF after 0 body bytes returns `io.EOF`,
+                    // while EOF after 1..len body bytes returns `io.ErrUnexpectedEOF` above.
+                    return Err(ERR_EOF.share());
+                }
+            } else {
+                let got_body = self.read_compressed_full(&mut data, false).await?;
+                if !got_body {
+                    return Err(ERR_EOF.share());
+                }
             }
         }
 
@@ -333,7 +479,7 @@ impl PacketIO {
     ///
     /// Payloads of length `>= MaxPayloadLen` (`0xffffff`) are automatically split across
     /// multiple packets, including a trailing 0-byte packet when the length is an exact multiple.
-    // go: PacketIO.WritePacket L2 (compression writer path deferred to Part 2e; honors conn_shutdown cancellation)
+    // go: PacketIO.WritePacket L2 (honors conn_shutdown cancellation)
     pub async fn write_packet(&mut self, data: &mut [u8]) -> Result<(), Error> {
         debug_assert!(
             data.len() >= 4,
@@ -346,9 +492,7 @@ impl PacketIO {
         tidb_metrics::packet_out(data.len());
 
         let max_payload_len = mysql::MaxPayloadLen as usize;
-        let Some(writer) = self.buf_writer.as_mut() else {
-            return Err(mysql::ErrBadConn.clone());
-        };
+        let compressed = self.compression_algorithm != mysql::CompressionNone;
         let shutdown = self.conn_shutdown.as_ref();
         let mut slice = data;
 
@@ -359,11 +503,24 @@ impl PacketIO {
             slice[1] = 0xff;
             slice[2] = 0xff;
 
-            if io_with_shutdown(shutdown, writer.write_all(&slice[..4 + max_payload_len]))
-                .await
-                .is_err()
-            {
-                return Err(mysql::ErrBadConn.clone());
+            if compressed {
+                let Some(cw) = self.compressed_writer.as_mut() else {
+                    return Err(mysql::ErrBadConn.clone());
+                };
+                match cw.write(&slice[..4 + max_payload_len], shutdown).await {
+                    Ok(n) if n == 4 + max_payload_len => {}
+                    _ => return Err(mysql::ErrBadConn.clone()),
+                }
+            } else {
+                let Some(writer) = self.buf_writer.as_mut() else {
+                    return Err(mysql::ErrBadConn.clone());
+                };
+                if io_with_shutdown(shutdown, writer.write_all(&slice[..4 + max_payload_len]))
+                    .await
+                    .is_err()
+                {
+                    return Err(mysql::ErrBadConn.clone());
+                }
             }
             self.sequence.fetch_add(1, Ordering::SeqCst);
             length -= max_payload_len;
@@ -376,6 +533,25 @@ impl PacketIO {
         slice[1] = ((length >> 8) & 0xff) as u8;
         slice[2] = ((length >> 16) & 0xff) as u8;
 
+        if compressed {
+            let Some(cw) = self.compressed_writer.as_mut() else {
+                return Err(mysql::ErrBadConn.clone());
+            };
+            match cw.write(slice, shutdown).await {
+                Ok(n) if n == slice.len() => {}
+                Ok(_) => return Err(mysql::ErrBadConn.clone()),
+                Err(err) => {
+                    terror::log(Some(&err));
+                    return Err(mysql::ErrBadConn.clone());
+                }
+            }
+            self.sequence.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let Some(writer) = self.buf_writer.as_mut() else {
+            return Err(mysql::ErrBadConn.clone());
+        };
         if let Err(io_err) = io_with_shutdown(shutdown, writer.write_all(slice)).await {
             let err = io_err_to_tidb(io_err);
             terror::log(Some(&err));
@@ -386,14 +562,257 @@ impl PacketIO {
     }
 
     /// Flushes buffered outgoing packets to the underlying network transport.
-    // go: PacketIO.Flush L2 (compression flush path deferred to Part 2e; honors conn_shutdown cancellation)
+    ///
+    /// When compression is active, synchronizes `sequence = compressed_sequence` after a
+    /// successful flush (matching Go `pkg/server/internal/packetio.go:310-312`).
+    // go: PacketIO.Flush L2 (honors conn_shutdown cancellation)
     pub async fn flush(&mut self) -> Result<(), Error> {
+        if self.compression_algorithm != mysql::CompressionNone {
+            let Some(cw) = self.compressed_writer.as_mut() else {
+                return Ok(());
+            };
+            cw.flush(self.conn_shutdown.as_ref()).await?;
+            self.sequence.store(
+                self.compressed_sequence.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            return Ok(());
+        }
         let Some(writer) = self.buf_writer.as_mut() else {
             return Ok(());
         };
         io_with_shutdown(self.conn_shutdown.as_ref(), writer.flush())
             .await
             .map_err(io_err_to_tidb)
+    }
+}
+
+/// Creates a new [`CompressedWriter`] sharing `seq` with [`PacketIO`].
+// go: newCompressedWriter L1
+pub fn new_compressed_writer(w: DynWrite, ca: isize, seq: Arc<AtomicU8>) -> CompressedWriter {
+    CompressedWriter {
+        w,
+        buf: Vec::new(),
+        compressed_sequence: seq,
+        compression_algorithm: ca,
+        zstd_level: DEFAULT_ZSTD_LEVEL,
+    }
+}
+
+/// MySQL compressed-protocol packet writer (7-byte header, 1 MiB chunking, `minCompressLength = 50`).
+pub struct CompressedWriter {
+    w: DynWrite,
+    buf: Vec<u8>,
+    compressed_sequence: Arc<AtomicU8>,
+    compression_algorithm: isize,
+    zstd_level: i32,
+}
+
+impl CompressedWriter {
+    /// Sets the Zstandard compression level on this writer.
+    // glue: setter for tests constructing CompressedWriter directly
+    pub fn set_zstd_level(&mut self, level: i32) {
+        self.zstd_level = level;
+    }
+
+    /// Unwraps and returns the underlying async write half.
+    // glue: returns write half when disabling/reconfiguring compression or upgrading TLS
+    pub fn into_inner(self) -> DynWrite {
+        self.w
+    }
+
+    /// Buffers `data` and flushes 1 MiB compressed chunks whenever the buffer would exceed
+    /// `MAX_COMPRESSED_SIZE` (`1_048_576` bytes).
+    // go: compressedWriter.Write L1
+    pub async fn write(
+        &mut self,
+        mut data: &[u8],
+        shutdown: Option<&ChildToken>,
+    ) -> Result<usize, Error> {
+        let mut total = 0usize;
+        loop {
+            let remaining_len = MAX_COMPRESSED_SIZE.saturating_sub(self.buf.len());
+            if data.len() <= remaining_len {
+                self.buf.extend_from_slice(data);
+                return Ok(total + data.len());
+            }
+            self.buf.extend_from_slice(&data[..remaining_len]);
+            total += remaining_len;
+            data = &data[remaining_len..];
+            self.flush(shutdown).await?;
+        }
+    }
+
+    /// Emits one MySQL compressed packet (7-byte header + compressed or raw payload) and flushes
+    /// the underlying transport.
+    ///
+    /// Payloads `<= MIN_COMPRESS_LENGTH` (`50` bytes) are sent uncompressed with
+    /// `uncompressed_length = 0`.
+    // go: compressedWriter.Flush L1
+    pub async fn flush(&mut self, shutdown: Option<&ChildToken>) -> Result<(), Error> {
+        let data = std::mem::take(&mut self.buf);
+        validate_algorithm(self.compression_algorithm)?;
+
+        let (uncompressed_length, payload) = if data.len() > MIN_COMPRESS_LENGTH {
+            let uncomp_len = data.len();
+            let compressed =
+                compress_payload_async(self.compression_algorithm, self.zstd_level, data).await?;
+            (uncomp_len, compressed)
+        } else {
+            (0usize, data)
+        };
+
+        let compressed_length = payload.len();
+        let seq = self.compressed_sequence.fetch_add(1, Ordering::SeqCst);
+
+        let mut compressed_packet = Vec::with_capacity(7 + compressed_length);
+        compressed_packet.push((compressed_length & 0xff) as u8);
+        compressed_packet.push(((compressed_length >> 8) & 0xff) as u8);
+        compressed_packet.push(((compressed_length >> 16) & 0xff) as u8);
+        compressed_packet.push(seq);
+        compressed_packet.push((uncompressed_length & 0xff) as u8);
+        compressed_packet.push(((uncompressed_length >> 8) & 0xff) as u8);
+        compressed_packet.push(((uncompressed_length >> 16) & 0xff) as u8);
+        compressed_packet.extend_from_slice(&payload);
+
+        io_with_shutdown(shutdown, self.w.write_all(&compressed_packet))
+            .await
+            .map_err(io_err_to_tidb)?;
+        io_with_shutdown(shutdown, self.w.flush())
+            .await
+            .map_err(io_err_to_tidb)?;
+        Ok(())
+    }
+}
+
+/// Creates a new [`CompressedReader`] sharing `seq` with [`PacketIO`].
+// go: newCompressedReader L1
+pub fn new_compressed_reader(
+    r: Arc<BufferedReadConn>,
+    ca: isize,
+    seq: Arc<AtomicU8>,
+) -> CompressedReader {
+    CompressedReader {
+        r,
+        compressed_sequence: seq,
+        data: None,
+        compression_algorithm: ca,
+        zstd_level: DEFAULT_ZSTD_LEVEL,
+        pos: 0,
+    }
+}
+
+/// MySQL compressed-protocol packet reader (7-byte header, strict compressed sequence validation,
+/// zlib / zstd decompression into an internal unread buffer).
+pub struct CompressedReader {
+    r: Arc<BufferedReadConn>,
+    compressed_sequence: Arc<AtomicU8>,
+    data: Option<Vec<u8>>,
+    compression_algorithm: isize,
+    zstd_level: i32,
+    pos: u64,
+}
+
+impl CompressedReader {
+    /// Reads uncompressed inner MySQL packet bytes into `out`, fetching and decompressing the
+    /// next 7-byte compressed frame from the underlying [`BufferedReadConn`] when the internal
+    /// buffer is empty.
+    // go: compressedReader.Read L1
+    pub async fn read(
+        &mut self,
+        out: &mut [u8],
+        timeout: Duration,
+        shutdown: Option<&ChildToken>,
+    ) -> Result<usize, Error> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+
+        let n = if let Some(data) = self.data.as_ref() {
+            if self.pos > data.len() as u64 {
+                return Err(ERR_EOF.share());
+            }
+            let pos = self.pos as usize;
+            let avail = &data[pos..];
+            let copied = out.len().min(avail.len());
+            out[..copied].copy_from_slice(&avail[..copied]);
+            copied
+        } else {
+            let mut compressed_header = [0u8; 7];
+            let got_header = read_with_timeout_and_shutdown(
+                timeout,
+                shutdown,
+                self.r.read_full_or_eof(&mut compressed_header),
+            )
+            .await
+            .map_err(io_err_to_tidb)?;
+            if !got_header {
+                return Err(ERR_EOF.share());
+            }
+
+            let compressed_length = (u32::from(compressed_header[0])
+                | (u32::from(compressed_header[1]) << 8)
+                | (u32::from(compressed_header[2]) << 16))
+                as usize;
+            let compressed_sequence = compressed_header[3];
+            let uncompressed_length = (u32::from(compressed_header[4])
+                | (u32::from(compressed_header[5]) << 8)
+                | (u32::from(compressed_header[6]) << 16))
+                as usize;
+
+            let expected = self.compressed_sequence.load(Ordering::SeqCst);
+            if compressed_sequence != expected {
+                // go-exception: Go passes `cr.compressedSequence` (*uint8 pointer) to `%d`, printing a memory address; print the dereferenced expected sequence byte instead
+                return Err(ErrInvalidSequence.gen_with_stack(
+                    "invalid compressed sequence, received %d while expecting %d",
+                    go_args!(compressed_sequence, expected),
+                ));
+            }
+            self.compressed_sequence.fetch_add(1, Ordering::SeqCst);
+
+            let mut raw = vec![0u8; compressed_length];
+            if compressed_length > 0 {
+                let got_body = read_with_timeout_and_shutdown(
+                    timeout,
+                    shutdown,
+                    self.r.read_full_or_eof(&mut raw),
+                )
+                .await
+                .map_err(io_err_to_tidb)?;
+                if !got_body {
+                    // Match Go `io.ReadFull(cr.r, cr.data)`: 0 bytes read before EOF returns `io.EOF`
+                    // (1..compressed_length bytes read before EOF returns `ERR_UNEXPECTED_EOF` above).
+                    return Err(ERR_EOF.share());
+                }
+            }
+
+            let payload = if uncompressed_length > 0 {
+                decompress_payload_async(self.compression_algorithm, raw, uncompressed_length)
+                    .await?
+            } else {
+                raw
+            };
+
+            let copied = out.len().min(payload.len());
+            out[..copied].copy_from_slice(&payload[..copied]);
+            self.data = Some(payload);
+            copied
+        };
+
+        self.pos += n as u64;
+        if let Some(data) = self.data.as_ref()
+            && self.pos == data.len() as u64
+        {
+            self.pos = 0;
+            self.data = None;
+        }
+        Ok(n)
+    }
+
+    /// Closes this [`CompressedReader`] (no-op matching Go `compressedReader.Close`).
+    // go: compressedReader.Close L1
+    pub fn close(&mut self) -> Result<(), Error> {
+        Ok(())
     }
 }
 
@@ -641,5 +1060,17 @@ mod tests {
         let mut wire3 = [0u8; 5];
         client_io3.read_exact(&mut wire3).await.unwrap();
         assert_eq!(&wire3, &[1, 0, 0, 2, b'd']);
+    }
+
+    #[tokio::test]
+    async fn compressed_reader_close_is_noop() {
+        let (server_io, _client_io) = tokio::io::duplex(1024);
+        let seq = Arc::new(AtomicU8::new(0));
+        let mut cr = new_compressed_reader(
+            BufferedReadConn::new(server_io),
+            mysql::CompressionZlib,
+            seq,
+        );
+        assert!(cr.close().is_ok());
     }
 }

@@ -23,8 +23,7 @@ use crate::tls::TlsServerConfig;
 /// Callback invoked when a local `SHUTDOWN` command is authorized or a critical error occurs.
 pub type LifecycleHook = Arc<dyn Fn() + Send + Sync>;
 
-/// Default MySQL capability flags advertised by TiDB during handshake (Go `defaultCapability`,
-/// excluding compression bits until Part 2e).
+/// Default MySQL capability flags advertised by TiDB during handshake (Go `defaultCapability`).
 pub const DEFAULT_CAPABILITY: u32 = mysql::ClientLongPassword
     | mysql::ClientLongFlag
     | mysql::ClientConnectWithDB
@@ -38,7 +37,9 @@ pub const DEFAULT_CAPABILITY: u32 = mysql::ClientLongPassword
     | mysql::ClientConnectAtts
     | mysql::ClientPluginAuth
     | mysql::ClientInteractive
-    | mysql::ClientDeprecateEOF;
+    | mysql::ClientDeprecateEOF
+    | mysql::ClientCompress
+    | mysql::ClientZstdCompressionAlgorithm;
 
 /// Copies the system time zone loaded from `mysql.tidb` into the instance variable
 /// `system_time_zone`, or keeps its default ("CST") and logs why.
@@ -115,6 +116,7 @@ impl Server {
         sysvar_ready: Arc<AtomicBool>,
     ) -> Arc<Self> {
         crate::metrics::init();
+        crate::conn::init();
         let mut cap = DEFAULT_CAPABILITY;
         if tls_config.is_some() {
             cap |= mysql::ClientSSL;

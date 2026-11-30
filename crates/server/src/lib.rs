@@ -22,6 +22,7 @@
 
 pub mod buffered_read_conn;
 pub mod column;
+pub mod compress;
 pub mod conn;
 pub mod conn_id;
 pub mod conn_stmt;

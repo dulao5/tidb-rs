@@ -2899,6 +2899,10 @@ enum PocExecArgs {
     Binary(Vec<tidb_expression::param::BinaryParam>),
 }
 
+// glue: PoC-path compatibility helper that evaluates raw `BinaryParam` values under a
+// statement-scoped `TypeContext` (recording truncation/conversion warnings after `reset_warnings`)
+// and converts them into legacy `PocState` `Literal` arguments; retired once the PoC SQL engine is
+// replaced by the ported `tidb-session` / `tidb-executor` pipeline.
 fn eval_poc_binary_params(
     vars: &tidb_sessionctx::variable::session::SessionVars,
     stmt: &Statement,

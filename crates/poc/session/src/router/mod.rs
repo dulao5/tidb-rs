@@ -325,6 +325,19 @@ pub trait PocEngine: Send {
     ) -> BoxFut<'_, Result<Response, SqlError>>;
     /// Streaming-protocol `COM_STMT_EXECUTE` passing raw `BinaryParam` values so `PocState`
     /// evaluates them after `reset_warnings` with the current statement's `TypeContext`.
+    #[cfg(not(test))]
+    fn execute_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> BoxFut<'_, Result<Response, SqlError>>;
+    /// Streaming-protocol `COM_STMT_EXECUTE` passing raw `BinaryParam` values so `PocState`
+    /// evaluates them after `reset_warnings` with the current statement's `TypeContext`.
+    ///
+    /// Default fallback is `#[cfg(test)]`-only so production `PocEngine` implementations must
+    /// explicitly evaluate binary parameters with the session `TypeContext` while test fakes stay
+    /// concise.
+    #[cfg(test)]
     fn execute_binary(
         &mut self,
         stmt_id: u32,
