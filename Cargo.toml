@@ -181,8 +181,11 @@ tidb-server = { path = "crates/server" }
 # shutdown for ControlRuntime isolation (client-rust#30, merged, #542 Part 4); owned
 # streaming forward/reverse `KVScanner`, `ScanOptions`, `PageStatus`, and full `Context`
 # forwarding (`not_fill_cache`, `task_id`, `resource_group_tag`, `resource_group_name`)
-# (CR-PR1, merged).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "1e8bfd9f2fb7178f1ff95346d1cae14423103631", default-features = false, features = ["client-go-metrics"] }
+# (CR-PR1, merged); `MvccGetByKey`, single-lock `resolve_lock_info` (`ForRead = false, Lite = true`),
+# and `low_resolution_ts_or_refresh` (CR-PR2, merged); PD `cluster_id`, `LowResolutionTs`
+# background refresh / singleflight `validate_read_ts` / `stale_ts`, `SafeTsCache`, and
+# `IsolationLevel::RcCheckTs` (CR-PR3 + #33, merged).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "4096e375bb0af78efa502f9312c867e0db242008", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

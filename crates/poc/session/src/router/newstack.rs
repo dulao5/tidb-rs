@@ -259,6 +259,25 @@ impl<O: Oracle> Oracle for TrackedOracle<O> {
     fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture {
         self.inner.get_low_resolution_timestamp_async(txn_scope)
     }
+
+    fn set_low_resolution_timestamp_update_interval(
+        &self,
+        interval: std::time::Duration,
+    ) -> Result<(), Error> {
+        self.inner
+            .set_low_resolution_timestamp_update_interval(interval)
+    }
+
+    fn validate_read_ts<'a>(
+        &'a self,
+        ctx: &'a tidb_kv::Context,
+        read_ts: u64,
+        is_stale_read: bool,
+        txn_scope: &'a str,
+    ) -> tidb_kv::kv::KvFuture<'a, ()> {
+        self.inner
+            .validate_read_ts(ctx, read_ts, is_stale_read, txn_scope)
+    }
 }
 
 pub(crate) struct ClearGuards(pub(crate) Arc<Mutex<Vec<StartTsGuard>>>);
@@ -345,7 +364,10 @@ impl NewSession {
                 });
                 Session::with_store(Dialect::MySQL, accessor, store, oracle)
             }
-            None => Session::new(Dialect::MySQL, accessor),
+            #[cfg(test)]
+            None => new_test_session(accessor),
+            #[cfg(not(test))]
+            None => unreachable!("NewSession requires a TikvStore driver (D07.1)"),
         };
         session.set_domain(domain.clone());
         session.set_instance_plan_cache(domain.as_ref().and_then(|d| d.get_instance_plan_cache()));
@@ -371,6 +393,132 @@ impl NewSession {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn new_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session {
+    struct TestClient;
+    impl tidb_kv::kv::Client for TestClient {
+        fn send(
+            &self,
+            _: &tidb_kv::Context,
+            _: &tidb_kv::kv::Request,
+            _: Option<tidb_kv::kv::OptionValue>,
+            _: &tidb_kv::kv::ClientSendOption,
+        ) -> Box<dyn tidb_kv::kv::Response> {
+            struct ErrResp;
+            impl tidb_kv::kv::Response for ErrResp {
+                fn next<'a>(
+                    &'a mut self,
+                    _: &'a tidb_kv::Context,
+                ) -> tidb_kv::kv::KvFuture<'a, Option<Box<dyn tidb_kv::kv::ResultSubset>>>
+                {
+                    Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+                }
+                fn close(&mut self) -> Result<(), Error> {
+                    Ok(())
+                }
+            }
+            Box::new(ErrResp)
+        }
+        fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
+            false
+        }
+    }
+    struct TestSnapshot;
+    impl tidb_kv::kv::Getter for TestSnapshot {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a tidb_kv::Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+        }
+    }
+    impl tidb_kv::kv::Retriever for TestSnapshot {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+        }
+    }
+    impl tidb_kv::kv::BatchGetter for TestSnapshot {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [tidb_kv::Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+            Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+        }
+    }
+    impl tidb_kv::kv::Snapshot for TestSnapshot {
+        fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
+    }
+    struct TestStore;
+    impl Oracle for TestStore {
+        fn get_timestamp_async(&self, _: &str) -> TsFuture {
+            Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+        }
+        fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
+            Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+        }
+    }
+    impl tidb_kv::kv::Storage for TestStore {
+        fn begin<'a>(
+            &'a self,
+            _: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+        }
+        fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            Arc::new(TestSnapshot)
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            Arc::new(TestClient)
+        }
+        fn close(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "test-store".to_owned()
+        }
+        fn current_version<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            Box::pin(async { Err(tidb_base::errors::new("unwired test store")) })
+        }
+        fn name(&self) -> String {
+            "test-store".to_owned()
+        }
+        fn describe(&self) -> String {
+            "in-memory mock store for unit tests".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+    }
+    let store = Arc::new(TestStore);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        accessor,
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        store,
+    );
+    s.set_store_wired_for_test(false);
+    s
+}
+
+#[cfg(test)]
 impl Default for NewSession {
     fn default() -> Self {
         NewSession::new(None, None, None, compiled_defaults_cache())

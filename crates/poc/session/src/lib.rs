@@ -164,6 +164,20 @@ impl Factory {
         Ok(self)
     }
 
+    /// Configures `--new-stack` with a pre-opened [`tidb_store::driver::TikvStore`]
+    /// (`store::new("tikv://...")`, Rule 11).
+    pub fn with_new_stack_store(
+        mut self,
+        mode: NewStackMode,
+        store: Arc<tidb_store::driver::TikvStore>,
+    ) -> Factory {
+        self.new_stack = mode;
+        if mode != NewStackMode::Off {
+            self.new_store = Some(store);
+        }
+        self
+    }
+
     /// The sessions read their global variables from `cache`, the sysvar cache the loader
     /// keeps in step with `mysql.global_variables` (D06.5 spec §8).
     pub fn with_sys_var_cache(
@@ -537,10 +551,10 @@ struct PocState {
     /// The prototype's session variables, over the cluster's global values (Go's default
     /// variables until the sysvar cache is built): with `--new-stack=off` (no router, no new
     /// session), the input of a PREPARE's plan-cache decision ([`plan_cache`]); in every
-    /// mode, the session the prototype's `SET` validates its values against and writes them
-    /// into, and the one `@@name` reads ([`constant`]). Made at the first statement that
-    /// needs it.
-    default_vars: Option<Box<tidb_session::Session>>,
+    /// mode, the session variables the prototype's `SET` validates its values against and
+    /// writes them into, and the ones `@@name` reads ([`constant`]). Made at the first
+    /// statement that needs them.
+    default_vars: Option<Box<tidb_sessionctx::variable::session::SessionVars>>,
     /// The session values the prototype gave its session variables (the handshake's charset,
     /// the `SET`s it accepted), in order, last write per variable: `default_session` writes
     /// them again (Go's `SetSystemVarWithoutValidation`) when it makes `default_vars` anew
@@ -882,7 +896,7 @@ impl PocState {
 
     fn current_max_execution_time_ms(&self) -> u64 {
         if let Some(dv) = &self.default_vars {
-            return dv.vars().get_max_execution_time();
+            return dv.get_max_execution_time();
         }
         if let Some((_, val)) = self
             .session_values
@@ -917,13 +931,10 @@ impl PocState {
         let oom_alarm_variables_info = self
             .default_vars
             .as_deref()
-            .map(|dv| {
-                let v = dv.vars();
-                OOMAlarmVariablesInfo {
-                    session_analyze_version: v.analyze_version as isize,
-                    session_enabled_rate_limit_action: v.enabled_rate_limit_action,
-                    session_mem_quota_query: v.mem_quota_query,
-                }
+            .map(|v| OOMAlarmVariablesInfo {
+                session_analyze_version: v.analyze_version as isize,
+                session_enabled_rate_limit_action: v.enabled_rate_limit_action,
+                session_mem_quota_query: v.mem_quota_query,
             })
             .unwrap_or_default();
         store_process_info_entry(
@@ -950,12 +961,12 @@ impl PocState {
     }
 
     /// Syncs the prototype's live connection fields (`connection_id`, `current_db`,
-    /// `prev_stmt`) onto `default_session`'s `SessionVars` before reading system variables.
+    /// `prev_stmt`) onto `default_vars` before reading system variables.
     fn sync_poc_context_to_default_vars(&mut self) -> Result<(), SqlError> {
         let connection_id = self.connection_id;
         let current_db = self.current_db.clone().unwrap_or_default();
         let prev_stmt = self.prev_stmt.clone();
-        let vars = self.default_session()?.vars_mut();
+        let vars = self.default_vars_mut()?;
         vars.connection_id = connection_id;
         vars.current_db = current_db;
         prev_stmt.apply_to(vars);
@@ -969,8 +980,7 @@ impl PocState {
         let vars = self
             .default_vars
             .as_deref_mut()
-            .expect("made by default_session")
-            .vars_mut();
+            .expect("made by default_vars_mut");
         let mut env = ConstEnv {
             server_version: &self.shared.server_version,
             current_db: self.current_db.as_deref(),
@@ -1001,8 +1011,7 @@ impl PocState {
         let vars = self
             .default_vars
             .as_deref_mut()
-            .expect("made by default_session")
-            .vars_mut();
+            .expect("made by default_vars_mut");
         let have_ssl = if self.shared.tls_enabled {
             "YES"
         } else {
@@ -1164,8 +1173,7 @@ impl PocState {
             && self.txn.is_none()
             && let Some(vars) = self.default_vars.as_deref_mut()
         {
-            vars.vars_mut()
-                .set_txn_isolation_level_one_shot_state_for_next_txn();
+            vars.set_txn_isolation_level_one_shot_state_for_next_txn();
         }
         res
     }
@@ -1211,7 +1219,7 @@ impl PocState {
         // set on the PoC path (every PoC SELECT is read-only). Constant SELECTs (such as
         // `SELECT @@tidb_replica_read`) and `SET tidb_replica_read = 'leader'` remain allowed so
         // operators can inspect and recover the session.
-        let vars = self.default_session()?.vars();
+        let vars = self.default_vars()?;
         if vars.replica_read != 0 {
             let raw = vars.get_system_var("tidb_replica_read").0;
             let name = if raw.is_empty() {
@@ -1281,7 +1289,7 @@ impl PocState {
         if self.txn.is_some() {
             return Ok(true);
         }
-        Ok(!self.default_session()?.vars().is_autocommit())
+        Ok(!self.default_vars_mut()?.is_autocommit())
     }
 
     /// A SELECT that reads a table in a transaction (D05.4 spec §6.4): at the transaction's
@@ -1314,7 +1322,7 @@ impl PocState {
             .read_at(sel, params, ReadTs::At(read_ts), known)
             .await?;
         if stmt_ts == StmtTs::Activate {
-            let vars = self.default_session()?.vars();
+            let vars = self.default_vars_mut()?;
             let mode = txn::lazy_txn_mode(&vars.txn_mode);
             let isolation = vars.isolation_level_for_new_txn();
             let mdl_guard = self.register_txn_mdl();
@@ -1344,13 +1352,12 @@ impl PocState {
     /// `tidb_txn_mode`.
     // glue: executeBegin / OnInitialize(EnterNewTxnWithBeginStmt) (D05.4 spec §6.1) on the prototype
     async fn begin(&mut self, mode: &str, read_only: bool) -> Result<(), SqlError> {
-        self.default_session()?;
+        self.default_vars_mut()?;
         if read_only {
             let noop_mode = self
                 .default_vars
                 .as_deref()
-                .expect("made by default_session")
-                .vars()
+                .expect("made by default_vars_mut")
                 .noop_funcs_mode;
             if noop_mode != tidb_sessionctx::variable::varsutil::OnInt {
                 let err = tidb_expression::errors::ErrFunctionsNoopImpl
@@ -1370,15 +1377,13 @@ impl PocState {
             self.end_txn(TxnEnd::Commit);
             self.default_vars
                 .as_deref_mut()
-                .expect("made by default_session")
-                .vars_mut()
+                .expect("made by default_vars_mut")
                 .set_txn_isolation_level_one_shot_state_for_next_txn();
         }
         let vars = self
             .default_vars
             .as_deref()
-            .expect("made by default_session")
-            .vars();
+            .expect("made by default_vars_mut");
         let mode = txn::begin_txn_mode(mode, &vars.txn_mode).to_owned();
         let isolation = vars.isolation_level_for_new_txn();
         let created = Instant::now();
@@ -1416,7 +1421,7 @@ impl PocState {
             || self
                 .default_vars
                 .as_ref()
-                .is_some_and(|s| !s.vars().is_autocommit())
+                .is_some_and(|v| !v.is_autocommit())
     }
 
     /// The 1792 of `stmt` if it writes or takes locks in a transaction (D05.4 spec §6.2);
@@ -1715,7 +1720,7 @@ impl PocState {
 
     fn set(&mut self, assignments: &[SetAssignment]) -> Result<(), SqlError> {
         let in_txn = self.txn.is_some();
-        self.default_session()?;
+        self.default_vars_mut()?;
         // Privilege check for supported ScopeInstance `SET GLOBAL` assignments
         // (Go `pkg/planner/core/planbuilder.go:739-742`: only when `IsGlobal`, `withGrant = false`).
         check_set_global_expensive_privilege(
@@ -1725,9 +1730,8 @@ impl PocState {
         )?;
         let vars = self
             .default_vars
-            .as_mut()
-            .expect("made by default_session")
-            .vars_mut();
+            .as_deref_mut()
+            .expect("made by default_vars_mut");
         // Go's `autocommit` hook (`sysvar.go:1848-1855`): an assignment that turns it on from
         // off ends the transaction (`InTxn = false`), which the end of the statement commits,
         // or rolls back when a later assignment fails (`autoCommitAfterStmt`, `tidb.go:325-341`).
@@ -1974,26 +1978,25 @@ fn record_session_values(
 /// them (Go's `SetSystemVarWithoutValidation`); a `DEFAULT` value is the global value of
 /// `globals` (Go's `getVarValue`).
 #[inline(never)]
-fn build_default_session(
+fn build_default_vars(
     globals: router::newstack::ClusterGlobals,
     session_values: &[SessionValue],
-) -> Result<Box<tidb_session::Session>, SqlError> {
+) -> Result<Box<tidb_sessionctx::variable::session::SessionVars>, SqlError> {
     let err = |e: tidb_base::Error| router::sql_error(&e);
-    let mut s = Box::new(tidb_session::Session::new(
-        tidb_session::Dialect::MySQL,
+    let mut vars = Box::new(tidb_sessionctx::variable::session::SessionVars::new(
         Box::new(globals),
     ));
-    s.load_common_global_variables_if_needed().map_err(err)?;
+    vars.set_status_flag(tidb_base::mysql::ServerStatusAutocommit, true);
+    tidb_session::session::load_common_global_variables(&mut vars).map_err(err)?;
     for (name, value) in session_values {
         let value = match value {
             Some(v) => v.clone(),
-            None => s.vars_mut().get_global_system_var(name).map_err(err)?,
+            None => vars.get_global_system_var(name).map_err(err)?,
         };
-        s.vars_mut()
-            .set_system_var_without_validation(name, &value)
+        vars.set_system_var_without_validation(name, &value)
             .map_err(err)?;
     }
-    Ok(s)
+    Ok(vars)
 }
 
 /// A write of the prototype's session variables that a `SET` assignment makes.
@@ -2529,8 +2532,8 @@ impl SessionHandler for Session {
     fn status_flags(&self) -> u16 {
         let status = if let Some(router) = &self.router {
             router.new_stack().session().vars().status()
-        } else if let Some(s) = &self.state.default_vars {
-            s.vars().status()
+        } else if let Some(v) = &self.state.default_vars {
+            v.status()
         } else {
             tidb_mysql_protocol::constants::status::AUTOCOMMIT
         };
@@ -2615,7 +2618,7 @@ impl SessionHandler for Session {
                 .command_value = u32::from(command);
         }
         if let Some(dv) = &mut self.state.default_vars {
-            dv.vars_mut().command_value = u32::from(command);
+            dv.command_value = u32::from(command);
         }
         let status = self.status_flags();
         let (ts, create_time) = if command != tidb_base::mysql::ComSleep || self.is_in_txn() {
@@ -2854,19 +2857,20 @@ impl PocState {
     fn default_vars(
         &mut self,
     ) -> Result<&tidb_sessionctx::variable::session::SessionVars, SqlError> {
-        Ok(self.default_session()?.vars())
+        Ok(self.default_vars_mut()?)
     }
 
-    /// The session behind [`PocState::default_vars`], also the one the prototype's `SET`
+    /// The `SessionVars` behind [`PocState::default_vars`], also the one the prototype's `SET`
     /// validates its values against and writes them into ([`run_set`]): the cluster's global
     /// values once the sysvar cache is built, the compiled defaults before, with the
     /// session's own values ([`PocState::session_values`]) written over them.
     #[inline(never)]
-    fn default_session(&mut self) -> Result<&mut tidb_session::Session, SqlError> {
+    fn default_vars_mut(
+        &mut self,
+    ) -> Result<&mut tidb_sessionctx::variable::session::SessionVars, SqlError> {
         let built = self.globals.as_ref().is_some_and(|c| !c.needs_rebuild());
         let prev_one_shot = if built && !self.default_vars_loaded {
-            self.default_vars.take().map(|s| {
-                let vars = s.vars();
+            self.default_vars.take().map(|vars| {
                 let sys =
                     vars.get_system_var(tidb_sessionctx::variable::names::TxnIsolationOneShot);
                 (vars.state.txn_isolation_level_one_shot.clone(), sys)
@@ -2890,19 +2894,18 @@ impl PocState {
                         .with_tidb_table_opt(self.tidb_table.clone())
                 }
             };
-            let mut s = build_default_session(globals, &self.session_values)?;
+            let mut vars = build_default_vars(globals, &self.session_values)?;
             if let Some((one_shot, (val, ok))) = prev_one_shot {
-                s.vars_mut().state.txn_isolation_level_one_shot = one_shot;
+                vars.state.txn_isolation_level_one_shot = one_shot;
                 if ok {
-                    s.vars_mut()
-                        .set_system_var_without_validation(
-                            tidb_sessionctx::variable::names::TxnIsolationOneShot,
-                            &val,
-                        )
-                        .map_err(|e| router::sql_error(&e))?;
+                    vars.set_system_var_without_validation(
+                        tidb_sessionctx::variable::names::TxnIsolationOneShot,
+                        &val,
+                    )
+                    .map_err(|e| router::sql_error(&e))?;
                 }
             }
-            self.default_vars = Some(s);
+            self.default_vars = Some(vars);
         }
         Ok(self.default_vars.as_deref_mut().expect("set above"))
     }
@@ -3367,7 +3370,7 @@ impl router::PocEngine for PocState {
     ) -> Option<tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot> {
         self.default_vars
             .as_deref()
-            .map(|s| s.vars().state.txn_isolation_level_one_shot.clone())
+            .map(|v| v.state.txn_isolation_level_one_shot.clone())
     }
 
     fn set_isolation_one_shot(
@@ -3380,8 +3383,8 @@ impl router::PocEngine for PocState {
         {
             return;
         }
-        if let Ok(s) = self.default_session() {
-            s.vars_mut().state.txn_isolation_level_one_shot = one_shot;
+        if let Ok(vars) = self.default_vars_mut() {
+            vars.state.txn_isolation_level_one_shot = one_shot;
         }
     }
 
@@ -3533,10 +3536,7 @@ mod fence_tests {
     /// makes it: over a sysvar cache built from these rows of `mysql.global_variables` (the
     /// loader's rebuild), or over the compiled defaults when there are none.
     fn validation_session(rows: &[(&str, &str)]) -> tidb_session::Session {
-        let mut s = tidb_session::Session::new(
-            tidb_session::Dialect::MySQL,
-            Box::new(cluster_globals(rows)),
-        );
+        let mut s = router::newstack::new_test_session(Box::new(cluster_globals(rows)));
         s.load_common_global_variables_if_needed().unwrap();
         s
     }
@@ -4178,7 +4178,7 @@ mod fence_tests {
             before.vars_mut().get_system_var("max_execution_time").0,
             "0"
         );
-        let mut after = build_default_session(
+        let vars = build_default_vars(
             cluster_globals(&[
                 ("max_execution_time", "500"),
                 ("group_concat_max_len", "4096"),
@@ -4187,7 +4187,6 @@ mod fence_tests {
             &values,
         )
         .unwrap();
-        let vars = after.vars_mut();
         for (name, want) in [
             ("character_set_client", "latin1"),
             ("collation_connection", "latin1_bin"),
@@ -4494,12 +4493,12 @@ mod fence_tests {
     /// values, and leaves the session usable with `@@tidb_replica_read = 'leader'`.
     #[test]
     fn set_tidb_replica_read_art5_matrix() {
-        let mut s = build_default_session(cluster_globals(&[]), &[]).unwrap();
-        let exec = |s: &mut tidb_session::Session, sql: &str| {
+        let mut s = build_default_vars(cluster_globals(&[]), &[]).unwrap();
+        let exec = |s: &mut tidb_sessionctx::variable::session::SessionVars, sql: &str| {
             let Statement::Set(a) = tidb_sql::parse_and_lower(sql).unwrap().stmt else {
                 unreachable!("{sql}");
             };
-            run_set(s.vars_mut(), &a, |_| {}).1
+            run_set(s, &a, |_| {}).1
         };
 
         // Accepted: 'leader', 'LEADER', 0, DEFAULT (with global 'leader').
@@ -4510,7 +4509,7 @@ mod fence_tests {
             "SET tidb_replica_read = DEFAULT",
         ] {
             exec(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            assert_eq!(s.vars().get_system_var("tidb_replica_read").0, "leader");
+            assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
         }
 
         // Rejected with 1235: all 6 non-leader values (names, mixed case, ordinals 1..=6, learner).
@@ -4550,7 +4549,7 @@ mod fence_tests {
                 "{sql}: {}",
                 e.message
             );
-            assert_eq!(s.vars().get_system_var("tidb_replica_read").0, "leader");
+            assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
         }
 
         // SET GLOBAL tidb_replica_read = 'leader' still hits the read-only SET GLOBAL 1235.
@@ -4571,13 +4570,12 @@ mod fence_tests {
 
         // Session stays usable after rejected SET statements.
         exec(&mut s, "SET tidb_replica_read = 'leader'").unwrap();
-        assert_eq!(s.vars().get_system_var("tidb_replica_read").0, "leader");
+        assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
 
         // When a Go TiDB node persisted global tidb_replica_read = 'follower',
         // `SET tidb_replica_read = DEFAULT` resolves to 'follower' and rejects with 1235.
         let mut s_global =
-            build_default_session(cluster_globals(&[("tidb_replica_read", "follower")]), &[])
-                .unwrap();
+            build_default_vars(cluster_globals(&[("tidb_replica_read", "follower")]), &[]).unwrap();
         let e = exec(&mut s_global, "SET tidb_replica_read = DEFAULT").unwrap_err();
         assert_eq!(e.code, 1235);
         assert!(e.message.contains("tidb_replica_read='follower'"));
@@ -4592,7 +4590,7 @@ mod fence_tests {
                 .collect();
         let tidb_table = Arc::new(parking_lot::RwLock::new(tidb_map));
         let globals = cluster_globals(&[]).with_tidb_table(tidb_table);
-        let mut s = build_default_session(globals, &[]).unwrap();
+        let mut s = build_default_vars(globals, &[]).unwrap();
         let Statement::Set(a) =
             tidb_sql::parse_and_lower("SET NAMES latin1, character_set_results = NULL")
                 .unwrap()
@@ -4601,7 +4599,7 @@ mod fence_tests {
             unreachable!()
         };
         let mut results_cs = Some("utf8mb4".to_owned());
-        run_set(s.vars_mut(), &a, |c| {
+        run_set(&mut s, &a, |c| {
             if let Some(r) = c.results {
                 results_cs = r;
             }
@@ -4625,7 +4623,7 @@ mod fence_tests {
             current_user: "root@%",
             connection_id: 1,
             have_ssl: "DISABLED",
-            vars: s.vars_mut(),
+            vars: &mut s,
             warnings: &mut warnings,
         }
         .select(&sel, &[])
@@ -5763,10 +5761,9 @@ mod kill_and_guard_tests {
     /// attached on `mem_root` when no statement is running.
     #[test]
     fn com_stmt_close_and_reset_detach_stmt_tracker() {
-        let mut s = tidb_session::Session::new(
-            tidb_session::Dialect::MySQL,
-            Box::new(router::newstack::ClusterGlobals::compiled_defaults()),
-        );
+        let mut s = router::newstack::new_test_session(Box::new(
+            router::newstack::ClusterGlobals::compiled_defaults(),
+        ));
         let stmt_tracker =
             tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForSQLText, -1);
         stmt_tracker.attach_to(&s.vars().mem_root).unwrap();
@@ -5960,10 +5957,9 @@ mod kill_and_guard_tests {
 
     #[test]
     fn eval_poc_binary_params_uses_stmt_type_ctx_for_truncation_warnings() {
-        let s = tidb_session::Session::new(
-            tidb_session::Dialect::MySQL,
-            Box::new(router::newstack::ClusterGlobals::compiled_defaults()),
-        );
+        let s = router::newstack::new_test_session(Box::new(
+            router::newstack::ClusterGlobals::compiled_defaults(),
+        ));
         let bin = vec![tidb_expression::param::BinaryParam {
             tp: tidb_base::mysql::TypeNewDecimal,
             is_unsigned: false,
@@ -6054,10 +6050,9 @@ mod kill_and_guard_tests {
     #[test]
     fn try_eval_scalar_binary_params_matches_eval_poc_binary_params() {
         use tidb_expression::param::BinaryParam;
-        let s = tidb_session::Session::new(
-            tidb_session::Dialect::MySQL,
-            Box::new(router::newstack::ClusterGlobals::compiled_defaults()),
-        );
+        let s = router::newstack::new_test_session(Box::new(
+            router::newstack::ClusterGlobals::compiled_defaults(),
+        ));
         let stmt = tidb_sql::parse_and_lower("SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?")
             .unwrap()
             .stmt;

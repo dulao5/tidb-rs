@@ -201,6 +201,8 @@ mod tests {
 
     #[test]
     fn write_conflict_message() {
+        let _guard = crate::driver::TEST_REDACT_LOCK.blocking_lock();
+        tidb_base::redact::init_redact(false);
         let conflict = kvrpcpb::WriteConflict {
             start_ts: 1,
             conflict_ts: 2,
@@ -264,6 +266,8 @@ mod tests {
 
     #[test]
     fn key_exists_fallback() {
+        let _guard = crate::driver::TEST_REDACT_LOCK.blocking_lock();
+        tidb_base::redact::init_redact(false);
         let e = gen_key_exists_error("t.PRIMARY", b"1", None);
         assert_eq!(
             e.to_string(),

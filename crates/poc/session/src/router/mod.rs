@@ -551,7 +551,7 @@ pub struct Router {
     globals_failed: bool,
     /// The input of the PoC's plan-cache decision while the global variables are not loaded:
     /// a session with the compiled defaults (made at the first such PREPARE).
-    default_vars: Option<Box<tidb_session::Session>>,
+    default_vars: Option<Box<tidb_sessionctx::variable::session::SessionVars>>,
     /// `COM_STMT_EXECUTE` of the current command asked for a cursor.
     cursor: bool,
     /// The raw parameter section of the current `COM_STMT_EXECUTE`.
@@ -707,14 +707,12 @@ fn log_rejected_globals(session: &tidb_session::Session, err: &Error) {
     }
     let mut rejected = Vec::new();
     if let Some(Ok(cache)) = session.vars().global_vars_accessor.session_cache()
-        && let Ok(mut probe) = crate::plan_cache::compiled_defaults_session()
+        && let Ok(mut probe) = crate::plan_cache::compiled_defaults_vars()
     {
         let mut names: Vec<_> = cache.into_iter().collect();
         names.sort();
         for (name, value) in names {
-            if let Err(e) = probe
-                .vars_mut()
-                .set_system_var_with_relaxed_validation(&name, &value)
+            if let Err(e) = probe.set_system_var_with_relaxed_validation(&name, &value)
                 && !tidb_sessionctx::variable::error::ErrUnknownSystemVar.equal(&e)
             {
                 rejected.push(name);
@@ -1739,9 +1737,9 @@ impl Router {
     ) -> Result<crate::plan_cache::PrepareCacheability, SqlError> {
         if !self.globals_loaded {
             if self.default_vars.is_none() {
-                self.default_vars = Some(Box::new(crate::plan_cache::compiled_defaults_session()?));
+                self.default_vars = Some(Box::new(crate::plan_cache::compiled_defaults_vars()?));
             }
-            let vars = self.default_vars.as_ref().expect("set above").vars();
+            let vars = self.default_vars.as_deref().expect("set above");
             return crate::plan_cache::prepare_time_cacheability(vars, stmt, None);
         }
         let session = self.new.session();

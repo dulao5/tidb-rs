@@ -21,7 +21,7 @@ use tidb_mysql_protocol::constants::cursor_type;
 use tidb_mysql_protocol::{ColumnDef, ColumnType, OkInfo, Param, PreparedInfo, Response};
 use tidb_mysql_protocol::{RawParams, ResultSet, SqlError, Value};
 use tidb_parser::ast;
-use tidb_session::{Dialect, Session};
+use tidb_session::Session;
 use tidb_sessionctx::stmtctx::new_stmt_ctx;
 use tidb_sessionctx::variable::session_state::TxnReadTS;
 use tidb_sql::ir::{SetAssignment, SetValue};
@@ -391,10 +391,9 @@ fn scripted(mode: NewStackMode, poc: &FakePoc) -> (Router, Arc<Mutex<Script>>) {
         ..Script::default()
     }));
     let new = FakeNew {
-        session: Session::new(
-            Dialect::MySQL,
-            Box::new(ClusterGlobals::compiled_defaults()),
-        ),
+        session: crate::router::newstack::new_test_session(Box::new(
+            ClusterGlobals::compiled_defaults(),
+        )),
         script: script.clone(),
         globals: None,
     };
@@ -1631,7 +1630,7 @@ fn failed_global_variable_load_pins_the_session_to_the_poc() {
         ..Script::default()
     }));
     let new = FakeNew {
-        session: Session::new(Dialect::MySQL, Box::new(FailingGlobals)),
+        session: crate::router::newstack::new_test_session(Box::new(FailingGlobals)),
         script: script.clone(),
         globals: None,
     };
@@ -1669,10 +1668,9 @@ fn scripted_over(
         ..Script::default()
     }));
     let new = FakeNew {
-        session: Session::new(
-            Dialect::MySQL,
-            Box::new(ClusterGlobals::new(Arc::clone(&cache))),
-        ),
+        session: crate::router::newstack::new_test_session(Box::new(ClusterGlobals::new(
+            Arc::clone(&cache),
+        ))),
         script: script.clone(),
         globals: Some(cache),
     };
@@ -2293,10 +2291,8 @@ const REAL_EXECUTE_BLOCK: &str = "D09.13";
 /// switched on, `GetSessionPlanCache` is `None`, otherwise the (empty) stand-in cache.
 #[test]
 fn real_session_prepared_lookup() {
-    let mut s = Session::new(
-        Dialect::MySQL,
-        Box::new(ClusterGlobals::compiled_defaults()),
-    );
+    let mut s =
+        crate::router::newstack::new_test_session(Box::new(ClusterGlobals::compiled_defaults()));
     let e = block_on(s.execute_prepared_stmt(7, vec![])).err().unwrap();
     assert_eq!(e.code(), 8111, "{e}");
     let e = s.drop_prepared_stmt(7).unwrap_err();

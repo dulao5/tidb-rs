@@ -13,8 +13,10 @@
 //! - Only the methods of the read path are declared. The write side of `Transaction`
 //!   (`Set`, `Delete`, `LockKeys`, fair locking, assertions, memdb checkpoints, pipelined
 //!   flush), `Mutator`, `MemBuffer`, `RetrieverMutator`, `AssertionProto`,
-//!   `FairLockingController`, `SplittableStore` and `EtcdBackend` are the write path done by
-//!   Go TiDB (tracker scoping, rules.py) and are not declared.
+//!   `FairLockingController`, and `SplittableStore` are the write path done by Go TiDB
+//!   (tracker scoping, rules.py) and are not declared. `Driver`, `EtcdBackend`, and
+//!   `Oracle` are declared on the read path for store construction, PD/etcd discovery, and
+//!   TSO validation/updates (D07.1 Part 2c).
 //! - `SetOption(opt int, val any)` takes the option value as `Box<dyn Any>` ([`OptionValue`]).
 //! - Go's `map[string]ValueEntry` results are `HashMap<Vec<u8>, ValueEntry>` (M-BYTES: keys
 //!   are raw bytes).
@@ -844,12 +846,132 @@ pub enum TxnOption {
     TxnScope(String),
 }
 
+/// MVCC write record type (`kvrpcpb::Op` projection, pure Rust without proto dependencies).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MvccWriteType {
+    #[default]
+    Put,
+    Delete,
+    Lock,
+    Rollback,
+    Unknown(i32),
+}
+
+/// One MVCC write entry returned by [`MvccStorage::get_mvcc_by_encoded_key_with_ts`]
+/// (projected from `kvrpcpb::MvccWrite` so lower-rank crates do not depend on proto crates).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccWrite {
+    pub write_type: MvccWriteType,
+    pub start_ts: u64,
+    pub commit_ts: u64,
+    pub short_value: Vec<u8>,
+}
+
+/// MVCC metadata returned by [`MvccStorage::get_mvcc_by_encoded_key_with_ts`]
+/// (projected from `kvrpcpb::MvccInfo` for `N0` rank 9/12 callers such as `tidb-infoschema`
+/// and `tidb-domain`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MvccInfo {
+    pub has_lock: bool,
+    pub writes: Vec<MvccWrite>,
+}
+
+/// Narrow MVCC lookup interface exposed from [`Storage::mvcc_storage`] so lower-rank crates
+/// (`tidb-infoschema`, `tidb-domain`) can query TiKV MVCC metadata without depending on
+/// `tidb-store` or proto crates (`N0` `layers.toml`, `specs/D07.1-store/spec.md` §1.4).
+pub trait MvccStorage: Send + Sync {
+    // glue: N0 dependency inversion for store/helper Helper.GetMvccByEncodedKeyWithTS
+    /// Returns the MVCC info for `encoded_key`, resolving any blocking lock at `start_ts`
+    /// when `start_ts > 0`.
+    fn get_mvcc_by_encoded_key_with_ts<'a>(
+        &'a self,
+        encoded_key: &'a [u8],
+        start_ts: u64,
+    ) -> KvFuture<'a, MvccInfo>;
+}
+
+/// A timestamp future (`oracle.Future`): waited once.
+pub type TsFuture = BoxFuture<'static, Result<u64, Error>>;
+
+/// `oracle.Oracle`: the TSO client of the store (client-go; client-rust, ADR 0008).
+///
+/// Unified in `tidb-kv` (N0 rank 5) so `tidb-sessionctx` (rank 7), `tidb-store` (rank 11),
+/// `tidb-sessiontxn` (rank 11), `tidb-domain` (rank 12), and `tidb-session` (rank 15) share one
+/// trait definition cleanly.
+pub trait Oracle: Send + Sync {
+    /// `GetTimestampAsync(ctx, &oracle.Option{TxnScope: scope})`.
+    // glue: interface method oracle.Oracle.GetTimestampAsync
+    fn get_timestamp_async(&self, txn_scope: &str) -> TsFuture;
+
+    /// `GetLowResolutionTimestampAsync(ctx, &oracle.Option{TxnScope: scope})`.
+    // glue: interface method oracle.Oracle.GetLowResolutionTimestampAsync
+    fn get_low_resolution_timestamp_async(&self, txn_scope: &str) -> TsFuture;
+
+    /// `SetLowResolutionTimestampUpdateInterval(interval)`: configures the background
+    /// refresh cadence of cached low-resolution timestamps.
+    // glue: interface method oracle.Oracle.SetLowResolutionTimestampUpdateInterval
+    fn set_low_resolution_timestamp_update_interval(
+        &self,
+        _interval: Duration,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// `ValidateReadTS(ctx, readTS, isStaleRead, &oracle.Option{TxnScope: scope})`.
+    // glue: interface method oracle.Oracle.ValidateReadTS
+    fn validate_read_ts<'a>(
+        &'a self,
+        _ctx: &'a Context,
+        _read_ts: u64,
+        _is_stale_read: bool,
+        _txn_scope: &'a str,
+    ) -> KvFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Pure-Rust TLS material returned by [`EtcdBackend::tls_config`] so `tidb-kv` (N0 rank 5)
+/// remains free of `tonic` / `rustls` / `etcd-client` dependencies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TlsConfig {
+    /// PEM-encoded CA certificate bundle (`cluster-ssl-ca`).
+    pub ca_pem: Vec<u8>,
+    /// Optional PEM-encoded certificate + private key pair (`cluster-ssl-cert`, `cluster-ssl-key`).
+    pub cert_and_key_pem: Option<(Vec<u8>, Vec<u8>)>,
+    /// Allowed peer Common Names (`cluster-verify-cn`).
+    pub verify_cn: Vec<String>,
+}
+
+/// `kv.Driver` is the interface that must be implemented by a KV storage driver.
+///
+/// Opening a store performs PD/TiKV network I/O, so [`Driver::open`] returns [`KvFuture`]
+/// per N3 rule 3.1.
+pub trait Driver: Send + Sync {
+    // glue: interface method Driver.Open (async per N3 rule 3.1)
+    /// Open opens or creates a KV storage with the given URI path.
+    fn open<'a>(&'a self, path: &'a str) -> KvFuture<'a, Arc<dyn Storage>>;
+}
+
+/// `kv.EtcdBackend` is used for storage that accesses etcd directly.
+pub trait EtcdBackend: Storage {
+    // glue: interface method EtcdBackend.EtcdAddrs
+    /// EtcdAddrs returns the PD/etcd endpoints discovered from the cluster.
+    fn etcd_addrs<'a>(&'a self) -> KvFuture<'a, Vec<String>>;
+    // glue: interface method EtcdBackend.TLSConfig
+    /// TLSConfig returns the TLS material used to connect to etcd.
+    fn tls_config(&self) -> Option<TlsConfig>;
+    // glue: interface method EtcdBackend.StartGCWorker
+    /// StartGCWorker starts GC worker (`Ok(())` / not used on read-only compute nodes).
+    fn start_gc_worker(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// Storage defines the interface for storage.
 /// Isolation should be at least SI(SNAPSHOT ISOLATION)
 ///
-/// The read-path subset; `GetMPPClient` (MPP scope), `GetOracle`, `GetLockWaits`,
-/// `GetCodec`, `ShowStatus` and `SupportDeleteRange` are added with the store driver
-/// (D07.1) and the blocks that call them.
+/// The read-path subset; `GetMPPClient` (MPP scope), `GetLockWaits`, `GetCodec`,
+/// `ShowStatus`, and `SupportDeleteRange` belong to their respective blocks / write paths.
 pub trait Storage: Send + Sync {
     // glue: Go interface method Storage.Begin
     /// Begin a global transaction
@@ -881,6 +1003,26 @@ pub trait Storage: Send + Sync {
     // glue: Go interface method Storage.GetMinSafeTS
     /// GetMinSafeTS return the minimal SafeTS of the storage with given txnScope.
     fn get_min_safe_ts(&self, txn_scope: &str) -> u64;
+    // glue: Go interface method Storage.GetOracle
+    /// GetOracle gets a timestamp oracle client if this storage exposes one.
+    fn get_oracle(&self) -> Option<Arc<dyn Oracle>> {
+        None
+    }
+    // glue: N0 dependency inversion for Go `store.(helper.Storage)` type assertion
+    /// Returns the MVCC storage handle if this storage backs TiKV MVCC debug lookups.
+    fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
+        None
+    }
+    // glue: N0 dependency inversion for Go `store.(kv.EtcdBackend)` type assertion
+    /// Returns the etcd backend view if this storage exposes etcd discovery and TLS config.
+    fn as_etcd_backend(&self) -> Option<&dyn EtcdBackend> {
+        None
+    }
+    // glue: type-safe downcast from `Arc<dyn Storage>` to concrete drivers (e.g. `TikvStore`)
+    /// Downcasts `Arc<dyn Storage>` into an `Arc<dyn Any + Send + Sync>` for concrete driver wiring.
+    fn into_any_arc(self: Arc<Self>) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
 }
 
 /// FnKeyCmp is the function for iterator the keys

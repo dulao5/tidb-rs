@@ -22,8 +22,8 @@ use parking_lot::Mutex;
 use prost::Message as _;
 use tidb_base::Error;
 use tidb_kv::kv::{
-    BatchGetOption, GetOption, Iterator as KvIterator, KvFuture, PriorityHigh, RCCheckTS, Snapshot,
-    SnapshotInterceptor, TxnOption, ValueEntry,
+    BatchGetOption, GetOption, Iterator as KvIterator, KvFuture, Oracle, PriorityHigh, RCCheckTS,
+    Snapshot, SnapshotInterceptor, Storage, TxnOption, ValueEntry,
 };
 use tidb_kv::option::{
     ExplicitRequestSourceType, InternalTxnMeta, IsolationLevel, NotFillCache, Priority,
@@ -130,6 +130,56 @@ impl RecordedContext {
     }
 }
 
+struct StreamGrpcBody {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<Frame<Bytes>, Infallible>>,
+}
+
+impl hyper::body::Body for StreamGrpcBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+enum ServerGrpcBody {
+    Unary(GrpcBody),
+    Stream(StreamGrpcBody),
+}
+
+impl hyper::body::Body for ServerGrpcBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match self.get_mut() {
+            Self::Unary(b) => Pin::new(b).poll_frame(cx),
+            Self::Stream(b) => Pin::new(b).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Unary(b) => b.is_end_stream(),
+            Self::Stream(b) => b.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Unary(b) => b.size_hint(),
+            Self::Stream(b) => b.size_hint(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct MockState {
     data: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
@@ -139,6 +189,10 @@ struct MockState {
     get_delays: Mutex<VecDeque<Duration>>,
     scan_errors: Mutex<VecDeque<kvrpcpb::KeyError>>,
     scan_calls: AtomicU64,
+    tso_calls: AtomicU64,
+    tso_physical: AtomicU64,
+    tso_delay_ms: AtomicU64,
+    store_safe_ts: AtomicU64,
     on_scan_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
@@ -192,15 +246,20 @@ impl MockCluster {
         let tikv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tikv_addr = tikv_listener.local_addr().unwrap().to_string();
         let tikv_state = Arc::clone(&state);
-        let tikv_task = spawn_grpc_server(tikv_listener, move |path, payload| {
-            let state = Arc::clone(&tikv_state);
-            async move { handle_tikv_rpc(&state, &path, payload).await }
-        });
+        let tikv_task = spawn_grpc_server(
+            tikv_listener,
+            Arc::clone(&tikv_state),
+            move |path, payload| {
+                let state = Arc::clone(&tikv_state);
+                async move { handle_tikv_rpc(&state, &path, payload).await }
+            },
+        );
 
         let pd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pd_addr = pd_listener.local_addr().unwrap().to_string();
         let pd_addr_copy = pd_addr.clone();
-        let pd_task = spawn_grpc_server(pd_listener, move |path, payload| {
+        let pd_state = Arc::clone(&state);
+        let pd_task = spawn_grpc_server(pd_listener, pd_state, move |path, payload| {
             let pd_addr = pd_addr_copy.clone();
             let tikv_addr = tikv_addr.clone();
             let regions = regions.clone();
@@ -237,7 +296,11 @@ impl MockCluster {
     }
 }
 
-fn spawn_grpc_server<F, Fut>(listener: TcpListener, handler: F) -> tokio::task::JoinHandle<()>
+fn spawn_grpc_server<F, Fut>(
+    listener: TcpListener,
+    state: Arc<MockState>,
+    handler: F,
+) -> tokio::task::JoinHandle<()>
 where
     F: Fn(String, Bytes) -> Fut + Clone + Send + Sync + 'static,
     Fut: std::future::Future<Output = Vec<u8>> + Send + 'static,
@@ -246,11 +309,80 @@ where
         while let Ok((stream, _)) = listener.accept().await {
             let io = TokioIo::new(stream);
             let handler = handler.clone();
+            let state = Arc::clone(&state);
             tokio::spawn(async move {
                 let svc = service_fn(move |req: Request<Incoming>| {
                     let handler = handler.clone();
+                    let state = Arc::clone(&state);
                     async move {
                         let path = req.uri().path().to_owned();
+                        if path == "/pdpb.PD/Tso" {
+                            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                            let mut body = req.into_body();
+                            tokio::spawn(async move {
+                                let mut buf = BytesMut::new();
+                                while let Some(Ok(frame)) = body.frame().await {
+                                    if let Ok(data) = frame.into_data() {
+                                        buf.extend_from_slice(&data);
+                                        while buf.len() >= 5 {
+                                            let msg_len = u32::from_be_bytes([
+                                                buf[1], buf[2], buf[3], buf[4],
+                                            ])
+                                                as usize;
+                                            if buf.len() < 5 + msg_len {
+                                                break;
+                                            }
+                                            let _hdr = buf.split_to(5);
+                                            let payload = buf.split_to(msg_len).freeze();
+                                            let tso_req =
+                                                pdpb::TsoRequest::decode(payload).unwrap();
+                                            let delay_ms =
+                                                state.tso_delay_ms.load(Ordering::SeqCst);
+                                            if delay_ms > 0 {
+                                                tokio::time::sleep(Duration::from_millis(delay_ms))
+                                                    .await;
+                                            }
+                                            let call =
+                                                state.tso_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                                            let phys =
+                                                state.tso_physical.load(Ordering::SeqCst).max(1000)
+                                                    as i64;
+                                            let resp_msg = pdpb::TsoResponse {
+                                                header: Some(pdpb::ResponseHeader {
+                                                    cluster_id: 42,
+                                                    ..Default::default()
+                                                }),
+                                                count: tso_req.count.max(1),
+                                                timestamp: Some(pdpb::Timestamp {
+                                                    physical: phys,
+                                                    logical: call as i64,
+                                                    suffix_bits: 0,
+                                                }),
+                                            }
+                                            .encode_to_vec();
+                                            let mut framed =
+                                                BytesMut::with_capacity(5 + resp_msg.len());
+                                            framed.put_u8(0);
+                                            framed.put_u32(resp_msg.len() as u32);
+                                            framed.put_slice(&resp_msg);
+                                            if tx.send(Ok(Frame::data(framed.freeze()))).is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut trailers = HeaderMap::new();
+                                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                                let _ = tx.send(Ok(Frame::trailers(trailers)));
+                            });
+                            let mut resp =
+                                Response::new(ServerGrpcBody::Stream(StreamGrpcBody { rx }));
+                            *resp.status_mut() = StatusCode::OK;
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                            return Ok::<_, Infallible>(resp);
+                        }
+
                         let body = req.into_body().collect().await.unwrap().to_bytes();
                         assert!(
                             body.len() >= 5 && body[0] == 0,
@@ -266,8 +398,9 @@ where
                         framed.put_slice(&resp_msg);
                         let mut trailers = HeaderMap::new();
                         trailers.insert("grpc-status", HeaderValue::from_static("0"));
-                        let mut resp =
-                            Response::new(GrpcBody::with_trailers(framed.freeze(), trailers));
+                        let mut resp = Response::new(ServerGrpcBody::Unary(
+                            GrpcBody::with_trailers(framed.freeze(), trailers),
+                        ));
                         *resp.status_mut() = StatusCode::OK;
                         resp.headers_mut()
                             .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
@@ -363,6 +496,16 @@ fn handle_pd_rpc(
             }
             .encode_to_vec()
         }
+        "/pdpb.PD/GetAllStores" => pdpb::GetAllStoresResponse {
+            header,
+            stores: vec![metapb::Store {
+                id: 1,
+                address: tikv_addr.to_owned(),
+                state: metapb::StoreState::Up as i32,
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec(),
         other => panic!("unexpected PD RPC: {other}"),
     }
 }
@@ -489,6 +632,13 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
             kvrpcpb::ScanResponse {
                 pairs,
                 ..Default::default()
+            }
+            .encode_to_vec()
+        }
+        "/tikvpb.Tikv/GetStoreSafeTS" => {
+            let _req = kvrpcpb::StoreSafeTsRequest::decode(payload).unwrap();
+            kvrpcpb::StoreSafeTsResponse {
+                safe_ts: state.store_safe_ts.load(Ordering::SeqCst),
             }
             .encode_to_vec()
         }
@@ -1138,6 +1288,34 @@ async fn kill_cancel_aborts_inflight_scan_page_and_local_read_timeout_enables_re
         ]
     );
 
+    // 3. External/user-session scan with TiKVClientReadTimeout set does NOT enforce local per-page
+    //    timeout (follows Go client-go/txnkv/txnsnapshot/scan.go:265), returning all rows cleanly
+    //    even when a page takes longer than TiKVClientReadTimeout.
+    cluster.state.scan_delays.lock().clear();
+    cluster
+        .state
+        .scan_delays
+        .lock()
+        .push_back(Duration::from_millis(400));
+    let user_snap = cluster.store.get_snapshot(new_version(100));
+    user_snap.set_option(RequestSourceInternal, Box::new(false));
+    user_snap.set_option(TiKVClientReadTimeout, Box::new(150u64));
+    let user_rows = drain_iter(
+        user_snap
+            .iter(&Key::default(), &Key::default())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        user_rows,
+        vec![
+            (b"a1".to_vec(), b"va1".to_vec()),
+            (b"z1".to_vec(), b"vz1".to_vec()),
+        ]
+    );
+
     // Same local per-attempt timeout guarantee for TikvSnapshot::get.
     cluster
         .state
@@ -1154,4 +1332,102 @@ async fn kill_cancel_aborts_inflight_scan_page_and_local_read_timeout_enables_re
         .unwrap_err();
     assert!(t_get.elapsed() < Duration::from_millis(1200));
     assert!(get_err.to_string().contains("timed out"), "{get_err}");
+}
+
+#[tokio::test]
+async fn pd_oracle_validate_read_ts_and_store_safe_ts() {
+    let cluster = MockCluster::start(&[b"m"]).await;
+    cluster.state.tso_physical.store(2_000, Ordering::SeqCst);
+
+    // 1. TikvStore::uuid uses client cluster_id ("tikv-42").
+    assert_eq!(cluster.store.uuid(), "tikv-42");
+
+    // 2. PdOracle interval bounds & low-resolution timestamp caching.
+    let ctx = Context::background();
+    let oracle: Arc<dyn Oracle> =
+        Storage::get_oracle(&cluster.store).expect("TikvStore exposes Oracle");
+    let zero_err = oracle
+        .set_low_resolution_timestamp_update_interval(Duration::ZERO)
+        .unwrap_err();
+    assert!(
+        zero_err.to_string().contains("updateInterval"),
+        "{zero_err}"
+    );
+    oracle
+        .set_low_resolution_timestamp_update_interval(Duration::from_millis(250))
+        .unwrap();
+
+    // 3. validate_read_ts rejects MaxInt64..MaxUint64 and MaxUint64 stale reads with 0 TSO RPCs,
+    //    and skips PD when neither ValidateReadTSForTidbSnapshot nor is_stale_read is set.
+    let snap_ctx = ctx.with_validate_read_ts_for_tidb_snapshot(true);
+    let out_of_range = oracle
+        .validate_read_ts(&snap_ctx, i64::MAX as u64, false, "global")
+        .await
+        .unwrap_err();
+    assert!(
+        out_of_range
+            .to_string()
+            .contains("MaxInt64 <= readTS < MaxUint64"),
+        "{out_of_range}"
+    );
+    let stale_max = oracle
+        .validate_read_ts(&ctx, u64::MAX, true, "global")
+        .await
+        .unwrap_err();
+    assert!(
+        stale_max
+            .to_string()
+            .contains("cannot set read ts to max uint64 for stale read"),
+        "{stale_max}"
+    );
+    oracle
+        .validate_read_ts(&snap_ctx, u64::MAX, false, "global")
+        .await
+        .unwrap();
+    // Without ValidateReadTSForTidbSnapshot and without is_stale_read, even a huge TS short-circuits
+    // with 0 TSO RPCs (matching Go client-go/oracle/oracles/pd.go:674-677).
+    let future_ts = (9_999_u64 << 18) + 1;
+    oracle
+        .validate_read_ts(&ctx, future_ts, false, "global")
+        .await
+        .unwrap();
+    assert_eq!(cluster.state.tso_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Concurrent validate_read_ts calls coalesce via singleflight into 1 PD TSO RPC,
+    //    populate LowResolutionTs, reject future TS, and allow cached <= last_ts with 0 extra RPCs.
+    cluster.state.tso_delay_ms.store(60, Ordering::SeqCst);
+    let valid_ts = 2_000_u64 << 18;
+    let (r1, r2, r3) = tokio::join!(
+        oracle.validate_read_ts(&snap_ctx, future_ts, false, "global"),
+        oracle.validate_read_ts(&ctx, future_ts, true, "global"),
+        oracle.validate_read_ts(&snap_ctx, valid_ts, false, "global"),
+    );
+    assert!(r1.unwrap_err().to_string().contains("future"), "r1");
+    assert!(r2.unwrap_err().to_string().contains("future"), "r2");
+    r3.unwrap();
+    assert_eq!(cluster.state.tso_calls.load(Ordering::SeqCst), 1);
+
+    // Cached read TS <= last_ts succeeds with 0 extra PD RPCs.
+    oracle
+        .validate_read_ts(&ctx, valid_ts, true, "global")
+        .await
+        .unwrap();
+    assert_eq!(cluster.state.tso_calls.load(Ordering::SeqCst), 1);
+
+    let low_res = oracle
+        .get_low_resolution_timestamp_async("global")
+        .await
+        .unwrap();
+    assert_eq!(low_res, (2_000_u64 << 18) + 1);
+
+    // 5. SafeTsCache + TikvStore::get_min_safe_ts across active stores.
+    assert_eq!(cluster.store.get_min_safe_ts("global"), 0);
+    let expected_safe_ts = (1_950_u64 << 18) + 7;
+    cluster
+        .state
+        .store_safe_ts
+        .store(expected_safe_ts, Ordering::SeqCst);
+    cluster.store.kv_store().update_safe_ts().await.unwrap();
+    assert_eq!(cluster.store.get_min_safe_ts("global"), expected_safe_ts);
+    assert_eq!(cluster.store.get_min_safe_ts(""), expected_safe_ts);
 }

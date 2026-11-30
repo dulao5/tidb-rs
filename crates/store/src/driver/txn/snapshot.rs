@@ -238,10 +238,8 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
             kv_snapshot.set_snapshot_ts(assert_type::<u64>(val, "SnapshotTS"));
         }
         o::ReplicaRead => {
-            // Go converts with options.GetTiKVReplicaReadType (Part 2c); client-rust has no
-            // replica read yet, so the snapshot keeps TiDB's type.
             let t = assert_type::<ReplicaReadType>(val, "ReplicaRead");
-            kv_snapshot.set_replica_read(t);
+            kv_snapshot.set_replica_read(crate::driver::options::get_tikv_replica_read_type(t));
         }
         o::SampleStep => {
             kv_snapshot.set_sample_step(assert_type::<u32>(val, "SampleStep"));

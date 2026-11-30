@@ -11,6 +11,7 @@
 #![warn(clippy::clone_on_ref_ptr)]
 
 pub mod domain;
+pub mod domain_sysvars;
 pub mod infosync;
 pub mod mdl;
 pub mod meta_policy;

@@ -49,13 +49,13 @@ tidb-systable = { workspace = true }
 # The ExecPool the new sessions' executors start their tasks on (N3).
 tidb-runtime = { workspace = true }
 # `Oracle` / `TsFuture` for new-stack autocommit TSO tracking (`router::newstack`).
+tidb-kv = { workspace = true }
 tidb-sessiontxn = { workspace = true }
 
 [dev-dependencies]
 etcd-client = "0.14"
 sha1 = "0.10"
 tidb-distsql = { workspace = true }
-tidb-kv = { workspace = true }
 tokio = { workspace = true }
 # An InfoSchema with sbtest1 for the real new session (router tests).
 tidb-infoschema = { workspace = true }

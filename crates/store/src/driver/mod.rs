@@ -1,37 +1,407 @@
 //! go-file: pkg/store/driver/tikv_driver.go
 //!
-//! `pkg/store/driver` (block D07.1): TiDB's `kv.Storage` over the TiKV client. Part 1
-//! (VS1-18, `specs/VS1-vertical-slice/plan.md` §5): the snapshot's point reads
-//! (`Get` / `BatchGet` / `SetOption`), the error conversion and the backoffer, which the
-//! point get executor needs. The store as `kv.Storage` with `Begin` / `GetOracle` and the
-//! read part of the transaction (VS1-20, a read-only autocommit statement on the new
-//! stack). The rest of the store (the driver's `Open`, writing transactions, iterators,
-//! etcd, the GC worker, `ShowStatus`) is part 2.
+//! `pkg/store/driver` (block D07.1): TiDB's `kv.Storage` over the TiKV client (`TiKVDriver`,
+//! `TikvStore`), covering point reads, streaming scans, MVCC lookup helpers, `mc.cache` store
+//! lifecycle, PD member/etcd discovery, TLS configuration, and `SafeTsCache` / `PdOracle`.
 //!
-//! client-go is the client-rust fork (L3, ADR 0008); [`tikv`] is the boundary.
+//! client-go is replaced by the client-rust fork (L3, ADR 0008); [`tikv`] is the boundary.
 
 pub mod backoff;
 pub mod error;
+pub mod helper;
+pub mod options;
 pub mod safepoint;
 pub mod tikv;
 pub mod txn;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
+use parking_lot::Mutex;
 use safepoint::SafePointCache;
-
-use tidb_base::Error;
-use tidb_kv::kv::{Client, KvFuture, Snapshot, Storage, Transaction, TxnOption};
+use tidb_base::config::{TikvPDClient, TikvSecurity, TikvTiKVClient, TikvTxnLocalLatches};
+use tidb_base::gostd::url;
+use tidb_base::{Error, errors};
+use tidb_kv::Context;
+use tidb_kv::kv::{
+    Client, Driver, EtcdBackend, KvFuture, MvccInfo, MvccStorage, Oracle, Snapshot, Storage,
+    TlsConfig, Transaction, TxnOption,
+};
 use tidb_kv::version::{Version, new_version};
 use tidb_runtime::pool::ExecPool;
 use tikv_client::TransactionClient;
-use tikv_client::proto::kvrpcpb;
+use tikv_client::metrics::BackoffType;
+use tikv_client::proto::{kvrpcpb, pdpb};
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use crate::copr::client_rust::ClientRustStore;
 use crate::copr::coprocessor::CopClient;
 use crate::copr::store::{Store as CoprStore, new_store as new_copr_store};
 use error::to_tidb_err;
 use tikv::{KVStore, PdOracle, TxnOptions};
+
+/// Go `getAllMembersBackoff = 5000` (ms).
+const GET_ALL_MEMBERS_BACKOFF: isize = 5000;
+
+/// Global process-wide store cache (`mc`), keyed by `tikv-<cluster_id>`.
+static MC: LazyLock<Mutex<HashMap<String, Arc<TikvStore>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Async callback fetching PD cluster members (overridden in unit tests for hermetic retry checks).
+type MembersFuture = Pin<Box<dyn Future<Output = Result<Vec<pdpb::Member>, Error>> + Send>>;
+type PdMembersFetcher = Arc<dyn Fn(&[String], Option<&TlsConfig>) -> MembersFuture + Send + Sync>;
+
+/// Option is a function that changes some config of [`TiKVDriver`].
+pub type DriverOption = Box<dyn FnOnce(&mut TiKVDriver) + Send>;
+
+/// WithSecurity changes the `config.Security` used by tikv driver.
+// go: WithSecurity L1
+pub fn with_security(s: TikvSecurity) -> DriverOption {
+    Box::new(move |c: &mut TiKVDriver| {
+        c.security = s;
+        c.security_overridden = true;
+    })
+}
+
+/// Configures the `ExecPool` used for data-plane coprocessor workers (`#474 R-5` / `D06.5 Part 2f`).
+// glue: L2 Rust runtime option injecting ExecPool into TiKVDriver
+pub fn with_exec_pool(pool: ExecPool) -> DriverOption {
+    Box::new(move |c: &mut TiKVDriver| {
+        c.exec_pool = Some(pool);
+    })
+}
+
+/// Configures the `ControlRuntime` handle for `StoreLiveness`, `LowResolutionTs`, and `SafeTsCache`
+/// (`#474 R-5` / `D06.5 Part 2f`).
+// glue: L2 Rust runtime option injecting ControlRuntime handle into TiKVDriver
+pub fn with_control_handle(handle: tokio::runtime::Handle) -> DriverOption {
+    Box::new(move |c: &mut TiKVDriver| {
+        c.control_handle = Some(handle);
+    })
+}
+
+/// Configures `grpc_connection_count` per TiKV store for the data-plane client.
+// glue: L2 Rust connection-count option matching poc-server --tikv-connections
+pub fn with_tikv_connections(count: usize) -> DriverOption {
+    Box::new(move |c: &mut TiKVDriver| {
+        c.tikv_connections = Some(count.max(1));
+    })
+}
+
+/// Shares an externally refreshed [`SafePointCache`] (e.g. fed by `ctrl_kv` on `ControlRuntime`).
+// glue: L2 Rust option sharing a control-plane SafePointCache across driver-opened stores
+pub fn with_shared_safe_point(safe_point: Arc<SafePointCache>) -> DriverOption {
+    Box::new(move |c: &mut TiKVDriver| {
+        c.shared_safe_point = Some(safe_point);
+    })
+}
+
+/// TiKVDriver implements engine TiKV.
+#[derive(Clone, Default)]
+pub struct TiKVDriver {
+    pd_config: TikvPDClient,
+    security: TikvSecurity,
+    tikv_config: TikvTiKVClient,
+    txn_local_latches: TikvTxnLocalLatches,
+    security_overridden: bool,
+    exec_pool: Option<ExecPool>,
+    control_handle: Option<tokio::runtime::Handle>,
+    tikv_connections: Option<usize>,
+    shared_safe_point: Option<Arc<SafePointCache>>,
+}
+
+impl TiKVDriver {
+    /// Creates a new default [`TiKVDriver`].
+    // glue: constructor
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies persistent driver defaults (`ExecPool`, `ControlRuntime`, shared `SafePointCache`,
+    /// connection count, or TLS) used when [`Driver::open`] / `store::new` invokes `open(path)`.
+    // glue: builder applying DriverOptions onto registered driver defaults
+    pub fn with_options(mut self, options: impl IntoIterator<Item = DriverOption>) -> Self {
+        for f in options {
+            f(&mut self);
+        }
+        self
+    }
+
+    /// Open opens or creates a TiKV storage with given path using global config (and any
+    /// defaults configured on this driver).
+    /// Path example: `tikv://etcd-node1:port,etcd-node2:port?cluster=1&disableGC=false`
+    // go: TiKVDriver.Open L1
+    pub async fn open(&self, path: &str) -> Result<Arc<dyn Storage>, Error> {
+        self.open_with_options(path, Vec::new()).await
+    }
+
+    // go: TiKVDriver.setDefaultAndOptions L2 (loads global config defaults, preserves pre-configured Rust runtime handles, and applies DriverOptions)
+    fn set_default_and_options(&mut self, options: Vec<DriverOption>) {
+        let tidb_cfg = tidb_base::config::get_global_config();
+        self.pd_config = tidb_cfg.pd_client.clone();
+        if !self.security_overridden {
+            self.security = tidb_cfg.security.cluster_security();
+        }
+        self.tikv_config = tidb_cfg.tikv_client.clone();
+        self.txn_local_latches = tidb_cfg.txn_local_latches.clone();
+        for f in options {
+            f(self);
+        }
+    }
+
+    /// OpenWithOptions opens or creates a [`TikvStore`] for `path` with explicit [`DriverOption`]
+    /// overrides, reusing cached stores by `tikv-<cluster_id>` in `MC`.
+    ///
+    /// Note: non-empty `keyspaceName` is explicitly rejected (`N11 §1`: tidb-rs supports API V1 only).
+    // go: TiKVDriver.OpenWithOptions L2 (rejects non-empty keyspaceName per N11 §1; uses client-rust TransactionClient instead of client-go/pd clients)
+    pub async fn open_with_options(
+        &self,
+        path: &str,
+        options: Vec<DriverOption>,
+    ) -> Result<Arc<dyn Storage>, Error> {
+        let mut d = self.clone();
+        d.set_default_and_options(options);
+
+        let (etcd_addrs, disable_gc, keyspace_name) = parse_path(path)?;
+        if keyspace_name.is_empty() {
+            tidb_base::log_info!("using API V1.");
+        } else {
+            // log-skip: pkg/store/driver/tikv_driver.go:200 "using API V2." omitted because non-empty keyspaceName is rejected (N11 §1)
+            return Err(errors::new(format!(
+                "API V2 keyspace is not supported in tidb-rs (keyspaceName={keyspace_name})"
+            )));
+        }
+
+        let tls_config = security_to_tls_config(&d.security)?;
+
+        let mut cfg = tikv_client::Config::default();
+        if d.pd_config.pd_server_timeout > 0 {
+            cfg = cfg.with_timeout(Duration::from_secs(d.pd_config.pd_server_timeout as u64));
+        }
+        let conn_count = d
+            .tikv_connections
+            .unwrap_or_else(|| d.tikv_config.grpc_connection_count.max(1));
+        cfg = cfg.with_grpc_connection_count(conn_count);
+        if !d.security.cluster_ssl_ca.is_empty()
+            && !d.security.cluster_ssl_cert.is_empty()
+            && !d.security.cluster_ssl_key.is_empty()
+        {
+            cfg = cfg.with_security(
+                &d.security.cluster_ssl_ca,
+                &d.security.cluster_ssl_cert,
+                &d.security.cluster_ssl_key,
+            );
+        }
+
+        let mut client = TransactionClient::new_with_config(etcd_addrs.clone(), cfg)
+            .await
+            .map_err(|e| to_tidb_err(error::TiKVError::from(e)))?;
+        if let Some(ref handle) = d.control_handle {
+            // Install ControlRuntime handle immediately after construction, strictly before
+            // StoreLiveness / LowResolutionTs / SafeTsCache spawn any background task (#474 R-5).
+            client = client.with_liveness_runtime(handle.clone());
+        }
+
+        let uuid = format!("tikv-{}", client.cluster_id());
+        if let Some(cached) = MC.lock().get(&uuid).map(Arc::clone) {
+            client.shutdown_liveness();
+            return Ok(cached);
+        }
+
+        let safe_point = d
+            .shared_safe_point
+            .unwrap_or_else(|| Arc::new(SafePointCache::new()));
+        let store = Arc::new(TikvStore::build_internal(
+            Arc::new(client),
+            d.exec_pool,
+            safe_point,
+            Some(etcd_addrs),
+            tls_config,
+            !disable_gc,
+        )?);
+
+        let mut cache = MC.lock();
+        if let Some(cached) = cache.get(&uuid).map(Arc::clone) {
+            store.kv_store.client().shutdown_liveness();
+            return Ok(cached);
+        }
+        cache.insert(uuid, Arc::clone(&store));
+        Ok(store)
+    }
+}
+
+impl Driver for TiKVDriver {
+    // glue: dispatch (Go TiKVDriver.Open)
+    fn open<'a>(&'a self, path: &'a str) -> KvFuture<'a, Arc<dyn Storage>> {
+        Box::pin(TiKVDriver::open(self, path))
+    }
+}
+
+/// Parses a TiKV store URI (`tikv://pd1:2379,pd2:2379?disableGC=false&keyspaceName=...`),
+/// matching client-go `config.ParsePath` (`client-go/config/config.go:190-215`).
+// go-l3: ADR-0008 client-go config ParsePath
+pub fn parse_path(path: &str) -> Result<(Vec<String>, bool, String), Error> {
+    let u = url::parse(path).map_err(errors::new)?;
+    let scheme = String::from_utf8_lossy(&u.scheme).into_owned();
+    if !scheme.eq_ignore_ascii_case("tikv") {
+        let err = errors::new(format!("Uri scheme expected [tikv] but found [{scheme}]"));
+        tidb_base::log_error!("parsePath error", "error" => &err);
+        return Err(err);
+    }
+
+    let query = u.query();
+    let keyspace_name = query_first(&query, b"keyspaceName");
+    let disable_gc_val = query_first(&query, b"disableGC");
+    let disable_gc = match disable_gc_val.to_ascii_lowercase().as_str() {
+        "true" => true,
+        "false" | "" => false,
+        _ => return Err(errors::new("disableGC flag should be true/false")),
+    };
+    let host = String::from_utf8_lossy(&u.host);
+    let etcd_addrs = host.split(',').map(ToOwned::to_owned).collect();
+    Ok((etcd_addrs, disable_gc, keyspace_name))
+}
+
+// glue: extracts first decoded query value from `url::Values`
+fn query_first(query: &url::Values, key: &[u8]) -> String {
+    query
+        .get(key)
+        .and_then(|vs| vs.first())
+        .map(|v| String::from_utf8_lossy(v).into_owned())
+        .unwrap_or_default()
+}
+
+/// Loads cluster CA and optional mTLS client key-pair PEM material from [`TikvSecurity`],
+/// matching client-go `config.Security.ToTLSConfig` (`client-go/config/security.go:64-106`).
+// go-l3: ADR-0008 client-go config Security.ToTLSConfig
+pub(crate) fn security_to_tls_config(sec: &TikvSecurity) -> Result<Option<TlsConfig>, Error> {
+    if sec.cluster_ssl_ca.is_empty() {
+        return Ok(None);
+    }
+    let ca_pem = std::fs::read(&sec.cluster_ssl_ca)
+        .map_err(|e| errors::new(format!("could not read ca certificate: {e}")))?;
+    if !contains_pem_block(&ca_pem, "CERTIFICATE") {
+        return Err(errors::new("failed to append ca certs"));
+    }
+
+    let cert_and_key_pem = if !sec.cluster_ssl_cert.is_empty() && !sec.cluster_ssl_key.is_empty() {
+        let cert_pem = std::fs::read(&sec.cluster_ssl_cert)
+            .map_err(|e| errors::new(format!("could not load client key pair: {e}")))?;
+        let key_pem = std::fs::read(&sec.cluster_ssl_key)
+            .map_err(|e| errors::new(format!("could not load client key pair: {e}")))?;
+        if !contains_pem_block(&cert_pem, "CERTIFICATE") || !contains_private_key_pem(&key_pem) {
+            return Err(errors::new(
+                "could not load client key pair: invalid PEM certificate or private key",
+            ));
+        }
+        Some((cert_pem, key_pem))
+    } else {
+        None
+    };
+
+    Ok(Some(TlsConfig {
+        ca_pem,
+        cert_and_key_pem,
+        verify_cn: sec.cluster_verify_cn.clone().unwrap_or_default(),
+    }))
+}
+
+// glue: checks that PEM bytes carry at least one valid header/footer pair for `label`
+fn contains_pem_block(pem: &[u8], label: &str) -> bool {
+    let text = String::from_utf8_lossy(pem);
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let Some(start) = text.find(&begin) else {
+        return false;
+    };
+    let rest = &text[start + begin.len()..];
+    let Some(stop) = rest.find(&end) else {
+        return false;
+    };
+    let body = rest[..stop].trim();
+    !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'\r' | b'\n'))
+}
+
+// glue: accepts standard PKCS#8, RSA, EC, or generic PEM private keys
+fn contains_private_key_pem(pem: &[u8]) -> bool {
+    ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"]
+        .iter()
+        .any(|label| contains_pem_block(pem, label))
+}
+
+/// Fetches PD `GetMembersResponse.members` via tonic gRPC.
+// glue: default PD GetMembers gRPC client for TikvStore::EtcdAddrs
+fn default_pd_members_fetcher() -> PdMembersFetcher {
+    Arc::new(|addrs: &[String], tls: Option<&TlsConfig>| {
+        let addrs = addrs.to_vec();
+        let tls = tls.cloned();
+        Box::pin(async move { fetch_pd_members_grpc(&addrs, tls.as_ref()).await })
+    })
+}
+
+// glue: tries configured PD addresses until one responds to GetMembers
+async fn fetch_pd_members_grpc(
+    addrs: &[String],
+    tls: Option<&TlsConfig>,
+) -> Result<Vec<pdpb::Member>, Error> {
+    if addrs.is_empty() {
+        return Err(errors::new("no PD addresses configured"));
+    }
+    let mut last_err = errors::new("no PD endpoints reachable");
+    for addr in addrs {
+        let stripped = addr
+            .trim()
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        if stripped.is_empty() {
+            continue;
+        }
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let uri = format!("{scheme}://{stripped}");
+        let mut endpoint = match Endpoint::from_shared(uri) {
+            Ok(ep) => ep.connect_timeout(Duration::from_secs(5)),
+            Err(e) => {
+                last_err = errors::new(e.to_string());
+                continue;
+            }
+        };
+        if let Some(tls) = tls {
+            let mut client_tls =
+                ClientTlsConfig::new().ca_certificate(Certificate::from_pem(&tls.ca_pem));
+            if let Some((cert, key)) = &tls.cert_and_key_pem {
+                client_tls = client_tls.identity(Identity::from_pem(cert, key));
+            }
+            endpoint = match endpoint.tls_config(client_tls) {
+                Ok(ep) => ep,
+                Err(e) => {
+                    last_err = errors::new(e.to_string());
+                    continue;
+                }
+            };
+        }
+        let channel = match endpoint.connect().await {
+            Ok(ch) => ch,
+            Err(e) => {
+                last_err = errors::new(e.to_string());
+                continue;
+            }
+        };
+        let mut pd = pdpb::pd_client::PdClient::new(channel);
+        match pd.get_members(pdpb::GetMembersRequest::default()).await {
+            Ok(resp) => return Ok(resp.into_inner().members),
+            Err(status) => {
+                last_err = errors::new(status.to_string());
+            }
+        }
+    }
+    Err(last_err)
+}
 
 /// client-go `tikv.Codec` for the API version tidb-rs runs on: API v1 without a keyspace
 /// (keyspaces are #128 item 6). Keys and requests are not rewritten.
@@ -42,19 +412,21 @@ pub struct Codec {
 }
 
 /// The TiKV store (Go `tikvStore`): the client-go `KVStore` and the coprocessor store.
-/// Only the fields part 1 reads; etcd, TLS, the GC worker and the memory cache are part 2.
 pub struct TikvStore {
     kv_store: Arc<KVStore>,
     copr_store: Arc<CoprStore<ClientRustStore>>,
     codec: Codec,
+    etcd_addrs: Option<Vec<String>>,
+    tls_config: Option<TlsConfig>,
+    enable_gc: bool,
+    pd_members_fetcher: PdMembersFetcher,
 }
 
 impl TikvStore {
     /// A store over a connected client-rust client with a standalone [`SafePointCache`] that
     /// is not refreshed automatically (reads fail with `9001` after 99 s unless updated;
-    /// production callers should use [`Self::new_with_safe_point`]). Go's
-    /// `TiKVDriver.OpenWithOptions` (part 2) builds it from a path.
-    // glue: stand-in for TiKVDriver.OpenWithOptions (D07.1 part 2)
+    /// production callers should use [`Self::new_with_safe_point`] or [`TiKVDriver`]).
+    // glue: standalone TikvStore wrapper over a pre-connected TransactionClient
     pub fn new(client: Arc<TransactionClient>, pool: Option<ExecPool>) -> Result<TikvStore, Error> {
         Self::new_with_safe_point(client, pool, Arc::new(SafePointCache::new()))
     }
@@ -66,6 +438,18 @@ impl TikvStore {
         pool: Option<ExecPool>,
         safe_point: Arc<SafePointCache>,
     ) -> Result<TikvStore, Error> {
+        Self::build_internal(client, pool, safe_point, None, None, true)
+    }
+
+    // glue: unified constructor shared by new_with_safe_point and TiKVDriver::open_with_options
+    fn build_internal(
+        client: Arc<TransactionClient>,
+        pool: Option<ExecPool>,
+        safe_point: Arc<SafePointCache>,
+        etcd_addrs: Option<Vec<String>>,
+        tls_config: Option<TlsConfig>,
+        enable_gc: bool,
+    ) -> Result<TikvStore, Error> {
         let copr = ClientRustStore::with_safe_point(client.clone(), safe_point.clone())?;
         Ok(TikvStore {
             kv_store: KVStore::new_with_safe_point(client, safe_point),
@@ -73,7 +457,17 @@ impl TikvStore {
             codec: Codec {
                 api_version: kvrpcpb::ApiVersion::V1,
             },
+            etcd_addrs,
+            tls_config,
+            enable_gc,
+            pd_members_fetcher: default_pd_members_fetcher(),
         })
+    }
+
+    /// Whether `disableGC=false` (GC enabled on the cluster URI).
+    // glue: accessor for enableGC parsed by TiKVDriver
+    pub fn enable_gc(&self) -> bool {
+        self.enable_gc
     }
 
     /// The shared GC safe point cache of this store.
@@ -82,16 +476,62 @@ impl TikvStore {
         self.kv_store.safe_point_cache()
     }
 
-    /// Name gets the name of the storage engine
+    /// Name gets the name of the storage engine.
     // go: tikvStore.Name L1
     pub fn name(&self) -> String {
         "TiKV".to_owned()
     }
 
-    /// Describe returns of brief introduction of the storage
+    /// Describe returns a brief introduction of the storage.
     // go: tikvStore.Describe L1
     pub fn describe(&self) -> String {
         "TiKV is a distributed transactional key-value database".to_owned()
+    }
+
+    /// EtcdAddrs returns etcd server addresses discovered from PD `GetMembers`.
+    // go: tikvStore.EtcdAddrs L2 (queries PD GetMembers via tonic with 5000ms Backoffer retry)
+    pub async fn etcd_addrs(&self) -> Result<Vec<String>, Error> {
+        let Some(addrs) = &self.etcd_addrs else {
+            return Ok(Vec::new());
+        };
+        let ctx = Context::background();
+        let mut bo = backoff::new_backoffer(&ctx, GET_ALL_MEMBERS_BACKOFF);
+        loop {
+            match (self.pd_members_fetcher)(addrs, self.tls_config.as_ref()).await {
+                Ok(members) => {
+                    let mut out = Vec::new();
+                    for member in members {
+                        if let Some(first_url) = member.client_urls.first() {
+                            match url::parse(first_url) {
+                                Ok(u) => {
+                                    out.push(String::from_utf8_lossy(&u.host).into_owned());
+                                }
+                                Err(err_msg) => {
+                                    let err = errors::new(err_msg);
+                                    tidb_base::log_error!(
+                                        "fail to parse client url from pd members",
+                                        "client_url" => first_url.as_str(),
+                                        "error" => &err,
+                                    );
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+                Err(err) => {
+                    let retry_err = tikv_client::Error::StringError(err.to_string());
+                    bo.backoff(BackoffType::RegionMiss, retry_err).await?;
+                }
+            }
+        }
+    }
+
+    /// TLSConfig returns the TLS material used to connect to etcd.
+    // go: tikvStore.TLSConfig L2 (returns pure-Rust TlsConfig converted in etcd.rs)
+    pub fn tls_config(&self) -> Option<TlsConfig> {
+        self.tls_config.clone()
     }
 
     // go: tikvStore.GetClient L1
@@ -99,9 +539,8 @@ impl TikvStore {
         self.copr_store.get_client()
     }
 
-    /// GetSnapshot gets a snapshot that is able to read any data which data is <= ver.
-    /// if ver is MaxVersion or > current max committed version, we will use current version
-    /// for this snapshot.
+    /// GetSnapshot gets a snapshot that is able to read any data whose commit TS <= ver.
+    /// If ver is MaxVersion or > current max committed version, uses the latest committed version.
     // go: tikvStore.GetSnapshot L1
     pub fn get_snapshot(&self, ver: Version) -> Arc<dyn Snapshot> {
         Arc::new(txn::snapshot::new_snapshot(
@@ -127,9 +566,13 @@ impl TikvStore {
     pub fn kv_store(&self) -> &Arc<KVStore> {
         &self.kv_store
     }
-}
 
-impl TikvStore {
+    /// The underlying [`TransactionClient`] (zero-copy sharing with `poc-kv`).
+    // glue: accessor of the underlying client-rust TransactionClient
+    pub fn client(&self) -> &Arc<TransactionClient> {
+        self.kv_store.client()
+    }
+
     /// Begin a global transaction.
     // go: tikvStore.Begin L1
     pub async fn begin(&self, opts: &[TxnOption]) -> Result<Box<dyn Transaction>, Error> {
@@ -144,6 +587,16 @@ impl TikvStore {
         Ok(Box::new(txn::txn_driver::new_tikv_txn(txn)))
     }
 
+    /// Close unregisters the store from `MC` and stops background liveness / cache loops.
+    // go: tikvStore.Close L2 (no GCWorker or separate etcd client owned by TikvStore; stops liveness & background loops)
+    pub fn close(&self) -> Result<(), Error> {
+        MC.lock().remove(&self.uuid());
+        self.kv_store.set_low_resolution_ts_refresh_enabled(false);
+        self.kv_store.set_safe_ts_refresh_enabled(false);
+        self.kv_store.client().shutdown_liveness();
+        Ok(())
+    }
+
     /// GetOracle gets a timestamp oracle client.
     // glue: dispatch (client-go KVStore.GetOracle, promoted through the embedding)
     pub fn get_oracle(&self) -> PdOracle {
@@ -156,55 +609,413 @@ impl Storage for TikvStore {
     fn begin<'a>(&'a self, opts: &'a [TxnOption]) -> KvFuture<'a, Box<dyn Transaction>> {
         Box::pin(TikvStore::begin(self, opts))
     }
+
     // glue: dispatch (Go tikvStore.GetSnapshot)
     fn get_snapshot(&self, ver: Version) -> Arc<dyn Snapshot> {
         TikvStore::get_snapshot(self, ver)
     }
+
     // glue: dispatch (Go tikvStore.GetClient)
     fn get_client(&self) -> Arc<dyn Client> {
         Arc::new(TikvStore::get_client(self))
     }
-    /// Go's `Close` closes the coprocessor store, the client-go store (PD client, region
-    /// cache, TSO), etcd and the GC worker. The client-rust client here is shared with the
-    /// PoC's reads and is released when its last handle drops; there is no etcd or GC worker
-    /// (the driver's `Open`, part 2). Nothing on the new stack closes the store.
-    // go: tikvStore.Close L2 (the client-rust client is shared with the PoC and released on drop; no etcd or GC worker)
+
+    // glue: dispatch (Go tikvStore.Close)
     fn close(&self) -> Result<(), Error> {
-        Ok(())
+        TikvStore::close(self)
     }
-    /// client-go's `UUID()` is `tikv-<cluster id>`; client-rust does not expose the cluster
-    /// ID. Nothing on the read path calls it. The trait returns a `String`, so the boundary is
-    /// a panic carrying the `blocked` text: the connection loop catches it as Go's
-    /// `clientConn.Run` does (1105 to the client, the connection closed; `tidb-mysql-protocol`
-    /// `conn.rs`), it never reaches the router as a fallback.
-    // glue: client-go KVStore.UUID (promoted) needs the PD cluster ID, blocked-by:D07.1 (client-rust does not expose it)
+
+    // glue: dispatch (Go KVStore.UUID, tikv_driver.go:181 `tikv-<cluster_id>`)
     fn uuid(&self) -> String {
-        panic!(
-            "{}",
-            tidb_base::blocked::blocked("D07.1", "the store UUID (the PD cluster ID)")
-        )
+        format!("tikv-{}", self.kv_store.cluster_id())
     }
+
     // glue: dispatch (Go tikvStore.CurrentVersion)
     fn current_version<'a>(&'a self, txn_scope: &'a str) -> KvFuture<'a, Version> {
         Box::pin(TikvStore::current_version(self, txn_scope))
     }
+
     // glue: dispatch (Go tikvStore.Name)
     fn name(&self) -> String {
         TikvStore::name(self)
     }
+
     // glue: dispatch (Go tikvStore.Describe)
     fn describe(&self) -> String {
         TikvStore::describe(self)
     }
-    /// client-go keeps the minimal safe ts of each store, refreshed in the background
-    /// (`updateSafeTS`); client-rust has none. Only stale reads ask, and those never reach
-    /// the new stack (VS1 plan §4.3 step 0). As for `uuid`, the trait returns a value, so the
-    /// boundary is a panic that the connection loop turns into 1105 and a closed connection.
-    // glue: client-go KVStore.GetMinSafeTS (promoted) needs the stores' safe ts, blocked-by:D07.1 (part 2)
-    fn get_min_safe_ts(&self, _txn_scope: &str) -> u64 {
-        panic!(
-            "{}",
-            tidb_base::blocked::blocked("D07.1", "the minimal safe ts of the stores (stale read)")
+
+    // glue: dispatch (Go KVStore.GetMinSafeTS via CR-PR3 SafeTsCache)
+    fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+        self.kv_store.get_min_safe_ts(txn_scope)
+    }
+
+    // glue: N0 dependency inversion exposing Oracle from TikvStore
+    fn get_oracle(&self) -> Option<Arc<dyn Oracle>> {
+        Some(Arc::new(TikvStore::get_oracle(self)))
+    }
+
+    // glue: N0 dependency inversion exposing MvccStorage from TikvStore
+    fn mvcc_storage(&self) -> Option<&dyn MvccStorage> {
+        Some(self)
+    }
+
+    // glue: N0 dependency inversion exposing EtcdBackend from TikvStore
+    fn as_etcd_backend(&self) -> Option<&dyn EtcdBackend> {
+        Some(self)
+    }
+
+    // glue: downcasts Arc<dyn Storage> back to Arc<TikvStore>
+    fn into_any_arc(self: Arc<Self>) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(self)
+    }
+}
+
+impl EtcdBackend for TikvStore {
+    // glue: dispatch (Go tikvStore.EtcdAddrs)
+    fn etcd_addrs<'a>(&'a self) -> KvFuture<'a, Vec<String>> {
+        Box::pin(TikvStore::etcd_addrs(self))
+    }
+
+    // glue: dispatch (Go tikvStore.TLSConfig)
+    fn tls_config(&self) -> Option<TlsConfig> {
+        TikvStore::tls_config(self)
+    }
+}
+
+impl MvccStorage for TikvStore {
+    // glue: delegates tidb_kv::kv::MvccStorage to store/helper Helper.GetMvccByEncodedKeyWithTS
+    fn get_mvcc_by_encoded_key_with_ts<'a>(
+        &'a self,
+        encoded_key: &'a [u8],
+        start_ts: u64,
+    ) -> KvFuture<'a, MvccInfo> {
+        Box::pin(async move {
+            let resp = helper::new_helper(self)
+                .get_mvcc_by_encoded_key_with_ts(encoded_key, start_ts)
+                .await?;
+            Ok(helper::project_mvcc_info(resp.info.unwrap_or_default()))
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_REDACT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context as TaskContext, Poll};
+    use std::time::Instant;
+
+    use bytes::{BufMut, Bytes, BytesMut};
+    use http_body_util::BodyExt as _;
+    use hyper::body::{Frame, Incoming, SizeHint};
+    use hyper::header::{CONTENT_TYPE, HeaderValue};
+    use hyper::service::service_fn;
+    use hyper::{HeaderMap, Request, Response, StatusCode};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto;
+    use prost::Message as _;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// Serializes tests that exercise the global `MC` cache by cluster ID.
+    static TEST_MC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[derive(Default)]
+    struct TestBody {
+        chunks: Vec<Bytes>,
+        trailers: Option<HeaderMap>,
+    }
+
+    impl hyper::body::Body for TestBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            let this = self.get_mut();
+            if !this.chunks.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(this.chunks.remove(0)))));
+            }
+            Poll::Ready(this.trailers.take().map(|h| Ok(Frame::trailers(h))))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.chunks.is_empty() && self.trailers.is_none()
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            let len: usize = self.chunks.iter().map(Bytes::len).sum();
+            let mut hint = SizeHint::new();
+            hint.set_lower(len as u64);
+            hint
+        }
+    }
+
+    fn frame_msg(msg: &[u8]) -> Bytes {
+        let mut out = BytesMut::with_capacity(5 + msg.len());
+        out.put_u8(0);
+        out.put_u32(msg.len() as u32);
+        out.put_slice(msg);
+        out.freeze()
+    }
+
+    #[test]
+    fn parse_path_and_tls_validation_match_go() {
+        let (addrs, disable_gc, ks) =
+            parse_path("tikv://127.0.0.1:2379,127.0.0.2:2379?cluster=1&disableGC=false").unwrap();
+        assert_eq!(addrs, vec!["127.0.0.1:2379", "127.0.0.2:2379"]);
+        assert!(!disable_gc);
+        assert!(ks.is_empty());
+
+        let (addrs, disable_gc, ks) =
+            parse_path("TIKV://10.0.0.1:2379?disableGC=TRUE&keyspaceName=tenant_a").unwrap();
+        assert_eq!(addrs, vec!["10.0.0.1:2379"]);
+        assert!(disable_gc);
+        assert_eq!(ks, "tenant_a");
+
+        let err = parse_path("tikv://127.0.0.1:2379?disableGC=maybe").unwrap_err();
+        assert_eq!(err.to_string(), "disableGC flag should be true/false");
+
+        let err = parse_path("mysql://127.0.0.1:4000").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Uri scheme expected [tikv] but found [mysql]"
+        );
+
+        assert!(
+            security_to_tls_config(&TikvSecurity::default())
+                .unwrap()
+                .is_none()
+        );
+
+        let missing = TikvSecurity {
+            cluster_ssl_ca: "/nonexistent/ca.pem".to_owned(),
+            ..Default::default()
+        };
+        let err = security_to_tls_config(&missing).unwrap_err();
+        assert!(
+            err.to_string().contains("could not read ca certificate"),
+            "{err}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("tidb-store-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_ca = dir.join("bad-ca.pem");
+        std::fs::write(&bad_ca, b"not pem").unwrap();
+        let err = security_to_tls_config(&TikvSecurity {
+            cluster_ssl_ca: bad_ca.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "failed to append ca certs");
+
+        let good_ca = dir.join("ca.pem");
+        let good_cert = dir.join("cert.pem");
+        let good_key = dir.join("key.pem");
+        std::fs::write(
+            &good_ca,
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
         )
+        .unwrap();
+        std::fs::write(
+            &good_cert,
+            b"-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &good_key,
+            b"-----BEGIN PRIVATE KEY-----\nCCCC\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+
+        let err = security_to_tls_config(&TikvSecurity {
+            cluster_ssl_ca: good_ca.to_string_lossy().into_owned(),
+            cluster_ssl_cert: "/nonexistent/cert.pem".to_owned(),
+            cluster_ssl_key: good_key.to_string_lossy().into_owned(),
+            cluster_verify_cn: None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("could not load client key pair"),
+            "{err}"
+        );
+
+        let tls = security_to_tls_config(&TikvSecurity {
+            cluster_ssl_ca: good_ca.to_string_lossy().into_owned(),
+            cluster_ssl_cert: good_cert.to_string_lossy().into_owned(),
+            cluster_ssl_key: good_key.to_string_lossy().into_owned(),
+            cluster_verify_cn: Some(vec!["pd-node".to_owned()]),
+        })
+        .unwrap()
+        .expect("tls configured");
+        assert_eq!(tls.verify_cn, vec!["pd-node"]);
+        assert!(tls.cert_and_key_pem.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_with_options_rejects_non_empty_keyspace_and_preserves_custom_security() {
+        let driver = TiKVDriver::new().with_options([with_security(TikvSecurity {
+            cluster_ssl_ca: "/nonexistent/custom-ca.pem".to_owned(),
+            ..Default::default()
+        })]);
+        let err = driver
+            .open_with_options("tikv://127.0.0.1:2379?keyspaceName=tenant_x", Vec::new())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("keyspace"), "{err}");
+
+        // Overridden driver security is preserved when open(path) runs setDefaultAndOptions.
+        let err = driver.open("tikv://127.0.0.1:2379").await.err().unwrap();
+        assert!(
+            err.to_string().contains("could not read ca certificate"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn etcd_addrs_parses_members_and_retries_backoff() {
+        let _guard = TEST_MC_LOCK.lock().await;
+        // Exercise `backoff` & URL parsing without real sockets by constructing a client against
+        // a mock gRPC PD server.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pd_addr = listener.local_addr().unwrap().to_string();
+        let pd_addr_srv = pd_addr.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let io = TokioIo::new(stream);
+                let pd_addr_srv = pd_addr_srv.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let pd_addr_srv = pd_addr_srv.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let _ = req.into_body().collect().await;
+                            let body = if path == "/pdpb.PD/GetMembers" {
+                                let m = pdpb::Member {
+                                    member_id: 1,
+                                    client_urls: vec![format!("http://{pd_addr_srv}")],
+                                    ..Default::default()
+                                };
+                                pdpb::GetMembersResponse {
+                                    header: Some(pdpb::ResponseHeader {
+                                        cluster_id: 777_001,
+                                        ..Default::default()
+                                    }),
+                                    members: vec![m.clone()],
+                                    leader: Some(m),
+                                    ..Default::default()
+                                }
+                                .encode_to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                            let mut resp = Response::new(TestBody {
+                                chunks: vec![frame_msg(&body)],
+                                trailers: Some(trailers),
+                            });
+                            *resp.status_mut() = StatusCode::OK;
+                            resp.headers_mut()
+                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = auto::Builder::new(TokioExecutor::new())
+                        .http2_only()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let uri = format!("tikv://{pd_addr}?disableGC=true");
+        let driver = TiKVDriver::new().with_options([
+            with_control_handle(tokio::runtime::Handle::current()),
+            with_tikv_connections(2),
+            with_shared_safe_point(Arc::new(SafePointCache::new())),
+        ]);
+
+        let s1 = driver.open(&uri).await.unwrap();
+        assert_eq!(s1.uuid(), "tikv-777001");
+        let s2 = driver.open(&uri).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&s1, &s2),
+            "MC cache should reuse same cluster store"
+        );
+
+        let ebd = s1.as_etcd_backend().expect("TikvStore exposes EtcdBackend");
+        let discovered = ebd.etcd_addrs().await.unwrap();
+        assert_eq!(discovered, vec![pd_addr.clone()]);
+        assert!(ebd.tls_config().is_none());
+
+        s1.close().unwrap();
+        let s3 = driver.open(&uri).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&s1, &s3),
+            "close must remove entry from MC cache"
+        );
+        s3.close().unwrap();
+
+        // Now verify `TikvStore::etcd_addrs` retry + malformed URL error logging.
+        let client = TransactionClient::new_with_config(
+            vec![pd_addr.clone()],
+            tikv_client::Config::default(),
+        )
+        .await
+        .unwrap();
+        let sp = Arc::new(SafePointCache::new());
+        sp.update(0, Instant::now());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let mut custom_store = TikvStore::build_internal(
+            Arc::new(client),
+            None,
+            sp,
+            Some(vec![pd_addr.clone()]),
+            None,
+            true,
+        )
+        .unwrap();
+        custom_store.pd_members_fetcher = Arc::new(move |_, _| {
+            let n = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if n == 1 {
+                    return Err(errors::new("transient pd error"));
+                }
+                Ok(vec![pdpb::Member {
+                    client_urls: vec!["http://127.0.0.1:2379".to_owned()],
+                    ..Default::default()
+                }])
+            })
+        });
+        assert_eq!(
+            custom_store.etcd_addrs().await.unwrap(),
+            vec!["127.0.0.1:2379"]
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        custom_store.pd_members_fetcher = Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(vec![pdpb::Member {
+                    client_urls: vec!["http://[::1".to_owned()],
+                    ..Default::default()
+                }])
+            })
+        });
+        assert!(custom_store.etcd_addrs().await.is_err());
+        custom_store.close().unwrap();
+
+        srv.abort();
     }
 }
