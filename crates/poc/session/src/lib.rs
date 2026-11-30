@@ -2272,6 +2272,23 @@ fn params_to_literals(params: Vec<Param>) -> Result<Vec<Literal>, SqlError> {
         .collect()
 }
 
+impl Session {
+    /// Executes a binary-protocol prepared statement using raw `BinaryParam` values when the
+    /// router is disabled (`--new-stack=off`), evaluating parameters after `reset_warnings`
+    /// with the current statement's `TypeContext` to preserve truncation warnings.
+    pub(crate) async fn execute_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> Result<Response, SqlError> {
+        router::trace::record(self.state.connection_id, "poc", "new_stack_off");
+        let r = self.state.execute_inner_binary(stmt_id, params).await;
+        self.state.finish_off_execute(&r);
+        self.state.stmt.failed = r.is_err();
+        r
+    }
+}
+
 impl SessionHandler for Session {
     async fn query(&mut self, sql: &str) -> Result<Response, SqlError> {
         let r = match RouterGuard::take(&mut self.router) {
@@ -2315,12 +2332,7 @@ impl SessionHandler for Session {
             None => {
                 router::trace::record(self.state.connection_id, "poc", "new_stack_off");
                 let r = self.state.execute_inner(stmt_id, params).await;
-                self.state.prev_stmt = if self.state.stmt.show_warnings {
-                    router::LastStmtInfo::from_poc_show_warnings(&self.state.prev_stmt, &r)
-                } else {
-                    let is_select = self.state.stmt.stmt_type == Some(StmtType::Select);
-                    router::LastStmtInfo::from_poc_stmt(&self.state.prev_stmt, &r, is_select)
-                };
+                self.state.finish_off_execute(&r);
                 r
             }
             Some(mut router) => router.execute(&mut self.state, stmt_id, params).await,
@@ -2836,11 +2848,60 @@ impl PocState {
             ..Default::default()
         })
     }
+}
 
-    async fn execute_inner(
+enum PocExecArgs {
+    Params(Vec<Param>),
+    Binary(Vec<tidb_expression::param::BinaryParam>),
+}
+
+fn eval_poc_binary_params(
+    vars: &tidb_sessionctx::variable::session::SessionVars,
+    stmt: &Statement,
+    bin_params: &[tidb_expression::param::BinaryParam],
+    warnings: &mut Vec<SQLWarn>,
+) -> Result<Vec<Literal>, SqlError> {
+    use tidb_base::contextutil::WarnHandlerExt as _;
+
+    let sql_mode = tidb_base::mysql::SQLMode(vars.sql_mode);
+    let loc = vars.location();
+    let mut flags = tidb_types::context::DefaultStmtFlags;
+    if matches!(stmt, Statement::Select(_)) {
+        flags = flags
+            .with_truncate_as_warning(true)
+            .with_ignore_zero_in_date(true)
+            .with_ignore_invalid_date_err(sql_mode.has_allow_invalid_dates_mode());
+    } else {
+        flags = flags
+            .with_ignore_truncate_err(true)
+            .with_ignore_zero_in_date(true)
+            .with_ignore_invalid_date_err(sql_mode.has_allow_invalid_dates_mode());
+    }
+    let check_mb4 = tidb_base::config::get_global_config()
+        .instance
+        .check_mb4_value_in_utf8
+        .load();
+    flags = flags
+        .with_skip_utf8_check(vars.skip_utf8_check)
+        .with_skip_sacii_check(vars.skip_ascii_check)
+        .with_skip_utf8mb4_check(!check_mb4)
+        .with_allow_negative_to_unsigned(true);
+    let handler = Arc::new(tidb_base::contextutil::new_static_warn_handler(0));
+    let warn_appender: tidb_types::context::WarnHandler = handler.clone();
+    let type_ctx = tidb_types::context::new_context(flags, loc, warn_appender);
+    let eval = tidb_expression::util::exec_binary_param(&type_ctx, bin_params);
+    warnings.extend(handler.get_warnings());
+    let consts = eval.map_err(|e| router::sql_error(&e))?;
+    let datums: Vec<tidb_types::datum::Datum> = consts.into_iter().map(|c| c.value).collect();
+    let poc_params = server_driver::datums_to_params(&datums)?;
+    params_to_literals(poc_params)
+}
+
+impl PocState {
+    async fn execute_inner_with(
         &mut self,
         stmt_id: u32,
-        params: Vec<Param>,
+        args: PocExecArgs,
     ) -> Result<Response, SqlError> {
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
@@ -2855,9 +2916,24 @@ impl PocState {
         let start = Instant::now();
         let ts = (needs_ts(&lowered) && !self.synced_mode() && !self.maybe_in_txn())
             .then(|| TsFuture::request(&self.shared.kv));
-        let params = params_to_literals(params)?;
+        let (pre_params, bin_params) = match args {
+            PocExecArgs::Params(p) => (Some(params_to_literals(p)?), None),
+            PocExecArgs::Binary(b) => (None, Some(b)),
+        };
         self.stmt.start(stmt_type(&lowered.stmt), start.elapsed());
         self.reset_warnings(&lowered.stmt);
+        let params = if let Some(params) = pre_params {
+            params
+        } else {
+            let mut eval_warns = Vec::new();
+            let bin = bin_params.expect("binary args present when pre_params is None");
+            let eval = {
+                let vars = self.default_vars()?;
+                eval_poc_binary_params(vars, &lowered.stmt, &bin, &mut eval_warns)
+            };
+            self.warnings.extend(eval_warns);
+            eval?
+        };
         // Go's `GetPlanFromPlanCache` warns `skip prepared plan-cache: <reason>` on every
         // EXECUTE of a statement prepared as uncacheable (#512).
         self.warnings.extend(plan_cache::execute_warnings(&reason));
@@ -2865,6 +2941,33 @@ impl PocState {
         tidb_metrics::plan_cache_miss_prepared();
         self.timer.mark(Phase::Parse);
         self.run(&lowered, &params, ts).await
+    }
+
+    async fn execute_inner(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<Param>,
+    ) -> Result<Response, SqlError> {
+        self.execute_inner_with(stmt_id, PocExecArgs::Params(params))
+            .await
+    }
+
+    async fn execute_inner_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> Result<Response, SqlError> {
+        self.execute_inner_with(stmt_id, PocExecArgs::Binary(params))
+            .await
+    }
+
+    fn finish_off_execute(&mut self, r: &Result<Response, SqlError>) {
+        self.prev_stmt = if self.stmt.show_warnings {
+            router::LastStmtInfo::from_poc_show_warnings(&self.prev_stmt, r)
+        } else {
+            let is_select = self.stmt.stmt_type == Some(StmtType::Select);
+            router::LastStmtInfo::from_poc_stmt(&self.prev_stmt, r, is_select)
+        };
     }
 
     async fn use_db_inner(&mut self, db: &str) -> Result<(), SqlError> {
@@ -2958,6 +3061,14 @@ impl router::PocEngine for PocState {
         params: Vec<Param>,
     ) -> router::BoxFut<'_, Result<Response, SqlError>> {
         Box::pin(self.execute_inner(stmt_id, params))
+    }
+
+    fn execute_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> router::BoxFut<'_, Result<Response, SqlError>> {
+        Box::pin(self.execute_inner_binary(stmt_id, params))
     }
 
     fn close(&mut self, stmt_id: u32) {
@@ -5355,5 +5466,36 @@ mod kill_and_guard_tests {
             "8176 from SqlKiller must carry real conn_id, got: {killer_8176}"
         );
         ctrl.killer.reset();
+    }
+
+    #[test]
+    fn eval_poc_binary_params_uses_stmt_type_ctx_for_truncation_warnings() {
+        let s = tidb_session::Session::new(
+            tidb_session::Dialect::MySQL,
+            Box::new(router::newstack::ClusterGlobals::compiled_defaults()),
+        );
+        let bin = vec![tidb_expression::param::BinaryParam {
+            tp: tidb_base::mysql::TypeNewDecimal,
+            is_unsigned: false,
+            is_null: false,
+            val: format!("0.{}", "1".repeat(90)).into_bytes(),
+        }];
+
+        // SELECT enables `truncate_as_warning`, so over-precise NEWDECIMAL records WarnDataTruncated.
+        let select_stmt = tidb_sql::parse_and_lower("SELECT ?").unwrap().stmt;
+        let mut select_warns = Vec::new();
+        let lits = eval_poc_binary_params(s.vars(), &select_stmt, &bin, &mut select_warns).unwrap();
+        assert_eq!(lits.len(), 1);
+        assert_eq!(select_warns.len(), 1);
+        assert_eq!(
+            select_warns[0].err.code(),
+            tidb_base::mysql::WarnDataTruncated as isize
+        );
+
+        // Non-SELECT (SET) enables `ignore_truncate_err`, dropping the truncation warning.
+        let set_stmt = tidb_sql::parse_and_lower("SET @x = ?").unwrap().stmt;
+        let mut set_warns = Vec::new();
+        let _ = eval_poc_binary_params(s.vars(), &set_stmt, &bin, &mut set_warns).unwrap();
+        assert!(set_warns.is_empty());
     }
 }

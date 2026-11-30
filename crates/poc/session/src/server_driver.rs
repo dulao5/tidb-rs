@@ -8,6 +8,7 @@
 //! `tidb_mysql_protocol::ResultSet` in [`MaterializedResultSet`].
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -19,9 +20,10 @@ use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
 use tidb_base::mysql::{self, SQLMode};
 use tidb_base::tls::{TlsConnectionState, tls_cipher_to_string};
 use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
+use tidb_expression::param::BinaryParam;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_mysql_protocol::{
-    ColumnDef, ColumnType, ConnectionInfo, OkInfo, Response, ResultSet as PocResultSet,
+    ColumnDef, ColumnType, ConnectionInfo, OkInfo, Param, Response, ResultSet as PocResultSet,
     SessionHandler as _, SqlError, Value,
 };
 use tidb_parser::ParseOptions;
@@ -30,17 +32,22 @@ use tidb_parser::types::FieldType;
 use tidb_privilege::UserPrivileges;
 use tidb_runtime::cancel::KillCancel;
 use tidb_server::column::Info;
-use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet as ServerResultSet};
+use tidb_server::cursor::{CursorResultSet, CursorRowContainer};
+use tidb_server::driver::{
+    IDriver, PreparedStatement, QueryCtx, QueryStmt, ResultSet as ServerResultSet,
+};
+use tidb_server::driver_tidb::PreparedStmtCore;
 use tidb_server::resultset::ResultSet as TiDBResultSet;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::tidb_defs::DefMaxAllowedPacket;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
+use tidb_types::datum::{self, Datum};
 use tidb_types::enum_type::Enum;
 use tidb_types::mydecimal::MyDecimal;
 use tidb_types::set_type::Set;
 
-use crate::router::StreamingOutcome;
 use crate::router::newstack::ClearGuards;
+use crate::router::{Engine, StreamingOutcome};
 use crate::{Factory, RouterGuard, Session};
 
 const MATERIALIZED_BATCH_SIZE: usize = 1024;
@@ -335,10 +342,6 @@ impl ServerResultSet for MaterializedResultSet {
     fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
         Ok(self.field_types.clone())
     }
-
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(false)
-    }
 }
 
 /// Streaming [`ServerResultSet`] wrapper over the new stack's [`TiDBResultSet`] that finalizes
@@ -400,8 +403,212 @@ impl ServerResultSet for StreamingNewStackResultSet {
         ServerResultSet::field_types(&mut self.inner, ctx)
     }
 
-    fn try_detach(&mut self, ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        ServerResultSet::try_detach(&mut self.inner, ctx)
+    fn on_fetch_returned(&mut self) {
+        ServerResultSet::on_fetch_returned(&mut self.inner);
+    }
+}
+
+/// Converts evaluated `tidb_types::datum::Datum` binary parameters into PoC
+/// [`tidb_mysql_protocol::Param`] values when a prepared statement runs on `PocState`
+/// (`--new-stack=off`, `Owner::Poc`, or fallback from `Owner::Both`).
+pub(crate) fn datums_to_params(datums: &[Datum]) -> Result<Vec<Param>, SqlError> {
+    datums
+        .iter()
+        .map(|d| {
+            Ok(match d.kind() {
+                datum::KindNull => Param::null(),
+                datum::KindInt64 => Param {
+                    ty: ColumnType::LongLong,
+                    unsigned: false,
+                    value: Value::Int(d.get_int64()),
+                },
+                datum::KindUint64 => Param {
+                    ty: ColumnType::LongLong,
+                    unsigned: true,
+                    value: Value::UInt(d.get_uint64()),
+                },
+                datum::KindFloat32 => Param {
+                    ty: ColumnType::Float,
+                    unsigned: false,
+                    value: Value::Float(d.get_float32()),
+                },
+                datum::KindFloat64 => Param {
+                    ty: ColumnType::Double,
+                    unsigned: false,
+                    value: Value::Double(d.get_float64()),
+                },
+                datum::KindMysqlDecimal => Param {
+                    ty: ColumnType::NewDecimal,
+                    unsigned: false,
+                    value: Value::Decimal(
+                        String::from_utf8_lossy(&d.get_mysql_decimal().to_string()).into_owned(),
+                    ),
+                },
+                datum::KindString => Param {
+                    ty: ColumnType::VarString,
+                    unsigned: false,
+                    value: Value::Bytes(d.get_string().to_vec()),
+                },
+                datum::KindBytes => Param {
+                    ty: ColumnType::Blob,
+                    unsigned: false,
+                    value: Value::Bytes(d.get_bytes().to_vec()),
+                },
+                datum::KindMysqlTime => {
+                    let t = d.get_mysql_time();
+                    Param {
+                        ty: ColumnType::Datetime,
+                        unsigned: false,
+                        value: Value::DateTime(tidb_mysql_protocol::DateTime {
+                            year: u16::try_from(t.year()).unwrap_or(0),
+                            month: u8::try_from(t.month()).unwrap_or(0),
+                            day: u8::try_from(t.day()).unwrap_or(0),
+                            hour: u8::try_from(t.hour()).unwrap_or(0),
+                            minute: u8::try_from(t.minute()).unwrap_or(0),
+                            second: u8::try_from(t.second()).unwrap_or(0),
+                            microsecond: u32::try_from(t.microsecond()).unwrap_or(0),
+                        }),
+                    }
+                }
+                datum::KindMysqlDuration => {
+                    let dur = d.get_mysql_duration();
+                    Param {
+                        ty: ColumnType::Duration,
+                        unsigned: false,
+                        value: Value::Time(tidb_mysql_protocol::Duration {
+                            negative: dur.duration < 0,
+                            hours: u32::try_from(dur.hour()).unwrap_or(0),
+                            minutes: u8::try_from(dur.minute()).unwrap_or(0),
+                            seconds: u8::try_from(dur.second()).unwrap_or(0),
+                            microseconds: u32::try_from(dur.micro_second()).unwrap_or(0),
+                        }),
+                    }
+                }
+                _ => {
+                    return Err(SqlError::unknown("unexpected datum parameter kind"));
+                }
+            })
+        })
+        .collect()
+}
+
+/// Binary-protocol prepared statement owned by [`PocSessionCtx`], delegating long-data / cursor
+/// state to [`PreparedStmtCore`] and executing through the single underlying [`Session`].
+struct PocPreparedStatement {
+    core: PreparedStmtCore,
+    new_id: Option<u32>,
+}
+
+impl PocPreparedStatement {
+    fn new(id: u32, num_params: usize, sql: String, new_id: Option<u32>) -> Self {
+        Self {
+            core: PreparedStmtCore::new(id, num_params, sql),
+            new_id,
+        }
+    }
+}
+
+#[async_trait]
+impl PreparedStatement for PocPreparedStatement {
+    fn id(&self) -> u32 {
+        self.core.id()
+    }
+
+    async fn execute(
+        &mut self,
+        ctx: &mut dyn QueryCtx,
+        args: Vec<BinaryParam>,
+    ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+        let stmt_id = self.core.id();
+        let stmt_sql = self.core.sql().to_owned();
+        let poc_ctx = ctx
+            .as_any_mut()
+            .downcast_mut::<PocSessionCtx>()
+            .ok_or_else(|| tidb_base::errors::new("PocPreparedStatement requires PocSessionCtx"))?;
+        poc_ctx
+            .execute_prepared_stmt_ctx(stmt_id, &stmt_sql, args)
+            .await
+    }
+
+    fn append_param(
+        &mut self,
+        ctx: &dyn QueryCtx,
+        param_id: usize,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.core.append_param(ctx, param_id, data)
+    }
+
+    fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+        self.core.check_long_data_size(ctx)
+    }
+
+    fn num_params(&self) -> usize {
+        self.core.num_params()
+    }
+
+    fn bound_params(&self) -> &[Option<Vec<u8>>] {
+        self.core.bound_params()
+    }
+
+    fn set_params_type(&mut self, params_type: Vec<u8>) {
+        self.core.set_params_type(params_type);
+    }
+
+    fn get_params_type(&self) -> &[u8] {
+        self.core.get_params_type()
+    }
+
+    fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>) {
+        self.core.store_result_set(rs);
+    }
+
+    fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
+        self.core.get_result_set()
+    }
+
+    fn take_result_set(&mut self) -> Option<Box<dyn CursorResultSet>> {
+        self.core.take_result_set()
+    }
+
+    async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.core.reset(ctx).await?;
+        if let Some(poc_ctx) = ctx.as_any_mut().downcast_mut::<PocSessionCtx>() {
+            poc_ctx.session.reset_stmt(self.core.id());
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.core.reset(ctx).await?;
+        if let Some(poc_ctx) = ctx.as_any_mut().downcast_mut::<PocSessionCtx>() {
+            poc_ctx.session.close(self.core.id());
+        }
+        Ok(())
+    }
+
+    fn get_cursor_active(&self) -> bool {
+        self.core.get_cursor_active()
+    }
+
+    fn set_cursor_active(&mut self, active: bool) {
+        self.core.set_cursor_active(active);
+    }
+
+    fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>) {
+        self.core.store_row_container(container);
+    }
+
+    fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>> {
+        self.core.get_row_container()
+    }
+
+    fn sql(&self) -> &str {
+        self.core.sql()
+    }
+
+    fn cache_stmt_id(&self) -> Option<u32> {
+        self.new_id
     }
 }
 
@@ -463,6 +670,9 @@ impl IDriver for PocDriver {
 /// inside `Session::router`'s `NewSession.ctx` (`TiDBContext`) — never a second session.
 pub struct PocSessionCtx {
     session: Session,
+    stmts: HashMap<u32, Box<dyn PreparedStatement>>,
+    next_stmt_id: u32,
+    fallback_status_flags: u16,
     last_ok: OkInfo,
     last_was_new_stack: bool,
     last_parse_duration: Duration,
@@ -481,6 +691,9 @@ impl PocSessionCtx {
     pub fn new_with_tls(session: Session, tls_state: Option<Arc<TlsConnectionState>>) -> Self {
         Self {
             session,
+            stmts: HashMap::new(),
+            next_stmt_id: 1,
+            fallback_status_flags: 0,
             last_ok: OkInfo::default(),
             last_was_new_stack: false,
             last_parse_duration: Duration::ZERO,
@@ -506,12 +719,91 @@ impl PocSessionCtx {
             router.finish_streaming_new(&mut self.session.state);
         }
     }
+
+    /// Borrows the active new-stack `Session` or, when `--new-stack=off`, the PoC's
+    /// `default_vars` session holding synced variables and trackers.
+    fn active_or_default_session(&self) -> Option<&tidb_session::Session> {
+        self.as_tidb_session()
+            .or(self.session.state.default_vars.as_deref())
+    }
+
+    /// Converts a PoC/router `Response` into `ClientConn`'s streaming `ResultSet` or `Ok(None)`.
+    fn response_to_server_result(
+        &mut self,
+        resp: Response,
+    ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+        match resp {
+            Response::Ok(ok) => {
+                self.last_ok = ok;
+                Ok(None)
+            }
+            Response::ResultSet(rs) => {
+                self.last_ok = OkInfo {
+                    warnings: rs.warnings,
+                    ..OkInfo::default()
+                };
+                Ok(Some(Box::new(MaterializedResultSet::new(rs))))
+            }
+            Response::Encoded(_) => Err(tidb_base::errors::new(
+                "unexpected pre-encoded Response::Encoded on PocSessionCtx fallback path",
+            )),
+        }
+    }
+
+    /// Executes a prepared statement through the single underlying `Session` (routing through
+    /// `Router` when `--new-stack=fallback|strict`, or directly through `PocState` when
+    /// `--new-stack=off`).
+    async fn execute_prepared_stmt_ctx(
+        &mut self,
+        stmt_id: u32,
+        stmt_sql: &str,
+        args: Vec<BinaryParam>,
+    ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+        self.session
+            .set_process_info_command(stmt_sql, mysql::ComStmtExecute);
+        let resp = if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
+            match router
+                .try_execute_prepared_streaming(&mut self.session.state, stmt_id, args)
+                .await
+            {
+                StreamingOutcome::ResultSet(rs, guards) => {
+                    self.last_was_new_stack = true;
+                    self.last_ok = OkInfo::default();
+                    return Ok(Some(Box::new(StreamingNewStackResultSet {
+                        inner: rs,
+                        router_finished: false,
+                        _guards: guards,
+                    })));
+                }
+                StreamingOutcome::Ok => {
+                    self.last_was_new_stack = true;
+                    self.last_ok = OkInfo::default();
+                    return Ok(None);
+                }
+                StreamingOutcome::Error(err) => {
+                    self.last_was_new_stack = true;
+                    return Err(err);
+                }
+                StreamingOutcome::Poc(r) => {
+                    self.last_was_new_stack = false;
+                    r.map_err(sql_error_to_base)?
+                }
+            }
+        } else {
+            self.last_was_new_stack = false;
+            self.session
+                .execute_binary(stmt_id, args)
+                .await
+                .map_err(sql_error_to_base)?
+        };
+        self.response_to_server_result(resp)
+    }
 }
 
 #[async_trait]
 impl QueryCtx for PocSessionCtx {
     fn status(&self) -> u16 {
-        self.session.status_flags()
+        self.session.status_flags() | self.fallback_status_flags
     }
 
     fn last_message(&self) -> String {
@@ -1045,31 +1337,23 @@ impl QueryCtx for PocSessionCtx {
                 .await
                 .map_err(sql_error_to_base)?
         };
-        match resp {
-            Response::Ok(ok) => {
-                self.last_ok = ok;
-                Ok(None)
-            }
-            Response::ResultSet(rs) => {
-                self.last_ok = OkInfo {
-                    warnings: rs.warnings,
-                    ..OkInfo::default()
-                };
-                Ok(Some(Box::new(MaterializedResultSet::new(rs))))
-            }
-            Response::Encoded(_) => Err(tidb_base::errors::new(
-                "unexpected pre-encoded Response::Encoded on PocSessionCtx fallback path",
-            )),
-        }
+        self.response_to_server_result(resp)
     }
 
     fn close(&mut self) -> Result<(), Error> {
+        // Drop all statement handles first so bound long data and cursor row containers
+        // release their trackers before Session::close().
+        self.stmts.clear();
+        self.session.state.stmts.clear();
         drop(self.session.state.txn.take());
         if let Some(router) = &mut self.session.router {
-            router.new_stack_mut().session_mut().close();
-        } else {
-            self.session.state.ctrl.process_info.store(None);
+            if let Some(tc) = router.new_stack_mut().tidb_ctx_mut() {
+                let _ = tc.close();
+            } else {
+                router.new_stack_mut().session_mut().close();
+            }
         }
+        self.session.state.ctrl.process_info.store(None);
         Ok(())
     }
 
@@ -1270,6 +1554,105 @@ impl QueryCtx for PocSessionCtx {
         ))
     }
 
+    async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        let mut stmt_id = self.next_stmt_id;
+        while self.stmts.contains_key(&stmt_id) {
+            stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+        }
+        self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+
+        let info = self
+            .session
+            .prepare(stmt_id, sql)
+            .await
+            .map_err(sql_error_to_base)?;
+        self.last_was_new_stack = self
+            .session
+            .router
+            .as_ref()
+            .is_some_and(|r| r.last_stmt().engine == Engine::New);
+        let new_id = self
+            .session
+            .router
+            .as_ref()
+            .and_then(|r| r.new_stack_stmt_id(stmt_id));
+
+        let param_count = usize::from(info.param_count);
+        let columns: Vec<Info> = info.columns.iter().map(column_def_to_info).collect();
+        let params: Vec<Info> = (0..param_count)
+            .map(|_| Info {
+                tp: mysql::TypeBlob,
+                ..Info::default()
+            })
+            .collect();
+        self.stmts.insert(
+            stmt_id,
+            Box::new(PocPreparedStatement::new(
+                stmt_id,
+                param_count,
+                sql.to_owned(),
+                new_id,
+            )),
+        );
+        Ok((stmt_id, columns, params))
+    }
+
+    fn get_statement(&self, stmt_id: u32) -> Option<&dyn PreparedStatement> {
+        self.stmts.get(&stmt_id).map(|s| s.as_ref())
+    }
+
+    fn take_statement(&mut self, stmt_id: u32) -> Option<Box<dyn PreparedStatement>> {
+        self.stmts.remove(&stmt_id)
+    }
+
+    fn put_statement(&mut self, stmt: Box<dyn PreparedStatement>) {
+        self.stmts.insert(stmt.id(), stmt);
+    }
+
+    fn set_status_flag(&mut self, flag: u16, on: bool) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().set_status_flag(flag, on);
+        } else if on {
+            self.fallback_status_flags |= flag;
+        } else {
+            self.fallback_status_flags &= !flag;
+        }
+    }
+
+    fn mem_tracker(&self) -> Option<Arc<tidb_memory::tracker::Tracker>> {
+        self.active_or_default_session()
+            .map(|se| Arc::clone(&se.vars().mem_root))
+    }
+
+    fn mem_quota_query(&self) -> i64 {
+        self.active_or_default_session()
+            .map_or(-1, |se| se.vars().mem_quota_query)
+    }
+
+    fn max_chunk_size(&self) -> usize {
+        self.active_or_default_session()
+            .map_or(1024, |se| se.vars().max_chunk_size.max(1) as usize)
+    }
+
+    fn prepare_for_stmt_fetch(&mut self) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            let vars = se.vars_mut();
+            vars.start_time = tidb_base::gostd::time::now();
+            vars.stmt_ctx().set_warnings(Vec::new());
+            vars.sys_error_count = 0;
+            vars.sys_warning_count = 0;
+        } else {
+            self.session.state.warnings.clear();
+            if let Some(se) = self.session.state.default_vars.as_deref_mut() {
+                let vars = se.vars_mut();
+                vars.start_time = tidb_base::gostd::time::now();
+                vars.stmt_ctx().set_warnings(Vec::new());
+                vars.sys_error_count = 0;
+                vars.sys_warning_count = 0;
+            }
+        }
+    }
+
     fn as_tidb_session(&self) -> Option<&tidb_session::Session> {
         self.session
             .router
@@ -1388,13 +1771,175 @@ mod tests {
             };
             Box::pin(async move { Ok(resp) })
         }
-        fn prepare(&mut self, _: u32, _: Lowered) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
-            Box::pin(async { Ok(PreparedInfo::default()) })
+        fn prepare(
+            &mut self,
+            _stmt_id: u32,
+            lowered: Lowered,
+        ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+            let info = match &lowered.stmt {
+                tidb_sql::Statement::Select(_) => PreparedInfo {
+                    param_count: u16::try_from(lowered.param_count).unwrap_or(0),
+                    columns: vec![ColumnDef {
+                        name: "?".to_owned(),
+                        org_name: String::new(),
+                        charset: mysql::BinaryDefaultCollationID as u16,
+                        column_length: 20,
+                        column_type: ColumnType::LongLong,
+                        flags: 128, // BINARY_FLAG matching TiDB integer result
+                        decimals: 0,
+                        ..ColumnDef::new("?", ColumnType::LongLong)
+                    }],
+                    ..Default::default()
+                },
+                _ => PreparedInfo {
+                    param_count: u16::try_from(lowered.param_count).unwrap_or(0),
+                    columns: vec![
+                        ColumnDef::new("id", ColumnType::LongLong),
+                        ColumnDef::new("label", ColumnType::VarString),
+                    ],
+                    ..Default::default()
+                },
+            };
+            Box::pin(async move { Ok(info) })
         }
-        fn execute(&mut self, _: u32, _: Vec<Param>) -> BoxFut<'_, Result<Response, SqlError>> {
-            Box::pin(async { Ok(Response::ok()) })
+        fn execute(
+            &mut self,
+            _stmt_id: u32,
+            params: Vec<Param>,
+        ) -> BoxFut<'_, Result<Response, SqlError>> {
+            self.poc_runs += 1;
+            let resp = if let Some(first) = params.first() {
+                let v = match first.value {
+                    Value::Int(i) => i,
+                    Value::UInt(u) => u as i64,
+                    _ => 42,
+                };
+                Response::ResultSet(PocResultSet {
+                    columns: vec![ColumnDef::new("?", ColumnType::LongLong)],
+                    rows: vec![vec![Value::Int(v)], vec![Value::Int(v + 1)]],
+                    warnings: 0,
+                })
+            } else {
+                Response::ResultSet(PocResultSet {
+                    columns: vec![
+                        ColumnDef::new("id", ColumnType::LongLong),
+                        ColumnDef::new("label", ColumnType::VarString),
+                    ],
+                    rows: vec![
+                        vec![Value::Int(10), Value::from("p1")],
+                        vec![Value::Int(20), Value::from("p2")],
+                    ],
+                    warnings: 0,
+                })
+            };
+            Box::pin(async move { Ok(resp) })
         }
         fn close(&mut self, _: u32) {}
+    }
+
+    struct TestDualPreparedStatement {
+        core: PreparedStmtCore,
+        new_id: Option<u32>,
+    }
+
+    #[async_trait]
+    impl PreparedStatement for TestDualPreparedStatement {
+        fn id(&self) -> u32 {
+            self.core.id()
+        }
+        async fn execute(
+            &mut self,
+            ctx: &mut dyn QueryCtx,
+            args: Vec<BinaryParam>,
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            let stmt_id = self.core.id();
+            let dual = ctx
+                .as_any_mut()
+                .downcast_mut::<TestDualStackCtx>()
+                .ok_or_else(|| tidb_base::errors::new("expected TestDualStackCtx"))?;
+            match dual
+                .router
+                .try_execute_prepared_streaming(&mut dual.poc, stmt_id, args)
+                .await
+            {
+                StreamingOutcome::ResultSet(rs, guards) => {
+                    Ok(Some(Box::new(StreamingNewStackResultSet {
+                        inner: rs,
+                        router_finished: false,
+                        _guards: guards,
+                    })))
+                }
+                StreamingOutcome::Ok => Ok(None),
+                StreamingOutcome::Error(err) => Err(err),
+                StreamingOutcome::Poc(r) => match r.map_err(sql_error_to_base)? {
+                    Response::Ok(_) => Ok(None),
+                    Response::ResultSet(rs) => Ok(Some(Box::new(MaterializedResultSet::new(rs)))),
+                    Response::Encoded(_) => Err(tidb_base::errors::new(
+                        "unexpected Response::Encoded on PoC fallback path",
+                    )),
+                },
+            }
+        }
+        fn append_param(
+            &mut self,
+            ctx: &dyn QueryCtx,
+            param_id: usize,
+            data: &[u8],
+        ) -> Result<(), Error> {
+            self.core.append_param(ctx, param_id, data)
+        }
+        fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+            self.core.check_long_data_size(ctx)
+        }
+        fn num_params(&self) -> usize {
+            self.core.num_params()
+        }
+        fn bound_params(&self) -> &[Option<Vec<u8>>] {
+            self.core.bound_params()
+        }
+        fn set_params_type(&mut self, params_type: Vec<u8>) {
+            self.core.set_params_type(params_type);
+        }
+        fn get_params_type(&self) -> &[u8] {
+            self.core.get_params_type()
+        }
+        fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>) {
+            self.core.store_result_set(rs);
+        }
+        fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
+            self.core.get_result_set()
+        }
+        fn take_result_set(&mut self) -> Option<Box<dyn CursorResultSet>> {
+            self.core.take_result_set()
+        }
+        async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+            self.core.reset(ctx).await
+        }
+        async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+            self.core.reset(ctx).await?;
+            if let Some(dual) = ctx.as_any_mut().downcast_mut::<TestDualStackCtx>() {
+                dual.router.close(&mut dual.poc, self.core.id());
+            }
+            Ok(())
+        }
+        fn get_cursor_active(&self) -> bool {
+            self.core.get_cursor_active()
+        }
+        fn set_cursor_active(&mut self, active: bool) {
+            self.core.set_cursor_active(active);
+        }
+        fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>) {
+            self.core.store_row_container(container);
+        }
+        fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>> {
+            self.core.get_row_container()
+        }
+        fn sql(&self) -> &str {
+            self.core.sql()
+        }
+        fn cache_stmt_id(&self) -> Option<u32> {
+            self.new_id
+        }
     }
 
     /// Minimal `QueryCtx` wrapper around a `Router` + `StubPoc` exercising the exact same
@@ -1403,6 +1948,20 @@ mod tests {
         pub(super) router: Router,
         pub(super) poc: StubPoc,
         pub(super) last_parse_dur: Duration,
+        pub(super) stmts: HashMap<u32, Box<dyn PreparedStatement>>,
+        pub(super) next_stmt_id: u32,
+    }
+
+    impl TestDualStackCtx {
+        fn new(router: Router, poc: StubPoc) -> Self {
+            Self {
+                router,
+                poc,
+                last_parse_dur: Duration::ZERO,
+                stmts: HashMap::new(),
+                next_stmt_id: 1,
+            }
+        }
     }
 
     #[async_trait]
@@ -1607,7 +2166,76 @@ mod tests {
                 },
             }
         }
+        async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+            let mut stmt_id = self.next_stmt_id;
+            while self.stmts.contains_key(&stmt_id) {
+                stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+            }
+            self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+            let info = self
+                .router
+                .prepare(&mut self.poc, stmt_id, sql)
+                .await
+                .map_err(sql_error_to_base)?;
+            let new_id = self.router.new_stack_stmt_id(stmt_id);
+            let param_count = usize::from(info.param_count);
+            let columns: Vec<Info> = info.columns.iter().map(column_def_to_info).collect();
+            let params: Vec<Info> = (0..param_count)
+                .map(|_| Info {
+                    tp: mysql::TypeBlob,
+                    ..Info::default()
+                })
+                .collect();
+            self.stmts.insert(
+                stmt_id,
+                Box::new(TestDualPreparedStatement {
+                    core: PreparedStmtCore::new(stmt_id, param_count, sql.to_owned()),
+                    new_id,
+                }),
+            );
+            Ok((stmt_id, columns, params))
+        }
+        fn get_statement(&self, stmt_id: u32) -> Option<&dyn PreparedStatement> {
+            self.stmts.get(&stmt_id).map(|s| s.as_ref())
+        }
+        fn take_statement(&mut self, stmt_id: u32) -> Option<Box<dyn PreparedStatement>> {
+            self.stmts.remove(&stmt_id)
+        }
+        fn put_statement(&mut self, stmt: Box<dyn PreparedStatement>) {
+            self.stmts.insert(stmt.id(), stmt);
+        }
+        fn set_status_flag(&mut self, flag: u16, on: bool) {
+            self.router
+                .new_stack_mut()
+                .session_mut()
+                .vars_mut()
+                .set_status_flag(flag, on);
+        }
+        fn mem_tracker(&self) -> Option<Arc<tidb_memory::tracker::Tracker>> {
+            Some(Arc::clone(
+                &self.router.new_stack().session().vars().mem_root,
+            ))
+        }
+        fn mem_quota_query(&self) -> i64 {
+            self.router.new_stack().session().vars().mem_quota_query
+        }
+        fn max_chunk_size(&self) -> usize {
+            self.router
+                .new_stack()
+                .session()
+                .vars()
+                .max_chunk_size
+                .max(1) as usize
+        }
+        fn prepare_for_stmt_fetch(&mut self) {
+            let vars = self.router.new_stack_mut().session_mut().vars_mut();
+            vars.start_time = tidb_base::gostd::time::now();
+            vars.stmt_ctx().set_warnings(Vec::new());
+            vars.sys_error_count = 0;
+            vars.sys_warning_count = 0;
+        }
         fn close(&mut self) -> Result<(), Error> {
+            self.stmts.clear();
             self.router.new_stack_mut().session_mut().close();
             Ok(())
         }
@@ -1640,11 +2268,7 @@ mod tests {
 
         let poc = StubPoc::new();
         let router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
-        let ctx = TestDualStackCtx {
-            router,
-            poc,
-            last_parse_dur: Duration::ZERO,
-        };
+        let ctx = TestDualStackCtx::new(router, poc);
 
         let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
         let mut cc = ClientConn::new(77);
@@ -1834,11 +2458,7 @@ mod tests {
         let ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
         let poc = StubPoc::new();
         let router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
-        let mut ctx = TestDualStackCtx {
-            router,
-            poc,
-            last_parse_dur: Duration::ZERO,
-        };
+        let mut ctx = TestDualStackCtx::new(router, poc);
 
         // Multi-statement batch: stmt 0 (`SELECT 1;`) runs on new stack, stmt 1 (` SELECT 2;`
         // under cost_model_version=1) hits Blocked (EXC.B) and falls back to PoC — proving PoC
@@ -1905,5 +2525,366 @@ mod tests {
             msg,
             "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 2 column 7 near \"???\" "
         );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_prepared_statements_and_cursors_streaming_and_fallback() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // 0. Uninitialized schema (schema_meta_version == 0) must keep PREPARE on Owner::Poc
+        //    instead of hitting "Schema version uninitialized" at EXECUTE.
+        let ns_uninit = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let mut poc_uninit = StubPoc::new();
+        let mut router_uninit = Router::new(
+            NewStackMode::Fallback,
+            Box::new(ns_uninit),
+            &poc_uninit.values(),
+        );
+        router_uninit
+            .prepare(&mut poc_uninit, 1, "SELECT ?")
+            .await
+            .unwrap();
+        assert_eq!(
+            router_uninit.owner(1),
+            Some(&crate::router::Owner::Poc(
+                crate::router::Reason::SchemaUninitialized
+            ))
+        );
+        let res_uninit = router_uninit
+            .execute(
+                &mut poc_uninit,
+                1,
+                vec![Param {
+                    ty: ColumnType::LongLong,
+                    unsigned: false,
+                    value: Value::Int(40),
+                }],
+            )
+            .await;
+        assert!(res_uninit.is_ok());
+        assert_eq!(router_uninit.last_stmt().engine, Engine::Poc);
+
+        let mut ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        let poc = StubPoc::new();
+        let router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
+        let ctx = TestDualStackCtx::new(router, poc);
+
+        let (server_io, mut client_io) = tokio::io::duplex(32 * 1024);
+        let mut cc = ClientConn::new(89);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+        let conn_task = tokio::spawn(async move {
+            cc.run().await;
+        });
+
+        async fn send(s: &mut tokio::io::DuplexStream, payload: &[u8]) {
+            let len = payload.len();
+            let hdr = [
+                (len & 0xff) as u8,
+                ((len >> 8) & 0xff) as u8,
+                ((len >> 16) & 0xff) as u8,
+                0u8,
+            ];
+            s.write_all(&hdr).await.unwrap();
+            s.write_all(payload).await.unwrap();
+            s.flush().await.unwrap();
+        }
+
+        // 1. Prepare `SELECT ? + 1` -> Owner::Both -> executes & cursors via NewSession (`StreamingNewStackResultSet`).
+        let mut prep_new = vec![mysql::ComStmtPrepare];
+        prep_new.extend_from_slice(b"SELECT ? + 1");
+        send(&mut client_io, &prep_new).await;
+        let (_, hdr1) = read_packet(&mut client_io).await;
+        assert_eq!(hdr1[0], 0);
+        let stmt_new = u32::from_le_bytes([hdr1[1], hdr1[2], hdr1[3], hdr1[4]]);
+        let _ = read_packet(&mut client_io).await; // param meta
+        let _ = read_packet(&mut client_io).await; // col meta
+
+        let mut exec_cur_new = vec![mysql::ComStmtExecute];
+        exec_cur_new.extend_from_slice(&stmt_new.to_le_bytes());
+        exec_cur_new.push(mysql::CursorTypeReadOnly as u8);
+        exec_cur_new.extend_from_slice(&1u32.to_le_bytes());
+        exec_cur_new.push(0x00); // null bitmap
+        exec_cur_new.push(1); // new_params_bound
+        exec_cur_new.extend_from_slice(&[mysql::TypeLonglong, 0x00]);
+        exec_cur_new.extend_from_slice(&40i64.to_le_bytes());
+        send(&mut client_io, &exec_cur_new).await;
+        let _ = read_packet(&mut client_io).await; // col count
+        let _ = read_packet(&mut client_io).await; // col def
+        let (_, eof_cur_new) = read_packet(&mut client_io).await;
+        assert_ne!(
+            u16::from_le_bytes([eof_cur_new[3], eof_cur_new[4]]) & mysql::ServerStatusCursorExists,
+            0
+        );
+
+        let mut fetch_new = vec![mysql::ComStmtFetch];
+        fetch_new.extend_from_slice(&stmt_new.to_le_bytes());
+        fetch_new.extend_from_slice(&5u32.to_le_bytes());
+        send(&mut client_io, &fetch_new).await;
+        let (_, row_new) = read_packet(&mut client_io).await;
+        let (_, eof_new_done) = read_packet(&mut client_io).await;
+        assert_eq!(i64::from_le_bytes(row_new[2..10].try_into().unwrap()), 41);
+        assert_ne!(
+            u16::from_le_bytes([eof_new_done[3], eof_new_done[4]]) & mysql::ServerStatusLastRowSend,
+            0
+        );
+
+        // 2. Prepare `SHOW VARIABLES` -> Owner::Poc -> streams via MaterializedResultSet + multi-batch cursor!
+        let mut prep_poc = vec![mysql::ComStmtPrepare];
+        prep_poc.extend_from_slice(b"SHOW VARIABLES");
+        send(&mut client_io, &prep_poc).await;
+        let (_, hdr2) = read_packet(&mut client_io).await;
+        assert_eq!(hdr2[0], 0);
+        let stmt_poc = u32::from_le_bytes([hdr2[1], hdr2[2], hdr2[3], hdr2[4]]);
+        let _ = read_packet(&mut client_io).await; // col 0
+        let _ = read_packet(&mut client_io).await; // col 1
+
+        let mut exec_cur_poc = vec![mysql::ComStmtExecute];
+        exec_cur_poc.extend_from_slice(&stmt_poc.to_le_bytes());
+        exec_cur_poc.push(mysql::CursorTypeReadOnly as u8);
+        exec_cur_poc.extend_from_slice(&1u32.to_le_bytes());
+        send(&mut client_io, &exec_cur_poc).await;
+        let (_, ccnt_poc) = read_packet(&mut client_io).await;
+        assert_eq!(ccnt_poc, vec![2]);
+        let _ = read_packet(&mut client_io).await;
+        let _ = read_packet(&mut client_io).await;
+        let (_, eof_poc0) = read_packet(&mut client_io).await;
+        assert_ne!(
+            u16::from_le_bytes([eof_poc0[3], eof_poc0[4]]) & mysql::ServerStatusCursorExists,
+            0
+        );
+
+        // Fetch batch 1 (1 row of 2) -> CURSOR_EXISTS.
+        let mut fetch_poc = vec![mysql::ComStmtFetch];
+        fetch_poc.extend_from_slice(&stmt_poc.to_le_bytes());
+        fetch_poc.extend_from_slice(&1u32.to_le_bytes());
+        send(&mut client_io, &fetch_poc).await;
+        let (_, row_poc1) = read_packet(&mut client_io).await;
+        let (_, eof_poc1) = read_packet(&mut client_io).await;
+        assert_eq!(i64::from_le_bytes(row_poc1[2..10].try_into().unwrap()), 10);
+        assert_eq!(row_poc1[10], 2);
+        assert_eq!(&row_poc1[11..13], b"p1");
+        assert_ne!(
+            u16::from_le_bytes([eof_poc1[3], eof_poc1[4]]) & mysql::ServerStatusCursorExists,
+            0
+        );
+
+        // Fetch batch 2 (row 2 of 2) -> LAST_ROW_SEND.
+        send(&mut client_io, &fetch_poc).await;
+        let (_, row_poc2) = read_packet(&mut client_io).await;
+        let (_, eof_poc2) = read_packet(&mut client_io).await;
+        assert_eq!(i64::from_le_bytes(row_poc2[2..10].try_into().unwrap()), 20);
+        assert_ne!(
+            u16::from_le_bytes([eof_poc2[3], eof_poc2[4]]) & mysql::ServerStatusLastRowSend,
+            0
+        );
+
+        // Close statement and verify 1243.
+        let mut close_poc = vec![mysql::ComStmtClose];
+        close_poc.extend_from_slice(&stmt_poc.to_le_bytes());
+        send(&mut client_io, &close_poc).await;
+        send(&mut client_io, &exec_cur_poc).await;
+        let (_, err_closed) = read_packet(&mut client_io).await;
+        assert_eq!(u16::from_le_bytes([err_closed[1], err_closed[2]]), 1243);
+
+        send(&mut client_io, &[mysql::ComQuit]).await;
+        conn_task.await.unwrap();
+    }
+
+    #[test]
+    fn datums_to_params_converts_all_supported_kinds() {
+        let mut null_d = Datum::default();
+        null_d.set_null();
+        let mut dec = MyDecimal::default();
+        let _ = dec.from_string(b"123.45");
+        let ct = tidb_types::time::from_date(2026, 11, 29, 12, 34, 56, 789);
+        let tm = tidb_types::time::new_time(ct, mysql::TypeDatetime, 6);
+        let dur = tidb_types::time::Duration {
+            duration: -((2 * 3600 + 3 * 60 + 4) * 1_000_000_000 + 500_000),
+            fsp: 6,
+        };
+        let mut d_str = Datum::default();
+        d_str.set_string(b"hello".to_vec(), "utf8mb4_bin");
+
+        let datums = vec![
+            null_d,
+            tidb_types::datum::new_int_datum(-9),
+            tidb_types::datum::new_uint_datum(99),
+            tidb_types::datum::new_float32_datum(1.5),
+            tidb_types::datum::new_float64_datum(2.25),
+            tidb_types::datum::new_decimal_datum(dec),
+            d_str,
+            tidb_types::datum::new_bytes_datum(vec![0xde, 0xad]),
+            tidb_types::datum::new_time_datum(tm),
+            tidb_types::datum::new_duration_datum(dur),
+        ];
+        let params = datums_to_params(&datums).unwrap();
+        assert_eq!(params[0].value, Value::Null);
+        assert_eq!(params[1].value, Value::Int(-9));
+        assert_eq!(params[2].value, Value::UInt(99));
+        assert!(params[2].unsigned);
+        assert_eq!(params[3].value, Value::Float(1.5));
+        assert_eq!(params[4].value, Value::Double(2.25));
+        assert_eq!(params[5].value, Value::Decimal("123.45".to_owned()));
+        assert_eq!(params[6].value, Value::Bytes(b"hello".to_vec()));
+        assert_eq!(params[7].value, Value::Bytes(vec![0xde, 0xad]));
+        assert_eq!(
+            params[8].value,
+            Value::DateTime(DateTime {
+                year: 2026,
+                month: 11,
+                day: 29,
+                hour: 12,
+                minute: 34,
+                second: 56,
+                microsecond: 789,
+            })
+        );
+        assert_eq!(
+            params[9].value,
+            Value::Time(PocDuration {
+                negative: true,
+                hours: 2,
+                minutes: 3,
+                seconds: 4,
+                microseconds: 500,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_binary_param_after_reset_keeps_warning_on_new_and_router_execute() {
+        // 1. Router::execute (NewSession::execute_prepared, newstack.rs) evaluates over-precise
+        //    NEWDECIMAL BinaryParam AFTER reset_context_of_stmt even if previous statement was SET.
+        let mut ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        let mut poc = StubPoc::new();
+        let mut router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
+
+        router.prepare(&mut poc, 1, "SELECT ?").await.unwrap();
+        let show_stmt = tidb_parser::parse("SHOW VARIABLES", &tidb_parser::ParseOptions::default())
+            .unwrap()
+            .stmts
+            .pop()
+            .unwrap();
+        {
+            let se = router.new_stack_mut().session_mut();
+            tidb_executor::select::reset_context_of_stmt(
+                se.core_mut(),
+                &show_stmt,
+                "SHOW VARIABLES",
+            )
+            .unwrap();
+            se.vars_mut()
+                .stmt_ctx()
+                .append_warning(tidb_base::errors::new("stale new-stack warning"));
+        }
+
+        let over_precise = format!("0.{}", "1".repeat(90)).into_bytes();
+        let mut raw_vals = vec![u8::try_from(over_precise.len()).unwrap()];
+        raw_vals.extend_from_slice(&over_precise);
+        router.set_execute_raw_params(tidb_mysql_protocol::RawParams {
+            null_bitmap: vec![0x00],
+            param_types: vec![mysql::TypeNewDecimal, 0x00],
+            param_values: raw_vals.clone(),
+            bound: vec![],
+        });
+        let resp = router
+            .execute(
+                &mut poc,
+                1,
+                vec![Param {
+                    ty: ColumnType::Decimal,
+                    unsigned: false,
+                    value: Value::Decimal(String::from_utf8(over_precise.clone()).unwrap()),
+                }],
+            )
+            .await
+            .unwrap();
+        let Response::Encoded(rs) = resp else {
+            panic!("expected Encoded response from NewSession");
+        };
+        let warns = router
+            .new_stack()
+            .session()
+            .vars()
+            .stmt_ctx()
+            .get_warnings();
+        assert_eq!(
+            rs.warnings,
+            u16::try_from(warns.len()).unwrap(),
+            "EncodedResultSet warning count must match StmtCtx warnings: {warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .all(|w| !w.err.to_string().contains("stale new-stack warning")),
+            "reset_context_of_stmt must clear stale warnings: {warns:?}"
+        );
+        assert_eq!(
+            warns[0].err.code(),
+            mysql::WarnDataTruncated as isize,
+            "expected ExecBinaryParam WarnDataTruncated (1265), got: {warns:?}"
+        );
+
+        // 2. Streaming PoC fallback path via ClientConn + TestDualStackCtx also preserves warning.
+        let ns2 = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let poc2 = StubPoc::new();
+        let router2 = Router::new(NewStackMode::Fallback, Box::new(ns2), &poc2.values());
+        let ctx = TestDualStackCtx::new(router2, poc2);
+        let (mut client_io, server_io) = tokio::io::duplex(32 * 1024);
+        let mut cc = ClientConn::new(90);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+
+        let mut prep = vec![mysql::ComStmtPrepare];
+        prep.extend_from_slice(b"SELECT ?");
+        cc.dispatch(&prep).await.unwrap();
+        let (_, hdr) = read_packet(&mut client_io).await;
+        let stmt_id = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+        let _ = read_packet(&mut client_io).await;
+        let _ = read_packet(&mut client_io).await;
+
+        let mut exec = vec![mysql::ComStmtExecute];
+        exec.extend_from_slice(&stmt_id.to_le_bytes());
+        exec.push(0x00);
+        exec.extend_from_slice(&1u32.to_le_bytes());
+        exec.push(0x00);
+        exec.push(0x01);
+        exec.extend_from_slice(&[mysql::TypeNewDecimal, 0x00]);
+        exec.extend_from_slice(&raw_vals);
+        cc.dispatch(&exec).await.unwrap();
+        let (_, col_cnt) = read_packet(&mut client_io).await;
+        assert_eq!(col_cnt, vec![1]);
+        let _ = read_packet(&mut client_io).await; // column def
+        let (_, row1) = read_packet(&mut client_io).await;
+        assert_eq!(row1[0], 0x00);
+        let (_, row2) = read_packet(&mut client_io).await;
+        assert_eq!(row2[0], 0x00);
+        let (_, eof) = read_packet(&mut client_io).await;
+        // Over-precise NEWDECIMAL under Owner::Poc path emits WarnDataTruncated when PoC
+        // preserves warnings (default StubPoc drops warnings unless PocState is used, and
+        // PocState path is covered directly by `eval_poc_binary_params_uses_stmt_type_ctx_for_truncation_warnings`).
+        assert_eq!(eof[0], mysql::EOFHeader);
+        let dual = cc
+            .get_ctx()
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestDualStackCtx>()
+            .unwrap();
+        assert_eq!(dual.poc.poc_runs, 1);
     }
 }

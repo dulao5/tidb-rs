@@ -30,6 +30,8 @@ use tidb_executor::compiler::Compiler;
 use tidb_executor::glue::{Plan, SessionContext};
 use tidb_executor::prepared::new_prepare_exec;
 use tidb_executor::select::reset_context_of_stmt;
+use tidb_expression::param::BinaryParam;
+use tidb_expression::util::exec_binary_param;
 use tidb_kv::kv::{Client, Storage};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::ast;
@@ -2123,7 +2125,7 @@ impl Session {
     // go: session.ExecuteStmt L2 (no Top SQL / plan replayer / optimizer debug trace / resource group hint check: D14.2, D13.x, N10; see spec §4)
     pub async fn execute_stmt(
         &mut self,
-        stmt_node: ast::Stmt,
+        mut stmt_node: ast::Stmt,
         text: &str,
     ) -> Result<Option<ExecStmtResult>, Error> {
         if let Some(dom) = &self.core.sctx.domain {
@@ -2138,8 +2140,23 @@ impl Session {
 
         // Some executions are done in compile stage, so we reset them before compile.
         reset_context_of_stmt(&mut self.core, &stmt_node, text)?;
-        // ExecuteStmt.BinaryArgs as []param.BinaryParam is turned into expressions here
-        // (ExecBinaryParam); the router passes the arguments evaluated already (spec §6.1).
+        // Go `session.go:2037-2045`: evaluate binary protocol parameters AFTER
+        // `ResetContextOfStmt` so `ExecBinaryParam` uses this statement's `TypeContext` and
+        // preserves warnings (e.g. `truncate_as_warning` for SELECT) on the active `StmtCtx`.
+        let mut pre_guard = StmtTrackerGuard::new(self.core.sctx.vars.stmt_ctx_arc());
+        if let ast::Stmt::Execute(exec_stmt) = &mut stmt_node
+            && let Some(bin_params) = exec_stmt
+                .binary_args
+                .as_ref()
+                .and_then(|args| args.downcast_ref::<Vec<BinaryParam>>())
+        {
+            let type_ctx = self.core.sctx.vars.stmt_ctx().type_ctx();
+            let consts = exec_binary_param(&type_ctx, bin_params)?;
+            let datums: Vec<Datum> = consts.into_iter().map(|c| c.value).collect();
+            exec_stmt.binary_args = Some(Arc::new(datums));
+        }
+        pre_guard.disarm();
+        drop(pre_guard);
 
         // StmtCtx.SQLDigest: the normalized digest (parser.NormalizeDigest, D02.1).
         let digest = String::new();
@@ -2561,19 +2578,40 @@ impl Session {
         })
     }
 
-    /// ExecutePreparedStmt executes a prepared statement.
+    /// ExecutePreparedStmt executes a prepared statement with pre-evaluated `Datum` arguments.
     ///
     /// Go turns the statement into an `ast.ExecuteStmt` holding its `PlanCacheStmt` and runs
     /// it through `ExecuteStmt`, whose compiler reaches the plan cache's miss path
-    /// (`OptimizeExecStmt` → `GetPlanFromPlanCache`, ported in the planner). `params` are
-    /// the values of Go's `[]expression.Expression` (the router evaluates the binary
-    /// arguments, `ExecBinaryParam`, spec §6.1). The statement node has no text (Go's
-    /// `Text()` of a node built here is empty).
+    /// (`OptimizeExecStmt` → `GetPlanFromPlanCache`, ported in the planner). The statement node
+    /// has no text (Go's `Text()` of a node built here is empty).
     // go: session.ExecutePreparedStmt L1
     pub async fn execute_prepared_stmt(
         &mut self,
         stmt_id: u32,
         params: Vec<Datum>,
+    ) -> Result<Option<ExecStmtResult>, Error> {
+        self.execute_prepared_stmt_with_args(stmt_id, Arc::new(params))
+            .await
+    }
+
+    /// Evaluates raw binary protocol parameters inside [`Session::execute_stmt`] AFTER
+    /// `reset_context_of_stmt` (matching Go `pkg/session/session.go:2034-2045`), preserving the
+    /// prepared statement's `TypeContext` and parameter truncation warnings.
+    // glue: raw BinaryParam entry to session.ExecutePreparedStmt
+    pub async fn execute_prepared_stmt_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<BinaryParam>,
+    ) -> Result<Option<ExecStmtResult>, Error> {
+        self.execute_prepared_stmt_with_args(stmt_id, Arc::new(params))
+            .await
+    }
+
+    // go-part: session.ExecutePreparedStmt L1
+    async fn execute_prepared_stmt_with_args(
+        &mut self,
+        stmt_id: u32,
+        binary_args: Arc<dyn Any + Send + Sync>,
     ) -> Result<Option<ExecStmtResult>, Error> {
         let Ok(prep_stmt) = self.core.sctx.vars.get_prepared_stmt_by_id(stmt_id) else {
             tidb_base::log_error!("prepared statement not found", "stmtID" => u64::from(stmt_id));
@@ -2585,7 +2623,7 @@ impl Session {
             )));
         }
         let exec_stmt = ast::ExecuteStmt {
-            binary_args: Some(Arc::new(params)),
+            binary_args: Some(binary_args),
             prep_stmt: Some(prep_stmt),
             prep_stmt_id: stmt_id,
             ..Default::default()
@@ -2698,6 +2736,10 @@ impl StmtTrackerGuard {
 
     pub(crate) fn keep_killer(&mut self) {
         self.mode = TrackerDetachMode::KeepKiller;
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.mode = TrackerDetachMode::Skip;
     }
 }
 

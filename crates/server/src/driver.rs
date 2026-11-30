@@ -13,7 +13,9 @@ use tidb_base::Error;
 use tidb_base::contextutil::SQLWarn;
 use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
+use tidb_expression::param::BinaryParam;
 use tidb_memory::sqlkiller::SqlKiller;
+use tidb_memory::tracker::Tracker;
 use tidb_parser::ast::Stmt;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
@@ -21,9 +23,9 @@ use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
-use tidb_types::datum::Datum;
 
 use crate::column::Info;
+use crate::cursor::{CursorResultSet, CursorRowContainer};
 
 /// One parsed SQL statement paired with its original SQL text slice.
 #[derive(Debug)]
@@ -82,9 +84,15 @@ pub trait ResultSet: Send {
     // glue: trait method for ResultSet.FieldTypes
     fn field_types(&mut self, ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error>;
 
-    /// Attempts to detach the underlying record set for server-side cursor execution.
-    // glue: trait method for ResultSet.TryDetach
-    fn try_detach(&mut self, ctx: &dyn QueryCtx) -> Result<bool, Error>;
+    /// Invoked after `COM_STMT_FETCH` completes a batch (Go `FetchNotifier.OnFetchReturned`).
+    // glue: FetchNotifier hook on ResultSet
+    fn on_fetch_returned(&mut self) {}
+
+    /// Downcasts to [`CursorResultSet`] when this result set is a server-side cursor.
+    // glue: Go type assertion `rs.(resultset.CursorResultSet)` in writeResultSet
+    fn as_cursor_mut(&mut self) -> Option<&mut dyn CursorResultSet> {
+        None
+    }
 }
 
 /// Interface for managing a MySQL binary-protocol prepared statement.
@@ -94,17 +102,23 @@ pub trait PreparedStatement: Send {
     // glue: interface method PreparedStatement.ID
     fn id(&self) -> u32;
 
-    /// Executes the prepared statement with bound arguments.
+    /// Executes the prepared statement with raw binary-protocol arguments, evaluated inside the
+    /// session after `reset_context_of_stmt` using the statement's `TypeContext`.
     // glue: interface method PreparedStatement.Execute
     async fn execute(
         &mut self,
         ctx: &mut dyn QueryCtx,
-        args: Vec<Datum>,
+        args: Vec<BinaryParam>,
     ) -> Result<Option<Box<dyn ResultSet>>, Error>;
 
     /// Appends `COM_STMT_SEND_LONG_DATA` bytes to `param_id`.
     // glue: interface method PreparedStatement.AppendParam
-    fn append_param(&mut self, param_id: usize, data: &[u8]) -> Result<(), Error>;
+    fn append_param(
+        &mut self,
+        ctx: &dyn QueryCtx,
+        param_id: usize,
+        data: &[u8],
+    ) -> Result<(), Error>;
 
     /// Verifies accumulated long data does not exceed `max_allowed_packet` or memory quota.
     // glue: interface method PreparedStatement.CheckLongDataSize
@@ -128,19 +142,23 @@ pub trait PreparedStatement: Send {
 
     /// Stores a cursor result set for subsequent `COM_STMT_FETCH` calls.
     // glue: interface method PreparedStatement.StoreResultSet
-    fn store_result_set(&mut self, rs: Option<Box<dyn ResultSet>>);
+    fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>);
 
     /// Returns the stored cursor result set, if any.
     // glue: interface method PreparedStatement.GetResultSet
-    fn get_result_set(&mut self) -> Option<&mut dyn ResultSet>;
+    fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)>;
+
+    /// Takes ownership of the stored cursor result set temporarily (e.g., during `COM_STMT_FETCH`).
+    // glue: borrow-friendly checkout for CursorResultSet during write_result_set
+    fn take_result_set(&mut self) -> Option<Box<dyn CursorResultSet>>;
 
     /// Resets bound parameters and closes any active cursor state.
     // glue: interface method PreparedStatement.Reset
-    fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error>;
+    async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error>;
 
     /// Closes the prepared statement and frees all associated resources.
     // glue: interface method PreparedStatement.Close
-    fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error>;
+    async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error>;
 
     /// Returns whether this statement currently has an active cursor.
     // glue: interface method PreparedStatement.GetCursorActive
@@ -152,15 +170,22 @@ pub trait PreparedStatement: Send {
 
     /// Stores a materialized row container owned by an active cursor.
     // glue: interface method PreparedStatement.StoreRowContainer
-    fn store_row_container(&mut self, container: Option<Box<dyn Any + Send>>);
+    fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>);
 
     /// Returns the stored row container, if any.
     // glue: interface method PreparedStatement.GetRowContainer
-    fn get_row_container(&self) -> Option<&(dyn Any + Send)>;
+    fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>>;
 
     /// Returns the original SQL text of this prepared statement.
     // glue: accessor for handle_stmt_fetch SetProcessInfo
     fn sql(&self) -> &str;
+
+    /// Returns the statement ID stored in `SessionVars.prepared_stmts` when backed by
+    /// `tidb_session::Session` (`None` for PoC-only statements).
+    // glue: maps protocol statement ID to SessionVars.prepared_stmts key
+    fn cache_stmt_id(&self) -> Option<u32> {
+        Some(self.id())
+    }
 }
 
 /// Per-connection execution context used by [`crate::conn::ClientConn`].
@@ -468,6 +493,59 @@ pub trait QueryCtx: Send {
         Err(tidb_infoschema::error::ErrTableNotExists
             .fast_gen_by_args(tidb_base::go_args!("", table.to_owned())))
     }
+
+    /// Prepares a binary-protocol SQL statement, returning `(stmt_id, columns, params)`.
+    // glue: QueryCtx prepare
+    async fn prepare(&mut self, _sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        Err(tidb_base::terror::ClassServer.synthesize(
+            tidb_base::errno::ErrNotSupportedYet,
+            "prepared statements not supported on this context",
+        ))
+    }
+
+    /// Looks up a prepared statement by ID without removing it.
+    // glue: QueryCtx get_statement
+    fn get_statement(&self, _stmt_id: u32) -> Option<&dyn PreparedStatement> {
+        None
+    }
+
+    /// Temporarily removes a prepared statement by ID so `ClientConn` can mutate both
+    /// the statement and `QueryCtx` without aliasing borrows.
+    // glue: QueryCtx take_statement
+    fn take_statement(&mut self, _stmt_id: u32) -> Option<Box<dyn PreparedStatement>> {
+        None
+    }
+
+    /// Restores a previously checked-out prepared statement into the context.
+    // glue: QueryCtx put_statement
+    fn put_statement(&mut self, _stmt: Box<dyn PreparedStatement>) {}
+
+    /// Sets or clears a `SERVER_STATUS_*` flag bit (e.g. `ServerStatusCursorExists`).
+    // glue: QueryCtx set_status_flag
+    fn set_status_flag(&mut self, _flag: u16, _on: bool) {}
+
+    /// Returns the session memory tracker (`SessionVars.mem_root`), if available.
+    // glue: QueryCtx mem_tracker accessor
+    fn mem_tracker(&self) -> Option<Arc<Tracker>> {
+        None
+    }
+
+    /// Returns `@@tidb_mem_quota_query` (`<= 0` means unlimited).
+    // glue: QueryCtx mem_quota_query accessor
+    fn mem_quota_query(&self) -> i64 {
+        -1
+    }
+
+    /// Returns `@@tidb_max_chunk_size`.
+    // glue: QueryCtx max_chunk_size accessor
+    fn max_chunk_size(&self) -> usize {
+        1024
+    }
+
+    /// Prepares session state at the start of `COM_STMT_FETCH` (resetting start time,
+    /// warnings, and error/warning counters; Go `conn_stmt.go:505-514`).
+    // glue: QueryCtx prepare_for_stmt_fetch
+    fn prepare_for_stmt_fetch(&mut self) {}
 
     /// Borrows the underlying layered `tidb_session::Session`, when backed by one.
     // glue: zero-lock Session borrow for TiDBResultSet
