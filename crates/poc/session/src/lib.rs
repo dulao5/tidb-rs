@@ -3248,7 +3248,10 @@ async fn tidb_table_rows(kv: &KvClient, schema: &SchemaCache) -> Result<Vec<Vec<
             describe_only: false,
         },
     )?;
-    let mut snapshot = kv.snapshot(ts);
+    let mut snapshot = kv.snapshot_with_options(
+        ts,
+        poc_kv::ReadOptions::internal_meta(Some(Duration::from_secs(3))),
+    );
     let cx = ExecContext {
         dag: DagContext::select_utc(),
         schema_version: is.version(),

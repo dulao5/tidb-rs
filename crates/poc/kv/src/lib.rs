@@ -59,6 +59,171 @@ pub struct KeyRange {
     pub end: Vec<u8>,
 }
 
+/// Per-snapshot / per-read execution options carried by [`KvSnapshot`].
+///
+/// Forwarding behavior onto `tikv_client` (pinned `dulao5/client-rust` rev `0ddfbda`):
+/// - `timeout`: forwarded to `TransactionOptions::read_timeout` (setting TiKV's
+///   `Context.max_execution_duration_ms` and first-attempt RPC timeout on `get` / `batch_get`)
+///   AND enforced locally around each `get`, `batch_get`, `scan`, and coprocessor chunk wait via
+///   `tokio::time::timeout`, because `tikv_client` retries drop `read_timeout` back to default
+///   30s/60s and `scan` ignores `TransactionOptions::read_timeout`.
+/// - `priority`, `request_source`, `replica_read`: forwarded to `tidb_store::driver`
+///   (`TikvSnapshot::set_option` when `TIDB_RS_POINT_GET=store-driver`) and onto coprocessor
+///   `CopRequest` (`kvrpcpb::Context::{priority, request_source}` supported natively on wire),
+///   while retained in `ReadOptions` for transactional `tikv_client::Snapshot` reads because
+///   `tikv_client` does not expose `CommandPri`, `RequestSource`, or `ReplicaRead` setters on
+///   ordinary `TransactionOptions` / `Snapshot` RPCs (outside hardcoded `CommandPri::High` in
+///   `get_at_max_ts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// Request priority (`tidb_kv::kv::PriorityNormal` / `PriorityLow` / `PriorityHigh`).
+    pub priority: isize,
+    /// Internal/external request source metadata (`RequestSourceInternal`, `RequestSourceType`,
+    /// `ExplicitRequestSourceType`).
+    pub request_source: tidb_kv::context::RequestSource,
+    /// Optional per-try read timeout (`TiKVClientReadTimeout`, non-zero).
+    pub timeout: Option<Duration>,
+    /// Replica read preference (`tidb_kv::option::ReplicaReadType`).
+    pub replica_read: tidb_kv::option::ReplicaReadType,
+}
+
+impl ReadOptions {
+    /// Builds high-priority internal control-plane read options matching Go's
+    /// `kv.PriorityHigh` + `RequestSourceInternal = true` + `source_type` and optional per-try
+    /// `timeout`.
+    pub fn internal_control(source_type: &str, timeout: Option<Duration>) -> Self {
+        Self {
+            priority: tidb_kv::kv::PriorityHigh,
+            request_source: tidb_kv::context::RequestSource {
+                request_source_internal: true,
+                request_source_type: source_type.to_owned(),
+                explicit_request_source_type: String::new(),
+            },
+            timeout: timeout.filter(|d| !d.is_zero()),
+            replica_read: tidb_kv::option::ReplicaReadLeader,
+        }
+    }
+
+    /// Convenience constructor for internal control-plane metadata reads (`InternalTxnMeta`).
+    pub fn internal_meta(timeout: Option<Duration>) -> Self {
+        Self::internal_control(tidb_kv::option::InternalTxnMeta, timeout)
+    }
+
+    /// Applies one `tidb_kv::option::*` key/value pair recorded via `Snapshot::set_option`.
+    pub fn apply_kv_option(&mut self, opt: isize, val: &tidb_kv::kv::OptionValue) {
+        use tidb_kv::option as o;
+        match opt {
+            o::Priority => {
+                if let Some(&pri) = val.downcast_ref::<isize>() {
+                    self.priority = pri;
+                }
+            }
+            o::RequestSourceInternal => {
+                if let Some(&internal) = val.downcast_ref::<bool>() {
+                    self.request_source.request_source_internal = internal;
+                }
+            }
+            o::RequestSourceType => {
+                if let Some(tp) = val.downcast_ref::<String>() {
+                    self.request_source.request_source_type = tp.clone();
+                } else if let Some(&tp) = val.downcast_ref::<&'static str>() {
+                    self.request_source.request_source_type = tp.to_owned();
+                }
+            }
+            o::ExplicitRequestSourceType => {
+                if let Some(tp) = val.downcast_ref::<String>() {
+                    self.request_source.explicit_request_source_type = tp.clone();
+                } else if let Some(&tp) = val.downcast_ref::<&'static str>() {
+                    self.request_source.explicit_request_source_type = tp.to_owned();
+                }
+            }
+            o::TiKVClientReadTimeout => {
+                if let Some(&ms) = val.downcast_ref::<u64>() {
+                    self.timeout = (ms > 0).then(|| Duration::from_millis(ms));
+                }
+            }
+            o::ReplicaRead => {
+                if let Some(&rr) = val.downcast_ref::<tidb_kv::option::ReplicaReadType>() {
+                    self.replica_read = rr;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Formats the wire `kvrpcpb::Context.request_source` string using client-go rules.
+    pub fn effective_request_source(&self) -> String {
+        tidb_store::copr::tikv::get_request_source(&self.request_source)
+    }
+}
+
+fn apply_read_options_to_driver(
+    snap: &tidb_store::driver::txn::snapshot::TikvSnapshot,
+    opts: &ReadOptions,
+) {
+    use tidb_kv::kv::Snapshot as _;
+    use tidb_kv::option as o;
+    if opts.priority != tidb_kv::kv::PriorityNormal {
+        snap.set_option(o::Priority, Box::new(opts.priority));
+    }
+    if opts.request_source.request_source_internal {
+        snap.set_option(o::RequestSourceInternal, Box::new(true));
+    }
+    if !opts.request_source.request_source_type.is_empty() {
+        snap.set_option(
+            o::RequestSourceType,
+            Box::new(opts.request_source.request_source_type.clone()),
+        );
+    }
+    if !opts.request_source.explicit_request_source_type.is_empty() {
+        snap.set_option(
+            o::ExplicitRequestSourceType,
+            Box::new(opts.request_source.explicit_request_source_type.clone()),
+        );
+    }
+    if opts.replica_read != tidb_kv::option::ReplicaReadLeader {
+        snap.set_option(o::ReplicaRead, Box::new(opts.replica_read));
+    }
+    if let Some(timeout) = opts.timeout.filter(|d| !d.is_zero()) {
+        let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        snap.set_option(o::TiKVClientReadTimeout, Box::new(ms));
+    }
+}
+
+fn apply_read_options_to_cop_request(req: &mut CopRequest, opts: &ReadOptions) {
+    if req.priority == tidb_kv::kv::PriorityNormal && opts.priority != tidb_kv::kv::PriorityNormal {
+        req.priority = opts.priority;
+    }
+    if req.request_source == Default::default() && opts.request_source != Default::default() {
+        req.request_source = opts.request_source.clone();
+    }
+    if req.tikv_client_read_timeout == 0
+        && let Some(timeout) = opts.timeout.filter(|d| !d.is_zero())
+    {
+        req.tikv_client_read_timeout = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+    }
+    if req.replica_read == tidb_kv::option::ReplicaReadLeader
+        && opts.replica_read != tidb_kv::option::ReplicaReadLeader
+    {
+        req.replica_read = opts.replica_read;
+    }
+}
+
+async fn with_read_timeout<T, F>(timeout: Option<Duration>, fut: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match timeout.filter(|d| !d.is_zero()) {
+        Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| {
+            Error::Unavailable(Box::new(tikv_client::Error::StringError(format!(
+                "KV read timed out after {}ms",
+                d.as_millis()
+            ))))
+        })?,
+        None => fut.await,
+    }
+}
+
 impl KeyRange {
     pub fn new(start: Vec<u8>, end: Vec<u8>) -> KeyRange {
         KeyRange { start, end }
@@ -485,20 +650,31 @@ impl KvClient {
         self.snapshot(MAX_TS)
     }
 
-    /// A read-only snapshot at `ts` (a TSO version).
+    /// A read-only snapshot at `ts` (a TSO version) with default data-plane options.
     pub fn snapshot(&self, ts: u64) -> KvSnapshot {
+        self.snapshot_with_options(ts, ReadOptions::default())
+    }
+
+    /// A read-only snapshot at `ts` configured with explicit [`ReadOptions`] (control-plane
+    /// priority, internal request source, replica-read preference, and per-try read timeout).
+    pub fn snapshot_with_options(&self, ts: u64, mut read_options: ReadOptions) -> KvSnapshot {
+        read_options.timeout = read_options.timeout.filter(|d| !d.is_zero());
         let options = TransactionOptions::new_optimistic()
             .read_only()
-            .retry_options(self.retry.clone());
+            .retry_options(self.retry.clone())
+            .read_timeout(read_options.timeout);
+        let driver = self.driver.as_ref().map(|kv| {
+            let snap = tidb_store::driver::txn::snapshot::new_snapshot(kv.get_snapshot(ts));
+            apply_read_options_to_driver(&snap, &read_options);
+            snap
+        });
         KvSnapshot {
             inner: self.inner.snapshot(Timestamp::from_version(ts), options),
             ts,
-            driver: self
-                .driver
-                .as_ref()
-                .map(|kv| tidb_store::driver::txn::snapshot::new_snapshot(kv.get_snapshot(ts))),
+            driver,
             copr: self.copr.clone(),
             safe_point: Arc::clone(&self.safe_point),
+            read_options,
         }
     }
 }
@@ -541,6 +717,7 @@ pub struct KvSnapshot {
     driver: Option<tidb_store::driver::txn::snapshot::TikvSnapshot>,
     copr: std::sync::Arc<CoprStore>,
     safe_point: Arc<SafePointCache>,
+    read_options: ReadOptions,
 }
 
 /// Batch size of [`KvSnapshot::scan_all`].
@@ -559,44 +736,60 @@ impl KvSnapshot {
     }
 
     pub async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
+        let timeout = self.read_options.timeout;
         if let Some(snap) = &self.driver {
             use tidb_kv::kv::Getter;
             let ctx = tidb_kv::Context::background();
-            return match snap.get(&ctx, &tidb_kv::Key(key), &[]).await {
-                Ok(entry) => Ok(Some(entry.value)),
-                Err(e) if tidb_kv::error::is_err_not_found(&e) => Ok(None),
-                Err(e) => Err(Error::Driver(Box::new(e))),
-            };
+            return with_read_timeout(timeout, async {
+                match snap.get(&ctx, &tidb_kv::Key(key), &[]).await {
+                    Ok(entry) => Ok(Some(entry.value)),
+                    Err(e) if tidb_kv::error::is_err_not_found(&e) => Ok(None),
+                    Err(e) => Err(Error::Driver(Box::new(e))),
+                }
+            })
+            .await;
         }
-        let val = self.inner.get(key).await.map_err(Error::from)?;
+        let val = with_read_timeout(timeout, async {
+            self.inner.get(key).await.map_err(Error::from)
+        })
+        .await?;
         self.check_visibility()?;
         Ok(val)
     }
 
     /// Values of the keys that exist, in no particular order.
     pub async fn batch_get(&mut self, keys: Vec<Vec<u8>>) -> Result<Vec<KvPair>> {
+        let timeout = self.read_options.timeout;
         if let Some(snap) = &self.driver {
             use tidb_kv::kv::BatchGetter;
             let ctx = tidb_kv::Context::background();
             let keys: Vec<tidb_kv::Key> = keys.into_iter().map(tidb_kv::Key).collect();
-            let values = snap
-                .batch_get(&ctx, &keys, &[])
-                .await
-                .map_err(|e| Error::Driver(Box::new(e)))?;
+            let values = with_read_timeout(timeout, async {
+                snap.batch_get(&ctx, &keys, &[])
+                    .await
+                    .map_err(|e| Error::Driver(Box::new(e)))
+            })
+            .await?;
             return Ok(values.into_iter().map(|(k, v)| (k, v.value)).collect());
         }
-        let pairs = self.inner.batch_get(keys).await.map_err(Error::from)?;
+        let pairs = with_read_timeout(timeout, async {
+            self.inner.batch_get(keys).await.map_err(Error::from)
+        })
+        .await?;
         self.check_visibility()?;
         Ok(pairs.map(|p| (p.0.into(), p.1)).collect())
     }
 
     /// At most `limit` pairs of `range`, in ascending key order.
     pub async fn scan(&mut self, range: KeyRange, limit: u32) -> Result<Vec<KvPair>> {
-        let pairs = self
-            .inner
-            .scan(BoundRange::from(range), limit)
-            .await
-            .map_err(Error::from)?;
+        let timeout = self.read_options.timeout;
+        let pairs = with_read_timeout(timeout, async {
+            self.inner
+                .scan(BoundRange::from(range), limit)
+                .await
+                .map_err(Error::from)
+        })
+        .await?;
         self.check_visibility()?;
         Ok(pairs.map(|p| (p.0.into(), p.1)).collect())
     }
@@ -642,6 +835,7 @@ impl KvSnapshot {
         kill_cancel: Option<tidb_runtime::cancel::KillCancel>,
     ) -> Result<Vec<Vec<u8>>> {
         req.start_ts = self.ts;
+        apply_read_options_to_cop_request(&mut req, &self.read_options);
         let client = self.copr.get_client();
         // `tikv.Variables`: TiDB's default backoff weight (client-go parity P0-1).
         let vars: tidb_kv::kv::OptionValue = Box::new(tidb_store::copr::tikv::Variables {
@@ -652,15 +846,23 @@ impl KvSnapshot {
         let option = tidb_kv::kv::ClientSendOption::default();
         let mut resp = client.send(&req, Some(&vars), &option);
         let ctx = tidb_kv::Context::background();
+        let timeout = self.read_options.timeout;
         let mut out = Vec::new();
         loop {
-            match resp.next(&ctx).await {
-                Ok(Some(r)) => out.push(r.get_data().to_vec()),
-                Ok(None) => break,
+            let next_res = match with_read_timeout(timeout, async {
+                resp.next(&ctx).await.map_err(Error::Copr)
+            })
+            .await
+            {
+                Ok(v) => v,
                 Err(e) => {
                     let _ = resp.close();
-                    return Err(Error::Copr(e));
+                    return Err(e);
                 }
+            };
+            match next_res {
+                Some(r) => out.push(r.get_data().to_vec()),
+                None => break,
             }
         }
         let _ = resp.close();
@@ -729,5 +931,99 @@ mod tests {
             total += d;
         }
         assert!((38..=42).contains(&total.as_secs()), "{total:?}");
+    }
+
+    #[test]
+    fn read_options_default_leaves_dataplane_untouched() {
+        let def = ReadOptions::default();
+        assert_eq!(def.priority, tidb_kv::kv::PriorityNormal);
+        assert!(!def.request_source.request_source_internal);
+        assert!(def.request_source.request_source_type.is_empty());
+        assert!(def.timeout.is_none());
+        assert_eq!(def.effective_request_source(), "unknown");
+    }
+
+    #[test]
+    fn read_options_apply_kv_option_and_request_source_formatting() {
+        use tidb_kv::option as o;
+        let mut opts = ReadOptions::default();
+        opts.apply_kv_option(o::Priority, &(Box::new(tidb_kv::kv::PriorityHigh) as _));
+        opts.apply_kv_option(o::RequestSourceInternal, &(Box::new(true) as _));
+        opts.apply_kv_option(
+            o::RequestSourceType,
+            &(Box::new(tidb_kv::option::InternalTxnMeta.to_owned()) as _),
+        );
+        opts.apply_kv_option(
+            o::ExplicitRequestSourceType,
+            &(Box::new("mdl_probe".to_owned()) as _),
+        );
+        opts.apply_kv_option(o::TiKVClientReadTimeout, &(Box::new(1000u64) as _));
+        opts.apply_kv_option(
+            o::ReplicaRead,
+            &(Box::new(tidb_kv::option::ReplicaReadFollower) as _),
+        );
+
+        assert_eq!(opts.priority, tidb_kv::kv::PriorityHigh);
+        assert!(opts.request_source.request_source_internal);
+        assert_eq!(opts.request_source.request_source_type, "others");
+        assert_eq!(
+            opts.request_source.explicit_request_source_type,
+            "mdl_probe"
+        );
+        assert_eq!(opts.effective_request_source(), "internal_others_mdl_probe");
+        assert_eq!(opts.timeout, Some(Duration::from_millis(1000)));
+        assert_eq!(opts.replica_read, tidb_kv::option::ReplicaReadFollower);
+
+        // Zero timeout clears previous timeout.
+        opts.apply_kv_option(o::TiKVClientReadTimeout, &(Box::new(0u64) as _));
+        assert_eq!(opts.timeout, None);
+    }
+
+    #[test]
+    fn read_options_forward_to_cop_request() {
+        let opts = ReadOptions::internal_control(
+            tidb_kv::option::InternalTxnMeta,
+            Some(Duration::from_millis(1000)),
+        );
+        let mut req = CopRequest::default();
+        apply_read_options_to_cop_request(&mut req, &opts);
+        assert_eq!(req.priority, tidb_kv::kv::PriorityHigh);
+        assert!(req.request_source.request_source_internal);
+        assert_eq!(req.request_source.request_source_type, "others");
+        assert_eq!(req.tikv_client_read_timeout, 1000);
+
+        // Caller's explicit request overrides stay untouched.
+        let mut explicit = CopRequest {
+            priority: tidb_kv::kv::PriorityLow,
+            tikv_client_read_timeout: 5000,
+            ..Default::default()
+        };
+        explicit.request_source.request_source_type = "user_tag".to_owned();
+        apply_read_options_to_cop_request(&mut explicit, &opts);
+        assert_eq!(explicit.priority, tidb_kv::kv::PriorityLow);
+        assert_eq!(explicit.request_source.request_source_type, "user_tag");
+        assert_eq!(explicit.tikv_client_read_timeout, 5000);
+    }
+
+    #[tokio::test]
+    async fn read_timeout_wrapper_aborts_stalled_future_promptly() {
+        let start = Instant::now();
+        let err = with_read_timeout(Some(Duration::from_millis(20)), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<_, Error>(42)
+        })
+        .await
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(
+            matches!(err, Error::Unavailable(_)),
+            "expected Unavailable timeout error, got {err:?}"
+        );
+        assert!(err.to_string().contains("timed out after 20ms"), "{err}");
+
+        let ok = with_read_timeout(None, async { Ok::<_, Error>(99) })
+            .await
+            .unwrap();
+        assert_eq!(ok, 99);
     }
 }

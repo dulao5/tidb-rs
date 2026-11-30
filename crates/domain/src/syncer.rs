@@ -14,8 +14,8 @@
 //!   CAS write; `tidb-rs` only watches `/tidb/ddl/global_schema_version`.
 //! - Both `Init` and `Restart` unconditionally write `/tidb/ddl/all_schema_versions/<ddl_id> = "0"`
 //!   attached to the 90s etcd session lease regardless of `EnableMDL`, matching Go's baseline
-//!   protocol once live cluster `tidb_enable_metadata_lock` tracking replaces the `init_mdl_variable`
-//!   stub in Part 2e.
+//!   protocol alongside live cluster `tidb_enable_metadata_lock` tracking via
+//!   `Domain::init_mdl_variable_at` (Part 2e).
 
 // Keep Go package-level constant names (M-GONAME).
 #![allow(non_upper_case_globals)]

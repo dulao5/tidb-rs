@@ -64,6 +64,7 @@ use crate::mdl::{
     DEFAULT_MDL_CHECK_LOOK_DURATION, DualStackMdlFilter, MDL_JOB_CACHE_LIMIT, MdlCheckTableInfo,
     MinJobIDRefresher, read_mdl_check_table_info,
 };
+use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
 use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
 use crate::upgrade_guard::{
@@ -263,7 +264,7 @@ pub struct Domain {
     dual_stack_mdl_filter: RwLock<Option<DualStackMdlFilter>>,
     /// Shutdown signal (`do.exit` in Go) stopping `loadSchemaInLoop`, `infoSyncerKeeper`,
     /// `topologySyncerKeeper`, `mustRestartSyncer`, and `mustReload`.
-    exit_tx: watch::Sender<bool>,
+    pub(crate) exit_tx: watch::Sender<bool>,
     /// Background task handle for [`Domain::load_schema_in_loop`].
     schema_loop_handle: Mutex<Option<JoinHandle<()>>>,
     /// Background task handle for [`MinJobIDRefresher::start`].
@@ -276,6 +277,15 @@ pub struct Domain {
     topology_keeper_handle: Mutex<Option<JoinHandle<()>>>,
     /// `m`: Reload runs once at a time (held across the loads' awaits).
     m: tokio::sync::Mutex<()>,
+    /// Optional explicit control-plane runtime handle (`ControlRuntime`) for lazy domain tasks
+    /// such as the instance plan cache background loops (`plan_cache.rs`).
+    pub(crate) ctrl_handle: RwLock<Option<tokio::runtime::Handle>>,
+    /// Ensures `planCacheEvictTrigger` / `planCacheMetricsAndVars` are spawned at most once.
+    pub(crate) plan_cache_loops_started: AtomicBool,
+    /// Background task handles for the instance plan cache loops.
+    pub(crate) plan_cache_handles: Mutex<Vec<JoinHandle<()>>>,
+    /// Configurable control-plane metadata read timeouts, priority, and bounded retry policy.
+    meta_read_policy: RwLock<MetaReadPolicy>,
     /// `instancePlanCache`: set once by `InitInstancePlanCache` (plan_cache.rs).
     pub(crate) instance_plan_cache:
         std::sync::OnceLock<Arc<dyn tidb_sessionctx::context::InstancePlanCache>>,
@@ -367,6 +377,10 @@ pub fn new_domain_with_lease_and_guard(
         requirement,
         store,
         m: tokio::sync::Mutex::new(()),
+        ctrl_handle: RwLock::new(None),
+        plan_cache_loops_started: AtomicBool::new(false),
+        plan_cache_handles: Mutex::new(Vec::new()),
+        meta_read_policy: RwLock::new(MetaReadPolicy::default()),
         instance_plan_cache: std::sync::OnceLock::new(),
         schema_ts_blocked_reported: AtomicBool::new(false),
         upgrade_guard,
@@ -654,9 +668,21 @@ impl Domain {
     /// writing meta when absent (read-only node invariant).
     // go: InitMDLVariable L2 (read-only node reads snapshot MetadataLock without calling SetMetadataLock)
     async fn init_mdl_variable_at(&self, version: u64) -> Result<(), Error> {
-        let m = self.get_snapshot_meta(version);
-        let (mut enable, is_null, err) = m.get_metadata_lock().await;
-        err?;
+        let policy = self.meta_read_policy();
+        let mut exit_rx = self.exit_tx.subscribe();
+        let (mut enable, is_null) = policy
+            .retry_budgeted(
+                self.schema_lease,
+                Some(&mut exit_rx),
+                MetaReadPolicy::is_retryable_meta_error,
+                || async {
+                    let m = self.get_snapshot_meta(version);
+                    let (enable, is_null, err) = m.get_metadata_lock().await;
+                    err?;
+                    Ok((enable, is_null))
+                },
+            )
+            .await?;
         if is_null {
             enable = tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL;
             tidb_base::log_warn!("metadata lock is null");
@@ -691,6 +717,29 @@ impl Domain {
         Ok(true)
     }
 
+    /// Configures the control-plane metadata read policy (tiered timeouts and retry backoff).
+    // glue: configurable meta read policy for testing and tuning
+    pub fn set_meta_read_policy(&self, policy: MetaReadPolicy) {
+        *self.meta_read_policy.write() = policy;
+    }
+
+    /// Returns a snapshot of the active [`MetaReadPolicy`].
+    // glue: accessor for Domain.meta_read_policy
+    pub fn meta_read_policy(&self) -> MetaReadPolicy {
+        self.meta_read_policy.read().clone()
+    }
+
+    // glue: build a meta::Mutator tagged with PriorityHigh, InternalTxnMeta, and tiered timeout
+    fn meta_reader_at(&self, start_ts: u64, tier: MetaReadTier, strict: bool) -> Mutator {
+        let snapshot: Arc<dyn Snapshot> = self.store.get_snapshot(new_version(start_ts));
+        self.meta_read_policy().apply_snapshot_options(
+            snapshot.as_ref(),
+            tier,
+            tidb_kv::option::InternalTxnMeta,
+        );
+        meta::new_reader(snapshot).with_strict_meta_decode(strict)
+    }
+
     /// GetSchemaLease returns the schema lease.
     // go: Domain.GetSchemaLease L1
     pub fn get_schema_lease(&self) -> Duration {
@@ -718,8 +767,7 @@ impl Domain {
     /// GetSnapshotMeta gets a new snapshot meta at startTS.
     // go: Domain.GetSnapshotMeta L1
     pub fn get_snapshot_meta(&self, start_ts: u64) -> Mutator {
-        let snapshot = self.store.get_snapshot(new_version(start_ts));
-        meta::new_reader(snapshot)
+        self.meta_reader_at(start_ts, MetaReadTier::Probe, false)
     }
 
     /// GetSnapshotInfoSchema gets a snapshot information schema.
@@ -749,18 +797,24 @@ impl Domain {
         start_ts: u64,
         is_snapshot: bool,
     ) -> Result<LoadResult, Error> {
-        let snapshot: Arc<dyn Snapshot> = self.store.get_snapshot(new_version(start_ts));
-        // Using the KV timeout read feature to address the issue of potential DDL lease expiration when
-        // the meta region leader is slow.
-        snapshot.set_option(
-            tidb_kv::option::TiKVClientReadTimeout,
-            Box::new(3000u64), // 3000ms.
-        );
-        let m = meta::new_reader(snapshot).with_strict_meta_decode(true);
+        let policy = self.meta_read_policy();
         if !is_snapshot
             && Self::should_run_throttled(&self.last_l1_bootstrap_check, self.schema_lease)
         {
-            if let (ver, Ok(())) = m.get_bootstrap_version().await {
+            let mut exit_rx = self.exit_tx.subscribe();
+            if let Ok(ver) = policy
+                .retry_budgeted(
+                    self.schema_lease,
+                    Some(&mut exit_rx),
+                    MetaReadPolicy::is_retryable_meta_error,
+                    || async {
+                        let m = self.meta_reader_at(start_ts, MetaReadTier::Probe, true);
+                        let (ver, err) = m.get_bootstrap_version().await;
+                        err.map(|()| ver)
+                    },
+                )
+                .await
+            {
                 self.upgrade_guard
                     .observe_meta_bootstrap_version_if_set(ver);
             }
@@ -772,7 +826,7 @@ impl Domain {
         let restart_forced =
             !is_snapshot && self.force_strict_full_reload.swap(false, Ordering::AcqRel);
         let res = self
-            .load_info_schema_inner(&m, start_ts, is_snapshot, restart_forced)
+            .load_info_schema_inner(&policy, start_ts, is_snapshot, restart_forced)
             .await;
         if let Err(ref err) = res
             && restart_forced
@@ -786,19 +840,59 @@ impl Domain {
         res
     }
 
+    async fn wait_meta_retry(
+        &self,
+        policy: &MetaReadPolicy,
+        retry_idx: &mut usize,
+        started: Instant,
+        exit_rx: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let Some(delay) = policy.sleep_delay(*retry_idx, started, self.schema_lease) else {
+            return false;
+        };
+        *retry_idx += 1;
+        if *exit_rx.borrow() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(exit_rx) => false,
+            _ = tokio::time::sleep(delay) => true,
+        }
+    }
+
     // go-part: Domain.loadInfoSchema
     async fn load_info_schema_inner(
         &self,
-        m: &Mutator,
+        policy: &MetaReadPolicy,
         start_ts: u64,
         is_snapshot: bool,
         restart_forced: bool,
     ) -> Result<LoadResult, Error> {
-        let needed_schema_version = m.get_schema_version_with_non_empty_diff().await?;
+        let retry_started = Instant::now();
+        let mut retry_idx = 0usize;
+        let mut exit_rx = self.exit_tx.subscribe();
+
+        let (needed_schema_version, probe_m) = loop {
+            let probe_m = self.meta_reader_at(start_ts, MetaReadTier::Probe, true);
+            match probe_m.get_schema_version_with_non_empty_diff().await {
+                Ok(v) => break (v, probe_m),
+                Err(err) => {
+                    if MetaReadPolicy::is_retryable_meta_error(&err)
+                        && self
+                            .wait_meta_retry(policy, &mut retry_idx, retry_started, &mut exit_rx)
+                            .await
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        };
         // fetch the commit timestamp of the schema diff
         let schema_ts = match self
             .get_timestamp_for_schema_version_with_non_empty_diff(
-                m,
+                &probe_m,
                 needed_schema_version,
                 start_ts,
             )
@@ -874,84 +968,156 @@ impl Domain {
             && needed_schema_version - current_schema_version
                 < LOAD_SCHEMA_DIFF_VERSION_GAP_THRESHOLD
         {
-            match self
-                .try_load_schema_diffs(m, current_schema_version, needed_schema_version, start_ts)
-                .await
-            {
-                Ok((is, related_changes, diff_types)) => {
-                    let is = Arc::new(is);
-                    self.info_cache.insert(Arc::clone(&is), schema_ts);
-                    let diff_type_strs: Vec<&str> = diff_types.iter().map(String::as_str).collect();
-                    tidb_base::log_info!(
-                        "diff load InfoSchema success",
-                        "isV2" => true,
-                        "currentSchemaVersion" => current_schema_version,
-                        "neededSchemaVersion" => needed_schema_version,
-                        "elapsed time" => start_time.elapsed(),
-                        "gotSchemaVersion" => is.schema_meta_version(),
-                        "phyTblIDs" => related_changes.phy_tbl_ids.as_slice(),
-                        "actionTypes" => related_changes.action_types.as_slice(),
-                        "diffTypes" => diff_type_strs.as_slice(),
-                    );
-                    return Ok((is, false, current_schema_version, Some(related_changes)));
-                }
-                Err(DiffLoadFailure::UnknownDiff {
-                    action_type,
-                    schema_version,
-                }) => {
-                    // D06.5 Part 2d L2: NEVER silently fall back to lenient reload on an unknown
-                    // diff type. Run unified Strict Full Reload (L3 + L4) to determine whether the
-                    // incompatible object is already gone (self-heal) or node refusal is required.
-                    unknown_diff_trigger = Some((action_type, schema_version));
-                }
-                // Non-unknown diff load failure: fall through to strict full reload.
-                Err(DiffLoadFailure::Other(e)) => {
-                    tidb_base::log_error!("failed to load schema diff", "error" => &e);
+            let mut diff_reader = probe_m;
+            loop {
+                match self
+                    .try_load_schema_diffs(
+                        &diff_reader,
+                        current_schema_version,
+                        needed_schema_version,
+                        start_ts,
+                    )
+                    .await
+                {
+                    Ok((is, related_changes, diff_types)) => {
+                        let is = Arc::new(is);
+                        self.info_cache.insert(Arc::clone(&is), schema_ts);
+                        let diff_type_strs: Vec<&str> =
+                            diff_types.iter().map(String::as_str).collect();
+                        tidb_base::log_info!(
+                            "diff load InfoSchema success",
+                            "isV2" => true,
+                            "currentSchemaVersion" => current_schema_version,
+                            "neededSchemaVersion" => needed_schema_version,
+                            "elapsed time" => start_time.elapsed(),
+                            "gotSchemaVersion" => is.schema_meta_version(),
+                            "phyTblIDs" => related_changes.phy_tbl_ids.as_slice(),
+                            "actionTypes" => related_changes.action_types.as_slice(),
+                            "diffTypes" => diff_type_strs.as_slice(),
+                        );
+                        return Ok((is, false, current_schema_version, Some(related_changes)));
+                    }
+                    Err(DiffLoadFailure::UnknownDiff {
+                        action_type,
+                        schema_version,
+                    }) => {
+                        // D06.5 Part 2d L2: NEVER silently fall back to lenient reload on an unknown
+                        // diff type. Run unified Strict Full Reload (L3 + L4) to determine whether the
+                        // incompatible object is already gone (self-heal) or node refusal is required.
+                        unknown_diff_trigger = Some((action_type, schema_version));
+                        break;
+                    }
+                    Err(DiffLoadFailure::Other(e)) => {
+                        if MetaReadPolicy::is_retryable_meta_error(&e)
+                            && !is_non_retryable_diff_error(&e)
+                            && self
+                                .wait_meta_retry(
+                                    policy,
+                                    &mut retry_idx,
+                                    retry_started,
+                                    &mut exit_rx,
+                                )
+                                .await
+                        {
+                            diff_reader = self.meta_reader_at(start_ts, MetaReadTier::Probe, true);
+                            continue;
+                        }
+                        // Non-unknown diff load failure: fall through to strict full reload.
+                        tidb_base::log_error!("failed to load schema diff", "error" => &e);
+                        break;
+                    }
                 }
             }
         }
 
         // log-skip: pkg/domain/domain.go:375 failpoint mock-load-schema-long-time not ported
         // Unified Strict Full Reload (live loads collect L3/L4 results; snapshots stay isolated).
-        if is_snapshot {
-            let snap_report = StrictScanReport::default();
-            let schemas = self.fetch_all_schemas_with_tables(m, &snap_report).await?;
-            if let Some(fail) = snap_report.systable_error.lock().take() {
-                return Err(incompatible_systable_err(
-                    "mysql",
-                    &fail.table,
-                    (fail.table_version > MAX_SUPPORTED_TABLE_INFO_VERSION)
-                        .then_some(fail.table_version),
-                    &fail.detail,
-                ));
+        loop {
+            let full_m = self.meta_reader_at(start_ts, MetaReadTier::FullLoad, true);
+            if is_snapshot {
+                let res: Result<LoadResult, Error> = async {
+                    let snap_report = StrictScanReport::default();
+                    let schemas = self
+                        .fetch_all_schemas_with_tables(&full_m, &snap_report)
+                        .await?;
+                    if let Some(fail) = snap_report.systable_error.lock().take() {
+                        return Err(incompatible_systable_err(
+                            "mysql",
+                            &fail.table,
+                            (fail.table_version > MAX_SUPPORTED_TABLE_INFO_VERSION)
+                                .then_some(fail.table_version),
+                            &fail.detail,
+                        ));
+                    }
+                    let l3_entries = std::mem::take(&mut *snap_report.incompatible.lock());
+                    let policies = self.fetch_policies(&full_m).await?;
+                    let resource_groups = self.fetch_resource_groups(&full_m).await?;
+                    // Throwaway snapshot `Data` never enables live `kind="table"` gauge updates.
+                    let data = new_data();
+                    let mut builder =
+                        new_builder(Some(Arc::clone(&self.requirement)), None, Arc::clone(&data));
+                    builder.set_refuse_unknown_actions(true);
+                    builder
+                        .init_with_db_infos(
+                            schemas,
+                            policies,
+                            resource_groups,
+                            needed_schema_version,
+                        )
+                        .await?;
+                    data.replace_incompatible_tables(l3_entries);
+                    let is = Arc::new(builder.build(start_ts).await);
+                    self.info_cache.insert(Arc::clone(&is), schema_ts);
+                    Ok((is, false, current_schema_version, None))
+                }
+                .await;
+                match res {
+                    Ok(ok) => return Ok(ok),
+                    Err(e) => {
+                        if MetaReadPolicy::is_retryable_meta_error(&e)
+                            && self
+                                .wait_meta_retry(
+                                    policy,
+                                    &mut retry_idx,
+                                    retry_started,
+                                    &mut exit_rx,
+                                )
+                                .await
+                        {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
             }
-            let l3_entries = std::mem::take(&mut *snap_report.incompatible.lock());
-            let policies = self.fetch_policies(m).await?;
-            let resource_groups = self.fetch_resource_groups(m).await?;
-            // Throwaway snapshot `Data` never enables live `kind="table"` gauge updates.
-            let data = new_data();
-            let mut builder =
-                new_builder(Some(Arc::clone(&self.requirement)), None, Arc::clone(&data));
-            builder.set_refuse_unknown_actions(true);
-            builder
-                .init_with_db_infos(schemas, policies, resource_groups, needed_schema_version)
-                .await?;
-            data.replace_incompatible_tables(l3_entries);
-            let is = Arc::new(builder.build(start_ts).await);
-            self.info_cache.insert(Arc::clone(&is), schema_ts);
-            return Ok((is, false, current_schema_version, None));
-        }
 
-        self.load_info_schema_strict(
-            m,
-            needed_schema_version,
-            current_schema_version,
-            start_ts,
-            schema_ts,
-            start_time,
-            unknown_diff_trigger,
-        )
-        .await
+            match self
+                .load_info_schema_strict(
+                    &full_m,
+                    needed_schema_version,
+                    current_schema_version,
+                    start_ts,
+                    schema_ts,
+                    start_time,
+                    unknown_diff_trigger,
+                )
+                .await
+            {
+                Ok(ok) => return Ok(ok),
+                Err(e) => {
+                    if unknown_diff_trigger.is_none()
+                        && !self.is_node_refused()
+                        && MetaReadPolicy::is_retryable_meta_error(&e)
+                        && self
+                            .wait_meta_retry(policy, &mut retry_idx, retry_started, &mut exit_rx)
+                            .await
+                    {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// Unified Strict Full Reload shared across L2 unknown DDL diff, cold start `Init`,
@@ -1676,6 +1842,7 @@ impl Domain {
             self.info_syncer().is_some(),
             self.schema_syncer().is_some(),
         )?;
+        self.set_ctrl_handle(handle.clone());
 
         if self.schema_syncer().is_some() {
             {
@@ -1686,7 +1853,13 @@ impl Domain {
                         let mut exit_rx = domain.exit_tx.subscribe();
                         domain
                             .min_job_id_refresher
-                            .start(&domain.store, &domain.info_cache, &mut exit_rx)
+                            .start_with_policy(
+                                &domain.store,
+                                &domain.info_cache,
+                                &domain.meta_read_policy,
+                                domain.schema_lease,
+                                &mut exit_rx,
+                            )
                             .await;
                     }));
                 }
@@ -1735,14 +1908,18 @@ impl Domain {
             release_fn().await;
         }
         self.exit_tx.send_replace(true);
-        let handles = [
+        let mut handles: Vec<JoinHandle<()>> = [
             self.schema_loop_handle.lock().take(),
             self.mdl_check_handle.lock().take(),
             self.min_job_id_handle.lock().take(),
             self.info_keeper_handle.lock().take(),
             self.topology_keeper_handle.lock().take(),
-        ];
-        for mut h in handles.into_iter().flatten() {
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        handles.extend(self.plan_cache_handles.lock().drain(..));
+        for mut h in handles {
             if tokio::time::timeout(Duration::from_secs(5), &mut h)
                 .await
                 .is_err()
@@ -2033,55 +2210,65 @@ impl Domain {
         let Some(mysql_db) = is.schema_by_name(&CIStr::new("mysql")) else {
             return Ok(());
         };
-        let ver = self
-            .store
-            .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
-            .await?;
-        let snap = self.store.get_snapshot(ver);
-        snap.set_option(tidb_kv::option::TiKVClientReadTimeout, Box::new(3000u64));
-        let m = meta::new_reader(snap).with_strict_meta_decode(true);
-        if let Ok(Some(tbl)) =
-            is.table_by_name_resident(&CIStr::new("mysql"), &CIStr::new("tidb_mdl_info"))
-        {
-            match m.get_table(mysql_db.id, tbl.meta().id).await {
-                (Some(fresh), Ok(())) => return validate_core_systable_schema(&fresh),
-                (None, Ok(())) => {
-                    return Err(incompatible_systable_err(
-                        "mysql",
-                        "tidb_mdl_info",
-                        None,
-                        "table metadata missing during MDL recovery probe",
-                    ));
-                }
-                (_, Err(err)) => {
-                    if meta::ErrDBNotExists.equal(&err) {
-                        return validate_core_systable_schema(tbl.meta());
+        let policy = self.meta_read_policy();
+        let mut exit_rx = self.exit_tx.subscribe();
+        let resident_mdl = is
+            .table_by_name_resident(&CIStr::new("mysql"), &CIStr::new("tidb_mdl_info"))
+            .ok()
+            .flatten();
+
+        policy
+            .retry_budgeted(
+                self.schema_lease,
+                Some(&mut exit_rx),
+                MetaReadPolicy::is_retryable_meta_error,
+                || async {
+                    let ver = self
+                        .store
+                        .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
+                        .await?;
+                    let m = self.meta_reader_at(ver.ver, MetaReadTier::Probe, true);
+                    if let Some(tbl) = &resident_mdl {
+                        return match m.get_table(mysql_db.id, tbl.meta().id).await {
+                            (Some(fresh), Ok(())) => validate_core_systable_schema(&fresh),
+                            (None, Ok(())) => Err(incompatible_systable_err(
+                                "mysql",
+                                "tidb_mdl_info",
+                                None,
+                                "table metadata missing during MDL recovery probe",
+                            )),
+                            (_, Err(err)) => {
+                                if meta::ErrDBNotExists.equal(&err) {
+                                    return validate_core_systable_schema(tbl.meta());
+                                }
+                                Err(err)
+                            }
+                        };
                     }
-                    return Err(err);
-                }
-            }
-        }
-        let scan = m.scan_db_tables_strict(mysql_db.id, "mysql", true).await?;
-        if let Some(inc) = scan
-            .incompatible
-            .into_iter()
-            .find(|inc| inc.table_name.l == "tidb_mdl_info")
-        {
-            return Err(inc.error);
-        }
-        let Some(mdl_tbl) = scan
-            .extra_checked_tables
-            .iter()
-            .find(|t| t.name.l == "tidb_mdl_info")
-        else {
-            return Err(incompatible_systable_err(
-                "mysql",
-                "tidb_mdl_info",
-                None,
-                "table metadata missing during MDL recovery probe",
-            ));
-        };
-        validate_core_systable_schema(mdl_tbl)
+                    let scan = m.scan_db_tables_strict(mysql_db.id, "mysql", true).await?;
+                    if let Some(inc) = scan
+                        .incompatible
+                        .into_iter()
+                        .find(|inc| inc.table_name.l == "tidb_mdl_info")
+                    {
+                        return Err(inc.error);
+                    }
+                    let Some(mdl_tbl) = scan
+                        .extra_checked_tables
+                        .iter()
+                        .find(|t| t.name.l == "tidb_mdl_info")
+                    else {
+                        return Err(incompatible_systable_err(
+                            "mysql",
+                            "tidb_mdl_info",
+                            None,
+                            "table metadata missing during MDL recovery probe",
+                        ));
+                    };
+                    validate_core_systable_schema(mdl_tbl)
+                },
+            )
+            .await
     }
 
     /// Refreshes `mdl_check_table_info` from `mysql.tidb_mdl_info` using `min_job_id_refresher`
@@ -2094,11 +2281,16 @@ impl Domain {
         };
         let domain_schema_ver = is.schema_meta_version();
         let min_job_id = self.min_job_id_refresher.get_curr_min_job_id();
+        let policy = self.meta_read_policy();
+        let mut exit_rx = self.exit_tx.subscribe();
         match read_mdl_check_table_info(
             self.store.as_ref(),
             is.as_ref(),
             min_job_id,
             domain_schema_ver,
+            &policy,
+            self.schema_lease,
+            Some(&mut exit_rx),
         )
         .await
         {
@@ -2658,8 +2850,17 @@ impl DomainAccessor for Domain {
     }
 }
 
+/// Structural diff failures (`RegenerateSchemaMap` or missing baseline schema) should fall
+/// straight through to full reload rather than burning diff retries.
+// glue: non-retryable diff-load error classifier
+fn is_non_retryable_diff_error(err: &Error) -> bool {
+    let msg = bare_msg(err);
+    msg.contains("Meets a schema diff with RegenerateSchemaMap flag")
+        || msg.contains("no InfoSchema to apply the schema diffs to")
+}
+
 // go: getFlashbackStartTSFromErrorMsg L1
-fn get_flashback_start_ts_from_error_msg(err: &Error) -> u64 {
+pub(crate) fn get_flashback_start_ts_from_error_msg(err: &Error) -> u64 {
     let msg = err.to_string();
     let slices: Vec<&str> = msg
         .split("is in flashback progress, FlashbackStartTS is ")

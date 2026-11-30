@@ -13,6 +13,7 @@
 pub mod domain;
 pub mod infosync;
 pub mod mdl;
+pub mod meta_policy;
 pub mod plan_cache;
 pub mod schema_checker;
 pub mod schema_validator;
@@ -34,6 +35,10 @@ pub use infosync::{
 pub use mdl::{
     DEFAULT_MDL_CHECK_LOOK_DURATION, DEFAULT_MIN_JOB_ID_REFRESH_INTERVAL, DualStackMdlFilter,
     MdlCheckTableInfo, MinJobIDRefresher, get_min_job_id,
+};
+pub use meta_policy::{
+    DEFAULT_META_FULL_LOAD_TIMEOUT, DEFAULT_META_JITTER_PERCENT, DEFAULT_META_PROBE_TIMEOUT,
+    MetaReadPolicy, MetaReadTier,
 };
 pub use plan_cache::{
     apply_instance_plan_cache_limits, instance_plan_cache_limits, set_new_instance_plan_cache,

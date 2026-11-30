@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -13,6 +14,7 @@ use futures::future::Shared;
 
 use poc_kv::KvClient;
 use poc_kv::KvSnapshot;
+use poc_kv::ReadOptions;
 
 use crate::Result;
 use crate::model::DbInfo;
@@ -226,7 +228,10 @@ impl SchemaCache {
 
     /// The version key `m SchemaVersionKey` at `start_ts` (one point get).
     async fn raw_version_at(&self, start_ts: u64) -> Result<i64> {
-        let mut snapshot = self.kv.snapshot(start_ts);
+        let mut snapshot = self.kv.snapshot_with_options(
+            start_ts,
+            ReadOptions::internal_meta(Some(Duration::from_secs(1))),
+        );
         MetaReader::new(&mut snapshot).schema_version().await
     }
 
@@ -261,7 +266,10 @@ impl SchemaCache {
                     let read_ts = self.max_ts.load(Ordering::Relaxed).max(start_ts);
                     let kv = self.kv.clone();
                     let probe = async move {
-                        let mut snapshot = kv.snapshot(read_ts);
+                        let mut snapshot = kv.snapshot_with_options(
+                            read_ts,
+                            ReadOptions::internal_meta(Some(Duration::from_secs(1))),
+                        );
                         MetaReader::new(&mut snapshot)
                             .schema_version()
                             .await
@@ -311,18 +319,26 @@ impl SchemaCache {
     /// [`SchemaCache::info_schema_at`] when the version key at `start_ts` is already known to
     /// be `raw` (saves its get).
     pub async fn info_schema_with_raw(&self, start_ts: u64, raw: i64) -> Result<Arc<InfoSchema>> {
-        let mut snapshot = self.kv.snapshot(start_ts);
-        let mut reader = MetaReader::new(&mut snapshot);
         if let Some(hit) = self.lookup(raw, |e| e.diff_seen_at.is_some_and(|t| t <= start_ts)) {
             return Ok(hit);
         }
-        let effective = reader.effective_version(raw).await?;
+        let mut probe_snapshot = self.kv.snapshot_with_options(
+            start_ts,
+            ReadOptions::internal_meta(Some(Duration::from_secs(1))),
+        );
+        let effective = MetaReader::new(&mut probe_snapshot)
+            .effective_version(raw)
+            .await?;
         let diff_seen = (effective == raw).then_some(start_ts);
         if let Some(hit) = self.lookup(effective, |_| true) {
             self.note_diff_seen(effective, diff_seen);
             return Ok(hit);
         }
-        let schema = Arc::new(InfoSchema::load(&mut snapshot).await?);
+        let mut full_snapshot = self.kv.snapshot_with_options(
+            start_ts,
+            ReadOptions::internal_meta(Some(Duration::from_secs(5))),
+        );
+        let schema = Arc::new(InfoSchema::load(&mut full_snapshot).await?);
         // The load read the same snapshot, so it sees the same version.
         debug_assert_eq!(schema.version(), effective);
         self.insert(schema.clone(), diff_seen);
