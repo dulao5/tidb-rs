@@ -1049,8 +1049,21 @@ async fn multi_statement_modes_and_com_set_option_and_trailing_nul() {
 // 2. COM_CHANGE_USER (rollback, ZstdLevel=0, 1040, charset skip) & COM_RESET_CONNECTION
 // ---------------------------------------------------------------------------
 
+// Serializes tests in this binary that run COM_CHANGE_USER against the process-global
+// `instance.max_connections` config mutated by the 1040 rollback test below.
+static GLOBAL_MAX_CONN_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ResetMaxConnectionsGuard;
+
+impl Drop for ResetMaxConnectionsGuard {
+    fn drop(&mut self) {
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 0);
+    }
+}
+
 #[tokio::test]
 async fn com_change_user_rollback_1040_zstd0_and_com_reset_connection_preserves_conn_db() {
+    let _max_conn_lock = GLOBAL_MAX_CONN_MUTEX.lock().await;
     let mp = build_privilege(vec![
         make_user("alice", "pw1", SelectPriv, "rg_a"),
         make_user("bob", "pw2", SelectPriv, "rg_b"),
@@ -1101,13 +1114,16 @@ async fn com_change_user_rollback_1040_zstd0_and_com_reset_connection_preserves_
 
     // 2b. Failure rollback on 1040 max-connections check (while current connection is counted).
     mgr.register_conn(ConnControl::new(999));
-    tidb_base::config::update_global_config(|c| c.instance.max_connections = 1);
-    let good_bob = build_change_user("bob", "pw2", "db2", 33, mysql::AuthNativePassword);
-    send_pkt(&mut cli, 0, &good_bob).await;
-    let (_, err_1040) = recv_pkt(&mut cli).await;
-    assert_eq!(parse_err_code(&err_1040), errno::ErrConCount);
-    tidb_base::config::update_global_config(|c| c.instance.max_connections = 0);
+    {
+        let _reset_max_conn = ResetMaxConnectionsGuard;
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 1);
+        let good_bob = build_change_user("bob", "pw2", "db2", 33, mysql::AuthNativePassword);
+        send_pkt(&mut cli, 0, &good_bob).await;
+        let (_, err_1040) = recv_pkt(&mut cli).await;
+        assert_eq!(parse_err_code(&err_1040), errno::ErrConCount);
+    }
     mgr.remove_client(999);
+    let good_bob = build_change_user("bob", "pw2", "db2", 33, mysql::AuthNativePassword);
 
     // 2c. Successful COM_CHANGE_USER to bob@db2: sets zstd_level=0, updates ConnectionInfo,
     // migrates resource group counter (rg_a -> rg_b), and skips charset without crashing.
@@ -1799,6 +1815,7 @@ async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_r
 
 #[tokio::test]
 async fn conn_control_resyncs_across_change_user_rollback_and_reset_connection() {
+    let _max_conn_lock = GLOBAL_MAX_CONN_MUTEX.lock().await;
     let mp = build_privilege(vec![
         make_user("alice", "pw1", SelectPriv, "default"),
         make_user("bob", "pw2", SelectPriv, "default"),
