@@ -905,7 +905,15 @@ fn main() {
         }
         let tcp_listener = match addr {
             Some(a) => {
-                let l = tokio::net::TcpListener::bind(a).await?;
+                let l = if args.protocol_engine == "server" {
+                    tidb_server::server::bind_tcp_listener(
+                        &effective_host,
+                        usize::from(effective_port),
+                        tidb_cfg.enable_tcp4_only,
+                    )?
+                } else {
+                    tokio::net::TcpListener::bind(a).await?
+                };
                 if args.protocol_engine == "server" {
                     let addr_str = a.to_string();
                     tidb_base::log_info!(
@@ -980,125 +988,20 @@ fn main() {
                 let _ = sml_done_tx.send(());
             });
         }
-        let health = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let graceful_wait_secs = u64::try_from(tidb_cfg.graceful_wait_before_shutdown).unwrap_or(0);
-        let (stop_status, status_stopped) = tokio::sync::oneshot::channel::<()>();
-        let (status_done_tx, status_done_rx) = tokio::sync::oneshot::channel::<()>();
-        if let Some(status_listener) = status_listener {
-            let label_updater: Option<status::LabelUpdater> = sync.as_ref().map(|sync| {
-                let sync_for_labels = sync.clone();
-                let ctrl_for_labels = ctrl_handle.clone();
-                std::sync::Arc::new(move |labels: std::collections::BTreeMap<String, String>| {
-                    let sync = sync_for_labels.clone();
-                    let ctrl = ctrl_for_labels.clone();
-                    Box::pin(async move {
-                        struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
-                        impl<T> Drop for AbortOnDrop<T> {
-                            fn drop(&mut self) {
-                                if let Some(h) = self.0.take() {
-                                    h.abort();
-                                }
-                            }
-                        }
-                        let mut guard = AbortOnDrop(Some(ctrl.spawn(async move {
-                            sync.update_server_labels(labels)
-                                .await
-                                .map_err(|e| e.to_string())
-                        })));
-                        let task_res = guard.0.as_mut().expect("handle present").await;
-                        guard.0 = None;
-                        match task_res {
-                            Ok(r) => r,
-                            Err(e) => Err(format!("label update task failed: {e}")),
-                        }
-                    })
-                        as std::pin::Pin<
-                            Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                        >
-                }) as status::LabelUpdater
-            });
-            let info = status::StatusInfo {
-                version: config.server_version.clone(),
-                git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
-                listen_host: effective_status_host.clone(),
-                session_mgr: Some(std::sync::Arc::clone(&session_mgr)),
-                label_updater,
-                upgrade_guard: Some(std::sync::Arc::clone(&upgrade_guard)),
-                health: std::sync::Arc::clone(&health),
-            };
-            let status_ctrl = ctrl_handle.clone();
-            ctrl_handle.spawn(async move {
-                status::serve_on(
-                    status_listener,
-                    info,
-                    async move {
-                        let _ = status_stopped.await;
-                    },
-                    status_ctrl,
-                )
-                .await;
-                let _ = status_done_tx.send(());
-            });
-        }
-        // Step 1 of Go 5-step graceful shutdown: listen for exit signals (or local COM_SHUTDOWN),
-        // flip shared `health` to `false` (`/status` immediately returns 500), wait
-        // `graceful-wait-before-shutdown`, and stop `/status` HTTP + gRPC (<= 5s) on ControlRuntime
-        // so a saturated ExecPool never delays signal handling or health-probe shutdown.
-        let (serve_shutdown_tx, serve_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let local_shutdown_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-        let local_shutdown_waiter = std::sync::Arc::clone(&local_shutdown_notify);
-        let health_for_signal = std::sync::Arc::clone(&health);
-        ctrl_handle.spawn(async move {
-            let wait_signal = async {
-                let mut sig_term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-                let mut sig_hup =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-                let mut sig_quit =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())?;
-                let sig_name = tokio::select! {
-                    r = tokio::signal::ctrl_c() => {
-                        r?;
-                        "interrupt"
-                    }
-                    _ = sig_term.recv() => "terminated",
-                    _ = sig_hup.recv() => "hangup",
-                    _ = sig_quit.recv() => "quit",
-                    _ = local_shutdown_waiter.notified() => "shutdown",
-                };
-                tidb_base::log_info!("got signal to exit", "signal" => sig_name);
-                Ok::<(), std::io::Error>(())
-            };
-            if let Err(e) = wait_signal.await {
-                let err_str = e.to_string();
-                tidb_base::log_warn!(
-                    "signal handling failed; shutting down",
-                    "error" => err_str.as_str(),
-                );
-            }
-            tidb_base::log_info!("setting tidb-server to report unhealthy (shutting-down)");
-            health_for_signal.store(false, std::sync::atomic::Ordering::SeqCst);
-            if graceful_wait_secs > 0 {
-                let wait_time = Duration::from_secs(graceful_wait_secs);
-                tidb_base::log_info!(
-                    "waiting for stray connections before starting shutdown process",
-                    "waitTime" => wait_time,
-                );
-                tokio::time::sleep(wait_time).await;
-            }
-            let _ = stop_status.send(());
-            if has_status_server {
-                let _ = tokio::time::timeout(Duration::from_secs(5), status_done_rx).await;
-            }
-            let _ = serve_shutdown_tx.send(());
-        });
-        let shutdown = async {
-            let _ = serve_shutdown_rx.await;
-        };
-        // Step 2: drop MySQL TCP listener -> DrainClients(15s, 1s) -> KillAllConnections()
-        // while watchdogs, `/tidb/server/info`, `minstartts`, `all_schema_versions`,
-        // `mdlCheckLoop`, and `/tidb/server_id` stay alive throughout the drain window.
-        let serve_res = if args.protocol_engine == "server" {
+        enum EngineInit {
+            Server {
+                server: std::sync::Arc<tidb_server::server::Server>,
+                auto_reload: bool,
+                ssl_ca: String,
+                ssl_key: String,
+                ssl_cert: String,
+                auto_tls: bool,
+                rsa_key_size: usize,
+            },
+            Poc(Factory),
+        }
+        let engine_init = if args.protocol_engine == "server" {
             tidb_base::log_info!(
                 "MySQL protocol engine set to ported tidb-server transport (Part 2c command loop + handshake + TLS)",
             );
@@ -1125,6 +1028,11 @@ fn main() {
                 std::sync::Arc::clone(&server_ready),
             );
             tidb_server.set_port(effective_port);
+            if let Some(ref s) = sync {
+                let domain_hooks: std::sync::Arc<dyn tidb_server::server::DomainHooks> =
+                    std::sync::Arc::new(PocDomainHooks { sync: s.clone() });
+                tidb_server.set_domain(Some(domain_hooks));
+            }
             let shutdown_notify_hook = std::sync::Arc::clone(&local_shutdown_notify);
             tidb_server.set_shutdown_hook(Some(std::sync::Arc::new(move || {
                 shutdown_notify_hook.notify_one();
@@ -1199,53 +1107,209 @@ fn main() {
                     run_catchup();
                 }
             }
-            let bg_cancel = tokio_util::sync::CancellationToken::new();
-            let auto_tls_handle = if auto_reload {
-                Some(tidb_server::tls::spawn_auto_tls_rotation(
+            EngineInit::Server {
+                server: tidb_server,
+                auto_reload,
+                ssl_ca,
+                ssl_key,
+                ssl_cert,
+                auto_tls,
+                rsa_key_size,
+            }
+        } else {
+            EngineInit::Poc(factory)
+        };
+        let (tidb_server_for_signal, health) = match &engine_init {
+            EngineInit::Server { server, .. } => {
+                (Some(std::sync::Arc::clone(server)), server.health_handle())
+            }
+            EngineInit::Poc(_) => (
+                None,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ),
+        };
+        let graceful_wait_secs = u64::try_from(tidb_cfg.graceful_wait_before_shutdown).unwrap_or(0);
+        let (stop_status, status_stopped) = tokio::sync::oneshot::channel::<()>();
+        let (status_done_tx, status_done_rx) = tokio::sync::oneshot::channel::<()>();
+        if let Some(status_listener) = status_listener {
+            let label_updater: Option<status::LabelUpdater> = sync.as_ref().map(|sync| {
+                let sync_for_labels = sync.clone();
+                let ctrl_for_labels = ctrl_handle.clone();
+                std::sync::Arc::new(move |labels: std::collections::BTreeMap<String, String>| {
+                    let sync = sync_for_labels.clone();
+                    let ctrl = ctrl_for_labels.clone();
+                    Box::pin(async move {
+                        struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+                        impl<T> Drop for AbortOnDrop<T> {
+                            fn drop(&mut self) {
+                                if let Some(h) = self.0.take() {
+                                    h.abort();
+                                }
+                            }
+                        }
+                        let mut guard = AbortOnDrop(Some(ctrl.spawn(async move {
+                            sync.update_server_labels(labels)
+                                .await
+                                .map_err(|e| e.to_string())
+                        })));
+                        let task_res = guard.0.as_mut().expect("handle present").await;
+                        guard.0 = None;
+                        match task_res {
+                            Ok(r) => r,
+                            Err(e) => Err(format!("label update task failed: {e}")),
+                        }
+                    })
+                        as std::pin::Pin<
+                            Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
+                        >
+                }) as status::LabelUpdater
+            });
+            let info = status::StatusInfo {
+                version: config.server_version.clone(),
+                git_hash: tidb_log::TIDB_GIT_HASH.to_owned(),
+                listen_host: effective_status_host.clone(),
+                session_mgr: Some(std::sync::Arc::clone(&session_mgr)),
+                label_updater,
+                upgrade_guard: Some(std::sync::Arc::clone(&upgrade_guard)),
+                health: std::sync::Arc::clone(&health),
+            };
+            let status_ctrl = ctrl_handle.clone();
+            ctrl_handle.spawn(async move {
+                status::serve_on(
+                    status_listener,
+                    info,
+                    async move {
+                        let _ = status_stopped.await;
+                    },
+                    status_ctrl,
+                )
+                .await;
+                let _ = status_done_tx.send(());
+            });
+        }
+        // Step 1 & Step 2 of Go 5-step graceful shutdown: listen for exit signals (or local
+        // COM_SHUTDOWN), flip shared `health` to `false` (`/status` 500 + `COM_PING` 1053) and
+        // wait `graceful-wait-before-shutdown` via `Server::start_shutdown`, then stop `/status`
+        // HTTP + gRPC (<= 5s) on ControlRuntime before waking MySQL accept/drain shutdown.
+        let (serve_shutdown_tx, serve_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let local_shutdown_waiter = std::sync::Arc::clone(&local_shutdown_notify);
+        let health_for_signal = std::sync::Arc::clone(&health);
+        let signal_task = ctrl_handle.spawn(async move {
+            let wait_signal = async {
+                let mut sig_term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                let mut sig_hup =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+                let mut sig_quit =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::quit())?;
+                let sig_name = tokio::select! {
+                    r = tokio::signal::ctrl_c() => {
+                        r?;
+                        "interrupt"
+                    }
+                    _ = sig_term.recv() => "terminated",
+                    _ = sig_hup.recv() => "hangup",
+                    _ = sig_quit.recv() => "quit",
+                    _ = local_shutdown_waiter.notified() => "shutdown",
+                };
+                tidb_base::log_info!("got signal to exit", "signal" => sig_name);
+                Ok::<(), std::io::Error>(())
+            };
+            if let Err(e) = wait_signal.await {
+                let err_str = e.to_string();
+                tidb_base::log_warn!(
+                    "signal handling failed; shutting down",
+                    "error" => err_str.as_str(),
+                );
+            }
+            if let Some(srv) = tidb_server_for_signal {
+                srv.start_shutdown().await;
+            } else {
+                tidb_base::log_info!("setting tidb-server to report unhealthy (shutting-down)");
+                health_for_signal.store(false, std::sync::atomic::Ordering::SeqCst);
+                if graceful_wait_secs > 0 {
+                    let wait_time = Duration::from_secs(graceful_wait_secs);
+                    tidb_base::log_info!(
+                        "waiting for stray connections before starting shutdown process",
+                        "waitTime" => wait_time,
+                    );
+                    tokio::time::sleep(wait_time).await;
+                }
+            }
+            let _ = stop_status.send(());
+            if has_status_server {
+                let _ = tokio::time::timeout(Duration::from_secs(5), status_done_rx).await;
+            }
+            let _ = serve_shutdown_tx.send(());
+        });
+        let shutdown = async {
+            let _ = serve_shutdown_rx.await;
+        };
+        // Steps 3-4: close MySQL TCP/Unix accept listeners via `Server::close()` ->
+        // `Server::drain_clients(15s, 1s)` -> `KillAllConnections()` while watchdogs,
+        // `/tidb/server/info`, `minstartts`, `all_schema_versions`, `mdlCheckLoop`, and
+        // `/tidb/server_id` stay alive throughout the drain window.
+        let serve_res = match engine_init {
+            EngineInit::Server {
+                server: tidb_server,
+                auto_reload,
+                ssl_ca,
+                ssl_key,
+                ssl_cert,
+                auto_tls,
+                rsa_key_size,
+            } => {
+                let bg_cancel = tokio_util::sync::CancellationToken::new();
+                let auto_tls_handle = if auto_reload {
+                    Some(tidb_server::tls::spawn_auto_tls_rotation(
+                        &ctrl_handle,
+                        bg_cancel.clone(),
+                        std::sync::Arc::clone(&tidb_server),
+                        tidb_server::tls::AutoTlsRotationConfig {
+                            ssl_ca,
+                            ssl_key,
+                            ssl_cert,
+                            auto_tls,
+                            rsa_key_size,
+                            min_tls_version: tidb_cfg.security.min_tls_version.clone(),
+                            temp_storage_path: tidb_cfg.temp_storage_path.clone(),
+                            interval: tidb_server::tls::AUTO_TLS_ROTATION_INTERVAL,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                tidb_server::tls::init_jwks_reload(
                     &ctrl_handle,
                     bg_cancel.clone(),
+                    &tidb_cfg.security.auth_token_jwks,
+                    &tidb_cfg.security.auth_token_refresh_interval,
+                );
+                let res = server_engine::serve(
+                    tcp_listener,
+                    unix_listener,
                     std::sync::Arc::clone(&tidb_server),
-                    tidb_server::tls::AutoTlsRotationConfig {
-                        ssl_ca,
-                        ssl_key,
-                        ssl_cert,
-                        auto_tls,
-                        rsa_key_size,
-                        min_tls_version: tidb_cfg.security.min_tls_version.clone(),
-                        temp_storage_path: tidb_cfg.temp_storage_path.clone(),
-                        interval: tidb_server::tls::AUTO_TLS_ROTATION_INTERVAL,
-                    },
-                ))
-            } else {
-                None
-            };
-            tidb_server::tls::init_jwks_reload(
-                &ctrl_handle,
-                bg_cancel.clone(),
-                &tidb_cfg.security.auth_token_jwks,
-                &tidb_cfg.security.auth_token_refresh_interval,
-            );
-            let res = server_engine::serve(
-                tcp_listener,
-                unix_listener,
-                tidb_server,
-                std::sync::Arc::clone(&session_mgr),
-                pool,
-                shutdown,
-            )
-            .await;
-            bg_cancel.cancel();
-            if let Some(handle) = auto_tls_handle {
-                let _ = handle.await;
+                    std::sync::Arc::clone(&session_mgr),
+                    pool,
+                    shutdown,
+                )
+                .await;
+                bg_cancel.cancel();
+                if let Some(handle) = auto_tls_handle {
+                    let _ = handle.await;
+                }
+                tidb_server.set_domain(None);
+                res
             }
-            res
-        } else {
-            let listener = tcp_listener.expect("tcp_listener bound for --protocol-engine=poc");
-            Server::new(config, factory)
-                .with_runtime(pool, admission)
-                .serve(listener, shutdown)
-                .await
+            EngineInit::Poc(factory) => {
+                let listener = tcp_listener.expect("tcp_listener bound for --protocol-engine=poc");
+                Server::new(config, factory)
+                    .with_runtime(pool, admission)
+                    .serve(listener, shutdown)
+                    .await
+            }
         };
+        signal_task.abort();
         // Step 3: stop and join the 100ms watchdogs (<= 5s) cleanly after Server::serve exits.
         let _ = stop_watchdogs_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), eq_done_rx).await;
@@ -1286,6 +1350,20 @@ fn main() {
         );
         let _ = tidb_log::sync();
         std::process::exit(1);
+    }
+}
+
+struct PocDomainHooks {
+    sync: SchemaSync,
+}
+
+impl tidb_server::server::DomainHooks for PocDomainHooks {
+    fn server_id(&self) -> u64 {
+        self.sync.server_id()
+    }
+
+    fn is_lost_connection_to_pd(&self) -> bool {
+        self.sync.is_lost_connection_to_pd()
     }
 }
 

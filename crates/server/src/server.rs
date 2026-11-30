@@ -6,11 +6,13 @@
 //! `health` & `DrainClients`, `SessionManager` hooks, and Server Prometheus metrics).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs};
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,6 +48,11 @@ use crate::user_connections::UserResourceLimits;
 
 /// Callback invoked when a local `SHUTDOWN` command is authorized or a critical error occurs.
 pub type LifecycleHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Task spawner hook used by [`Server::start_network_listener`] to place accepted connections on
+/// an external pool (such as `poc-server`'s `ExecPool`).
+pub type ConnSpawner =
+    Arc<dyn Fn(&'static str, Pin<Box<dyn Future<Output = ()> + Send>>) + Send + Sync>;
 
 /// Optional domain hooks injected via [`Server::set_domain`] (Go `*domain.Domain` surface used
 /// by `pkg/server/server.go`).
@@ -150,8 +157,10 @@ fn join_host_port(host: &str, port: usize) -> String {
     }
 }
 
+/// Binds a TCP listener honoring Go's dual-stack default (`0.0.0.0` / `::` with `IPV6_V6ONLY=0`)
+/// versus `enable-tcp4-only`.
 // glue: binds TCP listener honoring dual-stack default vs enable-tcp4-only
-fn bind_tcp_listener(host: &str, port: usize, tcp4_only: bool) -> io::Result<TcpListener> {
+pub fn bind_tcp_listener(host: &str, port: usize, tcp4_only: bool) -> io::Result<TcpListener> {
     let port_u16 = u16::try_from(port)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid port {port}")))?;
     let addr_str = join_host_port(host, port);
@@ -272,6 +281,8 @@ pub struct Server {
     /// Shared health indicator (`/status` HTTP 200 vs 500 and `COM_PING` OK vs `1053`).
     health: Arc<AtomicBool>,
     in_shutdown_mode: AtomicBool,
+    /// Ensures `start_shutdown()` runs the `graceful-wait-before-shutdown` sleep at most once.
+    shutdown_waited: AtomicBool,
     /// Serializes `Close()` / `registerConn()` shutdown transitions (Go `s.rwlock`).
     shutdown_lock: RwLock<()>,
     /// Server start unix timestamp in seconds (negative value simulates missing `ServerInfo`).
@@ -280,6 +291,7 @@ pub struct Server {
     concurrent_limiter: RwLock<TokenLimiter>,
     shutdown_hook: ArcSwapOption<LifecycleHook>,
     critical_error_hook: ArcSwapOption<LifecycleHook>,
+    conn_spawner: ArcSwapOption<ConnSpawner>,
     /// Bound TCP listener held until `Run()` takes it for accept loop or `closeListener()` drops it.
     tcp_listener: Mutex<Option<(TcpListener, Option<ProxyProtocolPolicy>)>>,
     /// Bound Unix socket listener held until `Run()` takes it or `closeListener()` drops it.
@@ -344,11 +356,13 @@ impl Server {
             extra_connection_count: AtomicU32::new(0),
             health: Arc::new(AtomicBool::new(false)),
             in_shutdown_mode: AtomicBool::new(false),
+            shutdown_waited: AtomicBool::new(false),
             shutdown_lock: RwLock::new(()),
             start_timestamp: AtomicI64::new(now_secs),
             concurrent_limiter: RwLock::new(TokenLimiter::new(token_limit)),
             shutdown_hook: ArcSwapOption::empty(),
             critical_error_hook: ArcSwapOption::empty(),
+            conn_spawner: ArcSwapOption::empty(),
             tcp_listener: Mutex::new(None),
             unix_listener: Mutex::new(None),
             listen_addr: RwLock::new(None),
@@ -528,11 +542,13 @@ impl Server {
             extra_connection_count: AtomicU32::new(0),
             health: Arc::new(AtomicBool::new(true)),
             in_shutdown_mode: AtomicBool::new(false),
+            shutdown_waited: AtomicBool::new(false),
             shutdown_lock: RwLock::new(()),
             start_timestamp: AtomicI64::new(now_secs),
             concurrent_limiter: RwLock::new(TokenLimiter::new(token_limit)),
             shutdown_hook: ArcSwapOption::empty(),
             critical_error_hook: ArcSwapOption::empty(),
+            conn_spawner: ArcSwapOption::empty(),
             tcp_listener: Mutex::new(None),
             unix_listener: Mutex::new(None),
             listen_addr: RwLock::new(None),
@@ -583,6 +599,34 @@ impl Server {
     // glue: shared health Arc<AtomicBool> handle for /status HTTP 500 coordination
     pub fn health_handle(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.health)
+    }
+
+    /// Attaches pre-bound TCP and/or Unix domain socket listeners (for `--port 0` tests or
+    /// `poc-server` early bind) so [`Self::run`] serves them without re-binding.
+    // glue: pre-bound listener attachment for poc-server and ephemeral-port tests
+    pub fn attach_listeners(
+        &self,
+        tcp_listener: Option<TcpListener>,
+        unix_listener: Option<(UnixListener, PathBuf)>,
+    ) {
+        if let Some(l) = tcp_listener {
+            if let Ok(bound_addr) = l.local_addr() {
+                self.port.store(bound_addr.port(), Ordering::SeqCst);
+                *self.listen_addr.write() = Some(bound_addr);
+            }
+            *self.tcp_listener.lock() = Some((l, None));
+        }
+        if let Some((l, path)) = unix_listener {
+            *self.socket_path.write() = Some(path);
+            *self.unix_listener.lock() = Some((l, None));
+        }
+    }
+
+    /// Installs an external task spawner for accepted client connections (used by `poc-server` to
+    /// isolate MySQL connection tasks onto `ExecPool`).
+    // glue: connection task spawner hook for ExecPool placement
+    pub fn set_conn_spawner(&self, spawner: Option<ConnSpawner>) {
+        self.conn_spawner.store(spawner.map(Arc::new));
     }
 
     /// Returns the server's bound Unix domain socket path, if listening on a Unix socket.
@@ -690,7 +734,6 @@ impl Server {
                     Some(policy) => Box::new(LazyProxyProtocolReader::new(
                         Box::new(r),
                         Arc::clone(&addr_slot),
-                        policy.header_timeout,
                         policy.fallbackable,
                     )),
                     None => Box::new(r),
@@ -719,7 +762,6 @@ impl Server {
                     Some(policy) => Box::new(LazyProxyProtocolReader::new(
                         Box::new(r),
                         Arc::clone(&addr_slot),
-                        policy.header_timeout,
                         policy.fallbackable,
                     )),
                     None => Box::new(r),
@@ -749,43 +791,43 @@ impl Server {
     pub fn init_tidb_listener(&self) -> Result<(), Error> {
         let mut has_tcp = self.tcp_listener.lock().is_some();
         let mut has_unix = self.unix_listener.lock().is_some();
-        if has_tcp || has_unix {
-            return Ok(());
-        }
+        let listeners_prebound = has_tcp || has_unix;
 
-        if !self.cfg.host.is_empty()
-            && (self.cfg.port != 0 || self.allow_ephemeral_port.load(Ordering::SeqCst))
-        {
-            let addr = join_host_port(&self.cfg.host, self.cfg.port);
-            let listener =
-                bind_tcp_listener(&self.cfg.host, self.cfg.port, self.cfg.enable_tcp4_only)
+        if !listeners_prebound {
+            if !self.cfg.host.is_empty()
+                && (self.cfg.port != 0 || self.allow_ephemeral_port.load(Ordering::SeqCst))
+            {
+                let addr = join_host_port(&self.cfg.host, self.cfg.port);
+                let listener =
+                    bind_tcp_listener(&self.cfg.host, self.cfg.port, self.cfg.enable_tcp4_only)
+                        .map_err(|e| errors::new(e.to_string()))?;
+                let bound_addr = listener
+                    .local_addr()
                     .map_err(|e| errors::new(e.to_string()))?;
-            let bound_addr = listener
-                .local_addr()
-                .map_err(|e| errors::new(e.to_string()))?;
-            tidb_base::log_info!(
-                "server is running MySQL protocol",
-                "addr" => addr.as_str(),
-            );
-            if self.cfg.port == 0 {
-                self.port.store(bound_addr.port(), Ordering::SeqCst);
+                tidb_base::log_info!(
+                    "server is running MySQL protocol",
+                    "addr" => addr.as_str(),
+                );
+                if self.cfg.port == 0 {
+                    self.port.store(bound_addr.port(), Ordering::SeqCst);
+                }
+                *self.listen_addr.write() = Some(bound_addr);
+                *self.tcp_listener.lock() = Some((listener, None));
+                has_tcp = true;
             }
-            *self.listen_addr.write() = Some(bound_addr);
-            *self.tcp_listener.lock() = Some((listener, None));
-            has_tcp = true;
-        }
 
-        if !self.cfg.socket.is_empty() {
-            cleanup_stale_socket(&self.cfg.socket)?;
-            let unix_listener =
-                UnixListener::bind(&self.cfg.socket).map_err(|e| errors::new(e.to_string()))?;
-            tidb_base::log_info!(
-                "server is running MySQL protocol",
-                "socket" => self.cfg.socket.as_str(),
-            );
-            *self.socket_path.write() = Some(PathBuf::from(&self.cfg.socket));
-            *self.unix_listener.lock() = Some((unix_listener, None));
-            has_unix = true;
+            if !self.cfg.socket.is_empty() {
+                cleanup_stale_socket(&self.cfg.socket)?;
+                let unix_listener =
+                    UnixListener::bind(&self.cfg.socket).map_err(|e| errors::new(e.to_string()))?;
+                tidb_base::log_info!(
+                    "server is running MySQL protocol",
+                    "socket" => self.cfg.socket.as_str(),
+                );
+                *self.socket_path.write() = Some(PathBuf::from(&self.cfg.socket));
+                *self.unix_listener.lock() = Some((unix_listener, None));
+                has_unix = true;
+            }
         }
 
         if !has_tcp && !has_unix {
@@ -794,7 +836,18 @@ impl Server {
             ));
         }
 
-        if !self.cfg.proxy_protocol.networks.is_empty() {
+        let proxy_already_set = self
+            .tcp_listener
+            .lock()
+            .as_ref()
+            .is_some_and(|(_, p)| p.is_some())
+            || self
+                .unix_listener
+                .lock()
+                .as_ref()
+                .is_some_and(|(_, p)| p.is_some());
+
+        if !self.cfg.proxy_protocol.networks.is_empty() && !proxy_already_set {
             let policy = if let Some(ov) = self.proxy_policy_override.read().clone() {
                 ov
             } else {
@@ -899,7 +952,11 @@ impl Server {
         if !is_closed(&self.ready_rx) {
             let _ = self.ready_tx.send(true);
         }
-        self.health.store(true, Ordering::SeqCst);
+        if !self.shutdown_waited.load(Ordering::SeqCst)
+            && !self.in_shutdown_mode.load(Ordering::SeqCst)
+        {
+            self.health.store(true, Ordering::SeqCst);
+        }
 
         let first = err_rx.recv().await.unwrap_or(Ok(()));
         first?;
@@ -939,22 +996,10 @@ impl Server {
                         res = tcp.accept() => {
                             match res {
                                 Ok((stream, peer_addr)) => {
-                                    let effective_policy = match proxy_policy {
-                                        Some(policy) => match policy.check_peer(Some(peer_addr.ip())) {
-                                            Ok(true) => Some(policy.clone()),
-                                            Ok(false) => None,
-                                            Err(pp_err) => {
-                                                drop(stream);
-                                                let err = errors::new(pp_err.to_string());
-                                                tidb_base::log_error!(
-                                                    "PROXY protocol failed",
-                                                    "error" => &err,
-                                                );
-                                                continue;
-                                            }
-                                        },
-                                        None => None,
-                                    };
+                                    let effective_policy = proxy_policy
+                                        .as_ref()
+                                        .filter(|policy| policy.check_peer(peer_addr.ip()))
+                                        .cloned();
                                     Ok(AcceptedStream::Tcp {
                                         stream,
                                         proxy_policy: effective_policy,
@@ -982,9 +1027,16 @@ impl Server {
                         }
                         res = unix.accept() => {
                             match res {
+                                // Intentional divergence from Go (go-exception: Go pkg/server/server.go:526-530
+                                // uses reflect to unwrap *net.UnixConn and panics when proxy-protocol.networks != "*";
+                                // Rust reads SO_PEERCRED directly from UnixStream and honors go-proxyprotocol's
+                                // checkAllowed rule by parsing PROXY headers on Unix sockets only when networks == "*").
                                 Ok((stream, _)) => Ok(AcceptedStream::Unix {
                                     stream,
-                                    proxy_policy: proxy_policy.clone(),
+                                    proxy_policy: proxy_policy
+                                        .as_ref()
+                                        .filter(|policy| policy.allowed.is_allow_all())
+                                        .cloned(),
                                 }),
                                 Err(io_err) => Err(io_err),
                             }
@@ -1056,9 +1108,19 @@ impl Server {
             }
 
             let server = Arc::clone(&self);
-            tokio::spawn(async move {
+            let fut = Box::pin(async move {
                 server.on_conn(client_conn).await;
             });
+            if let Some(spawner) = self.conn_spawner.load_full() {
+                let name = if is_unix_socket {
+                    "mysql-unix-conn"
+                } else {
+                    "mysql-conn"
+                };
+                spawner(name, fut);
+            } else {
+                tokio::spawn(fut);
+            }
         }
     }
 
@@ -1066,16 +1128,20 @@ impl Server {
     /// and waits `graceful-wait-before-shutdown` seconds for load balancers to drain stray traffic.
     // go: Server.startShutdown L1
     pub async fn start_shutdown(&self) {
-        tidb_base::log_info!("setting tidb-server to report unhealthy (shutting-down)");
-        self.health.store(false, Ordering::SeqCst);
-        let wait_secs = self.cfg.graceful_wait_before_shutdown;
-        if wait_secs > 0 {
-            let wait_time = Duration::from_secs(wait_secs as u64);
-            tidb_base::log_info!(
-                "waiting for stray connections before starting shutdown process",
-                "waitTime" => wait_time,
-            );
-            tokio::time::sleep(wait_time).await;
+        if !self.shutdown_waited.swap(true, Ordering::SeqCst) {
+            tidb_base::log_info!("setting tidb-server to report unhealthy (shutting-down)");
+            self.health.store(false, Ordering::SeqCst);
+            let wait_secs = self.cfg.graceful_wait_before_shutdown;
+            if wait_secs > 0 {
+                let wait_time = Duration::from_secs(wait_secs as u64);
+                tidb_base::log_info!(
+                    "waiting for stray connections before starting shutdown process",
+                    "waitTime" => wait_time,
+                );
+                tokio::time::sleep(wait_time).await;
+            }
+        } else {
+            self.health.store(false, Ordering::SeqCst);
         }
     }
 
@@ -1218,7 +1284,9 @@ impl Server {
         }
 
         let conn_info = conn.connect_info();
+        let session_mgr = self.session_manager();
         if let Some(ctx) = conn.ctx.as_deref_mut() {
+            ctx.set_session_manager(Some(session_mgr));
             ctx.set_connection_info(conn_info);
         }
         conn.sync_conn_control();
@@ -1560,46 +1628,6 @@ impl Server {
     // glue: active connection count test helper
     pub fn set_extra_connection_count(&self, count: u32) {
         self.extra_connection_count.store(count, Ordering::SeqCst);
-    }
-
-    /// Handles a handshake failure identically to Go `Server.onConn` (`server.go:698-715`).
-    /// Retained as a standalone helper for Part 2b direct-handshake tests.
-    // glue: standalone handshake-failure dispatcher for unit/integration tests
-    pub async fn handle_handshake_result(
-        &self,
-        conn: &mut ClientConn,
-        res: Result<(), Error>,
-    ) -> Result<(), Error> {
-        let Err(err) = res else {
-            return Ok(());
-        };
-        let remote_addr = conn.remote_addr();
-        let conn_id = conn.connection_id();
-        if is_eof_error(&err) {
-            tidb_base::log_debug!(
-                "EOF",
-                "conn" => conn_id,
-                "remote addr" => remote_addr.as_str(),
-            );
-        } else if err.code() == errno::ErrConCount as isize {
-            if let Err(write_err) = conn.write_error(&err, None).await {
-                tidb_base::log_warn!(
-                    "error in writing errConCount",
-                    "conn" => conn_id,
-                    "error" => &write_err,
-                    "remote addr" => remote_addr.as_str(),
-                );
-            }
-        } else {
-            tidb_metrics::handshake_error_inc();
-            tidb_base::log_warn!(
-                "Server.onConn handshake",
-                "conn" => conn_id,
-                "error" => &err,
-                "remote addr" => remote_addr.as_str(),
-            );
-        }
-        Err(err)
     }
 }
 

@@ -1,25 +1,18 @@
-//! Part 2c MySQL server loop for `--protocol-engine=server`.
+//! Part 2c/2f MySQL server loop for `--protocol-engine=server`.
 //!
-//! Wires `tidb-server`'s `Server`, `BufferedReadConn`, `PacketIO`, `ClientConn::handshake()`
-//! (TLS 1.2/1.3 `upgradeToTLS`, `auto-tls`, `mysql_native_password`, `caching_sha2_password`,
-//! `tidb_sm3_password`, `tidb_auth_token`, `auth_socket`, `REQUIRE SSL/X509/SAN`,
-//! `CONNECT_WITH_DB` `use_db`, `init_connect`, and `1040` connection-count checks), `QueryCtx`
-//! (`PocSessionCtx`), streaming `ClientConn::write_result_set`, and full Part 2c `ClientConn::run()`
-//! command loop (`COM_QUIT`, `COM_INIT_DB`, `COM_QUERY` + multi-statements, `COM_FIELD_LIST`,
-//! `COM_REFRESH`, `COM_SHUTDOWN`, `COM_STATISTICS`, `COM_PING`, `COM_CHANGE_USER`,
-//! `COM_SET_OPTION`, `COM_RESET_CONNECTION`, charset decode/encode, metrics, and panic recovery)
-//! into the live `tidb-server` binary.
+//! Delegates TCP / Unix domain socket accept loops, HAProxy PROXY protocol v1/v2, `PeerHost`,
+//! `ClientConn::handshake()`, `register_conn()`, `ClientConn::run()`, `Server::close()`, and
+//! `Server::drain_clients(15s, 1s)` directly to `tidb_server::server::Server` while placing each
+//! accepted connection on `poc-server`'s `ExecPool`.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tidb_runtime::ExecPool;
-use tidb_server::conn::{CONN_STATUS_SHUTDOWN, ClientConn};
-use tidb_server::proxy_protocol::ProxyProtocolPolicy;
-use tidb_server::server::{AcceptedStream, Server};
+use tidb_server::server::{ConnSpawner, Server};
 use tidb_server::session_mgr::ServerSessionManager;
-use tidb_sessionctx::session_mgr::SessionManager;
 use tokio::net::{TcpListener, UnixListener};
 
 /// Removes a stale Unix domain socket file before binding by delegating to
@@ -40,14 +33,15 @@ pub(crate) fn cleanup_stale_socket(path: &Path) -> std::io::Result<()> {
     })
 }
 
-/// Accepts MySQL TCP and/or Unix domain socket connections and serves each using the ported
-/// `tidb-server` transport and Part 2b [`ClientConn::handshake`] (including TLS 1.2/1.3 upgrade
-/// and Unix `SO_PEERCRED` `auth_socket` / R39) until `shutdown` resolves.
+/// Serves MySQL TCP and/or Unix domain socket listeners through ported
+/// [`tidb_server::server::Server`] (`Server::run` -> `start_network_listener` -> `on_conn`),
+/// spawning each accepted connection onto `pool`, and executing Go's `Server::close()` +
+/// `Server::drain_clients(15s, 1s)` sequence when `shutdown` resolves.
 pub(crate) async fn serve<Fut>(
     tcp_listener: Option<TcpListener>,
     unix_listener: Option<(UnixListener, PathBuf)>,
     server: Arc<Server>,
-    session_mgr: Arc<ServerSessionManager>,
+    _session_mgr: Arc<ServerSessionManager>,
     pool: ExecPool,
     shutdown: Fut,
 ) -> std::io::Result<()>
@@ -60,180 +54,38 @@ where
             "Server not configured to listen on either -socket or -host and -port",
         ));
     }
-    let pp_cfg = &server.config().proxy_protocol;
-    let proxy_policy = if !pp_cfg.networks.is_empty() {
-        match ProxyProtocolPolicy::new(&pp_cfg.networks, pp_cfg.header_timeout, pp_cfg.fallbackable)
-        {
-            Ok(policy) => {
-                if tcp_listener.is_some() {
-                    tidb_base::log_info!(
-                        "server is running MySQL protocol (through PROXY protocol)",
-                        "host" => server.config().host.as_str(),
-                    );
-                } else {
-                    tidb_base::log_info!(
-                        "server is running MySQL protocol (through PROXY protocol)",
-                        "socket" => server.config().socket.as_str(),
-                    );
-                }
-                Some(policy)
-            }
-            Err(err) => {
-                tidb_base::log_error!("ProxyProtocol networks parameter invalid");
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    err.to_string(),
-                ));
-            }
-        }
-    } else {
-        None
-    };
-    let (tcp_proxy_policy, unix_proxy_policy) = if tcp_listener.is_some() {
-        (proxy_policy, None)
-    } else {
-        (None, proxy_policy)
-    };
+
+    server.attach_listeners(tcp_listener, unix_listener);
+    let spawner: ConnSpawner = Arc::new(move |name, fut| {
+        pool.spawn_connection(name, fut);
+    });
+    server.set_conn_spawner(Some(spawner));
+
+    let run_fut = server.run();
+    tokio::pin!(run_fut);
     tokio::pin!(shutdown);
-    let unix_path = unix_listener.as_ref().map(|(_, p)| p.clone());
-    let unix_sock = unix_listener.map(|(l, _)| l);
 
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => {
-                server.set_health(false);
-                server.set_in_shutdown_mode(true);
-                session_mgr.kill_all_connections();
-                break;
-            }
-            accepted = async {
-                match tcp_listener.as_ref() {
-                    Some(l) => l.accept().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let (stream, peer_addr) = accepted?;
-                let effective_policy = match tcp_proxy_policy.as_ref() {
-                    Some(policy) => match policy.check_peer(Some(peer_addr.ip())) {
-                        Ok(true) => Some(policy.clone()),
-                        Ok(false) => None,
-                        Err(pp_err) => {
-                            drop(stream);
-                            let err = tidb_base::errors::new(pp_err.to_string());
-                            tidb_base::log_error!(
-                                "PROXY protocol failed",
-                                "error" => &err,
-                            );
-                            continue;
-                        }
-                    },
-                    None => None,
-                };
-                let cc = server.new_conn(AcceptedStream::Tcp {
-                    stream,
-                    proxy_policy: effective_policy,
-                });
-                let server = Arc::clone(&server);
-                let session_mgr = Arc::clone(&session_mgr);
-                pool.spawn("mysql-conn", async move {
-                    serve_client_conn_server_engine(cc, server, session_mgr).await;
-                });
-            }
-            accepted = async {
-                match unix_sock.as_ref() {
-                    Some(l) => l.accept().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let (stream, _peer) = accepted?;
-                let cc = server.new_conn(AcceptedStream::Unix {
-                    stream,
-                    proxy_policy: unix_proxy_policy.clone(),
-                });
-                let server = Arc::clone(&server);
-                let session_mgr = Arc::clone(&session_mgr);
-                pool.spawn("mysql-unix-conn", async move {
-                    serve_client_conn_server_engine(cc, server, session_mgr).await;
-                });
-            }
+    let run_res = tokio::select! {
+        res = &mut run_fut => {
+            server.close_listener().await;
+            res
         }
-    }
-    if let Some(path) = unix_path {
-        let _ = std::fs::remove_file(path);
-    }
-    Ok(())
-}
-
-/// Serves one accepted [`ClientConn`] through handshake, per-user connection limits,
-/// `ServerSessionManager` registration, command loop, and teardown cleanup.
-async fn serve_client_conn_server_engine(
-    mut cc: ClientConn,
-    server: Arc<Server>,
-    session_mgr: Arc<ServerSessionManager>,
-) {
-    let conn_id = cc.connection_id();
-
-    // 1. Run ported Part 2b `ClientConn::handshake()` (plaintext or TLS 1.2/1.3).
-    let hs_res = cc.handshake().await;
-    if server
-        .handle_handshake_result(&mut cc, hs_res)
-        .await
-        .is_err()
-    {
-        cleanup_conn(&mut cc, &session_mgr, conn_id);
-        return;
-    }
-
-    if cc.get_ctx().is_none() {
-        cleanup_conn(&mut cc, &session_mgr, conn_id);
-        return;
-    }
-    if let Err(err) = cc.increase_user_connections_count() {
-        let remote_addr = cc.remote_addr();
-        tidb_base::log_warn!(
-            "failed to increase the count of connections",
-            "conn" => conn_id,
-            "error" => &err,
-            "remote addr" => remote_addr.as_str(),
-        );
-        cleanup_conn(&mut cc, &session_mgr, conn_id);
-        return;
-    }
-    cc.sync_session_manager_registration();
-    let conn_info = cc.connect_info();
-    if let Some(ctx) = cc.get_ctx_mut() {
-        ctx.set_session_manager(Some(Arc::clone(&session_mgr) as Arc<dyn SessionManager>));
-        ctx.set_connection_info(conn_info);
-    }
-    cc.sync_conn_control();
-
-    // 2. Run ported Part 2c command loop (`ClientConn::run`).
-    cc.run().await;
-
-    // `ClientConn::run()` skips `cc.close()` when `KillAllConnections` already set
-    // `CONN_STATUS_SHUTDOWN` (matching Go `conn.go:1084` + `Server.onConn` `defer closeConn`),
-    // so always call idempotent `cc.close()` here to guarantee `tidb_server_connections`
-    // decrement, `ctx.close()`, and `conn_id` release.
-    cc.decrease_user_connection_count();
-    if let Err(err) = cc.close() {
-        tidb_base::terror::log(Some(&err));
-    }
-    session_mgr.remove_client(conn_id);
-}
-
-fn cleanup_conn(cc: &mut ClientConn, session_mgr: &ServerSessionManager, conn_id: u64) {
-    cc.set_status(CONN_STATUS_SHUTDOWN);
-    // `Server::new_conn` incremented `tidb_server_connections` on accept, so always run
-    // idempotent `cc.close()` on early handshake / user-limit rejection to decrement cleanly.
-    if let Err(err) = cc.close() {
-        tidb_base::terror::log(Some(&err));
-    }
-    session_mgr.unregister_conn(conn_id);
+        () = &mut shutdown => {
+            server.close().await;
+            let res = run_fut.await;
+            server
+                .drain_clients(Duration::from_secs(15), Duration::from_secs(1))
+                .await;
+            res
+        }
+    };
+    run_res.map_err(|err| std::io::Error::other(err.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use async_trait::async_trait;
     use tidb_base::mysql;
@@ -1348,6 +1200,412 @@ mod tests {
                     .then_some(())
             },
             "empty processlist and zero connection gauge after Part 2d teardown",
+        )
+        .await;
+        drop(cleanup);
+        drop(rt);
+    }
+
+    /// Wraps `TiDBContext` to support explicit `BEGIN` / `COMMIT` transaction state (`in_txn`)
+    /// without TiKV storage while delegating `SELECT` / handshake / auth to real `TiDBContext`.
+    struct TxnTestCtx(TiDBContext);
+
+    #[async_trait]
+    impl QueryCtx for TxnTestCtx {
+        fn status(&self) -> u16 {
+            self.0.status()
+        }
+        fn last_message(&self) -> String {
+            self.0.last_message()
+        }
+        fn affected_rows(&self) -> u64 {
+            self.0.affected_rows()
+        }
+        fn last_insert_id(&self) -> u64 {
+            self.0.last_insert_id()
+        }
+        fn warnings(&self) -> Vec<tidb_base::contextutil::SQLWarn> {
+            self.0.warnings()
+        }
+        fn warning_count(&self) -> u16 {
+            self.0.warning_count()
+        }
+        fn max_allowed_packet(&self) -> u64 {
+            self.0.max_allowed_packet()
+        }
+        fn connection_id(&self) -> u64 {
+            self.0.connection_id()
+        }
+        fn session_alias(&self) -> String {
+            self.0.session_alias()
+        }
+        fn enable_redact_log(&self) -> String {
+            self.0.enable_redact_log()
+        }
+        fn set_connection_status(&mut self, status: i32) {
+            self.0.set_connection_status(status);
+        }
+        fn add_in_packet_bytes(&self, bytes: u64) {
+            self.0.add_in_packet_bytes(bytes);
+        }
+        fn add_out_packet_bytes(&self, bytes: u64) {
+            self.0.add_out_packet_bytes(bytes);
+        }
+        fn get_character_set_results(&mut self) -> Result<String, tidb_base::Error> {
+            self.0.get_character_set_results()
+        }
+        fn get_character_set_client(&mut self) -> Result<String, tidb_base::Error> {
+            self.0.get_character_set_client()
+        }
+        fn get_global_system_var(&self, name: &str) -> Result<String, tidb_base::Error> {
+            self.0.get_global_system_var(name)
+        }
+        fn match_identity(
+            &self,
+            user: &str,
+            host: &str,
+        ) -> Result<(String, String), tidb_base::Error> {
+            self.0.match_identity(user, host)
+        }
+        fn auth_plugin_for_user(
+            &self,
+            auth_user: &str,
+            auth_host: &str,
+        ) -> Result<String, tidb_base::Error> {
+            self.0.auth_plugin_for_user(auth_user, auth_host)
+        }
+        fn get_user_resources(
+            &self,
+            auth_user: &str,
+            auth_host: &str,
+        ) -> Result<i64, tidb_base::Error> {
+            self.0.get_user_resources(auth_user, auth_host)
+        }
+        fn auth(
+            &mut self,
+            user: &tidb_server::driver::UserIdentity,
+            auth_data: &[u8],
+            salt: &[u8],
+            is_unix_socket: bool,
+        ) -> Result<(), tidb_base::Error> {
+            self.0.auth(user, auth_data, salt, is_unix_socket)
+        }
+        fn auth_without_verification(&mut self, user: &tidb_server::driver::UserIdentity) -> bool {
+            self.0.auth_without_verification(user)
+        }
+        fn set_port(&mut self, port: &str) {
+            self.0.set_port(port);
+        }
+        fn set_compression_level(&mut self, level: i32) {
+            self.0.set_compression_level(level);
+        }
+        fn set_compression_algorithm(&mut self, alg: isize) {
+            self.0.set_compression_algorithm(alg);
+        }
+        fn has_connection_admin_priv(&self) -> bool {
+            self.0.has_connection_admin_priv()
+        }
+        fn set_client_capability(&mut self, capability: u32) {
+            self.0.set_client_capability(capability);
+        }
+        fn set_collation(&mut self, co_id: i32) -> Result<(), tidb_base::Error> {
+            self.0.set_collation(co_id)
+        }
+        fn set_session_manager(&mut self, sm: Option<Arc<dyn SessionManager>>) {
+            self.0.set_session_manager(sm);
+        }
+        fn show_process(&self) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+            self.0.show_process()
+        }
+        fn sql_killer(&self) -> Arc<tidb_server::driver::SqlKiller> {
+            self.0.sql_killer()
+        }
+        fn kill_cancel(&self) -> tidb_runtime::cancel::KillCancel {
+            self.0.kill_cancel()
+        }
+        fn process_info_slot(
+            &self,
+        ) -> Arc<
+            tidb_server::driver::QueryCtxArcSwapOption<tidb_sessionctx::session_mgr::ProcessInfo>,
+        > {
+            self.0.process_info_slot()
+        }
+        fn in_txn(&self) -> bool {
+            self.0.in_txn()
+        }
+        fn set_connection_info(
+            &mut self,
+            info: tidb_sessionctx::variable::session_methods::ConnectionInfo,
+        ) {
+            self.0.set_connection_info(info);
+        }
+        fn parse(
+            &mut self,
+            sql: &str,
+        ) -> Result<
+            (
+                Vec<tidb_server::driver::QueryStmt>,
+                Vec<tidb_base::contextutil::SQLWarn>,
+            ),
+            tidb_base::Error,
+        > {
+            self.0.parse(sql)
+        }
+        async fn execute_stmt(
+            &mut self,
+            stmt: tidb_server::driver::QueryStmt,
+        ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
+            let sql_lower = stmt.raw_sql.trim().to_ascii_lowercase();
+            if sql_lower == "begin" {
+                self.0
+                    .session_mut()
+                    .vars_mut()
+                    .set_status_flag(mysql::ServerStatusInTrans, true);
+                return Ok(None);
+            }
+            if sql_lower == "commit" {
+                self.0
+                    .session_mut()
+                    .vars_mut()
+                    .set_status_flag(mysql::ServerStatusInTrans, false);
+                return Ok(None);
+            }
+            let rs = self.0.execute_stmt(stmt).await?;
+            Ok(rs.map(|r| Box::new(r) as Box<dyn tidb_server::driver::ResultSet>))
+        }
+        fn close(&mut self) -> Result<(), tidb_base::Error> {
+            self.0.close()
+        }
+        fn as_tidb_session(&self) -> Option<&Session> {
+            self.0.as_tidb_session()
+        }
+        fn as_tidb_session_mut(&mut self) -> Option<&mut Session> {
+            self.0.as_tidb_session_mut()
+        }
+        fn set_process_info(
+            &mut self,
+            sql: &str,
+            t: std::time::SystemTime,
+            command: u8,
+            max_execution_time: u64,
+        ) {
+            self.0.set_process_info(sql, t, command, max_execution_time);
+        }
+        fn set_command_value(&mut self, cmd: u8) {
+            self.0.set_command_value(cmd);
+        }
+        fn set_status_flag(&mut self, flag: u16, on: bool) {
+            self.0.set_status_flag(flag, on);
+        }
+        fn max_chunk_size(&self) -> usize {
+            self.0.max_chunk_size()
+        }
+        fn user(&self) -> Option<tidb_server::driver::UserIdentity> {
+            self.0.user()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self.0.as_any()
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self.0.as_any_mut()
+        }
+    }
+
+    struct TxnTestDriver(TestDriver);
+
+    #[async_trait]
+    impl IDriver for TxnTestDriver {
+        async fn open_ctx(
+            &self,
+            conn_id: u64,
+            capability: u32,
+            collation: u8,
+            _dbname: &str,
+            tls_state: Option<Arc<TlsConnectionState>>,
+        ) -> Result<Box<dyn QueryCtx>, tidb_base::Error> {
+            let mut se = Session::new(Dialect::MySQL, Box::new(TestGlobalAccessor));
+            se.set_domain_info_schema(Arc::clone(&self.0.1));
+            se.vars_mut().tls_connection_state = tls_state;
+            se.set_collation(i32::from(collation))?;
+            se.set_client_capability(capability);
+            se.set_connection_id(conn_id);
+            let inner = TiDBContext::from_session(se).with_privilege_handle(Arc::clone(&self.0.0));
+            Ok(Box::new(TxnTestCtx(inner)))
+        }
+    }
+
+    #[tokio::test]
+    async fn server_engine_drain_clients_preserves_in_txn_and_closes_idle_on_shutdown() {
+        let _guard = crate::status::tests::STATUS_SERVER_LOCK.lock().await;
+        let mut mp = MySQLPrivilege::new();
+        let mut rec = UserRecord::new("%", "alice", mysql::SelectPriv | mysql::SuperPriv);
+        rec.auth_plugin = auth_plugin::MYSQL_NATIVE_PASSWORD.to_owned();
+        rec.auth_string = test_encode_native("s3cr3t");
+        mp.add_user(rec);
+        let handle = Arc::new(PrivHandle::new(mp));
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        let is = Arc::new(b.build(1).await);
+        let driver: Arc<dyn IDriver> = Arc::new(TxnTestDriver(TestDriver(handle, is)));
+
+        let session_mgr = ServerSessionManager::new_standalone();
+        let srv = Server::new(driver, Arc::clone(&session_mgr), None);
+        let srv_handle_check = Arc::clone(&srv);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt = tidb_runtime::Runtime::new(tidb_runtime::RuntimeConfig::default()).unwrap();
+        let pool = rt.pool().clone();
+        let mgr_for_srv = Arc::clone(&session_mgr);
+        let srv_task = tokio::spawn(async move {
+            serve(Some(listener), None, srv, mgr_for_srv, pool, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        let mut cleanup = ServerCleanup {
+            stop_tx: Some(stop_tx),
+            session_mgr: Arc::clone(&session_mgr),
+        };
+
+        let base_caps = mysql::ClientProtocol41
+            | mysql::ClientSecureConnection
+            | mysql::ClientPluginAuth
+            | mysql::ClientLongPassword
+            | mysql::ClientDeprecateEOF;
+
+        let connect_alice = || async {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let (_seq, greeting) = read_pkt(&mut c).await;
+            let salt = extract_salt(&greeting);
+            let auth = native_scramble(&salt, "s3cr3t");
+            let resp = build_handshake_resp(
+                base_caps,
+                "alice",
+                &auth,
+                None,
+                Some(auth_plugin::MYSQL_NATIVE_PASSWORD),
+            );
+            write_pkt(&mut c, 1, &resp).await;
+            let (_seq, ok) = read_pkt(&mut c).await;
+            assert_eq!(ok[0], mysql::OKHeader);
+            c
+        };
+
+        // 1. Silent idle connection + idle connection that sends COM_PING after shutdown +
+        //    in-txn connection that runs `BEGIN ... SELECT 1 + 1 ... COMMIT`.
+        let mut idle_silent = connect_alice().await;
+        let mut idle_sender = connect_alice().await;
+        let mut txn_conn = connect_alice().await;
+
+        let mut begin_pkt = vec![mysql::ComQuery];
+        begin_pkt.extend_from_slice(b"BEGIN");
+        write_pkt(&mut txn_conn, 0, &begin_pkt).await;
+        let (_seq, begin_ok) = read_pkt(&mut txn_conn).await;
+        assert_eq!(begin_ok[0], mysql::OKHeader);
+
+        // Wait until all 3 connections have synchronized their ConnControl (`in_txn` visible).
+        poll_until(
+            || {
+                let clients = session_mgr.snapshot_clients();
+                (clients.len() == 3
+                    && clients
+                        .iter()
+                        .filter(|c| c.in_txn.load(std::sync::atomic::Ordering::SeqCst))
+                        .count()
+                        == 1)
+                    .then_some(())
+            },
+            "3 registered clients with 1 in_txn",
+        )
+        .await;
+
+        // 2. Trigger graceful shutdown (Server::close -> DrainClients(15s, 1s)).
+        if let Some(tx) = cleanup.stop_tx.take() {
+            let _ = tx.send(());
+        }
+
+        // Listener closes and server enters shutdown drain while still waiting on `txn_conn`.
+        poll_until(
+            || {
+                (!srv_handle_check.is_healthy() && srv_handle_check.is_in_shutdown_mode())
+                    .then_some(())
+            },
+            "server unhealthy and in shutdown mode",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !srv_task.is_finished(),
+            "server must remain alive waiting for in-txn connection during DrainClients"
+        );
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "listener must reject new connections after Server::close"
+        );
+
+        // An idle connection sending a command after shutdown exits immediately without running it.
+        write_pkt(&mut idle_sender, 0, &[mysql::ComPing]).await;
+        let mut eof_buf = [0u8; 8];
+        let idle_sender_eof =
+            tokio::time::timeout(Duration::from_secs(1), idle_sender.read_exact(&mut eof_buf))
+                .await
+                .expect("idle sender must close immediately on shutdown");
+        assert!(idle_sender_eof.is_err(), "expected EOF on idle_sender");
+        drop(idle_sender);
+
+        // 3. The in-txn connection survives shutdown and executes `SELECT 1 + 1` and `COMMIT` cleanly!
+        let mut sel_pkt = vec![mysql::ComQuery];
+        sel_pkt.extend_from_slice(b"SELECT 1 + 1");
+        write_pkt(&mut txn_conn, 0, &sel_pkt).await;
+        assert_eq!(read_pkt(&mut txn_conn).await, (1, vec![1]));
+        let _ = read_pkt(&mut txn_conn).await;
+        assert_eq!(read_pkt(&mut txn_conn).await, (3, vec![1, b'2']));
+        let (_seq, eof) = read_pkt(&mut txn_conn).await;
+        assert_eq!(eof[0], mysql::EOFHeader);
+        assert!(
+            !srv_task.is_finished(),
+            "server must still wait while transaction has not committed"
+        );
+
+        let mut commit_pkt = vec![mysql::ComQuery];
+        commit_pkt.extend_from_slice(b"COMMIT");
+        write_pkt(&mut txn_conn, 0, &commit_pkt).await;
+        let (_seq, commit_ok) = read_pkt(&mut txn_conn).await;
+        assert_eq!(
+            commit_ok[0],
+            mysql::OKHeader,
+            "in-txn COMMIT must succeed within DrainClients window"
+        );
+
+        // 4. Once `txn_conn` commits, `DrainClients` wakes immediately, kills `idle_silent`, and
+        //    `serve` exits well before the 15s drain timeout!
+        let serve_res = tokio::time::timeout(Duration::from_secs(2), srv_task)
+            .await
+            .expect("serve must exit immediately after in-txn connection finishes")
+            .unwrap();
+        assert!(serve_res.is_ok());
+
+        let idle_silent_eof =
+            tokio::time::timeout(Duration::from_secs(1), idle_silent.read_exact(&mut eof_buf))
+                .await
+                .expect(
+                    "silent idle connection must be closed once DrainClients kills remaining conns",
+                );
+        assert!(idle_silent_eof.is_err(), "expected EOF on idle_silent");
+        drop(idle_silent);
+        drop(txn_conn);
+
+        poll_until(
+            || {
+                (session_mgr.show_process_list().is_empty() && tidb_metrics::connections() == 0)
+                    .then_some(())
+            },
+            "empty processlist and zero connection gauge after DrainClients teardown",
         )
         .await;
         drop(cleanup);

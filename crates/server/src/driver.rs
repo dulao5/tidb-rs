@@ -8,6 +8,8 @@ use std::any::Any;
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
+// glue: re-export trait signature helper types for external QueryCtx test adapters
+pub use arc_swap::ArcSwapOption as QueryCtxArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::SQLWarn;
@@ -15,10 +17,10 @@ use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
 use tidb_execdetails::ppcpuusage::SQLCPUUsages;
 use tidb_expression::param::BinaryParam;
-use tidb_memory::sqlkiller::SqlKiller;
+pub use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
 use tidb_parser::ast::Stmt;
-use tidb_parser::auth::UserIdentity;
+pub use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::Session;

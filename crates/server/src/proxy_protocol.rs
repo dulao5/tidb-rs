@@ -3,10 +3,10 @@
 //!
 //! Supports:
 //! - CIDR / single-IP / comma-separated / `*` allowlist (`proxy-protocol.networks`)
+//! - Non-allowlisted sources served as plain connections (never dropped regardless of `fallbackable`)
 //! - Lazy header parsing on first read (so MySQL's server-first initial handshake never deadlocks
-//!   direct clients under `fallbackable = true`)
-//! - `proxy-protocol.header-timeout` (default 5s)
-//! - `proxy-protocol.fallbackable` (fallback to direct connection on non-PROXY payload or untrusted source)
+//!   direct clients under `fallbackable = true`, and `header-timeout` is not enforced in lazy mode)
+//! - `proxy-protocol.fallbackable` (fallback to direct connection on non-PROXY payload from allowlisted sources)
 //! - PROXY protocol v1 (`TCP4`, `TCP6`, `UNKNOWN`) and v2 (`PROXY`, `LOCAL`, `UNSPEC`, IPv4, IPv6, UNIX, TLVs).
 
 use std::fmt;
@@ -34,11 +34,10 @@ pub const V2_MIN_HEADER_LEN: usize = 16;
 /// Default PROXY protocol header read timeout when configured as `0` (5 seconds).
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Errors emitted during PROXY protocol network validation, source authorization, or header parsing.
+/// Errors emitted during PROXY protocol network validation or header parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProxyProtocolError {
     InvalidNetworks(String),
-    UntrustedSource(String),
     HeaderTimeout,
     InvalidHeader(String),
 }
@@ -48,9 +47,6 @@ impl fmt::Display for ProxyProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidNetworks(msg) => write!(f, "invalid proxy protocol networks: {msg}"),
-            Self::UntrustedSource(addr) => {
-                write!(f, "proxy protocol untrusted source address: {addr}")
-            }
             Self::HeaderTimeout => f.write_str("proxy protocol header read timeout"),
             Self::InvalidHeader(msg) => write!(f, "invalid proxy protocol header: {msg}"),
         }
@@ -94,16 +90,36 @@ impl ProxyAddrSlot {
         self.addrs.read().1.clone()
     }
 
-    /// Replaces the stored `(remote_addr, local_addr)` if non-`None`.
-    // glue: lazy PROXY protocol address updater
-    pub fn update(&self, remote_addr: Option<String>, local_addr: Option<String>) {
-        let mut guard = self.addrs.write();
+    /// Replaces the stored `remote_addr` if non-`None`, keeping `local_addr` at the socket's
+    /// real local address (matching Go `go-proxyprotocol`, which only overrides `RemoteAddr()`).
+    // glue: lazy PROXY protocol remote address updater
+    pub fn update_remote(&self, remote_addr: Option<String>) {
         if let Some(r) = remote_addr {
-            guard.0 = r;
+            self.addrs.write().0 = r;
         }
-        if let Some(l) = local_addr {
-            guard.1 = l;
-        }
+    }
+}
+
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to `IpAddr::V4`.
+// glue: canonicalize IPv4-mapped IPv6 peer address for CIDR matching
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Formats an IPv6 address and port matching Go `net.TCPAddr.String()` (unmapping `::ffff:a.b.c.d`
+/// to IPv4 dotted-quad `a.b.c.d:port`).
+// glue: Go net.TCPAddr.String parity for IPv4-mapped IPv6 addresses
+fn format_ipv6_host_port(ip: Ipv6Addr, port: u16) -> String {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        format!("{v4}:{port}")
+    } else {
+        format!("[{ip}]:{port}")
     }
 }
 
@@ -115,22 +131,12 @@ enum CidrEntry {
 }
 
 impl CidrEntry {
-    // glue: checks whether ip falls within this CIDR prefix
+    // glue: checks whether canonicalized ip falls within this CIDR prefix without cross-family matching
     fn contains(&self, ip: IpAddr) -> bool {
-        match (*self, ip) {
+        match (*self, canonicalize_ip(ip)) {
             (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
-            (Self::V4 { network, mask }, IpAddr::V6(v6)) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    (u32::from(v4) & mask) == network
-                } else {
-                    false
-                }
-            }
             (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
-            (Self::V6 { network, mask }, IpAddr::V4(v4)) => {
-                let mapped = v4.to_ipv6_mapped();
-                (u128::from(mapped) & mask) == network
-            }
+            _ => false,
         }
     }
 }
@@ -146,29 +152,29 @@ impl AllowedNetworks {
     /// Parses a `proxy-protocol.networks` specification (`"*"` or comma-separated IPs/CIDRs).
     // glue: Go proxyprotocol.NewLazyListener allowlist parser
     pub fn parse(networks: &str) -> Result<Self, ProxyProtocolError> {
-        let trimmed = networks.trim();
-        if trimmed.is_empty() {
-            return Err(ProxyProtocolError::InvalidNetworks(
-                "empty networks list".to_owned(),
-            ));
-        }
-        if trimmed == "*" {
+        if networks == "*" {
             return Ok(Self {
                 allow_all: true,
                 entries: Vec::new(),
             });
         }
+        if networks.trim().is_empty() {
+            return Err(ProxyProtocolError::InvalidNetworks(
+                "empty networks list".to_owned(),
+            ));
+        }
         let mut entries = Vec::new();
-        for raw_item in trimmed.split(',') {
+        for raw_item in networks.split(',') {
             let item = raw_item.trim();
             if item.is_empty() {
-                continue;
+                return Err(ProxyProtocolError::InvalidNetworks(
+                    "empty network entry".to_owned(),
+                ));
             }
             if item == "*" {
-                return Ok(Self {
-                    allow_all: true,
-                    entries: Vec::new(),
-                });
+                return Err(ProxyProtocolError::InvalidNetworks(
+                    "wildcard '*' must be the entire networks value".to_owned(),
+                ));
             }
             if let Some((ip_str, prefix_str)) = item.split_once('/') {
                 let ip: IpAddr = ip_str.parse().map_err(|_| {
@@ -220,17 +226,15 @@ impl AllowedNetworks {
                         network: u32::from(v4),
                         mask: u32::MAX,
                     }),
+                    // Intentional divergence from Go go-proxyprotocol (go-exception: bare IPv6
+                    // address without /prefix uses /128 host mask instead of Go's `saip + "/32"`
+                    // quirk in proxy_protocol.go:101, which rejects bare IPv6 literals).
                     IpAddr::V6(v6) => entries.push(CidrEntry::V6 {
                         network: u128::from(v6),
                         mask: u128::MAX,
                     }),
                 }
             }
-        }
-        if entries.is_empty() {
-            return Err(ProxyProtocolError::InvalidNetworks(
-                "no valid network entries".to_owned(),
-            ));
         }
         Ok(Self {
             allow_all: false,
@@ -288,29 +292,12 @@ impl ProxyProtocolPolicy {
         self
     }
 
-    /// Checks whether an accepted peer IP is authorized for PROXY protocol.
-    ///
-    /// - Returns `Ok(true)` if the peer is trusted and should parse PROXY protocol headers.
-    /// - Returns `Ok(false)` if the peer is untrusted AND `fallbackable == true` (treat as direct
-    ///   connection without trusting any PROXY header).
-    /// - Returns `Err(io::Error)` wrapping [`ProxyProtocolError::UntrustedSource`] if the peer is
-    ///   untrusted AND `fallbackable == false`.
+    /// Returns `true` if `peer_ip` is in `proxy-protocol.networks` and should parse PROXY protocol
+    /// headers, or `false` if the peer should be served as a plain connection without PROXY
+    /// header parsing (matching Go `go-proxyprotocol` `acceptLoop` + `checkAllowed`).
     // glue: per-accept source network authorization check
-    pub fn check_peer(&self, peer_ip: Option<IpAddr>) -> io::Result<bool> {
-        let Some(ip) = peer_ip else {
-            // Unix domain socket has no peer IP; allow PROXY protocol on Unix socket.
-            return Ok(true);
-        };
-        if self.allowed.is_allowed(ip) {
-            return Ok(true);
-        }
-        if self.fallbackable {
-            return Ok(false);
-        }
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            ProxyProtocolError::UntrustedSource(ip.to_string()),
-        ))
+    pub fn check_peer(&self, peer_ip: IpAddr) -> bool {
+        self.allowed.is_allowed(peer_ip)
     }
 }
 
@@ -338,7 +325,7 @@ pub fn parse_v1_line(line: &[u8]) -> Result<(Option<String>, Option<String>), Pr
     let rest = text
         .strip_prefix("PROXY ")
         .ok_or_else(|| ProxyProtocolError::InvalidHeader("missing PROXY v1 prefix".to_owned()))?;
-    if rest == "UNKNOWN" || rest.starts_with("UNKNOWN ") {
+    if rest == "UNKNOWN" {
         return Ok((None, None));
     }
     let parts: Vec<&str> = rest.split(' ').collect();
@@ -378,9 +365,22 @@ pub fn parse_v1_line(line: &[u8]) -> Result<(Option<String>, Option<String>), Pr
                 ProxyProtocolError::InvalidHeader(format!("invalid v1 TCP6 dst IP: {dst_ip_str}"))
             })?;
             Ok((
-                Some(format!("[{src_ip}]:{src_port}")),
-                Some(format!("[{dst_ip}]:{dst_port}")),
+                Some(format_ipv6_host_port(src_ip, src_port)),
+                Some(format_ipv6_host_port(dst_ip, dst_port)),
             ))
+        }
+        "UNKNOWN" => {
+            let _: IpAddr = src_ip_str.parse().map_err(|_| {
+                ProxyProtocolError::InvalidHeader(format!(
+                    "invalid v1 UNKNOWN src IP: {src_ip_str}"
+                ))
+            })?;
+            let _: IpAddr = dst_ip_str.parse().map_err(|_| {
+                ProxyProtocolError::InvalidHeader(format!(
+                    "invalid v1 UNKNOWN dst IP: {dst_ip_str}"
+                ))
+            })?;
+            Ok((None, None))
         }
         other => Err(ProxyProtocolError::InvalidHeader(format!(
             "unsupported v1 protocol: {other}"
@@ -426,13 +426,13 @@ pub fn parse_v2_header(
         ));
     }
     let payload = &header[V2_MIN_HEADER_LEN..V2_MIN_HEADER_LEN + addr_len];
-    // Command LOCAL (0) or UNSPEC family (0): keep original connection addresses.
-    if command == 0 || family == 0 {
+    // Command LOCAL (0) or UNSPEC family/transport (0): keep original connection addresses.
+    if command == 0 || family == 0 || transport == 0 {
         return Ok((None, None));
     }
-    match family {
-        // AF_INET (IPv4): 4B src IP + 4B dst IP + 2B src port + 2B dst port (+ optional TLVs)
-        1 => {
+    match fam_proto {
+        // AF_INET + STREAM (TCPv4): 4B src IP + 4B dst IP + 2B src port + 2B dst port (+ optional TLVs)
+        0x11 => {
             if payload.len() < 12 {
                 return Err(ProxyProtocolError::InvalidHeader(
                     "v2 IPv4 payload shorter than 12 bytes".to_owned(),
@@ -447,8 +447,8 @@ pub fn parse_v2_header(
                 Some(format!("{dst_ip}:{dst_port}")),
             ))
         }
-        // AF_INET6 (IPv6): 16B src IP + 16B dst IP + 2B src port + 2B dst port (+ optional TLVs)
-        2 => {
+        // AF_INET6 + STREAM (TCPv6): 16B src IP + 16B dst IP + 2B src port + 2B dst port (+ optional TLVs)
+        0x21 => {
             if payload.len() < 36 {
                 return Err(ProxyProtocolError::InvalidHeader(
                     "v2 IPv6 payload shorter than 36 bytes".to_owned(),
@@ -463,12 +463,15 @@ pub fn parse_v2_header(
             let src_port = u16::from_be_bytes([payload[32], payload[33]]);
             let dst_port = u16::from_be_bytes([payload[34], payload[35]]);
             Ok((
-                Some(format!("[{src_ip}]:{src_port}")),
-                Some(format!("[{dst_ip}]:{dst_port}")),
+                Some(format_ipv6_host_port(src_ip, src_port)),
+                Some(format_ipv6_host_port(dst_ip, dst_port)),
             ))
         }
-        // AF_UNIX: 108B src + 108B dst (keep peer addresses)
-        3 => {
+        // AF_INET + DGRAM (0x12) and AF_INET6 + DGRAM (0x22): keep original connection addresses
+        // (matching Go go-proxyprotocol extraceClientIPV2 default branch).
+        0x12 | 0x22 => Ok((None, None)),
+        // AF_UNIX (0x31 / 0x32): 108B src + 108B dst (keep peer addresses)
+        0x31 | 0x32 => {
             if payload.len() < 216 {
                 return Err(ProxyProtocolError::InvalidHeader(
                     "v2 UNIX payload shorter than 216 bytes".to_owned(),
@@ -497,6 +500,9 @@ pub async fn read_proxy_header<R: AsyncRead + Unpin>(
 }
 
 // glue: inner PROXY v1/v2 incremental header reader
+// Intentional divergence from Go go-proxyprotocol (go-exception: loops incrementally to reassemble
+// split PROXY headers across multiple TCP reads instead of Go's single 108-byte Read in
+// proxy_protocol.go:399, making fragmented/pipelined PROXY headers strictly more reliable).
 async fn read_proxy_header_inner<R: AsyncRead + Unpin>(
     reader: &mut R,
     fallbackable: bool,
@@ -598,7 +604,6 @@ enum LazyReadState {
     Pending {
         inner: Option<DynRead>,
         addr_slot: Arc<ProxyAddrSlot>,
-        timeout: Duration,
         fallbackable: bool,
     },
     ReadingHeader(HeaderFuture),
@@ -611,7 +616,10 @@ enum LazyReadState {
 }
 
 /// Lazy `AsyncRead` wrapper that parses a HAProxy PROXY protocol v1/v2 header on the first read,
-/// updating the shared [`ProxyAddrSlot`] before delivering the MySQL stream bytes.
+/// updating the shared [`ProxyAddrSlot`] remote address before delivering the MySQL stream bytes.
+///
+/// Matches Go `go-proxyprotocol` `NewLazyListener` (`proxy_protocol.go:388-398, 415-418`): does
+/// not apply `header-timeout` in lazy mode, and never overrides `local_addr`.
 pub struct LazyProxyProtocolReader {
     state: LazyReadState,
 }
@@ -619,17 +627,11 @@ pub struct LazyProxyProtocolReader {
 impl LazyProxyProtocolReader {
     /// Wraps `inner` with lazy PROXY protocol v1/v2 parsing on first read.
     // glue: constructor for LazyProxyProtocolReader
-    pub fn new(
-        inner: DynRead,
-        addr_slot: Arc<ProxyAddrSlot>,
-        timeout: Duration,
-        fallbackable: bool,
-    ) -> Self {
+    pub fn new(inner: DynRead, addr_slot: Arc<ProxyAddrSlot>, fallbackable: bool) -> Self {
         Self {
             state: LazyReadState::Pending {
                 inner: Some(inner),
                 addr_slot,
-                timeout,
                 fallbackable,
             },
         }
@@ -648,22 +650,20 @@ impl AsyncRead for LazyProxyProtocolReader {
                 LazyReadState::Pending {
                     inner,
                     addr_slot,
-                    timeout,
                     fallbackable,
                 } => {
                     let mut raw = inner.take().expect("inner present in Pending state");
                     let slot = Arc::clone(addr_slot);
-                    let timeout = *timeout;
                     let fallbackable = *fallbackable;
                     let fut: HeaderFuture = Box::pin(async move {
-                        let outcome = read_proxy_header(&mut raw, timeout, fallbackable).await?;
+                        let outcome = read_proxy_header_inner(&mut raw, fallbackable).await?;
                         let leftover = match outcome {
                             HeaderOutcome::Parsed {
                                 src_addr,
-                                dst_addr,
+                                dst_addr: _,
                                 leftover,
                             } => {
-                                slot.update(src_addr, dst_addr);
+                                slot.update_remote(src_addr);
                                 leftover
                             }
                             HeaderOutcome::Fallback(bytes) => bytes,
@@ -774,17 +774,60 @@ mod tests {
         assert!(star.is_allowed("192.0.2.1".parse().unwrap()));
         assert!(star.is_allowed("::1".parse().unwrap()));
 
-        let list = AllowedNetworks::parse("10.0.0.0/8, 192.168.1.5, ::1/128").unwrap();
+        let list = AllowedNetworks::parse("10.0.0.0/8, 192.168.1.5, ::1/128, 2001:db8::1").unwrap();
         assert!(list.is_allowed("10.255.0.1".parse().unwrap()));
         assert!(list.is_allowed("192.168.1.5".parse().unwrap()));
         assert!(!list.is_allowed("192.168.1.6".parse().unwrap()));
         assert!(list.is_allowed("::1".parse().unwrap()));
+        assert!(list.is_allowed("2001:db8::1".parse().unwrap()));
+        assert!(!list.is_allowed("2001:db8::2".parse().unwrap()));
         assert!(list.is_allowed("::ffff:10.1.2.3".parse().unwrap()));
         assert!(!list.is_allowed("172.16.0.1".parse().unwrap()));
+
+        // Should #3: Go proxy_protocol.go:89-107 strict parsing & family separation.
+        // 1. Only exact "*" means allow-all; "10.0.0.1, *" and " * " must fail.
+        assert!(matches!(
+            AllowedNetworks::parse("10.0.0.1, *"),
+            Err(ProxyProtocolError::InvalidNetworks(_))
+        ));
+        assert!(matches!(
+            AllowedNetworks::parse(" * "),
+            Err(ProxyProtocolError::InvalidNetworks(_))
+        ));
+        // 2. Trailing comma or empty items must fail.
+        assert!(matches!(
+            AllowedNetworks::parse("10.0.0.1,"),
+            Err(ProxyProtocolError::InvalidNetworks(_))
+        ));
+        assert!(matches!(
+            AllowedNetworks::parse(",10.0.0.1"),
+            Err(ProxyProtocolError::InvalidNetworks(_))
+        ));
+        assert!(matches!(
+            AllowedNetworks::parse("10.0.0.1,,10.0.0.2"),
+            Err(ProxyProtocolError::InvalidNetworks(_))
+        ));
+        // 3. IPv6 CIDR must NOT match IPv4 client (and vice versa).
+        let v6_all = AllowedNetworks::parse("::/0").unwrap();
+        assert!(v6_all.is_allowed("2001:db8::1".parse().unwrap()));
+        assert!(!v6_all.is_allowed("1.2.3.4".parse().unwrap()));
+        assert!(!v6_all.is_allowed("::ffff:1.2.3.4".parse().unwrap()));
+
+        let v4_all = AllowedNetworks::parse("0.0.0.0/0").unwrap();
+        assert!(v4_all.is_allowed("1.2.3.4".parse().unwrap()));
+        assert!(v4_all.is_allowed("::ffff:1.2.3.4".parse().unwrap()));
+        assert!(!v4_all.is_allowed("::1".parse().unwrap()));
 
         assert!(AllowedNetworks::parse("").is_err());
         assert!(AllowedNetworks::parse("not-an-ip").is_err());
         assert!(AllowedNetworks::parse("10.0.0.0/33").is_err());
+
+        // Must #2: non-allowlisted peers return false regardless of fallbackable (never Err).
+        let strict = ProxyProtocolPolicy::new("10.0.0.0/8", 5, false).unwrap();
+        assert!(strict.check_peer("10.1.2.3".parse().unwrap()));
+        assert!(!strict.check_peer("127.0.0.1".parse().unwrap()));
+        let fallback = ProxyProtocolPolicy::new("10.0.0.0/8", 5, true).unwrap();
+        assert!(!fallback.check_peer("127.0.0.1".parse().unwrap()));
     }
 
     #[tokio::test]
@@ -825,7 +868,43 @@ mod tests {
             }
         );
 
-        // v1 UNKNOWN
+        // Must #3: v1 TCP6 IPv4-mapped IPv6 addresses normalize to dotted-quad IPv4:port.
+        let (mut server, mut client) = tokio::io::duplex(256);
+        client
+            .write_all(b"PROXY TCP6 ::ffff:1.2.3.4 ::ffff:127.0.0.1 1000 4000\r\n")
+            .await
+            .unwrap();
+        let out = read_proxy_header(&mut server, Duration::from_secs(1), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            HeaderOutcome::Parsed {
+                src_addr: Some("1.2.3.4:1000".to_owned()),
+                dst_addr: Some("127.0.0.1:4000".to_owned()),
+                leftover: Vec::new(),
+            }
+        );
+
+        // Must #3: v2 AF_INET6 IPv4-mapped IPv6 addresses normalize to dotted-quad IPv4:port.
+        let (mut server, mut client) = tokio::io::duplex(256);
+        let mapped_src = Ipv4Addr::new(1, 2, 3, 4).to_ipv6_mapped();
+        let mapped_dst = Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped();
+        let v2_mapped = encode_v2_header_tcp6(mapped_src, 1000, mapped_dst, 4000, &[]);
+        client.write_all(&v2_mapped).await.unwrap();
+        let out = read_proxy_header(&mut server, Duration::from_secs(1), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            HeaderOutcome::Parsed {
+                src_addr: Some("1.2.3.4:1000".to_owned()),
+                dst_addr: Some("127.0.0.1:4000".to_owned()),
+                leftover: Vec::new(),
+            }
+        );
+
+        // v1 UNKNOWN (exact) & reject "PROXY UNKNOWN foo"
         let (mut server, mut client) = tokio::io::duplex(256);
         client.write_all(b"PROXY UNKNOWN\r\nabc").await.unwrap();
         let out = read_proxy_header(&mut server, Duration::from_secs(1), false)
@@ -839,6 +918,12 @@ mod tests {
                 leftover: b"abc".to_vec(),
             }
         );
+        let (mut server, mut client) = tokio::io::duplex(256);
+        client.write_all(b"PROXY UNKNOWN foo\r\n").await.unwrap();
+        let err = read_proxy_header(&mut server, Duration::from_secs(1), false)
+            .await
+            .unwrap_err();
+        assert!(is_proxy_protocol_io_error(&err));
 
         // v2 TCP4 with TLV + pipelined payload
         let (mut server, mut client) = tokio::io::duplex(256);
@@ -862,6 +947,18 @@ mod tests {
                 leftover: b"mysql".to_vec(),
             }
         );
+
+        // Nit: v2 UDP families (0x12 IPv4/UDP, 0x22 IPv6/UDP) keep original connection addresses.
+        for fam_proto in [0x12u8, 0x22u8] {
+            let mut udp_hdr = Vec::with_capacity(16);
+            udp_hdr.extend_from_slice(V2_SIGNATURE);
+            udp_hdr.push(0x21); // v2 PROXY
+            udp_hdr.push(fam_proto);
+            let addr_bytes = if fam_proto == 0x12 { 12usize } else { 36usize };
+            udp_hdr.extend_from_slice(&(addr_bytes as u16).to_be_bytes());
+            udp_hdr.resize(16 + addr_bytes, 1);
+            assert_eq!(parse_v2_header(&udp_hdr).unwrap(), (None, None));
+        }
 
         // Fallbackable direct client bytes
         let (mut server, mut client) = tokio::io::duplex(256);
@@ -888,12 +985,79 @@ mod tests {
             .unwrap_err();
         assert!(is_proxy_protocol_io_error(&err));
 
-        // Header timeout -> ProxyProtocolError
+        // Non-lazy read_proxy_header timeout -> ProxyProtocolError
         let (mut server, _client) = tokio::io::duplex(256);
         let err = read_proxy_header(&mut server, Duration::from_millis(30), false)
             .await
             .unwrap_err();
         assert!(is_proxy_protocol_io_error(&err));
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn lazy_mode_ignores_header_timeout_and_preserves_local_addr() {
+        // Should #1: lazy mode does NOT enforce header_timeout even when configured short (50ms).
+        let policy = ProxyProtocolPolicy::new("*", 1, true)
+            .unwrap()
+            .with_timeout(Duration::from_millis(50));
+        assert_eq!(policy.header_timeout, Duration::from_millis(50));
+        let (server, mut client) = tokio::io::duplex(256);
+        let slot = ProxyAddrSlot::new("10.0.0.1:50000", "192.168.10.20:4000");
+        let mut reader =
+            LazyProxyProtocolReader::new(Box::new(server), Arc::clone(&slot), policy.fallbackable);
+
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            client.write_all(b"direct-mysql-bytes").await.unwrap();
+        });
+
+        let mut buf = [0u8; 32];
+        let n = reader.read(&mut buf).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(&buf[..n], b"direct-mysql-bytes");
+        assert_eq!(slot.remote_addr(), "10.0.0.1:50000");
+        assert_eq!(slot.local_addr(), "192.168.10.20:4000");
+
+        // Should #2: PROXY v1 & v2 update remote_addr ONLY and keep local_addr at socket's real address.
+        let (server_v1, mut client_v1) = tokio::io::duplex(256);
+        let slot_v1 = ProxyAddrSlot::new("10.0.0.2:50001", "192.168.10.20:4000");
+        let mut reader_v1 =
+            LazyProxyProtocolReader::new(Box::new(server_v1), Arc::clone(&slot_v1), false);
+        client_v1
+            .write_all(b"PROXY TCP4 203.0.113.5 198.18.0.99 12345 9999\r\npayload")
+            .await
+            .unwrap();
+        let mut out_v1 = [0u8; 16];
+        let n1 = reader_v1.read(&mut out_v1).await.unwrap();
+        assert_eq!(&out_v1[..n1], b"payload");
+        assert_eq!(slot_v1.remote_addr(), "203.0.113.5:12345");
+        assert_eq!(
+            slot_v1.local_addr(),
+            "192.168.10.20:4000",
+            "local_addr must stay the real socket address after PROXY v1"
+        );
+
+        let (server_v2, mut client_v2) = tokio::io::duplex(256);
+        let slot_v2 = ProxyAddrSlot::new("10.0.0.3:50002", "192.168.10.20:4000");
+        let mut reader_v2 =
+            LazyProxyProtocolReader::new(Box::new(server_v2), Arc::clone(&slot_v2), false);
+        let mut v2 = encode_v2_header_tcp6(
+            Ipv4Addr::new(203, 0, 113, 6).to_ipv6_mapped(),
+            23456,
+            Ipv4Addr::new(198, 18, 0, 99).to_ipv6_mapped(),
+            9999,
+            &[],
+        );
+        v2.extend_from_slice(b"v2ok");
+        client_v2.write_all(&v2).await.unwrap();
+        let mut out_v2 = [0u8; 16];
+        let n2 = reader_v2.read(&mut out_v2).await.unwrap();
+        assert_eq!(&out_v2[..n2], b"v2ok");
+        assert_eq!(slot_v2.remote_addr(), "203.0.113.6:23456");
+        assert_eq!(
+            slot_v2.local_addr(),
+            "192.168.10.20:4000",
+            "local_addr must stay the real socket address after PROXY v2"
+        );
     }
 }

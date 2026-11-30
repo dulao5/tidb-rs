@@ -736,9 +736,9 @@ async fn proxy_protocol_v1_v2_fallback_timeout_and_untrusted() {
         .await;
     handle.await.unwrap().unwrap();
 
-    // (c) networks = "*", fallbackable = false, short 60ms timeout:
-    //     1) direct client fails handshake;
-    //     2) silent client times out cleanly.
+    // (c) networks = "*", fallbackable = false, short 60ms header-timeout:
+    //     1) direct non-PROXY client fails handshake immediately;
+    //     2) lazy mode ignores header-timeout so a valid PROXY client arriving after >60ms succeeds!
     let mut strict_cfg = Config {
         host: "127.0.0.1".to_owned(),
         port: 0,
@@ -766,24 +766,32 @@ async fn proxy_protocol_v1_v2_fallback_timeout_and_untrusted() {
         "non-fallbackable direct client must fail"
     );
 
-    // Silent client hits PROXY header timeout and gets disconnected cleanly.
-    let mut silent = TcpStream::connect(strict_addr).await.unwrap();
-    let (_seq, greeting) = read_mysql_packet(&mut silent).await.unwrap();
+    // Delayed PROXY v1 client sending after 120ms (> 60ms configured timeout) must succeed
+    // because Go's NewLazyListener does not enforce header-timeout in lazy mode.
+    let mut delayed = TcpStream::connect(strict_addr).await.unwrap();
+    let (_seq, greeting) = read_mysql_packet(&mut delayed).await.unwrap();
     assert_eq!(greeting[0], 10);
-    let mut tmp = [0u8; 64];
-    let timed = tokio::time::timeout(Duration::from_millis(400), silent.read(&mut tmp))
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    delayed
+        .write_all(b"PROXY TCP4 198.51.100.30 127.0.0.1 50003 4000\r\n")
         .await
-        .expect("server should drop silent client after PROXY header timeout");
-    assert!(
-        timed.is_err() || matches!(timed, Ok(0)) || tmp[4] == mysql::ErrHeader,
-        "silent client must be rejected after timeout"
+        .unwrap();
+    let resp = build_handshake_response("proxyuser", mysql::AuthNativePassword, &[]);
+    write_mysql_packet(&mut delayed, 1, &resp).await.unwrap();
+    let (_seq, delayed_ok) = read_mysql_packet(&mut delayed).await.unwrap();
+    assert_eq!(
+        delayed_ok[0],
+        mysql::OKHeader,
+        "lazy mode must not enforce header-timeout"
     );
+    drop(delayed);
 
     strict_srv.close().await;
     strict_handle.await.unwrap().unwrap();
 
-    // (d) Untrusted source (`networks = "10.0.0.0/8"`, client connects from `127.0.0.1`,
-    //     `fallbackable = false`) is rejected right at accept!
+    // (d) Non-allowlisted source (`networks = "10.0.0.0/8"`, client connects from `127.0.0.1`,
+    //     `fallbackable = false`) is served as a plain connection without PROXY parsing (Must #2),
+    //     while spoofed PROXY headers from 127.0.0.1 are rejected as malformed MySQL packets.
     let mut untrusted_cfg = Config {
         host: "127.0.0.1".to_owned(),
         port: 0,
@@ -799,12 +807,34 @@ async fn proxy_protocol_v1_v2_fallback_timeout_and_untrusted() {
     )
     .await;
     let uaddr = untrusted_srv.listen_addr().unwrap();
-    let mut rejected = TcpStream::connect(uaddr).await.unwrap();
-    let mut buf = [0u8; 16];
-    let n = rejected.read(&mut buf).await.unwrap_or(0);
-    assert_eq!(
-        n, 0,
-        "untrusted source must be closed immediately at accept"
+
+    let mut plain_cli = TcpStream::connect(uaddr).await.unwrap();
+    let plain_ok = perform_handshake(&mut plain_cli, "root", mysql::AuthNativePassword, &[])
+        .await
+        .expect("non-allowlisted source should be served as plain MySQL connection");
+    assert_eq!(plain_ok[0], mysql::OKHeader);
+    let mut query_pkt = vec![mysql::ComQuery];
+    query_pkt.extend_from_slice(b"SELECT 1");
+    write_mysql_packet(&mut plain_cli, 0, &query_pkt)
+        .await
+        .unwrap();
+    let (_, query_ok) = read_mysql_packet(&mut plain_cli).await.unwrap();
+    assert_eq!(query_ok[0], mysql::OKHeader);
+    drop(plain_cli);
+
+    // Non-allowlisted source cannot spoof PROXY protocol headers.
+    let mut spoof_cli = TcpStream::connect(uaddr).await.unwrap();
+    let (_seq, greeting) = read_mysql_packet(&mut spoof_cli).await.unwrap();
+    assert_eq!(greeting[0], 10);
+    spoof_cli
+        .write_all(b"PROXY TCP4 198.51.100.10 127.0.0.1 50001 4000\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 32];
+    let n = spoof_cli.read(&mut buf).await.unwrap_or(0);
+    assert!(
+        n == 0 || buf[4] == mysql::ErrHeader,
+        "spoofed PROXY bytes on plain connection must fail MySQL handshake"
     );
 
     untrusted_srv.close().await;

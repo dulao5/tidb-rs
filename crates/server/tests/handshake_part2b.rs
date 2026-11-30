@@ -30,7 +30,7 @@ use tidb_privilege::{
 use tidb_server::buffered_read_conn::BufferedReadConn;
 use tidb_server::conn::ClientConn;
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet};
-use tidb_server::server::{Server, set_ssl_variable};
+use tidb_server::server::{AcceptedStream, Server, set_ssl_variable};
 use tidb_server::session_mgr::{ConnControl, ServerSessionManager};
 use tidb_server::tls::{AUTO_CERT_COMMON_NAME, ClientAuthMode, load_tls_certificates};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
@@ -1299,7 +1299,7 @@ async fn handshake_require_secure_transport_and_1040_checkpoints() {
     }
     RequireSecureTransport.store(false, Ordering::SeqCst);
 
-    // 3) 1st 1040 check point (in writeInitialHandshake): single 1040 written by handle_handshake_result,
+    // 3) 1st 1040 check point (in writeInitialHandshake): single 1040 written by Server::on_conn,
     //    handshake_error_total does NOT increment.
     {
         tidb_base::config::update_global_config(|c| c.instance.max_connections = 1);
@@ -1311,17 +1311,14 @@ async fn handshake_require_secure_transport_and_1040_checkpoints() {
         let (srv_stream, mut cli) = tcp_pair().await;
         let srv = Arc::clone(&server);
         let h = tokio::spawn(async move {
-            let mut cc = ClientConn::with_server(
-                33,
-                Arc::clone(&srv),
-                BufferedReadConn::from_tcp(srv_stream),
-            );
-            let res = cc.handshake().await;
-            srv.handle_handshake_result(&mut cc, res).await
+            let cc = srv.new_conn(AcceptedStream::Buffered(BufferedReadConn::from_tcp(
+                srv_stream,
+            )));
+            srv.on_conn(cc).await;
         });
         let (_seq, err_pkt) = read_mysql_packet(&mut cli).await;
         assert_eq!(parse_err_code(&err_pkt), errno::ErrConCount);
-        assert!(h.await.unwrap().is_err());
+        h.await.unwrap();
         assert_eq!(
             tidb_metrics::handshake_error_total(),
             err_before,
@@ -1340,13 +1337,10 @@ async fn handshake_require_secure_transport_and_1040_checkpoints() {
         let (srv_stream, mut cli) = tcp_pair().await;
         let srv = Arc::clone(&server);
         let h = tokio::spawn(async move {
-            let mut cc = ClientConn::with_server(
-                34,
-                Arc::clone(&srv),
-                BufferedReadConn::from_tcp(srv_stream),
-            );
-            let res = cc.handshake().await;
-            srv.handle_handshake_result(&mut cc, res).await
+            let cc = srv.new_conn(AcceptedStream::Buffered(BufferedReadConn::from_tcp(
+                srv_stream,
+            )));
+            srv.on_conn(cc).await;
         });
         // Wait for initial greeting (1st check point passed with 0 active conns).
         let _ = read_mysql_packet(&mut cli).await;
@@ -1361,7 +1355,7 @@ async fn handshake_require_secure_transport_and_1040_checkpoints() {
         assert_eq!(parse_err_code(&err1), errno::ErrConCount);
         let (_seq2, err2) = read_mysql_packet(&mut cli).await;
         assert_eq!(parse_err_code(&err2), errno::ErrConCount);
-        assert!(h.await.unwrap().is_err());
+        h.await.unwrap();
         assert_eq!(tidb_metrics::handshake_error_total(), err_before);
         mgr.unregister_conn(1000);
         tidb_base::config::update_global_config(|c| c.instance.max_connections = 0);
