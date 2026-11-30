@@ -242,6 +242,9 @@ impl SchemaSyncer for SimpleMockSyncer {
     fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async { Ok(()) })
     }
+    fn revoke_session(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.close_calls.fetch_add(1, Ordering::SeqCst);
@@ -468,6 +471,9 @@ async fn close_releases_server_id_before_signaling_exit_and_stopping_keepers() {
         }
         fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
             Box::pin(async { Ok(()) })
+        }
+        fn revoke_session(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
         }
         fn close(&self) -> BoxFuture<'_, ()> {
             Box::pin(async move {

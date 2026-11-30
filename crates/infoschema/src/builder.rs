@@ -60,9 +60,10 @@ use crate::bundle_builder::BundleInfoBuilder;
 use crate::error::{ErrDatabaseNotExists, ErrTableNotExists};
 use crate::infoschema::SchemaTables;
 use crate::infoschema_v2::{
-    Data, InfoSchemaV2, TableItem, alloc_by_id, apply_create_schema, apply_create_tables,
-    apply_drop_schema, apply_drop_table, apply_modify_schema_charset_and_collate,
-    apply_modify_schema_default_placement, apply_recover_schema, apply_table_update, is_special_db,
+    Data, IncompatibleTableEntry, InfoSchemaV2, TableItem, alloc_by_id, apply_create_schema,
+    apply_create_tables, apply_drop_schema, apply_drop_table,
+    apply_modify_schema_charset_and_collate, apply_modify_schema_default_placement,
+    apply_recover_schema, apply_table_update, is_special_db, log_incompatible_table_once,
     new_info_schema_v2, old_schema_info, schema_cache_capacity, update_info_schema_bundles,
 };
 use crate::meta::Mutator;
@@ -179,13 +180,10 @@ pub fn is_known_action_type(tp: ActionType) -> bool {
     ActionMap.iter().any(|(a, _)| *a == tp)
 }
 
-/// The error of an unknown diff type (N11 D7 recommends 1105 with an explicit text).
-// glue: N11 §4.3 upgrade check (draft)
+/// The error of an unknown diff type (D06.5 Part 2d L2: `1105 (HY000)` sentinel).
+// glue: N11 §4.3 / D06.5 Part 2d upgrade check
 fn unknown_action_error(tp: ActionType) -> Error {
-    tidb_base::errors::errorf(
-        "tidb-rs v8.5.8 cannot read metadata written by a newer TiDB: unknown schema diff type %d",
-        &[Arg::Int(i64::from(tp.0), "model.ActionType")],
-    )
+    tidb_base::incompatible_metadata::unknown_schema_diff_err(i64::from(tp.0))
 }
 
 /// equalPlacementPolicy compares two placement policy references for equality
@@ -324,6 +322,7 @@ async fn apply_refresh_meta(
     let (table_info, err) = m.get_table(schema_id, table_id).await;
     if let Err(err) = err
         && !crate::meta::ErrDBNotExists.equal(&err)
+        && !tidb_base::incompatible_metadata::is_strict_json_metadata_error(&err)
     {
         return Err(err);
     }
@@ -583,7 +582,11 @@ impl Builder {
                 // only the table with foreign keys are stored in the infoschema to keep a consistent behavior for all
                 // tables.
                 let (tbl_info, err) = m.get_table(diff.schema_id, old_table_id).await;
-                err?;
+                if let Err(err) = err
+                    && !tidb_base::incompatible_metadata::is_strict_json_metadata_error(&err)
+                {
+                    return Err(err);
+                }
                 if let Some(tbl_info) = tbl_info
                     && tbl_info.state != StateNone
                 {
@@ -827,6 +830,50 @@ impl Builder {
     }
 }
 
+fn handle_incompatible_apply_table(
+    b: &mut Builder,
+    db_info: &DBInfo,
+    table_id: i64,
+    tbl_info: Option<&TableInfo>,
+    version: u16,
+    detail: &str,
+) -> Result<(), Error> {
+    let tbl_name = tbl_info
+        .filter(|t| !t.name.o.is_empty())
+        .map(|t| t.name.o.clone())
+        .or_else(|| b.is.table_item_by_id(table_id).map(|ti| ti.table_name.o))
+        .unwrap_or_else(|| format!("(Table ID {table_id})"));
+    let version_opt = (version
+        > tidb_base::incompatible_metadata::MAX_SUPPORTED_TABLE_INFO_VERSION)
+        .then_some(version);
+    if tidb_base::incompatible_metadata::is_core_systable(&db_info.name.l, &tbl_name) {
+        log_incompatible_table_once(
+            "systable",
+            &db_info.name.o,
+            &tbl_name,
+            table_id,
+            version,
+            detail,
+        );
+        return Err(tidb_base::incompatible_metadata::incompatible_systable_err(
+            &db_info.name.o,
+            &tbl_name,
+            version_opt,
+            detail,
+        ));
+    }
+    let _ = b
+        .info_data
+        .record_incompatible_table(IncompatibleTableEntry {
+            table_id,
+            db_name: db_info.name.o.clone(),
+            table_name: tbl_name,
+            version,
+            error: detail.to_owned(),
+        });
+    Ok(())
+}
+
 // go: applyCreateTable L1
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_create_table(
@@ -840,7 +887,21 @@ pub(crate) async fn apply_create_table(
     schema_version: i64,
 ) -> Result<Vec<i64>, Error> {
     let (tbl_info, err) = m.get_table(db_info.id, table_id).await;
-    err?;
+    if let Err(err) = err {
+        if tidb_base::incompatible_metadata::is_strict_json_metadata_error(&err) {
+            let version = tbl_info.as_ref().map_or(0, |t| t.version);
+            handle_incompatible_apply_table(
+                b,
+                db_info,
+                table_id,
+                tbl_info.as_ref(),
+                version,
+                &tidb_base::incompatible_metadata::bare_detail(&err),
+            )?;
+            return Ok(affected);
+        }
+        return Err(err);
+    }
     let Some(mut tbl_info) = tbl_info else {
         // When we apply an old schema diff, the table may has been dropped already, so we need to fall back to
         // full load.
@@ -849,6 +910,18 @@ pub(crate) async fn apply_create_table(
             Arg::from(format!("(Table ID {table_id})")),
         ]));
     };
+
+    if tbl_info.version > tidb_model::TableInfoVersion5 {
+        handle_incompatible_apply_table(
+            b,
+            db_info,
+            table_id,
+            Some(&tbl_info),
+            tbl_info.version,
+            "",
+        )?;
+        return Ok(affected);
+    }
 
     if tp != ActionTruncateTablePartition {
         affected = append_affected_ids(affected, &tbl_info);
@@ -1048,6 +1121,33 @@ impl Builder {
         let deprecated_tables: Vec<Arc<TableInfo>> =
             di.deprecated.tables.take().into_iter().flatten().collect();
         for t in &deprecated_tables {
+            if self.refuse_unknown_actions && t.version > tidb_model::TableInfoVersion5 {
+                if tidb_base::incompatible_metadata::is_core_systable(&di.name.l, &t.name.l) {
+                    log_incompatible_table_once(
+                        "systable", &di.name.o, &t.name.o, t.id, t.version, "",
+                    );
+                    return Err(tidb_base::incompatible_metadata::incompatible_systable_err(
+                        &di.name.o,
+                        &t.name.o,
+                        Some(t.version),
+                        "",
+                    ));
+                }
+                let _ = self
+                    .info_data
+                    .record_incompatible_table(IncompatibleTableEntry {
+                        table_id: t.id,
+                        db_name: di.name.o.clone(),
+                        table_name: t.name.o.clone(),
+                        version: t.version,
+                        error: String::new(),
+                    });
+                if let Some(m) = &mut di.table_name2_id {
+                    m.remove(&t.name.l);
+                    m.remove(&t.name.o);
+                }
+                continue;
+            }
             let allocs = autoid::new_allocators_from_tbl_info(self.requirement.as_ref(), di.id, t);
             let tbl =
                 table_from_meta(allocs, self.factory.as_ref(), Arc::clone(t)).map_err(|err| {
@@ -1069,6 +1169,7 @@ impl Builder {
                 && !m.is_empty()
             {
                 m.remove(&t.name.l);
+                m.remove(&t.name.o);
             }
 
             let tbl_info = tbl.meta();
@@ -1126,6 +1227,7 @@ impl Builder {
         tbl_info: &TableInfo,
         tbl: TableRef,
     ) {
+        self.info_data.clear_incompatible_table(tbl_info.id);
         self.info_data
             .add_referred_foreign_keys(&di.name, tbl_info, schema_version);
         self.info_data.add(

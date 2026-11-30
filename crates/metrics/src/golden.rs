@@ -167,6 +167,13 @@ pub const TIDB: &[GoMetric] = &[
         "R:pkg/metrics/server.go:135",
     ),
     m(
+        "tidb_server_prepared_stmts",
+        Gauge,
+        &[],
+        None,
+        "R:pkg/metrics/server.go:139",
+    ),
+    m(
         "tidb_server_get_token_duration_seconds",
         Histogram,
         &[],

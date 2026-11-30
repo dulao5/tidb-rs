@@ -65,3 +65,19 @@ pub static ErrMustChangePassword: LazyLock<Error> =
 /// ErrServerShutdown is returned when the server is shutting down.
 pub static ErrServerShutdown: LazyLock<Error> =
     LazyLock::new(|| ClassServer.new_std(errno::ErrServerShutdown));
+
+/// Wraps a `mysql::SQLError` (Go `mysql.NewErr` / `mysql.NewErrf`) as a normalized
+/// `tidb_base::Error` carrying `rfc_code = "mysql:<code>"` so `ClientConn::write_error`
+/// emits its exact MySQL error code, SQLSTATE, and message (matching Go's
+/// `originErr.(*mysql.SQLError)` check before `terror.ToSQLError`).
+// glue: Go `*mysql.SQLError` carrier inside `tidb_base::Error`
+pub fn mysql_sql_error(sql_err: tidb_base::mysql::SQLError) -> Error {
+    let code = sql_err.code;
+    tidb_base::errors::normalize(
+        sql_err.message,
+        [
+            tidb_base::errors::mysql_error_code(code as isize),
+            tidb_base::errors::rfc_code_text(format!("mysql:{code}")),
+        ],
+    )
+}

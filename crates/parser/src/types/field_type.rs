@@ -839,7 +839,7 @@ impl FieldType {
     }
 
     /// The JSON members of `jsonFieldType`, in declaration order.
-    const JSON_NAMES: [&'static str; 9] = [
+    pub const JSON_NAMES: [&'static str; 9] = [
         "Tp",
         "Flag",
         "Flen",

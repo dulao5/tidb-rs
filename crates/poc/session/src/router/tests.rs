@@ -3582,3 +3582,189 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     assert_eq!(rows[0], vec![Some("1".to_owned()), Some("1".to_owned())]);
     assert_eq!(r.new.session().vars().stmt_ctx().prev_affected_rows, -1);
 }
+
+#[test]
+fn router_refuses_all_entry_points_with_1105_when_upgrade_guard_refused() {
+    let mut p = poc();
+    let mut r = real(NewStackMode::Fallback, &p);
+    let guard = Arc::new(tidb_domain::UpgradeGuard::new());
+    r.set_upgrade_guard(Some(Arc::clone(&guard)));
+
+    // Healthy state admits queries and prepared statements.
+    assert!(block_on(r.query(&mut p, "SELECT 1")).is_ok());
+    block_on(r.prepare(&mut p, 1, "SELECT 1")).unwrap();
+
+    // Activate L2 node refusal: query, streaming query, prepare, and execute MUST return 1105.
+    let _ = guard.trigger_diff_refusal(250, 42);
+    let q_err = block_on(r.query(&mut p, "SELECT 1")).unwrap_err();
+    assert_eq!(q_err.code, 1105, "{q_err:?}");
+    assert!(q_err.message.contains("unknown schema diff type 250"));
+
+    let p_err = block_on(r.prepare(&mut p, 2, "SELECT 1")).unwrap_err();
+    assert_eq!(p_err.code, 1105, "{p_err:?}");
+
+    let e_err = block_on(r.execute(&mut p, 1, vec![])).unwrap_err();
+    assert_eq!(e_err.code, 1105, "{e_err:?}");
+
+    let stream_stmt = tidb_server::driver::QueryStmt {
+        node: Box::new(parse("SELECT 1")),
+        raw_sql: "SELECT 1".to_owned(),
+    };
+    match block_on(r.try_query_streaming(&mut p, stream_stmt, Duration::ZERO)) {
+        crate::router::StreamingOutcome::Error(err) => {
+            assert_eq!(tidb_base::terror::to_sql_error(&err).code, 1105);
+        }
+        _ => panic!("expected StreamingOutcome::Error"),
+    }
+
+    // Clear refusal -> admission resumes immediately for query & prepared execute.
+    guard.clear_diff_refusal();
+    assert!(block_on(r.query(&mut p, "SELECT 1")).is_ok());
+    assert!(block_on(r.execute(&mut p, 1, vec![])).is_ok());
+}
+
+#[test]
+fn router_surfaces_l3_1105_on_incompatible_table_while_allowing_other_tables() {
+    tidb_sessionctx::variable::tidb_vars::EnableMDL
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let cache = compiled_defaults_cache();
+    let mut p = poc();
+
+    let data = tidb_infoschema::new_data();
+    let col = |id: i64, name: &str, tp: u8| {
+        Arc::new(tidb_model::ColumnInfo {
+            id,
+            name: tidb_parser::model::CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type: tidb_parser::types::FieldType::new(tp),
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        })
+    };
+    let good = tidb_model::TableInfo {
+        id: 110,
+        dbid: 2,
+        name: tidb_parser::model::CIStr::new("sbtest1"),
+        columns: Some(vec![
+            col(1, "id", tidb_base::mysql::TypeLonglong),
+            col(2, "c", tidb_base::mysql::TypeString),
+        ]),
+        pk_is_handle: true,
+        state: tidb_model::StatePublic,
+        version: 5,
+        max_column_id: 2,
+        ..Default::default()
+    };
+    let bad = tidb_model::TableInfo {
+        id: 111,
+        dbid: 2,
+        name: tidb_parser::model::CIStr::new("bad_v6"),
+        columns: Some(vec![col(1, "id", tidb_base::mysql::TypeLonglong)]),
+        state: tidb_model::StatePublic,
+        version: 6,
+        max_column_id: 1,
+        ..Default::default()
+    };
+    let mut db = tidb_model::DBInfo {
+        id: 2,
+        name: tidb_parser::model::CIStr::new("test"),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(good), Arc::new(bad)]);
+    let mut b = tidb_infoschema::new_builder(None, None, Arc::clone(&data));
+    b.set_refuse_unknown_actions(true);
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(1)));
+
+    let mut new = NewSession::with_globals(None, None, None, Arc::clone(&cache), None);
+    new.session_mut().set_domain_info_schema(is);
+    let mut r = Router::new(NewStackMode::Strict, Box::new(new), &p.values());
+    block_on(r.query(&mut p, "USE test")).unwrap();
+
+    // Query against isolated bad_v6 returns 1105 (NOT 1146 Table doesn't exist!).
+    let err = block_on(r.query(&mut p, "SELECT id FROM test.bad_v6 WHERE id = 1")).unwrap_err();
+    assert_eq!(err.code, 1105, "{err:?}");
+    assert!(err.message.contains("bad_v6"));
+
+    // Prepare against isolated bad_v6 ALSO returns 1105.
+    let err_prep =
+        block_on(r.prepare(&mut p, 7, "SELECT id FROM test.bad_v6 WHERE id = 1")).unwrap_err();
+    assert_eq!(err_prep.code, 1105, "{err_prep:?}");
+
+    // Non-table queries and good tables continue serving normally.
+    assert!(block_on(r.query(&mut p, "SELECT 42")).is_ok());
+}
+
+#[test]
+fn prepare_with_uninitialized_schema_uses_schema_uninitialized_reason() {
+    struct UninitSchemaNew(NewSession);
+    impl NewStack for UninitSchemaNew {
+        fn session(&self) -> &tidb_session::Session {
+            self.0.session()
+        }
+        fn session_mut(&mut self) -> &mut tidb_session::Session {
+            self.0.session_mut()
+        }
+        fn info_schema_version(&self) -> Option<i64> {
+            self.0.info_schema_version()
+        }
+        fn refresh_info_schema(&mut self) {
+            self.0.refresh_info_schema();
+        }
+        fn can_prepare(&self) -> bool {
+            false
+        }
+        fn execute<'a>(
+            &'a mut self,
+            stmt: tidb_parser::ast::Stmt,
+            sql: &'a str,
+        ) -> BoxFut<'a, Result<Response, tidb_base::Error>> {
+            self.0.execute(stmt, sql)
+        }
+        fn prepare<'a>(
+            &'a mut self,
+            sql: &'a str,
+        ) -> BoxFut<'a, Result<NewPrepared, tidb_base::Error>> {
+            self.0.prepare(sql)
+        }
+        fn execute_prepared<'a>(
+            &'a mut self,
+            stmt_id: u32,
+            params: &'a [Param],
+            raw: &'a RawParams,
+        ) -> BoxFut<'a, Result<Response, tidb_base::Error>> {
+            self.0.execute_prepared(stmt_id, params, raw)
+        }
+        fn close(&mut self, stmt_id: u32) {
+            self.0.close(stmt_id);
+        }
+    }
+
+    super::trace::enable();
+    let conn = 7_000_991;
+    let mut p = poc();
+    let mut r = Router::new(
+        NewStackMode::Fallback,
+        Box::new(UninitSchemaNew(NewSession::with_globals(
+            None,
+            None,
+            None,
+            compiled_defaults_cache(),
+            None,
+        ))),
+        &p.values(),
+    );
+    r.set_connection_id(conn);
+    block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+    assert_eq!(Reason::SchemaUninitialized.label(), "schema_uninitialized");
+    assert_eq!(r.owner(1), Some(&Owner::Poc(Reason::SchemaUninitialized)));
+
+    let res = block_on(r.execute(&mut p, 1, vec![]));
+    assert_eq!(rows(&res).map(|x| x.0), Some(3));
+    let last = super::trace::get(conn);
+    assert_eq!(
+        (last.engine, last.reason.as_str()),
+        (Engine::Poc.label(), "schema_uninitialized")
+    );
+}

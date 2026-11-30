@@ -26,6 +26,8 @@ tidb-expression = { workspace = true }
 tidb-executor = { workspace = true }
 # InfoSchema / ErrTableNotExists (COM_FIELD_LIST and errStrForLog).
 tidb-infoschema = { workspace = true }
+# PlanCacheStmt and session_plan_cache_key for prepared statement close/logging (rank 13 < 16).
+tidb-planner = { workspace = true }
 # The session the result set belongs to (driver_tidb: TiDBContext -> session).
 tidb-session = { workspace = true }
 # The instance variable system_time_zone (setSystemTimeZoneVariable) and SessionVars.
@@ -40,6 +42,7 @@ tidb-memory = { workspace = true }
 tidb-metrics = { workspace = true }
 arc-swap = "1"
 async-trait = { workspace = true }
+bytes = { workspace = true }
 getrandom = "0.3"
 nix = { version = "0.29", default-features = false, features = ["hostname", "user"] }
 parking_lot = "0.12"

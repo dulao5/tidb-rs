@@ -593,7 +593,6 @@ impl SessionVars {
     }
 
     /// AddPreparedStmt adds prepareStmt to current session and count in global.
-    // Note: metrics.PreparedStmtGauge: runtime-only.
     // go: SessionVars.AddPreparedStmt L1
     pub fn add_prepared_stmt(
         &mut self,
@@ -608,30 +607,31 @@ impl SessionVars {
                 return Err(ErrMaxPreparedStmtCountReached
                     .gen_with_stack_by_args(vec![Arg::from(max_prepared_stmt_count)]));
             }
+            tidb_metrics::prepared_stmts_set(new_prepared_stmt_count);
         }
         self.state.prepared_stmts.insert(stmt_id, stmt);
         Ok(())
     }
 
     /// RemovePreparedStmt removes preparedStmt from current session and decrease count in global.
-    // Note: metrics: runtime-only.
     // go: SessionVars.RemovePreparedStmt L1
     pub fn remove_prepared_stmt(&mut self, stmt_id: u32) {
         if self.state.prepared_stmts.remove(&stmt_id).is_none() {
             return;
         }
-        PreparedStmtCount.fetch_sub(1, SeqCst);
+        let after_minus = PreparedStmtCount.fetch_sub(1, SeqCst) - 1;
+        tidb_metrics::prepared_stmts_set(after_minus);
     }
 
     /// WithdrawAllPreparedStmt remove all preparedStmt in current session and decrease count in global.
-    // Note: metrics: runtime-only.
     // go: SessionVars.WithdrawAllPreparedStmt L1
     pub fn withdraw_all_prepared_stmt(&self) {
         let ps_count = self.state.prepared_stmts.len();
         if ps_count == 0 {
             return;
         }
-        PreparedStmtCount.fetch_sub(ps_count as i64, SeqCst);
+        let after_minus = PreparedStmtCount.fetch_sub(ps_count as i64, SeqCst) - (ps_count as i64);
+        tidb_metrics::prepared_stmts_set(after_minus);
     }
 
     /// GetReadableTxnMode returns the session variable TxnMode but rewrites it to "OPTIMISTIC" when it's empty.

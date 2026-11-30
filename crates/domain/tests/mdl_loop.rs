@@ -440,6 +440,11 @@ impl SchemaSyncer for MockSyncer {
     fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async { Ok(()) })
     }
+    fn revoke_session(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            self.done_tx.send_replace(true);
+        })
+    }
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }

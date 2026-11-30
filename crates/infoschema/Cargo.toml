@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # Errors (M-ERR), errno, dbterror classes, gofmt, gostd strconv.
 tidb-base = { workspace = true }
+# `tidbrs_unknown_metadata` gauge (D06.5 Part 2d L3).
+tidb-metrics = { workspace = true }
 # model.CIStr, parser/mysql constants.
 tidb-parser = { workspace = true }
 # strconv.ParseFloat (gostd, Go's syntax and NaN).

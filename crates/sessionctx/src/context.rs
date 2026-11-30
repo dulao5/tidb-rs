@@ -86,6 +86,19 @@ pub trait DomainAccessor: Send + Sync {
         schema: &tidb_parser::model::CIStr,
         table: &tidb_parser::model::CIStr,
     ) -> LatestTableByNameLookup;
+
+    /// Returns an explicit `1105 (HY000)` admission refusal error if this node is refused due
+    /// to L2/L4 cluster metadata incompatibility (D06.5 Part 2d).
+    // glue: D06.5 Part 2d L2/L4 node-level refusal admission check
+    fn check_admission(&self) -> Result<(), tidb_base::Error> {
+        Ok(())
+    }
+
+    /// Returns the explicit `1105 (HY000)` L3 incompatible-table error for `table_id` if known.
+    // glue: D06.5 Part 2d L3 incompatible-table error lookup by ID
+    fn incompatible_table_error_by_id(&self, _table_id: i64) -> Option<tidb_base::Error> {
+        None
+    }
 }
 
 /// InstancePlanCache represents the instance/node level plan cache.

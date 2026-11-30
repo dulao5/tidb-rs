@@ -130,6 +130,8 @@ pub struct Factory {
     session_mgr: Option<Arc<ServerSessionManager>>,
     /// Shared snapshot of `mysql.tidb` (`tidb_gc_*`), updated alongside `new_globals`.
     tidb_table: Option<Arc<parking_lot::RwLock<HashMap<String, String>>>>,
+    /// Shared D06.5 Part 2d L2/L4 node-level refusal admission gate.
+    upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
 }
 
 impl Factory {
@@ -141,6 +143,7 @@ impl Factory {
             new_globals: None,
             session_mgr: None,
             tidb_table: None,
+            upgrade_guard: None,
         }
     }
 
@@ -184,6 +187,21 @@ impl Factory {
     ) -> Factory {
         self.tidb_table = Some(tidb_table);
         self
+    }
+
+    /// Attaches the shared D06.5 Part 2d [`tidb_domain::UpgradeGuard`] for statement admission.
+    pub fn with_upgrade_guard(mut self, guard: Arc<tidb_domain::UpgradeGuard>) -> Factory {
+        self.upgrade_guard = Some(guard);
+        self
+    }
+
+    fn effective_upgrade_guard(&self) -> Option<Arc<tidb_domain::UpgradeGuard>> {
+        self.upgrade_guard.clone().or_else(|| {
+            self.shared
+                .sync
+                .as_ref()
+                .map(|s| Arc::clone(s.upgrade_guard()))
+        })
     }
 
     /// The state shared by this factory's sessions.
@@ -341,6 +359,7 @@ impl Factory {
                 .collect(),
             globals: self.new_globals.clone(),
             tidb_table: self.tidb_table.clone(),
+            upgrade_guard: self.effective_upgrade_guard(),
             default_vars_loaded: false,
             timer: Timer::default(),
             mdl: None,
@@ -403,6 +422,7 @@ impl Factory {
             }
             let mut r = Router::new(self.new_stack, new, &state.poc_values());
             r.set_connection_id(state.connection_id);
+            r.set_upgrade_guard(self.effective_upgrade_guard());
             *ctrl.live_mdl_slots.write() =
                 vec![poc_live_mdl, r.new_stack().session().vars().live_mdl_slot()];
             Some(Box::new(r))
@@ -531,6 +551,8 @@ struct PocState {
     globals: Option<Arc<tidb_systable::sysvar_cache::SysVarCache>>,
     /// Shared snapshot of `mysql.tidb` (`tidb_gc_*`), updated alongside `globals`.
     tidb_table: Option<Arc<parking_lot::RwLock<HashMap<String, String>>>>,
+    /// Shared D06.5 Part 2d L2/L4 node-level refusal admission gate.
+    upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
     /// `default_vars` holds the cluster's global values (not the compiled defaults).
     default_vars_loaded: bool,
     /// Phase timing (`timing`), off by default.
@@ -1391,6 +1413,35 @@ impl PocState {
         }
     }
 
+    fn check_l3_table_incompat(&self, sel: &Select, is: &InfoSchema) -> Result<(), SqlError> {
+        let Some(from) = &sel.from else {
+            return Ok(());
+        };
+        let db = if from.schema.is_empty() {
+            let Some(cur) = self.current_db.as_deref() else {
+                return Ok(());
+            };
+            cur
+        } else {
+            from.schema.as_str()
+        };
+        let table = from.name.as_str();
+        self.check_l3_table_by_name(db, table)
+            .map_err(|e| router::sql_error(&e))?;
+        if let Some(tbl) = is.table_by_name(db, table)
+            && tbl.version > tidb_base::incompatible_metadata::MAX_SUPPORTED_TABLE_INFO_VERSION
+        {
+            let err = tidb_base::incompatible_metadata::incompatible_table_err(
+                db,
+                &tbl.name.o,
+                Some(tbl.version),
+                "",
+            );
+            return Err(router::sql_error(&err));
+        }
+        Ok(())
+    }
+
     fn plan(
         &self,
         sel: &Select,
@@ -1398,6 +1449,7 @@ impl PocState {
         params: &[Literal],
     ) -> Result<tidb_sql::Plan, SqlError> {
         let start = Instant::now();
+        self.check_l3_table_incompat(sel, is)?;
         // Match Go's `preprocess -> build_logical_plan -> check_privilege` order:
         // 1. Preprocess R31 missing-table check (1142 before 1146).
         if let Some(pm) = &self.privilege_manager {
@@ -2261,6 +2313,23 @@ fn params_to_literals(params: Vec<Param>) -> Result<Vec<Literal>, SqlError> {
         .collect()
 }
 
+impl Session {
+    /// Executes a binary-protocol prepared statement using raw `BinaryParam` values when the
+    /// router is disabled (`--new-stack=off`), evaluating parameters after `reset_warnings`
+    /// with the current statement's `TypeContext` to preserve truncation warnings.
+    pub(crate) async fn execute_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> Result<Response, SqlError> {
+        router::trace::record(self.state.connection_id, "poc", "new_stack_off");
+        let r = self.state.execute_inner_binary(stmt_id, params).await;
+        self.state.finish_off_execute(&r);
+        self.state.stmt.failed = r.is_err();
+        r
+    }
+}
+
 impl SessionHandler for Session {
     async fn query(&mut self, sql: &str) -> Result<Response, SqlError> {
         let r = match RouterGuard::take(&mut self.router) {
@@ -2304,12 +2373,7 @@ impl SessionHandler for Session {
             None => {
                 router::trace::record(self.state.connection_id, "poc", "new_stack_off");
                 let r = self.state.execute_inner(stmt_id, params).await;
-                self.state.prev_stmt = if self.state.stmt.show_warnings {
-                    router::LastStmtInfo::from_poc_show_warnings(&self.state.prev_stmt, &r)
-                } else {
-                    let is_select = self.state.stmt.stmt_type == Some(StmtType::Select);
-                    router::LastStmtInfo::from_poc_stmt(&self.state.prev_stmt, &r, is_select)
-                };
+                self.state.finish_off_execute(&r);
                 r
             }
             Some(mut router) => router.execute(&mut self.state, stmt_id, params).await,
@@ -2533,6 +2597,29 @@ impl Session {
 }
 
 impl PocState {
+    pub(crate) fn check_admission(&self) -> Result<(), tidb_base::Error> {
+        if let Some(guard) = &self.upgrade_guard {
+            guard.check_admission()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_l3_table_by_name(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<(), tidb_base::Error> {
+        if db.is_empty() || table.is_empty() {
+            return Ok(());
+        }
+        if let Some(domain) = self.shared.sync.as_ref().and_then(|s| s.ported_domain())
+            && let Some(err) = domain.incompatible_table_error_by_name(db, table)
+        {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn parse_options(&mut self) -> Result<tidb_parser::ParseOptions, SqlError> {
         let vars = self.default_vars()?;
         Ok(tidb_parser::ParseOptions {
@@ -2545,6 +2632,7 @@ impl PocState {
         self.mdl = None;
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
+        self.check_admission().map_err(|e| router::sql_error(&e))?;
         let opts = self.parse_options()?;
         let start = Instant::now();
         let stmt = match tidb_sql::ir::parse_one_with(sql, &opts) {
@@ -2626,6 +2714,7 @@ impl PocState {
     /// prepare-time plan-cache decision with Go's default variables and no InfoSchema
     /// ([`plan_cache`], #512).
     async fn prepare_inner(&mut self, stmt_id: u32, sql: &str) -> Result<PreparedInfo, SqlError> {
+        self.check_admission().map_err(|e| router::sql_error(&e))?;
         // A parse error comes before Go's `ResetContextOfStmt` (`PrepareExec.Next`): the
         // warnings stay.
         let opts = self.parse_options()?;
@@ -2735,6 +2824,7 @@ impl PocState {
                 // Resolve names now, like Go's prepare: preprocess missing-table R31 check,
                 // then plan build (unknown tables/columns & semantic checks), then privilege check.
                 let is = self.name_schema().await?;
+                self.check_l3_table_incompat(sel, &is)?;
                 if let Some(pm) = &self.privilege_manager {
                     privilege::check_poc_missing_table_privilege(
                         pm.as_ref(),
@@ -2802,14 +2892,64 @@ impl PocState {
             ..Default::default()
         })
     }
+}
 
-    async fn execute_inner(
+enum PocExecArgs {
+    Params(Vec<Param>),
+    Binary(Vec<tidb_expression::param::BinaryParam>),
+}
+
+fn eval_poc_binary_params(
+    vars: &tidb_sessionctx::variable::session::SessionVars,
+    stmt: &Statement,
+    bin_params: &[tidb_expression::param::BinaryParam],
+    warnings: &mut Vec<SQLWarn>,
+) -> Result<Vec<Literal>, SqlError> {
+    use tidb_base::contextutil::WarnHandlerExt as _;
+
+    let sql_mode = tidb_base::mysql::SQLMode(vars.sql_mode);
+    let loc = vars.location();
+    let mut flags = tidb_types::context::DefaultStmtFlags;
+    if matches!(stmt, Statement::Select(_)) {
+        flags = flags
+            .with_truncate_as_warning(true)
+            .with_ignore_zero_in_date(true)
+            .with_ignore_invalid_date_err(sql_mode.has_allow_invalid_dates_mode());
+    } else {
+        flags = flags
+            .with_ignore_truncate_err(true)
+            .with_ignore_zero_in_date(true)
+            .with_ignore_invalid_date_err(sql_mode.has_allow_invalid_dates_mode());
+    }
+    let check_mb4 = tidb_base::config::get_global_config()
+        .instance
+        .check_mb4_value_in_utf8
+        .load();
+    flags = flags
+        .with_skip_utf8_check(vars.skip_utf8_check)
+        .with_skip_sacii_check(vars.skip_ascii_check)
+        .with_skip_utf8mb4_check(!check_mb4)
+        .with_allow_negative_to_unsigned(true);
+    let handler = Arc::new(tidb_base::contextutil::new_static_warn_handler(0));
+    let warn_appender: tidb_types::context::WarnHandler = handler.clone();
+    let type_ctx = tidb_types::context::new_context(flags, loc, warn_appender);
+    let eval = tidb_expression::util::exec_binary_param(&type_ctx, bin_params);
+    warnings.extend(handler.get_warnings());
+    let consts = eval.map_err(|e| router::sql_error(&e))?;
+    let datums: Vec<tidb_types::datum::Datum> = consts.into_iter().map(|c| c.value).collect();
+    let poc_params = server_driver::datums_to_params(&datums)?;
+    params_to_literals(poc_params)
+}
+
+impl PocState {
+    async fn execute_inner_with(
         &mut self,
         stmt_id: u32,
-        params: Vec<Param>,
+        args: PocExecArgs,
     ) -> Result<Response, SqlError> {
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
+        self.check_admission().map_err(|e| router::sql_error(&e))?;
         let (lowered, reason) = self
             .stmts
             .get(&stmt_id)
@@ -2820,9 +2960,24 @@ impl PocState {
         let start = Instant::now();
         let ts = (needs_ts(&lowered) && !self.synced_mode() && !self.maybe_in_txn())
             .then(|| TsFuture::request(&self.shared.kv));
-        let params = params_to_literals(params)?;
+        let (pre_params, bin_params) = match args {
+            PocExecArgs::Params(p) => (Some(params_to_literals(p)?), None),
+            PocExecArgs::Binary(b) => (None, Some(b)),
+        };
         self.stmt.start(stmt_type(&lowered.stmt), start.elapsed());
         self.reset_warnings(&lowered.stmt);
+        let params = if let Some(params) = pre_params {
+            params
+        } else {
+            let mut eval_warns = Vec::new();
+            let bin = bin_params.expect("binary args present when pre_params is None");
+            let eval = {
+                let vars = self.default_vars()?;
+                eval_poc_binary_params(vars, &lowered.stmt, &bin, &mut eval_warns)
+            };
+            self.warnings.extend(eval_warns);
+            eval?
+        };
         // Go's `GetPlanFromPlanCache` warns `skip prepared plan-cache: <reason>` on every
         // EXECUTE of a statement prepared as uncacheable (#512).
         self.warnings.extend(plan_cache::execute_warnings(&reason));
@@ -2830,6 +2985,33 @@ impl PocState {
         tidb_metrics::plan_cache_miss_prepared();
         self.timer.mark(Phase::Parse);
         self.run(&lowered, &params, ts).await
+    }
+
+    async fn execute_inner(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<Param>,
+    ) -> Result<Response, SqlError> {
+        self.execute_inner_with(stmt_id, PocExecArgs::Params(params))
+            .await
+    }
+
+    async fn execute_inner_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> Result<Response, SqlError> {
+        self.execute_inner_with(stmt_id, PocExecArgs::Binary(params))
+            .await
+    }
+
+    fn finish_off_execute(&mut self, r: &Result<Response, SqlError>) {
+        self.prev_stmt = if self.stmt.show_warnings {
+            router::LastStmtInfo::from_poc_show_warnings(&self.prev_stmt, r)
+        } else {
+            let is_select = self.stmt.stmt_type == Some(StmtType::Select);
+            router::LastStmtInfo::from_poc_stmt(&self.prev_stmt, r, is_select)
+        };
     }
 
     async fn use_db_inner(&mut self, db: &str) -> Result<(), SqlError> {
@@ -2925,6 +3107,14 @@ impl router::PocEngine for PocState {
         Box::pin(self.execute_inner(stmt_id, params))
     }
 
+    fn execute_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<tidb_expression::param::BinaryParam>,
+    ) -> router::BoxFut<'_, Result<Response, SqlError>> {
+        Box::pin(self.execute_inner_binary(stmt_id, params))
+    }
+
     fn close(&mut self, stmt_id: u32) {
         self.stmts.remove(&stmt_id);
     }
@@ -3002,6 +3192,15 @@ impl TidbTable {
     /// Missing row: old framework.
     pub fn new_collation_enabled(&self) -> bool {
         matches!(self.value("new_collation_enabled"), Some(Some(b)) if b.eq_ignore_ascii_case(b"true"))
+    }
+
+    /// Feeds `mysql.tidb.tidb_server_version` into [`tidb_domain::UpgradeGuard`] for Layer 1
+    /// bootstrap baseline observation (warn-only; never blocks queries).
+    pub fn observe_upgrade_guard(&self, guard: &tidb_domain::UpgradeGuard) {
+        if let Some(Some(raw)) = self.value("tidb_server_version") {
+            let ver = String::from_utf8_lossy(raw);
+            guard.observe_bootstrap_version_for(tidb_domain::BootstrapSource::PocSession, &ver);
+        }
     }
 
     /// Loads the cluster's system time zone: `system_tz`, written at bootstrap from
@@ -5395,5 +5594,36 @@ mod kill_and_guard_tests {
         assert_eq!(check_off, job_ver_base);
         assert_eq!(reg.jobs_ready(&job_defs), vec![true, true, true]);
         drop(t_off);
+    }
+
+    #[test]
+    fn eval_poc_binary_params_uses_stmt_type_ctx_for_truncation_warnings() {
+        let s = tidb_session::Session::new(
+            tidb_session::Dialect::MySQL,
+            Box::new(router::newstack::ClusterGlobals::compiled_defaults()),
+        );
+        let bin = vec![tidb_expression::param::BinaryParam {
+            tp: tidb_base::mysql::TypeNewDecimal,
+            is_unsigned: false,
+            is_null: false,
+            val: format!("0.{}", "1".repeat(90)).into_bytes(),
+        }];
+
+        // SELECT enables `truncate_as_warning`, so over-precise NEWDECIMAL records WarnDataTruncated.
+        let select_stmt = tidb_sql::parse_and_lower("SELECT ?").unwrap().stmt;
+        let mut select_warns = Vec::new();
+        let lits = eval_poc_binary_params(s.vars(), &select_stmt, &bin, &mut select_warns).unwrap();
+        assert_eq!(lits.len(), 1);
+        assert_eq!(select_warns.len(), 1);
+        assert_eq!(
+            select_warns[0].err.code(),
+            tidb_base::mysql::WarnDataTruncated as isize
+        );
+
+        // Non-SELECT (SET) enables `ignore_truncate_err`, dropping the truncation warning.
+        let set_stmt = tidb_sql::parse_and_lower("SET @x = ?").unwrap().stmt;
+        let mut set_warns = Vec::new();
+        let _ = eval_poc_binary_params(s.vars(), &set_stmt, &bin, &mut set_warns).unwrap();
+        assert!(set_warns.is_empty());
     }
 }

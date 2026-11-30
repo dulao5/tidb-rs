@@ -217,10 +217,6 @@ impl ResultSet for SingleStringRs {
             .map(|_| tidb_types::field_type::new_field_type(mysql::TypeVarString))
             .collect())
     }
-
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(false)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -299,10 +295,6 @@ impl ResultSet for PartialFailRs {
         Ok(vec![tidb_types::field_type::new_field_type(
             mysql::TypeVarString,
         )])
-    }
-
-    fn try_detach(&mut self, _ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        Ok(false)
     }
 }
 
@@ -1057,8 +1049,21 @@ async fn multi_statement_modes_and_com_set_option_and_trailing_nul() {
 // 2. COM_CHANGE_USER (rollback, ZstdLevel=0, 1040, charset skip) & COM_RESET_CONNECTION
 // ---------------------------------------------------------------------------
 
+// Serializes tests in this binary that run COM_CHANGE_USER against the process-global
+// `instance.max_connections` config mutated by the 1040 rollback test below.
+static GLOBAL_MAX_CONN_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ResetMaxConnectionsGuard;
+
+impl Drop for ResetMaxConnectionsGuard {
+    fn drop(&mut self) {
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 0);
+    }
+}
+
 #[tokio::test]
 async fn com_change_user_rollback_1040_zstd0_and_com_reset_connection_preserves_conn_db() {
+    let _max_conn_lock = GLOBAL_MAX_CONN_MUTEX.lock().await;
     let mp = build_privilege(vec![
         make_user("alice", "pw1", SelectPriv, "rg_a"),
         make_user("bob", "pw2", SelectPriv, "rg_b"),
@@ -1109,13 +1114,16 @@ async fn com_change_user_rollback_1040_zstd0_and_com_reset_connection_preserves_
 
     // 2b. Failure rollback on 1040 max-connections check (while current connection is counted).
     mgr.register_conn(ConnControl::new(999));
-    tidb_base::config::update_global_config(|c| c.instance.max_connections = 1);
-    let good_bob = build_change_user("bob", "pw2", "db2", 33, mysql::AuthNativePassword);
-    send_pkt(&mut cli, 0, &good_bob).await;
-    let (_, err_1040) = recv_pkt(&mut cli).await;
-    assert_eq!(parse_err_code(&err_1040), errno::ErrConCount);
-    tidb_base::config::update_global_config(|c| c.instance.max_connections = 0);
+    {
+        let _reset_max_conn = ResetMaxConnectionsGuard;
+        tidb_base::config::update_global_config(|c| c.instance.max_connections = 1);
+        let good_bob = build_change_user("bob", "pw2", "db2", 33, mysql::AuthNativePassword);
+        send_pkt(&mut cli, 0, &good_bob).await;
+        let (_, err_1040) = recv_pkt(&mut cli).await;
+        assert_eq!(parse_err_code(&err_1040), errno::ErrConCount);
+    }
     mgr.remove_client(999);
+    let good_bob = build_change_user("bob", "pw2", "db2", 33, mysql::AuthNativePassword);
 
     // 2c. Successful COM_CHANGE_USER to bob@db2: sets zstd_level=0, updates ConnectionInfo,
     // migrates resource group counter (rg_a -> rg_b), and skips charset without crashing.
@@ -1807,6 +1815,7 @@ async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_r
 
 #[tokio::test]
 async fn conn_control_resyncs_across_change_user_rollback_and_reset_connection() {
+    let _max_conn_lock = GLOBAL_MAX_CONN_MUTEX.lock().await;
     let mp = build_privilege(vec![
         make_user("alice", "pw1", SelectPriv, "default"),
         make_user("bob", "pw2", SelectPriv, "default"),
@@ -2009,11 +2018,11 @@ async fn handle_query_retries_once_on_stmt_action_retry_ready_and_replaces_txn_e
 }
 
 // ---------------------------------------------------------------------------
-// 9. Review #581 Must-Fix 4: COM_STMT_* returns blocked(D03.1) 1235 vs unknown opcode 1105
+// 9. Review #581 Must-Fix 4: unknown opcode 1105 (COM_STMT_* wired in Part 2d)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn com_stmt_opcodes_return_blocked_1235_and_unknown_opcode_returns_1105() {
+async fn com_stmt_opcodes_dispatch_and_unknown_opcode_returns_1105() {
     let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
     let driver = CmdTestDriver::new(mp);
     let mgr = ServerSessionManager::new_simple();
@@ -2027,13 +2036,13 @@ async fn com_stmt_opcodes_return_blocked_1235_and_unknown_opcode_returns_1105() 
     let ctx = open_authed_ctx(&driver, 70, cap, "root", "", &salt, "test").await;
     let (mut cli, task) = start_conn(server, 70, cap, "root", "test", salt, ctx);
 
+    // Unknown statement ID on COM_STMT_EXECUTE / FETCH / RESET / SEND_LONG_DATA returns 1243
+    // (not the Part 2c blocked-by:D03.1 1235 stub), and COM_STMT_PREPARE enforces strict UTF-8.
     for (cmd, payload) in [
-        (mysql::ComStmtPrepare, b"SELECT 1".as_slice()),
-        (mysql::ComStmtExecute, &[1, 0, 0, 0][..]),
-        (mysql::ComStmtFetch, &[1, 0, 0, 0, 1, 0, 0, 0][..]),
-        (mysql::ComStmtClose, &[1, 0, 0, 0][..]),
-        (mysql::ComStmtReset, &[1, 0, 0, 0][..]),
-        (mysql::ComStmtSendLongData, &[1, 0, 0, 0, 0, 0][..]),
+        (mysql::ComStmtExecute, &[99, 0, 0, 0, 0, 1, 0, 0, 0][..]),
+        (mysql::ComStmtFetch, &[99, 0, 0, 0, 1, 0, 0, 0][..]),
+        (mysql::ComStmtReset, &[99, 0, 0, 0][..]),
+        (mysql::ComStmtSendLongData, &[99, 0, 0, 0, 0, 0][..]),
     ] {
         let mut pkt = vec![cmd];
         pkt.extend_from_slice(payload);
@@ -2041,15 +2050,22 @@ async fn com_stmt_opcodes_return_blocked_1235_and_unknown_opcode_returns_1105() 
         let (_, err_pkt) = recv_pkt(&mut cli).await;
         assert_eq!(
             parse_err_code(&err_pkt),
-            errno::ErrNotSupportedYet,
-            "cmd {cmd} must return 1235 ErrNotSupportedYet"
-        );
-        let msg = String::from_utf8_lossy(&err_pkt);
-        assert!(
-            msg.contains("blocked-by:D03.1"),
-            "cmd {cmd} must report blocked-by:D03.1, got: {msg:?}"
+            mysql::ErrUnknownStmtHandler,
+            "cmd {cmd} must return 1243 ErrUnknownStmtHandler"
         );
     }
+
+    // COM_STMT_PREPARE rejects invalid UTF-8 strictly, matching COM_QUERY (#582).
+    let mut bad_prep = vec![mysql::ComStmtPrepare];
+    bad_prep.extend_from_slice(b"SELECT '\xff'");
+    send_pkt(&mut cli, 0, &bad_prep).await;
+    let (_, err_utf8) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_utf8), errno::ErrUnknown);
+    assert!(
+        String::from_utf8_lossy(&err_utf8).contains("invalid UTF-8 in SQL text"),
+        "COM_STMT_PREPARE invalid UTF-8 error: {:?}",
+        String::from_utf8_lossy(&err_utf8)
+    );
 
     // Opcode that Go itself rejects with ErrUnknown ("command %d not supported now").
     send_pkt(&mut cli, 0, &[0xfe]).await;

@@ -30,6 +30,8 @@ use tidb_executor::compiler::Compiler;
 use tidb_executor::glue::{Plan, SessionContext};
 use tidb_executor::prepared::new_prepare_exec;
 use tidb_executor::select::reset_context_of_stmt;
+use tidb_expression::param::BinaryParam;
+use tidb_expression::util::exec_binary_param;
 use tidb_kv::kv::{Client, Storage};
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_parser::ast;
@@ -208,7 +210,7 @@ const MAX_SIEVE_MISS_RETRIES: usize = 8;
 pub fn load_stmt_tables(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
-) -> impl std::future::Future<Output = ()> + Send + use<> {
+) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
     let names: Vec<(String, String)> =
         tidb_planner::core::plan_cache_utils::statement_table_names(stmt)
             .into_iter()
@@ -228,24 +230,30 @@ pub fn load_stmt_tables(
         .and_then(|d| d.info_schema())
         .filter(|live| live.schema_meta_version() != is.schema_meta_version());
     async move {
-        load_tables(is, &names).await;
+        load_tables(is, &names).await?;
         if let Some(live) = live_domain_is {
-            load_tables(live, &names).await;
+            load_tables(live, &names).await?;
         }
+        Ok(())
     }
 }
 
 // glue: the table loads before planning (D06.3 spec §11.2)
-async fn load_tables(is: InfoSchemaRef, names: &[(String, String)]) {
+async fn load_tables(is: InfoSchemaRef, names: &[(String, String)]) -> Result<(), Error> {
     for (schema, table) in names {
-        let _ = is
+        if let Err(err) = is
             .table_by_name(
                 tidb_infoschema::infoschema_v2::Ctx::background(),
                 &tidb_parser::model::CIStr::new(schema),
                 &tidb_parser::model::CIStr::new(table),
             )
-            .await;
+            .await
+            && tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+        {
+            return Err(err);
+        }
     }
+    Ok(())
 }
 
 /// Loads `table_id` into the live domain InfoSchema's SIEVE table cache after a synchronous
@@ -254,17 +262,17 @@ async fn load_tables(is: InfoSchemaRef, names: &[(String, String)]) {
 fn warm_domain_table(
     sctx: &SessCtx,
     table_id: i64,
-) -> impl std::future::Future<Output = bool> + Send + use<> {
+) -> impl std::future::Future<Output = Result<bool, Error>> + Send + use<> {
     let live_is = sctx.domain.as_ref().and_then(|d| d.info_schema());
     async move {
         let Some(live_is) = live_is else {
-            return false;
+            return Ok(false);
         };
         let ctx = tidb_infoschema::infoschema_v2::with_refill_option(
             tidb_infoschema::infoschema_v2::Ctx::background(),
             true,
         );
-        live_is.table_by_id(ctx, table_id).await.is_some()
+        Ok(live_is.table_by_id_checked(ctx, table_id).await?.is_some())
     }
 }
 
@@ -304,7 +312,10 @@ async fn handle_sieve_miss_retry(
         return Some(Err(tidb_domain::ErrInfoSchemaChanged.clone()));
     }
     *retries += 1;
-    let warmed = warm_domain_table(&core.sctx, tid).await;
+    let warmed = match warm_domain_table(&core.sctx, tid).await {
+        Ok(w) => w,
+        Err(e) => return Some(Err(e)),
+    };
     if !warmed {
         let has_live_is = core
             .sctx
@@ -365,6 +376,19 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         table: &tidb_parser::model::CIStr,
     ) -> tidb_sessionctx::context::LatestTableByNameLookup {
         self.inner.latest_table_by_name_resident(schema, table)
+    }
+
+    // glue: delegates to DomainAccessor::check_admission
+    fn check_admission(&self) -> Result<(), Error> {
+        tidb_sessionctx::context::DomainAccessor::check_admission(self.inner.as_ref())
+    }
+
+    // glue: delegates to DomainAccessor::incompatible_table_error_by_id
+    fn incompatible_table_error_by_id(&self, table_id: i64) -> Option<Error> {
+        tidb_sessionctx::context::DomainAccessor::incompatible_table_error_by_id(
+            self.inner.as_ref(),
+            table_id,
+        )
     }
 }
 
@@ -1866,6 +1890,9 @@ impl Session {
         &mut self,
         table_name: &str,
     ) -> Result<Vec<tidb_executor::glue::ResultField>, Error> {
+        if let Some(dom) = &self.core.sctx.domain {
+            tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
+        }
         let is = self.core.sctx.get_info_schema();
         let db_name = tidb_parser::model::CIStr::new(&self.vars().current_db);
         let t_name = tidb_parser::model::CIStr::new(table_name);
@@ -2098,9 +2125,12 @@ impl Session {
     // go: session.ExecuteStmt L2 (no Top SQL / plan replayer / optimizer debug trace / resource group hint check: D14.2, D13.x, N10; see spec §4)
     pub async fn execute_stmt(
         &mut self,
-        stmt_node: ast::Stmt,
+        mut stmt_node: ast::Stmt,
         text: &str,
     ) -> Result<Option<ExecStmtResult>, Error> {
+        if let Some(dom) = &self.core.sctx.domain {
+            tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
+        }
         self.finish_unfinished_stmt().await;
 
         self.core.prepare_txn_ctx().await?;
@@ -2110,8 +2140,23 @@ impl Session {
 
         // Some executions are done in compile stage, so we reset them before compile.
         reset_context_of_stmt(&mut self.core, &stmt_node, text)?;
-        // ExecuteStmt.BinaryArgs as []param.BinaryParam is turned into expressions here
-        // (ExecBinaryParam); the router passes the arguments evaluated already (spec §6.1).
+        // Go `session.go:2037-2045`: evaluate binary protocol parameters AFTER
+        // `ResetContextOfStmt` so `ExecBinaryParam` uses this statement's `TypeContext` and
+        // preserves warnings (e.g. `truncate_as_warning` for SELECT) on the active `StmtCtx`.
+        let mut pre_guard = StmtTrackerGuard::new(self.core.sctx.vars.stmt_ctx_arc());
+        if let ast::Stmt::Execute(exec_stmt) = &mut stmt_node
+            && let Some(bin_params) = exec_stmt
+                .binary_args
+                .as_ref()
+                .and_then(|args| args.downcast_ref::<Vec<BinaryParam>>())
+        {
+            let type_ctx = self.core.sctx.vars.stmt_ctx().type_ctx();
+            let consts = exec_binary_param(&type_ctx, bin_params)?;
+            let datums: Vec<Datum> = consts.into_iter().map(|c| c.value).collect();
+            exec_stmt.binary_args = Some(Arc::new(datums));
+        }
+        pre_guard.disarm();
+        drop(pre_guard);
 
         // StmtCtx.SQLDigest: the normalized digest (parser.NormalizeDigest, D02.1).
         let digest = String::new();
@@ -2218,7 +2263,7 @@ impl Session {
         self.core.set_request_source(&stmt_label, &text);
 
         // The planner's table lookups do not read TiKV (D06.3 spec §11.2).
-        load_stmt_tables(&self.core.sctx, &stmt_node).await;
+        load_stmt_tables(&self.core.sctx, &stmt_node).await?;
 
         // Transform abstract syntax tree to a physical plan(stored in executor.ExecStmt).
         let compiler = Compiler;
@@ -2420,6 +2465,9 @@ impl Session {
     /// it (D13.1 spec §3).
     // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
     pub async fn prepare_stmt(&mut self, sql: &str) -> Result<PreparedStmtInfo, Error> {
+        if let Some(dom) = &self.core.sctx.domain {
+            tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
+        }
         let core = &mut self.core;
         if core.sctx.vars.state.txn_ctx.info_schema.is_none() {
             // We don't need to create a transaction for prepare statement, just get
@@ -2482,7 +2530,7 @@ impl Session {
                     _ => None,
                 });
         if let Some(load) = load {
-            load.await;
+            load.await?;
         }
 
         core.sctx.nonexistent_domain_tables.clear();
@@ -2530,19 +2578,40 @@ impl Session {
         })
     }
 
-    /// ExecutePreparedStmt executes a prepared statement.
+    /// ExecutePreparedStmt executes a prepared statement with pre-evaluated `Datum` arguments.
     ///
     /// Go turns the statement into an `ast.ExecuteStmt` holding its `PlanCacheStmt` and runs
     /// it through `ExecuteStmt`, whose compiler reaches the plan cache's miss path
-    /// (`OptimizeExecStmt` → `GetPlanFromPlanCache`, ported in the planner). `params` are
-    /// the values of Go's `[]expression.Expression` (the router evaluates the binary
-    /// arguments, `ExecBinaryParam`, spec §6.1). The statement node has no text (Go's
-    /// `Text()` of a node built here is empty).
+    /// (`OptimizeExecStmt` → `GetPlanFromPlanCache`, ported in the planner). The statement node
+    /// has no text (Go's `Text()` of a node built here is empty).
     // go: session.ExecutePreparedStmt L1
     pub async fn execute_prepared_stmt(
         &mut self,
         stmt_id: u32,
         params: Vec<Datum>,
+    ) -> Result<Option<ExecStmtResult>, Error> {
+        self.execute_prepared_stmt_with_args(stmt_id, Arc::new(params))
+            .await
+    }
+
+    /// Evaluates raw binary protocol parameters inside [`Session::execute_stmt`] AFTER
+    /// `reset_context_of_stmt` (matching Go `pkg/session/session.go:2034-2045`), preserving the
+    /// prepared statement's `TypeContext` and parameter truncation warnings.
+    // glue: raw BinaryParam entry to session.ExecutePreparedStmt
+    pub async fn execute_prepared_stmt_binary(
+        &mut self,
+        stmt_id: u32,
+        params: Vec<BinaryParam>,
+    ) -> Result<Option<ExecStmtResult>, Error> {
+        self.execute_prepared_stmt_with_args(stmt_id, Arc::new(params))
+            .await
+    }
+
+    // go-part: session.ExecutePreparedStmt L1
+    async fn execute_prepared_stmt_with_args(
+        &mut self,
+        stmt_id: u32,
+        binary_args: Arc<dyn Any + Send + Sync>,
     ) -> Result<Option<ExecStmtResult>, Error> {
         let Ok(prep_stmt) = self.core.sctx.vars.get_prepared_stmt_by_id(stmt_id) else {
             tidb_base::log_error!("prepared statement not found", "stmtID" => u64::from(stmt_id));
@@ -2554,7 +2623,7 @@ impl Session {
             )));
         }
         let exec_stmt = ast::ExecuteStmt {
-            binary_args: Some(Arc::new(params)),
+            binary_args: Some(binary_args),
             prep_stmt: Some(prep_stmt),
             prep_stmt_id: stmt_id,
             ..Default::default()
@@ -2667,6 +2736,10 @@ impl StmtTrackerGuard {
 
     pub(crate) fn keep_killer(&mut self) {
         self.mode = TrackerDetachMode::KeepKiller;
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.mode = TrackerDetachMode::Skip;
     }
 }
 

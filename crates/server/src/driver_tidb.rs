@@ -3,6 +3,7 @@
 //! `TiDBDriver` and `TiDBContext` wiring `tidb-server` to layered `tidb_session::Session`.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -10,14 +11,19 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
-use tidb_base::mysql::SQLMode;
+use tidb_base::dbterror::exeerrors;
+use tidb_base::go_args;
+use tidb_base::mysql::{self, SQLMode};
 use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
+use tidb_expression::param::BinaryParam;
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
+use tidb_memory::tracker::Tracker;
 use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
+use tidb_planner::core::plan_cache_utils::{PlanCacheStmt, session_plan_cache_key};
 use tidb_privilege::{Handle as PrivHandle, UserPrivileges};
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::{Dialect, Session};
@@ -27,7 +33,8 @@ use tidb_sessiontxn::sctx::Oracle;
 use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint};
 
 use crate::column::Info;
-use crate::driver::{self, IDriver, QueryCtx, QueryStmt};
+use crate::cursor::{CursorResultSet, CursorRowContainer};
+use crate::driver::{self, IDriver, PreparedStatement, QueryCtx, QueryStmt};
 
 /// Factory closure producing a per-session `GlobalVarAccessor`.
 pub type GlobalVarsFactory = Arc<dyn Fn() -> Box<dyn GlobalVarAccessor> + Send + Sync>;
@@ -99,6 +106,548 @@ impl TiDBDriver {
         self.reload_privileges_hook = Some(hook);
         self
     }
+}
+
+/// Shared protocol state for binary-protocol prepared statements (`COM_STMT_SEND_LONG_DATA`
+/// accumulation + memory/packet-size accounting, saved `param_types`, and active server-side
+/// cursor / spillable [`CursorRowContainer`] handles).
+pub struct PreparedStmtCore {
+    id: u32,
+    num_params: usize,
+    bound_params: Vec<Option<Vec<u8>>>,
+    /// Tracks whether a single `COM_STMT_SEND_LONG_DATA` parameter exceeded `max_allowed_packet`.
+    bound_params_too_large: bool,
+    /// Tracks whether further `COM_STMT_SEND_LONG_DATA` was refused because the session
+    /// `MemTracker` would exceed `tidb_mem_quota_query`.
+    bound_params_mem_quota_exceeded: bool,
+    /// Bytes currently held by this statement for `COM_STMT_SEND_LONG_DATA` and charged to
+    /// the session `MemTracker`.
+    bound_long_data_bytes: i64,
+    /// Shared handle to the session `MemTracker` charged with `bound_long_data_bytes`,
+    /// guaranteeing cleanup even if the statement is dropped abnormally on unwind.
+    mem_tracker: Option<Arc<Tracker>>,
+    params_type: Vec<u8>,
+    rs: Option<Box<dyn CursorResultSet>>,
+    row_container: Option<Arc<CursorRowContainer>>,
+    sql: String,
+    has_active_cursor: bool,
+}
+
+impl PreparedStmtCore {
+    /// Creates a new [`PreparedStmtCore`] for `id`, `num_params`, and `sql`.
+    // glue: shared constructor for TiDBStatement and PocPreparedStatement
+    pub fn new(id: u32, num_params: usize, sql: String) -> Self {
+        Self {
+            id,
+            num_params,
+            bound_params: vec![None; num_params],
+            bound_params_too_large: false,
+            bound_params_mem_quota_exceeded: false,
+            bound_long_data_bytes: 0,
+            mem_tracker: None,
+            params_type: Vec::new(),
+            rs: None,
+            row_container: None,
+            sql,
+            has_active_cursor: false,
+        }
+    }
+
+    /// Returns the statement ID.
+    // glue: statement ID accessor
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Appends `COM_STMT_SEND_LONG_DATA` bytes to `param_id`, enforcing `max_allowed_packet`
+    /// and `tidb_mem_quota_query` silently so errors are deferred until `COM_STMT_EXECUTE`.
+    // glue: shared COM_STMT_SEND_LONG_DATA accumulator
+    pub fn append_param(
+        &mut self,
+        ctx: &dyn QueryCtx,
+        param_id: usize,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        if param_id >= self.bound_params.len() {
+            return Err(crate::err::mysql_sql_error(mysql::new_err(
+                mysql::ErrWrongArguments,
+                go_args!("stmt_send_longdata"),
+            )));
+        }
+        // Empty chunk distinguishes an explicitly empty long-data parameter (`Some([])`)
+        // from an unbound parameter (`None`), releasing any bytes previously buffered for it.
+        if data.is_empty() {
+            if let Some(prev) = self.bound_params[param_id].as_ref() {
+                let released = i64::try_from(prev.len()).unwrap_or(i64::MAX);
+                if released > 0 {
+                    if let Some(mt) = ctx.mem_tracker().or_else(|| self.mem_tracker.clone()) {
+                        let _ = mt.consume(-released);
+                    }
+                    self.bound_long_data_bytes =
+                        self.bound_long_data_bytes.saturating_sub(released);
+                }
+            }
+            self.bound_params[param_id] = Some(Vec::new());
+            return Ok(());
+        }
+        // Once either limit has been exceeded, keep SEND_LONG_DATA silent and refuse further
+        // growth until RESET / EXECUTE clears the buffers.
+        if self.bound_params_too_large || self.bound_params_mem_quota_exceeded {
+            return Ok(());
+        }
+
+        let chunk_size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        let cur_len = self.bound_params[param_id]
+            .as_ref()
+            .map_or(0u64, |v| v.len() as u64);
+        if cur_len.saturating_add(data.len() as u64) > ctx.max_allowed_packet() {
+            // MySQL reports packet-too-large on the following EXECUTE, not on SEND_LONG_DATA.
+            self.bound_params_too_large = true;
+            return Ok(());
+        }
+
+        // Charge COM_STMT_SEND_LONG_DATA to the session MemTracker so it counts toward
+        // tidb_mem_quota_query. Refuse before Consume to avoid triggering OOM actions
+        // on a protocol command that has no response packet.
+        if let Some(mem_tracker) = ctx.mem_tracker() {
+            let quota = ctx.mem_quota_query();
+            if quota > 0 && mem_tracker.bytes_consumed().saturating_add(chunk_size) >= quota {
+                self.bound_params_mem_quota_exceeded = true;
+                return Ok(());
+            }
+            let _ = mem_tracker.consume(chunk_size);
+            self.mem_tracker = Some(mem_tracker);
+        }
+        self.bound_params[param_id]
+            .get_or_insert_with(Vec::new)
+            .extend_from_slice(data);
+        self.bound_long_data_bytes = self.bound_long_data_bytes.saturating_add(chunk_size);
+        Ok(())
+    }
+
+    /// Checks whether accumulated `COM_STMT_SEND_LONG_DATA` buffers exceeded memory quota
+    /// (`8175`) or `max_allowed_packet` (`1153`).
+    // glue: shared long-data size/quota check
+    pub fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+        if self.bound_params_mem_quota_exceeded {
+            return Err(exeerrors::ErrMemoryExceedForQuery
+                .gen_with_stack_by_args(go_args!(ctx.connection_id())));
+        }
+        if self.bound_params_too_large {
+            return Err(crate::err::ErrNetPacketTooLarge.clone());
+        }
+        let max_allowed_packet = ctx.max_allowed_packet();
+        for bound in self.bound_params.iter().flatten() {
+            if (bound.len() as u64) > max_allowed_packet {
+                return Err(crate::err::ErrNetPacketTooLarge.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases all buffered `COM_STMT_SEND_LONG_DATA` bytes and credits them back to `MemTracker`.
+    // glue: shared long-data release
+    pub fn release_bound_long_data(&mut self, ctx: Option<&dyn QueryCtx>) {
+        if self.bound_long_data_bytes > 0 {
+            let tracker = ctx
+                .and_then(|c| c.mem_tracker())
+                .or_else(|| self.mem_tracker.clone());
+            if let Some(mt) = tracker {
+                let _ = mt.consume(-self.bound_long_data_bytes);
+            }
+            self.bound_long_data_bytes = 0;
+        }
+        self.bound_params.fill(None);
+        self.bound_params_too_large = false;
+        self.bound_params_mem_quota_exceeded = false;
+    }
+
+    /// Returns the number of parameter placeholders.
+    // glue: parameter count accessor
+    pub fn num_params(&self) -> usize {
+        self.num_params
+    }
+
+    /// Returns currently bound long-data parameter buffers.
+    // glue: bound params accessor
+    pub fn bound_params(&self) -> &[Option<Vec<u8>>] {
+        &self.bound_params
+    }
+
+    /// Stores parameter type bytes received on `COM_STMT_EXECUTE`.
+    // glue: param types setter
+    pub fn set_params_type(&mut self, params_type: Vec<u8>) {
+        self.params_type = params_type;
+    }
+
+    /// Returns stored parameter type bytes.
+    // glue: param types accessor
+    pub fn get_params_type(&self) -> &[u8] {
+        &self.params_type
+    }
+
+    /// Stores a cursor result set for subsequent `COM_STMT_FETCH` calls.
+    // glue: cursor result set setter
+    pub fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>) {
+        self.rs = rs;
+    }
+
+    /// Returns the stored cursor result set, if any.
+    // glue: cursor result set accessor
+    pub fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
+        self.rs.as_deref_mut()
+    }
+
+    /// Takes ownership of the stored cursor result set temporarily.
+    // glue: cursor result set checkout
+    pub fn take_result_set(&mut self) -> Option<Box<dyn CursorResultSet>> {
+        self.rs.take()
+    }
+
+    /// Resets bound long data and closes any active cursor/row container.
+    // glue: shared statement reset
+    pub async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.release_bound_long_data(Some(ctx));
+        self.has_active_cursor = false;
+
+        if let Some(mut rs) = self.rs.take() {
+            rs.get_row_iterator().close(ctx).await;
+        }
+
+        if let Some(rc) = self.row_container.take() {
+            let _ = rc.get_mem_tracker().detach();
+            rc.close()?;
+        }
+
+        Ok(())
+    }
+
+    /// Returns whether this statement currently has an active cursor.
+    // glue: cursor active flag getter
+    pub fn get_cursor_active(&self) -> bool {
+        self.has_active_cursor
+    }
+
+    /// Sets whether this statement currently has an active cursor.
+    // glue: cursor active flag setter
+    pub fn set_cursor_active(&mut self, active: bool) {
+        self.has_active_cursor = active;
+    }
+
+    /// Stores a cursor row container into this prepared statement.
+    // glue: row container setter
+    pub fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>) {
+        self.row_container = container;
+    }
+
+    /// Returns the stored cursor row container, if any.
+    // glue: row container getter
+    pub fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>> {
+        self.row_container.as_ref()
+    }
+
+    /// Returns the original SQL text of this prepared statement.
+    // glue: SQL text getter
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+}
+
+impl Drop for PreparedStmtCore {
+    // glue: ensure bound long data and cursor row containers are released even on unwind
+    fn drop(&mut self) {
+        self.release_bound_long_data(None);
+        if let Some(rc) = self.row_container.take() {
+            let _ = rc.close();
+        }
+    }
+}
+
+/// Binary-protocol prepared statement backed by `tidb_session::Session` (`driver_tidb.go:65-89`).
+///
+/// Strictly follows rulings `R19` / `R20`: never caches column metadata on `PlanCacheStmt`
+/// across re-executions.
+pub struct TiDBStatement {
+    core: PreparedStmtCore,
+}
+
+impl TiDBStatement {
+    /// Creates a new [`TiDBStatement`] for a prepared statement allocated on the session.
+    // glue: constructor
+    pub fn new(id: u32, num_params: usize, sql: String) -> Self {
+        Self {
+            core: PreparedStmtCore::new(id, num_params, sql),
+        }
+    }
+
+    /// Returns the statement ID (`driver_tidb.go:92`).
+    // go: TiDBStatement.ID L1
+    pub fn id(&self) -> u32 {
+        self.core.id()
+    }
+
+    /// Executes this prepared statement with bound arguments (`driver_tidb.go:97`).
+    ///
+    /// Strictly obeys `R19` / `R20`: never passes `PlanCacheStmt` to `ResultSet::new` so
+    /// column metadata is freshly computed on every execution.
+    // go: TiDBStatement.Execute L2 (R19/R20: never caches column metadata on PlanCacheStmt across re-executions)
+    pub async fn execute(
+        &mut self,
+        ctx: &mut dyn QueryCtx,
+        args: Vec<BinaryParam>,
+    ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
+        let se = ctx.as_tidb_session_mut().ok_or_else(|| {
+            tidb_base::errors::new(
+                "TiDBStatement requires a QueryCtx backed by tidb_session::Session",
+            )
+        })?;
+        let Some(tidb_record_set) = se
+            .execute_prepared_stmt_binary(self.core.id(), args)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(crate::resultset::ResultSet::new(
+            tidb_record_set,
+        ))))
+    }
+
+    /// Appends `COM_STMT_SEND_LONG_DATA` bytes to `param_id`, enforcing `max_allowed_packet`
+    /// and `tidb_mem_quota_query` silently so the error is deferred until `COM_STMT_EXECUTE`
+    /// (`driver_tidb.go:110-153`).
+    // go: TiDBStatement.AppendParam L1
+    pub fn append_param(
+        &mut self,
+        ctx: &dyn QueryCtx,
+        param_id: usize,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.core.append_param(ctx, param_id, data)
+    }
+
+    /// Checks whether accumulated `COM_STMT_SEND_LONG_DATA` buffers exceeded memory quota
+    /// (`8175`) or `max_allowed_packet` (`1153`), matching Go `driver_tidb.go:156-170`.
+    // go: TiDBStatement.CheckLongDataSize L1
+    pub fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+        self.core.check_long_data_size(ctx)
+    }
+
+    /// Releases all buffered `COM_STMT_SEND_LONG_DATA` bytes and credits them back to the
+    /// session `MemTracker`, matching Go `driver_tidb.go:172-182`.
+    // go: TiDBStatement.releaseBoundLongData L1
+    pub fn release_bound_long_data(&mut self, ctx: Option<&dyn QueryCtx>) {
+        self.core.release_bound_long_data(ctx);
+    }
+
+    /// Returns the number of parameter placeholders (`driver_tidb.go:185`).
+    // go: TiDBStatement.NumParams L1
+    pub fn num_params(&self) -> usize {
+        self.core.num_params()
+    }
+
+    /// Returns currently bound long-data parameter buffers (`driver_tidb.go:190`).
+    // go: TiDBStatement.BoundParams L1
+    pub fn bound_params(&self) -> &[Option<Vec<u8>>] {
+        self.core.bound_params()
+    }
+
+    /// Stores parameter type bytes received on `COM_STMT_EXECUTE` (`driver_tidb.go:195`).
+    // go: TiDBStatement.SetParamsType L1
+    pub fn set_params_type(&mut self, params_type: Vec<u8>) {
+        self.core.set_params_type(params_type);
+    }
+
+    /// Returns stored parameter type bytes (`driver_tidb.go:200`).
+    // go: TiDBStatement.GetParamsType L1
+    pub fn get_params_type(&self) -> &[u8] {
+        self.core.get_params_type()
+    }
+
+    /// Stores a cursor result set for subsequent `COM_STMT_FETCH` calls (`driver_tidb.go:205`).
+    // go: TiDBStatement.StoreResultSet L1
+    pub fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>) {
+        self.core.store_result_set(rs);
+    }
+
+    /// Returns the stored cursor result set, if any (`driver_tidb.go:212`).
+    // go: TiDBStatement.GetResultSet L1
+    pub fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
+        self.core.get_result_set()
+    }
+
+    /// Resets bound long data and closes any active cursor/row container (`driver_tidb.go:217-240`).
+    // go: TiDBStatement.Reset L1
+    pub async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.core.reset(ctx).await
+    }
+
+    /// Closes this prepared statement, releasing long data, cursors, row containers, and
+    /// removing the statement from `SessionVars` and plan cache (`driver_tidb.go:243-285`).
+    // go: TiDBStatement.Close L1
+    pub async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.core.reset(ctx).await?;
+
+        let stmt_id = self.core.id();
+        if let Some(se) = ctx.as_tidb_session_mut() {
+            if se.vars().state.txn_ctx.could_retry {
+                se.drop_prepared_stmt(stmt_id)?;
+            } else {
+                if se.vars().enable_prepared_plan_cache {
+                    let prepared_ptr = se.vars().state.prepared_stmts.get(&stmt_id).cloned();
+                    if let Some(ptr) = prepared_ptr {
+                        let plan_cache_stmt = ptr
+                            .downcast::<parking_lot::Mutex<PlanCacheStmt>>()
+                            .map_err(|_| {
+                            tidb_base::errors::new("invalid PlanCacheStmt type")
+                        })?;
+                        let (cache_key, ..) = session_plan_cache_key(&plan_cache_stmt.lock())?;
+                        if !se.vars().ignore_prepared_cache_close_stmt
+                            && let Some(cache) = se.get_session_plan_cache()
+                        {
+                            cache.delete(&cache_key);
+                        }
+                    }
+                }
+                se.vars_mut().remove_prepared_stmt(stmt_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether this statement currently has an active cursor (`driver_tidb.go:288`).
+    // go: TiDBStatement.GetCursorActive L1
+    pub fn get_cursor_active(&self) -> bool {
+        self.core.get_cursor_active()
+    }
+
+    /// Sets whether this statement currently has an active cursor (`driver_tidb.go:293`).
+    // go: TiDBStatement.SetCursorActive L1
+    pub fn set_cursor_active(&mut self, active: bool) {
+        self.core.set_cursor_active(active);
+    }
+
+    /// Stores a cursor row container into this prepared statement (`driver_tidb.go:298`).
+    // go: TiDBStatement.StoreRowContainer L1
+    pub fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>) {
+        self.core.store_row_container(container);
+    }
+
+    /// Returns the stored cursor row container, if any (`driver_tidb.go:303`).
+    // go: TiDBStatement.GetRowContainer L1
+    pub fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>> {
+        self.core.get_row_container()
+    }
+
+    /// Returns the original SQL text of this prepared statement.
+    // glue: accessor for handle_stmt_fetch SetProcessInfo
+    pub fn sql(&self) -> &str {
+        self.core.sql()
+    }
+}
+
+#[async_trait]
+impl PreparedStatement for TiDBStatement {
+    // glue: PreparedStatement.id
+    fn id(&self) -> u32 {
+        TiDBStatement::id(self)
+    }
+
+    // glue: PreparedStatement.execute
+    async fn execute(
+        &mut self,
+        ctx: &mut dyn QueryCtx,
+        args: Vec<BinaryParam>,
+    ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
+        TiDBStatement::execute(self, ctx, args).await
+    }
+
+    // glue: PreparedStatement.append_param
+    fn append_param(
+        &mut self,
+        ctx: &dyn QueryCtx,
+        param_id: usize,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        TiDBStatement::append_param(self, ctx, param_id, data)
+    }
+
+    // glue: PreparedStatement.check_long_data_size
+    fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+        TiDBStatement::check_long_data_size(self, ctx)
+    }
+
+    // glue: PreparedStatement.num_params
+    fn num_params(&self) -> usize {
+        TiDBStatement::num_params(self)
+    }
+
+    // glue: PreparedStatement.bound_params
+    fn bound_params(&self) -> &[Option<Vec<u8>>] {
+        TiDBStatement::bound_params(self)
+    }
+
+    // glue: PreparedStatement.set_params_type
+    fn set_params_type(&mut self, params_type: Vec<u8>) {
+        TiDBStatement::set_params_type(self, params_type)
+    }
+
+    // glue: PreparedStatement.get_params_type
+    fn get_params_type(&self) -> &[u8] {
+        TiDBStatement::get_params_type(self)
+    }
+
+    // glue: PreparedStatement.store_result_set
+    fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>) {
+        TiDBStatement::store_result_set(self, rs)
+    }
+
+    // glue: PreparedStatement.get_result_set
+    fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
+        TiDBStatement::get_result_set(self)
+    }
+
+    // glue: PreparedStatement.take_result_set
+    fn take_result_set(&mut self) -> Option<Box<dyn CursorResultSet>> {
+        self.core.take_result_set()
+    }
+
+    // glue: PreparedStatement.reset
+    async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        TiDBStatement::reset(self, ctx).await
+    }
+
+    // glue: PreparedStatement.close
+    async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        TiDBStatement::close(self, ctx).await
+    }
+
+    // glue: PreparedStatement.get_cursor_active
+    fn get_cursor_active(&self) -> bool {
+        TiDBStatement::get_cursor_active(self)
+    }
+
+    // glue: PreparedStatement.set_cursor_active
+    fn set_cursor_active(&mut self, active: bool) {
+        TiDBStatement::set_cursor_active(self, active)
+    }
+
+    // glue: PreparedStatement.store_row_container
+    fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>) {
+        TiDBStatement::store_row_container(self, container)
+    }
+
+    // glue: PreparedStatement.get_row_container
+    fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>> {
+        TiDBStatement::get_row_container(self)
+    }
+
+    // glue: PreparedStatement.sql
+    fn sql(&self) -> &str {
+        TiDBStatement::sql(self)
+    }
+}
+
+impl TiDBDriver {
     /// Opens a new [`TiDBContext`] configured with connection ID, capability, collation, and TLS state.
     // go: TiDBDriver.OpenCtx L2 (session-state migration handler and extensions deferred; read-only node)
     pub fn open_tidb_ctx(
@@ -150,6 +699,7 @@ impl IDriver for TiDBDriver {
 /// Layered query execution context wrapping a single `tidb_session::Session`.
 pub struct TiDBContext {
     session: Session,
+    stmts: HashMap<u32, Box<dyn PreparedStatement>>,
     priv_handle: Option<Arc<PrivHandle>>,
     shutdown_hook: Option<ShutdownHook>,
     reload_privileges_hook: Option<ReloadPrivilegesHook>,
@@ -161,6 +711,7 @@ impl TiDBContext {
     pub fn from_session(session: Session) -> Self {
         Self {
             session,
+            stmts: HashMap::new(),
             priv_handle: None,
             shutdown_hook: None,
             reload_privileges_hook: None,
@@ -290,9 +841,12 @@ impl TiDBContext {
         None
     }
 
-    /// Closes the session and releases its resources.
-    // go: TiDBContext.Close L2 (prepared statement table closes move here in Part 2d)
+    /// Closes all open prepared statements and the underlying session (`driver_tidb.go:374-382`).
+    // go: TiDBContext.Close L1
     pub fn close(&mut self) -> Result<(), Error> {
+        // Drop all statement handles first so bound long data and cursor row containers
+        // release their trackers and temporary spill files before Session::close().
+        self.stmts.clear();
         self.session.close();
         Ok(())
     }
@@ -305,6 +859,47 @@ impl TiDBContext {
             .iter()
             .map(crate::convert::convert_column_info)
             .collect())
+    }
+
+    /// Looks up a prepared statement by ID (`driver_tidb.go:398-404`).
+    // go: TiDBContext.GetStatement L1
+    pub fn get_statement(&self, stmt_id: u32) -> Option<&dyn PreparedStatement> {
+        self.stmts.get(&stmt_id).map(|s| s.as_ref())
+    }
+
+    /// Prepares a binary-protocol SQL statement and registers it in `self.stmts`
+    /// (`driver_tidb.go:407-432`).
+    // go: TiDBContext.Prepare L1
+    pub async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        let info = self.session.prepare_stmt(sql).await?;
+        let stmt_id = info.stmt_id;
+        let param_count = info.param_count;
+        let stmt = TiDBStatement::new(stmt_id, param_count, sql.to_owned());
+        let columns: Vec<Info> = info
+            .fields
+            .iter()
+            .map(crate::convert::convert_column_info)
+            .collect();
+        let params: Vec<Info> = (0..param_count)
+            .map(|_| Info {
+                tp: mysql::TypeBlob,
+                ..Info::default()
+            })
+            .collect();
+        self.stmts.insert(stmt_id, Box::new(stmt));
+        Ok((stmt_id, columns, params))
+    }
+
+    /// Temporarily removes a prepared statement by ID for mutable execution/fetch.
+    // glue: checkout statement from TiDBContext.stmts
+    pub fn take_statement(&mut self, stmt_id: u32) -> Option<Box<dyn PreparedStatement>> {
+        self.stmts.remove(&stmt_id)
+    }
+
+    /// Restores a previously checked-out prepared statement into `TiDBContext.stmts`.
+    // glue: return checked-out statement to TiDBContext.stmts
+    pub fn put_statement(&mut self, stmt: Box<dyn PreparedStatement>) {
+        self.stmts.insert(stmt.id(), stmt);
     }
 
     /// Returns TopSQL statement statistics (`None` until TopSQL is ported).
@@ -819,6 +1414,55 @@ impl QueryCtx for TiDBContext {
         TiDBContext::field_list(self, table).await
     }
 
+    // glue: QueryCtx.prepare
+    async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        TiDBContext::prepare(self, sql).await
+    }
+
+    // glue: QueryCtx.get_statement
+    fn get_statement(&self, stmt_id: u32) -> Option<&dyn PreparedStatement> {
+        TiDBContext::get_statement(self, stmt_id)
+    }
+
+    // glue: QueryCtx.take_statement
+    fn take_statement(&mut self, stmt_id: u32) -> Option<Box<dyn PreparedStatement>> {
+        TiDBContext::take_statement(self, stmt_id)
+    }
+
+    // glue: QueryCtx.put_statement
+    fn put_statement(&mut self, stmt: Box<dyn PreparedStatement>) {
+        TiDBContext::put_statement(self, stmt);
+    }
+
+    // glue: QueryCtx.set_status_flag
+    fn set_status_flag(&mut self, flag: u16, on: bool) {
+        self.session.vars_mut().set_status_flag(flag, on);
+    }
+
+    // glue: QueryCtx.mem_tracker
+    fn mem_tracker(&self) -> Option<Arc<Tracker>> {
+        Some(Arc::clone(&self.session.vars().mem_root))
+    }
+
+    // glue: QueryCtx.mem_quota_query
+    fn mem_quota_query(&self) -> i64 {
+        self.session.vars().mem_quota_query
+    }
+
+    // glue: QueryCtx.max_chunk_size
+    fn max_chunk_size(&self) -> usize {
+        self.session.vars().max_chunk_size.max(1) as usize
+    }
+
+    // glue: QueryCtx.prepare_for_stmt_fetch
+    fn prepare_for_stmt_fetch(&mut self) {
+        let vars = self.session.vars_mut();
+        vars.start_time = tidb_base::gostd::time::now();
+        vars.stmt_ctx().set_warnings(Vec::new());
+        vars.sys_error_count = 0;
+        vars.sys_warning_count = 0;
+    }
+
     // glue: QueryCtx.as_tidb_session
     fn as_tidb_session(&self) -> Option<&Session> {
         Some(&self.session)
@@ -907,13 +1551,8 @@ impl driver::ResultSet for crate::resultset::ResultSet {
         crate::resultset::ResultSet::field_types(self, se)
     }
 
-    // glue: driver::ResultSet bridge for crate::resultset::ResultSet::try_detach
-    fn try_detach(&mut self, ctx: &dyn QueryCtx) -> Result<bool, Error> {
-        let se = ctx.as_tidb_session().ok_or_else(|| {
-            tidb_base::errors::new(
-                "TiDBResultSet requires a QueryCtx backed by tidb_session::Session",
-            )
-        })?;
-        crate::resultset::ResultSet::try_detach(self, se)
+    // glue: driver::ResultSet bridge for crate::resultset::ResultSet::on_fetch_returned
+    fn on_fetch_returned(&mut self) {
+        crate::resultset::ResultSet::on_fetch_returned(self);
     }
 }

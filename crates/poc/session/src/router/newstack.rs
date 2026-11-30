@@ -138,6 +138,10 @@ impl GlobalVarAccessor for ClusterGlobals {
             tidb_base::log_info!("sysvar does not exist. sysvar cache may be stale", "name" => name);
             return Err(ErrUnknownSystemVar.gen_with_stack_by_args(vec![name.to_owned().into()]));
         };
+        // `domain.sys_var_cache()` swaps atomic `Arc`s on rebuild, while `SysVarCache` protects
+        // its internal global/session `Arc` maps under its own `RwLock`; falling back to the
+        // domain's latest cache when this session-captured cache still `needs_rebuild()` is
+        // race-free and picks up the cluster rebuild without blocking on KV I/O.
         let sys_var = match &self.domain {
             Some(domain)
                 if Arc::ptr_eq(&domain.sys_var_cache(), &self.cache)
@@ -207,6 +211,8 @@ impl GlobalVarAccessor for ClusterGlobals {
     }
     // glue: Domain.GetSessionCache through the accessor (after the loader's rebuild; a cache never built is an error, D06.5 spec §8.2)
     fn session_cache(&self) -> Option<Result<HashMap<String, String>, Error>> {
+        // Same invariant as `get_global_sys_var`: `SysVarCache` protects its internal `Arc` maps
+        // under its own `RwLock`, allowing lock-safe delegation when `self.cache` still `needs_rebuild()`.
         if let Some(domain) = &self.domain
             && (Arc::ptr_eq(&domain.sys_var_cache(), &self.cache) || self.cache.needs_rebuild())
         {
@@ -380,6 +386,14 @@ impl NewStack for NewSession {
         self.ctx.session_mut()
     }
 
+    fn tidb_ctx(&self) -> Option<&TiDBContext> {
+        Some(&self.ctx)
+    }
+
+    fn tidb_ctx_mut(&mut self) -> Option<&mut TiDBContext> {
+        Some(&mut self.ctx)
+    }
+
     fn info_schema_version(&self) -> Option<i64> {
         self.domain.as_ref()?;
         Some(
@@ -403,6 +417,15 @@ impl NewStack for NewSession {
 
     fn ts_guards(&self) -> Option<Arc<Mutex<Vec<StartTsGuard>>>> {
         Some(Arc::clone(&self.ts_guards))
+    }
+
+    fn can_prepare(&self) -> bool {
+        self.ctx
+            .session()
+            .sctx()
+            .get_domain_info_schema()
+            .schema_meta_version()
+            > 0
     }
 
     fn execute_streaming<'a>(
@@ -458,8 +481,8 @@ impl NewStack for NewSession {
         Box::pin(async move {
             let _clear = ClearGuards(Arc::clone(&self.ts_guards));
             // Go `executePreparedStmtAndWriteResult`: parseBinaryParams with the statement's
-            // long data and parameter types, then ExecBinaryParam with the type context of
-            // the session's current statement context.
+            // long data and parameter types, then Session::execute_stmt evaluates ExecBinaryParam
+            // AFTER `reset_context_of_stmt` so current statement `TypeContext` & warnings apply.
             let n = params.len();
             let mut binary_params = vec![tidb_expression::param::BinaryParam::default(); n];
             if n > 0 {
@@ -475,16 +498,30 @@ impl NewStack for NewSession {
                     Some(&enc),
                 )?;
             }
-            let type_ctx = self.ctx.session().vars().stmt_ctx().type_ctx();
-            let args = tidb_expression::util::exec_binary_param(&type_ctx, &binary_params)?;
-            // The session takes the constants' values (its EXECUTE is D02.2 / D13.1).
-            let args = args.into_iter().map(|c| c.value).collect();
             let rs = self
                 .ctx
                 .session_mut()
-                .execute_prepared_stmt(stmt_id, args)
+                .execute_prepared_stmt_binary(stmt_id, binary_params)
                 .await?;
             self.write_result(rs, true).await
+        })
+    }
+
+    fn execute_prepared_streaming<'a>(
+        &'a mut self,
+        stmt_id: u32,
+        args: Vec<tidb_expression::param::BinaryParam>,
+    ) -> BoxFut<'a, Result<Option<ResultSet>, Error>> {
+        Box::pin(async move {
+            let Some(rs) = self
+                .ctx
+                .session_mut()
+                .execute_prepared_stmt_binary(stmt_id, args)
+                .await?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(ResultSet::new(rs)))
         })
     }
 

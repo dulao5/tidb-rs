@@ -3787,7 +3787,14 @@ impl<'ast> PlanBuilder<'ast> {
                 if let Some(is) = &self.is {
                     match is.0.table_by_name(&name.db_name, &name.tbl_name) {
                         Ok(tbl_info) => return Ok(Some(tbl_info)),
-                        Err(e) if blocked_by(&e).is_some() => return Err(e),
+                        Err(e)
+                            if blocked_by(&e).is_some()
+                                || tidb_base::incompatible_metadata::is_incompatible_metadata(
+                                    &e,
+                                ) =>
+                        {
+                            return Err(e);
+                        }
                         Err(_) => return Ok(None),
                     }
                 }

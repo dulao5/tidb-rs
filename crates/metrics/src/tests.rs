@@ -36,6 +36,7 @@ fn exposition_matches_go_definitions() {
     observe_query_rpc_count("general", "", 3.0);
     observe_query_processed_keys("general", "", 128.0);
     critical_error_inc();
+    prepared_stmts_set(2);
     server_event_kill();
     command_finished(0x17, StmtType::Select, Duration::from_millis(1), None);
     token_released();
@@ -73,6 +74,7 @@ fn exposition_matches_go_definitions() {
         r#"tidb_server_query_statement_rpc_count_count{db="",sql_type="general"} 1"#,
         r#"tidb_server_query_statement_processed_keys_count{db="",sql_type="general"} 1"#,
         "tidb_server_critical_error_total 1",
+        "tidb_server_prepared_stmts 2",
     ] {
         assert!(text.contains(want), "missing {want}\n{text}");
     }
@@ -174,6 +176,29 @@ fn ddl_syncer_metrics_match_go() {
         "# TYPE tidb_ddl_update_self_ver_duration_seconds histogram",
         r#"tidb_ddl_update_self_ver_duration_seconds_count{result="ok"}"#,
         r#"tidb_ddl_update_self_ver_duration_seconds_count{result="err"}"#,
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}
+
+#[test]
+fn unknown_metadata_gauge_has_expected_name_and_kinds() {
+    init(&facts());
+    unknown_metadata_set(UNKNOWN_META_BOOTSTRAP, 1);
+    unknown_metadata_set(UNKNOWN_META_PEER, 1);
+    unknown_metadata_set(UNKNOWN_META_DIFF, 0);
+    unknown_metadata_set(UNKNOWN_META_TABLE, 3);
+    unknown_metadata_set(UNKNOWN_META_SYSTABLE, 1);
+
+    let text = gather_text();
+    for want in [
+        "# HELP tidbrs_unknown_metadata",
+        "# TYPE tidbrs_unknown_metadata gauge",
+        r#"tidbrs_unknown_metadata{kind="bootstrap"} 1"#,
+        r#"tidbrs_unknown_metadata{kind="peer"} 1"#,
+        r#"tidbrs_unknown_metadata{kind="diff"} 0"#,
+        r#"tidbrs_unknown_metadata{kind="table"} 3"#,
+        r#"tidbrs_unknown_metadata{kind="systable"} 1"#,
     ] {
         assert!(text.contains(want), "missing {want}\n{text}");
     }

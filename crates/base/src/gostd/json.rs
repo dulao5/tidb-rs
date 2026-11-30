@@ -781,12 +781,126 @@ pub struct Decoder {
     fields: Vec<&'static str>,
     /// The input of `Unmarshal` (`d.data`), for the [`Span`]s of `json.RawMessage` values.
     source: Option<Box<[u8]>>,
+    /// Strict metadata mode (D06.5 Part 2d, decision D7 = (a1)): records unknown object keys,
+    /// allowing JSON zero values (warn) and failing on non-zero unknown values.
+    strict: bool,
+    unknown_zero_fields: Vec<String>,
+    unknown_nonzero_fields: Vec<String>,
+}
+
+/// Returns `true` if `s` is a valid JSON number equal to zero (`0`, `-0`, `0.0`, `0e0`, etc.).
+fn is_json_number_zero(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mantissa = s.split(['e', 'E']).next().unwrap_or("");
+    let mantissa = mantissa.strip_prefix('-').unwrap_or(mantissa);
+    if mantissa.is_empty() {
+        return false;
+    }
+    let mut has_zero = false;
+    let mut seen_dot = false;
+    for b in mantissa.bytes() {
+        match b {
+            b'0' => has_zero = true,
+            b'.' if !seen_dot => seen_dot = true,
+            _ => return false,
+        }
+    }
+    has_zero
+}
+
+/// Returns `true` if a raw JSON value is a Go JSON zero value under D7 = (a1):
+/// `null`, `0`, `0.0`, `""`, `false`, `[]`, or `{}`.
+pub fn raw_is_zero_value(v: &Raw) -> bool {
+    match v {
+        Raw::Null => true,
+        Raw::Bool(b) => !*b,
+        Raw::Number(s) => is_json_number_zero(s),
+        Raw::String(s, _) => s.is_empty(),
+        Raw::Array(a, _) => a.is_empty(),
+        Raw::Object(m, _) => m.is_empty(),
+    }
+}
+
+fn push_unique(dst: &mut Vec<String>, entry: String) {
+    if !dst.iter().any(|existing| existing == &entry) {
+        dst.push(entry);
+    }
 }
 
 impl Decoder {
     // glue: a fresh decodeState
     pub fn new() -> Decoder {
         Decoder::default()
+    }
+
+    /// Creates a strict metadata decoder over `data`, enforcing D06.5 Part 2d (`D7 = (a1)`)
+    /// zero-value tolerance for unknown struct fields.
+    pub fn new_strict_with_source(data: &[u8]) -> Decoder {
+        Decoder {
+            source: Some(data.into()),
+            strict: true,
+            ..Decoder::default()
+        }
+    }
+
+    /// Checks a JSON object's members against `names` under the active `self.fields` path,
+    /// recording unknown keys into `unknown_zero_fields` or `unknown_nonzero_fields` when
+    /// `self.strict` is enabled.
+    pub fn check_raw_object(
+        &mut self,
+        v: &Raw,
+        names: &[&'static str],
+        extra_path: &[&'static str],
+    ) {
+        if !self.strict {
+            return;
+        }
+        let Raw::Object(members, _) = v else {
+            return;
+        };
+        let orig_len = self.fields.len();
+        self.fields.extend_from_slice(extra_path);
+        self.record_unknown_members(members, names);
+        self.fields.truncate(orig_len);
+    }
+
+    fn record_unknown_field(&mut self, k: &str, val: &Raw) {
+        let path = if self.fields.is_empty() {
+            k.to_owned()
+        } else {
+            format!("{}.{}", self.fields.join("."), k)
+        };
+        if raw_is_zero_value(val) {
+            push_unique(&mut self.unknown_zero_fields, path);
+        } else {
+            push_unique(&mut self.unknown_nonzero_fields, path);
+        }
+    }
+
+    fn record_unknown_members(&mut self, members: &[(String, Raw)], names: &[&'static str]) {
+        for (k, val) in members {
+            if find_field(names, k).is_none() {
+                self.record_unknown_field(k, val);
+            }
+        }
+    }
+
+    /// Finishes strict metadata decoding: returns the deduplicated list of allowed unknown
+    /// zero-value field paths, or returns any fatal/saved decode error or an error naming
+    /// unknown non-zero fields.
+    pub fn finish_strict(self) -> Result<Vec<String>, DecodeError> {
+        if let Some(e) = self.fatal.or(self.saved) {
+            return Err(e);
+        }
+        if !self.unknown_nonzero_fields.is_empty() {
+            return Err(DecodeError::Other(format!(
+                "unknown non-zero metadata field(s): {}",
+                self.unknown_nonzero_fields.join(", ")
+            )));
+        }
+        Ok(self.unknown_zero_fields)
     }
 
     /// A decodeState over `data` (the input the [`Raw`] tree was parsed from): needed when
@@ -929,6 +1043,9 @@ impl Decoder {
                 return;
             }
             let Some(i) = find_field(names, k) else {
+                if self.strict {
+                    self.record_unknown_field(k, val);
+                }
                 continue;
             };
             let orig_struct = self.struct_name;
@@ -1525,4 +1642,78 @@ pub fn encode_value(out: &mut String, v: &Value) -> Result<(), String> {
             Ok(())
         }
     })
+}
+
+#[cfg(test)]
+mod strict_tests {
+    use super::*;
+
+    #[test]
+    fn strict_decoder_zero_value_tolerance_and_rejections() {
+        let zero_cases = br#"{
+            "known": 1,
+            "z_null": null,
+            "z_int": 0,
+            "z_neg_int": -0,
+            "z_float": 0.0,
+            "z_sci": 0.0e-5,
+            "z_str": "",
+            "z_bool": false,
+            "z_arr": [],
+            "z_obj": {},
+            "z_null": null
+        }"#;
+        let raw = unmarshal_raw(zero_cases).unwrap();
+        let mut d = Decoder::new_strict_with_source(zero_cases);
+        let mut known = 0i64;
+        d.object(&raw, "S", "S", &["known"], |d, i, v| {
+            if i == 0 {
+                d.int(v, &mut known, i64::MIN, i64::MAX, "int64");
+            }
+        });
+        assert_eq!(known, 1);
+        let warns = d.finish_strict().unwrap();
+        // z_null appeared twice and must be deduplicated cleanly.
+        assert_eq!(
+            warns,
+            vec![
+                "z_null",
+                "z_int",
+                "z_neg_int",
+                "z_float",
+                "z_sci",
+                "z_str",
+                "z_bool",
+                "z_arr",
+                "z_obj"
+            ]
+        );
+
+        let bad_cases = [
+            br#"{"known": 1, "nz_int": 1}"#.as_slice(),
+            br#"{"known": 1, "nz_tiny_float": 1e-500}"#.as_slice(),
+            br#"{"known": 1, "nz_float": 0.01}"#.as_slice(),
+            br#"{"known": 1, "nz_str": "x"}"#.as_slice(),
+            br#"{"known": 1, "nz_bool": true}"#.as_slice(),
+            br#"{"known": 1, "nz_arr": [0]}"#.as_slice(),
+            br#"{"known": 1, "nz_obj": {"a": 0}}"#.as_slice(),
+        ];
+        for data in bad_cases {
+            let raw = unmarshal_raw(data).unwrap();
+            let mut d = Decoder::new_strict_with_source(data);
+            let mut k = 0i64;
+            d.object(&raw, "S", "S", &["known"], |d, i, v| {
+                if i == 0 {
+                    d.int(v, &mut k, i64::MIN, i64::MAX, "int64");
+                }
+            });
+            let err = d.finish_strict().unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("unknown non-zero metadata field"),
+                "expected strict unknown field error for {:?}, got {msg}",
+                String::from_utf8_lossy(data)
+            );
+        }
+    }
 }

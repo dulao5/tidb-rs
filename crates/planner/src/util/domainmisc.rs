@@ -82,7 +82,12 @@ pub fn get_latest_index_info(
             }
             Ok((Some(latest_indexes), true))
         }
-        LatestTableLookup::NotFound => Ok((Some(latest_indexes), true)),
+        LatestTableLookup::NotFound => {
+            if let Some(err) = dom.incompatible_table_error_by_id(id) {
+                return Err(err);
+            }
+            Ok((Some(latest_indexes), true))
+        }
         LatestTableLookup::NotResident {
             table_id,
             schema_version,

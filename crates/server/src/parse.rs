@@ -64,6 +64,24 @@ struct DecodedConnAttrs {
     has_deprecated_underscore_attr: bool,
 }
 
+/// Maximum number of rows fetched per `COM_STMT_FETCH` batch (`maxFetchSize`).
+pub const MAX_FETCH_SIZE: u32 = 1024;
+
+/// Parses a `COM_STMT_FETCH` command payload (`4`-byte statement ID + `4`-byte fetch size),
+/// clamping `fetch_size` to [`MAX_FETCH_SIZE`] (`1024`), matching Go `parse.go:40-51`.
+// go: StmtFetchCmd L1
+pub fn stmt_fetch_cmd(data: &[u8]) -> Result<(u32, u32), Error> {
+    if data.len() != 8 {
+        return Err(mysql::ErrMalformPacket.clone());
+    }
+    let stmt_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let mut fetch_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    if fetch_size > MAX_FETCH_SIZE {
+        fetch_size = MAX_FETCH_SIZE;
+    }
+    Ok((stmt_id, fetch_size))
+}
+
 /// Parses the common 32-byte header of `SSLRequest` and `HandshakeResponse41`.
 // go: HandshakeResponseHeader L1
 pub fn handshake_response_header(
