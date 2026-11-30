@@ -102,6 +102,18 @@ Gaps of the TiKV client against client-go, tracked in [`specs/D07.1-store/client
 | `tidb_replica_read` (`follower`, `leader-and-follower`, `closest-replicas`, …) | Reads go to followers / the closest replica as set. | **Accepted but ignored**: every read goes to the leader, silently. Results are the same; the read load and cross-AZ traffic are not. | Fix item in the parity table (§3, replica read). Until then, `SET` of a non-`leader` value should return a warning (also a fix item). |
 | `tikv_client_read_timeout` | The first attempt of a read gets this short timeout; if the leader does not answer in time, the read moves to a follower (replica read, still linearizable): "if the leader is slow, read from a follower". | **Not wired yet.** Once wired, without replica read it **only shortens the first attempt**: the retry goes back to the same leader with the default 30 s / 60 s timeout (client-rust#14, #15). | Parity table §3 (the row after replica read): done together with replica read. |
 
+## Mixed-cluster rolling upgrade guard (D06.5 Part 2d)
+
+When running alongside a TiDB cluster undergoing a rolling upgrade past v8.5.x, `tidb-rs` enforces four-layer metadata incompatibility protection instead of silently ignoring unknown metadata:
+
+- **Phase 2 engine coverage (`--schema-sync-engine=poc --new-stack=off` vs `--schema-sync-engine=domain`)**:
+  - Under `--schema-sync-engine=domain` (or `--new-stack` enabled), all four layers (L1 bootstrap/peer warnings, L2 unknown `SchemaDiff` + unified strict full reload, L3 per-table `TableInfo.version > 5` and strict JSON unknown non-zero field isolation, and L4 core `mysql.*` system table checks) are active across `Domain`, `InfoSchemaV2`, `SysVarSync`, `PrivilegeSync`, and `SchemaSync::read_mdl_jobs`.
+  - Under legacy `--schema-sync-engine=poc --new-stack=off` during Phase 2, `Domain` is not constructed, so L2 diff-level schema guards and L3 PoC strict-JSON decoding for arbitrary user tables do not apply there (the PoC session checks `TableInfo.version > 5` on `SELECT` when consulting `InfoSchema`, while L1 bootstrap/peer checks and L4 checks on `SysVarSync`, `PrivilegeSync`, and `SchemaSync` MDL reads via `decode_and_validate_core_systable` remain active).
+- **Operational behavior under L2/L4 node refusal and L3 table isolation**:
+  - Entering node refusal does not drain or abort already-running queries; it immediately blocks new statement admission with `1105 (HY000)` and revokes BOTH `/tidb/server/info/<ddl_id>` (which also removes `/tidb/server/minstartts/<ddl_id>`) and the syncer session (`/tidb/ddl/all_schema_versions/<ddl_id>`) so cluster DDLs never hang waiting on a refused node.
+  - While refused, lightweight connection/protocol housekeeping commands (`COM_INIT_DB`, `COM_PING`, `COM_STMT_CLOSE`, `COM_STMT_RESET`, `COM_STMT_SEND_LONG_DATA`, `COM_STMT_FETCH`) still bypass statement admission so existing connections can switch databases, ping, or close/fetch handles cleanly, while queries (`COM_QUERY`), `PREPARE`, `EXECUTE`, `COM_FIELD_LIST`, and new connections during PD disconnect follow admission/health rules.
+  - Tables isolated at L3 return `1105 (HY000)` on direct SQL/table lookup instead of degrading to `1146 Table doesn't exist`, and are omitted from `SHOW TABLES` and `information_schema` listings.
+
 ## Transitional gaps (until the session layer is ported)
 
 tidb-rs still uses its prototype session layer until block D05.3. Until then:

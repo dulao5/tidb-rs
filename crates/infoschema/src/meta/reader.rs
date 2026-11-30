@@ -25,5 +25,6 @@ pub fn new_reader(snapshot: Arc<dyn Snapshot>) -> Mutator {
         txn: t,
         start_ts: 0,
         job_list_key: Vec::new(),
+        strict_meta_decode: false,
     }
 }

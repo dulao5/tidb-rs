@@ -1537,6 +1537,10 @@ impl QueryCtx for PocSessionCtx {
     }
 
     async fn field_list(&mut self, table: &str) -> Result<Vec<Info>, Error> {
+        self.session.state.check_admission()?;
+        if let Some(db) = self.session.state.current_db.clone() {
+            self.session.state.check_l3_table_by_name(&db, table)?;
+        }
         if let Some(se) = self.as_tidb_session_mut() {
             let fields = se.field_list(table).await?;
             return Ok(fields

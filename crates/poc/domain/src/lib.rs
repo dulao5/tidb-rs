@@ -62,10 +62,23 @@ pub enum Error {
     Kv(#[from] poc_kv::Error),
     #[error(transparent)]
     Meta(#[from] tidb_meta::Error),
+    #[error(transparent)]
+    Base(#[from] tidb_base::Error),
     #[error("{0}")]
     Sql(String),
     #[error("{0}")]
     Other(String),
+}
+
+impl Error {
+    /// Returns the underlying typed [`tidb_base::Error`] when present (preserving L2/L4 metadata
+    /// error classification without string flattening).
+    pub fn as_base_error(&self) -> Option<&tidb_base::Error> {
+        match self {
+            Self::Base(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 impl From<etcd_client::Error> for Error {
@@ -81,3 +94,23 @@ impl From<tidb_mysql_protocol::SqlError> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Reads `tidbrs_unknown_metadata{kind="<kind>"}` from Prometheus text output for unit tests.
+#[cfg(test)]
+pub(crate) fn read_unknown_metadata_gauge(kind: &str) -> i64 {
+    let prefix = format!("tidbrs_unknown_metadata{{kind=\"{kind}\"}} ");
+    let text = tidb_metrics::gather_text();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(&prefix)
+            && let Ok(val) = rest.trim().parse::<i64>()
+        {
+            return val;
+        }
+    }
+    0
+}
+
+/// Serializes unit tests in this crate asserting on process-global `tidbrs_unknown_metadata`.
+#[cfg(test)]
+pub(crate) static UPGRADE_METRIC_TEST_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());

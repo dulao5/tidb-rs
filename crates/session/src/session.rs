@@ -210,7 +210,7 @@ const MAX_SIEVE_MISS_RETRIES: usize = 8;
 pub fn load_stmt_tables(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
-) -> impl std::future::Future<Output = ()> + Send + use<> {
+) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
     let names: Vec<(String, String)> =
         tidb_planner::core::plan_cache_utils::statement_table_names(stmt)
             .into_iter()
@@ -230,24 +230,30 @@ pub fn load_stmt_tables(
         .and_then(|d| d.info_schema())
         .filter(|live| live.schema_meta_version() != is.schema_meta_version());
     async move {
-        load_tables(is, &names).await;
+        load_tables(is, &names).await?;
         if let Some(live) = live_domain_is {
-            load_tables(live, &names).await;
+            load_tables(live, &names).await?;
         }
+        Ok(())
     }
 }
 
 // glue: the table loads before planning (D06.3 spec §11.2)
-async fn load_tables(is: InfoSchemaRef, names: &[(String, String)]) {
+async fn load_tables(is: InfoSchemaRef, names: &[(String, String)]) -> Result<(), Error> {
     for (schema, table) in names {
-        let _ = is
+        if let Err(err) = is
             .table_by_name(
                 tidb_infoschema::infoschema_v2::Ctx::background(),
                 &tidb_parser::model::CIStr::new(schema),
                 &tidb_parser::model::CIStr::new(table),
             )
-            .await;
+            .await
+            && tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+        {
+            return Err(err);
+        }
     }
+    Ok(())
 }
 
 /// Loads `table_id` into the live domain InfoSchema's SIEVE table cache after a synchronous
@@ -256,17 +262,17 @@ async fn load_tables(is: InfoSchemaRef, names: &[(String, String)]) {
 fn warm_domain_table(
     sctx: &SessCtx,
     table_id: i64,
-) -> impl std::future::Future<Output = bool> + Send + use<> {
+) -> impl std::future::Future<Output = Result<bool, Error>> + Send + use<> {
     let live_is = sctx.domain.as_ref().and_then(|d| d.info_schema());
     async move {
         let Some(live_is) = live_is else {
-            return false;
+            return Ok(false);
         };
         let ctx = tidb_infoschema::infoschema_v2::with_refill_option(
             tidb_infoschema::infoschema_v2::Ctx::background(),
             true,
         );
-        live_is.table_by_id(ctx, table_id).await.is_some()
+        Ok(live_is.table_by_id_checked(ctx, table_id).await?.is_some())
     }
 }
 
@@ -306,7 +312,10 @@ async fn handle_sieve_miss_retry(
         return Some(Err(tidb_domain::ErrInfoSchemaChanged.clone()));
     }
     *retries += 1;
-    let warmed = warm_domain_table(&core.sctx, tid).await;
+    let warmed = match warm_domain_table(&core.sctx, tid).await {
+        Ok(w) => w,
+        Err(e) => return Some(Err(e)),
+    };
     if !warmed {
         let has_live_is = core
             .sctx
@@ -367,6 +376,19 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         table: &tidb_parser::model::CIStr,
     ) -> tidb_sessionctx::context::LatestTableByNameLookup {
         self.inner.latest_table_by_name_resident(schema, table)
+    }
+
+    // glue: delegates to DomainAccessor::check_admission
+    fn check_admission(&self) -> Result<(), Error> {
+        tidb_sessionctx::context::DomainAccessor::check_admission(self.inner.as_ref())
+    }
+
+    // glue: delegates to DomainAccessor::incompatible_table_error_by_id
+    fn incompatible_table_error_by_id(&self, table_id: i64) -> Option<Error> {
+        tidb_sessionctx::context::DomainAccessor::incompatible_table_error_by_id(
+            self.inner.as_ref(),
+            table_id,
+        )
     }
 }
 
@@ -1868,6 +1890,9 @@ impl Session {
         &mut self,
         table_name: &str,
     ) -> Result<Vec<tidb_executor::glue::ResultField>, Error> {
+        if let Some(dom) = &self.core.sctx.domain {
+            tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
+        }
         let is = self.core.sctx.get_info_schema();
         let db_name = tidb_parser::model::CIStr::new(&self.vars().current_db);
         let t_name = tidb_parser::model::CIStr::new(table_name);
@@ -2103,6 +2128,9 @@ impl Session {
         mut stmt_node: ast::Stmt,
         text: &str,
     ) -> Result<Option<ExecStmtResult>, Error> {
+        if let Some(dom) = &self.core.sctx.domain {
+            tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
+        }
         self.finish_unfinished_stmt().await;
 
         self.core.prepare_txn_ctx().await?;
@@ -2235,7 +2263,7 @@ impl Session {
         self.core.set_request_source(&stmt_label, &text);
 
         // The planner's table lookups do not read TiKV (D06.3 spec §11.2).
-        load_stmt_tables(&self.core.sctx, &stmt_node).await;
+        load_stmt_tables(&self.core.sctx, &stmt_node).await?;
 
         // Transform abstract syntax tree to a physical plan(stored in executor.ExecStmt).
         let compiler = Compiler;
@@ -2437,6 +2465,9 @@ impl Session {
     /// it (D13.1 spec §3).
     // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
     pub async fn prepare_stmt(&mut self, sql: &str) -> Result<PreparedStmtInfo, Error> {
+        if let Some(dom) = &self.core.sctx.domain {
+            tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
+        }
         let core = &mut self.core;
         if core.sctx.vars.state.txn_ctx.info_schema.is_none() {
             // We don't need to create a transaction for prepare statement, just get
@@ -2499,7 +2530,7 @@ impl Session {
                     _ => None,
                 });
         if let Some(load) = load {
-            load.await;
+            load.await?;
         }
 
         core.sctx.nonexistent_domain_tables.clear();

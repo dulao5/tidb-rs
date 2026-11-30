@@ -88,7 +88,12 @@ pub fn table_is_view(
 ) -> Result<bool, Error> {
     match is.table_by_name(schema, table) {
         Ok(tbl) => Ok(tbl.is_view()),
-        Err(e) if tidb_base::blocked::blocked_by(&e).is_some() => Err(e),
+        Err(e)
+            if tidb_base::blocked::blocked_by(&e).is_some()
+                || tidb_base::incompatible_metadata::is_incompatible_metadata(&e) =>
+        {
+            Err(e)
+        }
         Err(_) => Ok(false),
     }
 }
@@ -115,6 +120,9 @@ impl InfoSchemaLookup for InfoSchemaV2 {
     }
     // glue: interface method infoschema.InfoSchema.TableByID (infoschemaV2.TableByID without the TiKV load)
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(err) = self.data().incompatible_error_by_id(id) {
+            return Err(err);
+        }
         match self.table_by_id_resident(id) {
             Ok(t) => Ok(t.map(|t| Arc::clone(t.meta()))),
             Err(()) => Err(not_resident()),

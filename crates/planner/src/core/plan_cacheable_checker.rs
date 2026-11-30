@@ -807,7 +807,9 @@ pub fn check_table_cacheable(
     let tb: Arc<TableInfo> = match schema.table_by_name(&table_schema, &name) {
         Ok(tb) => tb,
         Err(err) => {
-            if tidb_base::blocked::blocked_by(&err).is_some() {
+            if tidb_base::blocked::blocked_by(&err).is_some()
+                || tidb_base::incompatible_metadata::is_incompatible_metadata(&err)
+            {
                 return Err(err);
             }
             let orig_sql = sctx.stmt_ctx().original_sql.as_bytes();

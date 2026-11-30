@@ -323,6 +323,9 @@ const fn init() -> u16 {
 
 // go: getMySQLErrorCode L1 [M-INT]
 fn get_mysql_error_code(e: &Error) -> u16 {
+    if crate::incompatible_metadata::is_incompatible_metadata_or_strict_json(e) {
+        return mysql::ErrUnknown;
+    }
     let rfc_code = e.rfc_code();
     let mut class = ErrClass(0);
     if let Some(index) = rfc_code.find(':')

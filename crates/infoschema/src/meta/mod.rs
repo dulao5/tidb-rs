@@ -28,8 +28,10 @@ use tidb_base::dbterror::ClassMeta;
 use tidb_base::errno;
 use tidb_base::gofmt::Arg;
 use tidb_base::gostd::strconv;
+use tidb_base::incompatible_metadata::DedupLogSet;
 use tidb_base::mysql;
 use tidb_model::DBInfo;
+use tidb_model::GoCopy;
 use tidb_model::Job;
 use tidb_model::PolicyInfo;
 use tidb_model::ResourceGroupInfo;
@@ -194,6 +196,44 @@ pub struct Mutator {
     /// StartTS is the txn's start TS.
     pub start_ts: u64,
     job_list_key: JobListKeyType,
+    /// D06.5 Part 2d (`D7 = (a1)`): when true, `TableInfo` reads use `unmarshal_json_strict`
+    /// (allowing zero-value unknown fields with deduplicated WARNs and failing on non-zero
+    /// unknown fields). Defaults to `false` so lenient paths remain unchanged.
+    strict_meta_decode: bool,
+}
+
+/// One table entry whose metadata failed strict validation during [`Mutator::scan_db_tables_strict`].
+#[derive(Clone, Debug)]
+pub struct StrictIncompatibleTable {
+    pub table_id: i64,
+    pub table_name: CIStr,
+    pub table_info: TableInfo,
+    pub error: Error,
+}
+
+/// Result of [`Mutator::scan_db_tables_strict`] over all `Table*` keys of one DB hash.
+#[derive(Debug, Default)]
+pub struct StrictDbTablesScan {
+    pub name2_id: BTreeMap<Vec<u8>, i64>,
+    pub must_load_tables: Vec<TableInfo>,
+    pub extra_checked_tables: Vec<TableInfo>,
+    pub incompatible: Vec<StrictIncompatibleTable>,
+}
+
+static LOGGED_UNKNOWN_ZERO_FIELDS: LazyLock<DedupLogSet<(i64, String)>> =
+    LazyLock::new(DedupLogSet::new);
+
+/// Logs a process-deduplicated `WARN` when strict decoding tolerates an unknown zero-value field.
+pub fn log_unknown_zero_field_once(t: &TableInfo, field: &str) {
+    let key = (t.id, field.to_owned());
+    if LOGGED_UNKNOWN_ZERO_FIELDS.should_log(key, "unknown_zero_fields") {
+        tidb_base::log_warn!(
+            "detected unknown zero-value metadata field",
+            "table" => t.name.o.as_str(),
+            "tableID" => t.id,
+            "field" => field,
+        );
+    }
 }
 
 /// DBkey encodes the dbID into dbKey.
@@ -603,6 +643,28 @@ pub fn decode_element(b: &[u8]) -> Result<Element, Error> {
 }
 
 impl Mutator {
+    /// Builder-style helper returning `self` with `strict_meta_decode` enabled/disabled.
+    pub fn with_strict_meta_decode(mut self, strict: bool) -> Self {
+        self.strict_meta_decode = strict;
+        self
+    }
+
+    fn decode_table_info_bytes(&self, value: &[u8]) -> (TableInfo, Result<(), Error>) {
+        if !self.strict_meta_decode {
+            return unmarshal(value, TableInfo::unmarshal_json);
+        }
+        let mut t = TableInfo::default();
+        match t.unmarshal_json_strict(value) {
+            Ok(warns) => {
+                for w in warns {
+                    log_unknown_zero_field_once(&t, &w);
+                }
+                (t, Ok(()))
+            }
+            Err(err) => (t, Err(err)),
+        }
+    }
+
     /// GlobalIDKey returns the key for the global ID.
     // go: Mutator.GlobalIDKey L1
     pub fn global_id_key(&self) -> Vec<u8> {
@@ -804,7 +866,7 @@ impl Mutator {
                 if !r.field.starts_with(mTablePrefix.as_bytes()) {
                     return Ok(());
                 }
-                let (mut tb_info, err) = unmarshal(&r.value, TableInfo::unmarshal_json);
+                let (mut tb_info, err) = self.decode_table_info_bytes(&r.value);
                 err?;
                 tb_info.dbid = db_id;
                 f(tb_info)
@@ -862,7 +924,7 @@ impl Mutator {
                 let key = unescape(&name);
                 res.insert(key, id);
                 if is_table_info_must_load_impl(value, true, &checkAttributesInOrder) {
-                    let (mut tb_info, err) = unmarshal(value, TableInfo::unmarshal_json);
+                    let (mut tb_info, err) = self.decode_table_info_bytes(value);
                     err?;
                     tb_info.dbid = db_id;
                     table_infos.push(tb_info);
@@ -871,6 +933,119 @@ impl Mutator {
             })
             .await;
         (res, table_infos, err)
+    }
+
+    /// Scans every `Table*` key under `db_id` with strict `D7 = (a1)` JSON decoding and
+    /// `TableInfoVersion5` verification (D06.5 Part 2d L2–L4 Unified Strict Full Reload).
+    /// Incompatible tables are partitioned into [`StrictDbTablesScan::incompatible`] instead
+    /// of aborting the whole database load or degrading to missing-table status.
+    pub async fn scan_db_tables_strict(
+        &self,
+        db_id: i64,
+        db_name: &str,
+        collect_all_tables: bool,
+    ) -> Result<StrictDbTablesScan, Error> {
+        let db_key = Self::db_key(db_id);
+        self.check_db_exists(&db_key).await?;
+        let mut scan = StrictDbTablesScan::default();
+        self.txn
+            .iterate_hash(&db_key, |field, value| {
+                if !field.starts_with(mTablePrefix.as_bytes()) {
+                    return Ok(());
+                }
+                let key_id = parse_table_key(field).0;
+                let regex_id = idRegex
+                    .captures(value)
+                    .and_then(|c| c.get(1))
+                    .and_then(|m| {
+                        let (id, res) = strconv::atoi(m.as_bytes());
+                        res.ok().map(|()| id)
+                    })
+                    .unwrap_or(0);
+                let regex_name = nameLRegex
+                    .captures(value)
+                    .map(|c| {
+                        let raw = c.get(1).map(|m| m.as_bytes().to_vec()).unwrap_or_default();
+                        String::from_utf8_lossy(&unescape(&raw)).into_owned()
+                    })
+                    .unwrap_or_default();
+
+                let mut tb_info = TableInfo::default();
+                let strict_res = tb_info.unmarshal_json_strict(value);
+                if tb_info.id == 0 {
+                    tb_info.id = if key_id > 0 { key_id } else { regex_id };
+                }
+                if tb_info.name.l.is_empty() && !regex_name.is_empty() {
+                    tb_info.name = CIStr::new(&regex_name);
+                }
+                tb_info.dbid = db_id;
+
+                match strict_res {
+                    Err(err) => {
+                        let tbl_name = if tb_info.name.o.is_empty() {
+                            CIStr::new(&format!("(Table ID {})", tb_info.id))
+                        } else {
+                            tb_info.name.clone()
+                        };
+                        scan.incompatible.push(StrictIncompatibleTable {
+                            table_id: tb_info.id,
+                            table_name: tbl_name,
+                            table_info: tb_info,
+                            error: err,
+                        });
+                        return Ok(());
+                    }
+                    Ok(warns) => {
+                        for w in warns {
+                            log_unknown_zero_field_once(&tb_info, &w);
+                        }
+                    }
+                }
+
+                if tb_info.version > tidb_model::TableInfoVersion5 {
+                    let tbl_name = if tb_info.name.o.is_empty() {
+                        CIStr::new(&format!("(Table ID {})", tb_info.id))
+                    } else {
+                        tb_info.name.clone()
+                    };
+                    let err = tidb_base::incompatible_metadata::incompatible_table_err(
+                        db_name,
+                        &tbl_name.o,
+                        Some(tb_info.version),
+                        "",
+                    );
+                    scan.incompatible.push(StrictIncompatibleTable {
+                        table_id: tb_info.id,
+                        table_name: tbl_name,
+                        table_info: tb_info,
+                        error: err,
+                    });
+                    return Ok(());
+                }
+
+                // Match Go's `GetAllNameToIDAndTheMustLoadedTableInfo` (`NameExtractRegexp`
+                // extracts `"O"`, despite Go calling the regex `nameLRegex`) so mixed-case
+                // `SchemaSimpleTableInfos` and must-load tables behave identically to Go.
+                let id_for_map = tb_info.id;
+                let key_name = if !regex_name.is_empty() {
+                    regex_name.into_bytes()
+                } else if !tb_info.name.o.is_empty() {
+                    tb_info.name.o.as_bytes().to_vec()
+                } else {
+                    tb_info.name.l.as_bytes().to_vec()
+                };
+                scan.name2_id.insert(key_name, id_for_map);
+                let must_load = is_table_info_must_load_impl(value, true, &checkAttributesInOrder);
+                if collect_all_tables {
+                    scan.extra_checked_tables.push(tb_info.go_copy());
+                }
+                if must_load {
+                    scan.must_load_tables.push(tb_info);
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(scan)
     }
 
     /// ListTables shows all tables in database.
@@ -882,7 +1057,7 @@ impl Mutator {
             if !r.field.starts_with(mTablePrefix.as_bytes()) {
                 continue;
             }
-            let (mut tb_info, err) = unmarshal(&r.value, TableInfo::unmarshal_json);
+            let (mut tb_info, err) = self.decode_table_info_bytes(&r.value);
             err?;
             tb_info.dbid = db_id;
             tables.push(tb_info);
@@ -1028,7 +1203,7 @@ impl Mutator {
             Ok(None) => return (None, Ok(())),
             Ok(Some(v)) => v,
         };
-        let (mut table_info, err) = unmarshal(&value, TableInfo::unmarshal_json);
+        let (mut table_info, err) = self.decode_table_info_bytes(&value);
         table_info.dbid = db_id;
         (Some(table_info), err)
     }
@@ -1217,7 +1392,7 @@ pub async fn get_table_info_with_attributes(
                 return Ok(());
             }
             if is_table_info_must_load_impl(value, false, filter_attrs) {
-                let (mut tb_info, err) = unmarshal(value, TableInfo::unmarshal_json);
+                let (mut tb_info, err) = m.decode_table_info_bytes(value);
                 err?;
                 tb_info.dbid = db_id;
                 table_infos.push(tb_info);

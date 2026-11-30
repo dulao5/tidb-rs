@@ -20,6 +20,7 @@ pub mod gofmt;
 pub mod gomap;
 pub mod gostd;
 pub mod gotoml;
+pub mod incompatible_metadata;
 pub mod kv;
 pub mod metrics;
 pub mod mysql;

@@ -104,6 +104,12 @@ pub trait SchemaSyncer: Send + Sync {
     // glue: schemaver.Syncer.removeSelfVersionPath
     fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>>;
 
+    /// Deletes `/tidb/ddl/all_schema_versions/<ddl_id>` and revokes the active session lease on
+    /// L2/L4 node-level refusal without permanently closing the syncer, allowing [`Self::restart`]
+    /// to re-establish membership upon auto-recovery.
+    // glue: D06.5 Part 2d dual-lease revocation on node refusal
+    fn revoke_session(&self) -> BoxFuture<'_, ()>;
+
     /// Shuts down the watcher and removes this node's self-version path from etcd.
     // glue: schemaver.Syncer.Close
     fn close(&self) -> BoxFuture<'_, ()>;
@@ -326,6 +332,7 @@ pub struct EtcdSchemaSyncer {
     self_schema_ver_path: String,
     etcd: Arc<dyn EtcdBackend>,
     session: RwLock<Option<EtcdSession>>,
+    revoked_for_refusal: AtomicBool,
     never_done_tx: watch::Sender<bool>,
     watcher: Arc<GlobalVerWatcher>,
     closed_tx: watch::Sender<bool>,
@@ -346,6 +353,7 @@ pub fn new_etcd_syncer(etcd: Arc<dyn EtcdBackend>, ddl_id: impl Into<String>) ->
         self_schema_ver_path,
         etcd,
         session: RwLock::new(None),
+        revoked_for_refusal: AtomicBool::new(false),
         never_done_tx,
         watcher: Arc::new(GlobalVerWatcher::new()),
         closed_tx,
@@ -428,6 +436,7 @@ impl EtcdSchemaSyncer {
         .await?;
         let lease_id = session.lease();
         *self.session.write() = Some(session);
+        self.revoked_for_refusal.store(false, Ordering::Release);
 
         if let Err(err) = self
             .watcher
@@ -472,6 +481,10 @@ impl EtcdSchemaSyncer {
         // log-skip: pkg/ddl/schemaver/syncer.go:235 failpoint ErrorMockSessionDone not ported
         match self.session.read().as_ref() {
             Some(session) => session.done(),
+            None if self.revoked_for_refusal.load(Ordering::Acquire) => {
+                let (_tx, rx) = watch::channel(true);
+                rx
+            }
             None => self.never_done_tx.subscribe(),
         }
     }
@@ -508,6 +521,7 @@ impl EtcdSchemaSyncer {
         if let Some(old) = self.session.write().replace(session) {
             old.stop();
         }
+        self.revoked_for_refusal.store(false, Ordering::Release);
 
         // Unconditionally write selfSchemaVerPath = "0" on the new lease regardless of EnableMDL
         // with Go syncer.go:260 `putKeyRetryUnlimited` bounded by `KEY_OP_DEFAULT_TIMEOUT` (2s).
@@ -610,6 +624,30 @@ impl EtcdSchemaSyncer {
         res
     }
 
+    /// Removes `/tidb/ddl/all_schema_versions/<ddl_id>` and revokes the active session lease on
+    /// L2/L4 node-level refusal without permanently closing `watcher` or `closed_tx`, allowing
+    /// [`Self::restart`] to re-establish membership on recovery.
+    // glue: dual-lease revocation on L2/L4 refusal (preserves recovery via restart)
+    pub async fn revoke_session(&self) {
+        self.revoked_for_refusal.store(true, Ordering::Release);
+        if let Err(err) = self.remove_self_version_path().await {
+            tidb_base::log_error!(
+                "remove self version path failed",
+                "category" => "ddl",
+                "error" => &err,
+            );
+        }
+        let taken_session = self.session.write().take();
+        if let Some(session) = taken_session {
+            let lease_id = session.lease();
+            session.stop();
+            let _ = self
+                .etcd
+                .revoke_lease(lease_id, KEY_OP_DEFAULT_TIMEOUT)
+                .await;
+        }
+    }
+
     /// `Close` stops the watcher, removes this node's self-version path from etcd, and stops /
     /// revokes the active etcd session lease.
     // go: etcdSyncer.Close L1
@@ -670,6 +708,11 @@ impl SchemaSyncer for EtcdSchemaSyncer {
     // glue: SchemaSyncer.remove_self_version_path delegation
     fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(EtcdSchemaSyncer::remove_self_version_path(self))
+    }
+
+    // glue: SchemaSyncer.revoke_session delegation
+    fn revoke_session(&self) -> BoxFuture<'_, ()> {
+        Box::pin(EtcdSchemaSyncer::revoke_session(self))
     }
 
     // glue: SchemaSyncer.close delegation

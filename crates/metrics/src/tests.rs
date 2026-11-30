@@ -180,3 +180,26 @@ fn ddl_syncer_metrics_match_go() {
         assert!(text.contains(want), "missing {want}\n{text}");
     }
 }
+
+#[test]
+fn unknown_metadata_gauge_has_expected_name_and_kinds() {
+    init(&facts());
+    unknown_metadata_set(UNKNOWN_META_BOOTSTRAP, 1);
+    unknown_metadata_set(UNKNOWN_META_PEER, 1);
+    unknown_metadata_set(UNKNOWN_META_DIFF, 0);
+    unknown_metadata_set(UNKNOWN_META_TABLE, 3);
+    unknown_metadata_set(UNKNOWN_META_SYSTABLE, 1);
+
+    let text = gather_text();
+    for want in [
+        "# HELP tidbrs_unknown_metadata",
+        "# TYPE tidbrs_unknown_metadata gauge",
+        r#"tidbrs_unknown_metadata{kind="bootstrap"} 1"#,
+        r#"tidbrs_unknown_metadata{kind="peer"} 1"#,
+        r#"tidbrs_unknown_metadata{kind="diff"} 0"#,
+        r#"tidbrs_unknown_metadata{kind="table"} 3"#,
+        r#"tidbrs_unknown_metadata{kind="systable"} 1"#,
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}
