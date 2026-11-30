@@ -10,19 +10,20 @@
 //!   failure retry, and clean `Domain::close` shutdown.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
 use tidb_base::config::LogConfig;
+use tidb_base::incompatible_metadata::is_incompatible_metadata;
 use tidb_base::mysql::{PriKeyFlag, TypeLonglong, TypeString};
 use tidb_domain::infosync::{EtcdBackend, EtcdKv, EtcdSession, InfoSyncer, ServerInfo};
 use tidb_domain::{
-    Domain, DomainInitConfig, GlobalVersionEvent, SchemaSyncer, get_min_job_id,
-    new_domain_with_lease,
+    Domain, DomainInitConfig, GlobalVersionEvent, SchemaSyncer, SystableSource, UpgradeGuard,
+    get_min_job_id, new_domain_with_lease, new_domain_with_lease_and_guard,
 };
 use tidb_infoschema::meta;
 use tidb_infoschema::structure::new_structure;
@@ -38,6 +39,7 @@ use tidb_log::sink::MemorySink;
 use tidb_model::{ActionCreateTable, ColumnInfo, DBInfo, SchemaDiff, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
+use tidb_sessionctx::context::DomainAccessor;
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager};
 use tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL;
 use tidb_sessionctx::variable::tidb_vars::EnableMDL;
@@ -45,6 +47,23 @@ use tidb_tablecodec::rowcodec::Encoder;
 use tidb_tablecodec::tablecodec as tc;
 use tidb_types::datum::Datum;
 use tokio::sync::{mpsc, watch};
+
+static MDL_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+struct EnableMdlGuard(bool);
+
+impl EnableMdlGuard {
+    fn capture() -> Self {
+        Self(EnableMDL.load(Ordering::SeqCst))
+    }
+}
+
+impl Drop for EnableMdlGuard {
+    fn drop(&mut self) {
+        EnableMDL.store(self.0, Ordering::SeqCst);
+    }
+}
 
 const MYSQL_DB_ID: i64 = 1;
 const TEST_DB_ID: i64 = 2;
@@ -61,7 +80,19 @@ fn now_ts() -> u64 {
     ms << 18
 }
 
-struct MemSnap(Pairs);
+struct MemSnap {
+    pairs: Pairs,
+    fail_reads: bool,
+}
+
+impl MemSnap {
+    fn new(pairs: Pairs) -> Self {
+        Self {
+            pairs,
+            fail_reads: false,
+        }
+    }
+}
 
 impl Getter for MemSnap {
     fn get<'a>(
@@ -70,7 +101,10 @@ impl Getter for MemSnap {
         k: &'a Key,
         _: &'a [GetOption],
     ) -> KvFuture<'a, ValueEntry> {
-        let r = match self.0.get(&k.0) {
+        if self.fail_reads {
+            return Box::pin(async { Err(tidb_base::errors::new("injected transient KV error")) });
+        }
+        let r = match self.pairs.get(&k.0) {
             Some(v) => Ok(new_value_entry(v.clone(), 0)),
             None => Err(ErrNotExist.clone()),
         };
@@ -112,8 +146,11 @@ impl Retriever for MemSnap {
         k: &'f Key,
         upper: &'f Key,
     ) -> KvFuture<'f, Box<dyn KvIterator + 'a>> {
+        if self.fail_reads {
+            return Box::pin(async { Err(tidb_base::errors::new("injected transient KV error")) });
+        }
         let pairs: Vec<_> = self
-            .0
+            .pairs
             .range(k.0.clone()..)
             .take_while(|(key, _)| upper.0.is_empty() || key.as_slice() < upper.0.as_slice())
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -137,9 +174,12 @@ impl BatchGetter for MemSnap {
         keys: &'a [Key],
         _: &'a [BatchGetOption],
     ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
+        if self.fail_reads {
+            return Box::pin(async { Err(tidb_base::errors::new("injected transient KV error")) });
+        }
         let mut out = HashMap::new();
         for k in keys {
-            if let Some(v) = self.0.get(&k.0) {
+            if let Some(v) = self.pairs.get(&k.0) {
                 out.insert(k.0.clone(), new_value_entry(v.clone(), 0));
             }
         }
@@ -155,6 +195,7 @@ struct LiveStore {
     pairs: RwLock<Pairs>,
     tso: AtomicU64,
     write_attempts: AtomicUsize,
+    fail_reads: AtomicBool,
 }
 
 impl LiveStore {
@@ -163,6 +204,7 @@ impl LiveStore {
             pairs: RwLock::new(Pairs::new()),
             tso: AtomicU64::new(now_ts()),
             write_attempts: AtomicUsize::new(0),
+            fail_reads: AtomicBool::new(false),
         })
     }
 
@@ -178,7 +220,10 @@ impl Storage for LiveStore {
         Box::pin(async { Err(tidb_base::errors::new("read-only store forbids begin()")) })
     }
     fn get_snapshot(&self, _: Version) -> Arc<dyn Snapshot> {
-        Arc::new(MemSnap(self.pairs.read().clone()))
+        Arc::new(MemSnap {
+            pairs: self.pairs.read().clone(),
+            fail_reads: self.fail_reads.load(Ordering::Acquire),
+        })
     }
     fn get_client(&self) -> Arc<dyn Client> {
         unimplemented!()
@@ -315,7 +360,7 @@ fn build_pairs(
     mdl_rows: &[(i64, i64, &str)],
     diffs: &[SchemaDiff],
 ) -> Pairs {
-    let s = new_structure(Arc::new(MemSnap(Pairs::new())), b"m");
+    let s = new_structure(Arc::new(MemSnap::new(Pairs::new())), b"m");
     let mut pairs = Pairs::new();
 
     if include_mysql_tables {
@@ -435,7 +480,10 @@ impl SchemaSyncer for MockSyncer {
         self.done_tx.subscribe()
     }
     fn restart(&self) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            self.done_tx.send_replace(false);
+            Ok(())
+        })
     }
     fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async { Ok(()) })
@@ -450,15 +498,22 @@ impl SchemaSyncer for MockSyncer {
     }
 }
 
-struct DummyEtcd;
+#[derive(Default)]
+struct DummyEtcd {
+    next_lease: AtomicU64,
+    sessions: Mutex<HashMap<i64, watch::Sender<bool>>>,
+}
+
 impl EtcdBackend for DummyEtcd {
     fn endpoints(&self) -> Vec<String> {
         vec!["127.0.0.1:2379".to_owned()]
     }
     fn new_session(&self, _: i64) -> BoxFuture<'_, Result<EtcdSession, Error>> {
         Box::pin(async move {
-            let (_tx, rx) = watch::channel(false);
-            Ok(EtcdSession::new(1, rx, None))
+            let lease_id = (self.next_lease.fetch_add(1, Ordering::SeqCst) + 1) as i64;
+            let (tx, rx) = watch::channel(false);
+            self.sessions.lock().insert(lease_id, tx);
+            Ok(EtcdSession::new(lease_id, rx, None))
         })
     }
     fn put(
@@ -491,8 +546,13 @@ impl EtcdBackend for DummyEtcd {
     fn delete(&self, _: &str, _: Duration) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async { Ok(()) })
     }
-    fn revoke_lease(&self, _: i64, _: Duration) -> BoxFuture<'_, Result<(), Error>> {
-        Box::pin(async { Ok(()) })
+    fn revoke_lease(&self, lease_id: i64, _: Duration) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            if let Some(tx) = self.sessions.lock().remove(&lease_id) {
+                tx.send_replace(true);
+            }
+            Ok(())
+        })
     }
     fn watch_key(&self, _: &str) -> BoxFuture<'_, Result<mpsc::Receiver<()>, Error>> {
         Box::pin(async move {
@@ -565,6 +625,8 @@ async fn wait_until(cond: impl Fn() -> bool) {
 
 #[tokio::test]
 async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
+    let _lock = MDL_TEST_LOCK.lock().await;
+    let _enable_guard = EnableMdlGuard::capture();
     let sink = MemorySink::new();
     let cfg = LogConfig {
         level: "debug".to_owned(),
@@ -739,7 +801,7 @@ async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
         std::slice::from_ref(&diff1),
     ));
 
-    let etcd = Arc::new(DummyEtcd);
+    let etcd = Arc::new(DummyEtcd::default());
     let info_syncer = InfoSyncer::new_unregistered(
         ServerInfo::new("127.0.0.1".to_owned(), 4000, 10080),
         Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
@@ -934,4 +996,271 @@ async fn mdl_loop_refresher_table_info_dual_stack_and_log_parity() {
         nil_sm_logs.contains("[INFO]") && nil_sm_logs.contains("[\"session manager is nil\"]"),
         "expected session manager is nil INFO log, got:\n{nil_sm_logs}"
     );
+}
+
+fn overwrite_mdl_table_json(pairs: &mut Pairs, json: &str) {
+    let s = new_structure(Arc::new(MemSnap::new(Pairs::new())), b"m");
+    let key = s.encode_hash_data_key(
+        &meta::db_key_of(MYSQL_DB_ID),
+        &meta::table_key_of(MDL_INFO_TBL_ID),
+    );
+    pairs.insert(key, json.as_bytes().to_vec());
+}
+
+fn mdl_table_json_with_unknown_non_zero_field() -> String {
+    let mut json = mdl_info_table(true).marshal_json().unwrap();
+    assert!(json.ends_with('}'));
+    json.pop();
+    json.push_str(r#","unknown_future_mdl_flag":true}"#);
+    json
+}
+
+#[tokio::test]
+async fn refresh_mdl_check_table_info_triggers_l4_refusal_only_on_schema_incompatibility() {
+    let _lock = MDL_TEST_LOCK.lock().await;
+    let _enable_guard = EnableMdlGuard::capture();
+
+    let store = LiveStore::new();
+    let diff1 = SchemaDiff {
+        version: 10,
+        type_: ActionCreateTable,
+        schema_id: TEST_DB_ID,
+        table_id: 100,
+        ..Default::default()
+    };
+    let valid_pairs = build_pairs(
+        10,
+        Some(b"1"),
+        true,
+        true,
+        &[5],
+        &[(6, 10, "100")],
+        std::slice::from_ref(&diff1),
+    );
+    store.set_snapshot(valid_pairs.clone());
+
+    let guard = Arc::new(UpgradeGuard::new());
+    let domain = new_domain_with_lease_and_guard(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_secs(5),
+        Arc::clone(&guard),
+    );
+    domain.init(DomainInitConfig::default()).await.unwrap();
+    assert!(!domain.is_node_refused());
+    assert!(!guard.has_mdl_refusal());
+
+    // 1. Transient KV read errors MUST NOT trigger L4 node refusal (D06.5 §2.4 & §2.5).
+    store.fail_reads.store(true, Ordering::Release);
+    domain.refresh_mdl_check_table_info().await;
+    assert!(!domain.is_node_refused());
+    assert!(!guard.has_mdl_refusal());
+    domain.check_admission().unwrap();
+    store.fail_reads.store(false, Ordering::Release);
+
+    // 2. Incompatible `mysql.tidb_mdl_info` TableInfo.version > 5 in KV MUST trigger SystableSource::Mdl.
+    let mut bad_ver_tbl = mdl_info_table(true);
+    bad_ver_tbl.version = 6;
+    let mut bad_ver_pairs = valid_pairs.clone();
+    overwrite_mdl_table_json(&mut bad_ver_pairs, &bad_ver_tbl.marshal_json().unwrap());
+    store.set_snapshot(bad_ver_pairs);
+    domain.refresh_mdl_check_table_info().await;
+    assert!(guard.has_mdl_refusal());
+    assert!(domain.is_node_refused());
+    let err = domain.check_admission().unwrap_err();
+    assert!(is_incompatible_metadata(&err));
+    assert!(err.to_string().contains("tidb_mdl_info"), "err={err}");
+
+    // Restoring compatible KV metadata clears Mdl refusal upon Domain::reload().
+    store.set_snapshot(valid_pairs.clone());
+    domain.reload().await.unwrap();
+    assert!(!guard.has_mdl_refusal());
+    assert!(!domain.is_node_refused());
+
+    // 3. Unknown non-zero JSON field on `mysql.tidb_mdl_info` in KV MUST trigger SystableSource::Mdl.
+    let mut unknown_json_pairs = valid_pairs.clone();
+    overwrite_mdl_table_json(
+        &mut unknown_json_pairs,
+        &mdl_table_json_with_unknown_non_zero_field(),
+    );
+    store.set_snapshot(unknown_json_pairs);
+    domain.refresh_mdl_check_table_info().await;
+    assert!(guard.has_mdl_refusal());
+    assert!(domain.is_node_refused());
+
+    store.set_snapshot(valid_pairs.clone());
+    domain.reload().await.unwrap();
+    assert!(!guard.has_mdl_refusal());
+    assert!(!domain.is_node_refused());
+
+    // 4. Missing required column (`table_ids`) on `mysql.tidb_mdl_info` MUST trigger SystableSource::Mdl.
+    let mut missing_col_tbl = mdl_info_table(true);
+    missing_col_tbl.columns = Some(vec![
+        col(1, "job_id", TypeLonglong, true),
+        col(2, "version", TypeLonglong, false),
+    ]);
+    let mut missing_col_pairs = valid_pairs.clone();
+    overwrite_mdl_table_json(
+        &mut missing_col_pairs,
+        &missing_col_tbl.marshal_json().unwrap(),
+    );
+    store.set_snapshot(missing_col_pairs);
+    domain.refresh_mdl_check_table_info().await;
+    assert!(guard.has_mdl_refusal());
+    assert!(domain.is_node_refused());
+
+    store.set_snapshot(valid_pairs);
+    domain.reload().await.unwrap();
+    assert!(!guard.has_mdl_refusal());
+    assert!(!domain.is_node_refused());
+
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn mdl_check_loop_skips_update_while_refused_and_resumes_after_recovery() {
+    let _lock = MDL_TEST_LOCK.lock().await;
+    let _enable_guard = EnableMdlGuard::capture();
+
+    let store = LiveStore::new();
+    let diff9 = SchemaDiff {
+        version: 9,
+        type_: ActionCreateTable,
+        schema_id: TEST_DB_ID,
+        table_id: 100,
+        ..Default::default()
+    };
+    let diff10 = SchemaDiff {
+        version: 10,
+        type_: ActionCreateTable,
+        schema_id: TEST_DB_ID,
+        table_id: 101,
+        ..Default::default()
+    };
+    let diff11 = SchemaDiff {
+        version: 11,
+        type_: ActionCreateTable,
+        schema_id: TEST_DB_ID,
+        table_id: 102,
+        ..Default::default()
+    };
+    store.set_snapshot(build_pairs(
+        9,
+        Some(b"1"),
+        true,
+        true,
+        &[5],
+        &[],
+        std::slice::from_ref(&diff9),
+    ));
+
+    let etcd = Arc::new(DummyEtcd::default());
+    let info_syncer = InfoSyncer::new_unregistered(
+        ServerInfo::new("127.0.0.1".to_owned(), 4002, 10082),
+        Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+        Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+        None,
+    );
+    let syncer = MockSyncer::new();
+    let guard = Arc::new(UpgradeGuard::new());
+    let domain: Arc<Domain> = Arc::new(new_domain_with_lease_and_guard(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_millis(120),
+        Arc::clone(&guard),
+    ));
+    domain
+        .min_job_id_refresher()
+        .set_refresh_interval(Duration::from_millis(15));
+    domain.set_mdl_check_duration(Duration::from_millis(15));
+
+    domain
+        .init(DomainInitConfig {
+            info_syncer: Some(Arc::clone(&info_syncer)),
+            schema_syncer: Some(Arc::clone(&syncer) as Arc<dyn SchemaSyncer>),
+            skip_register_to_dashboard: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    domain.start(&tokio::runtime::Handle::current()).unwrap();
+    wait_until(|| domain.min_job_id_refresher().get_curr_min_job_id() == 5).await;
+
+    // 1. Trigger L4 SysVar refusal and wait until syncer/info sessions are revoked.
+    guard.trigger_systable_refusal(
+        SystableSource::SysVar,
+        "mysql",
+        "global_variables",
+        1,
+        6,
+        "injected sysvar mismatch",
+    );
+    wait_until(|| domain.is_sessions_revoked_by_refusal()).await;
+
+    // Advance schema to v10 with an unblocked MDL job while refused; mdl_check_loop MUST NOT report it.
+    store.set_snapshot(build_pairs(
+        10,
+        Some(b"1"),
+        true,
+        true,
+        &[5],
+        &[(6, 10, "100")],
+        &[diff9.clone(), diff10.clone()],
+    ));
+    domain.reload().await.unwrap();
+    domain.refresh_mdl_check_table_info().await;
+    domain.notify_mdl_check();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        syncer.job_updates().is_empty(),
+        "mdl_check_loop must not report MDL versions while node is refused: {:?}",
+        syncer.job_updates()
+    );
+
+    // Clear SysVar refusal -> sessions recover and mdl_check_loop resumes reporting job 6.
+    guard.clear_systable_refusal(SystableSource::SysVar);
+    wait_until(|| {
+        !domain.is_sessions_revoked_by_refusal() && syncer.job_updates() == vec![(6, 10)]
+    })
+    .await;
+
+    // 2. Trigger L4 Mdl refusal via refresh_mdl_check_table_info() with broken KV JSON.
+    let mut bad_mdl_pairs = build_pairs(
+        11,
+        Some(b"1"),
+        true,
+        true,
+        &[5],
+        &[(6, 10, "100"), (7, 11, "200")],
+        &[diff9.clone(), diff10.clone(), diff11.clone()],
+    );
+    overwrite_mdl_table_json(
+        &mut bad_mdl_pairs,
+        &mdl_table_json_with_unknown_non_zero_field(),
+    );
+    store.set_snapshot(bad_mdl_pairs);
+    domain.refresh_mdl_check_table_info().await;
+    assert!(guard.has_mdl_refusal());
+    wait_until(|| domain.is_sessions_revoked_by_refusal()).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(syncer.job_updates(), vec![(6, 10)]);
+
+    // Repair KV `mysql.tidb_mdl_info` -> automatic probe_mdl_schema_only + reload self-heal
+    // clears Mdl refusal, restores sessions, refreshes MDL, and reports job 7.
+    store.set_snapshot(build_pairs(
+        11,
+        Some(b"1"),
+        true,
+        true,
+        &[5],
+        &[(6, 10, "100"), (7, 11, "200")],
+        &[diff9, diff10, diff11],
+    ));
+    wait_until(|| {
+        !guard.has_mdl_refusal()
+            && !domain.is_node_refused()
+            && !domain.is_sessions_revoked_by_refusal()
+            && syncer.job_updates() == vec![(6, 10), (7, 11)]
+    })
+    .await;
+
+    domain.close().await;
 }

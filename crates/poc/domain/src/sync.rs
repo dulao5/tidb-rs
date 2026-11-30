@@ -1153,7 +1153,8 @@ impl Inner {
                     .await;
                 let probe_schema = !self.cfg.use_domain_sync_loop
                     && self.upgrade_guard.needs_schema_recovery_probe();
-                let probe_mdl = self.upgrade_guard.has_mdl_refusal();
+                let probe_mdl =
+                    !self.cfg.use_domain_sync_loop && self.upgrade_guard.has_mdl_refusal();
                 backoff.on_refused(tokio::time::Instant::now(), probe_schema || probe_mdl);
             } else {
                 backoff.on_non_refused(tokio::time::Instant::now());
@@ -1178,7 +1179,8 @@ impl Inner {
             if refused {
                 let probe_schema = !self.cfg.use_domain_sync_loop
                     && self.upgrade_guard.needs_schema_recovery_probe();
-                let probe_mdl = self.upgrade_guard.has_mdl_refusal();
+                let probe_mdl =
+                    !self.cfg.use_domain_sync_loop && self.upgrade_guard.has_mdl_refusal();
                 if self.registry.is_registered()
                     || (self.upgrade_guard.refusal_generation() != handled_refusal_gen
                         && self.upgrade_guard.refusal_generation() != 0)
@@ -1209,8 +1211,8 @@ impl Inner {
                                 .await;
                             let still_refused = self.upgrade_guard.is_refused();
                             let still_need = still_refused
-                                && ((!self.cfg.use_domain_sync_loop
-                                    && self.upgrade_guard.needs_schema_recovery_probe())
+                                && !self.cfg.use_domain_sync_loop
+                                && (self.upgrade_guard.needs_schema_recovery_probe()
                                     || self.upgrade_guard.has_mdl_refusal());
                             backoff.on_probe_finished(
                                 tokio::time::Instant::now(),

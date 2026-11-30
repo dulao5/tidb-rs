@@ -11,9 +11,13 @@ use std::time::Duration;
 use parking_lot::RwLock;
 use tidb_base::Error;
 use tidb_base::gostd::time::utc;
+use tidb_base::incompatible_metadata::{
+    MAX_SUPPORTED_TABLE_INFO_VERSION, bare_detail, incompatible_systable_err,
+    is_incompatible_metadata, is_strict_json_metadata_error,
+};
 use tidb_base::mysql::has_pri_key_flag;
 use tidb_infoschema::infoschema_v2::Ctx;
-use tidb_infoschema::{InfoCache, InfoSchemaV2};
+use tidb_infoschema::{InfoCache, InfoSchemaV2, meta};
 use tidb_kv::key::{Handle, IntHandle, Key};
 use tidb_kv::kv::{Snapshot, Storage};
 use tidb_kv::txn_scope_var::GlobalTxnScope;
@@ -25,6 +29,7 @@ use tidb_types::datum::{Datum, KindInt64, KindUint64};
 use tokio::sync::watch;
 
 use crate::syncer::wait_watch_true;
+use crate::upgrade_guard::validate_core_systable_schema;
 
 /// Refresh interval for `mysql.tidb_ddl_job` min `job_id` tracking (Go `refreshInterval = 10s`).
 pub const DEFAULT_MIN_JOB_ID_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -225,7 +230,46 @@ pub(crate) async fn read_mdl_check_table_info(
             &CIStr::new("tidb_mdl_info"),
         )
         .await?;
-    let tbl = tbl_ref.meta();
+    validate_core_systable_schema(tbl_ref.meta())?;
+
+    let ver = store.current_version(GlobalTxnScope).await?;
+    let snap: Arc<dyn Snapshot> = store.get_snapshot(ver);
+    snap.set_option(tidb_kv::option::TiKVClientReadTimeout, Box::new(3000u64));
+
+    // Validate live KV metadata for `mysql.tidb_mdl_info` under strict JSON decoding when
+    // `mysql` metadata exists in `snap`, distinguishing transient KV errors from schema/JSON
+    // incompatibility (D06.5 §2.4 & §2.5).
+    let live_tbl = if let Some(mysql_db) = is.schema_by_name(&CIStr::new("mysql")) {
+        let m = meta::new_reader(Arc::clone(&snap)).with_strict_meta_decode(true);
+        match m.get_table(mysql_db.id, tbl_ref.meta().id).await {
+            (Some(fresh), Ok(())) => {
+                validate_core_systable_schema(&fresh)?;
+                Some(fresh)
+            }
+            (None, Ok(())) => None,
+            (tbl_opt, Err(err)) => {
+                if is_incompatible_metadata(&err) || is_strict_json_metadata_error(&err) {
+                    let ver_opt = tbl_opt
+                        .as_ref()
+                        .filter(|t| t.version > MAX_SUPPORTED_TABLE_INFO_VERSION)
+                        .map(|t| t.version);
+                    return Err(incompatible_systable_err(
+                        "mysql",
+                        "tidb_mdl_info",
+                        ver_opt,
+                        &bare_detail(&err),
+                    ));
+                }
+                if !meta::ErrDBNotExists.equal(&err) {
+                    return Err(err);
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let tbl = live_tbl.as_ref().unwrap_or_else(|| tbl_ref.meta().as_ref());
     let cols = tbl.columns.as_deref().unwrap_or(&[]);
     let job_id_col = cols
         .iter()
@@ -257,10 +301,6 @@ pub(crate) async fn read_mdl_check_table_info(
         let e = s.prefix_next();
         (s, e)
     };
-
-    let ver = store.current_version(GlobalTxnScope).await?;
-    let snap: Arc<dyn Snapshot> = store.get_snapshot(ver);
-    snap.set_option(tidb_kv::option::TiKVClientReadTimeout, Box::new(3000u64));
 
     let mut it = snap.iter(&start, &end).await?;
     let mut jobs_ver_map = HashMap::new();

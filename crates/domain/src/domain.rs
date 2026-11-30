@@ -67,7 +67,7 @@ use crate::mdl::{
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
 use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
 use crate::upgrade_guard::{
-    BootstrapSource, RefusalBackoff, SystableSource, UpgradeGuard,
+    BootstrapSource, RefusalBackoff, SystableSource, UpgradeGuard, classify_systable_error,
     extract_core_systable_from_error, validate_core_systable_schema,
 };
 
@@ -292,6 +292,9 @@ pub struct Domain {
     /// Serializes refusal session revocation vs post-refusal session recovery (never held across
     /// `notified_*` or loop waits).
     session_lifecycle_lock: tokio::sync::Mutex<()>,
+    /// Wakes `info_syncer_keeper` and `mdl_check_loop` once `recover_sessions_after_refusal` clears
+    /// `sessions_revoked_by_refusal` and restores cluster sessions.
+    sessions_recovered_notify: tokio::sync::Notify,
     /// Throttles L1 bootstrap version checks (`mBootstrapKey` / `mysql.tidb`) to `schema_lease`.
     last_l1_bootstrap_check: Mutex<Option<Instant>>,
     /// Throttles L1 peer `/tidb/server/info/*` checks to `schema_lease`.
@@ -371,6 +374,7 @@ pub fn new_domain_with_lease_and_guard(
         sessions_revoked_by_refusal: AtomicBool::new(false),
         last_revoked_gen: AtomicU64::new(0),
         session_lifecycle_lock: tokio::sync::Mutex::new(()),
+        sessions_recovered_notify: tokio::sync::Notify::new(),
         last_l1_bootstrap_check: Mutex::new(None),
         last_l1_peer_check: Mutex::new(None),
     }
@@ -535,21 +539,13 @@ impl Domain {
     // glue: D06.5 Part 2d post-refusal session recovery helper
     async fn recover_sessions_after_refusal(&self, new_ver: Option<i64>) {
         let _lifecycle = self.session_lifecycle_lock.lock().await;
-        if self.is_node_refused() {
-            return;
-        }
-        if !self
-            .sessions_revoked_by_refusal
-            .swap(false, Ordering::AcqRel)
-        {
+        if self.is_node_refused() || !self.sessions_revoked_by_refusal.load(Ordering::Acquire) {
             return;
         }
         if let Some(syncer) = self.schema_syncer()
             && *syncer.done().borrow()
         {
             if let Err(err) = syncer.restart().await {
-                self.sessions_revoked_by_refusal
-                    .store(true, Ordering::Release);
                 tidb_base::log_error!(
                     "reload schema in loop, schema syncer restart failed",
                     "error" => &err,
@@ -573,6 +569,8 @@ impl Domain {
             self.revoke_sessions_for_refusal_locked(true).await;
             return;
         }
+        self.sessions_revoked_by_refusal
+            .store(false, Ordering::Release);
         if let Some(info) = self.info_syncer()
             && let Err(err) = info.restart_if_done().await
         {
@@ -585,6 +583,8 @@ impl Domain {
             self.revoke_sessions_for_refusal_locked(true).await;
             return;
         }
+        self.sessions_recovered_notify.notify_waiters();
+        self.notify_mdl_check();
         tidb_base::log_info!("schema syncer restarted");
     }
 
@@ -1518,6 +1518,24 @@ impl Domain {
         }));
     }
 
+    /// Spawns [`Domain::info_syncer_keeper`] on `handle` (typically `ControlRuntime`).
+    /// Calling this when a keeper task is already running or no `InfoSyncer` is attached is a
+    /// no-op.
+    // glue: spawn infoSyncerKeeper on an explicit runtime handle
+    pub fn start_info_syncer_keeper(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        if self.info_syncer().is_none() {
+            return;
+        }
+        let mut slot = self.info_keeper_handle.lock();
+        if slot.is_some() {
+            return;
+        }
+        let domain = Arc::clone(self);
+        *slot = Some(handle.spawn(async move {
+            domain.info_syncer_keeper().await;
+        }));
+    }
+
     /// Asserts read-only startup invariants:
     /// 1. No cluster owner election (DDL / stats / bindinfo / autoid) may be enabled (`N11` §4.1).
     /// 2. Single registration ownership: if an external owner (e.g. `poc-domain::SchemaSync`) owns
@@ -1683,15 +1701,7 @@ impl Domain {
             }
         }
         if self.info_syncer().is_some() {
-            {
-                let mut slot = self.info_keeper_handle.lock();
-                if slot.is_none() {
-                    let domain = Arc::clone(self);
-                    *slot = Some(handle.spawn(async move {
-                        domain.info_syncer_keeper().await;
-                    }));
-                }
-            }
+            self.start_info_syncer_keeper(handle);
             if !self.skip_register_to_dashboard.load(Ordering::SeqCst) {
                 let mut slot = self.topology_keeper_handle.lock();
                 if slot.is_none() {
@@ -1852,7 +1862,10 @@ impl Domain {
     // glue: mutually exclusive InfoSyncer restart helper for info_syncer_keeper
     async fn restart_info_syncer_from_keeper(&self, info: &InfoSyncer, only_if_done: bool) {
         let _lifecycle = self.session_lifecycle_lock.lock().await;
-        if self.is_node_refused() {
+        if self.is_node_refused()
+            || (self.schema_syncer().is_some()
+                && self.sessions_revoked_by_refusal.load(Ordering::Acquire))
+        {
             return;
         }
         let res = if only_if_done {
@@ -1884,6 +1897,7 @@ impl Domain {
                     break;
                 }
                 let was_refused = self.is_node_refused();
+                let mut waiting_for_domain_recovery = false;
                 let mut restart_err = false;
                 if was_refused {
                     self.revoke_sessions_for_refusal().await;
@@ -1891,7 +1905,14 @@ impl Domain {
                     if self.schema_syncer().is_none() {
                         self.recover_sessions_after_refusal(None).await;
                     }
-                    if *info.done().borrow() && !self.is_node_refused() {
+                    if self.schema_syncer().is_some()
+                        && self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+                    {
+                        // Unify re-registration through `recover_sessions_after_refusal` so
+                        // `/tidb/server/info` is never republished ahead of
+                        // `/tidb/ddl/all_schema_versions/<ddl_id>`.
+                        waiting_for_domain_recovery = true;
+                    } else if *info.done().borrow() && !self.is_node_refused() {
                         self.restart_info_syncer_from_keeper(&info, true).await;
                         restart_err = *info.done().borrow() && !self.is_node_refused();
                     }
@@ -1902,10 +1923,21 @@ impl Domain {
                 let refused_notified = self.upgrade_guard.notified_refusal();
                 tokio::pin!(refused_notified);
                 refused_notified.as_mut().enable();
+                let sessions_recovered = self.sessions_recovered_notify.notified();
+                tokio::pin!(sessions_recovered);
+                sessions_recovered.as_mut().enable();
+
                 let refused = self.is_node_refused();
                 if refused != was_refused {
                     continue;
                 }
+                let now_waiting_recovery = !refused
+                    && self.schema_syncer().is_some()
+                    && self.sessions_revoked_by_refusal.load(Ordering::Acquire);
+                if waiting_for_domain_recovery && !now_waiting_recovery {
+                    continue;
+                }
+                waiting_for_domain_recovery = now_waiting_recovery;
                 let mut done_rx = info.done();
                 tokio::select! {
                     biased;
@@ -1913,7 +1945,9 @@ impl Domain {
                         break;
                     }
                     _ = ticker.tick() => {
-                        if !self.is_node_refused() {
+                        if !self.is_node_refused()
+                            && !self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+                        {
                             info.report_min_start_ts(self.store.as_ref()).await;
                             if Self::should_run_throttled(&self.last_l1_peer_check, self.schema_lease)
                             {
@@ -1927,16 +1961,22 @@ impl Domain {
                     _ = &mut recovered => {
                         continue;
                     }
+                    _ = &mut sessions_recovered, if waiting_for_domain_recovery => {
+                        continue;
+                    }
                     _ = async {
                         if refused {
                             std::future::pending::<()>().await;
-                        } else if restart_err {
+                        } else if waiting_for_domain_recovery || restart_err {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                         } else {
                             wait_watch_true(&mut done_rx).await;
                         }
                     } => {
-                        if !self.is_node_refused() {
+                        if !self.is_node_refused()
+                            && !(self.schema_syncer().is_some()
+                                && self.sessions_revoked_by_refusal.load(Ordering::Acquire))
+                        {
                             tidb_base::log_info!("server info syncer need to restart");
                             self.restart_info_syncer_from_keeper(&info, false).await;
                         }
@@ -1982,6 +2022,66 @@ impl Domain {
         tidb_base::log_info!("topologySyncerKeeper exited.");
     }
 
+    /// Lightweight L4 recovery probe for `mysql.tidb_mdl_info` at a fresh TSO (D06.5 §2.4 & §2.5).
+    // glue: D06.5 Part 2d/2e lightweight MDL systable probe before strict full reload
+    async fn probe_mdl_schema_only(&self) -> Result<(), Error> {
+        let Some(is) = self.info_schema() else {
+            return Ok(());
+        };
+        let Some(mysql_db) = is.schema_by_name(&CIStr::new("mysql")) else {
+            return Ok(());
+        };
+        let ver = self
+            .store
+            .current_version(tidb_kv::txn_scope_var::GlobalTxnScope)
+            .await?;
+        let snap = self.store.get_snapshot(ver);
+        snap.set_option(tidb_kv::option::TiKVClientReadTimeout, Box::new(3000u64));
+        let m = meta::new_reader(snap).with_strict_meta_decode(true);
+        if let Ok(Some(tbl)) =
+            is.table_by_name_resident(&CIStr::new("mysql"), &CIStr::new("tidb_mdl_info"))
+        {
+            match m.get_table(mysql_db.id, tbl.meta().id).await {
+                (Some(fresh), Ok(())) => return validate_core_systable_schema(&fresh),
+                (None, Ok(())) => {
+                    return Err(incompatible_systable_err(
+                        "mysql",
+                        "tidb_mdl_info",
+                        None,
+                        "table metadata missing during MDL recovery probe",
+                    ));
+                }
+                (_, Err(err)) => {
+                    if meta::ErrDBNotExists.equal(&err) {
+                        return validate_core_systable_schema(tbl.meta());
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let scan = m.scan_db_tables_strict(mysql_db.id, "mysql", true).await?;
+        if let Some(inc) = scan
+            .incompatible
+            .into_iter()
+            .find(|inc| inc.table_name.l == "tidb_mdl_info")
+        {
+            return Err(inc.error);
+        }
+        let Some(mdl_tbl) = scan
+            .extra_checked_tables
+            .iter()
+            .find(|t| t.name.l == "tidb_mdl_info")
+        else {
+            return Err(incompatible_systable_err(
+                "mysql",
+                "tidb_mdl_info",
+                None,
+                "table metadata missing during MDL recovery probe",
+            ));
+        };
+        validate_core_systable_schema(mdl_tbl)
+    }
+
     /// Refreshes `mdl_check_table_info` from `mysql.tidb_mdl_info` using `min_job_id_refresher`
     /// and the current loaded schema version.
     // go: Domain.refreshMDLCheckTableInfo L2 (read-only tidb-tablecodec scan; no sysSessionPool)
@@ -2002,6 +2102,22 @@ impl Domain {
         {
             Err(err) => {
                 tidb_base::log_warn!("get mdl info from tidb_mdl_info failed", "error" => &err);
+                if !tidb_infoschema::error::ErrTableNotExists.equal(&err)
+                    && let Some(sys_err) = classify_systable_error("mysql", "tidb_mdl_info", &err)
+                {
+                    let (tid, tver) = is
+                        .table_by_name_resident(&CIStr::new("mysql"), &CIStr::new("tidb_mdl_info"))
+                        .ok()
+                        .flatten()
+                        .map_or((0, 0), |t| (t.meta().id, t.meta().version));
+                    self.upgrade_guard.trigger_systable_refusal_error(
+                        SystableSource::Mdl,
+                        Some("tidb_mdl_info"),
+                        tid,
+                        tver,
+                        &sys_err,
+                    );
+                }
             }
             Ok(fresh) => {
                 let mut tbl_info = self.mdl_check_table_info.lock();
@@ -2033,6 +2149,15 @@ impl Domain {
         let mut job_cache: HashMap<i64, i64> = HashMap::with_capacity(MDL_JOB_CACHE_LIMIT);
 
         loop {
+            let recovered = self.upgrade_guard.notified_recovered();
+            tokio::pin!(recovered);
+            recovered.as_mut().enable();
+            let sessions_recovered = self.sessions_recovered_notify.notified();
+            tokio::pin!(sessions_recovered);
+            sessions_recovered.as_mut().enable();
+            let refused_or_revoked =
+                self.is_node_refused() || self.sessions_revoked_by_refusal.load(Ordering::Acquire);
+
             let rx = rx_guard.rx.as_mut().expect("mdl_check_rx held by loop");
             tokio::select! {
                 biased;
@@ -2044,10 +2169,18 @@ impl Domain {
                         return;
                     }
                 }
+                _ = &mut recovered, if refused_or_revoked => {}
+                _ = &mut sessions_recovered, if refused_or_revoked => {}
                 _ = ticker.tick() => {}
             }
 
+            if *exit_rx.borrow_and_update() {
+                return;
+            }
             if !tidb_sessionctx::variable::tidb_vars::EnableMDL.load(Ordering::SeqCst) {
+                continue;
+            }
+            if self.is_node_refused() || self.sessions_revoked_by_refusal.load(Ordering::Acquire) {
                 continue;
             }
 
@@ -2110,6 +2243,12 @@ impl Domain {
                     // Already update, skip it.
                     continue;
                 }
+                if self.is_node_refused()
+                    || self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+                {
+                    job_need_to_sync = true;
+                    break;
+                }
                 tidb_base::log_info!(
                     "mdl gets lock, update self version to owner",
                     "jobID" => job_id,
@@ -2146,8 +2285,12 @@ impl Domain {
         ticker.tick().await;
 
         let mut exit_rx = self.exit_tx.subscribe();
-        self.refresh_mdl_check_table_info().await;
-        self.notify_mdl_check();
+        if !self.is_node_refused() {
+            self.refresh_mdl_check_table_info().await;
+            if !self.is_node_refused() {
+                self.notify_mdl_check();
+            }
+        }
         let mut handled_refusal_gen = 0;
         let mut backoff = RefusalBackoff::new(self.schema_lease);
         loop {
@@ -2163,10 +2306,9 @@ impl Domain {
                     handled_refusal_gen = cur_gen;
                     self.revoke_sessions_for_refusal().await;
                 }
-                backoff.on_refused(
-                    tokio::time::Instant::now(),
-                    self.upgrade_guard.needs_schema_recovery_probe(),
-                );
+                let need_probe = self.upgrade_guard.needs_schema_recovery_probe()
+                    || self.upgrade_guard.has_mdl_refusal();
+                backoff.on_refused(tokio::time::Instant::now(), need_probe);
             } else {
                 backoff.on_non_refused(tokio::time::Instant::now());
                 if self.sessions_revoked_by_refusal.load(Ordering::Acquire) {
@@ -2181,6 +2323,12 @@ impl Domain {
                                 "reload schema after refusal recovery failed",
                                 "error" => &err,
                             );
+                        }
+                        if !self.is_node_refused() {
+                            self.refresh_mdl_check_table_info().await;
+                            if !self.is_node_refused() {
+                                self.notify_mdl_check();
+                            }
                         }
                     }
                 }
@@ -2199,10 +2347,12 @@ impl Domain {
             if refused != was_refused {
                 continue;
             }
+            let need_probe = self.upgrade_guard.needs_schema_recovery_probe()
+                || self.upgrade_guard.has_mdl_refusal();
             if refused
                 && (self.upgrade_guard.refusal_generation() != handled_refusal_gen
                     || !self.sessions_revoked_by_refusal.load(Ordering::Acquire)
-                    || backoff.needs_rearm(self.upgrade_guard.needs_schema_recovery_probe()))
+                    || backoff.needs_rearm(need_probe))
             {
                 continue;
             }
@@ -2231,11 +2381,27 @@ impl Domain {
                     }
                 } => {
                     if backoff.armed_active_probe() {
-                        let _ = self.reload().await;
+                        if self.upgrade_guard.has_mdl_refusal() {
+                            match self.probe_mdl_schema_only().await {
+                                Ok(()) => {
+                                    let _ = self.reload().await;
+                                }
+                                Err(err) => {
+                                    tidb_base::log_warn!(
+                                        "MDL schema-only recovery probe failed",
+                                        "error" => &err,
+                                    );
+                                }
+                            }
+                        } else {
+                            let _ = self.reload().await;
+                        }
+                        let still_need = self.upgrade_guard.needs_schema_recovery_probe()
+                            || self.upgrade_guard.has_mdl_refusal();
                         backoff.on_probe_finished(
                             tokio::time::Instant::now(),
                             self.is_node_refused(),
-                            self.upgrade_guard.needs_schema_recovery_probe(),
+                            still_need,
                         );
                     } else if !pending_recovery_retry {
                         backoff.on_fallback_fired(tokio::time::Instant::now());
@@ -2307,13 +2473,18 @@ impl Domain {
                     } else {
                         self.sessions_revoked_by_refusal
                             .store(false, Ordering::Release);
+                        self.sessions_recovered_notify.notify_waiters();
                         self.schema_validator.restart();
                         tidb_base::log_info!("schema syncer restarted");
                     }
                 }
             }
-            self.refresh_mdl_check_table_info().await;
-            self.notify_mdl_check();
+            if !self.is_node_refused() {
+                self.refresh_mdl_check_table_info().await;
+                if !self.is_node_refused() {
+                    self.notify_mdl_check();
+                }
+            }
         }
         tidb_base::log_info!("loadSchemaInLoop exited.");
     }
