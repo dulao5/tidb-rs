@@ -1,15 +1,15 @@
 //! go-file: pkg/store/driver/txn/txn_driver.go
 //!
 //! `tikvTxn`: TiDB's `kv.Transaction` over client-go's `KVTxn` (here the client-rust boundary
-//! [`KVTxn`]), the read part a read-only autocommit statement needs (VS1-20): begin at a
-//! start ts, point reads through the snapshot, `SetOption` / `GetOption`, `Commit` and
-//! `Rollback` of a transaction that wrote nothing.
+//! [`KVTxn`]), covering read-only transactions, streaming forward/reverse iterators via
+//! [`super::union_iter::UnionIter`] + [`EmptyMemBuffer`], `SetOption` / `GetOption`, `SetVars` /
+//! `GetVars`, `Commit`, and `Rollback`.
 //!
 //! The transaction's MemDB is always empty: tidb-rs is a read-only node (constitution §4.3),
-//! the Rust `kv.Transaction` has no `Set` / `Delete` / `LockKeys`, and the union store, the
-//! committer, the mutation checker and fair locking are D07.1 part 2. So `Get` / `BatchGet`
-//! find nothing in the buffer and read the snapshot, as Go does for a buffer without the key.
-//! Iterators need the scanner (D07.1 part 2): boundary stubs.
+//! the Rust `kv.Transaction` has no `Set` / `Delete` / `LockKeys`, and the write-side
+//! union store, committer, mutation checker, and fair locking remain unported (block X). So
+//! `Get` / `BatchGet` / `Iter` / `IterReverse` observe an empty MemBuffer and delegate cleanly
+//! to the snapshot through [`super::batch_getter::BufferBatchGetter`] and [`super::union_iter::UnionIter`].
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
+use tidb_kv::copr::Variables;
 use tidb_kv::kv::{
-    BatchGetOption, BatchGetter, GetOption, Getter, IsoLevel, Iterator, KvFuture, OptionValue,
-    Retriever, Snapshot, SnapshotInterceptor, Transaction, ValueEntry,
+    BatchGetOption, BatchGetter, EmptyIterator, GetOption, Getter, IsoLevel, Iterator, KvFuture,
+    OptionValue, Retriever, Snapshot, SnapshotInterceptor, Transaction, ValueEntry,
 };
 use tidb_kv::option::ReplicaReadType;
 use tidb_kv::{Context, Key};
@@ -30,6 +30,7 @@ use tikv_client::proto::metapb;
 use super::batch_getter::{BatchBufferGetter, new_buffer_batch_getter};
 use super::error::extract_key_err;
 use super::snapshot::{TikvSnapshot, assert_type, get_tikv_isolation_level, get_tikv_priority};
+use super::union_iter::init_parts;
 use crate::driver::tikv::KVTxn;
 
 /// tikvTxn implements kv.Transaction.
@@ -39,6 +40,7 @@ use crate::driver::tikv::KVTxn;
 /// `GetOption(kv.TableToColumnMaps)` therefore answers nil.
 pub struct TikvTxn {
     kv_txn: KVTxn,
+    snapshot: TikvSnapshot,
     snapshot_interceptor: Option<Arc<dyn SnapshotInterceptor>>,
     /// The `GetOption` answers Go reads from the transaction (`RequestSourceInternal`,
     /// `RequestSourceType`: `KVTxn.RequestSource`, shared with its snapshot).
@@ -52,8 +54,10 @@ pub struct TikvTxn {
 /// of a writing transaction: not set (module doc).
 // go: NewTiKVTxn L2 (the KV filter and size limits are write options of the MemDB)
 pub fn new_tikv_txn(txn: KVTxn) -> TikvTxn {
+    let snapshot = super::snapshot::new_snapshot(Arc::clone(txn.get_snapshot()));
     TikvTxn {
         kv_txn: txn,
+        snapshot,
         snapshot_interceptor: None,
         request_source_internal: false,
         request_source_type: String::new(),
@@ -61,9 +65,11 @@ pub fn new_tikv_txn(txn: KVTxn) -> TikvTxn {
 }
 
 /// The empty MemDB of a read-only transaction (module doc): `Get` finds nothing, `BatchGet`
-/// returns nothing.
-// glue: the empty MemBuffer of the read-only transaction (unionstore, D07.1 part 2)
+/// returns nothing, and `Iter`/`IterReverse` return `EmptyIterator`.
+// glue: the empty MemBuffer of the read-only transaction (no MemDB writes)
 struct EmptyMemBuffer;
+
+static EMPTY_MEM_BUFFER: EmptyMemBuffer = EmptyMemBuffer;
 
 impl Getter for EmptyMemBuffer {
     // glue: MemBuffer.Get of an empty buffer
@@ -74,6 +80,26 @@ impl Getter for EmptyMemBuffer {
         _: &'a [GetOption],
     ) -> KvFuture<'a, ValueEntry> {
         Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+    }
+}
+
+impl Retriever for EmptyMemBuffer {
+    // glue: MemBuffer.Iter of an empty buffer
+    fn iter<'a: 'f, 'f>(
+        &'a self,
+        _k: &'f Key,
+        _upper_bound: &'f Key,
+    ) -> KvFuture<'f, Box<dyn Iterator + 'a>> {
+        Box::pin(async { Ok(Box::new(EmptyIterator) as Box<dyn Iterator + 'a>) })
+    }
+
+    // glue: MemBuffer.IterReverse of an empty buffer
+    fn iter_reverse<'a: 'f, 'f>(
+        &'a self,
+        _k: &'f Key,
+        _lower_bound: &'f Key,
+    ) -> KvFuture<'f, Box<dyn Iterator + 'a>> {
+        Box::pin(async { Ok(Box::new(EmptyIterator) as Box<dyn Iterator + 'a>) })
     }
 }
 
@@ -95,7 +121,7 @@ impl BatchBufferGetter for EmptyMemBuffer {
 
 impl TikvTxn {
     /// The snapshot as `kv.Snapshot` with the transaction's interceptor.
-    // glue: GetSnapshot's concrete value (BatchGet / Get read through it)
+    // glue: GetSnapshot's concrete value
     fn tikv_snapshot(&self) -> TikvSnapshot {
         let snap = super::snapshot::new_snapshot(Arc::clone(self.kv_txn.get_snapshot()));
         if let Some(i) = &self.snapshot_interceptor {
@@ -110,25 +136,59 @@ impl Retriever for TikvTxn {
     /// If such entry is not found, it returns an invalid Iterator with no error.
     /// It yields only keys that < upperBound. If upperBound is nil, it means the upperBound is unbounded.
     /// The Iterator must be Closed after use.
-    // glue: stub of tikvTxn.Iter, blocked-by:D07.1 (the union store's iterator over the scanner, part 2)
+    // go: tikvTxn.Iter L1
     fn iter<'a: 'f, 'f>(
         &'a self,
-        _k: &'f Key,
-        _upper_bound: &'f Key,
+        k: &'f Key,
+        upper_bound: &'f Key,
     ) -> KvFuture<'f, Box<dyn Iterator + 'a>> {
-        Box::pin(async { Err(blocked("D07.1", "transaction iterators (D07.1 part 2)")) })
+        Box::pin(async move {
+            let mut dirty_iter = EMPTY_MEM_BUFFER.iter(k, upper_bound).await?;
+            let snap_iter = match self.snapshot.iter(k, upper_bound).await {
+                Ok(it) => it,
+                Err(err) => {
+                    dirty_iter.close();
+                    return Err(err);
+                }
+            };
+            match init_parts(dirty_iter, snap_iter, false).await {
+                Ok(iter) => Ok(Box::new(iter) as Box<dyn Iterator + 'a>),
+                Err((err, mut dirty_it, mut snap_it)) => {
+                    dirty_it.close();
+                    snap_it.close();
+                    Err(err)
+                }
+            }
+        })
     }
 
     /// IterReverse creates a reversed Iterator positioned on the first entry which key is less
     /// than k. The returned iterator will iterate from greater key to smaller key.
     /// If k is nil, the returned iterator will be positioned at the last key.
-    // glue: stub of tikvTxn.IterReverse, blocked-by:D07.1 (the union store's iterator over the scanner, part 2)
+    // go: tikvTxn.IterReverse L1
     fn iter_reverse<'a: 'f, 'f>(
         &'a self,
-        _k: &'f Key,
-        _lower_bound: &'f Key,
+        k: &'f Key,
+        lower_bound: &'f Key,
     ) -> KvFuture<'f, Box<dyn Iterator + 'a>> {
-        Box::pin(async { Err(blocked("D07.1", "transaction iterators (D07.1 part 2)")) })
+        Box::pin(async move {
+            let mut dirty_iter = EMPTY_MEM_BUFFER.iter_reverse(k, lower_bound).await?;
+            let snap_iter = match self.snapshot.iter_reverse(k, lower_bound).await {
+                Ok(it) => it,
+                Err(err) => {
+                    dirty_iter.close();
+                    return Err(err);
+                }
+            };
+            match init_parts(dirty_iter, snap_iter, true).await {
+                Ok(iter) => Ok(Box::new(iter) as Box<dyn Iterator + 'a>),
+                Err((err, mut dirty_it, mut snap_it)) => {
+                    dirty_it.close();
+                    snap_it.close();
+                    Err(err)
+                }
+            }
+        })
     }
 }
 
@@ -264,10 +324,11 @@ impl Transaction for TikvTxn {
                 .kv_txn
                 .set_resource_group_tag(assert_type::<Vec<u8>>(&val, "ResourceGroupTag")),
             o::SnapInterceptor => {
-                self.snapshot_interceptor = Some(assert_type::<Arc<dyn SnapshotInterceptor>>(
-                    &val,
-                    "SnapInterceptor",
-                ));
+                let interceptor =
+                    assert_type::<Arc<dyn SnapshotInterceptor>>(&val, "SnapInterceptor");
+                self.snapshot_interceptor = Some(Arc::clone(&interceptor));
+                self.snapshot
+                    .set_option(o::SnapInterceptor, Box::new(interceptor));
             }
             o::RequestSourceInternal => {
                 let b = assert_type::<bool>(&val, "RequestSourceInternal");
@@ -343,6 +404,18 @@ impl Transaction for TikvTxn {
     // glue: dispatch (client-go KVTxn.IsPessimistic, promoted through the embedding)
     fn is_pessimistic(&self) -> bool {
         self.kv_txn.is_pessimistic()
+    }
+
+    /// SetVars sets variables to the transaction.
+    // go: tikvTxn.SetVars L1
+    fn set_vars(&mut self, vars: Variables) {
+        self.kv_txn.set_vars(vars);
+    }
+
+    /// GetVars gets variables from the transaction.
+    // go: tikvTxn.GetVars L1
+    fn get_vars(&self) -> Option<Variables> {
+        Some(self.kv_txn.get_vars())
     }
 }
 

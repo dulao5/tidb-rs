@@ -38,7 +38,7 @@ use tidb_memory::Tracker;
 
 use crate::context::Context;
 use crate::context::RequestSource;
-use crate::copr::{CopRuntimeStats, RateLimit, ResourceGroupTagBuilder, StoreLabel};
+use crate::copr::{CopRuntimeStats, RateLimit, ResourceGroupTagBuilder, StoreLabel, Variables};
 use crate::error::ErrNotExist;
 use crate::key::Key;
 use crate::key::KeyRange;
@@ -292,6 +292,14 @@ pub trait Transaction: Retriever + BatchGetter {
     // glue: Go interface method Transaction.GetSnapshot
     /// GetSnapshot returns the Snapshot binding to this transaction.
     fn get_snapshot(&self) -> Arc<dyn Snapshot>;
+    // glue: Go interface method Transaction.SetVars (default no-op for mocks)
+    /// SetVars sets variables to the transaction.
+    fn set_vars(&mut self, _vars: Variables) {}
+    // glue: Go interface method Transaction.GetVars (default None for mocks)
+    /// GetVars gets variables from the transaction.
+    fn get_vars(&self) -> Option<Variables> {
+        None
+    }
     // glue: Go interface method Transaction.IsPessimistic
     /// IsPessimistic returns true if it is pessimistic.
     fn is_pessimistic(&self) -> bool;
@@ -784,20 +792,20 @@ pub trait SnapshotInterceptor: Send + Sync {
     ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>>;
     // glue: Go interface method SnapshotInterceptor.OnIter
     /// OnIter intercepts Iter operation for Snapshot
-    fn on_iter<'a>(
-        &'a self,
+    fn on_iter<'a: 'f, 'f>(
+        &'f self,
         snap: &'a dyn Snapshot,
-        k: &'a Key,
-        upper_bound: &'a Key,
-    ) -> KvFuture<'a, Box<dyn Iterator + 'a>>;
+        k: &'f Key,
+        upper_bound: &'f Key,
+    ) -> KvFuture<'f, Box<dyn Iterator + 'a>>;
     // glue: Go interface method SnapshotInterceptor.OnIterReverse
     /// OnIterReverse intercepts IterReverse operation for Snapshot
-    fn on_iter_reverse<'a>(
-        &'a self,
+    fn on_iter_reverse<'a: 'f, 'f>(
+        &'f self,
         snap: &'a dyn Snapshot,
-        k: &'a Key,
-        lower_bound: &'a Key,
-    ) -> KvFuture<'a, Box<dyn Iterator + 'a>>;
+        k: &'f Key,
+        lower_bound: &'f Key,
+    ) -> KvFuture<'f, Box<dyn Iterator + 'a>>;
 }
 
 /// BatchGetter is the interface for BatchGet.

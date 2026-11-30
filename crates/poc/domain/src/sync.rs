@@ -395,7 +395,7 @@ impl SchemaSync {
                     .with_runtime_handle(handle.clone()),
                 );
                 let storage: Arc<dyn tidb_kv::kv::Storage> =
-                    Arc::new(crate::ported_domain::PocStorage::new(kv.clone()));
+                    Arc::new(crate::ported_domain::PocStorage::try_new(kv.clone())?);
                 let kv_backend: Arc<dyn SyncKvBackend> = Arc::new(kv);
                 Self::start_with_backends_inner(
                     kv_backend,
