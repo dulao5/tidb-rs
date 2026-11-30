@@ -99,7 +99,7 @@ Gaps of the TiKV client against client-go, tracked in [`specs/D07.1-store/client
 
 | Area | v8.5.8 behavior | tidb-rs behavior | Plan |
 |---|---|---|---|
-| `tidb_replica_read` (`follower`, `leader-and-follower`, `closest-replicas`, …) | Reads go to followers / the closest replica as set. | **Accepted but ignored**: every read goes to the leader, silently. Results are the same; the read load and cross-AZ traffic are not. | Fix item in the parity table (§3, replica read). Until then, `SET` of a non-`leader` value should return a warning (also a fix item). |
+| `tidb_replica_read` (`follower`, `leader-and-follower`, `closest-replicas`, …) | Reads go to followers / the closest replica as set. | **Currently accepted and silently routed to the leader** (known bug violating Constitution Art. 5; results match, but read load and cross-AZ traffic do not). | Planned fix (`specs/D07.1-store/spec.md` §7.2 `D07.1-D2`, tracked in `specs/D07.1-store/tasks.md` as a standalone task independent of Part 2a/2b): reject non-`leader` values with `1235` (`ErrNotSupportedYet`) until full replica read (`client-go-parity.md` §3.1 `RR-4..7`) lands. |
 | `tikv_client_read_timeout` | The first attempt of a read gets this short timeout; if the leader does not answer in time, the read moves to a follower (replica read, still linearizable): "if the leader is slow, read from a follower". | **Not wired yet.** Once wired, without replica read it **only shortens the first attempt**: the retry goes back to the same leader with the default 30 s / 60 s timeout (client-rust#14, #15). | Parity table §3 (the row after replica read): done together with replica read. |
 
 ## Mixed-cluster rolling upgrade guard (D06.5 Part 2d)
