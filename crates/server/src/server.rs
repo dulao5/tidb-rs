@@ -463,10 +463,29 @@ impl Server {
         )
     }
 
-    /// Creates a [`Server`] with an explicit `sysvar_ready` gate (production `poc-server` passes
-    /// `SysVarSync::loaded_flag()`).
+    /// Creates a [`Server`] with an explicit `sysvar_ready` gate (default `Config`).
     // glue: Part 2b/2c Server constructor with SysVarSync readiness gate
     pub fn new_with_sysvar_ready(
+        driver: Arc<dyn IDriver>,
+        session_mgr: Arc<ServerSessionManager>,
+        tls_config: Option<Arc<TlsServerConfig>>,
+        sysvar_ready: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Self::new_with_config_and_sysvar_ready(
+            Config::default(),
+            driver,
+            session_mgr,
+            tls_config,
+            sysvar_ready,
+        )
+    }
+
+    /// Creates a [`Server`] carrying the live TiDB [`Config`] (including `proxy_protocol`,
+    /// `performance.tcp_keep_alive` / `tcp_no_delay`, `graceful_wait_before_shutdown`, and
+    /// `instance.max_connections`) and an explicit `sysvar_ready` gate.
+    // glue: Part 2f Server constructor preserving full TiDB Config in poc-server
+    pub fn new_with_config_and_sysvar_ready(
+        cfg: Config,
         driver: Arc<dyn IDriver>,
         session_mgr: Arc<ServerSessionManager>,
         tls_config: Option<Arc<TlsServerConfig>>,
@@ -485,13 +504,20 @@ impl Server {
                 "client verification enabled" => client_verification_enabled,
             );
         }
+        let token_limit = if cfg.token_limit == 0 {
+            1000
+        } else {
+            cfg.token_limit.min(1 << 20)
+        };
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
         let (ready_tx, ready_rx) = watch::channel(false);
         Arc::new(Self {
-            cfg: Config::default(),
+            max_connections: AtomicU32::new(cfg.instance.max_connections),
+            port: AtomicU16::new(u16::try_from(cfg.port).unwrap_or(4000)),
+            cfg,
             driver,
             capability: AtomicU32::new(cap),
             tls_config: ArcSwapOption::new(tls_config),
@@ -499,14 +525,12 @@ impl Server {
             sysvar_ready,
             domain: ArcSwapOption::empty(),
             user_resource: RwLock::new(HashMap::new()),
-            max_connections: AtomicU32::new(0),
             extra_connection_count: AtomicU32::new(0),
             health: Arc::new(AtomicBool::new(true)),
             in_shutdown_mode: AtomicBool::new(false),
             shutdown_lock: RwLock::new(()),
             start_timestamp: AtomicI64::new(now_secs),
-            port: AtomicU16::new(4000),
-            concurrent_limiter: RwLock::new(TokenLimiter::new(1000)),
+            concurrent_limiter: RwLock::new(TokenLimiter::new(token_limit)),
             shutdown_hook: ArcSwapOption::empty(),
             critical_error_hook: ArcSwapOption::empty(),
             tcp_listener: Mutex::new(None),
@@ -521,6 +545,12 @@ impl Server {
             ready_tx,
             ready_rx,
         })
+    }
+
+    /// Returns the immutable TiDB [`Config`] snapshot bound to this [`Server`].
+    // glue: Config accessor for Server lifecycle listeners
+    pub fn config(&self) -> &Config {
+        &self.cfg
     }
 
     /// Returns whether cluster global sysvars have been loaded at least once.

@@ -1117,14 +1117,14 @@ fn main() {
                 std::sync::Arc::new(poc_session::server_driver::PocDriver::new(factory));
             let server_ready =
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(initial_loaded));
-            let tidb_server = tidb_server::server::Server::new_with_sysvar_ready(
+            let tidb_server = tidb_server::server::Server::new_with_config_and_sysvar_ready(
+                (*tidb_cfg).clone(),
                 driver,
                 std::sync::Arc::clone(&session_mgr),
                 srv_tls,
                 std::sync::Arc::clone(&server_ready),
             );
-            tidb_server.set_port(tidb_cfg.port as u16);
-            tidb_server.set_token_limit(tidb_cfg.token_limit as usize);
+            tidb_server.set_port(effective_port);
             let shutdown_notify_hook = std::sync::Arc::clone(&local_shutdown_notify);
             tidb_server.set_shutdown_hook(Some(std::sync::Arc::new(move || {
                 shutdown_notify_hook.notify_one();

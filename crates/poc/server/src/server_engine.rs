@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tidb_runtime::ExecPool;
-use tidb_server::buffered_read_conn::BufferedReadConn;
 use tidb_server::conn::{CONN_STATUS_SHUTDOWN, ClientConn};
-use tidb_server::server::Server;
+use tidb_server::proxy_protocol::ProxyProtocolPolicy;
+use tidb_server::server::{AcceptedStream, Server};
 use tidb_server::session_mgr::ServerSessionManager;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tokio::net::{TcpListener, UnixListener};
@@ -60,6 +60,40 @@ where
             "Server not configured to listen on either -socket or -host and -port",
         ));
     }
+    let pp_cfg = &server.config().proxy_protocol;
+    let proxy_policy = if !pp_cfg.networks.is_empty() {
+        match ProxyProtocolPolicy::new(&pp_cfg.networks, pp_cfg.header_timeout, pp_cfg.fallbackable)
+        {
+            Ok(policy) => {
+                if tcp_listener.is_some() {
+                    tidb_base::log_info!(
+                        "server is running MySQL protocol (through PROXY protocol)",
+                        "host" => server.config().host.as_str(),
+                    );
+                } else {
+                    tidb_base::log_info!(
+                        "server is running MySQL protocol (through PROXY protocol)",
+                        "socket" => server.config().socket.as_str(),
+                    );
+                }
+                Some(policy)
+            }
+            Err(err) => {
+                tidb_base::log_error!("ProxyProtocol networks parameter invalid");
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    err.to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let (tcp_proxy_policy, unix_proxy_policy) = if tcp_listener.is_some() {
+        (proxy_policy, None)
+    } else {
+        (None, proxy_policy)
+    };
     tokio::pin!(shutdown);
     let unix_path = unix_listener.as_ref().map(|(_, p)| p.clone());
     let unix_sock = unix_listener.map(|(l, _)| l);
@@ -78,13 +112,31 @@ where
                     None => std::future::pending().await,
                 }
             } => {
-                let (stream, _peer) = accepted?;
-                let _ = stream.set_nodelay(true);
-                let conn = BufferedReadConn::from_tcp(stream);
+                let (stream, peer_addr) = accepted?;
+                let effective_policy = match tcp_proxy_policy.as_ref() {
+                    Some(policy) => match policy.check_peer(Some(peer_addr.ip())) {
+                        Ok(true) => Some(policy.clone()),
+                        Ok(false) => None,
+                        Err(pp_err) => {
+                            drop(stream);
+                            let err = tidb_base::errors::new(pp_err.to_string());
+                            tidb_base::log_error!(
+                                "PROXY protocol failed",
+                                "error" => &err,
+                            );
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                let cc = server.new_conn(AcceptedStream::Tcp {
+                    stream,
+                    proxy_policy: effective_policy,
+                });
                 let server = Arc::clone(&server);
                 let session_mgr = Arc::clone(&session_mgr);
                 pool.spawn("mysql-conn", async move {
-                    serve_conn_server_engine(conn, server, session_mgr).await;
+                    serve_client_conn_server_engine(cc, server, session_mgr).await;
                 });
             }
             accepted = async {
@@ -94,11 +146,14 @@ where
                 }
             } => {
                 let (stream, _peer) = accepted?;
-                let conn = BufferedReadConn::from_unix(stream);
+                let cc = server.new_conn(AcceptedStream::Unix {
+                    stream,
+                    proxy_policy: unix_proxy_policy.clone(),
+                });
                 let server = Arc::clone(&server);
                 let session_mgr = Arc::clone(&session_mgr);
                 pool.spawn("mysql-unix-conn", async move {
-                    serve_conn_server_engine(conn, server, session_mgr).await;
+                    serve_client_conn_server_engine(cc, server, session_mgr).await;
                 });
             }
         }
@@ -109,23 +164,14 @@ where
     Ok(())
 }
 
-/// Serves one MySQL client connection over [`BufferedReadConn`] using [`ClientConn`].
-///
-/// Lifecycle (Part 2c):
-/// 1. Run ported [`ClientConn::handshake`] (initial v10 greeting, optional `SSLRequest` +
-///    `upgradeToTLS`, `HandshakeResponse41`, plugin auth / `AuthSwitchRequest` / `AuthMoreData`,
-///    `REQUIRE SSL/X509/SAN`, `CONNECT_WITH_DB` `use_db`, `init_connect`, `1040` checks, and Go
-///    handshake logs via [`Server::handle_handshake_result`]).
-/// 2. Register connection control with `ServerSessionManager`, increment `tidb_server_connections`,
-///    and run the ported Part 2c [`ClientConn::run`] command loop (which also handles panic
-///    recovery and `ClientConn::close` / `close_conn` cleanup).
-pub(crate) async fn serve_conn_server_engine(
-    conn: Arc<BufferedReadConn>,
+/// Serves one accepted [`ClientConn`] through handshake, per-user connection limits,
+/// `ServerSessionManager` registration, command loop, and teardown cleanup.
+async fn serve_client_conn_server_engine(
+    mut cc: ClientConn,
     server: Arc<Server>,
     session_mgr: Arc<ServerSessionManager>,
 ) {
-    let conn_id = session_mgr.next_conn_id();
-    let mut cc = ClientConn::with_server(conn_id, Arc::clone(&server), conn);
+    let conn_id = cc.connection_id();
 
     // 1. Run ported Part 2b `ClientConn::handshake()` (plaintext or TLS 1.2/1.3).
     let hs_res = cc.handshake().await;
@@ -160,7 +206,6 @@ pub(crate) async fn serve_conn_server_engine(
         ctx.set_connection_info(conn_info);
     }
     cc.sync_conn_control();
-    tidb_metrics::connection_inc(&cc.current_resource_group_name());
 
     // 2. Run ported Part 2c command loop (`ClientConn::run`).
     cc.run().await;
@@ -178,8 +223,10 @@ pub(crate) async fn serve_conn_server_engine(
 
 fn cleanup_conn(cc: &mut ClientConn, session_mgr: &ServerSessionManager, conn_id: u64) {
     cc.set_status(CONN_STATUS_SHUTDOWN);
-    if let Some(ctx) = cc.get_ctx_mut() {
-        let _ = ctx.close();
+    // `Server::new_conn` incremented `tidb_server_connections` on accept, so always run
+    // idempotent `cc.close()` on early handshake / user-limit rejection to decrement cleanly.
+    if let Err(err) = cc.close() {
+        tidb_base::terror::log(Some(&err));
     }
     session_mgr.unregister_conn(conn_id);
 }
