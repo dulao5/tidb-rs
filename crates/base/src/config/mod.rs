@@ -1452,4 +1452,28 @@ mod tests {
         restore();
         assert_eq!(get_global_config().port, DefPort);
     }
+
+    #[test]
+    fn status_plaintext_health_check_default_and_toml_parse() {
+        let mut cfg = new_config();
+        assert!(!cfg.status.plaintext_health_check);
+
+        let res = cfg.load_data("test.toml", b"[status]\nplaintext-health-check = true\n");
+        assert!(res.is_ok(), "unexpected load error: {res:?}");
+        assert!(cfg.status.plaintext_health_check);
+
+        let cloned = clone_conf(&cfg).expect("clone_conf preserves status.plaintext-health-check");
+        assert!(cloned.status.plaintext_health_check);
+
+        let json_cfg = json_config_of(&cfg).expect("json_config_of succeeds");
+        assert!(
+            json_cfg.contains("\"plaintext-health-check\": true"),
+            "json config missing plaintext-health-check: {json_cfg}"
+        );
+        let struct_json = marshal_json(&cfg).expect("marshal_json succeeds");
+        assert!(
+            struct_json.contains("\"plaintext-health-check\":true"),
+            "marshal_json missing plaintext-health-check: {struct_json}"
+        );
+    }
 }

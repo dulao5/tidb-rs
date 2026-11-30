@@ -1782,6 +1782,9 @@ pub struct Status {
     pub grpc_concurrent_streams: usize,
     pub grpc_initial_window_size: isize,
     pub grpc_max_send_msg_size: isize,
+    /// tidb-rs extension (#594, ruling R43): allow plaintext HTTP `GET /health` probes on the
+    /// status port when cluster TLS is enabled. Defaults to `false` (Go-identical wire behavior).
+    pub plaintext_health_check: bool,
 }
 
 impl Status {
@@ -1871,6 +1874,14 @@ impl Status {
             json: Some("grpc-max-send-msg-size"),
             embedded: false,
         },
+        // tidb-rs extension (#594, ruling R43).
+        FieldDesc {
+            go_name: "PlaintextHealthCheck",
+            toml: Some("plaintext-health-check"),
+            toml_tagged: true,
+            json: Some("plaintext-health-check"),
+            embedded: false,
+        },
     ];
 }
 
@@ -1898,6 +1909,7 @@ impl GoStruct for Status {
             9 => ValRef::Uint(&self.grpc_concurrent_streams),
             10 => ValRef::Int(&self.grpc_initial_window_size),
             11 => ValRef::Int(&self.grpc_max_send_msg_size),
+            12 => ValRef::Bool(&self.plaintext_health_check),
             _ => panic!("field index out of range"),
         }
     }
@@ -1916,6 +1928,7 @@ impl GoStruct for Status {
             9 => ValMut::Uint(&mut self.grpc_concurrent_streams),
             10 => ValMut::Int(&mut self.grpc_initial_window_size),
             11 => ValMut::Int(&mut self.grpc_max_send_msg_size),
+            12 => ValMut::Bool(&mut self.plaintext_health_check),
             _ => panic!("field index out of range"),
         }
     }

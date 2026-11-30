@@ -637,9 +637,16 @@ fn main() {
     let result = runtime.block_on(async move {
         // Bind the status port on ControlRuntime so its TCP listener reactor and accepted
         // connections live on `tidb-rs-ctrl`, never on `ExecPool`.
-        let status_listener = if effective_status_port == 0 {
-            None
+        let (status_listener, status_cluster_tls) = if effective_status_port == 0 {
+            (None, None)
         } else {
+            let cluster_tls = match status::build_cluster_tls_config(&tidb_cfg.security) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    tidb_base::log_error!("invalid TLS config", "error" => e.as_str());
+                    return Err(std::io::Error::other(format!("invalid cluster TLS config: {e}")));
+                }
+            };
             let host = effective_status_host.clone();
             let listener = ctrl_handle
                 .spawn(async move {
@@ -653,7 +660,7 @@ fn main() {
                 })
                 .await
                 .map_err(|e| std::io::Error::other(format!("bind status listener task: {e}")))??;
-            Some(listener)
+            (Some(listener), cluster_tls)
         };
         let advertised_status_port = match (args.advertise_status_port, &status_listener) {
             (Some(p), _) => p,
@@ -1173,6 +1180,8 @@ fn main() {
                 label_updater,
                 upgrade_guard: Some(std::sync::Arc::clone(&upgrade_guard)),
                 health: std::sync::Arc::clone(&health),
+                cluster_tls: status_cluster_tls,
+                plaintext_health_check: tidb_cfg.status.plaintext_health_check,
             };
             let status_ctrl = ctrl_handle.clone();
             ctrl_handle.spawn(async move {

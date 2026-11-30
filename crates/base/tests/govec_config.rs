@@ -96,6 +96,19 @@ fn temp_clean(p: &str) -> String {
 fn conf_dump(s: &dyn GoStruct, path: &str, out: &mut Vec<String>) {
     for (i, f) in s.fields().iter().enumerate() {
         let p = format!("{path}.{}", f.go_name);
+        // Ruling R43 (#594): `status.plaintext-health-check` is a tidb-rs-only extension not
+        // present in Go v8.5.8 config vectors; verify it keeps its default `false` and omit it
+        // from the Go dump comparison.
+        if p == "Config.Status.PlaintextHealthCheck" {
+            match s.field(i) {
+                ValRef::Bool(b) => assert!(
+                    !*b,
+                    "Go v8.5.8 config vector unexpectedly set tidb-rs-only {p}"
+                ),
+                other => panic!("unexpected type for {p}: {other:?}"),
+            }
+            continue;
+        }
         let v = match s.field(i) {
             ValRef::Struct(sub) => {
                 conf_dump(sub, &p, out);
@@ -273,7 +286,20 @@ fn exec(op: &str, a: &[Value]) -> Value {
             config::store_global_config(Arc::new(c));
             let r = config::get_json_config();
             restore();
-            let j = r.as_ref().map(|s| env_clean(s)).unwrap_or_default();
+            let j = r
+                .as_ref()
+                .map(|s| {
+                    // Ruling R43 (#594): strip the tidb-rs-only default `plaintext-health-check`
+                    // line from `[status]` when comparing against Go v8.5.8 JSON vectors.
+                    let cleaned = env_clean(s);
+                    let marker = "\t\t\"plaintext-health-check\": false,\n";
+                    assert!(
+                        cleaned.contains(marker),
+                        "expected default status.plaintext-health-check in json_config"
+                    );
+                    cleaned.replacen(marker, "", 1)
+                })
+                .unwrap_or_default();
             json!({"json": gs(j.as_bytes()), "err": opt_msg(&r)})
         }
         "contain_hidden" => json!(config::contain_hidden_config(&st(0))),

@@ -2598,6 +2598,7 @@ dependencies = [
  "poc-session",
  "prost",
  "protobuf",
+ "rcgen",
  "rustls",
  "serde_json",
  "sha1 0.10.7",
@@ -2622,6 +2623,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "x509-parser",
 ]
 
 [[package]]

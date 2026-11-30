@@ -141,6 +141,7 @@ pub(crate) fn default_conf() -> Config {
             grpc_concurrent_streams: 1024,
             grpc_initial_window_size: 2097152,
             grpc_max_send_msg_size: 2147483647,
+            plaintext_health_check: false,
         },
         performance: Performance {
             max_procs: 0,
