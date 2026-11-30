@@ -68,6 +68,9 @@ struct LeaseMemEtcd {
     revoked_leases: Mutex<Vec<i64>>,
     watches: Mutex<HashMap<String, Vec<mpsc::Sender<()>>>>,
     peer_info_gets: AtomicUsize,
+    pause_next_revoke: AtomicBool,
+    revoke_entered: tokio::sync::Notify,
+    release_revoke: tokio::sync::Notify,
 }
 
 impl LeaseMemEtcd {
@@ -79,6 +82,9 @@ impl LeaseMemEtcd {
             revoked_leases: Mutex::new(Vec::new()),
             watches: Mutex::new(HashMap::new()),
             peer_info_gets: AtomicUsize::new(0),
+            pause_next_revoke: AtomicBool::new(false),
+            revoke_entered: tokio::sync::Notify::new(),
+            release_revoke: tokio::sync::Notify::new(),
         })
     }
 
@@ -203,6 +209,13 @@ impl EtcdBackend for LeaseMemEtcd {
 
     fn revoke_lease(&self, lease_id: i64, _timeout: Duration) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
+            if self.pause_next_revoke.swap(false, Ordering::AcqRel) {
+                let n = self.release_revoke.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+                self.revoke_entered.notify_waiters();
+                n.await;
+            }
             self.revoked_leases.lock().push(lease_id);
             if let Some(tx) = self.sessions.lock().remove(&lease_id) {
                 tx.send_replace(true);
@@ -2140,4 +2153,571 @@ async fn domain_init_standalone_server_id_respects_enable_global_kill() {
         .unwrap();
     assert_eq!(d_with_info.server_id(), 0);
     d_with_info.close().await;
+}
+
+#[tokio::test]
+async fn domain_load_schema_loop_recovers_immediately_when_sysvar_clears_during_blocked_revoke() {
+    let _lock = METRIC_TEST_LOCK.lock().await;
+    let store = Arc::new(RawStore::default());
+    let t1 = table(110, "t1");
+    let t2 = table(111, "t2");
+    let d1 = create_diff(1, 110);
+    let ts1 = now_ts();
+    store.states.write().push((
+        ts1,
+        build_raw_snap(
+            1,
+            &[(2, "test", vec![(110, t1.marshal_json().unwrap())])],
+            std::slice::from_ref(&d1),
+            None,
+        ),
+    ));
+
+    let etcd = LeaseMemEtcd::new();
+    let server_info = ServerInfo::new("127.0.0.1".into(), 4000, 10080).with_server_id(61);
+    let ddl_id = server_info.ddl_id.clone();
+    let info_path = format!("/tidb/server/info/{ddl_id}");
+    let syncer_path = format!("/tidb/ddl/all_schema_versions/{ddl_id}");
+    let info = InfoSyncer::new_unregistered(
+        server_info,
+        Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+        None,
+        None,
+    );
+    let syncer = Arc::new(
+        new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, ddl_id)
+            .with_runtime_handle(tokio::runtime::Handle::current()),
+    );
+
+    // 30s schema_lease (`probe_max` = 60s, tick = 15s): without `enable()` + pre-check
+    // `continue`, clearing SysVar while `revoke_lease` is paused would park for up to 60s.
+    let guard = Arc::new(tidb_domain::UpgradeGuard::new());
+    let domain = Arc::new(new_domain_with_lease_and_guard(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_secs(30),
+        Arc::clone(&guard),
+    ));
+    domain
+        .init(DomainInitConfig {
+            info_syncer: Some(Arc::clone(&info)),
+            schema_syncer: Some(Arc::clone(&syncer) as Arc<dyn tidb_domain::SchemaSyncer>),
+            skip_register_to_dashboard: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    domain.start(&tokio::runtime::Handle::current()).unwrap();
+    assert!(domain.schema_validator().is_started());
+    assert!(etcd.contains_key(&info_path) && etcd.contains_key(&syncer_path));
+
+    // Pause inside `revoke_lease`, then trigger SysVar refusal.
+    let revoke_entered = etcd.revoke_entered.notified();
+    tokio::pin!(revoke_entered);
+    revoke_entered.as_mut().enable();
+    etcd.pause_next_revoke.store(true, Ordering::Release);
+
+    guard.trigger_systable_refusal(
+        tidb_domain::SystableSource::SysVar,
+        "mysql",
+        "global_variables",
+        1,
+        6,
+        "",
+    );
+    tokio::time::timeout(Duration::from_secs(2), revoke_entered)
+        .await
+        .expect("Domain loop must enter revoke_lease");
+
+    // Advance store to schema v2 and clear SysVar while `revoke_lease` is still blocked.
+    let d2 = create_diff(2, 111);
+    let ts2 = ts1 + (1 << 18);
+    store.states.write().push((
+        ts2,
+        build_raw_snap(
+            2,
+            &[(
+                2,
+                "test",
+                vec![
+                    (110, t1.marshal_json().unwrap()),
+                    (111, t2.marshal_json().unwrap()),
+                ],
+            )],
+            &[d1, d2],
+            None,
+        ),
+    ));
+    guard.clear_systable_refusal(tidb_domain::SystableSource::SysVar);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Release revoke -> Domain loops must wake immediately (well under 15s tick / 60s probe_max),
+    // re-register both etcd leases, restart schema_validator, and reload schema v2.
+    etcd.release_revoke.notify_waiters();
+    wait_until(Duration::from_secs(2), || {
+        !domain.is_node_refused()
+            && !domain.is_sessions_revoked_by_refusal()
+            && domain.schema_validator().is_started()
+            && etcd.contains_key(&info_path)
+            && etcd.contains_key(&syncer_path)
+            && domain
+                .info_schema()
+                .is_some_and(|is| is.schema_meta_version() == 2)
+    })
+    .await;
+
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn domain_info_syncer_keeper_recovers_immediately_when_sysvar_clears_during_blocked_revoke() {
+    let _lock = METRIC_TEST_LOCK.lock().await;
+    let store = Arc::new(RawStore::default());
+    let t1 = table(110, "t1");
+    store.states.write().push((
+        now_ts(),
+        build_raw_snap(
+            1,
+            &[(2, "test", vec![(110, t1.marshal_json().unwrap())])],
+            &[],
+            None,
+        ),
+    ));
+
+    let etcd = LeaseMemEtcd::new();
+    let server_info = ServerInfo::new("127.0.0.1".into(), 4000, 10080).with_server_id(62);
+    let info_path = format!("/tidb/server/info/{}", server_info.ddl_id);
+    let info = InfoSyncer::new_unregistered(
+        server_info,
+        Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+        None,
+        None,
+    );
+
+    let guard = Arc::new(tidb_domain::UpgradeGuard::new());
+    let domain = Arc::new(new_domain_with_lease_and_guard(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_secs(30),
+        Arc::clone(&guard),
+    ));
+    domain
+        .init(DomainInitConfig {
+            info_syncer: Some(Arc::clone(&info)),
+            skip_register_to_dashboard: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // Only `info_syncer_keeper` runs (`schema_syncer` is None).
+    domain.start(&tokio::runtime::Handle::current()).unwrap();
+    assert!(etcd.contains_key(&info_path));
+
+    let revoke_entered = etcd.revoke_entered.notified();
+    tokio::pin!(revoke_entered);
+    revoke_entered.as_mut().enable();
+    etcd.pause_next_revoke.store(true, Ordering::Release);
+
+    guard.trigger_systable_refusal(
+        tidb_domain::SystableSource::SysVar,
+        "mysql",
+        "global_variables",
+        1,
+        6,
+        "",
+    );
+    tokio::time::timeout(Duration::from_secs(2), revoke_entered)
+        .await
+        .expect("info_syncer_keeper must enter revoke_lease");
+
+    guard.clear_systable_refusal(tidb_domain::SystableSource::SysVar);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    etcd.release_revoke.notify_waiters();
+
+    wait_until(Duration::from_secs(2), || {
+        !domain.is_node_refused() && !*info.done().borrow() && etcd.contains_key(&info_path)
+    })
+    .await;
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn domain_recover_vs_revoke_race_never_leaves_refused_node_registered() {
+    use tidb_domain::SchemaSyncer as _;
+
+    struct PausingSchemaSyncer {
+        inner: Arc<dyn tidb_domain::SchemaSyncer>,
+        pause_next_restart: AtomicBool,
+        restart_entered: tokio::sync::Notify,
+        release_restart: tokio::sync::Notify,
+    }
+
+    impl tidb_domain::SchemaSyncer for PausingSchemaSyncer {
+        fn init(&self) -> BoxFuture<'_, Result<(), Error>> {
+            self.inner.init()
+        }
+        fn recv_global_version(&self) -> BoxFuture<'_, tidb_domain::GlobalVersionEvent> {
+            self.inner.recv_global_version()
+        }
+        fn watch_global_schema_ver(&self) {
+            self.inner.watch_global_schema_ver();
+        }
+        fn update_self_version(
+            &self,
+            job_id: i64,
+            version: i64,
+        ) -> BoxFuture<'_, Result<(), Error>> {
+            self.inner.update_self_version(job_id, version)
+        }
+        fn done(&self) -> watch::Receiver<bool> {
+            self.inner.done()
+        }
+        fn restart(&self) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async move {
+                if self.pause_next_restart.swap(false, Ordering::AcqRel) {
+                    let n = self.release_restart.notified();
+                    tokio::pin!(n);
+                    n.as_mut().enable();
+                    self.restart_entered.notify_waiters();
+                    n.await;
+                }
+                self.inner.restart().await
+            })
+        }
+        fn remove_self_version_path(&self) -> BoxFuture<'_, Result<(), Error>> {
+            self.inner.remove_self_version_path()
+        }
+        fn revoke_session(&self) -> BoxFuture<'_, ()> {
+            self.inner.revoke_session()
+        }
+        fn close(&self) -> BoxFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
+    let _lock = METRIC_TEST_LOCK.lock().await;
+    let store = Arc::new(RawStore::default());
+    let t1 = table(110, "t1");
+    store.states.write().push((
+        now_ts(),
+        build_raw_snap(
+            1,
+            &[(2, "test", vec![(110, t1.marshal_json().unwrap())])],
+            &[create_diff(1, 110)],
+            None,
+        ),
+    ));
+
+    let etcd = LeaseMemEtcd::new();
+    let server_info = ServerInfo::new("127.0.0.1".into(), 4000, 10080).with_server_id(63);
+    let ddl_id = server_info.ddl_id.clone();
+    let info_path = format!("/tidb/server/info/{ddl_id}");
+    let syncer_path = format!("/tidb/ddl/all_schema_versions/{ddl_id}");
+    let info = InfoSyncer::new_unregistered(
+        server_info,
+        Some(Arc::clone(&etcd) as Arc<dyn EtcdBackend>),
+        None,
+        None,
+    );
+    let inner_syncer = Arc::new(
+        new_etcd_syncer(Arc::clone(&etcd) as Arc<dyn EtcdBackend>, ddl_id)
+            .with_runtime_handle(tokio::runtime::Handle::current()),
+    );
+    let pausing_syncer = Arc::new(PausingSchemaSyncer {
+        inner: inner_syncer,
+        pause_next_restart: AtomicBool::new(false),
+        restart_entered: tokio::sync::Notify::new(),
+        release_restart: tokio::sync::Notify::new(),
+    });
+
+    let guard = Arc::new(tidb_domain::UpgradeGuard::new());
+    let domain = Arc::new(new_domain_with_lease_and_guard(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_secs(30),
+        Arc::clone(&guard),
+    ));
+    domain
+        .init(DomainInitConfig {
+            info_syncer: Some(Arc::clone(&info)),
+            schema_syncer: Some(Arc::clone(&pausing_syncer) as Arc<dyn tidb_domain::SchemaSyncer>),
+            skip_register_to_dashboard: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    domain.start(&tokio::runtime::Handle::current()).unwrap();
+
+    // Generation 1 refusal: revoke both leases and stop schema_validator.
+    guard.trigger_systable_refusal(
+        tidb_domain::SystableSource::SysVar,
+        "mysql",
+        "global_variables",
+        1,
+        6,
+        "",
+    );
+    wait_until(Duration::from_secs(2), || {
+        domain.is_sessions_revoked_by_refusal()
+            && !domain.schema_validator().is_started()
+            && !etcd.contains_key(&info_path)
+            && !etcd.contains_key(&syncer_path)
+    })
+    .await;
+
+    // Arm pause inside `syncer.restart()`, then clear gen 1 refusal to trigger `recover_sessions_after_refusal`.
+    let restart_entered = pausing_syncer.restart_entered.notified();
+    tokio::pin!(restart_entered);
+    restart_entered.as_mut().enable();
+    pausing_syncer
+        .pause_next_restart
+        .store(true, Ordering::Release);
+    guard.clear_systable_refusal(tidb_domain::SystableSource::SysVar);
+
+    tokio::time::timeout(Duration::from_secs(2), restart_entered)
+        .await
+        .expect("recover_sessions_after_refusal must pause inside syncer.restart()");
+
+    // While `recover_sessions_after_refusal` is paused inside `syncer.restart()`, fire refusal gen N+1
+    // AND concurrently call `revoke_sessions_for_refusal()` (as PoC loop would do).
+    guard.trigger_systable_refusal(
+        tidb_domain::SystableSource::Privilege,
+        "mysql",
+        "user",
+        3,
+        6,
+        "",
+    );
+    let rev_domain = Arc::clone(&domain);
+    let revoke_handle = tokio::spawn(async move {
+        rev_domain.revoke_sessions_for_refusal().await;
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !revoke_handle.is_finished(),
+        "concurrent revoke_sessions_for_refusal must wait on session_lifecycle_lock"
+    );
+
+    // Release `syncer.restart()`: end-of-recover re-check MUST immediately revoke before releasing
+    // the lock so the node never stays refused-yet-registered.
+    pausing_syncer.release_restart.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), revoke_handle)
+        .await
+        .expect("concurrent revoke must finish")
+        .expect("concurrent revoke must not panic");
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(domain.is_node_refused());
+    assert!(
+        domain.is_sessions_revoked_by_refusal(),
+        "sessions_revoked_by_refusal must remain true when refused mid-recover"
+    );
+    assert!(
+        !domain.schema_validator().is_started(),
+        "schema_validator must be stopped when refused mid-recover"
+    );
+    assert!(*pausing_syncer.done().borrow());
+    assert!(*info.done().borrow());
+    assert!(!etcd.contains_key(&info_path));
+    assert!(!etcd.contains_key(&syncer_path));
+
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn l4_validated_mdl_refusal_clears_only_after_tidb_mdl_info_and_strict_load_succeed() {
+    let _lock = METRIC_TEST_LOCK.lock().await;
+    let store = Arc::new(RawStore::default());
+    let t1 = table(110, "t1");
+    let all_mysql = make_all_core_mysql_tables();
+    let serialize_mysql = |tables: &[TableInfo]| -> Vec<(i64, String)> {
+        tables
+            .iter()
+            .map(|t| (t.id, t.marshal_json().unwrap()))
+            .collect()
+    };
+
+    let ts1 = now_ts();
+    store.states.write().push((
+        ts1,
+        build_raw_snap(
+            1,
+            &[
+                (1, "mysql", serialize_mysql(&all_mysql)),
+                (2, "test", vec![(110, t1.marshal_json().unwrap())]),
+            ],
+            &[create_diff(1, 110)],
+            None,
+        ),
+    ));
+
+    let guard = Arc::new(tidb_domain::UpgradeGuard::new());
+    let domain = new_domain_with_lease_and_guard(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_secs(60),
+        Arc::clone(&guard),
+    );
+    domain.reload().await.unwrap();
+
+    // Activate `SystableSource::Mdl` refusal.
+    guard.trigger_systable_refusal(
+        tidb_domain::SystableSource::Mdl,
+        "mysql",
+        "tidb_mdl_info",
+        11,
+        5,
+        "required column 'table_ids' missing",
+    );
+    assert!(guard.has_mdl_refusal());
+
+    // 1. If `mysql.tidb_mdl_info` is absent from KV (`validated_mdl == false`), even a clean
+    // strict full load MUST NOT clear `Mdl`.
+    let mysql_without_mdl: Vec<TableInfo> = all_mysql
+        .iter()
+        .filter(|t| t.name.l != "tidb_mdl_info")
+        .cloned()
+        .collect();
+    let ts2 = ts1 + (1 << 18);
+    store.states.write().push((
+        ts2,
+        build_raw_snap(
+            2,
+            &[
+                (1, "mysql", serialize_mysql(&mysql_without_mdl)),
+                (2, "test", vec![(110, t1.marshal_json().unwrap())]),
+            ],
+            &[],
+            None,
+        ),
+    ));
+    domain.reload().await.unwrap();
+    assert!(
+        guard.has_mdl_refusal(),
+        "Mdl refusal must not clear when mysql.tidb_mdl_info was not validated"
+    );
+
+    // 2. If `mysql.tidb_mdl_info` is valid again, but strict full load fails (broken `mysql.user`),
+    // `Mdl` MUST still stay refused.
+    let mut broken_user = all_mysql.clone();
+    broken_user[2].columns = Some(vec![
+        col(1, "Host", mysql::TypeVarchar),
+        col(2, "User", mysql::TypeVarchar),
+    ]);
+    let ts3 = ts2 + (1 << 18);
+    store.states.write().push((
+        ts3,
+        build_raw_snap(
+            3,
+            &[
+                (1, "mysql", serialize_mysql(&broken_user)),
+                (2, "test", vec![(110, t1.marshal_json().unwrap())]),
+            ],
+            &[],
+            None,
+        ),
+    ));
+    assert!(domain.reload().await.is_err());
+    assert!(guard.has_mdl_refusal());
+
+    // 3. Even once `mysql.user` is repaired in KV, a transient KV failure prevents full strict load,
+    // keeping `Mdl` refused.
+    let ts4 = ts3 + (1 << 18);
+    store.states.write().push((
+        ts4,
+        build_raw_snap(
+            4,
+            &[
+                (1, "mysql", serialize_mysql(&all_mysql)),
+                (2, "test", vec![(110, t1.marshal_json().unwrap())]),
+            ],
+            &[],
+            None,
+        ),
+    ));
+    store.ctrl.fail_reads.store(true, Ordering::Release);
+    assert!(domain.reload().await.is_err());
+    assert!(guard.has_mdl_refusal());
+
+    // 4. Once BOTH `mysql.tidb_mdl_info` passes `validate_core_systable_schema` AND full strict load
+    // succeeds cleanly, `Domain::reload_at` clears `Mdl` (and `Schema`) refusal automatically.
+    store.ctrl.fail_reads.store(false, Ordering::Release);
+    domain.reload().await.unwrap();
+    assert!(!guard.has_mdl_refusal());
+    assert!(!domain.is_node_refused());
+    assert_eq!(gather_unknown_metadata_gauge(UNKNOWN_META_SYSTABLE), 0);
+
+    domain.close().await;
+}
+
+#[tokio::test]
+async fn force_strict_full_reload_preserved_on_transient_error_during_sysvar_refusal() {
+    let _lock = METRIC_TEST_LOCK.lock().await;
+    let store = Arc::new(RawStore::default());
+    let t_good = table(110, "t_good");
+    let mut t_bad = table(111, "t_bad");
+    t_bad.version = 6;
+
+    let ts1 = now_ts();
+    store.states.write().push((
+        ts1,
+        build_raw_snap(
+            100,
+            &[(2, "test", vec![(110, t_good.marshal_json().unwrap())])],
+            &[],
+            None,
+        ),
+    ));
+
+    let guard = Arc::new(tidb_domain::UpgradeGuard::new());
+    let domain = new_domain_with_lease_and_guard(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_secs(60),
+        Arc::clone(&guard),
+    );
+    domain.reload().await.unwrap();
+    assert_eq!(gather_unknown_metadata_gauge(UNKNOWN_META_TABLE), 0);
+
+    // Activate SysVar-only refusal, then call mark_syncer_restarted() and fail transiently.
+    guard.trigger_systable_refusal(
+        tidb_domain::SystableSource::SysVar,
+        "mysql",
+        "global_variables",
+        1,
+        6,
+        "",
+    );
+    let ts2 = ts1 + (1 << 18);
+    store.states.write().push((
+        ts2,
+        build_raw_snap(
+            100,
+            &[(
+                2,
+                "test",
+                vec![
+                    (110, t_good.marshal_json().unwrap()),
+                    (111, t_bad.marshal_json().unwrap()),
+                ],
+            )],
+            &[],
+            None,
+        ),
+    ));
+    domain.mark_syncer_restarted();
+    store.ctrl.fail_reads.store(true, Ordering::Release);
+    let err = domain.reload().await.err().expect("transient read fails");
+    assert!(!is_incompatible_metadata(&err));
+
+    // Once transient error and SysVar refusal clear, reload at the same version 100 MUST still
+    // run strict full reload and isolate `t_bad` (flag was not dropped while refused).
+    store.ctrl.fail_reads.store(false, Ordering::Release);
+    guard.clear_systable_refusal(tidb_domain::SystableSource::SysVar);
+    domain.reload().await.unwrap();
+    assert_eq!(gather_unknown_metadata_gauge(UNKNOWN_META_TABLE), 1);
+    let bad_err = domain
+        .info_schema()
+        .unwrap()
+        .table_by_name(Ctx::background(), &CIStr::new("test"), &CIStr::new("t_bad"))
+        .await
+        .err()
+        .expect("t_bad must be isolated after force_strict_full_reload survived SysVar refusal");
+    assert_err_1105(&bad_err, "t_bad");
+    domain.close().await;
 }

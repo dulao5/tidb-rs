@@ -47,8 +47,8 @@ pub use syncer::{
     new_etcd_syncer,
 };
 pub use upgrade_guard::{
-    BootstrapSource, OnNodeRefusalFn, SystableSource, UpgradeGuard, classify_systable_error,
-    classify_systable_error_msg, decode_and_validate_core_systable,
+    BootstrapSource, OnNodeRefusalFn, RefusalBackoff, SystableSource, UpgradeGuard,
+    classify_systable_error, classify_systable_error_msg, decode_and_validate_core_systable,
     extract_core_systable_from_error, validate_core_systable_schema,
 };
 

@@ -63,8 +63,8 @@ use crate::infosync::{InfoSyncer, ReportInterval, TopologyTimeToRefresh};
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
 use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
 use crate::upgrade_guard::{
-    BootstrapSource, SystableSource, UpgradeGuard, extract_core_systable_from_error,
-    validate_core_systable_schema,
+    BootstrapSource, RefusalBackoff, SystableSource, UpgradeGuard,
+    extract_core_systable_from_error, validate_core_systable_schema,
 };
 
 /// Default server ID for standalone deployment (`serverIDForStandalone` in Go `domain.go:1380`).
@@ -270,6 +270,9 @@ pub struct Domain {
     sessions_revoked_by_refusal: AtomicBool,
     /// Refusal generation last revoked by [`Domain::revoke_sessions_for_refusal`].
     last_revoked_gen: AtomicU64,
+    /// Serializes refusal session revocation vs post-refusal session recovery (never held across
+    /// `notified_*` or loop waits).
+    session_lifecycle_lock: tokio::sync::Mutex<()>,
     /// Throttles L1 bootstrap version checks (`mBootstrapKey` / `mysql.tidb`) to `schema_lease`.
     last_l1_bootstrap_check: Mutex<Option<Instant>>,
     /// Throttles L1 peer `/tidb/server/info/*` checks to `schema_lease`.
@@ -339,6 +342,7 @@ pub fn new_domain_with_lease_and_guard(
         force_strict_full_reload: AtomicBool::new(false),
         sessions_revoked_by_refusal: AtomicBool::new(false),
         last_revoked_gen: AtomicU64::new(0),
+        session_lifecycle_lock: tokio::sync::Mutex::new(()),
         last_l1_bootstrap_check: Mutex::new(None),
         last_l1_peer_check: Mutex::new(None),
     }
@@ -456,19 +460,37 @@ impl Domain {
         }
     }
 
+    /// Returns `true` when active `InfoSyncer`/`SchemaSyncer` leases are currently revoked due to
+    /// node refusal.
+    // glue: D06.5 Part 2d refusal lease revocation state accessor
+    pub fn is_sessions_revoked_by_refusal(&self) -> bool {
+        self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+    }
+
     /// Stops schema validation and revokes BOTH `/tidb/server/info/<ddl_id>` and syncer etcd
     /// sessions once per refusal generation upon L2/L4 node-level refusal so cluster DDL owners
     /// never stall on this node while avoiding repeated etcd delete/revoke loops.
     // glue: D06.5 Part 2d dual-lease revocation on node refusal
     pub async fn revoke_sessions_for_refusal(&self) {
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
+        self.revoke_sessions_for_refusal_locked(false).await;
+    }
+
+    // glue: locked inner revocation helper shared between revoke and recover re-check
+    async fn revoke_sessions_for_refusal_locked(&self, force: bool) {
+        if !self.is_node_refused() {
+            return;
+        }
         let cur_gen = self.upgrade_guard.refusal_generation();
-        let prev_gen = self.last_revoked_gen.swap(cur_gen, Ordering::AcqRel);
-        if self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+        let prev_gen = self.last_revoked_gen.load(Ordering::Acquire);
+        if !force
+            && self.sessions_revoked_by_refusal.load(Ordering::Acquire)
             && prev_gen == cur_gen
             && cur_gen != 0
         {
             return;
         }
+        self.last_revoked_gen.store(cur_gen, Ordering::Release);
         self.schema_validator.stop();
         self.sessions_revoked_by_refusal
             .store(true, Ordering::Release);
@@ -484,6 +506,7 @@ impl Domain {
     /// refusals have cleared after recovery.
     // glue: D06.5 Part 2d post-refusal session recovery helper
     async fn recover_sessions_after_refusal(&self, new_ver: Option<i64>) {
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
         if self.is_node_refused() {
             return;
         }
@@ -503,6 +526,13 @@ impl Domain {
                     "reload schema in loop, schema syncer restart failed",
                     "error" => &err,
                 );
+                if self.is_node_refused() {
+                    self.revoke_sessions_for_refusal_locked(true).await;
+                }
+                return;
+            }
+            if self.is_node_refused() {
+                self.revoke_sessions_for_refusal_locked(true).await;
                 return;
             }
             if let Some(ver) = new_ver
@@ -511,12 +541,22 @@ impl Domain {
                 let _ = syncer.update_self_version(0, ver).await;
             }
         }
+        if self.is_node_refused() {
+            self.revoke_sessions_for_refusal_locked(true).await;
+            return;
+        }
         if let Some(info) = self.info_syncer()
             && let Err(err) = info.restart_if_done().await
         {
             tidb_base::log_error!("server info syncer restart failed", "error" => &err);
         }
         self.schema_validator.restart();
+        if self.is_node_refused() {
+            // A new refusal fired while awaiting restart: revoke before dropping the lock so
+            // the node is never left registered while refused.
+            self.revoke_sessions_for_refusal_locked(true).await;
+            return;
+        }
         tidb_base::log_info!("schema syncer restarted");
     }
 
@@ -659,10 +699,10 @@ impl Domain {
         if let Err(ref err) = res
             && restart_forced
             && !is_incompatible_metadata(err)
-            && !self.is_node_refused()
         {
             // Transient reload failure after Syncer::Restart must keep strict full reload armed
-            // for the subsequent retry instead of falling back to InfoCache hits.
+            // for the subsequent retry instead of falling back to InfoCache hits (even when an
+            // unrelated SysVar/Privilege refusal is currently active).
             self.force_strict_full_reload.store(true, Ordering::Release);
         }
         res
@@ -1318,51 +1358,53 @@ impl Domain {
                 self.recover_sessions_after_refusal(Some(is.schema_meta_version()))
                     .await;
             }
-            // only update if it is not from cache
-            if !hit_cache {
-                // loaded newer schema
-                let new_ver = is.schema_meta_version();
-                if old_schema_version < new_ver
-                    && let Some(syncer) = self.schema_syncer()
-                {
-                    let gated = !tidb_sessionctx::variable::tidb_vars::EnableMDL
-                        .load(Ordering::SeqCst)
-                        && self
-                            .self_version_gate
-                            .read()
-                            .as_ref()
-                            .is_some_and(|gate| !gate(new_ver));
-                    // Update self schema version to etcd (deferred when MDL-OFF gate holds it back).
-                    if !gated && let Err(err) = syncer.update_self_version(0, new_ver).await {
-                        tidb_base::log_info!(
-                            "update self version failed",
-                            "oldSchemaVersion" => old_schema_version,
-                            "neededSchemaVersion" => new_ver,
-                            "error" => &err,
-                        );
+            if !self.is_node_refused() {
+                // only update if it is not from cache
+                if !hit_cache {
+                    // loaded newer schema
+                    let new_ver = is.schema_meta_version();
+                    if old_schema_version < new_ver
+                        && let Some(syncer) = self.schema_syncer()
+                    {
+                        let gated = !tidb_sessionctx::variable::tidb_vars::EnableMDL
+                            .load(Ordering::SeqCst)
+                            && self
+                                .self_version_gate
+                                .read()
+                                .as_ref()
+                                .is_some_and(|gate| !gate(new_ver));
+                        // Update self schema version to etcd (deferred when MDL-OFF gate holds it back).
+                        if !gated && let Err(err) = syncer.update_self_version(0, new_ver).await {
+                            tidb_base::log_info!(
+                                "update self version failed",
+                                "oldSchemaVersion" => old_schema_version,
+                                "neededSchemaVersion" => new_ver,
+                                "error" => &err,
+                            );
+                        }
+                    }
+
+                    // it is full load
+                    if changes.is_none() {
+                        tidb_base::log_info!("full load and reset schema validator");
+                        self.schema_validator.reset();
                     }
                 }
 
-                // it is full load
-                if changes.is_none() {
-                    tidb_base::log_info!("full load and reset schema validator");
-                    self.schema_validator.reset();
+                if let Some(info) = self.info_syncer()
+                    && Self::should_run_throttled(&self.last_l1_peer_check, self.schema_lease)
+                {
+                    info.observe_peer_versions_once().await;
                 }
-            }
 
-            if let Some(info) = self.info_syncer()
-                && Self::should_run_throttled(&self.last_l1_peer_check, self.schema_lease)
-            {
-                info.observe_peer_versions_once().await;
+                // lease renew, so it must be executed despite it is cache or not
+                self.schema_validator.update(
+                    version,
+                    old_schema_version,
+                    is.schema_meta_version(),
+                    changes.as_ref(),
+                );
             }
-
-            // lease renew, so it must be executed despite it is cache or not
-            self.schema_validator.update(
-                version,
-                old_schema_version,
-                is.schema_meta_version(),
-                changes.as_ref(),
-            );
         } else {
             self.revoke_sessions_for_refusal().await;
         }
@@ -1698,6 +1740,28 @@ impl Domain {
         cache.global_var(name)
     }
 
+    // glue: mutually exclusive InfoSyncer restart helper for info_syncer_keeper
+    async fn restart_info_syncer_from_keeper(&self, info: &InfoSyncer, only_if_done: bool) {
+        let _lifecycle = self.session_lifecycle_lock.lock().await;
+        if self.is_node_refused() {
+            return;
+        }
+        let res = if only_if_done {
+            info.restart_if_done().await
+        } else {
+            info.restart().await
+        };
+        if let Err(err) = res {
+            tidb_base::log_error!("server info syncer restart failed", "error" => &err);
+            tokio::task::yield_now().await;
+        } else if !only_if_done {
+            tidb_base::log_info!("server info syncer restarted");
+        }
+        if self.is_node_refused() {
+            self.revoke_sessions_for_refusal_locked(true).await;
+        }
+    }
+
     /// Background keeper reporting `minstartts` and restarting the `InfoSyncer` etcd session.
     // go: Domain.infoSyncerKeeper L1
     pub async fn info_syncer_keeper(&self) {
@@ -1707,7 +1771,32 @@ impl Domain {
             ticker.tick().await;
             let mut exit_rx = self.exit_tx.subscribe();
             loop {
+                if *exit_rx.borrow_and_update() {
+                    break;
+                }
+                let was_refused = self.is_node_refused();
+                let mut restart_err = false;
+                if was_refused {
+                    self.revoke_sessions_for_refusal().await;
+                } else if *info.done().borrow() {
+                    if self.schema_syncer().is_none() {
+                        self.recover_sessions_after_refusal(None).await;
+                    }
+                    if *info.done().borrow() && !self.is_node_refused() {
+                        self.restart_info_syncer_from_keeper(&info, true).await;
+                        restart_err = *info.done().borrow() && !self.is_node_refused();
+                    }
+                }
+                let recovered = self.upgrade_guard.notified_recovered();
+                tokio::pin!(recovered);
+                recovered.as_mut().enable();
+                let refused_notified = self.upgrade_guard.notified_refusal();
+                tokio::pin!(refused_notified);
+                refused_notified.as_mut().enable();
                 let refused = self.is_node_refused();
+                if refused != was_refused {
+                    continue;
+                }
                 let mut done_rx = info.done();
                 tokio::select! {
                     biased;
@@ -1723,26 +1812,24 @@ impl Domain {
                             }
                         }
                     }
-                    _ = self.upgrade_guard.notified_recovered() => {
-                        if !self.is_node_refused() && let Err(err) = info.restart_if_done().await {
-                            tidb_base::log_error!("server info syncer restart failed", "error" => &err);
-                        }
+                    _ = &mut refused_notified => {
+                        continue;
+                    }
+                    _ = &mut recovered => {
+                        continue;
                     }
                     _ = async {
                         if refused {
                             std::future::pending::<()>().await;
+                        } else if restart_err {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
                         } else {
                             wait_watch_true(&mut done_rx).await;
                         }
                     } => {
                         if !self.is_node_refused() {
                             tidb_base::log_info!("server info syncer need to restart");
-                            if let Err(err) = info.restart().await {
-                                tidb_base::log_error!("server info syncer restart failed", "error" => &err);
-                                tokio::task::yield_now().await;
-                            } else {
-                                tidb_base::log_info!("server info syncer restarted");
-                            }
+                            self.restart_info_syncer_from_keeper(&info, false).await;
                         }
                     }
                 }
@@ -1803,13 +1890,13 @@ impl Domain {
 
         let mut exit_rx = self.exit_tx.subscribe();
         let mut handled_refusal_gen = 0;
-        let probe_base = self.schema_lease.max(Duration::from_millis(1));
-        let probe_max = probe_base.max(Duration::from_secs(60));
-        let mut refusal_backoff = probe_base;
-        let mut next_refusal_probe: Option<tokio::time::Instant> = None;
+        let mut backoff = RefusalBackoff::new(self.schema_lease);
         loop {
-            let refused = self.is_node_refused();
-            if refused {
+            if *exit_rx.borrow_and_update() {
+                break;
+            }
+            let was_refused = self.is_node_refused();
+            if was_refused {
                 let cur_gen = self.upgrade_guard.refusal_generation();
                 if cur_gen != handled_refusal_gen
                     || !self.sessions_revoked_by_refusal.load(Ordering::Acquire)
@@ -1817,63 +1904,87 @@ impl Domain {
                     handled_refusal_gen = cur_gen;
                     self.revoke_sessions_for_refusal().await;
                 }
-                if self.upgrade_guard.needs_schema_recovery_probe() {
-                    if next_refusal_probe.is_none() {
-                        refusal_backoff = probe_base;
-                        next_refusal_probe = Some(tokio::time::Instant::now() + refusal_backoff);
-                    }
-                } else {
-                    next_refusal_probe = None;
-                }
+                backoff.on_refused(
+                    tokio::time::Instant::now(),
+                    self.upgrade_guard.needs_schema_recovery_probe(),
+                );
             } else {
-                refusal_backoff = probe_base;
-                next_refusal_probe = None;
+                backoff.on_non_refused(tokio::time::Instant::now());
                 if self.sessions_revoked_by_refusal.load(Ordering::Acquire) {
                     let ver = self.info_schema().map(|is| is.schema_meta_version());
                     self.recover_sessions_after_refusal(ver).await;
+                    if !self.is_node_refused()
+                        && !self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+                    {
+                        self.mark_syncer_restarted();
+                        if let Err(err) = self.reload().await {
+                            tidb_base::log_error!(
+                                "reload schema after refusal recovery failed",
+                                "error" => &err,
+                            );
+                        }
+                    }
                 }
             }
+
+            // Register wakeup interest BEFORE re-evaluating `is_node_refused()` so clearances or
+            // new refusals arriving during revoke/recover can never be lost before `select!`.
+            let recovered = self.upgrade_guard.notified_recovered();
+            tokio::pin!(recovered);
+            recovered.as_mut().enable();
+            let refused_notified = self.upgrade_guard.notified_refusal();
+            tokio::pin!(refused_notified);
+            refused_notified.as_mut().enable();
+
+            let refused = self.is_node_refused();
+            if refused != was_refused {
+                continue;
+            }
+            if refused
+                && (self.upgrade_guard.refusal_generation() != handled_refusal_gen
+                    || !self.sessions_revoked_by_refusal.load(Ordering::Acquire)
+                    || backoff.needs_rearm(self.upgrade_guard.needs_schema_recovery_probe()))
+            {
+                continue;
+            }
+            let pending_recovery_retry =
+                !refused && self.sessions_revoked_by_refusal.load(Ordering::Acquire);
+
             let mut done_rx = syncer.done();
             tokio::select! {
                 biased;
                 _ = wait_watch_true(&mut exit_rx) => {
                     break;
                 }
-                _ = self.upgrade_guard.notified_refusal() => {
-                    let cur_gen = self.upgrade_guard.refusal_generation();
-                    if cur_gen != handled_refusal_gen
-                        || !self.sessions_revoked_by_refusal.load(Ordering::Acquire)
-                    {
-                        handled_refusal_gen = cur_gen;
-                        self.revoke_sessions_for_refusal().await;
-                    }
+                _ = &mut refused_notified => {
+                    continue;
                 }
-                _ = self.upgrade_guard.notified_recovered() => {
-                    if !self.is_node_refused() {
-                        refusal_backoff = probe_base;
-                        next_refusal_probe = None;
-                        let ver = self.info_schema().map(|is| is.schema_meta_version());
-                        self.recover_sessions_after_refusal(ver).await;
-                    }
+                _ = &mut recovered => {
+                    continue;
                 }
                 _ = async {
-                    if let Some(deadline) = next_refusal_probe {
+                    if let Some(deadline) = backoff.next_deadline() {
                         tokio::time::sleep_until(deadline).await;
+                    } else if pending_recovery_retry {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    let _ = self.reload().await;
-                    if self.is_node_refused() && self.upgrade_guard.needs_schema_recovery_probe() {
-                        refusal_backoff = (refusal_backoff.saturating_mul(2)).min(probe_max);
-                        next_refusal_probe = Some(tokio::time::Instant::now() + refusal_backoff);
-                    } else {
-                        refusal_backoff = probe_base;
-                        next_refusal_probe = None;
+                    if backoff.armed_active_probe() {
+                        let _ = self.reload().await;
+                        backoff.on_probe_finished(
+                            tokio::time::Instant::now(),
+                            self.is_node_refused(),
+                            self.upgrade_guard.needs_schema_recovery_probe(),
+                        );
+                    } else if !pending_recovery_retry {
+                        backoff.on_fallback_fired(tokio::time::Instant::now());
                     }
+                    continue;
                 }
                 _ = async {
-                    if refused {
+                    if refused || pending_recovery_retry {
                         std::future::pending::<()>().await;
                     } else {
                         ticker.tick().await;
@@ -1884,7 +1995,7 @@ impl Domain {
                     }
                 }
                 ev = async {
-                    if refused {
+                    if refused || pending_recovery_retry {
                         std::future::pending::<GlobalVersionEvent>().await
                     } else {
                         syncer.recv_global_version().await
@@ -1901,7 +2012,7 @@ impl Domain {
                     }
                 }
                 _ = async {
-                    if refused {
+                    if refused || pending_recovery_retry {
                         std::future::pending::<()>().await;
                     } else {
                         wait_watch_true(&mut done_rx).await;
@@ -1931,7 +2042,12 @@ impl Domain {
                         tidb_base::log_error!("domain is closed, exit loadSchemaInLoop");
                         break;
                     }
-                    if !self.is_node_refused() {
+                    let _lifecycle = self.session_lifecycle_lock.lock().await;
+                    if self.is_node_refused() {
+                        self.revoke_sessions_for_refusal_locked(true).await;
+                    } else {
+                        self.sessions_revoked_by_refusal
+                            .store(false, Ordering::Release);
                         self.schema_validator.restart();
                         tidb_base::log_info!("schema syncer restarted");
                     }
@@ -1962,7 +2078,16 @@ impl Domain {
                     return Err(tidb_base::errors::new("domain is closed"));
                 }
                 res = syncer.restart() => match res {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        let _lifecycle = self.session_lifecycle_lock.lock().await;
+                        if self.is_node_refused() {
+                            self.revoke_sessions_for_refusal_locked(true).await;
+                            return Err(self
+                                .node_refusal_error()
+                                .unwrap_or_else(|| tidb_base::errors::new("node refused")));
+                        }
+                        return Ok(());
+                    }
                     Err(e) => e,
                 },
             };

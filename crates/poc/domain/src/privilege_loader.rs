@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use etcd_client::{Client as EtcdClient, ConnectOptions, WatchOptions};
+use futures::future::BoxFuture;
 use poc_kv::{KeyRange, KvClient};
 use tidb_base::gostd::time::{Location, utc};
 use tidb_base::incompatible_metadata::{
@@ -612,15 +613,36 @@ pub(crate) fn apply_privilege_reload_outcome(
     }
 }
 
-pub(crate) async fn load_mysql_table_infos_filtered(
-    kv: &KvClient,
+pub(crate) type KvPairsFuture<'a> = BoxFuture<'a, Result<Vec<(Vec<u8>, Vec<u8>)>>>;
+
+pub(crate) trait MetaKvReader: Send + Sync {
+    fn scan_all(&self, ts: u64, range: KeyRange) -> KvPairsFuture<'_>;
+}
+
+impl MetaKvReader for KvClient {
+    fn scan_all(&self, ts: u64, range: KeyRange) -> KvPairsFuture<'_> {
+        let kv = self.clone();
+        Box::pin(async move { Ok(kv.snapshot(ts).scan_all(range).await?) })
+    }
+}
+
+pub(crate) async fn load_mysql_table_infos_filtered_with(
+    kv: &dyn MetaKvReader,
     ts: u64,
     wanted: &[&str],
 ) -> Result<HashMap<String, TableInfo>> {
     let prefix = meta_keys::hash_data_prefix(&meta_keys::db_key(MYSQL_DB_ID));
     let range = KeyRange::new(prefix.clone(), meta_keys::prefix_next(&prefix));
-    let pairs = kv.snapshot(ts).scan_all(range).await?;
+    let pairs = kv.scan_all(ts, range).await?;
     decode_mysql_table_infos_pairs(pairs, &prefix, wanted)
+}
+
+pub(crate) async fn load_mysql_table_infos_filtered(
+    kv: &KvClient,
+    ts: u64,
+    wanted: &[&str],
+) -> Result<HashMap<String, TableInfo>> {
+    load_mysql_table_infos_filtered_with(kv, ts, wanted).await
 }
 
 pub(crate) fn decode_mysql_table_infos_pairs(

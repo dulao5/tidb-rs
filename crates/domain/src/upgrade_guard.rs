@@ -453,16 +453,18 @@ impl UpgradeGuard {
         Ok(())
     }
 
-    /// Returns a future resolved when node-level refusal is triggered.
+    /// Returns a `Notified` future resolved when node-level refusal is triggered.
+    /// Callers should pin and call `.enable()` before inspecting refusal state to prevent missed wakeups.
     // glue: async wakeup for refusal lease revocation listeners
-    pub async fn notified_refusal(&self) {
-        self.refusal_notify.notified().await;
+    pub fn notified_refusal(&self) -> tokio::sync::futures::Notified<'_> {
+        self.refusal_notify.notified()
     }
 
-    /// Returns a future resolved when all active node-level refusals have cleared.
+    /// Returns a `Notified` future resolved when all active node-level refusals have cleared.
+    /// Callers should pin and call `.enable()` before inspecting refusal state to prevent missed wakeups.
     // glue: async wakeup for post-refusal recovery listeners
-    pub async fn notified_recovered(&self) {
-        self.recovery_notify.notified().await;
+    pub fn notified_recovered(&self) -> tokio::sync::futures::Notified<'_> {
+        self.recovery_notify.notified()
     }
 
     // glue: bumps generation, notifies async listeners, and runs registered refusal callback
@@ -473,6 +475,144 @@ impl UpgradeGuard {
         if let Some(cb) = cb {
             cb();
         }
+    }
+}
+
+/// Exponential refusal recovery backoff shared across `Domain::load_schema_in_loop` and
+/// `poc_domain::SchemaSync`.
+///
+/// Keeps the current backoff exponent when a node rapidly flaps (`recover -> re-refuse` within
+/// one `schema_lease`), resets to `base` once non-refused for `>= schema_lease`, and arms a
+/// `max` (`max(schema_lease, 60s)`) defense-in-depth fallback timer whenever no active recovery
+/// probe is needed so loops can never park forever.
+// glue: D06.5 Part 2d shared refusal backoff and flapping retention state machine
+#[derive(Debug, Clone)]
+pub struct RefusalBackoff {
+    base: std::time::Duration,
+    max: std::time::Duration,
+    current: std::time::Duration,
+    next_deadline: Option<tokio::time::Instant>,
+    armed_active_probe: bool,
+    was_in_refusal: bool,
+    last_recovered_at: Option<tokio::time::Instant>,
+}
+
+impl RefusalBackoff {
+    /// Creates a refusal backoff tracker anchored to `schema_lease`.
+    // glue: RefusalBackoff constructor
+    pub fn new(schema_lease: std::time::Duration) -> Self {
+        let base = schema_lease.max(std::time::Duration::from_millis(1));
+        let max = base.max(std::time::Duration::from_secs(60));
+        Self {
+            base,
+            max,
+            current: base,
+            next_deadline: None,
+            armed_active_probe: false,
+            was_in_refusal: false,
+            last_recovered_at: None,
+        }
+    }
+
+    /// Returns the currently armed probe/fallback deadline, if any.
+    // glue: next probe deadline accessor
+    pub fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        self.next_deadline
+    }
+
+    /// Returns whether the currently armed deadline is an active recovery probe (`true`) vs
+    /// a `probe_max` defense-in-depth fallback wakeup (`false`).
+    // glue: active probe mode accessor
+    pub fn armed_active_probe(&self) -> bool {
+        self.armed_active_probe
+    }
+
+    /// Returns the current backoff interval (useful for diagnostics and tests).
+    // glue: current backoff interval accessor
+    pub fn current_backoff(&self) -> std::time::Duration {
+        self.current
+    }
+
+    /// Returns `true` when an active probe is now required while only the `probe_max` fallback
+    /// timer is armed.
+    // glue: detects escalation from non-probe refusal to active-probe refusal
+    pub fn needs_rearm(&self, need_active_probe: bool) -> bool {
+        need_active_probe && !self.armed_active_probe
+    }
+
+    /// Records that the node is currently non-refused at `now`.
+    /// Preserves the backoff exponent until the node has remained non-refused for `>= schema_lease`.
+    // glue: non-refused transition & flapping cooldown update
+    pub fn on_non_refused(&mut self, now: tokio::time::Instant) {
+        if self.was_in_refusal {
+            self.was_in_refusal = false;
+            self.last_recovered_at = Some(now);
+            self.next_deadline = None;
+            self.armed_active_probe = false;
+        }
+        if self
+            .last_recovered_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.base)
+        {
+            self.current = self.base;
+            self.last_recovered_at = None;
+        }
+    }
+
+    /// Updates armed probe/fallback deadline while the node is refused at `now`.
+    // glue: refused state deadline setup (active probe vs probe_max fallback)
+    pub fn on_refused(&mut self, now: tokio::time::Instant, need_active_probe: bool) {
+        if !self.was_in_refusal {
+            self.was_in_refusal = true;
+            if self
+                .last_recovered_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= self.base)
+            {
+                self.current = self.base;
+            }
+            self.last_recovered_at = None;
+        }
+        if need_active_probe {
+            if !self.armed_active_probe {
+                self.armed_active_probe = true;
+                self.next_deadline = Some(now + self.current);
+            }
+        } else if self.armed_active_probe || self.next_deadline.is_none() {
+            self.armed_active_probe = false;
+            self.next_deadline = Some(now + self.max);
+        }
+    }
+
+    /// Advances backoff after an active recovery probe completes at `now`.
+    // glue: post-probe exponential backoff step
+    pub fn on_probe_finished(
+        &mut self,
+        now: tokio::time::Instant,
+        still_refused: bool,
+        still_need_active_probe: bool,
+    ) {
+        if !still_refused {
+            self.on_non_refused(now);
+            return;
+        }
+        let was_active = self.armed_active_probe;
+        if still_need_active_probe {
+            if was_active {
+                self.current = self.current.saturating_mul(2).min(self.max);
+            }
+            self.armed_active_probe = true;
+            self.next_deadline = Some(now + self.current);
+        } else {
+            self.armed_active_probe = false;
+            self.next_deadline = Some(now + self.max);
+        }
+    }
+
+    /// Re-arms the `probe_max` fallback timer after a fallback wakeup.
+    // glue: fallback timer re-arm
+    pub fn on_fallback_fired(&mut self, now: tokio::time::Instant) {
+        self.armed_active_probe = false;
+        self.next_deadline = Some(now + self.max);
     }
 }
 
@@ -940,5 +1080,89 @@ mod tests {
         let _ = g.trigger_diff_refusal(251, 2);
         let _ = g.trigger_systable_refusal(SystableSource::Schema, "mysql", "user", 4, 6, "");
         assert_eq!(g.refusal_generation(), 1);
+    }
+
+    #[tokio::test]
+    async fn notified_recovered_enable_prevents_lost_wakeup() {
+        let g = UpgradeGuard::new();
+        let _ = g.trigger_systable_refusal(
+            SystableSource::SysVar,
+            "mysql",
+            "global_variables",
+            1,
+            6,
+            "",
+        );
+        let recovered = g.notified_recovered();
+        tokio::pin!(recovered);
+        recovered.as_mut().enable();
+        assert!(g.is_refused());
+
+        // Clear BEFORE polling `recovered`; because `.enable()` ran before clearing, it must
+        // wake up immediately instead of parking forever.
+        g.clear_systable_refusal(SystableSource::SysVar);
+        tokio::time::timeout(std::time::Duration::from_millis(100), recovered)
+            .await
+            .expect("enabled Notified must not miss recovery wakeup");
+    }
+
+    #[test]
+    fn refusal_backoff_retains_exponent_when_flapping_within_schema_lease() {
+        use std::time::Duration;
+
+        let lease = Duration::from_millis(80);
+        let mut backoff = RefusalBackoff::new(lease);
+        assert_eq!(backoff.current_backoff(), lease);
+
+        // Escalate backoff across two failed probes: 80ms -> 160ms -> 320ms.
+        let t0 = tokio::time::Instant::now();
+        backoff.on_refused(t0, true);
+        assert!(backoff.armed_active_probe());
+        assert_eq!(
+            backoff.next_deadline(),
+            Some(t0 + Duration::from_millis(80))
+        );
+
+        let t1 = t0 + Duration::from_millis(80);
+        backoff.on_probe_finished(t1, true, true);
+        assert_eq!(backoff.current_backoff(), Duration::from_millis(160));
+
+        let t2 = t1 + Duration::from_millis(160);
+        backoff.on_probe_finished(t2, true, true);
+        assert_eq!(backoff.current_backoff(), Duration::from_millis(320));
+
+        // Recover, then re-refuse within one schema_lease (20ms < 80ms): exponent must stay 320ms.
+        let t3 = t2 + Duration::from_millis(10);
+        backoff.on_non_refused(t3);
+        assert_eq!(backoff.next_deadline(), None);
+        assert_eq!(backoff.current_backoff(), Duration::from_millis(320));
+
+        let t4 = t3 + Duration::from_millis(20);
+        backoff.on_refused(t4, true);
+        assert_eq!(backoff.current_backoff(), Duration::from_millis(320));
+        assert_eq!(
+            backoff.next_deadline(),
+            Some(t4 + Duration::from_millis(320))
+        );
+
+        // Recover and stay healthy for >= schema_lease: exponent resets back to base (80ms).
+        let t5 = t4 + Duration::from_millis(50);
+        backoff.on_probe_finished(t5, false, false);
+        let t6 = t5 + Duration::from_millis(85);
+        backoff.on_non_refused(t6);
+        assert_eq!(backoff.current_backoff(), Duration::from_millis(80));
+        backoff.on_refused(t6, true);
+        assert_eq!(backoff.current_backoff(), Duration::from_millis(80));
+
+        // Non-probe refusal arms probe_max fallback timer and escalates immediately if active probe is added.
+        let mut fb = RefusalBackoff::new(Duration::from_millis(80));
+        let now = tokio::time::Instant::now();
+        fb.on_refused(now, false);
+        assert!(!fb.armed_active_probe());
+        assert_eq!(fb.next_deadline(), Some(now + Duration::from_secs(60)));
+        assert!(fb.needs_rearm(true));
+        fb.on_refused(now, true);
+        assert!(fb.armed_active_probe());
+        assert_eq!(fb.next_deadline(), Some(now + Duration::from_millis(80)));
     }
 }
