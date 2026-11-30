@@ -32,15 +32,18 @@ use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_server::buffered_read_conn::BufferedReadConn;
 use tidb_server::column::Info as ColumnInfo;
-use tidb_server::compress::{compress_payload, decompress_payload, normalize_zstd_level};
+use tidb_server::compress::{
+    ASYNC_OFFLOAD_THRESHOLD, compress_payload, decompress_payload, map_zstd_encoder_level,
+    normalize_zstd_level,
+};
 use tidb_server::conn::{
     ClientConn, CompressionStats, STATUS_COMPRESSION, STATUS_COMPRESSION_ALGORITHM,
     STATUS_COMPRESSION_LEVEL, init as init_conn_stats,
 };
 use tidb_server::driver::{IDriver, QueryCtx, QueryStmt, ResultSet};
 use tidb_server::packetio::{
-    DEFAULT_WRITER_SIZE, MAX_COMPRESSED_SIZE, MIN_COMPRESS_LENGTH, PacketIO, new_compressed_reader,
-    new_compressed_writer,
+    DEFAULT_WRITER_SIZE, MAX_COMPRESSED_SIZE, MIN_COMPRESS_LENGTH, PacketIO, is_eof_error,
+    is_unexpected_eof_error, new_compressed_reader, new_compressed_writer,
 };
 use tidb_server::server::{DEFAULT_CAPABILITY, Server};
 use tidb_server::session_mgr::ServerSessionManager;
@@ -1153,4 +1156,120 @@ async fn client_conn_handshake_and_queries_zlib_zstd_precedence_and_none() {
         ("ON", "zlib", "6"),
     )
     .await;
+}
+
+#[test]
+fn zstd_level_mapping_and_level22_small_payload_resource_bound() {
+    // Four bounded tiers matching Go klauspost/compress/zstd.EncoderLevelFromZstd:
+    // 0 -> default (3), 1..=2 -> 1, 3..=5 -> 3, 6..=9 -> 7, 10..=22 -> 11.
+    assert_eq!(map_zstd_encoder_level(0), 3);
+    assert_eq!(map_zstd_encoder_level(-1), 3);
+    assert_eq!(map_zstd_encoder_level(1), 1);
+    assert_eq!(map_zstd_encoder_level(2), 1);
+    assert_eq!(map_zstd_encoder_level(3), 3);
+    assert_eq!(map_zstd_encoder_level(5), 3);
+    assert_eq!(map_zstd_encoder_level(6), 7);
+    assert_eq!(map_zstd_encoder_level(9), 7);
+    assert_eq!(map_zstd_encoder_level(10), 11);
+    assert_eq!(map_zstd_encoder_level(22), 11);
+    assert_eq!(map_zstd_encoder_level(255), 11);
+
+    // Regression guard: `zstd::bulk::compress` with bounded level mapping must compress small
+    // packets at client level 22 in microseconds/single-digit ms (streaming Encoder without
+    // pledged_src_size took ~164 ms and allocated ~723 MB per call).
+    for &size in &[100usize, 2048] {
+        let payload = vec![b'x'; size];
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            let compressed = compress_payload(mysql::CompressionZstd, 22, &payload).unwrap();
+            let decoded = decompress_payload(mysql::CompressionZstd, &compressed, size).unwrap();
+            assert_eq!(decoded, payload);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "10x zstd level-22 compress+decompress of {size}B took {elapsed:?}; expected < 200ms"
+        );
+    }
+}
+
+#[tokio::test]
+async fn large_payload_async_offload_roundtrip_zlib_and_zstd_level22() {
+    let payload_len = ASYNC_OFFLOAD_THRESHOLD + 32 * 1024; // 96 KiB -> exercises spawn_blocking path
+    let body: Vec<u8> = (0..payload_len)
+        .map(|i| ((i * 31 + (i >> 7)) & 0xff) as u8)
+        .collect();
+
+    for &(alg, level) in &[(mysql::CompressionZlib, 0), (mysql::CompressionZstd, 22)] {
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let mut writer_pkt = PacketIO::new(BufferedReadConn::new(client_io));
+        if alg == mysql::CompressionZstd {
+            writer_pkt.set_zstd_level(level);
+        }
+        writer_pkt.set_compression_algorithm(alg).await;
+
+        let mut reader_pkt = PacketIO::new(BufferedReadConn::new(server_io));
+        reader_pkt.set_compression_algorithm(alg).await;
+
+        let mut wire = vec![0u8; 4 + body.len()];
+        wire[4..].copy_from_slice(&body);
+        let writer_task = tokio::spawn(async move {
+            writer_pkt.write_packet(&mut wire).await.unwrap();
+            writer_pkt.flush().await.unwrap();
+        });
+
+        let got = reader_pkt.read_packet().await.unwrap();
+        writer_task.await.unwrap();
+        assert_eq!(got, body);
+    }
+}
+
+#[tokio::test]
+async fn truncated_compressed_frame_body_matches_go_eof_semantics() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. 7-byte compressed header declaring compressed_length = 10, followed by 0 body bytes -> ERR_EOF
+    //    (matching Go `io.ReadFull(cr.r, cr.data)` returning `io.EOF`).
+    {
+        let (server_io, mut client_io) = tokio::io::duplex(1024);
+        let mut reader_pkt = PacketIO::new(BufferedReadConn::new(server_io));
+        reader_pkt
+            .set_compression_algorithm(mysql::CompressionZlib)
+            .await;
+
+        // compressed_length = 10, seq = 0, uncompressed_length = 0
+        client_io.write_all(&[10, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        drop(client_io);
+
+        let err = reader_pkt.read_packet().await.expect_err("expected EOF");
+        assert!(
+            is_eof_error(&err),
+            "expected ERR_EOF for 0-byte body after compressed header, got {err}"
+        );
+        assert!(!is_unexpected_eof_error(&err));
+    }
+
+    // 2. 7-byte compressed header declaring compressed_length = 10, followed by 3 body bytes -> ERR_UNEXPECTED_EOF.
+    {
+        let (server_io, mut client_io) = tokio::io::duplex(1024);
+        let mut reader_pkt = PacketIO::new(BufferedReadConn::new(server_io));
+        reader_pkt
+            .set_compression_algorithm(mysql::CompressionZlib)
+            .await;
+
+        client_io
+            .write_all(&[10, 0, 0, 0, 0, 0, 0, 1, 2, 3])
+            .await
+            .unwrap();
+        drop(client_io);
+
+        let err = reader_pkt
+            .read_packet()
+            .await
+            .expect_err("expected unexpected EOF");
+        assert!(
+            is_unexpected_eof_error(&err),
+            "expected ERR_UNEXPECTED_EOF for partial compressed body, got {err}"
+        );
+    }
 }

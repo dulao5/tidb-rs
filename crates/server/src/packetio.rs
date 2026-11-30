@@ -18,7 +18,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::buffered_read_conn::{BufferedReadConn, DynWrite};
 use crate::compress::{
-    DEFAULT_ZSTD_LEVEL, compress_payload, decompress_payload, validate_algorithm,
+    DEFAULT_ZSTD_LEVEL, compress_payload_async, decompress_payload_async, validate_algorithm,
 };
 use crate::err::{ErrInvalidSequence, ErrNetPacketTooLarge};
 
@@ -336,6 +336,7 @@ impl PacketIO {
             match cr.read(&mut buf[offset..], timeout, shutdown).await {
                 Ok(0) => {
                     empty_reads += 1;
+                    // go-exception: bounded DoS guard matching Go bufio.Reader maxConsecutiveEmptyReads=100; Go io.ReadFull keeps reading zero-length frames indefinitely
                     if empty_reads >= 100 {
                         return Err(errors::new("multiple Read calls return no data or error"));
                     }
@@ -653,8 +654,10 @@ impl CompressedWriter {
         validate_algorithm(self.compression_algorithm)?;
 
         let (uncompressed_length, payload) = if data.len() > MIN_COMPRESS_LENGTH {
-            let compressed = compress_payload(self.compression_algorithm, self.zstd_level, &data)?;
-            (data.len(), compressed)
+            let uncomp_len = data.len();
+            let compressed =
+                compress_payload_async(self.compression_algorithm, self.zstd_level, data).await?;
+            (uncomp_len, compressed)
         } else {
             (0usize, data)
         };
@@ -759,6 +762,7 @@ impl CompressedReader {
 
             let expected = self.compressed_sequence.load(Ordering::SeqCst);
             if compressed_sequence != expected {
+                // go-exception: Go passes `cr.compressedSequence` (*uint8 pointer) to `%d`, printing a memory address; print the dereferenced expected sequence byte instead
                 return Err(ErrInvalidSequence.gen_with_stack(
                     "invalid compressed sequence, received %d while expecting %d",
                     go_args!(compressed_sequence, expected),
@@ -776,12 +780,15 @@ impl CompressedReader {
                 .await
                 .map_err(io_err_to_tidb)?;
                 if !got_body {
-                    return Err(ERR_UNEXPECTED_EOF.share());
+                    // Match Go `io.ReadFull(cr.r, cr.data)`: 0 bytes read before EOF returns `io.EOF`
+                    // (1..compressed_length bytes read before EOF returns `ERR_UNEXPECTED_EOF` above).
+                    return Err(ERR_EOF.share());
                 }
             }
 
             let payload = if uncompressed_length > 0 {
-                decompress_payload(self.compression_algorithm, &raw, uncompressed_length)?
+                decompress_payload_async(self.compression_algorithm, raw, uncompressed_length)
+                    .await?
             } else {
                 raw
             };
