@@ -524,6 +524,9 @@ impl Domain {
         }
         self.last_revoked_gen.store(cur_gen, Ordering::Release);
         self.schema_validator.stop();
+        // Clear cached MDL check jobs on revoke so post-recovery wakeup can never replay
+        // stale pre-refusal jobs to etcd (no lease) before `refresh_mdl_check_table_info` runs.
+        *self.mdl_check_table_info.lock() = MdlCheckTableInfo::default();
         self.sessions_revoked_by_refusal
             .store(true, Ordering::Release);
         if let Some(info) = self.info_syncer() {
@@ -584,7 +587,6 @@ impl Domain {
             return;
         }
         self.sessions_recovered_notify.notify_waiters();
-        self.notify_mdl_check();
         tidb_base::log_info!("schema syncer restarted");
     }
 
@@ -650,7 +652,7 @@ impl Domain {
 
     /// Initializes `EnableMDL` from the snapshot meta `MetadataLock` key at `version` without
     /// writing meta when absent (read-only node invariant).
-    // glue: read-only EnableMDL initialization from snapshot mMetaDataLock during Domain::init
+    // go: InitMDLVariable L2 (read-only node reads snapshot MetadataLock without calling SetMetadataLock)
     async fn init_mdl_variable_at(&self, version: u64) -> Result<(), Error> {
         let m = self.get_snapshot_meta(version);
         let (mut enable, is_null, err) = m.get_metadata_lock().await;

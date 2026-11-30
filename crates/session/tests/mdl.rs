@@ -1,13 +1,10 @@
-//! Integration tests for D06.5 Part 2e `tidb-session` unstubbed MDL APIs:
-//! - `session::init_mdl_variable` (reads snapshot `mMetaDataLock` without writing; falls back
-//!   to `DefTiDBEnableMDL = true` with `"metadata lock is null"` WARN)
-//! - `session::report_metadata_locks` & `remove_lock_ddl_jobs` (long-blocking 1m INFO/DEBUG
-//!   logs, restricted-SQL exemption, version threshold `<` vs `>=`, and `R13` autocommit/`EXECUTE`
-//!   non-registration)
+//! Integration tests for D06.5 Part 2e `tidb-session` production MDL APIs:
+//! - `session::remove_lock_ddl_jobs_from_state` & `parse_job_table_ids` (long-blocking 1m
+//!   INFO/DEBUG logs, restricted-SQL exemption, version threshold `<` vs `>=`, and `R13`
+//!   autocommit/`EXECUTE` non-registration)
 //! - `SessionVars::live_mdl_slot()` synchronization across transaction start / cleanup.
 //!
-//! Runs in a dedicated integration binary because it installs a global `MemorySink` and mutates
-//! `EnableMDL`.
+//! Runs in a dedicated integration binary because it installs a global `MemorySink`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -18,7 +15,6 @@ use parking_lot::RwLock;
 use tidb_base::Error;
 use tidb_base::config::LogConfig;
 use tidb_base::mysql::{TypeLonglong, TypeVarchar};
-use tidb_infoschema::structure::new_structure;
 use tidb_kv::Context;
 use tidb_kv::error::ErrNotExist;
 use tidb_kv::key::Key;
@@ -33,11 +29,9 @@ use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
-use tidb_session::session::{init_mdl_variable, report_metadata_locks};
+use tidb_session::session::{parse_job_table_ids, remove_lock_ddl_jobs_from_state};
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
-use tidb_sessionctx::variable::tidb_defs::DefTiDBEnableMDL;
-use tidb_sessionctx::variable::tidb_vars::EnableMDL;
 use tidb_sessiontxn::sctx::{Oracle, TsFuture};
 use tidb_types::datum::new_int_datum;
 
@@ -210,11 +204,6 @@ impl ReadOnlyMetaStore {
             allow_read_only_txn: AtomicBool::new(false),
         })
     }
-
-    fn metadata_lock_key() -> Vec<u8> {
-        let s = new_structure(Arc::new(Snap(BTreeMap::new())), b"m");
-        s.encode_string_data_key(b"metadataLock")
-    }
 }
 
 struct Snap(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -359,7 +348,7 @@ fn sbtest_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
 }
 
 #[tokio::test]
-async fn init_mdl_variable_and_report_metadata_locks_end_to_end() {
+async fn remove_lock_ddl_jobs_from_state_and_live_mdl_slot_end_to_end() {
     let main_sink = MemorySink::new();
     let cfg = LogConfig {
         level: "debug".to_owned(),
@@ -376,38 +365,8 @@ async fn init_mdl_variable_and_report_metadata_locks_end_to_end() {
     )
     .unwrap();
 
-    // 1. init_mdl_variable: absent mMetaDataLock -> keeps DefTiDBEnableMDL (true), warns once, never writes.
+    // 1. Production `remove_lock_ddl_jobs_from_state` + long-blocking INFO/DEBUG logs + live_mdl_slot sync.
     let store = ReadOnlyMetaStore::new();
-    EnableMDL.store(false, Ordering::SeqCst);
-    init_mdl_variable(store.as_ref()).await.unwrap();
-    assert_eq!(EnableMDL.load(Ordering::SeqCst), DefTiDBEnableMDL);
-    assert_eq!(store.write_attempts.load(Ordering::SeqCst), 0);
-    let logs = String::from_utf8(main_sink.take()).unwrap();
-    assert!(
-        logs.contains("[WARN]") && logs.contains("[\"metadata lock is null\"]"),
-        "expected metadata lock is null warn, got:\n{logs}"
-    );
-
-    // 2. init_mdl_variable: mMetaDataLock = "0" -> EnableMDL = false; "1" -> EnableMDL = true (no warn).
-    store
-        .pairs
-        .write()
-        .insert(ReadOnlyMetaStore::metadata_lock_key(), b"0".to_vec());
-    init_mdl_variable(store.as_ref()).await.unwrap();
-    assert!(!EnableMDL.load(Ordering::SeqCst));
-    assert!(
-        String::from_utf8(main_sink.take()).unwrap().is_empty(),
-        "present mMetaDataLock must not emit null warning"
-    );
-
-    store
-        .pairs
-        .write()
-        .insert(ReadOnlyMetaStore::metadata_lock_key(), b"1".to_vec());
-    init_mdl_variable(store.as_ref()).await.unwrap();
-    assert!(EnableMDL.load(Ordering::SeqCst));
-
-    // 3. report_metadata_locks / remove_lock_ddl_jobs + long-blocking INFO / DEBUG logs + live_mdl_slot sync.
     store.allow_read_only_txn.store(true, Ordering::SeqCst);
     let mut s = Session::with_store(
         Dialect::MySQL,
@@ -450,10 +409,21 @@ async fn init_mdl_variable_and_report_metadata_locks_end_to_end() {
     ]
     .into_iter()
     .collect();
+    let parsed_job_ids = parse_job_table_ids(&job_ids);
+    let run_check = |sess: &Session, jobs: &mut HashMap<i64, i64>, print_log: bool| {
+        let state = sess.vars().live_mdl_slot().lock().clone();
+        remove_lock_ddl_jobs_from_state(
+            &state,
+            sess.vars().connection_id,
+            jobs,
+            &parsed_job_ids,
+            print_log,
+        );
+    };
 
-    // 3a. > 1m & print_log = true -> INFO log, removes overlapping job 1 (5 < 6), keeps job 2 (5 < 5 false) & job 3 (non-overlapping).
+    // 1a. > 1m & print_log = true -> INFO log, removes overlapping job 1 (5 < 6), keeps job 2 (5 < 5 false) & job 3 (non-overlapping).
     let mut jobs = base_jobs.clone();
-    report_metadata_locks(s.vars(), &mut jobs, &job_ids, true);
+    run_check(&s, &mut jobs, true);
     assert_eq!(
         jobs,
         HashMap::from([(2, 5), (3, 6)]),
@@ -470,9 +440,9 @@ async fn init_mdl_variable_and_report_metadata_locks_end_to_end() {
         "expected INFO blocking DDL log, got:\n{info_logs}"
     );
 
-    // 3b. > 1m & print_log = false -> DEBUG log.
+    // 1b. > 1m & print_log = false -> DEBUG log.
     let mut jobs = base_jobs.clone();
-    report_metadata_locks(s.vars(), &mut jobs, &job_ids, false);
+    run_check(&s, &mut jobs, false);
     assert_eq!(jobs, HashMap::from([(2, 5), (3, 6)]));
     let debug_logs = String::from_utf8(main_sink.take()).unwrap();
     assert!(
@@ -482,10 +452,11 @@ async fn init_mdl_variable_and_report_metadata_locks_end_to_end() {
         "expected DEBUG log when print_log=false, got:\n{debug_logs}"
     );
 
-    // 3c. <= 1m & print_log = true -> DEBUG log.
+    // 1c. <= 1m & print_log = true -> DEBUG log.
     s.vars_mut().state.txn_ctx.create_time = Some(SystemTime::now() - Duration::from_secs(10));
+    s.vars().sync_live_mdl();
     let mut jobs = base_jobs.clone();
-    report_metadata_locks(s.vars(), &mut jobs, &job_ids, true);
+    run_check(&s, &mut jobs, true);
     assert_eq!(jobs, HashMap::from([(2, 5), (3, 6)]));
     let short_logs = String::from_utf8(main_sink.take()).unwrap();
     assert!(
@@ -495,14 +466,16 @@ async fn init_mdl_variable_and_report_metadata_locks_end_to_end() {
         "expected DEBUG log when elapsed <= 1m, got:\n{short_logs}"
     );
 
-    // 3d. in_restricted_sql exempts job filtering completely.
+    // 1d. in_restricted_sql exempts job filtering completely.
     s.vars_mut().in_restricted_sql = true;
+    s.vars().sync_live_mdl();
     let mut jobs = base_jobs.clone();
-    report_metadata_locks(s.vars(), &mut jobs, &job_ids, true);
+    run_check(&s, &mut jobs, true);
     assert_eq!(jobs, base_jobs);
     s.vars_mut().in_restricted_sql = false;
+    s.vars().sync_live_mdl();
 
-    // 3e. cleanup_txn_ctx clears related_table_for_mdl and live_mdl_slot immediately.
+    // 1e. cleanup_txn_ctx clears related_table_for_mdl and live_mdl_slot immediately.
     s.vars_mut().cleanup_txn_ctx();
     assert!(
         s.vars()
@@ -512,10 +485,10 @@ async fn init_mdl_variable_and_report_metadata_locks_end_to_end() {
             .is_none()
     );
     let mut jobs = base_jobs.clone();
-    report_metadata_locks(s.vars(), &mut jobs, &job_ids, true);
+    run_check(&s, &mut jobs, true);
     assert_eq!(jobs, base_jobs);
 
-    // 4. R13 preservation: autocommit SELECT and PREPARE + EXECUTE do not hold MDL locks across report_metadata_locks.
+    // 2. R13 preservation: autocommit SELECT and PREPARE + EXECUTE do not hold MDL locks.
     let parsed = parse(
         "SELECT c FROM sbtest1 WHERE id = 1",
         &ParseOptions::default(),
@@ -568,6 +541,7 @@ async fn init_mdl_variable_and_report_metadata_locks_end_to_end() {
         "R13: EXECUTE must not register MDL locks"
     );
     let mut jobs = base_jobs.clone();
-    report_metadata_locks(s.vars(), &mut jobs, &job_ids, true);
+    run_check(&s, &mut jobs, true);
     assert_eq!(jobs, base_jobs);
+    assert_eq!(store.write_attempts.load(Ordering::SeqCst), 0);
 }

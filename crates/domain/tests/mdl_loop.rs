@@ -1185,6 +1185,20 @@ async fn mdl_check_loop_skips_update_while_refused_and_resumes_after_recovery() 
     wait_until(|| domain.min_job_id_refresher().get_curr_min_job_id() == 5).await;
 
     // 1. Trigger L4 SysVar refusal and wait until syncer/info sessions are revoked.
+    // Seed a pre-refusal MDL job (99) before revoking and verify revoke clears `mdl_check_table_info`
+    // so post-recovery wakeup cannot replay stale pre-refusal jobs to etcd without a lease.
+    store.set_snapshot(build_pairs(
+        9,
+        Some(b"1"),
+        true,
+        true,
+        &[5],
+        &[(99, 9, "100")],
+        std::slice::from_ref(&diff9),
+    ));
+    domain.refresh_mdl_check_table_info().await;
+    assert!(domain.mdl_check_table_info().jobs_ver_map.contains_key(&99));
+
     guard.trigger_systable_refusal(
         SystableSource::SysVar,
         "mysql",
@@ -1194,8 +1208,13 @@ async fn mdl_check_loop_skips_update_while_refused_and_resumes_after_recovery() 
         "injected sysvar mismatch",
     );
     wait_until(|| domain.is_sessions_revoked_by_refusal()).await;
+    assert!(
+        domain.mdl_check_table_info().jobs_ver_map.is_empty(),
+        "revoke_sessions_for_refusal must clear cached mdl_check_table_info"
+    );
 
-    // Advance schema to v10 with an unblocked MDL job while refused; mdl_check_loop MUST NOT report it.
+    // Advance schema to v10 with ONLY job 6 (job 99 finished while deregistered); mdl_check_loop
+    // MUST NOT report anything while refused and MUST NOT replay stale job 99 on recovery.
     store.set_snapshot(build_pairs(
         10,
         Some(b"1"),
@@ -1206,7 +1225,6 @@ async fn mdl_check_loop_skips_update_while_refused_and_resumes_after_recovery() 
         &[diff9.clone(), diff10.clone()],
     ));
     domain.reload().await.unwrap();
-    domain.refresh_mdl_check_table_info().await;
     domain.notify_mdl_check();
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
@@ -1215,7 +1233,8 @@ async fn mdl_check_loop_skips_update_while_refused_and_resumes_after_recovery() 
         syncer.job_updates()
     );
 
-    // Clear SysVar refusal -> sessions recover and mdl_check_loop resumes reporting job 6.
+    // Clear SysVar refusal -> sessions recover, load_schema_in_loop reloads & refreshes MDL,
+    // and mdl_check_loop reports ONLY current job 6 (never stale pre-refusal job 99).
     guard.clear_systable_refusal(SystableSource::SysVar);
     wait_until(|| {
         !domain.is_sessions_revoked_by_refusal() && syncer.job_updates() == vec![(6, 10)]
