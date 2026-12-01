@@ -293,6 +293,8 @@ fn get_index_row_count_for_stats_v2(
                         total_count += 1.0;
                         continue;
                     }
+                    // Upstream Go v8.5.8 bug kept (#644): row_count_index.go:275 assigns `=` instead
+                    // of `+=`, overwriting any totalCount accumulated from earlier indexRanges.
                     total_count = idx.histogram.null_count as f64;
                     continue;
                 }
@@ -668,7 +670,9 @@ fn exp_backoff_estimation(
                 found_stats = true;
                 match get_row_count_by_index_ranges(sctx, coll, sub_idx_id, &tmp_ran, &[]) {
                     Ok(_) => {
-                        // Exact match with Go row_count_index.go:589-595 (breaks before computing selectivity).
+                        // Upstream Go v8.5.8 bug kept (#644): row_count_index.go:589-595 executes
+                        // `if err == nil { break }` before `selectivity = count / float64(realtimeCnt)`,
+                        // leaving selectivity = 0.0 on a successful fallback lookup.
                         last_err = None;
                         break;
                     }

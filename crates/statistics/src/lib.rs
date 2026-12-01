@@ -42,4 +42,8 @@ const _: () = {
     assert_send_sync::<HistColl>();
     assert_send_sync::<Column>();
     assert_send_sync::<Index>();
+    assert_send_sync::<Histogram>();
+    assert_send_sync::<cmsketch::TopN>();
+    assert_send_sync::<cmsketch::CMSketch>();
+    assert_send_sync::<fmsketch::FMSketch>();
 };

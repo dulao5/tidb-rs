@@ -8,10 +8,11 @@
 //! tidb-rs: they are counted per block and must not disagree otherwise (spec D10.6 §6). The
 //! conditions that build ranges compare against Go since VS1-25 (D10.4).
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use protobuf::Message as _;
 use serde_json::{Value, json};
@@ -36,6 +37,7 @@ use tidb_planner::util::fixcontrol::Fix47400;
 use tidb_planner::util::path::AccessPath;
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::ranger::types::Range;
+use tidb_sessionctx::stmtctx::{StatementContext, UsedStatsInfoForTable};
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_statistics::cmsketch::{
     CMSketch, TopN, TopNMeta, cm_sketch_and_top_n_from_proto, decode_cm_sketch,
@@ -1634,7 +1636,11 @@ fn build_real_index(spec: &Value) -> Arc<Index> {
     idx.top_n = top_n;
     idx.cm_sketch = cm.map(Arc::new);
     idx.stats_ver = i(&spec["ver"]);
-    idx.stats_loaded_status = new_stats_full_load_status();
+    idx.stats_loaded_status = if spec["evicted"].as_bool().unwrap_or(false) {
+        new_stats_all_evicted_status()
+    } else {
+        new_stats_full_load_status()
+    };
     idx.info = Some(Arc::new(IndexInfo {
         id,
         name: CIStr::new(&format!("idx{id}")),
@@ -1646,6 +1652,24 @@ fn build_real_index(spec: &Value) -> Arc<Index> {
     Arc::new(idx)
 }
 
+fn used_stats_summary(sc: &StatementContext) -> (usize, String, String) {
+    let cnt = sc.recorded_stats_load_status_cnt();
+    let Some(used) = sc.get_used_stats_info(false) else {
+        return (cnt, String::new(), String::new());
+    };
+    let Some(info) = used.get_used_info(100) else {
+        return (cnt, String::new(), String::new());
+    };
+    let guard = info.lock().unwrap();
+    let mut buf = Vec::new();
+    guard.write_to_slow_log(&mut buf);
+    (
+        cnt,
+        guard.format_for_explain(),
+        String::from_utf8(buf).unwrap(),
+    )
+}
+
 fn real_col_rc_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
     let spec = &p[0];
     let rc = i(&p[1]);
@@ -1655,11 +1679,45 @@ fn real_col_rc_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
     let eq_datum = datum(&p[7]);
     let col_id = i(&spec["id"]);
     let col_uid = i(&spec["uid"]);
+    let omit_col = spec["omitCol"].as_bool().unwrap_or(false);
+    let pre_seed = spec["preSeed"].as_bool().unwrap_or(false);
+    let has_analyzed = spec["hasAnalyzed"].as_bool().unwrap_or(false);
 
     let col = build_real_column(spec);
     let mut coll = new_hist_coll(100, true, rc, mc, 1, 0);
-    coll.set_col(col_uid, col);
+    if !omit_col {
+        coll.set_col(col_uid, Arc::clone(&col));
+    }
     coll.unique_id2_col_info_id.insert(col_uid, col_id);
+
+    if pre_seed {
+        let mut em = new_col_and_index_existence_map_without_size();
+        if has_analyzed {
+            em.insert_col(col_id, true);
+        }
+        let col_info = col.info.as_ref().map(Arc::clone);
+        ctx.vars
+            .stmt_ctx()
+            .get_used_stats_info(true)
+            .unwrap()
+            .record_used_info(
+                100,
+                Arc::new(Mutex::new(UsedStatsInfoForTable {
+                    name: "t1".to_string(),
+                    version: 42,
+                    realtime_count: rc,
+                    modify_count: mc,
+                    tbl_info: Some(Arc::new(TableInfo {
+                        id: 100,
+                        name: CIStr::new("t1"),
+                        columns: col_info.map(|c| vec![c]),
+                        ..TableInfo::default()
+                    })),
+                    col_and_idx_status: Some(Arc::new(em) as Arc<dyn Any + Send + Sync>),
+                    ..UsedStatsInfoForTable::default()
+                })),
+            );
+    }
 
     let r = if pk_is_handle {
         card::get_row_count_by_int_column_ranges(ctx, &coll, col_uid, &rs)?
@@ -1671,8 +1729,8 @@ fn real_col_rc_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
         ..Default::default()
     };
     let eq_res = card::column_equal_row_count(ctx, &tbl, &eq_datum, col_uid)?;
-    let used_cnt = ctx.vars.stmt_ctx().recorded_stats_load_status_cnt();
-    Ok(json!([fo(r), fo(eq_res), used_cnt]))
+    let (used_cnt, explain_fmt, slow_log) = used_stats_summary(ctx.vars.stmt_ctx());
+    Ok(json!([fo(r), fo(eq_res), used_cnt, explain_fmt, slow_log]))
 }
 
 fn real_idx_rc_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
@@ -1684,22 +1742,61 @@ fn real_idx_rc_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
 
     let idx_id = i(&idx_spec["id"]);
     let cids: Vec<i64> = arr(&idx_spec["cids"]).iter().map(i).collect();
+    let omit_idx = idx_spec["omitIdx"].as_bool().unwrap_or(false);
+    let pre_seed = idx_spec["preSeed"].as_bool().unwrap_or(false);
+    let has_analyzed = idx_spec["hasAnalyzed"].as_bool().unwrap_or(false);
     let idx = build_real_index(idx_spec);
     let mut coll = new_hist_coll(100, true, rc, mc, col_specs.len(), 1);
-    coll.set_idx(idx_id, idx);
+    if !omit_idx {
+        coll.set_idx(idx_id, Arc::clone(&idx));
+    }
     coll.idx2_col_unique_ids.insert(idx_id, cids.clone());
     if !cids.is_empty() {
         coll.col_unique_id2_idx_ids.insert(cids[0], vec![idx_id]);
     }
+    let mut tbl_cols = Vec::new();
     for cs in col_specs {
         let cid = i(&cs["id"]);
         let uid = i(&cs["uid"]);
         let c = build_real_column(cs);
+        if let Some(ci) = c.info.as_ref() {
+            tbl_cols.push(Arc::clone(ci));
+        }
         coll.set_col(uid, c);
         coll.unique_id2_col_info_id.insert(uid, cid);
     }
+    if pre_seed {
+        let mut em = new_col_and_index_existence_map_without_size();
+        if has_analyzed {
+            em.insert_index(idx_id, true);
+        }
+        let idx_info = idx.info.as_ref().map(Arc::clone);
+        ctx.vars
+            .stmt_ctx()
+            .get_used_stats_info(true)
+            .unwrap()
+            .record_used_info(
+                100,
+                Arc::new(Mutex::new(UsedStatsInfoForTable {
+                    name: "t1".to_string(),
+                    version: 42,
+                    realtime_count: rc,
+                    modify_count: mc,
+                    tbl_info: Some(Arc::new(TableInfo {
+                        id: 100,
+                        name: CIStr::new("t1"),
+                        columns: Some(tbl_cols),
+                        indices: idx_info.map(|ii| vec![ii]),
+                        ..TableInfo::default()
+                    })),
+                    col_and_idx_status: Some(Arc::new(em) as Arc<dyn Any + Send + Sync>),
+                    ..UsedStatsInfoForTable::default()
+                })),
+            );
+    }
     let r = card::get_row_count_by_index_ranges(ctx, &coll, idx_id, &rs, &[])?;
-    Ok(fo(r))
+    let (used_cnt, explain_fmt, slow_log) = used_stats_summary(ctx.vars.stmt_ctx());
+    Ok(json!([fo(r), used_cnt, explain_fmt, slow_log]))
 }
 
 fn filter_sel_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Value {

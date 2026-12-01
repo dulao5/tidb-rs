@@ -1483,7 +1483,7 @@ impl StatementContext {
     }
 
     /// RecordedStatsLoadStatusCnt returns the total number of recorded column/index stats status, which is not full loaded.
-    // go: StatementContext.RecordedStatsLoadStatusCnt L1
+    // go: StatementContext.RecordedStatsLoadStatusCnt L2 (UsedStatsInfo stores non-nullable Arc<Mutex<UsedStatsInfoForTable>> in Mutex<BTreeMap> instead of Go sync.Map of nullable *UsedStatsInfoForTable)
     pub fn recorded_stats_load_status_cnt(&self) -> usize {
         let Some(all_status) = self.get_used_stats_info(false) else {
             return 0;
@@ -1514,6 +1514,7 @@ pub struct UsedStatsInfoForTable {
     /// Un-FullLoad index stats statuses keyed by index ID.
     pub index_stats_load_status: BTreeMap<i64, String>,
     /// Type-erased `statistics.ColAndIdxExistenceMap` (Go `any`).
+    /// Callers should pass `Arc<ColAndIdxExistenceMap>` coerced to `Arc<dyn Any + Send + Sync>`.
     pub col_and_idx_status: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -1657,6 +1658,10 @@ impl UsedStatsInfoForTable {
 
 /// UsedStatsInfo is a map for recording the used stats during query.
 /// The key is the table ID, and the value is the used stats info for the table.
+///
+/// L2: replaces Go's `sync.Map` of nullable `*UsedStatsInfoForTable` with
+/// `Mutex<BTreeMap<i64, Arc<Mutex<UsedStatsInfoForTable>>>>`; `keys`/`values` iterate in
+/// ascending `table_id` order (`M-MAPORDER`, callers do not depend on Go's randomized order).
 #[derive(Debug, Default)]
 pub struct UsedStatsInfo {
     store: Mutex<BTreeMap<i64, Arc<Mutex<UsedStatsInfoForTable>>>>,
@@ -1676,13 +1681,13 @@ impl UsedStatsInfo {
     }
 
     /// Keys returns all the table IDs for the used stats info.
-    // go: UsedStatsInfo.Keys L1
+    // go: UsedStatsInfo.Keys L1 [M-MAPORDER]
     pub fn keys(&self) -> Vec<i64> {
         lock(&self.store).keys().copied().collect()
     }
 
     /// Values returns all the used stats info for the table.
-    // go: UsedStatsInfo.Values L1
+    // go: UsedStatsInfo.Values L1 [M-MAPORDER]
     pub fn values(&self) -> Vec<Arc<Mutex<UsedStatsInfoForTable>>> {
         lock(&self.store).values().cloned().collect()
     }

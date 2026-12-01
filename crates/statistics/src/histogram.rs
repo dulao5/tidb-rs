@@ -911,6 +911,7 @@ pub(crate) fn madd(z: f64, x: f64, y: f64) -> f64 {
     #[cfg(any(
         target_arch = "aarch64",
         all(target_arch = "powerpc64", target_endian = "little"),
+        target_arch = "s390x",
         target_arch = "riscv64",
         target_arch = "loongarch64"
     ))]
@@ -920,6 +921,7 @@ pub(crate) fn madd(z: f64, x: f64, y: f64) -> f64 {
     #[cfg(not(any(
         target_arch = "aarch64",
         all(target_arch = "powerpc64", target_endian = "little"),
+        target_arch = "s390x",
         target_arch = "riscv64",
         target_arch = "loongarch64"
     )))]
