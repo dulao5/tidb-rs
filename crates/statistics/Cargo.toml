@@ -10,6 +10,10 @@ publish.workspace = true
 [dependencies]
 # Errors (M-ERR), boundary stubs, Go math / conv (M-F2I), mysql constants.
 tidb-base = { workspace = true }
+# Prometheus metrics for stats cache, healthy gauges, and delta load histogram (D14.1, rank 0).
+tidb-metrics = { workspace = true }
+# System memory total and analyze memory tracker (D15.1, rank 1).
+tidb-memory = { workspace = true }
 # FieldType, charset names (D02.3).
 tidb-parser = { workspace = true }
 # Datum, types.Context, Time / Duration, MyDecimal (D01).
@@ -28,10 +32,23 @@ tidb-tablecodec = { workspace = true }
 tidb-expression = { workspace = true }
 # SessionVars / StatementContext read by ColumnStatsIsInvalid / IndexStatsIsInvalid / OutOfRangeRowCount.
 tidb-sessionctx = { workspace = true }
+# InfoSchemaV2 / TableRef / TableItemOut / autoid.IsMemSchemaID (D06.3, rank 9).
+tidb-infoschema = { workspace = true }
 # tipb.CMSketch / CMSketchTopN / FMSketch / Histogram / Bucket.
 tipb = { workspace = true }
 # protobuf::Message::parse_from_bytes (DecodeCMSketch, DecodeFMSketch).
 protobuf = { workspace = true }
+# Inverted async StatsStorageReader trait (D11.2).
+async-trait = { workspace = true }
+# Concurrent bounded paging for InitStats.
+futures = { workspace = true }
+# JSON decoding for mysql.stats_extended.column_ids.
+serde_json = { workspace = true }
+# Bounded concurrency semaphores and cooperative yields for ControlRuntime-friendly bootstrap.
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true
