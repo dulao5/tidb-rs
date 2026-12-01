@@ -2411,15 +2411,18 @@ fn build_poc_read_options(
     }
     let mut match_store_labels = Vec::new();
     let replica_read = if rr == o::ReplicaReadClosestAdaptive {
-        // PoC has no row/response-size estimation; per parity §3.1.4 item 2, route
-        // `closest-adaptive` to leader.
+        // Intentional go-gap (specs/D07.1-store/client-go-parity.md §3.1.4 item 2): PoC has no
+        // row/response-size estimation and routes `closest-adaptive` to leader instead of Go's
+        // unlabeled `Mixed` (routing-only difference; identical query results).
         o::ReplicaReadLeader
     } else {
         if rr.is_closest_read() {
             if zone.is_empty() || zone == tidb_kv::kv::GlobalReplicaScope {
-                tidb_base::log_warn!(
-                    "tidb can't read closest replicas due to it haven't zone label"
-                );
+                if vars.take_missing_closest_zone_warn() {
+                    tidb_base::log_warn!(
+                        "tidb can't read closest replicas due to it haven't zone label"
+                    );
+                }
             } else {
                 match_store_labels.push(tidb_kv::copr::StoreLabel {
                     key: "zone".to_owned(),
@@ -4759,19 +4762,33 @@ mod fence_tests {
             }]
         );
 
-        // Missing zone label (`"global"`) still uses ReplicaReadClosest with empty labels
-        // (and logs the Go warning).
+        // Missing zone label (`"global"`) still uses ReplicaReadClosest with empty labels,
+        // and emits the missing-zone warning once per session without spamming on repeat reads.
         let closest_no_zone =
             build_poc_read_options(&vars, tidb_kv::kv::GlobalReplicaScope).unwrap();
         assert_eq!(closest_no_zone.replica_read, o::ReplicaReadClosest);
         assert!(closest_no_zone.match_store_labels.is_empty());
+        assert!(!vars.take_missing_closest_zone_warn());
+        let closest_no_zone_again =
+            build_poc_read_options(&vars, tidb_kv::kv::GlobalReplicaScope).unwrap();
+        assert_eq!(closest_no_zone_again.replica_read, o::ReplicaReadClosest);
+        assert!(!vars.take_missing_closest_zone_warn());
 
-        // `closest-adaptive` routes to leader when no size estimator exists (parity §3.1.4).
+        // Switching away from closest-replicas re-arms the one-shot warning; `closest-adaptive`
+        // routes to leader when no size estimator exists (intentional go-gap vs Go's unlabeled
+        // Mixed; parity §3.1.4 item 2).
         vars.set_system_var("tidb_replica_read", "closest-adaptive")
             .unwrap();
         let adaptive = build_poc_read_options(&vars, "z2").unwrap();
         assert_eq!(adaptive.replica_read, o::ReplicaReadLeader);
         assert!(adaptive.match_store_labels.is_empty());
+
+        vars.set_system_var("tidb_replica_read", "closest-replicas")
+            .unwrap();
+        let closest_rearmed =
+            build_poc_read_options(&vars, tidb_kv::kv::GlobalReplicaScope).unwrap();
+        assert_eq!(closest_rearmed.replica_read, o::ReplicaReadClosest);
+        assert!(!vars.take_missing_closest_zone_warn());
 
         // Relaxed global `'learner'` still connects, and reads reject explicitly with `1235`.
         vars.set_system_var_with_relaxed_validation("tidb_replica_read", "learner")

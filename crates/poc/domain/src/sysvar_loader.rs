@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use etcd_client::{Client as EtcdClient, ConnectOptions};
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use poc_kv::{KvClient, ReadOptions};
@@ -728,19 +727,9 @@ async fn watch_once(
     stop: &mut tokio::sync::watch::Receiver<bool>,
     backoff: &mut Duration,
 ) -> crate::Result<WatchEnd> {
-    let mut etcd = tokio::time::timeout(
-        ETCD_OP_TIMEOUT,
-        EtcdClient::connect(
-            pd_endpoints,
-            Some(
-                ConnectOptions::new()
-                    .with_connect_timeout(ETCD_OP_TIMEOUT)
-                    .with_keep_alive(Duration::from_secs(10), Duration::from_secs(5)),
-            ),
-        ),
-    )
-    .await
-    .map_err(|_| crate::Error::Timeout)??;
+    let mut etcd =
+        tidb_store::etcd::connect_etcd_with_global_config(pd_endpoints, ETCD_OP_TIMEOUT, None)
+            .await?;
     let (_watcher, mut stream) =
         tokio::time::timeout(ETCD_OP_TIMEOUT, etcd.watch(SYS_VAR_CACHE_KEY, None))
             .await

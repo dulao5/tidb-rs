@@ -13,7 +13,6 @@ use std::time::Instant;
 use etcd_client::Client as EtcdClient;
 use etcd_client::Compare;
 use etcd_client::CompareOp;
-use etcd_client::ConnectOptions;
 use etcd_client::PutOptions;
 use etcd_client::Txn;
 use etcd_client::TxnOp;
@@ -378,13 +377,10 @@ impl SchemaSync {
         let handle = ctrl_handle.clone();
         ctrl_handle
             .spawn(async move {
-                let etcd = EtcdClient::connect(
+                let etcd = tidb_store::etcd::connect_etcd_with_global_config(
                     &cfg.pd_endpoints,
-                    Some(
-                        ConnectOptions::new()
-                            .with_connect_timeout(Duration::from_secs(5))
-                            .with_keep_alive(Duration::from_secs(10), Duration::from_secs(5)),
-                    ),
+                    Duration::from_secs(5),
+                    None,
                 )
                 .await?;
                 let etcd_backend = Arc::new(

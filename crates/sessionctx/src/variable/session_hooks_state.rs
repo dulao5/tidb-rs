@@ -346,6 +346,9 @@ pub(super) fn ss_tidb_replica_read(s: &mut SessionVars, val: &str) -> Result<(),
     } else if eq(val, "prefer-leader") {
         s.set_replica_read(ReplicaReadPreferLeader);
     }
+    if !ReplicaReadType(s.fields.replica_read).is_closest_read() {
+        s.reset_missing_closest_zone_warn();
+    }
     Ok(())
 }
 

@@ -289,15 +289,43 @@ impl ResolvesServerCert for ReloadingClusterCertResolver {
     }
 }
 
+/// Server certificate resolver for CA-only cluster TLS (`cluster-ssl-ca` set without
+/// `cluster-ssl-cert`/`cluster-ssl-key`): keeps the status listener strictly on TLS (never
+/// downgrading to plaintext HTTP) and rejects TLS handshakes until a server certificate and key
+/// are configured, matching Go `tls.Listen` with empty `tls.Config.Certificates`
+/// (`pkg/server/http_status.go:104-115`).
+#[derive(Debug)]
+struct NoClusterCertResolver;
+
+impl ResolvesServerCert for NoClusterCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        None
+    }
+}
+
 /// Builds the status-port cluster TLS configuration from `[security]`, matching Go
 /// `ClusterSecurity().ToTLSConfig()` + `Server.SetCNChecker()`
 /// (`pkg/server/http_status.go:104-115, 550-567`).
 ///
-/// Returns `Ok(None)` when `security.cluster-ssl-ca` is empty (cluster TLS disabled).
+/// Returns `Ok(None)` only when `security.cluster-ssl-ca` is empty (cluster TLS disabled).
+/// When `cluster-ssl-ca` is set without `cluster-ssl-cert`/`cluster-ssl-key`, outbound clients
+/// may still use CA-only TLS while the status port remains on TLS with [`NoClusterCertResolver`]
+/// so it never falls back to plaintext HTTP.
 pub fn build_cluster_tls_config(
     security: &tidb_base::config::Security,
 ) -> Result<Option<Arc<rustls::ServerConfig>>, String> {
-    if security.cluster_ssl_ca.is_empty() {
+    let ca_empty = security.cluster_ssl_ca.is_empty();
+    let cert_empty = security.cluster_ssl_cert.is_empty();
+    let key_empty = security.cluster_ssl_key.is_empty();
+    let verify_cn = security.cluster_verify_cn.as_deref().unwrap_or(&[]);
+
+    if ca_empty {
+        if !cert_empty || !key_empty {
+            return Err(
+                "cluster-ssl-ca must be set when cluster-ssl-cert or cluster-ssl-key is configured"
+                    .to_owned(),
+            );
+        }
         return Ok(None);
     }
 
@@ -317,24 +345,40 @@ pub fn build_cluster_tls_config(
         return Err("failed to append ca certs".to_owned());
     }
 
-    // go-exception: Go `client-go/config/security.go:84-103` leaves `Certificates`/`GetCertificate`
-    // unset when `cluster-ssl-ca` is set without `cluster-ssl-cert`/`cluster-ssl-key`, so Go starts
-    // the TLS listener and fails every handshake; `tidb-rs` fails fast at startup instead.
-    if security.cluster_ssl_cert.is_empty() || security.cluster_ssl_key.is_empty() {
-        return Err(
-            "cluster-ssl-cert and cluster-ssl-key must be set when cluster-ssl-ca is configured"
-                .to_owned(),
-        );
-    }
-
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cert_resolver = Arc::new(ReloadingClusterCertResolver {
-        cert_path: PathBuf::from(&security.cluster_ssl_cert),
-        key_path: PathBuf::from(&security.cluster_ssl_key),
-        provider: Arc::clone(&provider),
-    });
-    // Pre-validate certificate/key loading at startup (Go `client-go/config/security.go:93-96`).
-    cert_resolver.load()?;
+    let cert_resolver: Arc<dyn ResolvesServerCert> = match (cert_empty, key_empty) {
+        (true, true) => {
+            if !verify_cn.is_empty() {
+                return Err(
+                    "cluster-ssl-cert and cluster-ssl-key must be set when cluster-verify-cn is configured"
+                        .to_owned(),
+                );
+            }
+            // Match Go `pkg/server/http_status.go:104-115`: once `cluster-ssl-ca` is set, the
+            // status port never downgrades to plaintext HTTP; without a server cert/key, TLS
+            // handshakes are rejected while outbound CA-only cluster TLS continues to work.
+            tidb_base::log_error!(
+                "cluster-ssl-ca is configured without cluster-ssl-cert and cluster-ssl-key; status port stays on TLS and will reject handshakes until both are set",
+            );
+            Arc::new(NoClusterCertResolver)
+        }
+        (false, false) => {
+            let resolver = Arc::new(ReloadingClusterCertResolver {
+                cert_path: PathBuf::from(&security.cluster_ssl_cert),
+                key_path: PathBuf::from(&security.cluster_ssl_key),
+                provider: Arc::clone(&provider),
+            });
+            // Pre-validate certificate/key loading at startup (Go `client-go/config/security.go:93-96`).
+            resolver.load()?;
+            resolver
+        }
+        _ => {
+            return Err(
+                "cluster-ssl-cert and cluster-ssl-key must both be set when configuring cluster server TLS"
+                    .to_owned(),
+            );
+        }
+    };
 
     // Go `ClusterSecurity().ToTLSConfig()` never applies `security.min-tls-version` to the status
     // port; keep the default TLS 1.2 + TLS 1.3 protocol versions here.
@@ -342,7 +386,6 @@ pub fn build_cluster_tls_config(
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| format!("configure cluster TLS protocol versions failed: {e}"))?;
 
-    let verify_cn = security.cluster_verify_cn.as_deref().unwrap_or(&[]);
     let builder_with_auth = if !verify_cn.is_empty() {
         let allowed_cns: HashSet<String> = verify_cn.iter().map(|s| s.trim().to_owned()).collect();
         let inner =
@@ -2133,14 +2176,73 @@ pub(crate) mod tests {
         assert!(build_cluster_tls_config(&sec).is_err());
 
         let pki = make_cluster_test_pki("validate", "tidb-client");
+        // CA-only outbound TLS (no server cert/key and no cluster-verify-cn) keeps the status
+        // port on TLS (rejecting handshakes, never falling back to plaintext HTTP).
         sec.cluster_ssl_ca = pki.ca_path.clone();
         sec.cluster_ssl_cert.clear();
         sec.cluster_ssl_key.clear();
+        sec.cluster_verify_cn = None;
+        assert!(build_cluster_tls_config(&sec).unwrap().is_some());
+
+        // cluster-verify-cn without server cert/key must fail.
+        sec.cluster_verify_cn = Some(vec!["tidb-client".to_owned()]);
+        assert!(build_cluster_tls_config(&sec).is_err());
+        sec.cluster_verify_cn = None;
+
+        // Partial cert/key or cert/key without CA must fail.
+        sec.cluster_ssl_cert = pki.server_cert_path.clone();
+        assert!(build_cluster_tls_config(&sec).is_err());
+        sec.cluster_ssl_cert.clear();
+        sec.cluster_ssl_key = pki.server_key_path.clone();
+        assert!(build_cluster_tls_config(&sec).is_err());
+        sec.cluster_ssl_ca.clear();
+        sec.cluster_ssl_cert = pki.server_cert_path.clone();
         assert!(build_cluster_tls_config(&sec).is_err());
 
+        sec.cluster_ssl_ca = pki.ca_path.clone();
         sec.cluster_ssl_cert = pki.server_cert_path.clone();
         sec.cluster_ssl_key = pki.server_key_path.clone();
         assert!(build_cluster_tls_config(&sec).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn ca_only_cluster_tls_keeps_status_port_on_tls_and_rejects_plaintext_and_handshakes() {
+        let pki = make_cluster_test_pki("ca-only-status", "tidb-client");
+        let mut sec = tidb_base::config::new_config().security;
+        sec.cluster_ssl_ca = pki.ca_path.clone();
+        sec.cluster_ssl_cert.clear();
+        sec.cluster_ssl_key.clear();
+        sec.cluster_verify_cn = None;
+        let tls_cfg = build_cluster_tls_config(&sec)
+            .expect("CA-only cluster TLS must build TLS ServerConfig")
+            .expect("CA-only status listener must stay on TLS, never plaintext");
+
+        let srv = start_tls_server(Some(tls_cfg), false, None, None).await;
+        let addr = srv.addr;
+
+        // Plaintext HTTP requests to /status, /metrics, and POST /labels must never succeed.
+        for req in [
+            b"GET /status HTTP/1.1\r\nHost: x\r\n\r\n".as_slice(),
+            b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n".as_slice(),
+            b"POST /labels HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+        ] {
+            if let Ok(resp) = send_raw(addr, req).await {
+                assert!(
+                    !resp.starts_with("HTTP/1.1 200"),
+                    "plaintext request must not succeed under CA-only cluster TLS: {resp:?}"
+                );
+            }
+        }
+
+        // TLS handshake must also fail cleanly because no server cert/key is configured
+        // (matching Go `pkg/server/http_status.go:104-115`).
+        let tls_cli = make_tls_client_config(&pki.ca_der, None, &[b"http/1.1"]);
+        assert!(
+            https_get(addr, tls_cli, "/status").await.is_err(),
+            "HTTPS /status must reject handshake when only cluster-ssl-ca is set"
+        );
+
+        srv.shutdown().await;
     }
 
     #[tokio::test]

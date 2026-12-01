@@ -132,16 +132,24 @@ fn planner_optimize(
     Ok((p, names))
 }
 
-/// Warns when `tidb_replica_read = 'closest-replicas'` (or hint) runs without a configured
-/// `labels.zone` (matching Go `pkg/executor/adapter.go:462-465`).
-// glue: Go adapter.go:462-465 missing zone label warning for closest-replicas
-pub(crate) fn warn_missing_closest_zone_label(sctx: &dyn SessionContext) {
+/// Warns at most once per session (until `tidb_replica_read` switches away from
+/// `closest-replicas`) when `tidb_replica_read = 'closest-replicas'` runs without a configured
+/// `labels.zone`.
+///
+/// Note: Go TiDB v8.5.8 (`pkg/executor/adapter.go:462-465`) logs this only in
+/// `ExecStmt.RebuildPlan` on retry; deduplicating per session avoids per-query log flooding.
+// glue: Go adapter.go:462-465 missing zone label warning for closest-replicas (session-deduplicated)
+pub fn warn_missing_closest_zone_label(sctx: &dyn SessionContext) -> bool {
     let replica_read_scope = sctx.get_read_replica_scope();
-    if sctx.get_session_vars().get_replica_read().is_closest_read()
-        && replica_read_scope == tidb_kv::kv::GlobalReplicaScope
+    let vars = sctx.get_session_vars();
+    if vars.get_replica_read().is_closest_read()
+        && (replica_read_scope.is_empty() || replica_read_scope == tidb_kv::kv::GlobalReplicaScope)
+        && vars.take_missing_closest_zone_warn()
     {
         tidb_base::log_warn!("tidb can't read closest replicas due to it haven't zone label");
+        return true;
     }
+    false
 }
 
 impl Compiler {
@@ -423,5 +431,36 @@ mod tests {
         assert_eq!(block(&compile_err("select 1")).as_deref(), Some("D05.4"));
         let e = compile_err("execute s");
         assert_eq!(e.code(), 8111, "{e}");
+    }
+
+    #[test]
+    fn missing_closest_zone_warning_emits_once_per_session_until_mode_switches() {
+        let mut s = MockSession::new(u64::MAX);
+        s.vars.stmt_ctx_mut().is_read_only = true;
+        s.vars
+            .set_system_var("tidb_replica_read", "closest-replicas")
+            .unwrap();
+
+        // First read-only check without labels.zone emits the warning; repeat calls do not spam.
+        assert!(warn_missing_closest_zone_label(&s));
+        assert!(!warn_missing_closest_zone_label(&s));
+        assert!(!warn_missing_closest_zone_label(&s));
+
+        // Re-setting closest-replicas without leaving does not re-trigger the warning.
+        s.vars
+            .set_system_var("tidb_replica_read", "closest-replicas")
+            .unwrap();
+        assert!(!warn_missing_closest_zone_label(&s));
+
+        // Switching away and back re-arms the one-shot warning.
+        s.vars
+            .set_system_var("tidb_replica_read", "leader")
+            .unwrap();
+        assert!(!warn_missing_closest_zone_label(&s));
+        s.vars
+            .set_system_var("tidb_replica_read", "closest-replicas")
+            .unwrap();
+        assert!(warn_missing_closest_zone_label(&s));
+        assert!(!warn_missing_closest_zone_label(&s));
     }
 }

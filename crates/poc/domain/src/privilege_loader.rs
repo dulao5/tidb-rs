@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use etcd_client::{Client as EtcdClient, ConnectOptions, WatchOptions};
+use etcd_client::WatchOptions;
 use futures::future::BoxFuture;
 use poc_kv::{KeyRange, KvClient, ReadOptions};
 use tidb_base::gostd::time::{Location, utc};
@@ -322,13 +322,10 @@ impl Inner {
         stop: &mut tokio::sync::watch::Receiver<bool>,
         backoff: &mut Duration,
     ) -> Result<()> {
-        let mut etcd = EtcdClient::connect(
+        let mut etcd = tidb_store::etcd::connect_etcd_with_global_config(
             pd_endpoints,
-            Some(
-                ConnectOptions::new()
-                    .with_connect_timeout(Duration::from_secs(5))
-                    .with_keep_alive(Duration::from_secs(10), Duration::from_secs(5)),
-            ),
+            Duration::from_secs(5),
+            None,
         )
         .await?;
         let resp = tokio::time::timeout(ETCD_OP_TIMEOUT, etcd.get(keys::PRIVILEGE_NOTIFY, None))

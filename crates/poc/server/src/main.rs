@@ -688,11 +688,27 @@ fn main() {
         // Dedicated lightweight control-plane KV client (1 gRPC connection per TiKV store)
         // connected directly on ControlRuntime so PD TSO, BatchConn, tonic HTTP/2 I/O,
         // StoreLiveness, and safe-point refresh are isolated from ExecPool (#474 R-5).
-        let ctrl_kv = KvClient::connect_on_control(args.pd.clone(), ctrl_handle.clone())
-            .await
-            .map_err(|e| {
-                std::io::Error::other(format!("connect control-plane KV to PD {:?}: {e}", args.pd))
-            })?;
+        // Reuse `TiKVDriver::build_tikv_client_config` with `grpc_connection_count = 1` so
+        // `ctrl_kv` shares `[security]` cluster TLS (CA-only or mTLS), `[tikv-client]` batch and
+        // HTTP/2 keepalive config, and `[pd-client]` `pd-server-timeout`.
+        let cluster_security = tidb_cfg.security.cluster_security();
+        let ctrl_tikv_cfg = tidb_store::driver::TiKVDriver::from_global_defaults_with_options([
+            tidb_store::driver::with_security(cluster_security.clone()),
+            tidb_store::driver::with_tikv_connections(1),
+        ])
+        .build_tikv_client_config();
+        let ctrl_tls = tidb_store::driver::security_to_tls_config(&cluster_security)
+            .map_err(|e| std::io::Error::other(format!("invalid cluster TLS config: {e}")))?;
+        let ctrl_kv = KvClient::connect_on_control_with_config(
+            args.pd.clone(),
+            ctrl_handle.clone(),
+            ctrl_tikv_cfg,
+            ctrl_tls,
+        )
+        .await
+        .map_err(|e| {
+            std::io::Error::other(format!("connect control-plane KV to PD {:?}: {e}", args.pd))
+        })?;
         // Register and open the canonical data-plane TiKV Storage driver via `store::register`
         // + `store::new("tikv://...")` (Rule 11), preserving ExecPool, ControlRuntime, and
         // shared SafePointCache isolation (#474 R-5). Only override `[tikv-client]

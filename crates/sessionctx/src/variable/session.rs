@@ -132,6 +132,9 @@ pub struct SessionVars {
     pub connection_info: Option<super::session_methods::ConnectionInfo>,
     /// Live metadata-lock snapshot shared with `ServerSessionManager::check_old_running_txn`.
     pub live_mdl: Arc<parking_lot::Mutex<crate::session_mgr::SessionMdlState>>,
+    /// Tracks whether the missing-`zone` label warning for `tidb_replica_read = 'closest-replicas'`
+    /// has already been logged in this session since the last switch into `closest-replicas`.
+    missing_closest_zone_warned: std::sync::atomic::AtomicBool,
 }
 
 /// The value type of the session's statement caches (Go `any`: planner objects).
@@ -427,7 +430,25 @@ impl SessionVars {
             live_mdl: Arc::new(parking_lot::Mutex::new(
                 crate::session_mgr::SessionMdlState::default(),
             )),
+            missing_closest_zone_warned: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Marks the missing-`zone` label warning as emitted for the current session's
+    /// `closest-replicas` configuration, returning `true` only on the first call since session
+    /// start or the last switch away from `closest-replicas`.
+    // glue: deduplicates missing-zone warning across repeated queries in a session
+    pub fn take_missing_closest_zone_warn(&self) -> bool {
+        !self
+            .missing_closest_zone_warned
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Re-arms the missing-`zone` label warning when a session switches out of `closest-replicas`.
+    // glue: resets missing-zone warning gate on mode switch
+    pub fn reset_missing_closest_zone_warn(&self) {
+        self.missing_closest_zone_warned
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Returns a cloned handle to the live metadata-lock snapshot shared with `SessionManager`.
