@@ -23,22 +23,22 @@
 
 | ID | 名称 | 类型 | 状态 | 计划定稿时间 |
 |---|---|---|---|---|
-| [N0](N0-crate-layering/spec.md) | crate 分层与依赖方向（`layers.toml` + CI 检查） | 实现（基础设计） | spec 待确认 | D00.2 开工前 |
+| [N0](N0-crate-layering/spec.md) | crate 分层与依赖方向（`layers.toml` + CI 检查） | 实现（基础设计） | 已确认（2026-12-01） | D00.2 开工前 |
 | [N1](N1-plan-representation/spec.md) | 计划树、表达式树的表示与所有权（语句级 arena；摘出分派；物理计划 `Arc` 树；`M-FT`） | 实现（基础设计） | 已确认（2026-11-14，[#149](https://github.com/dulao5/tidb-rs/issues/149)；依据 [D09.7 试点报告](../D09.7-column-pruning/pilot-report.md)） | P1 之前 |
-| [N2](N2-session-context/spec.md) | 会话、语句上下文的共享状态拆分 | 实现（基础设计） | spec 待确认 | P1 之前 |
-| [N3](N3-A1-concurrency-memory/spec.md) | 并发、取消与错误边界（含 A2） | 实现（基础设计） | spec 待确认 | P1 之前 |
-| [A1](N3-A1-concurrency-memory/spec.md) | 统一内存模型（缓冲区、语句级内存、可计算预算） | 实现（基础设计） | spec 待确认 | P1 之前 |
-| A2 | 执行模型：算子结构不变，worker 映射到共享线程池 | 实现 | spec 待确认（并入 N3） | P1 之前 |
+| [N2](N2-session-context/spec.md) | 会话、语句上下文的共享状态拆分 | 实现（基础设计） | 已确认（指标待回填）（2026-12-01） | P1 之前 |
+| [N3](N3-A1-concurrency-memory/spec.md) | 并发、取消与错误边界（含 A2） | 实现（基础设计） | 已确认（指标待回填），阶段六可演进（2026-12-01） | P1 之前 |
+| [A1](N3-A1-concurrency-memory/spec.md) | 统一内存模型（缓冲区、语句级内存、可计算预算） | 实现（基础设计） | 已确认（指标待回填）（2026-12-01） | P1 之前 |
+| A2 | 执行模型：算子结构不变，worker 映射到共享线程池 | 实现 | 已确认（并入 N3，2026-12-01） | P1 之前 |
 | A3 | 缓存：coprocessor cache、plan cache、infoschema v2、统计信息缓存（4 个 spec）。plan cache：[实例级计划缓存](A3-plan-cache/spec.md)（Go 实例级缓存的行为；不可变 `Arc` 计划 + 命中时路径复制、分片查找、按实际字节记账） | 实现（plan cache 含特性例外：默认 ON、OFF 时不缓存、`ADMIN FLUSH INSTANCE PLAN_CACHE` 生效） | plan cache：已确认（2026-11-23，[#305](https://github.com/dulao5/tidb-rs/issues/305)）；其余 3 个：原则同意 | 各自所属块排期时（plan cache：VS1-39） |
-| [A4](A4-json/spec.md) | JSON：二进制格式兼容，实现重写 | 实现 | spec 待确认 | P1 |
+| [A4](A4-json/spec.md) | JSON：二进制格式兼容，实现重写 | 实现 | 已确认（2026-12-01） | P1 |
 | A5 | SIMD / 向量化求值（按函数族启用） | 实现 | 原则同意 | P1 之后按函数族 |
 | A6 | 读取路径：零拷贝解码、批量请求 | 实现 | 原则同意 | P2 |
-| [N4](N4-expr-eval/spec.md) | 表达式求值框架（规划侧表达式树按 Go；执行侧编译为 RPN；函数体只按 Go 逐行版写一份） | 实现（基础设计） | spec 待确认 | P1 之前 |
-| [N5a](N5a-chunk/spec.md) | 根节点内存中的列格式（移植 Go Chunk） | 实现（基础设计） | spec 待确认 | P1 之前 |
+| [N4](N4-expr-eval/spec.md) | 表达式求值框架（规划侧表达式树按 Go；执行侧编译为 RPN；函数体只按 Go 逐行版写一份） | 实现（基础设计） | 已确认，阶段六可演进（2026-12-01） | P1 之前 |
+| [N5a](N5a-chunk/spec.md) | 根节点内存中的列格式（移植 Go Chunk） | 实现（基础设计） | 已确认，阶段六可演进（2026-12-01） | P1 之前 |
 | N5 | 值的表示与零拷贝（与 A1、A6 一起设计；列格式部分见 N5a） | 实现 | 原则同意 | P2 |
 | N6 | 哈希聚合、哈希 join、排序的数据结构 | 实现 | 原则同意 | P4 之前 |
 | N7 | 结果集编码与网络层 | 实现 | 原则同意 | P2 |
-| [N8](N8-sysvar/spec.md) | 系统变量静态注册表 | 实现（基础设计） | spec 待确认 | P1 之前 |
+| [N8](N8-sysvar/spec.md) | 系统变量静态注册表 | 实现（基础设计） | 已确认（指标待回填）（2026-12-01） | P1 之前 |
 | [N9](N9-observability/spec.md) | 可观测性：统一的语句执行记录与任务级观测上下文（profile、慢日志与语句摘要、EXPLAIN ANALYZE、Top SQL、TRACE） | 实现（基础设计）+ 待决定的特性问题 | 调研草案 | P2 之前（D12.0、D05.3、D07.2 开工前） |
 | [N10](N10-resource-control/spec.md) | 资源管控：资源组 RU 计量、按组加权公平的限流、runaway 在 checkpoint 上判定（兼容面不变） | 实现 + 待决定的特性问题 | 调研草案 | D05.3 之前（读路径接入 TiKV 后） |
 | [N11](N11-cluster-readts/spec.md) | 集群成员身份、schema 同步与 MDL（lease 按 TSO、准入窗口 ≤ 注册窗口、升级时拒绝不认识的元数据）、读时间戳（TSO、低精度、stale、replica read）、显式只读事务；流量接入见 [ADR 0009](../../docs/adr/0009-traffic-entry.md) | 实现 + 待决定的特性问题 | 调研草案 | lease 修复（#136）立即；其余 D05.4 开工前 |

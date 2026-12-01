@@ -1,6 +1,6 @@
 # ADR 0007: What tidb-rs takes from TiKV's query crates (supersedes ADR 0001 §4)
 
-Status: proposed. Date: 2026-11-04. Decided by: project owner (pending).
+Status: accepted. Date: 2026-11-04. Decided by: project owner, 2026-12-01 (#609 Q1, via P0-decisions R3).
 
 ## Context
 
