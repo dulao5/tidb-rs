@@ -264,6 +264,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pd_rpc_backoff_maps_to_pd_timeout_and_registers_scan_metrics() {
+        tikv_client::metrics::register();
+        let mut b = new_backoffer(&Context::background(), 1);
+        b.backoff(
+            BackoffType::PdRpc,
+            tikv_client::Error::StringError("pd unavailable".into()),
+        )
+        .await
+        .unwrap();
+        assert!(b.get_total_sleep() >= 250);
+        let err = b
+            .backoff(
+                BackoffType::PdRpc,
+                tikv_client::Error::StringError("pd unavailable".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(super::super::error::ErrPDServerTimeout.equal(&err));
+        assert_eq!(err.code(), tidb_base::errno::ErrPDServerTimeout as isize);
+
+        let text = tidb_metrics::gather_text();
+        for want in [
+            r#"tidb_tikvclient_backoff_seconds_count{type="pdRPC"}"#,
+            r#"tidb_tikvclient_region_cache_operations_total{result="ok",type="scan_regions"}"#,
+            r#"tidb_tikvclient_region_cache_operations_total{result="ok",type="batch_scan_regions"}"#,
+            r#"tidb_tikvclient_load_region_cache_seconds_count{type="scan_regions"}"#,
+            r#"tidb_tikvclient_load_region_cache_seconds_count{type="batch_scan_regions"}"#,
+            r#"pd_client_cmd_handle_cmds_duration_seconds_count{type="scan_regions"}"#,
+            r#"pd_client_cmd_handle_cmds_duration_seconds_count{type="batch_scan_regions"}"#,
+        ] {
+            assert!(text.contains(want), "missing {want}");
+        }
+    }
+
+    #[tokio::test]
     async fn run_with_cancel_maps_all_five_signals_via_store_error() {
         use std::sync::Arc;
         use tidb_memory::sqlkiller::{
