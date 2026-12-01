@@ -599,12 +599,25 @@ impl BaseTxnContextProvider {
 }
 
 /// 1792 `ErrCantExecuteInReadOnlyTransaction`: a write or a locking read in a transaction
-/// on the read-only node (N11 D8, approved in #146). Go defines the code but never uses it.
+/// on the read-only node (N11 D8, approved in #146). Go defines the code in `pkg/parser/mysql`
+/// and never registers it under any `terror.ErrClass` in `ErrClassToMySQLCodes`, so we build
+/// it as a direct MySQL error (`rfc_code = "mysql:1792"`, matching `tidb_server::err::mysql_sql_error`
+/// and Go's `mysql.NewErr`) rather than `ClassSession.new_std(...)` (which `terror::to_sql_error`
+/// would degrade to `1105/HY000`).
 // glue: N11 D8 (writes and locking reads in a transaction are rejected)
-pub(crate) fn err_read_only_txn() -> Error {
-    tidb_base::terror::ClassSession
-        .new_std(tidb_base::errno::ErrCantExecuteInReadOnlyTransaction)
-        .gen_with_stack_by_args(vec![])
+pub fn err_read_only_txn() -> Error {
+    let m = tidb_base::mysql::new_err(
+        tidb_base::mysql::ErrCantExecuteInReadOnlyTransaction,
+        vec![],
+    );
+    let code = m.code;
+    tidb_base::errors::normalize(
+        m.message,
+        [
+            tidb_base::errors::mysql_error_code(code as isize),
+            tidb_base::errors::rfc_code_text(format!("mysql:{code}")),
+        ],
+    )
 }
 
 /// canReuseTxnWhenExplicitBegin returns whether we should reuse the txn when starting a
