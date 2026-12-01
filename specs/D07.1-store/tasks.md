@@ -57,6 +57,6 @@
 
 ## 独立维护轨（不在 D07.1 第 2 部分阻塞关键路径上，按既有 Parity 表并行推进）
 
-- [x] **`tidb_replica_read` 非 `leader` 临时 `1235` 拒收（`§7.2 D07.1-D2`，宪章第五条修复）**：在 `SysVar::validate`（`crates/sessionctx/src/variable/variable.rs`）于 `validate_from_type` 之后将全部 6 个有效非 `leader` 枚举值（含 `learner` 及序号 `1..=6`）按 `1235`（`ErrNotSupportedYet`）显式拒绝（保留非法值 `1231`，`SET` 与 `SET GLOBAL` 统一生效，`poc-session` 放行 `'leader'` 并同步至新栈），同步更新 `docs/compatibility.md` 并登记偏差台账 `R44`（`docs/testing/rulings.toml` + `rulings_pushdown.tsv`）。待 `RR-4..7` 落地后移除。
-- [ ] **`client-go-parity.md` §3.1 副本读轨道（`RR-1`–`RR-7`）**：短读超时快速切 follower（`RR-1`–`RR-3`）与完整 `Follower`/`Mixed`/`Closest` 标签匹配（`RR-4`–`RR-7`），以及 `N10` RU 拦截器、`RegionCache` TTL/`CurrentRegions`，按既有 P1 排期独立交付，完成后解锁 `§7.2 D07.1-D2` 临时限制与更新 `docs/compatibility.md`。
+- [x] **`tidb_replica_read` 与 `tikv_client_read_timeout` 接入与 `learner` `1235` 边界收口（`§7.2 D07.1-D2`，`RR-7`）**：在 `RR-1`–`RR-5`（`client-rust` `4034466`）合入后，已将 `tidb_replica_read` 的 `0..=5`（`leader`/`prefer-leader`/`follower`/`leader-and-follower`/`closest-replicas`/`closest-adaptive`）、`labels.zone` 标签匹配（含缺 zone 时同 Go warning 日志）与 `tikv_client_read_timeout`（含用户读取允许切 follower 重试）接入新栈及 PoC 全部读路径，同步补齐 `client-rust#35` Flashback `1105` 映射；并依宪章第五条与 `client-go-parity.md` §3.1.4 将 `R44` 仅保留 `learner`（`6`）`1235` 拒收，更新 `docs/compatibility.md`。
+- [ ] **`client-go-parity.md` §3.1 其余及 P1 后续项**：`RR-1`–`RR-5` 与 `RR-7` 已完成；余下 `RR-6`（`store` 存活状态接入选择器）、`N10` RU 拦截器、`RegionCache` TTL/`CurrentRegions` 按既定 P1 排期推进。
 - [ ] **调用块触发时的延后函数接管**：待 `D08.9`（`tidb_mvcc_info`）、`D03.2`（`tikv_handler.go`）、`D12.13`（`DATA_LOCK_WAITS` 接管 `GetLockWaits` 及热区表）、`D11`（PD stats）、`D14.0`（`SourceStmt`）开发时，再按需启用本次归划移出的 `helper.go` 30 项、`GetLockWaits`（1）与 `injectTraceClient`（2），确保代码库全程零孤立死代码（Rule 11）。

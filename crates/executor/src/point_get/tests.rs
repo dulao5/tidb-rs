@@ -38,6 +38,9 @@ pub(crate) struct MemSnapshot {
     pub data: HashMap<Vec<u8>, Vec<u8>>,
     pub gets: Mutex<Vec<Vec<u8>>>,
     pub options: Mutex<Vec<isize>>,
+    pub replica_reads: Mutex<Vec<kvopt::ReplicaReadType>>,
+    pub match_labels: Mutex<Vec<Vec<tikv_client::proto::metapb::StoreLabel>>>,
+    pub read_timeouts: Mutex<Vec<u64>>,
 }
 
 impl Getter for MemSnapshot {
@@ -87,8 +90,21 @@ impl BatchGetter for MemSnapshot {
     }
 }
 impl Snapshot for MemSnapshot {
-    fn set_option(&self, opt: isize, _val: OptionValue) {
+    fn set_option(&self, opt: isize, val: OptionValue) {
         self.options.lock().push(opt);
+        if opt == kvopt::ReplicaRead
+            && let Some(&rr) = val.downcast_ref::<kvopt::ReplicaReadType>()
+        {
+            self.replica_reads.lock().push(rr);
+        } else if opt == kvopt::MatchStoreLabels
+            && let Some(labels) = val.downcast_ref::<Vec<tikv_client::proto::metapb::StoreLabel>>()
+        {
+            self.match_labels.lock().push(labels.clone());
+        } else if opt == kvopt::TiKVClientReadTimeout
+            && let Some(&ms) = val.downcast_ref::<u64>()
+        {
+            self.read_timeouts.lock().push(ms);
+        }
     }
 }
 
@@ -508,4 +524,65 @@ fn verify_txn_scope_uses_distsql_and_blocks_on_placement_bundle() {
     }));
     let err = exec.verify_txn_scope().unwrap_err();
     assert_eq!(blocked_by(&err), Some("X"));
+}
+
+#[tokio::test]
+async fn closest_adaptive_falls_back_to_leader_and_reinit_refreshes_replica_read_options() {
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+
+    let reset_stmt = |s: &mut MockSession, hint_adaptive: bool| {
+        let mut sc = new_stmt_ctx();
+        sc.is_read_only = true;
+        if hint_adaptive {
+            sc.stmt_hints.has_replica_read_hint = true;
+            sc.stmt_hints.replica_read = kvopt::ReplicaReadClosestAdaptive.0;
+        }
+        s.vars.set_stmt_ctx(Arc::new(sc));
+    };
+
+    let tbl = table();
+    let mut snap = snapshot_with_row(100, 5, "x");
+    snap.data.extend(snapshot_with_row(100, 9, "y").data);
+    let snap = Arc::new(snap);
+    let mut s = MockSession::new(u64::MAX);
+    s.snapshot = Some(Arc::clone(&snap) as Arc<dyn Snapshot>);
+
+    // 1. `closest-adaptive` on PointGet hits D10.5 avg_row_size block and routes to leader
+    // rather than failing the query (client-go parity §3.1.4 item 2).
+    reset_stmt(&mut s, true);
+    let mut e = build(&mut s, plan(&tbl, &[0, 1], 5)).await.unwrap();
+    assert_eq!(
+        snap.replica_reads.lock().last().copied(),
+        Some(kvopt::ReplicaReadLeader)
+    );
+    assert_eq!(ints(&rows(e.as_mut(), &s).await[0]), ["5", "x"]);
+
+    // 2. Prepared reuse: change session replica_read and tikv_client_read_timeout, then re-init.
+    reset_stmt(&mut s, false);
+    s.vars
+        .set_system_var("tidb_replica_read", "follower")
+        .unwrap();
+    s.vars
+        .set_system_var("tikv_client_read_timeout", "250")
+        .unwrap();
+    let p2: crate::glue::Plan = Arc::new(plan(&tbl, &[0, 1], 9));
+    e.as_point_get().unwrap().init(&mut s, &p2).unwrap();
+    assert_eq!(
+        snap.replica_reads.lock().last().copied(),
+        Some(kvopt::ReplicaReadFollower)
+    );
+    assert_eq!(snap.read_timeouts.lock().last().copied(), Some(250));
+    assert_eq!(
+        snap.match_labels.lock().last().map(Vec::as_slice),
+        Some(&[][..])
+    );
+    assert_eq!(ints(&rows(e.as_mut(), &s).await[0]), ["9", "y"]);
+
+    // 3. Re-init under `closest-adaptive` resets back to leader as well.
+    reset_stmt(&mut s, true);
+    e.as_point_get().unwrap().init(&mut s, &p2).unwrap();
+    assert_eq!(
+        snap.replica_reads.lock().last().copied(),
+        Some(kvopt::ReplicaReadLeader)
+    );
 }

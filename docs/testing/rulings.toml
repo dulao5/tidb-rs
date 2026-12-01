@@ -640,18 +640,18 @@ approver = "zhigang-du"
 approved = "2026-11-30"
 reopen = "Upstream TiDB adds an equivalent plaintext health probe with different endpoint or config semantics, or owner changes the decision."
 
-# ---- Temporary Constitution Art. 5 rejection: tidb_replica_read non-leader (D07.1-D2) ----
+# ---- Constitution Art. 5 rejection: tidb_replica_read='learner' (D07.1-D2 / client-go parity §3.1.4) ----
 
 [[ruling]]
 id = "R44"
-name = "tidb-replica-read-reject-non-leader"
+name = "tidb-replica-read-reject-learner"
 class = "divergence"
 plane = "error"
 layer = "none"
-test = "crates/sessionctx/tests/govec_sysvar.rs::r44_tidb_replica_read_rejects_non_leader_with_1235"
-source = "Constitution Article 5; specs/D07.1-store/spec.md §7.2 D07.1-D2; docs/compatibility.md TiKV client gaps"
-evidence = "Verified live on Go TiDB v8.5.8 unistore: SET [SESSION] tidb_replica_read and SET GLOBAL tidb_replica_read accept all 7 enum values (leader, prefer-leader, follower, leader-and-follower, closest-replicas, closest-adaptive, learner) and ordinals 0..=6, returning 1231 only for values outside that set. Because client-rust does not yet implement replica read (specs/D07.1-store/client-go-parity.md §3.1 RR-4..7), tidb-rs accepts only leader (0, case-insensitive) and rejects all 6 non-leader values (including learner and ordinals 1..=6) at SysVar::validate time with 1235 (ErrNotSupportedYet) for both SESSION and GLOBAL scopes, while preserving 1231 for invalid values and leaving the session unchanged and usable; SET GLOBAL tidb_replica_read = 'leader' still hits the read-only node's SET GLOBAL 1235. When a non-leader value enters a session via relaxed loading of mysql.global_variables (set on a Go TiDB node in a mixed cluster) or via a replica-read hint, connections still succeed so operators can inspect @@tidb_replica_read and run SET tidb_replica_read = 'leader', while snapshot/PointGet, coprocessor, and prototype table reads under any non-leader setting reject with 1235 instead of silently reading the leader. Under rollback-only --new-stack=off, the prototype path does not parse the READ_CONSISTENT_REPLICA() hint (reading leader) and also rejects SELECT ... FOR UPDATE when a mixed-cluster session holds a non-leader value."
-rationale = "Constitution Article 5 forbids accepting unsupported system variable values and silently ignoring them (silently routing non-leader reads to the leader). Temporary rejection until client-rust replica read (RR-4..7) lands (specs/D07.1-store/spec.md §7.2 D07.1-D2)."
+test = "crates/sessionctx/tests/govec_sysvar.rs::r44_tidb_replica_read_rejects_learner_with_1235"
+source = "Constitution Article 5; specs/D07.1-store/client-go-parity.md §3.1.4; docs/compatibility.md TiKV client gaps"
+evidence = "Verified live on Go TiDB v8.5.8: SET [SESSION] tidb_replica_read and SET GLOBAL tidb_replica_read accept all 7 enum values (leader, prefer-leader, follower, leader-and-follower, closest-replicas, closest-adaptive, learner) and ordinals 0..=6, returning 1231 only for values outside that set. With client-rust replica read (RR-1..5) and RR-7 landed, tidb-rs supports all 6 implemented modes (leader/0, prefer-leader/1, follower/2, leader-and-follower/3, closest-replicas/4, closest-adaptive/5) end-to-end across KV and Coprocessor reads, while client-rust intentionally omits Learner replica reads (specs/D07.1-store/client-go-parity.md §3.1.4). Under Constitution Article 5, tidb-rs rejects only 'learner' (ordinal 6) at SysVar::validate time with 1235 (ErrNotSupportedYet) for both SESSION and GLOBAL scopes, preserving 1231 for invalid values and leaving the session unchanged and usable; SET GLOBAL of supported modes still hits the read-only node's SET GLOBAL 1235. When global tidb_replica_read = 'learner' enters a mixed-cluster session via relaxed loading of mysql.global_variables (or a /*+ REPLICA_READ(learner) */ hint), connections still succeed so operators can inspect @@tidb_replica_read and change it, while SET tidb_replica_read = DEFAULT and any read executing under 'learner' reject explicitly with 1235 instead of silently reading the leader."
+rationale = "Constitution Article 5 forbids accepting unsupported system variable values and silently ignoring them (silently routing learner reads to the leader). client-rust intentionally excludes Learner replica reads (specs/D07.1-store/client-go-parity.md §3.1.4)."
 approver = "zhigang-du"
 approved = "2026-12-01"
-reopen = "client-rust implements replica read (specs/D07.1-store/client-go-parity.md §3.1 RR-4..7), at which point this temporary 1235 restriction and R44 are removed."
+reopen = "client-rust implements Learner replica read (lifting the §3.1.4 exclusion), at which point this R44 restriction is removed."

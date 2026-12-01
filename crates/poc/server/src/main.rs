@@ -414,9 +414,14 @@ fn main() {
     tidb_log::init_version(&tidb_cfg);
     // D1: ensure global config labels include `"role": "read-only"` from startup so
     // `POST /labels` with `{}` returns `{"role": "read-only"}` plus any configured labels.
+    // Also sync `enableAdaptiveReplicaRead` from whether `labels.zone` is configured (Go
+    // `pkg/domain/domain.go:1673-1676`: without a `zone` label, `closest-adaptive` falls back
+    // to leader).
     tidb_base::config::update_global_config(|c| {
         let mut labels = c.labels.clone().unwrap_or_default();
         tidb_domain::infosync::enforce_read_only_label(&mut labels);
+        let has_zone = labels.get("zone").is_some_and(|v| !v.is_empty());
+        tidb_sessionctx::variable::session_methods::set_enable_adaptive_replica_read(has_zone);
         c.labels = Some(labels);
     });
     let server_ver = tidb_log::server_version(&tidb_cfg);

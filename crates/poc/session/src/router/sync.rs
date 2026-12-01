@@ -25,6 +25,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "sql_select_limit",
     "tidb_enable_window_function",
     "tidb_replica_read",
+    "tikv_client_read_timeout",
     // Result-neutral on the PoC path (timeouts, DML/DDL checks, and switches synced into NewSession):
     "auto_increment_increment",
     "auto_increment_offset",
@@ -41,6 +42,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "tidb_enable_noop_functions",
     "tidb_enable_prepared_plan_cache",
     "tidb_mem_quota_query",
+    "tidb_adaptive_closest_read_threshold",
     "tidb_skip_isolation_level_check",
     "time_zone",
     "transaction_isolation",
@@ -60,7 +62,6 @@ pub(crate) const FENCED_SYSVARS: &[&str] = &[
     "tidb_read_staleness",
     "tx_read_ts",
     "tidb_txn_mode",
-    "tidb_replica_read",
     "tidb_read_consistency",
     "tidb_rc_read_check_ts",
 ];

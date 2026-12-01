@@ -487,16 +487,15 @@ pub fn exec_d(op: &str, args: &[Value]) -> Option<(Value, Option<Error>)> {
                 .iter()
                 .map(|p| {
                     let (name, val) = (p[0].as_str().unwrap(), p[1].as_str().unwrap());
-                    // Ruling R44 rejects non-leader tidb_replica_read at set_system_var time;
+                    // Ruling R44 rejects `tidb_replica_read='learner'` at set_system_var time;
                     // assert that rejection, then install the fixture value via relaxed validation
-                    // so the getter methods (IsReplicaReadClosestAdaptive, GetReplicaRead) stay
-                    // verified against Go v8.5.8.
+                    // so the getter methods stay verified against Go v8.5.8.
                     if name == "tidb_replica_read"
-                        && let Some(canon) = super::r44_non_leader_replica_read(val)
+                        && let Some(canon) = super::r44_learner_replica_read(val)
                     {
                         let err = vars
                             .set_system_var(name, val)
-                            .expect_err("R44 must reject non-leader tidb_replica_read");
+                            .expect_err("R44 must reject tidb_replica_read='learner'");
                         assert_eq!(
                             String::from_utf8_lossy(&err.error()),
                             super::r44_expected_msg(canon)

@@ -290,6 +290,7 @@ pub trait ClientHelper: Send + Sync + 'static {
         req: coprocessor::Request,
         region: RegionVerID,
         timeout: Duration,
+        replica_read: tikv_client::ReplicaRead,
     ) -> impl Future<Output = Result<(coprocessor::Response, Option<RPCContext>, String), Error>> + Send;
 
     /// `ClientHelper.ResolveLocksWithOpts` for the locks of `lock_info` (a shared-lock

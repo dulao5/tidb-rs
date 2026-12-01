@@ -945,7 +945,7 @@ impl ExecutorBuilder {
         let sess_vars = sctx.get_session_vars();
         // glue: Go sets kv.ReplicaRead on the snapshot in pkg/sessiontxn/isolation/base.go:439/449
         // rather than in executorBuilder.getSnapshot; forwarding it here ensures PointGet and
-        // other snapshot reads enforce R44 consistently.
+        // other snapshot reads receive ReplicaRead + MatchStoreLabels cleanly.
         let replica_read_type = sess_vars.get_replica_read();
         snapshot.set_option(kvopt::ReplicaRead, Box::new(replica_read_type));
         snapshot.set_option(
@@ -966,7 +966,10 @@ impl ExecutorBuilder {
             Box::new(sess_vars.explicit_request_source_type.clone()),
         );
 
-        if replica_read_type.is_closest_read() && self.read_replica_scope != GlobalTxnScope {
+        if replica_read_type.is_closest_read()
+            && self.read_replica_scope != GlobalTxnScope
+            && !self.read_replica_scope.is_empty()
+        {
             snapshot.set_option(
                 kvopt::MatchStoreLabels,
                 Box::new(vec![metapb::StoreLabel {
@@ -2521,10 +2524,9 @@ mod tests {
         );
     }
 
-    /// Ruling R44: `ExecutorBuilder::get_snapshot` forwards `kvopt::ReplicaRead` to the
-    /// snapshot for both relaxed-loaded mixed-cluster global `tidb_replica_read` and
-    /// `/*+ READ_CONSISTENT_REPLICA() */` statement hints so `KVSnapshot::check_supported`
-    /// rejects non-leader PointGet/BatchPointGet/snapshot reads with `1235`.
+    /// `ExecutorBuilder::get_snapshot` forwards `kvopt::ReplicaRead` and `kvopt::MatchStoreLabels`
+    /// to the snapshot for relaxed-loaded global `tidb_replica_read`, `SET`, and
+    /// `/*+ READ_CONSISTENT_REPLICA() */` hints.
     #[tokio::test]
     async fn get_snapshot_forwards_replica_read_from_relaxed_global_and_hint() {
         use parking_lot::Mutex;
@@ -2534,10 +2536,11 @@ mod tests {
             BatchGetOption, BatchGetter, GetOption, Getter, Iterator as KvIterator, KvFuture,
             Retriever, Snapshot, ValueEntry,
         };
-        use tidb_kv::option::ReplicaReadFollower;
+        use tidb_kv::option::{ReplicaReadClosest, ReplicaReadFollower};
 
         struct RecordingSnap {
             replica_read: Mutex<Option<ReplicaReadType>>,
+            match_labels: Mutex<Vec<metapb::StoreLabel>>,
         }
         impl Getter for RecordingSnap {
             fn get<'a>(
@@ -2581,6 +2584,10 @@ mod tests {
                     && let Some(&rr) = val.downcast_ref::<ReplicaReadType>()
                 {
                     *self.replica_read.lock() = Some(rr);
+                } else if opt == kvopt::MatchStoreLabels
+                    && let Some(labels) = val.downcast_ref::<Vec<metapb::StoreLabel>>()
+                {
+                    *self.match_labels.lock() = labels.clone();
                 }
             }
         }
@@ -2588,6 +2595,7 @@ mod tests {
         // Case 1: relaxed-loaded mixed-cluster global value ('follower').
         let snap1 = Arc::new(RecordingSnap {
             replica_read: Mutex::new(None),
+            match_labels: Mutex::new(Vec::new()),
         });
         let mut s = MockSession::new(100);
         s.vars.stmt_ctx_mut().is_read_only = true;
@@ -2598,18 +2606,28 @@ mod tests {
         let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
         b.get_snapshot(&mut s).await.unwrap();
         assert_eq!(*snap1.replica_read.lock(), Some(ReplicaReadFollower));
+        assert!(snap1.match_labels.lock().is_empty());
 
-        // Case 2: session stays 'leader', statement carries READ_CONSISTENT_REPLICA hint.
+        // Case 2: session stays 'leader', statement carries READ_CONSISTENT_REPLICA hint + zone scope.
         let snap2 = Arc::new(RecordingSnap {
             replica_read: Mutex::new(None),
+            match_labels: Mutex::new(Vec::new()),
         });
         let mut s = MockSession::new(100);
         s.vars.stmt_ctx_mut().is_read_only = true;
         s.vars.stmt_ctx_mut().stmt_hints.has_replica_read_hint = true;
-        s.vars.stmt_ctx_mut().stmt_hints.replica_read = ReplicaReadFollower.0;
+        s.vars.stmt_ctx_mut().stmt_hints.replica_read = ReplicaReadClosest.0;
         s.snapshot = Some(Arc::clone(&snap2) as Arc<dyn Snapshot>);
         let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+        b.read_replica_scope = "z2".to_owned();
         b.get_snapshot(&mut s).await.unwrap();
-        assert_eq!(*snap2.replica_read.lock(), Some(ReplicaReadFollower));
+        assert_eq!(*snap2.replica_read.lock(), Some(ReplicaReadClosest));
+        assert_eq!(
+            *snap2.match_labels.lock(),
+            vec![metapb::StoreLabel {
+                key: "zone".to_owned(),
+                value: "z2".to_owned(),
+            }]
+        );
     }
 }

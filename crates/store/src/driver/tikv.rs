@@ -9,21 +9,23 @@
 //! Forwarding and boundary semantics:
 //!
 //! - `priority`, `request_source`, `not_fill_cache`, `task_id`, `sample_step`,
-//!   `scan_batch_size`, `resource_group_tag`, and `resource_group_name` are forwarded onto
-//!   `TransactionOptions` / `ScanOptions`; `read_timeout` (`tikv_client_read_timeout`) is
-//!   forwarded onto `TransactionOptions` for `Get`/`BatchGet` (matching client-go `scan.go:265`,
-//!   `ScanRequest` never puts `read_timeout` on wire `max_execution_duration_ms`);
-//! - `replica_read`, `match_store_labels`, `read_replica_scope`, `is_staleness`, and
-//!   `load_based_replica_read_threshold` are kept until client-rust replica-read support lands;
+//!   `scan_batch_size`, `resource_group_tag`, `resource_group_name`, `replica_read`, and
+//!   `match_store_labels` are forwarded onto `TransactionOptions` / `ScanOptions`;
+//!   `read_timeout` (`tikv_client_read_timeout`) is forwarded onto `TransactionOptions` for
+//!   `Get`/`BatchGet` so `client-rust` performs immediate follower failover on short read timeout
+//!   expiration (matching client-go `scan.go:265`, `ScanRequest` never puts `read_timeout` on
+//!   wire `max_execution_duration_ms`);
+//! - `learner` replica read (omitted by `client-rust`), `read_replica_scope` / `is_staleness`,
+//!   and `load_based_replica_read_threshold` are not implemented (`Learner` fails with 1235);
 //! - the RC-check-TS isolation level is refused explicitly at read time (`RCCheckTS`), never
 //!   silently downgraded to SI;
 //! - `WithReturnCommitTS` fails as client-go fails when no commit TS is returned;
 //! - GC safe-point visibility (`SafePointCache::check_visibility`) is enforced on `Get`,
 //!   `BatchGet`, and every scan page RPC response (including empty pages);
-//! - `TiKVClientReadTimeout` is enforced locally per attempt (`tokio::time::timeout`) on
-//!   `Get`, `BatchGet`, and internal/control-plane scans (`RequestSourceInternal == true`,
-//!   keeping `#591` bounded retries). External/user-session scans follow client-go `scan.go`
-//!   with no local per-page timeout;
+//! - local per-attempt `tokio::time::timeout` (`TiKVClientReadTimeout`) applies ONLY to
+//!   internal/control-plane reads (`RequestSourceInternal == true`, keeping `#591` bounded
+//!   retries); user-session `Get`/`BatchGet`/`Scan` rely on `client-rust`'s wire deadline +
+//!   follower failover instead of aborting the read prematurely before failover completes;
 //! - reads on one snapshot serialize on `inner` (scanners take an owned `KVScanner` and drop the
 //!   mutex before async RPCs); `u64::MAX` snapshots rebuild on every read without caching.
 
@@ -696,7 +698,7 @@ impl KVSnapshot {
     }
 
     /// Maps `SnapshotOptions` to `tikv_client::TransactionOptions` (priority, request_source,
-    /// not_fill_cache, task_id, resource_group_tag/name, backoff budget, and read_timeout).
+    /// not_fill_cache, task_id, resource_group_tag/name, replica_read, backoff budget, and read_timeout).
     // glue: translates SnapshotOptions into client-rust TransactionOptions
     fn transaction_options(o: &SnapshotOptions) -> TransactionOptions {
         let mut max_sleep = getMaxBackoff;
@@ -704,6 +706,8 @@ impl KVSnapshot {
             max_sleep = max_sleep.wrapping_mul(o.vars.backoff_weight);
         }
         let budget = Backoff::time_budget(max_sleep.max(0) as u64);
+        let replica_read =
+            super::options::to_client_replica_read(o.replica_read_type, &o.match_store_labels);
         let mut options = TransactionOptions::new_optimistic()
             .read_only()
             .retry_options(RetryOptions::new(budget.clone(), budget))
@@ -712,7 +716,8 @@ impl KVSnapshot {
             .not_fill_cache(o.not_fill_cache)
             .task_id(o.task_id)
             .resource_group_tag(o.resource_group_tag.clone())
-            .resource_group_name(o.resource_group_name.clone());
+            .resource_group_name(o.resource_group_name.clone())
+            .replica_read(replica_read);
         if !o.read_timeout.is_zero() {
             options = options.read_timeout(Some(o.read_timeout));
         }
@@ -732,8 +737,8 @@ impl KVSnapshot {
     }
 
     /// Refuses snapshot options that `client-rust` cannot read faithfully (RC-check-TS and
-    /// non-leader replica read per Constitution Art. 5 / ruling R44).
-    // glue: refuses RC-check-TS and non-leader replica read (Constitution Art. 5, ruling R44)
+    /// `learner` replica read per Constitution Art. 5 / ruling R44).
+    // glue: refuses RC-check-TS and learner replica read (Constitution Art. 5, ruling R44)
     fn check_supported(&self) -> Result<(), TiKVError> {
         Self::check_options_supported(&self.opts.lock())
     }
@@ -745,13 +750,12 @@ impl KVSnapshot {
                 "the RC check-ts read (tidb_rc_read_check_ts) is not supported by client-rust",
             )));
         }
-        if o.replica_read_type != StoreReplicaReadType::Leader {
+        if o.replica_read_type == StoreReplicaReadType::Learner {
             return Err(TiKVError::Plain(
                 tidb_base::dbterror::plannererrors::ErrNotSupportedYet.gen_with_stack_by_args(
-                    vec![tidb_base::gofmt::Arg::from(format!(
-                        "tidb_replica_read='{}' (only 'leader' is supported)",
-                        o.replica_read_type.as_str()
-                    ))],
+                    vec![tidb_base::gofmt::Arg::from(
+                        "tidb_replica_read='learner' ('learner' is not supported)",
+                    )],
                 ),
             ));
         }
@@ -797,7 +801,10 @@ impl KVSnapshot {
             let o = self.opts.lock();
             (
                 o.version,
-                (!o.read_timeout.is_zero()).then_some(o.read_timeout),
+                // Enforce local timeout ONLY on internal control-plane reads (`MetaReadPolicy`, `#591`);
+                // user reads let `TransactionOptions::read_timeout` fail over to followers cleanly.
+                (o.request_source.request_source_internal && !o.read_timeout.is_zero())
+                    .then_some(o.read_timeout),
                 ctx.kill_cancel()
                     .cloned()
                     .or_else(|| o.vars.kill_cancel.clone()),
@@ -841,7 +848,10 @@ impl KVSnapshot {
             let o = self.opts.lock();
             (
                 o.version,
-                (!o.read_timeout.is_zero()).then_some(o.read_timeout),
+                // Enforce local timeout ONLY on internal control-plane reads (`MetaReadPolicy`, `#591`);
+                // user reads let `TransactionOptions::read_timeout` fail over to followers cleanly.
+                (o.request_source.request_source_internal && !o.read_timeout.is_zero())
+                    .then_some(o.read_timeout),
                 ctx.kill_cancel()
                     .cloned()
                     .or_else(|| o.vars.kill_cancel.clone()),
@@ -935,7 +945,11 @@ impl KVSnapshot {
             .resource_group_tag(o.resource_group_tag)
             .resource_group_name(o.resource_group_name)
             .priority(Self::command_priority(o.priority))
-            .request_source(Self::wire_request_source(&o.request_source));
+            .request_source(Self::wire_request_source(&o.request_source))
+            .replica_read(Some(super::options::to_client_replica_read(
+                o.replica_read_type,
+                &o.match_store_labels,
+            )));
 
         // Acquire the snapshot lock only long enough to construct the owned KVScanner (0 RPCs)
         // and drop the MutexGuard before running network RPCs.
@@ -993,6 +1007,7 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetReplicaRead
     pub fn set_replica_read(&self, read_type: StoreReplicaReadType) {
         self.opts.lock().replica_read_type = read_type;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetSampleStep
@@ -1021,6 +1036,7 @@ impl KVSnapshot {
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetMatchStoreLabels
     pub fn set_match_store_labels(&self, labels: Vec<metapb::StoreLabel>) {
         self.opts.lock().match_store_labels = labels;
+        self.invalidate();
     }
 
     // go-l3: ADR-0008 client-go txnkv/txnsnapshot KVSnapshot.SetResourceGroupTag
@@ -1365,45 +1381,44 @@ mod tests {
     }
 
     #[test]
-    fn check_supported_rejects_non_leader_replica_read_with_1235() {
+    fn check_supported_allows_supported_replica_reads_and_rejects_learner_with_1235() {
         use super::super::options::get_tikv_replica_read_type;
         use tidb_kv::option::*;
 
-        let mut opts = SnapshotOptions {
-            replica_read_type: get_tikv_replica_read_type(ReplicaReadLeader),
-            ..Default::default()
-        };
-        assert!(KVSnapshot::check_options_supported(&opts).is_ok());
-
+        let mut opts = SnapshotOptions::default();
         for rr in [
+            ReplicaReadLeader,
             ReplicaReadFollower,
             ReplicaReadMixed,
             ReplicaReadClosest,
             ReplicaReadClosestAdaptive,
-            ReplicaReadLearner,
             ReplicaReadPreferLeader,
         ] {
-            let mapped = get_tikv_replica_read_type(rr);
-            opts.replica_read_type = mapped;
-            let err = KVSnapshot::check_options_supported(&opts)
-                .expect_err("non-leader replica read must be rejected");
-            let tidb_err = to_tidb_err(err);
-            assert_eq!(
-                tidb_err.code(),
-                tidb_base::errno::ErrNotSupportedYet as isize,
-                "{rr:?} -> {mapped:?}"
-            );
+            opts.replica_read_type = get_tikv_replica_read_type(rr);
             assert!(
-                tidb_base::blocked::blocked_by(&tidb_err).is_none(),
-                "must be an authoritative 1235, not a fallback blocked-by stub"
-            );
-            assert!(
-                tidb_err
-                    .to_string()
-                    .contains(&format!("tidb_replica_read='{}'", mapped.as_str())),
-                "{tidb_err}"
+                KVSnapshot::check_options_supported(&opts).is_ok(),
+                "{rr:?} must be accepted"
             );
         }
+
+        opts.replica_read_type = get_tikv_replica_read_type(ReplicaReadLearner);
+        let err = KVSnapshot::check_options_supported(&opts)
+            .expect_err("learner replica read must be rejected");
+        let tidb_err = to_tidb_err(err);
+        assert_eq!(
+            tidb_err.code(),
+            tidb_base::errno::ErrNotSupportedYet as isize,
+        );
+        assert!(
+            tidb_base::blocked::blocked_by(&tidb_err).is_none(),
+            "must be an authoritative 1235, not a fallback blocked-by stub"
+        );
+        assert!(
+            tidb_err
+                .to_string()
+                .contains("tidb_replica_read='learner' ('learner' is not supported)"),
+            "{tidb_err}"
+        );
     }
 
     #[test]
@@ -1415,6 +1430,10 @@ mod tests {
             .retry_options(RetryOptions::new(default_budget.clone(), default_budget));
         assert_eq!(KVSnapshot::transaction_options(&defaults), expected_default);
 
+        let labels = vec![metapb::StoreLabel {
+            key: "zone".to_owned(),
+            value: "z1".to_owned(),
+        }];
         let weighted = SnapshotOptions {
             priority: Priority::High,
             request_source: RequestSource {
@@ -1423,6 +1442,8 @@ mod tests {
                 explicit_request_source_type: String::new(),
             },
             not_fill_cache: true,
+            replica_read_type: StoreReplicaReadType::Mixed,
+            match_store_labels: labels.clone(),
             task_id: 9001,
             resource_group_tag: b"meta-tag".to_vec(),
             resource_group_name: "rg_sys".to_owned(),
@@ -1444,6 +1465,7 @@ mod tests {
             .task_id(9001)
             .resource_group_tag(b"meta-tag".to_vec())
             .resource_group_name("rg_sys")
+            .replica_read(tikv_client::ReplicaRead::mixed().with_match_labels(labels))
             .read_timeout(Some(Duration::from_millis(1200)));
         assert_eq!(
             KVSnapshot::transaction_options(&weighted),

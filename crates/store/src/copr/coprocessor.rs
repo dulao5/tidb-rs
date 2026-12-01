@@ -20,7 +20,7 @@ use tidb_base::errors::Error;
 use tidb_base::gostd::math;
 use tidb_base::kv::{StoreType, TiDB, TiKV};
 use tidb_kv::kv::{IsoLevel, PriorityHigh, PriorityLow, RC, RCCheckTS, ReqTypeDAG, Request, SI};
-use tidb_kv::option::ReplicaReadLeader;
+use tidb_kv::option::{ReplicaReadClosestAdaptive, ReplicaReadLeader, ReplicaReadLearner};
 use tidb_kv::{Key, KeyRange};
 use tidb_runtime::KillCancel;
 use tikv_client::proto::{coprocessor, kvrpcpb, metapb};
@@ -1966,20 +1966,40 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
 
         if req.is_staleness {
             // Stale reads need replica selection and safe-ts routing in client-rust
-            // (parity table §3.1, RR-5; N11): not supported yet.
+            // (parity table §3.1.4; N11): not supported yet.
             return Err(Error::plain(
-                "coprocessor replica read and stale read are not supported yet (client-go parity §3.1)",
+                "coprocessor stale read is not supported yet (client-go parity §3.1.4)",
             ));
         }
-        if req.replica_read != ReplicaReadLeader {
-            // Constitution Art. 5 / D07.1-D2 (ruling R44): reject non-leader replica reads with
-            // 1235 until client-rust implements replica selection (parity table §3.1, RR-4..7).
+        if req.replica_read == ReplicaReadLearner {
+            // Constitution Art. 5 / D07.1-D2 (ruling R44): `client-rust` omits `Learner` replica
+            // reads (client-go parity §3.1.4); reject `learner` explicitly with `1235`.
             return Err(tidb_base::dbterror::plannererrors::ErrNotSupportedYet
-                .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from(format!(
-                    "tidb_replica_read='{}' (only 'leader' is supported)",
-                    req.replica_read.as_str()
-                ))]));
+                .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from(
+                    "tidb_replica_read='learner' ('learner' is not supported)",
+                )]));
         }
+        // Per client-go parity §3.1.4 item 2: when `closest-adaptive` has no response-size
+        // estimation adjuster, fall back to leader reads; otherwise map `req.replica_read` +
+        // `req.match_store_labels` cleanly onto `tikv_client::ReplicaRead`.
+        let match_labels: Vec<metapb::StoreLabel> = req
+            .match_store_labels
+            .iter()
+            .map(|l| metapb::StoreLabel {
+                key: l.key.clone(),
+                value: l.value.clone(),
+            })
+            .collect();
+        let replica_read = if req.replica_read == ReplicaReadClosestAdaptive
+            && req.closest_replica_read_adjuster.is_none()
+        {
+            tikv_client::ReplicaRead::leader()
+        } else {
+            crate::driver::options::to_client_replica_read(
+                crate::driver::options::get_tikv_replica_read_type(req.replica_read),
+                &match_labels,
+            )
+        };
         // N10: the resource group name only (no RU accounting before resource control).
         let rg_name = req.resource_group_name.clone();
         // D07.0 T8 / D07.3 #416: encode ResourceGroupTag (TableId + Label; digests wait for D02.2).
@@ -2022,7 +2042,6 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         // N10: no runaway checker. `getEndPointType(task.storeType)` is TiKV here (TiFlash
         // batch cop is DEF.MPP; TiDB tasks are a D06.5 boundary stub).
         let _ = get_end_point_type(task.store_type);
-        // `MatchStoreLabels` / `redirect2Replica` need replica read (§3.1): leader only.
         let start_time = Instant::now();
         // Keep the request-rate token and send attempt in a small scope so the token is
         // released immediately after the send attempt returns (and on error, panic, or
@@ -2046,7 +2065,7 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             };
             self.shared
                 .kvclient
-                .send_req_ctx(bo, cop_req, task.region, timeout)
+                .send_req_ctx(bo, cop_req, task.region, timeout, replica_read)
                 .await
         };
         let (cop_resp, rpc_ctx, store_addr) = match send {

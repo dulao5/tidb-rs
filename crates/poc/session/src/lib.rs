@@ -875,6 +875,7 @@ const IGNORED_SYSVARS: &[&str] = &[
     "tidb_skip_isolation_level_check",
     "tidb_enable_prepared_plan_cache",
     "tidb_mem_quota_query",
+    "tidb_adaptive_closest_read_threshold",
 ];
 
 /// `sql_select_limit`'s default (`math.MaxUint64`): no limit, the only value the prototype
@@ -1231,28 +1232,15 @@ impl PocState {
             return Ok(rs);
         }
         // Constitution Art. 5 / D07.1-D2 (ruling R44): in a mixed cluster where a Go TiDB node
-        // persisted a non-`leader` global `tidb_replica_read` (loaded with relaxed validation on
-        // session connect), reject table reads with 1235 instead of silently reading the leader.
-        // Read `vars.replica_read` directly because `default_vars.stmt_ctx().is_read_only` is not
-        // set on the PoC path (every PoC SELECT is read-only). Constant SELECTs (such as
-        // `SELECT @@tidb_replica_read`) and `SET tidb_replica_read = 'leader'` remain allowed so
-        // operators can inspect and recover the session.
-        let vars = self.default_vars()?;
-        if vars.replica_read != 0 {
-            let raw = vars.get_system_var("tidb_replica_read").0;
-            let name = if raw.is_empty() {
-                "non-leader"
-            } else {
-                raw.as_str()
-            };
-            return Err(SqlError::not_supported(format!(
-                "tidb_replica_read='{name}' (only 'leader' is supported)"
-            )));
-        }
+        // persisted `tidb_replica_read = 'learner'` (loaded with relaxed validation on session
+        // connect), reject table reads with 1235 instead of silently reading the leader.
+        // Constant SELECTs (`SELECT @@tidb_replica_read`) and `SET tidb_replica_read = '...'`
+        // remain allowed so operators can inspect and recover the session.
+        let read_opts = self.read_options()?;
         let (plan, rows) = if self.txn_context()? {
-            self.txn_read(sel, params).await?
+            self.txn_read(sel, params, &read_opts).await?
         } else {
-            self.autocommit_read(sel, params, ts).await?
+            self.autocommit_read(sel, params, ts, &read_opts).await?
         };
         count_expensive(&plan);
         let rows = poc_executor::finish(&plan, rows, self.shared.dag.new_collation_enabled)?;
@@ -1268,6 +1256,17 @@ impl PocState {
         })
     }
 
+    /// Builds PoC KV [`poc_kv::ReadOptions`] from the session's `tidb_replica_read`,
+    /// `labels.zone`, and `tikv_client_read_timeout`.
+    ///
+    /// Reads `vars.replica_read` directly because `default_vars.stmt_ctx().is_read_only` is not
+    /// set on the PoC path (every PoC `SELECT` is read-only).
+    fn read_options(&mut self) -> Result<poc_kv::ReadOptions, SqlError> {
+        let vars = self.default_vars()?;
+        let zone = tidb_base::config::get_txn_scope_from_config();
+        build_poc_read_options(vars, &zone)
+    }
+
     /// A SELECT that reads a table as its own (autocommit) transaction: in synced mode with
     /// the synced schema, else at a fresh TSO with the schema visible there.
     async fn autocommit_read(
@@ -1275,6 +1274,7 @@ impl PocState {
         sel: &Select,
         params: &[Literal],
         ts: Option<TsFuture>,
+        read_opts: &poc_kv::ReadOptions,
     ) -> Result<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>), SqlError> {
         let mut ts = ts;
         let admitted = self
@@ -1287,7 +1287,7 @@ impl PocState {
                 // A TSO requested before admission (the node entered synced mode in between)
                 // may predate the admitted schema's load; take a fresh one instead.
                 ts = None;
-                self.synced_read(sel, params, admission).await?
+                self.synced_read(sel, params, admission, read_opts).await?
             }
             None => None,
         };
@@ -1295,7 +1295,9 @@ impl PocState {
             Some(done) => done,
             None => {
                 let ts = ts.unwrap_or_else(|| TsFuture::request(&self.shared.kv));
-                let (plan, rows, _) = self.read_at(sel, params, ReadTs::Future(ts), None).await?;
+                let (plan, rows, _) = self
+                    .read_at(sel, params, ReadTs::Future(ts), None, read_opts)
+                    .await?;
                 (plan, rows)
             }
         })
@@ -1321,6 +1323,7 @@ impl PocState {
         &mut self,
         sel: &Select,
         params: &[Literal],
+        read_opts: &poc_kv::ReadOptions,
     ) -> Result<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>), SqlError> {
         // `TxnCtx.CreateTime` of a lazy transaction: the context the statement entered.
         let created = Instant::now();
@@ -1337,7 +1340,7 @@ impl PocState {
         self.check_killed()?;
         let known = self.txn.as_ref().and_then(|t| t.schema_at(read_ts));
         let (plan, rows, is) = self
-            .read_at(sel, params, ReadTs::At(read_ts), known)
+            .read_at(sel, params, ReadTs::At(read_ts), known, read_opts)
             .await?;
         if stmt_ts == StmtTs::Activate {
             let vars = self.default_vars_mut()?;
@@ -1544,6 +1547,7 @@ impl PocState {
         sel: &Select,
         params: &[Literal],
         admission: Admission,
+        read_opts: &poc_kv::ReadOptions,
     ) -> Result<Option<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>)>, SqlError> {
         let Admission { schema, guard } = admission;
         let plan = self.plan(sel, &schema, params)?;
@@ -1551,14 +1555,26 @@ impl PocState {
         self.timer.set_kind(Kind::of(&plan));
         self.timer.mark(Phase::Plan);
         let (mut snapshot, start_ts, _ts_guard) = if max_ts_point_get(&plan) {
-            (self.shared.kv.latest_snapshot(), None, None)
+            (
+                self.shared
+                    .kv
+                    .latest_snapshot_with_options(read_opts.clone()),
+                None,
+                None,
+            )
         } else {
             let start_ts = TsFuture::request(&self.shared.kv).wait().await?;
             self.check_killed()?;
             self.stmt.took_ts = true;
             self.timer.mark(Phase::Tso);
             let ts_guard = self.track_start_ts(start_ts);
-            (self.shared.kv.snapshot(start_ts), Some(start_ts), ts_guard)
+            (
+                self.shared
+                    .kv
+                    .snapshot_with_options(start_ts, read_opts.clone()),
+                Some(start_ts),
+                ts_guard,
+            )
         };
         let cx = self.exec_ctx(schema.version());
         let rows = poc_executor::read_source(&plan, &mut snapshot, &cx).await;
@@ -1589,6 +1605,7 @@ impl PocState {
         params: &[Literal],
         ts: ReadTs,
         known: Option<Arc<InfoSchema>>,
+        read_opts: &poc_kv::ReadOptions,
     ) -> Result<
         (
             tidb_sql::Plan,
@@ -1607,16 +1624,19 @@ impl PocState {
             }
             self.timer.set_kind(Kind::of(&plan));
             self.timer.mark(Phase::Plan);
-            let rows = self.read_source(&plan, &is, start_ts).await?;
+            let rows = self.read_source(&plan, &is, start_ts, read_opts).await?;
             return Ok((plan, rows, is));
         }
         let mut stmt_guard = None;
         match self
-            .optimistic_read(sel, params, ts, &mut stmt_guard)
+            .optimistic_read(sel, params, ts, &mut stmt_guard, read_opts)
             .await?
         {
             Ok(done) => Ok(done),
-            Err((start_ts, raw)) => self.checked_read(sel, params, start_ts, raw).await,
+            Err((start_ts, raw)) => {
+                self.checked_read(sel, params, start_ts, raw, read_opts)
+                    .await
+            }
         }
     }
 
@@ -1640,8 +1660,12 @@ impl PocState {
         plan: &tidb_sql::Plan,
         is: &InfoSchema,
         start_ts: u64,
+        read_opts: &poc_kv::ReadOptions,
     ) -> Result<Vec<Vec<tidb_distsql::Datum>>, SqlError> {
-        let mut snapshot = self.shared.kv.snapshot(start_ts);
+        let mut snapshot = self
+            .shared
+            .kv
+            .snapshot_with_options(start_ts, read_opts.clone());
         let cx = self.exec_ctx(is.version());
         let rows = poc_executor::read_source(plan, &mut snapshot, &cx).await;
         self.timer.mark(Phase::KvRead);
@@ -1659,6 +1683,7 @@ impl PocState {
         params: &[Literal],
         ts: ReadTs,
         stmt_guard: &mut Option<StartTsGuard>,
+        read_opts: &poc_kv::ReadOptions,
     ) -> Result<
         Result<
             (
@@ -1688,7 +1713,10 @@ impl PocState {
             return Ok(Err((start_ts, None)));
         };
         self.timer.set_kind(Kind::of(&plan));
-        let mut snapshot = self.shared.kv.snapshot(start_ts);
+        let mut snapshot = self
+            .shared
+            .kv
+            .snapshot_with_options(start_ts, read_opts.clone());
         let cx = self.exec_ctx(is.version());
         let (check, rows) = futures::join!(
             self.shared.schema.check_at(&is, start_ts),
@@ -1710,6 +1738,7 @@ impl PocState {
         params: &[Literal],
         start_ts: u64,
         raw: Option<i64>,
+        read_opts: &poc_kv::ReadOptions,
     ) -> Result<
         (
             tidb_sql::Plan,
@@ -1732,7 +1761,7 @@ impl PocState {
         }
         self.timer.set_kind(Kind::of(&plan));
         self.timer.mark(Phase::Plan);
-        let rows = self.read_source(&plan, &is, start_ts).await?;
+        let rows = self.read_source(&plan, &is, start_ts, read_opts).await?;
         Ok((plan, rows, is))
     }
 
@@ -2285,12 +2314,13 @@ fn check_set(
                     ));
                 }
                 "sql_select_limit" => {}
-                // Constitution Art. 5 / D07.1-D2 (ruling R44): `SysVar::validate` rejects every
-                // valid non-`leader` value with 1235 before reaching here; only `"leader"`
-                // succeeds and matches the leader-only reads the node executes.
+                // Constitution Art. 5 / D07.1-D2 (ruling R44): `SysVar::validate` rejects
+                // `'learner'` (`6`) with 1235 before reaching here; all 6 supported replica-read
+                // modes and `tikv_client_read_timeout` are accepted and wired onto reads.
                 "tidb_replica_read" => {
-                    debug_assert_eq!(normalized, "leader");
+                    debug_assert_ne!(normalized, "learner");
                 }
+                "tikv_client_read_timeout" => {}
                 n if IGNORED_SYSVARS.contains(&n) => {}
                 n => {
                     return Err(SqlError::not_supported(format!(
@@ -2366,6 +2396,47 @@ fn params_to_literals(params: Vec<Param>) -> Result<Vec<Literal>, SqlError> {
             (_, v) => param_literal(&v),
         })
         .collect()
+}
+
+fn build_poc_read_options(
+    vars: &tidb_sessionctx::variable::session::SessionVars,
+    zone: &str,
+) -> Result<poc_kv::ReadOptions, SqlError> {
+    use tidb_kv::option as o;
+    let rr = o::ReplicaReadType(vars.replica_read);
+    if rr == o::ReplicaReadLearner {
+        return Err(SqlError::not_supported(
+            "tidb_replica_read='learner' ('learner' is not supported)",
+        ));
+    }
+    let mut match_store_labels = Vec::new();
+    let replica_read = if rr == o::ReplicaReadClosestAdaptive {
+        // PoC has no row/response-size estimation; per parity §3.1.4 item 2, route
+        // `closest-adaptive` to leader.
+        o::ReplicaReadLeader
+    } else {
+        if rr.is_closest_read() {
+            if zone.is_empty() || zone == tidb_kv::kv::GlobalReplicaScope {
+                tidb_base::log_warn!(
+                    "tidb can't read closest replicas due to it haven't zone label"
+                );
+            } else {
+                match_store_labels.push(tidb_kv::copr::StoreLabel {
+                    key: "zone".to_owned(),
+                    value: zone.to_owned(),
+                });
+            }
+        }
+        rr
+    };
+    let timeout_ms = vars.get_tikv_client_read_timeout();
+    Ok(poc_kv::ReadOptions {
+        priority: tidb_kv::kv::PriorityNormal,
+        request_source: tidb_kv::context::RequestSource::default(),
+        timeout: (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms)),
+        replica_read,
+        match_store_labels,
+    })
 }
 
 impl Session {
@@ -4507,7 +4578,6 @@ mod fence_tests {
                 "tidb_read_staleness" => "SET tidb_read_staleness = '-5'".to_owned(),
                 "tx_read_ts" => "SET tx_read_ts = '1'".to_owned(),
                 "tidb_txn_mode" => "SET tidb_txn_mode = 'optimistic'".to_owned(),
-                "tidb_replica_read" => "SET tidb_replica_read = 'follower'".to_owned(),
                 "tidb_read_consistency" => "SET tidb_read_consistency = 'weak'".to_owned(),
                 "tidb_rc_read_check_ts" => "SET tidb_rc_read_check_ts = ON".to_owned(),
                 other => format!("SET {other} = DEFAULT"),
@@ -4516,11 +4586,12 @@ mod fence_tests {
         }
     }
 
-    /// Constitution Art. 5 / D07.1-D2 (ruling R44): `SET tidb_replica_read` accepts `'leader'`
-    /// (case-insensitive, ordinal `0`, and `DEFAULT` when global is `'leader'`), rejects all
-    /// valid non-`leader` values (including `'learner'`, ordinals `1..=6`, and `DEFAULT` when
-    /// global is non-`leader`) with `1235` at SET validation time, preserves `1231` for invalid
-    /// values, and leaves the session usable with `@@tidb_replica_read = 'leader'`.
+    /// Constitution Art. 5 / specs/D07.1-store/client-go-parity.md §3.1.4 (ruling R44):
+    /// `SET tidb_replica_read` accepts all 6 supported modes (`leader`, `prefer-leader`,
+    /// `follower`, `leader-and-follower`, `closest-replicas`, `closest-adaptive`, ordinals
+    /// `0..=5`, case-insensitive, and `DEFAULT` when global is supported), rejects `'learner'`
+    /// (`6`, `SET` and `SET GLOBAL`, and `DEFAULT` when global is `'learner'`) with `1235` at
+    /// validation time, preserves `1231` for invalid values, and validates `tikv_client_read_timeout`.
     #[test]
     fn set_tidb_replica_read_art5_matrix() {
         let mut s = build_default_vars(cluster_globals(&[]), &[]).unwrap();
@@ -4531,19 +4602,12 @@ mod fence_tests {
             run_set(s, &a, |_| {}).1
         };
 
-        // Accepted: 'leader', 'LEADER', 0, DEFAULT (with global 'leader').
-        for sql in [
-            "SET tidb_replica_read = 'leader'",
-            "SET SESSION tidb_replica_read = 'LEADER'",
-            "SET tidb_replica_read = 0",
-            "SET tidb_replica_read = DEFAULT",
-        ] {
-            exec(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
-        }
-
-        // Rejected with 1235: all 6 non-leader values (names, mixed case, ordinals 1..=6, learner).
+        // Accepted: all 6 supported modes (`0..=5`, case-insensitive, DEFAULT).
         for (sql, canonical) in [
+            ("SET tidb_replica_read = 'leader'", "leader"),
+            ("SET SESSION tidb_replica_read = 'LEADER'", "leader"),
+            ("SET tidb_replica_read = 0", "leader"),
+            ("SET tidb_replica_read = DEFAULT", "leader"),
             ("SET tidb_replica_read = 'prefer-leader'", "prefer-leader"),
             ("SET tidb_replica_read = 1", "prefer-leader"),
             ("SET tidb_replica_read = 'follower'", "follower"),
@@ -4564,28 +4628,61 @@ mod fence_tests {
                 "closest-adaptive",
             ),
             ("SET tidb_replica_read = 5", "closest-adaptive"),
-            ("SET tidb_replica_read = 'learner'", "learner"),
-            ("SET SESSION tidb_replica_read = 'LEARNER'", "learner"),
-            ("SET tidb_replica_read = 6", "learner"),
-            ("SET GLOBAL tidb_replica_read = 'follower'", "follower"),
-            ("SET GLOBAL tidb_replica_read = 'learner'", "learner"),
+        ] {
+            exec(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert_eq!(s.get_system_var("tidb_replica_read").0, canonical);
+        }
+
+        // `tikv_client_read_timeout` (`0..=2147483647`) and `tidb_adaptive_closest_read_threshold`
+        // (`0..=i64::MAX`) are accepted and synced cleanly.
+        exec(&mut s, "SET tidb_replica_read = 'follower'").unwrap();
+        exec(&mut s, "SET tikv_client_read_timeout = 100").unwrap();
+        assert_eq!(s.get_tikv_client_read_timeout(), 100);
+        exec(&mut s, "SET tikv_client_read_timeout = 0").unwrap();
+        assert_eq!(s.get_tikv_client_read_timeout(), 0);
+        exec(
+            &mut s,
+            "SET tidb_adaptive_closest_read_threshold = 100000000",
+        )
+        .unwrap();
+        assert_eq!(
+            s.get_system_var("tidb_adaptive_closest_read_threshold").0,
+            "100000000"
+        );
+        exec(&mut s, "SET tidb_adaptive_closest_read_threshold = DEFAULT").unwrap();
+        assert_eq!(
+            s.get_system_var("tidb_adaptive_closest_read_threshold").0,
+            "4096"
+        );
+
+        // Rejected with 1235: only `'learner'` (`6`).
+        for sql in [
+            "SET tidb_replica_read = 'learner'",
+            "SET SESSION tidb_replica_read = 'LEARNER'",
+            "SET tidb_replica_read = 6",
+            "SET GLOBAL tidb_replica_read = 'learner'",
         ] {
             let e = exec(&mut s, sql).expect_err(sql);
             assert_eq!(e.code, 1235, "{sql}: {e:?}");
             assert_eq!(e.state, "42000", "{sql}: {e:?}");
             assert!(
                 e.message
-                    .contains(&format!("tidb_replica_read='{canonical}'")),
+                    .contains("tidb_replica_read='learner' ('learner' is not supported)"),
                 "{sql}: {}",
                 e.message
             );
-            assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
+            assert_eq!(s.get_system_var("tidb_replica_read").0, "follower");
         }
 
-        // SET GLOBAL tidb_replica_read = 'leader' still hits the read-only SET GLOBAL 1235.
-        let e = exec(&mut s, "SET GLOBAL tidb_replica_read = 'leader'").unwrap_err();
-        assert_eq!(e.code, 1235);
-        assert!(e.message.contains("SET GLOBAL"), "{}", e.message);
+        // SET GLOBAL of supported modes still hits the read-only SET GLOBAL 1235.
+        for sql in [
+            "SET GLOBAL tidb_replica_read = 'leader'",
+            "SET GLOBAL tidb_replica_read = 'follower'",
+        ] {
+            let e = exec(&mut s, sql).unwrap_err();
+            assert_eq!(e.code, 1235);
+            assert!(e.message.contains("SET GLOBAL"), "{}", e.message);
+        }
 
         // Invalid values still return 1231 on both SET and SET GLOBAL.
         for sql in [
@@ -4603,12 +4700,84 @@ mod fence_tests {
         assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
 
         // When a Go TiDB node persisted global tidb_replica_read = 'follower',
-        // `SET tidb_replica_read = DEFAULT` resolves to 'follower' and rejects with 1235.
-        let mut s_global =
+        // `SET tidb_replica_read = DEFAULT` resolves to 'follower' and succeeds.
+        let mut s_global_follower =
             build_default_vars(cluster_globals(&[("tidb_replica_read", "follower")]), &[]).unwrap();
-        let e = exec(&mut s_global, "SET tidb_replica_read = DEFAULT").unwrap_err();
+        exec(&mut s_global_follower, "SET tidb_replica_read = DEFAULT").unwrap();
+        assert_eq!(
+            s_global_follower.get_system_var("tidb_replica_read").0,
+            "follower"
+        );
+
+        // When a Go TiDB node persisted global tidb_replica_read = 'learner',
+        // `SET tidb_replica_read = DEFAULT` resolves to 'learner' and rejects with 1235.
+        let mut s_global_learner =
+            build_default_vars(cluster_globals(&[("tidb_replica_read", "learner")]), &[]).unwrap();
+        let e = exec(&mut s_global_learner, "SET tidb_replica_read = DEFAULT").unwrap_err();
         assert_eq!(e.code, 1235);
-        assert!(e.message.contains("tidb_replica_read='follower'"));
+        assert!(e.message.contains("tidb_replica_read='learner'"));
+    }
+
+    #[test]
+    fn poc_read_options_wires_replica_read_zone_adaptive_and_timeout() {
+        use tidb_kv::option as o;
+        let mut vars = build_default_vars(cluster_globals(&[]), &[]).unwrap();
+
+        vars.set_system_var("tikv_client_read_timeout", "150")
+            .unwrap();
+
+        vars.set_system_var("tidb_replica_read", "follower")
+            .unwrap();
+        let opts = build_poc_read_options(&vars, "z2").unwrap();
+        assert_eq!(opts.replica_read, o::ReplicaReadFollower);
+        assert!(opts.match_store_labels.is_empty());
+        assert_eq!(opts.timeout, Some(Duration::from_millis(150)));
+
+        vars.set_system_var("tidb_replica_read", "prefer-leader")
+            .unwrap();
+        assert_eq!(
+            build_poc_read_options(&vars, "z2").unwrap().replica_read,
+            o::ReplicaReadPreferLeader
+        );
+
+        vars.set_system_var("tidb_replica_read", "leader-and-follower")
+            .unwrap();
+        assert_eq!(
+            build_poc_read_options(&vars, "z2").unwrap().replica_read,
+            o::ReplicaReadMixed
+        );
+
+        vars.set_system_var("tidb_replica_read", "closest-replicas")
+            .unwrap();
+        let closest = build_poc_read_options(&vars, "z2").unwrap();
+        assert_eq!(closest.replica_read, o::ReplicaReadClosest);
+        assert_eq!(
+            closest.match_store_labels,
+            vec![tidb_kv::copr::StoreLabel {
+                key: "zone".to_owned(),
+                value: "z2".to_owned(),
+            }]
+        );
+
+        // Missing zone label (`"global"`) still uses ReplicaReadClosest with empty labels
+        // (and logs the Go warning).
+        let closest_no_zone =
+            build_poc_read_options(&vars, tidb_kv::kv::GlobalReplicaScope).unwrap();
+        assert_eq!(closest_no_zone.replica_read, o::ReplicaReadClosest);
+        assert!(closest_no_zone.match_store_labels.is_empty());
+
+        // `closest-adaptive` routes to leader when no size estimator exists (parity §3.1.4).
+        vars.set_system_var("tidb_replica_read", "closest-adaptive")
+            .unwrap();
+        let adaptive = build_poc_read_options(&vars, "z2").unwrap();
+        assert_eq!(adaptive.replica_read, o::ReplicaReadLeader);
+        assert!(adaptive.match_store_labels.is_empty());
+
+        // Relaxed global `'learner'` still connects, and reads reject explicitly with `1235`.
+        vars.set_system_var_with_relaxed_validation("tidb_replica_read", "learner")
+            .unwrap();
+        let err = build_poc_read_options(&vars, "z2").unwrap_err();
+        assert_eq!(err.code, 1235);
     }
 
     /// `tidb_gc_life_time` reads through `ClusterGlobals::get_tidb_table_value` (`mysql.tidb`).

@@ -27,6 +27,7 @@ struct MockStore {
     hook: Box<Hook>,
     resolved: AtomicUsize,
     sends: AtomicUsize,
+    replica_reads: Mutex<Vec<tikv_client::ReplicaRead>>,
     region_miss_backoffs: Arc<AtomicUsize>,
     send_delay: Option<Duration>,
     in_flight: AtomicUsize,
@@ -52,6 +53,7 @@ impl MockStore {
             hook: Box::new(hook),
             resolved: AtomicUsize::new(0),
             sends: AtomicUsize::new(0),
+            replica_reads: Mutex::new(Vec::new()),
             region_miss_backoffs: Arc::new(AtomicUsize::new(0)),
             send_delay: None,
             in_flight: AtomicUsize::new(0),
@@ -170,6 +172,7 @@ impl ClientHelper for Helper {
         req: coprocessor::Request,
         region: RegionVerID,
         _timeout: Duration,
+        replica_read: tikv_client::ReplicaRead,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         let cur = self.0.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.max_in_flight.fetch_max(cur, Ordering::SeqCst);
@@ -184,6 +187,7 @@ impl ClientHelper for Helper {
             tokio::time::sleep(delay).await;
         }
         self.0.sends.fetch_add(1, Ordering::SeqCst);
+        self.0.replica_reads.lock().unwrap().push(replica_read);
         if !self.0.current(region) {
             // SendReqCtx's genRegionErrorResp for a stale epoch.
             return Ok((
@@ -789,4 +793,93 @@ async fn cop_iterator_cancels_immediately_on_kill_cancel() {
         .unwrap_err();
     assert_eq!(err.code(), tidb_base::errno::ErrQueryInterrupted as isize);
     it.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cop_iterator_forwards_replica_read_and_rejects_learner_with_1235() {
+    use tidb_kv::copr::StoreLabel;
+    use tidb_kv::option::{
+        ReplicaReadClosest, ReplicaReadClosestAdaptive, ReplicaReadFollower, ReplicaReadLearner,
+    };
+
+    let ctx = &tidb_kv::Context::background();
+
+    let run = |req: Request| async move {
+        let mock = Arc::new(MockStore::new(&[], echo));
+        let store = Arc::new(new_store(Arc::new(Shared(Arc::clone(&mock))), None, 0));
+        let mut it = store
+            .get_client()
+            .build_cop_iterator(req, Variables::default(), &ClientSendOption::default())
+            .await
+            .unwrap();
+        it.open(None);
+        let res = it.next(ctx).await;
+        it.close().await.unwrap();
+        let sent = mock.replica_reads.lock().unwrap().clone();
+        (res, sent)
+    };
+
+    // 1. Follower.
+    let mut r_follower = request(&[b"a", b"z"]);
+    r_follower.replica_read = ReplicaReadFollower;
+    let (res, sent) = run(r_follower).await;
+    assert!(res.unwrap().is_some());
+    assert_eq!(sent, vec![tikv_client::ReplicaRead::follower()]);
+
+    // 2. Closest with zone label.
+    let mut r_closest = request(&[b"a", b"z"]);
+    r_closest.replica_read = ReplicaReadClosest;
+    r_closest.match_store_labels = vec![StoreLabel {
+        key: "zone".into(),
+        value: "z2".into(),
+    }];
+    let (res, sent) = run(r_closest).await;
+    assert!(res.unwrap().is_some());
+    assert_eq!(
+        sent,
+        vec![tikv_client::ReplicaRead::mixed().with_match_labels([
+            tikv_client::proto::metapb::StoreLabel {
+                key: "zone".into(),
+                value: "z2".into(),
+            }
+        ])]
+    );
+
+    // 3. ClosestAdaptive without adjuster routes to leader (parity §3.1.4 item 2).
+    let mut r_adaptive_no_adj = request(&[b"a", b"z"]);
+    r_adaptive_no_adj.replica_read = ReplicaReadClosestAdaptive;
+    let (res, sent) = run(r_adaptive_no_adj).await;
+    assert!(res.unwrap().is_some());
+    assert_eq!(sent, vec![tikv_client::ReplicaRead::leader()]);
+
+    // 4. ClosestAdaptive with adjuster returning true routes to Mixed + zone label.
+    let mut r_adaptive_adj = request(&[b"a", b"z"]);
+    r_adaptive_adj.replica_read = ReplicaReadClosestAdaptive;
+    r_adaptive_adj.closest_replica_read_adjuster = Some(Arc::new(|req, _| {
+        req.match_store_labels.push(StoreLabel {
+            key: "zone".into(),
+            value: "z2".into(),
+        });
+        true
+    }));
+    let (res, sent) = run(r_adaptive_adj).await;
+    assert!(res.unwrap().is_some());
+    assert_eq!(
+        sent,
+        vec![tikv_client::ReplicaRead::mixed().with_match_labels([
+            tikv_client::proto::metapb::StoreLabel {
+                key: "zone".into(),
+                value: "z2".into(),
+            }
+        ])]
+    );
+
+    // 5. Learner rejects explicitly with MySQL 1235 without issuing RPCs.
+    let mut r_learner = request(&[b"a", b"z"]);
+    r_learner.replica_read = ReplicaReadLearner;
+    let (res, sent) = run(r_learner).await;
+    let err = res.unwrap_err();
+    assert_eq!(err.code(), tidb_base::errno::ErrNotSupportedYet as isize);
+    assert!(err.to_string().contains("learner"), "{err}");
+    assert!(sent.is_empty());
 }

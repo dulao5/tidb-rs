@@ -311,7 +311,7 @@ impl SysVar {
     }
 
     /// Validate checks if system variable satisfies specific restriction.
-    // go: SysVar.Validate L2 (ruling R44: rejects valid non-leader values of tidb_replica_read with 1235 until client-rust replica read lands)
+    // go: SysVar.Validate L2 (ruling R44: rejects 'learner' / ordinal 6 of tidb_replica_read with 1235 because client-rust intentionally omits Learner)
     pub fn validate(&self, vars: &mut SessionVars, value: &str, scope: ScopeFlag) -> ValResult {
         // Check that the scope is correct first.
         if let Err(err) = self.validate_scope(scope) {
@@ -323,16 +323,16 @@ impl SysVar {
         if err.is_err() {
             return (normalized_value, err);
         }
-        // Constitution Art. 5 / specs/D07.1-store/spec.md §7.2 D07.1-D2 (ruling R44):
-        // client-rust does not implement replica read yet (client-go-parity.md §3.1 RR-4..7).
-        // Reject all valid non-leader enum values (prefer-leader, follower, leader-and-follower,
-        // closest-replicas, closest-adaptive, learner — including ordinals 1..=6) at SET
-        // validation time with 1235 instead of accepting them and silently routing reads to the
-        // leader, while preserving 1231 from `validate_from_type` for invalid values.
-        if self.name == "tidb_replica_read" && normalized_value != "leader" {
-            let err = ErrNotSupportedYet.gen_with_stack_by_args(vec![Arg::from(format!(
-                "tidb_replica_read='{normalized_value}' (only 'leader' is supported)"
-            ))]);
+        // Constitution Art. 5 / specs/D07.1-store/client-go-parity.md §3.1.4 (ruling R44):
+        // client-rust intentionally omits `Learner` replica read (all 6 other modes — `leader`,
+        // `prefer-leader`, `follower`, `leader-and-follower`, `closest-replicas`, `closest-adaptive`
+        // and ordinals `0..=5` — are implemented). Reject `learner` (`6`) at SET validation time
+        // with 1235 instead of accepting it and silently routing reads to the leader, while
+        // preserving 1231 from `validate_from_type` for invalid values.
+        if self.name == "tidb_replica_read" && normalized_value == "learner" {
+            let err = ErrNotSupportedYet.gen_with_stack_by_args(vec![Arg::from(
+                "tidb_replica_read='learner' ('learner' is not supported)",
+            )]);
             return (normalized_value, Err(err));
         }
         // If type validation was successful, call the (optional) validation function

@@ -69,4 +69,4 @@ R40	-	none	protocol
 R41	-	none	protocol
 R42	-	none	default schema lease (15s vs 45s)
 R43	-	none	status port plaintext /health endpoint (#594)
-R44	-	none	tidb_replica_read non-leader rejected with 1235 at SET validation time (Art. 5, D07.1-D2)
+R44	-	none	tidb_replica_read='learner' (ordinal 6) rejected with 1235 at SET validation time per client-go parity §3.1.4 (Art. 5, D07.1-D2)

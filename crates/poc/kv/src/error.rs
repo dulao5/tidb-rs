@@ -61,11 +61,31 @@ impl From<tikv_client::Error> for Error {
                     B::RegionMiss | B::RegionScheduling | B::StaleCommand => {
                         Error::RegionUnavailable
                     }
+                    B::RegionNotInitialized => {
+                        return Error::Driver(Box::new(tidb_store::driver::error::to_tidb_err(
+                            e.into(),
+                        )));
+                    }
                     B::TikvLockFast | B::TxnNotFound => Error::LockTimeout,
                     B::TikvRpc | B::ServerBusy => Error::Unavailable,
                 }
             }
             E::ResolveLockError(_) => Error::LockTimeout,
+            E::RegionError(region_err)
+                if region_err.flashback_in_progress.is_some()
+                    || region_err.flashback_not_prepared.is_some() =>
+            {
+                return Error::Driver(Box::new(tidb_store::driver::error::to_tidb_err(e.into())));
+            }
+            E::MultipleRegionErrors(v)
+                if matches!(
+                    v.first(),
+                    Some(E::RegionError(r))
+                        if r.flashback_in_progress.is_some() || r.flashback_not_prepared.is_some()
+                ) =>
+            {
+                return Error::Driver(Box::new(tidb_store::driver::error::to_tidb_err(e.into())));
+            }
             E::RegionError(_)
             | E::MultipleRegionErrors(_)
             | E::NoCurrentRegions
@@ -109,6 +129,48 @@ mod tests {
             Error::from(exhausted(B::TikvRpc)),
             Error::Unavailable(_)
         ));
+        let rni = Error::from(exhausted(B::RegionNotInitialized));
+        assert_eq!(
+            rni.as_tidb_error().unwrap().to_string(),
+            "region not Initialized"
+        );
+    }
+
+    #[test]
+    fn flashback_region_errors_expose_driver_tidb_error() {
+        use tikv_client::proto::errorpb;
+        let mk_in_progress = || {
+            tikv_client::Error::RegionError(Box::new(errorpb::Error {
+                flashback_in_progress: Some(errorpb::FlashbackInProgress {
+                    region_id: 22,
+                    flashback_start_ts: 88,
+                }),
+                ..Default::default()
+            }))
+        };
+        let err1 = Error::from(mk_in_progress());
+        assert_eq!(
+            err1.as_tidb_error().unwrap().to_string(),
+            "region 22 is in flashback progress, FlashbackStartTS is 88"
+        );
+
+        let not_prepared = tikv_client::Error::RegionError(Box::new(errorpb::Error {
+            flashback_not_prepared: Some(errorpb::FlashbackNotPrepared { region_id: 47 }),
+            ..Default::default()
+        }));
+        let err2 = Error::from(not_prepared);
+        assert_eq!(
+            err2.as_tidb_error().unwrap().to_string(),
+            "region 47 is not prepared for the flashback"
+        );
+
+        let multi = Error::from(tikv_client::Error::MultipleRegionErrors(vec![
+            mk_in_progress(),
+        ]));
+        assert_eq!(
+            multi.as_tidb_error().unwrap().to_string(),
+            "region 22 is in flashback progress, FlashbackStartTS is 88"
+        );
     }
 
     #[test]
