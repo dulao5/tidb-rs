@@ -71,7 +71,7 @@ pub fn sql_error_to_base(err: SqlError) -> Error {
 }
 
 /// Converts a PoC [`ColumnDef`] to `tidb-server`'s [`Info`] metadata struct by move.
-fn column_def_to_info_owned(col: ColumnDef) -> Info {
+pub(crate) fn column_def_to_info_owned(col: ColumnDef) -> Info {
     let tp = match col.column_type {
         ColumnType::Decimal => mysql::TypeNewDecimal,
         ColumnType::NewDate => mysql::TypeDate,
@@ -1323,9 +1323,13 @@ impl QueryCtx for PocSessionCtx {
         {
             return se.vars().stmt_ctx().warning_count();
         }
-        self.last_ok
-            .warnings
-            .max(u16::try_from(self.session.state.warnings.len()).unwrap_or(u16::MAX))
+        if self.session.state.stmt.show_warnings {
+            return 0;
+        }
+        self.last_ok.warnings.max(crate::stmt_wire_warning_count(
+            false,
+            self.session.state.warnings.len(),
+        ))
     }
 
     fn max_allowed_packet(&self) -> u64 {

@@ -865,6 +865,10 @@ const IGNORED_SYSVARS: &[&str] = &[
     "unique_checks",
     "innodb_lock_wait_timeout",
     "group_concat_max_len",
+    // DML/DDL-only sysvars (#606). Read-only PoC paths never execute DML/DDL; Router syncs into NewSession.
+    "auto_increment_increment",
+    "auto_increment_offset",
+    "tidb_batch_pending_tiflash_count",
     // Safe/validated switches explicitly allowed on PoC and synced into the new session (#541, #542).
     "div_precision_increment",
     "tidb_enable_noop_functions",
@@ -876,6 +880,17 @@ const IGNORED_SYSVARS: &[&str] = &[
 /// `sql_select_limit`'s default (`math.MaxUint64`): no limit, the only value the prototype
 /// accepts (Go's `buildSelect` adds a Limit for any other value; the prototype has none).
 const NO_SELECT_LIMIT: &str = "18446744073709551615";
+
+/// Wire OK/EOF warning count for a finished statement (`StmtCtx.WarningCount()`,
+/// `stmtctx.go:1110-1115`): returns `0` inside `SHOW WARNINGS` / `SHOW ERRORS`
+/// (`sc.InShowWarning`), while preserving the warning rows and `@@warning_count`.
+pub(crate) fn stmt_wire_warning_count(show_warnings: bool, warnings_len: usize) -> u16 {
+    if show_warnings {
+        0
+    } else {
+        u16::try_from(warnings_len).unwrap_or(u16::MAX)
+    }
+}
 
 impl PocState {
     fn check_killed(&self) -> Result<(), SqlError> {
@@ -1097,7 +1112,7 @@ impl PocState {
     ) -> Result<Response, SqlError> {
         let mut r = self.run_stmt(lowered, params, ts).await;
         self.stmt.show_warnings = matches!(lowered.stmt, Statement::ShowWarnings { .. });
-        let n = u16::try_from(self.warnings.len()).unwrap_or(u16::MAX);
+        let n = stmt_wire_warning_count(self.stmt.show_warnings, self.warnings.len());
         match &mut r {
             Ok(Response::ResultSet(rs)) => rs.warnings = n,
             Ok(Response::Encoded(rs)) => rs.warnings = n,
@@ -1150,10 +1165,13 @@ impl PocState {
                 self.end_txn(TxnEnd::Rollback);
                 Ok(ok())
             }
-            Statement::ShowWarnings { errors } => Ok(Response::ResultSet(warnings_result_set(
-                &self.warnings,
-                *errors,
-            ))),
+            Statement::ShowWarnings { errors } => {
+                let mut rs = warnings_result_set(&self.warnings, *errors);
+                for c in &mut rs.columns {
+                    apply_result_charset(c, self.results_charset.as_deref());
+                }
+                Ok(Response::ResultSet(rs))
+            }
             Statement::Kill(kill_ir) => {
                 self.run_kill(kill_ir).await?;
                 Ok(ok())
@@ -2313,20 +2331,28 @@ pub(crate) fn warnings_result_set(warns: &[SQLWarn], errors: bool) -> ResultSet 
     rs
 }
 
-/// The columns of `SHOW WARNINGS` (Go's), with no rows.
+/// The columns of `SHOW WARNINGS` / `SHOW ERRORS` (Go `buildShowWarningsSchema` +
+/// `ConvertColumnInfo`), with no rows.
 fn show_warnings_columns() -> ResultSet {
     use tidb_mysql_protocol::ColumnDef;
     use tidb_mysql_protocol::ColumnType;
-    let mut level = ColumnDef::new("Level", ColumnType::VarString).with_length(28);
-    let mut code = ColumnDef::new("Code", ColumnType::Long).with_length(4);
-    let mut message = ColumnDef::new("Message", ColumnType::VarString).with_length(2048);
-    for c in [&mut level, &mut code, &mut message] {
-        c.org_name.clear();
-    }
-    level.charset = collation::UTF8MB4_BIN;
-    message.charset = collation::UTF8MB4_BIN;
+    use tidb_mysql_protocol::constants::column_flag;
+    let str_col = |name: &str| {
+        let mut col = ColumnDef::new(name, ColumnType::VarString).with_length(256);
+        col.schema = "INFORMATION_SCHEMA".to_owned();
+        col.table = "WARNINGS".to_owned();
+        col.org_name.clear();
+        col.charset = collation::UTF8MB4_BIN;
+        col
+    };
+    let mut code = ColumnDef::new("Code", ColumnType::Long).with_length(19);
+    code.schema = "INFORMATION_SCHEMA".to_owned();
+    code.table = "WARNINGS".to_owned();
+    code.org_name.clear();
+    // Go `buildColumnWithName` sets only UnsignedFlag (clearing `ColumnDef::new`'s BINARY flag).
+    code.flags = column_flag::UNSIGNED;
     ResultSet {
-        columns: vec![level, code, message],
+        columns: vec![str_col("Level"), code, str_col("Message")],
         rows: Vec::new(),
         warnings: 0,
     }
@@ -3390,6 +3416,10 @@ impl router::PocEngine for PocState {
 
     fn append_error_warning(&mut self, warn: SQLWarn) {
         self.warnings.push(warn);
+    }
+
+    fn set_show_warnings(&mut self) {
+        self.stmt.show_warnings = true;
     }
 }
 
@@ -5123,6 +5153,291 @@ mod fence_tests {
         assert_eq!(
             recorded,
             vec![("max_execution_time".to_owned(), Some("250".to_owned()))]
+        );
+    }
+
+    #[test]
+    fn show_warnings_columns_match_go_metadata() {
+        use tidb_mysql_protocol::ColumnType;
+        use tidb_mysql_protocol::constants::column_flag;
+        use tidb_server::column::ResultEncoder;
+
+        for errors in [false, true] {
+            let rs = warnings_result_set(&[], errors);
+            assert_eq!(rs.columns.len(), 3);
+
+            let (level, code, message) = (&rs.columns[0], &rs.columns[1], &rs.columns[2]);
+            assert_eq!(level.schema, "INFORMATION_SCHEMA");
+            assert_eq!(level.table, "WARNINGS");
+            assert_eq!(level.org_table, "");
+            assert_eq!(level.name, "Level");
+            assert_eq!(level.org_name, "");
+            assert_eq!(level.column_type, ColumnType::VarString);
+            assert_eq!(level.column_length, 256);
+            assert_eq!(level.decimals, 0);
+            assert_eq!(level.flags, 0x0000);
+            assert_eq!(level.charset, collation::UTF8MB4_BIN);
+
+            assert_eq!(code.schema, "INFORMATION_SCHEMA");
+            assert_eq!(code.table, "WARNINGS");
+            assert_eq!(code.org_table, "");
+            assert_eq!(code.name, "Code");
+            assert_eq!(code.org_name, "");
+            assert_eq!(code.column_type, ColumnType::Long);
+            assert_eq!(code.column_length, 19);
+            assert_eq!(code.decimals, 0);
+            assert_eq!(code.flags, column_flag::UNSIGNED);
+            assert_eq!(code.flags & column_flag::BINARY, 0);
+            assert_eq!(code.charset, collation::BINARY);
+
+            assert_eq!(message.schema, "INFORMATION_SCHEMA");
+            assert_eq!(message.table, "WARNINGS");
+            assert_eq!(message.org_table, "");
+            assert_eq!(message.name, "Message");
+            assert_eq!(message.org_name, "");
+            assert_eq!(message.column_type, ColumnType::VarString);
+            assert_eq!(message.column_length, 256);
+            assert_eq!(message.decimals, 0);
+            assert_eq!(message.flags, 0x0000);
+            assert_eq!(message.charset, collation::UTF8MB4_BIN);
+
+            // Wire parity between `--protocol-engine=poc` (ColumnDef::encode) and
+            // `--protocol-engine=server` (MaterializedResultSet -> Info::dump), both for default
+            // utf8mb4 and custom @@character_set_results.
+            for res_cs in ["utf8mb4", "utf8"] {
+                let mut poc_cols = rs.columns.clone();
+                for c in &mut poc_cols {
+                    apply_result_charset(c, Some(res_cs));
+                }
+                let mut enc = ResultEncoder::new(res_cs);
+                for c in &poc_cols {
+                    let mut poc_wire = Vec::new();
+                    c.encode(&mut poc_wire);
+
+                    let info = server_driver::column_def_to_info_owned(c.clone());
+                    let mut srv_wire = Vec::new();
+                    info.dump(&mut srv_wire, Some(&mut enc));
+                    assert_eq!(
+                        poc_wire, srv_wire,
+                        "wire mismatch for {} under results_charset={res_cs}",
+                        c.name
+                    );
+                }
+            }
+        }
+
+        // Go `StmtCtx.WarningCount()` returns 0 in OK/EOF packets while `InShowWarning` is set,
+        // even when warnings exist, while `from_poc_show_warnings` preserves `@@warning_count`.
+        let warn = SQLWarn {
+            level: tidb_base::contextutil::WarnLevelWarning.into(),
+            err: tidb_base::errors::new("sample warning"),
+        };
+        let mut rs = warnings_result_set(std::slice::from_ref(&warn), false);
+        assert_eq!(rs.rows.len(), 1);
+        assert_eq!(stmt_wire_warning_count(false, 1), 1);
+        assert_eq!(stmt_wire_warning_count(true, 1), 0);
+        rs.warnings = stmt_wire_warning_count(true, 1);
+        let prev = router::LastStmtInfo {
+            warning_count: 1,
+            ..Default::default()
+        };
+        let next =
+            router::LastStmtInfo::from_poc_show_warnings(&prev, &Ok(Response::ResultSet(rs)));
+        assert_eq!(next.warning_count, 1);
+        assert_eq!(next.affected_rows, 0);
+        assert_eq!(next.found_rows, 1);
+    }
+
+    #[test]
+    fn issue_606_auto_increment_and_tiflash_batch_sysvars() {
+        for var in [
+            "auto_increment_increment",
+            "auto_increment_offset",
+            "tidb_batch_pending_tiflash_count",
+        ] {
+            assert!(IGNORED_SYSVARS.contains(&var), "IGNORED_SYSVARS: {var}");
+            assert!(
+                router::sync::SYNCED_SYSVARS.contains(&var),
+                "SYNCED_SYSVARS: {var}"
+            );
+        }
+
+        let mut session = validation_session(&[
+            ("auto_increment_increment", "3"),
+            ("auto_increment_offset", "2"),
+            ("tidb_batch_pending_tiflash_count", "6"),
+        ]);
+
+        // Clamping -1/-2 -> 1 and 65536 -> 65535 with warning 1292 (exact Go behavior).
+        for (sql, var, want_val) in [
+            (
+                "SET auto_increment_offset = -1",
+                "auto_increment_offset",
+                "1",
+            ),
+            (
+                "SET auto_increment_increment = -2",
+                "auto_increment_increment",
+                "1",
+            ),
+            (
+                "SET auto_increment_offset = 65536",
+                "auto_increment_offset",
+                "65535",
+            ),
+            (
+                "SET auto_increment_increment = 65536",
+                "auto_increment_increment",
+                "65535",
+            ),
+        ] {
+            let (changes, res) = run_over(&mut session, sql);
+            res.unwrap();
+            assert_eq!(warnings(&changes).len(), 1, "{sql}");
+            assert_eq!(warnings(&changes)[0].0, 1292, "{sql}");
+            assert_eq!(session.vars().get_system_var(var).0, want_val, "{sql}");
+        }
+
+        // tidb_batch_pending_tiflash_count rejects 1.5 with 1232 and accepts integers.
+        assert_eq!(
+            err("SET SESSION tidb_batch_pending_tiflash_count = 1.5").0,
+            1232
+        );
+        assert_eq!(
+            err("SET GLOBAL tidb_batch_pending_tiflash_count = 1.5").0,
+            1232
+        );
+        assert_eq!(
+            err("SET GLOBAL tidb_batch_pending_tiflash_count = 6").0,
+            1235
+        );
+        run_over(
+            &mut session,
+            "SET SESSION tidb_batch_pending_tiflash_count = 5",
+        )
+        .1
+        .unwrap();
+
+        // SELECT @@... and SHOW VARIABLES reflect the session values.
+        let mut w = Vec::new();
+        let Statement::Select(sel) = tidb_sql::parse_and_lower(
+            "SELECT @@auto_increment_increment, @@auto_increment_offset, @@tidb_batch_pending_tiflash_count",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        let rs = constant::ConstEnv {
+            server_version: "8.0.11-TiDB-tidb-rs",
+            current_db: None,
+            user: "root@127.0.0.1",
+            current_user: "root@%",
+            connection_id: 1,
+            have_ssl: "DISABLED",
+            vars: session.vars_mut(),
+            warnings: &mut w,
+        }
+        .select(&sel, &[])
+        .unwrap();
+        assert_eq!(
+            rs.rows,
+            vec![vec![Value::UInt(65535), Value::UInt(65535), Value::UInt(5)]]
+        );
+
+        let show_rs = show::show_variables(
+            session.vars_mut(),
+            false,
+            Some(&tidb_sql::ir::ShowExpr::Literal(Literal::Str(
+                "auto_increment%".into(),
+            ))),
+            None,
+            &[],
+            "8.0.11-TiDB-tidb-rs",
+            "DISABLED",
+            &mut w,
+        )
+        .unwrap();
+        assert_eq!(
+            show_rs.rows,
+            vec![
+                vec![
+                    Value::from("auto_increment_increment"),
+                    Value::from("65535")
+                ],
+                vec![Value::from("auto_increment_offset"), Value::from("65535")],
+            ]
+        );
+
+        // SET DEFAULT restores cluster global values and router::sync keeps diverged empty.
+        let Statement::Set(def) = tidb_sql::parse_and_lower(
+            "SET auto_increment_increment = DEFAULT, auto_increment_offset = DEFAULT, \
+             tidb_batch_pending_tiflash_count = DEFAULT",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        run_set(session.vars_mut(), &def, |_| {}).1.unwrap();
+        assert_eq!(
+            session.vars().get_system_var("auto_increment_increment").0,
+            "3"
+        );
+        assert_eq!(
+            session.vars().get_system_var("auto_increment_offset").0,
+            "2"
+        );
+        assert_eq!(
+            session
+                .vars()
+                .get_system_var("tidb_batch_pending_tiflash_count")
+                .0,
+            "6"
+        );
+
+        // Router sync applies all three into a NewSession without diverging.
+        let mut new_sess = validation_session(&[]);
+        let mut diverged = std::collections::BTreeSet::new();
+        let mut pending_defaults = std::collections::BTreeMap::new();
+        let Statement::Set(sync_assigns) = tidb_sql::parse_and_lower(
+            "SET auto_increment_increment = 4, auto_increment_offset = 65536, \
+             tidb_batch_pending_tiflash_count = 7",
+        )
+        .unwrap()
+        .stmt
+        else {
+            unreachable!()
+        };
+        let poc_vals = PocValues {
+            current_db: None,
+            charset: "utf8mb4".to_owned(),
+            collation: "utf8mb4_bin".to_owned(),
+            results_charset: Some("utf8mb4".to_owned()),
+        };
+        router::sync::sync_set(
+            new_sess.vars_mut(),
+            &mut diverged,
+            &mut pending_defaults,
+            true,
+            &sync_assigns,
+            &poc_vals,
+        );
+        assert!(diverged.is_empty(), "unexpected divergence: {diverged:?}");
+        assert_eq!(
+            new_sess.vars().get_system_var("auto_increment_increment").0,
+            "4"
+        );
+        assert_eq!(
+            new_sess.vars().get_system_var("auto_increment_offset").0,
+            "65535"
+        );
+        assert_eq!(
+            new_sess
+                .vars()
+                .get_system_var("tidb_batch_pending_tiflash_count")
+                .0,
+            "7"
         );
     }
 }

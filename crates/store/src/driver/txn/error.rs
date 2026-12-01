@@ -237,6 +237,8 @@ mod tests {
 
     #[test]
     fn retryable_with_lock_not_found_key() {
+        let _guard = crate::driver::TEST_REDACT_LOCK.blocking_lock();
+        tidb_base::redact::init_redact(false);
         let key = record_key(5, 7);
         let raw = format!(
             "TxnLockNotFound {{ key: {:?} }}",

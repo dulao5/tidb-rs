@@ -17,7 +17,8 @@ use serde_json::json;
 use crate::census::{self, Census, CensusPath, Control, Record, RouteProbe};
 use crate::compare::{
     ER_NOT_SUPPORTED_YET, Observed, StmtClass, Verdict, b_not_implemented, classify, compare,
-    compare_status_only, mismatch_kind, needs_warnings, strip_limit,
+    compare_status_only, is_show_variables_value_len_only_diff, mismatch_kind, needs_warnings,
+    strip_limit, verify_show_variables_value_lengths,
 };
 use crate::exec::{Outcome, Side, TlsMode};
 use crate::mysqltest::{self, Class, Item, TxnEffect};
@@ -305,29 +306,37 @@ fn brief(o: &Outcome) -> String {
     }
 }
 
-/// Judges a read through the comparator: (verdict, kind, detail). `status_only`: tolerance T4
-/// (`--disable_result_log`).
-fn judge(
+/// Judges a read through the comparator: (verdict, kind, detail, diff_lines). `status_only`:
+/// tolerance T4 (`--disable_result_log`).
+fn judge_with_diffs(
     class: &StmtClass,
     a: Observed<'_>,
     b: Observed<'_>,
     a_full: Option<&[Vec<String>]>,
     status_only: bool,
-) -> (StmtOutcome, String, String) {
+) -> (StmtOutcome, String, String, Vec<String>) {
     let (oa, ob) = (a.outcome, b.outcome);
     if let Outcome::Error { message, .. } = ob
         && b_not_implemented(oa, ob)
     {
-        return (StmtOutcome::Unsupported, String::new(), message.clone());
+        return (
+            StmtOutcome::Unsupported,
+            String::new(),
+            message.clone(),
+            Vec::new(),
+        );
     }
     match (oa, ob) {
-        (_, Outcome::Client(m)) => return (StmtOutcome::BError, "client".into(), m.clone()),
+        (_, Outcome::Client(m)) => {
+            return (StmtOutcome::BError, "client".into(), m.clone(), Vec::new());
+        }
         (Outcome::Error { .. }, Outcome::Error { .. }) => {}
         (Outcome::Error { .. }, _) => {
             return (
                 StmtOutcome::Mismatch,
                 "error".into(),
                 format!("A {} vs B {}", brief(oa), brief(ob)),
+                Vec::new(),
             );
         }
         // T1 does not cover it: a 1235 where A answered is a wrong answer, not "not yet".
@@ -336,10 +345,16 @@ fn judge(
                 StmtOutcome::Mismatch,
                 "error".into(),
                 format!("A {} vs B {}", brief(oa), brief(ob)),
+                Vec::new(),
             );
         }
         (_, Outcome::Error { code, message, .. }) => {
-            return (StmtOutcome::BError, code.to_string(), message.clone());
+            return (
+                StmtOutcome::BError,
+                code.to_string(),
+                message.clone(),
+                Vec::new(),
+            );
         }
         _ => {}
     }
@@ -349,15 +364,35 @@ fn judge(
         compare(class, a, b, a_full)
     };
     match v {
-        Verdict::Match | Verdict::BothError => (StmtOutcome::Match, String::new(), String::new()),
-        Verdict::Unsupported => (StmtOutcome::Unsupported, String::new(), String::new()),
+        Verdict::Match | Verdict::BothError => {
+            (StmtOutcome::Match, String::new(), String::new(), Vec::new())
+        }
+        Verdict::Unsupported => (
+            StmtOutcome::Unsupported,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        ),
         // `compare` never rules; the runner applies the ledger afterwards.
         Verdict::Mismatch(d) | Verdict::Ruled { diff: d, .. } => (
             StmtOutcome::Mismatch,
             mismatch_kind(oa, ob, &d).into(),
             d.join("; "),
+            d,
         ),
     }
+}
+
+#[cfg(test)]
+fn judge(
+    class: &StmtClass,
+    a: Observed<'_>,
+    b: Observed<'_>,
+    a_full: Option<&[Vec<String>]>,
+    status_only: bool,
+) -> (StmtOutcome, String, String) {
+    let (v, kind, detail, _) = judge_with_diffs(class, a, b, a_full, status_only);
+    (v, kind, detail)
 }
 
 /// The divergence ledger on a judged read (docs/testing/rulings.md): a mismatch or `b_error`
@@ -386,18 +421,121 @@ fn apply_ledger(
     }
 }
 
+const GLOBAL_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
+const GLOBAL_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+fn single_cell_result(o: &Outcome) -> Result<String, ()> {
+    match o {
+        Outcome::Rows { rows, .. } if rows.len() == 1 && rows[0].len() == 1 => {
+            Ok(rows[0][0].clone())
+        }
+        _ => Err(()),
+    }
+}
+
+/// Polls `probe(state)` at `interval` until it returns `Some(true)` (synced), `None`
+/// (unreadable/unsupported — returns `false` immediately without sleeping), or `timeout` elapses.
+async fn wait_until_global_synced<S, F>(
+    state: &mut S,
+    timeout: Duration,
+    interval: Duration,
+    mut probe: F,
+) -> bool
+where
+    F: AsyncFnMut(&mut S) -> Option<bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match probe(state).await {
+            Some(true) => return true,
+            None => return false,
+            Some(false) => {}
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(interval.min(deadline - now)).await;
+    }
+}
+
 struct Runner<'a> {
     ep: &'a Endpoints,
     opts: &'a Options,
     w: Writers,
-    /// A session for creating/dropping the per-file databases.
+    /// A session for creating/dropping the per-file databases and reading global state.
     admin: Side,
+    /// B session for polling propagated globals and measuring `SHOW VARIABLES` raw lengths
+    /// without mutating test connection session state.
+    b_admin: Side,
+    /// Cached `(a_max_value_bytes, b_max_value_bytes)` for `SHOW [GLOBAL|SESSION] VARIABLES [LIKE ...]`.
+    show_vars_cache: BTreeMap<String, Option<(usize, usize)>>,
     totals: FileCounts,
     /// B's route trace and the census records so far.
     probe: &'a RouteProbe,
     census: Vec<Record>,
     /// The divergence ledger: mismatches it covers become `ruled:<id>`.
     ledger: &'a mut Ledger,
+}
+
+impl Runner<'_> {
+    /// After an A-only `SET GLOBAL` succeeds on A, waits until B observes A's new global value
+    /// (polling briefly up to `GLOBAL_SYNC_TIMEOUT`), skipping instance-only or unsupported vars.
+    async fn sync_global_vars(&mut self, sql: &str) {
+        let vars = mysqltest::global_set_vars(sql);
+        if vars.is_empty() {
+            return;
+        }
+        self.show_vars_cache.clear();
+        for var in vars {
+            let q = format!("SELECT @@global.{var}");
+            let Ok(a_val) = single_cell_result(&self.admin.query(&q).await) else {
+                continue;
+            };
+            match single_cell_result(&self.b_admin.query(&q).await) {
+                Ok(b_val) if b_val == a_val => continue,
+                Err(()) => continue,
+                Ok(_) => {}
+            }
+            let scope_q = format!(
+                "SELECT VARIABLE_SCOPE FROM INFORMATION_SCHEMA.VARIABLES_INFO \
+                 WHERE VARIABLE_NAME = '{var}'"
+            );
+            if let Ok(scope) = single_cell_result(&self.admin.query(&scope_q).await)
+                && scope.trim_matches('"').eq_ignore_ascii_case("INSTANCE")
+            {
+                continue;
+            }
+            let _ = wait_until_global_synced(
+                &mut self.b_admin,
+                GLOBAL_SYNC_TIMEOUT,
+                GLOBAL_SYNC_POLL_INTERVAL,
+                async |b| match single_cell_result(&b.query(&q).await) {
+                    Ok(v) => Some(v == a_val),
+                    Err(()) => None,
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn show_variables_max_bytes(
+        &mut self,
+        sv: &mysqltest::ShowVariablesQuery,
+    ) -> Option<(usize, usize)> {
+        let key = sv.base_query();
+        if let Some(cached) = self.show_vars_cache.get(&key) {
+            return *cached;
+        }
+        let a = self.admin.show_variables_max_value_bytes(&key).await;
+        let b = self.b_admin.show_variables_max_value_bytes(&key).await;
+        let res = match (a, b) {
+            (Some((a_max, true)), Some((b_max, true))) => Some((a_max, b_max)),
+            _ => None,
+        };
+        self.show_vars_cache.insert(key, res);
+        res
+    }
 }
 
 /// One statement's record.
@@ -741,9 +879,14 @@ impl Runner<'_> {
 
         match class {
             Class::Write => {
-                if !a_failed && mysqltest::creates_session_binding(sql) {
-                    conn.plan_diverged
-                        .insert(SESSION_BINDING.into(), (line, sql.to_string()));
+                if !a_failed {
+                    if mysqltest::creates_session_binding(sql) {
+                        conn.plan_diverged
+                            .insert(SESSION_BINDING.into(), (line, sql.to_string()));
+                    }
+                    if conn.b_login.is_none() {
+                        self.sync_global_vars(sql).await;
+                    }
                 }
                 out
             }
@@ -906,7 +1049,34 @@ impl Runner<'_> {
                 let class = classify(class_sql, &cols, p.sorted);
                 let obs_a = Observed::new(&oa, wa.as_deref());
                 let obs_b = Observed::new(&ob, wb.as_deref());
-                let (mut v, mut kind, mut detail) = judge(&class, obs_a, obs_b, None, !result_log);
+                let (mut v, mut kind, mut detail, diff_lines) =
+                    judge_with_diffs(&class, obs_a, obs_b, None, !result_log);
+                if v == StmtOutcome::Mismatch
+                    && result_log
+                    && let Some(sv) = mysqltest::parse_show_variables(class_sql)
+                    && is_show_variables_value_len_only_diff(&oa, &ob, &diff_lines)
+                    && let Some((a_max_bytes, b_max_bytes)) =
+                        self.show_variables_max_bytes(&sv).await
+                {
+                    match verify_show_variables_value_lengths(
+                        &oa,
+                        &ob,
+                        &diff_lines,
+                        a_max_bytes,
+                        b_max_bytes,
+                    ) {
+                        Verdict::Match => {
+                            v = StmtOutcome::Match;
+                            kind.clear();
+                            detail.clear();
+                        }
+                        Verdict::Mismatch(new_d) => {
+                            kind = mismatch_kind(&oa, &ob, &new_d).into();
+                            detail = new_d.join("; ");
+                        }
+                        _ => {}
+                    }
+                }
                 let mut fetched_full = false;
                 if v == StmtOutcome::Mismatch
                     && result_log
@@ -920,7 +1090,8 @@ impl Runner<'_> {
                     let mut full = conn.a.query(&full_sql).await;
                     rewrite(&mut full, p);
                     if let Outcome::Rows { rows, .. } = &full {
-                        (v, kind, detail) = judge(&class, obs_a, obs_b, Some(rows), false);
+                        (v, kind, detail, _) =
+                            judge_with_diffs(&class, obs_a, obs_b, Some(rows), false);
                     }
                 }
                 let (v, kind) = apply_ledger(self.ledger, test, sql, v, kind, &detail);
@@ -1062,12 +1233,11 @@ pub async fn run(
         .ensure_connected()
         .await
         .map_err(|e| format!("cannot connect to A: {e}"))?;
-    let mut b_probe = Side::new("B", &ep.b, &ep.user, &ep.password, None, ep.tls, ep.timeout)?;
-    b_probe
+    let mut b_admin = Side::new("B", &ep.b, &ep.user, &ep.password, None, ep.tls, ep.timeout)?;
+    b_admin
         .ensure_connected()
         .await
         .map_err(|e| format!("cannot connect to B: {e}"))?;
-    b_probe.disconnect().await;
 
     census.expected = 0;
     for t in &tests {
@@ -1078,6 +1248,8 @@ pub async fn run(
         opts,
         w,
         admin,
+        b_admin,
+        show_vars_cache: BTreeMap::new(),
         totals: FileCounts::default(),
         probe,
         census: Vec::new(),
@@ -1168,7 +1340,7 @@ pub async fn run(
             _ => Vec::new(),
         };
         let class = classify(census::CONTROL_SQL, &cols, false);
-        let (v, _, _) = judge(
+        let (v, _, _, _) = judge_with_diffs(
             &class,
             Observed::new(&oa, None),
             Observed::new(&ob, None),
@@ -1178,6 +1350,7 @@ pub async fn run(
         census.control = Control::Judged(v.name().to_string());
     }
     r.admin.disconnect().await;
+    r.b_admin.disconnect().await;
     let t = &r.totals;
     println!(
         "TOTAL {n} files, {} statements, {} reads: match {} mismatch {} ruled {} unsupported {} b_error {} | a_error {} skipped {} write {} | B rejected {} session statements, {} schema-lag retries; {:.0}s",
@@ -1473,5 +1646,80 @@ mod tests {
         );
         assert_eq!(db_name("executor/aggregate"), "executor__aggregate");
         assert_eq!(tsv("a\tb\nc\\"), "a\\tb\\nc\\\\");
+    }
+
+    #[test]
+    fn bounded_global_sync_poll_helper() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Immediate sync returns true after 1 probe with no extra delay.
+            let mut calls = 0usize;
+            assert!(
+                wait_until_global_synced(
+                    &mut calls,
+                    Duration::from_secs(1),
+                    Duration::from_millis(50),
+                    async |c| {
+                        *c += 1;
+                        Some(true)
+                    },
+                )
+                .await
+            );
+            assert_eq!(calls, 1);
+
+            // 2. Converges after transient false probes within timeout.
+            let mut calls = 0usize;
+            assert!(
+                wait_until_global_synced(
+                    &mut calls,
+                    Duration::from_secs(1),
+                    Duration::from_millis(5),
+                    async |c| {
+                        *c += 1;
+                        Some(*c >= 3)
+                    },
+                )
+                .await
+            );
+            assert_eq!(calls, 3);
+
+            // 3. Unsupported / unreadable var (None) exits immediately without waiting.
+            let mut calls = 0usize;
+            let t0 = Instant::now();
+            assert!(
+                !wait_until_global_synced(
+                    &mut calls,
+                    Duration::from_secs(5),
+                    Duration::from_millis(50),
+                    async |c| {
+                        *c += 1;
+                        None
+                    },
+                )
+                .await
+            );
+            assert_eq!(calls, 1);
+            assert!(t0.elapsed() < Duration::from_secs(1));
+
+            // 4. Never syncing stops once timeout elapses.
+            let mut calls = 0usize;
+            assert!(
+                !wait_until_global_synced(
+                    &mut calls,
+                    Duration::from_millis(25),
+                    Duration::from_millis(5),
+                    async |c| {
+                        *c += 1;
+                        Some(false)
+                    },
+                )
+                .await
+            );
+            assert!(calls >= 2);
+        });
     }
 }
