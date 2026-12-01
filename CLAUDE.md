@@ -104,6 +104,21 @@ file and over any task description.
     production code — use `tidb_base::panic_guard::catch_unwind_{silent,capture,future}` (enforced
     by `scripts/check_log_parity.py` and `scripts/log_parity_ratchet.tsv`).
 
+13. **The PoC is frozen (owner decision 2026-12-01, #609 Q5)**: no new features in `crates/poc`
+    — only crash and data-correctness fixes, and code that removes a PoC part. Parts switch over
+    to the new stack gradually: every new-stack PR body has a line **"PoC replaced:"** naming the
+    PoC part it makes unnecessary (and deletes, or says when it can be deleted), or "none".
+    Reviewers check this line.
+14. **Heavy operators are a single-threaded core plus a worker shell (#609 B1)**: hash join,
+    hash aggregation, sort and other heavy executors put their algorithm state machine in a
+    synchronous `*Core` type (no channels, no tasks; ported L1 with `// go:` markers) and keep
+    Go's goroutine/channel structure in a separate shell module. New heavy executors are written
+    this way from the start.
+15. **Work in progress (owner decision 2026-12-01, #609 Q3)**: at most 15 blocks are open at a
+    time, and a vertical slice ends with a close-out: every block it touched is either finished
+    or its remaining functions are assigned to a named later slice. Progress counts only
+    statements the new stack executes in strict mode with results equal to Go.
+
 ## 3. Verify before opening a PR
 
 These are the CI checks (`.github/workflows/ci.yml`); run all of them — for a task without a
