@@ -101,6 +101,28 @@ pub fn normalize_etcd_endpoints(addrs: &[String], has_tls: bool) -> Vec<String> 
         .collect()
 }
 
+/// Resolves etcd gRPC keepalive `(time, timeout)` from `[tikv-client]`, matching Go
+/// `pkg/store/etcd.go:77-80` (`time.Duration(cfg.TiKVClient.GrpcKeepAliveTime) * time.Second`,
+/// `time.Duration(cfg.TiKVClient.GrpcKeepAliveTimeout) * time.Second`):
+/// - `time` is clamped to at least 10 s (`grpc-go` `KeepaliveMinPingTime`).
+/// - `timeout` truncates `f64` to whole seconds; values truncating to `<= 0` fall back to
+///   `grpc-go`'s `defaultClientKeepaliveTimeout` (20 s).
+// glue: matches Go pkg/store/etcd.go:77-80 integer-second truncation for etcd keepalive timeout
+fn resolve_etcd_grpc_keepalive(tikv_cfg: &config::TikvTiKVClient) -> (Duration, Duration) {
+    const MIN_KEEPALIVE_TIME_SECS: usize = 10;
+    const DEFAULT_GRPC_KEEPALIVE_TIMEOUT_SECS: u64 = 20;
+
+    let time =
+        Duration::from_secs(tikv_cfg.grpc_keep_alive_time.max(MIN_KEEPALIVE_TIME_SECS) as u64);
+    let timeout_secs = tidb_base::gostd::conv::f64_to_i64(tikv_cfg.grpc_keep_alive_timeout);
+    let timeout = if timeout_secs > 0 {
+        Duration::from_secs(timeout_secs as u64)
+    } else {
+        Duration::from_secs(DEFAULT_GRPC_KEEPALIVE_TIMEOUT_SECS)
+    };
+    (time, timeout)
+}
+
 /// Translates pure-Rust `TlsConfig` and `TiKVClient` keepalive config into
 /// `etcd_client::ConnectOptions` with explicit connect and optional request timeouts.
 // glue: translates pure-Rust TlsConfig and TiKVClient keepalive config into etcd_client::ConnectOptions
@@ -110,8 +132,7 @@ pub fn build_connect_options_with_timeouts(
     connect_timeout: Duration,
     request_timeout: Option<Duration>,
 ) -> ConnectOptions {
-    let (keepalive_time, keepalive_timeout) =
-        crate::driver::resolve_grpc_keepalive(&cfg.tikv_client);
+    let (keepalive_time, keepalive_timeout) = resolve_etcd_grpc_keepalive(&cfg.tikv_client);
     let mut opts = ConnectOptions::new()
         .with_connect_timeout(connect_timeout)
         .with_keep_alive(keepalive_time, keepalive_timeout)
@@ -300,6 +321,38 @@ mod tests {
         assert_eq!(
             normalize_etcd_endpoints(&["http://127.0.0.1:2379".to_owned()], false),
             vec!["http://127.0.0.1:2379"]
+        );
+    }
+
+    #[test]
+    fn etcd_keepalive_truncates_timeout_to_whole_seconds() {
+        let mut cfg = config::new_config().tikv_client;
+        cfg.grpc_keep_alive_time = 0;
+        cfg.grpc_keep_alive_timeout = 0.2;
+        assert_eq!(
+            resolve_etcd_grpc_keepalive(&cfg),
+            (Duration::from_secs(10), Duration::from_secs(20))
+        );
+
+        cfg.grpc_keep_alive_time = 10;
+        cfg.grpc_keep_alive_timeout = 3.9;
+        assert_eq!(
+            resolve_etcd_grpc_keepalive(&cfg),
+            (Duration::from_secs(10), Duration::from_secs(3))
+        );
+
+        cfg.grpc_keep_alive_time = 30;
+        cfg.grpc_keep_alive_timeout = 0.0;
+        assert_eq!(
+            resolve_etcd_grpc_keepalive(&cfg),
+            (Duration::from_secs(30), Duration::from_secs(20))
+        );
+
+        cfg.grpc_keep_alive_time = 5;
+        cfg.grpc_keep_alive_timeout = 5.0;
+        assert_eq!(
+            resolve_etcd_grpc_keepalive(&cfg),
+            (Duration::from_secs(10), Duration::from_secs(5))
         );
     }
 }
