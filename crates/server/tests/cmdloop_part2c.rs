@@ -959,12 +959,19 @@ async fn open_authed_ctx(
     ctx
 }
 
+// Serializes all tests in this binary: every test runs `ClientConn::run()`, which mutates
+// process-global connection/disconnection/multi-query metrics (`disconnection_total`,
+// `multi_query_sample_count`, `connections_for_group`) and/or `instance.max_connections`.
+// Any new test in this binary must acquire this lock (#588, #634).
+static GLOBAL_METRICS_AND_CONFIG_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 // ---------------------------------------------------------------------------
 // 1. Multi-statement OFF / WARN / ON + COM_SET_OPTION + trailing NUL + SERVER_MORE_RESULTS_EXISTS
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn multi_statement_modes_and_com_set_option_and_trailing_nul() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
     let driver = CmdTestDriver::new(mp);
     let mgr = ServerSessionManager::new_simple();
@@ -1094,12 +1101,6 @@ async fn multi_statement_modes_and_com_set_option_and_trailing_nul() {
 // 2. COM_CHANGE_USER (rollback, ZstdLevel=0, 1040, charset skip) & COM_RESET_CONNECTION
 // ---------------------------------------------------------------------------
 
-// Serializes tests in this binary that run COM_CHANGE_USER against the process-global
-// `instance.max_connections` config mutated by the 1040 rollback test below. Any new test
-// touching `instance.max_connections` or exercising `1040` connection-count checks must
-// acquire this lock.
-static GLOBAL_MAX_CONN_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 struct ResetMaxConnectionsGuard;
 
 impl Drop for ResetMaxConnectionsGuard {
@@ -1110,7 +1111,7 @@ impl Drop for ResetMaxConnectionsGuard {
 
 #[tokio::test]
 async fn com_change_user_rollback_1040_zstd0_and_com_reset_connection_preserves_conn_db() {
-    let _max_conn_lock = GLOBAL_MAX_CONN_MUTEX.lock().await;
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![
         make_user("alice", "pw1", SelectPriv, "rg_a"),
         make_user("bob", "pw2", SelectPriv, "rg_b"),
@@ -1228,6 +1229,7 @@ async fn com_change_user_rollback_1040_zstd0_and_com_reset_connection_preserves_
 
 #[tokio::test]
 async fn com_refresh_shutdown_stats_ping_gbk_input_decoder_and_show_session_uptime() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![
         make_user("reader", "", SelectPriv, "default"),
         make_user(
@@ -1498,6 +1500,7 @@ async fn build_field_list_infoschema() -> Arc<tidb_infoschema::InfoSchemaV2> {
 
 #[tokio::test]
 async fn com_field_list_returns_default_values_and_enforces_1142_privilege() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![
         make_user(
             "allowed",
@@ -1649,6 +1652,7 @@ async fn com_field_list_returns_default_values_and_enforces_1142_privilege() {
 
 #[tokio::test]
 async fn wait_timeout_zero_infinite_and_idle_txn_timeout_and_shutdown_drain() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
     let driver = CmdTestDriver::new(mp);
     let mgr = ServerSessionManager::new_simple();
@@ -1751,6 +1755,7 @@ async fn wait_timeout_zero_infinite_and_idle_txn_timeout_and_shutdown_drain() {
 
 #[tokio::test]
 async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_replacement() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
     let driver = CmdTestDriver::new(mp);
     let mgr = ServerSessionManager::new_simple();
@@ -1862,7 +1867,7 @@ async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_r
 
 #[tokio::test]
 async fn conn_control_resyncs_across_change_user_rollback_and_reset_connection() {
-    let _max_conn_lock = GLOBAL_MAX_CONN_MUTEX.lock().await;
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![
         make_user("alice", "pw1", SelectPriv, "default"),
         make_user("bob", "pw2", SelectPriv, "default"),
@@ -1978,6 +1983,7 @@ async fn conn_control_resyncs_across_change_user_rollback_and_reset_connection()
 
 #[tokio::test]
 async fn handle_query_retries_once_on_stmt_action_retry_ready_and_replaces_txn_err() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
     let driver = CmdTestDriver::new(mp);
     let mgr = ServerSessionManager::new_simple();
@@ -2070,6 +2076,7 @@ async fn handle_query_retries_once_on_stmt_action_retry_ready_and_replaces_txn_e
 
 #[tokio::test]
 async fn com_stmt_opcodes_dispatch_and_unknown_opcode_returns_1105() {
+    let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
     let driver = CmdTestDriver::new(mp);
     let mgr = ServerSessionManager::new_simple();
