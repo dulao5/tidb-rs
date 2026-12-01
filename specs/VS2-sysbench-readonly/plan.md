@@ -23,7 +23,7 @@
    - **Phase 2（真实统计加载与新栈 `EXPLAIN`，VS2-05 → VS2-07）**：补齐真实统计数据结构与基数估算第 2 部分（D11.1 / D10.6 / D00.1 P1-1）→ 移植只读统计信息加载、缓存与同步加载（D11.2 / D09.13 / D06.5，经倒置接口直接走 `tidb-tablecodec` KV 快照扫描，不引入内部 SQL 会话池）→ 移植非 `ANALYZE` 的新栈 `EXPLAIN`（D08.11 / D08.12 / D10.1 / D10.9 / D09.16 / D12.12）并解锁 `precheck.rs` 中的只读 `EXPLAIN`。
    - **Phase 3（Domain Schema 切流与只读 `BEGIN`/`COMMIT`/`ROLLBACK`，VS2-08 → VS2-09）**：完成 D06.5 第 2g 部分并将 `--schema-sync-engine` 默认切换为 `domain`（在生产路径启用双栈 MDL 上报，解除显式事务上新栈的前置安全禁令）→ 接通新栈 `BEGIN`/`START TRANSACTION`/`COMMIT`/`ROLLBACK` 与 `autocommit=0`（D09.16 / D12.12 / D05.3 / D05.4），替代 `crates/poc/session/src/txn.rs`。
    - **Phase 4（全量严格验收与规则 15 收口，VS2-10 → VS2-11）**：端到端正确性、真实统计 `EXPLAIN` 与 sysbench 性能验收；关闭 4 个块（D08.11、D06.5、D11.1、D11.2），将其余所有触及块的剩余函数分配到命名后续切片。
-4. **两条需负责人确认的点（§9.1）**：统计信息 v1 兼容例外（B2）是否随本切片定稿（默认先按 Go 移植 v1+v2，不阻塞开工）；统计信息缓存（A3）是先按 Go `LFU`/`MapCache` 移植还是单独先签 A3 统计缓存 spec（建议先按 Go 移植，满足 N13 不可变快照约束，避免阻塞）。
+4. **无需阻塞开工的负责人决定（§9）**：本切片全部按 Go v8.5.8 行为忠实移植（含统计信息 v1+v2 读取路径及 `MapCache`/`LFU` 统计缓存，不提前依赖尚未定稿的 B2/A3 例外 spec），不引入新的用户可见差异，可直接进入评审与实现。
 
 ---
 
@@ -175,10 +175,11 @@ Phase 4（集成验收与收口）:
 
 ### 4.3 真实统计信息加载与估算（VS2-05 → VS2-06b）
 
-1. **N0 分层与无内部 SQL 直读设计**：
+1. **N0 分层与无内部 SQL 直读设计（`L2` 承载改写与等价性契约）**：
    - 依据 `layers.toml`，`tidb-statistics` 位于 rank 10，`tidb-store` 位于 rank 11，`tidb-domain` 位于 rank 12，`tidb-session` 位于 rank 15。只读节点不启用写路径型 `SysSessionPool`（D06.5 spec §1.4 第 10 条）。
-   - 采用与 D06.7（`SysVarCache`）、D04.1（权限表加载）和 D06.5 第 2e 部分（MDL）完全一致的**接口倒置**模式：在 `tidb-statistics`（rank 10）定义窄异步 trait `StatsStorageReader`，封装对 6 张系统表（`mysql.stats_meta`、`mysql.stats_histograms`、`mysql.stats_buckets`、`mysql.stats_top_n`、`mysql.stats_fm_sketch`、`mysql.stats_extended`）的只读点查/范围扫描；在 `tidb-domain`（rank 12）借助 `tidb-infoschema` 动态解析系统表 `TableInfo` + `tidb-tablecodec::rowcodec` 解码 + `ctrl_kv`（`ControlRuntime` 独立 2 线程运行时）直接扫描 TiKV 快照。
-   - 这样既不打破 N0 依赖方向、不依赖 `D12.12` 内部 SQL 执行器，又保证统计后台循环与查询工作线程池隔离，且永远不会产生任何 TiKV 写入。
+   - **归类为 `L2`（Rust 化承载改写，非 L3）**：底层行解码与元数据查找仍复用已按 L1 移植的 `tidb-tablecodec::rowcodec` 与 `tidb-infoschema`（底层存储客户端仍沿用已签 ADR 0008 的 L3 `client-rust`），仅将 Go 中通过 `SysSessionPool` 执行内部 SQL 读取 6 张系统表（`mysql.stats_meta`、`mysql.stats_histograms`、`mysql.stats_buckets`、`mysql.stats_top_n`、`mysql.stats_fm_sketch`、`mysql.stats_extended`）的承载方式，改为与 D06.7（`SysVarCache`）、D04.1（权限表加载）和 D06.5 第 2e 部分（MDL）一致的**接口倒置 + 只读 KV 快照扫描**：在 `tidb-statistics`（rank 10）定义窄异步 trait `StatsStorageReader`，在 `tidb-domain`（rank 12）通过 `tidb-infoschema` 动态解析 6 张系统表的 `TableInfo` + `tidb-tablecodec::rowcodec` 解码 + `ctrl_kv`（`ControlRuntime` 独立 2 线程运行时）直接扫描 TiKV 快照。
+   - **理由**：(a) 遵循 N0 依赖方向（rank 10 不反向依赖 rank 14/15 执行器/会话与 D12.12 内部 SQL 池）；(b) 从架构上保证零 TiKV 写入路径；(c) 后台统计刷新与前台查询 `ExecPool` 隔离，避免高并发查询饿死统计加载。
+   - **等价性契约与对照测试**：直读路径解析产出的每一行 `stats_meta`、`stats_histograms`、`stats_buckets`、`stats_top_n`、`stats_fm_sketch`、`stats_extended` 及最终装配出的 `statistics.Table`（`RealtimeCount`、`ModifyCount`、`Version`、`LastAnalyzeVersion`、各列/索引的 `Histogram` 桶上下界/计数/NDV、`TopN`、`CMSketch`、`FMSketch`、`ExtendedStatsColl`）必须与 Go 内部 SQL 路径返回的结果**逐字段完全等价**。VS2-06b 必须配真实集群对照测试：由 Go TiDB v8.5.8 执行 `ANALYZE TABLE`（覆盖整数/字符串/小数/时间列、主键与二级索引、`TopN`、空表与更新后的 `modify_count`）写入 TiKV，验证 `tidb-rs` 直读解码出的统计对象与 Go 侧 `SHOW STATS_META` / `SHOW STATS_HISTOGRAMS` / `SHOW STATS_BUCKETS` / `SHOW STATS_TOP_N` 及最终 `EXPLAIN` 完全一致。
 2. **N13 共享不可变快照纪律**：
    - 严格沿用 [D11.1 spec §3](../D11.1-statistics/spec.md)：缓存中每张表为不可变 `Arc<Table>`，无内部可变性（`check_model_mutability.py` 覆盖 `crates/statistics/src`）；后台 `Update` / `InitStatsLite` / 同步加载 / LFU 淘汰全部经 `copy()` / `shallow_copy()` 构造新表后整体替换缓存项；`TopN` 在构造时算好 `total_count`/`min_count`；`GetSelectivityByFilter` 改用列副本而不原地写共享 `Column.Index`。
 3. **与 Plan Cache 的联动**：
@@ -335,30 +336,21 @@ Phase 4（集成验收与收口）:
 
 ### 9.1 需要负责人决定
 
-按宪章第九条 1，仅列出涉及例外 spec 或用户可见差异的两点；若暂不批复例外，按宪章第三条 3 默认按选项 A（忠实照 Go 移植）执行，**不阻塞本切片开工**：
-
-1. **统计信息 v1 兼容（例外 B2，当前仅"原则同意"，尚无正式 spec）**：
-   - 背景：`sbtest1` 在 v8.5.8 上执行 `ANALYZE TABLE` 产出的是 **v2 统计信息**，但历史集群或集成测试中可能存在 v1 统计表（`CMSketch`、`getIndexRowCountForStatsV1`、`EnumRangeValues` 等）。
-   - **选项 A（推荐，不阻塞）**：在 VS2-05/VS2-06 中按 Go v8.5.8 同时移植 v1 与 v2 读取路径（约多 ~350 行 `CMSketch` 与 `getIndexRowCountForStatsV1`），与 Go 行为 100% 一致，不需要等待 B2 正式 spec 或登记用户可见差异。
-   - **选项 B**：先单开并确认 B2 正式 spec（含围栏与 `rulings.toml`），跳过 v1 路径，遇到 v1 统计按无统计（pseudo）处理。
-   - 建议 **A**：增量代码量小且避免引入用户可见的 `EXPLAIN` 计划差异。
-2. **统计信息缓存（例外 A3 统计缓存部分，当前仅"原则同意"，尚无正式 spec）**：
-   - 背景：ROADMAP 中 D11.2 标注"缓存按 A3"，但目前只有 plan cache 有已确认的 A3 spec，统计信息缓存尚未立项 A3 spec。
-   - **选项 A（推荐，不阻塞）**：在 VS2-06a 中按 Go 的 `StatsCache`（`MapCache` + `LFU`）结构忠实移植，同时严格遵守已确认的 N13 共享不可变 `Arc<Table>` 与写时复制规则（淘汰在副本上调用 `DropEvicted`），行为与 `tidb_stats_cache_mem_quota` 一致。
-   - **选项 B**：先起草并确认 A3 统计信息缓存例外 spec，再开工 VS2-06a。
-   - 建议 **A**：`MapCache` + `LFU` 仅约 400 行且语义清晰，先跑通真实统计闭环，后续若有内存/锁争用实测瓶颈再立 A3 优化例外。
+**无。** 本切片全部严格按 Go v8.5.8 行为移植，不引入新的用户可见差异、未确认例外 spec 或 ROADMAP 方向变更（宪章第三条 3、第九条 1；`CLAUDE.md` §4）。
 
 ### 9.2 维护者已定
 
-按宪章第九条 2，以下工程拆分、内部承载与验证安排由维护者（协调人与评审人）决定，不单独请示负责人：
+按宪章第九条 2，以下按 Go 默认行为落地的决定、工程拆分、内部承载与验证安排由维护者（协调人与评审人）决定，不单独请示负责人：
 
-1. **按 4 阶段 11 个工作项拆解（`VS2-01`–`VS2-11`）**，并将原 `VS2-06` 拆为 `VS2-06a`（缓存与只读 KV 读取）和 `VS2-06b`（同步加载与规划器/Domain 接线），`VS2-04` 拆为 `VS2-04a`（`SUM`/聚合）与 `VS2-04b`（`DISTINCT`），保证每笔 PR 规模可控且支持并行推进。
-2. **D11.2 采用只读 KV 直读接口倒置（`StatsStorageReader`）**：不移植内部 SQL 会话池（`SysSessionPool`、`util/pool.go`、`util/util.go` 的 SQL 执行包装），经 `tidb-infoschema` + `tidb-tablecodec` + `ControlRuntime`（`ctrl_kv`）直接扫描 6 张 `mysql.stats_*` 系统表快照（与 D06.7/D04.1/D06.5 第 2e 部分一致）。
-3. **Tracker 归类调整**：在 VS2-06a 的成对 tracker PR 中，将 `pkg/statistics/handle/storage/read.go`（22 个）和 `stats_read_writer.go` 的 4 个只读方法从 `X` 改归 `D11.2`。
-4. **D12.3 `HashAggExec` 保持现有已合入结构**：VS2-03 仅补 `buildHashAgg`/`buildStreamAgg` 接线，核壳分离重构留给 #612 单列的 `N6 HashAgg 试点`。
-5. **`EXPLAIN` 仅解锁非 `ANALYZE`**：`EXPLAIN ANALYZE` 仍由 #561 单独跟进；VS2-07 负责 `EXPLAIN`（含 `brief`/`row`/`verbose`/`dot`）在真实统计下与 Go 一致。
-6. **新栈显式事务内禁止静默回退 PoC**：遇到未支持语句直接报 1235，防止 TSO 与 MDL 语义撕裂。
-7. **规则 15 命名后续切片划分**：按 §7.2 的 10 个命名切片登记剩余函数，并在 VS2-11 关闭 D08.11、D06.5、D11.1、D11.2 四个块。
+1. **统计信息 v1 读取路径按 Go 忠实移植（不启用未定稿的 B2 例外）**：例外 B2 当前仅处于"原则同意"状态、尚未签正式 spec（按宪章第三条 3 未确认的一律按 Go 移植）。在 VS2-05/VS2-06 中同时移植 v1 与 v2 读取路径（`CMSketch`、`getIndexRowCountForStatsV1`、`EnumRangeValues` 等，增量约 350 行），与 Go v8.5.8 行为 100% 一致，零用户可见差异且不阻塞开工。
+2. **统计信息缓存按 Go `MapCache` + `LFU` 移植并遵守 N13（不等待单独的 A3 统计缓存 spec）**：A3 统计缓存目前尚无正式 spec；在 VS2-06a 中按 Go 的 `MapCache` + `LFU` 结构忠实移植，同时严格遵守已确认的 N13 不可变 `Arc<Table>` 快照与写时复制规则（淘汰仅在副本上调用 `DropEvicted`），行为与 `tidb_stats_cache_mem_quota` 一致；若后续实测出现缓存锁争用或内存瓶颈，再另立 A3 实现例外优化。
+3. **按 4 阶段 11 个工作项拆解（`VS2-01`–`VS2-11`）**，并将 `VS2-06` 拆为 `VS2-06a`（缓存与只读 KV 读取）和 `VS2-06b`（同步加载与规划器/Domain 接线），`VS2-04` 拆为 `VS2-04a`（`SUM`/聚合）与 `VS2-04b`（`DISTINCT`），保证每笔 PR 规模可控且支持并行推进。
+4. **D11.2 采用只读 KV 直读接口倒置（`StatsStorageReader`，`L2`）**：不移植内部 SQL 会话池（`SysSessionPool`、`util/pool.go`、`util/util.go` 的 SQL 执行包装），经 `tidb-infoschema` + `tidb-tablecodec` + `ControlRuntime`（`ctrl_kv`）直接扫描 6 张 `mysql.stats_*` 系统表快照，理由与等价性测试要求见 §4.3 第 1 条（与 D06.7/D04.1/D06.5 第 2e 部分一致）。
+5. **Tracker 归类调整**：在 VS2-06a 的成对 tracker PR 中，将 `pkg/statistics/handle/storage/read.go`（22 个）和 `stats_read_writer.go` 的 4 个只读方法从 `X` 改归 `D11.2`。
+6. **D12.3 `HashAggExec` 保持现有已合入结构**：VS2-03 仅补 `buildHashAgg`/`buildStreamAgg` 接线，核壳分离重构留给 #612 单列的 `N6 HashAgg 试点`。
+7. **`EXPLAIN` 仅解锁非 `ANALYZE`**：`EXPLAIN ANALYZE` 仍由 #561 单独跟进；VS2-07 负责 `EXPLAIN`（含 `brief`/`row`/`verbose`/`dot`）在真实统计下与 Go 一致。
+8. **新栈显式事务内禁止静默回退 PoC**：遇到未支持语句直接报 1235，防止 TSO 与 MDL 语义撕裂。
+9. **规则 15 命名后续切片划分**：按 §7.2 的 10 个命名切片登记剩余函数，并在 VS2-11 关闭 D08.11、D06.5、D11.1、D11.2 四个块（全局 41 个存量在途块的压缩计划由维护者另行统筹）。
 
 ---
 
@@ -419,6 +411,6 @@ Phase 4（集成验收与收口）:
 - `B1` / `B2` / `B5` / `EXC.B`：废弃或非默认路径例外（静态分区裁剪 / v1 统计信息 / 代价模型 v1 / cascades 优化器）
 - `D1` / `DEF.MPP`：推迟项（TiFlash / MPP）
 - `X`：不移植项（写路径、DDL、ANALYZE 等委托给 Go TiDB）
-- `L1` / `L2`：来源标注等级（L1 逐行忠实移植；L2 有理由的改写）
+- `L1` / `L2` / `L3`：来源标注等级（L1 逐行忠实移植；L2 语义等价的结构/承载改写；L3 经 ADR 批准的同源替换，如 `client-rust` 替代 `client-go`）
 - `M-FMA`：`docs/porting/mappings.md` 浮点乘加融合映射规则
 - `PoC`：原型实现（`crates/poc/*`）
