@@ -56,18 +56,26 @@ use crate::{Factory, RouterGuard, Session};
 
 const MATERIALIZED_BATCH_SIZE: usize = 1024;
 
-/// Converts a PoC [`SqlError`] back into a [`tidb_base::Error`] preserving any originating
-/// Go-ported error and its code.
-/// Converts a PoC [`SqlError`] into a normalized [`tidb_base::Error`] using the authoritative
-/// `terror::class_for_mysql_code` registry lookup so `terror::to_sql_error` preserves exact wire
-/// codes (`1045`, `1862`, `3118`, `1235`, `1251`, `1146`, etc.).
+/// Converts a PoC [`SqlError`] into a normalized [`tidb_base::Error`]:
+/// - returns `source_err` untouched when the error originated from a Go-ported crate;
+/// - synthesizes a registered `terror` error when `err.code` belongs to an `ErrClass` in
+///   `ErrClassToMySQLCodes` (preserving exact RFC class + wire code: `1045`, `1146`, `1235`, etc.);
+/// - otherwise wraps it via [`tidb_server::err::mysql_sql_error`] (`rfc_code = "mysql:<code>"`,
+///   matching Go's `mysql.NewErr` / `originErr.(*mysql.SQLError)` path) so unregistered MySQL
+///   codes such as `1792`, `1096`, `1243`, and `1065` preserve their exact code, SQLSTATE, and
+///   message instead of degrading to `1105/HY000`.
 pub fn sql_error_to_base(err: SqlError) -> Error {
     if let Some(src) = err.source_err {
         return src;
     }
-    let class =
-        tidb_base::terror::class_for_mysql_code(err.code).unwrap_or(tidb_base::terror::ClassServer);
-    class.synthesize(err.code, err.message)
+    if let Some(class) = tidb_base::terror::class_for_mysql_code(err.code) {
+        return class.synthesize(err.code, err.message);
+    }
+    tidb_server::err::mysql_sql_error(mysql::SQLError {
+        code: err.code,
+        message: err.message.into_bytes(),
+        state: err.state.to_owned(),
+    })
 }
 
 /// Converts a PoC [`ColumnDef`] to `tidb-server`'s [`Info`] metadata struct by move.
@@ -3976,5 +3984,157 @@ mod tests {
             };
             assert_eq!(text, expected_col, "input={input:?} idx={idx}");
         }
+    }
+
+    async fn write_err_and_decode_packet(err: &Error) -> (u16, String, String) {
+        let (server_io, mut client_io) = tokio::io::duplex(4096);
+        let mut cc = ClientConn::new(93);
+        cc.set_capability(mysql::ClientProtocol41);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        let err_clone = err.clone();
+        let writer = tokio::spawn(async move { cc.write_error(&err_clone, None).await });
+        let (_, pkt) = read_packet(&mut client_io).await;
+        writer.await.unwrap().unwrap();
+        assert_eq!(pkt[0], mysql::ErrHeader, "expected ERR packet: {pkt:?}");
+        assert_eq!(pkt[3], b'#', "expected SQLSTATE marker '#': {pkt:?}");
+        let code = u16::from_le_bytes([pkt[1], pkt[2]]);
+        let state = String::from_utf8(pkt[4..9].to_vec()).unwrap();
+        let msg = String::from_utf8(pkt[9..].to_vec()).unwrap();
+        (code, state, msg)
+    }
+
+    async fn assert_sql_error_matches_go_wire(
+        sqle: SqlError,
+        expected_code: u16,
+        expected_state: &str,
+        expected_msg: &str,
+    ) {
+        let base_err = sql_error_to_base(sqle);
+        // Wire ERR packet emitted by `ClientConn::write_error` (`--protocol-engine=server`).
+        let (wire_code, wire_state, wire_msg) = write_err_and_decode_packet(&base_err).await;
+        assert_eq!(
+            (wire_code, wire_state.as_str(), wire_msg.as_str()),
+            (expected_code, expected_state, expected_msg),
+            "wire ERR packet mismatch for code {expected_code}"
+        );
+
+        // Round-trip through router::sql_error, SqlError::from_tidb_error, and SHOW WARNINGS.
+        let rt_router = crate::router::sql_error(&base_err);
+        assert_eq!(
+            (rt_router.code, rt_router.state, rt_router.message.as_str()),
+            (expected_code, expected_state, expected_msg),
+            "router::sql_error mismatch for code {expected_code}"
+        );
+        let rt_proto = SqlError::from_tidb_error(&base_err);
+        assert_eq!(
+            (rt_proto.code, rt_proto.state, rt_proto.message.as_str()),
+            (expected_code, expected_state, expected_msg),
+            "SqlError::from_tidb_error mismatch for code {expected_code}"
+        );
+        let warn_rs = crate::warnings_result_set(
+            &[SQLWarn {
+                level: std::borrow::Cow::Borrowed(tidb_base::contextutil::WarnLevelError),
+                err: base_err,
+            }],
+            true,
+        );
+        assert_eq!(warn_rs.rows.len(), 1);
+        assert_eq!(warn_rs.rows[0][1], Value::Int(i64::from(expected_code)));
+        assert_eq!(
+            warn_rs.rows[0][2],
+            Value::Bytes(expected_msg.as_bytes().to_vec())
+        );
+    }
+
+    /// Issue #621: `1792` (`ErrCantExecuteInReadOnlyTransaction`, SQLSTATE `25006`) must not
+    /// degrade to `1105/HY000` through `sql_error_to_base` -> `ClientConn::write_error`,
+    /// matching Go `mysql.NewErr(mysql.ErrCantExecuteInReadOnlyTransaction)` (`pkg/parser/mysql`).
+    #[tokio::test]
+    async fn sql_error_to_base_preserves_1792_read_only_txn_wire_err() {
+        let go_err = mysql::new_err(mysql::ErrCantExecuteInReadOnlyTransaction, vec![]);
+        let go_msg = String::from_utf8(go_err.message).unwrap();
+        assert_eq!(
+            (go_err.code, go_err.state.as_str(), go_msg.as_str()),
+            (
+                1792,
+                "25006",
+                "Cannot execute statement in a READ ONLY transaction."
+            )
+        );
+        assert_sql_error_matches_go_wire(
+            crate::read_only_txn_error(),
+            go_err.code,
+            &go_err.state,
+            &go_msg,
+        )
+        .await;
+    }
+
+    /// Issue #621: `1096` (`ErrNoTablesUsed`, SQLSTATE `HY000`) emitted by `constant.rs`
+    /// (`SELECT *`) must preserve code, SQLSTATE, and message matching Go `mysql.NewErr(1096)`.
+    #[tokio::test]
+    async fn sql_error_to_base_preserves_1096_no_tables_used_wire_err() {
+        let go_err = mysql::new_err(mysql::ErrNoTablesUsed, vec![]);
+        let go_msg = String::from_utf8(go_err.message).unwrap();
+        assert_eq!(
+            (go_err.code, go_err.state.as_str(), go_msg.as_str()),
+            (1096, "HY000", "No tables used")
+        );
+        assert_sql_error_matches_go_wire(
+            SqlError::new(1096, "No tables used"),
+            go_err.code,
+            &go_err.state,
+            &go_msg,
+        )
+        .await;
+    }
+
+    /// Issue #621: `1243` (`ErrUnknownStmtHandler`, SQLSTATE `HY000`) must preserve code,
+    /// SQLSTATE, and message matching Go `mysql.NewErr(mysql.ErrUnknownStmtHandler, ...)`
+    /// (`pkg/server/conn_stmt.go:148`).
+    #[tokio::test]
+    async fn sql_error_to_base_preserves_1243_unknown_stmt_handler_wire_err() {
+        let go_err = mysql::new_err(
+            mysql::ErrUnknownStmtHandler,
+            vec![
+                tidb_base::gofmt::Arg::go_string(b"999".as_slice()),
+                tidb_base::gofmt::Arg::go_string(b"stmt_execute".as_slice()),
+            ],
+        );
+        let go_msg = String::from_utf8(go_err.message).unwrap();
+        assert_eq!(
+            (go_err.code, go_err.state.as_str(), go_msg.as_str()),
+            (
+                1243,
+                "HY000",
+                "Unknown prepared statement handler 999 given to stmt_execute"
+            )
+        );
+        assert_sql_error_matches_go_wire(
+            SqlError::new(1243, go_msg.clone()),
+            go_err.code,
+            &go_err.state,
+            &go_msg,
+        )
+        .await;
+    }
+
+    /// Issue #621: `1065` (`ErrEmptyQuery`, SQLSTATE `42000`) must preserve code, SQLSTATE,
+    /// and message matching Go `mysql.NewErr(mysql.ErrEmptyQuery)`.
+    #[tokio::test]
+    async fn sql_error_to_base_preserves_1065_empty_query_wire_err() {
+        let go_err = mysql::new_err(mysql::ErrEmptyQuery, vec![]);
+        let go_msg = String::from_utf8(go_err.message).unwrap();
+        assert_eq!(
+            (go_err.code, go_err.state.as_str(), go_msg.as_str()),
+            (1065, "42000", "Query was empty")
+        );
+        assert_sql_error_matches_go_wire(
+            SqlError::new(1065, go_msg.clone()),
+            go_err.code,
+            &go_err.state,
+            &go_msg,
+        )
+        .await;
     }
 }
