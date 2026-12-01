@@ -234,6 +234,11 @@ pub fn projection_boundary(block: &str, what: &str) -> Error {
 impl LogicalPlan for LogicalProjection {
     crate::logical_plan_boilerplate!(Projection, producer);
 
+    // glue: dispatch to LogicalProjection::build_key_info
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) {
+        LogicalProjection::build_key_info(self, ctx);
+    }
+
     /// DeriveStats implements base.LogicalPlan.<11th> interface.
     // go: LogicalProjection.DeriveStats L1 [M-PLAN]
     fn derive_stats(

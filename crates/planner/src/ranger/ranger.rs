@@ -23,7 +23,7 @@ use tidb_base::Error;
 use tidb_base::gostd::sort::sort;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::mysql;
-use tidb_expression::scalar_function::{ast_func as ast, new_function};
+use tidb_expression::scalar_function::ast_func as ast;
 use tidb_expression::{Column, Constant, Expr, ExprRef};
 use tidb_kv::Key;
 use tidb_parser::gocharset::{CharsetASCII, CharsetBin, CollationBin};
@@ -927,31 +927,7 @@ pub(crate) fn new_field_type_for_ranger(tp: &FieldType) -> FieldType {
     }
 }
 
-/// `expression.NewFunctionInternal` for the conditions ranger rebuilds. A function whose
-/// class is not ported yet (`in`, D08.9) is the boundary error of that block; any other
-/// build error is logged and gives `None`, as Go's `NewFunctionInternal`.
-// glue: NewFunctionInternal + boundary of the unported function classes (constitution §4.3)
-pub(crate) fn new_function_internal_or_blocked(
-    ctx: &dyn BuildContext,
-    func_name: &str,
-    ret_type: FieldType,
-    args: Vec<ExprRef>,
-) -> Result<Option<ExprRef>, Error> {
-    if tidb_expression::builtin_registry::function_class(func_name).is_none() {
-        // glue: boundary of NewFunctionInternal(in) (another block), blocked-by:D08.9 (the IN function class)
-        return Err(tidb_base::blocked::blocked(
-            "D08.9",
-            &format!("expression.NewFunctionInternal({func_name})"),
-        ));
-    }
-    match new_function(ctx, func_name, ret_type, args) {
-        Ok(e) => Ok(Some(e)),
-        Err(err) => {
-            tidb_base::terror::log(Some(&err));
-            Ok(None)
-        }
-    }
-}
+use crate::core::rule_util::new_function_internal_or_blocked;
 
 /// points2EqOrInCond constructs a 'EQUAL' or 'IN' scalar function based on the
 /// 'points'. `col` is the target column to construct the Equal or In condition.

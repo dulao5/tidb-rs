@@ -73,14 +73,12 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D02.2", 2),
     // Time functions not ported yet (DATE_ADD / DATE_SUB for window RANGE INTERVAL bounds).
     ("D08.7", 2),
-    // Built-in function families not ported yet (IN, ANY_VALUE, user variables, ...).
-    ("D08.9", 40),
+    // Built-in function families not ported yet (IN, ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
+    ("D08.9", 42),
     // Virtual generated columns.
     ("D09.1", 2),
     // Partitioned tables.
     ("D09.12", 4),
-    // BuildKeySolver in logicalOptimize (reached by aggregation / GROUP BY / DISTINCT queries).
-    ("D09.13", 103),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
@@ -92,8 +90,8 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // Joins: built (the join builder, D09.3), they stop at the join's column pruning
     // (LogicalJoin.PruneColumns, D09.7).
     ("D09.7", 6),
-    // LogicalWindow.ExhaustPhysicalPlans (physical window enumeration).
-    ("D10.3", 48),
+    // LogicalWindow / LogicalAggregation ExhaustPhysicalPlans (physical enumeration).
+    ("D10.3", 141),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths.
     ("D10.7", 60),
     // BatchPointGet (several point ranges on a unique key).

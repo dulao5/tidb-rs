@@ -480,6 +480,11 @@ impl LogicalAggregation {
 impl LogicalPlan for LogicalAggregation {
     crate::logical_plan_boilerplate!(Aggregation, producer);
 
+    // glue: dispatch to LogicalAggregation::build_key_info
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) {
+        LogicalAggregation::build_key_info(self, &mut ctx.arena);
+    }
+
     /// ExplainInfo implements base.Plan.<4th> interface.
     // glue: stub of LogicalAggregation.ExplainInfo, blocked-by:D10.9 (SortedExplainExpressionList and ExplainAggFunc)
     fn explain_info(&self, _ctx: &PlanCtx<'_>) -> Result<String, Error> {

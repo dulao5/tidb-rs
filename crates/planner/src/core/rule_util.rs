@@ -11,7 +11,9 @@
 
 use std::sync::Arc;
 
-use tidb_expression::{Column, Expr, ExprRef};
+use tidb_base::Error;
+use tidb_expression::{BuildContext, Column, Expr, ExprRef};
+use tidb_types::etc::FieldType;
 
 use crate::base::ReplaceMap;
 
@@ -71,4 +73,26 @@ fn resolve_column_and_replace_impl(origin: &Column, replace: &ReplaceMap) -> Opt
     new_col.ret_type = Arc::clone(&origin.ret_type);
     new_col.in_operand = origin.in_operand;
     Some(new_col)
+}
+
+/// `expression.NewFunctionInternal` with explicit propagation of unported-function boundaries.
+/// When the function class is not ported yet, `new_function` returns a `blocked-by:<block>`
+/// error derived from `builtin_registry_blocks`; this helper returns that `Err` upward instead
+/// of swallowing it into `None`. Any other build error is logged and returns `Ok(None)`,
+/// matching Go's `NewFunctionInternal`.
+// glue: NewFunctionInternal + boundary of unported function classes (D09.9 spec §4.4)
+pub(crate) fn new_function_internal_or_blocked(
+    ctx: &dyn BuildContext,
+    func_name: &str,
+    ret_type: FieldType,
+    args: Vec<ExprRef>,
+) -> Result<Option<ExprRef>, Error> {
+    match tidb_expression::scalar_function::new_function(ctx, func_name, ret_type, args) {
+        Ok(e) => Ok(Some(e)),
+        Err(err) if tidb_base::blocked::blocked_by(&err).is_some() => Err(err),
+        Err(err) => {
+            tidb_base::terror::log(Some(&err));
+            Ok(None)
+        }
+    }
 }

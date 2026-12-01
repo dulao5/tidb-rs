@@ -156,8 +156,9 @@ tracker `data/func_blocks.tsv` 中 block 为 D09.9 的函数共 50 个，全部�
 | `rule_max_min_eliminate.go:162` | 新聚合与旧聚合共享同一个 `*AggFuncDesc`；随后 `PruneColumns` 可能原地改它的 `OrderByItems`（`operator/logicalop/logical_aggregation.go` 的 `PruneColumns`） | V0：max/min 没有 ORDER BY，且旧聚合要么被丢弃、要么（列裁剪出错时）保留但 Go 的修改无可见内容 | Rust 复制描述，不模拟 |
 | `rule_max_min_eliminate.go:123-137` | DataSource 浅拷贝，切片与路径的字段共享 | S（"Go 应该先复制"）：之后的规则对这些字段都是整体重新赋值，不改元素 | 值复制，见 §4.6 |
 | §4.3 第 1 条的三处 | 原地改聚合节点里的描述 | 依赖共享可见性（设计如此） | 通过 `&mut` 节点修改，第 2 部分用下标 |
+| `rule_aggregation_skew_rewrite.go:230-235` | `targetType := agg.Schema().Columns[index].GetStaticType()` 传给 `BuildCastFunction`，当 `sum(...)` 可空时原地 `DelFlag(NotNullFlag)`，该 `*FieldType` 被 `proj.Schema()` 与上层算子共享 | V1（实现时经 govec `aggrules` 发现）：上层 `Projection` 等节点对同一 `UniqueID` 的列和 schema 都会看到 `NotNullFlag` 被清除 | `SkewDistinctAggRewriter.optimize_inner` 记录被清标志的 `UniqueID`，回溯上层节点逐一清除（`// Go aliasing (M-FT)`） |
 
-结论：没有需要 `// Go aliasing (M-FT)` 模拟的位置。
+结论：除上述 `rule_aggregation_skew_rewrite.go:230-235` 的一处 V1 共享修改外，没有其他需要 `// Go aliasing (M-FT)` 模拟的位置。
 
 ## 7. 测试计划
 
@@ -202,7 +203,7 @@ tracker `data/func_blocks.tsv` 中 block 为 D09.9 的函数共 50 个，全部�
 
 下面两条是读代码发现的，还没有在 v8.5.8 上复现。实现第 1 / 2 部分时用 govec 生成器构造对应语句：能复现就在本仓库开英文 issue（标签 `upstream-pitfall`），写进本节和代码注释，照 Go 移植；复现不了就从本节删掉。
 
-1. **skew 改写对常量 DISTINCT 参数的断言**：`isQualifiedAgg` 允许参数是常量（`rule_aggregation_skew_rewrite.go:249-255`），而 DISTINCT 函数一支不检查就把参数断言成列（`:132`）。如果构建器保留了 `count(distinct 1)` 这样的参数，变量打开时 Go 会 panic（恢复成 1105）。Rust 在同一位置 panic，同样恢复成 1105；消息文本无法与 Go 运行时的 interface conversion 文本逐字相同，这一点到时一并登记。
+1. **skew 改写对常量 DISTINCT 参数的断言**（已复现，见 issue #637，`upstream-pitfall` + `go-bug-kept`）：`isQualifiedAgg` 允许参数是常量（`rule_aggregation_skew_rewrite.go:249-255`），而 DISTINCT 函数一支不检查就把参数断言成列（`:132`）。在 Go v8.5.8 上执行 `SELECT b, COUNT(DISTINCT 1) FROM t GROUP BY b`（`tidb_opt_skew_distinct_agg = ON`）会触发 panic：`interface conversion: expression.Expression is *expression.Constant, not *expression.Column`（恢复成 1105）。Rust 在同一位置 panic，同样恢复成 1105；消息文本无法与 Go 运行时的 interface conversion 文本逐字相同。
 2. **join 下推先改旧聚合、后放弃**：`tryToPushDownAgg` 先调用 `makeNewAgg`（其中 `decompose` 已经把旧聚合的函数改成最终模式、参数换成新聚合的列，`rule_aggregation_push_down.go:235-249`、`:274`），然后在外连接的空值侧取不到默认值时返回原来的子节点（`:286-291`），旧聚合的参数就指向了计划中不存在的列。按 `collectAggFuncs` 的限制（空值侧的参数都是列，`:118-125`），`EvalNullValueInOuterJoin` 总能得到常量，这一支看起来走不到，只有 `EvaluateExprWithNull` 出错时可能发生。
 
 ## 10. 需要负责人决定的点
