@@ -9,10 +9,12 @@
  └─ Session: Send                                   N2   由连接任务持有；语句在同一个 task 里执行，不交接
      ├─ vars: SessionVars            (!Sync)        N2   只有持有会话的任务可写；系统变量存储见 N8
      ├─ shared: Arc<SessionShared>   (Send+Sync)    N2   其他会话和后台可见：SqlKiller、会话根 MemTracker、ArcSwap<ProcessInfo>
+     ├─ txn: 事务（会话持有）                         N2   激活 / 提交 / 回滚 / StmtCommit / StmtRollback 只在会话线程（2026-12-01，#614）
+     │    └─ Arc<TxnShared>          (Send+Sync)    N2   membuffer（读写锁、staging、快照读）+ 执行期写入的事务状态；执行器构建时捕获
      └─ 语句（在连接任务内；先过 Q1 准入，N3 3.6）
          ├─ PlanCtx<'s>                              N1/N2 规划期：&mut SessionVars、ExprContextRef、&StmtCtx、InfoSchema、PlanArena（字段公开）
          │    └─ PlanArena                            N1   逻辑计划节点（Box<dyn LogicalPlan>），PlanId 引用；调用方法时摘出再放回；随规划结束释放
-         ├─ Arc<StmtCtx>             (Send+Sync)     N2   冻结的只读变量 + 执行期共享部分（warnings、RuntimeStatsColl、语句 tracker）
+         ├─ Arc<StmtCtx>             (Send+Sync)     N2   冻结的只读变量（Arc<FrozenVars>，整条语句一份）+ 执行期共享部分（warnings、RuntimeStatsColl、语句 tracker；悲观重试时每次尝试新建，N2 §3.4）
          ├─ Arc<dyn PhysicalPlan>    (Send+Sync)     N1   从一开始就是 Arc 树：独占时原地改，共享后写时复制；可进 plan cache
          └─ 执行器树 Box<dyn Executor> (Send)          N3   由物理计划构建；worker task 只拿 ExecCtx
               └─ worker task（pool.spawn，仅当计划带并行 worker） N3   捕获 ExecCtx + 自己的 Arc<…Shared>；子执行器可被 move 进 fetcher，Close 前交回
@@ -63,7 +65,9 @@ pub type Expr = Arc<Expression>;                // 不可变共享，写时复�
 pub struct Session { pub vars: SessionVars, pub shared: Arc<SessionShared>, dialect: Dialect, /* … */ }
 pub enum Dialect { MySQL }                       // ADR 0010 §4.4：连接建立时设定，会话存续期间不变，不是系统变量；选择语法前端、进 plan cache 键
 pub struct SessionShared { pub killer: SqlKiller, pub mem_root: Arc<MemTracker>, pub process: ArcSwap<ProcessInfo> }
-pub struct StmtCtx { pub vars: FrozenVars, pub cop_meta: CopRequestMeta, /* warnings, rows, runtime stats, mem/disk tracker … */ }
+pub struct StmtCtx { pub vars: Arc<FrozenVars>, pub cop_meta: CopRequestMeta, /* warnings, rows, runtime stats, mem/disk tracker … */ } // 一次尝试一个（N2 §3.4）
+pub struct TxnShared { /* membuffer（内部读写锁，staging，快照读）；表增量、RetryInfo、脏表等（内部加锁）*/ } // Send + Sync（N2 §3.1、§3.2）
+pub trait MutateContext: Send + Sync { /* 对应 Go table/tblctx.MutateContext：统计增量、预留 row ID、缓存表 / 临时表支持…… */ } // 实现持有 Arc<TxnShared> + 当前尝试的 Arc<StmtCtx>
 pub struct PlanCtx<'s> {                         // 字段公开：同一函数内 ctx.arena / ctx.expr_ctx / ctx.vars 是互不重叠的字段借用
     pub arena: PlanArena,
     pub vars: &'s mut SessionVars,

@@ -98,6 +98,10 @@ TiKV 的做法（`release-8.5` 分支）可以直接作为模板：
 3. **检查点保持 Go 的位置**：`exec::next` 前后（`HandleSQLKillerSignal`）、`HandleKillSignal` 调用点、内存检查点（第二部分 3.3）、KV 层读取 `Killed`。不新增检查点，除非某个长循环在 Go 中依赖 `Consume` 的 panic 来中断（这种情况在该块 plan 中登记）。
 4. **算子级不可复位子令牌（2026-11-28 修订，见 [runtime-control.md](runtime-control.md) §3.2、§7.1 决策 9）**：每个算子自己的 `closeCh/finishCh` 继续存在（关闭语义不同于 kill：比如 Limit 提前结束），映射为算子私有的不可复位 `ChildToken`，与会话级可复位的 `KillCancel` 分层（`ChildToken` 取消不伪造 `1317`）。
 5. **周期巡检沿用 Go L1（2026-11-28 由负责人 `zhigang-du` 确认修订，取代原 `M-TICK` 独立定时器方案，见 [runtime-control.md](runtime-control.md) §3.5、§7.1 决策 9）**：三个周期巡检均按 Go L1 实现——`max_execution_time` 随 `ExpensiveQueryHandle` 100ms 巡检统一触发（避免与 60s/600s 慢查巡检产生双路径竞态和日志时机偏差）、`SQLKiller` 按 1s 节流执行连接存活探活、`servermemorylimit` 按 100ms 采样 jemalloc `stats.allocated`（`MemStats.heap_inuse`，底层 `memstats` 300ms TTL 刷新）。不再另起每语句独立 deadline 定时器。
+6. **取消按读 / 写分开（2026-12-01，[写路径纸面推演](../write-path-drill.md) §2.4，#614；第 6 阶段可能演进的点，见第四部分第 17 条）**：上面第 2 条的"存储层 `select!` 命中 `KillCancel` 时 drop 掉 RPC future"和 3.5 第 4 条的"future 被 drop 即取消"**只适用于读请求**：读请求被 drop 没有副作用。写请求不靠 drop 取消，照 Go 的语义：
+   - Go 不打断在途的写 RPC。client-go 只在发出一批请求之前检查 `Killed`（`G/txnkv/transaction/2pc.go:1090` `doActionOnBatches`），并且只对可中断的动作检查：prewrite、悲观锁可中断（`prewrite.go:533`、`pessimistic.go:627`），commit、cleanup、悲观回滚不可中断（`commit.go:235`、`cleanup.go:106`、`pessimistic.go:666`）；加锁等待中也检查（`2pc.go:1297`）。加锁失败或被中断后，对可能已经加上的锁做补偿的 `asyncPessimisticRollback`（`txn.go:1579`、`:1132`、`:1220`）。
+   - 因此 Rust 中：PessimisticLock、Prewrite 在同样的位置协作式检查 kill，中断后执行补偿回滚；Commit、Cleanup、PessimisticRollback 一旦发出就运行到结束，连接断开或语句 future 被 drop 时也一样（放到不随语句 drop 的 task 上，或用不可取消的包装）。drop 一个已发出的写请求，会在 TiKV 上留下没有记录、也没有补偿回滚的锁（挡住别的事务直到 TTL 到期），或让提交结果不确定。
+   - 这要求 client-rust 的写接口取消安全，或由 tidb-rs 包一层；在写路径开工时定（D07 / client-rust）。tidb-rs 目前只读，这一条现在不产生代码。
 
 #### 3.4 错误边界
 
@@ -112,7 +116,7 @@ TiKV 的做法（`release-8.5` 分支）可以直接作为模板：
    - 子执行器的所有权：Go 的 fetcher 在另一个 goroutine 里调用子节点的 `Next`（如 `projectionInputFetcher.run`），Rust 中子执行器被 move 进 fetcher task。fetcher 退出时把子执行器作为 `JoinHandle` 的返回值交回，父节点 Close 时取回后再关闭。这是所有带 fetcher 的算子共用的模板规则。
 2. **Drop 是安全网**：未 Close 就被丢弃（错误路径、unwind）时，Drop 取消并 join worker、删除落盘文件、内存记账随缓冲区释放自动归零；但不注册 stats。
 3. "Close 与 Next 并发"在 Rust 中不存在：外部（KILL、内存控制器、`FinishResultSet`）只发信号，Close 永远由持有者执行。
-4. future 被 drop 即取消：语句 future 只在连接断开或 Drop 安全网的情形下被 drop；正常路径和 KILL 都走显式 Close。
+4. future 被 drop 即取消：语句 future 只在连接断开或 Drop 安全网的情形下被 drop；正常路径和 KILL 都走显式 Close。写请求例外：已发出的 Commit / Cleanup / PessimisticRollback 不随语句 future 一起被取消（3.3 第 6 条）。
 
 #### 3.6 运行时边界、队列与过载（2026-11-06 新增）
 
@@ -369,6 +373,10 @@ err?;
 7. **（2026-11-28，项目负责人 `zhigang-du` 确认 `#542` / `#545`）数据面单一 `ExecPool` + 控制面独立 2 线程 `ControlRuntime`**：数据面保持单一运行时、语句不交接；集群控制面与后台看门狗（含独立轻量 `ctrl_kv`、`SchemaSync`/`PrivilegeSync`/`SysVarSync`、`/status`+gRPC、`ExpensiveQueryHandle`、`ServerMemoryLimitHandle`、`StoreLiveness`）隔离至专用 2 线程 `ControlRuntime`（修订 3.1 第 2 条，详见 [runtime-control.md](runtime-control.md) §7.1 决策 8）。
 8. **（2026-11-28，项目负责人 `zhigang-du` 确认 `#542` / `#545`）取消分层与周期巡检沿用 Go L1**：取消拆分为可复位会话级 `KillCancel` + 不可复位算子级 `ChildToken`；`max_execution_time`（100ms）、`SQLKiller` 断连探活（1s）、`servermemorylimit`（100ms）均沿用 Go L1 机制，不再另建每语句独立 deadline 定时器（修订 3.3 第 2、4、5 条，见 [runtime-control.md](runtime-control.md) §7.1 决策 9）。
 9. **（2026-11-28，项目负责人 `zhigang-du` 确认 `#542` / `#545`）Kill / OOM 路径补打 Go 三条 `* panic` 日志**：在 `Compiler::compile`、`ExecStmt::exec`、`write_result_set` 三个边界遇 `1317`/`3024`/`8175`/`8176` 时按 Go 原级别与字段补打三条日志（整行黄金测试钉住，不登记 `rulings.toml` 差异，见 [runtime-control.md](runtime-control.md) §7.1 决策 10）。
+
+第 6 阶段可能演进（2026-12-01，负责人 #609 Q1：N3 标为"可能在第 6 阶段演进"）：
+
+17. **取消语义按读 / 写分开**（3.3 第 6 条）：读请求 drop 即取消的设计不变；写请求的取消方式（协作式检查点、补偿回滚、提交不可取消）在写路径开工时随 client-rust 的写接口一起定稿，可能调整 3.3 第 2 条和 3.5 第 4 条的写法。来源：[写路径纸面推演](../write-path-drill.md) §2.4（#614）。
 
 待定：
 

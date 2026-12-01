@@ -136,7 +136,7 @@ Go 放入前克隆的理由写在 `plan_cache.go:322-326`："execution (might mo
 4. **节点不保存会话上下文**（`M-CTX`）。执行时计划引用会话状态的方式只有三种：
    - 参数：`Constant` 带 `param_marker` 序号，求值时从当前语句的 `EvalContext` 读本次的参数值（D13.1 §2 第 2 条、N4 §3.4）；
    - 推迟求值的表达式（`NOW()` 等 `DeferredExpr`）：按当前会话的上下文求值；
-   - 其余（读时间戳、事务、内存 tracker、kill 信号、warning）都在执行器构建时由 `ExecCtx` 提供（N2）。
+   - 其余都在执行器构建时取得，不存在计划里：读时间戳、for-update ts 和事务的共享部分（`Arc<TxnShared>`）由执行器在构建时捕获（N2 §3.1 事务，2026-12-01 #614）；内存 tracker、kill 信号、warning 经 `ExecCtx`（N2、N3）。
    表和索引的元数据是 N13 的 `Arc`，版本由 key 中的 schema 版本和 revision 固定。
 5. **静态断言**：`PlanCacheValue: Send + Sync`、`InstancePlanCache: Send + Sync`；`RpnState: !Sync`（N4）。
 
