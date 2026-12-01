@@ -415,6 +415,9 @@ pub trait PocEngine: Send {
     fn append_error_warning(&mut self, warn: tidb_base::contextutil::SQLWarn) {
         let _ = warn;
     }
+    /// Marks `SHOW WARNINGS` / `SHOW ERRORS` active so wire `warning_count` returns `0`
+    /// (`StmtCtx.InShowWarning`).
+    fn set_show_warnings(&mut self) {}
 }
 
 /// The scope of `ADMIN FLUSH <scope> PLAN_CACHE` (`AdminStmt#30` of the grammar; the Rust AST
@@ -1232,7 +1235,12 @@ impl Router {
         if let Statement::ShowWarnings { errors } = &lowered.stmt
             && self.last.engine == Engine::New
         {
-            let rs = self.new_stack_warnings(*errors);
+            poc.set_show_warnings();
+            let mut rs = self.new_stack_warnings(*errors);
+            let results_cs = poc.values().results_charset;
+            for c in &mut rs.columns {
+                tidb_sql::types::apply_result_charset(c, results_cs.as_deref());
+            }
             self.last.affected_rows = 0;
             self.last.found_rows = rs.rows.len() as u64;
             let vars = self.new.session_mut().vars_mut();

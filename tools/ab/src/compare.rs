@@ -931,6 +931,62 @@ fn column_diffs(prefix: &str, a: &[ColumnMeta], b: &[ColumnMeta]) -> Vec<String>
     d
 }
 
+/// Go's `SHOW [GLOBAL|SESSION] VARIABLES` `Value` column length formula
+/// (`pkg/parser/mysql/util.go:39`, `pkg/executor/show.go:133-152`,
+/// `pkg/server/internal/column/convert.go:52-71`): default `TypeVarchar` flen is 5,
+/// expanded over fetched rows (before `WHERE`) to `max(5, max_value_bytes)`, then
+/// multiplied by `utf8mb4` maxlen (4).
+pub fn expected_show_var_value_len(max_value_bytes: usize) -> u32 {
+    (max_value_bytes.max(5) as u32).saturating_mul(4)
+}
+
+/// Whether `diffs` from [`compare`] contains ONLY `col[1].length` on a two-column
+/// `SHOW VARIABLES` result (`Variable_name`, `Value`).
+pub fn is_show_variables_value_len_only_diff(a: &Outcome, b: &Outcome, diffs: &[String]) -> bool {
+    let (Outcome::Rows { columns: ca, .. }, Outcome::Rows { columns: cb, .. }) = (a, b) else {
+        return false;
+    };
+    ca.len() == 2
+        && cb.len() == 2
+        && ca[0].name == "Variable_name"
+        && ca[1].name == "Value"
+        && diffs
+            == [format!(
+                "col[1].length: A={} B={}",
+                ca[1].length, cb[1].length
+            )]
+}
+
+/// Verifies a `SHOW [GLOBAL|SESSION] VARIABLES` mismatch that differs ONLY on `col[1].length`
+/// against Go's exact formula ([`expected_show_var_value_len`]) on BOTH A and B.
+///
+/// Returns `Verdict::Match` only when both nodes match Go's formula; any deviation on either
+/// side remains `Verdict::Mismatch`.
+pub fn verify_show_variables_value_lengths(
+    a: &Outcome,
+    b: &Outcome,
+    diffs: &[String],
+    a_max_value_bytes: usize,
+    b_max_value_bytes: usize,
+) -> Verdict {
+    if !is_show_variables_value_len_only_diff(a, b, diffs) {
+        return Verdict::Mismatch(diffs.to_vec());
+    }
+    let (Outcome::Rows { columns: ca, .. }, Outcome::Rows { columns: cb, .. }) = (a, b) else {
+        return Verdict::Mismatch(diffs.to_vec());
+    };
+    let want_a = expected_show_var_value_len(a_max_value_bytes);
+    let want_b = expected_show_var_value_len(b_max_value_bytes);
+    if ca[1].length == want_a && cb[1].length == want_b {
+        Verdict::Match
+    } else {
+        Verdict::Mismatch(vec![format!(
+            "col[1].length: A={} (expected {want_a}) B={} (expected {want_b})",
+            ca[1].length, cb[1].length
+        )])
+    }
+}
+
 /// Rows of `a` not matched in `b` (multiset difference): up to [`MAX_ROW_DIFFS`] examples and
 /// the total count.
 fn multiset_diff<'r>(a: &'r [Vec<String>], b: &[Vec<String>]) -> (Vec<&'r Vec<String>>, usize) {
@@ -1706,5 +1762,101 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn show_variables_value_length_checks_go_formula() {
+        assert_eq!(expected_show_var_value_len(0), 20);
+        assert_eq!(expected_show_var_value_len(5), 20);
+        assert_eq!(expected_show_var_value_len(6), 24);
+        assert_eq!(expected_show_var_value_len(1200), 4800);
+
+        let show_outcome = |val_len: u32, val_charset: u16| Outcome::Rows {
+            columns: vec![
+                ColumnMeta {
+                    schema: String::new(),
+                    table: String::new(),
+                    org_table: String::new(),
+                    name: "Variable_name".into(),
+                    org_name: String::new(),
+                    column_type: 253,
+                    length: 132,
+                    decimals: 0,
+                    flags: 0,
+                    charset: 46,
+                },
+                ColumnMeta {
+                    schema: String::new(),
+                    table: String::new(),
+                    org_table: String::new(),
+                    name: "Value".into(),
+                    org_name: String::new(),
+                    column_type: 253,
+                    length: val_len,
+                    decimals: 0,
+                    flags: 0,
+                    charset: val_charset,
+                },
+            ],
+            rows: vec![vec![
+                "\"tidb_batch_pending_tiflash_count\"".into(),
+                "\"5\"".into(),
+            ]],
+            warnings: 0,
+        };
+
+        let a = show_outcome(4800, 46); // a_max_bytes = 1200 -> 1200 * 4 = 4800
+        let b_good = show_outcome(3600, 46); // b_max_bytes = 900 -> 900 * 4 = 3600
+        let Verdict::Mismatch(diffs) = compare(&StmtClass::Exact, obs(&a), obs(&b_good), None)
+        else {
+            panic!("raw compare must flag node-specific length diff")
+        };
+        assert_eq!(
+            verify_show_variables_value_lengths(&a, &b_good, &diffs, 1200, 900),
+            Verdict::Match
+        );
+
+        // Wrong B length (off by 4 or hardcoded 20/1024) MUST FAIL.
+        for bad_len in [3596, 3604, 20, 1024] {
+            let b_bad = show_outcome(bad_len, 46);
+            let Verdict::Mismatch(bad_diffs) =
+                compare(&StmtClass::Exact, obs(&a), obs(&b_bad), None)
+            else {
+                panic!("expected mismatch for bad_len={bad_len}")
+            };
+            assert!(
+                matches!(
+                    verify_show_variables_value_lengths(&a, &b_bad, &bad_diffs, 1200, 900),
+                    Verdict::Mismatch(_)
+                ),
+                "bad_len={bad_len} must fail formula check"
+            );
+        }
+
+        // Wrong A length MUST FAIL too.
+        let a_bad = show_outcome(4804, 46);
+        let Verdict::Mismatch(a_bad_diffs) =
+            compare(&StmtClass::Exact, obs(&a_bad), obs(&b_good), None)
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            verify_show_variables_value_lengths(&a_bad, &b_good, &a_bad_diffs, 1200, 900),
+            Verdict::Mismatch(_)
+        ));
+
+        // Additional diffs (e.g. charset mismatch) MUST NOT be hidden.
+        let b_bad_cs = show_outcome(3600, 63);
+        let Verdict::Mismatch(cs_diffs) = compare(&StmtClass::Exact, obs(&a), obs(&b_bad_cs), None)
+        else {
+            panic!()
+        };
+        assert!(!is_show_variables_value_len_only_diff(
+            &a, &b_bad_cs, &cs_diffs
+        ));
+        assert!(matches!(
+            verify_show_variables_value_lengths(&a, &b_bad_cs, &cs_diffs, 1200, 900),
+            Verdict::Mismatch(_)
+        ));
     }
 }

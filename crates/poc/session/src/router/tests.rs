@@ -158,8 +158,7 @@ impl PocEngine for FakePoc {
                 }
                 Statement::ShowWarnings { errors } if self.show_warnings_enabled => {
                     self.log.push("run show warnings".into());
-                    let mut rs = crate::warnings_result_set(&self.warnings, *errors);
-                    rs.warnings = u16::try_from(self.warnings.len()).unwrap_or(u16::MAX);
+                    let rs = crate::warnings_result_set(&self.warnings, *errors);
                     Ok(Response::ResultSet(rs))
                 }
                 _ => Err(SqlError::not_supported("this statement")),
@@ -3517,6 +3516,7 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     let Response::ResultSet(warns) = block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap() else {
         panic!("expected ResultSet for SHOW WARNINGS");
     };
+    assert_eq!(warns.warnings, 0);
     assert_eq!(warns.rows.len(), 1);
     assert_eq!(warns.rows[0][0], Value::from("Error"));
     assert_eq!(warns.rows[0][1], Value::Int(1064));
@@ -3552,6 +3552,7 @@ fn parse_error_preserves_last_stmt_and_appends_error() {
     let Response::ResultSet(warns) = block_on(r.query(&mut p, "SHOW WARNINGS")).unwrap() else {
         panic!("expected ResultSet for SHOW WARNINGS on PoC");
     };
+    assert_eq!(warns.warnings, 0);
     assert_eq!(warns.rows.len(), 1);
     assert_eq!(warns.rows[0][0], Value::from("Error"));
     assert_eq!(warns.rows[0][1], Value::Int(1064));

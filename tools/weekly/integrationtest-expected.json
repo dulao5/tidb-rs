@@ -1,5 +1,10 @@
 {
   "_comment": "Accepted mismatches of the integrationtest part (TiDB v8.5.8 tests/integrationtest; lines are stable), keyed by 'test:line'. Only tidb-rs bugs ('class': 'bug', with the 'issue' tracking it) and answers whose row order the test does not fix ('class': 'nondeterministic') belong here, each with a one-line 'reason'; a mismatch the harness causes is fixed in tools/ab instead. report.py counts listed mismatches as known, makes any other mismatch RED, and asks to remove an entry whose statement ran on tidb-rs without mismatching.",
+  "bindinfo/bind:245": {
+    "class": "bug",
+    "reason": "SQL bindings D13.2 not ported so @@last_plan_from_binding is 0 after CREATE GLOBAL BINDING",
+    "issue": "#604"
+  },
   "collation_misc:56": {
     "class": "bug",
     "reason": "B answers utf8mb4 / utf8mb4_bin after USE of a utf8 database",
@@ -95,115 +100,10 @@
     "reason": "B accepted the SET but still answers in utf8mb4",
     "issue": "#187"
   },
-  "executor/delete:131": {
+  "executor/executor:2370": {
     "class": "bug",
-    "reason": "the --enable_warnings SHOW WARNINGS has different column metadata",
-    "issue": "#189"
-  },
-  "executor/delete:141": {
-    "class": "bug",
-    "reason": "the --enable_warnings SHOW WARNINGS has different column metadata",
-    "issue": "#189"
-  },
-  "executor/delete:142": {
-    "class": "bug",
-    "reason": "the --enable_warnings SHOW WARNINGS has different column metadata",
-    "issue": "#189"
-  },
-  "executor/executor:1673": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1689": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1690": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1698": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1700": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1702": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1704": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1706": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1708": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1711": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1713": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1714": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1715": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1716": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1717": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1718": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:1719": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
-  "executor/executor:3": {
-    "class": "bug",
-    "reason": "column length metadata of the literal",
-    "issue": "#191"
-  },
-  "executor/executor:704": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
+    "reason": "PoC fallback for GROUP BY does not enforce tidb_mem_quota_query / 8175 OOM cancellation",
+    "issue": "#605"
   },
   "executor/insert:389": {
     "class": "bug",

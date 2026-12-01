@@ -26,6 +26,8 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "tidb_enable_window_function",
     "tidb_replica_read",
     // Result-neutral on the PoC path (timeouts, DML/DDL checks, and switches synced into NewSession):
+    "auto_increment_increment",
+    "auto_increment_offset",
     "div_precision_increment",
     "foreign_key_checks",
     "group_concat_max_len",
@@ -35,6 +37,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "net_read_timeout",
     "net_write_timeout",
     "sql_safe_updates",
+    "tidb_batch_pending_tiflash_count",
     "tidb_enable_noop_functions",
     "tidb_enable_prepared_plan_cache",
     "tidb_mem_quota_query",
@@ -150,7 +153,7 @@ pub(crate) fn value_text(vars: &mut SessionVars, name: &str, v: &SetValue) -> Op
 }
 
 /// After the PoC executed `SET assignments` successfully; `poc` is the PoC's state after it.
-pub(super) fn sync_set(
+pub(crate) fn sync_set(
     vars: &mut SessionVars,
     diverged: &mut BTreeSet<String>,
     pending_defaults: &mut BTreeMap<String, &'static str>,

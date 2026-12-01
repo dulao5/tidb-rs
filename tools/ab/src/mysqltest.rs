@@ -6,7 +6,7 @@
 //! A comment or directive line also ends a statement that has no `;` yet. `connect (...)`,
 //! `connection name` and `disconnect name` are written without `--`.
 
-use crate::sql::{Word, skip_quoted, words};
+use crate::sql::{self, TokenKind, Word, skip_quoted, words};
 
 /// One item of a test file, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,6 +593,155 @@ pub fn mentions(sql: &str, names: &std::collections::BTreeSet<String>) -> bool {
     })
 }
 
+fn is_valid_sysvar_ident(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// System variable names assigned with `GLOBAL` or `@@global.` in a `SET` statement,
+/// lower-cased and deduplicated in statement order.
+///
+/// Per MySQL/TiDB grammar (`parser.y:10968`), `GLOBAL <var>` applies only to its own
+/// comma-separated assignment item (`SET GLOBAL a = 1, b = 2` assigns `GLOBAL a` and
+/// `SESSION b`), while `SET GLOBAL TRANSACTION ...` sets global transaction characteristics.
+pub fn global_set_vars(sql: &str) -> Vec<String> {
+    let toks = sql::tokens(sql);
+    let len = toks
+        .iter()
+        .rposition(|t| !(t.depth == 0 && t.text(sql) == ";"))
+        .map_or(0, |i| i + 1);
+    let toks = &toks[..len];
+    if !toks.first().is_some_and(|t| t.is_word(sql, "SET")) {
+        return Vec::new();
+    }
+    let second = toks.get(1);
+    if second.is_some_and(|t| {
+        [
+            "PASSWORD", "DEFAULT", "ROLE", "RESOURCE", "CONFIG", "BINDING", "NAMES", "CHARSET",
+        ]
+        .iter()
+        .any(|kw| t.is_word(sql, kw))
+    }) || (second.is_some_and(|t| t.is_word(sql, "CHARACTER"))
+        && toks.get(2).is_some_and(|t| t.is_word(sql, "SET")))
+    {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let push_var = |out: &mut Vec<String>, name: String| {
+        if is_valid_sysvar_ident(&name) && !out.contains(&name) {
+            out.push(name);
+        }
+    };
+
+    if second.is_some_and(|t| t.is_word(sql, "GLOBAL"))
+        && toks.get(2).is_some_and(|t| t.is_word(sql, "TRANSACTION"))
+    {
+        for t in &toks[3..] {
+            if t.is_word(sql, "ISOLATION") {
+                push_var(&mut out, "tx_isolation".to_owned());
+            } else if t.is_word(sql, "READ") {
+                push_var(&mut out, "tx_read_only".to_owned());
+            }
+        }
+        return out;
+    }
+
+    let body = &toks[1..];
+    for item in body.split(|t| t.depth == 0 && t.kind == TokenKind::Punct && t.text(sql) == ",") {
+        let Some(eq) = item
+            .iter()
+            .position(|t| t.depth == 0 && t.kind == TokenKind::Punct && t.text(sql) == "=")
+        else {
+            continue;
+        };
+        let lhs_end = if eq > 0
+            && item[eq - 1].depth == 0
+            && item[eq - 1].kind == TokenKind::Punct
+            && item[eq - 1].text(sql) == ":"
+        {
+            eq - 1
+        } else {
+            eq
+        };
+        let lhs = &item[..lhs_end];
+        let name = match lhs {
+            [g, v] if g.is_word(sql, "GLOBAL") => v.ident(sql).to_ascii_lowercase(),
+            [v] if v.kind == TokenKind::Word => {
+                let text = v.text(sql);
+                let Some(rest) = text
+                    .get(..9)
+                    .filter(|p| p.eq_ignore_ascii_case("@@global."))
+                    .map(|_| &text[9..])
+                else {
+                    continue;
+                };
+                rest.to_ascii_lowercase()
+            }
+            [prefix, v]
+                if prefix.kind == TokenKind::Word
+                    && prefix.text(sql).eq_ignore_ascii_case("@@global.")
+                    && v.kind == TokenKind::Quoted =>
+            {
+                v.ident(sql).to_ascii_lowercase()
+            }
+            _ => continue,
+        };
+        push_var(&mut out, name);
+    }
+    out
+}
+
+/// Parsed `SHOW [GLOBAL|SESSION] VARIABLES` query for `Value.length` verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShowVariablesQuery {
+    pub global: bool,
+    /// Raw SQL string literal after `LIKE` when `ShowBaseExtractor` extracts it.
+    pub like_literal: Option<String>,
+}
+
+impl ShowVariablesQuery {
+    /// Query without `WHERE` (matching the rows Go's `ShowExec.Next` sizes `Value` over).
+    pub fn base_query(&self) -> String {
+        let scope = if self.global { "GLOBAL " } else { "" };
+        match &self.like_literal {
+            Some(lit) => format!("SHOW {scope}VARIABLES LIKE {lit}"),
+            None => format!("SHOW {scope}VARIABLES"),
+        }
+    }
+}
+
+/// Parses `SHOW [GLOBAL|SESSION] VARIABLES [LIKE <str_literal> | ...]` (`parser.y:11951`).
+pub fn parse_show_variables(sql: &str) -> Option<ShowVariablesQuery> {
+    let toks = sql::tokens(sql);
+    let len = toks
+        .iter()
+        .rposition(|t| !(t.depth == 0 && t.text(sql) == ";"))
+        .map_or(0, |i| i + 1);
+    let toks = &toks[..len];
+    if !toks.first().is_some_and(|t| t.is_word(sql, "SHOW")) {
+        return None;
+    }
+    let (global, idx) = match toks.get(1) {
+        Some(t) if t.is_word(sql, "GLOBAL") => (true, 2),
+        Some(t) if t.is_word(sql, "SESSION") => (false, 2),
+        _ => (false, 1),
+    };
+    if !toks.get(idx).is_some_and(|t| t.is_word(sql, "VARIABLES")) {
+        return None;
+    }
+    let rest = &toks[idx + 1..];
+    let like_literal = match rest {
+        [kw, lit] if kw.is_word(sql, "LIKE") && lit.kind == TokenKind::Str => {
+            Some(lit.text(sql).to_string())
+        }
+        _ => None,
+    };
+    Some(ShowVariablesQuery {
+        global,
+        like_literal,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,5 +952,68 @@ mod tests {
         let names = ["tmp1".to_string()].into_iter().collect();
         assert!(mentions("select * from test.tmp1", &names));
         assert!(!mentions("select 'tmp1' from t", &names));
+    }
+
+    #[test]
+    fn parses_global_set_vars() {
+        assert_eq!(
+            global_set_vars("SET GLOBAL tidb_capture_plan_baselines = on;"),
+            vec!["tidb_capture_plan_baselines"]
+        );
+        assert_eq!(
+            global_set_vars("SET @@global.sql_mode = '';"),
+            vec!["sql_mode"]
+        );
+        assert_eq!(
+            global_set_vars("SET @@GLOBAL.`tidb_batch_pending_tiflash_count` := DEFAULT"),
+            vec!["tidb_batch_pending_tiflash_count"]
+        );
+        // Per MySQL/TiDB grammar, `GLOBAL` applies only to its own assignment item.
+        assert_eq!(global_set_vars("SET GLOBAL a = 1, b = 2"), vec!["a"]);
+        assert_eq!(
+            global_set_vars(
+                "SET GLOBAL sql_mode = 'ANSI,STRICT_ALL_TABLES', GLOBAL max_execution_time = 10"
+            ),
+            vec!["sql_mode", "max_execution_time"]
+        );
+        assert_eq!(
+            global_set_vars(
+                "SET SESSION a = 1, @@global.b = 2, GLOBAL `c` = DEFAULT, GLOBAL b = 3"
+            ),
+            vec!["b", "c"]
+        );
+        assert!(global_set_vars("SET SESSION max_execution_time = 10").is_empty());
+        assert!(global_set_vars("SET PASSWORD = 'x'").is_empty());
+        assert!(global_set_vars("SET BINDING DISABLED FOR SELECT 1").is_empty());
+    }
+
+    #[test]
+    fn parses_show_variables() {
+        assert_eq!(
+            parse_show_variables("SHOW VARIABLES").map(|q| (q.global, q.base_query())),
+            Some((false, "SHOW VARIABLES".to_owned()))
+        );
+        assert_eq!(
+            parse_show_variables("show session variables where Variable_name='x';")
+                .map(|q| (q.global, q.base_query())),
+            Some((false, "SHOW VARIABLES".to_owned()))
+        );
+        assert_eq!(
+            parse_show_variables("SHOW GLOBAL VARIABLES WHERE Value='6'")
+                .map(|q| (q.global, q.base_query())),
+            Some((true, "SHOW GLOBAL VARIABLES".to_owned()))
+        );
+        assert_eq!(
+            parse_show_variables("SHOW GLOBAL VARIABLES LIKE 'tidb_%'")
+                .map(|q| (q.global, q.base_query())),
+            Some((true, "SHOW GLOBAL VARIABLES LIKE 'tidb_%'".to_owned()))
+        );
+        // Non-literal LIKE falls back to Selection in Go (scans all variables).
+        assert_eq!(
+            parse_show_variables("SHOW VARIABLES LIKE ('tidb_%')")
+                .map(|q| (q.global, q.base_query())),
+            Some((false, "SHOW VARIABLES".to_owned()))
+        );
+        assert_eq!(parse_show_variables("SHOW WARNINGS"), None);
     }
 }

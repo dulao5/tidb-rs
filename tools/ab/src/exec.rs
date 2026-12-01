@@ -368,6 +368,48 @@ impl Side {
         }
     }
 
+    /// Runs `SHOW [GLOBAL|SESSION] VARIABLES [LIKE ...]` and returns `(max_value_byte_len,
+    /// has_tidb_config)` from raw wire bytes before `render` quoting.
+    pub async fn show_variables_max_value_bytes(&mut self, sql: &str) -> Option<(usize, bool)> {
+        self.connect_if_needed().await.ok()?;
+        let timeout = self.timeout;
+        let conn = self.conn.as_mut()?;
+        let fut = async {
+            let mut res = conn.query_iter(sql).await?;
+            let mut max_bytes = 0usize;
+            let mut has_tidb_config = false;
+            while let Some(row) = res.next().await? {
+                let vals = row.unwrap();
+                if let Some(Value::Bytes(name)) = vals.first()
+                    && name.eq_ignore_ascii_case(b"tidb_config")
+                {
+                    has_tidb_config = true;
+                }
+                if let Some(val) = vals.get(1) {
+                    let len = match val {
+                        Value::Bytes(b) => b.len(),
+                        Value::NULL => 0,
+                        other => render(other).len(),
+                    };
+                    max_bytes = max_bytes.max(len);
+                }
+            }
+            Ok::<_, mysql_async::Error>((max_bytes, has_tidb_config))
+        };
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok(v)) => Some(v),
+            Ok(Err(e)) => {
+                let out = server_outcome(e);
+                self.drop_conn_on_client_error(&out);
+                None
+            }
+            Err(_) => {
+                self.conn = None;
+                None
+            }
+        }
+    }
+
     pub async fn disconnect(&mut self) {
         if let Some(c) = self.conn.take() {
             let _ = c.disconnect().await;
