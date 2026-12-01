@@ -467,4 +467,36 @@ async fn executor_kill_and_panic_logs_match_go_whole_line() {
         rs.close(&mut stmt, &mut s).await.unwrap();
         s.killer.reset();
     }
+
+    // 5. Missing-zone closest-replicas warning emits Go's exact WARN line once per session
+    //    without spamming on repeated compilations.
+    let mut closest_s = KillLogSession::new(42, "alias1", Arc::clone(&is));
+    closest_s
+        .vars
+        .set_system_var("tidb_replica_read", "closest-replicas")
+        .unwrap();
+    let _ = sink.take();
+    for _ in 0..5 {
+        let _ = Compiler
+            .compile(&mut closest_s, parse_select(), "SELECT 1")
+            .unwrap();
+    }
+    let warn_lines: Vec<String> = String::from_utf8(sink.take())
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("tidb can't read closest replicas"))
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        warn_lines.len(),
+        1,
+        "expected 1 WARN line, got {warn_lines:?}"
+    );
+    assert!(
+        warn_lines[0].contains("[WARN]")
+            && warn_lines[0]
+                .contains("tidb can't read closest replicas due to it haven't zone label"),
+        "unexpected WARN format: {:?}",
+        warn_lines[0]
+    );
 }

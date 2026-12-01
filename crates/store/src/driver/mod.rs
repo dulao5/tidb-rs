@@ -138,6 +138,18 @@ impl TiKVDriver {
         self.open_with_options(path, Vec::new()).await
     }
 
+    /// Creates a [`TiKVDriver`] pre-populated with the current global TiDB configuration
+    /// (`[pd-client]`, `[tikv-client]`, `[security]`, `[txn-local-latches]`) and any explicit
+    /// [`DriverOption`] overrides.
+    // glue: constructor populating global TiDB defaults for config reuse (e.g. ctrl_kv)
+    pub fn from_global_defaults_with_options(
+        options: impl IntoIterator<Item = DriverOption>,
+    ) -> Self {
+        let mut driver = Self::default();
+        driver.set_default_and_options(options.into_iter().collect());
+        driver
+    }
+
     // go: TiKVDriver.setDefaultAndOptions L2 (loads global config defaults, preserves pre-configured Rust runtime handles, and applies DriverOptions)
     fn set_default_and_options(&mut self, options: Vec<DriverOption>) {
         let tidb_cfg = tidb_base::config::get_global_config();
@@ -154,8 +166,8 @@ impl TiKVDriver {
 
     /// Builds the `client-rust` [`tikv_client::Config`] from this driver's resolved TiDB config
     /// (`[pd-client]`, `[tikv-client]`, `[security]`, and any explicit [`DriverOption`] overrides).
-    // glue: translates resolved TiDB config into client-rust Config (including [tikv-client] batch fields)
-    pub(crate) fn build_tikv_client_config(&self) -> tikv_client::Config {
+    // glue: translates resolved TiDB config into client-rust Config (batch, HTTP/2 keepalive, cluster TLS)
+    pub fn build_tikv_client_config(&self) -> tikv_client::Config {
         let mut cfg = tikv_client::Config::default();
         if self.pd_config.pd_server_timeout > 0 {
             cfg = cfg.with_timeout(Duration::from_secs(self.pd_config.pd_server_timeout as u64));
@@ -174,15 +186,27 @@ impl TiKVDriver {
             overload_threshold: self.tikv_config.overload_threshold as u64,
             max_concurrency_request_limit: self.tikv_config.max_concurrency_request_limit,
         });
-        if !self.security.cluster_ssl_ca.is_empty()
-            && !self.security.cluster_ssl_cert.is_empty()
-            && !self.security.cluster_ssl_key.is_empty()
-        {
-            cfg = cfg.with_security(
-                &self.security.cluster_ssl_ca,
-                &self.security.cluster_ssl_cert,
-                &self.security.cluster_ssl_key,
-            );
+        let (keepalive_time, keepalive_timeout) = resolve_grpc_keepalive(&self.tikv_config);
+        cfg = cfg.with_grpc_keepalive(keepalive_time, keepalive_timeout);
+
+        let ca_empty = self.security.cluster_ssl_ca.is_empty();
+        let cert_empty = self.security.cluster_ssl_cert.is_empty();
+        let key_empty = self.security.cluster_ssl_key.is_empty();
+        match (ca_empty, cert_empty, key_empty) {
+            (true, true, true) => {}
+            (false, true, true) => {
+                cfg = cfg.with_ca(&self.security.cluster_ssl_ca);
+            }
+            // Full mTLS (all three set) and partial credentials (cert XOR key, or client
+            // credentials without CA) both route through `with_security` so `client-rust`'s
+            // `SecurityManager::load_optional` validates and never silently downgrades to plaintext.
+            _ => {
+                cfg = cfg.with_security(
+                    &self.security.cluster_ssl_ca,
+                    &self.security.cluster_ssl_cert,
+                    &self.security.cluster_ssl_key,
+                );
+            }
         }
         cfg
     }
@@ -291,11 +315,41 @@ fn query_first(query: &url::Values, key: &[u8]) -> String {
         .unwrap_or_default()
 }
 
+/// Minimum HTTP/2 keepalive ping interval enforced by `grpc-go` `WithKeepaliveParams`
+/// (`internal.KeepaliveMinPingTime = 10s`), matching Go TiDB v8.5.8 (`client-go` passes
+/// `grpc-keepalive-time` in seconds and `grpc-go` clamps `0` and `< 10s` to `10s`).
+const MIN_GRPC_KEEPALIVE_TIME_SECS: usize = 10;
+
+/// Resolves `[tikv-client]` `grpc-keepalive-time` (seconds, clamped to `>= 10s` to match
+/// `grpc-go`'s `WithKeepaliveParams`) and `grpc-keepalive-timeout` (`f64` seconds,
+/// `client-go` `GetGrpcKeepAliveTimeout()`).
+// glue: maps TikvTiKVClient keepalive fields with Go grpc-go clamping semantics
+pub(crate) fn resolve_grpc_keepalive(tikv_cfg: &TikvTiKVClient) -> (Duration, Duration) {
+    let time = Duration::from_secs(
+        tikv_cfg
+            .grpc_keep_alive_time
+            .max(MIN_GRPC_KEEPALIVE_TIME_SECS) as u64,
+    );
+    let timeout_ns = tidb_base::gostd::conv::f64_to_i64(tikv_cfg.grpc_keep_alive_timeout * 1e9);
+    let timeout = if timeout_ns > 0 {
+        Duration::from_nanos(timeout_ns as u64)
+    } else {
+        Duration::from_secs(3)
+    };
+    (time, timeout)
+}
+
 /// Loads cluster CA and optional mTLS client key-pair PEM material from [`TikvSecurity`],
-/// matching client-go `config.Security.ToTLSConfig` (`client-go/config/security.go:64-106`).
+/// matching client-go `config.Security.ToTLSConfig` (`client-go/config/security.go:64-106`)
+/// with explicit rejection of partial credentials (consistent with `client-rust` `SecurityManager`).
 // go-l3: ADR-0008 client-go config Security.ToTLSConfig
-pub(crate) fn security_to_tls_config(sec: &TikvSecurity) -> Result<Option<TlsConfig>, Error> {
+pub fn security_to_tls_config(sec: &TikvSecurity) -> Result<Option<TlsConfig>, Error> {
     if sec.cluster_ssl_ca.is_empty() {
+        if !sec.cluster_ssl_cert.is_empty() || !sec.cluster_ssl_key.is_empty() {
+            return Err(errors::new(
+                "cluster-ssl-ca must be set when cluster-ssl-cert or cluster-ssl-key is configured",
+            ));
+        }
         return Ok(None);
     }
     let ca_pem = std::fs::read(&sec.cluster_ssl_ca)
@@ -304,19 +358,29 @@ pub(crate) fn security_to_tls_config(sec: &TikvSecurity) -> Result<Option<TlsCon
         return Err(errors::new("failed to append ca certs"));
     }
 
-    let cert_and_key_pem = if !sec.cluster_ssl_cert.is_empty() && !sec.cluster_ssl_key.is_empty() {
-        let cert_pem = std::fs::read(&sec.cluster_ssl_cert)
-            .map_err(|e| errors::new(format!("could not load client key pair: {e}")))?;
-        let key_pem = std::fs::read(&sec.cluster_ssl_key)
-            .map_err(|e| errors::new(format!("could not load client key pair: {e}")))?;
-        if !contains_pem_block(&cert_pem, "CERTIFICATE") || !contains_private_key_pem(&key_pem) {
+    let cert_and_key_pem = match (
+        sec.cluster_ssl_cert.is_empty(),
+        sec.cluster_ssl_key.is_empty(),
+    ) {
+        (true, true) => None,
+        (false, false) => {
+            let cert_pem = std::fs::read(&sec.cluster_ssl_cert)
+                .map_err(|e| errors::new(format!("could not load client key pair: {e}")))?;
+            let key_pem = std::fs::read(&sec.cluster_ssl_key)
+                .map_err(|e| errors::new(format!("could not load client key pair: {e}")))?;
+            if !contains_pem_block(&cert_pem, "CERTIFICATE") || !contains_private_key_pem(&key_pem)
+            {
+                return Err(errors::new(
+                    "could not load client key pair: invalid PEM certificate or private key",
+                ));
+            }
+            Some((cert_pem, key_pem))
+        }
+        _ => {
             return Err(errors::new(
-                "could not load client key pair: invalid PEM certificate or private key",
+                "both client certificate and private key must be provided for mTLS",
             ));
         }
-        Some((cert_pem, key_pem))
-    } else {
-        None
     };
 
     Ok(Some(TlsConfig {
@@ -864,6 +928,42 @@ mod tests {
             "{err}"
         );
 
+        // Partial credentials (cert XOR key, or cert/key without CA) fail explicitly.
+        let err = security_to_tls_config(&TikvSecurity {
+            cluster_ssl_ca: good_ca.to_string_lossy().into_owned(),
+            cluster_ssl_cert: good_cert.to_string_lossy().into_owned(),
+            cluster_ssl_key: String::new(),
+            cluster_verify_cn: None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("both client certificate and private key"),
+            "{err}"
+        );
+        let err = security_to_tls_config(&TikvSecurity {
+            cluster_ssl_ca: String::new(),
+            cluster_ssl_cert: good_cert.to_string_lossy().into_owned(),
+            cluster_ssl_key: good_key.to_string_lossy().into_owned(),
+            cluster_verify_cn: None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cluster-ssl-ca must be set"),
+            "{err}"
+        );
+
+        // CA-only cluster TLS succeeds with cert_and_key_pem = None.
+        let ca_only_tls = security_to_tls_config(&TikvSecurity {
+            cluster_ssl_ca: good_ca.to_string_lossy().into_owned(),
+            cluster_ssl_cert: String::new(),
+            cluster_ssl_key: String::new(),
+            cluster_verify_cn: None,
+        })
+        .unwrap()
+        .expect("ca-only tls configured");
+        assert!(ca_only_tls.cert_and_key_pem.is_none());
+
         let tls = security_to_tls_config(&TikvSecurity {
             cluster_ssl_ca: good_ca.to_string_lossy().into_owned(),
             cluster_ssl_cert: good_cert.to_string_lossy().into_owned(),
@@ -1048,7 +1148,8 @@ mod tests {
         }
         let _restore = RestoreGlobalConfig(tidb_base::config::get_global_config_arc());
 
-        // 1. Defaults from TiDB new_config() match client-rust BatchConfig::default() + 4 conns.
+        // 1. Defaults from TiDB new_config() match client-rust BatchConfig::default() + 4 conns
+        //    and HTTP/2 keepalive defaults (10s / 3s).
         tidb_base::config::store_global_config(Arc::new(tidb_base::config::new_config()));
         let mut default_driver = TiKVDriver::new();
         default_driver.set_default_and_options(Vec::new());
@@ -1056,14 +1157,24 @@ mod tests {
         assert_eq!(default_cfg.batch, tikv_client::BatchConfig::default());
         assert_eq!(default_cfg.grpc_connection_count, 4);
         assert_eq!(default_cfg.timeout, Duration::from_secs(3));
+        assert_eq!(default_cfg.grpc_keepalive_time, Duration::from_secs(10));
+        assert_eq!(default_cfg.grpc_keepalive_timeout, Duration::from_secs(3));
+        assert_eq!(default_cfg.ca_path, None);
+        assert_eq!(default_cfg.cert_path, None);
+        assert_eq!(default_cfg.key_path, None);
 
-        // 2. Real TiDB TOML [tikv-client] overrides reach tikv_client::Config verbatim.
+        // 2. Real TiDB TOML [tikv-client] + [security] overrides reach tikv_client::Config verbatim.
         let toml_src = br#"
 [pd-client]
 pd-server-timeout = 7
 
+[security]
+cluster-ssl-ca = "/etc/tidb/ca.pem"
+
 [tikv-client]
 grpc-connection-count = 8
+grpc-keepalive-time = 25
+grpc-keepalive-timeout = 0.2
 max-batch-size = 64
 batch-policy = "positive"
 max-batch-wait-time = "2ms"
@@ -1081,6 +1192,14 @@ max-concurrency-request-limit = 4096
         let built = driver.build_tikv_client_config();
         assert_eq!(built.timeout, Duration::from_secs(7));
         assert_eq!(built.grpc_connection_count, 8);
+        assert_eq!(built.grpc_keepalive_time, Duration::from_secs(25));
+        assert_eq!(built.grpc_keepalive_timeout, Duration::from_millis(200));
+        assert_eq!(
+            built.ca_path,
+            Some(std::path::PathBuf::from("/etc/tidb/ca.pem"))
+        );
+        assert_eq!(built.cert_path, None);
+        assert_eq!(built.key_path, None);
         assert_eq!(built.batch.max_batch_size, 64);
         assert_eq!(built.batch.batch_policy, "positive");
         assert_eq!(built.batch.max_batch_wait_time, Duration::from_millis(2));
@@ -1088,16 +1207,60 @@ max-concurrency-request-limit = 4096
         assert_eq!(built.batch.overload_threshold, 350);
         assert_eq!(built.batch.max_concurrency_request_limit, 4096);
 
-        // 3. Explicit with_tikv_connections overrides grpc_connection_count while preserving batch.
-        let mut overridden = TiKVDriver::new();
-        overridden.set_default_and_options(vec![with_tikv_connections(2)]);
-        let built_overridden = overridden.build_tikv_client_config();
-        assert_eq!(built_overridden.grpc_connection_count, 2);
-        assert_eq!(built_overridden.batch, built.batch);
+        // 3. ctrl_kv reuse pattern: from_global_defaults_with_options + with_tikv_connections(1)
+        //    preserves cluster TLS, batch, keepalive, and pd-server-timeout with 1 connection.
+        let ctrl_cfg = TiKVDriver::from_global_defaults_with_options([
+            with_security(TikvSecurity {
+                cluster_ssl_ca: "/etc/tidb/ca.pem".to_owned(),
+                cluster_ssl_cert: "/etc/tidb/cert.pem".to_owned(),
+                cluster_ssl_key: "/etc/tidb/key.pem".to_owned(),
+                cluster_verify_cn: None,
+            }),
+            with_tikv_connections(1),
+        ])
+        .build_tikv_client_config();
+        assert_eq!(ctrl_cfg.grpc_connection_count, 1);
+        assert_eq!(ctrl_cfg.timeout, Duration::from_secs(7));
+        assert_eq!(ctrl_cfg.grpc_keepalive_time, Duration::from_secs(25));
+        assert_eq!(ctrl_cfg.grpc_keepalive_timeout, Duration::from_millis(200));
+        assert_eq!(ctrl_cfg.batch, built.batch);
+        assert_eq!(
+            ctrl_cfg.ca_path,
+            Some(std::path::PathBuf::from("/etc/tidb/ca.pem"))
+        );
+        assert_eq!(
+            ctrl_cfg.cert_path,
+            Some(std::path::PathBuf::from("/etc/tidb/cert.pem"))
+        );
+        assert_eq!(
+            ctrl_cfg.key_path,
+            Some(std::path::PathBuf::from("/etc/tidb/key.pem"))
+        );
 
-        // 4. max-batch-size = 0 (unary RPC mode) and integer nanosecond max-batch-wait-time.
+        // Partial TLS credentials propagate into tikv_client::Config (never downgraded).
+        let partial_cfg =
+            TiKVDriver::from_global_defaults_with_options([with_security(TikvSecurity {
+                cluster_ssl_ca: "/etc/tidb/ca.pem".to_owned(),
+                cluster_ssl_cert: "/etc/tidb/cert.pem".to_owned(),
+                cluster_ssl_key: String::new(),
+                cluster_verify_cn: None,
+            })])
+            .build_tikv_client_config();
+        assert_eq!(
+            partial_cfg.ca_path,
+            Some(std::path::PathBuf::from("/etc/tidb/ca.pem"))
+        );
+        assert_eq!(
+            partial_cfg.cert_path,
+            Some(std::path::PathBuf::from("/etc/tidb/cert.pem"))
+        );
+        assert_eq!(partial_cfg.key_path, None);
+
+        // 4. grpc-keepalive-time = 0 clamps to 10s (matching grpc-go WithKeepaliveParams),
+        //    and max-batch-size = 0 (unary RPC mode) + integer nanosecond max-batch-wait-time.
         let unary_toml = br#"
 [tikv-client]
+grpc-keepalive-time = 0
 max-batch-size = 0
 max-batch-wait-time = 500000
 "#;
@@ -1111,6 +1274,7 @@ max-batch-wait-time = 500000
         let mut unary_driver = TiKVDriver::new();
         unary_driver.set_default_and_options(Vec::new());
         let built_unary = unary_driver.build_tikv_client_config();
+        assert_eq!(built_unary.grpc_keepalive_time, Duration::from_secs(10));
         assert_eq!(built_unary.batch.max_batch_size, 0);
         assert_eq!(
             built_unary.batch.max_batch_wait_time,

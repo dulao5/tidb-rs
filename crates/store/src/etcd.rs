@@ -44,24 +44,95 @@ pub async fn new_etcd_cli_with_addrs(
     ebd: &dyn EtcdBackend,
 ) -> Result<EtcdClient, Error> {
     let cfg = config::get_global_config();
-    let opts = build_connect_options(&cfg, ebd.tls_config());
-    EtcdClient::connect(addrs, Some(opts))
+    let tls = ebd.tls_config();
+    let normalized = normalize_etcd_endpoints(addrs, tls.is_some());
+    let opts = build_connect_options(&cfg, tls);
+    EtcdClient::connect(&normalized, Some(opts))
         .await
         .map_err(|e| errors::new(e.to_string()))
 }
 
+/// Connects an `etcd_client::Client` using the current global TiDB configuration
+/// (`[tikv-client]` keepalive and `[security]` cluster TLS — CA-only or mTLS).
+// glue: shared etcd client factory for poc-domain and poc-kv control-plane callers
+pub async fn connect_etcd_with_global_config(
+    addrs: &[String],
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+) -> Result<EtcdClient, Error> {
+    let cfg = config::get_global_config();
+    let tls = crate::driver::security_to_tls_config(&cfg.security.cluster_security())?;
+    connect_etcd_with_config(addrs, &cfg, tls, connect_timeout, request_timeout).await
+}
+
+/// Connects an `etcd_client::Client` using explicit `Config` and optional `TlsConfig`.
+// glue: shared etcd client factory used by connect_etcd_with_global_config and poc-kv
+pub async fn connect_etcd_with_config(
+    addrs: &[String],
+    cfg: &config::Config,
+    tls: Option<TlsConfig>,
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+) -> Result<EtcdClient, Error> {
+    let normalized = normalize_etcd_endpoints(addrs, tls.is_some());
+    let opts = build_connect_options_with_timeouts(cfg, tls, connect_timeout, request_timeout);
+    EtcdClient::connect(&normalized, Some(opts))
+        .await
+        .map_err(|e| errors::new(e.to_string()))
+}
+
+/// Strips `http://` / `https://` prefixes when TLS is enabled so `etcd-client` uniformly
+/// dials `https://` endpoints without failing on `http://` PD URLs.
+// glue: normalizes etcd endpoint URLs for TLS vs plaintext
+pub fn normalize_etcd_endpoints(addrs: &[String], has_tls: bool) -> Vec<String> {
+    if !has_tls {
+        return addrs.to_vec();
+    }
+    addrs
+        .iter()
+        .map(|a| {
+            let trimmed = a.trim();
+            trimmed
+                .strip_prefix("http://")
+                .or_else(|| trimmed.strip_prefix("https://"))
+                .unwrap_or(trimmed)
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Translates pure-Rust `TlsConfig` and `TiKVClient` keepalive config into
+/// `etcd_client::ConnectOptions` with explicit connect and optional request timeouts.
 // glue: translates pure-Rust TlsConfig and TiKVClient keepalive config into etcd_client::ConnectOptions
-fn build_connect_options(cfg: &config::Config, tls: Option<TlsConfig>) -> ConnectOptions {
-    let keepalive_time = Duration::from_secs(cfg.tikv_client.grpc_keep_alive_time as u64);
-    let keepalive_timeout = Duration::from_secs(cfg.tikv_client.grpc_keep_alive_timeout as u64);
+pub fn build_connect_options_with_timeouts(
+    cfg: &config::Config,
+    tls: Option<TlsConfig>,
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+) -> ConnectOptions {
+    let (keepalive_time, keepalive_timeout) =
+        crate::driver::resolve_grpc_keepalive(&cfg.tikv_client);
     let mut opts = ConnectOptions::new()
-        .with_connect_timeout(Duration::from_secs(5))
-        .with_timeout(Duration::from_secs(5))
-        .with_keep_alive(keepalive_time, keepalive_timeout);
+        .with_connect_timeout(connect_timeout)
+        .with_keep_alive(keepalive_time, keepalive_timeout)
+        .with_keep_alive_while_idle(false);
+    if let Some(req_timeout) = request_timeout {
+        opts = opts.with_timeout(req_timeout);
+    }
     if let Some(tls_cfg) = to_etcd_tls_options(tls) {
         opts = opts.with_tls(tls_cfg);
     }
     opts
+}
+
+// glue: default 5s connect + 5s unary request timeout ConnectOptions for NewEtcdCliWithAddrs
+fn build_connect_options(cfg: &config::Config, tls: Option<TlsConfig>) -> ConnectOptions {
+    build_connect_options_with_timeouts(
+        cfg,
+        tls,
+        Duration::from_secs(5),
+        Some(Duration::from_secs(5)),
+    )
 }
 
 // glue: converts tidb_kv::kv::TlsConfig to etcd_client::TlsOptions
@@ -206,6 +277,29 @@ mod tests {
             )),
             verify_cn: vec!["pd".to_owned()],
         };
-        assert!(to_etcd_tls_options(Some(tls)).is_some());
+        assert!(to_etcd_tls_options(Some(tls.clone())).is_some());
+
+        let ca_only = TlsConfig {
+            ca_pem: tls.ca_pem.clone(),
+            cert_and_key_pem: None,
+            verify_cn: Vec::new(),
+        };
+        assert!(to_etcd_tls_options(Some(ca_only)).is_some());
+
+        assert_eq!(
+            normalize_etcd_endpoints(
+                &[
+                    "http://127.0.0.1:2379".to_owned(),
+                    "https://127.0.0.2:2379".to_owned(),
+                    "127.0.0.3:2379".to_owned(),
+                ],
+                true
+            ),
+            vec!["127.0.0.1:2379", "127.0.0.2:2379", "127.0.0.3:2379"]
+        );
+        assert_eq!(
+            normalize_etcd_endpoints(&["http://127.0.0.1:2379".to_owned()], false),
+            vec!["http://127.0.0.1:2379"]
+        );
     }
 }

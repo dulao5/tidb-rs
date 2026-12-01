@@ -25,7 +25,7 @@ use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 use std::time::Instant;
 
-use etcd_client::{Client as EtcdClient, ConnectOptions};
+use etcd_client::Client as EtcdClient;
 pub use tidb_store::SafePointCache;
 use tidb_store::driver::safepoint::{
     GC_SAFE_POINT_QUICK_REPEAT_INTERVAL, GC_SAFE_POINT_UPDATE_INTERVAL, GC_SAVED_SAFE_POINT,
@@ -179,8 +179,9 @@ impl ReadOptions {
 
     /// Maps `replica_read` and `match_store_labels` into `tikv_client::ReplicaRead`.
     ///
-    /// On the PoC path (which has no response-size adjuster), `ReplicaReadClosestAdaptive` maps
-    /// to `ReplicaRead::leader()` per `specs/D07.1-store/client-go-parity.md` §3.1.4 item 2.
+    /// Intentional go-gap (`specs/D07.1-store/client-go-parity.md` §3.1.4 item 2): on the PoC
+    /// path (which has no response-size adjuster), `ReplicaReadClosestAdaptive` maps to
+    /// `ReplicaRead::leader()` rather than Go's unlabeled `Mixed` (routing-only; identical results).
     pub fn client_replica_read(&self) -> tikv_client::ReplicaRead {
         use tidb_kv::option::{
             ReplicaReadClosest, ReplicaReadFollower, ReplicaReadMixed, ReplicaReadPreferLeader,
@@ -391,14 +392,17 @@ impl Drop for SafePointCheckerGuard {
 
 const ETCD_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn connect_etcd(pd_endpoints: &[String]) -> std::result::Result<EtcdClient, String> {
-    EtcdClient::connect(
+async fn connect_etcd(
+    pd_endpoints: &[String],
+    tls: Option<&tidb_kv::kv::TlsConfig>,
+) -> std::result::Result<EtcdClient, String> {
+    let cfg = tidb_base::config::get_global_config();
+    tidb_store::etcd::connect_etcd_with_config(
         pd_endpoints,
-        Some(
-            ConnectOptions::new()
-                .with_connect_timeout(ETCD_OP_TIMEOUT)
-                .with_keep_alive(Duration::from_secs(10), Duration::from_secs(5)),
-        ),
+        &cfg,
+        tls.cloned(),
+        ETCD_OP_TIMEOUT,
+        None,
     )
     .await
     .map_err(|e| e.to_string())
@@ -423,6 +427,7 @@ async fn load_safe_point_once(etcd: &mut EtcdClient) -> std::result::Result<u64,
 
 async fn run_safe_point_checker(
     pd_endpoints: Vec<String>,
+    tls: Option<tidb_kv::kv::TlsConfig>,
     mut etcd: Option<EtcdClient>,
     safe_point: Weak<SafePointCache>,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -441,7 +446,7 @@ async fn run_safe_point_checker(
         };
         let sp_cached_time = Instant::now();
         if etcd.is_none() {
-            match connect_etcd(&pd_endpoints).await {
+            match connect_etcd(&pd_endpoints, tls.as_ref()).await {
                 Ok(cli) => etcd = Some(cli),
                 Err(err_str) => {
                     tidb_base::log_error!(
@@ -542,14 +547,37 @@ impl KvClient {
     }
 
     /// Connect to the PD endpoints with `store_connections` gRPC connections per TiKV store,
-    /// routing `tikv-client`'s `StoreLiveness` health-check loops and the background GC
-    /// safe-point etcd checker onto `ctrl_handle` when supplied (`#474 R-5`, `#542 Part 4`).
+    /// using the global TiDB configuration (`[pd-client]`, `[tikv-client]` batch/keepalive,
+    /// `[security]` cluster TLS) and routing `tikv-client`'s `StoreLiveness` health-check loops
+    /// and the background GC safe-point etcd checker onto `ctrl_handle` when supplied
+    /// (`#474 R-5`, `#542 Part 4`).
     pub async fn connect_with_control(
         pd_endpoints: Vec<String>,
         store_connections: usize,
         ctrl_handle: Option<tokio::runtime::Handle>,
     ) -> Result<KvClient> {
-        let config = tikv_client::Config::default().with_grpc_connection_count(store_connections);
+        let driver = tidb_store::driver::TiKVDriver::from_global_defaults_with_options([
+            tidb_store::driver::with_tikv_connections(store_connections),
+        ]);
+        let config = driver.build_tikv_client_config();
+        let tls = tidb_store::driver::security_to_tls_config(
+            &tidb_base::config::get_global_config()
+                .security
+                .cluster_security(),
+        )
+        .map_err(|e| Error::Driver(Box::new(e)))?;
+        Self::connect_with_config_and_control(pd_endpoints, config, tls, ctrl_handle).await
+    }
+
+    /// Connect to the PD endpoints with an explicit [`tikv_client::Config`] and optional cluster
+    /// [`tidb_kv::kv::TlsConfig`], routing `StoreLiveness` and the background GC safe-point etcd
+    /// checker onto `ctrl_handle` when supplied.
+    pub async fn connect_with_config_and_control(
+        pd_endpoints: Vec<String>,
+        config: tikv_client::Config,
+        tls: Option<tidb_kv::kv::TlsConfig>,
+        ctrl_handle: Option<tokio::runtime::Handle>,
+    ) -> Result<KvClient> {
         let mut inner = TransactionClient::new_with_config(pd_endpoints.clone(), config)
             .await
             .map_err(Error::from)?;
@@ -563,10 +591,11 @@ impl KvClient {
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let sp_for_init = Arc::clone(&safe_point);
             let endpoints_for_init = pd_endpoints.clone();
+            let tls_for_init = tls.clone();
             let init_and_spawn = async move {
                 let mut etcd = None;
                 let mut initial_ok = false;
-                match connect_etcd(&endpoints_for_init).await {
+                match connect_etcd(&endpoints_for_init, tls_for_init.as_ref()).await {
                     Ok(mut cli) => {
                         match load_safe_point_once(&mut cli).await {
                             Ok(sp) => {
@@ -605,6 +634,7 @@ impl KvClient {
                     .map_err(|e| Error::from(tikv_client::Error::JoinError(e)))?;
                 handle.spawn(run_safe_point_checker(
                     pd_endpoints,
+                    tls,
                     etcd,
                     Arc::downgrade(&safe_point),
                     stop_rx,
@@ -614,6 +644,7 @@ impl KvClient {
                 let (etcd, delay) = init_and_spawn.await;
                 tokio::spawn(run_safe_point_checker(
                     pd_endpoints,
+                    tls,
                     etcd,
                     Arc::downgrade(&safe_point),
                     stop_rx,
@@ -653,6 +684,23 @@ impl KvClient {
         let handle = ctrl_handle.clone();
         ctrl_handle
             .spawn(async move { Self::connect_with_control(pd_endpoints, 1, Some(handle)).await })
+            .await
+            .map_err(|e| Error::from(tikv_client::Error::JoinError(e)))?
+    }
+
+    /// Like [`KvClient::connect_on_control`], using an explicit [`tikv_client::Config`] and
+    /// optional cluster [`tidb_kv::kv::TlsConfig`] (built via `TiKVDriver::build_tikv_client_config`).
+    pub async fn connect_on_control_with_config(
+        pd_endpoints: Vec<String>,
+        ctrl_handle: tokio::runtime::Handle,
+        config: tikv_client::Config,
+        tls: Option<tidb_kv::kv::TlsConfig>,
+    ) -> Result<KvClient> {
+        let handle = ctrl_handle.clone();
+        ctrl_handle
+            .spawn(async move {
+                Self::connect_with_config_and_control(pd_endpoints, config, tls, Some(handle)).await
+            })
             .await
             .map_err(|e| Error::from(tikv_client::Error::JoinError(e)))?
     }

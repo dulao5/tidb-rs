@@ -547,8 +547,8 @@ async fn closest_adaptive_falls_back_to_leader_and_reinit_refreshes_replica_read
     let mut s = MockSession::new(u64::MAX);
     s.snapshot = Some(Arc::clone(&snap) as Arc<dyn Snapshot>);
 
-    // 1. `closest-adaptive` on PointGet hits D10.5 avg_row_size block and routes to leader
-    // rather than failing the query (client-go parity §3.1.4 item 2).
+    // 1. `closest-adaptive` on PointGet hits the D10.5 avg_row_size block and routes to leader
+    // rather than failing the query (intentional go-gap vs Go's unlabeled Mixed; parity §3.1.4 item 2).
     reset_stmt(&mut s, true);
     let mut e = build(&mut s, plan(&tbl, &[0, 1], 5)).await.unwrap();
     assert_eq!(

@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 # etcd v3 client for PD's embedded etcd (server info, schema versions, MDL reports). 0.14 is
 # the release built on tonic 0.12 / prost 0.13, the versions tikv-client already uses.
-etcd-client = "0.14"
+etcd-client = { version = "0.14", features = ["tls"] }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -35,7 +35,7 @@ tidb-types = { workspace = true }
 # The ported domain (D06.5 part 1) and the kv.Storage it reads through (ported_domain.rs).
 tidb-domain = { workspace = true, features = ["etcd"] }
 # The ported TiKV store driver embedded by PocStorage (D07.1 Part 2a).
-tidb-store = { workspace = true }
+tidb-store = { workspace = true, features = ["etcd"] }
 # The sysvar cache loader's `tidbrs_sysvar_cache_loaded` gauge (D06.5 spec §8.3).
 tidb-metrics = { workspace = true }
 tidb-kv = { workspace = true }

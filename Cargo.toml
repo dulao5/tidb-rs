@@ -188,7 +188,10 @@ tidb-server = { path = "crates/server" }
 # short-timeout follower failover, store label matching, `CopSendOptions`,
 # `BackoffType::RegionNotInitialized`, and randomized Leader-mode deadline failover
 # (client-rust#35..#40, merged).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "cd91fde78595ad5bf227a18f633b1c4389457702", default-features = false, features = ["client-go-metrics"] }
+# `SecurityManager::load_optional` CA-only TLS & partial credential validation, and
+# HTTP/2 keepalive (`10s`/`3s`, `Config::with_grpc_keepalive`, `Config::with_ca`)
+# (client-rust#41, merged).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "c7de79f6cfb798f3e1095701fb5d58b46e7333af", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

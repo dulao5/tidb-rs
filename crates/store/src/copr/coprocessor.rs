@@ -1979,8 +1979,10 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
                     "tidb_replica_read='learner' ('learner' is not supported)",
                 )]));
         }
-        // Per client-go parity §3.1.4 item 2: when `closest-adaptive` has no response-size
-        // estimation adjuster, fall back to leader reads; otherwise map `req.replica_read` +
+        // Intentional go-gap (`specs/D07.1-store/client-go-parity.md` §3.1.4 item 2): when
+        // `closest-adaptive` has no response-size adjuster, Go maps it to unlabeled `Mixed`,
+        // whereas `tidb-rs` routes it to `Leader` to avoid unguided cross-zone follower reads
+        // (routing-only difference; identical query results). Otherwise map `req.replica_read` +
         // `req.match_store_labels` cleanly onto `tikv_client::ReplicaRead`.
         let match_labels: Vec<metapb::StoreLabel> = req
             .match_store_labels

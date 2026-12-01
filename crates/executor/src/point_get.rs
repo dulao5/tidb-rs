@@ -180,9 +180,10 @@ impl ExecutorBuilder {
                     );
                 }
                 Err(err) if tidb_base::blocked::blocked_by(&err) == Some("D10.5") => {
-                    // D10.5 row-size estimation is not ported for PointGetPlan yet; per
-                    // client-go parity §3.1.4 item 2, when response size cannot be estimated,
-                    // route `closest-adaptive` reads to the leader.
+                    // Intentional go-gap (`specs/D07.1-store/client-go-parity.md` §3.1.4 item 2):
+                    // `D10.5` row-size estimation is not ported for `PointGetPlan` yet; Go maps
+                    // adjuster-less `closest-adaptive` requests to unlabeled `Mixed`, whereas
+                    // `tidb-rs` routes them to `Leader` (routing-only difference; identical results).
                     snapshot.set_option(kvopt::ReplicaRead, Box::new(kvopt::ReplicaReadLeader));
                 }
                 Err(err) => {
