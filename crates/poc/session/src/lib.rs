@@ -1212,6 +1212,25 @@ impl PocState {
             }
             return Ok(rs);
         }
+        // Constitution Art. 5 / D07.1-D2 (ruling R44): in a mixed cluster where a Go TiDB node
+        // persisted a non-`leader` global `tidb_replica_read` (loaded with relaxed validation on
+        // session connect), reject table reads with 1235 instead of silently reading the leader.
+        // Read `vars.replica_read` directly because `default_vars.stmt_ctx().is_read_only` is not
+        // set on the PoC path (every PoC SELECT is read-only). Constant SELECTs (such as
+        // `SELECT @@tidb_replica_read`) and `SET tidb_replica_read = 'leader'` remain allowed so
+        // operators can inspect and recover the session.
+        let vars = self.default_vars()?;
+        if vars.replica_read != 0 {
+            let raw = vars.get_system_var("tidb_replica_read").0;
+            let name = if raw.is_empty() {
+                "non-leader"
+            } else {
+                raw.as_str()
+            };
+            return Err(SqlError::not_supported(format!(
+                "tidb_replica_read='{name}' (only 'leader' is supported)"
+            )));
+        }
         let (plan, rows) = if self.txn_context()? {
             self.txn_read(sel, params).await?
         } else {
@@ -2248,6 +2267,12 @@ fn check_set(
                     ));
                 }
                 "sql_select_limit" => {}
+                // Constitution Art. 5 / D07.1-D2 (ruling R44): `SysVar::validate` rejects every
+                // valid non-`leader` value with 1235 before reaching here; only `"leader"`
+                // succeeds and matches the leader-only reads the node executes.
+                "tidb_replica_read" => {
+                    debug_assert_eq!(normalized, "leader");
+                }
                 n if IGNORED_SYSVARS.contains(&n) => {}
                 n => {
                     return Err(SqlError::not_supported(format!(
@@ -4459,6 +4484,101 @@ mod fence_tests {
             };
             assert_eq!(err(&sql).0, 1235, "{sql}");
         }
+    }
+
+    /// Constitution Art. 5 / D07.1-D2 (ruling R44): `SET tidb_replica_read` accepts `'leader'`
+    /// (case-insensitive, ordinal `0`, and `DEFAULT` when global is `'leader'`), rejects all
+    /// valid non-`leader` values (including `'learner'`, ordinals `1..=6`, and `DEFAULT` when
+    /// global is non-`leader`) with `1235` at SET validation time, preserves `1231` for invalid
+    /// values, and leaves the session usable with `@@tidb_replica_read = 'leader'`.
+    #[test]
+    fn set_tidb_replica_read_art5_matrix() {
+        let mut s = build_default_vars(cluster_globals(&[]), &[]).unwrap();
+        let exec = |s: &mut tidb_sessionctx::variable::session::SessionVars, sql: &str| {
+            let Statement::Set(a) = tidb_sql::parse_and_lower(sql).unwrap().stmt else {
+                unreachable!("{sql}");
+            };
+            run_set(s, &a, |_| {}).1
+        };
+
+        // Accepted: 'leader', 'LEADER', 0, DEFAULT (with global 'leader').
+        for sql in [
+            "SET tidb_replica_read = 'leader'",
+            "SET SESSION tidb_replica_read = 'LEADER'",
+            "SET tidb_replica_read = 0",
+            "SET tidb_replica_read = DEFAULT",
+        ] {
+            exec(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
+        }
+
+        // Rejected with 1235: all 6 non-leader values (names, mixed case, ordinals 1..=6, learner).
+        for (sql, canonical) in [
+            ("SET tidb_replica_read = 'prefer-leader'", "prefer-leader"),
+            ("SET tidb_replica_read = 1", "prefer-leader"),
+            ("SET tidb_replica_read = 'follower'", "follower"),
+            ("SET SESSION tidb_replica_read = 'FOLLOWER'", "follower"),
+            ("SET tidb_replica_read = 2", "follower"),
+            (
+                "SET tidb_replica_read = 'leader-and-follower'",
+                "leader-and-follower",
+            ),
+            ("SET tidb_replica_read = 3", "leader-and-follower"),
+            (
+                "SET tidb_replica_read = 'closest-replicas'",
+                "closest-replicas",
+            ),
+            ("SET tidb_replica_read = 4", "closest-replicas"),
+            (
+                "SET tidb_replica_read = 'closest-adaptive'",
+                "closest-adaptive",
+            ),
+            ("SET tidb_replica_read = 5", "closest-adaptive"),
+            ("SET tidb_replica_read = 'learner'", "learner"),
+            ("SET SESSION tidb_replica_read = 'LEARNER'", "learner"),
+            ("SET tidb_replica_read = 6", "learner"),
+            ("SET GLOBAL tidb_replica_read = 'follower'", "follower"),
+            ("SET GLOBAL tidb_replica_read = 'learner'", "learner"),
+        ] {
+            let e = exec(&mut s, sql).expect_err(sql);
+            assert_eq!(e.code, 1235, "{sql}: {e:?}");
+            assert_eq!(e.state, "42000", "{sql}: {e:?}");
+            assert!(
+                e.message
+                    .contains(&format!("tidb_replica_read='{canonical}'")),
+                "{sql}: {}",
+                e.message
+            );
+            assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
+        }
+
+        // SET GLOBAL tidb_replica_read = 'leader' still hits the read-only SET GLOBAL 1235.
+        let e = exec(&mut s, "SET GLOBAL tidb_replica_read = 'leader'").unwrap_err();
+        assert_eq!(e.code, 1235);
+        assert!(e.message.contains("SET GLOBAL"), "{}", e.message);
+
+        // Invalid values still return 1231 on both SET and SET GLOBAL.
+        for sql in [
+            "SET tidb_replica_read = ''",
+            "SET tidb_replica_read = 'invalid'",
+            "SET tidb_replica_read = 7",
+            "SET GLOBAL tidb_replica_read = 'invalid'",
+        ] {
+            let e = exec(&mut s, sql).expect_err(sql);
+            assert_eq!(e.code, 1231, "{sql}: {e:?}");
+        }
+
+        // Session stays usable after rejected SET statements.
+        exec(&mut s, "SET tidb_replica_read = 'leader'").unwrap();
+        assert_eq!(s.get_system_var("tidb_replica_read").0, "leader");
+
+        // When a Go TiDB node persisted global tidb_replica_read = 'follower',
+        // `SET tidb_replica_read = DEFAULT` resolves to 'follower' and rejects with 1235.
+        let mut s_global =
+            build_default_vars(cluster_globals(&[("tidb_replica_read", "follower")]), &[]).unwrap();
+        let e = exec(&mut s_global, "SET tidb_replica_read = DEFAULT").unwrap_err();
+        assert_eq!(e.code, 1235);
+        assert!(e.message.contains("tidb_replica_read='follower'"));
     }
 
     /// `tidb_gc_life_time` reads through `ClusterGlobals::get_tidb_table_value` (`mysql.tidb`).

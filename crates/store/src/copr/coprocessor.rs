@@ -1964,12 +1964,21 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
 
         let (cache_key, cache_value) = self.build_cache_key(&task, &mut cop_req);
 
-        if req.replica_read != ReplicaReadLeader || req.is_staleness {
-            // Follower / closest / stale reads need replica selection in client-rust
+        if req.is_staleness {
+            // Stale reads need replica selection and safe-ts routing in client-rust
             // (parity table §3.1, RR-5; N11): not supported yet.
             return Err(Error::plain(
                 "coprocessor replica read and stale read are not supported yet (client-go parity §3.1)",
             ));
+        }
+        if req.replica_read != ReplicaReadLeader {
+            // Constitution Art. 5 / D07.1-D2 (ruling R44): reject non-leader replica reads with
+            // 1235 until client-rust implements replica selection (parity table §3.1, RR-4..7).
+            return Err(tidb_base::dbterror::plannererrors::ErrNotSupportedYet
+                .gen_with_stack_by_args(vec![tidb_base::gofmt::Arg::from(format!(
+                    "tidb_replica_read='{}' (only 'leader' is supported)",
+                    req.replica_read.as_str()
+                ))]));
         }
         // N10: the resource group name only (no RU accounting before resource control).
         let rg_name = req.resource_group_name.clone();

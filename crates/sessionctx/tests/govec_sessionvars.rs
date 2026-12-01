@@ -832,16 +832,122 @@ fn canon_slow_log_rules_out(op: &str, args: &[Value], out: &mut Value) {
     }
 }
 
-fn check(rec: &Value) -> Option<String> {
+/// Normalizes a valid non-`leader` `tidb_replica_read` enum value (name or ordinal `1..=6`)
+/// to its canonical lowercase name, or `None` if it is `"leader"` (`"0"`) or invalid.
+fn r44_non_leader_replica_read(raw: &str) -> Option<&'static str> {
+    let sv = get_sys_var("tidb_replica_read")?;
+    for (i, &v) in sv.possible_values.iter().enumerate() {
+        if tidb_base::gostd::equal_fold(raw, v) || raw == i.to_string() {
+            return (v != "leader").then_some(v);
+        }
+    }
+    None
+}
+
+fn r44_expected_msg(canonical: &str) -> String {
+    format!(
+        "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='{canonical}' (only 'leader' is supported)'"
+    )
+}
+
+/// Checks whether a `govec_sessionvars` mismatch is strictly explained by ruling R44:
+/// `tidb_replica_read` non-`leader` values return `1235` (`ErrNotSupportedYet`) at `SysVar::validate`
+/// time without mutating `SessionVars`.
+fn is_r44_sessionvars_diff(
+    op: &str,
+    args: &[Value],
+    out: &Value,
+    err: Option<&Error>,
+    rec: &Value,
+) -> bool {
+    match op {
+        "set" => {
+            let kind = args[0].as_str().unwrap_or("");
+            let name = args[1].as_str().unwrap_or("");
+            let raw = args[2].as_str().unwrap_or("");
+            if !matches!(kind, "set" | "old")
+                || name != "tidb_replica_read"
+                || !rec["err"].is_null()
+            {
+                return false;
+            }
+            let Some(canon) = r44_non_leader_replica_read(raw) else {
+                return false;
+            };
+            let want_out = if kind == "old" {
+                json!({"fields": {}, "ns": {}, "old": "", "sys": {}})
+            } else {
+                json!({"fields": {}, "ns": {}, "sys": {}})
+            };
+            out == &want_out
+                && err
+                    .is_some_and(|e| String::from_utf8_lossy(&e.error()) == r44_expected_msg(canon))
+        }
+        "set_global" => {
+            let name = args[0].as_str().unwrap_or("");
+            let raw = args[1].as_str().unwrap_or("");
+            if name != "tidb_replica_read" || !rec["err"].is_null() {
+                return false;
+            }
+            let Some(canon) = r44_non_leader_replica_read(raw) else {
+                return false;
+            };
+            out == &json!({"fields": {}, "sys": {}})
+                && err
+                    .is_some_and(|e| String::from_utf8_lossy(&e.error()) == r44_expected_msg(canon))
+        }
+        "init" => {
+            if err.is_some() || !rec["err"].is_null() {
+                return false;
+            }
+            let pairs = init_pairs(args);
+            let mut want = rec["out"].clone();
+            let mut matched_any = false;
+            for (i, p) in pairs.iter().enumerate() {
+                let name = p[0].as_str().unwrap_or("");
+                let raw = p[1].as_str().unwrap_or("");
+                if name == "tidb_replica_read"
+                    && let Some(canon) = r44_non_leader_replica_read(raw)
+                {
+                    matched_any = true;
+                    if let Some(errs) = want.get_mut("errs").and_then(Value::as_array_mut) {
+                        errs[i] = json!(r44_expected_msg(canon));
+                    }
+                    if let Some(f) = want.get_mut("fields").and_then(Value::as_object_mut) {
+                        f.insert("replicaRead".to_owned(), json!("0"));
+                    }
+                    if let Some(s) = want.get_mut("sys").and_then(Value::as_object_mut) {
+                        s.remove("tidb_replica_read");
+                    }
+                }
+            }
+            matched_any && out == &want
+        }
+        _ => false,
+    }
+}
+
+enum CheckOutcome {
+    Match,
+    RuledR44,
+    Diff(String),
+}
+
+fn check(rec: &Value) -> CheckOutcome {
     let op = rec["op"].as_str().unwrap();
     let args = rec["args"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     let (mut out, err, warns) = exec(op, args);
     canon_slow_log_rules_out(op, args, &mut out);
     if op == "fresh" && SessionVarsFields::default().scalar_strings().len() != SCALAR_FIELDS.len() {
-        return Some("duplicate field names".to_owned());
+        return CheckOutcome::Diff("duplicate field names".to_owned());
     }
-    if out != rec["out"] {
-        return Some(format!("out: {}", value_diff(&out, &rec["out"])));
+    let got_w: Vec<Value> = warns.iter().map(msg).collect();
+    let want_w: Vec<Value> = rec["warnings"]
+        .as_array()
+        .map(|a| a.iter().map(|w| w["msg"].clone()).collect())
+        .unwrap_or_default();
+    if got_w != want_w {
+        return CheckOutcome::Diff(format!("warnings: got {got_w:?}, want {want_w:?}"));
     }
     let got_err = err.as_ref().map(msg);
     let want_err = &rec["err"];
@@ -850,18 +956,16 @@ fn check(rec: &Value) -> Option<String> {
     } else {
         Some(want_err["msg"].clone())
     };
-    if got_err != want {
-        return Some(format!("err: got {got_err:?}, want {want:?}"));
+    if out != rec["out"] || got_err != want {
+        if is_r44_sessionvars_diff(op, args, &out, err.as_ref(), rec) {
+            return CheckOutcome::RuledR44;
+        }
+        if out != rec["out"] {
+            return CheckOutcome::Diff(format!("out: {}", value_diff(&out, &rec["out"])));
+        }
+        return CheckOutcome::Diff(format!("err: got {got_err:?}, want {want:?}"));
     }
-    let got_w: Vec<Value> = warns.iter().map(msg).collect();
-    let want_w: Vec<Value> = rec["warnings"]
-        .as_array()
-        .map(|a| a.iter().map(|w| w["msg"].clone()).collect())
-        .unwrap_or_default();
-    if got_w != want_w {
-        return Some(format!("warnings: got {got_w:?}, want {want_w:?}"));
-    }
-    None
+    CheckOutcome::Match
 }
 
 /// The differing members of two JSON values (whole values when not both objects).
@@ -889,8 +993,8 @@ fn value_diff(got: &Value, want: &Value) -> String {
     }
 }
 
-/// Replays one file: (records checked, records skipped as pending).
-fn replay(path: &str) -> (usize, usize) {
+/// Replays one file: (records checked, records skipped as pending, records ruled by R44).
+fn replay(path: &str) -> (usize, usize, usize) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
     gz.read_to_string(&mut text).unwrap();
@@ -900,7 +1004,7 @@ fn replay(path: &str) -> (usize, usize) {
     // memory.MemTotal = 64 GiB (the generator's value; tidb_server_memory_limit percentages).
     tidb_memory::meminfo::set_mem_hooks(|| Ok(64 << 30), || Ok(0));
     let mut fails = vec![];
-    let (mut n, mut skipped) = (0, 0);
+    let (mut n, mut skipped, mut r44_ruled) = (0, 0, 0);
     for line in lines {
         let rec: Value = serde_json::from_str(line).unwrap();
         let op = rec["op"].as_str().unwrap();
@@ -921,8 +1025,12 @@ fn replay(path: &str) -> (usize, usize) {
             continue;
         }
         n += 1;
-        if let Some(f) = check(&rec) {
-            fails.push(format!("{op} {}: {f}", rec["args"]));
+        match check(&rec) {
+            CheckOutcome::Match => {}
+            CheckOutcome::RuledR44 => r44_ruled += 1,
+            CheckOutcome::Diff(f) => {
+                fails.push(format!("{op} {}: {f}", rec["args"]));
+            }
         }
     }
     assert!(
@@ -931,7 +1039,7 @@ fn replay(path: &str) -> (usize, usize) {
         fails.len(),
         fails[..fails.len().min(60)].join("\n")
     );
-    (n, skipped)
+    (n, skipped, r44_ruled)
 }
 
 /// The cap on the committed vectors' skipped records (see `govec_sessionvars`): 0 since PR C
@@ -944,8 +1052,8 @@ fn govec_sessionvars() {
     if std::env::var("GOVEC_SESSIONVARS_FILES_ONLY").is_ok() {
         // Replay only GOVEC_SESSIONVARS_FILES (counter-checks on a subset).
         for f in std::env::var("GOVEC_SESSIONVARS_FILES").unwrap().split(',') {
-            let (n, skipped) = replay(f);
-            eprintln!("{f}: {n} checked, {skipped} skipped");
+            let (n, skipped, r44_ruled) = replay(f);
+            eprintln!("{f}: {n} checked, {skipped} skipped, {r44_ruled} ruled (R44)");
         }
         return;
     }
@@ -954,8 +1062,10 @@ fn govec_sessionvars() {
     if !std::path::Path::new(&path).exists() {
         panic!("no vectors for {GO_TARGET}: {path}");
     }
-    let (n, skipped) = replay(&path);
-    eprintln!("sessionvars: {n} records checked, {skipped} skipped (pending hooks)");
+    let (n, skipped, r44_ruled) = replay(&path);
+    eprintln!(
+        "sessionvars: {n} records checked, {skipped} skipped (pending hooks), {r44_ruled} ruled (R44)"
+    );
     assert!(n >= 1);
     // Ratchet on the records skipped because they exercise a pending hook: lowered by
     // each PR of the D05.2 series as hooks land, 0 after PR B (Lucky's review of #57), so
@@ -964,10 +1074,14 @@ fn govec_sessionvars() {
         skipped == MAX_SKIPPED,
         "{skipped} records skipped as pending, more than the cap {MAX_SKIPPED}"
     );
+    assert_eq!(
+        r44_ruled, 35,
+        "{path}: expected exactly 35 records ruled by R44 (tidb_replica_read non-leader)"
+    );
     if let Ok(files) = std::env::var("GOVEC_SESSIONVARS_FILES") {
         for f in files.split(',').filter(|f| !f.is_empty()) {
-            let (n, skipped) = replay(f);
-            eprintln!("{f}: {n} checked, {skipped} skipped");
+            let (n, skipped, r44_ruled) = replay(f);
+            eprintln!("{f}: {n} checked, {skipped} skipped, {r44_ruled} ruled (R44)");
         }
     }
 }

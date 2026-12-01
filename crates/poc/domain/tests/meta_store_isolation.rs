@@ -37,7 +37,7 @@ use tikv_client::proto::tikvpb::{
 };
 use tikv_client::proto::{kvrpcpb, metapb, pdpb};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 type RespBody = Pin<Box<dyn hyper::body::Body<Data = Bytes, Error = Infallible> + Send>>;
 
@@ -283,9 +283,9 @@ async fn handle_scan(state: &MockState, req: kvrpcpb::ScanRequest) -> kvrpcpb::S
         request_source: ctx.request_source,
         max_execution_duration_ms: ctx.max_execution_duration_ms,
     });
-    let delay = state.scan_delays.lock().pop_front();
-    if let Some(delay) = delay {
-        tokio::time::sleep(delay).await;
+    let gate = state.scan_gates.lock().pop_front();
+    if let Some(gate) = gate {
+        let _ = gate.await;
     }
     let pairs = state
         .data
@@ -315,7 +315,7 @@ struct RecordedScan {
 #[derive(Default)]
 struct MockState {
     data: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
-    scan_delays: Mutex<VecDeque<Duration>>,
+    scan_gates: Mutex<VecDeque<oneshot::Receiver<()>>>,
     recorded_scans: Mutex<Vec<RecordedScan>>,
 }
 
@@ -411,23 +411,25 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
     kv.safe_point_cache().update(0, Instant::now());
     let storage = PocStorage::try_new(kv.clone()).unwrap();
 
-    // Default MetaReadPolicy Probe timeout = 1s (must preempt 2.5s stalled region scan RPC).
+    // Deterministic local Probe timeout test (no wall-clock upper bound that flakes on busy CI):
+    // block the first scan RPC indefinitely on `gate_rx` until *after* `retry_budgeted` succeeds,
+    // proving attempt 0 failed via the local 200ms Probe timeout and attempt 1 recovered.
     let policy = MetaReadPolicy {
+        probe_timeout: Duration::from_millis(200),
         retry_backoffs: vec![Duration::from_millis(10), Duration::from_millis(20)],
         jitter_percent: 0,
-        max_retry_budget: Some(Duration::from_secs(4)),
+        max_retry_budget: Some(Duration::from_secs(30)),
         ..MetaReadPolicy::default()
     };
-    state
-        .scan_delays
-        .lock()
-        .push_back(Duration::from_millis(2500));
+    let (gate_tx, gate_rx) = oneshot::channel();
+    state.scan_gates.lock().push_back(gate_rx);
 
-    let started = Instant::now();
     let attempts = AtomicUsize::new(0);
+    let attempt_errors = Arc::new(Mutex::new(Vec::new()));
+    let attempt_errors_cb = Arc::clone(&attempt_errors);
     let pairs = policy
         .retry_budgeted(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             None,
             MetaReadPolicy::is_retryable_meta_error,
             || {
@@ -443,27 +445,47 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
                     tier,
                     tidb_kv::option::InternalTxnMeta,
                 );
+                let attempt_errors_cb = Arc::clone(&attempt_errors_cb);
                 async move {
-                    let mut it = snap.iter(&Key::default(), &Key::default()).await?;
-                    let mut rows = Vec::new();
-                    while it.valid() {
-                        rows.push((it.key().0.clone(), it.value().to_vec()));
-                        it.next().await?;
+                    let res = async {
+                        let mut it = snap.iter(&Key::default(), &Key::default()).await?;
+                        let mut rows = Vec::new();
+                        while it.valid() {
+                            rows.push((it.key().0.clone(), it.value().to_vec()));
+                            it.next().await?;
+                        }
+                        it.close();
+                        Ok::<_, tidb_base::Error>(rows)
                     }
-                    it.close();
-                    Ok::<_, tidb_base::Error>(rows)
+                    .await;
+                    if let Err(err) = &res {
+                        attempt_errors_cb.lock().push(err.clone());
+                    }
+                    res
                 }
             },
         )
         .await
         .unwrap();
 
-    assert!(
-        started.elapsed() < Duration::from_millis(2000),
-        "local 1s Probe timeout should fail fast and recover in {:?} instead of stalling 2.5s/30s",
-        started.elapsed()
-    );
+    // Release the stalled first scan RPC only after attempt 1 has already succeeded.
+    let _ = gate_tx.send(());
+
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let errs = attempt_errors.lock().clone();
+    assert_eq!(errs.len(), 1, "expected exactly 1 Probe timeout error");
+    assert!(
+        MetaReadPolicy::is_retryable_meta_error(&errs[0]),
+        "Probe timeout error must be retryable: {}",
+        errs[0]
+    );
+    assert!(
+        errs[0]
+            .to_string()
+            .contains("KV read timed out after 200ms"),
+        "expected local 200ms Probe timeout error, got: {}",
+        errs[0]
+    );
     assert_eq!(
         pairs,
         vec![
@@ -474,8 +496,8 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
 
     // Match client-go `txnsnapshot/scan.go:265` and `#591`'s `poc-kv` scan semantics:
     // `ScanRequest` keeps the default 60s `ReadTimeoutMedium` on the wire while `KVStreamScanner`
-    // enforces `MetaReadTier::Probe` (1s) / `FullLoad` (5s) locally per attempt (`elapsed < 2s`
-    // above proves the 1s local Probe timeout fired instead of stalling 2.5s or 60s).
+    // enforces `MetaReadTier::Probe` / `FullLoad` locally per attempt (attempt 1 succeeded while
+    // attempt 0's mock RPC was still blocked on `gate_rx`).
     let recorded = state.recorded_scans.lock().clone();
     assert_eq!(recorded.len(), 2);
     assert_eq!(

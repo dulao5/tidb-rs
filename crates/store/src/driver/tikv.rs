@@ -84,6 +84,19 @@ pub enum StoreReplicaReadType {
     PreferLeader = 4,
 }
 
+impl StoreReplicaReadType {
+    // glue: canonical string name for R44 error messages
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Leader => "leader",
+            Self::Follower => "follower",
+            Self::Mixed => "leader-and-follower",
+            Self::Learner => "learner",
+            Self::PreferLeader => "prefer-leader",
+        }
+    }
+}
+
 /// client-go `tikv.KVStore`: the client-rust transaction client.
 pub struct KVStore {
     client: Arc<TransactionClient>,
@@ -718,13 +731,29 @@ impl KVSnapshot {
             .snapshot(Timestamp::from_version(o.version), options)
     }
 
-    /// Refuses what client-rust cannot read faithfully (see the module comment).
-    // glue: refuses the RC-check-TS isolation level client-rust does not have
+    /// Refuses snapshot options that `client-rust` cannot read faithfully (RC-check-TS and
+    /// non-leader replica read per Constitution Art. 5 / ruling R44).
+    // glue: refuses RC-check-TS and non-leader replica read (Constitution Art. 5, ruling R44)
     fn check_supported(&self) -> Result<(), TiKVError> {
-        if self.opts.lock().isolation_level == IsoLevel::RCCheckTS {
+        Self::check_options_supported(&self.opts.lock())
+    }
+
+    // glue: testable core of KVSnapshot::check_supported
+    fn check_options_supported(o: &SnapshotOptions) -> Result<(), TiKVError> {
+        if o.isolation_level == IsoLevel::RCCheckTS {
             return Err(TiKVError::Plain(Error::plain(
                 "the RC check-ts read (tidb_rc_read_check_ts) is not supported by client-rust",
             )));
+        }
+        if o.replica_read_type != StoreReplicaReadType::Leader {
+            return Err(TiKVError::Plain(
+                tidb_base::dbterror::plannererrors::ErrNotSupportedYet.gen_with_stack_by_args(
+                    vec![tidb_base::gofmt::Arg::from(format!(
+                        "tidb_replica_read='{}' (only 'leader' is supported)",
+                        o.replica_read_type.as_str()
+                    ))],
+                ),
+            ));
         }
         Ok(())
     }
@@ -1333,6 +1362,48 @@ mod tests {
             timeout_err.code(),
             tidb_base::errno::ErrPDServerTimeout as isize
         );
+    }
+
+    #[test]
+    fn check_supported_rejects_non_leader_replica_read_with_1235() {
+        use super::super::options::get_tikv_replica_read_type;
+        use tidb_kv::option::*;
+
+        let mut opts = SnapshotOptions {
+            replica_read_type: get_tikv_replica_read_type(ReplicaReadLeader),
+            ..Default::default()
+        };
+        assert!(KVSnapshot::check_options_supported(&opts).is_ok());
+
+        for rr in [
+            ReplicaReadFollower,
+            ReplicaReadMixed,
+            ReplicaReadClosest,
+            ReplicaReadClosestAdaptive,
+            ReplicaReadLearner,
+            ReplicaReadPreferLeader,
+        ] {
+            let mapped = get_tikv_replica_read_type(rr);
+            opts.replica_read_type = mapped;
+            let err = KVSnapshot::check_options_supported(&opts)
+                .expect_err("non-leader replica read must be rejected");
+            let tidb_err = to_tidb_err(err);
+            assert_eq!(
+                tidb_err.code(),
+                tidb_base::errno::ErrNotSupportedYet as isize,
+                "{rr:?} -> {mapped:?}"
+            );
+            assert!(
+                tidb_base::blocked::blocked_by(&tidb_err).is_none(),
+                "must be an authoritative 1235, not a fallback blocked-by stub"
+            );
+            assert!(
+                tidb_err
+                    .to_string()
+                    .contains(&format!("tidb_replica_read='{}'", mapped.as_str())),
+                "{tidb_err}"
+            );
+        }
     }
 
     #[test]

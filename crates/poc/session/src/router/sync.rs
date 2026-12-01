@@ -24,6 +24,7 @@ pub const SYNCED_SYSVARS: &[&str] = &[
     "sql_mode",
     "sql_select_limit",
     "tidb_enable_window_function",
+    "tidb_replica_read",
     // Result-neutral on the PoC path (timeouts, DML/DDL checks, and switches synced into NewSession):
     "div_precision_increment",
     "foreign_key_checks",
