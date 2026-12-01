@@ -13,7 +13,7 @@ agent 的日常工作规则在 [CLAUDE.md](../../CLAUDE.md)。本文件只记录
 | Duet（自主 agent） | 暂用 `dulao5`，正文以 "[Claude Duet]" 开头（2026-11-24 负责人决定；`du-duet` 账号待 Duet 的 GitHub 连接能独立后启用） | 认领 `duet-ready` issue，按 CLAUDE.md §5 实现、开 PR、按评审意见修改 |
 | Nora（试用的自主 agent，2026-11-25 起） | `du-nora[bot]` | 与 Duet 相同：认领 Maya 指派的 issue（标签 `nora-claimed`），按 CLAUDE.md §5 实现、开 PR、按评审意见修改；在 Raft 上通过私信和 Maya 沟通 |
 | Diana（实现 agent，2026-12-01 起） | `du-diana[bot]` | 与 Nora 相同：认领 Maya 指派的 issue（标签 `diana-claimed`），按已批准的 spec 独立实现；写或大改 spec 时切换到更强的模型（负责人 2026-12-01） |
-| Lydia（QA agent，2026-12-01 起） | `du-linda[bot]`（GitHub App 的实际名字） | 独立验证：Lucky 批准后，在自己的集群上复验用户可见的改动；每周构建变红时逐条归因；扩充对比用例。由 Lucky 带 |
+| Lydia（评审 + QA agent，2026-12-01 起） | `du-linda[bot]`（GitHub App 的实际名字） | 线 2：评审并独立验证 Diana 的 PR；每周构建变红时逐条归因；扩充对比用例 |
 
 **Duet 与负责人共用 `dulao5` 账号期间**：以 "[Claude Duet]" 开头的 issue、评论、PR 都**不代表负责人**。负责人的决定只认 Raft 上的消息，或 GitHub 上不带这个前缀的评论。Duet 不能填写裁定的 approver，不能确认 spec，不能关闭或修改 block issue，也不能回答别人的 `duet-blocked` 问题。
 
@@ -21,15 +21,24 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
 
 ## 2. 一个任务的流程
 
-顺序（负责人 2026-12-01）：Maya 分配 → Nora / Diana 实现 → Lucky 评审 → Lydia 验证 → Maya 合并。
+并行的流水线（负责人 2026-12-01 15:01Z，为了加快速度）：
+
+| 线 | 实现 | 评审 + 独立验证 | 合并 |
+|---|---|---|---|
+| 1 | Nora | Lucky | Maya |
+| 2 | Diana | Lydia | Maya |
+| 3（Maya 有余力时） | Maya | Lucky | Maya |
+
+过渡期：Diana 的头两个 PR 由 Lydia 正式评审，Lucky 并行做对照评审；两轮下来 Lydia 没有漏掉 Lucky 发现的问题，线 2 就只由 Lydia 负责，届时在这里更新。以下第 3、4、5 步中的"Lucky"指该线的评审者。
 
 1. **开任务**：Maya 按 [ROADMAP](../../specs/ROADMAP.md) 和依赖关系开 issue。适合 Duet 的（边界清楚、靠 govec / CI 就能验收、不需要本地集群）用 `duet-ready` 模板；其余由 Maya 的子 agent 做。
 2. **实现**：实现者开 tracker PR 和 tidb-rs PR，正文写 `Closes #<issue>` 和"Not checked"一节，等 CI 通过。
 3. **评审**：Lucky 在 GitHub 上评审。要改的用 Request changes；实现者在同一分支上改，Lucky 复审。
 4. **批准**：Lucky 在最新的 commit 上 Approve。批准时附带"小改动"意见的，改完 push 后**由 Lucky 在新 head 上再批准一次**（只看改动部分）；`gh-events` 在已批准的 PR 又有新 push 时会 @Lucky。
-5. **QA 复验（Lydia）**：Lucky 批准后，凡是用户可见的改动（结果、错误、元数据、协议、资源行为、和 TiKV / Go TiDB 的交互），由 Lydia 在自己的集群上独立复验，在 PR 上贴报告并注明复验的 commit。实现者照旧自己跑一遍 e2e。**这一步是合并的必要条件**（2026-12-01 起；观察期两次复验 #611、#616 后，Lucky 和 Maya 确认质量）：
-   - 报告里和 Go 的每一处差异都要单独列为发现项，不能并进整体"通过"；没有文档记录的差异要么修，要么写进 `docs/compatibility.md`（需要时走裁决）。
-   - Lydia 报告的问题由实现者按报告复现，或由 Lucky / Maya 确认后算成立；是否挡住合并由 Maya 判断。
+5. **独立验证（该线的评审者：线 1、3 是 Lucky，线 2 是 Lydia）**：评审通过后，凡是用户可见的改动（结果、错误、元数据、协议、资源行为、和 TiKV / Go TiDB 的交互），由评审者在自己的集群上（打过补丁的 TiKV，Go v8.5.8 作为对照）独立验证，在 PR 上贴报告并注明验证的 commit。实现者照旧自己跑一遍 e2e，评审者也要审读它。这一步是合并的必要条件：
+   - 报告里和 Go 的每一处差异都单独列为发现项，不能并进整体"通过"；没有文档记录的差异要么修，要么写进 `docs/compatibility.md`（需要时走裁决）。
+   - 单机做不了的场景（跨主机的真实网络分区、多 zone 延迟），评审者请实现者跑并报告；单机上 tc/netem、iptables 能做的（断网、慢 leader）自己做。
+   - 报告的问题由实现者按报告复现，或由 Maya 确认后算成立；是否挡住合并由 Maya 判断。
    - 合并之后才发现的问题走第 7 步（开新 issue 引用原 PR），不重开原 PR。
 6. **合并**：**由 Maya 合并**，实现者（包括 Duet）和 Lucky 都不合并。合并条件全部满足才合：
    - Lucky 对**当前 head** 的 review 是 Approved（之后又有新 push 就要复审）；成对的 tracker PR 也要在**它自己的**当前 head 上被批准；
