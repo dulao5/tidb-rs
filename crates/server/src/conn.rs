@@ -4043,4 +4043,45 @@ mod tests {
             cc.last_packet.capacity()
         );
     }
+
+    /// Issue #625: `tidb_sessiontxn::isolation::err_read_only_txn()` must serialize over
+    /// `ClientConn::write_error` as exact `(1792, "25006", "Cannot execute statement in a READ ONLY transaction.")`
+    /// rather than degrading to `1105/HY000`.
+    #[tokio::test]
+    async fn sessiontxn_err_read_only_txn_preserves_1792_and_25006_on_wire() {
+        let err = tidb_sessiontxn::isolation::err_read_only_txn();
+        assert!(err.is_normalized());
+        assert_eq!(err.code(), 1792);
+        assert_eq!(err.rfc_code(), "mysql:1792");
+
+        let go_err = mysql::new_err(mysql::ErrCantExecuteInReadOnlyTransaction, vec![]);
+        let go_msg = String::from_utf8(go_err.message).unwrap();
+        assert_eq!(
+            (go_err.code, go_err.state.as_str(), go_msg.as_str()),
+            (
+                1792,
+                "25006",
+                "Cannot execute statement in a READ ONLY transaction."
+            )
+        );
+
+        let (server_io, mut client_io) = tokio::io::duplex(4096);
+        let mut cc = ClientConn::new(94);
+        cc.set_capability(mysql::ClientProtocol41);
+        cc.set_conn(BufferedReadConn::new(server_io));
+
+        let writer = tokio::spawn(async move { cc.write_error(&err, None).await });
+        let mut hdr = [0u8; 4];
+        client_io.read_exact(&mut hdr).await.unwrap();
+        let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+        let mut pkt = vec![0u8; len];
+        client_io.read_exact(&mut pkt).await.unwrap();
+        writer.await.unwrap().unwrap();
+
+        assert_eq!(pkt[0], mysql::ErrHeader);
+        assert_eq!(u16::from_le_bytes([pkt[1], pkt[2]]), go_err.code);
+        assert_eq!(pkt[3], b'#');
+        assert_eq!(&pkt[4..9], go_err.state.as_bytes());
+        assert_eq!(&pkt[9..], go_msg.as_bytes());
+    }
 }

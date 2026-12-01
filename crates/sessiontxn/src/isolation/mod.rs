@@ -7,7 +7,7 @@ mod readcommitted;
 mod repeatable_read;
 mod serializable;
 
-pub use base::{BaseTxnContextProvider, Kind};
+pub use base::{BaseTxnContextProvider, Kind, err_read_only_txn};
 pub use optimistic::OptimisticTxnContextProvider;
 pub use readcommitted::{
     PessimisticRCTxnContextProvider, RcState, err_rc_read_check_ts_not_supported,
