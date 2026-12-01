@@ -271,13 +271,16 @@ pub trait LogicalPlan: Any + Send {
     }
 
     /// `BuildKeyInfo`: builds unique/not-null key info and `maxOneRow` on this node.
+    /// Returns `Err` on `N0` synchronous SIEVE cache miss (`ErrLatestTableNotResident`) or
+    /// metadata / boundary errors from `DataSource::build_key_info` (`L2`).
     // glue: dispatch (Go BaseLogicalPlan.BuildKeyInfo / LogicalSchemaProducer.BuildKeyInfo)
-    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) {
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         if self.schema_producer().is_some() {
             logicalop::logical_schema_producer::build_key_info(self, &mut ctx.arena);
         } else {
             logicalop::base_logical_plan::build_key_info(self, &ctx.arena);
         }
+        Ok(())
     }
 
     /// `PushDownTopN`: `top_n` is a `LogicalTopN` in the arena (Go's `nil` is `None`);
@@ -506,7 +509,7 @@ crate::logical_dispatch!(
 crate::logical_dispatch!(
     /// `p.BuildKeyInfo(selfSchema, childSchema)` on a node in the arena.
     // glue: N1 (interface dispatch)
-    pub fn build_key_info() -> ()
+    pub fn build_key_info() -> Result<(), Error>
 );
 
 /// `LogicalOptRule` (`base.LogicalOptRule`): a logical optimizing rule, which contains

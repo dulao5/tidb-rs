@@ -481,8 +481,9 @@ impl LogicalPlan for LogicalAggregation {
     crate::logical_plan_boilerplate!(Aggregation, producer);
 
     // glue: dispatch to LogicalAggregation::build_key_info
-    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) {
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         LogicalAggregation::build_key_info(self, &mut ctx.arena);
+        Ok(())
     }
 
     /// ExplainInfo implements base.Plan.<4th> interface.

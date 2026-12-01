@@ -455,8 +455,13 @@ impl LogicalPlan for DataSource {
     }
 
     /// BuildKeyInfo implements base.LogicalPlan.<4th> interface.
-    // go: DataSource.BuildKeyInfo L1 [M-PLAN]
-    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) {
+    ///
+    /// L2: propagates `N0` synchronous SIEVE cache miss (`ErrLatestTableNotResident`),
+    /// incompatible-metadata (`1105`), and `blocked-by:*` errors from `get_latest_index_info`
+    /// so `tidb-session` can asynchronously warm the table and retry planning; falls back to
+    /// `Ok(())` on `domain not found for ctx` (mock/govec contexts), matching Go's `if err != nil { return }`.
+    // go: DataSource.BuildKeyInfo L2 [M-PLAN] (propagates ErrLatestTableNotResident / incompatible-metadata / blocked-by errors from get_latest_index_info)
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         self.schema_mut(&mut ctx.arena).keys.clear();
         let check = (ctx.vars.is_isolation("READ-COMMITTED") || self.is_for_update_read)
             && ctx.vars.connection_id > 0;
@@ -472,7 +477,14 @@ impl LogicalPlan for DataSource {
                     latest_indexes = indexes;
                     changed = ch;
                 }
-                Err(_) => return,
+                Err(err)
+                    if crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                        || tidb_base::blocked::blocked_by(&err).is_some()
+                        || tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                {
+                    return Err(err);
+                }
+                Err(_) => return Ok(()),
             }
         }
         let table_info = Arc::clone(&self.table_info);
@@ -513,6 +525,7 @@ impl LogicalPlan for DataSource {
                 }
             }
         }
+        Ok(())
     }
 }
 

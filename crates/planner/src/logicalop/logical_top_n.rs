@@ -156,8 +156,9 @@ impl LogicalPlan for LogicalTopN {
     crate::logical_plan_boilerplate!(TopN);
 
     // glue: dispatch to LogicalTopN::build_key_info
-    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) {
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         LogicalTopN::build_key_info(self, &ctx.arena);
+        Ok(())
     }
 
     /// DeriveStats implements base.LogicalPlan.<11th> interface.

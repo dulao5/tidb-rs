@@ -69,10 +69,10 @@ impl LogicalPlan for LogicalSelection {
 
     /// BuildKeyInfo implements base.LogicalPlan.<4th> interface.
     // go: LogicalSelection.BuildKeyInfo L1 [M-PLAN]
-    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) {
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         crate::logicalop::base_logical_plan::build_key_info(self, &ctx.arena);
         if self.base.max_one_row() {
-            return;
+            return Ok(());
         }
         let child_schema = ctx.arena.get(self.children()[0]).schema(&ctx.arena);
         let mut eq_cols = std::collections::HashSet::with_capacity(child_schema.columns.len());
@@ -99,6 +99,7 @@ impl LogicalPlan for LogicalSelection {
             child_schema,
         );
         self.base.set_max_one_row(max_one);
+        Ok(())
     }
 
     /// DeriveStats implements base.LogicalPlan.<11th> interface.
