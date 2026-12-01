@@ -57,7 +57,7 @@
 | client-go | client-rust | 缺口 | 影响 | 优先级 |
 |---|---|---|---|---|
 | `ReplicaReadType`：Leader / Follower / Mixed / Learner / PreferLeader（`pkg/kv` 的 `store_vars.go:60-71`）；TiDB 的 closest-replica、closest-adaptive 映射为带标签匹配的 Mixed（`G/replica_selector.go:181-190`、`:393-432`）；系统变量 `tidb_replica_read` | **已实现（RR-4 / RR-5 / RR-7）**：`client-rust` 通过 `ReplicaSelector` 与 `ReplicaRead::{leader, follower, mixed, prefer_leader}` 及 `match_labels` 路由 Get / BatchGet / Scan / Coprocessor 读请求；`tidb-rs` 完整接入 `leader`（0）/ `prefer-leader`（1）/ `follower`（2）/ `leader-and-follower`（3）/ `closest-replicas`（4，附 `labels.zone`；无 zone 时按 Go `adapter.go:462-465` 打 warning 退化为 Mixed）/ `closest-adaptive`（5，Cop 带 `net_data_size` adjuster；无估算时退化 Leader）。`learner`（6）按 §3.1.4 不在范围，依宪章第五条与裁定 `R44` 以 `1235` 显式拒收 | 仅刻意排除的 `learner` 模式按 `1235` 拒收；`PointGet` 在 `D10.5` 行大小估算移植前按 §3.1.4 第 2 条路由至 leader | 正确性无差异；性能与运维对齐 Go | 已完成（client-rust #38/#39、RR-7） |
-| 短读超时之后的重试（`tikv_client_read_timeout` 的本意是"leader 慢就去 follower 读"）：第一次尝试用短超时；TiKV 到期返回 ServerIsBusy "deadline is exceeded" 或 gRPC DeadlineExceeded 时，不退避（`region_request.go:1941-1946`、`:1614`），给 leader 打上 `deadlineErrUsingConfTimeoutFlag`（`replica_selector.go:580-588`），之后 leader 不再是候选（`:242`），请求改发 follower 并设 `ReplicaRead = true`（`:162-165`，ReadIndex，仍线性一致） | **已实现（RR-3 / RR-5 / RR-7）**：`client-rust` 在 leader 遇到 `ServerIsBusy("deadline is exceeded")` 或 gRPC `DeadlineExceeded` 后标定 deadline 并立即切向 follower（`replica_read = true`、`max_execution_duration_ms` 恢复默认超时）；`tidb-rs` 在 KV `Snapshot`、`CopIterator`（含 `ignore_tikv_client_read_timeout`）与 PoC 读路径全程下传 `tikv_client_read_timeout`（且用户请求不误触发本地 `tokio::time::timeout` 截断故障切换） | 已消除 | 对齐 Go（`slow_leader` 3-TiKV 实测约 100 ms 切至 follower 完成 ReadIndex 读） | 已完成（client-rust #37/#39、RR-7） |
+| 短读超时之后的重试（`tikv_client_read_timeout` 的本意是"leader 慢就去 follower 读"）：第一次尝试用短超时；TiKV 到期返回 ServerIsBusy "deadline is exceeded" 或 gRPC DeadlineExceeded 时，不退避（`region_request.go:1941-1946`、`:1614`），给 leader 打上 `deadlineErrUsingConfTimeoutFlag`（`replica_selector.go:580-588`），之后 leader 不再是候选（`:242`），请求改发 follower 并设 `ReplicaRead = true`（`:162-165`，ReadIndex，仍线性一致） | **已实现（RR-3 / RR-5 / RR-7）**：`client-rust` 在 leader 遇到 `ServerIsBusy("deadline is exceeded")` 或 gRPC `DeadlineExceeded` 后标定 deadline 并立即在可用 follower 间随机切向 follower（`client-rust#40`，对齐 Go `ReplicaSelectMixedStrategy`；`replica_read = true`、`max_execution_duration_ms` 恢复默认超时）；`tidb-rs` 在 KV `Snapshot`、`CopIterator`（含 `ignore_tikv_client_read_timeout`）与 PoC 读路径全程下传 `tikv_client_read_timeout`（且用户请求不误触发本地 `tokio::time::timeout` 截断故障切换） | 已消除 | 对齐 Go（`slow_leader` 3-TiKV 实测约 100 ms 随机切至 follower 完成 ReadIndex 读） | 已完成（client-rust #37/#39/#40、RR-7） |
 | leader 不可用：`isLeaderCandidate` 在 leader 的 store 不可达、遇到 NotLeader / 超时、或已尝试 10 次 / 50 s 时跳过它（`G/replica_selector.go:233-248`、`region_request.go:709-713`），再按评分选副本；可经 follower 转发（`G/replica_selector.go:129-138`、`:436-461`） | 先试缓存的 leader，再按顺序试每个 voter（不含 learner、witness）（`R/request/plan.rs:558-680`）。Unavailable 等错误失效 store 并丢弃连接；DeadlineExceeded 换下一个 peer（`:331-368`、`:536-549`） | 没有存活记忆，没有转发 | 性能：PD 报告新 leader 之前，每个新请求都重复一次对宕机 leader 的超时 | P1 |
 | 按负载选副本：`busyThreshold`、store 估计等待时间（`G/replica_selector.go:142-156`、`:339`） | 无。两次 `ServerIsBusy(0)` 后的一次性 probe 只能发现 leader 变化（`R/request/plan.rs:295-303`） | 无 | 性能：热点下 | P2 |
 | stale read：第二次尝试回退到 leader（`G/replica_selector.go:170-179`） | 无 stale read | 无 | 只在 D07 需要 `AS OF TIMESTAMP` 时相关 | P2 |
@@ -152,7 +152,7 @@ pub struct ReplicaRead { pub kind: ReplicaReadType, pub match_labels: Vec<metapb
 - `TransactionOptions::replica_read(ReplicaRead)`（默认 Leader），并加 `Transaction::set_replica_read` / `Snapshot::set_replica_read`。tidb-rs 按语句设置，对应 Go 的 `KVSnapshot.SetReplicaRead`。它作用于 `get`、`batch_get`、`scan` 和 max-ts 点查。
 - `CopRequest::replica_read(ReplicaRead)`：每个 cop 请求一份，与 Go 的 `kv.Request.ReplicaRead` / `MatchStoreLabels` 对应。closest-adaptive 由 tidb-rs 按请求决定 Leader 还是 Mixed 加标签，client-rust 不做估算。
 - **不放进 `RetryOptions`**：`RetryOptions` 会传给锁解析和写路径，而这两处必须读 leader。
-- tidb-rs 侧的映射：`sessionctx` 已移植 `GetReplicaRead`（`crates/sessionctx/src/variable/session_methods.rs:1007`），按上面的映射表转换。`closest-replicas` 加 zone 标签；tidb-rs 没有配置 zone 时，像 Go 一样退化为 Mixed 并打 warning。`learner` 退化为 leader 并给 warning。
+- tidb-rs 侧的映射：`sessionctx` 已移植 `GetReplicaRead`（`crates/sessionctx/src/variable/session_methods.rs:1007`），按上面的映射表转换。`closest-replicas` 加 zone 标签；tidb-rs 没有配置 zone 时，像 Go 一样退化为 Mixed 并打 warning。`learner` 按宪章第五条与裁定 `R44` 显式报 `1235` 拒收。
 
 **5. 与锁解析的关系。**
 - 带锁提示的读可以发给 follower：`resolved_locks` / `committed_locks` 在 follower 本地读时生效，`Dispatch` 每次发送都带上（`R/request/plan.rs:164-177`）。
@@ -183,7 +183,7 @@ client-rust 侧每步一个 PR，按顺序：
 | RR-6 | 接入 store 存活状态 | RR-2，存活状态 PR | 待接入 |
 
 tidb-rs 侧：
-- **RR-7（已完成）**：升级 `client-rust` 至 `4034466`，接入 `BackoffType::RegionNotInitialized` 与 `client-rust#35` Flashback `1105` 错误映射（`driver/error.rs`、`copr/client_rust.rs`、`poc/kv/src/error.rs`）；全量读路径（新栈与 PoC）接入 `tidb_replica_read`（0..=5）与 `tikv_client_read_timeout`、`labels.zone` 标签匹配（含缺失 zone 时 Go 同款 server warning 日志）；`learner`（6）按宪章第五条与裁定 `R44` 保留 `1235` 显式拒收，并同步更新 `docs/compatibility.md`。
+- **RR-7（已完成）**：升级 `client-rust` 至 `cd91fde`（含 `client-rust#35..#40`，其中 `#40` 对齐 Go `ReplicaSelectMixedStrategy` 使 Leader 模式短读超时故障转移在可用 follower 间随机选取，参见 §3.1.4 开放问题 3 关于非超时冷 region 仍按 peer 顺序遍历的 go-gap），接入 `BackoffType::RegionNotInitialized` 与 `client-rust#35` Flashback `1105` 错误映射（`driver/error.rs`、`copr/client_rust.rs`、`poc/kv/src/error.rs`）；全量读路径（新栈与 PoC）接入 `tidb_replica_read`（0..=5）与 `tikv_client_read_timeout`、`labels.zone` 标签匹配（含缺失 zone 时 Go 同款 server warning 日志）；`learner`（6）按宪章第五条与裁定 `R44` 保留 `1235` 显式拒收，并同步更新 `docs/compatibility.md`。
 - `PointGet` 的 `closest-adaptive` 行大小估算在 `D10.5` 落地后再接（当前按 §3.1.4 第 2 条路由至 leader）。
 
 **单测**（mock `KvClient`）。用 `MockKvClient::with_dispatch_hook` 记录每次尝试的 `ctx.peer`、`ctx.replica_read`、`ctx.stale_read`、`ctx.max_execution_duration_ms`。`MockPdClient` 要加一个返回 store 标签的 hook。每种类型和错误各至少一例：
@@ -228,7 +228,7 @@ tidb-rs 侧：
 **开放问题：**
 1. **slow_leader 场景的注入方式**：只拖慢读、不拖慢 raft 的那种（读线程池占满，还是按进程加网络延迟），要在 RR-3 的 PR 里定。
 2. leader 在 ReadIndex 时的内存锁检查不认 `resolved_locks`：async commit 冲突多的负载下，会不会让 follower read 的锁重试明显多于 leader 读？这需要实测；TiKV 侧不改。
-3. 保持 Leader 模式的冷 region voter 遍历（发 leader 请求找新 leader），还是像 Go 那样直接靠 NotLeader 提示和存活状态？本设计先保持现状，等存活状态合并后再评估。
+3. 保持 Leader 模式的冷 region voter 遍历（发 leader 请求找新 leader），还是像 Go 那样直接靠 NotLeader 提示和存活状态？本设计在非超时路径下保持按 peer 顺序遍历 voter（即 `client-rust#40` 的 minor go-gap：短读超时 deadline 故障转移已随 `client-rust#40` 对齐 Go `ReplicaSelectMixedStrategy` 在符合条件的 follower 间随机选择，而非 deadline 的 Leader 冷 region 回退仍按 peer 顺序遍历），等存活状态合并后再评估。
 
 ## 4. 退避、超时与语句截止时间
 

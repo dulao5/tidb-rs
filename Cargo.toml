@@ -185,9 +185,10 @@ tidb-server = { path = "crates/server" }
 # and `low_resolution_ts_or_refresh` (CR-PR2, merged); PD `cluster_id`, `LowResolutionTs`
 # background refresh / singleflight `validate_read_ts` / `stale_ts`, `SafeTsCache`, and
 # `IsolationLevel::RcCheckTs` (CR-PR3 + #33, merged); RR-1..RR-5 replica read selection,
-# short-timeout follower failover, store label matching, `CopSendOptions`, and
-# `BackoffType::RegionNotInitialized` (client-rust#35..#39, merged).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "40344665bc50a061a493704d6d3597c06248f614", default-features = false, features = ["client-go-metrics"] }
+# short-timeout follower failover, store label matching, `CopSendOptions`,
+# `BackoffType::RegionNotInitialized`, and randomized Leader-mode deadline failover
+# (client-rust#35..#40, merged).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "cd91fde78595ad5bf227a18f633b1c4389457702", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
