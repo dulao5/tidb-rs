@@ -282,10 +282,19 @@ fn new_stack_mode(flag: &str) -> Result<poc_session::router::NewStackMode, Strin
     }
 }
 
+/// Returns `Some(args.tikv_connections)` only when `--tikv-connections` was explicitly passed on
+/// the command line, so `[tikv-client] grpc-connection-count` from `--config` takes precedence
+/// otherwise.
+fn cli_tikv_connections(matches: &clap::ArgMatches, args: &Args) -> Option<usize> {
+    (matches.value_source("tikv_connections") == Some(ValueSource::CommandLine))
+        .then_some(args.tikv_connections)
+}
+
 fn main() {
     let matches = Args::command().get_matches();
     let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let is_cli = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
+    let cli_tikv_conns = cli_tikv_connections(&matches, &args);
 
     let conf_path = args
         .config
@@ -333,6 +342,9 @@ fn main() {
             }
             if is_cli("token_limit") {
                 cfg.token_limit = args.token_limit;
+            }
+            if let Some(conns) = cli_tikv_conns {
+                cfg.tikv_client.grpc_connection_count = conns.max(1);
             }
             if !args.pd.is_empty() {
                 cfg.store = "tikv".to_owned();
@@ -678,16 +690,20 @@ fn main() {
             })?;
         // Register and open the canonical data-plane TiKV Storage driver via `store::register`
         // + `store::new("tikv://...")` (Rule 11), preserving ExecPool, ControlRuntime, and
-        // shared SafePointCache isolation (#474 R-5).
-        let driver = tidb_store::driver::TiKVDriver::new().with_options([
+        // shared SafePointCache isolation (#474 R-5). Only override `[tikv-client]
+        // grpc-connection-count` when `--tikv-connections` was explicitly passed on the CLI.
+        let mut driver_opts = vec![
             tidb_store::driver::with_security(tidb_cfg.security.cluster_security()),
-            tidb_store::driver::with_tikv_connections(args.tikv_connections),
             tidb_store::driver::with_exec_pool(pool.clone()),
             tidb_store::driver::with_control_handle(ctrl_handle.clone()),
             tidb_store::driver::with_shared_safe_point(std::sync::Arc::clone(
                 ctrl_kv.safe_point_cache(),
             )),
-        ]);
+        ];
+        if let Some(conns) = cli_tikv_conns {
+            driver_opts.push(tidb_store::driver::with_tikv_connections(conns));
+        }
+        let driver = tidb_store::driver::TiKVDriver::new().with_options(driver_opts);
         tidb_store::store::register("tikv", std::sync::Arc::new(driver))
             .map_err(|e| std::io::Error::other(format!("register tikv store driver: {e}")))?;
         let store_path = if tidb_cfg.keyspace_name.is_empty() {
@@ -2191,5 +2207,75 @@ mod tests {
             super::resolve_server_listen_targets("127.0.0.1", 4001, "/tmp/tidb-4001.sock").unwrap();
         assert_eq!(tcp, Some("127.0.0.1:4001".parse().unwrap()));
         assert_eq!(unix, Some(std::path::PathBuf::from("/tmp/tidb-4001.sock")));
+    }
+
+    #[test]
+    fn tikv_connections_cli_vs_toml_precedence() {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let parse = |argv: &[&str]| {
+            let matches = Args::command().try_get_matches_from(argv).unwrap();
+            let args = Args::from_arg_matches(&matches).unwrap();
+            super::cli_tikv_connections(&matches, &args)
+        };
+
+        let load_toml_conns = |cli_override: Option<usize>| {
+            let mut cfg = tidb_base::config::new_config();
+            cfg.load_data(
+                "tikv-conns.toml",
+                b"[tikv-client]\ngrpc-connection-count = 8\n",
+            )
+            .unwrap();
+            if let Some(conns) = cli_override {
+                cfg.tikv_client.grpc_connection_count = conns.max(1);
+            }
+            cfg.tikv_client.grpc_connection_count
+        };
+
+        // Without --tikv-connections on CLI, TOML grpc-connection-count wins (8, not CLI default 4).
+        let cli_none = parse(&[
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--config",
+            "t.toml",
+        ]);
+        assert_eq!(cli_none, None);
+        assert_eq!(load_toml_conns(cli_none), 8);
+
+        // Even when --tikv-connections explicitly passes the default value 4, CLI overrides TOML.
+        let cli_explicit_default = parse(&[
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--config",
+            "t.toml",
+            "--tikv-connections",
+            "4",
+        ]);
+        assert_eq!(cli_explicit_default, Some(4));
+        assert_eq!(load_toml_conns(cli_explicit_default), 4);
+
+        // Explicit --tikv-connections with a custom value overrides TOML.
+        let cli_explicit_custom = parse(&[
+            "tidb-server",
+            "--pd",
+            "127.0.0.1:2379",
+            "--config",
+            "t.toml",
+            "--tikv-connections",
+            "12",
+        ]);
+        assert_eq!(cli_explicit_custom, Some(12));
+        assert_eq!(load_toml_conns(cli_explicit_custom), 12);
+
+        // Without --config or --tikv-connections, new_config() provides 4 connections.
+        assert_eq!(parse(&["tidb-server", "--pd", "127.0.0.1:2379"]), None);
+        assert_eq!(
+            tidb_base::config::new_config()
+                .tikv_client
+                .grpc_connection_count,
+            4
+        );
     }
 }

@@ -152,6 +152,41 @@ impl TiKVDriver {
         }
     }
 
+    /// Builds the `client-rust` [`tikv_client::Config`] from this driver's resolved TiDB config
+    /// (`[pd-client]`, `[tikv-client]`, `[security]`, and any explicit [`DriverOption`] overrides).
+    // glue: translates resolved TiDB config into client-rust Config (including [tikv-client] batch fields)
+    pub(crate) fn build_tikv_client_config(&self) -> tikv_client::Config {
+        let mut cfg = tikv_client::Config::default();
+        if self.pd_config.pd_server_timeout > 0 {
+            cfg = cfg.with_timeout(Duration::from_secs(self.pd_config.pd_server_timeout as u64));
+        }
+        let conn_count = self
+            .tikv_connections
+            .unwrap_or_else(|| self.tikv_config.grpc_connection_count.max(1));
+        cfg = cfg.with_grpc_connection_count(conn_count);
+        cfg = cfg.with_batch(tikv_client::BatchConfig {
+            max_batch_size: self.tikv_config.max_batch_size,
+            batch_policy: self.tikv_config.batch_policy.clone(),
+            max_batch_wait_time: Duration::from_nanos(
+                self.tikv_config.max_batch_wait_time.max(0) as u64
+            ),
+            batch_wait_size: self.tikv_config.batch_wait_size,
+            overload_threshold: self.tikv_config.overload_threshold as u64,
+            max_concurrency_request_limit: self.tikv_config.max_concurrency_request_limit,
+        });
+        if !self.security.cluster_ssl_ca.is_empty()
+            && !self.security.cluster_ssl_cert.is_empty()
+            && !self.security.cluster_ssl_key.is_empty()
+        {
+            cfg = cfg.with_security(
+                &self.security.cluster_ssl_ca,
+                &self.security.cluster_ssl_cert,
+                &self.security.cluster_ssl_key,
+            );
+        }
+        cfg
+    }
+
     /// OpenWithOptions opens or creates a [`TikvStore`] for `path` with explicit [`DriverOption`]
     /// overrides, reusing cached stores by `tikv-<cluster_id>` in `MC`.
     ///
@@ -176,25 +211,7 @@ impl TiKVDriver {
         }
 
         let tls_config = security_to_tls_config(&d.security)?;
-
-        let mut cfg = tikv_client::Config::default();
-        if d.pd_config.pd_server_timeout > 0 {
-            cfg = cfg.with_timeout(Duration::from_secs(d.pd_config.pd_server_timeout as u64));
-        }
-        let conn_count = d
-            .tikv_connections
-            .unwrap_or_else(|| d.tikv_config.grpc_connection_count.max(1));
-        cfg = cfg.with_grpc_connection_count(conn_count);
-        if !d.security.cluster_ssl_ca.is_empty()
-            && !d.security.cluster_ssl_cert.is_empty()
-            && !d.security.cluster_ssl_key.is_empty()
-        {
-            cfg = cfg.with_security(
-                &d.security.cluster_ssl_ca,
-                &d.security.cluster_ssl_cert,
-                &d.security.cluster_ssl_key,
-            );
-        }
+        let cfg = d.build_tikv_client_config();
 
         let mut client = TransactionClient::new_with_config(etcd_addrs.clone(), cfg)
             .await
@@ -1017,5 +1034,87 @@ mod tests {
         custom_store.close().unwrap();
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn toml_tikv_client_config_plumbing_reaches_tikv_client_config() {
+        let _guard = TEST_MC_LOCK.lock().await;
+
+        struct RestoreGlobalConfig(Arc<tidb_base::config::Config>);
+        impl Drop for RestoreGlobalConfig {
+            fn drop(&mut self) {
+                tidb_base::config::store_global_config(Arc::clone(&self.0));
+            }
+        }
+        let _restore = RestoreGlobalConfig(tidb_base::config::get_global_config_arc());
+
+        // 1. Defaults from TiDB new_config() match client-rust BatchConfig::default() + 4 conns.
+        tidb_base::config::store_global_config(Arc::new(tidb_base::config::new_config()));
+        let mut default_driver = TiKVDriver::new();
+        default_driver.set_default_and_options(Vec::new());
+        let default_cfg = default_driver.build_tikv_client_config();
+        assert_eq!(default_cfg.batch, tikv_client::BatchConfig::default());
+        assert_eq!(default_cfg.grpc_connection_count, 4);
+        assert_eq!(default_cfg.timeout, Duration::from_secs(3));
+
+        // 2. Real TiDB TOML [tikv-client] overrides reach tikv_client::Config verbatim.
+        let toml_src = br#"
+[pd-client]
+pd-server-timeout = 7
+
+[tikv-client]
+grpc-connection-count = 8
+max-batch-size = 64
+batch-policy = "positive"
+max-batch-wait-time = "2ms"
+batch-wait-size = 16
+overload-threshold = 350
+max-concurrency-request-limit = 4096
+"#;
+        let mut parsed = tidb_base::config::new_config();
+        parsed.load_data("test-tikv-client.toml", toml_src).unwrap();
+        parsed.valid().unwrap();
+        tidb_base::config::store_global_config(Arc::new(parsed));
+
+        let mut driver = TiKVDriver::new();
+        driver.set_default_and_options(Vec::new());
+        let built = driver.build_tikv_client_config();
+        assert_eq!(built.timeout, Duration::from_secs(7));
+        assert_eq!(built.grpc_connection_count, 8);
+        assert_eq!(built.batch.max_batch_size, 64);
+        assert_eq!(built.batch.batch_policy, "positive");
+        assert_eq!(built.batch.max_batch_wait_time, Duration::from_millis(2));
+        assert_eq!(built.batch.batch_wait_size, 16);
+        assert_eq!(built.batch.overload_threshold, 350);
+        assert_eq!(built.batch.max_concurrency_request_limit, 4096);
+
+        // 3. Explicit with_tikv_connections overrides grpc_connection_count while preserving batch.
+        let mut overridden = TiKVDriver::new();
+        overridden.set_default_and_options(vec![with_tikv_connections(2)]);
+        let built_overridden = overridden.build_tikv_client_config();
+        assert_eq!(built_overridden.grpc_connection_count, 2);
+        assert_eq!(built_overridden.batch, built.batch);
+
+        // 4. max-batch-size = 0 (unary RPC mode) and integer nanosecond max-batch-wait-time.
+        let unary_toml = br#"
+[tikv-client]
+max-batch-size = 0
+max-batch-wait-time = 500000
+"#;
+        let mut parsed_unary = tidb_base::config::new_config();
+        parsed_unary
+            .load_data("test-tikv-unary.toml", unary_toml)
+            .unwrap();
+        parsed_unary.valid().unwrap();
+        tidb_base::config::store_global_config(Arc::new(parsed_unary));
+
+        let mut unary_driver = TiKVDriver::new();
+        unary_driver.set_default_and_options(Vec::new());
+        let built_unary = unary_driver.build_tikv_client_config();
+        assert_eq!(built_unary.batch.max_batch_size, 0);
+        assert_eq!(
+            built_unary.batch.max_batch_wait_time,
+            Duration::from_micros(500)
+        );
     }
 }
