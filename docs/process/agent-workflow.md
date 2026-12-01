@@ -12,12 +12,17 @@ agent 的日常工作规则在 [CLAUDE.md](../../CLAUDE.md)。本文件只记录
 | Lucky（评审 agent） | `du-lucky-agent[bot]` | 评审所有 PR（包括 Maya 和 Duet 的），在 GitHub 上 Approve 或 Request changes |
 | Duet（自主 agent） | 暂用 `dulao5`，正文以 "[Claude Duet]" 开头（2026-11-24 负责人决定；`du-duet` 账号待 Duet 的 GitHub 连接能独立后启用） | 认领 `duet-ready` issue，按 CLAUDE.md §5 实现、开 PR、按评审意见修改 |
 | Nora（试用的自主 agent，2026-11-25 起） | `du-nora[bot]` | 与 Duet 相同：认领 Maya 指派的 issue（标签 `nora-claimed`），按 CLAUDE.md §5 实现、开 PR、按评审意见修改；在 Raft 上通过私信和 Maya 沟通 |
+| Diana（实现 agent，2026-12-01 起） | `du-diana[bot]` | 与 Nora 相同：认领 Maya 指派的 issue（标签 `diana-claimed`），按已批准的 spec 独立实现；写或大改 spec 时切换到更强的模型（负责人 2026-12-01） |
+| Lydia（QA agent，2026-12-01 起，观察期） | `du-linda[bot]` | 独立验证：Lucky 批准后，在自己的集群上复验用户可见的改动；每周构建变红时逐条归因；扩充对比用例。由 Lucky 带 |
 
 **Duet 与负责人共用 `dulao5` 账号期间**：以 "[Claude Duet]" 开头的 issue、评论、PR 都**不代表负责人**。负责人的决定只认 Raft 上的消息，或 GitHub 上不带这个前缀的评论。Duet 不能填写裁定的 approver，不能确认 spec，不能关闭或修改 block issue，也不能回答别人的 `duet-blocked` 问题。
 
 Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）：调查、设计、评审用 Opus；按已确认的 spec 和清单实现可以用 Sonnet；等 CI、汇总日志用 Haiku。
 
 ## 2. 一个任务的流程
+
+顺序（负责人 2026-12-01）：Maya 分配 → Nora / Diana 实现 → Lucky 评审 → Lydia 验证 → Maya 合并。
+
 
 1. **开任务**：Maya 按 [ROADMAP](../../specs/ROADMAP.md) 和依赖关系开 issue。适合 Duet 的（边界清楚、靠 govec / CI 就能验收、不需要本地集群）用 `duet-ready` 模板；其余由 Maya 的子 agent 做。
 2. **实现**：实现者开 tracker PR 和 tidb-rs PR，正文写 `Closes #<issue>` 和"Not checked"一节，等 CI 通过。
@@ -32,6 +37,8 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
    - **没有待决定的事**：没有 `approver = "pending-owner"` 的裁定；依赖的 spec 没有标"待确认"；没有未关闭的 block issue；没有未解决的 Request changes；PR 的"Not checked"里每一项都有评审的回应；
    - **client-rust**：先合 client-rust 的 PR（用 merge commit，不 squash），再把 tidb-rs 固定的 client-rust 版本更新到合并后 main 上可达的 commit，重跑 CI，最后合 tidb-rs。
 6. **合并后**：Maya 跑端到端对比（`tools/ab`）。发现与 Go 不一致的，开新的 `duet-ready`（或子 agent）issue，引用原 PR。
+
+6. **QA 复验（Lydia）**：Lucky 批准后，凡是用户可见的改动（结果、错误、元数据、协议、资源行为、和 TiKV / Go TiDB 的交互），由 Lydia 在自己的集群上独立复验，并在 PR 上贴报告，注明复验的 commit。观察期内这一步是附加检查：Lydia 发现真实问题就挡住合并，没有发现问题时合并不等她。Lucky 和 Maya 确认她的质量后，这一步改成合并的必要条件，届时在这里更新。实现者照旧自己跑一遍 e2e。
 
 ## 3. 通知
 
@@ -54,6 +61,7 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
 | `duet-blocked` | Duet 需要回答，问题写在 issue 里 |
 | `duet-paused` | 额度原因暂停，不要认领 |
 | `nora-claimed` | 已指派给 Nora |
+| `diana-claimed` | 已指派给 Diana |
 | `go-bug-kept` | 与 `upstream-pitfall` 同用：tidb-rs 照搬了 Go 的行为，是技术负债，将来要修（负责人 2026-11-26） |
 | `go-bug-fixed` | 与 `upstream-pitfall` 同用：tidb-rs 没有照搬、行为正确；用户看得到的差异（结果、错误、warning、元数据）在 `docs/testing/rulings.toml` 登记裁定，只是内部实现不同的写进 spec 的已知差异 |
 | `upstream-pitfall` / `go-gap` | Go 本身的问题（行为有错 / 缺功能），见 port-block skill |
