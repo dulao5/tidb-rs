@@ -2346,7 +2346,10 @@ pub(crate) fn warnings_result_set(warns: &[SQLWarn], errors: bool) -> ResultSet 
         if errors && w.level != tidb_base::contextutil::WarnLevelError {
             continue;
         }
-        let (code, message) = if w.err.is_normalized() {
+        let (code, message) = if w.err.is_normalized() && w.err.rfc_code().starts_with("mysql:") {
+            let code = u16::try_from(w.err.code()).unwrap_or(tidb_base::mysql::ErrUnknown);
+            (i64::from(code), w.err.get_msg())
+        } else if w.err.is_normalized() {
             let sql_err = tidb_base::terror::to_sql_error(&w.err);
             (i64::from(sql_err.code), sql_err.message)
         } else {

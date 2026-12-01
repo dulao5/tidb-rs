@@ -593,7 +593,15 @@ pub(crate) fn sql_error(e: &Error) -> SqlError {
         )
         .with_source_err(e.clone());
     }
-    let m = if e.is_normalized() {
+    let m = if e.is_normalized() && e.rfc_code().starts_with("mysql:") {
+        let code = u16::try_from(e.code()).unwrap_or(tidb_base::mysql::ErrUnknown);
+        tidb_base::mysql::new_errf(
+            code,
+            "%s",
+            &[],
+            vec![tidb_base::gofmt::Arg::go_string(e.get_msg())],
+        )
+    } else if e.is_normalized() {
         tidb_base::terror::to_sql_error(e)
     } else {
         tidb_base::mysql::new_errf(

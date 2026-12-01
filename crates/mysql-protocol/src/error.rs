@@ -68,9 +68,15 @@ impl SqlError {
         self
     }
 
-    /// Builds a [`SqlError`] from a [`tidb_base::Error`], preserving registered MySQL error
-    /// codes (`terror::to_sql_error`, e.g. `9001`, `9006`, `1317`, `1227`) and attaching `source_err`.
+    /// Builds a [`SqlError`] from a [`tidb_base::Error`], preserving both direct MySQL errors
+    /// (`rfc_code = "mysql:<code>"`) and registered `terror` codes (`terror::to_sql_error`, e.g.
+    /// `9001`, `9006`, `1317`, `1227`) while attaching `source_err`.
     pub fn from_tidb_error(e: &tidb_base::Error) -> Self {
+        if e.is_normalized() && e.rfc_code().starts_with("mysql:") {
+            let code = u16::try_from(e.code()).unwrap_or(tidb_base::mysql::ErrUnknown);
+            return Self::new(code, String::from_utf8_lossy(&e.get_msg()).into_owned())
+                .with_source_err(e.clone());
+        }
         if e.is_normalized() {
             let m = tidb_base::terror::to_sql_error(e);
             return Self::new(m.code, String::from_utf8_lossy(&m.message).into_owned())
@@ -228,6 +234,7 @@ mod tests {
             (1292, "22007"), // ErrTruncatedWrongValue
             (1062, "23000"), // ErrDupEntry
             (1065, "42000"), // ErrEmptyQuery
+            (1096, "HY000"), // ErrNoTablesUsed
             (1044, "42000"), // ErrDBaccessDenied
             (1045, "28000"),
             (1046, "3D000"),
@@ -240,6 +247,7 @@ mod tests {
             (1153, "08S01"),
             (1235, "42000"),
             (1251, "08004"),
+            (1792, "25006"), // ErrCantExecuteInReadOnlyTransaction
             // No entry: HY000.
             (1105, "HY000"),
             (1193, "HY000"),
