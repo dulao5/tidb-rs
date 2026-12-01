@@ -21,7 +21,15 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
 
 ## 2. 一个任务的流程
 
-顺序（负责人 2026-12-01）：Maya 分配 → Nora / Diana 实现 → Lucky 评审 → Lydia 验证 → Maya 合并。
+并行的流水线（负责人 2026-12-01 15:01Z，为了加快速度）：
+
+| 线 | 实现 | 评审 + 独立验证 | 合并 |
+|---|---|---|---|
+| 1 | Nora | Lucky | Maya |
+| 2 | Diana | Lydia | Maya |
+| 3（Maya 有余力时） | Maya | Lucky | Maya |
+
+过渡期：Diana 的头两个 PR 由 Lydia 正式评审，Lucky 并行做对照评审；两轮下来 Lydia 没有漏掉 Lucky 发现的问题，线 2 就只由 Lydia 负责，届时在这里更新。以下第 3、4、5 步中的"Lucky"指该线的评审者。
 
 1. **开任务**：Maya 按 [ROADMAP](../../specs/ROADMAP.md) 和依赖关系开 issue。适合 Duet 的（边界清楚、靠 govec / CI 就能验收、不需要本地集群）用 `duet-ready` 模板；其余由 Maya 的子 agent 做。
 2. **实现**：实现者开 tracker PR 和 tidb-rs PR，正文写 `Closes #<issue>` 和"Not checked"一节，等 CI 通过。
