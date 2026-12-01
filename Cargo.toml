@@ -196,8 +196,9 @@ tidb-server = { path = "crates/server" }
 # (`BatchScanRegions` + `ScanRegions` fallback, `client-rust#45`), 10 s store background
 # refresh + `needExpireAfterTTL` + `BackoffType::PdRpc` (`client-rust#46`), shared `Arc`
 # `Region`/`Store`/`KvClient` + `CodecRetryClient` + lazy `ReplicaSelector` (`client-rust#47`),
-# and Linux `TCP_USER_TIMEOUT` (`client-rust#48`, merged).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "8db74907a5c1c53f4a6b8539b32fefd3e0d9ba9e", default-features = false, features = ["client-go-metrics"] }
+# Linux `TCP_USER_TIMEOUT` (`client-rust#48`), PD timeout/error sanitization/`BoPDRPC`
+# (`client-rust#49`), and foreground `RegionCache` `BoPDRPC` retry (`client-rust#50`, merged).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "5ecb075947fa8cd9a9bc83c0cb68d6911c3444b8", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"

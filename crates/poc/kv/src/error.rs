@@ -95,7 +95,9 @@ impl From<tikv_client::Error> for Error {
             | E::RegionNotFoundInResponse { .. }
             | E::LeaderNotFound { .. } => Error::RegionUnavailable,
             E::KeyError(_) | E::MultipleKeyErrors(_) => Error::KeyError,
-            E::Grpc(_) | E::GrpcAPI(_) | E::Url(_) | E::Io(_) => Error::Unavailable,
+            E::Grpc(_) | E::GrpcAPI(_) | E::Url(_) | E::Io(_) | E::PdClientError(_) => {
+                Error::Unavailable
+            }
             _ => Error::Other,
         };
         kind(Box::new(e))
