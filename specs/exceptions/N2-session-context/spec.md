@@ -1,6 +1,6 @@
 # N2：会话与语句上下文的共享状态拆分（基础设计 spec，草案）
 
-状态：草案（2026-11-04 按 PR #2 评审修订：会话不再绑定线程，而是一个可以在任务之间转移的 `Send` 值）。类型：实现例外（基础设计）。计划定稿：P1 之前。相关：N1（计划表示）、N3+A1（并发、取消、内存）、N8（系统变量注册表）。
+状态：草案（2026-11-04 按 PR #2 评审修订：会话不再绑定线程，而是一个可以在任务之间转移的 `Send` 值；2026-12-01 按[写路径纸面推演](../write-path-drill.md)（#614）补充事务槽位（§3.1）、执行期写入的事务状态（§3.2）、尝试与语句的划分（§3.4）。）类型：实现例外（基础设计）。计划定稿：P1 之前。相关：N1（计划表示）、N3+A1（并发、取消、内存）、N8（系统变量注册表）。
 
 ## 1. 要解决的问题
 
@@ -42,6 +42,10 @@ Session（Send；同一时刻只有一个任务持有，&mut）
  │     ├── 会话根内存 tracker            （A1；内存控制器、expensivequery 从其他线程读）
  │     ├── process_info: ArcSwap<ProcessInfo>   （SHOW PROCESSLIST 读快照）
  │     └── 少量计数（InPacketBytes 等已是原子的字段）
+ ├── txn: 事务（LazyTxn；会话持有，提交 / 回滚 / 激活只在会话线程上做）
+ │     └── Arc<TxnShared>              （Send + Sync；执行器在构建时捕获，worker 可用）
+ │           ├── membuffer             （内部读写锁；staging 句柄；语句开始时的快照读）
+ │           └── 执行期写入的事务状态    （内部加锁，对应 Go 的 TxnCtxMu：表增量、RetryInfo、脏表 / 缓存表 / 临时表记录）
  └── 当前语句：Arc<StmtCtx>
        ├── 只读部分：语句开始时从 SessionVars 冻结的值（sql_mode、时区、各类开关、并发度……）
        │            以及 EvalContext / BuildContext 所需的全部字段（= exprstatic 的内容）
@@ -53,11 +57,16 @@ Session（Send；同一时刻只有一个任务持有，&mut）
   - 这要求 **`Session: Send`**（不要求 `Sync`）。直接后果：parser AST 目前持有 `Rc`（ADR 0004），prepared statement 若在会话中保存 AST，会话就不是 `Send`。要么 AST 改为 `Arc` 或拥有型结构，要么会话只保存降级后的 IR。这是 P1 中 D02 要处理的事，记入该块 spec。
   - 下文的"会话线程"一律指"持有会话的任务"。
 - **执行器 worker**：只拿到 N3+A1 中定义的 `ExecCtx`（`Send + Sync`、廉价 clone：`Arc<StmtCtx>`、killer、取消令牌、语句 tracker、线程池句柄）。读变量直接读冻结值，追加 warning 走内部锁。worker 拿不到 `SessionVars`，编译器会拒绝在 worker 里写会话状态。
+- **事务**（2026-12-01，#614 §2.1）：Go 的 membuffer 不只在会话 goroutine 上读写：IndexLookUpJoin 的 inner worker 在自己的 goroutine 里构建 UnionScan 并读 membuffer（`executor/join/index_lookup_join.go:732` → `executor/builder.go:4677`）；`SELECT … FOR UPDATE` 在会话 goroutine 上 `LockKeys` 写锁标志时，子树的 worker 还在读（memdb 自带读写锁，`executor/union_scan.go:107-113`、`:140`）。所以事务分两部分：
+  - 会话持有事务本身（激活、提交、回滚、`StmtCommit` / `StmtRollback`、for-update ts 的推进），只在会话线程上调用，与 Go 的顺序相同。
+  - 执行期可共享的部分是 `Arc<TxnShared>`（`Send + Sync`）：membuffer 内部用读写锁，提供 staging 句柄和语句开始时的快照读（Go memdb 的 `RLock`、`SnapshotGetter` / `SnapshotIter`、`Staging` / `Release` / `Cleanup`）；§3.2 的执行期事务状态也在这里。
+  - 执行器**在构建时**捕获 `Arc<TxnShared>` 和本次尝试的读 ts / for-update ts，与 `DataReaderBuilder` 在构建时捕获快照相同；`ExecCtx` 不加事务字段。worker 能读写的只有这一部分，拿不到会话持有的事务本身。
+  - membuffer 的实现（ART、key 标志、内存记账）属于 D07 / client-rust，不在本 spec；本 spec 只定它的位置和线程模型。tidb-rs 目前只读，这一节在写路径开工前不产生代码。
 - **其他会话**：只能通过 `SessionManager` 拿到对方的 `Arc<SessionShared>`，读 `ProcessInfo` 快照、发送 KILL。`ProcessInfo` 里放 `Arc<StmtCtx>`，因此 Go 的引用计数 + 冻结协议直接由 `Arc` 代替（L2）。
 
 ### 3.2 语句开始时冻结什么
 
-Go 中"实时读 SessionVars"和"读快照"的语义差别只在一种情况下可见：语句执行过程中 SessionVars 被修改。会话线程在执行期间不会处理新的 SET（同一连接是串行的），所以唯一的例外是**语句内部修改变量**：
+Go 中"实时读 SessionVars"和"读快照"的语义差别只在一种情况下可见：语句执行过程中 SessionVars 被修改。会话线程在执行期间不会处理新的 SET（同一连接是串行的），所以例外只有语句执行期间的写入。系统变量没有这种写入；有的是下表各行，以及表后的事务状态（2026-12-01 改正：原文写"唯一的例外是语句内部修改变量"，写路径上不成立，见 #614 §2.2）：
 
 | 情况 | Go 行为 | 处理 |
 |---|---|---|
@@ -67,6 +76,17 @@ Go 中"实时读 SessionVars"和"读快照"的语义差别只在一种情况下�
 | `last_insert_id`、`found_rows`、`row_count` | 语句结束时写回 SessionVars | 语句结束后由会话线程从 `StmtCtx` 取回、写回（与 Go 的写回时机相同） |
 
 **系统变量的初始值**：会话不是从编译期默认值开始，而是在第一次 `Parse` / `ExecuteStmt` / `PrepareStmt` 时载入当时的全局值（`session.go` `loadCommonGlobalVariablesIfNeeded`），并执行各变量的 `SetSession` 钩子填充类型化字段；之后的 `SET GLOBAL` 不影响已有会话。27 个带 `GetSession` 钩子的变量由字段计算得出，不单独存储。存储细节见 N8。
+
+**执行期写入的事务状态**（2026-12-01，#614 §2.2）：执行器在执行期间还会写 Go `SessionVars.TxnCtx` 和 `RetryInfo` 中的事务级状态，这些不是变量，不进冻结快照：
+
+| 写入 | Go 位置 | 处理 |
+|---|---|---|
+| 表的增量（stats 的修改行数） | `TxnCtx.UpdateDeltaForTable`：加锁读也写（`executor/internal/exec/executor.go:379`，调用点 `select.go:296`、`point_get.go:299`、`batch_point_get.go:220`），写路径由 `AddRecord` 等写 | `TxnShared` 中内部加锁的表增量 |
+| 重试时复用的 autoid | `RetryInfo.AddAutoIncrementID` / `GetCurrAutoIncrementID`（`executor/insert_common.go:870-880`） | `TxnShared` 中；重试开始时由会话线程 `ResetOffset` |
+| 预留的 row ID | `StmtCtx.ReservedRowIDAlloc` | 属于"尝试"（§3.4），在 `StmtCtx` 的执行期部分 |
+| 脏表、缓存表、临时表的记录 | `TxnCtx` 各字段，经 `table/tblctx` | `TxnShared` 中 |
+
+执行器不直接访问这些结构，而是经一个窄接口写入，对应上游 `table/tblctx` 的 `MutateContext`（`table/tblctx/table.go:107`：`GetStatisticsSupport`、`GetReservedRowIDAlloc`、`GetMutateBuffers`、`GetCachedTableSupport`、`GetTemporaryTableSupport` 等；会话实现在 `table/tblsession`）。它的实现持有 `Arc<TxnShared>` 和当前尝试的 `Arc<StmtCtx>`，在执行器构建时创建。这与本 spec 跟随 `exprstatic` / `sessionexpr` 拆分表达式上下文是同一个思路。冻结快照的设计不变。
 
 冻结的具体字段列表 = 上游 `exprstatic.EvalContext`/`ExprContext` 的字段 + `DistSQLContext` + `RangerContext` + 执行器各 `*ExecutorContext` 用到的字段。P1 第一项工作就是从 v8.5.8 的这些结构机械地生成清单，每个字段标注来源变量。
 
@@ -85,6 +105,15 @@ Go 中"实时读 SessionVars"和"读快照"的语义差别只在一种情况下�
 ### 3.4 Go 中为性能做的复用
 
 `cachedStmtCtx[2]` 轮换复用、`StmtCtx.Reset()`、`RefCountOfStmtCtx`：Rust 中直接每条语句新建 `Arc<StmtCtx>`，旧的由最后一个持有者释放。登记为 L2（"Go 为绕开 GC 的复用，去掉"）。如果测得分配开销明显，再按 A1 的统一缓冲设计处理，不恢复 Go 的冻结协议。
+
+**尝试与语句**（2026-12-01，#614 §2.3）：悲观锁冲突时 Go 在同一条语句内重试（`handlePessimisticLockError`，`executor/adapter.go:1298-1371`）：`OnStmtRetry` 取新的 for-update ts → 从同一个计划重建执行器 → `StmtRollback(ctx, true)` 丢弃语句的 staging → `StmtCtx.ResetForRetry()`（`sessionctx/stmtctx/stmtctx.go:1187-1199`，就地清空 affected rows、warnings、`TaskID`、执行详情、`ReservedRowIDAlloc`、distsql 上下文缓存）→ 打开新执行器。Rust 不就地重置，而是分两层：
+
+| 层 | 内容 | 生命周期 |
+|---|---|---|
+| 语句 | 冻结快照 `Arc<FrozenVars>`；重试次数、语句开始时间、`SET_VAR` 恢复值等跨尝试保留的字段 | 由会话线程持有，整条语句一份 |
+| 尝试 | `Arc<StmtCtx>` 的执行期部分：warnings、affected/found rows、`TaskID`、执行详情、`ReservedRowIDAlloc`、RuntimeStatsColl、语句 tracker 下的执行器子树 | 每次尝试新建；共享同一个 `Arc<FrozenVars>`，冻结值不变 |
+
+重试的顺序：先 `close()` 前一次尝试的执行器树，等 worker 的 `JoinHandle` 全部返回（N3 3.5 第 1 条），之后才 `StmtRollback`、新建 `StmtCtx`、把它发布到 `ProcessInfo`、从同一个 `Arc` 计划（N1）重建执行器。for-update ts 在执行器构建时取值（§3.1 事务），每次尝试都重建执行器，所以不进冻结快照。`ResetForRetry` 中被清空的字段全部属于"尝试"，被保留的属于"语句"；移植时逐字段核对这一划分（D05.3 / D12 的写路径块）。没有重试的语句只有一次尝试，开销与原设计相同。
 
 ## 4. 对 L1 移植的影响（示例）
 
@@ -109,7 +138,7 @@ if self.ctx.vars.track_aggregate_memory_usage {
 
 ## 5. 验收
 
-1. **编译期**：执行器 worker 只捕获 `Send + Sync` 的 `Arc<StmtCtx>`、执行器上下文和取消令牌；`SessionVars` 不实现 `Sync`，无法被 worker 共享（用一个 `compile_fail` 测试固定这一点）。另加两条静态断言：`ExecCtx: Send + Sync`（防止将来有人往里放 `Rc`）、`Session: Send`。
+1. **编译期**：执行器 worker 只捕获 `Send + Sync` 的 `Arc<StmtCtx>`、执行器上下文和取消令牌；`SessionVars` 不实现 `Sync`，无法被 worker 共享（用一个 `compile_fail` 测试固定这一点）。另加三条静态断言：`ExecCtx: Send + Sync`（防止将来有人往里放 `Rc`）、`Session: Send`、`TxnShared: Send + Sync`（写路径开工时加）。
 2. **行为**：tracker 中 v8.5.8 与以下特性相关的测试全部归到对应块并通过：用户变量赋值（`SELECT @a:=...`）、`SET_VAR` hint、`last_insert_id`/`found_rows`/`row_count`、warning 数量与顺序、SHOW PROCESSLIST、KILL 和 `max_execution_time`。
 3. **并发**：并发执行 SHOW PROCESSLIST / KILL 与长语句的压力测试，在 `loom` 或 TSan 下无数据竞争报告。
 4. **性能**：建连成本和每连接内存（与 N8 一起量）不高于 Go；sysbench 点查每语句的上下文创建开销不高于 Go 的复用方案。
