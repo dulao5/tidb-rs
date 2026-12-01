@@ -61,21 +61,17 @@ pub struct KeyRange {
 
 /// Per-snapshot / per-read execution options carried by [`KvSnapshot`].
 ///
-/// Forwarding behavior onto `tikv_client` (pinned `dulao5/client-rust` rev `3d14660` / PR #31):
+/// Forwarding behavior onto `tikv_client`:
 /// - `timeout`: forwarded to `TransactionOptions::read_timeout` (setting TiKV's
 ///   `Context.max_execution_duration_ms` and first-attempt RPC timeout on `get` / `batch_get`)
-///   AND enforced locally around each `get`, `batch_get`, `scan`, and coprocessor chunk wait via
-///   `tokio::time::timeout`, because `tikv_client` retries drop `read_timeout` back to default
-///   30s/60s and `scan` ignores `TransactionOptions::read_timeout`.
+///   and `CopRequest::tikv_client_read_timeout`. Local `tokio::time::timeout` wraps ONLY
+///   internal control-plane reads (`request_source_internal == true`, `#591`); user-session reads
+///   let `client-rust` perform immediate follower failover after `timeout` expires instead of
+///   aborting the query locally.
 /// - `priority` and `request_source`: forwarded natively onto `TransactionOptions::{priority,
-///   request_source}` (propagating `kvrpcpb::Context::{priority, request_source}` on all
-///   transactional `get`, `get_at_max_ts`, `batch_get`, `scan`, and `scanner` RPCs to TiKV),
-///   onto `CopRequest` for coprocessor RPCs, and onto `tidb_store::driver` when
-///   `TIDB_RS_POINT_GET=store-driver` is enabled. Note: lock-resolution helper RPCs
-///   (`CheckTxnStatus` / `ResolveLock`) issued internally by `tikv_client` during read lock
-///   resolution still use default context.
-/// - `replica_read`: forwarded to `tidb_store::driver` and `CopRequest`; control-plane reads keep
-///   `ReplicaReadLeader` (per D06.5 owner decision D4 = (a)).
+///   request_source}`, `CopRequest`, and `tidb_store::driver` (`TIDB_RS_POINT_GET=store-driver`).
+/// - `replica_read` and `match_store_labels`: forwarded onto `TransactionOptions::replica_read`,
+///   `tidb_store::driver`, and `CopRequest`; control-plane reads keep `ReplicaReadLeader`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadOptions {
     /// Request priority (`tidb_kv::kv::PriorityNormal` / `PriorityLow` / `PriorityHigh`).
@@ -87,6 +83,8 @@ pub struct ReadOptions {
     pub timeout: Option<Duration>,
     /// Replica read preference (`tidb_kv::option::ReplicaReadType`).
     pub replica_read: tidb_kv::option::ReplicaReadType,
+    /// Required store labels for label-matched replica reads (`closest-replicas`, e.g. `zone`).
+    pub match_store_labels: Vec<tidb_kv::copr::StoreLabel>,
 }
 
 impl ReadOptions {
@@ -103,6 +101,7 @@ impl ReadOptions {
             },
             timeout: timeout.filter(|d| !d.is_zero()),
             replica_read: tidb_kv::option::ReplicaReadLeader,
+            match_store_labels: Vec::new(),
         }
     }
 
@@ -149,7 +148,51 @@ impl ReadOptions {
                     self.replica_read = rr;
                 }
             }
+            o::MatchStoreLabels => {
+                if let Some(labels) = val.downcast_ref::<Vec<tidb_kv::copr::StoreLabel>>() {
+                    self.match_store_labels = labels.clone();
+                } else if let Some(labels) =
+                    val.downcast_ref::<Vec<tikv_client::proto::metapb::StoreLabel>>()
+                {
+                    self.match_store_labels = labels
+                        .iter()
+                        .map(|l| tidb_kv::copr::StoreLabel {
+                            key: l.key.clone(),
+                            value: l.value.clone(),
+                        })
+                        .collect();
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn proto_match_labels(&self) -> Vec<tikv_client::proto::metapb::StoreLabel> {
+        self.match_store_labels
+            .iter()
+            .map(|l| tikv_client::proto::metapb::StoreLabel {
+                key: l.key.clone(),
+                value: l.value.clone(),
+            })
+            .collect()
+    }
+
+    /// Maps `replica_read` and `match_store_labels` into `tikv_client::ReplicaRead`.
+    ///
+    /// On the PoC path (which has no response-size adjuster), `ReplicaReadClosestAdaptive` maps
+    /// to `ReplicaRead::leader()` per `specs/D07.1-store/client-go-parity.md` §3.1.4 item 2.
+    pub fn client_replica_read(&self) -> tikv_client::ReplicaRead {
+        use tidb_kv::option::{
+            ReplicaReadClosest, ReplicaReadFollower, ReplicaReadMixed, ReplicaReadPreferLeader,
+        };
+        if self.replica_read == ReplicaReadFollower {
+            tikv_client::ReplicaRead::follower().with_match_labels(self.proto_match_labels())
+        } else if self.replica_read == ReplicaReadMixed || self.replica_read == ReplicaReadClosest {
+            tikv_client::ReplicaRead::mixed().with_match_labels(self.proto_match_labels())
+        } else if self.replica_read == ReplicaReadPreferLeader {
+            tikv_client::ReplicaRead::prefer_leader().with_match_labels(self.proto_match_labels())
+        } else {
+            tikv_client::ReplicaRead::leader()
         }
     }
 
@@ -181,9 +224,9 @@ impl ReadOptions {
         }
     }
 
-    /// Builds read-only `tikv_client::TransactionOptions` carrying `timeout`, `priority`, and
-    /// `request_source` so transactional snapshot `get`/`batch_get`/`scan`/`scanner` RPCs send
-    /// them on the wire to TiKV.
+    /// Builds read-only `tikv_client::TransactionOptions` carrying `timeout`, `priority`,
+    /// `request_source`, and `replica_read` so transactional snapshot `get`/`batch_get`/`scan`/
+    /// `scanner` RPCs send them on the wire to TiKV.
     pub fn to_transaction_options(&self, retry: tikv_client::RetryOptions) -> TransactionOptions {
         TransactionOptions::new_optimistic()
             .read_only()
@@ -191,6 +234,7 @@ impl ReadOptions {
             .read_timeout(self.timeout.filter(|d| !d.is_zero()))
             .priority(self.command_priority())
             .request_source(self.wire_request_source())
+            .replica_read(self.client_replica_read())
     }
 }
 
@@ -218,8 +262,13 @@ fn apply_read_options_to_driver(
             Box::new(opts.request_source.explicit_request_source_type.clone()),
         );
     }
-    if opts.replica_read != tidb_kv::option::ReplicaReadLeader {
+    if opts.replica_read != tidb_kv::option::ReplicaReadLeader
+        && opts.replica_read != tidb_kv::option::ReplicaReadClosestAdaptive
+    {
         snap.set_option(o::ReplicaRead, Box::new(opts.replica_read));
+    }
+    if !opts.match_store_labels.is_empty() {
+        snap.set_option(o::MatchStoreLabels, Box::new(opts.proto_match_labels()));
     }
     if let Some(timeout) = opts.timeout.filter(|d| !d.is_zero()) {
         let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
@@ -243,6 +292,9 @@ fn apply_read_options_to_cop_request(req: &mut CopRequest, opts: &ReadOptions) {
         && opts.replica_read != tidb_kv::option::ReplicaReadLeader
     {
         req.replica_read = opts.replica_read;
+    }
+    if req.match_store_labels.is_empty() && !opts.match_store_labels.is_empty() {
+        req.match_store_labels = opts.match_store_labels.clone();
     }
 }
 
@@ -709,6 +761,11 @@ impl KvClient {
         self.snapshot(MAX_TS)
     }
 
+    /// A `MAX_TS` snapshot configured with explicit [`ReadOptions`].
+    pub fn latest_snapshot_with_options(&self, read_options: ReadOptions) -> KvSnapshot {
+        self.snapshot_with_options(MAX_TS, read_options)
+    }
+
     /// A read-only snapshot at `ts` (a TSO version) with default data-plane options.
     pub fn snapshot(&self, ts: u64) -> KvSnapshot {
         self.snapshot_with_options(ts, ReadOptions::default())
@@ -791,8 +848,30 @@ impl KvSnapshot {
             .map_err(|e| Error::SafePoint(Box::new(e)))
     }
 
+    fn check_supported(&self) -> Result<()> {
+        if self.read_options.replica_read == tidb_kv::option::ReplicaReadLearner {
+            return Err(Error::Driver(Box::new(
+                tidb_base::dbterror::plannererrors::ErrNotSupportedYet.gen_with_stack_by_args(
+                    vec![tidb_base::gofmt::Arg::from(
+                        "tidb_replica_read='learner' ('learner' is not supported)",
+                    )],
+                ),
+            )));
+        }
+        Ok(())
+    }
+
+    fn local_timeout(&self) -> Option<Duration> {
+        self.read_options
+            .request_source
+            .request_source_internal
+            .then_some(self.read_options.timeout)
+            .flatten()
+    }
+
     pub async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
-        let timeout = self.read_options.timeout;
+        self.check_supported()?;
+        let timeout = self.local_timeout();
         if let Some(snap) = &self.driver {
             use tidb_kv::kv::Getter;
             let ctx = tidb_kv::Context::background();
@@ -815,7 +894,8 @@ impl KvSnapshot {
 
     /// Values of the keys that exist, in no particular order.
     pub async fn batch_get(&mut self, keys: Vec<Vec<u8>>) -> Result<Vec<KvPair>> {
-        let timeout = self.read_options.timeout;
+        self.check_supported()?;
+        let timeout = self.local_timeout();
         if let Some(snap) = &self.driver {
             use tidb_kv::kv::BatchGetter;
             let ctx = tidb_kv::Context::background();
@@ -838,7 +918,8 @@ impl KvSnapshot {
 
     /// At most `limit` pairs of `range`, in ascending key order.
     pub async fn scan(&mut self, range: KeyRange, limit: u32) -> Result<Vec<KvPair>> {
-        let timeout = self.read_options.timeout;
+        self.check_supported()?;
+        let timeout = self.local_timeout();
         let pairs = with_read_timeout(timeout, async {
             self.inner
                 .scan(BoundRange::from(range), limit)
@@ -902,7 +983,7 @@ impl KvSnapshot {
         let option = tidb_kv::kv::ClientSendOption::default();
         let mut resp = client.send(&req, Some(&vars), &option);
         let ctx = tidb_kv::Context::background();
-        let timeout = self.read_options.timeout;
+        let timeout = self.local_timeout();
         let mut out = Vec::new();
         loop {
             let next_res = match with_read_timeout(timeout, async {
@@ -1130,10 +1211,103 @@ mod tests {
             plain.to_transaction_options(retry.clone()),
             TransactionOptions::new_optimistic()
                 .read_only()
-                .retry_options(retry)
+                .retry_options(retry.clone())
                 .read_timeout(None)
                 .priority(None)
                 .request_source(None)
         );
+
+        let user_closest = ReadOptions {
+            timeout: Some(Duration::from_millis(100)),
+            replica_read: tidb_kv::option::ReplicaReadClosest,
+            match_store_labels: vec![tidb_kv::copr::StoreLabel {
+                key: "zone".to_owned(),
+                value: "z1".to_owned(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            user_closest.to_transaction_options(retry.clone()),
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .retry_options(retry)
+                .read_timeout(Some(Duration::from_millis(100)))
+                .replica_read(tikv_client::ReplicaRead::mixed().with_match_labels([
+                    tikv_client::proto::metapb::StoreLabel {
+                        key: "zone".to_owned(),
+                        value: "z1".to_owned(),
+                    }
+                ]))
+        );
+        let mut cop_req = CopRequest::default();
+        apply_read_options_to_cop_request(&mut cop_req, &user_closest);
+        assert_eq!(cop_req.tikv_client_read_timeout, 100);
+        assert_eq!(cop_req.replica_read, tidb_kv::option::ReplicaReadClosest);
+        assert_eq!(cop_req.match_store_labels, user_closest.match_store_labels);
+    }
+
+    #[test]
+    fn client_replica_read_and_local_timeout_policy() {
+        use tidb_kv::option::{
+            ReplicaReadClosest, ReplicaReadClosestAdaptive, ReplicaReadFollower, ReplicaReadLeader,
+            ReplicaReadMixed, ReplicaReadPreferLeader,
+        };
+        use tikv_client::ReplicaRead as ClientRR;
+
+        let zone = tidb_kv::copr::StoreLabel {
+            key: "zone".to_owned(),
+            value: "z2".to_owned(),
+        };
+        let proto_zone = tikv_client::proto::metapb::StoreLabel {
+            key: "zone".to_owned(),
+            value: "z2".to_owned(),
+        };
+
+        let cases = [
+            (ReplicaReadLeader, Vec::new(), ClientRR::leader()),
+            (ReplicaReadFollower, Vec::new(), ClientRR::follower()),
+            (ReplicaReadMixed, Vec::new(), ClientRR::mixed()),
+            (
+                ReplicaReadClosest,
+                vec![zone.clone()],
+                ClientRR::mixed().with_match_labels([proto_zone.clone()]),
+            ),
+            (
+                ReplicaReadPreferLeader,
+                vec![zone.clone()],
+                ClientRR::prefer_leader().with_match_labels([proto_zone]),
+            ),
+            (ReplicaReadClosestAdaptive, vec![zone], ClientRR::leader()),
+        ];
+        for (rr, labels, expected) in cases {
+            let opts = ReadOptions {
+                replica_read: rr,
+                match_store_labels: labels,
+                ..Default::default()
+            };
+            assert_eq!(opts.client_replica_read(), expected, "rr={rr:?}");
+        }
+
+        // Non-internal user reads never arm the local tokio::time::timeout (letting
+        // TransactionOptions::read_timeout drive client-rust follower failover), whereas
+        // internal control-plane reads (`request_source_internal = true`) enforce local timeout.
+        let user_opts = ReadOptions {
+            timeout: Some(Duration::from_millis(100)),
+            ..Default::default()
+        };
+        let user_local = user_opts
+            .request_source
+            .request_source_internal
+            .then_some(user_opts.timeout)
+            .flatten();
+        assert_eq!(user_local, None);
+
+        let internal_opts = ReadOptions::internal_meta(Some(Duration::from_millis(100)));
+        let internal_local = internal_opts
+            .request_source
+            .request_source_internal
+            .then_some(internal_opts.timeout)
+            .flatten();
+        assert_eq!(internal_local, Some(Duration::from_millis(100)));
     }
 }

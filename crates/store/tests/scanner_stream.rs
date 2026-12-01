@@ -642,6 +642,14 @@ async fn handle_tikv_rpc(state: &MockState, path: &str, payload: Bytes) -> Vec<u
             }
             .encode_to_vec()
         }
+        "/grpc.health.v1.Health/Check" => {
+            #[derive(prost::Message)]
+            struct HealthCheckResponse {
+                #[prost(int32, tag = "1")]
+                status: i32,
+            }
+            HealthCheckResponse { status: 1 }.encode_to_vec()
+        }
         other => panic!("unexpected TiKV RPC: {other}"),
     }
 }
@@ -1316,13 +1324,14 @@ async fn kill_cancel_aborts_inflight_scan_page_and_local_read_timeout_enables_re
         ]
     );
 
-    // Same local per-attempt timeout guarantee for TikvSnapshot::get.
+    // Same local per-attempt timeout guarantee for internal TikvSnapshot::get (#481/#591).
     cluster
         .state
         .get_delays
         .lock()
         .push_back(Duration::from_millis(2500));
     let fast_snap = cluster.store.get_snapshot(new_version(100));
+    fast_snap.set_option(RequestSourceInternal, Box::new(true));
     fast_snap.set_option(TiKVClientReadTimeout, Box::new(150u64));
     let ctx = Context::background();
     let t_get = Instant::now();
@@ -1332,6 +1341,23 @@ async fn kill_cancel_aborts_inflight_scan_page_and_local_read_timeout_enables_re
         .unwrap_err();
     assert!(t_get.elapsed() < Duration::from_millis(1200));
     assert!(get_err.to_string().contains("timed out"), "{get_err}");
+
+    // External/user-session TikvSnapshot::get with TiKVClientReadTimeout does NOT enforce local
+    // tokio::time::timeout: first attempt times out at 150ms via client-rust read_timeout and
+    // second attempt retries and completes cleanly.
+    cluster
+        .state
+        .get_delays
+        .lock()
+        .push_back(Duration::from_millis(400));
+    let user_get_snap = cluster.store.get_snapshot(new_version(100));
+    user_get_snap.set_option(RequestSourceInternal, Box::new(false));
+    user_get_snap.set_option(TiKVClientReadTimeout, Box::new(150u64));
+    let user_val = user_get_snap
+        .get(&ctx, &Key(b"a1".to_vec()), &[])
+        .await
+        .unwrap();
+    assert_eq!(user_val.value, b"va1");
 }
 
 #[tokio::test]

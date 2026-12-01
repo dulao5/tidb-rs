@@ -832,26 +832,24 @@ fn canon_slow_log_rules_out(op: &str, args: &[Value], out: &mut Value) {
     }
 }
 
-/// Normalizes a valid non-`leader` `tidb_replica_read` enum value (name or ordinal `1..=6`)
-/// to its canonical lowercase name, or `None` if it is `"leader"` (`"0"`) or invalid.
-fn r44_non_leader_replica_read(raw: &str) -> Option<&'static str> {
+/// Normalizes a valid `'learner'` `tidb_replica_read` value (`learner` or ordinal `6`,
+/// case-insensitive) to `"learner"`, or `None` for all supported modes (`0..=5`) and invalid values.
+fn r44_learner_replica_read(raw: &str) -> Option<&'static str> {
     let sv = get_sys_var("tidb_replica_read")?;
     for (i, &v) in sv.possible_values.iter().enumerate() {
         if tidb_base::gostd::equal_fold(raw, v) || raw == i.to_string() {
-            return (v != "leader").then_some(v);
+            return (v == "learner").then_some(v);
         }
     }
     None
 }
 
-fn r44_expected_msg(canonical: &str) -> String {
-    format!(
-        "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='{canonical}' (only 'leader' is supported)'"
-    )
+fn r44_expected_msg(_canonical: &str) -> &'static str {
+    "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='learner' ('learner' is not supported)'"
 }
 
 /// Checks whether a `govec_sessionvars` mismatch is strictly explained by ruling R44:
-/// `tidb_replica_read` non-`leader` values return `1235` (`ErrNotSupportedYet`) at `SysVar::validate`
+/// `tidb_replica_read='learner'` returns `1235` (`ErrNotSupportedYet`) at `SysVar::validate`
 /// time without mutating `SessionVars`.
 fn is_r44_sessionvars_diff(
     op: &str,
@@ -871,7 +869,7 @@ fn is_r44_sessionvars_diff(
             {
                 return false;
             }
-            let Some(canon) = r44_non_leader_replica_read(raw) else {
+            let Some(canon) = r44_learner_replica_read(raw) else {
                 return false;
             };
             let want_out = if kind == "old" {
@@ -889,7 +887,7 @@ fn is_r44_sessionvars_diff(
             if name != "tidb_replica_read" || !rec["err"].is_null() {
                 return false;
             }
-            let Some(canon) = r44_non_leader_replica_read(raw) else {
+            let Some(canon) = r44_learner_replica_read(raw) else {
                 return false;
             };
             out == &json!({"fields": {}, "sys": {}})
@@ -907,7 +905,7 @@ fn is_r44_sessionvars_diff(
                 let name = p[0].as_str().unwrap_or("");
                 let raw = p[1].as_str().unwrap_or("");
                 if name == "tidb_replica_read"
-                    && let Some(canon) = r44_non_leader_replica_read(raw)
+                    && let Some(canon) = r44_learner_replica_read(raw)
                 {
                     matched_any = true;
                     if let Some(errs) = want.get_mut("errs").and_then(Value::as_array_mut) {
@@ -1075,8 +1073,8 @@ fn govec_sessionvars() {
         "{skipped} records skipped as pending, more than the cap {MAX_SKIPPED}"
     );
     assert_eq!(
-        r44_ruled, 35,
-        "{path}: expected exactly 35 records ruled by R44 (tidb_replica_read non-leader)"
+        r44_ruled, 5,
+        "{path}: expected exactly 5 records ruled by R44 (tidb_replica_read='learner')"
     );
     if let Ok(files) = std::env::var("GOVEC_SESSIONVARS_FILES") {
         for f in files.split(',').filter(|f| !f.is_empty()) {

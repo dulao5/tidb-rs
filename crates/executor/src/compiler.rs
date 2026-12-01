@@ -132,6 +132,18 @@ fn planner_optimize(
     Ok((p, names))
 }
 
+/// Warns when `tidb_replica_read = 'closest-replicas'` (or hint) runs without a configured
+/// `labels.zone` (matching Go `pkg/executor/adapter.go:462-465`).
+// glue: Go adapter.go:462-465 missing zone label warning for closest-replicas
+pub(crate) fn warn_missing_closest_zone_label(sctx: &dyn SessionContext) {
+    let replica_read_scope = sctx.get_read_replica_scope();
+    if sctx.get_session_vars().get_replica_read().is_closest_read()
+        && replica_read_scope == tidb_kv::kv::GlobalReplicaScope
+    {
+        tidb_base::log_warn!("tidb can't read closest replicas due to it haven't zone label");
+    }
+}
+
 impl Compiler {
     /// Compile compiles an ast.StmtNode to a physical plan.
     ///
@@ -228,6 +240,7 @@ impl Compiler {
                 return Err((Some(stmt_node), e));
             }
             let is = sctx.get_txn_info_schema();
+            warn_missing_closest_zone_label(sctx);
             // handle the execute statement
             let prepared_obj = match get_prepared_stmt(sctx, node_w.node) {
                 Ok(v) => v,

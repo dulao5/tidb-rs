@@ -169,18 +169,27 @@ impl ExecutorBuilder {
                 return None;
             }
         };
-        if sctx.get_session_vars().is_replica_read_closest_adaptive() {
-            let avg_row_size = match p.get_avg_row_size() {
-                Ok(s) => s,
+        if sctx.get_session_vars().is_replica_read_closest_adaptive()
+            || sctx.get_session_vars().get_replica_read() == kvopt::ReplicaReadClosestAdaptive
+        {
+            match p.get_avg_row_size() {
+                Ok(avg_row_size) => {
+                    snapshot.set_option(
+                        kvopt::ReplicaReadAdjuster,
+                        Box::new(new_replica_read_adjuster(sctx, avg_row_size)),
+                    );
+                }
+                Err(err) if tidb_base::blocked::blocked_by(&err) == Some("D10.5") => {
+                    // D10.5 row-size estimation is not ported for PointGetPlan yet; per
+                    // client-go parity §3.1.4 item 2, when response size cannot be estimated,
+                    // route `closest-adaptive` reads to the leader.
+                    snapshot.set_option(kvopt::ReplicaRead, Box::new(kvopt::ReplicaReadLeader));
+                }
                 Err(err) => {
                     self.err = Some(err);
                     return None;
                 }
-            };
-            snapshot.set_option(
-                kvopt::ReplicaReadAdjuster,
-                Box::new(new_replica_read_adjuster(sctx, avg_row_size)),
-            );
+            }
         }
         if e.runtime_stats().is_some() {
             // `SnapshotRuntimeStats` (client-go): client-rust collects none, the stand-in
@@ -415,6 +424,39 @@ impl PointGetExecutor {
             Vec::new(),
         );
         self.index_usage_reporter = build_index_usage_reporter(sctx, p);
+        self.read_replica_scope = sctx.get_read_replica_scope();
+        if let Some(snapshot) = &self.snapshot {
+            let sess_vars = sctx.get_session_vars();
+            let mut replica_read_type = sess_vars.get_replica_read();
+            if (sess_vars.is_replica_read_closest_adaptive()
+                || replica_read_type == kvopt::ReplicaReadClosestAdaptive)
+                && let Err(err) = p.get_avg_row_size()
+                && tidb_base::blocked::blocked_by(&err) == Some("D10.5")
+            {
+                replica_read_type = kvopt::ReplicaReadLeader;
+            }
+            snapshot.set_option(kvopt::ReplicaRead, Box::new(replica_read_type));
+            snapshot.set_option(
+                kvopt::ReadReplicaScope,
+                Box::new(self.read_replica_scope.clone()),
+            );
+            snapshot.set_option(
+                kvopt::TiKVClientReadTimeout,
+                Box::new(sess_vars.get_tikv_client_read_timeout()),
+            );
+            let labels = if replica_read_type.is_closest_read()
+                && self.read_replica_scope != GlobalTxnScope
+                && !self.read_replica_scope.is_empty()
+            {
+                vec![tikv_client::proto::metapb::StoreLabel {
+                    key: "zone".to_owned(),
+                    value: self.read_replica_scope.clone(),
+                }]
+            } else {
+                Vec::new()
+            };
+            snapshot.set_option(kvopt::MatchStoreLabels, Box::new(labels));
+        }
     }
 
     /// buildVirtualColumnInfo saves virtual column indices and sort them in definition order

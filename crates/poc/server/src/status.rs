@@ -775,7 +775,9 @@ async fn handle_labels(req: Request<Incoming>, info: &StatusInfo) -> Response<Bo
             );
         }
         let labels_for_cfg = merged.clone();
+        let has_zone = labels_for_cfg.get("zone").is_some_and(|v| !v.is_empty());
         tidb_base::config::update_global_config(|c| c.labels = Some(labels_for_cfg));
+        tidb_sessionctx::variable::session_methods::set_enable_adaptive_replica_read(has_zone);
         let labels_json = serde_json::to_string(&merged).unwrap_or_default();
         tidb_base::log_info!("update server labels", "labels" => labels_json.as_str());
     }
@@ -1705,6 +1707,8 @@ pub(crate) mod tests {
     async fn labels_endpoint_enforces_post_validates_json_and_preserves_read_only_role() {
         let _guard = STATUS_SERVER_LOCK.lock().await;
         let prev_cfg = tidb_base::config::get_global_config_arc();
+        let prev_adaptive =
+            tidb_sessionctx::variable::session_methods::is_adaptive_replica_read_enabled();
         tidb_base::config::update_global_config(|c| {
             c.labels = Some(BTreeMap::from([("dc".to_owned(), "east".to_owned())]));
         });
@@ -1779,6 +1783,7 @@ pub(crate) mod tests {
         let _ = tx.send(());
         let _ = handle.await;
         tidb_base::config::store_global_config(prev_cfg);
+        tidb_sessionctx::variable::session_methods::set_enable_adaptive_replica_read(prev_adaptive);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use tidb_memory::sqlkiller::{
     ServerMemoryExceeded,
 };
 use tikv_client::metrics::BackoffType;
-use tikv_client::proto::kvrpcpb;
+use tikv_client::proto::{errorpb, kvrpcpb};
 
 /// ErrTokenLimit is the error that token is up to the limit.
 pub static ErrTokenLimit: LazyLock<Error> =
@@ -160,6 +160,9 @@ pub(crate) fn client_go_error(err: &TiKVError) -> ClientGoError<'_> {
             BackoffType::RegionMiss | BackoffType::RegionScheduling => {
                 ClientGoError::RegionUnavailable
             }
+            BackoffType::RegionNotInitialized => {
+                ClientGoError::Other(tidb_base::errors::errorf("region not Initialized", &[]))
+            }
             BackoffType::ServerBusy => ClientGoError::TiKVServerBusy,
             BackoffType::StaleCommand => ClientGoError::TiKVStaleCommand,
         },
@@ -171,9 +174,12 @@ pub(crate) fn client_go_error(err: &TiKVError) -> ClientGoError<'_> {
             _ => ClientGoError::Other(Error::plain(e.to_string())),
         },
         E::ResolveLockError(_) => ClientGoError::ResolveLockTimeout,
-        E::RegionError(_)
-        | E::MultipleRegionErrors(_)
-        | E::NoCurrentRegions
+        E::RegionError(region_err) => extract_region_err(region_err),
+        E::MultipleRegionErrors(v) => match v.first() {
+            Some(E::RegionError(region_err)) => extract_region_err(region_err),
+            _ => ClientGoError::RegionUnavailable,
+        },
+        E::NoCurrentRegions
         | E::EntryNotFoundInRegionCache
         | E::RegionForKeyNotFound { .. }
         | E::RegionForRangeNotFound { .. }
@@ -221,6 +227,25 @@ fn extract_key_err(key_err: &kvrpcpb::KeyError) -> ClientGoError<'_> {
         "unexpected KeyError: %s",
         &[Arg::from(format!("{key_err:?}"))],
     ))
+}
+
+/// Maps `errorpb::Error` returned without retrying to client-go's error strings / `ErrRegionUnavailable`
+/// (`client-go/internal/locate/region_request.go:1870-1897` for flashback, fallback `ErrRegionUnavailable`).
+// go-l3: ADR-0008 client-go region_request.go FlashbackInProgress / FlashbackNotPrepared
+fn extract_region_err(region_err: &errorpb::Error) -> ClientGoError<'_> {
+    if let Some(fb) = &region_err.flashback_in_progress {
+        return ClientGoError::Other(tidb_base::errors::errorf(
+            "region %d is in flashback progress, FlashbackStartTS is %d",
+            &[Arg::from(fb.region_id), Arg::from(fb.flashback_start_ts)],
+        ));
+    }
+    if let Some(np) = &region_err.flashback_not_prepared {
+        return ClientGoError::Other(tidb_base::errors::errorf(
+            "region %d is not prepared for the flashback",
+            &[Arg::from(np.region_id)],
+        ));
+    }
+    ClientGoError::RegionUnavailable
 }
 
 /// Translates a `SqlKiller` signal interrupted at the store/coprocessor boundary into Go's
@@ -364,6 +389,47 @@ mod tests {
         assert_eq!(
             to_tidb_err(exhausted(BackoffType::RegionMiss)).to_string(),
             "[tikv:9005]Region is unavailable"
+        );
+        assert_eq!(
+            to_tidb_err(exhausted(BackoffType::RegionNotInitialized)).to_string(),
+            "region not Initialized"
+        );
+    }
+
+    #[test]
+    fn flashback_region_errors_match_client_go_messages() {
+        let mk_in_progress = || {
+            tikv_client::Error::RegionError(Box::new(errorpb::Error {
+                flashback_in_progress: Some(errorpb::FlashbackInProgress {
+                    region_id: 22,
+                    flashback_start_ts: 88,
+                }),
+                ..Default::default()
+            }))
+        };
+        let err1 = to_tidb_err(mk_in_progress().into());
+        assert_eq!(
+            err1.to_string(),
+            "region 22 is in flashback progress, FlashbackStartTS is 88"
+        );
+        assert!(!ErrRegionUnavailable.equal(&err1));
+
+        let not_prepared = tikv_client::Error::RegionError(Box::new(errorpb::Error {
+            flashback_not_prepared: Some(errorpb::FlashbackNotPrepared { region_id: 47 }),
+            ..Default::default()
+        }));
+        let err2 = to_tidb_err(not_prepared.into());
+        assert_eq!(
+            err2.to_string(),
+            "region 47 is not prepared for the flashback"
+        );
+        assert!(!ErrRegionUnavailable.equal(&err2));
+
+        let multi = tikv_client::Error::MultipleRegionErrors(vec![mk_in_progress()]);
+        let err3 = to_tidb_err(multi.into());
+        assert_eq!(
+            err3.to_string(),
+            "region 22 is in flashback progress, FlashbackStartTS is 88"
         );
     }
 

@@ -489,9 +489,9 @@ fn is_r38_status_vars_diff(op: &str, args: &[Value], got: &Value, want: &Value) 
 }
 
 /// Checks whether `rec` differs from Go's expectation strictly as ruling R44 specifies:
-/// `SysVar::validate` rejects every valid non-`leader` enum value of `tidb_replica_read`
-/// with `1235` (`ErrNotSupportedYet`) for both `SESSION` and `GLOBAL` scopes while keeping the
-/// normalized enum string and preserving `1231` for invalid values.
+/// `SysVar::validate` rejects `'learner'` (`6`, case-insensitive) of `tidb_replica_read`
+/// with `1235` (`ErrNotSupportedYet`) for both `SESSION` and `GLOBAL` scopes while accepting
+/// all 6 supported modes (`leader` through `closest-adaptive`) and preserving `1231` for invalid values.
 fn is_r44_replica_read_validate_diff(
     op: &str,
     args: &[Value],
@@ -508,12 +508,10 @@ fn is_r44_replica_read_validate_diff(
     let Some(norm) = got_out.get("v").and_then(Value::as_str) else {
         return false;
     };
-    if norm == "leader" {
+    if norm != "learner" {
         return false;
     }
-    let want_msg = format!(
-        "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='{norm}' (only 'leader' is supported)'"
-    );
+    let want_msg = "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='learner' ('learner' is not supported)'";
     got_err.is_some_and(|e| String::from_utf8_lossy(&e.error()) == want_msg)
 }
 
@@ -638,8 +636,8 @@ fn govec_sysvar() {
         "{main_path}: expected exactly 1 record ruled by R38 (Ssl_cipher_list)"
     );
     assert_eq!(
-        r44_ruled, 40,
-        "{main_path}: expected exactly 40 records ruled by R44 (tidb_replica_read non-leader)"
+        r44_ruled, 6,
+        "{main_path}: expected exactly 6 records ruled by R44 (tidb_replica_read='learner')"
     );
     if let Ok(extra) = std::env::var("GOVEC_SYSVAR_FILES") {
         for f in extra.split(',').filter(|f| !f.is_empty()) {
@@ -648,80 +646,93 @@ fn govec_sysvar() {
     }
 }
 
-/// Ruling R44 (Constitution Art. 5 / specs/D07.1-store/spec.md §7.2 D07.1-D2):
-/// `tidb_replica_read` accepts only `leader` (`0`, case-insensitive) and rejects every other
-/// valid Go v8.5.8 enum value (including `learner` and ordinals `1..=6`) at `SysVar::validate`
-/// time with `1235` (`ErrNotSupportedYet`) for both `SESSION` and `GLOBAL` scopes, while keeping
-/// `1231` (`ErrWrongValueForVar`) for invalid values and leaving the session unchanged.
+/// Ruling R44 (Constitution Art. 5 / specs/D07.1-store/client-go-parity.md §3.1.4):
+/// `tidb_replica_read` accepts all 6 supported modes (`leader`, `prefer-leader`, `follower`,
+/// `leader-and-follower`, `closest-replicas`, `closest-adaptive`, ordinals `0..=5`,
+/// case-insensitive) and rejects `'learner'` (`6`) at `SysVar::validate` time with `1235`
+/// (`ErrNotSupportedYet`) for both `SESSION` and `GLOBAL` scopes, while keeping `1231`
+/// (`ErrWrongValueForVar`) for invalid values and leaving the session unchanged.
 #[test]
-fn r44_tidb_replica_read_rejects_non_leader_with_1235() {
+fn r44_tidb_replica_read_rejects_learner_with_1235() {
+    use tidb_kv::option::*;
+
     let sv = get_sys_var("tidb_replica_read").expect("tidb_replica_read registered");
     let mut vars = fresh_vars(&json!({}));
+    vars.stmt_ctx_mut().is_read_only = true;
 
-    // Accepted values: leader / LEADER / 0.
-    for val in ["leader", "LEADER", "Leader", "0"] {
+    // Accepted values: all 6 supported modes (`0..=5`, case-insensitive).
+    for (val, canonical, expected_type) in [
+        ("leader", "leader", ReplicaReadLeader),
+        ("LEADER", "leader", ReplicaReadLeader),
+        ("Leader", "leader", ReplicaReadLeader),
+        ("0", "leader", ReplicaReadLeader),
+        ("prefer-leader", "prefer-leader", ReplicaReadPreferLeader),
+        ("PREFER-LEADER", "prefer-leader", ReplicaReadPreferLeader),
+        ("1", "prefer-leader", ReplicaReadPreferLeader),
+        ("follower", "follower", ReplicaReadFollower),
+        ("FOLLOWER", "follower", ReplicaReadFollower),
+        ("2", "follower", ReplicaReadFollower),
+        (
+            "leader-and-follower",
+            "leader-and-follower",
+            ReplicaReadMixed,
+        ),
+        ("3", "leader-and-follower", ReplicaReadMixed),
+        ("closest-replicas", "closest-replicas", ReplicaReadClosest),
+        ("4", "closest-replicas", ReplicaReadClosest),
+        (
+            "closest-adaptive",
+            "closest-adaptive",
+            ReplicaReadClosestAdaptive,
+        ),
+        ("5", "closest-adaptive", ReplicaReadClosestAdaptive),
+    ] {
         let (norm, res) = sv.validate(&mut vars, val, ScopeSession);
-        assert_eq!(norm, "leader", "session validate({val})");
+        assert_eq!(norm, canonical, "session validate({val})");
         assert!(res.is_ok(), "session validate({val}): {res:?}");
         assert!(
             vars.set_system_var("tidb_replica_read", val).is_ok(),
             "set_system_var({val})"
         );
-        assert_eq!(vars.get_system_var("tidb_replica_read").0, "leader");
-        assert_eq!(vars.get_replica_read(), tidb_kv::option::ReplicaReadLeader);
+        assert_eq!(vars.get_system_var("tidb_replica_read").0, canonical);
+        assert_eq!(vars.get_replica_read(), expected_type);
 
         let (norm_g, res_g) = sv.validate(&mut vars, val, ScopeGlobal);
-        assert_eq!(norm_g, "leader", "global validate({val})");
+        assert_eq!(norm_g, canonical, "global validate({val})");
         assert!(res_g.is_ok(), "global validate({val}): {res_g:?}");
-        // Global SET of 'leader' still hits the read-only node's SET GLOBAL 1235.
+        // Global SET of supported modes still hits the read-only node's SET GLOBAL 1235.
         let g_err = vars
             .set_global_sys_var("tidb_replica_read", val)
             .expect_err("SET GLOBAL rejected on read-only node");
         assert!(
             String::from_utf8_lossy(&g_err.error()).contains("SET GLOBAL on tidb-rs"),
-            "global leader err: {}",
+            "global err ({val}): {}",
             String::from_utf8_lossy(&g_err.error())
         );
     }
 
-    // Valid non-leader enum values (names, mixed case, ordinals 1..=6, including learner) -> 1235.
-    for (input, canonical) in [
-        ("prefer-leader", "prefer-leader"),
-        ("PREFER-LEADER", "prefer-leader"),
-        ("1", "prefer-leader"),
-        ("follower", "follower"),
-        ("FOLLOWER", "follower"),
-        ("2", "follower"),
-        ("leader-and-follower", "leader-and-follower"),
-        ("3", "leader-and-follower"),
-        ("closest-replicas", "closest-replicas"),
-        ("4", "closest-replicas"),
-        ("closest-adaptive", "closest-adaptive"),
-        ("5", "closest-adaptive"),
-        ("learner", "learner"),
-        ("LEARNER", "learner"),
-        ("6", "learner"),
-    ] {
-        let want_msg = format!(
-            "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='{canonical}' (only 'leader' is supported)'"
-        );
+    vars.set_system_var("tidb_replica_read", "leader").unwrap();
+
+    // Only `'learner'` / `'LEARNER'` / `'6'` -> 1235.
+    let want_msg = "[variable:1235]This version of TiDB doesn't yet support 'tidb_replica_read='learner' ('learner' is not supported)'";
+    for input in ["learner", "LEARNER", "Learner", "6"] {
         for scope in [ScopeSession, ScopeGlobal] {
             let (norm, res) = sv.validate(&mut vars, input, scope);
-            assert_eq!(norm, canonical, "validate({input}, {scope:?})");
-            let err = res.expect_err("non-leader must be rejected");
+            assert_eq!(norm, "learner", "validate({input}, {scope:?})");
+            let err = res.expect_err("learner must be rejected");
             assert_eq!(String::from_utf8_lossy(&err.error()), want_msg);
         }
         let s_err = vars
             .set_system_var("tidb_replica_read", input)
-            .expect_err("session set must reject non-leader");
+            .expect_err("session set must reject learner");
         assert_eq!(String::from_utf8_lossy(&s_err.error()), want_msg);
         let g_err = vars
             .set_global_sys_var("tidb_replica_read", input)
-            .expect_err("global set must reject non-leader");
+            .expect_err("global set must reject learner");
         assert_eq!(String::from_utf8_lossy(&g_err.error()), want_msg);
         // Session remains at 'leader' and usable after each rejection.
         assert_eq!(vars.get_system_var("tidb_replica_read").0, "leader");
-        assert_eq!(vars.get_replica_read(), tidb_kv::option::ReplicaReadLeader);
+        assert_eq!(vars.get_replica_read(), ReplicaReadLeader);
     }
 
     // Invalid values still return Go's 1231 (ErrWrongValueForVar), never 1235.

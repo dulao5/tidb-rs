@@ -26,10 +26,10 @@ use super::tikv::{
     Variables,
 };
 
-/// `derr.ToTiDBErr` until D07.1.
+/// `derr.ToTiDBErr` over [`crate::driver::error::to_tidb_err`].
 // glue: client-rust error to TiDB error (D07.1 driver/error)
 fn to_tidb_err(e: tikv_client::Error) -> Error {
-    Error::plain(e.to_string())
+    crate::driver::error::to_tidb_err(e.into())
 }
 
 // glue: RegionVerID conversion between the copr boundary and client-rust
@@ -205,17 +205,24 @@ pub struct ClientRustHelper(CopSender);
 impl ClientHelper for ClientRustHelper {
     type Backoffer = ClientRustBackoffer;
 
-    // glue: ClientHelper.SendReqCtx over client-rust CopSender::send
+    // glue: ClientHelper.SendReqCtx over client-rust CopSender::send_with_options
     async fn send_req_ctx(
         &self,
         bo: &mut ClientRustBackoffer,
         req: coprocessor::Request,
         region: RegionVerID,
         timeout: Duration,
+        replica_read: tikv_client::ReplicaRead,
     ) -> Result<(coprocessor::Response, Option<RPCContext>, String), Error> {
         let ver = to_rust_ver(region);
         let kill_cancel = bo.kill_cancel.clone();
-        let fut = self.0.send(&mut bo.bo, &ver, req, timeout);
+        let fut = self.0.send_with_options(
+            &mut bo.bo,
+            &ver,
+            req,
+            timeout,
+            tikv_client::CopSendOptions::new().replica_read(replica_read),
+        );
         let r = run_with_cancel(kill_cancel.as_ref(), fut).await?;
         let ctx = r.rpc_ctx.map(from_rust_ctx);
         let addr = ctx.as_ref().map(|c| c.addr.clone()).unwrap_or_default();
