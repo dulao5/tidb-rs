@@ -551,4 +551,21 @@ mod tests {
             "expected real conn id, got: {bound_8176}"
         );
     }
+
+    #[test]
+    fn pd_rpc_backoff_exhausted_maps_to_9001_clean_message() {
+        let err = to_tidb_err(
+            tikv_client::Error::BackoffExhausted {
+                kind: BackoffType::PdRpc,
+                last: Box::new(tikv_client::Error::PdClientError(
+                    "failed to connect to PD endpoints [http://127.0.0.1:2379]".to_owned(),
+                )),
+            }
+            .into(),
+        );
+        assert!(ErrPDServerTimeout.equal(&err));
+        let rendered = err.to_string();
+        assert_eq!(rendered, "[tikv:9001]PD server timeout: ");
+        assert!(!rendered.contains(".rs:") && !rendered.contains("Member {"));
+    }
 }
