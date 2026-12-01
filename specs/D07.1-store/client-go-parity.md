@@ -37,20 +37,51 @@
 | client-go（Go 行为） | client-rust 现状 | 缺口 | 影响 | 优先级 |
 |---|---|---|---|---|
 | B 树加按版本、按 id 的映射（`G/region_cache.go:79`、`:540`） | `BTreeMap` 加 HashMap，一把 tokio `RwLock`（`R/region_cache.rs:29-61`、`:184`）；按 key 的并发加载不去重（按 id 的有 `on_my_way_id`，`:100-171`） | 冷启动或热点 region 刚失效时，同一 region 被并发地向 PD 请求多次 | 性能 | P2 |
-| 范围查询一次 PD 调用批量加载多个 region（`BatchLoadRegionsWithKeyRanges`，`G/region_cache.go:1876`） | 每个 region 一次 PD 调用，串行（`R/pd/client.rs:126-151`） | 无批量加载 | 性能：大表第一次扫描的拆分延迟高 | P1 |
-| 缓存的 region 有 600 s（加最多 60 s 抖动）的空闲过期（`G/region_cache.go:141-187`、`checkRegionCacheTTL` `:453`），后台每秒回收 50 个（`:2814`） | 没有过期：`// TODO: does it need TTL?`（`R/region_cache.rs:32`） | 只在出错时失效 | 运维：内存只增不减；leader 迁走后要靠一次失败的请求才发现 | P1 |
-| EpochNotMatch：TiKV 落后时 BoRegionMiss 退避；否则直接用错误里的 `CurrentRegions` 更新缓存，不访问 PD（`G/region_cache.go:2636-2700`） | 同样判断"落后"；否则一律失效、退避、再从 PD 加载（`R/request/plan.rs:1023-1057`） | 不用 `CurrentRegions` | 性能：region 频繁分裂时，每次分裂都多一次退避和一次 PD 调用 | P1 |
+| 范围查询一次 PD 调用批量加载多个 region（`BatchLoadRegionsWithKeyRanges`，`G/region_cache.go:1876`） | **已实现（`client-rust#45/#46` + A5）**：`RegionCache::batch_locate_key_ranges` + `PdClient::batch_locate_key_ranges` 经 `BatchScanRegions` 一次加载多 region（PD 不支持时自动回退 `ScanRegions` 并打 `WARN`，缺口/无 leader/瞬态错误走 `BackoffType::PdRpc` 预算退避）；`tidb-store` 的 `ClientRustStore::batch_locate_key_ranges` 经 `CopSender::locate_key_ranges` 接入 `build_cop_tasks` | 已消除（仅保留 `tidb_store::copr` 不持 bucket 的 P2 差异） | `16` region 冷表范围扫实测 **1 次 `batch_scan_regions`**、**0 次 `pd_get_region`** | **已实现**（`client-rust#45/#46` + A5） |
+| 缓存的 region 有 600 s（加最多 60 s 抖动）的空闲过期（`G/region_cache.go:141-187`、`checkRegionCacheTTL` `:453`），后台每秒回收 50 个（`:2814`） | **已实现（`client-rust#44/#46` + A5）**：`RegionCache` 默认启用 `600 s + 60 s` 抖动空闲 TTL 与每秒最多 `50` 个条目的后台 GC；`client-rust#46` 补齐 `needExpireAfterTTL`（store epoch 跃升、Tombstone 或 liveness 非 `Reachable` 时冻结滑动续期以便 GC 回收） | 无 | 长跑内存受控；失活或切换 store 的缓存条目可在 TTL 后自动淘汰 | **已实现**（`client-rust#44/#46` + A5） |
+| EpochNotMatch：TiKV 落后时 BoRegionMiss 退避；否则直接用错误里的 `CurrentRegions` 更新缓存，不访问 PD（`G/region_cache.go:2636-2700`） | **已实现（`client-rust#42` + A5）**：`Get` / `BatchGet` / `KVScanner` 与 `CopSender` 遇到非落后的 `EpochNotMatch` 时直接用 `current_regions` 原地更新 `RegionCache`（清理重叠旧范围、不回 PD）；KV 路径 `0` `bo_regionMiss`、`0` `pd_get_region`（`CopIterator` 外层按 Go `pkg/store/copr/coprocessor.go:1556` 保留 `1` 次 `BoRegionMiss` 后经 `batch_scan_regions` 重算 task，仍 `0` `pd_get_region`） | 无 | 分裂/合并期间省去回 PD `get_region`；`Phase A2` 暖分裂点查实测 `epoch_not_match=1`、`bo_regionMiss=0`、`pd_get_region=0` | **已实现**（`client-rust#42` + A5） |
 | NotLeader 带 leader 提示：切换并立即重试；提示的 peer 不在 region 里则失效（`G/region_cache.go:1924-1953`） | 更新 leader 并立即重试（`R/request/plan.rs:959-970`）；不检查 peer 是否属于 region（`R/region_cache.rs:225-238`） | 少一个检查 | TiKV 会拒绝错误的目标，正确性不受影响；多一次重试 | P2 |
 | NotLeader 不带提示：BoRegionScheduling 退避后换一个 peer（`G/replica_selector.go:481-484`） | 失效 region，退避（`R/request/plan.rs:971-977`） | 每次选举都回 PD | 性能：选举期间 PD 负载 | P2 |
-| StaleCommand：不退避、不失效，换下一个 peer（`client-go/internal/locate/region_request.go:1969-1981`） | 失效加退避（`R/request/plan.rs:987`） | 多一次 PD 调用 | 性能 | P2 |
+| StaleCommand：不退避、不失效，换下一个 peer（`client-go/internal/locate/region_request.go:1969-1981`） | **`CopSender` 已对齐（`client-rust#44`）**：`CopSender` 遇到 `StaleCommand` 原地 `selector.on_stale_command()`（`0` 退避、`0` 失效缓存）；`Get`/`BatchGet` 在 `R/request/plan.rs:1775-1779` 走 `retry_on_region_error` 保留 `BoStaleCmd` 退避、同样**不失效缓存** | `Get`/`BatchGet` 无 selector 内置 `on_stale_command` 分支（仍不失效缓存） | 实测 Phase B 期间 `stale_command=29` 仅触发 `1` 次 `bo_staleCommand`（`0` 次缓存失效），对照 `#42` 基线（`30` 次均失效）显著收敛 | **已实现**（`client-rust#44` + A5；`plan.rs` 次要退避为 P2） |
 | KeyNotInRegion：失效 region，不退避（`region_request.go:1910-1914`） | 落入兜底分支：失效 region **和 store**、丢弃 gRPC 连接、退避（`R/request/plan.rs:1006-1016`） | 不必要地丢掉 store 和连接 | 性能、运维 | P1 |
 | ReadIndexNotReady、ProposalInMergingMode、RegionNotInitialized：退避后重试同一 peer（`region_request.go:2013-2051`） | 兜底分支（同上） | 分裂、合并期间反复重建连接 | 性能、运维 | P1 |
 | MaxTimestampNotSynced：BoMaxTsNotSynced 退避后重试（`region_request.go:2003-2010`） | 立即失败（`R/request/plan.rs:1004`） | 不重试 | 无：TiKV 只在 prewrite（写路径）返回这个错误，tidb-rs 只读 | P2 |
 | FlashbackInProgress / NotPrepared：立即失败（`region_request.go:1870-1897`） | 兜底分支，重试到预算用完 | 失败得慢 | 小 | P2 |
 | region bucket：加载（`G/region_cache.go:2134`）、`LocateBucket`（`:1197`）、`UpdateBucketsIfNeeded`（`:2771`），用于按 bucket 拆 cop 任务 | 无 | cop 任务不能按 bucket 拆 | 性能：大 region 上并行度低（D07.2） | P2 |
-| store 后台维护：定期重新解析 store 地址、标签（`client-go/internal/locate/store_cache.go:485-534`）；每 10 s 刷新 store 列表（`G/region_cache.go:785`） | 无，只在出错时丢弃并按需重新加载（`R/request/plan.rs:500`、`:982`） | store 地址变化要等一次失败才更新 | 运维：k8s 中 TiKV pod 重新调度后，第一批请求失败或变慢 | P1 |
+| store 后台维护：定期重新解析 store 地址、标签（`client-go/internal/locate/store_cache.go:485-534`）；每 10 s 刷新 store 列表（`G/region_cache.go:785`） | **已实现（`client-rust#46` + A5）**：`RegionCache` 每 `10 s` 后台调用 `get_all_stores` 刷新地址、标签、Tombstone 与 store epoch 快照（缺失的非 Tombstone store 再以 `get_store` 复核并淘汰旧 gRPC 连接、冻结 `needExpireAfterTTL`），由 `with_liveness_runtime` / Tokio runtime 启停 | 无 | `Phase C` 实测 `pd-ctl store label` 更新 follower `zone` 后 **`9.25 s`** 即自动生效，`closest-replicas` 读 `10/10` 切至 follower | **已实现**（`client-rust#46` + A5） |
 | store 存活状态（reachable / unreachable / unknown）与健康检查循环（`store_cache.go:603-686`） | 已实现（`R/store/liveness.rs`）：连接级失败后用 gRPC health check（1 s 超时）判定，不可达的 store 后台每 1 s 探测直到恢复；`RetryableMultiRegion`、cop（`handle_task_once`）和 scanner（`fetch_remote_page`）选目标时都跳过不可达的 store（cop / scanner 经 `liveness_target`）。差异：cop / scanner 没有每个请求自己的 selector 状态，NotLeader 提示指向不可达 store 时先退避再重试；没有 forwarding | 无（leader 读；replica read 另行处理，§3.1） | 性能、可用性：每个新请求都要先等一次对宕机 store 的连接超时。**实测（`82fd763` 的 kill_tikv）**：tidb-rs 有 2 次读在约 20 s 时用完预算报错，Go 0 次。诊断（Go 慢日志，那两条 27.8 s 的语句）表明主因**不是**存活状态，而是预算只有 Go 的一半：Go 的退避共 27.6 s、38.2 s，其中 tikvRPC 只占 0.6 s，见 P0-1 一行的 backoff weight。存活状态在 Go 里只省掉了对死 store 的 tikvRPC 退避（每条语句不到 1 s） | 已完成（client-rust #19、#20） |
 | — | `read_through_region_by_id` 在 PD 调用失败时提前返回，留下 `on_my_way_id` 条目，之后的调用方会一直等（`R/region_cache.rs:150-160`、`:116-118`） | client-rust 自身的缺陷（依据代码推断，未复现） | 正确性：挂起。唯一调用方是 raw client 的 `store_for_id`（`R/raw/client.rs:821`），不在事务读路径上 | P2，但改动小，与 P0-1 一起修（§9） |
+
+### 2.1 A5 真实 3-TiKV 分裂 / 迁移 / 合并验收实测（Go TiDB v8.5.8 对照）
+
+在独立 **3-TiKV (`v8.5.8-tidbrs.2`) + 1 PD + 1 Go TiDB v8.5.8** 集群上，使用 `--profile release-checked` 构建的 `tidb-rs`（`tikv-client` 升至 `dulao5/client-rust` `6fbc0d5ba117dd7d81bee75e1b62c6d6e665b47b`，含 `#42` / `#44` / `#45` / `#46`，启用 `--protocol-engine=server` 与 `--new-stack=fallback` / `strict`）完成三阶段实测验收：
+
+1. **Phase A（冷缓存批量扫 + strict/fallback SQL 对等 + 暖分裂直接更新）**：
+   - `a5_e2e.t_cold`（2,000 行，16 个 3 副本 region）上，`PointGet`、`RangeScan`（主键/多列）、`CopAgg` 在 Go、`tidb-rs` `fallback` 与 `strict`（`new_routes={'ok': 4}`）四类查询结果 100% 一致。
+   - 冷缓存下 `fallback` 执行全表聚合与范围扫：`pd_batch_scan_regions = 1`（`rc_batch_scan_regions_ok = 1`）、**`pd_get_region = 0`**、`rpc_cop = 32`、`bo_regionMiss = 0`——1 次 `BatchScanRegions` 装填全部 16 个 region；`strict` 先跑 1 次点查（`pd_get_region = 1`），随后的范围扫用 **`1` 次 `pd_batch_scan_regions`** 加载其余 15 个 region。
+   - Phase A2 暖缓存后执行 `SPLIT TABLE a5_e2e.t_cold BY (1550)`：`tidb-rs` `PointGet`（`id=1555`）命中 `epoch_not_match=1`，直接由 `current_regions` 更新缓存，**`bo_regionMiss = 0`、`pd_get_region = 0`**；紧随其后的 `CopAgg`（`1450..1650`）零错误直达新 region。
+2. **Phase B（匹配并发下的连续 Split + Leader Transfer + Merge，`30.00 s`）**：
+   - 在两侧均开 **6 个匹配并发读线程**（`2 PointGet + 2 RangeScan + 2 CopAgg`）持续校验每行/聚合结果期间，通过 `SPLIT TABLE BY` 完成两轮 **16 处分裂**（`8 → 16 → 24` regions）、`pd-ctl operator add transfer-leader` 3 轮跨 3 store 切主（`72 / 72` 受理）、`pd-ctl operator add merge-region` 多波次合并（确认 **22 次合并**，终态 `2` regions）。
+
+| 指标 | Go TiDB v8.5.8 (A5 同场) | `tidb-rs` A5 (`6fbc0d5`) | `#42` 基线 (`tidb-rs` / Go) | 说明 |
+|---|---:|---:|---:|---|
+| 总查询 / 错误 / 错结果 | `30,617` / **`0`** / **`0`** | `30,362` / **`0`** / **`0`** | `22,820` / `0` / `0`（Go `24,917`） | 两侧全表 2,000 行 SHA-256 完全一致 |
+| 延迟 `p99` / `max` (ms) | `36.87` / `66.65` | `36.68` / `72.99` | — | 全形状延迟曲线对齐 Go |
+| `Cop` / `Get` RPC 数 | `124,908` / `14,854` | `123,134` / `14,768` | `168,034` / `10,778`（Go `81,875` / `10,634`） | 本次 `Cop` 并发完全匹配（`0.986×`） |
+| `bo_regionMiss` 次数 / 总耗时 | `142` / `0.504 s` | **`120`** / **`0.336 s`** | `88 (0.182 s)` / `42 (0.090 s)` | A5 由 `#42` 基线 `2.1×` Go 收敛至 **`0.85×` Go** |
+| `pd_get_region` | `21` | **`15`** | `49` / `6` | 由 `#42` 基线 `8.2×` Go 降至 **`0.71×` Go** |
+| `pd_batch_scan_regions` / `pd_scan_regions` | `41` / `15` | **`36`** / `0` | `0` / `0` | `#45` 批量范围加载接管 Cop task 重建 |
+| `epoch_not_match` | `61` | `63` | `30` / `31` | 与分裂/合并冲击量一致 |
+| `region_not_found` | `54` | `71` | `27` / `21` | 合并源 region 失效重定位 |
+| `not_leader` | `161` | `45` | `25` / `141` | 见下方剩余差异分析 |
+| `read_index_not_ready` / `bo_regionScheduling` | `41` / `80` | `39` / `79` | `8` / `27` vs `4` / `27` | 调度期重试行为完全 1:1 |
+| `stale_command` / `bo_staleCommand` | `35` / `0` | `29` / **`1`** | `30` / —（均失效重试） | `#44` `CopSender` 0 退避/0 失效生效 |
+
+   - **缺口收敛与剩余差异定量解释**：
+     - **`pd_get_region` 与 `bo_regionMiss` 缺口已收敛闭合**：在 `#42` 基线时 `tidb-rs` 没有 `BatchLoadRegionsWithKeyRanges` 且 `StaleCommand` 每次都失效缓存+退避，导致 `pd_get_region`（`49` vs Go `6`）与 `bo_regionMiss`（`88` vs Go `42`）均偏高。接入 `#44` + `#45` 后，`build_cop_tasks` 改用 `batch_scan_regions`（`36` vs Go `41`），在完全匹配的 `Cop` 并发（`123,134` vs `124,908`）下 `pd_get_region` 降至 `15`（Go `21`），`bo_regionMiss` 降至 `120` / `0.336 s`（Go `142` / `0.504 s`）。
+     - **A5 两侧仍存在的细微计数差异来源**：(1) 并发 `merge-region` + `transfer-leader` 下的竞争到达时序不同，使被合掉旧 region 与新切主 peer 上的错误在 `region_not_found`（`71` vs `54`）和 `not_leader`（`45` vs `161`）间此消彼长；(2) 剩余 `120` 次 `bo_regionMiss` 主要来自 `71` 次合并期 `region_not_found`（必须失效缓存回 PD 重新定位）以及 `CopIterator`（`crates/store/src/copr/coprocessor.rs:2291`）对齐 Go `pkg/store/copr/coprocessor.go:1556` 在遇到 region 错误后显式退避 1 次 `BoRegionMiss` 再重拆 task；(3) Go 侧在部分单范围/重试路径下会退用 `pd_scan_regions`（`15` 次）并伴随 `bo_pdRPC=16`，而 `tidb-rs` 全程走 `batch_scan_regions`（`36`）+ `pd_get_region`（`15`）；(4) `tidb-rs` `stale_command=29` 中仅触发 **`1` 次 `bo_staleCommand`**：其中 `CopSender` 已实现 0 退避/0 失效（`R/transaction/copr_sender.rs:752`），该 `1` 次来自 `Get`（`R/request/plan.rs:1775`）对无 selector 的回退仍走 `BoStaleCmd`（同样 0 失效）。
+3. **Phase C（store 10 s 后台刷新实测）**：
+   - 启动挂载 `labels.zone = "nora_a5_zone"` 的 `tidb-rs` 并设 `tidb_replica_read = 'closest-replicas'`：初始 store 无标签时 `30/30` 点查全发往 leader store `1`（follower store `2` 为 `0`）；随后经 `pd-ctl store label 2 zone=nora_a5_zone nora_test=v1` 动态打标，后台 `10 s` 刷新循环在 **`9.25 s`** 内自动拉取更新（`get_all_stores += 2`）并将后续点查 `10/10` 切往 follower store `2`（leader `0`）。全程日志 **0 PANIC / FATAL / ERROR**。
 
 ## 3. 副本选择与故障切换
 

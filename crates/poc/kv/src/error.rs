@@ -52,16 +52,16 @@ impl From<tikv_client::Error> for Error {
         let kind: fn(Box<E>) -> Error = match &e {
             // A read's retry budget ran out (client-rust#13): classified by the kind of error it
             // slept on longest, as TiDB maps client-go's `longestSleepCfg` error (tikvRPC →
-            // 9002 ErrTiKVServerTimeout, regionMiss / regionScheduling → 9005
-            // ErrRegionUnavailable, staleCommand → 9010, txnLockFast / txnNotFound → 9004
-            // ErrResolveLockTimeout).
+            // 9002 ErrTiKVServerTimeout, pdRPC → 9001 ErrPDServerTimeout, regionMiss /
+            // regionScheduling → 9005 ErrRegionUnavailable, staleCommand → 9010, txnLockFast /
+            // txnNotFound → 9004 ErrResolveLockTimeout).
             E::BackoffExhausted { kind, .. } => {
                 use tikv_client::metrics::BackoffType as B;
                 match kind {
                     B::RegionMiss | B::RegionScheduling | B::StaleCommand => {
                         Error::RegionUnavailable
                     }
-                    B::RegionNotInitialized => {
+                    B::RegionNotInitialized | B::PdRpc => {
                         return Error::Driver(Box::new(tidb_store::driver::error::to_tidb_err(
                             e.into(),
                         )));
@@ -133,6 +133,12 @@ mod tests {
         assert_eq!(
             rni.as_tidb_error().unwrap().to_string(),
             "region not Initialized"
+        );
+        let pd_rpc = Error::from(exhausted(B::PdRpc));
+        assert_eq!(pd_rpc.as_tidb_error().unwrap().code(), 9001);
+        assert_eq!(
+            pd_rpc.as_tidb_error().unwrap().to_string(),
+            "[tikv:9001]PD server timeout: "
         );
     }
 

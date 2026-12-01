@@ -115,6 +115,8 @@ pub(crate) enum ClientGoError<'a> {
     Retryable(&'a str),
     /// `tikverr.ErrTiKVServerTimeout` (a `tikvRPC` budget ran out).
     TiKVServerTimeout,
+    /// `tikverr.ErrPDServerTimeout` (a `pdRPC` budget ran out).
+    PDServerTimeout,
     /// `tikverr.ErrTiKVServerBusy` (a `tikvServerBusy` budget ran out).
     TiKVServerBusy,
     /// `tikverr.ErrTiKVStaleCommand`.
@@ -154,6 +156,7 @@ pub(crate) fn client_go_error(err: &TiKVError) -> ClientGoError<'_> {
     match e {
         E::BackoffExhausted { kind, .. } => match kind {
             BackoffType::TikvRpc => ClientGoError::TiKVServerTimeout,
+            BackoffType::PdRpc => ClientGoError::PDServerTimeout,
             BackoffType::TikvLockFast | BackoffType::TxnNotFound => {
                 ClientGoError::ResolveLockTimeout
             }
@@ -307,8 +310,13 @@ pub fn to_tidb_err(err: TiKVError) -> Error {
         return ErrTiKVServerTimeout.clone();
     }
 
-    // *tikverr.ErrPDServerTimeout is returned as TiKVError::Plain by SafePointCache::check_visibility;
-    // client-rust's PD errors keep their message.
+    if matches!(e, ClientGoError::PDServerTimeout) {
+        return ErrPDServerTimeout.gen_with_stack_by_args(vec![Arg::from("")]);
+    }
+
+    // *tikverr.ErrPDServerTimeout is also returned as TiKVError::Plain by
+    // SafePointCache::check_visibility; non-backoff PD errors from client-rust keep their
+    // message.
     // tikverr.ErrTiFlashServerTimeout: TiFlash is DEF.MPP.
     // tikverr.ErrQueryInterruptedWithSignal{...}: client-rust has no SQL killer hook (KILL
     // stops a read by dropping its future, N3).
@@ -376,6 +384,7 @@ mod tests {
     fn spent_budgets() {
         for (kind, code) in [
             (BackoffType::TikvRpc, errno::ErrTiKVServerTimeout),
+            (BackoffType::PdRpc, errno::ErrPDServerTimeout),
             (BackoffType::TikvLockFast, errno::ErrResolveLockTimeout),
             (BackoffType::TxnNotFound, errno::ErrResolveLockTimeout),
             (BackoffType::RegionMiss, errno::ErrRegionUnavailable),
@@ -386,6 +395,10 @@ mod tests {
             let e = to_tidb_err(exhausted(kind));
             assert_eq!(e.code(), code as isize, "{kind:?}");
         }
+        assert_eq!(
+            to_tidb_err(exhausted(BackoffType::PdRpc)).to_string(),
+            "[tikv:9001]PD server timeout: "
+        );
         assert_eq!(
             to_tidb_err(exhausted(BackoffType::RegionMiss)).to_string(),
             "[tikv:9005]Region is unavailable"

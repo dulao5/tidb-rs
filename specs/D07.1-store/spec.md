@@ -337,7 +337,7 @@ tidb-rs 是只读节点（宪章 §4.3），Rust 的 `kv.Transaction` 没有 `Se
 
 | 场景 / 底层错误 | `tidb-rs` 映射错误 | MySQL 错误码 / 行为 | 说明与对照依据 |
 |---|---|---|---|
-| `BackoffExhausted`（各退避类型） | 对应 `ErrTiKVServerTimeout` / `ErrTiKVServerBusy` / `ErrTiKVStaleCommand` / `ErrResolveLockTimeout` (9005/9001等) / `ErrRegionUnavailable` (9005) | 同 client-go `longestSleepCfg` | `crates/store/src/driver/error.rs:155-169` |
+| `BackoffExhausted`（各退避类型） | 对应 `ErrTiKVServerTimeout` (9002) / `ErrPDServerTimeout` (9001) / `ErrTiKVServerBusy` (9003) / `ErrTiKVStaleCommand` (9010) / `ErrResolveLockTimeout` (9004) / `ErrRegionUnavailable` (9005) | 同 client-go `longestSleepCfg` | `crates/store/src/driver/error.rs:155-169` |
 | `SafePointCache::check_visibility` 超期 / 过旧 | `ErrPDServerTimeout` / `ErrGCTooEarly` | **`9001`** / **`9006`** | 扩充至 `TikvSnapshot::{iter, iter_reverse}` 每页 RPC 返回后强制执行 |
 | `KeyError.conflict` / `KeyError.retryable` | `ErrWriteConflict` / `ErrTxnRetryable` | **`9007`** / TiKV retryable | `extract_key_err`（含 `Scanner::next`、`Get`、`BatchGet`、`Commit`） |
 | `KillSignal`（查询中断/超时/内存/Runaway） | `ErrQueryInterrupted` / `ErrMaxExecTimeExceeded` / `ErrMemoryExceedForQuery` / `ErrMemoryExceedForInstance` / `ErrResourceGroupQueryRunawayInterrupted` | **`1317`** / **`3024`** / **`8175`** / **`8176`** / **`8253`** | `ctx.kill_cancel` 中断扫描页拉取；带真实 `[conn=<id>]` |
