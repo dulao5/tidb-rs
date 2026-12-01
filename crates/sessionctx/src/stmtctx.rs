@@ -5,10 +5,10 @@
 //! counters, the plan cache tracker and range fallback handler, the statement cache, the
 //! push-down flags and the stale TSO provider.
 //!
-//! Not in part 1 (registered as govec exemptions with the block they wait for): the SQL
-//! and plan digests (`parser.Digest`), the resource group tagger, the memory / disk trackers
-//! of the statement, the used-stats info (statistics, D11), the logical-plan build state (model.TableInfo keyed maps, intset),
-//! the DistSQL context cache and the statement label (ast).
+//! Not yet ported (registered as govec exemptions with the block they wait for): the SQL
+//! and plan digests (`parser.Digest`), the resource group tagger, the logical-plan build
+//! state (model.TableInfo keyed maps, intset), and the statement label (ast).
+//! `UsedStatsInfo` / `UsedStatsInfoForTable` (P1-1, VS2-05) are ported in this file.
 //!
 //! Mapping:
 //! - In Go the statement context is itself the `WarnAppender` of its `types.Context`,
@@ -24,7 +24,8 @@
 #![allow(non_upper_case_globals)]
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
@@ -47,7 +48,7 @@ use crate::errctx;
 use tidb_kv::copr::{ResourceGroupTagBuilder, new_resource_group_tag_builder};
 use tidb_memory::action::LogOnExceed;
 use tidb_memory::tracker::{Tracker, init_tracker};
-use tidb_model::TableItemID;
+use tidb_model::{TableInfo, TableItemID};
 
 static TASK_ID_ALLOC: AtomicU64 = AtomicU64::new(0);
 
@@ -520,6 +521,8 @@ pub struct StatementContext {
     pub mem_tracker: Option<Arc<Tracker>>,
     /// DiskTracker is used to track the disk usage of the statement.
     pub disk_tracker: Option<Arc<Tracker>>,
+    /// UsedStatsInfo records the stats used during the query (physical table id -> UsedStatsInfoForTable).
+    used_stats_info: OnceLock<Arc<UsedStatsInfo>>,
 }
 
 impl std::fmt::Debug for StatementContext {
@@ -661,6 +664,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         for_share_lock_enabled_by_noop: false,
         mem_tracker: None,
         disk_tracker: None,
+        used_stats_info: OnceLock::new(),
     }
 }
 
@@ -1463,6 +1467,224 @@ impl StatementContext {
     // glue: planNormalized of GetPlanDigest without the digest
     pub fn plan_normalized(&self) -> &str {
         &self.plan_normalized
+    }
+
+    /// GetUsedStatsInfo returns the map for recording the used stats during query.
+    /// If initIfNil is true, it will initialize it when this map is nil.
+    // go: StatementContext.GetUsedStatsInfo L1
+    pub fn get_used_stats_info(&self, init_if_nil: bool) -> Option<Arc<UsedStatsInfo>> {
+        if init_if_nil {
+            return Some(Arc::clone(
+                self.used_stats_info
+                    .get_or_init(|| Arc::new(UsedStatsInfo::default())),
+            ));
+        }
+        self.used_stats_info.get().cloned()
+    }
+
+    /// RecordedStatsLoadStatusCnt returns the total number of recorded column/index stats status, which is not full loaded.
+    // go: StatementContext.RecordedStatsLoadStatusCnt L1
+    pub fn recorded_stats_load_status_cnt(&self) -> usize {
+        let Some(all_status) = self.get_used_stats_info(false) else {
+            return 0;
+        };
+        let mut cnt = 0;
+        for status in all_status.values() {
+            cnt += lock(&status).recorded_col_idx_count();
+        }
+        cnt
+    }
+}
+
+/// UsedStatsInfoForTable records stats that are used during query and their information.
+#[derive(Default)]
+pub struct UsedStatsInfoForTable {
+    /// Table (and optional partition/global) name.
+    pub name: String,
+    /// Table metadata for resolving column/index names by ID.
+    pub tbl_info: Option<Arc<TableInfo>>,
+    /// Statistics version (`0` == `PseudoVersion`).
+    pub version: u64,
+    /// Realtime row count.
+    pub realtime_count: i64,
+    /// Modify count.
+    pub modify_count: i64,
+    /// Un-FullLoad column stats statuses keyed by column ID.
+    pub column_stats_load_status: BTreeMap<i64, String>,
+    /// Un-FullLoad index stats statuses keyed by index ID.
+    pub index_stats_load_status: BTreeMap<i64, String>,
+    /// Type-erased `statistics.ColAndIdxExistenceMap` (Go `any`).
+    pub col_and_idx_status: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for UsedStatsInfoForTable {
+    // glue: Debug for a struct holding Arc<dyn Any>
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsedStatsInfoForTable")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("realtime_count", &self.realtime_count)
+            .field("modify_count", &self.modify_count)
+            .field("column_stats_load_status", &self.column_stats_load_status)
+            .field("index_stats_load_status", &self.index_stats_load_status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UsedStatsInfoForTable {
+    /// FormatForExplain format the content in the format expected to be printed in the execution plan.
+    /// case 1: if stats version is 0, print stats:pseudo.
+    /// case 2: if stats version is not 0, and there are column/index stats that are not full loaded,
+    /// print stats:partial, then print status of 3 column/index status at most. For the rest, only
+    /// the count will be printed, in the format like (more: 1 onlyCmsEvicted, 2 onlyHistRemained).
+    // go: UsedStatsInfoForTable.FormatForExplain L1
+    pub fn format_for_explain(&self) -> String {
+        // statistics.PseudoVersion == 0
+        if self.version == 0 {
+            return "stats:pseudo".to_string();
+        }
+        if self.column_stats_load_status.len() + self.index_stats_load_status.len() == 0 {
+            return String::new();
+        }
+        let mut b = String::from("stats:partial");
+        let mut output_nums_left: isize = 3;
+        let mut status_cnt: BTreeMap<String, u64> = BTreeMap::new();
+        let mut strs = Vec::new();
+        strs.extend(self.collect_from_col_or_idx_status(
+            false,
+            Some(&mut output_nums_left),
+            Some(&mut status_cnt),
+        ));
+        strs.extend(self.collect_from_col_or_idx_status(
+            true,
+            Some(&mut output_nums_left),
+            Some(&mut status_cnt),
+        ));
+        b.push('[');
+        b.push_str(&strs.join(", "));
+        if !status_cnt.is_empty() {
+            b.push_str("...(more: ");
+            let mut cnt_strs = Vec::with_capacity(status_cnt.len());
+            for (key, cnt) in &status_cnt {
+                cnt_strs.push(format!("{cnt} {key}"));
+            }
+            b.push_str(&cnt_strs.join(", "));
+            b.push(')');
+        }
+        b.push(']');
+        b
+    }
+
+    /// WriteToSlowLog format the content in the format expected to be printed to the slow log, then write to w.
+    /// The format is table name partition name:version[realtime row count;modify count][index load status][column load status].
+    // go: UsedStatsInfoForTable.WriteToSlowLog L1
+    pub fn write_to_slow_log<W: Write>(&self, w: &mut W) {
+        let ver = if self.version != 0 {
+            self.version.to_string()
+        } else {
+            "pseudo".to_string()
+        };
+        let _ = write!(
+            w,
+            "{}:{}[{};{}]",
+            self.name, ver, self.realtime_count, self.modify_count
+        );
+        if ver == "pseudo" {
+            return;
+        }
+        if self.column_stats_load_status.len() + self.index_stats_load_status.len() > 0 {
+            let _ = write!(
+                w,
+                "[{}][{}]",
+                self.collect_from_col_or_idx_status(false, None, None)
+                    .join(","),
+                self.collect_from_col_or_idx_status(true, None, None)
+                    .join(","),
+            );
+        }
+    }
+
+    /// collectFromColOrIdxStatus prints the status of column or index stats to a slice
+    /// of the string in the format of "col/idx name:status".
+    /// If outputNumsLeft is not nil, this function will output outputNumsLeft column/index
+    /// status at most, the rest will be counted in statusCnt, which is a map of status->count.
+    // go: UsedStatsInfoForTable.collectFromColOrIdxStatus L1
+    fn collect_from_col_or_idx_status(
+        &self,
+        for_column: bool,
+        mut output_nums_left: Option<&mut isize>,
+        mut status_cnt: Option<&mut BTreeMap<String, u64>>,
+    ) -> Vec<String> {
+        let status = if for_column {
+            &self.column_stats_load_status
+        } else {
+            &self.index_stats_load_status
+        };
+        let mut strs = Vec::with_capacity(status.len());
+        for (&id, st) in status {
+            let take = match output_nums_left.as_deref() {
+                None => true,
+                Some(&left) => left > 0,
+            };
+            if take {
+                let mut name = String::new();
+                if let Some(tbl_info) = &self.tbl_info {
+                    if for_column {
+                        name = tbl_info.find_column_name_by_id(id);
+                    } else {
+                        name = tbl_info.find_index_name_by_id(id);
+                    }
+                }
+                if name.is_empty() {
+                    name = format!("ID {id}");
+                }
+                strs.push(format!("{name}:{st}"));
+                if let Some(left) = output_nums_left.as_deref_mut() {
+                    *left -= 1;
+                }
+            } else if let Some(cnt) = status_cnt.as_deref_mut() {
+                *cnt.entry(st.clone()).or_insert(0) += 1;
+            }
+        }
+        strs
+    }
+
+    // go: UsedStatsInfoForTable.recordedColIdxCount L1
+    fn recorded_col_idx_count(&self) -> usize {
+        self.index_stats_load_status.len() + self.column_stats_load_status.len()
+    }
+}
+
+/// UsedStatsInfo is a map for recording the used stats during query.
+/// The key is the table ID, and the value is the used stats info for the table.
+#[derive(Debug, Default)]
+pub struct UsedStatsInfo {
+    store: Mutex<BTreeMap<i64, Arc<Mutex<UsedStatsInfoForTable>>>>,
+}
+
+impl UsedStatsInfo {
+    /// GetUsedInfo gets the used stats info for the table.
+    // go: UsedStatsInfo.GetUsedInfo L1
+    pub fn get_used_info(&self, table_id: i64) -> Option<Arc<Mutex<UsedStatsInfoForTable>>> {
+        lock(&self.store).get(&table_id).cloned()
+    }
+
+    /// RecordUsedInfo records the used stats info for the table.
+    // go: UsedStatsInfo.RecordUsedInfo L1
+    pub fn record_used_info(&self, table_id: i64, info: Arc<Mutex<UsedStatsInfoForTable>>) {
+        lock(&self.store).insert(table_id, info);
+    }
+
+    /// Keys returns all the table IDs for the used stats info.
+    // go: UsedStatsInfo.Keys L1
+    pub fn keys(&self) -> Vec<i64> {
+        lock(&self.store).keys().copied().collect()
+    }
+
+    /// Values returns all the used stats info for the table.
+    // go: UsedStatsInfo.Values L1
+    pub fn values(&self) -> Vec<Arc<Mutex<UsedStatsInfoForTable>>> {
+        lock(&self.store).values().cloned().collect()
     }
 }
 

@@ -1,6 +1,7 @@
-//! Replays the govec `cardinality` vectors (D10.6 / D11.1 part 1, VS1-29): the pseudo
-//! estimation and the read part of the statistics structures, against Go TiDB v8.5.8
-//! (tracker `govec/domains/cardinality.go`, which documents the record format).
+//! Replays the govec `cardinality` vectors (D10.6 / D11.1 part 1 VS1-29 + part 2 VS2-05):
+//! pseudo estimation, real-statistics estimation (TopN, CMSketch, FMSketch, histograms,
+//! cross-column estimation, out-of-range, exponential backoff) and statistics structures,
+//! against Go TiDB v8.5.8 (tracker `govec/domains/cardinality.go` and `cardinality_p2.go`).
 //!
 //! `selectivity` records whose conditions use the IN builtin (D08.9: the replay cannot build
 //! the input condition) or reach the D10.6 / D10.7 boundaries return `blocked-by:<block>` in
@@ -12,12 +13,15 @@ use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use protobuf::Message as _;
 use serde_json::{Value, json};
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
 use tidb_base::gostd::strconv::{format_float, parse_float};
+use tidb_base::gostd::time::utc;
 use tidb_base::kv::StoreType;
 use tidb_base::mysql::*;
+use tidb_chunk::Chunk;
 use tidb_expression::scalar_function::new_function_internal;
 use tidb_expression::{
     Column as ExprColumn, Constant, CorrelatedColumn, Expr, ExprRef, new_schema,
@@ -28,18 +32,27 @@ use tidb_parser::types::{FieldType, UnspecifiedLength};
 use tidb_planner::PlanCtx;
 use tidb_planner::cardinality as card;
 use tidb_planner::property::{GroupNDV, StatsInfo};
+use tidb_planner::util::fixcontrol::Fix47400;
 use tidb_planner::util::path::AccessPath;
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::ranger::types::Range;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
-use tidb_statistics::cmsketch::{TopN, TopNMeta, top_n_num, top_n_total_count};
-use tidb_statistics::histogram::{
-    new_histogram, new_stats_all_evicted_status, new_stats_full_load_status,
+use tidb_statistics::cmsketch::{
+    CMSketch, TopN, TopNMeta, cm_sketch_and_top_n_from_proto, decode_cm_sketch,
+    decode_cm_sketch_and_top_n, new_top_n, query_value, sort_topn_meta, top_n_equal, top_n_num,
+    top_n_string, top_n_total_count, topn_meta_compare,
 };
+use tidb_statistics::cmsketch_util::new_datum_map_cache;
+use tidb_statistics::fmsketch::{decode_fm_sketch, new_fm_sketch};
+use tidb_statistics::histogram::{
+    deep_slice, get_index_prefix_lens, histogram_equal, histogram_from_proto, new_histogram,
+    new_stats_all_evicted_status, new_stats_full_load_status,
+};
+use tidb_statistics::scalar::enum_range_values;
 use tidb_statistics::table::{
-    CacheItemMemoryUsage, ExtendedStatsItem, col_and_idx_existence_map_is_equal,
-    new_col_and_index_existence_map_without_size, new_extended_stats_coll, new_hist_coll,
-    new_hist_coll_with_cols_and_idxs,
+    CacheItemMemoryUsage, ExtendedStatsItem, check_analyze_ver_on_table,
+    col_and_idx_existence_map_is_equal, new_col_and_index_existence_map_without_size,
+    new_extended_stats_coll, new_hist_coll, new_hist_coll_with_cols_and_idxs,
 };
 use tidb_statistics::{
     Column, HistColl, Index, Table, column_stats_is_invalid, index_stats_is_invalid, pseudo_table,
@@ -527,6 +540,63 @@ fn exec_op(op: &str, p: &[Value]) -> Got {
                     || t == c
             ]))
         }
+        "cms_topn_fm" => match cms_topn_fm_op(&ctx, p) {
+            Ok(v) => Got::Value(v),
+            Err(e) => Got::Value(err_out(e)),
+        },
+        "hist_p2" => {
+            drop(ctx);
+            vars.opt_objective = s(&p[6]);
+            let ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+            match hist_p2_op(&ctx, p) {
+                Ok(v) => Got::Value(v),
+                Err(e) => Got::Value(err_out(e)),
+            }
+        }
+        "real_col_rc" => {
+            drop(ctx);
+            vars.opt_objective = s(&p[6]);
+            if b(&p[5]) {
+                vars.state
+                    .optimizer_fix_control
+                    .insert(Fix47400, "ON".to_string());
+            }
+            let ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+            match real_col_rc_op(&ctx, p) {
+                Ok(v) => Got::Value(v),
+                Err(e) => Got::Value(err_out(e)),
+            }
+        }
+        "real_idx_rc" => {
+            drop(ctx);
+            vars.opt_objective = s(&p[6]);
+            if b(&p[5]) {
+                vars.state
+                    .optimizer_fix_control
+                    .insert(Fix47400, "ON".to_string());
+            }
+            let ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+            match real_idx_rc_op(&ctx, p) {
+                Ok(v) => Got::Value(v),
+                Err(e) => Got::Value(err_out(e)),
+            }
+        }
+        "filter_sel" => {
+            drop(ctx);
+            vars.default_str_match_selectivity = 0.0;
+            let ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+            Got::Value(filter_sel_op(&ctx, p))
+        }
+        "cross_est" => {
+            drop(ctx);
+            vars.enable_correlation_adjustment = true;
+            vars.enable_extended_stats = true;
+            vars.correlation_threshold = fl(&p[11]);
+            vars.correlation_exp_factor = i(&p[12]);
+            vars.opt_ordering_idx_sel_ratio = fl(&p[10]);
+            let ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+            Got::Value(cross_est_op(&ctx, p))
+        }
         o => panic!("unknown op {o}"),
     }
 }
@@ -817,7 +887,7 @@ fn col_stats_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Value {
             json!(mem.tracking_mem_usage()),
         ];
         if topn.is_none() {
-            out.push(json!(idx.query_bytes(&[1, 2]).unwrap()));
+            out.push(json!(idx.query_bytes(&[1, 2])));
         } else {
             out.push(Value::Null);
         }
@@ -1050,6 +1120,748 @@ fn ndv_op(p: &[Value]) -> Value {
     json!([fo(n1), l1, fo(n2), l2])
 }
 
+// ---------------------------------------------------------------- part 2 (VS2-05)
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn go_string_val(bytes: &[u8]) -> Value {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => json!(s),
+        Err(_) => json!({"hex": hex_encode(bytes)}),
+    }
+}
+
+fn build_cms_from_input(v: &Value) -> (Option<CMSketch>, Vec<u8>) {
+    if v.is_null() {
+        return (None, Vec::new());
+    }
+    let mut p = tipb::CmSketch::new();
+    p.set_default_value(v["def"].as_u64().unwrap_or(0));
+    let mut rows = protobuf::RepeatedField::new();
+    for r in arr(&v["rows"]) {
+        let mut row = tipb::CmSketchRow::new();
+        row.set_counters(arr(r).iter().map(|x| x.as_u64().unwrap() as u32).collect());
+        rows.push(row);
+    }
+    p.set_rows(rows);
+    let data = p.write_to_bytes().unwrap();
+    let cm = decode_cm_sketch(&data).unwrap();
+    (cm, data)
+}
+
+fn build_topn_chunk(v: &Value) -> Chunk {
+    let ft0 = new_field_type(TypeBlob);
+    let mut ft1 = new_field_type(TypeLonglong);
+    ft1.add_flag(UnsignedFlag);
+    let items = if v.is_null() {
+        &[][..]
+    } else {
+        arr(v).as_slice()
+    };
+    let mut chk = tidb_chunk::chunk::new_chunk_with_capacity(&[ft0, ft1], items.len());
+    for it in items {
+        let b = hex_decode(&s(&it[0]));
+        let cnt = it[1].as_u64().unwrap();
+        chk.append_bytes(0, &b);
+        chk.append_uint64(1, cnt);
+    }
+    chk
+}
+
+fn top_n_from_items(v: &Value) -> Option<Arc<TopN>> {
+    if v.is_null() {
+        return None;
+    }
+    let items = arr(v);
+    if items.is_empty() {
+        return None;
+    }
+    let mut t = new_top_n(items.len());
+    for it in items {
+        t.append_top_n(hex_decode(&s(&it[0])), it[1].as_u64().unwrap());
+    }
+    t.sort();
+    Some(Arc::new(t))
+}
+
+fn cms_topn_fm_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
+    let (cm, cm_data) = build_cms_from_input(&p[0]);
+    let chk = build_topn_chunk(&p[1]);
+    let top_rows: Vec<_> = (0..chk.num_rows()).map(|idx| chk.get_row(idx)).collect();
+    let q_datums = datums(&p[2]);
+    let q_hexes: Vec<String> = arr(&p[3]).iter().map(s).collect();
+    let fm_mask = p[4].as_u64().unwrap();
+    let fm_hashes: Vec<u64> = arr(&p[5]).iter().map(|x| x.as_u64().unwrap()).collect();
+    let cache_tp = i(&p[6]) as u8;
+    let is_index = b(&p[7]);
+
+    let (dec_cm, dec_top) = decode_cm_sketch_and_top_n(Some(&cm_data), &top_rows)?;
+
+    let mut proto_cms = tipb::CmSketch::new();
+    if !cm_data.is_empty() {
+        proto_cms
+            .merge_from_bytes(&cm_data)
+            .map_err(|e| tidb_base::errors::new(e.to_string()))?;
+    }
+    if let Some(ref t) = dec_top {
+        for m in t.top_n() {
+            let mut pt = tipb::CmSketchTopN::new();
+            pt.set_data(m.encoded.clone());
+            pt.set_count(m.count);
+            proto_cms.mut_top_n().push(pt);
+        }
+    }
+    let (p_cm, p_top) = cm_sketch_and_top_n_from_proto(Some(&proto_cms));
+
+    let mut out = serde_json::Map::new();
+    if let Some(ref cm) = cm {
+        let (w, d) = cm.get_width_and_depth();
+        let cp = cm.copy();
+        out.insert("cms_wd".into(), json!([w, d]));
+        out.insert("cms_mem".into(), json!(cm.memory_usage()));
+        out.insert("cms_tot".into(), json!(cm.total_count()));
+        let eq_dec = dec_cm.as_ref().is_some_and(|x| cm.equal(x));
+        let eq_p = p_cm.as_ref().is_some_and(|x| cm.equal(x));
+        out.insert("cms_eq".into(), json!(cm.equal(&cp) && eq_dec && eq_p));
+        let qb: Vec<u64> = q_hexes
+            .iter()
+            .map(|hx| cm.query_bytes(&hex_decode(hx)))
+            .collect();
+        out.insert("cms_qb".into(), json!(qb));
+        let qv: Vec<Value> = q_datums
+            .iter()
+            .map(|dv| {
+                match query_value(Some(ctx.vars.stmt_ctx()), Some(cm), dec_top.as_ref(), dv) {
+                    Ok(v) => json!(v),
+                    Err(e) => err_out(e),
+                }
+            })
+            .collect();
+        out.insert("cms_qv".into(), json!(qv));
+    }
+
+    out.insert(
+        "topn_str".into(),
+        go_string_val(top_n_string(dec_top.as_ref()).as_bytes()),
+    );
+    out.insert(
+        "topn_eq_proto".into(),
+        json!(top_n_equal(dec_top.as_ref(), p_top.as_ref())),
+    );
+    if let Some(ref dec_top) = dec_top {
+        let col_types: Vec<u8> = if is_index { vec![cache_tp] } else { vec![] };
+        match dec_top.decoded_string(Some(ctx.vars), &col_types) {
+            Ok(ds) => {
+                out.insert("topn_dec".into(), go_string_val(&ds));
+            }
+            Err(e) => {
+                out.insert("topn_dec".into(), err_out(e));
+            }
+        }
+        let mut qres = Vec::with_capacity(q_hexes.len());
+        let mut lbres = Vec::with_capacity(q_hexes.len());
+        for hx in &q_hexes {
+            let b = hex_decode(hx);
+            let (c, ok) = dec_top.query_top_n(&b);
+            qres.push(json!([c, ok]));
+            let (idx, m) = dec_top.lower_bound(&b);
+            lbres.push(json!([idx, m]));
+        }
+        out.insert("topn_q".into(), json!(qres));
+        out.insert("topn_lb".into(), json!(lbres));
+        if q_hexes.len() >= 2 {
+            let b0 = hex_decode(&q_hexes[0]);
+            let b1 = hex_decode(&q_hexes[1]);
+            out.insert("topn_btw".into(), json!(dec_top.between_count(&b0, &b1)));
+        }
+        let mut metas = dec_top.top_n().to_vec();
+        sort_topn_meta(&mut metas);
+        let sorted_cnts: Vec<u64> = metas.iter().map(|m| m.count).collect();
+        out.insert("topn_sorted_cnts".into(), json!(sorted_cnts));
+        if metas.len() >= 2 {
+            let cmp = match topn_meta_compare(&metas[0], &metas[1]) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            };
+            out.insert("topn_cmp01".into(), json!(cmp));
+        }
+        let mut cp = dec_top.copy();
+        if !dec_top.top_n().is_empty() {
+            cp.remove_val(&dec_top.top_n()[0].encoded);
+        }
+        out.insert(
+            "topn_after_rm".into(),
+            json!([top_n_num(Some(&cp)), top_n_total_count(Some(&cp))]),
+        );
+
+        let mut dmc = new_datum_map_cache();
+        let mut dmc_out = Vec::with_capacity(dec_top.top_n().len());
+        let loc = utc();
+        for m in dec_top.top_n() {
+            if dmc.get(&m.encoded).is_some() {
+                dmc_out.push(json!("hit"));
+                continue;
+            }
+            match dmc.put(m, m.encoded.clone(), cache_tp, is_index, Some(&loc)) {
+                Err(e) => dmc_out.push(err_out(e)),
+                Ok(d) => {
+                    let dk = d.kind();
+                    let d2 = dmc.get(&m.encoded);
+                    dmc_out.push(json!([d2.is_some(), dk, d2.map_or(0, |x| x.kind())]));
+                }
+            }
+        }
+        out.insert("dmc".into(), json!(dmc_out));
+    }
+
+    let mut fm_proto = tipb::FmSketch::new();
+    fm_proto.set_mask(fm_mask);
+    fm_proto.set_hashset(fm_hashes);
+    let fm_data = fm_proto.write_to_bytes().unwrap();
+    let fm = decode_fm_sketch(Some(&fm_data))?.unwrap();
+    let fm_cp = fm.copy();
+    out.insert(
+        "fm".into(),
+        json!([
+            fm.ndv(),
+            fm.memory_usage(),
+            fm_cp.ndv(),
+            fm_cp.memory_usage()
+        ]),
+    );
+    let empty_fm = new_fm_sketch(100);
+    out.insert(
+        "fm_empty".into(),
+        json!([empty_fm.ndv(), empty_fm.memory_usage()]),
+    );
+
+    Ok(Value::Object(out))
+}
+
+fn hist_p2_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
+    let tp = Arc::new(field_type(&s(&p[0])));
+    let bkts = arr(&p[1]);
+    let ndv = i(&p[2]);
+    let null_cnt = i(&p[3]);
+    let rc = i(&p[4]);
+    let mc = i(&p[5]);
+    let oor_ranges = ranges(&p[7]);
+    let split_ranges = ranges(&p[8]);
+    let enum_low = datum(&p[9]);
+    let enum_high = datum(&p[10]);
+    let enum_le = b(&p[11]);
+    let enum_he = b(&p[12]);
+    let conv_tp = Arc::new(field_type(&s(&p[13])));
+    let stats_ver = i(&p[14]);
+
+    let loc = utc();
+    let mut proto_hg = tipb::Histogram::new();
+    proto_hg.set_ndv(ndv);
+    let mut cum_count: i64 = 0;
+    for bk in bkts {
+        let lo = datum(&bk[0]);
+        let hi = datum(&bk[1]);
+        let cnt = i(&bk[2]);
+        let rep = i(&bk[3]);
+        let bndv = i(&bk[4]);
+        cum_count += cnt;
+        let (lo_b, err) =
+            tidb_tablecodec::tablecodec::encode_value_datum(Some(&loc), Vec::new(), &lo);
+        err?;
+        let (hi_b, err) =
+            tidb_tablecodec::tablecodec::encode_value_datum(Some(&loc), Vec::new(), &hi);
+        err?;
+        let mut pb = tipb::Bucket::new();
+        pb.set_count(cum_count);
+        pb.set_lower_bound(lo_b);
+        pb.set_upper_bound(hi_b);
+        pb.set_repeats(rep);
+        pb.set_ndv(bndv);
+        proto_hg.mut_buckets().push(pb);
+    }
+    let mut hg = histogram_from_proto(&proto_hg);
+    let is_idx_before = hg.is_index_hist();
+    hg.decode_to(Arc::clone(&tp), Some(&loc))?;
+    hg.id = 7;
+    hg.null_count = null_cnt;
+    hg.pre_calculate_scalar();
+    let is_idx_after = hg.is_index_hist();
+
+    let mut out = serde_json::Map::new();
+    out.insert("is_idx".into(), json!([is_idx_before, is_idx_after]));
+    out.insert("inc_factor".into(), fo(hg.get_increase_factor(rc)));
+    out.insert(
+        "avg_not_nul".into(),
+        fo(hg.avg_count_per_not_null_value(rc)),
+    );
+    out.insert(
+        "hist_eq".into(),
+        json!([
+            histogram_equal(&hg, &hg.copy(), false),
+            histogram_equal(&hg, &hg.copy(), true),
+        ]),
+    );
+    out.insert("deep_slice".into(), json!(deep_slice(&[1, 2, 3])));
+
+    if hg.len() > 1 {
+        let tr = hg.truncate_histogram(hg.len() - 1);
+        out.insert("trunc_len".into(), json!(tr.len()));
+        out.insert("trunc_eq".into(), json!(histogram_equal(&hg, &tr, false)));
+    }
+
+    match hg.convert_to(&ctx.vars.stmt_ctx().type_ctx(), conv_tp) {
+        Err(e) => {
+            out.insert("conv".into(), err_out(e));
+        }
+        Ok(conv_hg) => {
+            out.insert("conv".into(), json!(conv_hg.to_string(0)));
+        }
+    }
+
+    let oor_out: Vec<Value> = oor_ranges
+        .iter()
+        .map(|r| {
+            let oor_lo = hg.out_of_range(&r.low_val[0]);
+            let oor_hi = hg.out_of_range(&r.high_val[0]);
+            let oor_cnt =
+                hg.out_of_range_row_count(ctx.vars, &r.low_val[0], &r.high_val[0], rc, mc, ndv);
+            json!([oor_lo, oor_hi, fo(oor_cnt)])
+        })
+        .collect();
+    out.insert("oor".into(), json!(oor_out));
+
+    if !hg.is_empty() {
+        let (sp, ok) = hg.split_range(ctx.vars.stmt_ctx(), &split_ranges, false);
+        let sp_strs: Vec<String> = sp.iter().map(|r| lossy(r.string())).collect();
+        out.insert("split".into(), json!([ok, sp_strs]));
+    }
+
+    if !bkts.is_empty() {
+        let d0 = datum(&bkts[0][0]);
+        let d1 = datum(&bkts[0][1]);
+        let mut enc_idx = Vec::new();
+        if tidb_codec::codec::encode_key(&loc, &mut enc_idx, &[d0, d1]).is_ok()
+            && let Ok(pl) = get_index_prefix_lens(&enc_idx, 2)
+        {
+            out.insert("pfx_lens".into(), json!(pl));
+        }
+    }
+
+    match enum_range_values(&enum_low, &enum_high, enum_le, enum_he) {
+        None => {
+            out.insert("enum".into(), Value::Null);
+        }
+        Some(vals) => {
+            let es: Vec<String> = vals
+                .iter()
+                .map(|d| d.to_string().map(lossy).unwrap_or_default())
+                .collect();
+            out.insert("enum".into(), json!(es));
+        }
+    }
+
+    let tbl_info = TableInfo {
+        id: 100,
+        name: CIStr::new("t"),
+        state: tidb_model::StatePublic,
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("a"),
+                field_type: (*tp).clone(),
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("b"),
+                field_type: (*tp).clone(),
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            }),
+        ]),
+        indices: Some(vec![Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("idx_a"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("a"),
+                offset: 0,
+                length: UnspecifiedLength,
+                ..Default::default()
+            }]),
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        })]),
+        ..Default::default()
+    };
+    let mut tbl = pseudo_table(&tbl_info, false, true);
+    tbl.pseudo = false;
+    tbl.stats_ver = stats_ver as isize;
+    if let Some(m) = tbl.col_and_idx_existence_map.as_mut() {
+        Arc::make_mut(m).insert_col(1, true);
+        Arc::make_mut(m).insert_col(2, false);
+        Arc::make_mut(m).insert_index(1, true);
+    }
+    let mut col1 = (**tbl.get_col(1).unwrap()).clone();
+    col1.histogram = hg.copy();
+    col1.stats_ver = stats_ver;
+    col1.stats_loaded_status = new_stats_full_load_status();
+    tbl.set_col(1, Arc::new(col1));
+    let mut idx1 = (**tbl.get_idx(1).unwrap()).clone();
+    idx1.stats_ver = stats_ver;
+    idx1.stats_loaded_status = new_stats_all_evicted_status();
+    tbl.set_idx(1, Arc::new(idx1));
+
+    let (_, c1_need_full, c1_has) = tbl.column_is_load_needed(1, true);
+    let (_, c2_need_full, c2_has) = tbl.column_is_load_needed(2, true);
+    let (_, c99_need_full, c99_has) = tbl.column_is_load_needed(99, false);
+    let (_, i1_need_before) = tbl.index_is_load_needed(1);
+    tbl.hist_coll.set_all_index_full_load_for_bootstrap();
+    let (_, i1_need_after) = tbl.index_is_load_needed(1);
+    tbl.hist_coll.drop_evicted();
+    let (_, c1_need_evicted, _) = tbl.column_is_load_needed(1, true);
+    let (_, i1_need_evicted) = tbl.index_is_load_needed(1);
+    let mut ver: isize = 1;
+    let ver_match = check_analyze_ver_on_table(&tbl, &mut ver);
+
+    out.insert(
+        "tbl_lifecycle".into(),
+        json!([
+            c1_need_full,
+            c1_has,
+            c2_need_full,
+            c2_has,
+            c99_need_full,
+            c99_has,
+            i1_need_before,
+            i1_need_after,
+            c1_need_evicted,
+            i1_need_evicted,
+            ver_match,
+            ver,
+        ]),
+    );
+
+    Ok(Value::Object(out))
+}
+
+fn build_real_column(spec: &Value) -> Arc<Column> {
+    let id = i(&spec["id"]);
+    let tp = Arc::new(field_type(&s(&spec["tp"])));
+    let bkts = spec["bkts"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    let mut hg = new_histogram(
+        id,
+        i(&spec["ndv"]),
+        i(&spec["null"]),
+        1,
+        Arc::clone(&tp),
+        bkts.len(),
+        0,
+    );
+    hg.correlation = spec["corr"].as_f64().unwrap_or(0.0);
+    let mut cum: i64 = 0;
+    for bk in bkts {
+        let lo = datum(&bk[0]);
+        let hi = datum(&bk[1]);
+        let cnt = i(&bk[2]);
+        let rep = i(&bk[3]);
+        let bndv = i(&bk[4]);
+        cum += cnt;
+        hg.append_bucket_with_ndv(&lo, &hi, cum, rep, bndv);
+    }
+    hg.pre_calculate_scalar();
+    let top_n = top_n_from_items(&spec["topn"]);
+    let (cm, _) = build_cms_from_input(&spec["cms"]);
+    let st = if spec["evicted"].as_bool().unwrap_or(false) {
+        new_stats_all_evicted_status()
+    } else {
+        new_stats_full_load_status()
+    };
+    let mut c = Column::with_histogram(hg);
+    c.physical_id = 100;
+    c.top_n = top_n;
+    c.cm_sketch = cm.map(Arc::new);
+    c.stats_ver = i(&spec["ver"]);
+    c.is_handle = spec["handle"].as_bool().unwrap_or(false);
+    c.stats_loaded_status = st;
+    c.info = Some(Arc::new(ColumnInfo {
+        id,
+        name: CIStr::new(&format!("c{id}")),
+        field_type: (*tp).clone(),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    }));
+    Arc::new(c)
+}
+
+fn build_real_index(spec: &Value) -> Arc<Index> {
+    let id = i(&spec["id"]);
+    let tp = Arc::new(new_field_type(TypeBlob));
+    let bkts = spec["bkts"].as_array().map(|a| a.as_slice()).unwrap_or(&[]);
+    let mut hg = new_histogram(id, i(&spec["ndv"]), i(&spec["null"]), 1, tp, bkts.len(), 0);
+    let mut cum: i64 = 0;
+    for bk in bkts {
+        let lo = new_bytes_datum(hex_decode(&s(&bk[0])));
+        let hi = new_bytes_datum(hex_decode(&s(&bk[1])));
+        let cnt = i(&bk[2]);
+        let rep = i(&bk[3]);
+        let bndv = i(&bk[4]);
+        cum += cnt;
+        hg.append_bucket_with_ndv(&lo, &hi, cum, rep, bndv);
+    }
+    hg.pre_calculate_scalar();
+    let cids = arr(&spec["cids"]);
+    let idx_cols: Vec<IndexColumn> = (0..cids.len())
+        .map(|k| IndexColumn {
+            name: CIStr::new(&format!("c{}", k + 1)),
+            offset: k as isize,
+            length: UnspecifiedLength,
+            ..Default::default()
+        })
+        .collect();
+    let top_n = top_n_from_items(&spec["topn"]);
+    let (cm, _) = build_cms_from_input(&spec["cms"]);
+    let mut idx = Index::with_histogram(hg);
+    idx.physical_id = 100;
+    idx.top_n = top_n;
+    idx.cm_sketch = cm.map(Arc::new);
+    idx.stats_ver = i(&spec["ver"]);
+    idx.stats_loaded_status = new_stats_full_load_status();
+    idx.info = Some(Arc::new(IndexInfo {
+        id,
+        name: CIStr::new(&format!("idx{id}")),
+        unique: spec["unique"].as_bool().unwrap_or(false),
+        columns: Some(idx_cols),
+        state: tidb_model::StatePublic,
+        ..Default::default()
+    }));
+    Arc::new(idx)
+}
+
+fn real_col_rc_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
+    let spec = &p[0];
+    let rc = i(&p[1]);
+    let mc = i(&p[2]);
+    let rs = ranges(&p[3]);
+    let pk_is_handle = b(&p[4]);
+    let eq_datum = datum(&p[7]);
+    let col_id = i(&spec["id"]);
+    let col_uid = i(&spec["uid"]);
+
+    let col = build_real_column(spec);
+    let mut coll = new_hist_coll(100, true, rc, mc, 1, 0);
+    coll.set_col(col_uid, col);
+    coll.unique_id2_col_info_id.insert(col_uid, col_id);
+
+    let r = if pk_is_handle {
+        card::get_row_count_by_int_column_ranges(ctx, &coll, col_uid, &rs)?
+    } else {
+        card::get_row_count_by_column_ranges(ctx, &coll, col_uid, &rs)?
+    };
+    let tbl = Table {
+        hist_coll: coll,
+        ..Default::default()
+    };
+    let eq_res = card::column_equal_row_count(ctx, &tbl, &eq_datum, col_uid)?;
+    let used_cnt = ctx.vars.stmt_ctx().recorded_stats_load_status_cnt();
+    Ok(json!([fo(r), fo(eq_res), used_cnt]))
+}
+
+fn real_idx_rc_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Result<Value, Error> {
+    let idx_spec = &p[0];
+    let col_specs = arr(&p[1]);
+    let rc = i(&p[2]);
+    let mc = i(&p[3]);
+    let rs = ranges(&p[4]);
+
+    let idx_id = i(&idx_spec["id"]);
+    let cids: Vec<i64> = arr(&idx_spec["cids"]).iter().map(i).collect();
+    let idx = build_real_index(idx_spec);
+    let mut coll = new_hist_coll(100, true, rc, mc, col_specs.len(), 1);
+    coll.set_idx(idx_id, idx);
+    coll.idx2_col_unique_ids.insert(idx_id, cids.clone());
+    if !cids.is_empty() {
+        coll.col_unique_id2_idx_ids.insert(cids[0], vec![idx_id]);
+    }
+    for cs in col_specs {
+        let cid = i(&cs["id"]);
+        let uid = i(&cs["uid"]);
+        let c = build_real_column(cs);
+        coll.set_col(uid, c);
+        coll.unique_id2_col_info_id.insert(uid, cid);
+    }
+    let r = card::get_row_count_by_index_ranges(ctx, &coll, idx_id, &rs, &[])?;
+    Ok(fo(r))
+}
+
+fn filter_sel_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Value {
+    let spec = &p[0];
+    let use_idx_only = b(&p[1]);
+    let rc = i(&p[2]);
+    let mc = i(&p[3]);
+    let col_id = i(&spec["id"]);
+    let col_uid = i(&spec["uid"]);
+    let tp = Arc::new(field_type(&s(&spec["tp"])));
+
+    let col = Arc::new(ExprColumn {
+        id: col_id,
+        unique_id: col_uid,
+        index: 3,
+        ret_type: tp,
+        ..ExprColumn::default()
+    });
+    let mut coll = new_hist_coll(100, true, rc, mc, 1, 1);
+    if use_idx_only {
+        let c = build_real_column(spec);
+        let mut idx = Index::with_histogram(c.histogram.copy());
+        idx.physical_id = 100;
+        idx.top_n = c.top_n.as_ref().map(|t| Arc::new(t.copy()));
+        idx.stats_ver = c.stats_ver;
+        idx.stats_loaded_status = new_stats_full_load_status();
+        idx.info = Some(Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("idx_c"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("c1"),
+                offset: 0,
+                length: UnspecifiedLength,
+                ..Default::default()
+            }]),
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        }));
+        coll.set_idx(1, Arc::new(idx));
+        coll.idx2_col_unique_ids.insert(1, vec![col_uid]);
+        coll.col_unique_id2_idx_ids.insert(col_uid, vec![1]);
+    } else {
+        coll.set_col(col_uid, build_real_column(spec));
+    }
+
+    let Some(ex) = expr(ctx, &[col], &p[4]) else {
+        return json!("nilexpr");
+    };
+    let (ok, sel, err) = card::get_selectivity_by_filter(ctx, &coll, &[ex]);
+    match err {
+        None => json!([ok, fo(sel), Value::Null]),
+        Some(e) => json!([ok, fo(sel), err_out(e)]),
+    }
+}
+
+fn cross_est_op(ctx: &PlanCtx<'_>, p: &[Value]) -> Value {
+    let is_index = b(&p[0]);
+    let col_specs = arr(&p[1]);
+    let ext_corr = fl(&p[2]);
+    let rc = i(&p[3]);
+    let mc = i(&p[4]);
+    let ds_row_count = fl(&p[5]);
+    let count_after_access = fl(&p[6]);
+    let expected_cnt = fl(&p[7]);
+    let desc = b(&p[8]);
+
+    let mut coll = new_hist_coll(100, true, rc, mc, col_specs.len(), 0);
+    let mut expr_cols = Vec::with_capacity(col_specs.len());
+    for (idx_pos, cs) in col_specs.iter().enumerate() {
+        let cid = i(&cs["id"]);
+        let uid = i(&cs["uid"]);
+        let c = build_real_column(cs);
+        coll.set_col(cid, c);
+        coll.unique_id2_col_info_id.insert(uid, cid);
+        expr_cols.push(Arc::new(ExprColumn {
+            id: cid,
+            unique_id: uid,
+            index: idx_pos as isize,
+            ret_type: Arc::new(field_type(&s(&cs["tp"]))),
+            ..ExprColumn::default()
+        }));
+    }
+    let mut tbl = Table {
+        hist_coll: coll,
+        ..Default::default()
+    };
+    if is_index && col_specs.len() >= 2 {
+        let mut ext = new_extended_stats_coll();
+        ext.stats.insert(
+            "corr_1_2".to_string(),
+            Arc::new(ExtendedStatsItem {
+                col_ids: vec![i(&col_specs[0]["id"]), i(&col_specs[1]["id"])],
+                tp: 2, // ast.StatsTypeCorrelation
+                scalar_vals: ext_corr,
+                ..Default::default()
+            }),
+        );
+        tbl.extended_stats = Some(Arc::new(ext));
+    }
+
+    let mut q_coll = new_hist_coll(100, true, rc, mc, col_specs.len(), 0);
+    for cs in col_specs {
+        let cid = i(&cs["id"]);
+        let uid = i(&cs["uid"]);
+        if let Some(c) = tbl.get_col(cid) {
+            q_coll.set_col(uid, Arc::clone(c));
+        }
+        q_coll.unique_id2_col_info_id.insert(uid, cid);
+    }
+    let q_coll = Arc::new(q_coll);
+
+    let mut filters = Vec::new();
+    for e in arr(&p[9]) {
+        let Some(x) = expr(ctx, &expr_cols, e) else {
+            return json!("nilexpr");
+        };
+        filters.push(x);
+    }
+    let ds_stats = StatsInfo {
+        row_count: ds_row_count,
+        hist_coll: Some(Arc::clone(&q_coll)),
+        ..Default::default()
+    };
+    let tbl_stats = StatsInfo {
+        row_count: rc as f64,
+        hist_coll: Some(q_coll),
+        ..Default::default()
+    };
+    let mut path = AccessPath {
+        count_after_access,
+        table_filters: filters,
+        ..Default::default()
+    };
+    if is_index {
+        path.full_idx_cols = vec![Some(Arc::clone(&expr_cols[0]))];
+        return match card::adjust_row_count_for_index_scan_by_limit(
+            ctx,
+            &ds_stats,
+            &tbl_stats,
+            &tbl,
+            &path,
+            expected_cnt,
+            desc,
+        ) {
+            Ok(r) => fo(r),
+            Err(e) => err_out(e),
+        };
+    }
+    match card::adjust_row_count_for_table_scan_by_limit(
+        ctx,
+        &ds_stats,
+        &tbl_stats,
+        &tbl,
+        &path,
+        expected_cnt,
+        desc,
+    ) {
+        Ok(r) => fo(r),
+        Err(e) => err_out(e),
+    }
+}
+
 // ---------------------------------------------------------------- replay
 
 fn replay(path: &str) -> BTreeMap<(String, String), usize> {
@@ -1272,4 +2084,26 @@ fn statistics_share_metadata_and_copy_on_write() {
         tbl.get_col(1).unwrap()
     ));
     assert_eq!(coll.idx2_col_unique_ids[&1], vec![77]);
+
+    // N13 copy-on-write for VS2-05 mutators: DropEvicted and SetAllIndexFullLoadForBootstrap
+    // clone only the mutated table's Arc maps/items without modifying the shared snapshot.
+    let mut cow = tbl.shallow_copy();
+    cow.hist_coll.set_all_index_full_load_for_bootstrap();
+    assert!(cow.get_idx(1).unwrap().is_full_load());
+    assert!(!tbl.get_idx(1).unwrap().is_full_load());
+    assert!(!Arc::ptr_eq(
+        cow.get_idx(1).unwrap(),
+        tbl.get_idx(1).unwrap()
+    ));
+
+    let cow_snap = Arc::new(cow.shallow_copy());
+    let mut cow2 = cow_snap.shallow_copy();
+    cow2.hist_coll.drop_evicted();
+    assert!(
+        cow2.get_idx(1)
+            .unwrap()
+            .stats_loaded_status
+            .is_all_evicted()
+    );
+    assert!(cow_snap.get_idx(1).unwrap().is_full_load());
 }

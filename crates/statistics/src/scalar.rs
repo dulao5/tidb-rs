@@ -1,16 +1,17 @@
 //! go-file: pkg/statistics/scalar.go
 //!
-//! D11.1 part 1 (VS1-29): the scalar fractions behind `Histogram.LessRowCount`.
-//! `EnumRangeValues` is D11.1 part 2 (its only caller, `GetColumnRowCount`, is a boundary
-//! stub): `// glue: stub of EnumRangeValues, blocked-by:D11.1 (part 2: GetColumnRowCount, stats ver 1 small ranges)`.
+//! Scalar fractions behind `Histogram.LessRowCount` and `EnumRangeValues` (D11.1 parts 1 & 2).
 
 use std::sync::LazyLock;
 
-use tidb_base::gostd::time::utc;
+use tidb_base::gostd::time::{HOUR, MICROSECOND, utc};
 use tidb_base::mysql::{TypeDate, TypeDatetime, TypeTimestamp};
-use tidb_types::context::{Context, DefaultStmtFlags, IgnoreWarn, new_context};
+use tidb_types::context::{
+    Context, DefaultStmtFlags, DefaultStmtNoWarningContext, IgnoreWarn, new_context,
+};
 use tidb_types::datum::*;
-use tidb_types::time::{MinDatetime, MinTimestamp, Time, new_time};
+use tidb_types::fsp::MaxFsp;
+use tidb_types::time::{Duration, MinDatetime, MinTimestamp, Time, from_date, new_time};
 
 use crate::histogram::Histogram;
 
@@ -268,5 +269,198 @@ pub fn calc_fraction4_datums(lower: &Datum, upper: &Datum, value: &Datum) -> f64
             )
         }
         _ => 0.5,
+    }
+}
+
+const maxNumStep: i64 = 10;
+
+/// Go's `time.Duration.Round(m)`: rounds `d` to the nearest multiple of `m`, half away from zero.
+// glue: Go stdlib time.Duration.Round
+fn duration_round(d: i64, m: i64) -> i64 {
+    if m <= 0 {
+        return d;
+    }
+    let mut r = d % m;
+    if d < 0 {
+        r = r.wrapping_neg();
+        // lessThanHalf(r, m): uint64(r) + uint64(r) < uint64(m)
+        if (r as u64).wrapping_add(r as u64) < (m as u64) {
+            return d.wrapping_add(r);
+        }
+        let d1 = d.wrapping_sub(m).wrapping_add(r);
+        if d1 < d {
+            return d1;
+        }
+        return i64::MIN;
+    }
+    if (r as u64).wrapping_add(r as u64) < (m as u64) {
+        return d.wrapping_sub(r);
+    }
+    let d1 = d.wrapping_add(m).wrapping_sub(r);
+    if d1 > d {
+        return d1;
+    }
+    i64::MAX
+}
+
+/// EnumRangeValues generates enum values between low and high.
+// go: EnumRangeValues L1 [M-INT]
+pub fn enum_range_values(
+    low: &Datum,
+    high: &Datum,
+    low_exclude: bool,
+    high_exclude: bool,
+) -> Option<Vec<Datum>> {
+    if low.kind() != high.kind() {
+        return None;
+    }
+    let mut exclude: i64 = 0;
+    if low_exclude {
+        exclude += 1;
+    }
+    if high_exclude {
+        exclude += 1;
+    }
+    match low.kind() {
+        KindInt64 => {
+            // Overflow check.
+            let (low_val, high_val) = (low.get_int64(), high.get_int64());
+            if low_val <= 0 && high_val >= 0 && (low_val < -maxNumStep || high_val > maxNumStep) {
+                return None;
+            }
+            let mut remaining = high_val.wrapping_sub(low_val);
+            if remaining > maxNumStep {
+                return None;
+            }
+            remaining = remaining.wrapping_add(1).wrapping_sub(exclude);
+            if !(0..maxNumStep).contains(&remaining) {
+                return None;
+            }
+            let mut values = Vec::with_capacity(remaining as usize);
+            let mut start_value = low_val;
+            if low_exclude {
+                start_value = start_value.wrapping_add(1);
+            }
+            for i in 0..remaining {
+                values.push(new_int_datum(start_value.wrapping_add(i)));
+            }
+            Some(values)
+        }
+        KindUint64 => {
+            let mut remaining = high.get_uint64().wrapping_sub(low.get_uint64());
+            if remaining >= (maxNumStep + 1) as u64 {
+                return None;
+            }
+            remaining = remaining.wrapping_add(1).wrapping_sub(exclude as u64);
+            if remaining >= maxNumStep as u64 {
+                return None;
+            }
+            let mut values = Vec::with_capacity(remaining as usize);
+            let mut start_value = low.get_uint64();
+            if low_exclude {
+                start_value = start_value.wrapping_add(1);
+            }
+            for i in 0..remaining {
+                values.push(new_uint_datum(start_value.wrapping_add(i)));
+            }
+            Some(values)
+        }
+        KindMysqlDuration => {
+            let (mut low_dur, high_dur) = (low.get_mysql_duration(), high.get_mysql_duration());
+            let fsp = low_dur.fsp.max(high_dur.fsp);
+            let step_size = tidb_base::gostd::conv::f64_to_i64(10f64.powi((MaxFsp - fsp) as i32))
+                .wrapping_mul(MICROSECOND);
+            low_dur.duration = duration_round(low_dur.duration, step_size);
+            let remaining = high_dur
+                .duration
+                .wrapping_sub(low_dur.duration)
+                .wrapping_div(step_size)
+                .wrapping_add(1)
+                .wrapping_sub(exclude);
+            if remaining <= 0 || remaining >= maxNumStep {
+                return None;
+            }
+            let mut start_value = low_dur.duration;
+            if low_exclude {
+                start_value = start_value.wrapping_add(step_size);
+            }
+            let mut values = Vec::with_capacity(remaining as usize);
+            for i in 0..remaining {
+                values.push(new_duration_datum(Duration {
+                    duration: start_value.wrapping_add(i.wrapping_mul(step_size)),
+                    fsp,
+                }));
+            }
+            Some(values)
+        }
+        KindMysqlTime => {
+            let (mut low_time, high_time) = (low.get_mysql_time(), high.get_mysql_time());
+            if low_time.tp() != high_time.tp() {
+                return None;
+            }
+            let fsp = low_time.fsp().max(high_time.fsp());
+            let type_ctx = &*DefaultStmtNoWarningContext;
+            let step_size: i64;
+            if low_time.tp() == TypeDate {
+                step_size = 24 * HOUR;
+                low_time.set_core_time(from_date(
+                    low_time.year(),
+                    low_time.month(),
+                    low_time.day(),
+                    0,
+                    0,
+                    0,
+                    0,
+                ));
+            } else {
+                let (rounded, err) = low_time.round_frac(type_ctx, fsp);
+                if err.is_err() {
+                    return None;
+                }
+                low_time = rounded;
+                step_size = tidb_base::gostd::conv::f64_to_i64(10f64.powi((MaxFsp - fsp) as i32))
+                    .wrapping_mul(MICROSECOND);
+            }
+            let remaining = high_time
+                .sub(type_ctx, &low_time)
+                .duration
+                .wrapping_div(step_size)
+                .wrapping_add(1)
+                .wrapping_sub(exclude);
+            // When `highTime` is much larger than `lowTime`, `remaining` may be overflowed to a negative value.
+            if remaining <= 0 || remaining >= maxNumStep {
+                return None;
+            }
+            let mut start_value = low_time;
+            if low_exclude {
+                let (added, err) = start_value.add(
+                    type_ctx,
+                    Duration {
+                        duration: step_size,
+                        fsp,
+                    },
+                );
+                if err.is_err() {
+                    return None;
+                }
+                start_value = added;
+            }
+            let mut values = Vec::with_capacity(remaining as usize);
+            for i in 0..remaining {
+                let (value, err) = start_value.add(
+                    type_ctx,
+                    Duration {
+                        duration: i.wrapping_mul(step_size),
+                        fsp,
+                    },
+                );
+                if err.is_err() {
+                    return None;
+                }
+                values.push(new_time_datum(value));
+            }
+            Some(values)
+        }
+        _ => None,
     }
 }

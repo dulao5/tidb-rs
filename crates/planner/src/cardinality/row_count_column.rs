@@ -1,10 +1,7 @@
 //! go-file: pkg/planner/cardinality/row_count_column.go
 //!
-//! Row counts of column ranges (D10.6, VS1-29). The pseudo path is ported; the estimation
-//! from real statistics (`GetColumnRowCount`, `equalRowCountOnColumn`,
-//! `betweenRowCountOnColumn`: TopN, CM sketch, out-of-range estimation) needs D11.1 part 2
-//! and is a boundary stub. tidb-rs has only pseudo statistics before D11.2, so the stub is
-//! never reached by a real statement (spec §1.2).
+//! Row counts of column ranges (D10.6 parts 1 & 2): pseudo and real-statistics estimation
+//! (`GetColumnRowCount`, `equalRowCountOnColumn`, `betweenRowCountOnColumn`).
 //!
 //! Go's `init` registers these functions in `statistics`' function variables to break an
 //! import cycle; Rust has no such cycle (not ported, functions.tsv `not_ported`).
@@ -15,18 +12,27 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
+use tidb_base::errors::trace;
+use tidb_base::gostd::conv::f64_to_i64;
 use tidb_sessionctx::ranger::types::Range;
-use tidb_statistics::{Column, HistColl, Table, column_stats_is_invalid};
-use tidb_types::datum::{Datum, KindInt64};
+use tidb_statistics::cmsketch::{query_value, top_n_between_count, top_n_num};
+use tidb_statistics::scalar::enum_range_values;
+use tidb_statistics::{Column, HistColl, Table, Version1, Version2, column_stats_is_invalid};
+use tidb_types::collate;
+use tidb_types::datum::{Datum, KindInt64, KindMaxValue, KindMinNotNull, KindString};
 
+use super::clamp_f64;
 use super::pseudo::{
     get_pseudo_row_count_by_column_ranges, get_pseudo_row_count_by_signed_int_ranges,
     get_pseudo_row_count_by_unsigned_int_ranges, pseudoBetweenRate, pseudoEqualRate,
     pseudoLessRate,
 };
+use super::row_count_index::estimate_row_count_with_uniform_distribution;
+use super::selectivity::{is_last_bucket_end_value_underrepresented, out_of_range_eq_selectivity};
 use super::trace::{StatsItem, check_no_trace, record_used_item_stats_status};
 use crate::PlanCtx;
+use crate::core::cost::ToleranceFactor;
+use crate::util::fixcontrol::{self, Fix47400};
 
 /// GetRowCountByColumnRanges estimates the row count by a slice of Range.
 // go: GetRowCountByColumnRanges L1
@@ -111,44 +117,270 @@ pub fn get_row_count_by_int_column_ranges(
 }
 
 /// equalRowCountOnColumn estimates the row count by a slice of Range and a Datum.
-// glue: stub of equalRowCountOnColumn, blocked-by:D11.1 (part 2: TopN.QueryTopN, CMSketch, Histogram.OutOfRange; never reached with pseudo statistics)
+// go: equalRowCountOnColumn L1 [M-F2I]
 fn equal_row_count_on_column(
-    _sctx: &PlanCtx<'_>,
-    _c: &Column,
-    _val: &Datum,
-    _encoded_val: &[u8],
-    _realtime_row_count: i64,
-    _modify_count: i64,
+    sctx: &PlanCtx<'_>,
+    c: &Column,
+    val: &Datum,
+    encoded_val: &[u8],
+    realtime_row_count: i64,
+    modify_count: i64,
 ) -> Result<f64, Error> {
-    Err(blocked("D11.1", "equalRowCountOnColumn"))
+    if val.is_null() {
+        return Ok(c.histogram.null_count as f64);
+    }
+    if c.stats_ver < Version2 {
+        // All the values are null.
+        if c.histogram.bounds.num_rows() == 0 {
+            return Ok(0.0);
+        }
+        if c.histogram.ndv > 0 && c.histogram.out_of_range(val) {
+            return Ok(out_of_range_eq_selectivity(
+                c.histogram.ndv,
+                realtime_row_count,
+                f64_to_i64(c.total_row_count()),
+            ) * c.total_row_count());
+        }
+        if let Some(cms) = c.cm_sketch.as_deref() {
+            let count = query_value(
+                Some(sctx.vars.stmt_ctx()),
+                Some(cms),
+                c.top_n.as_deref(),
+                val,
+            )
+            .map_err(trace)?;
+            return Ok(count as f64);
+        }
+        let (hist_row_count, _) = c.histogram.equal_row_count(val, false);
+        return Ok(hist_row_count);
+    }
+
+    // Stats version == 2
+    // All the values are null.
+    if c.histogram.bounds.num_rows() == 0 && top_n_num(c.top_n.as_deref()) == 0 {
+        return Ok(0.0);
+    }
+    // 1. try to find this value in TopN
+    if let Some(top_n) = c.top_n.as_deref() {
+        let (rowcount, ok) = top_n.query_top_n(encoded_val);
+        if ok {
+            return Ok(rowcount as f64);
+        }
+    }
+    // 2. try to find this value in bucket.Repeat(the last value in every bucket)
+    let (hist_cnt, matched) = c.histogram.equal_row_count(val, true);
+    // Calculate histNDV here as it's needed for both the underrepresented check and later calculations
+    let hist_ndv = (c.histogram.ndv - top_n_num(c.top_n.as_deref()) as i64) as f64;
+    // also check if this last bucket end value is underrepresented
+    if matched
+        && !is_last_bucket_end_value_underrepresented(
+            &c.histogram,
+            val,
+            hist_cnt,
+            hist_ndv,
+            realtime_row_count,
+            modify_count,
+        )
+    {
+        return Ok(hist_cnt);
+    }
+    // 3. use uniform distribution assumption for the rest, and address special cases for out of range
+    // or all values assumed to be contained within TopN.
+    let row_estimate =
+        estimate_row_count_with_uniform_distribution(Some(c), realtime_row_count, modify_count);
+    Ok(row_estimate)
 }
 
 /// GetColumnRowCount estimates the row count by a slice of Range.
-// glue: stub of GetColumnRowCount, blocked-by:D11.1 (part 2: TopN / CMSketch / out-of-range estimation; never reached with pseudo statistics)
+// go: GetColumnRowCount L1 [M-FMA]
 pub fn get_column_row_count(
-    _sctx: &PlanCtx<'_>,
-    _c: &Column,
-    _ranges: &[Range],
-    _realtime_row_count: i64,
-    _modify_count: i64,
-    _pk_is_handle: bool,
+    sctx: &PlanCtx<'_>,
+    c: &Column,
+    ranges: &[Range],
+    realtime_row_count: i64,
+    modify_count: i64,
+    pk_is_handle: bool,
 ) -> Result<f64, Error> {
-    Err(blocked("D11.1", "GetColumnRowCount"))
+    let sc = sctx.vars.stmt_ctx();
+    let mut row_count: f64 = 0.0;
+    for rg in ranges {
+        let mut high_val = rg.high_val[0].clone();
+        let mut low_val = rg.low_val[0].clone();
+        if high_val.kind() == KindString {
+            let key = collate::get_collator(high_val.collation())
+                .key(high_val.get_string())
+                .to_vec();
+            high_val.set_bytes(key);
+        }
+        if low_val.kind() == KindString {
+            let key = collate::get_collator(low_val.collation())
+                .key(low_val.get_string())
+                .to_vec();
+            low_val.set_bytes(key);
+        }
+        let (cmp, err) = low_val.compare(&sc.type_ctx(), &high_val, collate::get_binary_collator());
+        err.map_err(trace)?;
+        let mut low_encoded = Vec::new();
+        let err = tidb_codec::codec::encode_key(
+            &sc.time_zone(),
+            &mut low_encoded,
+            std::slice::from_ref(&low_val),
+        );
+        if let Err(e) = err {
+            sc.handle_error(e)?;
+        }
+        let mut high_encoded = Vec::new();
+        let err = tidb_codec::codec::encode_key(
+            &sc.time_zone(),
+            &mut high_encoded,
+            std::slice::from_ref(&high_val),
+        );
+        if let Err(e) = err {
+            sc.handle_error(e)?;
+        }
+        if cmp == 0 {
+            // case 1: it's a point
+            if !rg.low_exclude && !rg.high_exclude {
+                // In this case, the row count is at most 1.
+                if pk_is_handle {
+                    row_count += 1.0;
+                    continue;
+                }
+                let cnt = equal_row_count_on_column(
+                    sctx,
+                    c,
+                    &low_val,
+                    &low_encoded,
+                    realtime_row_count,
+                    modify_count,
+                )
+                .map_err(trace)?;
+                // [M-FMA] row_count_column.go:237: cnt *= factor; rowCount += cnt
+                row_count = super::madd(row_count, cnt, c.get_increase_factor(realtime_row_count));
+            }
+            continue;
+        }
+        // In stats ver 1, we use CM Sketch to estimate row count for point condition, which is more accurate.
+        // So for the small range, we convert it to points.
+        if c.stats_ver < 2
+            && let Some(range_vals) =
+                enum_range_values(&low_val, &high_val, rg.low_exclude, rg.high_exclude)
+        {
+            // case 2: it's a small range && using ver1 stats
+            for val in &range_vals {
+                let cnt = equal_row_count_on_column(
+                    sctx,
+                    c,
+                    val,
+                    &low_encoded,
+                    realtime_row_count,
+                    modify_count,
+                )?;
+                // [M-FMA] row_count_column.go:261: cnt *= factor; rowCount += cnt
+                row_count = super::madd(row_count, cnt, c.get_increase_factor(realtime_row_count));
+            }
+            continue;
+        }
+
+        // case 3: it's an interval
+        let mut cnt =
+            between_row_count_on_column(c, &low_val, &high_val, &low_encoded, &high_encoded);
+        if rg.low_exclude
+            && !low_val.is_null()
+            && low_val.kind() != KindMaxValue
+            && low_val.kind() != KindMinNotNull
+        {
+            let low_cnt = equal_row_count_on_column(
+                sctx,
+                c,
+                &low_val,
+                &low_encoded,
+                realtime_row_count,
+                modify_count,
+            )
+            .map_err(trace)?;
+            cnt -= low_cnt;
+            cnt = clamp_f64(cnt, 0.0, c.not_null_count());
+        }
+        if !rg.low_exclude && low_val.is_null() {
+            cnt += c.histogram.null_count as f64;
+        }
+        if !rg.high_exclude && high_val.kind() != KindMaxValue && high_val.kind() != KindMinNotNull
+        {
+            let high_cnt = equal_row_count_on_column(
+                sctx,
+                c,
+                &high_val,
+                &high_encoded,
+                realtime_row_count,
+                modify_count,
+            )
+            .map_err(trace)?;
+            cnt += high_cnt;
+        }
+
+        cnt = clamp_f64(cnt, 0.0, c.total_row_count());
+
+        // If the current table row count has changed, we should scale the row count accordingly.
+        let increase_factor = c.get_increase_factor(realtime_row_count);
+        let pre_scale_cnt = cnt;
+        cnt *= increase_factor;
+
+        // Calculate if the estimate already covers the full range of realtimeRowCount.
+        // Use a tolerance factor to avoid precision issues.
+        let at_full_range = cnt >= realtime_row_count as f64 * (1.0 - ToleranceFactor);
+        // handling the out-of-range part if the estimate does not cover the full range.
+        if !at_full_range
+            && ((c.histogram.out_of_range(&low_val) && !low_val.is_null())
+                || c.histogram.out_of_range(&high_val))
+        {
+            let mut hist_ndv = c.histogram.ndv;
+            // Exclude the TopN
+            if c.stats_ver == Version2 {
+                hist_ndv -= top_n_num(c.top_n.as_deref()) as i64;
+            }
+            let oor = c.histogram.out_of_range_row_count(
+                sctx.vars,
+                &low_val,
+                &high_val,
+                realtime_row_count,
+                modify_count,
+                hist_ndv,
+            );
+            // [M-FMA] row_count_column.go:310: gc fuses pre_scale_cnt * increase_factor + oor
+            cnt = super::madd(oor, pre_scale_cnt, increase_factor);
+        }
+
+        row_count += cnt;
+    }
+    let allow_zero_est = fixcontrol::get_bool_with_default(
+        sctx.vars.get_optimizer_fix_control_map(),
+        Fix47400,
+        false,
+    );
+    if allow_zero_est {
+        row_count = clamp_f64(row_count, 0.0, realtime_row_count as f64);
+    } else {
+        // Don't allow the final result to go below 1 row
+        row_count = clamp_f64(row_count, 1.0, realtime_row_count as f64);
+    }
+    Ok(row_count)
 }
 
 /// betweenRowCountOnColumn estimates the row count for interval [l, r).
-///
-/// Go returns a `float64`; the stub returns the boundary error.
-// glue: stub of betweenRowCountOnColumn, blocked-by:D11.1 (part 2: TopN.BetweenCount; never reached with pseudo statistics)
+// go: betweenRowCountOnColumn L1
 fn between_row_count_on_column(
-    _sctx: &PlanCtx<'_>,
-    _c: &Column,
-    _l: &Datum,
-    _r: &Datum,
-    _low_encoded: &[u8],
-    _high_encoded: &[u8],
-) -> Result<f64, Error> {
-    Err(blocked("D11.1", "betweenRowCountOnColumn"))
+    c: &Column,
+    l: &Datum,
+    r: &Datum,
+    low_encoded: &[u8],
+    high_encoded: &[u8],
+) -> f64 {
+    let hist_between_cnt = c.histogram.between_row_count(l, r);
+    if c.stats_ver <= Version1 {
+        return hist_between_cnt;
+    }
+    top_n_between_count(c.top_n.as_deref(), low_encoded, high_encoded) as f64 + hist_between_cnt
 }
 
 // functions below are mainly for testing.
@@ -202,7 +434,7 @@ pub fn column_between_row_count(
     if let Err(e) = err {
         sc.handle_error(e)?;
     }
-    let mut count = between_row_count_on_column(sctx, c, a, b, &a_encoded, &b_encoded)?;
+    let mut count = between_row_count_on_column(c, a, b, &a_encoded, &b_encoded);
     if a.is_null() {
         count += c.histogram.null_count as f64;
     }

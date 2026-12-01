@@ -19,6 +19,7 @@
 
 pub mod asyncload;
 pub mod cmsketch;
+pub mod cmsketch_util;
 pub mod column;
 pub mod fmsketch;
 pub mod histogram;
