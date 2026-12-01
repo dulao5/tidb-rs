@@ -197,7 +197,7 @@ tikv-jemallocator = "0.6"
 chrono = { version = "0.4", default-features = false }
 futures = "0.3"
 heck = "0.3"
-kvproto = { git = "https://github.com/pingcap/kvproto.git" }
+kvproto = { git = "https://github.com/pingcap/kvproto.git", rev = "623e58e60fa95c26b356cc6b9c266b0418a08710" }
 openssl = "0.10.80"
 protobuf = "2.8"
 raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
@@ -207,18 +207,18 @@ slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debu
 slog-global = { version = "0.1", git = "https://github.com/tikv/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 thiserror = "1.0"
 time = { version = "0.2.23" }
-tipb = { git = "https://github.com/pingcap/tipb.git" }
+tipb = { git = "https://github.com/pingcap/tipb.git", rev = "5f9928e91afe4ac82c770cc9cd5fb2c804a7555e" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
+yatp = { git = "https://github.com/tikv/yatp.git", rev = "21a5070e78a4ca1855ad01227d11e9042cf17aa7" }
 
 # Same patches as TiKV; Cargo.lock pins the git revisions TiKV's lock uses.
 [patch.crates-io]
 # tipb (and kvproto) are generated for PingCAP's rust-protobuf 2.8 fork.
-protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
-protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8" }
+protobuf = { git = "https://github.com/pingcap/rust-protobuf", rev = "de31a47f395c2f46dbfea2545517ea1b27ad0096" }
+protobuf-codegen = { git = "https://github.com/pingcap/rust-protobuf", rev = "de31a47f395c2f46dbfea2545517ea1b27ad0096" }
 # Only resolved, never built here (optional deps of error_code/tidb_query_common).
-raft = { git = "https://github.com/tikv/raft-rs", branch = "master" }
-raft-proto = { git = "https://github.com/tikv/raft-rs", branch = "master" }
+raft = { git = "https://github.com/tikv/raft-rs", rev = "ad13f3d90780f53aea2488c6a4b76c0d334bf136" }
+raft-proto = { git = "https://github.com/tikv/raft-rs", rev = "ad13f3d90780f53aea2488c6a4b76c0d334bf136" }
 
 [profile.dev.build-override]
 # Parser table generation runs in build.rs; unoptimised it is very slow.

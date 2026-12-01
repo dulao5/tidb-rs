@@ -1,0 +1,29 @@
+tidb-rs
+Copyright 2026 The tidb-rs Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product is a Rust port of the SQL layer of TiDB v8.5.8.
+Large parts of its source code are translations of TiDB's Go source code;
+each translated function names its Go origin in a `// go:` comment.
+  TiDB, Copyright PingCAP, Inc.
+  Licensed under the Apache License, Version 2.0.
+
+Some of that translated TiDB code carries third-party notices that TiDB itself
+passes on; their license texts are in the LICENSES directory:
+  - Parts of the session, type-conversion and table code derive from the ql
+    project (Copyright The ql Authors), BSD-3-Clause: LICENSES/QL-LICENSE.
+  - Parts derive from strutil, BSD-3-Clause: LICENSES/STRUTIL-LICENSE.
+  - The collation tables are generated from Unicode data, Unicode License
+    (Unicode-DFS-2016): LICENSES/Unicode-DFS-2016-LICENSE.
+
+The directory third_party/tikv contains copies of TiKV's TiDB-query crates,
+taken from a fork of TiKV v8.5.8 (see third_party/tikv/PROVENANCE.md).
+  TiKV, Copyright TiKV Project Authors.
+  Licensed under the Apache License, Version 2.0.
+  third_party/tikv/tidb_query_expr/src/impl_vec.rs also contains code under the
+  PostgreSQL License; its notice is kept in that file.
+
+Behaviour is compared against TiDB v8.5.8 and its TiKV client library
+client-go (Copyright TiKV Project Authors, Apache License, Version 2.0);
+test vectors in this repository are generated from that code.
