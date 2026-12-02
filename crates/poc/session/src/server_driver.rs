@@ -1893,6 +1893,7 @@ impl QueryCtx for PocSessionCtx {
             ParseOptions {
                 window_functions: vars.enable_window_function,
                 sql_mode: SQLMode(vars.sql_mode),
+                ..ParseOptions::default()
             }
         } else {
             self.session

@@ -172,6 +172,8 @@ pub enum Literal {
     Decimal(String),
     Float(f64),
     Str(String),
+    /// Non-UTF-8 string literal bytes preserved from `ast::Datum::RawBytes`.
+    RawBytes(Vec<u8>),
 }
 
 /// Comparison operators.
@@ -377,7 +379,15 @@ pub fn parse_one(sql: &str) -> Result<ast::Stmt, SqlError> {
 /// Like [`parse_one`], using `opts` (e.g. session `sql_mode`). The VS1 router (`poc-session`)
 /// looks at the AST before it lowers it with [`lower_statement`].
 pub fn parse_one_with(sql: &str, opts: &tidb_parser::ParseOptions) -> Result<ast::Stmt, SqlError> {
-    let out = tidb_parser::parse(sql, opts).map_err(|e| parse_error(sql, &e))?;
+    parse_one_with_bytes(sql.as_bytes(), opts)
+}
+
+/// Raw-bytes counterpart of [`parse_one_with`] for non-UTF-8 client SQL payloads.
+pub fn parse_one_with_bytes(
+    sql: &[u8],
+    opts: &tidb_parser::ParseOptions,
+) -> Result<ast::Stmt, SqlError> {
+    let out = tidb_parser::parse_bytes(sql, opts).map_err(|e| parse_error_bytes(sql, &e))?;
     let mut stmts = out.stmts;
     match stmts.len() {
         0 => Err(SqlError::new(1065, "Query was empty")),
@@ -392,11 +402,30 @@ fn parse_error(sql: &str, e: &tidb_parser::ParseError) -> SqlError {
     SqlError::new(code, msg)
 }
 
+fn parse_error_bytes(sql: &[u8], e: &tidb_parser::ParseError) -> SqlError {
+    let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql, e);
+    SqlError::new(code, String::from_utf8_lossy(&msg).into_owned())
+}
+
 /// Lower one parsed statement. `sql` is the text it was parsed from (field texts are slices
 /// of it).
 pub fn lower_statement(stmt: &ast::Stmt, sql: &str) -> Result<Lowered, SqlError> {
+    lower_statement_bytes(
+        stmt,
+        sql.as_bytes(),
+        tidb_parser::gocharset::encoding::Encoding::UTF8,
+    )
+}
+
+/// Lower one parsed statement from raw SQL bytes and parse-time `character_set_client` encoding.
+pub fn lower_statement_bytes(
+    stmt: &ast::Stmt,
+    raw_sql: &[u8],
+    client_enc: tidb_parser::gocharset::encoding::Encoding,
+) -> Result<Lowered, SqlError> {
     let mut cx = Lowerer {
-        sql,
+        raw_sql,
+        client_enc,
         params: Vec::new(),
     };
     let stmt = match stmt {
@@ -522,7 +551,8 @@ fn statement_kind(kind: &str) -> &str {
 }
 
 struct Lowerer<'a> {
-    sql: &'a str,
+    raw_sql: &'a [u8],
+    client_enc: tidb_parser::gocharset::encoding::Encoding,
     /// Byte offsets of the `?` seen so far (temporarily stored in `Expr::Param`).
     params: Vec<usize>,
 }
@@ -613,12 +643,19 @@ impl Lowerer<'_> {
         let Some(e) = &f.expr else {
             return Err(unsupported("this select field"));
         };
-        let text = f
+        let raw_slice = f
             .text
-            .and_then(|sp| self.sql.get(sp.start()..sp.end()))
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+            .and_then(|sp| self.raw_sql.get(sp.start()..sp.end()))
+            .unwrap_or(&[]);
+        let (decoded, _) = self
+            .client_enc
+            .transform(raw_slice, tidb_parser::gocharset::encoding::OpDecodeReplace);
+        let text = match std::str::from_utf8(&decoded) {
+            Ok(s) => s.trim().to_owned(),
+            Err(_) => tidb_parser::go_utf8_replace_per_byte(&decoded)
+                .trim()
+                .to_owned(),
+        };
         Ok(Field::Expr {
             expr: self.expr(e)?,
             alias: f.as_name.o.clone(),
@@ -963,6 +1000,7 @@ fn literal(d: &ast::Datum) -> Result<Literal, SqlError> {
         ast::Datum::Float(f) => Literal::Float(*f),
         ast::Datum::Decimal(s) => Literal::Decimal(s.clone()),
         ast::Datum::Str(s) => Literal::Str(s.clone()),
+        ast::Datum::RawBytes(b) => Literal::RawBytes(b.clone()),
         ast::Datum::Hex(_) | ast::Datum::Bit(_) => {
             return Err(unsupported("hexadecimal and bit literals"));
         }
@@ -1581,5 +1619,48 @@ mod tests {
         for sql in ["SHOW TABLES", "SHOW DATABASES", "SHOW STATUS"] {
             assert_eq!(err(sql).code, 1235, "{sql}");
         }
+    }
+
+    #[test]
+    fn parse_one_with_bytes_and_lower_raw_bytes_and_gbk() {
+        let utf8_opts = tidb_parser::ParseOptions::default();
+        let raw_sql = b"SELECT '\xff\xfe'";
+        let stmt = parse_one_with_bytes(raw_sql, &utf8_opts).unwrap();
+        let lowered = lower_statement_bytes(
+            &stmt,
+            raw_sql,
+            tidb_parser::resolve_parse_encoding(utf8_opts.charset_client),
+        )
+        .unwrap();
+        let Statement::Select(sel) = lowered.stmt else {
+            panic!("expected Select");
+        };
+        let Field::Expr { expr, .. } = &sel.fields[0] else {
+            panic!("expected Expr field");
+        };
+        assert_eq!(expr, &Expr::Literal(Literal::RawBytes(vec![0xff, 0xfe])));
+
+        let gbk_opts = tidb_parser::ParseOptions {
+            charset_client: "gbk",
+            charset_connection: "gbk",
+            collation_connection: "gbk_chinese_ci",
+            ..tidb_parser::ParseOptions::default()
+        };
+        let gbk_sql = b"SELECT '\xd6\xd0\xce\xc4'";
+        let stmt = parse_one_with_bytes(gbk_sql, &gbk_opts).unwrap();
+        let lowered = lower_statement_bytes(
+            &stmt,
+            gbk_sql,
+            tidb_parser::resolve_parse_encoding(gbk_opts.charset_client),
+        )
+        .unwrap();
+        let Statement::Select(sel) = lowered.stmt else {
+            panic!("expected Select");
+        };
+        let Field::Expr { expr, text, .. } = &sel.fields[0] else {
+            panic!("expected Expr field");
+        };
+        assert_eq!(expr, &Expr::Literal(Literal::Str("中文".into())));
+        assert_eq!(text, "'中文'");
     }
 }

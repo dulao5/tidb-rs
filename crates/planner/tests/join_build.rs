@@ -216,7 +216,7 @@ fn with_plan<R>(
     };
     let mut builder = new_plan_builder(&[]);
     builder.init(&mut vars, Some(is), None);
-    builder.sql_text = sql;
+    builder.raw_sql = sql.as_bytes();
     builder.resolve_ctx = Some(resolve_ctx);
     let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx());
     ctx.has_dirty_content = Some(Arc::new(|_| false));

@@ -299,6 +299,7 @@ fn v_init_connect(
     let opts = tidb_parser::ParseOptions {
         window_functions: vars.enable_window_function,
         sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
+        ..tidb_parser::ParseOptions::default()
     };
     if tidb_parser::parse(normalized_value, &opts).is_err() {
         return fail(

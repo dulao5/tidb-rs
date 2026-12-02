@@ -192,9 +192,13 @@ pub struct PlanBuilder<'ast> {
     /// `tryLockMDLAndUpdateSchemaIfNecessary`): the caller hands it in, as to the
     /// preprocessor (`with_domain_info_schema`).
     pub domain_is: Option<InfoSchemaHandle>,
-    /// The SQL text the statement's AST was parsed from: Go keeps a node's text in the node
-    /// (`ast.Node.Text`), the Rust AST keeps byte spans into this text.
-    pub sql_text: &'ast str,
+    /// The raw SQL bytes the statement's AST was parsed from: Go keeps a node's text and
+    /// parse-time `Encoding` in the node (`ast.Node.SetText(enc, raw)`), while the Rust AST
+    /// keeps byte spans into these raw bytes.
+    pub raw_sql: &'ast [u8],
+    /// Parse/prepare-time `character_set_client` encoding used to lazily decode `SelectField`
+    /// spans (`None` defaults to `Encoding::UTF8`).
+    pub client_enc: Option<tidb_parser::gocharset::encoding::Encoding>,
     /// visitInfo is used for privilege check.
     pub visit_info: Vec<VisitInfo>,
     /// Session user and host from `SessionVars.user` (populated in `init`), used when
@@ -499,7 +503,11 @@ impl<'ast> PlanBuilder<'ast> {
         }
         let resolve_ctx = self.resolve_ctx.clone().unwrap_or_default();
         let mut node_w = new_node_w_with_ctx(&mut explain.stmt, resolve_ctx);
-        node_w.set_text(self.sql_text);
+        node_w.set_raw_sql(
+            self.raw_sql,
+            self.client_enc
+                .unwrap_or(tidb_parser::gocharset::encoding::Encoding::UTF8),
+        );
         let opt_res = crate::optimize::optimize_stmt(ctx, &mut node_w, is, None);
         if is_cost_trace {
             ctx.vars.stmt_ctx_mut().enable_optimize_trace = origin_trace;

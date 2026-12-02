@@ -588,6 +588,9 @@ impl HeapSizer {
             ] {
                 self.cistr(s);
             }
+            if let Some(raw) = &n.raw_col_name {
+                self.bytes += raw.capacity() as i64;
+            }
         }
     }
 }

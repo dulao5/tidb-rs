@@ -559,7 +559,7 @@ fn run(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
     let mut builder = new_plan_builder(&[]);
     builder.init(&mut vars, Some(is), None);
-    builder.sql_text = sql;
+    builder.raw_sql = sql.as_bytes();
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
@@ -699,7 +699,7 @@ fn run_aggop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
     let mut builder = new_plan_builder(&[]);
     builder.init(&mut vars, Some(is), None);
-    builder.sql_text = sql;
+    builder.raw_sql = sql.as_bytes();
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
@@ -1058,7 +1058,7 @@ fn run_winop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
     let mut builder = new_plan_builder(&[]);
     builder.init(&mut vars, Some(is), None);
-    builder.sql_text = sql;
+    builder.raw_sql = sql.as_bytes();
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));
@@ -1430,7 +1430,7 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
     let mut builder = new_plan_builder(&[]);
     builder.init(&mut vars, Some(is), None);
-    builder.sql_text = sql;
+    builder.raw_sql = sql.as_bytes();
     builder.resolve_ctx = Some(resolve_ctx);
 
     let wh = Arc::new(new_static_warn_handler(0));

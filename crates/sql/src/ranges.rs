@@ -105,6 +105,11 @@ pub fn literal_num(lit: &Literal) -> Result<Option<Num>, SqlError> {
                 "comparing an integer column with the non-numeric string '{s}'"
             ))
         })?,
+        Literal::RawBytes(_) => {
+            return Err(SqlError::not_supported(
+                "comparing an integer column with a non-UTF-8 byte string",
+            ));
+        }
     }))
 }
 
@@ -162,7 +167,9 @@ fn negate(l: Literal) -> Result<Literal, SqlError> {
             None => format!("-{s}"),
         }),
         Literal::Float(f) => Literal::Float(-f),
-        Literal::Str(_) => return Err(SqlError::not_supported("negating a string")),
+        Literal::Str(_) | Literal::RawBytes(_) => {
+            return Err(SqlError::not_supported("negating a string"));
+        }
     })
 }
 

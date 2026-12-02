@@ -10,20 +10,46 @@ use crate::{
     },
     actions_rt::SrcText,
     ctx::Ctx,
-    lexer::Tok,
+    gocharset::encoding::Encoding,
+    lexer::{Tok, TokenArena, TokenValue},
     span::Span,
 };
 
-/// Source text handle passed to actions as `$lexer`.
+/// Source bytes + token side-table handle passed to actions as `$lexer`.
 pub struct Src<'a> {
-    pub src: &'a str,
+    pub src: &'a [u8],
+    pub toks: &'a [Tok],
+    pub arena: &'a TokenArena,
+    pub client_enc: Encoding,
     pub no_backslash_escapes: bool,
 }
 
 impl SrcText for Src<'_> {
     #[inline]
-    fn src_str(&self, span: Span) -> &str {
+    fn src_bytes(&self, span: Span) -> &[u8] {
         &self.src[span.start()..span.end()]
+    }
+
+    #[inline]
+    fn token_value(&self, t: &Tok) -> Option<&TokenValue> {
+        self.arena.get(t.val_idx)
+    }
+
+    #[inline]
+    fn raw_ident_at_end(&self, end: usize) -> Option<&[u8]> {
+        if !self.arena.has_raw_bytes {
+            return None;
+        }
+        let idx = self.toks.binary_search_by_key(&end, |t| t.end).ok()?;
+        match self.arena.get(self.toks[idx].val_idx) {
+            Some(TokenValue::RawBytes(b)) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn client_encoding(&self) -> Encoding {
+        self.client_enc
     }
 
     #[inline]
@@ -116,10 +142,20 @@ pub struct Driver {
 }
 
 impl Driver {
-    pub fn parse(&mut self, src: &str, toks: &[Tok], ctx: &Ctx) -> Outcome {
+    pub(crate) fn parse_bytes(
+        &mut self,
+        src: &[u8],
+        toks: &[Tok],
+        arena: &TokenArena,
+        client_enc: Encoding,
+        ctx: &Ctx,
+    ) -> Outcome {
         let t = tables();
         let lx = Src {
             src,
+            toks,
+            arena,
+            client_enc,
             no_backslash_escapes: ctx.sql_mode.has_no_backslash_escapes_mode(),
         };
         self.states.clear();
@@ -132,9 +168,9 @@ impl Driver {
         // Mirrors Go `Scanner.stmtStartPos` (`pkg/parser/lexer.go:115-127`).
         let mut stmt_start_pos = 0usize;
         loop {
-            let (tid, ts, te) = match toks.get(i) {
-                Some(tk) => (tk.id, tk.start as u32, tk.end as u32),
-                None => (EOF, eof_pos, eof_pos),
+            let (tid, ts, te, val_idx) = match toks.get(i) {
+                Some(tk) => (tk.id, tk.start as u32, tk.end as u32, tk.val_idx),
+                None => (EOF, eof_pos, eof_pos, u32::MAX),
             };
             let s = *self.states.last().unwrap();
             let a = t.action(s, tid);
@@ -145,6 +181,7 @@ impl Driver {
                     id: tid,
                     start: ts as usize,
                     end: te as usize,
+                    val_idx,
                 }));
                 self.spans.push((ts, te));
                 i += 1;
@@ -176,11 +213,10 @@ impl Driver {
                     // invoked from `StatementList` actions at `parser.y:12481,12491`):
                     // `te` is the reader offset right after the lookahead token (`';'` or EOF).
                     let mut end_pos = te as usize;
-                    let bytes = src.as_bytes();
-                    if end_pos > 0 && bytes[end_pos - 1] == b'\n' {
+                    if end_pos > 0 && src[end_pos - 1] == b'\n' {
                         end_pos -= 1;
                     }
-                    if stmt_start_pos < end_pos && bytes[stmt_start_pos] == b'\n' {
+                    if stmt_start_pos < end_pos && src[stmt_start_pos] == b'\n' {
                         stmt_start_pos += 1;
                     }
                     let start = stmt_start_pos.min(end_pos);

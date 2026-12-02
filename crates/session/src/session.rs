@@ -3031,6 +3031,7 @@ impl Session {
         let parse_opts = tidb_parser::ParseOptions {
             window_functions: core.sctx.vars.enable_window_function,
             sql_mode: tidb_base::mysql::SQLMode(core.sctx.vars.sql_mode),
+            ..tidb_parser::ParseOptions::default()
         };
         let load =
             tidb_parser::parse(sql, &parse_opts)

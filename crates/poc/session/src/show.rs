@@ -469,6 +469,11 @@ fn literal_to_datum(lit: &Literal) -> Datum {
         Literal::Str(s) => {
             tidb_types::datum::new_collation_string_datum(s.as_str(), DefaultCollationName)
         }
+        Literal::RawBytes(b) => {
+            let mut d = Datum::default();
+            d.set_string(b.clone(), DefaultCollationName);
+            d
+        }
     }
 }
 

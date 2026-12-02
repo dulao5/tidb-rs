@@ -172,7 +172,10 @@ pub fn plan_cache_preprocess(
             ..Default::default()
         };
         let mut node_w = new_node_w(&mut stmt.prepared_ast.stmt);
-        node_w.set_text(&stmt.stmt_text);
+        node_w.set_raw_sql(
+            &stmt.stmt_raw_bytes,
+            tidb_parser::resolve_parse_encoding(stmt.parse_charset_client),
+        );
         let mut opts: Vec<PreprocessOpt> =
             vec![Box::new(in_prepare), with_preprocessor_return(ret)];
         if let Some(d) = domain_is {
@@ -410,7 +413,10 @@ pub fn generate_new_plan(
     let resolve_ctx = std::sync::Arc::clone(&stmt.resolve_ctx);
     let stmt_ast: &mut Stmt = &mut stmt.prepared_ast.stmt;
     let mut node_w = new_node_w_with_ctx(stmt_ast, resolve_ctx);
-    node_w.set_text(&stmt.stmt_text);
+    node_w.set_raw_sql(
+        &stmt.stmt_raw_bytes,
+        tidb_parser::resolve_parse_encoding(stmt.parse_charset_client),
+    );
     let res = optimize_ast_node(vars, &mut node_w, is);
     vars.stmt_ctx_mut().in_prepared_plan_building = false;
     let (p, names) = res?;

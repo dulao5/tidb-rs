@@ -715,6 +715,7 @@ pub(crate) fn value_expr_go_value(v: &ast::ValueExpr) -> GoValue {
             GoValue::Decimal(Box::new(dec))
         }
         ast::Datum::Str(s) => GoValue::String(s.as_bytes().to_vec()),
+        ast::Datum::RawBytes(b) => GoValue::String(b.clone()),
         ast::Datum::Hex(b) => GoValue::HexLiteral(HexLiteral(b.clone())),
         ast::Datum::Bit(b) => GoValue::BitLiteral(BitLiteral(b.clone())),
     }

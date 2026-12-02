@@ -130,10 +130,59 @@ pub enum Datum {
     /// `MyDecimal`, kept as its canonical string.
     Decimal(String),
     Str(String),
+    /// String literal whose converted bytes are not valid UTF-8 (e.g., raw invalid UTF-8
+    /// bytes under `utf8mb4` client fast path, or `latin1`/`binary` non-UTF-8 literals).
+    RawBytes(Vec<u8>),
     /// `HexLiteral` (x'..' / 0x..).
     Hex(Vec<u8>),
     /// `BitLiteral` (b'..' / 0b..).
     Bit(Vec<u8>),
+}
+
+impl Datum {
+    /// Returns the raw byte slice if this datum is a string literal (`Str` or `RawBytes`).
+    pub fn as_str_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Datum::Str(s) => Some(s.as_bytes()),
+            Datum::RawBytes(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Consumes this datum and returns its raw bytes if it is a string literal.
+    pub fn into_str_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Datum::Str(s) => Some(s.into_bytes()),
+            Datum::RawBytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Build a string datum from raw bytes (`Str` if valid UTF-8, `RawBytes` otherwise).
+    pub fn from_str_bytes(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(s) => Datum::Str(s),
+            Err(e) => Datum::RawBytes(e.into_bytes()),
+        }
+    }
+
+    /// Concatenate two string literal datums (`Str` / `RawBytes`), matching Go adjacent
+    /// string literal concatenation (`StringLiteral stringLit`).
+    pub fn concat_str_datum(self, rhs: Datum) -> Datum {
+        match (self, rhs) {
+            (Datum::Str(mut a), Datum::Str(b)) => {
+                a.push_str(&b);
+                Datum::Str(a)
+            }
+            (a, b) => {
+                let mut buf = a.into_str_bytes().unwrap_or_default();
+                if let Some(rb) = b.as_str_bytes() {
+                    buf.extend_from_slice(rb);
+                }
+                Datum::from_str_bytes(buf)
+            }
+        }
+    }
 }
 
 /// `ast.ValueExpr` (test_driver.ValueExpr): a datum plus the charset/collation of its type.
@@ -154,7 +203,7 @@ impl ValueExpr {
     /// `ast.NewValueExpr(value, charset, collate)` with test_driver's `DefaultTypeForValue`.
     pub fn new(datum: Datum, charset: &'static str, collate: &'static str) -> Self {
         let (charset, collate) = match datum {
-            Datum::Str(_) => (charset, collate),
+            Datum::Str(_) | Datum::RawBytes(_) => (charset, collate),
             _ => (crate::charset::CHARSET_BIN, crate::charset::COLLATION_BIN),
         };
         ValueExpr {
@@ -373,13 +422,13 @@ impl FromNode for VectorElementType {
 /// Parser-internal `likeEscapeSpec` (LIKE ... ESCAPE).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LikeEscapeSpec {
-    pub escape: String,
+    pub escape: Vec<u8>,
     pub explicit: bool,
 }
 impl FromNode for LikeEscapeSpec {
     fn from_node(_: Node) -> Self {
         LikeEscapeSpec {
-            escape: "\\".into(),
+            escape: b"\\".to_vec(),
             explicit: false,
         }
     }
@@ -1238,12 +1287,28 @@ pub struct WildCardField {
     pub table: CIStr,
 }
 
+/// Parsed `FieldAsName` / `FieldAsNameOpt`: valid UTF-8 alias plus optional raw wire bytes
+/// when a `stringLit` or `latin1`/`binary` backtick alias contains non-UTF-8 bytes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FieldAsName {
+    pub name: String,
+    pub raw_name: Option<Vec<u8>>,
+}
+impl FromNode for FieldAsName {
+    fn from_node(_: Node) -> Self {
+        FieldAsName::default()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SelectField {
     pub offset: usize,
     pub wild_card: Option<Box<WildCardField>>,
     pub expr: Option<Expr>,
     pub as_name: CIStr,
+    /// Raw alias bytes when a string/backtick column alias contains non-UTF-8 bytes (e.g.
+    /// `SELECT 1 AS 'a\xffb'` or `latin1` ``SELECT 1 AS `a\xe9\x80b` ``).
+    pub as_name_raw: Option<Vec<u8>>,
     /// setNodeText(field, src[offset:end]) -- stored as a span, not a copied string
     pub text: Option<Span>,
 }

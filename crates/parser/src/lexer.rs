@@ -1,7 +1,8 @@
 //! Hand-written lexer producing the token stream the LR driver consumes.
 //!
-//! Mirrors the *token classification* rules of TiDB `lexer.go`/`misc.go` that matter for
-//! grammar acceptance (not literal value conversion):
+//! Mirrors the token classification and per-token `character_set_client` conversion rules of TiDB
+//! `pkg/parser/lexer.go` / `misc.go`:
+//!   * operates directly on raw `&[u8]` SQL bytes (no whole-payload UTF-8 validation)
 //!   * keywords from `tokenMap` (case-insensitive), not when adjacent to '.'
 //!   * `btFuncTokenMap` keywords only when followed by '(' (allowing whitespace under `IGNORE_SPACE`)
 //!   * `windowFuncTokenMap` keywords only when window functions are enabled
@@ -13,13 +14,17 @@
 //!   * `/*! ... */`, `/*T![..] ... */` are transparent; `/*+ ... */` -> hintComment after
 //!     SELECT/INSERT/REPLACE/UPDATE/DELETE/CREATE/PARTITION, otherwise a comment
 //!   * @var / @@[global.|session.|local.]var, numbers (int/dec/float/hex/bit), strings, `quoted`
-//!
-//! Not handled (deliberately out of scope): literal value conversion, client charset decoding,
-//! `/*T!` feature gating.
+//!   * `skip_rune(client_enc)` inside quoted strings / identifiers / `@` variables so multi-byte
+//!     trail bytes (e.g. GBK `0x5c`/`0x27`/`0x22`/`0x60`) are never misread as escapes or quotes
+//!   * per-token `convert2_connection` (string literals) and `convert2_system` (identifiers)
+//!     stored in a side-table [`TokenArena`] with lazy `t.invalid` strict `1300` tokens.
 use std::collections::{HashMap, HashSet};
 
 use tidb_base::mysql::SQLMode;
 
+use crate::ParseOptions;
+use crate::ctx::Diagnostic;
+use crate::gocharset::encoding::{Encoding, EncodingTpUTF8, OpDecodeReplace, OpReplaceNoErr};
 use crate::keywords_gen::{BUILTIN_FUNCS, HINTED_TOKENS, KEYWORDS, WINDOW_FUNCS};
 use crate::token_map::TOKEN_IDS;
 
@@ -27,6 +32,66 @@ use crate::token_map::TOKEN_IDS;
 pub struct LexError {
     pub pos: usize,
     pub msg: String,
+}
+
+/// Converted token payload stored in [`TokenArena`] when a token cannot use the zero-copy
+/// source slice fast path (`Tok::val_idx == u32::MAX`).
+#[derive(Debug, Clone)]
+pub(crate) enum TokenValue {
+    /// Valid UTF-8 string after unquoting and `convert2_connection` / `convert2_system`.
+    Str(String),
+    /// Non-UTF-8 raw bytes preserved by `utf8mb4` client fast path or `latin1`/`binary` encoding.
+    RawBytes(Vec<u8>),
+    /// Strict-mode `1300` error attached to a `t.invalid` token; surfaced only if the LR driver
+    /// actually inspects/fails on this token (matching Go's pull-based `Lexer.Lex()`).
+    InvalidError(Diagnostic),
+    /// Lexer error (e.g., unterminated string/comment or stray byte) deferred on a `t.invalid`
+    /// token at its exact position so earlier strict `1300` or syntax errors take precedence,
+    /// matching Go's pull-based `Scanner.Lex()`.
+    LexError(LexError),
+}
+
+impl TokenValue {
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(s) => TokenValue::Str(s),
+            Err(e) => TokenValue::RawBytes(e.into_bytes()),
+        }
+    }
+}
+
+/// Side table of converted token values produced during lexing.
+#[derive(Debug, Default)]
+pub(crate) struct TokenArena {
+    values: Vec<TokenValue>,
+    pub(crate) has_raw_bytes: bool,
+}
+
+impl TokenArena {
+    pub(crate) fn push(&mut self, val: TokenValue) -> u32 {
+        if matches!(val, TokenValue::RawBytes(_)) {
+            self.has_raw_bytes = true;
+        }
+        let idx = self.values.len() as u32;
+        self.values.push(val);
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: u32) -> Option<&TokenValue> {
+        if idx == u32::MAX {
+            None
+        } else {
+            self.values.get(idx as usize)
+        }
+    }
+}
+
+/// Tokenized output of [`Lexer::tokenize`].
+pub(crate) struct TokenStream {
+    pub(crate) toks: Vec<Tok>,
+    pub(crate) arena: TokenArena,
+    pub(crate) warnings: Vec<Diagnostic>,
 }
 
 pub struct TokenTable {
@@ -189,12 +254,14 @@ impl Default for TokenTable {
     }
 }
 
-/// One token: grammar terminal id plus its byte range in the source.
+/// One token: grammar terminal id, byte range in the source, and optional [`TokenArena`] index.
 #[derive(Clone, Copy, Debug)]
 pub struct Tok {
     pub id: u32,
     pub start: usize,
     pub end: usize,
+    /// Index into [`TokenArena`], or `u32::MAX` for the zero-copy source slice fast path.
+    pub val_idx: u32,
 }
 
 fn is_ident_char(c: u8) -> bool {
@@ -211,29 +278,157 @@ fn is_go_ascii_space(c: u8) -> bool {
     c.is_ascii_whitespace() || c == 0x0b
 }
 
+/// Unquote a quoted MySQL string literal (`'...'` / `"..."`) directly on raw bytes, using
+/// `client_enc.mb_len` to protect multi-byte trail bytes (e.g. GBK `0x5c`/`0x27`/`0x22`) from
+/// being misread as backslash escapes or closing quotes (Go `pkg/parser/lexer.go` `scanString`).
+// go-part: pkg/parser/lexer.go Scanner.scanString L1
+pub(crate) fn unquote_string_bytes(
+    raw: &[u8],
+    no_backslash_escapes: bool,
+    client_enc: Encoding,
+) -> Vec<u8> {
+    if raw.len() < 2 {
+        return raw.to_vec();
+    }
+    let q = raw[0];
+    let body = &raw[1..raw.len() - 1];
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < body.len() {
+        let c = body[i];
+        if c > 0x7f {
+            let n = client_enc.mb_len(&body[i..]);
+            if n > 0 {
+                let end = (i + n as usize).min(body.len());
+                out.extend_from_slice(&body[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if c == b'\\' && !no_backslash_escapes {
+            i += 1;
+            if i < body.len() {
+                match body[i] {
+                    b'n' => out.push(b'\n'),
+                    b't' => out.push(b'\t'),
+                    b'r' => out.push(b'\r'),
+                    b'0' => out.push(0),
+                    b'b' => out.push(0x08),
+                    b'Z' => out.push(0x1a),
+                    b'%' => out.extend_from_slice(b"\\%"),
+                    b'_' => out.extend_from_slice(b"\\_"),
+                    other => out.push(other),
+                }
+                i += 1;
+            }
+        } else if c == q && body.get(i + 1) == Some(&q) {
+            out.push(q);
+            i += 2;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Unquote a backtick-quoted identifier (`` `...` ``) directly on raw bytes, using
+/// `client_enc.mb_len` to protect multi-byte trail bytes (e.g. GBK `0x60`) from being misread
+/// as closing backticks (Go `pkg/parser/lexer.go` `scanQuotedIdent`).
+// go-part: pkg/parser/lexer.go Scanner.scanQuotedIdent L1
+pub(crate) fn unquote_ident_bytes(raw: &[u8], client_enc: Encoding) -> Vec<u8> {
+    if raw.len() < 2 || raw[0] != b'`' {
+        return raw.to_vec();
+    }
+    let body = &raw[1..raw.len() - 1];
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < body.len() {
+        let c = body[i];
+        if c > 0x7f {
+            let n = client_enc.mb_len(&body[i..]);
+            if n > 0 {
+                let end = (i + n as usize).min(body.len());
+                out.extend_from_slice(&body[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if c == b'`' && body.get(i + 1) == Some(&b'`') {
+            out.push(b'`');
+            i += 2;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Unquote a token's raw bytes according to its leading delimiter (`` ` ``, `'`, `"`, or bare).
+pub(crate) fn unquote_token_bytes(
+    raw: &[u8],
+    no_backslash_escapes: bool,
+    client_enc: Encoding,
+) -> Vec<u8> {
+    if raw.len() >= 2 && raw[0] == b'`' {
+        unquote_ident_bytes(raw, client_enc)
+    } else if raw.len() >= 2 && (raw[0] == b'\'' || raw[0] == b'"') {
+        unquote_string_bytes(raw, no_backslash_escapes, client_enc)
+    } else {
+        raw.to_vec()
+    }
+}
+
 pub struct Lexer<'a> {
     tt: &'a TokenTable,
     s: &'a [u8],
-    src: &'a str,
     p: usize,
     in_bang: bool,
     pub window_funcs: bool,
     sql_mode: SQLMode,
+    client_enc: Encoding,
+    conn_enc: Encoding,
+    convert_tokens: bool,
     out: Vec<Tok>,
+    arena: TokenArena,
+    warnings: Vec<Diagnostic>,
     upper: String,
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(tt: &'a TokenTable, src: &'a str, window_funcs: bool, sql_mode: SQLMode) -> Self {
+    pub fn new_bytes(tt: &'a TokenTable, s: &'a [u8], opts: &ParseOptions) -> Self {
         Lexer {
             tt,
-            s: src.as_bytes(),
-            src,
+            s,
             p: 0,
             in_bang: false,
-            window_funcs,
-            sql_mode,
-            out: Vec::with_capacity(src.len() / 3),
+            window_funcs: opts.window_functions,
+            sql_mode: opts.sql_mode,
+            client_enc: crate::resolve_parse_encoding(opts.charset_client),
+            conn_enc: crate::resolve_parse_encoding(opts.charset_connection),
+            convert_tokens: true,
+            out: Vec::with_capacity(s.len() / 3),
+            arena: TokenArena::default(),
+            warnings: Vec::new(),
+            upper: String::new(),
+        }
+    }
+
+    pub fn new_digester(tt: &'a TokenTable, s: &'a [u8]) -> Self {
+        Lexer {
+            tt,
+            s,
+            p: 0,
+            in_bang: false,
+            window_funcs: true,
+            sql_mode: SQLMode(0),
+            client_enc: Encoding::UTF8,
+            conn_enc: Encoding::UTF8,
+            convert_tokens: false,
+            out: Vec::with_capacity(s.len() / 3),
+            arena: TokenArena::default(),
+            warnings: Vec::new(),
             upper: String::new(),
         }
     }
@@ -249,6 +444,16 @@ impl<'a> Lexer<'a> {
             id,
             start,
             end: self.p,
+            val_idx: u32::MAX,
+        });
+    }
+    fn push_val(&mut self, id: u32, start: usize, val: TokenValue) {
+        let val_idx = self.arena.push(val);
+        self.out.push(Tok {
+            id,
+            start,
+            end: self.p,
+            val_idx,
         });
     }
     fn err(&self, msg: &str) -> LexError {
@@ -258,16 +463,115 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub fn tokenize(mut self) -> Result<Vec<Tok>, LexError> {
-        self.tokenize_inner()?;
-        Ok(self.fuse())
+    pub(crate) fn tokenize(mut self) -> TokenStream {
+        if let Err(e) = self.tokenize_inner() {
+            let pos = e.pos;
+            let val_idx = self.arena.push(TokenValue::LexError(e));
+            self.out.push(Tok {
+                id: self.tt.t.invalid,
+                start: pos,
+                end: pos,
+                val_idx,
+            });
+        }
+        let arena = std::mem::take(&mut self.arena);
+        let warnings = std::mem::take(&mut self.warnings);
+        let toks = self.fuse();
+        TokenStream {
+            toks,
+            arena,
+            warnings,
+        }
     }
 
     /// Tokenize without multi-token fusion and stop cleanly on any lex error, returning all
-    /// tokens scanned before the error (for `digester::normalize`, matching Go `sqlDigester`).
+    /// tokens scanned before the error (for `digester::normalize_bytes`, matching Go `sqlDigester`).
     pub(crate) fn tokenize_raw_lossy(mut self) -> Vec<Tok> {
         let _ = self.tokenize_inner();
         self.out
+    }
+
+    /// Per-token `convert2Connection` (`pkg/parser/lexer.go:172-190`).
+    // go: pkg/parser/lexer.go Scanner.convert2Connection L1
+    fn push_string_lit(&mut self, start: usize) {
+        let t = self.tt.t;
+        let raw = &self.s[start..self.p];
+        if !self.convert_tokens || raw.is_ascii() {
+            // Pure-ASCII string literals are identical across UTF8/GBK/Latin1/Bin/ASCII.
+            self.push(t.string_lit, start);
+            return;
+        }
+        let unquoted = unquote_string_bytes(
+            raw,
+            self.sql_mode.has_no_backslash_escapes_mode(),
+            self.client_enc,
+        );
+        // Step 1: UTF-8 client fast path (Go `mysql.IsUTF8Charset(s.client.Name())` -> no-op).
+        if self.client_enc.tp() == EncodingTpUTF8 {
+            self.push_val(t.string_lit, start, TokenValue::from_bytes(unquoted));
+            return;
+        }
+        // Step 2: client decoding via OpDecodeReplace.
+        let (decoded, res) = self.client_enc.transform(&unquoted, OpDecodeReplace);
+        if let Err(e) = res {
+            let sql_err = tidb_base::terror::to_sql_error(&e);
+            let diag = Diagnostic {
+                msg: String::from_utf8_lossy(&sql_err.message).into_owned(),
+                pos: start,
+                code: sql_err.code,
+            };
+            if self.sql_mode.has_strict_mode() && self.client_enc.tp() == self.conn_enc.tp() {
+                // Lazy strict 1300: emit `t.invalid` with attached diagnostic; the LR driver
+                // raises it only if parsing actually reaches this token.
+                self.push_val(t.invalid, start, TokenValue::InvalidError(diag));
+                return;
+            }
+            self.warnings.push(diag);
+        }
+        // Step 3: cross-charset connection replacement (OpReplaceNoErr, silent).
+        let final_bytes: Vec<u8> = if self.client_enc.tp() != self.conn_enc.tp() {
+            let (conn_bytes, _) = self.conn_enc.transform(&decoded, OpReplaceNoErr);
+            conn_bytes.into_owned()
+        } else {
+            decoded.into_owned()
+        };
+        self.push_val(t.string_lit, start, TokenValue::from_bytes(final_bytes));
+    }
+
+    /// Per-token `convert2System` (`pkg/parser/lexer.go:162-169`), used for `identifier`,
+    /// `quotedIdentifier`, and `ANSI_QUOTES` double-quoted identifiers.
+    // go: pkg/parser/lexer.go Scanner.convert2System L1
+    fn push_identifier(&mut self, start: usize, quoted: QuotedKind) {
+        let t = self.tt.t;
+        let raw = &self.s[start..self.p];
+        if !self.convert_tokens || raw.is_ascii() {
+            self.push(t.identifier, start);
+            return;
+        }
+        let unquoted = match quoted {
+            QuotedKind::Bare => raw.to_vec(),
+            QuotedKind::Backtick => unquote_ident_bytes(raw, self.client_enc),
+            QuotedKind::AnsiDoubleQuote => unquote_string_bytes(
+                raw,
+                self.sql_mode.has_no_backslash_escapes_mode(),
+                self.client_enc,
+            ),
+        };
+        let (decoded, res) = self.client_enc.transform(&unquoted, OpDecodeReplace);
+        if let Err(e) = res {
+            // `convert2System` ALWAYS appends a warning, never a hard error even in strict mode.
+            let sql_err = tidb_base::terror::to_sql_error(&e);
+            self.warnings.push(Diagnostic {
+                msg: String::from_utf8_lossy(&sql_err.message).into_owned(),
+                pos: start,
+                code: sql_err.code,
+            });
+        }
+        self.push_val(
+            t.identifier,
+            start,
+            TokenValue::from_bytes(decoded.into_owned()),
+        );
     }
 
     fn tokenize_inner(&mut self) -> Result<(), LexError> {
@@ -307,16 +611,15 @@ impl<'a> Lexer<'a> {
                 b'\'' | b'"' => {
                     self.string()?;
                     // go-part: pkg/parser/lexer.go Scanner.Lex L1 (ANSI_QUOTES double-quoted identifier)
-                    let tok = if c == b'"' && self.sql_mode.has_ansi_quotes_mode() {
-                        t.identifier
+                    if c == b'"' && self.sql_mode.has_ansi_quotes_mode() {
+                        self.push_identifier(start, QuotedKind::AnsiDoubleQuote);
                     } else {
-                        t.string_lit
-                    };
-                    self.push(tok, start)
+                        self.push_string_lit(start);
+                    }
                 }
                 b'`' => {
                     self.quoted_ident()?;
-                    self.push(t.identifier, start)
+                    self.push_identifier(start, QuotedKind::Backtick);
                 }
                 b'0'..=b'9' => self.number(),
                 b'.' if self.peek_at(1).is_ascii_digit() && !self.ident_before_dot() => {
@@ -392,7 +695,7 @@ impl<'a> Lexer<'a> {
                 .out
                 .last()
                 .is_some_and(|tk| self.tt.hinted.contains(&tk.id));
-        match self.src[self.p..].find("*/") {
+        match self.s[self.p..].windows(2).position(|w| w == b"*/") {
             Some(k) => self.p += k + 2,
             None => return Err(self.err("unterminated comment")),
         }
@@ -402,12 +705,20 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// Go `Scanner.scanString` with `skipRune(s.client)` (`pkg/parser/lexer.go:779-810, 1153-1160`).
     fn string(&mut self) -> Result<(), LexError> {
         let q = self.peek();
         let backslash_escape = !self.sql_mode.has_no_backslash_escapes_mode();
         self.p += 1;
         while self.p < self.s.len() {
             let c = self.s[self.p];
+            if c > 0x7f {
+                let n = self.client_enc.mb_len(&self.s[self.p..]);
+                if n > 0 {
+                    self.p += n as usize;
+                    continue;
+                }
+            }
             if c == b'\\' && backslash_escape {
                 if self.p + 1 >= self.s.len() {
                     self.p = self.s.len();
@@ -440,10 +751,18 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// Go `Scanner.scanQuotedIdent` with `skipRune(s.client)` (`pkg/parser/lexer.go:710-733`).
     fn quoted_ident(&mut self) -> Result<(), LexError> {
         self.p += 1;
         while self.p < self.s.len() {
             let c = self.s[self.p];
+            if c > 0x7f {
+                let n = self.client_enc.mb_len(&self.s[self.p..]);
+                if n > 0 {
+                    self.p += n as usize;
+                    continue;
+                }
+            }
             self.p += 1;
             if c == b'`' {
                 if self.peek() == b'`' {
@@ -462,9 +781,13 @@ impl<'a> Lexer<'a> {
         self.p += 1;
         if self.peek() == b'@' {
             self.p += 1;
-            for pre in ["global.", "session.", "local."] {
-                if self.src.len() >= self.p + pre.len()
-                    && self.src[self.p..self.p + pre.len()].eq_ignore_ascii_case(pre)
+            for pre in [
+                b"global.".as_slice(),
+                b"session.".as_slice(),
+                b"local.".as_slice(),
+            ] {
+                if self.s.len() >= self.p + pre.len()
+                    && self.s[self.p..self.p + pre.len()].eq_ignore_ascii_case(pre)
                 {
                     self.p += pre.len();
                     break;
@@ -521,7 +844,7 @@ impl<'a> Lexer<'a> {
             while is_ident_char(self.peek()) {
                 self.p += 1
             }
-            return self.push(t.identifier, start);
+            return self.push_identifier(start, QuotedKind::Bare);
         }
         if self.peek() == b'0' && matches!(self.peek_at(1), b'x' | b'b') {
             let hex = self.peek_at(1) == b'x';
@@ -538,7 +861,7 @@ impl<'a> Lexer<'a> {
                 while is_ident_char(self.peek()) {
                     self.p += 1
                 }
-                return self.push(t.identifier, start);
+                return self.push_identifier(start, QuotedKind::Bare);
             }
             return self.push(if hex { t.hex_lit } else { t.bit_lit }, start);
         }
@@ -569,17 +892,22 @@ impl<'a> Lexer<'a> {
                 while is_ident_char(self.peek()) {
                     self.p += 1
                 }
-                return self.push(t.identifier, start);
+                return self.push_identifier(start, QuotedKind::Bare);
             }
         }
         if tok == t.int_lit && is_ident_char(self.peek()) {
             while is_ident_char(self.peek()) {
                 self.p += 1
             }
-            return self.push(t.identifier, start);
+            return self.push_identifier(start, QuotedKind::Bare);
         }
         // Go's toInt: an integer beyond uint64 is a decimal literal.
-        if tok == t.int_lit && self.src[start..self.p].parse::<u64>().is_err() {
+        if tok == t.int_lit
+            && std::str::from_utf8(&self.s[start..self.p])
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_none()
+        {
             tok = t.dec_lit;
         }
         self.push(tok, start)
@@ -591,16 +919,27 @@ impl<'a> Lexer<'a> {
         while is_ident_char(self.peek()) {
             self.p += 1
         }
-        let lit = &self.src[start..self.p];
+        let lit_bytes = &self.s[start..self.p];
+        if !lit_bytes.is_ascii() {
+            // Non-ASCII bare identifiers are never SQL keywords or charset introducers.
+            self.push_identifier(start, QuotedKind::Bare);
+            return;
+        }
+        // Safe: `lit_bytes.is_ascii()` guarantees valid UTF-8.
+        let lit = std::str::from_utf8(lit_bytes).expect("ascii is valid utf-8");
         // _charset introducer (handleIdent: any charset GetCharsetInfo knows, even unsupported)
         if let Some(cs) = lit.strip_prefix('_')
             && crate::charset::introducer_charset(cs).is_some()
         {
             return self.push(t.underscore_cs, start);
         }
-        // qualified name parts are never keywords
+        // qualified name parts are never keywords (raw-byte check avoids &str slice over earlier tokens)
         let next_dot = self.peek() == b'.';
-        let prev_dot = self.src[..start].trim_end_matches(' ').ends_with('.');
+        let mut prev_pos = start;
+        while prev_pos > 0 && self.s[prev_pos - 1] == b' ' {
+            prev_pos -= 1;
+        }
+        let prev_dot = prev_pos > 0 && self.s[prev_pos - 1] == b'.';
         if next_dot || prev_dot {
             return self.push(t.identifier, start);
         }
@@ -712,6 +1051,7 @@ impl<'a> Lexer<'a> {
                         id,
                         start: a.start,
                         end: v[i + n - 1].end,
+                        val_idx: u32::MAX,
                     });
                     i += n;
                 }
@@ -723,4 +1063,11 @@ impl<'a> Lexer<'a> {
         }
         o
     }
+}
+
+#[derive(Clone, Copy)]
+enum QuotedKind {
+    Bare,
+    Backtick,
+    AnsiDoubleQuote,
 }

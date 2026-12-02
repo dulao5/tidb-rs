@@ -490,8 +490,9 @@ fn build_and_optimize_logical_plan_round(
         Some(InfoSchemaHandle(is.snapshot())),
         Some(Arc::clone(hint_processor)),
     );
-    // The Rust AST keeps byte spans into the text it was parsed from (Go: ast.Node.Text).
-    builder.sql_text = node.text();
+    // The Rust AST keeps byte spans into the raw bytes it was parsed from (Go: ast.Node.SetText).
+    builder.raw_sql = node.raw_sql();
+    builder.client_enc = Some(node.client_enc());
 
     let res = build_and_optimize_with_builder(ctx, node, is, &mut builder, checked);
     // defer builder.HandleUnusedViewHints()

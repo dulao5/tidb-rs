@@ -137,6 +137,11 @@ pub fn get_time_value(
                 err?;
                 value
             }
+            AstDatum::RawBytes(b) => {
+                let (value, err) = parse_time(&tc, b, tp, fsp);
+                err?;
+                value
+            }
             AstDatum::Int(i) => {
                 let (value, err) = parse_time_from_num(&tc, *i, tp, fsp);
                 err?;

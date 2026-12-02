@@ -1659,6 +1659,7 @@ impl QueryCtx for TiDBContext {
         let opts = ParseOptions {
             window_functions: vars.enable_window_function,
             sql_mode: SQLMode(vars.sql_mode),
+            ..ParseOptions::default()
         };
         let out =
             tidb_parser::parse(sql, &opts).map_err(|e| tidb_parser::format_parse_error(sql, &e))?;
