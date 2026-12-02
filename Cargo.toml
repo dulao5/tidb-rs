@@ -197,9 +197,12 @@ tidb-server = { path = "crates/server" }
 # refresh + `needExpireAfterTTL` + `BackoffType::PdRpc` (`client-rust#46`), shared `Arc`
 # `Region`/`Store`/`KvClient` + `CodecRetryClient` + lazy `ReplicaSelector` (`client-rust#47`),
 # Linux `TCP_USER_TIMEOUT` (`client-rust#48`), PD timeout/error sanitization/`BoPDRPC`
-# (`client-rust#49`, `#50`), PD startup `initRetry` (`client-rust#51`), and hung-PD TSO timing
-# parity / lock-free PD RPCs / failed-reconnect coalescing (`client-rust#52`, `#53`, merged).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "beb7080f8fb4aefed5f42e398b8136f94ef3f67d", default-features = false, features = ["client-go-metrics"] }
+# (`client-rust#49`, `#50`), PD startup `initRetry` (`client-rust#51`), hung-PD TSO timing
+# parity / lock-free PD RPCs / failed-reconnect coalescing (`client-rust#52`, `#53`),
+# `MaxTS`/`SafeTsCache`/`BatchCommands` failpoints (`client-rust#54`), `ScanLockRequest`
+# `apply_shard` end-key OOM fix (`client-rust#55`), and optimistic prewrite early
+# `WriteConflict` on larger-TS locks (`client-rust#56`, merged).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "a4c98c6777a43e121c431e5603ae4dcfac997be3", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
