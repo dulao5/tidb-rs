@@ -40,7 +40,7 @@ impl LogicalOptRule for BuildKeySolver {
 /// L2: returns `Result<(), Error>` so `DataSource::build_key_info` can propagate `N0`
 /// synchronous `InfoSchemaV2` SIEVE cache misses (`ErrLatestTableNotResident`) and
 /// incompatible-metadata / boundary errors to `tidb-session` for async warm-up and retry.
-// go: buildKeyInfo L2 [M-PLAN] (returns Result to propagate ErrLatestTableNotResident from DataSource.BuildKeyInfo)
+// go: buildKeyInfo L2 (M-PLAN; returns Result to propagate ErrLatestTableNotResident from DataSource.BuildKeyInfo)
 pub fn build_key_info(ctx: &mut PlanCtx<'_>, lp: PlanId) -> Result<(), Error> {
     let children = ctx.arena.get(lp).children().to_vec();
     for child in children {

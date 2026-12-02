@@ -460,7 +460,7 @@ impl LogicalPlan for DataSource {
     /// incompatible-metadata (`1105`), and `blocked-by:*` errors from `get_latest_index_info`
     /// so `tidb-session` can asynchronously warm the table and retry planning; falls back to
     /// `Ok(())` on `domain not found for ctx` (mock/govec contexts), matching Go's `if err != nil { return }`.
-    // go: DataSource.BuildKeyInfo L2 [M-PLAN] (propagates ErrLatestTableNotResident / incompatible-metadata / blocked-by errors from get_latest_index_info)
+    // go: DataSource.BuildKeyInfo L2 (M-PLAN; propagates ErrLatestTableNotResident / incompatible-metadata / blocked-by errors from get_latest_index_info)
     fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
         self.schema_mut(&mut ctx.arena).keys.clear();
         let check = (ctx.vars.is_isolation("READ-COMMITTED") || self.is_for_update_read)
