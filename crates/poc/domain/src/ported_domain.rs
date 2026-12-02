@@ -129,7 +129,7 @@ impl tidb_kv::kv::Response for FailedResponse {
     }
 }
 
-/// The ported domain over the PoC's TiKV client (default 15 s schema lease per D5 = (b)).
+/// The ported domain over the PoC's TiKV client (default 45 s schema lease, matching Go).
 pub fn new_ported_domain(kv: KvClient) -> Arc<tidb_domain::Domain> {
     Arc::new(tidb_domain::new_domain(Arc::new(PocStorage::new(kv))))
 }

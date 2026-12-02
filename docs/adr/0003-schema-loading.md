@@ -3,6 +3,13 @@
 - Status: proposed (2026-10-23)
 - Update (2026-10-27): with `--schema-sync` (default) the node joins TiDB's schema sync and
   uses this design only as the fallback while it is not provably in sync; see ADR 0005.
+- Update (2026-12-02, owner decision): once initial schema sync has completed, reads that Go
+  TiDB v8.5.8 serves on its cached `InfoSchema` (including autocommit MaxTS point gets and
+  new-stack reads) no longer fall back to this ADR 0003 TSO path on schema-lease expiry while
+  registered or during a PD/etcd outage; they continue serving on the cached schema until
+  `SafePointCache::check_visibility` expires (~99 s), matching Go. This path remains for
+  `--schema-sync=false`, pre-sync startup, self-deregistration while PD/etcd is healthy, and
+  non-MaxTS PoC reads when deregistered.
 - Context: ADR 0001, "Correctness requirements for the read-only node". Code: `crates/meta`
   (`MetaReader`, `InfoSchema`, `SchemaCache`), `crates/kv`.
 
@@ -101,9 +108,11 @@ planning. Statements without a table, `SET` and `USE` do not request one early.
   newer or older than their snapshot. It would **not** be safe for writes. Go TiDB needs sync
   or MDL so that its *writes* never lag two versions behind. Writes must not be added on top
   of this design.
-- **No schema lease.** Go TiDB validates a cached schema against a lease and fails a
-  statement when it cannot reload within the lease. We read the version at every statement,
-  so freshness depends only on `start_ts`, not on a background loop.
+- **No schema lease.** Go TiDB validates a cached schema against a lease only when committing a
+  write transaction (`pkg/sessiontxn/isolation/base.go:577`); its reads (including autocommit
+  MaxTS point gets) never check the schema lease and keep serving on the cached `InfoSchema`
+  until `SafePointCache::CheckVisibility` (~99 s). On the ADR 0003 path we read the version at
+  every statement, so freshness depends only on `start_ts`, not on a background loop.
 - **GC.** If `start_ts` is older than the GC safe point, meta reads fail like any other
   stale read. That cannot happen with a fresh TSO.
 - **Cost of full reloads.** Every new version reloads every table's JSON. That is fine for

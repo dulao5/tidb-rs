@@ -128,14 +128,14 @@ struct Args {
     /// warning) with --status-port 0.
     #[arg(long)]
     advertise_status_port: Option<u16>,
-    /// Schema lease (Go's `--lease`, a Go duration such as `15s`, `45s`, or `45`; defaults to
-    /// `15s` per D5 = (b) / D06.5 spec §6 #14): synced statements use the cached schema while the
-    /// last successful reload is at most one lease old (measured in TSO, Go's `SchemaValidator`);
-    /// later reads fall back to the per-statement schema check.
+    /// Schema lease (Go's `--lease`, a Go duration such as `45s`, `15s`, or `45`; defaults to
+    /// `45s`, matching Go's `DefSchemaLease`, reloaded every `15s` per owner decision
+    /// 2026-12-02): bounds schema-sync staleness and deregistration while autocommit MaxTS
+    /// point gets follow Go's read path without checking the lease.
     #[arg(
         long,
         value_name = "DURATION",
-        default_value = "15s",
+        default_value = "45s",
         allow_hyphen_values = true
     )]
     lease: String,
@@ -199,8 +199,8 @@ struct Args {
 /// Parses a TiDB `lease` string (`cmd/tidb-server/main.go:463-472,712-719`):
 /// tries Go `time.ParseDuration(s)`, retries `format!("{s}s")` (so bare `"45"` -> `45s`),
 /// returns `Err` for unparsable or negative durations (`FATAL "invalid lease duration"`),
-/// and warns + falls back to [`tidb_domain::DEFAULT_SCHEMA_LEASE`] (`15s`, D5 = (b)) when `== 0`.
-// go: parseLease L2 (D5=(b): zero lease falls back to 15s default instead of Go's 45s)
+/// and warns + falls back to [`tidb_domain::DEFAULT_SCHEMA_LEASE`] (`45s`, matching Go) when `== 0`.
+// go: parseLease L1
 fn parse_lease(s: &str) -> Result<Duration, String> {
     let ns = tidb_base::gostd::time::parse_duration(s)
         .or_else(|_| tidb_base::gostd::time::parse_duration(&format!("{s}s")))?;
@@ -219,8 +219,8 @@ fn parse_lease(s: &str) -> Result<Duration, String> {
 }
 
 /// Returns whether a TOML config document explicitly defines a top-level `lease` key (before the
-/// first `[section]` table header). Used so `--config x.toml` without `lease` still honors
-/// `tidb-rs`'s `15s` default (`D5 = (b)`) instead of Go's generated `45s` `Config::default()`.
+/// first `[section]` table header), so `--config x.toml` without `lease` falls back to
+/// [`tidb_domain::DEFAULT_SCHEMA_LEASE`] (`45s`).
 fn toml_sets_top_level_lease(src: &str) -> bool {
     let mut in_multiline: Option<&str> = None;
     for raw_line in src.lines() {
@@ -260,7 +260,7 @@ fn toml_sets_top_level_lease(src: &str) -> bool {
 }
 
 /// Validates startup `--lease` and `--schema-sync-max-staleness` bounds (`max_staleness >= lease`,
-/// `D5 = (b)` / `D06.5` spec §6 #14).
+/// `D06.5` spec §7.1 D5).
 // glue: fail-fast startup validation before connecting to PD/TiKV
 fn validate_schema_lease_limits(
     schema_lease: Duration,
@@ -1743,40 +1743,41 @@ mod tests {
     }
 
     #[test]
-    fn default_schema_lease_is_15s_and_max_staleness_validated() {
+    fn default_schema_lease_is_45s_and_max_staleness_validated() {
         let args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
-        assert_eq!(args.lease, "15s");
+        assert_eq!(args.lease, "45s");
         let parsed = parse_lease(&args.lease).unwrap();
-        assert_eq!(parsed, Duration::from_secs(15));
+        assert_eq!(parsed, Duration::from_secs(45));
 
         // Go cmd/tidb-server/main.go:463-472,712-719 parity:
         // - bare seconds retry (`"45"` -> 45s)
         assert_eq!(parse_lease("45").unwrap(), Duration::from_secs(45));
         assert_eq!(parse_lease("45s").unwrap(), Duration::from_secs(45));
+        assert_eq!(parse_lease("15s").unwrap(), Duration::from_secs(15));
         assert_eq!(parse_lease("500ms").unwrap(), Duration::from_millis(500));
-        // - == 0 warns (with dur.String() == "0s") and falls back to tidb-rs default (15s)
-        assert_eq!(parse_lease("0s").unwrap(), Duration::from_secs(15));
-        assert_eq!(parse_lease("0").unwrap(), Duration::from_secs(15));
+        // - == 0 warns (with dur.String() == "0s") and falls back to default (45s)
+        assert_eq!(parse_lease("0s").unwrap(), Duration::from_secs(45));
+        assert_eq!(parse_lease("0").unwrap(), Duration::from_secs(45));
         // - negative or invalid string returns Err (caller logs FATAL "invalid lease duration" and exits 1)
         assert!(parse_lease("-5s").is_err());
         assert!(parse_lease("-5").is_err());
         assert!(parse_lease("not-a-duration").is_err());
 
-        // TOML top-level `lease` detection so `--config x.toml` without `lease` defaults to 15s.
+        // TOML top-level `lease` detection.
         assert!(!toml_sets_top_level_lease(""));
         assert!(!toml_sets_top_level_lease(
-            "# lease = \"45s\"\n[log]\nlevel = \"info\"\nlease = \"45s\"\n"
+            "# lease = \"15s\"\n[log]\nlevel = \"info\"\nlease = \"15s\"\n"
         ));
-        assert!(toml_sets_top_level_lease("lease = \"45s\"\n[log]\n"));
+        assert!(toml_sets_top_level_lease("lease = \"15s\"\n[log]\n"));
         assert!(toml_sets_top_level_lease("\"lease\" = \"45\"\n"));
         assert!(toml_sets_top_level_lease(
             "desc = \"\"\"\n[not_a_section]\n\"\"\"\nlease = \"30s\"\n"
         ));
 
-        // Default max_staleness == lease (15s) passes; max_staleness < lease is rejected.
+        // Default max_staleness == lease (45s) passes; max_staleness < lease is rejected.
         assert!(validate_schema_lease_limits(parsed, parsed).is_ok());
-        assert!(validate_schema_lease_limits(parsed, Duration::from_secs(30)).is_ok());
-        let err = validate_schema_lease_limits(parsed, Duration::from_secs(10)).unwrap_err();
+        assert!(validate_schema_lease_limits(parsed, Duration::from_secs(60)).is_ok());
+        let err = validate_schema_lease_limits(parsed, Duration::from_secs(30)).unwrap_err();
         assert!(err.contains("must not be shorter"), "{err}");
     }
 

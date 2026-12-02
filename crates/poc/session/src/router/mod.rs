@@ -107,9 +107,10 @@ pub enum Reason {
     Session(&'static str),
     /// Step 0: the two InfoSchema versions differ.
     SchemaVersion,
-    /// Step 0: the schema sync does not admit statements on the new stack: the schema lease
-    /// has expired, the node is not registered, or the ported domain's last reload failed
-    /// ([`PocEngine::admissible_schema_version`] is `None`).
+    /// Step 0: the schema sync has not completed initial sync yet, or the ported domain's last
+    /// reload failed relative to the PoC ([`PocEngine::admissible_schema_version`] is `None`).
+    /// Once initially synced, schema lease expiry alone does not trigger this fallback (owner
+    /// decision 2026-12-02: match Go's read path).
     SchemaLease,
     /// Step 0 (PREPARE): the new stack's InfoSchema has not loaded any metadata version yet
     /// (`schema_meta_version() == 0`).
@@ -931,11 +932,10 @@ impl Router {
     /// Step 0: the new stack may plan with its InfoSchema. The new stack gets it from the
     /// ported domain that the PoC domain's sync loop reloads (§4.1); a session without a
     /// domain (no schema sync) has none, and its planner returns `Blocked`, so the check
-    /// passes. Otherwise the schema sync must admit statements on the new stack
-    /// ([`Reason::SchemaLease`]): the new stack has no schema validator and no statement
-    /// guard, so past the schema lease, after deregistering, or after a failed reload of the
-    /// ported domain only the PoC's paths are safe. And the versions must be equal
-    /// ([`Reason::SchemaVersion`]).
+    /// passes. Otherwise initial schema sync must have completed and the ported domain must
+    /// not have diverged on reload ([`Reason::SchemaLease`]), and the versions must be equal
+    /// ([`Reason::SchemaVersion`]). Per owner decision (2026-12-02), schema lease expiry after
+    /// initial sync does not fall back to the PoC/TSO path, matching Go v8.5.8's read path.
     fn schema_check(&self, poc: &dyn PocEngine) -> Result<(), Reason> {
         let Some(v) = self.new.info_schema_version() else {
             return Ok(());

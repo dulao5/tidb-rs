@@ -12,9 +12,11 @@
 //!   When a [`SchemaSyncer`] is attached, non-cached reloads that advance the schema version
 //!   call `SchemaSyncer::update_self_version(0, version)` before resetting/updating
 //!   [`SchemaValidator`], matching Go `domain.go:831-852`.
-//! - Per owner decision `D5 = (b)` (`D06.5` spec §6 #14), [`DEFAULT_SCHEMA_LEASE`] is `15s`
-//!   (`7.5s` reload tick in `loadSchemaInLoop`), overriding Go's `45s` default while keeping
-//!   explicit leases via [`new_domain_with_lease`].
+//! - Per owner decision (2026-12-02, replacing `D5`'s 15s default), [`DEFAULT_SCHEMA_LEASE`]
+//!   matches Go's `45s` (`DefSchemaLease`), while `loadSchemaInLoop` reloads every `15s`
+//!   ([`DEFAULT_SCHEMA_RELOAD_INTERVAL`], capped at `schema_lease / 2` for shorter leases) so each
+//!   successful reload extends validity to `reload_start_ts + 45s` (`schema_validator.go:144-147`).
+//!   Explicit leases remain configurable via [`new_domain_with_lease`].
 //! - Only infoschema v2 exists (D06.3 spec §1.2): `useV2` is always true and there is no
 //!   v1 / v2 switch (`shouldUseV2` returns `(true, false)` after the first load).
 //! - `schemaFilter` (cross-keyspace, next-gen) and `domainutil.RepairInfo` (repair mode, a
@@ -110,9 +112,24 @@ pub struct DomainInitConfig {
     pub release_server_id: Option<ReleaseServerIdFn>,
 }
 
-/// Default schema lease for `tidb-rs` (owner decision `D5 = (b)`, `D06.5` spec §6 #14): `15s`
-/// (`loadSchemaInLoop` tick interval `7.5s`). Go TiDB v8.5.8 defaults to `45s`.
-pub const DEFAULT_SCHEMA_LEASE: Duration = Duration::from_secs(15);
+/// Default schema lease for `tidb-rs` (matching Go TiDB v8.5.8 `DefSchemaLease = 45s`; owner
+/// decision 2026-12-02, `D06.5` spec §7.1 D5).
+pub const DEFAULT_SCHEMA_LEASE: Duration = Duration::from_secs(45);
+
+/// Background schema reload cadence for the default `45s` lease (owner decision 2026-12-02):
+/// reloads every `15s` so each successful reload extends the `45s` lease validity window from the
+/// reload's TSO (`schema_validator.go:144-147`).
+pub const DEFAULT_SCHEMA_RELOAD_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Computes the background schema reload period for `schema_lease`: `15s` for the default `45s`
+/// lease (owner decision 2026-12-02), capped at `schema_lease / 2` (floor `1ms`) so shorter
+/// leases still reload at least twice per lease.
+// glue: shared schema reload cadence helper used by Domain::load_schema_in_loop and poc-domain
+pub fn schema_reload_interval(schema_lease: Duration) -> Duration {
+    (schema_lease / 2)
+        .min(DEFAULT_SCHEMA_RELOAD_INTERVAL)
+        .max(Duration::from_millis(1))
+}
 
 /// LoadSchemaDiffVersionGapThreshold is the threshold for version gap to reload domain by
 /// loading schema diffs
@@ -309,9 +326,9 @@ pub struct Domain {
     last_l1_peer_check: Mutex<Option<Instant>>,
 }
 
-/// `NewDomain`: constructs a [`Domain`] with the default 15 s schema lease
-/// ([`DEFAULT_SCHEMA_LEASE`], owner decision `D5 = (b)`).
-// go: NewDomain L2 (store, InfoCache, SchemaValidator, and optional SchemaSyncer; D5 15s default)
+/// `NewDomain`: constructs a [`Domain`] with the default 45 s schema lease
+/// ([`DEFAULT_SCHEMA_LEASE`], matching Go `DefSchemaLease`).
+// go: NewDomain L2 (store, InfoCache, SchemaValidator, and optional SchemaSyncer)
 pub fn new_domain(store: Arc<dyn Storage>) -> Domain {
     new_domain_with_lease(store, DEFAULT_SCHEMA_LEASE)
 }
@@ -750,6 +767,14 @@ impl Domain {
     // go: Domain.GetSchemaLease L1
     pub fn get_schema_lease(&self) -> Duration {
         self.schema_lease
+    }
+
+    /// Background reload tick interval used by [`Self::load_schema_in_loop`]: `15s` for the
+    /// default `45s` lease (owner decision 2026-12-02), capped at `schema_lease / 2` so shorter
+    /// leases still reload at least twice per lease.
+    // glue: schema reload cadence (15s for 45s lease, capped at lease/2 for short leases)
+    pub fn schema_reload_interval(&self) -> Duration {
+        schema_reload_interval(self.schema_lease)
     }
 
     /// IsLeaseExpired returns whether the schema lease has expired.
@@ -2426,16 +2451,17 @@ impl Domain {
         }
     }
 
-    /// Background schema reload loop driven by `schema_lease / 2` ticks, etcd
+    /// Background schema reload loop driven by [`Self::schema_reload_interval`] ticks (`15s` for
+    /// the default `45s` lease, capped at `schema_lease / 2`), etcd
     /// `/tidb/ddl/global_schema_version` watch notifications, and etcd session expiry.
-    // go: Domain.loadSchemaInLoop L2 (no failpoints or deferFn)
+    // go: Domain.loadSchemaInLoop L2 (15s reload cadence on 45s lease; no failpoints or deferFn)
     pub async fn load_schema_in_loop(&self) {
         let Some(syncer) = self.schema_syncer() else {
             return;
         };
-        // Lease renewal can run at any frequency.
-        // Use lease/2 here as recommend by paper.
-        let tick_interval = (self.schema_lease / 2).max(Duration::from_millis(1));
+        // Reload every 15s on the default 45s lease (owner decision 2026-12-02), capped at
+        // lease/2 for shorter leases; each successful reload extends validity from the reload TSO.
+        let tick_interval = self.schema_reload_interval();
         let mut ticker = tokio::time::interval(tick_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip tokio::time::interval's immediate first tick to match Go's time.NewTicker.

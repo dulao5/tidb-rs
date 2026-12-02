@@ -733,7 +733,7 @@ fn step0_schema_versions_must_be_equal() {
 /// the data. The ADR 0003 cache still holds the new stack's version, and the versions
 /// compare equal; the statement must still run on the PoC, whose path checks the schema at
 /// the statement's own timestamp. (The lease and the ported domain's reload are covered by
-/// the registry's `new_stack_schema_version_needs_an_admissible_lease`.)
+/// the registry's `new_stack_schema_version_matches_go_read_path_across_lease_expiry`.)
 #[test]
 fn step0_unadmissible_schema_lease_goes_to_the_poc() {
     let mut p = poc();
