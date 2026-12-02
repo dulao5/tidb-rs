@@ -1390,6 +1390,12 @@ fn main() {
                     &tidb_cfg.security.auth_token_jwks,
                     &tidb_cfg.security.auth_token_refresh_interval,
                 );
+                tidb_server::tls::init_session_token_cert_reload(
+                    &ctrl_handle,
+                    bg_cancel.clone(),
+                    &tidb_cfg.security.session_token_signing_cert,
+                    &tidb_cfg.security.session_token_signing_key,
+                );
                 let res = server_engine::serve(
                     tcp_listener,
                     unix_listener,

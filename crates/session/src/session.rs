@@ -2288,6 +2288,14 @@ impl Session {
         let text = self.core.sctx.vars.stmt_ctx().original_sql.clone();
         self.core.set_request_source(&stmt_label, &text);
 
+        if matches!(stmt_node, ast::Stmt::SetSessionStates(_)) {
+            return Err(
+                tidb_base::dbterror::ErrNotSupportedYet.gen_with_stack_by_args(
+                    tidb_base::go_args!["SET SESSION_STATES outside TiDBContext"],
+                ),
+            );
+        }
+
         // The planner's table lookups do not read TiKV (D06.3 spec §11.2).
         load_stmt_tables(&self.core.sctx, &stmt_node).await?;
 
@@ -2489,8 +2497,28 @@ impl Session {
     /// reuse: it is a cache of the plan cache's objects and is counted with the plan-cache
     /// exception A3, so the new session neither reads (a hit is a boundary stub) nor writes
     /// it (D13.1 spec §3).
-    // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
+    // glue: unnamed binary-protocol wrapper around prepare_stmt_inner
     pub async fn prepare_stmt(&mut self, sql: &str) -> Result<PreparedStmtInfo, Error> {
+        self.prepare_stmt_inner("", sql).await
+    }
+
+    /// Prepares a named text-protocol statement (`PREPARE <name> FROM '<sql>'`) directly into
+    /// `SessionVars.prepared_stmts` and `prepared_stmt_name_to_id` (used by `SET SESSION_STATES`).
+    // glue: named text-protocol prepare helper for TiDBContext::decode_session_states
+    pub async fn prepare_named_stmt(
+        &mut self,
+        name: &str,
+        sql: &str,
+    ) -> Result<PreparedStmtInfo, Error> {
+        self.prepare_stmt_inner(name, sql).await
+    }
+
+    // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
+    async fn prepare_stmt_inner(
+        &mut self,
+        name: &str,
+        sql: &str,
+    ) -> Result<PreparedStmtInfo, Error> {
         if let Some(dom) = &self.core.sctx.domain {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
         }
@@ -2563,7 +2591,11 @@ impl Session {
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&core.sctx);
         let mut retries = 0usize;
         let (prepare_exec, res) = loop {
-            let mut prepare_exec = new_prepare_exec(sql);
+            let mut prepare_exec = if name.is_empty() {
+                new_prepare_exec(sql)
+            } else {
+                new_prepare_exec(sql).with_name(name)
+            };
             let res = prepare_exec.next(core);
             let Err(err) = res else {
                 break (prepare_exec, res);
@@ -2602,6 +2634,62 @@ impl Session {
             param_count: prepare_exec.param_count,
             fields: prepare_exec.fields,
         })
+    }
+
+    /// Resets the statement context for `SET SESSION_STATES` (matching Go `ResetContextOfStmt`).
+    // glue: statement-context reset helper for TiDBContext::execute_stmt_inner
+    pub fn reset_context_for_set_session_states(&mut self, sql: &str) -> Result<(), Error> {
+        let stmt_node = ast::Stmt::SetSessionStates(Box::default());
+        tidb_executor::select::reset_context_of_stmt(&mut self.core, &stmt_node, sql)
+    }
+
+    /// Restores session states from `session_states` (Go `pkg/session/session.go:4755-4780`):
+    /// 1. Validates `bindings` (empty / `[]` is a no-op; non-empty returns `1235 blocked-by:D13.2`);
+    /// 2. Applies `system_vars` in `OrderByDependency` order, logging `WARN` and continuing on
+    ///    unsupported / experimental variables;
+    /// 3. Restores `SessionVars` and `StatementContext` last so warnings / `affected_rows` /
+    ///    `last_insert_id` / `prepared_stmt_id` / `current_db` are not overwritten by earlier steps.
+    ///
+    /// Prepared statements are restored first by `TiDBContext::decode_session_states` (which owns
+    /// the protocol-layer `stmts` map in `tidb-server`).
+    // go: session.DecodeSessionStates L2 (prepared statements handler runs in higher-rank TiDBContext; non-empty bindings return blocked-by:D13.2)
+    pub fn decode_session_states(
+        &mut self,
+        session_states: &tidb_sessionctx::sessionstates::SessionStates,
+    ) -> Result<(), Error> {
+        // Check session SQL bindings (D13.2 boundary: empty/[] -> Ok, non-empty -> blocked-by:D13.2).
+        tidb_sessionctx::sessionstates::check_session_bindings_for_decode(
+            &session_states.bindings,
+        )?;
+
+        // Decode session variables in dependency order (Go session.go:4765-4775).
+        if let Some(sys_vars) = &session_states.system_vars {
+            let names = tidb_sessionctx::variable::variable::order_by_dependency(
+                sys_vars.keys().map(String::as_str),
+            );
+            for name in names {
+                let val = &sys_vars[name];
+                if let Err(err) = self.core.sctx.vars.set_system_var(name, val) {
+                    tidb_base::log_warn!(
+                        "set session variable during decoding session states error",
+                        "name" => name,
+                        "value" => val.as_str(),
+                        "error" => &err,
+                    );
+                }
+            }
+        }
+
+        // Preserve InSetSessionStatesStmt even if inner prepared-statement restoration ran
+        // ResetContextOfStmt, so the next statement inherits PrevAffectedRows accurately.
+        self.core
+            .sctx
+            .vars
+            .stmt_ctx_mut()
+            .in_set_session_states_stmt = true;
+
+        // Decode SessionVars and StatementContext last (Go session.go:4779).
+        self.core.sctx.vars.decode_session_states(session_states)
     }
 
     /// ExecutePreparedStmt executes a prepared statement with pre-evaluated `Datum` arguments.

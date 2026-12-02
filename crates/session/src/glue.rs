@@ -90,6 +90,7 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
         ast::Stmt::Rollback(_) => "Rollback",
         ast::Stmt::Use(_) => "Use",
         ast::Stmt::Set(_) => "Set",
+        ast::Stmt::SetSessionStates(_) => "SetSessionStates",
         ast::Stmt::Show(_) => "Show",
         ast::Stmt::Execute(_) => "Execute",
         ast::Stmt::Kill(_) => "Kill",
@@ -112,6 +113,7 @@ pub fn get_stmt_label(node: &ast::Stmt) -> Result<String, Error> {
     match node {
         ast::Stmt::Select(_) => Ok("Select".to_owned()),
         ast::Stmt::Kill(_) => Ok("Kill".to_owned()),
+        ast::Stmt::SetSessionStates(_) => Ok("SetSessionStates".to_owned()),
         ast::Stmt::Explain(e) => {
             if matches!(e.stmt, ast::Stmt::Show(_)) {
                 Ok("DescTable".to_owned())

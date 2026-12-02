@@ -991,6 +991,8 @@ act("SetStmt", "set transaction TransactionChars", """{
         }
         Stmt::Set(Box::new(SetStmt { variables: assigns }))
     }""")
+act("SetStmt", "set sessionStates stringLit",
+    "Stmt::SetSessionStates(Box::new(SetSessionStatesStmt { session_states: tok_text($lexer, &$3) }))")
 act("TransactionChars", "TransactionChar", "$1")
 act("TransactionChars", "TransactionChars ',' TransactionChar", "{ let mut v = $1; v.extend($3); v }")
 TX_VAR = "vec![VariableAssignment { name: %s.into(), value: %s, is_system: true, ..Default::default() }]"

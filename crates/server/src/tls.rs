@@ -21,7 +21,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, ProtocolVersion, SignatureScheme};
 use tidb_base::tls::{TLS_VERSION_12, TLS_VERSION_13, TlsConnectionState};
 use tidb_base::{Error, errors};
-use tidb_privilege::GLOBAL_JWKS;
+use tidb_privilege::{GLOBAL_JWKS, GLOBAL_SESSION_TOKEN_CERT, LOAD_CERT_INTERVAL};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
 
@@ -533,6 +533,26 @@ pub fn init_jwks_reload(
             "jwks" => jwks_path,
         );
     }
+}
+
+/// Initializes `tidb_session_token` signing-certificate loading and periodic rotation on an
+/// explicit Tokio runtime handle (`ControlRuntime::handle()`), matching Go
+/// `pkg/domain/domain.go:3082-3101` (`Domain.LoadSigningCertLoop`).
+///
+/// Read-only nodes only need `cert_path` configured (no private key required); when `cert_path` is
+/// empty, this is a no-op and `tidb_session_token` remains fail-closed (`1045`).
+// glue: Go Domain.LoadSigningCertLoop control-plane reload wiring
+pub fn init_session_token_cert_reload(
+    runtime: &tokio::runtime::Handle,
+    cancel: CancellationToken,
+    cert_path: &str,
+    key_path: &str,
+) {
+    if cert_path.is_empty() {
+        return;
+    }
+    GLOBAL_SESSION_TOKEN_CERT.configure_paths(cert_path, key_path);
+    GLOBAL_SESSION_TOKEN_CERT.start_reload_loop(runtime, cancel, LOAD_CERT_INTERVAL);
 }
 
 /// Extracts a rank-0 [`TlsConnectionState`] from a completed `rustls::ServerConnection`.

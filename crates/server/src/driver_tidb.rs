@@ -10,8 +10,10 @@ use std::sync::atomic::Ordering;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
+use tidb_base::blocked::blocked_by;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
 use tidb_base::dbterror::exeerrors;
+use tidb_base::errno;
 use tidb_base::go_args;
 use tidb_base::mysql::{self, SQLMode};
 use tidb_base::tls::TlsConnectionState;
@@ -28,6 +30,7 @@ use tidb_privilege::{Handle as PrivHandle, UserPrivileges};
 use tidb_runtime::cancel::KillCancel;
 use tidb_session::{Dialect, Session};
 use tidb_sessionctx::session_mgr::{ProcessInfo, SessionManager, SessionMdlState};
+use tidb_sessionctx::sessionstates::{SessionStates, TombstonePreparedStmt};
 use tidb_sessionctx::variable::session::GlobalVarAccessor;
 use tidb_sessionctx::variable::tidb_defs::DefWaitTimeout;
 use tidb_sessiontxn::sctx::Oracle;
@@ -672,6 +675,160 @@ impl PreparedStatement for TiDBStatement {
     }
 }
 
+/// Returns `true` iff `err` is an explicit read-only write refusal (`1836`, `1290`) or a
+/// `blocked-by:*` (`1235`) unported-feature error eligible for deferred tombstone isolation
+/// during `SET SESSION_STATES` prepared-statement restoration.
+// glue: DML/blocked error classifier for SET SESSION_STATES prepared-statement tombstones
+pub fn is_read_only_or_blocked_prepare_error(err: &Error) -> bool {
+    blocked_by(err).is_some()
+        || err.code() == errno::ErrReadOnlyMode as isize
+        || err.code() == errno::ErrOptionPreventsStatement as isize
+}
+
+/// Deferred-error placeholder stored in `TiDBContext.stmts` (and `PocSessionCtx.stmts`) when
+/// `SET SESSION_STATES` encounters a prepared DML or not-yet-ported statement on a read-only
+/// node. Preserves the original `stmt_id` and `param_types`, logs a `WARN`, and always fails
+/// loudly with `deferred_err` if executed.
+pub struct TombstonePreparedStatement {
+    core: PreparedStmtCore,
+    deferred_err: Error,
+}
+
+impl TombstonePreparedStatement {
+    /// Constructs a [`TombstonePreparedStatement`] preserving `id`, `param_types`, `sql`, and
+    /// `deferred_err`. When `param_types` is empty (e.g. a statement prepared on Go but never
+    /// executed yet before `SHOW SESSION_STATES`), derives `num_params` from `tidb_parser::parse`.
+    // glue: constructor for SET SESSION_STATES DML/blocked prepared-statement tombstones
+    pub fn new(id: u32, sql: String, param_types: Vec<u8>, deferred_err: Error) -> Self {
+        let num_params = if param_types.is_empty() {
+            tidb_parser::parse(&sql, &tidb_parser::ParseOptions::default())
+                .map(|out| out.param_markers)
+                .unwrap_or(0)
+        } else {
+            param_types.len() / 2
+        };
+        let mut core = PreparedStmtCore::new(id, num_params, sql);
+        core.set_params_type(param_types);
+        Self { core, deferred_err }
+    }
+}
+
+#[async_trait]
+impl PreparedStatement for TombstonePreparedStatement {
+    // glue: PreparedStatement.id
+    fn id(&self) -> u32 {
+        self.core.id()
+    }
+
+    // glue: PreparedStatement.execute (always returns the deferred read-only / blocked error)
+    async fn execute(
+        &mut self,
+        _ctx: &mut dyn QueryCtx,
+        _args: Vec<BinaryParam>,
+    ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
+        Err(self.deferred_err.clone())
+    }
+
+    // glue: PreparedStatement.needs_reset
+    fn needs_reset(&self, _ctx: &dyn QueryCtx) -> bool {
+        self.core.needs_reset()
+    }
+
+    // glue: PreparedStatement.append_param
+    fn append_param(
+        &mut self,
+        ctx: &dyn QueryCtx,
+        param_id: usize,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        self.core.append_param(ctx, param_id, data)
+    }
+
+    // glue: PreparedStatement.check_long_data_size
+    fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+        self.core.check_long_data_size(ctx)
+    }
+
+    // glue: PreparedStatement.num_params
+    fn num_params(&self) -> usize {
+        self.core.num_params()
+    }
+
+    // glue: PreparedStatement.bound_params
+    fn bound_params(&self) -> &[Option<Vec<u8>>] {
+        self.core.bound_params()
+    }
+
+    // glue: PreparedStatement.set_params_type
+    fn set_params_type(&mut self, params_type: Vec<u8>) {
+        self.core.set_params_type(params_type);
+    }
+
+    // glue: PreparedStatement.get_params_type
+    fn get_params_type(&self) -> &[u8] {
+        self.core.get_params_type()
+    }
+
+    // glue: PreparedStatement.store_result_set
+    fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>) {
+        self.core.store_result_set(rs);
+    }
+
+    // glue: PreparedStatement.get_result_set
+    fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
+        self.core.get_result_set()
+    }
+
+    // glue: PreparedStatement.take_result_set
+    fn take_result_set(&mut self) -> Option<Box<dyn CursorResultSet>> {
+        self.core.take_result_set()
+    }
+
+    // glue: PreparedStatement.reset
+    async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.core.reset(ctx).await
+    }
+
+    // glue: PreparedStatement.close
+    async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.core.reset(ctx).await?;
+        if let Some(se) = ctx.as_tidb_session_mut() {
+            se.vars_mut().remove_prepared_stmt(self.core.id());
+        }
+        Ok(())
+    }
+
+    // glue: PreparedStatement.get_cursor_active
+    fn get_cursor_active(&self) -> bool {
+        self.core.get_cursor_active()
+    }
+
+    // glue: PreparedStatement.set_cursor_active
+    fn set_cursor_active(&mut self, active: bool) {
+        self.core.set_cursor_active(active);
+    }
+
+    // glue: PreparedStatement.store_row_container
+    fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>) {
+        self.core.store_row_container(container);
+    }
+
+    // glue: PreparedStatement.get_row_container
+    fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>> {
+        self.core.get_row_container()
+    }
+
+    // glue: PreparedStatement.sql
+    fn sql(&self) -> &str {
+        self.core.sql()
+    }
+
+    // glue: tombstone is not backed by a PlanCacheStmt
+    fn cache_stmt_id(&self) -> Option<u32> {
+        None
+    }
+}
+
 impl TiDBDriver {
     /// Opens a new [`TiDBContext`] configured with connection ID, capability, collation, and TLS state.
     // go: TiDBDriver.OpenCtx L2 (session-state migration handler and extensions deferred; read-only node)
@@ -808,6 +965,30 @@ impl TiDBContext {
         stmt: QueryStmt,
         source_sql: Option<&str>,
     ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        if let tidb_parser::ast::Stmt::SetSessionStates(ref s) = *stmt.node {
+            let res: Result<(), Error> = async {
+                self.session.load_common_global_variables_if_needed()?;
+                self.session
+                    .reset_context_for_set_session_states(&stmt.raw_sql)?;
+                let states = tidb_executor::simple::parse_set_session_states(&s.session_states)?;
+                // Validate D13.2 bindings boundary before mutating prepared statements so a
+                // rejected payload leaves existing session prepared statements untouched.
+                tidb_sessionctx::sessionstates::check_session_bindings_for_decode(
+                    &states.bindings,
+                )?;
+                self.decode_session_states(&states).await?;
+                self.session.decode_session_states(&states)?;
+                Ok(())
+            }
+            .await;
+            return match res {
+                Ok(()) => Ok(None),
+                Err(err) => {
+                    self.session.vars().stmt_ctx().append_error(err.clone());
+                    Err(err)
+                }
+            };
+        }
         if let Some(res) = self.try_execute_server_admin_stmt(&stmt.node) {
             return match res {
                 Ok(()) => Ok(None),
@@ -921,6 +1102,27 @@ impl TiDBContext {
         self.stmts.get(&stmt_id).map(|s| s.as_ref())
     }
 
+    /// Returns all currently registered binary prepared statement IDs in ascending order.
+    // glue: accessor for PocSessionCtx thin SET SESSION_STATES bridge
+    pub fn prepared_stmt_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.stmts.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// If `stmt_id` is a deferred-error tombstone recorded during `SET SESSION_STATES`, returns
+    /// its deferred error.
+    // glue: accessor for PocSessionCtx thin SET SESSION_STATES bridge
+    pub fn tombstone_error(&self, stmt_id: u32) -> Option<Error> {
+        self.session
+            .vars()
+            .state
+            .prepared_stmts
+            .get(&stmt_id)
+            .and_then(|ptr| ptr.downcast_ref::<TombstonePreparedStmt>())
+            .map(|t| t.deferred_err.clone())
+    }
+
     /// Prepares a binary-protocol SQL statement and registers it in `self.stmts`
     /// (`driver_tidb.go:407-432`).
     // go: TiDBContext.Prepare L1
@@ -954,6 +1156,116 @@ impl TiDBContext {
     // glue: return checked-out statement to TiDBContext.stmts
     pub fn put_statement(&mut self, stmt: Box<dyn PreparedStatement>) {
         self.stmts.insert(stmt.id(), stmt);
+    }
+
+    /// Restores prepared statements from `session_states` (Go `pkg/server/driver_tidb.go:480-520`):
+    /// preserves each statement's original `stmt_id`, `stmt_db`, `param_types`, and text-protocol
+    /// `prepared_stmt_name_to_id` mapping. Prepared DML or not-yet-ported statements (`1836`,
+    /// `1290`, or `blocked-by:*`) are isolated as explicit deferred-error tombstones so they do
+    /// not poison restoration of the rest of the session's read-only prepared statements.
+    // go: TiDBContext.DecodeSessionStates L2 (restores binary & named text prepared statements; isolates DML/blocked statements as deferred-error tombstones)
+    pub async fn decode_session_states(
+        &mut self,
+        session_states: &SessionStates,
+    ) -> Result<(), Error> {
+        let Some(prepared_stmts) = session_states.prepared_stmts.as_ref() else {
+            return Ok(());
+        };
+        if prepared_stmts.is_empty() {
+            return Ok(());
+        }
+
+        let saved_prepared_stmt_id = self.session.vars_mut().get_next_prepared_stmt_id();
+        let saved_current_db = self.session.vars().current_db.clone();
+
+        let mut entries: Vec<(u32, &tidb_sessionctx::sessionstates::PreparedStmtInfo)> =
+            prepared_stmts
+                .iter()
+                .map(|(&id, info)| (id, info))
+                .collect();
+        entries.sort_by_key(|(id, _)| *id);
+
+        let result: Result<(), Error> = async {
+            for (id, info) in entries {
+                self.session
+                    .vars_mut()
+                    .set_next_prepared_stmt_id(id.wrapping_sub(1));
+                self.session.vars_mut().current_db = info.stmt_db.clone();
+
+                if info.name.is_empty() {
+                    match self.prepare(&info.stmt_text).await {
+                        Ok((stmt_id, _, _)) => {
+                            if let Some(stmt) = self.stmts.get_mut(&stmt_id) {
+                                stmt.set_params_type(info.param_types.clone());
+                            }
+                        }
+                        Err(err) if is_read_only_or_blocked_prepare_error(&err) => {
+                            tidb_base::log_warn!(
+                                "deferring unsupported or write prepared statement during SET SESSION_STATES",
+                                "stmt_id" => id,
+                                "error" => &err,
+                            );
+                            let tombstone_session = Arc::new(TombstonePreparedStmt {
+                                stmt_id: id,
+                                sql: info.stmt_text.clone(),
+                                deferred_err: err.clone(),
+                            });
+                            self.session
+                                .vars_mut()
+                                .add_prepared_stmt(id, tombstone_session)?;
+                            self.stmts.insert(
+                                id,
+                                Box::new(TombstonePreparedStatement::new(
+                                    id,
+                                    info.stmt_text.clone(),
+                                    info.param_types.clone(),
+                                    err,
+                                )),
+                            );
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    match self
+                        .session
+                        .prepare_named_stmt(&info.name, &info.stmt_text)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(err) if is_read_only_or_blocked_prepare_error(&err) => {
+                            tidb_base::log_warn!(
+                                "deferring unsupported or write named prepared statement during SET SESSION_STATES",
+                                "stmt_id" => id,
+                                "name" => info.name.as_str(),
+                                "error" => &err,
+                            );
+                            let tombstone_session = Arc::new(TombstonePreparedStmt {
+                                stmt_id: id,
+                                sql: info.stmt_text.clone(),
+                                deferred_err: err,
+                            });
+                            self.session
+                                .vars_mut()
+                                .add_prepared_stmt(id, tombstone_session)?;
+                            self.session
+                                .vars_mut()
+                                .state
+                                .prepared_stmt_name_to_id
+                                .insert(info.name.clone(), id);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        self.session
+            .vars_mut()
+            .set_next_prepared_stmt_id(saved_prepared_stmt_id.wrapping_sub(1));
+        self.session.vars_mut().current_db = saved_current_db;
+        result
     }
 
     /// Returns TopSQL statement statistics (`None` until TopSQL is ported).

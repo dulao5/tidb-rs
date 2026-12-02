@@ -23,7 +23,7 @@ use tidb_execdetails::execdetails::RuntimeStatsColl;
 use tidb_model::{StatePublic, TableInfo};
 use tidb_parser::ast::{
     ColumnName, ExecuteStmt, ExplainStmt, Expr, IndexHint, IndexHintScope, IndexHintType, KillStmt,
-    Op, SelectLockInfo, SelectLockType, SelectStmt, Stmt,
+    Op, SelectLockInfo, SelectLockType, SelectStmt, SetSessionStatesStmt, Stmt,
 };
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
@@ -433,6 +433,18 @@ impl<'ast> PlanBuilder<'ast> {
             raw.expr.is_some(),
         ));
         let mut simple = Simple::from_kill(ctx, raw);
+        simple.resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
+        simple
+    }
+
+    /// Builds a [`Simple`] plan for `SET SESSION_STATES` (Go `PlanBuilder.Build` `*ast.SetSessionStatesStmt` arm).
+    // go-part: PlanBuilder.Build (SetSessionStatesStmt)
+    pub fn build_set_session_states(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        raw: &SetSessionStatesStmt,
+    ) -> Simple {
+        let mut simple = Simple::from_set_session_states(ctx, raw);
         simple.resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
         simple
     }

@@ -919,6 +919,12 @@ impl ClientConn {
         let Some(prepared_ptr) = se.vars().state.prepared_stmts.get(&stmt_id) else {
             return (None, false);
         };
+        if prepared_ptr
+            .downcast_ref::<tidb_sessionctx::sessionstates::TombstonePreparedStmt>()
+            .is_some()
+        {
+            return (None, false);
+        }
         match Arc::clone(prepared_ptr)
             .downcast::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
         {
