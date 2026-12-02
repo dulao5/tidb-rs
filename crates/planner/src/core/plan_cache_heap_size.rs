@@ -333,8 +333,11 @@ impl HeapSizer {
                 self.schema(p.schema());
                 self.names(&x.names);
             }
-            // Not cacheable (instance_cacheable is false): never walked.
-            PhysicalKind::NominalSort | PhysicalKind::Simple => {}
+            // Not cacheable yet (instance_cacheable is false): never walked.
+            PhysicalKind::NominalSort
+            | PhysicalKind::Simple
+            | PhysicalKind::HashAgg
+            | PhysicalKind::StreamAgg => {}
         }
     }
 

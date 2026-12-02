@@ -740,6 +740,8 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::Sort
         | PhysicalKind::TopN
         | PhysicalKind::NominalSort
+        | PhysicalKind::HashAgg
+        | PhysicalKind::StreamAgg
         | PhysicalKind::Simple => {}
     }
 

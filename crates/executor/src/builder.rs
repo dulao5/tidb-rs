@@ -345,6 +345,9 @@ impl ExecutorBuilder {
                 );
                 return None;
             }
+            PhysicalKind::HashAgg | PhysicalKind::StreamAgg => {
+                ("D12.3", "executorBuilder.buildHashAgg / buildStreamAgg")
+            }
             _ => ("D12.0", "an executor for this plan"),
         };
         self.err = Some(blocked(block, what));

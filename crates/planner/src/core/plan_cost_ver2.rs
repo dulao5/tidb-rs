@@ -1,11 +1,12 @@
 //! go-file: pkg/planner/core/plan_cost_ver2.go
 //!
-//! The cost model v2 of the operators of the first vertical slice (D10.5;
+//! The cost model v2 of the ported operators (D10.5;
 //! `specs/D10.5-cost-model/spec.md`): `getPlanCost`, `GetPlanCostVer2` of Selection,
-//! Projection, TableScan, TableReader, Sort, TopN and the point get, the formula helpers and
-//! the factor table. The other operators (index readers, joins, aggregation, MPP, CTE, the
-//! batch point get) are not ported yet: their nodes cannot exist, so the arms of the type
-//! switches below that name them are left out (each place says which).
+//! Projection, TableScan, IndexScan, TableReader, IndexReader, IndexLookUpReader, Sort, TopN,
+//! PhysicalStreamAgg, PhysicalHashAgg, and the point get, the formula helpers and
+//! the factor table. The other operators (joins, MPP, CTE, the batch point get) are not ported
+//! yet: their nodes cannot exist, so the arms of the type switches below that name them are
+//! left out (each place says which).
 //!
 //! - The context of `p.SCtx()` is a parameter (`M-CTX`).
 //! - The memo (`PlanCostInit` / `PlanCostVer2`) is the embedded `BasePhysicalPlan`'s, written
@@ -33,6 +34,7 @@ use tidb_base::gostd::conv::f64_to_i64;
 use tidb_base::gostd::math;
 use tidb_base::kv::{self, StoreType};
 use tidb_base::mysql::has_unsigned_flag;
+use tidb_expression::aggregation::AggFuncDesc;
 use tidb_expression::{Expr, ExprRef};
 use tidb_model::{TableInfo, TempTableNone};
 use tidb_sessionctx::ranger::types::has_full_range;
@@ -40,8 +42,9 @@ use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalHashAgg, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::plan_cost_ver1::{get_cardinality, get_tbl_stats, has_cost_flag, modelVer2};
 use crate::core::point_get_plan::PointGetPlan;
@@ -540,8 +543,103 @@ impl PhysicalTableReader {
     }
 }
 
-// `PhysicalIndexLookUpReader.GetPlanCostVer2`, `PhysicalIndexMergeReader.GetPlanCostVer2`: not
-// ported (see the module doc).
+// `PhysicalIndexMergeReader.GetPlanCostVer2`: not ported (see the module doc).
+
+impl PhysicalStreamAgg {
+    /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
+    /// plan-cost = child-cost + agg-cost + group-cost
+    // go: PhysicalStreamAgg.GetPlanCostVer2 L1 [M-CTX, M-LOCK]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        let base = &self.base_agg.sp.base;
+        if let Some(c) = cached_cost(base, option) {
+            return Ok(c);
+        }
+
+        let child = self.children()[0].as_ref();
+        let rows = get_cardinality(ctx, child, option.cost_flag);
+        let cpu_factor = get_task_cpu_factor_ver2(self, task_type);
+
+        let agg_cost = agg_cost_ver2(option, rows, &self.agg_funcs, cpu_factor);
+        let group_cost = group_cost_ver2(option, rows, &self.group_by_items, cpu_factor);
+
+        let child_cost = child.get_plan_cost_ver2(ctx, task_type, option)?;
+
+        let mut plan_cost = sum_cost_ver2(&[child_cost, agg_cost, group_cost]);
+        // Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
+        plan_cost = mul_cost_ver2(&plan_cost, ctx.vars.stream_agg_cost_factor);
+        set_cost(base, plan_cost)
+    }
+}
+
+impl PhysicalHashAgg {
+    /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
+    /// plan-cost = child-cost + (agg-cost + group-cost + hash-build-cost + hash-probe-cost) / concurrency
+    // go: PhysicalHashAgg.GetPlanCostVer2 L1 [M-CTX, M-LOCK]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        let base = &self.base_agg.sp.base;
+        if let Some(c) = cached_cost(base, option) {
+            return Ok(c);
+        }
+
+        let child = self.children()[0].as_ref();
+        let input_rows = math::max(MinNumRows, get_cardinality(ctx, child, option.cost_flag));
+        let output_rows = math::max(MinNumRows, get_cardinality(ctx, self, option.cost_flag));
+        let output_row_size = math::max(
+            MinRowSize,
+            get_avg_row_size(stats_of(self), &self.schema().columns),
+        );
+        let cpu_factor = get_task_cpu_factor_ver2(self, task_type);
+        let mem_factor = get_task_mem_factor_ver2(self, task_type);
+        let concurrency = ctx.vars.hash_agg_final_concurrency() as f64;
+
+        let agg_cost = agg_cost_ver2(option, input_rows, &self.agg_funcs, cpu_factor);
+        let group_cost = group_cost_ver2(option, input_rows, &self.group_by_items, cpu_factor);
+        let hash_build_cost = hash_build_cost_ver2(
+            option,
+            output_rows,
+            output_row_size,
+            self.group_by_items.len() as f64,
+            cpu_factor,
+            mem_factor,
+        );
+        let hash_probe_cost = hash_probe_cost_ver2(
+            option,
+            input_rows,
+            self.group_by_items.len() as f64,
+            cpu_factor,
+        );
+        let start_cost = new_cost_ver2(
+            Some(option),
+            cpu_factor,
+            10.0 * 3.0 * cpu_factor.value, // 10rows * 3func * cpuFactor
+            || sprintf_s("cpu(10*3*%v)", &[factor_arg(cpu_factor)]),
+        );
+
+        let child_cost = child.get_plan_cost_ver2(ctx, task_type, option)?;
+
+        let mut plan_cost = sum_cost_ver2(&[
+            start_cost,
+            child_cost,
+            div_cost_ver2(
+                &sum_cost_ver2(&[agg_cost, group_cost, hash_build_cost, hash_probe_cost]),
+                concurrency,
+            ),
+        ]);
+        // Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
+        plan_cost = mul_cost_ver2(&plan_cost, ctx.vars.hash_agg_cost_factor);
+        set_cost(base, plan_cost)
+    }
+}
 
 impl PhysicalSort {
     /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
@@ -689,8 +787,7 @@ impl PhysicalTopN {
     }
 }
 
-// `PhysicalStreamAgg`, `PhysicalHashAgg`, `PhysicalMergeJoin`, `PhysicalHashJoin`, the index
-// joins: not ported (see the module doc).
+// `PhysicalMergeJoin`, `PhysicalHashJoin`, the index joins: not ported (see the module doc).
 
 /// getNumberOfRanges returns the total number of ranges of a physical plan tree.
 /// Some queries with large IN list like `a in (1, 2, 3...)` could generate a large number of ranges, which may slow down the query performance.
@@ -861,7 +958,51 @@ pub fn filter_cost_ver2(
     )
 }
 
-// `aggCostVer2`, `groupCostVer2`: aggregation is not ported (see the module doc).
+// go: aggCostVer2 L1
+pub fn agg_cost_ver2(
+    option: &PlanCostOption,
+    rows: f64,
+    agg_funcs: &[AggFuncDesc],
+    cpu_factor: &CostVer2Factor,
+) -> CostVer2 {
+    new_cost_ver2(
+        Some(option),
+        cpu_factor,
+        // TODO: consider types of agg-funcs
+        rows * agg_funcs.len() as f64 * cpu_factor.value,
+        || {
+            sprintf_s(
+                "agg(%v*aggs(%v)*%v)",
+                &[
+                    f64_arg(rows),
+                    Arg::Int(agg_funcs.len() as i64, "int"),
+                    factor_arg(cpu_factor),
+                ],
+            )
+        },
+    )
+}
+
+// go: groupCostVer2 L1
+pub fn group_cost_ver2(
+    option: &PlanCostOption,
+    rows: f64,
+    group_items: &[ExprRef],
+    cpu_factor: &CostVer2Factor,
+) -> CostVer2 {
+    let num_funcs = num_functions(group_items);
+    new_cost_ver2(
+        Some(option),
+        cpu_factor,
+        rows * num_funcs * cpu_factor.value,
+        || {
+            sprintf_s(
+                "group(%v*cols(%v)*%v)",
+                &[f64_arg(rows), f64_arg(num_funcs), factor_arg(cpu_factor)],
+            )
+        },
+    )
+}
 
 // go: numFunctions L1
 pub fn num_functions(exprs: &[ExprRef]) -> f64 {
@@ -920,7 +1061,88 @@ pub fn order_cost_ver2(
     sum_cost_ver2(&[expr_cost, order_cost])
 }
 
-// `hashBuildCostVer2`, `hashProbeCostVer2`: joins are not ported (see the module doc).
+// go: hashBuildCostVer2 L1
+pub fn hash_build_cost_ver2(
+    option: &PlanCostOption,
+    build_rows: f64,
+    build_row_size: f64,
+    n_keys: f64,
+    cpu_factor: &CostVer2Factor,
+    mem_factor: &CostVer2Factor,
+) -> CostVer2 {
+    // TODO: 1) consider types of keys, 2) dedicated factor for build-probe hash table
+    let hash_key_cost = new_cost_ver2(
+        Some(option),
+        cpu_factor,
+        build_rows * n_keys * cpu_factor.value,
+        || {
+            sprintf_s(
+                "hashkey(%v*%v*%v)",
+                &[f64_arg(build_rows), f64_arg(n_keys), factor_arg(cpu_factor)],
+            )
+        },
+    );
+    let hash_mem_cost = new_cost_ver2(
+        Some(option),
+        mem_factor,
+        build_rows * build_row_size * mem_factor.value,
+        || {
+            sprintf_s(
+                "hashmem(%v*%v*%v)",
+                &[
+                    f64_arg(build_rows),
+                    f64_arg(build_row_size),
+                    factor_arg(mem_factor),
+                ],
+            )
+        },
+    );
+    let hash_build_cost = new_cost_ver2(
+        Some(option),
+        cpu_factor,
+        build_rows * cpu_factor.value,
+        || {
+            sprintf_s(
+                "hashbuild(%v*%v)",
+                &[f64_arg(build_rows), factor_arg(cpu_factor)],
+            )
+        },
+    );
+    sum_cost_ver2(&[hash_key_cost, hash_mem_cost, hash_build_cost])
+}
+
+// go: hashProbeCostVer2 L1
+pub fn hash_probe_cost_ver2(
+    option: &PlanCostOption,
+    probe_rows: f64,
+    n_keys: f64,
+    cpu_factor: &CostVer2Factor,
+) -> CostVer2 {
+    // TODO: 1) consider types of keys, 2) dedicated factor for build-probe hash table
+    let hash_key_cost = new_cost_ver2(
+        Some(option),
+        cpu_factor,
+        probe_rows * n_keys * cpu_factor.value,
+        || {
+            sprintf_s(
+                "hashkey(%v*%v*%v)",
+                &[f64_arg(probe_rows), f64_arg(n_keys), factor_arg(cpu_factor)],
+            )
+        },
+    );
+    let hash_probe_cost = new_cost_ver2(
+        Some(option),
+        cpu_factor,
+        probe_rows * cpu_factor.value,
+        || {
+            sprintf_s(
+                "hashprobe(%v*%v)",
+                &[f64_arg(probe_rows), factor_arg(cpu_factor)],
+            )
+        },
+    );
+    sum_cost_ver2(&[hash_key_cost, hash_probe_cost])
+}
 
 /// For simplicity and robust, only operators that need double-read like IndexLookup and IndexJoin consider this cost.
 // go: doubleReadCostVer2 L1

@@ -22,9 +22,12 @@
 use std::sync::Arc;
 
 use tidb_base::Error;
+use tidb_base::gostd::math;
 use tidb_base::kv;
 use tidb_expr_pushdown::infer_pushdown::can_exprs_push_down;
 use tidb_expression::Expr;
+use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, new_agg_func_desc};
+use tidb_expression::ast_funcs as ast;
 use tidb_expression::builtin_vec::extract_vector_helper;
 use tidb_expression::util::{contain_virtual_column, projection_benefits_from_pushed_down};
 
@@ -34,17 +37,22 @@ use crate::core::find_best_task::{
     get_prop_by_order_by_items, get_prop_by_order_by_items_contain_scalar_func,
 };
 use crate::core::physical_plans::{
-    NominalSort, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTopN,
+    AggMppRunMode, BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalLimit,
+    PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTopN, new_physical_hash_agg,
 };
+use crate::core::task::check_agg_can_push_cop;
+use crate::hint::hint::{PreferMPP1PhaseAgg, PreferMPP2PhaseAgg, PreferStreamAgg};
 use crate::logicalop::logical_plans_misc::can_push_to_cop_impl;
 use crate::logicalop::{
-    DataSource, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort, LogicalTopN,
+    DataSource, LogicalAggregation, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort,
+    LogicalTopN,
 };
 use crate::physicalop::PhysicalPlanRef;
 use crate::planctx::PlanCtx;
 use crate::property::{
-    CopMultiReadTaskType, CopSingleReadTaskType, MppTaskType, PartialOrderInfo, PhysicalProperty,
-    RootTaskType, SortItem, StatsInfo, TaskType,
+    AnyType, BroadcastType, CopMultiReadTaskType, CopSingleReadTaskType, HashType,
+    MPPPartitionColumn, MppTaskType, PartialOrderInfo, PhysicalProperty, RootTaskType, SortItem,
+    StatsInfo, TaskType, sort_items_from_cols,
 };
 use crate::util::ByItems;
 
@@ -625,4 +633,499 @@ fn get_nominal_sort_simple(
         vec![Some(Arc::new(new_prop))],
     );
     Arc::new(ps)
+}
+
+// go: disableAggPushDownToCop L1 [M-PLAN]
+pub fn disable_agg_push_down_to_cop(arena: &mut PlanArena, p: PlanId) {
+    let children: Vec<PlanId> = arena.get(p).children().to_vec();
+    for child in children {
+        disable_agg_push_down_to_cop(arena, child);
+    }
+    if let Some(agg) = arena
+        .get_mut(p)
+        .as_any_mut()
+        .downcast_mut::<LogicalAggregation>()
+    {
+        agg.no_cop_push_down = true;
+    }
+}
+
+// go: getEnforcedStreamAggs L1 [M-CTX]
+fn get_enforced_stream_aggs(
+    la: &LogicalAggregation,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Vec<PhysicalPlanRef> {
+    if prop.is_flash_prop() {
+        return Vec::new();
+    }
+    let (_, desc) = prop.all_same_order();
+    let all_task_types = prop.get_all_possible_child_task_types();
+    let mut enforced_aggs = Vec::with_capacity(all_task_types.len());
+    let child_prop = PhysicalProperty {
+        expected_cnt: math::max(
+            prop.expected_cnt * la.input_count / stats_of(la).row_count,
+            prop.expected_cnt,
+        ),
+        can_add_enforcer: true,
+        sort_items: sort_items_from_cols(&la.get_group_by_cols(), desc),
+        ..Default::default()
+    };
+    if !prop.is_prefix(&child_prop) {
+        return enforced_aggs;
+    }
+    let mut task_types = vec![CopSingleReadTaskType, CopMultiReadTaskType];
+    if la.has_distinct() {
+        if !la.can_push_to_cop(ctx, kv::TiKV) || !ctx.vars.allow_distinct_agg_push_down {
+            task_types = vec![RootTaskType];
+        }
+    } else if !la.prefer_agg_to_cop {
+        task_types.push(RootTaskType);
+    }
+    for task_tp in task_types {
+        let mut copied_child_property = child_prop.clone();
+        copied_child_property.task_tp = task_tp;
+
+        let new_gby_items = la.group_by_items.clone();
+        let new_agg_funcs = la.agg_funcs.clone();
+
+        let mut agg = BasePhysicalAgg {
+            group_by_items: new_gby_items,
+            agg_funcs: new_agg_funcs,
+            ..Default::default()
+        }
+        .init_for_stream(
+            ctx,
+            Some(stats_of(la).scale_by_expect_cnt(prop.expected_cnt)),
+            la.query_block_offset(),
+            vec![Some(Arc::new(copied_child_property))],
+        );
+        agg.set_schema(la.schema(&ctx.arena).clone_schema());
+        enforced_aggs.push(Arc::new(agg));
+    }
+    enforced_aggs
+}
+
+// go: getStreamAggs L1 [M-IFACE, M-CTX]
+fn get_stream_aggs(
+    la: &LogicalAggregation,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Option<Vec<PhysicalPlanRef>> {
+    // TODO: support CopTiFlash task type in stream agg
+    if prop.is_flash_prop() {
+        return None;
+    }
+    let (all, desc) = prop.all_same_order();
+    if !all {
+        return None;
+    }
+
+    for agg_func in &la.agg_funcs {
+        if agg_func.mode == AggFunctionMode::FinalMode {
+            return None;
+        }
+    }
+    // group by a + b is not interested in any order.
+    let group_by_cols = la.get_group_by_cols();
+    if group_by_cols.len() != la.group_by_items.len() {
+        return None;
+    }
+
+    let all_task_types = prop.get_all_possible_child_task_types();
+    let mut stream_aggs: Vec<PhysicalPlanRef> = Vec::with_capacity(
+        la.possible_properties.len() * all_task_types.len().saturating_sub(1)
+            + all_task_types.len(),
+    );
+    let mut child_prop = PhysicalProperty {
+        expected_cnt: math::max(
+            prop.expected_cnt * la.input_count / stats_of(la).row_count,
+            prop.expected_cnt,
+        ),
+        ..Default::default()
+    };
+
+    for possible_child_property in &la.possible_properties {
+        child_prop.sort_items =
+            sort_items_from_cols(&possible_child_property[..group_by_cols.len()], desc);
+        if !prop.is_prefix(&child_prop) {
+            continue;
+        }
+        // The table read of "CopDoubleReadTaskType" can't promises the sort
+        // property that the stream aggregation required, no need to consider.
+        let mut task_types = vec![CopSingleReadTaskType];
+        if la.has_distinct() {
+            if !ctx.vars.allow_distinct_agg_push_down || !la.can_push_to_cop(ctx, kv::TiKV) {
+                // if variable doesn't allow DistinctAggPushDown, just produce root task type.
+                // if variable does allow DistinctAggPushDown, but OP itself can't be pushed down to tikv, just produce root task type.
+                task_types = vec![RootTaskType];
+            } else if !la.distinct_args_meets_property(ctx) {
+                continue;
+            }
+        } else if !la.prefer_agg_to_cop {
+            task_types.push(RootTaskType);
+        }
+        if !la.can_push_to_cop(ctx, kv::TiKV) && !la.can_push_to_cop(ctx, kv::TiFlash) {
+            task_types = vec![RootTaskType];
+        }
+        for task_tp in task_types {
+            let mut copied_child_property = child_prop.clone();
+            copied_child_property.task_tp = task_tp;
+
+            let new_gby_items = la.group_by_items.clone();
+            let new_agg_funcs = la.agg_funcs.clone();
+
+            let mut agg = BasePhysicalAgg {
+                group_by_items: new_gby_items,
+                agg_funcs: new_agg_funcs,
+                ..Default::default()
+            }
+            .init_for_stream(
+                ctx,
+                Some(stats_of(la).scale_by_expect_cnt(prop.expected_cnt)),
+                la.query_block_offset(),
+                vec![Some(Arc::new(copied_child_property))],
+            );
+            agg.set_schema(la.schema(&ctx.arena).clone_schema());
+            stream_aggs.push(Arc::new(agg));
+        }
+    }
+    // If STREAM_AGG hint is existed, it should consider enforce stream aggregation,
+    // because we can't trust possibleChildProperty completely.
+    if (la.prefer_agg_type & PreferStreamAgg) > 0 {
+        stream_aggs.extend(get_enforced_stream_aggs(la, ctx, prop));
+    }
+    Some(stream_aggs)
+}
+
+// go: checkCanPushDownToMPP L1 [M-CTX]
+fn check_can_push_down_to_mpp(la: &LogicalAggregation, ctx: &PlanCtx<'_>) -> Result<bool, Error> {
+    let mut has_unsupported_distinct = false;
+    for agg in &la.agg_funcs {
+        // MPP does not support distinct except count distinct now
+        if agg.has_distinct && agg.name != ast::AggFuncCount && agg.name != ast::AggFuncGroupConcat
+        {
+            has_unsupported_distinct = true;
+        }
+        // MPP does not support AggFuncApproxCountDistinct now
+        if agg.name == ast::AggFuncApproxCountDistinct {
+            has_unsupported_distinct = true;
+        }
+    }
+    if has_unsupported_distinct {
+        let warn_err = Error::plain(
+            "Aggregation can not be pushed to storage layer in mpp mode because it contains agg function with distinct",
+        );
+        let sc = ctx.vars.stmt_ctx();
+        if sc.in_explain_stmt {
+            sc.append_warning(warn_err);
+        } else {
+            sc.append_extra_warning(warn_err);
+        }
+        return Ok(false);
+    }
+    check_agg_can_push_cop(ctx, &la.agg_funcs, &la.group_by_items, kv::TiFlash)
+}
+
+// go: choosePartitionKeys L1
+fn choose_partition_keys(
+    keys: &[Arc<MPPPartitionColumn>],
+    matches: &[isize],
+) -> Vec<Arc<MPPPartitionColumn>> {
+    let mut new_keys = Vec::with_capacity(matches.len());
+    for &id in matches {
+        new_keys.push(Arc::clone(&keys[id as usize]));
+    }
+    new_keys
+}
+
+// go: tryToGetMppHashAggs L2 (M-CTX, M-ERR; propagates new_agg_func_desc error instead of panicking on nil)
+fn try_to_get_mpp_hash_aggs(
+    la: &LogicalAggregation,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<Vec<PhysicalPlanRef>, Error> {
+    if !prop.is_sort_item_empty() {
+        return Ok(Vec::new());
+    }
+    if prop.task_tp != RootTaskType && prop.task_tp != MppTaskType {
+        return Ok(Vec::new());
+    }
+    if prop.mpp_partition_tp == BroadcastType {
+        return Ok(Vec::new());
+    }
+
+    let mut hash_aggs: Vec<PhysicalPlanRef> = Vec::new();
+
+    // Is this aggregate a final stage aggregate?
+    // Final agg can't be split into multi-stage aggregate
+    let has_final_agg =
+        !la.agg_funcs.is_empty() && la.agg_funcs[0].mode == AggFunctionMode::FinalMode;
+    let final_agg_adjust = |agg_funcs: &mut [AggFuncDesc]| -> Result<(), Error> {
+        for agg in agg_funcs.iter_mut() {
+            if agg.mode == AggFunctionMode::FinalMode && agg.name == ast::AggFuncCount {
+                let old_ft = Arc::clone(&agg.ret_tp);
+                let mut new_agg =
+                    new_agg_func_desc(&*ctx.expr_ctx, ast::AggFuncSum, agg.args.clone(), false)?;
+                new_agg.type_infer4_final_count(&old_ft);
+                *agg = new_agg;
+            }
+        }
+        Ok(())
+    };
+    let valid_mpp_agg = |mpp_agg: &PhysicalHashAgg| -> bool {
+        let is_final_agg = matches!(
+            mpp_agg.agg_funcs[0].mode,
+            AggFunctionMode::FinalMode | AggFunctionMode::CompleteMode
+        );
+        for one in &mpp_agg.agg_funcs[1..] {
+            let other_is_final_agg = matches!(
+                one.mode,
+                AggFunctionMode::FinalMode | AggFunctionMode::CompleteMode
+            );
+            if is_final_agg != other_is_final_agg {
+                return false;
+            }
+        }
+        true
+    };
+
+    if !la.group_by_items.is_empty() {
+        let mut partition_cols = la.get_potential_partition_keys();
+        // trying to match the required partitions.
+        if prop.mpp_partition_tp == HashType {
+            let Some(matches) = prop.is_subset_of(&partition_cols) else {
+                return Ok(Vec::new());
+            };
+            if matches.is_empty() {
+                return Ok(Vec::new());
+            }
+            partition_cols = choose_partition_keys(&partition_cols, &matches);
+        } else if prop.mpp_partition_tp != AnyType {
+            return Ok(Vec::new());
+        }
+        if !partition_cols.is_empty() && !ctx.vars.enable_skew_distinct_agg {
+            let child_prop = PhysicalProperty {
+                task_tp: MppTaskType,
+                expected_cnt: f64::MAX,
+                mpp_partition_tp: HashType,
+                mpp_partition_cols: partition_cols.clone(),
+                can_add_enforcer: true,
+                reject_sort: true,
+                cte_producer_status: prop.cte_producer_status,
+                ..Default::default()
+            };
+            let mut agg = new_physical_hash_agg(
+                ctx,
+                la,
+                Some(stats_of(la).scale_by_expect_cnt(prop.expected_cnt)),
+                Some(Arc::new(child_prop)),
+            );
+            agg.set_schema(la.schema(&ctx.arena).clone_schema());
+            agg.mpp_run_mode = AggMppRunMode::Mpp1Phase;
+            final_agg_adjust(&mut agg.agg_funcs)?;
+            if valid_mpp_agg(&agg) {
+                hash_aggs.push(Arc::new(agg));
+            }
+        }
+
+        // Final agg can't be split into multi-stage aggregate, so exit early
+        if has_final_agg {
+            return Ok(hash_aggs);
+        }
+
+        // 2-phase agg
+        let child_prop = PhysicalProperty {
+            task_tp: MppTaskType,
+            expected_cnt: f64::MAX,
+            mpp_partition_tp: AnyType,
+            reject_sort: true,
+            cte_producer_status: prop.cte_producer_status,
+            ..Default::default()
+        };
+        let mut agg = new_physical_hash_agg(
+            ctx,
+            la,
+            Some(stats_of(la).scale_by_expect_cnt(prop.expected_cnt)),
+            Some(Arc::new(child_prop)),
+        );
+        agg.set_schema(la.schema(&ctx.arena).clone_schema());
+        agg.mpp_run_mode = AggMppRunMode::Mpp2Phase;
+        agg.mpp_partition_cols = partition_cols;
+        if valid_mpp_agg(&agg) {
+            hash_aggs.push(Arc::new(agg));
+        }
+
+        // agg runs on TiDB with a partial agg on TiFlash if possible
+        if prop.task_tp == RootTaskType {
+            let child_prop = PhysicalProperty {
+                task_tp: MppTaskType,
+                expected_cnt: f64::MAX,
+                reject_sort: true,
+                cte_producer_status: prop.cte_producer_status,
+                ..Default::default()
+            };
+            let mut agg = new_physical_hash_agg(
+                ctx,
+                la,
+                Some(stats_of(la).scale_by_expect_cnt(prop.expected_cnt)),
+                Some(Arc::new(child_prop)),
+            );
+            agg.set_schema(la.schema(&ctx.arena).clone_schema());
+            agg.mpp_run_mode = AggMppRunMode::MppTiDB;
+            hash_aggs.push(Arc::new(agg));
+        }
+    } else if !has_final_agg {
+        let child_prop = PhysicalProperty {
+            task_tp: MppTaskType,
+            expected_cnt: f64::MAX,
+            reject_sort: true,
+            cte_producer_status: prop.cte_producer_status,
+            ..Default::default()
+        };
+        let mut agg = new_physical_hash_agg(
+            ctx,
+            la,
+            Some(stats_of(la).scale_by_expect_cnt(prop.expected_cnt)),
+            Some(Arc::new(child_prop)),
+        );
+        agg.set_schema(la.schema(&ctx.arena).clone_schema());
+        if la.has_distinct() || la.has_order_by() {
+            agg.mpp_run_mode = AggMppRunMode::MppScalar;
+        } else {
+            agg.mpp_run_mode = AggMppRunMode::MppTiDB;
+        }
+        hash_aggs.push(Arc::new(agg));
+    }
+
+    // handle MPP Agg hints
+    let prefer_mode = if (la.prefer_agg_type & PreferMPP1PhaseAgg) > 0 {
+        Some(AggMppRunMode::Mpp1Phase)
+    } else if (la.prefer_agg_type & PreferMPP2PhaseAgg) > 0 {
+        Some(AggMppRunMode::Mpp2Phase)
+    } else {
+        None
+    };
+    if let Some(prefer_mode) = prefer_mode {
+        hash_aggs.retain(|agg| {
+            agg.as_any()
+                .downcast_ref::<PhysicalHashAgg>()
+                .is_some_and(|hg| hg.mpp_run_mode == prefer_mode)
+        });
+    }
+    Ok(hash_aggs)
+}
+
+// go: getHashAggs L1 [M-IFACE, M-CTX]
+fn get_hash_aggs(
+    la: &LogicalAggregation,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<Option<Vec<PhysicalPlanRef>>, Error> {
+    if !prop.is_sort_item_empty() {
+        return Ok(None);
+    }
+    if prop.task_tp == MppTaskType && !check_can_push_down_to_mpp(la, ctx)? {
+        return Ok(None);
+    }
+    let mut hash_aggs: Vec<PhysicalPlanRef> =
+        Vec::with_capacity(prop.get_all_possible_child_task_types().len());
+    let mut task_types = vec![CopSingleReadTaskType, CopMultiReadTaskType];
+    let can_push_down_to_ti_flash = la.can_push_to_cop(ctx, kv::TiFlash);
+    let can_push_down_to_mpp = can_push_down_to_ti_flash
+        && ctx.vars.is_mpp_allowed()
+        && check_can_push_down_to_mpp(la, ctx)?;
+    if la.has_distinct() {
+        if !ctx.vars.allow_distinct_agg_push_down || !la.can_push_to_cop(ctx, kv::TiKV) {
+            // if variable doesn't allow DistinctAggPushDown, just produce root task type.
+            // if variable does allow DistinctAggPushDown, but OP itself can't be pushed down to tikv, just produce root task type.
+            task_types = vec![RootTaskType];
+        }
+    } else if !la.prefer_agg_to_cop {
+        task_types.push(RootTaskType);
+    }
+    if !la.can_push_to_cop(ctx, kv::TiKV) && !can_push_down_to_ti_flash {
+        task_types = vec![RootTaskType];
+    }
+    if can_push_down_to_mpp {
+        task_types.push(MppTaskType);
+    } else {
+        let mut has_mpp_hints = false;
+        let mut err_msg = "";
+        if (la.prefer_agg_type & PreferMPP1PhaseAgg) > 0 {
+            err_msg =
+                "The agg can not push down to the MPP side, the MPP_1PHASE_AGG() hint is invalid";
+            has_mpp_hints = true;
+        }
+        if (la.prefer_agg_type & PreferMPP2PhaseAgg) > 0 {
+            err_msg =
+                "The agg can not push down to the MPP side, the MPP_2PHASE_AGG() hint is invalid";
+            has_mpp_hints = true;
+        }
+        if has_mpp_hints {
+            ctx.vars.stmt_ctx().set_hint_warning(err_msg);
+        }
+    }
+    if prop.is_flash_prop() {
+        task_types = vec![prop.task_tp];
+    }
+
+    for task_tp in task_types {
+        if task_tp == MppTaskType {
+            let mpp_aggs = try_to_get_mpp_hash_aggs(la, ctx, prop)?;
+            if !mpp_aggs.is_empty() {
+                hash_aggs.extend(mpp_aggs);
+            }
+        } else {
+            let mut agg = new_physical_hash_agg(
+                ctx,
+                la,
+                Some(stats_of(la).scale_by_expect_cnt(prop.expected_cnt)),
+                Some(Arc::new(PhysicalProperty {
+                    expected_cnt: f64::MAX,
+                    task_tp,
+                    cte_producer_status: prop.cte_producer_status,
+                    ..Default::default()
+                })),
+            );
+            agg.set_schema(la.schema(&ctx.arena).clone_schema());
+            hash_aggs.push(Arc::new(agg));
+        }
+    }
+    Ok(Some(hash_aggs))
+}
+
+// go: exhaustPhysicalPlans4LogicalAggregation L1 [M-IFACE, M-CTX]
+pub fn exhaust_physical_plans4_logical_aggregation(
+    la: &mut LogicalAggregation,
+    ctx: &mut PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    if la.prefer_agg_to_cop && !la.can_push_to_cop(ctx, kv::TiKV) {
+        ctx.vars
+            .stmt_ctx()
+            .set_hint_warning("Optimizer Hint AGG_TO_COP is inapplicable");
+        la.prefer_agg_to_cop = false;
+    }
+    let (prefer_hash, prefer_stream) = la.reset_hint_if_conflicted(ctx);
+    let hash_aggs = get_hash_aggs(la, ctx, prop)?;
+    if prefer_hash && let Some(hash_aggs) = hash_aggs {
+        return Ok((hash_aggs, true));
+    }
+    let stream_aggs = get_stream_aggs(la, ctx, prop);
+    if prefer_stream && let Some(stream_aggs) = stream_aggs {
+        return Ok((stream_aggs, true));
+    }
+    let stream_is_nil = stream_aggs.is_none();
+    let mut aggs = hash_aggs.unwrap_or_default();
+    if let Some(sa) = stream_aggs {
+        aggs.extend(sa);
+    }
+
+    if stream_is_nil && prefer_stream && !prop.is_sort_item_empty() {
+        ctx.vars
+            .stmt_ctx()
+            .set_hint_warning("Optimizer Hint STREAM_AGG is inapplicable");
+    }
+    Ok((aggs, !(prefer_stream || prefer_hash)))
 }

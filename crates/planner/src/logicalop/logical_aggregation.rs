@@ -6,8 +6,8 @@
 //! - `AggFuncs` are stored by value (`Vec<AggFuncDesc>`, matching D08.11 and D09.9).
 //! - Cascades-only methods (`Hash64`, `Equals`, `CopyAggHints`, `IsCompleteModeAgg`) are not
 //!   ported (`EXC.B`).
-//! - `ExplainInfo` (`blocked-by:D10.9`), `ExtractFD` (`blocked-by:D09.14`), and
-//!   `ExhaustPhysicalPlans` (`blocked-by:D10.3`) are temporary boundary stubs.
+//! - `ExplainInfo` (`blocked-by:D10.9`) and `ExtractFD` (`blocked-by:D09.14`) are temporary
+//!   boundary stubs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -722,17 +722,16 @@ impl LogicalPlan for LogicalAggregation {
     }
 
     /// ExhaustPhysicalPlans implements base.LogicalPlan.<14th> interface.
-    // glue: stub of LogicalAggregation.ExhaustPhysicalPlans, blocked-by:D10.3 (physical aggregation enumeration)
+    // go: LogicalAggregation.ExhaustPhysicalPlans L1 [M-CTX]
     fn exhaust_physical_plans(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
+        ctx: &mut PlanCtx<'_>,
         _this: PlanId,
-        _prop: &PhysicalProperty,
+        prop: &PhysicalProperty,
     ) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
-        Err(blocked(
-            "D10.3",
-            "LogicalAggregation.ExhaustPhysicalPlans (physical aggregation enumeration)",
-        ))
+        crate::core::exhaust_physical_plans::exhaust_physical_plans4_logical_aggregation(
+            self, ctx, prop,
+        )
     }
 
     /// ExtractCorrelatedCols implements base.LogicalPlan.<15th> interface.

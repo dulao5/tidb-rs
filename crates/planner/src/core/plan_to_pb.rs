@@ -47,6 +47,13 @@ use crate::core::physical_plans::{
     PhysicalTableScan, PhysicalTopN,
 };
 
+/// The coprocessor `ToPB` of physical aggregation operators (`PhysicalHashAgg.ToPB` /
+/// `PhysicalStreamAgg.ToPB`, block D10.9, ported in VS2-03).
+// glue: boundary stub for PhysicalHashAgg.ToPB / PhysicalStreamAgg.ToPB (VS2-03)
+pub fn agg_to_pb_stub(what: &str) -> Result<tipb::Executor, Error> {
+    Err(blocked("D10.9", what))
+}
+
 /// `&tipb.Executor{Tp: tp, ExecutorId: &executorID, ...}`: the fields gogoproto always
 /// marshals are set (see the module doc).
 // glue: the struct literal of tipb.Executor (gogoproto non-nullable fields)

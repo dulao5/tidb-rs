@@ -35,7 +35,8 @@ use tidb_base::blocked::blocked;
 use tidb_base::config;
 use tidb_base::kv;
 use tidb_base::mysql;
-use tidb_expression::Column;
+use tidb_expression::aggregation::AggFuncDesc;
+use tidb_expression::{Column, Expr};
 use tidb_model::{TableModeNormal, TempTableLocal};
 use tidb_parser::ast::Stmt;
 use tidb_parser::model::CIStr;
@@ -43,8 +44,11 @@ use tidb_sessionctx::variable::session::SessionVars;
 
 use crate::arena::{PlanId, with_detached};
 use crate::base::{LogicalKind, LogicalOptRule, PhysicalKind, PhysicalPlan};
+use crate::core::explain::is_full_scan;
 use crate::core::initialize::flatten_list_push_down_plan;
-use crate::core::physical_plans::{PhysicalSelection, PhysicalTableReader};
+use crate::core::physical_plans::{
+    PhysicalHashAgg, PhysicalSelection, PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan,
+};
 use crate::core::plan_cache_utils::InfoSchemaLookup;
 use crate::core::planbuilder::VisitInfo;
 use crate::core::resolve::NodeW;
@@ -683,14 +687,14 @@ pub fn post_optimize(
     // some cases from update optimize will require avoiding projection elimination.
     // see comments ahead of call of DoOptimize in function of buildUpdate().
     let plan = eliminate_physical_projection(plan);
-    let mut plan = inject_extra_projection(ctx, plan);
+    let mut plan = inject_extra_projection(ctx, plan)?;
     merge_continuous_selections(&mut plan);
     let plan = eliminate_union_scan_and_lock(ctx, plan)?;
     let plan = avoid_column_evaluator_for_proj_below_union(plan);
     let mut plan = enable_parallel_apply(ctx, plan);
     handle_fine_grained_shuffle(ctx, &plan);
     propagate_probe_parents(&mut plan, &[]);
-    count_star_rewrite(&plan);
+    count_star_rewrite(ctx, &mut plan);
     disable_reuse_chunk_if_needed(ctx, &plan);
     try_enable_late_materialization(ctx, &mut plan)?;
     generate_runtime_filter(ctx, &plan)?;
@@ -815,29 +819,166 @@ fn predicate_push_down_children(
     err.map_or(Ok(()), Err)
 }
 
-/// countStarRewrite: `count(*) -> count(not null column)`, **only for TiFlash** (see Go's
-/// comment); the pattern needs a physical aggregation, which is not ported, so no plan
-/// matches yet.
-// go: countStarRewrite L1
-fn count_star_rewrite(plan: &PhysicalPlanRef) {
-    count_star_rewrite_internal(plan);
-    if let Some(table_reader) = plan.as_any().downcast_ref::<PhysicalTableReader>() {
-        if let Some(table_plan) = &table_reader.table_plan {
-            count_star_rewrite(table_plan);
+// glue: avoids copying a shared PhysicalTableReader when no TiFlash count(*) rewrite target exists inside it
+fn has_count_star_rewrite_target(plan: &dyn PhysicalPlan) -> bool {
+    if matches_count_star_rewrite(plan) {
+        return true;
+    }
+    if plan.kind() == PhysicalKind::TableReader {
+        let tr = plan
+            .as_any()
+            .downcast_ref::<PhysicalTableReader>()
+            .expect("a PhysicalTableReader");
+        if tr.store_type != kv::TiFlash {
+            return false;
         }
-    } else {
-        for child in plan.children() {
-            count_star_rewrite(child);
+        return tr
+            .table_plan
+            .as_deref()
+            .is_some_and(has_count_star_rewrite_target);
+    }
+    plan.children()
+        .iter()
+        .any(|c| has_count_star_rewrite_target(c.as_ref()))
+}
+
+// glue: predicate split out from count_star_rewrite_internal so TableReader checks avoid extra Arc copies
+fn matches_count_star_rewrite(plan: &dyn PhysicalPlan) -> bool {
+    let base = match plan.kind() {
+        PhysicalKind::HashAgg => plan
+            .as_any()
+            .downcast_ref::<PhysicalHashAgg>()
+            .expect("a PhysicalHashAgg")
+            .get_pointer(),
+        PhysicalKind::StreamAgg => plan
+            .as_any()
+            .downcast_ref::<PhysicalStreamAgg>()
+            .expect("a PhysicalStreamAgg")
+            .get_pointer(),
+        _ => return false,
+    };
+    if !base.group_by_items.is_empty() || plan.children().len() != 1 {
+        return false;
+    }
+    for agg_func in &base.agg_funcs {
+        if agg_func.name != "count" || agg_func.args.len() != 1 || agg_func.has_distinct {
+            return false;
         }
+        if !matches!(&*agg_func.args[0], Expr::Constant(_)) {
+            return false;
+        }
+    }
+    let Some(ts) = plan.children()[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+    else {
+        return false;
+    };
+    is_full_scan(ts) && ts.store_type == kv::TiFlash && ts.schema().columns.len() == 1
+}
+
+/// countStarRewrite: `count(*) -> count(not null column)`, **only for TiFlash**.
+// go: countStarRewrite L1 [M-CTX, M-PLAN]
+fn count_star_rewrite(ctx: &PlanCtx<'_>, plan: &mut PhysicalPlanRef) {
+    count_star_rewrite_internal(ctx, plan);
+    if plan.kind() == PhysicalKind::TableReader {
+        if has_count_star_rewrite_target(plan.as_ref()) {
+            rewrite_table_plan(plan, |mut table_plan| {
+                count_star_rewrite(ctx, &mut table_plan);
+                Ok(table_plan)
+            })
+            .expect("count_star_rewrite does not fail");
+        }
+    } else if plan
+        .children()
+        .iter()
+        .any(|c| has_count_star_rewrite_target(c.as_ref()))
+    {
+        map_children(plan, |mut child| {
+            count_star_rewrite(ctx, &mut child);
+            child
+        });
     }
 }
 
-/// `countStarRewriteInternal`: matches `PhysicalHashAgg` / `PhysicalStreamAgg` only, which
-/// are not ported (D09.4 / D10.1): every ported operator takes Go's `default: return`.
-// go: countStarRewriteInternal L2 (the aggregation arms come with the physical aggregations)
-fn count_star_rewrite_internal(plan: &PhysicalPlanRef) {
+/// `countStarRewriteInternal`: matches `any agg(count(constant)) -> tablefullscan(tiflash)`.
+// go: countStarRewriteInternal L1 [M-CTX, M-PLAN]
+fn count_star_rewrite_internal(ctx: &PlanCtx<'_>, plan: &mut PhysicalPlanRef) {
     // match pattern any agg(count(constant)) -> tablefullscan(tiflash)
-    let _ = plan;
+    if !matches_count_star_rewrite(plan.as_ref()) {
+        return;
+    }
+    let agg_node = make_mut_plan(plan);
+    let base = match agg_node.kind() {
+        PhysicalKind::HashAgg => agg_node
+            .as_any_mut()
+            .downcast_mut::<PhysicalHashAgg>()
+            .expect("a PhysicalHashAgg")
+            .get_pointer_mut(),
+        PhysicalKind::StreamAgg => agg_node
+            .as_any_mut()
+            .downcast_mut::<PhysicalStreamAgg>()
+            .expect("a PhysicalStreamAgg")
+            .get_pointer_mut(),
+        _ => unreachable!(),
+    };
+    let mut child = Arc::clone(&base.sp.base.children[0]);
+    let ts = make_mut_plan(&mut child)
+        .as_any_mut()
+        .downcast_mut::<PhysicalTableScan>()
+        .expect("a PhysicalTableScan");
+    rewrite_table_scan_and_agg_args(ctx, ts, &mut base.agg_funcs);
+    base.sp.base.children[0] = child;
+}
+
+/// rewriteTableScanAndAggArgs Pick the narrowest and not null column from table.
+/// If there is no not null column in Data Source, the row_id or pk column will be retained.
+// go: rewriteTableScanAndAggArgs L1 [M-CTX, M-FT]
+pub fn rewrite_table_scan_and_agg_args(
+    ctx: &PlanCtx<'_>,
+    physical_table_scan: &mut PhysicalTableScan,
+    agg_funcs: &mut [AggFuncDesc],
+) {
+    let mut result_column_info = Arc::clone(&physical_table_scan.columns[0]);
+    let mut result_column = Arc::clone(&physical_table_scan.schema().columns[0]);
+    // prefer not null column from table
+    for column_info in physical_table_scan.table.columns.as_deref().unwrap_or(&[]) {
+        if column_info.field_type.is_var_length_type() {
+            continue;
+        }
+        if mysql::has_not_null_flag(column_info.get_flag())
+            && column_info.get_flen() < result_column_info.get_flen()
+        {
+            result_column_info = Arc::clone(column_info);
+            result_column = Arc::new(Column {
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                id: result_column_info.id,
+                ret_type: Arc::new(result_column_info.field_type.clone()),
+                orig_name: format!(
+                    "{}.{}.{}",
+                    physical_table_scan.db_name.l,
+                    physical_table_scan.table.name.l,
+                    result_column_info.name.o
+                ),
+                ..Default::default()
+            });
+        }
+    }
+    // table scan (row_id) -> (not null column)
+    physical_table_scan.columns[0] = result_column_info;
+    physical_table_scan.sp.schema_mut().columns[0] = Arc::clone(&result_column);
+    // agg arg count(1) -> count(not null column)
+    let arg = Arc::new(Expr::Column((*result_column).clone()));
+    for agg_func in agg_funcs {
+        let Expr::Constant(const_expr) = &*agg_func.args[0] else {
+            return;
+        };
+        // count(null) shouldn't be rewritten
+        if const_expr.value.is_null() {
+            continue;
+        }
+        agg_func.args[0] = Arc::clone(&arg);
+    }
 }
 
 /// Only for MPP(Window<-[Sort]<-ExchangeReceiver<-ExchangeSender).

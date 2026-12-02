@@ -121,7 +121,7 @@ fn have_cor_col(p: &crate::core::physical_plans::PhysicalTableScan) -> bool {
 }
 
 // go: PhysicalTableScan.isFullScan L1
-fn is_full_scan(p: &crate::core::physical_plans::PhysicalTableScan) -> bool {
+pub(crate) fn is_full_scan(p: &crate::core::physical_plans::PhysicalTableScan) -> bool {
     if !p.range_info.is_empty() || have_cor_col(p) {
         return false;
     }
