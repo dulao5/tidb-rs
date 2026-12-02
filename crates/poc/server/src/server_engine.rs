@@ -1347,7 +1347,7 @@ mod tests {
         async fn execute_stmt_with_source_inner(
             &mut self,
             stmt: tidb_server::driver::QueryStmt,
-            source_sql: Option<&str>,
+            source_bytes: Option<&[u8]>,
         ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
             let sql_lower = stmt.raw_sql.trim().to_ascii_lowercase();
             if sql_lower == "begin" {
@@ -1364,8 +1364,8 @@ mod tests {
                     .set_status_flag(mysql::ServerStatusInTrans, false);
                 return Ok(None);
             }
-            let rs = match source_sql {
-                Some(src) => self.0.execute_stmt_with_source(stmt, src).await?,
+            let rs = match source_bytes {
+                Some(src) => self.0.execute_stmt_with_source_bytes(stmt, src).await?,
                 None => self.0.execute_stmt(stmt).await?,
             };
             Ok(rs.map(|r| Box::new(r) as Box<dyn tidb_server::driver::ResultSet>))
@@ -1513,6 +1513,18 @@ mod tests {
         > {
             self.0.parse(sql)
         }
+        fn parse_bytes(
+            &mut self,
+            sql: &[u8],
+        ) -> Result<
+            (
+                Vec<tidb_server::driver::QueryStmt>,
+                Vec<tidb_base::contextutil::SQLWarn>,
+            ),
+            tidb_base::Error,
+        > {
+            self.0.parse_bytes(sql)
+        }
         async fn execute_stmt(
             &mut self,
             stmt: tidb_server::driver::QueryStmt,
@@ -1524,7 +1536,15 @@ mod tests {
             stmt: tidb_server::driver::QueryStmt,
             source_sql: &str,
         ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
-            self.execute_stmt_with_source_inner(stmt, Some(source_sql))
+            self.execute_stmt_with_source_inner(stmt, Some(source_sql.as_bytes()))
+                .await
+        }
+        async fn execute_stmt_with_source_bytes(
+            &mut self,
+            stmt: tidb_server::driver::QueryStmt,
+            source_bytes: &[u8],
+        ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
+            self.execute_stmt_with_source_inner(stmt, Some(source_bytes))
                 .await
         }
         fn close(&mut self) -> Result<(), tidb_base::Error> {

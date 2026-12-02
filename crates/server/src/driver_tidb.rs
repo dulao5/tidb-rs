@@ -15,14 +15,13 @@ use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
 use tidb_base::dbterror::exeerrors;
 use tidb_base::errno;
 use tidb_base::go_args;
-use tidb_base::mysql::{self, SQLMode};
+use tidb_base::mysql;
 use tidb_base::tls::TlsConnectionState;
 use tidb_chunk::chunk::Chunk;
 use tidb_expression::param::BinaryParam;
 use tidb_kv::kv::Storage;
 use tidb_memory::sqlkiller::SqlKiller;
 use tidb_memory::tracker::Tracker;
-use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::types::FieldType;
 use tidb_planner::core::plan_cache_utils::{PlanCacheStmt, session_plan_cache_key};
@@ -885,7 +884,7 @@ pub struct TiDBContext {
     priv_handle: Option<Arc<PrivHandle>>,
     shutdown_hook: Option<ShutdownHook>,
     reload_privileges_hook: Option<ReloadPrivilegesHook>,
-    last_parsed_sql: Option<Arc<str>>,
+    last_parsed_sql_bytes: Option<Arc<[u8]>>,
 }
 
 impl TiDBContext {
@@ -898,7 +897,7 @@ impl TiDBContext {
             priv_handle: None,
             shutdown_hook: None,
             reload_privileges_hook: None,
-            last_parsed_sql: None,
+            last_parsed_sql_bytes: None,
         }
     }
 
@@ -956,14 +955,26 @@ impl TiDBContext {
         stmt: QueryStmt,
         source_sql: &str,
     ) -> Result<Option<crate::resultset::ResultSet>, Error> {
-        self.execute_stmt_inner(stmt, Some(source_sql)).await
+        self.execute_stmt_inner(stmt, Some(source_sql.as_bytes()))
+            .await
     }
 
-    // glue: shared body of TiDBContext::execute_stmt and execute_stmt_with_source
+    /// Executes a parsed statement with explicit full-query raw `source_bytes` for AST `Span`
+    /// resolution (`#582`).
+    // glue: TiDBContext.ExecuteStmt with raw full-query source bytes
+    pub async fn execute_stmt_with_source_bytes(
+        &mut self,
+        stmt: QueryStmt,
+        source_bytes: &[u8],
+    ) -> Result<Option<crate::resultset::ResultSet>, Error> {
+        self.execute_stmt_inner(stmt, Some(source_bytes)).await
+    }
+
+    // glue: shared body of TiDBContext::execute_stmt and execute_stmt_with_source_bytes
     async fn execute_stmt_inner(
         &mut self,
         stmt: QueryStmt,
-        source_sql: Option<&str>,
+        source_bytes: Option<&[u8]>,
     ) -> Result<Option<crate::resultset::ResultSet>, Error> {
         if let tidb_parser::ast::Stmt::SetSessionStates(ref s) = *stmt.node {
             let res: Result<(), Error> = async {
@@ -989,7 +1000,13 @@ impl TiDBContext {
                 }
             };
         }
-        if let Some(res) = self.try_execute_server_admin_stmt(&stmt.node) {
+        let QueryStmt {
+            node,
+            raw_sql,
+            orig_bytes,
+            client_enc,
+        } = stmt;
+        if let Some(res) = self.try_execute_server_admin_stmt(&node) {
             return match res {
                 Ok(()) => Ok(None),
                 Err(err) => {
@@ -998,12 +1015,17 @@ impl TiDBContext {
                 }
             };
         }
-        let span_sql = source_sql
-            .or(self.last_parsed_sql.as_deref())
-            .unwrap_or(&stmt.raw_sql);
+        let stmt_orig = if orig_bytes.is_empty() {
+            raw_sql.as_bytes()
+        } else {
+            orig_bytes.as_slice()
+        };
+        let span_bytes = source_bytes
+            .or(self.last_parsed_sql_bytes.as_deref())
+            .unwrap_or(stmt_orig);
         let rs = match self
             .session
-            .execute_stmt_with_span_sql(*stmt.node, &stmt.raw_sql, span_sql)
+            .execute_stmt_with_raw_span(*node, &raw_sql, span_bytes, client_enc)
             .await
         {
             Ok(rs) => rs,
@@ -1125,12 +1147,32 @@ impl TiDBContext {
 
     /// Prepares a binary-protocol SQL statement and registers it in `self.stmts`
     /// (`driver_tidb.go:407-432`).
-    // go: TiDBContext.Prepare L1
+    // glue: UTF-8 wrapper delegating to TiDBContext::prepare_bytes
     pub async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
-        let info = self.session.prepare_stmt(sql).await?;
+        self.prepare_bytes(sql.as_bytes()).await
+    }
+
+    /// Prepares a binary-protocol SQL statement from raw wire bytes (`#582`).
+    // go: TiDBContext.Prepare L1 (raw-byte entry point)
+    pub async fn prepare_bytes(
+        &mut self,
+        sql: &[u8],
+    ) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        let info = self.session.prepare_stmt_bytes(sql).await?;
         let stmt_id = info.stmt_id;
         let param_count = info.param_count;
-        let stmt = TiDBStatement::new(stmt_id, param_count, sql.to_owned());
+        let decoded_sql = self
+            .session
+            .vars()
+            .state
+            .prepared_stmts
+            .get(&stmt_id)
+            .and_then(|ptr| {
+                ptr.downcast_ref::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
+            })
+            .map(|ps| ps.lock().stmt_text.clone())
+            .unwrap_or_else(|| tidb_parser::go_utf8_replace_per_byte(sql));
+        let stmt = TiDBStatement::new(stmt_id, param_count, decoded_sql);
         let columns: Vec<Info> = info
             .fields
             .iter()
@@ -1655,14 +1697,15 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.parse
     fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
-        let vars = self.session.vars();
-        let opts = ParseOptions {
-            window_functions: vars.enable_window_function,
-            sql_mode: SQLMode(vars.sql_mode),
-            ..ParseOptions::default()
-        };
-        let out =
-            tidb_parser::parse(sql, &opts).map_err(|e| tidb_parser::format_parse_error(sql, &e))?;
+        self.parse_bytes(sql.as_bytes())
+    }
+
+    // glue: QueryCtx.parse_bytes (raw wire bytes with GetParseParams, #582)
+    fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+        let opts = self.session.vars_mut().parse_options(true);
+        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
+        let out = tidb_parser::parse_bytes(sql, &opts)
+            .map_err(|e| tidb_parser::format_parse_error_bytes(sql, &e))?;
         let warns = out
             .warnings
             .iter()
@@ -1675,26 +1718,28 @@ impl QueryCtx for TiDBContext {
                 },
             })
             .collect();
-        let spans = out.stmt_spans;
         let is_exact_single = out.stmts.len() == 1
-            && spans
+            && out
+                .stmt_spans
                 .first()
                 .is_some_and(|sp| sp.start() == 0 && sp.end() == sql.len());
-        self.last_parsed_sql = (!is_exact_single).then(|| Arc::from(sql));
+        self.last_parsed_sql_bytes = (!is_exact_single).then(|| Arc::from(sql));
+        let mut stmts = Vec::with_capacity(out.stmts.len());
+        for (idx, node) in out.stmts.iter().enumerate() {
+            let _ = node;
+            let orig_bytes = out.stmt_raw_bytes(sql, idx).to_vec();
+            let raw_sql = out.stmt_text_decoded(sql, opts.charset_client, idx);
+            stmts.push((orig_bytes, raw_sql));
+        }
         let stmts = out
             .stmts
             .into_iter()
-            .enumerate()
-            .map(|(idx, node)| {
-                let raw_sql = spans
-                    .get(idx)
-                    .and_then(|sp| sql.get(sp.start()..sp.end()))
-                    .unwrap_or(sql)
-                    .to_owned();
-                QueryStmt {
-                    node: Box::new(node),
-                    raw_sql,
-                }
+            .zip(stmts)
+            .map(|(node, (orig_bytes, raw_sql))| QueryStmt {
+                node: Box::new(node),
+                raw_sql,
+                orig_bytes,
+                client_enc,
             })
             .collect();
         Ok((stmts, warns))
@@ -1716,6 +1761,16 @@ impl QueryCtx for TiDBContext {
         source_sql: &str,
     ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
         let rs = TiDBContext::execute_stmt_with_source(self, stmt, source_sql).await?;
+        Ok(rs.map(|r| Box::new(r) as Box<dyn driver::ResultSet>))
+    }
+
+    // glue: QueryCtx.execute_stmt_with_source_bytes delegating to TiDBContext::execute_stmt_with_source_bytes
+    async fn execute_stmt_with_source_bytes(
+        &mut self,
+        stmt: QueryStmt,
+        source_bytes: &[u8],
+    ) -> Result<Option<Box<dyn driver::ResultSet>>, Error> {
+        let rs = TiDBContext::execute_stmt_with_source_bytes(self, stmt, source_bytes).await?;
         Ok(rs.map(|r| Box::new(r) as Box<dyn driver::ResultSet>))
     }
 
@@ -1885,6 +1940,11 @@ impl QueryCtx for TiDBContext {
     // glue: QueryCtx.prepare
     async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
         TiDBContext::prepare(self, sql).await
+    }
+
+    // glue: QueryCtx.prepare_bytes
+    async fn prepare_bytes(&mut self, sql: &[u8]) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        TiDBContext::prepare_bytes(self, sql).await
     }
 
     // glue: QueryCtx.get_statement

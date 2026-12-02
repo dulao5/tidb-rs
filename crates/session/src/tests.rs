@@ -4893,13 +4893,13 @@ fn prepare_stmt_and_execute_respect_session_sql_mode() {
     assert_eq!(flt_real.fields[0].column_type.get_type(), TypeFloat);
     s.drop_prepared_stmt(flt_real.stmt_id).unwrap();
 
-    // 3. IGNORE_SPACE: `CAST (? AS CHAR)` fails syntax check without IGNORE_SPACE (D02.1) and
+    // 3. IGNORE_SPACE: `CAST (? AS CHAR)` fails with syntax error 1064 without IGNORE_SPACE and
     //    succeeds with it.
     s.vars_mut().sql_mode = 0;
     let err = block_on(s.prepare_stmt("SELECT CAST (? AS CHAR)"))
         .err()
         .unwrap();
-    assert_eq!(blocked_by(&err), Some("D02.1"), "{err}");
+    assert_eq!(err.code(), tidb_base::errno::ErrParse as isize, "{err}");
 
     s.vars_mut().sql_mode = ModeIgnoreSpace.0;
     let ign = block_on(s.prepare_stmt("SELECT CAST (? AS CHAR)")).unwrap();

@@ -277,10 +277,7 @@ impl QueryCtx for KillTestCtx {
             .map_err(|e| errors::new(e.to_string()))?;
         let node = parsed.stmts.remove(0);
         Ok((
-            vec![QueryStmt {
-                raw_sql: sql.to_owned(),
-                node: Box::new(node),
-            }],
+            vec![QueryStmt::from_utf8(Box::new(node), sql.to_owned())],
             Vec::new(),
         ))
     }

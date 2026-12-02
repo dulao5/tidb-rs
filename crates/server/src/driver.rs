@@ -31,11 +31,43 @@ use tidb_sessiontxn::{StmtErrorAction, StmtErrorHandlePoint, error_action};
 use crate::column::Info;
 use crate::cursor::{CursorResultSet, CursorRowContainer};
 
-/// One parsed SQL statement paired with its original SQL text slice.
+/// One parsed SQL statement paired with its decoded UTF-8 SQL text, original wire bytes, and
+/// parse-time client encoding.
 #[derive(Debug)]
 pub struct QueryStmt {
     pub node: Box<Stmt>,
+    /// Decoded UTF-8 SQL text (for `OriginalSQL`, `ProcessInfo`, and logs).
     pub raw_sql: String,
+    /// Original raw wire SQL bytes (for `SelectField` `Span` slicing, retries, and PoC fallback).
+    /// Empty when built via [`QueryStmt::from_utf8`], in which case [`QueryStmt::orig_bytes`]
+    /// falls back to `raw_sql.as_bytes()`.
+    pub orig_bytes: Vec<u8>,
+    /// Client encoding active when this statement was parsed.
+    pub client_enc: tidb_parser::gocharset::encoding::Encoding,
+}
+
+impl QueryStmt {
+    /// Constructs a `QueryStmt` from already-UTF-8 SQL text (used by UTF-8 unit tests and mocks).
+    // glue: convenience constructor for UTF-8 QueryStmt callers
+    pub fn from_utf8(node: Box<Stmt>, raw_sql: String) -> Self {
+        Self {
+            node,
+            raw_sql,
+            orig_bytes: Vec::new(),
+            client_enc: tidb_parser::gocharset::encoding::Encoding::UTF8,
+        }
+    }
+
+    /// Returns the raw SQL bytes for this statement, falling back to `raw_sql.as_bytes()` when
+    /// `orig_bytes` was not populated.
+    // glue: raw SQL byte accessor on QueryStmt
+    pub fn orig_bytes(&self) -> &[u8] {
+        if self.orig_bytes.is_empty() {
+            self.raw_sql.as_bytes()
+        } else {
+            &self.orig_bytes
+        }
+    }
 }
 
 /// Factory interface that opens a per-connection query execution context.
@@ -453,6 +485,17 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx parse
     fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error>;
 
+    /// Parses raw wire SQL bytes (possibly multi-statement) using the session's
+    /// `character_set_client` / `character_set_connection` / `collation_connection` (`#582`).
+    // glue: QueryCtx parse_bytes (raw wire entry point)
+    fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+        let decoded = match std::str::from_utf8(sql) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => std::borrow::Cow::Owned(tidb_parser::go_utf8_replace_per_byte(sql)),
+        };
+        self.parse(&decoded)
+    }
+
     /// Executes one parsed statement and optionally returns a streaming [`ResultSet`].
     // glue: QueryCtx execute_stmt
     async fn execute_stmt(&mut self, stmt: QueryStmt) -> Result<Option<Box<dyn ResultSet>>, Error>;
@@ -466,6 +509,21 @@ pub trait QueryCtx: Send {
         _source_sql: &str,
     ) -> Result<Option<Box<dyn ResultSet>>, Error> {
         self.execute_stmt(stmt).await
+    }
+
+    /// Executes one parsed statement with the original raw wire query bytes passed to
+    /// [`Self::parse_bytes`], preserving raw-byte AST `Span` offsets on multi-statements and
+    /// non-UTF-8 `character_set_client` payloads (`#582`).
+    // glue: QueryCtx execute_stmt_with_source_bytes
+    async fn execute_stmt_with_source_bytes(
+        &mut self,
+        stmt: QueryStmt,
+        source_bytes: &[u8],
+    ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+        match std::str::from_utf8(source_bytes) {
+            Ok(s) => self.execute_stmt_with_source(stmt, s).await,
+            Err(_) => self.execute_stmt(stmt).await,
+        }
     }
 
     /// Closes the underlying session and releases its resources.
@@ -609,6 +667,16 @@ pub trait QueryCtx: Send {
             tidb_base::errno::ErrNotSupportedYet,
             "prepared statements not supported on this context",
         ))
+    }
+
+    /// Prepares a binary-protocol SQL statement from raw wire bytes (`#582`).
+    // glue: QueryCtx prepare_bytes (raw wire entry point)
+    async fn prepare_bytes(&mut self, sql: &[u8]) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        let decoded = match std::str::from_utf8(sql) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => std::borrow::Cow::Owned(tidb_parser::go_utf8_replace_per_byte(sql)),
+        };
+        self.prepare(&decoded).await
     }
 
     /// Looks up a prepared statement by ID without removing it.

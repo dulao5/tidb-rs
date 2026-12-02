@@ -134,6 +134,27 @@ impl SessionVars {
         ]
     }
 
+    /// Builds [`tidb_parser::ParseOptions`] from the session's `sql_mode`, window-function flag,
+    /// and charset/collation variables (`GetParseParams()`).
+    ///
+    /// When `include_client_charset` is `false` (text `PREPARE stmt FROM '...'`), keeps UTF-8
+    /// `charset_client` while applying `character_set_connection` and `collation_connection`.
+    // go-part: SessionVars.GetParseParams L1
+    pub fn parse_options(&self, include_client_charset: bool) -> tidb_parser::ParseOptions {
+        let (conn_cs_str, conn_coll_str) = self.get_charset_info();
+        let cli_str = if include_client_charset {
+            self.get_system_var(CharacterSetClient).0
+        } else {
+            String::new()
+        };
+        tidb_parser::ParseOptions {
+            window_functions: self.enable_window_function,
+            sql_mode: tidb_base::mysql::SQLMode(self.sql_mode),
+            ..tidb_parser::ParseOptions::default()
+        }
+        .with_charsets(&cli_str, &conn_cs_str, &conn_coll_str)
+    }
+
     /// GetTotalCostDuration returns the total cost duration of the last statement in the
     /// current session.
     // Note: time.Since(s.StartTime) is `now - StartTime`; `_at` takes `now` so tests do not

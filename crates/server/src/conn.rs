@@ -5,7 +5,6 @@
 //! (`writeResultSet`, `writeChunks`, `writeColumnInfo`), connection status CAS, and SQL killer
 //! liveness probes.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -121,7 +120,7 @@ pub struct ClientConn {
     capability: u32,
     pub(crate) connection_id: u64,
     pub(crate) user: String,
-    pub(crate) dbname: String,
+    pub(crate) dbname: Vec<u8>,
     pub(crate) salt: [u8; 20],
     last_packet: Vec<u8>,
     pub(crate) ctx: Option<Box<dyn QueryCtx>>,
@@ -353,7 +352,7 @@ impl ClientConn {
             capability: 0,
             connection_id,
             user: String::new(),
-            dbname: String::new(),
+            dbname: Vec::new(),
             salt: generate_handshake_salt(),
             last_packet: Vec::new(),
             ctx: None,
@@ -1226,13 +1225,14 @@ impl ClientConn {
             .as_ref()
             .map(Arc::clone)
             .ok_or_else(|| errors::new("clientConn has no Server"))?;
+        let dbname_utf8 = self.dbname();
         let ctx = server
             .driver()
             .open_ctx(
                 self.connection_id,
                 self.capability,
                 self.collation,
-                &self.dbname,
+                &dbname_utf8,
                 self.tls_state.as_ref().map(Arc::clone),
             )
             .await?;
@@ -1285,7 +1285,7 @@ impl ClientConn {
 
         if !self.dbname.is_empty() {
             let db = self.dbname.clone();
-            self.use_db(&db).await?;
+            self.use_db_bytes(&db).await?;
         }
 
         if let Some(ctx) = self.ctx.as_deref_mut() {
@@ -1921,87 +1921,83 @@ impl ClientConn {
             payload = &payload[..payload.len() - 1];
         }
 
-        // Refresh InputDecoder from @@character_set_client and strictly decode/validate SQL text
-        // commands (#187, #582): never substitute U+FFFD or fall back to raw bytes on decode error.
-        let text_res = if matches!(
-            cmd,
-            mysql::ComInitDB | mysql::ComQuery | mysql::ComFieldList | mysql::ComStmtPrepare
-        ) {
-            self.init_input_encoder();
-            match self.input_decoder.as_ref() {
-                Some(dec) => dec.decode_input_strict_cow(payload),
-                None => std::str::from_utf8(payload)
-                    .map(Cow::Borrowed)
-                    .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
-            }
-        } else {
-            Ok(Cow::Borrowed(""))
-        };
-
-        let res = match text_res {
-            Err(err) => Err(err),
-            Ok(data_str) => {
-                if let Some(ctx) = self.ctx.as_deref_mut() {
-                    match cmd {
-                        mysql::ComPing
-                        | mysql::ComStmtClose
-                        | mysql::ComStmtSendLongData
-                        | mysql::ComStmtReset
-                        | mysql::ComSetOption
-                        | mysql::ComChangeUser => {
-                            ctx.set_process_info("", now_sys, cmd, 0);
-                        }
-                        mysql::ComInitDB => {
-                            let info = format!("use {data_str}");
-                            ctx.set_process_info(&info, now_sys, cmd, 0);
-                        }
-                        _ => {}
-                    }
+        // Raw command bytes pass directly to per-token parser / command handlers without upfront
+        // whole-payload InputDecoder / UTF-8 validation (#582).
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            match cmd {
+                mysql::ComPing
+                | mysql::ComStmtClose
+                | mysql::ComStmtSendLongData
+                | mysql::ComStmtReset
+                | mysql::ComSetOption
+                | mysql::ComChangeUser => {
+                    ctx.set_process_info("", now_sys, cmd, 0);
                 }
+                mysql::ComInitDB => {
+                    let client_cs = ctx
+                        .character_set_client_fast()
+                        .map(str::to_owned)
+                        .or_else(|| ctx.get_character_set_client().ok())
+                        .unwrap_or_default();
+                    let enc = if client_cs.is_empty() {
+                        tidb_parser::gocharset::encoding::Encoding::UTF8
+                    } else {
+                        tidb_parser::resolve_parse_encoding(&client_cs)
+                    };
+                    let (decoded_bytes, _) =
+                        enc.transform(payload, tidb_parser::gocharset::encoding::OpDecodeReplace);
+                    let decoded = match std::str::from_utf8(decoded_bytes.as_ref()) {
+                        Ok(s) => s.to_owned(),
+                        Err(_) => tidb_parser::go_utf8_replace_per_byte(decoded_bytes.as_ref()),
+                    };
+                    let info = format!("use {decoded}");
+                    ctx.set_process_info(&info, now_sys, cmd, 0);
+                }
+                _ => {}
+            }
+        }
 
-                match cmd {
-                    mysql::ComQuit => Err(crate::packetio::ERR_EOF.share()),
-                    mysql::ComInitDB => match self.use_db(&data_str).await {
-                        Ok(()) => self.write_ok(None).await,
-                        Err(err) => Err(err),
-                    },
-                    mysql::ComQuery => self.handle_query(&data_str).await,
-                    mysql::ComFieldList => self.handle_field_list(&data_str).await,
-                    mysql::ComRefresh => {
-                        // Match Go conn.go:1423: index payload[0] directly (empty payload panics and
-                        // is recovered by ClientConn::run as 1105; Rust writes the Rust panic message
-                        // "index out of bounds: ...", whereas Go writes
-                        // "runtime error: index out of range [0] with length 0").
-                        let sub_cmd = payload[0];
-                        self.handle_refresh(sub_cmd).await
-                    }
-                    mysql::ComShutdown => {
-                        self.handle_query("SHUTDOWN").await?;
-                        self.write_ok(None).await
-                    }
-                    mysql::ComStatistics => self.write_stats().await,
-                    mysql::ComPing => {
-                        if self.server.as_ref().is_none_or(|s| s.is_healthy()) {
-                            self.write_ok(None).await
-                        } else {
-                            Err(ErrServerShutdown.clone())
-                        }
-                    }
-                    mysql::ComChangeUser => self.handle_change_user(payload).await,
-                    mysql::ComStmtPrepare => self.handle_stmt_prepare(&data_str).await,
-                    mysql::ComStmtExecute => self.handle_stmt_execute(payload).await,
-                    mysql::ComStmtSendLongData => self.handle_stmt_send_long_data(payload),
-                    mysql::ComStmtClose => self.handle_stmt_close(payload).await,
-                    mysql::ComStmtReset => self.handle_stmt_reset(payload).await,
-                    mysql::ComSetOption => self.handle_set_option(payload).await,
-                    mysql::ComStmtFetch => self.handle_stmt_fetch(payload).await,
-                    mysql::ComResetConnection => self.handle_reset_connection().await,
-                    _ => Err(terror::ClassServer.synthesize(
-                        errno::ErrUnknown,
-                        format!("command {cmd} not supported now"),
-                    )),
+        let res = match cmd {
+            mysql::ComQuit => Err(crate::packetio::ERR_EOF.share()),
+            mysql::ComInitDB => match self.use_db_bytes(payload).await {
+                Ok(()) => self.write_ok(None).await,
+                Err(err) => Err(err),
+            },
+            mysql::ComQuery => self.handle_query_bytes(payload).await,
+            mysql::ComFieldList => self.handle_field_list_bytes(payload).await,
+            mysql::ComRefresh => {
+                // Match Go conn.go:1423: index payload[0] directly (empty payload panics and
+                // is recovered by ClientConn::run as 1105; Rust writes the Rust panic message
+                // "index out of bounds: ...", whereas Go writes
+                // "runtime error: index out of range [0] with length 0").
+                let sub_cmd = payload[0];
+                self.handle_refresh(sub_cmd).await
+            }
+            mysql::ComShutdown => {
+                self.handle_query("SHUTDOWN").await?;
+                self.write_ok(None).await
+            }
+            mysql::ComStatistics => self.write_stats().await,
+            mysql::ComPing => {
+                if self.server.as_ref().is_none_or(|s| s.is_healthy()) {
+                    self.write_ok(None).await
+                } else {
+                    Err(ErrServerShutdown.clone())
                 }
             }
+            mysql::ComChangeUser => self.handle_change_user(payload).await,
+            mysql::ComStmtPrepare => self.handle_stmt_prepare_bytes(payload).await,
+            mysql::ComStmtExecute => self.handle_stmt_execute(payload).await,
+            mysql::ComStmtSendLongData => self.handle_stmt_send_long_data(payload),
+            mysql::ComStmtClose => self.handle_stmt_close(payload).await,
+            mysql::ComStmtReset => self.handle_stmt_reset(payload).await,
+            mysql::ComSetOption => self.handle_set_option(payload).await,
+            mysql::ComStmtFetch => self.handle_stmt_fetch(payload).await,
+            mysql::ComResetConnection => self.handle_reset_connection().await,
+            _ => Err(terror::ClassServer.synthesize(
+                errno::ErrUnknown,
+                format!("command {cmd} not supported now"),
+            )),
         };
 
         if let Some(ctx) = self.ctx.as_deref_mut() {
@@ -2050,15 +2046,25 @@ impl ClientConn {
     }
 
     /// Switches the active database by parsing and executing `use \`<db>\``.
-    // go: clientConn.useDB L1
+    // glue: UTF-8 wrapper delegating to ClientConn::use_db_bytes
     pub async fn use_db(&mut self, db: &str) -> Result<(), Error> {
-        let sql = format!("use `{db}`");
+        self.use_db_bytes(db.as_bytes()).await
+    }
+
+    /// Raw-bytes entry point for switching the active database (`COM_INIT_DB`, handshake default
+    /// database, `COM_CHANGE_USER`, and `COM_RESET_CONNECTION`; `#582`).
+    // go: clientConn.useDB L1 (raw-byte entry point)
+    pub async fn use_db_bytes(&mut self, db: &[u8]) -> Result<(), Error> {
+        let mut sql = Vec::with_capacity(6 + db.len());
+        sql.extend_from_slice(b"use `");
+        sql.extend_from_slice(db);
+        sql.push(b'`');
         let (mut stmts, _warns) = {
             let ctx = self
                 .ctx
                 .as_deref_mut()
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-            ctx.parse(&sql)?
+            ctx.parse_bytes(&sql)?
         };
         let Some(stmt) = stmts.drain(..).next() else {
             return Err(mysql::ErrMalformPacket.clone());
@@ -2070,7 +2076,7 @@ impl ClientConn {
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
             let _ = ctx.execute_stmt(stmt).await?;
         }
-        self.dbname = db.to_owned();
+        self.dbname = db.to_vec();
         Ok(())
     }
 
@@ -2240,14 +2246,21 @@ impl ClientConn {
     /// `CLIENT_MULTI_STATEMENTS` / `tidb_multi_statement_mode` (`OFF` -> `8130`, `WARN` ->
     /// `8130` warning, `ON` -> allow) and setting `SERVER_MORE_RESULTS_EXISTS` on non-final
     /// statements, matching Go `pkg/server/conn.go:1747-1863`.
-    // go: clientConn.handleQuery L2 (omits write-path prefetchPointPlanKeys and TiFlash fallback)
+    // glue: UTF-8 wrapper delegating to ClientConn::handle_query_bytes
     pub async fn handle_query(&mut self, sql: &str) -> Result<(), Error> {
+        self.handle_query_bytes(sql.as_bytes()).await
+    }
+
+    /// Raw-bytes entry point for `COM_QUERY` (`#582`): passes wire bytes directly to
+    /// `QueryCtx::parse_bytes` and preserves raw bytes across retries.
+    // go: clientConn.handleQuery L2 (raw-byte entry point)
+    pub async fn handle_query_bytes(&mut self, sql: &[u8]) -> Result<(), Error> {
         let (stmts, mut parser_warns) = {
             let ctx = self
                 .ctx
                 .as_deref_mut()
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-            ctx.parse(sql)?
+            ctx.parse_bytes(sql)?
         };
 
         if stmts.is_empty() {
@@ -2290,13 +2303,13 @@ impl ClientConn {
         let mut final_res = Ok(());
         for (i, stmt) in stmts.into_iter().enumerate() {
             let is_last = i + 1 == total;
-            let raw_sql = if total > 1 {
-                Some(stmt.raw_sql.clone())
+            let raw_bytes = if total > 1 {
+                Some(stmt.orig_bytes().to_vec())
             } else {
                 None
             };
             let (retryable, res) = self
-                .handle_stmt_with_source(stmt, &parser_warns, is_last, Some(sql))
+                .handle_stmt_with_source_bytes(stmt, &parser_warns, is_last, Some(sql))
                 .await;
             if let Err(mut err) = res {
                 let (action, txn_res) = match self.ctx.as_deref_mut() {
@@ -2312,13 +2325,13 @@ impl ClientConn {
                     break;
                 }
                 if retryable && action == tidb_sessiontxn::StmtErrorAction::StmtActionRetryReady {
-                    let retry_src = raw_sql.as_deref().unwrap_or(sql);
+                    let retry_src = raw_bytes.as_deref().unwrap_or(sql);
                     let retry_stmt = {
                         let ctx = self
                             .ctx
                             .as_deref_mut()
                             .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-                        let mut reparsed = ctx.parse(retry_src)?.0;
+                        let mut reparsed = ctx.parse_bytes(retry_src)?.0;
                         reparsed
                             .drain(..)
                             .next()
@@ -2328,7 +2341,7 @@ impl ClientConn {
                         ctx.set_retrying(true);
                     }
                     let (_retryable2, retry_res) = self
-                        .handle_stmt_with_source(
+                        .handle_stmt_with_source_bytes(
                             retry_stmt,
                             &parser_warns,
                             is_last,
@@ -2370,17 +2383,17 @@ impl ClientConn {
         warns: &[SQLWarn],
         last_stmt: bool,
     ) -> (bool, Result<(), Error>) {
-        self.handle_stmt_with_source(stmt, warns, last_stmt, None)
+        self.handle_stmt_with_source_bytes(stmt, warns, last_stmt, None)
             .await
     }
 
     // go-part: clientConn.handleStmt L2
-    async fn handle_stmt_with_source(
+    async fn handle_stmt_with_source_bytes(
         &mut self,
         stmt: QueryStmt,
         warns: &[SQLWarn],
         last_stmt: bool,
-        source_sql: Option<&str>,
+        source_bytes: Option<&[u8]>,
     ) -> (bool, Result<(), Error>) {
         // TODO(audit-plugin #448): Go calls cc.audit(context.Background(), plugin.Starting) at pkg/server/conn.go:2116
 
@@ -2397,8 +2410,8 @@ impl ClientConn {
             None
         };
 
-        let exec_res = match (self.ctx.as_deref_mut(), source_sql) {
-            (Some(ctx), Some(src)) => ctx.execute_stmt_with_source(stmt, src).await,
+        let exec_res = match (self.ctx.as_deref_mut(), source_bytes) {
+            (Some(ctx), Some(src)) => ctx.execute_stmt_with_source_bytes(stmt, src).await,
             (Some(ctx), None) => ctx.execute_stmt(stmt).await,
             (None, _) => Err(errors::new("clientConn has no QueryCtx")),
         };
@@ -2466,15 +2479,27 @@ impl ClientConn {
 
     /// Handles `COM_FIELD_LIST` (`0x04`): returns column definitions (with default values) for
     /// the requested table followed by an EOF packet (Go `pkg/server/conn.go:2319-2339`).
-    // go: clientConn.handleFieldList L1
+    // glue: UTF-8 wrapper delegating to ClientConn::handle_field_list_bytes
     pub async fn handle_field_list(&mut self, sql: &str) -> Result<(), Error> {
-        let table = sql.split('\0').next().unwrap_or("");
+        self.handle_field_list_bytes(sql.as_bytes()).await
+    }
+
+    /// Raw-bytes entry point for `COM_FIELD_LIST` (`#582`): splits on `0x00` without
+    /// `character_set_client` decoding or `1300`, converting the table name via per-byte `U+FFFD`
+    /// replacement (`go_utf8_replace_per_byte`) to match Go's `CIStr` lookup (`session.go:440-469`).
+    // go: clientConn.handleFieldList L1 (raw-byte entry point)
+    pub async fn handle_field_list_bytes(&mut self, payload: &[u8]) -> Result<(), Error> {
+        let table_bytes = payload.split(|&b| b == 0).next().unwrap_or(&[]);
+        let table = match std::str::from_utf8(table_bytes) {
+            Ok(s) => s.to_owned(),
+            Err(_) => tidb_parser::go_utf8_replace_per_byte(table_bytes),
+        };
         let columns = {
             let ctx = self
                 .ctx
                 .as_deref_mut()
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
-            ctx.field_list(table).await?
+            ctx.field_list(&table).await?
         };
         let mut data = self.take_write_buf();
         self.init_result_encoder();
@@ -3091,7 +3116,7 @@ impl ClientConn {
         let pass = rest[..pass_len].to_vec();
         let rest = &rest[pass_len..];
         let (db_bytes, mut rest) = parse_null_term_string(rest);
-        let new_dbname = String::from_utf8_lossy(db_bytes.unwrap_or_default()).into_owned();
+        let new_dbname = db_bytes.unwrap_or_default().to_vec();
         let mut plugin_name = String::new();
         if !rest.is_empty() {
             // Skip 2-byte character set without mutating cc.collation.
@@ -3188,13 +3213,14 @@ impl ClientConn {
             .as_ref()
             .map(Arc::clone)
             .ok_or_else(|| errors::new("clientConn has no Server"))?;
+        let dbname_utf8 = self.dbname();
         let tidb_ctx = server
             .driver()
             .open_ctx(
                 self.connection_id,
                 self.capability,
                 self.collation,
-                &self.dbname,
+                &dbname_utf8,
                 self.tls_state.as_ref().map(Arc::clone),
             )
             .await?;
@@ -3218,7 +3244,7 @@ impl ClientConn {
 
         if !self.dbname.is_empty() {
             let db = self.dbname.clone();
-            self.use_db(&db).await?;
+            self.use_db_bytes(&db).await?;
         }
 
         self.handle_common_connection_reset().await
@@ -3439,15 +3465,21 @@ impl ClientConn {
         self.last_code
     }
 
-    /// Returns the default database name recorded for the connection.
+    /// Returns the default database name decoded as UTF-8 (via per-byte `U+FFFD` replacement).
     // glue: accessor
-    pub fn dbname(&self) -> &str {
+    pub fn dbname(&self) -> String {
+        tidb_parser::go_utf8_replace_per_byte(&self.dbname)
+    }
+
+    /// Returns the raw default database name bytes (`#582`).
+    // glue: raw byte accessor
+    pub fn dbname_bytes(&self) -> &[u8] {
         &self.dbname
     }
 
-    /// Sets the default database name recorded for the connection.
+    /// Sets the default database name recorded for the connection (accepting UTF-8 or raw bytes).
     // glue: setter
-    pub fn set_dbname(&mut self, dbname: impl Into<String>) {
+    pub fn set_dbname(&mut self, dbname: impl Into<Vec<u8>>) {
         self.dbname = dbname.into();
     }
 
@@ -3728,30 +3760,24 @@ impl<'a> GetLastStmtInConn<'a> {
         }
         let cmd = self.cc.last_packet[0];
         let data = &self.cc.last_packet[1..];
-        let decode_text = |bytes: &[u8]| -> String {
-            if let Some(dec) = self.cc.input_decoder.as_ref() {
-                String::from_utf8_lossy(&dec.decode_input(bytes)).into_owned()
-            } else {
-                String::from_utf8_lossy(bytes).into_owned()
-            }
-        };
         match cmd {
-            mysql::ComInitDB => format!("Use {}", decode_text(data)),
-            mysql::ComFieldList => format!("ListFields {}", decode_text(data)),
+            mysql::ComInitDB => format!("Use {}", tidb_parser::go_utf8_replace_per_byte(data)),
+            mysql::ComFieldList => {
+                format!("ListFields {}", tidb_parser::go_utf8_replace_per_byte(data))
+            }
             mysql::ComQuery | mysql::ComStmtPrepare => {
                 let trimmed = if data.last() == Some(&0) {
                     &data[..data.len() - 1]
                 } else {
                     data
                 };
-                let raw = decode_text(trimmed);
                 let redact = self
                     .cc
                     .ctx
                     .as_ref()
                     .map(|c| c.enable_redact_log())
                     .unwrap_or_default();
-                let normalized = tidb_parser::normalize(&raw, &redact);
+                let normalized = tidb_parser::normalize_bytes(trimmed, &redact);
                 tidb_executor::adapter::format_sql(&normalized)
             }
             mysql::ComStmtExecute | mysql::ComStmtFetch if data.len() >= 4 => {

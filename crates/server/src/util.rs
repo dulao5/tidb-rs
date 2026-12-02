@@ -4,10 +4,7 @@
 //! `CorsHandler` and `NewTestConfig` belong to the HTTP status server and Go's tests, which
 //! are not ported here (spec D03.1 §2).
 
-use std::borrow::Cow;
-
 use tidb_base::gostd::strconv::append_float;
-use tidb_base::{Error, errors};
 use tidb_parser::gocharset::encoding::{Encoding, OpDecode, find_encoding_take_utf8_as_noop};
 
 /// ParseNullTermString parses a null terminated string.
@@ -86,33 +83,6 @@ impl InputDecoder {
             return src.to_vec();
         }
         result.into_owned()
-    }
-
-    /// Strictly decodes command payload bytes into a validated UTF-8 `String` without falling
-    /// back to raw bytes on decode error or substituting `U+FFFD` on invalid UTF-8.
-    ///
-    /// Unlike Go's lexer which converts non-UTF-8 `character_set_client` tokens individually,
-    /// `tidb-parser` currently accepts `&str`, so `ClientConn::dispatch` validates and decodes the
-    /// whole payload upfront (tracked in `#582`).
-    // glue: strict whole-payload text decode until tidb-parser supports per-token charset lexing (#582)
-    pub fn decode_input_strict(&self, src: &[u8]) -> Result<String, Error> {
-        self.decode_input_strict_cow(src).map(Cow::into_owned)
-    }
-
-    /// Strictly decodes command payload bytes into validated UTF-8, borrowing `src` without
-    /// allocation whenever `encoding` is a UTF-8/UTF-8MB4 no-op.
-    // glue: zero-alloc borrowed UTF-8 fast path for decode_input_strict
-    pub fn decode_input_strict_cow<'a>(&self, src: &'a [u8]) -> Result<Cow<'a, str>, Error> {
-        let (result, err) = self.encoding.transform(src, OpDecode);
-        err?;
-        match result {
-            Cow::Borrowed(bytes) => std::str::from_utf8(bytes)
-                .map(Cow::Borrowed)
-                .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
-            Cow::Owned(bytes) => String::from_utf8(bytes)
-                .map(Cow::Owned)
-                .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
-        }
     }
 }
 

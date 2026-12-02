@@ -38,6 +38,10 @@ pub struct Info {
     pub table: String,
     pub org_table: String,
     pub name: String,
+    /// Optional raw (possibly non-UTF-8) column header bytes (`#582`). When `Some`, `dump_inner`
+    /// truncates these bytes to `MAX_COLUMN_NAME_SIZE` (256) and passes them directly to
+    /// `ResultEncoder::encode_meta`.
+    pub raw_name: Option<Vec<u8>>,
     pub org_name: String,
     pub column_length: u32,
     pub charset: u16,
@@ -69,7 +73,7 @@ impl Info {
                 &mut own
             }
         };
-        let mut name_dump = self.name.as_bytes();
+        let mut name_dump = self.raw_name.as_deref().unwrap_or(self.name.as_bytes());
         let mut orgname_dump = self.org_name.as_bytes();
         if name_dump.len() > MAX_COLUMN_NAME_SIZE {
             name_dump = &name_dump[0..MAX_COLUMN_NAME_SIZE];

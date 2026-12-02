@@ -282,10 +282,17 @@ pub(crate) fn col_names2_result_fields(
             orig_col_name = names[i].col_name.clone();
             empty_org_name = true;
         }
+        let mut raw_col_name = names[i].raw_col_name.clone();
+        if let Some(raw) = raw_col_name.as_mut()
+            && raw.len() > MaxAliasIdentifierLen as usize
+        {
+            raw.truncate(MaxAliasIdentifierLen as usize);
+        }
         let mut rf = ResultField {
             column_name: orig_col_name,
             column_type: tidb_parser::types::FieldType::clone(&schema.columns[i].ret_type),
             column_as_name: names[i].col_name.clone(),
+            raw_col_name,
             empty_org_name,
             table_name: names[i].orig_tbl_name.clone(),
             table_as_name: names[i].tbl_name.clone(),

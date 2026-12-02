@@ -19,7 +19,7 @@ use crate::util::{parse_length_encoded_bytes, parse_length_encoded_int};
 pub struct Response41 {
     pub attrs: HashMap<String, String>,
     pub user: String,
-    pub db_name: String,
+    pub db_name: Vec<u8>,
     pub auth_plugin: String,
     pub auth: Vec<u8>,
     pub zstd_level: i32,
@@ -195,7 +195,7 @@ pub fn handshake_response_body(
 
         if packet.capability & mysql::ClientConnectWithDB > 0 && off < data.len() {
             let idx = find_nul(data, off).ok_or(BodyError::OutOfBounds)?;
-            packet.db_name = String::from_utf8_lossy(&data[off..off + idx]).into_owned();
+            packet.db_name = data[off..off + idx].to_vec();
             off += idx + 1;
         }
 
@@ -479,7 +479,7 @@ mod tests {
         handshake_response_body(1, &mut resp, &pkt, pos).unwrap();
         assert_eq!(resp.user, "alice");
         assert_eq!(resp.auth, b"auth");
-        assert_eq!(resp.db_name, "testdb");
+        assert_eq!(resp.db_name, b"testdb");
         assert_eq!(resp.auth_plugin, "mysql_native_password");
         assert_eq!(resp.collation, 45);
         assert_eq!(resp.zstd_level, 5);

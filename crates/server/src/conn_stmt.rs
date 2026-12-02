@@ -26,10 +26,17 @@ impl ClientConn {
     /// Handles `COM_STMT_PREPARE` (`0x16`): prepares `sql` on the session context, writes the
     /// prepare OK packet followed by parameter and column metadata packets (and EOF markers for
     /// legacy clients without `CLIENT_DEPRECATE_EOF`), matching Go `conn_stmt.go:72-135`.
-    // go: clientConn.HandleStmtPrepare L1
+    // glue: UTF-8 wrapper delegating to ClientConn::handle_stmt_prepare_bytes
     pub async fn handle_stmt_prepare(&mut self, sql: &str) -> Result<(), Error> {
+        self.handle_stmt_prepare_bytes(sql.as_bytes()).await
+    }
+
+    /// Raw-bytes entry point for `COM_STMT_PREPARE` (`#582`): passes wire bytes directly to
+    /// `QueryCtx::prepare_bytes` without whole-payload charset decoding.
+    // go: clientConn.HandleStmtPrepare L1 (raw-byte entry point)
+    pub async fn handle_stmt_prepare_bytes(&mut self, sql: &[u8]) -> Result<(), Error> {
         let (stmt_id, columns, params) = match self.ctx.as_deref_mut() {
-            Some(ctx) => ctx.prepare(sql).await?,
+            Some(ctx) => ctx.prepare_bytes(sql).await?,
             None => return Err(errors::new("clientConn has no QueryCtx")),
         };
 
@@ -852,8 +859,17 @@ impl ClientConn {
             return String::new();
         };
         let redact_mode = ctx.enable_redact_log();
-        let raw = self.prepared_stmt_to_string_no_args_with(stmt_id, stmt);
-        let mut sql = tidb_parser::normalize(&raw, &redact_mode);
+        let raw_bytes: Vec<u8> = {
+            let resolved = stmt.or_else(|| ctx.get_statement(stmt_id));
+            let cache_id = resolved.and_then(|s| s.cache_stmt_id()).unwrap_or(stmt_id);
+            match self.prepared_stmt_id_to_cache_prepared_stmt(cache_id) {
+                (Some(ps), false) => ps.lock().stmt_raw_bytes.to_vec(),
+                _ => self
+                    .prepared_stmt_to_string_no_args_with(stmt_id, stmt)
+                    .into_bytes(),
+            }
+        };
+        let mut sql = tidb_parser::normalize_bytes(&raw_bytes, &redact_mode);
         if redact_mode != errors::RedactLogEnable
             && let Some(se) = ctx.as_tidb_session()
         {

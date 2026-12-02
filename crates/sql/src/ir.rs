@@ -404,7 +404,8 @@ fn parse_error(sql: &str, e: &tidb_parser::ParseError) -> SqlError {
 
 fn parse_error_bytes(sql: &[u8], e: &tidb_parser::ParseError) -> SqlError {
     let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql, e);
-    SqlError::new(code, String::from_utf8_lossy(&msg).into_owned())
+    SqlError::new(code, tidb_parser::go_utf8_replace_per_byte(&msg))
+        .with_source_err(tidb_parser::format_parse_error_bytes(sql, e))
 }
 
 /// Lower one parsed statement. `sql` is the text it was parsed from (field texts are slices

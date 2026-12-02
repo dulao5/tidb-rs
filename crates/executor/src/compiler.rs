@@ -198,7 +198,28 @@ impl Compiler {
         text: &str,
         span_text: &str,
     ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
-        let res = self.compile_inner(sctx, stmt_node, text, span_text);
+        self.compile_retryable_with_raw_span(
+            sctx,
+            stmt_node,
+            text,
+            span_text.as_bytes(),
+            tidb_parser::gocharset::encoding::Encoding::UTF8,
+        )
+    }
+
+    /// Like [`Compiler::compile_retryable_with_span`], accepting the original raw SQL wire bytes
+    /// and parse-time `client_enc` so `SelectField` `Span` offsets slice raw bytes without
+    /// non-UTF-8 drift or panics (`#582`).
+    // go-part: Compiler.Compile
+    pub fn compile_retryable_with_raw_span(
+        &self,
+        sctx: &mut dyn SessionContext,
+        stmt_node: ast::Stmt,
+        text: &str,
+        raw_span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
+    ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
+        let res = self.compile_inner(sctx, stmt_node, text, raw_span_bytes, client_enc);
         if let Err((_, err)) = &res
             && tidb_memory::sqlkiller::is_runtime_kill_or_oom_error(err)
         {
@@ -224,7 +245,8 @@ impl Compiler {
         sctx: &mut dyn SessionContext,
         mut stmt_node: ast::Stmt,
         text: &str,
-        span_text: &str,
+        raw_span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<ExecStmt, (Option<ast::Stmt>, Error)> {
         let is_read_only =
             match tidb_planner::optimize::is_read_only(&stmt_node, sctx.get_session_vars()) {
@@ -240,7 +262,7 @@ impl Compiler {
         let domain_is = sctx.get_domain_info_schema();
         let (is, prepared_obj, final_plan, names) = {
             let mut node_w = new_node_w(&mut stmt_node);
-            node_w.set_text(span_text);
+            node_w.set_raw_sql(raw_span_bytes, client_enc);
             let txn_is = sctx.get_txn_info_schema();
             let prep_res = preprocess(sctx, &mut node_w, txn_is.as_ref(), domain_is.as_ref());
             if let Err(e) = prep_res {

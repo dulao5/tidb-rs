@@ -254,6 +254,9 @@ impl ParseOptions {
     /// Return the canonicalized `(charset_client, charset_connection, collation_connection)`
     /// triple matching Go `yy_parser.go:457-487` (ASCII-lowercased, `utf8mb3*` → `utf8*`,
     /// empty `charset_connection` → `"utf8mb4"`, empty `collation_connection` → `"utf8mb4_bin"`).
+    ///
+    /// Note: Go's low-level parser API preserves non-canonical names verbatim, whereas canonicalizing
+    /// here intentionally prevents duplicate `PlanCacheKey`s; server sysvars are already canonical.
     pub fn canonical_charsets(&self) -> (&'static str, &'static str, &'static str) {
         let client = if self.charset_client.is_empty() {
             gocharset::CharsetBin

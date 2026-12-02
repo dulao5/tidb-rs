@@ -382,10 +382,7 @@ impl QueryCtx for LifecycleCtx {
         let stmts = out
             .stmts
             .into_iter()
-            .map(|s| QueryStmt {
-                node: Box::new(s),
-                raw_sql: sql.to_owned(),
-            })
+            .map(|s| QueryStmt::from_utf8(Box::new(s), sql.to_owned()))
             .collect();
         Ok((stmts, Vec::new()))
     }

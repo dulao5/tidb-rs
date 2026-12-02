@@ -14,8 +14,8 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::dbterror::exeerrors::ErrPrepareMulti;
-use tidb_parser::{ParseOptions, parse};
-use tidb_planner::core::plan_cache_utils::generate_plan_cache_stmt_with_ast;
+use tidb_parser::{format_parse_error_bytes, parse_bytes};
+use tidb_planner::core::plan_cache_utils::generate_plan_cache_stmt_with_ast_bytes;
 
 use crate::adapter::col_names2_result_fields;
 use crate::glue::{PlanCacheStmtRef, ResultField, SessionContext};
@@ -24,7 +24,7 @@ use crate::select::reset_context_of_stmt;
 /// PrepareExec represents a PREPARE executor.
 pub struct PrepareExec {
     name: String,
-    sql_text: String,
+    sql_bytes: Vec<u8>,
 
     pub id: u32,
     pub param_count: usize,
@@ -39,17 +39,24 @@ pub struct PrepareExec {
     need_reset: bool,
 }
 
-/// NewPrepareExec creates a new PrepareExec.
-// go: NewPrepareExec L2 (no BaseExecutor, see the module doc)
+/// NewPrepareExec creates a new PrepareExec from UTF-8 SQL text (for tests and UTF-8 callers).
+// glue: UTF-8 wrapper delegating to new_prepare_exec_bytes
 pub fn new_prepare_exec(sql_txt: &str) -> PrepareExec {
+    new_prepare_exec_bytes(sql_txt.as_bytes().to_vec(), true)
+}
+
+/// Creates a new `PrepareExec` from raw wire SQL bytes (`need_reset = true` for binary
+/// `COM_STMT_PREPARE` using `character_set_client`; `false` for text `PREPARE stmt FROM '...'`).
+// go: NewPrepareExec L2 (raw-byte entry point, #582)
+pub fn new_prepare_exec_bytes(sql_bytes: Vec<u8>, need_reset: bool) -> PrepareExec {
     PrepareExec {
         name: String::new(),
-        sql_text: sql_txt.to_owned(),
+        sql_bytes,
         id: 0,
         param_count: 0,
         fields: Vec::new(),
         stmt: None,
-        need_reset: true,
+        need_reset,
     }
 }
 
@@ -64,12 +71,9 @@ impl PrepareExec {
 
     /// Next implements the Executor Next interface.
     ///
-    /// Differences (spec): the Rust parser takes no charset parameters (the protocol layer
-    /// hands the session UTF-8 text) and its syntax errors and warnings do not have Go's
-    /// text, so both are `blocked-by:D02.1` and the PoC answers; the statement's text is the
-    /// whole SQL (one statement); Top SQL registration is not ported (D14.3) and
+    /// Differences (spec): Top SQL registration is not ported (D14.3) and
     /// `MapHashCode2UniqueID4ExtendedCol` is not on the Rust session.
-    // go: PrepareExec.Next L2 (parse errors / warnings: blocked-by:D02.1; Top SQL: D14.3)
+    // go: PrepareExec.Next L2 (Top SQL: D14.3)
     pub fn next(&mut self, sctx: &mut dyn SessionContext) -> Result<(), Error> {
         if self.id != 0 {
             // Must be the case when we retry a prepare.
@@ -83,36 +87,17 @@ impl PrepareExec {
                 return Ok(());
             }
         }
-        // params = vars.GetParseParams() (needReset) or the connection's charset and
-        // collation: the Rust parser has no charset parameters, but reads sql_mode and
-        // parser config.
-        let _ = self.need_reset;
-        let opts = {
-            let vars = sctx.get_session_vars();
-            ParseOptions {
-                window_functions: vars.enable_window_function,
-                sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
-                ..ParseOptions::default()
-            }
-        };
-        let out = match parse(&self.sql_text, &opts) {
-            Ok(out) => out,
-            // return util.SyntaxError(err)
-            // glue: blocked-by:D02.1 (the parser's error text differs from Go's)
-            Err(e) => {
-                let err_str = format!("{e:?}");
-                tidb_base::log_debug!(
-                    "prepare: the Rust parser rejects the statement",
-                    "error" => err_str.as_str(),
-                );
-                return Err(blocked("D02.1", "syntax error text"));
-            }
-        };
-        if !out.warnings.is_empty() {
-            // e.Ctx().GetSessionVars().StmtCtx.AppendWarning(util.SyntaxWarn(warn))
-            // glue: blocked-by:D02.1 (the parser's warning text differs from Go's)
-            return Err(blocked("D02.1", "parser warnings"));
-        }
+        // Align with Go `pkg/executor/prepared.go:97-105`:
+        // - `need_reset == true` (binary `COM_STMT_PREPARE`): use full `GetParseParams()`
+        //   (`character_set_client`, `character_set_connection`, `collation_connection`).
+        // - `need_reset == false` (text `PREPARE stmt FROM '...'`): SQL was already decoded by the
+        //   outer parser, so keep UTF-8 `charset_client` and pass only connection charset/collation.
+        let opts = sctx.get_session_vars_mut().parse_options(self.need_reset);
+        let out = parse_bytes(&self.sql_bytes, &opts)
+            .map_err(|e| format_parse_error_bytes(&self.sql_bytes, &e))?;
+        // Match Go `pkg/executor/prepared.go:108`: `COM_STMT_PREPARE` discards parser warnings
+        // (`warnings = 0`, `SHOW WARNINGS = []`).
+        let decoded_text = out.stmt_text_decoded(&self.sql_bytes, opts.charset_client, 0);
         let param_markers = out.param_markers;
         let mut stmts = out.stmts;
         if stmts.len() != 1 {
@@ -120,7 +105,7 @@ impl PrepareExec {
         }
         let stmt0 = stmts.remove(0);
         if self.need_reset {
-            reset_context_of_stmt(sctx, &stmt0, &self.sql_text)?;
+            reset_context_of_stmt(sctx, &stmt0, &decoded_text)?;
         }
         let domain_is = sctx.get_domain_info_schema();
         let Some(is) = sctx.get_txn_info_schema() else {
@@ -129,10 +114,12 @@ impl PrepareExec {
         };
         // The statement's planning context, built like planner.Optimize's (GetPlanCtx).
         let plan_ctx = sctx.get_plan_ctx();
-        let (stmt, p, param_cnt) = generate_plan_cache_stmt_with_ast(
+        let (stmt, p, param_cnt) = generate_plan_cache_stmt_with_ast_bytes(
             &mut plan_ctx.plan_ctx(sctx.get_session_vars_mut()),
             true,
-            &self.sql_text,
+            &self.sql_bytes,
+            &decoded_text,
+            &opts,
             stmt0,
             param_markers,
             is.as_ref(),
