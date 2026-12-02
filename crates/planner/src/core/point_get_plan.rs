@@ -429,11 +429,8 @@ impl PointGetPlan {
     }
 
     /// LoadTableStats preloads the stats data for the physical table
-    ///
-    /// `loadTableStats` (`stats.go`) is D10.2's; a table without a matching partition loads
-    /// nothing (Go's early return).
-    // go: PointGetPlan.LoadTableStats L2 (loadTableStats is blocked-by:D10.2)
-    pub fn load_table_stats(&self) -> Result<(), Error> {
+    // go: PointGetPlan.LoadTableStats L1
+    pub fn load_table_stats(&self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
         let mut table_id = self.tbl_info.id;
         if let Some(idx) = self.partition_idx {
             if idx < 0 {
@@ -444,12 +441,7 @@ impl PointGetPlan {
                 table_id = sl(&pi.definitions)[idx as usize].id;
             }
         }
-        let _ = table_id;
-        // glue: blocked-by:D10.2 (loadTableStats)
-        Err(blocked(
-            "D10.2",
-            "loadTableStats (the stats of a point get)",
-        ))
+        crate::core::stats::load_table_stats(ctx, &self.tbl_info, table_id)
     }
 
     /// PrunePartitions will check which partition to use

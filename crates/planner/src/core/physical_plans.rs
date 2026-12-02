@@ -150,12 +150,16 @@ pub struct PhysicalTableReader {
 
 impl PhysicalTableReader {
     /// LoadTableStats loads the stats of the table read by this plan.
-    // glue: stub of PhysicalTableReader.LoadTableStats, blocked-by:D10.2 (loadTableStats of stats.go, the sync stats load of FindBestTask)
-    pub fn load_table_stats(&self) -> Result<(), Error> {
-        Err(blocked(
-            "D10.2",
-            "PhysicalTableReader.LoadTableStats (loadTableStats)",
-        ))
+    // go: PhysicalTableReader.LoadTableStats L1
+    pub fn load_table_stats(&self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        let Some(ts) = self
+            .table_plans
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+        else {
+            return Ok(());
+        };
+        crate::core::stats::load_table_stats(ctx, &ts.table, ts.physical_table_id)
     }
 }
 
@@ -417,12 +421,16 @@ impl PhysicalIndexReader {
     }
 
     /// LoadTableStats preloads the stats data for the physical table.
-    // glue: stub of PhysicalIndexReader.LoadTableStats, blocked-by:D10.2 (loadTableStats of stats.go, the sync stats load of FindBestTask)
-    pub fn load_table_stats(&self) -> Result<(), Error> {
-        Err(blocked(
-            "D10.2",
-            "PhysicalIndexReader.LoadTableStats (loadTableStats)",
-        ))
+    // go: PhysicalIndexReader.LoadTableStats L1
+    pub fn load_table_stats(&self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        let Some(is) = self
+            .index_plans
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+        else {
+            return Ok(());
+        };
+        crate::core::stats::load_table_stats(ctx, &is.table, is.physical_table_id)
     }
 }
 
@@ -696,12 +704,16 @@ impl PhysicalIndexLookUpReader {
     }
 
     /// LoadTableStats preloads the stats data for the physical table.
-    // glue: stub of PhysicalIndexLookUpReader.LoadTableStats, blocked-by:D10.2 (loadTableStats of stats.go, the sync stats load of FindBestTask)
-    pub fn load_table_stats(&self) -> Result<(), Error> {
-        Err(blocked(
-            "D10.2",
-            "PhysicalIndexLookUpReader.LoadTableStats (loadTableStats)",
-        ))
+    // go: PhysicalIndexLookUpReader.LoadTableStats L1
+    pub fn load_table_stats(&self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        let Some(ts) = self
+            .table_plans
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+        else {
+            return Ok(());
+        };
+        crate::core::stats::load_table_stats(ctx, &ts.table, ts.physical_table_id)
     }
 
     /// tryPushDownLookUp tries to push down the index lookup to TiKV.

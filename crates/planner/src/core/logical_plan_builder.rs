@@ -6889,21 +6889,114 @@ fn set_preferred_store_type(ds: &mut DataSource, hint_info: Option<&NoTableHints
 /// 2. table row count from statistics is zero.
 /// 3. statistics is outdated.
 ///
-/// The new stack has no statistics handle (VS1 plan §3.2, the statistics cache is D11.2):
-/// Go's first case, the pseudo table. Returns a `Result` for the statistics cache to come.
-// go: getStatsTable L2 (the statistics handle is D11.2; the new stack has none)
+/// Note: please also update [`get_latest_version_from_stats_table`] when logic in this
+/// function changes.
+// go: getStatsTable L1
 pub fn get_stats_table(
     ctx: &PlanCtx<'_>,
     tbl_info: &tidb_model::TableInfo,
     pid: i64,
 ) -> Result<tidb_statistics::Table, Error> {
-    let _ = (ctx, pid);
-    // EnableOptimizerDebugTrace (debugTraceGetStatsTbl): only PLAN REPLAYER switches the
-    // debug trace on, which the Rust AST does not have; physicalOptimize returns its boundary
-    // (D02.2) first.
     // 1. tidb-server started and statistics handle has not been initialized.
-    // statsHandle := domain.GetDomain(ctx).StatsHandle(): nil in the new stack.
-    Ok(tidb_statistics::table::pseudo_table(tbl_info, false, true))
+    let Some(stats_handle) = ctx.stats_handle.as_deref() else {
+        return Ok(tidb_statistics::table::pseudo_table(tbl_info, false, true));
+    };
+
+    let target_pid = if pid == tbl_info.id || ctx.vars.stmt_ctx().use_dynamic_prune_mode {
+        tbl_info.id
+    } else {
+        pid
+    };
+    let stats_arc = stats_handle.get_physical_table_stats(target_pid, tbl_info);
+    let mut stats_tbl = stats_arc.shallow_copy();
+
+    let mut allow_pseudo_tbl_trigger_loading = false;
+    // In OptObjectiveDeterminate mode, ignore real-time stats by resetting ModifyCount to 0 and
+    // RealtimeCount to the row count from ANALYZE (fetched from loaded stats in GetAnalyzeRowCount()).
+    if ctx.vars.get_opt_objective() == "determinate" {
+        let analyze_count = (stats_tbl.get_analyze_row_count() as i64).max(0);
+        if stats_tbl.hist_coll.realtime_count != analyze_count
+            || stats_tbl.hist_coll.modify_count != 0
+        {
+            if !stats_tbl.hist_coll.pseudo
+                && stats_tbl.hist_coll.realtime_count > 0
+                && analyze_count == 0
+            {
+                allow_pseudo_tbl_trigger_loading = true;
+            }
+            stats_tbl.hist_coll.realtime_count = analyze_count;
+            stats_tbl.hist_coll.modify_count = 0;
+        }
+    }
+
+    // 2. table row count from statistics is zero.
+    if stats_tbl.hist_coll.realtime_count == 0 {
+        tidb_metrics::pseudo_estimation_inc("nodata");
+        return Ok(tidb_statistics::table::pseudo_table(
+            tbl_info,
+            allow_pseudo_tbl_trigger_loading,
+            true,
+        ));
+    }
+
+    // 3. statistics is uninitialized or outdated.
+    let pseudo_stats_for_uninitialized = !stats_tbl.is_initialized();
+    let pseudo_stats_for_outdated =
+        ctx.vars.get_enable_pseudo_for_outdated_stats() && stats_tbl.is_outdated();
+    if pseudo_stats_for_uninitialized || pseudo_stats_for_outdated {
+        stats_tbl.hist_coll.pseudo = true;
+        if pseudo_stats_for_uninitialized {
+            tidb_metrics::pseudo_estimation_inc("nodata");
+        } else {
+            tidb_metrics::pseudo_estimation_inc("outdate");
+        }
+    }
+
+    Ok(stats_tbl)
+}
+
+/// getLatestVersionFromStatsTable gets statistics information for a table specified by "tableID",
+/// and returns the max `LastUpdateVersion` among all Columns and Indices in it.
+/// During plan cache matching, only the latest version is needed and no metrics are modified.
+// go: getLatestVersionFromStatsTable L1
+pub fn get_latest_version_from_stats_table(
+    stats_handle: Option<&tidb_statistics::handle::Handle>,
+    vars: &tidb_sessionctx::variable::session::SessionVars,
+    tbl_info: &tidb_model::TableInfo,
+    pid: i64,
+) -> u64 {
+    // 1. tidb-server started and statistics handle has not been initialized. Pseudo stats table.
+    let Some(stats_handle) = stats_handle else {
+        return 0;
+    };
+
+    let target_pid = if pid == tbl_info.id || vars.stmt_ctx().use_dynamic_prune_mode {
+        tbl_info.id
+    } else {
+        pid
+    };
+    let stats_tbl = stats_handle.get_physical_table_stats(target_pid, tbl_info);
+
+    // 2. Table row count from statistics is zero. Pseudo stats table.
+    let mut realtime_row_count = stats_tbl.hist_coll.realtime_count;
+    if vars.get_opt_objective() == "determinate" {
+        realtime_row_count = (stats_tbl.get_analyze_row_count() as i64).max(0);
+    }
+    if realtime_row_count == 0 {
+        return 0;
+    }
+
+    // 3. Not pseudo stats table. Return the max LastUpdateVersion among all Columns and Indices.
+    let mut version: u64 = 0;
+    stats_tbl.for_each_column_immutable(|_, col| {
+        version = version.max(col.histogram.last_update_version);
+        false
+    });
+    stats_tbl.for_each_index_immutable(|_, idx| {
+        version = version.max(idx.histogram.last_update_version);
+        false
+    });
+    version
 }
 
 #[cfg(test)]

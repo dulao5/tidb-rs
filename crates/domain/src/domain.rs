@@ -29,6 +29,7 @@
 // go-exception: X Domain.GetScope (Domain is not registered as a statusvar Statistics provider; zero non-test callers in Go v8.5.8)
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -36,11 +37,13 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use parking_lot::{Mutex, RwLock};
 use tidb_base::Error;
+use tidb_base::config;
 use tidb_base::incompatible_metadata::{
     IncompatibleMetadataKind, MAX_SUPPORTED_TABLE_INFO_VERSION, bare_detail, bare_msg,
     incompatible_metadata_kind, incompatible_systable_err, is_core_systable,
     is_incompatible_metadata, is_strict_json_metadata_error, unknown_schema_diff_action,
 };
+use tidb_base::panic_guard::{catch_unwind_future, panic_payload_log_value};
 use tidb_infoschema::autoid::Requirement;
 use tidb_infoschema::builder::{
     convert_charset_collate_to_lower_case_if_need, convert_old_version_utf8_to_utf8mb4_if_need,
@@ -56,7 +59,15 @@ use tidb_model::{
 };
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::context::{DomainAccessor, LatestTableByNameLookup, LatestTableLookup};
+use tidb_sessionctx::variable::names::TiDBAnalyzeSkipColumnTypes;
 use tidb_sessionctx::variable::tidb_vars::{SchemaCacheSize, SchemaVersionCacheLimit};
+use tidb_sessionctx::variable::varsutil::parse_analyze_skip_column_types;
+use tidb_statistics::handle::bootstrap::store_init_stats_percentage;
+use tidb_statistics::handle::logutil as statslogutil;
+use tidb_statistics::handle::syncload::{
+    SkipColumnTypesProvider, get_sync_load_concurrency_by_cpu,
+};
+use tidb_statistics::handle::{Handle as StatsHandle, InfoSchemaProvider, new_handle};
 use tidb_systable::sysvar_cache::SysVarCache;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -68,11 +79,15 @@ use crate::mdl::{
 };
 use crate::meta_policy::{MetaReadPolicy, MetaReadTier};
 use crate::schema_validator::{FlashbackKiller, SchemaValidator, new_schema_validator};
+use crate::stats_kv::DomainStatsStorageReader;
 use crate::syncer::{GlobalVersionEvent, SchemaSyncer, wait_watch_true};
 use crate::upgrade_guard::{
     BootstrapSource, RefusalBackoff, SystableSource, UpgradeGuard, classify_systable_error,
     extract_core_systable_from_error, validate_core_systable_schema,
 };
+
+/// Default statistics lease (Go `config.Performance.StatsLease = 3s`).
+pub const DEFAULT_STATS_LEASE: Duration = Duration::from_secs(3);
 
 /// Default server ID for standalone deployment (`serverIDForStandalone` in Go `domain.go:1380`).
 const SERVER_ID_FOR_STANDALONE: u64 = 1;
@@ -301,6 +316,14 @@ pub struct Domain {
     pub(crate) plan_cache_loops_started: AtomicBool,
     /// Background task handles for the instance plan cache loops.
     pub(crate) plan_cache_handles: Mutex<Vec<JoinHandle<()>>>,
+    /// Statistics refresh lease (`None` disables background stats loading, matching Go `statsLease < 0`).
+    stats_lease: RwLock<Option<Duration>>,
+    /// Read-only statistics handle (`do.statsHandle` in Go, D11.2 / D06.5).
+    stats_handle: RwLock<Option<Arc<StatsHandle>>>,
+    /// Whether the stats background updater has been started (`do.statsUpdating` in Go).
+    stats_updating: AtomicBool,
+    /// Background task handles for `loadStatsWorker`, `asyncLoadHistogram`, and `SubLoadWorker`s.
+    stats_loop_handles: Mutex<Vec<JoinHandle<()>>>,
     /// Configurable control-plane metadata read timeouts, priority, and bounded retry policy.
     meta_read_policy: RwLock<MetaReadPolicy>,
     /// `instancePlanCache`: set once by `InitInstancePlanCache` (plan_cache.rs).
@@ -395,6 +418,10 @@ pub fn new_domain_with_lease_and_guard(
         ctrl_handle: RwLock::new(None),
         plan_cache_loops_started: AtomicBool::new(false),
         plan_cache_handles: Mutex::new(Vec::new()),
+        stats_lease: RwLock::new(Some(DEFAULT_STATS_LEASE)),
+        stats_handle: RwLock::new(None),
+        stats_updating: AtomicBool::new(false),
+        stats_loop_handles: Mutex::new(Vec::new()),
         meta_read_policy: RwLock::new(MetaReadPolicy::default()),
         instance_plan_cache: std::sync::OnceLock::new(),
         upgrade_guard,
@@ -682,7 +709,7 @@ impl Domain {
 
     /// Initializes `EnableMDL` from the snapshot meta `MetadataLock` key at `version` without
     /// writing meta when absent (read-only node invariant).
-    // go: InitMDLVariable L2 (read-only node reads snapshot MetadataLock without calling SetMetadataLock)
+    // go: pkg/session/session.go InitMDLVariable L2 (read-only node reads snapshot MetadataLock without calling SetMetadataLock)
     async fn init_mdl_variable_at(&self, version: u64) -> Result<(), Error> {
         let policy = self.meta_read_policy();
         let mut exit_rx = self.exit_tx.subscribe();
@@ -1878,11 +1905,14 @@ impl Domain {
                 }
             }
         }
+        if self.stats_lease().is_some() && self.stats_handle().is_none() {
+            self.load_and_update_stats_loop(handle)?;
+        }
         Ok(())
     }
 
     /// Close closes the Domain and releases its resources (bounding background loop shutdown to 5s).
-    // go: Domain.Close L2 (read-only node omits DDL/TTL/runaway/stats/BR write-path handles; intentional #576 / D06.5 spec §6 decision: removes topology info on shutdown instead of relying on TTL)
+    // go: Domain.Close L2 (read-only node omits DDL/TTL/runaway/write-path handles; closes read-only stats handle and stats loops; intentional #576 / D06.5 spec §6 decision: removes topology info on shutdown instead of relying on TTL)
     pub async fn close(&self) {
         let start_time = Instant::now();
         // log-skip: pkg/domain/domain.go:1268 ttlJobManager write-path is not ported (read-only node)
@@ -1910,6 +1940,7 @@ impl Domain {
         .flatten()
         .collect();
         handles.extend(self.plan_cache_handles.lock().drain(..));
+        handles.extend(self.stats_loop_handles.lock().drain(..));
         for mut h in handles {
             if tokio::time::timeout(Duration::from_secs(5), &mut h)
                 .await
@@ -1918,6 +1949,11 @@ impl Domain {
                 h.abort();
                 let _ = h.await;
             }
+        }
+        // Close the stats handle after workers and loops exit (Go `domain.go:1316-1318`).
+        self.set_stats_updating(false);
+        if let Some(h) = self.stats_handle() {
+            h.close();
         }
         if let Some(info) = &info {
             // Intentional #576 / D06.5 spec §6 decision (see Domain::close's `// go:` note):
@@ -1935,6 +1971,327 @@ impl Domain {
             on_close();
         }
         tidb_base::log_info!("domain closed", "take time" => start_time.elapsed());
+    }
+
+    /// Returns the configured statistics refresh lease (`None` means stats loading is disabled).
+    // glue: statsLease getter
+    pub fn stats_lease(&self) -> Option<Duration> {
+        *self.stats_lease.read()
+    }
+
+    /// Configures the statistics refresh lease (`None` disables stats loading, matching Go `statsLease < 0`).
+    // glue: statsLease setter (for tests and server startup)
+    pub fn set_stats_lease(&self, lease: Option<Duration>) {
+        *self.stats_lease.write() = lease;
+    }
+
+    /// Returns whether the background stats updater has been started.
+    // glue: Go Domain.StatsUpdating (classified X in D06.5 spec §1.2)
+    pub fn stats_updating(&self) -> bool {
+        self.stats_updating.load(Ordering::SeqCst)
+    }
+
+    /// Sets whether the background stats updater is active.
+    // glue: Go Domain.SetStatsUpdating (classified X in D06.5 spec §1.2)
+    pub fn set_stats_updating(&self, val: bool) {
+        self.stats_updating.store(val, Ordering::SeqCst);
+    }
+
+    /// StatsHandle returns the statistic handle.
+    // go: Domain.StatsHandle L1
+    pub fn stats_handle(&self) -> Option<Arc<StatsHandle>> {
+        self.stats_handle.read().clone()
+    }
+
+    /// CreateStatsHandle creates and stores a read-only statistics handle backed by direct KV snapshots.
+    // go: Domain.CreateStatsHandle L2 (constructs read-only Handle over DomainStatsStorageReader + InfoCache + SysVarCache instead of SysSessionPool/DDLNotifier)
+    pub fn create_stats_handle(&self) -> Result<(), Error> {
+        let lease = self.stats_lease().unwrap_or(Duration::ZERO);
+        let reader = Arc::new(DomainStatsStorageReader::new(
+            Arc::clone(&self.store),
+            Arc::clone(&self.info_cache),
+            self.meta_read_policy(),
+        ));
+        let info_cache = Arc::clone(&self.info_cache);
+        let is_provider: InfoSchemaProvider = Arc::new(move || info_cache.get_latest());
+        let h = new_handle(lease, reader, Some(is_provider))?;
+        let sys_var_cache = self.sys_var_cache();
+        let skip_provider: SkipColumnTypesProvider = Arc::new(move || {
+            if sys_var_cache.needs_rebuild() {
+                return Ok(std::collections::BTreeSet::new());
+            }
+            let val = sys_var_cache
+                .global_var(TiDBAnalyzeSkipColumnTypes)
+                .unwrap_or_default();
+            Ok(parse_analyze_skip_column_types(&val))
+        });
+        h.set_skip_column_types_provider(Some(skip_provider));
+        h.start_worker();
+        *self.stats_handle.write() = Some(h);
+        Ok(())
+    }
+
+    /// LoadAndUpdateStatsLoop starts the statistics updater loops and sync-load sub-workers on `handle`.
+    // go: Domain.LoadAndUpdateStatsLoop L2 (spawns read-only stats loops and SubLoadWorkers on ControlRuntime without internal SQL sessions)
+    pub fn load_and_update_stats_loop(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<(), Error> {
+        self.update_table_stats_loop(handle)?;
+        let cfg_concurrency = config::get_global_config()
+            .performance
+            .stats_load_concurrency;
+        let worker_count = if cfg_concurrency == 0 {
+            get_sync_load_concurrency_by_cpu()
+        } else if cfg_concurrency < 0 {
+            0
+        } else {
+            cfg_concurrency as usize
+        };
+        self.start_load_stats_sub_workers(worker_count, handle);
+        Ok(())
+    }
+
+    /// UpdateTableStatsLoop creates the stats handle and spawns `loadStatsWorker` and `asyncLoadHistogram`
+    /// on `handle` (read-only node: no stats owner election, delta dump, GC, or auto-analyze workers).
+    // go: Domain.UpdateTableStatsLoop L2 (read-only node spawns only loadStatsWorker and asyncLoadHistogram; omits statsOwner election and write-path workers per N11 §4.1)
+    pub fn update_table_stats_loop(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<(), Error> {
+        // log-skip: pkg/domain/domain.go:2545 statsOwner election is not ported (read-only node)
+        self.create_stats_handle()?;
+        let Some(lease) = self.stats_lease() else {
+            // Disabled (matching Go negative statsLease in test/br mode).
+            return Ok(());
+        };
+        {
+            let domain = Arc::clone(self);
+            let h = handle.spawn(async move {
+                domain.load_stats_worker().await;
+            });
+            self.stats_loop_handles.lock().push(h);
+        }
+        if lease.is_zero() {
+            return Ok(());
+        }
+        self.set_stats_updating(true);
+        {
+            let domain = Arc::clone(self);
+            let h = handle.spawn(async move {
+                domain.async_load_histogram().await;
+            });
+            self.stats_loop_handles.lock().push(h);
+        }
+        Ok(())
+    }
+
+    /// StartLoadStatsSubWorkers starts `worker_count` concurrent sync-load workers on `handle`.
+    // go: Domain.StartLoadStatsSubWorkers L2 (spawns async SubLoadWorker tasks on ControlRuntime instead of goroutines with SQL sessions)
+    pub fn start_load_stats_sub_workers(
+        self: &Arc<Self>,
+        worker_count: usize,
+        handle: &tokio::runtime::Handle,
+    ) {
+        let Some(stats_handle) = self.stats_handle() else {
+            return;
+        };
+        for _ in 0..worker_count {
+            let h = Arc::clone(&stats_handle);
+            let exit_rx = self.exit_tx.subscribe();
+            let jh = handle.spawn(async move {
+                h.sub_load_worker(exit_rx).await;
+            });
+            self.stats_loop_handles.lock().push(jh);
+        }
+        tidb_base::log_info!(
+            "start load stats sub workers",
+            "worker count" => worker_count,
+        );
+    }
+
+    /// initStats initializes the statistics cache (lite or full per `performance.lite-init-stats`).
+    // go: Domain.initStats L2 (uses catch_unwind_future + drop guard for InitStatsDone instead of Go defer recover/close)
+    pub async fn init_stats(&self) {
+        let Some(stats_handle) = self.stats_handle() else {
+            return;
+        };
+        struct InitStatsDoneGuard(Arc<StatsHandle>);
+        impl Drop for InitStatsDoneGuard {
+            // glue: Go `defer close(statsHandle.InitStatsDone)`
+            fn drop(&mut self) {
+                self.0.mark_init_stats_done();
+            }
+        }
+        let _done_guard = InitStatsDoneGuard(Arc::clone(&stats_handle));
+
+        let res = catch_unwind_future(AssertUnwindSafe(async {
+            let t = Instant::now();
+            let lite_init_stats = config::get_global_config().performance.lite_init_stats;
+            store_init_stats_percentage(0.0);
+            let err = if lite_init_stats {
+                stats_handle.init_stats_lite().await
+            } else {
+                match self.info_schema() {
+                    Some(is) => stats_handle.init_stats(&is).await,
+                    None => Err(tidb_base::errors::new("infoschema is not initialized")),
+                }
+            };
+            store_init_stats_percentage(100.0);
+            let duration = t.elapsed();
+            match err {
+                Err(err) => {
+                    tidb_base::log_error!(
+                        "Init stats failed",
+                        "category" => "stats",
+                        "isLiteInitStats" => lite_init_stats,
+                        "duration" => duration,
+                        "error" => &err,
+                    );
+                }
+                Ok(()) => {
+                    tidb_base::log_info!(
+                        "Init stats succeed",
+                        "category" => "stats",
+                        "isLiteInitStats" => lite_init_stats,
+                        "duration" => duration,
+                    );
+                }
+            }
+        }))
+        .await;
+
+        if let Err((payload, bt)) = res {
+            let r = panic_payload_log_value(&payload);
+            let stack = bt.unwrap_or_default();
+            tidb_base::log_error!(
+                "panic when initiating stats",
+                "r" => r,
+                "stack" => stack.as_str(),
+            );
+        }
+    }
+
+    /// loadStatsWorker initializes stats and periodically runs incremental `StatsHandle.Update`.
+    // go: Domain.loadStatsWorker L2 (async ControlRuntime ticker loop with watch exit signal and panic recovery)
+    async fn load_stats_worker(&self) {
+        struct LoadStatsExitGuard;
+        impl Drop for LoadStatsExitGuard {
+            // glue: Go defer log in Domain.loadStatsWorker
+            fn drop(&mut self) {
+                tidb_base::log_info!("loadStatsWorker exited.");
+            }
+        }
+        let _exit_guard = LoadStatsExitGuard;
+
+        let res = catch_unwind_future(AssertUnwindSafe(async {
+            let mut lease = self.stats_lease().unwrap_or(Duration::ZERO);
+            if lease.is_zero() {
+                lease = DEFAULT_STATS_LEASE;
+            }
+            let mut exit_rx = self.exit_tx.subscribe();
+            if *exit_rx.borrow() {
+                return;
+            }
+            self.init_stats().await;
+            let Some(stats_handle) = self.stats_handle() else {
+                return;
+            };
+            let mut ticker = tokio::time::interval(lease);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // skip immediate tick to match Go time.NewTicker
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut exit_rx) => return,
+                    _ = ticker.tick() => {
+                        if let Some(is) = self.info_schema()
+                            && let Err(err) = stats_handle.update(&is).await
+                        {
+                            tidb_base::log_warn!("update stats info failed", "error" => &err);
+                        }
+                    }
+                }
+            }
+        }))
+        .await;
+
+        if let Err((payload, bt)) = res {
+            let r = panic_payload_log_value(&payload);
+            let stack = bt.unwrap_or_default();
+            tidb_base::log_error!(
+                "panic in the recoverable goroutine",
+                "r" => r,
+                "funcInfo" => "loadStatsWorker",
+                "stack" => stack.as_str(),
+            );
+        }
+    }
+
+    /// asyncLoadHistogram periodically drains `AsyncLoadHistogramNeededItems` after `initStats` completes.
+    // go: Domain.asyncLoadHistogram L2 (async ControlRuntime ticker loop awaiting InitStatsDone watch channel)
+    async fn async_load_histogram(&self) {
+        struct AsyncLoadExitGuard;
+        impl Drop for AsyncLoadExitGuard {
+            // glue: Go defer log in Domain.asyncLoadHistogram
+            fn drop(&mut self) {
+                tidb_base::log_info!("asyncLoadStats exited.");
+            }
+        }
+        let _exit_guard = AsyncLoadExitGuard;
+
+        let res = catch_unwind_future(AssertUnwindSafe(async {
+            let mut lease = self.stats_lease().unwrap_or(Duration::ZERO);
+            if lease.is_zero() {
+                lease = DEFAULT_STATS_LEASE;
+            }
+            let Some(stats_handle) = self.stats_handle() else {
+                return;
+            };
+            let mut exit_rx = self.exit_tx.subscribe();
+            tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut exit_rx) => return,
+                _ = stats_handle.wait_init_stats_done() => {}
+            }
+            let mut ticker = tokio::time::interval(lease);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await; // skip immediate tick to match Go time.NewTicker
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_watch_true(&mut exit_rx) => return,
+                    _ = ticker.tick() => {
+                        if let Some(is) = self.info_schema()
+                            && let Err(err) = stats_handle.load_needed_histograms(&is).await
+                            && statslogutil::stats_err_verbose_sample_logger().should_emit(
+                                tidb_base::structured_log::LogLevel::Warn,
+                                "Load histograms failed",
+                            )
+                        {
+                            tidb_base::log_err_verbose!(
+                                tidb_base::structured_log::LogLevel::Warn,
+                                "Load histograms failed",
+                                "category" => "stats",
+                                "error" => &err,
+                            );
+                        }
+                    }
+                }
+            }
+        }))
+        .await;
+
+        if let Err((payload, bt)) = res {
+            let r = panic_payload_log_value(&payload);
+            let stack = bt.unwrap_or_default();
+            tidb_base::log_error!(
+                "panic in the recoverable goroutine",
+                "r" => r,
+                "funcInfo" => "asyncLoadStats",
+                "stack" => stack.as_str(),
+            );
+        }
     }
 
     /// `InfoSyncer` returns the attached [`InfoSyncer`], if any.

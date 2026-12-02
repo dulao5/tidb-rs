@@ -11,10 +11,11 @@
 //!   and `PossibleAccessPaths`; here both are `Vec<AccessPath>` (values). The statistics are
 //!   derived on `all_possible_access_paths` and `possible_access_paths` is rebuilt from it by
 //!   position ([`PathAliases`], spec §4.2), which gives the same paths as Go's pointers.
-//! - The statement's record of the statistics it used (`StmtCtx.GetUsedStatsInfo`, read by
-//!   the slow log and `EXPLAIN ANALYZE`) is not carried (spec §5, known differences).
-//! - The new stack has no statistics handle (VS1 plan §3.2): `getStatsTable` gives the
-//!   pseudo table, as Go does before the handle is initialized.
+//! - Recording `StmtCtx.GetUsedStatsInfo` inside `initStats` (read by `EXPLAIN` and slow
+//!   log) and wiring `load_table_stats` callers are tracked for VS2-07 (`UsedStatsInfo` itself
+//!   is carried on `StatementContext`).
+//! - When `PlanCtx.stats_handle` is `None`, `getStatsTable` returns the pseudo table, as Go
+//!   does before the handle is initialized.
 //! - `LogicalTableScan` / `LogicalIndexScan` exist only in the old cascades planner
 //!   (exception B3): their statistics functions are not ported.
 
@@ -735,7 +736,7 @@ pub fn init_stats(
         table_stats.stats_version = PseudoVersion;
     }
 
-    // statsRecord.RecordUsedInfo(...): not carried (module doc).
+    // statsRecord.RecordUsedInfo(...): tracked for VS2-07 (EXPLAIN / slow-log UsedStatsInfo wiring).
 
     for col in &schema.columns {
         table_stats.col_ndvs.insert(
@@ -983,13 +984,46 @@ fn derive_path_stats_and_try_heuristics(
 }
 
 /// loadTableStats loads the stats of the table and store it in the statement
-/// `UsedStatsInfo` if it didn't exist. The record of the used statistics is not carried
-/// (module doc), so only the statistics table is read (`getStatsTable`, whose errors are
-/// the boundaries of the debug trace).
-// go: loadTableStats L2 (the used statistics record is not carried, spec §5)
-pub fn load_table_stats(ctx: &PlanCtx<'_>, tbl_info: &TableInfo, pid: i64) -> Result<(), Error> {
-    // statsRecord.GetUsedInfo(pid) != nil: never (not carried).
-    let _table_stats = crate::core::logical_plan_builder::get_stats_table(ctx, tbl_info, pid)?;
-    // statsRecord.RecordUsedInfo(pid, usedStats): not carried.
+/// `UsedStatsInfo` if it didn't exist.
+// go: loadTableStats L1
+pub fn load_table_stats(
+    ctx: &PlanCtx<'_>,
+    tbl_info: &Arc<TableInfo>,
+    pid: i64,
+) -> Result<(), Error> {
+    let stats_record = ctx.vars.stmt_ctx().get_used_stats_info(true);
+    if let Some(record) = &stats_record
+        && record.get_used_info(pid).is_some()
+    {
+        return Ok(());
+    }
+
+    let table_stats = crate::core::logical_plan_builder::get_stats_table(ctx, tbl_info, pid)?;
+
+    let mut name = tbl_info.name.o.clone();
+    if let Some(part_info) = tbl_info.get_partition_info() {
+        for p in part_info.definitions.as_deref().unwrap_or(&[]) {
+            if p.id == pid {
+                name.push(' ');
+                name.push_str(&p.name.o);
+            }
+        }
+    }
+    let version = if table_stats.hist_coll.pseudo {
+        tidb_statistics::table::PseudoVersion
+    } else {
+        table_stats.version
+    };
+    let used_stats = tidb_sessionctx::stmtctx::UsedStatsInfoForTable {
+        name,
+        tbl_info: Some(Arc::clone(tbl_info)),
+        realtime_count: table_stats.hist_coll.realtime_count,
+        modify_count: table_stats.hist_coll.modify_count,
+        version,
+        ..Default::default()
+    };
+    if let Some(record) = stats_record {
+        record.record_used_info(pid, Arc::new(std::sync::Mutex::new(used_stats)));
+    }
     Ok(())
 }

@@ -85,7 +85,7 @@ pub struct StatsBucketRow {
     pub bucket_id: i64,
     pub count: i64,
     pub repeats: i64,
-    pub lower_bound: Vec<u8>,
+    pub lower_bound: Option<Vec<u8>>,
     pub upper_bound: Vec<u8>,
     pub ndv: i64,
 }
@@ -404,10 +404,11 @@ pub async fn histogram_from_storage_with_priority(
         let count = row.count;
         let repeats = row.repeats;
         let (lower_bound, upper_bound) = if is_index == 1 {
-            (
-                new_bytes_datum(row.lower_bound),
-                new_bytes_datum(row.upper_bound),
-            )
+            let lo = match row.lower_bound {
+                Some(b) => new_bytes_datum(b),
+                None => Datum::default(),
+            };
+            (lo, new_bytes_datum(row.upper_bound))
         } else {
             // For new collation data, the collate key might be longer than FieldType.flen.
             // Switch string types (except Enum/Set) to TypeBlob matching Go storage/read.go:161.
@@ -417,7 +418,10 @@ pub async fn histogram_from_storage_with_priority(
             {
                 convert_tp = FieldType::new(mysql::TypeBlob);
             }
-            let d_lo = new_bytes_datum(row.lower_bound);
+            let d_lo = match row.lower_bound {
+                Some(b) => new_bytes_datum(b),
+                None => Datum::default(),
+            };
             let lo = convert_bound_from_blob(&UTCWithAllowInvalidDateCtx, d_lo, &convert_tp)
                 .map_err(trace)?;
             let d_hi = new_bytes_datum(row.upper_bound);
@@ -1513,6 +1517,9 @@ pub fn convert_bound_from_blob(
     mut blob: Datum,
     tp: &FieldType,
 ) -> Result<Datum, Error> {
+    if blob.is_null() {
+        return Ok(Datum::default());
+    }
     if tp.get_type() == mysql::TypeBit {
         let mut ret = Datum::default();
         let bytes = blob.get_bytes();

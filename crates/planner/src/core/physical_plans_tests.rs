@@ -1617,9 +1617,13 @@ fn physical_index_lookup_and_local_lookup_unit_parity() {
             .is_child_of_index_look_up
     );
     assert!(reader.index_plans_un_nature_orders.is_empty());
-    assert_eq!(
-        blocked_by(&reader.load_table_stats().unwrap_err()),
-        Some("D10.2")
+    reader.load_table_stats(&ctx).unwrap();
+    assert!(
+        ctx.vars
+            .stmt_ctx()
+            .get_used_stats_info(false)
+            .and_then(|u| u.get_used_info(0))
+            .is_some()
     );
 
     // collect_plan_stats_version walks index_plan only (77, not table_plan 88).

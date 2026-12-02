@@ -268,8 +268,14 @@ pub fn get_plan_from_plan_cache(
 
     let mut binding = String::new();
     if vars.stmt_ctx().plan_cache_tracker.use_cache() {
-        let (b, cacheable, reason) =
-            new_plan_cache_key(vars, stmt, &PlanCacheKeyEnv { domain_is })?;
+        let (b, cacheable, reason) = new_plan_cache_key(
+            vars,
+            stmt,
+            &PlanCacheKeyEnv {
+                domain_is,
+                stats_handle: parts.stats_handle.as_deref(),
+            },
+        )?;
         binding = b;
         if !cacheable {
             vars.stmt_ctx()

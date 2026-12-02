@@ -12,9 +12,8 @@
 //!   aggregation rules, ...): a rule whose flag is set and whose block is not ported returns
 //!   `blocked-by:<block>` ([`UnportedRule`]);
 //! - the two statistics loading points (`CollectPredicateColumnsPoint`,
-//!   `SyncWaitStatsLoadPoint`): the new stack's statistics handle has only pseudo tables
-//!   (VS1 plan §3.2, the statistics row), so there is nothing to load and they leave the plan
-//!   unchanged ([`StatsLoadPoint`], registered as boundary stubs of D11.2);
+//!   `SyncWaitStatsLoadPoint`) are wired to the statistics handle when attached (D11.2 / D09.13),
+//!   and act as no-ops when no statistics handle is attached in unit/govec tests;
 //! - `physicalOptimize`: the statistics derivation (D10.6), `preparePossibleProperties` and
 //!   `FindBestTask` (D10.2) and `ResolveIndices` (D10.9); the plan cost (D10.5) is called;
 //! - the post passes over operators that are not ported (Apply, joins, aggregations,
@@ -168,44 +167,11 @@ const RESOLVE_EXPAND: UnportedRule = UnportedRule {
     block: "D09.4",
 };
 
-/// The two statistics loading points of `optRuleList`. The new stack's statistics handle
-/// has only pseudo tables (VS1 plan §3.2, the statistics row; the full handle is D11.2),
-/// so there is no statistics item to collect usage for or to load: both leave the plan
-/// unchanged. One difference in the plan: `CollectPredicateColumnsPoint` also prunes index
-/// paths (`rule_prune_indexes.go`) — above `tidb_opt_index_prune_threshold` (20) by the
-/// threshold, and below it too: when at least one index scores, it drops the "zero-score"
-/// indexes (neither covering nor holding WHERE / ORDER BY columns, `rule_prune_indexes.go:86`).
-/// So for a table with two or more secondary indexes Go removes candidate paths here and the
-/// new stack does not; the pruning (`PruneIndexesByWhereAndOrder`) is ported with FindBestTask
-/// (VS1-28). The new stack also records no predicate columns (docs/compatibility.md).
-#[derive(Clone, Copy, Debug)]
-pub struct StatsLoadPoint {
-    name: &'static str,
-}
-
-impl LogicalOptRule for StatsLoadPoint {
-    // glue: blocked-by:D11.2 (SyncWaitStatsLoadPoint.Optimize: waiting for the sync statistics load: nothing is loaded with pseudo statistics, VS1 plan §3.2)
-    fn optimize(
-        &self,
-        _ctx: &mut PlanCtx<'_>,
-        p: PlanId,
-        _opt: &LogicalOptimizeOp,
-    ) -> Result<(PlanId, bool), Error> {
-        Ok((p, false))
-    }
-
-    // glue: blocked-by:D11.2 (SyncWaitStatsLoadPoint.Name: statistics loading point)
-    fn name(&self) -> &'static str {
-        self.name
-    }
-}
-
 const COLLECT_PREDICATE_COLUMNS_POINT:
     crate::core::rule_collect_plan_stats::CollectPredicateColumnsPoint =
     crate::core::rule_collect_plan_stats::CollectPredicateColumnsPoint;
-const SYNC_WAIT_STATS_LOAD_POINT: StatsLoadPoint = StatsLoadPoint {
-    name: "sync_wait_stats_load_point",
-};
+const SYNC_WAIT_STATS_LOAD_POINT: crate::core::rule_collect_plan_stats::SyncWaitStatsLoadPoint =
+    crate::core::rule_collect_plan_stats::SyncWaitStatsLoadPoint;
 
 /// The partition pruning rule (D09.12) for the plans the new stack builds: the plan
 /// builder stops at partitioned tables (`blocked-by:D09.12`), and Go's rule leaves the

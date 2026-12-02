@@ -172,6 +172,7 @@ fn parts_with(
         privilege_manager: Some(pm),
         session_manager: None,
         domain_accessor: None,
+        stats_handle: None,
     }
 }
 
@@ -461,12 +462,28 @@ fn plan_cache_key_isolates_users_and_avoids_user_host_collisions() {
     let mut va = make_vars("a127.0.0.", "%", vec![]);
     let pma = user_pm(&handle, "a127.0.0.", "%");
     let mut psa = prepare_sql(&mut va, &is, &cache, &pma, sql).unwrap();
-    new_plan_cache_key(&mut va, &mut psa, &PlanCacheKeyEnv { domain_is: None }).unwrap();
+    new_plan_cache_key(
+        &mut va,
+        &mut psa,
+        &PlanCacheKeyEnv {
+            domain_is: None,
+            stats_handle: None,
+        },
+    )
+    .unwrap();
 
     let mut vb = make_vars("a", "127.0.0.%", vec![]);
     let pmb = user_pm(&handle, "a", "127.0.0.%");
     let mut psb = prepare_sql(&mut vb, &is, &cache, &pmb, sql).unwrap();
-    new_plan_cache_key(&mut vb, &mut psb, &PlanCacheKeyEnv { domain_is: None }).unwrap();
+    new_plan_cache_key(
+        &mut vb,
+        &mut psb,
+        &PlanCacheKeyEnv {
+            domain_is: None,
+            stats_handle: None,
+        },
+    )
+    .unwrap();
 
     assert_ne!(
         psa.cache_key, psb.cache_key,

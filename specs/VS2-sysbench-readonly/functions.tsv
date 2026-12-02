@@ -364,6 +364,7 @@ VS2-06a	D11.2	pkg/statistics/handle/storage/stats_read_writer.go	statsReadWriter
 VS2-06a	D11.2	pkg/statistics/handle/storage/stats_read_writer.go	statsReadWriter.LoadNeededHistograms	7	
 VS2-06a	D11.2	pkg/statistics/handle/storage/stats_read_writer.go	statsReadWriter.ReloadExtendedStatistics	16	
 VS2-06b	D11.2	pkg/planner/core/logical_plan_builder.go	getLatestVersionFromStatsTable	35	
+VS2-06b	D11.2	pkg/planner/core/logical_plan_builder.go	getStatsTable	80	
 VS2-06b	D11.2	pkg/statistics/handle/syncload/stats_syncload.go	GetSyncLoadConcurrencyByCPU	11	
 VS2-06b	D11.2	pkg/statistics/handle/syncload/stats_syncload.go	NewStatsSyncLoad	7	
 VS2-06b	D11.2	pkg/statistics/handle/syncload/stats_syncload.go	isVaildForRetry	4	

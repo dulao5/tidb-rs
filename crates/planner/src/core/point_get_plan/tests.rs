@@ -118,9 +118,13 @@ fn trivial_methods() {
     let mut vars = SessionVars::new(Box::new(Acc));
     let ctx = crate::PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
     p.resolve_indices(&ctx).unwrap();
-    assert_eq!(
-        blocked_by(&p.load_table_stats().unwrap_err()),
-        Some("D10.2")
+    p.load_table_stats(&ctx).unwrap();
+    assert!(
+        ctx.vars
+            .stmt_ctx()
+            .get_used_stats_info(false)
+            .and_then(|u| u.get_used_info(p.tbl_info.id))
+            .is_some()
     );
     assert_eq!(
         blocked_by(&p.get_avg_row_size().unwrap_err()),
@@ -180,7 +184,10 @@ fn prune_partitions_and_explicit_partitions() {
     );
     // LoadTableStats of no matching partition loads nothing.
     p.partition_idx = Some(-1);
-    p.load_table_stats().unwrap();
+    let mut vars = SessionVars::new(Box::new(Acc));
+    let ctx = crate::PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+    p.load_table_stats(&ctx).unwrap();
+    assert!(ctx.vars.stmt_ctx().get_used_stats_info(false).is_none());
 
     let pi = t.get_partition_info();
     assert!(is_in_explicit_partitions(pi, 1, &[]));

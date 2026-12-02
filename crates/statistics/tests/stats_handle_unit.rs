@@ -723,3 +723,823 @@ fn stats_sample_logger_isolates_level_and_message() {
     assert!(sampler.should_emit(LogLevel::Error, msg_b));
     assert!(sampler.should_emit(LogLevel::Error, msg_a));
 }
+// ---------------------------------------------------------------------------------------------
+// VS2-06b syncload unit tests (singleflight dedup, retry, timeout, drop guard, TimeoutItemsCh)
+
+struct CountingSyncLoadReader {
+    hist_reads: Arc<std::sync::atomic::AtomicUsize>,
+    delay: Duration,
+    fail_always: bool,
+}
+
+struct CountingSyncLoadSnap {
+    hist_reads: Arc<std::sync::atomic::AtomicUsize>,
+    delay: Duration,
+    fail_always: bool,
+}
+
+#[async_trait]
+impl StatsStorageReader for CountingSyncLoadReader {
+    async fn open_snapshot(
+        &self,
+        _snapshot_ts: Option<u64>,
+    ) -> Result<Arc<dyn StatsReadSnapshot>, Error> {
+        Ok(Arc::new(CountingSyncLoadSnap {
+            hist_reads: Arc::clone(&self.hist_reads),
+            delay: self.delay,
+            fail_always: self.fail_always,
+        }))
+    }
+}
+
+#[async_trait]
+impl StatsReadSnapshot for CountingSyncLoadSnap {
+    fn snapshot_ts(&self) -> u64 {
+        100
+    }
+    async fn read_stats_meta_all(&self) -> Result<Vec<StatsMetaRow>, Error> {
+        Ok(vec![StatsMetaRow {
+            version: 100,
+            table_id: 500,
+            modify_count: 0,
+            count: 10_000,
+            snapshot: 100,
+            last_stats_histograms_version: Some(100),
+        }])
+    }
+    async fn read_stats_meta_since(
+        &self,
+        _last_version: u64,
+        _table_ids: Option<&[i64]>,
+    ) -> Result<Vec<StatsMetaRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_meta_by_table_id(
+        &self,
+        _table_id: i64,
+    ) -> Result<Option<StatsMetaRow>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_histograms(
+        &self,
+        _tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsHistogramRow>, Error> {
+        Ok(vec![StatsHistogramRow {
+            table_id: 500,
+            is_index: 0,
+            hist_id: 1,
+            distinct_count: 500,
+            version: 100,
+            null_count: 0,
+            cm_sketch: Vec::new(),
+            tot_col_size: 80_000,
+            stats_ver: 2,
+            correlation: 0.5,
+            flag: 1,
+            last_analyze_pos: None,
+        }])
+    }
+    async fn read_stats_histograms_by_table_id(
+        &self,
+        _table_id: i64,
+    ) -> Result<Vec<StatsHistogramRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_histogram_meta(
+        &self,
+        table_id: i64,
+        is_index: i64,
+        hist_id: i64,
+    ) -> Result<Option<StatsHistogramRow>, Error> {
+        self.hist_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        if self.fail_always {
+            return Err(tidb_base::errors::new("injected storage error"));
+        }
+        if table_id == 500 && is_index == 0 && hist_id == 1 {
+            return Ok(Some(StatsHistogramRow {
+                table_id: 500,
+                is_index: 0,
+                hist_id: 1,
+                distinct_count: 500,
+                version: 100,
+                null_count: 0,
+                cm_sketch: Vec::new(),
+                tot_col_size: 80_000,
+                stats_ver: 2,
+                correlation: 0.5,
+                flag: 1,
+                last_analyze_pos: None,
+            }));
+        }
+        Ok(None)
+    }
+    async fn read_stats_histogram_exists(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: Option<i64>,
+    ) -> Result<bool, Error> {
+        Ok(true)
+    }
+    async fn read_stats_buckets_for_indexes(
+        &self,
+        _tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsBucketRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_buckets(
+        &self,
+        table_id: i64,
+        is_index: i64,
+        hist_id: i64,
+        _priority: isize,
+    ) -> Result<Vec<StatsBucketRow>, Error> {
+        if table_id == 500 && is_index == 0 && hist_id == 1 {
+            return Ok(vec![StatsBucketRow {
+                table_id: 500,
+                is_index: 0,
+                hist_id: 1,
+                bucket_id: 0,
+                count: 5000,
+                repeats: 10,
+                lower_bound: Some(b"1".to_vec()),
+                upper_bound: b"100".to_vec(),
+                ndv: 100,
+            }]);
+        }
+        Ok(Vec::new())
+    }
+    async fn read_stats_top_n_for_indexes(
+        &self,
+        _tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsTopNRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_top_n(
+        &self,
+        table_id: i64,
+        is_index: i64,
+        hist_id: i64,
+    ) -> Result<Vec<StatsTopNRow>, Error> {
+        if table_id == 500 && is_index == 0 && hist_id == 1 {
+            let mut val = Vec::new();
+            tidb_codec::number::encode_int(&mut val, 42);
+            return Ok(vec![StatsTopNRow {
+                table_id: 500,
+                is_index: 0,
+                hist_id: 1,
+                value: val,
+                count: 2500,
+            }]);
+        }
+        Ok(Vec::new())
+    }
+    async fn read_stats_fm_sketch_all(&self) -> Result<Vec<StatsFMSketchRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_fm_sketch(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_extended(
+        &self,
+        _table_id: i64,
+        _last_version: u64,
+    ) -> Result<Vec<StatsExtendedRow>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+fn syncload_test_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
+    let data = new_data();
+    let db = DBInfo {
+        id: 2,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    let col_info = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("k"),
+        offset: 0,
+        field_type: FieldType::new(TypeLonglong),
+        state: StatePublic,
+        ..Default::default()
+    });
+    let tbl_info = Arc::new(TableInfo {
+        id: 500,
+        dbid: 2,
+        name: CIStr::new("t"),
+        columns: Some(vec![col_info]),
+        state: StatePublic,
+        ..Default::default()
+    });
+    data.add(
+        TableItem {
+            db_name: CIStr::new("test"),
+            db_id: 2,
+            table_name: CIStr::new("t"),
+            table_id: 500,
+            schema_version: 0,
+            tomb: false,
+        },
+        table_from_meta(Default::default(), tbl_info).unwrap(),
+    );
+    data.add_db(0, db);
+    Arc::new(new_info_schema_v2(None, None, data))
+}
+
+#[test]
+fn syncload_concurrency_by_cpu_and_singleflight_dedup() {
+    use tidb_model::StatsLoadItem;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+    use tidb_statistics::handle::syncload::get_sync_load_concurrency_by_cpu;
+
+    let conc = get_sync_load_concurrency_by_cpu();
+    assert!(matches!(conc, 5 | 6 | 8 | 10), "unexpected conc={conc}");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = Arc::new(CountingSyncLoadReader {
+        hist_reads: Arc::clone(&reads),
+        delay: Duration::from_millis(40),
+        fail_always: false,
+    });
+    let is = syncload_test_info_schema();
+    let is_provider = {
+        let is = Arc::clone(&is);
+        Arc::new(move || Some(Arc::clone(&is)))
+    };
+    let handle = new_handle(Duration::from_millis(50), reader, Some(is_provider)).unwrap();
+
+    rt.block_on(async {
+        handle.init_stats_lite().await.unwrap();
+    });
+    let old_snap = handle.get_non_pseudo_physical_table_stats(500).unwrap();
+    assert!(old_snap.get_col(1).is_none());
+
+    let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
+    let worker_handle = {
+        let h = Arc::clone(&handle);
+        rt.spawn(async move {
+            h.sub_load_worker(exit_rx).await;
+        })
+    };
+
+    let item = StatsLoadItem {
+        table_item_id: TableItemID {
+            table_id: 500,
+            id: 1,
+            is_index: false,
+            is_sync_load_failed: false,
+        },
+        full_load: true,
+    };
+
+    // Fire two concurrent SendLoadRequests for the exact same item: singleflight must dedup!
+    let mut sc1 = new_stmt_ctx();
+    let mut sc2 = new_stmt_ctx();
+    handle
+        .send_load_requests(
+            &mut sc1,
+            std::slice::from_ref(&item),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    handle
+        .send_load_requests(
+            &mut sc2,
+            std::slice::from_ref(&item),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+
+    handle.sync_wait_stats_load(&mut sc1).unwrap();
+    handle.sync_wait_stats_load(&mut sc2).unwrap();
+
+    // Only ONE backend storage read happened despite two callers!
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(sc1.stats_load_needed_items.is_empty());
+    assert!(sc2.stats_load_needed_items.is_empty());
+
+    // N13 immutability: old Arc<Table> snapshot untouched; new cache entry has full histogram + TopN!
+    assert!(old_snap.get_col(1).is_none());
+    let new_snap = handle.get_non_pseudo_physical_table_stats(500).unwrap();
+    let col1 = new_snap.get_col(1).expect("col 1 loaded");
+    assert!(col1.is_full_load());
+    assert_eq!(col1.histogram.len(), 1);
+    assert_eq!(col1.top_n.as_ref().unwrap().top_n().len(), 1);
+    assert_eq!(col1.top_n.as_ref().unwrap().top_n()[0].count, 2500);
+
+    exit_tx.send_replace(true);
+    handle.close();
+    rt.block_on(worker_handle).unwrap();
+}
+
+#[test]
+fn syncload_retry_timeout_and_drop_guard_cleanup() {
+    use tidb_model::StatsLoadItem;
+    use tidb_sessionctx::stmtctx::new_stmt_ctx;
+    use tidb_statistics::handle::syncload::{NeededItemTask, RETRY_COUNT};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reader = Arc::new(CountingSyncLoadReader {
+        hist_reads: Arc::clone(&reads),
+        delay: Duration::ZERO,
+        fail_always: true,
+    });
+    let is = syncload_test_info_schema();
+    let is_provider = {
+        let is = Arc::clone(&is);
+        Arc::new(move || Some(Arc::clone(&is)))
+    };
+    let handle = new_handle(Duration::from_millis(10), reader, Some(is_provider)).unwrap();
+    rt.block_on(async {
+        handle.init_stats_lite().await.unwrap();
+    });
+
+    let item = StatsLoadItem {
+        table_item_id: TableItemID {
+            table_id: 500,
+            id: 1,
+            is_index: false,
+            is_sync_load_failed: false,
+        },
+        full_load: true,
+    };
+
+    // 1a. Slow/unserved leader group: per-group deadline fires at or before statement timeout,
+    //     resolving to "sync load took too long to return", which SyncWaitStatsLoad logs and
+    //     returns Ok(()) (matching Go statsSyncLoad.SendLoadRequests DoChan timer semantics).
+    let captured = install_capturing_logger();
+    let log_start = captured.len();
+    let mut sc_group_timeout = new_stmt_ctx();
+    let before_timeouts = tidb_metrics::sync_load_timeout_total();
+    handle
+        .send_load_requests(
+            &mut sc_group_timeout,
+            std::slice::from_ref(&item),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+    handle
+        .sync_wait_stats_load(&mut sc_group_timeout)
+        .expect("per-group timeout logs and returns Ok(()), matching Go DoChan");
+    assert_eq!(
+        tidb_metrics::sync_load_timeout_total(),
+        before_timeouts,
+        "per-group timeout must not increment SyncLoadTimeoutCounter"
+    );
+    assert!(
+        sc_group_timeout.stats_load_needed_items.is_empty(),
+        "drop guard must clear needed items"
+    );
+    assert!(
+        sc_group_timeout.stats_load_result_ch.is_empty(),
+        "drop guard must clear result waiters"
+    );
+    let logs = captured.since(log_start);
+    assert!(
+        logs.iter().any(|(msg, fields)| {
+            msg == "SyncWaitStatsLoad meets error"
+                && fields.contains("sync load took too long to return")
+        }),
+        "expected SyncWaitStatsLoad group-timeout warning, got: {logs:?}"
+    );
+
+    // 1b. Follower joining an active longer-timeout group with a strictly shorter statement
+    //     timeout: SyncWaitStatsLoad's own timer fires first, returning "sync load stats timeout",
+    //     incrementing SyncLoadTimeoutCounter, and clearing sc via drop guard.
+    let mut sc_leader_long = new_stmt_ctx();
+    handle
+        .send_load_requests(
+            &mut sc_leader_long,
+            std::slice::from_ref(&item),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let mut sc_follower_short = new_stmt_ctx();
+    handle
+        .send_load_requests(
+            &mut sc_follower_short,
+            std::slice::from_ref(&item),
+            Duration::from_millis(15),
+        )
+        .unwrap();
+    let err = handle
+        .sync_wait_stats_load(&mut sc_follower_short)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("sync load stats timeout"),
+        "unexpected err: {err}"
+    );
+    assert!(tidb_metrics::sync_load_timeout_total() > before_timeouts);
+    assert!(
+        sc_follower_short.stats_load_needed_items.is_empty(),
+        "drop guard must clear needed items on timeout"
+    );
+    assert!(
+        sc_follower_short.stats_load_result_ch.is_empty(),
+        "drop guard must clear result waiters on timeout"
+    );
+
+    // 2. AppendNeededItem + HandleOneTask retries up to RETRY_COUNT times (3 total attempts)
+    //    and delivers StatsLoadResult with error on final exhaustion.
+    let (_exit_tx, mut exit_rx) = tokio::sync::watch::channel(false);
+    let (task, waiter) =
+        NeededItemTask::new(item, std::time::Instant::now() + Duration::from_secs(5));
+    handle
+        .append_needed_item(task, Duration::from_secs(1))
+        .unwrap();
+
+    rt.block_on(async {
+        // First drain skips/demotes the earlier tasks from steps 1a/1b and processes our fresh
+        // task from step 2 until retry exhaustion.
+        let mut cur: Option<NeededItemTask> = None;
+        let mut attempts = 0usize;
+        loop {
+            let (next_task, err) = handle.handle_one_task(cur, &mut exit_rx).await;
+            let cur_is_step2 = waiter.is_completed()
+                || next_task
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(&t.result_waiter, &waiter));
+            if cur_is_step2 {
+                attempts += 1;
+            }
+            if next_task.is_none() {
+                assert!(
+                    err.is_none(),
+                    "final exhausted attempt returns (None, None)"
+                );
+                if waiter.is_completed() {
+                    break;
+                }
+                cur = None;
+                continue;
+            }
+            cur = next_task;
+            assert!(attempts <= RETRY_COUNT + 1);
+        }
+        assert_eq!(attempts, RETRY_COUNT + 1);
+    });
+    let res = waiter
+        .wait_timeout(Duration::from_secs(1))
+        .expect("waiter completed")
+        .expect("Ok(StatsLoadResult)");
+    assert!(res.has_error());
+    assert!(String::from_utf8_lossy(&res.error_msg()).contains("injected storage error"));
+    handle.close();
+}
+
+struct CapturingLogger {
+    records: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl CapturingLogger {
+    fn len(&self) -> usize {
+        self.records.lock().unwrap().len()
+    }
+    fn since(&self, start: usize) -> Vec<(String, String)> {
+        let guard = self.records.lock().unwrap();
+        guard[start.min(guard.len())..].to_vec()
+    }
+}
+
+impl tidb_base::structured_log::StructuredLogger for CapturingLogger {
+    fn enabled(
+        &self,
+        _target: tidb_base::structured_log::LogTarget,
+        _level: tidb_base::structured_log::LogLevel,
+    ) -> bool {
+        true
+    }
+    fn level(&self) -> tidb_base::structured_log::LogLevel {
+        tidb_base::structured_log::LogLevel::Debug
+    }
+    fn log(&self, record: &tidb_base::structured_log::LogRecord<'_>) {
+        let fields = record
+            .fields
+            .iter()
+            .map(|f| format!("{}={:?}", f.key, f.value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.records
+            .lock()
+            .unwrap()
+            .push((record.msg.to_owned(), fields));
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn install_capturing_logger() -> &'static CapturingLogger {
+    static LOGGER: std::sync::OnceLock<CapturingLogger> = std::sync::OnceLock::new();
+    let logger = LOGGER.get_or_init(|| CapturingLogger {
+        records: std::sync::Mutex::new(Vec::new()),
+    });
+    let _ = tidb_base::structured_log::register_logger(logger);
+    logger
+}
+
+struct PartialFailInitSnapshot;
+
+#[async_trait]
+impl StatsReadSnapshot for PartialFailInitSnapshot {
+    fn snapshot_ts(&self) -> u64 {
+        42
+    }
+    async fn read_stats_meta_all(&self) -> Result<Vec<StatsMetaRow>, Error> {
+        Ok(vec![
+            StatsMetaRow {
+                version: 100,
+                table_id: 10,
+                modify_count: 0,
+                count: 500,
+                snapshot: 0,
+                last_stats_histograms_version: Some(100),
+            },
+            StatsMetaRow {
+                version: 100,
+                table_id: 1100,
+                modify_count: 0,
+                count: 500,
+                snapshot: 0,
+                last_stats_histograms_version: Some(100),
+            },
+        ])
+    }
+    async fn read_stats_meta_since(
+        &self,
+        _last_version: u64,
+        _table_ids: Option<&[i64]>,
+    ) -> Result<Vec<StatsMetaRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_meta_by_table_id(
+        &self,
+        _table_id: i64,
+    ) -> Result<Option<StatsMetaRow>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_histograms(
+        &self,
+        tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsHistogramRow>, Error> {
+        if let Some((start, _end)) = tid_range
+            && start >= 500
+        {
+            return Err(tidb_base::errors::new("injected histogram page failure"));
+        }
+        Ok(vec![StatsHistogramRow {
+            table_id: 10,
+            is_index: 1,
+            hist_id: 1,
+            distinct_count: 100,
+            version: 100,
+            null_count: 0,
+            cm_sketch: Vec::new(),
+            tot_col_size: 0,
+            stats_ver: 2,
+            correlation: 0.0,
+            flag: 1,
+            last_analyze_pos: None,
+        }])
+    }
+    async fn read_stats_histograms_by_table_id(
+        &self,
+        _table_id: i64,
+    ) -> Result<Vec<StatsHistogramRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_histogram_meta(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+    ) -> Result<Option<StatsHistogramRow>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_histogram_exists(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: Option<i64>,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+    async fn read_stats_buckets_for_indexes(
+        &self,
+        tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsBucketRow>, Error> {
+        if let Some((start, _end)) = tid_range
+            && start >= 500
+        {
+            return Err(tidb_base::errors::new("injected bucket page failure"));
+        }
+        Ok(vec![StatsBucketRow {
+            table_id: 10,
+            is_index: 1,
+            hist_id: 1,
+            bucket_id: 0,
+            count: 500,
+            repeats: 5,
+            lower_bound: Some(vec![0x01, 0x01]),
+            upper_bound: vec![0x01, 0x10],
+            ndv: 100,
+        }])
+    }
+    async fn read_stats_buckets(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+        _priority: isize,
+    ) -> Result<Vec<StatsBucketRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_top_n_for_indexes(
+        &self,
+        tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsTopNRow>, Error> {
+        if let Some((start, _end)) = tid_range
+            && start >= 500
+        {
+            return Err(tidb_base::errors::new("injected topn page failure"));
+        }
+        Ok(vec![StatsTopNRow {
+            table_id: 10,
+            is_index: 1,
+            hist_id: 1,
+            value: vec![0x01, 0x05],
+            count: 50,
+        }])
+    }
+    async fn read_stats_top_n(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+    ) -> Result<Vec<StatsTopNRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_fm_sketch_all(&self) -> Result<Vec<StatsFMSketchRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_fm_sketch(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_extended(
+        &self,
+        _table_id: i64,
+        _last_version: u64,
+    ) -> Result<Vec<StatsExtendedRow>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+struct PartialFailInitReader;
+
+#[async_trait]
+impl StatsStorageReader for PartialFailInitReader {
+    async fn open_snapshot(
+        &self,
+        _snapshot_ts: Option<u64>,
+    ) -> Result<Arc<dyn StatsReadSnapshot>, Error> {
+        Ok(Arc::new(PartialFailInitSnapshot))
+    }
+}
+
+#[test]
+fn init_stats_concurrent_failed_page_logs_and_continues() {
+    let captured = install_capturing_logger();
+    let log_start = captured.len();
+
+    let data = new_data();
+    let db = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    for tid in [10i64, 1100i64] {
+        let mut tbl = TableInfo {
+            id: tid,
+            dbid: db.id,
+            name: CIStr::new(&format!("t{tid}")),
+            state: StatePublic,
+            ..Default::default()
+        };
+        let mut ft = FieldType::new(TypeLonglong);
+        ft.add_flag(PriKeyFlag);
+        let col = Arc::new(ColumnInfo {
+            id: 1,
+            name: CIStr::new("id"),
+            offset: 0,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        });
+        let idx = Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("idx_id"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("id"),
+                offset: 0,
+                length: -1,
+                use_changing_type: false,
+            }]),
+            state: StatePublic,
+            ..Default::default()
+        });
+        tbl.columns = Some(vec![col]);
+        tbl.indices = Some(vec![idx]);
+        let tbl_ref = table_from_meta(Default::default(), Arc::new(tbl)).unwrap();
+        data.add(
+            TableItem {
+                db_name: db.name.clone(),
+                db_id: db.id,
+                table_name: tbl_ref.meta().name.clone(),
+                table_id: tid,
+                schema_version: 0,
+                tomb: false,
+            },
+            tbl_ref,
+        );
+    }
+    data.add_db(0, db);
+    let is = Arc::new(new_info_schema_v2(None, None, data));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = new_handle(
+        Duration::from_secs(3),
+        Arc::new(PartialFailInitReader),
+        None,
+    )
+    .unwrap();
+    let prev_conc = tidb_base::config::get_global_config()
+        .performance
+        .concurrently_init_stats;
+    tidb_base::config::update_global(|c| c.performance.concurrently_init_stats = true);
+    tidb_statistics::handle::bootstrap::reset_max_tid_record_for_test();
+    let res = rt.block_on(handle.init_stats(&is));
+    tidb_base::config::update_global(|c| c.performance.concurrently_init_stats = prev_conc);
+
+    res.expect(
+        "InitStats concurrent page failure must log and continue like Go RangeWorker.loadStats",
+    );
+    let tbl10 = handle
+        .get_non_pseudo_physical_table_stats(10)
+        .expect("healthy page table 10 must be loaded");
+    let idx1 = tbl10.get_idx(1).expect("table 10 idx 1 histogram loaded");
+    assert_eq!(idx1.histogram.len(), 1);
+    assert_eq!(idx1.top_n.as_ref().unwrap().top_n().len(), 1);
+
+    let logs = captured.since(log_start);
+    assert!(
+        logs.iter().any(|(msg, fields)| {
+            msg == "load stats failed" && fields.contains("injected histogram page failure")
+        }),
+        "expected histogram page failure log, got: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|(msg, fields)| {
+            msg == "load stats failed" && fields.contains("injected topn page failure")
+        }),
+        "expected topn page failure log, got: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|(msg, fields)| {
+            msg == "load stats failed" && fields.contains("injected bucket page failure")
+        }),
+        "expected bucket page failure log, got: {logs:?}"
+    );
+    handle.close();
+}

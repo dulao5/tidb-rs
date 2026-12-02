@@ -63,6 +63,9 @@ pub struct PlanCtx<'s> {
     pub session_manager: Option<Arc<dyn SessionManager>>,
     /// `domain.GetDomain(sctx)` via `N0` interface inversion (`GetLatestIndexInfo`, MDL fallback).
     pub domain_accessor: Option<Arc<dyn DomainAccessor>>,
+    /// `domain.GetDomain(sctx).StatsHandle()`: the read-only statistics handle (D11.2).
+    /// `None` in unit/govec tests without a domain stats handle (uses pseudo statistics).
+    pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
 }
 
 /// `HasDirtyContent(tid)` of the session.
@@ -98,6 +101,8 @@ pub struct SessionPlanCtx {
     pub session_manager: Option<Arc<dyn SessionManager>>,
     /// `domain.GetDomain(sctx)` (`None`: no domain bound).
     pub domain_accessor: Option<Arc<dyn DomainAccessor>>,
+    /// `domain.GetDomain(sctx).StatsHandle()` (`None`: no stats handle, pseudo stats).
+    pub stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
 }
 
 impl SessionPlanCtx {
@@ -113,6 +118,7 @@ impl SessionPlanCtx {
         ctx.privilege_manager = self.privilege_manager.as_ref().map(Arc::clone);
         ctx.session_manager = self.session_manager.as_ref().map(Arc::clone);
         ctx.domain_accessor = self.domain_accessor.as_ref().map(Arc::clone);
+        ctx.stats_handle = self.stats_handle.as_ref().map(Arc::clone);
         ctx
     }
 
@@ -130,6 +136,7 @@ impl SessionPlanCtx {
             privilege_manager: ctx.privilege_manager.as_ref().map(Arc::clone),
             session_manager: ctx.session_manager.as_ref().map(Arc::clone),
             domain_accessor: ctx.domain_accessor.as_ref().map(Arc::clone),
+            stats_handle: ctx.stats_handle.as_ref().map(Arc::clone),
         }
     }
 }
@@ -150,6 +157,7 @@ impl<'s> PlanCtx<'s> {
             privilege_manager: None,
             session_manager: None,
             domain_accessor: None,
+            stats_handle: None,
         }
     }
 
