@@ -798,93 +798,127 @@ fn index_reader_runs_on_new_stack_with_exact_rows_and_column_metadata() {
     assert_eq!(rows, texts(&[&["1", "70"], &["3", "50"], &["1", "40"]]));
 }
 
-/// `SUM(k)` over a range (sysbench's sum range) builds the logical aggregation (D09.4 part A),
-/// passes logical optimization (`BuildKeySolver` D09.13 and D09.9 Part 1), and falls back at
-/// physical aggregation enumeration (`LogicalAggregation.ExhaustPhysicalPlans`, D10.3), before
-/// any executor opens, as a text query and as a prepared statement, also for a range of one
-/// point, which Go plans as a stream aggregation over a projection over a point get.
+/// `SUM(k)` over a range (sysbench's sum range) now executes end-to-end on the new stack
+/// (StreamAgg partial+final pushed down to TiKV, single-point `StreamAgg > Projection > Point_Get`,
+/// and instance-level plan cache hit with range rebuild) with rows and column metadata matching
+/// Go TiDB v8.5.8.
 #[test]
-fn sum_range_falls_back_at_planning() {
+fn sum_range_runs_on_new_stack() {
     let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
-    for sql in [
-        "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
-        "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 5 AND 5",
+    let expected_sum_col = vec![Col {
+        name: "SUM(k)".to_owned(),
+        org_name: String::new(),
+        table: String::new(),
+        org_table: String::new(),
+        schema: String::new(),
+        tp: tidb_base::mysql::TypeNewDecimal,
+        flen: 32,
+        decimal: 0,
+        flag: tidb_base::mysql::BinaryFlag as u32,
+        charset: "binary".to_owned(),
+    }];
+    // Text queries: multi-row range, single-point range (Point_Get), empty range (NULL).
+    for (sql, want_rows) in [
+        (
+            "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
+            texts(&[&["550"]]),
+        ),
+        (
+            "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 5 AND 5",
+            texts(&[&["50"]]),
+        ),
+        (
+            "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 200 AND 300",
+            texts(&[&["NULL"]]),
+        ),
     ] {
-        let before = s.executed_stmts();
-        let r = run_text(&mut s, sql);
-        assert_eq!(assert_falls_back(&s, sql, before, r), "D12.3");
+        let (cols, rows) = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(cols, expected_sum_col, "text cols for {sql}");
+        assert_eq!(rows, want_rows, "text rows for {sql}");
     }
+
+    // Prepared statement with instance plan cache ON: miss -> hit (different range) -> hit (same
+    // range) -> hit (single point) -> hit (empty range).
     let sql = "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN ? AND ?";
     let before = s.executed_stmts();
-    // PREPARE of an aggregate statement completes on the Rust stack (plan_cache_utils.rs);
-    // pin the exact column metadata against Go TiDB v8.5.8 (SUM(INT) -> DECIMAL(32, 0),
-    // nullable with BinaryFlag, name "SUM(k)").
     let info = block_on(s.prepare_stmt(sql)).expect("PREPARE of aggregate succeeds on Rust stack");
     assert_eq!(s.executed_stmts(), before);
     let prepared: Vec<Col> = info.fields.iter().map(col_of).collect();
     assert_eq!(
-        prepared,
-        vec![Col {
-            name: "SUM(k)".to_owned(),
-            org_name: String::new(),
-            table: String::new(),
-            org_table: String::new(),
-            schema: String::new(),
-            tp: tidb_base::mysql::TypeNewDecimal,
-            flen: 32,
-            decimal: 0,
-            flag: tidb_base::mysql::BinaryFlag as u32,
-            charset: "binary".to_owned(),
-        }],
+        prepared, expected_sum_col,
         "PREPARE column metadata for {sql}"
     );
-    for (lo, hi) in [(1, 10), (5, 5)] {
-        let what = format!("{sql} ({lo}, {hi})");
-        let r = run_prepared(
+    for (lo, hi, expect_hit, want) in [
+        (1, 10, false, "550"),
+        (2, 5, true, "140"),
+        (1, 10, true, "550"),
+        (5, 5, true, "50"),
+        (200, 300, true, "NULL"),
+    ] {
+        let (cols, rows) = run_prepared(
             &mut s,
             info.stmt_id,
             vec![new_int_datum(lo), new_int_datum(hi)],
+        )
+        .unwrap_or_else(|e| panic!("{sql} ({lo}, {hi}): {e}"));
+        assert_eq!(
+            s.vars().found_in_plan_cache,
+            expect_hit,
+            "plan cache hit for {sql} ({lo}, {hi})"
         );
-        assert_eq!(assert_falls_back(&s, &what, before, r), "D12.3");
+        assert_eq!(
+            cols, expected_sum_col,
+            "EXECUTE cols for {sql} ({lo}, {hi})"
+        );
+        assert_eq!(
+            rows,
+            texts(&[&[want]]),
+            "EXECUTE rows for {sql} ({lo}, {hi})"
+        );
     }
     s.drop_prepared_stmt(info.stmt_id).unwrap();
     s.clean_closed_prepared_stmts();
 
-    // Also pin PREPARE metadata for COUNT(*) + MAX(k) against Go TiDB v8.5.8.
+    // Also pin PREPARE & EXECUTE metadata + rows for COUNT(*) + MAX(k) against Go TiDB v8.5.8.
     let sql2 = "SELECT COUNT(*), MAX(k) FROM sbtest1 WHERE id BETWEEN ? AND ?";
     let info2 = block_on(s.prepare_stmt(sql2)).expect("PREPARE COUNT(*), MAX(k)");
     let prepared2: Vec<Col> = info2.fields.iter().map(col_of).collect();
-    assert_eq!(
-        prepared2,
-        vec![
-            Col {
-                name: "COUNT(*)".to_owned(),
-                org_name: String::new(),
-                table: String::new(),
-                org_table: String::new(),
-                schema: String::new(),
-                tp: tidb_base::mysql::TypeLonglong,
-                flen: 21,
-                decimal: 0,
-                flag: (tidb_base::mysql::NotNullFlag | tidb_base::mysql::BinaryFlag) as u32,
-                charset: "binary".to_owned(),
-            },
-            Col {
-                name: "MAX(k)".to_owned(),
-                org_name: String::new(),
-                table: String::new(),
-                org_table: String::new(),
-                schema: String::new(),
-                tp: tidb_base::mysql::TypeLong,
-                flen: 11,
-                decimal: 0,
-                flag: tidb_base::mysql::MultipleKeyFlag as u32,
-                charset: "binary".to_owned(),
-            },
-        ],
-        "PREPARE column metadata for {sql2}"
-    );
+    let expected2 = vec![
+        Col {
+            name: "COUNT(*)".to_owned(),
+            org_name: String::new(),
+            table: String::new(),
+            org_table: String::new(),
+            schema: String::new(),
+            tp: tidb_base::mysql::TypeLonglong,
+            flen: 21,
+            decimal: 0,
+            flag: (tidb_base::mysql::NotNullFlag | tidb_base::mysql::BinaryFlag) as u32,
+            charset: "binary".to_owned(),
+        },
+        Col {
+            name: "MAX(k)".to_owned(),
+            org_name: String::new(),
+            table: String::new(),
+            org_table: String::new(),
+            schema: String::new(),
+            tp: tidb_base::mysql::TypeLong,
+            flen: 11,
+            decimal: 0,
+            flag: tidb_base::mysql::MultipleKeyFlag as u32,
+            charset: "binary".to_owned(),
+        },
+    ];
+    assert_eq!(prepared2, expected2, "PREPARE column metadata for {sql2}");
+    let (cols2, rows2) = run_prepared(
+        &mut s,
+        info2.stmt_id,
+        vec![new_int_datum(1), new_int_datum(10)],
+    )
+    .expect("EXECUTE COUNT(*), MAX(k)");
+    assert_eq!(cols2, expected2, "EXECUTE column metadata for {sql2}");
+    assert_eq!(rows2, texts(&[&["10", "100"]]));
     s.drop_prepared_stmt(info2.stmt_id).unwrap();
     s.clean_closed_prepared_stmts();
 }
@@ -893,12 +927,19 @@ fn sum_range_falls_back_at_planning() {
 /// statements whose SELECT alias is rewritten inside HAVING/GROUP BY. On Go v8.5.8,
 /// `SELECT k+1 AS x FROM sbtest1 GROUP BY k+1 HAVING SUM(x) > 0` fails with ERROR 1055
 /// starting on the second EXECUTE due to in-place AST mutation. In tidb-rs, both EXECUTEs
-/// pass D09.4 aggregation building, logical optimization, and physical aggregation planning
-/// cleanly, stopping at D12.3 (aggregation executor builder).
+/// now run end-to-end cleanly and return all 100 groups (`11..=1001`).
 #[test]
 fn prepared_repeated_execute_having_and_group_by_alias_through_session() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_session(); // plan cache OFF
+    let mut expected_vals: Vec<i64> = (1..=100).map(|id| id * 10 + 1).collect();
+    expected_vals.sort_unstable();
     for sql in [
         "SELECT k+1 AS x FROM sbtest1 GROUP BY k+1 HAVING SUM(x) > 0",
         "SELECT k+1 AS x FROM sbtest1 GROUP BY x HAVING SUM(x) > 0",
@@ -908,12 +949,14 @@ fn prepared_repeated_execute_having_and_group_by_alias_through_session() {
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].name, "x");
         for run in 1..=2 {
-            let before = s.executed_stmts();
-            let r = run_prepared(&mut s, info.stmt_id, vec![]);
+            let (cols, rows) = run_prepared(&mut s, info.stmt_id, vec![])
+                .unwrap_or_else(|e| panic!("{sql} (EXECUTE #{run}): {e}"));
+            assert_eq!(cols, prepared, "EXECUTE #{run} cols for {sql}");
+            let mut got: Vec<i64> = rows.iter().map(|r| r[0].parse::<i64>().unwrap()).collect();
+            got.sort_unstable();
             assert_eq!(
-                assert_falls_back(&s, &format!("{sql} (EXECUTE #{run})"), before, r),
-                "D12.3",
-                "EXECUTE #{run} must pass D09.4 without ERROR 1055 for {sql}"
+                got, expected_vals,
+                "EXECUTE #{run} must return all 100 groups without ERROR 1055 for {sql}"
             );
         }
         s.drop_prepared_stmt(info.stmt_id).unwrap();
@@ -1044,44 +1087,185 @@ fn window_prepare_metadata_and_repeated_execute_through_session() {
     s.clean_closed_prepared_stmts();
 }
 
-/// The stream aggregation executor (D12.3 part A), logical aggregation builder (D09.4 part A),
-/// `BuildKeySolver` (D09.13), D09.9 Part 1 aggregation rules, and physical aggregation
-/// planning + cop pushdown (VS2-02: D10.1/D10.3/D10.5) are ported, while executor builder
-/// wiring (`buildHashAgg`/`buildStreamAgg`, D12.3) and control-flow builtins (`IF`, D08.9)
-/// are not ported yet. The stop of each statement is pinned, so the first statement that
-/// reaches the next stage fails here and gets updated.
+/// End-to-end aggregation (`COUNT`, `MIN`, `MAX`, `AVG`, `GROUP BY`, `HAVING`) and
+/// `DISTINCT c ... ORDER BY c` execution on the new stack, verifying rows, column metadata,
+/// and prepared plan cache hits/rebuilds against Go TiDB v8.5.8.
+/// `GROUP BY id` with `COUNT(*)` remains pinned at `D08.9` (`rewriteCount -> ast.If`).
 #[test]
-fn aggregates_fall_back_at_planning() {
+fn aggregates_and_distinct_run_on_new_stack() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
     let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
-    for (sql, expected_block) in [
-        ("SELECT COUNT(*) FROM sbtest1 WHERE id = 1", "D12.3"),
-        (
-            "SELECT MAX(k), MIN(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
-            "D12.3",
-        ),
-        (
-            "SELECT COUNT(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
-            "D12.3",
-        ),
-        // GROUP BY PK eliminates the agg via rewriteCount -> ast.If (D08.9).
-        (
-            "SELECT id, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY id",
-            "D08.9",
-        ),
-        (
-            "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 10 ORDER BY c",
-            "D12.3",
-        ),
+
+    // 1. COUNT(*) over single-row Point_Get.
+    let (cols, rows) = run_text(&mut s, "SELECT COUNT(*) FROM sbtest1 WHERE id = 1").unwrap();
+    assert_eq!(
+        cols,
+        vec![Col {
+            name: "COUNT(*)".to_owned(),
+            org_name: String::new(),
+            table: String::new(),
+            org_table: String::new(),
+            schema: String::new(),
+            tp: tidb_base::mysql::TypeLonglong,
+            flen: 21,
+            decimal: 0,
+            flag: (tidb_base::mysql::NotNullFlag | tidb_base::mysql::BinaryFlag) as u32,
+            charset: "binary".to_owned(),
+        }]
+    );
+    assert_eq!(rows, texts(&[&["1"]]));
+
+    // 2. MAX(k), MIN(k) over range.
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT MAX(k), MIN(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
+    )
+    .unwrap();
+    assert_eq!(
+        cols,
+        vec![
+            Col {
+                name: "MAX(k)".to_owned(),
+                org_name: String::new(),
+                table: String::new(),
+                org_table: String::new(),
+                schema: String::new(),
+                tp: tidb_base::mysql::TypeLong,
+                flen: 11,
+                decimal: 0,
+                flag: tidb_base::mysql::MultipleKeyFlag as u32,
+                charset: "binary".to_owned(),
+            },
+            Col {
+                name: "MIN(k)".to_owned(),
+                org_name: String::new(),
+                table: String::new(),
+                org_table: String::new(),
+                schema: String::new(),
+                tp: tidb_base::mysql::TypeLong,
+                flen: 11,
+                decimal: 0,
+                flag: tidb_base::mysql::MultipleKeyFlag as u32,
+                charset: "binary".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(rows, texts(&[&["100", "10"]]));
+
+    // 3. COUNT(k) and AVG(k) over range.
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT COUNT(k), AVG(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
+    )
+    .unwrap();
+    assert_eq!(
+        cols,
+        vec![
+            Col {
+                name: "COUNT(k)".to_owned(),
+                org_name: String::new(),
+                table: String::new(),
+                org_table: String::new(),
+                schema: String::new(),
+                tp: tidb_base::mysql::TypeLonglong,
+                flen: 21,
+                decimal: 0,
+                flag: (tidb_base::mysql::NotNullFlag | tidb_base::mysql::BinaryFlag) as u32,
+                charset: "binary".to_owned(),
+            },
+            Col {
+                name: "AVG(k)".to_owned(),
+                org_name: String::new(),
+                table: String::new(),
+                org_table: String::new(),
+                schema: String::new(),
+                tp: tidb_base::mysql::TypeNewDecimal,
+                flen: 15,
+                decimal: 4,
+                flag: tidb_base::mysql::BinaryFlag as u32,
+                charset: "binary".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(rows, texts(&[&["10", "55.0000"]]));
+
+    // 4. GROUP BY + HAVING + ORDER BY.
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT k, COUNT(*), SUM(id) FROM sbtest1 WHERE id BETWEEN 1 AND 5 GROUP BY k HAVING SUM(id) >= 3 ORDER BY k",
+    )
+    .unwrap();
+    assert_eq!(cols.len(), 3);
+    assert_eq!(cols[0].name, "k");
+    assert_eq!(cols[1].name, "COUNT(*)");
+    assert_eq!(cols[2].name, "SUM(id)");
+    assert_eq!(
+        rows,
+        texts(&[&["30", "1", "3"], &["40", "1", "4"], &["50", "1", "5"]])
+    );
+
+    // 5. DISTINCT c ... ORDER BY c (sysbench distinct_range): text + prepared (plan cache hit &
+    // range rebuild).
+    let distinct_sql = "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 10 ORDER BY c";
+    let (cols, rows) = run_text(&mut s, distinct_sql).unwrap();
+    assert_eq!(cols, vec![col_c()], "text cols for {distinct_sql}");
+    assert_eq!(
+        rows,
+        texts(&[
+            &["c1"],
+            &["c10"],
+            &["c2"],
+            &["c3"],
+            &["c4"],
+            &["c5"],
+            &["c6"],
+            &["c7"],
+            &["c8"],
+            &["c9"],
+        ]),
+        "text rows for {distinct_sql}"
+    );
+    let distinct_ps = "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c";
+    let info = block_on(s.prepare_stmt(distinct_ps)).expect("PREPARE DISTINCT");
+    let prepared: Vec<Col> = info.fields.iter().map(col_of).collect();
+    assert_eq!(prepared, vec![col_c()], "PREPARE cols for {distinct_ps}");
+    for (lo, hi, expect_hit, want) in [
+        (1, 3, false, texts(&[&["c1"], &["c2"], &["c3"]])),
+        (8, 10, true, texts(&[&["c10"], &["c8"], &["c9"]])),
+        (200, 300, true, vec![]),
     ] {
-        let before = s.executed_stmts();
-        let r = run_text(&mut s, sql);
+        let (cols, rows) = run_prepared(
+            &mut s,
+            info.stmt_id,
+            vec![new_int_datum(lo), new_int_datum(hi)],
+        )
+        .unwrap_or_else(|e| panic!("{distinct_ps} ({lo}, {hi}): {e}"));
         assert_eq!(
-            assert_falls_back(&s, sql, before, r),
-            expected_block,
-            "{sql}"
+            s.vars().found_in_plan_cache,
+            expect_hit,
+            "plan cache hit for {distinct_ps} ({lo}, {hi})"
         );
+        assert_eq!(
+            cols,
+            vec![col_c()],
+            "EXECUTE cols for {distinct_ps} ({lo}, {hi})"
+        );
+        assert_eq!(rows, want, "EXECUTE rows for {distinct_ps} ({lo}, {hi})");
     }
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.clean_closed_prepared_stmts();
+
+    // 6. GROUP BY PK still eliminates the agg via rewriteCount -> ast.If (D08.9).
+    let pk_cnt_sql = "SELECT id, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY id";
+    let before = s.executed_stmts();
+    let r = run_text(&mut s, pk_cnt_sql);
+    assert_eq!(assert_falls_back(&s, pk_cnt_sql, before, r), "D08.9");
 }
 
 /// The name of an expression column is the text of its select field, as Go v8.5.8 sends it

@@ -1,4 +1,5 @@
 //! go-file: pkg/planner/core/physical_plans.go
+//! go-file: pkg/planner/core/plan_clone_generated.go
 //!
 //! The physical operators of the first vertical slice (`PhysicalTableReader`,
 //! `PhysicalTableScan`, `PhysicalSelection`, `PhysicalProjection`, `PhysicalLimit`,
@@ -2107,14 +2108,27 @@ impl PhysicalPlan for PhysicalHashAgg {
         self.base_agg.resolve_indices(ctx)
     }
 
-    /// `ToPB` (`plan_to_pb.go`, VS2-03).
-    // glue: dispatch (Go PhysicalHashAgg.ToPB, a boundary stub of block D10.9)
-    fn to_pb(
-        &self,
-        _ctx: &BuildPBContext,
-        _store_type: StoreType,
-    ) -> Result<tipb::Executor, Error> {
-        crate::core::plan_to_pb::agg_to_pb_stub("PhysicalHashAgg.ToPB")
+    /// `ToPB` (`plan_to_pb.go`).
+    // glue: dispatch (Go PhysicalHashAgg.ToPB, ported in core/plan_to_pb.rs)
+    fn to_pb(&self, ctx: &BuildPBContext, store_type: StoreType) -> Result<tipb::Executor, Error> {
+        PhysicalHashAgg::to_pb(self, ctx, store_type)
+    }
+
+    /// CloneForPlanCache implements the base.Plan interface (`plan_clone_generated.go`).
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalHashAgg.CloneForPlanCache L1 [M-CTX]
+    fn clone_for_plan_cache(&self) -> Option<PhysicalPlanRef> {
+        let base_plan = self.base_agg.clone_for_plan_cache_with_self()?;
+        Some(Arc::new(PhysicalHashAgg {
+            base_agg: base_plan,
+            tiflash_pre_agg_mode: self.tiflash_pre_agg_mode.clone(),
+        }))
+    }
+
+    /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
+    /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
+    // glue: A3 spec §3.3 (whether Go's PhysicalHashAgg.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
 
     /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
@@ -2231,14 +2245,26 @@ impl PhysicalPlan for PhysicalStreamAgg {
         self.base_agg.resolve_indices(ctx)
     }
 
-    /// `ToPB` (`plan_to_pb.go`, VS2-03).
-    // glue: dispatch (Go PhysicalStreamAgg.ToPB, a boundary stub of block D10.9)
-    fn to_pb(
-        &self,
-        _ctx: &BuildPBContext,
-        _store_type: StoreType,
-    ) -> Result<tipb::Executor, Error> {
-        crate::core::plan_to_pb::agg_to_pb_stub("PhysicalStreamAgg.ToPB")
+    /// `ToPB` (`plan_to_pb.go`).
+    // glue: dispatch (Go PhysicalStreamAgg.ToPB, ported in core/plan_to_pb.rs)
+    fn to_pb(&self, ctx: &BuildPBContext, store_type: StoreType) -> Result<tipb::Executor, Error> {
+        PhysicalStreamAgg::to_pb(self, ctx, store_type)
+    }
+
+    /// CloneForPlanCache implements the base.Plan interface (`plan_clone_generated.go`).
+    // go: pkg/planner/core/plan_clone_generated.go PhysicalStreamAgg.CloneForPlanCache L1 [M-CTX]
+    fn clone_for_plan_cache(&self) -> Option<PhysicalPlanRef> {
+        let base_plan = self.base_agg.clone_for_plan_cache_with_self()?;
+        Some(Arc::new(PhysicalStreamAgg {
+            base_agg: base_plan,
+        }))
+    }
+
+    /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
+    /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
+    // glue: A3 spec §3.3 (whether Go's PhysicalStreamAgg.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
     }
 
     /// `GetPlanCostVer2` (`plan_cost_ver2.go`).

@@ -14,17 +14,50 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
+use tidb_base::contextutil::{StaticWarnHandler, new_plan_cache_tracker, new_static_warn_handler};
 use tidb_base::gofmt::Arg;
+use tidb_base::gostd::time::utc;
+use tidb_base::mysql::{ModeOnlyFullGroupBy, SQLMode};
+use tidb_kv::checker::RequestTypeSupportedChecker;
+use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
 use tidb_model::TableInfo;
 use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
-use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, check_types_compatibility4_pc};
-use tidb_planner::core::plan_cacheable_checker::is_ast_cacheable;
+use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
+use tidb_planner::core::physical_plans::{
+    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
+    PhysicalTableScan,
+};
+use tidb_planner::core::plan_cache::set_parameter_values_into_sctx;
+use tidb_planner::core::plan_cache_heap_size::{plan_cache_value_heap_size, plan_structure_hash};
+use tidb_planner::core::plan_cache_rebuild::rebuild_plan4_cached_plan;
+use tidb_planner::core::plan_cache_utils::{
+    InfoSchemaLookup, check_types_compatibility4_pc, generate_plan_cache_stmt_with_ast,
+    new_plan_cache_value,
+};
+use tidb_planner::core::plan_cacheable_checker::{is_ast_cacheable, is_plan_cacheable};
+use tidb_planner::core::planbuilder::new_plan_builder;
+use tidb_planner::core::point_get_plan::PointGetPlan;
+use tidb_planner::core::preprocess::{
+    InfoSchemaHandle, PreprocessorReturn, in_prepare, preprocess, with_preprocessor_return,
+};
+use tidb_planner::core::resolve::new_node_w;
+use tidb_planner::core::rule::logical_rules::{
+    FlagCollectPredicateColumnsPoint, FlagSyncWaitStatsLoadPoint,
+};
+use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
+use tidb_planner::{PhysicalPlan, PhysicalPlanRef, PlanCtx};
+use tidb_sessionctx::exprstatic as es;
+use tidb_sessionctx::ranger::Range;
+use tidb_sessionctx::stmtctx::new_stmt_ctx;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+use tidb_types::collate;
+use tidb_types::datum::{Datum, new_int_datum};
 
 /// The number of records answered by each boundary stub.
 const EXPECTED_BLOCKED: [(&str, usize); 2] = [("D02.2", 16), ("D13.3", 2)];
@@ -74,11 +107,11 @@ impl InfoSchemaLookup for MockIs {
             ]),
         )
     }
-    fn table_by_id(&self, _: i64) -> Result<Option<Arc<TableInfo>>, Error> {
-        Ok(None)
+    fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        Ok(self.0.values().find(|t| t.id == id).cloned())
     }
-    fn schema_name_by_id(&self, _: i64) -> Option<CIStr> {
-        None
+    fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {
+        (id == 0 || id == 1).then(|| CIStr::new("test"))
     }
     fn schema_meta_version(&self) -> i64 {
         0
@@ -158,6 +191,303 @@ fn run(args: &[Value]) -> Outcome {
     }
 }
 
+struct MockClient;
+
+impl Client for MockClient {
+    fn send(
+        &self,
+        _: &tidb_kv::Context,
+        _: &Request,
+        _: Option<tidb_kv::kv::OptionValue>,
+        _: &ClientSendOption,
+    ) -> Box<dyn Response> {
+        unreachable!("MockClient.send")
+    }
+
+    fn is_request_type_supported(&self, req_type: i64, sub_type: i64) -> bool {
+        RequestTypeSupportedChecker.is_request_type_supported(req_type, sub_type)
+    }
+}
+
+fn agg_expr_ctx(
+    mode: i64,
+    params: Option<&[Datum]>,
+    use_cache: bool,
+    wh: &Arc<StaticWarnHandler>,
+) -> tidb_sessionctx::exprctx::ExprContextRef {
+    let mut opts = vec![
+        es::with_type_flags(tidb_types::context::DefaultStmtFlags),
+        es::with_sql_mode(SQLMode(mode)),
+        es::with_location(Some(utc())),
+        es::with_current_db("test".to_owned()),
+        es::with_warn_handler(Some(Arc::clone(wh) as _)),
+    ];
+    if let Some(params) = params {
+        opts.push(es::with_param_list(params));
+    }
+    let ev = es::new_eval_context(opts);
+    let tracker = new_plan_cache_tracker(None);
+    if use_cache {
+        tracker.enable_plan_cache();
+    }
+    es::new_expr_context(vec![
+        es::with_eval_ctx(ev),
+        es::with_plan_cache_tracker(Arc::new(tracker)),
+        es::with_charset("utf8mb4".to_owned(), "utf8mb4_bin".to_owned()),
+        es::with_default_collation_for_utf8mb4("utf8mb4_bin".to_owned()),
+    ])
+}
+
+fn pc_tree(p: &dyn PhysicalPlan) -> Value {
+    let mut o = serde_json::Map::new();
+    o.insert("tp".into(), json!(p.tp()));
+    let any = p.as_any();
+    if let Some(tr) = any.downcast_ref::<PhysicalTableReader>()
+        && let Some(tp) = &tr.table_plan
+    {
+        o.insert("tbl".into(), pc_tree(&**tp));
+    } else if let Some(ir) = any.downcast_ref::<PhysicalIndexReader>()
+        && let Some(ip) = ir.index_plans.last()
+    {
+        o.insert("idx".into(), pc_tree(&**ip));
+    } else if let Some(ilu) = any.downcast_ref::<PhysicalIndexLookUpReader>() {
+        if let Some(ip) = ilu.index_plans.last() {
+            o.insert("idx".into(), pc_tree(&**ip));
+        }
+        if let Some(tp) = ilu.table_plans.last() {
+            o.insert("tbl".into(), pc_tree(&**tp));
+        }
+    }
+    let kids = p.children().iter().map(|c| pc_tree(&**c)).collect();
+    o.insert("children".into(), Value::Array(kids));
+    Value::Object(o)
+}
+
+fn pc_format_ranges(rs: &[Range]) -> Vec<Value> {
+    rs.iter()
+        .map(|r| json!(String::from_utf8(r.string()).unwrap()))
+        .collect()
+}
+
+fn pc_dump_ranges(p: &dyn PhysicalPlan) -> Value {
+    fn walk(n: &dyn PhysicalPlan, out: &mut Vec<Value>) {
+        let any = n.as_any();
+        if let Some(ts) = any.downcast_ref::<PhysicalTableScan>() {
+            out.push(json!({"tp": "TableScan", "ranges": pc_format_ranges(&ts.ranges)}));
+        } else if let Some(is) = any.downcast_ref::<PhysicalIndexScan>() {
+            out.push(json!({"tp": "IndexScan", "ranges": pc_format_ranges(&is.ranges)}));
+        } else if let Some(pg) = any.downcast_ref::<PointGetPlan>() {
+            if let Some(h) = &pg.handle {
+                out.push(json!({"tp": "PointGet", "handle": h.to_string()}));
+            } else {
+                let vals: Vec<Value> = pg
+                    .index_values
+                    .iter()
+                    .map(|v| json!(String::from_utf8(v.string()).unwrap()))
+                    .collect();
+                out.push(json!({"tp": "PointGet", "idx_vals": vals}));
+            }
+        } else if let Some(tr) = any.downcast_ref::<PhysicalTableReader>() {
+            if let Some(tp) = &tr.table_plan {
+                walk(&**tp, out);
+            }
+        } else if let Some(ir) = any.downcast_ref::<PhysicalIndexReader>() {
+            if let Some(ip) = ir.index_plans.last() {
+                walk(&**ip, out);
+            }
+        } else if let Some(ilu) = any.downcast_ref::<PhysicalIndexLookUpReader>()
+            && let Some(ip) = ilu.index_plans.last()
+        {
+            walk(&**ip, out);
+        }
+        for c in n.children() {
+            walk(&**c, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(p, &mut out);
+    Value::Array(out)
+}
+
+fn run_agg_cache(args: &[Value]) -> Value {
+    collate::set_new_collation_enabled_for_test(true);
+    let tables: HashMap<String, Arc<TableInfo>> = args[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let mut ti = TableInfo::default();
+            ti.unmarshal_json(t.as_str().unwrap().as_bytes()).unwrap();
+            (ti.name.l.clone(), Arc::new(ti))
+        })
+        .collect();
+    let is_arc: Arc<dyn InfoSchemaLookup> = Arc::new(MockIs(tables));
+    let is = InfoSchemaHandle(Arc::clone(&is_arc));
+    let sql = args[1].as_str().unwrap();
+    let params_raw: Vec<Vec<i64>> = args[2]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_i64().unwrap())
+                .collect()
+        })
+        .collect();
+    let params_list: Vec<Vec<Datum>> = params_raw
+        .iter()
+        .map(|row| row.iter().map(|&v| new_int_datum(v)).collect())
+        .collect();
+
+    let out = parse(sql, &ParseOptions::default()).expect("parse sql");
+    let stmt = out.stmts.into_iter().next().expect("one stmt");
+
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.enable_paging = true;
+    vars.current_db = "test".to_owned();
+    vars.enable_prepared_plan_cache = true;
+    let mode = ModeOnlyFullGroupBy.0;
+    vars.sql_mode = mode;
+    let wh = Arc::new(new_static_warn_handler(0));
+
+    // PREPARE phase (plan cache tracker not enabled yet).
+    let (mut pc_stmt, _, _) = {
+        let mut ctx = PlanCtx::new(&mut vars, agg_expr_ctx(mode, None, false, &wh));
+        ctx.has_dirty_content = Some(Arc::new(|_| false));
+        ctx.client = Some(Arc::new(MockClient));
+        generate_plan_cache_stmt_with_ast(
+            &mut ctx,
+            true,
+            sql,
+            stmt,
+            out.param_markers,
+            &*is_arc,
+            None,
+        )
+        .expect("generate_plan_cache_stmt_with_ast")
+    };
+
+    // EXECUTE #1: bind initial params, optimize, check cacheability & clone.
+    let init_params = &params_list[0];
+    vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
+    vars.stmt_ctx_mut().plan_cache_tracker.enable_plan_cache();
+    set_parameter_values_into_sctx(&mut vars, false, init_params);
+
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut pc_stmt.prepared_ast.stmt);
+        let (_, res) = preprocess(
+            &mut vars,
+            &mut node,
+            vec![
+                Box::new(in_prepare),
+                with_preprocessor_return(PreprocessorReturn {
+                    info_schema: Some(is.clone()),
+                    ..Default::default()
+                }),
+            ],
+        );
+        res.expect("preprocess");
+        node.get_resolve_context()
+    };
+    let mut hint_processor = new_qb_hint_handler();
+    hint_processor
+        .accept(&pc_stmt.prepared_ast.stmt, Some(vars.stmt_ctx()))
+        .expect("hints");
+
+    vars.state.plan_id.0.store(0, Ordering::SeqCst);
+    vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
+    vars.stmt_ctx_mut().in_prepared_plan_building = true;
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut vars, Some(is), Some(Arc::new(hint_processor)));
+    builder.sql_text = sql;
+    builder.resolve_ctx = Some(resolve_ctx);
+
+    let final_plan: PhysicalPlanRef = {
+        let mut ctx = PlanCtx::new(&mut vars, agg_expr_ctx(mode, Some(init_params), true, &wh));
+        ctx.has_dirty_content = Some(Arc::new(|_| false));
+        ctx.client = Some(Arc::new(MockClient));
+        let p = builder
+            .build(&mut ctx, &pc_stmt.prepared_ast.stmt)
+            .expect("build");
+        let flag = adjust_optimization_flags(ctx.vars, builder.get_opt_flag());
+        let run = flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+        let (plan, _) = do_optimize_plan(&mut ctx, run, p).expect("do_optimize_plan");
+        plan
+    };
+    vars.stmt_ctx_mut().in_prepared_plan_building = false;
+
+    let (cacheable, reason) = is_plan_cacheable(&vars, &final_plan, init_params.len(), 0, false)
+        .expect("is_plan_cacheable");
+    // Under A3 (immutable Arc<dyn PhysicalPlan>), `instance_cacheable()` is the Rust
+    // equivalent of Go's `CloneForPlanCache` success predicate (spec §3.3).
+    let clone_ok = final_plan.instance_cacheable();
+
+    let mut rebuilds = Vec::new();
+    if cacheable && clone_ok {
+        // Seal into an instance-level PlanCacheValue (A3) and verify heap sizing & immutability.
+        let pcv = new_plan_cache_value(&final_plan, &Vec::new(), &[], &Default::default())
+            .expect("new_plan_cache_value for cacheable agg plan");
+        assert!(
+            pcv.memory_usage() > 0,
+            "{sql}: zero plan cache memory usage"
+        );
+        assert_eq!(
+            pcv.memory_usage(),
+            plan_cache_value_heap_size(&pcv),
+            "{sql}: memory_usage mismatch"
+        );
+        let hash_before = plan_structure_hash(&*pcv.plan);
+
+        for (idx, params) in params_list[1..].iter().enumerate() {
+            vars.set_stmt_ctx(Arc::new(new_stmt_ctx()));
+            vars.stmt_ctx_mut().plan_cache_tracker.enable_plan_cache();
+            set_parameter_values_into_sctx(&mut vars, false, params);
+            let mut ctx = PlanCtx::new(&mut vars, agg_expr_ctx(mode, Some(params), true, &wh));
+            ctx.has_dirty_content = Some(Arc::new(|_| false));
+            ctx.client = Some(Arc::new(MockClient));
+
+            match rebuild_plan4_cached_plan(&mut ctx, &pcv.plan).expect("rebuild") {
+                Some(rebuilt) => {
+                    if params_raw[idx + 1] == params_raw[0] {
+                        assert!(
+                            Arc::ptr_eq(&rebuilt, &pcv.plan),
+                            "{sql}: unchanged params must reuse cached plan with zero copy"
+                        );
+                    }
+                    assert_eq!(
+                        plan_structure_hash(&*pcv.plan),
+                        hash_before,
+                        "{sql}: cached plan mutated by rebuild"
+                    );
+                    rebuilds.push(json!({
+                        "ok": true,
+                        "ranges": pc_dump_ranges(&*rebuilt),
+                    }));
+                }
+                None => {
+                    assert_eq!(
+                        plan_structure_hash(&*pcv.plan),
+                        hash_before,
+                        "{sql}: cached plan mutated by failed rebuild"
+                    );
+                    rebuilds.push(json!({"ok": false, "ranges": null}));
+                }
+            }
+        }
+    }
+
+    json!({
+        "tree": pc_tree(&*final_plan),
+        "cacheable": cacheable,
+        "reason": reason,
+        "clone_ok": clone_ok,
+        "init_ranges": pc_dump_ranges(&*final_plan),
+        "rebuilds": rebuilds,
+    })
+}
+
 #[test]
 fn govec_plancache() {
     let path = format!(
@@ -174,6 +504,7 @@ fn govec_plancache() {
     let mut blocked: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut n = 0;
     let (mut types_matched, mut types_fails) = (0, Vec::new());
+    let (mut agg_matched, mut agg_fails) = (0, Vec::new());
     for line in lines {
         n += 1;
         let rec: Value = serde_json::from_str(line).unwrap();
@@ -184,6 +515,23 @@ fn govec_plancache() {
                 types_matched += 1;
             } else {
                 types_fails.push(format!("{args:?}: go {}, got {got}", rec["out"]));
+            }
+            continue;
+        }
+        if rec["op"] == "agg_cache" {
+            assert!(
+                rec["err"].is_null(),
+                "Go error in agg_cache: {}",
+                rec["err"]
+            );
+            let got = run_agg_cache(args);
+            if got == rec["out"] {
+                agg_matched += 1;
+            } else {
+                agg_fails.push(format!(
+                    "{}\n    go  {}\n    got {got}",
+                    args[1], rec["out"]
+                ));
             }
             continue;
         }
@@ -209,6 +557,13 @@ fn govec_plancache() {
         "{} types_compat records differ:\n{}",
         types_fails.len(),
         types_fails.join("\n")
+    );
+    eprintln!("plancache agg_cache: {agg_matched} matched");
+    assert!(
+        agg_fails.is_empty(),
+        "{} agg_cache records differ:\n{}",
+        agg_fails.len(),
+        agg_fails.join("\n")
     );
     eprintln!(
         "plancache: {matched} matched, {} blocked ({}), {} not parsed by the Rust parser",

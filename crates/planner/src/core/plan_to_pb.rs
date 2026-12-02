@@ -1,8 +1,8 @@
 //! go-file: pkg/planner/core/plan_to_pb.go
 //!
-//! `ToPB` of the operators of the first vertical slice that run in the coprocessor (block
-//! D10.9): the pushed-down part of a table reader becomes a list (TiKV) or a tree (TiFlash)
-//! of `tipb.Executor`s, the DAG request the table reader executor sends.
+//! `ToPB` of the operators of the ported vertical slices (VS1 + VS2 physical aggregation) that
+//! run in the coprocessor (block D10.9): the pushed-down part of a table reader becomes a list
+//! (TiKV) or a tree (TiFlash) of `tipb.Executor`s, the DAG request the table reader executor sends.
 //!
 //! - The protobuf encoding must equal Go's byte for byte. gogoproto marshals the
 //!   non-nullable proto2 fields of `tipb.Executor` (`tp`, `fine_grained_shuffle_stream_count`,
@@ -25,6 +25,7 @@ use tidb_base::blocked::blocked;
 use tidb_base::errors;
 use tidb_base::gofmt::Arg;
 use tidb_base::kv::{StoreType, TiFlash, TiKV};
+use tidb_expr_pushdown::aggregation::agg_func_to_pb_expr;
 use tidb_expr_pushdown::expr_to_pb::{
     expressions_to_pb_list, projection_expressions_to_pb_list, sort_by_item_to_pb,
 };
@@ -39,20 +40,15 @@ use tidb_model::{
 };
 use tidb_sessionctx::planctx::BuildPBContext;
 use tidb_sessionctx::ranger::Range;
+use tidb_sessionctx::variable::session_methods::to_tipb_tiflash_pre_agg_mode;
 use tipb::ExecType;
 
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
-    PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableScan, PhysicalTopN,
+    PhysicalHashAgg, PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection,
+    PhysicalSort, PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN,
 };
-
-/// The coprocessor `ToPB` of physical aggregation operators (`PhysicalHashAgg.ToPB` /
-/// `PhysicalStreamAgg.ToPB`, block D10.9, ported in VS2-03).
-// glue: boundary stub for PhysicalHashAgg.ToPB / PhysicalStreamAgg.ToPB (VS2-03)
-pub fn agg_to_pb_stub(what: &str) -> Result<tipb::Executor, Error> {
-    Err(blocked("D10.9", what))
-}
+use crate::util::misc::get_push_down_ctx_from_build_pb_context;
 
 /// `&tipb.Executor{Tp: tp, ExecutorId: &executorID, ...}`: the fields gogoproto always
 /// marshals are set (see the module doc).
@@ -75,6 +71,98 @@ fn sort_by_item(ctx: &BuildPBContext, expr: &Expr, desc: bool) -> tipb::ByItem {
     let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
     sort_by_item_to_pb(&*eval_ctx, &EvalState::new(), &*client, expr, desc)
         .expect("SortByItemToPB of a pushed-down item")
+}
+
+impl PhysicalHashAgg {
+    /// ToPB implements PhysicalPlan ToPB interface.
+    // go: PhysicalHashAgg.ToPB L1 [M-CTX]
+    pub fn to_pb(
+        &self,
+        ctx: &BuildPBContext,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, Error> {
+        let client = ctx.get_client();
+        let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+        let group_by_exprs = expressions_to_pb_list(
+            &*eval_ctx,
+            &EvalState::new(),
+            &self.group_by_items,
+            &*client,
+        )?;
+        let mut agg_exec = tipb::Aggregation::default();
+        agg_exec.set_group_by(group_by_exprs.into());
+        // gogoproto non-nullable bool field: Go always marshals streamed = false.
+        agg_exec.set_streamed(false);
+        let push_down_ctx = get_push_down_ctx_from_build_pb_context(ctx);
+        for agg_func in &self.agg_funcs {
+            let agg = agg_func_to_pb_expr(&push_down_ctx, agg_func, store_type)?;
+            agg_exec.mut_agg_func().push(agg);
+        }
+        let mut executor_id = String::new();
+        if store_type == TiFlash {
+            agg_exec.set_child(self.children()[0].to_pb(ctx, store_type)?);
+            executor_id = self.explain_id(None);
+            // If p.tiflashPreAggMode is empty, means no need to consider preagg mode.
+            // For example it's the second stage of hashagg.
+            if !self.tiflash_pre_agg_mode.is_empty() {
+                let (pre_agg_mode_val, ok) =
+                    to_tipb_tiflash_pre_agg_mode(&self.tiflash_pre_agg_mode);
+                if !ok {
+                    return Err(errors::errorf(
+                        "unexpected tiflash pre agg mode: %v",
+                        &[Arg::from(self.tiflash_pre_agg_mode.clone())],
+                    ));
+                }
+                agg_exec.set_pre_agg_mode(pre_agg_mode_val);
+            }
+        }
+        let mut e = new_executor(ExecType::TypeAggregation, executor_id);
+        e.set_aggregation(agg_exec);
+        e.set_fine_grained_shuffle_stream_count(
+            self.base_agg
+                .sp
+                .base
+                .tiflash_fine_grained_shuffle_stream_count,
+        );
+        e.set_fine_grained_shuffle_batch_size(ctx.tiflash_fine_grained_shuffle_batch_size);
+        Ok(e)
+    }
+}
+
+impl PhysicalStreamAgg {
+    /// ToPB implements PhysicalPlan ToPB interface.
+    // go: PhysicalStreamAgg.ToPB L1 [M-CTX]
+    pub fn to_pb(
+        &self,
+        ctx: &BuildPBContext,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, Error> {
+        let client = ctx.get_client();
+        let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+        let push_down_ctx = get_push_down_ctx_from_build_pb_context(ctx);
+        let group_by_exprs = expressions_to_pb_list(
+            &*eval_ctx,
+            &EvalState::new(),
+            &self.group_by_items,
+            &*client,
+        )?;
+        let mut agg_exec = tipb::Aggregation::default();
+        agg_exec.set_group_by(group_by_exprs.into());
+        // gogoproto non-nullable bool field: Go always marshals streamed = false.
+        agg_exec.set_streamed(false);
+        for agg_func in &self.agg_funcs {
+            let agg = agg_func_to_pb_expr(&push_down_ctx, agg_func, store_type)?;
+            agg_exec.mut_agg_func().push(agg);
+        }
+        let mut executor_id = String::new();
+        if store_type == TiFlash {
+            agg_exec.set_child(self.children()[0].to_pb(ctx, store_type)?);
+            executor_id = self.explain_id(None);
+        }
+        let mut e = new_executor(ExecType::TypeStreamAgg, executor_id);
+        e.set_aggregation(agg_exec);
+        Ok(e)
+    }
 }
 
 impl PhysicalSelection {
