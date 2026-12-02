@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::Arc;
 
+use tidb_expression::aggregation::AggFuncDesc;
 use tidb_expression::expression::ExprRef;
 use tidb_expression::{Column, Expr, Schema};
 use tidb_parser::model::CIStr;
@@ -28,11 +29,13 @@ use tidb_types::field_name::NameSlice;
 use crate::PhysicalKind;
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
-    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection,
-    PhysicalSort, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    BasePhysicalAgg, PhysicalHashAgg, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
+    PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::plan_cache_utils::PlanCacheValue;
 use crate::core::point_get_plan::PointGetPlan;
+use crate::property::MPPPartitionColumn;
 use crate::util::ByItems;
 
 /// The reference counts in front of an `Arc`'s value.
@@ -333,11 +336,48 @@ impl HeapSizer {
                 self.schema(p.schema());
                 self.names(&x.names);
             }
+            PhysicalKind::HashAgg => {
+                let Some(x) = any.downcast_ref::<PhysicalHashAgg>() else {
+                    return; // a test double of the kind
+                };
+                self.base_agg(&x.base_agg);
+                self.bytes += x.tiflash_pre_agg_mode.capacity() as i64;
+            }
+            PhysicalKind::StreamAgg => {
+                let Some(x) = any.downcast_ref::<PhysicalStreamAgg>() else {
+                    return; // a test double of the kind
+                };
+                self.base_agg(&x.base_agg);
+            }
             // Not cacheable yet (instance_cacheable is false): never walked.
-            PhysicalKind::NominalSort
-            | PhysicalKind::Simple
-            | PhysicalKind::HashAgg
-            | PhysicalKind::StreamAgg => {}
+            PhysicalKind::NominalSort | PhysicalKind::Simple => {}
+        }
+    }
+
+    // glue: A3 spec §3.5
+    fn base_agg(&mut self, x: &BasePhysicalAgg) {
+        self.schema(x.sp.schema());
+        self.bytes += (x.agg_funcs.capacity() * size_of::<AggFuncDesc>()) as i64;
+        for f in &x.agg_funcs {
+            self.bytes += f.base.name.capacity() as i64;
+            self.exprs(&f.base.args);
+            if self.first(&f.base.ret_tp) {
+                self.bytes += size_of::<FieldType>() as i64 + ARC_HEADER;
+                self.field_type_heap(&f.base.ret_tp);
+            }
+            self.bytes += std::mem::size_of_val(f.order_by_items.as_slice()) as i64;
+            for item in &f.order_by_items {
+                self.expr(&item.expr);
+            }
+        }
+        self.exprs(&x.group_by_items);
+        self.bytes +=
+            (x.mpp_partition_cols.capacity() * size_of::<Arc<MPPPartitionColumn>>()) as i64;
+        for c in &x.mpp_partition_cols {
+            if self.first(c) {
+                self.bytes += size_of::<MPPPartitionColumn>() as i64 + ARC_HEADER;
+                self.column(&c.col);
+            }
         }
     }
 

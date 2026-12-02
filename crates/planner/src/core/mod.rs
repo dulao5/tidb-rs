@@ -29,6 +29,7 @@ pub mod plan_cache_rebuild;
 mod plan_cache_tests;
 pub mod plan_cache_utils;
 pub mod plan_cacheable_checker;
+pub mod plan_clone_utils;
 pub mod plan_cost_ver1;
 pub mod plan_cost_ver2;
 pub mod plan_to_pb;

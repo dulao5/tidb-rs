@@ -10,6 +10,7 @@
 //! - `hash_agg_parallel`: parallel `HashAggExec` across `(partial_con, final_con)` pairs (multiset
 //!   row comparison)
 //! - `runtime_stats`: `HashAggRuntimeStats` `String` / `Clone` / `Merge` / `Tp`
+//! - `build`: `ExecutorBuilder::build` -> `buildStreamAgg` / `buildHashAgg` over a physical plan
 //!
 //! `GOVEC_AGGEXEC_FILES` (comma-separated paths) replays these files instead of the
 //! committed one (other seeds, a fresh artifact).
@@ -32,6 +33,11 @@ use tidb_expression::schema::new_schema;
 use tidb_expression::{Column, Expr, ExprRef, Schema};
 use tidb_memory::tracker::new_tracker;
 use tidb_parser::types::FieldType;
+use tidb_planner::PhysicalPlanRef;
+use tidb_planner::base::PhysicalPlan;
+use tidb_planner::core::physical_plans::{
+    PhysicalHashAgg, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableScan,
+};
 use tidb_types::MyDecimal;
 use tidb_types::core_time::CoreTime;
 use tidb_types::enum_type::Enum;
@@ -756,6 +762,123 @@ fn run_runtime_stats(cfg: &Value) -> (Value, Option<Error>) {
     )
 }
 
+async fn run_build(cfg: &Value) -> (Value, Option<Error>) {
+    let fts: Vec<FieldType> = cfg["types"].as_array().unwrap().iter().map(ft_of).collect();
+    let out_fts: Vec<FieldType> = cfg["out"].as_array().unwrap().iter().map(ft_of).collect();
+    let sizes = cfg["sizes"].as_array().unwrap();
+    let max = sizes[1].as_i64().unwrap();
+
+    let mut sctx = MockSession::new(1);
+    let vars = &mut sctx.vars;
+    vars.init_chunk_size = sizes[0].as_i64().unwrap();
+    vars.max_chunk_size = max;
+    vars.enable_vectorized_expression = cfg["vec"].as_bool().unwrap();
+    let pcon = cfg["partial_con"].as_i64().unwrap();
+    let fcon = cfg["final_con"].as_i64().unwrap();
+    if pcon > 0 {
+        vars.set_hash_agg_partial_concurrency(pcon);
+    }
+    if fcon > 0 {
+        vars.set_hash_agg_final_concurrency(fcon);
+    }
+    vars.stmt_ctx_mut().mem_tracker = Some(new_tracker(-1, -1));
+    vars.stmt_ctx_mut().runtime_stats_coll = Some(RuntimeStatsColl::new(None));
+
+    let (aggs, group_by, batches) = parse_aggs_group_batches(cfg, &fts);
+    let child_schema = schema_of(&fts);
+    let out_schema = schema_of(&out_fts);
+    let child_plan: PhysicalPlanRef = if cfg["child_err"].as_bool().unwrap() {
+        let mut ts = PhysicalTableScan::default();
+        ts.sp.set_schema(Some(child_schema.clone()));
+        Arc::new(ts)
+    } else {
+        let mut dual = PhysicalTableDual::default();
+        dual.sp.set_schema(Some(child_schema.clone()));
+        dual.row_count = 0;
+        Arc::new(dual)
+    };
+
+    let plan: PhysicalPlanRef = match cfg["kind"].as_str().unwrap() {
+        "stream" => {
+            let mut sg = PhysicalStreamAgg::default();
+            sg.base_agg.agg_funcs = aggs;
+            sg.base_agg.group_by_items = group_by;
+            sg.base_agg.sp.set_schema(Some(out_schema));
+            sg.set_children(vec![child_plan]);
+            Arc::new(sg)
+        }
+        "hash" => {
+            let mut hg = PhysicalHashAgg::default();
+            hg.base_agg.agg_funcs = aggs;
+            hg.base_agg.group_by_items = group_by;
+            hg.base_agg.sp.set_schema(Some(out_schema));
+            hg.set_children(vec![child_plan]);
+            Arc::new(hg)
+        }
+        k => panic!("aggexec build: unknown kind {k}"),
+    };
+
+    let mut b = new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
+    let Some(mut e) = b.build(&mut sctx, Some(&plan)).await else {
+        return (json!({"built": false, "step": "build"}), b.err.take());
+    };
+    let src = Source {
+        base: new_base_executor_v2(
+            sctx.get_session_vars(),
+            &sctx.sql_killer(),
+            Some(child_schema),
+            1,
+            Vec::new(),
+        ),
+        batches,
+        ptr: 0,
+        nexts: 0,
+        err_at: cfg["err_at"].as_i64().unwrap(),
+    };
+    e.set_all_children(vec![Box::new(src)]);
+
+    let ctx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
+    if let Err(err) = e.open(&ctx).await {
+        return (
+            json!({"built": true, "rows": [], "step": "open"}),
+            Some(err),
+        );
+    }
+    let mut chk = exec::new_first_chunk(&*e);
+    let reqs = cfg["reqs"].as_array().unwrap();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut i = 0;
+    loop {
+        if let Some(r) = reqs.get(i).and_then(Value::as_i64)
+            && r > 0
+        {
+            chk.set_required_rows(r as isize, max as usize);
+        }
+        i += 1;
+        if let Err(err) = e.next(&ctx, &mut chk).await {
+            let _ = e.close().await;
+            return (
+                json!({"built": true, "rows": [], "step": "next"}),
+                Some(err),
+            );
+        }
+        if chk.num_rows() == 0 {
+            break;
+        }
+        if let Value::Array(chunk_rows) = encode_parallel(&chk, &out_fts) {
+            rows.extend(chunk_rows);
+        }
+    }
+    if let Err(err) = e.close().await {
+        return (
+            json!({"built": true, "rows": [], "step": "close"}),
+            Some(err),
+        );
+    }
+    rows.sort_by_key(row_sort_key);
+    (json!({"built": true, "rows": rows, "step": ""}), None)
+}
+
 /// Compares one record; Err(why) on a difference.
 async fn check(rec: &Value) -> Result<(), String> {
     let (out, err) = match rec["op"].as_str().unwrap() {
@@ -764,6 +887,7 @@ async fn check(rec: &Value) -> Result<(), String> {
         "hash_agg_unparallel" => run_hash_agg_unparallel(&rec["args"][0]).await,
         "hash_agg_parallel" => run_hash_agg_parallel(&rec["args"][0]).await,
         "runtime_stats" => run_runtime_stats(&rec["args"][0]),
+        "build" => run_build(&rec["args"][0]).await,
         other => panic!("unexpected aggexec op {other}"),
     };
     let got_err = err.map(|e| e.to_string());

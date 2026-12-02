@@ -31,6 +31,7 @@ use tidb_base::contextutil::{StaticWarnHandler, new_static_warn_handler};
 use tidb_base::gostd::time::utc;
 use tidb_base::kv::{TiFlash, TiKV};
 use tidb_base::mysql::SQLMode;
+use tidb_expression::aggregation::AggFuncDesc;
 use tidb_expression::{Column, Expr, ExprRef, Schema, new_schema};
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
@@ -44,9 +45,10 @@ use tidb_planner::core::access_object::{
 };
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
-    NominalSort, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalLocalIndexLookUp, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    NominalSort, PhysicalHashAgg, PhysicalIndexLookUpReader, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalLimit, PhysicalLocalIndexLookUp, PhysicalProjection,
+    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan,
+    PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -346,6 +348,19 @@ fn by(by: &[ByItems]) -> Value {
     Value::Array(by.iter().map(|b| idx(&b.expr)).collect())
 }
 
+fn agg_funcs(aggs: &[AggFuncDesc]) -> Value {
+    Value::Array(
+        aggs.iter()
+            .map(|a| {
+                json!({
+                    "args": idxs(&a.base.args),
+                    "ord": by(&a.order_by_items),
+                })
+            })
+            .collect(),
+    )
+}
+
 fn cols(s: &Schema) -> Value {
     Value::Array(s.columns.iter().map(|c| json!(c.index)).collect())
 }
@@ -534,6 +549,18 @@ fn dump(
             o.insert("cols".into(), cols(x.schema()));
             o.insert("part".into(), part(&x.partition_by));
             o.insert("prefix".into(), prefix(&x.prefix_col));
+            root_pb = true;
+        }
+        PhysicalKind::HashAgg => {
+            let x = any.downcast_ref::<PhysicalHashAgg>().unwrap();
+            o.insert("agg".into(), agg_funcs(&x.base_agg.agg_funcs));
+            o.insert("gby".into(), idxs(&x.base_agg.group_by_items));
+            root_pb = true;
+        }
+        PhysicalKind::StreamAgg => {
+            let x = any.downcast_ref::<PhysicalStreamAgg>().unwrap();
+            o.insert("agg".into(), agg_funcs(&x.base_agg.agg_funcs));
+            o.insert("gby".into(), idxs(&x.base_agg.group_by_items));
             root_pb = true;
         }
         _ => {
@@ -817,6 +844,18 @@ fn run_missing(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
                 cs.push(Arc::new(missing_col()));
                 x.sp.set_schema(Some(new_schema(cs)));
             }
+            PhysicalKind::HashAgg => any
+                .downcast_mut::<PhysicalHashAgg>()
+                .unwrap()
+                .base_agg
+                .group_by_items
+                .push(miss),
+            PhysicalKind::StreamAgg => any
+                .downcast_mut::<PhysicalStreamAgg>()
+                .unwrap()
+                .base_agg
+                .group_by_items
+                .push(miss),
             _ => return Ok(json!({"tp": tp, "skip": true})),
         }
         match p.resolve_indices(ctx) {
