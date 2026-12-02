@@ -165,17 +165,17 @@ impl BasePhysicalPlan {
 /// BuildPlanTrace implements Plan BuildPlanTrace interface.
 ///
 /// `p` is the operator (Go's `p.Self`, never nil here).
-// go: BasePhysicalPlan.BuildPlanTrace L1 [M-SELF]
-pub fn build_plan_trace(p: &dyn PhysicalPlan) -> PlanTrace {
+// go: BasePhysicalPlan.BuildPlanTrace L1 [M-SELF, M-CTX]
+pub fn build_plan_trace(p: &dyn PhysicalPlan, ctx: &PlanCtx<'_>) -> PlanTrace {
     let tp = p.tp().to_string();
-    let info = p.explain_info();
+    let info = p.explain_info(ctx);
 
     let mut plan_trace = PlanTrace::default();
     plan_trace.id = i64::from(p.id());
     plan_trace.tp = tp;
     plan_trace.explain_info = info;
     for child in p.children() {
-        plan_trace.children.push(child.build_plan_trace());
+        plan_trace.children.push(child.build_plan_trace(ctx));
     }
     plan_trace
 }
@@ -358,8 +358,8 @@ pub fn clone_plan(p: &dyn PhysicalPlan) -> Result<PhysicalPlanRef, Error> {
 /// AppendChildCandidate implements the base.PhysicalPlan.<15th> interface.
 ///
 /// Panics like Go (nil pointer dereference) when the tracer has no candidate for `p`.
-// go: BasePhysicalPlan.AppendChildCandidate L1 [M-SELF]
-pub fn append_child_candidate(p: &dyn PhysicalPlan, op: &PhysicalOptimizeOp) {
+// go: BasePhysicalPlan.AppendChildCandidate L1 [M-SELF, M-CTX]
+pub fn append_child_candidate(p: &dyn PhysicalPlan, ctx: &PlanCtx<'_>, op: &PhysicalOptimizeOp) {
     if p.children().is_empty() {
         return;
     }
@@ -368,13 +368,13 @@ pub fn append_child_candidate(p: &dyn PhysicalPlan, op: &PhysicalOptimizeOp) {
         let mut trace = PlanTrace::default();
         trace.tp = child.tp().to_string();
         trace.id = i64::from(child.id());
-        trace.explain_info = child.explain_info();
+        trace.explain_info = child.explain_info(ctx);
         let child_candidate = CandidatePlanTrace {
             plan_trace: Some(trace),
             ..Default::default()
         };
         op.append_candidate(child_candidate);
-        child.append_child_candidate(op);
+        child.append_child_candidate(ctx, op);
         children_id.push(i64::from(child.id()));
     }
     let tracer = op

@@ -40,6 +40,7 @@ pub mod distsql;
 pub mod exec;
 #[cfg(test)]
 mod executor_required_rows_test;
+pub mod explain;
 pub mod glue;
 #[cfg(test)]
 mod govec_aggexec_test;

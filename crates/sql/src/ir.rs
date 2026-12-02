@@ -460,6 +460,9 @@ pub fn lower_statement(stmt: &ast::Stmt, sql: &str) -> Result<Lowered, SqlError>
                 expr_invalid,
             })
         }
+        ast::Stmt::Explain(_) => {
+            return Err(unsupported("EXPLAIN statements (read-only prototype)"));
+        }
         ast::Stmt::Unported(n) => {
             return Err(unsupported(format!(
                 "{} statements (read-only prototype)",

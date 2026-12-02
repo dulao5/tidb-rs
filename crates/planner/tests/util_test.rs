@@ -359,23 +359,23 @@ fn inner(id: i32, children: Vec<PhysicalPlanRef>) -> PhysicalPlanRef {
 
 #[test]
 fn base_physical_plan_methods() {
-    let mut p = inner(3, vec![leaf(1), leaf(2)]);
-    // Schema() is the first child's.
-    assert_eq!(p.schema().columns[0].unique_id, 1);
-    assert_eq!(p.explain_info(), "");
-    assert_eq!(p.explain_id(None), "Selection_3");
-    assert_eq!(p.stats_count(), 2.5);
-    assert_eq!(p.get_est_row_count_for_display(), 2.5);
-    let trace = p.build_plan_trace();
-    assert_eq!(
-        (trace.id, trace.tp.as_str(), trace.children.len()),
-        (3, "Selection", 2)
-    );
-
     let mut vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(NoGlobals));
     let ctx = tidb_planner::PlanCtx::new(
         &mut vars,
         tidb_sessionctx::exprstatic::new_expr_context(Vec::new()),
+    );
+
+    let mut p = inner(3, vec![leaf(1), leaf(2)]);
+    // Schema() is the first child's.
+    assert_eq!(p.schema().columns[0].unique_id, 1);
+    assert_eq!(p.explain_info(&ctx), "");
+    assert_eq!(p.explain_id(None), "Selection_3");
+    assert_eq!(p.stats_count(), 2.5);
+    assert_eq!(p.get_est_row_count_for_display(), 2.5);
+    let trace = p.build_plan_trace(&ctx);
+    assert_eq!(
+        (trace.id, trace.tp.as_str(), trace.children.len()),
+        (3, "Selection", 2)
     );
 
     // ResolveIndices reaches every child, in place while the tree is owned.
@@ -440,7 +440,12 @@ fn append_child_candidate_records_children() {
         plan_trace: Some(root),
         ..Default::default()
     });
-    p.append_child_candidate(&op);
+    let mut vars = tidb_sessionctx::variable::session::SessionVars::new(Box::new(NoGlobals));
+    let ctx = tidb_planner::PlanCtx::new(
+        &mut vars,
+        tidb_sessionctx::exprstatic::new_expr_context(Vec::new()),
+    );
+    p.append_child_candidate(&ctx, &op);
     let t = tracer.lock();
     let cands = t.candidates.as_ref().unwrap();
     assert_eq!(cands.len(), 3);

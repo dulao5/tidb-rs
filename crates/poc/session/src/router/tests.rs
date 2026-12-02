@@ -2604,18 +2604,40 @@ fn ported_domain_only_with_the_new_stack_on() {
     assert!(NewStackMode::Strict.uses_ported_domain());
 }
 
-/// EXPLAIN never routes to the new stack until the new stack has an EXPLAIN (its own task):
-/// even with the optimizer driver ported and a new stack that would answer, `EXPLAIN` and
-/// `EXPLAIN ANALYZE` of a candidate SELECT never reach the new stack, in `fallback` and in
-/// `strict` mode (the new stack is not asked at all; the PoC owns them).
+/// Non-`ANALYZE` `EXPLAIN <SELECT>` routes to the new stack when the inner `SELECT` passes
+/// `ast_precheck`, while `EXPLAIN ANALYZE`, `EXPLAIN FOR CONNECTION`, and `DESC <table>` stay
+/// blocked from the new stack (`Reason::Kind`).
 #[test]
-fn explain_is_never_routed_to_the_new_stack() {
+fn explain_routing_unlocks_read_only_and_keeps_analyze_blocked() {
     for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        // Non-ANALYZE EXPLAIN (and DESC <SELECT>) of a candidate SELECT route to the new stack.
         for sql in [
             format!("EXPLAIN {POINT}"),
-            format!("EXPLAIN ANALYZE {POINT}"),
             format!("EXPLAIN FORMAT = 'brief' {POINT}"),
+            format!("EXPLAIN FORMAT = 'verbose' {POINT}"),
+            format!("EXPLAIN FORMAT = 'dot' {POINT}"),
             format!("DESC {POINT}"),
+        ] {
+            let mut p = poc();
+            let (mut r, script) = scripted(mode, &p);
+            script.lock().unwrap().answer = Some(Answer::Rows);
+            let res = block_on(r.query(&mut p, &sql));
+            assert!(res.is_ok(), "{mode:?} {sql}: {res:?}");
+            assert_eq!(
+                script.lock().unwrap().log.len(),
+                1,
+                "{mode:?} {sql}: {:?}",
+                script.lock().unwrap().log
+            );
+        }
+
+        // EXPLAIN ANALYZE, EXPLAIN FOR CONNECTION, and table DESC stay off the new stack.
+        for sql in [
+            format!("EXPLAIN ANALYZE {POINT}"),
+            format!("EXPLAIN ANALYZE FORMAT = 'brief' {POINT}"),
+            "EXPLAIN FOR CONNECTION 1".to_owned(),
+            "DESC sbtest1".to_owned(),
+            "EXPLAIN sbtest1".to_owned(),
         ] {
             let mut p = poc();
             let (mut r, script) = scripted(mode, &p);
@@ -2626,7 +2648,6 @@ fn explain_is_never_routed_to_the_new_stack() {
                 "{mode:?} {sql}: {:?}",
                 script.lock().unwrap().log
             );
-            // Whatever the PoC answers (or its parser rejects), the new session is untouched.
             assert_eq!(r.new.session().executed_stmts(), 0, "{mode:?} {sql}");
         }
     }

@@ -396,6 +396,8 @@ VS2-06b	D06.5	pkg/domain/domain.go	Domain.asyncLoadHistogram	30
 VS2-06b	D06.5	pkg/domain/domain.go	Domain.UpdateTableStatsLoop	87	
 VS2-06b	D06.5	pkg/domain/domain.go	Domain.LoadAndUpdateStatsLoop	7	
 VS2-06b	D06.5	pkg/domain/domain.go	Domain.StartLoadStatsSubWorkers	8	
+VS2-07	D00.3	pkg/util/texttree/texttree.go	Indent4Child	17	
+VS2-07	D00.3	pkg/util/texttree/texttree.go	PrettyIdentifier	28	
 VS2-07	D08.11	pkg/expression/aggregation/explain.go	ExplainAggFunc	54	
 VS2-07	D08.12	pkg/expression/explain.go	Column.ExplainNormalizedInfo	3	
 VS2-07	D08.12	pkg/expression/explain.go	Column.ExplainNormalizedInfo4InList	3	
@@ -427,6 +429,7 @@ VS2-07	D10.1	pkg/planner/core/common_plans.go	Explain.prepareOperatorInfoForJSON
 VS2-07	D10.1	pkg/planner/core/common_plans.go	Explain.getOperatorInfo	42	
 VS2-07	D10.1	pkg/planner/core/common_plans.go	Explain.prepareDotInfo	8	
 VS2-07	D10.1	pkg/planner/core/common_plans.go	Explain.prepareTaskDot	56	
+VS2-07	D10.1	pkg/planner/core/common_plans.go	JSONToString	12	
 VS2-07	D10.9	pkg/planner/core/flat_plan.go	OperatorLabel.String	15	
 VS2-07	D10.9	pkg/planner/core/flat_plan.go	FlattenPhysicalPlan	44	
 VS2-07	D10.9	pkg/planner/core/flat_plan.go	FlatPhysicalPlan.flattenSingle	23	
@@ -438,6 +441,9 @@ VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalIndexScan.OperatorInfo	55
 VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableScan.ExplainInfo	3	
 VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableScan.ExplainNormalizedInfo	3	
 VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableScan.OperatorInfo	108	
+VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableScan.TP	10	
+VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableScan.haveCorCol	8	
+VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableScan.isFullScan	17	
 VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableReader.ExplainInfo	9	
 VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableReader.ExplainNormalizedInfo	3	
 VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTableReader.OperatorInfo	3	
@@ -456,6 +462,8 @@ VS2-07	D10.9	pkg/planner/core/explain.go	basePhysicalAgg.explainInfo	34
 VS2-07	D10.9	pkg/planner/core/explain.go	basePhysicalAgg.ExplainNormalizedInfo	3	
 VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTopN.ExplainInfo	36	
 VS2-07	D10.9	pkg/planner/core/explain.go	PhysicalTopN.ExplainNormalizedInfo	17	
+VS2-07	D10.9	pkg/planner/core/explain.go	explainNormalizedByItems	14	
+VS2-07	D10.10	pkg/planner/util/explain_misc.go	ExplainByItems	14	
 VS2-07	D09.16	pkg/planner/core/planbuilder.go	PlanBuilder.buildExplain	26	
 VS2-07	D09.16	pkg/planner/core/planbuilder.go	PlanBuilder.buildExplainPlan	17	
 VS2-07	D12.12	pkg/executor/builder.go	executorBuilder.buildExplain	15	

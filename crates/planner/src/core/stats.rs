@@ -11,9 +11,10 @@
 //!   and `PossibleAccessPaths`; here both are `Vec<AccessPath>` (values). The statistics are
 //!   derived on `all_possible_access_paths` and `possible_access_paths` is rebuilt from it by
 //!   position ([`PathAliases`], spec §4.2), which gives the same paths as Go's pointers.
-//! - Recording `StmtCtx.GetUsedStatsInfo` inside `initStats` (read by `EXPLAIN` and slow
-//!   log) and wiring `load_table_stats` callers are tracked for VS2-07 (`UsedStatsInfo` itself
-//!   is carried on `StatementContext`).
+//! - `initStats` records `StmtCtx.GetUsedStatsInfo` (matching Go `pkg/planner/core/stats.go:525-534`)
+//!   so `EXPLAIN` (`stats:pseudo` / `stats:partial[...]`) and slow-log `Stats:` match Go.
+//!   Wiring `load_table_stats` into `build_index_usage_reporter` remains deferred until
+//!   `IndexUsageCollector` (`SHOW INDEX USAGE`) is ported.
 //! - When `PlanCtx.stats_handle` is `None`, `getStatsTable` returns the pseudo table, as Go
 //!   does before the handle is initialized.
 //! - `LogicalTableScan` / `LogicalIndexScan` exist only in the old cascades planner
@@ -696,9 +697,9 @@ pub(crate) fn get_tbl_info_for_used_stats_by_physical_id(
     (full_name, Some(tbl_info))
 }
 
-/// `initStats`. The record of the used statistics (`statsRecord.RecordUsedInfo`) is not
-/// carried (module doc).
-// go: initStats L2 (the used statistics record is not carried, spec §5)
+/// `initStats` initializes the table statistics of a `DataSource` and records used stats info
+/// on `StatementContext` for `EXPLAIN` and slow-log reporting.
+// go: initStats L1
 pub fn init_stats(
     ds: &mut DataSource,
     ctx: &PlanCtx<'_>,
@@ -736,7 +737,29 @@ pub fn init_stats(
         table_stats.stats_version = PseudoVersion;
     }
 
-    // statsRecord.RecordUsedInfo(...): tracked for VS2-07 (EXPLAIN / slow-log UsedStatsInfo wiring).
+    if let Some(stats_record) = ctx.vars.stmt_ctx().get_used_stats_info(true) {
+        let (name, tbl_info) =
+            get_tbl_info_for_used_stats_by_physical_id(ctx, ds.physical_table_id);
+        let hist_coll = table_stats.hist_coll.as_ref().expect("set above");
+        let col_and_idx_status: Option<Arc<dyn std::any::Any + Send + Sync>> = stats_tbl
+            .col_and_idx_existence_map
+            .as_ref()
+            .map(|m| Arc::clone(m) as Arc<dyn std::any::Any + Send + Sync>);
+        stats_record.record_used_info(
+            ds.physical_table_id,
+            Arc::new(std::sync::Mutex::new(
+                tidb_sessionctx::stmtctx::UsedStatsInfoForTable {
+                    name,
+                    tbl_info,
+                    version: table_stats.stats_version,
+                    realtime_count: hist_coll.realtime_count,
+                    modify_count: hist_coll.modify_count,
+                    col_and_idx_status,
+                    ..Default::default()
+                },
+            )),
+        );
+    }
 
     for col in &schema.columns {
         table_stats.col_ndvs.insert(

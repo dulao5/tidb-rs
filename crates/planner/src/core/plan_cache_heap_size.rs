@@ -350,7 +350,7 @@ impl HeapSizer {
                 self.base_agg(&x.base_agg);
             }
             // Not cacheable yet (instance_cacheable is false): never walked.
-            PhysicalKind::NominalSort | PhysicalKind::Simple => {}
+            PhysicalKind::NominalSort | PhysicalKind::Simple | PhysicalKind::Explain => {}
         }
     }
 

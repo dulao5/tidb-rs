@@ -6,8 +6,7 @@
 //! - `AggFuncs` are stored by value (`Vec<AggFuncDesc>`, matching D08.11 and D09.9).
 //! - Cascades-only methods (`Hash64`, `Equals`, `CopyAggHints`, `IsCompleteModeAgg`) are not
 //!   ported (`EXC.B`).
-//! - `ExplainInfo` (`blocked-by:D10.9`) and `ExtractFD` (`blocked-by:D09.14`) are temporary
-//!   boundary stubs.
+//! - `ExtractFD` (`blocked-by:D09.14`) is a temporary boundary stub.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -487,12 +486,31 @@ impl LogicalPlan for LogicalAggregation {
     }
 
     /// ExplainInfo implements base.Plan.<4th> interface.
-    // glue: stub of LogicalAggregation.ExplainInfo, blocked-by:D10.9 (SortedExplainExpressionList and ExplainAggFunc)
-    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> Result<String, Error> {
-        Err(blocked(
-            "D10.9",
-            "LogicalAggregation.ExplainInfo (SortedExplainExpressionList / ExplainAggFunc)",
-        ))
+    // go: LogicalAggregation.ExplainInfo L1 [M-CTX]
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> Result<String, Error> {
+        let ectx = ctx.eval_ctx();
+        let mut buffer = String::new();
+        if !self.group_by_items.is_empty() {
+            let group_by = tidb_expression::explain::sorted_explain_expression_list(
+                &*ectx,
+                &self.group_by_items,
+            );
+            buffer.push_str("group by:");
+            buffer.push_str(&String::from_utf8_lossy(&group_by));
+            buffer.push_str(", ");
+        }
+        if !self.agg_funcs.is_empty() {
+            buffer.push_str("funcs:");
+            for (i, agg) in self.agg_funcs.iter().enumerate() {
+                buffer.push_str(&tidb_expression::aggregation::explain_agg_func(
+                    &*ectx, agg, false,
+                ));
+                if i + 1 < self.agg_funcs.len() {
+                    buffer.push_str(", ");
+                }
+            }
+        }
+        Ok(buffer)
     }
 
     /// ReplaceExprColumns implements base.Plan.<5th> interface.

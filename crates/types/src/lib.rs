@@ -17,6 +17,7 @@ pub mod datum_eval;
 pub mod enum_type;
 pub mod errors;
 pub mod etc;
+pub mod explain_format;
 pub mod field_name;
 pub mod field_type;
 pub mod field_type_builder;

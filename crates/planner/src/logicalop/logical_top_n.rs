@@ -216,7 +216,7 @@ impl LogicalPlan for LogicalTopN {
         if !self.get_partition_by().is_empty() && !self.by_items.is_empty() {
             buffer.push_str("order by ");
         }
-        explain_by_items(&*ectx, &mut buffer, &self.by_items)?;
+        explain_by_items(&*ectx, &mut buffer, &self.by_items);
         buffer.push_str(&format!(", offset:{}, count:{}", self.offset, self.count));
         Ok(buffer)
     }

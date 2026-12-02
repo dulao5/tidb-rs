@@ -1405,6 +1405,20 @@ act("KillStmt", "KillOrKillTiDB query NUM",
 act("KillStmt", "KillOrKillTiDB BuiltinFunction",
     "Stmt::Kill(Box::new(KillStmt { tidb_extension: $1, expr: Some($2), ..Default::default() }))")
 
+# --- ExplainStmt ---------------------------------------------------------------------------------
+act("ExplainStmt", "ExplainSym ExplainableStmt",
+    'Stmt::Explain(Box::new(ExplainStmt { stmt: $2, format: "row".to_owned(), analyze: false }))')
+act("ExplainStmt", "ExplainSym format eq stringLit ExplainableStmt",
+    "Stmt::Explain(Box::new(ExplainStmt { stmt: $5, format: tok_text($lexer, &$4), analyze: false }))")
+act("ExplainStmt", "ExplainSym format eq ExplainFormatType ExplainableStmt",
+    "Stmt::Explain(Box::new(ExplainStmt { stmt: $5, format: $4, analyze: false }))")
+act("ExplainStmt", "ExplainSym analyze ExplainableStmt",
+    'Stmt::Explain(Box::new(ExplainStmt { stmt: $3, format: "row".to_owned(), analyze: true }))')
+act("ExplainStmt", "ExplainSym analyze format eq ExplainFormatType ExplainableStmt",
+    "Stmt::Explain(Box::new(ExplainStmt { stmt: $6, format: $5, analyze: true }))")
+act("ExplainStmt", "ExplainSym analyze format eq stringLit ExplainableStmt",
+    "Stmt::Explain(Box::new(ExplainStmt { stmt: $6, format: tok_text($lexer, &$5), analyze: true }))")
+
 ACTIONS = A
 
 PROGRAMS = r'''

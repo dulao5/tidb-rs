@@ -665,6 +665,15 @@ fn get_stmt_label(node: &Stmt) -> Result<String, Error> {
     match node {
         Stmt::Select(_) => Ok("Select".to_owned()),
         Stmt::Kill(_) => Ok("Kill".to_owned()),
+        Stmt::Explain(e) => {
+            if matches!(e.stmt, Stmt::Show(_)) {
+                Ok("DescTable".to_owned())
+            } else if e.analyze {
+                Ok("ExplainAnalyzeSQL".to_owned())
+            } else {
+                Ok("ExplainSQL".to_owned())
+            }
+        }
         _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
     }
 }

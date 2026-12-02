@@ -1983,6 +1983,11 @@ fn convert_to_index_scan(
             stats_version: ds.table_stats.as_ref().expect("initStats").stats_version,
             ..Default::default()
         })));
+        if let Some(used_stats) = ctx.vars.stmt_ctx().get_used_stats_info(false)
+            && let Some(used_info) = used_stats.get_used_info(ts.physical_table_id)
+        {
+            ts.used_stats_info = Some(used_info);
+        }
         cop.index_look_up_push_down_by = path.index_look_up_push_down_by;
         Some(ts)
     } else {
@@ -2405,7 +2410,11 @@ fn get_original_physical_index_scan(
     } else {
         is.set_stats(Some(table_stats.scale_by_expect_cnt(row_count)));
     }
-    // usedStats := ...GetUsedStatsInfo(false): not carried.
+    if let Some(used_stats) = ctx.vars.stmt_ctx().get_used_stats_info(false)
+        && let Some(used_info) = used_stats.get_used_info(is.physical_table_id)
+    {
+        is.used_stats_info = Some(used_info);
+    }
     if prop.need_keep_order() {
         is.desc = prop.get_sort_desc_for_keep_order();
         is.keep_order = true;
@@ -2977,7 +2986,11 @@ fn get_original_physical_table_scan(
     // we still need to assume values are uniformly distributed. For simplicity, we use uniform-assumption
     // for all columns now, as we do in `deriveStatsByFilter`.
     ts.set_stats(Some(table_stats.scale_by_expect_cnt(row_count)));
-    // usedStats := ...GetUsedStatsInfo(false): not carried.
+    if let Some(used_stats) = ctx.vars.stmt_ctx().get_used_stats_info(false)
+        && let Some(used_info) = used_stats.get_used_info(ts.physical_table_id)
+    {
+        ts.used_stats_info = Some(used_info);
+    }
     if is_match_prop && prop.vector_prop.vector_helper.is_none() {
         ts.desc = prop.sort_items[0].desc;
         ts.keep_order = true;

@@ -52,7 +52,7 @@ use tidb_model::{
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::planctx::BuildPBContext;
 use tidb_sessionctx::ranger::Range;
-use tidb_sessionctx::stmtctx::StatementContext;
+use tidb_sessionctx::stmtctx::{StatementContext, UsedStatsInfoForTable};
 use tidb_statistics::HistColl;
 use tidb_types::context::Context as TypeContext;
 use tidb_types::field_name::NameSlice;
@@ -366,32 +366,39 @@ impl PhysicalPlan for PhysicalTableReader {
     }
 
     /// BuildPlanTrace implements op.PhysicalPlan interface.
-    // go: PhysicalTableReader.BuildPlanTrace L1 [M-SELF]
-    fn build_plan_trace(&self) -> PlanTrace {
-        let mut rp = base_physical_plan::build_plan_trace(self);
+    // go: PhysicalTableReader.BuildPlanTrace L1 [M-SELF, M-CTX]
+    fn build_plan_trace(&self, ctx: &PlanCtx<'_>) -> PlanTrace {
+        let mut rp = base_physical_plan::build_plan_trace(self, ctx);
         if let Some(table_plan) = &self.table_plan {
-            rp.children.push(table_plan.build_plan_trace());
+            rp.children.push(table_plan.build_plan_trace(ctx));
         }
         rp
     }
 
     /// AppendChildCandidate implements PhysicalPlan interface.
-    // go: PhysicalTableReader.AppendChildCandidate L1 [M-SELF]
-    fn append_child_candidate(&self, op: &PhysicalOptimizeOp) {
-        base_physical_plan::append_child_candidate(self, op);
+    // go: PhysicalTableReader.AppendChildCandidate L1 [M-SELF, M-CTX]
+    fn append_child_candidate(&self, ctx: &PlanCtx<'_>, op: &PhysicalOptimizeOp) {
+        base_physical_plan::append_child_candidate(self, ctx, op);
         append_child_candidate(
             self,
             self.table_plan
                 .as_deref()
                 .expect("runtime error: invalid memory address or nil pointer dereference"),
+            ctx,
             op,
         );
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalTableReader.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalTableReader.ExplainInfo")
+    // glue: dispatch (Go PhysicalTableReader.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::table_reader_explain_info(self, ctx)
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalTableReader.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::table_reader_explain_normalized_info(self)
     }
 }
 
@@ -558,34 +565,34 @@ impl PhysicalPlan for PhysicalIndexReader {
     }
 
     /// BuildPlanTrace implements op.PhysicalPlan interface.
-    // go: PhysicalIndexReader.BuildPlanTrace L1 [M-SELF]
-    fn build_plan_trace(&self) -> PlanTrace {
-        let mut rp = base_physical_plan::build_plan_trace(self);
+    // go: PhysicalIndexReader.BuildPlanTrace L1 [M-SELF, M-CTX]
+    fn build_plan_trace(&self, ctx: &PlanCtx<'_>) -> PlanTrace {
+        let mut rp = base_physical_plan::build_plan_trace(self, ctx);
         if let Some(index_plan) = &self.index_plan {
-            rp.children.push(index_plan.build_plan_trace());
+            rp.children.push(index_plan.build_plan_trace(ctx));
         }
         rp
     }
 
     /// AppendChildCandidate implements PhysicalPlan interface.
-    // go: PhysicalIndexReader.AppendChildCandidate L1 [M-SELF]
-    fn append_child_candidate(&self, op: &PhysicalOptimizeOp) {
-        base_physical_plan::append_child_candidate(self, op);
+    // go: PhysicalIndexReader.AppendChildCandidate L1 [M-SELF, M-CTX]
+    fn append_child_candidate(&self, ctx: &PlanCtx<'_>, op: &PhysicalOptimizeOp) {
+        base_physical_plan::append_child_candidate(self, ctx, op);
         if let Some(index_plan) = &self.index_plan {
-            append_child_candidate(self, index_plan.as_ref(), op);
+            append_child_candidate(self, index_plan.as_ref(), ctx, op);
         }
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalIndexReader.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalIndexReader.ExplainInfo")
+    // glue: dispatch (Go PhysicalIndexReader.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_reader_explain_info(self, ctx)
     }
 
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalIndexReader.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_normalized_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalIndexReader.ExplainNormalizedInfo")
+    // glue: dispatch (Go PhysicalIndexReader.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_reader_explain_normalized_info(self)
     }
 }
 
@@ -901,34 +908,34 @@ impl PhysicalPlan for PhysicalIndexLookUpReader {
     }
 
     /// BuildPlanTrace implements op.PhysicalPlan interface.
-    // go: PhysicalIndexLookUpReader.BuildPlanTrace L1 [M-SELF]
-    fn build_plan_trace(&self) -> PlanTrace {
-        let mut rp = base_physical_plan::build_plan_trace(self);
+    // go: PhysicalIndexLookUpReader.BuildPlanTrace L1 [M-SELF, M-CTX]
+    fn build_plan_trace(&self, ctx: &PlanCtx<'_>) -> PlanTrace {
+        let mut rp = base_physical_plan::build_plan_trace(self, ctx);
         if let Some(index_plan) = &self.index_plan {
-            rp.children.push(index_plan.build_plan_trace());
+            rp.children.push(index_plan.build_plan_trace(ctx));
         }
         if let Some(table_plan) = &self.table_plan {
-            rp.children.push(table_plan.build_plan_trace());
+            rp.children.push(table_plan.build_plan_trace(ctx));
         }
         rp
     }
 
     /// AppendChildCandidate implements PhysicalPlan interface.
-    // go: PhysicalIndexLookUpReader.AppendChildCandidate L1 [M-SELF]
-    fn append_child_candidate(&self, op: &PhysicalOptimizeOp) {
-        base_physical_plan::append_child_candidate(self, op);
+    // go: PhysicalIndexLookUpReader.AppendChildCandidate L1 [M-SELF, M-CTX]
+    fn append_child_candidate(&self, ctx: &PlanCtx<'_>, op: &PhysicalOptimizeOp) {
+        base_physical_plan::append_child_candidate(self, ctx, op);
         if let Some(index_plan) = &self.index_plan {
-            append_child_candidate(self, index_plan.as_ref(), op);
+            append_child_candidate(self, index_plan.as_ref(), ctx, op);
         }
         if let Some(table_plan) = &self.table_plan {
-            append_child_candidate(self, table_plan.as_ref(), op);
+            append_child_candidate(self, table_plan.as_ref(), ctx, op);
         }
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalIndexLookUpReader.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalIndexLookUpReader.ExplainInfo")
+    // glue: dispatch (Go PhysicalIndexLookUpReader.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_look_up_reader_explain_info(self)
     }
 }
 
@@ -986,7 +993,7 @@ impl PhysicalPlan for PhysicalLocalIndexLookUp {
 
     /// ExplainInfo implements PhysicalPlan ExplainInfo interface.
     // go: PhysicalLocalIndexLookUp.ExplainInfo L1
-    fn explain_info(&self) -> String {
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
         let offsets = self
             .index_handle_offsets
             .iter()
@@ -1109,7 +1116,8 @@ pub struct PhysicalIndexScan {
     /// prop.
     pub prop: Option<Arc<PhysicalProperty>>,
 
-    // usedStatsInfo is not carried, see the module doc.
+    /// usedStatsInfo records stats status of this physical table.
+    pub used_stats_info: Option<Arc<std::sync::Mutex<UsedStatsInfoForTable>>>,
     /// For GroupedRanges and GroupByColIdxs, please see comments in struct AccessPath.
     pub grouped_ranges: Vec<Vec<Range>>,
     /// GroupByColIdxs.
@@ -1245,15 +1253,15 @@ impl PhysicalPlan for PhysicalIndexScan {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalIndexScan.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalIndexScan.ExplainInfo")
+    // glue: dispatch (Go PhysicalIndexScan.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_scan_explain_info(self, ctx)
     }
 
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalIndexScan.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_normalized_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalIndexScan.ExplainNormalizedInfo")
+    // glue: dispatch (Go PhysicalIndexScan.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_scan_explain_normalized_info(self, ctx)
     }
 }
 
@@ -1381,8 +1389,9 @@ pub struct PhysicalTableScan {
     /// it's for indexMerge's tableScan only.
     pub const_cols_by_cond: Vec<bool>,
 
-    // usedStatsInfo, runtimeFilterList, maxWaitTimeMs and AnnIndexExtra are not carried, see
-    // the module doc.
+    /// usedStatsInfo records stats status of this physical table.
+    pub used_stats_info: Option<Arc<std::sync::Mutex<UsedStatsInfoForTable>>>,
+    // runtimeFilterList, maxWaitTimeMs and AnnIndexExtra are not carried, see the module doc.
     /// For GroupedRanges and GroupByColIdxs, please see comments in struct AccessPath.
     pub grouped_ranges: Vec<Vec<Range>>,
     /// GroupByColIdxs.
@@ -1543,15 +1552,15 @@ impl PhysicalPlan for PhysicalTableScan {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalTableScan.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalTableScan.ExplainInfo")
+    // glue: dispatch (Go PhysicalTableScan.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::table_scan_explain_info(self, ctx)
     }
 
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalTableScan.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_normalized_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalTableScan.ExplainNormalizedInfo")
+    // glue: dispatch (Go PhysicalTableScan.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::table_scan_explain_normalized_info(self, ctx)
     }
 }
 
@@ -1715,15 +1724,15 @@ impl PhysicalPlan for PhysicalProjection {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalProjection.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalProjection.ExplainInfo")
+    // glue: dispatch (Go PhysicalProjection.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::projection_explain_info(self, ctx)
     }
 
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalProjection.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_normalized_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalProjection.ExplainNormalizedInfo")
+    // glue: dispatch (Go PhysicalProjection.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::projection_explain_normalized_info(self)
     }
 }
 
@@ -1835,15 +1844,15 @@ impl PhysicalPlan for PhysicalTopN {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalTopN.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalTopN.ExplainInfo")
+    // glue: dispatch (Go PhysicalTopN.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::top_n_explain_info(self, ctx)
     }
 
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalTopN.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_normalized_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalTopN.ExplainNormalizedInfo")
+    // glue: dispatch (Go PhysicalTopN.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::top_n_explain_normalized_info(self, ctx)
     }
 }
 
@@ -1916,9 +1925,9 @@ impl PhysicalPlan for PhysicalLimit {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalLimit.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalLimit.ExplainInfo")
+    // glue: dispatch (Go PhysicalLimit.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::limit_explain_info(self, ctx)
     }
 }
 
@@ -2177,15 +2186,15 @@ impl PhysicalPlan for PhysicalHashAgg {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go basePhysicalAgg.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("basePhysicalAgg.ExplainInfo")
+    // glue: dispatch (Go basePhysicalAgg.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::base_physical_agg_explain_info(&self.base_agg, ctx)
     }
 
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: dispatch (Go basePhysicalAgg.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_normalized_info(&self) -> String {
-        crate::core::explain::explain_stub("basePhysicalAgg.ExplainNormalizedInfo")
+    // glue: dispatch (Go basePhysicalAgg.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::base_physical_agg_explain_normalized_info(&self.base_agg, ctx)
     }
 }
 
@@ -2310,15 +2319,15 @@ impl PhysicalPlan for PhysicalStreamAgg {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go basePhysicalAgg.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("basePhysicalAgg.ExplainInfo")
+    // glue: dispatch (Go basePhysicalAgg.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::base_physical_agg_explain_info(&self.base_agg, ctx)
     }
 
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: dispatch (Go basePhysicalAgg.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_normalized_info(&self) -> String {
-        crate::core::explain::explain_stub("basePhysicalAgg.ExplainNormalizedInfo")
+    // glue: dispatch (Go basePhysicalAgg.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::base_physical_agg_explain_normalized_info(&self.base_agg, ctx)
     }
 }
 
@@ -2407,9 +2416,9 @@ impl PhysicalPlan for PhysicalSort {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalSort.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalSort.ExplainInfo")
+    // glue: dispatch (Go PhysicalSort.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::sort_explain_info(self, ctx)
     }
 }
 
@@ -2540,15 +2549,15 @@ impl PhysicalPlan for PhysicalSelection {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalSelection.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalSelection.ExplainInfo")
+    // glue: dispatch (Go PhysicalSelection.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::selection_explain_info(self, ctx)
     }
 
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalSelection.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_normalized_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalSelection.ExplainNormalizedInfo")
+    // glue: dispatch (Go PhysicalSelection.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::selection_explain_normalized_info(self)
     }
 }
 
@@ -2602,9 +2611,9 @@ impl PhysicalPlan for PhysicalTableDual {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: dispatch (Go PhysicalTableDual.ExplainInfo, explain.go: a boundary stub of block D10.9)
-    fn explain_info(&self) -> String {
-        crate::core::explain::explain_stub("PhysicalTableDual.ExplainInfo")
+    // glue: dispatch (Go PhysicalTableDual.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::table_dual_explain_info(self)
     }
 }
 
@@ -2711,23 +2720,24 @@ pub fn safe_clone(v: &dyn PhysicalPlan) -> Result<PhysicalPlanRef, Error> {
 /// `appendChildCandidate`.
 ///
 /// Panics like Go (nil pointer dereference) when the tracer has no candidate for `origin`.
-// go: appendChildCandidate L1
+// go: appendChildCandidate L1 [M-CTX]
 pub fn append_child_candidate(
     origin: &dyn PhysicalPlan,
     pp: &dyn PhysicalPlan,
+    ctx: &PlanCtx<'_>,
     op: &PhysicalOptimizeOp,
 ) {
     let mut trace = PlanTrace::default();
     trace.id = i64::from(pp.id());
     trace.tp = pp.tp().to_string();
-    trace.explain_info = pp.explain_info();
+    trace.explain_info = pp.explain_info(ctx);
     // TODO: trace the cost
     let candidate = CandidatePlanTrace {
         plan_trace: Some(trace),
         ..Default::default()
     };
     op.append_candidate(candidate);
-    pp.append_child_candidate(op);
+    pp.append_child_candidate(ctx, op);
     let tracer = op
         .get_tracer()
         .expect("runtime error: invalid memory address or nil pointer dereference");

@@ -370,12 +370,17 @@ impl LogicalPlan for LogicalProjection {
     }
 
     /// ExplainInfo implements Plan interface.
-    // go: LogicalProjection.ExplainInfo L2 (expression.ExplainExpressionList is blocked-by:D10.9)
-    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> Result<String, Error> {
-        Err(blocked(
-            "D10.9",
-            "the EXPLAIN text of an expression list (ExplainExpressionList)",
-        ))
+    // go: LogicalProjection.ExplainInfo L1 [M-CTX]
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> Result<String, Error> {
+        let e_ctx = ctx.eval_ctx();
+        let enable_redact_log = &ctx.vars.enable_redact_log;
+        let out = tidb_expression::explain::explain_expression_list(
+            &*e_ctx,
+            &self.exprs,
+            self.schema(&ctx.arena),
+            enable_redact_log,
+        );
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// ReplaceExprColumns implements base.LogicalPlan interface.

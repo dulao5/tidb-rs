@@ -12,6 +12,7 @@ COUNT\(\*\) on a table without a NOT NULL column
 DISTINCT in aggregate functions
 DISTINCT together with GROUP BY
 EXECUTE statements \(read\-only prototype\)
+EXPLAIN statements \(read\-only prototype\)
 GROUP BY \.\.\. ASC/DESC
 GROUP BY \.\.\. DESC
 GROUP BY \.\.\. WITH ROLLUP

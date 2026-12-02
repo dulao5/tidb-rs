@@ -70,6 +70,7 @@ use crate::distsql::{
     IndexLookUpExecutor, IndexReaderExecutor, get_physical_plan_ids,
     new_index_look_up_executor_context, new_index_reader_executor_context,
 };
+use crate::explain::ExplainExec;
 use crate::glue::{InfoSchemaRef, Plan, SessionContext};
 use crate::internal::builder::builder_utils::{
     construct_dag_req, construct_dag_req_for_un_nature_order_plans,
@@ -85,7 +86,7 @@ use crate::table_reader::{
     KvRangeBuilder, SelectResultHook, TableReaderExecutor, TableResultHandler,
     new_table_reader_executor_context, table_reader_schema,
 };
-use tidb_planner::core::common_plans::Simple;
+use tidb_planner::core::common_plans::{Explain, Simple};
 use tidb_planner::core::physical_plans::{
     PhysicalHashAgg, PhysicalSort, PhysicalStreamAgg, PhysicalTopN,
 };
@@ -304,6 +305,11 @@ impl ExecutorBuilder {
                     return self.build_simple(sctx, v);
                 }
             }
+            PhysicalKind::Explain => {
+                if let Some(v) = v.as_any().downcast_ref::<Explain>() {
+                    return self.build_explain(sctx, v);
+                }
+            }
             _ => {}
         }
         // glue: stub, blocked-by:D12.1, D12.0 (the buildXxx of each executor)
@@ -315,7 +321,8 @@ impl ExecutorBuilder {
             | PhysicalKind::Selection
             | PhysicalKind::Projection
             | PhysicalKind::TableDual
-            | PhysicalKind::Simple => {
+            | PhysicalKind::Simple
+            | PhysicalKind::Explain => {
                 self.err = Some(Error::plain(format!(
                     "a {:?} plan of another plan type",
                     v.kind()
@@ -407,6 +414,32 @@ impl ExecutorBuilder {
             vars.connection_id,
             source_addr,
         )))
+    }
+
+    /// buildExplain builds an explain executor.
+    // go: executorBuilder.buildExplain L2 (non-ANALYZE only; renders Explain rows up front via Explain.RenderResult so ExplainExec does not hold SessionContext or mutate shared plans)
+    fn build_explain(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &Explain,
+    ) -> Option<Box<dyn Executor>> {
+        let killer = sctx.sql_killer();
+        let parts = sctx.get_plan_ctx();
+        let vars = sctx.get_session_vars_mut();
+        let base = new_base_executor(
+            vars,
+            &killer,
+            Some(v.schema().clone()),
+            v.id() as isize,
+            Vec::new(),
+        );
+        let plan_ctx = parts.plan_ctx(vars);
+        let rendered = v.render_result(&plan_ctx);
+        if v.analyze {
+            self.err = rendered.err();
+            return None;
+        }
+        Some(Box::new(ExplainExec::new(base, v.clone(), None, rendered)))
     }
 
     // go: executorBuilder.buildLimit L1 [M-INT]

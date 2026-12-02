@@ -29,11 +29,14 @@ use tidb_base::kv;
 use tidb_base::mysql::SQLMode;
 use tidb_parser::ast::{ExecuteStmt, SelectLockType, SelectStmt, SetOprNode, Stmt};
 use tidb_parser::model::CIStr;
+use tidb_sessionctx::variable::names::TiDBDisableTxnAutoRetry;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::tidb_vars::{
     EnableResourceControl, RestrictedReadOnly, VarTiDBSuperReadOnly,
 };
 use tidb_sessionctx::variable::variable::get_sys_var;
+use tidb_sessionctx::variable::varsutil::tidb_opt_on;
+use tidb_types::explain_format::ExplainFormatPlanCache;
 use tidb_types::field_name::NameSlice;
 
 use crate::base::PhysicalPlan;
@@ -81,12 +84,13 @@ pub fn is_read_only(node: &Stmt, vars: &SessionVars) -> Result<bool, Error> {
 }
 
 /// `ast.IsReadOnly` of the parser for the statements of the Rust AST: SELECT (with the
-/// `readOnlyChecker` walk), set operations and SHOW are Go's arms; EXPLAIN, DO and ADMIN are
+/// `readOnlyChecker` walk), EXPLAIN, set operations and SHOW are Go's arms; DO and ADMIN are
 /// not in the Rust AST (D02.2), the other statements take Go's `default: return false`.
-// go: pkg/parser/ast/util.go IsReadOnly L2 (EXPLAIN / DO / ADMIN are not in the Rust AST)
+// go: pkg/parser/ast/util.go IsReadOnly L2 (DO / ADMIN are not in the Rust AST)
 pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
     match node {
         Stmt::Select(st) => select_is_read_only(st),
+        Stmt::Explain(st) => Ok(!st.analyze || ast_is_read_only(&st.stmt)?),
         Stmt::Show(_) => Ok(true),
         Stmt::SetOpr(st) => {
             for sel in &st.select_list.selects {
@@ -186,10 +190,33 @@ impl Visit for ReadOnlyChecker {
     }
 }
 
-/// `getPlanFromNonPreparedPlanCache`: the non-prepared plan cache
-/// (`tidb_enable_non_prepared_plan_cache`, off by default) is the plan-cache exception A3.
+/// `getPlanFromNonPreparedPlanCache`: ports Go's `pkg/planner/optimize.go:72-84` early-return
+/// bypass guards (`isExplain`, `in_explain_stmt && explain_format != ExplainFormatPlanCache`,
+/// `in_prepared_plan_building`, trace flags, `in_restricted_sql`, `!disable_txn_auto_retry`,
+/// `in_multi_stmts`). When none of those skip the non-prepared plan cache
+/// (`tidb_enable_non_prepared_plan_cache`, off by default), the cache lookup itself stays a
+/// boundary stub (`blocked-by:D13.1`, plan-cache exception A3).
 // glue: stub of getPlanFromNonPreparedPlanCache, blocked-by:D13.1 (the non-prepared plan cache is the plan-cache exception A3)
-fn get_plan_from_non_prepared_plan_cache() -> Result<(), Error> {
+fn get_plan_from_non_prepared_plan_cache(ctx: &PlanCtx<'_>, stmt: &Stmt) -> Result<(), Error> {
+    let stmt_ctx = ctx.vars.stmt_ctx();
+    let is_explain = matches!(stmt, Stmt::Explain(_));
+    let disable_txn_auto_retry = match ctx.vars.get_system_var(TiDBDisableTxnAutoRetry) {
+        (val, true) => tidb_opt_on(&val),
+        (_, false) => true,
+    };
+    if !ctx.vars.enable_non_prepared_plan_cache // disabled
+        || stmt_ctx.in_prepared_plan_building // already in cached plan rebuilding phase
+        || stmt_ctx.enable_optimizer_ce_trace
+        || stmt_ctx.enable_optimize_trace // in trace
+        || stmt_ctx.in_restricted_sql // is internal SQL
+        || is_explain // explain external
+        || !disable_txn_auto_retry // txn-auto-retry
+        || ctx.vars.in_multi_stmts // in multi-stmt
+        || (stmt_ctx.in_explain_stmt && stmt_ctx.explain_format != ExplainFormatPlanCache)
+    // in explain internal
+    {
+        return Ok(());
+    }
     Err(blocked(
         "D13.1",
         "the non-prepared plan cache (getPlanFromNonPreparedPlanCache)",
@@ -375,7 +402,7 @@ fn optimize_stmt_plan(
     // try to get Plan from the NonPrepared Plan Cache
     if ctx.vars.enable_non_prepared_plan_cache && is_stmt_node && !use_binding {
         // TODO: support binding
-        get_plan_from_non_prepared_plan_cache()?;
+        get_plan_from_non_prepared_plan_cache(ctx, node.node)?;
     }
 
     // useBinding is false (see above): the binding loop does not run; bestPlanFromBind
@@ -452,7 +479,7 @@ pub fn save_logical_plan_build_ctx() -> Result<(), Error> {
 // go: buildAndOptimizeLogicalPlanRound L2 (Build returns only logical plans; cascades is blocked-by:D09.17; the builder takes the node's text)
 fn build_and_optimize_logical_plan_round(
     ctx: &mut PlanCtx<'_>,
-    node: &NodeW<'_>,
+    node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
     hint_processor: &Arc<QBHintHandler>,
     checked: &mut bool,
@@ -501,11 +528,27 @@ fn check_build_privileges_and_mode(
 // go-part: buildAndOptimizeLogicalPlanRound (after Init) L2 (see build_and_optimize_logical_plan_round)
 fn build_and_optimize_with_builder<'ast>(
     ctx: &mut PlanCtx<'_>,
-    node: &'ast NodeW<'_>,
+    node: &'ast mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
     builder: &mut PlanBuilder<'ast>,
     checked: &mut bool,
 ) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
+    if matches!(*node.node, Stmt::Explain(_)) {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let explain_plan = {
+            let Stmt::Explain(ref mut explain) = *node.node else {
+                unreachable!()
+            };
+            builder.build_explain(ctx, explain, is)?
+        };
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = explain_plan.output_names();
+        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0));
+    }
     if let Stmt::Kill(ref raw) = *node.node {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
@@ -874,5 +917,77 @@ mod kill_privilege_tests {
         run_kill_plan("KILL CONNECTION_ID()", "alice", &handle, Arc::clone(&sm)).unwrap();
         run_kill_plan("KILL CONNECTION_ID(1)", "alice", &handle, Arc::clone(&sm)).unwrap();
         run_kill_plan("KILL 99999", "alice", &handle, sm).unwrap();
+    }
+
+    #[test]
+    fn explain_bypasses_non_prepared_plan_cache_except_plan_cache_format() {
+        let run = |sql: &str, vars: &mut SessionVars| -> Result<OptimizedPlan, Error> {
+            let mut stmt = parse(sql, &ParseOptions::default())
+                .unwrap()
+                .stmts
+                .remove(0);
+            // Mirror ResetContextOfStmt (crates/executor/src/select.rs:744-755), which runs
+            // before planner::optimize_stmt in real execution.
+            if let Stmt::Explain(explain) = &stmt {
+                let sc = vars.stmt_ctx_mut();
+                sc.in_explain_stmt = true;
+                sc.explain_format = explain.format.clone();
+            }
+            let ev = es::new_eval_context(vec![]);
+            let expr_ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+            let mut ctx = PlanCtx::new(vars, expr_ctx);
+            let mut node = crate::core::resolve::new_node_w(&mut stmt);
+            let (plan, _) = optimize_stmt(&mut ctx, &mut node, &EmptyIs, None)?;
+            Ok(plan)
+        };
+
+        // When tidb_enable_non_prepared_plan_cache = ON (e.g., via SysVarSync in a mixed
+        // cluster), outer EXPLAIN and inner non-plan_cache formats bypass the cache just like
+        // Go pkg/planner/optimize.go:72-84.
+        for sql in [
+            "EXPLAIN SELECT 1",
+            "EXPLAIN FORMAT = 'brief' SELECT 1",
+            "EXPLAIN FORMAT = 'row' SELECT 1",
+            "EXPLAIN FORMAT = 'verbose' SELECT 1",
+        ] {
+            let mut vars = SessionVars::new(Box::new(DummyAcc));
+            vars.enable_non_prepared_plan_cache = true;
+            let plan = run(sql, &mut vars).unwrap_or_else(|e| panic!("{sql} failed: {e}"));
+            assert!(matches!(
+                plan,
+                OptimizedPlan::Physical(p) if p.kind() == crate::base::PhysicalKind::Explain
+            ));
+        }
+
+        // Non-fast-plan EXPLAIN FORMAT = 'plan_cache' enters the non-prepared plan cache for
+        // the inner statement and hits blocked-by:D13.1 (1235).
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        vars.enable_non_prepared_plan_cache = true;
+        let err = match run("EXPLAIN FORMAT = 'plan_cache' SELECT 1", &mut vars) {
+            Ok(_) => panic!("expected blocked-by:D13.1 for EXPLAIN FORMAT='plan_cache'"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), 1235);
+        assert!(err.to_string().contains("blocked-by:D13.1"), "{err}");
+
+        // Plain SELECT with non-prepared plan cache ON also hits blocked-by:D13.1 unless one
+        // of Go's other bypass guards applies (e.g., InMultiStmts or DisableTxnAutoRetry=OFF).
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        vars.enable_non_prepared_plan_cache = true;
+        let err = match run("SELECT 1", &mut vars) {
+            Ok(_) => panic!("expected blocked-by:D13.1 for SELECT with non-prepared cache ON"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), 1235);
+
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        vars.enable_non_prepared_plan_cache = true;
+        vars.in_multi_stmts = true;
+        run("SELECT 1", &mut vars).unwrap();
+
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        vars.enable_non_prepared_plan_cache = true;
+        vars.stmt_ctx_mut().in_restricted_sql = true;
+        run("SELECT 1", &mut vars).unwrap();
     }
 }

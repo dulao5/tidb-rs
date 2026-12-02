@@ -18,21 +18,25 @@ use tidb_base::Error;
 use tidb_base::blocked::blocked;
 
 use tidb_base::dbterror::plannererrors::{ErrInternal, ErrKeyDoesNotExist};
-use tidb_base::{go_args, kv, mysql};
+use tidb_base::{Arg, errors, go_args, kv, mysql};
+use tidb_execdetails::execdetails::RuntimeStatsColl;
 use tidb_model::{StatePublic, TableInfo};
 use tidb_parser::ast::{
-    ColumnName, ExecuteStmt, Expr, IndexHint, IndexHintScope, IndexHintType, KillStmt, Op,
-    SelectLockInfo, SelectLockType, SelectStmt, Stmt,
+    ColumnName, ExecuteStmt, ExplainStmt, Expr, IndexHint, IndexHintScope, IndexHintType, KillStmt,
+    Op, SelectLockInfo, SelectLockType, SelectStmt, Stmt,
 };
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::variable::names::TiDBIsolationReadEngines;
 use tidb_types::datum::Datum;
+use tidb_types::explain_format::{ExplainFormatCostTrace, ExplainFormatTrueCardCost};
 use tidb_types::field_name::NameSlice;
 
+use crate::PhysicalPlanRef;
 use crate::arena::PlanId;
-use crate::core::common_plans::{Execute, Simple};
-use crate::core::plan_cache_utils::get_prepared_stmt;
+use crate::core::common_plans::{Execute, Explain, Simple};
+use crate::core::plan_cache_utils::{InfoSchemaLookup, get_prepared_stmt};
 use crate::core::preprocess::InfoSchemaHandle;
+use crate::core::resolve::new_node_w_with_ctx;
 use crate::core::rule::logical_rules::FlagPruneColumns;
 use crate::hint::{QBHintBuildState, QBHintHandler};
 use crate::planctx::PlanCtx;
@@ -431,6 +435,75 @@ impl<'ast> PlanBuilder<'ast> {
         let mut simple = Simple::from_kill(ctx, raw);
         simple.resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
         simple
+    }
+
+    /// buildExplainPlan builds an `Explain` plan for `target_plan`.
+    // go: PlanBuilder.buildExplainPlan L1 [M-CTX]
+    pub fn build_explain_plan(
+        &mut self,
+        target_plan: Option<PhysicalPlanRef>,
+        format: &str,
+        explain_rows: Vec<Vec<String>>,
+        analyze: bool,
+        runtime_stats: Option<Arc<RuntimeStatsColl>>,
+    ) -> Result<Explain, Error> {
+        let format = format.to_lowercase();
+        if format == ExplainFormatTrueCardCost && !analyze {
+            return Err(errors::errorf(
+                "'explain format=%s' cannot work without 'analyze', please use 'explain analyze format=%s'",
+                &[
+                    Arg::go_string(format.as_bytes().to_vec()),
+                    Arg::go_string(format.as_bytes().to_vec()),
+                ],
+            ));
+        }
+        let mut p = Explain {
+            target_plan,
+            format,
+            analyze,
+            explain_rows,
+            runtime_stats_coll: runtime_stats,
+            ..Default::default()
+        };
+        p.prepare_schema()?;
+        Ok(p)
+    }
+
+    /// buildExplain builds an `Explain` plan by optimizing the inner statement.
+    // go: PlanBuilder.buildExplain L1 [M-CTX]
+    pub fn build_explain(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        explain: &mut ExplainStmt,
+        is: &dyn InfoSchemaLookup,
+    ) -> Result<Explain, Error> {
+        if matches!(explain.stmt, Stmt::Show(_)) {
+            return Err(blocked("D09.16", "PlanBuilder.buildShow"));
+        }
+        let is_cost_trace = explain.format.eq_ignore_ascii_case(ExplainFormatCostTrace);
+        let origin_trace = ctx.vars.stmt_ctx().enable_optimize_trace;
+        if is_cost_trace {
+            ctx.vars.stmt_ctx_mut().enable_optimize_trace = true;
+        }
+        let resolve_ctx = self.resolve_ctx.clone().unwrap_or_default();
+        let mut node_w = new_node_w_with_ctx(&mut explain.stmt, resolve_ctx);
+        node_w.set_text(self.sql_text);
+        let opt_res = crate::optimize::optimize_stmt(ctx, &mut node_w, is, None);
+        if is_cost_trace {
+            ctx.vars.stmt_ctx_mut().enable_optimize_trace = origin_trace;
+        }
+        let (opt_plan, _) = opt_res?;
+        let target_plan = match opt_plan {
+            crate::optimize::OptimizedPlan::Physical(p) => Some(p),
+            crate::optimize::OptimizedPlan::Execute(e) => e.plan,
+        };
+        self.build_explain_plan(
+            target_plan,
+            &explain.format,
+            Vec::new(),
+            explain.analyze,
+            None,
+        )
     }
 
     /// buildExecute: the `Execute` plan of an `EXECUTE` statement. `Build` returns no plan

@@ -73,7 +73,7 @@ impl LogicalPlan for LogicalSort {
     fn explain_info(&self, ctx: &PlanCtx<'_>) -> Result<String, Error> {
         let mut buffer = String::new();
         let e_ctx = ctx.eval_ctx();
-        explain_by_items(&*e_ctx, &mut buffer, &self.by_items)?;
+        explain_by_items(&*e_ctx, &mut buffer, &self.by_items);
         Ok(buffer)
     }
 

@@ -217,22 +217,24 @@ impl PhysicalPlan for PointGetPlan {
         self.output_names = names;
     }
     /// ExplainInfo implements Plan interface.
-    ///
-    /// `AccessObject()` (`access_object.go`) is D10.9 (VS1-31): the text needs it.
-    // glue: stub of PointGetPlan.ExplainInfo, blocked-by:D10.9 (the access object of a point get)
-    fn explain_info(&self) -> String {
-        panic!(
-            "{}",
-            blocked("D10.9", "PointGetPlan.ExplainInfo (AccessObject)")
-        );
+    // go: PointGetPlan.ExplainInfo L1 [M-CTX]
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        let access_object = self.access_object().to_string();
+        let operator_info = self.operator_info(false, &ctx.vars.enable_redact_log);
+        if operator_info.is_empty() {
+            return access_object;
+        }
+        format!("{access_object}, {operator_info}")
     }
     /// ExplainNormalizedInfo implements Plan interface.
-    // glue: stub of PointGetPlan.ExplainNormalizedInfo, blocked-by:D10.9 (the access object of a point get)
-    fn explain_normalized_info(&self) -> String {
-        panic!(
-            "{}",
-            blocked("D10.9", "PointGetPlan.ExplainNormalizedInfo (AccessObject)")
-        );
+    // go: PointGetPlan.ExplainNormalizedInfo L1 [M-CTX]
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        let access_object = self.access_object().normalized_string();
+        let operator_info = self.operator_info(true, &ctx.vars.enable_redact_log);
+        if operator_info.is_empty() {
+            return access_object;
+        }
+        format!("{access_object}, {operator_info}")
     }
     /// GetChildReqProps gets the required property by child index.
     // go: PointGetPlan.GetChildReqProps L1
@@ -293,7 +295,12 @@ impl PhysicalPlan for PointGetPlan {
     }
     /// AppendChildCandidate implements PhysicalPlan interface.
     // go: PointGetPlan.AppendChildCandidate L1
-    fn append_child_candidate(&self, _op: &crate::util::optimizetrace::PhysicalOptimizeOp) {}
+    fn append_child_candidate(
+        &self,
+        _ctx: &PlanCtx<'_>,
+        _op: &crate::util::optimizetrace::PhysicalOptimizeOp,
+    ) {
+    }
     /// MemoryUsage return the memory usage of PointGetPlan
     // go: PointGetPlan.MemoryUsage L1
     fn memory_usage(&self) -> i64 {
