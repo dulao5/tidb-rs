@@ -59,28 +59,28 @@ tracker `data/func_blocks.tsv` 中 block 为 D09.9 的函数共 50 个，全部�
 
 | 部分 | 函数数 | 内容 | 前置条件 |
 |---|--:|---|---|
-| 第 1 部分：单表 | 28 | 聚合消除（除 `CheckCanConvertAggToProj`）、skew 改写、max/min 消除（除用 join 连接的两个函数）、聚合下推的外壳和"合并投影"一支 | D09.4、D08.11 |
-| 第 2 部分：join | 17 | 聚合推过 join、旧聚合的二次消除检查、多个 max/min 用 join 连接 | 第 1 部分、D09.3 |
+| 第 1 部分：单表 + join 资格检查 | 37 | 聚合消除（含 `CheckCanConvertAggToProj`）、skew 改写、max/min 消除（除用 join 连接的两个函数）、聚合下推的外壳、"合并投影"一支以及 join 下推资格检查（`checkValidJoin`、`splitAggFuncsAndGbyCols` 及其纯辅助函数） | D09.4、D08.11 |
+| 第 2 部分：join 改写 | 8 | 聚合推过 join 的实际改写（`decompose` / `tryToPushDownAgg` / `makeNewAgg` 等）、多个 max/min 用 join 连接 | 第 1 部分、D09.3 |
 | 第 3 部分：UNION | 5 | 聚合推过 UNION ALL / 分区 UNION | 第 1 部分、D09.5、D10.1 的 `BuildFinalModeAggregation` |
 
 第 1 部分是 sysbench 聚合链（描述 → 规则 → 执行器 → 聚合函数）要的部分；`tidb_opt_agg_push_down` 默认 OFF，第 2 部分中 eager aggregation 那一支在默认设置下不会运行，但多个 max/min 的连接在默认设置下会运行（`select max(a), min(a) from t`）。
 
-### 3.1 第 1 部分（28 个）
+### 3.1 第 1 部分（37 个）
 
 | Go 函数 | 文件 | 说明 |
 |---|---|---|
 | `AggregationEliminator.Optimize`、`.Name` | elimination | 规则入口，后序遍历 |
-| `aggregationEliminateChecker.tryToEliminateAggregation` | elimination | GROUP BY 覆盖唯一键 → 投影；含 `GROUP_CONCAT` 时不消除（`:65`） |
+| `aggregationEliminateChecker.tryToEliminateAggregation` | elimination | GROUP BY 覆盖唯一键 → 投影；含 `GROUP_CONCAT` 时不消除（`:65`）；`oldAggEliminationCheck` 时调用 `CheckCanConvertAggToProj` |
 | `aggregationEliminateChecker.tryToEliminateDistinct` | elimination | 原地把 `HasDistinct` 改成 false（`:127`） |
-| `ConvertAggToProj`、`rewriteExpr`、`rewriteCount`、`rewriteBitFunc`、`wrapCastFunction` | elimination | 聚合函数换成表达式；`rewriteCount` / `rewriteBitFunc` 在建 `if` / `ifnull` 处是 `blocked-by:D08.9` |
+| `CheckCanConvertAggToProj`、`ConvertAggToProj`、`rewriteExpr`、`rewriteCount`、`rewriteBitFunc`、`wrapCastFunction` | elimination | 外连接旧聚合检查与聚合函数换成表达式；`rewriteCount` / `rewriteBitFunc` 在建 `if` / `ifnull` 处是 `blocked-by:D08.9` |
 | `appendAggregationEliminateTraceStep`、`appendDistinctEliminateTraceStep` | elimination | trace |
 | `SkewDistinctAggRewriter.Optimize`、`.Name`、`.rewriteSkewDistinctAgg`、`.isQualifiedAgg`、`appendSkewDistinctAggRewriteTraceStep` | skew | 整个文件；规则只在变量打开时运行 |
 | `MaxMinEliminator.Optimize`、`.Name`、`.eliminateMaxMin`、`.eliminateSingleMaxMin`、`.splitAggFuncAndCheckIndices`、`.checkColCanUseIndex`、`.cloneSubPlans`、`appendEliminateSingleMaxMinTrace` | max_min | 单个 max/min 完整移植；多个时拆分、检查索引都移植，最后调用 `composeAggsByInnerJoin` 处是 `blocked-by:D09.3`（第 2 部分解除） |
-| `AggregationPushDownSolver.Optimize`、`.Name`、`.aggPushDown`、`appendAggPushDownAcrossProjTraceStep` | push_down | `aggPushDown` 移植消除、合并投影、递归子节点；join 一支（`:495-559`）是 `blocked-by:D09.3`，UNION 两支（`:665-675`）是 `blocked-by:D09.5` |
+| `AggregationPushDownSolver.Optimize`、`.Name`、`.aggPushDown`、`.checkValidJoin`、`.isDecomposableWithJoin`、`.getAggFuncChildIdx`、`.collectAggFuncs`、`.collectGbyCols`、`.splitAggFuncsAndGbyCols`、`.addGbyCol`、`.checkAllArgsColumn`、`appendAggPushDownAcrossProjTraceStep` | push_down | `aggPushDown` 移植消除、合并投影、join 资格检查与递归子节点；仅在 `checkValidJoin && splitAggFuncsAndGbyCols` 为真时返回 `blocked-by:D09.3`（`:497-559` 实际改写），UNION 两支（`:665-675`）是 `blocked-by:D09.5` |
 
-### 3.2 第 2 部分（17 个）
+### 3.2 第 2 部分（8 个）
 
-`CheckCanConvertAggToProj`（elimination）；`AggregationPushDownSolver` 的 `checkValidJoin`、`isDecomposableWithJoin`、`getAggFuncChildIdx`、`collectAggFuncs`、`collectGbyCols`、`splitAggFuncsAndGbyCols`、`addGbyCol`、`decompose`、`tryToPushDownAgg`、`getDefaultValues`、`checkAnyCountAndSum`、`checkAllArgsColumn`、`makeNewAgg`，`appendAggPushDownAcrossJoinTraceStep`（push_down）；`MaxMinEliminator.composeAggsByInnerJoin`、`appendEliminateMultiMinMaxTraceStep`（max_min）。理由：都要用 `LogicalJoin`（D09.3）。`CheckCanConvertAggToProj` 只在 join 一支里调用（`rule_aggregation_push_down.go:529-535` 打开检查之后），并且要判断子节点是不是 join。
+`AggregationPushDownSolver` 的 `decompose`、`tryToPushDownAgg`、`getDefaultValues`、`checkAnyCountAndSum`、`makeNewAgg`，`appendAggPushDownAcrossJoinTraceStep`（push_down）；`MaxMinEliminator.composeAggsByInnerJoin`、`appendEliminateMultiMinMaxTraceStep`（max_min）。理由：需要改写并重建 `LogicalJoin` schema / `BuildKeyInfoPortal` / `BuildLogicalJoinSchema`（D09.3）。
 
 ### 3.3 第 3 部分（5 个）
 

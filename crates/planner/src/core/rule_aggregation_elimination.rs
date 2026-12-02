@@ -7,33 +7,32 @@
 //! - `oldAggEliminationCheck` is held on a stack-local [`AggregationEliminateChecker`] per
 //!   `Optimize` call instead of on the global rule singleton (D09.9 spec §4.3 item 2, §8 item 1;
 //!   upstream data race tracked as issue #346).
-//! - `CheckCanConvertAggToProj` belongs to D09.9 Part 2 (join pushdown); when
-//!   `old_agg_elimination_check` is true, `try_to_eliminate_aggregation` returns
-//!   `blocked-by:D09.9`.
+//! - `CheckCanConvertAggToProj` guards `old_agg_elimination_check` against eliminating an
+//!   aggregation over an outer join when aggregate arguments reference the nullable side.
 //! - `rewriteCount` (`ast.If`) and `rewriteBitFunc` (`ast.Ifnull`) return `blocked-by:D08.9`
 //!   via [`new_function_internal_or_blocked`] until the control-flow builtins are ported.
 
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::mysql::{self, has_not_null_flag};
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode};
 use tidb_expression::builtin_cast::{build_cast_function, wrap_with_cast_as_int};
 use tidb_expression::constant::{new_one, new_zero};
 use tidb_expression::expression::compose_dnf_condition;
+use tidb_expression::util::extract_columns_from_expressions;
 use tidb_expression::{
-    BuildContext, Constant, Expr, ExprRef, KeyInfo, Schema, key_info_string, new_schema,
+    BuildContext, Column, Constant, Expr, ExprRef, KeyInfo, Schema, key_info_string, new_schema,
 };
 use tidb_parser::ast::funcs as ast;
 use tidb_types::datum::new_uint_datum;
 use tidb_types::etc::FieldType;
 use tidb_types::field_type::new_field_type;
 
-use crate::arena::{PlanId, with_detached};
+use crate::arena::{PlanArena, PlanId, with_detached};
 use crate::base::{LogicalKind, LogicalOptRule, LogicalPlan};
 use crate::core::rule_util::new_function_internal_or_blocked;
-use crate::logicalop::{LogicalAggregation, LogicalProjection};
+use crate::logicalop::{JoinType, LogicalAggregation, LogicalJoin, LogicalProjection};
 use crate::planctx::PlanCtx;
 use crate::util::logicaltrace::{TraceId, trace_id};
 use crate::util::optimizetrace::LogicalOptimizeOp;
@@ -66,7 +65,7 @@ impl AggregationEliminateChecker {
     /// For count(expr), sum(expr), avg(expr), count(distinct expr, [expr...]) we may need to
     /// rewrite the expr.
     /// If we can eliminate agg successfully, we return `Ok(Some(proj_id))`. Else `Ok(None)`.
-    // go: aggregationEliminateChecker.tryToEliminateAggregation L2 (Result for blocked propagation; CheckCanConvertAggToProj is D09.9 Part 2)
+    // go: aggregationEliminateChecker.tryToEliminateAggregation L2 (Result for blocked propagation)
     pub(crate) fn try_to_eliminate_aggregation(
         &self,
         ctx: &mut PlanCtx<'_>,
@@ -106,8 +105,18 @@ impl AggregationEliminateChecker {
         }
         if covered_by_unique_key {
             if self.old_agg_elimination_check {
-                // glue: blocked-by:D09.9 (CheckCanConvertAggToProj: Part 2 outer-join old-agg check)
-                return Err(blocked("D09.9", "CheckCanConvertAggToProj"));
+                let can_convert = {
+                    let agg = ctx
+                        .arena
+                        .get(agg_id)
+                        .as_any()
+                        .downcast_ref::<LogicalAggregation>()
+                        .expect("a LogicalAggregation");
+                    check_can_convert_agg_to_proj(&ctx.arena, agg)
+                };
+                if !can_convert {
+                    return Ok(None);
+                }
             }
             // GroupByCols has unique key, so this aggregation can be removed.
             let proj_opt = {
@@ -238,6 +247,35 @@ fn append_distinct_eliminate_trace_step(
         )
     };
     opt.append_step_to_current(agg.1 as isize, agg.0, reason, action);
+}
+
+/// CheckCanConvertAggToProj checks whether a special old aggregation (which has already been
+/// pushed down) can be converted to projection.
+// go: CheckCanConvertAggToProj L1 [M-PLAN]
+pub fn check_can_convert_agg_to_proj(arena: &PlanArena, agg: &LogicalAggregation) -> bool {
+    let child = arena.get(agg.children()[0]);
+    if let Some(join) = child.as_any().downcast_ref::<LogicalJoin>() {
+        let mut may_null_schema: Option<&Schema> = None;
+        if join.join_type == JoinType::LeftOuterJoin {
+            may_null_schema = Some(arena.get(join.children()[1]).schema(arena));
+        }
+        if join.join_type == JoinType::RightOuterJoin {
+            may_null_schema = Some(arena.get(join.children()[0]).schema(arena));
+        }
+        let Some(may_null_schema) = may_null_schema else {
+            return true;
+        };
+        // Once agg function args have intersection with mayNullSchema, return false (elimination fails).
+        let filter = |col: &Column| may_null_schema.contains(col);
+        for fun in &agg.agg_funcs {
+            let may_null_cols =
+                extract_columns_from_expressions(Vec::new(), &fun.base.args, Some(&filter));
+            if !may_null_cols.is_empty() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// ConvertAggToProj converts aggregation to projection.
@@ -548,6 +586,86 @@ mod tests {
                     "{func_name} elimination must return blocked-by:D08.9"
                 ));
             assert_eq!(blocked_by(&err), Some("D08.9"));
+        }
+    }
+
+    #[test]
+    fn check_can_convert_agg_to_proj_outer_join_nullable_side() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+        let col_l = Arc::new(Column {
+            unique_id: 1,
+            id: 1,
+            ret_type: Arc::new(new_field_type(mysql::TypeLong)),
+            orig_name: "test.t1.a".to_owned(),
+            ..Column::default()
+        });
+        let col_r = Arc::new(Column {
+            unique_id: 2,
+            id: 2,
+            ret_type: Arc::new(new_field_type(mysql::TypeLong)),
+            orig_name: "test.t2.b".to_owned(),
+            ..Column::default()
+        });
+        let make_ds = |ctx: &mut PlanCtx<'_>, id: i64, name: &str, col: &Arc<Column>| {
+            let tbl = Arc::new(TableInfo {
+                id,
+                name: CIStr::new(name),
+                columns: Some(vec![Arc::new(ColumnInfo {
+                    id: col.id,
+                    name: CIStr::new("c"),
+                    offset: 0,
+                    field_type: new_field_type(mysql::TypeLong),
+                    state: StatePublic,
+                    ..ColumnInfo::default()
+                })]),
+                state: StatePublic,
+                ..TableInfo::default()
+            });
+            ctx.arena.alloc(Box::new(DataSource::init(
+                ctx,
+                Arc::clone(&tbl),
+                CIStr::new("test"),
+                tbl.columns.clone().unwrap(),
+                new_schema(vec![Arc::clone(col)]),
+                0,
+            )))
+        };
+        let ds_l = make_ds(&mut ctx, 100, "t1", &col_l);
+        let ds_r = make_ds(&mut ctx, 101, "t2", &col_r);
+
+        for (join_type, agg_arg_col, expected) in [
+            (JoinType::LeftOuterJoin, &col_r, false),
+            (JoinType::LeftOuterJoin, &col_l, true),
+            (JoinType::RightOuterJoin, &col_l, false),
+            (JoinType::RightOuterJoin, &col_r, true),
+            (JoinType::InnerJoin, &col_r, true),
+        ] {
+            let mut join = LogicalJoin::init(&mut ctx, 0);
+            join.join_type = join_type;
+            join.sp.set_schema(Some(new_schema(vec![
+                Arc::clone(&col_l),
+                Arc::clone(&col_r),
+            ])));
+            join.set_children(vec![ds_l, ds_r]);
+            let join_id = ctx.arena.alloc(Box::new(join));
+
+            let desc = AggFuncDesc::from_base(
+                BaseFuncDesc::from_parts(
+                    ast::AggFuncMin.to_owned(),
+                    vec![Expr::Column((**agg_arg_col).clone()).into_ref()],
+                    Some(Arc::new(new_field_type(mysql::TypeLong))),
+                ),
+                false,
+            );
+            let mut agg = LogicalAggregation::init(vec![desc], Vec::new(), &mut ctx, 0);
+            agg.set_children(vec![join_id]);
+            assert_eq!(
+                check_can_convert_agg_to_proj(&ctx.arena, &agg),
+                expected,
+                "join_type={join_type:?} arg_uid={}",
+                agg_arg_col.unique_id
+            );
         }
     }
 }

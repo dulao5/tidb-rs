@@ -99,16 +99,17 @@ impl MaxMinEliminator {
                             if path.is_common_handle_path {
                                 (&ds.common_handle_cols, &ds.common_handle_lens)
                             } else {
-                                full_cols_owned =
-                                    path.full_idx_cols
-                                        .iter()
-                                        .map(|c| {
-                                            Arc::clone(c.as_ref().expect(
-                                                "MaxMinEliminator: FullIdxCols entry is nil",
-                                            ))
-                                        })
-                                        .collect();
-                                (&full_cols_owned, &path.full_idx_col_lens)
+                                full_cols_owned = path
+                                    .full_idx_cols
+                                    .iter()
+                                    .map_while(|c| c.as_ref().map(Arc::clone))
+                                    .collect();
+                                let prefix_len =
+                                    full_cols_owned.len().min(path.full_idx_col_lens.len());
+                                (
+                                    &full_cols_owned[..prefix_len],
+                                    &path.full_idx_col_lens[..prefix_len],
+                                )
                             };
                         // 1. whether all of the conditions can be pushed down as accessConds.
                         // 2. whether the AccessPath can satisfy the order property of `col` with
@@ -128,8 +129,15 @@ impl MaxMinEliminator {
                             continue;
                         }
                         let eq_cond_count = result.eq_cond_count.max(0) as usize;
-                        for idx_col in index_cols.iter().take(eq_cond_count + 1) {
-                            if col.equal_column(&Expr::Column((**idx_col).clone())) {
+                        for i in 0..=eq_cond_count {
+                            let candidate = if path.is_common_handle_path {
+                                ds.common_handle_cols.get(i).map(|c| c.as_ref())
+                            } else {
+                                path.full_idx_cols.get(i).and_then(|c| c.as_deref())
+                            };
+                            if let Some(idx_col) = candidate
+                                && col.equal_column(&Expr::Column(idx_col.clone()))
+                            {
                                 return Ok(true);
                             }
                         }
@@ -719,5 +727,60 @@ mod tests {
             .check_col_can_use_index(&ctx, ds_id, &col_b, vec![or1, or2])
             .expect_err("blocked error from ranger must be propagated, not swallowed");
         assert_eq!(blocked_by(&err), Some("D08.9"));
+    }
+
+    #[test]
+    fn check_col_can_use_index_handles_pruned_trailing_index_column_without_panicking() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+        let col_a = make_col(1, 1, "test.t.a");
+        let col_b = make_col(2, 2, "test.t.b");
+        let col_c = make_col(3, 3, "test.t.c");
+        let ds_id = make_ds(&mut ctx, Arc::clone(&col_a), Arc::clone(&col_b));
+
+        // Simulate column pruning removing the trailing index column: FullIdxCols = [Some(col_b), None].
+        {
+            let ds = ctx
+                .arena
+                .get_mut(ds_id)
+                .as_any_mut()
+                .downcast_mut::<DataSource>()
+                .unwrap();
+            let idx_path = ds
+                .all_possible_access_paths
+                .iter_mut()
+                .find(|p| !p.is_int_handle_path)
+                .unwrap();
+            idx_path.full_idx_cols = vec![Some(Arc::clone(&col_b)), None];
+            idx_path.full_idx_col_lens = vec![-1, -1];
+        }
+
+        // Leading column `col_b` still matches the index without panicking on trailing `None`.
+        assert!(
+            MaxMinEliminator
+                .check_col_can_use_index(&ctx, ds_id, &col_b, Vec::new())
+                .unwrap()
+        );
+        // Unrelated column `col_c` returns false without panicking even with `b = 1` equality
+        // pushing `eq_cond_count` onto the pruned slot `index 1`.
+        let eq_b = new_function(
+            &*ctx.expr_ctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![
+                Expr::Column((*col_b).clone()).into_ref(),
+                Expr::Constant(Constant::new(
+                    new_int_datum(1),
+                    new_field_type(mysql::TypeLonglong),
+                ))
+                .into_ref(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            !MaxMinEliminator
+                .check_col_can_use_index(&ctx, ds_id, &col_c, vec![eq_b])
+                .unwrap()
+        );
     }
 }

@@ -8,6 +8,7 @@ VS2-01	D09.9	pkg/planner/core/rule_aggregation_elimination.go	AggregationElimina
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_elimination.go	AggregationEliminator.Name	3	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_elimination.go	aggregationEliminateChecker.tryToEliminateAggregation	38	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_elimination.go	aggregationEliminateChecker.tryToEliminateDistinct	39	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_elimination.go	CheckCanConvertAggToProj	25	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_elimination.go	ConvertAggToProj	14	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_elimination.go	rewriteExpr	17	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_elimination.go	rewriteCount	18	
@@ -30,6 +31,14 @@ VS2-01	D09.9	pkg/planner/core/rule_max_min_eliminate.go	MaxMinEliminator.cloneSu
 VS2-01	D09.9	pkg/planner/core/rule_max_min_eliminate.go	appendEliminateSingleMaxMinTrace	24	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.Optimize	5	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.Name	3	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.isDecomposableWithJoin	16	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.getAggFuncChildIdx	21	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.collectAggFuncs	37	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.collectGbyCols	38	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.splitAggFuncsAndGbyCols	10	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.addGbyCol	15	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.checkValidJoin	3	
+VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.checkAllArgsColumn	9	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.aggPushDown	204	
 VS2-01	D09.9	pkg/planner/core/rule_aggregation_push_down.go	appendAggPushDownAcrossProjTraceStep	18	
 VS2-02	D09.0	pkg/planner/core/initialize.go	basePhysicalAgg.Init	5	
