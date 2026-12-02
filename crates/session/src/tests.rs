@@ -1130,6 +1130,7 @@ fn closed_prepared_stmt_lives_until_txn_end() {
 fn plan_cache_stmt(sql: &str) -> Arc<dyn std::any::Any + Send + Sync> {
     let st = tidb_planner::core::plan_cache_utils::PlanCacheStmt {
         stmt_text: sql.to_owned(),
+        stmt_raw_bytes: Arc::from(sql.as_bytes()),
         stmt_db: "test".to_owned(),
         ..Default::default()
     };
@@ -1159,6 +1160,7 @@ fn clean_retry_info_deletes_the_first_closed_stmt_plan_each_time() {
     let key = |sql: &str| {
         let st = tidb_planner::core::plan_cache_utils::PlanCacheStmt {
             stmt_text: sql.to_owned(),
+            stmt_raw_bytes: Arc::from(sql.as_bytes()),
             stmt_db: "test".to_owned(),
             ..Default::default()
         };
@@ -2267,6 +2269,7 @@ fn register_prepared(s: &mut Session, id: u32, sql: &str) {
     ps.prepared_ast.stmt = Box::new(parse(sql));
     ps.prepared_ast.stmt_type = "Select".to_owned();
     ps.stmt_text = sql.to_owned();
+    ps.stmt_raw_bytes = Arc::from(sql.as_bytes());
     ps.params = sql.match_indices('?').map(|(i, _)| i).collect();
     s.vars_mut()
         .add_prepared_stmt(id, Arc::new(parking_lot::Mutex::new(ps)))

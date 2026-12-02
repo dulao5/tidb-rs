@@ -113,6 +113,7 @@ fn stmt(sql: &str, params: Vec<usize>, version: i64) -> PlanCacheStmt {
     s.params = params;
     s.schema_version = version;
     s.stmt_text = sql.to_owned();
+    s.stmt_raw_bytes = Arc::from(sql.as_bytes());
     s.stmt_cacheable = true;
     s
 }

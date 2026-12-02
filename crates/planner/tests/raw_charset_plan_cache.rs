@@ -12,16 +12,18 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use tidb_base::Error;
-use tidb_base::mysql::{SQLMode, TypeLong};
+use tidb_base::mysql::{PriKeyFlag, SQLMode, TypeLong};
 use tidb_model::{ColumnInfo, StatePublic, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse_bytes, resolve_parse_encoding};
 use tidb_planner::core::plan_cache::generate_new_plan;
 use tidb_planner::core::plan_cache_utils::{
-    InfoSchemaLookup, PlanCacheKeyEnv, generate_plan_cache_stmt_with_ast_bytes, new_plan_cache_key,
+    InfoSchemaLookup, PlanCacheKeyEnv, PlanCacheStmt, generate_plan_cache_stmt_with_ast_bytes,
+    new_plan_cache_key,
 };
 use tidb_planner::core::planbuilder::new_plan_builder;
+use tidb_planner::core::point_get_plan::try_fast_plan;
 use tidb_planner::core::preprocess::{
     InfoSchemaHandle, PreprocessorReturn, preprocess, with_preprocessor_return,
 };
@@ -57,8 +59,19 @@ struct SingleTableIS {
 
 impl SingleTableIS {
     fn new() -> Arc<Self> {
+        Self::build(false)
+    }
+
+    fn with_pk_handle() -> Arc<Self> {
+        Self::build(true)
+    }
+
+    fn build(pk_is_handle: bool) -> Arc<Self> {
         let mut id_ft = FieldType::default();
         id_ft.set_type(TypeLong);
+        if pk_is_handle {
+            id_ft.add_flag(PriKeyFlag);
+        }
         let mut a_ft = FieldType::default();
         a_ft.set_type(TypeLong);
 
@@ -84,7 +97,7 @@ impl SingleTableIS {
             name: CIStr::new("t"),
             columns: Some(vec![col_id, col_a]),
             state: StatePublic,
-            pk_is_handle: false,
+            pk_is_handle,
             ..Default::default()
         });
         Arc::new(SingleTableIS {
@@ -433,4 +446,169 @@ fn execute_cache_miss_after_set_names_keeps_prepare_time_client_encoding() {
     )
     .expect("generate_new_plan");
     assert_eq!(names[0].col_name.o, "'乗' = ''");
+}
+
+#[test]
+fn point_get_fast_plan_and_fallback_literal_preserve_raw_col_name() {
+    // B2: PointGetPlan fast path must preserve `SelectField.as_name_raw` in `FieldName.raw_col_name`.
+    let pk_is = SingleTableIS::with_pk_handle();
+    let utf8_opts = ParseOptions::default();
+    let sql = b"SELECT a AS 'x\xffy' FROM t WHERE id = 1";
+    let mut out = parse_bytes(sql, &utf8_opts).unwrap();
+    let mut stmt = out.stmts.remove(0);
+
+    let mut vars = make_vars();
+    let mut node_w = new_node_w(&mut stmt);
+    node_w.set_raw_sql(sql, resolve_parse_encoding(utf8_opts.charset_client));
+    let ret = PreprocessorReturn {
+        info_schema: Some(InfoSchemaHandle(pk_is.snapshot())),
+        ..Default::default()
+    };
+    let (_, res) = preprocess(&mut vars, &mut node_w, vec![with_preprocessor_return(ret)]);
+    res.unwrap();
+
+    let expr_ctx = make_expr_ctx(&vars, Vec::new());
+    let mut pctx = PlanCtx::new(&mut vars, expr_ctx);
+    let fast = try_fast_plan(&mut pctx, &node_w)
+        .unwrap()
+        .expect("PK query must hit PointGetPlan");
+    assert_eq!(fast.output_names()[0].col_name.o, "x\u{FFFD}y");
+    assert_eq!(
+        fast.output_names()[0].raw_col_name.as_deref(),
+        Some(b"x\xffy".as_slice())
+    );
+
+    // M2: fallback literal arm trims leading "\t\n +(" and trailing "\t\n )" while keeping raw bytes.
+    let latin1_opts = ParseOptions {
+        charset_client: "latin1",
+        charset_connection: "latin1",
+        collation_connection: "latin1_bin",
+        ..ParseOptions::default()
+    };
+    let names = build_output_names(b"SELECT (/* \xe9\xff */ 1)", &latin1_opts);
+    assert_eq!(
+        names[0].raw_col_name.as_deref(),
+        Some(b"/* \xe9\xff */ 1".as_slice())
+    );
+}
+
+#[test]
+fn plan_cache_key_guards_raw_bytes_canonicalizes_charsets_and_distinguishes_conn_and_collation() {
+    let is = SingleTableIS::new();
+    let env = PlanCacheKeyEnv {
+        domain_is: None,
+        stats_handle: None,
+    };
+
+    // B4 (1): empty `stmt_raw_bytes` must be rejected even when `stmt_text` is populated.
+    let mut vars = make_vars();
+    let mut empty_raw = PlanCacheStmt {
+        stmt_text: "SELECT 1".to_owned(),
+        schema_version: 1,
+        ..Default::default()
+    };
+    assert!(
+        new_plan_cache_key(&mut vars, &mut empty_raw, &env).is_err(),
+        "new_plan_cache_key must reject empty stmt_raw_bytes"
+    );
+
+    let prep_key = |sql: &[u8], opts: &ParseOptions| {
+        let mut v = make_vars();
+        let out = parse_bytes(sql, opts).unwrap();
+        let text = out.stmt_text_decoded(sql, opts.charset_client, 0);
+        let ectx = make_expr_ctx(&v, vec![tidb_types::datum::Datum::default()]);
+        let mut pctx = PlanCtx::new(&mut v, ectx);
+        pctx.has_dirty_content = Some(Arc::new(|_| false));
+        let (mut pc, _, _) = generate_plan_cache_stmt_with_ast_bytes(
+            &mut pctx,
+            true,
+            sql,
+            &text,
+            opts,
+            out.stmts.into_iter().next().unwrap(),
+            out.param_markers,
+            is.as_ref(),
+            None,
+        )
+        .unwrap();
+        // Force identical execution-time connection charset/collation so only prepare-time fields vary.
+        let _ = v.set_system_var("character_set_connection", "utf8mb4");
+        let _ = v.set_system_var("collation_connection", "utf8mb4_bin");
+        new_plan_cache_key(&mut v, &mut pc, &env).unwrap();
+        pc.cache_key
+    };
+
+    // S2 (1): differing ONLY in `parse_charset_connection` (gbk vs utf8mb4, same client=gbk,
+    // same raw bytes, same parse_collation_connection and execution-time session vars).
+    let sql = b"SELECT '\xd6\xd0\xce\xc4', a FROM t WHERE id = ?";
+    let k_conn_gbk = prep_key(
+        sql,
+        &ParseOptions {
+            charset_client: "gbk",
+            charset_connection: "gbk",
+            collation_connection: "utf8mb4_bin",
+            ..ParseOptions::default()
+        },
+    );
+    let k_conn_utf8 = prep_key(
+        sql,
+        &ParseOptions {
+            charset_client: "gbk",
+            charset_connection: "utf8mb4",
+            collation_connection: "utf8mb4_bin",
+            ..ParseOptions::default()
+        },
+    );
+    assert_ne!(
+        k_conn_gbk, k_conn_utf8,
+        "PlanCacheKey must distinguish parse_charset_connection"
+    );
+
+    // S2 (2): differing ONLY in `parse_collation_connection` (utf8mb4_bin vs utf8mb4_general_ci).
+    let k_coll_bin = prep_key(
+        sql,
+        &ParseOptions {
+            charset_client: "utf8mb4",
+            charset_connection: "utf8mb4",
+            collation_connection: "utf8mb4_bin",
+            ..ParseOptions::default()
+        },
+    );
+    let k_coll_ci = prep_key(
+        sql,
+        &ParseOptions {
+            charset_client: "utf8mb4",
+            charset_connection: "utf8mb4",
+            collation_connection: "utf8mb4_general_ci",
+            ..ParseOptions::default()
+        },
+    );
+    assert_ne!(
+        k_coll_bin, k_coll_ci,
+        "PlanCacheKey must distinguish parse_collation_connection"
+    );
+
+    // B4 (2): case and utf8mb3 alias canonicalization produce identical PlanCacheKeys.
+    let k_lower = prep_key(
+        sql,
+        &ParseOptions {
+            charset_client: "utf8",
+            charset_connection: "utf8",
+            collation_connection: "utf8_bin",
+            ..ParseOptions::default()
+        },
+    );
+    let k_upper_mb3 = prep_key(
+        sql,
+        &ParseOptions {
+            charset_client: "UTF8MB3",
+            charset_connection: "UTF8MB3",
+            collation_connection: "UTF8MB3_BIN",
+            ..ParseOptions::default()
+        },
+    );
+    assert_eq!(
+        k_lower, k_upper_mb3,
+        "PlanCacheKey must canonicalize charset/collation case and utf8mb3 aliases"
+    );
 }

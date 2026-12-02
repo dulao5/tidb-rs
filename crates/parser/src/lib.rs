@@ -121,6 +121,15 @@ pub fn normalize_charset_name(cs: &str) -> &'static str {
     }
 }
 
+/// Normalize a MySQL/TiDB collation name to its canonical `&'static str` (case-insensitive and
+/// mapping `utf8mb3_*` to `utf8_*`). Returns `""` when `name` is empty or unknown.
+pub fn normalize_collation_name(name: &str) -> &'static str {
+    if name.is_empty() {
+        return "";
+    }
+    charset::get_collation_by_name(name).unwrap_or("")
+}
+
 /// Resolve a session charset name to the parser [`gocharset::encoding::Encoding`] (handling
 /// case-insensitivity and `"utf8mb3"` → `"utf8"`; empty/unknown falls back to `Encoding::Bin`,
 /// matching Go `charset.FindEncoding`).
@@ -201,6 +210,82 @@ impl Default for ParseOptions {
             charset_connection: gocharset::CharsetUTF8MB4,
             collation_connection: gocharset::CollationUTF8MB4,
         }
+    }
+}
+
+impl ParseOptions {
+    /// Populate `(charset_client, charset_connection, collation_connection)` from session
+    /// variable strings, normalizing case and `utf8mb3` aliases and falling back empty values
+    /// to Go `yy_parser.go:457-487` defaults (`"utf8mb4"` / `"utf8mb4_bin"`).
+    pub fn with_charsets(mut self, client: &str, connection: &str, collation: &str) -> Self {
+        self.charset_client = if client.is_empty() {
+            gocharset::CharsetUTF8MB4
+        } else {
+            let norm = normalize_charset_name(client);
+            if norm.is_empty() {
+                gocharset::CharsetBin
+            } else {
+                norm
+            }
+        };
+        self.charset_connection = if connection.is_empty() {
+            gocharset::CharsetUTF8MB4
+        } else {
+            let norm = normalize_charset_name(connection);
+            if norm.is_empty() {
+                gocharset::CharsetUTF8MB4
+            } else {
+                norm
+            }
+        };
+        self.collation_connection = if collation.is_empty() {
+            gocharset::CollationUTF8MB4
+        } else {
+            let norm = normalize_collation_name(collation);
+            if norm.is_empty() {
+                gocharset::CollationUTF8MB4
+            } else {
+                norm
+            }
+        };
+        self
+    }
+
+    /// Return the canonicalized `(charset_client, charset_connection, collation_connection)`
+    /// triple matching Go `yy_parser.go:457-487` (ASCII-lowercased, `utf8mb3*` → `utf8*`,
+    /// empty `charset_connection` → `"utf8mb4"`, empty `collation_connection` → `"utf8mb4_bin"`).
+    pub fn canonical_charsets(&self) -> (&'static str, &'static str, &'static str) {
+        let client = if self.charset_client.is_empty() {
+            gocharset::CharsetBin
+        } else {
+            let norm = normalize_charset_name(self.charset_client);
+            if norm.is_empty() {
+                self.charset_client
+            } else {
+                norm
+            }
+        };
+        let conn = if self.charset_connection.is_empty() {
+            gocharset::CharsetUTF8MB4
+        } else {
+            let norm = normalize_charset_name(self.charset_connection);
+            if norm.is_empty() {
+                self.charset_connection
+            } else {
+                norm
+            }
+        };
+        let coll = if self.collation_connection.is_empty() {
+            gocharset::CollationUTF8MB4
+        } else {
+            let norm = normalize_collation_name(self.collation_connection);
+            if norm.is_empty() {
+                self.collation_connection
+            } else {
+                norm
+            }
+        };
+        (client, conn, coll)
     }
 }
 
@@ -343,33 +428,16 @@ impl Parser {
         opts: &ParseOptions,
     ) -> Result<ParseOutput, ParseError> {
         let tt = token_table();
-        let stream = Lexer::new_bytes(tt, sql, opts)
-            .tokenize()
-            .map_err(|e| ParseError::Lex {
-                pos: e.pos,
-                msg: e.msg,
-            })?;
+        let stream = Lexer::new_bytes(tt, sql, opts).tokenize();
         let mut ctx = ctx::Ctx::new();
         ctx.window_funcs = opts.window_functions;
         ctx.sql_mode = opts.sql_mode;
         // Align with Go `yy_parser.go:457-487`: empty `CharsetConnection("")` sets `ctx.charset`
-        // to `"utf8mb4"`; `"utf8mb3"` normalizes to `"utf8"`.
-        let conn_cs = if opts.charset_connection.is_empty() {
-            gocharset::CharsetUTF8MB4
-        } else {
-            let norm = normalize_charset_name(opts.charset_connection);
-            if norm.is_empty() {
-                opts.charset_connection
-            } else {
-                norm
-            }
-        };
+        // to `"utf8mb4"`, empty `CollationConnection("")` sets `ctx.collation` to `"utf8mb4_bin"`,
+        // and non-empty names are canonicalized (case-folded, `utf8mb3*` → `utf8*`).
+        let (_, conn_cs, conn_coll) = opts.canonical_charsets();
         ctx.charset = conn_cs;
-        ctx.collation = if opts.collation_connection.is_empty() {
-            charset::get_default_collation_legacy(conn_cs).unwrap_or(gocharset::CollationUTF8MB4)
-        } else {
-            opts.collation_connection
-        };
+        ctx.collation = conn_coll;
         let client_enc = resolve_parse_encoding(opts.charset_client);
         match self
             .driver
@@ -403,10 +471,17 @@ impl Parser {
                 }
                 Err(match stream.toks.get(tok_index) {
                     Some(t) => {
-                        if let Some(lexer::TokenValue::InvalidError(diag)) =
-                            stream.arena.get(t.val_idx)
-                        {
-                            return Err(ParseError::Semantic(diag.clone()));
+                        match stream.arena.get(t.val_idx) {
+                            Some(lexer::TokenValue::InvalidError(diag)) => {
+                                return Err(ParseError::Semantic(diag.clone()));
+                            }
+                            Some(lexer::TokenValue::LexError(le)) => {
+                                return Err(ParseError::Lex {
+                                    pos: le.pos,
+                                    msg: le.msg.clone(),
+                                });
+                            }
+                            _ => {}
                         }
                         let raw = &sql[t.start..t.end];
                         ParseError::Syntax {

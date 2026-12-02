@@ -441,5 +441,109 @@ fn grammar_raw_bytes_edge_cases_from_clause_comments_concat_and_digester() {
     );
     if let Expr::Value(v) = first_select_field(&out.stmts[0]).expr.as_ref().unwrap() {
         assert_eq!(v.charset, "utf8");
+        // Empty collation_connection unconditionally falls back to "utf8mb4_bin" (Go yy_parser.go:470-477).
+        assert_eq!(v.collate, "utf8mb4_bin");
     }
+}
+
+#[test]
+fn like_escape_preserves_single_non_utf8_byte() {
+    // B1: 1-byte non-UTF-8 ESCAPE under utf8mb4 fast path and latin1 must not expand via U+FFFD
+    // to 3 bytes (which would falsely fail `spec.escape.len() > 1`) and must preserve the byte.
+    let u = opts("utf8mb4", "utf8mb4", "utf8mb4_bin", strict());
+    let out = parse_bytes(
+        b"SELECT _binary '\xffa' LIKE _binary '\xff%' ESCAPE '\xff'",
+        &u,
+    )
+    .expect("1-byte non-UTF-8 ESCAPE under utf8mb4 must succeed");
+    if let Expr::PatternLike(pl) = first_select_field(&out.stmts[0]).expr.as_ref().unwrap() {
+        assert_eq!(pl.escape, 0xff);
+        assert!(pl.escape_explicit);
+    } else {
+        panic!("expected PatternLike");
+    }
+
+    let l = opts("latin1", "latin1", "latin1_bin", strict());
+    let out = parse_bytes(b"SELECT a LIKE b ESCAPE '\xe9'", &l)
+        .expect("1-byte non-UTF-8 ESCAPE under latin1 must succeed");
+    if let Expr::PatternLike(pl) = first_select_field(&out.stmts[0]).expr.as_ref().unwrap() {
+        assert_eq!(pl.escape, 0xe9);
+        assert!(pl.escape_explicit);
+    } else {
+        panic!("expected PatternLike");
+    }
+
+    // 2-byte ESCAPE still fails with "Incorrect arguments to ESCAPE".
+    let err = parse_bytes(b"SELECT a LIKE b ESCAPE '\xe9\x80'", &l).unwrap_err();
+    assert!(
+        matches!(err, ParseError::Semantic(ref d) if d.msg.contains("ESCAPE")),
+        "expected ESCAPE error, got {err:?}"
+    );
+}
+
+#[test]
+fn deferred_lex_error_preserves_earlier_1300_and_syntax_error_order() {
+    // S1 (Lucky): in strict mode, an earlier invalid-charset 1300 token must beat a later
+    // unterminated string/ident lex error, matching Go's pull-based Scanner.Lex().
+    let g = opts("gbk", "gbk", "gbk_chinese_ci", strict());
+    let err = parse_bytes(b"SELECT 'a\x81'b' AS c", &g).unwrap_err();
+    assert!(
+        matches!(err, ParseError::Semantic(ref d) if d.code == 1300),
+        "expected 1300 before later lex error, got {err:?}"
+    );
+
+    let a = opts("ascii", "ascii", "ascii_bin", strict());
+    // Unterminated backtick after invalid ascii literal: 1300 must beat later lex error.
+    let err = parse_bytes(b"SELECT _binary'\x81`' AS `\x81", &a).unwrap_err();
+    assert!(
+        matches!(err, ParseError::Semantic(ref d) if d.code == 1300),
+        "expected 1300 before later lex error, got {err:?}"
+    );
+
+    // P3 (Lucky): an earlier syntax error must beat a later unterminated string literal.
+    let u = opts("utf8mb4", "utf8mb4", "utf8mb4_bin", strict());
+    let err = parse_bytes(b"SELECT ,'abc", &u).unwrap_err();
+    assert!(
+        matches!(err, ParseError::Syntax { pos: 7, ref near, .. } if near == ","),
+        "expected Syntax at ',' (pos 7), got {err:?}"
+    );
+
+    // When no earlier error occurs, the deferred LexError still surfaces as ParseError::Lex.
+    let err = parse_bytes(b"SELECT 'unterminated", &u).unwrap_err();
+    assert!(
+        matches!(err, ParseError::Lex { .. }),
+        "expected Lex error, got {err:?}"
+    );
+}
+
+#[test]
+fn parse_options_collation_canonicalization_and_with_charsets() {
+    // M1: empty collation_connection -> "utf8mb4_bin" unconditionally (even under latin1),
+    // and uppercase / utf8mb3_* collations canonicalize to lowercase &'static str.
+    let latin1_empty_coll = opts("latin1", "latin1", "", strict());
+    let out = parse_bytes(b"SELECT 'a'", &latin1_empty_coll).unwrap();
+    if let Expr::Value(v) = first_select_field(&out.stmts[0]).expr.as_ref().unwrap() {
+        assert_eq!(v.charset, "latin1");
+        assert_eq!(v.collate, "utf8mb4_bin");
+    } else {
+        panic!("expected Value");
+    }
+
+    let upper_coll = opts("utf8mb4", "UTF8MB3", "UTF8MB3_BIN", strict());
+    let out = parse_bytes(b"SELECT 'a'", &upper_coll).unwrap();
+    if let Expr::Value(v) = first_select_field(&out.stmts[0]).expr.as_ref().unwrap() {
+        assert_eq!(v.charset, "utf8");
+        assert_eq!(v.collate, "utf8_bin");
+    } else {
+        panic!("expected Value");
+    }
+
+    let built = ParseOptions::default().with_charsets("GBK", "UTF8MB3", "UTF8MB4_GENERAL_CI");
+    assert_eq!(built.charset_client, "gbk");
+    assert_eq!(built.charset_connection, "utf8");
+    assert_eq!(built.collation_connection, "utf8mb4_general_ci");
+    assert_eq!(
+        tidb_parser::normalize_collation_name("UTF8MB3_UNICODE_CI"),
+        "utf8_unicode_ci"
+    );
 }

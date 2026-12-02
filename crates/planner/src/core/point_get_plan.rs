@@ -1467,8 +1467,10 @@ pub fn build_schema_from_fields(
             }
             let col = find_col(tbl, col_name_expr)?;
             let mut as_name = ci(&col_name_expr.name);
+            let mut raw_col_name = None;
             if !field.as_name.o.is_empty() {
                 as_name = ci(&field.as_name);
+                raw_col_name = field.as_name_raw.clone();
             }
             names.push(Arc::new(FieldName {
                 db_name: db_name.clone(),
@@ -1476,6 +1478,7 @@ pub fn build_schema_from_fields(
                 tbl_name: tbl_name.clone(),
                 orig_col_name: col.name.clone(),
                 col_name: as_name,
+                raw_col_name,
                 ..Default::default()
             }));
             unfold.push(false);
@@ -1512,8 +1515,10 @@ fn try_extract_row_checksum_column(field: &SelectField, idx: usize) -> Option<(F
     orig_name.l.push_str("()");
     orig_name.o.push_str("()");
     let mut as_name = orig_name.clone();
+    let mut raw_col_name = None;
     if !field.as_name.o.is_empty() {
         as_name = ci(&field.as_name);
+        raw_col_name = field.as_name_raw.clone();
     }
     let (cs, cl) = default_charset_for_type(TypeString);
     let mut ftype = new_field_type(TypeString);
@@ -1524,6 +1529,7 @@ fn try_extract_row_checksum_column(field: &SelectField, idx: usize) -> Option<(F
     let name = FieldName {
         orig_col_name: orig_name.clone(),
         col_name: as_name,
+        raw_col_name,
         ..Default::default()
     };
     let column = Column {

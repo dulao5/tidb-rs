@@ -422,13 +422,13 @@ impl FromNode for VectorElementType {
 /// Parser-internal `likeEscapeSpec` (LIKE ... ESCAPE).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LikeEscapeSpec {
-    pub escape: String,
+    pub escape: Vec<u8>,
     pub explicit: bool,
 }
 impl FromNode for LikeEscapeSpec {
     fn from_node(_: Node) -> Self {
         LikeEscapeSpec {
-            escape: "\\".into(),
+            escape: b"\\".to_vec(),
             explicit: false,
         }
     }

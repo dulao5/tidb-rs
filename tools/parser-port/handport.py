@@ -434,14 +434,14 @@ for kind, is_like in [("LikeOrNotOp", "true"), ("IlikeOrNotOp", "false")]:
             p.fail("Incorrect arguments to ESCAPE", $span.start());
         }
         // ESCAPE '' is explicit with no escape character (Escape = 0).
-        let escape = spec.escape.as_bytes().first().copied().unwrap_or(0);
+        let escape = spec.escape.first().copied().unwrap_or(0);
         Expr::PatternLike(Box::new(PatternLikeOrIlikeExpr {
             expr: $1, pattern: $3, not: !$2, escape, escape_explicit: spec.explicit, is_like: %s,
         }))
     }""" % is_like)
-act("LikeOrIlikeEscapeOpt", "", "Box::new(LikeEscapeSpec { escape: \"\\\\\".into(), explicit: false })")
+act("LikeOrIlikeEscapeOpt", "", "Box::new(LikeEscapeSpec { escape: b\"\\\\\".to_vec(), explicit: false })")
 act("LikeOrIlikeEscapeOpt", "escape stringLit",
-    "Box::new(LikeEscapeSpec { escape: tok_text($lexer, &$2), explicit: true })")
+    "Box::new(LikeEscapeSpec { escape: tok_string_datum($lexer, &$2).into_str_bytes().unwrap_or_default(), explicit: true })")
 act("PredicateExpr", "BitExpr RegexpOrNotOp SimpleExpr",
     "Expr::PatternRegexp(Box::new(PatternRegexpExpr { expr: $1, pattern: $3, not: !$2 }))")
 act("PredicateExpr", "BitExpr memberof '(' SimpleExpr ')'", "call(JSON_MEMBER_OF, vec![$1, $4])")

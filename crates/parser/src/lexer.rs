@@ -45,6 +45,10 @@ pub(crate) enum TokenValue {
     /// Strict-mode `1300` error attached to a `t.invalid` token; surfaced only if the LR driver
     /// actually inspects/fails on this token (matching Go's pull-based `Lexer.Lex()`).
     InvalidError(Diagnostic),
+    /// Lexer error (e.g., unterminated string/comment or stray byte) deferred on a `t.invalid`
+    /// token at its exact position so earlier strict `1300` or syntax errors take precedence,
+    /// matching Go's pull-based `Scanner.Lex()`.
+    LexError(LexError),
 }
 
 impl TokenValue {
@@ -459,16 +463,25 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub(crate) fn tokenize(mut self) -> Result<TokenStream, LexError> {
-        self.tokenize_inner()?;
+    pub(crate) fn tokenize(mut self) -> TokenStream {
+        if let Err(e) = self.tokenize_inner() {
+            let pos = e.pos;
+            let val_idx = self.arena.push(TokenValue::LexError(e));
+            self.out.push(Tok {
+                id: self.tt.t.invalid,
+                start: pos,
+                end: pos,
+                val_idx,
+            });
+        }
         let arena = std::mem::take(&mut self.arena);
         let warnings = std::mem::take(&mut self.warnings);
         let toks = self.fuse();
-        Ok(TokenStream {
+        TokenStream {
             toks,
             arena,
             warnings,
-        })
+        }
     }
 
     /// Tokenize without multi-token fusion and stop cleanly on any lex error, returning all

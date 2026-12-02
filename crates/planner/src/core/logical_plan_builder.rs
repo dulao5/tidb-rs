@@ -1576,7 +1576,29 @@ impl<'ast> PlanBuilder<'ast> {
             _ => {
                 let field_name = field.text.trim_start_matches(['\t', '\n', ' ', '+', '(']);
                 let field_name = field_name.trim_end_matches(['\t', '\n', ' ', ')']);
-                Ok((CIStr::new(field_name), None))
+                let raw_out = field.text_raw.as_ref().and_then(|raw| {
+                    let mut slice = raw.as_slice();
+                    while let Some(&b) = slice.first() {
+                        if matches!(b, b'\t' | b'\n' | b' ' | b'+' | b'(') {
+                            slice = &slice[1..];
+                        } else {
+                            break;
+                        }
+                    }
+                    while let Some(&b) = slice.last() {
+                        if matches!(b, b'\t' | b'\n' | b' ' | b')') {
+                            slice = &slice[..slice.len() - 1];
+                        } else {
+                            break;
+                        }
+                    }
+                    if std::str::from_utf8(slice).is_err() {
+                        Some(slice.to_vec())
+                    } else {
+                        None
+                    }
+                });
+                Ok((CIStr::new(field_name), raw_out))
             }
         }
     }

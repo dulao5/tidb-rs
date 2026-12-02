@@ -663,6 +663,8 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         tbls.push(tbl);
     }
 
+    let (parse_charset_client, parse_charset_connection, parse_collation_connection) =
+        parse_opts.canonical_charsets();
     let mut prepared_obj = PlanCacheStmt {
         prepared_ast: prepared,
         resolve_ctx,
@@ -671,9 +673,9 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
         stmt_text: param_sql_text.to_owned(),
         stmt_raw_bytes: Arc::from(param_sql_bytes),
         parse_sql_mode: vars.sql_mode,
-        parse_charset_client: parse_opts.charset_client,
-        parse_charset_connection: parse_opts.charset_connection,
-        parse_collation_connection: parse_opts.collation_connection,
+        parse_charset_client,
+        parse_charset_connection,
+        parse_collation_connection,
         normalized_sql,
         sql_digest: digest,
         for_update_read,
@@ -1186,7 +1188,7 @@ pub fn new_plan_cache_key(
         | u8::from(engines.contains(&TiKV)) << 1
         | u8::from(has_tiflash) << 2;
 
-    if stmt.stmt_text.is_empty() {
+    if stmt.stmt_raw_bytes.is_empty() {
         return Err(tidb_base::errors::new("no statement text"));
     }
     if stmt.schema_version == 0 && !cfg!(test) {

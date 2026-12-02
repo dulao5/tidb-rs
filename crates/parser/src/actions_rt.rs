@@ -103,7 +103,7 @@ pub fn tok_text<L: SrcText + ?Sized>(l: &L, t: &Tok) -> String {
         match val {
             TokenValue::Str(s) => return s.clone(),
             TokenValue::RawBytes(b) => return crate::go_utf8_replace_per_byte(b),
-            TokenValue::InvalidError(_) => {}
+            TokenValue::InvalidError(_) | TokenValue::LexError(_) => {}
         }
     }
     let bytes = unquote_token_bytes(
@@ -124,7 +124,7 @@ pub fn tok_string_datum<L: SrcText + ?Sized>(l: &L, t: &Tok) -> Datum {
         match val {
             TokenValue::Str(s) => return Datum::Str(s.clone()),
             TokenValue::RawBytes(b) => return Datum::RawBytes(b.clone()),
-            TokenValue::InvalidError(_) => {}
+            TokenValue::InvalidError(_) | TokenValue::LexError(_) => {}
         }
     }
     Datum::from_str_bytes(unquote_token_bytes(
@@ -151,7 +151,7 @@ pub fn tok_field_as_name<L: SrcText + ?Sized>(l: &L, t: &Tok) -> FieldAsName {
                     raw_name: Some(b.clone()),
                 };
             }
-            TokenValue::InvalidError(_) => {}
+            TokenValue::InvalidError(_) | TokenValue::LexError(_) => {}
         }
     }
     FieldAsName {

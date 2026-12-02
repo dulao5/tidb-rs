@@ -1577,7 +1577,7 @@ PredicateExpr -> Expr:
             p.fail("Incorrect arguments to ESCAPE", $span.start());
         }
         // ESCAPE '' is explicit with no escape character (Escape = 0).
-        let escape = spec.escape.as_bytes().first().copied().unwrap_or(0);
+        let escape = spec.escape.first().copied().unwrap_or(0);
         Expr::PatternLike(Box::new(PatternLikeOrIlikeExpr {
             expr: $1, pattern: $3, not: !$2, escape, escape_explicit: spec.explicit, is_like: true,
         }))
@@ -1589,7 +1589,7 @@ PredicateExpr -> Expr:
             p.fail("Incorrect arguments to ESCAPE", $span.start());
         }
         // ESCAPE '' is explicit with no escape character (Escape = 0).
-        let escape = spec.escape.as_bytes().first().copied().unwrap_or(0);
+        let escape = spec.escape.first().copied().unwrap_or(0);
         Expr::PatternLike(Box::new(PatternLikeOrIlikeExpr {
             expr: $1, pattern: $3, not: !$2, escape, escape_explicit: spec.explicit, is_like: false,
         }))
@@ -1603,8 +1603,8 @@ RegexpSym -> String:
   | rlike { tok_text($lexer, &$1) }
   ;
 LikeOrIlikeEscapeOpt -> Box<LikeEscapeSpec>:
-     %prec empty { Box::new(LikeEscapeSpec { escape: "\\".into(), explicit: false }) }
-  | escape stringLit { Box::new(LikeEscapeSpec { escape: tok_text($lexer, &$2), explicit: true }) }
+     %prec empty { Box::new(LikeEscapeSpec { escape: b"\\".to_vec(), explicit: false }) }
+  | escape stringLit { Box::new(LikeEscapeSpec { escape: tok_string_datum($lexer, &$2).into_str_bytes().unwrap_or_default(), explicit: true }) }
   ;
 Field -> Box<SelectField>:
     '*' %prec '*' { Box::new(SelectField { wild_card: Some(Box::new(WildCardField::default())), ..Default::default() }) }
