@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use futures::future::try_join_all;
+use futures::future::join_all;
 use tidb_base::Error;
 use tidb_base::config;
 use tidb_base::errors::trace;
@@ -21,7 +21,7 @@ use tidb_infoschema::InfoSchemaV2;
 use tidb_infoschema::table::TableRef;
 use tidb_parser::types::FieldType;
 use tidb_sessionctx::variable::tidb_vars::StatsCacheMemQuota;
-use tidb_types::datum::new_bytes_datum;
+use tidb_types::datum::{Datum, new_bytes_datum};
 use tokio::sync::Semaphore;
 
 use crate::cmsketch::{decode_cm_sketch_and_top_n, new_top_n};
@@ -494,11 +494,10 @@ impl Handle {
             let snap_ref = Arc::clone(&snap);
             let sem_ref = Arc::clone(&sem);
             futs.push(async move {
-                let _permit = sem_ref
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| tidb_base::errors::new("initStats semaphore closed"))?;
-                let res = self
+                let Ok(_permit) = sem_ref.acquire_owned().await else {
+                    return;
+                };
+                if let Err(err) = self
                     .init_stats_histograms_by_paging(
                         snap_ref.as_ref(),
                         is,
@@ -506,13 +505,15 @@ impl Handle {
                         task,
                         total_memory,
                     )
-                    .await;
+                    .await
+                {
+                    tidb_base::log_error!("load stats failed", "error" => &err);
+                }
                 tokio::task::yield_now().await;
-                res
             });
             next_tid = next;
         }
-        try_join_all(futs).await?;
+        join_all(futs).await;
         Ok(())
     }
 
@@ -644,22 +645,23 @@ impl Handle {
             let snap_ref = Arc::clone(&snap);
             let sem_ref = Arc::clone(&sem);
             futs.push(async move {
-                let _permit = sem_ref
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| tidb_base::errors::new("initStats semaphore closed"))?;
+                let Ok(_permit) = sem_ref.acquire_owned().await else {
+                    return;
+                };
                 if is_full_cache(cache, total_memory) {
-                    return Ok(());
+                    return;
                 }
-                let res = self
+                if let Err(err) = self
                     .init_stats_top_n_by_paging(snap_ref.as_ref(), cache, task, total_memory)
-                    .await;
+                    .await
+                {
+                    tidb_base::log_error!("load stats failed", "error" => &err);
+                }
                 tokio::task::yield_now().await;
-                res
             });
             next_tid = next;
         }
-        try_join_all(futs).await?;
+        join_all(futs).await;
         Ok(())
     }
 
@@ -731,7 +733,10 @@ impl Handle {
                 continue;
             };
             let mut idx = idx_arc.copy();
-            let lower = new_bytes_datum(row.lower_bound.clone());
+            let lower = match &row.lower_bound {
+                Some(b) => new_bytes_datum(b.clone()),
+                None => Datum::default(),
+            };
             let upper = new_bytes_datum(row.upper_bound.clone());
             idx.histogram
                 .append_bucket_with_ndv(&lower, &upper, row.count, row.repeats, row.ndv);
@@ -831,25 +836,26 @@ impl Handle {
             let snap_ref = Arc::clone(&snap);
             let sem_ref = Arc::clone(&sem);
             futs.push(async move {
-                let _permit = sem_ref
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| tidb_base::errors::new("initStats semaphore closed"))?;
+                let Ok(_permit) = sem_ref.acquire_owned().await else {
+                    return;
+                };
                 if is_full_cache(cache, total_memory) {
-                    return Ok(());
+                    return;
                 }
-                let res = self
+                if let Err(err) = self
                     .init_stats_buckets_by_paging(snap_ref.as_ref(), cache, task)
-                    .await;
+                    .await
+                {
+                    tidb_base::log_error!("load stats failed", "error" => &err);
+                }
                 tokio::task::yield_now().await;
-                res
             });
             next_tid = next;
             if is_full_cache(cache, total_memory) {
                 break;
             }
         }
-        try_join_all(futs).await?;
+        join_all(futs).await;
         Ok(())
     }
 

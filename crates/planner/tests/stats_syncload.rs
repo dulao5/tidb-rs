@@ -856,7 +856,7 @@ impl StatsEnv {
                 bucket_id: 0,
                 count: bucket_count,
                 repeats: 5,
-                lower_bound: b"1".to_vec(),
+                lower_bound: Some(b"1".to_vec()),
                 upper_bound: b"1000".to_vec(),
                 ndv: 999,
             },
@@ -867,7 +867,7 @@ impl StatsEnv {
                 bucket_id: 0,
                 count: bucket_count,
                 repeats: 5,
-                lower_bound: idx_lo,
+                lower_bound: Some(idx_lo),
                 upper_bound: idx_hi,
                 ndv: 999,
             },
@@ -905,7 +905,10 @@ impl StatsEnv {
                     new_int_datum(b.count),
                     new_int_datum(b.repeats),
                     new_bytes_datum(b.upper_bound),
-                    new_bytes_datum(b.lower_bound),
+                    match b.lower_bound {
+                        Some(v) => new_bytes_datum(v),
+                        None => Datum::default(),
+                    },
                     new_int_datum(b.ndv),
                 ],
             );
@@ -1447,8 +1450,10 @@ fn virtual_cols_timeout_pseudo_fallback_and_used_stats_info() {
 
     let prev_pseudo_timeout = StatsLoadPseudoTimeout.load(Ordering::SeqCst);
 
-    // 2a. StatsLoadPseudoTimeout = true -> Ok(()), sets IsSyncStatsFailed & warning.
-    StatsLoadPseudoTimeout.store(true, Ordering::SeqCst);
+    // 2a. Slow/unserved leader group: per-group deadline fires at or before statement timeout,
+    //     logging "sync load took too long to return" and returning Ok(()) even when
+    //     StatsLoadPseudoTimeout = false (matching Go DoChan timer semantics).
+    StatsLoadPseudoTimeout.store(false, Ordering::SeqCst);
     {
         let mut vars = new_vars();
         let mut pctx = PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
@@ -1463,27 +1468,63 @@ fn virtual_cols_timeout_pseudo_fallback_and_used_stats_info() {
             full_load: true,
         };
         request_load_stats(&mut pctx, &[item], 15).unwrap();
+        sync_wait_stats_load(&mut pctx)
+            .expect("leader group timeout logs and continues like Go DoChan");
+        assert!(!pctx.vars.stmt_ctx().is_sync_stats_failed);
+    }
+
+    // 2b. Statement timeout firing strictly before an existing shared singleflight group's
+    //     deadline honors StatsLoadPseudoTimeout (ON -> warning + skip plan cache; OFF -> error).
+    let item_col = StatsLoadItem {
+        table_item_id: TableItemID {
+            table_id: SBTEST_TID,
+            id: 2,
+            is_index: false,
+            is_sync_load_failed: false,
+        },
+        full_load: true,
+    };
+    let item_idx = StatsLoadItem {
+        table_item_id: TableItemID {
+            table_id: SBTEST_TID,
+            id: 1,
+            is_index: true,
+            is_sync_load_failed: false,
+        },
+        full_load: true,
+    };
+    // Prime long-lived in-flight groups (5s) so shorter (15ms) statements hit statement timeout.
+    {
+        let mut leader_vars = new_vars();
+        let mut leader_pctx = PlanCtx::new(&mut leader_vars, es::new_expr_context(Vec::new()));
+        leader_pctx.stats_handle = Some(Arc::clone(&sh));
+        request_load_stats(
+            &mut leader_pctx,
+            &[item_col.clone(), item_idx.clone()],
+            5_000,
+        )
+        .unwrap();
+    }
+
+    // StatsLoadPseudoTimeout = true -> Ok(()), sets IsSyncStatsFailed & warning.
+    StatsLoadPseudoTimeout.store(true, Ordering::SeqCst);
+    {
+        let mut vars = new_vars();
+        let mut pctx = PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+        pctx.stats_handle = Some(Arc::clone(&sh));
+        request_load_stats(&mut pctx, &[item_col], 15).unwrap();
         sync_wait_stats_load(&mut pctx).expect("pseudo timeout fallback returns Ok");
         assert!(pctx.vars.stmt_ctx().is_sync_stats_failed);
         assert!(pctx.vars.stmt_ctx().warning_count() > 0);
     }
 
-    // 2b. StatsLoadPseudoTimeout = false -> returns timeout error.
+    // StatsLoadPseudoTimeout = false -> returns timeout error.
     StatsLoadPseudoTimeout.store(false, Ordering::SeqCst);
     {
         let mut vars = new_vars();
         let mut pctx = PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
         pctx.stats_handle = Some(Arc::clone(&sh));
-        let item = StatsLoadItem {
-            table_item_id: TableItemID {
-                table_id: SBTEST_TID,
-                id: 1,
-                is_index: true,
-                is_sync_load_failed: false,
-            },
-            full_load: true,
-        };
-        request_load_stats(&mut pctx, &[item], 15).unwrap();
+        request_load_stats(&mut pctx, &[item_idx], 15).unwrap();
         let err = sync_wait_stats_load(&mut pctx).unwrap_err();
         assert!(err.to_string().contains("sync load stats timeout"));
         assert!(pctx.vars.stmt_ctx().is_sync_stats_failed);

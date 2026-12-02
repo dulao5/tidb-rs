@@ -1708,15 +1708,31 @@ impl UsedStatsInfo {
 pub struct StatsLoadWaiter {
     state: Mutex<Option<Result<StatsLoadResult, Error>>>,
     cvar: Condvar,
+    /// Per-group deadline matching Go `statsSyncLoad.SendLoadRequests`'s `DoChan` timer.
+    /// When set and `<= stmt_deadline`, expiry resolves the shared group with
+    /// `"sync load took too long to return"` rather than failing the statement with
+    /// `"sync load stats timeout"`.
+    group_deadline: Option<Instant>,
 }
 
 impl StatsLoadWaiter {
-    /// Creates an incomplete waiter.
+    /// Creates an incomplete waiter without a per-group deadline.
     // glue: constructor for singleflight StatsLoadWaiter
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(None),
             cvar: Condvar::new(),
+            group_deadline: None,
+        })
+    }
+
+    /// Creates an incomplete waiter with a per-group timeout deadline matching Go's `DoChan` timer.
+    // glue: constructor for singleflight StatsLoadWaiter with group deadline
+    pub fn with_group_deadline(group_deadline: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(None),
+            cvar: Condvar::new(),
+            group_deadline: Some(group_deadline),
         })
     }
 
@@ -1726,7 +1742,14 @@ impl StatsLoadWaiter {
         Arc::new(Self {
             state: Mutex::new(Some(res)),
             cvar: Condvar::new(),
+            group_deadline: None,
         })
+    }
+
+    /// Returns true if a result has already been recorded on this waiter.
+    // glue: inspects completion state of StatsLoadWaiter
+    pub fn is_completed(&self) -> bool {
+        lock(&self.state).is_some()
     }
 
     /// Marks the waiter completed (idempotent: first completion wins) and wakes all waiters.
@@ -1739,34 +1762,62 @@ impl StatsLoadWaiter {
         }
     }
 
-    /// Waits up to `timeout` for the result; returns `None` on timeout.
-    // glue: synchronous bounded wait for SyncWaitStatsLoad
-    pub fn wait_timeout(&self, timeout: Duration) -> Option<Result<StatsLoadResult, Error>> {
+    /// Waits until `stmt_deadline` (or `self.group_deadline`, whichever is earlier).
+    ///
+    /// If `self.group_deadline` expires at or before `stmt_deadline` without a worker result,
+    /// completes the shared waiter with `"sync load took too long to return"` and returns
+    /// `Some(Err(...))`, matching Go's `DoChan` timer firing before `SyncWaitStatsLoad`'s timer.
+    /// If `stmt_deadline` expires strictly before `self.group_deadline` (or `group_deadline` is
+    /// `None`), returns `None` without completing the shared waiter.
+    // glue: synchronous bounded wait with per-group deadline for SyncWaitStatsLoad
+    pub fn wait_until(&self, stmt_deadline: Instant) -> Option<Result<StatsLoadResult, Error>> {
         let mut guard = lock(&self.state);
         if let Some(res) = guard.as_ref() {
             return Some(res.clone());
         }
-        if timeout.is_zero() {
-            return None;
-        }
-        let deadline = Instant::now() + timeout;
+        let group_wins = self.group_deadline.is_some_and(|gd| gd <= stmt_deadline);
+        let effective_deadline = match self.group_deadline {
+            Some(gd) if gd <= stmt_deadline => gd,
+            _ => stmt_deadline,
+        };
         loop {
             let now = Instant::now();
-            if now >= deadline {
-                return guard.as_ref().cloned();
+            if now >= effective_deadline {
+                if let Some(res) = guard.as_ref() {
+                    return Some(res.clone());
+                }
+                if group_wins {
+                    let err = Err(tidb_base::errors::new("sync load took too long to return"));
+                    *guard = Some(err.clone());
+                    self.cvar.notify_all();
+                    return Some(err);
+                }
+                return None;
             }
             let (g, wait_res) = self
                 .cvar
-                .wait_timeout(guard, deadline - now)
+                .wait_timeout(guard, effective_deadline - now)
                 .unwrap_or_else(|e| e.into_inner());
             guard = g;
             if let Some(res) = guard.as_ref() {
                 return Some(res.clone());
             }
             if wait_res.timed_out() {
+                if group_wins {
+                    let err = Err(tidb_base::errors::new("sync load took too long to return"));
+                    *guard = Some(err.clone());
+                    self.cvar.notify_all();
+                    return Some(err);
+                }
                 return None;
             }
         }
+    }
+
+    /// Waits up to `timeout` for the result; returns `None` on timeout.
+    // glue: synchronous bounded wait for SyncWaitStatsLoad
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<Result<StatsLoadResult, Error>> {
+        self.wait_until(Instant::now() + timeout)
     }
 }
 

@@ -910,7 +910,10 @@ impl<'a> KvStatsWriter<'a> {
             new_int_datum(row.count),
             new_int_datum(row.repeats),
             new_bytes_datum(row.upper_bound.clone()),
-            new_bytes_datum(row.lower_bound.clone()),
+            match &row.lower_bound {
+                Some(b) => new_bytes_datum(b.clone()),
+                None => Datum::default(),
+            },
             new_int_datum(row.ndv),
         ];
         if self.bundle.layout == Layout::NonClustered {
@@ -1131,7 +1134,7 @@ fn populate_sample_dataset_into(
         bucket_id: 0,
         count: 500,
         repeats: 10,
-        lower_bound: b"1".to_vec(),
+        lower_bound: Some(b"1".to_vec()),
         upper_bound: b"100".to_vec(),
         ndv: 50,
     });
@@ -1142,7 +1145,7 @@ fn populate_sample_dataset_into(
         bucket_id: 1,
         count: 500,
         repeats: 5,
-        lower_bound: b"101".to_vec(),
+        lower_bound: Some(b"101".to_vec()),
         upper_bound: b"200".to_vec(),
         ndv: 50,
     });
@@ -1155,7 +1158,7 @@ fn populate_sample_dataset_into(
         bucket_id: 0,
         count: 400,
         repeats: 4,
-        lower_bound: vec![0x01, 0x00, 0x00, 0x01],
+        lower_bound: Some(vec![0x01, 0x00, 0x00, 0x01]),
         upper_bound: vec![0x01, 0x00, 0x01, 0x00],
         ndv: 100,
     });
@@ -1166,7 +1169,7 @@ fn populate_sample_dataset_into(
         bucket_id: 1,
         count: 900,
         repeats: 8,
-        lower_bound: vec![0x01, 0x00, 0x01, 0x01],
+        lower_bound: Some(vec![0x01, 0x00, 0x01, 0x01]),
         upper_bound: vec![0x01, 0x00, 0x02, 0x00],
         ndv: 120,
     });
@@ -1798,7 +1801,7 @@ fn init_stats_bounded_concurrency_on_two_thread_control_runtime() {
                 bucket_id: 0,
                 count: 100,
                 repeats: 2,
-                lower_bound: vec![0x01, 0x01],
+                lower_bound: Some(vec![0x01, 0x01]),
                 upper_bound: vec![0x01, 0x10],
                 ndv: 50,
             });
@@ -1896,24 +1899,23 @@ fn domain_stats_loops_cold_lite_syncload_and_incremental_idx_ver_both_layouts() 
         domain.info_cache().insert(Arc::clone(&bundle.is), 100);
         domain.set_stats_lease(Some(Duration::from_millis(40)));
 
-        let prev_lite = config::get_global_config().performance.lite_init_stats;
-        config::update_global(|c| c.performance.lite_init_stats = true);
-
         ctrl.block_on(async {
             let _guard = STATS_KV_TEST_LOCK.lock().await;
+            let prev_lite = config::get_global_config().performance.lite_init_stats;
+            config::update_global(|c| c.performance.lite_init_stats = true);
             reset_max_tid_record_for_test();
             domain
                 .load_and_update_stats_loop(&ctrl.handle())
                 .expect("LoadAndUpdateStatsLoop");
             assert!(domain.stats_updating());
             let stats_handle = domain.stats_handle().expect("StatsHandle initialized");
-            tokio::time::timeout(Duration::from_secs(5), stats_handle.wait_init_stats_done())
-                .await
-                .expect("InitStatsLite completed");
+            let wait_res =
+                tokio::time::timeout(Duration::from_secs(5), stats_handle.wait_init_stats_done())
+                    .await;
+            config::update_global(|c| c.performance.lite_init_stats = prev_lite);
+            wait_res.expect("InitStatsLite completed");
             assert!(stats_handle.is_init_stats_done());
         });
-
-        config::update_global(|c| c.performance.lite_init_stats = prev_lite);
 
         let stats_handle = domain.stats_handle().expect("StatsHandle");
         let cold_snap = stats_handle
@@ -2107,7 +2109,7 @@ fn init_stats_10000_tables_on_two_thread_control_runtime() {
                 bucket_id: 0,
                 count: 8_500,
                 repeats: 10,
-                lower_bound: b"1".to_vec(),
+                lower_bound: Some(b"1".to_vec()),
                 upper_bound: b"1000".to_vec(),
                 ndv: 499,
             });
@@ -2140,7 +2142,7 @@ fn init_stats_10000_tables_on_two_thread_control_runtime() {
                 bucket_id: 0,
                 count: 8_500,
                 repeats: 10,
-                lower_bound: idx_lo.clone(),
+                lower_bound: Some(idx_lo.clone()),
                 upper_bound: idx_hi.clone(),
                 ndv: 499,
             });
@@ -2188,7 +2190,11 @@ fn init_stats_10000_tables_on_two_thread_control_runtime() {
         );
 
         let t0 = Instant::now();
-        handle_lite.init_stats_lite().await.expect("InitStatsLite 10k tables");
+        let h_lite = Arc::clone(&handle_lite);
+        tokio::spawn(async move { h_lite.init_stats_lite().await })
+            .await
+            .expect("InitStatsLite task joined")
+            .expect("InitStatsLite 10k tables");
         let lite_ms = t0.elapsed().as_millis();
 
         stop_lite.store(true, Ordering::Relaxed);
@@ -2229,7 +2235,11 @@ fn init_stats_10000_tables_on_two_thread_control_runtime() {
             .concurrently_init_stats;
         config::update_global(|c| c.performance.concurrently_init_stats = true);
         let t1 = Instant::now();
-        let full_res = handle_full.init_stats(&bundle.is).await;
+        let h_full = Arc::clone(&handle_full);
+        let is_full = Arc::clone(&bundle.is);
+        let full_res = tokio::spawn(async move { h_full.init_stats(&is_full).await })
+            .await
+            .expect("InitStats task joined");
         let full_ms = t1.elapsed().as_millis();
         config::update_global(|c| c.performance.concurrently_init_stats = prev_conc);
         full_res.expect("InitStats 10k tables");
@@ -2275,4 +2285,233 @@ fn init_stats_10000_tables_on_two_thread_control_runtime() {
     });
 
     ctrl.shutdown_timeout(Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn stats_buckets_null_lower_bound_stays_null() {
+    let _guard = STATS_KV_TEST_LOCK.lock().await;
+    for layout in [Layout::Clustered, Layout::NonClustered] {
+        let user_tbl = build_user_table_info(510, "t510");
+        let bundle = StatsSchemaBundle::new(layout, &[user_tbl]);
+        let mut w = KvStatsWriter::new(&bundle);
+        w.write_meta(&StatsMetaRow {
+            version: 100,
+            table_id: 510,
+            modify_count: 0,
+            count: 500,
+            snapshot: 0,
+            last_stats_histograms_version: Some(100),
+        });
+        // Column 2 (INT) and Index 1 histograms + buckets with SQL NULL lower_bound.
+        w.write_hist(&StatsHistogramRow {
+            table_id: 510,
+            is_index: 0,
+            hist_id: 2,
+            distinct_count: 100,
+            version: 100,
+            null_count: 10,
+            cm_sketch: Vec::new(),
+            tot_col_size: 4000,
+            stats_ver: 2,
+            correlation: 0.0,
+            flag: 1,
+            last_analyze_pos: None,
+        });
+        w.write_hist(&StatsHistogramRow {
+            table_id: 510,
+            is_index: 1,
+            hist_id: 1,
+            distinct_count: 100,
+            version: 100,
+            null_count: 10,
+            cm_sketch: Vec::new(),
+            tot_col_size: 0,
+            stats_ver: 2,
+            correlation: 0.0,
+            flag: 1,
+            last_analyze_pos: None,
+        });
+        w.write_bucket(&StatsBucketRow {
+            table_id: 510,
+            is_index: 0,
+            hist_id: 2,
+            bucket_id: 0,
+            count: 500,
+            repeats: 5,
+            lower_bound: None,
+            upper_bound: b"100".to_vec(),
+            ndv: 100,
+        });
+        w.write_bucket(&StatsBucketRow {
+            table_id: 510,
+            is_index: 1,
+            hist_id: 1,
+            bucket_id: 0,
+            count: 500,
+            repeats: 5,
+            lower_bound: None,
+            upper_bound: vec![0x01, 0x00, 0x01, 0x00],
+            ndv: 100,
+        });
+
+        let store = MockMvccStore::new(100);
+        store.put_snapshot(100, w.finish());
+        let reader = Arc::new(DomainStatsStorageReader::new(
+            Arc::new(SharedMockStore(Arc::clone(&store))),
+            Arc::clone(&bundle.info_cache),
+            MetaReadPolicy::default(),
+        ));
+
+        // 1. Direct snapshot read preserves lower_bound = None (not Some(vec![])).
+        let snap = tidb_statistics::handle::storage_read::StatsStorageReader::open_snapshot(
+            reader.as_ref(),
+            None,
+        )
+        .await
+        .expect("open snapshot");
+        let col_rows = snap.read_stats_buckets(510, 0, 2, 0).await.unwrap();
+        assert_eq!(col_rows.len(), 1);
+        assert!(
+            col_rows[0].lower_bound.is_none(),
+            "layout={layout:?}: NULL column lower_bound must decode as None"
+        );
+        let idx_rows = snap.read_stats_buckets(510, 1, 1, 0).await.unwrap();
+        assert_eq!(idx_rows.len(), 1);
+        assert!(
+            idx_rows[0].lower_bound.is_none(),
+            "layout={layout:?}: NULL index lower_bound must decode as None"
+        );
+
+        // 2. histogram_from_storage_with_priority (syncload/full-load path) keeps NULL datum
+        //    for both INT column and index buckets.
+        let int_tp = FieldType::new(TypeLonglong);
+        let col_hg = tidb_statistics::handle::storage_read::histogram_from_storage_with_priority(
+            snap.as_ref(),
+            510,
+            2,
+            &int_tp,
+            100,
+            0,
+            100,
+            10,
+            4000,
+            0.0,
+            0,
+        )
+        .await
+        .expect("load INT column histogram with NULL lower_bound");
+        assert_eq!(col_hg.len(), 1);
+        assert!(
+            col_hg.get_lower(0).is_null(),
+            "layout={layout:?}: column bucket lower_bound must be KindNull"
+        );
+        assert_eq!(col_hg.get_upper(0).get_int64(), 100);
+
+        let blob_tp = FieldType::new(TypeBlob);
+        let idx_hg = tidb_statistics::handle::storage_read::histogram_from_storage_with_priority(
+            snap.as_ref(),
+            510,
+            1,
+            &blob_tp,
+            100,
+            1,
+            100,
+            10,
+            0,
+            0.0,
+            0,
+        )
+        .await
+        .expect("load index histogram with NULL lower_bound");
+        assert_eq!(idx_hg.len(), 1);
+        assert!(
+            idx_hg.get_lower(0).is_null(),
+            "layout={layout:?}: index bucket lower_bound must be KindNull"
+        );
+
+        // 3. InitStats bootstrap path keeps NULL datum for index bucket lower_bound too.
+        reset_max_tid_record_for_test();
+        let handle = new_handle(Duration::from_secs(3), reader, None).unwrap();
+        handle.init_stats(&bundle.is).await.expect("InitStats");
+        let tbl = handle
+            .get_non_pseudo_physical_table_stats(510)
+            .expect("table 510 loaded");
+        let idx1 = tbl.get_idx(1).expect("idx 1 loaded");
+        assert_eq!(idx1.histogram.len(), 1);
+        assert!(
+            idx1.histogram.get_lower(0).is_null(),
+            "layout={layout:?}: InitStats index bucket lower_bound must be KindNull"
+        );
+        handle.close();
+    }
+}
+
+#[tokio::test]
+async fn dangling_stats_index_entry_logs_warning_and_continues() {
+    let _guard = STATS_KV_TEST_LOCK.lock().await;
+    let sink = tidb_log::sink::MemorySink::new();
+    let cfg = tidb_base::config::LogConfig {
+        level: "debug".to_owned(),
+        format: "text".to_owned(),
+        disable_timestamp: true,
+        disable_error_verbose: true,
+        ..tidb_base::config::LogConfig::default()
+    };
+    tidb_log::init_logger_with_sinks(
+        &cfg,
+        "",
+        Arc::clone(&sink) as Arc<dyn tidb_log::LogSink>,
+        None,
+    )
+    .unwrap();
+
+    let user_tbl = build_user_table_info(610, "t610");
+    let bundle = StatsSchemaBundle::new(Layout::NonClustered, &[user_tbl]);
+    let mut w = KvStatsWriter::new(&bundle);
+    w.write_meta(&StatsMetaRow {
+        version: 200,
+        table_id: 610,
+        modify_count: 1,
+        count: 1000,
+        snapshot: 0,
+        last_stats_histograms_version: Some(200),
+    });
+    // Inject a dangling `idx_ver` index entry whose table row record is missing.
+    w.write_index_entry(
+        bundle.meta.id,
+        1,
+        false,
+        &[new_uint_datum(150)],
+        &Handle::Int(IntHandle(999_999)),
+    );
+
+    let store = MockMvccStore::new(200);
+    store.put_snapshot(200, w.finish());
+    let reader = DomainStatsStorageReader::new(
+        Arc::new(SharedMockStore(Arc::clone(&store))),
+        Arc::clone(&bundle.info_cache),
+        MetaReadPolicy::default(),
+    );
+
+    let snap =
+        tidb_statistics::handle::storage_read::StatsStorageReader::open_snapshot(&reader, None)
+            .await
+            .expect("open snapshot");
+    let rows = snap
+        .read_stats_meta_since(100, None)
+        .await
+        .expect("dangling index entry must log and skip without aborting scan");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].table_id, 610);
+    assert_eq!(rows[0].version, 200);
+
+    let output = sink.snapshot_string();
+    assert!(
+        output.contains("stats index entry points to missing table row"),
+        "expected missing-row warning log, got: {output}"
+    );
+    assert!(
+        output.contains("idx_ver"),
+        "expected index name in warning log, got: {output}"
+    );
 }

@@ -15,3 +15,14 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 - [x] `asyncload.AsyncLoadHistogramNeededItems`：128 分片 `NeededStatsMap` 队列与 `LoadNeededHistograms` / `CleanFakeItemsForShowHistInFlights`（已在 VS2-06a 移植至 `crates/statistics/src/asyncload.rs` 与 `handle/storage_read.rs`，解除原 `neededStatsMap.Insert` 桩）
 - [x] `recordUsedItemStatsStatus`（D10.6，`crates/planner/src/cardinality/trace.rs`）与 P1-1 的 used-stats 记录一起（已在 VS2-05 移植）
 - [x] 淘汰：`HistColl.DropEvicted`、`Column` / `Index` 的 `DropUnnecessaryData`（在副本上调用，Go `lfu_cache.go:190`；已在 VS2-05 移植）
+
+## 后续切片跟踪项（来自 VS2-06a `#648` / VS2-06b `#652` 评审）
+
+- [ ] **VS2-07 (`EXPLAIN` / used-stats 接线)**：`initStats`（`crates/planner/src/core/stats.rs`）记录 `StmtCtx.GetUsedStatsInfo`（对齐 Go `pkg/planner/core/stats.go:525-533`），并接线生产路径调用 `load_table_stats`，使 `EXPLAIN` 的 `stats:partial[...]` 与慢日志 `Stats:` 字段对齐 Go。
+- [ ] **VS2-07 / 规模化性能准备**：
+  - `init_stats_buckets_4_chunk` 按索引逐行克隆 `Table` 的 `O(buckets^2)` 拷贝优化为每表/每页批量合并再替换（`crates/statistics/src/handle/bootstrap.rs`）。
+  - `stats_top_n` 热点读取可按需改用 `batch_get` 与按页快照/GC safepoint 边界检查。
+  - `Lfu` 缓存统计对齐（非 `Put` 路径计数与衰减策略）与 `send_load_requests` 队列满时按批次并发入队（避免单语句 N 个缺失项在满队列时串行阻塞 N×timeout）。
+- [ ] **VS2-08（Domain 切流与运维配置）**：
+  - 将 `performance.stats-lease` 配置接线到 `Domain` 初始化（替代当前默认 3s 硬编码），并对齐 Go 负 lease / `None` lease 语义（仍创建 `StatsHandle` 与 `SubLoadWorker`，仅跳过 `loadStatsWorker`）。
+  - 为 `init_stats` / `update` 循环接入 `exit_rx` 协作取消（对齐 Go `cancelFns`，避免停机等待 5s abort）。

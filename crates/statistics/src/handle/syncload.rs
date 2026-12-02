@@ -92,17 +92,23 @@ impl SyncLoadSingleFlight {
     fn acquire(&self, key: &str, timeout: Duration) -> (Arc<StatsLoadWaiter>, bool) {
         let now = Instant::now();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.get(key)
-            && now < existing.expires_at
-        {
-            return (Arc::clone(&existing.waiter), false);
+        if let Some(existing) = guard.get(key) {
+            if now < existing.expires_at && !existing.waiter.is_completed() {
+                return (Arc::clone(&existing.waiter), false);
+            }
+            if now >= existing.expires_at {
+                existing.waiter.complete(Err(tidb_base::errors::new(
+                    "sync load took too long to return",
+                )));
+            }
         }
-        let waiter = StatsLoadWaiter::new();
+        let expires_at = now + timeout;
+        let waiter = StatsLoadWaiter::with_group_deadline(expires_at);
         guard.insert(
             key.to_owned(),
             InFlightEntry {
                 waiter: Arc::clone(&waiter),
-                expires_at: now + timeout,
+                expires_at,
             },
         );
         (waiter, true)
@@ -458,8 +464,7 @@ impl StatsSyncLoad {
 
         let deadline = Instant::now() + timeout;
         for waiter in &result_waiters {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match waiter.wait_timeout(remaining) {
+            match waiter.wait_until(deadline) {
                 Some(result) => {
                     sync_load_inc();
                     match result {
@@ -1016,7 +1021,16 @@ impl StatsSyncLoad {
     /// writeToTimeoutChan writes in a nonblocking way; if the queue is full, the task is dropped.
     // go: statsSyncLoad.writeToTimeoutChan L1
     fn write_to_timeout_chan(&self, task: NeededItemTask) {
-        let _ = self.stats_load.timeout_items_ch.try_push(task);
+        if let Err(mut dropped) = self.stats_load.timeout_items_ch.try_push(task) {
+            // Detach singleflight before drop so the waiter gets the timeout error rather than
+            // the shutdown sentinel from NeededItemTask::drop.
+            if let Some((sf, key)) = dropped.singleflight.take() {
+                sf.release(&key, &dropped.result_waiter);
+            }
+            dropped.result_waiter.complete(Err(tidb_base::errors::new(
+                "sync load took too long to return",
+            )));
+        }
     }
 
     /// updateCachedItem updates the loaded column/index hist into the global statsCache (N13 COW).

@@ -1929,9 +1929,6 @@ impl Domain {
             release_fn().await;
         }
         self.exit_tx.send_replace(true);
-        if let Some(h) = self.stats_handle() {
-            h.close();
-        }
         let mut handles: Vec<JoinHandle<()>> = [
             self.schema_loop_handle.lock().take(),
             self.mdl_check_handle.lock().take(),
@@ -1952,6 +1949,10 @@ impl Domain {
                 h.abort();
                 let _ = h.await;
             }
+        }
+        // Close the stats handle after workers and loops exit (Go `domain.go:1316-1318`).
+        if let Some(h) = self.stats_handle() {
+            h.close();
         }
         if let Some(info) = &info {
             // Intentional #576 / D06.5 spec §6 decision (see Domain::close's `// go:` note):
@@ -2015,6 +2016,9 @@ impl Domain {
         let h = new_handle(lease, reader, Some(is_provider))?;
         let sys_var_cache = self.sys_var_cache();
         let skip_provider: SkipColumnTypesProvider = Arc::new(move || {
+            if sys_var_cache.needs_rebuild() {
+                return Ok(std::collections::BTreeSet::new());
+            }
             let val = sys_var_cache
                 .global_var(TiDBAnalyzeSkipColumnTypes)
                 .unwrap_or_default();
@@ -2036,8 +2040,10 @@ impl Domain {
         let cfg_concurrency = config::get_global_config()
             .performance
             .stats_load_concurrency;
-        let worker_count = if cfg_concurrency <= 0 {
+        let worker_count = if cfg_concurrency == 0 {
             get_sync_load_concurrency_by_cpu()
+        } else if cfg_concurrency < 0 {
+            0
         } else {
             cfg_concurrency as usize
         };
@@ -2052,6 +2058,7 @@ impl Domain {
         self: &Arc<Self>,
         handle: &tokio::runtime::Handle,
     ) -> Result<(), Error> {
+        // log-skip: pkg/domain/domain.go:2545 statsOwner election is not ported (read-only node)
         self.create_stats_handle()?;
         let Some(lease) = self.stats_lease() else {
             // Disabled (matching Go negative statsLease in test/br mode).

@@ -226,12 +226,28 @@ impl DomainStatsReadSnapshot {
 
         let mut out = Vec::with_capacity(handles.len());
         for (i, handle) in handles.iter().enumerate() {
-            if let Some(row) = self
+            match self
                 .fetch_record_by_handle(tbl, handle, col_types, handle_cols)
                 .await?
-                && let Some(parsed) = accept(row)?
             {
-                out.push(parsed);
+                Some(row) => {
+                    if let Some(parsed) = accept(row)? {
+                        out.push(parsed);
+                    }
+                }
+                None => {
+                    let handle_str = format!("{handle:?}");
+                    tidb_base::log_warn!(
+                        "stats index entry points to missing table row",
+                        "category" => "stats",
+                        "table" => tbl.name.o.as_str(),
+                        "tableID" => tbl.id,
+                        "index" => idx.name.o.as_str(),
+                        "indexID" => idx.id,
+                        "handle" => handle_str.as_str(),
+                        "snapshotTS" => self.ts,
+                    );
+                }
             }
             if (i + 1).is_multiple_of(YIELD_STRIDE) {
                 tokio::task::yield_now().await;
@@ -1547,7 +1563,7 @@ impl<'a> StatsBucketCols<'a> {
             bucket_id: datum_i64_or(row, self.bucket_id.id, 0)?,
             count: datum_i64_or(row, self.count.id, 0)?,
             repeats: datum_i64_or(row, self.repeats.id, 0)?,
-            lower_bound: datum_opt_bytes(row, self.lower_bound.id).unwrap_or_default(),
+            lower_bound: datum_opt_bytes(row, self.lower_bound.id),
             upper_bound: datum_opt_bytes(row, self.upper_bound.id).unwrap_or_default(),
             ndv: match self.ndv {
                 Some(c) => datum_i64_or(row, c.id, 0)?,

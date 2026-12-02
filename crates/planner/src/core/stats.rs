@@ -11,10 +11,11 @@
 //!   and `PossibleAccessPaths`; here both are `Vec<AccessPath>` (values). The statistics are
 //!   derived on `all_possible_access_paths` and `possible_access_paths` is rebuilt from it by
 //!   position ([`PathAliases`], spec §4.2), which gives the same paths as Go's pointers.
-//! - The statement's record of the statistics it used (`StmtCtx.GetUsedStatsInfo`, read by
-//!   the slow log and `EXPLAIN ANALYZE`) is not carried (spec §5, known differences).
-//! - The new stack has no statistics handle (VS1 plan §3.2): `getStatsTable` gives the
-//!   pseudo table, as Go does before the handle is initialized.
+//! - Recording `StmtCtx.GetUsedStatsInfo` inside `initStats` (read by `EXPLAIN` and slow
+//!   log) and wiring `load_table_stats` callers are tracked for VS2-07 (`UsedStatsInfo` itself
+//!   is carried on `StatementContext`).
+//! - When `PlanCtx.stats_handle` is `None`, `getStatsTable` returns the pseudo table, as Go
+//!   does before the handle is initialized.
 //! - `LogicalTableScan` / `LogicalIndexScan` exist only in the old cascades planner
 //!   (exception B3): their statistics functions are not ported.
 
@@ -735,7 +736,7 @@ pub fn init_stats(
         table_stats.stats_version = PseudoVersion;
     }
 
-    // statsRecord.RecordUsedInfo(...): not carried (module doc).
+    // statsRecord.RecordUsedInfo(...): tracked for VS2-07 (EXPLAIN / slow-log UsedStatsInfo wiring).
 
     for col in &schema.columns {
         table_stats.col_ndvs.insert(
