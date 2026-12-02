@@ -126,6 +126,11 @@ impl ClientConn {
         let mut use_cursor = false;
         let exec_res: Result<(), Error> = async {
             if flag & mysql::CursorTypeReadOnly > 0 {
+                if self.shadow_sink.is_some() {
+                    return Err(errors::new(
+                        "COM_SHADOW_EXEC does not support cursor execution",
+                    ));
+                }
                 use_cursor = true;
             }
             if flag & mysql::CursorTypeForUpdate > 0 {
@@ -295,6 +300,9 @@ impl ClientConn {
             if retryable && action == tidb_sessiontxn::StmtErrorAction::StmtActionRetryReady {
                 if let Some(ctx) = self.ctx.as_deref_mut() {
                     ctx.set_retrying(true);
+                }
+                if let Some(sink) = self.shadow_sink.as_mut() {
+                    sink.reset();
                 }
                 let (_retryable2, retry_res) = self
                     .execute_prepared_stmt_and_write_result(

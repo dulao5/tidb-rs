@@ -27,7 +27,9 @@ use tidb_session::Session;
 use tidb_sessionctx::variable::names::InitConnect;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::statusvar::{Statistics, StatusValue, register_statistics};
-use tidb_sessionctx::variable::tidb_defs::{DefHostname, DefWaitTimeout, DefaultAuthPlugin};
+use tidb_sessionctx::variable::tidb_defs::{
+    DefHostname, DefMaxAllowedPacket, DefWaitTimeout, DefaultAuthPlugin,
+};
 use tidb_sessionctx::variable::varsutil::{OffInt, OnInt};
 use tidb_sessionctx::variable::{ScopeFlag, ScopeSession};
 use tokio::sync::Notify;
@@ -47,6 +49,10 @@ use crate::parse::{self, Response41};
 use crate::resultset::ResultSet as TiDBResultSet;
 use crate::server::Server;
 use crate::session_mgr::ConnControl;
+use crate::shadow::{
+    COM_SHADOW_EXEC, DigestPacketSink, ShadowCompareHandler, ShadowEnvelopeHeader,
+    ShadowExecConfig, ShadowExecInput, default_shadow_digest_verdict, format_sql_state,
+};
 use crate::tls::{RewindDuplex, TlsServerConfig, extract_tls_connection_state};
 use crate::util::{InputDecoder, length_encoded_int_size, parse_null_term_string};
 
@@ -169,6 +175,12 @@ pub struct ClientConn {
     quit_done: Arc<AtomicBool>,
     /// Notified when `ClientConn::run` exits (Go `close(cc.quit)`).
     quit: Arc<Notify>,
+    /// Optional per-connection override for opt-in `COM_SHADOW_EXEC (0xf8)` config.
+    shadow_exec_override: Option<ShadowExecConfig>,
+    /// Optional per-connection override for [`ShadowCompareHandler`].
+    shadow_handler_override: Option<Arc<dyn ShadowCompareHandler>>,
+    /// Active zero-wire-output digest sink while dispatching a `COM_SHADOW_EXEC` envelope.
+    pub(crate) shadow_sink: Option<Box<DigestPacketSink>>,
     /// Optional OS username override for `auth_socket` unit tests (Go `mockOSUserForAuthSocketTest`).
     #[cfg(test)]
     mock_os_user: Option<String>,
@@ -217,6 +229,30 @@ fn execute_error_to_label(err: &Error) -> String {
 // glue: check whether err matches Go parser.ErrParse (code 1064)
 fn is_err_parse(err: &Error) -> bool {
     err.is_normalized() && err.code() == errno::ErrParse as isize
+}
+
+// glue: converts an execution error into the exact wire MySQL SQLError written by write_error
+pub(crate) fn error_to_wire_sql_error(e: &Error) -> mysql::SQLError {
+    if tidb_base::blocked::blocked_by(e).is_some() {
+        mysql::new_errf(
+            mysql::ErrNotSupportedYet,
+            "%s",
+            &[],
+            vec![Arg::go_string(e.get_msg())],
+        )
+    } else if e.is_normalized() && e.rfc_code().starts_with("mysql:") {
+        let code = u16::try_from(e.code()).unwrap_or(mysql::ErrUnknown);
+        mysql::new_errf(code, "%s", &[], vec![Arg::go_string(e.get_msg())])
+    } else if e.is_normalized() {
+        terror::to_sql_error(e)
+    } else {
+        mysql::new_errf(
+            mysql::ErrUnknown,
+            "%s",
+            &[],
+            vec![Arg::go_string(e.error())],
+        )
+    }
 }
 
 /// Formats an error for the `err` field of `"command dispatched failed"`, matching Go
@@ -391,6 +427,9 @@ impl ClientConn {
             closed: AtomicBool::new(false),
             quit_done: Arc::new(AtomicBool::new(false)),
             quit: Arc::new(Notify::new()),
+            shadow_exec_override: None,
+            shadow_handler_override: None,
+            shadow_sink: None,
             #[cfg(test)]
             mock_os_user: None,
         }
@@ -434,6 +473,54 @@ impl ClientConn {
         self.conn_ctrl_shares_process_info
             .store(false, Ordering::Relaxed);
         self.conn_ctrl_had_txn_state.store(false, Ordering::Relaxed);
+    }
+
+    /// Overrides opt-in `COM_SHADOW_EXEC (0xf8)` config on this connection (takes precedence over
+    /// [`Server::shadow_exec_config`] when `Some`).
+    // glue: per-connection shadow-exec configuration override
+    pub fn set_shadow_exec_config(&mut self, cfg: Option<ShadowExecConfig>) {
+        self.shadow_exec_override = cfg;
+    }
+
+    /// Overrides the [`ShadowCompareHandler`] on this connection (takes precedence over
+    /// [`Server::shadow_compare_handler`] when `Some`).
+    // glue: per-connection shadow comparator override
+    pub fn set_shadow_compare_handler(&mut self, handler: Option<Arc<dyn ShadowCompareHandler>>) {
+        self.shadow_handler_override = handler;
+    }
+
+    /// Installs or clears the active [`DigestPacketSink`] (used by tests exercising low-level
+    /// `write_result_set` / `write_ok` / `write_error` sink routing directly).
+    // glue: shadow DigestPacketSink setter
+    pub fn set_shadow_sink(&mut self, sink: Option<DigestPacketSink>) {
+        self.shadow_sink = sink.map(Box::new);
+    }
+
+    /// Takes the active [`DigestPacketSink`], if any.
+    // glue: shadow DigestPacketSink taker
+    pub fn take_shadow_sink(&mut self) -> Option<DigestPacketSink> {
+        self.shadow_sink.take().map(|b| *b)
+    }
+
+    // glue: resolves effective shadow-exec config from connection override or Server
+    fn effective_shadow_exec_config(&self) -> ShadowExecConfig {
+        if let Some(cfg) = self.shadow_exec_override.as_ref() {
+            return cfg.clone();
+        }
+        self.server
+            .as_ref()
+            .map(|s| s.shadow_exec_config())
+            .unwrap_or_default()
+    }
+
+    // glue: resolves effective shadow comparator handler from connection override or Server
+    fn effective_shadow_compare_handler(&self) -> Option<Arc<dyn ShadowCompareHandler>> {
+        if let Some(h) = self.shadow_handler_override.as_ref() {
+            return Some(Arc::clone(h));
+        }
+        self.server
+            .as_ref()
+            .and_then(|s| s.shadow_compare_handler())
     }
 
     /// Registers (or refreshes) this connection's [`ConnControl`] in [`ServerSessionManager`]
@@ -1771,6 +1858,14 @@ impl ClientConn {
         .await;
 
         if let Err((payload, bt)) = loop_res {
+            self.shadow_sink = None;
+            if let Some(se) = self
+                .ctx
+                .as_deref_mut()
+                .and_then(|c| c.as_tidb_session_mut())
+            {
+                se.clear_external_read_config();
+            }
             let err_msg = if let Some(s) = payload.downcast_ref::<&str>() {
                 (*s).to_owned()
             } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -1996,6 +2091,9 @@ impl ClientConn {
                     mysql::ComSetOption => self.handle_set_option(payload).await,
                     mysql::ComStmtFetch => self.handle_stmt_fetch(payload).await,
                     mysql::ComResetConnection => self.handle_reset_connection().await,
+                    COM_SHADOW_EXEC if self.effective_shadow_exec_config().enabled => {
+                        self.dispatch_shadow_exec(data, payload, now_instant).await
+                    }
                     _ => Err(terror::ClassServer.synthesize(
                         errno::ErrUnknown,
                         format!("command {cmd} not supported now"),
@@ -2015,6 +2113,156 @@ impl ClientConn {
         }
         self.last_active = Instant::now();
         res
+    }
+
+    /// Dispatches an opt-in `COM_SHADOW_EXEC (0xf8)` envelope (`brief.md` §3.3.1 / §3.3.2):
+    /// validates the 165-byte header, binds `ExternalReadConfig` and `DigestPacketSink`, runs the
+    /// inner `COM_QUERY` or `COM_STMT_EXECUTE` frame through the native command handlers with zero
+    /// result bytes sent over the socket, invokes [`ShadowCompareHandler`], and writes one compact
+    /// MySQL OK packet (`shadow:<verdict>`).
+    // glue: COM_SHADOW_EXEC (0xf8) envelope dispatcher (no Go counterpart)
+    async fn dispatch_shadow_exec(
+        &mut self,
+        data: &[u8],
+        payload: &[u8],
+        start_instant: Instant,
+    ) -> Result<(), Error> {
+        let max_allowed = self
+            .ctx
+            .as_ref()
+            .map_or(DefMaxAllowedPacket, |c| c.max_allowed_packet());
+        if (data.len() as u64) > max_allowed {
+            return Err(crate::err::ErrNetPacketTooLarge.clone());
+        }
+
+        let (header, inner_frame) = ShadowEnvelopeHeader::decode(payload)?;
+        let inner_cmd = header.inner_cmd;
+        let inner_payload = &inner_frame[1..];
+        let shadow_cfg = self.effective_shadow_exec_config();
+
+        self.last_packet.clear();
+        self.last_packet.extend_from_slice(inner_frame);
+
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.set_command_value(inner_cmd);
+            if let Some(se) = ctx.as_tidb_session_mut() {
+                se.set_external_read_config(
+                    header.external_read_config(shadow_cfg.schema_wait_timeout),
+                );
+            }
+        }
+        self.shadow_sink = Some(Box::new(DigestPacketSink::new(header.expected.proto_mode)));
+
+        let mut raw_sql = String::new();
+        let inner_res: Result<(), Error> = match inner_cmd {
+            mysql::ComQuery => {
+                let mut sql_bytes = inner_payload;
+                if sql_bytes.last() == Some(&0) {
+                    sql_bytes = &sql_bytes[..sql_bytes.len() - 1];
+                }
+                self.init_input_encoder();
+                let decoded = match self.input_decoder.as_ref() {
+                    Some(dec) => dec.decode_input_strict_cow(sql_bytes),
+                    None => std::str::from_utf8(sql_bytes)
+                        .map(Cow::Borrowed)
+                        .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
+                };
+                match decoded {
+                    Ok(sql) => {
+                        raw_sql = sql.into_owned();
+                        self.handle_query(&raw_sql).await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            mysql::ComStmtExecute => {
+                if inner_payload.len() >= 4 {
+                    let stmt_id = u32::from_le_bytes([
+                        inner_payload[0],
+                        inner_payload[1],
+                        inner_payload[2],
+                        inner_payload[3],
+                    ]);
+                    raw_sql = self.prepared_stmt_to_string_no_args(stmt_id);
+                }
+                self.handle_stmt_execute(inner_payload).await
+            }
+            _ => unreachable!("ShadowEnvelopeHeader::decode restricts inner_cmd to 0x03 | 0x17"),
+        };
+
+        let mut sink = self
+            .shadow_sink
+            .take()
+            .expect("shadow_sink installed for COM_SHADOW_EXEC");
+        let (external_report, physical_plan, redact_mode) = match self.ctx.as_deref_mut() {
+            Some(ctx) => {
+                let redact_mode = ctx.enable_redact_log();
+                let (report, plan) = match ctx.as_tidb_session_mut() {
+                    Some(se) => {
+                        se.clear_external_read_config();
+                        (se.last_external_read_report(), se.take_last_executed_plan())
+                    }
+                    None => (None, None),
+                };
+                (report, plan, redact_mode)
+            }
+            None => (None, None, errors::RedactLogDisable.to_owned()),
+        };
+
+        let actual_err = match inner_res {
+            Ok(()) => None,
+            Err(err) => {
+                let m = error_to_wire_sql_error(&err);
+                sink.record_error(m.code, format_sql_state(&m.state), &m.message);
+                Some(err)
+            }
+        };
+
+        let digest_out = sink.finalize();
+        let input = ShadowExecInput {
+            conn_id: self.connection_id,
+            header,
+            actual: digest_out.digest,
+            sample_rows: digest_out.sample_rows,
+            sample_truncated: digest_out.sample_truncated,
+            actual_err,
+            actual_err_msg: digest_out.err_msg,
+            external_report,
+            physical_plan,
+            raw_sql,
+            elapsed: start_instant.elapsed(),
+            redact_mode,
+        };
+
+        let outcome = match self.effective_shadow_compare_handler() {
+            Some(handler) => handler.on_shadow_exec(input),
+            None => default_shadow_digest_verdict(&input),
+        };
+        self.write_shadow_ok(&outcome.ok_info_message()).await
+    }
+
+    /// Writes the single compact MySQL OK packet returned to TiProxy after `COM_SHADOW_EXEC`.
+    // glue: compact wire OK writer for COM_SHADOW_EXEC (no Go counterpart)
+    async fn write_shadow_ok(&mut self, info_msg: &str) -> Result<(), Error> {
+        let status = self.ctx.as_ref().map_or(0, |c| c.status());
+        let mut data = self.take_write_buf();
+        data.push(mysql::OKHeader);
+        dump::length_encoded_int(&mut data, 0);
+        dump::length_encoded_int(&mut data, 0);
+        if self.capability & mysql::ClientProtocol41 > 0 {
+            dump::uint16(&mut data, status);
+            dump::uint16(&mut data, 0);
+        }
+        if !info_msg.is_empty() {
+            dump::length_encoded_string(&mut data, info_msg.as_bytes());
+        }
+        let write_res = self.write_packet(&mut data).await;
+        self.restore_write_buf(data);
+        write_res?;
+        match self.pkt.as_mut() {
+            Some(pkt) => pkt.flush().await,
+            None => Ok(()),
+        }
     }
 
     /// Writes the `COM_STATISTICS` (`0x09`) server statistics string packet matching Go
@@ -2078,6 +2326,9 @@ impl ClientConn {
     /// counters matching Go `clientConn.flush`.
     // go: clientConn.flush L1
     pub async fn flush(&mut self, stmt_detail: Option<&mut StmtExecDetails>) -> Result<(), Error> {
+        if self.shadow_sink.is_some() {
+            return Ok(());
+        }
         let start_time = stmt_detail.as_ref().map(|_| Instant::now());
         let res = match self.pkt.as_mut() {
             Some(pkt) => pkt.flush().await,
@@ -2131,6 +2382,15 @@ impl ClientConn {
             None => (String::new(), 0, 0, 0),
         };
 
+        if let Some(sink) = self.shadow_sink.as_mut() {
+            if header == mysql::EOFHeader {
+                sink.finish_result_set(warn_cnt);
+            } else {
+                sink.record_ok(affected_rows, warn_cnt);
+            }
+            return Ok(());
+        }
+
         let enclen = if !msg.is_empty() {
             length_encoded_int_size(msg.len() as u64) + msg.len()
         } else {
@@ -2167,28 +2427,13 @@ impl ClientConn {
         e: &Error,
         stmt_detail: Option<&mut StmtExecDetails>,
     ) -> Result<(), Error> {
-        let m = if tidb_base::blocked::blocked_by(e).is_some() {
-            mysql::new_errf(
-                mysql::ErrNotSupportedYet,
-                "%s",
-                &[],
-                vec![Arg::go_string(e.get_msg())],
-            )
-        } else if e.is_normalized() && e.rfc_code().starts_with("mysql:") {
-            let code = u16::try_from(e.code()).unwrap_or(mysql::ErrUnknown);
-            mysql::new_errf(code, "%s", &[], vec![Arg::go_string(e.get_msg())])
-        } else if e.is_normalized() {
-            terror::to_sql_error(e)
-        } else {
-            mysql::new_errf(
-                mysql::ErrUnknown,
-                "%s",
-                &[],
-                vec![Arg::go_string(e.error())],
-            )
-        };
+        let m = error_to_wire_sql_error(e);
 
         self.last_code = m.code;
+        if let Some(sink) = self.shadow_sink.as_mut() {
+            sink.record_error(m.code, format_sql_state(&m.state), &m.message);
+            return Ok(());
+        }
         let code = m.code;
         let mut data = self.take_write_buf();
         data.push(mysql::ErrHeader);
@@ -2218,6 +2463,11 @@ impl ClientConn {
         server_status: u16,
         stmt_detail: Option<&mut StmtExecDetails>,
     ) -> Result<(), Error> {
+        if let Some(sink) = self.shadow_sink.as_mut() {
+            let warn_cnt = self.ctx.as_ref().map_or(0, |c| c.warning_count());
+            sink.finish_result_set(warn_cnt);
+            return Ok(());
+        }
         if self.capability & mysql::ClientDeprecateEOF > 0 {
             return self
                 .write_ok_with(mysql::EOFHeader, false, server_status, stmt_detail)
@@ -2283,6 +2533,11 @@ impl ClientConn {
             if let Some(ctx) = self.ctx.as_deref_mut() {
                 ctx.set_in_multi_stmts(true);
             }
+            if self.shadow_sink.is_some() {
+                return Err(errors::new(
+                    "COM_SHADOW_EXEC does not support multi-statement queries",
+                ));
+            }
             tidb_metrics::multi_query(stmts.len());
         }
 
@@ -2326,6 +2581,9 @@ impl ClientConn {
                     };
                     if let Some(ctx) = self.ctx.as_deref_mut() {
                         ctx.set_retrying(true);
+                    }
+                    if let Some(sink) = self.shadow_sink.as_mut() {
+                        sink.reset();
                     }
                     let (_retryable2, retry_res) = self
                         .handle_stmt_with_source(
@@ -2674,10 +2932,21 @@ impl ClientConn {
     // glue: split-borrow helper writing column count and column info packets into reused buffer
     async fn write_column_info_parts(
         pkt: &mut Option<PacketIO>,
+        shadow_sink: Option<&mut DigestPacketSink>,
         rs_encoder: &mut Option<ResultEncoder>,
         data: &mut Vec<u8>,
         columns: &[Info],
     ) -> (u64, Result<(), Error>) {
+        if let Some(sink) = shadow_sink {
+            sink.begin_result_set(u32::try_from(columns.len()).unwrap_or(u32::MAX));
+            for col in columns {
+                data.resize(4, 0);
+                data.truncate(4);
+                col.dump(data, rs_encoder.as_mut());
+                sink.push_column(&data[4..]);
+            }
+            return (0, Ok(()));
+        }
         let mut bytes_out = 0u64;
         data.resize(4, 0);
         dump::length_encoded_int(data, columns.len() as u64);
@@ -2700,9 +2969,14 @@ impl ClientConn {
     // go: clientConn.writeColumnInfo L1
     pub async fn write_column_info(&mut self, columns: &[Info]) -> Result<(), Error> {
         let mut data = self.take_write_buf();
-        let (bytes_out, res) =
-            Self::write_column_info_parts(&mut self.pkt, &mut self.rs_encoder, &mut data, columns)
-                .await;
+        let (bytes_out, res) = Self::write_column_info_parts(
+            &mut self.pkt,
+            self.shadow_sink.as_deref_mut(),
+            &mut self.rs_encoder,
+            &mut data,
+            columns,
+        )
+        .await;
         if let Some(ctx) = self.ctx.as_deref() {
             ctx.add_out_packet_bytes(bytes_out);
         }
@@ -2740,6 +3014,7 @@ impl ClientConn {
             let start_meta = stmt_detail.as_ref().map(|_| Instant::now());
             let (bytes_out, meta_res) = Self::write_column_info_parts(
                 &mut self.pkt,
+                self.shadow_sink.as_deref_mut(),
                 &mut self.rs_encoder,
                 &mut data,
                 direct.columns(),
@@ -2752,7 +3027,7 @@ impl ClientConn {
                 self.restore_write_buf(data);
                 return (false, Err(err));
             }
-            if self.capability & mysql::ClientDeprecateEOF == 0 {
+            if self.capability & mysql::ClientDeprecateEOF == 0 && self.shadow_sink.is_none() {
                 self.restore_write_buf(data);
                 if let Err(err) = self
                     .write_eof(server_status, stmt_detail.as_deref_mut())
@@ -2789,12 +3064,16 @@ impl ClientConn {
                     self.restore_write_buf(data);
                     return (false, Err(err));
                 }
-                if let Some(ctx) = self.ctx.as_deref() {
-                    ctx.add_out_packet_bytes(data.len() as u64);
-                }
-                if let Err(err) = Self::write_packet_parts(self.pkt.as_mut(), &mut data).await {
-                    self.restore_write_buf(data);
-                    return (false, Err(err));
+                if let Some(sink) = self.shadow_sink.as_mut() {
+                    sink.push_row(&data[4..]);
+                } else {
+                    if let Some(ctx) = self.ctx.as_deref() {
+                        ctx.add_out_packet_bytes(data.len() as u64);
+                    }
+                    if let Err(err) = Self::write_packet_parts(self.pkt.as_mut(), &mut data).await {
+                        self.restore_write_buf(data);
+                        return (false, Err(err));
+                    }
                 }
             }
             self.restore_write_buf(data);
@@ -2873,6 +3152,7 @@ impl ClientConn {
                         Ok(cols) => {
                             let (bytes_out, res) = Self::write_column_info_parts(
                                 &mut self.pkt,
+                                self.shadow_sink.as_deref_mut(),
                                 &mut self.rs_encoder,
                                 &mut data,
                                 cols,
@@ -2890,7 +3170,7 @@ impl ClientConn {
                     self.restore_write_buf(data);
                     return (false, Err(err));
                 }
-                if self.capability & mysql::ClientDeprecateEOF == 0 {
+                if self.capability & mysql::ClientDeprecateEOF == 0 && self.shadow_sink.is_none() {
                     // Metadata only needs EOF marker for old clients without ClientDeprecateEOF.
                     self.restore_write_buf(data);
                     if let Err(err) = self
@@ -2939,12 +3219,16 @@ impl ClientConn {
                     self.restore_write_buf(data);
                     return (false, Err(err));
                 }
-                if let Some(ctx) = self.ctx.as_deref() {
-                    ctx.add_out_packet_bytes(data.len() as u64);
-                }
-                if let Err(err) = Self::write_packet_parts(self.pkt.as_mut(), &mut data).await {
-                    self.restore_write_buf(data);
-                    return (false, Err(err));
+                if let Some(sink) = self.shadow_sink.as_mut() {
+                    sink.push_row(&data[4..]);
+                } else {
+                    if let Some(ctx) = self.ctx.as_deref() {
+                        ctx.add_out_packet_bytes(data.len() as u64);
+                    }
+                    if let Err(err) = Self::write_packet_parts(self.pkt.as_mut(), &mut data).await {
+                        self.restore_write_buf(data);
+                        return (false, Err(err));
+                    }
                 }
             }
             if let (Some(detail), Some(s)) = (stmt_detail.as_deref_mut(), start) {

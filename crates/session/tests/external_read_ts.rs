@@ -1299,6 +1299,14 @@ async fn external_pinned_rc_read_check_ts_still_returns_1235() {
 #[tokio::test]
 async fn external_pinned_explicit_txn_after_plain_begin_cached_snapshot_and_minstartts() {
     let _rc_guard = RC_GLOBAL.lock().await;
+    struct RestoreMdl(bool);
+    impl Drop for RestoreMdl {
+        fn drop(&mut self) {
+            tidb_sessionctx::variable::tidb_vars::EnableMDL.store(self.0, Ordering::SeqCst);
+        }
+    }
+    let _mdl_guard =
+        RestoreMdl(tidb_sessionctx::variable::tidb_vars::EnableMDL.swap(true, Ordering::SeqCst));
     let store = Arc::new(MvccStore::default());
     let oracle = Arc::new(CountingOracle::new(500));
     let t1_v1 = make_table(110, "t1", &["v"], 1);
@@ -1353,6 +1361,8 @@ async fn external_pinned_explicit_txn_after_plain_begin_cached_snapshot_and_mins
         .await
         .unwrap();
         assert!(session.vars().state.txn_ctx.start_ts >= 500);
+        session.vars_mut().set_in_txn(true);
+        session.vars_mut().state.txn_ctx.enable_mdl = true;
 
         // Pinned ts=150 resolves CachedSnapshot(v1@100): must NOT fail MDL on t1 revision change
         // or dropped t_drop, and must restore vars.state.snapshot_infoschema == false afterwards.
