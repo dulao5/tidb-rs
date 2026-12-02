@@ -14,23 +14,25 @@ use serde_json::{Value, json};
 use tidb_base::Error;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::kv::StoreType;
-use tidb_base::mysql::{PriKeyFlag, TypeLonglong, UnsignedFlag};
+use tidb_base::mysql::{PriKeyFlag, TypeLonglong, TypeVarchar, UnsignedFlag};
+use tidb_expression::aggregation::{AggFuncDesc, new_agg_func_desc};
 use tidb_expression::scalar_function::new_function_internal;
-use tidb_expression::{Column, Expr, ExprRef, new_schema};
+use tidb_expression::{Column, Constant, Expr, ExprRef, new_schema};
 use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, TableInfo, TempTableGlobal};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::UnspecifiedLength;
 use tidb_planner::baseimpl::new_base_plan;
 use tidb_planner::core::physical_plans::{
-    PhysPlanPartInfo, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN,
+    BasePhysicalAgg, PhysPlanPartInfo, PhysicalIndexLookUpReader, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cost_ver1::get_tbl_stats;
 use tidb_planner::core::plan_cost_ver2::{
-    defaultVer2Factors, double_read_cost_ver2, filter_cost_ver2, get_number_of_ranges,
-    get_plan_cost, get_task_cpu_factor_ver2, get_task_mem_factor_ver2, get_task_net_factor_ver2,
-    get_task_request_factor_ver2, get_task_scan_factor_ver2, net_cost_ver2, order_cost_ver2,
+    agg_cost_ver2, defaultVer2Factors, double_read_cost_ver2, filter_cost_ver2,
+    get_number_of_ranges, get_plan_cost, get_task_cpu_factor_ver2, get_task_mem_factor_ver2,
+    get_task_net_factor_ver2, get_task_request_factor_ver2, get_task_scan_factor_ver2,
+    group_cost_ver2, hash_build_cost_ver2, hash_probe_cost_ver2, net_cost_ver2, order_cost_ver2,
     scan_cost_ver2,
 };
 use tidb_planner::core::point_get_plan::PointGetPlan;
@@ -46,7 +48,7 @@ use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 use tidb_statistics::histogram::{new_histogram, new_stats_full_load_status};
 use tidb_statistics::table::{HistColl, new_hist_coll_with_cols_and_idxs};
 use tidb_types::collate::get_binary_collator_slice;
-use tidb_types::datum::new_int_datum;
+use tidb_types::datum::{new_int_datum, new_string_datum};
 use tidb_types::field_type::new_field_type;
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
@@ -255,6 +257,8 @@ fn type_name(p: &dyn PhysicalPlan) -> &'static str {
         PhysicalKind::TopN => "PhysicalTopN",
         PhysicalKind::TableDual => "PhysicalTableDual",
         PhysicalKind::NominalSort => "NominalSort",
+        PhysicalKind::HashAgg => "PhysicalHashAgg",
+        PhysicalKind::StreamAgg => "PhysicalStreamAgg",
         _ => "other",
     }
 }
@@ -330,6 +334,32 @@ fn plan(c: &Value) -> Result<Value, Error> {
         .filter(|s| !s.is_empty())
         .map(|s| fl(&json!(s)))
         .unwrap_or(1.0);
+    vars.stream_agg_cost_factor = c
+        .get("stream_agg_factor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| fl(&json!(s)))
+        .unwrap_or(1.0);
+    vars.hash_agg_cost_factor = c
+        .get("hash_agg_factor")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| fl(&json!(s)))
+        .unwrap_or(1.0);
+    if let Some(pc) = c
+        .get("hash_agg_partial_conc")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)
+    {
+        vars.set_hash_agg_partial_concurrency(pc);
+    }
+    if let Some(fc) = c
+        .get("hash_agg_final_conc")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)
+    {
+        vars.set_hash_agg_final_concurrency(fc);
+    }
     vars.allow_mpp_execution = true;
     vars.enforce_mpp_execution = v["enforce_mpp"].as_bool().unwrap();
     vars.state.mem_tracker_bytes_limit = v["mem_quota"].as_i64().unwrap();
@@ -477,6 +507,45 @@ fn plan(c: &Value) -> Result<Value, Error> {
                     .init(ctx, st, 0, Vec::new());
                     l.set_schema(cur.schema().clone_schema());
                     Box::new(l)
+                }
+                "stream_agg" | "hash_agg" => {
+                    let mut agg_funcs: Vec<AggFuncDesc> = Vec::new();
+                    let mut outs: Vec<Arc<Column>> = Vec::new();
+                    let col_expr: ExprRef = Arc::new(Expr::Column(col.clone()));
+                    for (i, sp) in o["agg_funcs"].as_array().into_iter().flatten().enumerate() {
+                        let name = sp[0].as_str().unwrap();
+                        let has_dist = sp[1].as_bool().unwrap();
+                        let mut args = vec![Arc::clone(&col_expr)];
+                        if name == "group_concat" {
+                            args.push(Arc::new(Expr::Constant(Constant::new(
+                                new_string_datum(b",".to_vec()),
+                                new_field_type(TypeVarchar),
+                            ))));
+                        }
+                        let d = new_agg_func_desc(&*ctx.expr_ctx, name, args, has_dist).unwrap();
+                        agg_funcs.push(d);
+                        outs.push(Arc::new(column(300 + i as i64, TypeLonglong)));
+                    }
+                    let gby: Vec<ExprRef> = o["gby"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|g| expr(ctx, g.as_str().unwrap(), &col))
+                        .collect();
+                    let base_agg = BasePhysicalAgg {
+                        agg_funcs,
+                        group_by_items: gby,
+                        ..Default::default()
+                    };
+                    if o["kind"].as_str().unwrap() == "hash_agg" {
+                        let mut ha = base_agg.init_for_hash(ctx, st, 0, Vec::new());
+                        ha.set_schema(new_schema(outs));
+                        Box::new(ha)
+                    } else {
+                        let mut sa = base_agg.init_for_stream(ctx, st, 0, Vec::new());
+                        sa.set_schema(new_schema(outs));
+                        Box::new(sa)
+                    }
                 }
                 k => unreachable!("{k}"),
             };
@@ -663,6 +732,8 @@ fn plan(c: &Value) -> Result<Value, Error> {
     for name in FACTOR_VARS {
         *factor_var(ctx.vars, name) *= 2.0;
     }
+    ctx.vars.stream_agg_cost_factor *= 2.0;
+    ctx.vars.hash_agg_cost_factor *= 2.0;
     let again = get_plan_cost(&ctx, root.as_ref(), task_type, &opt)?;
     let mut out = serde_json::Map::new();
     out.insert("cost".into(), json!(f(cost)));
@@ -845,6 +916,29 @@ fn formula(args: &[Value]) -> Value {
         "filter" => filter_cost_ver2(&opt, rows, &exprs, fac),
         "order" => order_cost_ver2(&opt, rows, x, &by, fac),
         "double_read" => double_read_cost_ver2(&opt, rows, fac),
+        "agg" => {
+            let col_expr: ExprRef = Arc::new(Expr::Column(col.clone()));
+            let agg_funcs: Vec<AggFuncDesc> = args[3]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| {
+                    let name = k.as_str().unwrap();
+                    let mut a = vec![Arc::clone(&col_expr)];
+                    if name == "group_concat" {
+                        a.push(Arc::new(Expr::Constant(Constant::new(
+                            new_string_datum(b",".to_vec()),
+                            new_field_type(TypeVarchar),
+                        ))));
+                    }
+                    new_agg_func_desc(&*ctx.expr_ctx, name, a, false).unwrap()
+                })
+                .collect();
+            agg_cost_ver2(&opt, rows, &agg_funcs, fac)
+        }
+        "group" => group_cost_ver2(&opt, rows, &exprs, fac),
+        "hash_build" => hash_build_cost_ver2(&opt, rows, x, exprs.len() as f64, &d.tidb_cpu, fac),
+        "hash_probe" => hash_probe_cost_ver2(&opt, rows, exprs.len() as f64, fac),
         k => unreachable!("{k}"),
     };
     Value::Array(cost_out(&c))
@@ -1142,4 +1236,36 @@ fn costing_shared_children_copies_no_node() {
         assert!(c1 > 0.0 && c2 > 0.0 && c3 > 0.0);
     }
     assert_eq!(tidb_planner::physicalop::clone_node_calls(), before_idx);
+
+    // Same zero-copy costing guarantee for PhysicalStreamAgg and PhysicalHashAgg sharing a child.
+    let before_agg = tidb_planner::physicalop::clone_node_calls();
+    let agg_col_expr: ExprRef = Arc::new(Expr::Column((*col).clone()));
+    let sum_desc = new_agg_func_desc(
+        &*ctx.expr_ctx,
+        "sum",
+        vec![Arc::clone(&agg_col_expr)],
+        false,
+    )
+    .unwrap();
+    let mut sa = BasePhysicalAgg {
+        agg_funcs: vec![sum_desc.clone()],
+        group_by_items: vec![Arc::clone(&agg_col_expr)],
+        ..Default::default()
+    }
+    .init_for_stream(&ctx, st(5.0), 0, Vec::new());
+    sa.set_schema(new_schema(vec![Arc::new(column(400, TypeLonglong))]));
+    sa.set_children(vec![Arc::clone(&shared)]);
+    let mut ha = BasePhysicalAgg {
+        agg_funcs: vec![sum_desc],
+        group_by_items: vec![agg_col_expr],
+        ..Default::default()
+    }
+    .init_for_hash(&ctx, st(5.0), 0, Vec::new());
+    ha.set_schema(new_schema(vec![Arc::new(column(401, TypeLonglong))]));
+    ha.set_children(vec![Arc::clone(&shared)]);
+    let c_sa = get_plan_cost(&ctx, &sa, rt, &opt).unwrap();
+    let c_ha = get_plan_cost(&ctx, &ha, rt, &opt).unwrap();
+    let c_ha_recalc = get_plan_cost(&ctx, &ha, rt, &recalc).unwrap();
+    assert!(c_sa > 0.0 && c_ha > 0.0 && c_ha_recalc > 0.0);
+    assert_eq!(tidb_planner::physicalop::clone_node_calls(), before_agg);
 }

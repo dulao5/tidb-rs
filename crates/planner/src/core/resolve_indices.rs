@@ -31,8 +31,8 @@ use tidb_expression::{Column, Expr, Schema, new_schema};
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::initialize::flatten_list_push_down_plan;
 use crate::core::physical_plans::{
-    NominalSort, PhysicalIndexReader, PhysicalLimit, PhysicalProjection, PhysicalSelection,
-    PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    BasePhysicalAgg, NominalSort, PhysicalIndexReader, PhysicalLimit, PhysicalProjection,
+    PhysicalSelection, PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::util::{BaseSchemaProducer, PhysicalSchemaProducer};
 use crate::physicalop::make_mut_plan;
@@ -165,7 +165,10 @@ impl PhysicalIndexReader {
         let index_plan = self.index_plan.as_mut().expect("indexPlan");
         let res = make_mut_plan(index_plan).resolve_indices(ctx);
         self.index_plans = flatten_list_push_down_plan(index_plan);
-        let shared_with_index_plan = matches!(index_plan.kind(), PhysicalKind::Projection);
+        let shared_with_index_plan = matches!(
+            index_plan.kind(),
+            PhysicalKind::Projection | PhysicalKind::HashAgg | PhysicalKind::StreamAgg
+        );
         let index_schema = index_plan.schema().clone();
         if shared_with_index_plan {
             copy_resolved_indices(&mut self.sp.schema_mut().columns, &index_schema);
@@ -425,6 +428,27 @@ impl PhysicalTableScan {
     pub fn resolve_indices_itself(&mut self) -> Result<(), Error> {
         for (i, column) in self.sp.schema_mut().columns.iter_mut().enumerate() {
             Arc::make_mut(column).index = i as isize;
+        }
+        Ok(())
+    }
+}
+
+impl BasePhysicalAgg {
+    /// ResolveIndices implements Plan interface.
+    // go: basePhysicalAgg.ResolveIndices L1 [M-CTX, M-EXPR]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.sp.resolve_indices(ctx)?;
+        let child_schema = self.sp.base.children[0].schema().clone();
+        for agg_fun in &mut self.agg_funcs {
+            for arg in &mut agg_fun.args {
+                *arg = arg.resolve_indices(&child_schema)?;
+            }
+            for by_item in &mut agg_fun.order_by_items {
+                by_item.expr = by_item.expr.resolve_indices(&child_schema)?;
+            }
+        }
+        for item in &mut self.group_by_items {
+            *item = item.resolve_indices(&child_schema)?;
         }
         Ok(())
     }

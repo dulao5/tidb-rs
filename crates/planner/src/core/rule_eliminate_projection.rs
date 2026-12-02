@@ -19,7 +19,9 @@ use crate::base::{
     LogicalKind, LogicalOptRule, LogicalPlan, PhysicalKind, PhysicalPlan, ReplaceMap,
 };
 use crate::core::optimizer::rewrite_table_plan;
-use crate::core::physical_plans::{PhysicalProjection, PhysicalTableReader};
+use crate::core::physical_plans::{
+    AggMppRunMode, PhysicalHashAgg, PhysicalProjection, PhysicalStreamAgg, PhysicalTableReader,
+};
 use crate::core::rule_util::resolve_column_and_replace;
 use crate::logicalop::LogicalProjection;
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan, map_children};
@@ -49,10 +51,7 @@ pub fn can_projection_be_eliminated_loose(p: &LogicalProjection) -> bool {
 
 /// canProjectionBeEliminatedStrict checks whether a projection can be
 /// eliminated, returns true if the projection just copy its child's output.
-///
-/// The aggregation checks (`PhysicalHashAgg` / `PhysicalStreamAgg` in MPP final mode) need
-/// operators that are not ported (D10.1 / D09.4): no plan has them yet.
-// go: canProjectionBeEliminatedStrict L2 (the HashAgg / StreamAgg checks come with those operators)
+// go: canProjectionBeEliminatedStrict L1
 pub fn can_projection_be_eliminated_strict(p: &PhysicalProjection) -> bool {
     // This is due to the in-compatibility between TiFlash and TiDB:
     // For TiDB, the output schema of final agg is all the aggregated functions and for
@@ -61,7 +60,24 @@ pub fn can_projection_be_eliminated_strict(p: &PhysicalProjection) -> bool {
     // mode aggregation that need to be running in TiFlash, always add an extra Project
     // the align the output schema. In the future, we can solve this in-compatibility by
     // passing down the aggregation mode to TiFlash.
-    // (PhysicalHashAgg / PhysicalStreamAgg: not ported operators, see the doc.)
+    if let Some(physical_agg) = p.children()[0].as_any().downcast_ref::<PhysicalHashAgg>()
+        && matches!(
+            physical_agg.mpp_run_mode,
+            AggMppRunMode::Mpp1Phase | AggMppRunMode::Mpp2Phase | AggMppRunMode::MppScalar
+        )
+        && physical_agg.is_final_agg()
+    {
+        return false;
+    }
+    if let Some(physical_agg) = p.children()[0].as_any().downcast_ref::<PhysicalStreamAgg>()
+        && matches!(
+            physical_agg.mpp_run_mode,
+            AggMppRunMode::Mpp1Phase | AggMppRunMode::Mpp2Phase | AggMppRunMode::MppScalar
+        )
+        && physical_agg.is_final_agg()
+    {
+        return false;
+    }
 
     // If this projection is specially added for `DO`, we keep it.
     if p.calculate_no_delay {

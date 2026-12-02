@@ -21,12 +21,14 @@ use tidb_expression::{Column, Expr, ExprRef, new_schema};
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::optimizer::rewrite_table_plan;
 use crate::core::physical_plans::{
-    NominalSort, PhysicalProjection, PhysicalSort, PhysicalTableReader, PhysicalTopN,
+    BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalProjection, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableReader, PhysicalTopN,
 };
 use crate::core::resolve_indices::refine4_neighbour_proj;
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan, map_children};
 use crate::planctx::PlanCtx;
 use crate::util::ByItems;
+use crate::util::coreusage::wrap_cast_for_agg_funcs;
 
 /// InjectExtraProjection is used to extract the expressions of specific
 /// operators into a physical Projection operator and inject the Projection below
@@ -39,7 +41,10 @@ use crate::util::ByItems;
 ///
 /// The failpoint `DisableProjectionPostOptimization` is not ported (no failpoints).
 // go: InjectExtraProjection L1 [M-CTX]
-pub fn inject_extra_projection(ctx: &PlanCtx<'_>, plan: PhysicalPlanRef) -> PhysicalPlanRef {
+pub fn inject_extra_projection(
+    ctx: &PlanCtx<'_>,
+    plan: PhysicalPlanRef,
+) -> Result<PhysicalPlanRef, Error> {
     new_proj_injector().inject(ctx, plan)
 }
 
@@ -54,11 +59,29 @@ pub fn new_proj_injector() -> ProjInjector {
 }
 
 impl ProjInjector {
-    /// `inject`. The aggregation and union arms are not reachable: those operators are not
-    /// ported, so no plan contains them (see the module doc).
-    // go: projInjector.inject L2 (the HashAgg / StreamAgg / UnionAll arms come with those operators)
-    pub fn inject(&self, ctx: &PlanCtx<'_>, mut plan: PhysicalPlanRef) -> PhysicalPlanRef {
-        map_children(&mut plan, |child| self.inject(ctx, child));
+    /// `inject`. The union arm is not reachable: `PhysicalUnionAll` is not ported.
+    // go: projInjector.inject L2 (the PhysicalUnionAll arm comes with that operator)
+    pub fn inject(
+        &self,
+        ctx: &PlanCtx<'_>,
+        mut plan: PhysicalPlanRef,
+    ) -> Result<PhysicalPlanRef, Error> {
+        let mut child_err: Option<Error> = None;
+        map_children(&mut plan, |child| {
+            if child_err.is_some() {
+                return child;
+            }
+            match self.inject(ctx, child) {
+                Ok(c) => c,
+                Err(e) => {
+                    child_err = Some(e);
+                    Arc::new(crate::core::physical_plans::PhysicalTableDual::default())
+                }
+            }
+        });
+        if let Some(e) = child_err {
+            return Err(e);
+        }
 
         if plan.kind() == PhysicalKind::TableReader {
             let tr = plan
@@ -66,14 +89,13 @@ impl ProjInjector {
                 .downcast_ref::<PhysicalTableReader>()
                 .expect("a PhysicalTableReader");
             if tr.store_type == kv::TiFlash {
-                rewrite_table_plan(&mut plan, |table_plan| Ok(self.inject(ctx, table_plan)))
-                    .expect("injecting projections does not fail");
+                rewrite_table_plan(&mut plan, |table_plan| self.inject(ctx, table_plan))?;
             }
         }
 
         match plan.kind() {
-            // case *PhysicalHashAgg / *PhysicalStreamAgg: InjectProjBelowAgg (not ported operators).
-            PhysicalKind::Sort | PhysicalKind::TopN => inject_proj_below_sort(ctx, plan),
+            PhysicalKind::HashAgg | PhysicalKind::StreamAgg => inject_proj_below_agg(ctx, plan),
+            PhysicalKind::Sort | PhysicalKind::TopN => Ok(inject_proj_below_sort(ctx, plan)),
             PhysicalKind::NominalSort => {
                 let p = plan
                     .as_any()
@@ -81,10 +103,15 @@ impl ProjInjector {
                     .expect("a NominalSort");
                 let only_column = p.only_column;
                 let by_items = p.by_items.clone();
-                turn_nominal_sort_into_proj(ctx, plan, only_column, &by_items)
+                Ok(turn_nominal_sort_into_proj(
+                    ctx,
+                    plan,
+                    only_column,
+                    &by_items,
+                ))
             }
             // case *PhysicalUnionAll: injectProjBelowUnion (not a ported operator).
-            _ => plan,
+            _ => Ok(plan),
         }
     }
 }
@@ -95,13 +122,157 @@ pub fn inject_proj_below_union() -> Result<(), Error> {
     Err(blocked("D09.5", "injectProjBelowUnion (PhysicalUnionAll)"))
 }
 
-/// `InjectProjBelowAgg`: needs the physical aggregations (D10.1).
-// glue: stub of InjectProjBelowAgg, blocked-by:D10.1 (PhysicalHashAgg / PhysicalStreamAgg are not ported)
-pub fn inject_proj_below_agg() -> Result<(), Error> {
-    Err(blocked(
-        "D10.1",
-        "InjectProjBelowAgg (the physical aggregations)",
-    ))
+/// The embedded `BasePhysicalAgg` of a `PhysicalHashAgg` / `PhysicalStreamAgg`, for writing.
+// glue: Go's aggFuncs / groupByItems arguments of InjectProjBelowAgg (p.AggFuncs, p.GroupByItems)
+fn agg_mut(p: &mut dyn PhysicalPlan) -> &mut BasePhysicalAgg {
+    match p.kind() {
+        PhysicalKind::HashAgg => p
+            .as_any_mut()
+            .downcast_mut::<PhysicalHashAgg>()
+            .expect("a PhysicalHashAgg")
+            .get_pointer_mut(),
+        PhysicalKind::StreamAgg => p
+            .as_any_mut()
+            .downcast_mut::<PhysicalStreamAgg>()
+            .expect("a PhysicalStreamAgg")
+            .get_pointer_mut(),
+        k => panic!("{k:?} is not a physical aggregation"),
+    }
+}
+
+/// InjectProjBelowAgg injects a ProjOperator below AggOperator. So that All
+/// scalar functions in aggregation may speed up by vectorized evaluation in
+/// the `proj`. If all the args of `aggFuncs`, and all the item of `groupByItems`
+/// are columns or constants, we do not need to build the `proj`.
+///
+/// `aggFuncs` and `groupByItems` are `aggPlan`'s own fields (Go's only callers pass them),
+/// read and rewritten through `aggPlan`.
+// go: InjectProjBelowAgg L2 (aggFuncs and groupByItems are aggPlan's own fields, matching InjectProjBelowSort)
+pub fn inject_proj_below_agg(
+    ctx: &PlanCtx<'_>,
+    mut agg_plan: PhysicalPlanRef,
+) -> Result<PhysicalPlanRef, Error> {
+    let mut has_scalar_func = false;
+    {
+        let base = agg_mut(make_mut_plan(&mut agg_plan));
+        wrap_cast_for_agg_funcs(&*ctx.expr_ctx, &mut base.agg_funcs)?;
+        let mut i = 0;
+        while !has_scalar_func && i < base.agg_funcs.len() {
+            for arg in &base.agg_funcs[i].args {
+                let is_scalar_func = matches!(&**arg, Expr::ScalarFunction(_));
+                has_scalar_func = has_scalar_func || is_scalar_func;
+            }
+            for by_item in &base.agg_funcs[i].order_by_items {
+                let is_scalar_func = matches!(&*by_item.expr, Expr::ScalarFunction(_));
+                has_scalar_func = has_scalar_func || is_scalar_func;
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while !has_scalar_func && i < base.group_by_items.len() {
+            let is_scalar_func = matches!(&*base.group_by_items[i], Expr::ScalarFunction(_));
+            has_scalar_func = has_scalar_func || is_scalar_func;
+            i += 1;
+        }
+    }
+    if !has_scalar_func {
+        return Ok(agg_plan);
+    }
+
+    let child = Arc::clone(&agg_plan.children()[0]);
+    let prop = child_prop(&*agg_plan);
+    let qb_offset = agg_plan.query_block_offset();
+    let ectx = ctx.eval_ctx();
+
+    let (proj_schema_cols, proj_exprs) = {
+        let base = agg_mut(make_mut_plan(&mut agg_plan));
+        let mut proj_schema_cols: Vec<Arc<Column>> =
+            Vec::with_capacity(base.agg_funcs.len() + base.group_by_items.len());
+        let mut proj_exprs: Vec<ExprRef> = Vec::with_capacity(proj_schema_cols.capacity());
+        let mut cursor: isize = 0;
+
+        for f in &mut base.agg_funcs {
+            for arg in &mut f.args {
+                if matches!(&**arg, Expr::Constant(_)) {
+                    continue;
+                }
+                let orig = Arc::clone(arg);
+                proj_exprs.push(Arc::clone(&orig));
+                let new_arg = Column {
+                    unique_id: ctx.vars.alloc_plan_column_id(),
+                    ret_type: Arc::new(orig.get_type(&*ectx).into_owned()),
+                    index: cursor,
+                    ..Default::default()
+                };
+                proj_schema_cols.push(Arc::new(new_arg.clone()));
+                *arg = Arc::new(Expr::Column(new_arg));
+                cursor += 1;
+            }
+            for by_item in &mut f.order_by_items {
+                let bi = Arc::clone(&by_item.expr);
+                if matches!(&*bi, Expr::Constant(_)) {
+                    continue;
+                }
+                if let Some(idx) = proj_exprs.iter().position(|a| a.equal(&*ectx, &bi)) {
+                    by_item.expr = Arc::new(Expr::Column((*proj_schema_cols[idx]).clone()));
+                } else {
+                    proj_exprs.push(Arc::clone(&bi));
+                    let new_arg = Column {
+                        unique_id: ctx.vars.alloc_plan_column_id(),
+                        ret_type: Arc::new(bi.get_type(&*ectx).into_owned()),
+                        index: cursor,
+                        ..Default::default()
+                    };
+                    proj_schema_cols.push(Arc::new(new_arg.clone()));
+                    by_item.expr = Arc::new(Expr::Column(new_arg));
+                    cursor += 1;
+                }
+            }
+        }
+
+        for item in &mut base.group_by_items {
+            let it = Arc::clone(item);
+            if matches!(&*it, Expr::Constant(_)) {
+                continue;
+            }
+            if let Some(idx) = proj_exprs.iter().position(|a| a.equal(&*ectx, &it)) {
+                *item = Arc::new(Expr::Column((*proj_schema_cols[idx]).clone()));
+            } else {
+                proj_exprs.push(Arc::clone(&it));
+                let new_arg = Column {
+                    unique_id: ctx.vars.alloc_plan_column_id(),
+                    ret_type: Arc::new(it.get_type(&*ectx).into_owned()),
+                    index: cursor,
+                    ..Default::default()
+                };
+                proj_schema_cols.push(Arc::new(new_arg.clone()));
+                *item = Arc::new(Expr::Column(new_arg));
+                cursor += 1;
+            }
+        }
+        (proj_schema_cols, proj_exprs)
+    };
+
+    let mut proj = PhysicalProjection {
+        exprs: proj_exprs,
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        Some(
+            child
+                .stats_info()
+                .expect("the child's stats")
+                .scale_by_expect_cnt(prop.expected_cnt),
+        ),
+        qb_offset,
+        vec![Some(Arc::new(prop))],
+    );
+    proj.set_schema(new_schema(proj_schema_cols));
+    proj.set_children(vec![child]);
+
+    make_mut_plan(&mut agg_plan).set_children(vec![Arc::new(proj)]);
+    Ok(agg_plan)
 }
 
 /// The ORDER BY items of a Sort / TopN, for writing (Go passes `p.ByItems` next to `p`).

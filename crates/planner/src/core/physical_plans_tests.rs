@@ -1883,3 +1883,108 @@ fn check_index_lookup_pushdown_supported_all_reasons() {
         &mut vars, &tbl, &idx, true
     ));
 }
+
+#[test]
+fn physical_agg_init_clone_memory_and_boundaries() {
+    use crate::core::physical_plans::{BasePhysicalAgg, PhysicalHashAgg, PhysicalStreamAgg};
+    use crate::core::task::attach2_task;
+    use crate::core::task_base::{MppTask, Task};
+    use tidb_expression::aggregation::{AggFunctionMode, new_agg_func_desc};
+    use tidb_sessionctx::planctx::BuildPBContext;
+
+    let mut vars = session();
+    let ctx = ctx_of(&mut vars);
+    let c1 = col(1);
+    let c1_expr = col_expr(&c1);
+    let sum_desc = new_agg_func_desc(&*ctx.expr_ctx, "sum", vec![Arc::clone(&c1_expr)], false)
+        .expect("sum desc");
+    let count_dist = new_agg_func_desc(&*ctx.expr_ctx, "count", vec![Arc::clone(&c1_expr)], true)
+        .expect("count distinct desc");
+    let st = stats(42.0);
+
+    // 1. BasePhysicalAgg::init
+    let base_init = BasePhysicalAgg {
+        agg_funcs: vec![sum_desc.clone(), count_dist.clone()],
+        group_by_items: vec![Arc::clone(&c1_expr)],
+        ..Default::default()
+    }
+    .init(&ctx, st.clone(), 0);
+    assert_eq!(base_init.sp.base.plan.tp(), "HashAgg");
+    assert_eq!(base_init.num_distinct_func(), 1);
+    assert!(base_init.get_agg_func_cost_factor(false) > 0.0);
+    assert!(base_init.get_agg_func_cost_factor(true) > 0.0);
+
+    // 2. PhysicalHashAgg: init_for_hash, get_pointer, clone_plan, clone_for_plan_cache_with_self, memory_usage, ToPB boundary, MPP boundary
+    let mut ha = BasePhysicalAgg {
+        agg_funcs: vec![sum_desc.clone(), count_dist.clone()],
+        group_by_items: vec![Arc::clone(&c1_expr)],
+        ..Default::default()
+    }
+    .init_for_hash(&ctx, st.clone(), 0, Vec::new());
+    ha.set_schema(new_schema(vec![col(10), col(11)]));
+    assert_eq!(ha.tp(), "HashAgg");
+    assert_eq!(ha.get_pointer().agg_funcs.len(), 2);
+    assert!(ha.is_final_agg());
+    assert!(ha.memory_usage() > 0);
+    assert_eq!(ha.memory_usage(), ha.base_agg.memory_usage());
+    let ha_cloned = ha.clone_plan().expect("hash agg clone");
+    let ha_cloned_ref = ha_cloned
+        .as_any()
+        .downcast_ref::<PhysicalHashAgg>()
+        .unwrap();
+    assert_eq!(ha_cloned_ref.agg_funcs.len(), 2);
+    assert_eq!(ha_cloned_ref.group_by_items.len(), 1);
+    let ha_pc = ha
+        .base_agg
+        .clone_for_plan_cache_with_self()
+        .expect("plan cache clone");
+    assert_eq!(ha_pc.agg_funcs.len(), 2);
+
+    // 3. PhysicalStreamAgg: init_for_stream, get_pointer, clone_plan, memory_usage, ToPB boundary
+    let mut partial_sum = sum_desc;
+    partial_sum.mode = AggFunctionMode::Partial1Mode;
+    let mut sa = BasePhysicalAgg {
+        agg_funcs: vec![partial_sum],
+        group_by_items: vec![Arc::clone(&c1_expr)],
+        ..Default::default()
+    }
+    .init_for_stream(&ctx, st, 0, Vec::new());
+    sa.set_schema(new_schema(vec![col(12)]));
+    assert_eq!(sa.tp(), "StreamAgg");
+    assert_eq!(sa.get_pointer().agg_funcs.len(), 1);
+    assert!(!sa.is_final_agg());
+    assert_eq!(sa.memory_usage(), sa.base_agg.memory_usage());
+    let sa_cloned = sa.clone_plan().expect("stream agg clone");
+    let sa_cloned_ref = sa_cloned
+        .as_any()
+        .downcast_ref::<PhysicalStreamAgg>()
+        .unwrap();
+    assert_eq!(sa_cloned_ref.agg_funcs.len(), 1);
+
+    // 4. ToPB boundary stubs (D10.9)
+    let expr_ctx: tidb_sessionctx::exprctx::BuildContextRef =
+        Arc::<dyn tidb_expression::context::AggFuncBuildContext>::clone(&ctx.expr_ctx);
+    let bctx = BuildPBContext {
+        expr_ctx,
+        client: Arc::new(MockClient),
+        tiflash_fast_scan: false,
+        tiflash_fine_grained_shuffle_batch_size: 0,
+        group_concat_max_len: 1024,
+        in_explain_stmt: false,
+        warn_handler: None,
+        extra_warnghandler: None,
+    };
+    assert_eq!(
+        blocked_by(&ha.to_pb(&bctx, tidb_base::kv::TiKV).unwrap_err()),
+        Some("D10.9")
+    );
+    assert_eq!(
+        blocked_by(&sa.to_pb(&bctx, tidb_base::kv::TiKV).unwrap_err()),
+        Some("D10.9")
+    );
+
+    // 5. PhysicalHashAgg.Attach2Task on MppTask hits DEF.MPP boundary
+    let ha_ref: PhysicalPlanRef = Arc::new(ha);
+    let mpp_err = attach2_task(&ctx, ha_ref, &[Task::Mpp(MppTask::default())]).unwrap_err();
+    assert_eq!(blocked_by(&mpp_err), Some("DEF.MPP"));
+}

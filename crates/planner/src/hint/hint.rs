@@ -93,6 +93,12 @@ pub const PreferHashAgg: u64 = 1 << 25;
 /// PreferStreamAgg indicates that the optimizer prefers to use stream aggregation.
 #[allow(non_upper_case_globals)]
 pub const PreferStreamAgg: u64 = 1 << 26;
+/// PreferMPP1PhaseAgg indicates that the optimizer prefers to use 1-phase aggregation.
+#[allow(non_upper_case_globals)]
+pub const PreferMPP1PhaseAgg: u64 = 1 << 27;
+/// PreferMPP2PhaseAgg indicates that the optimizer prefers to use 2-phase aggregation.
+#[allow(non_upper_case_globals)]
+pub const PreferMPP2PhaseAgg: u64 = 1 << 28;
 
 /// PreferTiKV indicates that the optimizer prefers to use TiKV layer.
 #[allow(non_upper_case_globals)]

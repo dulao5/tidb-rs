@@ -26,7 +26,9 @@ use tidb_base::contextutil::{StaticWarnHandler, WarnHandler, new_static_warn_han
 use tidb_base::errors::RedactLogDisable;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::gostd::time::utc;
-use tidb_base::mysql::{NotNullFlag, SQLMode, TypeLonglong};
+use tidb_base::kv::StoreType;
+use tidb_base::mysql::{NotNullFlag, SQLMode, TypeLonglong, TypeVarchar};
+use tidb_expression::aggregation::{AggFuncDesc, new_agg_func_desc};
 use tidb_expression::scalar_function::new_function;
 use tidb_expression::{Column, Constant, Expr, ExprRef, KeyInfo, Schema, new_schema};
 use tidb_kv::checker::RequestTypeSupportedChecker;
@@ -39,8 +41,9 @@ use tidb_planner::core::optimizer::{
     adjust_optimization_flags, logical_optimize_test, post_optimize,
 };
 use tidb_planner::core::physical_plans::{
-    NominalSort, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableDual, PhysicalTopN,
+    BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalLimit, PhysicalProjection,
+    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableScan,
+    PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -64,9 +67,10 @@ use tidb_planner::util::fixcontrol;
 use tidb_planner::util::{AccessPath, ByItems, HandleCols};
 use tidb_planner::{LogicalKind, PhysicalKind, PhysicalPlan, PhysicalPlanRef, PlanCtx, PlanId};
 use tidb_sessionctx::exprstatic as es;
+use tidb_sessionctx::ranger::types::full_int_range;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_types::collate;
-use tidb_types::datum::new_int_datum;
+use tidb_types::datum::{new_int_datum, new_string_datum};
 use tidb_types::field_name::NameSlice;
 use tidb_types::field_type::new_field_type;
 
@@ -646,6 +650,7 @@ fn build_expr(ctx: &PlanCtx<'_>, v: &Value, schema: &Schema) -> ExprRef {
             Arc::new(Expr::Column(Column::clone(c)))
         }
         "const" => int_const(a[1].as_i64().unwrap()),
+        "null" => Arc::new(Expr::Constant(tidb_expression::constant::new_null())),
         "plus" => {
             let x = build_expr(ctx, &a[1], schema);
             let c = int_const(a[2].as_i64().unwrap());
@@ -786,6 +791,97 @@ fn build_plan(ctx: &PlanCtx<'_>, s: &Value) -> PhysicalPlanRef {
             l.set_schema(child_schema.clone());
             Arc::new(l)
         }
+        "tscan" => {
+            let mut tbl = TableInfo {
+                id: 100,
+                name: CIStr::new("t"),
+                ..Default::default()
+            };
+            let mut tbl_cols = Vec::new();
+            for (i, cs) in s["col_specs"].as_array().into_iter().flatten().enumerate() {
+                let tp = cs[0].as_u64().unwrap() as u8;
+                let nn = cs[1].as_bool().unwrap();
+                let mut ft = new_field_type(tp);
+                if nn {
+                    ft.add_flag(NotNullFlag);
+                }
+                tbl_cols.push(Arc::new(ColumnInfo {
+                    id: i as i64 + 1,
+                    offset: i as isize,
+                    name: CIStr::new(&format!("c{i}")),
+                    field_type: ft,
+                    ..Default::default()
+                }));
+            }
+            let col0_info = Arc::clone(&tbl_cols[0]);
+            tbl.columns = Some(tbl_cols);
+            let mut ts = PhysicalTableScan {
+                table: Arc::new(tbl),
+                db_name: CIStr::new("test"),
+                columns: vec![Arc::clone(&col0_info)],
+                ranges: full_int_range(false),
+                store_type: StoreType(s["store"].as_u64().unwrap_or(0) as u8),
+                ..Default::default()
+            }
+            .init(ctx, 0);
+            ts.set_stats(stats(rows));
+            let col0 = Arc::new(Column {
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                id: col0_info.id,
+                ret_type: Arc::new(col0_info.field_type.clone()),
+                index: 0,
+                ..Default::default()
+            });
+            ts.set_schema(new_schema(vec![col0]));
+            Arc::new(ts)
+        }
+        "hash_agg" | "stream_agg" => {
+            let mut agg_funcs: Vec<AggFuncDesc> = Vec::new();
+            let mut out_cols: Vec<Arc<Column>> = Vec::new();
+            for (i, sp) in s["aggs"].as_array().into_iter().flatten().enumerate() {
+                let name = sp[0].as_str().unwrap();
+                let arg_expr = build_expr(ctx, &sp[1], &child_schema);
+                let has_dist = sp[2].as_bool().unwrap();
+                let mut args = vec![arg_expr];
+                if name == "group_concat" {
+                    args.push(Arc::new(Expr::Constant(Constant::new(
+                        new_string_datum(b",".to_vec()),
+                        new_field_type(TypeVarchar),
+                    ))));
+                }
+                let mut d = new_agg_func_desc(&*ctx.expr_ctx, name, args, has_dist).unwrap();
+                if let Some(ord) = sp.get(3)
+                    && !ord.is_null()
+                {
+                    d.order_by_items = vec![ByItems {
+                        expr: build_expr(ctx, ord, &child_schema),
+                        desc: false,
+                    }];
+                }
+                out_cols.push(Arc::new(Column {
+                    unique_id: ctx.vars.alloc_plan_column_id(),
+                    ret_type: Arc::clone(&d.ret_tp),
+                    index: i as isize,
+                    ..Default::default()
+                }));
+                agg_funcs.push(d);
+            }
+            let gby = exprs("gby");
+            let base_agg = BasePhysicalAgg {
+                agg_funcs,
+                group_by_items: gby,
+                ..Default::default()
+            };
+            if s["op"].as_str().unwrap() == "hash_agg" {
+                let mut ha = base_agg.init_for_hash(ctx, stats(rows), 0, prop());
+                ha.set_schema(new_schema(out_cols));
+                Arc::new(ha)
+            } else {
+                let mut sa = base_agg.init_for_stream(ctx, stats(rows), 0, prop());
+                sa.set_schema(new_schema(out_cols));
+                Arc::new(sa)
+            }
+        }
         op => panic!("op {op}"),
     };
     if !children.is_empty() {
@@ -835,6 +931,50 @@ fn phys_dump(ctx: &PlanCtx<'_>, p: &PhysicalPlanRef) -> Value {
         PhysicalKind::TableDual => {
             let x = p.as_any().downcast_ref::<PhysicalTableDual>().unwrap();
             o.insert("dual_rows".into(), json!(x.row_count));
+        }
+        PhysicalKind::TableScan => {
+            let x = p.as_any().downcast_ref::<PhysicalTableScan>().unwrap();
+            o.insert("store".into(), json!(x.store_type.name()));
+            o.insert(
+                "cols".into(),
+                Value::Array(x.columns.iter().map(|c| json!(c.name.o)).collect()),
+            );
+        }
+        PhysicalKind::HashAgg => {
+            let x = p.as_any().downcast_ref::<PhysicalHashAgg>().unwrap();
+            let aggs: Vec<Value> = x
+                .agg_funcs
+                .iter()
+                .map(|a| {
+                    json!([
+                        a.name,
+                        exprs_out(ectx, &a.args),
+                        a.has_distinct,
+                        a.mode as usize,
+                        by_out(ectx, &a.order_by_items),
+                    ])
+                })
+                .collect();
+            o.insert("aggs".into(), Value::Array(aggs));
+            o.insert("gby".into(), exprs_out(ectx, &x.group_by_items));
+        }
+        PhysicalKind::StreamAgg => {
+            let x = p.as_any().downcast_ref::<PhysicalStreamAgg>().unwrap();
+            let aggs: Vec<Value> = x
+                .agg_funcs
+                .iter()
+                .map(|a| {
+                    json!([
+                        a.name,
+                        exprs_out(ectx, &a.args),
+                        a.has_distinct,
+                        a.mode as usize,
+                        by_out(ectx, &a.order_by_items),
+                    ])
+                })
+                .collect();
+            o.insert("aggs".into(), Value::Array(aggs));
+            o.insert("gby".into(), exprs_out(ectx, &x.group_by_items));
         }
         k => panic!("phys_dump {k:?}"),
     }

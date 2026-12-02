@@ -30,6 +30,7 @@
 #![allow(non_upper_case_globals)]
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +40,8 @@ use tidb_base::blocked::blocked;
 use tidb_base::errors;
 use tidb_base::kv::StoreType;
 use tidb_execdetails::tracing::opt_trace::{CandidatePlanTrace, PlanTrace};
+use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode};
+use tidb_expression::ast_funcs as ast;
 use tidb_expression::util::{extract_cor_columns, extract_dependent_columns};
 use tidb_expression::{Column, CorrelatedColumn, ExprRef, Schema};
 use tidb_model::{
@@ -54,17 +57,19 @@ use tidb_types::context::Context as TypeContext;
 use tidb_types::field_name::NameSlice;
 use tidb_types::field_type::new_field_type;
 
-use crate::base::{PhysicalKind, PhysicalPlan};
+use crate::base::{LogicalPlan, PhysicalKind, PhysicalPlan};
+use crate::core::cost::AggFuncFactor;
 use crate::core::initialize::{TypeLocalIndexLookUp, flatten_list_push_down_plan};
 use crate::core::plan_cost_ver1::get_tbl_stats;
 use crate::core::plan_to_pb::find_column_info_by_id;
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::core::util::{PhysicalSchemaProducer, clone_physical_plan};
+use crate::logicalop::LogicalAggregation;
 use crate::physicalop::{
     BasePhysicalPlan, PhysicalPlanRef, base_physical_plan, make_mut_plan, new_base_physical_plan,
 };
 use crate::planctx::PlanCtx;
-use crate::property::{PhysicalProperty, SortItem, TaskType};
+use crate::property::{MPPPartitionColumn, PhysicalProperty, SortItem, StatsInfo, TaskType};
 use crate::util::ByItems;
 use crate::util::HandleCols;
 use crate::util::coreusage::extract_correlated_cols4_physical_plan;
@@ -428,12 +433,14 @@ impl PhysicalPlan for PhysicalIndexReader {
     /// Go ignores its argument and takes the schema from `indexPlan` (for HashAgg / StreamAgg /
     /// Projection) or `IndexPlans[0].(*PhysicalIndexScan).dataSourceSchema`. Under N1 §3.3 the
     /// reader holds a copy of that schema and initializes `OutputColumns` from it.
-    // go: PhysicalIndexReader.SetSchema L2 (N1 immutable Schema copy; HashAgg/StreamAgg not ported)
+    // go: PhysicalIndexReader.SetSchema L1 [M-PLAN]
     fn set_schema(&mut self, _schema: Schema) {
         if let Some(index_plan) = &self.index_plan {
             self.index_plans = flatten_list_push_down_plan(index_plan);
             let schema = match index_plan.kind() {
-                PhysicalKind::Projection => Some(index_plan.schema().clone_schema()),
+                PhysicalKind::HashAgg | PhysicalKind::StreamAgg | PhysicalKind::Projection => {
+                    Some(index_plan.schema().clone_schema())
+                }
                 PhysicalKind::IndexScan
                 | PhysicalKind::Selection
                 | PhysicalKind::Limit
@@ -444,9 +451,7 @@ impl PhysicalPlan for PhysicalIndexReader {
                         .expect("interface conversion: base.PhysicalPlan is not *core.PhysicalIndexScan");
                     is.data_source_schema.as_ref().map(Schema::clone_schema)
                 }
-                other => unreachable!(
-                    "unexpected PhysicalIndexReader inner plan {other:?}: HashAgg/StreamAgg must take index_plan.schema() when ported"
-                ),
+                other => unreachable!("unexpected PhysicalIndexReader inner plan {other:?}"),
             };
             self.sp.set_schema(schema);
             self.output_columns = self.sp.schema().clone_schema().columns;
@@ -1901,6 +1906,381 @@ impl PhysicalPlan for PhysicalLimit {
     // glue: dispatch (Go PhysicalLimit.ExplainInfo, explain.go: a boundary stub of block D10.9)
     fn explain_info(&self) -> String {
         crate::core::explain::explain_stub("PhysicalLimit.ExplainInfo")
+    }
+}
+
+/// AggMppRunMode defines the running mode of aggregation in MPP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(isize)]
+pub enum AggMppRunMode {
+    /// NoMpp means the default value which does not run in MPP.
+    #[default]
+    NoMpp = 0,
+    /// Mpp1Phase runs only 1 phase but requires its child's partition property.
+    Mpp1Phase = 1,
+    /// Mpp2Phase runs partial agg + final agg with hash partition.
+    Mpp2Phase = 2,
+    /// MppTiDB runs agg on TiDB (and a partial agg on TiFlash if in 2 phase agg).
+    MppTiDB = 3,
+    /// MppScalar also has 2 phases. The second phase runs in a single task.
+    MppScalar = 4,
+}
+
+/// `basePhysicalAgg` embeds `physicalSchemaProducer` and holds the shared fields of
+/// `PhysicalHashAgg` and `PhysicalStreamAgg`.
+#[derive(Clone, Debug, Default)]
+pub struct BasePhysicalAgg {
+    /// The embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// AggFuncs.
+    pub agg_funcs: Vec<AggFuncDesc>,
+    /// GroupByItems.
+    pub group_by_items: Vec<ExprRef>,
+    /// MppRunMode.
+    pub mpp_run_mode: AggMppRunMode,
+    /// MppPartitionCols.
+    pub mpp_partition_cols: Vec<Arc<MPPPartitionColumn>>,
+}
+
+impl BasePhysicalAgg {
+    /// IsFinalAgg reports whether this aggregation is a final or complete aggregation.
+    // go: basePhysicalAgg.IsFinalAgg L1
+    pub fn is_final_agg(&self) -> bool {
+        if !self.agg_funcs.is_empty()
+            && matches!(
+                self.agg_funcs[0].mode,
+                AggFunctionMode::FinalMode | AggFunctionMode::CompleteMode
+            )
+        {
+            return true;
+        }
+        false
+    }
+
+    // go: basePhysicalAgg.cloneForPlanCacheWithSelf L1 [M-SELF, M-CTX]
+    pub fn clone_for_plan_cache_with_self(&self) -> Option<BasePhysicalAgg> {
+        let base = self.sp.clone_for_plan_cache_with_self()?;
+        let mut agg_funcs = Vec::with_capacity(self.agg_funcs.len());
+        for agg_desc in &self.agg_funcs {
+            agg_funcs.push(agg_desc.clone_desc());
+        }
+        let group_by_items = clone_exprs(&self.group_by_items);
+        let mut mpp_partition_cols = Vec::with_capacity(self.mpp_partition_cols.len());
+        for p in &self.mpp_partition_cols {
+            mpp_partition_cols.push(Arc::new(p.clone_column()));
+        }
+        Some(BasePhysicalAgg {
+            sp: base,
+            agg_funcs,
+            group_by_items,
+            mpp_run_mode: self.mpp_run_mode,
+            mpp_partition_cols,
+        })
+    }
+
+    // go: basePhysicalAgg.cloneWithSelf L1 [M-SELF, M-CTX]
+    pub fn clone_with_self(&self) -> Result<BasePhysicalAgg, Error> {
+        let base = self.sp.clone_with_self()?;
+        let mut agg_funcs = Vec::with_capacity(self.agg_funcs.len());
+        for agg_desc in &self.agg_funcs {
+            agg_funcs.push(agg_desc.clone_desc());
+        }
+        let group_by_items = clone_exprs(&self.group_by_items);
+        Ok(BasePhysicalAgg {
+            sp: base,
+            agg_funcs,
+            group_by_items,
+            ..Default::default()
+        })
+    }
+
+    // go: basePhysicalAgg.numDistinctFunc L1
+    pub fn num_distinct_func(&self) -> isize {
+        let mut num = 0;
+        for fun in &self.agg_funcs {
+            if fun.has_distinct {
+                num += 1;
+            }
+        }
+        num
+    }
+
+    // go: basePhysicalAgg.getAggFuncCostFactor L1
+    pub fn get_agg_func_cost_factor(&self, is_mpp: bool) -> f64 {
+        let mut factor = 0.0;
+        for agg in &self.agg_funcs {
+            if let Some(&fac) = AggFuncFactor.get(agg.name.as_str()) {
+                factor += fac;
+            } else {
+                factor += AggFuncFactor["default"];
+            }
+        }
+        if factor == 0.0 {
+            if is_mpp {
+                // The default factor 1.0 will lead to 1-phase agg in pseudo stats settings.
+                // But in mpp cases, 2-phase is more usual. So we change this factor.
+                factor = AggFuncFactor[ast::AggFuncFirstRow];
+            } else {
+                factor = 1.0;
+            }
+        }
+        factor
+    }
+
+    /// ExtractCorrelatedCols implements op.PhysicalPlan interface.
+    // go: basePhysicalAgg.ExtractCorrelatedCols L1
+    pub fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        let mut cor_cols = Vec::with_capacity(self.group_by_items.len() + self.agg_funcs.len());
+        for expr in &self.group_by_items {
+            cor_cols.extend(extract_cor_columns(expr));
+        }
+        for fun in &self.agg_funcs {
+            for arg in &fun.args {
+                cor_cols.extend(extract_cor_columns(arg));
+            }
+        }
+        cor_cols
+    }
+
+    /// MemoryUsage return the memory usage of basePhysicalAgg.
+    // go: basePhysicalAgg.MemoryUsage L1
+    pub fn memory_usage(&self) -> i64 {
+        let mut sum = self.sp.memory_usage() + SIZE_OF_INT;
+        for agg in &self.agg_funcs {
+            sum += agg.memory_usage();
+        }
+        for expr in &self.group_by_items {
+            sum += expr.memory_usage();
+        }
+        for mpp_col in &self.mpp_partition_cols {
+            sum += mpp_col.memory_usage();
+        }
+        sum
+    }
+}
+
+/// PhysicalHashAgg is hash operator of aggregate.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalHashAgg {
+    /// The embedded `basePhysicalAgg`.
+    pub base_agg: BasePhysicalAgg,
+    /// `tiflashPreAggMode`.
+    pub tiflash_pre_agg_mode: String,
+}
+
+impl Deref for PhysicalHashAgg {
+    type Target = BasePhysicalAgg;
+
+    // glue: M-SELF (Go struct embedding of basePhysicalAgg)
+    fn deref(&self) -> &BasePhysicalAgg {
+        &self.base_agg
+    }
+}
+
+impl DerefMut for PhysicalHashAgg {
+    // glue: M-SELF (Go struct embedding of basePhysicalAgg)
+    fn deref_mut(&mut self) -> &mut BasePhysicalAgg {
+        &mut self.base_agg
+    }
+}
+
+impl PhysicalHashAgg {
+    // go: PhysicalHashAgg.getPointer L1
+    pub fn get_pointer(&self) -> &BasePhysicalAgg {
+        &self.base_agg
+    }
+
+    /// Mutable counterpart of `getPointer` for in-place rewrites (`M-PLAN`).
+    // glue: mutable accessor matching PhysicalHashAgg.getPointer
+    pub fn get_pointer_mut(&mut self) -> &mut BasePhysicalAgg {
+        &mut self.base_agg
+    }
+}
+
+impl PhysicalPlan for PhysicalHashAgg {
+    crate::physical_plan_boilerplate!(HashAgg, base_agg);
+
+    /// `ResolveIndices` (`resolve_indices.go`).
+    // glue: dispatch (Go basePhysicalAgg.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.base_agg.resolve_indices(ctx)
+    }
+
+    /// `ToPB` (`plan_to_pb.go`, VS2-03).
+    // glue: dispatch (Go PhysicalHashAgg.ToPB, a boundary stub of block D10.9)
+    fn to_pb(
+        &self,
+        _ctx: &BuildPBContext,
+        _store_type: StoreType,
+    ) -> Result<tipb::Executor, Error> {
+        crate::core::plan_to_pb::agg_to_pb_stub("PhysicalHashAgg.ToPB")
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalHashAgg.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalHashAgg::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// `ExtractCorrelatedCols`.
+    // glue: dispatch (Go basePhysicalAgg.ExtractCorrelatedCols)
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        self.base_agg.extract_correlated_cols()
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalHashAgg.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let base = self.base_agg.clone_with_self()?;
+        Ok(Arc::new(PhysicalHashAgg {
+            base_agg: base,
+            tiflash_pre_agg_mode: self.tiflash_pre_agg_mode.clone(),
+        }))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalHashAgg.
+    // go: PhysicalHashAgg.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.base_agg.memory_usage()
+    }
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go basePhysicalAgg.ExplainInfo, explain.go: a boundary stub of block D10.9)
+    fn explain_info(&self) -> String {
+        crate::core::explain::explain_stub("basePhysicalAgg.ExplainInfo")
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface.
+    // glue: dispatch (Go basePhysicalAgg.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
+    fn explain_normalized_info(&self) -> String {
+        crate::core::explain::explain_stub("basePhysicalAgg.ExplainNormalizedInfo")
+    }
+}
+
+/// NewPhysicalHashAgg creates a new PhysicalHashAgg from a LogicalAggregation.
+// go: NewPhysicalHashAgg L1 [M-CTX]
+pub fn new_physical_hash_agg(
+    ctx: &PlanCtx<'_>,
+    la: &LogicalAggregation,
+    new_stats: Option<Arc<StatsInfo>>,
+    prop: Option<Arc<PhysicalProperty>>,
+) -> PhysicalHashAgg {
+    let new_gby_items = la.group_by_items.clone();
+    // There's some places that rewrites the aggFunc in-place.
+    // Clone it first so physical optimization does not mutate the logical plan.
+    let mut new_agg_funcs = Vec::with_capacity(la.agg_funcs.len());
+    for agg_func in &la.agg_funcs {
+        new_agg_funcs.push(agg_func.clone_desc());
+    }
+    BasePhysicalAgg {
+        group_by_items: new_gby_items,
+        agg_funcs: new_agg_funcs,
+        ..Default::default()
+    }
+    .init_for_hash(ctx, new_stats, la.query_block_offset(), vec![prop])
+}
+
+/// PhysicalStreamAgg is stream operator of aggregate.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalStreamAgg {
+    /// The embedded `basePhysicalAgg`.
+    pub base_agg: BasePhysicalAgg,
+}
+
+impl Deref for PhysicalStreamAgg {
+    type Target = BasePhysicalAgg;
+
+    // glue: M-SELF (Go struct embedding of basePhysicalAgg)
+    fn deref(&self) -> &BasePhysicalAgg {
+        &self.base_agg
+    }
+}
+
+impl DerefMut for PhysicalStreamAgg {
+    // glue: M-SELF (Go struct embedding of basePhysicalAgg)
+    fn deref_mut(&mut self) -> &mut BasePhysicalAgg {
+        &mut self.base_agg
+    }
+}
+
+impl PhysicalStreamAgg {
+    // go: PhysicalStreamAgg.getPointer L1
+    pub fn get_pointer(&self) -> &BasePhysicalAgg {
+        &self.base_agg
+    }
+
+    /// Mutable counterpart of `getPointer` for in-place rewrites (`M-PLAN`).
+    // glue: mutable accessor matching PhysicalStreamAgg.getPointer
+    pub fn get_pointer_mut(&mut self) -> &mut BasePhysicalAgg {
+        &mut self.base_agg
+    }
+}
+
+impl PhysicalPlan for PhysicalStreamAgg {
+    crate::physical_plan_boilerplate!(StreamAgg, base_agg);
+
+    /// `ResolveIndices` (`resolve_indices.go`).
+    // glue: dispatch (Go basePhysicalAgg.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.base_agg.resolve_indices(ctx)
+    }
+
+    /// `ToPB` (`plan_to_pb.go`, VS2-03).
+    // glue: dispatch (Go PhysicalStreamAgg.ToPB, a boundary stub of block D10.9)
+    fn to_pb(
+        &self,
+        _ctx: &BuildPBContext,
+        _store_type: StoreType,
+    ) -> Result<tipb::Executor, Error> {
+        crate::core::plan_to_pb::agg_to_pb_stub("PhysicalStreamAgg.ToPB")
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalStreamAgg.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalStreamAgg::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// `ExtractCorrelatedCols`.
+    // glue: dispatch (Go basePhysicalAgg.ExtractCorrelatedCols)
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        self.base_agg.extract_correlated_cols()
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalStreamAgg.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let base = self.base_agg.clone_with_self()?;
+        Ok(Arc::new(PhysicalStreamAgg { base_agg: base }))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalStreamAgg.
+    // go: PhysicalStreamAgg.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.base_agg.memory_usage()
+    }
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go basePhysicalAgg.ExplainInfo, explain.go: a boundary stub of block D10.9)
+    fn explain_info(&self) -> String {
+        crate::core::explain::explain_stub("basePhysicalAgg.ExplainInfo")
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface.
+    // glue: dispatch (Go basePhysicalAgg.ExplainNormalizedInfo, explain.go: a boundary stub of block D10.9)
+    fn explain_normalized_info(&self) -> String {
+        crate::core::explain::explain_stub("basePhysicalAgg.ExplainNormalizedInfo")
     }
 }
 

@@ -568,10 +568,10 @@ impl CopTask {
             // If we add the projection here, the projection will be between the final agg and the partial agg, then the
             // schema will be broken, the final agg will fail to find needed columns in ResolveIndices().
             // Besides, the agg would only be pushed down if it doesn't contain virtual columns, so virtual column should not be affected.
-            //
-            // PhysicalHashAgg / PhysicalStreamAgg are not ported (aggregation is outside the
-            // first slice), so no table plan is one.
-            let agg_pushed_down = false;
+            let agg_pushed_down = matches!(
+                table_plan.kind(),
+                PhysicalKind::HashAgg | PhysicalKind::StreamAgg
+            );
 
             if self.need_extra_proj && !agg_pushed_down {
                 let origin_schema = self

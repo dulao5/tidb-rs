@@ -98,6 +98,10 @@ pub enum PhysicalKind {
     TableDual,
     /// `*NominalSort`.
     NominalSort,
+    /// `*PhysicalHashAgg`.
+    HashAgg,
+    /// `*PhysicalStreamAgg`.
+    StreamAgg,
     /// `*Simple`.
     Simple,
 }

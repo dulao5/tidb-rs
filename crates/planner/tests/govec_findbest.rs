@@ -34,8 +34,9 @@ use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
-    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection,
-    PhysicalSort, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalHashAgg, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalProjection,
+    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -69,8 +70,8 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// or a new one, fails here: update the pin in the same PR. Set `GOVEC_FINDBEST_BLOCKED=1`
 /// to list the statements. Every `D10.2` record is one where Go plans an index reader.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // Comment-style hints (`/*+ USE_INDEX(...) */`): the parser keeps them opaque.
-    ("D02.2", 2),
+    // Comment-style hints (`/*+ USE_INDEX(...) */`, `/*+ HASH_AGG() */`, ...): the parser keeps them opaque.
+    ("D02.2", 5),
     // Time functions not ported yet (DATE_ADD / DATE_SUB for window RANGE INTERVAL bounds).
     ("D08.7", 2),
     // Built-in function families not ported yet (IN, ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
@@ -90,8 +91,8 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // Joins: built (the join builder, D09.3), they stop at the join's column pruning
     // (LogicalJoin.PruneColumns, D09.7).
     ("D09.7", 6),
-    // LogicalWindow / LogicalAggregation ExhaustPhysicalPlans (physical enumeration).
-    ("D10.3", 141),
+    // LogicalWindow ExhaustPhysicalPlans (physical enumeration).
+    ("D10.3", 52),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths.
     ("D10.7", 60),
     // BatchPointGet (several point ranges on a unique key).
@@ -239,6 +240,22 @@ fn grouped_ranges_out(groups: &[Vec<tidb_sessionctx::ranger::Range>]) -> Value {
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Value::Array(entries.into_iter().map(|(_, v)| v).collect())
+}
+
+fn agg_funcs_out(ctx: &PlanCtx<'_>, aggs: &[tidb_expression::aggregation::AggFuncDesc]) -> Value {
+    Value::Array(
+        aggs.iter()
+            .map(|a| {
+                json!([
+                    a.name,
+                    es_out(ctx, &a.args),
+                    a.has_distinct,
+                    a.mode as usize,
+                    by_out(ctx, &a.order_by_items),
+                ])
+            })
+            .collect(),
+    )
 }
 
 /// The Go generator's fbDump.
@@ -433,6 +450,19 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
         PhysicalKind::TableDual => {
             let x = any.downcast_ref::<PhysicalTableDual>().unwrap();
             o.insert("rows".into(), json!(x.row_count));
+        }
+        PhysicalKind::HashAgg => {
+            let x = any.downcast_ref::<PhysicalHashAgg>().unwrap();
+            o.insert("funcs".into(), agg_funcs_out(ctx, &x.agg_funcs));
+            o.insert("gby".into(), es_out(ctx, &x.group_by_items));
+            o.insert("isFinal".into(), json!(x.is_final_agg()));
+            o.insert("mppMode".into(), json!(x.mpp_run_mode as usize));
+        }
+        PhysicalKind::StreamAgg => {
+            let x = any.downcast_ref::<PhysicalStreamAgg>().unwrap();
+            o.insert("funcs".into(), agg_funcs_out(ctx, &x.agg_funcs));
+            o.insert("gby".into(), es_out(ctx, &x.group_by_items));
+            o.insert("isFinal".into(), json!(x.is_final_agg()));
         }
         _ => {
             o.insert("other".into(), json!(true));

@@ -15,30 +15,43 @@
 //!   context has a store client (D09.13).
 //! - The context is the planning context argument (`M-CTX`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::blocked::{blocked, blocked_by};
 use tidb_base::gostd::math;
 use tidb_base::kv::{self, StoreType};
+use tidb_base::mysql::{NotNullFlag, TypeLonglong, TypeString};
 use tidb_chunk::codec::estimate_type_width;
-use tidb_expr_pushdown::infer_pushdown::can_exprs_push_down;
-use tidb_expression::util::extract_columns;
-use tidb_expression::{Column, Expr, ExprRef};
+use tidb_expr_pushdown::aggregation::{agg_func_to_pb_expr, check_agg_push_down};
+use tidb_expr_pushdown::infer_pushdown::{
+    can_exprs_push_down, can_exprs_push_down_with_extra_info,
+};
+use tidb_expression::aggregation::{
+    AggFuncDesc, AggFunctionMode, BaseFuncDesc, need_count, need_value, new_agg_func_desc,
+};
+use tidb_expression::ast_funcs as ast;
+use tidb_expression::util::{contain_correlated_column, contain_virtual_column, extract_columns};
+use tidb_expression::{Column, Expr, ExprRef, Schema, new_schema};
+use tidb_parser::gocharset::{CharsetBin, CollationBin};
 use tidb_store::util::paging::calculate_seek_cnt;
+use tidb_types::field_type::new_field_type;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::cardinality::row_size::get_avg_row_size_data_in_disk_by_rows;
 use crate::cardinality::selectivity::selectivity;
 use crate::core::find_best_task::get_prop_by_order_by_items;
+use crate::core::initialize::TypeStreamAgg;
 use crate::core::physical_plans::{
-    NominalSort, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableScan, PhysicalTopN, expand_virtual_column,
+    BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalLimit, PhysicalProjection,
+    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN,
+    expand_virtual_column,
 };
 use crate::core::task_base::{CopTask, MppTask, RootTask, Task};
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan};
 use crate::planctx::PlanCtx;
-use crate::property::{SortItem, StatsInfo};
+use crate::property::{PhysicalProperty, SortItem, StatsInfo};
 use crate::util::ByItems;
 use crate::util::misc::derive_limit_stats;
 
@@ -92,6 +105,8 @@ pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Re
         PhysicalKind::TopN => attach2_task_top_n(ctx, p, tasks),
         PhysicalKind::Sort => Ok(attach2_task_sort(p, tasks)),
         PhysicalKind::NominalSort => Ok(attach2_task_nominal_sort(p, tasks)),
+        PhysicalKind::StreamAgg => attach2_task_stream_agg(ctx, p, tasks),
+        PhysicalKind::HashAgg => attach2_task_hash_agg(ctx, p, tasks),
         PhysicalKind::PointGet => {
             panic!("runtime error: invalid memory address or nil pointer dereference")
         }
@@ -530,8 +545,10 @@ pub(crate) fn build_index_look_up_task(ctx: &PlanCtx<'_>, t: &CopTask) -> RootTa
     // Do not inject the extra Projection even if t.needExtraProj is set, or the schema between the phase-1 agg and
     // the final agg would be broken. Please reference comments for the similar logic in
     // (*copTask).convertToRootTaskImpl() for the PhysicalTableReader case.
-    // (`PhysicalHashAgg`, `PhysicalStreamAgg`: not ported yet.)
-    let agg_pushed_down = false;
+    let agg_pushed_down = matches!(
+        p.table_plan.as_ref().map(|tp| tp.kind()),
+        Some(PhysicalKind::HashAgg | PhysicalKind::StreamAgg)
+    );
 
     if t.need_extra_proj && !agg_pushed_down {
         let schema = t
@@ -1200,16 +1217,702 @@ fn attach2_task_selection(
     Ok(attach_plan2_task(p, t))
 }
 
-/// `computePartialCursorOffset` reads `aggregation.NeedCount` / `NeedValue` (block D08.11,
-/// the aggregate functions); only the aggregation push down (`RemoveUnnecessaryFirstRow`),
-/// outside the first slice, calls it.
-// glue: stub of computePartialCursorOffset, blocked-by:D08.11 (aggregation.NeedCount / NeedValue; only the aggregation push down calls it)
-pub fn compute_partial_cursor_offset(name: &str) -> Result<isize, Error> {
-    let _ = name;
-    Err(blocked(
-        "D08.11",
-        "computePartialCursorOffset (aggregation.NeedCount / NeedValue)",
-    ))
+/// CheckAggCanPushCop checks whether the aggFuncs and groupByItems can
+/// be pushed down to coprocessor.
+// go: CheckAggCanPushCop L1 [M-CTX]
+pub fn check_agg_can_push_cop(
+    ctx: &PlanCtx<'_>,
+    agg_funcs: &[AggFuncDesc],
+    group_by_items: &[ExprRef],
+    store_type: StoreType,
+) -> Result<bool, Error> {
+    let mut ret = true;
+    let mut reason = String::new();
+    let push_down_ctx = ctx.push_down_ctx()?;
+    let eval_ctx = ctx.eval_ctx();
+    for agg_func in agg_funcs {
+        // if the aggFunc contain VirtualColumn or CorrelatedColumn, it can not be pushed down.
+        if contain_virtual_column(&agg_func.args) || contain_correlated_column(&agg_func.args) {
+            reason = format!(
+                "expressions of AggFunc `{}` contain virtual column or correlated column, which is not supported now",
+                agg_func.name
+            );
+            ret = false;
+            break;
+        }
+        if !check_agg_push_down(&*eval_ctx, agg_func, store_type) {
+            reason = format!("AggFunc `{}` is not supported now", agg_func.name);
+            ret = false;
+            break;
+        }
+        if !can_exprs_push_down_with_extra_info(
+            &push_down_ctx,
+            &agg_func.args,
+            store_type,
+            agg_func.name == ast::AggFuncSum,
+        ) {
+            reason = format!(
+                "arguments of AggFunc `{}` contains unsupported exprs",
+                agg_func.name
+            );
+            ret = false;
+            break;
+        }
+        let order_by_size = agg_func.order_by_items.len();
+        if order_by_size > 0 {
+            let mut exprs = Vec::with_capacity(order_by_size);
+            for item in &agg_func.order_by_items {
+                exprs.push(Arc::clone(&item.expr));
+            }
+            if !can_exprs_push_down_with_extra_info(&push_down_ctx, &exprs, store_type, false) {
+                reason = format!(
+                    "arguments of AggFunc `{}` contains unsupported exprs in order-by clause",
+                    agg_func.name
+                );
+                ret = false;
+                break;
+            }
+        }
+        if agg_func_to_pb_expr(&push_down_ctx, agg_func, store_type).is_err() {
+            reason = format!(
+                "AggFunc `{}` can not be converted to pb expr",
+                agg_func.name
+            );
+            ret = false;
+            break;
+        }
+    }
+    if ret && contain_virtual_column(group_by_items) {
+        reason = "groupByItems contain virtual columns, which is not supported now".to_owned();
+        ret = false;
+    }
+    if ret && !can_exprs_push_down(&push_down_ctx, group_by_items, store_type) {
+        reason = "groupByItems contain unsupported exprs".to_owned();
+        ret = false;
+    }
+
+    if !ret {
+        let storage_name = if store_type == kv::UnSpecified {
+            "storage layer"
+        } else {
+            store_type.name()
+        };
+        let warn_err = Error::plain(format!(
+            "Aggregation can not be pushed to {storage_name} because {reason}"
+        ));
+        let sc = ctx.vars.stmt_ctx();
+        if sc.in_explain_stmt {
+            sc.append_warning(warn_err);
+        } else {
+            sc.append_extra_warning(warn_err);
+        }
+    }
+    Ok(ret)
+}
+
+/// AggInfo stores the information of an Aggregation.
+#[derive(Clone, Debug)]
+pub struct AggInfo {
+    /// AggFuncs.
+    pub agg_funcs: Vec<AggFuncDesc>,
+    /// GroupByItems.
+    pub group_by_items: Vec<ExprRef>,
+    /// Schema.
+    pub schema: Schema,
+}
+
+/// BuildFinalModeAggregation splits either LogicalAggregation or PhysicalAggregation to finalAgg and partial1Agg,
+/// returns the information of partial and final agg.
+/// partialIsCop means whether partial agg is a cop task. When partialIsCop is false,
+/// we do not set the AggMode for partialAgg cause it may be split further when
+/// building the aggregate executor(e.g. buildHashAgg will split the AggDesc further for parallel executing).
+/// firstRowFuncMap maps each partial `first_row` index in `partial.agg_funcs` to its corresponding
+/// final `first_row` index in `final.agg_funcs`, used in `RemoveUnnecessaryFirstRow`.
+// go: BuildFinalModeAggregation L1 [M-CTX, M-EXPR, M-FT]
+pub fn build_final_mode_aggregation(
+    ctx: &PlanCtx<'_>,
+    original: AggInfo,
+    partial_is_cop: bool,
+    is_mpp_task: bool,
+) -> (Option<AggInfo>, AggInfo, HashMap<usize, usize>) {
+    let ectx = ctx.eval_ctx();
+
+    let mut first_row_func_map = HashMap::with_capacity(original.agg_funcs.len());
+    let mut partial = AggInfo {
+        agg_funcs: Vec::with_capacity(original.agg_funcs.len()),
+        group_by_items: original.group_by_items.clone(),
+        schema: new_schema(Vec::new()),
+    };
+    let mut partial_cursor: usize = 0;
+    let mut final_info = AggInfo {
+        agg_funcs: Vec::with_capacity(original.agg_funcs.len()),
+        group_by_items: Vec::with_capacity(original.group_by_items.len()),
+        schema: original.schema.clone_schema(),
+    };
+
+    let mut partial_gby_schema = new_schema(Vec::new());
+    // add group by columns
+    for gby_expr in &partial.group_by_items {
+        let gby_col = if let Expr::Column(col) = &**gby_expr {
+            Arc::new(col.clone())
+        } else {
+            Arc::new(Column {
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::new(gby_expr.get_type(&*ectx).into_owned()),
+                ..Default::default()
+            })
+        };
+        partial_gby_schema.append([Arc::clone(&gby_col)]);
+        final_info
+            .group_by_items
+            .push(Arc::new(Expr::Column((*gby_col).clone())));
+    }
+
+    for (i, agg_func) in original.agg_funcs.iter().enumerate() {
+        let ret_tp = (!agg_func.base.ret_tp_is_nil()).then(|| Arc::clone(&agg_func.ret_tp));
+        let mut final_agg_func = AggFuncDesc::from_base(
+            BaseFuncDesc::from_parts(agg_func.name.clone(), Vec::new(), ret_tp),
+            false,
+        );
+        final_agg_func.order_by_items = agg_func.order_by_items.clone();
+        let mut args: Vec<ExprRef> = Vec::with_capacity(agg_func.args.len());
+        if agg_func.has_distinct {
+            // onlyAddFirstRow means if the distinctArg does not occur in group by items,
+            // it should be replaced with a firstrow() agg function, needed for the order by items of group_concat()
+            let mut get_distinct_expr = |distinct_arg: &ExprRef,
+                                         only_add_first_row: bool|
+             -> ExprRef {
+                // 1. add all args to partial.GroupByItems
+                let mut found_in_group_by = false;
+                let mut ret: Option<ExprRef> = None;
+                for (j, gby_expr) in partial.group_by_items.iter().enumerate() {
+                    if gby_expr.equal(&*ectx, distinct_arg)
+                        && gby_expr
+                            .get_type(&*ectx)
+                            .equal(&distinct_arg.get_type(&*ectx))
+                    {
+                        // if the two expressions exactly the same in terms of data types and collation, then can avoid it.
+                        found_in_group_by = true;
+                        ret = Some(Arc::new(Expr::Column(
+                            (*partial_gby_schema.columns[j]).clone(),
+                        )));
+                        break;
+                    }
+                }
+                if !found_in_group_by {
+                    let gby_col = if let Expr::Column(col) = &**distinct_arg {
+                        Arc::new(col.clone())
+                    } else {
+                        Arc::new(Column {
+                            unique_id: ctx.vars.alloc_plan_column_id(),
+                            ret_type: Arc::new(distinct_arg.get_type(&*ectx).into_owned()),
+                            ..Default::default()
+                        })
+                    };
+                    // 2. add group by items if needed
+                    if !only_add_first_row {
+                        partial.group_by_items.push(Arc::clone(distinct_arg));
+                        partial_gby_schema.append([Arc::clone(&gby_col)]);
+                        ret = Some(Arc::new(Expr::Column((*gby_col).clone())));
+                    }
+                    // 3. add firstrow() if needed
+                    if !partial_is_cop || only_add_first_row {
+                        let first_row = new_agg_func_desc(
+                            &*ctx.expr_ctx,
+                            ast::AggFuncFirstRow,
+                            vec![Arc::clone(distinct_arg)],
+                            false,
+                        )
+                        .unwrap_or_else(|err| panic!("NewAggFuncDesc FirstRow meets error: {err}"));
+                        let mut new_col = (*gby_col).clone();
+                        new_col.ret_type = Arc::clone(&first_row.ret_tp);
+                        let new_col_arc = Arc::new(new_col);
+                        partial.agg_funcs.push(first_row);
+                        partial.schema.append([Arc::clone(&new_col_arc)]);
+                        if only_add_first_row {
+                            ret = Some(Arc::new(Expr::Column((*new_col_arc).clone())));
+                        }
+                        partial_cursor += 1;
+                    }
+                }
+                ret.expect("getDistinctExpr always produces an expression")
+            };
+
+            for (j, distinct_arg) in agg_func.args.iter().enumerate() {
+                // the last arg of ast.AggFuncGroupConcat is the separator, so just put it into the final agg
+                if agg_func.name == ast::AggFuncGroupConcat && j + 1 == agg_func.args.len() {
+                    args.push(Arc::clone(distinct_arg));
+                    continue;
+                }
+                args.push(get_distinct_expr(distinct_arg, false));
+            }
+
+            let mut by_items = Vec::with_capacity(agg_func.order_by_items.len());
+            for by_item in &agg_func.order_by_items {
+                by_items.push(ByItems {
+                    expr: get_distinct_expr(&by_item.expr, true),
+                    desc: by_item.desc,
+                });
+            }
+
+            if agg_func.has_distinct && is_mpp_task && agg_func.grouping_id > 0 {
+                // keep the groupingID as it was, otherwise the new split final aggregate's ganna lost its groupingID info.
+                final_agg_func.grouping_id = agg_func.grouping_id;
+            }
+
+            final_agg_func.order_by_items = by_items;
+            final_agg_func.has_distinct = agg_func.has_distinct;
+            if agg_func.mode == AggFunctionMode::CompleteMode {
+                final_agg_func.mode = AggFunctionMode::CompleteMode;
+            } else if matches!(
+                agg_func.mode,
+                AggFunctionMode::Partial1Mode | AggFunctionMode::Partial2Mode
+            ) {
+                final_agg_func.mode = AggFunctionMode::Partial2Mode;
+            }
+        } else {
+            if agg_func.name == ast::AggFuncGroupConcat && !agg_func.order_by_items.is_empty() {
+                // group_concat can only run in one phase if it has order by items but without distinct property
+                return (None, original, first_row_func_map);
+            }
+            if need_count(&final_agg_func.name) {
+                // only Avg and Count need count
+                if is_mpp_task && final_agg_func.name == ast::AggFuncCount {
+                    final_agg_func.name = ast::AggFuncSum.to_owned();
+                } else {
+                    // avg branch
+                    let mut ft = new_field_type(TypeLonglong);
+                    ft.set_flen(21);
+                    ft.set_charset(CharsetBin);
+                    ft.set_collate(CollationBin);
+                    let col = Arc::new(Column {
+                        unique_id: ctx.vars.alloc_plan_column_id(),
+                        ret_type: Arc::new(ft),
+                        ..Default::default()
+                    });
+                    partial.schema.append([Arc::clone(&col)]);
+                    args.push(Arc::new(Expr::Column((*col).clone())));
+                    partial_cursor += 1;
+                }
+            }
+            if final_agg_func.name == ast::AggFuncApproxCountDistinct {
+                let mut ft = new_field_type(TypeString);
+                ft.set_charset(CharsetBin);
+                ft.set_collate(CollationBin);
+                ft.add_flag(NotNullFlag);
+                let col = Arc::new(Column {
+                    unique_id: ctx.vars.alloc_plan_column_id(),
+                    ret_type: Arc::new(ft),
+                    ..Default::default()
+                });
+                partial.schema.append([Arc::clone(&col)]);
+                args.push(Arc::new(Expr::Column((*col).clone())));
+                partial_cursor += 1;
+            }
+            if need_value(&final_agg_func.name) {
+                let col = Arc::new(Column {
+                    unique_id: ctx.vars.alloc_plan_column_id(),
+                    ret_type: Arc::clone(&original.schema.columns[i].ret_type),
+                    ..Default::default()
+                });
+                partial.schema.append([Arc::clone(&col)]);
+                args.push(Arc::new(Expr::Column((*col).clone())));
+                partial_cursor += 1;
+            }
+            if agg_func.name == ast::AggFuncAvg {
+                let mut cnt_agg = agg_func.clone_desc();
+                cnt_agg.name = ast::AggFuncCount.to_owned();
+                if cnt_agg.type_infer(&*ctx.expr_ctx).is_err() {
+                    return (None, original, first_row_func_map);
+                }
+                Arc::make_mut(&mut partial.schema.columns[partial_cursor - 2]).ret_type =
+                    Arc::clone(&cnt_agg.ret_tp);
+                // we must call deep clone in this case, to avoid sharing the arguments.
+                let mut sum_agg = agg_func.clone_desc();
+                sum_agg.name = ast::AggFuncSum.to_owned();
+                let avg_ret_tp = Arc::clone(&sum_agg.ret_tp);
+                sum_agg.type_infer4_avg_sum(&avg_ret_tp);
+                Arc::make_mut(&mut partial.schema.columns[partial_cursor - 1]).ret_type =
+                    Arc::clone(&sum_agg.ret_tp);
+                // Go's `args` holds the same `*expression.Column` pointers that live in
+                // `partial.Schema.Columns[partialCursor-2..partialCursor]` (M-EXPR): propagate
+                // the updated `RetType`s into `args` too.
+                let args_len = args.len();
+                args[args_len - 2] = Arc::new(Expr::Column(
+                    (*partial.schema.columns[partial_cursor - 2]).clone(),
+                ));
+                args[args_len - 1] = Arc::new(Expr::Column(
+                    (*partial.schema.columns[partial_cursor - 1]).clone(),
+                ));
+                partial.agg_funcs.push(cnt_agg);
+                partial.agg_funcs.push(sum_agg);
+            } else if agg_func.name == ast::AggFuncApproxCountDistinct
+                || agg_func.name == ast::AggFuncGroupConcat
+            {
+                let mut new_agg_func = agg_func.clone_desc();
+                new_agg_func.name = agg_func.name.clone();
+                new_agg_func.ret_tp =
+                    Arc::clone(&partial.schema.columns[partial_cursor - 1].ret_type);
+                partial.agg_funcs.push(new_agg_func);
+                if agg_func.name == ast::AggFuncGroupConcat {
+                    // append the last separator arg
+                    args.push(Arc::clone(&agg_func.args[agg_func.args.len() - 1]));
+                }
+            } else {
+                // other agg desc just split into two parts
+                let partial_func_desc = agg_func.clone_desc();
+                let partial_idx = partial.agg_funcs.len();
+                partial.agg_funcs.push(partial_func_desc);
+                if agg_func.name == ast::AggFuncFirstRow {
+                    first_row_func_map.insert(partial_idx, i);
+                }
+            }
+
+            if agg_func.mode == AggFunctionMode::CompleteMode {
+                final_agg_func.mode = AggFunctionMode::FinalMode;
+            } else if matches!(
+                agg_func.mode,
+                AggFunctionMode::Partial1Mode | AggFunctionMode::Partial2Mode
+            ) {
+                final_agg_func.mode = AggFunctionMode::Partial2Mode;
+            }
+        }
+
+        final_agg_func.args = args;
+        final_agg_func.ret_tp = Arc::clone(&agg_func.ret_tp);
+        final_info.agg_funcs.push(final_agg_func);
+    }
+    partial.schema.append(partial_gby_schema.columns);
+    if partial_is_cop {
+        for f in &mut partial.agg_funcs {
+            f.mode = AggFunctionMode::Partial1Mode;
+        }
+    }
+    (Some(partial), final_info, first_row_func_map)
+}
+
+/// Access `BasePhysicalAgg` mutably from either `PhysicalHashAgg` or `PhysicalStreamAgg`.
+// glue: Go's basePhysicalAgg receiver with p.Self back-pointer (M-SELF)
+fn agg_mut(p: &mut PhysicalPlanRef) -> &mut BasePhysicalAgg {
+    match p.kind() {
+        PhysicalKind::HashAgg => downcast_mut::<PhysicalHashAgg>(p).get_pointer_mut(),
+        PhysicalKind::StreamAgg => downcast_mut::<PhysicalStreamAgg>(p).get_pointer_mut(),
+        k => panic!("expected physical aggregation, got {k:?}"),
+    }
+}
+
+/// `basePhysicalAgg.newPartialAggregate`: splits a physical aggregation into `(partial, final)`
+/// when it can be pushed down to the coprocessor.
+// go: basePhysicalAgg.newPartialAggregate L1 [M-SELF, M-CTX, M-PLAN]
+pub fn new_partial_aggregate(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    cop_task_type: StoreType,
+    is_mpp_task: bool,
+) -> Result<(Option<PhysicalPlanRef>, PhysicalPlanRef), Error> {
+    let (agg_funcs, group_by_items, schema, tp, mpp_run_mode, stats, qb_offset) = {
+        let base = match p.kind() {
+            PhysicalKind::HashAgg => downcast::<PhysicalHashAgg>(p.as_ref()).get_pointer(),
+            PhysicalKind::StreamAgg => downcast::<PhysicalStreamAgg>(p.as_ref()).get_pointer(),
+            k => panic!("expected physical aggregation, got {k:?}"),
+        };
+        (
+            base.agg_funcs.clone(),
+            base.group_by_items.clone(),
+            p.schema().clone_schema(),
+            p.tp(),
+            base.mpp_run_mode,
+            p.stats_info().map(Arc::clone),
+            p.query_block_offset(),
+        )
+    };
+    // Check if this aggregation can push down.
+    if !check_agg_can_push_cop(ctx, &agg_funcs, &group_by_items, cop_task_type)? {
+        return Ok((None, p));
+    }
+    let (partial_pref, mut final_pref, first_row_func_map) = build_final_mode_aggregation(
+        ctx,
+        AggInfo {
+            agg_funcs,
+            group_by_items,
+            schema,
+        },
+        true,
+        is_mpp_task,
+    );
+    let Some(mut partial_pref) = partial_pref else {
+        return Ok((None, p));
+    };
+    if tp == TypeStreamAgg && partial_pref.group_by_items.len() != final_pref.group_by_items.len() {
+        return Ok((None, p));
+    }
+    // Remove unnecessary FirstRow.
+    partial_pref.agg_funcs = remove_unnecessary_first_row(
+        ctx,
+        &final_pref.group_by_items,
+        partial_pref.agg_funcs,
+        &partial_pref.group_by_items,
+        &mut partial_pref.schema,
+        &first_row_func_map,
+        &mut final_pref.agg_funcs,
+    );
+    if cop_task_type == kv::TiDB {
+        // For partial agg of TiDB cop task, since TiDB coprocessor reuse the TiDB executor,
+        // and TiDB aggregation executor won't output the group by value,
+        // so we need add `firstrow` aggregation function to output the group by value.
+        let Ok(agg_funcs) = gen_first_row_agg_for_group_by(ctx, &partial_pref.group_by_items)
+        else {
+            return Ok((None, p));
+        };
+        partial_pref.agg_funcs.extend(agg_funcs);
+    }
+    {
+        let base = agg_mut(&mut p);
+        base.agg_funcs = partial_pref.agg_funcs;
+        base.group_by_items = partial_pref.group_by_items;
+        base.sp.set_schema(Some(partial_pref.schema));
+    }
+    let partial_agg = p;
+    // Create physical "final" aggregation.
+    let prop = Arc::new(PhysicalProperty {
+        expected_cnt: f64::MAX,
+        ..Default::default()
+    });
+    if tp == TypeStreamAgg {
+        let mut final_agg = BasePhysicalAgg {
+            agg_funcs: final_pref.agg_funcs,
+            group_by_items: final_pref.group_by_items,
+            mpp_run_mode,
+            ..Default::default()
+        }
+        .init_for_stream(ctx, stats, qb_offset, vec![Some(prop)]);
+        final_agg.set_schema(final_pref.schema);
+        return Ok((Some(partial_agg), Arc::new(final_agg)));
+    }
+
+    let mut final_agg = BasePhysicalAgg {
+        agg_funcs: final_pref.agg_funcs,
+        group_by_items: final_pref.group_by_items,
+        mpp_run_mode,
+        ..Default::default()
+    }
+    .init_for_hash(ctx, stats, qb_offset, vec![Some(prop)]);
+    final_agg.set_schema(final_pref.schema);
+    // partialAgg and finalAgg use the same ref of stats
+    Ok((Some(partial_agg), Arc::new(final_agg)))
+}
+
+/// Generates `FIRST_ROW` aggregate descriptors for each group-by expression.
+// go: genFirstRowAggForGroupBy L1 [M-CTX]
+pub fn gen_first_row_agg_for_group_by(
+    ctx: &PlanCtx<'_>,
+    group_by_items: &[ExprRef],
+) -> Result<Vec<AggFuncDesc>, Error> {
+    let mut agg_funcs = Vec::with_capacity(group_by_items.len());
+    for group_by in group_by_items {
+        let agg = new_agg_func_desc(
+            &*ctx.expr_ctx,
+            ast::AggFuncFirstRow,
+            vec![Arc::clone(group_by)],
+            false,
+        )?;
+        agg_funcs.push(agg);
+    }
+    Ok(agg_funcs)
+}
+
+/// RemoveUnnecessaryFirstRow removes unnecessary FirstRow of the aggregation. This function can be
+/// used for both LogicalAggregation and PhysicalAggregation.
+/// When the select column is same with the group by key, the column can be removed and gets value from the group by key.
+// go: RemoveUnnecessaryFirstRow L1 [M-CTX]
+pub fn remove_unnecessary_first_row(
+    ctx: &PlanCtx<'_>,
+    final_gby_items: &[ExprRef],
+    partial_agg_funcs: Vec<AggFuncDesc>,
+    partial_gby_items: &[ExprRef],
+    partial_schema: &mut Schema,
+    first_row_func_map: &HashMap<usize, usize>,
+    final_agg_funcs: &mut [AggFuncDesc],
+) -> Vec<AggFuncDesc> {
+    let ectx = ctx.eval_ctx();
+    let mut partial_cursor: isize = 0;
+    let mut new_agg_funcs = Vec::with_capacity(partial_agg_funcs.len());
+    for (p_idx, agg_func) in partial_agg_funcs.into_iter().enumerate() {
+        if agg_func.name == ast::AggFuncFirstRow {
+            let mut can_optimize = false;
+            for (j, gby_expr) in partial_gby_items.iter().enumerate() {
+                if j >= final_gby_items.len() {
+                    // after distinct push, len(partialGbyItems) may larger than len(finalGbyItems)
+                    break;
+                }
+                // Skip if it's a constant.
+                // For SELECT DISTINCT SQRT(1) FROM t.
+                // We shouldn't remove the firstrow(SQRT(1)).
+                if matches!(&**gby_expr, Expr::Constant(_)) {
+                    continue;
+                }
+                if gby_expr.equal(&*ectx, &agg_func.args[0]) {
+                    can_optimize = true;
+                    let final_idx = *first_row_func_map
+                        .get(&p_idx)
+                        .expect("firstRowFuncMap entry for partial first_row");
+                    final_agg_funcs[final_idx].args[0] = Arc::clone(&final_gby_items[j]);
+                    break;
+                }
+            }
+            if can_optimize {
+                partial_schema.columns.remove(partial_cursor as usize);
+                continue;
+            }
+        }
+        partial_cursor += compute_partial_cursor_offset(&agg_func.name);
+        new_agg_funcs.push(agg_func);
+    }
+    new_agg_funcs
+}
+
+// go: computePartialCursorOffset L1
+pub fn compute_partial_cursor_offset(name: &str) -> isize {
+    let mut offset = 0;
+    if need_count(name) {
+        offset += 1;
+    }
+    if need_value(name) {
+        offset += 1;
+    }
+    if name == ast::AggFuncApproxCountDistinct {
+        offset += 1;
+    }
+    offset
+}
+
+/// Attach2Task implements PhysicalPlan interface.
+// go: PhysicalStreamAgg.Attach2Task L1 [M-CTX, M-PLAN]
+fn attach2_task_stream_agg(
+    ctx: &PlanCtx<'_>,
+    p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    let mut t = tasks[0].copy();
+    match t {
+        Task::Cop(mut cop) => {
+            // We should not push agg down across
+            //  1. double read, since the data of second read is ordered by handle instead of index. The `extraHandleCol` is added
+            //     if the double read needs to keep order. So we just use it to decided
+            //     whether the following plan is double read with order reserved.
+            //  2. the case that there's filters should be calculated on TiDB side.
+            //  3. the case of index merge
+            if (cop.index_plan.is_some() && cop.table_plan.is_some() && cop.keep_order)
+                || !cop.root_task_conds.is_empty()
+                || cop.idx_merge_part_plans_len() > 0
+            {
+                t = cop.convert_to_root_task(ctx)?;
+                t = attach_plan2_task(p, t);
+            } else {
+                let store_type = cop.get_store_type();
+                // TiFlash doesn't support Stream Aggregation
+                if store_type == kv::TiFlash
+                    && !downcast::<PhysicalStreamAgg>(p.as_ref())
+                        .group_by_items
+                        .is_empty()
+                {
+                    return Ok(Task::invalid_task());
+                }
+                let (partial_agg, final_agg) = new_partial_aggregate(ctx, p, store_type, false)?;
+                if let Some(mut partial_agg) = partial_agg {
+                    if let Some(table_plan) = cop.table_plan.take() {
+                        cop.finish_index_plan()?;
+                        make_mut_plan(&mut partial_agg).set_children(vec![table_plan]);
+                        cop.table_plan = Some(partial_agg);
+                        cop.need_extra_proj = false;
+                    } else {
+                        let index_plan = deref(cop.index_plan.take());
+                        make_mut_plan(&mut partial_agg).set_children(vec![index_plan]);
+                        cop.index_plan = Some(partial_agg);
+                    }
+                }
+                t = cop.convert_to_root_task(ctx)?;
+                t = attach_plan2_task(final_agg, t);
+            }
+        }
+        Task::Mpp(mpp) => {
+            t = mpp.convert_to_root_task(ctx)?;
+            t = attach_plan2_task(p, t);
+        }
+        Task::Root(_) => {
+            t = attach_plan2_task(p, t);
+        }
+    }
+    Ok(t)
+}
+
+impl PhysicalHashAgg {
+    /// cpuCostDivisor computes the concurrency to which we would amortize CPU cost
+    /// for hash aggregation.
+    // go: PhysicalHashAgg.cpuCostDivisor L1 [M-CTX]
+    pub fn cpu_cost_divisor(&self, ctx: &PlanCtx<'_>, has_distinct: bool) -> (f64, f64) {
+        if has_distinct {
+            return (0.0, 0.0);
+        }
+        let final_con = ctx.vars.hash_agg_final_concurrency();
+        let partial_con = ctx.vars.hash_agg_partial_concurrency();
+        // According to `ValidateSetSystemVar`, `finalCon` and `partialCon` cannot be less than or equal to 0.
+        if final_con == 1 && partial_con == 1 {
+            return (0.0, 0.0);
+        }
+        // It is tricky to decide which concurrency we should use to amortize CPU cost. Since cost of hash
+        // aggregation is tend to be under-estimated as explained in `attach2Task`, we choose the smaller
+        // concurrency to make some compensation.
+        (
+            math::min(final_con as f64, partial_con as f64),
+            (final_con + partial_con) as f64,
+        )
+    }
+}
+
+/// Attach2Task implements the PhysicalPlan interface.
+// go: PhysicalHashAgg.Attach2Task L2 (the MPP branch attach2TaskForMpp is blocked-by:DEF.MPP)
+fn attach2_task_hash_agg(
+    ctx: &PlanCtx<'_>,
+    p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    let mut t = tasks[0].copy();
+    match t {
+        Task::Cop(mut cop) => {
+            if cop.root_task_conds.is_empty() && cop.idx_merge_part_plans_len() == 0 {
+                let cop_task_type = cop.get_store_type();
+                let (partial_agg, final_agg) = new_partial_aggregate(ctx, p, cop_task_type, false)?;
+                if let Some(mut partial_agg) = partial_agg {
+                    if let Some(table_plan) = cop.table_plan.take() {
+                        cop.finish_index_plan()?;
+                        make_mut_plan(&mut partial_agg).set_children(vec![table_plan]);
+                        cop.table_plan = Some(partial_agg);
+                        cop.need_extra_proj = false;
+                    } else {
+                        let index_plan = deref(cop.index_plan.take());
+                        make_mut_plan(&mut partial_agg).set_children(vec![index_plan]);
+                        cop.index_plan = Some(partial_agg);
+                    }
+                }
+                t = cop.convert_to_root_task(ctx)?;
+                t = attach_plan2_task(final_agg, t);
+            } else {
+                t = cop.convert_to_root_task(ctx)?;
+                t = attach_plan2_task(p, t);
+            }
+        }
+        Task::Mpp(_) => {
+            return Err(blocked(
+                "DEF.MPP",
+                "PhysicalHashAgg.attach2TaskForMpp (MPP hash aggregation)",
+            ));
+        }
+        Task::Root(_) => {
+            t = attach_plan2_task(p, t);
+        }
+    }
+    Ok(t)
 }
 
 /// `tryExpandVirtualColumn`: expands the virtual columns of the table scans under `p` (the

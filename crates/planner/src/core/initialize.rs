@@ -26,10 +26,10 @@ use tidb_base::kv;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
-    BatchCop, Cop, MPP, NominalSort, PhysicalIndexLookUpReader, PhysicalIndexReader,
-    PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
-    set_mpp_or_batch_cop_for_table_scan,
+    BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalHashAgg, PhysicalIndexLookUpReader,
+    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection,
+    PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
+    PhysicalTopN, set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -61,6 +61,10 @@ const TypeIndexReader: &str = "IndexReader";
 const TypeIndexLookUp: &str = "IndexLookUp";
 /// `plancodec.TypeLocalIndexLookUp`.
 pub(crate) const TypeLocalIndexLookUp: &str = "LocalIndexLookUp";
+/// `plancodec.TypeHashAgg`.
+pub(crate) const TypeHashAgg: &str = "HashAgg";
+/// `plancodec.TypeStreamAgg`.
+pub(crate) const TypeStreamAgg: &str = "StreamAgg";
 
 impl PhysicalSelection {
     /// Init initializes PhysicalSelection.
@@ -161,6 +165,54 @@ impl PhysicalLimit {
         self.sp.base.set_children_req_props(props);
         self.sp.base.plan.set_stats(stats);
         self
+    }
+}
+
+impl BasePhysicalAgg {
+    /// Init initializes basePhysicalAgg.
+    // go: basePhysicalAgg.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+    ) -> BasePhysicalAgg {
+        self.sp.base = new_base_physical_plan(ctx, TypeHashAgg, offset);
+        self.sp.base.plan.set_stats(stats);
+        self
+    }
+
+    // go: basePhysicalAgg.initForHash L1 [M-SELF, M-CTX]
+    pub fn init_for_hash(
+        self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> PhysicalHashAgg {
+        let mut p = PhysicalHashAgg {
+            base_agg: self,
+            tiflash_pre_agg_mode: String::new(),
+        };
+        p.base_agg.sp.base = new_base_physical_plan(ctx, TypeHashAgg, offset);
+        p.base_agg.sp.base.set_children_req_props(props);
+        p.base_agg.sp.base.plan.set_stats(stats);
+        p
+    }
+
+    // go: basePhysicalAgg.initForStream L1 [M-SELF, M-CTX]
+    pub fn init_for_stream(
+        self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> PhysicalStreamAgg {
+        let mut p = PhysicalStreamAgg { base_agg: self };
+        p.base_agg.sp.base = new_base_physical_plan(ctx, TypeStreamAgg, offset);
+        p.base_agg.sp.base.set_children_req_props(props);
+        p.base_agg.sp.base.plan.set_stats(stats);
+        p
     }
 }
 
@@ -275,8 +327,12 @@ impl PhysicalTableReader {
                 match ctx.vars.allow_batch_cop {
                     1 => {
                         for plan in &self.table_plans {
-                            // `case *PhysicalHashAgg, *PhysicalStreamAgg, *PhysicalTopN`.
-                            if plan.kind() == PhysicalKind::TopN {
+                            if matches!(
+                                plan.kind(),
+                                PhysicalKind::HashAgg
+                                    | PhysicalKind::StreamAgg
+                                    | PhysicalKind::TopN
+                            ) {
                                 self.read_req_type = BatchCop;
                                 return;
                             }

@@ -813,7 +813,7 @@ fn sum_range_falls_back_at_planning() {
     ] {
         let before = s.executed_stmts();
         let r = run_text(&mut s, sql);
-        assert_eq!(assert_falls_back(&s, sql, before, r), "D10.3");
+        assert_eq!(assert_falls_back(&s, sql, before, r), "D12.3");
     }
     let sql = "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN ? AND ?";
     let before = s.executed_stmts();
@@ -846,7 +846,7 @@ fn sum_range_falls_back_at_planning() {
             info.stmt_id,
             vec![new_int_datum(lo), new_int_datum(hi)],
         );
-        assert_eq!(assert_falls_back(&s, &what, before, r), "D10.3");
+        assert_eq!(assert_falls_back(&s, &what, before, r), "D12.3");
     }
     s.drop_prepared_stmt(info.stmt_id).unwrap();
     s.clean_closed_prepared_stmts();
@@ -893,8 +893,8 @@ fn sum_range_falls_back_at_planning() {
 /// statements whose SELECT alias is rewritten inside HAVING/GROUP BY. On Go v8.5.8,
 /// `SELECT k+1 AS x FROM sbtest1 GROUP BY k+1 HAVING SUM(x) > 0` fails with ERROR 1055
 /// starting on the second EXECUTE due to in-place AST mutation. In tidb-rs, both EXECUTEs
-/// pass D09.4 aggregation building and logical optimization cleanly, stopping at D10.3
-/// (physical aggregation enumeration).
+/// pass D09.4 aggregation building, logical optimization, and physical aggregation planning
+/// cleanly, stopping at D12.3 (aggregation executor builder).
 #[test]
 fn prepared_repeated_execute_having_and_group_by_alias_through_session() {
     let _serial = PREPARED_COUNT.lock();
@@ -912,7 +912,7 @@ fn prepared_repeated_execute_having_and_group_by_alias_through_session() {
             let r = run_prepared(&mut s, info.stmt_id, vec![]);
             assert_eq!(
                 assert_falls_back(&s, &format!("{sql} (EXECUTE #{run})"), before, r),
-                "D10.3",
+                "D12.3",
                 "EXECUTE #{run} must pass D09.4 without ERROR 1055 for {sql}"
             );
         }
@@ -1045,23 +1045,24 @@ fn window_prepare_metadata_and_repeated_execute_through_session() {
 }
 
 /// The stream aggregation executor (D12.3 part A), logical aggregation builder (D09.4 part A),
-/// `BuildKeySolver` (D09.13), and D09.9 Part 1 aggregation rules are ported, while physical
-/// aggregation enumeration (D10.3) and control-flow builtins (`IF`, D08.9) are not ported yet.
-/// The stop of each statement is pinned, so the first statement that reaches the next stage
-/// fails here and gets updated.
+/// `BuildKeySolver` (D09.13), D09.9 Part 1 aggregation rules, and physical aggregation
+/// planning + cop pushdown (VS2-02: D10.1/D10.3/D10.5) are ported, while executor builder
+/// wiring (`buildHashAgg`/`buildStreamAgg`, D12.3) and control-flow builtins (`IF`, D08.9)
+/// are not ported yet. The stop of each statement is pinned, so the first statement that
+/// reaches the next stage fails here and gets updated.
 #[test]
 fn aggregates_fall_back_at_planning() {
     let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     for (sql, expected_block) in [
-        ("SELECT COUNT(*) FROM sbtest1 WHERE id = 1", "D10.3"),
+        ("SELECT COUNT(*) FROM sbtest1 WHERE id = 1", "D12.3"),
         (
             "SELECT MAX(k), MIN(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
-            "D10.3",
+            "D12.3",
         ),
         (
             "SELECT COUNT(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
-            "D10.3",
+            "D12.3",
         ),
         // GROUP BY PK eliminates the agg via rewriteCount -> ast.If (D08.9).
         (
@@ -1070,7 +1071,7 @@ fn aggregates_fall_back_at_planning() {
         ),
         (
             "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 10 ORDER BY c",
-            "D10.3",
+            "D12.3",
         ),
     ] {
         let before = s.executed_stmts();

@@ -7,12 +7,17 @@ use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use std::sync::atomic::Ordering;
+
 use serde_json::{Value, json};
 use tidb_base::Error;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::kv;
-use tidb_base::mysql::TypeLonglong;
-use tidb_expression::{Column, Expr, ExprRef, Schema, new_schema};
+use tidb_base::mysql::{TypeLonglong, TypeVarchar};
+use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, new_agg_func_desc};
+use tidb_expression::{
+    Column, Constant, CorrSlot, CorrelatedColumn, Expr, ExprRef, Schema, new_schema,
+};
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
 use tidb_model::{ColumnInfo, TableCacheStatusEnable, TableInfo};
@@ -21,19 +26,29 @@ use tidb_parser::types::FieldType;
 use tidb_planner::base::exhaust_physical_plans;
 use tidb_planner::core::exhaust_physical_plans::match_items;
 use tidb_planner::core::physical_plans::{
-    NominalSort, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableScan, PhysicalTopN, ReadReqType, expand_virtual_column,
+    NominalSort, PhysicalHashAgg, PhysicalLimit, PhysicalProjection, PhysicalSelection,
+    PhysicalSort, PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    ReadReqType, expand_virtual_column, new_physical_hash_agg,
 };
-use tidb_planner::core::task::{calc_paging_cost, get_avg_row_size};
+use tidb_planner::core::task::{
+    AggInfo, attach2_task, build_final_mode_aggregation, calc_paging_cost, check_agg_can_push_cop,
+    compute_partial_cursor_offset, gen_first_row_agg_for_group_by, get_avg_row_size,
+    remove_unnecessary_first_row,
+};
+use tidb_planner::core::task_base::{CopTask, RootTask, Task};
 use tidb_planner::logicalop::{
-    DataSource, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort, LogicalTableDual,
-    LogicalTopN,
+    DataSource, LogicalAggregation, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort,
+    LogicalTableDual, LogicalTopN,
 };
-use tidb_planner::property::{PartialOrderInfo, PhysicalProperty, SortItem, StatsInfo, TaskType};
+use tidb_planner::property::{
+    MPPPartitionColumn, MPPPartitionType, PartialOrderInfo, PhysicalProperty, SortItem, StatsInfo,
+    TaskType,
+};
 use tidb_planner::util::{AccessPath, ByItems};
 use tidb_planner::{LogicalPlan, PhysicalPlan, PhysicalPlanRef, PlanCtx, PlanId};
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+use tidb_types::datum::new_string_datum;
 use tidb_types::field_type::new_field_type;
 
 const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
@@ -306,13 +321,23 @@ fn prop_out(p: Option<&Arc<PhysicalProperty>>) -> Value {
     let Some(p) = p else {
         return Value::Null;
     };
-    json!({
+    let mut o = json!({
         "tp": p.task_tp.0, "exp": f(p.expected_cnt), "sort": items_out(&p.sort_items),
         "reject": p.reject_sort, "cte": p.cte_producer_status.0,
         "advisory": items_out(&p.advisory_sort_items),
         "part": p.partial_order_info.as_ref().map(|i| items_out(&i.sort_items)),
         "vec": p.vector_prop.vector_helper.is_some(),
-    })
+    });
+    if p.mpp_partition_tp.0 != 0 || !p.mpp_partition_cols.is_empty() {
+        o["mpp_tp"] = json!(p.mpp_partition_tp.0);
+        o["mpp_cols"] = Value::Array(
+            p.mpp_partition_cols
+                .iter()
+                .map(|c| json!(c.col.unique_id))
+                .collect(),
+        );
+    }
+    o
 }
 
 fn candidate(p: &PhysicalPlanRef) -> Value {
@@ -341,8 +366,101 @@ fn candidate(p: &PhysicalPlanRef) -> Value {
     } else if let Some(x) = a.downcast_ref::<PhysicalProjection>() {
         o["exprs"] = Value::Array(x.exprs.iter().map(uid_of).collect());
         o["schema"] = schema_out(x.schema());
+    } else if let Some(x) = a.downcast_ref::<PhysicalHashAgg>() {
+        o["is_final"] = json!(x.is_final_agg());
+        o["mpp_mode"] = json!(x.mpp_run_mode as usize);
+        o["n_funcs"] = json!(x.agg_funcs.len());
+        o["gby"] = Value::Array(x.group_by_items.iter().map(uid_of).collect());
+        o["schema"] = schema_out(x.schema());
+    } else if let Some(x) = a.downcast_ref::<PhysicalStreamAgg>() {
+        o["is_final"] = json!(x.is_final_agg());
+        o["n_funcs"] = json!(x.agg_funcs.len());
+        o["gby"] = Value::Array(x.group_by_items.iter().map(uid_of).collect());
+        o["schema"] = schema_out(x.schema());
     }
     o
+}
+
+fn agg_mode(n: i64) -> AggFunctionMode {
+    match n {
+        0 => AggFunctionMode::CompleteMode,
+        1 => AggFunctionMode::FinalMode,
+        2 => AggFunctionMode::Partial1Mode,
+        3 => AggFunctionMode::Partial2Mode,
+        4 => AggFunctionMode::DedupMode,
+        _ => panic!("unknown agg mode {n}"),
+    }
+}
+
+fn build_agg_funcs(ctx: &PlanCtx<'_>, specs: &Value) -> (Vec<AggFuncDesc>, Vec<Arc<Column>>) {
+    let mut agg_funcs = Vec::new();
+    let mut schema_cols = Vec::new();
+    for (i, sp) in specs.as_array().into_iter().flatten().enumerate() {
+        let name = sp[0].as_str().unwrap();
+        let uid = sp[1].as_i64().unwrap();
+        let has_dist = sp[2].as_bool().unwrap();
+        let mode = agg_mode(sp[3].as_i64().unwrap());
+        let has_order = sp.get(4).and_then(Value::as_bool).unwrap_or(false);
+        let arg_expr: ExprRef = if uid == 0 {
+            one()
+        } else if uid < 0 {
+            Arc::new(Expr::CorrelatedColumn(CorrelatedColumn {
+                column: (*col(50, 50)).clone(),
+                slot: CorrSlot(0),
+            }))
+        } else {
+            col_expr(uid)
+        };
+        let mut args = vec![Arc::clone(&arg_expr)];
+        if name == "group_concat" {
+            args.push(Arc::new(Expr::Constant(Constant::new(
+                new_string_datum(b",".to_vec()),
+                new_field_type(TypeVarchar),
+            ))));
+        }
+        let mut desc = new_agg_func_desc(&*ctx.expr_ctx, name, args, has_dist).unwrap();
+        desc.mode = mode;
+        if has_order {
+            desc.order_by_items = vec![ByItems {
+                expr: col_expr(1),
+                desc: false,
+            }];
+        }
+        if name == "firstrow"
+            && let Expr::Column(c) = &*arg_expr
+        {
+            schema_cols.push(Arc::new(c.clone()));
+            agg_funcs.push(desc);
+            continue;
+        }
+        schema_cols.push(Arc::new(Column {
+            unique_id: 100 + i as i64,
+            ret_type: Arc::clone(&desc.ret_tp),
+            ..Column::default()
+        }));
+        agg_funcs.push(desc);
+    }
+    (agg_funcs, schema_cols)
+}
+
+fn build_gby(specs: &Value) -> Vec<ExprRef> {
+    specs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|g| {
+            let kind = g[0].as_str().unwrap();
+            let uid = g[1].as_i64().unwrap();
+            match kind {
+                "k" => one(),
+                "cor" => Arc::new(Expr::CorrelatedColumn(CorrelatedColumn {
+                    column: (*col(51, 51)).clone(),
+                    slot: CorrSlot(0),
+                })),
+                _ => col_expr(uid),
+            }
+        })
+        .collect()
 }
 
 fn exhaust(c: &Value) -> Result<Value, Error> {
@@ -353,6 +471,12 @@ fn exhaust(c: &Value) -> Result<Value, Error> {
         vars.opt_partial_ordered_index_for_top_n = "COST".to_owned();
     }
     vars.allow_projection_push_down = c["proj_push"].as_bool().unwrap();
+    if let Some(v) = c.get("allow_dist_push").and_then(Value::as_bool) {
+        vars.allow_distinct_agg_push_down = v;
+    }
+    if let Some(v) = c.get("skew_dist_agg").and_then(Value::as_bool) {
+        vars.enable_skew_distinct_agg = v;
+    }
     let mut ctx = new_ctx(&mut vars);
 
     let child = match c["child"].as_str().unwrap() {
@@ -406,6 +530,37 @@ fn exhaust(c: &Value) -> Result<Value, Error> {
             p.sp.set_schema(Some(new_schema(cols)));
             Box::new(p)
         }
+        "agg" => {
+            let (agg_funcs, schema_cols) = build_agg_funcs(&ctx, &c["agg_funcs"]);
+            let gby = build_gby(&c["gby"]);
+            let mut la = LogicalAggregation::init(agg_funcs, gby, &mut ctx, 0);
+            la.prefer_agg_type = c
+                .get("prefer_agg_type")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            la.prefer_agg_to_cop = prefer;
+            la.no_cop_push_down = c
+                .get("no_cop_push")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            la.sp.set_schema(Some(new_schema(schema_cols)));
+            if let Some(pp) = c.get("poss_props").and_then(Value::as_array) {
+                la.possible_properties = pp
+                    .iter()
+                    .map(|grp| {
+                        grp.as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|u| {
+                                let id = u.as_i64().unwrap();
+                                col(id, id)
+                            })
+                            .collect()
+                    })
+                    .collect();
+            }
+            Box::new(la)
+        }
         op => panic!("op {op}"),
     };
     lp.set_children(vec![child]);
@@ -418,8 +573,29 @@ fn exhaust(c: &Value) -> Result<Value, Error> {
         sort_items: sort_items(&c["prop_sort"]),
         expected_cnt: c["prop_exp"].as_str().unwrap().parse().unwrap(),
         reject_sort: c["reject"].as_bool().unwrap(),
+        can_add_enforcer: c
+            .get("can_add_enforcer")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         ..Default::default()
     };
+    if let Some(tp) = c.get("mpp_part_tp").and_then(Value::as_i64)
+        && tp != 0
+    {
+        prop.mpp_partition_tp = MPPPartitionType(tp as isize);
+    }
+    if let Some(cols) = c.get("mpp_part_cols").and_then(Value::as_array) {
+        prop.mpp_partition_cols = cols
+            .iter()
+            .map(|u| {
+                let id = u.as_i64().unwrap();
+                Arc::new(MPPPartitionColumn {
+                    col: col(id, id),
+                    collate_id: 0,
+                })
+            })
+            .collect();
+    }
     if !c["prop_part"].is_null() {
         prop.partial_order_info = Some(Arc::new(PartialOrderInfo {
             sort_items: sort_items(&c["prop_part"]),
@@ -434,6 +610,11 @@ fn exhaust(c: &Value) -> Result<Value, Error> {
             ctx.arena
                 .downcast_ref::<LogicalTopN>(id)
                 .map(|t| t.prefer_limit_to_cop)
+        })
+        .or_else(|| {
+            ctx.arena
+                .downcast_ref::<LogicalAggregation>(id)
+                .map(|a| a.prefer_agg_to_cop)
         })
         .unwrap_or(false);
     let warnings: Vec<String> = ctx
@@ -451,6 +632,259 @@ fn exhaust(c: &Value) -> Result<Value, Error> {
     }))
 }
 
+fn agg_desc_dump(descs: &[AggFuncDesc]) -> Value {
+    Value::Array(
+        descs
+            .iter()
+            .map(|d| {
+                let arg_uids: Vec<Value> = d
+                    .args
+                    .iter()
+                    .map(|a| match &**a {
+                        Expr::Column(c) => json!(c.unique_id),
+                        Expr::CorrelatedColumn(c) => json!(-c.column.unique_id),
+                        _ => Value::Null,
+                    })
+                    .collect();
+                json!([
+                    d.name,
+                    d.mode as usize,
+                    d.has_distinct,
+                    arg_uids,
+                    d.order_by_items.len(),
+                    d.ret_tp.get_type(),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn task_plan_dump(p: Option<&PhysicalPlanRef>) -> Value {
+    let Some(p) = p else {
+        return Value::Null;
+    };
+    let mut o = json!({
+        "tp": p.tp(),
+        "schema": schema_out(p.schema()),
+    });
+    let a = p.as_any();
+    if let Some(x) = a.downcast_ref::<PhysicalHashAgg>() {
+        o["is_final"] = json!(x.is_final_agg());
+        o["funcs"] = agg_desc_dump(&x.agg_funcs);
+        o["gby"] = Value::Array(x.group_by_items.iter().map(uid_of).collect());
+    } else if let Some(x) = a.downcast_ref::<PhysicalStreamAgg>() {
+        o["is_final"] = json!(x.is_final_agg());
+        o["funcs"] = agg_desc_dump(&x.agg_funcs);
+        o["gby"] = Value::Array(x.group_by_items.iter().map(uid_of).collect());
+    } else if let Some(x) = a.downcast_ref::<PhysicalTableReader>() {
+        o["tbl"] = task_plan_dump(x.get_table_plan());
+    }
+    o["children"] = Value::Array(
+        p.children()
+            .iter()
+            .map(|c| task_plan_dump(Some(c)))
+            .collect(),
+    );
+    o
+}
+
+fn agg_push(c: &Value) -> Result<Value, Error> {
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.allow_distinct_agg_push_down = c["allow_distinct"].as_bool().unwrap();
+    vars.set_hash_agg_partial_concurrency(c["partial_conc"].as_i64().unwrap());
+    vars.set_hash_agg_final_concurrency(c["final_conc"].as_i64().unwrap());
+    let mut ctx = new_ctx(&mut vars);
+
+    let (agg_funcs, schema_cols) = build_agg_funcs(&ctx, &c["agg_funcs"]);
+    let gby = build_gby(&c["gby"]);
+    let schema = new_schema(schema_cols);
+
+    let can_push = json!({
+        "tikv": check_agg_can_push_cop(&ctx, &agg_funcs, &gby, kv::TiKV)?,
+        "tiflash": check_agg_can_push_cop(&ctx, &agg_funcs, &gby, kv::TiFlash)?,
+        "tidb": check_agg_can_push_cop(&ctx, &agg_funcs, &gby, kv::TiDB)?,
+    });
+
+    let offsets: Vec<isize> = agg_funcs
+        .iter()
+        .map(|af| compute_partial_cursor_offset(&af.name))
+        .collect();
+
+    let gen_first_rows = gen_first_row_agg_for_group_by(&ctx, &gby)?;
+
+    ctx.vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
+    let orig = AggInfo {
+        agg_funcs: agg_funcs.clone(),
+        group_by_items: gby.clone(),
+        schema: schema.clone_schema(),
+    };
+    let (partial_opt, mut final_agg, fr_map) = build_final_mode_aggregation(
+        &ctx,
+        orig,
+        c["partial_is_cop"].as_bool().unwrap(),
+        c["is_mpp"].as_bool().unwrap(),
+    );
+    let bfma_out = if let Some(mut partial) = partial_opt {
+        partial.agg_funcs = remove_unnecessary_first_row(
+            &ctx,
+            &final_agg.group_by_items,
+            partial.agg_funcs,
+            &partial.group_by_items,
+            &mut partial.schema,
+            &fr_map,
+            &mut final_agg.agg_funcs,
+        );
+        json!({
+            "partial_funcs": agg_desc_dump(&partial.agg_funcs),
+            "partial_gby": Value::Array(partial.group_by_items.iter().map(uid_of).collect()),
+            "partial_schema": schema_out(&partial.schema),
+            "final_funcs": agg_desc_dump(&final_agg.agg_funcs),
+            "final_gby": Value::Array(final_agg.group_by_items.iter().map(uid_of).collect()),
+            "final_schema": schema_out(&final_agg.schema),
+            "fr_map_len": fr_map.len(),
+        })
+    } else {
+        Value::Null
+    };
+
+    ctx.vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
+    ctx.vars.state.plan_id.0.store(0, Ordering::SeqCst);
+    let mut la = LogicalAggregation::init(agg_funcs.clone(), gby.clone(), &mut ctx, 0);
+    la.sp.set_schema(Some(schema.clone_schema()));
+    la.base.plan.set_stats(stats(100.0));
+
+    let mut ts = PhysicalTableScan {
+        table: Arc::new(TableInfo {
+            id: 100,
+            ..Default::default()
+        }),
+        store_type: kv::TiKV,
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    ts.set_schema(new_schema(vec![col(1, 1), col(2, 2), col(3, 3)]));
+    ts.set_stats(stats(1000.0));
+    let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+    let mut is_final = false;
+    let mut cor_uids: Vec<i64> = Vec::new();
+    let mut divisor = Value::Null;
+    let agg_plan: Option<PhysicalPlanRef> = if c["stream"].as_bool().unwrap() {
+        la.prefer_agg_type = tidb_planner::hint::hint::PreferStreamAgg;
+        let ds = data_source(&mut ctx, "ds");
+        la.set_children(vec![ds]);
+        let la_id = ctx.arena.alloc(Box::new(la));
+        let (ps, _) = exhaust_physical_plans(
+            &mut ctx,
+            la_id,
+            &PhysicalProperty {
+                task_tp: tidb_planner::property::RootTaskType,
+                expected_cnt: 100.0,
+                ..Default::default()
+            },
+        )?;
+        let mut sa_opt = ps
+            .into_iter()
+            .find(|p| p.as_any().is::<PhysicalStreamAgg>());
+        if sa_opt.is_none() {
+            let (ps2, _) = exhaust_physical_plans(
+                &mut ctx,
+                la_id,
+                &PhysicalProperty {
+                    task_tp: tidb_planner::property::RootTaskType,
+                    expected_cnt: 100.0,
+                    can_add_enforcer: true,
+                    ..Default::default()
+                },
+            )?;
+            sa_opt = ps2
+                .into_iter()
+                .find(|p| p.as_any().is::<PhysicalStreamAgg>());
+        }
+        if let Some(mut sa_ref) = sa_opt {
+            let sa = tidb_planner::make_mut_plan(&mut sa_ref)
+                .as_any_mut()
+                .downcast_mut::<PhysicalStreamAgg>()
+                .unwrap();
+            sa.agg_funcs = agg_funcs;
+            sa.group_by_items = gby;
+            sa.set_schema(schema.clone_schema());
+            is_final = sa.is_final_agg();
+            cor_uids = sa
+                .extract_correlated_cols()
+                .into_iter()
+                .map(|c| c.column.unique_id)
+                .collect();
+            Some(sa_ref)
+        } else {
+            None
+        }
+    } else {
+        let mut ha = new_physical_hash_agg(
+            &ctx,
+            &la,
+            stats(100.0),
+            Some(Arc::new(PhysicalProperty {
+                expected_cnt: 100.0,
+                ..Default::default()
+            })),
+        );
+        ha.set_schema(schema.clone_schema());
+        is_final = ha.is_final_agg();
+        cor_uids = ha
+            .extract_correlated_cols()
+            .into_iter()
+            .map(|c| c.column.unique_id)
+            .collect();
+        let (d0, c0) = ha.cpu_cost_divisor(&ctx, false);
+        let (d1, c1) = ha.cpu_cost_divisor(&ctx, true);
+        divisor = json!([f(d0), f(c0), f(d1), f(c1)]);
+        Some(Arc::new(ha))
+    };
+
+    let attach_out = if let Some(agg_p) = agg_plan {
+        let task = if c["cop_task"].as_bool().unwrap() {
+            Task::Cop(CopTask {
+                table_plan: Some(ts_ref),
+                index_plan_finished: true,
+                keep_order: c["keep_order"].as_bool().unwrap(),
+                tbl_cols: vec![col(1, 1), col(2, 2), col(3, 3)],
+                ..Default::default()
+            })
+        } else {
+            let mut reader = PhysicalTableReader {
+                table_plan: Some(ts_ref),
+                store_type: kv::TiKV,
+                ..Default::default()
+            }
+            .init(&ctx, 0);
+            reader.set_stats(stats(1000.0));
+            let mut rt = RootTask::default();
+            rt.set_plan(Arc::new(reader));
+            Task::Root(rt)
+        };
+        let res = attach2_task(&ctx, agg_p, &[task])?;
+        if res.invalid() {
+            json!({"invalid": true})
+        } else {
+            json!({"invalid": false, "plan": task_plan_dump(res.plan())})
+        }
+    } else {
+        Value::Null
+    };
+
+    Ok(json!({
+        "can_push": can_push,
+        "offsets": offsets,
+        "gen_first_rows": agg_desc_dump(&gen_first_rows),
+        "bfma": bfma_out,
+        "is_final": is_final,
+        "cor_uids": cor_uids,
+        "divisor": divisor,
+        "attach": attach_out,
+    }))
+}
+
 fn replay(op: &str, args: &[Value]) -> Value {
     match op {
         "read_req" => json!(ReadReqType(args[0].as_u64().unwrap() as u8).name()),
@@ -465,6 +899,7 @@ fn replay(op: &str, args: &[Value]) -> Value {
         "paging" => paging(args),
         "avg_row_size" => avg_row_size(args),
         "exhaust" => exhaust(&args[0]).expect("exhaust"),
+        "agg_push" => agg_push(&args[0]).expect("agg_push"),
         _ => panic!("unknown op {op}"),
     }
 }
