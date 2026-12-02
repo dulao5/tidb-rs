@@ -2288,12 +2288,12 @@ impl Session {
         let text = self.core.sctx.vars.stmt_ctx().original_sql.clone();
         self.core.set_request_source(&stmt_label, &text);
 
-        if let ast::Stmt::SetSessionStates(ref s) = stmt_node {
-            tidb_executor::select::reset_context_of_stmt(&mut self.core, &stmt_node, &text)?;
-            let states = tidb_executor::simple::parse_set_session_states(&s.session_states)?;
-            self.decode_session_states(&states)?;
-            self.executed_stmts += 1;
-            return Ok(None);
+        if matches!(stmt_node, ast::Stmt::SetSessionStates(_)) {
+            return Err(
+                tidb_base::dbterror::ErrNotSupportedYet.gen_with_stack_by_args(
+                    tidb_base::go_args!["SET SESSION_STATES outside TiDBContext"],
+                ),
+            );
         }
 
         // The planner's table lookups do not read TiKV (D06.3 spec §11.2).
@@ -2497,7 +2497,7 @@ impl Session {
     /// reuse: it is a cache of the plan cache's objects and is counted with the plan-cache
     /// exception A3, so the new session neither reads (a hit is a boundary stub) nor writes
     /// it (D13.1 spec §3).
-    // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
+    // glue: unnamed binary-protocol wrapper around prepare_stmt_inner
     pub async fn prepare_stmt(&mut self, sql: &str) -> Result<PreparedStmtInfo, Error> {
         self.prepare_stmt_inner("", sql).await
     }
@@ -2513,7 +2513,7 @@ impl Session {
         self.prepare_stmt_inner(name, sql).await
     }
 
-    // glue: shared implementation of prepare_stmt and prepare_named_stmt
+    // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
     async fn prepare_stmt_inner(
         &mut self,
         name: &str,

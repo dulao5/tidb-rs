@@ -696,10 +696,17 @@ pub struct TombstonePreparedStatement {
 
 impl TombstonePreparedStatement {
     /// Constructs a [`TombstonePreparedStatement`] preserving `id`, `param_types`, `sql`, and
-    /// `deferred_err`.
+    /// `deferred_err`. When `param_types` is empty (e.g. a statement prepared on Go but never
+    /// executed yet before `SHOW SESSION_STATES`), derives `num_params` from `tidb_parser::parse`.
     // glue: constructor for SET SESSION_STATES DML/blocked prepared-statement tombstones
     pub fn new(id: u32, sql: String, param_types: Vec<u8>, deferred_err: Error) -> Self {
-        let num_params = param_types.len() / 2;
+        let num_params = if param_types.is_empty() {
+            tidb_parser::parse(&sql, &tidb_parser::ParseOptions::default())
+                .map(|out| out.param_markers)
+                .unwrap_or(0)
+        } else {
+            param_types.len() / 2
+        };
         let mut core = PreparedStmtCore::new(id, num_params, sql);
         core.set_params_type(param_types);
         Self { core, deferred_err }
@@ -960,9 +967,15 @@ impl TiDBContext {
     ) -> Result<Option<crate::resultset::ResultSet>, Error> {
         if let tidb_parser::ast::Stmt::SetSessionStates(ref s) = *stmt.node {
             let res: Result<(), Error> = async {
+                self.session.load_common_global_variables_if_needed()?;
                 self.session
                     .reset_context_for_set_session_states(&stmt.raw_sql)?;
                 let states = tidb_executor::simple::parse_set_session_states(&s.session_states)?;
+                // Validate D13.2 bindings boundary before mutating prepared statements so a
+                // rejected payload leaves existing session prepared statements untouched.
+                tidb_sessionctx::sessionstates::check_session_bindings_for_decode(
+                    &states.bindings,
+                )?;
                 self.decode_session_states(&states).await?;
                 self.session.decode_session_states(&states)?;
                 Ok(())

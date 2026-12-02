@@ -378,31 +378,26 @@ impl SessionTokenCertStore {
             return Err(ErrCannotMigrateSession.gen_with_stack_by_args(go_args!(err.to_string())));
         }
         if now.after(&token.expire_time) {
-            return Err(
-                ErrCannotMigrateSession.gen_with_stack_by_args(go_args!(format!(
-                    "token expired: {}",
-                    token
-                        .expire_time
-                        .append_strict_rfc3339()
-                        .unwrap_or_default()
-                ))),
-            );
+            return Err(ErrCannotMigrateSession.gen_with_stack_by_args(go_args!(
+                "token expired",
+                token
+                    .expire_time
+                    .append_strict_rfc3339()
+                    .unwrap_or_default()
+            )));
         }
         if token.sign_time.add(TOKEN_LIFETIME).before(&now) {
-            return Err(
-                ErrCannotMigrateSession.gen_with_stack_by_args(go_args!(format!(
-                    "token lifetime is too long: {}",
-                    token.sign_time.append_strict_rfc3339().unwrap_or_default()
-                ))),
-            );
+            return Err(ErrCannotMigrateSession.gen_with_stack_by_args(go_args!(
+                "token lifetime is too long",
+                token.sign_time.append_strict_rfc3339().unwrap_or_default()
+            )));
         }
-        if !equal_fold(username, &token.username) {
-            return Err(
-                ErrCannotMigrateSession.gen_with_stack_by_args(go_args!(format!(
-                    "username does not match: {username} != {}",
-                    token.username
-                ))),
-            );
+        if !tidb_base::gostd::equal_fold(username, &token.username) {
+            return Err(ErrCannotMigrateSession.gen_with_stack_by_args(go_args!(
+                "username does not match",
+                username.to_owned(),
+                token.username
+            )));
         }
         Ok(())
     }
@@ -606,15 +601,6 @@ fn get_now() -> Time {
     time::now()
 }
 
-// glue: case-insensitive username match matching Go strings.EqualFold
-fn equal_fold(a: &str, b: &str) -> bool {
-    if a.is_ascii() && b.is_ascii() {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a.to_lowercase() == b.to_lowercase()
-    }
-}
-
 /// Extracts `(VerifyAlg, raw_public_key_bytes)` strictly from the X.509 certificate's
 /// `SubjectPublicKeyInfo` (and `SignatureAlgorithm` for RSA only).
 // glue: certificate-only algorithm dispatch for RSA, Ed25519, and curve-selected ECDSA
@@ -623,6 +609,9 @@ fn extract_cert_verify_key(cert: &X509Certificate<'_>) -> Result<(VerifyAlg, Vec
     let pub_key_bytes = cert.subject_pki.subject_public_key.data.as_ref().to_vec();
 
     match key_oid.as_str() {
+        // Dispatched from the Ed25519 public key type alone (unlike Go's
+        // `cert.CheckSignature(cert.SignatureAlgorithm, ...)`, which rejects an Ed25519 leaf key
+        // in a certificate signed by an RSA CA).
         OID_ED25519 => Ok((VerifyAlg::Ed25519, pub_key_bytes)),
         OID_RSA_ENCRYPTION | OID_RSASSA_PSS => {
             let sig_oid = cert.signature_algorithm.algorithm.to_id_string();
@@ -1260,5 +1249,74 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code(), errno::ErrAccountHasBeenLocked as isize);
+    }
+
+    #[test]
+    fn validate_token_rejects_expired_and_overlong_lifetime_with_valid_signature() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["expiry-test".to_owned()])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        let cert_file = TempFile::new("expiry.crt", &cert.pem());
+        let key_file = TempFile::new("expiry.key", &kp.serialize_pem());
+
+        let signer = SessionTokenCertStore::new();
+        signer.configure_paths(cert_file.path_str(), key_file.path_str());
+        let verifier = SessionTokenCertStore::new();
+        verifier.set_cert_path(cert_file.path_str());
+
+        let t0 = Time::parse_strict_rfc3339("2026-12-02T12:00:00Z").unwrap();
+        verifier.reload_at(t0.clone()).unwrap();
+
+        // Case 1: validly signed short-lived token (`expire_time = t0 + 10s`), checked at `t0 + 15s`
+        // (`now > expire_time` while `now < sign_time + TOKEN_LIFETIME`). Independently pins the
+        // `now.after(&token.expire_time)` check.
+        let mut short_tok = SessionToken {
+            username: "root".to_owned(),
+            sign_time: t0.clone(),
+            expire_time: t0.add(10 * time::SECOND),
+            signature: Vec::new(),
+        };
+        let unsigned_short = short_tok.marshal_json().unwrap();
+        short_tok.signature = signer.sign(&unsigned_short).unwrap();
+        let signed_short = short_tok.marshal_json().unwrap();
+
+        verifier
+            .validate_token_at(&signed_short, "root", t0.add(5 * time::SECOND))
+            .expect("valid before expire_time");
+        let err = verifier
+            .validate_token_at(&signed_short, "root", t0.add(15 * time::SECOND))
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrCannotMigrateSession as isize);
+        assert!(
+            err.to_string().contains("token expired"),
+            "unexpected error: {err}"
+        );
+
+        // Case 2: validly signed forged long-lifetime token (`expire_time = t0 + 10m`), checked at
+        // `t0 + 2m` (`now < expire_time` while `now > sign_time + TOKEN_LIFETIME`). Independently
+        // pins the `token.sign_time.add(TOKEN_LIFETIME).before(&now)` check.
+        let mut long_tok = SessionToken {
+            username: "root".to_owned(),
+            sign_time: t0.clone(),
+            expire_time: t0.add(10 * time::MINUTE),
+            signature: Vec::new(),
+        };
+        let unsigned_long = long_tok.marshal_json().unwrap();
+        long_tok.signature = signer.sign(&unsigned_long).unwrap();
+        let signed_long = long_tok.marshal_json().unwrap();
+
+        verifier
+            .validate_token_at(&signed_long, "root", t0.add(30 * time::SECOND))
+            .expect("valid within TOKEN_LIFETIME");
+        let err = verifier
+            .validate_token_at(&signed_long, "root", t0.add(2 * time::MINUTE))
+            .unwrap_err();
+        assert_eq!(err.code(), errno::ErrCannotMigrateSession as isize);
+        assert!(
+            err.to_string().contains("token lifetime is too long"),
+            "unexpected error: {err}"
+        );
     }
 }

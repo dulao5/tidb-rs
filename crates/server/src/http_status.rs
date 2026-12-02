@@ -13,7 +13,10 @@ use tidb_base::config::{self, Config};
 ///
 /// Retains non-sensitive configuration fields (including `security.session-token-signing-cert`,
 /// which TiProxy reads to determine whether session-token redirection is enabled) while clearing
-/// private-key paths so no private key paths or credentials are exposed over the status port.
+/// private-key paths (`security.ssl-key`, `security.cluster-ssl-key`, and
+/// `security.session-token-signing-key`; `Config.tikv_client` is `TikvTiKVClient` and carries no
+/// `security` sub-struct). Intentional divergence from Go `pkg/server/http_status.go:246-248`
+/// (which emits those three key-path strings verbatim); documented in `docs/compatibility.md`.
 // glue: sanitized config projection for GET /config
 pub fn sanitize_config_for_http(cfg: &Config) -> Config {
     let mut sanitized = cfg.clone();

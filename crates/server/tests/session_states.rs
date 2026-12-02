@@ -460,8 +460,79 @@ async fn set_session_states_restores_vars_prepared_stmts_tombstones_and_bindings
         "named tombstone execute must return explicit blocked-by error, got: {named_err}"
     );
 
+    // B5.2: A `SET SESSION_STATES` rejected for non-empty `bindings` (`D13.2`) MUST NOT mutate
+    // existing prepared statements (stmt 7 must remain intact).
+    let reject_with_stmts_sql = r#"SET SESSION_STATES '{"prepared-stmt-id":99,"prepared-stmts":{"99":{"text":"SELECT 1","db":"test"}},"bindings":"[{\\"OriginalSQL\\":\\"select 1\\"}]"}'"#;
+    let (rej_stmts, _) = ctx.parse(reject_with_stmts_sql).unwrap();
+    let rej_err = ctx
+        .execute_stmt(rej_stmts.into_iter().next().unwrap())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(blocked_by(&rej_err), Some("D13.2"));
+    assert!(
+        ctx.get_statement(7).is_some(),
+        "rejected D13.2 bindings must leave existing prepared stmt 7 untouched"
+    );
+    assert!(
+        ctx.get_statement(99).is_none(),
+        "rejected D13.2 bindings must not register new prepared stmt 99"
+    );
+
+    // B6.2: Tombstone prepared statement with empty `param_types` (prepared on Go but never
+    // executed before `SHOW SESSION_STATES`) derives `num_params` from `tidb_parser::parse`.
+    let empty_types_tomb_sql = r#"SET SESSION_STATES '{"current-db":"test","prepared-stmt-id":11,"prepared-stmts":{"11":{"text":"INSERT INTO t VALUES (?, ?)","db":"test"}}}'"#;
+    let (tomb_stmts, _) = ctx.parse(empty_types_tomb_sql).unwrap();
+    ctx.execute_stmt(tomb_stmts.into_iter().next().unwrap())
+        .await
+        .expect("prepared-only DML tombstone with empty types should succeed");
+    let tomb11 = ctx.get_statement(11).expect("tombstone 11 present");
+    assert_eq!(
+        tomb11.num_params(),
+        2,
+        "empty param_types tombstone must derive num_params from SQL markers"
+    );
+    assert!(ctx.tombstone_error(11).is_some());
+
+    // B5.1: Fresh interactive session with empty `prepared-stmts` still loads common global
+    // variables before applying `SET SESSION_STATES`, so a subsequent `SELECT 1` does NOT lazily
+    // run `load_common_global_variables` and overwrite the restored `wait_timeout` with
+    // `interactive_timeout`.
+    let mut fresh_ctx = driver
+        .open_tidb_ctx(
+            102,
+            mysql::ClientProtocol41 | mysql::ClientDeprecateEOF | mysql::ClientInteractive,
+            mysql::DefaultCollationID as u8,
+            "",
+            None,
+        )
+        .unwrap();
+    let fresh_sql = r#"SET SESSION_STATES '{"sys-vars":{"wait_timeout":"12345"},"status":2}'"#;
+    let (fresh_stmts, _) = fresh_ctx.parse(fresh_sql).unwrap();
+    fresh_ctx
+        .execute_stmt(fresh_stmts.into_iter().next().unwrap())
+        .await
+        .expect("fresh SET SESSION_STATES should succeed");
+    let (sel1, _) = fresh_ctx.parse("SELECT 1").unwrap();
+    let rs1 = fresh_ctx
+        .execute_stmt(sel1.into_iter().next().unwrap())
+        .await
+        .expect("SELECT 1 after SET SESSION_STATES should succeed");
+    if let Some(mut rs1) = rs1 {
+        rs1.close(fresh_ctx.session_mut()).await.unwrap();
+    }
+    assert_eq!(
+        fresh_ctx.session().vars().get_system_var("wait_timeout").0,
+        "12345",
+        "subsequent SELECT must not lazily re-run load_common_global_variables and clobber wait_timeout"
+    );
+
     // Verify next statement inherits prev_affected_rows == 3 (from InSetSessionStatesStmt),
     // and named read-only `EXECUTE ps_ro` runs cleanly!
+    let (good_stmts2, _) = ctx.parse(&sql).unwrap();
+    ctx.execute_stmt(good_stmts2.into_iter().next().unwrap())
+        .await
+        .unwrap();
     let (exec_ro, _) = ctx.parse("EXECUTE ps_ro").unwrap();
     let mut rs = ctx
         .execute_stmt(exec_ro.into_iter().next().unwrap())

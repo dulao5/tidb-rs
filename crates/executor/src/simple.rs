@@ -243,9 +243,11 @@ impl Executor for SimpleExec {
                 )
                 .await
             }
-            SimpleStmt::SetSessionStates(json_text) => {
-                parse_set_session_states(json_text).map(|_| ())
-            }
+            SimpleStmt::SetSessionStates(_json_text) => Err(
+                tidb_base::dbterror::ErrNotSupportedYet.gen_with_stack_by_args(
+                    tidb_base::go_args!["SET SESSION_STATES outside TiDBContext"],
+                ),
+            ),
         }
     }
 }

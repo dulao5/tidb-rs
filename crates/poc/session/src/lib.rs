@@ -2092,6 +2092,37 @@ fn build_default_vars(
     Ok(vars)
 }
 
+/// Applies restored `SessionStates` (`system_vars` in `OrderByDependency` order, plus
+/// `SessionVars::decode_session_states` for user vars, status flags, DB, and warnings) onto the
+/// prototype's `default_vars` and records every accepted system variable in `session_values` so
+/// subsequent cluster-global rebuilds keep the restored overrides.
+pub(crate) fn apply_restored_session_states_to_vars(
+    vars: &mut tidb_sessionctx::variable::session::SessionVars,
+    states: &tidb_sessionctx::sessionstates::SessionStates,
+    session_values: &mut Vec<SessionValue>,
+) -> Result<(), SqlError> {
+    let mut recorded = Vec::new();
+    if let Some(sys_vars) = &states.system_vars {
+        let names = tidb_sessionctx::variable::variable::order_by_dependency(
+            sys_vars.keys().map(String::as_str),
+        );
+        for name in names {
+            let val = &sys_vars[name];
+            if vars.set_system_var(name, val).is_ok() {
+                let canonical =
+                    tidb_sessionctx::variable::get_sys_var(name).map_or(name, |sv| sv.name);
+                let (stored, ok) = vars.get_system_var(canonical);
+                let effective = if ok { stored } else { val.clone() };
+                recorded.push((canonical.to_owned(), effective));
+            }
+        }
+    }
+    vars.decode_session_states(states)
+        .map_err(|e| router::sql_error(&e))?;
+    record_session_values(session_values, recorded, false);
+    Ok(())
+}
+
 /// A write of the prototype's session variables that a `SET` assignment makes.
 #[derive(Debug, PartialEq)]
 enum VarWrite {
@@ -3018,11 +3049,16 @@ impl PocState {
         &mut self,
     ) -> Result<&mut tidb_sessionctx::variable::session::SessionVars, SqlError> {
         let built = self.globals.as_ref().is_some_and(|c| !c.needs_rebuild());
-        let prev_one_shot = if built && !self.default_vars_loaded {
-            self.default_vars.take().map(|vars| {
+        let prev_preserved = if built && !self.default_vars_loaded {
+            self.default_vars.take().map(|mut vars| {
                 let sys =
                     vars.get_system_var(tidb_sessionctx::variable::names::TxnIsolationOneShot);
-                (vars.state.txn_isolation_level_one_shot.clone(), sys)
+                let user_vars = std::mem::take(&mut vars.state.user_vars);
+                (
+                    vars.state.txn_isolation_level_one_shot.clone(),
+                    sys,
+                    user_vars,
+                )
             })
         } else {
             None
@@ -3044,8 +3080,9 @@ impl PocState {
                 }
             };
             let mut vars = build_default_vars(globals, &self.session_values)?;
-            if let Some((one_shot, (val, ok))) = prev_one_shot {
+            if let Some((one_shot, (val, ok), user_vars)) = prev_preserved {
                 vars.state.txn_isolation_level_one_shot = one_shot;
+                vars.state.user_vars = user_vars;
                 if ok {
                     vars.set_system_var_without_validation(
                         tidb_sessionctx::variable::names::TxnIsolationOneShot,
@@ -3057,6 +3094,47 @@ impl PocState {
             self.default_vars = Some(vars);
         }
         Ok(self.default_vars.as_deref_mut().expect("set above"))
+    }
+
+    /// Mirrors a new-stack `SET SESSION_STATES` decode into the prototype session state so any
+    /// subsequent PoC-routed statement (e.g. `autocommit=0`, `SHOW VARIABLES`, or fallback
+    /// `SELECT @@...`) observes the exact restored system variables, user variables, charset,
+    /// current database, warnings, and previous-statement metadata instead of defaults.
+    pub(crate) fn apply_restored_session_states(
+        &mut self,
+        states: &tidb_sessionctx::sessionstates::SessionStates,
+        restored_warnings: Vec<SQLWarn>,
+        prev_stmt: router::LastStmtInfo,
+    ) -> Result<(), SqlError> {
+        if self.txn.is_some() {
+            self.end_txn(TxnEnd::Abort);
+        }
+        self.stmts.clear();
+        self.session_values.clear();
+        self.default_vars = None;
+        self.default_vars_mut()?;
+        let vars = self
+            .default_vars
+            .as_deref_mut()
+            .expect("made by default_vars_mut");
+        apply_restored_session_states_to_vars(vars, states, &mut self.session_values)?;
+        let restored_charset = vars.systems().get("character_set_client").cloned();
+        let restored_collation = vars.systems().get("collation_connection").cloned();
+        let restored_results_charset = vars.systems().get("character_set_results").cloned();
+        let restored_db = vars.current_db.clone();
+        self.current_db = (!restored_db.is_empty()).then_some(restored_db);
+        self.warnings = restored_warnings;
+        self.prev_stmt = prev_stmt;
+        if let Some(cs) = restored_charset {
+            self.charset = cs;
+        }
+        if let Some(col) = restored_collation {
+            self.collation = col;
+        }
+        if let Some(rcs) = restored_results_charset {
+            self.results_charset = (!rcs.is_empty()).then_some(rcs);
+        }
+        Ok(())
     }
 
     async fn prepare_lowered(
@@ -6690,5 +6768,286 @@ mod kill_and_guard_tests {
             val: b"abc".to_vec(),
         }];
         assert!(try_eval_scalar_binary_params(&str_param).is_none());
+    }
+
+    /// B1 M1 regression: `SET SESSION_STATES` with `autocommit=0` + `time_zone='-03:30'` +
+    /// `sql_mode` + `transaction_isolation` + user vars must propagate to the PoC session so
+    /// statements routed to PoC (because `autocommit=0` trips Router step 0) observe the restored
+    /// values instead of defaults, survive a `build_default_vars` rebuild over cluster globals,
+    /// and clear stale overrides on an in-place re-sync.
+    #[tokio::test]
+    async fn set_session_states_propagates_vars_to_poc_routed_statements_and_resyncs() {
+        use router::newstack::{ClusterGlobals, NewSession, compiled_defaults_cache};
+        use router::{BoxFut, NewStackMode, PocEngine, PocValues, Router};
+        use tidb_server::driver::QueryCtx as _;
+        use tidb_sessionctx::exprctx::UserVarsReader as _;
+
+        struct ConstPoc {
+            vars: Box<tidb_sessionctx::variable::session::SessionVars>,
+            session_values: Vec<SessionValue>,
+            warnings: Vec<SQLWarn>,
+            current_db: Option<String>,
+            poc_runs: usize,
+        }
+
+        impl ConstPoc {
+            fn new() -> Self {
+                Self {
+                    vars: build_default_vars(ClusterGlobals::compiled_defaults(), &[]).unwrap(),
+                    session_values: Vec::new(),
+                    warnings: Vec::new(),
+                    current_db: None,
+                    poc_runs: 0,
+                }
+            }
+
+            fn mirror_states(&mut self, json: &str) {
+                let mut states = tidb_sessionctx::sessionstates::SessionStates::default();
+                states.unmarshal_json(json.as_bytes()).unwrap();
+                self.session_values.clear();
+                self.vars = build_default_vars(ClusterGlobals::compiled_defaults(), &[]).unwrap();
+                apply_restored_session_states_to_vars(
+                    &mut self.vars,
+                    &states,
+                    &mut self.session_values,
+                )
+                .unwrap();
+                self.current_db =
+                    (!self.vars.current_db.is_empty()).then(|| self.vars.current_db.clone());
+            }
+        }
+
+        impl PocEngine for ConstPoc {
+            fn admissible_schema_version(&self) -> Option<i64> {
+                None
+            }
+            fn in_txn(&self) -> bool {
+                false
+            }
+            fn values(&self) -> PocValues {
+                PocValues {
+                    current_db: self.current_db.clone(),
+                    charset: "utf8mb4".to_owned(),
+                    collation: "utf8mb4_bin".to_owned(),
+                    results_charset: Some("utf8mb4".to_owned()),
+                }
+            }
+            fn set_applied(&self) -> usize {
+                0
+            }
+            fn begin_command(&mut self) {}
+            fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn run<'a>(
+                &'a mut self,
+                lowered: &'a Lowered,
+            ) -> BoxFut<'a, Result<Response, SqlError>> {
+                self.poc_runs += 1;
+                let res = match &lowered.stmt {
+                    Statement::Select(sel) => {
+                        let mut env = constant::ConstEnv {
+                            server_version: "8.0.11-TiDB-v8.5.8",
+                            current_db: self.current_db.as_deref(),
+                            user: "root@127.0.0.1",
+                            current_user: "root@%",
+                            connection_id: 1,
+                            have_ssl: "DISABLED",
+                            vars: &mut self.vars,
+                            warnings: &mut self.warnings,
+                        };
+                        env.select(sel, &[]).map(Response::ResultSet)
+                    }
+                    _ => Err(SqlError::new(1105, "unexpected stmt in test")),
+                };
+                Box::pin(async move { res })
+            }
+            fn prepare(
+                &mut self,
+                _: u32,
+                _: Lowered,
+            ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "prepare")) })
+            }
+            fn execute(&mut self, _: u32, _: Vec<Param>) -> BoxFut<'_, Result<Response, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "execute")) })
+            }
+            fn close(&mut self, _: u32) {}
+            fn set_prev_stmt(&mut self, _: &router::LastStmtInfo) {}
+        }
+
+        let mut ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        b.init_with_db_infos(vec![], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        let mut poc = ConstPoc::new();
+        let mut router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
+
+        // Sub-case A (B4): First run a PoC-routed statement (`SHOW VARIABLES LIKE 'autocommit'`)
+        // to leave `router.poc_dirty = true` and `last.engine = Engine::Poc`, then run
+        // `SET SESSION_STATES` with `autocommit=1`, `affected-rows=7`, `found-rows=13`,
+        // `last-insert-id=99`, `warnings`, and a restored prepared statement `id=5` (`SELECT ? + 10`).
+        // Verify:
+        // 1. A subsequent new-stack `SELECT 1` is NOT clobbered by stale `poc_dirty` (`vars.stmt_ctx()`
+        //    retains `prev_affected_rows == 7` and `prev_last_insert_id == 99`, and `poc_runs` does not increase).
+        // 2. Binary execution of restored prepared statement `5` succeeds (`32 + 10 = 42`).
+        let _ = router
+            .query(&mut poc, "SHOW VARIABLES LIKE 'autocommit'")
+            .await;
+        // Run `SET SESSION_STATES` with autocommit=1 (`status=2`), restored counters, and stmt 5.
+        let json_new = r#"{"current-db":"test","sys-vars":{"time_zone":"-03:30","autocommit":"1"},"status":2,"affected-rows":7,"found-rows":13,"last-insert-id":99,"warnings":[{"level":"Warning","msg":"restored-warn"}],"prepared-stmt-id":5,"prepared-stmts":{"5":{"text":"SELECT ? + 10","types":"CAA="}}}"#;
+        let sql_new = format!("SET SESSION_STATES '{json_new}'");
+        {
+            let ctx = router.tidb_ctx_mut_refreshed().unwrap();
+            let (mut stmts, _) = ctx.parse(&sql_new).unwrap();
+            ctx.execute_stmt(stmts.pop().unwrap()).await.unwrap();
+            let ids = ctx.prepared_stmt_ids();
+            poc.mirror_states(json_new);
+            router.reset_after_set_session_states(&mut poc);
+            for id in ids {
+                router.register_restored_new_stmt(id);
+            }
+        }
+        assert_eq!(router.last_stmt().engine, router::Engine::New);
+        assert_eq!(router.last_stmt().affected_rows, 7);
+        assert_eq!(router.last_stmt().found_rows, 13);
+        assert_eq!(router.last_stmt().last_insert_id, 99);
+
+        // Immediately run a new-stack `SELECT 1` — stale `poc_dirty` must NOT clobber the restored
+        // `prev_affected_rows` / `prev_last_insert_id` inputs before `ResetContextOfStmt`.
+        let poc_runs_before_new = poc.poc_runs;
+        let resp_sel = router.query(&mut poc, "SELECT 1").await.unwrap();
+        assert_eq!(
+            poc.poc_runs, poc_runs_before_new,
+            "SELECT 1 must run on new stack"
+        );
+        assert!(
+            matches!(resp_sel, Response::Encoded(_)),
+            "expected new-stack Encoded response"
+        );
+        {
+            let vars = router.new_stack().session().vars();
+            assert_eq!(vars.stmt_ctx().prev_affected_rows, 7);
+            assert_eq!(vars.stmt_ctx().prev_last_insert_id, 99);
+            assert_eq!(vars.get_system_var("time_zone").0, "-03:30");
+        }
+
+        // Execute restored prepared statement `5` (`SELECT ? + 10`) with binary param `32` -> `42`.
+        let bin_args = [tidb_expression::param::BinaryParam {
+            tp: tidb_base::mysql::TypeLonglong,
+            is_unsigned: false,
+            is_null: false,
+            val: 32i64.to_le_bytes().to_vec(),
+        }];
+        match router
+            .try_execute_prepared_streaming(&mut poc, 5, &bin_args)
+            .await
+        {
+            router::StreamingOutcome::ResultSet(mut rs, _guards) => {
+                let mut chk = rs.new_chunk().unwrap();
+                rs.next(router.new_stack_mut().session_mut(), &mut chk)
+                    .await
+                    .unwrap();
+                assert_eq!(chk.num_rows(), 1);
+                assert_eq!(chk.get_row(0).get_int64(0), 42);
+                rs.close(router.new_stack_mut().session_mut())
+                    .await
+                    .unwrap();
+                router.finish_streaming_new(&mut poc);
+            }
+            _ => panic!("expected new-stack StreamingOutcome::ResultSet for restored stmt 5"),
+        }
+
+        // Sub-case B (B4): After `SET SESSION_STATES` with warnings, immediate `SHOW WARNINGS`
+        // must route to the new stack (`last.engine == Engine::New`) and return `"restored-warn"`.
+        {
+            let ctx = router.tidb_ctx_mut_refreshed().unwrap();
+            let (mut stmts, _) = ctx.parse(&sql_new).unwrap();
+            ctx.execute_stmt(stmts.pop().unwrap()).await.unwrap();
+            poc.mirror_states(json_new);
+            router.reset_after_set_session_states(&mut poc);
+        }
+        let resp_warn = router.query(&mut poc, "SHOW WARNINGS").await.unwrap();
+        let Response::ResultSet(rs_warn) = resp_warn else {
+            panic!("expected ResultSet for SHOW WARNINGS");
+        };
+        assert_eq!(rs_warn.rows.len(), 1);
+        assert_eq!(rs_warn.rows[0][2], Value::from("restored-warn"));
+
+        // Sub-case C (M1): `SET SESSION_STATES` with `autocommit=0` + `time_zone='-03:30'` +
+        // `sql_mode` + `transaction_isolation` + user vars propagates to PoC-routed statements.
+        let poc_runs_before = poc.poc_runs;
+        let json1 = r#"{"current-db":"test","sys-vars":{"time_zone":"-03:30","autocommit":"0","sql_mode":"STRICT_TRANS_TABLES","transaction_isolation":"READ-COMMITTED"},"user-var-values":{"u":{"k":5,"b":"aGVsbG8="}},"status":0}"#;
+        let sql1 = format!("SET SESSION_STATES '{json1}'");
+        {
+            let ctx = router.tidb_ctx_mut_refreshed().unwrap();
+            let (mut stmts, _) = ctx.parse(&sql1).unwrap();
+            ctx.execute_stmt(stmts.pop().unwrap()).await.unwrap();
+            poc.mirror_states(json1);
+            router.reset_after_set_session_states(&mut poc);
+        }
+
+        // `autocommit=0` keeps queries on the PoC path (Router step 0).
+        assert_eq!(router.session_condition(&poc), Some("autocommit=0"));
+        let query = "SELECT @@time_zone, @@autocommit, @@sql_mode, @@transaction_isolation";
+        let resp = router.query(&mut poc, query).await.unwrap();
+        assert_eq!(
+            poc.poc_runs,
+            poc_runs_before + 1,
+            "SELECT must route through PoC under autocommit=0"
+        );
+        let Response::ResultSet(rs) = resp else {
+            panic!("expected ResultSet");
+        };
+        assert_eq!(rs.rows.len(), 1);
+        assert_eq!(rs.rows[0][0], Value::from("-03:30"));
+        assert_eq!(rs.rows[0][1], Value::Int(0));
+        assert_eq!(rs.rows[0][2], Value::from("STRICT_TRANS_TABLES"));
+        assert_eq!(rs.rows[0][3], Value::from("READ-COMMITTED"));
+        assert_eq!(
+            poc.vars
+                .state
+                .user_vars
+                .get_user_var_val("u")
+                .map(|d| d.get_string().to_vec()),
+            Some(b"hello".to_vec())
+        );
+
+        // Rebuilding default_vars over cluster globals retains all restored session overrides.
+        let rebuilt =
+            build_default_vars(ClusterGlobals::compiled_defaults(), &poc.session_values).unwrap();
+        assert_eq!(rebuilt.get_system_var("time_zone").0, "-03:30");
+        assert_eq!(rebuilt.get_system_var("autocommit").0, "OFF");
+        assert!(!rebuilt.is_autocommit());
+        assert_eq!(rebuilt.get_system_var("sql_mode").0, "STRICT_TRANS_TABLES");
+        assert_eq!(
+            rebuilt.get_system_var("transaction_isolation").0,
+            "READ-COMMITTED"
+        );
+
+        // In-place re-sync clears previous overrides (`sql_mode` returns to default).
+        let json2 = r#"{"sys-vars":{"time_zone":"UTC","autocommit":"0"},"status":0}"#;
+        let sql2 = format!("SET SESSION_STATES '{json2}'");
+        {
+            let ctx = router.tidb_ctx_mut_refreshed().unwrap();
+            let (mut stmts, _) = ctx.parse(&sql2).unwrap();
+            ctx.execute_stmt(stmts.pop().unwrap()).await.unwrap();
+            poc.mirror_states(json2);
+            router.reset_after_set_session_states(&mut poc);
+        }
+
+        let resp2 = router.query(&mut poc, query).await.unwrap();
+        assert_eq!(poc.poc_runs, poc_runs_before + 2);
+        let Response::ResultSet(rs2) = resp2 else {
+            panic!("expected ResultSet");
+        };
+        assert_eq!(rs2.rows[0][0], Value::from("UTC"));
+        assert_eq!(rs2.rows[0][1], Value::Int(0));
+        assert_ne!(
+            rs2.rows[0][2],
+            Value::from("STRICT_TRANS_TABLES"),
+            "in-place re-sync must not retain stale sql_mode"
+        );
     }
 }

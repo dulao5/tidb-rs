@@ -537,7 +537,7 @@ impl UserPrivileges {
     ///   (matching Go `privileges.go:739`).
     ///
     /// Pass `jwks = None` to use [`GLOBAL_JWKS`] (production default).
-    // go: UserPrivileges.ConnectionVerification L2 (D03.1-D1/D2 fail-closed policies, R39 unified TLS+Unix channel, R40 ring JWKS & session token, #538 follow-ups)
+    // glue: default-store wrapper around connection_verification_with_session_token_store
     #[allow(clippy::too_many_arguments)]
     pub fn connection_verification(
         &mut self,
@@ -565,7 +565,7 @@ impl UserPrivileges {
 
     /// Variant of [`Self::connection_verification`] accepting an explicit [`SessionTokenCertStore`]
     /// (for isolated tests without mutating [`GLOBAL_SESSION_TOKEN_CERT`]).
-    // glue: injectable SessionTokenCertStore entry point for ConnectionVerification
+    // go: UserPrivileges.ConnectionVerification L2 (D03.1-D1/D2 fail-closed policies, R39 unified TLS+Unix channel, R40 ring JWKS & session token, #538 follow-ups)
     #[allow(clippy::too_many_arguments)]
     pub fn connection_verification_with_session_token_store(
         &mut self,
