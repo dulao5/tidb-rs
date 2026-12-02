@@ -773,15 +773,13 @@ fn every_fallback_point_restores_the_session() {
             assert_eq!(blocked(&e), Some("D02.2"));
             "D02.2"
         }),
-        ("after Compile (agg executor boundary stub)", |s| {
-            // `SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10` now plans end-to-end
-            // on the new stack (including physical aggregation + cop pushdown, VS2-02) and
-            // stops at executor construction (`executorBuilder.buildHashAgg / buildStreamAgg`,
-            // D12.3) before any executor opens.
-            let sql = "SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10";
+        ("after Compile (window boundary stub)", |s| {
+            // A window function builds on the new stack (D09.4 part B) and stops at physical
+            // window enumeration (D10.3) before any executor opens.
+            let sql = "SELECT ROW_NUMBER() OVER (ORDER BY id) FROM sbtest1";
             let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-            assert_eq!(blocked(&e), Some("D12.3"), "{e:?}");
-            "D12.3"
+            assert_eq!(blocked(&e), Some("D10.3"), "{e:?}");
+            "D10.3"
         }),
         ("after Compile (join boundary stub)", |s| {
             // A join is built on the new stack (the join builder, D09.3 part A) and stops at
@@ -2615,6 +2613,26 @@ fn eval_tipb_expr(expr: &tipb::Expr, row: &[tidb_types::datum::Datum]) -> tidb_t
                         }
                     }
                 }
+                tipb::ScalarFuncSig::CastIntAsDecimal => {
+                    let a = eval_tipb_expr(&children[0], row);
+                    if a.is_null() {
+                        return Datum::default();
+                    }
+                    let mut dec = tidb_types::MyDecimal::default();
+                    dec.from_int(a.get_int64());
+                    let mut d = Datum::default();
+                    d.set_mysql_decimal(dec);
+                    d
+                }
+                tipb::ScalarFuncSig::CastIntAsReal => {
+                    let a = eval_tipb_expr(&children[0], row);
+                    if a.is_null() {
+                        return Datum::default();
+                    }
+                    let mut d = Datum::default();
+                    d.set_float64(a.get_int64() as f64);
+                    d
+                }
                 tipb::ScalarFuncSig::LogicalAnd => {
                     let a = eval_tipb_expr(&children[0], row);
                     let b = eval_tipb_expr(&children[1], row);
@@ -2817,6 +2835,195 @@ impl Client for MockClient {
                         std::cmp::Ordering::Equal
                     });
                     rows.truncate(topn.get_limit() as usize);
+                }
+                tipb::ExecType::TypeAggregation | tipb::ExecType::TypeStreamAgg => {
+                    let agg = exec.get_aggregation();
+                    let agg_funcs = agg.get_agg_func();
+                    let group_by = agg.get_group_by();
+                    let tipb_expr_ft = |e: &tipb::Expr,
+                                        in_fts: &[tidb_parser::types::FieldType]|
+                     -> tidb_parser::types::FieldType {
+                        if e.has_field_type() {
+                            let pft = e.get_field_type();
+                            let mut ft = tidb_types::field_type::new_field_type(pft.get_tp() as u8);
+                            ft.set_flag(pft.get_flag() as usize);
+                            ft.set_flen(pft.get_flen() as isize);
+                            ft.set_decimal(pft.get_decimal() as isize);
+                            if matches!(
+                                ft.get_type(),
+                                tidb_base::mysql::TypeString
+                                    | tidb_base::mysql::TypeVarchar
+                                    | tidb_base::mysql::TypeVarString
+                            ) {
+                                ft.set_charset("utf8mb4");
+                                ft.set_collate("utf8mb4_bin");
+                            }
+                            ft
+                        } else if e.get_tp() == tipb::ExprType::ColumnRef {
+                            let (_, idx) = tidb_codec::number::decode_int(e.get_val()).unwrap();
+                            in_fts[idx as usize].clone()
+                        } else {
+                            tidb_types::field_type::new_field_type(tidb_base::mysql::TypeLonglong)
+                        }
+                    };
+                    let mut next_fts = Vec::with_capacity(agg_funcs.len() + group_by.len());
+                    for af in agg_funcs {
+                        next_fts.push(tipb_expr_ft(af, &col_fts));
+                    }
+                    for gb in group_by {
+                        next_fts.push(tipb_expr_ft(gb, &col_fts));
+                    }
+                    // Partition input rows into groups while preserving first-seen order.
+                    let mut group_keys: Vec<(Vec<u8>, Vec<tidb_types::datum::Datum>)> = Vec::new();
+                    let mut group_rows: Vec<Vec<usize>> = Vec::new();
+                    let mut key_to_idx: std::collections::HashMap<Vec<u8>, usize> =
+                        std::collections::HashMap::new();
+                    if group_by.is_empty() {
+                        if !rows.is_empty() {
+                            group_keys.push((Vec::new(), Vec::new()));
+                            group_rows.push((0..rows.len()).collect());
+                        }
+                    } else {
+                        for (row_idx, r) in rows.iter().enumerate() {
+                            let gb_vals: Vec<tidb_types::datum::Datum> =
+                                group_by.iter().map(|g| eval_tipb_expr(g, r)).collect();
+                            let mut enc_key = Vec::new();
+                            tidb_codec::codec::encode_value(
+                                &tidb_base::gostd::time::utc(),
+                                &mut enc_key,
+                                &gb_vals,
+                            )
+                            .unwrap();
+                            if let Some(&gi) = key_to_idx.get(&enc_key) {
+                                group_rows[gi].push(row_idx);
+                            } else {
+                                let gi = group_rows.len();
+                                key_to_idx.insert(enc_key.clone(), gi);
+                                group_keys.push((enc_key, gb_vals));
+                                group_rows.push(vec![row_idx]);
+                            }
+                        }
+                    }
+                    let mut out_rows: Vec<Vec<tidb_types::datum::Datum>> =
+                        Vec::with_capacity(group_rows.len());
+                    for (gi, idxs) in group_rows.iter().enumerate() {
+                        let mut out_row = Vec::with_capacity(agg_funcs.len() + group_by.len());
+                        for (afi, af) in agg_funcs.iter().enumerate() {
+                            let children = af.get_children();
+                            let out_ft = &next_fts[afi];
+                            let d = match af.get_tp() {
+                                tipb::ExprType::Count => {
+                                    let mut cnt: i64 = 0;
+                                    for &ri in idxs {
+                                        let all_non_null = children
+                                            .iter()
+                                            .all(|c| !eval_tipb_expr(c, &rows[ri]).is_null());
+                                        if all_non_null {
+                                            cnt += 1;
+                                        }
+                                    }
+                                    tidb_types::datum::new_int_datum(cnt)
+                                }
+                                tipb::ExprType::Sum => {
+                                    if out_ft.get_type() == tidb_base::mysql::TypeNewDecimal {
+                                        let mut acc = tidb_types::MyDecimal::default();
+                                        let mut any = false;
+                                        for &ri in idxs {
+                                            let v = eval_tipb_expr(&children[0], &rows[ri]);
+                                            if v.is_null() {
+                                                continue;
+                                            }
+                                            any = true;
+                                            let elem = if v.kind()
+                                                == tidb_types::datum::KindMysqlDecimal
+                                            {
+                                                *v.get_mysql_decimal()
+                                            } else {
+                                                let mut dec = tidb_types::MyDecimal::default();
+                                                dec.from_int(v.get_int64());
+                                                dec
+                                            };
+                                            let mut sum = tidb_types::MyDecimal::default();
+                                            tidb_types::mydecimal::decimal_add(
+                                                &acc, &elem, &mut sum,
+                                            )
+                                            .unwrap();
+                                            acc = sum;
+                                        }
+                                        if any {
+                                            let mut d = tidb_types::datum::Datum::default();
+                                            d.set_mysql_decimal(acc);
+                                            d
+                                        } else {
+                                            tidb_types::datum::Datum::default()
+                                        }
+                                    } else {
+                                        let mut acc = 0.0f64;
+                                        let mut any = false;
+                                        for &ri in idxs {
+                                            let v = eval_tipb_expr(&children[0], &rows[ri]);
+                                            if v.is_null() {
+                                                continue;
+                                            }
+                                            any = true;
+                                            acc += if v.kind() == tidb_types::datum::KindFloat64 {
+                                                v.get_float64()
+                                            } else {
+                                                v.get_int64() as f64
+                                            };
+                                        }
+                                        if any {
+                                            let mut d = tidb_types::datum::Datum::default();
+                                            d.set_float64(acc);
+                                            d
+                                        } else {
+                                            tidb_types::datum::Datum::default()
+                                        }
+                                    }
+                                }
+                                tipb::ExprType::Min | tipb::ExprType::Max => {
+                                    let is_max = af.get_tp() == tipb::ExprType::Max;
+                                    let mut best: Option<tidb_types::datum::Datum> = None;
+                                    for &ri in idxs {
+                                        let v = eval_tipb_expr(&children[0], &rows[ri]);
+                                        if v.is_null() {
+                                            continue;
+                                        }
+                                        best = match best {
+                                            None => Some(v),
+                                            Some(cur) => {
+                                                let ord =
+                                                    if cur.kind() == tidb_types::datum::KindInt64 {
+                                                        v.get_int64().cmp(&cur.get_int64())
+                                                    } else {
+                                                        v.get_bytes().cmp(cur.get_bytes())
+                                                    };
+                                                if (is_max && ord.is_gt())
+                                                    || (!is_max && ord.is_lt())
+                                                {
+                                                    Some(v)
+                                                } else {
+                                                    Some(cur)
+                                                }
+                                            }
+                                        };
+                                    }
+                                    best.unwrap_or_default()
+                                }
+                                tipb::ExprType::First => {
+                                    eval_tipb_expr(&children[0], &rows[idxs[0]])
+                                }
+                                other => {
+                                    panic!("MockClient: unsupported partial agg expr {other:?}")
+                                }
+                            };
+                            out_row.push(d);
+                        }
+                        out_row.extend(group_keys[gi].1.iter().cloned());
+                        out_rows.push(out_row);
+                    }
+                    rows = out_rows;
+                    col_fts = next_fts;
                 }
                 other => panic!("MockClient: unsupported pushed-down executor {other:?}"),
             }

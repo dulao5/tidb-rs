@@ -192,26 +192,24 @@ fn restore_undoes_all_groups_together() {
     assert_eq!(s.vars().stmt_ctx().warning_count(), 1);
 }
 
-/// `ExecuteStmt` of a plain statement is handed over to `Compile` (D05.3 spec §9.2); the
-/// planner builds and optimizes the aggregation plan end-to-end (VS2-02) and stops at
-/// executor construction (`executorBuilder.buildHashAgg / buildStreamAgg`, `blocked-by:D12.3`),
-/// before any executor opens. (A statement without a table no longer
-/// stops in the executor builder: `SELECT 1 FROM DUAL ORDER BY RAND()` runs on the sort
-/// executors, D12.5, and the basic executors, D12.2.)
+/// `ExecuteStmt` of a plain statement is handed over to `Compile` (D05.3 spec §9.2);
+/// `SELECT COUNT(1)` now runs end-to-end on the new stack (VS2-03), while a window query
+/// (`SELECT ROW_NUMBER() OVER ()`) passes D09.4 logical build and stops at physical window
+/// enumeration (`blocked-by:D10.3`) before any executor opens.
 /// `PrepareStmt` runs the prepare executor, whose plan builder builds the statement in the
 /// session's planning context, and ends with the transaction rolled back / finished (Go's
 /// `rollbackOnError` on failure, the statement end on success).
 #[test]
 fn statement_paths_are_blocked() {
     let mut s = session();
-    let sql = "SELECT COUNT(1)";
+    let sql = "SELECT ROW_NUMBER() OVER ()";
     let stmt = tidb_parser::parse(sql, &Default::default())
         .unwrap()
         .stmts
         .remove(0);
     let block = |e: Error| tidb_base::blocked::blocked_by(&e).map(str::to_owned);
     let got = block_on(Box::pin(async { s.execute_stmt(stmt, sql).await.err() }));
-    assert_eq!(got.and_then(block), Some("D12.3".to_owned()));
+    assert_eq!(got.and_then(block), Some("D10.3".to_owned()));
     let got = block_on(Box::pin(async { s.prepare_stmt("SELECT 1").await }));
     assert_eq!(got.map(|info| info.fields.len()).ok(), Some(1));
     assert!(s.is_idle());

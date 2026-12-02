@@ -1897,7 +1897,7 @@ fn physical_agg_init_clone_memory_and_boundaries() {
     use tidb_sessionctx::planctx::BuildPBContext;
 
     let mut vars = session();
-    let ctx = ctx_of(&mut vars);
+    let mut ctx = ctx_of(&mut vars);
     let c1 = col(1);
     let c1_expr = col_expr(&c1);
     let sum_desc = new_agg_func_desc(&*ctx.expr_ctx, "sum", vec![Arc::clone(&c1_expr)], false)
@@ -1965,7 +1965,7 @@ fn physical_agg_init_clone_memory_and_boundaries() {
         .unwrap();
     assert_eq!(sa_cloned_ref.agg_funcs.len(), 1);
 
-    // 4. ToPB boundary stubs (D10.9)
+    // 4. ToPB for PhysicalHashAgg and PhysicalStreamAgg (D10.9)
     let expr_ctx: tidb_sessionctx::exprctx::BuildContextRef =
         Arc::<dyn tidb_expression::context::AggFuncBuildContext>::clone(&ctx.expr_ctx);
     let bctx = BuildPBContext {
@@ -1978,17 +1978,298 @@ fn physical_agg_init_clone_memory_and_boundaries() {
         warn_handler: None,
         extra_warnghandler: None,
     };
-    assert_eq!(
-        blocked_by(&ha.to_pb(&bctx, tidb_base::kv::TiKV).unwrap_err()),
-        Some("D10.9")
+    let ha_pb = ha.to_pb(&bctx, tidb_base::kv::TiKV).expect("hash agg ToPB");
+    assert_eq!(ha_pb.get_tp(), tipb::ExecType::TypeAggregation);
+    assert_eq!(ha_pb.get_aggregation().get_agg_func().len(), 2);
+    assert_eq!(ha_pb.get_aggregation().get_group_by().len(), 1);
+    let sa_pb = sa
+        .to_pb(&bctx, tidb_base::kv::TiKV)
+        .expect("stream agg ToPB");
+    assert_eq!(sa_pb.get_tp(), tipb::ExecType::TypeStreamAgg);
+    assert_eq!(sa_pb.get_aggregation().get_agg_func().len(), 1);
+    assert_eq!(sa_pb.get_aggregation().get_group_by().len(), 1);
+
+    // 4b. CloneForPlanCache and instance_cacheable (A3)
+    assert!(ha.instance_cacheable());
+    assert!(sa.instance_cacheable());
+    let ha_pc_plan = ha
+        .clone_for_plan_cache()
+        .expect("hash agg CloneForPlanCache");
+    assert_eq!(ha_pc_plan.kind(), PhysicalKind::HashAgg);
+    let sa_pc_plan = sa
+        .clone_for_plan_cache()
+        .expect("stream agg CloneForPlanCache");
+    assert_eq!(sa_pc_plan.kind(), PhysicalKind::StreamAgg);
+
+    // 4c. clone_aggregation (plan_clone_utils.go): preserves initialized OutputNames even when
+    // single child has distinct OutputNames, and resets BaseLogicalPlan.max_one_row to false.
+    let mut child_dual = crate::logicalop::LogicalTableDual::init(&ctx, 0);
+    child_dual
+        .sp
+        .set_output_names(vec![Arc::new(tidb_types::field_name::FieldName {
+            col_name: tidb_parser::model::CIStr::new("child_col"),
+            ..Default::default()
+        })]);
+    let child_dual_id = ctx.arena.alloc(Box::new(child_dual));
+
+    let mut orig_la = crate::logicalop::LogicalAggregation::init(
+        ha.agg_funcs.clone(),
+        ha.group_by_items.clone(),
+        &mut ctx,
+        0,
     );
+    orig_la.base.children = vec![child_dual_id];
+    orig_la.base.max_one_row = true;
+    orig_la.sp.set_output_names(vec![
+        Arc::new(tidb_types::field_name::FieldName {
+            col_name: tidb_parser::model::CIStr::new("agg_sum"),
+            ..Default::default()
+        }),
+        Arc::new(tidb_types::field_name::FieldName {
+            col_name: tidb_parser::model::CIStr::new("agg_cnt"),
+            ..Default::default()
+        }),
+    ]);
+    let orig_la_id = ctx.arena.alloc(Box::new(orig_la));
+    let orig_plan_id = ctx.arena.get(orig_la_id).id();
+    let cloned_la_id =
+        crate::core::plan_clone_utils::clone_aggregation(&mut ctx, orig_la_id, &mut |_, c| Some(c))
+            .expect("clone_aggregation");
+    assert_ne!(cloned_la_id, orig_la_id);
+    assert_ne!(ctx.arena.get(cloned_la_id).id(), orig_plan_id);
+    let cloned_la = ctx
+        .arena
+        .downcast_ref::<crate::logicalop::LogicalAggregation>(cloned_la_id)
+        .unwrap();
+    assert_eq!(cloned_la.agg_funcs.len(), 2);
+    assert_eq!(cloned_la.group_by_items.len(), 1);
+    assert!(
+        !cloned_la.base.max_one_row,
+        "Go NewBaseLogicalPlan resets max_one_row to false"
+    );
+    let cloned_names: Vec<&str> = cloned_la
+        .output_names(&ctx.arena)
+        .iter()
+        .map(|n| n.col_name.l.as_str())
+        .collect();
     assert_eq!(
-        blocked_by(&sa.to_pb(&bctx, tidb_base::kv::TiKV).unwrap_err()),
-        Some("D10.9")
+        cloned_names,
+        vec!["agg_sum", "agg_cnt"],
+        "clone_aggregation must preserve agg OutputNames instead of propagating child OutputNames"
     );
 
     // 5. PhysicalHashAgg.Attach2Task on MppTask hits DEF.MPP boundary
     let ha_ref: PhysicalPlanRef = Arc::new(ha);
     let mpp_err = attach2_task(&ctx, ha_ref, &[Task::Mpp(MppTask::default())]).unwrap_err();
     assert_eq!(blocked_by(&mpp_err), Some("DEF.MPP"));
+}
+
+#[test]
+fn aggregation_plan_cache_rebuild_copy_on_path_and_zero_copy() {
+    use crate::core::plan_cache_heap_size::{plan_cache_value_heap_size, plan_structure_hash};
+    use crate::core::plan_cache_rebuild::rebuild_plan4_cached_plan;
+    use crate::core::plan_cache_utils::new_plan_cache_value;
+    use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
+    use tidb_expression::constant::{Constant, ParamMarker};
+    use tidb_expression::scalar_function::{ast_func, new_function};
+    use tidb_expression::{Expr, ExprRef, new_schema};
+    use tidb_parser::model::CIStr;
+    use tidb_sessionctx::ranger::types::Range;
+    use tidb_types::datum::{Datum, new_int_datum};
+    use tidb_types::field_type::new_field_type;
+
+    fn make_ctx<'a>(vars: &'a mut SessionVars, params: &[Datum]) -> PlanCtx<'a> {
+        let ev = es::new_eval_context(vec![es::with_param_list(params)]);
+        let ectx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        PlanCtx::new(vars, ectx)
+    }
+
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.stmt_ctx_mut().plan_cache_tracker.enable_plan_cache();
+    let mut ctx = make_ctx(&mut vars, &[new_int_datum(1), new_int_datum(10)]);
+
+    let pk_ft = Arc::new(new_field_type(tidb_base::mysql::TypeLong));
+    let id_col = Arc::new(Column {
+        id: 1,
+        unique_id: 1,
+        ret_type: Arc::clone(&pk_ft),
+        index: 0,
+        ..Default::default()
+    });
+    let k_col = Arc::new(Column {
+        id: 2,
+        unique_id: 2,
+        ret_type: Arc::clone(&pk_ft),
+        index: 1,
+        ..Default::default()
+    });
+    let mut tbl = TableInfo {
+        id: 100,
+        name: CIStr::new("sbtest1"),
+        pk_is_handle: true,
+        ..Default::default()
+    };
+    let mut id_info = tidb_model::ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: (*pk_ft).clone(),
+        ..Default::default()
+    };
+    id_info.field_type.add_flag(tidb_base::mysql::PriKeyFlag);
+    let k_info = tidb_model::ColumnInfo {
+        id: 2,
+        name: CIStr::new("k"),
+        offset: 1,
+        field_type: (*pk_ft).clone(),
+        ..Default::default()
+    };
+    tbl.columns = Some(vec![Arc::new(id_info), Arc::new(k_info)]);
+
+    // Parameterized access conditions: id >= ?0 AND id <= ?1.
+    let param_expr = |order: i64, val: i64| -> ExprRef {
+        let mut c = Constant::new(new_int_datum(val), (*pk_ft).clone());
+        c.param_marker = Some(ParamMarker { order });
+        Arc::new(Expr::Constant(c))
+    };
+    let ge = new_function(
+        &*ctx.expr_ctx,
+        ast_func::GE,
+        new_field_type(tidb_base::mysql::TypeTiny),
+        vec![Arc::new(Expr::Column((*id_col).clone())), param_expr(0, 1)],
+    )
+    .unwrap();
+    let le = new_function(
+        &*ctx.expr_ctx,
+        ast_func::LE,
+        new_field_type(tidb_base::mysql::TypeTiny),
+        vec![Arc::new(Expr::Column((*id_col).clone())), param_expr(1, 10)],
+    )
+    .unwrap();
+
+    // Build FinalAgg -> TableReader -> PartialAgg -> TableScan.
+    let mut ts = PhysicalTableScan {
+        table: Arc::new(tbl),
+        access_condition: vec![ge, le],
+        ranges: vec![Range {
+            low_val: vec![new_int_datum(1)],
+            high_val: vec![new_int_datum(10)],
+            low_exclude: false,
+            high_exclude: false,
+            collators: vec![tidb_types::collate::get_binary_collator()],
+        }],
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    ts.set_schema(new_schema(vec![Arc::clone(&id_col), Arc::clone(&k_col)]));
+    let ts_ref: PhysicalPlanRef = Arc::new(ts);
+
+    let sum_ft = Arc::new(new_field_type(tidb_base::mysql::TypeNewDecimal));
+    let partial_agg_func = AggFuncDesc {
+        base: BaseFuncDesc::from_parts(
+            "sum".to_owned(),
+            vec![Arc::new(Expr::Column((*k_col).clone())) as ExprRef],
+            Some(Arc::clone(&sum_ft)),
+        ),
+        mode: AggFunctionMode::Partial1Mode,
+        has_distinct: false,
+        order_by_items: Vec::new(),
+        grouping_id: 0,
+    };
+    let mut partial_agg = BasePhysicalAgg {
+        agg_funcs: vec![partial_agg_func],
+        group_by_items: Vec::new(),
+        ..Default::default()
+    }
+    .init_for_stream(&ctx, None, 0, Vec::new());
+    let partial_col = Arc::new(Column {
+        unique_id: 10,
+        ret_type: Arc::clone(&sum_ft),
+        index: 0,
+        ..Default::default()
+    });
+    partial_agg.set_schema(new_schema(vec![Arc::clone(&partial_col)]));
+    partial_agg.set_children(vec![Arc::clone(&ts_ref)]);
+    let partial_ref: PhysicalPlanRef = Arc::new(partial_agg);
+
+    let mut reader = PhysicalTableReader {
+        table_plan: Some(Arc::clone(&partial_ref)),
+        table_plans: vec![Arc::clone(&ts_ref), Arc::clone(&partial_ref)],
+        store_type: tidb_base::kv::TiKV,
+        ..Default::default()
+    }
+    .init(&ctx, 0);
+    reader.set_schema(new_schema(vec![Arc::clone(&partial_col)]));
+    let reader_ref: PhysicalPlanRef = Arc::new(reader);
+
+    let final_agg_func = AggFuncDesc {
+        base: BaseFuncDesc::from_parts(
+            "sum".to_owned(),
+            vec![Arc::new(Expr::Column((*partial_col).clone())) as ExprRef],
+            Some(Arc::clone(&sum_ft)),
+        ),
+        mode: AggFunctionMode::FinalMode,
+        has_distinct: false,
+        order_by_items: Vec::new(),
+        grouping_id: 0,
+    };
+    let mut final_agg = BasePhysicalAgg {
+        agg_funcs: vec![final_agg_func],
+        group_by_items: Vec::new(),
+        ..Default::default()
+    }
+    .init_for_stream(&ctx, None, 0, Vec::new());
+    final_agg.set_schema(new_schema(vec![Arc::new(Column {
+        unique_id: 11,
+        ret_type: Arc::clone(&sum_ft),
+        index: 0,
+        ..Default::default()
+    })]));
+    final_agg.set_children(vec![Arc::clone(&reader_ref)]);
+    let root: PhysicalPlanRef = Arc::new(final_agg);
+
+    // 1. Seal & heap size succeed for aggregation plan.
+    let pcv = new_plan_cache_value(&root, &Vec::new(), &[], &Default::default())
+        .expect("aggregation plan is instance_cacheable");
+    assert!(pcv.memory_usage() > 0);
+    assert_eq!(pcv.memory_usage(), plan_cache_value_heap_size(&pcv));
+    let hash_before = plan_structure_hash(&*pcv.plan);
+
+    // 2. Same parameters => zero copy (Arc::ptr_eq all the way down).
+    let same = rebuild_plan4_cached_plan(&mut ctx, &pcv.plan)
+        .unwrap()
+        .expect("rebuild same params");
+    assert!(Arc::ptr_eq(&same, &pcv.plan));
+
+    // 3. Different parameters => copy-on-path rebuilds TableScan.ranges and leaves cache intact.
+    let mut vars2 = SessionVars::new(Box::new(Acc));
+    vars2.stmt_ctx_mut().plan_cache_tracker.enable_plan_cache();
+    let mut ctx2 = make_ctx(&mut vars2, &[new_int_datum(20), new_int_datum(30)]);
+    let rebuilt = rebuild_plan4_cached_plan(&mut ctx2, &pcv.plan)
+        .unwrap()
+        .expect("rebuild new params");
+    assert!(!Arc::ptr_eq(&rebuilt, &pcv.plan));
+    assert_eq!(plan_structure_hash(&*pcv.plan), hash_before);
+    let rebuilt_reader = rebuilt.children()[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableReader>()
+        .unwrap();
+    let rebuilt_ts = rebuilt_reader.table_plans[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+        .unwrap();
+    assert_eq!(rebuilt_ts.ranges.len(), 1);
+    assert_eq!(rebuilt_ts.ranges[0].low_val[0].get_int64(), 20);
+    assert_eq!(rebuilt_ts.ranges[0].high_val[0].get_int64(), 30);
+    // Cached scan still has original [1, 10].
+    let cached_reader = pcv.plan.children()[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableReader>()
+        .unwrap();
+    let cached_ts = cached_reader.table_plans[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+        .unwrap();
+    assert_eq!(cached_ts.ranges[0].low_val[0].get_int64(), 1);
+    assert_eq!(cached_ts.ranges[0].high_val[0].get_int64(), 10);
 }

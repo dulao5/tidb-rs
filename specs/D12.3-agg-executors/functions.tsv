@@ -8,7 +8,7 @@ D12.3-A	D12.3	pkg/executor/aggregate/agg_stream_executor.go	StreamAggExec.consum
 D12.3-A	D12.3	pkg/executor/aggregate/agg_stream_executor.go	StreamAggExec.consumeCurGroupRowsAndFetchChild	30	
 D12.3-A	D12.3	pkg/executor/aggregate/agg_stream_executor.go	StreamAggExec.appendResult2Chunk	18	
 D12.3-A	D12.3	pkg/executor/aggregate/agg_util.go	closeBaseExecutor	8	
-D12.3-A	D12.3	pkg/executor/builder.go	executorBuilder.buildStreamAgg	7	the physical stream aggregation plan (PhysicalStreamAgg, physical operators D10.1) is not ported: no plan kind dispatches to it and aggregates fall back at planning (D09.4); the builder's default arm already returns blocked, so a stub would be unreachable
+D12.3-A	D12.3	pkg/executor/builder.go	executorBuilder.buildStreamAgg	7	
 D12.3-A	D12.3	pkg/executor/builder.go	executorBuilder.buildStreamAggFromChildExec	28	
 D12.3-A	D12.0	pkg/executor/internal/vecgroupchecker/vec_group_checker.go	NewVecGroupChecker	10	
 D12.3-A	D12.0	pkg/executor/internal/vecgroupchecker/vec_group_checker.go	VecGroupChecker.SplitIntoGroups	79	
@@ -90,7 +90,7 @@ D12.3-B	D12.3	pkg/executor/aggregate/agg_util.go	HashAggExec.ActionSpill	6
 D12.3-B	D12.3	pkg/executor/aggregate/agg_util.go	updateWaitTime	5	
 D12.3-B	D12.3	pkg/executor/aggregate/agg_util.go	updateWorkerTime	5	
 D12.3-B	D12.3	pkg/executor/aggregate/agg_util.go	updateExecTime	6	
-D12.3-B	D12.3	pkg/executor/builder.go	executorBuilder.buildHashAgg	7	the physical hash aggregation plan (PhysicalHashAgg, physical operators D10.1) is not ported: no plan kind dispatches to it and aggregates fall back at planning (D09.4); the builder's default arm already returns blocked, so a stub would be unreachable
+D12.3-B	D12.3	pkg/executor/builder.go	executorBuilder.buildHashAgg	7	
 D12.3-B	D12.3	pkg/executor/builder.go	executorBuilder.buildHashAggFromChildExec	78	
 D12.3-B	D01.10	pkg/util/chunk/chunk_in_disk.go	NewDataInDiskByChunks	12	
 D12.3-B	D01.10	pkg/util/chunk/chunk_in_disk.go	DataInDiskByChunks.GetDiskTracker	3	

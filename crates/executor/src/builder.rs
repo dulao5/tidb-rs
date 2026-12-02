@@ -86,7 +86,9 @@ use crate::table_reader::{
     new_table_reader_executor_context, table_reader_schema,
 };
 use tidb_planner::core::common_plans::Simple;
-use tidb_planner::core::physical_plans::{PhysicalSort, PhysicalTopN};
+use tidb_planner::core::physical_plans::{
+    PhysicalHashAgg, PhysicalSort, PhysicalStreamAgg, PhysicalTopN,
+};
 use tidb_planner::core::point_get_plan::PointGetPlan;
 use tidb_planner::util::byitem::ByItems;
 
@@ -256,6 +258,26 @@ impl ExecutorBuilder {
             };
             return self.build_top_n(sctx, top_n).await;
         }
+        if v.kind() == PhysicalKind::HashAgg {
+            // b.buildHashAgg(v): `case *plannercore.PhysicalHashAgg`.
+            let Some(hash_agg) = v.as_any().downcast_ref::<PhysicalHashAgg>() else {
+                self.err = Some(Error::plain(
+                    "a HashAgg plan that is not a *core.PhysicalHashAgg".to_owned(),
+                ));
+                return None;
+            };
+            return self.build_hash_agg(sctx, hash_agg).await;
+        }
+        if v.kind() == PhysicalKind::StreamAgg {
+            // b.buildStreamAgg(v): `case *plannercore.PhysicalStreamAgg`.
+            let Some(stream_agg) = v.as_any().downcast_ref::<PhysicalStreamAgg>() else {
+                self.err = Some(Error::plain(
+                    "a StreamAgg plan that is not a *core.PhysicalStreamAgg".to_owned(),
+                ));
+                return None;
+            };
+            return self.build_stream_agg(sctx, stream_agg).await;
+        }
         match v.kind() {
             PhysicalKind::Limit => {
                 if let Some(v) = v.as_any().downcast_ref::<PhysicalLimit>() {
@@ -302,6 +324,8 @@ impl ExecutorBuilder {
             }
             PhysicalKind::Sort
             | PhysicalKind::TopN
+            | PhysicalKind::HashAgg
+            | PhysicalKind::StreamAgg
             | PhysicalKind::TableReader
             | PhysicalKind::IndexReader
             | PhysicalKind::IndexLookUpReader => {
@@ -344,9 +368,6 @@ impl ExecutorBuilder {
                     ),
                 );
                 return None;
-            }
-            PhysicalKind::HashAgg | PhysicalKind::StreamAgg => {
-                ("D12.3", "executorBuilder.buildHashAgg / buildStreamAgg")
             }
             _ => ("D12.0", "an executor for this plan"),
         };
@@ -629,24 +650,37 @@ impl ExecutorBuilder {
         Some(Box::new(t))
     }
 
+    /// buildStreamAgg builds a `StreamAggExec` from a `PhysicalStreamAgg` plan.
+    // go: executorBuilder.buildStreamAgg L1
+    pub async fn build_stream_agg(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalStreamAgg,
+    ) -> Option<Box<dyn Executor>> {
+        let src = self.build_child(sctx, v).await;
+        if self.err.is_some() {
+            return None;
+        }
+        self.build_stream_agg_from_child_exec(
+            sctx,
+            src,
+            v.schema(),
+            v.id(),
+            &v.group_by_items,
+            &v.agg_funcs,
+        )
+        .map(|e| Box::new(e) as Box<dyn Executor>)
+    }
+
     /// buildStreamAggFromChildExec: the stream aggregation executor over `child_exec`.
     ///
-    /// Go's `buildStreamAgg` (build the child, then this function) is not ported: the
-    /// physical stream aggregation plan (`PhysicalStreamAgg`, the physical operators D10.1)
-    /// does not exist yet, so no plan kind dispatches to it, and the planner falls back
-    /// before an aggregate reaches the builder (the aggregation rules, D09.4); `build`'s
-    /// default arm returns `blocked` for any plan it cannot build
-    /// (`specs/D12.3-agg-executors/functions.tsv`, its `not_ported` column).
-    ///
-    /// Go takes the `*PhysicalStreamAgg`; it is not ported (D10.1), so the caller passes the
-    /// fields Go reads: the schema, the plan id, the group-by items and the aggregate
-    /// functions. `v.IsFinalAgg()` (D10.1) is computed on the aggregate functions as Go does.
-    /// The executor gets the session values it reads (N2). An aggregate function that
-    /// `aggfuncs.Build` cannot build yet (its temporary `blocked` error, the aggregate
-    /// functions D12.4) sets `b.err` and builds nothing; Go's `Build` has no error. The
-    /// executor counter (`executor_metrics.ExecutorStreamAggExec`) is not ported (the metric
-    /// vectors of D14.1), as `buildSort`'s.
-    // go: executorBuilder.buildStreamAggFromChildExec L2 (the plan's fields are passed in, PhysicalStreamAgg is D10.1; Build's temporary blocked error sets b.err; the executor counter is not ported)
+    /// Takes the plan's schema, id, group-by items, and aggregate functions (also called directly
+    /// by unit/govec tests with synthetic plans). `v.IsFinalAgg()` is computed on the aggregate
+    /// functions as Go does. The executor gets the session values it reads (N2). An aggregate
+    /// function that `aggfuncs.Build` cannot build yet sets `b.err` and builds nothing; Go's
+    /// `Build` has no error. The executor counter (`executor_metrics.ExecutorStreamAggExec`) is
+    /// not ported (the metric vectors of D14.1), as `buildSort`'s.
+    // go: executorBuilder.buildStreamAggFromChildExec L2 (plan fields passed in; Build's temporary blocked error sets b.err; executor counter not ported)
     pub fn build_stream_agg_from_child_exec(
         &mut self,
         sctx: &dyn SessionContext,
@@ -704,14 +738,34 @@ impl ExecutorBuilder {
         Some(e)
     }
 
+    /// buildHashAgg builds a `HashAggExec` from a `PhysicalHashAgg` plan.
+    // go: executorBuilder.buildHashAgg L1
+    pub async fn build_hash_agg(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalHashAgg,
+    ) -> Option<Box<dyn Executor>> {
+        let src = self.build_child(sctx, v).await;
+        if self.err.is_some() {
+            return None;
+        }
+        self.build_hash_agg_from_child_exec(
+            sctx,
+            src,
+            v.schema(),
+            v.id(),
+            &v.group_by_items,
+            &v.agg_funcs,
+        )
+        .map(|e| Box::new(e) as Box<dyn Executor>)
+    }
+
     /// buildHashAggFromChildExec: the hash aggregation executor over `child_exec`.
     ///
-    /// Go's `buildHashAgg` (build the child, then this function) is not ported yet:
-    /// `PhysicalHashAgg` (D10.1) does not exist yet, so no plan kind dispatches to it and
-    /// `build`'s default arm already returns `blocked` (same as `buildStreamAgg`, spec §6
-    /// item 16). The executor counter (`ExecutorCounterHashAggExec`) is not ported
-    /// (D14.1 metrics).
-    // go: executorBuilder.buildHashAggFromChildExec L2 (plan fields passed in, PhysicalHashAgg is D10.1; Build's temporary blocked error sets b.err; executor counter not ported)
+    /// Takes the plan's schema, id, group-by items, and aggregate functions (also called directly
+    /// by unit/govec tests with synthetic plans). The executor counter
+    /// (`ExecutorCounterHashAggExec`) is not ported (D14.1 metrics).
+    // go: executorBuilder.buildHashAggFromChildExec L2 (plan fields passed in; Build's temporary blocked error sets b.err; executor counter not ported)
     pub fn build_hash_agg_from_child_exec(
         &mut self,
         sctx: &dyn SessionContext,
