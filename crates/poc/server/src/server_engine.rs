@@ -1073,12 +1073,17 @@ mod tests {
         let (_seq, ok) = read_pkt(&mut c).await;
         assert_eq!(ok[0], mysql::OKHeader);
 
-        // 1. Strict SQL text decoding rejects invalid UTF-8 in COM_STMT_PREPARE (matching COM_QUERY).
+        // 1. Raw bytes in COM_STMT_PREPARE reach tidb-parser directly (#582): invalid SQL bytes
+        //    yield MySQL syntax error 1064 (preserving raw bytes in `near`) rather than 1105.
         let mut bad_prep = vec![mysql::ComStmtPrepare];
         bad_prep.extend_from_slice(&[0xff, 0xfe]);
         write_pkt(&mut c, 0, &bad_prep).await;
         let (_, bad_err) = read_pkt(&mut c).await;
-        assert_eq!(parse_err_code(&bad_err), 1105);
+        assert_eq!(parse_err_code(&bad_err), 1064);
+        assert!(
+            bad_err.windows(2).any(|w| w == [0xff, 0xfe]),
+            "1064 error must preserve raw bytes in near text: {bad_err:?}"
+        );
 
         // 2. COM_STMT_PREPARE ("SELECT ? + 1") -> COM_STMT_PREPARE_OK + param meta + col meta.
         let mut prep_add = vec![mysql::ComStmtPrepare];
