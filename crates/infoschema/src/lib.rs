@@ -51,7 +51,7 @@ pub mod tables;
 pub mod util;
 
 pub use builder::{Builder, new_builder};
-pub use cache::{InfoCache, new_cache};
+pub use cache::{ExternalTsSchema, InfoCache, new_cache};
 pub use infoschema_v2::{Data, InfoSchemaV2, new_data};
 
 impl tidb_sessionctx::expropt::MetaOnlyInfoSchema for InfoSchemaV2 {

@@ -76,6 +76,12 @@ impl PlanInfo for PhysicalPlanInfo<'_> {
         )
         .unwrap_or(false)
     }
+
+    /// Returns whether executing this physical plan reads from TiKV.
+    // glue: shadow-read zero-TS KV operator detection (no Go counterpart)
+    fn reads_kv(&self) -> bool {
+        tidb_planner::physical_plan_reads_kv(self.plan)
+    }
 }
 
 /// The statement kind for logs and events (Go's statement label for the kinds the new stack

@@ -28,6 +28,7 @@
 pub mod checkpoint;
 pub mod exec_result;
 pub mod expensive_query;
+pub mod external_read_ts;
 pub mod glue;
 pub mod metrics;
 pub mod server_memory_limit;
@@ -39,6 +40,10 @@ pub mod txnmanager;
 
 pub use checkpoint::StmtCheckpoint;
 pub use exec_result::ExecStmtResult;
+pub use external_read_ts::{
+    ExternalReadClassification, ExternalReadConfig, ExternalReadReport,
+    classify_external_read_error, is_gc_too_early_error, schema_missing_object_error_code,
+};
 pub use session::{Dialect, PreparedStmtInfo, SessCtx, Session, SessionCore};
 #[cfg(test)]
 mod tests;

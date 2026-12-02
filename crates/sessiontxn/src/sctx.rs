@@ -80,6 +80,23 @@ pub trait SessionCtx: Send {
     /// `GetStore().GetOracle()`.
     // glue: interface method kv.Storage.GetOracle (D07.1)
     fn get_oracle(&self) -> Arc<dyn Oracle>;
+    /// Optional externally supplied read-timestamp mode for shadow execution
+    /// (`specs/tiproxy-shadow-reads/brief.md` §3.2).
+    // glue: external read-ts hook for shadow reads (N11 §4.4)
+    fn external_read_ts(&self) -> Option<ExternalReadTs> {
+        None
+    }
+    /// Optional in-memory historical [`InfoSchemaRef`] resolved from `InfoCache` when concurrent
+    /// DDL drift moved the latest schema past a pinned external `ts`.
+    // glue: in-memory snapshot schema override for external read-ts drift
+    fn external_info_schema(&self) -> Option<InfoSchemaRef> {
+        None
+    }
+    /// Called when [`ExternalReadTs::ZeroNonKv`] encounters a physical plan that reads TiKV so
+    /// the session records `mismatch_plan_kv_under_zero_ts` while safely falling back to a local
+    /// snapshot (never sending `ts = 0` to TiKV).
+    // glue: zero-ts KV plan divergence notification
+    fn note_zero_ts_kv_plan(&mut self) {}
 }
 
 /// A statement node as sessiontxn inspects it (Go `ast.StmtNode`, passed to the planner).
@@ -123,6 +140,75 @@ pub trait PlanInfo {
     /// `plannercore.IsPointGetWithPKOrUniqueKeyByAutoCommit(vars, plan)` (D10.1).
     // glue: planner/core IsPointGetWithPKOrUniqueKeyByAutoCommit (D10.1)
     fn is_point_get_with_pk_or_unique_key_by_auto_commit(&self, vars: &SessionVars) -> bool;
+    /// Whether this physical plan reads from TiKV (used to guard [`ExternalReadTs::ZeroNonKv`]).
+    // glue: physical-plan KV read check for external read-ts zero-ts guard
+    fn reads_kv(&self) -> bool {
+        true
+    }
+}
+
+/// Externally supplied read-timestamp mode for shadow read execution
+/// (`specs/tiproxy-shadow-reads/brief.md` §3.2, `N11 §4.4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalReadTs {
+    /// Pinned external snapshot (`0 < ts < i64::MAX as u64`, `ts_pinned = true`): forces
+    /// [`ReadTsSource::External`] with zero PD TSO RPCs, disabling `MaxTS` and
+    /// `tidb_low_resolution_tso`.
+    Pinned(u64),
+    /// Unpinned fresh read (`read_ts == u64::MAX`, `ts_pinned = false`, e.g. autocommit PK/UK
+    /// point get or `unpinned_fresh` mode): runs on the node's normal fresh snapshot (`MaxTs` /
+    /// fresh `Tso`) instead of treating `u64::MAX` as a fixed historical timestamp.
+    UnpinnedFresh,
+    /// Expected non-KV read (`read_ts == 0`): plans with no TiKV operator execute without reading
+    /// TiKV; if `tidb-rs` plans a TiKV read operator, it NEVER sends `ts = 0` to TiKV and instead
+    /// falls back to a local fresh snapshot while notifying [`SessionCtx::note_zero_ts_kv_plan`].
+    ZeroNonKv,
+}
+
+impl ExternalReadTs {
+    /// Validates and classifies a `(read_ts, ts_pinned)` pair from the shadow protocol
+    /// (`specs/tiproxy-shadow-reads/brief.md` §3.2 #1 and #3).
+    ///
+    /// Rejects:
+    /// - The illegal half-open reserved range `[i64::MAX as u64 .. u64::MAX)` (matching
+    ///   `PdOracle::validate_read_ts`),
+    /// - `ts_pinned == true && read_ts == u64::MAX`,
+    /// - `ts_pinned == false && 0 < read_ts < i64::MAX as u64`.
+    // glue: wire validation & classification of external read_ts + ts_pinned flags
+    pub fn from_wire(read_ts: u64, ts_pinned: bool) -> Result<Self, Error> {
+        if read_ts >= i64::MAX as u64 && read_ts < u64::MAX {
+            return Err(Error::plain(format!(
+                "MaxInt64 <= readTS < MaxUint64, readTS={read_ts}"
+            )));
+        }
+        if read_ts == u64::MAX {
+            if ts_pinned {
+                return Err(Error::plain(
+                    "invalid external read_ts: ts_pinned=true cannot use MaxUint64",
+                ));
+            }
+            return Ok(Self::UnpinnedFresh);
+        }
+        if read_ts == 0 {
+            return Ok(Self::ZeroNonKv);
+        }
+        if !ts_pinned {
+            return Err(Error::plain(format!(
+                "invalid external read_ts: ts_pinned=false requires read_ts=0 or MaxUint64, got {read_ts}"
+            )));
+        }
+        Ok(Self::Pinned(read_ts))
+    }
+
+    /// Returns the pinned timestamp when in [`Self::Pinned`], or `None` for
+    /// [`Self::UnpinnedFresh`] / [`Self::ZeroNonKv`].
+    // glue: accessor for pinned external timestamp
+    pub const fn pinned_ts(self) -> Option<u64> {
+        match self {
+            Self::Pinned(ts) => Some(ts),
+            Self::UnpinnedFresh | Self::ZeroNonKv => None,
+        }
+    }
 }
 
 /// Where a statement's read timestamp comes from (N11 §4.4), and so how the statement is
@@ -140,6 +226,7 @@ pub trait PlanInfo {
 /// | `TxnStart` | synced (the transaction's) | as `MaxTs`: the local clock bound, not the start ts | 0 |
 /// | `Stale` | the InfoSchema at the ts (`GetSnapshotInfoSchema`, no MDL) | none: the synced schema and its lease are not used | 0 |
 /// | `Snapshot` | the InfoSchema at the ts (`tidb_snapshot`) | none, as `Stale` | 0 |
+/// | `External` | synced (or in-memory `InfoCache` snapshot for `ts`) | none: externally pinned shadow TSO (`0 < ts < i64::MAX`) | 0 |
 ///
 /// The provider reports the source after the statement got its read ts
 /// (`TxnContextProvider::read_ts_source`), with the TSO requests the statement issued
@@ -160,9 +247,11 @@ pub enum ReadTsSource {
     /// transaction's start ts, no TSO request. Admitted with the local clock bound, never
     /// with the start ts.
     TxnStart(u64),
-    /// AS OF / `tx_read_ts` / `tidb_read_staleness` / external ts: the schema at the ts; no
-    /// lease check.
+    /// AS OF / `tx_read_ts` / `tidb_read_staleness`: the schema at the ts; no lease check.
     Stale(u64),
     /// `tidb_snapshot`: the schema at the ts; no lease check.
     Snapshot(u64),
+    /// Externally supplied pinned read timestamp (`0 < ts < i64::MAX as u64`, `N11 §4.4`):
+    /// zero PD TSO requests, bypasses `MaxTS` and `tidb_low_resolution_tso`.
+    External(u64),
 }

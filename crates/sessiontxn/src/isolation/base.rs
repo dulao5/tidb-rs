@@ -25,7 +25,8 @@ use tidb_sessionctx::variable::tidb_vars::EnableMDL;
 
 use super::readcommitted::RcState;
 use crate::sctx::{
-    InfoSchemaRef, PlanInfo, ReadTsSource, SessionCtx, StmtInfo, TsFuture, TxnTsFuture,
+    ExternalReadTs, InfoSchemaRef, PlanInfo, ReadTsSource, SessionCtx, StmtInfo, TsFuture,
+    TxnTsFuture,
 };
 use crate::{
     EnterNewTxnType, StmtErrorAction, StmtErrorHandlePoint, TxnContextProvider, error_action,
@@ -82,6 +83,10 @@ pub struct BaseTxnContextProvider {
     pub(crate) const_start_ts: u64,
     /// The TSO requests of the current statement (N11 §4.4), reset by `OnStmtStart`.
     pub(crate) stmt_tso_requests: u32,
+    /// Set during the current statement when `ExternalReadTs::ZeroNonKv` observed a plan
+    /// (or read-TS request) that requires KV access and therefore must fall back to a
+    /// local fresh snapshot instead of skipping warmup. Reset by `OnStmtStart`.
+    pub(crate) zero_ts_kv_fallback: bool,
 }
 
 impl BaseTxnContextProvider {
@@ -97,7 +102,23 @@ impl BaseTxnContextProvider {
             enter_new_txn_type: EnterNewTxnType::EnterNewTxnDefault,
             const_start_ts: 0,
             stmt_tso_requests: 0,
+            zero_ts_kv_fallback: false,
         }
+    }
+
+    /// Returns the pinned external read timestamp if the current statement is pinned to a
+    /// primary-supplied snapshot (`0 < ts < i64::MAX`).
+    // glue: shadow-read external read-TS override (no Go counterpart)
+    pub(crate) fn pinned_external_ts(&self, sctx: &dyn SessionCtx) -> Option<u64> {
+        sctx.external_read_ts().and_then(ExternalReadTs::pinned_ts)
+    }
+
+    /// Returns true when the current statement is in `ZeroNonKv` mode and has not yet
+    /// fallen back to a local KV snapshot.
+    // glue: shadow-read zero-TS non-KV guard (no Go counterpart)
+    pub(crate) fn should_skip_warmup_for_zero_non_kv(&self, sctx: &dyn SessionCtx) -> bool {
+        matches!(sctx.external_read_ts(), Some(ExternalReadTs::ZeroNonKv))
+            && !self.zero_ts_kv_fallback
     }
 
     /// OnInitialize is the hook that should be called when enter a new txn with this
@@ -137,7 +158,9 @@ impl BaseTxnContextProvider {
         }
 
         self.enter_new_txn_type = tp;
-        let is = sctx.get_domain_info_schema();
+        let is = sctx
+            .external_info_schema()
+            .unwrap_or_else(|| sctx.get_domain_info_schema());
         self.info_schema = Some(is.clone());
         let vars = sctx.get_session_vars_mut();
         let mut txn_ctx = TransactionContext::default();
@@ -209,7 +232,18 @@ impl BaseTxnContextProvider {
     /// GetStmtReadTS returns the read timestamp used by select statement (not for select ... for update)
     // go: baseTxnContextProvider.GetStmtReadTS L1
     pub async fn get_stmt_read_ts_base(&mut self, sctx: &mut dyn SessionCtx) -> Result<u64, Error> {
+        if matches!(sctx.external_read_ts(), Some(ExternalReadTs::ZeroNonKv)) {
+            self.zero_ts_kv_fallback = true;
+            sctx.note_zero_ts_kv_plan();
+        }
         self.activate_txn_base(sctx).await?;
+
+        if let Some(ext_ts) = self.pinned_external_ts(sctx) {
+            return match self.kind {
+                Kind::PessimisticRC(_) => self.rc_get_stmt_ts(sctx).await,
+                _ => Ok(ext_ts),
+            };
+        }
 
         let snapshot_ts = sctx.get_session_vars().snapshot_ts;
         if snapshot_ts != 0 {
@@ -230,7 +264,21 @@ impl BaseTxnContextProvider {
         &mut self,
         sctx: &mut dyn SessionCtx,
     ) -> Result<u64, Error> {
+        if matches!(sctx.external_read_ts(), Some(ExternalReadTs::ZeroNonKv)) {
+            self.zero_ts_kv_fallback = true;
+            sctx.note_zero_ts_kv_plan();
+        }
         self.activate_txn_base(sctx).await?;
+
+        if let Some(ext_ts) = self.pinned_external_ts(sctx) {
+            return match self.kind {
+                Kind::PessimisticRC(_) => self.rc_get_stmt_ts(sctx).await,
+                Kind::Optimistic { .. } | Kind::PessimisticSerializable => Ok(ext_ts),
+                // The RR for-update ts is the write path: writes and locking reads in a
+                // transaction are rejected (N11 D8, 1792), by the session first.
+                Kind::PessimisticRR { .. } => Err(err_read_only_txn()),
+            };
+        }
 
         let snapshot_ts = sctx.get_session_vars().snapshot_ts;
         if snapshot_ts != 0 {
@@ -396,6 +444,10 @@ impl BaseTxnContextProvider {
             return Ok(());
         }
 
+        if let Some(ext_ts) = self.pinned_external_ts(sctx) {
+            return self.replace_txn_ts_future(sctx, TxnTsFuture::Constant(ext_ts));
+        }
+
         let snapshot_ts = sctx.get_session_vars().snapshot_ts;
         if snapshot_ts != 0 {
             return self.replace_txn_ts_future(sctx, TxnTsFuture::Constant(snapshot_ts));
@@ -412,6 +464,10 @@ impl BaseTxnContextProvider {
     fn prepare_txn_with_oracle_ts(&mut self, sctx: &mut dyn SessionCtx) -> Result<(), Error> {
         if self.is_txn_prepared {
             return Ok(());
+        }
+
+        if let Some(ext_ts) = self.pinned_external_ts(sctx) {
+            return self.replace_txn_ts_future(sctx, TxnTsFuture::Constant(ext_ts));
         }
 
         let scope = sctx.get_session_vars().state.txn_ctx.txn_scope.clone();
@@ -472,8 +528,12 @@ impl BaseTxnContextProvider {
     /// AdviseWarmup provides warmup for inner state
     // go: baseTxnContextProvider.AdviseWarmup L1
     pub fn advise_warmup_base(&mut self, sctx: &mut dyn SessionCtx) -> Result<(), Error> {
-        if self.is_txn_prepared || self.is_begin_stmt_with_stale_read(sctx) {
-            // When executing `START TRANSACTION READ ONLY AS OF ...` no need to warmUp
+        if self.is_txn_prepared
+            || self.is_begin_stmt_with_stale_read(sctx)
+            || self.should_skip_warmup_for_zero_non_kv(sctx)
+        {
+            // When executing `START TRANSACTION READ ONLY AS OF ...` or a non-KV plan under
+            // external `ZeroNonKv` mode, no need to warmUp a PD TSO.
             return Ok(());
         }
         self.prepare_txn(sctx)
@@ -573,11 +633,14 @@ impl BaseTxnContextProvider {
         txn.set_option(tidb_kv::option::SessionID, Box::new(conn_id));
     }
 
-    /// Where the statement's read ts came from (N11 §4.4): `tidb_snapshot`, the point-get
-    /// MaxTS, a TSO the statement requested (regular or low-resolution), or else the
-    /// transaction's start ts.
+    /// Where the statement's read ts came from (N11 §4.4): pinned external read TS,
+    /// `tidb_snapshot`, the point-get MaxTS, a TSO the statement requested (regular or
+    /// low-resolution), or else the transaction's start ts.
     // glue: N11 §4.4 ReadTsSource (no Go counterpart)
     pub fn read_ts_source_base(&self, sctx: &dyn SessionCtx) -> ReadTsSource {
+        if let Some(ext_ts) = self.pinned_external_ts(sctx) {
+            return ReadTsSource::External(ext_ts);
+        }
         let vars = sctx.get_session_vars();
         if vars.snapshot_ts != 0 {
             return ReadTsSource::Snapshot(vars.snapshot_ts);
@@ -633,7 +696,12 @@ pub(crate) fn can_reuse_txn_when_explicit_begin(sctx: &dyn SessionCtx) -> bool {
     // transaction, we should always create a new transaction. If the variable
     // `tidb_snapshot` is set, we should always create a new transaction because the current
     // txn may be initialized with snapshot ts.
-    !txn_ctx.is_staleness && vars.snapshot_ts == 0
+    !txn_ctx.is_staleness
+        && vars.snapshot_ts == 0
+        && sctx
+            .external_read_ts()
+            .and_then(ExternalReadTs::pinned_ts)
+            .is_none()
 }
 
 /// newOracleFuture creates new future according to the scope and the session context
@@ -661,6 +729,12 @@ impl TxnContextProvider for BaseTxnContextProvider {
         sctx: &mut dyn SessionCtx,
         plan: Option<&dyn PlanInfo>,
     ) -> Result<(), Error> {
+        if matches!(sctx.external_read_ts(), Some(ExternalReadTs::ZeroNonKv))
+            && plan.is_some_and(|p| p.reads_kv())
+        {
+            self.zero_ts_kv_fallback = true;
+            sctx.note_zero_ts_kv_plan();
+        }
         match self.kind {
             Kind::Optimistic { .. } => self.optimistic_advise_optimize_with_plan(sctx, plan),
             Kind::PessimisticRR { .. } => self.rr_advise_optimize_with_plan(sctx, plan),
@@ -670,8 +744,9 @@ impl TxnContextProvider for BaseTxnContextProvider {
     }
 
     // glue: dispatch (baseTxnContextProvider.GetTxnInfoSchema)
-    fn get_txn_info_schema(&mut self, _sctx: &mut dyn SessionCtx) -> Option<InfoSchemaRef> {
-        self.get_txn_info_schema_base()
+    fn get_txn_info_schema(&mut self, sctx: &mut dyn SessionCtx) -> Option<InfoSchemaRef> {
+        sctx.external_info_schema()
+            .or_else(|| self.get_txn_info_schema_base())
     }
 
     // glue: dispatch (baseTxnContextProvider.GetTxnScope)
@@ -728,6 +803,7 @@ impl TxnContextProvider for BaseTxnContextProvider {
         node: Option<&dyn StmtInfo>,
     ) -> Result<(), Error> {
         self.stmt_tso_requests = 0;
+        self.zero_ts_kv_fallback = false;
         match self.kind {
             Kind::PessimisticRR { .. } => self.rr_on_stmt_start(),
             Kind::PessimisticRC(_) => self.rc_on_stmt_start(sctx, node),

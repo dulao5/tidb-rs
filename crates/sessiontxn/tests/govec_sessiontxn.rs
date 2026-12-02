@@ -81,6 +81,7 @@ fn read_ts(cfg: &Value, steps: &[Value]) -> Value {
                     ReadTsSource::TxnStart(_) => "TxnStart",
                     ReadTsSource::Stale(_) => "Stale",
                     ReadTsSource::Snapshot(_) => "Snapshot",
+                    ReadTsSource::External(_) => "External",
                 };
                 out.push(json!([src, pr.stmt_tso_requests()]));
                 if !s.vars.in_txn() {

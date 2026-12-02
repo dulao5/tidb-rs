@@ -24,7 +24,7 @@ use tidb_sessiontxn::isolation::{
     BaseTxnContextProvider, new_pessimistic_rc_txn_context_provider,
     new_pessimistic_rr_txn_context_provider, new_pessimistic_serializable_txn_context_provider,
 };
-use tidb_sessiontxn::sctx::{InfoSchemaRef, PlanInfo};
+use tidb_sessiontxn::sctx::{InfoSchemaRef, PlanInfo, ReadTsSource, SessionCtx as _};
 use tidb_sessiontxn::staleread::new_staleness_txn_context_provider;
 use tidb_sessiontxn::{
     EnterNewTxnRequest, EnterNewTxnType, StmtErrorAction, StmtErrorHandlePoint, TxnContextProvider,
@@ -117,7 +117,8 @@ impl TxnManager {
             return p.get_txn_info_schema(sctx);
         }
 
-        Some(sctx.get_domain_info_schema())
+        sctx.external_info_schema()
+            .or_else(|| Some(sctx.get_domain_info_schema()))
     }
 
     // go: txnManager.GetStmtReadTS L1
@@ -470,5 +471,19 @@ impl TxnManager {
     // glue: VS1 plan §4.6 (checkpoint)
     pub fn is_idle(&self) -> bool {
         self.ctx_provider.is_none() && self.stmt_node.is_none()
+    }
+
+    /// Where the current statement's read timestamp came from (N11 §4.4).
+    // glue: N11 §4.4 ReadTsSource (no Go counterpart)
+    pub fn read_ts_source(&self, sctx: &SessCtx) -> Option<ReadTsSource> {
+        self.ctx_provider.as_ref().map(|p| p.read_ts_source(sctx))
+    }
+
+    /// Number of TSO requests issued by the current statement (N11 §4.4).
+    // glue: N11 §4.4 TSO request count (no Go counterpart)
+    pub fn stmt_tso_requests(&self) -> u32 {
+        self.ctx_provider
+            .as_ref()
+            .map_or(0, |p| p.stmt_tso_requests())
     }
 }

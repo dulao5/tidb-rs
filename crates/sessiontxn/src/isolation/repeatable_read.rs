@@ -86,7 +86,10 @@ impl BaseTxnContextProvider {
         sctx: &mut dyn SessionCtx,
         val: Option<&dyn PlanInfo>,
     ) -> Result<(), Error> {
-        if self.is_tidb_snapshot_enabled(sctx) || self.is_begin_stmt_with_stale_read(sctx) {
+        if self.pinned_external_ts(sctx).is_some()
+            || self.is_tidb_snapshot_enabled(sctx)
+            || self.is_begin_stmt_with_stale_read(sctx)
+        {
             return Ok(());
         }
 

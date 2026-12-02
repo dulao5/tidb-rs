@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use tidb_base::Error;
 
 use super::base::{BaseTxnContextProvider, Kind};
-use crate::sctx::{PlanInfo, PlanKind, SessionCtx};
+use crate::sctx::{ExternalReadTs, PlanInfo, PlanKind, SessionCtx};
 
 /// OptimisticTxnContextProvider provides txn context for optimistic transaction (the
 /// [`Kind::Optimistic`] provider).
@@ -41,6 +41,10 @@ impl BaseTxnContextProvider {
                 optimize_with_max_ts: true,
             } = self.kind
             {
+                if matches!(sctx.external_read_ts(), Some(ExternalReadTs::ZeroNonKv)) {
+                    self.zero_ts_kv_fallback = true;
+                    sctx.note_zero_ts_kv_plan();
+                }
                 return Ok(u64::MAX);
             }
             self.get_stmt_read_ts_base(sctx).await
@@ -79,6 +83,7 @@ impl BaseTxnContextProvider {
             }
         );
         if optimize_with_max_ts
+            || self.pinned_external_ts(sctx).is_some()
             || self.is_tidb_snapshot_enabled(sctx)
             || self.is_begin_stmt_with_stale_read(sctx)
         {

@@ -502,6 +502,43 @@ impl Domain {
         &self.schema_validator
     }
 
+    /// Returns the TSO watermark of the latest successful schema sync (falling back to the latest
+    /// `InfoCache` diff commit timestamp when `SchemaValidator` has not been driven yet).
+    // glue: synced schema TSO watermark for external read-ts schema-lag detection
+    pub fn synced_ts(&self) -> u64 {
+        let v = self.schema_validator.synced_ts();
+        if v != 0 {
+            v
+        } else {
+            self.info_cache.latest_schema_ts()
+        }
+    }
+
+    /// Resolves an in-memory [`InfoSchemaV2`] for an externally supplied pinned `ts` without
+    /// querying TiKV metadata (`specs/tiproxy-shadow-reads/brief.md` §3.2 #2(a)).
+    // glue: O(1) in-memory external-ts schema drift resolution
+    pub fn resolve_schema_for_external_ts(
+        &self,
+        ts: u64,
+    ) -> tidb_infoschema::cache::ExternalTsSchema {
+        self.info_cache.resolve_for_external_ts(ts)
+    }
+
+    /// Runs at most one bounded singleflight schema reload (capped by `timeout`) when
+    /// `external_ts > self.synced_ts()`, returning the updated `synced_ts` watermark.
+    ///
+    /// If `timeout.is_zero()` or `self.synced_ts() >= external_ts`, returns immediately with zero
+    /// waiting or TiKV/PD traffic (`specs/tiproxy-shadow-reads/brief.md` §3.2 #2(b)).
+    // glue: bounded singleflight schema reload for external read-ts schema lag
+    pub async fn wait_or_reload_for_external_ts(&self, external_ts: u64, timeout: Duration) -> u64 {
+        let cur = self.synced_ts();
+        if cur >= external_ts || timeout.is_zero() {
+            return cur;
+        }
+        let _ = tokio::time::timeout(timeout, self.reload()).await;
+        self.synced_ts()
+    }
+
     /// Returns this domain's shared [`UpgradeGuard`] (D06.5 Part 2d L1–L4 protection).
     // glue: D06.5 Part 2d UpgradeGuard accessor
     pub fn upgrade_guard(&self) -> &Arc<UpgradeGuard> {
