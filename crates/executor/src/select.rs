@@ -637,7 +637,9 @@ pub fn reset_context_of_stmt(
     sc.use_dynamic_prune_mode = vars.is_dynamic_partition_prune_enabled();
 
     sc.stats_load_timeout = std::time::Duration::ZERO;
-    // sc.StatsLoad.NeededItems / ResultCh: the sync stats load (D11.2).
+    sc.stats_load_needed_items.clear();
+    sc.stats_load_result_ch.clear();
+    sc.stats_load_start_time = None;
 
     sc.sysdate_is_now = vars.sysdate_is_now;
 

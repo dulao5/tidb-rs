@@ -2011,6 +2011,10 @@ fn domain_stats_loops_cold_lite_syncload_and_incremental_idx_ver_both_layouts() 
         ctrl.block_on(async {
             domain.close().await;
         });
+        assert!(
+            !domain.stats_updating(),
+            "layout={layout:?}: Domain::close must reset stats_updating to false"
+        );
         ctrl.shutdown_timeout(Duration::from_secs(2));
     }
 }

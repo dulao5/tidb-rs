@@ -1951,6 +1951,7 @@ impl Domain {
             }
         }
         // Close the stats handle after workers and loops exit (Go `domain.go:1316-1318`).
+        self.set_stats_updating(false);
         if let Some(h) = self.stats_handle() {
             h.close();
         }

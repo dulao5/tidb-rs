@@ -170,3 +170,57 @@ fn govec_resetstmt() {
     }
     assert_eq!(n as u64, header["records"].as_u64().unwrap());
 }
+
+#[test]
+fn reset_context_of_stmt_clears_stats_load_state_on_in_place_reuse() {
+    use std::time::{Duration, Instant};
+    use tidb_model::{StatsLoadItem, TableItemID};
+    use tidb_sessionctx::stmtctx::StatsLoadWaiter;
+
+    let store = Arc::new(MockTestStore);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        Box::new(Defaults),
+        Arc::clone(&store) as Arc<dyn Storage>,
+        store,
+    );
+    // Simulate Statement 1 populating StatsLoad state during CollectPredicateColumnsPoint and
+    // aborting before SyncWaitStatsLoadPoint can drain it (outside an explicit transaction so
+    // `init_statement_context()` reuses the StatementContext allocation in-place).
+    {
+        let sc = s.vars_mut().stmt_ctx_mut();
+        sc.stats_load_timeout = Duration::from_millis(100);
+        sc.stats_load_start_time = Some(Instant::now());
+        sc.stats_load_needed_items.push(StatsLoadItem {
+            table_item_id: TableItemID {
+                table_id: 42,
+                id: 1,
+                is_index: false,
+                is_sync_load_failed: false,
+            },
+            full_load: true,
+        });
+        sc.stats_load_result_ch
+            .push(StatsLoadWaiter::with_group_deadline(
+                Instant::now() + Duration::from_secs(5),
+            ));
+    }
+
+    let sql = "SELECT 1";
+    reset_context_of_stmt(s.core_mut(), &parse(sql), sql).unwrap();
+
+    let sc = s.vars().stmt_ctx();
+    assert_eq!(sc.stats_load_timeout, Duration::ZERO);
+    assert!(
+        sc.stats_load_needed_items.is_empty(),
+        "reset_context_of_stmt must clear leftover stats_load_needed_items"
+    );
+    assert!(
+        sc.stats_load_result_ch.is_empty(),
+        "reset_context_of_stmt must clear leftover stats_load_result_ch"
+    );
+    assert!(
+        sc.stats_load_start_time.is_none(),
+        "reset_context_of_stmt must clear leftover stats_load_start_time"
+    );
+}

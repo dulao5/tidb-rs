@@ -29,7 +29,7 @@ Go 范围：`pkg/statistics/asyncload/`、`pkg/statistics/handle/`（不含只�
 
 ### 1.2 第 2 部分（VS2-06b）与边界
 
-覆盖 VS2 `functions.tsv` 中 `VS2-06b` 的全部 **31 个待移植函数 + 1 个不移植标注**（`CollectPredicateColumnsPoint.expandStatsNeededColumnsForStaticPruning` 标 `EXC.B1`，合计 1,017 行 Go 函数体，跨 D11.2 15 个、D09.13 8+1 个、D06.5 8 个）：
+覆盖 VS2 `functions.tsv` 中 `VS2-06b` 的全部 **32 个待移植函数 + 1 个不移植标注**（`CollectPredicateColumnsPoint.expandStatsNeededColumnsForStaticPruning` 标 `EXC.B1`，合计 1,097 行 Go 函数体，跨 D11.2 16 个、D09.13 8+1 个、D06.5 8 个）：
 
 | Go 文件 | Rust 文件 | 内容 |
 |---|---|---|

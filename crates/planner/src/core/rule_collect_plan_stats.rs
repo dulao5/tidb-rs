@@ -66,7 +66,7 @@ impl LogicalOptRule for CollectPredicateColumnsPoint {
         let mut tbl_id2_tbl_info: HashMap<i64, Arc<TableInfo>> = HashMap::new();
         if let Some(is) = &ctx.domain_info_schema {
             for &physical_tbl_id in &visited_phys_tbl_ids {
-                if let Ok(Some(tbl_info)) = is.table_by_id(physical_tbl_id) {
+                if let Some(tbl_info) = is.table_by_id(physical_tbl_id)? {
                     tbl_id2_tbl_info.insert(physical_tbl_id, tbl_info);
                 }
             }
