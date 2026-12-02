@@ -202,7 +202,7 @@ tidb-server = { path = "crates/server" }
 # `MaxTS`/`SafeTsCache`/`BatchCommands` failpoints (`client-rust#54`), `ScanLockRequest`
 # `apply_shard` end-key OOM fix (`client-rust#55`), and optimistic prewrite early
 # `WriteConflict` on larger-TS locks (`client-rust#56`, merged).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "a4c98c6777a43e121c431e5603ae4dcfac997be3", default-features = false, features = ["client-go-metrics"] }
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "f05a01306034945bb502bbb3019b637de856ec24", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
