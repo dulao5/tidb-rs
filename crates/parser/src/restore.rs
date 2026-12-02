@@ -758,8 +758,31 @@ impl Stmt {
             Stmt::Show(s) => s.restore(out),
             Stmt::Execute(e) => e.restore(out),
             Stmt::Kill(k) => k.restore(out),
+            Stmt::Explain(e) => e.restore(out),
             Stmt::Unported(n) => Err(format!("unported stmt {}", n.kind)),
         }
+    }
+}
+
+impl ExplainStmt {
+    fn restore(&self, out: &mut String) -> R {
+        if let Stmt::Show(show_stmt) = &self.stmt {
+            out.push_str("DESC ");
+            if let Some(table) = &show_stmt.table {
+                table.restore(out)?;
+            }
+            return Ok(());
+        }
+        out.push_str("EXPLAIN ");
+        if self.analyze {
+            out.push_str("ANALYZE ");
+        }
+        if !self.analyze || self.format.to_lowercase() != "row" {
+            out.push_str("FORMAT = ");
+            string(out, &self.format);
+            out.push(' ');
+        }
+        self.stmt.restore(out)
     }
 }
 

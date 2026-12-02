@@ -1,32 +1,58 @@
 //! go-file: pkg/planner/core/common_plans.go
 //!
-//! So far the two point-get helpers of VS1-19 (the point get arm with VS1-11) and the
-//! `Execute` plan of a prepared statement's execution (D13.1); the other common plans (SET,
-//! SIMPLE, EXPLAIN, ...) come with their blocks.
+//! Common non-relational plans (`Simple`, `Execute`, `Explain`) and the point-get autocommit
+//! helpers of `pkg/planner/core/common_plans.go` (block D10.1).
 
+#![allow(non_upper_case_globals)]
+
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_expression::{Schema, new_schema};
+use tidb_base::blocked::blocked;
+use tidb_base::errors;
+use tidb_base::gofmt::Arg;
+use tidb_base::gostd::json::append_string_opts;
+use tidb_base::gostd::strconv::format_float;
+use tidb_base::mysql::{MaxBlobWidth, TypeBlob, TypeString, TypeVarchar, UnsignedFlag};
+use tidb_base::texttree::pretty_identifier;
+use tidb_execdetails::execdetails::RuntimeStatsColl;
+use tidb_expression::{Column, Schema, new_schema};
+use tidb_infoschema::metadef::InformationSchemaName;
 use tidb_infoschema::tables::find_primary_index;
 use tidb_model::TableCacheStatusDisable;
 use tidb_parser::ast::{self, KillStmt};
+use tidb_parser::model::CIStr;
 use tidb_sessionctx::variable::session::SessionVars;
-
 use tidb_types::datum::Datum;
-use tidb_types::field_name::NameSlice;
+use tidb_types::etc::FieldType;
+use tidb_types::explain_format::{
+    ExplainFormatBinary, ExplainFormatBrief, ExplainFormatCostTrace, ExplainFormatDOT,
+    ExplainFormatHint, ExplainFormatPlanCache, ExplainFormatROW, ExplainFormatTiDBJSON,
+    ExplainFormatTraditional, ExplainFormatTrueCardCost, ExplainFormatVerbose,
+};
+use tidb_types::field_name::{FieldName, NameSlice};
+use tidb_types::field_type::default_charset_for_type;
 
 use crate::PhysicalPlanRef;
 use crate::base::{PhysicalKind, PhysicalPlan};
+use crate::core::explain::{index_scan_operator_info, table_scan_operator_info};
+use crate::core::flat_plan::{FlatOperator, FlatPhysicalPlan, FlatPlanTree, flatten_physical_plan};
 use crate::core::physical_plans::{
-    PhysicalIndexReader, PhysicalIndexScan, PhysicalProjection, PhysicalTableReader,
-    PhysicalTableScan,
+    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalProjection,
+    PhysicalTableReader, PhysicalTableScan,
 };
 use crate::core::plan_cache_utils::PlanCacheStmtRef;
+use crate::core::plan_cost_ver2::get_plan_cost;
 use crate::core::point_get_plan::PointGetPlan;
 use crate::core::resolve::ContextRef;
 use crate::physicalop::{BasePhysicalPlan, new_base_physical_plan};
 use crate::planctx::PlanCtx;
+use crate::property::RootTaskType;
+use crate::util::optimizetrace::new_default_plan_cost_option;
+
+/// Cost model version 2 constant (Go `modelVer2 = 2`).
+const MODEL_VER2: i64 = 2;
 
 /// Lowered fields of `ast.KillStmt` carried by [`Simple`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +73,7 @@ pub enum SimpleStmt {
 }
 
 /// `plannercore.Simple`: non-relational utility statement plan (e.g. `KILL`).
-// go: plannercore.Simple L2 (covers KILL; USE/BEGIN/COMMIT/ROLLBACK/SET remain on their paths)
+// glue: Go plannercore.Simple struct (covers KILL; USE/BEGIN/COMMIT/ROLLBACK/SET remain on their paths)
 #[derive(Clone)]
 pub struct Simple {
     pub base: BasePhysicalPlan,
@@ -62,7 +88,7 @@ pub struct Simple {
 
 impl Simple {
     /// Constructs a [`Simple`] plan from an `ast::KillStmt`.
-    // go: PlanBuilder.buildSimple / Simple L2
+    // glue: Go PlanBuilder.buildSimple / Simple constructor for KILL
     pub fn from_kill(ctx: &PlanCtx<'_>, raw: &KillStmt) -> Simple {
         let (expr_func_name, expr_invalid) = match &raw.expr {
             None => (None, false),
@@ -91,7 +117,7 @@ impl Simple {
 impl PhysicalPlan for Simple {
     crate::physical_plan_boilerplate!(Simple);
 
-    // go: baseimpl.Plan.Schema L1
+    // glue: baseimpl.Plan.Schema
     fn schema(&self) -> &Schema {
         &self.schema
     }
@@ -101,17 +127,17 @@ impl PhysicalPlan for Simple {
         self.schema = schema;
     }
 
-    // go: baseimpl.Plan.OutputNames L1
+    // glue: baseimpl.Plan.OutputNames
     fn output_names(&self) -> NameSlice {
         self.output_names.clone()
     }
 
-    // go: baseimpl.Plan.SetOutputNames L1
+    // glue: baseimpl.Plan.SetOutputNames
     fn set_output_names(&mut self, names: NameSlice) {
         self.output_names = names;
     }
 
-    // go: BasePhysicalPlan.Clone L1
+    // glue: BasePhysicalPlan.Clone
     fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
         Ok(Arc::new(self.clone()))
     }
@@ -132,6 +158,813 @@ pub struct Execute {
     pub prep_stmt: PlanCacheStmtRef,
     pub plan: Option<PhysicalPlanRef>,
     pub output_names: NameSlice,
+}
+
+/// ExplainInfoForEncode store explain info for JSON encode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExplainInfoForEncode {
+    pub id: String,
+    pub est_rows: String,
+    pub act_rows: String,
+    pub task_type: String,
+    pub access_object: String,
+    pub execute_info: String,
+    pub operator_info: String,
+    pub est_cost: String,
+    pub cost_formula: String,
+    pub memory_info: String,
+    pub disk_info: String,
+    pub total_memory_consumed: String,
+    pub sub_operators: Vec<ExplainInfoForEncode>,
+}
+
+/// Write a single `ExplainInfoForEncode` object indented to `depth` levels of 4 spaces,
+/// matching Go's `json.Encoder` with `SetEscapeHTML(false)` and `SetIndent("", "    ")`.
+// glue: helper for JSONToString
+fn write_explain_json_obj(out: &mut String, obj: &ExplainInfoForEncode, depth: usize) {
+    let write_indent = |buf: &mut String, d: usize| {
+        for _ in 0..d {
+            buf.push_str("    ");
+        }
+    };
+    let mut first = true;
+    let mut push_str_field = |buf: &mut String, key: &str, val: &str, omitempty: bool| {
+        if omitempty && val.is_empty() {
+            return;
+        }
+        if !first {
+            buf.push_str(",\n");
+        }
+        first = false;
+        write_indent(buf, depth + 1);
+        buf.push('"');
+        buf.push_str(key);
+        buf.push_str("\": ");
+        append_string_opts(buf, val, false);
+    };
+
+    out.push_str("{\n");
+    push_str_field(out, "id", &obj.id, false);
+    push_str_field(out, "estRows", &obj.est_rows, false);
+    push_str_field(out, "actRows", &obj.act_rows, true);
+    push_str_field(out, "taskType", &obj.task_type, false);
+    push_str_field(out, "accessObject", &obj.access_object, true);
+    push_str_field(out, "executeInfo", &obj.execute_info, true);
+    push_str_field(out, "operatorInfo", &obj.operator_info, true);
+    push_str_field(out, "estCost", &obj.est_cost, true);
+    push_str_field(out, "costFormula", &obj.cost_formula, true);
+    push_str_field(out, "memoryInfo", &obj.memory_info, true);
+    push_str_field(out, "diskInfo", &obj.disk_info, true);
+    push_str_field(out, "totalMemoryConsumed", &obj.total_memory_consumed, true);
+    if !obj.sub_operators.is_empty() {
+        if !first {
+            out.push_str(",\n");
+        }
+        write_indent(out, depth + 1);
+        out.push_str("\"subOperators\": [\n");
+        for (i, sub) in obj.sub_operators.iter().enumerate() {
+            if i > 0 {
+                out.push_str(",\n");
+            }
+            write_indent(out, depth + 2);
+            write_explain_json_obj(out, sub, depth + 2);
+        }
+        out.push('\n');
+        write_indent(out, depth + 1);
+        out.push(']');
+    }
+    out.push('\n');
+    write_indent(out, depth);
+    out.push('}');
+}
+
+/// JSONToString convert json to string.
+// go: JSONToString L1
+pub fn json_to_string(j: Option<&[ExplainInfoForEncode]>) -> Result<String, Error> {
+    let Some(items) = j else {
+        return Ok("null\n".to_owned());
+    };
+    if items.is_empty() {
+        return Ok("[]\n".to_owned());
+    }
+    let mut out = String::new();
+    out.push_str("[\n");
+    for (i, obj) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str("    ");
+        write_explain_json_obj(&mut out, obj, 1);
+    }
+    out.push_str("\n]\n");
+    Ok(out)
+}
+
+/// Helper matching Go `buildColumnWithName` (`pkg/planner/core/planbuilder.go:3603`) for EXPLAIN
+/// schema columns.
+// glue: helper matching buildColumnWithName for Explain.prepareSchema
+fn build_explain_column_with_name(
+    table_name: &str,
+    name: &str,
+    tp: u8,
+    size: isize,
+) -> (Arc<Column>, Arc<FieldName>) {
+    let (mut cs, mut cl) = default_charset_for_type(tp);
+    let mut flag = UnsignedFlag;
+    if tp == TypeVarchar || tp == TypeBlob {
+        cs = "utf8mb4";
+        cl = "utf8mb4_bin";
+        flag = 0;
+    }
+    let mut field_type = FieldType::default();
+    field_type.set_type(tp);
+    field_type.set_charset(cs);
+    field_type.set_collate(cl);
+    field_type.set_flen(size);
+    field_type.set_flag(flag);
+    let col = Arc::new(Column {
+        ret_type: Arc::new(field_type),
+        ..Default::default()
+    });
+    let field_name = Arc::new(FieldName {
+        db_name: InformationSchemaName.clone(),
+        tbl_name: CIStr::new(table_name),
+        col_name: CIStr::new(name),
+        ..Default::default()
+    });
+    (col, field_name)
+}
+
+/// Explain represents an explain plan.
+#[derive(Clone, Default)]
+pub struct Explain {
+    /// Embedded base plan: `tp == ""` and `id == 0` (matching Go, where `Explain` does not call
+    /// `NewBasePlan`, so `FlatPhysicalPlan.flattenSingle` skips it).
+    pub base: BasePhysicalPlan,
+    pub schema: Schema,
+    pub output_names: NameSlice,
+
+    pub target_plan: Option<PhysicalPlanRef>,
+    pub format: String,
+    pub analyze: bool,
+    pub runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
+
+    /// Optional pre-rendered rows (`None` before rendering, matching Go `Rows == nil`).
+    pub rows: Option<Vec<Vec<String>>>,
+    /// Pre-captured rows for `EXPLAIN FOR CONNECTION`.
+    pub explain_rows: Vec<Vec<String>>,
+}
+
+impl PhysicalPlan for Explain {
+    crate::physical_plan_boilerplate!(Explain);
+
+    // glue: baseSchemaProducer.Schema
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    // glue: baseSchemaProducer.SetSchema
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+
+    // glue: baseSchemaProducer.OutputNames
+    fn output_names(&self) -> NameSlice {
+        self.output_names.clone()
+    }
+
+    // glue: baseSchemaProducer.SetOutputNames
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.output_names = names;
+    }
+
+    // glue: BasePhysicalPlan.Clone
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// GetExplainRowsForPlan gets explain rows for plan.
+// go: GetExplainRowsForPlan L1 [M-CTX]
+pub fn get_explain_rows_for_plan(
+    ctx: &PlanCtx<'_>,
+    plan: Option<PhysicalPlanRef>,
+) -> Vec<Vec<String>> {
+    let explain = Explain {
+        target_plan: plan,
+        format: ExplainFormatROW.to_owned(),
+        analyze: false,
+        ..Default::default()
+    };
+    explain.render_result(ctx).unwrap_or_default()
+}
+
+impl Explain {
+    /// prepareSchema prepares explain's result schema.
+    // go: Explain.prepareSchema L1
+    pub fn prepare_schema(&mut self) -> Result<(), Error> {
+        let mut format = self.format.to_lowercase();
+        if format == ExplainFormatTraditional {
+            format = ExplainFormatROW.to_owned();
+            self.format = ExplainFormatROW.to_owned();
+        }
+        let has_runtime = self.analyze || self.runtime_stats_coll.is_some();
+        let field_names: &[&str] = match format.as_str() {
+            f if (f == ExplainFormatROW
+                || f == ExplainFormatBrief
+                || f == ExplainFormatPlanCache)
+                && !has_runtime =>
+            {
+                &["id", "estRows", "task", "access object", "operator info"]
+            }
+            ExplainFormatVerbose => {
+                if has_runtime {
+                    &[
+                        "id",
+                        "estRows",
+                        "estCost",
+                        "actRows",
+                        "task",
+                        "access object",
+                        "execution info",
+                        "operator info",
+                        "memory",
+                        "disk",
+                    ]
+                } else {
+                    &[
+                        "id",
+                        "estRows",
+                        "estCost",
+                        "task",
+                        "access object",
+                        "operator info",
+                    ]
+                }
+            }
+            ExplainFormatTrueCardCost => &[
+                "id",
+                "estRows",
+                "estCost",
+                "costFormula",
+                "actRows",
+                "task",
+                "access object",
+                "execution info",
+                "operator info",
+                "memory",
+                "disk",
+            ],
+            ExplainFormatCostTrace => {
+                if has_runtime {
+                    &[
+                        "id",
+                        "estRows",
+                        "estCost",
+                        "costFormula",
+                        "actRows",
+                        "task",
+                        "access object",
+                        "execution info",
+                        "operator info",
+                        "memory",
+                        "disk",
+                    ]
+                } else {
+                    &[
+                        "id",
+                        "estRows",
+                        "estCost",
+                        "costFormula",
+                        "task",
+                        "access object",
+                        "operator info",
+                    ]
+                }
+            }
+            f if (f == ExplainFormatROW
+                || f == ExplainFormatBrief
+                || f == ExplainFormatPlanCache)
+                && has_runtime =>
+            {
+                &[
+                    "id",
+                    "estRows",
+                    "actRows",
+                    "task",
+                    "access object",
+                    "execution info",
+                    "operator info",
+                    "memory",
+                    "disk",
+                ]
+            }
+            ExplainFormatDOT => &["dot contents"],
+            ExplainFormatHint => &["hint"],
+            ExplainFormatBinary => &["binary plan"],
+            ExplainFormatTiDBJSON => &["TiDB_JSON"],
+            _ => {
+                return Err(errors::errorf(
+                    "explain format '%s' is not supported now",
+                    &[Arg::go_string(self.format.as_bytes().to_vec())],
+                ));
+            }
+        };
+
+        let mut cols = Vec::with_capacity(field_names.len());
+        let mut names = Vec::with_capacity(field_names.len());
+        for &field_name in field_names {
+            let (col, name) =
+                build_explain_column_with_name("", field_name, TypeString, MaxBlobWidth);
+            cols.push(col);
+            names.push(name);
+        }
+        self.set_schema(new_schema(cols));
+        self.output_names = names;
+        Ok(())
+    }
+
+    /// RenderResult renders the explain result as specified format.
+    ///
+    /// Takes `&self` and returns the rendered rows rather than mutating `self.rows`, keeping
+    /// shared plans immutable (N13 / CLAUDE.md rule 9).
+    // go: Explain.RenderResult L2 (returns rows without mutating shared Explain plan; EXPLAIN ANALYZE / hint / binary formats are boundary stubs)
+    pub fn render_result(&self, ctx: &PlanCtx<'_>) -> Result<Vec<Vec<String>>, Error> {
+        if self.analyze {
+            return Err(blocked("D12.12", "EXPLAIN ANALYZE"));
+        }
+        let Some(target_plan) = &self.target_plan else {
+            return Ok(Vec::new());
+        };
+        let mut rows = self.rows.clone().unwrap_or_default();
+        match self.format.to_lowercase().as_str() {
+            ExplainFormatROW
+            | ExplainFormatBrief
+            | ExplainFormatVerbose
+            | ExplainFormatTrueCardCost
+            | ExplainFormatCostTrace
+            | ExplainFormatPlanCache => {
+                if (self.rows.is_none() || self.analyze)
+                    && let Some(flat) = flatten_physical_plan(Some(target_plan), true)
+                {
+                    self.explain_flat_plan_in_row_format(ctx, &flat, &mut rows)?;
+                }
+            }
+            ExplainFormatDOT => {
+                self.prepare_dot_info(ctx, target_plan.as_ref(), &mut rows);
+            }
+            ExplainFormatHint => {
+                return Err(blocked(
+                    "D13.3",
+                    "EXPLAIN FORMAT='hint' (GenHintsFromFlatPlan)",
+                ));
+            }
+            ExplainFormatBinary => {
+                return Err(blocked(
+                    "D10.9",
+                    "EXPLAIN FORMAT='binary' (BinaryPlanStrFromFlatPlan)",
+                ));
+            }
+            ExplainFormatTiDBJSON => {
+                let encodes = match flatten_physical_plan(Some(target_plan), true) {
+                    Some(flat) => self.explain_flat_plan_in_json_format(ctx, &flat)?,
+                    None => None,
+                };
+                let str_s = json_to_string(encodes.as_deref())?;
+                rows.push(vec![str_s]);
+            }
+            _ => {
+                return Err(errors::errorf(
+                    "explain format '%s' is not supported now",
+                    &[Arg::go_string(self.format.as_bytes().to_vec())],
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
+    // go: Explain.explainFlatPlanInRowFormat L1 [M-CTX]
+    fn explain_flat_plan_in_row_format(
+        &self,
+        ctx: &PlanCtx<'_>,
+        flat: &FlatPhysicalPlan,
+        rows: &mut Vec<Vec<String>>,
+    ) -> Result<(), Error> {
+        if flat.main.0.is_empty() || flat.in_explain {
+            return Ok(());
+        }
+        for flat_op in &flat.main.0 {
+            self.explain_flat_op_in_row_format(ctx, flat_op, rows)?;
+        }
+        for cte in &flat.ctes {
+            for flat_op in &cte.0 {
+                self.explain_flat_op_in_row_format(ctx, flat_op, rows)?;
+            }
+        }
+        for sub_q in &flat.scalar_sub_queries {
+            for flat_op in &sub_q.0 {
+                self.explain_flat_op_in_row_format(ctx, flat_op, rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    // go: Explain.explainFlatPlanInJSONFormat L1 [M-CTX]
+    fn explain_flat_plan_in_json_format(
+        &self,
+        ctx: &PlanCtx<'_>,
+        flat: &FlatPhysicalPlan,
+    ) -> Result<Option<Vec<ExplainInfoForEncode>>, Error> {
+        if flat.main.0.is_empty() || flat.in_explain {
+            return Ok(None);
+        }
+        let mut encodes = Vec::new();
+        // flat.Main[0] must be the root node of tree
+        if let Some(root) =
+            self.explain_op_recursively_in_json_format(ctx, &flat.main.0[0], &flat.main)?
+        {
+            encodes.push(root);
+        }
+        for cte in &flat.ctes {
+            if let Some(node) = self.explain_op_recursively_in_json_format(ctx, &cte.0[0], cte)? {
+                encodes.push(node);
+            }
+        }
+        for sub_q in &flat.scalar_sub_queries {
+            if let Some(node) =
+                self.explain_op_recursively_in_json_format(ctx, &sub_q.0[0], sub_q)?
+            {
+                encodes.push(node);
+            }
+        }
+        Ok(Some(encodes))
+    }
+
+    // go: Explain.explainOpRecursivelyInJSONFormat L1 [M-CTX]
+    fn explain_op_recursively_in_json_format(
+        &self,
+        ctx: &PlanCtx<'_>,
+        flat_op: &FlatOperator,
+        flats: &FlatPlanTree,
+    ) -> Result<Option<ExplainInfoForEncode>, Error> {
+        let task_tp = if flat_op.is_root {
+            "root".to_owned()
+        } else {
+            format!("{}[{}]", flat_op.req_type.name(), flat_op.store_type.name())
+        };
+        let explain_id = format!(
+            "{}{}",
+            flat_op.origin.explain_id(Some(ctx.vars.stmt_ctx())),
+            flat_op.label.as_str()
+        );
+        let text_tree_explain_id = pretty_identifier(
+            &explain_id,
+            &flat_op.text_tree_indent,
+            flat_op.is_last_child,
+        );
+
+        let Some(mut cur) = self.prepare_operator_info_for_json_format(
+            ctx,
+            flat_op.origin.as_ref(),
+            &task_tp,
+            &text_tree_explain_id,
+            &explain_id,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        for &idx in &flat_op.children_idx {
+            if let Some(sub) =
+                self.explain_op_recursively_in_json_format(ctx, &flats.0[idx], flats)?
+            {
+                cur.sub_operators.push(sub);
+            }
+        }
+        Ok(Some(cur))
+    }
+
+    // go: Explain.explainFlatOpInRowFormat L1 [M-CTX]
+    fn explain_flat_op_in_row_format(
+        &self,
+        ctx: &PlanCtx<'_>,
+        flat_op: &FlatOperator,
+        rows: &mut Vec<Vec<String>>,
+    ) -> Result<(), Error> {
+        let task_tp = if flat_op.is_root {
+            "root".to_owned()
+        } else {
+            format!("{}[{}]", flat_op.req_type.name(), flat_op.store_type.name())
+        };
+        let explain_id = format!(
+            "{}{}",
+            flat_op.origin.explain_id(Some(ctx.vars.stmt_ctx())),
+            flat_op.label.as_str()
+        );
+        let text_tree_explain_id = pretty_identifier(
+            &explain_id,
+            &flat_op.text_tree_indent,
+            flat_op.is_last_child,
+        );
+        self.prepare_operator_info(
+            ctx,
+            flat_op.origin.as_ref(),
+            &task_tp,
+            &text_tree_explain_id,
+            rows,
+        )
+    }
+
+    /// prepareOperatorInfo generates the following information for every plan:
+    /// operator id, estimated rows, task type, access object and other operator info.
+    // go: Explain.prepareOperatorInfo L2 (non-ANALYZE only; EXPLAIN ANALYZE runtime stats come with D12.12)
+    fn prepare_operator_info(
+        &self,
+        ctx: &PlanCtx<'_>,
+        p: &dyn PhysicalPlan,
+        task_type: &str,
+        id: &str,
+        rows: &mut Vec<Vec<String>>,
+    ) -> Result<(), Error> {
+        if p.explain_id(Some(ctx.vars.stmt_ctx())) == "_0" {
+            return Ok(());
+        }
+
+        let (est_rows, est_cost, cost_formula, access_object, operator_info) =
+            self.get_operator_info(ctx, p, id)?;
+
+        if self.analyze || self.runtime_stats_coll.is_some() {
+            return Err(blocked("D12.12", "EXPLAIN ANALYZE runtime stats"));
+        }
+
+        let mut row = vec![id.to_owned(), est_rows];
+        let fmt = self.format.to_lowercase();
+        if fmt == ExplainFormatVerbose
+            || fmt == ExplainFormatTrueCardCost
+            || fmt == ExplainFormatCostTrace
+        {
+            row.push(est_cost);
+        }
+        if fmt == ExplainFormatCostTrace {
+            row.push(cost_formula);
+        }
+        row.push(task_type.to_owned());
+        row.push(access_object);
+        row.push(operator_info);
+        rows.push(row);
+        Ok(())
+    }
+
+    // go: Explain.prepareOperatorInfoForJSONFormat L2 (non-ANALYZE only; EXPLAIN ANALYZE runtime stats come with D12.12)
+    fn prepare_operator_info_for_json_format(
+        &self,
+        ctx: &PlanCtx<'_>,
+        p: &dyn PhysicalPlan,
+        task_type: &str,
+        id: &str,
+        explain_id: &str,
+    ) -> Result<Option<ExplainInfoForEncode>, Error> {
+        if p.explain_id(Some(ctx.vars.stmt_ctx())) == "_0" {
+            return Ok(None);
+        }
+
+        let (est_rows, _, _, access_object, operator_info) = self.get_operator_info(ctx, p, id)?;
+        if self.analyze || self.runtime_stats_coll.is_some() {
+            return Err(blocked("D12.12", "EXPLAIN ANALYZE runtime stats"));
+        }
+        Ok(Some(ExplainInfoForEncode {
+            id: explain_id.to_owned(),
+            est_rows,
+            task_type: task_type.to_owned(),
+            access_object,
+            operator_info,
+            ..Default::default()
+        }))
+    }
+
+    // go: Explain.getOperatorInfo L1 [M-CTX]
+    fn get_operator_info(
+        &self,
+        ctx: &PlanCtx<'_>,
+        p: &dyn PhysicalPlan,
+        id: &str,
+    ) -> Result<(String, String, String, String, String), Error> {
+        // For `explain for connection` statement, `e.ExplainRows` will be set.
+        for row in &self.explain_rows {
+            if row.len() < 5 {
+                panic!("should never happen");
+            }
+            if row[0] == id {
+                return Ok((
+                    row[1].clone(),
+                    "N/A".to_owned(),
+                    "N/A".to_owned(),
+                    row[3].clone(),
+                    row[4].clone(),
+                ));
+            }
+        }
+
+        let is_physical_plan = !matches!(p.kind(), PhysicalKind::Explain | PhysicalKind::Simple);
+        let mut est_rows = "N/A".to_owned();
+        let mut est_cost = "N/A".to_owned();
+        let mut cost_formula = "N/A".to_owned();
+        if is_physical_plan {
+            est_rows = format_float(p.get_est_row_count_for_display(), b'f', 2, 64);
+            let opt = new_default_plan_cost_option();
+            if ctx.vars.cost_model_version == MODEL_VER2 {
+                let cost_ver2 = p
+                    .get_plan_cost_ver2(ctx, RootTaskType, &opt)
+                    .unwrap_or_default();
+                est_cost = format_float(cost_ver2.get_cost(), b'f', 2, 64);
+                if let Some(trace) = cost_ver2.get_trace() {
+                    cost_formula = trace.get_formula().to_owned();
+                }
+            } else {
+                let plan_cost = get_plan_cost(ctx, p, RootTaskType, &opt).unwrap_or(0.0);
+                est_cost = format_float(plan_cost, b'f', 2, 64);
+            }
+        } else if let Some(si) = p.stats_info() {
+            est_rows = format_float(si.row_count, b'f', 2, 64);
+        }
+
+        let (access_object, operator_info) = match p.kind() {
+            // dataAccesser implementations
+            PhysicalKind::PointGet => {
+                let pg = p
+                    .as_any()
+                    .downcast_ref::<PointGetPlan>()
+                    .expect("PhysicalKind::PointGet must be PointGetPlan");
+                (
+                    pg.access_object().to_string(),
+                    pg.operator_info(false, &ctx.vars.enable_redact_log),
+                )
+            }
+            PhysicalKind::TableScan => {
+                let ts = p
+                    .as_any()
+                    .downcast_ref::<PhysicalTableScan>()
+                    .expect("PhysicalKind::TableScan must be PhysicalTableScan");
+                (
+                    ts.access_object().to_string(),
+                    table_scan_operator_info(ts, ctx, false),
+                )
+            }
+            PhysicalKind::IndexScan => {
+                let is = p
+                    .as_any()
+                    .downcast_ref::<PhysicalIndexScan>()
+                    .expect("PhysicalKind::IndexScan must be PhysicalIndexScan");
+                (
+                    is.access_object().to_string(),
+                    index_scan_operator_info(is, ctx, false),
+                )
+            }
+            // partitionAccesser implementations
+            PhysicalKind::TableReader => {
+                let tr = p
+                    .as_any()
+                    .downcast_ref::<PhysicalTableReader>()
+                    .expect("PhysicalKind::TableReader must be PhysicalTableReader");
+                (tr.access_object(ctx)?.to_string(), tr.explain_info(ctx))
+            }
+            PhysicalKind::IndexReader => {
+                let ir = p
+                    .as_any()
+                    .downcast_ref::<PhysicalIndexReader>()
+                    .expect("PhysicalKind::IndexReader must be PhysicalIndexReader");
+                (ir.access_object(ctx)?.to_string(), ir.explain_info(ctx))
+            }
+            PhysicalKind::IndexLookUpReader => {
+                let ilu = p
+                    .as_any()
+                    .downcast_ref::<PhysicalIndexLookUpReader>()
+                    .expect("PhysicalKind::IndexLookUpReader must be PhysicalIndexLookUpReader");
+                (ilu.access_object(ctx)?.to_string(), ilu.explain_info(ctx))
+            }
+            _ => (String::new(), p.explain_info(ctx)),
+        };
+        Ok((
+            est_rows,
+            est_cost,
+            cost_formula,
+            access_object,
+            operator_info,
+        ))
+    }
+
+    // go: Explain.prepareDotInfo L1 [M-CTX]
+    fn prepare_dot_info(
+        &self,
+        ctx: &PlanCtx<'_>,
+        p: &dyn PhysicalPlan,
+        rows: &mut Vec<Vec<String>>,
+    ) {
+        let sc = Some(ctx.vars.stmt_ctx());
+        let mut buffer = String::new();
+        buffer.push_str(&format!("\ndigraph {} {{\n", p.explain_id(sc)));
+        self.prepare_task_dot(ctx, p, "root", &mut buffer);
+        buffer.push_str("}\n");
+        rows.push(vec![buffer]);
+    }
+
+    // go: Explain.prepareTaskDot L2 (IndexMergeReader is outside VS1+VS2)
+    fn prepare_task_dot(
+        &self,
+        ctx: &PlanCtx<'_>,
+        p: &dyn PhysicalPlan,
+        task_tp: &str,
+        buffer: &mut String,
+    ) {
+        let sc = Some(ctx.vars.stmt_ctx());
+        buffer.push_str(&format!("subgraph cluster{}{{\n", p.id()));
+        buffer.push_str("node [style=filled, color=lightgrey]\n");
+        buffer.push_str("color=black\n");
+        buffer.push_str(&format!("label = \"{task_tp}\"\n"));
+
+        if p.children().is_empty() {
+            if task_tp == "cop" {
+                buffer.push_str(&format!("\"{}\"\n}}\n", p.explain_id(sc)));
+                return;
+            }
+            buffer.push_str(&format!("\"{}\"\n", p.explain_id(sc)));
+        }
+
+        let mut cop_tasks: Vec<&dyn PhysicalPlan> = Vec::new();
+        let mut pipelines: Vec<String> = Vec::new();
+
+        let mut plan_queue: VecDeque<&dyn PhysicalPlan> = VecDeque::new();
+        plan_queue.push_back(p);
+        while let Some(cur_plan) = plan_queue.pop_front() {
+            match cur_plan.kind() {
+                PhysicalKind::TableReader => {
+                    if let Some(cop_plan) = cur_plan.as_any().downcast_ref::<PhysicalTableReader>()
+                        && let Some(tp) = &cop_plan.table_plan
+                    {
+                        pipelines.push(format!(
+                            "\"{}\" -> \"{}\"\n",
+                            cop_plan.explain_id(sc),
+                            tp.explain_id(sc)
+                        ));
+                        cop_tasks.push(tp.as_ref());
+                    }
+                }
+                PhysicalKind::IndexReader => {
+                    if let Some(cop_plan) = cur_plan.as_any().downcast_ref::<PhysicalIndexReader>()
+                        && let Some(ip) = &cop_plan.index_plan
+                    {
+                        pipelines.push(format!(
+                            "\"{}\" -> \"{}\"\n",
+                            cop_plan.explain_id(sc),
+                            ip.explain_id(sc)
+                        ));
+                        cop_tasks.push(ip.as_ref());
+                    }
+                }
+                PhysicalKind::IndexLookUpReader => {
+                    if let Some(cop_plan) = cur_plan
+                        .as_any()
+                        .downcast_ref::<PhysicalIndexLookUpReader>()
+                    {
+                        if let Some(tp) = &cop_plan.table_plan {
+                            pipelines.push(format!(
+                                "\"{}\" -> \"{}\"\n",
+                                cop_plan.explain_id(sc),
+                                tp.explain_id(sc)
+                            ));
+                            cop_tasks.push(tp.as_ref());
+                        }
+                        if let Some(ip) = &cop_plan.index_plan {
+                            pipelines.push(format!(
+                                "\"{}\" -> \"{}\"\n",
+                                cop_plan.explain_id(sc),
+                                ip.explain_id(sc)
+                            ));
+                            cop_tasks.push(ip.as_ref());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for child in cur_plan.children() {
+                buffer.push_str(&format!(
+                    "\"{}\" -> \"{}\"\n",
+                    cur_plan.explain_id(sc),
+                    child.explain_id(sc)
+                ));
+                plan_queue.push_back(child.as_ref());
+            }
+        }
+        buffer.push_str("}\n");
+
+        for cop in cop_tasks {
+            self.prepare_task_dot(ctx, cop, "cop", buffer);
+        }
+
+        for line in pipelines {
+            buffer.push_str(&line);
+        }
+    }
 }
 
 /// IsPointGetWithPKOrUniqueKeyByAutoCommit returns true when meets following conditions:

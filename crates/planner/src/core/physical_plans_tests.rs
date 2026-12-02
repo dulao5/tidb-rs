@@ -1692,7 +1692,7 @@ fn physical_index_lookup_and_local_lookup_unit_parity() {
         .downcast_ref::<PhysicalLocalIndexLookUp>()
         .unwrap();
     assert_eq!(local.index_handle_offsets, vec![0]);
-    assert_eq!(local.explain_info(), "index handle offsets:[0]");
+    assert_eq!(local.explain_info(&ctx), "index handle offsets:[0]");
     assert_eq!(local.memory_usage(), local.sp.memory_usage() + 24 + 4);
     let expr_ctx: tidb_sessionctx::exprctx::BuildContextRef =
         Arc::<dyn tidb_expression::context::AggFuncBuildContext>::clone(&ctx.expr_ctx);

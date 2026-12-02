@@ -130,22 +130,8 @@ fn trivial_methods() {
         blocked_by(&p.get_avg_row_size().unwrap_err()),
         Some("D10.5")
     );
-    assert_eq!(
-        blocked_by(&p.explain_info_checked().unwrap_err()),
-        Some("D10.9")
-    );
-}
-
-impl PointGetPlan {
-    /// `explain_info` panics with its boundary stub error (the trait returns a String).
-    fn explain_info_checked(&self) -> Result<String, Error> {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.explain_info()));
-        r.map_err(|e| {
-            let msg = e.downcast_ref::<String>().cloned().unwrap_or_default();
-            assert!(msg.contains("D10.9"), "{msg}");
-            tidb_base::blocked::blocked("D10.9", "explain")
-        })
-    }
+    assert_eq!(p.explain_info(&ctx), "table:t");
+    assert_eq!(p.explain_normalized_info(&ctx), "table:t");
 }
 
 #[test]

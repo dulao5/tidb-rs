@@ -1574,3 +1574,127 @@ fn virtual_cols_timeout_pseudo_fallback_and_used_stats_info() {
     });
     ctrl.shutdown_timeout(Duration::from_secs(2));
 }
+
+#[test]
+fn explain_records_used_stats_pseudo_partial_and_full() {
+    let _guard = PLANNER_SYNCLOAD_TEST_LOCK.lock();
+    let env = StatsEnv::new(Layout::Clustered);
+    let pairs = env.write_dataset(100, 10_000, 5_000);
+    let store = MockMvccStore::new(100);
+    store.put_snapshot(100, pairs);
+    let ctrl = tidb_runtime::ControlRuntime::new().unwrap();
+    let domain = Arc::new(tidb_domain::new_domain(Arc::new(SharedMockStore(
+        Arc::clone(&store),
+    ))));
+    domain.info_cache().insert(Arc::clone(&env.is), 100);
+    let is_lookup: Arc<dyn InfoSchemaLookup> = Arc::new(SimpleIS {
+        sbtest: Arc::clone(&env.sbtest_tbl),
+    });
+
+    let run_explain = |stats_handle: Option<Arc<tidb_statistics::handle::Handle>>,
+                       sync_wait_ms: i64|
+     -> (Vec<Vec<String>>, Option<u64>, String) {
+        let mut vars = new_vars();
+        vars.state.stats_load_sync_wait = sync_wait_ms;
+        let sql = "EXPLAIN SELECT k FROM sbtest1 WHERE k = 42";
+        let mut parsed = tidb_parser::parse(sql, &Default::default()).unwrap();
+        let mut node = new_node_w(&mut parsed.stmts[0]);
+        node.set_text(sql);
+        let mut parts = make_parts(&vars, &is_lookup, &domain, None, &[]);
+        parts.stats_handle = stats_handle;
+        let mut ctx = parts.plan_ctx(&mut vars);
+        let (plan, _) =
+            tidb_planner::optimize::optimize_stmt(&mut ctx, &mut node, is_lookup.as_ref(), None)
+                .unwrap();
+        let tidb_planner::optimize::OptimizedPlan::Physical(phys) = plan else {
+            panic!("expected physical Explain plan");
+        };
+        let explain = phys
+            .as_any()
+            .downcast_ref::<tidb_planner::core::common_plans::Explain>()
+            .expect("Explain plan");
+        let rows = explain.render_result(&ctx).unwrap();
+        let (ver, fmt) = ctx
+            .vars
+            .stmt_ctx()
+            .get_used_stats_info(false)
+            .and_then(|u| u.get_used_info(SBTEST_TID))
+            .map(|e| {
+                let g = e.lock().unwrap();
+                (Some(g.version), g.format_for_explain())
+            })
+            .unwrap_or((None, String::new()));
+        (rows, ver, fmt)
+    };
+
+    // 1. Pseudo stats (no stats handle): EXPLAIN shows stats:pseudo and records version 0.
+    let (rows, ver, fmt) = run_explain(None, 0);
+    assert_eq!(ver, Some(tidb_statistics::table::PseudoVersion));
+    assert_eq!(fmt, "stats:pseudo");
+    let joined: String = rows
+        .iter()
+        .map(|r| r.join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("stats:pseudo"),
+        "expected stats:pseudo in EXPLAIN:\n{joined}"
+    );
+
+    // 2. Index-only InitStats with sync_wait=0 (index k_1 full-loaded, column k still allEvicted):
+    //    real version (100), EXPLAIN shows `stats:partial[k:allEvicted]`.
+    domain.create_stats_handle().unwrap();
+    let sh = domain.stats_handle().unwrap();
+    ctrl.block_on(async {
+        sh.init_stats(&env.is).await.unwrap();
+    });
+    let (rows, ver, fmt) = run_explain(Some(Arc::clone(&sh)), 0);
+    assert_eq!(ver, Some(100));
+    assert_eq!(
+        fmt, "stats:partial[k:allEvicted]",
+        "expected stats:partial[k:allEvicted] from FormatForExplain, got {fmt:?}"
+    );
+    let joined: String = rows
+        .iter()
+        .map(|r| r.join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("stats:partial[k:allEvicted]"),
+        "expected stats:partial[k:allEvicted] in EXPLAIN:\n{joined}"
+    );
+
+    // 3. Start SubLoadWorkers via LoadAndUpdateStatsLoop and run with sync_wait=500:
+    //    syncload fills column k -> real version (100), no stats:pseudo or stats:partial.
+    domain.set_stats_lease(Some(Duration::from_secs(60)));
+    let prev_lite = config::get_global_config().performance.lite_init_stats;
+    config::update_global(|c| c.performance.lite_init_stats = false);
+    ctrl.block_on(async {
+        domain
+            .load_and_update_stats_loop(&ctrl.handle())
+            .expect("LoadAndUpdateStatsLoop");
+        let sh2 = domain.stats_handle().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sh2.wait_init_stats_done())
+            .await
+            .expect("InitStats done");
+    });
+    config::update_global(|c| c.performance.lite_init_stats = prev_lite);
+    let sh = domain.stats_handle().unwrap();
+    let (rows, ver, fmt) = run_explain(Some(Arc::clone(&sh)), 500);
+    assert_eq!(ver, Some(100));
+    assert_eq!(fmt, "");
+    let joined: String = rows
+        .iter()
+        .map(|r| r.join(" | "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined.contains("stats:pseudo") && !joined.contains("stats:partial"),
+        "expected full stats (no pseudo/partial tag) in EXPLAIN:\n{joined}"
+    );
+
+    ctrl.block_on(async {
+        domain.close().await;
+    });
+    ctrl.shutdown_timeout(Duration::from_secs(2));
+}

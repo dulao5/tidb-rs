@@ -145,12 +145,12 @@ impl LogicalPlan for LogicalSelection {
     }
 
     /// ExplainInfo implements Plan interface.
-    // go: LogicalSelection.ExplainInfo L2 (expression.SortedExplainExpressionList is blocked-by:D10.9)
-    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> Result<String, Error> {
-        Err(blocked(
-            "D10.9",
-            "the EXPLAIN text of an expression list (SortedExplainExpressionList)",
-        ))
+    // go: LogicalSelection.ExplainInfo L1 [M-CTX]
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> Result<String, Error> {
+        let e_ctx = ctx.eval_ctx();
+        let out =
+            tidb_expression::explain::sorted_explain_expression_list(&*e_ctx, &self.conditions);
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     /// ReplaceExprColumns implements base.LogicalPlan interface.

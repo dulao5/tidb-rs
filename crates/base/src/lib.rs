@@ -30,6 +30,7 @@ pub mod selection;
 pub mod structured_log;
 pub mod terror;
 mod terror_registry;
+pub mod texttree;
 pub mod tikvutil;
 pub mod timeutil;
 pub mod tls;

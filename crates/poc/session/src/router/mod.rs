@@ -949,7 +949,7 @@ impl Router {
 
     /// Steps 1–2.
     fn candidate(stmt: &ast::Stmt, allow_params: bool) -> Result<(), Reason> {
-        let sel = precheck::select_of(stmt).ok_or(Reason::Kind)?;
+        let sel = precheck::select_of(stmt, allow_params).ok_or(Reason::Kind)?;
         precheck::ast_precheck(sel, allow_params).map_err(Reason::Ast)
     }
 

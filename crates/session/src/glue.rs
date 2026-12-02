@@ -93,6 +93,15 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
         ast::Stmt::Show(_) => "Show",
         ast::Stmt::Execute(_) => "Execute",
         ast::Stmt::Kill(_) => "Kill",
+        ast::Stmt::Explain(e) => {
+            if matches!(e.stmt, ast::Stmt::Show(_)) {
+                "DescTable"
+            } else if e.analyze {
+                "ExplainAnalyzeSQL"
+            } else {
+                "ExplainSQL"
+            }
+        }
         ast::Stmt::Unported(_) => "other",
     }
 }
@@ -103,6 +112,15 @@ pub fn get_stmt_label(node: &ast::Stmt) -> Result<String, Error> {
     match node {
         ast::Stmt::Select(_) => Ok("Select".to_owned()),
         ast::Stmt::Kill(_) => Ok("Kill".to_owned()),
+        ast::Stmt::Explain(e) => {
+            if matches!(e.stmt, ast::Stmt::Show(_)) {
+                Ok("DescTable".to_owned())
+            } else if e.analyze {
+                Ok("ExplainAnalyzeSQL".to_owned())
+            } else {
+                Ok("ExplainSQL".to_owned())
+            }
+        }
         _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
     }
 }

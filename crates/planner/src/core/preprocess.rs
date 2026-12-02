@@ -149,7 +149,10 @@ pub fn try_add_extra_limit(vars: &SessionVars, node: &mut Stmt) {
             }
             set_opr.limit = Some(limit());
         }
-        // ExplainStmt / ShowStmt: see the doc comment.
+        Stmt::Explain(explain) => {
+            try_add_extra_limit(vars, &mut explain.stmt);
+        }
+        // ShowStmt: see the doc comment.
         _ => {}
     }
 }
@@ -332,6 +335,7 @@ enum PNode<'n> {
     Subquery,
     Variable(&'n ast::VariableExpr),
     Execute(&'n ast::ExecuteStmt),
+    Explain(&'n ast::ExplainStmt),
     Other,
 }
 
@@ -423,7 +427,7 @@ impl Preprocessor<'_> {
                     }
                 }
             }
-            PNode::TableName(_) | PNode::ParamMarker | PNode::Other => {
+            PNode::TableName(_) | PNode::ParamMarker | PNode::Explain(_) | PNode::Other => {
                 self.flag &= !PARENT_IS_JOIN;
             }
         }
@@ -503,6 +507,20 @@ impl Preprocessor<'_> {
             }
             PNode::SetOprList(x) if x.with.is_some() => {
                 self.preprocess_with.cte_stack.pop();
+            }
+            PNode::Explain(x) if !matches!(x.stmt, Stmt::Show(_)) => {
+                let fmt_lower = x.format.to_lowercase();
+                let valid = tidb_types::explain_format::ExplainFormats
+                    .iter()
+                    .any(|&f| fmt_lower == f);
+                if !valid {
+                    self.err = Some(
+                        tidb_base::dbterror::plannererrors::ErrUnknownExplainFormat
+                            .gen_with_stack_by_args(vec![Arg::go_string(
+                                x.format.as_bytes().to_vec(),
+                            )]),
+                    );
+                }
             }
             _ => {}
         }
@@ -1332,6 +1350,7 @@ impl Walker<'_, '_> {
             Stmt::Select(sel) => self.select(sel),
             Stmt::SetOpr(set_opr) => self.set_opr(set_opr),
             Stmt::Execute(exec) => self.execute(exec),
+            Stmt::Explain(explain) => self.explain(explain),
             _ => {
                 if self.0.enter(PNode::Other) {
                     return self.0.leave(PNode::Other);
@@ -1353,6 +1372,18 @@ impl Walker<'_, '_> {
             }
         }
         self.0.leave(PNode::Execute(n))
+    }
+
+    /// `ExplainStmt.Accept`: visits the inner statement then leaves `ExplainStmt`.
+    // glue: AST walk (Go Accept)
+    fn explain(&mut self, n: &mut ast::ExplainStmt) -> bool {
+        if self.0.enter(PNode::Explain(n)) {
+            return self.0.leave(PNode::Explain(n));
+        }
+        if !self.stmt(&mut n.stmt) {
+            return false;
+        }
+        self.0.leave(PNode::Explain(n))
     }
 
     /// `WithClause.Accept` (the clause itself is a plain node for the preprocessor).

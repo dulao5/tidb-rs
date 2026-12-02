@@ -2236,3 +2236,112 @@ fn vs2_04b_select_distinct_edge_cases_run_on_new_stack() {
         "{sql}: 3065 must not be a boundary stub: {err}"
     );
 }
+
+/// VS2-07: end-to-end execution of non-ANALYZE `EXPLAIN` through `Session::execute_stmt`,
+/// `PlanBuilder::build_explain`, `executorBuilder::build_explain`, and `ExplainExec`.
+#[test]
+fn explain_non_analyze_end_to_end() {
+    use tidb_base::blocked::blocked_by;
+    use tidb_base::mysql::{MaxBlobWidth, TypeString, UnsignedFlag};
+
+    let (_store, mut s) = sysbench_session();
+    let explain_col = |name: &str| Col {
+        name: name.to_owned(),
+        org_name: String::new(),
+        table: String::new(),
+        org_table: String::new(),
+        schema: "INFORMATION_SCHEMA".to_owned(),
+        tp: TypeString,
+        flen: MaxBlobWidth,
+        decimal: 0,
+        flag: UnsignedFlag as u32,
+        charset: "utf8mb4".to_owned(),
+    };
+    let row_cols = vec![
+        explain_col("id"),
+        explain_col("estRows"),
+        explain_col("task"),
+        explain_col("access object"),
+        explain_col("operator info"),
+    ];
+    let verbose_cols = vec![
+        explain_col("id"),
+        explain_col("estRows"),
+        explain_col("estCost"),
+        explain_col("task"),
+        explain_col("access object"),
+        explain_col("operator info"),
+    ];
+
+    // 1. Default row format on PointGet.
+    let (cols, rows) = run_text(&mut s, "EXPLAIN SELECT c FROM sbtest1 WHERE id = 1").unwrap();
+    assert_eq!(cols, row_cols);
+    assert_eq!(
+        rows,
+        texts(&[&["Point_Get_1", "1.00", "root", "table:sbtest1", "handle:1"]])
+    );
+
+    // 2. Brief format strips numeric ID suffixes.
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'brief' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100",
+    )
+    .unwrap();
+    assert_eq!(cols, row_cols);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0][0], "TableReader", "{rows:?}");
+    assert_eq!(rows[0][2], "root");
+    assert_eq!(rows[1][0], "└─Projection", "{rows:?}");
+    assert_eq!(rows[2][0], "  └─TableRangeScan", "{rows:?}");
+    assert_eq!(rows[2][2], "cop[tikv]");
+    assert_eq!(rows[2][3], "table:sbtest1");
+    assert!(rows[2][4].contains("range:[1,100]"), "{:?}", rows[2]);
+
+    // 3. Verbose format includes estCost on aggregation pushdown.
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'verbose' SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 1 AND 100",
+    )
+    .unwrap();
+    assert_eq!(cols, verbose_cols);
+    assert!(rows.len() >= 3, "{rows:?}");
+    assert!(rows[0][0].starts_with("StreamAgg_"), "{:?}", rows[0]);
+    assert!(
+        rows[0][5].contains("funcs:sum("),
+        "expected sum agg info: {:?}",
+        rows[0]
+    );
+
+    // 4. DOT format renders a digraph.
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'dot' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
+    )
+    .unwrap();
+    assert_eq!(cols, vec![explain_col("dot contents")]);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0][0].contains("digraph"), "{:?}", rows[0][0]);
+
+    // 5. TiDB_JSON format renders a valid JSON array.
+    let (cols, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'tidb_json' SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
+    )
+    .unwrap();
+    assert_eq!(cols, vec![explain_col("TiDB_JSON")]);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0][0].starts_with("[\n"), "{:?}", rows[0][0]);
+    assert!(rows[0][0].contains("\"id\""), "{:?}", rows[0][0]);
+
+    // 6. Unknown explain format returns error 1791.
+    let err = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'bogus' SELECT c FROM sbtest1 WHERE id = 1",
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), 1791, "{err}");
+
+    // 7. EXPLAIN ANALYZE remains blocked (D12.12).
+    let err = run_text(&mut s, "EXPLAIN ANALYZE SELECT c FROM sbtest1 WHERE id = 1").unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D12.12"), "{err}");
+}

@@ -18,7 +18,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ## 后续切片跟踪项（来自 VS2-06a `#648` / VS2-06b `#652` 评审）
 
-- [ ] **VS2-07 (`EXPLAIN` / used-stats 接线)**：`initStats`（`crates/planner/src/core/stats.rs`）记录 `StmtCtx.GetUsedStatsInfo`（对齐 Go `pkg/planner/core/stats.go:525-533`），并接线生产路径调用 `load_table_stats`，使 `EXPLAIN` 的 `stats:partial[...]` 与慢日志 `Stats:` 字段对齐 Go。
+- [x] **VS2-07 (`EXPLAIN` / used-stats 接线)**：`initStats`（`crates/planner/src/core/stats.rs`）已记录 `StmtCtx.GetUsedStatsInfo`（对齐 Go `pkg/planner/core/stats.go:525-533`），使 `EXPLAIN` 的 `stats:pseudo` / `stats:partial[...]` 与慢日志 `Stats:` 字段对齐 Go。（注：`load_table_stats` 在 Go 中仅由 `buildIndexUsageReporter` 在 `IndexUsageCollector != nil` 时调用，随 `SHOW INDEX USAGE` 一并接线。）
 - [ ] **VS2-07 / 规模化性能准备**：
   - `init_stats_buckets_4_chunk` 按索引逐行克隆 `Table` 的 `O(buckets^2)` 拷贝优化为每表/每页批量合并再替换（`crates/statistics/src/handle/bootstrap.rs`）。
   - `stats_top_n` 热点读取可按需改用 `batch_get` 与按页快照/GC safepoint 边界检查。

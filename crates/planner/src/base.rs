@@ -104,6 +104,8 @@ pub enum PhysicalKind {
     StreamAgg,
     /// `*Simple`.
     Simple,
+    /// `*Explain`.
+    Explain,
 }
 
 /// The map of `ReplaceExprColumns` / projection elimination: `string(col.HashCode())` →
@@ -619,9 +621,9 @@ pub trait PhysicalPlan: Any + Send + Sync {
     fn explain_id(&self, sc: Option<&StatementContext>) -> String {
         self.base_physical().plan.explain_id(sc)
     }
-    /// `ExplainInfo()`.
+    /// `ExplainInfo()`; `ctx` is Go's `p.SCtx()` (`M-CTX`).
     // glue: dispatch (Go BasePhysicalPlan.ExplainInfo)
-    fn explain_info(&self) -> String {
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
         self.base_physical().explain_info()
     }
     /// `ReplaceExprColumns`.
@@ -649,10 +651,10 @@ pub trait PhysicalPlan: Any + Send + Sync {
     fn query_block_offset(&self) -> isize {
         self.base_physical().plan.query_block_offset()
     }
-    /// `BuildPlanTrace()`.
+    /// `BuildPlanTrace()`; `ctx` is Go's `p.SCtx()` (`M-CTX`).
     // glue: dispatch (Go BasePhysicalPlan.BuildPlanTrace)
-    fn build_plan_trace(&self) -> PlanTrace {
-        base_physical_plan::build_plan_trace(self.as_dyn())
+    fn build_plan_trace(&self, ctx: &PlanCtx<'_>) -> PlanTrace {
+        base_physical_plan::build_plan_trace(self.as_dyn(), ctx)
     }
     /// `CloneForPlanCache()`; Go's `(nil, false)` is `None`.
     // glue: dispatch (Go baseimpl.Plan.CloneForPlanCache)
@@ -745,9 +747,9 @@ pub trait PhysicalPlan: Any + Send + Sync {
     fn set_stats(&mut self, s: Option<Arc<StatsInfo>>) {
         self.base_physical_mut().plan.set_stats(s);
     }
-    /// `ExplainNormalizedInfo`.
+    /// `ExplainNormalizedInfo`; `ctx` is Go's `p.SCtx()` (`M-CTX`).
     // glue: dispatch (Go BasePhysicalPlan.ExplainNormalizedInfo)
-    fn explain_normalized_info(&self) -> String {
+    fn explain_normalized_info(&self, _ctx: &PlanCtx<'_>) -> String {
         self.base_physical().explain_normalized_info()
     }
     /// `Clone`.
@@ -755,10 +757,10 @@ pub trait PhysicalPlan: Any + Send + Sync {
     fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
         base_physical_plan::clone_plan(self.as_dyn())
     }
-    /// `AppendChildCandidate`.
+    /// `AppendChildCandidate`; `ctx` is Go's `p.SCtx()` (`M-CTX`).
     // glue: dispatch (Go BasePhysicalPlan.AppendChildCandidate)
-    fn append_child_candidate(&self, op: &PhysicalOptimizeOp) {
-        base_physical_plan::append_child_candidate(self.as_dyn(), op);
+    fn append_child_candidate(&self, ctx: &PlanCtx<'_>, op: &PhysicalOptimizeOp) {
+        base_physical_plan::append_child_candidate(self.as_dyn(), ctx, op);
     }
     /// `MemoryUsage`.
     // glue: dispatch (Go BasePhysicalPlan.MemoryUsage)

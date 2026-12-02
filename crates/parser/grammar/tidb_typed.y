@@ -1284,21 +1284,21 @@ ExplainStmt -> Stmt:
   | ExplainSym explore analyze stringLit { ph("ExplainStmt#4", $span, vec![Box::new($1) as Item]) }
   | ExplainSym TableName { ph("ExplainStmt#5", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
   | ExplainSym TableName ColumnName { ph("ExplainStmt#6", $span, vec![Box::new($1) as Item, Box::new($2) as Item, Box::new($3) as Item]) }
-  | ExplainSym ExplainableStmt { ph("ExplainStmt#7", $span, vec![Box::new($1) as Item, Box::new($2) as Item]) }
+  | ExplainSym ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $2, format: "row".to_owned(), analyze: false })) }
   | ExplainSym stringLit { ph("ExplainStmt#8", $span, vec![Box::new($1) as Item]) }
   | ExplainSym forKwd connection NUM { ph("ExplainStmt#9", $span, vec![Box::new($1) as Item, Box::new($4) as Item]) }
   | ExplainSym format eq stringLit forKwd connection NUM { ph("ExplainStmt#10", $span, vec![Box::new($1) as Item, Box::new($7) as Item]) }
-  | ExplainSym format eq stringLit ExplainableStmt { ph("ExplainStmt#11", $span, vec![Box::new($1) as Item, Box::new($5) as Item]) }
+  | ExplainSym format eq stringLit ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $5, format: tok_text($lexer, &$4), analyze: false })) }
   | ExplainSym format eq ExplainFormatType forKwd connection NUM { ph("ExplainStmt#12", $span, vec![Box::new($1) as Item, Box::new($4) as Item, Box::new($7) as Item]) }
-  | ExplainSym format eq ExplainFormatType ExplainableStmt { ph("ExplainStmt#13", $span, vec![Box::new($1) as Item, Box::new($4) as Item, Box::new($5) as Item]) }
+  | ExplainSym format eq ExplainFormatType ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $5, format: $4, analyze: false })) }
   | ExplainSym format eq ExplainFormatType stringLit { ph("ExplainStmt#14", $span, vec![Box::new($1) as Item, Box::new($4) as Item]) }
   | ExplainSym format eq stringLit stringLit { ph("ExplainStmt#15", $span, vec![Box::new($1) as Item]) }
-  | ExplainSym analyze ExplainableStmt { ph("ExplainStmt#16", $span, vec![Box::new($1) as Item, Box::new($3) as Item]) }
+  | ExplainSym analyze ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $3, format: "row".to_owned(), analyze: true })) }
   | ExplainSym analyze stringLit { ph("ExplainStmt#17", $span, vec![Box::new($1) as Item]) }
-  | ExplainSym analyze format eq ExplainFormatType ExplainableStmt { ph("ExplainStmt#18", $span, vec![Box::new($1) as Item, Box::new($5) as Item, Box::new($6) as Item]) }
+  | ExplainSym analyze format eq ExplainFormatType ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $6, format: $5, analyze: true })) }
   | ExplainSym analyze format eq ExplainFormatType stringLit { ph("ExplainStmt#19", $span, vec![Box::new($1) as Item, Box::new($5) as Item]) }
   | ExplainSym analyze format eq stringLit stringLit { ph("ExplainStmt#20", $span, vec![Box::new($1) as Item]) }
-  | ExplainSym analyze format eq stringLit ExplainableStmt { ph("ExplainStmt#21", $span, vec![Box::new($1) as Item, Box::new($6) as Item]) }
+  | ExplainSym analyze format eq stringLit ExplainableStmt { Stmt::Explain(Box::new(ExplainStmt { stmt: $6, format: tok_text($lexer, &$5), analyze: true })) }
   ;
 ExplainFormatType -> String:
     traditional { tok_text($lexer, &$1) }

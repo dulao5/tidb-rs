@@ -87,6 +87,7 @@ pub fn is_read_only(node: &Stmt, vars: &SessionVars) -> Result<bool, Error> {
 pub fn ast_is_read_only(node: &Stmt) -> Result<bool, Error> {
     match node {
         Stmt::Select(st) => select_is_read_only(st),
+        Stmt::Explain(st) => Ok(!st.analyze || ast_is_read_only(&st.stmt)?),
         Stmt::Show(_) => Ok(true),
         Stmt::SetOpr(st) => {
             for sel in &st.select_list.selects {
@@ -452,7 +453,7 @@ pub fn save_logical_plan_build_ctx() -> Result<(), Error> {
 // go: buildAndOptimizeLogicalPlanRound L2 (Build returns only logical plans; cascades is blocked-by:D09.17; the builder takes the node's text)
 fn build_and_optimize_logical_plan_round(
     ctx: &mut PlanCtx<'_>,
-    node: &NodeW<'_>,
+    node: &mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
     hint_processor: &Arc<QBHintHandler>,
     checked: &mut bool,
@@ -501,11 +502,27 @@ fn check_build_privileges_and_mode(
 // go-part: buildAndOptimizeLogicalPlanRound (after Init) L2 (see build_and_optimize_logical_plan_round)
 fn build_and_optimize_with_builder<'ast>(
     ctx: &mut PlanCtx<'_>,
-    node: &'ast NodeW<'_>,
+    node: &'ast mut NodeW<'_>,
     is: &dyn InfoSchemaLookup,
     builder: &mut PlanBuilder<'ast>,
     checked: &mut bool,
 ) -> Result<(PhysicalPlanRef, NameSlice, f64), Error> {
+    if matches!(*node.node, Stmt::Explain(_)) {
+        reset_for_build(ctx.vars);
+        builder.resolve_ctx = Some(node.get_resolve_context());
+        let begin_rewrite = std::time::Instant::now();
+        let explain_plan = {
+            let Stmt::Explain(ref mut explain) = *node.node else {
+                unreachable!()
+            };
+            builder.build_explain(ctx, explain, is)?
+        };
+        ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
+        ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
+        check_build_privileges_and_mode(ctx, node, is, builder, checked)?;
+        let names = explain_plan.output_names();
+        return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0));
+    }
     if let Stmt::Kill(ref raw) = *node.node {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());

@@ -741,8 +741,18 @@ pub fn reset_context_of_stmt(
     };
     // execute missed stmtID uses empty sql
     sc.original_sql = text.to_owned();
-    // EXPLAIN / EXPLAIN FOR are not in the Rust AST (D02.2).
-    sc.explain_format = String::new();
+    let s = if let ast::Stmt::Explain(explain_stmt) = s {
+        sc.in_explain_stmt = true;
+        sc.explain_format = explain_stmt.format.clone();
+        sc.in_explain_analyze_stmt = explain_stmt.analyze;
+        let fmt_lower = explain_stmt.format.to_lowercase();
+        sc.ignore_explain_id_suffix = fmt_lower == tidb_types::explain_format::ExplainFormatBrief;
+        sc.in_verbose_explain = fmt_lower == tidb_types::explain_format::ExplainFormatVerbose;
+        &explain_stmt.stmt
+    } else {
+        sc.explain_format = String::new();
+        s
+    };
 
     // TODO: Many same bool variables here.
     // We should set only two variables (

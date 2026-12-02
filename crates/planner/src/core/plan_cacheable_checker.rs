@@ -303,6 +303,8 @@ impl<V: Visit> Walker<'_, V> {
             Stmt::Execute(exec) => {
                 self.node(CNode::Other, |w| exec.using_vars.iter().all(|v| w.expr(v)))
             }
+            // ExplainStmt.Accept: visit the inner statement so TableNameCollector preloads its tables.
+            Stmt::Explain(explain) => self.node(CNode::Other, |w| w.stmt(&explain.stmt)),
             _ => self.node(CNode::Other, |_| true),
         }
     }
@@ -742,7 +744,8 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::NominalSort
         | PhysicalKind::HashAgg
         | PhysicalKind::StreamAgg
-        | PhysicalKind::Simple => {}
+        | PhysicalKind::Simple
+        | PhysicalKind::Explain => {}
     }
 
     sub_plans.extend(p.children());

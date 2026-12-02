@@ -1,64 +1,147 @@
 //! go-file: pkg/planner/core/explain.go
 //!
-//! The EXPLAIN text of the physical operators (`ExplainInfo`, `ExplainNormalizedInfo`,
-//! `OperatorInfo`) is block D10.9 (the EXPLAIN output task of the first vertical slice).
-//! Until then the operators' methods are boundary stubs that panic with the `blocked` error,
-//! like `PointGetPlan.ExplainInfo` (the trait methods return a `String`). The table scan's
-//! `TP` and `ExplainID` are ported: the executor ids of `ToPB` and the optimizer trace use
-//! them.
+//! The EXPLAIN text of the VS1+VS2 physical operators (`ExplainInfo`, `ExplainNormalizedInfo`,
+//! `OperatorInfo`, `TP`, `ExplainID`).
 
-use tidb_base::blocked::blocked;
+#![allow(non_upper_case_globals)]
 
-/// The EXPLAIN text of an operator, a boundary stub.
-// glue: stub of PhysicalTableReader.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalTableScan.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalTableScan.ExplainNormalizedInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalIndexReader.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalIndexReader.ExplainNormalizedInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalIndexLookUpReader.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalIndexScan.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalIndexScan.ExplainNormalizedInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalIndexScan.OperatorInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalProjection.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalProjection.ExplainNormalizedInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalTopN.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalTopN.ExplainNormalizedInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalLimit.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalSort.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalSelection.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalSelection.ExplainNormalizedInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-// glue: stub of PhysicalTableDual.ExplainInfo, blocked-by:D10.9 (the EXPLAIN text and access objects of the operators)
-pub fn explain_stub(what: &str) -> ! {
-    panic!("{}", blocked("D10.9", what));
-}
+use std::sync::atomic::Ordering;
+
+use tidb_base::errors::{RedactLogDisable, RedactLogEnable, RedactLogMarker};
+use tidb_base::kv;
+use tidb_expression::aggregation::explain_agg_func;
+use tidb_expression::explain::{
+    explain_expression_list, sorted_explain_expression_list,
+    sorted_explain_expression_list_ignore_inlist, sorted_explain_normalized_expression_list,
+};
+use tidb_sessionctx::stmtctx::StatementContext;
+use tidb_sessionctx::variable::tidb_vars::IgnoreInlistPlanDigest;
+use tidb_statistics::table::PseudoVersion;
+
+use crate::base::PhysicalPlan;
+use crate::core::physical_plans::{
+    BasePhysicalAgg, MPP, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableDual,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+};
+use crate::planctx::PlanCtx;
+use crate::util::ByItems;
+use crate::util::explain_misc::{explain_by_items, explain_partition_by};
 
 /// ExplainID overrides the ExplainID in order to match different range.
 ///
 /// `sc` is the statement context of Go's stored `ctx` (`M-CTX`); `None` is Go's nil context.
 // go: PhysicalIndexScan.ExplainID L1 [M-CTX]
-pub fn index_scan_explain_id(
-    p: &crate::core::physical_plans::PhysicalIndexScan,
-    sc: Option<&tidb_sessionctx::stmtctx::StatementContext>,
-) -> String {
+pub fn index_scan_explain_id(p: &PhysicalIndexScan, sc: Option<&StatementContext>) -> String {
     if let Some(sc) = sc
         && sc.ignore_explain_id_suffix
     {
         return index_scan_tp(p).to_owned();
     }
-    format!("{}_{}", index_scan_tp(p), crate::PhysicalPlan::id(p))
+    format!("{}_{}", index_scan_tp(p), PhysicalPlan::id(p))
 }
 
 /// TP overrides the TP in order to match different range.
 // go: PhysicalIndexScan.TP L1
-pub fn index_scan_tp(p: &crate::core::physical_plans::PhysicalIndexScan) -> &'static str {
+pub fn index_scan_tp(p: &PhysicalIndexScan) -> &'static str {
     if index_scan_is_full_scan(p) {
         return "IndexFullScan";
     }
     "IndexRangeScan"
 }
 
+/// ExplainInfo implements Plan interface.
+// go: PhysicalIndexScan.ExplainInfo L1 [M-CTX]
+pub fn index_scan_explain_info(p: &PhysicalIndexScan, ctx: &PlanCtx<'_>) -> String {
+    format!(
+        "{}, {}",
+        p.access_object().to_string(),
+        index_scan_operator_info(p, ctx, false)
+    )
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalIndexScan.ExplainNormalizedInfo L1 [M-CTX]
+pub fn index_scan_explain_normalized_info(p: &PhysicalIndexScan, ctx: &PlanCtx<'_>) -> String {
+    format!(
+        "{}, {}",
+        p.access_object().normalized_string(),
+        index_scan_operator_info(p, ctx, true)
+    )
+}
+
+/// OperatorInfo implements dataAccesser interface.
+// go: PhysicalIndexScan.OperatorInfo L1 [M-CTX]
+pub fn index_scan_operator_info(
+    p: &PhysicalIndexScan,
+    ctx: &PlanCtx<'_>,
+    normalized: bool,
+) -> String {
+    let ectx = ctx.eval_ctx();
+    let redact = &ctx.vars.enable_redact_log;
+    let mut buffer = String::new();
+    if !p.range_info.is_empty() {
+        if !normalized {
+            buffer.push_str("range: decided by ");
+            buffer.push_str(&p.range_info);
+            buffer.push_str(", ");
+        }
+    } else if index_scan_have_cor_col(p) {
+        if normalized {
+            buffer.push_str("range: decided by ");
+            let s = sorted_explain_normalized_expression_list(&p.access_condition);
+            buffer.push_str(&String::from_utf8_lossy(&s));
+            buffer.push_str(", ");
+        } else {
+            buffer.push_str("range: decided by [");
+            for (i, expr) in p.access_condition.iter().enumerate() {
+                if i != 0 {
+                    buffer.push(' ');
+                }
+                let s = expr.string_with_ctx(&*ectx, redact);
+                buffer.push_str(&String::from_utf8_lossy(&s));
+            }
+            buffer.push_str("], ");
+        }
+    } else if !p.ranges.is_empty() {
+        if normalized {
+            buffer.push_str("range:[?,?], ");
+        } else if !index_scan_is_full_scan(p) {
+            buffer.push_str("range:");
+            for idx_range in &p.ranges {
+                let s = idx_range.redact(redact);
+                buffer.push_str(&String::from_utf8_lossy(&s));
+                buffer.push_str(", ");
+            }
+        }
+    }
+    buffer.push_str("keep order:");
+    buffer.push_str(if p.keep_order { "true" } else { "false" });
+    if p.desc {
+        buffer.push_str(", desc");
+    }
+    if !normalized {
+        if let Some(used_stats) = &p.used_stats_info {
+            let str_s = used_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .format_for_explain();
+            if !str_s.is_empty() {
+                buffer.push_str(", ");
+                buffer.push_str(&str_s);
+            }
+        } else if let Some(si) = p.stats_info()
+            && si.stats_version == PseudoVersion
+        {
+            // This branch is not needed in fact, we add this to prevent test result changes under planner/cascades/
+            buffer.push_str(", stats:pseudo");
+        }
+    }
+    buffer
+}
+
 // go: PhysicalIndexScan.haveCorCol L1
-pub(crate) fn index_scan_have_cor_col(p: &crate::core::physical_plans::PhysicalIndexScan) -> bool {
+pub(crate) fn index_scan_have_cor_col(p: &PhysicalIndexScan) -> bool {
     for cond in &p.access_condition {
         if !tidb_expression::util::extract_cor_columns(cond).is_empty() {
             return true;
@@ -68,7 +151,7 @@ pub(crate) fn index_scan_have_cor_col(p: &crate::core::physical_plans::PhysicalI
 }
 
 // go: PhysicalIndexScan.isFullScan L1
-pub(crate) fn index_scan_is_full_scan(p: &crate::core::physical_plans::PhysicalIndexScan) -> bool {
+pub(crate) fn index_scan_is_full_scan(p: &PhysicalIndexScan) -> bool {
     if !p.range_info.is_empty() || index_scan_have_cor_col(p) {
         return false;
     }
@@ -84,23 +167,20 @@ pub(crate) fn index_scan_is_full_scan(p: &crate::core::physical_plans::PhysicalI
 ///
 /// `sc` is the statement context of Go's stored `ctx` (`M-CTX`); `None` is Go's nil context.
 // go: PhysicalTableScan.ExplainID L1 [M-CTX]
-pub fn table_scan_explain_id(
-    p: &crate::core::physical_plans::PhysicalTableScan,
-    sc: Option<&tidb_sessionctx::stmtctx::StatementContext>,
-) -> String {
+pub fn table_scan_explain_id(p: &PhysicalTableScan, sc: Option<&StatementContext>) -> String {
     if let Some(sc) = sc
         && sc.ignore_explain_id_suffix
     {
         return table_scan_tp(p).to_owned();
     }
-    format!("{}_{}", table_scan_tp(p), crate::PhysicalPlan::id(p))
+    format!("{}_{}", table_scan_tp(p), PhysicalPlan::id(p))
 }
 
 /// TP overrides the TP in order to match different range. The memory and cluster tables of
 /// `information_schema` / `performance_schema` (`TypeMemTableScan`) stop in the plan builder
 /// (D10.11), so a scan never has their names.
 // go: PhysicalTableScan.TP L2 (memory table scans stop in the plan builder, D10.11)
-pub fn table_scan_tp(p: &crate::core::physical_plans::PhysicalTableScan) -> &'static str {
+pub fn table_scan_tp(p: &PhysicalTableScan) -> &'static str {
     // infoschema.IsClusterTableByName(p.DBName.O, p.Table.Name.O): never (doc).
     if p.is_child_of_index_look_up {
         return "TableRowIDScan";
@@ -110,8 +190,124 @@ pub fn table_scan_tp(p: &crate::core::physical_plans::PhysicalTableScan) -> &'st
     "TableRangeScan"
 }
 
+/// ExplainInfo implements Plan interface.
+// go: PhysicalTableScan.ExplainInfo L1 [M-CTX]
+pub fn table_scan_explain_info(p: &PhysicalTableScan, ctx: &PlanCtx<'_>) -> String {
+    format!(
+        "{}, {}",
+        p.access_object().to_string(),
+        table_scan_operator_info(p, ctx, false)
+    )
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalTableScan.ExplainNormalizedInfo L1 [M-CTX]
+pub fn table_scan_explain_normalized_info(p: &PhysicalTableScan, ctx: &PlanCtx<'_>) -> String {
+    format!(
+        "{}, {}",
+        p.access_object().normalized_string(),
+        table_scan_operator_info(p, ctx, true)
+    )
+}
+
+/// OperatorInfo implements dataAccesser interface.
+// go: PhysicalTableScan.OperatorInfo L2 (cluster table scans stop in D10.11; runtimeFilterList and AnnIndexExtra are not carried on PhysicalTableScan)
+pub fn table_scan_operator_info(
+    p: &PhysicalTableScan,
+    ctx: &PlanCtx<'_>,
+    normalized: bool,
+) -> String {
+    // infoschema.IsClusterTableByName(p.DBName.O, p.Table.Name.O): memory/cluster tables stop in D10.11.
+    let ectx = ctx.eval_ctx();
+    let redact = &ctx.vars.enable_redact_log;
+    let mut buffer = String::new();
+    if !p.range_info.is_empty() {
+        if !normalized {
+            buffer.push_str("range: decided by ");
+            buffer.push_str(&p.range_info);
+            buffer.push_str(", ");
+        }
+    } else if have_cor_col(p) {
+        if normalized {
+            buffer.push_str("range: decided by ");
+            let s = sorted_explain_normalized_expression_list(&p.access_condition);
+            buffer.push_str(&String::from_utf8_lossy(&s));
+            buffer.push_str(", ");
+        } else {
+            buffer.push_str("range: decided by [");
+            for (i, access_condition) in p.access_condition.iter().enumerate() {
+                if i != 0 {
+                    buffer.push(' ');
+                }
+                let s = access_condition.string_with_ctx(&*ectx, redact);
+                buffer.push_str(&String::from_utf8_lossy(&s));
+            }
+            buffer.push_str("], ");
+        }
+    } else if !p.ranges.is_empty() {
+        if normalized {
+            buffer.push_str("range:[?,?], ");
+        } else if !is_full_scan(p) {
+            buffer.push_str("range:");
+            for idx_range in &p.ranges {
+                let s = idx_range.redact(redact);
+                buffer.push_str(&String::from_utf8_lossy(&s));
+                buffer.push_str(", ");
+            }
+        }
+    }
+    if ctx.vars.enable_late_materialization
+        && !p.filter_condition.is_empty()
+        && p.store_type == kv::TiFlash
+    {
+        buffer.push_str("pushed down filter:");
+        if !p.late_materialization_filter_condition.is_empty() {
+            let s = if normalized {
+                sorted_explain_normalized_expression_list(&p.late_materialization_filter_condition)
+            } else {
+                sorted_explain_expression_list(&*ectx, &p.late_materialization_filter_condition)
+            };
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        } else {
+            buffer.push_str("empty");
+        }
+        buffer.push_str(", ");
+    }
+    buffer.push_str("keep order:");
+    buffer.push_str(if p.keep_order { "true" } else { "false" });
+    if p.desc {
+        buffer.push_str(", desc");
+    }
+    if !normalized {
+        if let Some(used_stats) = &p.used_stats_info {
+            let str_s = used_stats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .format_for_explain();
+            if !str_s.is_empty() {
+                buffer.push_str(", ");
+                buffer.push_str(&str_s);
+            }
+        } else if let Some(si) = p.stats_info()
+            && si.stats_version == PseudoVersion
+        {
+            // This branch is not needed in fact, we add this to prevent test result changes under planner/cascades/
+            buffer.push_str(", stats:pseudo");
+        }
+    }
+    if p.store_type == kv::TiFlash
+        && p.table.get_partition_info().is_some()
+        && p.is_mpp_or_batch_cop
+        && ctx.vars.stmt_ctx().use_dynamic_partition_prune()
+    {
+        buffer.push_str(", PartitionTableScan:true");
+    }
+    // p.runtimeFilterList and p.AnnIndexExtra are not carried (D10.1 spec §3).
+    buffer
+}
+
 // go: PhysicalTableScan.haveCorCol L1
-fn have_cor_col(p: &crate::core::physical_plans::PhysicalTableScan) -> bool {
+fn have_cor_col(p: &PhysicalTableScan) -> bool {
     for cond in &p.access_condition {
         if !tidb_expression::util::extract_cor_columns(cond).is_empty() {
             return true;
@@ -121,7 +317,7 @@ fn have_cor_col(p: &crate::core::physical_plans::PhysicalTableScan) -> bool {
 }
 
 // go: PhysicalTableScan.isFullScan L1
-pub(crate) fn is_full_scan(p: &crate::core::physical_plans::PhysicalTableScan) -> bool {
+pub(crate) fn is_full_scan(p: &PhysicalTableScan) -> bool {
     if !p.range_info.is_empty() || have_cor_col(p) {
         return false;
     }
@@ -137,4 +333,320 @@ pub(crate) fn is_full_scan(p: &crate::core::physical_plans::PhysicalTableScan) -
         }
     }
     true
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalTableReader.ExplainInfo L1 [M-CTX]
+pub fn table_reader_explain_info(p: &PhysicalTableReader, ctx: &PlanCtx<'_>) -> String {
+    let table_plan = p
+        .table_plan
+        .as_ref()
+        .expect("PhysicalTableReader.table_plan must be set");
+    let table_plan_info = format!("data:{}", table_plan.explain_id(Some(ctx.vars.stmt_ctx())));
+    if p.read_req_type == MPP {
+        return format!(
+            "MppVersion: {}, {}",
+            ctx.vars.choose_mpp_version(),
+            table_plan_info
+        );
+    }
+    table_plan_info
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalTableReader.ExplainNormalizedInfo L1
+pub fn table_reader_explain_normalized_info(_p: &PhysicalTableReader) -> String {
+    String::new()
+}
+
+/// OperatorInfo return other operator information to be explained.
+// go: PhysicalTableReader.OperatorInfo L1 [M-CTX]
+pub fn table_reader_operator_info(
+    p: &PhysicalTableReader,
+    ctx: &PlanCtx<'_>,
+    _normalized: bool,
+) -> String {
+    let table_plan = p
+        .table_plan
+        .as_ref()
+        .expect("PhysicalTableReader.table_plan must be set");
+    format!("data:{}", table_plan.explain_id(Some(ctx.vars.stmt_ctx())))
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalIndexReader.ExplainInfo L1 [M-CTX]
+pub fn index_reader_explain_info(p: &PhysicalIndexReader, ctx: &PlanCtx<'_>) -> String {
+    let index_plan = p
+        .index_plan
+        .as_ref()
+        .expect("PhysicalIndexReader.index_plan must be set");
+    format!("index:{}", index_plan.explain_id(Some(ctx.vars.stmt_ctx())))
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalIndexReader.ExplainNormalizedInfo L1
+pub fn index_reader_explain_normalized_info(p: &PhysicalIndexReader) -> String {
+    let index_plan = p
+        .index_plan
+        .as_ref()
+        .expect("PhysicalIndexReader.index_plan must be set");
+    format!("index:{}", index_plan.tp())
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalIndexLookUpReader.ExplainInfo L1
+pub fn index_look_up_reader_explain_info(p: &PhysicalIndexLookUpReader) -> String {
+    let mut str_s = String::new();
+    // The children can be inferred by the relation symbol.
+    if let Some(lim) = &p.pushed_limit {
+        str_s.push_str(&format!(
+            "limit embedded(offset:{}, count:{})",
+            lim.offset, lim.count
+        ));
+    }
+    str_s
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalSelection.ExplainInfo L1 [M-CTX]
+pub fn selection_explain_info(p: &PhysicalSelection, ctx: &PlanCtx<'_>) -> String {
+    let ectx = ctx.eval_ctx();
+    let s = sorted_explain_expression_list(&*ectx, &p.conditions);
+    let mut expr_str = String::from_utf8_lossy(&s).into_owned();
+    let stream_cnt = p.base.tiflash_fine_grained_shuffle_stream_count;
+    if stream_cnt > 0 {
+        expr_str.push_str(&format!(", stream_count: {stream_cnt}"));
+    }
+    expr_str
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalSelection.ExplainNormalizedInfo L1
+pub fn selection_explain_normalized_info(p: &PhysicalSelection) -> String {
+    let s = if IgnoreInlistPlanDigest.load(Ordering::SeqCst) {
+        sorted_explain_expression_list_ignore_inlist(&p.conditions)
+    } else {
+        sorted_explain_normalized_expression_list(&p.conditions)
+    };
+    String::from_utf8_lossy(&s).into_owned()
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalProjection.ExplainInfo L1 [M-CTX]
+pub fn projection_explain_info(p: &PhysicalProjection, ctx: &PlanCtx<'_>) -> String {
+    let eval_ctx = ctx.eval_ctx();
+    let enable_redact_log = &ctx.vars.enable_redact_log;
+    let s = explain_expression_list(&*eval_ctx, &p.exprs, p.sp.schema(), enable_redact_log);
+    let mut expr_str = String::from_utf8_lossy(&s).into_owned();
+    let stream_cnt = p.sp.base.tiflash_fine_grained_shuffle_stream_count;
+    if stream_cnt > 0 {
+        expr_str.push_str(&format!(", stream_count: {stream_cnt}"));
+    }
+    expr_str
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalProjection.ExplainNormalizedInfo L1
+pub fn projection_explain_normalized_info(p: &PhysicalProjection) -> String {
+    let s = if IgnoreInlistPlanDigest.load(Ordering::SeqCst) {
+        sorted_explain_expression_list_ignore_inlist(&p.exprs)
+    } else {
+        sorted_explain_normalized_expression_list(&p.exprs)
+    };
+    String::from_utf8_lossy(&s).into_owned()
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalTableDual.ExplainInfo L1
+pub fn table_dual_explain_info(p: &PhysicalTableDual) -> String {
+    format!("rows:{}", p.row_count)
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalSort.ExplainInfo L1 [M-CTX]
+pub fn sort_explain_info(p: &PhysicalSort, ctx: &PlanCtx<'_>) -> String {
+    let ectx = ctx.eval_ctx();
+    let mut buffer = String::new();
+    explain_by_items(&*ectx, &mut buffer, &p.by_items);
+    let stream_cnt = p.base.tiflash_fine_grained_shuffle_stream_count;
+    if stream_cnt > 0 {
+        buffer.push_str(&format!(", stream_count: {stream_cnt}"));
+    }
+    buffer
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalLimit.ExplainInfo L1 [M-CTX]
+pub fn limit_explain_info(p: &PhysicalLimit, ctx: &PlanCtx<'_>) -> String {
+    let ectx = ctx.eval_ctx();
+    let redact = ctx.vars.enable_redact_log.as_str();
+    let mut buffer = String::new();
+    if !p.get_partition_by().is_empty() {
+        explain_partition_by(&*ectx, &mut buffer, p.get_partition_by(), false);
+        buffer.push_str(", ");
+    }
+    if redact == RedactLogDisable {
+        buffer.push_str(&format!("offset:{}, count:{}", p.offset, p.count));
+        if let Some(prefix_col) = &p.prefix_col {
+            let col_s = prefix_col.column_explain_info(&*ectx, false);
+            buffer.push_str(&format!(
+                ", prefix_col:{}, prefix_len:{}",
+                String::from_utf8_lossy(&col_s),
+                p.prefix_len
+            ));
+        }
+    } else if redact == RedactLogMarker {
+        buffer.push_str(&format!("offset:‹{}›, count:‹{}›", p.offset, p.count));
+        if let Some(prefix_col) = &p.prefix_col {
+            let col_s = prefix_col.column_explain_info(&*ectx, false);
+            buffer.push_str(&format!(
+                ", prefix_col:‹{}›, prefix_len:‹{}›",
+                String::from_utf8_lossy(&col_s),
+                p.prefix_len
+            ));
+        }
+    } else if redact == RedactLogEnable {
+        buffer.push_str("offset:?, count:?");
+        if p.prefix_col.is_some() {
+            buffer.push_str(", prefix_col:?, prefix_len:?");
+        }
+    }
+    buffer
+}
+
+/// ExplainInfo implements Plan interface.
+// go: basePhysicalAgg.ExplainInfo L1 [M-CTX]
+pub fn base_physical_agg_explain_info(p: &BasePhysicalAgg, ctx: &PlanCtx<'_>) -> String {
+    base_physical_agg_explain_info_impl(p, ctx, false)
+}
+
+// go: basePhysicalAgg.explainInfo L1 [M-CTX]
+fn base_physical_agg_explain_info_impl(
+    p: &BasePhysicalAgg,
+    ctx: &PlanCtx<'_>,
+    normalized: bool,
+) -> String {
+    let ectx = ctx.eval_ctx();
+    let mut builder = String::new();
+    if !p.group_by_items.is_empty() {
+        builder.push_str("group by:");
+        let gb = if normalized {
+            sorted_explain_normalized_expression_list(&p.group_by_items)
+        } else {
+            sorted_explain_expression_list(&*ectx, &p.group_by_items)
+        };
+        builder.push_str(&String::from_utf8_lossy(&gb));
+        builder.push_str(", ");
+    }
+    let cols = &p.sp.schema().columns;
+    for (i, agg_func) in p.agg_funcs.iter().enumerate() {
+        builder.push_str("funcs:");
+        let col_bytes = if normalized {
+            cols[i].explain_normalized_info()
+        } else {
+            cols[i].explain_info(&*ectx)
+        };
+        builder.push_str(&explain_agg_func(&*ectx, agg_func, normalized));
+        builder.push_str("->");
+        builder.push_str(&String::from_utf8_lossy(&col_bytes));
+        if i + 1 < p.agg_funcs.len() {
+            builder.push_str(", ");
+        }
+    }
+    let stream_cnt = p.sp.base.tiflash_fine_grained_shuffle_stream_count;
+    if stream_cnt > 0 {
+        builder.push_str(&format!(", stream_count: {stream_cnt}"));
+    }
+    builder
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: basePhysicalAgg.ExplainNormalizedInfo L1 [M-CTX]
+pub fn base_physical_agg_explain_normalized_info(p: &BasePhysicalAgg, ctx: &PlanCtx<'_>) -> String {
+    base_physical_agg_explain_info_impl(p, ctx, true)
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalTopN.ExplainInfo L1 [M-CTX]
+pub fn top_n_explain_info(p: &PhysicalTopN, ctx: &PlanCtx<'_>) -> String {
+    let ectx = ctx.eval_ctx();
+    let mut buffer = String::new();
+    if !p.get_partition_by().is_empty() {
+        explain_partition_by(&*ectx, &mut buffer, p.get_partition_by(), false);
+        buffer.push(' ');
+    }
+    if !p.by_items.is_empty() {
+        // Add order by text to separate partition by. Otherwise, do not add order by to
+        // avoid breaking existing TopN tests.
+        if !p.get_partition_by().is_empty() {
+            buffer.push_str("order by ");
+        }
+        explain_by_items(&*ectx, &mut buffer, &p.by_items);
+    }
+    match ctx.vars.enable_redact_log.as_str() {
+        RedactLogDisable => {
+            buffer.push_str(&format!(", offset:{}, count:{}", p.offset, p.count));
+            if let Some(prefix_col) = &p.prefix_col {
+                let col_s = prefix_col.column_explain_info(&*ectx, false);
+                buffer.push_str(&format!(
+                    ", prefix_col:{}, prefix_len:{}",
+                    String::from_utf8_lossy(&col_s),
+                    p.prefix_len
+                ));
+            }
+        }
+        RedactLogMarker => {
+            buffer.push_str(&format!(", offset:‹{}›, count:‹{}›", p.offset, p.count));
+            if let Some(prefix_col) = &p.prefix_col {
+                let col_s = prefix_col.column_explain_info(&*ectx, false);
+                buffer.push_str(&format!(
+                    ", prefix_col:‹{}›, prefix_len:‹{}›",
+                    String::from_utf8_lossy(&col_s),
+                    p.prefix_len
+                ));
+            }
+        }
+        RedactLogEnable => {
+            buffer.push_str(", offset:?, count:?");
+            if p.prefix_col.is_some() {
+                buffer.push_str(", prefix_col:?, prefix_len:?");
+            }
+        }
+        _ => {}
+    }
+    buffer
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalTopN.ExplainNormalizedInfo L1 [M-CTX]
+pub fn top_n_explain_normalized_info(p: &PhysicalTopN, ctx: &PlanCtx<'_>) -> String {
+    let ectx = ctx.eval_ctx();
+    let mut buffer = String::new();
+    if !p.get_partition_by().is_empty() {
+        explain_partition_by(&*ectx, &mut buffer, p.get_partition_by(), true);
+        buffer.push(' ');
+    }
+    if !p.by_items.is_empty() {
+        // Add order by text to separate partition by. Otherwise, do not add order by to
+        // avoid breaking existing TopN tests.
+        if !p.get_partition_by().is_empty() {
+            buffer.push_str("order by ");
+        }
+        explain_normalized_by_items(&mut buffer, &p.by_items);
+    }
+    buffer
+}
+
+// go: explainNormalizedByItems L1
+pub fn explain_normalized_by_items(buffer: &mut String, by_items: &[ByItems]) {
+    for (i, item) in by_items.iter().enumerate() {
+        let s = item.expr.explain_normalized_info();
+        buffer.push_str(&String::from_utf8_lossy(&s));
+        if item.desc {
+            buffer.push_str(":desc");
+        }
+        if i + 1 < by_items.len() {
+            buffer.push_str(", ");
+        }
+    }
 }

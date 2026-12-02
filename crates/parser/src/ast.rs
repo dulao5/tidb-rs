@@ -788,7 +788,18 @@ pub enum Stmt {
     Execute(Box<ExecuteStmt>),
     /// `KillStmt` (`KILL [TIDB] [CONNECTION | QUERY] <id | expr>`).
     Kill(Box<KillStmt>),
+    /// `ExplainStmt` (`EXPLAIN [ANALYZE] [FORMAT = <fmt>] <stmt>`).
+    Explain(Box<ExplainStmt>),
     Unported(Box<Node>),
+}
+
+/// `ast.ExplainStmt` (`EXPLAIN [ANALYZE] [FORMAT = <fmt>] <stmt>`).
+// go: ast.ExplainStmt L1
+#[derive(Debug)]
+pub struct ExplainStmt {
+    pub stmt: Stmt,
+    pub format: String,
+    pub analyze: bool,
 }
 
 /// `ast.KillStmt` (`KILL [TIDB] [CONNECTION | QUERY] <id | expr>`).
