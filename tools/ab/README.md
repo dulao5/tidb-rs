@@ -61,8 +61,9 @@ parameters):
   same 1235 => `unsupported` (tolerance T1; A answering 1235 with another text counts the same); any other 1235 is a normal error; anything else (one side errors, another code / SQLSTATE / message, connection errors,
   timeouts) => `mismatch`.
 - OK packets: affected rows and warning count. Warnings: when either side reports any, `SHOW
-  WARNINGS` runs on both and must be identical, except (tolerance T6, prototype path only) A's
-  optimizer-time `skip prepared plan-cache: <reason>` warnings that B does not report, when the
+  WARNINGS` runs on both and must be identical, except (prototype plan-cache warning tolerance T6,
+  prototype path only) A's optimizer-time `skip prepared plan-cache: <reason>` and rebuild-time
+  `skip plan-cache: plan rebuild failed, <reason>` warnings that B does not report, when the
   route trace says B answered on the prototype (`--b-status` given, engine `poc`).
 
 A mismatch that an approved ruling of the divergence ledger covers (`docs/testing/rulings.toml`,

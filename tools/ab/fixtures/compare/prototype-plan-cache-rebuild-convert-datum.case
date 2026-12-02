@@ -1,0 +1,14 @@
+# Prototype plan-cache warning tolerance (T6): out-of-INT32-range point_select on Go emits both
+# the rebuild-time constant-conversion skip and the TableDual optimizer skip (#664).
+sql: SELECT c FROM sbtest1 WHERE id = ?
+cols: c
+b_engine: poc
+tolerance: T6
+class: unordered
+verdict: match
+[a]
+[b]
+[a_warnings]
+Warning|1105|skip plan-cache: plan rebuild failed, Convert constant to datum is failed, because the constant has changed after the covert
+Warning|1105|skip prepared plan-cache: get a TableDual plan
+[b_warnings]

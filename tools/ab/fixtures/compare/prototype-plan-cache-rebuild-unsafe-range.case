@@ -1,0 +1,15 @@
+# Prototype plan-cache warning tolerance (T6): B answered on the prototype (route engine poc);
+# A's extra warning is Go's rebuild-time plan-cache skip after an earlier empty range (#664).
+sql: SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?
+cols: c
+b_engine: poc
+tolerance: T6
+class: unordered
+verdict: match
+[a]
+x
+[b]
+x
+[a_warnings]
+Warning|1105|skip plan-cache: plan rebuild failed, rebuild to get an unsafe range
+[b_warnings]
