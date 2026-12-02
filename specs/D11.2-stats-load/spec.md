@@ -1,6 +1,6 @@
 # D11.2 统计信息加载与缓存（spec）
 
-状态：第 1 部分（VS2-06a：只读统计缓存、引导、异步加载队列与 KV 直读存储层）实现中（2026-12-01）。块：D11.2（ROADMAP P3），crate `tidb-statistics`（N0 rank 10）与 `tidb-domain`（N0 rank 12，提供只读 KV 快照读取实现）。相关：[VS2 计划](../VS2-sysbench-readonly/plan.md) §3.2、§4.3、§6.1、§9.2；[D11.1 spec](../D11.1-statistics/spec.md)；[N0](../exceptions/N0-crate-layering/spec.md)；[N13](../exceptions/N13-shared-metadata/spec.md)（共享元数据不可变规则）。
+状态：第 1 部分（VS2-06a）与第 2 部分（VS2-06b：同步统计加载、优化器收集/等待点、`Domain` 后台统计循环与 `getStatsTable`/`getLatestVersionFromStatsTable`/`LoadTableStats` 接线）已完成实现（2026-12-02）。块：D11.2（ROADMAP P3），crate `tidb-statistics`（N0 rank 10）、`tidb-domain`（N0 rank 12）与 `tidb-planner`（N0 rank 13）。相关：[VS2 计划](../VS2-sysbench-readonly/plan.md) §3.2、§4.3、§6.1、§6.2、§9.2；[D11.1 spec](../D11.1-statistics/spec.md)；[N0](../exceptions/N0-crate-layering/spec.md)；[N13](../exceptions/N13-shared-metadata/spec.md)（共享元数据不可变规则）。
 
 引用：Go TiDB `v8.5.8`（`8b857efa2`），路径相对于 `pkg/`。
 
@@ -27,10 +27,19 @@ Go 范围：`pkg/statistics/asyncload/`、`pkg/statistics/handle/`（不含只�
 | `statistics/handle/handle.go` | `crates/statistics/src/handle/mod.rs` | `Handle`（`NewHandle`、`GetPhysicalTableStats`、`GetNonPseudoPhysicalTableStats`、`isSystemTable`、`Clear`、`Close`；写路径 `FlushStats`/`StartWorker` 保持只读边界桩） |
 | `tidb-domain` 直读实现（glue，L2 承载） | `crates/domain/src/stats_kv.rs` | `DomainStatsStorageReader`：基于 `tidb-infoschema` 实时 `TableInfo` + `tidb-tablecodec::rowcodec` + `Storage::get_snapshot` 实现 `StatsStorageReader`，支持单次加载单快照、聚簇/非聚簇双布局与 `idx_ver` 范围扫描 |
 
-### 1.2 第 2 部分与边界（VS2-06b 及其他块）
+### 1.2 第 2 部分（VS2-06b）与边界
 
-- **VS2-06b（`blocked-by:D11.2`）**：同步统计加载（`pkg/statistics/handle/syncload/`）、优化器收集与等待规则（`rule_collect_plan_stats.go`）、`Domain` 统计句柄生命周期与 3 秒后台循环（`D06.5` 8 个函数）、`getStatsTable`/`getLatestVersionFromStatsTable` 接线与真集群对照测试。
-- **不移植写路径（`X`）**：`FlushStats`（`DumpStatsDeltaToKV`）、`StartWorker`（`StatsUsage.StartWorker`）、`StatsMetaCountAndModifyCountForUpdate` 的 `FOR UPDATE` 加锁读、内部 SQL 会话池 `SysSessionPool`。在只读节点中，写路径/加锁读返回显式 `blocked("X", ...)` 或在只读语义下安全无操作（见 §4）。
+覆盖 VS2 `functions.tsv` 中 `VS2-06b` 的全部 **31 个待移植函数 + 1 个不移植标注**（`CollectPredicateColumnsPoint.expandStatsNeededColumnsForStaticPruning` 标 `EXC.B1`，合计 1,017 行 Go 函数体，跨 D11.2 15 个、D09.13 8+1 个、D06.5 8 个）：
+
+| Go 文件 | Rust 文件 | 内容 |
+|---|---|---|
+| `statistics/handle/syncload/stats_syncload.go` | `crates/statistics/src/handle/syncload.rs` | 14 个同步加载函数：`GetSyncLoadConcurrencyByCPU`、`NewStatsSyncLoad`、`SendLoadRequests`（单飞去重）、`SyncWaitStatsLoad`（含 drop guard 清理与超时指标）、`removeHistLoadedColumns`、`AppendNeededItem`、`SubLoadWorker`、`HandleOneTask`、`isVaildForRetry`、`handleOneItemTask`、`readStatsForOneItem`、`drainColTask`（优先队列 + 超时降级）、`writeToTimeoutChan`、`updateCachedItem`（N13 写时复制） |
+| `planner/core/logical_plan_builder.go` | `crates/planner/src/core/logical_plan_builder.rs` | `getLatestVersionFromStatsTable`（接入 `NewPlanCacheKey` 驱动 `tidb_plan_cache_invalidation_on_fresh_stats`）与 `getStatsTable`（解除无句柄简化，完整接入 `OptObjectiveDeterminate`、空表/过期/未初始化伪统计与指标；无 `StatsHandle` 时保持伪统计兼容） |
+| `planner/core/rule_collect_plan_stats.go`、`optimizer.go` | `crates/planner/src/core/rule_collect_plan_stats.rs`、`optimizer.rs` | 8 个规则与辅助函数：`CollectPredicateColumnsPoint.markAtLeastOneFullStatsLoadForEachTable`、`CollectDependingVirtualCols`、`collectSyncIndices`、`collectHistNeededItems`、`RequestLoadStats`、`SyncWaitStatsLoad`、`SyncWaitStatsLoadPoint.{Name,Optimize}`（移除 `optimizer.rs` 中 `StatsLoadPoint` / `SYNC_WAIT_STATS_LOAD_POINT` 桩；`expandStatsNeededColumnsForStaticPruning` 标 `EXC.B1`） |
+| `planner/core/stats.go`、`physical_plans.go`、`point_get_plan.go` | 同路径 `.rs` | 接通 `loadTableStats` 与 `PhysicalTableReader`/`PhysicalIndexReader`/`PhysicalIndexLookUpReader`/`PointGetPlan` 的 `LoadTableStats`（移除 4 处 `blocked-by:D10.2` 桩） |
+| `domain/domain.go` | `crates/domain/src/domain.rs` | 8 个统计句柄与后台循环方法：`StatsHandle`、`CreateStatsHandle`、`LoadAndUpdateStatsLoop`、`UpdateTableStatsLoop`、`StartLoadStatsSubWorkers`、`initStats`、`loadStatsWorker`、`asyncLoadHistogram`；在 `Domain::start` 中接入 2 线程 `ControlRuntime`，在 `Domain::close` 中有序退出并关闭 `StatsHandle` |
+
+- **不移植写路径（`X`）**：`FlushStats`（`DumpStatsDeltaToKV`）、`StartWorker`（`StatsUsage.StartWorker`）、`StatsMetaCountAndModifyCountForUpdate` 的 `FOR UPDATE` 加锁读、内部 SQL 会话池 `SysSessionPool`，以及 `Domain.UpdateTableStatsLoop` 中的 `statsOwner` 选举、`deltaUpdateTickerWorker`、`dumpColStatsUsageWorker`、`gcStatsWorker`、`autoAnalyzeWorker`、`analyzeJobsCleanupWorker`、`indexUsageWorker`（只读节点按 N11 §4.1 委托给集群中的 Go TiDB）。
 
 ## 2. 承载方式与关键工程契约（L2）
 
@@ -77,7 +86,11 @@ Go 范围：`pkg/statistics/asyncload/`、`pkg/statistics/handle/`（不含只�
 5. **`Handle.isSystemTable`（`handle.go:283`）**：
    - Go 通过 `SPool().Get()` 取会话再取 `InfoSchema`；Rust 直接读取 `Handle` 持有的 `InfoSchema` 提供者（或传入的 `InfoSchemaV2`），逻辑与 `autoid.IsMemSchemaID`、`systemDBIDCache` 及 `filter.IsSystemSchema` 完全一致。
 6. **Panic 守卫与结构化日志（`CLAUDE.md` 规则 12）**：
-   - Go 的 `defer recover()`（`lfu_cache.go:158,168,211`、`bootstrap.go:174`）全部使用 `tidb_base::panic_guard::catch_unwind_capture`，日志全部经 `tidb_base::log_*!` 输出，字段名与消息字面量与 Go 对齐。
+   - Go 的 `defer recover()`（`lfu_cache.go:158,168,211`、`bootstrap.go:174`、`stats_syncload.go:265,310`、`domain.go:2651,2676,2709`）全部使用 `tidb_base::panic_guard::catch_unwind_capture` / `catch_unwind_future`，日志全部经 `tidb_base::log_*!` 输出，字段名与消息字面量与 Go 对齐。
+7. **同步加载单飞去重与跨运行时等待（`L2`，`stats_syncload.go:67,86,509`）**：
+   - Go 使用包级 `singleflight.Group` 并在 `DoChan` 内为每个去重键启动协程；Rust 在 `StatsSyncLoad` 实例内维护带超时的 `SyncLoadSingleFlight`（避免并行单元测试跨实例串扰，生产环境单 `Domain` 单 `Handle` 语义完全等价），并通过有界双队列（`NeededItemsCh` / `TimeoutItemsCh`）与 `StatsLoadWaiter`（`Mutex + Condvar`）连接同步规划器线程（`ExecPool`）与异步 `SubLoadWorker`（2 线程 `ControlRuntime`），任务丢弃或 `Domain::close` 时通过 `Drop` 自动释放单飞键与唤醒等待者。
+8. **`Domain` 统计循环只读裁剪（`L2`，`domain.go:2516-2737`）**：
+   - `Domain::update_table_stats_loop` 仅启动只读的 `loadStatsWorker`（先 `initStats` 再按 `statsLease` 周期调 `StatsHandle::update`）与 `asyncLoadHistogram`（等待 `InitStatsDone` 后周期调 `LoadNeededHistograms`），不参与 `statsOwner` 竞选、不启动写路径 worker；`Domain::start` 自动启动 `LoadAndUpdateStatsLoop` 并在 `Domain::close` 统一回收。
 
 ## 5. 测试
 
@@ -90,4 +103,9 @@ Go 范围：`pkg/statistics/asyncload/`、`pkg/statistics/handle/`（不含只�
   - **单快照一致性**：在 `InitStatsLite`、`InitStats`、`StatsCacheImpl.Update`、`LoadNeededHistograms` 期间并发推进 store 最新版本并写入新版数据，断言整个加载全程只申请 1 次 `current_version`，6 张表与全部分页任务读到同一 snapshot ts，无撕裂状态；
   - **双表布局等价性**：同时构造 v8.5.8 聚簇布局（`PKIsHandle` / `IsCommonHandle`）与历史升级非聚簇布局（`_tidb_rowid` + `PRIMARY`/`tbl`/`idx_ver`/`idx_1` 索引），验证两种布局读出的 `statistics::Table` 逐字段完全等价；
   - **`idx_ver` 增量索引扫描**：记录 mock `Snapshot` 的每次 `iter(start, end)` 与 `get(key)` 范围，显式断言 `StatsCacheImpl.Update` 仅扫描 `idx_ver` 索引中 `> last_version` 区间并按需回表，**零次**全表扫描 `mysql.stats_meta` 记录前缀；
-  - **2 线程 `ControlRuntime` 有界并发**：在 2 线程 `ControlRuntime` 上并发运行多表分页 `InitStats` 与高频 5ms 探针任务，验证无死锁、并发度受控、探针延迟不饥饿。
+  - **2 线程 `ControlRuntime` 有界并发与 10,000 表容量测试**：在 2 线程 `ControlRuntime` 上构造 10,000 张表（每表含 `stats_meta` + 列直方图/TopN/桶 + 二级索引直方图/TopN/桶），与 50ms MDL/health 心跳并发执行 `InitStatsLite` 与全量并发 `InitStats`（`max_concurrency=4`），验证单快照、无饿死并输出实测耗时/RSS/最大心跳延迟。
+  - **`Domain` 统计循环测试**：在聚簇与非聚簇双布局下验证 `LoadAndUpdateStatsLoop` → `InitStatsLite` → `SubLoadWorker` 同步加载 → `loadStatsWorker` 经 `idx_ver` 增量刷新 → `Domain::close` 优雅退出。
+- `crates/planner` 端到端集成测试（`crates/planner/tests/stats_syncload.rs`）：
+  - 冷启动 `InitStatsLite` 后首条 `SELECT c FROM sbtest1 WHERE k = 42` 经 `CollectPredicateColumnsPoint` → `RequestLoadStats` → `SubLoadWorker` → `SyncWaitStatsLoadPoint` 加载真实直方图与 TopN，使 `estRows` 命中真实 TopN（聚簇与非聚簇双布局）；
+  - 模拟 `ANALYZE` 推进 `mysql.stats_meta.version`（`idx_ver` 增量扫）→ `getLatestVersionFromStatsTable` 推进 → `tidb_plan_cache_invalidation_on_fresh_stats` 自动使旧缓存失效并重新缓存（聚簇与非聚簇双布局）；
+  - `CollectDependingVirtualCols`、`SyncWaitStatsLoad` 超时与 `StatsLoadPseudoTimeout` 开/关行为、`LoadTableStats` 写入 `UsedStatsInfo`。

@@ -27,8 +27,8 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use tidb_base::contextutil::{
     PlanCacheTracker, RangeFallbackHandler, SQLWarn, WarnAppender, WarnHandlerExtRef,
@@ -48,7 +48,7 @@ use crate::errctx;
 use tidb_kv::copr::{ResourceGroupTagBuilder, new_resource_group_tag_builder};
 use tidb_memory::action::LogOnExceed;
 use tidb_memory::tracker::{Tracker, init_tracker};
-use tidb_model::{TableInfo, TableItemID};
+use tidb_model::{StatsLoadItem, TableInfo, TableItemID};
 
 static TASK_ID_ALLOC: AtomicU64 = AtomicU64::new(0);
 
@@ -464,6 +464,12 @@ pub struct StatementContext {
     pub weak_consistency: bool,
     /// StatsLoad.Timeout: the timeout of the synchronous stats loading.
     pub stats_load_timeout: Duration,
+    /// StatsLoad.NeededItems: columns/indices whose stats are needed for planner.
+    pub stats_load_needed_items: Vec<StatsLoadItem>,
+    /// StatsLoad.ResultCh: waiters receiving synchronous stats loading results.
+    pub stats_load_result_ch: Vec<Arc<StatsLoadWaiter>>,
+    /// StatsLoad.LoadStartTime: load start time for latency metrics.
+    pub stats_load_start_time: Option<Instant>,
     /// SysdateIsNow indicates whether sysdate() is an alias of now() in this statement
     pub sysdate_is_now: bool,
     /// RCCheckTS indicates the current read-consistency read select statement will use
@@ -638,6 +644,9 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         wait_lock_lease_time: Duration::ZERO,
         weak_consistency: false,
         stats_load_timeout: Duration::ZERO,
+        stats_load_needed_items: Vec::new(),
+        stats_load_result_ch: Vec::new(),
+        stats_load_start_time: None,
         sysdate_is_now: false,
         rc_check_ts: false,
         is_sql_registered: AtomicBool::new(false),
@@ -1690,6 +1699,74 @@ impl UsedStatsInfo {
     // go: UsedStatsInfo.Values L1 [M-MAPORDER]
     pub fn values(&self) -> Vec<Arc<Mutex<UsedStatsInfoForTable>>> {
         lock(&self.store).values().cloned().collect()
+    }
+}
+
+/// Result channel waiter for a singleflight synchronous stats load request
+/// (Go `<-chan singleflight.Result` stored in `StatementContext.StatsLoad.ResultCh`).
+#[derive(Debug)]
+pub struct StatsLoadWaiter {
+    state: Mutex<Option<Result<StatsLoadResult, Error>>>,
+    cvar: Condvar,
+}
+
+impl StatsLoadWaiter {
+    /// Creates an incomplete waiter.
+    // glue: constructor for singleflight StatsLoadWaiter
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(None),
+            cvar: Condvar::new(),
+        })
+    }
+
+    /// Creates an already-completed waiter (e.g. immediate send timeout).
+    // glue: constructor for pre-completed StatsLoadWaiter
+    pub fn ready(res: Result<StatsLoadResult, Error>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(Some(res)),
+            cvar: Condvar::new(),
+        })
+    }
+
+    /// Marks the waiter completed (idempotent: first completion wins) and wakes all waiters.
+    // glue: completes singleflight StatsLoadWaiter
+    pub fn complete(&self, res: Result<StatsLoadResult, Error>) {
+        let mut guard = lock(&self.state);
+        if guard.is_none() {
+            *guard = Some(res);
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Waits up to `timeout` for the result; returns `None` on timeout.
+    // glue: synchronous bounded wait for SyncWaitStatsLoad
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<Result<StatsLoadResult, Error>> {
+        let mut guard = lock(&self.state);
+        if let Some(res) = guard.as_ref() {
+            return Some(res.clone());
+        }
+        if timeout.is_zero() {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return guard.as_ref().cloned();
+            }
+            let (g, wait_res) = self
+                .cvar
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if let Some(res) = guard.as_ref() {
+                return Some(res.clone());
+            }
+            if wait_res.timed_out() {
+                return None;
+            }
+        }
     }
 }
 

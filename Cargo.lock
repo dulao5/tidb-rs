@@ -4113,12 +4113,14 @@ dependencies = [
  "tidb-model",
  "tidb-parser",
  "tidb-privilege",
+ "tidb-runtime",
  "tidb-sessionctx",
  "tidb-statistics",
  "tidb-store",
  "tidb-tablecodec",
  "tidb-types",
  "tipb",
+ "tokio",
 ]
 
 [[package]]

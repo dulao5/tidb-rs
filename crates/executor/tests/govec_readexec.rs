@@ -497,6 +497,7 @@ impl SessionContext for ReplaySession {
             privilege_manager: None,
             session_manager: None,
             domain_accessor: None,
+            stats_handle: None,
         }
     }
 }

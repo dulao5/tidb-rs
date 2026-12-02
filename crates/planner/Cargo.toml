@@ -62,6 +62,9 @@ serde_json = { workspace = true }
 flate2 = "1.0"
 # The protobuf bytes of ToPB / SetIntoPB (tests/govec_postprocess.rs).
 protobuf = { workspace = true }
+# ControlRuntime & tokio for end-to-end Domain + syncload planner integration tests.
+tidb-runtime = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

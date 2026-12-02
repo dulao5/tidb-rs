@@ -1509,6 +1509,7 @@ impl SessionContext for SessionCore {
                     }) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
                 }
             }),
+            stats_handle: self.get_domain().and_then(|d| d.stats_handle()),
         }
     }
     // glue: interface method sessiontxn.TxnManager.GetSnapshotWithStmtReadTS

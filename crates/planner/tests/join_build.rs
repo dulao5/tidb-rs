@@ -831,6 +831,7 @@ fn plan_as(user: &str, sql: &str) -> Result<(), Error> {
         privilege_manager: Some(pm),
         session_manager: None,
         domain_accessor: None,
+        stats_handle: None,
     };
     optimize_ast_node(&parts, &mut vars, &mut node_w, &*is_dyn).map(|_| ())
 }

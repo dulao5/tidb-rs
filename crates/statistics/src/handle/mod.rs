@@ -8,6 +8,7 @@ pub mod cache;
 pub mod logutil;
 pub mod metrics;
 pub mod storage_read;
+pub mod syncload;
 pub mod util;
 
 use std::collections::HashSet;
@@ -18,7 +19,8 @@ use std::time::Duration;
 use tidb_base::Error;
 use tidb_base::structured_log::LogLevel;
 use tidb_infoschema::{InfoSchemaV2, autoid};
-use tidb_model::{TableInfo, TempTableNone};
+use tidb_model::{StatsLoadItem, TableInfo, TempTableNone};
+use tidb_sessionctx::stmtctx::StatementContext;
 use tokio::sync::watch;
 
 use crate::table::{Table, pseudo_table};
@@ -26,6 +28,7 @@ use crate::table::{Table, pseudo_table};
 use self::bootstrap::DEFAULT_INIT_STATS_MAX_CONCURRENCY;
 use self::cache::{CacheUpdate, StatsCacheDeps, StatsCacheImpl, new_stats_cache_impl};
 use self::storage_read::{StatsReader, StatsStorageReader};
+use self::syncload::{NeededItemTask, SkipColumnTypesProvider, StatsSyncLoad, new_stats_sync_load};
 use self::util::{LeaseGetter, TableInfoGetterImpl, new_lease_getter, new_table_info_getter};
 
 /// StatsOwnerKey is the stats owner path that is saved to etcd.
@@ -43,6 +46,7 @@ pub struct Handle {
     storage_reader: Arc<dyn StatsStorageReader>,
     stats_cache: Arc<StatsCacheImpl>,
     stats_reader: StatsReader,
+    stats_sync_load: Arc<StatsSyncLoad>,
     info_schema_provider: Option<InfoSchemaProvider>,
     system_db_id_cache: RwLock<HashSet<i64>>, // N13-allow: Go sync.Map caching system DB IDs, not shared stats metadata
     init_stats_done_tx: watch::Sender<bool>, // N13-allow: sticky InitStatsDone completion channel (Go chan struct{} closed once)
@@ -84,6 +88,13 @@ pub fn new_handle(
         Arc::clone(&lease_getter),
         Arc::clone(&table_info_getter),
     );
+    let stats_sync_load = new_stats_sync_load(
+        Arc::clone(&stats_cache),
+        Arc::clone(&storage_reader),
+        Arc::clone(&lease_getter),
+        Arc::clone(&table_info_getter),
+        info_schema_provider.clone(),
+    );
     let (init_stats_done_tx, _) = watch::channel(false);
     Ok(Arc::new(Handle {
         lease_getter,
@@ -91,6 +102,7 @@ pub fn new_handle(
         storage_reader,
         stats_cache,
         stats_reader,
+        stats_sync_load,
         info_schema_provider,
         system_db_id_cache: RwLock::new(HashSet::new()), // N13-allow: systemDBIDCache constructor
         init_stats_done_tx,
@@ -136,6 +148,73 @@ impl Handle {
     // glue: delegates to LeaseGetter.SetLease
     pub fn set_lease(&self, lease: Duration) {
         self.lease_getter.set_lease(lease);
+    }
+
+    /// Returns the synchronous stats loader (`StatsSyncLoad`).
+    // glue: accessor for StatsSyncLoad
+    pub fn stats_sync_load(&self) -> &Arc<StatsSyncLoad> {
+        &self.stats_sync_load
+    }
+
+    /// Installs an optional `tidb_analyze_skip_column_types` provider on `StatsSyncLoad`.
+    // glue: forwards sysvar provider to StatsSyncLoad
+    pub fn set_skip_column_types_provider(&self, provider: Option<SkipColumnTypesProvider>) {
+        self.stats_sync_load
+            .set_skip_column_types_provider(provider);
+    }
+
+    /// Sends sync-load requests for needed columns/indices.
+    // glue: promoted method StatsSyncLoad.SendLoadRequests on Handle
+    pub fn send_load_requests(
+        &self,
+        sc: &mut StatementContext,
+        needed_hist_items: &[StatsLoadItem],
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        self.stats_sync_load
+            .send_load_requests(sc, needed_hist_items, timeout)
+    }
+
+    /// Synchronously waits for pending sync-load requests until timeout.
+    // glue: promoted method StatsSyncLoad.SyncWaitStatsLoad on Handle
+    pub fn sync_wait_stats_load(&self, sc: &mut StatementContext) -> Result<(), Error> {
+        self.stats_sync_load.sync_wait_stats_load(sc)
+    }
+
+    /// Appends a single sync-load task to `NeededItemsCh` (for tests).
+    // glue: promoted method StatsSyncLoad.AppendNeededItem on Handle
+    pub fn append_needed_item(&self, task: NeededItemTask, timeout: Duration) -> Result<(), Error> {
+        self.stats_sync_load.append_needed_item(task, timeout)
+    }
+
+    /// Runs a background sync-load worker loop until `exit_rx` signals shutdown.
+    // glue: promoted method StatsSyncLoad.SubLoadWorker on Handle
+    pub async fn sub_load_worker(&self, exit_rx: watch::Receiver<bool>) {
+        self.stats_sync_load.sub_load_worker(exit_rx).await;
+    }
+
+    /// Processes a single sync-load task (primarily for tests).
+    // glue: promoted method StatsSyncLoad.HandleOneTask on Handle
+    pub async fn handle_one_task(
+        &self,
+        last_task: Option<NeededItemTask>,
+        exit_rx: &mut watch::Receiver<bool>,
+    ) -> (Option<NeededItemTask>, Option<Error>) {
+        self.stats_sync_load
+            .handle_one_task(last_task, exit_rx)
+            .await
+    }
+
+    /// Incrementally updates cached table stats since the last check version.
+    // glue: promoted method StatsCacheImpl.Update on Handle
+    pub async fn update(&self, is: &InfoSchemaV2) -> Result<(), Error> {
+        self.stats_cache.update(is, &[]).await
+    }
+
+    /// Loads asynchronously queued column/index histograms into the stats cache.
+    // glue: promoted method StatsReader.LoadNeededHistograms on Handle
+    pub async fn load_needed_histograms(&self, is: &InfoSchemaV2) -> Result<(), Error> {
+        self.stats_reader.load_needed_histograms(is).await
     }
 
     /// Marks `InitStats` / `InitStatsLite` complete (Go `close(statsHandle.InitStatsDone)`).
@@ -348,8 +427,9 @@ impl Handle {
     pub fn start_worker(&self) {}
 
     /// Close stops the stats cache and clears internal caches.
-    // go: Handle.Close L2 (read-only handle closes StatsCache and clears systemDBIDCache; no Pool/StatsUsage/StatsAnalyze)
+    // go: Handle.Close L2 (read-only handle closes StatsCache, StatsSyncLoad queues, and clears systemDBIDCache; no Pool/StatsUsage/StatsAnalyze)
     pub fn close(&self) {
+        self.stats_sync_load.close();
         self.stats_cache.close();
         self.reset_system_db_id_cache();
     }

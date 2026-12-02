@@ -1039,11 +1039,14 @@ fn hash_int64_uint64_map(key: &mut PlanCacheKey, m: &HashMap<i64, u64>) {
 
 /// What `NewPlanCacheKey` reads besides the session variables and the statement:
 /// `domain.GetDomain(sctx).InfoSchema().SchemaMetaVersion()` (read in RC and for
-/// `FOR UPDATE` reads only).
+/// `FOR UPDATE` reads only) and `domain.GetDomain(sctx).StatsHandle()` (read when
+/// `tidb_plan_cache_invalidation_on_fresh_stats` is ON).
 // glue: the arguments of NewPlanCacheKey that Go reaches through sctx
 pub struct PlanCacheKeyEnv<'a> {
     /// The domain's newest InfoSchema (`None`: no domain, version 0).
     pub domain_is: Option<&'a dyn InfoSchemaLookup>,
+    /// The domain's read-only statistics handle (`None`: no stats handle, version 0).
+    pub stats_handle: Option<&'a tidb_statistics::handle::Handle>,
 }
 
 /// NewPlanCacheKey creates the plan cache key for this statement.
@@ -1196,9 +1199,18 @@ pub fn new_plan_cache_key(
 
     // stats ver can affect cached plan
     if vars.plan_cache_invalidation_on_fresh_stats {
-        // getLatestVersionFromStatsTable of each table: 0 without a statistics handle
-        // (pseudo statistics, the new stack has no statistics handle, D11.x).
-        let stats_ver_hash: u64 = 0;
+        let mut stats_ver_hash: u64 = 0;
+        for t in &stmt.tbls {
+            // use '+' as the hash function for simplicity, matching Go plan_cache_utils.go:385.
+            stats_ver_hash = stats_ver_hash.wrapping_add(
+                crate::core::logical_plan_builder::get_latest_version_from_stats_table(
+                    env.stats_handle,
+                    vars,
+                    t,
+                    t.id,
+                ),
+            );
+        }
         key.push_u64(stats_ver_hash);
     }
 

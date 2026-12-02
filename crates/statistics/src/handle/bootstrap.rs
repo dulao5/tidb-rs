@@ -83,9 +83,16 @@ pub struct InitStatsTask {
     pub end_tid: i64,
 }
 
+/// Updates `INIT_STATS_PERCENTAGE` (f64 bits) matching Go `initstats.InitStatsPercentage.Store`.
 // glue: helper updating INIT_STATS_PERCENTAGE (f64 bits)
-fn store_init_stats_percentage(pct: f64) {
+pub fn store_init_stats_percentage(pct: f64) {
     INIT_STATS_PERCENTAGE.store(pct.to_bits(), Ordering::SeqCst);
+}
+
+/// Reads `INIT_STATS_PERCENTAGE` (f64) matching Go `initstats.InitStatsPercentage.Load`.
+// glue: helper reading INIT_STATS_PERCENTAGE (f64)
+pub fn load_init_stats_percentage() -> f64 {
+    f64::from_bits(INIT_STATS_PERCENTAGE.load(Ordering::SeqCst))
 }
 
 /// genInitStatsHistogramsSQL generates the SQL to load all stats_histograms records.

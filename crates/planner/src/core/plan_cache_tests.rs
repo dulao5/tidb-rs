@@ -794,6 +794,7 @@ fn test_parts() -> crate::planctx::SessionPlanCtx {
         privilege_manager: None,
         session_manager: None,
         domain_accessor: None,
+        stats_handle: None,
     }
 }
 
@@ -1076,7 +1077,10 @@ fn plan_cache_key_distinguishes_parse_sql_mode() {
 
         let mut v = vars();
         v.sql_mode = 0; // execution-time sql_mode is '' for both
-        let env = PlanCacheKeyEnv { domain_is: None };
+        let env = PlanCacheKeyEnv {
+            domain_is: None,
+            stats_handle: None,
+        };
         let (_, ok1, r1) = new_plan_cache_key(&mut v, &mut s_old, &env).unwrap();
         let (_, ok2, r2) = new_plan_cache_key(&mut v, &mut s_new, &env).unwrap();
         assert!(ok1, "{r1}");

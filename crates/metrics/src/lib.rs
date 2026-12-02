@@ -748,6 +748,60 @@ static STATS_DELTA_LOAD_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
         exp_buckets(0.01, 2.0, 24),
     )
 });
+static PSEUDO_ESTIMATION_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "statistics", "pseudo_estimation_total"),
+        "Counter of pseudo estimation caused by outdated stats.",
+        &["type"],
+    )
+});
+static SYNC_LOAD_COUNTER: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new("sync_load_total", "Counter of sync load.")
+                .namespace("tidb")
+                .subsystem("statistics"),
+        )
+        .expect("valid metric"),
+    )
+});
+static SYNC_LOAD_TIMEOUT_COUNTER: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new("sync_load_timeout_total", "Counter of sync load timeout.")
+                .namespace("tidb")
+                .subsystem("statistics"),
+        )
+        .expect("valid metric"),
+    )
+});
+static SYNC_LOAD_DEDUP_COUNTER: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::with_opts(
+            Opts::new(
+                "sync_load_dedup_total",
+                "Counter of deduplicated sync load.",
+            )
+            .namespace("tidb")
+            .subsystem("statistics"),
+        )
+        .expect("valid metric"),
+    )
+});
+static SYNC_LOAD_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
+    histogram(
+        ("tidb", "statistics", "sync_load_latency_millis"),
+        "Bucketed histogram of latency time (ms) of sync load.",
+        exp_buckets(1.0, 2.0, 22),
+    )
+});
+static READ_STATS_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
+    histogram(
+        ("tidb", "statistics", "read_stats_latency_millis"),
+        "Bucketed histogram of latency time (ms) of stats read during sync-load.",
+        exp_buckets(1.0, 2.0, 22),
+    )
+});
 
 // ---------------------------------------------------------------------------------------------
 // Start-up.
@@ -1496,6 +1550,56 @@ pub fn stats_delta_load_observe(secs: f64) {
     STATS_DELTA_LOAD_HISTOGRAM.observe(secs);
 }
 
+/// Increment `tidb_statistics_pseudo_estimation_total{type}` (`"nodata"` or `"outdate"`).
+pub fn pseudo_estimation_inc(typ: &str) {
+    PSEUDO_ESTIMATION_COUNTER.with_label_values(&[typ]).inc();
+}
+
+/// Current value of `tidb_statistics_pseudo_estimation_total{type}` (tests).
+pub fn pseudo_estimation_total(typ: &str) -> u64 {
+    PSEUDO_ESTIMATION_COUNTER.with_label_values(&[typ]).get()
+}
+
+/// Increment `tidb_statistics_sync_load_total` (Go `metrics.SyncLoadCounter`).
+pub fn sync_load_inc() {
+    SYNC_LOAD_COUNTER.inc();
+}
+
+/// Current value of `tidb_statistics_sync_load_total` (tests).
+pub fn sync_load_total() -> u64 {
+    SYNC_LOAD_COUNTER.get()
+}
+
+/// Increment `tidb_statistics_sync_load_timeout_total` (Go `metrics.SyncLoadTimeoutCounter`).
+pub fn sync_load_timeout_inc() {
+    SYNC_LOAD_TIMEOUT_COUNTER.inc();
+}
+
+/// Current value of `tidb_statistics_sync_load_timeout_total` (tests).
+pub fn sync_load_timeout_total() -> u64 {
+    SYNC_LOAD_TIMEOUT_COUNTER.get()
+}
+
+/// Increment `tidb_statistics_sync_load_dedup_total` (Go `metrics.SyncLoadDedupCounter`).
+pub fn sync_load_dedup_inc() {
+    SYNC_LOAD_DEDUP_COUNTER.inc();
+}
+
+/// Current value of `tidb_statistics_sync_load_dedup_total` (tests).
+pub fn sync_load_dedup_total() -> u64 {
+    SYNC_LOAD_DEDUP_COUNTER.get()
+}
+
+/// Observe `tidb_statistics_sync_load_latency_millis` (Go `metrics.SyncLoadHistogram`).
+pub fn sync_load_latency_observe(millis: f64) {
+    SYNC_LOAD_HISTOGRAM.observe(millis);
+}
+
+/// Observe `tidb_statistics_read_stats_latency_millis` (Go `metrics.ReadStatsHistogram`).
+pub fn read_stats_latency_observe(millis: f64) {
+    READ_STATS_HISTOGRAM.observe(millis);
+}
+
 /// Initialize the statistics metric vectors eagerly (called from `statistics::handle::metrics`).
 pub fn init_stats_metrics() {
     LazyLock::force(&STATS_CACHE_COUNTER);
@@ -1503,6 +1607,12 @@ pub fn init_stats_metrics() {
     LazyLock::force(&STATS_HEALTHY_GAUGE);
     LazyLock::force(&HISTORICAL_STATS_COUNTER);
     LazyLock::force(&STATS_DELTA_LOAD_HISTOGRAM);
+    LazyLock::force(&PSEUDO_ESTIMATION_COUNTER);
+    LazyLock::force(&SYNC_LOAD_COUNTER);
+    LazyLock::force(&SYNC_LOAD_TIMEOUT_COUNTER);
+    LazyLock::force(&SYNC_LOAD_DEDUP_COUNTER);
+    LazyLock::force(&SYNC_LOAD_HISTOGRAM);
+    LazyLock::force(&READ_STATS_HISTOGRAM);
 }
 
 #[cfg(test)]
