@@ -292,9 +292,13 @@ Go **从不**对 SQL 文本命令执行 `InputDecoder`；`InputDecoder` 仅用�
 1. **`latin1` / `binary` 客户端下的非 UTF-8 schema 标识符（与 Go 完全对齐，无需 Art. 9 决策）**：
    - 经 Go v8.5.8 实测（§2.4 `#28c`），Go 自身也不在持久化元数据中保留非 UTF-8 原始字节：`DBInfo`/`TableInfo`/`ColumnInfo` 经 `encoding/json` 落盘，且 `CIStr.L = strings.ToLower(O)` 经 Go `utf8.DecodeRuneInString` 将**每个非法或截断字节转为 1 个 `U+FFFD`**。
    - Rust 使用 `tidb_parser::go_utf8_replace_per_byte` 统一处理 `latin1`/`binary` 标识符入 `CIStr` 及 `COM_FIELD_LIST` 表名查找：既完全遵守已确认的 `specs/D02.3-parser-model-types/spec.md` §3.2（`N13` 合法 UTF-8 `CIStr`），又与 Go 落库值（`\xe9\x80` → 2 个 `U+FFFD`）、跨连接查找（`latin1` 原始字节与 `utf8mb4` `U+FFFD` 均可命中，不与 `d?` 碰撞）逐字节一致；同时未落盘的列别名（`SELECT 1 AS 'a\xffb'` 与 ``SELECT 1 AS `a\xe9\x80b` ``）通过 `SelectField.as_name_raw` → `FieldName.raw_col_name` → `column::Info.raw_name` 保留原始线协议字节（`#28b`）。
-2. **`COM_INIT_DB` 的 `ProcessInfo` 展示与 `COM_FIELD_LIST` 回显细节（轻微元数据差异）**：
+2. **`COM_INIT_DB` 的 `ProcessInfo` 展示与 `N13` 合法 UTF-8 `CIStr` 的可见边界（轻微元数据/报错回显差异）**：
    - Go `pkg/server/conn.go:1396` 直接把原始 `"use " + dataStr` 写入 `ProcessInfo`；Rust 写入经 `character_set_client` 解码后的合法 UTF-8 `"use <decoded>"`，保证 `INFORMATION_SCHEMA.PROCESSLIST` 文本合法 UTF-8。
-   - `latin1` 下 `COM_FIELD_LIST(b"t\xe9\x80")` 在 Go 中 `org_table`/`name`/`org_name` 均为落盘的 `U+FFFD`，仅 `schema`/`table` 回显未落盘的请求 `CIStr.O`；Rust 统一使用 `go_utf8_replace_per_byte` 后的 `U+FFFD`（表查找与列定义均命中同一表）。
+   - 因 `N13`（`specs/D02.3-parser-model-types/spec.md` §3.2）要求所有 `CIStr` 与 `SessionVars.current_db` 为合法 UTF-8（经 `go_utf8_replace_per_byte` 替换非法字节为逐字节 `U+FFFD`），在 `latin1` / `binary` 客户端传入非 UTF-8 标识符时存在以下已确认的轻微边界（已记入 `docs/compatibility.md`）：
+     1. `COM_FIELD_LIST(b"t\xe9\x80")`：Go 中 `org_table`/`name`/`org_name` 均为落盘的 `U+FFFD`，仅 `schema`/`table` 回显未落盘的请求 `CIStr.O`；Rust 统一使用 `U+FFFD`（表查找与列定义均命中同一表）。
+     2. `COM_INIT_DB(b"d\xe9\x80")` 后执行 `SELECT DATABASE()`：Go 返回会话未落盘的原始字节 `d\xe9\x80`，Rust 返回合法 UTF-8 `d\uFFFD\uFFFD`。
+     3. `1049`（`Unknown database`）与 `1146`（`Table doesn't exist`）报错消息：Go 回显请求的原始字节，Rust 回显经 `go_utf8_replace_per_byte` 替换后的 `U+FFFD`。
+     4. 无别名显式列引用（``SELECT `c\xe9\x80` FROM `t\xe9\x80` ``）：Go 使用 AST 原始 `ColumnName.O` 写出 `63E980`，Rust 使用持久化 schema `CIStr` 写出 `63EFBFBDEFBFBD`（而 `SELECT *` 双方一致为 `63EFBFBDEFBFBD`，带别名 ``SELECT `c\xe9\x80` AS `c\xe9\x80` `` 双方一致为 `63E980`）。
 3. **`crates/mysql-protocol` 不改动（Rule 13）**：旧 PoC 协议层已由 `tidb-server` 取代且冻结，不在 `#582` 改动范围。
 4. **写路径 `INSERT` 验证边界**：`tidb-rs` 当前为只读节点（新栈未移植 `INSERT` 执行器），故 `INSERT BLOB` / `VARCHAR(utf8mb4)` `1366` 校验在 `tidb-parser` + `tidb-expression` + `tidb-types` 单测层验证；全部只读 `SELECT` / `HEX()` / `COM_QUERY` / `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` / `COM_INIT_DB` / `COM_FIELD_LIST` / `SET NAMES` 在实机集群上与 Go v8.5.8 逐字节对比验证。
 5. **Go `PrepareDedupCacheKey` 说明**：`Session::prepare_stmt`（`crates/session/src/session.rs:2598`）当前尚未实装 prepare 去重缓存（`let _ = dedup_key;`），因此 `#582` 不涉及与 Go `pkg/session/session.go:2520, 2578-2581` 的分歧；后续实装去重缓存时如拟修复 Go 漏掉 `CharsetClient` 的行为，按 `CLAUDE.md` Rule 6 走 `upstream-pitfall` 裁定流程。

@@ -1074,7 +1074,8 @@ mod tests {
         assert_eq!(ok[0], mysql::OKHeader);
 
         // 1. Raw bytes in COM_STMT_PREPARE reach tidb-parser directly (#582): invalid SQL bytes
-        //    yield MySQL syntax error 1064 (preserving raw bytes in `near`) rather than 1105.
+        //    yield MySQL syntax error 1064 (preserving raw bytes in `near`) rather than 1105;
+        //    empty and multi-statement payloads yield 8115 (ErrPrepareMulti, prepared.go:121-123).
         let mut bad_prep = vec![mysql::ComStmtPrepare];
         bad_prep.extend_from_slice(&[0xff, 0xfe]);
         write_pkt(&mut c, 0, &bad_prep).await;
@@ -1084,6 +1085,16 @@ mod tests {
             bad_err.windows(2).any(|w| w == [0xff, 0xfe]),
             "1064 error must preserve raw bytes in near text: {bad_err:?}"
         );
+
+        write_pkt(&mut c, 0, &[mysql::ComStmtPrepare]).await;
+        let (_, empty_prep_err) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&empty_prep_err), 8115);
+
+        let mut multi_prep = vec![mysql::ComStmtPrepare];
+        multi_prep.extend_from_slice(b"SELECT 1; SELECT 2");
+        write_pkt(&mut c, 0, &multi_prep).await;
+        let (_, multi_prep_err) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&multi_prep_err), 8115);
 
         // 2. COM_STMT_PREPARE ("SELECT ? + 1") -> COM_STMT_PREPARE_OK + param meta + col meta.
         let mut prep_add = vec![mysql::ComStmtPrepare];

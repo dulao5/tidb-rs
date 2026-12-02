@@ -1725,8 +1725,7 @@ impl QueryCtx for TiDBContext {
                 .is_some_and(|sp| sp.start() == 0 && sp.end() == sql.len());
         self.last_parsed_sql_bytes = (!is_exact_single).then(|| Arc::from(sql));
         let mut stmts = Vec::with_capacity(out.stmts.len());
-        for (idx, node) in out.stmts.iter().enumerate() {
-            let _ = node;
+        for idx in 0..out.stmts.len() {
             let orig_bytes = out.stmt_raw_bytes(sql, idx).to_vec();
             let raw_sql = out.stmt_text_decoded(sql, opts.charset_client, idx);
             stmts.push((orig_bytes, raw_sql));

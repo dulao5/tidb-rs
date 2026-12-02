@@ -3066,7 +3066,13 @@ impl Session {
         // The planner's table lookups do not read TiKV (D06.3 spec §11.2): load the
         // statement's tables into the InfoSchema's table cache first. The prepare executor
         // parses the raw bytes again (Go parses once, inside the executor).
-        let parse_opts = core.sctx.vars.parse_options(true);
+        //
+        // Binary `COM_STMT_PREPARE` (`name.is_empty()`) carries raw client bytes and runs
+        // `ResetContextOfStmt` (`need_reset = true`); named text `PREPARE` (e.g. `SET
+        // SESSION_STATES`) carries already-decoded UTF-8 SQL (`need_reset = false`,
+        // matching Go `pkg/executor/prepared.go:97-105`).
+        let need_reset = name.is_empty();
+        let parse_opts = core.sctx.vars.parse_options(need_reset);
         let load = tidb_parser::parse_bytes(sql, &parse_opts)
             .ok()
             .and_then(|out| match out.stmts.as_slice() {
@@ -3084,7 +3090,7 @@ impl Session {
             let mut prepare_exec = if name.is_empty() {
                 new_prepare_exec_bytes(sql.to_vec(), true)
             } else {
-                new_prepare_exec_bytes(sql.to_vec(), true).with_name(name)
+                new_prepare_exec_bytes(sql.to_vec(), false).with_name(name)
             };
             let res = prepare_exec.next(core);
             let Err(err) = res else {

@@ -3034,7 +3034,7 @@ impl PocState {
         // warnings stay.
         let opts = self.parse_options()?;
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
-        let stmt = tidb_sql::ir::parse_one_with_bytes(sql, &opts)?;
+        let stmt = parse_prepare_bytes(sql, &opts)?;
         // A write in a read-only transaction (D05.4 spec §6.2): the prototype cannot prepare
         // a write, so its 1792 comes at PREPARE (Go's at EXECUTE; spec §6.5).
         let lowered = match self.txn_write_error(&stmt).map_or_else(
@@ -3791,6 +3791,27 @@ async fn tidb_table_rows(kv: &KvClient, schema: &SchemaCache) -> Result<Vec<Vec<
         poc_executor::execute(&plan, &mut snapshot, &cx).await
     })
     .await
+}
+
+/// Parses a `COM_STMT_PREPARE` raw-byte payload matching Go `pkg/executor/prepared.go:121-123`:
+/// empty (`0`) and multi-statement (`> 1`) payloads return `8115 (HY000): Can not prepare
+/// multiple statements` (`ErrPrepareMulti`), preserving raw-byte `1064`/`1300` parse errors.
+pub(crate) fn parse_prepare_bytes(
+    sql: &[u8],
+    opts: &tidb_parser::ParseOptions,
+) -> Result<tidb_parser::ast::Stmt, SqlError> {
+    let out = tidb_parser::parse_bytes(sql, opts).map_err(|e| {
+        let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
+        SqlError::new(code, tidb_parser::go_utf8_replace_per_byte(&msg))
+            .with_source_err(tidb_parser::format_parse_error_bytes(sql, &e))
+    })?;
+    let mut stmts = out.stmts;
+    if stmts.len() != 1 {
+        return Err(router::sql_error(
+            &tidb_base::dbterror::exeerrors::ErrPrepareMulti,
+        ));
+    }
+    Ok(stmts.remove(0))
 }
 
 #[cfg(test)]

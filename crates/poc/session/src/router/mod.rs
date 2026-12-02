@@ -1696,7 +1696,7 @@ impl Router {
         }
         let opts = self.parse_options();
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
-        let stmt = tidb_sql::ir::parse_one_with_bytes(sql, &opts)?;
+        let stmt = crate::parse_prepare_bytes(sql, &opts)?;
         // A write in the PoC's read-only transaction (D05.4 spec §6.2): 1792 at PREPARE, since
         // neither engine prepares a write here (Go's comes at EXECUTE; spec §6.5).
         if let Some(e) = poc.txn_write_error(&stmt) {

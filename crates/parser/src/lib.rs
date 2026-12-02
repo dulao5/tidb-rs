@@ -216,10 +216,11 @@ impl Default for ParseOptions {
 impl ParseOptions {
     /// Populate `(charset_client, charset_connection, collation_connection)` from session
     /// variable strings, normalizing case and `utf8mb3` aliases and falling back empty values
-    /// to Go `yy_parser.go:457-487` defaults (`"utf8mb4"` / `"utf8mb4_bin"`).
+    /// to Go `yy_parser.go:457-487` / `charset.FindEncoding` defaults (`"binary"` for empty
+    /// client, `"utf8mb4"` for empty connection, `"utf8mb4_bin"` for empty collation).
     pub fn with_charsets(mut self, client: &str, connection: &str, collation: &str) -> Self {
         self.charset_client = if client.is_empty() {
-            gocharset::CharsetUTF8MB4
+            gocharset::CharsetBin
         } else {
             let norm = normalize_charset_name(client);
             if norm.is_empty() {

@@ -143,9 +143,21 @@ impl SessionVars {
     pub fn parse_options(&self, include_client_charset: bool) -> tidb_parser::ParseOptions {
         let (conn_cs_str, conn_coll_str) = self.get_charset_info();
         let cli_str = if include_client_charset {
-            self.get_system_var(CharacterSetClient).0
+            let (val, ok) = self.get_system_var(CharacterSetClient);
+            let s = if ok && !val.is_empty() {
+                val
+            } else {
+                self.global_vars_accessor
+                    .get_global_sys_var(CharacterSetClient)
+                    .unwrap_or_default()
+            };
+            if s.is_empty() {
+                tidb_parser::gocharset::CharsetUTF8MB4.to_owned()
+            } else {
+                s
+            }
         } else {
-            String::new()
+            tidb_parser::gocharset::CharsetUTF8MB4.to_owned()
         };
         tidb_parser::ParseOptions {
             window_functions: self.enable_window_function,

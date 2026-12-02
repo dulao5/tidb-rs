@@ -5127,4 +5127,55 @@ fn execute_prepared_stmt_binary_uses_current_type_ctx_and_keeps_truncation_warni
     s.drop_prepared_stmt(info.stmt_id).unwrap();
 }
 
+/// Named text `PREPARE` (e.g. `SET SESSION_STATES` restoring UTF-8 `StmtText`) passes
+/// `need_reset = false` so `PrepareExec` parses with UTF-8 `charset_client` rather than
+/// double-decoding under the connection's `character_set_client` (Go `prepared.go:97-105`),
+/// whereas binary `COM_STMT_PREPARE` (`prepare_stmt_bytes`) uses `need_reset = true` and
+/// applies `character_set_client = "gbk"` strictly.
+#[test]
+fn prepare_named_stmt_uses_utf8_client_under_gbk_session() {
+    let _serial = PREPARED_COUNT.lock();
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut()
+        .set_system_var("sql_mode", "STRICT_TRANS_TABLES")
+        .unwrap();
+    s.vars_mut()
+        .set_system_var("character_set_client", "gbk")
+        .unwrap();
+    s.vars_mut()
+        .set_system_var("character_set_connection", "gbk")
+        .unwrap();
+    s.vars_mut()
+        .set_system_var("collation_connection", "gbk_chinese_ci")
+        .unwrap();
+
+    // UTF-8 '乗' is 3 bytes (0xE4 0xB9 0x97): invalid as raw GBK, valid as already-decoded UTF-8.
+    let utf8_sql = "SELECT '乗'";
+    let err = block_on(s.prepare_stmt_bytes(utf8_sql.as_bytes())).unwrap_err();
+    assert_eq!(
+        err.code(),
+        1300,
+        "binary COM_STMT_PREPARE under strict gbk must reject UTF-8 bytes with 1300, got {err}"
+    );
+
+    // Also attach a stale warning to confirm `need_reset = false` does not invoke ResetContextOfStmt.
+    s.vars_mut()
+        .stmt_ctx()
+        .append_warning(tidb_base::errors::new("keep-me"));
+    let named = block_on(s.prepare_named_stmt("s_utf8", utf8_sql))
+        .expect("named prepare must parse UTF-8 StmtText even when character_set_client=gbk");
+    assert!(
+        s.vars()
+            .stmt_ctx()
+            .get_warnings()
+            .iter()
+            .any(|w| w.err.to_string().contains("keep-me")),
+        "named prepare (need_reset=false) must not run ResetContextOfStmt"
+    );
+    s.drop_prepared_stmt(named.stmt_id).unwrap();
+}
+
 mod sbtest_results;
