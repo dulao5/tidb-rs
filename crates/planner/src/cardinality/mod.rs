@@ -1,10 +1,9 @@
 //! Go package `pkg/planner/cardinality` (block D10.6): cardinality estimation.
 //!
-//! D10.6 part 1 (VS1-29, specs/D10.6-cardinality): the pseudo estimation and what the VS1
-//! planner reads — `Selectivity`, the pseudo rates, the column / int / index range row
-//! counts on pseudo statistics, NDV and average row sizes. The estimation from real
-//! statistics (TopN, CM sketch, histograms), cross-column estimation and the traces are
-//! D10.6 part 2; ranges are built by `crate::ranger` (D10.4, VS1-25).
+//! Covers D10.6 part 1 (VS1-29: pseudo estimation, NDV, average row sizes) and D10.6 part 2
+//! (VS2-05: real-statistics column/index row counts v1 & v2, out-of-range, exponential
+//! backoff, `GetSelectivityByFilter`, correlation-based cross estimation, and
+//! `recordUsedItemStatsStatus`). Ranges are built by `crate::ranger` (D10.4, VS1-25).
 
 pub mod cross_estimation;
 pub mod ndv;
@@ -15,6 +14,9 @@ pub mod row_size;
 pub mod selectivity;
 pub(crate) mod trace;
 
+pub use cross_estimation::{
+    adjust_row_count_for_index_scan_by_limit, adjust_row_count_for_table_scan_by_limit,
+};
 pub use ndv::*;
 pub use pseudo::pseudo_avg_count_per_value;
 pub use row_count_column::*;
@@ -22,8 +24,23 @@ pub use row_count_index::get_row_count_by_index_ranges;
 pub use row_size::*;
 pub use selectivity::{
     ColType, IndexType, PkType, StatsNode, calc_total_selectivity_for_mv_idx_path,
-    get_usable_sets_by_greedy, is_last_bucket_end_value_underrepresented, selectivity,
+    get_selectivity_by_filter, get_usable_sets_by_greedy,
+    is_last_bucket_end_value_underrepresented, selectivity,
 };
+
+/// Go's `mathutil.Clamp(n, minv, maxv)`: checks `n >= maxv` first (so `minv > maxv` returns
+/// `maxv`, never panics like `f64::clamp`).
+// glue: Go pkg/util/mathutil.Clamp
+#[inline(always)]
+pub(crate) fn clamp_f64(n: f64, minv: f64, maxv: f64) -> f64 {
+    if n >= maxv {
+        maxv
+    } else if n <= minv {
+        minv
+    } else {
+        n
+    }
+}
 
 /// `z + x * y` the way Go gc compiles row_size.go:89 and cross_estimation.go:110: fused on
 /// arm64, ppc64le, s390x, riscv64, loong64, not on amd64 (GOAMD64=v1) (mapping rule `M-FMA`,

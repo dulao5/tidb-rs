@@ -25,9 +25,9 @@ Go 范围：`pkg/statistics` 的结构与估算辅助（不含 `handle/`，那�
 
 ### 1.2 第 2 部分与其他块（边界）
 
-- **第 2 部分（`blocked-by:D11.1`）**：直方图构建（`builder.go`，ANALYZE 委托给 Go TiDB）、CMSketch、FMSketch、采样（`sample.go`、`row_sampler.go`）、TopN 的查询与构建（`QueryTopN`、`BetweenCount`、合并）、`OutOfRange` / `OutOfRangeRowCount`、`EnumRangeValues`、合并全局统计、protobuf 与存储编码、`debugtrace.go`、`analyze*.go`、`estimate.go`、扩展统计的构建。
-- **D11.2**：统计缓存、加载（同步 / 异步）、淘汰（`DropEvicted`、`DropUnnecessaryData`）、`ColumnIsLoadNeeded` / `IndexIsLoadNeeded`、`SetAllIndexFullLoadForBootstrap`；`asyncload.AsyncLoadHistogramNeededItems.Insert` 是桩（§2 第 7 条）。
-- `CMSketch`、`FMSketch` 在第 1 部分是**没有值的类型**（`enum CMSketch {}`）：第 1 部分不构建也不加载统计，所以任何统计都不会持有它们；`Option<Arc<CMSketch>>` 永远是 `None`，它们的方法在编译期就不可达（不是运行时 panic）。
+- **第 2 部分（已随 VS2-05 移植读路径，62/62 函数）**：`CMSketch`（含 `murmur3_sum128`、proto/bytes 解码、`QueryBytes`、`QueryHashValue`）、`FMSketch`（解码/估算）、`TopN` 查询与构建（`QueryTopN`、`BetweenCount`、合并、解码）、`Histogram` 越界估算（`OutOfRangeRowCount`、`OutOfRange`、`CalcFraction`）与 `EnumRangeValues`、`ValueToString` 完整形式、`HistColl` N13 写时复制更新方法（`SetAllIndexFullLoadForBootstrap`、`DropEvicted`、`DropUnnecessaryData`）及 `DatumMapCache`。
+- **仍留待后续 / 不移植（`blocked-by:D11.1` 或 `X`）**：直方图构建（`builder.go`，ANALYZE 委托给 Go TiDB）、采样（`sample.go`、`row_sampler.go`）、合并全局统计、`debugtrace.go`、`analyze*.go`、`estimate.go`、扩展统计的构建。
+- **D11.2**：统计缓存、加载（同步 / 异步，VS2-06a/06b）；`asyncload.AsyncLoadHistogramNeededItems.Insert` 目前仍为桩（§2 第 7 条）。
 
 ## 2. 承载方式
 
@@ -50,7 +50,7 @@ Go 范围：`pkg/statistics` 的结构与估算辅助（不含 `handle/`，那�
 
 1. **读路径拿快照**：统计缓存（D11.2）中每张表是一个 `Arc<Table>`。语句开始规划时取一次（Go `GetPhysicalTableStats`），整个语句持有这个快照，只读。语句的 `HistColl`（`GenerateHistCollFromColumnInfo`）是新建的值，其中每列、每个索引的统计与快照共享同一个 `Arc<Column>` / `Arc<Index>`（不复制直方图）。`StatsInfo.HistColl` 是 `Option<Arc<HistColl>>`。
 2. **更新整体替换**：后台更新（加载、增量计数、淘汰，D11.2）不在共享的 `Table` 上原地改，而是构建新的 `Table`（或对旧值 `copy()` / `shallow_copy()` 后修改），再整体替换缓存项（缓存本身的发布方式在 D11.2 定，按 `M-SNAP` 用 `ArcSwap` 或按表的替换）。正在规划的语句继续用旧快照，结果与 Go 相同：Go 的这些路径本来就先复制（下表）。
-3. **共享结构里没有内部可变性**：`Table`、`HistColl`、`Column`、`Index`、`Histogram`、`TopN`、`ColAndIdxExistenceMap` 中没有 `Cell` / `Mutex` / 原子类型 / `OnceCell` 等字段；Go 的惰性缓存（`TopN` 的 `sync.Once`）改为构造时计算（§2 第 5 条）。CI 的 `scripts/check_model_mutability.py` 的检查范围本 PR 加入 `crates/statistics/src`。lib.rs 静态断言这些类型 `Send + Sync`。
+3. **共享结构里没有内部可变性**：`Table`、`HistColl`、`Column`、`Index`、`Histogram`、`TopN`、`CMSketch`、`FMSketch`、`ColAndIdxExistenceMap` 中没有 `Cell` / `Mutex` / 原子类型 / `OnceCell` 等字段；Go 的惰性缓存（`TopN` 的 `sync.Once`）改为构造时计算（§2 第 5 条）。CI 的 `scripts/check_model_mutability.py` 的检查范围本 PR 加入 `crates/statistics/src`。`lib.rs` 静态断言这些类型 `Send + Sync`。
 4. **写时复制**：`HistColl` 的列 / 索引表是 `Arc<BTreeMap<_, Arc<Column>>>`。`shallow_copy()` 与 Go 的 `ShallowCopy` 一样共享两张表（克隆 `Arc`）；`set_col` / `del_col` 等写入经 `Arc::make_mut`，表被共享时先复制，写入不会出现在别的持有者那里。`CalcPreScalar` 改直方图时同样先 `make_mut`（独占时原地改，与 Go 相同）。Go 的结构体复制 `tbl := *statsTbl` 是派生的 `Clone`（共享 `Arc`），Go 的 `Copy` 方法是深拷贝 `copy()`。
 5. **指针只向下**：统计不保存指向 `Table` / `HistColl` 的 `Arc` 或 `Weak`。
 6. 例外：语句级的 `HistColl.MVIdx2Columns` 持有 `Arc<expression::Column>`，而 `expression::Column` 有缓存哈希的 `OnceLock`（D08.1，N1 的语句级表达式）。它只在语句内的 `HistColl` 中出现，不进统计缓存。
@@ -68,18 +68,20 @@ Go 通过共享指针写统计结构的位置（v8.5.8 审计，N13 §3 规则 6
 | 7 | `statistics/table.go:407`–`:420` | `CalcPreScalar` 改桶的计数和 `Scalars` | 只用于 bootstrap 新建的表（`handle/bootstrap.go:712`），无共享 | `Arc::make_mut` |
 | 8 | `statistics/table.go:920`–`:929` | `ReleaseAndPutToPool` 清空 map、把 FMSketch 放回池 | `M-POOL`：没有池；Rust 只替换本副本的表 | 替换为新的空表 |
 | 9 | `statistics/index.go:165`–`:170` | `EvictAllStats`（只用于测试）原地改 | 测试用 | `&mut self` |
-| 10 | `planner/cardinality/selectivity.go:970`–`:975` | `GetSelectivityByFilter` 临时把条件中列的 `Index` 改成 0 再改回 | Go 应该先复制（改的是共享的表达式列，D10.6 第 2 部分） | 未移植（桩） |
+| 10 | `planner/cardinality/selectivity.go:970`–`:975` | `GetSelectivityByFilter` 临时把条件中列的 `Index` 改成 0 再改回 | Go 应该先复制（改的是共享的表达式列，D10.6 第 2 部分） | 已随 VS2-05 移植（L2）：不修改调用方共享 `Arc<Column>`，改为用新建单列 `Schema` 对条件执行 `resolve_indices(&one_col_schema)`（`selectivity.rs:1066-1071`） |
 
 结论：读路径上没有依赖"共享可见性"的写入。缓存的 pseudo 表：Go 在没有统计时每条语句新建 `PseudoTable`（每列一个 `Column` 与空直方图），Rust 相同；是否按 `TableInfo` 版本缓存 pseudo 表留给 D11.2 测量后决定（Go 没有这样做，改变的只是分配次数）。
 
 ## 4. 与 Go 的差异（均已在代码中标注）
 
 1. `GenerateHistCollFromColumnInfo` 返回 `Result`：MV 索引需要 planner/core 的 `PrepareCols4MVIndex`（D10.7），未注册时返回 `blocked-by:D10.7`。Go 不会失败。有 MV 索引的表因此回退 PoC。
-2. `Index.QueryBytes` 返回 `Result`：有 TopN 时需要 `TopN.QueryTopN`（第 2 部分），返回 `blocked-by:D11.1`；Go 先算 murmur3 哈希给 CMSketch 用，第 1 部分没有 CMSketch，不算。
+2. `Index.QueryBytes`：VS2-05 已接通 `TopN.QueryTopN` 与 `CMSketch.QueryBytes`（含 murmur3 哈希）；保留 `Result` 签名承载下游错误。
 3. map 顺序（§2 第 4 条）。
 4. `MemoryUsage` 用 Rust `Vec` 的容量；Go 的 `append` 扩容步长不同，逐个追加构建的直方图可能报告不同的容量。pseudo 直方图（容量 0）与按 `bucketSize` 预留后追加的直方图相同（govec 覆盖）。
 5. `Histogram.Copy`：Go 的 `newHist := *hg` 共享 `Scalars` 切片，Rust 复制（它在 `PreCalculateScalar` 之后不再被写）。
-6. debug trace 不移植（§2 第 6 条）；`ValueToString` 只移植 `BucketToString` 用到的形式（`vars` 与 `idxColumnTypes` 为 nil）。
+6. debug trace 不移植（§2 第 6 条）；`ValueToString` 已随 VS2-05 补齐带 `vars` / `idxColumnTypes` 的完整形式。
+7. `DatumMapCache`（`cmsketch_util.rs`，VS2-05，L2）：以 `Vec<u8>`（`&[u8]` 查找）为键，替代 Go 的 `hack.MutableString(m.Encoded)` 零拷贝字符串键，避免对任意编码字节作非法 UTF-8 假设。
+8. `DropUnnecessaryData`（`column.rs` / `index.rs`，VS2-05，`M-POOL`）：直接释放 `CMSketch`/`TopN`/`FMSketch`/`Histogram`，不归还 `sync.Pool`。
 
 ## 5. 测试
 

@@ -18,12 +18,20 @@ tidb-types = { workspace = true }
 tidb-model = { workspace = true }
 # Histogram bounds (chunk.Chunk, Compare, LowerBound).
 tidb-chunk = { workspace = true }
-# codec.DecodeRange (ValueToString of index buckets).
+# kv.Key.PrefixNext (validRange in histogram.rs).
+tidb-kv = { workspace = true }
+# codec.DecodeRange / EncodeKey / CutOne / DecodeOne / DecodeAsDateTime / DecodeAsFloat32.
 tidb-codec = { workspace = true }
+# tablecodec.EncodeValue / DecodeColumnValue (QueryValue, Histogram.DecodeTo).
+tidb-tablecodec = { workspace = true }
 # expression.Column (HistColl.ID2UniqueID, GenerateHistCollFromColumnInfo, MVIdx2Columns).
 tidb-expression = { workspace = true }
-# SessionVars / StatementContext read by ColumnStatsIsInvalid / IndexStatsIsInvalid.
+# SessionVars / StatementContext read by ColumnStatsIsInvalid / IndexStatsIsInvalid / OutOfRangeRowCount.
 tidb-sessionctx = { workspace = true }
+# tipb.CMSketch / CMSketchTopN / FMSketch / Histogram / Bucket.
+tipb = { workspace = true }
+# protobuf::Message::parse_from_bytes (DecodeCMSketch, DecodeFMSketch).
+protobuf = { workspace = true }
 
 [lints]
 workspace = true

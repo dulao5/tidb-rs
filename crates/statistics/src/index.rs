@@ -63,8 +63,6 @@ impl Index {
 
     /// Copy copies the index.
     // go: Index.Copy L1 [M-SHARE]
-    // CMSketch / FMSketch have no values in part 1: the code after their methods is unreachable.
-    #[allow(unreachable_code)]
     pub fn copy(&self) -> Index {
         let mut nc = Index::with_histogram(self.histogram.copy());
         nc.physical_id = self.physical_id;
@@ -180,8 +178,6 @@ impl Index {
     /// MemoryUsage returns the total memory usage of a Histogram and CMSketch in Index.
     /// We ignore the size of other metadata in Index.
     // go: Index.MemoryUsage L1
-    // CMSketch / FMSketch have no values in part 1: the code after their methods is unreachable.
-    #[allow(unreachable_code)]
     pub fn memory_usage(&self) -> IndexMemUsage {
         let mut index_mem_usage = IndexMemUsage {
             index_id: self.info.as_ref().expect("Index.Info").id,
@@ -205,24 +201,40 @@ impl Index {
     }
 
     /// QueryBytes is used to query the count of specified bytes.
-    ///
-    /// Go hashes `d` (murmur3) first for the CM sketch; part 1 has no CM sketch (the hash is
-    /// not computed) and no TopN query (both D11.1 part 2), so an index with a TopN is a
-    /// boundary error (the `Result` is for it).
-    // go: Index.QueryBytes L2 (Result for the part-2 TopN boundary; M-F2I)
-    // CMSketch / FMSketch have no values in part 1: the code after their methods is unreachable.
-    #[allow(unreachable_code)]
-    pub fn query_bytes(&self, d: &[u8]) -> Result<u64, tidb_base::Error> {
-        if self.top_n.is_some() {
-            return Err(tidb_base::blocked::blocked("D11.1", "TopN.QueryTopN"));
+    // go: Index.QueryBytes L1 [M-F2I]
+    pub fn query_bytes(&self, d: &[u8]) -> u64 {
+        let (h1, h2) = crate::cmsketch::murmur3_sum128(d);
+        if let Some(t) = &self.top_n {
+            let (count, ok) = t.query_top_n(d);
+            if ok {
+                return count;
+            }
         }
         if let Some(c) = &self.cm_sketch {
-            match **c {}
+            return c.query_hash_value(h1, h2);
         }
         let (v, _) = self
             .histogram
             .equal_row_count(&new_bytes_datum(d.to_vec()), self.stats_ver >= Version2);
-        Ok(tidb_base::gostd::conv::f64_to_u64(v)) // [M-F2I]
+        tidb_base::gostd::conv::f64_to_u64(v) // [M-F2I]
+    }
+
+    /// DropUnnecessaryData drops unnecessary data for index.
+    // go: Index.DropUnnecessaryData L1
+    pub fn drop_unnecessary_data(&mut self) {
+        if self.get_stats_ver() < Version2 {
+            self.cm_sketch = None;
+        }
+        self.top_n = None;
+        self.histogram.bounds = tidb_chunk::chunk::new_chunk_with_capacity(
+            &[&tidb_types::field_type::new_field_type(
+                tidb_base::mysql::TypeBlob,
+            )],
+            0,
+        );
+        self.histogram.buckets = Vec::new();
+        self.histogram.scalars = Vec::new();
+        self.stats_loaded_status.evicted_status = AllEvicted;
     }
 
     /// GetIncreaseFactor get the increase factor to adjust the final estimated count when the table is modified.
@@ -287,5 +299,3 @@ pub fn index_stats_is_invalid(
     let total_count = idx_stats.total_row_count();
     coll.pseudo || total_count == 0.0
 }
-
-// glue: stub of Index.DropUnnecessaryData, blocked-by:D11.2 (stats cache eviction; the cache copies the table first, spec §3)

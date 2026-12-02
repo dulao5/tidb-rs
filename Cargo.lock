@@ -4317,14 +4317,18 @@ dependencies = [
 name = "tidb-statistics"
 version = "0.0.0"
 dependencies = [
+ "protobuf",
  "tidb-base",
  "tidb-chunk",
  "tidb-codec",
  "tidb-expression",
+ "tidb-kv",
  "tidb-model",
  "tidb-parser",
  "tidb-sessionctx",
+ "tidb-tablecodec",
  "tidb-types",
+ "tipb",
 ]
 
 [[package]]

@@ -21,30 +21,44 @@ use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_base::gostd::conv::f64_to_i64;
+use tidb_base::gostd::math::min as fmin;
+use tidb_chunk::chunk::new_chunk_with_capacity;
+use tidb_expression::chunk_executor::vectorized_filter;
+use tidb_expression::eval::RpnState;
+use tidb_expression::expression::EvalState;
 use tidb_expression::scalar_function::ScalarFunction;
 use tidb_expression::util::{
-    extract_columns, extract_columns_from_expressions, get_expr_inside_is_truth,
+    contain_correlated_column, extract_columns, extract_columns_from_expressions,
+    get_expr_inside_is_truth, is_mutable_effects_expr,
 };
 use tidb_expression::{
     Column, Constant, Expr, ExprRef, ast_funcs as ast, flatten_cnf_conditions,
-    flatten_dnf_conditions,
+    flatten_dnf_conditions, new_schema,
 };
 use tidb_model::IndexInfo;
 use tidb_parser::types::UnspecifiedLength;
 use tidb_sessionctx::ranger::types::Range;
-use tidb_statistics::{HistColl, Histogram, column_stats_is_invalid, index_stats_is_invalid};
-use tidb_types::datum::Datum;
+use tidb_statistics::cmsketch::top_n_total_count;
+use tidb_statistics::{
+    HistColl, Histogram, Index, Version2, column_stats_is_invalid, index_stats_is_invalid,
+};
+use tidb_types::collate;
+use tidb_types::datum::{Datum, new_bytes_datum};
+use tidb_types::etc::is_string;
 
 use super::pseudo::{pseudo_selectivity, pseudoEqualRate, selectionFactor};
-use super::row_count_column::{get_row_count_by_column_ranges, get_row_count_by_int_column_ranges};
-use super::row_count_index::get_row_count_by_index_ranges;
+use super::row_count_column::{
+    get_column_row_count, get_row_count_by_column_ranges, get_row_count_by_int_column_ranges,
+};
+use super::row_count_index::{get_row_count_by_index_ranges, out_of_range_on_index};
 use super::trace::{StatsItem, check_no_trace, record_used_item_stats_status};
 use crate::PlanCtx;
 use crate::ranger::{self, RangeType};
 use crate::util::path::AccessPath;
 
 /// `outOfRangeBetweenRate` (selectivity.go:42), a package variable in Go.
-const outOfRangeBetweenRate: i64 = 100;
+pub(crate) const outOfRangeBetweenRate: i64 = 100;
 
 /// Selectivity is a function calculate the selectivity of the expressions on the specified HistColl.
 /// The definition of selectivity is (row count after filter / row count before filter).
@@ -374,11 +388,49 @@ pub fn selectivity(
     }
 
     // Try to cover remaining string matching functions by evaluating the expressions with TopN to estimate.
-    if vars.enable_eval_top_n_estimation_for_str_match()
-        && (!not_covered_str_match.is_empty() || !not_covered_negate_str_match.is_empty())
-    {
-        // GetSelectivityByFilter is D10.6 part 2 (TopN-assisted estimation).
-        return Err(blocked("D10.6", "GetSelectivityByFilter"));
+    if vars.enable_eval_top_n_estimation_for_str_match() {
+        let str_match_keys: Vec<usize> = not_covered_str_match.keys().copied().collect();
+        for i in str_match_keys {
+            let scalar_cond = Arc::clone(&remained_exprs[i]);
+            let (ok, sel, err) = get_selectivity_by_filter(ctx, coll, &[scalar_cond]);
+            if let Some(e) = err {
+                if tidb_base::blocked::blocked_by(&e).is_some() {
+                    return Err(e);
+                }
+                vars.stmt_ctx()
+                    .append_warning(tidb_base::errors::new(format!(
+                        "Error when using TopN-assisted estimation: {}",
+                        String::from_utf8_lossy(&e.error())
+                    )));
+            }
+            if !ok {
+                continue;
+            }
+            ret *= sel;
+            mask &= !(1i64 << i);
+            not_covered_str_match.remove(&i);
+        }
+        let neg_str_match_keys: Vec<usize> = not_covered_negate_str_match.keys().copied().collect();
+        for i in neg_str_match_keys {
+            let scalar_cond = Arc::clone(&remained_exprs[i]);
+            let (ok, sel, err) = get_selectivity_by_filter(ctx, coll, &[scalar_cond]);
+            if let Some(e) = err {
+                if tidb_base::blocked::blocked_by(&e).is_some() {
+                    return Err(e);
+                }
+                vars.stmt_ctx()
+                    .append_warning(tidb_base::errors::new(format!(
+                        "Error when using TopN-assisted estimation: {}",
+                        String::from_utf8_lossy(&e.error())
+                    )));
+            }
+            if !ok {
+                continue;
+            }
+            ret *= sel;
+            mask &= !(1i64 << i);
+            not_covered_negate_str_match.remove(&i);
+        }
     }
 
     // At last, if there are still conditions which cannot be estimated, we multiply the selectivity with
@@ -992,7 +1044,200 @@ fn build_partial_paths4_mv_index(
     Err(blocked("D10.7", "BuildPartialPaths4MVIndex"))
 }
 
-// glue: stub of GetSelectivityByFilter, blocked-by:D10.6 (part 2: TopN-assisted estimation; Selectivity returns the boundary error when tidb_default_string_match_selectivity is 0)
+/// GetSelectivityByFilter tries to estimate selectivity of expressions by evaluating the expressions
+/// using TopN, Histogram bucket boundaries and NULL.
+/// Currently, this method can only handle expressions involving a single column.
+///
+/// N13 rule 6 (specs/D11.1-statistics §3 #10): instead of mutating `col.Index = 0` in place on the
+/// shared expression column, we resolve the filters against a 1-column schema so `col.Index == 0`
+/// on cloned expressions.
+// go: GetSelectivityByFilter L1 [M-FMA, M-SHARE]
+pub fn get_selectivity_by_filter(
+    sctx: &PlanCtx<'_>,
+    coll: &HistColl,
+    filters: &[ExprRef],
+) -> (bool, f64, Option<Error>) {
+    // 1. Make sure the expressions
+    //   (1) are safe to be evaluated here,
+    //   (2) involve only one column,
+    //   (3) and this column is not a "new collation" string column so that we're able to restore values from the stats.
+    for filter in filters {
+        if is_mutable_effects_expr(filter) {
+            return (false, 0.0, None);
+        }
+    }
+    if contain_correlated_column(filters) {
+        return (false, 0.0, None);
+    }
+    let cols = extract_columns_from_expressions(Vec::new(), filters, None);
+    if cols.len() != 1 {
+        return (false, 0.0, None);
+    }
+    let col = Arc::clone(&cols[0]);
+    let tp = Arc::clone(&col.ret_type);
+    if is_string(tp.get_type())
+        && collate::new_collation_enabled()
+        && !collate::is_bin_collation(tp.get_collate())
+    {
+        return (false, 0.0, None);
+    }
+
+    // 2. Get the available stats, make sure it's a ver2 stats and get the needed data structure from it.
+    let (is_index, idx) = find_available_stats_for_col(sctx, coll, col.unique_id);
+    if idx < 0 {
+        return (false, 0.0, None);
+    }
+    let (stats_ver, null_cnt, hist, topn) = if is_index {
+        let Some(stats) = coll.get_idx(idx) else {
+            return (false, 0.0, None);
+        };
+        (
+            stats.stats_ver,
+            stats.histogram.null_count,
+            &stats.histogram,
+            stats.top_n.as_deref(),
+        )
+    } else {
+        let Some(stats) = coll.get_col(idx) else {
+            return (false, 0.0, None);
+        };
+        (
+            stats.stats_ver,
+            stats.histogram.null_count,
+            &stats.histogram,
+            stats.top_n.as_deref(),
+        )
+    };
+    // Only in stats ver2, we can assume that: TopN + Histogram + NULL == All data
+    if stats_ver != Version2 {
+        return (false, 0.0, None);
+    }
+    let topn_total_cnt = top_n_total_count(topn);
+    let hist_total_cnt = hist.not_null_count();
+    let total_cnt = topn_total_cnt as f64 + hist_total_cnt + null_cnt as f64;
+
+    // Resolve filters against a 1-column schema so col.index == 0 without mutating the shared Column (N13).
+    let one_col_schema = new_schema(vec![Arc::clone(&col)]);
+    let mut resolved_filters = Vec::with_capacity(filters.len());
+    for f in filters {
+        match f.resolve_indices(&one_col_schema) {
+            Ok(rf) => resolved_filters.push(rf),
+            Err(e) => return (false, 0.0, Some(e)),
+        }
+    }
+
+    let top_n_len = topn.map_or(0, |t| t.top_n().len());
+    let hist_buckets_len = hist.len();
+    let mut c = new_chunk_with_capacity(&[&*tp], top_n_len.max(1));
+    let mut selected = Vec::with_capacity(hist_buckets_len.max(top_n_len));
+    let vec_enabled = sctx.vars.enable_vectorized_expression;
+    let eval_ctx = sctx.expr_ctx.get_eval_ctx();
+    let eval_state = EvalState::new();
+    let mut rpn_state = RpnState::default();
+
+    // 3. Calculate the TopN part selectivity.
+    let mut top_n_selected_cnt: u64 = 0;
+    if let Some(topn) = topn {
+        for item in topn.top_n() {
+            let (_, val, err) = tidb_codec::codec::decode_one(&item.encoded);
+            if let Err(e) = err {
+                return (false, 0.0, Some(e));
+            }
+            c.append_datum(0, &val);
+        }
+        selected = match vectorized_filter(
+            eval_ctx.as_ref(),
+            &eval_state,
+            &mut rpn_state,
+            vec_enabled,
+            &resolved_filters,
+            &mut c,
+            selected,
+        ) {
+            Ok(s) => s,
+            Err(e) => return (false, 0.0, Some(e)),
+        };
+        for (i, &is_true) in selected.iter().enumerate() {
+            if is_true {
+                top_n_selected_cnt = top_n_selected_cnt.wrapping_add(topn.top_n()[i].count);
+            }
+        }
+    }
+    let top_n_sel = top_n_selected_cnt as f64 / total_cnt;
+
+    // 4. Calculate the Histogram part selectivity.
+    let mut hist_sel = 0.0;
+    if hist_total_cnt > 0.0 {
+        selected.clear();
+        let mut bounds_chunk = hist.bounds.copy_construct();
+        selected = match vectorized_filter(
+            eval_ctx.as_ref(),
+            &eval_state,
+            &mut rpn_state,
+            vec_enabled,
+            &resolved_filters,
+            &mut bounds_chunk,
+            selected,
+        ) {
+            Ok(s) => s,
+            Err(e) => return (false, 0.0, Some(e)),
+        };
+        let mut bucket_repeat_total_cnt: i64 = 0;
+        let mut bucket_repeat_selected_cnt: i64 = 0;
+        let mut lower_bound_match_cnt: i64 = 0;
+        for (i, bkt) in hist.buckets.iter().enumerate() {
+            bucket_repeat_total_cnt += bkt.repeat;
+            if selected.len() < 2 * i {
+                break;
+            }
+            if selected[2 * i] {
+                lower_bound_match_cnt += 1;
+            }
+            if selected[2 * i + 1] {
+                bucket_repeat_selected_cnt += bkt.repeat;
+            }
+        }
+        let upper_bounds_ratio = fmin(bucket_repeat_total_cnt as f64 / hist_total_cnt, 1.0);
+        let lower_bounds_ratio = 1.0 - upper_bounds_ratio;
+        let upper_bounds_sel = if bucket_repeat_total_cnt > 0 {
+            bucket_repeat_selected_cnt as f64 / bucket_repeat_total_cnt as f64
+        } else {
+            0.0
+        };
+        let lower_bounds_sel = lower_bound_match_cnt as f64 / hist_buckets_len as f64;
+        // [M-FMA] selectivity.go:1038: lowerBoundsSel*lowerBoundsRatio + upperBoundsSel*upperBoundsRatio
+        hist_sel = super::madd(
+            lower_bounds_sel * lower_bounds_ratio,
+            upper_bounds_sel,
+            upper_bounds_ratio,
+        );
+        hist_sel *= hist_total_cnt / total_cnt;
+    }
+
+    // 5. Calculate the NULL part selectivity.
+    // Errors in this stage would be returned, but would not make this entire method fail.
+    c.reset();
+    c.append_null(0);
+    selected.clear();
+    let null_res = vectorized_filter(
+        eval_ctx.as_ref(),
+        &eval_state,
+        &mut rpn_state,
+        vec_enabled,
+        &resolved_filters,
+        &mut c,
+        selected,
+    );
+    let (null_sel, null_err) = match null_res {
+        Ok(sel) if sel.len() == 1 && sel[0] => (null_cnt as f64 / total_cnt, None),
+        Ok(_) => (0.0, None),
+        Err(e) => (0.0, Some(e)),
+    };
+
+    // 6. Get the final result.
+    let res = top_n_sel + hist_sel + null_sel;
+    (true, res, null_err)
+}
 
 /// findAvailableStatsForCol.
 ///
@@ -1036,7 +1281,63 @@ pub fn find_available_stats_for_col(
     (false, -1)
 }
 
-// glue: stub of getEqualCondSelectivity, blocked-by:D10.6 (part 2: index row counts from statistics; only called by them)
+/// getEqualCondSelectivity gets the selectivity of the equal conditions.
+// go: getEqualCondSelectivity L1 [M-F2I]
+pub(crate) fn get_equal_cond_selectivity(
+    sctx: &PlanCtx<'_>,
+    coll: &HistColl,
+    idx: &Index,
+    bytes: &[u8],
+    used_cols_len: usize,
+    idx_point_range: &Range,
+) -> Result<f64, Error> {
+    let idx_info = idx.info.as_ref().expect("Index.Info");
+    let cover_all = idx_info.columns.as_ref().map_or(0, Vec::len) == used_cols_len;
+    // In this case, the row count is at most 1.
+    if idx_info.unique && cover_all {
+        return Ok(1.0 / idx.total_row_count());
+    }
+    let val = new_bytes_datum(bytes.to_vec());
+    if out_of_range_on_index(idx, &val) {
+        let (realtime_cnt, _) = coll.get_scaled_realtime_and_modify_cnt(Some(idx));
+        if idx.histogram.ndv > 0 && cover_all {
+            return Ok(out_of_range_eq_selectivity(
+                idx.histogram.ndv,
+                realtime_cnt,
+                f64_to_i64(idx.total_row_count()),
+            ));
+        }
+        // The equal condition only uses prefix columns of the index.
+        let col_ids = coll
+            .idx2_col_unique_ids
+            .get(&idx.histogram.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut ndv: i64 = 0;
+        for (i, &col_id) in col_ids.iter().enumerate() {
+            if i >= used_cols_len {
+                break;
+            }
+            if let Some(col) = coll.get_col(col_id) {
+                ndv = ndv.max(col.histogram.ndv);
+            }
+        }
+        return Ok(out_of_range_eq_selectivity(
+            ndv,
+            realtime_cnt,
+            f64_to_i64(idx.total_row_count()),
+        ));
+    }
+
+    let (min_row_count, cross_valid_selectivity) =
+        cross_validation_selectivity(sctx, coll, idx, used_cols_len, idx_point_range)?;
+
+    let idx_count = idx.query_bytes(bytes) as f64;
+    if min_row_count < idx_count {
+        return Ok(cross_valid_selectivity);
+    }
+    Ok(idx_count / idx.total_row_count())
+}
 
 /// outOfRangeEQSelectivity estimates selectivities for out-of-range values.
 /// It assumes all modifications are insertions and all new-inserted rows are uniformly distributed
@@ -1102,7 +1403,54 @@ pub fn out_of_range_full_ndv(
     fmax(1.0, new_rows / ndv)
 }
 
-// glue: stub of crossValidationSelectivity, blocked-by:D10.6 (part 2: index row counts from statistics; needs GetColumnRowCount)
+/// crossValidationSelectivity gets the selectivity of multi-column equal conditions by cross validation.
+// go: crossValidationSelectivity L1
+fn cross_validation_selectivity(
+    sctx: &PlanCtx<'_>,
+    coll: &HistColl,
+    idx: &Index,
+    used_cols_len: usize,
+    idx_point_range: &Range,
+) -> Result<(f64, f64), Error> {
+    let mut min_row_count = f64::MAX;
+    let cols = coll
+        .idx2_col_unique_ids
+        .get(&idx.histogram.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut cross_validation_selectivity = 1.0;
+    let total_row_count = idx.total_row_count();
+    for (i, &col_id) in cols.iter().enumerate() {
+        if i >= used_cols_len {
+            break;
+        }
+        let col = coll.get_col(col_id).map(Arc::as_ref);
+        if column_stats_is_invalid(col, Some(&*sctx.vars), coll, col_id) {
+            continue;
+        }
+        let col = col.expect("valid column stats");
+        let rang = Range {
+            low_val: vec![idx_point_range.low_val[i].clone()],
+            low_exclude: false,
+            high_val: vec![idx_point_range.high_val[i].clone()],
+            high_exclude: false,
+            collators: vec![idx_point_range.collators[i]],
+        };
+        let row_count = get_column_row_count(
+            sctx,
+            col,
+            &[rang],
+            coll.realtime_count,
+            coll.modify_count,
+            col.is_handle,
+        )?;
+        cross_validation_selectivity *= row_count / total_row_count;
+        if row_count < min_row_count {
+            min_row_count = row_count;
+        }
+    }
+    Ok((min_row_count, cross_validation_selectivity))
+}
 
 #[cfg(test)]
 mod tests {

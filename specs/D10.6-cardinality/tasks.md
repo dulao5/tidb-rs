@@ -12,11 +12,17 @@ spec：[spec.md](spec.md)。状态截至 2026-11-15：第 1 部分评审中（VS
 - [x] T6 govec `cardinality` 领域（与 D11.1 共用）与回放；`go_fma_sites.tsv` 加入两个包
 - [x] T7 amd64 向量（tracker#91 CI artifact，run 43658734459；与 arm64 有 8 条只差最后几位，M-FMA）
 
-## 第 2 部分（`blocked-by:D10.6`）
+## 第 2 部分：真实统计估算（VS2-05）
 
-- 用真实统计的估算：`getIndexRowCountForStatsV1` / `V2`、`estimateRowCountWithUniformDistribution`、`equalRowCountOnIndex`、`expBackoffEstimation`、`betweenRowCountOnIndex`、`outOfRangeOnIndex`、`getEqualCondSelectivity`、`crossValidationSelectivity`、`GetSelectivityByFilter`（与 D11.1 第 2 部分一起）
-- 跨列估算：`cross_estimation.go`、`join.go`
-- trace：`trace.go`、debug trace（入口目前返回边界错误）
+- [x] 用真实统计的估算：`GetColumnRowCount`、`equalRowCountOnColumn`、`betweenRowCountOnColumn`、`getIndexRowCountForStatsV1` / `V2`、`isSingleColIdxNullRange`、`estimateRowCountWithUniformDistribution`、`equalRowCountOnIndex`、`expBackoffEstimation`、`betweenRowCountOnIndex`、`outOfRangeOnIndex`、`matchPrefix`、`getOrdinalOfRangeCond`、`getEqualCondSelectivity`、`crossValidationSelectivity`、`GetSelectivityByFilter`
+- [x] 跨列估算：`crossEstimateRowCount`、`getColumnRangeCounts`、`convertRangeFromExpectedCnt`、`getMostCorrCol4Index`、`getMostCorrCol4Handle`
+- [x] used-stats 记录：`recordUsedItemStatsStatus`（与 D00.1 P1-1 `UsedStatsInfo` 一起）
+- [x] govec `cardinality` 扩展 6 组真实统计 op 并回放
+
+## 剩余（后续切片）
+
+- `join.go`（`EstimateFullJoinRowCount`）
+- debug trace（`trace.go` 中的 `ceTrace*` / `debugTrace*`）
 - 其他算子的 `DeriveStats` / `ExtractColGroups`（聚合、join、apply、window、CTE 等，随各自的算子）
 
 ## 交给其他项

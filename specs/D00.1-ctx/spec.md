@@ -88,6 +88,7 @@ Go 中 `sc` 本身就是它的 `types.Context`、`errctx.Context`、`PlanCacheTr
 | `newSessionVarsWithSystemVariables` | L1 | `NewSessionVars(nil)`：nil 的 `GlobalVarAccessor` 被调用时 panic，Rust 的 `NilGlobalVarAccessor` 也 panic |
 
 | `StatementContext.InitMemTracker` / `InitDiskTracker` | L2 | 新建 tracker，不复用 statement 缓存中的（N2 §3.4）；label、limit、挂到父 tracker 后的记账与 Go 相同（govec `tracker`） |
+| `StatementContext.RecordedStatsLoadStatusCnt` 与 `UsedStatsInfo`（VS2-05 / P1-1） | L2 + `M-MAPORDER` | 用 `Mutex<BTreeMap<i64, Arc<Mutex<UsedStatsInfoForTable>>>>` 替代 Go 的 `sync.Map` 存可空 `*UsedStatsInfoForTable`（无 nil 条目分支）；`Keys`/`Values` 按 `table_id` 升序遍历而非 Go 随机顺序，调用方不依赖顺序 |
 | debugtrace 的 4 个取 `PlanContext` 的函数 | 豁免 | 等会话的 plan context（D05.3），逻辑在 `OptimizerDebugTraceRoot` 的 glue 方法上，govec `debugtrace` 比对 |
 | debugtrace 的字符串 | L1 | Rust 的 `String` 是合法 UTF-8；Go 中带无效字节的字符串不会被已移植的调用方记录 |
 
