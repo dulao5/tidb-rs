@@ -302,7 +302,16 @@ impl InfoCache {
             return ExternalTsSchema::Empty;
         };
         let latest_ts = u64::try_from(latest.timestamp).unwrap_or(0);
-        if latest_ts == 0 || ts >= latest_ts {
+        if latest_ts == 0 {
+            if h.cache.len() == 1 {
+                return ExternalTsSchema::Latest(Arc::clone(&latest.infoschema));
+            }
+            return ExternalTsSchema::Drifted {
+                latest_schema_ts: 0,
+                latest_version: latest.infoschema.schema_meta_version(),
+            };
+        }
+        if ts >= latest_ts {
             return ExternalTsSchema::Latest(Arc::clone(&latest.infoschema));
         }
         if let Some(is) = Self::get_schema_by_timestamp_no_lock(&h, ts) {
@@ -760,6 +769,20 @@ mod tests {
                 assert_eq!(latest_version, 3);
             }
             _ => panic!("expected Drifted when older schema was evicted"),
+        }
+
+        // Latest entry with unknown timestamp (0) in a multi-entry cache [v4@0, v3@300]
+        // must NOT treat ts=150 as Latest(v4): report Drifted instead.
+        ic.insert(mock(4), 0);
+        match ic.resolve_for_external_ts(150) {
+            ExternalTsSchema::Drifted {
+                latest_schema_ts,
+                latest_version,
+            } => {
+                assert_eq!(latest_schema_ts, 0);
+                assert_eq!(latest_version, 4);
+            }
+            _ => panic!("expected Drifted when latest_ts == 0 in multi-entry cache"),
         }
     }
 }

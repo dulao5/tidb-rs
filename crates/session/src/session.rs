@@ -219,24 +219,54 @@ pub fn load_stmt_tables(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
 ) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
-    let names: Vec<(String, String)> =
-        tidb_planner::core::plan_cache_utils::statement_table_names(stmt)
-            .into_iter()
-            .filter_map(|(schema, table)| {
-                let schema = if schema.is_empty() {
-                    sctx.vars.current_db.clone()
+    let (raw_names, default_db): (Vec<(String, String)>, String) =
+        if let ast::Stmt::Execute(exec_stmt) = stmt {
+            if let Ok(prep_stmt) = get_prepared_stmt(exec_stmt, &sctx.vars) {
+                let guard = prep_stmt.lock();
+                let db = if !guard.stmt_db.is_empty() {
+                    guard.stmt_db.clone()
                 } else {
-                    schema
+                    sctx.vars.current_db.clone()
                 };
-                (!schema.is_empty()).then_some((schema, table))
-            })
-            .collect();
+                (
+                    tidb_planner::core::plan_cache_utils::statement_table_names(
+                        &guard.prepared_ast.stmt,
+                    ),
+                    db,
+                )
+            } else {
+                (Vec::new(), sctx.vars.current_db.clone())
+            }
+        } else {
+            (
+                tidb_planner::core::plan_cache_utils::statement_table_names(stmt),
+                sctx.vars.current_db.clone(),
+            )
+        };
+    let names: Vec<(String, String)> = raw_names
+        .into_iter()
+        .filter_map(|(schema, table)| {
+            let schema = if schema.is_empty() {
+                default_db.clone()
+            } else {
+                schema
+            };
+            (!schema.is_empty()).then_some((schema, table))
+        })
+        .collect();
     let is = sctx.get_info_schema();
-    let live_domain_is = sctx
-        .domain
-        .as_ref()
-        .and_then(|d| d.info_schema())
-        .filter(|live| live.schema_meta_version() != is.schema_meta_version());
+    // For `ast::Stmt::Execute`, only warm `is` (including `CachedSnapshot` / post-reload schemas);
+    // live-domain version skew on prepared statements is warmed lazily by `handle_sieve_miss_retry`.
+    let live_domain_is = if sctx.external_read.used_cached_snapshot_schema
+        || matches!(stmt, ast::Stmt::Execute(_))
+    {
+        None
+    } else {
+        sctx.domain
+            .as_ref()
+            .and_then(|d| d.info_schema())
+            .filter(|live| live.schema_meta_version() != is.schema_meta_version())
+    };
     async move {
         load_tables(is, &names).await?;
         if let Some(live) = live_domain_is {
@@ -271,7 +301,14 @@ fn warm_domain_table(
     sctx: &SessCtx,
     table_id: i64,
 ) -> impl std::future::Future<Output = Result<bool, Error>> + Send + use<> {
-    let live_is = sctx.domain.as_ref().and_then(|d| d.info_schema());
+    let live_is = if sctx.external_read.used_cached_snapshot_schema {
+        sctx.external_read
+            .cached_info_schema
+            .as_ref()
+            .map(Arc::clone)
+    } else {
+        sctx.domain.as_ref().and_then(|d| d.info_schema())
+    };
     async move {
         let Some(live_is) = live_is else {
             return Ok(false);
@@ -361,6 +398,7 @@ async fn handle_external_schema_lag_retry(
     err: &Error,
     warn_count_before: i64,
     extra_warn_count_before: i64,
+    mdl_before: &std::collections::HashSet<i64>,
 ) -> Option<Result<(), Error>> {
     let cfg = core.sctx.external_read.config?;
     let ExternalReadTs::Pinned(external_ts) = cfg.mode else {
@@ -405,21 +443,31 @@ async fn handle_external_schema_lag_retry(
         tidb_infoschema::ExternalTsSchema::CachedSnapshot(is) => {
             core.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
             core.sctx.external_read.used_cached_snapshot_schema = true;
-            core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(is));
+            core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(Arc::clone(&is) as _));
+            core.txn_manager.set_txn_info_schema(is);
         }
         tidb_infoschema::ExternalTsSchema::Latest(is) => {
             core.sctx.domain_is = Arc::clone(&is);
             core.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
             core.sctx.external_read.used_cached_snapshot_schema = false;
-            core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(is));
+            core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(Arc::clone(&is) as _));
+            core.txn_manager.set_txn_info_schema(is);
         }
         tidb_infoschema::ExternalTsSchema::Empty => {
             if let Some(is) = dom.info_schema() {
                 core.sctx.domain_is = Arc::clone(&is);
                 core.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
-                core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(is));
+                core.sctx.vars.state.txn_ctx.info_schema =
+                    Some(TxnInfoSchema(Arc::clone(&is) as _));
+                core.txn_manager.set_txn_info_schema(is);
             }
         }
+    }
+
+    // Remove any stale MDL table-version entries inserted during failed Attempt 1 so Attempt 2
+    // re-locks against the reloaded schema.
+    if let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl() {
+        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
     }
 
     if let Err(e) = load_stmt_tables(&core.sctx, stmt).await {
@@ -468,6 +516,71 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         table: &tidb_parser::model::CIStr,
     ) -> tidb_sessionctx::context::LatestTableByNameLookup {
         self.inner.latest_table_by_name_resident(schema, table)
+    }
+
+    // glue: delegates to DomainAccessor::check_admission
+    fn check_admission(&self) -> Result<(), Error> {
+        tidb_sessionctx::context::DomainAccessor::check_admission(self.inner.as_ref())
+    }
+
+    // glue: delegates to DomainAccessor::incompatible_table_error_by_id
+    fn incompatible_table_error_by_id(&self, table_id: i64) -> Option<Error> {
+        tidb_sessionctx::context::DomainAccessor::incompatible_table_error_by_id(
+            self.inner.as_ref(),
+            table_id,
+        )
+    }
+}
+
+/// [`DomainAccessor`] wrapper pinned to an immutable cached historical [`InfoSchemaV2`]
+/// when `ExternalReadTs::Pinned(ts)` resolves a `CachedSnapshot` from `InfoCache`, ensuring
+/// neither MDL checks nor RC `get_latest_index_info` consult a post-`ts` schema.
+// glue: historical snapshot DomainAccessor for external read-TS CachedSnapshot compilation
+struct SnapshotDomainAccessor {
+    snapshot_is: InfoSchemaRef,
+    inner: Arc<tidb_domain::Domain>,
+}
+
+impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
+    // glue: returns the pinned historical InfoSchema version
+    fn latest_schema_version(&self) -> Option<i64> {
+        Some(self.snapshot_is.schema_meta_version())
+    }
+
+    // glue: resident table-by-id lookup scoped to the pinned historical InfoSchema
+    fn latest_table_by_id_resident(
+        &self,
+        table_id: i64,
+    ) -> tidb_sessionctx::context::LatestTableLookup {
+        let schema_version = self.snapshot_is.schema_meta_version();
+        match self.snapshot_is.table_by_id_resident(table_id) {
+            Ok(Some(tbl)) => {
+                tidb_sessionctx::context::LatestTableLookup::Found(Arc::clone(tbl.meta()))
+            }
+            Ok(None) => tidb_sessionctx::context::LatestTableLookup::NotFound,
+            Err(()) => tidb_sessionctx::context::LatestTableLookup::NotResident {
+                table_id,
+                schema_version,
+            },
+        }
+    }
+
+    // glue: resident table-by-name lookup scoped to the pinned historical InfoSchema
+    fn latest_table_by_name_resident(
+        &self,
+        schema: &tidb_parser::model::CIStr,
+        table: &tidb_parser::model::CIStr,
+    ) -> tidb_sessionctx::context::LatestTableByNameLookup {
+        let schema_version = self.snapshot_is.schema_meta_version();
+        match self.snapshot_is.table_by_name_resident(schema, table) {
+            Ok(Some(tbl)) => {
+                tidb_sessionctx::context::LatestTableByNameLookup::Found(Arc::clone(tbl.meta()))
+            }
+            Ok(None) => {
+                tidb_sessionctx::context::LatestTableByNameLookup::NotResident { schema_version }
+            }
+            Err(_) => tidb_sessionctx::context::LatestTableByNameLookup::NotFound,
+        }
     }
 
     // glue: delegates to DomainAccessor::check_admission
@@ -1079,7 +1192,6 @@ impl SessionCore {
         let Some(cfg) = self.sctx.external_read.config else {
             return Ok(());
         };
-        self.sctx.external_read.begin_stmt();
         let ExternalReadTs::Pinned(external_ts) = cfg.mode else {
             return Ok(());
         };
@@ -1090,10 +1202,10 @@ impl SessionCore {
             tidb_infoschema::ExternalTsSchema::Empty => Ok(()),
             tidb_infoschema::ExternalTsSchema::Latest(is) => {
                 self.sctx.domain_is = Arc::clone(&is);
-                if self.sctx.vars.state.txn_ctx.isolation == "READ-COMMITTED" {
-                    self.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
-                    self.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(is));
-                }
+                self.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
+                self.sctx.vars.state.txn_ctx.info_schema =
+                    Some(TxnInfoSchema(Arc::clone(&is) as _));
+                self.txn_manager.set_txn_info_schema(is);
                 Ok(())
             }
             tidb_infoschema::ExternalTsSchema::CachedSnapshot(is) => {
@@ -1242,6 +1354,15 @@ impl SessionCore {
         }
         if vars.snapshot_ts != 0 {
             cur_txn_start_ts = vars.snapshot_ts;
+        }
+        if let Some(ext_ts) = self
+            .sctx
+            .external_read
+            .config
+            .and_then(|c| c.mode.pinned_ts())
+            && (cur_txn_start_ts == 0 || ext_ts < cur_txn_start_ts)
+        {
+            cur_txn_start_ts = ext_ts;
         }
         let sql_cpu_usage = if command == tidb_base::mysql::ComSleep {
             None
@@ -1549,7 +1670,14 @@ impl SessionCore {
         let Some(old) = self.sctx.process_info.load_full() else {
             return;
         };
-        if old.cur_txn_start_ts != 0 {
+        let ext_pinned_ts = self
+            .sctx
+            .external_read
+            .config
+            .and_then(|c| c.mode.pinned_ts());
+        let needs_lower_ext_ts = ext_pinned_ts
+            .is_some_and(|ext_ts| old.cur_txn_start_ts == 0 || ext_ts < old.cur_txn_start_ts);
+        if old.cur_txn_start_ts != 0 && !needs_lower_ext_ts {
             return;
         }
         let mut updated = (*old).clone();
@@ -1558,6 +1686,11 @@ impl SessionCore {
         updated.cur_txn_create_time = vars.state.txn_ctx.create_time;
         if vars.snapshot_ts != 0 {
             updated.cur_txn_start_ts = vars.snapshot_ts;
+        }
+        if let Some(ext_ts) = ext_pinned_ts
+            && (updated.cur_txn_start_ts == 0 || ext_ts < updated.cur_txn_start_ts)
+        {
+            updated.cur_txn_start_ts = ext_ts;
         }
         self.sctx.process_info.store(Some(Arc::new(updated)));
     }
@@ -1606,8 +1739,13 @@ impl SessionContext for SessionCore {
     fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef> {
         self.txn_manager.get_txn_info_schema(&mut self.sctx)
     }
-    // glue: domain.GetDomain(sctx).InfoSchema() (the session's domain InfoSchema)
+    // glue: domain.GetDomain(sctx).InfoSchema() (scoped to pinned historical snapshot when active)
     fn get_domain_info_schema(&self) -> Option<InfoSchemaRef> {
+        if self.sctx.external_read.used_cached_snapshot_schema
+            && let Some(is) = &self.sctx.external_read.cached_info_schema
+        {
+            return Some(Arc::clone(is));
+        }
         Some(self.sctx.get_domain_info_schema())
     }
     // glue: interface method sessiontxn.TxnManager.GetTxnScope
@@ -1687,25 +1825,46 @@ impl SessionContext for SessionCore {
             !txn.valid() || tidb_sessiontxn::sctx::LazyTxn::is_pipelined(txn) || txn.is_read_only();
         let has_dirty_content: Option<tidb_planner::planctx::HasDirtyContentFn> =
             no_dirty_content.then(|| Arc::new(|_tid: i64| false) as _);
+        let (domain_info_schema, domain_accessor) =
+            if self.sctx.external_read.used_cached_snapshot_schema
+                && let Some(snap_is) = &self.sctx.external_read.cached_info_schema
+            {
+                (
+                    Some(Arc::clone(snap_is) as _),
+                    self.get_domain().map(|d| {
+                        Arc::new(SnapshotDomainAccessor {
+                            snapshot_is: Arc::clone(snap_is),
+                            inner: d,
+                        })
+                            as Arc<dyn tidb_sessionctx::context::DomainAccessor>
+                    }),
+                )
+            } else {
+                (
+                    Some(self.sctx.get_domain_info_schema() as _),
+                    self.get_domain().map(|d| {
+                        if self.sctx.nonexistent_domain_tables.is_empty() {
+                            Arc::clone(&d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
+                        } else {
+                            Arc::new(CheckedDomainAccessor {
+                                inner: d,
+                                nonexistent_tables: self.sctx.nonexistent_domain_tables.clone(),
+                            })
+                                as Arc<dyn tidb_sessionctx::context::DomainAccessor>
+                        }
+                    }),
+                )
+            };
         tidb_planner::planctx::SessionPlanCtx {
             expr_ctx: self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef,
             client: self.sctx.store_wired.then(|| self.sctx.store.get_client()),
             has_dirty_content,
             advise_txn_warmup: None,
-            domain_info_schema: Some(self.sctx.get_domain_info_schema() as _),
+            domain_info_schema,
             instance_plan_cache: self.sctx.instance_plan_cache.clone(),
             privilege_manager: self.sctx.privilege_manager.clone(),
             session_manager: self.sctx.session_manager.clone(),
-            domain_accessor: self.get_domain().map(|d| {
-                if self.sctx.nonexistent_domain_tables.is_empty() {
-                    Arc::clone(&d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
-                } else {
-                    Arc::new(CheckedDomainAccessor {
-                        inner: d,
-                        nonexistent_tables: self.sctx.nonexistent_domain_tables.clone(),
-                    }) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
-                }
-            }),
+            domain_accessor,
             stats_handle: self.get_domain().and_then(|d| d.stats_handle()),
         }
     }
@@ -2374,6 +2533,23 @@ impl Session {
     // go-part: session.ExecuteStmt
     pub async fn execute_stmt_with_span_sql(
         &mut self,
+        stmt_node: ast::Stmt,
+        text: &str,
+        span_sql: &str,
+    ) -> Result<Option<ExecStmtResult>, Error> {
+        self.core.sctx.external_read.begin_stmt();
+        let res = self
+            .execute_stmt_with_span_sql_inner(stmt_node, text, span_sql)
+            .await;
+        if self.core.sctx.external_read.last_report.is_none() {
+            self.core.finalize_external_read_report(res.as_ref().err());
+        }
+        res
+    }
+
+    // go-part: session.ExecuteStmt
+    async fn execute_stmt_with_span_sql_inner(
+        &mut self,
         mut stmt_node: ast::Stmt,
         text: &str,
         span_sql: &str,
@@ -2538,14 +2714,41 @@ impl Session {
         // the missing table asynchronously in the live domain InfoSchema and retry (bounded).
         self.core.sctx.nonexistent_domain_tables.clear();
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&self.core.sctx);
+        let mdl_before: std::collections::HashSet<i64> = self
+            .core
+            .sctx
+            .vars
+            .state
+            .txn_ctx
+            .related_table_for_mdl()
+            .map_or_else(Default::default, |mdl| {
+                mdl.0.lock().keys().copied().collect()
+            });
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let stmt = loop {
             let cur_stmt = pending_stmt
                 .take()
                 .expect("stmt_node present before compile");
-            match compiler.compile_retryable_with_span(&mut self.core, cur_stmt, &text, span_sql) {
-                Ok(exec_stmt) => break Ok(exec_stmt),
+            let compile_res = {
+                let prev_snapshot_is = self.core.sctx.vars.state.snapshot_infoschema;
+                if self.core.sctx.external_read.used_cached_snapshot_schema {
+                    self.core.sctx.vars.state.snapshot_infoschema = true;
+                }
+                let r =
+                    compiler.compile_retryable_with_span(&mut self.core, cur_stmt, &text, span_sql);
+                self.core.sctx.vars.state.snapshot_infoschema = prev_snapshot_is;
+                r
+            };
+            match compile_res {
+                Ok(exec_stmt) => {
+                    let schema_ver =
+                        tidb_sessionctx::expropt::MetaOnlyInfoSchema::schema_meta_version(
+                            &*self.core.sctx.get_info_schema(),
+                        );
+                    self.core.sctx.external_read.compiled_schema_version = Some(schema_ver);
+                    break Ok(exec_stmt);
+                }
                 Err((Some(returned_stmt), err)) => {
                     match handle_sieve_miss_retry(
                         &mut self.core,
@@ -2567,6 +2770,7 @@ impl Session {
                                 &err,
                                 warn_count_before,
                                 extra_warn_count_before,
+                                &mdl_before,
                             )
                             .await
                             {
@@ -2979,14 +3183,18 @@ impl Session {
         stmt_id: u32,
         binary_args: Arc<dyn Any + Send + Sync>,
     ) -> Result<Option<ExecStmtResult>, Error> {
+        self.core.sctx.external_read.begin_stmt();
         let Ok(prep_stmt) = self.core.sctx.vars.get_prepared_stmt_by_id(stmt_id) else {
             tidb_base::log_error!("prepared statement not found", "stmtID" => u64::from(stmt_id));
-            return Err(ErrStmtNotFound.clone());
+            let err = ErrStmtNotFound.clone();
+            self.core.finalize_external_read_report(Some(&err));
+            return Err(err);
         };
         if !prep_stmt.is::<parking_lot::Mutex<PlanCacheStmt>>() {
-            return Err(tidb_base::errors::new(format!(
-                "invalid PlanCacheStmt type, stmtID: {stmt_id}"
-            )));
+            let err =
+                tidb_base::errors::new(format!("invalid PlanCacheStmt type, stmtID: {stmt_id}"));
+            self.core.finalize_external_read_report(Some(&err));
+            return Err(err);
         }
         let exec_stmt = ast::ExecuteStmt {
             binary_args: Some(binary_args),

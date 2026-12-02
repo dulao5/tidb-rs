@@ -87,6 +87,10 @@ pub struct BaseTxnContextProvider {
     /// (or read-TS request) that requires KV access and therefore must fall back to a
     /// local fresh snapshot instead of skipping warmup. Reset by `OnStmtStart`.
     pub(crate) zero_ts_kv_fallback: bool,
+    /// Cached snapshot for non-RC transactions executing under `ExternalReadTs::Pinned(ts)`
+    /// when `sctx.txn().start_ts() != ts` (e.g., plain `BEGIN` followed by pinned reads),
+    /// so repeated statements in the same transaction share one snapshot at `ts`.
+    pub(crate) external_snapshot: Option<(u64, Arc<dyn Snapshot>)>,
 }
 
 impl BaseTxnContextProvider {
@@ -103,6 +107,7 @@ impl BaseTxnContextProvider {
             const_start_ts: 0,
             stmt_tso_requests: 0,
             zero_ts_kv_fallback: false,
+            external_snapshot: None,
         }
     }
 
@@ -158,6 +163,7 @@ impl BaseTxnContextProvider {
         }
 
         self.enter_new_txn_type = tp;
+        self.external_snapshot = None;
         let is = sctx
             .external_info_schema()
             .unwrap_or_else(|| sctx.get_domain_info_schema());
@@ -570,7 +576,11 @@ impl BaseTxnContextProvider {
     /// transaction related options before return. (The temporary-table interceptor is D06.4
     /// part 2: none.)
     // go: baseTxnContextProvider.getSnapshotByTS L2 (no temporary-table interceptor: D06.4 part 2)
-    fn get_snapshot_by_ts(&self, sctx: &mut dyn SessionCtx, snapshot_ts: u64) -> Arc<dyn Snapshot> {
+    fn get_snapshot_by_ts(
+        &mut self,
+        sctx: &mut dyn SessionCtx,
+        snapshot_ts: u64,
+    ) -> Arc<dyn Snapshot> {
         let (start_ts, for_update_ts) = {
             let txn_ctx = &sctx.get_session_vars().state.txn_ctx;
             (txn_ctx.start_ts, txn_ctx.get_for_update_ts())
@@ -578,6 +588,18 @@ impl BaseTxnContextProvider {
         let txn = sctx.txn();
         let snapshot = if txn.valid() && start_ts == for_update_ts && start_ts == snapshot_ts {
             txn.get_snapshot()
+        } else if !matches!(self.kind, Kind::PessimisticRC(_))
+            && self.pinned_external_ts(sctx) == Some(snapshot_ts)
+        {
+            if let Some((cached_ts, ref snap)) = self.external_snapshot
+                && cached_ts == snapshot_ts
+            {
+                Arc::clone(snap)
+            } else {
+                let snap = internal::get_snapshot_with_ts(sctx, snapshot_ts, None);
+                self.external_snapshot = Some((snapshot_ts, Arc::clone(&snap)));
+                snap
+            }
         } else {
             internal::get_snapshot_with_ts(sctx, snapshot_ts, None)
         };
@@ -640,6 +662,11 @@ impl BaseTxnContextProvider {
     pub fn read_ts_source_base(&self, sctx: &dyn SessionCtx) -> ReadTsSource {
         if let Some(ext_ts) = self.pinned_external_ts(sctx) {
             return ReadTsSource::External(ext_ts);
+        }
+        if matches!(sctx.external_read_ts(), Some(ExternalReadTs::ZeroNonKv))
+            && !self.zero_ts_kv_fallback
+        {
+            return ReadTsSource::External(0);
         }
         let vars = sctx.get_session_vars();
         if vars.snapshot_ts != 0 {
@@ -747,6 +774,11 @@ impl TxnContextProvider for BaseTxnContextProvider {
     fn get_txn_info_schema(&mut self, sctx: &mut dyn SessionCtx) -> Option<InfoSchemaRef> {
         sctx.external_info_schema()
             .or_else(|| self.get_txn_info_schema_base())
+    }
+
+    // glue: external read-TS explicit-txn schema update (no Go counterpart)
+    fn set_txn_info_schema(&mut self, is: InfoSchemaRef) {
+        self.info_schema = Some(is);
     }
 
     // glue: dispatch (baseTxnContextProvider.GetTxnScope)

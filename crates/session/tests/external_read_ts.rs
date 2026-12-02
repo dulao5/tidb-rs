@@ -47,6 +47,9 @@ use tidb_types::datum::new_int_datum;
 
 const DB_ID: i64 = 100;
 
+/// Serializes RC tests that read or mutate the process-global `EnableRCReadCheckTS` atomic.
+static RC_GLOBAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct DefaultGlobals;
 
 impl GlobalVarAccessor for DefaultGlobals {
@@ -637,6 +640,7 @@ fn new_test_session(
         session.set_domain_info_schema(is);
     }
     session.vars_mut().current_db = "test".to_owned();
+    session.vars_mut().connection_id = 1;
     session
 }
 
@@ -789,6 +793,7 @@ async fn external_zero_non_kv_runs_non_kv_and_flags_kv_without_sending_zero_ts()
         .last_external_read_report()
         .expect("report recorded");
     assert_eq!(report.mode, ExternalReadTs::ZeroNonKv);
+    assert_eq!(report.read_ts_source, Some(ReadTsSource::External(0)));
     assert_eq!(report.tso_requests, 0);
     assert_eq!(report.classification, ExternalReadClassification::Normal);
 
@@ -804,6 +809,7 @@ async fn external_zero_non_kv_runs_non_kv_and_flags_kv_without_sending_zero_ts()
     let report = session
         .last_external_read_report()
         .expect("report recorded");
+    assert_eq!(report.read_ts_source, Some(ReadTsSource::External(0)));
     assert_eq!(report.classification, ExternalReadClassification::Normal);
 
     // PointGet under ZeroNonKv: flags MismatchPlanKvUnderZeroTs and NEVER sends ts=0 to KV.
@@ -846,6 +852,20 @@ async fn external_zero_non_kv_runs_non_kv_and_flags_kv_without_sending_zero_ts()
         ExternalReadClassification::MismatchPlanKvUnderZeroTs
     );
     assert_eq!(report.read_ts_source, Some(ReadTsSource::Tso));
+
+    // ZeroNonKv KV fallback hitting 9006 must keep MismatchPlanKvUnderZeroTs (never overwritten by SkippedGc).
+    store.gc_safe_point.store(u64::MAX, Ordering::SeqCst);
+    let err = run_drain(&mut session, "SELECT v FROM test.t1 WHERE v > 0")
+        .await
+        .unwrap_err();
+    assert!(is_gc_too_early_error(&err));
+    let report = session
+        .last_external_read_report()
+        .expect("report recorded");
+    assert_eq!(
+        report.classification,
+        ExternalReadClassification::MismatchPlanKvUnderZeroTs
+    );
 }
 
 #[tokio::test]
@@ -1103,6 +1123,7 @@ async fn external_pinned_gc_too_early_9006_classified_as_skipped_gc() {
 
 #[tokio::test]
 async fn external_pinned_explicit_rc_advances_per_statement_ts_with_zero_tso() {
+    let _rc_guard = RC_GLOBAL.lock().await;
     let store = Arc::new(MvccStore::default());
     let oracle = Arc::new(CountingOracle::new(500));
     let t1 = make_table(110, "t1", &["v"], 1);
@@ -1226,4 +1247,301 @@ async fn external_pinned_schema_lag_reload_still_behind_and_unknown_db_1049() {
         classify_external_read_error(ExternalReadTs::Pinned(100), Some(100), &err_1049),
         None
     );
+}
+
+#[tokio::test]
+async fn external_pinned_rc_read_check_ts_still_returns_1235() {
+    let _rc_guard = RC_GLOBAL.lock().await;
+
+    let store = Arc::new(MvccStore::default());
+    let oracle = Arc::new(CountingOracle::new(500));
+    let t1 = make_table(110, "t1", &["v"], 1);
+    let d1 = create_diff(1, 110);
+    store.states.write().push((
+        100,
+        build_state(1, &[&t1], &[d1], &[(110, 1, vec![(2, 1000)])]),
+    ));
+    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    domain.reload_at(100).await.unwrap();
+
+    let mut session = new_test_session(&store, &oracle, &domain);
+    assert!(session.vars().connection_id > 0);
+    session.vars_mut().txn_mode = "PESSIMISTIC".to_owned();
+    session
+        .vars_mut()
+        .set_system_var("transaction_isolation", "READ-COMMITTED")
+        .unwrap();
+    tidb_sessiontxn::TxnManager::enter_new_txn(
+        session.core_mut(),
+        tidb_sessiontxn::EnterNewTxnRequest {
+            tp: tidb_sessiontxn::EnterNewTxnType::EnterNewTxnWithBeginStmt,
+            provider: None,
+            txn_mode: "PESSIMISTIC".to_owned(),
+            causal_consistency_only: false,
+            stale_read_ts: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    session.set_external_read_config(
+        ExternalReadConfig::from_wire(100, true, Duration::ZERO).unwrap(),
+    );
+    tidb_sessionctx::variable::tidb_vars::EnableRCReadCheckTS.store(true, Ordering::SeqCst);
+    let err = run_single_i64(&mut session, "SELECT v FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap_err();
+    tidb_sessionctx::variable::tidb_vars::EnableRCReadCheckTS.store(false, Ordering::SeqCst);
+    assert_eq!(err.code(), 1235);
+    assert!(String::from_utf8_lossy(&err.get_msg()).contains("tidb_rc_read_check_ts"));
+}
+
+#[tokio::test]
+async fn external_pinned_explicit_txn_after_plain_begin_cached_snapshot_and_minstartts() {
+    let _rc_guard = RC_GLOBAL.lock().await;
+    let store = Arc::new(MvccStore::default());
+    let oracle = Arc::new(CountingOracle::new(500));
+    let t1_v1 = make_table(110, "t1", &["v"], 1);
+    let t_drop_v1 = make_table(112, "t_drop", &["v"], 1);
+    let t1_v2 = make_table(110, "t1", &["v", "extra"], 2);
+    let d1 = create_diff(1, 110);
+    let d2 = add_col_diff(2, 110);
+
+    // v1@100 has t1(id, v) and t_drop(id, v); v2@200 modifies t1's revision and drops t_drop.
+    store.states.write().push((
+        100,
+        build_state(
+            1,
+            &[&t1_v1, &t_drop_v1],
+            std::slice::from_ref(&d1),
+            &[(110, 1, vec![(2, 111)]), (112, 1, vec![(2, 333)])],
+        ),
+    ));
+    store.states.write().push((
+        200,
+        build_state(
+            2,
+            &[&t1_v2],
+            &[d1, d2],
+            &[(110, 1, vec![(2, 222), (3, 999)])],
+        ),
+    ));
+
+    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    domain.reload_at(100).await.unwrap();
+    domain.reload_at(200).await.unwrap();
+
+    // Test both RR and RC opened by plain BEGIN (ExternalReadConfig == None, connection_id > 0).
+    for isolation in ["REPEATABLE-READ", "READ-COMMITTED"] {
+        let mut session = new_test_session(&store, &oracle, &domain);
+        session.vars_mut().txn_mode = "PESSIMISTIC".to_owned();
+        session
+            .vars_mut()
+            .set_system_var("transaction_isolation", isolation)
+            .unwrap();
+        // Plain BEGIN without external_read_config activates txn at local_begin_ts >= 500.
+        tidb_sessiontxn::TxnManager::enter_new_txn(
+            session.core_mut(),
+            tidb_sessiontxn::EnterNewTxnRequest {
+                tp: tidb_sessiontxn::EnterNewTxnType::EnterNewTxnWithBeginStmt,
+                provider: None,
+                txn_mode: "PESSIMISTIC".to_owned(),
+                causal_consistency_only: false,
+                stale_read_ts: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(session.vars().state.txn_ctx.start_ts >= 500);
+
+        // Pinned ts=150 resolves CachedSnapshot(v1@100): must NOT fail MDL on t1 revision change
+        // or dropped t_drop, and must restore vars.state.snapshot_infoschema == false afterwards.
+        store.clear_recordings();
+        session.set_external_read_config(
+            ExternalReadConfig::from_wire(150, true, Duration::ZERO).unwrap(),
+        );
+        let v1 = run_single_i64(&mut session, "SELECT v FROM test.t1 WHERE id = 1")
+            .await
+            .unwrap();
+        assert_eq!(v1, 111, "isolation={isolation}");
+        assert!(!session.vars().state.snapshot_infoschema);
+        let report = session.last_external_read_report().unwrap();
+        assert!(report.used_cached_snapshot_schema);
+        assert_eq!(report.compiled_schema_version, Some(1));
+        assert_eq!(
+            session.core().show_process_info().unwrap().cur_txn_start_ts,
+            150,
+            "ProcessInfo.cur_txn_start_ts must report min(local_begin_ts, ext_ts) for minstartts"
+        );
+
+        let v_drop = run_single_i64(&mut session, "SELECT v FROM test.t_drop WHERE id = 1")
+            .await
+            .unwrap();
+        assert_eq!(
+            v_drop, 333,
+            "dropped table still visible in CachedSnapshot v1"
+        );
+        if isolation == "REPEATABLE-READ" {
+            // Two RR statements at ext_ts=150 share 1 snapshot allocation at 150.
+            let snaps: Vec<u64> = store
+                .snapshot_ts
+                .lock()
+                .iter()
+                .copied()
+                .filter(|&ts| ts == 150)
+                .collect();
+            assert_eq!(snaps.len(), 1, "RR should share 1 snapshot at ext_ts=150");
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_pinned_explicit_rr_after_plain_begin_schema_lag_and_stmt2() {
+    let store = Arc::new(MvccStore::default());
+    let oracle = Arc::new(CountingOracle::new(500));
+    let t1_v1 = make_table(110, "t1", &["v"], 1);
+    let t1_v2 = make_table(110, "t1", &["v", "extra"], 2);
+    let t2_v2 = make_table(111, "t2", &["w"], 2);
+    let d1 = create_diff(1, 110);
+    let d2 = create_diff(2, 111);
+
+    // Sync domain at v1@100 and open plain BEGIN in RR at v1.
+    store.states.write().push((
+        100,
+        build_state(
+            1,
+            &[&t1_v1],
+            std::slice::from_ref(&d1),
+            &[(110, 1, vec![(2, 10)])],
+        ),
+    ));
+    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    domain.reload_at(100).await.unwrap();
+
+    let mut session = new_test_session(&store, &oracle, &domain);
+    session.vars_mut().txn_mode = "PESSIMISTIC".to_owned();
+    tidb_sessiontxn::TxnManager::enter_new_txn(
+        session.core_mut(),
+        tidb_sessiontxn::EnterNewTxnRequest {
+            tp: tidb_sessiontxn::EnterNewTxnType::EnterNewTxnWithBeginStmt,
+            provider: None,
+            txn_mode: "PESSIMISTIC".to_owned(),
+            causal_consistency_only: false,
+            stale_read_ts: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Advance store to v2@250 with t2(id, w) and t1.extra.
+    store.states.write().push((
+        250,
+        build_state(
+            2,
+            &[&t1_v2, &t2_v2],
+            &[d1, d2],
+            &[(110, 1, vec![(2, 10), (3, 77)]), (111, 1, vec![(2, 88)])],
+        ),
+    ));
+
+    // Statement 1 in RR triggers bounded lag reload to v2 and succeeds.
+    session.set_external_read_config(
+        ExternalReadConfig::from_wire(250, true, Duration::from_secs(2)).unwrap(),
+    );
+    let w = run_single_i64(&mut session, "SELECT w FROM test.t2 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(w, 88);
+    let r1 = session.last_external_read_report().unwrap();
+    assert!(r1.schema_reload_attempted);
+    assert_eq!(r1.compiled_schema_version, Some(2));
+
+    // Statement 2 in the SAME RR transaction must NOT revert to BEGIN-time v1!
+    let extra = run_single_i64(&mut session, "SELECT extra FROM test.t1 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(extra, 77);
+    let r2 = session.last_external_read_report().unwrap();
+    assert_eq!(r2.compiled_schema_version, Some(2));
+    assert_eq!(r2.classification, ExternalReadClassification::Normal);
+}
+
+#[tokio::test]
+async fn external_pinned_prepared_execute_warms_cached_snapshot_and_early_errors_update_report() {
+    let store = Arc::new(MvccStore::default());
+    let oracle = Arc::new(CountingOracle::new(500));
+    let t1_v1 = make_table(110, "t1", &["v"], 1);
+    let t1_v2 = make_table(110, "t1", &["v", "extra"], 2);
+    let d1 = create_diff(1, 110);
+    let d2 = add_col_diff(2, 110);
+
+    store.states.write().push((
+        100,
+        build_state(
+            1,
+            &[&t1_v1],
+            std::slice::from_ref(&d1),
+            &[(110, 1, vec![(2, 111)])],
+        ),
+    ));
+    store.states.write().push((
+        200,
+        build_state(
+            2,
+            &[&t1_v2],
+            &[d1, d2],
+            &[(110, 1, vec![(2, 222), (3, 999)])],
+        ),
+    ));
+
+    let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+    domain.reload_at(100).await.unwrap();
+    domain.reload_at(200).await.unwrap();
+
+    let mut session = new_test_session(&store, &oracle, &domain);
+    // Prepare on v2 so v1's SIEVE cache has NOT warmed t1 yet.
+    let prep = session
+        .prepare_stmt("SELECT v FROM test.t1 WHERE id = ?")
+        .await
+        .unwrap();
+
+    // Execute binary prepared statement pinned to ts=150 (CachedSnapshot v1):
+    // load_stmt_tables must unwrap ast::Stmt::Execute and warm t1 in CachedSnapshot v1!
+    session.set_external_read_config(
+        ExternalReadConfig::from_wire(150, true, Duration::ZERO).unwrap(),
+    );
+    let param = tidb_expression::param::BinaryParam {
+        tp: TypeLonglong,
+        is_unsigned: false,
+        is_null: false,
+        val: 1i64.to_le_bytes().to_vec(),
+    };
+    let mut rs = session
+        .execute_prepared_stmt_binary(prep.stmt_id, vec![param])
+        .await
+        .unwrap()
+        .expect("result set");
+    let mut chk = rs.new_chunk().unwrap();
+    rs.next(&mut session, &mut chk).await.unwrap();
+    assert_eq!(chk.num_rows(), 1);
+    assert_eq!(chk.get_row(0).get_int64(0), 111);
+    rs.close(&mut session).await.unwrap();
+    let r = session.last_external_read_report().unwrap();
+    assert!(r.used_cached_snapshot_schema);
+    assert_eq!(r.compiled_schema_version, Some(1));
+    assert_eq!(r.read_ts_source, Some(ReadTsSource::External(150)));
+
+    // Early error: unknown prepared stmt_id (8111) must reset & finalize last_external_read_report
+    // (NOT return the previous statement's stale used_cached_snapshot_schema == true report!).
+    let err = match session.execute_prepared_stmt_binary(999_999, vec![]).await {
+        Err(e) => e,
+        Ok(_) => panic!("expected 8111 ErrStmtNotFound"),
+    };
+    assert_eq!(tidb_base::terror::to_sql_error(&err).code, 8111);
+    let r_early = session
+        .last_external_read_report()
+        .expect("early 8111 error must still produce a fresh report");
+    assert!(!r_early.used_cached_snapshot_schema);
+    assert_eq!(r_early.compiled_schema_version, None);
+    assert_eq!(r_early.classification, ExternalReadClassification::Normal);
 }

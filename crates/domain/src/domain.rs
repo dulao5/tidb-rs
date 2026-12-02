@@ -347,6 +347,9 @@ pub struct Domain {
     last_l1_bootstrap_check: Mutex<Option<Instant>>,
     /// Throttles L1 peer `/tidb/server/info/*` checks to `schema_lease`.
     last_l1_peer_check: Mutex<Option<Instant>>,
+    /// Singleflight channel for detached external-TS schema-lag reloads so `N` concurrent
+    /// callers coalesce onto 1 reload and a caller timeout never cancels `Domain::reload()`.
+    external_reload_flight: Mutex<Option<watch::Receiver<bool>>>,
 }
 
 /// `NewDomain`: constructs a [`Domain`] with the default 45 s schema lease
@@ -432,6 +435,7 @@ pub fn new_domain_with_lease_and_guard(
         sessions_recovered_notify: tokio::sync::Notify::new(),
         last_l1_bootstrap_check: Mutex::new(None),
         last_l1_peer_check: Mutex::new(None),
+        external_reload_flight: Mutex::new(None),
     };
     domain.init_domain_sys_vars();
     domain
@@ -524,18 +528,73 @@ impl Domain {
         self.info_cache.resolve_for_external_ts(ts)
     }
 
-    /// Runs at most one bounded singleflight schema reload (capped by `timeout`) when
-    /// `external_ts > self.synced_ts()`, returning the updated `synced_ts` watermark.
+    /// Coalesces concurrent callers onto a single detached schema reload flight (spawned on
+    /// `ctrl_handle` when configured, else the current Tokio runtime) when
+    /// `external_ts > self.synced_ts()`, waiting at most `timeout` for completion and returning
+    /// the updated `synced_ts` watermark.
     ///
-    /// If `timeout.is_zero()` or `self.synced_ts() >= external_ts`, returns immediately with zero
-    /// waiting or TiKV/PD traffic (`specs/tiproxy-shadow-reads/brief.md` §3.2 #2(b)).
-    // glue: bounded singleflight schema reload for external read-ts schema lag
-    pub async fn wait_or_reload_for_external_ts(&self, external_ts: u64, timeout: Duration) -> u64 {
+    /// Timeout only aborts the caller's notification wait — it never cancels `Domain::reload()`
+    /// mid-flight (preserving `force_strict_full_reload` cancellation safety and avoiding reload
+    /// stampedes). If `timeout.is_zero()` or `self.synced_ts() >= external_ts`, returns
+    /// immediately with zero waiting or TiKV/PD traffic (`specs/tiproxy-shadow-reads/brief.md`
+    /// §3.2 #2(b)).
+    // glue: cancel-safe singleflight schema reload for external read-ts schema lag
+    pub async fn wait_or_reload_for_external_ts(
+        self: &Arc<Self>,
+        external_ts: u64,
+        timeout: Duration,
+    ) -> u64 {
         let cur = self.synced_ts();
         if cur >= external_ts || timeout.is_zero() {
             return cur;
         }
-        let _ = tokio::time::timeout(timeout, self.reload()).await;
+        let deadline = tokio::time::Instant::now() + timeout;
+        // At most two waits: if we joined an already-in-flight reload that started before
+        // `external_ts` was committed and finished with `synced_ts < external_ts`, trigger one
+        // fresh flight within the remaining timeout budget.
+        for attempt in 0..2 {
+            let (mut rx, started_new) = {
+                let mut guard = self.external_reload_flight.lock();
+                let cur = self.synced_ts();
+                if cur >= external_ts {
+                    return cur;
+                }
+                if let Some(existing) = guard.as_ref() {
+                    (existing.clone(), false)
+                } else {
+                    let (tx, rx) = watch::channel(false);
+                    *guard = Some(rx.clone());
+                    let dom = Arc::clone(self);
+                    let task = async move {
+                        let _ = dom.reload().await;
+                        // Clear the slot before notifying waiters so any waiter needing a
+                        // follow-up flight observes an empty slot immediately.
+                        {
+                            let mut g = dom.external_reload_flight.lock();
+                            *g = None;
+                        }
+                        let _ = tx.send(true);
+                    };
+                    let handle = self
+                        .ctrl_handle
+                        .read()
+                        .clone()
+                        .unwrap_or_else(tokio::runtime::Handle::current);
+                    handle.spawn(task);
+                    (rx, true)
+                }
+            };
+            let wait = async move {
+                let _ = rx.wait_for(|done| *done).await;
+            };
+            if tokio::time::timeout_at(deadline, wait).await.is_err() {
+                return self.synced_ts();
+            }
+            let after = self.synced_ts();
+            if after >= external_ts || started_new || attempt == 1 {
+                return after;
+            }
+        }
         self.synced_ts()
     }
 

@@ -131,8 +131,7 @@ impl BaseTxnContextProvider {
     ) -> Result<(), Error> {
         self.on_stmt_start_base()?;
 
-        if self.pinned_external_ts(sctx).is_none()
-            && let Some(node) = node
+        if let Some(node) = node
             && need_set_rc_check_ts_flag(sctx.get_session_vars(), node)
         {
             return Err(err_rc_read_check_ts_not_supported());

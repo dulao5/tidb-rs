@@ -306,14 +306,20 @@ fn external_pinned_ts_across_rr_rc_and_serializable() {
     assert_eq!(s.oracle.requests.load(SeqCst), 0);
     assert_eq!(p.read_ts_source(&s), ReadTsSource::External(500));
 
-    // PessimisticRC with advancing per-statement external read_ts (even if EnableRCReadCheckTS is set).
+    // PessimisticRC: N11 D11 (`tidb_rc_read_check_ts = ON`) MUST still reject with 1235 even
+    // when external read_ts is pinned (brief.md §2.4.1 #3 / §3.3.3 #1 / §4.4 #5).
     let mut s = MockSession::new();
     s.external_read_ts = Some(ExternalReadTs::Pinned(600));
     let mut p = new_pessimistic_rc_txn_context_provider(false);
     block_on(p.on_initialize(&mut s, EnterNewTxnType::EnterNewTxnWithBeginStmt)).unwrap();
     tidb_sessionctx::variable::tidb_vars::EnableRCReadCheckTS.store(true, SeqCst);
-    p.on_stmt_start(&mut s, Some(&ReadOnlyStmt)).unwrap();
+    let rc_err = p.on_stmt_start(&mut s, Some(&ReadOnlyStmt)).unwrap_err();
     tidb_sessionctx::variable::tidb_vars::EnableRCReadCheckTS.store(false, SeqCst);
+    assert_eq!(rc_err.code(), 1235);
+    assert!(String::from_utf8_lossy(&rc_err.get_msg()).contains("tidb_rc_read_check_ts"));
+
+    // With tidb_rc_read_check_ts = OFF, RC executes at pinned 600 and advances to 650 with 0 TSO.
+    p.on_stmt_start(&mut s, Some(&ReadOnlyStmt)).unwrap();
     p.advise_optimize_with_plan(&mut s, Some(&PointGet))
         .unwrap();
     p.advise_warmup(&mut s).unwrap();
@@ -379,7 +385,7 @@ fn external_unpinned_fresh_uses_local_fresh_snapshot() {
 /// local fresh snapshot (never `ts == 0`) while notifying the session if a KV plan appears.
 #[test]
 fn external_zero_non_kv_skips_warmup_or_falls_back_safely() {
-    // Non-KV plan: 0 TSO requests, 0 mismatch notes.
+    // Non-KV plan: 0 TSO requests, 0 mismatch notes, ReadTsSource::External(0).
     let mut s = MockSession::new();
     s.external_read_ts = Some(ExternalReadTs::ZeroNonKv);
     let mut p = BaseTxnContextProvider::reset_for_new_txn(false);
@@ -390,8 +396,10 @@ fn external_zero_non_kv_skips_warmup_or_falls_back_safely() {
     p.advise_warmup(&mut s).unwrap();
     assert_eq!(s.oracle.requests.load(SeqCst), 0);
     assert_eq!(s.zero_ts_kv_plans, 0);
+    assert_eq!(p.read_ts_source(&s), ReadTsSource::External(0));
 
-    // KV table-scan plan under ZeroNonKv: notes mismatch and gets fresh TSO (never 0).
+    // KV table-scan plan under ZeroNonKv: advise_optimize_with_plan detects reads_kv() == true,
+    // notes mismatch immediately, and allows advise_warmup to prefetch a fresh TSO (never 0).
     let mut s = MockSession::new();
     s.external_read_ts = Some(ExternalReadTs::ZeroNonKv);
     let mut p = BaseTxnContextProvider::reset_for_new_txn(false);
@@ -399,12 +407,20 @@ fn external_zero_non_kv_skips_warmup_or_falls_back_safely() {
     p.on_stmt_start(&mut s, Some(&ReadOnlyStmt)).unwrap();
     p.advise_optimize_with_plan(&mut s, Some(&TableScanPlan))
         .unwrap();
+    assert_eq!(
+        s.zero_ts_kv_plans, 1,
+        "reads_kv() must flag ZeroNonKv KV plan at optimize time"
+    );
     p.advise_warmup(&mut s).unwrap();
+    assert_eq!(
+        s.oracle.requests.load(SeqCst),
+        1,
+        "reads_kv() must enable TSO prefetch at advise_warmup before get_stmt_read_ts"
+    );
     let ts = block_on(p.get_stmt_read_ts(&mut s)).unwrap();
     assert_ne!(ts, 0);
     assert_eq!(ts, 10);
     assert_eq!(p.read_ts_source(&s), ReadTsSource::Tso);
-    assert!(s.zero_ts_kv_plans >= 1);
 
     // KV point-get plan under ZeroNonKv: notes mismatch and uses MaxTs (never 0).
     let mut s = MockSession::new();
@@ -437,4 +453,27 @@ fn external_info_schema_overrides_domain_schema() {
     block_on(p.on_initialize(&mut s, EnterNewTxnType::EnterNewTxnBeforeStmt)).unwrap();
     let bound = p.get_txn_info_schema(&mut s).expect("bound info schema");
     assert!(std::sync::Arc::ptr_eq(&bound, &(hist_is as _)));
+}
+
+/// Plain `BEGIN` (without external_read_ts) followed by multiple `Pinned(ext_ts)` statements in
+/// PessimisticRR shares a single snapshot at `ext_ts` instead of allocating a fresh snapshot per
+/// statement.
+#[test]
+fn external_pinned_rr_after_plain_begin_shares_snapshot() {
+    let mut s = MockSession::new();
+    let mut p = new_pessimistic_rr_txn_context_provider(false);
+    // Plain BEGIN activates txn at local TSO 10.
+    block_on(p.on_initialize(&mut s, EnterNewTxnType::EnterNewTxnWithBeginStmt)).unwrap();
+    assert_eq!(s.txn.start_ts, 10);
+
+    // Two statements pinned to ext_ts=500 share 1 snapshot allocation at 500.
+    s.external_read_ts = Some(ExternalReadTs::Pinned(500));
+    for _ in 0..2 {
+        p.on_stmt_start(&mut s, Some(&ReadOnlyStmt)).unwrap();
+        p.advise_warmup(&mut s).unwrap();
+        let snap1 = block_on(p.get_snapshot_with_stmt_read_ts(&mut s)).unwrap();
+        assert!(std::sync::Arc::strong_count(&snap1) >= 2);
+    }
+    assert_eq!(*s.store.snapshots.lock(), vec![500]);
+    assert_eq!(s.oracle.requests.load(SeqCst), 1);
 }

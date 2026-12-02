@@ -121,6 +121,16 @@ impl TxnManager {
             .or_else(|| Some(sctx.get_domain_info_schema()))
     }
 
+    /// Updates the active provider's cached transaction `InfoSchema` (used when a pinned
+    /// external-TS statement binds or reloads schema inside an explicit transaction opened by
+    /// plain `BEGIN`).
+    // glue: external read-TS explicit-txn schema update (no Go counterpart)
+    pub fn set_txn_info_schema(&mut self, is: InfoSchemaRef) {
+        if let Some(p) = self.ctx_provider.as_mut() {
+            p.set_txn_info_schema(is);
+        }
+    }
+
     // go: txnManager.GetStmtReadTS L1
     pub async fn get_stmt_read_ts(&mut self, sctx: &mut SessCtx) -> Result<u64, Error> {
         match self.ctx_provider.as_mut() {

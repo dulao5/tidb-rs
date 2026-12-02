@@ -83,6 +83,10 @@ pub struct ExternalReadReport {
     pub read_ts_source: Option<ReadTsSource>,
     pub used_cached_snapshot_schema: bool,
     pub schema_reload_attempted: bool,
+    /// Schema metadata version of the `InfoSchema` used to compile the statement (if compiled),
+    /// enabling downstream comparators (Workstream B3) to re-check non-missing-object schema lag
+    /// (such as `ADD COLUMN` + `SELECT *`) after a reload.
+    pub compiled_schema_version: Option<i64>,
     pub classification: ExternalReadClassification,
     pub tso_requests: u32,
 }
@@ -94,6 +98,7 @@ pub(crate) struct ExternalReadState {
     pub(crate) cached_info_schema: Option<InfoSchemaRef>,
     pub(crate) used_cached_snapshot_schema: bool,
     pub(crate) schema_reload_attempted: bool,
+    pub(crate) compiled_schema_version: Option<i64>,
     pub(crate) classification: Option<ExternalReadClassification>,
     pub(crate) captured_read_ts_source: Option<ReadTsSource>,
     pub(crate) captured_tso_requests: Option<u32>,
@@ -115,6 +120,7 @@ impl ExternalReadState {
         self.cached_info_schema = None;
         self.used_cached_snapshot_schema = false;
         self.schema_reload_attempted = false;
+        self.compiled_schema_version = None;
         self.classification = None;
         self.captured_read_ts_source = None;
         self.captured_tso_requests = None;
@@ -126,20 +132,28 @@ impl ExternalReadState {
         self.cached_info_schema = None;
         self.used_cached_snapshot_schema = false;
         self.schema_reload_attempted = false;
+        self.compiled_schema_version = None;
         self.classification = None;
         self.captured_read_ts_source = None;
         self.captured_tso_requests = None;
         self.last_report = None;
     }
 
-    /// Records the first non-normal classification unless already classified by a more
-    /// specific condition.
+    /// Records the statement's classification, preserving `MismatchPlanKvUnderZeroTs` as the
+    /// highest-precedence anomaly (`specs/tiproxy-shadow-reads/brief.md` §3.3.3 #1).
     // glue: external read-TS classification recorder (no Go counterpart)
     pub(crate) fn record_classification(&mut self, classification: ExternalReadClassification) {
+        if matches!(
+            self.classification,
+            Some(ExternalReadClassification::MismatchPlanKvUnderZeroTs)
+        ) {
+            return;
+        }
         if self.classification.is_none()
             || matches!(
                 classification,
-                ExternalReadClassification::SkippedGc { .. }
+                ExternalReadClassification::MismatchPlanKvUnderZeroTs
+                    | ExternalReadClassification::SkippedGc { .. }
                     | ExternalReadClassification::SkippedSchemaDrift { .. }
                     | ExternalReadClassification::SkippedSchemaLag { .. }
             )
@@ -192,6 +206,7 @@ impl ExternalReadState {
             read_ts_source,
             used_cached_snapshot_schema: self.used_cached_snapshot_schema,
             schema_reload_attempted: self.schema_reload_attempted,
+            compiled_schema_version: self.compiled_schema_version,
             classification: self
                 .classification
                 .unwrap_or(ExternalReadClassification::Normal),
@@ -200,10 +215,18 @@ impl ExternalReadState {
     }
 
     /// Updates `last_report` if a streaming row read (`ExecStmtResult::next`) encounters
-    /// `9006` (`ErrGCTooEarly`).
+    /// `9006` (`ErrGCTooEarly`), without overriding `MismatchPlanKvUnderZeroTs`.
     // glue: external read-TS streaming runtime error classifier (no Go counterpart)
     pub(crate) fn record_runtime_error(&mut self, err: &Error) {
         if !is_gc_too_early_error(err) {
+            return;
+        }
+        if matches!(
+            self.classification,
+            Some(ExternalReadClassification::MismatchPlanKvUnderZeroTs)
+        ) || self.last_report.is_some_and(|r| {
+            r.classification == ExternalReadClassification::MismatchPlanKvUnderZeroTs
+        }) {
             return;
         }
         let external_ts = self
