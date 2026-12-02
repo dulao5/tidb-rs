@@ -19,7 +19,6 @@ pub(super) fn select_of(stmt: &Stmt, allow_params: bool) -> Option<&SelectStmt> 
         _ => None,
     }
 }
-
 /// Step 2: why `sel` is not a VS1 shape, or `Ok`. `allow_params`: `?` is allowed
 /// (prepared statements); in `COM_QUERY` it is left to the PoC, which reports Go's 1064.
 pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &'static str> {

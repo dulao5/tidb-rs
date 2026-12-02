@@ -1348,6 +1348,12 @@ pub enum TxnEnd {
 /// An explicit or `autocommit = 0` transaction that took a start timestamp ended, labelled
 /// by `TxnCtx.IsPessimistic` and how it ended.
 pub fn transaction_ended(d: Duration, pessimistic: bool, end: TxnEnd) {
+    transaction_ended_scoped(d, pessimistic, end, false);
+}
+
+/// Scoped variant of [`transaction_ended`] distinguishing `"internal"` vs `"general"` sessions
+/// (Go `TransactionDuration{Pessimistic,Optimistic}{Commit,Rollback,Abort}{Internal,General}`).
+pub fn transaction_ended_scoped(d: Duration, pessimistic: bool, end: TxnEnd, internal: bool) {
     let mode = if pessimistic {
         "pessimistic"
     } else {
@@ -1358,8 +1364,9 @@ pub fn transaction_ended(d: Duration, pessimistic: bool, end: TxnEnd) {
         TxnEnd::Rollback => "rollback",
         TxnEnd::Abort => "abort",
     };
+    let scope = if internal { "internal" } else { GENERAL };
     TRANSACTION_DURATION
-        .with_label_values(&[mode, tp, GENERAL])
+        .with_label_values(&[mode, tp, scope])
         .observe(d.as_secs_f64());
 }
 

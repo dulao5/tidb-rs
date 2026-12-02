@@ -7056,10 +7056,11 @@ mod kill_and_guard_tests {
         assert_eq!(rs_warn.rows.len(), 1);
         assert_eq!(rs_warn.rows[0][2], Value::from("restored-warn"));
 
-        // Sub-case C (M1): `SET SESSION_STATES` with `autocommit=0` + `time_zone='-03:30'` +
-        // `sql_mode` + `transaction_isolation` + user vars propagates to PoC-routed statements.
+        // Sub-case C (M1): `SET SESSION_STATES` with `autocommit=0` + `tidb_read_staleness=-5` +
+        // `time_zone='-03:30'` + `sql_mode` + `transaction_isolation` + user vars propagates to
+        // PoC-routed statements.
         let poc_runs_before = poc.poc_runs;
-        let json1 = r#"{"current-db":"test","sys-vars":{"time_zone":"-03:30","autocommit":"0","sql_mode":"STRICT_TRANS_TABLES","transaction_isolation":"READ-COMMITTED"},"user-var-values":{"u":{"k":5,"b":"aGVsbG8="}},"status":0}"#;
+        let json1 = r#"{"current-db":"test","sys-vars":{"time_zone":"-03:30","autocommit":"0","tidb_read_staleness":"-5","sql_mode":"STRICT_TRANS_TABLES","transaction_isolation":"READ-COMMITTED"},"user-var-values":{"u":{"k":5,"b":"aGVsbG8="}},"status":0}"#;
         let sql1 = format!("SET SESSION_STATES '{json1}'");
         {
             let ctx = router.tidb_ctx_mut_refreshed().unwrap();
@@ -7069,14 +7070,15 @@ mod kill_and_guard_tests {
             router.reset_after_set_session_states(&mut poc);
         }
 
-        // `autocommit=0` keeps queries on the PoC path (Router step 0).
-        assert_eq!(router.session_condition(&poc), Some("autocommit=0"));
+        // `tidb_read_staleness` keeps queries on the PoC path (Router step 0) while `autocommit=0`
+        // is now handled on the new stack (`VS2-09`) and still propagated to PoC vars.
+        assert_eq!(router.session_condition(&poc), Some("tidb_read_staleness"));
         let query = "SELECT @@time_zone, @@autocommit, @@sql_mode, @@transaction_isolation";
         let resp = router.query(&mut poc, query).await.unwrap();
         assert_eq!(
             poc.poc_runs,
             poc_runs_before + 1,
-            "SELECT must route through PoC under autocommit=0"
+            "SELECT must route through PoC under tidb_read_staleness"
         );
         let Response::ResultSet(rs) = resp else {
             panic!("expected ResultSet");
@@ -7108,7 +7110,7 @@ mod kill_and_guard_tests {
         );
 
         // In-place re-sync clears previous overrides (`sql_mode` returns to default).
-        let json2 = r#"{"sys-vars":{"time_zone":"UTC","autocommit":"0"},"status":0}"#;
+        let json2 = r#"{"sys-vars":{"time_zone":"UTC","autocommit":"0","tidb_read_staleness":"-5"},"status":0}"#;
         let sql2 = format!("SET SESSION_STATES '{json2}'");
         {
             let ctx = router.tidb_ctx_mut_refreshed().unwrap();

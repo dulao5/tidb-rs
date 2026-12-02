@@ -711,25 +711,6 @@ fn step0_each_session_condition() {
             Box::new(|_r: &mut Router, p: &mut FakePoc| p.in_txn = true),
         ),
         (
-            "explicit transaction",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new
-                    .session_mut()
-                    .vars_mut()
-                    .set_status_flag(tidb_base::mysql::ServerStatusInTrans, true)
-            }),
-        ),
-        (
-            "autocommit=0",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new
-                    .session_mut()
-                    .vars_mut()
-                    .set_system_var("autocommit", "0")
-                    .unwrap()
-            }),
-        ),
-        (
             "tidb_snapshot",
             Box::new(|r: &mut Router, _: &mut FakePoc| {
                 r.new.session_mut().vars_mut().snapshot_ts = 1
@@ -745,12 +726,6 @@ fn step0_each_session_condition() {
             "tx_read_ts",
             Box::new(|r: &mut Router, _: &mut FakePoc| {
                 r.new.session_mut().vars_mut().state.txn_read_ts = Some(TxnReadTS::new(7))
-            }),
-        ),
-        (
-            "tidb_txn_mode",
-            Box::new(|r: &mut Router, _: &mut FakePoc| {
-                r.new.session_mut().vars_mut().txn_mode = "optimistic".into()
             }),
         ),
         (
@@ -4485,4 +4460,371 @@ fn i1_strict_mode_skips_checkpoint_and_stays_clean_after_blocked() {
         fb_vars.last_found_rows, p_fb.rows as u64,
         "last_found_rows must come from PoC (3), not leaked new-stack state (5)"
     );
+}
+
+/// VS2-09: end-to-end router coverage for explicit read-only transactions (`BEGIN`,
+/// `START TRANSACTION [READ ONLY]`, `COMMIT`, `ROLLBACK`) over both text (`COM_QUERY`) and
+/// prepared (`COM_STMT_PREPARE` / `COM_STMT_EXECUTE`) paths, `autocommit=0` lazy activation +
+/// `SET autocommit = 1` implicit commit, persistent `StartTsGuard` in `MinStartTsTracker` across
+/// explicit/autocommit=0/RC/disconnect, no silent fallback to PoC inside an active new-stack txn
+/// (both `Fallback` and `Strict` modes), 1792 writes & locking reads, deferred `COM_STMT_CLOSE`,
+/// `StmtType` metrics for prepared `BEGIN`/`COMMIT`/`ROLLBACK`, and `SERVER_STATUS_IN_TRANS`.
+#[test]
+fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
+    use poc_domain::MinStartTsTracker;
+    use tidb_base::mysql::ServerStatusInTrans;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let raw_i64s = |vals: &[i64]| -> RawParams {
+        let mut param_types = Vec::with_capacity(vals.len() * 2);
+        let mut param_values = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            param_types.push(ColumnType::LongLong as u8);
+            param_types.push(0);
+            param_values.extend_from_slice(&v.to_le_bytes());
+        }
+        RawParams {
+            null_bitmap: vec![0; vals.len().div_ceil(8)],
+            param_types,
+            param_values,
+            bound: vec![None; vals.len()],
+        }
+    };
+    let int_param = |n: i64| Param {
+        ty: ColumnType::LongLong,
+        unsigned: false,
+        value: Value::Int(n),
+    };
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let tracker = MinStartTsTracker::new();
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.set_min_start_ts_tracker(Some(Arc::clone(&tracker)));
+        new.session_mut()
+            .set_domain_info_schema(sbtest_info_schema());
+        new.session_mut().vars_mut().current_db = "test".to_owned();
+        new.session_mut().vars_mut().txn_mode = "PESSIMISTIC".to_owned();
+        p.values.current_db = Some("test".to_owned());
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+        r.use_db(&p);
+
+        // 1. Prepare BEGIN, COMMIT, ROLLBACK, a supported SELECT, and an Owner::Poc SELECT
+        //    BEFORE opening the transaction.
+        let begin_info = rt.block_on(r.prepare(&mut p, 10, "BEGIN")).unwrap();
+        let commit_info = rt.block_on(r.prepare(&mut p, 11, "COMMIT")).unwrap();
+        let rollback_info = rt.block_on(r.prepare(&mut p, 12, "ROLLBACK")).unwrap();
+        let sel_info = rt
+            .block_on(r.prepare(&mut p, 13, "SELECT c FROM sbtest1 WHERE id = ?"))
+            .unwrap();
+        let poc_only_info = rt
+            .block_on(r.prepare(&mut p, 14, "SELECT no_such_function() FROM sbtest1"))
+            .unwrap();
+        assert!(begin_info.columns.is_empty());
+        assert!(commit_info.columns.is_empty());
+        assert!(rollback_info.columns.is_empty());
+        assert_eq!(sel_info.columns.len(), 1);
+        assert!(matches!(
+            r.owner(10),
+            Some(Owner::Both { .. } | Owner::New { .. })
+        ));
+        assert!(matches!(
+            r.owner(11),
+            Some(Owner::Both { .. } | Owner::New { .. })
+        ));
+        assert!(matches!(
+            r.owner(12),
+            Some(Owner::Both { .. } | Owner::New { .. })
+        ));
+        assert!(matches!(r.owner(14), Some(Owner::Poc(_))));
+        let _ = poc_only_info;
+        assert_eq!(tracker.active_count(), 0);
+
+        // 2. Execute prepared BEGIN -> new stack activates txn, SERVER_STATUS_IN_TRANS flips 0 -> 1,
+        //    StartTsGuard persists in MinStartTsTracker, and metric stmt_type is StmtType::Begin.
+        p.log.clear();
+        let resp = rt.block_on(r.execute(&mut p, 10, vec![])).unwrap();
+        assert!(matches!(resp, Response::Ok(_)), "mode={mode:?}: {resp:?}");
+        assert_eq!(r.last.engine, Engine::New);
+        assert!(
+            p.log.iter().any(|l| l == "start Begin"),
+            "expected StmtType::Begin, log={:?}",
+            p.log
+        );
+        assert!(r.new.session().vars().in_txn());
+        assert_ne!(r.new.session().vars().status() & ServerStatusInTrans, 0);
+        let txn_start_ts = r.new.session().vars().state.txn_ctx.start_ts;
+        assert!(txn_start_ts > 0);
+        assert_eq!(
+            tracker.active_count(),
+            1,
+            "StartTsGuard must persist after BEGIN"
+        );
+
+        // 3. Execute prepared SELECT inside the active txn -> stays on new stack, same start_ts,
+        //    StartTsGuard stays held, MDL tracks table, no NotIdle error!
+        p.log.clear();
+        r.set_execute_raw_params(raw_i64s(&[1]));
+        let sel_resp = rt
+            .block_on(r.execute(&mut p, 13, vec![int_param(1)]))
+            .unwrap();
+        assert!(matches!(sel_resp, Response::Encoded(_)));
+        assert_eq!(r.last.engine, Engine::New);
+        assert!(
+            p.log.iter().any(|l| l == "start Select"),
+            "expected StmtType::Select, log={:?}",
+            p.log
+        );
+        assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
+        assert_eq!(tracker.active_count(), 1);
+
+        // 4. Deferred COM_STMT_CLOSE inside active txn: stmt 13 stays executable until COMMIT.
+        r.close(&mut p, 13);
+        assert!(
+            r.owner(13).is_some(),
+            "closed stmt must stay registered until txn ends"
+        );
+        r.set_execute_raw_params(raw_i64s(&[1]));
+        assert!(
+            rt.block_on(r.execute(&mut p, 13, vec![int_param(1)]))
+                .is_ok()
+        );
+
+        // 5. Active txn allows preparing a supported SELECT (is_idle split -> no NotIdle).
+        let in_txn_prep = rt
+            .block_on(r.prepare(&mut p, 15, "SELECT id FROM sbtest1 WHERE id = ?"))
+            .unwrap();
+        assert_eq!(in_txn_prep.columns.len(), 1);
+        assert!(r.new.session().vars().in_txn());
+        assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
+
+        // 6. NEVER silently fall back to PoC inside an active new-stack txn (Fallback & Strict):
+        //    - Unsupported COM_QUERY (JOIN) -> 1235, PoC never runs, txn stays intact!
+        //    - Unsupported COM_STMT_PREPARE (JOIN) -> 1235, PoC never prepares, txn stays intact!
+        //    - COM_STMT_EXECUTE of Owner::Poc stmt 14 -> 1235, PoC never executes, txn stays intact!
+        p.log.clear();
+        let e_q = rt
+            .block_on(r.query(
+                &mut p,
+                "SELECT a.id FROM sbtest1 a JOIN sbtest1 b ON a.id = b.id",
+            ))
+            .unwrap_err();
+        assert_eq!(e_q.code, 1235, "mode={mode:?}: {e_q:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: PoC must not run unsupported query inside new-stack txn: {:?}",
+            p.log
+        );
+        assert!(r.new.session().vars().in_txn());
+        assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
+        assert_eq!(tracker.active_count(), 1);
+
+        let e_p = rt
+            .block_on(r.prepare(
+                &mut p,
+                16,
+                "SELECT a.id FROM sbtest1 a JOIN sbtest1 b ON a.id = b.id",
+            ))
+            .unwrap_err();
+        assert_eq!(e_p.code, 1235, "mode={mode:?}: {e_p:?}");
+        assert!(r.owner(16).is_none());
+        assert!(r.new.session().vars().in_txn());
+        assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
+
+        let e_exec_poc = rt.block_on(r.execute(&mut p, 14, vec![])).unwrap_err();
+        assert_eq!(e_exec_poc.code, 1235, "mode={mode:?}: {e_exec_poc:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("execute")),
+            "mode={mode:?}: PoC must not execute Owner::Poc inside new-stack txn: {:?}",
+            p.log
+        );
+        assert!(r.new.session().vars().in_txn());
+        assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
+
+        // 7. Writes and locking reads inside new-stack txn return 1792 (SQLSTATE 25006)
+        //    without ending or corrupting the active txn.
+        for bad_sql in [
+            "INSERT INTO sbtest1 VALUES (1, 1, 'a', 'b')",
+            "UPDATE sbtest1 SET k = 2 WHERE id = 1",
+            "DELETE FROM sbtest1 WHERE id = 1",
+            "SELECT c FROM sbtest1 WHERE id = 1 FOR UPDATE",
+            "SELECT c FROM sbtest1 WHERE id = 1 LOCK IN SHARE MODE",
+        ] {
+            let e = rt.block_on(r.query(&mut p, bad_sql)).unwrap_err();
+            assert_eq!(
+                (e.code, e.state),
+                (1792, "25006"),
+                "mode={mode:?} {bad_sql}"
+            );
+            assert!(r.new.session().vars().in_txn());
+            assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
+        }
+        let e_prep_w = rt
+            .block_on(r.prepare(&mut p, 17, "INSERT INTO sbtest1 VALUES (1, 1, 'a', 'b')"))
+            .unwrap_err();
+        assert_eq!((e_prep_w.code, e_prep_w.state), (1792, "25006"));
+        assert!(r.new.session().vars().in_txn());
+
+        // 8. Execute prepared COMMIT -> SERVER_STATUS_IN_TRANS flips 1 -> 0, StartTsGuard drops,
+        //    deferred closed stmt 13 is cleaned up, and metric stmt_type is StmtType::Commit.
+        p.log.clear();
+        let commit_resp = rt.block_on(r.execute(&mut p, 11, vec![])).unwrap();
+        assert!(matches!(commit_resp, Response::Ok(_)));
+        assert!(
+            p.log.iter().any(|l| l == "start Commit"),
+            "expected StmtType::Commit, log={:?}",
+            p.log
+        );
+        assert!(!r.new.session().vars().in_txn());
+        assert_eq!(r.new.session().vars().status() & ServerStatusInTrans, 0);
+        assert_eq!(
+            tracker.active_count(),
+            0,
+            "StartTsGuard must be released on COMMIT"
+        );
+        assert!(
+            r.owner(13).is_none(),
+            "deferred COM_STMT_CLOSE must be cleaned up after prepared COMMIT"
+        );
+
+        // 9. Prepared BEGIN + prepared ROLLBACK releases StartTsGuard & records StmtType::Rollback.
+        rt.block_on(r.execute(&mut p, 10, vec![])).unwrap();
+        assert_eq!(tracker.active_count(), 1);
+        p.log.clear();
+        rt.block_on(r.execute(&mut p, 12, vec![])).unwrap();
+        assert!(
+            p.log.iter().any(|l| l == "start Rollback"),
+            "expected StmtType::Rollback, log={:?}",
+            p.log
+        );
+        assert!(!r.new.session().vars().in_txn());
+        assert_eq!(tracker.active_count(), 0);
+
+        // 10. autocommit=0 lazy activation + SET autocommit = 1 implicit commit + StartTsGuard.
+        rt.block_on(r.query(&mut p, "SET autocommit = 0")).unwrap();
+        assert!(!r.new.session().vars().is_autocommit());
+        assert!(!r.new.session().vars().in_txn());
+        assert_eq!(tracker.active_count(), 0);
+
+        // SELECT 1 stays lazy.
+        rt.block_on(r.query(&mut p, "SELECT 1")).unwrap();
+        assert!(!r.new.session().vars().in_txn());
+        assert_eq!(tracker.active_count(), 0);
+
+        // Table read activates lazy txn on the new stack & retains StartTsGuard.
+        rt.block_on(r.query(&mut p, "SELECT c FROM sbtest1 WHERE id = 1"))
+            .unwrap();
+        assert!(r.new.session().vars().in_txn());
+        assert_eq!(tracker.active_count(), 1);
+
+        // SET autocommit = 1 implicitly commits the new-stack txn and releases StartTsGuard!
+        rt.block_on(r.query(&mut p, "SET autocommit = 1")).unwrap();
+        assert!(r.new.session().vars().is_autocommit());
+        assert!(!r.new.session().vars().in_txn());
+        assert_eq!(tracker.active_count(), 0);
+
+        // 11. Pessimistic RC keeps O(1) StartTsGuard (pruning per-statement guards) &
+        //     dropping the Router/NewSession releases the active txn's StartTsGuard.
+        rt.block_on(r.query(&mut p, "SET transaction_isolation = 'READ-COMMITTED'"))
+            .unwrap();
+        rt.block_on(r.query(&mut p, "BEGIN")).unwrap();
+        assert_eq!(tracker.active_count(), 1);
+        let rc_txn_ts = r.new.session().vars().state.txn_ctx.start_ts;
+        for _ in 0..3 {
+            rt.block_on(r.query(&mut p, "SELECT c FROM sbtest1 WHERE id = 1"))
+                .unwrap();
+            assert_eq!(
+                tracker.active_count(),
+                1,
+                "RC per-statement guards must be pruned on statement exit"
+            );
+            assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, rc_txn_ts);
+        }
+        drop(r);
+        assert_eq!(
+            tracker.active_count(),
+            0,
+            "dropping NewSession on disconnect must release StartTsGuard"
+        );
+    }
+}
+
+/// VS2-09: under default `--schema-sync-engine=domain`, `Domain` reloads `v = V+1` via
+/// `SchemaDiff` slightly ahead of legacy `poc-domain`'s full scan (`pv = V`) during rapid
+/// concurrent DDLs. While `vars.in_txn() == true` on the new stack (where PoC fallback is
+/// forbidden), `Router::schema_check` must NOT divert or `1235`-reject statements (`COM_QUERY`,
+/// `COM_STMT_PREPARE`, `COM_STMT_EXECUTE`, `COMMIT`) due to `Reason::SchemaVersion`, while
+/// continuing to gate on `Reason::SchemaVersion` outside transactions and `Reason::SchemaLease`
+/// if `poc.admissible_schema_version()` becomes `None`.
+#[test]
+fn vs2_09_active_new_txn_survives_poc_schema_version_lag() {
+    use tidb_base::mysql::ServerStatusInTrans;
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        let (mut r, script) = scripted(mode, &p);
+        script.lock().unwrap().version = Some(1);
+        script.lock().unwrap().prepare = Some(Answer::Rows);
+        script.lock().unwrap().answer = Some(Answer::Rows);
+        p.schema_version = Some(1);
+
+        // Prepare a SELECT while versions match (`Owner::Both`).
+        block_on(r.prepare(&mut p, 1, POINT)).unwrap();
+        assert!(matches!(r.owner(1), Some(Owner::Both { .. })));
+
+        // Outside an active txn, version lag (Domain v=2, PoC pv=1) returns Reason::SchemaVersion.
+        script.lock().unwrap().version = Some(2);
+        assert_eq!(
+            r.route(&parse(POINT), &p, false),
+            Route::Poc(Reason::SchemaVersion),
+            "mode={mode:?}: autocommit must still require pv == v"
+        );
+
+        // Enter an active new-stack explicit transaction (`vars.in_txn() == true`).
+        r.new
+            .session_mut()
+            .vars_mut()
+            .set_status_flag(ServerStatusInTrans, true);
+        assert!(r.new.session().vars().in_txn());
+
+        // Inside the active new-stack txn, Domain leading PoC (v=2 vs pv=1) MUST stay Route::New
+        // across COM_QUERY, COM_STMT_PREPARE, COM_STMT_EXECUTE, and COMMIT — zero fallback/1235!
+        assert_eq!(
+            r.route(&parse(POINT), &p, false),
+            Route::New,
+            "mode={mode:?}: active new-stack txn must not suffer Reason::SchemaVersion"
+        );
+        assert_eq!(r.route(&parse("COMMIT"), &p, false), Route::New);
+
+        let q = block_on(r.query(&mut p, POINT));
+        assert!(q.is_ok(), "mode={mode:?}: text SELECT in txn failed: {q:?}");
+        assert_eq!(r.last.engine, Engine::New, "mode={mode:?}");
+
+        let prep2 = block_on(r.prepare(&mut p, 2, POINT));
+        assert!(
+            prep2.is_ok(),
+            "mode={mode:?}: PREPARE in txn during PoC lag failed: {prep2:?}"
+        );
+        assert!(matches!(r.owner(2), Some(Owner::Both { .. })));
+
+        let exec1 = block_on(r.execute(&mut p, 1, vec![]));
+        assert!(
+            exec1.is_ok(),
+            "mode={mode:?}: EXECUTE in txn during PoC lag failed: {exec1:?}"
+        );
+        assert_eq!(r.last.engine, Engine::New, "mode={mode:?}");
+
+        // Loss of admissible schema lease (`None`) still reports `Reason::SchemaLease`.
+        p.schema_version = None;
+        assert_eq!(
+            r.route(&parse(POINT), &p, false),
+            Route::Poc(Reason::SchemaLease),
+            "mode={mode:?}: missing admissible lease must still be Reason::SchemaLease"
+        );
+    }
 }

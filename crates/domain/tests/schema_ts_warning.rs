@@ -411,6 +411,72 @@ async fn schema_ts_lookup_with_and_without_mvcc_storage() {
             "expected GetOldestSchemaVersion call with mSchemaVersionKey and u64::MAX"
         );
 
+        // Second GC wave (verifies `GcGuard::drop` resets `gc_running` to `false`): advance
+        // MVCC oldest schema version to 160 (above v150 so v150 becomes the cut-boundary item and
+        // v3 is obsolete), backdate `last_check_time > 60s`, and reload v300 (> 150 + 128).
+        store.mvcc.write().insert(
+            schema_ver_key.clone(),
+            MvccInfo {
+                has_lock: false,
+                writes: vec![
+                    MvccWrite {
+                        write_type: MvccWriteType::Put,
+                        start_ts: 300,
+                        commit_ts: 301,
+                        short_value: b"300".to_vec(),
+                    },
+                    MvccWrite {
+                        write_type: MvccWriteType::Put,
+                        start_ts: 160,
+                        commit_ts: 161,
+                        short_value: b"160".to_vec(),
+                    },
+                ],
+            },
+        );
+        let t1_v300 = table(110, "sbtest1");
+        let d300 = create_diff(300, 110);
+        store.inner.states.write().push((
+            300,
+            Arc::new(state(
+                300,
+                &[&t1_v300],
+                &[
+                    create_diff(1, 110),
+                    create_diff(3, 110),
+                    create_diff(150, 110),
+                    d300,
+                ],
+            )),
+        ));
+        store.set_diff_mvcc(
+            300,
+            MvccInfo {
+                has_lock: false,
+                writes: vec![MvccWrite {
+                    write_type: MvccWriteType::Put,
+                    start_ts: 299,
+                    commit_ts: 300,
+                    short_value: Vec::new(),
+                }],
+            },
+        );
+        domain
+            .info_cache()
+            .backdate_gc_check_time_for_test(std::time::Duration::from_secs(61));
+        let r300 = domain.reload_at(300).await.unwrap();
+        assert_eq!(r300.is.schema_meta_version(), 300);
+        let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while r3.is.table_item_by_id(110).is_some() && tokio::time::Instant::now() < deadline2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            r3.is.table_item_by_id(110).is_none(),
+            "second ControlRuntime gc_old_version wave must run and compact v3 once oldest=10"
+        );
+        assert!(r150.is.table_item_by_id(110).is_some());
+        assert!(r300.is.table_item_by_id(110).is_some());
+
         domain.close().await;
         ctrl_rt.shutdown_background();
     }

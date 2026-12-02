@@ -1033,7 +1033,16 @@ mod tests {
         })));
         ic.insert(Arc::clone(&is_v5), 100);
         assert_eq!(triggered.load(AtomicOrdering::SeqCst), 0);
-        // Backdate last_check_time > 60s ago so threshold fires deterministically.
+        // Crossing > +128 within <= 60s must NOT trigger GC yet (verifies the > 60s time gate).
+        let mut is_v199 = new_info_schema_v2(None, None, Arc::clone(&ic.data));
+        Arc::make_mut(&mut is_v199.misc).schema_meta_version = 199;
+        ic.insert(Arc::new(is_v199), 299);
+        assert_eq!(
+            triggered.load(AtomicOrdering::SeqCst),
+            0,
+            "crossing > +128 before 60s elapsed must not trigger GC"
+        );
+        // Backdate last_check_time > 60s ago so threshold fires deterministically on v200.
         ic.mu.write().last_check_time = Some(Instant::now() - Duration::from_secs(61));
         ic.insert(Arc::clone(&is_v200), 300);
         assert_eq!(triggered.load(AtomicOrdering::SeqCst), 200);

@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 use poc_domain::{MinStartTsTracker, StartTsGuard};
@@ -236,7 +237,7 @@ impl GlobalVarAccessor for ClusterGlobals {
 struct TrackedOracle<O = tidb_session::glue::StoreOracle> {
     inner: O,
     tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
-    guards: Arc<Mutex<Vec<StartTsGuard>>>,
+    guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
 }
 
 impl<O: Oracle> Oracle for TrackedOracle<O> {
@@ -250,7 +251,7 @@ impl<O: Oracle> Oracle for TrackedOracle<O> {
             if let Some(t) = maybe_tracker
                 && let Some(guard) = t.register(ts)
             {
-                guards.lock().push(guard);
+                guards.lock().push((ts, guard));
             }
             Ok(ts)
         })
@@ -280,11 +281,47 @@ impl<O: Oracle> Oracle for TrackedOracle<O> {
     }
 }
 
-pub(crate) struct ClearGuards(pub(crate) Arc<Mutex<Vec<StartTsGuard>>>);
+/// Prunes transient statement-level `StartTsGuard`s while retaining at most one guard for an
+/// active transaction's `start_ts` (`keep_ts != 0`). When `keep_ts == 0` (no active transaction),
+/// all guards are dropped immediately.
+pub(crate) fn prune_ts_guards(guards: &Mutex<Vec<(u64, StartTsGuard)>>, keep_ts: u64) {
+    let mut list = guards.lock();
+    if keep_ts == 0 {
+        list.clear();
+        return;
+    }
+    let mut kept = false;
+    list.retain(|(ts, _)| {
+        if *ts == keep_ts && !kept {
+            kept = true;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+pub struct ClearGuards {
+    guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
+    retained_txn_ts: Arc<AtomicU64>,
+}
+
+impl ClearGuards {
+    pub(crate) fn new(
+        guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
+        retained_txn_ts: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            guards,
+            retained_txn_ts,
+        }
+    }
+}
 
 impl Drop for ClearGuards {
     fn drop(&mut self) {
-        self.0.lock().clear();
+        let keep = self.retained_txn_ts.load(Ordering::Acquire);
+        prune_ts_guards(&self.guards, keep);
     }
 }
 
@@ -299,14 +336,18 @@ pub struct NewSession {
     rs_encoder: Option<ResultEncoder>,
     /// The loader's sysvar cache the session's global variables come from.
     globals: Arc<SysVarCache>,
-    /// Tracker for active autocommit statement `start_ts` values reported to `/tidb/server/minstartts`.
+    /// Tracker for active statement and transaction `start_ts` values reported to `/tidb/server/minstartts`.
     ts_tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
-    /// Guards registered during the currently executing statement; cleared on exit/drop.
-    ts_guards: Arc<Mutex<Vec<StartTsGuard>>>,
+    /// Guards registered during the active statement and/or open transaction.
+    ts_guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
+    /// Active transaction `start_ts` whose `StartTsGuard` must persist across statements until
+    /// `COMMIT`/`ROLLBACK`/disconnect (`0` when not in a transaction).
+    retained_txn_ts: Arc<AtomicU64>,
 }
 
 impl Drop for NewSession {
     fn drop(&mut self) {
+        self.retained_txn_ts.store(0, Ordering::Release);
         self.ts_guards.lock().clear();
     }
 }
@@ -355,6 +396,7 @@ impl NewSession {
         );
         let ts_tracker = Arc::new(Mutex::new(None));
         let ts_guards = Arc::new(Mutex::new(Vec::new()));
+        let retained_txn_ts = Arc::new(AtomicU64::new(0));
         let mut session = match store {
             Some(store) => {
                 let oracle = Arc::new(TrackedOracle {
@@ -379,6 +421,7 @@ impl NewSession {
             globals,
             ts_tracker,
             ts_guards,
+            retained_txn_ts,
         }
     }
 
@@ -392,20 +435,40 @@ impl NewSession {
         &mut self.ctx
     }
 
+    /// Synchronizes `retained_txn_ts` with the session's active transaction and prunes any
+    /// transient per-statement `StartTsGuard`s.
+    fn sync_retained_txn_ts(&self) {
+        let vars = self.ctx.session().vars();
+        let keep = if vars.in_txn() {
+            vars.state.txn_ctx.start_ts
+        } else {
+            0
+        };
+        self.retained_txn_ts.store(keep, Ordering::Release);
+        prune_ts_guards(&self.ts_guards, keep);
+    }
+
     /// Test-only [`NewSession`] wired to a minimal in-memory empty store whose DAG coprocessor
-    /// client returns zero rows, so router tests can run table-backed `COM_QUERY` and
-    /// `COM_STMT_PREPARE`/`COM_STMT_EXECUTE` (with instance plan cache hits) end-to-end.
+    /// client returns zero rows and whose oracle allocates monotonically increasing TSOs
+    /// tracked by [`MinStartTsTracker`], so router tests can run table-backed `COM_QUERY`,
+    /// explicit/autocommit=0 transactions, RR vs RC TSOs, and `COM_STMT_PREPARE`/`EXECUTE`
+    /// end-to-end.
     #[cfg(test)]
     pub(crate) fn new_with_empty_store(globals: Arc<SysVarCache>) -> NewSession {
         let accessor = Box::new(ClusterGlobals::new(Arc::clone(&globals)));
-        let session = new_empty_wired_test_session(accessor);
+        let ts_tracker = Arc::new(Mutex::new(None));
+        let ts_guards = Arc::new(Mutex::new(Vec::new()));
+        let retained_txn_ts = Arc::new(AtomicU64::new(0));
+        let session =
+            new_empty_wired_test_session(accessor, Arc::clone(&ts_tracker), Arc::clone(&ts_guards));
         NewSession {
             ctx: TiDBContext::from_session(session),
             domain: None,
             rs_encoder: None,
             globals,
-            ts_tracker: Arc::new(Mutex::new(None)),
-            ts_guards: Arc::new(Mutex::new(Vec::new())),
+            ts_tracker,
+            ts_guards,
+            retained_txn_ts,
         }
     }
 }
@@ -536,7 +599,11 @@ pub(crate) fn new_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session 
 }
 
 #[cfg(test)]
-fn new_empty_wired_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session {
+fn new_empty_wired_test_session(
+    accessor: Box<dyn GlobalVarAccessor>,
+    ts_tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
+    ts_guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
+) -> Session {
     struct EmptyClient;
     impl tidb_kv::kv::Client for EmptyClient {
         fn send(
@@ -605,7 +672,10 @@ fn new_empty_wired_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session
     impl tidb_kv::kv::Snapshot for EmptySnapshot {
         fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
     }
-    struct EmptyTxn;
+    struct EmptyTxn {
+        start_ts: u64,
+        pessimistic: bool,
+    }
     impl tidb_kv::kv::Getter for EmptyTxn {
         fn get<'a>(
             &'a self,
@@ -658,7 +728,13 @@ fn new_empty_wired_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session
         fn string(&self) -> String {
             "empty-txn".to_owned()
         }
-        fn set_option(&mut self, _: isize, _: tidb_kv::kv::OptionValue) {}
+        fn set_option(&mut self, opt: isize, val: tidb_kv::kv::OptionValue) {
+            if opt == tidb_kv::option::Pessimistic
+                && let Some(&p) = val.downcast_ref::<bool>()
+            {
+                self.pessimistic = p;
+            }
+        }
         fn get_option(&self, _: isize) -> Option<&(dyn std::any::Any + Send + Sync)> {
             None
         }
@@ -666,7 +742,7 @@ fn new_empty_wired_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session
             true
         }
         fn start_ts(&self) -> u64 {
-            100
+            self.start_ts
         }
         fn valid(&self) -> bool {
             true
@@ -675,24 +751,45 @@ fn new_empty_wired_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session
             Arc::new(EmptySnapshot)
         }
         fn is_pessimistic(&self) -> bool {
-            false
+            self.pessimistic
         }
     }
-    struct EmptyStore;
+    struct EmptyStore {
+        next_ts: AtomicU64,
+    }
+    impl EmptyStore {
+        fn alloc_ts(&self) -> u64 {
+            self.next_ts.fetch_add(10, Ordering::SeqCst)
+        }
+    }
     impl Oracle for EmptyStore {
         fn get_timestamp_async(&self, _: &str) -> TsFuture {
-            Box::pin(async { Ok(100) })
+            let ts = self.alloc_ts();
+            Box::pin(async move { Ok(ts) })
         }
         fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
-            Box::pin(async { Ok(100) })
+            let ts = self.alloc_ts();
+            Box::pin(async move { Ok(ts) })
         }
     }
     impl tidb_kv::kv::Storage for EmptyStore {
         fn begin<'a>(
             &'a self,
-            _: &'a [tidb_kv::kv::TxnOption],
+            opts: &'a [tidb_kv::kv::TxnOption],
         ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
-            Box::pin(async { Ok(Box::new(EmptyTxn) as Box<dyn tidb_kv::kv::Transaction>) })
+            let start_ts = opts
+                .iter()
+                .find_map(|o| match o {
+                    tidb_kv::kv::TxnOption::StartTS(ts) => Some(*ts),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.alloc_ts());
+            Box::pin(async move {
+                Ok(Box::new(EmptyTxn {
+                    start_ts,
+                    pessimistic: false,
+                }) as Box<dyn tidb_kv::kv::Transaction>)
+            })
         }
         fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
             Arc::new(EmptySnapshot)
@@ -710,7 +807,8 @@ fn new_empty_wired_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session
             &'a self,
             _: &'a str,
         ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
-            Box::pin(async { Ok(tidb_kv::version::new_version(100)) })
+            let ts = self.alloc_ts();
+            Box::pin(async move { Ok(tidb_kv::version::new_version(ts)) })
         }
         fn name(&self) -> String {
             "empty-test-store".to_owned()
@@ -722,12 +820,28 @@ fn new_empty_wired_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session
             0
         }
     }
-    let store = Arc::new(EmptyStore);
+    struct ArcOracle(Arc<EmptyStore>);
+    impl Oracle for ArcOracle {
+        fn get_timestamp_async(&self, scope: &str) -> TsFuture {
+            self.0.get_timestamp_async(scope)
+        }
+        fn get_low_resolution_timestamp_async(&self, scope: &str) -> TsFuture {
+            self.0.get_low_resolution_timestamp_async(scope)
+        }
+    }
+    let store = Arc::new(EmptyStore {
+        next_ts: AtomicU64::new(100),
+    });
+    let oracle = Arc::new(TrackedOracle {
+        inner: ArcOracle(Arc::clone(&store)),
+        tracker: ts_tracker,
+        guards: ts_guards,
+    });
     let mut s = Session::with_store(
         Dialect::MySQL,
         accessor,
         Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
-        store,
+        oracle,
     );
     s.set_store_wired_for_test(true);
     s
@@ -778,8 +892,15 @@ impl NewStack for NewSession {
         }
     }
 
-    fn ts_guards(&self) -> Option<Arc<Mutex<Vec<StartTsGuard>>>> {
-        Some(Arc::clone(&self.ts_guards))
+    fn clear_guards(&self) -> Option<ClearGuards> {
+        Some(ClearGuards::new(
+            Arc::clone(&self.ts_guards),
+            Arc::clone(&self.retained_txn_ts),
+        ))
+    }
+
+    fn sync_ts_guards(&self) {
+        self.sync_retained_txn_ts();
     }
 
     fn can_prepare(&self) -> bool {
@@ -824,21 +945,29 @@ impl NewStack for NewSession {
         sql: &'a str,
     ) -> BoxFut<'a, Result<Response, Error>> {
         Box::pin(async move {
-            let _clear = ClearGuards(Arc::clone(&self.ts_guards));
-            let rs = match self.ctx.session_mut().execute_stmt(stmt, sql).await {
-                Ok(rs) => rs,
-                Err(err) => {
-                    if tidb_base::blocked::blocked_by(&err).is_none() {
-                        self.ctx
-                            .session()
-                            .vars()
-                            .stmt_ctx()
-                            .append_error(err.clone());
+            let _clear = ClearGuards::new(
+                Arc::clone(&self.ts_guards),
+                Arc::clone(&self.retained_txn_ts),
+            );
+            let res = async {
+                let rs = match self.ctx.session_mut().execute_stmt(stmt, sql).await {
+                    Ok(rs) => rs,
+                    Err(err) => {
+                        if tidb_base::blocked::blocked_by(&err).is_none() {
+                            self.ctx
+                                .session()
+                                .vars()
+                                .stmt_ctx()
+                                .append_error(err.clone());
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
-            };
-            self.write_result(rs, false).await
+                };
+                self.write_result(rs, false).await
+            }
+            .await;
+            self.sync_retained_txn_ts();
+            res
         })
     }
 
@@ -848,29 +977,37 @@ impl NewStack for NewSession {
 
     fn prepare_bytes<'a>(&'a mut self, sql: &'a [u8]) -> BoxFut<'a, Result<NewPrepared, Error>> {
         Box::pin(async move {
-            let _clear = ClearGuards(Arc::clone(&self.ts_guards));
+            let _clear = ClearGuards::new(
+                Arc::clone(&self.ts_guards),
+                Arc::clone(&self.retained_txn_ts),
+            );
             // Go `TiDBContext.Prepare`: the statement, then its columns (ConvertColumnInfo).
-            let info = self.ctx.session_mut().prepare_stmt_bytes(sql).await?;
-            let columns: Vec<Info> = info.fields.iter().map(convert_column_info).collect();
-            let raw_col_names: Vec<Option<Vec<u8>>> =
-                columns.iter().map(|c| c.raw_name.clone()).collect();
-            // Go `writePrepare`: the definitions are dumped with the connection's current
-            // result encoder (the default one before the first result set).
-            let mut column_packets = Vec::with_capacity(columns.len());
-            for c in &columns {
-                let mut b = Vec::new();
-                c.dump(&mut b, self.rs_encoder.as_mut());
-                column_packets.push(b);
+            let res = async {
+                let info = self.ctx.session_mut().prepare_stmt_bytes(sql).await?;
+                let columns: Vec<Info> = info.fields.iter().map(convert_column_info).collect();
+                let raw_col_names: Vec<Option<Vec<u8>>> =
+                    columns.iter().map(|c| c.raw_name.clone()).collect();
+                // Go `writePrepare`: the definitions are dumped with the connection's current
+                // result encoder (the default one before the first result set).
+                let mut column_packets = Vec::with_capacity(columns.len());
+                for c in &columns {
+                    let mut b = Vec::new();
+                    c.dump(&mut b, self.rs_encoder.as_mut());
+                    column_packets.push(b);
+                }
+                Ok(NewPrepared {
+                    stmt_id: info.stmt_id,
+                    info: PreparedInfo {
+                        param_count: u16::try_from(info.param_count).unwrap_or(u16::MAX),
+                        columns: columns.into_iter().map(column_def).collect(),
+                        column_packets,
+                    },
+                    raw_col_names,
+                })
             }
-            Ok(NewPrepared {
-                stmt_id: info.stmt_id,
-                info: PreparedInfo {
-                    param_count: u16::try_from(info.param_count).unwrap_or(u16::MAX),
-                    columns: columns.into_iter().map(column_def).collect(),
-                    column_packets,
-                },
-                raw_col_names,
-            })
+            .await;
+            self.sync_retained_txn_ts();
+            res
         })
     }
 
@@ -881,44 +1018,52 @@ impl NewStack for NewSession {
         raw: &'a RawParams,
     ) -> BoxFut<'a, Result<Response, Error>> {
         Box::pin(async move {
-            let _clear = ClearGuards(Arc::clone(&self.ts_guards));
+            let _clear = ClearGuards::new(
+                Arc::clone(&self.ts_guards),
+                Arc::clone(&self.retained_txn_ts),
+            );
             // Go `executePreparedStmtAndWriteResult`: parseBinaryParams with the statement's
             // long data and parameter types, then Session::execute_stmt evaluates ExecBinaryParam
             // AFTER `reset_context_of_stmt` so current statement `TypeContext` & warnings apply.
-            let n = params.len();
-            let mut binary_params = vec![tidb_expression::param::BinaryParam::default(); n];
-            if n > 0 {
-                let enc = init_input_encoder_for_session(self.ctx.session_mut());
-                let mut bound = raw.bound.clone();
-                bound.resize(n, None);
-                tidb_server::params::parse_binary_params(
-                    &mut binary_params,
-                    &bound,
-                    &raw.null_bitmap,
-                    &raw.param_types,
-                    &raw.param_values,
-                    Some(&enc),
-                )?;
-            }
-            let rs = match self
-                .ctx
-                .session_mut()
-                .execute_prepared_stmt_binary(stmt_id, binary_params)
-                .await
-            {
-                Ok(rs) => rs,
-                Err(err) => {
-                    if tidb_base::blocked::blocked_by(&err).is_none() {
-                        self.ctx
-                            .session()
-                            .vars()
-                            .stmt_ctx()
-                            .append_error(err.clone());
-                    }
-                    return Err(err);
+            let res = async {
+                let n = params.len();
+                let mut binary_params = vec![tidb_expression::param::BinaryParam::default(); n];
+                if n > 0 {
+                    let enc = init_input_encoder_for_session(self.ctx.session_mut());
+                    let mut bound = raw.bound.clone();
+                    bound.resize(n, None);
+                    tidb_server::params::parse_binary_params(
+                        &mut binary_params,
+                        &bound,
+                        &raw.null_bitmap,
+                        &raw.param_types,
+                        &raw.param_values,
+                        Some(&enc),
+                    )?;
                 }
-            };
-            self.write_result(rs, true).await
+                let rs = match self
+                    .ctx
+                    .session_mut()
+                    .execute_prepared_stmt_binary(stmt_id, binary_params)
+                    .await
+                {
+                    Ok(rs) => rs,
+                    Err(err) => {
+                        if tidb_base::blocked::blocked_by(&err).is_none() {
+                            self.ctx
+                                .session()
+                                .vars()
+                                .stmt_ctx()
+                                .append_error(err.clone());
+                        }
+                        return Err(err);
+                    }
+                };
+                self.write_result(rs, true).await
+            }
+            .await;
+            self.sync_retained_txn_ts();
+            res
         })
     }
 
@@ -1041,6 +1186,7 @@ mod tests {
     fn tracked_oracle_registers_real_tso_until_clear_and_skips_max_ts() {
         let tracker = MinStartTsTracker::new();
         let guards = Arc::new(Mutex::new(Vec::new()));
+        let retained = Arc::new(AtomicU64::new(0));
         let tso = (1_700_000_000_000_u64 << 18) + 1;
         let oracle = TrackedOracle {
             inner: FixedOracle(tso),
@@ -1048,12 +1194,24 @@ mod tests {
             guards: Arc::clone(&guards),
         };
         {
-            let _clear = ClearGuards(Arc::clone(&guards));
+            let _clear = ClearGuards::new(Arc::clone(&guards), Arc::clone(&retained));
             let got = block_on(oracle.get_timestamp_async("global")).unwrap();
             assert_eq!(got, tso);
             assert_eq!(tracker.active_count(), 1);
             assert_eq!(tracker.compute(tso + (1000 << 18), 86_400), tso);
         }
+        assert_eq!(tracker.active_count(), 0);
+
+        // When retained_txn_ts matches the active transaction start_ts, ClearGuards keeps it.
+        retained.store(tso, Ordering::Release);
+        {
+            let _clear = ClearGuards::new(Arc::clone(&guards), Arc::clone(&retained));
+            assert_eq!(block_on(oracle.get_timestamp_async("global")).unwrap(), tso);
+            assert_eq!(tracker.active_count(), 1);
+        }
+        assert_eq!(tracker.active_count(), 1);
+        retained.store(0, Ordering::Release);
+        prune_ts_guards(&guards, 0);
         assert_eq!(tracker.active_count(), 0);
 
         let max_oracle = TrackedOracle {
@@ -1062,7 +1220,7 @@ mod tests {
             guards: Arc::clone(&guards),
         };
         {
-            let _clear = ClearGuards(Arc::clone(&guards));
+            let _clear = ClearGuards::new(Arc::clone(&guards), Arc::clone(&retained));
             assert_eq!(
                 block_on(max_oracle.get_timestamp_async("global")).unwrap(),
                 u64::MAX

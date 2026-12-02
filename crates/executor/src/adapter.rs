@@ -747,7 +747,8 @@ impl ExecStmt {
         // delay.
         if to_check.schema().is_empty() {
             let handled = !is_explain_analyze;
-            if is_pessimistic {
+            let is_simple = to_check.as_simple_mut().is_some();
+            if is_pessimistic && !is_simple {
                 // a.handlePessimisticDML(ctx, toCheck): the write path.
                 return (
                     handled,
@@ -784,11 +785,17 @@ impl ExecStmt {
         ctx: &ExecCtx,
         e: &mut dyn Executor,
     ) -> Result<(), Error> {
-        let _ = &sctx;
         // The "tidb_snapshot" / low-resolution TSO check is for the write executors (Delete,
         // Insert, Update, Replace, LoadData, DDL, ImportInto): none exists on the read path.
         let mut chk = exec::try_new_cache_chunk(e);
-        let err = self.next(ctx, e, &mut chk).await;
+        let err = if let Some(simple) = e.as_simple_mut() {
+            let start = Instant::now();
+            let r = simple.next_with_sctx(sctx, ctx, &mut chk).await;
+            self.phase_next_durations[0] += start.elapsed();
+            r
+        } else {
+            self.next(ctx, e, &mut chk).await
+        };
         // defer: exec.Close(e), a.logAudit() (audit plugins are not ported).
         tidb_base::terror::log(exec::close(e).await.err().as_ref());
         err?;

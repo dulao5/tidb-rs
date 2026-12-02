@@ -148,6 +148,13 @@ pub trait Executor: Send {
     fn as_projection(&self) -> Option<&crate::projection::ProjectionExec> {
         None
     }
+    /// Go's type assertion `e.(*SimpleExec)` (`M-IFACE`): `SimpleExec` (D12.12) returns
+    /// itself so `ExecStmt::handle_no_delay` can run non-write utility/transaction statements
+    /// with `&mut dyn SessionContext` even inside pessimistic transactions.
+    // glue: M-IFACE (type assertion to *SimpleExec)
+    fn as_simple_mut(&mut self) -> Option<&mut crate::simple::SimpleExec> {
+        None
+    }
 }
 
 /// Go's `retFieldTypes []*types.FieldType`, shared by an executor's meta and its chunk

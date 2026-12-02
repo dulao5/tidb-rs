@@ -249,12 +249,14 @@ pub trait NewStack: Send {
             Err(_) => self.execute_streaming(stmt),
         }
     }
-    /// Active autocommit `StartTsGuard` list for streaming execution cleanup on Drop.
-    fn ts_guards(
-        &self,
-    ) -> Option<std::sync::Arc<parking_lot::Mutex<Vec<poc_domain::StartTsGuard>>>> {
+    /// RAII guard for streaming execution cleanup on Drop: prunes transient statement
+    /// `StartTsGuard`s while preserving an active transaction's `start_ts` guard.
+    fn clear_guards(&self) -> Option<newstack::ClearGuards> {
         None
     }
+    /// Synchronizes retained transaction `StartTsGuard` state after a statement finishes
+    /// or a transaction ends (buffered, streaming, or `SET autocommit = 1`).
+    fn sync_ts_guards(&self) {}
     /// Whether prepared statements can be compiled on this new stack without hitting an
     /// uninitialized `schema_version == 0` guard in `new_plan_cache_key`.
     fn can_prepare(&self) -> bool {
@@ -562,6 +564,9 @@ pub struct Router {
     /// Prepared statement ids whose lowered statement is a `SELECT` (used to set `ROW_COUNT()`
     /// `-1` vs `0` when the PoC executes or falls back to execute).
     select_stmts: HashSet<u32>,
+    /// Metric statement type recorded at `PREPARE` so `COM_STMT_EXECUTE` reports the actual
+    /// statement kind (`Select`, `Begin`, `Commit`, `Rollback`, etc.) instead of `Select`.
+    prepared_stmt_types: HashMap<u32, StmtType>,
     /// True after a PoC statement ran so the next new-stack statement seeds `ResetContextOfStmt`
     /// inputs from `last` before compiling/executing.
     poc_dirty: bool,
@@ -572,8 +577,6 @@ pub struct Router {
     /// `SET x = DEFAULT` (or `SET CHARACTER SET`) issued while globals were not loaded yet,
     /// deferred until `ensure_globals()` loads `mysql.global_variables`.
     pending_defaults: BTreeMap<String, &'static str>,
-    /// `tidb_txn_mode` when the session opened (step 0 compares with it).
-    initial_txn_mode: String,
     /// The new session's global variables were loaded from the cluster's
     /// `mysql.global_variables` (step 0 keeps the session's statements on the PoC until then:
     /// the fail-safe of D06.5 spec §8.3).
@@ -770,17 +773,16 @@ fn log_rejected_globals(session: &tidb_session::Session, err: &Error) {
 impl Router {
     /// A router for a session whose PoC state is `poc` (the handshake's charset).
     pub fn new(mode: NewStackMode, new: Box<dyn NewStack>, poc: &PocValues) -> Router {
-        let initial_txn_mode = new.session().vars().txn_mode.clone();
         let mut r = Router {
             mode,
             new,
             owners: HashMap::new(),
             select_stmts: HashSet::new(),
+            prepared_stmt_types: HashMap::new(),
             poc_dirty: false,
             last: LastStmtInfo::default(),
             diverged: BTreeSet::new(),
             pending_defaults: BTreeMap::new(),
-            initial_txn_mode,
             globals_loaded: false,
             globals_failed: false,
             default_vars: None,
@@ -844,7 +846,6 @@ impl Router {
                         }
                     }
                 }
-                self.initial_txn_mode = self.new.session().vars().txn_mode.clone();
             }
             Err(e) => {
                 self.globals_failed = true;
@@ -904,11 +905,19 @@ impl Router {
         if !self.globals_loaded {
             return Some("global variables not loaded");
         }
-        if poc.in_txn() || vars.in_txn() {
+        if poc.in_txn() {
             return Some("explicit transaction");
         }
-        if !vars.is_autocommit() {
-            return Some("autocommit=0");
+        // Shadow read (`COM_SHADOW_EXEC`) executes single read-only queries against a pinned
+        // external `read_ts` and must never enter or run inside a multi-statement transaction
+        // (either an active new-stack txn or `autocommit=0`).
+        if self.new.session().external_read_config().is_some() {
+            if vars.in_txn() {
+                return Some("explicit transaction");
+            }
+            if !vars.is_autocommit() {
+                return Some("autocommit=0");
+            }
         }
         if vars.snapshot_ts != 0 {
             return Some("tidb_snapshot");
@@ -925,9 +934,6 @@ impl Router {
             .is_some_and(|t| t.peak_txn_read_ts() != 0)
         {
             return Some("tx_read_ts");
-        }
-        if vars.txn_mode != self.initial_txn_mode {
-            return Some("tidb_txn_mode");
         }
         if !self.diverged.is_empty() {
             return Some("variable unknown to the new session");
@@ -967,14 +973,88 @@ impl Router {
         match poc.admissible_schema_version() {
             None => Err(Reason::SchemaLease),
             Some(pv) if pv == v => Ok(()),
+            // Inside an active new-stack transaction (where PoC fallback is forbidden), legacy
+            // `poc-domain` full-scan lagging behind `Domain`'s incremental `SchemaDiff` reload by
+            // ~10ms during concurrent DDLs must not divert or 1235-reject transaction statements.
+            Some(_) if self.new.session().vars().in_txn() => Ok(()),
             Some(_) => Err(Reason::SchemaVersion),
         }
     }
 
     /// Steps 1–2.
     fn candidate(stmt: &ast::Stmt, allow_params: bool) -> Result<(), Reason> {
-        let sel = precheck::select_of(stmt, allow_params).ok_or(Reason::Kind)?;
-        precheck::ast_precheck(sel, allow_params).map_err(Reason::Ast)
+        if let Some(sel) = precheck::select_of(stmt, allow_params) {
+            return precheck::ast_precheck(sel, allow_params).map_err(Reason::Ast);
+        }
+        match stmt {
+            ast::Stmt::Begin(b) => {
+                if b.as_of.is_some() {
+                    Err(Reason::Ast("AS OF"))
+                } else {
+                    Ok(())
+                }
+            }
+            ast::Stmt::Commit(_) => Ok(()),
+            ast::Stmt::Rollback(r) => {
+                if !r.savepoint_name.is_empty() {
+                    Err(Reason::Ast("SAVEPOINT"))
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(Reason::Kind),
+        }
+    }
+
+    /// Metric statement type for an AST statement routed to the new stack.
+    fn ast_stmt_type(stmt: &ast::Stmt) -> StmtType {
+        match stmt {
+            ast::Stmt::Select(_) => StmtType::Select,
+            ast::Stmt::Begin(_) => StmtType::Begin,
+            ast::Stmt::Commit(_) => StmtType::Commit,
+            ast::Stmt::Rollback(_) => StmtType::Rollback,
+            ast::Stmt::Use(_) => StmtType::Use,
+            ast::Stmt::Set(_) => StmtType::Set,
+            ast::Stmt::Show(_) => StmtType::Show,
+            _ => StmtType::General,
+        }
+    }
+
+    /// Whether `stmt` is `SHOW WARNINGS` or `SHOW ERRORS`.
+    fn is_show_warnings_stmt(stmt: &ast::Stmt) -> bool {
+        matches!(
+            stmt,
+            ast::Stmt::Show(s)
+                if s.unported.is_none()
+                    && !s.full
+                    && !s.extended
+                    && matches!(s.tp, ast::ShowStmtType::Warnings | ast::ShowStmtType::Errors)
+        )
+    }
+
+    /// Returns 1792 (`ErrCantExecuteInReadOnlyTransaction`) when `stmt` writes or takes locks
+    /// inside an active new-stack transaction or with `autocommit = 0` (N11 D8 / VS2-09).
+    fn new_stack_txn_write_error(&self, poc: &dyn PocEngine, stmt: &ast::Stmt) -> Option<SqlError> {
+        if poc.in_txn() {
+            return None;
+        }
+        let vars = self.new.session().vars();
+        if (vars.in_txn() || !vars.is_autocommit())
+            && tidb_session::session::is_read_only_txn_write_or_lock(stmt, vars)
+        {
+            return Some(crate::read_only_txn_error());
+        }
+        None
+    }
+
+    /// Error 1235 (`ErrNotSupportedYet`) returned when a statement cannot execute on the new
+    /// stack inside an active new-stack transaction (silent fallback to PoC is forbidden).
+    fn unsupported_in_new_txn_err(detail: &str) -> Error {
+        tidb_base::dbterror::plannererrors::ErrNotSupportedYet.gen_with_stack_by_args(vec![
+            tidb_base::gofmt::Arg::from(format!(
+                "{detail} inside an active read-only transaction on the new stack"
+            )),
+        ])
     }
 
     /// Steps 0–2 for a statement.
@@ -993,6 +1073,7 @@ impl Router {
 
     /// The new stack finished a statement: record its state and copy it to the PoC side.
     pub(crate) fn finish_new(&mut self, poc: &mut dyn PocEngine) {
+        self.new.sync_ts_guards();
         let vars = self.new.session().vars();
         self.last = LastStmtInfo::from_new(vars);
         poc.set_isolation_one_shot(vars.state.txn_isolation_level_one_shot.clone());
@@ -1200,14 +1281,24 @@ impl Router {
             };
         }
 
+        if let Some(e) = self.new_stack_txn_write_error(poc, &stmt) {
+            let _ = self.fail(poc, e.clone());
+            return if streaming {
+                QueryCoreOutcome::StreamingError(tidb_sessiontxn::isolation::err_read_only_txn())
+            } else {
+                QueryCoreOutcome::Buffered(Err(e))
+            };
+        }
+
         let opts = self.parse_options();
         let external_shadow = self.new.session().external_read_config().is_some();
         let mut started = false;
+        let in_new_txn = self.new.session().vars().in_txn();
         let (poc_stmt, poc_span_bytes) = match self.route(&stmt, poc, false) {
             Route::New | Route::Poc(Reason::Kind | Reason::Ast(_)) if external_shadow => {
                 // Under COM_SHADOW_EXEC, never route or fall back to the frozen PoC engine:
                 // run strictly on the new stack so ExternalReadConfig is always enforced.
-                poc.start_statement(StmtType::Select, parse);
+                poc.start_statement(Self::ast_stmt_type(&stmt), parse);
                 let op = if streaming {
                     NewOp::QueryStreaming(
                         tidb_server::driver::QueryStmt {
@@ -1278,9 +1369,9 @@ impl Router {
                 };
             }
             Route::New => {
-                poc.start_statement(StmtType::Select, parse);
+                poc.start_statement(Self::ast_stmt_type(&stmt), parse);
                 started = true;
-                let fallback = self.mode != NewStackMode::Strict;
+                let fallback = self.mode != NewStackMode::Strict && !in_new_txn;
                 let op = if streaming {
                     NewOp::QueryStreaming(
                         tidb_server::driver::QueryStmt {
@@ -1318,9 +1409,20 @@ impl Router {
                             QueryCoreOutcome::Buffered(Err(sql_error(&e)))
                         };
                     }
-                    Err(NotRun::NotIdle) => {}
+                    Err(NotRun::NotIdle) => {
+                        if in_new_txn {
+                            let err = Self::unsupported_in_new_txn_err("session not ready");
+                            let sqle = sql_error(&err);
+                            let _ = self.fail(poc, sqle.clone());
+                            return if streaming {
+                                QueryCoreOutcome::StreamingError(err)
+                            } else {
+                                QueryCoreOutcome::Buffered(Err(sqle))
+                            };
+                        }
+                    }
                     Err(NotRun::Blocked(block)) => {
-                        if self.mode == NewStackMode::Strict {
+                        if self.mode == NewStackMode::Strict || in_new_txn {
                             let err = tidb_base::blocked::blocked(
                                 &block,
                                 "this statement on the new stack",
@@ -1344,6 +1446,20 @@ impl Router {
                 }
             }
             Route::Poc(reason) => {
+                if in_new_txn
+                    && !matches!(stmt, ast::Stmt::Set(_))
+                    && !Self::is_show_warnings_stmt(&stmt)
+                {
+                    self.note(NOWHERE, reason.label());
+                    let err = Self::unsupported_in_new_txn_err(reason.label());
+                    let sqle = sql_error(&err);
+                    let _ = self.fail(poc, sqle.clone());
+                    return if streaming {
+                        QueryCoreOutcome::StreamingError(err)
+                    } else {
+                        QueryCoreOutcome::Buffered(Err(sqle))
+                    };
+                }
                 self.note(Engine::Poc.label(), reason.label());
                 (stmt, span_bytes)
             }
@@ -1404,6 +1520,7 @@ impl Router {
         poc.set_prev_stmt(&self.last);
         let result = poc.run(&lowered).await;
         let globals_loaded = self.globals_loaded;
+        let was_in_new_txn = self.new.session().vars().in_txn();
         let vars = self.new.session_mut().vars_mut();
         match &lowered.stmt {
             // A failing SET keeps the assignments before the failing one (Go's
@@ -1425,6 +1542,17 @@ impl Router {
             }
             Statement::Use(_) if result.is_ok() => sync::sync_db(vars, &poc.values()),
             _ => {}
+        }
+        // If `SET autocommit = 1` turned autocommit from OFF to ON while a new-stack
+        // transaction was active, `ss_autocommit` cleared `in_txn`; finish the new-stack
+        // transaction now (commit on OK, rollback on error) and release its `StartTsGuard`.
+        if was_in_new_txn && !self.new.session().vars().in_txn() {
+            if result.is_ok() {
+                let _ = self.new.session_mut().core_mut().commit_txn().await;
+            } else {
+                self.new.session_mut().core_mut().rollback_txn();
+            }
+            self.new.sync_ts_guards();
         }
         if matches!(lowered.stmt, Statement::ShowWarnings { .. }) {
             self.record_poc_stmt(LastStmtInfo::from_poc_show_warnings(&self.last, &result));
@@ -1457,6 +1585,7 @@ impl Router {
         self.new.txn_ended_elsewhere();
         for stmt_id in std::mem::take(&mut self.closed) {
             self.select_stmts.remove(&stmt_id);
+            self.prepared_stmt_types.remove(&stmt_id);
             match self.owners.remove(&stmt_id) {
                 Some(Owner::Both { .. }) | Some(Owner::Poc(_)) => poc.close(stmt_id),
                 Some(Owner::New { .. }) | None => {}
@@ -1490,7 +1619,10 @@ impl Router {
         self.stmt_ended = true;
     }
 
-    /// Runs `op` on the new stack with a checkpoint (shared by buffered and streaming paths).
+    /// Runs `op` on the new stack with a checkpoint outside an active new-stack transaction
+    /// (shared by buffered and streaming paths). Inside an active new-stack transaction
+    /// (`vars.in_txn() == true`), no VS1 checkpoint is taken and `Blocked` never restores or
+    /// falls back to the PoC.
     async fn try_new_core(
         &mut self,
         poc: &mut dyn PocEngine,
@@ -1500,9 +1632,13 @@ impl Router {
         // A result dropped before it was closed is finished first: the checkpoint must not
         // undo that finish (spec §2.3).
         self.new.session_mut().finish_unfinished_stmt().await;
-        // The checkpoint can only restore an idle session (§4.6): check before the attempt
-        // writes anything. Step 0 should make this impossible, so it is a router bug.
-        if !self.new.session().is_idle() {
+        let in_new_txn = self.new.session().vars().in_txn();
+        let not_ready = if in_new_txn {
+            self.new.session().has_running_stmt()
+        } else {
+            !self.new.session().is_idle()
+        };
+        if not_ready {
             tidb_base::log_error!(
                 "VS1 router bug: the new session is not idle at the start of a statement; the PoC runs it",
             );
@@ -1514,11 +1650,13 @@ impl Router {
             }
             return Err(NotRun::NotIdle);
         }
-        // Only take the PoC fallback checkpoint when fallback to PoC is possible (`#685` / I1).
+        // Only take the PoC fallback checkpoint when fallback to PoC is possible (`#685` / I1)
+        // and not inside an active new-stack transaction (`VS2-09`).
         // In `--new-stack=strict`, `external_shadow`, and `Owner::New`, a `blocked-by` boundary
         // returns 1235 directly and never replays on PoC, so taking a full session snapshot on
-        // every statement is pure overhead; `abort_unopened_attempt` cleans up if blocked.
-        let cp = fallback.then(|| self.new.session().checkpoint());
+        // every statement is pure overhead; `abort_unopened_attempt` cleans up if blocked outside
+        // a transaction, while `in_new_txn` keeps the active transaction intact.
+        let cp = (fallback && !in_new_txn).then(|| self.new.session().checkpoint());
         if self.poc_dirty {
             self.last
                 .apply_reset_inputs(self.new.session_mut().vars_mut());
@@ -1532,14 +1670,20 @@ impl Router {
                 .await
                 .map(NewExecOutcome::Buffered),
             NewOp::QueryStreaming(stmt, span_bytes) => {
-                let guards = self.new.ts_guards().map(newstack::ClearGuards);
+                let guards = self.new.clear_guards();
                 match self
                     .new
                     .execute_streaming_with_source_bytes(stmt, span_bytes)
                     .await
                 {
-                    Ok(rs) => Ok(NewExecOutcome::Streaming(rs, guards)),
+                    Ok(rs) => {
+                        if rs.is_none() {
+                            self.new.sync_ts_guards();
+                        }
+                        Ok(NewExecOutcome::Streaming(rs, guards))
+                    }
                     Err(e) => {
+                        self.new.sync_ts_guards();
                         drop(guards);
                         Err(e)
                     }
@@ -1551,10 +1695,16 @@ impl Router {
                 .await
                 .map(NewExecOutcome::Buffered),
             NewOp::ExecuteStreaming(id, args) => {
-                let guards = self.new.ts_guards().map(newstack::ClearGuards);
+                let guards = self.new.clear_guards();
                 match self.new.execute_prepared_streaming(id, args.to_vec()).await {
-                    Ok(rs) => Ok(NewExecOutcome::Streaming(rs, guards)),
+                    Ok(rs) => {
+                        if rs.is_none() {
+                            self.new.sync_ts_guards();
+                        }
+                        Ok(NewExecOutcome::Streaming(rs, guards))
+                    }
                     Err(e) => {
+                        self.new.sync_ts_guards();
                         drop(guards);
                         Err(e)
                     }
@@ -1575,12 +1725,25 @@ impl Router {
             }
             Ok(NewExecOutcome::Streaming(None, guards)) => {
                 drop(cp);
-                drop(guards);
                 self.finish_new(poc);
+                drop(guards);
                 self.note(Engine::New.label(), "ok");
                 Ok(Ok(NewExecOutcome::Streaming(None, None)))
             }
             Err(e) => match blocked_by(&e) {
+                Some(block) if in_new_txn => {
+                    // Active new-stack explicit/autocommit=0 transaction: NEVER fall back to PoC
+                    // and NEVER call StmtCheckpoint::restore or abort_unopened_attempt (which
+                    // would destroy the active transaction). Detach statement trackers, preserve
+                    // 1235 in SHOW WARNINGS (#691), and return 1235 directly with the txn intact.
+                    let vars = self.new.session().vars();
+                    vars.stmt_ctx().detach_mem_disk_tracker();
+                    vars.stmt_ctx().append_error(e.clone());
+                    self.new.sync_ts_guards();
+                    self.note(NOWHERE, block);
+                    self.finish_new(poc);
+                    Ok(Err(e))
+                }
                 Some(block) if fallback_after_open(executed, self.new.executed_stmts()) => {
                     // Plan §4.3: a fallback only before an executor opened; after that the
                     // statement may have read data and changed the session, and running it
@@ -1614,6 +1777,7 @@ impl Router {
                     } else {
                         self.new.session_mut().abort_unopened_attempt();
                     }
+                    self.new.sync_ts_guards();
                     if fallback {
                         self.note(Engine::Poc.label(), &block);
                     } else {
@@ -1634,33 +1798,43 @@ impl Router {
     }
 
     /// `COM_STMT_PREPARE` on the new stack, guarded like [`Router::try_new_core`]: an unfinished
-    /// statement is finished first, a busy session is not tried (a router bug), and a
-    /// `Blocked` restores the session to its state before the PREPARE (§4.6; after it the new
-    /// session equals one that never saw the PREPARE). `Ok(Err(e))`: a Go-ported error.
+    /// statement is finished first, a busy session is not tried (a router bug), and outside an
+    /// active new-stack transaction a `Blocked` restores the session to its state before the
+    /// PREPARE (§4.6). Inside an active new-stack transaction (`vars.in_txn() == true`), no
+    /// checkpoint restore is performed and `Blocked` preserves the active transaction.
     async fn try_prepare_new_bytes(
         &mut self,
         sql: &[u8],
     ) -> Result<Result<NewPrepared, Error>, NotRun> {
         self.new.session_mut().finish_unfinished_stmt().await;
-        if !self.new.session().is_idle() {
+        let in_new_txn = self.new.session().vars().in_txn();
+        let not_ready = if in_new_txn {
+            self.new.session().has_running_stmt()
+        } else {
+            !self.new.session().is_idle()
+        };
+        if not_ready {
             tidb_base::log_error!(
                 "VS1 router bug: the new session is not idle at a PREPARE; only the PoC prepares it",
             );
             return Err(NotRun::NotIdle);
         }
-        let cp = self.new.session().checkpoint();
+        let cp = (!in_new_txn).then(|| self.new.session().checkpoint());
         let r = self.new.prepare_bytes(sql).await;
         match r {
             Err(e) => match blocked_by(&e) {
                 Some(block) => {
                     let block = block.to_owned();
-                    if let Err(e) = self.new.session_mut().restore(cp) {
-                        let err_str = e.to_string();
-                        tidb_base::log_error!(
-                            "VS1 router bug: checkpoint of PREPARE not restorable",
-                            "error" => err_str.as_str(),
-                        );
-                        return Err(NotRun::Unrestorable(e));
+                    if let Some(cp) = cp {
+                        if let Err(e) = self.new.session_mut().restore(cp) {
+                            let err_str = e.to_string();
+                            tidb_base::log_error!(
+                                "VS1 router bug: checkpoint of PREPARE not restorable",
+                                "error" => err_str.as_str(),
+                            );
+                            return Err(NotRun::Unrestorable(e));
+                        }
+                        self.new.sync_ts_guards();
                     }
                     Err(NotRun::Blocked(block))
                 }
@@ -1826,12 +2000,17 @@ impl Router {
         let opts = self.parse_options();
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let stmt = crate::parse_prepare_bytes(sql, &opts)?;
-        // A write in the PoC's read-only transaction (D05.4 spec §6.2): 1792 at PREPARE, since
-        // neither engine prepares a write here (Go's comes at EXECUTE; spec §6.5).
-        if let Some(e) = poc.txn_write_error(&stmt) {
+        // A write in the PoC's or new stack's read-only transaction (D05.4 spec §6.2): 1792 at
+        // PREPARE, since neither engine prepares a write here (Go's comes at EXECUTE; spec §6.5).
+        if let Some(e) = poc
+            .txn_write_error(&stmt)
+            .or_else(|| self.new_stack_txn_write_error(poc, &stmt))
+        {
             self.clear_warnings_on_prepare_reject(poc);
             return Err(e);
         }
+        let stmt_type = Self::ast_stmt_type(&stmt);
+        let in_new_txn = self.new.session().vars().in_txn();
         // Not on the new stack when the InfoSchema versions differ: its column definitions
         // would come from another version, and a later fallback would fail check_columns.
         // Nor when the schema lease is not admissible (step 0). Nor before the new stack's
@@ -1857,6 +2036,19 @@ impl Router {
             },
             Err(reason) => Err(reason),
         };
+        // Inside an active new-stack explicit/autocommit=0 transaction, NEVER silently fall back
+        // to preparing on the PoC when the new stack cannot prepare the statement: return 1235
+        // directly while keeping the active transaction intact.
+        if in_new_txn && let Err(reason) = &new {
+            self.clear_warnings_on_prepare_reject(poc);
+            let err = match reason {
+                Reason::Blocked(block) => {
+                    tidb_base::blocked::blocked(block, "preparing this statement on the new stack")
+                }
+                other => Self::unsupported_in_new_txn_err(other.label()),
+            };
+            return Err(sql_error(&err));
+        }
         let old = match tidb_sql::ir::lower_statement_bytes(&stmt, sql, client_enc) {
             Ok(lowered) => {
                 if matches!(lowered.stmt, Statement::Select(_)) {
@@ -1933,6 +2125,7 @@ impl Router {
         };
         if let Some(owner) = owner {
             self.owners.insert(stmt_id, owner);
+            self.prepared_stmt_types.insert(stmt_id, stmt_type);
         }
         result
     }
@@ -2072,6 +2265,12 @@ impl Router {
         }
         let external_shadow = self.new.session().external_read_config().is_some();
         let owner = self.owners.get(&stmt_id).cloned();
+        let stmt_type = self
+            .prepared_stmt_types
+            .get(&stmt_id)
+            .copied()
+            .unwrap_or(StmtType::Select);
+        let in_new_txn = self.new.session().vars().in_txn();
         let result = match owner {
             // Unknown here: the PoC reports Go's error for an unknown statement, except under
             // external shadow execution where PoC must never run.
@@ -2093,7 +2292,9 @@ impl Router {
                 exec_params.run_poc(poc, stmt_id).await
             }
             Some(Owner::Poc(reason)) => match reason {
-                Reason::Blocked(block) if self.mode == NewStackMode::Strict || external_shadow => {
+                Reason::Blocked(block)
+                    if self.mode == NewStackMode::Strict || external_shadow || in_new_txn =>
+                {
                     self.note(NOWHERE, &block);
                     self.cursor = false;
                     let err = tidb_base::blocked::blocked(
@@ -2120,6 +2321,18 @@ impl Router {
                         QueryCoreOutcome::Buffered(Err(sqle))
                     };
                 }
+                reason if in_new_txn => {
+                    self.note(NOWHERE, reason.label());
+                    self.cursor = false;
+                    let err = Self::unsupported_in_new_txn_err(reason.label());
+                    let sqle = sql_error(&err);
+                    let _ = self.fail(poc, sqle.clone());
+                    return if streaming {
+                        QueryCoreOutcome::StreamingError(err)
+                    } else {
+                        QueryCoreOutcome::Buffered(Err(sqle))
+                    };
+                }
                 reason => {
                     self.note(Engine::Poc.label(), reason.label());
                     poc.set_prev_stmt(&self.last);
@@ -2128,10 +2341,14 @@ impl Router {
             },
             Some(Owner::Both { new_id, columns }) => {
                 if let Some(c) = self.session_condition(poc) {
-                    if external_shadow {
+                    if external_shadow || in_new_txn {
                         self.note(NOWHERE, Reason::Session(c).label());
                         self.cursor = false;
-                        let err = tidb_server::shadow::shadow_unsupported_error(c);
+                        let err = if external_shadow {
+                            tidb_server::shadow::shadow_unsupported_error(c)
+                        } else {
+                            Self::unsupported_in_new_txn_err(c)
+                        };
                         let sqle = sql_error(&err);
                         let _ = self.fail(poc, sqle.clone());
                         return if streaming {
@@ -2144,10 +2361,14 @@ impl Router {
                     poc.set_prev_stmt(&self.last);
                     exec_params.run_poc(poc, stmt_id).await
                 } else if let Err(reason) = self.schema_check(poc) {
-                    if external_shadow {
+                    if external_shadow || in_new_txn {
                         self.note(NOWHERE, reason.label());
                         self.cursor = false;
-                        let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
+                        let err = if external_shadow {
+                            tidb_server::shadow::shadow_unsupported_error(reason.label())
+                        } else {
+                            Self::unsupported_in_new_txn_err(reason.label())
+                        };
                         let sqle = sql_error(&err);
                         let _ = self.fail(poc, sqle.clone());
                         return if streaming {
@@ -2163,7 +2384,8 @@ impl Router {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
                     poc.begin_command();
-                    let fallback = !external_shadow && self.mode != NewStackMode::Strict;
+                    let fallback =
+                        !external_shadow && self.mode != NewStackMode::Strict && !in_new_txn;
                     let (new_res, fallback_exec) = match exec_params {
                         ExecParams::Poc(params, raw) => {
                             let res = self
@@ -2180,22 +2402,22 @@ impl Router {
                     };
                     match new_res {
                         Ok(Ok(NewExecOutcome::Buffered(resp))) => {
-                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            poc.start_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             return QueryCoreOutcome::Buffered(Ok(resp));
                         }
                         Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
-                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            poc.start_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             return QueryCoreOutcome::StreamingResultSet(rs, guards);
                         }
                         Ok(Ok(NewExecOutcome::Streaming(None, _))) => {
-                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            poc.start_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             return QueryCoreOutcome::StreamingOk;
                         }
                         Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
-                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            poc.start_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             return if streaming {
                                 QueryCoreOutcome::StreamingError(e)
@@ -2204,9 +2426,11 @@ impl Router {
                             };
                         }
                         Err(NotRun::Blocked(block))
-                            if self.mode == NewStackMode::Strict || external_shadow =>
+                            if self.mode == NewStackMode::Strict
+                                || external_shadow
+                                || in_new_txn =>
                         {
-                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            poc.start_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             let err = tidb_base::blocked::blocked(
                                 &block,
@@ -2221,11 +2445,23 @@ impl Router {
                             };
                         }
                         Err(NotRun::NotIdle) if external_shadow => {
-                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            poc.start_statement(stmt_type, Duration::ZERO);
                             self.cursor = false;
                             let err = tidb_server::shadow::shadow_unsupported_error(
                                 "new-stack session is not idle",
                             );
+                            let sqle = sql_error(&err);
+                            let _ = self.fail(poc, sqle.clone());
+                            return if streaming {
+                                QueryCoreOutcome::StreamingError(err)
+                            } else {
+                                QueryCoreOutcome::Buffered(Err(sqle))
+                            };
+                        }
+                        Err(_) if in_new_txn => {
+                            poc.start_statement(stmt_type, Duration::ZERO);
+                            self.cursor = false;
+                            let err = Self::unsupported_in_new_txn_err("session not ready");
                             let sqle = sql_error(&err);
                             let _ = self.fail(poc, sqle.clone());
                             return if streaming {
@@ -2282,7 +2518,7 @@ impl Router {
                         let r = self
                             .try_new_core(poc, NewOp::Execute(new_id, &params, raw), false)
                             .await;
-                        poc.start_statement(StmtType::Select, Duration::ZERO);
+                        poc.start_statement(stmt_type, Duration::ZERO);
                         return match r {
                             Ok(Ok(NewExecOutcome::Buffered(answered))) => {
                                 QueryCoreOutcome::Buffered(Ok(answered))
@@ -2307,7 +2543,7 @@ impl Router {
                     ExecParams::Binary(args) => NewOp::ExecuteStreaming(new_id, args),
                 };
                 let r = self.try_new_core(poc, op, false).await;
-                poc.start_statement(StmtType::Select, Duration::ZERO);
+                poc.start_statement(stmt_type, Duration::ZERO);
                 return match r {
                     Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
                         QueryCoreOutcome::StreamingResultSet(rs, guards)

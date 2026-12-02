@@ -28,6 +28,7 @@ tidb-types = { workspace = true }
 tidb-execdetails = { workspace = true }
 tidb-memory = { workspace = true }
 tidb-model = { workspace = true }
+tidb-metrics = { workspace = true }
 tidb-infoschema = { workspace = true }
 tipb = { workspace = true }
 protobuf = { workspace = true }
@@ -59,8 +60,6 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 # The govec vectors (pointget, and tablecodec's record keys) are .jsonl.gz.
 flate2 = "1.0"
 serde_json = { workspace = true }
-# The runtime's stall metrics in a measurement of the parallel sort (D12.5).
-tidb-metrics = { workspace = true }
 tidb-statistics = { workspace = true }
 # Whole-line panic recovery log golden assertions for IndexLookUpExecutor.
 tidb-log = { workspace = true }

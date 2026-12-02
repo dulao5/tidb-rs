@@ -21,7 +21,7 @@ use tidb_expression::{Column, Schema, new_schema};
 use tidb_infoschema::metadef::InformationSchemaName;
 use tidb_infoschema::tables::find_primary_index;
 use tidb_model::TableCacheStatusDisable;
-use tidb_parser::ast::{self, KillStmt, SetSessionStatesStmt};
+use tidb_parser::ast::{self, BeginStmt, CommitStmt, KillStmt, RollbackStmt, SetSessionStatesStmt};
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_types::datum::Datum;
@@ -66,15 +66,41 @@ pub struct SimpleKillStmt {
     pub expr_invalid: bool,
 }
 
+/// Lowered fields of `ast.BeginStmt` carried by [`Simple`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimpleBeginStmt {
+    pub mode: &'static str,
+    pub causal_consistency_only: bool,
+    pub read_only: bool,
+    pub has_as_of: bool,
+}
+
+/// Lowered fields of `ast.CommitStmt` carried by [`Simple`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimpleCommitStmt {
+    pub completion_type: ast::CompletionType,
+}
+
+/// Lowered fields of `ast.RollbackStmt` carried by [`Simple`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimpleRollbackStmt {
+    pub completion_type: ast::CompletionType,
+    pub savepoint_name: String,
+}
+
 /// Statements handled directly by `SimpleExec`.
 #[derive(Clone, Debug)]
 pub enum SimpleStmt {
     Kill(SimpleKillStmt),
     SetSessionStates(String),
+    Begin(SimpleBeginStmt),
+    Commit(SimpleCommitStmt),
+    Rollback(SimpleRollbackStmt),
 }
 
-/// `plannercore.Simple`: non-relational utility statement plan (e.g. `KILL`).
-// glue: Go plannercore.Simple struct (covers KILL; USE/BEGIN/COMMIT/ROLLBACK/SET remain on their paths)
+/// `plannercore.Simple`: non-relational utility statement plan (`KILL`, `SET SESSION_STATES`,
+/// `BEGIN`, `COMMIT`, `ROLLBACK`, etc.).
+// go: plannercore.Simple L2 (covers KILL, SET SESSION_STATES, BEGIN, COMMIT, ROLLBACK; USE/SET/ACL remain on their paths)
 #[derive(Clone)]
 pub struct Simple {
     pub base: BasePhysicalPlan,
@@ -88,30 +114,102 @@ pub struct Simple {
 }
 
 impl Simple {
+    /// Constructs a [`Simple`] plan from an already-lowered [`SimpleStmt`].
+    // glue: constructor of plannercore.Simple
+    pub fn from_stmt(
+        ctx: &PlanCtx<'_>,
+        stmt: SimpleStmt,
+        stale_txn_start_ts: u64,
+        resolve_ctx: Option<ContextRef>,
+    ) -> Simple {
+        Simple {
+            base: new_base_physical_plan(ctx, "Simple", 0),
+            schema: new_schema(Vec::new()),
+            output_names: NameSlice::new(),
+            stmt,
+            stale_txn_start_ts,
+            is_from_remote: false,
+            is_refreshed: false,
+            resolve_ctx,
+        }
+    }
+
     /// Constructs a [`Simple`] plan from an `ast::KillStmt`.
-    // glue: Go PlanBuilder.buildSimple / Simple constructor for KILL
+    // glue: constructor of plannercore.Simple for KillStmt
     pub fn from_kill(ctx: &PlanCtx<'_>, raw: &KillStmt) -> Simple {
         let (expr_func_name, expr_invalid) = match &raw.expr {
             None => (None, false),
             Some(ast::Expr::FuncCall(fc)) => (Some(fc.fn_name.l()), false),
             Some(_) => (None, true),
         };
-        Simple {
-            base: new_base_physical_plan(ctx, "Simple", 0),
-            schema: new_schema(Vec::new()),
-            output_names: NameSlice::new(),
-            stmt: SimpleStmt::Kill(SimpleKillStmt {
+        Self::from_stmt(
+            ctx,
+            SimpleStmt::Kill(SimpleKillStmt {
                 query: raw.query,
                 connection_id: raw.connection_id,
                 tidb_extension: raw.tidb_extension,
                 expr_func_name,
                 expr_invalid,
             }),
-            stale_txn_start_ts: 0,
-            is_from_remote: false,
-            is_refreshed: false,
-            resolve_ctx: None,
-        }
+            0,
+            None,
+        )
+    }
+
+    /// Constructs a [`Simple`] plan from an `ast::BeginStmt`.
+    // glue: constructor of plannercore.Simple for BeginStmt
+    pub fn from_begin(
+        ctx: &PlanCtx<'_>,
+        raw: &BeginStmt,
+        stale_txn_start_ts: u64,
+        resolve_ctx: Option<ContextRef>,
+    ) -> Simple {
+        Self::from_stmt(
+            ctx,
+            SimpleStmt::Begin(SimpleBeginStmt {
+                mode: raw.mode,
+                causal_consistency_only: raw.causal_consistency_only,
+                read_only: raw.read_only,
+                has_as_of: raw.as_of.is_some(),
+            }),
+            stale_txn_start_ts,
+            resolve_ctx,
+        )
+    }
+
+    /// Constructs a [`Simple`] plan from an `ast::CommitStmt`.
+    // glue: constructor of plannercore.Simple for CommitStmt
+    pub fn from_commit(
+        ctx: &PlanCtx<'_>,
+        raw: &CommitStmt,
+        resolve_ctx: Option<ContextRef>,
+    ) -> Simple {
+        Self::from_stmt(
+            ctx,
+            SimpleStmt::Commit(SimpleCommitStmt {
+                completion_type: raw.completion_type,
+            }),
+            0,
+            resolve_ctx,
+        )
+    }
+
+    /// Constructs a [`Simple`] plan from an `ast::RollbackStmt`.
+    // glue: constructor of plannercore.Simple for RollbackStmt
+    pub fn from_rollback(
+        ctx: &PlanCtx<'_>,
+        raw: &RollbackStmt,
+        resolve_ctx: Option<ContextRef>,
+    ) -> Simple {
+        Self::from_stmt(
+            ctx,
+            SimpleStmt::Rollback(SimpleRollbackStmt {
+                completion_type: raw.completion_type,
+                savepoint_name: raw.savepoint_name.clone(),
+            }),
+            0,
+            resolve_ctx,
+        )
     }
 
     /// Constructs a [`Simple`] plan from an `ast::SetSessionStatesStmt`.
