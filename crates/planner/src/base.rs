@@ -270,6 +270,19 @@ pub trait LogicalPlan: Any + Send {
         logicalop::base_logical_plan::prune_columns(self, ctx, this, parent_used_cols, opt)
     }
 
+    /// `BuildKeyInfo`: builds unique/not-null key info and `maxOneRow` on this node.
+    /// Returns `Err` on `N0` synchronous SIEVE cache miss (`ErrLatestTableNotResident`) or
+    /// metadata / boundary errors from `DataSource::build_key_info` (`L2`).
+    // glue: dispatch (Go BaseLogicalPlan.BuildKeyInfo / LogicalSchemaProducer.BuildKeyInfo)
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
+        if self.schema_producer().is_some() {
+            logicalop::logical_schema_producer::build_key_info(self, &mut ctx.arena);
+        } else {
+            logicalop::base_logical_plan::build_key_info(self, &ctx.arena);
+        }
+        Ok(())
+    }
+
     /// `PushDownTopN`: `top_n` is a `LogicalTopN` in the arena (Go's `nil` is `None`);
     /// returns the new root. An `Err` is a boundary stub (Go returns no error).
     // glue: dispatch (Go BaseLogicalPlan.PushDownTopN)
@@ -492,6 +505,11 @@ crate::logical_dispatch!(
     /// `p.ConvertOuterToInnerJoin(predicates)` on a node in the arena.
     // glue: N1 (interface dispatch)
     pub fn convert_outer_to_inner_join(predicates: Vec<ExprRef>) -> Result<PlanId, Error>
+);
+crate::logical_dispatch!(
+    /// `p.BuildKeyInfo(selfSchema, childSchema)` on a node in the arena.
+    // glue: N1 (interface dispatch)
+    pub fn build_key_info() -> Result<(), Error>
 );
 
 /// `LogicalOptRule` (`base.LogicalOptRule`): a logical optimizing rule, which contains

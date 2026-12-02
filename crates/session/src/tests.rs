@@ -775,12 +775,13 @@ fn every_fallback_point_restores_the_session() {
         }),
         ("after Compile (planner boundary stub)", |s| {
             // `SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 10` now runs end-to-end on the
-            // new stack (D12.1 Part 2A TableReader); use an aggregate query that stops in
-            // logical optimization (D09.13 BuildKeySolver) before any executor opens.
+            // new stack (D12.1 Part 2A TableReader); use an aggregate query that passes
+            // logical optimization (D09.13 BuildKeySolver + D09.9 Part 1) and stops at
+            // physical aggregation enumeration (D10.3) before any executor opens.
             let sql = "SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10";
             let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-            assert_eq!(blocked(&e), Some("D09.13"), "{e:?}");
-            "D09.13"
+            assert_eq!(blocked(&e), Some("D10.3"), "{e:?}");
+            "D10.3"
         }),
         ("after Compile (join boundary stub)", |s| {
             // A join is built on the new stack (the join builder, D09.3 part A) and stops at

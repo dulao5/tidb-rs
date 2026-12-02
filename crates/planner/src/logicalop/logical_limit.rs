@@ -97,6 +97,12 @@ pub fn limit_hash_code_boundary() -> Error {
 impl LogicalPlan for LogicalLimit {
     crate::logical_plan_boilerplate!(Limit, producer);
 
+    // glue: dispatch to LogicalLimit::build_key_info
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
+        LogicalLimit::build_key_info(self, &mut ctx.arena);
+        Ok(())
+    }
+
     /// DeriveStats implements base.LogicalPlan.<11th> interface.
     // go: LogicalLimit.DeriveStats L1
     fn derive_stats(

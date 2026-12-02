@@ -453,9 +453,82 @@ impl LogicalPlan for DataSource {
         }
         cor_cols
     }
+
+    /// BuildKeyInfo implements base.LogicalPlan.<4th> interface.
+    ///
+    /// L2: propagates `N0` synchronous SIEVE cache miss (`ErrLatestTableNotResident`),
+    /// incompatible-metadata (`1105`), and `blocked-by:*` errors from `get_latest_index_info`
+    /// so `tidb-session` can asynchronously warm the table and retry planning; falls back to
+    /// `Ok(())` on `domain not found for ctx` (mock/govec contexts), matching Go's `if err != nil { return }`.
+    // go: DataSource.BuildKeyInfo L2 (M-PLAN; propagates ErrLatestTableNotResident / incompatible-metadata / blocked-by errors from get_latest_index_info)
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
+        self.schema_mut(&mut ctx.arena).keys.clear();
+        let check = (ctx.vars.is_isolation("READ-COMMITTED") || self.is_for_update_read)
+            && ctx.vars.connection_id > 0;
+        let mut latest_indexes = None;
+        let mut changed = false;
+        if check {
+            match crate::util::domainmisc::get_latest_index_info(
+                ctx.domain_accessor.as_deref(),
+                self.table_info.id,
+                0,
+            ) {
+                Ok((indexes, ch)) => {
+                    latest_indexes = indexes;
+                    changed = ch;
+                }
+                Err(err)
+                    if crate::util::domainmisc::is_latest_table_not_resident(&err).is_some()
+                        || tidb_base::blocked::blocked_by(&err).is_some()
+                        || tidb_base::incompatible_metadata::is_incompatible_metadata(&err) =>
+                {
+                    return Err(err);
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+        let table_info = Arc::clone(&self.table_info);
+        let columns = self.columns.clone();
+        let is_for_update_read = self.is_for_update_read;
+        let self_schema = self.schema_mut(&mut ctx.arena);
+        for index in table_info.indices.iter().flatten() {
+            if is_for_update_read && changed {
+                let Some(latest_index) = latest_indexes.as_ref().and_then(|m| m.get(&index.id))
+                else {
+                    continue;
+                };
+                if latest_index.state != tidb_model::StatePublic {
+                    continue;
+                }
+            } else if index.state != tidb_model::StatePublic {
+                continue;
+            }
+            let (unique_key, new_key) =
+                crate::core::rule::util::build_key_info_misc::check_index_can_be_key(
+                    index,
+                    &columns,
+                    self_schema,
+                );
+            if let Some(new_key) = new_key {
+                self_schema.keys.push(new_key);
+            } else if let Some(unique_key) = unique_key {
+                self_schema.unique_keys.push(unique_key);
+            }
+        }
+        if table_info.pk_is_handle {
+            for (i, col) in columns.iter().enumerate() {
+                if has_pri_key_flag(col.get_flag()) {
+                    self_schema
+                        .keys
+                        .push(vec![Arc::clone(&self_schema.columns[i])]);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-// glue: stub of DataSource.BuildKeyInfo, blocked-by:D09.13 (rule/util CheckIndexCanBeKey and domainmisc.GetLatestIndexInfo come with the key-info rule, VS1-24)
 // glue: stub of DataSource.ExtractFD, blocked-by:D09.14 (pkg/planner/funcdep is not ported)
 // glue: stub of DataSource.CheckPartialIndexByFilters, blocked-by:D10.2 (partial indexes: partidx and ParseSimpleExpr)
 /// The boundary of the DataSource functions stubbed above (key info, FDs, partial indexes,
