@@ -27,9 +27,6 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     if sel.after_set_operator.is_some() {
         return Err("set operation");
     }
-    if sel.distinct || sel.select_stmt_opts.distinct {
-        return Err("DISTINCT");
-    }
     if let Some(g) = &sel.group_by
         && g.rollup
     {
