@@ -18,6 +18,7 @@
 - 运行时控制与控制面隔离：[specs/exceptions/N3-A1-concurrency-memory/runtime-control.md](../exceptions/N3-A1-concurrency-memory/runtime-control.md)
 - 集群成员、Schema 同步、Lease 与只读事务：[specs/exceptions/N11-cluster-readts/spec.md](../exceptions/N11-cluster-readts/spec.md)
 - 流量接入四种模式：[docs/adr/0009-traffic-entry.md](../../docs/adr/0009-traffic-entry.md)
+- TiProxy 影子读实施简报（2026-12-01 `#609 Q2 / #612` 前移 `tidb_session_token` 与 `SET SESSION_STATES`）：[specs/tiproxy-shadow-reads/brief.md](../tiproxy-shadow-reads/brief.md)
 - 协议与方言分层：[docs/adr/0010-protocol-dialect-layering.md](../../docs/adr/0010-protocol-dialect-layering.md)
 
 ### 0.2 已确认前提（不再重复请示）
@@ -64,21 +65,21 @@
   - `D03.2`（HTTP status 服务、handler 与 gRPC 服务）：**133** 个函数，分布于 12 个 Go 文件（`handler/extractorhandler/extractor.go` 6、`handler/optimizor/{optimize_trace.go(2), plan_replayer.go(8), statistics_handler.go(8)}`、`handler/{tikv_handler.go(11), util.go(3)}`、`handler/tikvhandler/tikv_handler.go` 63、`handler/ttlhandler/ttl.go` 2、`handler/upgrade_handler.go` 5、`http_handler.go` 3、`http_status.go` 15、`rpc_server.go` 7），属 D03.2 范围。
   - `X`（测试基础设施）：**96** 个函数，分布于 4 个 Go 文件（`internal/testserverclient/server_client.go` 69、`internal/testutil/testutil.go` 9、`mock_conn.go` 10、`tests/servertestkit/testkit.go` 8）。
   - 3 个零函数声明的纯类型/接口/错误文件：`pkg/server/driver.go`（83 行，接口定义在 Part 2a 移植为 Rust traits）、`pkg/server/err/error.go`（51 行，错误定义已在 `tidb-base` 或随 Part 2a 补齐常量包装）、`pkg/server/internal/handshake/handshake.go`（27 行，`Response41` 结构体随 Part 2b `parse.rs` 移植）。
-- **第 1 部分 `VS1-16` 盘点**：`specs/VS1-vertical-slice/functions.tsv` 中 `D03.1` 共 **96** 项，其中 **45** 项已移植（无桩），其余 **51** 项标记 `not_ported`：**45** 项将在 Part 2a–2d 移植（其中 32 项常规 Part 2 连接/语句函数 + 13 项 `D12.12` 游标函数），**2** 项受 **D03.1-D4** 支配（`EncodeSessionStates`/`DecodeSessionStates`），**3** 项永久不移植（`CorsHandler.ServeHTTP`、`NewCorsHandler`、`NewTestConfig`），另 **1** 项 `SetPreparedStmt` 为 `R19/R20` 永久豁免（`45 + 2 + 3 + 1 == 51`；若 **D03.1-D4** 选 (b) 则为 `47 + 3 + 1 == 51`）。
+- **第 1 部分 `VS1-16` 盘点**：`specs/VS1-vertical-slice/functions.tsv` 中 `D03.1` 共 **96** 项，其中 **45** 项已移植（无桩），其余 **51** 项标记 `not_ported`：**45** 项将在 Part 2a–2d 移植（其中 32 项常规 Part 2 连接/语句函数 + 13 项 `D12.12` 游标函数），**2** 项受 **D03.1-D4** 支配（2026-11-29 曾按 `D03.1-D4(a)` 推迟；**2026-12-01 经 `#609 Q2 / #612` 修订明确单一归属**：`TiDBContext.DecodeSessionStates` 前移至 **[TiProxy 影子读切片](../tiproxy-shadow-reads/brief.md)** 唯一认领交付，`TiDBContext.EncodeSessionStates` 继续唯一归属 **`D12.12`** 随 `SHOW SESSION_STATES` 交付；D03.1 Part 2a–2g 独立收敛口径仍维持 `254/301`），**3** 项永久不移植（`CorsHandler.ServeHTTP`、`NewCorsHandler`、`NewTestConfig`），另 **1** 项 `SetPreparedStmt` 为 `R19/R20` 永久豁免（`45 + 1 [影子读切片] + 1 [D12.12] + 3 + 1 == 51`）。
 - **现存 `crates/server` `converge.py` 清理项**（当前 `converge.py --block D03.1 crates/server/src/*.rs` 报告 `matched 53/301, missing 127, extra 5`）：
   1. `crates/server/src/session_mgr.rs:253` 错写为 `// go: server.killQuery L2`（Go `server.go:963` 为包级函数 `killQuery`），Part 2a 修正后已匹配基数由 **53 → 54**；
   2. `crates/server/src/session_mgr.rs:343` 在 `//! go-file: pkg/server/server.go` 下标注 `// go: SimpleExec.killRemoteConn L2`（属于胶水接口而非 `server.go` 函数），改标 `// glue:`；
   3. `crates/server/src/session_mgr.rs` 中 14 个胶水方法（`install_finish_cancel` 至 `client_count`）缺失 `// glue:` 标注，Part 2a 补齐；
   4. `crates/server/src/conn_id.rs` 属于 **`D00.3`**（`pkg/util/globalconn/{globalconn,pool}.go`），存在 3 处类型名注释与 7 个 `LocalPool32`/`AutoIncPool64` 方法未标注，应随 `D00.3` 或 Part 2a 一并规范（并在运行 `converge.py --block D03.1` 时与 `pkg/server` 文件区分）。
 
-下表给出 **`D03.1` 全部 301 个函数的严格闭集划分**（满足 **`A + C + D == 301`**，零遗漏、零重复；在 **D03.1-D4** 推荐方案 (a) 下，Phase 3 `converge.py` 完成目标为 **`254 / 301`**，其余 **47** 个逐类逐项登记豁免/归属）：
+下表给出 **`D03.1` 全部 301 个函数的严格闭集划分**（满足 **`A + C + D == 301`**，零遗漏、零重复；维持 2026-11-29 **D03.1-D4(a)** Phase 3 `converge.py` 基准目标 **`254 / 301`**，其余 **47** 个逐类逐项登记豁免/归属；其中 `TiDBContext.DecodeSessionStates` 作为 [TiProxy 影子读切片](../tiproxy-shadow-reads/brief.md) 独立增量合入，`TiDBContext.EncodeSessionStates` 归属 `D12.12`，见表后注释）：
 
 | Go 文件（`pkg/server/...`） | 总计 | `A`（已匹配） | `C`（Part 2a–2f 待移植） | `D`（不移植/他块/延期） | `C` 分阶段分配与 `D` 精确处置明细 |
 |---|--:|--:|--:|--:|---|
 | `conn.go` | 79 | 5 | 62 | 12 | `C`: **2a**(18)、**2b**(17)、**2c**(23)、**2d**(1: `writeChunksWithFetchSize`)、**2e**(3: `compressionStats.*`, `init`)<br>`D`: **10 写路径(`X`)**（`writeReq`, `getDataFromPath`, `handleLoadStats`, `handlePlanReplayerLoad`, `handlePlanReplayerDump`, `preprocessLoadDataLocal`, `postprocessLoadDataLocal`, `handleFileTransInConn`, `prefetchPointPlanKeys`, `setResourceGroupTaggerForMultiStmtPrefetch`）；**1 `#448`**（`clientConn.audit`）；**1 `N9`**（`getLastStmtInConn.PProfLabel`） |
 | `conn_stmt.go` | 15 | 0 | 15 | 0 | `C`: **2c**(1: `handleSetOption`)、**2d**(14: 其余全部预处理/游标方法) |
 | `conn_stmt_params.go` | 1 | 1 | 0 | 0 | Part 1 已移植（`parseBinaryParams`） |
-| `driver_tidb.go` | 30 | 0 | 27 | 3 | `C`: **2a**(7: `NewTiDBDriver`, `OpenCtx`, `GetWarnings`, `WarningCount`, `ExecuteStmt`, `Close`, `GetStmtStats`)、**2c**(1: `FieldList`)、**2d**(19: `TiDBStatement.*` 全部 17 项 + `GetStatement`, `Prepare`)<br>`D`: **1 只读(`D04.1 §6`)**（`checkSandBoxMode`）；**2 推迟至 D03.1-D4 / `D12.12`**（`EncodeSessionStates`, `DecodeSessionStates`） |
+| `driver_tidb.go` | 30 | 0 | 27 | 3 | `C`: **2a**(7: `NewTiDBDriver`, `OpenCtx`, `GetWarnings`, `WarningCount`, `ExecuteStmt`, `Close`, `GetStmtStats`)、**2c**(1: `FieldList`)、**2d**(19: `TiDBStatement.*` 全部 17 项 + `GetStatement`, `Prepare`)<br>`D`: **1 只读(`D04.1 §6`)**（`checkSandBoxMode`）；**1 唯一前移至 [TiProxy 影子读切片](../tiproxy-shadow-reads/brief.md)**（`DecodeSessionStates`）；**1 唯一归属 `D12.12`**（`EncodeSessionStates`，配套 `SHOW SESSION_STATES`） |
 | `extension.go` | 21 | 0 | 0 | 21 | `D`: **21 延期(`X` / `#448`)**（Go `pkg/extension` 在 tracker 中整包为 `X`，仅在调用点留 `TODO(audit-plugin #448)`） |
 | `extract.go` | 1 | 0 | 0 | 1 | `D`: **1 误归属(`D03.2`)**（`Server.newExtractServeHandler` 属 HTTP 状态服务） |
 | `internal/column/column.go` | 9 | 9 | 0 | 0 | Part 1 已全量移植 |
@@ -97,13 +98,14 @@
 | `user_connections.go` | 4 | 0 | 4 | 0 | `C`: **2f**(4: 用户连接数配额计算与增减) |
 | **合计（20 个文件）** | **301** | **53** | **201** | **47** | **Part 2a=43, 2b=27, 2c=30, 2d=47, 2e=12, 2f=42；`53 + 201 + 47 = 301`** |
 
-> 注：若负责人在 **D03.1-D4** 选 (b)（本块提前移植 `tidb_session_token` 与 `SESSION_STATES` prepared statement 序列化），则 `driver_tidb.go` 的 `EncodeSessionStates`/`DecodeSessionStates`（2 个）从 `D` 转入 `C`（Part 2b/2d），最终 `converge.py` 目标变为 **`256 / 301`**（`D = 45`）。
+> 注：**2026-12-01 修订（`#609 Q2 / #612`）与闭集归属收口**：负责人已拍板将 `tidb_session_token` 与 `SET SESSION_STATES`（`TiDBContext.DecodeSessionStates`）从原 **D03.1-D4(a)** 无限期推迟改为**前移至 [TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md) 独立切片提前交付**；**两函数的唯一所有权明确封闭如下**：`TiDBContext.DecodeSessionStates` 唯一归属 TiProxy 影子读切片，`TiDBContext.EncodeSessionStates` 继续唯一归属 **`D12.12`**（随 `SHOW SESSION_STATES` 与 `ADR 0009` 模式 4 迁出需求交付）。为避免打断 `D03.1` Parts 2a–2g 现有跟踪台账，`D03.1` 自身 `converge.py` 基线目标仍维持 **`254 / 301`**（`D = 47` 归零后为 `254 / 254`），`DecodeSessionStates` 与 `EncodeSessionStates` 各自在所属切片/块中单独核销。
 >
 > **47 项闭集外函数在 `tidb-rs-tracker` 的精确处置清单（Part 2f/2g 同步提交，使 `converge.py --block D03.1` 归零并通过 `254/254`）**：
 > - **误归属重划至 `D03.2`（6 项）**：在 `func_blocks.tsv` 中将 `extract.go::Server.newExtractServeHandler`（1）、`internal/util/util.go::{NewCorsHandler, CorsHandler.ServeHTTP}`（2，在 `D03.2` 下延续既有永久豁免）、`server.go::{Server.initHTTPListener, Server.GetStatusServerAddr, Server.StatusListenerAddr}`（3）从 `D03.1` 改划至 `D03.2`；
 > - **重划至 `X`（34 项）**：在 `func_blocks.tsv` 中将 `extension.go` 全 **21** 项（或于 `#448` 豁免表中登记）、`conn.go` **10** 项写路径传输函数（`writeReq`、`getDataFromPath`、`handleLoadStats`、`handlePlanReplayer{Load,Dump}`、`{pre,post}processLoadDataLocal`、`handleFileTransInConn`、`prefetchPointPlanKeys`、`setResourceGroupTaggerForMultiStmtPrefetch`），以及 **3** 项测试函数（`NewTestConfig`、`NewTestServer`、`InternalSessionExists`）由 `D03.1` 改划为 `X`；
 > - **在 tracker 正式登记块内豁免（5 项）**：`conn.go::clientConn.audit` 与 `server.go::Server.checkAuditPlugin`（**2**，`#448` 审计插件暂不排期）、`conn.go::getLastStmtInConn.PProfLabel`（**1**，`N9` `R11`）、`internal/resultset/resultset.go::tidbResultSet.SetPreparedStmt`（**1**，`R19`/`R20`）、`driver_tidb.go::TiDBContext.checkSandBoxMode`（**1**，`D04.1 §6` 只读节点不支持沙盒模式）；
-> - **重划至 `D12.12`（2 项，按 `D03.1-D4(a)`）**：将 `driver_tidb.go::{TiDBContext.EncodeSessionStates, TiDBContext.DecodeSessionStates}` 由 `D03.1` 改划至 `D12.12`（`SHOW/SET SESSION_STATES`）。
+> - **重划至 TiProxy 影子读切片（1 项）**：将 `driver_tidb.go::TiDBContext.DecodeSessionStates` 由 `D03.1` 改划至 **`tiproxy-shadow-reads`**（[TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md)），在该切片完成交付并核销；
+> - **重划至 `D12.12`（1 项）**：将 `driver_tidb.go::TiDBContext.EncodeSessionStates` 由 `D03.1` 改划至 **`D12.12`**，随 `SHOW SESSION_STATES`（`ADR 0009` 模式 4 迁出）交付并核销。
 
 ---
 
@@ -236,7 +238,7 @@
      - **`mysql_native_password`**、**`caching_sha2_password`**（`#534`）与 **`tidb_sm3_password`**：`auth_sm3`（`conn.go:759-782`，`AuthMoreData [0x01, 0x04]`、`bytes.Trim("\x00")`、失败记 `ERROR "authSM3 packet {write,flush,read} failed"` `[conn] [error]`）与 Go `check_hashing_password`（`$A$...` SM3 crypt 校验）。**`caching_sha2_password` 与 `tidb_sm3_password` 非空密码通道由 **D03.1-D2(a)** 统一裁定**（推荐统一允许 TLS 或 Unix socket，拒绝明文 TCP `1045`）；
      - **`tidb_auth_token`（严格对齐 `jwx v2.0.21` 与本地文件加载）**：**仅从本地文件路径 `security.auth-token-jwks` 读取 JWKS**（`tidb_auth_token.go:43-49,60-80`；启动失败记 `server.go:380` `ERROR "Fail to load JWKS from the path"` `[jwks]`，刷新间隔解析失败记 `server.go:374` `ERROR "Fail to parse security.auth-token-refresh-interval. Use default value"`，周期重载失败记 `ERROR "Fail to load JWKS"` `[path] [interval]`；**无 HTTP/HTTPS 拉取**），由 **`ControlRuntime`** 定时刷新并在验签失败时触发 `checkSigWithRetry(tokenString, 1)` 本地重读重试；JWS 验签按 `jwx v2.0.21` `WithKeySet` 语义依 JWT header `kid` 与 `alg` 匹配密钥并采用 `Cargo.lock` 已有的 **`ring`（`0.17.14`）+ `base64` + `serde_json`** 完整支持 **`RS256/384/512`、`PS256/384/512`、`ES256/384`、`EdDSA`（`OKP`/Ed25519）与 `HS256/384/512`（`oct` 对称密钥）**，并校验 `sub`/`email`/`iat`/`exp`/`iss` claims；**`ring` 不支持 `ES512`（P-521）**，对此 fail-closed 拒签，该取舍由 **D03.1-D2(c)** 确认；`check_auth_plugin` 按 Go `conn.go:943-945` 将客户端侧插件切为 `mysql_clear_password`；
      - **`auth_socket`**：Unix domain socket 上基于 `SO_PEERCRED` 读取 `socket_cred_uid` 解析 OS 用户名比对（非 Unix socket 时 `check_auth_plugin` `conn.go:901-903` 优先拒绝为 `1045`，同时在 `open_session_and_do_auth` 保留 `conn.go:839-841` 的 **`1698` `ErrAccessDeniedNoPassword`** 防御分支以逐行对齐 Go）；
-     - **`tidb_session_token` & LDAP**：`tidb_session_token` 按 **D03.1-D4** 处置；`authentication_ldap_simple` / `authentication_ldap_sasl` 按 **D03.1-D2(b)** 处置；
+     - **`tidb_session_token` & LDAP**：`tidb_session_token` 按 **D03.1-D4** 处置（2026-12-01 经 `#609 Q2 / #612` 修订前移至 [TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md)，并经 2026-12-02 S2 裁定：当配置 `session-token-signing-cert` 时在 `tidb-privilege` 开放仅公钥验签，支持 RSA / Ed25519 / 标准曲线哈希 ECDSA [P-521 按 `R40` 处理，且 `Go's ECDSA token format is not replicated; reason shared privately`]，未配置签名证书时维持 fail-closed `1045`）；`authentication_ldap_simple` / `authentication_ldap_sasl` 按 **D03.1-D2(b)** 处置；
      - **处理 Lucky 的 `#538` 2 项 follow-up**：
        1. `Account_locked = 'Y'` 返回 `3118` 前，先绑定 `let msg = format!("Access denied for authUser '{auth_user}'@'{auth_host}'. Account is locked.");` 再调用 `tidb_base::log_info!(&msg);`（符合 Rule B，且修正旧版 `mysql-protocol` 使用 `resp.user/host` 的问题，严格使用匹配到的 `auth_user`/`auth_host`）；
        2. `PasswordExpireStatus::InvalidConfig` 保持 `D04.1 §6.2 #8` 已核准（2026-11-28）的 fail-closed **`1045`**（不再修改该已决错误码），仅将检查时机从 `authenticate_user_record_at` 提前过滤调至密码校验与 `Account_locked`（`3118`）之后。
@@ -361,7 +363,7 @@
      - `tidb-sql`（`crates/sql/{Cargo.toml,src/{ir,plan,ranges,types}.rs,tests/plan.rs}` 主动使用的 `{ColumnDef, ColumnType, SqlError, Value}`）。
    - 删除整个 `crates/mysql-protocol/` 目录；
    - 从根 `Cargo.toml` `members` / `[workspace.dependencies]` 与 `layers.toml` `[legacy]` 表中删除 `tidb-mysql-protocol`；
-   - 同步向 `tidb-rs-tracker` 提交 §1.2 所列 **47 项闭集外函数**的 `func_blocks.tsv` 重划与豁免登记（6 `D03.2` + 34 `X` + 5 豁免 + 2 `D12.12`），确认 `scripts/check_layers.py`、全套 CI 脚本与 `converge.py --block D03.1` 达到 **100%（`254/254`）通过**。
+   - 同步向 `tidb-rs-tracker` 提交 §1.2 所列 **47 项闭集外函数**的 `func_blocks.tsv` 重划与豁免登记（6 `D03.2` + 34 `X` + 5 豁免 + 1 `D12.12` [`EncodeSessionStates`] + 1 `tiproxy-shadow-reads` [`DecodeSessionStates`]），确认 `scripts/check_layers.py`、全套 CI 脚本与 `converge.py --block D03.1` 达到 **100%（`254/254`）通过**。
 
 ---
 
@@ -521,7 +523,7 @@
 | 5 | 密码过期沙盒模式与 `InvalidConfig` | `disconnect_on_expired_password = OFF` 时进入沙盒；`default_password_lifetime` 不可解析返 `1105` | 只读节点**不支持沙盒模式**（固定 `1862`）；`InvalidConfig` 保持 `D04.1 §6.2 #8` 已核准 fail-closed `1045`（调至密码与锁之后） | `D04.1 §6.2 #8`、`#538` |
 | 6 | 失败登录锁定 `FAILED_LOGIN_ATTEMPTS` | 写事务持久化更新 `mysql.user.User_attributes` | 只读节点不可写 `mysql.user`，保持 `D04.1` fail-closed `1045` | **D03.1-D1(a)** 已决（`zhigang-du` 2026-11-29） |
 | 7 | LDAP、`LOAD DATA LOCAL`、`PLAN REPLAYER`、`LOAD STATS` | 全功能支持（注：`COM_SHUTDOWN` 已决 `D03.1-D6(a)` 照 Go 校验 `ShutdownPriv` 后触发本节点优雅停机，无差异） | LDAP 延后保持 fail-closed `1045`；写类语句拒为 `1290`/`1836`/`1792`/`1235` | **D03.1-D2(b)** / **D03.1-D6(a)** 已决（`zhigang-du` 2026-11-29） |
-| 8 | `tidb_session_token` 与会话状态迁移（`Encode/DecodeSessionStates`） | 随时开放 | 暂保持 fail-closed 并延期至 `ADR 0009 Mode 1/4` + `D12.12` 一并开放 | **D03.1-D4(a)** 已决（`zhigang-du` 2026-11-29）、`ADR 0009` D8 |
+| 8 | `tidb_session_token` 与会话状态迁移（`Encode/DecodeSessionStates`） | 随时开放 | 未配置 `session-token-signing-cert` 时保持 fail-closed `1045`；**2026-12-01 `#609 Q2 / #612` 修订**：配置签名证书后在 [TiProxy 影子读切片](../tiproxy-shadow-reads/brief.md) 唯一交付 `tidb_session_token` 公钥验签（支持 RSA / Ed25519 / 标准曲线哈希 ECDSA，且 `Go's ECDSA token format is not replicated; reason shared privately`）与 `SET SESSION_STATES`（`TiDBContext.DecodeSessionStates`）；`TiDBContext.EncodeSessionStates` 唯一归属 **`D12.12`**，随 `SHOW SESSION_STATES` 与模式 4 迁出需求交付 | **D03.1-D4(a)**（`zhigang-du` 2026-11-29），**2026-12-01 `#609 Q2 / #612` 修订前移** & 2026-12-02 S2 裁定 |
 | 9 | `auto-tls` 自签私钥算法与 `security.rsa-key-size` | 使用 RSA-4096（受 `security.rsa-key-size` 控制） | `--auto-tls` 默认改为与 Go 一致的 `false`（`#473`）；开启时使用 ECDSA P-256（沿用 `rcgen` + `ring`，不新引入 `rsa` 依赖），**`security.rsa-key-size`（默认 4096）被忽略** | **`R41`**（**D03.1-D3(a)** 已决，`zhigang-du` 2026-11-29） |
 | 10 | `pprof` SQL 标签、审计插件、扩展框架、`--new-stack` `blocked` 错误 | Go `runtime/pprof` 标签、审计插件即时生效 | `pprof` 归 `N9`（`R11`）；审计与 `extension.go` 暂以 `TODO(audit-plugin #448)` 保留；`blocked` 桩错保留 `1235` | `R11` / `#448` / 宪章第五条 |
 | 11 | 畸形二进制包 / `NotFixedDec` panic 表现 | Go 运行时越界或空指针解引用触发 `Run()` 恢复并报 `1105` | 维持 Part 1 §4.4 约定，在相同输入点主动 panic 并被 `clientConn.Run` 统一恢复为 `1105` 关连接 | Part 1 §4.4 / `panic_recover.rs` |
@@ -543,7 +545,7 @@
 | **D03.1-D1** | **只读节点上配置了 `FAILED_LOGIN_ATTEMPTS` / `PASSWORD_LOCK_TIME` 的账号处理**（§9.1(a)/(c)） | **已决：选 (a)** — 保持 `D04.1 §6.2 #8` fail-closed 策略，配置了失败锁定策略的账号在只读节点一律拒为 `1045`。 | 无写权限下避免防爆破失效；保持 fail-closed `1045`。 |
 | **D03.1-D2** | **认证插件统一通道边界、LDAP 归属与 `tidb_auth_token` 算法边界**（§9.1(a)/(c)/(d)） | **已决：2a 选 (a)、2b 选 (a)、2c 选 (a)**。<br>• `2a`：`caching_sha2_password` 与 `tidb_sm3_password` 非空密码通道统一允许 **TLS 或 Unix socket**，拒绝明文 TCP（`1045`）；<br>• `2b`：`authentication_ldap_simple` / `sasl` 延后，保持 fail-closed `1045` 且不引 LDAP 依赖；<br>• `2c`：`tidb_auth_token` 使用 `ring` 覆盖 `RS*`/`PS*`/`ES256`/`ES384`/`EdDSA`/`HS*`，`ES512`（P-521）fail-closed 拒绝。 | 已登记 **`R39`**（`2a`，Part 2b 同步更新 `D04.1 §6.2 #8` 对 Unix socket 的例外）与 **`R40`**（`2c`）。 |
 | **D03.1-D3** | **`--auto-tls` 默认开关、自签证书算法与 TLS 1.2 密码套件集合**（`#473`，§9.1(a)/(d)） | **已决：3a 选 (a)、3b 选 (a)**。<br>• `3a`：`--auto-tls` 默认值改为与 Go 一致的 **`false`**（解决 `#473`），自签证书沿用 `rcgen` ECDSA P-256（忽略 `security.rsa-key-size`，不引 `rsa` 依赖）；<br>• `3b`：永久接受 `rustls` TLS 1.2 仅支持 AEAD + ECDHE 套件（不含 AES-CBC / static-RSA）。 | 已登记 **`R41`**（`3a`）与 **`R38`**（`3b`），落地时同步更新 `docs/compatibility.md`。 |
-| **D03.1-D4** | **`tidb_session_token` 与 `EncodeSessionStates` / `DecodeSessionStates` 时机**（§9.1(c)） | **已决：选 (a)** — 保持 `tidb_session_token` fail-closed（`1045`），2 个 `SessionStates` 函数推迟至 `ADR 0009 Mode 1/4` + `D12.12` 一并启用。 | D03.1 `converge` 目标锁定为 `254/301`（收口 `254/254`）。 |
+| **D03.1-D4** | **`tidb_session_token` 与 `EncodeSessionStates` / `DecodeSessionStates` 时机**（§9.1(c)） | **2026-11-29 原决选 (a)**（曾推迟至 `ADR 0009 Mode 1/4` + `D12.12`）；<br>**2026-12-01 修订（`#609 Q2 / #612`）**：`tidb_session_token` 验签（含 2026-12-02 S2 裁定）与 `SET SESSION_STATES`（`TiDBContext.DecodeSessionStates`）**前移并唯一归属 [TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md) 独立切片交付**（配置 `session-token-signing-cert` 时启用，未配置仍 fail-closed `1045`）；`TiDBContext.EncodeSessionStates`（`SHOW SESSION_STATES`）继续**唯一归属 `D12.12`** 随模式 4 迁出交付。 | D03.1 Part 2a–2g 原 `converge` 基线目标仍维持 `254/301`（收口 `254/254`）；`DecodeSessionStates` 在影子读切片核销，`EncodeSessionStates` 在 `D12.12` 核销。 |
 | **D03.1-D5** | **Part 2e 协议压缩 Zstd / Zlib 外部依赖选型**（§9.1(d)） | **已决：选 (a)** — 批准 Part 2e 引入 `zstd` 依赖，完整交付 `zlib` + `zstd` 压缩对齐 Go v8.5.8；并采用带 CPU 加速后端的 `zstd` 与 `zlib-ng`（如 `flate2` 的 `zlib-ng` feature，C FFI 隔离在独立小适配器模块内）。 | Part 2e 同时开启 `ClientCompress` 与 `ClientZstdCompressionAlgorithm`。 |
 | **D03.1-D6** | **`COM_SHUTDOWN` / `SHUTDOWN` 在只读节点上的行为**（§9.1(a)/(c)） | **已决：选 (a)** — 按 Go v8.5.8 校验 `ShutdownPriv` 权限后触发当前只读节点的本地优雅停机流程（仅停止本节点）。 | 与 Go 行为 100% 一致，无额外差异。 |
 
