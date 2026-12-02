@@ -868,6 +868,11 @@ pub fn get_prepared_stmt(
 /// `prepStmt.(*PlanCacheStmt)`: the session keeps its statements as `Any`.
 // glue: Go type assertion (an error instead of a panic, see get_prepared_stmt)
 fn as_plan_cache_stmt(prep_stmt: Arc<dyn Any + Send + Sync>) -> Result<PlanCacheStmtRef, Error> {
+    if let Some(tombstone) =
+        prep_stmt.downcast_ref::<tidb_sessionctx::sessionstates::TombstonePreparedStmt>()
+    {
+        return Err(tombstone.deferred_err.clone());
+    }
     prep_stmt
         .downcast::<parking_lot::Mutex<PlanCacheStmt>>()
         .map_err(|_| tidb_base::errors::new("invalid PlanCacheStmt type".to_owned()))

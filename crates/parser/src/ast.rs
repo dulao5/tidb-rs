@@ -832,6 +832,8 @@ pub enum Stmt {
     Rollback(Box<RollbackStmt>),
     Use(Box<UseStmt>),
     Set(Box<SetStmt>),
+    /// `SetSessionStatesStmt` (`SET SESSION_STATES '<json>'`).
+    SetSessionStates(Box<SetSessionStatesStmt>),
     Show(Box<ShowStmt>),
     /// `ExecuteStmt` (EXECUTE of a prepared statement).
     Execute(Box<ExecuteStmt>),
@@ -859,6 +861,13 @@ pub struct KillStmt {
     pub connection_id: u64,
     pub tidb_extension: bool,
     pub expr: Option<Expr>,
+}
+
+/// `ast.SetSessionStatesStmt` (`SET SESSION_STATES '<json>'`).
+// go: ast.SetSessionStatesStmt L1
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetSessionStatesStmt {
+    pub session_states: String,
 }
 
 /// `ast.BeginStmt`.

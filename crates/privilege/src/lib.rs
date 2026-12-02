@@ -17,6 +17,7 @@ use tidb_parser::auth::{RoleIdentity, UserIdentity};
 pub mod auth_crypto;
 pub mod cache;
 pub mod privileges;
+pub mod session_token;
 pub mod tidb_auth_token;
 
 pub use cache::{
@@ -26,6 +27,11 @@ pub use cache::{
 pub use privileges::{
     ErrAccessDenied, ErrAccountHasBeenLocked, ErrMustChangePasswordLogin, UserPrivileges,
     VerificationInfo,
+};
+pub use session_token::{
+    ErrCannotMigrateSession, GLOBAL_SESSION_TOKEN_CERT, LOAD_CERT_INTERVAL, OLD_CERT_VALID_TIME,
+    SessionToken, SessionTokenCertStore, TOKEN_LIFETIME, create_session_token, reload_signing_cert,
+    set_cert_path, set_key_path, validate_session_token,
 };
 pub use tidb_auth_token::{GLOBAL_JWKS, JwksImpl};
 

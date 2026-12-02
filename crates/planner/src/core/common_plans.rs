@@ -21,7 +21,7 @@ use tidb_expression::{Column, Schema, new_schema};
 use tidb_infoschema::metadef::InformationSchemaName;
 use tidb_infoschema::tables::find_primary_index;
 use tidb_model::TableCacheStatusDisable;
-use tidb_parser::ast::{self, KillStmt};
+use tidb_parser::ast::{self, KillStmt, SetSessionStatesStmt};
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_types::datum::Datum;
@@ -70,6 +70,7 @@ pub struct SimpleKillStmt {
 #[derive(Clone, Debug)]
 pub enum SimpleStmt {
     Kill(SimpleKillStmt),
+    SetSessionStates(String),
 }
 
 /// `plannercore.Simple`: non-relational utility statement plan (e.g. `KILL`).
@@ -106,6 +107,21 @@ impl Simple {
                 expr_func_name,
                 expr_invalid,
             }),
+            stale_txn_start_ts: 0,
+            is_from_remote: false,
+            is_refreshed: false,
+            resolve_ctx: None,
+        }
+    }
+
+    /// Constructs a [`Simple`] plan from an `ast::SetSessionStatesStmt`.
+    // glue: Go PlanBuilder.buildSimple / Simple constructor for SET SESSION_STATES
+    pub fn from_set_session_states(ctx: &PlanCtx<'_>, raw: &SetSessionStatesStmt) -> Simple {
+        Simple {
+            base: new_base_physical_plan(ctx, "Simple", 0),
+            schema: new_schema(Vec::new()),
+            output_names: NameSlice::new(),
+            stmt: SimpleStmt::SetSessionStates(raw.session_states.clone()),
             stale_txn_start_ts: 0,
             is_from_remote: false,
             is_refreshed: false,

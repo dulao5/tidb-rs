@@ -32,6 +32,7 @@ pub mod driver;
 pub mod driver_tidb;
 pub mod dump;
 pub mod err;
+pub mod http_status;
 pub mod metrics;
 pub mod packetio;
 pub mod params;

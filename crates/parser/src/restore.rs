@@ -770,6 +770,7 @@ impl Stmt {
                 }
                 Ok(())
             }
+            Stmt::SetSessionStates(s) => s.restore(out),
             Stmt::Show(s) => s.restore(out),
             Stmt::Execute(e) => e.restore(out),
             Stmt::Kill(k) => k.restore(out),
@@ -817,6 +818,15 @@ impl KillStmt {
             use std::fmt::Write;
             let _ = write!(out, " {}", self.connection_id);
         }
+        Ok(())
+    }
+}
+
+impl SetSessionStatesStmt {
+    // go: SetSessionStatesStmt.Restore L1
+    fn restore(&self, out: &mut String) -> R {
+        out.push_str("SET SESSION_STATES ");
+        string(out, &self.session_states);
         Ok(())
     }
 }
@@ -1939,5 +1949,44 @@ mod raw_restore_tests {
             raw,
             "(PARTITION BY t.AbC, _utf8mb4x'y, _utf8mb4a\\\\b ORDER BY b DESC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)"
         );
+    }
+
+    #[test]
+    fn parse_and_restore_set_session_states_matches_go() {
+        let sql = r#"SET SESSION_STATES '{"current-db":"sbtest","found-rows":3}'"#;
+        let out = parse(sql, &ParseOptions::default()).unwrap();
+        assert_eq!(out.stmts.len(), 1);
+        match &out.stmts[0] {
+            ast::Stmt::SetSessionStates(s) => {
+                assert_eq!(
+                    s.session_states,
+                    r#"{"current-db":"sbtest","found-rows":3}"#
+                );
+            }
+            other => panic!("expected SetSessionStates, got {other:?}"),
+        }
+        let mut restored = String::new();
+        out.stmts[0].restore(&mut restored).unwrap();
+        assert_eq!(restored, sql);
+
+        // Escaped quotes inside JSON payload (default backslash-escape mode).
+        let escaped = r#"SET SESSION_STATES '{"current-db":"a\'b"}'"#;
+        let out_esc = parse(escaped, &ParseOptions::default()).unwrap();
+        let ast::Stmt::SetSessionStates(s_esc) = &out_esc.stmts[0] else {
+            panic!("expected SetSessionStates");
+        };
+        assert_eq!(s_esc.session_states, r#"{"current-db":"a'b"}"#);
+
+        // Invalid forms matching Go pkg/parser/parser_test.go:1211-1213.
+        for bad in [
+            "SET SESSION_STATES",
+            "SET SESSION_STATES 1",
+            "SET SESSION_STATES now()",
+        ] {
+            assert!(
+                parse(bad, &ParseOptions::default()).is_err(),
+                "expected parse error for `{bad}`"
+            );
+        }
     }
 }

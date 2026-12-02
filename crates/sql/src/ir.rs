@@ -432,6 +432,9 @@ pub fn lower_statement_bytes(
         ast::Stmt::Select(s) => Statement::Select(Box::new(cx.select(s)?)),
         ast::Stmt::Use(u) => Statement::Use(u.db_name.clone()),
         ast::Stmt::Set(s) => Statement::Set(cx.set(s)?),
+        ast::Stmt::SetSessionStates(_) => {
+            return Err(unsupported("SET SESSION_STATES (handled by new stack)"));
+        }
         ast::Stmt::Begin(b) => {
             // A stale-read transaction (D05.4 part 2) is not supported, like the prototype's
             // other stale reads.

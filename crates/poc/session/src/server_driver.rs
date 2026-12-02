@@ -37,7 +37,7 @@ use tidb_server::cursor::{CursorResultSet, CursorRowContainer};
 use tidb_server::driver::{
     DirectRowSource, IDriver, PreparedStatement, QueryCtx, QueryStmt, ResultSet as ServerResultSet,
 };
-use tidb_server::driver_tidb::PreparedStmtCore;
+use tidb_server::driver_tidb::{PreparedStmtCore, TombstonePreparedStatement};
 use tidb_server::dump;
 use tidb_server::resultset::ResultSet as TiDBResultSet;
 use tidb_server::util::append_format_float;
@@ -1163,6 +1163,87 @@ impl PocSessionCtx {
             None
         };
         let span_opt = source_sql.or(owned_span.as_deref());
+        if let tidb_parser::ast::Stmt::SetSessionStates(set_states) = &*stmt.node
+            && self.session.router.is_some()
+        {
+            let raw_json = set_states.session_states.clone();
+            let mut router = RouterGuard::take(&mut self.session.router)
+                .expect("checked router.is_some() above");
+            let Some(tidb_ctx) = router.tidb_ctx_mut_refreshed() else {
+                return Err(
+                    tidb_base::dbterror::ErrNotSupportedYet.gen_with_stack_by_args(
+                        tidb_base::go_args!["SET SESSION_STATES (requires new-stack TiDBContext)"],
+                    ),
+                );
+            };
+            let res = tidb_ctx.execute_stmt(stmt).await;
+            if let Err(err) = res {
+                router.finish_new(&mut self.session.state);
+                self.last_was_new_stack = true;
+                return Err(err);
+            }
+            let mut states = tidb_sessionctx::sessionstates::SessionStates::default();
+            states.unmarshal_json(raw_json.as_bytes())?;
+            let restored_warnings = tidb_ctx.get_warnings();
+            let last_stmt = crate::router::LastStmtInfo::from_new(tidb_ctx.session().vars());
+            let restored_next_id = tidb_ctx
+                .session()
+                .vars()
+                .prepared_stmt_id
+                .saturating_add(1)
+                .max(1);
+            struct RestoredStmt {
+                id: u32,
+                num_params: usize,
+                sql: String,
+                param_types: Vec<u8>,
+                tombstone_err: Option<Error>,
+            }
+            let restored_stmts: Vec<RestoredStmt> = tidb_ctx
+                .prepared_stmt_ids()
+                .into_iter()
+                .filter_map(|id| {
+                    let s = tidb_ctx.get_statement(id)?;
+                    Some(RestoredStmt {
+                        id,
+                        num_params: s.num_params(),
+                        sql: s.sql().to_owned(),
+                        param_types: s.get_params_type().to_vec(),
+                        tombstone_err: tidb_ctx.tombstone_error(id),
+                    })
+                })
+                .collect();
+
+            self.session
+                .state
+                .apply_restored_session_states(&states, restored_warnings, last_stmt)
+                .map_err(sql_error_to_base)?;
+            router.reset_after_set_session_states(&mut self.session.state);
+            self.stmts.clear();
+            self.next_stmt_id = restored_next_id;
+            for rs in restored_stmts {
+                if let Some(err) = rs.tombstone_err {
+                    self.stmts.insert(
+                        rs.id,
+                        Box::new(TombstonePreparedStatement::new(
+                            rs.id,
+                            rs.sql,
+                            rs.param_types,
+                            err,
+                        )),
+                    );
+                } else {
+                    router.register_restored_new_stmt(rs.id);
+                    let mut ps =
+                        PocPreparedStatement::new(rs.id, rs.num_params, rs.sql, Some(rs.id));
+                    ps.set_params_type(rs.param_types);
+                    self.stmts.insert(rs.id, Box::new(ps));
+                }
+            }
+            self.last_was_new_stack = true;
+            self.last_ok = OkInfo::default();
+            return Ok(None);
+        }
         let resp = if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
             match router
                 .try_query_streaming(&mut self.session.state, stmt, span_opt, parse_dur)

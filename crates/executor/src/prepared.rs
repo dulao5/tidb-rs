@@ -54,6 +54,14 @@ pub fn new_prepare_exec(sql_txt: &str) -> PrepareExec {
 }
 
 impl PrepareExec {
+    /// Attaches a statement name for restoring named text-protocol prepared statements
+    /// (`PREPARE <name> FROM '...'`) during `SET SESSION_STATES`.
+    // glue: named text-protocol prepare builder
+    pub fn with_name(mut self, name: &str) -> Self {
+        self.name = name.to_owned();
+        self
+    }
+
     /// Next implements the Executor Next interface.
     ///
     /// Differences (spec): the Rust parser takes no charset parameters (the protocol layer

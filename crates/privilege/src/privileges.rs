@@ -25,6 +25,7 @@ use x509_parser::prelude::{X509Certificate, X509Name, parse_x509_certificate};
 use crate::PrivilegeManager;
 use crate::auth_crypto::{check_hashing_password, check_scrambled_password, decode_password};
 use crate::cache::{GlobalPrivRecord, Handle, PasswordExpireStatus, SslType, UserRecord};
+use crate::session_token::{GLOBAL_SESSION_TOKEN_CERT, SessionTokenCertStore};
 use crate::tidb_auth_token::{DEFAULT_TOKEN_LIFE, GLOBAL_JWKS, JwksImpl, check_auth_token_claims};
 
 /// Access denied error (`1045`, Go `privileges.ErrAccessDenied`).
@@ -526,14 +527,17 @@ impl UserPrivileges {
     /// - `D03.1-D2(a)` / `R39`: `caching_sha2_password` & `tidb_sm3_password` non-empty passwords
     ///   require TLS or Unix domain socket (`1045` on plain TCP).
     /// - `D03.1-D2(b)`: LDAP plugins fail closed (`1045`).
-    /// - `D03.1-D4(a)`: `tidb_session_token` fails closed (`1045`).
+    /// - `D03.1-D4` (2026-12-01 `#609 Q2` pull-forward): `tidb_session_token` validates against
+    ///   the configured signing certificate (`session-token-signing-cert`) across RSA, Ed25519,
+    ///   and curve-hashed ECDSA, and fails closed (`1045`) when unconfigured.
     /// - `#538` follow-up #1: locked accounts log Go's INFO line with `(auth_user, auth_host)`
     ///   before returning `3118`.
     /// - `#538` follow-up #2: `check_password_expired_at` runs after password and lock checks;
-    ///   `Expired` returns `1862`, `InvalidConfig` returns `1045`.
+    ///   `Expired` returns `1862`, `InvalidConfig` returns `1045`. Skipped for `tidb_session_token`
+    ///   (matching Go `privileges.go:739`).
     ///
     /// Pass `jwks = None` to use [`GLOBAL_JWKS`] (production default).
-    // go: UserPrivileges.ConnectionVerification L2 (D03.1-D1/D2/D4 fail-closed policies, R39 unified TLS+Unix channel, R40 ring JWKS, #538 follow-ups)
+    // glue: default-store wrapper around connection_verification_with_session_token_store
     #[allow(clippy::too_many_arguments)]
     pub fn connection_verification(
         &mut self,
@@ -546,8 +550,38 @@ impl UserPrivileges {
         is_unix_socket: bool,
         jwks: Option<&JwksImpl>,
     ) -> Result<VerificationInfo, Error> {
+        self.connection_verification_with_session_token_store(
+            user,
+            auth_user,
+            auth_host,
+            authentication,
+            salt,
+            tls_state,
+            is_unix_socket,
+            jwks,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::connection_verification`] accepting an explicit [`SessionTokenCertStore`]
+    /// (for isolated tests without mutating [`GLOBAL_SESSION_TOKEN_CERT`]).
+    // go: UserPrivileges.ConnectionVerification L2 (D03.1-D1/D2 fail-closed policies, R39 unified TLS+Unix channel, R40 ring JWKS & session token, #538 follow-ups)
+    #[allow(clippy::too_many_arguments)]
+    pub fn connection_verification_with_session_token_store(
+        &mut self,
+        user: &UserIdentity,
+        auth_user: &str,
+        auth_host: &str,
+        authentication: &[u8],
+        salt: &[u8],
+        tls_state: Option<&TlsConnectionState>,
+        is_unix_socket: bool,
+        jwks: Option<&JwksImpl>,
+        session_token_store: Option<&SessionTokenCertStore>,
+    ) -> Result<VerificationInfo, Error> {
         let now = gotime::now();
         let jwks = jwks.unwrap_or(&GLOBAL_JWKS);
+        let session_token_store = session_token_store.unwrap_or(&GLOBAL_SESSION_TOKEN_CERT);
         let mut info = VerificationInfo::default();
         if self.skip_with_grant {
             self.user = auth_user.to_owned();
@@ -601,8 +635,14 @@ impl UserPrivileges {
         }
 
         if user.auth_plugin == mysql::AuthTiDBSessionToken {
-            // log-skip: pkg/privilege/privileges/privileges.go:649 tidb_session_token deferred per D03.1-D4(a) (fail-closed 1045)
-            return Err(access_denied());
+            if let Err(err) = session_token_store.validate_token(authentication, &user.username) {
+                tidb_base::log_warn!(
+                    "verify session token failed",
+                    "username" => user.username.as_str(),
+                    "error" => &err,
+                );
+                return Err(access_denied());
+            }
         } else if record.auth_plugin == mysql::AuthTiDBAuthToken {
             if authentication.is_empty() {
                 tidb_base::log_warn!("empty authentication");
@@ -708,6 +748,12 @@ impl UserPrivileges {
 
         if !record.resource_group.is_empty() {
             info.resource_group_name = record.resource_group.clone();
+        }
+
+        // Skip checking password expiration if the session is migrated via tidb_session_token
+        // (Go `pkg/privilege/privileges/privileges.go:739`).
+        if user.auth_plugin == mysql::AuthTiDBSessionToken {
+            return Ok(info);
         }
 
         // #538 follow-up #2: evaluate password expiration after password and lock checks.

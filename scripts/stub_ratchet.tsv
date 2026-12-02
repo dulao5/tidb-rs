@@ -9,6 +9,7 @@ infoschema	17
 planner	292
 poc/session	2
 session	23
+sessionctx	1
 sessiontxn	10
 statistics	3
 store	3
