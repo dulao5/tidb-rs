@@ -41,7 +41,7 @@ mod idiom_tests;
 
 pub use arena::{PlanArena, PlanId, with_detached};
 pub use base::{LogicalKind, LogicalOptRule, LogicalPlan, PhysicalKind, PhysicalPlan, ReplaceMap};
-pub use physicalop::{PhysicalPlanRef, make_mut_plan, map_children};
+pub use physicalop::{PhysicalPlanRef, make_mut_plan, map_children, physical_plan_reads_kv};
 pub use planctx::PlanCtx;
 /// For [`physical_plan_boilerplate!`].
 pub use tidb_expression::Schema;

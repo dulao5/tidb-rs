@@ -134,6 +134,11 @@ pub trait TxnContextProvider: Send {
     /// GetTxnInfoSchema returns the information schema used by txn
     // glue: interface method TxnContextProvider.GetTxnInfoSchema
     fn get_txn_info_schema(&mut self, sctx: &mut dyn SessionCtx) -> Option<InfoSchemaRef>;
+    /// Updates the transaction provider's cached information schema (used when a pinned
+    /// external-TS statement refreshes schema inside an explicit transaction opened by plain
+    /// `BEGIN`).
+    // glue: external read-TS explicit-txn schema update (no Go counterpart)
+    fn set_txn_info_schema(&mut self, _is: InfoSchemaRef) {}
     /// GetTxnScope returns the current txn scope
     // glue: interface method TxnContextProvider.GetTxnScope
     fn get_txn_scope(&self, sctx: &dyn SessionCtx) -> String;

@@ -174,6 +174,10 @@ impl BaseTxnContextProvider {
         if self.rc().stmt_ts_future.is_some() {
             return;
         }
+        if let Some(ext_ts) = self.pinned_external_ts(sctx) {
+            self.rc().stmt_ts_future = Some(StmtTsFuture::Constant(ext_ts));
+            return;
+        }
         let rc_check_ts = sctx.get_session_vars().stmt_ctx().rc_check_ts;
         let rc = self.rc();
         let stmt_ts_future = if rc.stmt_use_start_ts {
@@ -207,7 +211,15 @@ impl BaseTxnContextProvider {
         let start = Instant::now();
         let ts = match self.rc().stmt_ts_future.take() {
             Some(StmtTsFuture::UseStartTs) => self.get_txn_start_ts(sctx).await?,
-            Some(StmtTsFuture::Constant(ts)) => ts,
+            Some(StmtTsFuture::Constant(ts)) => {
+                if self.pinned_external_ts(sctx).is_some() {
+                    sctx.get_session_vars_mut()
+                        .state
+                        .txn_ctx
+                        .set_for_update_ts(ts);
+                }
+                ts
+            }
             Some(StmtTsFuture::Oracle(future)) => {
                 // The funcFuture of getOracleFuture.
                 let ts = future.await?;
@@ -253,9 +265,12 @@ impl BaseTxnContextProvider {
     /// AdviseWarmup provides warmup for inner state
     // go: PessimisticRCTxnContextProvider.AdviseWarmup L1
     pub(crate) fn rc_advise_warmup(&mut self, sctx: &mut dyn SessionCtx) -> Result<(), Error> {
+        if self.should_skip_warmup_for_zero_non_kv(sctx) {
+            return Ok(());
+        }
         self.prepare_txn(sctx)?;
 
-        if !self.is_tidb_snapshot_enabled(sctx) {
+        if self.pinned_external_ts(sctx).is_some() || !self.is_tidb_snapshot_enabled(sctx) {
             self.rc_prepare_stmt_ts(sctx);
         }
 
@@ -273,7 +288,10 @@ impl BaseTxnContextProvider {
         sctx: &mut dyn SessionCtx,
         val: Option<&dyn PlanInfo>,
     ) -> Result<(), Error> {
-        if self.is_tidb_snapshot_enabled(sctx) || self.is_begin_stmt_with_stale_read(sctx) {
+        if self.pinned_external_ts(sctx).is_some()
+            || self.is_tidb_snapshot_enabled(sctx)
+            || self.is_begin_stmt_with_stale_read(sctx)
+        {
             return Ok(());
         }
         let rc = self.rc();

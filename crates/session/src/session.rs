@@ -46,12 +46,17 @@ use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_sessionctx::variable::session_methods::prepare_dedup_cache_key;
 use tidb_sessionctx::variable::session_state::TxnInfoSchema;
 use tidb_sessiontxn::sctx::{
-    InfoSchemaRef, LazyTxn as SctxLazyTxn, Oracle, PlanInfo, SessionCtx, TxnTsFuture,
+    ExternalReadTs, InfoSchemaRef, LazyTxn as SctxLazyTxn, Oracle, PlanInfo, ReadTsSource,
+    SessionCtx, TxnTsFuture,
 };
 use tidb_sessiontxn::{EnterNewTxnRequest, EnterNewTxnType};
 use tidb_types::datum::Datum;
 
 use crate::exec_result::{ExecStmtResult, RunningStmt};
+use crate::external_read_ts::{
+    ExternalReadClassification, ExternalReadConfig, ExternalReadReport, ExternalReadState,
+    schema_missing_object_error_code,
+};
 use crate::glue::PhysicalPlanInfo;
 #[cfg(test)]
 use crate::glue::unwired::UnwiredStore;
@@ -150,6 +155,8 @@ pub struct SessCtx {
     pub(crate) privilege_manager: Option<tidb_privilege::PrivilegeManagerRef>,
     /// Cached zero-blocking DDL owner lookup returning the owner's `server_id` (D06.5 Part 2b).
     pub(crate) ddl_owner_fn: Option<tidb_executor::table_reader::GetDDLOwnerFn>,
+    /// Per-session external read-TS configuration and per-statement diagnostic state (N11 §4.4).
+    pub(crate) external_read: ExternalReadState,
 }
 
 /// `sessionctx.SessionPlanCache` (`plannercore.NewLRUPlanCache`): the cache is the plan-cache
@@ -212,24 +219,54 @@ pub fn load_stmt_tables(
     sctx: &SessCtx,
     stmt: &ast::Stmt,
 ) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
-    let names: Vec<(String, String)> =
-        tidb_planner::core::plan_cache_utils::statement_table_names(stmt)
-            .into_iter()
-            .filter_map(|(schema, table)| {
-                let schema = if schema.is_empty() {
-                    sctx.vars.current_db.clone()
+    let (raw_names, default_db): (Vec<(String, String)>, String) =
+        if let ast::Stmt::Execute(exec_stmt) = stmt {
+            if let Ok(prep_stmt) = get_prepared_stmt(exec_stmt, &sctx.vars) {
+                let guard = prep_stmt.lock();
+                let db = if !guard.stmt_db.is_empty() {
+                    guard.stmt_db.clone()
                 } else {
-                    schema
+                    sctx.vars.current_db.clone()
                 };
-                (!schema.is_empty()).then_some((schema, table))
-            })
-            .collect();
+                (
+                    tidb_planner::core::plan_cache_utils::statement_table_names(
+                        &guard.prepared_ast.stmt,
+                    ),
+                    db,
+                )
+            } else {
+                (Vec::new(), sctx.vars.current_db.clone())
+            }
+        } else {
+            (
+                tidb_planner::core::plan_cache_utils::statement_table_names(stmt),
+                sctx.vars.current_db.clone(),
+            )
+        };
+    let names: Vec<(String, String)> = raw_names
+        .into_iter()
+        .filter_map(|(schema, table)| {
+            let schema = if schema.is_empty() {
+                default_db.clone()
+            } else {
+                schema
+            };
+            (!schema.is_empty()).then_some((schema, table))
+        })
+        .collect();
     let is = sctx.get_info_schema();
-    let live_domain_is = sctx
-        .domain
-        .as_ref()
-        .and_then(|d| d.info_schema())
-        .filter(|live| live.schema_meta_version() != is.schema_meta_version());
+    // For `ast::Stmt::Execute`, only warm `is` (including `CachedSnapshot` / post-reload schemas);
+    // live-domain version skew on prepared statements is warmed lazily by `handle_sieve_miss_retry`.
+    let live_domain_is = if sctx.external_read.used_cached_snapshot_schema
+        || matches!(stmt, ast::Stmt::Execute(_))
+    {
+        None
+    } else {
+        sctx.domain
+            .as_ref()
+            .and_then(|d| d.info_schema())
+            .filter(|live| live.schema_meta_version() != is.schema_meta_version())
+    };
     async move {
         load_tables(is, &names).await?;
         if let Some(live) = live_domain_is {
@@ -264,7 +301,14 @@ fn warm_domain_table(
     sctx: &SessCtx,
     table_id: i64,
 ) -> impl std::future::Future<Output = Result<bool, Error>> + Send + use<> {
-    let live_is = sctx.domain.as_ref().and_then(|d| d.info_schema());
+    let live_is = if sctx.external_read.used_cached_snapshot_schema {
+        sctx.external_read
+            .cached_info_schema
+            .as_ref()
+            .map(Arc::clone)
+    } else {
+        sctx.domain.as_ref().and_then(|d| d.info_schema())
+    };
     async move {
         let Some(live_is) = live_is else {
             return Ok(false);
@@ -345,6 +389,101 @@ async fn handle_sieve_miss_retry(
     Some(Ok(()))
 }
 
+/// Handles a missing-object compile error (`1054`/`1146`/`1049`) under
+/// `ExternalReadTs::Pinned(external_ts)` when `external_ts > domain.synced_ts()`.
+// glue: external read-TS schema-lag bounded reload & classification handler (no Go counterpart)
+async fn handle_external_schema_lag_retry(
+    core: &mut SessionCore,
+    stmt: &ast::Stmt,
+    err: &Error,
+    warn_count_before: i64,
+    extra_warn_count_before: i64,
+    mdl_before: &std::collections::HashSet<i64>,
+) -> Option<Result<(), Error>> {
+    let cfg = core.sctx.external_read.config?;
+    let ExternalReadTs::Pinned(external_ts) = cfg.mode else {
+        return None;
+    };
+    let err_code = schema_missing_object_error_code(err)?;
+    let dom = core.sctx.domain.as_ref().map(Arc::clone)?;
+    let synced_ts = dom.synced_ts();
+    if external_ts <= synced_ts {
+        return None;
+    }
+    if core.sctx.external_read.schema_reload_attempted || cfg.schema_wait_timeout.is_zero() {
+        core.sctx.external_read.record_classification(
+            ExternalReadClassification::SkippedSchemaLag {
+                external_ts,
+                synced_ts,
+                err_code,
+            },
+        );
+        return None;
+    }
+
+    core.sctx.external_read.schema_reload_attempted = true;
+    let _ = dom
+        .wait_or_reload_for_external_ts(external_ts, cfg.schema_wait_timeout)
+        .await;
+
+    match dom.resolve_schema_for_external_ts(external_ts) {
+        tidb_infoschema::ExternalTsSchema::Drifted {
+            latest_schema_ts,
+            latest_version,
+        } => {
+            core.sctx.external_read.record_classification(
+                ExternalReadClassification::SkippedSchemaDrift {
+                    external_ts,
+                    latest_schema_ts,
+                    latest_version,
+                },
+            );
+            return Some(Err(tidb_domain::ErrInfoSchemaChanged.clone()));
+        }
+        tidb_infoschema::ExternalTsSchema::CachedSnapshot(is) => {
+            core.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
+            core.sctx.external_read.used_cached_snapshot_schema = true;
+            core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(Arc::clone(&is) as _));
+            core.txn_manager.set_txn_info_schema(is);
+        }
+        tidb_infoschema::ExternalTsSchema::Latest(is) => {
+            core.sctx.domain_is = Arc::clone(&is);
+            core.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
+            core.sctx.external_read.used_cached_snapshot_schema = false;
+            core.sctx.vars.state.txn_ctx.info_schema = Some(TxnInfoSchema(Arc::clone(&is) as _));
+            core.txn_manager.set_txn_info_schema(is);
+        }
+        tidb_infoschema::ExternalTsSchema::Empty => {
+            if let Some(is) = dom.info_schema() {
+                core.sctx.domain_is = Arc::clone(&is);
+                core.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
+                core.sctx.vars.state.txn_ctx.info_schema =
+                    Some(TxnInfoSchema(Arc::clone(&is) as _));
+                core.txn_manager.set_txn_info_schema(is);
+            }
+        }
+    }
+
+    // Remove any stale MDL table-version entries inserted during failed Attempt 1 so Attempt 2
+    // re-locks against the reloaded schema.
+    if let Some(mdl) = core.sctx.vars.state.txn_ctx.related_table_for_mdl() {
+        mdl.0.lock().retain(|tid, _| mdl_before.contains(tid));
+    }
+
+    if let Err(e) = load_stmt_tables(&core.sctx, stmt).await {
+        return Some(Err(e));
+    }
+    {
+        let sc = core.sctx.vars.stmt_ctx();
+        let _ = sc.truncate_warnings(warn_count_before);
+        let _ = sc
+            .extra_warn_handler
+            .truncate_warnings(extra_warn_count_before);
+    }
+    core.reset_plan_ctx();
+    Some(Ok(()))
+}
+
 /// [`DomainAccessor`] wrapper that maps table IDs confirmed absent during an active SIEVE-miss
 /// retry to [`LatestTableLookup::NotFound`] (Go's `latestTblExist == false` path).
 // glue: adapter for dropped-table handling after warm_domain_table returns false
@@ -377,6 +516,71 @@ impl tidb_sessionctx::context::DomainAccessor for CheckedDomainAccessor {
         table: &tidb_parser::model::CIStr,
     ) -> tidb_sessionctx::context::LatestTableByNameLookup {
         self.inner.latest_table_by_name_resident(schema, table)
+    }
+
+    // glue: delegates to DomainAccessor::check_admission
+    fn check_admission(&self) -> Result<(), Error> {
+        tidb_sessionctx::context::DomainAccessor::check_admission(self.inner.as_ref())
+    }
+
+    // glue: delegates to DomainAccessor::incompatible_table_error_by_id
+    fn incompatible_table_error_by_id(&self, table_id: i64) -> Option<Error> {
+        tidb_sessionctx::context::DomainAccessor::incompatible_table_error_by_id(
+            self.inner.as_ref(),
+            table_id,
+        )
+    }
+}
+
+/// [`DomainAccessor`] wrapper pinned to an immutable cached historical [`InfoSchemaV2`]
+/// when `ExternalReadTs::Pinned(ts)` resolves a `CachedSnapshot` from `InfoCache`, ensuring
+/// neither MDL checks nor RC `get_latest_index_info` consult a post-`ts` schema.
+// glue: historical snapshot DomainAccessor for external read-TS CachedSnapshot compilation
+struct SnapshotDomainAccessor {
+    snapshot_is: InfoSchemaRef,
+    inner: Arc<tidb_domain::Domain>,
+}
+
+impl tidb_sessionctx::context::DomainAccessor for SnapshotDomainAccessor {
+    // glue: returns the pinned historical InfoSchema version
+    fn latest_schema_version(&self) -> Option<i64> {
+        Some(self.snapshot_is.schema_meta_version())
+    }
+
+    // glue: resident table-by-id lookup scoped to the pinned historical InfoSchema
+    fn latest_table_by_id_resident(
+        &self,
+        table_id: i64,
+    ) -> tidb_sessionctx::context::LatestTableLookup {
+        let schema_version = self.snapshot_is.schema_meta_version();
+        match self.snapshot_is.table_by_id_resident(table_id) {
+            Ok(Some(tbl)) => {
+                tidb_sessionctx::context::LatestTableLookup::Found(Arc::clone(tbl.meta()))
+            }
+            Ok(None) => tidb_sessionctx::context::LatestTableLookup::NotFound,
+            Err(()) => tidb_sessionctx::context::LatestTableLookup::NotResident {
+                table_id,
+                schema_version,
+            },
+        }
+    }
+
+    // glue: resident table-by-name lookup scoped to the pinned historical InfoSchema
+    fn latest_table_by_name_resident(
+        &self,
+        schema: &tidb_parser::model::CIStr,
+        table: &tidb_parser::model::CIStr,
+    ) -> tidb_sessionctx::context::LatestTableByNameLookup {
+        let schema_version = self.snapshot_is.schema_meta_version();
+        match self.snapshot_is.table_by_name_resident(schema, table) {
+            Ok(Some(tbl)) => {
+                tidb_sessionctx::context::LatestTableByNameLookup::Found(Arc::clone(tbl.meta()))
+            }
+            Ok(None) => {
+                tidb_sessionctx::context::LatestTableByNameLookup::NotResident { schema_version }
+            }
+            Err(_) => tidb_sessionctx::context::LatestTableByNameLookup::NotFound,
+        }
     }
 
     // glue: delegates to DomainAccessor::check_admission
@@ -442,17 +646,27 @@ impl SessCtx {
         Arc::clone(&self.domain_is)
     }
 
-    /// `GetInfoSchema()`: the snapshot schema (`SnapshotInfoschema`, D06.5; `tidb_snapshot`
+    /// `GetInfoSchema()`: the external snapshot schema (when pinned to a cached historical
+    /// snapshot), else the snapshot schema (`SnapshotInfoschema`, D06.5; `tidb_snapshot`
     /// statements run on the PoC), else the transaction's, else the domain's.
     // go: session.GetInfoSchema L2 (no SnapshotInfoschema / temporary tables: D06.5, D06.4)
     pub fn get_info_schema(&self) -> InfoSchemaRef {
         // log-skip: session.GetInfoSchema:4494 SnapshotInfoschema is blocked-by:D06.5
+        if let Some(is) = &self.external_read.cached_info_schema {
+            return Arc::clone(is);
+        }
         if let Some(is) = &self.vars.state.txn_ctx.info_schema
             && let Ok(is) = Arc::clone(&is.0).downcast::<tidb_infoschema::InfoSchemaV2>()
         {
             return is;
         }
         self.get_domain_info_schema()
+    }
+
+    /// Updates external read-TS classification when a streaming row read encounters `9006`.
+    // glue: external read-TS streaming runtime error hook (no Go counterpart)
+    pub(crate) fn record_external_read_runtime_error(&mut self, err: &Error) {
+        self.external_read.record_runtime_error(err);
     }
 
     /// The session's expression context (`sessionexpr.NewExprContext(s)`) over a view of the
@@ -893,6 +1107,22 @@ impl SessionCtx for SessCtx {
     fn get_oracle(&self) -> Arc<dyn Oracle> {
         Arc::clone(&self.oracle)
     }
+    // glue: external read-TS override (no Go counterpart)
+    fn external_read_ts(&self) -> Option<ExternalReadTs> {
+        self.external_read.config.map(|c| c.mode)
+    }
+    // glue: cached historical InfoSchema override for external read-TS (no Go counterpart)
+    fn external_info_schema(&self) -> Option<InfoSchemaRef> {
+        self.external_read
+            .cached_info_schema
+            .as_ref()
+            .map(Arc::clone)
+    }
+    // glue: record KV plan divergence under ExternalReadTs::ZeroNonKv (no Go counterpart)
+    fn note_zero_ts_kv_plan(&mut self) {
+        self.external_read
+            .record_classification(ExternalReadClassification::MismatchPlanKvUnderZeroTs);
+    }
 }
 
 impl SessionCore {
@@ -915,6 +1145,7 @@ impl SessionCore {
 
     // go: session.CommitTxn L2 (the manager's OnTxnEnd after the cleanup; no commit details: read-only)
     pub async fn commit_txn(&mut self) -> Result<(), Error> {
+        self.snapshot_external_read_provider_metrics();
         let r = self.sctx.commit_txn_state().await;
         self.txn_manager.on_txn_end(&self.sctx);
         r
@@ -922,8 +1153,86 @@ impl SessionCore {
 
     // go: session.RollbackTxn L1
     pub fn rollback_txn(&mut self) {
+        self.snapshot_external_read_provider_metrics();
         self.sctx.rollback_txn_state();
         self.txn_manager.on_txn_end(&self.sctx);
+    }
+
+    /// Captures the current provider's `ReadTsSource` and TSO request count before
+    /// `on_txn_end` clears the provider.
+    // glue: external read-TS provider metric capture (no Go counterpart)
+    pub(crate) fn snapshot_external_read_provider_metrics(&mut self) {
+        if self.sctx.external_read.config.is_none() {
+            return;
+        }
+        let src = self.txn_manager.read_ts_source(&self.sctx);
+        let tso = self.txn_manager.stmt_tso_requests();
+        self.sctx.external_read.capture_provider_metrics(src, tso);
+    }
+
+    /// Finalizes `last_external_read_report` for the current statement if external read-TS
+    /// mode is enabled.
+    // glue: external read-TS report finalization (no Go counterpart)
+    pub(crate) fn finalize_external_read_report(&mut self, err: Option<&Error>) {
+        if self.sctx.external_read.config.is_none() {
+            return;
+        }
+        let src = self.txn_manager.read_ts_source(&self.sctx);
+        let tso = self.txn_manager.stmt_tso_requests();
+        let synced_ts = self.sctx.domain.as_ref().map(|d| d.synced_ts());
+        self.sctx
+            .external_read
+            .finalize_report(src, tso, err, synced_ts);
+    }
+
+    /// Resolves schema alignment in memory (`InfoCache`, zero TiKV reads) before starting a
+    /// statement pinned to `ExternalReadTs::Pinned(ts)`.
+    // glue: external read-TS pre-statement schema drift check (no Go counterpart)
+    pub(crate) fn resolve_external_schema_before_stmt(&mut self) -> Result<(), Error> {
+        let Some(cfg) = self.sctx.external_read.config else {
+            return Ok(());
+        };
+        let ExternalReadTs::Pinned(external_ts) = cfg.mode else {
+            return Ok(());
+        };
+        let Some(dom) = self.sctx.domain.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        match dom.resolve_schema_for_external_ts(external_ts) {
+            tidb_infoschema::ExternalTsSchema::Empty => Ok(()),
+            tidb_infoschema::ExternalTsSchema::Latest(is) => {
+                self.sctx.domain_is = Arc::clone(&is);
+                self.sctx.external_read.cached_info_schema = Some(Arc::clone(&is));
+                self.sctx.vars.state.txn_ctx.info_schema =
+                    Some(TxnInfoSchema(Arc::clone(&is) as _));
+                self.txn_manager.set_txn_info_schema(is);
+                Ok(())
+            }
+            tidb_infoschema::ExternalTsSchema::CachedSnapshot(is) => {
+                self.sctx.external_read.cached_info_schema = Some(is);
+                self.sctx.external_read.used_cached_snapshot_schema = true;
+                Ok(())
+            }
+            tidb_infoschema::ExternalTsSchema::Drifted {
+                latest_schema_ts,
+                latest_version,
+            } => {
+                self.sctx.external_read.record_classification(
+                    ExternalReadClassification::SkippedSchemaDrift {
+                        external_ts,
+                        latest_schema_ts,
+                        latest_version,
+                    },
+                );
+                self.sctx.external_read.finalize_report(
+                    Some(ReadTsSource::External(external_ts)),
+                    0,
+                    None,
+                    Some(dom.synced_ts()),
+                );
+                Err(tidb_domain::ErrInfoSchemaChanged.clone())
+            }
+        }
     }
 
     /// RefreshTxnCtx implements context.RefreshTxnCtx interface.
@@ -1045,6 +1354,15 @@ impl SessionCore {
         }
         if vars.snapshot_ts != 0 {
             cur_txn_start_ts = vars.snapshot_ts;
+        }
+        if let Some(ext_ts) = self
+            .sctx
+            .external_read
+            .config
+            .and_then(|c| c.mode.pinned_ts())
+            && (cur_txn_start_ts == 0 || ext_ts < cur_txn_start_ts)
+        {
+            cur_txn_start_ts = ext_ts;
         }
         let sql_cpu_usage = if command == tidb_base::mysql::ComSleep {
             None
@@ -1352,7 +1670,14 @@ impl SessionCore {
         let Some(old) = self.sctx.process_info.load_full() else {
             return;
         };
-        if old.cur_txn_start_ts != 0 {
+        let ext_pinned_ts = self
+            .sctx
+            .external_read
+            .config
+            .and_then(|c| c.mode.pinned_ts());
+        let needs_lower_ext_ts = ext_pinned_ts
+            .is_some_and(|ext_ts| old.cur_txn_start_ts == 0 || ext_ts < old.cur_txn_start_ts);
+        if old.cur_txn_start_ts != 0 && !needs_lower_ext_ts {
             return;
         }
         let mut updated = (*old).clone();
@@ -1361,6 +1686,11 @@ impl SessionCore {
         updated.cur_txn_create_time = vars.state.txn_ctx.create_time;
         if vars.snapshot_ts != 0 {
             updated.cur_txn_start_ts = vars.snapshot_ts;
+        }
+        if let Some(ext_ts) = ext_pinned_ts
+            && (updated.cur_txn_start_ts == 0 || ext_ts < updated.cur_txn_start_ts)
+        {
+            updated.cur_txn_start_ts = ext_ts;
         }
         self.sctx.process_info.store(Some(Arc::new(updated)));
     }
@@ -1409,8 +1739,13 @@ impl SessionContext for SessionCore {
     fn get_txn_info_schema(&mut self) -> Option<InfoSchemaRef> {
         self.txn_manager.get_txn_info_schema(&mut self.sctx)
     }
-    // glue: domain.GetDomain(sctx).InfoSchema() (the session's domain InfoSchema)
+    // glue: domain.GetDomain(sctx).InfoSchema() (scoped to pinned historical snapshot when active)
     fn get_domain_info_schema(&self) -> Option<InfoSchemaRef> {
+        if self.sctx.external_read.used_cached_snapshot_schema
+            && let Some(is) = &self.sctx.external_read.cached_info_schema
+        {
+            return Some(Arc::clone(is));
+        }
         Some(self.sctx.get_domain_info_schema())
     }
     // glue: interface method sessiontxn.TxnManager.GetTxnScope
@@ -1490,25 +1825,46 @@ impl SessionContext for SessionCore {
             !txn.valid() || tidb_sessiontxn::sctx::LazyTxn::is_pipelined(txn) || txn.is_read_only();
         let has_dirty_content: Option<tidb_planner::planctx::HasDirtyContentFn> =
             no_dirty_content.then(|| Arc::new(|_tid: i64| false) as _);
+        let (domain_info_schema, domain_accessor) =
+            if self.sctx.external_read.used_cached_snapshot_schema
+                && let Some(snap_is) = &self.sctx.external_read.cached_info_schema
+            {
+                (
+                    Some(Arc::clone(snap_is) as _),
+                    self.get_domain().map(|d| {
+                        Arc::new(SnapshotDomainAccessor {
+                            snapshot_is: Arc::clone(snap_is),
+                            inner: d,
+                        })
+                            as Arc<dyn tidb_sessionctx::context::DomainAccessor>
+                    }),
+                )
+            } else {
+                (
+                    Some(self.sctx.get_domain_info_schema() as _),
+                    self.get_domain().map(|d| {
+                        if self.sctx.nonexistent_domain_tables.is_empty() {
+                            Arc::clone(&d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
+                        } else {
+                            Arc::new(CheckedDomainAccessor {
+                                inner: d,
+                                nonexistent_tables: self.sctx.nonexistent_domain_tables.clone(),
+                            })
+                                as Arc<dyn tidb_sessionctx::context::DomainAccessor>
+                        }
+                    }),
+                )
+            };
         tidb_planner::planctx::SessionPlanCtx {
             expr_ctx: self.sctx.expr_ctx() as tidb_sessionctx::exprctx::ExprContextRef,
             client: self.sctx.store_wired.then(|| self.sctx.store.get_client()),
             has_dirty_content,
             advise_txn_warmup: None,
-            domain_info_schema: Some(self.sctx.get_domain_info_schema() as _),
+            domain_info_schema,
             instance_plan_cache: self.sctx.instance_plan_cache.clone(),
             privilege_manager: self.sctx.privilege_manager.clone(),
             session_manager: self.sctx.session_manager.clone(),
-            domain_accessor: self.get_domain().map(|d| {
-                if self.sctx.nonexistent_domain_tables.is_empty() {
-                    Arc::clone(&d) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
-                } else {
-                    Arc::new(CheckedDomainAccessor {
-                        inner: d,
-                        nonexistent_tables: self.sctx.nonexistent_domain_tables.clone(),
-                    }) as Arc<dyn tidb_sessionctx::context::DomainAccessor>
-                }
-            }),
+            domain_accessor,
             stats_handle: self.get_domain().and_then(|d| d.stats_handle()),
         }
     }
@@ -1744,6 +2100,7 @@ impl Session {
                     exec_pool: None,
                     privilege_manager: None,
                     ddl_owner_fn: None,
+                    external_read: ExternalReadState::default(),
                 },
                 txn_manager: new_txn_manager(),
             },
@@ -1780,6 +2137,33 @@ impl Session {
     // go-part: GetPrivilegeManager L1
     pub fn privilege_manager(&self) -> Option<&tidb_privilege::PrivilegeManagerRef> {
         self.core.sctx.privilege_manager.as_ref()
+    }
+
+    /// Installs external read-TS execution configuration for subsequent statements on this
+    /// session (N11 §4.4).
+    // glue: external read-TS session API (no Go counterpart)
+    pub fn set_external_read_config(&mut self, config: ExternalReadConfig) {
+        self.core.sctx.external_read.set_config(config);
+    }
+
+    /// Clears the active external read-TS configuration while keeping the last statement's
+    /// [`ExternalReadReport`] readable.
+    // glue: external read-TS session API (no Go counterpart)
+    pub fn clear_external_read_config(&mut self) {
+        self.core.sctx.external_read.clear_config();
+    }
+
+    /// Returns the currently active external read-TS configuration, if any.
+    // glue: external read-TS session API (no Go counterpart)
+    pub fn external_read_config(&self) -> Option<ExternalReadConfig> {
+        self.core.sctx.external_read.config
+    }
+
+    /// Returns the diagnostic report recorded for the most recent statement executed while
+    /// [`ExternalReadConfig`] was active.
+    // glue: external read-TS session API (no Go counterpart)
+    pub fn last_external_read_report(&self) -> Option<ExternalReadReport> {
+        self.core.sctx.external_read.last_report
     }
 
     /// The connection's dialect (ADR 0010 §4.4).
@@ -2149,6 +2533,23 @@ impl Session {
     // go-part: session.ExecuteStmt
     pub async fn execute_stmt_with_span_sql(
         &mut self,
+        stmt_node: ast::Stmt,
+        text: &str,
+        span_sql: &str,
+    ) -> Result<Option<ExecStmtResult>, Error> {
+        self.core.sctx.external_read.begin_stmt();
+        let res = self
+            .execute_stmt_with_span_sql_inner(stmt_node, text, span_sql)
+            .await;
+        if self.core.sctx.external_read.last_report.is_none() {
+            self.core.finalize_external_read_report(res.as_ref().err());
+        }
+        res
+    }
+
+    // go-part: session.ExecuteStmt
+    async fn execute_stmt_with_span_sql_inner(
+        &mut self,
         mut stmt_node: ast::Stmt,
         text: &str,
         span_sql: &str,
@@ -2158,6 +2559,7 @@ impl Session {
         }
         self.finish_unfinished_stmt().await;
 
+        self.core.resolve_external_schema_before_stmt()?;
         self.core.prepare_txn_ctx().await?;
         self.core.sctx.load_common_global_variables_if_needed()?;
 
@@ -2220,6 +2622,12 @@ impl Session {
             .set_process_info(text, SystemTime::now(), cmd_byte, 0);
         guard.se.core.sctx.txn.on_stmt_start(&digest);
         let res = guard.se.execute_stmt_started(stmt_node, span_sql).await;
+        if guard.se.core.sctx.external_read.last_report.is_none() {
+            guard
+                .se
+                .core
+                .finalize_external_read_report(res.as_ref().err());
+        }
         match &res {
             Ok(Some(_)) => {
                 // Ownership of closing/detaching the tracker transfers to the open RecordSet.
@@ -2306,14 +2714,41 @@ impl Session {
         // the missing table asynchronously in the live domain InfoSchema and retry (bounded).
         self.core.sctx.nonexistent_domain_tables.clear();
         let (warn_count_before, extra_warn_count_before) = stmt_warn_counts(&self.core.sctx);
+        let mdl_before: std::collections::HashSet<i64> = self
+            .core
+            .sctx
+            .vars
+            .state
+            .txn_ctx
+            .related_table_for_mdl()
+            .map_or_else(Default::default, |mdl| {
+                mdl.0.lock().keys().copied().collect()
+            });
         let mut pending_stmt = Some(stmt_node);
         let mut retries = 0usize;
         let stmt = loop {
             let cur_stmt = pending_stmt
                 .take()
                 .expect("stmt_node present before compile");
-            match compiler.compile_retryable_with_span(&mut self.core, cur_stmt, &text, span_sql) {
-                Ok(exec_stmt) => break Ok(exec_stmt),
+            let compile_res = {
+                let prev_snapshot_is = self.core.sctx.vars.state.snapshot_infoschema;
+                if self.core.sctx.external_read.used_cached_snapshot_schema {
+                    self.core.sctx.vars.state.snapshot_infoschema = true;
+                }
+                let r =
+                    compiler.compile_retryable_with_span(&mut self.core, cur_stmt, &text, span_sql);
+                self.core.sctx.vars.state.snapshot_infoschema = prev_snapshot_is;
+                r
+            };
+            match compile_res {
+                Ok(exec_stmt) => {
+                    let schema_ver =
+                        tidb_sessionctx::expropt::MetaOnlyInfoSchema::schema_meta_version(
+                            &*self.core.sctx.get_info_schema(),
+                        );
+                    self.core.sctx.external_read.compiled_schema_version = Some(schema_ver);
+                    break Ok(exec_stmt);
+                }
                 Err((Some(returned_stmt), err)) => {
                     match handle_sieve_miss_retry(
                         &mut self.core,
@@ -2328,7 +2763,24 @@ impl Session {
                             pending_stmt = Some(returned_stmt);
                         }
                         Some(Err(mapped)) => break Err(mapped),
-                        None => break Err(err),
+                        None => {
+                            match handle_external_schema_lag_retry(
+                                &mut self.core,
+                                &returned_stmt,
+                                &err,
+                                warn_count_before,
+                                extra_warn_count_before,
+                                &mdl_before,
+                            )
+                            .await
+                            {
+                                Some(Ok(())) => {
+                                    pending_stmt = Some(returned_stmt);
+                                }
+                                Some(Err(mapped)) => break Err(mapped),
+                                None => break Err(err),
+                            }
+                        }
                     }
                 }
                 Err((None, err)) => {
@@ -2359,6 +2811,7 @@ impl Session {
                 stmt
             }
             Err(err) => {
+                self.core.finalize_external_read_report(Some(&err));
                 self.core.rollback_on_error();
 
                 // Only print log message when this SQL is from the user.
@@ -2405,6 +2858,7 @@ impl Session {
             if stmt.executor_opened {
                 self.executed_stmts += 1;
             }
+            self.core.snapshot_external_read_provider_metrics();
             self.core.sctx.txn.change_to_invalid();
             match r {
                 Ok(rs) => {
@@ -2416,6 +2870,8 @@ impl Session {
         } else {
             run_stmt(self, stmt).await
         };
+
+        self.core.finalize_external_read_report(r.as_ref().err());
 
         // ResourceGroupQueryTotalCounter: resource control (N10).
 
@@ -2727,14 +3183,18 @@ impl Session {
         stmt_id: u32,
         binary_args: Arc<dyn Any + Send + Sync>,
     ) -> Result<Option<ExecStmtResult>, Error> {
+        self.core.sctx.external_read.begin_stmt();
         let Ok(prep_stmt) = self.core.sctx.vars.get_prepared_stmt_by_id(stmt_id) else {
             tidb_base::log_error!("prepared statement not found", "stmtID" => u64::from(stmt_id));
-            return Err(ErrStmtNotFound.clone());
+            let err = ErrStmtNotFound.clone();
+            self.core.finalize_external_read_report(Some(&err));
+            return Err(err);
         };
         if !prep_stmt.is::<parking_lot::Mutex<PlanCacheStmt>>() {
-            return Err(tidb_base::errors::new(format!(
-                "invalid PlanCacheStmt type, stmtID: {stmt_id}"
-            )));
+            let err =
+                tidb_base::errors::new(format!("invalid PlanCacheStmt type, stmtID: {stmt_id}"));
+            self.core.finalize_external_read_report(Some(&err));
+            return Err(err);
         }
         let exec_stmt = ast::ExecuteStmt {
             binary_args: Some(binary_args),

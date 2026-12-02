@@ -67,6 +67,8 @@ struct SchemaValidatorInner {
     emit_logs: bool,
     latest_schema_ver: i64,
     restart_schema_ver: i64,
+    /// TSO (`lease_grant_ts`) of the most recent successful schema reload.
+    latest_synced_ts: u64,
     latest_schema_expire: Option<Expire>,
     /// Queue maintaining the history of schema delta changes.
     delta_schema_infos: Vec<DeltaSchemaInfo>,
@@ -125,6 +127,7 @@ pub fn new_schema_validator(
             emit_logs: true,
             latest_schema_ver: 0,
             restart_schema_ver: 0,
+            latest_synced_ts: 0,
             latest_schema_expire: None,
             delta_schema_infos: Vec::with_capacity(DefTiDBMaxDeltaSchemaCount.max(0) as usize),
             flashback_killer: None,
@@ -228,6 +231,14 @@ impl SchemaValidator {
         inner.latest_schema_expire = None;
     }
 
+    /// Returns the TSO (`lease_grant_ts`) of the most recent successful schema reload, or `0`
+    /// before the first reload completes.
+    // glue: synced schema TSO watermark for external read-ts schema-lag classification
+    pub fn synced_ts(&self) -> u64 {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.latest_synced_ts
+    }
+
     /// `Update` renews the schema lease and records delta schema changes when the version advances.
     // go: schemaValidator.Update L1
     pub fn update(
@@ -262,6 +273,7 @@ impl SchemaValidator {
 
             // Renew the lease.
             inner.latest_schema_ver = curr_ver;
+            inner.latest_synced_ts = lease_grant_ts;
             let lease_grant_time = tidb_kv::txn::get_time_from_ts(lease_grant_ts);
             let effective_lease = self.lease.saturating_sub(Duration::from_millis(1));
             let lease_expire = lease_grant_time

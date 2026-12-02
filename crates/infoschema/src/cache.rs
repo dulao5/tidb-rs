@@ -26,6 +26,26 @@ use parking_lot::RwLock;
 use crate::autoid::Requirement;
 use crate::infoschema_v2::{Data, InfoSchemaV2, new_data};
 
+/// In-memory resolution of an [`InfoSchemaV2`] for an externally supplied pinned read timestamp
+/// (`0 < ts < i64::MAX as u64`), performing zero TiKV metadata reads.
+#[derive(Clone)]
+pub enum ExternalTsSchema {
+    /// No schema version has been inserted into the cache yet.
+    Empty,
+    /// Steady hot path: the latest synced schema has `schema_ts == 0 || ts >= schema_ts`
+    /// (no newer DDL has been synced onto this node after `ts`).
+    Latest(Arc<InfoSchemaV2>),
+    /// Concurrent DDL drift detected (`ts < latest.timestamp`), and an exact historical
+    /// [`InfoSchemaV2`] covering `ts` was found in memory (`used_cached_snapshot_schema = true`).
+    CachedSnapshot(Arc<InfoSchemaV2>),
+    /// Concurrent DDL drift detected (`ts < latest.timestamp`), and the historical schema for
+    /// `ts` is no longer resident (evicted or version gap) -> classify as `skipped_schema_drift`.
+    Drifted {
+        latest_schema_ts: u64,
+        latest_version: i64,
+    },
+}
+
 /// One cached version and the commit ts of the schema diff that created it.
 #[derive(Clone)]
 struct SchemaAndTimestamp {
@@ -261,6 +281,46 @@ impl InfoCache {
     pub fn get_by_snapshot_ts(&self, snapshot_ts: u64) -> Option<Arc<InfoSchemaV2>> {
         let h = self.mu.read();
         Self::get_schema_by_timestamp_no_lock(&h, snapshot_ts)
+    }
+
+    /// Returns the commit timestamp (`schema_ts`) of the latest cached schema, or `0` if empty or
+    /// unknown.
+    // glue: latest synced schema commit timestamp for external read-ts drift checks
+    pub fn latest_schema_ts(&self) -> u64 {
+        let h = self.mu.read();
+        h.cache
+            .first()
+            .map_or(0, |e| u64::try_from(e.timestamp).unwrap_or(0))
+    }
+
+    /// Resolves the in-memory [`InfoSchemaV2`] for an externally supplied pinned `ts` without
+    /// querying TiKV metadata (`specs/tiproxy-shadow-reads/brief.md` §3.2 #2(a)).
+    // glue: O(1) in-memory external-ts schema drift resolution over InfoCache
+    pub fn resolve_for_external_ts(&self, ts: u64) -> ExternalTsSchema {
+        let h = self.mu.read();
+        let Some(latest) = h.cache.first() else {
+            return ExternalTsSchema::Empty;
+        };
+        let latest_ts = u64::try_from(latest.timestamp).unwrap_or(0);
+        if latest_ts == 0 {
+            if h.cache.len() == 1 {
+                return ExternalTsSchema::Latest(Arc::clone(&latest.infoschema));
+            }
+            return ExternalTsSchema::Drifted {
+                latest_schema_ts: 0,
+                latest_version: latest.infoschema.schema_meta_version(),
+            };
+        }
+        if ts >= latest_ts {
+            return ExternalTsSchema::Latest(Arc::clone(&latest.infoschema));
+        }
+        if let Some(is) = Self::get_schema_by_timestamp_no_lock(&h, ts) {
+            return ExternalTsSchema::CachedSnapshot(is);
+        }
+        ExternalTsSchema::Drifted {
+            latest_schema_ts: latest_ts,
+            latest_version: latest.infoschema.schema_meta_version(),
+        }
     }
 
     /// Insert will **TRY** to insert the infoschema into the cache.
@@ -665,5 +725,64 @@ mod tests {
         // Version 2 left the cache but a statement still holds it.
         assert_eq!(held.schema_meta_version(), 2);
         assert_eq!(ver(ic.get_by_version(2)), None);
+    }
+
+    #[test]
+    fn resolve_for_external_ts_covers_empty_latest_cached_snapshot_and_drifted() {
+        let ic = new_cache(None, 2);
+        assert!(matches!(
+            ic.resolve_for_external_ts(100),
+            ExternalTsSchema::Empty
+        ));
+
+        // Unknown schema_ts (0) stays on Latest hot path.
+        ic.insert(mock(1), 0);
+        match ic.resolve_for_external_ts(50) {
+            ExternalTsSchema::Latest(is) => assert_eq!(is.schema_meta_version(), 1),
+            _ => panic!("expected Latest when latest schema_ts == 0"),
+        }
+
+        // Insert v2@200 and v3@300 (capacity=2 evicts v1@0).
+        ic.insert(mock(2), 200);
+        ic.insert(mock(3), 300);
+        assert_eq!(ic.latest_schema_ts(), 300);
+
+        // ts >= 300 -> Latest(v3).
+        match ic.resolve_for_external_ts(350) {
+            ExternalTsSchema::Latest(is) => assert_eq!(is.schema_meta_version(), 3),
+            _ => panic!("expected Latest for ts >= latest_schema_ts"),
+        }
+
+        // 200 <= ts < 300 -> CachedSnapshot(v2) hit in memory.
+        match ic.resolve_for_external_ts(250) {
+            ExternalTsSchema::CachedSnapshot(is) => assert_eq!(is.schema_meta_version(), 2),
+            _ => panic!("expected CachedSnapshot(v2) for ts in [200, 300)"),
+        }
+
+        // ts < 200 -> v1 evicted -> Drifted { latest_schema_ts: 300, latest_version: 3 }.
+        match ic.resolve_for_external_ts(150) {
+            ExternalTsSchema::Drifted {
+                latest_schema_ts,
+                latest_version,
+            } => {
+                assert_eq!(latest_schema_ts, 300);
+                assert_eq!(latest_version, 3);
+            }
+            _ => panic!("expected Drifted when older schema was evicted"),
+        }
+
+        // Latest entry with unknown timestamp (0) in a multi-entry cache [v4@0, v3@300]
+        // must NOT treat ts=150 as Latest(v4): report Drifted instead.
+        ic.insert(mock(4), 0);
+        match ic.resolve_for_external_ts(150) {
+            ExternalTsSchema::Drifted {
+                latest_schema_ts,
+                latest_version,
+            } => {
+                assert_eq!(latest_schema_ts, 0);
+                assert_eq!(latest_version, 4);
+            }
+            _ => panic!("expected Drifted when latest_ts == 0 in multi-entry cache"),
+        }
     }
 }

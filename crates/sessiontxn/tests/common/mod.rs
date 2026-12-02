@@ -21,7 +21,8 @@ use tidb_kv::version::Version;
 use tidb_sessionctx::variable::session::SessionVars;
 use tidb_sessionctx::variable::session_state::KVVars;
 use tidb_sessiontxn::sctx::{
-    InfoSchemaRef, LazyTxn, Oracle, PlanInfo, PlanKind, SessionCtx, StmtInfo, TsFuture, TxnTsFuture,
+    ExternalReadTs, InfoSchemaRef, LazyTxn, Oracle, PlanInfo, PlanKind, SessionCtx, StmtInfo,
+    TsFuture, TxnTsFuture,
 };
 
 // ---------------------------------------------------------------- mocks
@@ -176,6 +177,9 @@ pub struct MockSession {
     pub is: InfoSchemaRef,
     pub store: Arc<MockStore>,
     pub oracle: Arc<MockOracle>,
+    pub external_read_ts: Option<ExternalReadTs>,
+    pub external_is: Option<InfoSchemaRef>,
+    pub zero_ts_kv_plans: usize,
 }
 
 pub struct NoGlobals;
@@ -212,6 +216,9 @@ impl MockSession {
             )),
             store: Arc::new(MockStore::default()),
             oracle: Arc::new(MockOracle::default()),
+            external_read_ts: None,
+            external_is: None,
+            zero_ts_kv_plans: 0,
         }
     }
 
@@ -275,6 +282,15 @@ impl SessionCtx for MockSession {
     fn get_oracle(&self) -> Arc<dyn Oracle> {
         self.oracle.clone()
     }
+    fn external_read_ts(&self) -> Option<ExternalReadTs> {
+        self.external_read_ts
+    }
+    fn external_info_schema(&self) -> Option<InfoSchemaRef> {
+        self.external_is.clone()
+    }
+    fn note_zero_ts_kv_plan(&mut self) {
+        self.zero_ts_kv_plans += 1;
+    }
 }
 
 pub struct PointGet;
@@ -285,6 +301,34 @@ impl PlanInfo for PointGet {
     }
     fn is_point_get_with_pk_or_unique_key_by_auto_commit(&self, vars: &SessionVars) -> bool {
         vars.is_autocommit() && !vars.in_txn()
+    }
+}
+
+pub struct NonKvPlan;
+
+impl PlanInfo for NonKvPlan {
+    fn plan_kind(&self) -> PlanKind<'_> {
+        PlanKind::Other
+    }
+    fn is_point_get_with_pk_or_unique_key_by_auto_commit(&self, _vars: &SessionVars) -> bool {
+        false
+    }
+    fn reads_kv(&self) -> bool {
+        false
+    }
+}
+
+pub struct TableScanPlan;
+
+impl PlanInfo for TableScanPlan {
+    fn plan_kind(&self) -> PlanKind<'_> {
+        PlanKind::Other
+    }
+    fn is_point_get_with_pk_or_unique_key_by_auto_commit(&self, _vars: &SessionVars) -> bool {
+        false
+    }
+    fn reads_kv(&self) -> bool {
+        true
     }
 }
 

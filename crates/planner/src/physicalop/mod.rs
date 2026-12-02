@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use crate::base::PhysicalPlan;
+use crate::base::{PhysicalKind, PhysicalPlan};
 
 pub mod base_physical_plan;
 
@@ -77,6 +77,46 @@ pub fn count_clone_node() {
 // glue: N1 (diagnostic counter of copy-on-write copies)
 pub fn clone_node_calls() -> u64 {
     CLONE_NODE_CALLS.with(|c| c.get())
+}
+
+/// Returns `true` if executing `plan` reads from TiKV (any KV access operator, or an
+/// `EXPLAIN ANALYZE` whose target plan reads from TiKV).
+///
+/// Used by the external read-TS (`ZeroNonKv`) path to verify that plans expected to be
+/// pure non-KV (`read_ts == 0`) do not attempt to open a TiKV snapshot at timestamp `0`.
+// glue: shadow-read zero-TS KV operator detection (no Go counterpart)
+pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
+    match plan.kind() {
+        PhysicalKind::PointGet
+        | PhysicalKind::TableReader
+        | PhysicalKind::TableScan
+        | PhysicalKind::IndexReader
+        | PhysicalKind::IndexLookUpReader
+        | PhysicalKind::IndexScan
+        | PhysicalKind::LocalIndexLookUp => true,
+        PhysicalKind::TableDual | PhysicalKind::Simple => false,
+        PhysicalKind::Explain => plan
+            .as_any()
+            .downcast_ref::<crate::core::common_plans::Explain>()
+            .is_some_and(|exp| {
+                exp.analyze
+                    && exp
+                        .target_plan
+                        .as_deref()
+                        .is_some_and(physical_plan_reads_kv)
+            }),
+        PhysicalKind::Selection
+        | PhysicalKind::Projection
+        | PhysicalKind::Limit
+        | PhysicalKind::Sort
+        | PhysicalKind::TopN
+        | PhysicalKind::NominalSort
+        | PhysicalKind::HashAgg
+        | PhysicalKind::StreamAgg => plan
+            .children()
+            .iter()
+            .any(|c| physical_plan_reads_kv(c.as_dyn())),
+    }
 }
 
 /// The per-type methods of [`crate::PhysicalPlan`] for an operator that is `Clone` and
@@ -205,4 +245,70 @@ macro_rules! physical_plan_boilerplate {
             ::std::sync::Arc::new(self.clone())
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::common_plans::{Explain, Simple, SimpleStmt};
+    use crate::core::physical_plans::{
+        PhysicalLimit, PhysicalProjection, PhysicalTableDual, PhysicalTableReader,
+    };
+    use crate::core::point_get_plan::PointGetPlan;
+
+    #[test]
+    fn physical_plan_reads_kv_classifies_operators_and_explain() {
+        let dual: PhysicalPlanRef = Arc::new(PhysicalTableDual::default());
+        assert!(!physical_plan_reads_kv(dual.as_dyn()));
+
+        let simple: PhysicalPlanRef = Arc::new(Simple {
+            base: BasePhysicalPlan::default(),
+            schema: crate::Schema::default(),
+            output_names: vec![],
+            stmt: SimpleStmt::SetSessionStates(String::new()),
+            stale_txn_start_ts: 0,
+            is_from_remote: false,
+            is_refreshed: false,
+            resolve_ctx: None,
+        });
+        assert!(!physical_plan_reads_kv(simple.as_dyn()));
+
+        let point_get: PhysicalPlanRef = Arc::new(PointGetPlan::default());
+        assert!(physical_plan_reads_kv(point_get.as_dyn()));
+
+        let table_reader: PhysicalPlanRef = Arc::new(PhysicalTableReader::default());
+        assert!(physical_plan_reads_kv(table_reader.as_dyn()));
+
+        // Projection over TableDual is non-KV; Projection over PointGet is KV.
+        let mut proj_dual = PhysicalProjection::default();
+        proj_dual.children_mut().push(Arc::clone(&dual));
+        assert!(!physical_plan_reads_kv(&proj_dual));
+
+        let mut limit_kv = PhysicalLimit::default();
+        limit_kv.children_mut().push(Arc::clone(&table_reader));
+        assert!(physical_plan_reads_kv(&limit_kv));
+
+        // EXPLAIN without ANALYZE does not read KV even if its target plan does.
+        let explain_no_analyze = Explain {
+            target_plan: Some(Arc::clone(&point_get)),
+            analyze: false,
+            ..Default::default()
+        };
+        assert!(!physical_plan_reads_kv(&explain_no_analyze));
+
+        // EXPLAIN ANALYZE reads KV iff its target plan reads KV.
+        let explain_analyze_kv = Explain {
+            target_plan: Some(Arc::clone(&point_get)),
+            analyze: true,
+            ..Default::default()
+        };
+        assert!(physical_plan_reads_kv(&explain_analyze_kv));
+
+        let explain_analyze_dual = Explain {
+            target_plan: Some(Arc::clone(&dual)),
+            analyze: true,
+            ..Default::default()
+        };
+        assert!(!physical_plan_reads_kv(&explain_analyze_dual));
+    }
 }

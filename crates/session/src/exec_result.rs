@@ -155,6 +155,7 @@ impl ExecStmtResult {
         let r = rs.next(&mut run.stmt, core, req).await;
         self.put(rs);
         if let Err(e) = &r {
+            core.sctx.record_external_read_runtime_error(e);
             run.last_errs.push(e.clone());
         }
         r
