@@ -21,8 +21,8 @@ use crate::schema_validator::SchemaCheckError;
 use crate::schema_validator::SchemaCheckRetry;
 use crate::schema_validator::SchemaValidator;
 
-/// Default schema lease for `tidb-rs` (owner decision `D5 = (b)`, `D06.5` spec §6 #14): 15 s
-/// (Go TiDB v8.5.8 defaults `--lease` to 45 s).
+/// Default schema lease for `tidb-rs` (matching Go TiDB v8.5.8 `DefSchemaLease = 45s`; owner
+/// decision 2026-12-02 replacing D5's 15s default, reloaded every 15s).
 pub const DEF_SCHEMA_LEASE: Duration = tidb_domain::DEFAULT_SCHEMA_LEASE;
 
 /// Bounds of the health state machine.
@@ -103,6 +103,12 @@ pub(crate) struct Health {
     /// registration. A reload at a TSO taken after registering is what makes the owner's
     /// later waits include this node (see the ADR), so earlier cycles do not count.
     cycle_ok_at: Option<Instant>,
+    /// Whether this node has completed at least one full synced cycle since startup. Once
+    /// synced, reads that Go serves on its cached `InfoSchema` (autocommit MaxTS point gets,
+    /// new-stack reads) keep serving across schema-lease expiry and PD outages until
+    /// `SafePointCache::check_visibility` expires (~99s), matching Go v8.5.8 (owner decision
+    /// 2026-12-02).
+    ever_synced: bool,
     /// Newest `global_schema_version` seen in etcd.
     global_seen: i64,
     /// Since when the loaded version has been below `global_seen`.
@@ -117,6 +123,7 @@ impl Health {
             registered_at: None,
             lease_deadline: None,
             cycle_ok_at: None,
+            ever_synced: false,
             global_seen: 0,
             behind_since: None,
             validator: SchemaValidator::new(limits.schema_lease),
@@ -476,28 +483,45 @@ impl Registry {
         }
     }
 
-    /// The version of the loaded schema that a statement on the new stack (the ported SQL
-    /// layer) may plan with now, or why none may: synced mode is not admissible
-    /// ([`Registry::admissible`]: the node is not registered, its etcd lease is not proven
-    /// alive, the schema lease has expired, it is about to deregister, ...), or the ported
-    /// domain's last reload failed and none has succeeded since. The router sends a statement
-    /// to the new stack only when this version equals the new stack's InfoSchema version.
+    /// The newest loaded schema once initial cluster sync has completed, regardless of whether
+    /// the schema lease has since expired or the node has deregistered during a PD outage.
     ///
-    /// The new stack has no schema validator and takes no [`StmtGuard`]: unlike a synced
-    /// statement, nothing re-checks its result against the schema lease or the registration
-    /// epoch. Outside these conditions its statements therefore run on the PoC, whose synced
-    /// path checks them, or whose ADR 0003 path reads the schema at the statement's own
-    /// timestamp. Each switch between the two is logged once.
-    pub fn new_stack_schema_version(&self, now: Instant) -> Result<i64, &'static str> {
+    /// Matches Go v8.5.8's read path (`do.InfoSchema()`, owner decision 2026-12-02): autocommit
+    /// MaxTS point gets and name resolution do not check the schema lease and keep serving on
+    /// the cached schema until `SafePointCache::check_visibility` expires (~99s).
+    pub fn cached_schema_for_read(&self) -> Option<Arc<InfoSchema>> {
+        let state = self.lock();
+        if state.health.ever_synced {
+            state.schema.clone()
+        } else {
+            None
+        }
+    }
+
+    /// The version of the loaded schema that a statement on the new stack (the ported SQL
+    /// layer) may plan with now, or why none may: the node has not completed initial sync yet,
+    /// or the ported domain's last reload failed after the PoC reloaded. The router sends a
+    /// statement to the new stack only when this version equals the new stack's InfoSchema
+    /// version.
+    ///
+    /// Per owner decision (2026-12-02), once initial sync has completed, reads follow Go
+    /// v8.5.8 (`do.InfoSchema()`, `optimistic.go:128-171`, `common_plans.go:1450-1495`): schema
+    /// lease expiry and PD/etcd outages do not fall back to the PoC/TSO path; autocommit MaxTS
+    /// point gets keep serving on the cached schema until `SafePointCache::check_visibility`
+    /// fails (~99s), and non-MaxTS reads fail on PD TSO timeout as in Go. Each pause/resume
+    /// transition is logged once.
+    pub fn new_stack_schema_version(&self, _now: Instant) -> Result<i64, &'static str> {
         let mut state = self.lock();
-        let r = match state.health.not_admissible(now, &self.limits) {
-            Some(why) => Err(why),
-            None if state.ported_reload_failed => Err("ported domain reload failed"),
-            None => state
+        let r = if !state.health.ever_synced {
+            Err("not registered")
+        } else if state.ported_reload_failed {
+            Err("ported domain reload failed")
+        } else {
+            state
                 .schema
                 .as_ref()
                 .map(|s| s.version())
-                .ok_or("no schema loaded"),
+                .ok_or("no schema loaded")
         };
         let paused = r.err();
         let switched = state.new_stack_paused != paused.is_some();
@@ -645,6 +669,7 @@ impl Registry {
         if state.health.registered_at.is_some_and(|r| started >= r) {
             let t = state.health.cycle_ok_at.get_or_insert(started);
             *t = (*t).max(started);
+            state.health.ever_synced = true;
         }
     }
 
@@ -822,84 +847,71 @@ mod tests {
         assert!(r.should_deregister(t0));
     }
 
-    /// The version the new stack may plan with follows admission, and a failed reload of
-    /// the ported domain withholds it until a later one succeeds.
+    /// Once initial sync has completed, the new stack keeps serving its cached InfoSchema
+    /// across schema lease expiry, etcd lease loss, and deregistration (matching Go v8.5.8's
+    /// read path, owner decision 2026-12-02). Only an uninitialized node or a failed reload of
+    /// the ported domain pauses the new stack.
     #[test]
-    fn new_stack_schema_version_needs_an_admissible_lease() {
+    fn new_stack_schema_version_matches_go_read_path_across_lease_expiry() {
         let t0 = Instant::now();
-        // Never registered.
+        // Never synced.
         let r = Registry::new(limits());
         r.install(schema(10), t0);
+        assert!(r.cached_schema_for_read().is_none());
         assert_eq!(r.new_stack_schema_version(t0), Err("not registered"));
         assert_eq!(r.stats().new_stack_pauses, 1);
-        // Healthy.
+        // Healthy after initial sync.
         let r = healthy(t0);
+        assert_eq!(r.cached_schema_for_read().unwrap().version(), 10);
         assert_eq!(r.new_stack_schema_version(t0), Ok(10));
-        // The schema lease runs out (no reload for a lease) before the node deregisters:
-        // the cycles keep completing, so only the lease stops admission.
+        // The schema lease runs out (no reload for a lease): PoC admission stops, but
+        // cached reads and new-stack reads continue without falling back to TSO.
         r.cycle_completed(t0 + 4 * S);
-        assert_eq!(r.new_stack_schema_version(t0 + 4 * S), Ok(10));
         assert!(!r.should_deregister(t0 + 5 * S));
-        assert_eq!(
-            r.new_stack_schema_version(t0 + 5 * S),
-            Err("schema lease expired")
-        );
-        // A reload renews it.
-        r.reloaded(tso(5.0), t0 + 5 * S, 10, false);
+        assert!(!r.admissible(t0 + 5 * S));
+        assert_eq!(r.cached_schema_for_read().unwrap().version(), 10);
         assert_eq!(r.new_stack_schema_version(t0 + 5 * S), Ok(10));
-        // The ported domain's reload fails: withheld, though synced mode is admissible.
+        // The ported domain's reload fails relative to PoC: withheld until a later reload succeeds.
         r.ported_reloaded(false);
-        assert!(r.admissible(t0 + 5 * S));
         assert_eq!(
             r.new_stack_schema_version(t0 + 5 * S),
             Err("ported domain reload failed")
         );
         r.ported_reloaded(true);
         assert_eq!(r.new_stack_schema_version(t0 + 5 * S), Ok(10));
-        // Deregistered.
+        // Deregistered (e.g. during a PD outage): cached reads still continue until SafePointCache
+        // expires (~99s), matching Go.
         assert!(r.deregister());
-        assert_eq!(
-            r.new_stack_schema_version(t0 + 5 * S),
-            Err("not registered")
-        );
-        // Three pauses of this registry (the lease, the ported reload, deregistering), each
-        // logged once.
-        assert_eq!(r.stats().new_stack_pauses, 3);
-        // The etcd lease is gone.
+        assert!(!r.admissible(t0 + 5 * S));
+        assert_eq!(r.cached_schema_for_read().unwrap().version(), 10);
+        assert_eq!(r.new_stack_schema_version(t0 + 5 * S), Ok(10));
+        // Only the ported reload failure paused this registry after initial sync.
+        assert_eq!(r.stats().new_stack_pauses, 1);
+        // Etcd lease lost during a PD outage: cached reads still continue.
         let r = healthy(t0);
         let epoch = r.lock().epoch;
         r.lease_lost(epoch);
-        assert_eq!(
-            r.new_stack_schema_version(t0),
-            Err("etcd lease not proven alive")
-        );
+        assert!(!r.admissible(t0));
+        assert_eq!(r.cached_schema_for_read().unwrap().version(), 10);
+        assert_eq!(r.new_stack_schema_version(t0), Ok(10));
     }
 
-    /// One outage is one switch to paused, however often the reason changes during it
-    /// (here the schema lease runs out first, then the node deregisters), and however many
-    /// statements ask.
+    /// One pause transition is counted once per outage, however many statements ask.
     #[test]
     fn new_stack_pause_is_counted_once_per_outage() {
         let t0 = Instant::now();
         let r = healthy(t0);
         assert_eq!(r.new_stack_schema_version(t0), Ok(10));
-        r.cycle_completed(t0 + 4 * S);
+        r.ported_reloaded(false);
         for _ in 0..3 {
             assert_eq!(
                 r.new_stack_schema_version(t0 + 5 * S),
-                Err("schema lease expired")
+                Err("ported domain reload failed")
             );
         }
-        assert!(r.deregister());
-        assert_eq!(
-            r.new_stack_schema_version(t0 + 5 * S),
-            Err("not registered")
-        );
         assert_eq!(r.stats().new_stack_pauses, 1);
-        // Recovery, then a second outage.
-        r.registered(t0 + 6 * S, t0 + 96 * S);
-        r.reloaded(tso(6.0), t0 + 6 * S, 10, false);
-        r.cycle_completed(t0 + 6 * S);
+        // Recovery, then a second ported-reload failure.
+        r.ported_reloaded(true);
         assert_eq!(r.new_stack_schema_version(t0 + 6 * S), Ok(10));
         assert_eq!(r.stats().new_stack_pauses, 1);
         r.ported_reloaded(false);
@@ -998,18 +1010,12 @@ mod tests {
     }
 
     /// #136: the meta region's leader is on a killed TiKV, so reloads fail for ~12 s. With
-    /// Go's 45 s schema lease (and with tidb-rs's default 15 s lease per D5 = (b)) the node
-    /// keeps admitting statements on the cached schema and stays registered; both end only
-    /// when the lease runs out.
+    /// the default 45 s schema lease (matching Go's `DefSchemaLease`) the node stays registered
+    /// and keeps admitting synced statements until the lease runs out.
     #[test]
     fn failing_reloads_within_the_lease_keep_admitting() {
         let t0 = Instant::now();
-        let go_45s = Limits {
-            schema_lease: 45 * S,
-            max_staleness: 45 * S,
-            ..Limits::default()
-        };
-        let r = Registry::new(go_45s);
+        let r = Registry::new(Limits::default());
         r.install(schema(10), t0);
         r.registered(t0, t0 + 90 * S);
         r.reloaded(tso(0.0), t0, 10, false);
@@ -1027,7 +1033,7 @@ mod tests {
         r.cycle_completed(t0 + 12 * S);
         assert!(r.admissible(t0 + 50 * S));
         // No reload for a whole lease (45 s): stop admitting, then deregister.
-        let r = Registry::new(go_45s);
+        let r = Registry::new(Limits::default());
         r.install(schema(10), t0);
         r.registered(t0, t0 + 1000 * S);
         r.reloaded(tso(0.0), t0, 10, false);
@@ -1035,18 +1041,6 @@ mod tests {
         assert!(r.admissible(t0 + 44 * S));
         assert!(!r.admissible(t0 + 45 * S));
         assert!(r.should_deregister(t0 + 45 * S));
-
-        // Same invariant under the default 15 s lease (D5 = (b)): 12 s failover stays
-        // admissible; 15 s without reload expires and deregisters.
-        let r = Registry::new(Limits::default());
-        r.install(schema(10), t0);
-        r.registered(t0, t0 + 1000 * S);
-        r.reloaded(tso(0.0), t0, 10, false);
-        r.cycle_completed(t0);
-        assert!(r.admissible(t0 + 12 * S));
-        assert!(r.admissible(t0 + 14 * S));
-        assert!(!r.admissible(t0 + 15 * S));
-        assert!(r.should_deregister(t0 + 15 * S));
     }
 
     /// Lucky's invariant on #136: admission window <= registration window. At every instant
@@ -1144,8 +1138,8 @@ mod tests {
     #[test]
     fn max_staleness_must_cover_the_lease() {
         assert!(Limits::default().check().is_ok());
-        assert_eq!(Limits::default().schema_lease, Duration::from_secs(15));
-        assert_eq!(Limits::default().max_staleness, Duration::from_secs(15));
+        assert_eq!(Limits::default().schema_lease, Duration::from_secs(45));
+        assert_eq!(Limits::default().max_staleness, Duration::from_secs(45));
         let short = Limits {
             max_staleness: 5 * S,
             ..Limits::default()

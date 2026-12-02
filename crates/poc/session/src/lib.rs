@@ -1049,22 +1049,24 @@ impl PocState {
         Ok(rs)
     }
 
-    /// Whether statements may currently run in synced mode (no early TSO is requested then).
+    /// Whether statements may currently run on the cached synced schema (no early TSO is
+    /// requested then, including after lease expiry once initial sync has completed so
+    /// autocommit MaxTS point gets match Go's read path without spawning TSO requests).
     fn synced_mode(&self) -> bool {
-        self.shared
-            .sync
-            .as_ref()
-            .is_some_and(|s| s.registry().admissible(Instant::now()))
+        self.shared.sync.as_ref().is_some_and(|s| {
+            let r = s.registry();
+            r.admissible(Instant::now()) || r.cached_schema_for_read().is_some()
+        })
     }
 
-    /// The schema to resolve names with: the synced one, else the one visible at a fresh TSO.
+    /// The schema to resolve names with: the synced/cached one (matching Go `do.InfoSchema()`),
+    /// else the one visible at a fresh TSO when schema sync is off or not yet initialized.
     async fn name_schema(&mut self) -> Result<Arc<InfoSchema>, SqlError> {
-        if let Some(is) = self
-            .shared
-            .sync
-            .as_ref()
-            .and_then(|s| s.registry().schema_if_admissible(Instant::now()))
-        {
+        if let Some(is) = self.shared.sync.as_ref().and_then(|s| {
+            let r = s.registry();
+            r.schema_if_admissible(Instant::now())
+                .or_else(|| r.cached_schema_for_read())
+        }) {
             return Ok(is);
         }
         Ok(self.begin_read().await?.1)
@@ -1268,7 +1270,10 @@ impl PocState {
     }
 
     /// A SELECT that reads a table as its own (autocommit) transaction: in synced mode with
-    /// the synced schema, else at a fresh TSO with the schema visible there.
+    /// the synced schema; past schema-lease expiry or deregistration, autocommit MaxTS point
+    /// gets keep serving on the cached schema until `SafePointCache::check_visibility` fails
+    /// (~99s), matching Go v8.5.8 (owner decision 2026-12-02); other reads fall back to a fresh
+    /// TSO with the schema visible there.
     async fn autocommit_read(
         &mut self,
         sel: &Select,
@@ -1277,30 +1282,38 @@ impl PocState {
         read_opts: &poc_kv::ReadOptions,
     ) -> Result<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>), SqlError> {
         let mut ts = ts;
-        let admitted = self
-            .shared
-            .sync
-            .as_ref()
-            .and_then(|s| s.registry().admit(Instant::now()));
-        let synced = match admitted {
-            Some(admission) => {
+        if let Some(sync) = self.shared.sync.as_ref() {
+            if let Some(admission) = sync.registry().admit(Instant::now()) {
                 // A TSO requested before admission (the node entered synced mode in between)
                 // may predate the admitted schema's load; take a fresh one instead.
                 ts = None;
-                self.synced_read(sel, params, admission, read_opts).await?
+                if let Some(done) = self.synced_read(sel, params, admission, read_opts).await? {
+                    return Ok(done);
+                }
+            } else if let Some(schema) = sync.registry().cached_schema_for_read()
+                && let Ok(plan) = self.plan(sel, &schema, params)
+                && max_ts_point_get(&plan)
+            {
+                // Match Go v8.5.8 (`optimistic.go:128-171`, `common_plans.go:1450-1495`):
+                // autocommit point gets at MaxTS do not check the schema lease and keep serving
+                // on the cached InfoSchema until `SafePointCache::check_visibility` (~99s).
+                self.timer.set_kind(Kind::of(&plan));
+                self.timer.mark(Phase::Plan);
+                let mut snapshot = self
+                    .shared
+                    .kv
+                    .latest_snapshot_with_options(read_opts.clone());
+                let cx = self.exec_ctx(schema.version());
+                let rows = poc_executor::read_source(&plan, &mut snapshot, &cx).await?;
+                self.timer.mark(Phase::KvRead);
+                return Ok((plan, rows));
             }
-            None => None,
-        };
-        Ok(match synced {
-            Some(done) => done,
-            None => {
-                let ts = ts.unwrap_or_else(|| TsFuture::request(&self.shared.kv));
-                let (plan, rows, _) = self
-                    .read_at(sel, params, ReadTs::Future(ts), None, read_opts)
-                    .await?;
-                (plan, rows)
-            }
-        })
+        }
+        let ts = ts.unwrap_or_else(|| TsFuture::request(&self.shared.kv));
+        let (plan, rows, _) = self
+            .read_at(sel, params, ReadTs::Future(ts), None, read_opts)
+            .await?;
+        Ok((plan, rows))
     }
 
     /// Whether the statement runs in a transaction (D05.4 spec §6): the session is in one, or
@@ -1579,14 +1592,19 @@ impl PocState {
         let cx = self.exec_ctx(schema.version());
         let rows = poc_executor::read_source(&plan, &mut snapshot, &cx).await;
         self.timer.mark(Phase::KvRead);
-        // Fencing, then the schema lease at the read TS (Go: `SchemaChecker.Check`).
-        match guard.check_results(start_ts).await {
-            ResultCheck::Valid => {}
-            ResultCheck::Fallback => return Ok(None),
-            ResultCheck::Err(e) => {
-                let msg = e.to_string();
-                let src = tidb_base::Error::plain(format!("[domain:{}]{msg}", e.code())).trace();
-                return Err(SqlError::new(e.code(), msg).with_source_err(src));
+        // Autocommit MaxTS point gets (`start_ts == None`) match Go v8.5.8 (owner decision
+        // 2026-12-02): do not check the schema lease or fall back to a TSO read on expiry;
+        // visibility is gated by `SafePointCache::check_visibility` (~99s).
+        if let Some(ts) = start_ts {
+            match guard.check_results(Some(ts)).await {
+                ResultCheck::Valid => {}
+                ResultCheck::Fallback => return Ok(None),
+                ResultCheck::Err(e) => {
+                    let msg = e.to_string();
+                    let src =
+                        tidb_base::Error::plain(format!("[domain:{}]{msg}", e.code())).trace();
+                    return Err(SqlError::new(e.code(), msg).with_source_err(src));
+                }
             }
         }
         self.mdl = Some(guard);

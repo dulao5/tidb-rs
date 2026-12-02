@@ -140,7 +140,7 @@ impl SyncConfig {
             pd_endpoints,
             info,
             lease_ttl: Duration::from_secs(90),
-            tick: Duration::from_secs(1),
+            tick: tidb_domain::DEFAULT_SCHEMA_RELOAD_INTERVAL,
             mdl_recheck: Duration::from_millis(50),
             limits: Limits::default(),
             dag,
@@ -711,7 +711,9 @@ impl SchemaSync {
                 return Err(Error::Other(format!("domain init: {e}")));
             }
             inner.server_id.store(ported.server_id(), Ordering::SeqCst);
-            inner.registry.ported_reloaded(!ported.is_lease_expired());
+            inner
+                .registry
+                .ported_reloaded(ported.info_schema().is_some());
             if let Err(e) = ported.start(&inner.ctrl_handle) {
                 ported.close().await;
                 return Err(Error::Other(format!("domain start: {e}")));
@@ -1471,8 +1473,10 @@ impl Inner {
             let maybe_ts = *last_ts.lock();
             if self.cfg.use_domain_sync_loop {
                 // `Domain::load_schema_in_loop` drives `ported.reload()` independently; reflect
-                // its live lease health in `Registry` without double-reloading `ported`.
-                self.registry.ported_reloaded(!ported.is_lease_expired());
+                // whether `ported` has loaded a schema without gating reads on lease expiry
+                // (owner decision 2026-12-02: match Go's read path).
+                self.registry
+                    .ported_reloaded(ported.info_schema().is_some());
             } else if let Some(ts) = maybe_ts {
                 let r = ported.reload_at(ts).await;
                 if let Err(e) = &r {
@@ -1482,9 +1486,9 @@ impl Inner {
                     );
                 }
                 self.registry.ported_reloaded(r.is_ok());
-            } else if poc_res.is_err() {
-                self.registry.ported_reloaded(false);
             }
+            // When `maybe_ts` is `None` (PD/TSO unreachable so PoC did not advance either),
+            // keep `ported_reload_failed` unchanged so cached reads continue as in Go.
         }
         poc_res
     }

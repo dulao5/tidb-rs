@@ -359,8 +359,8 @@ impl ServerInfo {
             ip,
             listening_port,
             status_port,
-            // D5 = (b) (D06.5 spec §6 #14): default schema lease is 15s.
-            lease: "15s".to_owned(),
+            // Match Go TiDB v8.5.8 DefSchemaLease (45s; owner decision 2026-12-02, D06.5 D5).
+            lease: "45s".to_owned(),
             start_timestamp,
             server_id: 0,
             labels,

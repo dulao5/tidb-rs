@@ -209,6 +209,7 @@ async fn setup_with(listening_port: u32, customize: impl FnOnce(&mut SyncConfig)
     // A short schema lease keeps the stuck-loop test short (the default is Go's 45 s).
     cfg.limits.schema_lease = Duration::from_secs(5);
     cfg.limits.max_staleness = Duration::from_secs(5);
+    cfg.tick = Duration::from_secs(1);
     customize(&mut cfg);
     let sync = SchemaSync::start(kv.clone(), cfg).await.unwrap();
     assert!(
@@ -372,19 +373,22 @@ async fn stuck_sync_loop_deregisters_and_falls_back() {
     );
     assert!(ddl_took < bound + Duration::from_secs(5));
 
-    // Fallback path: correct results with the new column, no synced admissions.
+    // While stalled and deregistered: non-MaxTS reads take the ADR 0003 fallback (seeing the
+    // new column with no synced admissions), whereas autocommit MaxTS point gets keep serving
+    // from the cached schema without requesting a TSO (matching Go's read path, owner decision
+    // 2026-12-02) until the sync loop resumes and reloads.
     let admitted = registry.stats().admitted;
-    let r = env.same(&mut s, "SELECT * FROM a WHERE id = 1").await;
+    let r = env.same(&mut s, "SELECT * FROM a ORDER BY id").await;
     assert_eq!(r[0].len(), 3);
-    env.same(&mut s, "SELECT * FROM a ORDER BY id").await;
     assert_eq!(registry.stats().admitted, admitted, "no synced statements");
 
-    // Resume: re-registers, synced again.
+    // Resume: re-registers, reloads the new schema, synced again.
     env.sync.set_stalled(false);
     assert!(env.sync.wait_admissible(Duration::from_secs(15)).await);
     let stats = registry.stats();
     assert_eq!((stats.registrations, stats.deregistrations), (2, 1));
-    env.same(&mut s, "SELECT * FROM a WHERE id = 3").await;
+    let r = env.same(&mut s, "SELECT * FROM a WHERE id = 3").await;
+    assert_eq!(r[0].len(), 3);
     assert_eq!(registry.stats().admitted, admitted + 1);
     timed_ddl(&env.port, &format!("ALTER TABLE {DB}.a DROP COLUMN c"));
     env.same(&mut s, "SELECT * FROM a ORDER BY id").await;

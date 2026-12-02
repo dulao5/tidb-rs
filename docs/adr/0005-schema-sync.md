@@ -64,8 +64,9 @@ the node then behaves exactly as in phase A and writes nothing to etcd.
 ### Schema domain (background, `SchemaSync::sync_loop`)
 
 - Watches `/tidb/ddl/global_schema_version` (Go's `GlobalVersionCh`) and also runs a *full
-  cycle* every 1 s. Go polls every lease/2 = 22.5 s, but our tick is also our health
-  heartbeat.
+  cycle* every `min(lease/2, 15s)` (15 s for the default 45 s lease, per owner decision
+  2026-12-02; each successful reload extends the 45 s lease validity to `now + 45s`). Go polls
+  every `lease/2 = 22.5 s`.
 - A full cycle:
   1. Take a fresh TSO and read the *effective* schema version there (ADR 0003: the version
      whose diff exists).
@@ -117,14 +118,17 @@ version ahead of an in-flight statement.
   a cached table. Every tidb-rs statement is autocommit, and there are no unique-index point
   gets or batch point gets yet.
 - **Other reads** take a TSO (requested after planning) and read no schema version.
-- **Fencing.** When the read completes, the result is accepted only if the node is still in
-  the registration epoch it was admitted in *and* the etcd lease is proven alive for at least
-  3 more seconds (`StmtGuard::results_valid`). Otherwise the result is discarded and the
-  statement runs again on the ADR 0003 path. Then the schema lease is checked at the read TS
-  (`StmtGuard::check_results`, see "Schema lease"); if it has expired there and no reload
-  renews it, the statement also runs again on the ADR 0003 path.
-- **Name resolution.** `USE` and `COM_STMT_PREPARE` resolve names against the synced schema
-  when it is admissible, and against the schema at a fresh TSO otherwise.
+- **Fencing.** For non-MaxTS synced reads on the PoC path, when the read completes the result
+  is accepted only if the node is still in the registration epoch it was admitted in *and* the
+  etcd lease is proven alive for at least 3 more seconds (`StmtGuard::results_valid`), and the
+  schema lease is checked at the read TS (`StmtGuard::check_results`). Per owner decision
+  (2026-12-02), autocommit MaxTS point gets and new-stack reads follow Go v8.5.8
+  (`optimistic.go:128-171`, `common_plans.go:1450-1495`): they do not check the schema lease or
+  fall back to the ADR 0003 TSO path on lease expiry, and instead keep serving on the cached
+  `InfoSchema` until `SafePointCache::check_visibility` expires (~99 s, returning `9001`).
+- **Name resolution.** `USE` and `COM_STMT_PREPARE` resolve names against the synced/cached
+  schema once initial sync has completed (matching Go `do.InfoSchema()`), and against the
+  schema at a fresh TSO otherwise.
 
 **MaxTS lock semantics** (client-rust `tidb-rs/maxts`, `get_at_max_ts`) follow client-go's
 `KVSnapshot.get` with `version == maxTimestamp` together with TiKV's `point_getter` /
@@ -168,29 +172,29 @@ The node registers again only from the sync loop and only after a successful rel
 admits statements again only after a full cycle that started after the new registration and
 a reload at a TSO taken after it.
 
-### Schema lease (#136)
+### Schema lease (#136, updated 2026-12-02)
 
-Go TiDB keeps running statements on its cached schema while a reload is slow or failing,
-for one schema lease (`pkg/domain/schema_validator.go`, ported in
-`crates/poc/domain/src/schema_validator.rs`):
+> **Owner decision (2026-12-02):** Match Go v8.5.8's read path rather than stopping cached reads
+> on schema-lease expiry. In Go TiDB v8.5.8, `SchemaValidator` is checked only when committing
+> a write transaction (`pkg/sessiontxn/isolation/base.go:577`); autocommit point gets at MaxTS
+> (`pkg/sessiontxn/isolation/optimistic.go:128-171`, `pkg/planner/core/common_plans.go:1450-1495`)
+> never check the schema lease and keep serving on the cached `InfoSchema` until client-go's
+> `SafePointCache::CheckVisibility` expires (~99 s, returning `9001`). Accordingly:
+>
+> - The default schema lease is `45 s` (Go's `DefSchemaLease`), reloaded every `15 s`
+>   (`min(lease/2, 15s)`), with each successful reload extending validity to `now + 45s`.
+> - Once initial cluster sync has completed, neither the VS1 router (new stack) nor PoC
+>   autocommit MaxTS point gets fall back to the ADR 0003 TSO path on schema-lease expiry or
+>   PD/etcd outage; they keep serving on the cached schema until `SafePointCache::check_visibility`
+>   fails at ~99 s (`9001`), matching Go.
+> - The watchdog still deregisters a stuck node after `max_staleness` (default `45 s`) so DDL
+>   on Go TiDB is never blocked by a stuck node, and non-MaxTS reads on the PoC path still
+>   re-check fencing / fall back to ADR 0003 when deregistered.
 
 - Every successful reload renews the lease at the TSO it read the schema version at, whether
   or not the version changed (`Domain.Reload` → `SchemaValidator.Update`).
-- A synced statement's reads are accepted only if its read TS is at most one lease after that
-  TSO (`SchemaValidator.Check`, measured in TSO, not on the local clock). Otherwise it waits
-  for a reload as Go's `SchemaChecker.CheckBySchemaVer` does (10 × 500 ms). A point get at
-  MaxTS has no TS; it and admission use the same bound on the monotonic clock, counted from
-  when the reload *requested* its TSO, which never expires later than the TSO bound.
-- The TS checked is always one fetched for this statement after its admission ("now"),
-  never a transaction's `start_ts`. Explicit transactions (D05.4) must not pass their
-  `start_ts`: the lease bounds the schema's age at the read, not at the transaction's start.
-- **Reads never return `ErrInfoSchemaExpired` (8027).** Past the lease, both cases fall back
-  to the ADR 0003 per-statement path: a new statement is not admitted, and an admitted
-  statement whose read TS crossed the expiry (and that no reload renewed while it waited) has
-  its result discarded and runs again there. Go returns 8027 only when a transaction commits;
-  its reads never fail with it. We chose the fallback over introducing an error Go does not
-  have. After a lease of failed reloads, the fallback waits for the meta region and TSO to
-  recover and then succeeds.
+- **Reads never return `ErrInfoSchemaExpired` (8027).** Go returns 8027 only when a write
+  transaction commits; its reads never fail with it.
 - Deregistration stops the validator (Go: `Stop` when the etcd session is gone); registering
   restarts it and requires a new reload (Go: `Restart` after `mustReload`).
 - With MDL (always on here) a statement on a version older than the latest one passes, as in
@@ -277,9 +281,9 @@ depends on the sync loop being healthy.
 |---|---|---|
 | graceful stop (SIGTERM/SIGINT) | node unlisted ~20 ms after the signal; next ADD COLUMN 90 ms (124 ms from the signal) | connections closed after the keys are gone |
 | `kill -9` / host loss | every DDL step waits until the lease expires: ADD COLUMN took **91.4 s** | — |
-| sync loop stuck (test hook) | node deregisters at the bound (the schema lease, 45 s by default; measured 5.02 s with a 5 s lease and 2.08 s with `--lease 2s --schema-sync-max-staleness 2`); a DDL started at the stall finished 5.19 s later with the 5 s lease | synced on the cached schema until the lease runs out, then ADR 0003, correct (new column visible); re-registers ~1 s after recovery |
-| reload failing (e.g. the meta region electing a leader, #136) / lagging `global_schema_version` | same bound as above | same: an outage shorter than the lease is invisible to statements |
-| etcd unreachable | keepalive fails, so the node is unhealthy once the lease is no longer proven alive beyond the margin; the owner drops the node at lease expiry | ADR 0003 path (needs only TiKV/PD TSO) |
+| sync loop stuck (test hook) | node deregisters at the bound (the schema lease, 45 s by default; measured 5.02 s with a 5 s lease and 2.08 s with `--lease 2s --schema-sync-max-staleness 2`); a DDL started at the stall finished 5.19 s later with the 5 s lease | autocommit MaxTS point gets keep serving on the cached schema (matching Go) until recovery or `SafePointCache` expiry (~99 s); non-MaxTS PoC reads use ADR 0003; re-registers after recovery |
+| reload failing (e.g. the meta region electing a leader, #136, or all-PD outage) / lagging `global_schema_version` | same bound as above | autocommit MaxTS point gets keep serving on the cached schema until `SafePointCache::check_visibility` expires (~99 s -> `9001`), matching Go; non-MaxTS reads fail on PD TSO timeout |
+| etcd unreachable | keepalive fails, so the node is unhealthy once the lease is no longer proven alive beyond the margin; the owner drops the node at lease expiry | autocommit MaxTS point gets keep serving on the cached schema until `SafePointCache` expires (~99 s -> `9001`), matching Go; non-MaxTS reads wait on PD TSO |
 | whole process frozen (no watchdog) | like `kill -9`: until lease expiry (≤ 90 s) | — |
 
 A long synced statement on a table holds back DDL steps on that table until it ends, exactly
