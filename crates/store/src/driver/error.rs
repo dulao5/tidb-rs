@@ -121,6 +121,8 @@ pub(crate) enum ClientGoError<'a> {
     TiKVServerBusy,
     /// `tikverr.ErrTiKVStaleCommand`.
     TiKVStaleCommand,
+    /// `tikverr.ErrTiKVMaxTimestampNotSynced` (a `maxTsNotSynced` budget ran out).
+    TiKVMaxTimestampNotSynced,
     /// `tikverr.ErrResolveLockTimeout` (a `txnLockFast` / `txnNotFound` budget ran out, or
     /// client-rust gave up resolving a lock).
     ResolveLockTimeout,
@@ -168,6 +170,16 @@ pub(crate) fn client_go_error(err: &TiKVError) -> ClientGoError<'_> {
             }
             BackoffType::ServerBusy => ClientGoError::TiKVServerBusy,
             BackoffType::StaleCommand => ClientGoError::TiKVStaleCommand,
+            BackoffType::MaxTimestampNotSynced => ClientGoError::TiKVMaxTimestampNotSynced,
+            BackoffType::DiskFull => {
+                ClientGoError::Other(tidb_base::errors::errorf("tikv disk full", &[]))
+            }
+            BackoffType::RegionRecoveryInProgress => ClientGoError::Other(
+                tidb_base::errors::errorf("region is being online unsafe recovered", &[]),
+            ),
+            BackoffType::IsWitness => {
+                ClientGoError::Other(tidb_base::errors::errorf("peer is witness", &[]))
+            }
         },
         E::UndeterminedError(_) => ClientGoError::Undetermined,
         E::KeyError(k) => extract_key_err(k),
@@ -332,8 +344,11 @@ pub fn to_tidb_err(err: TiKVError) -> Error {
         return ErrTiKVStaleCommand.clone();
     }
 
-    // tikverr.ErrTiKVMaxTimestampNotSynced, tikverr.ErrLockAcquireFailAndNoWaitSet: the write
-    // path.
+    if matches!(e, ClientGoError::TiKVMaxTimestampNotSynced) {
+        return ErrTiKVMaxTimestampNotSynced.clone();
+    }
+
+    // tikverr.ErrLockAcquireFailAndNoWaitSet: the write path.
 
     if matches!(e, ClientGoError::ResolveLockTimeout) {
         return ErrResolveLockTimeout.clone();
@@ -391,6 +406,10 @@ mod tests {
             (BackoffType::RegionScheduling, errno::ErrRegionUnavailable),
             (BackoffType::ServerBusy, errno::ErrTiKVServerBusy),
             (BackoffType::StaleCommand, errno::ErrTiKVStaleCommand),
+            (
+                BackoffType::MaxTimestampNotSynced,
+                errno::ErrTiKVMaxTimestampNotSynced,
+            ),
         ] {
             let e = to_tidb_err(exhausted(kind));
             assert_eq!(e.code(), code as isize, "{kind:?}");
@@ -406,6 +425,18 @@ mod tests {
         assert_eq!(
             to_tidb_err(exhausted(BackoffType::RegionNotInitialized)).to_string(),
             "region not Initialized"
+        );
+        assert_eq!(
+            to_tidb_err(exhausted(BackoffType::DiskFull)).to_string(),
+            "tikv disk full"
+        );
+        assert_eq!(
+            to_tidb_err(exhausted(BackoffType::RegionRecoveryInProgress)).to_string(),
+            "region is being online unsafe recovered"
+        );
+        assert_eq!(
+            to_tidb_err(exhausted(BackoffType::IsWitness)).to_string(),
+            "peer is witness"
         );
     }
 

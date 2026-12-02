@@ -61,7 +61,12 @@ impl From<tikv_client::Error> for Error {
                     B::RegionMiss | B::RegionScheduling | B::StaleCommand => {
                         Error::RegionUnavailable
                     }
-                    B::RegionNotInitialized | B::PdRpc => {
+                    B::RegionNotInitialized
+                    | B::PdRpc
+                    | B::MaxTimestampNotSynced
+                    | B::DiskFull
+                    | B::RegionRecoveryInProgress
+                    | B::IsWitness => {
                         return Error::Driver(Box::new(tidb_store::driver::error::to_tidb_err(
                             e.into(),
                         )));
@@ -141,6 +146,29 @@ mod tests {
         assert_eq!(
             pd_rpc.as_tidb_error().unwrap().to_string(),
             "[tikv:9001]PD server timeout: "
+        );
+        let max_ts = Error::from(exhausted(B::MaxTimestampNotSynced));
+        assert_eq!(max_ts.as_tidb_error().unwrap().code(), 9011);
+        assert_eq!(
+            Error::from(exhausted(B::DiskFull))
+                .as_tidb_error()
+                .unwrap()
+                .to_string(),
+            "tikv disk full"
+        );
+        assert_eq!(
+            Error::from(exhausted(B::RegionRecoveryInProgress))
+                .as_tidb_error()
+                .unwrap()
+                .to_string(),
+            "region is being online unsafe recovered"
+        );
+        assert_eq!(
+            Error::from(exhausted(B::IsWitness))
+                .as_tidb_error()
+                .unwrap()
+                .to_string(),
+            "peer is witness"
         );
     }
 
