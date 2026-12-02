@@ -2344,4 +2344,28 @@ fn explain_non_analyze_end_to_end() {
     // 7. EXPLAIN ANALYZE remains blocked (D12.12).
     let err = run_text(&mut s, "EXPLAIN ANALYZE SELECT c FROM sbtest1 WHERE id = 1").unwrap_err();
     assert_eq!(blocked_by(&err), Some("D12.12"), "{err}");
+
+    // 8. When tidb_enable_non_prepared_plan_cache = ON (e.g., via SysVarSync in a mixed
+    // cluster), EXPLAIN in row/brief/verbose still bypasses the non-prepared plan cache
+    // (Go pkg/planner/optimize.go:72-84), while non-fast-plan EXPLAIN FORMAT = 'plan_cache'
+    // hits blocked-by:D13.1.
+    s.vars_mut().enable_non_prepared_plan_cache = true;
+    let (_, rows) = run_text(&mut s, "EXPLAIN SELECT c FROM sbtest1 WHERE id = 1").unwrap();
+    assert_eq!(
+        rows,
+        texts(&[&["Point_Get_1", "1.00", "root", "table:sbtest1", "handle:1"]])
+    );
+    let (_, rows) = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'brief' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100",
+    )
+    .unwrap();
+    assert_eq!(rows[0][0], "TableReader", "{rows:?}");
+    let err = run_text(
+        &mut s,
+        "EXPLAIN FORMAT = 'plan_cache' SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100",
+    )
+    .unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D13.1"), "{err}");
+    s.vars_mut().enable_non_prepared_plan_cache = false;
 }
