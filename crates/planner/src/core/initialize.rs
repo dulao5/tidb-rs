@@ -305,9 +305,8 @@ impl PhysicalIndexLookUpReader {
 }
 
 impl PhysicalTableReader {
-    /// `adjustReadReqType`. `PhysicalExchangeSender`, `PhysicalHashAgg` and
-    /// `PhysicalStreamAgg` are not ported (MPP and aggregation are outside the first slice),
-    /// so no table plan is one of them.
+    /// `adjustReadReqType`. `PhysicalExchangeSender` is not ported (MPP is `DEF.MPP`);
+    /// `PhysicalHashAgg`, `PhysicalStreamAgg`, and `PhysicalTopN` are handled below.
     // go: PhysicalTableReader.adjustReadReqType L1 [M-CTX, M-IFACE]
     fn adjust_read_req_type(&mut self, ctx: &PlanCtx<'_>) {
         if self.store_type == kv::TiFlash {

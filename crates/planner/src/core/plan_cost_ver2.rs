@@ -1,11 +1,12 @@
 //! go-file: pkg/planner/core/plan_cost_ver2.go
 //!
-//! The cost model v2 of the operators of the first vertical slice (D10.5;
+//! The cost model v2 of the ported operators (D10.5;
 //! `specs/D10.5-cost-model/spec.md`): `getPlanCost`, `GetPlanCostVer2` of Selection,
-//! Projection, TableScan, TableReader, Sort, TopN and the point get, the formula helpers and
-//! the factor table. The other operators (index readers, joins, aggregation, MPP, CTE, the
-//! batch point get) are not ported yet: their nodes cannot exist, so the arms of the type
-//! switches below that name them are left out (each place says which).
+//! Projection, TableScan, IndexScan, TableReader, IndexReader, IndexLookUpReader, Sort, TopN,
+//! PhysicalStreamAgg, PhysicalHashAgg, and the point get, the formula helpers and
+//! the factor table. The other operators (joins, MPP, CTE, the batch point get) are not ported
+//! yet: their nodes cannot exist, so the arms of the type switches below that name them are
+//! left out (each place says which).
 //!
 //! - The context of `p.SCtx()` is a parameter (`M-CTX`).
 //! - The memo (`PlanCostInit` / `PlanCostVer2`) is the embedded `BasePhysicalPlan`'s, written
@@ -786,8 +787,7 @@ impl PhysicalTopN {
     }
 }
 
-// `PhysicalStreamAgg`, `PhysicalHashAgg`, `PhysicalMergeJoin`, `PhysicalHashJoin`, the index
-// joins: not ported (see the module doc).
+// `PhysicalMergeJoin`, `PhysicalHashJoin`, the index joins: not ported (see the module doc).
 
 /// getNumberOfRanges returns the total number of ranges of a physical plan tree.
 /// Some queries with large IN list like `a in (1, 2, 3...)` could generate a large number of ranges, which may slow down the query performance.

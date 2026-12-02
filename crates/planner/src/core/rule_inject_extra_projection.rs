@@ -7,9 +7,8 @@
 //! Mapping (N1 §3.4): the plan is an `Arc` tree. Go rewrites the operators in place
 //! (`plan.Children()[i] = ...`, `item.Expr = newArg`); here [`map_children`] and
 //! [`make_mut_plan`] do the same while the statement owns the tree alone, and copy one node
-//! when it is shared. The aggregation and union arms (`PhysicalHashAgg`,
-//! `PhysicalStreamAgg`, `PhysicalUnionAll`) need operators that are not ported (D10.1 /
-//! D09.4 / D09.5): such a plan cannot be built yet, and their functions are boundary stubs.
+//! when it is shared. The aggregation arm (`PhysicalHashAgg`, `PhysicalStreamAgg`,
+//! `InjectProjBelowAgg`) is implemented here; `PhysicalUnionAll` awaits D09.5 (`blocked-by:D09.5`).
 
 use std::sync::Arc;
 

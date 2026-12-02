@@ -839,20 +839,20 @@ fn choose_partition_keys(
     new_keys
 }
 
-// go: tryToGetMppHashAggs L1 [M-CTX]
+// go: tryToGetMppHashAggs L2 (M-CTX, M-ERR; propagates new_agg_func_desc error instead of panicking on nil)
 fn try_to_get_mpp_hash_aggs(
     la: &LogicalAggregation,
     ctx: &PlanCtx<'_>,
     prop: &PhysicalProperty,
-) -> Vec<PhysicalPlanRef> {
+) -> Result<Vec<PhysicalPlanRef>, Error> {
     if !prop.is_sort_item_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if prop.task_tp != RootTaskType && prop.task_tp != MppTaskType {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if prop.mpp_partition_tp == BroadcastType {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut hash_aggs: Vec<PhysicalPlanRef> = Vec::new();
@@ -861,18 +861,17 @@ fn try_to_get_mpp_hash_aggs(
     // Final agg can't be split into multi-stage aggregate
     let has_final_agg =
         !la.agg_funcs.is_empty() && la.agg_funcs[0].mode == AggFunctionMode::FinalMode;
-    let final_agg_adjust = |agg_funcs: &mut [AggFuncDesc]| {
+    let final_agg_adjust = |agg_funcs: &mut [AggFuncDesc]| -> Result<(), Error> {
         for agg in agg_funcs.iter_mut() {
             if agg.mode == AggFunctionMode::FinalMode && agg.name == ast::AggFuncCount {
                 let old_ft = Arc::clone(&agg.ret_tp);
-                if let Ok(mut new_agg) =
-                    new_agg_func_desc(&*ctx.expr_ctx, ast::AggFuncSum, agg.args.clone(), false)
-                {
-                    new_agg.type_infer4_final_count(&old_ft);
-                    *agg = new_agg;
-                }
+                let mut new_agg =
+                    new_agg_func_desc(&*ctx.expr_ctx, ast::AggFuncSum, agg.args.clone(), false)?;
+                new_agg.type_infer4_final_count(&old_ft);
+                *agg = new_agg;
             }
         }
+        Ok(())
     };
     let valid_mpp_agg = |mpp_agg: &PhysicalHashAgg| -> bool {
         let is_final_agg = matches!(
@@ -896,14 +895,14 @@ fn try_to_get_mpp_hash_aggs(
         // trying to match the required partitions.
         if prop.mpp_partition_tp == HashType {
             let Some(matches) = prop.is_subset_of(&partition_cols) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             if matches.is_empty() {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             partition_cols = choose_partition_keys(&partition_cols, &matches);
         } else if prop.mpp_partition_tp != AnyType {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if !partition_cols.is_empty() && !ctx.vars.enable_skew_distinct_agg {
             let child_prop = PhysicalProperty {
@@ -924,7 +923,7 @@ fn try_to_get_mpp_hash_aggs(
             );
             agg.set_schema(la.schema(&ctx.arena).clone_schema());
             agg.mpp_run_mode = AggMppRunMode::Mpp1Phase;
-            final_agg_adjust(&mut agg.agg_funcs);
+            final_agg_adjust(&mut agg.agg_funcs)?;
             if valid_mpp_agg(&agg) {
                 hash_aggs.push(Arc::new(agg));
             }
@@ -932,7 +931,7 @@ fn try_to_get_mpp_hash_aggs(
 
         // Final agg can't be split into multi-stage aggregate, so exit early
         if has_final_agg {
-            return hash_aggs;
+            return Ok(hash_aggs);
         }
 
         // 2-phase agg
@@ -1014,7 +1013,7 @@ fn try_to_get_mpp_hash_aggs(
                 .is_some_and(|hg| hg.mpp_run_mode == prefer_mode)
         });
     }
-    hash_aggs
+    Ok(hash_aggs)
 }
 
 // go: getHashAggs L1 [M-IFACE, M-CTX]
@@ -1073,7 +1072,7 @@ fn get_hash_aggs(
 
     for task_tp in task_types {
         if task_tp == MppTaskType {
-            let mpp_aggs = try_to_get_mpp_hash_aggs(la, ctx, prop);
+            let mpp_aggs = try_to_get_mpp_hash_aggs(la, ctx, prop)?;
             if !mpp_aggs.is_empty() {
                 hash_aggs.extend(mpp_aggs);
             }

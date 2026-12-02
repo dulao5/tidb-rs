@@ -1820,8 +1820,12 @@ fn attach2_task_stream_agg(
                 }
                 let (partial_agg, final_agg) = new_partial_aggregate(ctx, p, store_type, false)?;
                 if let Some(mut partial_agg) = partial_agg {
-                    if let Some(table_plan) = cop.table_plan.take() {
+                    if cop.table_plan.is_some() {
                         cop.finish_index_plan()?;
+                        let table_plan = cop
+                            .table_plan
+                            .take()
+                            .expect("cop.table_plan checked Some above");
                         make_mut_plan(&mut partial_agg).set_children(vec![table_plan]);
                         cop.table_plan = Some(partial_agg);
                         cop.need_extra_proj = false;
@@ -1884,8 +1888,12 @@ fn attach2_task_hash_agg(
                 let cop_task_type = cop.get_store_type();
                 let (partial_agg, final_agg) = new_partial_aggregate(ctx, p, cop_task_type, false)?;
                 if let Some(mut partial_agg) = partial_agg {
-                    if let Some(table_plan) = cop.table_plan.take() {
+                    if cop.table_plan.is_some() {
                         cop.finish_index_plan()?;
+                        let table_plan = cop
+                            .table_plan
+                            .take()
+                            .expect("cop.table_plan checked Some above");
                         make_mut_plan(&mut partial_agg).set_children(vec![table_plan]);
                         cop.table_plan = Some(partial_agg);
                         cop.need_extra_proj = false;
@@ -1939,4 +1947,211 @@ pub fn try_expand_virtual_column(p: &mut PhysicalPlanRef) {
         try_expand_virtual_column(&mut child);
         child
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::physical_plans::{
+        BasePhysicalAgg, PhysicalIndexLookUpReader, PhysicalIndexScan, PhysicalTableScan,
+    };
+    use crate::property::{PhysicalProperty, StatsInfo};
+    use tidb_base::mysql;
+    use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
+    use tidb_expression::{Column, Expr, new_schema};
+    use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
+    use tidb_model::{ColumnInfo, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::ast::funcs as ast;
+    use tidb_parser::model::CIStr;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+    use tidb_types::field_type::new_field_type;
+
+    struct DummyAcc;
+    impl GlobalVarAccessor for DummyAcc {
+        fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    struct MockClient;
+    impl Client for MockClient {
+        fn send(
+            &self,
+            _: &tidb_kv::Context,
+            _: &Request,
+            _: Option<tidb_kv::kv::OptionValue>,
+            _: &ClientSendOption,
+        ) -> Box<dyn Response> {
+            unreachable!("MockClient.send")
+        }
+
+        fn is_request_type_supported(&self, _req_type: i64, _sub_type: i64) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn agg_attach2_task_double_read_finishes_index_plan_before_taking_table_plan() {
+        let mut vars = SessionVars::new(Box::new(DummyAcc));
+        let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
+        ctx.client = Some(Arc::new(MockClient));
+        let col_id = Arc::new(Column {
+            unique_id: 1,
+            id: 1,
+            ret_type: Arc::new(new_field_type(mysql::TypeLong)),
+            orig_name: "test.sbtest1.id".to_owned(),
+            ..Column::default()
+        });
+        let col_pad = Arc::new(Column {
+            unique_id: 2,
+            id: 2,
+            ret_type: Arc::new(new_field_type(mysql::TypeLong)),
+            orig_name: "test.sbtest1.pad".to_owned(),
+            ..Column::default()
+        });
+        let tbl = Arc::new(TableInfo {
+            id: 100,
+            name: CIStr::new("sbtest1"),
+            pk_is_handle: true,
+            columns: Some(vec![
+                Arc::new(ColumnInfo {
+                    id: 1,
+                    name: CIStr::new("id"),
+                    offset: 0,
+                    field_type: new_field_type(mysql::TypeLong),
+                    state: StatePublic,
+                    ..ColumnInfo::default()
+                }),
+                Arc::new(ColumnInfo {
+                    id: 2,
+                    name: CIStr::new("pad"),
+                    offset: 1,
+                    field_type: new_field_type(mysql::TypeLong),
+                    state: StatePublic,
+                    ..ColumnInfo::default()
+                }),
+            ]),
+            state: StatePublic,
+            ..TableInfo::default()
+        });
+        let idx = Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("k_1"),
+            ..IndexInfo::default()
+        });
+
+        for use_hash in [false, true] {
+            let idx_stats = StatsInfo {
+                row_count: 123.0,
+                stats_version: 7,
+                ..StatsInfo::default()
+            };
+            let mut idx_scan = PhysicalIndexScan {
+                table: Arc::clone(&tbl),
+                index: Arc::clone(&idx),
+                double_read: true,
+                ..PhysicalIndexScan::default()
+            }
+            .init(&ctx, 0);
+            idx_scan.set_schema(new_schema(vec![Arc::clone(&col_id)]));
+            idx_scan.set_stats(Some(Arc::new(idx_stats)));
+            let idx_plan: PhysicalPlanRef = Arc::new(idx_scan);
+
+            // Double-read table scan starts with only StatsVersion and row_count = 0.0.
+            let tbl_stats = StatsInfo {
+                row_count: 0.0,
+                stats_version: 9,
+                ..StatsInfo::default()
+            };
+            let mut tbl_scan = PhysicalTableScan {
+                table: Arc::clone(&tbl),
+                columns: tbl.columns.clone().unwrap(),
+                ..PhysicalTableScan::default()
+            }
+            .init(&ctx, 0);
+            tbl_scan.set_schema(new_schema(vec![Arc::clone(&col_id), Arc::clone(&col_pad)]));
+            tbl_scan.set_stats(Some(Arc::new(tbl_stats)));
+            let tbl_plan: PhysicalPlanRef = Arc::new(tbl_scan);
+
+            let cop = CopTask {
+                index_plan: Some(idx_plan),
+                table_plan: Some(tbl_plan),
+                index_plan_finished: false,
+                tbl_col_hists: Some(Arc::new(tidb_statistics::HistColl::default())),
+                ..CopTask::default()
+            };
+
+            let mut max_desc = AggFuncDesc::from_base(
+                BaseFuncDesc::from_parts(
+                    ast::AggFuncMax.to_owned(),
+                    vec![Expr::Column((*col_pad).clone()).into_ref()],
+                    Some(Arc::new(new_field_type(mysql::TypeLong))),
+                ),
+                false,
+            );
+            max_desc.mode = AggFunctionMode::CompleteMode;
+            let agg_schema = new_schema(vec![Arc::new(Column {
+                unique_id: 3,
+                ret_type: Arc::new(new_field_type(mysql::TypeLong)),
+                ..Column::default()
+            })]);
+            let mut base_agg = BasePhysicalAgg {
+                agg_funcs: vec![max_desc],
+                ..BasePhysicalAgg::default()
+            };
+            base_agg.sp.set_schema(Some(agg_schema));
+            let agg_plan: PhysicalPlanRef = if use_hash {
+                Arc::new(base_agg.init_for_hash(
+                    &ctx,
+                    Some(Arc::new(StatsInfo::default())),
+                    0,
+                    vec![Some(Arc::new(PhysicalProperty::default()))],
+                ))
+            } else {
+                Arc::new(base_agg.init_for_stream(
+                    &ctx,
+                    Some(Arc::new(StatsInfo::default())),
+                    0,
+                    vec![Some(Arc::new(PhysicalProperty::default()))],
+                ))
+            };
+
+            let out = attach2_task(&ctx, agg_plan, &[Task::Cop(cop)])
+                .expect("attach2_task on double-read CopTask must succeed");
+            let root = out.plan().expect("root task plan");
+            // Root agg -> PhysicalIndexLookUpReader -> table_plan (partial agg -> TableRowIDScan)
+            let lookup = root.children()[0]
+                .as_any()
+                .downcast_ref::<PhysicalIndexLookUpReader>()
+                .expect("child of final agg must be PhysicalIndexLookUpReader");
+            let partial_agg = lookup
+                .table_plan
+                .as_ref()
+                .expect("partial agg on table side");
+            let row_id_scan = partial_agg.children()[0]
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()
+                .expect("child of partial agg must be PhysicalTableScan");
+            assert_eq!(
+                row_id_scan.stats_info().expect("stats").row_count,
+                123.0,
+                "use_hash={use_hash}: finish_index_plan must copy index row_count onto TableRowIDScan"
+            );
+            assert_eq!(
+                row_id_scan.stats_info().expect("stats").stats_version,
+                9,
+                "use_hash={use_hash}: finish_index_plan must preserve TableRowIDScan StatsVersion"
+            );
+        }
+    }
 }

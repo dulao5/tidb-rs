@@ -819,16 +819,81 @@ fn predicate_push_down_children(
     err.map_or(Ok(()), Err)
 }
 
+// glue: avoids copying a shared PhysicalTableReader when no TiFlash count(*) rewrite target exists inside it
+fn has_count_star_rewrite_target(plan: &dyn PhysicalPlan) -> bool {
+    if matches_count_star_rewrite(plan) {
+        return true;
+    }
+    if plan.kind() == PhysicalKind::TableReader {
+        let tr = plan
+            .as_any()
+            .downcast_ref::<PhysicalTableReader>()
+            .expect("a PhysicalTableReader");
+        if tr.store_type != kv::TiFlash {
+            return false;
+        }
+        return tr
+            .table_plan
+            .as_deref()
+            .is_some_and(has_count_star_rewrite_target);
+    }
+    plan.children()
+        .iter()
+        .any(|c| has_count_star_rewrite_target(c.as_ref()))
+}
+
+// glue: predicate split out from count_star_rewrite_internal so TableReader checks avoid extra Arc copies
+fn matches_count_star_rewrite(plan: &dyn PhysicalPlan) -> bool {
+    let base = match plan.kind() {
+        PhysicalKind::HashAgg => plan
+            .as_any()
+            .downcast_ref::<PhysicalHashAgg>()
+            .expect("a PhysicalHashAgg")
+            .get_pointer(),
+        PhysicalKind::StreamAgg => plan
+            .as_any()
+            .downcast_ref::<PhysicalStreamAgg>()
+            .expect("a PhysicalStreamAgg")
+            .get_pointer(),
+        _ => return false,
+    };
+    if !base.group_by_items.is_empty() || plan.children().len() != 1 {
+        return false;
+    }
+    for agg_func in &base.agg_funcs {
+        if agg_func.name != "count" || agg_func.args.len() != 1 || agg_func.has_distinct {
+            return false;
+        }
+        if !matches!(&*agg_func.args[0], Expr::Constant(_)) {
+            return false;
+        }
+    }
+    let Some(ts) = plan.children()[0]
+        .as_any()
+        .downcast_ref::<PhysicalTableScan>()
+    else {
+        return false;
+    };
+    is_full_scan(ts) && ts.store_type == kv::TiFlash && ts.schema().columns.len() == 1
+}
+
 /// countStarRewrite: `count(*) -> count(not null column)`, **only for TiFlash**.
 // go: countStarRewrite L1 [M-CTX, M-PLAN]
 fn count_star_rewrite(ctx: &PlanCtx<'_>, plan: &mut PhysicalPlanRef) {
     count_star_rewrite_internal(ctx, plan);
     if plan.kind() == PhysicalKind::TableReader {
-        let _ = rewrite_table_plan(plan, |mut table_plan| {
-            count_star_rewrite(ctx, &mut table_plan);
-            Ok(table_plan)
-        });
-    } else {
+        if has_count_star_rewrite_target(plan.as_ref()) {
+            rewrite_table_plan(plan, |mut table_plan| {
+                count_star_rewrite(ctx, &mut table_plan);
+                Ok(table_plan)
+            })
+            .expect("count_star_rewrite does not fail");
+        }
+    } else if plan
+        .children()
+        .iter()
+        .any(|c| has_count_star_rewrite_target(c.as_ref()))
+    {
         map_children(plan, |mut child| {
             count_star_rewrite(ctx, &mut child);
             child
@@ -840,40 +905,7 @@ fn count_star_rewrite(ctx: &PlanCtx<'_>, plan: &mut PhysicalPlanRef) {
 // go: countStarRewriteInternal L1 [M-CTX, M-PLAN]
 fn count_star_rewrite_internal(ctx: &PlanCtx<'_>, plan: &mut PhysicalPlanRef) {
     // match pattern any agg(count(constant)) -> tablefullscan(tiflash)
-    let matches_pattern = {
-        let base = match plan.kind() {
-            PhysicalKind::HashAgg => plan
-                .as_any()
-                .downcast_ref::<PhysicalHashAgg>()
-                .expect("a PhysicalHashAgg")
-                .get_pointer(),
-            PhysicalKind::StreamAgg => plan
-                .as_any()
-                .downcast_ref::<PhysicalStreamAgg>()
-                .expect("a PhysicalStreamAgg")
-                .get_pointer(),
-            _ => return,
-        };
-        if !base.group_by_items.is_empty() || plan.children().len() != 1 {
-            return;
-        }
-        for agg_func in &base.agg_funcs {
-            if agg_func.name != "count" || agg_func.args.len() != 1 || agg_func.has_distinct {
-                return;
-            }
-            if !matches!(&*agg_func.args[0], Expr::Constant(_)) {
-                return;
-            }
-        }
-        let Some(ts) = plan.children()[0]
-            .as_any()
-            .downcast_ref::<PhysicalTableScan>()
-        else {
-            return;
-        };
-        is_full_scan(ts) && ts.store_type == kv::TiFlash && ts.schema().columns.len() == 1
-    };
-    if !matches_pattern {
+    if !matches_count_star_rewrite(plan.as_ref()) {
         return;
     }
     let agg_node = make_mut_plan(plan);
