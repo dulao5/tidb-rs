@@ -149,7 +149,12 @@ reference() {
   ver=$(awk -v m="$mod" '$1 == m && $2 ~ /^v/ { print $2 }' "$go_tree/go.mod")
   [ -n "$ver" ] && [ "$(echo "$ver" | wc -l)" = 1 ] ||
     fail "$go_tree/go.mod: expected one require line for $mod, got: '$ver'"
-  ! awk -v m="$mod" '$1 == m && ($2 == "=>" || $3 == "=>") { found = 1 } END { exit !found }' "$go_tree/go.mod" ||
+  # A replace of the module, inside a `replace (...)` block or as a single top-level line, with or
+  # without a version on the left: `mod [ver] => ...` or `replace mod [ver] => ...`.
+  ! awk -v m="$mod" '
+      ($1 == m && ($2 == "=>" || $3 == "=>")) ||
+      ($1 == "replace" && $2 == m && ($3 == "=>" || $4 == "=>")) { found = 1 }
+      END { exit !found }' "$go_tree/go.mod" ||
     fail "$go_tree/go.mod replaces $mod; the reference must follow the replacement (not supported)"
   want=$(awk -v m="$mod" -v v="$ver" '$1 == m && $2 == v { print $3 }' "$go_tree/go.sum")
   [[ "$want" =~ ^h1:[A-Za-z0-9+/]{43}=$ ]] ||

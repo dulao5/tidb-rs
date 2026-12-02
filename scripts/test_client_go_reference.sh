@@ -75,3 +75,28 @@ chmod u+w "${got[1]}"
 echo "package x" >"${got[1]}/extra.go"
 if run "$tmp/c1" "$tmp/proxy" --check pd-client >/dev/null 2>&1; then fail "--check accepted an added file"; fi
 pass "added file detected"
+
+# 5. A replace of a module in go.mod is refused, in every form Go accepts: a single top-level
+# line with or without a version on the left, and a line inside a `replace (...)` block. The
+# script runs from a copy of the repository layout whose tidb-reference.sh prints a fake TiDB
+# tree holding the real go.sum and the real go.mod plus that replace.
+go_tree=$("$root/scripts/tidb-reference.sh" --check)
+mkdir -p "$tmp/repo/scripts" "$tmp/fakego"
+cp "$script" "$tmp/repo/scripts/"
+cp "$root/tidb-reference.lock" "$tmp/repo/"
+printf '#!/bin/sh\necho "%s"\n' "$tmp/fakego" >"$tmp/repo/scripts/tidb-reference.sh"
+chmod +x "$tmp/repo/scripts/tidb-reference.sh"
+cp "$go_tree/go.sum" "$tmp/fakego/go.sum"
+for form in \
+  "replace github.com/tikv/client-go/v2 => github.com/fork/client-go/v2 v2.0.0" \
+  "replace github.com/tikv/client-go/v2 $cg_ver => github.com/fork/client-go/v2 v2.0.0" \
+  "replace (
+	github.com/tikv/client-go/v2 => ../client-go
+)"; do
+  { cat "$go_tree/go.mod"; printf '\n%s\n' "$form"; } >"$tmp/fakego/go.mod"
+  if out=$(CLIENT_GO_REFERENCE_CACHE="$tmp/c1" "$tmp/repo/scripts/client-go-reference.sh" --check client-go 2>&1); then
+    fail "replace accepted ($form): $out"
+  fi
+  [[ "$out" == *"replaces github.com/tikv/client-go/v2"* ]] || fail "replace ($form): unexpected error: $out"
+done
+pass "replace of a module refused (single line, single line with version, block)"
