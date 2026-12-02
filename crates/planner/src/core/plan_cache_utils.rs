@@ -477,7 +477,7 @@ pub fn statement_table_names(stmt: &Stmt) -> Vec<(String, String)> {
 /// (`ParseOutput::param_markers`), which Go does not have: if the AST walk finds a
 /// different number, the walk missed a marker that would keep order 0, and PREPARE stops at
 /// a boundary instead of numbering the markers wrongly (#356, plan cache spec §5).
-// go: GeneratePlanCacheStmtWithAST L2 (label / NormalizeDigest / marker count guard: see the doc comment)
+// glue: UTF-8 wrapper delegating to generate_plan_cache_stmt_with_ast_bytes
 pub fn generate_plan_cache_stmt_with_ast(
     ctx: &mut PlanCtx<'_>,
     is_prep_stmt: bool,

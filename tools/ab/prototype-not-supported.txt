@@ -54,6 +54,7 @@ aggregate function .*
 aggregation input offset .* out of range
 collation .*
 column .* is not public
+comparing an integer column with a non\-UTF\-8 byte string
 comparing an integer column with the non\-numeric string '.*'
 conditions on column '.*' \(only the integer primary key handle can be filtered\)
 date/time parameters
