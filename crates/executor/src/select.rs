@@ -807,8 +807,17 @@ pub fn reset_context_of_stmt(
                 sc.set_warnings(vars.stmt_ctx().get_warnings());
             }
         }
+        ast::Stmt::SetSessionStates(_) => {
+            sc.in_set_session_states_stmt = true;
+            sc.set_type_flags(
+                sc.type_flags()
+                    .with_ignore_truncate_err(true)
+                    .with_ignore_zero_in_date(true)
+                    .with_ignore_invalid_date_err(sql_mode.has_allow_invalid_dates_mode()),
+            );
+        }
         // UPDATE, DELETE, INSERT, CREATE / ALTER TABLE, LOAD DATA, IMPORT INTO, SPLIT
-        // REGION, SET SESSION_STATES and the other statements Go distinguishes here are not
+        // REGION and the other statements Go distinguishes here are not
         // in the Rust AST. ADMIN statements (also outside it) take Go's `default` arm.
         // glue: stub, blocked-by:D02.2 (the statements outside the Rust AST)
         ast::Stmt::Unported(n) if !n.kind.starts_with("AdminStmt#") => {

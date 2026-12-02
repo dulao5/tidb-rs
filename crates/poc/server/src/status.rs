@@ -711,6 +711,14 @@ async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
         }
         (_, "/debug/route") => route_trace(req.uri().query()),
         (_, "/labels") => handle_labels(req, info).await,
+        (&Method::GET, "/config") => match tidb_server::http_status::global_config_json() {
+            Ok(body) => response(StatusCode::OK, "application/json", body),
+            Err(err) => response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "text/plain; charset=utf-8",
+                err.to_string(),
+            ),
+        },
         (&Method::POST, "/settings") => handle_settings(req).await,
         _ => response(
             StatusCode::NOT_FOUND,
@@ -1226,7 +1234,24 @@ pub(crate) mod tests {
             "{status}"
         );
 
-        for path in ["/", "/config", "/info", "/metrics/x"] {
+        let config_resp = get(addr, "/config").await;
+        assert!(
+            config_resp.starts_with("HTTP/1.1 200 OK"),
+            "/config: {config_resp}"
+        );
+        assert!(
+            config_resp.contains("application/json"),
+            "/config: {config_resp}"
+        );
+        let config_body = config_resp.split("\r\n\r\n").nth(1).unwrap();
+        let config_json: serde_json::Value =
+            serde_json::from_str(config_body).expect("valid /config JSON");
+        assert!(
+            config_json["security"]["session-token-signing-cert"].is_string(),
+            "/config security.session-token-signing-cert missing: {config_body}"
+        );
+
+        for path in ["/", "/info", "/metrics/x"] {
             let resp = get(addr, path).await;
             assert!(resp.starts_with("HTTP/1.1 404 Not Found"), "{path}: {resp}");
             assert!(resp.ends_with("404 page not found\n"), "{path}: {resp}");

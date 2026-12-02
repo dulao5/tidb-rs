@@ -26,6 +26,7 @@ x509-parser = "0.18"
 
 [dev-dependencies]
 getrandom = "0.3"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [lints]
 workspace = true

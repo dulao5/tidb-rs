@@ -2055,6 +2055,20 @@ impl Router {
         }
     }
 
+    /// Registers a prepared statement restored on the new stack by `SET SESSION_STATES`.
+    pub(crate) fn register_restored_new_stmt(&mut self, stmt_id: u32) {
+        self.owners.insert(stmt_id, Owner::New { new_id: stmt_id });
+    }
+
+    /// Refreshes InfoSchema and global variables, then returns the new-stack [`TiDBContext`].
+    pub(crate) fn tidb_ctx_mut_refreshed(
+        &mut self,
+    ) -> Option<&mut tidb_server::driver_tidb::TiDBContext> {
+        self.new.refresh_info_schema();
+        self.ensure_globals();
+        self.new.tidb_ctx_mut()
+    }
+
     /// `COM_STMT_CLOSE`: to the owner, to both when both prepared it. As Go
     /// (`DropPreparedStmt`), the statement stays executable until the transaction ends: the
     /// new session only marks it closed, and the PoC's copy is closed and the owner

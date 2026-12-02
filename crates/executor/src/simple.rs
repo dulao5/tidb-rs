@@ -11,6 +11,7 @@ use tidb_planner::core::common_plans::{SimpleKillStmt, SimpleStmt};
 use tidb_sessionctx::context::InstancePlanCache;
 use tidb_sessionctx::globalconn::parse_conn_id;
 use tidb_sessionctx::session_mgr::SessionManager;
+use tidb_sessionctx::sessionstates::SessionStates;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
 
@@ -60,6 +61,20 @@ pub fn execute_admin_flush_plan_cache(
         }
     }
     Ok(())
+}
+
+/// Decodes the JSON payload of `SET SESSION_STATES '<json>'` into [`SessionStates`] with exact
+/// 64-bit integer precision (matching Go `SimpleExec.executeSetSessionStates` `json.Decoder` with
+/// `UseNumber()`).
+///
+/// The session / server caller applies `TiDBContext::decode_session_states` (prepared statements)
+/// followed by `Session::decode_session_states` (bindings boundary, `OrderByDependency` system
+/// variables, and `SessionVars::decode_session_states`).
+// go: SimpleExec.executeSetSessionStates L2 (parses SessionStates JSON; DecodeSessionStates runs in higher-rank Session/TiDBContext)
+pub fn parse_set_session_states(session_states_json: &str) -> Result<SessionStates, Error> {
+    let mut states = SessionStates::default();
+    states.unmarshal_json(session_states_json.as_bytes())?;
+    Ok(states)
 }
 
 /// Shared `KILL` statement execution used by both [`SimpleExec`] (new stack) and `--new-stack=off`.
@@ -227,6 +242,9 @@ impl Executor for SimpleExec {
                     kill_stmt,
                 )
                 .await
+            }
+            SimpleStmt::SetSessionStates(json_text) => {
+                parse_set_session_states(json_text).map(|_| ())
             }
         }
     }
