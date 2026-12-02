@@ -332,6 +332,14 @@ fn literal_column(l: Literal) -> (ColumnDef, Value) {
             col.charset = collation::UTF8MB4_BIN;
             (col, Value::from(s))
         }
+        Literal::RawBytes(b) => {
+            let mut col = ColumnDef::new("", ColumnType::VarString)
+                .with_flags(not_null)
+                .with_length(b.len() as u32 * 4)
+                .with_decimals(31);
+            col.charset = collation::UTF8MB4_BIN;
+            (col, Value::Bytes(b))
+        }
     }
 }
 

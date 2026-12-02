@@ -25,6 +25,9 @@ TYPES = {
     "ShowLikeOrWhereOpt": "Option<ShowLikeOrWhere>",
     # Go: []ast.Node holding *ast.SelectStmt / *ast.SetOprSelectList.
     "SetOprClauseList": "Vec<SetOprNode>",
+    # SelectField alias: UTF-8 name + optional raw non-UTF-8 bytes (stringLit or latin1/binary ident).
+    "FieldAsName": "FieldAsName",
+    "FieldAsNameOpt": "FieldAsName",
     "SetOprClause": "Vec<SetOprNode>",
 }
 
@@ -74,8 +77,8 @@ act("SelectStmtFromTable",
         let from_start = tok_span(&$2).start();
         if let Some(last) = st.fields.fields.last_mut() {
             if last.expr.is_some() && last.as_name.o.is_empty() {
-                let raw = $lexer.src_str(Span::new(last.offset, from_start));
-                last.text = Some(Span::new(last.offset, last.offset + raw.trim_end().len()));
+                let raw = $lexer.src_bytes(Span::new(last.offset, from_start));
+                last.text = Some(Span::new(last.offset, last.offset + trim_ascii_end_len(raw)));
             }
         }
         if let Some(w) = $4 { st.where_ = Some(w); }
@@ -182,9 +185,13 @@ act("Field", "Identifier '.' Identifier '.' '*'",
 act("Field", "Expression FieldAsNameOpt", """{
         let expr = $1;
         let as_name = $2;
-        Box::new(SelectField { offset: $span.start(), expr: Some(expr), as_name: CIStr::new(as_name), text: Some($span), ..Default::default() })
+        Box::new(SelectField { offset: $span.start(), expr: Some(expr), as_name: CIStr::new(as_name.name), as_name_raw: as_name.raw_name, text: Some($span), ..Default::default() })
     }""")
-act("FieldAsNameOpt", "", "String::new()")
+act("FieldAsNameOpt", "", "FieldAsName::default()")
+act("FieldAsName", "Identifier", "FieldAsName { name: $1, raw_name: $lexer.raw_ident_at_end($span.end()).map(|b| b.to_vec()) }")
+act("FieldAsName", "as Identifier", "FieldAsName { name: $2, raw_name: $lexer.raw_ident_at_end($span.end()).map(|b| b.to_vec()) }")
+act("FieldAsName", "stringLit", "tok_field_as_name($lexer, &$1)")
+act("FieldAsName", "as stringLit", "tok_field_as_name($lexer, &$2)")
 
 # --- FROM ------------------------------------------------------------------------------------
 act("TableRefsClause", "TableRefs", "Box::new(TableRefsClause { table_refs: $1 })")
@@ -288,10 +295,10 @@ act("SimpleIdent", "Identifier '.' Identifier '.' Identifier",
 act("Literal", "falseKwd", "val(Datum::Bool(false), p)")
 act("Literal", "null", "val(Datum::Null, p)")
 act("Literal", "trueKwd", "val(Datum::Bool(true), p)")
-act("Literal", "floatLit", "val(Datum::Float($lexer.src_str(tok_span(&$1)).parse().unwrap_or(0.0)), p)")
-act("Literal", "decLit", "val(Datum::Decimal(normalize_decimal($lexer.src_str(tok_span(&$1)))), p)")
-act("Literal", "intLit", "val(int_lit_datum($lexer.src_str(tok_span(&$1))), p)")
-act("StringLiteral", "stringLit", "val(Datum::Str(tok_text($lexer, &$1)), p)")
+act("Literal", "floatLit", "val(Datum::Float(tok_ascii($lexer, &$1).parse().unwrap_or(0.0)), p)")
+act("Literal", "decLit", "val(Datum::Decimal(normalize_decimal(tok_ascii($lexer, &$1))), p)")
+act("Literal", "intLit", "val(int_lit_datum(tok_ascii($lexer, &$1)), p)")
+act("StringLiteral", "stringLit", "val(tok_string_datum($lexer, &$1), p)")
 act("ExpressionList", "Expression", "vec![$1]")
 act("ExpressionList", "ExpressionList ',' Expression", "{ let mut v = $1; v.push($3); v }")
 act("ExpressionListOpt", "", "Vec::new()")
@@ -310,39 +317,37 @@ act("SelectStmtLimit", "limit LimitOption offset LimitOption", "Box::new(Limit {
 act("LimitOption", "LengthNum", "val(Datum::Uint($1), p)")
 act("LengthNum", "NUM", """{
         // getUint64FromNUM: NUM holds an int64, or an uint64 above MaxInt64 (which NUM's
-        // i64 value cannot carry), so read it from the source text.
-        let s = $lexer.src_str($span);
+        // i64 value cannot carry), so read it from the source bytes.
+        let s = trailing_ascii_digits($lexer.src_bytes($span));
         s.parse::<u64>().unwrap_or_else(|_| {
             p.fail(format!("{s} is out of range [0,18446744073709551615]"), $span.start());
             0
         })
     }""")
-act("NUM", "intLit", "$lexer.src_str(tok_span(&$1)).parse::<i64>().unwrap_or(0)")
+act("NUM", "intLit", "tok_ascii($lexer, &$1).parse::<i64>().unwrap_or(0)")
 
 # --- expressions: literals, variables, markers ---------------------------------------------------
 # NewValueExpr(x, parser.charset, parser.collation) -> val(Datum, p); NewValueExpr(x, "", "") -> val_nocs
 act("StringLiteral", "StringLiteral stringLit", """{
         // Fix #4239: the first string literal is the projection name.
-        let (str_lit, off) = match &$1 {
-            Expr::Value(v) => match &v.datum {
-                Datum::Str(s) => (s.clone(), v.projection_offset),
-                _ => (String::new(), v.projection_offset),
-            },
-            _ => (String::new(), -1),
+        let (lhs_datum, off) = match $1 {
+            Expr::Value(v) => (v.datum, v.projection_offset),
+            _ => (Datum::Str(String::new()), -1),
         };
-        let first_len = str_lit.len() as i32;
-        let mut expr = ValueExpr::new(Datum::Str(str_lit + &tok_text($lexer, &$2)), p.charset, p.collation);
+        let first_len = lhs_datum.as_str_bytes().map_or(0, |b| b.len()) as i32;
+        let rhs_datum = tok_string_datum($lexer, &$2);
+        let mut expr = ValueExpr::new(lhs_datum.concat_str_datum(rhs_datum), p.charset, p.collation);
         expr.projection_offset = if off >= 0 { off } else { first_len };
         Expr::Value(Box::new(expr))
     }""")
-act("Literal", "hexLit", "val(hex_lit($lexer.src_str(tok_span(&$1))), p)")
-act("Literal", "bitLit", "val(bit_lit($lexer.src_str(tok_span(&$1))), p)")
-for k, (tok, conv) in enumerate([("stringLit", "Datum::Str(tok_text($lexer, &$2))"),
-                                 ("hexLit", "hex_lit($lexer.src_str(tok_span(&$2)))"),
-                                 ("bitLit", "bit_lit($lexer.src_str(tok_span(&$2)))")]):
+act("Literal", "hexLit", "val(hex_lit(tok_ascii($lexer, &$1)), p)")
+act("Literal", "bitLit", "val(bit_lit(tok_ascii($lexer, &$1)), p)")
+for k, (tok, conv) in enumerate([("stringLit", "tok_string_datum($lexer, &$2)"),
+                                 ("hexLit", "hex_lit(tok_ascii($lexer, &$2))"),
+                                 ("bitLit", "bit_lit(tok_ascii($lexer, &$2))")]):
     act("Literal", "underscoreCS " + tok, """{
         // See https://dev.mysql.com/doc/refman/5.7/en/charset-literal.html
-        let cs = underscore_cs($lexer.src_str(tok_span(&$1)));
+        let cs = underscore_cs(tok_ascii($lexer, &$1));
         match crate::charset::get_default_collation_legacy(cs) {
             None => {
                 p.fail_code(1115, crate::ctx::go_sprintf("Unsupported character introducer: '%%-.64s'", tidb_base::go_args![cs.to_owned()]), $span.start());
@@ -361,7 +366,7 @@ for k, (tok, conv) in enumerate([("stringLit", "Datum::Str(tok_text($lexer, &$2)
 act("SimpleExpr", "paramMarker", "param_marker(&$1, p)")
 act("LimitOption", "paramMarker", "param_marker(&$1, p)")
 act("SystemVariable", "doubleAtIdentifier", """{
-        let mut v = at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()).to_lowercase();
+        let mut v = at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase();
         let (mut is_global, mut is_instance, mut explicit_scope) = (false, false, true);
         if let Some(r) = v.strip_prefix("@@global.") {
             is_global = true;
@@ -380,11 +385,11 @@ act("SystemVariable", "doubleAtIdentifier", """{
         Expr::Variable(Box::new(VariableExpr { name: v, is_global, is_instance, is_system: true, explicit_scope, value: None }))
     }""")
 act("UserVariable", "singleAtIdentifier",
-    "Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()), ..Default::default() }))")
+    "Expr::Variable(Box::new(VariableExpr { name: at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()), ..Default::default() }))")
 act("Expression", "singleAtIdentifier assignmentEq Expression",
-    "Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()), value: Some($3), ..Default::default() }))")
+    "Expr::Variable(Box::new(VariableExpr { name: at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()), value: Some($3), ..Default::default() }))")
 act("BoolPri", "BoolPri CompareOp singleAtIdentifier assignmentEq PredicateExpr", """{
-        let variable = Expr::Variable(Box::new(VariableExpr { name: at_ident_text($lexer.src_str(tok_span(&$3)), $lexer.no_backslash_escapes()), value: Some($5), ..Default::default() }));
+        let variable = Expr::Variable(Box::new(VariableExpr { name: at_ident_bytes($lexer.src_bytes(tok_span(&$3)), $lexer.no_backslash_escapes(), $lexer.client_encoding()), value: Some($5), ..Default::default() }));
         Expr::Binary(Box::new(BinaryOperationExpr { op: $2, l: $1, r: variable }))
     }""")
 
@@ -529,9 +534,9 @@ act("SimpleExpr", "convert '(' Expression using CharsetName ')'",
 act("SimpleExpr", "defaultKwd '(' SimpleIdent ')'",
     "Expr::Default(Box::new(DefaultExpr { name: Some(column_of($3)) }))")
 act("SimpleExpr", "values '(' SimpleIdent ')'", "Expr::Values(column_of($3))")
-act("SimpleExpr", "SimpleIdent jss stringLit", "call(JSON_EXTRACT, vec![$1, val(Datum::Str(tok_text($lexer, &$3)), p)])")
+act("SimpleExpr", "SimpleIdent jss stringLit", "call(JSON_EXTRACT, vec![$1, val(tok_string_datum($lexer, &$3), p)])")
 act("SimpleExpr", "SimpleIdent juss stringLit", """{
-        let extract = call(JSON_EXTRACT, vec![$1, val(Datum::Str(tok_text($lexer, &$3)), p)]);
+        let extract = call(JSON_EXTRACT, vec![$1, val(tok_string_datum($lexer, &$3), p)]);
         call(JSON_UNQUOTE, vec![extract])
     }""")
 
@@ -597,13 +602,13 @@ act("FunctionCallKeyword", "charType '(' ExpressionList ')'",
 act("FunctionCallKeyword", "charType '(' ExpressionList using CharsetName ')'",
     "{ let mut args = $3; args.push(val_nocs(Datum::Str($5))); call(CHAR_FUNC, args) }")
 for tok, name in [("dateType", "DATE_LITERAL"), ("timeType", "TIME_LITERAL"), ("timestampType", "TIMESTAMP_LITERAL")]:
-    act("FunctionCallKeyword", f"{tok} stringLit", f"call({name}, vec![val_nocs(Datum::Str(tok_text($lexer, &$2)))])")
+    act("FunctionCallKeyword", f"{tok} stringLit", f"call({name}, vec![val_nocs(tok_string_datum($lexer, &$2))])")
 act("FunctionCallKeyword", "insert '(' ExpressionListOpt ')'", "call(INSERT_FUNC, $3)")
 act("FunctionCallKeyword", "mod '(' Expression ',' Expression ')'",
     "Expr::Binary(Box::new(BinaryOperationExpr { op: Op::Mod, l: $3, r: $5 }))")
 act("FunctionCallKeyword", "password '(' ExpressionListOpt ')'", "call(PASSWORD_FUNC, $3)")
-act("FuncDatetimePrec", "'(' intLit ')'", "Some(val(int_lit_datum($lexer.src_str(tok_span(&$2))), p))")
-act("FuncDatetimePrecList", "intLit", "vec![val(int_lit_datum($lexer.src_str(tok_span(&$1))), p)]")
+act("FuncDatetimePrec", "'(' intLit ')'", "Some(val(int_lit_datum(tok_ascii($lexer, &$2)), p))")
+act("FuncDatetimePrecList", "intLit", "vec![val(int_lit_datum(tok_ascii($lexer, &$1)), p)]")
 act("FuncDatetimePrecListOpt", "", "Vec::new()")
 
 act("FunctionCallNonKeyword", "builtinCurTime '(' FuncDatetimePrecListOpt ')'", "call(tok_text($lexer, &$1), $3)")
@@ -689,7 +694,7 @@ agg("jsonObjectAgg '(' all Expression ',' Expression ')' OptWindowingClause", T1
 agg("jsonObjectAgg '(' Expression ',' all Expression ')' OptWindowingClause", T1, "vec![$3, $6]", win=8)
 agg("jsonObjectAgg '(' all Expression ',' all Expression ')' OptWindowingClause", T1, "vec![$4, $7]", win=9)
 act("OptGConcatSeparator", "", "val_nocs(Datum::Str(\",\".into()))")
-act("OptGConcatSeparator", "separator stringLit", "val_nocs(Datum::Str(tok_text($lexer, &$2)))")
+act("OptGConcatSeparator", "separator stringLit", "val_nocs(tok_string_datum($lexer, &$2))")
 
 # --- cast types ----------------------------------------------------------------------------------
 act("CastType", "binaryType OptFieldLen", """{
@@ -844,7 +849,7 @@ act("OptCharsetWithOptBinary", "byteType", "Box::new(OptBinary { is_binary: fals
 # --- numbers, names, LIMIT ... FETCH -------------------------------------------------------------
 act("Int64Num", "NUM", """{
         // getInt64FromNUM: NUM holds an uint64 above MaxInt64
-        let s = $lexer.src_str($span);
+        let s = trailing_ascii_digits($lexer.src_bytes($span));
         match s.parse::<i64>() {
             Ok(v) => v,
             Err(_) => {
@@ -855,7 +860,7 @@ act("Int64Num", "NUM", """{
     }""")
 act("SignedNum", "'+' Int64Num", "$2")
 act("SignedNum", "'-' NUM", """{
-        let s = $lexer.src_str(Span::new(tok_span(&$1).end(), $span.end())).trim();
+        let s = trailing_ascii_digits($lexer.src_bytes(Span::new(tok_span(&$1).end(), $span.end())));
         let unsigned_num = s.parse::<u64>().unwrap_or(u64::MAX);
         if unsigned_num > 9223372036854775808 {
             p.fail("the Signed Value should be at the range of [-9223372036854775808, 9223372036854775807].", $span.start());
@@ -877,9 +882,9 @@ act("SelectStmtLimit", "fetch FirstOrNext FetchFirstOpt RowOrRows only", "Box::n
 act("FetchFirstOpt", "", "val(Datum::Uint(1), p)")
 
 # --- window functions ----------------------------------------------------------------------------
-act("NumLiteral", "intLit", "int_lit_datum($lexer.src_str(tok_span(&$1)))")
-act("NumLiteral", "floatLit", "Datum::Float($lexer.src_str(tok_span(&$1)).parse().unwrap_or(0.0))")
-act("NumLiteral", "decLit", "Datum::Decimal(normalize_decimal($lexer.src_str(tok_span(&$1))))")
+act("NumLiteral", "intLit", "int_lit_datum(tok_ascii($lexer, &$1))")
+act("NumLiteral", "floatLit", "Datum::Float(tok_ascii($lexer, &$1).parse().unwrap_or(0.0))")
+act("NumLiteral", "decLit", "Datum::Decimal(normalize_decimal(tok_ascii($lexer, &$1)))")
 act("WindowClauseOptional", "window WindowDefinitionList", "$2")
 act("WindowDefinitionList", "WindowDefinition", "vec![$1]")
 act("WindowDefinitionList", "WindowDefinitionList ',' WindowDefinition", "{ let mut v = $1; v.push($3); v }")
@@ -1013,7 +1018,7 @@ for syms, fields in [("VariableName EqOrAssignmentEq SetExpr", "name: $1, value:
     act("VariableAssignment", syms,
         "Box::new(VariableAssignment { %s, is_system: true, ..Default::default() })" % fields)
 act("VariableAssignment", "doubleAtIdentifier EqOrAssignmentEq SetExpr", """{
-        let mut v = at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()).to_lowercase();
+        let mut v = at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()).to_lowercase();
         let (mut is_global, mut is_instance) = (false, false);
         if let Some(r) = v.strip_prefix("@@global.") {
             is_global = true;
@@ -1031,7 +1036,7 @@ act("VariableAssignment", "doubleAtIdentifier EqOrAssignmentEq SetExpr", """{
         Box::new(VariableAssignment { name: v, value: $3, is_global, is_instance, is_system: true, ..Default::default() })
     }""")
 act("VariableAssignment", "singleAtIdentifier EqOrAssignmentEq Expression",
-    "Box::new(VariableAssignment { name: at_ident_text($lexer.src_str(tok_span(&$1)), $lexer.no_backslash_escapes()), value: $3, ..Default::default() })")
+    "Box::new(VariableAssignment { name: at_ident_bytes($lexer.src_bytes(tok_span(&$1)), $lexer.no_backslash_escapes(), $lexer.client_encoding()), value: $3, ..Default::default() })")
 SET_NAMES = "Box::new(VariableAssignment { name: SET_NAMES.into(), value: val_nocs(Datum::Str($2)), %s..Default::default() })"
 act("VariableAssignment", "names CharsetName", SET_NAMES % "")
 act("VariableAssignment", "names CharsetName collate defaultKwd", SET_NAMES % "")
@@ -1207,9 +1212,8 @@ for syms, tp in [("forKwd update OfTablesOpt", "ForUpdate"), ("forKwd share OfTa
     act("SelectLockOpt", syms, LOCK % tp)
 act("SelectLockOpt", "forKwd update OfTablesOpt wait NUM", """{
         // getUint64FromNUM($5): NUM's i64 value cannot carry an uint64 above MaxInt64, so
-        // read the literal (the digits after WAIT) from the source text.
-        let text = $lexer.src_str(Span::new(tok_span(&$4).end(), $span.end()));
-        let s = text.trim_end().rsplit(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+        // read the literal (the digits after WAIT) from the source bytes.
+        let s = trailing_ascii_digits($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end())));
         let wait_sec = s.parse::<u64>().unwrap_or_else(|_| {
             p.fail(format!("{s} is out of range [0,18446744073709551615]"), $span.start());
             0
@@ -1397,11 +1401,11 @@ act("BuiltinFunction", "identifier '(' ExpressionList ')'", "call(tok_text($lexe
 act("BuiltinFunction", "uuid '(' ')'", "call(tok_text($lexer, &$1), Vec::new())")
 act("BuiltinFunction", "replace '(' ExpressionList ')'", "call(tok_text($lexer, &$1), $3)")
 act("KillStmt", "KillOrKillTiDB NUM",
-    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_str($span), $span, p), tidb_extension: $1, ..Default::default() }))")
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), $span, p), tidb_extension: $1, ..Default::default() }))")
 act("KillStmt", "KillOrKillTiDB connection NUM",
-    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_str($span), $span, p), tidb_extension: $1, ..Default::default() }))")
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), $span, p), tidb_extension: $1, ..Default::default() }))")
 act("KillStmt", "KillOrKillTiDB query NUM",
-    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_str($span), $span, p), query: true, tidb_extension: $1, ..Default::default() }))")
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), $span, p), query: true, tidb_extension: $1, ..Default::default() }))")
 act("KillStmt", "KillOrKillTiDB BuiltinFunction",
     "Stmt::Kill(Box::new(KillStmt { tidb_extension: $1, expr: Some($2), ..Default::default() }))")
 
@@ -1536,24 +1540,30 @@ fn underscore_cs(text: &str) -> &'static str {
     crate::charset::introducer_charset(&text[1..]).unwrap_or("")
 }
 
-/// Lexer value of a single/doubleAtIdentifier (lexer.go startWithAt): `@x` -> "x",
-/// `@'x'` -> "x", `@@global.x` -> "@@global.x", `@@global.'x'` -> "@@global.x".
-fn at_ident_text(raw: &str, no_backslash_escapes: bool) -> String {
-    let quoted = |s: &str| s.starts_with(['\'', '"', '`']);
-    if let Some(rest) = raw.strip_prefix("@@") {
-        let lower = rest.to_ascii_lowercase();
-        let plen = ["global.", "session.", "local."]
+/// Lexer value of a single/doubleAtIdentifier (lexer.go startWithAt) directly on raw bytes:
+/// `@x` -> "x", `@'x'` -> "x", `@@global.x` -> "@@global.x", `@@global.'x'` -> "@@global.x".
+fn at_ident_bytes(raw: &[u8], no_backslash_escapes: bool, client_enc: crate::gocharset::encoding::Encoding) -> String {
+    let quoted = |b: &[u8]| matches!(b.first(), Some(b'\'' | b'"' | b'`'));
+    let to_utf8 = |b: &[u8]| crate::go_utf8_replace_per_byte(b);
+    if let Some(rest) = raw.strip_prefix(b"@@") {
+        let plen = [b"global.".as_slice(), b"session.".as_slice(), b"local.".as_slice()]
             .iter()
-            .find(|p| lower.starts_with(*p))
+            .find(|p| rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p))
             .map_or(0, |p| p.len());
         let (prefix, name) = rest.split_at(plen);
         if quoted(name) {
-            return format!("@@{prefix}{}", unquote_text(name, no_backslash_escapes));
+            let unquoted = crate::lexer::unquote_token_bytes(name, no_backslash_escapes, client_enc);
+            return format!("@@{}{}", to_utf8(prefix), to_utf8(&unquoted));
         }
-        return raw.to_string();
+        return to_utf8(raw);
     }
-    let name = &raw[1..];
-    if quoted(name) { unquote_text(name, no_backslash_escapes) } else { name.to_string() }
+    let name = raw.strip_prefix(b"@").unwrap_or(raw);
+    if quoted(name) {
+        let unquoted = crate::lexer::unquote_token_bytes(name, no_backslash_escapes, client_enc);
+        to_utf8(&unquoted)
+    } else {
+        to_utf8(name)
+    }
 }
 
 /// ParseHexStr: x'..' / X'..' / 0x.. (the lexer guarantees the digits).
@@ -1618,12 +1628,8 @@ fn int_lit_datum(s: &str) -> Datum {
 }
 
 /// Extract the trailing unsigned integer literal (`NUM`) of a `KILL` statement.
-fn kill_num(src: &str, span: Span, p: &Ctx) -> u64 {
-    let s = src
-        .trim_end()
-        .rsplit(|c: char| !c.is_ascii_digit())
-        .next()
-        .unwrap_or("");
+fn kill_num(src: &[u8], span: Span, p: &Ctx) -> u64 {
+    let s = trailing_ascii_digits(src);
     s.parse::<u64>().unwrap_or_else(|_| {
         p.fail(format!("{s} is out of range [0,18446744073709551615]"), span.start());
         0

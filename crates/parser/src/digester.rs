@@ -24,30 +24,38 @@ struct NormTok {
     lit: String,
 }
 
-/// Normalize a SQL string for redacted logging (matching Go `parser.Normalize(sql, redact)`).
+/// Normalize raw SQL bytes for redacted logging (matching Go `parser.Normalize(sql, redact)`
+/// on arbitrary non-UTF-8 wire bytes, using default UTF-8 tokenization).
 ///
-/// - When `redact` is `""` or `"OFF"`, returns `sql` verbatim.
+/// - When `redact` is `""` or `"OFF"`, returns `sql` decoded via per-byte `U+FFFD` replacement.
 /// - When `redact` is `"ON"`, lowercases keywords/identifiers, quotes identifiers in backticks,
 ///   replaces literals with `?` (and collapses lists to `...`), strips optimizer hints.
 /// - When `redact` is `"MARKER"`, wraps literals in `‹...›` (doubling inner `‹`/`›`) instead of
 ///   replacing them with `?`.
-// go: pkg/parser/digester.go Normalize L2 (uses tidb-parser Lexer::tokenize_raw_lossy)
-pub fn normalize(sql: &str, redact: &str, tt: &TokenTable) -> String {
+// go: pkg/parser/digester.go Normalize L2 (raw-byte entry point)
+pub fn normalize_bytes(sql: &[u8], redact: &str, tt: &TokenTable) -> String {
     if redact.is_empty() || redact == "OFF" {
-        return sql.to_owned();
+        return match std::str::from_utf8(sql) {
+            Ok(s) => s.to_owned(),
+            Err(_) => crate::go_utf8_replace_per_byte(sql),
+        };
     }
     let ids = tt.ids();
-    let raw = Lexer::new(tt, sql, true, crate::SQLMode(0)).tokenize_raw_lossy();
+    let raw = Lexer::new_digester(tt, sql).tokenize_raw_lossy();
     let mut tokens: Vec<NormTok> = Vec::with_capacity(raw.len());
 
     let mut idx = 0;
     while idx < raw.len() {
         let tok = raw[idx];
         // Ignore a single trailing semicolon at the very end of the SQL (digester.go:230).
-        if tok.start + 1 == sql.len() && &sql[tok.start..tok.end] == ";" {
+        if tok.start + 1 == sql.len() && &sql[tok.start..tok.end] == b";" {
             break;
         }
-        let raw_slice = &sql[tok.start..tok.end];
+        let raw_bytes = &sql[tok.start..tok.end];
+        let raw_slice = match std::str::from_utf8(raw_bytes) {
+            Ok(s) => std::borrow::Cow::Borrowed(s),
+            Err(_) => std::borrow::Cow::Owned(crate::go_utf8_replace_per_byte(raw_bytes)),
+        };
         let kind = classify(tok.id, ids);
         let lit = if kind == TokKind::Identifier
             && raw_slice.starts_with('`')
@@ -58,7 +66,7 @@ pub fn normalize(sql: &str, redact: &str, tt: &TokenTable) -> String {
                 .replace("``", "`")
                 .to_lowercase()
         } else if kind == TokKind::StringLit {
-            unquote_sql_string(raw_slice).to_lowercase()
+            unquote_sql_string(&raw_slice).to_lowercase()
         } else {
             raw_slice.to_lowercase()
         };
@@ -77,7 +85,7 @@ pub fn normalize(sql: &str, redact: &str, tt: &TokenTable) -> String {
             let mut j = idx + 1;
             let mut found = false;
             while j < raw.len() {
-                if &sql[raw[j].start..raw[j].end] == ")" {
+                if &sql[raw[j].start..raw[j].end] == b")" {
                     found = true;
                     break;
                 }

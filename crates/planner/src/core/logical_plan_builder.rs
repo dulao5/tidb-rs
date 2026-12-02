@@ -153,6 +153,13 @@ pub fn get_uint_from_node(
                 }
                 (u_val, false, true)
             }
+            ast::Datum::RawBytes(v) => {
+                let (u_val, err) = str_to_uint(&ctx.get_eval_ctx().type_ctx(), v.as_slice(), false);
+                if err.is_err() {
+                    return (0, false, false);
+                }
+                (u_val, false, true)
+            }
             _ => (0, false, false),
         },
         Expr::ParamMarker(m) => {
@@ -292,8 +299,12 @@ pub struct SelectFieldW<'a> {
     pub expr: Option<FieldExpr<'a>>,
     /// AsName.
     pub as_name: ast::CIStr,
-    /// The field's text (`Text()`).
+    /// Raw alias bytes when a string/backtick alias contains non-UTF-8 bytes.
+    pub as_name_raw: Option<Vec<u8>>,
+    /// The field's text (`Text()`), decoded with parse/prepare-time `character_set_client`.
     pub text: Cow<'a, str>,
+    /// Raw expression header bytes when `latin1`/`binary` `OpDecodeReplace` leaves non-UTF-8 bytes.
+    pub text_raw: Option<Vec<u8>>,
     /// Auxiliary means if this field is added by the planner.
     pub auxiliary: bool,
     /// AuxiliaryColInAgg means if this column is added to the select fields because it is
@@ -307,18 +318,46 @@ pub struct SelectFieldW<'a> {
 }
 
 impl<'a> SelectFieldW<'a> {
-    /// The field of the AST node `f`; `sql` is the statement's text (the node keeps a span).
+    /// The field of the AST node `f`; `raw_sql` is the statement's raw SQL bytes and `client_enc`
+    /// is the parse/prepare-time `character_set_client` encoding (Go `ast.Node.SetText(enc, raw)`).
     // glue: the builder's view of an ast.SelectField
-    pub fn of_ast(f: &'a ast::SelectField, sql: &'a str) -> SelectFieldW<'a> {
+    pub fn of_ast(
+        f: &'a ast::SelectField,
+        raw_sql: &'a [u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
+    ) -> SelectFieldW<'a> {
+        let slice = f
+            .text
+            .and_then(|sp| raw_sql.get(sp.start()..sp.end()))
+            .unwrap_or(&[]);
+        let (decoded, _) =
+            client_enc.transform(slice, tidb_parser::gocharset::encoding::OpDecodeReplace);
+        let (text, text_raw) = match decoded {
+            Cow::Borrowed(_) => match std::str::from_utf8(slice) {
+                Ok(s) => (Cow::Borrowed(s), None),
+                Err(_) => (
+                    Cow::Owned(tidb_parser::go_utf8_replace_per_byte(slice)),
+                    Some(slice.to_vec()),
+                ),
+            },
+            Cow::Owned(bytes) => match String::from_utf8(bytes) {
+                Ok(s) => (Cow::Owned(s), None),
+                Err(e) => {
+                    let raw = e.into_bytes();
+                    (
+                        Cow::Owned(tidb_parser::go_utf8_replace_per_byte(&raw)),
+                        Some(raw),
+                    )
+                }
+            },
+        };
         SelectFieldW {
             wild_card: f.wild_card.as_deref(),
             expr: f.expr.as_ref().map(FieldExpr::Ast),
             as_name: f.as_name.clone(),
-            text: Cow::Borrowed(
-                f.text
-                    .and_then(|sp| sql.get(sp.start()..sp.end()))
-                    .unwrap_or(""),
-            ),
+            as_name_raw: f.as_name_raw.clone(),
+            text,
+            text_raw,
             auxiliary: false,
             auxiliary_col_in_agg: false,
             auxiliary_col_in_order_by: false,
@@ -333,7 +372,9 @@ impl<'a> SelectFieldW<'a> {
             wild_card: None,
             expr: Some(expr),
             as_name: ast::CIStr::default(),
+            as_name_raw: None,
             text: Cow::Borrowed(""),
+            text_raw: None,
             auxiliary: true,
             auxiliary_col_in_agg: false,
             auxiliary_col_in_order_by: false,
@@ -414,6 +455,35 @@ fn trim_spec_field_comments(text: &str) -> String {
         let ch = text[i..].chars().next().expect("char");
         out.push(ch);
         i += ch.len_utf8();
+    }
+    out
+}
+
+/// Byte-preserving counterpart of [`trim_spec_field_comments`] for non-UTF-8 `latin1`/`binary`
+/// expression headers (e.g. `SELECT HEX('\xe9\xff')`).
+fn trim_spec_field_comments_bytes(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"*/") {
+            i += 2;
+            continue;
+        }
+        if b[i..].starts_with(b"/*!") {
+            let mut j = i + 3;
+            if j < b.len() && b[j] == b'M' {
+                j += 1;
+            }
+            let digits = b[j..]
+                .iter()
+                .take(6)
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            i = if digits >= 5 { j + digits } else { i + 3 };
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
     }
     out
 }
@@ -1403,14 +1473,14 @@ impl<'ast> PlanBuilder<'ast> {
     fn build_projection_field_name_from_expressions(
         &self,
         field: &SelectFieldW<'_>,
-    ) -> Result<CIStr, Error> {
+    ) -> Result<(CIStr, Option<Vec<u8>>), Error> {
         let fexpr = field.expr().expect("field expression");
         if let Expr::Aggregate(agg) = fexpr
             && agg.f == ast::funcs::AggFuncFirstRow
         {
             // When the query is select t.a from t group by a; The Column Name should be a but not t.a;
             if let Some(Expr::Column(c)) = agg.args.first() {
-                return Ok(ci(&c.name));
+                return Ok((ci(&c.name), None));
             }
         }
 
@@ -1431,7 +1501,17 @@ impl<'ast> PlanBuilder<'ast> {
         }
         let Expr::Value(value_expr) = inner_expr else {
             // Non-literal: Output as inputed, except that comments need to be removed.
-            return Ok(CIStr::new(&trim_spec_field_comments(&field.text)));
+            if let Some(raw) = &field.text_raw {
+                let trimmed = trim_spec_field_comments_bytes(raw);
+                let col = CIStr::new(&tidb_parser::go_utf8_replace_per_byte(&trimmed));
+                let raw_out = if std::str::from_utf8(&trimmed).is_err() {
+                    Some(trimmed)
+                } else {
+                    None
+                };
+                return Ok((col, raw_out));
+            }
+            return Ok((CIStr::new(&trim_spec_field_comments(&field.text)), None));
         };
 
         // Literal: Need special processing
@@ -1445,19 +1525,58 @@ impl<'ast> PlanBuilder<'ast> {
                 // See #3686, #3994:
                 // For string literals, string content is used as column name. Non-graph initial characters are trimmed.
                 let field_name = proj_name.trim_start_matches(|r: char| !is_one_of(&RangeGraph, r));
-                Ok(CIStr::new(field_name))
+                Ok((CIStr::new(field_name), None))
+            }
+            ast::Datum::RawBytes(b) => {
+                // Apply `projection_offset` BEFORE `RangeGraph` leading trimming so adjacent
+                // concatenation (`SELECT '\xff' 'a'`) keeps only the first literal's raw bytes.
+                let proj_offset = value_expr.projection_offset;
+                let slice: &[u8] = if proj_offset >= 0 {
+                    b.get(..proj_offset as usize).unwrap_or(b.as_slice())
+                } else {
+                    b.as_slice()
+                };
+                let start = match std::str::from_utf8(slice) {
+                    Ok(s) => {
+                        let trimmed = s.trim_start_matches(|r: char| !is_one_of(&RangeGraph, r));
+                        slice.len() - trimmed.len()
+                    }
+                    Err(e) => {
+                        let valid_prefix = std::str::from_utf8(&slice[..e.valid_up_to()])
+                            .expect("valid_up_to guarantees valid utf-8");
+                        let trimmed =
+                            valid_prefix.trim_start_matches(|r: char| !is_one_of(&RangeGraph, r));
+                        if !trimmed.is_empty() {
+                            valid_prefix.len() - trimmed.len()
+                        } else {
+                            // Reached an invalid UTF-8 byte: Go decodes it as U+FFFD (So ⊂ RangeGraph),
+                            // so trimming stops here and preserves the remaining raw bytes.
+                            e.valid_up_to()
+                        }
+                    }
+                };
+                let trimmed = &slice[start..];
+                let col = CIStr::new(&tidb_parser::go_utf8_replace_per_byte(trimmed));
+                let raw_out = if std::str::from_utf8(trimmed).is_err() {
+                    Some(trimmed.to_vec())
+                } else {
+                    None
+                };
+                Ok((col, raw_out))
             }
             // See #4053, #3685
-            ast::Datum::Null => Ok(CIStr::new("NULL")),
+            ast::Datum::Null => Ok((CIStr::new("NULL"), None)),
             // Don't rewrite BIT literal or HEX literals
-            ast::Datum::Hex(_) | ast::Datum::Bit(_) => Ok(CIStr::new(&field.text)),
+            ast::Datum::Hex(_) | ast::Datum::Bit(_) => {
+                Ok((CIStr::new(&field.text), field.text_raw.clone()))
+            }
             // See #9683
             // TRUE or FALSE can be a int64
-            ast::Datum::Bool(b) => Ok(CIStr::new(if *b { "TRUE" } else { "FALSE" })),
+            ast::Datum::Bool(b) => Ok((CIStr::new(if *b { "TRUE" } else { "FALSE" }), None)),
             _ => {
                 let field_name = field.text.trim_start_matches(['\t', '\n', ' ', '+', '(']);
                 let field_name = field_name.trim_end_matches(['\t', '\n', ' ', ')']);
-                Ok(CIStr::new(field_name))
+                Ok((CIStr::new(field_name), None))
             }
         }
     }
@@ -1476,16 +1595,17 @@ impl<'ast> PlanBuilder<'ast> {
     ) -> Result<(Option<Arc<Column>>, FieldName), Error> {
         let inner_node = get_inner_from_parentheses_and_unary_plus(field.expr().expect("expr"));
         let col = expr.and_then(|e| e.as_column());
-        let only_col_name = |col_name: CIStr| {
+        let only_col_name = |(col_name, raw_col_name): (CIStr, Option<Vec<u8>>)| {
             (
                 col_name,
                 CIStr::default(),
                 CIStr::default(),
                 CIStr::default(),
                 CIStr::default(),
+                raw_col_name,
             )
         };
-        let (col_name, orig_col_name, tbl_name, orig_tbl_name, db_name) =
+        let (col_name, orig_col_name, tbl_name, orig_tbl_name, db_name, raw_col_name) =
             if let (Expr::Column(col_name_field), Some(col)) = (inner_node, col) {
                 // Field is a column reference.
                 let idx = schema_of(&ctx.arena, p).column_index(col);
@@ -1496,17 +1616,24 @@ impl<'ast> PlanBuilder<'ast> {
                 } else {
                     Arc::clone(&names_of(&ctx.arena, p)[idx as usize])
                 };
-                self.build_projection_field_name_from_columns(field, col_name_field, &name)
+                let (c, oc, t, ot, d) =
+                    self.build_projection_field_name_from_columns(field, col_name_field, &name);
+                let raw = if field.as_name.l().is_empty() {
+                    name.raw_col_name.clone()
+                } else {
+                    field.as_name_raw.clone()
+                };
+                (c, oc, t, ot, d, raw)
             } else if let Expr::Column(_) = inner_node {
                 // !isCol: a correlated column (subqueries, D09.6) or another expression.
                 if !field.as_name.l().is_empty() {
-                    only_col_name(ci(&field.as_name))
+                    only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
                 } else {
                     only_col_name(self.build_projection_field_name_from_expressions(field)?)
                 }
             } else if !field.as_name.l().is_empty() {
                 // Field has alias.
-                only_col_name(ci(&field.as_name))
+                only_col_name((ci(&field.as_name), field.as_name_raw.clone()))
             } else {
                 // Other: field is an expression.
                 only_col_name(self.build_projection_field_name_from_expressions(field)?)
@@ -1517,6 +1644,7 @@ impl<'ast> PlanBuilder<'ast> {
             col_name,
             orig_col_name,
             db_name,
+            raw_col_name,
             ..FieldName::default()
         };
         if let Some(col) = col {
@@ -6120,11 +6248,14 @@ impl<'ast> PlanBuilder<'ast> {
 
         let mut p = self.build_table_refs(ctx, sel.from.as_deref())?;
 
+        let client_enc = self
+            .client_enc
+            .unwrap_or(tidb_parser::gocharset::encoding::Encoding::UTF8);
         let fields: Vec<SelectFieldW<'ast>> = sel
             .fields
             .fields
             .iter()
-            .map(|f| SelectFieldW::of_ast(f, self.sql_text))
+            .map(|f| SelectFieldW::of_ast(f, self.raw_sql, client_enc))
             .collect();
         let fields = self.unfold_wild_star(&ctx.arena, p, fields)?;
         // b.capFlag&canExpandAST: set only by CREATE VIEW (addAliasName, D09.15).
@@ -7249,7 +7380,7 @@ mod tests {
 
         let mut builder = new_plan_builder(&[]);
         builder.init(&mut vars, Some(is.clone()), None);
-        builder.sql_text = sql;
+        builder.raw_sql = sql.as_bytes();
         builder.resolve_ctx = Some(Arc::clone(rctx));
 
         let ev = es::new_eval_context(vec![
@@ -7499,7 +7630,7 @@ mod tests {
             vars.sql_mode = tidb_base::mysql::ModeOnlyFullGroupBy.0;
             let mut builder = new_plan_builder(&[]);
             builder.init(&mut vars, Some(is.clone()), None);
-            builder.sql_text = sql;
+            builder.raw_sql = sql.as_bytes();
             builder.resolve_ctx = Some(rctx);
             builder.check_col_priv = CheckSelectColumnPrivOption::ReportTableErrOption;
 
@@ -7908,7 +8039,7 @@ mod tests {
             vars.current_db = "test".to_owned();
             let mut builder = new_plan_builder(&[]);
             builder.init(&mut vars, Some(is), None);
-            builder.sql_text = sql;
+            builder.raw_sql = sql.as_bytes();
             builder.resolve_ctx = Some(rctx);
             let ev = es::new_eval_context(vec![
                 es::with_type_flags(tidb_types::context::DefaultStmtFlags),
@@ -8000,7 +8131,7 @@ mod tests {
         vars.current_db = "test".to_owned();
         let mut builder = new_plan_builder(&[]);
         builder.init(&mut vars, Some(is), None);
-        builder.sql_text = sql;
+        builder.raw_sql = sql.as_bytes();
         builder.resolve_ctx = Some(rctx);
         let ev = es::new_eval_context(vec![
             es::with_type_flags(tidb_types::context::DefaultStmtFlags),
@@ -8053,7 +8184,7 @@ mod tests {
                 vars.stmt_ctx_mut().in_prepared_plan_building = true;
                 let mut builder = new_plan_builder(&[]);
                 builder.init(&mut vars, Some(is.clone()), None);
-                builder.sql_text = sql;
+                builder.raw_sql = sql.as_bytes();
                 builder.resolve_ctx = Some(Arc::clone(&rctx));
                 let ev = tidb_sessionctx::exprstatic::new_eval_context(vec![
                     tidb_sessionctx::exprstatic::with_type_flags(

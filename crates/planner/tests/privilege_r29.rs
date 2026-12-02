@@ -183,7 +183,7 @@ fn build_visit_infos(
 
     let mut builder = new_plan_builder(&[]);
     builder.init(&mut vars, Some(is), None);
-    builder.sql_text = sql;
+    builder.raw_sql = sql.as_bytes();
     builder.resolve_ctx = Some(resolve_ctx);
 
     let ev = es::new_eval_context(vec![

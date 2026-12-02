@@ -916,6 +916,7 @@ impl Router {
         tidb_parser::ParseOptions {
             window_functions: vars.enable_window_function,
             sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
+            ..tidb_parser::ParseOptions::default()
         }
     }
 

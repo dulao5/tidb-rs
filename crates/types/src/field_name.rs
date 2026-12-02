@@ -18,6 +18,11 @@ pub struct FieldName {
     pub tbl_name: CIStr,
     pub col_name: CIStr,
 
+    /// Exact raw wire bytes for non-UTF-8 column headers (e.g. `SELECT '\xff\xfe'`,
+    /// `SELECT 1 AS 'a\xffb'`, or `latin1`/`binary` expressions and backtick aliases).
+    /// `None` on the standard UTF-8 path.
+    pub raw_col_name: Option<Vec<u8>>,
+
     pub hidden: bool,
 
     /// NotExplicitUsable is used for mark whether a column can be explicit used in SQL.
@@ -61,6 +66,7 @@ impl FieldName {
             + self.db_name.memory_usage()
             + self.tbl_name.memory_usage()
             + self.col_name.memory_usage()
+            + self.raw_col_name.as_ref().map_or(0, |b| b.len() as i64)
             + SIZE_OF_BOOL * 3
     }
 

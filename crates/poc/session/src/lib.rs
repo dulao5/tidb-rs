@@ -2850,6 +2850,7 @@ impl PocState {
         Ok(tidb_parser::ParseOptions {
             window_functions: vars.enable_window_function,
             sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
+            ..tidb_parser::ParseOptions::default()
         })
     }
     async fn query_inner(&mut self, sql: &str) -> Result<Response, SqlError> {
@@ -4908,6 +4909,7 @@ mod fence_tests {
         let opts = |sess: &tidb_session::Session| tidb_parser::ParseOptions {
             window_functions: sess.vars().enable_window_function,
             sql_mode: tidb_base::mysql::SQLMode(sess.vars().sql_mode),
+            ..tidb_parser::ParseOptions::default()
         };
 
         // Starts with cluster global ANSI_QUOTES.
@@ -4978,6 +4980,7 @@ mod fence_tests {
         let opts = |sess: &tidb_session::Session| tidb_parser::ParseOptions {
             window_functions: sess.vars().enable_window_function,
             sql_mode: tidb_base::mysql::SQLMode(sess.vars().sql_mode),
+            ..tidb_parser::ParseOptions::default()
         };
         let eval_const_select =
             |sess: &mut tidb_session::Session, lowered: &Lowered| -> Result<Vec<u8>, SqlError> {

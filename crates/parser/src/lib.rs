@@ -87,9 +87,82 @@ pub use actions_rt::Node;
 /// Normalize a SQL statement for redacted logging (`OFF` returns verbatim, `ON` replaces literals
 /// with `?`, `MARKER` wraps literals in `‹...›`), matching Go `parser.Normalize(sql, redact)`.
 pub fn normalize(sql: &str, redact: &str) -> String {
+    normalize_bytes(sql.as_bytes(), redact)
+}
+
+/// Normalize raw SQL bytes for redacted logging (matching Go `parser.Normalize(sql, redact)`
+/// on arbitrary non-UTF-8 wire bytes).
+pub fn normalize_bytes(sql: &[u8], redact: &str) -> String {
     static TOKENS: OnceLock<TokenTable> = OnceLock::new();
     let tt = TOKENS.get_or_init(TokenTable::new);
-    digester::normalize(sql, redact, tt)
+    digester::normalize_bytes(sql, redact, tt)
+}
+
+/// Normalize a MySQL/TiDB charset name for parser encoding lookup: ASCII-lowercases and maps
+/// `"utf8mb3"` to `"utf8"` (matching Go `pkg/parser/yy_parser.go` / `charset.FindEncoding`).
+pub fn normalize_charset_name(cs: &str) -> &'static str {
+    if cs.is_empty() {
+        return "";
+    }
+    if cs.eq_ignore_ascii_case("utf8mb4") {
+        gocharset::CharsetUTF8MB4
+    } else if cs.eq_ignore_ascii_case("utf8") || cs.eq_ignore_ascii_case("utf8mb3") {
+        gocharset::CharsetUTF8
+    } else if cs.eq_ignore_ascii_case("gbk") {
+        gocharset::CharsetGBK
+    } else if cs.eq_ignore_ascii_case("latin1") {
+        gocharset::CharsetLatin1
+    } else if cs.eq_ignore_ascii_case("binary") {
+        gocharset::CharsetBin
+    } else if cs.eq_ignore_ascii_case("ascii") {
+        gocharset::CharsetASCII
+    } else {
+        ""
+    }
+}
+
+/// Resolve a session charset name to the parser [`gocharset::encoding::Encoding`] (handling
+/// case-insensitivity and `"utf8mb3"` → `"utf8"`; empty/unknown falls back to `Encoding::Bin`,
+/// matching Go `charset.FindEncoding`).
+pub fn resolve_parse_encoding(cs: &str) -> gocharset::encoding::Encoding {
+    gocharset::encoding::find_encoding(normalize_charset_name(cs))
+}
+
+/// Convert arbitrary bytes to valid UTF-8 by replacing **each** invalid or truncated UTF-8 byte
+/// with one `U+FFFD` (`\xef\xbf\xbd`), matching Go's `unicode/utf8.DecodeRuneInString`,
+/// `strings.ToLower`, and `encoding/json` behavior.
+///
+/// Unlike Rust's [`String::from_utf8_lossy`], which coalesces a maximal ill-formed subpart such
+/// as `\xe9\x80` into a single `U+FFFD`, Go advances 1 byte on every invalid or truncated
+/// sequence (`\xe9\x80` → two `U+FFFD`s).
+// go-part: unicode/utf8 DecodeRuneInString L1 (per-byte U+FFFD replacement)
+pub fn go_utf8_replace_per_byte(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match std::str::from_utf8(&bytes[i..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    // Safe: `from_utf8` verified `bytes[i..i + valid_len]` is valid UTF-8.
+                    out.push_str(
+                        std::str::from_utf8(&bytes[i..i + valid_len])
+                            .expect("valid_up_to guarantees valid utf-8"),
+                    );
+                }
+                out.push('\u{FFFD}');
+                i += valid_len + 1;
+            }
+        }
+    }
+    out
 }
 
 /// Statistics of the generated LR tables (states, table sizes, reducer count; informational).
@@ -102,7 +175,7 @@ pub use tidb_base::mysql::SQLMode;
 use ast::Stmt;
 use lexer::{Lexer, TokenTable};
 
-/// Parser settings (Go `Parser.SetSQLMode` and `EnableWindowFunc`).
+/// Parser settings (Go `Parser.SetSQLMode`, `EnableWindowFunc`, and `GetParseParams`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseOptions {
     /// Treat window function names (`ROW_NUMBER`, `RANK`, ...) as keywords. TiDB's
@@ -111,6 +184,12 @@ pub struct ParseOptions {
     /// MySQL/TiDB `sql_mode` flags controlling lexer and parser syntax rules (Go
     /// `Parser.SetSQLMode`). Default `SQLMode(0)`.
     pub sql_mode: SQLMode,
+    /// `@@character_set_client` (Go `parser.CharsetClient`). Default `"utf8mb4"`.
+    pub charset_client: &'static str,
+    /// `@@character_set_connection` (Go `parser.CharsetConnection`). Default `"utf8mb4"`.
+    pub charset_connection: &'static str,
+    /// `@@collation_connection` (Go `parser.CollationConnection`). Default `"utf8mb4_bin"`.
+    pub collation_connection: &'static str,
 }
 
 impl Default for ParseOptions {
@@ -118,18 +197,22 @@ impl Default for ParseOptions {
         ParseOptions {
             window_functions: true,
             sql_mode: SQLMode(0),
+            charset_client: gocharset::CharsetUTF8MB4,
+            charset_connection: gocharset::CharsetUTF8MB4,
+            collation_connection: gocharset::CollationUTF8MB4,
         }
     }
 }
 
-/// Result of a successful [`parse`].
+/// Result of a successful [`parse`] or [`parse_bytes`].
 #[derive(Debug)]
 pub struct ParseOutput {
     /// The statements, in source order (empty statements between `;` are skipped).
     pub stmts: Vec<Stmt>,
     /// Exact byte span of each statement in the input SQL (`stmt_spans.len() == stmts.len()`).
     pub stmt_spans: Vec<Span>,
-    /// Warnings reported by semantic actions (goyacc `AppendWarn`).
+    /// Warnings reported by lexing (`convert2_connection` / `convert2_system`) and semantic
+    /// actions (goyacc `AppendWarn`).
     pub warnings: Vec<Diagnostic>,
     /// How many parameter markers (`?`) the parser built, over all the statements. Go's
     /// parser does not count them; PREPARE (one statement) checks that its walk of the AST
@@ -138,12 +221,37 @@ pub struct ParseOutput {
 }
 
 impl ParseOutput {
-    /// Returns the source SQL slice for statement `idx` (matching Go `stmt.Text()`).
+    /// Returns the source SQL slice for statement `idx` (matching Go `stmt.Text()` for UTF-8).
     // glue: per-statement SQL slice accessor from driver stmt_spans
     pub fn stmt_text<'a>(&self, sql: &'a str, idx: usize) -> &'a str {
         match self.stmt_spans.get(idx) {
             Some(span) => sql.get(span.start()..span.end()).unwrap_or(sql),
             None => sql,
+        }
+    }
+
+    /// Returns the raw source SQL byte slice for statement `idx` (matching Go
+    /// `stmt.OriginalText()`).
+    // glue: per-statement raw SQL byte slice accessor from driver stmt_spans
+    pub fn stmt_raw_bytes<'a>(&self, sql: &'a [u8], idx: usize) -> &'a [u8] {
+        match self.stmt_spans.get(idx) {
+            Some(span) => sql.get(span.start()..span.end()).unwrap_or(sql),
+            None => sql,
+        }
+    }
+
+    /// Returns the UTF-8 decoded statement text for statement `idx` using `client_charset`
+    /// (`OpDecodeReplace`), matching Go `stmt.Text()` (`pkg/parser/ast/base.go:52-65`).
+    /// For `latin1`/`binary` statements containing non-UTF-8 bytes, maps invalid bytes per-byte
+    /// to `U+FFFD` for safe UTF-8 logging/ProcessInfo display.
+    // go-part: pkg/parser/ast/base.go node.Text L1
+    pub fn stmt_text_decoded(&self, sql: &[u8], client_charset: &str, idx: usize) -> String {
+        let raw = self.stmt_raw_bytes(sql, idx);
+        let enc = resolve_parse_encoding(client_charset);
+        let (decoded, _) = enc.transform(raw, gocharset::encoding::OpDecodeReplace);
+        match std::str::from_utf8(&decoded) {
+            Ok(s) => s.to_owned(),
+            Err(_) => go_utf8_replace_per_byte(&decoded),
         }
     }
 }
@@ -172,11 +280,14 @@ pub enum ParseError {
     Syntax {
         /// Byte offset of the offending token (`sql.len()` at end of input).
         pos: usize,
-        /// Text of the offending token (empty at end of input).
+        /// UTF-8 display text of the offending token (empty at end of input).
         near: String,
+        /// Exact raw bytes of the offending token (empty at end of input).
+        near_bytes: Vec<u8>,
     },
     /// The grammar accepted the input but a semantic action rejected it (goyacc
-    /// `AppendError`, e.g. `SELECT ALL DISTINCT`). Only the first error is reported.
+    /// `AppendError`, e.g. `SELECT ALL DISTINCT`) or a strict-mode `1300` token was reached.
+    /// Only the first error is reported.
     Semantic(Diagnostic),
 }
 
@@ -184,10 +295,10 @@ impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ParseError::Lex { pos, msg } => write!(f, "lexer error at byte {pos}: {msg}"),
-            ParseError::Syntax { pos, near } if near.is_empty() => {
+            ParseError::Syntax { pos, near, .. } if near.is_empty() => {
                 write!(f, "syntax error at byte {pos}: unexpected end of input")
             }
-            ParseError::Syntax { pos, near } => {
+            ParseError::Syntax { pos, near, .. } => {
                 write!(f, "syntax error at byte {pos} near \"{near}\"")
             }
             ParseError::Semantic(d) => write!(f, "{} (at byte {})", d.msg, d.pos),
@@ -202,8 +313,8 @@ fn token_table() -> &'static TokenTable {
     TT.get_or_init(TokenTable::new)
 }
 
-/// A parser instance that reuses its stacks across calls. [`parse`] uses a thread-local one;
-/// use this type directly to control allocation reuse explicitly.
+/// A parser instance that reuses its stacks across calls. [`parse`] and [`parse_bytes`] use a
+/// thread-local one; use this type directly to control allocation reuse explicitly.
 #[derive(Default)]
 pub struct Parser {
     driver: driver::Driver,
@@ -217,8 +328,22 @@ impl Parser {
 
     /// Parse `sql` (one or more `;`-separated statements). See [`parse`].
     pub fn parse(&mut self, sql: &str, opts: &ParseOptions) -> Result<ParseOutput, ParseError> {
+        self.parse_bytes(sql.as_bytes(), opts)
+    }
+
+    /// Parse raw SQL bytes `sql` (one or more `;`-separated statements) using `opts` including
+    /// `(charset_client, charset_connection, collation_connection)`.
+    ///
+    /// On any parse error (`Lex`, `Syntax`, or `Semantic` including strict-mode `1300`), all
+    /// lexer warnings are discarded (matching Go `pkg/session/session.go:1583-1607`).
+    // go-part: pkg/parser/yy_parser.go Parser.ParseSQL L1
+    pub fn parse_bytes(
+        &mut self,
+        sql: &[u8],
+        opts: &ParseOptions,
+    ) -> Result<ParseOutput, ParseError> {
         let tt = token_table();
-        let toks = Lexer::new(tt, sql, opts.window_functions, opts.sql_mode)
+        let stream = Lexer::new_bytes(tt, sql, opts)
             .tokenize()
             .map_err(|e| ParseError::Lex {
                 pos: e.pos,
@@ -227,17 +352,42 @@ impl Parser {
         let mut ctx = ctx::Ctx::new();
         ctx.window_funcs = opts.window_functions;
         ctx.sql_mode = opts.sql_mode;
-        match self.driver.parse(sql, &toks, &ctx) {
+        // Align with Go `yy_parser.go:457-487`: empty `CharsetConnection("")` sets `ctx.charset`
+        // to `"utf8mb4"`; `"utf8mb3"` normalizes to `"utf8"`.
+        let conn_cs = if opts.charset_connection.is_empty() {
+            gocharset::CharsetUTF8MB4
+        } else {
+            let norm = normalize_charset_name(opts.charset_connection);
+            if norm.is_empty() {
+                opts.charset_connection
+            } else {
+                norm
+            }
+        };
+        ctx.charset = conn_cs;
+        ctx.collation = if opts.collation_connection.is_empty() {
+            charset::get_default_collation_legacy(conn_cs).unwrap_or(gocharset::CollationUTF8MB4)
+        } else {
+            opts.collation_connection
+        };
+        let client_enc = resolve_parse_encoding(opts.charset_client);
+        match self
+            .driver
+            .parse_bytes(sql, &stream.toks, &stream.arena, client_enc, &ctx)
+        {
             driver::Outcome::Ok { stmts, stmt_spans } => {
                 // goyacc: any AppendError fails the whole parse, even without `return 1`.
+                // Parse errors discard all lexer and semantic warnings.
                 if let Some(e) = ctx.errors.borrow_mut().drain(..).next() {
                     return Err(ParseError::Semantic(e));
                 }
                 debug_assert_eq!(stmts.len(), stmt_spans.len());
+                let mut warnings = stream.warnings;
+                warnings.extend(ctx.warnings.take());
                 Ok(ParseOutput {
                     stmts,
                     stmt_spans,
-                    warnings: ctx.warnings.take(),
+                    warnings,
                     param_markers: ctx.param_markers.get(),
                 })
             }
@@ -247,16 +397,31 @@ impl Parser {
                     e.expect("aborting action records an error"),
                 ))
             }
-            driver::Outcome::Syntax { tok_index } => Err(match toks.get(tok_index) {
-                Some(t) => ParseError::Syntax {
-                    pos: t.start,
-                    near: sql[t.start..t.end].to_string(),
-                },
-                None => ParseError::Syntax {
-                    pos: sql.len(),
-                    near: String::new(),
-                },
-            }),
+            driver::Outcome::Syntax { tok_index } => {
+                if let Some(e) = ctx.errors.borrow_mut().drain(..).next() {
+                    return Err(ParseError::Semantic(e));
+                }
+                Err(match stream.toks.get(tok_index) {
+                    Some(t) => {
+                        if let Some(lexer::TokenValue::InvalidError(diag)) =
+                            stream.arena.get(t.val_idx)
+                        {
+                            return Err(ParseError::Semantic(diag.clone()));
+                        }
+                        let raw = &sql[t.start..t.end];
+                        ParseError::Syntax {
+                            pos: t.start,
+                            near: go_utf8_replace_per_byte(raw),
+                            near_bytes: raw.to_vec(),
+                        }
+                    }
+                    None => ParseError::Syntax {
+                        pos: sql.len(),
+                        near: String::new(),
+                        near_bytes: Vec::new(),
+                    },
+                })
+            }
         }
     }
 }
@@ -267,32 +432,107 @@ impl Parser {
 /// Errors are reported like TiDB's `Parser.Parse`: lexer errors, the first syntax error
 /// (no recovery), or the first error appended by a semantic action.
 pub fn parse(sql: &str, opts: &ParseOptions) -> Result<ParseOutput, ParseError> {
+    parse_bytes(sql.as_bytes(), opts)
+}
+
+/// Parse raw SQL bytes `sql`, which may hold several `;`-separated statements, into statements
+/// and warnings using per-token `character_set_client` conversion.
+pub fn parse_bytes(sql: &[u8], opts: &ParseOptions) -> Result<ParseOutput, ParseError> {
     thread_local! {
         static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
     }
     PARSER.with(|p| match p.try_borrow_mut() {
-        Ok(mut p) => p.parse(sql, opts),
+        Ok(mut p) => p.parse_bytes(sql, opts),
         // Re-entrant call (cannot happen from actions today): use a fresh parser.
-        Err(_) => Parser::new().parse(sql, opts),
+        Err(_) => Parser::new().parse_bytes(sql, opts),
     })
 }
 
-/// Formats a [`ParseError`] into `(mysql_error_code, message)` matching Go TiDB's
-/// `pkg/parser/lexer.go` `Scanner.Errorf` and `reader.inc()` (`lexer.go:1103-1110`):
+/// Formats a [`ParseError`] over raw SQL bytes into `(mysql_error_code, message_bytes)` matching
+/// Go TiDB's `pkg/parser/lexer.go` `Scanner.Errorf` and `reader.inc()` (`lexer.go:1103-1110`):
 /// - `line` and `col` are computed from the reader's current offset (end of the offending token,
 ///   or `sql.len()` at EOF), counting bytes with `line = 1, col = 0` initially and `'\n'`
-///   advancing `line += 1; col = 0` before `col += 1` (so the newline is column 1 on lines >= 2).
-/// - `near` starts at `lastScanOffset` (token start) and truncates at 2048 bytes with
-///   `(total length N)`. Note: Go slices raw bytes `val[:2048]`, which can split a multi-byte
-///   UTF-8 scalar; Rust backs off to the nearest UTF-8 char boundary to keep valid `&str`.
+///   advancing `line += 1; col = 0` before `col += 1`.
+/// - `near` starts at `lastScanOffset` (token start), preserves arbitrary raw wire bytes (no
+///   UTF-8 replacement), and truncates at 2048 raw bytes with `(total length N)`.
+// go-part: pkg/parser/lexer.go Scanner.Errorf L1
+pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec<u8>) {
+    const MAX_NEAR_BYTES: usize = 2048;
+    let (near_pos, col_pos) = match err {
+        ParseError::Syntax {
+            pos,
+            near,
+            near_bytes,
+        } => {
+            let tok_len = if !near_bytes.is_empty() {
+                near_bytes.len()
+            } else {
+                near.len()
+            };
+            (
+                (*pos).min(sql.len()),
+                pos.saturating_add(tok_len).min(sql.len()),
+            )
+        }
+        ParseError::Lex { pos, .. } => {
+            let p = (*pos).min(sql.len());
+            (p, p)
+        }
+        ParseError::Semantic(d) if d.code != 0 => return (d.code, d.msg.as_bytes().to_vec()),
+        ParseError::Semantic(d) => return (tidb_base::errno::ErrParse, d.msg.as_bytes().to_vec()),
+    };
+
+    // Exact port of Go `reader.inc()` (`pkg/parser/lexer.go:1103-1110`).
+    let mut line = 1usize;
+    let mut col = 0usize;
+    for &b in &sql[..col_pos] {
+        if b == b'\n' {
+            line += 1;
+            col = 0;
+        }
+        col += 1;
+    }
+
+    let rest = sql.get(near_pos..).unwrap_or(&[]);
+    let (near, len_str) = if rest.len() > MAX_NEAR_BYTES {
+        (
+            &rest[..MAX_NEAR_BYTES],
+            format!("(total length {})", rest.len()),
+        )
+    } else {
+        (rest, String::new())
+    };
+    let prefix = format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {col} near \""
+    );
+    let mut msg = Vec::with_capacity(prefix.len() + near.len() + 2 + len_str.len());
+    msg.extend_from_slice(prefix.as_bytes());
+    msg.extend_from_slice(near);
+    msg.extend_from_slice(b"\" ");
+    msg.extend_from_slice(len_str.as_bytes());
+    (tidb_base::errno::ErrParse, msg)
+}
+
+/// Formats a [`ParseError`] into `(mysql_error_code, message)` for UTF-8 `&str` callers.
 // go-part: pkg/parser/lexer.go Scanner.Errorf L1
 pub fn format_parse_error_parts(sql: &str, err: &ParseError) -> (u16, String) {
     const MAX_NEAR_BYTES: usize = 2048;
     let (near_pos, col_pos) = match err {
-        ParseError::Syntax { pos, near } => (
-            (*pos).min(sql.len()),
-            pos.saturating_add(near.len()).min(sql.len()),
-        ),
+        ParseError::Syntax {
+            pos,
+            near,
+            near_bytes,
+        } => {
+            let tok_len = if !near_bytes.is_empty() {
+                near_bytes.len()
+            } else {
+                near.len()
+            };
+            (
+                (*pos).min(sql.len()),
+                pos.saturating_add(tok_len).min(sql.len()),
+            )
+        }
         ParseError::Lex { pos, .. } => {
             let p = (*pos).min(sql.len());
             (p, p)
@@ -333,6 +573,14 @@ pub fn format_parse_error_parts(sql: &str, err: &ParseError) -> (u16, String) {
 // glue: shared ParseError -> tidb_base::Error converter for tidb-server and poc-session
 pub fn format_parse_error(sql: &str, err: &ParseError) -> tidb_base::Error {
     let (code, msg) = format_parse_error_parts(sql, err);
+    tidb_base::terror::ClassParser.synthesize(code, msg)
+}
+
+/// Formats a [`ParseError`] over raw SQL bytes into a normalized `ClassParser` [`tidb_base::Error`]
+/// preserving arbitrary non-UTF-8 `near` bytes (matching Go `SQLError`).
+// glue: shared raw-bytes ParseError -> tidb_base::Error converter for tidb-server and tidb-executor
+pub fn format_parse_error_bytes(sql: &[u8], err: &ParseError) -> tidb_base::Error {
+    let (code, msg) = format_parse_error_parts_bytes(sql, err);
     tidb_base::terror::ClassParser.synthesize(code, msg)
 }
 

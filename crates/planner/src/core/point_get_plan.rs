@@ -1582,6 +1582,7 @@ pub fn value_expr_datum(v: &ast::ValueExpr) -> Datum {
             d.set_mysql_decimal(dec);
         }
         ast::Datum::Str(s) => d.set_string(s.as_bytes().to_vec(), v.collate),
+        ast::Datum::RawBytes(b) => d.set_string(b.clone(), v.collate),
         ast::Datum::Hex(b) | ast::Datum::Bit(b) => d.set_binary_literal(BinaryLiteral(b.clone())),
     }
     d

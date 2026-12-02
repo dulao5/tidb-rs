@@ -84,6 +84,7 @@ impl PrepareExec {
             ParseOptions {
                 window_functions: vars.enable_window_function,
                 sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
+                ..ParseOptions::default()
             }
         };
         let out = match parse(&self.sql_text, &opts) {

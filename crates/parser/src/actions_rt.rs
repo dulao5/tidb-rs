@@ -1,6 +1,9 @@
 //! Runtime support used by the generated action code (`grammar/tidb_typed.y`).
 use std::any::Any;
 
+use crate::ast::{Datum, FieldAsName};
+use crate::gocharset::encoding::Encoding;
+use crate::lexer::{TokenValue, unquote_token_bytes};
 use crate::span::Span;
 
 /// Catch-all value type for nonterminals whose Go type could not be inferred. `Send + Sync`
@@ -74,64 +77,115 @@ macro_rules! default_from_node {
 }
 default_from_node!(bool, i64, i32, u64, u32, u16, u8, f64, char, String, ());
 
-/// Source-text access used by actions (`$lexer.src_str(span)`).
+/// Source-byte and side-table access used by grammar actions (`$lexer`).
 pub trait SrcText {
-    fn src_str(&self, span: Span) -> &str;
+    /// Raw SQL bytes for `span` (never assumes valid UTF-8).
+    fn src_bytes(&self, span: Span) -> &[u8];
+    /// Converted token payload from [`crate::lexer::TokenArena`], if any.
+    fn token_value(&self, t: &Tok) -> Option<&TokenValue>;
+    /// Raw bytes of the `identifier` token ending at `end`, if it carried non-UTF-8 bytes
+    /// (for `latin1`/`binary` backtick column aliases in `FieldAsName`).
+    fn raw_ident_at_end(&self, end: usize) -> Option<&[u8]>;
+    /// Active `@@character_set_client` encoding for this parse.
+    fn client_encoding(&self) -> Encoding;
     /// Whether `NO_BACKSLASH_ESCAPES` is active in the current `sql_mode`.
     fn no_backslash_escapes(&self) -> bool {
         false
     }
 }
 
-/// Token text as goyacc's `yylval.ident` would hold it: quotes stripped / unescaped.
+/// Token text as goyacc's `yylval.ident` would hold it: reads [`TokenArena`] first (already
+/// unquoted and converted via `convert2_system` / `convert2_connection`), falling back to
+/// raw-byte unquoting on the pure-ASCII fast path. Any non-UTF-8 bytes (`latin1`/`binary`) are
+/// mapped per-byte to `U+FFFD` via [`crate::go_utf8_replace_per_byte`].
 pub fn tok_text<L: SrcText + ?Sized>(l: &L, t: &Tok) -> String {
-    unquote_text(l.src_str(tok_span(t)), l.no_backslash_escapes())
-}
-
-/// The lexer value of an identifier / string token text: back-quoted names and quoted strings
-/// are unquoted (and unescaped, respecting `NO_BACKSLASH_ESCAPES`), anything else is returned as
-/// is.
-pub fn unquote_text(s: &str, no_backslash_escapes: bool) -> String {
-    let b = s.as_bytes();
-    if b.len() >= 2 && b[0] == b'`' {
-        return s[1..s.len() - 1].replace("``", "`");
-    }
-    if b.len() >= 2 && (b[0] == b'\'' || b[0] == b'"') {
-        return unquote_string(s, no_backslash_escapes);
-    }
-    s.to_string()
-}
-
-/// MySQL string literal unescaping (the subset needed by the ported actions so far),
-/// treating `\` as a literal byte when `no_backslash_escapes` is set (matching Go
-/// `pkg/parser/lexer.go` `Scanner.scanString`).
-pub fn unquote_string(s: &str, no_backslash_escapes: bool) -> String {
-    let q = s.as_bytes()[0] as char;
-    let body = &s[1..s.len() - 1];
-    let mut out = String::with_capacity(body.len());
-    let mut it = body.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\\' && !no_backslash_escapes {
-            match it.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('0') => out.push('\0'),
-                Some('b') => out.push('\u{8}'),
-                Some('Z') => out.push('\u{1a}'),
-                Some('%') => out.push_str("\\%"),
-                Some('_') => out.push_str("\\_"),
-                Some(o) => out.push(o),
-                None => {}
-            }
-        } else if c == q && it.peek() == Some(&q) {
-            it.next();
-            out.push(q);
-        } else {
-            out.push(c);
+    if let Some(val) = l.token_value(t) {
+        match val {
+            TokenValue::Str(s) => return s.clone(),
+            TokenValue::RawBytes(b) => return crate::go_utf8_replace_per_byte(b),
+            TokenValue::InvalidError(_) => {}
         }
     }
-    out
+    let bytes = unquote_token_bytes(
+        l.src_bytes(tok_span(t)),
+        l.no_backslash_escapes(),
+        l.client_encoding(),
+    );
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => crate::go_utf8_replace_per_byte(e.as_bytes()),
+    }
+}
+
+/// String literal token as a [`Datum`] (`Datum::Str` if valid UTF-8, `Datum::RawBytes` otherwise),
+/// preserving non-UTF-8 bytes produced by `utf8mb4` client fast path or `latin1`/`binary`.
+pub fn tok_string_datum<L: SrcText + ?Sized>(l: &L, t: &Tok) -> Datum {
+    if let Some(val) = l.token_value(t) {
+        match val {
+            TokenValue::Str(s) => return Datum::Str(s.clone()),
+            TokenValue::RawBytes(b) => return Datum::RawBytes(b.clone()),
+            TokenValue::InvalidError(_) => {}
+        }
+    }
+    Datum::from_str_bytes(unquote_token_bytes(
+        l.src_bytes(tok_span(t)),
+        l.no_backslash_escapes(),
+        l.client_encoding(),
+    ))
+}
+
+/// `stringLit` column alias (`FieldAsName`), keeping both the UTF-8 display name and any
+/// non-UTF-8 raw wire bytes.
+pub fn tok_field_as_name<L: SrcText + ?Sized>(l: &L, t: &Tok) -> FieldAsName {
+    if let Some(val) = l.token_value(t) {
+        match val {
+            TokenValue::Str(s) => {
+                return FieldAsName {
+                    name: s.clone(),
+                    raw_name: None,
+                };
+            }
+            TokenValue::RawBytes(b) => {
+                return FieldAsName {
+                    name: crate::go_utf8_replace_per_byte(b),
+                    raw_name: Some(b.clone()),
+                };
+            }
+            TokenValue::InvalidError(_) => {}
+        }
+    }
+    FieldAsName {
+        name: tok_text(l, t),
+        raw_name: None,
+    }
+}
+
+/// ASCII-only token slice (`intLit`, `floatLit`, `decLit`, `hexLit`, `bitLit`, `underscoreCS`).
+#[inline]
+pub fn tok_ascii<'a, L: SrcText + ?Sized>(l: &'a L, t: &Tok) -> &'a str {
+    std::str::from_utf8(l.src_bytes(tok_span(t))).unwrap_or("")
+}
+
+/// Extract the trailing contiguous run of ASCII digits from `bytes` (ignoring trailing ASCII
+/// whitespace and any earlier comments that may contain non-UTF-8 bytes).
+pub fn trailing_ascii_digits(bytes: &[u8]) -> &str {
+    let end = trim_ascii_end_len(bytes);
+    let mut start = end;
+    while start > 0 && bytes[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    std::str::from_utf8(&bytes[start..end]).unwrap_or("")
+}
+
+/// Length of `bytes` after trimming trailing ASCII whitespace (including `\x0b`, matching Go's
+/// `unicode.IsSpace` for ASCII).
+#[inline]
+pub fn trim_ascii_end_len(bytes: &[u8]) -> usize {
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1].is_ascii_whitespace() || bytes[end - 1] == 0x0b) {
+        end -= 1;
+    }
+    end
 }
 
 pub fn tok_span(t: &Tok) -> Span {

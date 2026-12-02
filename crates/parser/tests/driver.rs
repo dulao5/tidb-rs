@@ -11,7 +11,8 @@ fn syntax_error_reports_offending_token() {
         err("SELECT * FORM t"),
         ParseError::Syntax {
             pos: 9,
-            near: "FORM".into()
+            near: "FORM".into(),
+            near_bytes: b"FORM".to_vec(),
         }
     );
 }
@@ -22,14 +23,16 @@ fn syntax_error_at_end_of_input() {
         err("SELECT 1 +"),
         ParseError::Syntax {
             pos: 10,
-            near: String::new()
+            near: String::new(),
+            near_bytes: Vec::new(),
         }
     );
     assert_eq!(
         err("SELECT a FROM t WHERE"),
         ParseError::Syntax {
             pos: 21,
-            near: String::new()
+            near: String::new(),
+            near_bytes: Vec::new(),
         }
     );
 }

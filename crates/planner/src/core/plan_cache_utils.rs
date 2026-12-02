@@ -288,12 +288,27 @@ pub struct PlanCacheStmt {
     /// the different between NormalizedSQL, NormalizedSQL4PC and StmtText: see Go.
     pub stmt_text: String,
 
-    /// The `sql_mode` active when `PREPARE` parsed `stmt_text` into `prepared_ast`.
+    /// Raw SQL bytes passed to `PREPARE` (before `OpDecodeReplace` / lossy decoding): used for
+    /// `SelectField` `Span` slicing (avoiding GBK/latin1 byte-offset drift) and as the primary
+    /// key bytes in [`PlanCacheKey`] (preventing `\xff\xfe` vs `??` collisions in
+    /// `InstancePlanCache`).
+    pub stmt_raw_bytes: Arc<[u8]>,
+
+    /// The `sql_mode` active when `PREPARE` parsed `stmt_raw_bytes` into `prepared_ast`.
     /// Included in `PlanCacheKey` alongside execution-time `vars.sql_mode` so that
     /// executing a statement prepared under one `sql_mode` after `SET sql_mode = ...`
     /// cannot poison the instance plan cache entry for a later `PREPARE` of the same text
     /// under the new `sql_mode` (#509).
     pub parse_sql_mode: i64,
+
+    /// Prepare-time `@@character_set_client` (used both for `SelectField` span decoding on
+    /// `EXECUTE` cache misses after `SET NAMES`, and in [`PlanCacheKey`] to prevent cross-session
+    /// collisions when identical raw bytes decode differently under `gbk` vs `utf8mb4`).
+    pub parse_charset_client: &'static str,
+    /// Prepare-time `@@character_set_connection` (included in [`PlanCacheKey`]).
+    pub parse_charset_connection: &'static str,
+    /// Prepare-time `@@collation_connection` (included in [`PlanCacheKey`]).
+    pub parse_collation_connection: &'static str,
 
     /// dbName and tbls are used to add metadata lock.
     pub db_name: Vec<CIStr>,
@@ -334,7 +349,11 @@ impl Default for PlanCacheStmt {
             sql_digest: String::new(),
             for_update_read: false,
             stmt_text: String::new(),
+            stmt_raw_bytes: Arc::from([] as [u8; 0]),
             parse_sql_mode: 0,
+            parse_charset_client: tidb_parser::gocharset::CharsetUTF8MB4,
+            parse_charset_connection: tidb_parser::gocharset::CharsetUTF8MB4,
+            parse_collation_connection: tidb_parser::gocharset::CollationUTF8MB4,
             db_name: Vec::new(),
             tbls: Vec::new(),
             cache_key: PlanCacheKey::default(),
@@ -468,7 +487,43 @@ pub fn generate_plan_cache_stmt_with_ast(
     is: &dyn InfoSchemaLookup,
     domain_is: Option<&dyn InfoSchemaLookup>,
 ) -> Result<(PlanCacheStmt, Option<BuiltPlanInfo>, usize), Error> {
+    let opts = tidb_parser::ParseOptions {
+        window_functions: ctx.vars.enable_window_function,
+        sql_mode: tidb_base::mysql::SQLMode(ctx.vars.sql_mode),
+        ..tidb_parser::ParseOptions::default()
+    };
+    generate_plan_cache_stmt_with_ast_bytes(
+        ctx,
+        is_prep_stmt,
+        param_sql.as_bytes(),
+        param_sql,
+        &opts,
+        param_stmt,
+        parsed_param_markers,
+        is,
+        domain_is,
+    )
+}
+
+/// Raw-bytes variant of [`generate_plan_cache_stmt_with_ast`] taking the raw wire bytes
+/// `param_sql_bytes`, decoded UTF-8 `param_sql_text` (for logging/diagnostics), and the
+/// prepare-time [`tidb_parser::ParseOptions`] `(charset_client, charset_connection,
+/// collation_connection)` used to parse `param_stmt`.
+// go: GeneratePlanCacheStmtWithAST L2 (raw-bytes + prepare-time charset variant)
+#[allow(clippy::too_many_arguments)]
+pub fn generate_plan_cache_stmt_with_ast_bytes(
+    ctx: &mut PlanCtx<'_>,
+    is_prep_stmt: bool,
+    param_sql_bytes: &[u8],
+    param_sql_text: &str,
+    parse_opts: &tidb_parser::ParseOptions,
+    param_stmt: Stmt,
+    parsed_param_markers: usize,
+    is: &dyn InfoSchemaLookup,
+    domain_is: Option<&dyn InfoSchemaLookup>,
+) -> Result<(PlanCacheStmt, Option<BuiltPlanInfo>, usize), Error> {
     let vars = &mut *ctx.vars;
+    let client_enc = tidb_parser::resolve_parse_encoding(parse_opts.charset_client);
     let mut extractor = ParamMarkerExtractor::default();
     Walker(&mut extractor).stmt(&param_stmt);
     if let Some(e) = extractor.err {
@@ -516,7 +571,7 @@ pub fn generate_plan_cache_stmt_with_ast(
     };
     let resolve_ctx = {
         let mut node_w = new_node_w(&mut stmt);
-        node_w.set_text(param_sql);
+        node_w.set_raw_sql(param_sql_bytes, client_enc);
         let mut opts: Vec<PreprocessOpt> =
             vec![Box::new(in_prepare), with_preprocessor_return(ret)];
         // domain.GetDomain(sctx), for the metadata lock (preprocess module doc).
@@ -566,8 +621,9 @@ pub fn generate_plan_cache_stmt_with_ast(
 
     let mut dest_builder = new_plan_builder(&[]);
     let _ = dest_builder.init(vars, Some(InfoSchemaHandle(is.snapshot())), None);
-    // The Rust AST keeps byte spans into the text it was parsed from (Go: ast.Node.Text).
-    dest_builder.sql_text = param_sql;
+    // The Rust AST keeps byte spans into the raw bytes it was parsed from (Go: ast.Node.SetText).
+    dest_builder.raw_sql = param_sql_bytes;
+    dest_builder.client_enc = Some(client_enc);
     dest_builder.resolve_ctx = Some(Arc::clone(&resolve_ctx));
     let built = dest_builder.build(ctx, &prepared.stmt)?;
     let p = Some(BuiltPlanInfo {
@@ -612,8 +668,12 @@ pub fn generate_plan_cache_stmt_with_ast(
         resolve_ctx,
         stmt_db: vars.current_db.clone(),
         visit_infos,
-        stmt_text: param_sql.to_owned(),
+        stmt_text: param_sql_text.to_owned(),
+        stmt_raw_bytes: Arc::from(param_sql_bytes),
         parse_sql_mode: vars.sql_mode,
+        parse_charset_client: parse_opts.charset_client,
+        parse_charset_connection: parse_opts.charset_connection,
+        parse_collation_connection: parse_opts.collation_connection,
         normalized_sql,
         sql_digest: digest,
         for_update_read,
@@ -946,12 +1006,23 @@ static KEY_HASH_STATE: std::sync::LazyLock<foldhash::fast::RandomState> =
 /// `'a127.0.0.'@'%'` and `'a'@'127.0.0.%'` produce the same key). The bytes are compared,
 /// never shown, so integers are fixed-width little-endian rather than Go's `codec` encoding.
 // glue: A3 spec §3.4 (the representation of NewPlanCacheKey's string)
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PlanCacheKey {
-    stmt_text: Arc<str>,
+    stmt_raw_bytes: Arc<[u8]>,
     text_hash: u64,
     env: smallvec::SmallVec<[u8; 128]>,
     hash: u64,
+}
+
+impl Default for PlanCacheKey {
+    fn default() -> Self {
+        PlanCacheKey {
+            stmt_raw_bytes: Arc::from([] as [u8; 0]),
+            text_hash: 0,
+            env: smallvec::SmallVec::new(),
+            hash: 0,
+        }
+    }
 }
 
 impl PlanCacheKey {
@@ -961,23 +1032,33 @@ impl PlanCacheKey {
         self.hash
     }
 
-    /// The bytes of the key, for tests and logs (`text` then the environment).
+    /// The bytes of the key, for tests and logs (`stmt_raw_bytes` then the environment).
     // glue: A3 spec §3.4
     pub fn debug_bytes(&self) -> Vec<u8> {
-        let mut b = self.stmt_text.as_bytes().to_vec();
+        let mut b = self.stmt_raw_bytes.to_vec();
         b.extend_from_slice(&self.env);
         b
     }
 
-    /// Starts a key for `stmt_text`: the text and its hash are kept from the previous key when
-    /// the text is the same (the usual case: the key buffer is the statement's own).
+    /// Starts a key for `stmt_raw_bytes`: the raw bytes and their hash are kept from the previous
+    /// key when unchanged (the usual case: the key buffer is the statement's own).
     // glue: A3 spec §3.4
-    pub(crate) fn reset(&mut self, stmt_text: &str) {
-        if &*self.stmt_text != stmt_text {
-            self.stmt_text = Arc::from(stmt_text);
-            self.text_hash = std::hash::BuildHasher::hash_one(&*KEY_HASH_STATE, stmt_text);
+    pub(crate) fn reset_bytes(&mut self, stmt_raw_bytes: &Arc<[u8]>) {
+        if !Arc::ptr_eq(&self.stmt_raw_bytes, stmt_raw_bytes)
+            && self.stmt_raw_bytes.as_ref() != stmt_raw_bytes.as_ref()
+        {
+            self.stmt_raw_bytes = Arc::clone(stmt_raw_bytes);
+            self.text_hash =
+                std::hash::BuildHasher::hash_one(&*KEY_HASH_STATE, stmt_raw_bytes.as_ref());
         }
         self.env.clear();
+    }
+
+    /// UTF-8 convenience wrapper for tests constructing a key from `&str`.
+    #[cfg(test)]
+    pub(crate) fn reset(&mut self, stmt_text: &str) {
+        let bytes: Arc<[u8]> = Arc::from(stmt_text.as_bytes());
+        self.reset_bytes(&bytes);
     }
 
     /// Appends a string field with its length prefix (A3 decision 9).
@@ -1010,7 +1091,8 @@ impl PartialEq for PlanCacheKey {
     fn eq(&self, other: &Self) -> bool {
         self.hash == other.hash
             && self.env == other.env
-            && (Arc::ptr_eq(&self.stmt_text, &other.stmt_text) || self.stmt_text == other.stmt_text)
+            && (Arc::ptr_eq(&self.stmt_raw_bytes, &other.stmt_raw_bytes)
+                || self.stmt_raw_bytes.as_ref() == other.stmt_raw_bytes.as_ref())
     }
 }
 
@@ -1029,7 +1111,7 @@ impl std::fmt::Debug for PlanCacheKey {
         write!(
             f,
             "PlanCacheKey({:?}, {} env bytes)",
-            self.stmt_text,
+            String::from_utf8_lossy(&self.stmt_raw_bytes),
             self.env.len()
         )
     }
@@ -1130,7 +1212,7 @@ pub fn new_plan_cache_key(
     let prune_mode = vars.state.partition_prune_mode.clone();
 
     let key = &mut stmt.cache_key;
-    key.reset(&stmt.stmt_text);
+    key.reset_bytes(&stmt.stmt_raw_bytes);
     key.push_str(&user_name);
     key.push_str(&host_name);
     key.push_str(stmt_db);
@@ -1141,6 +1223,11 @@ pub fn new_plan_cache_key(
     key.push_u64(latest_schema_version as u64);
     key.push_u64(stmt.parse_sql_mode as u64);
     key.push_u64(vars.sql_mode as u64);
+    // Prepare-time charset triple (prevents cross-session cache collisions when identical raw
+    // bytes decode differently under e.g. gbk/utf8mb4 vs utf8mb4/utf8mb4).
+    key.push_str(stmt.parse_charset_client);
+    key.push_str(stmt.parse_charset_connection);
+    key.push_str(stmt.parse_collation_connection);
     key.push_u64(timezone_offset as u64);
     key.env.push(engine_bits);
     key.push_u64(vars.select_limit);

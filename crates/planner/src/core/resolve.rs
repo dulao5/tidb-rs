@@ -15,6 +15,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tidb_model::{DBInfo, TableInfo};
 use tidb_parser::ast::{Stmt, TableName};
+use tidb_parser::gocharset::encoding::Encoding;
 
 /// The identity of an AST table name (Go: the `*ast.TableName` pointer).
 pub type TableNameKey = usize;
@@ -49,7 +50,8 @@ pub struct NodeW<'a> {
     /// Node.
     pub node: &'a mut Stmt,
     resolve_ctx: ContextRef,
-    text: &'a str,
+    raw_sql: &'a [u8],
+    client_enc: Encoding,
 }
 
 /// NewNodeW creates a NodeW.
@@ -58,7 +60,8 @@ pub fn new_node_w(node: &mut Stmt) -> NodeW<'_> {
     NodeW {
         node,
         resolve_ctx: Arc::new(Mutex::new(new_context())),
-        text: "",
+        raw_sql: b"",
+        client_enc: Encoding::UTF8,
     }
 }
 
@@ -68,7 +71,8 @@ pub fn new_node_w_with_ctx(node: &mut Stmt, resolve_ctx: ContextRef) -> NodeW<'_
     NodeW {
         node,
         resolve_ctx,
-        text: "",
+        raw_sql: b"",
+        client_enc: Encoding::UTF8,
     }
 }
 
@@ -82,7 +86,8 @@ impl<'a> NodeW<'a> {
         NodeW {
             node: new_node,
             resolve_ctx: Arc::clone(&self.resolve_ctx),
-            text: "",
+            raw_sql: b"",
+            client_enc: self.client_enc,
         }
     }
 
@@ -92,16 +97,31 @@ impl<'a> NodeW<'a> {
         Arc::clone(&self.resolve_ctx)
     }
 
-    /// The SQL text the node's spans point into (Go: `Node.Text()`, kept by the node).
-    // glue: ast.Node.Text (the Rust AST keeps byte spans into the statement's text)
-    pub fn text(&self) -> &'a str {
-        self.text
+    /// The raw SQL bytes the node's spans point into (Go: `Node.OriginalText()`).
+    // glue: ast.Node.OriginalText (the Rust AST keeps byte spans into the statement's raw bytes)
+    pub fn raw_sql(&self) -> &'a [u8] {
+        self.raw_sql
     }
 
-    /// Sets the SQL text the node was parsed from (see [`NodeW::text`]).
-    // glue: ast.Node.SetText (done by Go's parser on every node)
+    /// The parse/prepare-time `character_set_client` encoding used to lazily decode `Span`s
+    /// (Go: `node.enc` bound by `node.SetText(s.client, ...)`).
+    // glue: ast.node.enc
+    pub fn client_enc(&self) -> Encoding {
+        self.client_enc
+    }
+
+    /// Sets the raw SQL bytes and parse/prepare-time `character_set_client` encoding.
+    // glue: ast.Node.SetText(enc, raw)
+    pub fn set_raw_sql(&mut self, raw_sql: &'a [u8], client_enc: Encoding) {
+        self.raw_sql = raw_sql;
+        self.client_enc = client_enc;
+    }
+
+    /// Sets the UTF-8 SQL text the node was parsed from (convenience wrapper for UTF-8 callers).
+    // glue: ast.Node.SetText (UTF-8 convenience)
     pub fn set_text(&mut self, text: &'a str) {
-        self.text = text;
+        self.raw_sql = text.as_bytes();
+        self.client_enc = Encoding::UTF8;
     }
 }
 

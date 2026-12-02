@@ -108,6 +108,18 @@ impl ValueExpr {
                     string(out, s);
                 }
             }
+            Datum::RawBytes(b) => {
+                if !self.charset.is_empty() && !without_charset {
+                    out.push('_');
+                    keyword_ctx(out, self.charset, raw);
+                    out.push(' ');
+                }
+                out.push_str("x'");
+                for byte in b {
+                    out.push_str(&format!("{byte:02x}"));
+                }
+                out.push('\'');
+            }
             Datum::Hex(b) | Datum::Bit(b) => {
                 if !self.charset.is_empty()
                     && self.charset != crate::charset::DEFAULT_CHARSET
@@ -654,6 +666,9 @@ impl FuncCallExpr {
                     match &self.args[1] {
                         Expr::Value(v) => match &v.datum {
                             Datum::Str(s) => keyword_ctx(out, s, raw),
+                            Datum::RawBytes(b) => {
+                                keyword_ctx(out, &crate::go_utf8_replace_per_byte(b), raw)
+                            }
                             _ => return Err("weight_string: non-string type".into()),
                         },
                         _ => return Err("weight_string: non-value type".into()),
