@@ -391,6 +391,23 @@ impl NewSession {
     pub fn tidb_ctx_mut(&mut self) -> &mut TiDBContext {
         &mut self.ctx
     }
+
+    /// Test-only [`NewSession`] wired to a minimal in-memory empty store whose DAG coprocessor
+    /// client returns zero rows, so router tests can run table-backed `COM_QUERY` and
+    /// `COM_STMT_PREPARE`/`COM_STMT_EXECUTE` (with instance plan cache hits) end-to-end.
+    #[cfg(test)]
+    pub(crate) fn new_with_empty_store(globals: Arc<SysVarCache>) -> NewSession {
+        let accessor = Box::new(ClusterGlobals::new(Arc::clone(&globals)));
+        let session = new_empty_wired_test_session(accessor);
+        NewSession {
+            ctx: TiDBContext::from_session(session),
+            domain: None,
+            rs_encoder: None,
+            globals,
+            ts_tracker: Arc::new(Mutex::new(None)),
+            ts_guards: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +532,204 @@ pub(crate) fn new_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session 
         store,
     );
     s.set_store_wired_for_test(false);
+    s
+}
+
+#[cfg(test)]
+fn new_empty_wired_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session {
+    struct EmptyClient;
+    impl tidb_kv::kv::Client for EmptyClient {
+        fn send(
+            &self,
+            _: &tidb_kv::Context,
+            _: &tidb_kv::kv::Request,
+            _: Option<tidb_kv::kv::OptionValue>,
+            _: &tidb_kv::kv::ClientSendOption,
+        ) -> Box<dyn tidb_kv::kv::Response> {
+            struct EmptyResp;
+            impl tidb_kv::kv::Response for EmptyResp {
+                fn next<'a>(
+                    &'a mut self,
+                    _: &'a tidb_kv::Context,
+                ) -> tidb_kv::kv::KvFuture<'a, Option<Box<dyn tidb_kv::kv::ResultSubset>>>
+                {
+                    Box::pin(async { Ok(None) })
+                }
+                fn close(&mut self) -> Result<(), Error> {
+                    Ok(())
+                }
+            }
+            Box::new(EmptyResp)
+        }
+        fn is_request_type_supported(&self, req_type: i64, _sub_type: i64) -> bool {
+            req_type == tidb_kv::kv::ReqTypeDAG
+        }
+    }
+    struct EmptySnapshot;
+    impl tidb_kv::kv::Getter for EmptySnapshot {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a tidb_kv::Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+        }
+    }
+    impl tidb_kv::kv::Retriever for EmptySnapshot {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(tidb_base::errors::new("empty test snapshot iter")) })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(tidb_base::errors::new("empty test snapshot iter_reverse")) })
+        }
+    }
+    impl tidb_kv::kv::BatchGetter for EmptySnapshot {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [tidb_kv::Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+    }
+    impl tidb_kv::kv::Snapshot for EmptySnapshot {
+        fn set_option(&self, _: isize, _: tidb_kv::kv::OptionValue) {}
+    }
+    struct EmptyTxn;
+    impl tidb_kv::kv::Getter for EmptyTxn {
+        fn get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a tidb_kv::Key,
+            _: &'a [tidb_kv::kv::GetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::ValueEntry> {
+            Box::pin(async { Err(tidb_kv::error::ErrNotExist.clone()) })
+        }
+    }
+    impl tidb_kv::kv::Retriever for EmptyTxn {
+        fn iter<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(tidb_base::errors::new("empty test txn iter")) })
+        }
+        fn iter_reverse<'a: 'f, 'f>(
+            &'a self,
+            _: &'f tidb_kv::Key,
+            _: &'f tidb_kv::Key,
+        ) -> tidb_kv::kv::KvFuture<'f, Box<dyn tidb_kv::kv::Iterator + 'a>> {
+            Box::pin(async { Err(tidb_base::errors::new("empty test txn iter_reverse")) })
+        }
+    }
+    impl tidb_kv::kv::BatchGetter for EmptyTxn {
+        fn batch_get<'a>(
+            &'a self,
+            _: &'a tidb_kv::Context,
+            _: &'a [tidb_kv::Key],
+            _: &'a [tidb_kv::kv::BatchGetOption],
+        ) -> tidb_kv::kv::KvFuture<'a, HashMap<Vec<u8>, tidb_kv::kv::ValueEntry>> {
+            Box::pin(async { Ok(HashMap::new()) })
+        }
+    }
+    impl tidb_kv::kv::Transaction for EmptyTxn {
+        fn size(&self) -> isize {
+            0
+        }
+        fn len(&self) -> isize {
+            0
+        }
+        fn commit<'a>(&'a mut self, _: &'a tidb_kv::Context) -> tidb_kv::kv::KvFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn rollback(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn string(&self) -> String {
+            "empty-txn".to_owned()
+        }
+        fn set_option(&mut self, _: isize, _: tidb_kv::kv::OptionValue) {}
+        fn get_option(&self, _: isize) -> Option<&(dyn std::any::Any + Send + Sync)> {
+            None
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        fn start_ts(&self) -> u64 {
+            100
+        }
+        fn valid(&self) -> bool {
+            true
+        }
+        fn get_snapshot(&self) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            Arc::new(EmptySnapshot)
+        }
+        fn is_pessimistic(&self) -> bool {
+            false
+        }
+    }
+    struct EmptyStore;
+    impl Oracle for EmptyStore {
+        fn get_timestamp_async(&self, _: &str) -> TsFuture {
+            Box::pin(async { Ok(100) })
+        }
+        fn get_low_resolution_timestamp_async(&self, _: &str) -> TsFuture {
+            Box::pin(async { Ok(100) })
+        }
+    }
+    impl tidb_kv::kv::Storage for EmptyStore {
+        fn begin<'a>(
+            &'a self,
+            _: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            Box::pin(async { Ok(Box::new(EmptyTxn) as Box<dyn tidb_kv::kv::Transaction>) })
+        }
+        fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            Arc::new(EmptySnapshot)
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            Arc::new(EmptyClient)
+        }
+        fn close(&self) -> Result<(), Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "empty-test-store".to_owned()
+        }
+        fn current_version<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            Box::pin(async { Ok(tidb_kv::version::new_version(100)) })
+        }
+        fn name(&self) -> String {
+            "empty-test-store".to_owned()
+        }
+        fn describe(&self) -> String {
+            "in-memory empty store for router unit tests".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+    }
+    let store = Arc::new(EmptyStore);
+    let mut s = Session::with_store(
+        Dialect::MySQL,
+        accessor,
+        Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>,
+        store,
+    );
+    s.set_store_wired_for_test(true);
     s
 }
 
