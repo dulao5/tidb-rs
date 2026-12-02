@@ -662,52 +662,70 @@ fn shadow_envelope_165_byte_layout_and_validation() {
     let (dec_zero, _) = ShadowEnvelopeHeader::decode(&zero_ts).expect("zero_ts valid");
     assert_eq!(dec_zero.external_read_ts, ExternalReadTs::ZeroNonKv);
 
-    // Rejections:
+    // Rejections — EVERY invalid header must map cleanly to mysql::ErrMalformPacket:
+    let assert_malformed = |bytes: &[u8], label: &str| {
+        let err = ShadowEnvelopeHeader::decode(bytes)
+            .expect_err(&format!("expected ErrMalformPacket for {label}"));
+        assert_eq!(
+            err.error(),
+            mysql::ErrMalformPacket.error(),
+            "{label} must return mysql::ErrMalformPacket, got {err}"
+        );
+    };
     // 1) Truncated payload (< 165 bytes)
-    assert!(ShadowEnvelopeHeader::decode(&payload[..164]).is_err());
+    assert_malformed(&payload[..164], "truncated payload");
     // 2) Bad spec_version
     let mut bad = payload.to_vec();
     bad[0] = 2;
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
+    assert_malformed(&bad, "bad spec_version");
     // 3) Unknown flag bit
     let mut bad = payload.to_vec();
     bad[1] |= 0x10;
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
+    assert_malformed(&bad, "unknown flag bit");
     // 4) Contradictory ts_source flags
     let mut bad = payload.to_vec();
     bad[1] = SHADOW_FLAG_TS_SOURCE_PD_INJECTED | SHADOW_FLAG_TS_SOURCE_UNPINNED_FRESH;
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
-    // 5) unpinned_fresh + ts_pinned
+    assert_malformed(&bad, "pd_injected | unpinned_fresh");
+    // 5) unpinned_fresh + ts_pinned (both pinned ts and u64::MAX)
     let mut bad = payload.to_vec();
     bad[1] = SHADOW_FLAG_TS_SOURCE_UNPINNED_FRESH | SHADOW_FLAG_TS_PINNED;
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
+    assert_malformed(&bad, "unpinned_fresh | ts_pinned (pinned ts)");
+    bad[2..10].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_malformed(&bad, "unpinned_fresh | ts_pinned (u64::MAX)");
     // 6) Reserved invalid read_ts in [i64::MAX .. u64::MAX)
     let mut bad = payload.to_vec();
     bad[2..10].copy_from_slice(&(i64::MAX as u64).to_le_bytes());
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
+    assert_malformed(&bad, "reserved read_ts == i64::MAX");
     // 7) ts_pinned=true with read_ts=u64::MAX
     let mut bad = payload.to_vec();
     bad[1] = SHADOW_FLAG_TS_PINNED;
     bad[2..10].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
+    assert_malformed(&bad, "ts_pinned && u64::MAX");
     // 8) Bad result_kind
     let mut bad = payload.to_vec();
     bad[10] = 4;
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
+    assert_malformed(&bad, "bad result_kind");
     // 9) Disallowed inner_cmd (COM_STMT_PREPARE 0x16)
     let mut bad = payload.to_vec();
     bad[164] = mysql::ComStmtPrepare;
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
+    assert_malformed(&bad, "disallowed inner_cmd");
     // 10) unpinned_fresh with read_ts != u64::MAX
     let mut bad = payload.to_vec();
     bad[1] = SHADOW_FLAG_TS_SOURCE_UNPINNED_FRESH;
     bad[2..10].copy_from_slice(&0u64.to_le_bytes());
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
-    // 11) pd_injected with read_ts == u64::MAX
+    assert_malformed(&bad, "unpinned_fresh with read_ts=0");
+    // 11) pd_injected with read_ts == u64::MAX or read_ts == 0 (must be Pinned(_))
     let mut bad = payload.to_vec();
     bad[1] = SHADOW_FLAG_TS_SOURCE_PD_INJECTED;
     bad[2..10].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert!(ShadowEnvelopeHeader::decode(&bad).is_err());
+    assert_malformed(&bad, "pd_injected with u64::MAX");
+    bad[2..10].copy_from_slice(&0u64.to_le_bytes());
+    assert_malformed(&bad, "pd_injected with read_ts=0");
+    // 12) ts_pinned=false with non-zero < i64::MAX read_ts
+    let mut bad = payload.to_vec();
+    bad[1] = 0;
+    bad[2..10].copy_from_slice(&12345u64.to_le_bytes());
+    assert_malformed(&bad, "ts_pinned=false with positive ts");
 
     // max_allowed_packet exclusion boundary
     assert_eq!(
@@ -1205,7 +1223,7 @@ async fn shadow_exec_captures_inner_errors_and_guards_multistmt_and_cursor() {
         .await
         .expect("multi-statement handled inside shadow envelope");
     let ok_pkt = read_one_mysql_packet(&mut client).await;
-    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:mismatch_err");
+    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:unsupported");
     {
         let recs = handler.captured.lock();
         let last = recs.last().unwrap();
@@ -1242,7 +1260,7 @@ async fn shadow_exec_captures_inner_errors_and_guards_multistmt_and_cursor() {
         .await
         .expect("cursor rejected inside shadow envelope");
     let ok_pkt = read_one_mysql_packet(&mut client).await;
-    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:mismatch_err");
+    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:unsupported");
 }
 
 // ---------------------------------------------------------------------------
@@ -1585,4 +1603,981 @@ async fn shadow_exec_full_run_loop_preserves_packet_sequence_and_subsequent_quer
     assert_eq!(tail_wire[3], 1);
     let post_digest = raw_wire_stream_digest(&tail_wire, SHADOW_PROTO_MODE_TEXT, true);
     assert_eq!(post_digest, expected);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Round 2 tests: B3 (ZeroNonKv flags=0 + M1 blocked), S1 (non-read gate),
+//    B2 (mid-await drop cleanup + fatal error propagation), retry sink.reset(),
+//    and panic recovery in ClientConn::run()
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn shadow_exec_zero_non_kv_flags_zero_is_deterministic_and_blocked_is_unsupported() {
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let sql = "SELECT 1 AS a";
+
+    // Obtain exact wire digest of SELECT 1 AS a.
+    let (mut cc_norm, mut client_norm) = make_tidb_conn(cap, None).await;
+    let mut q = vec![mysql::ComQuery];
+    q.extend_from_slice(sql.as_bytes());
+    cc_norm.dispatch(&q).await.unwrap();
+    drop(cc_norm);
+    let mut norm_wire = Vec::new();
+    client_norm.read_to_end(&mut norm_wire).await.unwrap();
+    let expected_match = raw_wire_stream_digest(&norm_wire, SHADOW_PROTO_MODE_TEXT, true);
+
+    let (mut cc, mut client) = make_tidb_conn(
+        cap,
+        Some(ShadowExecConfig {
+            enabled: true,
+            schema_wait_timeout: Duration::ZERO,
+        }),
+    )
+    .await;
+
+    // 1) ZeroNonKv (read_ts = 0) with flags = 0 (ts_pinned bit = 0) MUST return "match" (NOT "match_unpinned").
+    let hdr_zero_match = ShadowEnvelopeHeader {
+        spec_version: SHADOW_ENVELOPE_VERSION,
+        flags: 0,
+        read_ts: 0,
+        external_read_ts: ExternalReadTs::ZeroNonKv,
+        ts_source: ShadowTsSource::LastQueryInfo,
+        expected: expected_match.clone(),
+        inner_cmd: mysql::ComQuery,
+    };
+    cc.dispatch(&hdr_zero_match.encode_packet(sql.as_bytes()))
+        .await
+        .unwrap();
+    let ok_pkt = read_one_mysql_packet(&mut client).await;
+    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:match");
+
+    // 2) ZeroNonKv (read_ts = 0) with flags = 0 and wrong row digest MUST return "mismatch_rows"
+    //    (NOT "mismatch_unpinned_maxts").
+    let mut expected_wrong_row = expected_match.clone();
+    expected_wrong_row.unordered_digest[0] ^= 0xff;
+    let hdr_zero_wrong = ShadowEnvelopeHeader {
+        expected: expected_wrong_row,
+        ..hdr_zero_match.clone()
+    };
+    cc.dispatch(&hdr_zero_wrong.encode_packet(sql.as_bytes()))
+        .await
+        .unwrap();
+    let ok_pkt = read_one_mysql_packet(&mut client).await;
+    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:mismatch_rows");
+
+    // 3) Blocked 1235 error in default_shadow_digest_verdict -> "unsupported" (M1),
+    //    and missing external_report on non-error ResultSet -> "unsupported" (B1 defense-in-depth).
+    let blocked_err = tidb_base::blocked::blocked("D09.1", "test blocked feature");
+    let input_blocked = ShadowExecInput {
+        conn_id: 1,
+        header: hdr_zero_match.clone(),
+        actual: WireDigest {
+            proto_mode: SHADOW_PROTO_MODE_TEXT,
+            result_kind: SHADOW_RESULT_KIND_ERR,
+            err_code: errno::ErrNotSupportedYet,
+            sql_state: *b"42000",
+            err_msg_digest: digest_error_message(&blocked_err.get_msg()),
+            ..WireDigest::default()
+        },
+        sample_rows: Vec::new(),
+        sample_truncated: false,
+        actual_err: Some(blocked_err),
+        actual_err_msg: None,
+        external_report: None,
+        physical_plan: None,
+        raw_sql: "SELECT 1".to_owned(),
+        elapsed: Duration::ZERO,
+        redact_mode: "OFF".to_owned(),
+    };
+    assert_eq!(
+        default_shadow_digest_verdict(&input_blocked).verdict_label,
+        "unsupported"
+    );
+
+    let input_missing_report = ShadowExecInput {
+        conn_id: 1,
+        header: hdr_zero_match,
+        actual: expected_match,
+        sample_rows: Vec::new(),
+        sample_truncated: false,
+        actual_err: None,
+        actual_err_msg: None,
+        external_report: None,
+        physical_plan: None,
+        raw_sql: "SELECT 1".to_owned(),
+        elapsed: Duration::ZERO,
+        redact_mode: "OFF".to_owned(),
+    };
+    assert_eq!(
+        default_shadow_digest_verdict(&input_missing_report).verdict_label,
+        "unsupported"
+    );
+}
+
+#[tokio::test]
+async fn shadow_exec_rejects_non_read_session_state_statements() {
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let (mut cc, mut client) = make_tidb_conn(
+        cap,
+        Some(ShadowExecConfig {
+            enabled: true,
+            schema_wait_timeout: Duration::ZERO,
+        }),
+    )
+    .await;
+    let initial_db = cc
+        .get_ctx()
+        .unwrap()
+        .as_tidb_session()
+        .unwrap()
+        .vars()
+        .current_db
+        .clone();
+
+    let hdr = ShadowEnvelopeHeader {
+        spec_version: SHADOW_ENVELOPE_VERSION,
+        flags: SHADOW_FLAG_TS_SOURCE_UNPINNED_FRESH,
+        read_ts: u64::MAX,
+        external_read_ts: ExternalReadTs::UnpinnedFresh,
+        ts_source: ShadowTsSource::UnpinnedFresh,
+        expected: WireDigest {
+            proto_mode: SHADOW_PROTO_MODE_TEXT,
+            result_kind: SHADOW_RESULT_KIND_OK,
+            ..WireDigest::default()
+        },
+        inner_cmd: mysql::ComQuery,
+    };
+
+    for bad_sql in [
+        "BEGIN",
+        "SET autocommit = 0",
+        "USE mysql",
+        "SET NAMES latin1",
+        "KILL 1",
+        "COMMIT",
+        "ROLLBACK",
+        "SELECT 1 FOR UPDATE",
+        "",
+    ] {
+        cc.dispatch(&hdr.encode_packet(bad_sql.as_bytes()))
+            .await
+            .unwrap();
+        let ok_pkt = read_one_mysql_packet(&mut client).await;
+        assert_eq!(
+            read_ok_info_message(&ok_pkt).await,
+            "shadow:unsupported",
+            "non-read statement `{bad_sql}` must be rejected as unsupported inside COM_SHADOW_EXEC"
+        );
+    }
+
+    // Verify none of the rejected statements mutated shadow session state.
+    let se = cc.get_ctx().unwrap().as_tidb_session().unwrap();
+    assert!(!se.vars().in_txn(), "BEGIN must not have started a txn");
+    assert!(se.vars().is_autocommit(), "SET autocommit=0 must not apply");
+    assert_eq!(se.vars().current_db, initial_db, "USE mysql must not apply");
+    assert_ne!(
+        se.vars().get_system_var("character_set_client").0,
+        "latin1",
+        "SET NAMES latin1 must not apply"
+    );
+
+    // Binary prepared non-read statement must also be rejected before execution (simulate a
+    // prepared BEGIN statement in `prepared_stmts` so `handle_stmt_execute`'s shadow read gate
+    // is directly exercised regardless of prepare-time `blocked-by:D02.2`).
+    let mut prep_sel = vec![mysql::ComStmtPrepare];
+    prep_sel.extend_from_slice(b"SELECT 1");
+    cc.dispatch(&prep_sel).await.unwrap();
+    let _ = read_one_mysql_packet(&mut client).await; // prepare OK
+    let _ = read_one_mysql_packet(&mut client).await; // column def
+
+    let parse_begin = || {
+        Box::new(
+            tidb_parser::Parser::new()
+                .parse("BEGIN", &tidb_parser::ParseOptions::default())
+                .unwrap()
+                .stmts
+                .pop()
+                .unwrap(),
+        )
+    };
+    {
+        let ps = cc
+            .prepared_stmt_id_to_cache_prepared_stmt(1)
+            .0
+            .expect("prepared stmt 1");
+        ps.lock().prepared_ast.stmt = parse_begin();
+    }
+
+    let mut exec_non_read = Vec::new();
+    exec_non_read.extend_from_slice(&1u32.to_le_bytes());
+    exec_non_read.push(0);
+    exec_non_read.extend_from_slice(&1u32.to_le_bytes());
+    let bin_hdr = ShadowEnvelopeHeader {
+        inner_cmd: mysql::ComStmtExecute,
+        expected: WireDigest {
+            proto_mode: SHADOW_PROTO_MODE_BINARY,
+            result_kind: SHADOW_RESULT_KIND_RESULT_SET,
+            ..WireDigest::default()
+        },
+        ..hdr.clone()
+    };
+    cc.dispatch(&bin_hdr.encode_packet(&exec_non_read))
+        .await
+        .unwrap();
+    let ok_pkt = read_one_mysql_packet(&mut client).await;
+    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:unsupported");
+
+    // Text `EXECUTE p` referencing a non-read cached prepared AST must also be rejected before
+    // execution (map name `"p"` to stmt_id 1 in SessionVars to exercise the `Stmt::Execute` branch).
+    cc.get_ctx_mut()
+        .unwrap()
+        .as_tidb_session_mut()
+        .unwrap()
+        .vars_mut()
+        .state
+        .prepared_stmt_name_to_id
+        .insert("p".to_owned(), 1);
+
+    cc.dispatch(&hdr.encode_packet(b"EXECUTE p")).await.unwrap();
+    let ok_pkt = read_one_mysql_packet(&mut client).await;
+    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:unsupported");
+    assert!(
+        !cc.get_ctx()
+            .unwrap()
+            .as_tidb_session()
+            .unwrap()
+            .vars()
+            .in_txn()
+    );
+}
+
+/// Delegating `QueryCtx` wrapping a real `TiDBContext` to inject controlled mid-await hangs,
+/// fatal errors (`ErrCritical` / `ErrResultUndetermined` / `ERR_EOF`), retryable errors, and
+/// panics while preserving `as_tidb_session` / `as_tidb_session_mut`.
+struct HookedQueryCtx {
+    inner: Box<dyn QueryCtx>,
+    mode: Arc<Mutex<HookMode>>,
+    wrapped_stmts: std::collections::HashMap<u32, Box<dyn tidb_server::driver::PreparedStatement>>,
+}
+
+enum HookMode {
+    PassThrough,
+    HangOnNext { entered: Arc<tokio::sync::Notify> },
+    FatalError(Error),
+    RetryOnceWithDirtyAttempt { attempts: usize },
+    PanicOnNext(&'static str),
+}
+
+struct HangingResultSet {
+    entered: Arc<tokio::sync::Notify>,
+    closed: bool,
+}
+
+#[async_trait]
+impl ResultSet for HangingResultSet {
+    fn new_chunk(&mut self) -> Result<Chunk, Error> {
+        Ok(tidb_chunk::chunk::new_chunk_with_capacity(
+            &[new_field_type(mysql::TypeLonglong)],
+            1,
+        ))
+    }
+    async fn next(&mut self, _ctx: &mut dyn QueryCtx, _req: &mut Chunk) -> Result<(), Error> {
+        self.entered.notify_one();
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+    async fn finish(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn close(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.closed = true;
+        Ok(())
+    }
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+    fn columns<'a>(&'a mut self, _ctx: &dyn QueryCtx) -> Result<&'a [Info], Error> {
+        Ok(&[])
+    }
+    fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
+        Ok(vec![new_field_type(mysql::TypeLonglong)])
+    }
+}
+
+struct PanicResultSet {
+    msg: &'static str,
+    closed: bool,
+}
+
+#[async_trait]
+impl ResultSet for PanicResultSet {
+    fn new_chunk(&mut self) -> Result<Chunk, Error> {
+        Ok(tidb_chunk::chunk::new_chunk_with_capacity(
+            &[new_field_type(mysql::TypeLonglong)],
+            1,
+        ))
+    }
+    async fn next(&mut self, _ctx: &mut dyn QueryCtx, _req: &mut Chunk) -> Result<(), Error> {
+        panic!("{}", self.msg);
+    }
+    async fn finish(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn close(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.closed = true;
+        Ok(())
+    }
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+    fn columns<'a>(&'a mut self, _ctx: &dyn QueryCtx) -> Result<&'a [Info], Error> {
+        Ok(&[])
+    }
+    fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
+        Ok(vec![new_field_type(mysql::TypeLonglong)])
+    }
+}
+
+/// First-attempt result set returning a retryable error on the first `next()` call so
+/// `handle_query` / `execute_plan_cache_stmt_ref` exercises the retry + `sink.reset()` path.
+struct RetryOnceResultSet {
+    cols: Vec<Info>,
+    closed: bool,
+}
+
+#[async_trait]
+impl ResultSet for RetryOnceResultSet {
+    fn new_chunk(&mut self) -> Result<Chunk, Error> {
+        Ok(tidb_chunk::chunk::new_chunk_with_capacity(
+            &[new_field_type(mysql::TypeLonglong)],
+            1,
+        ))
+    }
+    async fn next(&mut self, _ctx: &mut dyn QueryCtx, _req: &mut Chunk) -> Result<(), Error> {
+        Err(Error::plain("transient retryable error"))
+    }
+    async fn finish(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn close(&mut self, _ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        self.closed = true;
+        Ok(())
+    }
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+    fn columns<'a>(&'a mut self, _ctx: &dyn QueryCtx) -> Result<&'a [Info], Error> {
+        Ok(&self.cols)
+    }
+    fn field_types(&mut self, _ctx: &dyn QueryCtx) -> Result<Vec<FieldType>, Error> {
+        Ok(vec![new_field_type(mysql::TypeLonglong)])
+    }
+}
+
+struct HookedPreparedStmt {
+    inner: Box<dyn tidb_server::driver::PreparedStatement>,
+    mode: Arc<Mutex<HookMode>>,
+}
+
+#[async_trait]
+impl tidb_server::driver::PreparedStatement for HookedPreparedStmt {
+    fn id(&self) -> u32 {
+        self.inner.id()
+    }
+    async fn execute(
+        &mut self,
+        ctx: &mut dyn QueryCtx,
+        args: Vec<tidb_expression::param::BinaryParam>,
+    ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+        self.execute_ref(ctx, &args).await
+    }
+    async fn execute_ref(
+        &mut self,
+        ctx: &mut dyn QueryCtx,
+        args: &[tidb_expression::param::BinaryParam],
+    ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+        let should_retry_fail = {
+            let mut m = self.mode.lock();
+            if let HookMode::RetryOnceWithDirtyAttempt { attempts } = &mut *m {
+                *attempts += 1;
+                *attempts == 1
+            } else {
+                false
+            }
+        };
+        if should_retry_fail {
+            return Ok(Some(Box::new(RetryOnceResultSet {
+                cols: Vec::new(),
+                closed: false,
+            })));
+        }
+        let inner_ctx = ctx
+            .as_any_mut()
+            .downcast_mut::<HookedQueryCtx>()
+            .expect("HookedQueryCtx");
+        self.inner.execute_ref(&mut *inner_ctx.inner, args).await
+    }
+    fn needs_reset(&self, ctx: &dyn QueryCtx) -> bool {
+        let inner_ctx = ctx
+            .as_any()
+            .downcast_ref::<HookedQueryCtx>()
+            .expect("HookedQueryCtx");
+        self.inner.needs_reset(&*inner_ctx.inner)
+    }
+    fn append_param(&mut self, ctx: &dyn QueryCtx, id: usize, data: &[u8]) -> Result<(), Error> {
+        let inner_ctx = ctx.as_any().downcast_ref::<HookedQueryCtx>().unwrap();
+        self.inner.append_param(&*inner_ctx.inner, id, data)
+    }
+    fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+        let inner_ctx = ctx.as_any().downcast_ref::<HookedQueryCtx>().unwrap();
+        self.inner.check_long_data_size(&*inner_ctx.inner)
+    }
+    fn num_params(&self) -> usize {
+        self.inner.num_params()
+    }
+    fn bound_params(&self) -> &[Option<Vec<u8>>] {
+        self.inner.bound_params()
+    }
+    fn set_params_type(&mut self, pt: Vec<u8>) {
+        self.inner.set_params_type(pt)
+    }
+    fn get_params_type(&self) -> &[u8] {
+        self.inner.get_params_type()
+    }
+    fn store_result_set(&mut self, rs: Option<Box<dyn tidb_server::cursor::CursorResultSet>>) {
+        self.inner.store_result_set(rs)
+    }
+    fn get_result_set(
+        &mut self,
+    ) -> Option<&mut (dyn tidb_server::cursor::CursorResultSet + 'static)> {
+        self.inner.get_result_set()
+    }
+    fn take_result_set(&mut self) -> Option<Box<dyn tidb_server::cursor::CursorResultSet>> {
+        self.inner.take_result_set()
+    }
+    async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        let inner_ctx = ctx.as_any_mut().downcast_mut::<HookedQueryCtx>().unwrap();
+        self.inner.reset(&mut *inner_ctx.inner).await
+    }
+    async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+        let inner_ctx = ctx.as_any_mut().downcast_mut::<HookedQueryCtx>().unwrap();
+        self.inner.close(&mut *inner_ctx.inner).await
+    }
+    fn get_cursor_active(&self) -> bool {
+        self.inner.get_cursor_active()
+    }
+    fn set_cursor_active(&mut self, a: bool) {
+        self.inner.set_cursor_active(a)
+    }
+    fn store_row_container(&mut self, c: Option<Arc<tidb_server::cursor::CursorRowContainer>>) {
+        self.inner.store_row_container(c)
+    }
+    fn get_row_container(&self) -> Option<&Arc<tidb_server::cursor::CursorRowContainer>> {
+        self.inner.get_row_container()
+    }
+    fn sql(&self) -> &str {
+        self.inner.sql()
+    }
+    fn cache_stmt_id(&self) -> Option<u32> {
+        self.inner.cache_stmt_id()
+    }
+}
+
+#[async_trait]
+impl QueryCtx for HookedQueryCtx {
+    fn status(&self) -> u16 {
+        self.inner.status()
+    }
+    fn last_message(&self) -> String {
+        self.inner.last_message()
+    }
+    fn affected_rows(&self) -> u64 {
+        self.inner.affected_rows()
+    }
+    fn last_insert_id(&self) -> u64 {
+        self.inner.last_insert_id()
+    }
+    fn warnings(&self) -> Vec<tidb_base::contextutil::SQLWarn> {
+        self.inner.warnings()
+    }
+    fn warning_count(&self) -> u16 {
+        self.inner.warning_count()
+    }
+    fn max_allowed_packet(&self) -> u64 {
+        self.inner.max_allowed_packet()
+    }
+    fn connection_id(&self) -> u64 {
+        self.inner.connection_id()
+    }
+    fn session_alias(&self) -> String {
+        self.inner.session_alias()
+    }
+    fn enable_redact_log(&self) -> String {
+        self.inner.enable_redact_log()
+    }
+    fn set_connection_status(&mut self, s: i32) {
+        self.inner.set_connection_status(s)
+    }
+    fn add_in_packet_bytes(&self, b: u64) {
+        self.inner.add_in_packet_bytes(b)
+    }
+    fn add_out_packet_bytes(&self, b: u64) {
+        self.inner.add_out_packet_bytes(b)
+    }
+    fn get_character_set_results(&mut self) -> Result<String, Error> {
+        self.inner.get_character_set_results()
+    }
+    fn get_character_set_client(&mut self) -> Result<String, Error> {
+        self.inner.get_character_set_client()
+    }
+    fn get_global_system_var(&self, name: &str) -> Result<String, Error> {
+        self.inner.get_global_system_var(name)
+    }
+    fn match_identity(&self, user: &str, host: &str) -> Result<(String, String), Error> {
+        self.inner.match_identity(user, host)
+    }
+    fn auth_plugin_for_user(&self, auth_user: &str, auth_host: &str) -> Result<String, Error> {
+        self.inner.auth_plugin_for_user(auth_user, auth_host)
+    }
+    fn auth(
+        &mut self,
+        user: &tidb_parser::auth::UserIdentity,
+        auth_data: &[u8],
+        salt: &[u8],
+        is_unix_socket: bool,
+    ) -> Result<(), Error> {
+        self.inner.auth(user, auth_data, salt, is_unix_socket)
+    }
+    fn set_port(&mut self, port: &str) {
+        self.inner.set_port(port)
+    }
+    fn set_compression_level(&mut self, level: i32) {
+        self.inner.set_compression_level(level)
+    }
+    fn set_compression_algorithm(&mut self, alg: isize) {
+        self.inner.set_compression_algorithm(alg)
+    }
+    fn has_connection_admin_priv(&self) -> bool {
+        self.inner.has_connection_admin_priv()
+    }
+    fn set_collation(&mut self, co_id: i32) -> Result<(), Error> {
+        self.inner.set_collation(co_id)
+    }
+    fn set_session_manager(
+        &mut self,
+        sm: Option<Arc<dyn tidb_sessionctx::session_mgr::SessionManager>>,
+    ) {
+        self.inner.set_session_manager(sm)
+    }
+    fn show_process(&self) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+        self.inner.show_process()
+    }
+    fn sql_killer(&self) -> Arc<tidb_server::driver::SqlKiller> {
+        self.inner.sql_killer()
+    }
+    fn idle_transaction_timeout(&self) -> i64 {
+        self.inner.idle_transaction_timeout()
+    }
+    fn in_txn(&self) -> bool {
+        self.inner.in_txn()
+    }
+    fn set_process_info(&mut self, s: &str, t: std::time::SystemTime, c: u8, ts: u64) {
+        self.inner.set_process_info(s, t, c, ts)
+    }
+    fn set_command_value(&mut self, c: u8) {
+        self.inner.set_command_value(c)
+    }
+    fn reset_packet_bytes(&self) {
+        self.inner.reset_packet_bytes()
+    }
+    fn set_in_multi_stmts(&mut self, b: bool) {
+        self.inner.set_in_multi_stmts(b)
+    }
+    fn multi_statement_mode(&self) -> i64 {
+        self.inner.multi_statement_mode()
+    }
+    fn append_warnings(&mut self, w: &[tidb_base::contextutil::SQLWarn]) {
+        self.inner.append_warnings(w)
+    }
+    fn parse(
+        &mut self,
+        s: &str,
+    ) -> Result<
+        (
+            Vec<tidb_server::driver::QueryStmt>,
+            Vec<tidb_base::contextutil::SQLWarn>,
+        ),
+        Error,
+    > {
+        self.inner.parse(s)
+    }
+    async fn execute_stmt(
+        &mut self,
+        stmt: tidb_server::driver::QueryStmt,
+    ) -> Result<Option<Box<dyn ResultSet>>, Error> {
+        let action = {
+            let mut m = self.mode.lock();
+            match &mut *m {
+                HookMode::PassThrough => None,
+                HookMode::HangOnNext { entered } => Some(Ok(Some(Box::new(HangingResultSet {
+                    entered: Arc::clone(entered),
+                    closed: false,
+                })
+                    as Box<dyn ResultSet>))),
+                HookMode::FatalError(err) => Some(Err(err.clone())),
+                HookMode::RetryOnceWithDirtyAttempt { attempts } => {
+                    *attempts += 1;
+                    if *attempts == 1 {
+                        Some(Ok(Some(Box::new(RetryOnceResultSet {
+                            cols: Vec::new(),
+                            closed: false,
+                        }) as Box<dyn ResultSet>)))
+                    } else {
+                        None
+                    }
+                }
+                HookMode::PanicOnNext(msg) => {
+                    Some(Ok(Some(
+                        Box::new(PanicResultSet { msg, closed: false }) as Box<dyn ResultSet>
+                    )))
+                }
+            }
+        };
+        if let Some(res) = action {
+            return res;
+        }
+        self.inner.execute_stmt(stmt).await
+    }
+    async fn field_list(&mut self, t: &str) -> Result<Vec<Info>, Error> {
+        self.inner.field_list(t).await
+    }
+    fn get_statement(&self, id: u32) -> Option<&dyn tidb_server::driver::PreparedStatement> {
+        self.wrapped_stmts
+            .get(&id)
+            .map(|s| s.as_ref())
+            .or_else(|| self.inner.get_statement(id))
+    }
+    fn take_statement(
+        &mut self,
+        id: u32,
+    ) -> Option<Box<dyn tidb_server::driver::PreparedStatement>> {
+        if let Some(s) = self.wrapped_stmts.remove(&id) {
+            return Some(s);
+        }
+        self.inner.take_statement(id).map(|s| {
+            Box::new(HookedPreparedStmt {
+                inner: s,
+                mode: Arc::clone(&self.mode),
+            }) as Box<dyn tidb_server::driver::PreparedStatement>
+        })
+    }
+    fn put_statement(&mut self, s: Box<dyn tidb_server::driver::PreparedStatement>) {
+        self.wrapped_stmts.insert(s.id(), s);
+    }
+    async fn prepare(&mut self, s: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        self.inner.prepare(s).await
+    }
+    fn set_status_flag(&mut self, f: u16, on: bool) {
+        self.inner.set_status_flag(f, on)
+    }
+    fn set_client_capability(&mut self, c: u32) {
+        self.inner.set_client_capability(c)
+    }
+    fn set_retrying(&mut self, r: bool) {
+        self.inner.set_retrying(r)
+    }
+    fn on_stmt_error_for_next_action(
+        &mut self,
+        p: tidb_sessiontxn::StmtErrorHandlePoint,
+        e: Error,
+    ) -> (tidb_sessiontxn::StmtErrorAction, Result<(), Error>) {
+        if matches!(
+            &*self.mode.lock(),
+            HookMode::RetryOnceWithDirtyAttempt { attempts: 1 }
+        ) {
+            return (
+                tidb_sessiontxn::StmtErrorAction::StmtActionRetryReady,
+                Ok(()),
+            );
+        }
+        self.inner.on_stmt_error_for_next_action(p, e)
+    }
+    fn as_tidb_session(&self) -> Option<&tidb_session::Session> {
+        self.inner.as_tidb_session()
+    }
+    fn as_tidb_session_mut(&mut self) -> Option<&mut tidb_session::Session> {
+        self.inner.as_tidb_session_mut()
+    }
+    fn close(&mut self) -> Result<(), Error> {
+        self.inner.close()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+async fn make_hooked_conn(mode: Arc<Mutex<HookMode>>) -> (ClientConn, tokio::io::DuplexStream) {
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let (mut cc, client_io) = make_tidb_conn(
+        cap,
+        Some(ShadowExecConfig {
+            enabled: true,
+            schema_wait_timeout: Duration::ZERO,
+        }),
+    )
+    .await;
+    // Wrap existing TiDBContext inside HookedQueryCtx.
+    let store = Arc::new(MockStore::new());
+    let gvars: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
+    let is = make_test_infoschema().await;
+    let driver = TiDBDriver::new(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn tidb_sessiontxn::sctx::Oracle>,
+        gvars,
+    )
+    .with_info_schema(is);
+    let inner = driver
+        .open_ctx(42, cap, mysql::DefaultCollationID as u8, "test", None)
+        .await
+        .unwrap();
+    cc.set_ctx(Some(Box::new(HookedQueryCtx {
+        inner,
+        mode,
+        wrapped_stmts: std::collections::HashMap::new(),
+    })));
+    (cc, client_io)
+}
+
+#[tokio::test]
+async fn shadow_exec_drop_cancellation_cleans_up_and_fatal_errors_propagate() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mode = Arc::new(Mutex::new(HookMode::HangOnNext {
+        entered: Arc::clone(&entered),
+    }));
+    let (mut cc, mut client) = make_hooked_conn(Arc::clone(&mode)).await;
+
+    let hdr = ShadowEnvelopeHeader {
+        spec_version: SHADOW_ENVELOPE_VERSION,
+        flags: SHADOW_FLAG_TS_PINNED,
+        read_ts: 0,
+        external_read_ts: ExternalReadTs::ZeroNonKv,
+        ts_source: ShadowTsSource::LastQueryInfo,
+        expected: WireDigest {
+            proto_mode: SHADOW_PROTO_MODE_TEXT,
+            result_kind: SHADOW_RESULT_KIND_RESULT_SET,
+            ..WireDigest::default()
+        },
+        inner_cmd: mysql::ComQuery,
+    };
+    let shadow_pkt = hdr.encode_packet(b"SELECT 42");
+
+    // 1) Mid-await drop/cancellation (CLAUDE.md Rule 8): suspend inside ResultSet::next, then drop.
+    {
+        let dispatch_fut = cc.dispatch(&shadow_pkt);
+        tokio::pin!(dispatch_fut);
+        tokio::select! {
+            _ = &mut dispatch_fut => panic!("hanging ResultSet must not complete"),
+            () = entered.notified() => {
+                // Future is now suspended mid-await with shadow_sink & ExternalReadConfig installed;
+                // dropping dispatch_fut must trigger ShadowDispatchGuard::drop immediately.
+            }
+        }
+    }
+
+    assert!(
+        cc.take_shadow_sink().is_none(),
+        "dropping dispatch future mid-await must clear shadow_sink"
+    );
+    assert!(
+        cc.get_ctx()
+            .unwrap()
+            .as_tidb_session()
+            .unwrap()
+            .external_read_config()
+            .is_none(),
+        "dropping dispatch future mid-await must clear ExternalReadConfig"
+    );
+
+    // Subsequent normal COM_QUERY must write a real ResultSet onto the wire.
+    *mode.lock() = HookMode::PassThrough;
+    let mut normal_q = vec![mysql::ComQuery];
+    normal_q.extend_from_slice(b"SELECT 42");
+    cc.dispatch(&normal_q).await.unwrap();
+    let col_cnt = read_one_mysql_packet(&mut client).await;
+    assert_eq!(
+        col_cnt,
+        vec![1],
+        "subsequent normal COM_QUERY must reach wire"
+    );
+    let _ = read_one_mysql_packet(&mut client).await; // col def
+    let row = read_one_mysql_packet(&mut client).await;
+    assert_eq!(row, vec![2, b'4', b'2']);
+    let _ = read_one_mysql_packet(&mut client).await; // OK-EOF
+
+    // 2) Fatal errors (ERR_EOF, ErrResultUndetermined, ErrCritical) must propagate out of
+    //    dispatch(&shadow_pkt) instead of being swallowed into `shadow:*` OK.
+    for fatal in [
+        tidb_server::packetio::ERR_EOF.share(),
+        tidb_base::terror::ErrResultUndetermined.clone(),
+        tidb_base::terror::ErrCritical.clone(),
+    ] {
+        *mode.lock() = HookMode::FatalError(fatal.clone());
+        let err = cc
+            .dispatch(&shadow_pkt)
+            .await
+            .expect_err("fatal error must propagate out of COM_SHADOW_EXEC");
+        assert!(
+            tidb_server::packetio::is_eof_error(&err)
+                || tidb_base::terror::ErrResultUndetermined.equal(&err)
+                || tidb_base::terror::ErrCritical.equal(&err),
+            "unexpected propagated error: {err}"
+        );
+        assert!(cc.take_shadow_sink().is_none());
+        assert!(
+            cc.get_ctx()
+                .unwrap()
+                .as_tidb_session()
+                .unwrap()
+                .external_read_config()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn shadow_exec_retry_and_panic_in_run_loop_recover_cleanly() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1) Retry path for both COM_QUERY and COM_STMT_EXECUTE produces exact clean digest.
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let sql = "SELECT 7 AS v";
+    let (mut cc_norm, mut client_norm) = make_tidb_conn(cap, None).await;
+    let mut q = vec![mysql::ComQuery];
+    q.extend_from_slice(sql.as_bytes());
+    cc_norm.dispatch(&q).await.unwrap();
+    drop(cc_norm);
+    let mut norm_wire = Vec::new();
+    client_norm.read_to_end(&mut norm_wire).await.unwrap();
+    let expected_text = raw_wire_stream_digest(&norm_wire, SHADOW_PROTO_MODE_TEXT, true);
+
+    let mode = Arc::new(Mutex::new(HookMode::RetryOnceWithDirtyAttempt {
+        attempts: 0,
+    }));
+    let (mut cc, mut client) = make_hooked_conn(Arc::clone(&mode)).await;
+    let hdr = ShadowEnvelopeHeader {
+        spec_version: SHADOW_ENVELOPE_VERSION,
+        flags: SHADOW_FLAG_TS_PINNED,
+        read_ts: 0,
+        external_read_ts: ExternalReadTs::ZeroNonKv,
+        ts_source: ShadowTsSource::LastQueryInfo,
+        expected: expected_text,
+        inner_cmd: mysql::ComQuery,
+    };
+    cc.dispatch(&hdr.encode_packet(sql.as_bytes()))
+        .await
+        .unwrap();
+    let ok_pkt = read_one_mysql_packet(&mut client).await;
+    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:match");
+    assert!(matches!(
+        *mode.lock(),
+        HookMode::RetryOnceWithDirtyAttempt { attempts: 2 }
+    ));
+
+    // 1b) Prepared COM_STMT_EXECUTE retry path produces exact clean binary digest.
+    let (mut cc_bin_norm, mut client_bin_norm) = make_tidb_conn(cap, None).await;
+    let mut prep = vec![mysql::ComStmtPrepare];
+    prep.extend_from_slice(sql.as_bytes());
+    cc_bin_norm.dispatch(&prep).await.unwrap();
+    let _ = read_one_mysql_packet(&mut client_bin_norm).await; // prepare OK
+    let _ = read_one_mysql_packet(&mut client_bin_norm).await; // col def
+    let mut exec_payload = Vec::new();
+    exec_payload.extend_from_slice(&1u32.to_le_bytes());
+    exec_payload.push(0);
+    exec_payload.extend_from_slice(&1u32.to_le_bytes());
+    let mut exec_cmd = vec![mysql::ComStmtExecute];
+    exec_cmd.extend_from_slice(&exec_payload);
+    cc_bin_norm.dispatch(&exec_cmd).await.unwrap();
+    drop(cc_bin_norm);
+    let mut bin_wire = Vec::new();
+    client_bin_norm.read_to_end(&mut bin_wire).await.unwrap();
+    let expected_bin = raw_wire_stream_digest(&bin_wire, SHADOW_PROTO_MODE_BINARY, true);
+
+    *mode.lock() = HookMode::PassThrough;
+    cc.dispatch(&prep).await.unwrap();
+    let _ = read_one_mysql_packet(&mut client).await; // prepare OK
+    let _ = read_one_mysql_packet(&mut client).await; // col def
+    *mode.lock() = HookMode::RetryOnceWithDirtyAttempt { attempts: 0 };
+    let bin_hdr = ShadowEnvelopeHeader {
+        inner_cmd: mysql::ComStmtExecute,
+        expected: expected_bin,
+        ..hdr.clone()
+    };
+    cc.dispatch(&bin_hdr.encode_packet(&exec_payload))
+        .await
+        .unwrap();
+    let ok_pkt = read_one_mysql_packet(&mut client).await;
+    assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:match");
+    assert!(matches!(
+        *mode.lock(),
+        HookMode::RetryOnceWithDirtyAttempt { attempts: 2 }
+    ));
+
+    // 1c) Direct DigestPacketSink::reset() clears partial ResultSet/rows/samples/errors cleanly.
+    let mut dirty_sink = DigestPacketSink::new(SHADOW_PROTO_MODE_TEXT);
+    dirty_sink.begin_result_set(1);
+    dirty_sink.push_column(b"col_dirty");
+    dirty_sink.push_row(b"row_dirty");
+    dirty_sink.record_error(1064, *b"42000", b"dirty err");
+    dirty_sink.reset();
+    dirty_sink.begin_result_set(1);
+    dirty_sink.push_column(b"col_clean");
+    dirty_sink.push_row(b"row_clean");
+    dirty_sink.finish_result_set(0);
+    let reset_out = dirty_sink.finalize();
+
+    let mut clean_sink = DigestPacketSink::new(SHADOW_PROTO_MODE_TEXT);
+    clean_sink.begin_result_set(1);
+    clean_sink.push_column(b"col_clean");
+    clean_sink.push_row(b"row_clean");
+    clean_sink.finish_result_set(0);
+    let clean_out = clean_sink.finalize();
+    assert_eq!(reset_out.digest, clean_out.digest);
+    assert_eq!(reset_out.sample_rows, clean_out.sample_rows);
+    assert_eq!(reset_out.sample_truncated, clean_out.sample_truncated);
+
+    // 2) Panic inside ClientConn::run() during COM_SHADOW_EXEC clears shadow_sink and writes
+    //    a real 1105 MySQL ERR packet onto the wire instead of swallowing it into shadow_sink.
+    let panic_mode = Arc::new(Mutex::new(HookMode::PanicOnNext("shadow-boom")));
+    let (mut cc_panic, mut client_panic) = make_hooked_conn(panic_mode).await;
+    let srv_task = tokio::spawn(async move {
+        cc_panic.run().await;
+    });
+    let shadow_body = hdr.encode_packet(sql.as_bytes());
+    let len = shadow_body.len();
+    let mut frame = Vec::with_capacity(4 + len);
+    frame.push((len & 0xff) as u8);
+    frame.push(((len >> 8) & 0xff) as u8);
+    frame.push(((len >> 16) & 0xff) as u8);
+    frame.push(0);
+    frame.extend_from_slice(&shadow_body);
+    client_panic.write_all(&frame).await.unwrap();
+    client_panic.flush().await.unwrap();
+
+    let err_pkt = read_one_mysql_packet(&mut client_panic).await;
+    assert_eq!(
+        err_pkt[0],
+        mysql::ErrHeader,
+        "panic must write real ERR packet on wire"
+    );
+    let code = u16::from_le_bytes([err_pkt[1], err_pkt[2]]);
+    assert_eq!(code, errno::ErrUnknown);
+    assert!(
+        String::from_utf8_lossy(&err_pkt).contains("shadow-boom"),
+        "wire ERR packet must carry panic message"
+    );
+    drop(client_panic);
+    srv_task.await.unwrap();
 }

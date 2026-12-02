@@ -16,8 +16,8 @@
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
-use tidb_base::Error;
-use tidb_base::mysql;
+use tidb_base::{Error, dbterror, errno, go_args, mysql};
+use tidb_parser::ast;
 use tidb_planner::PhysicalPlanRef;
 use tidb_session::{ExternalReadClassification, ExternalReadConfig, ExternalReadReport};
 use tidb_sessiontxn::sctx::ExternalReadTs;
@@ -64,6 +64,60 @@ pub const SHADOW_MAX_SAMPLE_ROWS: usize = 5;
 pub const SHADOW_MAX_SAMPLE_BYTES: usize = 4 * 1024;
 /// Streaming forward packet threshold matching MySQL `MaxPayloadLen` (`16 MiB - 1`).
 pub const SHADOW_STREAMING_FORWARD_THRESHOLD: u64 = mysql::MaxPayloadLen as u64;
+
+/// Prefix identifying internal shadow-execution `1235` (`ErrNotSupportedYet`) boundary errors
+/// (non-read statement in envelope, missing new-stack session, or non-shadowable router condition).
+const SHADOW_UNSUPPORTED_PREFIX: &str = "shadow execution: ";
+
+/// Constructs a MySQL `1235` (`ErrNotSupportedYet`) error for statements or routes rejected by
+/// the shadow-execution safety boundary (distinct from ported Go `ErrNotSupportedYet` branches).
+// glue: shadow-execution 1235 unsupported boundary error constructor
+pub fn shadow_unsupported_error(reason: &str) -> Error {
+    dbterror::ErrNotSupportedYet
+        .gen_with_stack_by_args(go_args!(format!("{SHADOW_UNSUPPORTED_PREFIX}{reason}")))
+}
+
+/// Returns `true` if `err` was produced by [`shadow_unsupported_error`].
+// glue: shadow-execution 1235 unsupported boundary error detector
+pub fn is_shadow_unsupported_error(err: &Error) -> bool {
+    err.code() == errno::ErrNotSupportedYet as isize
+        && String::from_utf8_lossy(&err.get_msg()).contains(SHADOW_UNSUPPORTED_PREFIX)
+}
+
+// glue: checks whether a parsed SELECT has no locking clause and no INTO clause
+fn is_shadow_read_select(sel: &ast::SelectStmt) -> bool {
+    let has_lock = sel
+        .lock_info
+        .as_ref()
+        .is_some_and(|li| li.lock_type != ast::SelectLockType::None || li.unported.is_some());
+    !has_lock && sel.select_into_opt.is_none()
+}
+
+// glue: checks whether every arm of a UNION/EXCEPT/INTERSECT list is an eligible read SELECT
+fn is_shadow_read_set_opr_list(list: &ast::SetOprSelectList) -> bool {
+    list.selects.iter().all(|node| match node {
+        ast::SetOprNode::Select(sel) => is_shadow_read_select(sel),
+        ast::SetOprNode::List(sub) => is_shadow_read_set_opr_list(sub),
+        ast::SetOprNode::Unported(_) => false,
+    })
+}
+
+/// Returns `true` iff `stmt` is a read-only statement eligible for `COM_SHADOW_EXEC`
+/// (`SELECT` without locking clauses or `INTO`, `UNION`/`EXCEPT`/`INTERSECT` whose arms
+/// satisfy the same rule, or `EXPLAIN` of an eligible read statement).
+///
+/// Rejects session-state and control statements (`BEGIN`, `COMMIT`, `ROLLBACK`, `USE`, `SET`,
+/// `SET SESSION_STATES`, `SHOW`, `KILL`, DML/DDL/ADMIN) before execution so a shadow envelope
+/// cannot mutate connection state.
+// glue: shadow-exec read-only statement gate
+pub fn is_shadow_read_stmt(stmt: &ast::Stmt) -> bool {
+    match stmt {
+        ast::Stmt::Select(sel) => is_shadow_read_select(sel),
+        ast::Stmt::SetOpr(opr) => is_shadow_read_set_opr_list(&opr.select_list),
+        ast::Stmt::Explain(exp) => is_shadow_read_stmt(&exp.stmt),
+        _ => false,
+    }
+}
 
 /// Returns the maximum inner command frame length (`inner_cmd || inner_payload`) that can be
 /// wrapped inside `COM_SHADOW_EXEC` without exceeding `min(16 MiB - 1, max_allowed_packet)`
@@ -234,9 +288,6 @@ impl ShadowEnvelopeHeader {
         if is_pd_injected && is_unpinned_fresh {
             return Err(mysql::ErrMalformPacket.clone());
         }
-        if is_unpinned_fresh && ts_pinned {
-            return Err(mysql::ErrMalformPacket.clone());
-        }
         let ts_source = if is_pd_injected {
             ShadowTsSource::PdInjected
         } else if is_unpinned_fresh {
@@ -246,11 +297,12 @@ impl ShadowEnvelopeHeader {
         };
 
         let read_ts = u64::from_le_bytes(payload[2..10].try_into().expect("8 bytes"));
-        let external_read_ts = ExternalReadTs::from_wire(read_ts, ts_pinned)?;
+        let external_read_ts = ExternalReadTs::from_wire(read_ts, ts_pinned)
+            .map_err(|_| mysql::ErrMalformPacket.clone())?;
         if is_unpinned_fresh && external_read_ts != ExternalReadTs::UnpinnedFresh {
             return Err(mysql::ErrMalformPacket.clone());
         }
-        if is_pd_injected && external_read_ts == ExternalReadTs::UnpinnedFresh {
+        if is_pd_injected && !matches!(external_read_ts, ExternalReadTs::Pinned(_)) {
             return Err(mysql::ErrMalformPacket.clone());
         }
 
@@ -736,7 +788,13 @@ pub fn default_shadow_digest_verdict(input: &ShadowExecInput) -> ShadowExecOutco
 
     let expected = &input.header.expected;
     let actual = &input.actual;
-    let pinned = input.header.ts_pinned();
+    // Both Pinned(ts) and ZeroNonKv(0) are deterministic (even when flags bit 0 is 0 for ts=0);
+    // only UnpinnedFresh (MaxTS / fresh TSO) uses the unpinned verdict labels.
+    let deterministic_ts = input.header.external_read_ts != ExternalReadTs::UnpinnedFresh;
+
+    let is_unsupported_err = input.actual_err.as_ref().is_some_and(|err| {
+        tidb_base::blocked::blocked_by(err).is_some() || is_shadow_unsupported_error(err)
+    });
 
     let verdict = if actual.result_kind == SHADOW_RESULT_KIND_ERR {
         if expected.result_kind == SHADOW_RESULT_KIND_ERR {
@@ -745,15 +803,23 @@ pub fn default_shadow_digest_verdict(input: &ShadowExecInput) -> ShadowExecOutco
                 && actual.err_msg_digest == expected.err_msg_digest
             {
                 "both_error"
+            } else if expected.err_code == errno::ErrNotSupportedYet && is_unsupported_err {
+                "unsupported"
             } else if actual.err_code == expected.err_code && actual.sql_state == expected.sql_state
             {
                 "mismatch_err_msg"
             } else {
                 "mismatch_err"
             }
+        } else if is_unsupported_err {
+            "unsupported"
         } else {
             "mismatch_err"
         }
+    } else if input.external_report.is_none() {
+        // Fail closed if execution produced a non-error result without going through the
+        // new-stack external read-TS session path (never report a false match).
+        "unsupported"
     } else if expected.result_kind == SHADOW_RESULT_KIND_ERR {
         "mismatch_err"
     } else if actual.result_kind != expected.result_kind {
@@ -763,7 +829,7 @@ pub fn default_shadow_digest_verdict(input: &ShadowExecInput) -> ShadowExecOutco
             "mismatch_warnings"
         } else if actual.affected_rows != expected.affected_rows {
             "mismatch_rows"
-        } else if pinned {
+        } else if deterministic_ts {
             "match"
         } else {
             "match_unpinned"
@@ -775,13 +841,17 @@ pub fn default_shadow_digest_verdict(input: &ShadowExecInput) -> ShadowExecOutco
     } else if actual.row_count != expected.row_count
         || actual.unordered_digest != expected.unordered_digest
     {
-        if pinned {
+        if deterministic_ts {
             "mismatch_rows"
         } else {
             "mismatch_unpinned_maxts"
         }
     } else if actual.ordered_digest == expected.ordered_digest {
-        if pinned { "match" } else { "match_unpinned" }
+        if deterministic_ts {
+            "match"
+        } else {
+            "match_unpinned"
+        }
     } else {
         "tie_or_order_diff"
     };

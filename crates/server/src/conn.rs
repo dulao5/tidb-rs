@@ -52,6 +52,7 @@ use crate::session_mgr::ConnControl;
 use crate::shadow::{
     COM_SHADOW_EXEC, DigestPacketSink, ShadowCompareHandler, ShadowEnvelopeHeader,
     ShadowExecConfig, ShadowExecInput, default_shadow_digest_verdict, format_sql_state,
+    is_shadow_read_stmt, shadow_unsupported_error,
 };
 use crate::tls::{RewindDuplex, TlsServerConfig, extract_tls_connection_state};
 use crate::util::{InputDecoder, length_encoded_int_size, parse_null_term_string};
@@ -500,6 +501,50 @@ impl ClientConn {
     // glue: shadow DigestPacketSink taker
     pub fn take_shadow_sink(&mut self) -> Option<DigestPacketSink> {
         self.shadow_sink.take().map(|b| *b)
+    }
+
+    // glue: idempotently clears active shadow sink and session ExternalReadConfig
+    fn clear_shadow_state(&mut self) {
+        self.shadow_sink = None;
+        if let Some(se) = self
+            .ctx
+            .as_deref_mut()
+            .and_then(|c| c.as_tidb_session_mut())
+        {
+            se.clear_external_read_config();
+        }
+    }
+
+    // glue: checks whether a parsed COM_QUERY statement is allowed inside COM_SHADOW_EXEC
+    fn is_shadow_allowed_query_stmt(&self, stmt: &ast::Stmt) -> bool {
+        if is_shadow_read_stmt(stmt) {
+            return true;
+        }
+        if let ast::Stmt::Execute(exec) = stmt {
+            let Some(se) = self.ctx.as_ref().and_then(|c| c.as_tidb_session()) else {
+                return false;
+            };
+            let stmt_id = if exec.prep_stmt_id != 0 {
+                Some(exec.prep_stmt_id)
+            } else {
+                se.vars()
+                    .state
+                    .prepared_stmt_name_to_id
+                    .get(&exec.name)
+                    .copied()
+            };
+            let Some(id) = stmt_id else {
+                // Unknown statement name: allow execution to produce authentic ErrStmtNotFound.
+                return true;
+            };
+            let (ps_opt, _invalid) = self.prepared_stmt_id_to_cache_prepared_stmt(id);
+            return match ps_opt {
+                Some(ps) => is_shadow_read_stmt(&ps.lock().prepared_ast.stmt),
+                // Tombstone or missing: allow execution to return deferred tombstone/not-found error.
+                None => true,
+            };
+        }
+        false
     }
 
     // glue: resolves effective shadow-exec config from connection override or Server
@@ -1858,14 +1903,7 @@ impl ClientConn {
         .await;
 
         if let Err((payload, bt)) = loop_res {
-            self.shadow_sink = None;
-            if let Some(se) = self
-                .ctx
-                .as_deref_mut()
-                .and_then(|c| c.as_tidb_session_mut())
-            {
-                se.clear_external_read_config();
-            }
+            self.clear_shadow_state();
             let err_msg = if let Some(s) = payload.downcast_ref::<&str>() {
                 (*s).to_owned()
             } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -1966,6 +2004,8 @@ impl ClientConn {
     /// and resetting `SqlKiller` and packet counters on exit.
     // go: clientConn.dispatch L2 (omits pprof/TopSQL/OpenTracing)
     pub async fn dispatch(&mut self, data: &[u8]) -> Result<(), Error> {
+        // Defensively clear any leftover shadow state before starting a new command.
+        self.clear_shadow_state();
         let now_instant = Instant::now();
         let now_sys = SystemTime::now();
         let in_txn = self
@@ -2011,8 +2051,10 @@ impl ClientConn {
             ctx.set_command_value(cmd);
         }
 
-        // For ComQuery / ComStmtPrepare, strip optional single trailing NUL byte (Go issue #1989 / #39132).
-        if matches!(cmd, mysql::ComQuery | mysql::ComStmtPrepare) && payload.last() == Some(&0) {
+        // For ComStmtPrepare, strip optional single trailing NUL byte (Go issue #1989 / #39132);
+        // ComQuery strips NUL and decodes via shared `dispatch_com_query` so `dispatch` and
+        // `dispatch_shadow_exec` execute identical query entry logic (including #582 raw-byte parse).
+        if cmd == mysql::ComStmtPrepare && payload.last() == Some(&0) {
             payload = &payload[..payload.len() - 1];
         }
 
@@ -2020,15 +2062,9 @@ impl ClientConn {
         // commands (#187, #582): never substitute U+FFFD or fall back to raw bytes on decode error.
         let text_res = if matches!(
             cmd,
-            mysql::ComInitDB | mysql::ComQuery | mysql::ComFieldList | mysql::ComStmtPrepare
+            mysql::ComInitDB | mysql::ComFieldList | mysql::ComStmtPrepare
         ) {
-            self.init_input_encoder();
-            match self.input_decoder.as_ref() {
-                Some(dec) => dec.decode_input_strict_cow(payload),
-                None => std::str::from_utf8(payload)
-                    .map(Cow::Borrowed)
-                    .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
-            }
+            self.decode_text_command_payload(payload)
         } else {
             Ok(Cow::Borrowed(""))
         };
@@ -2060,7 +2096,7 @@ impl ClientConn {
                         Ok(()) => self.write_ok(None).await,
                         Err(err) => Err(err),
                     },
-                    mysql::ComQuery => self.handle_query(&data_str).await,
+                    mysql::ComQuery => self.dispatch_com_query(payload).await.1,
                     mysql::ComFieldList => self.handle_field_list(&data_str).await,
                     mysql::ComRefresh => {
                         // Match Go conn.go:1423: index payload[0] directly (empty payload panics and
@@ -2115,11 +2151,41 @@ impl ClientConn {
         res
     }
 
+    // glue: shared text command payload decoder using live @@character_set_client InputDecoder
+    fn decode_text_command_payload<'a>(
+        &mut self,
+        payload: &'a [u8],
+    ) -> Result<Cow<'a, str>, Error> {
+        self.init_input_encoder();
+        match self.input_decoder.as_ref() {
+            Some(dec) => dec.decode_input_strict_cow(payload),
+            None => std::str::from_utf8(payload)
+                .map(Cow::Borrowed)
+                .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
+        }
+    }
+
+    // glue: shared COM_QUERY entry path used by both dispatch() and dispatch_shadow_exec()
+    async fn dispatch_com_query(&mut self, mut payload: &[u8]) -> (String, Result<(), Error>) {
+        // Strip optional single trailing NUL byte (Go issue #1989 / #39132).
+        if payload.last() == Some(&0) {
+            payload = &payload[..payload.len() - 1];
+        }
+        match self.decode_text_command_payload(payload) {
+            Ok(sql) => {
+                let raw_sql = sql.into_owned();
+                let res = self.handle_query(&raw_sql).await;
+                (raw_sql, res)
+            }
+            Err(err) => (String::from_utf8_lossy(payload).into_owned(), Err(err)),
+        }
+    }
+
     /// Dispatches an opt-in `COM_SHADOW_EXEC (0xf8)` envelope (`brief.md` §3.3.1 / §3.3.2):
-    /// validates the 165-byte header, binds `ExternalReadConfig` and `DigestPacketSink`, runs the
-    /// inner `COM_QUERY` or `COM_STMT_EXECUTE` frame through the native command handlers with zero
-    /// result bytes sent over the socket, invokes [`ShadowCompareHandler`], and writes one compact
-    /// MySQL OK packet (`shadow:<verdict>`).
+    /// validates the 165-byte header, binds `ExternalReadConfig` and `DigestPacketSink` under a
+    /// cancellation/panic-safe drop guard, runs the inner `COM_QUERY` or `COM_STMT_EXECUTE` frame
+    /// through the shared native command handlers with zero result bytes sent over the socket,
+    /// invokes [`ShadowCompareHandler`], and writes one compact MySQL OK packet (`shadow:<verdict>`).
     // glue: COM_SHADOW_EXEC (0xf8) envelope dispatcher (no Go counterpart)
     async fn dispatch_shadow_exec(
         &mut self,
@@ -2143,7 +2209,69 @@ impl ClientConn {
         self.last_packet.clear();
         self.last_packet.extend_from_slice(inner_frame);
 
-        if let Some(ctx) = self.ctx.as_deref_mut() {
+        let has_new_stack = self
+            .ctx
+            .as_ref()
+            .and_then(|c| c.as_tidb_session())
+            .is_some();
+        if !has_new_stack {
+            let err = shadow_unsupported_error("requires new-stack session");
+            let m = error_to_wire_sql_error(&err);
+            let mut sink = DigestPacketSink::new(header.expected.proto_mode);
+            sink.record_error(m.code, format_sql_state(&m.state), &m.message);
+            let digest_out = sink.finalize();
+            let redact_mode = self.ctx.as_ref().map_or_else(
+                || errors::RedactLogDisable.to_owned(),
+                |c| c.enable_redact_log(),
+            );
+            let raw_sql = match inner_cmd {
+                mysql::ComQuery => {
+                    let s = inner_payload.strip_suffix(&[0]).unwrap_or(inner_payload);
+                    String::from_utf8_lossy(s).into_owned()
+                }
+                mysql::ComStmtExecute if inner_payload.len() >= 4 => {
+                    let stmt_id = u32::from_le_bytes([
+                        inner_payload[0],
+                        inner_payload[1],
+                        inner_payload[2],
+                        inner_payload[3],
+                    ]);
+                    self.prepared_stmt_to_string_no_args(stmt_id)
+                }
+                _ => String::new(),
+            };
+            let input = ShadowExecInput {
+                conn_id: self.connection_id,
+                header,
+                actual: digest_out.digest,
+                sample_rows: digest_out.sample_rows,
+                sample_truncated: digest_out.sample_truncated,
+                actual_err: Some(err),
+                actual_err_msg: digest_out.err_msg,
+                external_report: None,
+                physical_plan: None,
+                raw_sql,
+                elapsed: start_instant.elapsed(),
+                redact_mode,
+            };
+            let outcome = match self.effective_shadow_compare_handler() {
+                Some(handler) => handler.on_shadow_exec(input),
+                None => default_shadow_digest_verdict(&input),
+            };
+            return self.write_shadow_ok(&outcome.ok_info_message()).await;
+        }
+
+        // RAII guard ensures `shadow_sink` and `ExternalReadConfig` are always cleared even if
+        // this future is dropped/cancelled mid-await or unwinds outside `ClientConn::run()`.
+        struct ShadowDispatchGuard<'a>(&'a mut ClientConn);
+        impl Drop for ShadowDispatchGuard<'_> {
+            fn drop(&mut self) {
+                self.0.clear_shadow_state();
+            }
+        }
+        let guard = ShadowDispatchGuard(self);
+
+        if let Some(ctx) = guard.0.ctx.as_deref_mut() {
             ctx.set_command_value(inner_cmd);
             if let Some(se) = ctx.as_tidb_session_mut() {
                 se.set_external_read_config(
@@ -2151,29 +2279,14 @@ impl ClientConn {
                 );
             }
         }
-        self.shadow_sink = Some(Box::new(DigestPacketSink::new(header.expected.proto_mode)));
+        guard.0.shadow_sink = Some(Box::new(DigestPacketSink::new(header.expected.proto_mode)));
 
         let mut raw_sql = String::new();
         let inner_res: Result<(), Error> = match inner_cmd {
             mysql::ComQuery => {
-                let mut sql_bytes = inner_payload;
-                if sql_bytes.last() == Some(&0) {
-                    sql_bytes = &sql_bytes[..sql_bytes.len() - 1];
-                }
-                self.init_input_encoder();
-                let decoded = match self.input_decoder.as_ref() {
-                    Some(dec) => dec.decode_input_strict_cow(sql_bytes),
-                    None => std::str::from_utf8(sql_bytes)
-                        .map(Cow::Borrowed)
-                        .map_err(|_| errors::new("invalid UTF-8 in SQL text")),
-                };
-                match decoded {
-                    Ok(sql) => {
-                        raw_sql = sql.into_owned();
-                        self.handle_query(&raw_sql).await
-                    }
-                    Err(err) => Err(err),
-                }
+                let (sql, res) = guard.0.dispatch_com_query(inner_payload).await;
+                raw_sql = sql;
+                res
             }
             mysql::ComStmtExecute => {
                 if inner_payload.len() >= 4 {
@@ -2183,18 +2296,19 @@ impl ClientConn {
                         inner_payload[2],
                         inner_payload[3],
                     ]);
-                    raw_sql = self.prepared_stmt_to_string_no_args(stmt_id);
+                    raw_sql = guard.0.prepared_stmt_to_string_no_args(stmt_id);
                 }
-                self.handle_stmt_execute(inner_payload).await
+                guard.0.handle_stmt_execute(inner_payload).await
             }
             _ => unreachable!("ShadowEnvelopeHeader::decode restricts inner_cmd to 0x03 | 0x17"),
         };
 
-        let mut sink = self
+        let mut sink = guard
+            .0
             .shadow_sink
             .take()
             .expect("shadow_sink installed for COM_SHADOW_EXEC");
-        let (external_report, physical_plan, redact_mode) = match self.ctx.as_deref_mut() {
+        let (external_report, physical_plan, redact_mode) = match guard.0.ctx.as_deref_mut() {
             Some(ctx) => {
                 let redact_mode = ctx.enable_redact_log();
                 let (report, plan) = match ctx.as_tidb_session_mut() {
@@ -2208,6 +2322,17 @@ impl ClientConn {
             }
             None => (None, None, errors::RedactLogDisable.to_owned()),
         };
+        drop(guard);
+
+        // Fatal transport / server errors must propagate to `ClientConn::run()` so undetermined
+        // connections close and `ErrCritical` halts the server instead of replying with `OK`.
+        if let Err(ref err) = inner_res
+            && (is_eof_error(err)
+                || terror::ErrResultUndetermined.equal(err)
+                || terror::ErrCritical.equal(err))
+        {
+            return Err(err.clone());
+        }
 
         let actual_err = match inner_res {
             Ok(()) => None,
@@ -2501,6 +2626,11 @@ impl ClientConn {
         };
 
         if stmts.is_empty() {
+            if self.shadow_sink.is_some() {
+                return Err(shadow_unsupported_error(
+                    "empty query is not allowed in COM_SHADOW_EXEC",
+                ));
+            }
             return self.write_ok(None).await;
         }
 
@@ -2509,6 +2639,11 @@ impl ClientConn {
         }
 
         if stmts.len() > 1 {
+            if self.shadow_sink.is_some() {
+                return Err(shadow_unsupported_error(
+                    "multi-statement query is not allowed in COM_SHADOW_EXEC",
+                ));
+            }
             // Fall back to cc.capability when 0 (synthetic contexts leaving SessionVars.ClientCapability unset); matches Go whenever the session sets it.
             let capabilities = self
                 .ctx
@@ -2533,12 +2668,11 @@ impl ClientConn {
             if let Some(ctx) = self.ctx.as_deref_mut() {
                 ctx.set_in_multi_stmts(true);
             }
-            if self.shadow_sink.is_some() {
-                return Err(errors::new(
-                    "COM_SHADOW_EXEC does not support multi-statement queries",
-                ));
-            }
             tidb_metrics::multi_query(stmts.len());
+        } else if self.shadow_sink.is_some() && !self.is_shadow_allowed_query_stmt(&stmts[0].node) {
+            return Err(shadow_unsupported_error(
+                "non-read statement is not allowed in COM_SHADOW_EXEC",
+            ));
         }
 
         let total = stmts.len();
