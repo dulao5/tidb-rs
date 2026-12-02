@@ -30,8 +30,10 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     if sel.distinct || sel.select_stmt_opts.distinct {
         return Err("DISTINCT");
     }
-    if sel.group_by.is_some() || sel.having.is_some() {
-        return Err("GROUP BY / HAVING");
+    if let Some(g) = &sel.group_by
+        && g.rollup
+    {
+        return Err("WITH ROLLUP");
     }
     if !sel.window_specs.is_empty() {
         return Err("window");
@@ -55,6 +57,14 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     }
     if let Some(e) = &sel.where_ {
         v.expr(e)?;
+    }
+    if let Some(g) = &sel.group_by {
+        for item in &g.items {
+            v.expr(&item.expr)?;
+        }
+    }
+    if let Some(h) = &sel.having {
+        v.expr(&h.expr)?;
     }
     if let Some(o) = &sel.order_by {
         for item in &o.items {
@@ -110,15 +120,22 @@ impl Walker {
         es.into_iter().try_for_each(|e| self.expr(e))
     }
 
-    /// No subquery, aggregate, window function or unported node; functions are in the new
-    /// stack's registry.
+    /// No subquery, window function or unported node; functions are in the new stack's registry.
     ///
     /// TODO(VS1-22): operators (`a + b`, `a = b`) are left to the planner; the expression
     /// rewriter maps them to functions and returns `Blocked` for unported ones.
     fn expr(&self, e: &Expr) -> Result<(), &'static str> {
         match e {
             Expr::Subquery(_) | Expr::Exists(_) | Expr::CompareSubquery(_) => Err("subquery"),
-            Expr::Aggregate(_) => Err("aggregate"),
+            Expr::Aggregate(a) => {
+                self.exprs(&a.args)?;
+                if let Some(o) = &a.order {
+                    for item in &o.items {
+                        self.expr(&item.expr)?;
+                    }
+                }
+                Ok(())
+            }
             Expr::Window(_) => Err("window"),
             Expr::Unported(_) => Err("unported syntax"),
             Expr::ParamMarker(_) if !self.allow_params => Err("parameter marker"),

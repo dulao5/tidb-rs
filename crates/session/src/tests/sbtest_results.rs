@@ -1942,3 +1942,150 @@ fn signed_zero_minus_min_bigint_is_out_of_range() {
         s.clean_closed_prepared_stmts();
     }
 }
+
+/// VS2-04a / issue #605: `SET @@tidb_mem_quota_query = 1; SELECT sum(b) FROM t GROUP BY a`
+/// returns Go's `8175` (`ErrMemoryExceedForQuery`) cleanly on the new stack without panicking
+/// or returning a boundary stub, and subsequent queries succeed once the quota is restored.
+#[test]
+fn issue_605_group_by_mem_quota_query_returns_8175() {
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+
+    let store = MockStore::new(10);
+    let table_id = 905;
+    let col = |id: i64, name: &str| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type: FieldType::new(tidb_base::mysql::TypeLong),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let t = TableInfo {
+        id: table_id,
+        dbid: TEST_DB_ID,
+        name: CIStr::new("t"),
+        columns: Some(vec![col(1, "a"), col(2, "b")]),
+        state: StatePublic,
+        version: 5,
+        max_column_id: 2,
+        ..Default::default()
+    };
+    let mut db = DBInfo {
+        id: TEST_DB_ID,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(t), Arc::new(sbtest1_table_info())]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(b.build(1)));
+
+    // Populate `test.t (a INT, b INT)` with 100 rows and `test.sbtest1` with 100 rows.
+    let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
+    enc.enable = true;
+    for row_id in 1..=100i64 {
+        let a = row_id % 17;
+        let b_val = row_id * 10;
+        let val = tidb_tablecodec::encode_row(
+            None,
+            &[new_int_datum(a), new_int_datum(b_val)],
+            &[1, 2],
+            None,
+            Some(&mut enc),
+        )
+        .unwrap();
+        let key = tidb_tablecodec::encode_row_key_with_handle(
+            table_id,
+            &tidb_kv::Handle::Int(tidb_kv::key::IntHandle(row_id)),
+        );
+        store.rows.lock().insert(key.0, val);
+    }
+    let sbtest_id = sbtest1_table_info().id;
+    for id in 1..=100 {
+        put_sbtest1_row(&store, sbtest_id, id);
+    }
+
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
+    let mut s = session(&store);
+    s.set_domain_info_schema(is);
+    s.vars_mut().current_db = "test".to_owned();
+
+    // Match Go's `SET @@tidb_mem_quota_query = 1` + default `tidb_mem_oom_action = 'CANCEL'`.
+    s.vars_mut()
+        .set_system_var("tidb_mem_quota_query", "1")
+        .unwrap();
+    for sql in [
+        "SELECT sum(b) FROM t GROUP BY a",
+        "SELECT SUM(k) FROM sbtest1 GROUP BY id",
+    ] {
+        let started = block_on(s.execute_stmt(parse(sql), sql));
+        let err = exec_error(&mut s, started);
+        assert_eq!(
+            err.code(),
+            8175,
+            "{sql}: expected Go 8175 OOM error, got: {err}"
+        );
+        assert!(
+            tidb_base::blocked::blocked_by(&err).is_none(),
+            "{sql}: OOM error must never carry blocked-by tag: {err}"
+        );
+    }
+
+    // Restoring the quota lets the exact same query run cleanly and return the right sum.
+    s.vars_mut()
+        .set_system_var("tidb_mem_quota_query", "1073741824")
+        .unwrap();
+    let (_, rows) =
+        run_text(&mut s, "SELECT sum(b) FROM t GROUP BY a").expect("succeeds after quota restore");
+    assert_eq!(rows.len(), 17);
+    let total: i64 = rows.iter().map(|r| r[0].parse::<i64>().unwrap()).sum();
+    assert_eq!(total, (1..=100i64).map(|i| i * 10).sum::<i64>());
+}
+
+/// VS2-04a: verify `Expr::Aggregate` with `DISTINCT` inside the aggregate (`COUNT(DISTINCT k)`,
+/// `SUM(DISTINCT k)`, `AVG(DISTINCT k)`) executes cleanly on the new stack (text and prepared).
+#[test]
+fn aggregate_with_distinct_runs_on_new_stack() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let _serial = PREPARED_COUNT.lock();
+    let (_store, mut s) = sysbench_cached_session();
+
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT COUNT(DISTINCT k), SUM(DISTINCT k), AVG(DISTINCT k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
+    )
+    .expect("COUNT/SUM/AVG(DISTINCT k) text execution");
+    assert_eq!(cols.len(), 3);
+    assert_eq!(rows, texts(&[&["10", "550", "55.0000"]]));
+
+    let sql = "SELECT COUNT(DISTINCT k), SUM(DISTINCT k) FROM sbtest1 WHERE id BETWEEN ? AND ?";
+    let info = block_on(s.prepare_stmt(sql)).expect("PREPARE COUNT/SUM(DISTINCT k)");
+    for (lo, hi, want_cnt, want_sum) in [(1, 10, "10", "550"), (2, 5, "4", "140")] {
+        let (_, rows) = run_prepared(
+            &mut s,
+            info.stmt_id,
+            vec![new_int_datum(lo), new_int_datum(hi)],
+        )
+        .unwrap_or_else(|e| panic!("{sql} ({lo}, {hi}): {e}"));
+        assert_eq!(rows, texts(&[&[want_cnt, want_sum]]));
+    }
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.clean_closed_prepared_stmts();
+}
