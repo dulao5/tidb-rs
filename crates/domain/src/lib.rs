@@ -18,6 +18,7 @@ pub mod meta_policy;
 pub mod plan_cache;
 pub mod schema_checker;
 pub mod schema_validator;
+pub mod stats_kv;
 pub mod syncer;
 pub mod upgrade_guard;
 
@@ -54,6 +55,7 @@ pub use schema_checker::{
 pub use schema_validator::{
     CheckResult, FlashbackKiller, SchemaValidator, SchemaVerGetter, new_schema_validator,
 };
+pub use stats_kv::{DomainStatsReadSnapshot, DomainStatsStorageReader};
 pub use syncer::{
     DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
     EtcdSchemaSyncer, GlobalVersionEvent, InitialVersion, KEY_OP_DEFAULT_RETRY_CNT,

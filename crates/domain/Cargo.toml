@@ -26,10 +26,16 @@ tidb-kv = { workspace = true }
 tidb-model = { workspace = true }
 # meta.Reader, the InfoSchema v2 builder and InfoCache (D06.2, D06.3).
 tidb-infoschema = { workspace = true }
-# Direct read-only tablecodec scans of mysql.tidb_ddl_job and mysql.tidb_mdl_info (Part 2e).
+# Direct read-only tablecodec scans of mysql.tidb_ddl_job, mysql.tidb_mdl_info, and mysql.stats_* (D06.5 / D11.2).
 tidb-tablecodec = { workspace = true }
-# Decoded Datum / FieldType values for read-only MDL system table scans (Part 2e).
+# Key encoding for clustered common-handle and secondary index range scans of mysql.stats_* (D11.2).
+tidb-codec = { workspace = true }
+# Decoded Datum / FieldType values for read-only MDL and statistics system table scans.
 tidb-types = { workspace = true }
+# Inverted StatsStorageReader / StatsReadSnapshot traits and stats row structs (D11.2, rank 10).
+tidb-statistics = { workspace = true }
+# Async trait impl for DomainStatsStorageReader / DomainStatsReadSnapshot.
+async-trait = { workspace = true }
 # tidb_schema_cache_size, tidb_schema_version_cache_limit, SessionManager, GCMaxWaitTime, DomainAccessor.
 tidb-sessionctx = { workspace = true }
 # Shared SysVarCache for Domain.GetSessionCache / Domain.GetGlobalVar.
@@ -49,7 +55,10 @@ parking_lot = "0.12"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["sync", "macros", "rt"] }
+protobuf = { workspace = true }
+tidb-runtime = { workspace = true }
+tipb = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

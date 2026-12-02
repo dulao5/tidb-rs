@@ -10,7 +10,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 
 ## 从 VS1-29（D10.6 / D11.1 第 1 部分）移交
 
-- [ ] 统计缓存：每张表一个 `Arc<Table>` 快照，更新时整体替换（D11.1 spec §3）；`getStatsTable` 从缓存取快照（VS1-28）
-- [ ] `asyncload.AsyncLoadHistogramNeededItems`：`ColumnStatsIsInvalid` / `IndexStatsIsInvalid` 的加载请求目前被丢弃（桩 `neededStatsMap.Insert`，`crates/statistics/src/asyncload.rs`）
+- [x] 统计缓存（`StatsCacheImpl`、`MapCache`、`LFU`、`Handle`、`InitStatsLite`/`InitStats` 与只读 `StatsStorageReader` KV 直读）：每张表一个不可变 `Arc<Table>` 快照，更新与淘汰均先复制再整体替换（VS2-06a，[spec.md](spec.md)）；`getStatsTable` 从缓存取快照接线留待 VS2-06b
+- [x] `asyncload.AsyncLoadHistogramNeededItems`：128 分片 `NeededStatsMap` 队列与 `LoadNeededHistograms` / `CleanFakeItemsForShowHistInFlights`（已在 VS2-06a 移植至 `crates/statistics/src/asyncload.rs` 与 `handle/storage_read.rs`，解除原 `neededStatsMap.Insert` 桩）
 - [x] `recordUsedItemStatsStatus`（D10.6，`crates/planner/src/cardinality/trace.rs`）与 P1-1 的 used-stats 记录一起（已在 VS2-05 移植）
 - [x] 淘汰：`HistColl.DropEvicted`、`Column` / `Index` 的 `DropUnnecessaryData`（在副本上调用，Go `lfu_cache.go:190`；已在 VS2-05 移植）

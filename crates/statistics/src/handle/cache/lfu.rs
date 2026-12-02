@@ -1,0 +1,578 @@
+//! go-file: pkg/statistics/handle/cache/internal/lfu/key_set.go
+//! go-file: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go
+//! go-file: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go
+//!
+//! Capacity-bounded LFU statistics cache with 256-shard evicted-skeleton secondary map.
+//! Enforces N13 immutability: eviction copies the `Table` before calling `drop_evicted()`.
+
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, RwLock};
+
+use tidb_base::Error;
+use tidb_base::panic_guard::{catch_unwind_capture, panic_payload_log_value};
+
+use crate::table::Table;
+
+use super::{StatsCacheInner, metrics};
+
+const KEY_SET_CNT: usize = 256;
+
+struct KeySet {
+    set: RwLock<HashMap<i64, Arc<Table>>>, // N13-allow: cache shard lock; values are immutable Arc<Table>
+}
+
+impl KeySet {
+    // glue: initialize empty KeySet shard
+    fn new() -> Self {
+        Self {
+            set: RwLock::new(HashMap::new()), // N13-allow: cache shard lock constructor
+        }
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.Remove L1
+    fn remove(&self, key: i64) -> i64 {
+        let mut cost = 0i64;
+        let mut guard = self.set.write().expect("keySet lock poisoned");
+        if let Some(table) = guard.remove(&key) {
+            cost = table.memory_usage().total_tracking_mem_usage();
+        }
+        cost
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.Keys L1
+    fn keys(&self) -> Vec<i64> {
+        let guard = self.set.read().expect("keySet lock poisoned");
+        guard.keys().copied().collect()
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.Len L1
+    fn len(&self) -> usize {
+        let guard = self.set.read().expect("keySet lock poisoned");
+        guard.len()
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.AddKeyValue L1
+    fn add_key_value(&self, key: i64, value: Arc<Table>) -> Option<Arc<Table>> {
+        let mut guard = self.set.write().expect("keySet lock poisoned");
+        guard.insert(key, value)
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.Get L1
+    fn get(&self, key: i64) -> Option<Arc<Table>> {
+        let guard = self.set.read().expect("keySet lock poisoned");
+        guard.get(&key).map(Arc::clone)
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.Clear L1
+    fn clear(&self) {
+        let mut guard = self.set.write().expect("keySet lock poisoned");
+        *guard = HashMap::new();
+    }
+}
+
+struct KeySetShard {
+    result_key_set: [KeySet; KEY_SET_CNT],
+}
+
+// go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go newKeySetShard L1
+fn new_key_set_shard() -> KeySetShard {
+    KeySetShard {
+        result_key_set: std::array::from_fn(|_| KeySet::new()),
+    }
+}
+
+impl KeySetShard {
+    // glue: safe positive shard index for i64 table IDs
+    fn shard_idx(key: i64) -> usize {
+        key.rem_euclid(KEY_SET_CNT as i64) as usize
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.Get L1
+    fn get(&self, key: i64) -> Option<Arc<Table>> {
+        self.result_key_set[Self::shard_idx(key)].get(key)
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.AddKeyValue L1
+    fn add_key_value(&self, key: i64, table: Arc<Table>) -> Option<Arc<Table>> {
+        self.result_key_set[Self::shard_idx(key)].add_key_value(key, table)
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.Remove L1
+    fn remove(&self, key: i64) -> i64 {
+        self.result_key_set[Self::shard_idx(key)].remove(key)
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.Keys L1
+    fn keys(&self) -> Vec<i64> {
+        let mut result = Vec::with_capacity(KEY_SET_CNT);
+        for shard in &self.result_key_set {
+            result.extend(shard.keys());
+        }
+        result
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.Len L1
+    fn len(&self) -> usize {
+        let mut result = 0usize;
+        for shard in &self.result_key_set {
+            result += shard.len();
+        }
+        result
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.Clear L1
+    fn clear(&self) {
+        for shard in &self.result_key_set {
+            shard.clear();
+        }
+    }
+}
+
+/// Metrics snapshot mirroring Go `ristretto.Metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LfuMetrics {
+    pub hits: u64,
+    pub misses: u64,
+    pub keys_added: u64,
+    pub keys_updated: u64,
+    pub keys_evicted: u64,
+    pub cost_added: u64,
+    pub cost_evicted: u64,
+    pub sets_rejected: u64,
+}
+
+struct PrimaryEntry {
+    value: Arc<Table>,
+    cost: i64,
+    freq: u64,
+    last_touch: u64,
+}
+
+struct PrimaryCache {
+    max_cost: i64,
+    current_cost: i64,
+    clock: u64,
+    entries: HashMap<i64, PrimaryEntry>,
+    hits: u64,
+    misses: u64,
+    keys_added: u64,
+    keys_updated: u64,
+    keys_evicted: u64,
+    cost_added: u64,
+    cost_evicted: u64,
+    sets_rejected: u64,
+}
+
+struct LfuItem {
+    key: i64,
+    value: Option<Arc<Table>>,
+}
+
+/// LFU is a capacity-bounded LFU cache paired with a 256-shard secondary `KeySetShard`
+/// holding evicted table skeletons (N13 immutable `Arc<Table>` snapshots).
+pub struct Lfu {
+    primary: Mutex<PrimaryCache>, // N13-allow: primary LFU cache lock; stored values are immutable Arc<Table>
+    result_key_set: KeySetShard,
+    cost: AtomicI64,    // N13-allow: tracked total memory cost counter
+    closed: AtomicBool, // N13-allow: cache lifecycle closed flag
+    close_once: Once,   // N13-allow: idempotent Close guard
+    #[allow(dead_code)]
+    touch_seq: AtomicU64, // N13-allow: monotonic access sequence counter
+}
+
+/// NewLFU creates a new LFU cache.
+// go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go NewLFU L2 (pure-Rust synchronous LFU primary cache replacing dgraph-io/ristretto; same capacity/eviction/DropEvicted semantics without async admission lag)
+pub fn new_lfu(total_mem_cost: i64) -> Result<Arc<Lfu>, Error> {
+    let mut cost = adjust_mem_cost(total_mem_cost)?;
+    if cfg!(test) && total_mem_cost == 0 {
+        // In test, we set the cost to 5MB to avoid using too much memory.
+        cost = 5_000_000;
+    }
+    metrics::set_capacity(cost as f64);
+    let primary = PrimaryCache {
+        max_cost: cost,
+        current_cost: 0,
+        clock: 0,
+        entries: HashMap::new(),
+        hits: 0,
+        misses: 0,
+        keys_added: 0,
+        keys_updated: 0,
+        keys_evicted: 0,
+        cost_added: 0,
+        cost_evicted: 0,
+        sets_rejected: 0,
+    };
+    Ok(Arc::new(Lfu {
+        primary: Mutex::new(primary), // N13-allow: primary LFU cache lock constructor
+        result_key_set: new_key_set_shard(),
+        cost: AtomicI64::new(0), // N13-allow: tracked cost atomic constructor
+        closed: AtomicBool::new(false), // N13-allow: closed atomic constructor
+        close_once: Once::new(), // N13-allow: Once constructor
+        touch_seq: AtomicU64::new(0), // N13-allow: sequence atomic constructor
+    }))
+}
+
+/// adjustMemCost adjusts the memory cost according to the total memory cost.
+/// When the total memory cost is 0, the memory cost is set to 20% of the total memory.
+// go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go adjustMemCost L1
+pub fn adjust_mem_cost(total_mem_cost: i64) -> Result<i64, Error> {
+    if total_mem_cost == 0 {
+        let mem_total = tidb_memory::meminfo::mem_total()?;
+        return Ok(((mem_total / 100) * 20) as i64);
+    }
+    Ok(total_mem_cost)
+}
+
+impl Lfu {
+    // glue: select and remove lowest-frequency (tie-broken by oldest touch) entries until primary_cost <= max_cost
+    fn evict_over_capacity(&self, protect_key: Option<i64>) -> Vec<LfuItem> {
+        let mut evicted = Vec::new();
+        let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+        while guard.current_cost > guard.max_cost {
+            let victim = guard
+                .entries
+                .iter()
+                .filter(|&(&k, _)| Some(k) != protect_key)
+                .min_by_key(|&(&k, e)| (e.freq, e.last_touch, k))
+                .map(|(&k, _)| k);
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(entry) = guard.entries.remove(&victim_key) {
+                guard.current_cost -= entry.cost;
+                guard.keys_evicted += 1;
+                guard.cost_evicted += entry.cost.max(0) as u64;
+                evicted.push(LfuItem {
+                    key: victim_key,
+                    value: Some(entry.value),
+                });
+            }
+        }
+        evicted
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.onReject L1
+    fn on_reject(&self, item: LfuItem) {
+        if let Err((payload, bt)) = catch_unwind_capture(AssertUnwindSafe(|| {
+            self.drop_memory(&item);
+            metrics::inc_reject();
+        })) {
+            let err_val = panic_payload_log_value(payload.as_ref());
+            let stack_str = bt.unwrap_or_default();
+            tidb_base::log_warn!(
+                "panic in onReject",
+                "error" => err_val,
+                "stack" => stack_str.as_str()
+            );
+        }
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.onEvict L1
+    fn on_evict(&self, item: LfuItem) {
+        if let Err((payload, bt)) = catch_unwind_capture(AssertUnwindSafe(|| {
+            self.drop_memory(&item);
+            metrics::inc_evict();
+        })) {
+            let err_val = panic_payload_log_value(payload.as_ref());
+            let stack_str = bt.unwrap_or_default();
+            tidb_base::log_warn!(
+                "panic in onEvict",
+                "error" => err_val,
+                "stack" => stack_str.as_str()
+            );
+        }
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.dropMemory L1
+    fn drop_memory(&self, item: &LfuItem) {
+        let Some(ref val) = item.value else {
+            // Sometimes the same key may be passed to onEvict/onExit twice,
+            // and in the second invocation the value is empty.
+            return;
+        };
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        // N13: copy before mutating; concurrent readers holding `val` see an untouched snapshot.
+        let mut table = val.copy();
+        table.drop_evicted();
+        let after = table.memory_usage().total_tracking_mem_usage();
+        self.result_key_set.add_key_value(item.key, Arc::new(table));
+        // Add `after` here because `before` is subtracted in `on_exit`; net delta is `after - before`.
+        self.add_cost(after);
+        self.trigger_evict_inner();
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.triggerEvict L2 (synchronous eviction of lowest-frequency primary entries instead of ristretto fake-key injection)
+    fn trigger_evict_inner(&self) {
+        let max_cost = self
+            .primary
+            .lock()
+            .expect("LFU primary lock poisoned")
+            .max_cost;
+        if self.cost() > max_cost {
+            let evicted = self.evict_over_capacity(None);
+            for item in evicted {
+                let val = item.value.as_ref().map(Arc::clone);
+                self.on_evict(item);
+                self.on_exit(val);
+            }
+        }
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.onExit L1
+    fn on_exit(&self, val: Option<Arc<Table>>) {
+        if let Err((payload, bt)) = catch_unwind_capture(AssertUnwindSafe(|| {
+            let Some(tbl) = val else {
+                return;
+            };
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            // Subtract the memory usage of the table from the total memory usage.
+            self.add_cost(-tbl.memory_usage().total_tracking_mem_usage());
+            self.trigger_evict_inner();
+        })) {
+            let err_val = panic_payload_log_value(payload.as_ref());
+            let stack_str = bt.unwrap_or_default();
+            tidb_base::log_warn!(
+                "panic in onExit",
+                "error" => err_val,
+                "stack" => stack_str.as_str()
+            );
+        }
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.metrics L2 (returns pure-Rust LfuMetrics snapshot instead of ristretto.Metrics)
+    pub fn metrics(&self) -> LfuMetrics {
+        let guard = self.primary.lock().expect("LFU primary lock poisoned");
+        LfuMetrics {
+            hits: guard.hits,
+            misses: guard.misses,
+            keys_added: guard.keys_added,
+            keys_updated: guard.keys_updated,
+            keys_evicted: guard.keys_evicted,
+            cost_added: guard.cost_added,
+            cost_evicted: guard.cost_evicted,
+            sets_rejected: guard.sets_rejected,
+        }
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Clear L1
+    pub fn clear(&self) {
+        {
+            let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+            guard.entries.clear();
+            guard.current_cost = 0;
+        }
+        self.result_key_set.clear();
+        self.cost.store(0, Ordering::SeqCst);
+        metrics::set_cost(0.0);
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.addCost L1
+    fn add_cost(&self, v: i64) {
+        let newv = self.cost.fetch_add(v, Ordering::SeqCst) + v;
+        metrics::set_cost(newv as f64);
+    }
+}
+
+impl StatsCacheInner for Lfu {
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Get L1
+    fn get(&self, tid: i64) -> Option<Arc<Table>> {
+        let primary_hit = {
+            let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+            guard.clock = guard.clock.wrapping_add(1);
+            let now = guard.clock;
+            if let Some(entry) = guard.entries.get_mut(&tid) {
+                entry.freq = entry.freq.saturating_add(1);
+                entry.last_touch = now;
+                let v = Arc::clone(&entry.value);
+                guard.hits += 1;
+                Some(v)
+            } else {
+                guard.misses += 1;
+                None
+            }
+        };
+        if primary_hit.is_some() {
+            return primary_hit;
+        }
+        self.result_key_set.get(tid)
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Put L2 (synchronous primary admission & eviction preserving Go resultKeySet + DropEvicted semantics)
+    fn put(&self, tbl_id: i64, tbl: Arc<Table>) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let cost = tbl.memory_usage().total_tracking_mem_usage();
+        let prev_in_key_set = self.result_key_set.add_key_value(tbl_id, Arc::clone(&tbl));
+        self.add_cost(cost);
+
+        let mut replaced_old: Option<Arc<Table>> = None;
+        let mut rejected_item: Option<LfuItem> = None;
+
+        {
+            let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+            guard.clock = guard.clock.wrapping_add(1);
+            let now = guard.clock;
+
+            if cost > guard.max_cost {
+                // Too large to fit in primary cache: evict old entry if present and reject new item
+                // so `onReject` calls `dropMemory` (copy + DropEvicted) into `resultKeySet`.
+                if let Some(old) = guard.entries.remove(&tbl_id) {
+                    guard.current_cost -= old.cost;
+                    replaced_old = Some(old.value);
+                }
+                guard.sets_rejected += 1;
+                rejected_item = Some(LfuItem {
+                    key: tbl_id,
+                    value: Some(tbl),
+                });
+            } else if let Some(existing) = guard.entries.get_mut(&tbl_id) {
+                let old_cost = existing.cost;
+                let old_val = std::mem::replace(&mut existing.value, tbl);
+                existing.cost = cost;
+                existing.freq = existing.freq.saturating_add(1);
+                existing.last_touch = now;
+                guard.current_cost += cost - old_cost;
+                guard.keys_updated += 1;
+                replaced_old = Some(old_val);
+            } else {
+                guard.entries.insert(
+                    tbl_id,
+                    PrimaryEntry {
+                        value: tbl,
+                        cost,
+                        freq: 1,
+                        last_touch: now,
+                    },
+                );
+                guard.current_cost += cost;
+                guard.keys_added += 1;
+                guard.cost_added += cost.max(0) as u64;
+            }
+        }
+
+        if let Some(old) = replaced_old {
+            self.on_exit(Some(old));
+        } else if let Some(prev_skeleton) = prev_in_key_set {
+            // Subtract skeleton cost previously tracked in `resultKeySet` when re-inserting
+            // a table that had been evicted or rejected from `primary`.
+            self.add_cost(-prev_skeleton.memory_usage().total_tracking_mem_usage());
+        }
+
+        if let Some(item) = rejected_item {
+            let val = item.value.as_ref().map(Arc::clone);
+            self.on_reject(item);
+            self.on_exit(val);
+            return true;
+        }
+
+        let evicted = self.evict_over_capacity(Some(tbl_id));
+        for item in evicted {
+            let val = item.value.as_ref().map(Arc::clone);
+            self.on_evict(item);
+            self.on_exit(val);
+        }
+        true
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Del L1
+    fn del(&self, tbl_id: i64) {
+        let removed_primary = {
+            let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+            guard.entries.remove(&tbl_id).map(|e| {
+                guard.current_cost -= e.cost;
+                e.value
+            })
+        };
+        let removed_key_set_cost = self.result_key_set.remove(tbl_id);
+        if let Some(old) = removed_primary {
+            self.on_exit(Some(old));
+        } else if removed_key_set_cost != 0 {
+            // Also subtract skeleton cost tracked in resultKeySet when already evicted from primary.
+            self.add_cost(-removed_key_set_cost);
+        }
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Cost L1
+    fn cost(&self) -> i64 {
+        self.cost.load(Ordering::SeqCst)
+    }
+
+    // glue: StatsCacheInner.Keys (implemented via resultKeySet.Keys)
+    fn keys(&self) -> Vec<i64> {
+        self.result_key_set.keys()
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Values L1
+    fn values(&self) -> Vec<Arc<Table>> {
+        let keys = self.result_key_set.keys();
+        let mut result = Vec::with_capacity(keys.len().max(16));
+        for k in keys {
+            if let Some(value) = self.result_key_set.get(k) {
+                result.push(value);
+            }
+        }
+        result
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Len L1
+    fn len(&self) -> usize {
+        self.result_key_set.len()
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Copy L2 (LFU is in-place; returns a shared handle copy)
+    fn copy_inner(&self) -> Arc<dyn StatsCacheInner> {
+        // LFU is never used in COW mode; if called, return a fresh snapshot of current entries.
+        let max_cost = self
+            .primary
+            .lock()
+            .expect("LFU primary lock poisoned")
+            .max_cost;
+        let cloned = new_lfu(max_cost).expect("copy_inner new_lfu");
+        for tbl in self.values() {
+            cloned.put(tbl.physical_id, tbl);
+        }
+        cloned
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.SetCapacity L1
+    fn set_capacity(&self, max_cost: i64) {
+        let cost = match adjust_mem_cost(max_cost) {
+            Ok(c) => c,
+            Err(err) => {
+                tidb_base::log_warn!("adjustMemCost failed", "error" => &err);
+                return;
+            }
+        };
+        {
+            let mut guard = self.primary.lock().expect("LFU primary lock poisoned");
+            guard.max_cost = cost;
+        }
+        self.trigger_evict_inner();
+        metrics::set_capacity(cost as f64);
+        metrics::set_cost(self.cost() as f64);
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.WaitForAsyncUpdates L2 (writes are applied synchronously, no async buffer to drain)
+    fn wait_for_async_updates(&self) {}
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Close L1
+    fn close(&self) {
+        self.close_once.call_once(|| {
+            self.closed.store(true, Ordering::SeqCst);
+            self.clear();
+        });
+    }
+
+    // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.TriggerEvict L1
+    fn trigger_evict(&self) {
+        self.trigger_evict_inner();
+    }
+}
