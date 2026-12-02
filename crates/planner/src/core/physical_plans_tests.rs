@@ -1997,13 +1997,35 @@ fn physical_agg_init_clone_memory_and_boundaries() {
         .expect("stream agg CloneForPlanCache");
     assert_eq!(sa_pc_plan.kind(), PhysicalKind::StreamAgg);
 
-    // 4c. clone_aggregation (plan_clone_utils.go)
-    let orig_la = crate::logicalop::LogicalAggregation::init(
+    // 4c. clone_aggregation (plan_clone_utils.go): preserves initialized OutputNames even when
+    // single child has distinct OutputNames, and resets BaseLogicalPlan.max_one_row to false.
+    let mut child_dual = crate::logicalop::LogicalTableDual::init(&ctx, 0);
+    child_dual
+        .sp
+        .set_output_names(vec![Arc::new(tidb_types::field_name::FieldName {
+            col_name: tidb_parser::model::CIStr::new("child_col"),
+            ..Default::default()
+        })]);
+    let child_dual_id = ctx.arena.alloc(Box::new(child_dual));
+
+    let mut orig_la = crate::logicalop::LogicalAggregation::init(
         ha.agg_funcs.clone(),
         ha.group_by_items.clone(),
         &mut ctx,
         0,
     );
+    orig_la.base.children = vec![child_dual_id];
+    orig_la.base.max_one_row = true;
+    orig_la.sp.set_output_names(vec![
+        Arc::new(tidb_types::field_name::FieldName {
+            col_name: tidb_parser::model::CIStr::new("agg_sum"),
+            ..Default::default()
+        }),
+        Arc::new(tidb_types::field_name::FieldName {
+            col_name: tidb_parser::model::CIStr::new("agg_cnt"),
+            ..Default::default()
+        }),
+    ]);
     let orig_la_id = ctx.arena.alloc(Box::new(orig_la));
     let orig_plan_id = ctx.arena.get(orig_la_id).id();
     let cloned_la_id =
@@ -2017,6 +2039,20 @@ fn physical_agg_init_clone_memory_and_boundaries() {
         .unwrap();
     assert_eq!(cloned_la.agg_funcs.len(), 2);
     assert_eq!(cloned_la.group_by_items.len(), 1);
+    assert!(
+        !cloned_la.base.max_one_row,
+        "Go NewBaseLogicalPlan resets max_one_row to false"
+    );
+    let cloned_names: Vec<&str> = cloned_la
+        .output_names(&ctx.arena)
+        .iter()
+        .map(|n| n.col_name.l.as_str())
+        .collect();
+    assert_eq!(
+        cloned_names,
+        vec!["agg_sum", "agg_cnt"],
+        "clone_aggregation must preserve agg OutputNames instead of propagating child OutputNames"
+    );
 
     // 5. PhysicalHashAgg.Attach2Task on MppTask hits DEF.MPP boundary
     let ha_ref: PhysicalPlanRef = Arc::new(ha);

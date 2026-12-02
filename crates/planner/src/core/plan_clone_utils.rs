@@ -33,8 +33,8 @@ pub fn clone_aggregation(
     let (
         tp,
         offset,
-        max_one_row,
         schema,
+        output_names,
         agg_funcs,
         group_by_items,
         prefer_agg_type,
@@ -47,8 +47,8 @@ pub fn clone_aggregation(
         (
             agg.tp(),
             agg.query_block_offset(),
-            agg.base.max_one_row,
             agg.schema(&ctx.arena).clone_schema(),
+            agg.sp.output_names_opt().cloned(),
             agg.agg_funcs.clone(),
             agg.group_by_items.clone(),
             agg.prefer_agg_type,
@@ -59,12 +59,17 @@ pub fn clone_aggregation(
         )
     };
 
+    // Match Go `clone.BaseLogicalPlan = logicalop.NewBaseLogicalPlan(...)` (leaves max_one_row = false)
+    // and preserve initialized `LogicalSchemaProducer.names` copied by Go `clone := *agg`.
     let mut base = new_base_logical_plan(ctx, tp, offset);
-    base.max_one_row = max_one_row;
     base.children = children;
+    let mut sp = LogicalSchemaProducer::new(Some(schema));
+    if let Some(names) = output_names {
+        sp.set_output_names(names);
+    }
     let clone = LogicalAggregation {
         base,
-        sp: LogicalSchemaProducer::new(Some(schema)),
+        sp,
         agg_funcs,
         group_by_items,
         prefer_agg_type,

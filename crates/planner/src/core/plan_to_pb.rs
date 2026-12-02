@@ -1,8 +1,8 @@
 //! go-file: pkg/planner/core/plan_to_pb.go
 //!
-//! `ToPB` of the operators of the first vertical slice that run in the coprocessor (block
-//! D10.9): the pushed-down part of a table reader becomes a list (TiKV) or a tree (TiFlash)
-//! of `tipb.Executor`s, the DAG request the table reader executor sends.
+//! `ToPB` of the operators of the ported vertical slices (VS1 + VS2 physical aggregation) that
+//! run in the coprocessor (block D10.9): the pushed-down part of a table reader becomes a list
+//! (TiKV) or a tree (TiFlash) of `tipb.Executor`s, the DAG request the table reader executor sends.
 //!
 //! - The protobuf encoding must equal Go's byte for byte. gogoproto marshals the
 //!   non-nullable proto2 fields of `tipb.Executor` (`tp`, `fine_grained_shuffle_stream_count`,

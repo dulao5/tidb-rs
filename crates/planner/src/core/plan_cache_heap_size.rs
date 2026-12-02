@@ -365,7 +365,8 @@ impl HeapSizer {
                 self.bytes += size_of::<FieldType>() as i64 + ARC_HEADER;
                 self.field_type_heap(&f.base.ret_tp);
             }
-            self.bytes += std::mem::size_of_val(f.order_by_items.as_slice()) as i64;
+            self.bytes += (f.order_by_items.capacity()
+                * size_of::<tidb_expression::byitem::ByItems>()) as i64;
             for item in &f.order_by_items {
                 self.expr(&item.expr);
             }

@@ -75,6 +75,12 @@ impl LogicalSchemaProducer {
         self.names.get().unwrap_or(&EMPTY)
     }
 
+    /// The output names if already initialized, without triggering lazy single-child propagation.
+    // glue: N1
+    pub fn output_names_opt(&self) -> Option<&NameSlice> {
+        self.names.get()
+    }
+
     /// SetOutputNames sets the output names for the plan.
     // go: LogicalSchemaProducer.SetOutputNames L1
     pub fn set_output_names(&mut self, names: NameSlice) {
