@@ -52,11 +52,16 @@ use crate::core::rule::logical_rules::{
     FlagCollectPredicateColumnsPoint, FlagJoinReOrder, FlagPartitionProcessor, FlagPruneColumns,
     FlagPruneColumnsAgain, FlagStabilizeResults, FlagSyncWaitStatsLoadPoint,
 };
+use crate::core::rule::rule_build_key_info::BuildKeySolver;
 use crate::core::rule::rule_constant_propagation::ConstantPropagationSolver;
+use crate::core::rule_aggregation_elimination::AggregationEliminator;
+use crate::core::rule_aggregation_push_down::AggregationPushDownSolver;
+use crate::core::rule_aggregation_skew_rewrite::SkewDistinctAggRewriter;
 use crate::core::rule_column_pruning::ColumnPruner;
 use crate::core::rule_derive_topn_from_window::DeriveTopNFromWindow;
 use crate::core::rule_eliminate_projection::{ProjectionEliminator, eliminate_physical_projection};
 use crate::core::rule_inject_extra_projection::inject_extra_projection;
+use crate::core::rule_max_min_eliminate::MaxMinEliminator;
 use crate::core::rule_predicate_push_down::PPDSolver;
 use crate::core::rule_predicate_simplification::PredicateSimplification;
 use crate::core::rule_result_reorder::ResultReorder;
@@ -110,12 +115,6 @@ const GC_SUBSTITUTER: UnportedRule = UnportedRule {
     name: "generate_column_substitute",
     block: "D09.13",
 };
-// glue: blocked-by:D09.13 (BuildKeySolver.Optimize: the key-info rule: the BuildKeyInfo methods of DataSource / LogicalSelection; only aggregations, DISTINCT and subqueries set its flag)
-// glue: blocked-by:D09.13 (BuildKeySolver.Name: the key-info rule)
-const BUILD_KEY_SOLVER: UnportedRule = UnportedRule {
-    name: "build_keys",
-    block: "D09.13",
-};
 // glue: blocked-by:D09.6 (DecorrelateSolver.Optimize: subqueries)
 // glue: blocked-by:D09.6 (DecorrelateSolver.Name: subqueries)
 const DECORRELATE_SOLVER: UnportedRule = UnportedRule {
@@ -128,24 +127,6 @@ const SEMI_JOIN_REWRITER: UnportedRule = UnportedRule {
     name: "semi_join_rewrite",
     block: "D09.6",
 };
-// glue: blocked-by:D09.9 (AggregationEliminator.Optimize: aggregation rules)
-// glue: blocked-by:D09.9 (AggregationEliminator.Name: aggregation rules)
-const AGGREGATION_ELIMINATOR: UnportedRule = UnportedRule {
-    name: "aggregation_eliminate",
-    block: "D09.9",
-};
-// glue: blocked-by:D09.9 (SkewDistinctAggRewriter.Optimize: aggregation rules)
-// glue: blocked-by:D09.9 (SkewDistinctAggRewriter.Name: aggregation rules)
-const SKEW_DISTINCT_AGG_REWRITER: UnportedRule = UnportedRule {
-    name: "skew_distinct_agg_rewrite",
-    block: "D09.9",
-};
-// glue: blocked-by:D09.9 (MaxMinEliminator.Optimize: aggregation rules)
-// glue: blocked-by:D09.9 (MaxMinEliminator.Name: aggregation rules)
-const MAX_MIN_ELIMINATOR: UnportedRule = UnportedRule {
-    name: "max_min_eliminate",
-    block: "D09.9",
-};
 // glue: blocked-by:D09.8 (ConvertOuterToInnerJoin.Optimize: the outer-to-inner join rule of predicate push down)
 // glue: blocked-by:D09.8 (ConvertOuterToInnerJoin.Name: the outer-to-inner join rule of predicate push down)
 const CONVERT_OUTER_TO_INNER_JOIN: UnportedRule = UnportedRule {
@@ -157,12 +138,6 @@ const CONVERT_OUTER_TO_INNER_JOIN: UnportedRule = UnportedRule {
 const OUTER_JOIN_ELIMINATOR: UnportedRule = UnportedRule {
     name: "outer_join_eliminate",
     block: "D09.10",
-};
-// glue: blocked-by:D09.9 (AggregationPushDownSolver.Optimize: aggregation rules)
-// glue: blocked-by:D09.9 (AggregationPushDownSolver.Name: aggregation rules)
-const AGGREGATION_PUSH_DOWN_SOLVER: UnportedRule = UnportedRule {
-    name: "aggregation_push_down",
-    block: "D09.9",
 };
 // glue: blocked-by:D09.10 (JoinReOrderSolver.Optimize: join reorder)
 // glue: blocked-by:D09.10 (JoinReOrderSolver.Name: join reorder)
@@ -280,20 +255,20 @@ pub fn opt_rule_list() -> [&'static dyn LogicalOptRule; 26] {
         &GC_SUBSTITUTER,
         &ColumnPruner,
         &ResultReorder,
-        &BUILD_KEY_SOLVER,
+        &BuildKeySolver,
         &DECORRELATE_SOLVER,
         &SEMI_JOIN_REWRITER,
-        &AGGREGATION_ELIMINATOR,
-        &SKEW_DISTINCT_AGG_REWRITER,
+        &AggregationEliminator,
+        &SkewDistinctAggRewriter,
         &ProjectionEliminator,
-        &MAX_MIN_ELIMINATOR,
+        &MaxMinEliminator,
         &ConstantPropagationSolver,
         &CONVERT_OUTER_TO_INNER_JOIN,
         &PPDSolver,
         &OUTER_JOIN_ELIMINATOR,
         &PartitionProcessorBoundary,
         &COLLECT_PREDICATE_COLUMNS_POINT,
-        &AGGREGATION_PUSH_DOWN_SOLVER,
+        &AggregationPushDownSolver,
         &DeriveTopNFromWindow,
         &PredicateSimplification,
         &PushDownTopNOptimizer,

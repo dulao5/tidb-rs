@@ -895,6 +895,12 @@ impl LogicalJoin {
 impl LogicalPlan for LogicalJoin {
     crate::logical_plan_boilerplate!(Join, producer);
 
+    // glue: dispatch to LogicalJoin::build_key_info
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
+        LogicalJoin::build_key_info(self, &mut ctx.arena);
+        Ok(())
+    }
+
     /// ExplainInfo implements Plan interface.
     // glue: stub of LogicalJoin.ExplainInfo, blocked-by:D10.9 (expression.SortedExplainExpressionList and the %v of the equal conditions)
     fn explain_info(&self, _ctx: &PlanCtx<'_>) -> Result<String, Error> {

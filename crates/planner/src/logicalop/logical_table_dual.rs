@@ -59,6 +59,12 @@ pub fn table_dual_hash_code_boundary() -> Error {
 impl LogicalPlan for LogicalTableDual {
     crate::logical_plan_boilerplate!(TableDual, producer);
 
+    // glue: dispatch to LogicalTableDual::build_key_info
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
+        LogicalTableDual::build_key_info(self, &ctx.arena);
+        Ok(())
+    }
+
     /// DeriveStats implements base.LogicalPlan.<11th> interface.
     // go: LogicalTableDual.DeriveStats L1 [M-PLAN]
     fn derive_stats(

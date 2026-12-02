@@ -58,7 +58,6 @@ impl LogicalSelection {
 }
 
 // glue: stub of LogicalSelection.HashCode, blocked-by:D14.2 (plancodec.TypeStringToPhysicalID, util/plancodec)
-// glue: stub of LogicalSelection.BuildKeyInfo, blocked-by:D09.13 (rule/util CheckMaxOneRowCond comes with the key-info rule, VS1-24)
 // glue: stub of LogicalSelection.ExtractFD, blocked-by:D09.14 (pkg/planner/funcdep is not ported)
 /// The boundary of the stubbed `LogicalSelection` functions above.
 pub fn selection_boundary(block: &str, what: &str) -> Error {
@@ -67,6 +66,41 @@ pub fn selection_boundary(block: &str, what: &str) -> Error {
 
 impl LogicalPlan for LogicalSelection {
     crate::logical_plan_boilerplate!(Selection);
+
+    /// BuildKeyInfo implements base.LogicalPlan.<4th> interface.
+    // go: LogicalSelection.BuildKeyInfo L1 [M-PLAN]
+    fn build_key_info(&mut self, ctx: &mut PlanCtx<'_>, _this: PlanId) -> Result<(), Error> {
+        crate::logicalop::base_logical_plan::build_key_info(self, &ctx.arena);
+        if self.base.max_one_row() {
+            return Ok(());
+        }
+        let child_schema = ctx.arena.get(self.children()[0]).schema(&ctx.arena);
+        let mut eq_cols = std::collections::HashSet::with_capacity(child_schema.columns.len());
+        for cond in &self.conditions {
+            if let tidb_expression::Expr::ScalarFunction(sf) = &**cond
+                && sf.func_name.l == tidb_parser::ast::funcs::EQ
+            {
+                let args = sf.get_args();
+                for (i, arg) in args.iter().enumerate() {
+                    if let tidb_expression::Expr::Column(col) = &**arg {
+                        let is_con = matches!(&*args[1 - i], tidb_expression::Expr::Constant(_));
+                        let is_cor_col =
+                            matches!(&*args[1 - i], tidb_expression::Expr::CorrelatedColumn(_));
+                        if is_con || is_cor_col {
+                            eq_cols.insert(col.unique_id);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let max_one = crate::core::rule::util::build_key_info_misc::check_max_one_row_cond(
+            &eq_cols,
+            child_schema,
+        );
+        self.base.set_max_one_row(max_one);
+        Ok(())
+    }
 
     /// DeriveStats implements base.LogicalPlan.<11th> interface.
     // go: LogicalSelection.DeriveStats L1

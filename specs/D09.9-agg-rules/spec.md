@@ -1,6 +1,6 @@
 # D09.9 聚合相关的逻辑优化规则（spec）
 
-状态：**已确认**（负责人 2026-11-24 在 Raft 上确认，§10 全部选 A，由 Maya 在 PR #340 转达；只有 spec，没有代码；issue #334）。块：D09.9（聚合相关规则：下推、消除、skew 改写、max/min 消除，ROADMAP P3），crate `tidb-planner`。相关：[D09.14 spec](../D09.14-logical-operators/spec.md)（逻辑算子与基本规则，写法照它）、[D09.13 spec](../D09.13-optimizer/spec.md)（优化器驱动与规则表）、[D10.2 spec](../D10.2-find-best-task/spec.md) §4 第 2 条（访问路径的指针共享）、[N1 计划表示](../exceptions/N1-plan-representation/spec.md)、[映射规则](../../docs/porting/mappings.md)；同批的 spec：聚合函数描述 D08.11（`specs/D08.11-aggregation/spec.md`，#333）、聚合执行器 D12.3（#335）、聚合函数实现 D12.4（#336）。
+状态：**第 1 部分已实现（VS2-01，28/50 函数，PR #638）**（负责人 2026-11-24 在 Raft 上确认，§10 全部选 A，由 Maya 在 PR #340 转达；第 2/3 部分 Join/UnionAll 留待后续切片；issue #334）。块：D09.9（聚合相关规则：下推、消除、skew 改写、max/min 消除，ROADMAP P3），crate `tidb-planner`。相关：[D09.14 spec](../D09.14-logical-operators/spec.md)（逻辑算子与基本规则，写法照它）、[D09.13 spec](../D09.13-optimizer/spec.md)（优化器驱动与规则表）、[D10.2 spec](../D10.2-find-best-task/spec.md) §4 第 2 条（访问路径的指针共享）、[N1 计划表示](../exceptions/N1-plan-representation/spec.md)、[映射规则](../../docs/porting/mappings.md)；同批的 spec：聚合函数描述 D08.11（`specs/D08.11-aggregation/spec.md`，#333）、聚合执行器 D12.3（#335）、聚合函数实现 D12.4（#336）。
 
 引用：TiDB `v8.5.8`（`8b857efa2`），路径相对于 `pkg/planner/core/`，另有说明的除外。
 
@@ -59,28 +59,28 @@ tracker `data/func_blocks.tsv` 中 block 为 D09.9 的函数共 50 个，全部�
 
 | 部分 | 函数数 | 内容 | 前置条件 |
 |---|--:|---|---|
-| 第 1 部分：单表 | 28 | 聚合消除（除 `CheckCanConvertAggToProj`）、skew 改写、max/min 消除（除用 join 连接的两个函数）、聚合下推的外壳和"合并投影"一支 | D09.4、D08.11 |
-| 第 2 部分：join | 17 | 聚合推过 join、旧聚合的二次消除检查、多个 max/min 用 join 连接 | 第 1 部分、D09.3 |
+| 第 1 部分：单表 + join 资格检查 | 37 | 聚合消除（含 `CheckCanConvertAggToProj`）、skew 改写、max/min 消除（除用 join 连接的两个函数）、聚合下推的外壳、"合并投影"一支以及 join 下推资格检查（`checkValidJoin`、`splitAggFuncsAndGbyCols` 及其纯辅助函数） | D09.4、D08.11 |
+| 第 2 部分：join 改写 | 8 | 聚合推过 join 的实际改写（`decompose` / `tryToPushDownAgg` / `makeNewAgg` 等）、多个 max/min 用 join 连接 | 第 1 部分、D09.3 |
 | 第 3 部分：UNION | 5 | 聚合推过 UNION ALL / 分区 UNION | 第 1 部分、D09.5、D10.1 的 `BuildFinalModeAggregation` |
 
 第 1 部分是 sysbench 聚合链（描述 → 规则 → 执行器 → 聚合函数）要的部分；`tidb_opt_agg_push_down` 默认 OFF，第 2 部分中 eager aggregation 那一支在默认设置下不会运行，但多个 max/min 的连接在默认设置下会运行（`select max(a), min(a) from t`）。
 
-### 3.1 第 1 部分（28 个）
+### 3.1 第 1 部分（37 个）
 
 | Go 函数 | 文件 | 说明 |
 |---|---|---|
 | `AggregationEliminator.Optimize`、`.Name` | elimination | 规则入口，后序遍历 |
-| `aggregationEliminateChecker.tryToEliminateAggregation` | elimination | GROUP BY 覆盖唯一键 → 投影；含 `GROUP_CONCAT` 时不消除（`:65`） |
+| `aggregationEliminateChecker.tryToEliminateAggregation` | elimination | GROUP BY 覆盖唯一键 → 投影；含 `GROUP_CONCAT` 时不消除（`:65`）；`oldAggEliminationCheck` 时调用 `CheckCanConvertAggToProj` |
 | `aggregationEliminateChecker.tryToEliminateDistinct` | elimination | 原地把 `HasDistinct` 改成 false（`:127`） |
-| `ConvertAggToProj`、`rewriteExpr`、`rewriteCount`、`rewriteBitFunc`、`wrapCastFunction` | elimination | 聚合函数换成表达式；`rewriteCount` / `rewriteBitFunc` 在建 `if` / `ifnull` 处是 `blocked-by:D08.9` |
+| `CheckCanConvertAggToProj`、`ConvertAggToProj`、`rewriteExpr`、`rewriteCount`、`rewriteBitFunc`、`wrapCastFunction` | elimination | 外连接旧聚合检查与聚合函数换成表达式；`rewriteCount` / `rewriteBitFunc` 在建 `if` / `ifnull` 处是 `blocked-by:D08.9` |
 | `appendAggregationEliminateTraceStep`、`appendDistinctEliminateTraceStep` | elimination | trace |
 | `SkewDistinctAggRewriter.Optimize`、`.Name`、`.rewriteSkewDistinctAgg`、`.isQualifiedAgg`、`appendSkewDistinctAggRewriteTraceStep` | skew | 整个文件；规则只在变量打开时运行 |
 | `MaxMinEliminator.Optimize`、`.Name`、`.eliminateMaxMin`、`.eliminateSingleMaxMin`、`.splitAggFuncAndCheckIndices`、`.checkColCanUseIndex`、`.cloneSubPlans`、`appendEliminateSingleMaxMinTrace` | max_min | 单个 max/min 完整移植；多个时拆分、检查索引都移植，最后调用 `composeAggsByInnerJoin` 处是 `blocked-by:D09.3`（第 2 部分解除） |
-| `AggregationPushDownSolver.Optimize`、`.Name`、`.aggPushDown`、`appendAggPushDownAcrossProjTraceStep` | push_down | `aggPushDown` 移植消除、合并投影、递归子节点；join 一支（`:495-559`）是 `blocked-by:D09.3`，UNION 两支（`:665-675`）是 `blocked-by:D09.5` |
+| `AggregationPushDownSolver.Optimize`、`.Name`、`.aggPushDown`、`.checkValidJoin`、`.isDecomposableWithJoin`、`.getAggFuncChildIdx`、`.collectAggFuncs`、`.collectGbyCols`、`.splitAggFuncsAndGbyCols`、`.addGbyCol`、`.checkAllArgsColumn`、`appendAggPushDownAcrossProjTraceStep` | push_down | `aggPushDown` 移植消除、合并投影、join 资格检查与递归子节点；仅在 `checkValidJoin && splitAggFuncsAndGbyCols` 为真时返回 `blocked-by:D09.3`（`:497-559` 实际改写），UNION 两支（`:665-675`）是 `blocked-by:D09.5` |
 
-### 3.2 第 2 部分（17 个）
+### 3.2 第 2 部分（8 个）
 
-`CheckCanConvertAggToProj`（elimination）；`AggregationPushDownSolver` 的 `checkValidJoin`、`isDecomposableWithJoin`、`getAggFuncChildIdx`、`collectAggFuncs`、`collectGbyCols`、`splitAggFuncsAndGbyCols`、`addGbyCol`、`decompose`、`tryToPushDownAgg`、`getDefaultValues`、`checkAnyCountAndSum`、`checkAllArgsColumn`、`makeNewAgg`，`appendAggPushDownAcrossJoinTraceStep`（push_down）；`MaxMinEliminator.composeAggsByInnerJoin`、`appendEliminateMultiMinMaxTraceStep`（max_min）。理由：都要用 `LogicalJoin`（D09.3）。`CheckCanConvertAggToProj` 只在 join 一支里调用（`rule_aggregation_push_down.go:529-535` 打开检查之后），并且要判断子节点是不是 join。
+`AggregationPushDownSolver` 的 `decompose`、`tryToPushDownAgg`、`getDefaultValues`、`checkAnyCountAndSum`、`makeNewAgg`，`appendAggPushDownAcrossJoinTraceStep`（push_down）；`MaxMinEliminator.composeAggsByInnerJoin`、`appendEliminateMultiMinMaxTraceStep`（max_min）。理由：需要改写并重建 `LogicalJoin` schema / `BuildKeyInfoPortal` / `BuildLogicalJoinSchema`（D09.3）。
 
 ### 3.3 第 3 部分（5 个）
 
@@ -156,8 +156,9 @@ tracker `data/func_blocks.tsv` 中 block 为 D09.9 的函数共 50 个，全部�
 | `rule_max_min_eliminate.go:162` | 新聚合与旧聚合共享同一个 `*AggFuncDesc`；随后 `PruneColumns` 可能原地改它的 `OrderByItems`（`operator/logicalop/logical_aggregation.go` 的 `PruneColumns`） | V0：max/min 没有 ORDER BY，且旧聚合要么被丢弃、要么（列裁剪出错时）保留但 Go 的修改无可见内容 | Rust 复制描述，不模拟 |
 | `rule_max_min_eliminate.go:123-137` | DataSource 浅拷贝，切片与路径的字段共享 | S（"Go 应该先复制"）：之后的规则对这些字段都是整体重新赋值，不改元素 | 值复制，见 §4.6 |
 | §4.3 第 1 条的三处 | 原地改聚合节点里的描述 | 依赖共享可见性（设计如此） | 通过 `&mut` 节点修改，第 2 部分用下标 |
+| `rule_aggregation_skew_rewrite.go:230-235` | `targetType := agg.Schema().Columns[index].GetStaticType()` 传给 `BuildCastFunction`，当 `sum(...)` 可空时原地 `DelFlag(NotNullFlag)`，该 `*FieldType` 被 `proj.Schema()` 与上层算子共享 | V1（实现时经 govec `aggrules` 发现）：上层 `Projection` 等节点对同一 `UniqueID` 的列和 schema 都会看到 `NotNullFlag` 被清除 | `SkewDistinctAggRewriter.optimize_inner` 记录被清标志的 `UniqueID`，回溯上层节点逐一清除（`// Go aliasing (M-FT)`） |
 
-结论：没有需要 `// Go aliasing (M-FT)` 模拟的位置。
+结论：除上述 `rule_aggregation_skew_rewrite.go:230-235` 的一处 V1 共享修改外，没有其他需要 `// Go aliasing (M-FT)` 模拟的位置。
 
 ## 7. 测试计划
 
@@ -202,7 +203,7 @@ tracker `data/func_blocks.tsv` 中 block 为 D09.9 的函数共 50 个，全部�
 
 下面两条是读代码发现的，还没有在 v8.5.8 上复现。实现第 1 / 2 部分时用 govec 生成器构造对应语句：能复现就在本仓库开英文 issue（标签 `upstream-pitfall`），写进本节和代码注释，照 Go 移植；复现不了就从本节删掉。
 
-1. **skew 改写对常量 DISTINCT 参数的断言**：`isQualifiedAgg` 允许参数是常量（`rule_aggregation_skew_rewrite.go:249-255`），而 DISTINCT 函数一支不检查就把参数断言成列（`:132`）。如果构建器保留了 `count(distinct 1)` 这样的参数，变量打开时 Go 会 panic（恢复成 1105）。Rust 在同一位置 panic，同样恢复成 1105；消息文本无法与 Go 运行时的 interface conversion 文本逐字相同，这一点到时一并登记。
+1. **skew 改写对常量 DISTINCT 参数的断言**（已复现，见 issue #637，`upstream-pitfall` + `go-bug-kept`）：`isQualifiedAgg` 允许参数是常量（`rule_aggregation_skew_rewrite.go:249-255`），而 DISTINCT 函数一支不检查就把参数断言成列（`:132`）。在 Go v8.5.8 上执行 `SELECT b, COUNT(DISTINCT 1) FROM t GROUP BY b`（`tidb_opt_skew_distinct_agg = ON`）会触发 panic：`interface conversion: expression.Expression is *expression.Constant, not *expression.Column`（恢复成 1105）。Rust 在同一位置 panic，同样恢复成 1105；消息文本无法与 Go 运行时的 interface conversion 文本逐字相同。
 2. **join 下推先改旧聚合、后放弃**：`tryToPushDownAgg` 先调用 `makeNewAgg`（其中 `decompose` 已经把旧聚合的函数改成最终模式、参数换成新聚合的列，`rule_aggregation_push_down.go:235-249`、`:274`），然后在外连接的空值侧取不到默认值时返回原来的子节点（`:286-291`），旧聚合的参数就指向了计划中不存在的列。按 `collectAggFuncs` 的限制（空值侧的参数都是列，`:118-125`），`EvalNullValueInOuterJoin` 总能得到常量，这一支看起来走不到，只有 `EvaluateExprWithNull` 出错时可能发生。
 
 ## 10. 需要负责人决定的点

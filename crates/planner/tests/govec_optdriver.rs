@@ -56,8 +56,8 @@ use tidb_planner::core::rule::util::build_key_info_misc::{
 };
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_planner::logicalop::{
-    DataSource, FrameBound, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort,
-    LogicalTableDual, LogicalTopN, LogicalWindow,
+    DataSource, FrameBound, LogicalAggregation, LogicalLimit, LogicalProjection, LogicalSelection,
+    LogicalSort, LogicalTableDual, LogicalTopN, LogicalWindow,
 };
 use tidb_planner::property::{PhysicalProperty, StatsInfo};
 use tidb_planner::util::fixcontrol;
@@ -87,14 +87,12 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D02.2", 2),
     // Time functions not ported yet (DATE_ADD / DATE_SUB for window RANGE INTERVAL bounds).
     ("D08.7", 2),
-    // Built-in function families not ported yet (IN, ANY_VALUE, user variables, ...).
-    ("D08.9", 61),
+    // Built-in function families not ported yet (IN, ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
+    ("D08.9", 63),
     // Virtual generated columns.
     ("D09.1", 2),
     // Partitioned tables (2 of them: Go's mock context panics in the partition pruning).
     ("D09.12", 4),
-    // BuildKeySolver in logicalOptimize (reached by aggregation / GROUP BY / DISTINCT queries).
-    ("D09.13", 103),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
@@ -409,6 +407,27 @@ fn dump(ctx: &PlanCtx<'_>, p: PlanId) -> Value {
             o.insert("by".into(), by_out(ectx, &x.by_items));
             o.insert("offset".into(), json!(x.offset));
             o.insert("count".into(), json!(x.count));
+        }
+        LogicalKind::Aggregation => {
+            let x = node.as_any().downcast_ref::<LogicalAggregation>().unwrap();
+            let aggs: Vec<Value> = x
+                .agg_funcs
+                .iter()
+                .map(|a| {
+                    json!([
+                        a.base.name,
+                        exprs_out(ectx, &a.base.args),
+                        a.has_distinct,
+                        a.mode as i32,
+                        by_out(ectx, &a.order_by_items),
+                        ft_out(&a.base.ret_tp),
+                    ])
+                })
+                .collect();
+            o.insert("aggs".into(), Value::Array(aggs));
+            o.insert("gby".into(), exprs_out(ectx, &x.group_by_items));
+            o.insert("prefer_agg_type".into(), json!(x.prefer_agg_type));
+            o.insert("prefer_agg_to_cop".into(), json!(x.prefer_agg_to_cop));
         }
         LogicalKind::Window => {
             let x = node.as_any().downcast_ref::<LogicalWindow>().unwrap();

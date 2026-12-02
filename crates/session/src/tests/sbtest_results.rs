@@ -798,10 +798,11 @@ fn index_reader_runs_on_new_stack_with_exact_rows_and_column_metadata() {
     assert_eq!(rows, texts(&[&["1", "70"], &["3", "50"], &["1", "40"]]));
 }
 
-/// `SUM(k)` over a range (sysbench's sum range) builds the logical aggregation (D09.4 part A)
-/// and falls back at logical optimization (`BuildKeySolver`, D09.13), before any executor
-/// opened, as a text query and as a prepared statement, also for a range of one point, which
-/// Go plans as a stream aggregation over a projection over a point get.
+/// `SUM(k)` over a range (sysbench's sum range) builds the logical aggregation (D09.4 part A),
+/// passes logical optimization (`BuildKeySolver` D09.13 and D09.9 Part 1), and falls back at
+/// physical aggregation enumeration (`LogicalAggregation.ExhaustPhysicalPlans`, D10.3), before
+/// any executor opens, as a text query and as a prepared statement, also for a range of one
+/// point, which Go plans as a stream aggregation over a projection over a point get.
 #[test]
 fn sum_range_falls_back_at_planning() {
     let _serial = PREPARED_COUNT.lock();
@@ -812,7 +813,7 @@ fn sum_range_falls_back_at_planning() {
     ] {
         let before = s.executed_stmts();
         let r = run_text(&mut s, sql);
-        assert_eq!(assert_falls_back(&s, sql, before, r), "D09.13");
+        assert_eq!(assert_falls_back(&s, sql, before, r), "D10.3");
     }
     let sql = "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN ? AND ?";
     let before = s.executed_stmts();
@@ -845,7 +846,7 @@ fn sum_range_falls_back_at_planning() {
             info.stmt_id,
             vec![new_int_datum(lo), new_int_datum(hi)],
         );
-        assert_eq!(assert_falls_back(&s, &what, before, r), "D09.13");
+        assert_eq!(assert_falls_back(&s, &what, before, r), "D10.3");
     }
     s.drop_prepared_stmt(info.stmt_id).unwrap();
     s.clean_closed_prepared_stmts();
@@ -892,7 +893,8 @@ fn sum_range_falls_back_at_planning() {
 /// statements whose SELECT alias is rewritten inside HAVING/GROUP BY. On Go v8.5.8,
 /// `SELECT k+1 AS x FROM sbtest1 GROUP BY k+1 HAVING SUM(x) > 0` fails with ERROR 1055
 /// starting on the second EXECUTE due to in-place AST mutation. In tidb-rs, both EXECUTEs
-/// pass D09.4 aggregation building cleanly and stop at D09.13 (BuildKeySolver).
+/// pass D09.4 aggregation building and logical optimization cleanly, stopping at D10.3
+/// (physical aggregation enumeration).
 #[test]
 fn prepared_repeated_execute_having_and_group_by_alias_through_session() {
     let _serial = PREPARED_COUNT.lock();
@@ -910,7 +912,7 @@ fn prepared_repeated_execute_having_and_group_by_alias_through_session() {
             let r = run_prepared(&mut s, info.stmt_id, vec![]);
             assert_eq!(
                 assert_falls_back(&s, &format!("{sql} (EXECUTE #{run})"), before, r),
-                "D09.13",
+                "D10.3",
                 "EXECUTE #{run} must pass D09.4 without ERROR 1055 for {sql}"
             );
         }
@@ -1042,28 +1044,42 @@ fn window_prepare_metadata_and_repeated_execute_through_session() {
     s.clean_closed_prepared_stmts();
 }
 
-/// The stream aggregation executor (the aggregation executors D12.3, part A) and logical
-/// aggregation builder (D09.4, part A) are ported, but no aggregate reaches the executor yet:
-/// `BuildKeySolver` (D09.13), aggregation optimization rules (D09.9), and physical aggregation
-/// plans / enumeration (D10.1 / D10.3) are not ported yet, so every statement with an
-/// aggregate, a GROUP BY or a DISTINCT falls back at logical optimization (`BuildKeySolver`,
-/// D09.13), before any executor opened; also the shapes Go plans as a stream aggregation (an
-/// aggregate over a point get or a range of the clustered index). The stop of each statement
-/// is pinned, so the first statement that reaches the next stage fails here and gets updated.
+/// The stream aggregation executor (D12.3 part A), logical aggregation builder (D09.4 part A),
+/// `BuildKeySolver` (D09.13), and D09.9 Part 1 aggregation rules are ported, while physical
+/// aggregation enumeration (D10.3) and control-flow builtins (`IF`, D08.9) are not ported yet.
+/// The stop of each statement is pinned, so the first statement that reaches the next stage
+/// fails here and gets updated.
 #[test]
 fn aggregates_fall_back_at_planning() {
     let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
-    for sql in [
-        "SELECT COUNT(*) FROM sbtest1 WHERE id = 1",
-        "SELECT MAX(k), MIN(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
-        "SELECT COUNT(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
-        "SELECT id, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY id",
-        "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 10 ORDER BY c",
+    for (sql, expected_block) in [
+        ("SELECT COUNT(*) FROM sbtest1 WHERE id = 1", "D10.3"),
+        (
+            "SELECT MAX(k), MIN(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
+            "D10.3",
+        ),
+        (
+            "SELECT COUNT(k) FROM sbtest1 WHERE id BETWEEN 1 AND 10",
+            "D10.3",
+        ),
+        // GROUP BY PK eliminates the agg via rewriteCount -> ast.If (D08.9).
+        (
+            "SELECT id, COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 10 GROUP BY id",
+            "D08.9",
+        ),
+        (
+            "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 10 ORDER BY c",
+            "D10.3",
+        ),
     ] {
         let before = s.executed_stmts();
         let r = run_text(&mut s, sql);
-        assert_eq!(assert_falls_back(&s, sql, before, r), "D09.13", "{sql}");
+        assert_eq!(
+            assert_falls_back(&s, sql, before, r),
+            expected_block,
+            "{sql}"
+        );
     }
 }
 
