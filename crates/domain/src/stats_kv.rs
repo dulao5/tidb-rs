@@ -290,6 +290,17 @@ impl StatsReadSnapshot for DomainStatsReadSnapshot {
             && handle_cols.len() == 1
             && handle_cols[0] == schema.table_id.id;
 
+        let sorted_table_ids: Option<std::borrow::Cow<'_, [i64]>> = table_ids.map(|ids| {
+            if ids.is_sorted() {
+                std::borrow::Cow::Borrowed(ids)
+            } else {
+                let mut v = ids.to_vec();
+                v.sort_unstable();
+                std::borrow::Cow::Owned(v)
+            }
+        });
+        let table_ids_ref = sorted_table_ids.as_deref();
+
         let mut rows = self
             .scan_index_and_fetch(
                 &tbl,
@@ -299,7 +310,7 @@ impl StatsReadSnapshot for DomainStatsReadSnapshot {
                 &col_types,
                 &handle_cols,
                 |handle| {
-                    if let Some(ids) = table_ids
+                    if let Some(ids) = table_ids_ref
                         && pk_is_table_id_int
                         && handle.is_int()
                     {
@@ -312,7 +323,7 @@ impl StatsReadSnapshot for DomainStatsReadSnapshot {
                     if parsed.version <= last_version {
                         return Ok(None);
                     }
-                    if let Some(ids) = table_ids
+                    if let Some(ids) = table_ids_ref
                         && ids.binary_search(&parsed.table_id).is_err()
                     {
                         return Ok(None);

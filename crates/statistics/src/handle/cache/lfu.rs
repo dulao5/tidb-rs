@@ -54,9 +54,9 @@ impl KeySet {
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.AddKeyValue L1
-    fn add_key_value(&self, key: i64, value: Arc<Table>) {
+    fn add_key_value(&self, key: i64, value: Arc<Table>) -> Option<Arc<Table>> {
         let mut guard = self.set.write().expect("keySet lock poisoned");
-        guard.insert(key, value);
+        guard.insert(key, value)
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set.go keySet.Get L1
@@ -95,13 +95,13 @@ impl KeySetShard {
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.AddKeyValue L1
-    fn add_key_value(&self, key: i64, table: Arc<Table>) {
-        self.result_key_set[Self::shard_idx(key)].add_key_value(key, table);
+    fn add_key_value(&self, key: i64, table: Arc<Table>) -> Option<Arc<Table>> {
+        self.result_key_set[Self::shard_idx(key)].add_key_value(key, table)
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.Remove L1
-    fn remove(&self, key: i64) {
-        let _ = self.result_key_set[Self::shard_idx(key)].remove(key);
+    fn remove(&self, key: i64) -> i64 {
+        self.result_key_set[Self::shard_idx(key)].remove(key)
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/key_set_shard.go keySetShard.Keys L1
@@ -410,7 +410,7 @@ impl StatsCacheInner for Lfu {
             return false;
         }
         let cost = tbl.memory_usage().total_tracking_mem_usage();
-        self.result_key_set.add_key_value(tbl_id, Arc::clone(&tbl));
+        let prev_in_key_set = self.result_key_set.add_key_value(tbl_id, Arc::clone(&tbl));
         self.add_cost(cost);
 
         let mut replaced_old: Option<Arc<Table>> = None;
@@ -460,6 +460,10 @@ impl StatsCacheInner for Lfu {
 
         if let Some(old) = replaced_old {
             self.on_exit(Some(old));
+        } else if let Some(prev_skeleton) = prev_in_key_set {
+            // Subtract skeleton cost previously tracked in `resultKeySet` when re-inserting
+            // a table that had been evicted or rejected from `primary`.
+            self.add_cost(-prev_skeleton.memory_usage().total_tracking_mem_usage());
         }
 
         if let Some(item) = rejected_item {
@@ -487,13 +491,13 @@ impl StatsCacheInner for Lfu {
                 e.value
             })
         };
+        let removed_key_set_cost = self.result_key_set.remove(tbl_id);
         if let Some(old) = removed_primary {
             self.on_exit(Some(old));
-        } else if let Some(evicted_skeleton) = self.result_key_set.get(tbl_id) {
+        } else if removed_key_set_cost != 0 {
             // Also subtract skeleton cost tracked in resultKeySet when already evicted from primary.
-            self.add_cost(-evicted_skeleton.memory_usage().total_tracking_mem_usage());
+            self.add_cost(-removed_key_set_cost);
         }
-        self.result_key_set.remove(tbl_id);
     }
 
     // go: pkg/statistics/handle/cache/internal/lfu/lfu_cache.go LFU.Cost L1

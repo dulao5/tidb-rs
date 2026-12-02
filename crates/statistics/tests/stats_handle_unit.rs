@@ -17,7 +17,7 @@ use tidb_model::{
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_statistics::asyncload::AsyncLoadHistogramNeededItems;
-use tidb_statistics::cmsketch::new_top_n;
+use tidb_statistics::cmsketch::{new_cm_sketch, new_top_n};
 use tidb_statistics::column::Column;
 use tidb_statistics::handle::bootstrap::{
     gen_init_stats_buckets_sql_for_indexes, gen_init_stats_histograms_sql,
@@ -27,6 +27,7 @@ use tidb_statistics::handle::cache::{
     CacheUpdate, new_lfu_stats_cache, new_map_stats_cache, new_stats_cache_impl_with_inner,
     stats_healthy_bucket_index,
 };
+use tidb_statistics::handle::logutil as handle_logutil;
 use tidb_statistics::handle::metrics as handle_metrics;
 use tidb_statistics::handle::new_handle;
 use tidb_statistics::handle::storage_read::{
@@ -34,7 +35,9 @@ use tidb_statistics::handle::storage_read::{
     StatsReadSnapshot, StatsStorageReader, StatsTopNRow, clean_fake_items_for_show_hist_in_flights,
     convert_bound_from_blob, stats_meta_count_and_modify_count_for_update,
 };
-use tidb_statistics::histogram::{new_histogram, new_stats_full_load_status};
+use tidb_statistics::histogram::{
+    new_histogram, new_stats_all_evicted_status, new_stats_full_load_status,
+};
 use tidb_statistics::index::Index;
 use tidb_statistics::scalar::UTCWithAllowInvalidDateCtx;
 use tidb_statistics::table::{
@@ -570,4 +573,153 @@ fn handle_system_table_and_temp_table_pseudo_caching_and_clean_fake_items() {
     handle.clear();
     assert_eq!(handle.get_system_db_id_cache_len_for_test(), 0);
     handle.close();
+}
+
+fn make_v2_table_with_retained_skeleton_cost(
+    table_id: i64,
+    version: u64,
+    num_buckets: usize,
+) -> Arc<Table> {
+    let base = make_loaded_table(table_id, version, num_buckets);
+    let mut tbl = base.copy();
+    // Version2 column with CMSketch: Column::drop_unnecessary_data retains CMSketch for stats_ver >= 2.
+    if let Some(col_arc) = tbl.get_col(1) {
+        let mut col = (**col_arc).clone();
+        col.cm_sketch = Some(Arc::new(new_cm_sketch(5, 256)));
+        tbl.set_col(1, Arc::new(col));
+    }
+    // InitStats-style pre-allocated AllEvicted index histogram: HistColl::drop_evicted skips it.
+    let blob_tp = Arc::new(FieldType::new(TypeBlob));
+    let mut idx2_hg = new_histogram(2, 100, 0, version, blob_tp, 16, 0);
+    let lo = new_bytes_datum(vec![0x01; 8]);
+    let hi = new_bytes_datum(vec![0x02; 8]);
+    idx2_hg.append_bucket_with_ndv(&lo, &hi, 100, 2, 10);
+    let mut idx2 = Index::with_histogram(idx2_hg);
+    idx2.physical_id = table_id;
+    idx2.info = Some(Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("idx2_evicted"),
+        state: StatePublic,
+        ..IndexInfo::default()
+    }));
+    idx2.stats_ver = 2;
+    idx2.stats_loaded_status = new_stats_all_evicted_status();
+    tbl.set_idx(2, Arc::new(idx2));
+    Arc::new(tbl)
+}
+
+fn tracked_sum(cache: &tidb_statistics::handle::cache::StatsCache) -> i64 {
+    cache
+        .values()
+        .iter()
+        .map(|t| t.memory_usage().total_tracking_mem_usage())
+        .sum()
+}
+
+#[test]
+fn lfu_reinsert_evicted_and_rejected_skeleton_cost_stays_exact() {
+    let t1 = make_v2_table_with_retained_skeleton_cost(1, 10, 16);
+    let t2 = make_v2_table_with_retained_skeleton_cost(2, 20, 16);
+    let oversized = make_v2_table_with_retained_skeleton_cost(3, 30, 128);
+
+    // Confirm post-eviction skeleton retains strictly positive tracked memory.
+    let mut probe = t1.copy();
+    probe.drop_evicted();
+    let skeleton_cost = probe.memory_usage().total_tracking_mem_usage();
+    let full_cost = t1.memory_usage().total_tracking_mem_usage();
+    assert!(
+        skeleton_cost > 0 && skeleton_cost < full_cost,
+        "expected 0 < skeleton_cost ({skeleton_cost}) < full_cost ({full_cost})"
+    );
+    let oversized_cost = oversized.memory_usage().total_tracking_mem_usage();
+    assert!(oversized_cost > full_cost + full_cost / 2);
+
+    // Quota fits one full table, forcing eviction on second table and rejection on `oversized`.
+    let cap = full_cost + full_cost / 2;
+    let cache = new_lfu_stats_cache(cap).expect("new_lfu_stats_cache");
+
+    // Repeated evict -> re-put -> evict cycles must never leak skeleton cost.
+    cache.put(1, Arc::clone(&t1));
+    assert_eq!(cache.cost(), tracked_sum(&cache));
+    for round in 0..8u64 {
+        cache.put(
+            2,
+            make_v2_table_with_retained_skeleton_cost(2, 20 + round, 16),
+        );
+        assert_eq!(cache.cost(), tracked_sum(&cache));
+        assert!(!cache.get(1).unwrap().get_col(1).unwrap().is_full_load());
+
+        cache.put(
+            1,
+            make_v2_table_with_retained_skeleton_cost(1, 30 + round, 16),
+        );
+        assert_eq!(cache.cost(), tracked_sum(&cache));
+        assert!(!cache.get(2).unwrap().get_col(1).unwrap().is_full_load());
+    }
+
+    // Repeated rejection -> re-put (still oversized) -> re-put (now fits) cycles.
+    for round in 0..4u64 {
+        cache.put(
+            3,
+            make_v2_table_with_retained_skeleton_cost(3, 100 + round, 128),
+        );
+        assert_eq!(cache.cost(), tracked_sum(&cache));
+        assert!(!cache.get(3).unwrap().get_col(1).unwrap().is_full_load());
+    }
+    cache.put(3, make_v2_table_with_retained_skeleton_cost(3, 200, 16));
+    assert_eq!(cache.cost(), tracked_sum(&cache));
+    assert!(cache.get(3).unwrap().get_col(1).unwrap().is_full_load());
+
+    // Delete both evicted skeletons and resident entries; final cost must return to 0.
+    cache.update(&[], &[1], false);
+    assert_eq!(cache.cost(), tracked_sum(&cache));
+    cache.update(&[], &[2], false);
+    assert_eq!(cache.cost(), tracked_sum(&cache));
+    cache.update(&[], &[3], false);
+    assert_eq!(cache.cost(), 0);
+    assert_eq!(tracked_sum(&cache), 0);
+    let _ = t2;
+    cache.close();
+}
+
+#[tokio::test]
+async fn handle_init_stats_done_is_sticky_latch() {
+    let handle =
+        new_handle(Duration::from_secs(3), Arc::new(EmptyStorageReader), None).expect("new_handle");
+    assert!(!handle.is_init_stats_done());
+
+    let h_waiter = Arc::clone(&handle);
+    let waiter = tokio::spawn(async move {
+        h_waiter.wait_init_stats_done().await;
+    });
+    tokio::task::yield_now().await;
+    handle.mark_init_stats_done();
+    assert!(handle.is_init_stats_done());
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("pre-registered waiter timed out")
+        .expect("waiter task panicked");
+
+    // Subsequent callers after completion must return immediately without blocking.
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(1), handle.wait_init_stats_done())
+            .await
+            .expect("post-completion wait_init_stats_done hung");
+    }
+    handle.close();
+}
+
+#[test]
+fn stats_sample_logger_isolates_level_and_message() {
+    use tidb_base::structured_log::LogLevel;
+    let sampler = handle_logutil::stats_sample_logger();
+    let msg_a = "vs2_06a_sampler_test_msg_a";
+    let msg_b = "vs2_06a_sampler_test_msg_b";
+
+    // First emit succeeds, immediate repeat for same (level, msg) is suppressed.
+    assert!(sampler.should_emit(LogLevel::Info, msg_a));
+    assert!(!sampler.should_emit(LogLevel::Info, msg_a));
+    // Distinct message and distinct level are NOT suppressed by (Info, msg_a).
+    assert!(sampler.should_emit(LogLevel::Error, msg_b));
+    assert!(sampler.should_emit(LogLevel::Error, msg_a));
 }

@@ -1084,7 +1084,10 @@ pub async fn load_needed_histograms(
             .await
         };
         if let Err(err) = res {
-            if statslogutil::stats_sample_logger().should_emit() {
+            if statslogutil::stats_sample_logger().should_emit(
+                tidb_base::structured_log::LogLevel::Error,
+                "load needed histogram failed",
+            ) {
                 tidb_base::log_error!(
                     "load needed histogram failed",
                     "category" => "stats",
@@ -1144,7 +1147,10 @@ async fn load_needed_column_histograms(
         return Ok(());
     }
     let Some(stats_tbl) = stats_cache.get(col.table_id) else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Info,
+            "Table statistics item not found, possibly due to table being dropped",
+        ) {
             tidb_base::log_info!(
                 "Table statistics item not found, possibly due to table being dropped",
                 "category" => "stats",
@@ -1155,7 +1161,10 @@ async fn load_needed_column_histograms(
         return Ok(());
     };
     let Some(tbl) = table_info_getter.table_info_by_id(is, col.table_id).await else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Info,
+            "Table information not found, possibly due to table being dropped",
+        ) {
             tidb_base::log_info!(
                 "Table information not found, possibly due to table being dropped",
                 "category" => "stats",
@@ -1167,7 +1176,10 @@ async fn load_needed_column_histograms(
     };
     let tbl_info = tbl.meta();
     let Some(col_info) = tbl_info.get_column_by_id(col.id) else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Info,
+            "Column information not found, possibly due to column being dropped",
+        ) {
             tidb_base::log_info!(
                 "Column information not found, possibly due to column being dropped",
                 "category" => "stats",
@@ -1203,7 +1215,10 @@ async fn load_needed_column_histograms(
             return Err(err);
         }
     }) else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Warn,
+            "Histogram not found, possibly due to DDL event is not handled, please consider analyze the table",
+        ) {
             tidb_base::log_warn!(
                 "Histogram not found, possibly due to DDL event is not handled, please consider analyze the table",
                 "category" => "stats",
@@ -1263,7 +1278,10 @@ async fn load_needed_column_histograms(
     col_hist.stats_ver = stats_ver;
 
     let Some(latest_tbl) = stats_cache.get(col.table_id) else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Info,
+            "Table statistics item not found, possibly due to table being dropped",
+        ) {
             tidb_base::log_info!(
                 "Table statistics item not found, possibly due to table being dropped",
                 "category" => "stats",
@@ -1318,7 +1336,10 @@ async fn load_needed_index_histograms(
     load_fm_sketch: bool,
 ) -> Result<(), Error> {
     let Some(tbl) = stats_cache.get(idx.table_id) else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Info,
+            "Table statistics item not found, possibly due to table being dropped",
+        ) {
             tidb_base::log_info!(
                 "Table statistics item not found, possibly due to table being dropped",
                 "category" => "stats",
@@ -1352,7 +1373,10 @@ async fn load_needed_index_histograms(
     };
 
     let Some(tbl_ref) = table_info_getter.table_info_by_id(is, idx.table_id).await else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Info,
+            "Table information not found, possibly due to table being dropped",
+        ) {
             tidb_base::log_info!(
                 "Table information not found, possibly due to table being dropped",
                 "category" => "stats",
@@ -1363,7 +1387,10 @@ async fn load_needed_index_histograms(
         return Ok(());
     };
     let Some(idx_info) = tbl_ref.meta().find_index_by_id(idx.id) else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Info,
+            "Index information not found, possibly due to index being dropped",
+        ) {
             tidb_base::log_info!(
                 "Index information not found, possibly due to index being dropped",
                 "category" => "stats",
@@ -1423,7 +1450,10 @@ async fn load_needed_index_histograms(
     idx_hist.last_analyze_pos = last_analyze_pos;
 
     let Some(latest_tbl) = stats_cache.get(idx.table_id) else {
-        if statslogutil::stats_sample_logger().should_emit() {
+        if statslogutil::stats_sample_logger().should_emit(
+            tidb_base::structured_log::LogLevel::Info,
+            "Table statistics item not found, possibly due to table being dropped",
+        ) {
             tidb_base::log_info!(
                 "Table statistics item not found, possibly due to table being dropped",
                 "category" => "stats",

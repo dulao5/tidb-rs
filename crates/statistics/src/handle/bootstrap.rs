@@ -269,7 +269,10 @@ impl Handle {
                             tbl_info_valid = true;
                         }
                         None => {
-                            if statslogutil::stats_sample_logger().should_emit() {
+                            if statslogutil::stats_sample_logger().should_emit(
+                                tidb_base::structured_log::LogLevel::Warn,
+                                "table info not found during stats initialization, skipping",
+                            ) {
                                 tidb_base::log_warn!(
                                     "table info not found during stats initialization, skipping",
                                     "category" => "stats",
@@ -471,11 +474,15 @@ impl Handle {
         let max_tid = MAX_TID_RECORD.tid.load(Ordering::SeqCst);
         let sem = Arc::new(Semaphore::new(self.init_stats_max_concurrency()));
         let mut futs = Vec::new();
-        let mut tid = 0i64;
-        while tid <= max_tid {
+        let mut next_tid = Some(0i64);
+        while let Some(tid) = next_tid {
+            if tid > max_tid {
+                break;
+            }
+            let next = tid.checked_add(INIT_STATS_STEP);
             let task = InitStatsTask {
                 start_tid: tid,
-                end_tid: tid.saturating_add(INIT_STATS_STEP),
+                end_tid: next.unwrap_or(i64::MAX),
             };
             let snap_ref = Arc::clone(&snap);
             let sem_ref = Arc::clone(&sem);
@@ -496,7 +503,7 @@ impl Handle {
                 tokio::task::yield_now().await;
                 res
             });
-            tid = tid.saturating_add(INIT_STATS_STEP);
+            next_tid = next;
         }
         try_join_all(futs).await?;
         Ok(())
@@ -617,14 +624,15 @@ impl Handle {
         let max_tid = MAX_TID_RECORD.tid.load(Ordering::SeqCst);
         let sem = Arc::new(Semaphore::new(self.init_stats_max_concurrency()));
         let mut futs = Vec::new();
-        let mut tid = 0i64;
-        while tid <= max_tid {
-            if is_full_cache(cache, total_memory) {
+        let mut next_tid = Some(0i64);
+        while let Some(tid) = next_tid {
+            if tid > max_tid || is_full_cache(cache, total_memory) {
                 break;
             }
+            let next = tid.checked_add(INIT_STATS_STEP);
             let task = InitStatsTask {
                 start_tid: tid,
-                end_tid: tid.saturating_add(INIT_STATS_STEP),
+                end_tid: next.unwrap_or(i64::MAX),
             };
             let snap_ref = Arc::clone(&snap);
             let sem_ref = Arc::clone(&sem);
@@ -642,7 +650,7 @@ impl Handle {
                 tokio::task::yield_now().await;
                 res
             });
-            tid = tid.saturating_add(INIT_STATS_STEP);
+            next_tid = next;
         }
         try_join_all(futs).await?;
         Ok(())
@@ -803,11 +811,15 @@ impl Handle {
         let max_tid = MAX_TID_RECORD.tid.load(Ordering::SeqCst);
         let sem = Arc::new(Semaphore::new(self.init_stats_max_concurrency()));
         let mut futs = Vec::new();
-        let mut tid = 0i64;
-        while tid <= max_tid {
+        let mut next_tid = Some(0i64);
+        while let Some(tid) = next_tid {
+            if tid > max_tid {
+                break;
+            }
+            let next = tid.checked_add(INIT_STATS_STEP);
             let task = InitStatsTask {
                 start_tid: tid,
-                end_tid: tid.saturating_add(INIT_STATS_STEP),
+                end_tid: next.unwrap_or(i64::MAX),
             };
             let snap_ref = Arc::clone(&snap);
             let sem_ref = Arc::clone(&sem);
@@ -825,7 +837,7 @@ impl Handle {
                 tokio::task::yield_now().await;
                 res
             });
-            tid = tid.saturating_add(INIT_STATS_STEP);
+            next_tid = next;
             if is_full_cache(cache, total_memory) {
                 break;
             }

@@ -1294,11 +1294,12 @@ async fn clustered_and_non_clustered_layouts_produce_identical_table_stats() {
         let store = MockMvccStore::new(500);
         store.put_snapshot(500, populate_sample_dataset(&bundle, 1000, 500, 10_000, 42));
 
-        let reader = Arc::new(DomainStatsStorageReader::new(
-            Arc::new(SharedMockStore(Arc::clone(&store))),
-            Arc::clone(&bundle.info_cache),
-            MetaReadPolicy::default(),
-        ));
+        let reader: Arc<dyn tidb_statistics::handle::storage_read::StatsStorageReader> =
+            Arc::new(DomainStatsStorageReader::new(
+                Arc::new(SharedMockStore(Arc::clone(&store))),
+                Arc::clone(&bundle.info_cache),
+                MetaReadPolicy::default(),
+            ));
         let handle = new_handle(Duration::from_secs(3), reader, None).unwrap();
 
         // Lite init
@@ -1518,13 +1519,14 @@ async fn incremental_update_uses_idx_ver_range_scan_never_full_table_scan() {
         populate_sample_dataset_into(&mut w1, 30, 50, 300, 3);
         store.put_snapshot(50, w1.finish());
 
-        let reader = Arc::new(DomainStatsStorageReader::new(
-            Arc::new(SharedMockStore(Arc::clone(&store))),
-            Arc::clone(&bundle.info_cache),
-            MetaReadPolicy::default(),
-        ));
+        let reader: Arc<dyn tidb_statistics::handle::storage_read::StatsStorageReader> =
+            Arc::new(DomainStatsStorageReader::new(
+                Arc::new(SharedMockStore(Arc::clone(&store))),
+                Arc::clone(&bundle.info_cache),
+                MetaReadPolicy::default(),
+            ));
         // Lease=0 so GetNextCheckVersionWithOffset == MaxTableStatsVersion exactly.
-        let handle = new_handle(Duration::ZERO, reader, None).unwrap();
+        let handle = new_handle(Duration::ZERO, Arc::clone(&reader), None).unwrap();
 
         // First Update loads all 3 tables (last_version = 0).
         store.reset_metrics();
@@ -1619,6 +1621,15 @@ async fn incremental_update_uses_idx_ver_range_scan_never_full_table_scan() {
         assert_eq!(snap_t3_after.version, 80);
         assert_eq!(snap_t3_after.realtime_count, 999);
         assert_eq!(handle.stats_cache().max_table_stats_version(), 80);
+
+        // Direct read_stats_meta_since must handle unsorted table_ids slices safely.
+        let direct_snap = reader.open_snapshot(None).await.expect("open_snapshot");
+        let unsorted_rows = direct_snap
+            .read_stats_meta_since(0, Some(&[30, 10]))
+            .await
+            .expect("read_stats_meta_since unsorted");
+        let got_ids: Vec<i64> = unsorted_rows.iter().map(|r| r.table_id).collect();
+        assert_eq!(got_ids, vec![10, 30]);
         handle.close();
     }
 }
@@ -1797,11 +1808,12 @@ fn init_stats_bounded_concurrency_on_two_thread_control_runtime() {
         // Add a small scan delay so concurrent paging tasks overlap in flight.
         store.scan_delay_ms.store(15, Ordering::Relaxed);
 
-        let reader = Arc::new(DomainStatsStorageReader::new(
-            Arc::new(SharedMockStore(Arc::clone(&store))),
-            Arc::clone(&bundle.info_cache),
-            MetaReadPolicy::default(),
-        ));
+        let reader: Arc<dyn tidb_statistics::handle::storage_read::StatsStorageReader> =
+            Arc::new(DomainStatsStorageReader::new(
+                Arc::new(SharedMockStore(Arc::clone(&store))),
+                Arc::clone(&bundle.info_cache),
+                MetaReadPolicy::default(),
+            ));
         let handle = new_handle(Duration::from_secs(3), reader, None).unwrap();
         handle.set_init_stats_max_concurrency(2);
 

@@ -16,9 +16,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tidb_base::Error;
+use tidb_base::structured_log::LogLevel;
 use tidb_infoschema::{InfoSchemaV2, autoid};
 use tidb_model::{TableInfo, TempTableNone};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::table::{Table, pseudo_table};
 
@@ -44,7 +45,7 @@ pub struct Handle {
     stats_reader: StatsReader,
     info_schema_provider: Option<InfoSchemaProvider>,
     system_db_id_cache: RwLock<HashSet<i64>>, // N13-allow: Go sync.Map caching system DB IDs, not shared stats metadata
-    init_stats_done: Arc<Notify>,
+    init_stats_done_tx: watch::Sender<bool>, // N13-allow: sticky InitStatsDone completion channel (Go chan struct{} closed once)
     init_stats_max_concurrency: AtomicUsize, // N13-allow: bounded concurrency limit for 2-thread ControlRuntime
 }
 
@@ -83,6 +84,7 @@ pub fn new_handle(
         Arc::clone(&lease_getter),
         Arc::clone(&table_info_getter),
     );
+    let (init_stats_done_tx, _) = watch::channel(false);
     Ok(Arc::new(Handle {
         lease_getter,
         table_info_getter,
@@ -91,7 +93,7 @@ pub fn new_handle(
         stats_reader,
         info_schema_provider,
         system_db_id_cache: RwLock::new(HashSet::new()), // N13-allow: systemDBIDCache constructor
-        init_stats_done: Arc::new(Notify::new()),
+        init_stats_done_tx,
         init_stats_max_concurrency: AtomicUsize::new(DEFAULT_INIT_STATS_MAX_CONCURRENCY), // N13-allow: concurrency bound constructor
     }))
 }
@@ -136,10 +138,36 @@ impl Handle {
         self.lease_getter.set_lease(lease);
     }
 
-    /// Returns the `Notify` handle signalled once `InitStats` / `InitStatsLite` finishes.
-    // glue: Go Handle.InitStatsDone channel equivalent
-    pub fn init_stats_done(&self) -> &Arc<Notify> {
-        &self.init_stats_done
+    /// Marks `InitStats` / `InitStatsLite` complete (Go `close(statsHandle.InitStatsDone)`).
+    // glue: Go Handle.InitStatsDone channel close equivalent
+    pub fn mark_init_stats_done(&self) {
+        self.init_stats_done_tx.send_replace(true);
+    }
+
+    /// Returns whether `InitStats` / `InitStatsLite` has finished.
+    // glue: non-blocking probe for Handle.InitStatsDone
+    pub fn is_init_stats_done(&self) -> bool {
+        *self.init_stats_done_tx.borrow()
+    }
+
+    /// Subscribes to `InitStatsDone` completion.
+    // glue: receiver for Handle.InitStatsDone
+    pub fn subscribe_init_stats_done(&self) -> watch::Receiver<bool> {
+        self.init_stats_done_tx.subscribe()
+    }
+
+    /// Waits until `InitStats` / `InitStatsLite` has completed; returns immediately if already done.
+    // glue: Go `<-statsHandle.InitStatsDone` equivalent
+    pub async fn wait_init_stats_done(&self) {
+        let mut rx = self.init_stats_done_tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
     }
 
     /// Returns the configured upper bound on concurrent `InitStats` paging tasks.
@@ -243,9 +271,11 @@ impl Handle {
         let is_system = match self.is_system_table(physical_table_id, tbl_info) {
             Ok(v) => v,
             Err(err) => {
-                if logutil::stats_err_verbose_sample_logger().should_emit() {
+                if logutil::stats_err_verbose_sample_logger()
+                    .should_emit(LogLevel::Warn, "Check system table failed")
+                {
                     tidb_base::log_err_verbose!(
-                        tidb_base::structured_log::LogLevel::Warn,
+                        LogLevel::Warn,
                         "Check system table failed",
                         "category" => "stats",
                         "tableID" => physical_table_id,
