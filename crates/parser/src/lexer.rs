@@ -30,8 +30,14 @@ use crate::token_map::TOKEN_IDS;
 
 #[derive(Debug, Clone)]
 pub struct LexError {
+    /// Start byte offset of the failing token (Go `Scanner.lastScanOffset` for `near "..."`).
+    pub start: usize,
+    /// End byte offset where lexing stopped (Go `Scanner.r.pos()` for `line`/`column`).
     pub pos: usize,
     pub msg: String,
+    /// True for unterminated `/* ...` block comments, which Go formats via `mysql.ErrParse`
+    /// (`near '<up to 80 bytes>' at line <line>`) instead of `Scanner.Errorf`.
+    pub is_unterminated_comment: bool,
 }
 
 /// Converted token payload stored in [`TokenArena`] when a token cannot use the zero-copy
@@ -456,10 +462,12 @@ impl<'a> Lexer<'a> {
             val_idx,
         });
     }
-    fn err(&self, msg: &str) -> LexError {
+    fn err_at(&self, start: usize, msg: &str) -> LexError {
         LexError {
+            start,
             pos: self.p,
             msg: msg.to_string(),
+            is_unterminated_comment: false,
         }
     }
 
@@ -609,7 +617,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'@' => self.at()?,
                 b'\'' | b'"' => {
-                    self.string()?;
+                    self.string(start)?;
                     // go-part: pkg/parser/lexer.go Scanner.Lex L1 (ANSI_QUOTES double-quoted identifier)
                     if c == b'"' && self.sql_mode.has_ansi_quotes_mode() {
                         self.push_identifier(start, QuotedKind::AnsiDoubleQuote);
@@ -618,7 +626,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'`' => {
-                    self.quoted_ident()?;
+                    self.quoted_ident(start)?;
                     self.push_identifier(start, QuotedKind::Backtick);
                 }
                 b'0'..=b'9' => self.number(),
@@ -627,19 +635,18 @@ impl<'a> Lexer<'a> {
                 }
                 b'X' | b'x' if self.peek_at(1) == b'\'' => {
                     self.p += 2;
-                    self.digits_then_quote(|c| c.is_ascii_hexdigit())?;
+                    self.digits_then_quote(start, |c| c.is_ascii_hexdigit())?;
                     // ParseHexStr: x'..' needs an even number of digits ("hex literal" error).
                     if !(self.p - start - 3).is_multiple_of(2) {
-                        return Err(LexError {
-                            pos: start,
-                            msg: "invalid hexadecimal format, must even numbers".into(),
-                        });
+                        return Err(
+                            self.err_at(start, "invalid hexadecimal format, must even numbers")
+                        );
                     }
                     self.push(t.hex_lit, start)
                 }
                 b'B' | b'b' if self.peek_at(1) == b'\'' => {
                     self.p += 2;
-                    self.digits_then_quote(|c| c == b'0' || c == b'1')?;
+                    self.digits_then_quote(start, |c| c == b'0' || c == b'1')?;
                     self.push(t.bit_lit, start)
                 }
                 b'N' | b'n' if self.peek_at(1) == b'\'' => {
@@ -697,7 +704,17 @@ impl<'a> Lexer<'a> {
                 .is_some_and(|tk| self.tt.hinted.contains(&tk.id));
         match self.s[self.p..].windows(2).position(|w| w == b"*/") {
             Some(k) => self.p += k + 2,
-            None => return Err(self.err("unterminated comment")),
+            None => {
+                // Go `Scanner.scanComment` advances to EOF before formatting `ErrParse` so
+                // multiline unterminated comments report the final line number.
+                self.p = self.s.len();
+                return Err(LexError {
+                    start,
+                    pos: self.p,
+                    msg: "unterminated comment".into(),
+                    is_unterminated_comment: true,
+                });
+            }
         }
         if is_hint {
             self.push(self.tt.t.hint_comment, start);
@@ -706,7 +723,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Go `Scanner.scanString` with `skipRune(s.client)` (`pkg/parser/lexer.go:779-810, 1153-1160`).
-    fn string(&mut self) -> Result<(), LexError> {
+    fn string(&mut self, start: usize) -> Result<(), LexError> {
         let q = self.peek();
         let backslash_escape = !self.sql_mode.has_no_backslash_escapes_mode();
         self.p += 1;
@@ -736,23 +753,23 @@ impl<'a> Lexer<'a> {
                 return Ok(());
             }
         }
-        Err(self.err("unterminated string"))
+        Err(self.err_at(start, "unterminated string"))
     }
 
     /// Body of X'..' / B'..' literals: only valid digits, then the closing quote.
-    fn digits_then_quote(&mut self, ok: impl Fn(u8) -> bool) -> Result<(), LexError> {
+    fn digits_then_quote(&mut self, start: usize, ok: impl Fn(u8) -> bool) -> Result<(), LexError> {
         while ok(self.peek()) {
             self.p += 1;
         }
         if self.peek() != b'\'' {
-            return Err(self.err("invalid hex/bit literal"));
+            return Err(self.err_at(start, "invalid hex/bit literal"));
         }
         self.p += 1;
         Ok(())
     }
 
     /// Go `Scanner.scanQuotedIdent` with `skipRune(s.client)` (`pkg/parser/lexer.go:710-733`).
-    fn quoted_ident(&mut self) -> Result<(), LexError> {
+    fn quoted_ident(&mut self, start: usize) -> Result<(), LexError> {
         self.p += 1;
         while self.p < self.s.len() {
             let c = self.s[self.p];
@@ -772,7 +789,7 @@ impl<'a> Lexer<'a> {
                 return Ok(());
             }
         }
-        Err(self.err("unterminated quoted identifier"))
+        Err(self.err_at(start, "unterminated quoted identifier"))
     }
 
     fn at(&mut self) -> Result<(), LexError> {
@@ -794,21 +811,21 @@ impl<'a> Lexer<'a> {
                 }
             }
             match self.peek() {
-                b'\'' | b'"' => self.string()?,
-                b'`' => self.quoted_ident()?,
+                b'\'' | b'"' => self.string(start)?,
+                b'`' => self.quoted_ident(start)?,
                 c if is_user_var_char(c) => {
                     while is_user_var_char(self.peek()) {
                         self.p += 1
                     }
                 }
-                _ => return Err(self.err("bad @@ variable")),
+                _ => return Err(self.err_at(start, "bad @@ variable")),
             }
             self.push(t.double_at, start);
             return Ok(());
         }
         match self.peek() {
-            b'\'' | b'"' => self.string()?,
-            b'`' => self.quoted_ident()?,
+            b'\'' | b'"' => self.string(start)?,
+            b'`' => self.quoted_ident(start)?,
             c if is_user_var_char(c) => {
                 while is_user_var_char(self.peek()) {
                     self.p += 1
@@ -1014,7 +1031,7 @@ impl<'a> Lexer<'a> {
             b'(' | b')' | b',' | b'.' | b'*' | b'+' | b'-' | b'/' | b'<' | b'>' | b'|' | b'&'
             | b'%' | b'^' | b'~' | b'!' | b'{' | b'}' | b';' | b':' | b'@' | b'[' | b']'
             | b'\\' => self.char_tok(c),
-            _ => return Err(self.err(&format!("unexpected byte {:?}", c as char))),
+            _ => return Err(self.err_at(start, &format!("unexpected byte {:?}", c as char))),
         };
         self.p += 1;
         self.push(id, start);

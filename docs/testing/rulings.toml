@@ -639,3 +639,19 @@ rationale = "Constitution Article 5 forbids accepting unsupported system variabl
 approver = "zhigang-du"
 approved = "2026-12-01"
 reopen = "client-rust implements Learner replica read (lifting the §3.1.4 exclusion), at which point this R44 restriction is removed."
+
+# ---- Constitution Art. 9.3 go-bug-fixed: bare @@ lexer fallthrough (#673) ----
+
+[[ruling]]
+id = "R45"
+name = "bare-double-at-syntax-error"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/parser/tests/raw_charset.rs::r45_bare_double_at_rejected_with_1064"
+source = "Constitution Article 9.3 (coordinator confirmation 2026-12-03 on #673); docs/compatibility.md Deliberate deviations; #670, #673"
+evidence = "Verified live on Go TiDB v8.5.8 (--store=unistore): in pkg/parser/lexer.go startWithAt, scanning bare @@ (or @@global. / @@session. / @@local.) followed by a byte that is neither a quote nor isUserVarChar falls through and returns int(s.r.peek()) without consuming it. As a result, Go returns 3 for SELECT 1@@-2 (1 - (-2)) and SELECT 1@@+2, returns 1 for SELECT 1@@, SELECT 1@@global., and SELECT --1@@, splits SELECT 1@@; SELECT 2 into two result sets (1 and 2), and evaluates SELECT a@@ as SELECT a (1054 Unknown column). MySQL 8.0 and tidb-rs reject all of these malformed bare @@ forms with ERROR 1064. (Where Go also returns 1064, e.g. SELECT 1@@*2, the near-text wording difference near \"@@*2\" vs Go's near \"*2\" is a separate known difference outside R45.)"
+rationale = "Constitution Article 9.3: reproducible Go v8.5.8 wrong-result bug where MySQL 8.0 returns the right answer (1064 syntax error); copying Go would evaluate malformed SQL like SELECT 1@@-2 to 3 and split statements at bare @@;."
+approver = "zhigang-du"
+approved = "2026-12-03"
+reopen = "Upstream fixes startWithAt to return invalid/1064 on bare @@ (divergence disappears), or owner overrides this Article 9.3 ruling."

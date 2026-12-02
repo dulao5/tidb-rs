@@ -293,8 +293,10 @@ fn no_backslash_escapes() {
     assert_eq!(
         parse(sql, &opts(SQLMode(0))).unwrap_err(),
         ParseError::Lex {
+            start: 7,
             pos: sql.len(),
             msg: "unterminated string".into(),
+            is_unterminated_comment: false,
         }
     );
 
