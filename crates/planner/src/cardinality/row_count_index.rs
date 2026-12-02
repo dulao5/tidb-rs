@@ -699,8 +699,21 @@ fn exp_backoff_estimation(
         }
         single_column_est_results.push(selectivity);
     }
-    // Sort them (Go slices.Sort uses cmp.Compare: NaN sorts first).
-    single_column_est_results.sort_by(f64::total_cmp);
+    // Sort them matching Go slices.Sort / cmp.Compare: NaN sorts first, -0.0 == +0.0.
+    single_column_est_results.sort_by(|a, b| match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (false, false) => {
+            if a < b {
+                std::cmp::Ordering::Less
+            } else if a > b {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+    });
     let l = single_column_est_results.len();
     if l == 1 {
         return Ok((single_column_est_results[0], true));

@@ -363,7 +363,10 @@ fn convert_range_from_expected_cnt(
 
 /// getMostCorrCol4Index checks if column in the condition is correlated enough with the first index column.
 /// If the condition contains multiple columns, return None and get the max correlation.
-// go: getMostCorrCol4Index L1
+///
+/// L2 note: reads `path.full_idx_cols[0]` lazily inside each `&&` and treats `None` (pruned leading
+/// index column) as no match instead of panicking on nil dereference when `col.id == item.col_ids[i]`.
+// go: getMostCorrCol4Index L2 (treats pruned None FullIdxCols[0] as no match instead of panicking)
 fn get_most_corr_col4_index(
     path: &AccessPath,
     hist_coll: &Table,
@@ -383,15 +386,24 @@ fn get_most_corr_col4_index(
     let mut col_set: HashSet<i64> = HashSet::new();
     let mut corr: f64 = 0.0;
     let mut corr_col: Option<Arc<Column>> = None;
-    let first_idx_col_id = path.full_idx_cols[0].as_ref().expect("FullIdxCols[0]").id;
     for col in cols {
         if !col_set.insert(col.unique_id) {
             continue;
         }
         let mut cur_corr = 0.0;
         for item in ext.stats.values() {
-            if (col.id == item.col_ids[0] && first_idx_col_id == item.col_ids[1])
-                || (col.id == item.col_ids[1] && first_idx_col_id == item.col_ids[0])
+            if (col.id == item.col_ids[0]
+                && path
+                    .full_idx_cols
+                    .first()
+                    .and_then(|c| c.as_deref())
+                    .is_some_and(|c| c.id == item.col_ids[1]))
+                || (col.id == item.col_ids[1]
+                    && path
+                        .full_idx_cols
+                        .first()
+                        .and_then(|c| c.as_deref())
+                        .is_some_and(|c| c.id == item.col_ids[0]))
             {
                 cur_corr = item.scalar_vals;
                 break;
@@ -440,4 +452,56 @@ fn get_most_corr_col4_handle(
         return (corr_col, corr);
     }
     (None, corr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_base::mysql::TypeLong;
+    use tidb_expression::Expr;
+    use tidb_parser::types::FieldType;
+    use tidb_statistics::table::{ExtendedStatsItem, new_extended_stats_coll};
+
+    #[test]
+    fn get_most_corr_col4_index_handles_none_full_idx_col_without_panicking() {
+        let mut ext = new_extended_stats_coll();
+        // Correlation on columns (2, 3) while filter references column 5, and another on (5, 1)
+        // where FullIdxCols[0] was pruned to None.
+        ext.stats.insert(
+            "corr_other".to_string(),
+            Arc::new(ExtendedStatsItem {
+                col_ids: vec![2, 3],
+                scalar_vals: 0.95,
+                ..ExtendedStatsItem::default()
+            }),
+        );
+        ext.stats.insert(
+            "corr_pruned_first_idx".to_string(),
+            Arc::new(ExtendedStatsItem {
+                col_ids: vec![5, 1],
+                scalar_vals: 0.95,
+                ..ExtendedStatsItem::default()
+            }),
+        );
+        let tbl = Table {
+            extended_stats: Some(Arc::new(ext)),
+            ..Table::default()
+        };
+
+        let filter_col = Column {
+            id: 5,
+            unique_id: 50,
+            ret_type: Arc::new(FieldType::new(TypeLong)),
+            ..Column::default()
+        };
+        let path = AccessPath {
+            table_filters: vec![Expr::Column(filter_col).into_ref()],
+            full_idx_cols: vec![None],
+            ..AccessPath::default()
+        };
+
+        let (col, corr) = get_most_corr_col4_index(&path, &tbl, 0.5);
+        assert!(col.is_none());
+        assert_eq!(corr, 0.0);
+    }
 }
