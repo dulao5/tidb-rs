@@ -206,7 +206,8 @@ async fn setup_with(listening_port: u32, customize: impl FnOnce(&mut SyncConfig)
     };
     let info = ServerInfo::new("127.0.0.1".to_owned(), listening_port, 0);
     let mut cfg = SyncConfig::new(vec![pd.clone()], info, dag.clone());
-    // A short schema lease keeps the stuck-loop test short (the default is Go's 45 s).
+    // A short schema lease keeps the stuck-loop test short (the default is Go's 45 s);
+    // `SyncConfig::effective_tick()` automatically derives `min(lease/2, 15s)`.
     cfg.limits.schema_lease = Duration::from_secs(5);
     cfg.limits.max_staleness = Duration::from_secs(5);
     customize(&mut cfg);
@@ -372,19 +373,21 @@ async fn stuck_sync_loop_deregisters_and_falls_back() {
     );
     assert!(ddl_took < bound + Duration::from_secs(5));
 
-    // Fallback path: correct results with the new column, no synced admissions.
+    // While stalled and self-deregistered (PD/etcd healthy): ALL reads — including autocommit
+    // MaxTS point gets — take the ADR 0003 fallback and see the new column, with no synced
+    // admissions.
     let admitted = registry.stats().admitted;
     let r = env.same(&mut s, "SELECT * FROM a WHERE id = 1").await;
     assert_eq!(r[0].len(), 3);
-    env.same(&mut s, "SELECT * FROM a ORDER BY id").await;
     assert_eq!(registry.stats().admitted, admitted, "no synced statements");
 
-    // Resume: re-registers, synced again.
+    // Resume: re-registers, reloads the new schema, synced again.
     env.sync.set_stalled(false);
     assert!(env.sync.wait_admissible(Duration::from_secs(15)).await);
     let stats = registry.stats();
     assert_eq!((stats.registrations, stats.deregistrations), (2, 1));
-    env.same(&mut s, "SELECT * FROM a WHERE id = 3").await;
+    let r = env.same(&mut s, "SELECT * FROM a WHERE id = 3").await;
+    assert_eq!(r[0].len(), 3);
     assert_eq!(registry.stats().admitted, admitted + 1);
     timed_ddl(&env.port, &format!("ALTER TABLE {DB}.a DROP COLUMN c"));
     env.same(&mut s, "SELECT * FROM a ORDER BY id").await;

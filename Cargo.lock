@@ -3803,22 +3803,28 @@ dependencies = [
 name = "tidb-domain"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "etcd-client",
  "futures",
  "parking_lot 0.12.5",
+ "protobuf",
  "serde",
  "serde_json",
  "tidb-base",
+ "tidb-codec",
  "tidb-infoschema",
  "tidb-kv",
  "tidb-log",
  "tidb-metrics",
  "tidb-model",
  "tidb-parser",
+ "tidb-runtime",
  "tidb-sessionctx",
+ "tidb-statistics",
  "tidb-systable",
  "tidb-tablecodec",
  "tidb-types",
+ "tipb",
  "tokio",
  "uuid 1.28.0",
 ]
@@ -4317,18 +4323,25 @@ dependencies = [
 name = "tidb-statistics"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "futures",
  "protobuf",
+ "serde_json",
  "tidb-base",
  "tidb-chunk",
  "tidb-codec",
  "tidb-expression",
+ "tidb-infoschema",
  "tidb-kv",
+ "tidb-memory",
+ "tidb-metrics",
  "tidb-model",
  "tidb-parser",
  "tidb-sessionctx",
  "tidb-tablecodec",
  "tidb-types",
  "tipb",
+ "tokio",
 ]
 
 [[package]]

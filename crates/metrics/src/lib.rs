@@ -703,6 +703,53 @@ static DISTSQL_PARTIAL_NUM: LazyLock<Histogram> = LazyLock::new(|| {
 });
 
 // ---------------------------------------------------------------------------------------------
+// Statistics (Go pkg/metrics/stats.go & pkg/statistics/handle/cache/internal/metrics/metrics.go).
+
+static STATS_CACHE_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "statistics", "stats_cache_op"),
+        "Counter for statsCache operation",
+        &["type"],
+    )
+});
+static STATS_CACHE_GAUGE: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
+    register(
+        prometheus::GaugeVec::new(
+            Opts::new("stats_cache_val", "gauge of stats cache value")
+                .namespace("tidb")
+                .subsystem("statistics"),
+            &["type"],
+        )
+        .expect("valid metric"),
+    )
+});
+static STATS_HEALTHY_GAUGE: LazyLock<prometheus::GaugeVec> = LazyLock::new(|| {
+    register(
+        prometheus::GaugeVec::new(
+            Opts::new("stats_healthy", "Gauge of stats healthy")
+                .namespace("tidb")
+                .subsystem("statistics"),
+            &["type"],
+        )
+        .expect("valid metric"),
+    )
+});
+static HISTORICAL_STATS_COUNTER: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "statistics", "historical_stats"),
+        "counter of the historical stats operation",
+        &["type", "result"],
+    )
+});
+static STATS_DELTA_LOAD_HISTOGRAM: LazyLock<Histogram> = LazyLock::new(|| {
+    histogram(
+        ("tidb", "statistics", "stats_delta_load_duration_seconds"),
+        "Bucketed histogram of processing time for the background statistics loading job",
+        exp_buckets(0.01, 2.0, 24),
+    )
+});
+
+// ---------------------------------------------------------------------------------------------
 // Start-up.
 
 /// Static facts about this server, set once by [`init`].
@@ -1400,6 +1447,62 @@ pub fn update_self_version_sample_count(ok: bool) -> u64 {
     UPDATE_SELF_VERSION_HISTOGRAM
         .with_label_values(&[ret_label(ok)])
         .get_sample_count()
+}
+
+/// Increment `tidb_statistics_stats_cache_op{type}` (Go `cache/internal/metrics`).
+pub fn stats_cache_op_inc(typ: &str) {
+    STATS_CACHE_COUNTER.with_label_values(&[typ]).inc();
+}
+
+/// Add `v` to `tidb_statistics_stats_cache_op{type}`.
+pub fn stats_cache_op_add(typ: &str, v: u64) {
+    STATS_CACHE_COUNTER.with_label_values(&[typ]).inc_by(v);
+}
+
+/// Current value of `tidb_statistics_stats_cache_op{type}` (tests).
+pub fn stats_cache_op_total(typ: &str) -> u64 {
+    STATS_CACHE_COUNTER.with_label_values(&[typ]).get()
+}
+
+/// Set `tidb_statistics_stats_cache_val{type}` (`"track"` or `"capacity"`).
+pub fn stats_cache_val_set(typ: &str, val: f64) {
+    STATS_CACHE_GAUGE.with_label_values(&[typ]).set(val);
+}
+
+/// Current value of `tidb_statistics_stats_cache_val{type}` (tests).
+pub fn stats_cache_val(typ: &str) -> f64 {
+    STATS_CACHE_GAUGE.with_label_values(&[typ]).get()
+}
+
+/// Set `tidb_statistics_stats_healthy{type}` (Go `metrics.StatsHealthyGauge`).
+pub fn stats_healthy_set(label: &str, val: f64) {
+    STATS_HEALTHY_GAUGE.with_label_values(&[label]).set(val);
+}
+
+/// Current value of `tidb_statistics_stats_healthy{type}` (tests).
+pub fn stats_healthy(label: &str) -> f64 {
+    STATS_HEALTHY_GAUGE.with_label_values(&[label]).get()
+}
+
+/// Increment `tidb_statistics_historical_stats{type, result}`.
+pub fn historical_stats_inc(typ: &str, result: &str) {
+    HISTORICAL_STATS_COUNTER
+        .with_label_values(&[typ, result])
+        .inc();
+}
+
+/// Observe `tidb_statistics_stats_delta_load_duration_seconds` (Go `metrics.StatsDeltaLoadHistogram`).
+pub fn stats_delta_load_observe(secs: f64) {
+    STATS_DELTA_LOAD_HISTOGRAM.observe(secs);
+}
+
+/// Initialize the statistics metric vectors eagerly (called from `statistics::handle::metrics`).
+pub fn init_stats_metrics() {
+    LazyLock::force(&STATS_CACHE_COUNTER);
+    LazyLock::force(&STATS_CACHE_GAUGE);
+    LazyLock::force(&STATS_HEALTHY_GAUGE);
+    LazyLock::force(&HISTORICAL_STATS_COUNTER);
+    LazyLock::force(&STATS_DELTA_LOAD_HISTOGRAM);
 }
 
 #[cfg(test)]

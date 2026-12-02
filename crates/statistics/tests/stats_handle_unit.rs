@@ -1,0 +1,725 @@
+//! Unit tests for the statistics cache (`MapCache`, `Lfu`, `StatsCacheImpl`),
+//! async load queue, bound conversion, healthy metrics, and read-only `Handle`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tidb_base::Error;
+use tidb_base::blocked::blocked_by;
+use tidb_base::mysql::{PriKeyFlag, TypeBit, TypeBlob, TypeLonglong, TypeVarchar};
+use tidb_infoschema::infoschema_v2::{TableItem, new_data, new_info_schema_v2};
+use tidb_infoschema::tables::table_from_meta;
+use tidb_model::{
+    ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo, TableItemID,
+    TempTableLocal, TempTableNone,
+};
+use tidb_parser::model::CIStr;
+use tidb_parser::types::FieldType;
+use tidb_statistics::asyncload::AsyncLoadHistogramNeededItems;
+use tidb_statistics::cmsketch::{new_cm_sketch, new_top_n};
+use tidb_statistics::column::Column;
+use tidb_statistics::handle::bootstrap::{
+    gen_init_stats_buckets_sql_for_indexes, gen_init_stats_histograms_sql,
+    gen_init_stats_top_n_sql_for_indexes,
+};
+use tidb_statistics::handle::cache::{
+    CacheUpdate, new_lfu_stats_cache, new_map_stats_cache, new_stats_cache_impl_with_inner,
+    stats_healthy_bucket_index,
+};
+use tidb_statistics::handle::logutil as handle_logutil;
+use tidb_statistics::handle::metrics as handle_metrics;
+use tidb_statistics::handle::new_handle;
+use tidb_statistics::handle::storage_read::{
+    StatsBucketRow, StatsExtendedRow, StatsFMSketchRow, StatsHistogramRow, StatsMetaRow,
+    StatsReadSnapshot, StatsStorageReader, StatsTopNRow, clean_fake_items_for_show_hist_in_flights,
+    convert_bound_from_blob, stats_meta_count_and_modify_count_for_update,
+};
+use tidb_statistics::histogram::{
+    new_histogram, new_stats_all_evicted_status, new_stats_full_load_status,
+};
+use tidb_statistics::index::Index;
+use tidb_statistics::scalar::UTCWithAllowInvalidDateCtx;
+use tidb_statistics::table::{
+    Table, new_col_and_index_existence_map_without_size, new_hist_coll, pseudo_table,
+};
+use tidb_types::datum::{new_bytes_datum, new_int_datum};
+
+struct EmptySnapshot;
+
+#[async_trait]
+impl StatsReadSnapshot for EmptySnapshot {
+    fn snapshot_ts(&self) -> u64 {
+        1
+    }
+    async fn read_stats_meta_all(&self) -> Result<Vec<StatsMetaRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_meta_since(
+        &self,
+        _last_version: u64,
+        _table_ids: Option<&[i64]>,
+    ) -> Result<Vec<StatsMetaRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_meta_by_table_id(
+        &self,
+        _table_id: i64,
+    ) -> Result<Option<StatsMetaRow>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_histograms(
+        &self,
+        _tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsHistogramRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_histograms_by_table_id(
+        &self,
+        _table_id: i64,
+    ) -> Result<Vec<StatsHistogramRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_histogram_meta(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+    ) -> Result<Option<StatsHistogramRow>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_histogram_exists(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: Option<i64>,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+    async fn read_stats_buckets_for_indexes(
+        &self,
+        _tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsBucketRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_buckets(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+        _priority: isize,
+    ) -> Result<Vec<StatsBucketRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_top_n_for_indexes(
+        &self,
+        _tid_range: Option<(i64, i64)>,
+    ) -> Result<Vec<StatsTopNRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_top_n(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+    ) -> Result<Vec<StatsTopNRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_fm_sketch_all(&self) -> Result<Vec<StatsFMSketchRow>, Error> {
+        Ok(Vec::new())
+    }
+    async fn read_stats_fm_sketch(
+        &self,
+        _table_id: i64,
+        _is_index: i64,
+        _hist_id: i64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
+    }
+    async fn read_stats_extended(
+        &self,
+        _table_id: i64,
+        _last_version: u64,
+    ) -> Result<Vec<StatsExtendedRow>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+struct EmptyStorageReader;
+
+#[async_trait]
+impl StatsStorageReader for EmptyStorageReader {
+    async fn open_snapshot(
+        &self,
+        _snapshot_ts: Option<u64>,
+    ) -> Result<Arc<dyn StatsReadSnapshot>, Error> {
+        Ok(Arc::new(EmptySnapshot))
+    }
+}
+
+fn make_loaded_table(table_id: i64, version: u64, num_buckets: usize) -> Arc<Table> {
+    let mut tbl = Table {
+        hist_coll: new_hist_coll(table_id, false, 10_000, 100, 2, 1),
+        version,
+        last_analyze_version: version,
+        col_and_idx_existence_map: Some(Arc::new(new_col_and_index_existence_map_without_size())),
+        ..Table::default()
+    };
+
+    let int_tp = Arc::new(FieldType::new(TypeLonglong));
+    let mut col_hg = new_histogram(1, 500, 0, version, Arc::clone(&int_tp), num_buckets, 80_000);
+    for i in 0..num_buckets {
+        let lo = new_int_datum((i as i64) * 10);
+        let hi = new_int_datum((i as i64) * 10 + 9);
+        col_hg.append_bucket_with_ndv(&lo, &hi, ((i + 1) * 100) as i64, 5, 10);
+    }
+    col_hg.pre_calculate_scalar();
+    let mut top_n = new_top_n(4);
+    for i in 0..4u8 {
+        top_n.append_top_n(vec![i; 16], 100 + u64::from(i));
+    }
+    top_n.sort();
+
+    let mut col = Column::with_histogram(col_hg);
+    col.physical_id = table_id;
+    col.info = Some(Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("c1"),
+        field_type: (*int_tp).clone(),
+        state: StatePublic,
+        ..ColumnInfo::default()
+    }));
+    col.stats_ver = 2;
+    col.top_n = Some(Arc::new(top_n));
+    col.stats_loaded_status = new_stats_full_load_status();
+    tbl.set_col(1, Arc::new(col));
+
+    let blob_tp = Arc::new(FieldType::new(TypeBlob));
+    let mut idx_hg = new_histogram(1, 500, 0, version, blob_tp, num_buckets, 0);
+    for i in 0..num_buckets {
+        let lo = new_bytes_datum(vec![i as u8; 8]);
+        let hi = new_bytes_datum(vec![(i as u8).saturating_add(1); 8]);
+        idx_hg.append_bucket_with_ndv(&lo, &hi, ((i + 1) * 100) as i64, 3, 10);
+    }
+    idx_hg.pre_calculate_scalar();
+    let mut idx = Index::with_histogram(idx_hg);
+    idx.physical_id = table_id;
+    idx.info = Some(Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx1"),
+        state: StatePublic,
+        ..IndexInfo::default()
+    }));
+    idx.stats_ver = 2;
+    idx.stats_loaded_status = new_stats_full_load_status();
+    tbl.set_idx(1, Arc::new(idx));
+
+    Arc::new(tbl)
+}
+
+#[test]
+fn lfu_eviction_copies_table_and_preserves_existing_snapshot() {
+    let tbl_a = make_loaded_table(101, 10, 16);
+    let tbl_b = make_loaded_table(102, 20, 16);
+    let full_cost = tbl_a.memory_usage().total_tracking_mem_usage();
+    assert!(full_cost > 0);
+
+    // Capacity fits only one full table: inserting tbl_b must evict tbl_a.
+    let cache = new_lfu_stats_cache(full_cost + full_cost / 2).expect("new_lfu_stats_cache");
+    cache.put(101, Arc::clone(&tbl_a));
+    let snap_a_before = cache.get(101).expect("tbl_a in cache");
+    assert_eq!(snap_a_before.get_col(1).unwrap().histogram.len(), 16);
+    assert!(snap_a_before.get_col(1).unwrap().top_n.is_some());
+    assert!(snap_a_before.get_col(1).unwrap().is_full_load());
+
+    // Touch tbl_b after insertion, pushing total cost above capacity so tbl_a is evicted.
+    cache.put(102, Arc::clone(&tbl_b));
+    let snap_a_after = cache
+        .get(101)
+        .expect("tbl_a skeleton remains in resultKeySet");
+
+    // Existing snapshot held by concurrent readers MUST remain completely unmodified.
+    assert!(!Arc::ptr_eq(&snap_a_before, &snap_a_after));
+    assert_eq!(snap_a_before.get_col(1).unwrap().histogram.len(), 16);
+    assert!(snap_a_before.get_col(1).unwrap().top_n.is_some());
+    assert!(snap_a_before.get_col(1).unwrap().is_full_load());
+    assert_eq!(snap_a_before.get_idx(1).unwrap().histogram.len(), 16);
+
+    // Evicted entry in resultKeySet had DropEvicted called on its copy.
+    let evicted_col = snap_a_after.get_col(1).unwrap();
+    assert_eq!(evicted_col.histogram.len(), 0);
+    assert!(evicted_col.top_n.is_none());
+    assert!(evicted_col.stats_loaded_status.is_all_evicted());
+    let evicted_idx = snap_a_after.get_idx(1).unwrap();
+    assert_eq!(evicted_idx.histogram.len(), 0);
+    assert!(evicted_idx.stats_loaded_status.is_all_evicted());
+
+    // Shrinking capacity to 1 byte evicts tbl_b as well.
+    let cost_before_shrink = cache.cost();
+    cache.set_capacity(1);
+    let snap_b_after = cache
+        .get(102)
+        .expect("tbl_b skeleton remains in resultKeySet");
+    assert!(
+        snap_b_after
+            .get_col(1)
+            .unwrap()
+            .stats_loaded_status
+            .is_all_evicted()
+    );
+    assert!(cache.cost() < cost_before_shrink);
+    cache.close();
+}
+
+#[test]
+fn map_cache_cow_update_preserves_old_cache_snapshot() {
+    let map_cache = new_map_stats_cache();
+    let t1 = make_loaded_table(1, 100, 4);
+    let t2 = make_loaded_table(2, 200, 4);
+    map_cache.put(1, Arc::clone(&t1));
+    assert_eq!(map_cache.len(), 1);
+    assert_eq!(map_cache.version(), 100);
+
+    let next = map_cache.copy_and_update(&[Arc::clone(&t2)], &[1]);
+    // Old cache snapshot is untouched.
+    assert_eq!(map_cache.len(), 1);
+    assert!(map_cache.get(1).is_some());
+    assert!(map_cache.get(2).is_none());
+    assert_eq!(map_cache.version(), 100);
+
+    // New cache snapshot reflects update + delete + version watermark.
+    assert_eq!(next.len(), 1);
+    assert!(next.get(1).is_none());
+    assert!(next.get(2).is_some());
+    assert_eq!(next.version(), 200);
+}
+
+#[test]
+fn stats_healthy_metrics_buckets_match_go() {
+    handle_metrics::init();
+    assert_eq!(
+        stats_healthy_bucket_index(0),
+        handle_metrics::StatsHealthyBucket0To50
+    );
+    assert_eq!(
+        stats_healthy_bucket_index(49),
+        handle_metrics::StatsHealthyBucket0To50
+    );
+    assert_eq!(
+        stats_healthy_bucket_index(50),
+        handle_metrics::StatsHealthyBucket50To55
+    );
+    assert_eq!(
+        stats_healthy_bucket_index(55),
+        handle_metrics::StatsHealthyBucket55To60
+    );
+    assert_eq!(
+        stats_healthy_bucket_index(65),
+        handle_metrics::StatsHealthyBucket60To70
+    );
+    assert_eq!(
+        stats_healthy_bucket_index(75),
+        handle_metrics::StatsHealthyBucket70To80
+    );
+    assert_eq!(
+        stats_healthy_bucket_index(99),
+        handle_metrics::StatsHealthyBucket80To100
+    );
+    assert_eq!(
+        stats_healthy_bucket_index(100),
+        handle_metrics::StatsHealthyBucket100To100
+    );
+
+    let cache_impl = new_stats_cache_impl_with_inner(new_map_stats_cache(), None);
+    let mut pseudo_hc = new_hist_coll(1, true, 0, 0, 0, 0);
+    pseudo_hc.pseudo = true;
+    let pseudo_tbl = Table {
+        hist_coll: pseudo_hc,
+        ..Table::default()
+    };
+    let small_unanalyzed = Table {
+        // below AutoAnalyzeMinCnt (1000) and not analyzed
+        hist_coll: new_hist_coll(2, true, 10, 0, 0, 0),
+        ..Table::default()
+    };
+    let healthy_100 = Table {
+        hist_coll: new_hist_coll(3, true, 5000, 0, 0, 0),
+        last_analyze_version: 10,
+        ..Table::default()
+    };
+
+    cache_impl.update_stats_cache(CacheUpdate {
+        updated: vec![
+            Arc::new(pseudo_tbl),
+            Arc::new(small_unanalyzed),
+            Arc::new(healthy_100),
+        ],
+        ..CacheUpdate::default()
+    });
+    cache_impl.update_stats_healthy_metrics();
+
+    assert_eq!(tidb_metrics::stats_healthy("[0,100]"), 3.0);
+    assert_eq!(tidb_metrics::stats_healthy("pseudo"), 1.0);
+    assert_eq!(tidb_metrics::stats_healthy("unneeded analyze"), 1.0);
+    assert_eq!(tidb_metrics::stats_healthy("[100,100]"), 1.0);
+}
+
+#[test]
+fn convert_bound_from_blob_handles_int_bit_and_string() {
+    let int_tp = FieldType::new(TypeLonglong);
+    let d = convert_bound_from_blob(
+        &UTCWithAllowInvalidDateCtx,
+        new_bytes_datum(b"42".to_vec()),
+        &int_tp,
+    )
+    .expect("convert int");
+    assert_eq!(d.get_int64(), 42);
+
+    let mut bit_tp = FieldType::new(TypeBit);
+    bit_tp.set_flen(4);
+    let b = convert_bound_from_blob(
+        &UTCWithAllowInvalidDateCtx,
+        new_bytes_datum(b"9".to_vec()),
+        &bit_tp,
+    )
+    .expect("convert bit");
+    let (bit_val, bit_res) = b.get_mysql_bit().to_int(&UTCWithAllowInvalidDateCtx);
+    bit_res.expect("to_int");
+    assert_eq!(bit_val, 9);
+
+    // Overflowing BIT(4) returns ErrDataTooLong.
+    let overflow = convert_bound_from_blob(
+        &UTCWithAllowInvalidDateCtx,
+        new_bytes_datum(b"31".to_vec()),
+        &bit_tp,
+    );
+    assert!(overflow.is_err());
+
+    let vc_tp = FieldType::new(TypeVarchar);
+    let s = convert_bound_from_blob(
+        &UTCWithAllowInvalidDateCtx,
+        new_bytes_datum(b"hello".to_vec()),
+        &vc_tp,
+    )
+    .expect("convert varchar");
+    assert_eq!(s.get_bytes(), b"hello");
+}
+
+#[tokio::test]
+async fn stats_meta_for_update_is_blocked_on_read_only_node() {
+    let snap = EmptySnapshot;
+    let err = stats_meta_count_and_modify_count_for_update(&snap, 10)
+        .await
+        .expect_err("FOR UPDATE must be blocked");
+    assert_eq!(blocked_by(&err), Some("X"));
+}
+
+#[test]
+fn gen_init_stats_sql_helpers_match_go() {
+    assert!(gen_init_stats_histograms_sql(false).ends_with(" order by table_id"));
+    assert!(
+        gen_init_stats_histograms_sql(true)
+            .contains(" where table_id >= %? and table_id < %? order by table_id")
+    );
+    assert!(
+        gen_init_stats_top_n_sql_for_indexes(true)
+            .contains("where is_index = 1 and table_id >= %? and table_id < %? order by table_id")
+    );
+    assert!(
+        gen_init_stats_buckets_sql_for_indexes(true)
+            .contains("where is_index=1 and table_id >= %? and table_id < %? order by table_id")
+    );
+}
+
+#[test]
+fn handle_system_table_and_temp_table_pseudo_caching_and_clean_fake_items() {
+    let data = new_data();
+    let mysql_db = Arc::new(DBInfo {
+        id: 1,
+        name: CIStr::new("mysql"),
+        state: StatePublic,
+        ..DBInfo::default()
+    });
+    let user_db = Arc::new(DBInfo {
+        id: 2,
+        name: CIStr::new("sbtest"),
+        state: StatePublic,
+        ..DBInfo::default()
+    });
+    data.add_db_arc(0, Arc::clone(&mysql_db));
+    data.add_db_arc(0, Arc::clone(&user_db));
+
+    let mut pk_ft = FieldType::new(TypeLonglong);
+    pk_ft.add_flag(PriKeyFlag);
+    let col_id = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        field_type: pk_ft,
+        state: StatePublic,
+        ..ColumnInfo::default()
+    });
+
+    let sys_tbl_info = Arc::new(TableInfo {
+        id: 10,
+        dbid: 1,
+        name: CIStr::new("stats_meta"),
+        columns: Some(vec![Arc::clone(&col_id)]),
+        pk_is_handle: true,
+        state: StatePublic,
+        temp_table_type: TempTableNone,
+        ..TableInfo::default()
+    });
+    let user_tbl_info = Arc::new(TableInfo {
+        id: 20,
+        dbid: 2,
+        name: CIStr::new("sbtest1"),
+        columns: Some(vec![Arc::clone(&col_id)]),
+        indices: Some(vec![Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("k_1"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("id"),
+                offset: 0,
+                length: -1,
+                ..IndexColumn::default()
+            }]),
+            state: StatePublic,
+            ..IndexInfo::default()
+        })]),
+        pk_is_handle: true,
+        state: StatePublic,
+        temp_table_type: TempTableNone,
+        ..TableInfo::default()
+    });
+    let temp_tbl_info = Arc::new(TableInfo {
+        id: 30,
+        dbid: 2,
+        name: CIStr::new("tmp_t"),
+        columns: Some(vec![Arc::clone(&col_id)]),
+        pk_is_handle: true,
+        state: StatePublic,
+        temp_table_type: TempTableLocal,
+        ..TableInfo::default()
+    });
+
+    data.add(
+        TableItem {
+            db_name: CIStr::new("mysql"),
+            db_id: 1,
+            table_name: CIStr::new("stats_meta"),
+            table_id: 10,
+            schema_version: 0,
+            tomb: false,
+        },
+        table_from_meta(Default::default(), Arc::clone(&sys_tbl_info)).unwrap(),
+    );
+    data.add(
+        TableItem {
+            db_name: CIStr::new("sbtest"),
+            db_id: 2,
+            table_name: CIStr::new("sbtest1"),
+            table_id: 20,
+            schema_version: 0,
+            tomb: false,
+        },
+        table_from_meta(Default::default(), Arc::clone(&user_tbl_info)).unwrap(),
+    );
+
+    let is = Arc::new(new_info_schema_v2(None, None, data));
+    let is_provider = {
+        let is = Arc::clone(&is);
+        Arc::new(move || Some(Arc::clone(&is)))
+    };
+
+    let handle = new_handle(
+        Duration::from_secs(3),
+        Arc::new(EmptyStorageReader),
+        Some(is_provider),
+    )
+    .expect("new_handle");
+
+    // System table returns pseudo but is NOT cached; dbID 1 is recorded in systemDBIDCache.
+    let sys_stats = handle.get_physical_table_stats(10, &sys_tbl_info);
+    assert!(sys_stats.pseudo);
+    assert!(handle.get_non_pseudo_physical_table_stats(10).is_none());
+    assert_eq!(handle.get_system_db_id_cache_len_for_test(), 1);
+
+    // Temp table returns pseudo and is NOT cached.
+    let tmp_stats = handle.get_physical_table_stats(30, &temp_tbl_info);
+    assert!(tmp_stats.pseudo);
+    assert!(handle.get_non_pseudo_physical_table_stats(30).is_none());
+
+    // User table returns pseudo AND caches it.
+    let user_stats = handle.get_physical_table_stats(20, &user_tbl_info);
+    assert!(user_stats.pseudo);
+    assert!(handle.get_non_pseudo_physical_table_stats(20).is_some());
+
+    // CleanFakeItemsForShowHistInFlights drops items for non-existent tables.
+    AsyncLoadHistogramNeededItems.clear();
+    let missing_item = TableItemID {
+        table_id: 99999,
+        id: 1,
+        is_index: false,
+        is_sync_load_failed: false,
+    };
+    AsyncLoadHistogramNeededItems.insert(missing_item.clone(), true);
+    let kept = clean_fake_items_for_show_hist_in_flights(handle.stats_cache());
+    assert_eq!(kept, 0);
+    assert_eq!(AsyncLoadHistogramNeededItems.length(), 0);
+
+    // Pseudo table helper smoke check and handle.clear() resets systemDBIDCache.
+    let _ = pseudo_table(&user_tbl_info, false, false);
+    handle.clear();
+    assert_eq!(handle.get_system_db_id_cache_len_for_test(), 0);
+    handle.close();
+}
+
+fn make_v2_table_with_retained_skeleton_cost(
+    table_id: i64,
+    version: u64,
+    num_buckets: usize,
+) -> Arc<Table> {
+    let base = make_loaded_table(table_id, version, num_buckets);
+    let mut tbl = base.copy();
+    // Version2 column with CMSketch: Column::drop_unnecessary_data retains CMSketch for stats_ver >= 2.
+    if let Some(col_arc) = tbl.get_col(1) {
+        let mut col = (**col_arc).clone();
+        col.cm_sketch = Some(Arc::new(new_cm_sketch(5, 256)));
+        tbl.set_col(1, Arc::new(col));
+    }
+    // InitStats-style pre-allocated AllEvicted index histogram: HistColl::drop_evicted skips it.
+    let blob_tp = Arc::new(FieldType::new(TypeBlob));
+    let mut idx2_hg = new_histogram(2, 100, 0, version, blob_tp, 16, 0);
+    let lo = new_bytes_datum(vec![0x01; 8]);
+    let hi = new_bytes_datum(vec![0x02; 8]);
+    idx2_hg.append_bucket_with_ndv(&lo, &hi, 100, 2, 10);
+    let mut idx2 = Index::with_histogram(idx2_hg);
+    idx2.physical_id = table_id;
+    idx2.info = Some(Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("idx2_evicted"),
+        state: StatePublic,
+        ..IndexInfo::default()
+    }));
+    idx2.stats_ver = 2;
+    idx2.stats_loaded_status = new_stats_all_evicted_status();
+    tbl.set_idx(2, Arc::new(idx2));
+    Arc::new(tbl)
+}
+
+fn tracked_sum(cache: &tidb_statistics::handle::cache::StatsCache) -> i64 {
+    cache
+        .values()
+        .iter()
+        .map(|t| t.memory_usage().total_tracking_mem_usage())
+        .sum()
+}
+
+#[test]
+fn lfu_reinsert_evicted_and_rejected_skeleton_cost_stays_exact() {
+    let t1 = make_v2_table_with_retained_skeleton_cost(1, 10, 16);
+    let t2 = make_v2_table_with_retained_skeleton_cost(2, 20, 16);
+    let oversized = make_v2_table_with_retained_skeleton_cost(3, 30, 128);
+
+    // Confirm post-eviction skeleton retains strictly positive tracked memory.
+    let mut probe = t1.copy();
+    probe.drop_evicted();
+    let skeleton_cost = probe.memory_usage().total_tracking_mem_usage();
+    let full_cost = t1.memory_usage().total_tracking_mem_usage();
+    assert!(
+        skeleton_cost > 0 && skeleton_cost < full_cost,
+        "expected 0 < skeleton_cost ({skeleton_cost}) < full_cost ({full_cost})"
+    );
+    let oversized_cost = oversized.memory_usage().total_tracking_mem_usage();
+    assert!(oversized_cost > full_cost + full_cost / 2);
+
+    // Quota fits one full table, forcing eviction on second table and rejection on `oversized`.
+    let cap = full_cost + full_cost / 2;
+    let cache = new_lfu_stats_cache(cap).expect("new_lfu_stats_cache");
+
+    // Repeated evict -> re-put -> evict cycles must never leak skeleton cost.
+    cache.put(1, Arc::clone(&t1));
+    assert_eq!(cache.cost(), tracked_sum(&cache));
+    for round in 0..8u64 {
+        cache.put(
+            2,
+            make_v2_table_with_retained_skeleton_cost(2, 20 + round, 16),
+        );
+        assert_eq!(cache.cost(), tracked_sum(&cache));
+        assert!(!cache.get(1).unwrap().get_col(1).unwrap().is_full_load());
+
+        cache.put(
+            1,
+            make_v2_table_with_retained_skeleton_cost(1, 30 + round, 16),
+        );
+        assert_eq!(cache.cost(), tracked_sum(&cache));
+        assert!(!cache.get(2).unwrap().get_col(1).unwrap().is_full_load());
+    }
+
+    // Repeated rejection -> re-put (still oversized) -> re-put (now fits) cycles.
+    for round in 0..4u64 {
+        cache.put(
+            3,
+            make_v2_table_with_retained_skeleton_cost(3, 100 + round, 128),
+        );
+        assert_eq!(cache.cost(), tracked_sum(&cache));
+        assert!(!cache.get(3).unwrap().get_col(1).unwrap().is_full_load());
+    }
+    cache.put(3, make_v2_table_with_retained_skeleton_cost(3, 200, 16));
+    assert_eq!(cache.cost(), tracked_sum(&cache));
+    assert!(cache.get(3).unwrap().get_col(1).unwrap().is_full_load());
+
+    // Delete both evicted skeletons and resident entries; final cost must return to 0.
+    cache.update(&[], &[1], false);
+    assert_eq!(cache.cost(), tracked_sum(&cache));
+    cache.update(&[], &[2], false);
+    assert_eq!(cache.cost(), tracked_sum(&cache));
+    cache.update(&[], &[3], false);
+    assert_eq!(cache.cost(), 0);
+    assert_eq!(tracked_sum(&cache), 0);
+    let _ = t2;
+    cache.close();
+}
+
+#[tokio::test]
+async fn handle_init_stats_done_is_sticky_latch() {
+    let handle =
+        new_handle(Duration::from_secs(3), Arc::new(EmptyStorageReader), None).expect("new_handle");
+    assert!(!handle.is_init_stats_done());
+
+    let h_waiter = Arc::clone(&handle);
+    let waiter = tokio::spawn(async move {
+        h_waiter.wait_init_stats_done().await;
+    });
+    tokio::task::yield_now().await;
+    handle.mark_init_stats_done();
+    assert!(handle.is_init_stats_done());
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("pre-registered waiter timed out")
+        .expect("waiter task panicked");
+
+    // Subsequent callers after completion must return immediately without blocking.
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(1), handle.wait_init_stats_done())
+            .await
+            .expect("post-completion wait_init_stats_done hung");
+    }
+    handle.close();
+}
+
+#[test]
+fn stats_sample_logger_isolates_level_and_message() {
+    use tidb_base::structured_log::LogLevel;
+    let sampler = handle_logutil::stats_sample_logger();
+    let msg_a = "vs2_06a_sampler_test_msg_a";
+    let msg_b = "vs2_06a_sampler_test_msg_b";
+
+    // First emit succeeds, immediate repeat for same (level, msg) is suppressed.
+    assert!(sampler.should_emit(LogLevel::Info, msg_a));
+    assert!(!sampler.should_emit(LogLevel::Info, msg_a));
+    // Distinct message and distinct level are NOT suppressed by (Info, msg_a).
+    assert!(sampler.should_emit(LogLevel::Error, msg_b));
+    assert!(sampler.should_emit(LogLevel::Error, msg_a));
+}

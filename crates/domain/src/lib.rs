@@ -18,13 +18,15 @@ pub mod meta_policy;
 pub mod plan_cache;
 pub mod schema_checker;
 pub mod schema_validator;
+pub mod stats_kv;
 pub mod syncer;
 pub mod upgrade_guard;
 
 pub use domain::{
-    AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, Domain, DomainInitConfig, ErrInfoSchemaChanged,
-    ErrInfoSchemaExpired, RelatedSchemaChange, ReleaseServerIdFn, SelfVersionGate, new_domain,
-    new_domain_with_lease, new_domain_with_lease_and_guard,
+    AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_SCHEMA_RELOAD_INTERVAL, Domain,
+    DomainInitConfig, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange,
+    ReleaseServerIdFn, SelfVersionGate, new_domain, new_domain_with_lease,
+    new_domain_with_lease_and_guard, schema_reload_interval,
 };
 #[cfg(feature = "etcd")]
 pub use infosync::EtcdClientBackend;
@@ -53,6 +55,7 @@ pub use schema_checker::{
 pub use schema_validator::{
     CheckResult, FlashbackKiller, SchemaValidator, SchemaVerGetter, new_schema_validator,
 };
+pub use stats_kv::{DomainStatsReadSnapshot, DomainStatsStorageReader};
 pub use syncer::{
     DDL_SESSION_TTL, DDLAllSchemaVersions, DDLAllSchemaVersionsByJob, DDLGlobalSchemaVersion,
     EtcdSchemaSyncer, GlobalVersionEvent, InitialVersion, KEY_OP_DEFAULT_RETRY_CNT,

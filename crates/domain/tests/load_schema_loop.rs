@@ -218,7 +218,7 @@ async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
-async fn default_lease_is_15s_and_syncer_is_none_by_default() {
+async fn default_lease_is_45s_and_reload_interval_is_15s() {
     let store = Arc::new(MvccStore::default());
     let t1 = table(110, "t1");
     let ts = now_ts();
@@ -228,13 +228,30 @@ async fn default_lease_is_15s_and_syncer_is_none_by_default() {
         .push((ts, Arc::new(state(1, &[&t1], &[create_diff(1, 110)]))));
 
     let domain = new_domain(Arc::clone(&store) as Arc<dyn Storage>);
-    assert_eq!(domain.get_schema_lease(), Duration::from_secs(15));
+    assert_eq!(domain.get_schema_lease(), Duration::from_secs(45));
     assert_eq!(domain.get_schema_lease(), DEFAULT_SCHEMA_LEASE);
+    assert_eq!(domain.schema_reload_interval(), Duration::from_secs(15));
+    assert_eq!(
+        domain.schema_reload_interval(),
+        tidb_domain::DEFAULT_SCHEMA_RELOAD_INTERVAL
+    );
     assert!(domain.schema_syncer().is_none());
     assert!(domain.is_lease_expired());
 
     domain.reload().await.unwrap();
     assert!(!domain.is_lease_expired());
+
+    // Shorter leases cap reload interval at lease / 2 (floor 1ms).
+    let short = new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_secs(10),
+    );
+    assert_eq!(short.schema_reload_interval(), Duration::from_secs(5));
+    let tiny = new_domain_with_lease(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Duration::from_millis(40),
+    );
+    assert_eq!(tiny.schema_reload_interval(), Duration::from_millis(20));
 
     // Closing even before any loop subscribes returns cleanly.
     domain.close().await;
