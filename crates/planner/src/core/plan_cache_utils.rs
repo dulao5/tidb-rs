@@ -56,6 +56,12 @@ pub trait InfoSchemaLookup: Send + Sync {
     /// `TableByID(ctx, id)`.
     // glue: interface method infoschema.InfoSchema.TableByID
     fn table_by_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error>;
+    /// `FindTableByTblOrPartID(is, id)`: look up a table by logical table ID or physical
+    /// partition ID. Defaults to [`Self::table_by_id`] for minimal/mock lookups.
+    // glue: interface method infoschema.FindTableByTblOrPartID
+    fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        self.table_by_id(id)
+    }
     /// `SchemaByID(id)`: the database's name.
     // glue: interface method infoschema.InfoSchema.SchemaByID
     fn schema_name_by_id(&self, id: i64) -> Option<CIStr>;
@@ -127,6 +133,16 @@ impl InfoSchemaLookup for InfoSchemaV2 {
             Ok(t) => Ok(t.map(|t| Arc::clone(t.meta()))),
             Err(()) => Err(not_resident()),
         }
+    }
+    // glue: interface method infoschema.FindTableByTblOrPartID (infoschemaV2 without the TiKV load)
+    fn find_table_by_tbl_or_part_id(&self, id: i64) -> Result<Option<Arc<TableInfo>>, Error> {
+        if let Some(tbl) = InfoSchemaLookup::table_by_id(self, id)? {
+            return Ok(Some(tbl));
+        }
+        let Some(table_id) = self.table_id_by_partition_id(id) else {
+            return Ok(None);
+        };
+        InfoSchemaLookup::table_by_id(self, table_id)
     }
     // glue: interface method infoschema.InfoSchema.SchemaByID
     fn schema_name_by_id(&self, id: i64) -> Option<CIStr> {

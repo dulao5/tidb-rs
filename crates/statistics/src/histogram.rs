@@ -15,15 +15,27 @@
 
 use std::sync::Arc;
 
+use tidb_base::Error;
+use tidb_base::errors::trace;
+use tidb_base::gostd::math::pow as go_pow;
+use tidb_base::gostd::time::Location;
+use tidb_base::mysql::{TypeBlob, has_unsigned_flag};
 use tidb_chunk::Chunk;
 use tidb_chunk::chunk::new_chunk_with_capacity;
 use tidb_chunk::compare::compare as chunk_compare;
+use tidb_kv::key::Key;
 use tidb_parser::gocharset::CollationBin;
 use tidb_parser::types::ETString;
 use tidb_parser::types::FieldType;
+use tidb_sessionctx::ranger::types::Range;
+use tidb_sessionctx::stmtctx::StatementContext;
+use tidb_sessionctx::variable::session::SessionVars;
+use tidb_tablecodec::tablecodec;
+use tidb_types::context::Context as TypeContext;
 use tidb_types::datum::*;
+use tidb_types::field_type::new_field_type;
 
-use crate::scalar::Scalar;
+use crate::scalar::{Scalar, common_prefix_length, convert_datum_to_scalar};
 
 /// Histogram represents statistics for a column or index.
 #[derive(Clone, Debug)]
@@ -436,24 +448,450 @@ impl Histogram {
             correlation: self.correlation,
         }
     }
+
+    /// DecodeTo decodes the histogram bucket values into `tp`.
+    // go: Histogram.DecodeTo L1
+    pub fn decode_to(
+        &mut self,
+        tp: Arc<FieldType>,
+        time_zone: Option<&Arc<Location>>,
+    ) -> Result<(), Error> {
+        let old_bounds = std::mem::replace(&mut self.bounds, new_chunk_with_capacity(&[&*tp], 0));
+        let n = old_bounds.num_rows();
+        self.bounds = new_chunk_with_capacity(&[&*tp], n);
+        self.tp = tp;
+        for i in 0..n {
+            let row = old_bounds.get_row(i);
+            let datum = tablecodec::decode_column_value(row.get_bytes(0), &self.tp, time_zone)
+                .map_err(trace)?;
+            self.bounds.append_datum(0, &datum);
+        }
+        Ok(())
+    }
+
+    /// ConvertTo converts the histogram bucket values into `tp`.
+    // go: Histogram.ConvertTo L1
+    pub fn convert_to(&self, tctx: &TypeContext, tp: Arc<FieldType>) -> Result<Histogram, Error> {
+        let mut hist = new_histogram(
+            self.id,
+            self.ndv,
+            self.null_count,
+            self.last_update_version,
+            Arc::clone(&tp),
+            self.len(),
+            self.tot_col_size,
+        );
+        hist.correlation = self.correlation;
+        for i in 0..self.bounds.num_rows() {
+            let mut d = self.bounds.get_row(i).get_datum(0, &self.tp);
+            let (d, err) = d.convert_to(tctx, &tp);
+            if let Err(e) = err {
+                return Err(trace(e));
+            }
+            hist.bounds.append_datum(0, &d);
+        }
+        hist.buckets = self.buckets.clone();
+        Ok(hist)
+    }
+
+    /// GetIncreaseFactor will return a factor of data increasing after the last analysis.
+    // go: Histogram.GetIncreaseFactor L1
+    pub fn get_increase_factor(&self, total_count: i64) -> f64 {
+        let column_count = self.total_row_count();
+        if column_count == 0.0 {
+            // avoid dividing by 0
+            return 1.0;
+        }
+        total_count as f64 / column_count
+    }
+
+    // go: Histogram.typeMatch L1
+    fn type_match(&self, ranges: &[Range]) -> bool {
+        let kind = self.get_lower(0).kind();
+        for ran in ranges {
+            if !check_kind(&ran.low_val, kind) || !check_kind(&ran.high_val, kind) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// SplitRange splits the range according to the histogram lower bound.
+    // go: Histogram.SplitRange L1
+    pub fn split_range(
+        &self,
+        sc: &StatementContext,
+        old_ranges: &[Range],
+        encoded: bool,
+    ) -> (Vec<Range>, bool) {
+        if !self.type_match(old_ranges) {
+            return (old_ranges.to_vec(), false);
+        }
+        // Treat the only buckets as (-inf, +inf), so we do not need split it.
+        if self.len() == 1 {
+            return (old_ranges.to_vec(), true);
+        }
+        let mut ranges: Vec<Range> = old_ranges.to_vec();
+        let mut split: Vec<Range> = Vec::with_capacity(ranges.len());
+        let mut start: usize = 0;
+        while start < ranges.len() {
+            // Find the first bound that greater than the LowVal.
+            let mut idx = self.bounds.upper_bound(0, &ranges[start].low_val[0]);
+            // Treat last bucket's upper bound as +inf, so we do not need split any more.
+            if idx + 1 >= self.bounds.num_rows() {
+                split.extend_from_slice(&ranges[start..]);
+                break;
+            }
+            // Treat first buckets's lower bound as -inf, just increase it to the next lower bound.
+            if idx == 0 {
+                idx = 2;
+            }
+            // Get the next lower bound.
+            if idx % 2 == 1 {
+                idx += 1;
+            }
+            let lower_bound = self.bounds.get_row(idx);
+            let mut i = start;
+            // Find the first range that need to be split by the lower bound.
+            while i < ranges.len() {
+                if chunk_compare(lower_bound, 0, &ranges[i].high_val[0]) <= 0 {
+                    break;
+                }
+                i += 1;
+            }
+            split.extend_from_slice(&ranges[start..i]);
+            start = i;
+            if start >= ranges.len() {
+                break;
+            }
+            // Split according to the lower bound.
+            let cmp = chunk_compare(lower_bound, 0, &ranges[start].low_val[0]);
+            if cmp > 0 {
+                let lower = lower_bound.get_datum(0, &self.tp);
+                let new_range = Range {
+                    low_exclude: ranges[start].low_exclude,
+                    low_val: vec![ranges[start].low_val[0].clone()],
+                    high_val: vec![lower.clone()],
+                    high_exclude: true,
+                    collators: ranges[start].collators.clone(),
+                };
+                if valid_range(sc, &new_range, encoded) {
+                    split.push(new_range);
+                }
+                ranges[start].low_val[0] = lower;
+                ranges[start].low_exclude = false;
+                if !valid_range(sc, &ranges[start], encoded) {
+                    start += 1;
+                }
+            }
+        }
+        (split, true)
+    }
+
+    /// IsIndexHist checks whether current histogram is one for index.
+    // go: Histogram.IsIndexHist L1
+    pub fn is_index_hist(&self) -> bool {
+        self.tp.get_type() == TypeBlob
+    }
+
+    /// AvgCountPerNotNullValue gets the average row count per value by the data of histogram.
+    // go: Histogram.AvgCountPerNotNullValue L1
+    pub fn avg_count_per_not_null_value(&self, total_count: i64) -> f64 {
+        let factor = self.get_increase_factor(total_count);
+        let total_not_null = self.not_null_count() * factor;
+        let cur_ndv = go_max(self.ndv as f64 * factor, 1.0);
+        total_not_null / cur_ndv
+    }
+
+    /// OutOfRange checks if the datum is out of range.
+    // go: Histogram.OutOfRange L1
+    pub fn out_of_range(&self, val: &Datum) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        chunk_compare(self.bounds.get_row(0), 0, val) > 0
+            || chunk_compare(self.bounds.get_row(self.bounds.num_rows() - 1), 0, val) < 0
+    }
+
+    /// OutOfRangeRowCount estimates the row count of part of `[l_datum, r_datum]` which is out of range of the histogram.
+    // go: Histogram.OutOfRangeRowCount L1 [M-FMA]
+    pub fn out_of_range_row_count(
+        &self,
+        vars: &SessionVars,
+        l_datum: &Datum,
+        r_datum: &Datum,
+        realtime_row_count: i64,
+        modify_count: i64,
+        hist_ndv: i64,
+    ) -> f64 {
+        if self.is_empty() {
+            return 0.0;
+        }
+        if modify_count == 0 {
+            return 0.0;
+        }
+        let mut common_prefix = 0;
+        let first_lower = self.get_lower(0);
+        let last_upper = self.get_upper(self.len() - 1);
+        if first_lower.kind() == KindBytes || first_lower.kind() == KindString {
+            common_prefix = common_prefix_length(&[
+                first_lower.get_bytes(),
+                last_upper.get_bytes(),
+                l_datum.get_bytes(),
+                r_datum.get_bytes(),
+            ]);
+        }
+
+        let mut l = convert_datum_to_scalar(l_datum, common_prefix);
+        let mut r = convert_datum_to_scalar(r_datum, common_prefix);
+        let unsigned = has_unsigned_flag(self.tp.get_flag());
+        if unsigned {
+            if l < 0.0 {
+                l = 0.0;
+            }
+            if r < 0.0 {
+                r = 0.0;
+            }
+        }
+        if l >= r {
+            return 0.0;
+        }
+
+        let allow_use_modify_count = vars.get_opt_objective() != "determinate";
+
+        let hist_l = convert_datum_to_scalar(&first_lower, common_prefix);
+        let hist_r = convert_datum_to_scalar(&last_upper, common_prefix);
+        let hist_width = hist_r - hist_l;
+        let mut hist_invalid = false;
+        if hist_width <= 0.0 {
+            if !allow_use_modify_count {
+                return 0.0;
+            }
+            hist_invalid = true;
+        }
+        if hist_width.is_infinite() && hist_width.is_sign_positive() {
+            if !allow_use_modify_count {
+                return 0.0;
+            }
+            hist_invalid = true;
+        }
+        let bound_l = hist_l - hist_width;
+        let bound_r = hist_r + hist_width;
+
+        let mut left_percent = 0.0;
+        let mut right_percent = 0.0;
+
+        if !hist_invalid {
+            let mut actual_l = l;
+            let mut actual_r = r;
+            if actual_l < hist_l && actual_r > bound_l {
+                if actual_l < bound_l {
+                    actual_l = bound_l;
+                }
+                if actual_r > hist_l {
+                    actual_r = hist_l;
+                }
+                left_percent = (go_pow(actual_r - bound_l, 2.0) - go_pow(actual_l - bound_l, 2.0))
+                    / go_pow(hist_width, 2.0);
+            }
+
+            actual_l = l;
+            actual_r = r;
+            if actual_l < bound_r && actual_r > hist_r {
+                if actual_l < hist_r {
+                    actual_l = hist_r;
+                }
+                if actual_r > bound_r {
+                    actual_r = bound_r;
+                }
+                right_percent = (go_pow(bound_r - actual_l, 2.0) - go_pow(bound_r - actual_r, 2.0))
+                    / go_pow(hist_width, 2.0);
+            }
+        }
+
+        // [M-FMA] histogram.go:1073: leftPercent*0.5 + rightPercent*0.5
+        let total_percent = go_min(madd(left_percent * 0.5, right_percent, 0.5), 1.0);
+        let mut row_count = total_percent * self.not_null_count();
+
+        let one_value = if hist_ndv > 0 {
+            self.not_null_count() / hist_ndv as f64
+        } else {
+            row_count
+        };
+
+        if !allow_use_modify_count {
+            return go_min(row_count, one_value);
+        }
+
+        let added_rows = realtime_row_count as f64 - self.total_row_count();
+        let added_pct = added_rows / realtime_row_count as f64;
+        if added_pct > total_percent {
+            let out_of_range_added = added_rows * total_percent;
+            row_count = go_max(go_max(row_count, out_of_range_added), one_value);
+        }
+
+        go_min(row_count, modify_count as f64)
+    }
+
+    /// TruncateHistogram truncates the histogram to `num_bkt` buckets.
+    // go: Histogram.TruncateHistogram L1
+    pub fn truncate_histogram(&self, num_bkt: usize) -> Histogram {
+        let mut hist = self.copy();
+        hist.buckets.truncate(num_bkt);
+        hist.bounds.truncate_to(num_bkt * 2);
+        hist
+    }
+}
+
+/// HistogramEqual tests if two histograms are equal.
+// go: HistogramEqual L1
+pub fn histogram_equal(a: &Histogram, b: &Histogram, ignore_id: bool) -> bool {
+    if ignore_id {
+        let mut b_copy = b.copy();
+        b_copy.id = a.id;
+        return a.to_string(0) == b_copy.to_string(0);
+    }
+    a.to_string(0) == b.to_string(0)
+}
+
+/// validRange checks if the range is valid; used by `SplitRange` to remove invalid ranges.
+// go: validRange L1
+fn valid_range(sc: &StatementContext, ran: &Range, encoded: bool) -> bool {
+    let (mut low, mut high) = if encoded {
+        (
+            ran.low_val[0].get_bytes().to_vec(),
+            ran.high_val[0].get_bytes().to_vec(),
+        )
+    } else {
+        let mut low_buf = Vec::new();
+        let err = tidb_codec::codec::encode_key(
+            &sc.time_zone(),
+            &mut low_buf,
+            std::slice::from_ref(&ran.low_val[0]),
+        );
+        if let Err(e) = err
+            && sc.handle_error(e).is_err()
+        {
+            return false;
+        }
+        let mut high_buf = Vec::new();
+        let err = tidb_codec::codec::encode_key(
+            &sc.time_zone(),
+            &mut high_buf,
+            std::slice::from_ref(&ran.high_val[0]),
+        );
+        if let Err(e) = err
+            && sc.handle_error(e).is_err()
+        {
+            return false;
+        }
+        (low_buf, high_buf)
+    };
+    if ran.low_exclude {
+        low = Key::from(low).prefix_next().to_vec();
+    }
+    if !ran.high_exclude {
+        high = Key::from(high).prefix_next().to_vec();
+    }
+    low < high
+}
+
+// go: checkKind L1
+fn check_kind(vals: &[Datum], mut kind: u8) -> bool {
+    if kind == KindString {
+        kind = KindBytes;
+    }
+    for val in vals {
+        let mut val_kind = val.kind();
+        if val_kind == KindNull || val_kind == KindMinNotNull || val_kind == KindMaxValue {
+            continue;
+        }
+        if val_kind == KindString {
+            val_kind = KindBytes;
+        }
+        if val_kind != kind {
+            return false;
+        }
+        // Only check the first non-null value.
+        break;
+    }
+    true
+}
+
+/// DeepSlice shallowly clones a slice.
+// go: DeepSlice L1
+pub fn deep_slice<T: Clone>(s: &[T]) -> Vec<T> {
+    s.to_vec()
+}
+
+/// HistogramFromProto converts Histogram from its protobuf representation.
+/// Note that we will set BytesDatum for the lower/upper bound in the bucket; decode happens later.
+// go: HistogramFromProto L1
+pub fn histogram_from_proto(proto_hg: &tipb::Histogram) -> Histogram {
+    let tp = Arc::new(new_field_type(TypeBlob));
+    let buckets = proto_hg.get_buckets();
+    let mut hg = new_histogram(0, proto_hg.get_ndv(), 0, 0, tp, buckets.len(), 0);
+    for bucket in buckets {
+        let lower = new_bytes_datum(bucket.get_lower_bound().to_vec());
+        let upper = new_bytes_datum(bucket.get_upper_bound().to_vec());
+        if bucket.has_ndv() {
+            hg.append_bucket_with_ndv(
+                &lower,
+                &upper,
+                bucket.get_count(),
+                bucket.get_repeats(),
+                bucket.get_ndv(),
+            );
+        } else {
+            hg.append_bucket(&lower, &upper, bucket.get_count(), bucket.get_repeats());
+        }
+    }
+    hg
+}
+
+/// GetIndexPrefixLens returns an array of cumulative encoded byte lengths for each column in an index key.
+// go: GetIndexPrefixLens L1
+pub fn get_index_prefix_lens(mut data: &[u8], num_cols: usize) -> Result<Vec<usize>, Error> {
+    let mut prefix_lens = Vec::with_capacity(num_cols);
+    let mut prefix_len = 0usize;
+    while !data.is_empty() {
+        let (col_data, rest) = tidb_codec::codec::cut_one(data)?;
+        data = rest;
+        prefix_len += col_data.len();
+        prefix_lens.push(prefix_len);
+    }
+    Ok(prefix_lens)
 }
 
 /// ValueToString converts a possible encoded value to a formatted string. If the value is encoded, then
 /// idxCols equals to number of origin values, else idxCols is 0.
-///
-/// Go's `vars` argument is nil at the only ported caller (`BucketToString`) and
-/// `idxColumnTypes` is nil there too; both are dropped.
 // go: ValueToString L1 [M-ERRVAL]
-pub fn value_to_string(value: &Datum, idx_cols: usize) -> (Vec<u8>, Result<(), tidb_base::Error>) {
+pub fn value_to_string(value: &Datum, idx_cols: usize) -> (Vec<u8>, Result<(), Error>) {
+    value_to_string_with_vars(None, value, idx_cols, None)
+}
+
+/// Full Go `ValueToString(vars, value, idxCols, idxColumnTypes)` (used by `TopN.DecodedString`).
+// go-part: ValueToString (with optional SessionVars timezone and idxColumnTypes)
+pub fn value_to_string_with_vars(
+    vars: Option<&SessionVars>,
+    value: &Datum,
+    idx_cols: usize,
+    idx_column_types: Option<&[u8]>,
+) -> (Vec<u8>, Result<(), Error>) {
     if idx_cols == 0 {
         return match value.to_string() {
             Ok(s) => (s, Ok(())),
             Err(e) => (Vec::new(), Err(e)),
         };
     }
+    let loc = vars.map(|v| v.location());
     // Ignore the error and treat remaining part that cannot decode successfully as bytes.
-    let (mut decoded_vals, remained, _err) =
-        tidb_codec::codec::decode_range(value.get_bytes(), idx_cols, None, None);
+    let (mut decoded_vals, remained, _err) = tidb_codec::codec::decode_range(
+        value.get_bytes(),
+        idx_cols,
+        idx_column_types,
+        loc.as_ref(),
+    );
     // Ignore err explicit to pass errcheck.
     if !remained.is_empty() {
         decoded_vals.push(new_bytes_datum(remained.to_vec()));
@@ -473,6 +911,7 @@ pub(crate) fn madd(z: f64, x: f64, y: f64) -> f64 {
     #[cfg(any(
         target_arch = "aarch64",
         all(target_arch = "powerpc64", target_endian = "little"),
+        target_arch = "s390x",
         target_arch = "riscv64",
         target_arch = "loongarch64"
     ))]
@@ -482,6 +921,7 @@ pub(crate) fn madd(z: f64, x: f64, y: f64) -> f64 {
     #[cfg(not(any(
         target_arch = "aarch64",
         all(target_arch = "powerpc64", target_endian = "little"),
+        target_arch = "s390x",
         target_arch = "riscv64",
         target_arch = "loongarch64"
     )))]

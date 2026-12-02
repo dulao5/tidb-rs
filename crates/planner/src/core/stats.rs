@@ -664,7 +664,37 @@ fn get_group_ndvs(ds: &DataSource, col_groups: &[Vec<Arc<Column>>]) -> Vec<Group
     ndvs
 }
 
-// glue: stub of getTblInfoForUsedStatsByPhysicalID, blocked-by:D14.2 (the statement's record of the used statistics, read by the slow log and EXPLAIN ANALYZE: not carried, see the module doc)
+/// `getTblInfoForUsedStatsByPhysicalID`: look up table/partition name and `TableInfo` by
+/// physical ID for used-stats recording (wired into `cardinality::trace`).
+///
+/// L2: resolves via [`crate::core::plan_cache_utils::InfoSchemaLookup::find_table_by_tbl_or_part_id`]
+/// on `ctx.domain_info_schema` (returns `("tableID <id>", None)` when `domain_info_schema` is
+/// absent in unit/PoC contexts, whereas Go type-asserts `domain.GetDomain(sctx).InfoSchema()`).
+// go: getTblInfoForUsedStatsByPhysicalID L2 (via InfoSchemaLookup::find_table_by_tbl_or_part_id; domain_info_schema may be None in unit/PoC contexts)
+pub(crate) fn get_tbl_info_for_used_stats_by_physical_id(
+    ctx: &PlanCtx<'_>,
+    id: i64,
+) -> (String, Option<Arc<TableInfo>>) {
+    let mut full_name = format!("tableID {id}");
+    let Some(is) = ctx.domain_info_schema.as_ref() else {
+        return (full_name, None);
+    };
+    let Ok(Some(tbl_info)) = is.find_table_by_tbl_or_part_id(id) else {
+        return (full_name, None);
+    };
+    full_name = tbl_info.name.o.clone();
+    if let Some(pi) = tbl_info.get_partition_info() {
+        let defs = pi.definitions.as_deref().unwrap_or(&[]);
+        if let Some(def) = defs.iter().find(|d| d.id == id) {
+            full_name.push(' ');
+            full_name.push_str(&def.name.o);
+        } else if !defs.is_empty() {
+            full_name.push_str(" global");
+        }
+    }
+    (full_name, Some(tbl_info))
+}
+
 /// `initStats`. The record of the used statistics (`statsRecord.RecordUsedInfo`) is not
 /// carried (module doc).
 // go: initStats L2 (the used statistics record is not carried, spec §5)

@@ -12,13 +12,19 @@ spec：[spec.md](spec.md)。状态截至 2026-11-15：第 1 部分评审中（VS
 - [x] T6 `check_model_mutability.py` 覆盖 `crates/statistics/src`
 - [x] T7 govec（与 D10.6 共用 `cardinality` 领域）
 
-## 第 2 部分（`blocked-by:D11.1`）
+## 第 2 部分：真实统计结构与查询/解码（VS2-05）
 
-- 直方图构建与合并（`builder.go`、`MergeHistograms`、`MergePartitionHist2GlobalHist`、`SplitRange` 等）
-- CMSketch、FMSketch（`cmsketch.go`、`fmsketch.go`、`cmsketch_util.go`）、TopN 的查询与构建
-- 越界估算：`OutOfRange`、`OutOfRangeRowCount`；`EnumRangeValues`
+- [x] `CMSketch`、`TopN`、`FMSketch` 查询、原型/Chunk 解码与辅助工具（`cmsketch.go` 28 个、`cmsketch_util.go` 4 个、`fmsketch.go` 6 个）
+- [x] 直方图解码、转换、分裂、越界估算与前缀长度（`histogram.go` 16 个：`DecodeTo`、`ConvertTo`、`HistogramEqual`、`GetIncreaseFactor`、`validRange`、`checkKind`、`typeMatch`、`SplitRange`、`DeepSlice`、`HistogramFromProto`、`IsIndexHist`、`AvgCountPerNotNullValue`、`OutOfRange`、`OutOfRangeRowCount`、`TruncateHistogram`、`GetIndexPrefixLens`）
+- [x] `EnumRangeValues`（`scalar.go` 1 个）
+- [x] 淘汰与加载检查：`Column.DropUnnecessaryData`、`Index.DropUnnecessaryData`、`HistColl.SetAllIndexFullLoadForBootstrap`、`HistColl.DropEvicted`、`Table.ColumnIsLoadNeeded`、`Table.IndexIsLoadNeeded`、`CheckAnalyzeVerOnTable`
+- [x] govec `cardinality` 扩展并回放
+
+## 剩余（写路径 / ANALYZE，按 VS2-11 归档至 `X` 或命名切片）
+
+- 直方图构建与合并（`builder.go`、`MergeHistograms`、`MergePartitionHist2GlobalHist` 等）
 - 采样（`sample.go`、`row_sampler.go`）、`analyze*.go`、`estimate.go`、扩展统计构建、`debugtrace.go`
-- protobuf 与存储编码（`HistogramToProto` 等）、`CheckAnalyzeVerOnTable`
+- 写路径 protobuf 编码（`HistogramToProto`、`CMSketchToProto`、`FMSketchToProto` 等）
 
 ## 交给 D11.2
 

@@ -78,8 +78,6 @@ impl Column {
 
     /// Copy copies the column.
     // go: Column.Copy L1 [M-SHARE]
-    // CMSketch / FMSketch have no values in part 1: the code after their methods is unreachable.
-    #[allow(unreachable_code)]
     pub fn copy(&self) -> Column {
         let mut nc = Column::with_histogram(self.histogram.copy());
         nc.physical_id = self.physical_id;
@@ -146,8 +144,6 @@ impl Column {
     ///
     /// Go reads `c.Info.ID` (a nil `Info` panics); so does this.
     // go: Column.MemoryUsage L1
-    // CMSketch / FMSketch have no values in part 1: the code after their methods is unreachable.
-    #[allow(unreachable_code)]
     pub fn memory_usage(&self) -> ColumnMemUsage {
         let mut column_mem_usage = ColumnMemUsage {
             column_id: self.info.as_ref().expect("Column.Info").id,
@@ -277,6 +273,24 @@ impl Column {
         self.histogram.greater_row_count(value)
     }
 
+    /// DropUnnecessaryData drops the unnecessary data for the column.
+    // go: Column.DropUnnecessaryData L1
+    pub fn drop_unnecessary_data(&mut self) {
+        if self.stats_ver < Version2 {
+            self.cm_sketch = None;
+        }
+        self.top_n = None;
+        self.histogram.bounds = tidb_chunk::chunk::new_chunk_with_capacity(
+            &[&tidb_types::field_type::new_field_type(
+                tidb_base::mysql::TypeBlob,
+            )],
+            0,
+        );
+        self.histogram.buckets = Vec::new();
+        self.histogram.scalars = Vec::new();
+        self.stats_loaded_status.evicted_status = AllEvicted;
+    }
+
     /// LessRowCount (promoted from the embedded `Histogram`).
     // glue: M-SELF (promoted method of the embedded Histogram)
     pub fn less_row_count(&self, value: &Datum) -> f64 {
@@ -343,5 +357,3 @@ pub fn empty_column(tid: i64, pk_is_handle: bool, col_info: &Arc<ColumnInfo>) ->
     c.is_handle = pk_is_handle && tidb_base::mysql::has_pri_key_flag(col_info.get_flag());
     c
 }
-
-// glue: stub of Column.DropUnnecessaryData, blocked-by:D11.2 (stats cache eviction; the cache copies the table first, spec §3)

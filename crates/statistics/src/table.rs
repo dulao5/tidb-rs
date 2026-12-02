@@ -471,6 +471,35 @@ impl HistColl {
         }
     }
 
+    /// SetAllIndexFullLoadForBootstrap sets all indices' stats loaded status to full load for bootstrap.
+    // go: HistColl.SetAllIndexFullLoadForBootstrap L1 [M-SHARE]
+    pub fn set_all_index_full_load_for_bootstrap(&mut self) {
+        for idx in Arc::make_mut(&mut self.indices).values_mut() {
+            Arc::make_mut(idx).stats_loaded_status = crate::histogram::new_stats_full_load_status();
+        }
+    }
+
+    /// DropEvicted will drop the unnecessary data for all columns and indices. It's triggered by stats cache.
+    // go: HistColl.DropEvicted L1 [M-SHARE]
+    pub fn drop_evicted(&mut self) {
+        for col in Arc::make_mut(&mut self.columns).values_mut() {
+            if !col.is_stats_initialized()
+                || col.get_evicted_status() == crate::histogram::AllEvicted
+            {
+                continue;
+            }
+            Arc::make_mut(col).drop_unnecessary_data();
+        }
+        for idx in Arc::make_mut(&mut self.indices).values_mut() {
+            if !idx.is_stats_initialized()
+                || idx.get_evicted_status() == crate::histogram::AllEvicted
+            {
+                continue;
+            }
+            Arc::make_mut(idx).drop_unnecessary_data();
+        }
+    }
+
     /// GetAnalyzeRowCount tries to get the row count of a column or an index if possible.
     /// This method is useful because this row count doesn't consider the modify count.
     // go: HistColl.GetAnalyzeRowCount L1
@@ -972,8 +1001,6 @@ impl Table {
     ///
     /// Go's `(nil, nil, nil, nil, false)` is `None`.
     // go: Table.GetStatsInfo L1
-    // CMSketch / FMSketch have no values in part 1: the code after their methods is unreachable.
-    #[allow(unreachable_code)]
     pub fn get_stats_info(
         &self,
         id: i64,
@@ -1021,6 +1048,60 @@ impl Table {
     // go: Table.IsAnalyzed L1
     pub fn is_analyzed(&self) -> bool {
         self.last_analyze_version > 0
+    }
+
+    /// ColumnIsLoadNeeded checks whether the column needs trigger the async/sync load.
+    /// The first bool is whether we need to load it into memory. The second bool is whether this column has stats in the system table or not.
+    // go: Table.ColumnIsLoadNeeded L1
+    pub fn column_is_load_needed(
+        &self,
+        id: i64,
+        full_load: bool,
+    ) -> (Option<&Arc<Column>>, bool, bool) {
+        if self.hist_coll.pseudo {
+            return (None, false, false);
+        }
+        let has_analyzed = self
+            .col_and_idx_existence_map
+            .as_deref()
+            .is_some_and(|m| m.has_analyzed(id, false));
+        let Some(col) = self.hist_coll.columns.get(&id) else {
+            let has = self
+                .col_and_idx_existence_map
+                .as_deref()
+                .is_some_and(|m| m.has(id, false));
+            return (None, has, has_analyzed);
+        };
+        if !has_analyzed {
+            return (None, false, false);
+        }
+        if (full_load && !col.is_full_load())
+            || (!full_load && !col.stats_loaded_status.is_stats_initialized())
+        {
+            return (Some(col), true, true);
+        }
+        (Some(col), false, true)
+    }
+
+    /// IndexIsLoadNeeded checks whether the index needs trigger the async/sync load.
+    // go: Table.IndexIsLoadNeeded L1
+    pub fn index_is_load_needed(&self, id: i64) -> (Option<&Arc<Index>>, bool) {
+        let idx = self.hist_coll.indices.get(&id);
+        if idx.is_none()
+            && self
+                .col_and_idx_existence_map
+                .as_deref()
+                .is_some_and(|m| m.has_analyzed(id, true))
+        {
+            return (None, true);
+        }
+        if let Some(idx) = idx {
+            if idx.is_analyzed() && !idx.is_full_load() {
+                return (Some(idx), true);
+            }
+            return (Some(idx), false);
+        }
+        (None, false)
     }
 
     /// IsEligibleForAnalysis checks whether the table is eligible for analysis.
@@ -1204,8 +1285,14 @@ pub fn pseudo_table(
     t
 }
 
-// glue: stub of HistColl.SetAllIndexFullLoadForBootstrap, blocked-by:D11.2 (stats bootstrap)
-// glue: stub of HistColl.DropEvicted, blocked-by:D11.2 (stats cache eviction; Go copies the table first, spec §3)
-// glue: stub of Table.ColumnIsLoadNeeded, blocked-by:D11.2 (stats loading)
-// glue: stub of Table.IndexIsLoadNeeded, blocked-by:D11.2 (stats loading)
-// glue: stub of CheckAnalyzeVerOnTable, blocked-by:D11.1 (part 2: analyze / global stats)
+/// CheckAnalyzeVerOnTable checks whether the given version is the one from the tbl.
+/// If not, it will return false and set the version to the tbl's.
+/// We use this check to make sure all the statistics of the table are in the same version.
+// go: CheckAnalyzeVerOnTable L1
+pub fn check_analyze_ver_on_table(tbl: &Table, version: &mut isize) -> bool {
+    if tbl.stats_ver != crate::histogram::Version0 as isize && tbl.stats_ver != *version {
+        *version = tbl.stats_ver;
+        return false;
+    }
+    true
+}

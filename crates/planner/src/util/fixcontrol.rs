@@ -36,6 +36,8 @@ pub const Fix45798: u64 = 45798;
 /// Fix49736 controls whether to force the optimizer to use plan cache even if there is risky optimization.
 /// This fix-control is test-only.
 pub const Fix49736: u64 = 49736;
+/// Fix47400 controls whether cardinality estimation may return 0 rows instead of clamping to 1.
+pub const Fix47400: u64 = 47400;
 
 /// GetStr fetches the given key from the fix control map as a string type.
 ///

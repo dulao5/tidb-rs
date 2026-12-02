@@ -94,3 +94,121 @@ fn old_copies_write_to_the_new_handler_after_reset() {
         .collect();
     assert_eq!(msgs, ["via type ctx", "via err ctx", "via appender"]);
 }
+
+#[test]
+fn used_stats_info_explain_slow_log_and_reset() {
+    use std::collections::BTreeMap;
+    use tidb_model::{ColumnInfo, IndexInfo, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_sessionctx::stmtctx::UsedStatsInfoForTable;
+
+    let mut sc = stmtctx::new_stmt_ctx();
+    assert!(sc.get_used_stats_info(false).is_none());
+    assert_eq!(sc.recorded_stats_load_status_cnt(), 0);
+
+    let used = sc.get_used_stats_info(true).unwrap();
+    assert!(used.keys().is_empty());
+    assert!(used.values().is_empty());
+
+    // 1. Pseudo stats (version == 0)
+    let pseudo = UsedStatsInfoForTable {
+        name: "t_pseudo".to_string(),
+        version: 0,
+        realtime_count: 10000,
+        modify_count: 0,
+        ..Default::default()
+    };
+    assert_eq!(pseudo.format_for_explain(), "stats:pseudo");
+    let mut slow = Vec::new();
+    pseudo.write_to_slow_log(&mut slow);
+    assert_eq!(String::from_utf8(slow).unwrap(), "t_pseudo:pseudo[10000;0]");
+
+    // 2. Full-loaded stats (version > 0, no non-full-load items)
+    let full = UsedStatsInfoForTable {
+        name: "t_full".to_string(),
+        version: 450000000,
+        realtime_count: 500,
+        modify_count: 12,
+        ..Default::default()
+    };
+    assert_eq!(full.format_for_explain(), "");
+    let mut slow = Vec::new();
+    full.write_to_slow_log(&mut slow);
+    assert_eq!(String::from_utf8(slow).unwrap(), "t_full:450000000[500;12]");
+
+    // 3. Partial stats with > 3 items across indexes and columns (tests truncation & slow log)
+    let tbl_info = TableInfo {
+        columns: Some(vec![
+            Arc::new(ColumnInfo {
+                id: 1,
+                name: CIStr::new("a"),
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 2,
+                name: CIStr::new("b"),
+                ..Default::default()
+            }),
+            Arc::new(ColumnInfo {
+                id: 3,
+                name: CIStr::new("c"),
+                ..Default::default()
+            }),
+        ]),
+        indices: Some(vec![
+            Arc::new(IndexInfo {
+                id: 10,
+                name: CIStr::new("idx_a"),
+                ..Default::default()
+            }),
+            Arc::new(IndexInfo {
+                id: 11,
+                name: CIStr::new("idx_b"),
+                ..Default::default()
+            }),
+        ]),
+        ..Default::default()
+    };
+    let mut col_status = BTreeMap::new();
+    col_status.insert(1, "unInitialized".to_string());
+    col_status.insert(2, "allEvicted".to_string());
+    col_status.insert(3, "allEvicted".to_string());
+    let mut idx_status = BTreeMap::new();
+    idx_status.insert(10, "allEvicted".to_string());
+    idx_status.insert(11, "unInitialized".to_string());
+
+    let partial = UsedStatsInfoForTable {
+        name: "t_part".to_string(),
+        tbl_info: Some(Arc::new(tbl_info)),
+        version: 99,
+        realtime_count: 1234,
+        modify_count: 56,
+        column_stats_load_status: col_status,
+        index_stats_load_status: idx_status,
+        col_and_idx_status: None,
+    };
+    // Indexes come first (idx_a, idx_b), then columns (a), leaving b and c in "(more: 2 allEvicted)".
+    assert_eq!(
+        partial.format_for_explain(),
+        "stats:partial[idx_a:allEvicted, idx_b:unInitialized, a:unInitialized...(more: 2 allEvicted)]"
+    );
+    let mut slow = Vec::new();
+    partial.write_to_slow_log(&mut slow);
+    assert_eq!(
+        String::from_utf8(slow).unwrap(),
+        "t_part:99[1234;56][idx_a:allEvicted,idx_b:unInitialized][a:unInitialized,b:allEvicted,c:allEvicted]"
+    );
+
+    // 4. RecordUsedInfo / GetUsedInfo / Keys / Values / RecordedStatsLoadStatusCnt / Reset
+    used.record_used_info(100, Arc::new(std::sync::Mutex::new(pseudo)));
+    used.record_used_info(200, Arc::new(std::sync::Mutex::new(partial)));
+    assert_eq!(used.keys(), vec![100, 200]);
+    assert_eq!(used.values().len(), 2);
+    assert!(used.get_used_info(100).is_some());
+    assert!(used.get_used_info(999).is_none());
+    assert_eq!(sc.recorded_stats_load_status_cnt(), 5);
+
+    assert!(sc.reset());
+    assert!(sc.get_used_stats_info(false).is_none());
+    assert_eq!(sc.recorded_stats_load_status_cnt(), 0);
+}
