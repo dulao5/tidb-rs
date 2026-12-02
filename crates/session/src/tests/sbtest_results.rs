@@ -2089,3 +2089,150 @@ fn aggregate_with_distinct_runs_on_new_stack() {
     s.drop_prepared_stmt(info.stmt_id).unwrap();
     s.clean_closed_prepared_stmts();
 }
+
+/// VS2-04b: verify `SELECT DISTINCT` edge cases on real rows with duplicates:
+/// - `SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ... ORDER BY c` (with duplicates)
+/// - `SELECT DISTINCT k FROM sbtest1`
+/// - `SELECT DISTINCT c ... ORDER BY c LIMIT / OFFSET`
+/// - `SELECT DISTINCT k, SUM(id) FROM sbtest1 GROUP BY k HAVING ... ORDER BY k`
+/// - `SELECT DISTINCT c FROM sbtest1 WHERE id = 2` (Point_Get)
+/// - `SELECT DISTINCT 1` (tableless)
+/// - prepared `SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c` with plan
+///   cache hit & range rebuild over duplicate values
+/// - `SELECT DISTINCT c FROM sbtest1 ORDER BY k` returning Go's 3065 error under default
+///   `ONLY_FULL_GROUP_BY`.
+#[test]
+fn vs2_04b_select_distinct_edge_cases_run_on_new_stack() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let _serial = PREPARED_COUNT.lock();
+
+    // Populate `test.sbtest1` with 12 rows containing intentional duplicates in both `k` and `c`:
+    //   id=1..=12, k = ((id - 1) % 3 + 1) * 10  -> {10, 20, 30} repeated 4x
+    //   c = format!("dup_{}", (id - 1) % 4)     -> {"dup_0", "dup_1", "dup_2", "dup_3"} repeated 3x
+    let store = MockStore::new(10);
+    let table_id = sbtest1_table_info().id;
+    let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
+    enc.enable = true;
+    for id in 1..=12i64 {
+        let k_val = ((id - 1) % 3 + 1) * 10;
+        let mut c = Datum::default();
+        c.set_string(
+            format!("dup_{}", (id - 1) % 4).into_bytes(),
+            "utf8mb4_bin".to_owned(),
+        );
+        let mut pad = Datum::default();
+        pad.set_string(format!("p{id}").into_bytes(), "utf8mb4_bin".to_owned());
+        let val = tidb_tablecodec::encode_row(
+            None,
+            &[new_int_datum(k_val), c, pad],
+            &[2, 3, 4],
+            None,
+            Some(&mut enc),
+        )
+        .unwrap();
+        let key = tidb_tablecodec::encode_row_key_with_handle(
+            table_id,
+            &tidb_kv::Handle::Int(tidb_kv::key::IntHandle(id)),
+        );
+        let mut idx_val = Vec::new();
+        tidb_codec::codec::encode_key(
+            &tidb_base::gostd::time::utc(),
+            &mut idx_val,
+            &[new_int_datum(k_val), new_int_datum(id)],
+        )
+        .unwrap();
+        let idx_key = tidb_tablecodec::encode_index_seek_key(table_id, 1, &idx_val);
+        let mut rows = store.rows.lock();
+        rows.insert(key.0, val);
+        rows.insert(idx_key.0, vec![b'0']);
+    }
+
+    tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sysbench_info_schema());
+    s.vars_mut().current_db = "test".to_owned();
+    s.vars_mut().enable_prepared_plan_cache = true;
+    s.set_instance_plan_cache(Some(new_test_cache()));
+
+    // 1. Sysbench distinct_ranges with duplicates: 12 rows collapse to 4 sorted distinct values.
+    let (cols, rows) = run_text(
+        &mut s,
+        "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 12 ORDER BY c",
+    )
+    .unwrap();
+    assert_eq!(cols, vec![col_c()]);
+    assert_eq!(
+        rows,
+        texts(&[&["dup_0"], &["dup_1"], &["dup_2"], &["dup_3"]])
+    );
+
+    // 2. `SELECT DISTINCT k FROM sbtest1`: 12 rows collapse to 3 values {10, 20, 30}.
+    let (_, rows) = run_text(&mut s, "SELECT DISTINCT k FROM sbtest1").unwrap();
+    let mut ks: Vec<i64> = rows.iter().map(|r| r[0].parse::<i64>().unwrap()).collect();
+    ks.sort_unstable();
+    assert_eq!(ks, vec![10, 20, 30]);
+
+    // 3. `SELECT DISTINCT` + `ORDER BY` + `LIMIT` / `OFFSET`.
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 12 ORDER BY c DESC LIMIT 2 OFFSET 1",
+    )
+    .unwrap();
+    assert_eq!(rows, texts(&[&["dup_2"], &["dup_1"]]));
+
+    // 4. `SELECT DISTINCT` + `GROUP BY` + `HAVING` + `ORDER BY`.
+    // k=10: ids 1,4,7,10 -> sum=22; k=20: ids 2,5,8,11 -> sum=26; k=30: ids 3,6,9,12 -> sum=30.
+    let (_, rows) = run_text(
+        &mut s,
+        "SELECT DISTINCT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) >= 26 ORDER BY k",
+    )
+    .unwrap();
+    assert_eq!(rows, texts(&[&["20", "26"], &["30", "30"]]));
+
+    // 5. Single-point Point_Get and tableless `SELECT DISTINCT`.
+    let (_, rows) = run_text(&mut s, "SELECT DISTINCT c FROM sbtest1 WHERE id = 2").unwrap();
+    assert_eq!(rows, texts(&[&["dup_1"]]));
+    let (_, rows) = run_text(&mut s, "SELECT DISTINCT 1").unwrap();
+    assert_eq!(rows, texts(&[&["1"]]));
+
+    // 6. Prepared `SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c` with plan
+    //    cache miss -> hit over duplicate ranges, single-point range, and empty range.
+    let ps = "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c";
+    let info = block_on(s.prepare_stmt(ps)).expect("PREPARE distinct_ranges");
+    for (lo, hi, expect_hit, want) in [
+        (
+            1,
+            6,
+            false,
+            texts(&[&["dup_0"], &["dup_1"], &["dup_2"], &["dup_3"]]),
+        ),
+        (1, 2, true, texts(&[&["dup_0"], &["dup_1"]])),
+        (5, 5, true, texts(&[&["dup_0"]])),
+        (99, 120, true, vec![]),
+    ] {
+        let (_, rows) = run_prepared(
+            &mut s,
+            info.stmt_id,
+            vec![new_int_datum(lo), new_int_datum(hi)],
+        )
+        .unwrap_or_else(|e| panic!("{ps} ({lo}, {hi}): {e}"));
+        assert_eq!(s.vars().found_in_plan_cache, expect_hit);
+        assert_eq!(rows, want, "{ps} ({lo}, {hi})");
+    }
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+    s.clean_closed_prepared_stmts();
+
+    // 7. ONLY_FULL_GROUP_BY rejects ORDER BY non-selected column on SELECT DISTINCT with Go 3065.
+    let sql = "SELECT DISTINCT c FROM sbtest1 ORDER BY k";
+    let err = run_text(&mut s, sql).expect_err("expected Go 3065");
+    assert_eq!(err.code(), 3065, "{sql}: expected 3065, got {err}");
+    assert!(
+        tidb_base::blocked::blocked_by(&err).is_none(),
+        "{sql}: 3065 must not be a boundary stub: {err}"
+    );
+}

@@ -562,6 +562,14 @@ fn kind_and_ast_precheck() {
         "SELECT COUNT(*), MIN(k), MAX(k), AVG(k) FROM sbtest1",
         "SELECT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > 10 ORDER BY k",
         "SELECT COUNT(DISTINCT k) FROM sbtest1",
+        // VS2-04b: single-table SELECT DISTINCT routes to the new stack.
+        "SELECT DISTINCT 1",
+        "SELECT DISTINCT c FROM t",
+        "SELECT DISTINCTROW c FROM t",
+        "SELECT DISTINCT k FROM sbtest1",
+        "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
+        "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c LIMIT 10 OFFSET 2",
+        "SELECT DISTINCT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > 10 ORDER BY k",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
@@ -569,14 +577,30 @@ fn kind_and_ast_precheck() {
         ("SET NAMES utf8mb4", Reason::Kind),
         ("USE test", Reason::Kind),
         ("SELECT 1 UNION SELECT 2", Reason::Kind),
+        (
+            "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
+            Reason::Kind,
+        ),
         ("SELECT c FROM t JOIN u ON t.id = u.id", Reason::Ast("join")),
+        (
+            "SELECT DISTINCT c FROM t JOIN u ON t.id = u.id",
+            Reason::Ast("join"),
+        ),
         ("SELECT c FROM t, u", Reason::Ast("join")),
         (
             "SELECT c FROM (SELECT c FROM t) x",
             Reason::Ast("derived table"),
         ),
         (
+            "SELECT DISTINCT c FROM (SELECT c FROM t) x",
+            Reason::Ast("derived table"),
+        ),
+        (
             "SELECT c FROM t WHERE id IN (SELECT id FROM u)",
+            Reason::Ast("subquery"),
+        ),
+        (
+            "SELECT DISTINCT c FROM t WHERE id IN (SELECT id FROM u)",
             Reason::Ast("subquery"),
         ),
         (
@@ -607,25 +631,43 @@ fn kind_and_ast_precheck() {
             "SELECT k, SUM(id) FROM t GROUP BY k WITH ROLLUP",
             Reason::Ast("WITH ROLLUP"),
         ),
-        // DISTINCT remains gated for VS2-04b.
-        ("SELECT DISTINCT c FROM t", Reason::Ast("DISTINCT")),
         (
-            "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
-            Reason::Ast("DISTINCT"),
+            "SELECT DISTINCT k FROM t GROUP BY k WITH ROLLUP",
+            Reason::Ast("WITH ROLLUP"),
         ),
         ("SELECT c FROM t FOR UPDATE", Reason::Ast("locking clause")),
+        (
+            "SELECT DISTINCT c FROM t FOR UPDATE",
+            Reason::Ast("locking clause"),
+        ),
         (
             "SELECT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
             Reason::Ast("AS OF"),
         ),
+        (
+            "SELECT DISTINCT c FROM t AS OF TIMESTAMP NOW() WHERE id = 1",
+            Reason::Ast("AS OF"),
+        ),
         ("WITH x AS (SELECT 1) SELECT * FROM x", Reason::Ast("CTE")),
+        (
+            "WITH x AS (SELECT 1) SELECT DISTINCT * FROM x",
+            Reason::Ast("CTE"),
+        ),
         ("SELECT row_number() OVER () FROM t", Reason::Ast("window")),
+        (
+            "SELECT DISTINCT row_number() OVER () FROM t",
+            Reason::Ast("window"),
+        ),
         (
             "SELECT no_such_function(c) FROM t",
             Reason::Ast("function not ported"),
         ),
         (
             "SELECT c FROM t WHERE id = ?",
+            Reason::Ast("parameter marker"),
+        ),
+        (
+            "SELECT DISTINCT c FROM t WHERE id = ?",
             Reason::Ast("parameter marker"),
         ),
         (
@@ -640,24 +682,19 @@ fn kind_and_ast_precheck() {
         route("SELECT @@max_allowed_packet, @@wait_timeout"),
         Route::New
     );
-    // Prepared statements may have `?` (including in aggregate / GROUP BY / HAVING), while
-    // SELECT DISTINCT remains gated for VS2-04b.
+    // Prepared statements may have `?` (including in aggregate / GROUP BY / HAVING / DISTINCT).
     for ok in [
         "SELECT c FROM t WHERE id = ?",
+        "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?",
         "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN ? AND ?",
+        "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c",
+        "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c",
+        "SELECT DISTINCT k FROM sbtest1 WHERE id BETWEEN ? AND ? LIMIT ?",
         "SELECT COUNT(*), MIN(k), MAX(k), AVG(k) FROM sbtest1 WHERE id BETWEEN ? AND ?",
         "SELECT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > ? ORDER BY k",
     ] {
         assert_eq!(r.route(&parse(ok), &p, true), Route::New, "{ok}");
     }
-    assert_eq!(
-        r.route(
-            &parse("SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c"),
-            &p,
-            true,
-        ),
-        Route::Poc(Reason::Ast("DISTINCT"))
-    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1538,10 +1575,10 @@ fn phase0_session_falls_back_or_reports_1235() {
     assert_eq!(e.code, 1235);
     assert!(e.message.contains("blocked-by:D09.13"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l.starts_with("run")));
-    // Not a candidate: still the PoC in strict mode (VS2-04a unlocked aggregates; DISTINCT stays
-    // gated for VS2-04b and is lowered by the PoC).
+    // Not a candidate: still the PoC in strict mode (a 0-arg unported function is rejected by
+    // ast_precheck and lowered by the PoC).
     assert!(block_on(r.query(&mut p, "SET NAMES utf8mb4")).is_ok());
-    assert!(block_on(r.query(&mut p, "SELECT DISTINCT c FROM t")).is_ok());
+    assert!(block_on(r.query(&mut p, "SELECT no_such_function() FROM t")).is_ok());
 
     let mut p = poc();
     let mut r = real(NewStackMode::Fallback, &p);
@@ -2078,10 +2115,13 @@ fn prepared_poc_only() {
         Some(3)
     );
     assert_eq!(script.lock().unwrap().log, ["prepare"]);
-    // Not a candidate: the new stack is not asked (VS2-04a unlocked aggregates; DISTINCT stays
-    // gated for VS2-04b and is lowered by the PoC).
-    block_on(r.prepare(&mut p, 2, "SELECT DISTINCT c FROM t")).unwrap();
-    assert_eq!(r.owner(2), Some(&Owner::Poc(Reason::Ast("DISTINCT"))));
+    // Not a candidate: the new stack is not asked (a 0-arg unported function is rejected by
+    // ast_precheck and lowered by the PoC).
+    block_on(r.prepare(&mut p, 2, "SELECT no_such_function() FROM t")).unwrap();
+    assert_eq!(
+        r.owner(2),
+        Some(&Owner::Poc(Reason::Ast("function not ported")))
+    );
     // strict: a statement blocked at PREPARE reports 1235 at EXECUTE.
     let (mut s, sscript) = scripted(NewStackMode::Strict, &p);
     sscript.lock().unwrap().prepare = Some(Answer::Blocked("D13.1"));
@@ -2089,7 +2129,7 @@ fn prepared_poc_only() {
     let e = block_on(s.execute(&mut p, 3, vec![])).unwrap_err();
     assert!(e.code == 1235 && e.message.contains("blocked-by:D13.1"));
     // ... but not one that was never a candidate.
-    block_on(s.prepare(&mut p, 4, "SELECT DISTINCT c FROM t")).unwrap();
+    block_on(s.prepare(&mut p, 4, "SELECT no_such_function() FROM t")).unwrap();
     assert!(block_on(s.execute(&mut p, 4, vec![])).is_ok());
 }
 
@@ -2802,9 +2842,9 @@ fn poc_prepare_takes_the_plan_cache_decision() {
         ["Warning: skip prepared plan-cache: query has 'database' is un-cacheable"]
     );
     assert_eq!(r.last.engine, Engine::Poc);
-    // Cacheable (no InfoSchema here: the table checks are left out). VS2-04a unlocked aggregates;
-    // DISTINCT stays gated for VS2-04b and is lowered by the PoC as cacheable.
-    block_on(r.prepare(&mut p, 2, "SELECT DISTINCT c FROM t")).unwrap();
+    // Cacheable (no InfoSchema here: the table checks are left out). A 0-arg unported function
+    // stays gated by ast_precheck and is lowered by the PoC as cacheable.
+    block_on(r.prepare(&mut p, 2, "SELECT no_such_function() FROM t")).unwrap();
     assert_eq!(
         p.cacheability[&2],
         crate::plan_cache::PrepareCacheability::default()
@@ -2822,8 +2862,8 @@ fn poc_prepare_uses_the_new_session_variables() {
         .vars_mut()
         .set_system_var("tidb_enable_prepared_plan_cache", "OFF")
         .unwrap();
-    // VS2-04a unlocked aggregates; DISTINCT stays gated for VS2-04b and is lowered by the PoC.
-    block_on(r.prepare(&mut p, 1, "SELECT DISTINCT c FROM t")).unwrap();
+    // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
+    block_on(r.prepare(&mut p, 1, "SELECT no_such_function() FROM t")).unwrap();
     assert_eq!(p.cacheability[&1].reason, "plan cache is disabled");
 }
 
@@ -2864,10 +2904,13 @@ fn poc_prepare_checks_tables_in_the_new_session_info_schema() {
     r.new
         .session_mut()
         .set_domain_info_schema(sbtest_info_schema());
-    // VS2-04a unlocked aggregates; DISTINCT stays gated for VS2-04b and is lowered by the PoC
-    // while still exercising the InfoSchema table check on test.sbtest1.
-    block_on(r.prepare(&mut p, 1, "SELECT DISTINCT c FROM test.sbtest1")).unwrap();
-    assert_eq!(r.owner(1), Some(&Owner::Poc(Reason::Ast("DISTINCT"))));
+    // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC while
+    // still exercising the InfoSchema table check on test.sbtest1.
+    block_on(r.prepare(&mut p, 1, "SELECT no_such_function() FROM test.sbtest1")).unwrap();
+    assert_eq!(
+        r.owner(1),
+        Some(&Owner::Poc(Reason::Ast("function not ported")))
+    );
     assert_eq!(
         p.cacheability[&1],
         crate::plan_cache::PrepareCacheability::default()
@@ -2887,8 +2930,8 @@ fn router_error_clears_the_poc_warnings() {
     assert_eq!(p.warnings_cleared, 1);
     assert_eq!(s.last.engine, Engine::Poc);
     // A statement the PoC answered: the PoC cleared its own list, the router does not.
-    // VS2-04a unlocked aggregates; DISTINCT stays gated for VS2-04b and is lowered by the PoC.
-    block_on(s.prepare(&mut p, 2, "SELECT DISTINCT c FROM t")).unwrap();
+    // A 0-arg unported function stays gated by ast_precheck and is lowered by the PoC.
+    block_on(s.prepare(&mut p, 2, "SELECT no_such_function() FROM t")).unwrap();
     block_on(s.execute(&mut p, 2, vec![])).unwrap();
     assert_eq!(p.warnings_cleared, 1);
 }
@@ -3820,8 +3863,7 @@ fn prepare_with_uninitialized_schema_uses_schema_uninitialized_reason() {
 
 /// VS2-04a: single-table non-DISTINCT aggregates, GROUP BY, and HAVING route to the new stack
 /// in both `fallback` and `strict` modes (text `COM_QUERY` and prepared `COM_STMT_PREPARE` /
-/// `COM_STMT_EXECUTE` with instance plan cache), while `SELECT DISTINCT` remains gated for
-/// VS2-04b.
+/// `COM_STMT_EXECUTE` with instance plan cache).
 #[test]
 fn vs2_04a_aggregates_route_and_execute_on_new_stack_text_and_prepared() {
     use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
@@ -4006,14 +4048,261 @@ fn vs2_04a_aggregates_route_and_execute_on_new_stack_text_and_prepared() {
                 "mode={mode:?}: stmt 3 plan cache hit={expect_hit}"
             );
         }
+    }
+}
 
-        // 3. SELECT DISTINCT stays gated by precheck for VS2-04b (Owner::Poc(Reason::Ast("DISTINCT"))).
-        let distinct_sql = "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c";
-        rt.block_on(r.prepare(&mut p, 10, distinct_sql)).unwrap();
+/// VS2-04b: all 5 sysbench `oltp_read_only` SELECT shapes — including `SELECT DISTINCT c FROM
+/// sbtest1 WHERE id BETWEEN ... ORDER BY c` — plus additional single-table `SELECT DISTINCT`
+/// shapes (`ORDER BY`, `LIMIT`, `GROUP BY`, `HAVING`, tableless) route to `Engine::New` /
+/// `Owner::Both` / `Owner::New` and execute cleanly in BOTH `Fallback` and `Strict` modes
+/// (text `COM_QUERY` and prepared `COM_STMT_PREPARE`/`COM_STMT_EXECUTE` with instance plan cache
+/// hits) with zero PoC fallback.
+#[test]
+fn vs2_04b_all_sysbench_select_shapes_and_distinct_route_and_execute_on_new_stack() {
+    use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::FieldType;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // InfoSchema with `test.sbtest1 (id INT PRIMARY KEY, k INT, c CHAR(120), pad CHAR(60))`.
+    let col = |id: i64, name: &str, tp: u8| {
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset: (id - 1) as isize,
+            field_type: FieldType::new(tp),
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let t = TableInfo {
+        id: 110,
+        dbid: 2,
+        name: CIStr::new("sbtest1"),
+        columns: Some(vec![
+            col(1, "id", tidb_base::mysql::TypeLong),
+            col(2, "k", tidb_base::mysql::TypeLong),
+            col(3, "c", tidb_base::mysql::TypeString),
+            col(4, "pad", tidb_base::mysql::TypeString),
+        ]),
+        pk_is_handle: true,
+        state: StatePublic,
+        version: 5,
+        max_column_id: 4,
+        ..Default::default()
+    };
+    let mut db = DBInfo {
+        id: 2,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(t)]);
+    let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(b.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let sbtest_is = Arc::new(block_on(b.build(1)));
+
+    let int_param = |n: i64| Param {
+        ty: ColumnType::LongLong,
+        unsigned: false,
+        value: Value::Int(n),
+    };
+    let raw_i64s = |vals: &[i64]| {
+        let mut param_types = Vec::with_capacity(vals.len() * 2);
+        let mut param_values = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            param_types.push(tidb_base::mysql::TypeLonglong);
+            param_types.push(0);
+            param_values.extend_from_slice(&v.to_le_bytes());
+        }
+        RawParams {
+            null_bitmap: vec![0; vals.len().div_ceil(8)],
+            param_types,
+            param_values,
+            bound: vec![None; vals.len()],
+        }
+    };
+
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        tidb_sessionctx::variable::tidb_vars::EnableMDL
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut new = NewSession::new_with_empty_store(compiled_defaults_cache());
+        new.session_mut()
+            .set_domain_info_schema(Arc::clone(&sbtest_is));
+        let cache = Arc::new(
+            tidb_planner::core::plan_cache_instance::new_instance_plan_cache(90 << 20, 100 << 20),
+        );
+        new.session_mut().set_instance_plan_cache(Some(cache as _));
+        new.session_mut().vars_mut().enable_prepared_plan_cache = true;
+        let mut r = Router::new(mode, Box::new(new), &p.values());
+
+        // 1. Text COM_QUERY execution of ALL 5 sysbench `oltp_read_only` SELECT shapes plus
+        //    extra single-table DISTINCT shapes — all execute on NewStack with zero PoC fallback.
+        p.log.clear();
+        for sql in [
+            // All 5 sysbench oltp_read_only SELECT shapes:
+            "SELECT c FROM sbtest1 WHERE id = 1",
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100",
+            "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN 1 AND 100",
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
+            "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
+            // Additional single-table DISTINCT shapes:
+            "SELECT DISTINCT k FROM sbtest1",
+            "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c LIMIT 10",
+            "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c LIMIT 5 OFFSET 2",
+            "SELECT DISTINCT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > 10 ORDER BY k",
+            "SELECT DISTINCT 1",
+        ] {
+            let res = rt.block_on(r.query(&mut p, sql));
+            assert!(
+                matches!(res, Ok(Response::Encoded(_))),
+                "mode={mode:?} text {sql}: {res:?}"
+            );
+            assert_eq!(r.last.engine, Engine::New, "mode={mode:?} text {sql}");
+        }
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: PoC must not run any sysbench/DISTINCT SELECT: {:?}",
+            p.log
+        );
+
+        // 2. ONLY_FULL_GROUP_BY error on `SELECT DISTINCT c FROM sbtest1 ORDER BY k` returns
+        //    Go's 3065 error directly from NewStack without falling back to PoC.
+        let err = rt
+            .block_on(r.query(&mut p, "SELECT DISTINCT c FROM sbtest1 ORDER BY k"))
+            .expect_err("ORDER BY non-selected col in DISTINCT must return 3065");
         assert_eq!(
-            r.owner(10),
-            Some(&Owner::Poc(Reason::Ast("DISTINCT"))),
-            "mode={mode:?}: DISTINCT must stay gated for VS2-04b"
+            err.code, 3065,
+            "mode={mode:?}: expected Go 3065, got {err:?}"
+        );
+        assert_eq!(r.last.engine, Engine::New, "mode={mode:?}");
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("run")),
+            "mode={mode:?}: Go 3065 must not fall back to PoC: {:?}",
+            p.log
+        );
+
+        // 3. PREPARE + EXECUTE (miss -> plan cache hit) for ALL 5 sysbench `oltp_read_only`
+        //    SELECT shapes (`Owner::Both`) plus `Owner::New` shapes (`SELECT DISTINCT k`,
+        //    `SELECT DISTINCT ... GROUP BY ... HAVING`).
+        let sysbench_prepared: &[(u32, &str, Vec<i64>, Vec<i64>)] = &[
+            (1, "SELECT c FROM sbtest1 WHERE id = ?", vec![1], vec![2]),
+            (
+                2,
+                "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?",
+                vec![1, 100],
+                vec![5, 50],
+            ),
+            (
+                3,
+                "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN ? AND ?",
+                vec![1, 100],
+                vec![5, 50],
+            ),
+            (
+                4,
+                "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c",
+                vec![1, 100],
+                vec![5, 50],
+            ),
+            (
+                5,
+                "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c",
+                vec![1, 100],
+                vec![5, 50],
+            ),
+            (6, "SELECT DISTINCT k FROM sbtest1", vec![], vec![]),
+        ];
+
+        for (stmt_id, sql, params1, params2) in sysbench_prepared {
+            p.prepare_fails = false;
+            let info = rt
+                .block_on(r.prepare(&mut p, *stmt_id, sql))
+                .unwrap_or_else(|e| panic!("mode={mode:?} PREPARE {sql}: {e:?}"));
+            assert!(!info.columns.is_empty(), "mode={mode:?} {sql}");
+            assert!(
+                matches!(r.owner(*stmt_id), Some(Owner::Both { .. })),
+                "mode={mode:?} {sql} owner={:?}",
+                r.owner(*stmt_id)
+            );
+            assert_eq!(r.last.engine, Engine::New, "mode={mode:?} {sql}");
+
+            for (expect_hit, vals) in [(false, params1), (true, params2)] {
+                r.set_execute_raw_params(raw_i64s(vals));
+                let exec_params: Vec<Param> = vals.iter().map(|&v| int_param(v)).collect();
+                let exec_res = rt.block_on(r.execute(&mut p, *stmt_id, exec_params));
+                assert!(
+                    matches!(exec_res, Ok(Response::Encoded(_))),
+                    "mode={mode:?} EXECUTE {sql} ({vals:?}): {exec_res:?}"
+                );
+                assert_eq!(r.last.engine, Engine::New, "mode={mode:?} {sql}");
+                assert_eq!(
+                    r.new.session().vars().found_in_plan_cache,
+                    expect_hit,
+                    "mode={mode:?} {sql} plan cache hit={expect_hit}"
+                );
+            }
+        }
+
+        // 4. `Owner::New` for DISTINCT when PoC cannot lower/prepare (e.g. `HAVING`, or PoC
+        //    prepare fails).
+        for (stmt_id, sql, poc_fails, params1, params2) in [
+            (
+                7u32,
+                "SELECT DISTINCT k FROM sbtest1 WHERE id BETWEEN ? AND ?",
+                true,
+                vec![1i64, 10],
+                vec![2i64, 20],
+            ),
+            (
+                8u32,
+                "SELECT DISTINCT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > ? ORDER BY k",
+                false,
+                vec![10i64],
+                vec![20i64],
+            ),
+        ] {
+            p.prepare_fails = poc_fails;
+            let info = rt
+                .block_on(r.prepare(&mut p, stmt_id, sql))
+                .unwrap_or_else(|e| panic!("mode={mode:?} PREPARE {sql}: {e:?}"));
+            assert!(!info.columns.is_empty(), "mode={mode:?} {sql}");
+            assert!(
+                matches!(r.owner(stmt_id), Some(Owner::New { .. })),
+                "mode={mode:?} {sql} owner={:?}",
+                r.owner(stmt_id)
+            );
+            assert_eq!(r.last.engine, Engine::New, "mode={mode:?} {sql}");
+
+            for (expect_hit, vals) in [(false, &params1), (true, &params2)] {
+                r.set_execute_raw_params(raw_i64s(vals));
+                let exec_params: Vec<Param> = vals.iter().map(|&v| int_param(v)).collect();
+                let exec_res = rt.block_on(r.execute(&mut p, stmt_id, exec_params));
+                assert!(
+                    matches!(exec_res, Ok(Response::Encoded(_))),
+                    "mode={mode:?} EXECUTE {sql} ({vals:?}): {exec_res:?}"
+                );
+                assert_eq!(r.last.engine, Engine::New, "mode={mode:?} {sql}");
+                assert_eq!(
+                    r.new.session().vars().found_in_plan_cache,
+                    expect_hit,
+                    "mode={mode:?} {sql} plan cache hit={expect_hit}"
+                );
+            }
+        }
+        p.prepare_fails = false;
+
+        assert!(
+            !p.log.iter().any(|l| l.starts_with("execute")),
+            "mode={mode:?}: PoC must never execute any VS2-04b prepared query: {:?}",
+            p.log
         );
     }
 }
