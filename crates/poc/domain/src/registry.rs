@@ -105,10 +105,16 @@ pub(crate) struct Health {
     cycle_ok_at: Option<Instant>,
     /// Whether this node has completed at least one full synced cycle since startup. Once
     /// synced, reads that Go serves on its cached `InfoSchema` (autocommit MaxTS point gets,
-    /// new-stack reads) keep serving across schema-lease expiry and PD outages until
-    /// `SafePointCache::check_visibility` expires (~99s), matching Go v8.5.8 (owner decision
-    /// 2026-12-02).
+    /// new-stack reads) keep serving across schema-lease expiry while registered, and across
+    /// PD/etcd outages (`deregistered_on_pd_loss`), until `SafePointCache::check_visibility`
+    /// expires (~99s), matching Go v8.5.8 (owner decision 2026-12-02).
     ever_synced: bool,
+    /// Whether the most recent deregistration happened because PD/etcd was unreachable rather
+    /// than a local self-deregistration while PD/etcd was healthy. While `true`, no DDL can
+    /// commit without PD/etcd, so cached reads keep serving until `SafePointCache` expires;
+    /// when `false` after deregistration, the DDL owner is free to advance schemas past this
+    /// node, so cached reads must fall back to ADR 0003 at a fresh TSO.
+    deregistered_on_pd_loss: bool,
     /// Newest `global_schema_version` seen in etcd.
     global_seen: i64,
     /// Since when the loaded version has been below `global_seen`.
@@ -124,10 +130,23 @@ impl Health {
             lease_deadline: None,
             cycle_ok_at: None,
             ever_synced: false,
+            deregistered_on_pd_loss: false,
             global_seen: 0,
             behind_since: None,
             validator: SchemaValidator::new(limits.schema_lease),
         }
+    }
+
+    /// Whether reads that do not check the schema lease in Go v8.5.8 (autocommit MaxTS point
+    /// gets, new-stack reads) may safely use the cached `InfoSchema`: initial sync has
+    /// completed, and either the node is still registered (DDL owner waits for it) or it
+    /// deregistered because PD/etcd was unreachable (no DDL can commit without PD/etcd).
+    ///
+    /// Returns `false` after a local self-deregistration while PD/etcd is healthy (e.g.
+    /// stalled sync loop or lagging `global_schema_version`), because the DDL owner no longer
+    /// waits for this node and cluster DDL can commit ahead of the cached schema.
+    pub(crate) fn can_serve_cached_read(&self) -> bool {
+        self.ever_synced && (self.registered_at.is_some() || self.deregistered_on_pd_loss)
     }
 
     fn lease_ok(&self, now: Instant, limits: &Limits) -> bool {
@@ -339,43 +358,63 @@ impl StmtGuard {
         ok
     }
 
-    /// The schema lease check of the statement's reads: at its read TS `txn_ts` (`None` for a
-    /// point get at MaxTS, checked with the local clock instead). Call it after the reads have
-    /// completed.
+    /// Whether a MaxTS point get (`txn_ts == None`) computed with the admitted schema may be
+    /// returned: the node is either still in the same registration epoch, or deregistered due
+    /// to PD/etcd loss (no DDL can commit without PD/etcd). If the node self-deregistered
+    /// while PD/etcd was healthy (or re-registered in a new epoch), discard the result and
+    /// fall back to ADR 0003.
+    fn max_ts_results_valid(&self) -> bool {
+        let state = self.registry.lock();
+        let ok = if state.health.registered_at.is_some() {
+            state.epoch == self.epoch
+        } else {
+            state.health.deregistered_on_pd_loss
+        };
+        drop(state);
+        if !ok {
+            self.registry.invalidated.fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// The schema lease check of a TSO statement's reads at `txn_ts`. Call it after the reads
+    /// have completed.
     ///
     /// `txn_ts` must be a TS fetched for this statement *after* its admission (i.e. "now");
     /// never a transaction's `start_ts` (D05.4, explicit transactions, must not pass one).
-    fn schema_check_at(&self, txn_ts: Option<u64>, now: Instant) -> CheckResult {
+    fn schema_check_at(&self, txn_ts: u64) -> CheckResult {
         let state = self.registry.lock();
-        let v = &state.health.validator;
-        match txn_ts {
-            Some(ts) => v.check(ts, self.version),
-            None => v.check_now(now, self.version),
-        }
+        state.health.validator.check(txn_ts, self.version)
     }
 
-    /// Whether a result read at `txn_ts` with the admitted schema may be returned: first the
-    /// fencing of [`StmtGuard::results_valid`] (failing it means [`ResultCheck::Fallback`]),
-    /// then the schema lease at the read TS. While the lease has expired at that TS, wait for
-    /// a reload to renew it as Go does; if none does, return [`ResultCheck::Fallback`] (not
-    /// Go's `ErrInfoSchemaExpired`: Go only returns it at commit, and its reads never fail
-    /// with it; the fallback path re-reads the schema at a fresh TSO and succeeds once the
-    /// meta region and TSO are available again).
+    /// Whether a result read at `txn_ts` with the admitted schema may be returned.
+    ///
+    /// - `txn_ts == None` (autocommit MaxTS point get): matches Go v8.5.8 (`optimistic.go:128-171`,
+    ///   `common_plans.go:1450-1495`) by skipping the schema-lease check, while still fencing
+    ///   against self-deregistration while PD/etcd is healthy ([`Self::max_ts_results_valid`]).
+    /// - `txn_ts == Some(ts)`: checks fencing ([`StmtGuard::results_valid`]), then the schema
+    ///   lease at `ts`. While the lease has expired at `ts`, waits for a reload to renew it as
+    ///   Go does; if none does, returns [`ResultCheck::Fallback`] (not Go's
+    ///   `ErrInfoSchemaExpired`: Go only returns it at commit, and its reads never fail with it;
+    ///   the fallback path re-reads the schema at a fresh TSO and succeeds once the meta region
+    ///   and TSO are available again).
     ///
     /// `txn_ts` only accepts a TS fetched for this statement after admission (i.e. "now");
-    /// never a transaction's `start_ts`. `None` means a MaxTS point get. D05.4 (explicit
-    /// transactions) must not pass a transaction's `start_ts` here: the lease bounds the
-    /// schema's age at the moment of the read, not at the transaction's start.
-    ///
-    /// Retries asynchronously on `CheckResult::Unknown`, re-checking fencing on every attempt,
-    /// and falls back instead of returning `ErrInfoSchemaExpired`.
+    /// never a transaction's `start_ts`.
     pub async fn check_results(&self, txn_ts: Option<u64>) -> ResultCheck {
+        let Some(ts) = txn_ts else {
+            return if self.max_ts_results_valid() {
+                ResultCheck::Valid
+            } else {
+                ResultCheck::Fallback
+            };
+        };
         let retry = self.registry.limits.schema_check_retry;
         for _ in 0..retry.times {
             if !self.results_valid() {
                 return ResultCheck::Fallback;
             }
-            match self.schema_check_at(txn_ts, Instant::now()) {
+            match self.schema_check_at(ts) {
                 CheckResult::Succ => return ResultCheck::Valid,
                 CheckResult::Fail => return ResultCheck::Err(SchemaCheckError::Changed),
                 CheckResult::Unknown => tokio::time::sleep(retry.interval).await,
@@ -483,15 +522,61 @@ impl Registry {
         }
     }
 
-    /// The newest loaded schema once initial cluster sync has completed, regardless of whether
-    /// the schema lease has since expired or the node has deregistered during a PD outage.
+    /// Whether reads that do not check the schema lease in Go v8.5.8 may use the cached
+    /// schema now (see [`Health::can_serve_cached_read`]).
+    pub fn can_serve_cached_read(&self) -> bool {
+        self.lock().health.can_serve_cached_read()
+    }
+
+    /// Admit a cached read (autocommit MaxTS point get) when [`Registry::admit`] declined
+    /// (for example after the 45 s schema lease expired while still registered, or after a
+    /// PD/etcd-loss deregistration).
+    ///
+    /// Registers an MDL [`Entry`] under the current epoch so that while this node is still
+    /// registered, `jobs_ready` and `drained_below` continue to wait for the in-flight read
+    /// until its [`StmtGuard`] is dropped. Does not increment `SyncStats::admitted` (which
+    /// counts fully synced admissions).
+    pub fn admit_cached(self: &Arc<Self>) -> Option<Admission> {
+        let mut state = self.lock();
+        if !state.health.can_serve_cached_read() {
+            return None;
+        }
+        let schema = state.schema.clone()?;
+        let id = state.next_id;
+        state.next_id += 1;
+        let epoch = state.epoch;
+        let version = schema.version();
+        state.entries.insert(
+            id,
+            Entry {
+                version,
+                epoch,
+                tables: None,
+            },
+        );
+        drop(state);
+        Some(Admission {
+            schema,
+            guard: StmtGuard {
+                registry: self.clone(),
+                id,
+                epoch,
+                version,
+            },
+        })
+    }
+
+    /// The newest loaded schema when [`Health::can_serve_cached_read`] holds (initial sync
+    /// completed, and either still registered or deregistered due to PD/etcd loss). Returns
+    /// `None` after a local self-deregistration while PD/etcd is healthy so readers fall back
+    /// to ADR 0003 at a fresh TSO.
     ///
     /// Matches Go v8.5.8's read path (`do.InfoSchema()`, owner decision 2026-12-02): autocommit
     /// MaxTS point gets and name resolution do not check the schema lease and keep serving on
     /// the cached schema until `SafePointCache::check_visibility` expires (~99s).
     pub fn cached_schema_for_read(&self) -> Option<Arc<InfoSchema>> {
         let state = self.lock();
-        if state.health.ever_synced {
+        if state.health.can_serve_cached_read() {
             state.schema.clone()
         } else {
             None
@@ -500,20 +585,24 @@ impl Registry {
 
     /// The version of the loaded schema that a statement on the new stack (the ported SQL
     /// layer) may plan with now, or why none may: the node has not completed initial sync yet,
-    /// or the ported domain's last reload failed after the PoC reloaded. The router sends a
-    /// statement to the new stack only when this version equals the new stack's InfoSchema
-    /// version.
+    /// self-deregistered while PD/etcd was healthy, or the ported domain's last reload failed
+    /// after the PoC reloaded. The router sends a statement to the new stack only when this
+    /// version equals the new stack's InfoSchema version.
     ///
     /// Per owner decision (2026-12-02), once initial sync has completed, reads follow Go
     /// v8.5.8 (`do.InfoSchema()`, `optimistic.go:128-171`, `common_plans.go:1450-1495`): schema
-    /// lease expiry and PD/etcd outages do not fall back to the PoC/TSO path; autocommit MaxTS
-    /// point gets keep serving on the cached schema until `SafePointCache::check_visibility`
-    /// fails (~99s), and non-MaxTS reads fail on PD TSO timeout as in Go. Each pause/resume
-    /// transition is logged once.
+    /// lease expiry (while registered) and PD/etcd outages do not fall back to the PoC/TSO
+    /// path; autocommit MaxTS point gets keep serving on the cached schema until
+    /// `SafePointCache::check_visibility` fails (~99s), and non-MaxTS reads fail on PD TSO
+    /// timeout as in Go. Local self-deregistration while PD/etcd is healthy still pauses the
+    /// new stack (`Reason::SchemaLease`) so statements fall back to ADR 0003 and see committed
+    /// DDL. Each pause/resume transition is logged once.
     pub fn new_stack_schema_version(&self, _now: Instant) -> Result<i64, &'static str> {
         let mut state = self.lock();
         let r = if !state.health.ever_synced {
             Err("not registered")
+        } else if !state.health.can_serve_cached_read() {
+            Err("deregistered")
         } else if state.ported_reload_failed {
             Err("ported domain reload failed")
         } else {
@@ -618,6 +707,13 @@ impl Registry {
     pub(crate) fn note_global(&self, version: i64, now: Instant) {
         let mut state = self.lock();
         state.health.global_seen = state.health.global_seen.max(version);
+        let loaded = state.schema.as_ref().map_or(0, |s| s.version());
+        // Reaching etcd and observing a newer cluster schema version while unregistered proves
+        // PD/etcd is reachable and a DDL committed ahead of this node; stop serving cached reads
+        // immediately so queries fall back to ADR 0003 until re-registration completes.
+        if state.health.registered_at.is_none() && version > loaded {
+            state.health.deregistered_on_pd_loss = false;
+        }
         Self::update_behind(&mut state, now);
     }
 
@@ -634,16 +730,19 @@ impl Registry {
     /// registration epoch, to be passed to [`Registry::lease_renewed`].
     pub(crate) fn registered(&self, now: Instant, lease_deadline: Instant) -> u64 {
         let mut state = self.lock();
+        state.epoch += 1;
+        let epoch = state.epoch;
         state.health.registered_at = Some(now);
         state.health.lease_deadline = Some(lease_deadline);
         state.health.cycle_ok_at = None;
+        state.health.deregistered_on_pd_loss = false;
         // Go: `do.SchemaValidator.Restart()` after the syncer restarted and reloaded.
         let loaded = state.schema.as_ref().map_or(0, |s| s.version());
         state.health.validator.restart(loaded);
         state.health.validator.forget_lease();
         drop(state);
         self.count(|s| s.registrations += 1);
-        self.lock().epoch
+        epoch
     }
 
     /// A keepalive of the registration of `epoch` proved the lease alive until `deadline`.
@@ -675,12 +774,21 @@ impl Registry {
 
     /// Stop synced mode at once and start a new epoch: statements admitted before may not
     /// return results and no longer hold back MDL reports. Returns whether the node was
-    /// registered.
+    /// registered. Treats this as a non-PD-loss deregistration (cached reads stop and fall
+    /// back to ADR 0003).
     pub(crate) fn deregister(&self) -> bool {
+        self.deregister_with_pd_loss(false)
+    }
+
+    /// Like [`Registry::deregister`], recording whether deregistration occurred because
+    /// PD/etcd was unreachable (`pd_loss = true`) vs a local self-deregistration while
+    /// PD/etcd was healthy (`pd_loss = false`).
+    pub(crate) fn deregister_with_pd_loss(&self, pd_loss: bool) -> bool {
         let mut state = self.lock();
         let was = state.health.registered_at.take().is_some();
         state.health.lease_deadline = None;
         state.health.cycle_ok_at = None;
+        state.health.deregistered_on_pd_loss = pd_loss && state.health.ever_synced;
         // Go: `do.SchemaValidator.Stop()` when the schema syncer's session is gone.
         state.health.validator.stop();
         state.epoch += 1;
@@ -689,6 +797,21 @@ impl Registry {
             self.count(|s| s.deregistrations += 1);
         }
         was
+    }
+
+    /// Record that the already-deregistered node is in a PD/etcd outage (for example when
+    /// lease revocation and fallback key deletion both failed due to unreachable etcd).
+    pub(crate) fn mark_deregistered_on_pd_loss(&self) {
+        let mut state = self.lock();
+        if state.health.registered_at.is_none() && state.health.ever_synced {
+            state.health.deregistered_on_pd_loss = true;
+        }
+    }
+
+    /// Clear `deregistered_on_pd_loss` once etcd is confirmed reachable (for example when
+    /// lease revocation or fallback key deletion succeeded).
+    pub(crate) fn clear_deregistered_on_pd_loss(&self) {
+        self.lock().health.deregistered_on_pd_loss = false;
     }
 
     /// Registers an open read-only transaction so its accessed tables withhold MDL ACKs
@@ -847,10 +970,11 @@ mod tests {
         assert!(r.should_deregister(t0));
     }
 
-    /// Once initial sync has completed, the new stack keeps serving its cached InfoSchema
-    /// across schema lease expiry, etcd lease loss, and deregistration (matching Go v8.5.8's
-    /// read path, owner decision 2026-12-02). Only an uninitialized node or a failed reload of
-    /// the ported domain pauses the new stack.
+    /// Once initial sync has completed, the new stack and cached reads keep serving across
+    /// schema-lease expiry while registered and across PD/etcd-loss deregistration (matching
+    /// Go v8.5.8's read path, owner decision 2026-12-02). A local self-deregistration while
+    /// PD/etcd is healthy (or observing a newer `global_schema_version` while unregistered)
+    /// stops cached reads so queries fall back to ADR 0003 and see committed DDL.
     #[test]
     fn new_stack_schema_version_matches_go_read_path_across_lease_expiry() {
         let t0 = Instant::now();
@@ -858,14 +982,15 @@ mod tests {
         let r = Registry::new(limits());
         r.install(schema(10), t0);
         assert!(r.cached_schema_for_read().is_none());
+        assert!(r.admit_cached().is_none());
         assert_eq!(r.new_stack_schema_version(t0), Err("not registered"));
         assert_eq!(r.stats().new_stack_pauses, 1);
         // Healthy after initial sync.
         let r = healthy(t0);
         assert_eq!(r.cached_schema_for_read().unwrap().version(), 10);
         assert_eq!(r.new_stack_schema_version(t0), Ok(10));
-        // The schema lease runs out (no reload for a lease): PoC admission stops, but
-        // cached reads and new-stack reads continue without falling back to TSO.
+        // The schema lease runs out (no reload for a lease) while still registered: PoC
+        // admission stops, but cached reads and new-stack reads continue without falling back.
         r.cycle_completed(t0 + 4 * S);
         assert!(!r.should_deregister(t0 + 5 * S));
         assert!(!r.admissible(t0 + 5 * S));
@@ -879,21 +1004,103 @@ mod tests {
         );
         r.ported_reloaded(true);
         assert_eq!(r.new_stack_schema_version(t0 + 5 * S), Ok(10));
-        // Deregistered (e.g. during a PD outage): cached reads still continue until SafePointCache
-        // expires (~99s), matching Go.
+        // Self-deregistered while PD/etcd is healthy: DDL owner no longer waits for this node,
+        // so cached reads and the new stack MUST stop and fall back to ADR 0003.
         assert!(r.deregister());
         assert!(!r.admissible(t0 + 5 * S));
+        assert!(!r.can_serve_cached_read());
+        assert!(r.cached_schema_for_read().is_none());
+        assert!(r.admit_cached().is_none());
+        assert_eq!(r.new_stack_schema_version(t0 + 5 * S), Err("deregistered"));
+        assert_eq!(r.stats().new_stack_pauses, 2);
+        // Deregistered due to PD/etcd loss: no DDL can commit without PD/etcd, so cached reads
+        // and the new stack keep serving until SafePointCache expires (~99s).
+        let r = healthy(t0);
+        assert!(r.deregister_with_pd_loss(true));
+        assert!(!r.admissible(t0 + 5 * S));
+        assert!(r.can_serve_cached_read());
         assert_eq!(r.cached_schema_for_read().unwrap().version(), 10);
         assert_eq!(r.new_stack_schema_version(t0 + 5 * S), Ok(10));
-        // Only the ported reload failure paused this registry after initial sync.
-        assert_eq!(r.stats().new_stack_pauses, 1);
-        // Etcd lease lost during a PD outage: cached reads still continue.
+        assert_eq!(r.stats().new_stack_pauses, 0);
+        // If etcd becomes reachable again and a newer global schema version is observed while
+        // still unregistered, stop serving cached reads immediately.
+        r.note_global(11, t0 + 6 * S);
+        assert!(!r.can_serve_cached_read());
+        assert!(r.cached_schema_for_read().is_none());
+        assert_eq!(r.new_stack_schema_version(t0 + 6 * S), Err("deregistered"));
+        // Etcd lease lost while still registered (before watchdog runs): cached reads continue.
         let r = healthy(t0);
         let epoch = r.lock().epoch;
         r.lease_lost(epoch);
         assert!(!r.admissible(t0));
         assert_eq!(r.cached_schema_for_read().unwrap().version(), 10);
         assert_eq!(r.new_stack_schema_version(t0), Ok(10));
+    }
+
+    #[tokio::test]
+    async fn admit_cached_holds_mdl_while_registered_and_fences_self_deregistration() {
+        let t0 = Instant::now();
+        let r = healthy(t0);
+        let job = |version, tables: &[i64]| MdlJob {
+            job_id: 9,
+            version,
+            table_ids: tables.to_vec(),
+        };
+        // Expire the schema lease while still registered.
+        r.cycle_completed(t0 + 4 * S);
+        assert!(!r.admissible(t0 + 5 * S));
+        assert!(r.can_serve_cached_read());
+
+        let admitted_before = r.stats().admitted;
+        let cached = r
+            .admit_cached()
+            .expect("cached read admitted while registered");
+        assert_eq!(
+            r.stats().admitted,
+            admitted_before,
+            "admit_cached does not inflate synced admission count"
+        );
+        // Holds back MDL for all tables until set_tables narrows it.
+        assert_eq!(r.jobs_ready(&[job(11, &[100])]), vec![false]);
+        assert!(!r.drained_below(11));
+        cached.guard.set_tables(vec![200]);
+        assert_eq!(
+            r.jobs_ready(&[job(11, &[100]), job(11, &[200])]),
+            vec![true, false]
+        );
+        // Past schema lease expiry, MaxTS check_results(None) still passes while registered.
+        assert_eq!(cached.guard.check_results(None).await, ResultCheck::Valid);
+
+        // Self-deregistration mid-query invalidates the MaxTS result and falls back.
+        let inv_before = r.stats().invalidated;
+        assert!(r.deregister_with_pd_loss(false));
+        assert_eq!(
+            cached.guard.check_results(None).await,
+            ResultCheck::Fallback
+        );
+        assert_eq!(r.stats().invalidated, inv_before + 1);
+        drop(cached);
+
+        // PD-loss deregistration mid-query keeps the MaxTS result valid (no PD TSO stall).
+        let r = healthy(t0);
+        let in_flight = r.admit(t0).unwrap();
+        assert!(r.deregister_with_pd_loss(true));
+        assert_eq!(
+            in_flight.guard.check_results(None).await,
+            ResultCheck::Valid
+        );
+        // A cached read started during PD-loss stays valid while PD is down, and falls back
+        // once the node re-registers in a new epoch (when PD is back).
+        let during_outage = r.admit_cached().expect("cached read admitted in PD loss");
+        assert_eq!(
+            during_outage.guard.check_results(None).await,
+            ResultCheck::Valid
+        );
+        r.registered(t0 + 10 * S, t0 + 100 * S);
+        assert_eq!(
+            during_outage.guard.check_results(None).await,
+            ResultCheck::Fallback
+        );
     }
 
     /// One pause transition is counted once per outage, however many statements ask.
@@ -1167,7 +1374,7 @@ mod tests {
             invalidated,
             "the node is still in sync"
         );
-        // A MaxTS point get has no TS: the local clock decides (the lease is still fresh).
+        // A MaxTS point get has no TS: it skips the schema lease check while registered.
         assert_eq!(a.guard.check_results(None).await, ResultCheck::Valid);
         // A newer schema installed meanwhile: with MDL, the older statement passes.
         r.install(schema(11), t0);
@@ -1176,12 +1383,13 @@ mod tests {
             a.guard.check_results(Some(tso(100.0))).await,
             ResultCheck::Valid
         );
-        // Deregistered: the result is discarded and the statement falls back.
+        // Self-deregistered: both TSO and MaxTS results are discarded and fall back.
         assert!(r.deregister());
         assert_eq!(
             a.guard.check_results(Some(tso(1.0))).await,
             ResultCheck::Fallback
         );
+        assert_eq!(a.guard.check_results(None).await, ResultCheck::Fallback);
     }
 
     #[tokio::test]

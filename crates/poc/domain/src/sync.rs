@@ -45,6 +45,8 @@ use crate::serverinfo::ServerInfo;
 
 /// Timeout of one etcd request (Go: `KeyOpDefaultTimeout`).
 const ETCD_OP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Reason passed to `deregister` by the staleness watchdog.
+const WATCHDOG_DEREGISTER_REASON: &str = "not keeping up with the cluster";
 /// Retries of the compare-and-swap job report (Go: `keyOpDefaultRetryCnt`, `KeyOpRetryInterval`).
 const PUT_MONO_RETRIES: usize = 3;
 const PUT_MONO_RETRY_INTERVAL: Duration = Duration::from_millis(30);
@@ -60,7 +62,9 @@ pub struct SyncConfig {
     pub info: ServerInfo,
     /// Lease TTL of the registration (Go: `SessionTTL`, 90 s).
     pub lease_ttl: Duration,
-    /// Period of full cycles (reload check + MDL refresh) besides the watch.
+    /// Period of full cycles (reload check + MDL refresh) besides the watch. When zero (the
+    /// default from [`SyncConfig::new`]), [`SyncConfig::effective_tick`] derives
+    /// `min(limits.schema_lease / 2, 15s)` via [`tidb_domain::schema_reload_interval`].
     pub tick: Duration,
     /// Period of MDL re-checks while a job is held back (Go: `mdlCheckLookDuration`, 50 ms).
     pub mdl_recheck: Duration,
@@ -140,7 +144,7 @@ impl SyncConfig {
             pd_endpoints,
             info,
             lease_ttl: Duration::from_secs(90),
-            tick: tidb_domain::DEFAULT_SCHEMA_RELOAD_INTERVAL,
+            tick: Duration::ZERO,
             mdl_recheck: Duration::from_millis(50),
             limits: Limits::default(),
             dag,
@@ -159,6 +163,17 @@ impl SyncConfig {
             skip_register_to_dashboard: false,
             upgrade_guard: None,
             meta_read_policy: tidb_domain::MetaReadPolicy::default(),
+        }
+    }
+
+    /// Effective background reload cadence: uses [`Self::tick`] when explicitly set (non-zero),
+    /// otherwise derives `min(limits.schema_lease / 2, 15s)` via
+    /// [`tidb_domain::schema_reload_interval`].
+    pub fn effective_tick(&self) -> Duration {
+        if self.tick.is_zero() {
+            tidb_domain::schema_reload_interval(self.limits.schema_lease)
+        } else {
+            self.tick
         }
     }
 }
@@ -1259,7 +1274,7 @@ impl Inner {
                 let delay = if pending {
                     self.cfg.mdl_recheck
                 } else {
-                    self.cfg.tick
+                    self.cfg.effective_tick()
                 };
                 tokio::select! {
                     biased;
@@ -1284,7 +1299,8 @@ impl Inner {
                 pending = false;
                 continue;
             }
-            let full = force_full || last_full.is_none_or(|t| t.elapsed() >= self.cfg.tick);
+            let full =
+                force_full || last_full.is_none_or(|t| t.elapsed() >= self.cfg.effective_tick());
             force_full = false;
             let started = Instant::now();
             if full {
@@ -2025,7 +2041,7 @@ impl Inner {
                     !self.registry.admissible(now),
                     "deregistering while statements are admitted"
                 );
-                self.deregister("not keeping up with the cluster").await;
+                self.deregister(WATCHDOG_DEREGISTER_REASON).await;
             }
         }
     }
@@ -2125,13 +2141,38 @@ impl Inner {
         self.deregister_with_wake_locked(why, true).await;
     }
 
+    /// Quick reachability probe against PD's embedded etcd to distinguish a real PD/etcd
+    /// outage from a local self-deregistration (stalled sync loop / lagging global version
+    /// while PD/etcd is healthy).
+    async fn etcd_reachable(&self) -> bool {
+        if let Some(mut etcd) = self.etcd() {
+            timeout(etcd.get(keys::GLOBAL_SCHEMA_VERSION, None))
+                .await
+                .is_ok()
+        } else {
+            self.etcd_backend
+                .get(keys::GLOBAL_SCHEMA_VERSION, false, false, ETCD_OP_TIMEOUT)
+                .await
+                .is_ok()
+        }
+    }
+
     async fn deregister_with_wake_locked(&self, why: &str, wake_sync_loop: bool) {
         let mut reg = self.registration.lock().await;
-        let was = self.registry.deregister();
+        let is_watchdog = why == WATCHDOG_DEREGISTER_REASON;
+        // Probe etcd reachability BEFORE flipping `registered_at` so a PD/etcd outage has zero
+        // gap in `can_serve_cached_read()` (while healthy PD responds in <1ms and immediately
+        // stops cached reads before lease revocation).
+        let pd_loss = is_watchdog && !self.etcd_reachable().await;
+        let was = self.registry.deregister_with_pd_loss(pd_loss);
         if self.cfg.use_domain_sync_loop {
             let _ = reg.take();
             if was {
-                tidb_base::log_warn!("deregistered from etcd", "why" => why);
+                tidb_base::log_warn!(
+                    "deregistered from etcd",
+                    "why" => why,
+                    "pd_loss" => pd_loss,
+                );
             }
             if wake_sync_loop {
                 self.wake.notify_one();
@@ -2164,15 +2205,21 @@ impl Inner {
                 .map_err(|e| Error::Other(e.to_string()))
         };
         match revoke_res {
-            Ok(_) => {}
+            Ok(_) => {
+                // Lease revocation succeeded, so etcd is definitely reachable and the DDL
+                // owner no longer waits for this node.
+                self.registry.clear_deregistered_on_pd_loss();
+            }
             Err(e) => {
                 let err_str = e.to_string();
                 tidb_base::log_warn!(
                     "lease revoke failed; deleting the keys",
                     "error" => err_str.as_str(),
                 );
-                if let Some(mut etcd) = self.etcd() {
-                    let _ = timeout(etcd.delete(self.cfg.info.key(), None)).await;
+                let info_del_ok = if let Some(mut etcd) = self.etcd() {
+                    let ok = timeout(etcd.delete(self.cfg.info.key(), None))
+                        .await
+                        .is_ok();
                     if should_poc_put_self_version(&self.cfg) {
                         let _ = timeout(
                             etcd.delete(keys::self_schema_version(&self.cfg.info.ddl_id), None),
@@ -2181,11 +2228,13 @@ impl Inner {
                     }
                     let _ =
                         timeout(etcd.delete(keys::min_start_ts(&self.cfg.info.ddl_id), None)).await;
+                    ok
                 } else {
-                    let _ = self
+                    let ok = self
                         .etcd_backend
                         .delete(&self.cfg.info.key(), ETCD_OP_TIMEOUT)
-                        .await;
+                        .await
+                        .is_ok();
                     if should_poc_put_self_version(&self.cfg) {
                         let _ = self
                             .etcd_backend
@@ -2199,12 +2248,20 @@ impl Inner {
                         .etcd_backend
                         .delete(&keys::min_start_ts(&self.cfg.info.ddl_id), ETCD_OP_TIMEOUT)
                         .await;
+                    ok
+                };
+                if info_del_ok {
+                    // etcd accepted the delete (even if the lease had already expired).
+                    self.registry.clear_deregistered_on_pd_loss();
+                } else if is_watchdog {
+                    self.registry.mark_deregistered_on_pd_loss();
                 }
             }
         }
         tidb_base::log_warn!(
             "deregistered from etcd",
             "why" => why,
+            "pd_loss" => pd_loss,
             "elapsed" => started.elapsed(),
         );
         if wake_sync_loop {
@@ -3225,6 +3282,7 @@ mod tests {
 
         pub struct RecordedEtcd {
             pub state: parking_lot::Mutex<RecordedEtcdState>,
+            pub fail_all_ops: AtomicBool,
             pub pause_next_revoke: AtomicBool,
             pub revoke_entered: Notify,
             pub release_revoke: Notify,
@@ -3237,6 +3295,7 @@ mod tests {
             pub fn new() -> Arc<Self> {
                 Arc::new(Self {
                     state: parking_lot::Mutex::new(RecordedEtcdState::default()),
+                    fail_all_ops: AtomicBool::new(false),
                     pause_next_revoke: AtomicBool::new(false),
                     revoke_entered: Notify::new(),
                     release_revoke: Notify::new(),
@@ -3256,6 +3315,9 @@ mod tests {
                 _ttl_secs: i64,
             ) -> BoxFuture<'_, std::result::Result<EtcdSession, tidb_base::Error>> {
                 Box::pin(async move {
+                    if self.fail_all_ops.load(Ordering::Acquire) {
+                        return Err(tidb_base::errors::new("etcd unreachable"));
+                    }
                     if self.pause_next_session.swap(false, Ordering::AcqRel) {
                         let notified = self.release_session.notified();
                         tokio::pin!(notified);
@@ -3283,6 +3345,9 @@ mod tests {
                 let key = key.to_owned();
                 let val = val.to_owned();
                 Box::pin(async move {
+                    if self.fail_all_ops.load(Ordering::Acquire) {
+                        return Err(tidb_base::errors::new("etcd unreachable"));
+                    }
                     let mut st = self.state.lock();
                     st.put_keys.push(key.clone());
                     st.kvs.insert(key, (val, lease));
@@ -3298,6 +3363,9 @@ mod tests {
             ) -> BoxFuture<'_, std::result::Result<Vec<EtcdKv>, tidb_base::Error>> {
                 let key = key.to_owned();
                 Box::pin(async move {
+                    if self.fail_all_ops.load(Ordering::Acquire) {
+                        return Err(tidb_base::errors::new("etcd unreachable"));
+                    }
                     let st = self.state.lock();
                     let kvs = st
                         .kvs
@@ -3324,6 +3392,9 @@ mod tests {
             ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
                 let key = key.to_owned();
                 Box::pin(async move {
+                    if self.fail_all_ops.load(Ordering::Acquire) {
+                        return Err(tidb_base::errors::new("etcd unreachable"));
+                    }
                     self.state.lock().kvs.remove(&key);
                     Ok(())
                 })
@@ -3334,6 +3405,9 @@ mod tests {
                 _timeout: Duration,
             ) -> BoxFuture<'_, std::result::Result<(), tidb_base::Error>> {
                 Box::pin(async move {
+                    if self.fail_all_ops.load(Ordering::Acquire) {
+                        return Err(tidb_base::errors::new("etcd unreachable"));
+                    }
                     if self.pause_next_revoke.swap(false, Ordering::AcqRel) {
                         let notified = self.release_revoke.notified();
                         tokio::pin!(notified);
@@ -4649,6 +4723,128 @@ mod tests {
         assert!(sync.inner.read_mdl_jobs_inner().await.is_err());
         assert_eq!(flaky.mdl_meta_calls.load(Ordering::SeqCst), 1);
 
+        sync.shutdown().await;
+    }
+
+    #[test]
+    fn sync_config_effective_tick_derives_from_schema_lease() {
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4016, 10096),
+            DagContext::select_utc(),
+        );
+        assert_eq!(cfg.limits.schema_lease, Duration::from_secs(45));
+        assert_eq!(cfg.effective_tick(), Duration::from_secs(15));
+        cfg.limits.schema_lease = Duration::from_secs(10);
+        assert_eq!(cfg.effective_tick(), Duration::from_secs(5));
+        cfg.limits.schema_lease = Duration::from_secs(2);
+        assert_eq!(cfg.effective_tick(), Duration::from_secs(1));
+        cfg.tick = Duration::from_millis(250);
+        assert_eq!(cfg.effective_tick(), Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn watchdog_distinguishes_self_deregistration_from_pd_loss() {
+        use test_support::{
+            RecordedEtcd, StorageSyncKv, SwappableStorage, build_snap, valid_mdl_table,
+        };
+        use tidb_domain::infosync::EtcdBackend;
+        use tidb_kv::kv::Storage;
+
+        let valid_mdl_json = valid_mdl_table().marshal_json().unwrap();
+        let storage = Arc::new(SwappableStorage::new(build_snap(1, Some(&valid_mdl_json))));
+        let kv: Arc<dyn SyncKvBackend> = Arc::new(StorageSyncKv::new(Arc::clone(&storage)));
+        let etcd = RecordedEtcd::new();
+
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4017, 10097),
+            DagContext::select_utc(),
+        );
+        cfg.ported_domain = false;
+        cfg.use_domain_sync_loop = false;
+        cfg.skip_register_to_dashboard = true;
+        cfg.limits.schema_lease = Duration::from_millis(250);
+        cfg.limits.max_staleness = Duration::from_millis(300);
+
+        let sync = SchemaSync::start_with_backends_inner(
+            kv,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            None,
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            cfg,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("start SchemaSync");
+        assert!(sync.wait_admissible(Duration::from_secs(3)).await);
+        assert!(sync.registry().can_serve_cached_read());
+        assert_eq!(
+            sync.registry().new_stack_schema_version(Instant::now()),
+            Ok(1)
+        );
+
+        // 1. Self-deregistration while PD/etcd is healthy (sync loop stalled):
+        // watchdog revokes lease and stops cached reads so queries fall back to ADR 0003.
+        sync.set_stalled(true);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sync.registry().is_registered() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watchdog must deregister stalled node");
+        assert!(
+            !sync.registry().can_serve_cached_read(),
+            "self-deregistration with healthy etcd must disable cached reads"
+        );
+        assert!(sync.registry().cached_schema_for_read().is_none());
+        assert!(sync.registry().admit_cached().is_none());
+        assert_eq!(
+            sync.registry().new_stack_schema_version(Instant::now()),
+            Err("deregistered")
+        );
+
+        // Recover to synced state.
+        sync.set_stalled(false);
+        assert!(sync.wait_admissible(Duration::from_secs(3)).await);
+        assert!(sync.registry().can_serve_cached_read());
+
+        // 2. PD/etcd outage (etcd unreachable + sync loop cannot progress):
+        // watchdog deregisters with `pd_loss = true` and preserves cached reads (Go read path).
+        etcd.fail_all_ops.store(true, Ordering::Release);
+        sync.set_stalled(true);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sync.registry().is_registered() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watchdog must deregister on PD/etcd loss");
+        assert!(
+            sync.registry().can_serve_cached_read(),
+            "PD/etcd outage must preserve cached reads until SafePointCache expires"
+        );
+        assert_eq!(
+            sync.registry()
+                .cached_schema_for_read()
+                .map(|s| s.version()),
+            Some(1)
+        );
+        assert_eq!(
+            sync.registry().new_stack_schema_version(Instant::now()),
+            Ok(1)
+        );
+
+        // 3. PD/etcd recovers and node observes a newer cluster schema version before re-registering:
+        // cached reads immediately stop until re-registration completes.
+        sync.registry().note_global(2, Instant::now());
+        assert!(!sync.registry().can_serve_cached_read());
+        assert!(sync.registry().cached_schema_for_read().is_none());
+
+        etcd.fail_all_ops.store(false, Ordering::Release);
+        sync.set_stalled(false);
         sync.shutdown().await;
     }
 }

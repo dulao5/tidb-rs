@@ -25,7 +25,7 @@ pub use domain::{
     AcquireServerIdFn, DEFAULT_SCHEMA_LEASE, DEFAULT_SCHEMA_RELOAD_INTERVAL, Domain,
     DomainInitConfig, ErrInfoSchemaChanged, ErrInfoSchemaExpired, RelatedSchemaChange,
     ReleaseServerIdFn, SelfVersionGate, new_domain, new_domain_with_lease,
-    new_domain_with_lease_and_guard,
+    new_domain_with_lease_and_guard, schema_reload_interval,
 };
 #[cfg(feature = "etcd")]
 pub use infosync::EtcdClientBackend;

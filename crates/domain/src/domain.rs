@@ -15,8 +15,8 @@
 //! - Per owner decision (2026-12-02, replacing `D5`'s 15s default), [`DEFAULT_SCHEMA_LEASE`]
 //!   matches Go's `45s` (`DefSchemaLease`), while `loadSchemaInLoop` reloads every `15s`
 //!   ([`DEFAULT_SCHEMA_RELOAD_INTERVAL`], capped at `schema_lease / 2` for shorter leases) so each
-//!   successful reload extends validity to `now + 45s`. Explicit leases remain configurable via
-//!   [`new_domain_with_lease`].
+//!   successful reload extends validity to `reload_start_ts + 45s` (`schema_validator.go:144-147`).
+//!   Explicit leases remain configurable via [`new_domain_with_lease`].
 //! - Only infoschema v2 exists (D06.3 spec §1.2): `useV2` is always true and there is no
 //!   v1 / v2 switch (`shouldUseV2` returns `(true, false)` after the first load).
 //! - `schemaFilter` (cross-keyspace, next-gen) and `domainutil.RepairInfo` (repair mode, a
@@ -117,8 +117,19 @@ pub struct DomainInitConfig {
 pub const DEFAULT_SCHEMA_LEASE: Duration = Duration::from_secs(45);
 
 /// Background schema reload cadence for the default `45s` lease (owner decision 2026-12-02):
-/// reloads every `15s` so each successful reload extends the `45s` lease validity window.
+/// reloads every `15s` so each successful reload extends the `45s` lease validity window from the
+/// reload's TSO (`schema_validator.go:144-147`).
 pub const DEFAULT_SCHEMA_RELOAD_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Computes the background schema reload period for `schema_lease`: `15s` for the default `45s`
+/// lease (owner decision 2026-12-02), capped at `schema_lease / 2` (floor `1ms`) so shorter
+/// leases still reload at least twice per lease.
+// glue: shared schema reload cadence helper used by Domain::load_schema_in_loop and poc-domain
+pub fn schema_reload_interval(schema_lease: Duration) -> Duration {
+    (schema_lease / 2)
+        .min(DEFAULT_SCHEMA_RELOAD_INTERVAL)
+        .max(Duration::from_millis(1))
+}
 
 /// LoadSchemaDiffVersionGapThreshold is the threshold for version gap to reload domain by
 /// loading schema diffs
@@ -763,9 +774,7 @@ impl Domain {
     /// leases still reload at least twice per lease.
     // glue: schema reload cadence (15s for 45s lease, capped at lease/2 for short leases)
     pub fn schema_reload_interval(&self) -> Duration {
-        (self.schema_lease / 2)
-            .min(DEFAULT_SCHEMA_RELOAD_INTERVAL)
-            .max(Duration::from_millis(1))
+        schema_reload_interval(self.schema_lease)
     }
 
     /// IsLeaseExpired returns whether the schema lease has expired.
@@ -2451,7 +2460,7 @@ impl Domain {
             return;
         };
         // Reload every 15s on the default 45s lease (owner decision 2026-12-02), capped at
-        // lease/2 for shorter leases; each successful reload extends validity to now + lease.
+        // lease/2 for shorter leases; each successful reload extends validity from the reload TSO.
         let tick_interval = self.schema_reload_interval();
         let mut ticker = tokio::time::interval(tick_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

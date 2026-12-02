@@ -1050,17 +1050,19 @@ impl PocState {
     }
 
     /// Whether statements may currently run on the cached synced schema (no early TSO is
-    /// requested then, including after lease expiry once initial sync has completed so
-    /// autocommit MaxTS point gets match Go's read path without spawning TSO requests).
+    /// requested then, including after lease expiry while registered or during a PD/etcd
+    /// outage so autocommit MaxTS point gets match Go's read path without spawning TSO
+    /// requests; returns `false` after self-deregistration while PD/etcd is healthy).
     fn synced_mode(&self) -> bool {
         self.shared.sync.as_ref().is_some_and(|s| {
             let r = s.registry();
-            r.admissible(Instant::now()) || r.cached_schema_for_read().is_some()
+            r.admissible(Instant::now()) || r.can_serve_cached_read()
         })
     }
 
     /// The schema to resolve names with: the synced/cached one (matching Go `do.InfoSchema()`),
-    /// else the one visible at a fresh TSO when schema sync is off or not yet initialized.
+    /// else the one visible at a fresh TSO when schema sync is off, not yet initialized, or
+    /// self-deregistered while PD/etcd is healthy.
     async fn name_schema(&mut self) -> Result<Arc<InfoSchema>, SqlError> {
         if let Some(is) = self.shared.sync.as_ref().and_then(|s| {
             let r = s.registry();
@@ -1270,10 +1272,12 @@ impl PocState {
     }
 
     /// A SELECT that reads a table as its own (autocommit) transaction: in synced mode with
-    /// the synced schema; past schema-lease expiry or deregistration, autocommit MaxTS point
-    /// gets keep serving on the cached schema until `SafePointCache::check_visibility` fails
-    /// (~99s), matching Go v8.5.8 (owner decision 2026-12-02); other reads fall back to a fresh
-    /// TSO with the schema visible there.
+    /// the synced schema; past schema-lease expiry while still registered or during a PD/etcd
+    /// outage, autocommit MaxTS point gets keep serving on the cached schema (with an MDL
+    /// entry while registered and self-deregistration fencing) until
+    /// `SafePointCache::check_visibility` fails (~99s), matching Go v8.5.8 (owner decision
+    /// 2026-12-02); self-deregistration while PD/etcd is healthy and non-MaxTS reads fall back
+    /// to a fresh TSO with the schema visible there.
     async fn autocommit_read(
         &mut self,
         sel: &Select,
@@ -1287,33 +1291,60 @@ impl PocState {
                 // A TSO requested before admission (the node entered synced mode in between)
                 // may predate the admitted schema's load; take a fresh one instead.
                 ts = None;
-                if let Some(done) = self.synced_read(sel, params, admission, read_opts).await? {
+                if let Some(done) =
+                    Box::pin(self.synced_read(sel, params, admission, read_opts)).await?
+                {
                     return Ok(done);
                 }
-            } else if let Some(schema) = sync.registry().cached_schema_for_read()
-                && let Ok(plan) = self.plan(sel, &schema, params)
-                && max_ts_point_get(&plan)
+            } else if let Some(admission) = sync.registry().admit_cached()
+                && let Some(done) =
+                    Box::pin(self.cached_point_get_read(sel, params, admission, read_opts)).await?
             {
-                // Match Go v8.5.8 (`optimistic.go:128-171`, `common_plans.go:1450-1495`):
-                // autocommit point gets at MaxTS do not check the schema lease and keep serving
-                // on the cached InfoSchema until `SafePointCache::check_visibility` (~99s).
-                self.timer.set_kind(Kind::of(&plan));
-                self.timer.mark(Phase::Plan);
-                let mut snapshot = self
-                    .shared
-                    .kv
-                    .latest_snapshot_with_options(read_opts.clone());
-                let cx = self.exec_ctx(schema.version());
-                let rows = poc_executor::read_source(&plan, &mut snapshot, &cx).await?;
-                self.timer.mark(Phase::KvRead);
-                return Ok((plan, rows));
+                return Ok(done);
             }
         }
         let ts = ts.unwrap_or_else(|| TsFuture::request(&self.shared.kv));
-        let (plan, rows, _) = self
-            .read_at(sel, params, ReadTs::Future(ts), None, read_opts)
-            .await?;
+        let (plan, rows, _) =
+            Box::pin(self.read_at(sel, params, ReadTs::Future(ts), None, read_opts)).await?;
         Ok((plan, rows))
+    }
+
+    /// Serves an autocommit MaxTS point get from a cached [`Admission`] when [`Registry::admit`]
+    /// declined (schema lease expired while still registered, or PD/etcd-loss deregistration).
+    ///
+    /// Matches Go v8.5.8 (`optimistic.go:128-171`, `common_plans.go:1450-1495`): skips the
+    /// schema-lease check while holding an MDL entry (when registered) and fencing against
+    /// mid-query self-deregistration. Planning errors (`1146`/`1054`/`1142`) propagate directly
+    /// rather than falling through to a PD TSO call. Returns `Ok(None)` for non-MaxTS plans or
+    /// when self-deregistration invalidated the result.
+    #[allow(clippy::type_complexity)]
+    async fn cached_point_get_read(
+        &mut self,
+        sel: &Select,
+        params: &[Literal],
+        admission: Admission,
+        read_opts: &poc_kv::ReadOptions,
+    ) -> Result<Option<(tidb_sql::Plan, Vec<Vec<tidb_distsql::Datum>>)>, SqlError> {
+        let Admission { schema, guard } = admission;
+        let plan = self.plan(sel, &schema, params)?;
+        if !max_ts_point_get(&plan) {
+            return Ok(None);
+        }
+        guard.set_tables(vec![plan.table.id]);
+        self.timer.set_kind(Kind::of(&plan));
+        self.timer.mark(Phase::Plan);
+        let mut snapshot = self
+            .shared
+            .kv
+            .latest_snapshot_with_options(read_opts.clone());
+        let cx = self.exec_ctx(schema.version());
+        let rows = poc_executor::read_source(&plan, &mut snapshot, &cx).await;
+        self.timer.mark(Phase::KvRead);
+        if matches!(guard.check_results(None).await, ResultCheck::Valid) {
+            self.mdl = Some(guard);
+            return Ok(Some((plan, rows?)));
+        }
+        Ok(None)
     }
 
     /// Whether the statement runs in a transaction (D05.4 spec §6): the session is in one, or
@@ -1592,19 +1623,16 @@ impl PocState {
         let cx = self.exec_ctx(schema.version());
         let rows = poc_executor::read_source(&plan, &mut snapshot, &cx).await;
         self.timer.mark(Phase::KvRead);
-        // Autocommit MaxTS point gets (`start_ts == None`) match Go v8.5.8 (owner decision
-        // 2026-12-02): do not check the schema lease or fall back to a TSO read on expiry;
-        // visibility is gated by `SafePointCache::check_visibility` (~99s).
-        if let Some(ts) = start_ts {
-            match guard.check_results(Some(ts)).await {
-                ResultCheck::Valid => {}
-                ResultCheck::Fallback => return Ok(None),
-                ResultCheck::Err(e) => {
-                    let msg = e.to_string();
-                    let src =
-                        tidb_base::Error::plain(format!("[domain:{}]{msg}", e.code())).trace();
-                    return Err(SqlError::new(e.code(), msg).with_source_err(src));
-                }
+        // Fence against self-deregistration for all synced reads (`start_ts == None` skips
+        // the schema-lease check per Go v8.5.8 while still discarding results if the node
+        // self-deregistered while PD/etcd was healthy).
+        match guard.check_results(start_ts).await {
+            ResultCheck::Valid => {}
+            ResultCheck::Fallback => return Ok(None),
+            ResultCheck::Err(e) => {
+                let msg = e.to_string();
+                let src = tidb_base::Error::plain(format!("[domain:{}]{msg}", e.code())).trace();
+                return Err(SqlError::new(e.code(), msg).with_source_err(src));
             }
         }
         self.mdl = Some(guard);

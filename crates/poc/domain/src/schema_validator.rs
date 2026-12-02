@@ -96,7 +96,8 @@ impl SchemaValidator {
             .1
     }
 
-    /// Local-clock variant of [`SchemaValidator::check`] for reads without a TSO (MaxTS point gets).
+    /// Local-clock variant of [`SchemaValidator::check`] for unit tests.
+    #[cfg(test)]
     pub(crate) fn check_now(&self, now: Instant, schema_ver: i64) -> CheckResult {
         self.0
             .check_now_with_mdl(now, schema_ver, Some(&[]), false, true)

@@ -5,10 +5,11 @@
   uses this design only as the fallback while it is not provably in sync; see ADR 0005.
 - Update (2026-12-02, owner decision): once initial schema sync has completed, reads that Go
   TiDB v8.5.8 serves on its cached `InfoSchema` (including autocommit MaxTS point gets and
-  new-stack reads) no longer fall back to this ADR 0003 TSO path on schema-lease expiry; they
-  continue serving on the cached schema until `SafePointCache::check_visibility` expires (~99 s),
-  matching Go. This path remains for `--schema-sync=false`, pre-sync startup, and non-MaxTS PoC
-  reads when deregistered.
+  new-stack reads) no longer fall back to this ADR 0003 TSO path on schema-lease expiry while
+  registered or during a PD/etcd outage; they continue serving on the cached schema until
+  `SafePointCache::check_visibility` expires (~99 s), matching Go. This path remains for
+  `--schema-sync=false`, pre-sync startup, self-deregistration while PD/etcd is healthy, and
+  non-MaxTS PoC reads when deregistered.
 - Context: ADR 0001, "Correctness requirements for the read-only node". Code: `crates/meta`
   (`MetaReader`, `InfoSchema`, `SchemaCache`), `crates/kv`.
 

@@ -887,9 +887,6 @@ fn main() {
             let mut cfg = SyncConfig::new(args.pd.clone(), info, dag.clone());
             cfg.limits.schema_lease = effective_lease;
             cfg.limits.max_staleness = effective_max_staleness;
-            cfg.tick = (effective_lease / 2)
-                .min(tidb_domain::DEFAULT_SCHEMA_RELOAD_INTERVAL)
-                .max(Duration::from_millis(1));
             cfg.stall_file = args.schema_sync_stall_file.clone();
             // The new stack's InfoSchema (the ported domain) only when the new stack is on.
             cfg.ported_domain = new_stack.uses_ported_domain();

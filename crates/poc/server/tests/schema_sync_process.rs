@@ -265,7 +265,7 @@ fn stall_file_deregisters_and_recovers() {
         &format!("ALTER TABLE {DB}.t ADD COLUMN c1 INT DEFAULT 3"),
     );
     assert_eq!(
-        node.query(&format!("SELECT * FROM {DB}.t ORDER BY id")),
+        node.query(&format!("SELECT * FROM {DB}.t WHERE id = 1")),
         "1\t1\t3\n"
     );
     std::fs::remove_file(&stall).unwrap();
