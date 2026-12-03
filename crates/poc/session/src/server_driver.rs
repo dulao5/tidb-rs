@@ -4258,10 +4258,23 @@ mod tests {
             }
         }
 
-        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
-            let ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        crate::router::trace::enable();
+        for (mode_idx, mode) in [NewStackMode::Fallback, NewStackMode::Strict]
+            .into_iter()
+            .enumerate()
+        {
+            let route_conn_id = 77_000 + mode_idx as u64;
+            let mut ns =
+                NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+            let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+            b.init_with_db_infos(vec![], vec![], vec![], 1)
+                .await
+                .unwrap();
+            ns.session_mut()
+                .set_domain_info_schema(Arc::new(b.build(1).await));
             let poc = StubPoc::new();
-            let router = Router::new(mode, Box::new(ns), &poc.values());
+            let mut router = Router::new(mode, Box::new(ns), &poc.values());
+            router.set_connection_id(route_conn_id);
             let ctx = TestDualStackCtx::new(router, poc);
             let err_capture = Arc::new(CaptureErrHandler::default());
 
@@ -4544,11 +4557,41 @@ mod tests {
                 .clear_external_read_config();
             assert_eq!(unknown_res.poc.poc_runs, 0);
 
-            // 4c. Kill R4 (EXECUTE session-condition guard on Owner::Both): register stmt 1 as
-            //     Owner::Both and verify `try_execute_prepared_streaming` fails closed with the
-            //     exact session-condition reason (`autocommit=0` and `explicit transaction`) and
-            //     `poc_runs == 0`.
-            unknown_res.router.register_restored_new_stmt(1);
+            // 4c. Kill R4 (EXECUTE session-condition guard on genuine Owner::Both): prepare stmt 50
+            //     through `Router::prepare` (so `owners` holds `Owner::Both`, NOT `Owner::New`) and
+            //     verify `try_execute_prepared_streaming` fails closed with the exact session-condition
+            //     reason (`autocommit=0` and `explicit transaction`) and `poc_runs == 0`.
+            let before_ids: std::collections::HashSet<u32> = unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .vars()
+                .state
+                .prepared_stmts
+                .keys()
+                .copied()
+                .collect();
+            unknown_res
+                .router
+                .prepare(&mut unknown_res.poc, 50, "SELECT 1")
+                .await
+                .expect("prepare Owner::Both stmt 50");
+            assert_eq!(
+                unknown_res.router.last_stmt().engine,
+                Engine::New,
+                "mode={mode:?}: stmt 50 must be prepared on both stacks (Owner::Both)"
+            );
+            let new_stmt_id = *unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .vars()
+                .state
+                .prepared_stmts
+                .keys()
+                .find(|id| !before_ids.contains(id))
+                .expect("new-stack stmt id created by Router::prepare");
+
             unknown_res
                 .router
                 .new_stack_mut()
@@ -4565,7 +4608,7 @@ mod tests {
                 });
             let ac_err = match unknown_res
                 .router
-                .try_execute_prepared_streaming(&mut unknown_res.poc, 1, &[])
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 50, &[])
                 .await
             {
                 crate::router::StreamingOutcome::Error(err) => err,
@@ -4587,7 +4630,7 @@ mod tests {
             unknown_res.poc.in_txn = true;
             let txn_err = match unknown_res
                 .router
-                .try_execute_prepared_streaming(&mut unknown_res.poc, 1, &[])
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 50, &[])
                 .await
             {
                 crate::router::StreamingOutcome::Error(err) => err,
@@ -4601,18 +4644,10 @@ mod tests {
             assert_eq!(unknown_res.poc.poc_runs, 0);
             unknown_res.poc.in_txn = false;
 
-            // 4d. Kill R3 (EXECUTE `!external_shadow` fallback flag on Owner::Both in Fallback mode):
-            //     prepare a real Owner::Both statement on the new stack, swap its cached AST to an
-            //     unported UNION so `NewStack::execute_streaming` returns `blocked-by:*`, and verify
+            // 4d. Kill R3 (EXECUTE `!external_shadow` fallback flag on genuine Owner::Both in
+            //     Fallback mode): swap stmt 50's cached new-stack AST to an unported UNION so
+            //     `NewStack::execute_prepared_streaming` returns `blocked-by:*`, and verify
             //     `try_execute_prepared_streaming` returns the blocked error without falling back to PoC.
-            let new_stmt_id = unknown_res
-                .router
-                .new_stack_mut()
-                .session_mut()
-                .prepare_stmt("SELECT 1")
-                .await
-                .expect("prepare SELECT 1 on new stack")
-                .stmt_id;
             let union_stmt = tidb_parser::Parser::new()
                 .parse(
                     "SELECT 1 UNION SELECT 2",
@@ -4633,10 +4668,9 @@ mod tests {
                     .expect("PlanCacheStmt");
                 *ps.lock().prepared_ast.stmt = union_stmt;
             }
-            unknown_res.router.register_restored_new_stmt(new_stmt_id);
             let blocked_exec_err = match unknown_res
                 .router
-                .try_execute_prepared_streaming(&mut unknown_res.poc, new_stmt_id, &[])
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 50, &[])
                 .await
             {
                 crate::router::StreamingOutcome::Error(err) => err,
@@ -4655,11 +4689,17 @@ mod tests {
                 unknown_res.poc.poc_runs, 0,
                 "mode={mode:?}: R3 fallback flag must never allow PoC execution under shadow"
             );
+            let routed = crate::router::trace::get(route_conn_id);
+            assert_eq!(
+                routed.engine, "none",
+                "mode={mode:?}: R3 fallback flag must record route engine='none' (NOWHERE), got `{routed:?}`"
+            );
             unknown_res
                 .router
                 .new_stack_mut()
                 .session_mut()
                 .clear_external_read_config();
+            crate::router::trace::forget(route_conn_id);
         }
 
         // 5. `--new-stack=off` (`as_tidb_session() == None`): must fail closed with

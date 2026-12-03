@@ -1860,7 +1860,7 @@ fn row_order_monitor_aligns_null_json_and_enum_set_ordinals_with_sort_exec() {
 }
 
 #[test]
-fn tied_order_unchecked_topn_order_violation_and_builtin_rulings_r29_r37_r19_r20() {
+fn tied_order_unchecked_topn_order_violation_and_builtin_rulings_r29_r37() {
     let cmp = PlanAwareShadowComparator::new(ShadowComparatorConfig::default()).unwrap();
     let exp_asc = digest_of_rows(b"c", &[b"1,a", b"2,b"], 0);
     let act_desc = digest_of_rows(b"c", &[b"2,b", b"1,a"], 0);
@@ -1878,6 +1878,45 @@ fn tied_order_unchecked_topn_order_violation_and_builtin_rulings_r29_r37_r19_r20
     unchecked_inp.order_violated = false;
     assert_eq!(
         cmp.on_shadow_exec(unchecked_inp).verdict_label,
+        "mismatch_order"
+    );
+
+    // 1b) Projection over multi-key Sort where a trailing sort key (`k2`, uid 3) is unprojected:
+    //     `extract_streaming_sort_keys` MUST return `None` (never truncate to `[k1]`), so
+    //     `classify` fails strictly to `mismatch_order` rather than `tie_or_order_diff`.
+    let mut sort_multi = PhysicalSort::default();
+    sort_multi.base.children = vec![make_table_reader_plan(false)];
+    sort_multi.by_items = vec![
+        ByItems {
+            expr: Arc::new(Expr::Column(make_col(2, 1, mysql::TypeLonglong))),
+            desc: false,
+        },
+        ByItems {
+            expr: Arc::new(Expr::Column(make_col(3, 2, mysql::TypeLonglong))),
+            desc: false,
+        },
+    ];
+    let mut proj_partial = PhysicalProjection::default();
+    proj_partial.sp.base.children = vec![Arc::new(sort_multi)];
+    proj_partial.exprs = vec![
+        Arc::new(Expr::Column(make_col(2, 1, mysql::TypeLonglong))),
+        Arc::new(Expr::Column(make_col(1, 0, mysql::TypeLonglong))),
+    ];
+    let proj_partial_ref: PhysicalPlanRef = Arc::new(proj_partial);
+    assert!(
+        extract_streaming_sort_keys(proj_partial_ref.as_dyn()).is_none(),
+        "partial projection dropping trailing sort key must disable streaming order check"
+    );
+    let mut partial_inp = base_input(
+        "SELECT k1, id FROM t ORDER BY k1, k2",
+        exp_asc.clone(),
+        act_desc.clone(),
+        Some(proj_partial_ref),
+    );
+    partial_inp.order_checked = false;
+    partial_inp.order_violated = false;
+    assert_eq!(
+        cmp.on_shadow_exec(partial_inp).verdict_label,
         "mismatch_order"
     );
 
@@ -1900,8 +1939,7 @@ fn tied_order_unchecked_topn_order_violation_and_builtin_rulings_r29_r37_r19_r20
         "mismatch_order"
     );
 
-    // 3) M1: Built-in rulings R29 (1142/1143 privilege denial), R37 (1690 BIGINT overflow),
-    //    and R19/R20 (binary `SELECT ?` per-execute column/row typing).
+    // 3) Built-in rulings R29 (1142/1143 privilege denial) and R37 (1690 BIGINT overflow).
     let err_1142 = WireDigest {
         proto_mode: SHADOW_PROTO_MODE_TEXT,
         result_kind: SHADOW_RESULT_KIND_ERR,
@@ -1936,32 +1974,51 @@ fn tied_order_unchecked_topn_order_violation_and_builtin_rulings_r29_r37_r19_r20
         Some(b"BIGINT value is out of range in '(0 - -9223372036854775808)'".to_vec());
     assert_eq!(cmp.on_shadow_exec(inp_r37).verdict_label, "ruled:R37");
 
-    let bin_exp_col = WireDigest {
-        proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
-        ..digest_of_rows(b"col_signed", &[b"1"], 0)
-    };
-    let bin_act_col = WireDigest {
-        proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
-        ..digest_of_rows(b"col_unsigned", &[b"1"], 0)
-    };
-    assert_eq!(
-        cmp.on_shadow_exec(base_input("SELECT ?", bin_exp_col, bin_act_col, None))
-            .verdict_label,
-        "ruled:R20"
-    );
-
+    // 3b) Binary `SELECT ?, id FROM o1 WHERE id = ?` MUST NOT suppress real row, row-count, or
+    //     column mismatches under a wire-digest R19/R20 shortcut.
+    let bin_sql = "SELECT ?, id FROM o1 WHERE id = ?";
     let bin_exp_row = WireDigest {
         proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
-        ..digest_of_rows(b"col_same", &[b"-1"], 0)
+        ..digest_of_rows(b"col_pair", &[b"p,1"], 0)
     };
-    let bin_act_row = WireDigest {
+    let bin_act_wrong_row = WireDigest {
         proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
-        ..digest_of_rows(b"col_same", &[b"18446744073709551615"], 0)
+        ..digest_of_rows(b"col_pair", &[b"p,2"], 0)
     };
     assert_eq!(
-        cmp.on_shadow_exec(base_input("SELECT ?", bin_exp_row, bin_act_row, None))
+        cmp.on_shadow_exec(base_input(
+            bin_sql,
+            bin_exp_row.clone(),
+            bin_act_wrong_row,
+            None
+        ))
+        .verdict_label,
+        "mismatch_rows"
+    );
+
+    let bin_act_wrong_count = WireDigest {
+        proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
+        ..digest_of_rows(b"col_pair", &[b"p,1", b"p,2"], 0)
+    };
+    assert_eq!(
+        cmp.on_shadow_exec(base_input(
+            bin_sql,
+            bin_exp_row.clone(),
+            bin_act_wrong_count,
+            None
+        ))
+        .verdict_label,
+        "mismatch_rows"
+    );
+
+    let bin_act_wrong_col = WireDigest {
+        proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
+        ..digest_of_rows(b"col_pair_extra", &[b"p,1"], 0)
+    };
+    assert_eq!(
+        cmp.on_shadow_exec(base_input(bin_sql, bin_exp_row, bin_act_wrong_col, None))
             .verdict_label,
-        "ruled:R19"
+        "mismatch_cols"
     );
 
     // 4) M2: IS_FREE_LOCK / IS_USED_LOCK classified as nondeterministic_func.

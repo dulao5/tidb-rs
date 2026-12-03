@@ -379,7 +379,9 @@ fn split_host_port(addr: &str) -> Result<(&str, &str), Error> {
 }
 
 // glue: resolves active @@tidb_redact_log mode for shadow diagnostics, combining session vars,
-// process-wide global atomic (`redact_log_enabled_load`, R1), and live global sysvar lookup
+// process-wide global atomic (`redact_log_enabled_load`, R1), and live global sysvar lookup.
+// Intentionally fail-safe under R1 (ScopeGlobal-only): a session value of `OFF` cannot override
+// a live global `ON` or `MARKER` redaction setting.
 fn effective_shadow_redact_mode(ctx: Option<&dyn QueryCtx>) -> String {
     if let Some(c) = ctx {
         let mode = c.enable_redact_log();

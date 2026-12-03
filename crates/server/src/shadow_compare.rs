@@ -322,7 +322,9 @@ fn index_is_strictly_unique(table: &TableInfo, idx: &tidb_model::IndexInfo) -> b
 }
 
 // glue: checks whether top-level SQL `ORDER BY` column names cover a non-null unique key of `table`
-// (handles TiKV secondary index scans satisfying `ORDER BY k, pk_id` via appended handle)
+// (handles TiKV secondary index scans satisfying `ORDER BY k, pk_id` via appended handle).
+// Assumption: only called when a keep-order `IndexScan` is the top-level leaf reader (no derived
+// table or alias-shadowing expression projection between the scan and the ORDER BY).
 fn sql_order_by_covers_table_unique_key(raw_sql: &str, table: &TableInfo) -> bool {
     if raw_sql.is_empty() {
         return false;
@@ -1059,19 +1061,21 @@ pub fn extract_streaming_sort_keys(plan: &dyn PhysicalPlan) -> Option<Vec<SortKe
             let child_keys = extract_streaming_sort_keys(child.as_dyn())?;
             let mut keys = Vec::with_capacity(child_keys.len());
             for item in &child_keys {
+                // Every sort key must remain projected in the output; if any trailing key is
+                // projected away (e.g. `SELECT k1, val FROM t ORDER BY k1, k2`), return `None`
+                // so `TiedOrderBy` fails strictly to `mismatch_order` rather than checking only
+                // a prefix (`result-comparison.md` §2.1 & §2.3).
                 let Expr::Column(sort_col) = item.expr.as_ref() else {
-                    break;
+                    return None;
                 };
-                let Some(out_idx) = proj.exprs.iter().position(|e| {
+                let out_idx = proj.exprs.iter().position(|e| {
                     matches!(
                         e.as_ref(),
                         Expr::Column(c)
                             if (sort_col.unique_id != 0 && c.unique_id == sort_col.unique_id)
                                 || c.index == sort_col.index
                     )
-                }) else {
-                    break;
-                };
+                })?;
                 let out_col = Column {
                     index: out_idx as isize,
                     ..sort_col.clone()
@@ -1214,17 +1218,6 @@ impl ShadowRulingsMatcher {
             && detail.contains("-9223372036854775808")
         {
             return Some("R37");
-        }
-        // - `R19` / `R20`: per-`EXECUTE` prepared-statement `SELECT ?` column metadata/row typing
-        //   divergence on binary `COM_STMT_EXECUTE` (where wire digests cannot produce `tools/ab`
-        //   cell-level `detail` strings).
-        if detail == "binary_prepared" && trimmed_sql.to_ascii_uppercase().starts_with("SELECT ?") {
-            if plane == "rows" && self.approved_ids.contains("R19") {
-                return Some("R19");
-            }
-            if matches!(plane, "columns" | "metadata") && self.approved_ids.contains("R20") {
-                return Some("R20");
-            }
         }
 
         for r in &self.rulings {
@@ -1861,15 +1854,10 @@ impl PlanAwareShadowComparator {
 
         // ResultSet path: column definitions and warnings must ALWAYS match.
         debug_assert_eq!(actual.result_kind, SHADOW_RESULT_KIND_RESULT_SET);
-        let rs_detail = if actual.proto_mode == SHADOW_PROTO_MODE_BINARY {
-            "binary_prepared"
-        } else {
-            ""
-        };
         if actual.col_digest != expected.col_digest {
             if let Some(rid) = matcher
-                .match_ruling("columns", &input.raw_sql, None, rs_detail)
-                .or_else(|| matcher.match_ruling("metadata", &input.raw_sql, None, rs_detail))
+                .match_ruling("columns", &input.raw_sql, None, "")
+                .or_else(|| matcher.match_ruling("metadata", &input.raw_sql, None, ""))
             {
                 return ShadowClassification::ruled(rid, explain_brief);
             }
@@ -1927,7 +1915,7 @@ impl PlanAwareShadowComparator {
                     }
                     return ShadowClassification::simple("mismatch_order", explain_brief);
                 }
-                if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, rs_detail) {
+                if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, "") {
                     return ShadowClassification::ruled(rid, explain_brief);
                 }
                 ShadowClassification::simple(row_mismatch_label, explain_brief)
@@ -1949,8 +1937,7 @@ impl PlanAwareShadowComparator {
                             explain_brief,
                         );
                     }
-                    if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, rs_detail)
-                    {
+                    if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, "") {
                         return ShadowClassification::ruled(rid, explain_brief);
                     }
                     return ShadowClassification::simple(row_mismatch_label, explain_brief);
@@ -1978,7 +1965,7 @@ impl PlanAwareShadowComparator {
                 if has_nd_limit && same_count {
                     return ShadowClassification::simple("nondeterministic_limit", explain_brief);
                 }
-                if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, rs_detail) {
+                if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, "") {
                     return ShadowClassification::ruled(rid, explain_brief);
                 }
                 ShadowClassification::simple(row_mismatch_label, explain_brief)
