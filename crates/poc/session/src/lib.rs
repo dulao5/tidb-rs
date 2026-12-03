@@ -2416,9 +2416,11 @@ fn check_set(
 }
 
 /// The rows of `SHOW WARNINGS` (`errors`: `SHOW ERRORS`, only the errors) for `warns`, as
-/// Go's `ShowExec.fetchShowWarnings` makes them: a TiDB error is shown with its MySQL code
-/// and message (`terror.ToSQLError`), any other error with `ErrUnknown` and its text. Used for
-/// the prototype's own warnings and, by the router, for the new session's.
+/// Go's `ShowExec.fetchShowWarnings` makes them: a boundary-stub `blocked-by:*` error keeps
+/// its 1235 (`ErrNotSupportedYet`, matching `error_to_wire_sql_error` and `router::sql_error`),
+/// a TiDB error is shown with its MySQL code and message (`terror.ToSQLError`), and any other
+/// error with `ErrUnknown` and its text. Used for the prototype's own warnings and, by the
+/// router, for the new session's.
 // glue: rows as Go ShowExec.fetchShowWarnings (the prototype's SHOW WARNINGS)
 pub(crate) fn warnings_result_set(warns: &[SQLWarn], errors: bool) -> ResultSet {
     let mut rs = show_warnings_columns();
@@ -2426,7 +2428,12 @@ pub(crate) fn warnings_result_set(warns: &[SQLWarn], errors: bool) -> ResultSet 
         if errors && w.level != tidb_base::contextutil::WarnLevelError {
             continue;
         }
-        let (code, message) = if w.err.is_normalized() && w.err.rfc_code().starts_with("mysql:") {
+        let (code, message) = if tidb_base::blocked::blocked_by(&w.err).is_some() {
+            (
+                i64::from(tidb_base::mysql::ErrNotSupportedYet),
+                w.err.get_msg(),
+            )
+        } else if w.err.is_normalized() && w.err.rfc_code().starts_with("mysql:") {
             let code = u16::try_from(w.err.code()).unwrap_or(tidb_base::mysql::ErrUnknown);
             (i64::from(code), w.err.get_msg())
         } else if w.err.is_normalized() {

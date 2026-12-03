@@ -6709,38 +6709,53 @@ mod tests {
                 }
             }
 
-            // 7. Strict-mode Router::fail (`NotRun::Blocked` -> 1235) syncs last_was_new_stack=false,
-            //    writes 1235 into PocState::warnings, and reports SHOW WARNINGS / (1, 1).
+            // 7. Strict-mode 1235 failures (`Route::Poc` unsupported and `Route::New` ->
+            //    `NotRun::Blocked` `blocked-by:*`) both sync `last_was_new_stack=false`,
+            //    write code 1235 (not 1105, #688) into `SHOW WARNINGS` / `SHOW ERRORS`,
+            //    and report `(1, 1)` counts.
             if mode == NewStackMode::Strict {
-                let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
-                    .await
-                    .unwrap();
-                let err = parity_query(&mut cc, &mut client, "SELECT SLEEP(0)")
-                    .await
-                    .unwrap_err();
-                assert_eq!(err.0, 1235);
-                let pctx = cc
-                    .get_ctx()
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<ParityCtx>()
-                    .unwrap();
-                assert!(
-                    !pctx.last_was_new_stack,
-                    "strict Router::fail must sync last_was_new_stack = false"
-                );
-                assert_eq!(
-                    parity_show_warnings(&mut cc, &mut client).await,
-                    vec![("Error".to_owned(), "1235".to_owned(), err.2.clone())]
-                );
-                assert_eq!(
-                    parity_show_errors(&mut cc, &mut client).await,
-                    vec![("Error".to_owned(), "1235".to_owned(), err.2)]
-                );
-                assert_eq!(
-                    parity_counts(&mut cc, &mut client).await,
-                    ("1".to_owned(), "1".to_owned())
-                );
+                for (sql, expect_blocked_by) in [
+                    ("SELECT SLEEP(0)", false),
+                    ("SELECT 'a' LIKE 'a' ESCAPE '!'", true),
+                ] {
+                    let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                        .await
+                        .unwrap();
+                    let err = parity_query(&mut cc, &mut client, sql).await.unwrap_err();
+                    assert_eq!(err.0, 1235, "sql={sql}");
+                    if expect_blocked_by {
+                        assert!(
+                            err.2.contains("blocked-by:"),
+                            "expected new-stack NotRun::Blocked for `{sql}`, got `{}`",
+                            err.2
+                        );
+                    }
+                    let pctx = cc
+                        .get_ctx()
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<ParityCtx>()
+                        .unwrap();
+                    assert!(
+                        !pctx.last_was_new_stack,
+                        "strict Router::fail must sync last_was_new_stack = false (sql={sql})"
+                    );
+                    assert_eq!(
+                        parity_show_warnings(&mut cc, &mut client).await,
+                        vec![("Error".to_owned(), "1235".to_owned(), err.2.clone())],
+                        "SHOW WARNINGS must preserve code 1235 for `{sql}` (#688)"
+                    );
+                    assert_eq!(
+                        parity_show_errors(&mut cc, &mut client).await,
+                        vec![("Error".to_owned(), "1235".to_owned(), err.2)],
+                        "SHOW ERRORS must preserve code 1235 for `{sql}` (#688)"
+                    );
+                    assert_eq!(
+                        parity_counts(&mut cc, &mut client).await,
+                        ("1".to_owned(), "1".to_owned()),
+                        "counts after `{sql}`"
+                    );
+                }
             }
         }
     }
@@ -6923,5 +6938,57 @@ mod tests {
                 assert_eq!(router.last_stmt().error_count, 1);
             }
         }
+    }
+
+    #[test]
+    fn warnings_result_set_preserves_1235_for_blocked_by_errors() {
+        let blocked_err = tidb_base::blocked::blocked("D08.6", "this statement on the new stack");
+        let plain_err = tidb_base::errors::new("plain unknown error");
+        let warns = vec![
+            SQLWarn {
+                level: WarnLevelWarning.into(),
+                err: plain_err.clone(),
+            },
+            SQLWarn {
+                level: WarnLevelError.into(),
+                err: blocked_err.clone(),
+            },
+            SQLWarn {
+                level: WarnLevelError.into(),
+                err: plain_err,
+            },
+        ];
+
+        let all = crate::warnings_result_set(&warns, false);
+        assert_eq!(all.rows.len(), 3);
+        assert_eq!(
+            all.rows[0],
+            vec![
+                Value::Bytes(b"Warning".to_vec()),
+                Value::Int(1105),
+                Value::Bytes(b"plain unknown error".to_vec()),
+            ]
+        );
+        assert_eq!(
+            all.rows[1],
+            vec![
+                Value::Bytes(b"Error".to_vec()),
+                Value::Int(1235),
+                Value::Bytes(blocked_err.get_msg()),
+            ]
+        );
+        assert_eq!(
+            all.rows[2],
+            vec![
+                Value::Bytes(b"Error".to_vec()),
+                Value::Int(1105),
+                Value::Bytes(b"plain unknown error".to_vec()),
+            ]
+        );
+
+        let only_errors = crate::warnings_result_set(&warns, true);
+        assert_eq!(only_errors.rows.len(), 2);
+        assert_eq!(only_errors.rows[0], all.rows[1]);
+        assert_eq!(only_errors.rows[1], all.rows[2]);
     }
 }
