@@ -888,11 +888,24 @@ impl NewStack for NewSession {
                     Some(&enc),
                 )?;
             }
-            let rs = self
+            let rs = match self
                 .ctx
                 .session_mut()
                 .execute_prepared_stmt_binary(stmt_id, binary_params)
-                .await?;
+                .await
+            {
+                Ok(rs) => rs,
+                Err(err) => {
+                    if tidb_base::blocked::blocked_by(&err).is_none() {
+                        self.ctx
+                            .session()
+                            .vars()
+                            .stmt_ctx()
+                            .append_error(err.clone());
+                    }
+                    return Err(err);
+                }
+            };
             self.write_result(rs, true).await
         })
     }
@@ -903,12 +916,25 @@ impl NewStack for NewSession {
         args: Vec<tidb_expression::param::BinaryParam>,
     ) -> BoxFut<'a, Result<Option<ResultSet>, Error>> {
         Box::pin(async move {
-            let Some(rs) = self
+            let rs = match self
                 .ctx
                 .session_mut()
                 .execute_prepared_stmt_binary(stmt_id, args)
-                .await?
-            else {
+                .await
+            {
+                Ok(rs) => rs,
+                Err(err) => {
+                    if tidb_base::blocked::blocked_by(&err).is_none() {
+                        self.ctx
+                            .session()
+                            .vars()
+                            .stmt_ctx()
+                            .append_error(err.clone());
+                    }
+                    return Err(err);
+                }
+            };
+            let Some(rs) = rs else {
                 return Ok(None);
             };
             Ok(Some(ResultSet::new(rs)))

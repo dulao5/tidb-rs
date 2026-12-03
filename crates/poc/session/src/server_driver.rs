@@ -55,6 +55,21 @@ use crate::{Factory, RouterGuard, Session};
 
 const MATERIALIZED_BATCH_SIZE: usize = 1024;
 
+/// Computes `(@@warning_count, @@error_count)` from a PoC warning list after a failed statement
+/// appends its error warning (always at least 1 error).
+pub(crate) fn poc_warning_and_error_counts(warnings: &[SQLWarn]) -> (i64, u16) {
+    let warn_count = warnings.len() as i64;
+    let err_count = u16::try_from(
+        warnings
+            .iter()
+            .filter(|w| w.level == tidb_base::contextutil::WarnLevelError)
+            .count(),
+    )
+    .unwrap_or(u16::MAX)
+    .max(1);
+    (warn_count, err_count)
+}
+
 /// Converts a PoC [`SqlError`] into a normalized [`tidb_base::Error`]:
 /// - returns `source_err` untouched when the error originated from a Go-ported crate;
 /// - synthesizes a registered `terror` error when `err.code` belongs to an `ErrClass` in
@@ -768,6 +783,12 @@ impl StreamingNewStackResultSet {
             if let Some(test_ctx) = ctx.as_any_mut().downcast_mut::<tests::TestDualStackCtx>() {
                 test_ctx.router.finish_streaming_new(&mut test_ctx.poc);
             }
+            #[cfg(test)]
+            if let Some(pctx) = ctx.as_any_mut().downcast_mut::<tests::ParityCtx>()
+                && let Some(router) = pctx.router.as_mut()
+            {
+                router.finish_streaming_new(&mut pctx.poc);
+            }
         }
     }
 }
@@ -1245,11 +1266,17 @@ impl PocSessionCtx {
             self.last_ok = OkInfo::default();
             return Ok(None);
         }
-        let resp = if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
-            match router
-                .try_query_streaming(&mut self.session.state, stmt, span_opt, parse_dur)
-                .await
-            {
+        let resp = if self.session.router.is_some() {
+            let (outcome, engine_is_new) = {
+                let mut router = RouterGuard::take(&mut self.session.router)
+                    .expect("checked router.is_some() above");
+                let outcome = router
+                    .try_query_streaming(&mut self.session.state, stmt, span_opt, parse_dur)
+                    .await;
+                let engine_is_new = router.last_stmt().engine == Engine::New;
+                (outcome, engine_is_new)
+            };
+            match outcome {
                 StreamingOutcome::ResultSet(rs, guards) => {
                     self.last_was_new_stack = true;
                     self.last_ok = OkInfo::default();
@@ -1265,18 +1292,26 @@ impl PocSessionCtx {
                     return Ok(None);
                 }
                 StreamingOutcome::Error(err) => {
-                    self.last_was_new_stack = true;
+                    self.last_was_new_stack = engine_is_new;
+                    self.last_ok = OkInfo::default();
+                    if !engine_is_new {
+                        self.record_poc_base_error(&err);
+                    }
                     return Err(err);
                 }
                 StreamingOutcome::Poc(r) => {
                     self.last_was_new_stack = false;
-                    r.map_err(sql_error_to_base)?
+                    match r {
+                        Ok(resp) => resp,
+                        Err(e) => return Err(self.record_poc_stmt_error(e, false)),
+                    }
                 }
             }
         } else {
             self.last_was_new_stack = false;
             let span_bytes = span_opt.unwrap_or(stmt.orig_bytes());
-            self.session
+            match self
+                .session
                 .query_parsed_bytes(
                     &stmt.node,
                     &stmt.raw_sql,
@@ -1285,9 +1320,54 @@ impl PocSessionCtx {
                     parse_dur,
                 )
                 .await
-                .map_err(sql_error_to_base)?
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    let already_pushed = self.session.state.stmt.stmt_type.is_none()
+                        && matches!(e.code, 1064 | 1115 | 1273 | 1300);
+                    return Err(self.record_poc_stmt_error(e, already_pushed));
+                }
+            }
         };
         self.response_to_server_result(resp)
+    }
+
+    /// Appends a failed PoC statement's error warning to `PocState::warnings` (matching Go
+    /// `TiDBContext.ExecuteStmt` -> `stmtCtx.AppendError`, `#628`) and synchronizes
+    /// `@@warning_count` / `@@error_count` with the actual warning list.
+    fn record_poc_stmt_error(&mut self, err: SqlError, already_pushed_parse_err: bool) -> Error {
+        let base = sql_error_to_base(err);
+        if !already_pushed_parse_err {
+            self.session.state.warnings.push(SQLWarn {
+                level: tidb_base::contextutil::WarnLevelError.into(),
+                err: base.clone(),
+            });
+        }
+        self.sync_poc_warning_counts_after_error();
+        base
+    }
+
+    /// Appends a failed router-owned (`Engine::Poc`, e.g. `--new-stack=strict` `1235` or
+    /// admission refusal) `tidb_base::Error` to `PocState::warnings` and synchronizes counts.
+    fn record_poc_base_error(&mut self, err: &Error) {
+        self.session.state.warnings.push(SQLWarn {
+            level: tidb_base::contextutil::WarnLevelError.into(),
+            err: err.clone(),
+        });
+        self.sync_poc_warning_counts_after_error();
+    }
+
+    /// Refreshes `prev_stmt` and (when active) `Router::last_stmt` / new-stack `SessionVars`
+    /// warning and error counts from `PocState::warnings`, preserving count parity when warnings
+    /// preceded a failing statement (#628).
+    fn sync_poc_warning_counts_after_error(&mut self) {
+        let (warn_count, err_count) = poc_warning_and_error_counts(&self.session.state.warnings);
+        self.last_ok = OkInfo::default();
+        self.session.state.prev_stmt.warning_count = warn_count;
+        self.session.state.prev_stmt.error_count = err_count;
+        if let Some(router) = self.session.router.as_mut() {
+            router.sync_poc_error_counts(warn_count, err_count);
+        }
     }
 
     /// Borrows the active new-stack session variables or, when `--new-stack=off`, the PoC's
@@ -1332,11 +1412,17 @@ impl PocSessionCtx {
     ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
         self.session
             .set_process_info_command(stmt_sql, mysql::ComStmtExecute);
-        let resp = if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
-            match router
-                .try_execute_prepared_streaming(&mut self.session.state, stmt_id, args)
-                .await
-            {
+        let resp = if self.session.router.is_some() {
+            let (outcome, engine_is_new) = {
+                let mut router = RouterGuard::take(&mut self.session.router)
+                    .expect("checked router.is_some() above");
+                let outcome = router
+                    .try_execute_prepared_streaming(&mut self.session.state, stmt_id, args)
+                    .await;
+                let engine_is_new = router.last_stmt().engine == Engine::New;
+                (outcome, engine_is_new)
+            };
+            match outcome {
                 StreamingOutcome::ResultSet(rs, guards) => {
                     self.last_was_new_stack = true;
                     self.last_ok = OkInfo::default();
@@ -1352,20 +1438,27 @@ impl PocSessionCtx {
                     return Ok(None);
                 }
                 StreamingOutcome::Error(err) => {
-                    self.last_was_new_stack = true;
+                    self.last_was_new_stack = engine_is_new;
+                    self.last_ok = OkInfo::default();
+                    if !engine_is_new {
+                        self.record_poc_base_error(&err);
+                    }
                     return Err(err);
                 }
                 StreamingOutcome::Poc(r) => {
                     self.last_was_new_stack = false;
-                    r.map_err(sql_error_to_base)?
+                    match r {
+                        Ok(resp) => resp,
+                        Err(e) => return Err(self.record_poc_stmt_error(e, false)),
+                    }
                 }
             }
         } else {
             self.last_was_new_stack = false;
-            self.session
-                .execute_binary_ref(stmt_id, args)
-                .await
-                .map_err(sql_error_to_base)?
+            match self.session.execute_binary_ref(stmt_id, args).await {
+                Ok(resp) => resp,
+                Err(e) => return Err(self.record_poc_stmt_error(e, false)),
+            }
         };
         self.response_to_server_result(resp)
     }
@@ -1917,9 +2010,16 @@ impl QueryCtx for PocSessionCtx {
                 let msg = tidb_parser::go_utf8_replace_per_byte(&msg_bytes);
                 let sqle = SqlError::new(code, msg).with_source_err(base_err);
                 let sql_for_log = tidb_parser::go_utf8_replace_per_byte(sql);
-                if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
-                    let wrapped =
-                        router.handle_parse_error(&mut self.session.state, &sql_for_log, sqle);
+                if self.session.router.is_some() {
+                    let (wrapped, is_new) = {
+                        let mut router = RouterGuard::take(&mut self.session.router)
+                            .expect("checked router.is_some() above");
+                        let wrapped =
+                            router.handle_parse_error(&mut self.session.state, &sql_for_log, sqle);
+                        let is_new = router.last_stmt().engine == Engine::New;
+                        (wrapped, is_new)
+                    };
+                    self.last_was_new_stack = is_new;
                     return Err(sql_error_to_base(wrapped));
                 }
                 let wrapped = crate::router::log_and_wrap_parse_error(
@@ -1928,6 +2028,15 @@ impl QueryCtx for PocSessionCtx {
                     self.session.redact_mode(),
                     &sql_for_log,
                     sqle,
+                );
+                let err_warn = crate::router::parse_error_warn(&wrapped);
+                self.session.state.warnings.push(SQLWarn {
+                    level: tidb_base::contextutil::WarnLevelError.into(),
+                    err: err_warn,
+                });
+                self.session.state.prev_stmt = crate::router::LastStmtInfo::from_parse_error(
+                    &self.session.state.prev_stmt,
+                    true,
                 );
                 return Err(sql_error_to_base(wrapped));
             }
@@ -2226,16 +2335,20 @@ impl QueryCtx for PocSessionCtx {
         }
         self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
 
-        let (info, raw_col_names) = self
-            .session
-            .prepare_bytes(stmt_id, sql)
-            .await
-            .map_err(sql_error_to_base)?;
+        let res = self.session.prepare_bytes(stmt_id, sql).await;
         self.last_was_new_stack = self
             .session
             .router
             .as_ref()
             .is_some_and(|r| r.last_stmt().engine == Engine::New);
+        let reset_last_ok = match &res {
+            Ok(_) => true,
+            Err(e) => !matches!(e.code, 8115 | 1064 | 1115 | 1273 | 1300),
+        };
+        if reset_last_ok {
+            self.last_ok = OkInfo::default();
+        }
+        let (info, raw_col_names) = res.map_err(sql_error_to_base)?;
         let new_id = self
             .session
             .router
@@ -2312,20 +2425,17 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn prepare_for_stmt_fetch(&mut self) {
-        if let Some(se) = self.as_tidb_session_mut() {
-            let vars = se.vars_mut();
+        self.session.state.warnings.clear();
+        self.session.state.prev_stmt.warning_count = 0;
+        self.session.state.prev_stmt.error_count = 0;
+        self.last_ok.warnings = 0;
+        if let Some(router) = self.session.router.as_mut() {
+            router.clear_warnings_for_stmt_fetch();
+        } else if let Some(vars) = self.session.state.default_vars.as_deref_mut() {
             vars.start_time = tidb_base::gostd::time::now();
             vars.stmt_ctx().set_warnings(Vec::new());
             vars.sys_error_count = 0;
             vars.sys_warning_count = 0;
-        } else {
-            self.session.state.warnings.clear();
-            if let Some(vars) = self.session.state.default_vars.as_deref_mut() {
-                vars.start_time = tidb_base::gostd::time::now();
-                vars.stmt_ctx().set_warnings(Vec::new());
-                vars.sys_error_count = 0;
-                vars.sys_warning_count = 0;
-            }
         }
     }
 
@@ -2361,6 +2471,7 @@ mod tests {
     use crate::router::{
         BoxFut, Engine, NewStack as _, NewStackMode, PocEngine, PocValues, Router,
     };
+    use tidb_base::contextutil::WarnLevelError;
     use tidb_metrics::StmtType;
     use tidb_mysql_protocol::{DateTime, Duration as PocDuration, Param, PreparedInfo};
     use tidb_server::buffered_read_conn::BufferedReadConn;
@@ -5013,5 +5124,1597 @@ mod tests {
                 .contains("requires new-stack session"),
             "--new-stack=off must fail explicitly with requires new-stack session"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // #628 Protocol Error & Warning Parity Tests (Items 1, 2, 3 across
+    // --new-stack=off, fallback, and strict)
+    // -----------------------------------------------------------------------
+
+    /// Realistic PoC engine backing `ParityCtx` so dual-stack (`fallback`/`strict`) and
+    /// `--new-stack=off` wire tests exercise `USE`, `COM_INIT_DB`, `SET`, `SHOW WARNINGS`,
+    /// `SHOW ERRORS`, `@@warning_count`/`@@error_count`, `SELECT 1/0`, warning-before-error,
+    /// `COM_STMT_PREPARE` (`parse_prepare_bytes` / `Router::prepare_inner_bytes`), and
+    /// `COM_STMT_EXECUTE` over real `ClientConn` wire packets.
+    pub(super) struct ParityPoc {
+        values: PocValues,
+        warnings: Vec<SQLWarn>,
+        prev_stmt: crate::router::LastStmtInfo,
+        stmts: HashMap<u32, tidb_sql::Statement>,
+        set_applied: usize,
+        vars: Box<tidb_sessionctx::variable::session::SessionVars>,
+    }
+
+    impl ParityPoc {
+        fn new() -> Self {
+            Self {
+                values: PocValues {
+                    current_db: Some("test".to_owned()),
+                    charset: "utf8mb4".to_owned(),
+                    collation: "utf8mb4_bin".to_owned(),
+                    results_charset: Some("utf8mb4".to_owned()),
+                },
+                warnings: Vec::new(),
+                prev_stmt: crate::router::LastStmtInfo::default(),
+                stmts: HashMap::new(),
+                set_applied: 0,
+                vars: crate::build_default_vars(
+                    crate::router::newstack::ClusterGlobals::compiled_defaults(),
+                    &[],
+                )
+                .unwrap(),
+            }
+        }
+
+        fn run_stmt_inner(&mut self, stmt: &tidb_sql::Statement) -> Result<Response, SqlError> {
+            match stmt {
+                tidb_sql::Statement::ShowWarnings { errors } => Ok(Response::ResultSet(
+                    crate::warnings_result_set(&self.warnings, *errors),
+                )),
+                tidb_sql::Statement::Use(db) => {
+                    self.warnings.clear();
+                    if db.eq_ignore_ascii_case("test") {
+                        self.values.current_db = Some(db.clone());
+                        Ok(Response::ok())
+                    } else {
+                        Err(SqlError::bad_db(db))
+                    }
+                }
+                tidb_sql::Statement::Set(assigns) => {
+                    self.warnings.clear();
+                    for a in assigns {
+                        if let tidb_sql::ir::SetAssignment::SysVar { name, .. } = a {
+                            if name.eq_ignore_ascii_case("tx_isolation") {
+                                return Err(SqlError::new(
+                                    8048,
+                                    "The isolation level 'SERIALIZABLE' is not supported. Set tidb_skip_isolation_level_check=1 to skip this error",
+                                ));
+                            }
+                            if name.eq_ignore_ascii_case("no_such_var_628") {
+                                return Err(SqlError::new(
+                                    1193,
+                                    "Unknown system variable 'no_such_var_628'",
+                                ));
+                            }
+                            if name.eq_ignore_ascii_case("warn_then_fail_628") {
+                                // Emit a warning before failing to verify warning-before-error
+                                // count parity across Off, Fallback, and Strict.
+                                self.warnings.push(SQLWarn {
+                                    level: WarnLevelWarning.into(),
+                                    err: tidb_base::errors::new(
+                                        "noop variable warning before error",
+                                    ),
+                                });
+                                return Err(SqlError::new(
+                                    1054,
+                                    "Unknown column 'bad_col' in 'field list'",
+                                ));
+                            }
+                        }
+                    }
+                    self.set_applied = assigns.len();
+                    Ok(Response::ok())
+                }
+                tidb_sql::Statement::Select(sel) => {
+                    self.warnings.clear();
+                    if let Some(from) = &sel.from {
+                        // Simulate table lookup failure for unknown table on PoC path.
+                        let table_name = format!("{from:?}");
+                        if table_name.contains("no_such_table_628") {
+                            return Err(SqlError::new(
+                                1146,
+                                "Table 'test.no_such_table_628' doesn't exist",
+                            ));
+                        }
+                        if table_name.contains("warn_then_fail_628") {
+                            // Emit a warning first, then fail with 1054 to verify count parity.
+                            self.warnings.push(SQLWarn {
+                                level: WarnLevelWarning.into(),
+                                err: tidb_base::errors::new("noop variable warning before error"),
+                            });
+                            return Err(SqlError::new(
+                                1054,
+                                "Unknown column 'bad_col' in 'field list'",
+                            ));
+                        }
+                    }
+                    // Handle `SELECT @@warning_count, @@error_count` and `SELECT 1/0` in --new-stack=off.
+                    let mut env = crate::constant::ConstEnv {
+                        server_version: "8.0.11-TiDB-v8.5.8",
+                        current_db: self.values.current_db.as_deref(),
+                        user: "root@127.0.0.1",
+                        current_user: "root@%",
+                        connection_id: 628,
+                        have_ssl: "DISABLED",
+                        vars: &mut self.vars,
+                        warnings: &mut self.warnings,
+                    };
+                    self.prev_stmt.apply_to(env.vars);
+                    let mut rs = env.select(sel, &[])?;
+                    rs.warnings = crate::stmt_wire_warning_count(false, self.warnings.len());
+                    Ok(Response::ResultSet(rs))
+                }
+                _ => {
+                    self.warnings.clear();
+                    Ok(Response::ok())
+                }
+            }
+        }
+    }
+
+    impl PocEngine for ParityPoc {
+        fn admissible_schema_version(&self) -> Option<i64> {
+            Some(1)
+        }
+        fn in_txn(&self) -> bool {
+            false
+        }
+        fn values(&self) -> PocValues {
+            self.values.clone()
+        }
+        fn set_applied(&self) -> usize {
+            self.set_applied
+        }
+        fn begin_command(&mut self) {
+            self.set_applied = 0;
+        }
+        fn start_statement(&mut self, _: StmtType, _: Duration) {}
+        fn run<'a>(&'a mut self, lowered: &'a Lowered) -> BoxFut<'a, Result<Response, SqlError>> {
+            let res = self.run_stmt_inner(&lowered.stmt);
+            Box::pin(async move { res })
+        }
+        fn prepare(
+            &mut self,
+            stmt_id: u32,
+            lowered: Lowered,
+        ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+            self.warnings.clear();
+            let param_count = u16::try_from(lowered.param_count).unwrap_or(0);
+            if let tidb_sql::Statement::Select(sel) = &lowered.stmt
+                && let Some(from) = &sel.from
+                && format!("{from:?}").contains("no_such_table_628")
+            {
+                return Box::pin(async {
+                    Err(SqlError::new(
+                        1146,
+                        "Table 'test.no_such_table_628' doesn't exist",
+                    ))
+                });
+            }
+            self.stmts.insert(stmt_id, lowered.stmt);
+            Box::pin(async move {
+                Ok(PreparedInfo {
+                    param_count,
+                    columns: vec![ColumnDef::new("1", ColumnType::LongLong)],
+                    ..Default::default()
+                })
+            })
+        }
+        fn execute(
+            &mut self,
+            stmt_id: u32,
+            _params: Vec<Param>,
+        ) -> BoxFut<'_, Result<Response, SqlError>> {
+            let stmt = self.stmts.get(&stmt_id).cloned();
+            let res = match stmt {
+                Some(s) => self.run_stmt_inner(&s),
+                None => Err(SqlError::unknown_stmt(stmt_id, "stmt_execute")),
+            };
+            Box::pin(async move { res })
+        }
+        fn close(&mut self, stmt_id: u32) {
+            self.stmts.remove(&stmt_id);
+        }
+        fn clear_warnings(&mut self) {
+            self.warnings.clear();
+        }
+        fn warning_count(&self) -> i64 {
+            self.warnings.len() as i64
+        }
+        fn set_prev_stmt(&mut self, last: &crate::router::LastStmtInfo) {
+            self.prev_stmt = last.clone();
+        }
+        fn append_error_warning(&mut self, warn: SQLWarn) {
+            self.warnings.push(warn);
+        }
+    }
+
+    struct ParityPreparedStmt {
+        core: PreparedStmtCore,
+        new_id: Option<u32>,
+    }
+
+    #[async_trait]
+    impl PreparedStatement for ParityPreparedStmt {
+        fn id(&self) -> u32 {
+            self.core.id()
+        }
+        async fn execute(
+            &mut self,
+            ctx: &mut dyn QueryCtx,
+            args: Vec<BinaryParam>,
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            let stmt_id = self.core.id();
+            let pctx = ctx
+                .as_any_mut()
+                .downcast_mut::<ParityCtx>()
+                .ok_or_else(|| tidb_base::errors::new("expected ParityCtx"))?;
+            pctx.execute_prepared_inner(stmt_id, &args).await
+        }
+        fn needs_reset(&self, _ctx: &dyn QueryCtx) -> bool {
+            self.core.needs_reset()
+        }
+        fn append_param(
+            &mut self,
+            ctx: &dyn QueryCtx,
+            param_id: usize,
+            data: &[u8],
+        ) -> Result<(), Error> {
+            self.core.append_param(ctx, param_id, data)
+        }
+        fn check_long_data_size(&self, ctx: &dyn QueryCtx) -> Result<(), Error> {
+            self.core.check_long_data_size(ctx)
+        }
+        fn num_params(&self) -> usize {
+            self.core.num_params()
+        }
+        fn bound_params(&self) -> &[Option<Vec<u8>>] {
+            self.core.bound_params()
+        }
+        fn set_params_type(&mut self, params_type: Vec<u8>) {
+            self.core.set_params_type(params_type);
+        }
+        fn get_params_type(&self) -> &[u8] {
+            self.core.get_params_type()
+        }
+        fn store_result_set(&mut self, rs: Option<Box<dyn CursorResultSet>>) {
+            self.core.store_result_set(rs);
+        }
+        fn get_result_set(&mut self) -> Option<&mut (dyn CursorResultSet + 'static)> {
+            self.core.get_result_set()
+        }
+        fn take_result_set(&mut self) -> Option<Box<dyn CursorResultSet>> {
+            self.core.take_result_set()
+        }
+        async fn reset(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+            self.core.reset(ctx).await
+        }
+        async fn close(&mut self, ctx: &mut dyn QueryCtx) -> Result<(), Error> {
+            self.core.reset(ctx).await?;
+            if let Some(pctx) = ctx.as_any_mut().downcast_mut::<ParityCtx>() {
+                if let Some(router) = pctx.router.as_mut() {
+                    router.close(&mut pctx.poc, self.core.id());
+                } else {
+                    pctx.poc.close(self.core.id());
+                }
+            }
+            Ok(())
+        }
+        fn get_cursor_active(&self) -> bool {
+            self.core.get_cursor_active()
+        }
+        fn set_cursor_active(&mut self, active: bool) {
+            self.core.set_cursor_active(active);
+        }
+        fn store_row_container(&mut self, container: Option<Arc<CursorRowContainer>>) {
+            self.core.store_row_container(container);
+        }
+        fn get_row_container(&self) -> Option<&Arc<CursorRowContainer>> {
+            self.core.get_row_container()
+        }
+        fn sql(&self) -> &str {
+            self.core.sql()
+        }
+        fn cache_stmt_id(&self) -> Option<u32> {
+            self.new_id
+        }
+    }
+
+    /// Mirrors `PocSessionCtx` across `--new-stack=off`, `fallback`, and `strict` without PD.
+    pub(super) struct ParityCtx {
+        pub(super) router: Option<Router>,
+        pub(super) poc: ParityPoc,
+        last_was_new_stack: bool,
+        last_ok: OkInfo,
+        stmts: HashMap<u32, Box<dyn PreparedStatement>>,
+        next_stmt_id: u32,
+        last_parsed_sql_bytes: Option<Arc<[u8]>>,
+    }
+
+    impl ParityCtx {
+        async fn new(mode: NewStackMode) -> Self {
+            let poc = ParityPoc::new();
+            let router = if mode == NewStackMode::Off {
+                None
+            } else {
+                let col = Arc::new(tidb_model::ColumnInfo {
+                    id: 1,
+                    name: tidb_parser::model::CIStr::new("a"),
+                    offset: 0,
+                    field_type: tidb_types::field_type::new_field_type(mysql::TypeLonglong),
+                    state: tidb_model::StatePublic,
+                    ..Default::default()
+                });
+                let tbl = Arc::new(tidb_model::TableInfo {
+                    id: 10,
+                    dbid: 1,
+                    name: tidb_parser::model::CIStr::new("t"),
+                    columns: Some(vec![col]),
+                    state: tidb_model::StatePublic,
+                    ..Default::default()
+                });
+                let mut db = tidb_model::DBInfo {
+                    id: 1,
+                    name: tidb_parser::model::CIStr::new("test"),
+                    state: tidb_model::StatePublic,
+                    ..Default::default()
+                };
+                db.deprecated.tables = Some(vec![tbl]);
+                let mut builder = tidb_infoschema::new_builder(
+                    None,
+                    None,
+                    tidb_infoschema::infoschema_v2::new_data(),
+                );
+                builder
+                    .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+                    .await
+                    .unwrap();
+                let is = Arc::new(builder.build(u64::MAX).await);
+
+                let mut ns =
+                    NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+                ns.session_mut().set_domain_info_schema(is);
+                ns.session_mut().vars_mut().current_db = "test".to_owned();
+                Some(Router::new(mode, Box::new(ns), &poc.values()))
+            };
+            Self {
+                router,
+                poc,
+                last_was_new_stack: false,
+                last_ok: OkInfo::default(),
+                stmts: HashMap::new(),
+                next_stmt_id: 1,
+                last_parsed_sql_bytes: None,
+            }
+        }
+
+        fn record_poc_stmt_error(&mut self, err: SqlError) -> Error {
+            let base = sql_error_to_base(err);
+            self.poc.warnings.push(SQLWarn {
+                level: WarnLevelError.into(),
+                err: base.clone(),
+            });
+            self.sync_poc_counts_after_error();
+            base
+        }
+
+        fn record_poc_base_error(&mut self, err: &Error) {
+            self.poc.warnings.push(SQLWarn {
+                level: WarnLevelError.into(),
+                err: err.clone(),
+            });
+            self.sync_poc_counts_after_error();
+        }
+
+        fn sync_poc_counts_after_error(&mut self) {
+            let (warn_count, err_count) = poc_warning_and_error_counts(&self.poc.warnings);
+            self.last_ok = OkInfo::default();
+            self.poc.prev_stmt.warning_count = warn_count;
+            self.poc.prev_stmt.error_count = err_count;
+            if let Some(router) = self.router.as_mut() {
+                router.sync_poc_error_counts(warn_count, err_count);
+            }
+        }
+
+        fn response_to_server_result(
+            &mut self,
+            resp: Response,
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            match resp {
+                Response::Ok(ok) => {
+                    self.last_ok = ok;
+                    Ok(None)
+                }
+                Response::ResultSet(rs) => {
+                    self.last_ok = OkInfo {
+                        warnings: rs.warnings,
+                        ..OkInfo::default()
+                    };
+                    Ok(Some(Box::new(MaterializedResultSet::new(rs))))
+                }
+                Response::Encoded(_) => unreachable!(),
+            }
+        }
+
+        async fn execute_stmt_inner(
+            &mut self,
+            stmt: QueryStmt,
+            source_bytes: Option<&[u8]>,
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            let owned_span = if source_bytes.is_none() {
+                self.last_parsed_sql_bytes.as_ref().map(Arc::clone)
+            } else {
+                None
+            };
+            let span_opt = source_bytes.or(owned_span.as_deref());
+            let resp = if let Some(router) = self.router.as_mut() {
+                let outcome = router
+                    .try_query_streaming(&mut self.poc, stmt, span_opt, Duration::ZERO)
+                    .await;
+                let engine_is_new = router.last_stmt().engine == Engine::New;
+                match outcome {
+                    StreamingOutcome::ResultSet(rs, guards) => {
+                        self.last_was_new_stack = true;
+                        self.last_ok = OkInfo::default();
+                        return Ok(Some(Box::new(StreamingNewStackResultSet {
+                            inner: rs,
+                            router_finished: false,
+                            _guards: guards,
+                        })));
+                    }
+                    StreamingOutcome::Ok => {
+                        self.last_was_new_stack = true;
+                        self.last_ok = OkInfo::default();
+                        return Ok(None);
+                    }
+                    StreamingOutcome::Error(err) => {
+                        self.last_was_new_stack = engine_is_new;
+                        self.last_ok = OkInfo::default();
+                        if !engine_is_new {
+                            self.record_poc_base_error(&err);
+                        }
+                        return Err(err);
+                    }
+                    StreamingOutcome::Poc(r) => {
+                        self.last_was_new_stack = false;
+                        match r {
+                            Ok(resp) => resp,
+                            Err(e) => return Err(self.record_poc_stmt_error(e)),
+                        }
+                    }
+                }
+            } else {
+                self.last_was_new_stack = false;
+                if stmt.raw_sql.trim().eq_ignore_ascii_case("SELECT 1/0") {
+                    self.poc.warnings = vec![SQLWarn {
+                        level: WarnLevelWarning.into(),
+                        err: tidb_base::terror::ClassExpression
+                            .synthesize(1365, "Division by 0".to_owned()),
+                    }];
+                    let rs = PocResultSet {
+                        columns: vec![ColumnDef::new("1/0", ColumnType::Decimal)],
+                        rows: vec![vec![Value::Null]],
+                        warnings: 1,
+                    };
+                    let resp = Response::ResultSet(rs);
+                    self.poc.prev_stmt = crate::router::LastStmtInfo::from_poc_stmt(
+                        &self.poc.prev_stmt,
+                        &Ok(resp.clone()),
+                        true,
+                    );
+                    return self.response_to_server_result(resp);
+                }
+                let span_bytes = span_opt.unwrap_or(stmt.orig_bytes());
+                let lowered = match tidb_sql::ir::lower_statement_bytes(
+                    &stmt.node,
+                    span_bytes,
+                    stmt.client_enc,
+                ) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.poc.warnings.clear();
+                        self.poc.prev_stmt = crate::router::LastStmtInfo::from_poc_stmt(
+                            &self.poc.prev_stmt,
+                            &Err(e.clone()),
+                            false,
+                        );
+                        return Err(self.record_poc_stmt_error(e));
+                    }
+                };
+                let is_show_warnings =
+                    matches!(lowered.stmt, tidb_sql::Statement::ShowWarnings { .. });
+                let is_select = matches!(lowered.stmt, tidb_sql::Statement::Select(_));
+                let r = self.poc.run_stmt_inner(&lowered.stmt);
+                self.poc.prev_stmt = if is_show_warnings {
+                    crate::router::LastStmtInfo::from_poc_show_warnings(&self.poc.prev_stmt, &r)
+                } else {
+                    crate::router::LastStmtInfo::from_poc_stmt(&self.poc.prev_stmt, &r, is_select)
+                };
+                match r {
+                    Ok(resp) => resp,
+                    Err(e) => return Err(self.record_poc_stmt_error(e)),
+                }
+            };
+            self.response_to_server_result(resp)
+        }
+
+        async fn execute_prepared_inner(
+            &mut self,
+            stmt_id: u32,
+            args: &[BinaryParam],
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            let resp = if let Some(router) = self.router.as_mut() {
+                let outcome = router
+                    .try_execute_prepared_streaming(&mut self.poc, stmt_id, args)
+                    .await;
+                let engine_is_new = router.last_stmt().engine == Engine::New;
+                match outcome {
+                    StreamingOutcome::ResultSet(rs, guards) => {
+                        self.last_was_new_stack = true;
+                        self.last_ok = OkInfo::default();
+                        return Ok(Some(Box::new(StreamingNewStackResultSet {
+                            inner: rs,
+                            router_finished: false,
+                            _guards: guards,
+                        })));
+                    }
+                    StreamingOutcome::Ok => {
+                        self.last_was_new_stack = true;
+                        self.last_ok = OkInfo::default();
+                        return Ok(None);
+                    }
+                    StreamingOutcome::Error(err) => {
+                        self.last_was_new_stack = engine_is_new;
+                        self.last_ok = OkInfo::default();
+                        if !engine_is_new {
+                            self.record_poc_base_error(&err);
+                        }
+                        return Err(err);
+                    }
+                    StreamingOutcome::Poc(r) => {
+                        self.last_was_new_stack = false;
+                        match r {
+                            Ok(resp) => resp,
+                            Err(e) => return Err(self.record_poc_stmt_error(e)),
+                        }
+                    }
+                }
+            } else {
+                self.last_was_new_stack = false;
+                let r = self.poc.execute(stmt_id, Vec::new()).await;
+                self.poc.prev_stmt =
+                    crate::router::LastStmtInfo::from_poc_stmt(&self.poc.prev_stmt, &r, true);
+                match r {
+                    Ok(resp) => resp,
+                    Err(e) => return Err(self.record_poc_stmt_error(e)),
+                }
+            };
+            self.response_to_server_result(resp)
+        }
+    }
+
+    #[async_trait]
+    impl QueryCtx for ParityCtx {
+        fn status(&self) -> u16 {
+            mysql::ServerStatusAutocommit
+        }
+        fn last_message(&self) -> String {
+            String::new()
+        }
+        fn affected_rows(&self) -> u64 {
+            0
+        }
+        fn last_insert_id(&self) -> u64 {
+            0
+        }
+        fn warnings(&self) -> Vec<SQLWarn> {
+            if self.last_was_new_stack
+                && let Some(r) = self.router.as_ref()
+            {
+                return r.new_stack().session().vars().stmt_ctx().get_warnings();
+            }
+            self.poc.warnings.clone()
+        }
+        fn warning_count(&self) -> u16 {
+            if self.last_was_new_stack
+                && let Some(r) = self.router.as_ref()
+            {
+                return r.new_stack().session().vars().stmt_ctx().warning_count();
+            }
+            self.last_ok.warnings.max(crate::stmt_wire_warning_count(
+                false,
+                self.poc.warnings.len(),
+            ))
+        }
+        fn max_allowed_packet(&self) -> u64 {
+            DefMaxAllowedPacket
+        }
+        fn connection_id(&self) -> u64 {
+            628
+        }
+        fn session_alias(&self) -> String {
+            String::new()
+        }
+        fn enable_redact_log(&self) -> String {
+            "OFF".to_owned()
+        }
+        fn set_connection_status(&mut self, _: i32) {}
+        fn add_in_packet_bytes(&self, _: u64) {}
+        fn add_out_packet_bytes(&self, _: u64) {}
+        fn get_character_set_results(&mut self) -> Result<String, Error> {
+            Ok("utf8mb4".to_owned())
+        }
+        fn get_character_set_client(&mut self) -> Result<String, Error> {
+            Ok("utf8mb4".to_owned())
+        }
+        fn get_global_system_var(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn match_identity(&self, u: &str, h: &str) -> Result<(String, String), Error> {
+            Ok((u.to_owned(), h.to_owned()))
+        }
+        fn auth_plugin_for_user(&self, _: &str, _: &str) -> Result<String, Error> {
+            Ok(mysql::AuthNativePassword.to_owned())
+        }
+        fn auth(&mut self, _: &UserIdentity, _: &[u8], _: &[u8], _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn set_port(&mut self, _: &str) {}
+        fn set_compression_level(&mut self, _: i32) {}
+        fn set_compression_algorithm(&mut self, _: isize) {}
+        fn has_connection_admin_priv(&self) -> bool {
+            false
+        }
+        fn set_client_capability(&mut self, _: u32) {}
+        fn set_collation(&mut self, _: i32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn set_session_manager(&mut self, _: Option<Arc<dyn SessionManager>>) {}
+        fn show_process(&self) -> Option<Arc<ProcessInfo>> {
+            None
+        }
+        fn sql_killer(&self) -> Arc<SqlKiller> {
+            SqlKiller::new()
+        }
+        fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+            self.parse_bytes(sql.as_bytes())
+        }
+        fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+            let opts = tidb_parser::ParseOptions::default();
+            let out = match tidb_parser::parse_bytes(sql, &opts) {
+                Ok(out) => out,
+                Err(e) => {
+                    let (code, msg_bytes) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
+                    let base_err = tidb_parser::format_parse_error_bytes(sql, &e);
+                    let msg = tidb_parser::go_utf8_replace_per_byte(&msg_bytes);
+                    let sqle = SqlError::new(code, msg).with_source_err(base_err);
+                    let sql_for_log = tidb_parser::go_utf8_replace_per_byte(sql);
+                    if let Some(router) = self.router.as_mut() {
+                        let wrapped = router.handle_parse_error(&mut self.poc, &sql_for_log, sqle);
+                        self.last_was_new_stack = router.last_stmt().engine == Engine::New;
+                        return Err(sql_error_to_base(wrapped));
+                    }
+                    let wrapped =
+                        crate::router::log_and_wrap_parse_error(628, "", "OFF", &sql_for_log, sqle);
+                    let err_warn = crate::router::parse_error_warn(&wrapped);
+                    self.poc.warnings.push(SQLWarn {
+                        level: WarnLevelError.into(),
+                        err: err_warn,
+                    });
+                    self.poc.prev_stmt =
+                        crate::router::LastStmtInfo::from_parse_error(&self.poc.prev_stmt, true);
+                    return Err(sql_error_to_base(wrapped));
+                }
+            };
+            let is_exact_single = out.stmts.len() == 1
+                && out
+                    .stmt_spans
+                    .first()
+                    .is_some_and(|sp| sp.start() == 0 && sp.end() == sql.len());
+            self.last_parsed_sql_bytes = (!is_exact_single).then(|| Arc::from(sql));
+            let stmt_meta: Vec<(Vec<u8>, String)> = (0..out.stmts.len())
+                .map(|idx| {
+                    (
+                        out.stmt_raw_bytes(sql, idx).to_vec(),
+                        out.stmt_text_decoded(sql, opts.charset_client, idx),
+                    )
+                })
+                .collect();
+            let stmts = out
+                .stmts
+                .into_iter()
+                .zip(stmt_meta)
+                .map(|(node, (orig_bytes, raw_sql))| QueryStmt {
+                    node: Box::new(node),
+                    raw_sql,
+                    orig_bytes,
+                    client_enc: tidb_parser::gocharset::encoding::Encoding::UTF8,
+                })
+                .collect();
+            Ok((stmts, Vec::new()))
+        }
+        async fn execute_stmt(
+            &mut self,
+            stmt: QueryStmt,
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            self.execute_stmt_inner(stmt, None).await
+        }
+        async fn execute_stmt_with_source(
+            &mut self,
+            stmt: QueryStmt,
+            source_sql: &str,
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            self.execute_stmt_inner(stmt, Some(source_sql.as_bytes()))
+                .await
+        }
+        async fn execute_stmt_with_source_bytes(
+            &mut self,
+            stmt: QueryStmt,
+            source_bytes: &[u8],
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            self.execute_stmt_inner(stmt, Some(source_bytes)).await
+        }
+        async fn field_list(&mut self, _: &str) -> Result<Vec<Info>, Error> {
+            Ok(Vec::new())
+        }
+        async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+            self.prepare_bytes(sql.as_bytes()).await
+        }
+        async fn prepare_bytes(
+            &mut self,
+            sql: &[u8],
+        ) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+            let mut stmt_id = self.next_stmt_id;
+            while self.stmts.contains_key(&stmt_id) {
+                stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+            }
+            self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
+            let res = if let Some(router) = self.router.as_mut() {
+                router.prepare_bytes(&mut self.poc, stmt_id, sql).await
+            } else {
+                let opts = tidb_parser::ParseOptions::default();
+                match crate::parse_prepare_bytes(sql, &opts) {
+                    Ok(stmt) => {
+                        match tidb_sql::ir::lower_statement_bytes(
+                            &stmt,
+                            sql,
+                            tidb_parser::gocharset::encoding::Encoding::UTF8,
+                        ) {
+                            Ok(lowered) => {
+                                let prep = self.poc.prepare(stmt_id, lowered).await;
+                                self.poc.prev_stmt.warning_count = self.poc.warnings.len() as i64;
+                                self.poc.prev_stmt.error_count = 0;
+                                prep.map(|info| (info, Vec::new()))
+                            }
+                            Err(e) => {
+                                self.poc.warnings.clear();
+                                self.poc.prev_stmt.warning_count = 0;
+                                self.poc.prev_stmt.error_count = 0;
+                                Err(e)
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            self.last_was_new_stack = self
+                .router
+                .as_ref()
+                .is_some_and(|r| r.last_stmt().engine == Engine::New);
+            let reset_last_ok = match &res {
+                Ok(_) => true,
+                Err(e) => !matches!(e.code, 8115 | 1064 | 1115 | 1273 | 1300),
+            };
+            if reset_last_ok {
+                self.last_ok = OkInfo::default();
+            }
+            let (info, _raw) = res.map_err(sql_error_to_base)?;
+            let new_id = self
+                .router
+                .as_ref()
+                .and_then(|r| r.new_stack_stmt_id(stmt_id));
+            let param_count = usize::from(info.param_count);
+            let columns: Vec<Info> = info.columns.iter().map(column_def_to_info).collect();
+            let params: Vec<Info> = (0..param_count)
+                .map(|_| Info {
+                    tp: mysql::TypeBlob,
+                    ..Info::default()
+                })
+                .collect();
+            self.stmts.insert(
+                stmt_id,
+                Box::new(ParityPreparedStmt {
+                    core: PreparedStmtCore::new(
+                        stmt_id,
+                        param_count,
+                        String::from_utf8_lossy(sql).into_owned(),
+                    ),
+                    new_id,
+                }),
+            );
+            Ok((stmt_id, columns, params))
+        }
+        fn get_statement(&self, stmt_id: u32) -> Option<&dyn PreparedStatement> {
+            self.stmts.get(&stmt_id).map(|s| s.as_ref())
+        }
+        fn take_statement(&mut self, stmt_id: u32) -> Option<Box<dyn PreparedStatement>> {
+            self.stmts.remove(&stmt_id)
+        }
+        fn put_statement(&mut self, stmt: Box<dyn PreparedStatement>) {
+            self.stmts.insert(stmt.id(), stmt);
+        }
+        fn set_status_flag(&mut self, _: u16, _: bool) {}
+        fn prepare_for_stmt_fetch(&mut self) {
+            self.poc.warnings.clear();
+            self.poc.prev_stmt.warning_count = 0;
+            self.poc.prev_stmt.error_count = 0;
+            self.last_ok.warnings = 0;
+            if let Some(router) = self.router.as_mut() {
+                router.clear_warnings_for_stmt_fetch();
+            }
+        }
+        fn as_tidb_session(&self) -> Option<&tidb_session::Session> {
+            self.router.as_ref().map(|r| r.new_stack().session())
+        }
+        fn as_tidb_session_mut(&mut self) -> Option<&mut tidb_session::Session> {
+            self.router
+                .as_mut()
+                .map(|r| r.new_stack_mut().session_mut())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+        fn close(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn decode_text_row(mut slice: &[u8]) -> Vec<Option<String>> {
+        let mut cols = Vec::new();
+        while !slice.is_empty() {
+            if slice[0] == 0xfb {
+                cols.push(None);
+                slice = &slice[1..];
+            } else {
+                let (len, _, n) = tidb_server::util::parse_length_encoded_int(slice);
+                let end = n + len as usize;
+                cols.push(Some(String::from_utf8_lossy(&slice[n..end]).into_owned()));
+                slice = &slice[end..];
+            }
+        }
+        cols
+    }
+
+    fn parse_err(pkt: &[u8]) -> (u16, String, String) {
+        assert_eq!(pkt[0], mysql::ErrHeader, "expected ERR packet, got {pkt:?}");
+        let code = u16::from_le_bytes([pkt[1], pkt[2]]);
+        assert_eq!(pkt[3], b'#');
+        let state = String::from_utf8_lossy(&pkt[4..9]).into_owned();
+        let msg = String::from_utf8_lossy(&pkt[9..]).into_owned();
+        (code, state, msg)
+    }
+
+    async fn parity_dispatch(cc: &mut ClientConn, payload: &[u8]) {
+        if let Err(err) = cc.dispatch(payload).await {
+            cc.write_error(&err, None).await.unwrap();
+        }
+    }
+
+    async fn parity_query(
+        cc: &mut ClientConn,
+        client: &mut tokio::io::DuplexStream,
+        sql: &str,
+    ) -> Result<Vec<Vec<Option<String>>>, (u16, String, String)> {
+        let mut payload = Vec::with_capacity(1 + sql.len());
+        payload.push(mysql::ComQuery);
+        payload.extend_from_slice(sql.as_bytes());
+        parity_dispatch(cc, &payload).await;
+        let (_, first) = read_packet(client).await;
+        if first[0] == mysql::ErrHeader {
+            return Err(parse_err(&first));
+        }
+        if first[0] == mysql::OKHeader {
+            return Ok(Vec::new());
+        }
+        let (col_count, _, _) = tidb_server::util::parse_length_encoded_int(&first);
+        for _ in 0..col_count {
+            let _ = read_packet(client).await;
+        }
+        let mut rows = Vec::new();
+        loop {
+            let (_, pkt) = read_packet(client).await;
+            if pkt[0] == mysql::EOFHeader && pkt.len() < 9 {
+                break;
+            }
+            rows.push(decode_text_row(&pkt));
+        }
+        Ok(rows)
+    }
+
+    async fn parity_init_db(
+        cc: &mut ClientConn,
+        client: &mut tokio::io::DuplexStream,
+        db: &[u8],
+    ) -> Result<(), (u16, String, String)> {
+        let mut payload = Vec::with_capacity(1 + db.len());
+        payload.push(mysql::ComInitDB);
+        payload.extend_from_slice(db);
+        parity_dispatch(cc, &payload).await;
+        let (_, pkt) = read_packet(client).await;
+        if pkt[0] == mysql::ErrHeader {
+            Err(parse_err(&pkt))
+        } else {
+            assert_eq!(pkt[0], mysql::OKHeader);
+            Ok(())
+        }
+    }
+
+    async fn parity_prepare(
+        cc: &mut ClientConn,
+        client: &mut tokio::io::DuplexStream,
+        sql: &[u8],
+    ) -> Result<u32, (u16, String, String)> {
+        let mut payload = Vec::with_capacity(1 + sql.len());
+        payload.push(mysql::ComStmtPrepare);
+        payload.extend_from_slice(sql);
+        parity_dispatch(cc, &payload).await;
+        let (_, hdr) = read_packet(client).await;
+        if hdr[0] == mysql::ErrHeader {
+            return Err(parse_err(&hdr));
+        }
+        assert_eq!(hdr[0], 0);
+        let stmt_id = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+        let num_cols = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
+        let num_params = u16::from_le_bytes([hdr[7], hdr[8]]) as usize;
+        for _ in 0..num_params {
+            let _ = read_packet(client).await;
+        }
+        for _ in 0..num_cols {
+            let _ = read_packet(client).await;
+        }
+        Ok(stmt_id)
+    }
+
+    async fn parity_err_cmd(
+        cc: &mut ClientConn,
+        client: &mut tokio::io::DuplexStream,
+        payload: &[u8],
+    ) -> (u16, String, String) {
+        parity_dispatch(cc, payload).await;
+        let (_, pkt) = read_packet(client).await;
+        parse_err(&pkt)
+    }
+
+    async fn parity_show_warnings(
+        cc: &mut ClientConn,
+        client: &mut tokio::io::DuplexStream,
+    ) -> Vec<(String, String, String)> {
+        parity_query(cc, client, "SHOW WARNINGS")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].clone().unwrap(),
+                    r[1].clone().unwrap(),
+                    r[2].clone().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    async fn parity_show_errors(
+        cc: &mut ClientConn,
+        client: &mut tokio::io::DuplexStream,
+    ) -> Vec<(String, String, String)> {
+        parity_query(cc, client, "SHOW ERRORS")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                (
+                    r[0].clone().unwrap(),
+                    r[1].clone().unwrap(),
+                    r[2].clone().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    async fn parity_counts(
+        cc: &mut ClientConn,
+        client: &mut tokio::io::DuplexStream,
+    ) -> (String, String) {
+        let rows = parity_query(cc, client, "SELECT @@warning_count, @@error_count")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        (rows[0][0].clone().unwrap(), rows[0][1].clone().unwrap())
+    }
+
+    async fn new_parity_conn(mode: NewStackMode) -> (ClientConn, tokio::io::DuplexStream) {
+        let ctx = ParityCtx::new(mode).await;
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let mut cc = ClientConn::new(628);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_ctx(Some(Box::new(ctx)));
+        (cc, client_io)
+    }
+
+    #[tokio::test]
+    async fn r47_unknown_and_closed_stmt_handler_across_off_fallback_strict() {
+        for mode in [
+            NewStackMode::Off,
+            NewStackMode::Fallback,
+            NewStackMode::Strict,
+        ] {
+            let (mut cc, mut client) = new_parity_conn(mode).await;
+            let closed_id = parity_prepare(&mut cc, &mut client, b"SELECT 1")
+                .await
+                .unwrap();
+            let mut close_pkt = vec![mysql::ComStmtClose];
+            close_pkt.extend_from_slice(&closed_id.to_le_bytes());
+            cc.dispatch(&close_pkt).await.unwrap();
+
+            for stmt_id in [999u32, closed_id] {
+                let mut exec_pkt = vec![mysql::ComStmtExecute];
+                exec_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+                exec_pkt.push(0);
+                exec_pkt.extend_from_slice(&1u32.to_le_bytes());
+
+                let mut reset_pkt = vec![mysql::ComStmtReset];
+                reset_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+
+                let mut long_pkt = vec![mysql::ComStmtSendLongData];
+                long_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+                long_pkt.extend_from_slice(&0u16.to_le_bytes());
+                long_pkt.extend_from_slice(b"abc");
+
+                let mut fetch_pkt = vec![mysql::ComStmtFetch];
+                fetch_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+                fetch_pkt.extend_from_slice(&1u32.to_le_bytes());
+
+                for (name, pkt) in [
+                    ("stmt_execute", exec_pkt),
+                    ("stmt_reset", reset_pkt),
+                    ("stmt_send_longdata", long_pkt),
+                ] {
+                    let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        parity_err_cmd(&mut cc, &mut client, &pkt).await,
+                        (
+                            1243,
+                            "HY000".to_owned(),
+                            format!("Unknown prepared statement handler {stmt_id} given to {name}"),
+                        ),
+                        "mode={mode:?} stmt_id={stmt_id} cmd={name}"
+                    );
+                    assert_eq!(
+                        parity_show_warnings(&mut cc, &mut client).await,
+                        vec![(
+                            "Warning".to_owned(),
+                            "1365".to_owned(),
+                            "Division by 0".to_owned(),
+                        )],
+                        "mode={mode:?} cmd={name} must preserve prior SHOW WARNINGS"
+                    );
+                    assert_eq!(
+                        parity_counts(&mut cc, &mut client).await,
+                        ("1".to_owned(), "0".to_owned())
+                    );
+                }
+
+                // COM_STMT_FETCH clears warnings and counts to [] / (0, 0) before handle check
+                // (even when the prior warning lived on the PoC engine).
+                let _ = parity_query(&mut cc, &mut client, "USE no_such_db_628")
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    parity_err_cmd(&mut cc, &mut client, &fetch_pkt).await,
+                    (
+                        1243,
+                        "HY000".to_owned(),
+                        format!("Unknown prepared statement handler {stmt_id} given to stmt_fetch"),
+                    ),
+                    "mode={mode:?} stmt_id={stmt_id} cmd=stmt_fetch"
+                );
+                assert!(
+                    parity_show_warnings(&mut cc, &mut client).await.is_empty(),
+                    "mode={mode:?} COM_STMT_FETCH must clear SHOW WARNINGS"
+                );
+                assert_eq!(
+                    parity_counts(&mut cc, &mut client).await,
+                    ("0".to_owned(), "0".to_owned()),
+                    "mode={mode:?} COM_STMT_FETCH must clear @@warning_count/@@error_count"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn item2_com_stmt_prepare_8115_and_cross_engine_sync_across_modes() {
+        for mode in [
+            NewStackMode::Off,
+            NewStackMode::Fallback,
+            NewStackMode::Strict,
+        ] {
+            let (mut cc, mut client) = new_parity_conn(mode).await;
+
+            // 1. All 7 8115 payloads return exact (8115, HY000, "Can not prepare multiple statements")
+            //    and preserve prior SELECT 1/0 warning & (1, 0).
+            let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                .await
+                .unwrap();
+            for payload in [
+                b"".as_slice(),
+                b"   \t\n  ",
+                b";",
+                b"/* comment */",
+                b"SELECT 1; SELECT 2",
+                b"\0",
+                b"  \0",
+            ] {
+                assert_eq!(
+                    parity_prepare(&mut cc, &mut client, payload).await,
+                    Err((
+                        8115,
+                        "HY000".to_owned(),
+                        "Can not prepare multiple statements".to_owned(),
+                    )),
+                    "mode={mode:?} payload={payload:?}"
+                );
+                assert_eq!(
+                    parity_show_warnings(&mut cc, &mut client).await,
+                    vec![(
+                        "Warning".to_owned(),
+                        "1365".to_owned(),
+                        "Division by 0".to_owned(),
+                    )],
+                    "mode={mode:?} payload={payload:?} must preserve warnings"
+                );
+            }
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("1".to_owned(), "0".to_owned())
+            );
+
+            // 2. Single statement with trailing semicolon succeeds and clears warnings & counts.
+            let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                .await
+                .unwrap();
+            let stmt_id = parity_prepare(&mut cc, &mut client, b"SELECT 1;")
+                .await
+                .unwrap();
+            assert!(stmt_id >= 1);
+            assert!(parity_show_warnings(&mut cc, &mut client).await.is_empty());
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("0".to_owned(), "0".to_owned())
+            );
+
+            // 3. Mandatory cross-engine fix: prior PoC error (8048) -> PREPARE "SELECT 1;" (Ok(Ok))
+            //    and PREPARE "SELECT * FROM test.no_such_table_628" (post-reset Ok(Err(1146)))
+            //    must both clear poc_dirty / stale PoC warnings and report [] / (0, 0).
+            let err = parity_query(
+                &mut cc,
+                &mut client,
+                "SET @@session.tx_isolation = 'SERIALIZABLE'",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, 8048);
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("1".to_owned(), "1".to_owned())
+            );
+
+            let _ = parity_prepare(&mut cc, &mut client, b"SELECT 1;")
+                .await
+                .unwrap();
+            assert!(
+                parity_show_warnings(&mut cc, &mut client).await.is_empty(),
+                "mode={mode:?} PREPARE SELECT 1; after PoC 8048 must clear SHOW WARNINGS"
+            );
+            assert!(parity_show_errors(&mut cc, &mut client).await.is_empty());
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("0".to_owned(), "0".to_owned()),
+                "mode={mode:?} PREPARE SELECT 1; after PoC 8048 must clear counts"
+            );
+
+            let err = parity_query(
+                &mut cc,
+                &mut client,
+                "SET @@session.tx_isolation = 'SERIALIZABLE'",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, 8048);
+            assert_eq!(
+                parity_prepare(
+                    &mut cc,
+                    &mut client,
+                    b"SELECT * FROM test.no_such_table_628"
+                )
+                .await,
+                Err((
+                    1146,
+                    "42S02".to_owned(),
+                    "Table 'test.no_such_table_628' doesn't exist".to_owned(),
+                ))
+            );
+            if mode != NewStackMode::Off {
+                let pctx = cc
+                    .get_ctx()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<ParityCtx>()
+                    .unwrap();
+                assert!(
+                    pctx.last_was_new_stack,
+                    "mode={mode:?} post-reset new-stack prepare error must update last_was_new_stack before ?"
+                );
+            }
+            assert!(
+                parity_show_warnings(&mut cc, &mut client).await.is_empty(),
+                "mode={mode:?} post-reset PREPARE 1146 after PoC 8048 must clear SHOW WARNINGS"
+            );
+            assert!(parity_show_errors(&mut cc, &mut client).await.is_empty());
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("0".to_owned(), "0".to_owned()),
+                "mode={mode:?} post-reset PREPARE 1146 after PoC 8048 must clear counts"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn item3_failed_use_init_db_admin_strict_off_parse_and_warning_before_error() {
+        for mode in [
+            NewStackMode::Off,
+            NewStackMode::Fallback,
+            NewStackMode::Strict,
+        ] {
+            let (mut cc, mut client) = new_parity_conn(mode).await;
+
+            // 1. Prior SELECT 1/0 -> COM_QUERY("USE no_such_db_628") -> 1049 + SHOW WARNINGS/ERRORS + (1, 1).
+            let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                .await
+                .unwrap();
+            assert_eq!(
+                parity_query(&mut cc, &mut client, "USE no_such_db_628").await,
+                Err((
+                    1049,
+                    "42000".to_owned(),
+                    "Unknown database 'no_such_db_628'".to_owned(),
+                ))
+            );
+            let expected_1049 = vec![(
+                "Error".to_owned(),
+                "1049".to_owned(),
+                "Unknown database 'no_such_db_628'".to_owned(),
+            )];
+            assert_eq!(
+                parity_show_warnings(&mut cc, &mut client).await,
+                expected_1049,
+                "mode={mode:?} USE 1049 SHOW WARNINGS"
+            );
+            assert_eq!(
+                parity_show_errors(&mut cc, &mut client).await,
+                expected_1049,
+                "mode={mode:?} USE 1049 SHOW ERRORS"
+            );
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("1".to_owned(), "1".to_owned())
+            );
+
+            // 2. Prior SELECT 1/0 -> COM_INIT_DB("no_such_db_628") -> exact same 1049 + warnings + (1, 1).
+            let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                .await
+                .unwrap();
+            assert_eq!(
+                parity_init_db(&mut cc, &mut client, b"no_such_db_628").await,
+                Err((
+                    1049,
+                    "42000".to_owned(),
+                    "Unknown database 'no_such_db_628'".to_owned(),
+                ))
+            );
+            assert_eq!(
+                parity_show_warnings(&mut cc, &mut client).await,
+                expected_1049,
+                "mode={mode:?} COM_INIT_DB 1049 SHOW WARNINGS"
+            );
+            assert_eq!(
+                parity_show_errors(&mut cc, &mut client).await,
+                expected_1049,
+                "mode={mode:?} COM_INIT_DB 1049 SHOW ERRORS"
+            );
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("1".to_owned(), "1".to_owned())
+            );
+
+            // 3. Failing SELECT (1146) & failing SET (1193).
+            assert_eq!(
+                parity_query(&mut cc, &mut client, "SELECT * FROM test.no_such_table_628").await,
+                Err((
+                    1146,
+                    "42S02".to_owned(),
+                    "Table 'test.no_such_table_628' doesn't exist".to_owned(),
+                ))
+            );
+            let expected_1146 = vec![(
+                "Error".to_owned(),
+                "1146".to_owned(),
+                "Table 'test.no_such_table_628' doesn't exist".to_owned(),
+            )];
+            assert_eq!(
+                parity_show_warnings(&mut cc, &mut client).await,
+                expected_1146
+            );
+            assert_eq!(
+                parity_show_errors(&mut cc, &mut client).await,
+                expected_1146
+            );
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("1".to_owned(), "1".to_owned())
+            );
+
+            assert_eq!(
+                parity_query(&mut cc, &mut client, "SET @@session.no_such_var_628 = 1").await,
+                Err((
+                    1193,
+                    "HY000".to_owned(),
+                    "Unknown system variable 'no_such_var_628'".to_owned(),
+                ))
+            );
+            let expected_1193 = vec![(
+                "Error".to_owned(),
+                "1193".to_owned(),
+                "Unknown system variable 'no_such_var_628'".to_owned(),
+            )];
+            assert_eq!(
+                parity_show_warnings(&mut cc, &mut client).await,
+                expected_1193
+            );
+            assert_eq!(
+                parity_show_errors(&mut cc, &mut client).await,
+                expected_1193
+            );
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("1".to_owned(), "1".to_owned())
+            );
+
+            // 4. Parse error via COM_QUERY and COM_INIT_DB preserves prior 1365 warning and appends 1064 -> (2, 1).
+            let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                .await
+                .unwrap();
+            let err = parity_query(&mut cc, &mut client, "SELECT FROM")
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, 1064);
+            let warns = parity_show_warnings(&mut cc, &mut client).await;
+            assert_eq!(
+                warns.len(),
+                2,
+                "mode={mode:?} parse error must keep prior warning"
+            );
+            assert_eq!(
+                warns[0],
+                (
+                    "Warning".to_owned(),
+                    "1365".to_owned(),
+                    "Division by 0".to_owned(),
+                )
+            );
+            assert_eq!(warns[1].0, "Error");
+            assert_eq!(warns[1].1, "1064");
+            let errs = parity_show_errors(&mut cc, &mut client).await;
+            assert_eq!(errs.len(), 1);
+            assert_eq!(errs[0].1, "1064");
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("2".to_owned(), "1".to_owned()),
+                "mode={mode:?} parse error counts must be (2, 1)"
+            );
+
+            let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                .await
+                .unwrap();
+            let err = parity_init_db(&mut cc, &mut client, b"bad`db")
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, 1064);
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("2".to_owned(), "1".to_owned()),
+                "mode={mode:?} COM_INIT_DB parse error counts must be (2, 1)"
+            );
+
+            // 5. Warning-before-error on PoC path keeps @@warning_count == SHOW WARNINGS rows (2, 1).
+            {
+                let err =
+                    parity_query(&mut cc, &mut client, "SET @@session.warn_then_fail_628 = 1")
+                        .await
+                        .unwrap_err();
+                assert_eq!(err.0, 1054);
+                let warns = parity_show_warnings(&mut cc, &mut client).await;
+                assert_eq!(
+                    warns,
+                    vec![
+                        (
+                            "Warning".to_owned(),
+                            "1105".to_owned(),
+                            "noop variable warning before error".to_owned(),
+                        ),
+                        (
+                            "Error".to_owned(),
+                            "1054".to_owned(),
+                            "Unknown column 'bad_col' in 'field list'".to_owned(),
+                        ),
+                    ],
+                    "mode={mode:?} warning-before-error must preserve both entries"
+                );
+                let errs = parity_show_errors(&mut cc, &mut client).await;
+                assert_eq!(errs.len(), 1);
+                assert_eq!(errs[0].1, "1054");
+                assert_eq!(
+                    parity_counts(&mut cc, &mut client).await,
+                    ("2".to_owned(), "1".to_owned()),
+                    "mode={mode:?} warning-before-error counts must match SHOW WARNINGS len"
+                );
+            }
+
+            // 6. Dual-stack specific paths: ADMIN FLUSH GLOBAL PLAN_CACHE (1105), new-stack
+            //    COM_STMT_EXECUTE (8113 streaming & buffered), and --new-stack=strict 1235.
+            if mode != NewStackMode::Off {
+                let err = parity_query(&mut cc, &mut client, "ADMIN FLUSH GLOBAL PLAN_CACHE")
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.0, 1105);
+                let warns = parity_show_warnings(&mut cc, &mut client).await;
+                assert_eq!(
+                    warns,
+                    vec![("Error".to_owned(), "1105".to_owned(), err.2.clone())],
+                    "mode={mode:?} ADMIN FLUSH GLOBAL PLAN_CACHE must record 1105 in SHOW WARNINGS"
+                );
+                assert_eq!(
+                    parity_show_errors(&mut cc, &mut client).await,
+                    vec![("Error".to_owned(), "1105".to_owned(), err.2)]
+                );
+                assert_eq!(
+                    parity_counts(&mut cc, &mut client).await,
+                    ("1".to_owned(), "1".to_owned())
+                );
+
+                // New-stack streaming COM_STMT_EXECUTE failure (8113 after table drop).
+                let stmt_id = parity_prepare(&mut cc, &mut client, b"SELECT a FROM test.t")
+                    .await
+                    .unwrap();
+                {
+                    let db_only = tidb_model::DBInfo {
+                        id: 1,
+                        name: tidb_parser::model::CIStr::new("test"),
+                        state: tidb_model::StatePublic,
+                        ..Default::default()
+                    };
+                    let mut builder = tidb_infoschema::new_builder(
+                        None,
+                        None,
+                        tidb_infoschema::infoschema_v2::new_data(),
+                    );
+                    builder
+                        .init_with_db_infos(vec![db_only], Vec::new(), Vec::new(), 1)
+                        .await
+                        .unwrap();
+                    let new_is = Arc::new(builder.build(u64::MAX).await);
+                    cc.get_ctx_mut()
+                        .unwrap()
+                        .as_tidb_session_mut()
+                        .unwrap()
+                        .set_domain_info_schema(new_is);
+                }
+                let mut exec_pkt = vec![mysql::ComStmtExecute];
+                exec_pkt.extend_from_slice(&stmt_id.to_le_bytes());
+                exec_pkt.push(0);
+                exec_pkt.extend_from_slice(&1u32.to_le_bytes());
+                let (code, state, msg) = parity_err_cmd(&mut cc, &mut client, &exec_pkt).await;
+                assert_eq!(code, 8113);
+                assert_eq!(state, "HY000");
+                assert_eq!(
+                    parity_show_warnings(&mut cc, &mut client).await,
+                    vec![("Error".to_owned(), "8113".to_owned(), msg.clone())]
+                );
+                assert_eq!(
+                    parity_show_errors(&mut cc, &mut client).await,
+                    vec![("Error".to_owned(), "8113".to_owned(), msg.clone())]
+                );
+                assert_eq!(
+                    parity_counts(&mut cc, &mut client).await,
+                    ("1".to_owned(), "1".to_owned())
+                );
+
+                // Buffered `NewSession::execute_prepared` path via `Router::execute` also records
+                // 8113 in `stmt_ctx()` and `SHOW WARNINGS` (and never mutates on blocked-by).
+                {
+                    let pctx = cc
+                        .get_ctx_mut()
+                        .unwrap()
+                        .as_any_mut()
+                        .downcast_mut::<ParityCtx>()
+                        .unwrap();
+                    let router = pctx.router.as_mut().unwrap();
+                    let err = router
+                        .execute(&mut pctx.poc, stmt_id, Vec::new())
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.code, 8113);
+                    let sc_warns = router
+                        .new_stack()
+                        .session()
+                        .vars()
+                        .stmt_ctx()
+                        .get_warnings();
+                    assert_eq!(sc_warns.len(), 1);
+                    assert_eq!(sc_warns[0].level, WarnLevelError);
+                    assert_eq!(router.last_stmt().warning_count, 1);
+                    assert_eq!(router.last_stmt().error_count, 1);
+                }
+            }
+
+            // 7. Strict-mode Router::fail (`NotRun::Blocked` -> 1235) syncs last_was_new_stack=false,
+            //    writes 1235 into PocState::warnings, and reports SHOW WARNINGS / (1, 1).
+            if mode == NewStackMode::Strict {
+                let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                    .await
+                    .unwrap();
+                let err = parity_query(&mut cc, &mut client, "SELECT SLEEP(0)")
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.0, 1235);
+                let pctx = cc
+                    .get_ctx()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<ParityCtx>()
+                    .unwrap();
+                assert!(
+                    !pctx.last_was_new_stack,
+                    "strict Router::fail must sync last_was_new_stack = false"
+                );
+                assert_eq!(
+                    parity_show_warnings(&mut cc, &mut client).await,
+                    vec![("Error".to_owned(), "1235".to_owned(), err.2.clone())]
+                );
+                assert_eq!(
+                    parity_show_errors(&mut cc, &mut client).await,
+                    vec![("Error".to_owned(), "1235".to_owned(), err.2)]
+                );
+                assert_eq!(
+                    parity_counts(&mut cc, &mut client).await,
+                    ("1".to_owned(), "1".to_owned())
+                );
+            }
+        }
     }
 }

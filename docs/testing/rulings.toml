@@ -671,3 +671,19 @@ rationale = "Owner decision (2026-12-03): adopts the upstream security hardening
 approver = "zhigang-du"
 approved = "2026-12-03"
 reopen = "Owner directs adding a staged legacy ECDSA compatibility switch or changes the decision."
+
+# ---- Unknown / closed prepared statement handler 1243 vs Go 1105 wrapping (#628, #631) ----
+
+[[ruling]]
+id = "R47"
+name = "unknown-stmt-handler-1243-not-wrapped-in-1105"
+class = "divergence"
+plane = "error"
+layer = "none"
+test = "crates/server/tests/protocol_error_parity.rs::r47_unknown_and_closed_stmt_handler_returns_clean_1243"
+source = "Constitution Article 1 item 2 and Article 9.1 (owner decision 2026-12-01 on #628 Option A, citing #631); specs/D03.1-server/protocol-error-parity-spec.md; docs/compatibility.md Deliberate deviations; #628, #631"
+evidence = "Verified live on Go TiDB v8.5.8 (--store=unistore) and in Go source (pkg/server/conn_stmt.go:148-149, 509-514, 523-524, 600-601, 620-621; pkg/server/conn.go:1580-1597): handleStmtExecute, handleStmtFetch, handleStmtReset, and handleStmtSendLongData construct *mysql.SQLError(1243, HY000, Unknown prepared statement handler <id> given to stmt_*), but clientConn.writeError only switches on *terror.Error and wraps *mysql.SQLError into ErrUnknown 1105 (HY000) with message 'ERROR 1243 (HY000): Unknown prepared statement handler <id> given to stmt_*' (while handleStmtFetch clears SHOW WARNINGS and warning/error counts before the handle check, and EXECUTE/RESET/SEND_LONG_DATA preserve prior warnings). In tidb-rs (crates/server/src/conn_stmt.rs:173-179, 559-564, 650-668, 709-714; crates/server/src/conn.rs:243-245), write_error unwraps mysql_sql_error directly and returns clean MySQL wire error 1243 (HY000) 'Unknown prepared statement handler <id> given to stmt_execute|stmt_reset|stmt_fetch|stmt_send_longdata' while matching Go's warning behavior (EXECUTE/RESET/SEND_LONG_DATA preserve prior warnings; FETCH clears warnings and counts first). COM_STMT_SEND_LONG_DATA is explicitly included in R47 because it shares the identical ErrUnknownStmtHandler -> writeError wrapping path; other non-1243 mysql_sql_error sites (such as 1326/1210/CursorType) are outside R47."
+rationale = "Owner decision (2026-12-01, #628 Option A, citing #631): keep clean MySQL wire error 1243 (HY000) instead of copying Go's accidental double-wrapping of *mysql.SQLError into 1105 (HY000)."
+approver = "zhigang-du"
+approved = "2026-12-01"
+reopen = "Upstream changes clientConn.writeError to emit *mysql.SQLError(1243) directly without wrapping in 1105 (divergence disappears), or owner overrides this ruling."

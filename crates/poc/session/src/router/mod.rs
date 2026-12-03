@@ -404,6 +404,10 @@ pub trait PocEngine: Send {
     /// PoC could not lower it): the PoC's warning list belongs to an older statement and
     /// goes (#512).
     fn clear_warnings(&mut self) {}
+    /// Number of warnings currently held by the PoC's warning list.
+    fn warning_count(&self) -> i64 {
+        0
+    }
     /// The plan-cache decision of a statement the PoC prepared (#512): keep its reason for
     /// every EXECUTE and add the PREPARE's warnings.
     fn set_cacheability(&mut self, stmt_id: u32, c: crate::plan_cache::PrepareCacheability) {
@@ -1003,6 +1007,28 @@ impl Router {
         self.end_of_command(poc);
     }
 
+    /// Synchronizes actual PoC warning/error counts after the server driver appends a failed
+    /// statement's error warning to `PocState::warnings` (#628), preserving count parity when
+    /// warnings preceded the error.
+    pub(crate) fn sync_poc_error_counts(&mut self, warning_count: i64, error_count: u16) {
+        self.last.warning_count = warning_count;
+        self.last.error_count = error_count;
+        self.last.apply_to(self.new.session_mut().vars_mut());
+        self.poc_dirty = true;
+    }
+
+    /// Clears previous-statement warnings and counts before `COM_STMT_FETCH` handle lookup
+    /// (`pkg/server/conn_stmt.go:509-514`).
+    pub(crate) fn clear_warnings_for_stmt_fetch(&mut self) {
+        let vars = self.new.session_mut().vars_mut();
+        vars.start_time = tidb_base::gostd::time::now();
+        vars.stmt_ctx().set_warnings(Vec::new());
+        vars.sys_error_count = 0;
+        vars.sys_warning_count = 0;
+        self.last.warning_count = 0;
+        self.last.error_count = 0;
+    }
+
     /// Records a SQL parse error matching Go `session.Parse` (`session.go:1583-1592`):
     /// logs `WARN "parse SQL failed"`, appends the error warning to whichever engine owns
     /// the previous statement context, and updates `LastStmtInfo` without calling
@@ -1074,6 +1100,8 @@ impl Router {
         self.cursor = false;
         poc.begin_command();
         if let Err(err) = self.check_admission() {
+            let _ = self.fail(poc, sql_error(&err));
+            self.flush_poc_warnings(poc);
             self.end_of_command(poc);
             return StreamingOutcome::Error(err);
         }
@@ -1146,7 +1174,9 @@ impl Router {
                 .new
                 .session_mut()
                 .admin_flush_plan_cache(&stmt, sql, scope);
-            if r.is_ok() && !poc.in_txn() {
+            if let Err(ref e) = r {
+                self.new.session().vars().stmt_ctx().append_error(e.clone());
+            } else if !poc.in_txn() {
                 self.new
                     .session_mut()
                     .vars_mut()
@@ -1490,6 +1520,7 @@ impl Router {
                 .apply_reset_inputs(self.new.session_mut().vars_mut());
         }
         let executed = self.new.executed_stmts();
+        let is_exec = matches!(op, NewOp::Execute(..) | NewOp::ExecuteStreaming(..));
         let r = match op {
             NewOp::Query(stmt, sql) => self
                 .new
@@ -1558,6 +1589,9 @@ impl Router {
                     );
                     self.note(Engine::New.label(), "bug_blocked_after_open");
                     drop(cp);
+                    if is_exec {
+                        self.new.session().vars().stmt_ctx().append_error(e.clone());
+                    }
                     self.finish_new(poc);
                     Ok(Err(e))
                 }
@@ -1817,13 +1851,6 @@ impl Router {
                 Err(e)
             }
         };
-        // SHOW WARNINGS after the PREPARE goes to the engine whose statement context holds
-        // its warnings: the new session's when it prepared the statement (or returned a
-        // Go-ported error), else the PoC's.
-        self.last.engine = match &new {
-            Ok(_) => Engine::New,
-            Err(_) => Engine::Poc,
-        };
         // The PoC keeps the statement: take Go's prepare-time plan-cache decision for its
         // EXECUTEs (#512).
         let old = match (old, &new) {
@@ -1843,6 +1870,24 @@ impl Router {
             },
             (Err(e), _) => Err(e),
         };
+        // SHOW WARNINGS and @@warning_count/@@error_count after the PREPARE follow the engine
+        // whose statement context holds its warnings (#628):
+        // - When the new stack ran `ResetContextOfStmt` (`Ok(Ok(_))` or post-reset `Ok(Err(_))`),
+        //   sync `self.last` from the new session, clear `poc_dirty`, and drop stale PoC warnings.
+        // - Otherwise the PoC owns the warnings; sync its count into `self.last` and `SessionVars`.
+        match &new {
+            Ok(_) => {
+                self.finish_new(poc);
+                poc.clear_warnings();
+            }
+            Err(_) => {
+                self.last.engine = Engine::Poc;
+                self.last.warning_count = poc.warning_count();
+                self.last.error_count = 0;
+                self.last.apply_to(self.new.session_mut().vars_mut());
+                self.poc_dirty = true;
+            }
+        }
         let (owner, result) = match (new, old) {
             (Ok(Ok(n)), Ok(_)) => (
                 Some(Owner::Both {

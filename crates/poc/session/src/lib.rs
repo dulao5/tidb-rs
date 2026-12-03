@@ -3044,15 +3044,24 @@ impl PocState {
             Ok(l) => l,
             Err(e) => {
                 self.warnings.clear();
+                self.prev_stmt.warning_count = 0;
+                self.prev_stmt.error_count = 0;
                 return Err(e);
             }
         };
-        let info = self.prepare_lowered(stmt_id, lowered).await?;
+        let info = match self.prepare_lowered(stmt_id, lowered).await {
+            Ok(info) => info,
+            Err(e) => {
+                self.prev_stmt.warning_count = self.warnings.len() as i64;
+                self.prev_stmt.error_count = 0;
+                return Err(e);
+            }
+        };
         let decision = match self.default_vars() {
             Ok(vars) => plan_cache::prepare_time_cacheability(vars, &stmt, None),
             Err(e) => Err(e),
         };
-        match decision {
+        let res = match decision {
             Ok(c) => {
                 router::PocEngine::set_cacheability(self, stmt_id, c);
                 Ok(info)
@@ -3061,7 +3070,10 @@ impl PocState {
                 self.stmts.remove(&stmt_id);
                 Err(e)
             }
-        }
+        };
+        self.prev_stmt.warning_count = self.warnings.len() as i64;
+        self.prev_stmt.error_count = 0;
+        res
     }
 
     /// The variables of the off-mode plan-cache decision: a new session's, with the
@@ -3614,6 +3626,10 @@ impl router::PocEngine for PocState {
 
     fn clear_warnings(&mut self) {
         self.warnings.clear();
+    }
+
+    fn warning_count(&self) -> i64 {
+        self.warnings.len() as i64
     }
 
     fn set_cacheability(&mut self, stmt_id: u32, c: plan_cache::PrepareCacheability) {
