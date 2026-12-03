@@ -634,8 +634,11 @@ impl UserPrivileges {
             return Err(access_denied());
         }
 
+        // go-fix: release-8.5 commit abefcc607a06 (upstream PR `73253` / `72996`, tidb-rs #678, R46)
         if user.auth_plugin == mysql::AuthTiDBSessionToken {
-            if let Err(err) = session_token_store.validate_token(authentication, &user.username) {
+            if let Err(err) =
+                session_token_store.validate_token(authentication, auth_user, auth_host)
+            {
                 tidb_base::log_warn!(
                     "verify session token failed",
                     "username" => user.username.as_str(),

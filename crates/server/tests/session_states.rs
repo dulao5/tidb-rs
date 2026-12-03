@@ -713,20 +713,51 @@ fn build_handshake_resp_session_token(username: &str, token_bytes: &[u8]) -> Vec
     pkt
 }
 
+fn key_pem_from_b64(label_prefix: &str, der_b64: &str) -> String {
+    let mut out = String::new();
+    out.push_str("-----BEGIN ");
+    out.push_str(label_prefix);
+    out.push_str("PRIVATE KEY-----\n");
+    for chunk in der_b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap());
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label_prefix);
+    out.push_str("PRIVATE KEY-----\n");
+    out
+}
+
+const WIRE_ECDSA_P521_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB6DCCAUqgAwIBAgIBATAKBggqhkjOPQQDBDAYMRYwFAYDVQQDEw1nby1lY2Rz\nYS1QNTIxMB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFowGDEWMBQGA1UE\nAxMNZ28tZWNkc2EtUDUyMTCBmzAQBgcqhkjOPQIBBgUrgQQAIwOBhgAEAaWaiHWR\ns9tWUVkE6Iy7pLTPsLDJFnlKRUkMaYHhUyOs4FChSR/gnIJYGo8Xyx2efOEcSIvI\nyIaYzI5KnoBQoXlSAM3ICI/BPMbclu/X0YH34F3TckqanX3BaGh3ctDzev8zOIzX\nyZulguzHVYwmygKrCeE0r5qg/PsYhjbQLjLHHUbZo0IwQDAOBgNVHQ8BAf8EBAMC\nAoQwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUCaknxeNbwJycXbrpWXAHcw6s\n9GIwCgYIKoZIzj0EAwQDgYsAMIGHAkIAqM33zUMocgnHhAqO90IY20pjCxf02hIO\nJqDzhFO/4FOMKpZa6N9wnXhtuSBRSBIKz4rj7/7/g3+ox2q5ibmPYU0CQUwxtUb1\nG690EpNWLmthqzbLqhrVSTfDjDhWnLUNmzOFbNoidcDZAcYRU6u20BTuvl0h6Xtp\nh5ScujEsIRaCC4VK\n-----END CERTIFICATE-----\n";
+const WIRE_ECDSA_P521_PKCS8_KEY_DER_B64: &str = "MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIBJ4uHJv7wcCuxqS/9eQ1+u8sQR5S17f2J/jESSNB0Esj5F/uUuC1e8QV9Mg2sHj8WQX2pBAd0+W+AWjosq53EOM2hgYkDgYYABAGlmoh1kbPbVlFZBOiMu6S0z7CwyRZ5SkVJDGmB4VMjrOBQoUkf4JyCWBqPF8sdnnzhHEiLyMiGmMyOSp6AUKF5UgDNyAiPwTzG3Jbv19GB9+Bd03JKmp19wWhod3LQ83r/MziM18mbpYLsx1WMJsoCqwnhNK+aoPz7GIY20C4yxx1G2Q==";
+const WIRE_RSA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIC+TCCAeGgAwIBAgIBATANBgkqhkiG9w0BAQsFADAeMRwwGgYDVQQDExNnby1y\nc2EtcGtjczEtc2hhMjU2MB4XDTI1MDEwMTAwMDAwMFoXDTM1MDEwMTAwMDAwMFow\nHjEcMBoGA1UEAxMTZ28tcnNhLXBrY3MxLXNoYTI1NjCCASIwDQYJKoZIhvcNAQEB\nBQADggEPADCCAQoCggEBAMhO0fNqGN458Sn7sQnkb4bgxO4EmVpPiYdUMd92yRoW\nLN0IQj+xiXw7844KqnWhHk1nvjH31UWqh1kES2O8bw7sv6QoDGB5zcDznOkdsD+q\nKUm7kwtU7RK2rVcarh0Jn+cf7xWLEbyRMvqijaGRez7TPYrwnuTN1DcY6LqKHxZO\nQpmLqEvZVpG5GeDHUTp4mewFEL4V2IKmmTDWUHTG9zALJ1Cm3CcQ1yzsQMmkzu4W\n7cG1Vkd67ZwGLsEcs117t30WOB+SPjPZjWd2kweFdtGpY6RXXpP3a1YDR5C1fmhx\nhQHE4KffSJZxTAAgAsjex7yxtBZlQg422WRm8seeHIkCAwEAAaNCMEAwDgYDVR0P\nAQH/BAQDAgKEMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFKdT7TR66s6or8u9\njzCDbhmbxh5xMA0GCSqGSIb3DQEBCwUAA4IBAQBvcZt82pRWlBgrXk28norXI7ed\nyaZEVXTWaWzyuV+gn5Aw8HljfeHmFtCHnkIcwbMnIGGLQcqZnWjz1K50bTONlAlB\nHQIZazpqV3qZKDsLbUuC1ODK62iqMwmgMXVZ2THOZBhsBTbHkYoV+w2S7NHGKu08\ngnACSbvbofn7tZkmfxi21ylKxfCdofbjYfdARzPvi4qkH6OSC6qSSLSIItuVr/cN\nAHiSHN9VsSLzmwMCaBCY0/hRFMoifBB2kSYReOeM3g7XHwSvL2DTTBr3BqlmB3yW\nkY8PY1WcG7rfn6Q9S0TBuJHspbRP6/53cqQnN+32yIALc24ub/cTYmwj89Gu\n-----END CERTIFICATE-----\n";
+const WIRE_RSA_PKCS1_KEY_DER_B64: &str = "MIIEoQIBAAKCAQEAyE7R82oY3jnxKfuxCeRvhuDE7gSZWk+Jh1Qx33bJGhYs3QhCP7GJfDvzjgqqdaEeTWe+MffVRaqHWQRLY7xvDuy/pCgMYHnNwPOc6R2wP6opSbuTC1TtEratVxquHQmf5x/vFYsRvJEy+qKNoZF7PtM9ivCe5M3UNxjouoofFk5CmYuoS9lWkbkZ4MdROniZ7AUQvhXYgqaZMNZQdMb3MAsnUKbcJxDXLOxAyaTO7hbtwbVWR3rtnAYuwRyzXXu3fRY4H5I+M9mNZ3aTB4V20aljpFdek/drVgNHkLV+aHGFAcTgp99IlnFMACACyN7HvLG0FmVCDjbZZGbyx54ciQIDAQABAoH/LG/u5giJEd5WFN/KTE0I/inEsp8mbw66hZqsfpdFilfcpOXX3kl7w/llimzk+hkTwzLN7VC+cmapEupTvaBxN95oTTeeFItJV+YUvTi1kY11Di0TK2eRU9wYdR/6iUp2Asdz824KDoSjYLBW8EwPbIhV+46AhW4baHYDuJw7LtG3prsB38whPVxgC0DC+KmYjxwIyhb2MWHXD4Ob8W7n58b3QiXa57UTgmqfJO3vAvExw7tp1ZghgX4sGxxyt38zETQLk6dVPN50dkrZ/3n9cw9ulxP1va9efyUDmWXb6uHcyIO/rqilBNDl6L9M/wGulw5N9/tLw35oyqUHGskBAoGBANxeXIjI2cUpEsRNVoN+YzbmjdHYOwi68Kkv2+B+Pq09Iz3uZv8PcFrxP+bQ3EP6U0Q9O0TzgNccZCg7GKueLb9tR7GQQMs25CpHk3el0RexgcpvUWzaD+Sn6GxerVK9ZjuiZRXw7Ivo31CYo+Y8+NdIl50fdS/nL+ASidJCoafhAoGBAOiyF8rfRh3o2OBrThXu3TR7DurMHYbZ5phdG8o640beQ0P/MQ1ZU8j5GkYw5eEsb5Ot/495ZuSejPA9ZNr7FXUha6EK2MXbkAfKmtC1P4oMV9njm8pI8ydbbgr7BD1dZ6x+KQMuqSRoMOZCsPIGtGhm0/9iJAlaVe6NTqGSa2mpAoGAFiYZ0Nm3IZzmOPq49lBusmbr3CqKjG8VnzujMuYdcJYTg7cBfSNVHJ7g2FcnvGFdmx84ZM7ApV5CJtUBvsYQPQxDx3IDQSmMNz+ob78ny+TYcbtMiM9GB6pkrve5HfbRXq8Mz+6+J7XJNDWTS6HXNPQj4PP3eFAZPMFAPvTZgKECgYBX0ve14wUUvtA0C2viTVABwbxElBtEzTMCKIoXjpg/JB4hKMy7rA46WQI4obXxgZLvGwnMfdZ+zPSGq7VIDOHxXla/5lcgfhjjR+2cffvoP3Zcz1H6TAQxw4lJ7amQ+5LogIk8IT1Hd2eVUHB2OF+Y086JoeHWAdlS+tRFmPyfWQKBgQCM/mcowk7DDNjZ04IVg0nDgE2GQ6nx/Coch2jXvTKjhOnpBIlmoHM5lwMcjZKKCupL2cllLNdJ3Hnp7O8OUMfv05bgg8tlDPEuXbgtHJMK8dQinZjdi0XLiBNxPfLsBDEU4zadeWMXvT2Xp1g2EpPJBgXbADS1hlKGfpF4T9UjEg==";
+
 #[tokio::test]
 async fn wire_handshake_tidb_session_token_cert_only_accepts_valid_and_rejects_tampered() {
-    let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
-    let cert = rcgen::CertificateParams::new(vec!["shadow-wire".to_owned()])
-        .unwrap()
-        .self_signed(&kp)
-        .unwrap();
-    let cert_file = TempCert::new("wire.crt", &cert.pem());
-    let key_file = TempCert::new("wire.key", &kp.serialize_pem());
-
-    // Signer has both cert and key; server verifies using GLOBAL_SESSION_TOKEN_CERT in cert-only mode.
-    let signer = SessionTokenCertStore::new();
-    signer.configure_paths(cert_file.path_str(), key_file.path_str());
-    GLOBAL_SESSION_TOKEN_CERT.configure_paths(cert_file.path_str(), "");
+    let mut suites: Vec<(&str, String, String)> = Vec::new();
+    for (label, alg) in [
+        ("ed25519", &rcgen::PKCS_ED25519),
+        ("ecdsa-p256", &rcgen::PKCS_ECDSA_P256_SHA256),
+        ("ecdsa-p384", &rcgen::PKCS_ECDSA_P384_SHA384),
+    ] {
+        let kp = rcgen::KeyPair::generate_for(alg).unwrap();
+        let cert = rcgen::CertificateParams::new(vec![format!("shadow-wire-{label}")])
+            .unwrap()
+            .self_signed(&kp)
+            .unwrap();
+        suites.push((label, cert.pem(), kp.serialize_pem()));
+    }
+    suites.push((
+        "ecdsa-p521",
+        WIRE_ECDSA_P521_CERT_PEM.to_owned(),
+        key_pem_from_b64("", WIRE_ECDSA_P521_PKCS8_KEY_DER_B64),
+    ));
+    suites.push((
+        "rsa",
+        WIRE_RSA_CERT_PEM.to_owned(),
+        key_pem_from_b64("RSA ", WIRE_RSA_PKCS1_KEY_DER_B64),
+    ));
 
     let factory: GlobalVarsFactory = Arc::new(|| Box::new(StaticGlobalVars));
     let is = test_info_schema().await;
@@ -739,52 +770,126 @@ async fn wire_handshake_tidb_session_token_cert_only_accepts_valid_and_rejects_t
     let priv_handle = Arc::new(PrivHandle::new(priv_snap));
 
     let driver = TiDBDriver::new(Arc::new(MockStore), Arc::new(MockOracle), factory)
-        .with_info_schema(is)
+        .with_info_schema(Arc::clone(&is))
         .with_privilege_handle(priv_handle);
     let srv = Server::new(Arc::new(driver), ServerSessionManager::new_simple(), None);
 
-    // 1. Valid session token succeeds over real MySQL handshake.
-    let valid_tok = signer
-        .create_token("shadow_u")
-        .unwrap()
-        .marshal_json()
-        .unwrap();
-    {
-        let (mut cli, server_stream) = tokio::io::duplex(64 * 1024);
-        let mut cc =
-            ClientConn::with_server(201, Arc::clone(&srv), BufferedReadConn::new(server_stream));
-        cc.set_peer_host("127.0.0.1".to_owned());
-        let h = tokio::spawn(async move { cc.handshake().await });
+    let mut priv_snap2 = MySQLPrivilege::new();
+    priv_snap2.add_user(
+        UserRecord::new("%", "shadow_u", mysql::SelectPriv)
+            .with_auth_plugin(mysql::AuthNativePassword),
+    );
+    priv_snap2.add_user(
+        UserRecord::new("%", "SHADOW_U", mysql::SelectPriv)
+            .with_auth_plugin(mysql::AuthNativePassword),
+    );
+    priv_snap2.add_user(
+        UserRecord::new("localhost", "shadow_u", mysql::SelectPriv)
+            .with_auth_plugin(mysql::AuthNativePassword),
+    );
+    let driver2 = TiDBDriver::new(
+        Arc::new(MockStore),
+        Arc::new(MockOracle),
+        Arc::new(|| Box::new(StaticGlobalVars)),
+    )
+    .with_info_schema(is)
+    .with_privilege_handle(Arc::new(PrivHandle::new(priv_snap2)));
+    let srv2 = Server::new(Arc::new(driver2), ServerSessionManager::new_simple(), None);
 
-        let (seq0, _greeting) = recv_pkt(&mut cli).await;
-        assert_eq!(seq0, 0);
-        let resp = build_handshake_resp_session_token("shadow_u", &valid_tok);
-        send_pkt(&mut cli, 1, &resp).await;
-        let (_, auth_res) = recv_pkt(&mut cli).await;
-        assert_eq!(
-            auth_res[0],
-            mysql::OKHeader,
-            "expected OK handshake: {auth_res:?}"
-        );
-        h.await.unwrap().expect("handshake must succeed");
-    }
+    let mut next_conn_id = 201u64;
+    for (label, cert_pem, key_pem) in suites {
+        let cert_file = TempCert::new(&format!("wire-{label}.crt"), &cert_pem);
+        let key_file = TempCert::new(&format!("wire-{label}.key"), &key_pem);
 
-    // 2. Tampered sign-time fails with 1045 Access Denied.
-    let mut tampered = SessionToken::unmarshal_json(&valid_tok).unwrap();
-    tampered.sign_time = tampered.sign_time.add(tidb_base::gostd::time::SECOND);
-    let tampered_bytes = tampered.marshal_json().unwrap();
-    {
-        let (mut cli, server_stream) = tokio::io::duplex(64 * 1024);
-        let mut cc =
-            ClientConn::with_server(202, Arc::clone(&srv), BufferedReadConn::new(server_stream));
-        cc.set_peer_host("127.0.0.1".to_owned());
-        let h = tokio::spawn(async move { cc.handshake().await });
+        // Signer has both cert and key; server verifies using GLOBAL_SESSION_TOKEN_CERT in
+        // cert-only mode.
+        let signer = SessionTokenCertStore::new();
+        signer.configure_paths(cert_file.path_str(), key_file.path_str());
+        GLOBAL_SESSION_TOKEN_CERT.configure_paths(cert_file.path_str(), "");
+        GLOBAL_SESSION_TOKEN_CERT
+            .reload_from_disk()
+            .unwrap_or_else(|e| panic!("{label}: cert-only reload failed: {e}"));
 
-        let (_, _greeting) = recv_pkt(&mut cli).await;
-        let resp = build_handshake_resp_session_token("shadow_u", &tampered_bytes);
-        send_pkt(&mut cli, 1, &resp).await;
-        let (_, auth_res) = recv_pkt(&mut cli).await;
-        assert_eq!(parse_err_code(&auth_res), errno::ErrAccessDenied);
-        assert!(h.await.unwrap().is_err());
+        // 1. Valid session token succeeds over real MySQL handshake (including migrated peer IP
+        //    `192.0.2.1` matching the same wildcard `%` account).
+        let valid_tok = signer
+            .create_token("shadow_u", "%")
+            .unwrap()
+            .marshal_json()
+            .unwrap();
+        for peer_ip in ["127.0.0.1", "192.0.2.1"] {
+            let conn_id = next_conn_id;
+            next_conn_id += 1;
+            let (mut cli, server_stream) = tokio::io::duplex(64 * 1024);
+            let mut cc = ClientConn::with_server(
+                conn_id,
+                Arc::clone(&srv),
+                BufferedReadConn::new(server_stream),
+            );
+            cc.set_peer_host(peer_ip.to_owned());
+            let h = tokio::spawn(async move { cc.handshake().await });
+
+            let (seq0, _greeting) = recv_pkt(&mut cli).await;
+            assert_eq!(seq0, 0);
+            let resp = build_handshake_resp_session_token("shadow_u", &valid_tok);
+            send_pkt(&mut cli, 1, &resp).await;
+            let (_, auth_res) = recv_pkt(&mut cli).await;
+            assert_eq!(
+                auth_res[0],
+                mysql::OKHeader,
+                "{label}: expected OK handshake for peer {peer_ip}: {auth_res:?}"
+            );
+            h.await.unwrap().expect("handshake must succeed");
+        }
+
+        // 2. Tampered sign-time fails with 1045 Access Denied.
+        let mut tampered = SessionToken::unmarshal_json(&valid_tok).unwrap();
+        tampered.sign_time = tampered.sign_time.add(tidb_base::gostd::time::SECOND);
+        let tampered_bytes = tampered.marshal_json().unwrap();
+        {
+            let conn_id = next_conn_id;
+            next_conn_id += 1;
+            let (mut cli, server_stream) = tokio::io::duplex(64 * 1024);
+            let mut cc = ClientConn::with_server(
+                conn_id,
+                Arc::clone(&srv),
+                BufferedReadConn::new(server_stream),
+            );
+            cc.set_peer_host("127.0.0.1".to_owned());
+            let h = tokio::spawn(async move { cc.handshake().await });
+
+            let (_, _greeting) = recv_pkt(&mut cli).await;
+            let resp = build_handshake_resp_session_token("shadow_u", &tampered_bytes);
+            send_pkt(&mut cli, 1, &resp).await;
+            let (_, auth_res) = recv_pkt(&mut cli).await;
+            assert_eq!(parse_err_code(&auth_res), errno::ErrAccessDenied);
+            assert!(h.await.unwrap().is_err());
+        }
+
+        // 3. Case-distinct username and different matched host are rejected with 1045 (upstream
+        //    conn_test.go parity).
+        for (login_user, peer_ip) in [("SHADOW_U", "192.0.2.1"), ("shadow_u", "localhost")] {
+            let conn_id = next_conn_id;
+            next_conn_id += 1;
+            let (mut cli, server_stream) = tokio::io::duplex(64 * 1024);
+            let mut cc = ClientConn::with_server(
+                conn_id,
+                Arc::clone(&srv2),
+                BufferedReadConn::new(server_stream),
+            );
+            cc.set_peer_host(peer_ip.to_owned());
+            let h = tokio::spawn(async move { cc.handshake().await });
+
+            let (_, _greeting) = recv_pkt(&mut cli).await;
+            let resp = build_handshake_resp_session_token(login_user, &valid_tok);
+            send_pkt(&mut cli, 1, &resp).await;
+            let (_, auth_res) = recv_pkt(&mut cli).await;
+            assert_eq!(
+                parse_err_code(&auth_res),
+                errno::ErrAccessDenied,
+                "{label}: token for ('shadow_u','%') must fail for ({login_user}, {peer_ip})"
+            );
+            assert!(h.await.unwrap().is_err());
+        }
     }
 }
