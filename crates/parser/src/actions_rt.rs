@@ -195,6 +195,43 @@ pub fn trim_ascii_end_len(bytes: &[u8]) -> usize {
     end
 }
 
+/// Length of `bytes` after trimming trailing Unicode whitespace matching Go's `strings.TrimSpace`
+/// (`utf8.DecodeLastRuneInString` + `unicode.IsSpace`, stopping on any invalid UTF-8 byte).
+#[inline]
+pub fn trim_go_space_end_len(bytes: &[u8]) -> usize {
+    let mut end = bytes.len();
+    while end > 0 {
+        let b = bytes[end - 1];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || b == 0x0b {
+                end -= 1;
+                continue;
+            }
+            break;
+        }
+        // Non-ASCII `unicode.IsSpace` code points are 2-byte (U+0085, U+00A0) or 3-byte
+        // (U+1680, U+2000..=U+200A, U+2028, U+2029, U+202F, U+205F, U+3000) UTF-8 scalars.
+        let lo = end.saturating_sub(4);
+        let mut trimmed = false;
+        for back in 2..=(end - lo) {
+            if let Ok(s) = std::str::from_utf8(&bytes[end - back..end]) {
+                let mut chars = s.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && ch.is_whitespace()
+                {
+                    end -= back;
+                    trimmed = true;
+                }
+                break;
+            }
+        }
+        if !trimmed {
+            break;
+        }
+    }
+    end
+}
+
 pub fn tok_span(t: &Tok) -> Span {
     Span::new(t.start, t.end)
 }

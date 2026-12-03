@@ -64,7 +64,7 @@ impl SrcText for Src<'_> {
         if next_start <= start {
             return end;
         }
-        start + crate::actions_rt::trim_ascii_end_len(&self.src[start..next_start])
+        start + crate::actions_rt::trim_go_space_end_len(&self.src[start..next_start])
     }
 }
 
