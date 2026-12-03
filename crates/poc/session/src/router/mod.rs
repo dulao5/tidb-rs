@@ -1520,7 +1520,7 @@ impl Router {
                 .apply_reset_inputs(self.new.session_mut().vars_mut());
         }
         let executed = self.new.executed_stmts();
-        let is_exec = matches!(op, NewOp::Execute(..) | NewOp::ExecuteStreaming(..));
+        let needs_fallback_after_open_append = !matches!(op, NewOp::QueryStreaming(..));
         let r = match op {
             NewOp::Query(stmt, sql) => self
                 .new
@@ -1589,7 +1589,7 @@ impl Router {
                     );
                     self.note(Engine::New.label(), "bug_blocked_after_open");
                     drop(cp);
-                    if is_exec {
+                    if needs_fallback_after_open_append {
                         self.new.session().vars().stmt_ctx().append_error(e.clone());
                     }
                     self.finish_new(poc);
@@ -1791,6 +1791,19 @@ impl Router {
         r
     }
 
+    /// Resets warning ownership and counts to the PoC engine after an early-return
+    /// `COM_STMT_PREPARE` rejection (`check_admission` or read-only transaction `1792`) so
+    /// neither stale PoC counts nor an earlier new-stack `StmtCtx` leak into `SHOW WARNINGS` or
+    /// `@@warning_count`/`@@error_count` (#684).
+    fn clear_warnings_on_prepare_reject(&mut self, poc: &mut dyn PocEngine) {
+        poc.clear_warnings();
+        self.last.engine = Engine::Poc;
+        self.last.warning_count = 0;
+        self.last.error_count = 0;
+        self.last.apply_to(self.new.session_mut().vars_mut());
+        self.poc_dirty = true;
+    }
+
     /// [`Router::prepare_bytes`] before the transaction-end check.
     async fn prepare_inner_bytes(
         &mut self,
@@ -1799,7 +1812,7 @@ impl Router {
         sql: &[u8],
     ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
         if let Err(err) = self.check_admission() {
-            poc.clear_warnings();
+            self.clear_warnings_on_prepare_reject(poc);
             return Err(sql_error(&err));
         }
         let opts = self.parse_options();
@@ -1808,7 +1821,7 @@ impl Router {
         // A write in the PoC's read-only transaction (D05.4 spec §6.2): 1792 at PREPARE, since
         // neither engine prepares a write here (Go's comes at EXECUTE; spec §6.5).
         if let Some(e) = poc.txn_write_error(&stmt) {
-            poc.clear_warnings();
+            self.clear_warnings_on_prepare_reject(poc);
             return Err(e);
         }
         // Not on the new stack when the InfoSchema versions differ: its column definitions

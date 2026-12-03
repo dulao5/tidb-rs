@@ -55,19 +55,193 @@ use crate::{Factory, RouterGuard, Session};
 
 const MATERIALIZED_BATCH_SIZE: usize = 1024;
 
-/// Computes `(@@warning_count, @@error_count)` from a PoC warning list after a failed statement
-/// appends its error warning (always at least 1 error).
-pub(crate) fn poc_warning_and_error_counts(warnings: &[SQLWarn]) -> (i64, u16) {
+/// Computes `(@@warning_count, @@error_count)` from a PoC warning list immediately after a
+/// failing statement appends its error warning (expects at least one `WarnLevelError` entry).
+pub(crate) fn poc_error_warning_counts(warnings: &[SQLWarn]) -> (i64, u16) {
     let warn_count = warnings.len() as i64;
-    let err_count = u16::try_from(
-        warnings
-            .iter()
-            .filter(|w| w.level == tidb_base::contextutil::WarnLevelError)
-            .count(),
-    )
-    .unwrap_or(u16::MAX)
-    .max(1);
+    let raw_err_count = warnings
+        .iter()
+        .filter(|w| w.level == tidb_base::contextutil::WarnLevelError)
+        .count();
+    debug_assert!(
+        raw_err_count >= 1,
+        "poc_error_warning_counts called without an appended error warning"
+    );
+    let err_count = u16::try_from(raw_err_count).unwrap_or(u16::MAX).max(1);
     (warn_count, err_count)
+}
+
+/// Shared state surface implemented by [`PocSessionCtx`] (production) and in-process wire test
+/// harnesses so the exact production adapter logic for error warnings, `StreamingOutcome`
+/// dispatch, `COM_STMT_FETCH` clearing, `prepare_bytes` state sync, and `--new-stack=off` parse
+/// errors runs under unit tests with zero duplicated adapter code (#628, #684).
+trait PocAdapterParts {
+    fn warnings_mut(&mut self) -> &mut Vec<SQLWarn>;
+    fn prev_stmt_mut(&mut self) -> &mut crate::router::LastStmtInfo;
+    fn default_vars_mut(&mut self) -> Option<&mut tidb_sessionctx::variable::session::SessionVars>;
+    fn last_ok_mut(&mut self) -> &mut OkInfo;
+    fn last_was_new_stack_mut(&mut self) -> &mut bool;
+    fn router_mut(&mut self) -> Option<&mut crate::router::Router>;
+    fn router_last_engine_is_new(&self) -> bool;
+}
+
+/// Result of converting a [`StreamingOutcome`] through the shared production adapter.
+enum StreamingAdapterAction {
+    /// Return directly from `execute_stmt_inner` / `execute_prepared_stmt_ctx_ref`.
+    Return(Option<Box<dyn ServerResultSet>>),
+    /// Convert the PoC `Response` via `response_to_server_result`.
+    PocResponse(Response),
+}
+
+/// Refreshes `prev_stmt` and (when active) `Router::last_stmt` / new-stack `SessionVars`
+/// warning and error counts from the PoC warning list, preserving count parity when warnings
+/// preceded a failing statement (#628).
+fn sync_poc_warning_counts_after_error(ctx: &mut impl PocAdapterParts) {
+    let (warn_count, err_count) = poc_error_warning_counts(ctx.warnings_mut());
+    *ctx.last_ok_mut() = OkInfo::default();
+    let prev = ctx.prev_stmt_mut();
+    prev.warning_count = warn_count;
+    prev.error_count = err_count;
+    if let Some(router) = ctx.router_mut() {
+        router.sync_poc_error_counts(warn_count, err_count);
+    }
+}
+
+/// Appends a failed PoC statement's error warning to the PoC warning list (matching Go
+/// `TiDBContext.ExecuteStmt` -> `stmtCtx.AppendError`, `#628`) and synchronizes
+/// `@@warning_count` / `@@error_count` with the actual warning list.
+fn record_poc_stmt_error_adapter(
+    ctx: &mut impl PocAdapterParts,
+    err: SqlError,
+    already_pushed_parse_err: bool,
+) -> Error {
+    let base = sql_error_to_base(err);
+    if !already_pushed_parse_err {
+        ctx.warnings_mut().push(SQLWarn {
+            level: tidb_base::contextutil::WarnLevelError.into(),
+            err: base.clone(),
+        });
+    }
+    sync_poc_warning_counts_after_error(ctx);
+    base
+}
+
+/// Appends a failed router-owned (`Engine::Poc`, e.g. `--new-stack=strict` `1235` or admission
+/// refusal) `tidb_base::Error` to the PoC warning list and synchronizes counts.
+fn record_poc_base_error_adapter(ctx: &mut impl PocAdapterParts, err: &Error) {
+    ctx.warnings_mut().push(SQLWarn {
+        level: tidb_base::contextutil::WarnLevelError.into(),
+        err: err.clone(),
+    });
+    sync_poc_warning_counts_after_error(ctx);
+}
+
+/// Shared production dispatch for [`StreamingOutcome`] used by both `execute_stmt_inner` and
+/// `execute_prepared_stmt_ctx_ref`.
+fn finish_streaming_outcome_adapter(
+    ctx: &mut impl PocAdapterParts,
+    outcome: StreamingOutcome,
+    engine_is_new: bool,
+) -> Result<StreamingAdapterAction, Error> {
+    match outcome {
+        StreamingOutcome::ResultSet(rs, guards) => {
+            *ctx.last_was_new_stack_mut() = true;
+            *ctx.last_ok_mut() = OkInfo::default();
+            Ok(StreamingAdapterAction::Return(Some(Box::new(
+                StreamingNewStackResultSet {
+                    inner: rs,
+                    router_finished: false,
+                    _guards: guards,
+                },
+            ))))
+        }
+        StreamingOutcome::Ok => {
+            *ctx.last_was_new_stack_mut() = true;
+            *ctx.last_ok_mut() = OkInfo::default();
+            Ok(StreamingAdapterAction::Return(None))
+        }
+        StreamingOutcome::Error(err) => {
+            *ctx.last_was_new_stack_mut() = engine_is_new;
+            *ctx.last_ok_mut() = OkInfo::default();
+            if !engine_is_new {
+                record_poc_base_error_adapter(ctx, &err);
+            }
+            Err(err)
+        }
+        StreamingOutcome::Poc(r) => {
+            *ctx.last_was_new_stack_mut() = false;
+            match r {
+                Ok(resp) => Ok(StreamingAdapterAction::PocResponse(resp)),
+                Err(e) => Err(record_poc_stmt_error_adapter(ctx, e, false)),
+            }
+        }
+    }
+}
+
+/// Shared production `--new-stack=off` parse-error warning & count recording matching Go
+/// `session.Parse` (`pkg/session/session.go:1583-1592`): preserves prior warnings, appends the
+/// parse error, and increments `prev_stmt` counts.
+fn record_off_mode_parse_error_adapter(
+    ctx: &mut impl PocAdapterParts,
+    conn_id: u64,
+    session_alias: &str,
+    redact_mode: &str,
+    sql_for_log: &str,
+    sqle: SqlError,
+) -> Error {
+    let wrapped = crate::router::log_and_wrap_parse_error(
+        conn_id,
+        session_alias,
+        redact_mode,
+        sql_for_log,
+        sqle,
+    );
+    let err_warn = crate::router::parse_error_warn(&wrapped);
+    ctx.warnings_mut().push(SQLWarn {
+        level: tidb_base::contextutil::WarnLevelError.into(),
+        err: err_warn,
+    });
+    let updated = crate::router::LastStmtInfo::from_parse_error(ctx.prev_stmt_mut(), true);
+    *ctx.prev_stmt_mut() = updated;
+    sql_error_to_base(wrapped)
+}
+
+/// Shared production post-`prepare_bytes` state sync: updates `last_was_new_stack` before `?`
+/// error propagation and resets `last_ok` whenever `PREPARE` progressed past Go's
+/// pre-`ResetContextOfStmt` parse/multi-statement error checks (`8115 | 1064 | 1115 | 1273 | 1300`).
+fn finish_prepare_bytes_adapter<T>(
+    ctx: &mut impl PocAdapterParts,
+    res: Result<T, SqlError>,
+) -> Result<T, Error> {
+    *ctx.last_was_new_stack_mut() = ctx.router_last_engine_is_new();
+    // Errors in `8115 | 1064 | 1115 | 1273 | 1300` fail in Go before `ResetContextOfStmt`,
+    // so prior warnings and `last_ok` stay intact; all other outcomes ran after reset.
+    let reset_last_ok = match &res {
+        Ok(_) => true,
+        Err(e) => !matches!(e.code, 8115 | 1064 | 1115 | 1273 | 1300),
+    };
+    if reset_last_ok {
+        *ctx.last_ok_mut() = OkInfo::default();
+    }
+    res.map_err(sql_error_to_base)
+}
+
+/// Shared production `COM_STMT_FETCH` pre-lookup warning/count clearing matching Go
+/// `clientConn.handleStmtFetch` (`pkg/server/conn_stmt.go:509-514`).
+fn prepare_for_stmt_fetch_adapter(ctx: &mut impl PocAdapterParts) {
+    ctx.warnings_mut().clear();
+    let prev = ctx.prev_stmt_mut();
+    prev.warning_count = 0;
+    prev.error_count = 0;
+    ctx.last_ok_mut().warnings = 0;
+    if let Some(router) = ctx.router_mut() {
+        router.clear_warnings_for_stmt_fetch();
+    } else if let Some(vars) = ctx.default_vars_mut() {
+        vars.start_time = tidb_base::gostd::time::now();
+        vars.stmt_ctx().set_warnings(Vec::new());
+        vars.sys_error_count = 0;
+        vars.sys_warning_count = 0;
+    }
 }
 
 /// Converts a PoC [`SqlError`] into a normalized [`tidb_base::Error`]:
@@ -1128,6 +1302,33 @@ pub struct PocSessionCtx {
     fallback_out_bytes: AtomicU64,
 }
 
+impl PocAdapterParts for PocSessionCtx {
+    fn warnings_mut(&mut self) -> &mut Vec<SQLWarn> {
+        &mut self.session.state.warnings
+    }
+    fn prev_stmt_mut(&mut self) -> &mut crate::router::LastStmtInfo {
+        &mut self.session.state.prev_stmt
+    }
+    fn default_vars_mut(&mut self) -> Option<&mut tidb_sessionctx::variable::session::SessionVars> {
+        self.session.state.default_vars.as_deref_mut()
+    }
+    fn last_ok_mut(&mut self) -> &mut OkInfo {
+        &mut self.last_ok
+    }
+    fn last_was_new_stack_mut(&mut self) -> &mut bool {
+        &mut self.last_was_new_stack
+    }
+    fn router_mut(&mut self) -> Option<&mut crate::router::Router> {
+        self.session.router.as_deref_mut()
+    }
+    fn router_last_engine_is_new(&self) -> bool {
+        self.session
+            .router
+            .as_ref()
+            .is_some_and(|r| r.last_stmt().engine == Engine::New)
+    }
+}
+
 impl PocSessionCtx {
     /// Wraps an already-opened [`Session`].
     pub fn new(session: Session) -> Self {
@@ -1276,36 +1477,9 @@ impl PocSessionCtx {
                 let engine_is_new = router.last_stmt().engine == Engine::New;
                 (outcome, engine_is_new)
             };
-            match outcome {
-                StreamingOutcome::ResultSet(rs, guards) => {
-                    self.last_was_new_stack = true;
-                    self.last_ok = OkInfo::default();
-                    return Ok(Some(Box::new(StreamingNewStackResultSet {
-                        inner: rs,
-                        router_finished: false,
-                        _guards: guards,
-                    })));
-                }
-                StreamingOutcome::Ok => {
-                    self.last_was_new_stack = true;
-                    self.last_ok = OkInfo::default();
-                    return Ok(None);
-                }
-                StreamingOutcome::Error(err) => {
-                    self.last_was_new_stack = engine_is_new;
-                    self.last_ok = OkInfo::default();
-                    if !engine_is_new {
-                        self.record_poc_base_error(&err);
-                    }
-                    return Err(err);
-                }
-                StreamingOutcome::Poc(r) => {
-                    self.last_was_new_stack = false;
-                    match r {
-                        Ok(resp) => resp,
-                        Err(e) => return Err(self.record_poc_stmt_error(e, false)),
-                    }
-                }
+            match finish_streaming_outcome_adapter(self, outcome, engine_is_new)? {
+                StreamingAdapterAction::Return(rs) => return Ok(rs),
+                StreamingAdapterAction::PocResponse(resp) => resp,
             }
         } else {
             self.last_was_new_stack = false;
@@ -1325,49 +1499,11 @@ impl PocSessionCtx {
                 Err(e) => {
                     let already_pushed = self.session.state.stmt.stmt_type.is_none()
                         && matches!(e.code, 1064 | 1115 | 1273 | 1300);
-                    return Err(self.record_poc_stmt_error(e, already_pushed));
+                    return Err(record_poc_stmt_error_adapter(self, e, already_pushed));
                 }
             }
         };
         self.response_to_server_result(resp)
-    }
-
-    /// Appends a failed PoC statement's error warning to `PocState::warnings` (matching Go
-    /// `TiDBContext.ExecuteStmt` -> `stmtCtx.AppendError`, `#628`) and synchronizes
-    /// `@@warning_count` / `@@error_count` with the actual warning list.
-    fn record_poc_stmt_error(&mut self, err: SqlError, already_pushed_parse_err: bool) -> Error {
-        let base = sql_error_to_base(err);
-        if !already_pushed_parse_err {
-            self.session.state.warnings.push(SQLWarn {
-                level: tidb_base::contextutil::WarnLevelError.into(),
-                err: base.clone(),
-            });
-        }
-        self.sync_poc_warning_counts_after_error();
-        base
-    }
-
-    /// Appends a failed router-owned (`Engine::Poc`, e.g. `--new-stack=strict` `1235` or
-    /// admission refusal) `tidb_base::Error` to `PocState::warnings` and synchronizes counts.
-    fn record_poc_base_error(&mut self, err: &Error) {
-        self.session.state.warnings.push(SQLWarn {
-            level: tidb_base::contextutil::WarnLevelError.into(),
-            err: err.clone(),
-        });
-        self.sync_poc_warning_counts_after_error();
-    }
-
-    /// Refreshes `prev_stmt` and (when active) `Router::last_stmt` / new-stack `SessionVars`
-    /// warning and error counts from `PocState::warnings`, preserving count parity when warnings
-    /// preceded a failing statement (#628).
-    fn sync_poc_warning_counts_after_error(&mut self) {
-        let (warn_count, err_count) = poc_warning_and_error_counts(&self.session.state.warnings);
-        self.last_ok = OkInfo::default();
-        self.session.state.prev_stmt.warning_count = warn_count;
-        self.session.state.prev_stmt.error_count = err_count;
-        if let Some(router) = self.session.router.as_mut() {
-            router.sync_poc_error_counts(warn_count, err_count);
-        }
     }
 
     /// Borrows the active new-stack session variables or, when `--new-stack=off`, the PoC's
@@ -1422,42 +1558,15 @@ impl PocSessionCtx {
                 let engine_is_new = router.last_stmt().engine == Engine::New;
                 (outcome, engine_is_new)
             };
-            match outcome {
-                StreamingOutcome::ResultSet(rs, guards) => {
-                    self.last_was_new_stack = true;
-                    self.last_ok = OkInfo::default();
-                    return Ok(Some(Box::new(StreamingNewStackResultSet {
-                        inner: rs,
-                        router_finished: false,
-                        _guards: guards,
-                    })));
-                }
-                StreamingOutcome::Ok => {
-                    self.last_was_new_stack = true;
-                    self.last_ok = OkInfo::default();
-                    return Ok(None);
-                }
-                StreamingOutcome::Error(err) => {
-                    self.last_was_new_stack = engine_is_new;
-                    self.last_ok = OkInfo::default();
-                    if !engine_is_new {
-                        self.record_poc_base_error(&err);
-                    }
-                    return Err(err);
-                }
-                StreamingOutcome::Poc(r) => {
-                    self.last_was_new_stack = false;
-                    match r {
-                        Ok(resp) => resp,
-                        Err(e) => return Err(self.record_poc_stmt_error(e, false)),
-                    }
-                }
+            match finish_streaming_outcome_adapter(self, outcome, engine_is_new)? {
+                StreamingAdapterAction::Return(rs) => return Ok(rs),
+                StreamingAdapterAction::PocResponse(resp) => resp,
             }
         } else {
             self.last_was_new_stack = false;
             match self.session.execute_binary_ref(stmt_id, args).await {
                 Ok(resp) => resp,
-                Err(e) => return Err(self.record_poc_stmt_error(e, false)),
+                Err(e) => return Err(record_poc_stmt_error_adapter(self, e, false)),
             }
         };
         self.response_to_server_result(resp)
@@ -2022,23 +2131,17 @@ impl QueryCtx for PocSessionCtx {
                     self.last_was_new_stack = is_new;
                     return Err(sql_error_to_base(wrapped));
                 }
-                let wrapped = crate::router::log_and_wrap_parse_error(
-                    self.session.state.connection_id,
-                    self.session.session_alias(),
-                    self.session.redact_mode(),
+                let conn_id = self.session.state.connection_id;
+                let alias = self.session.session_alias().to_owned();
+                let redact = self.session.redact_mode().to_owned();
+                return Err(record_off_mode_parse_error_adapter(
+                    self,
+                    conn_id,
+                    &alias,
+                    &redact,
                     &sql_for_log,
                     sqle,
-                );
-                let err_warn = crate::router::parse_error_warn(&wrapped);
-                self.session.state.warnings.push(SQLWarn {
-                    level: tidb_base::contextutil::WarnLevelError.into(),
-                    err: err_warn,
-                });
-                self.session.state.prev_stmt = crate::router::LastStmtInfo::from_parse_error(
-                    &self.session.state.prev_stmt,
-                    true,
-                );
-                return Err(sql_error_to_base(wrapped));
+                ));
             }
         };
         let parse_dur = start.elapsed();
@@ -2336,19 +2439,7 @@ impl QueryCtx for PocSessionCtx {
         self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
 
         let res = self.session.prepare_bytes(stmt_id, sql).await;
-        self.last_was_new_stack = self
-            .session
-            .router
-            .as_ref()
-            .is_some_and(|r| r.last_stmt().engine == Engine::New);
-        let reset_last_ok = match &res {
-            Ok(_) => true,
-            Err(e) => !matches!(e.code, 8115 | 1064 | 1115 | 1273 | 1300),
-        };
-        if reset_last_ok {
-            self.last_ok = OkInfo::default();
-        }
-        let (info, raw_col_names) = res.map_err(sql_error_to_base)?;
+        let (info, raw_col_names) = finish_prepare_bytes_adapter(self, res)?;
         let new_id = self
             .session
             .router
@@ -2425,18 +2516,7 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn prepare_for_stmt_fetch(&mut self) {
-        self.session.state.warnings.clear();
-        self.session.state.prev_stmt.warning_count = 0;
-        self.session.state.prev_stmt.error_count = 0;
-        self.last_ok.warnings = 0;
-        if let Some(router) = self.session.router.as_mut() {
-            router.clear_warnings_for_stmt_fetch();
-        } else if let Some(vars) = self.session.state.default_vars.as_deref_mut() {
-            vars.start_time = tidb_base::gostd::time::now();
-            vars.stmt_ctx().set_warnings(Vec::new());
-            vars.sys_error_count = 0;
-            vars.sys_warning_count = 0;
-        }
+        prepare_for_stmt_fetch_adapter(self);
     }
 
     fn as_tidb_session(&self) -> Option<&tidb_session::Session> {
@@ -5138,6 +5218,7 @@ mod tests {
     /// `COM_STMT_EXECUTE` over real `ClientConn` wire packets.
     pub(super) struct ParityPoc {
         values: PocValues,
+        in_txn: bool,
         warnings: Vec<SQLWarn>,
         prev_stmt: crate::router::LastStmtInfo,
         stmts: HashMap<u32, tidb_sql::Statement>,
@@ -5154,6 +5235,7 @@ mod tests {
                     collation: "utf8mb4_bin".to_owned(),
                     results_charset: Some("utf8mb4".to_owned()),
                 },
+                in_txn: false,
                 warnings: Vec::new(),
                 prev_stmt: crate::router::LastStmtInfo::default(),
                 stmts: HashMap::new(),
@@ -5267,7 +5349,17 @@ mod tests {
             Some(1)
         }
         fn in_txn(&self) -> bool {
-            false
+            self.in_txn
+        }
+        fn txn_write_error(&mut self, stmt: &tidb_parser::ast::Stmt) -> Option<SqlError> {
+            if self.in_txn && tidb_sql::ir::writes_in_txn(stmt) {
+                Some(SqlError::new(
+                    1792,
+                    "Cannot execute statement in a READ ONLY transaction.",
+                ))
+            } else {
+                None
+            }
         }
         fn values(&self) -> PocValues {
             self.values.clone()
@@ -5441,6 +5533,34 @@ mod tests {
         last_parsed_sql_bytes: Option<Arc<[u8]>>,
     }
 
+    impl PocAdapterParts for ParityCtx {
+        fn warnings_mut(&mut self) -> &mut Vec<SQLWarn> {
+            &mut self.poc.warnings
+        }
+        fn prev_stmt_mut(&mut self) -> &mut crate::router::LastStmtInfo {
+            &mut self.poc.prev_stmt
+        }
+        fn default_vars_mut(
+            &mut self,
+        ) -> Option<&mut tidb_sessionctx::variable::session::SessionVars> {
+            Some(&mut self.poc.vars)
+        }
+        fn last_ok_mut(&mut self) -> &mut OkInfo {
+            &mut self.last_ok
+        }
+        fn last_was_new_stack_mut(&mut self) -> &mut bool {
+            &mut self.last_was_new_stack
+        }
+        fn router_mut(&mut self) -> Option<&mut crate::router::Router> {
+            self.router.as_mut()
+        }
+        fn router_last_engine_is_new(&self) -> bool {
+            self.router
+                .as_ref()
+                .is_some_and(|r| r.last_stmt().engine == Engine::New)
+        }
+    }
+
     impl ParityCtx {
         async fn new(mode: NewStackMode) -> Self {
             let poc = ParityPoc::new();
@@ -5498,34 +5618,6 @@ mod tests {
             }
         }
 
-        fn record_poc_stmt_error(&mut self, err: SqlError) -> Error {
-            let base = sql_error_to_base(err);
-            self.poc.warnings.push(SQLWarn {
-                level: WarnLevelError.into(),
-                err: base.clone(),
-            });
-            self.sync_poc_counts_after_error();
-            base
-        }
-
-        fn record_poc_base_error(&mut self, err: &Error) {
-            self.poc.warnings.push(SQLWarn {
-                level: WarnLevelError.into(),
-                err: err.clone(),
-            });
-            self.sync_poc_counts_after_error();
-        }
-
-        fn sync_poc_counts_after_error(&mut self) {
-            let (warn_count, err_count) = poc_warning_and_error_counts(&self.poc.warnings);
-            self.last_ok = OkInfo::default();
-            self.poc.prev_stmt.warning_count = warn_count;
-            self.poc.prev_stmt.error_count = err_count;
-            if let Some(router) = self.router.as_mut() {
-                router.sync_poc_error_counts(warn_count, err_count);
-            }
-        }
-
         fn response_to_server_result(
             &mut self,
             resp: Response,
@@ -5557,41 +5649,18 @@ mod tests {
                 None
             };
             let span_opt = source_bytes.or(owned_span.as_deref());
-            let resp = if let Some(router) = self.router.as_mut() {
-                let outcome = router
-                    .try_query_streaming(&mut self.poc, stmt, span_opt, Duration::ZERO)
-                    .await;
-                let engine_is_new = router.last_stmt().engine == Engine::New;
-                match outcome {
-                    StreamingOutcome::ResultSet(rs, guards) => {
-                        self.last_was_new_stack = true;
-                        self.last_ok = OkInfo::default();
-                        return Ok(Some(Box::new(StreamingNewStackResultSet {
-                            inner: rs,
-                            router_finished: false,
-                            _guards: guards,
-                        })));
-                    }
-                    StreamingOutcome::Ok => {
-                        self.last_was_new_stack = true;
-                        self.last_ok = OkInfo::default();
-                        return Ok(None);
-                    }
-                    StreamingOutcome::Error(err) => {
-                        self.last_was_new_stack = engine_is_new;
-                        self.last_ok = OkInfo::default();
-                        if !engine_is_new {
-                            self.record_poc_base_error(&err);
-                        }
-                        return Err(err);
-                    }
-                    StreamingOutcome::Poc(r) => {
-                        self.last_was_new_stack = false;
-                        match r {
-                            Ok(resp) => resp,
-                            Err(e) => return Err(self.record_poc_stmt_error(e)),
-                        }
-                    }
+            let resp = if self.router.is_some() {
+                let (outcome, engine_is_new) = {
+                    let router = self.router.as_mut().expect("checked router.is_some()");
+                    let outcome = router
+                        .try_query_streaming(&mut self.poc, stmt, span_opt, Duration::ZERO)
+                        .await;
+                    let engine_is_new = router.last_stmt().engine == Engine::New;
+                    (outcome, engine_is_new)
+                };
+                match finish_streaming_outcome_adapter(self, outcome, engine_is_new)? {
+                    StreamingAdapterAction::Return(rs) => return Ok(rs),
+                    StreamingAdapterAction::PocResponse(resp) => resp,
                 }
             } else {
                 self.last_was_new_stack = false;
@@ -5628,7 +5697,7 @@ mod tests {
                             &Err(e.clone()),
                             false,
                         );
-                        return Err(self.record_poc_stmt_error(e));
+                        return Err(record_poc_stmt_error_adapter(self, e, false));
                     }
                 };
                 let is_show_warnings =
@@ -5642,7 +5711,7 @@ mod tests {
                 };
                 match r {
                     Ok(resp) => resp,
-                    Err(e) => return Err(self.record_poc_stmt_error(e)),
+                    Err(e) => return Err(record_poc_stmt_error_adapter(self, e, false)),
                 }
             };
             self.response_to_server_result(resp)
@@ -5653,41 +5722,18 @@ mod tests {
             stmt_id: u32,
             args: &[BinaryParam],
         ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
-            let resp = if let Some(router) = self.router.as_mut() {
-                let outcome = router
-                    .try_execute_prepared_streaming(&mut self.poc, stmt_id, args)
-                    .await;
-                let engine_is_new = router.last_stmt().engine == Engine::New;
-                match outcome {
-                    StreamingOutcome::ResultSet(rs, guards) => {
-                        self.last_was_new_stack = true;
-                        self.last_ok = OkInfo::default();
-                        return Ok(Some(Box::new(StreamingNewStackResultSet {
-                            inner: rs,
-                            router_finished: false,
-                            _guards: guards,
-                        })));
-                    }
-                    StreamingOutcome::Ok => {
-                        self.last_was_new_stack = true;
-                        self.last_ok = OkInfo::default();
-                        return Ok(None);
-                    }
-                    StreamingOutcome::Error(err) => {
-                        self.last_was_new_stack = engine_is_new;
-                        self.last_ok = OkInfo::default();
-                        if !engine_is_new {
-                            self.record_poc_base_error(&err);
-                        }
-                        return Err(err);
-                    }
-                    StreamingOutcome::Poc(r) => {
-                        self.last_was_new_stack = false;
-                        match r {
-                            Ok(resp) => resp,
-                            Err(e) => return Err(self.record_poc_stmt_error(e)),
-                        }
-                    }
+            let resp = if self.router.is_some() {
+                let (outcome, engine_is_new) = {
+                    let router = self.router.as_mut().expect("checked router.is_some()");
+                    let outcome = router
+                        .try_execute_prepared_streaming(&mut self.poc, stmt_id, args)
+                        .await;
+                    let engine_is_new = router.last_stmt().engine == Engine::New;
+                    (outcome, engine_is_new)
+                };
+                match finish_streaming_outcome_adapter(self, outcome, engine_is_new)? {
+                    StreamingAdapterAction::Return(rs) => return Ok(rs),
+                    StreamingAdapterAction::PocResponse(resp) => resp,
                 }
             } else {
                 self.last_was_new_stack = false;
@@ -5696,7 +5742,7 @@ mod tests {
                     crate::router::LastStmtInfo::from_poc_stmt(&self.poc.prev_stmt, &r, true);
                 match r {
                     Ok(resp) => resp,
-                    Err(e) => return Err(self.record_poc_stmt_error(e)),
+                    Err(e) => return Err(record_poc_stmt_error_adapter(self, e, false)),
                 }
             };
             self.response_to_server_result(resp)
@@ -5804,16 +5850,14 @@ mod tests {
                         self.last_was_new_stack = router.last_stmt().engine == Engine::New;
                         return Err(sql_error_to_base(wrapped));
                     }
-                    let wrapped =
-                        crate::router::log_and_wrap_parse_error(628, "", "OFF", &sql_for_log, sqle);
-                    let err_warn = crate::router::parse_error_warn(&wrapped);
-                    self.poc.warnings.push(SQLWarn {
-                        level: WarnLevelError.into(),
-                        err: err_warn,
-                    });
-                    self.poc.prev_stmt =
-                        crate::router::LastStmtInfo::from_parse_error(&self.poc.prev_stmt, true);
-                    return Err(sql_error_to_base(wrapped));
+                    return Err(record_off_mode_parse_error_adapter(
+                        self,
+                        628,
+                        "",
+                        "OFF",
+                        &sql_for_log,
+                        sqle,
+                    ));
                 }
             };
             let is_exact_single = out.stmts.len() == 1
@@ -5907,18 +5951,7 @@ mod tests {
                     Err(e) => Err(e),
                 }
             };
-            self.last_was_new_stack = self
-                .router
-                .as_ref()
-                .is_some_and(|r| r.last_stmt().engine == Engine::New);
-            let reset_last_ok = match &res {
-                Ok(_) => true,
-                Err(e) => !matches!(e.code, 8115 | 1064 | 1115 | 1273 | 1300),
-            };
-            if reset_last_ok {
-                self.last_ok = OkInfo::default();
-            }
-            let (info, _raw) = res.map_err(sql_error_to_base)?;
+            let (info, _raw) = finish_prepare_bytes_adapter(self, res)?;
             let new_id = self
                 .router
                 .as_ref()
@@ -5955,13 +5988,7 @@ mod tests {
         }
         fn set_status_flag(&mut self, _: u16, _: bool) {}
         fn prepare_for_stmt_fetch(&mut self) {
-            self.poc.warnings.clear();
-            self.poc.prev_stmt.warning_count = 0;
-            self.poc.prev_stmt.error_count = 0;
-            self.last_ok.warnings = 0;
-            if let Some(router) = self.router.as_mut() {
-                router.clear_warnings_for_stmt_fetch();
-            }
+            prepare_for_stmt_fetch_adapter(self);
         }
         fn as_tidb_session(&self) -> Option<&tidb_session::Session> {
             self.router.as_ref().map(|r| r.new_stack().session())
@@ -6714,6 +6741,186 @@ mod tests {
                     parity_counts(&mut cc, &mut client).await,
                     ("1".to_owned(), "1".to_owned())
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn poc_adapter_already_pushed_parse_err_and_off_default_vars_fetch_clear() {
+        let mut ctx = ParityCtx::new(NewStackMode::Off).await;
+        // Simulate `--new-stack=off` where `lower_and_run_parsed_bytes` already preserved a prior
+        // 1365 warning and appended a 1064 parse error before returning `Err(1064)`.
+        ctx.poc.warnings = vec![
+            SQLWarn {
+                level: WarnLevelWarning.into(),
+                err: tidb_base::terror::ClassExpression
+                    .synthesize(1365, "Division by 0".to_owned()),
+            },
+            SQLWarn {
+                level: WarnLevelError.into(),
+                err: tidb_base::terror::ClassParser.synthesize(1064, "syntax error".to_owned()),
+            },
+        ];
+        let base =
+            record_poc_stmt_error_adapter(&mut ctx, SqlError::new(1064, "syntax error"), true);
+        assert_eq!(tidb_base::terror::to_sql_error(&base).code, 1064);
+        assert_eq!(
+            ctx.poc.warnings.len(),
+            2,
+            "already_pushed_parse_err=true must not double-append 1064"
+        );
+        assert_eq!(ctx.poc.prev_stmt.warning_count, 2);
+        assert_eq!(ctx.poc.prev_stmt.error_count, 1);
+
+        // Seed `default_vars` warnings/counts in `--new-stack=off` and confirm
+        // `prepare_for_stmt_fetch_adapter` clears both `poc.warnings` and `default_vars`.
+        ctx.poc
+            .vars
+            .stmt_ctx()
+            .set_warnings(ctx.poc.warnings.clone());
+        ctx.poc.vars.sys_warning_count = 2;
+        ctx.poc.vars.sys_error_count = 1;
+        ctx.last_ok.warnings = 2;
+        prepare_for_stmt_fetch_adapter(&mut ctx);
+        assert!(ctx.poc.warnings.is_empty());
+        assert_eq!(ctx.poc.prev_stmt.warning_count, 0);
+        assert_eq!(ctx.poc.prev_stmt.error_count, 0);
+        assert_eq!(ctx.last_ok.warnings, 0);
+        assert!(ctx.poc.vars.stmt_ctx().get_warnings().is_empty());
+        assert_eq!(ctx.poc.vars.sys_warning_count, 0);
+        assert_eq!(ctx.poc.vars.sys_error_count, 0);
+    }
+
+    #[tokio::test]
+    async fn router_prepare_early_reject_and_buffered_query_error_parity() {
+        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+            let (mut cc, mut client) = new_parity_conn(mode).await;
+
+            // 1. MUST-2: `BEGIN; USE no_such_db; COM_STMT_PREPARE "INSERT INTO test.t VALUES (1)"`
+            //    rejects with 1792 in Router::prepare_inner_bytes -> SHOW WARNINGS == [] and
+            //    @@warning_count, @@error_count == (0, 0) (not stale (1, 1) from USE).
+            {
+                let pctx = cc
+                    .get_ctx_mut()
+                    .unwrap()
+                    .as_any_mut()
+                    .downcast_mut::<ParityCtx>()
+                    .unwrap();
+                pctx.poc.in_txn = true;
+            }
+            assert_eq!(
+                parity_query(&mut cc, &mut client, "USE no_such_db_in_txn_684").await,
+                Err((
+                    1049,
+                    "42000".to_owned(),
+                    "Unknown database 'no_such_db_in_txn_684'".to_owned(),
+                ))
+            );
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("1".to_owned(), "1".to_owned())
+            );
+            let prep_err = parity_prepare(&mut cc, &mut client, b"INSERT INTO test.t VALUES (1)")
+                .await
+                .unwrap_err();
+            assert_eq!(prep_err.0, 1792);
+            assert!(
+                parity_show_warnings(&mut cc, &mut client).await.is_empty(),
+                "mode={mode:?} early 1792 PREPARE reject must clear SHOW WARNINGS"
+            );
+            assert!(parity_show_errors(&mut cc, &mut client).await.is_empty());
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("0".to_owned(), "0".to_owned()),
+                "mode={mode:?} early 1792 PREPARE reject must clear @@warning_count/@@error_count"
+            );
+
+            // 2. MUST-2: prior new-stack `SELECT 1/0` ([1365], (1, 0)) -> admission refusal on
+            //    COM_STMT_PREPARE switches warning ownership off Engine::New and clears counts
+            //    to [] / (0, 0).
+            {
+                let pctx = cc
+                    .get_ctx_mut()
+                    .unwrap()
+                    .as_any_mut()
+                    .downcast_mut::<ParityCtx>()
+                    .unwrap();
+                pctx.poc.in_txn = false;
+            }
+            let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
+                .await
+                .unwrap();
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("1".to_owned(), "0".to_owned())
+            );
+            let guard = Arc::new(tidb_domain::UpgradeGuard::new());
+            let _ = guard.trigger_diff_refusal(999, 2);
+            {
+                let pctx = cc
+                    .get_ctx_mut()
+                    .unwrap()
+                    .as_any_mut()
+                    .downcast_mut::<ParityCtx>()
+                    .unwrap();
+                pctx.router
+                    .as_mut()
+                    .unwrap()
+                    .set_upgrade_guard(Some(Arc::clone(&guard)));
+            }
+            let admit_err = parity_prepare(&mut cc, &mut client, b"SELECT 1")
+                .await
+                .unwrap_err();
+            assert_eq!(admit_err.0, 1105);
+            guard.clear_diff_refusal();
+            {
+                let pctx = cc
+                    .get_ctx()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<ParityCtx>()
+                    .unwrap();
+                assert!(
+                    !pctx.last_was_new_stack,
+                    "mode={mode:?} admission refusal on PREPARE must switch off Engine::New"
+                );
+            }
+            assert!(
+                parity_show_warnings(&mut cc, &mut client).await.is_empty(),
+                "mode={mode:?} admission refusal on PREPARE must clear SHOW WARNINGS"
+            );
+            assert_eq!(
+                parity_counts(&mut cc, &mut client).await,
+                ("0".to_owned(), "0".to_owned()),
+                "mode={mode:?} admission refusal on PREPARE must clear counts"
+            );
+
+            // 3. SHOULD-1: buffered `Router::query` (`NewSession::execute`) failing with 1146
+            //    appends the error to `StmtCtx` and updates `router.last_stmt()` to (1, 1).
+            {
+                let pctx = cc
+                    .get_ctx_mut()
+                    .unwrap()
+                    .as_any_mut()
+                    .downcast_mut::<ParityCtx>()
+                    .unwrap();
+                let router = pctx.router.as_mut().unwrap();
+                let err = router
+                    .query(&mut pctx.poc, "SELECT * FROM test.no_such_table_628")
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code, 1146);
+                let sc_warns = router
+                    .new_stack()
+                    .session()
+                    .vars()
+                    .stmt_ctx()
+                    .get_warnings();
+                assert_eq!(sc_warns.len(), 1);
+                assert_eq!(sc_warns[0].level, WarnLevelError);
+                assert_eq!(tidb_base::terror::to_sql_error(&sc_warns[0].err).code, 1146);
+                assert_eq!(router.last_stmt().warning_count, 1);
+                assert_eq!(router.last_stmt().error_count, 1);
             }
         }
     }
