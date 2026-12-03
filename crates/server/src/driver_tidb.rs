@@ -423,10 +423,16 @@ impl TiDBStatement {
                 "TiDBStatement requires a QueryCtx backed by tidb_session::Session",
             )
         })?;
-        let Some(tidb_record_set) = se
-            .execute_prepared_stmt_binary(self.core.id(), args)
-            .await?
-        else {
+        let tidb_record_set = match se.execute_prepared_stmt_binary(self.core.id(), args).await {
+            Ok(rs) => rs,
+            Err(err) => {
+                if tidb_base::blocked::blocked_by(&err).is_none() {
+                    se.vars().stmt_ctx().append_error(err.clone());
+                }
+                return Err(err);
+            }
+        };
+        let Some(tidb_record_set) = tidb_record_set else {
             return Ok(None);
         };
         Ok(Some(Box::new(crate::resultset::ResultSet::new(
@@ -1704,8 +1710,17 @@ impl QueryCtx for TiDBContext {
     fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
         let opts = self.session.vars_mut().parse_options(true);
         let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
-        let out = tidb_parser::parse_bytes(sql, &opts)
-            .map_err(|e| tidb_parser::format_parse_error_bytes(sql, &e))?;
+        let out = match tidb_parser::parse_bytes(sql, &opts) {
+            Ok(out) => out,
+            Err(e) => {
+                let err = tidb_parser::format_parse_error_bytes(sql, &e);
+                let vars = self.session.vars();
+                if !vars.in_restricted_sql {
+                    vars.stmt_ctx().append_error(err.clone());
+                }
+                return Err(err);
+            }
+        };
         let warns = out
             .warnings
             .iter()
