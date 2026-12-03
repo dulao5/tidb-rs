@@ -43,6 +43,7 @@ use crate::proxy_protocol::{
     LazyProxyProtocolReader, ProxyAddrSlot, ProxyProtocolPolicy, is_proxy_protocol_io_error,
 };
 use crate::session_mgr::{ConnControl, ServerSessionManager, SysProcTracker};
+use crate::shadow::{ShadowCompareHandler, ShadowExecConfig};
 use crate::tls::{AUTO_TLS_ROTATION_INTERVAL, TlsServerConfig, load_tls_certificates};
 use crate::user_connections::UserResourceLimits;
 
@@ -313,6 +314,10 @@ pub struct Server {
     /// Watch channel signaling when `Run()` has bound listeners and marked `health = true`.
     ready_tx: watch::Sender<bool>,
     ready_rx: watch::Receiver<bool>,
+    /// Opt-in configuration for `COM_SHADOW_EXEC (0xf8)` (disabled by default).
+    shadow_exec_config: RwLock<ShadowExecConfig>,
+    /// Optional shadow-execution comparator/observer hook invoked on `COM_SHADOW_EXEC`.
+    shadow_compare_handler: ArcSwapOption<Arc<dyn ShadowCompareHandler>>,
 }
 
 impl Server {
@@ -374,6 +379,8 @@ impl Server {
             bg_tasks: tokio::sync::Mutex::new(Vec::new()),
             ready_tx,
             ready_rx,
+            shadow_exec_config: RwLock::new(ShadowExecConfig::default()),
+            shadow_compare_handler: ArcSwapOption::empty(),
         });
 
         set_txn_scope();
@@ -560,7 +567,36 @@ impl Server {
             bg_tasks: tokio::sync::Mutex::new(Vec::new()),
             ready_tx,
             ready_rx,
+            shadow_exec_config: RwLock::new(ShadowExecConfig::default()),
+            shadow_compare_handler: ArcSwapOption::empty(),
         })
+    }
+
+    /// Configures opt-in `COM_SHADOW_EXEC (0xf8)` handling on this [`Server`].
+    // glue: shadow-exec server configuration setter
+    pub fn set_shadow_exec_config(&self, cfg: ShadowExecConfig) {
+        *self.shadow_exec_config.write() = cfg;
+    }
+
+    /// Returns the active [`ShadowExecConfig`] for this [`Server`].
+    // glue: shadow-exec server configuration accessor
+    pub fn shadow_exec_config(&self) -> ShadowExecConfig {
+        self.shadow_exec_config.read().clone()
+    }
+
+    /// Registers or clears the [`ShadowCompareHandler`] invoked for `COM_SHADOW_EXEC`.
+    // glue: shadow comparator hook setter
+    pub fn set_shadow_compare_handler(&self, handler: Option<Arc<dyn ShadowCompareHandler>>) {
+        self.shadow_compare_handler.store(handler.map(Arc::new));
+    }
+
+    /// Returns the registered [`ShadowCompareHandler`], if any.
+    // glue: shadow comparator hook accessor
+    pub fn shadow_compare_handler(&self) -> Option<Arc<dyn ShadowCompareHandler>> {
+        self.shadow_compare_handler
+            .load()
+            .as_deref()
+            .map(Arc::clone)
     }
 
     /// Returns the immutable TiDB [`Config`] snapshot bound to this [`Server`].

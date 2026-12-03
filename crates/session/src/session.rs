@@ -137,6 +137,10 @@ pub struct SessCtx {
     readonly_user_vars: Option<std::collections::HashSet<String>>,
     /// `currentPlan`.
     pub(crate) current_plan: Option<Plan>,
+    /// Immutable snapshot of the most recently compiled physical plan, preserved across
+    /// binary `COM_STMT_EXECUTE` where `current_plan` is cleared for `SHOW PROCESSLIST`
+    /// performance (used by shadow-read plan-aware classification).
+    pub(crate) last_executed_plan: Option<Plan>,
     /// `SetProcessInfo` (spec §1.2).
     pub(crate) process: Option<ProcessArgs>,
     /// `sessionVars.StartTime`.
@@ -2092,6 +2096,7 @@ impl Session {
                     txn_end: false,
                     readonly_user_vars: None,
                     current_plan: None,
+                    last_executed_plan: None,
                     process: None,
                     start_time: None,
                     common_global_loaded: false,
@@ -2143,6 +2148,7 @@ impl Session {
     /// session (N11 §4.4).
     // glue: external read-TS session API (no Go counterpart)
     pub fn set_external_read_config(&mut self, config: ExternalReadConfig) {
+        self.core.sctx.last_executed_plan = None;
         self.core.sctx.external_read.set_config(config);
     }
 
@@ -2164,6 +2170,21 @@ impl Session {
     // glue: external read-TS session API (no Go counterpart)
     pub fn last_external_read_report(&self) -> Option<ExternalReadReport> {
         self.core.sctx.external_read.last_report
+    }
+
+    /// Returns the immutable [`Plan`] (`PhysicalPlanRef`) compiled for the most recent
+    /// statement execution, including binary `COM_STMT_EXECUTE` (where `current_plan` is
+    /// cleared for `SHOW PROCESSLIST`). Returns `None` if compilation did not complete.
+    // glue: immutable last-executed physical plan accessor (no Go counterpart)
+    pub fn last_executed_plan(&self) -> Option<&Plan> {
+        self.core.sctx.last_executed_plan.as_ref()
+    }
+
+    /// Takes the immutable [`Plan`] (`PhysicalPlanRef`) compiled for the most recent
+    /// statement execution, clearing the stored handle.
+    // glue: immutable last-executed physical plan taker (no Go counterpart)
+    pub fn take_last_executed_plan(&mut self) -> Option<Plan> {
+        self.core.sctx.last_executed_plan.take()
     }
 
     /// The connection's dialect (ADR 0010 §4.4).
@@ -2559,6 +2580,7 @@ impl Session {
         client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<Option<ExecStmtResult>, Error> {
         self.core.sctx.external_read.begin_stmt();
+        self.core.sctx.last_executed_plan = None;
         let res = self
             .execute_stmt_with_raw_span_inner(stmt_node, text, raw_span_bytes, client_enc)
             .await;
@@ -2871,6 +2893,10 @@ impl Session {
             .map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.core.sctx.vars.duration_compile = dur_compile.as_nanos() as i64;
         // SessionExecuteCompileDuration{Internal,General}.Observe: D14.1.
+        self.core.sctx.last_executed_plan = stmt
+            .plan
+            .clone()
+            .or_else(|| stmt.execute_plan.as_ref().and_then(|e| e.plan.clone()));
         self.core.sctx.current_plan = stmt.plan.clone();
         if let Some(ast::Stmt::Execute(exec_stmt)) = stmt.stmt_node.as_deref()
             && exec_stmt.name.is_empty()
@@ -3224,6 +3250,7 @@ impl Session {
         binary_args: Arc<dyn Any + Send + Sync>,
     ) -> Result<Option<ExecStmtResult>, Error> {
         self.core.sctx.external_read.begin_stmt();
+        self.core.sctx.last_executed_plan = None;
         let Ok(prep_stmt) = self.core.sctx.vars.get_prepared_stmt_by_id(stmt_id) else {
             tidb_base::log_error!("prepared statement not found", "stmtID" => u64::from(stmt_id));
             let err = ErrStmtNotFound.clone();

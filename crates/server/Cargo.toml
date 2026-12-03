@@ -49,6 +49,7 @@ nix = { version = "0.29", default-features = false, features = ["hostname", "use
 parking_lot = "0.12"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "ring", "std", "tls12"] }
+sha2 = "0.10"
 socket2 = "0.6"
 time = "0.3"
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
