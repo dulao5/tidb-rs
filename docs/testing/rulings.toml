@@ -687,3 +687,43 @@ rationale = "Owner decision (2026-12-01, #628 Option A, citing #631): keep clean
 approver = "zhigang-du"
 approved = "2026-12-01"
 reopen = "Upstream changes clientConn.writeError to emit *mysql.SQLError(1243) directly without wrapping in 1105 (divergence disappears), or owner overrides this ruling."
+
+# ---- Go SessionPlanCache mutating PhysicalTableScan.Ranges on empty range (#665) ----
+
+[[ruling]]
+id = "R48"
+name = "session-plan-cache-empty-range-corrupts-table-scan-ranges"
+class = "divergence"
+plane = "warnings"
+layer = "workload"
+unit = '^(prepared_range|prepared_pk_only|simple_range|sum_range|order_range|distinct_range)$'
+stmt = '^SELECT (?:c|id|SUM\(k\)|DISTINCT c) FROM sbtest[0-9]+ WHERE id BETWEEN \? AND \?(?: ORDER BY c)?$'
+detail = '^warnings: count A=1 B=0; warnings: first differing row #0: A="Warning", "1105", "skip plan-cache: plan rebuild failed, rebuild to get an unsafe range" B=\(none\)$'
+example = "tools/ab/workloads/prepared.sql:20"
+test = "crates/session/src/tests/sbtest_results.rs::ranges_run_on_new_stack_with_exact_rows_and_column_metadata"
+source = "Owner ruling 2026-12-03 in Raft (recorded in #665 comment https://github.com/dulao5/tidb-rs/issues/665#issuecomment-7371781552); specs/exceptions/A3-plan-cache/spec.md §4; docs/compatibility.md Plan cache; #665, R14"
+evidence = "In Go TiDB v8.5.8, buildRangeForTableScan (pkg/planner/core/plan_cache_rebuild.go:371-383) passes the old ts.Ranges instead of the newly built ranges to isSafeRange and then assigns ts.Ranges = ranges. Under Go's default tidb_enable_instance_plan_cache = OFF (SessionPlanCache, no clone on hit), an EXECUTE with an empty range (lo > hi) mutates the cached PhysicalTableScan.Ranges in place to [], so the next non-empty EXECUTE fails isSafeRange (len == 0) and emits a spurious Warning 1105 'skip plan-cache: plan rebuild failed, rebuild to get an unsafe range' before re-optimizing. With tidb_enable_instance_plan_cache = ON in Go (CloneForPlanCache) and in tidb-rs under immutable Arc<PhysicalPlan> instance plan cache (exception A3, ruling R14), the cached plan is never mutated, rebuild succeeds cleanly, and 0 warnings are emitted while rows and metadata match."
+rationale = "Constitution Article 1 item 2 and Article 9.1 (owner ruling 2026-12-03, go-bug-fixed): Go's SessionPlanCache in-place mutation bug emits a spurious rebuild-failed warning when tidb_enable_instance_plan_cache = OFF, whereas tidb-rs (like Go with instance plan cache ON) keeps cached plans immutable."
+approver = "zhigang-du"
+approved = "2026-12-03"
+reopen = "Upstream fixes buildRangeForTableScan / SessionPlanCache range mutation or ab runs Go with tidb_enable_instance_plan_cache = ON (divergence disappears), or owner overrides this ruling."
+
+# ---- Go DumpBinaryRow panic on prepared SELECT ? FROM DUAL ORDER BY RAND() after string->int (#666) ----
+
+[[ruling]]
+id = "R49"
+name = "ps-result-columns-per-execute-shape"
+class = "divergence"
+plane = "shape"
+layer = "workload"
+unit = '^prepared_type_change$'
+stmt = '^SELECT \? FROM DUAL ORDER BY RAND\(\)$'
+detail = '^(?:(?:(?:B execute vs its prepare: |prepare: )?col\[0\]\.(?:type|length|decimals|flags|charset): [^;]*); )*A error 1105 \(runtime error: index out of range \[0\] with length 0\) vs B result set \(1 cols, 1 rows\)$'
+example = "tools/ab/workloads/prepared_type_change.sql:50"
+test = "crates/session/src/tests/sbtest_results.rs::prepared_unsigned_parameter_selected_as_a_column"
+source = "Owner ruling 2026-12-03 in Raft (recorded in #666 comment https://github.com/dulao5/tidb-rs/issues/666#issuecomment-7371781929) extending 2026-11-25 #367 ruling (R19, R20); docs/compatibility.md Deliberate deviations; #666, #367"
+evidence = "In Go TiDB v8.5.8, tidbResultSet.Columns (pkg/server/internal/resultset/resultset.go:108-131) caches the first COM_STMT_EXECUTE's result column definitions on the prepared statement and reuses them on subsequent EXECUTEs. On SELECT ? FROM DUAL ORDER BY RAND(), executing 'x' (MYSQL_TYPE_VAR_STRING) caches TypeVarString in columns[0]; executing 7 (MYSQL_TYPE_LONGLONG) next runs SortExec over TableDual producing a fixed-width integer chunk.Column (offsets length 0), and column.DumpBinaryRow (pkg/server/internal/column/column.go:260-263 -> row.GetBytes(0)) panics with ERROR 1105 'runtime error: index out of range [0] with length 0'. In tidb-rs, each EXECUTE derives result column definitions from its own result fields (LONGLONG for 7) and returns the 1-row result set (7) cleanly, matching Go on a fresh prepared statement and MySQL 8.0.22+."
+rationale = "Constitution Article 1 item 2, Article 9.1, and Article 9.3 (owner ruling 2026-12-03 extending #367 / R19 / R20, go-bug-fixed): Go's stale ColumnInfos cache causes a server panic (1105) when parameter type changes from string to integer over SortExec; tidb-rs returns the right result without panicking."
+approver = "zhigang-du"
+approved = "2026-12-03"
+reopen = "Baseline upgrades to a Go version that no longer caches stale EXECUTE ColumnInfos (divergence disappears), or owner overrides #367 / #666."

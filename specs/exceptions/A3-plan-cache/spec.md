@@ -311,7 +311,7 @@ Go 中每次命中都得到私有克隆，克隆带着放入时的代价值；�
 3. 限额立即生效（决定 5）。
 4. `last_used` 1ms 内的写节流（决定 7）：同一毫秒内被访问的条目在淘汰阈值上并列。
 5. key 无串接歧义（决定 9）：仅在用户名 / 主机名 / 库名恰好能拼接成相同字符串时，Go 共享而 Rust 不共享（`last_plan_from_cache` 不同）。Go 缺陷的修正，#308，台账 R16，写进 `docs/compatibility.md`。
-6. 默认值与会话级缓存不存在带来的差异：见决定 1、2、3，属**特性例外**，用户可见，台账 R14，写进 `docs/compatibility.md`。
+6. 默认值与会话级缓存不存在带来的差异：见决定 1、2、3，属**特性例外**，用户可见，台账 R14，写进 `docs/compatibility.md`。附带可观察效果（#665，台账 R48，负责人 2026-12-03 裁定）：Go v8.5.8 默认 `tidb_enable_instance_plan_cache = OFF`（会话级缓存，命中不克隆）时，`buildRangeForTableScan`（`plan_cache_rebuild.go:371-383`）在空范围 `EXECUTE`（如 `BETWEEN 20 AND 10`）上把缓存中 `PhysicalTableScan.Ranges` 原地改成 `[]`，导致下一次非空范围 `EXECUTE` 因 `isSafeRange` 看到 `len == 0` 而误发 `Warning 1105 skip plan-cache: plan rebuild failed, rebuild to get an unsafe range` 并重新优化；tidb-rs 与打开实例级缓存的 Go（`CloneForPlanCache`）一样保持缓存计划不可变，空范围后重建成功、不发该 warning。
 7. `ADMIN FLUSH INSTANCE PLAN_CACHE` 清空实例级缓存（决定 8）：Go v8.5.8 不清空（flush 后仍 `last_plan_from_cache = 1`，#307 有复现）。按宪章第一条 2（2026-11-21 确认）作为 Go 缺陷修正，台账 R15，写进 `docs/compatibility.md`。
 
 ## 5. 验收

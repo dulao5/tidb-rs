@@ -122,6 +122,35 @@ class SchemaTest(unittest.TestCase):
             p = problems(BASE + MATCHED.replace("executor/foo:2", "executor/gone:2"), d)
             self.assertTrue(any("no such file" in x for x in p), p)
 
+    def test_workload_example_uses_ab_template_and_default_first_word(self):
+        with tempfile.TemporaryDirectory() as d:
+            sql_path = os.path.join(d, "sample.sql")
+            with open(sql_path, "w") as f:
+                f.write("-- ab:template custom_range\nSELECT c FROM t WHERE id = ?;\n-- ab:template\nSELECT 1;\n")
+            rel = os.path.relpath(sql_path, cr.ROOT)
+            good_tmpl = f"""
+[[ruling]]
+id = "R10"
+name = "workload-template"
+class = "divergence"
+plane = "warnings"
+layer = "workload"
+unit = '^custom_range$'
+stmt = '^SELECT c FROM t WHERE id = \\?$'
+example = "{rel}:2"
+source = "s"
+evidence = "e"
+rationale = "r"
+approver = "zhigang-du"
+approved = "2026-12-03"
+reopen = "o"
+"""
+            self.assertEqual(problems(BASE + good_tmpl), [])
+            bad_tmpl = good_tmpl.replace("'^custom_range$'", "'^sample$'")
+            self.assertTrue(any("does not match its example's unit 'custom_range'" in x for x in problems(BASE + bad_tmpl)))
+            reset_tmpl = good_tmpl.replace('^custom_range$', '^select$').replace('^SELECT c FROM t WHERE id = \\?$', '^SELECT 1$').replace(f"{rel}:2", f"{rel}:4")
+            self.assertEqual(problems(BASE + reset_tmpl), [])
+
 
 class AuditTest(unittest.TestCase):
     def doc(self, body=MATCHED):
