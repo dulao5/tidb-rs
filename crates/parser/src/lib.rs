@@ -360,10 +360,15 @@ const _: () = {
 pub enum ParseError {
     /// The lexer could not tokenize the input (unterminated string/comment, stray byte, ...).
     Lex {
-        /// Byte offset of the error.
+        /// Start byte offset of the failing token (Go `lastScanOffset`, for `near "..."`).
+        start: usize,
+        /// End byte offset where lexing stopped (Go `r.pos()`, for `line`/`column`).
         pos: usize,
         /// Description.
         msg: String,
+        /// True for unterminated `/* ...` block comments, which Go formats as
+        /// `near '<up to 80 bytes>' at line <line>` via `mysql.ErrParse`.
+        is_unterminated_comment: bool,
     },
     /// No grammar action for a token.
     Syntax {
@@ -383,7 +388,7 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParseError::Lex { pos, msg } => write!(f, "lexer error at byte {pos}: {msg}"),
+            ParseError::Lex { pos, msg, .. } => write!(f, "lexer error at byte {pos}: {msg}"),
             ParseError::Syntax { pos, near, .. } if near.is_empty() => {
                 write!(f, "syntax error at byte {pos}: unexpected end of input")
             }
@@ -481,8 +486,10 @@ impl Parser {
                             }
                             Some(lexer::TokenValue::LexError(le)) => {
                                 return Err(ParseError::Lex {
+                                    start: le.start,
                                     pos: le.pos,
                                     msg: le.msg.clone(),
+                                    is_unterminated_comment: le.is_unterminated_comment,
                                 });
                             }
                             _ => {}
@@ -537,6 +544,31 @@ pub fn parse_bytes(sql: &[u8], opts: &ParseOptions) -> Result<ParseOutput, Parse
 // go-part: pkg/parser/lexer.go Scanner.Errorf L1
 pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec<u8>) {
     const MAX_NEAR_BYTES: usize = 2048;
+    const MAX_COMMENT_NEAR_BYTES: usize = 80;
+    if let ParseError::Lex {
+        start,
+        pos,
+        is_unterminated_comment: true,
+        ..
+    } = err
+    {
+        let col_pos = (*pos).min(sql.len());
+        let mut line = 1usize;
+        for &b in &sql[..col_pos] {
+            if b == b'\n' {
+                line += 1;
+            }
+        }
+        let rest = sql.get((*start).min(sql.len())..).unwrap_or(&[]);
+        let near = &rest[..rest.len().min(MAX_COMMENT_NEAR_BYTES)];
+        let prefix = b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '";
+        let suffix = format!("' at line {line}");
+        let mut msg = Vec::with_capacity(prefix.len() + near.len() + suffix.len());
+        msg.extend_from_slice(prefix);
+        msg.extend_from_slice(near);
+        msg.extend_from_slice(suffix.as_bytes());
+        return (tidb_base::errno::ErrParse, msg);
+    }
     let (near_pos, col_pos) = match err {
         ParseError::Syntax {
             pos,
@@ -553,10 +585,7 @@ pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec
                 pos.saturating_add(tok_len).min(sql.len()),
             )
         }
-        ParseError::Lex { pos, .. } => {
-            let p = (*pos).min(sql.len());
-            (p, p)
-        }
+        ParseError::Lex { start, pos, .. } => ((*start).min(sql.len()), (*pos).min(sql.len())),
         ParseError::Semantic(d) if d.code != 0 => return (d.code, d.msg.as_bytes().to_vec()),
         ParseError::Semantic(d) => return (tidb_base::errno::ErrParse, d.msg.as_bytes().to_vec()),
     };
@@ -596,6 +625,32 @@ pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec
 // go-part: pkg/parser/lexer.go Scanner.Errorf L1
 pub fn format_parse_error_parts(sql: &str, err: &ParseError) -> (u16, String) {
     const MAX_NEAR_BYTES: usize = 2048;
+    const MAX_COMMENT_NEAR_BYTES: usize = 80;
+    if let ParseError::Lex {
+        start,
+        pos,
+        is_unterminated_comment: true,
+        ..
+    } = err
+    {
+        let col_pos = (*pos).min(sql.len());
+        let mut line = 1usize;
+        for &b in &sql.as_bytes()[..col_pos] {
+            if b == b'\n' {
+                line += 1;
+            }
+        }
+        let rest = sql.get((*start).min(sql.len())..).unwrap_or("");
+        let mut end = rest.len().min(MAX_COMMENT_NEAR_BYTES);
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let near = &rest[..end];
+        let msg = format!(
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '{near}' at line {line}"
+        );
+        return (tidb_base::errno::ErrParse, msg);
+    }
     let (near_pos, col_pos) = match err {
         ParseError::Syntax {
             pos,
@@ -612,10 +667,7 @@ pub fn format_parse_error_parts(sql: &str, err: &ParseError) -> (u16, String) {
                 pos.saturating_add(tok_len).min(sql.len()),
             )
         }
-        ParseError::Lex { pos, .. } => {
-            let p = (*pos).min(sql.len());
-            (p, p)
-        }
+        ParseError::Lex { start, pos, .. } => ((*start).min(sql.len()), (*pos).min(sql.len())),
         ParseError::Semantic(d) if d.code != 0 => return (d.code, d.msg.clone()),
         ParseError::Semantic(d) => return (tidb_base::errno::ErrParse, d.msg.clone()),
     };

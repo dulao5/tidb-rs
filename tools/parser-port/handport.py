@@ -185,7 +185,12 @@ act("Field", "Identifier '.' Identifier '.' '*'",
 act("Field", "Expression FieldAsNameOpt", """{
         let expr = $1;
         let as_name = $2;
-        Box::new(SelectField { offset: $span.start(), expr: Some(expr), as_name: CIStr::new(as_name.name), as_name_raw: as_name.raw_name, text: Some($span), ..Default::default() })
+        let text_end = if as_name.name.is_empty() && as_name.raw_name.is_none() {
+            $lexer.field_text_end($span.start(), $span.end())
+        } else {
+            $span.end()
+        };
+        Box::new(SelectField { offset: $span.start(), expr: Some(expr), as_name: CIStr::new(as_name.name), as_name_raw: as_name.raw_name, text: Some(Span::new($span.start(), text_end)), ..Default::default() })
     }""")
 act("FieldAsNameOpt", "", "FieldAsName::default()")
 act("FieldAsName", "Identifier", "FieldAsName { name: $1, raw_name: $lexer.raw_ident_at_end($span.end()).map(|b| b.to_vec()) }")

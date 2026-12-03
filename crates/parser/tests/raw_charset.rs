@@ -547,3 +547,159 @@ fn parse_options_collation_canonicalization_and_with_charsets() {
         "utf8_unicode_ci"
     );
 }
+
+#[test]
+fn issue_670_unterminated_literal_near_trailing_comment_field_text_and_unterminated_comment() {
+    let u = opts("utf8mb4", "utf8mb4", "utf8mb4_bin", strict());
+
+    // P1: unterminated literals preserve token-start `near` text while keeping EOF `line`/`col`.
+    let p1_cases: &[(&[u8], &[u8])] = &[
+        (
+            b"SELECT 'abc",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 11 near \"'abc\" ",
+        ),
+        (
+            b"SELECT \"abc",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 11 near \"\"abc\" ",
+        ),
+        (
+            b"SELECT `abc",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 11 near \"`abc\" ",
+        ),
+        (
+            b"SELECT x'12",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 11 near \"x'12\" ",
+        ),
+        (
+            b"SELECT b'01",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 11 near \"b'01\" ",
+        ),
+        (
+            b"SELECT @'abc",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 12 near \"@'abc\" ",
+        ),
+        (
+            b"SELECT 'abc\\",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 12 near \"'abc\\\" ",
+        ),
+        (
+            b"SELECT\n'abc",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 2 column 5 near \"'abc\" ",
+        ),
+        (
+            b"SELECT x'zz'",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 9 near \"x'zz'\" ",
+        ),
+        (
+            b"SELECT '\xff\xfe",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 10 near \"'\xff\xfe\" ",
+        ),
+    ];
+    for (sql, expected) in p1_cases {
+        let err = parse_bytes(sql, &u).unwrap_err();
+        let (code, msg) = format_parse_error_parts_bytes(sql, &err);
+        assert_eq!(code, 1064);
+        assert_eq!(msg.as_slice(), *expected, "P1 mismatch for {sql:?}");
+    }
+
+    // P2: unaliased SelectField text preserves trailing comments up to next token (trimmed of ws).
+    let p2_cases: &[(&[u8], &[&[u8]])] = &[
+        (b"SELECT 1 -- x\n", &[b"1 -- x"]),
+        (b"SELECT 1 -- x", &[b"1 -- x"]),
+        (b"SELECT 1 # x\n", &[b"1 # x"]),
+        (b"SELECT 1 /* x */", &[b"1 /* x */"]),
+        (b"SELECT 1 + 2 -- x\n", &[b"1 + 2 -- x"]),
+        (b"SELECT 1 -- x\n, 2 /* y */", &[b"1 -- x", b"2 /* y */"]),
+        (b"SELECT 1\n-- x\n, 2", &[b"1\n-- x", b"2"]),
+        (b"SELECT 1 -- x\n FROM (SELECT 1) t", &[b"1 -- x"]),
+    ];
+    for (sql, expected_fields) in p2_cases {
+        let out = parse_bytes(sql, &u).unwrap();
+        let Stmt::Select(sel) = &out.stmts[0] else {
+            panic!("expected Select");
+        };
+        let actual: Vec<&[u8]> = sel
+            .fields
+            .fields
+            .iter()
+            .map(|f| {
+                let sp = f.text.expect("field text span");
+                &sql[sp.start()..sp.end()]
+            })
+            .collect();
+        assert_eq!(
+            actual.as_slice(),
+            *expected_fields,
+            "P2 mismatch for {sql:?}"
+        );
+    }
+
+    // P5: unterminated block comment uses Go `mysql.ErrParse` format (`near '<up to 80B>' at line N`).
+    let mut long_comment = b"SELECT /* ".to_vec();
+    long_comment.extend(std::iter::repeat_n(b'a', 100));
+    let mut expected_long =
+        b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/* "
+            .to_vec();
+    expected_long.extend(std::iter::repeat_n(b'a', 77));
+    expected_long.extend_from_slice(b"' at line 1");
+    let p5_cases: &[(&[u8], &[u8])] = &[
+        (
+            b"SELECT /*",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/*' at line 1",
+        ),
+        (
+            b"SELECT /* hello",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/* hello' at line 1",
+        ),
+        (
+            b"SELECT /*+ HASH_JOIN(t)",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/*+ HASH_JOIN(t)' at line 1",
+        ),
+        (
+            b"SELECT 1\n/* hello",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/* hello' at line 2",
+        ),
+        (
+            b"SELECT /* a\nb",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/* a\nb' at line 2",
+        ),
+        (
+            b"SELECT /* \xff\xfe",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/* \xff\xfe' at line 1",
+        ),
+        (&long_comment, &expected_long),
+    ];
+    for (sql, expected) in p5_cases {
+        let err = parse_bytes(sql, &u).unwrap_err();
+        let (code, msg) = format_parse_error_parts_bytes(sql, &err);
+        assert_eq!(code, 1064);
+        assert_eq!(msg.as_slice(), *expected, "P5 mismatch for {sql:?}");
+    }
+}
+
+#[test]
+fn r45_bare_double_at_rejected_with_1064() {
+    let u = opts("utf8mb4", "utf8mb4", "utf8mb4_bin", strict());
+
+    // R45 (Constitution Art. 9.3, #673, go-bug-fixed): malformed bare `@@` (and scope-only
+    // `@@global.` / `@@session.` / `@@local.`) is rejected with 1064 (matching MySQL 8.0) instead
+    // of Go TiDB v8.5.8's `startWithAt` fallthrough bug that returns `int(s.r.peek())` without
+    // consuming it (turning `SELECT 1@@-2` into `3`, `SELECT 1@@` into `1`, and splitting
+    // `SELECT 1@@; SELECT 2` into two result sets).
+    for sql in [
+        b"SELECT 1@@-2".as_slice(),
+        b"SELECT 1@@+2",
+        b"SELECT 1@@",
+        b"SELECT 1@@global.",
+        b"SELECT 1@@session.",
+        b"SELECT 1@@local.",
+        b"SELECT 1@@; SELECT 2",
+        b"SELECT a@@",
+        b"SELECT --1@@",
+        b"SELECT @@",
+    ] {
+        let err = parse_bytes(sql, &u).unwrap_err();
+        let (code, _) = format_parse_error_parts_bytes(sql, &err);
+        assert_eq!(code, 1064, "R45 must reject bare @@ for {sql:?}");
+    }
+}

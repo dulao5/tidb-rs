@@ -92,6 +92,13 @@ pub trait SrcText {
     fn no_backslash_escapes(&self) -> bool {
         false
     }
+    /// End byte offset of an unaliased `SelectField` text starting at `start` and ending at the
+    /// expression's last token `end`: extends up to the start of the next token (preserving any
+    /// trailing comments like `-- x` / `# x` / `/* x */`) and trims trailing ASCII whitespace,
+    /// matching Go `parser.y` `Field.SetText`.
+    fn field_text_end(&self, _start: usize, end: usize) -> usize {
+        end
+    }
 }
 
 /// Token text as goyacc's `yylval.ident` would hold it: reads [`TokenArena`] first (already

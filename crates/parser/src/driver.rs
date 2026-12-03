@@ -56,6 +56,16 @@ impl SrcText for Src<'_> {
     fn no_backslash_escapes(&self) -> bool {
         self.no_backslash_escapes
     }
+
+    #[inline]
+    fn field_text_end(&self, start: usize, end: usize) -> usize {
+        let next_idx = self.toks.partition_point(|t| t.start < end);
+        let next_start = self.toks.get(next_idx).map_or(self.src.len(), |t| t.start);
+        if next_start <= start {
+            return end;
+        }
+        start + crate::actions_rt::trim_ascii_end_len(&self.src[start..next_start])
+    }
 }
 
 /// Action value encoding (see `build/codegen.rs`).
