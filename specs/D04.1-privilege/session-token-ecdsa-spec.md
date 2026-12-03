@@ -85,9 +85,7 @@
 
 - `tidb-rs` 始终**仅验证 `SHA-256(canonical_bytes)` 的 ECDSA 签名**，无条件拒绝任何直接对原始 JSON 字节签名的旧版 ECDSA 令牌（返回签名验证失败并由登录路径转为 MySQL `1045`）。
 - 不移植上游的集群版本探测与分阶段降级开关（项目负责人 2026-12-03 确认：不背负过渡态技术债）。
-- **已知局限（ECDSA 与匿名账号跨版本影子读）**：
-  1. 如果某个集群配置了 ECDSA 签名证书，且主 Go TiDB 节点仍为未合入 PR `72996` / `73253`（`release-8.5` 提交 `abefcc607a06`）的旧版（例如 `v8.5.8`），该主节点签发的旧格式原始 JSON ECDSA 令牌会被 `tidb-rs` 拒绝（`1045`），导致跨版本 ECDSA 影子读/会话迁移不可用。当前 QA/E2E 环境使用 RSA 证书，不受该局限影响；当主 Go 节点升级至含 `abefcc607a06` 的 `release-8.5` / `>= v8.5.9` 后，RSA、Ed25519 与 ECDSA（`P-256`/`P-384`/`P-521`）三类证书全部双向互通。
-  2. 对于匿名权限记录（`''@'host'`），未修复的旧版 Go `v8.5.8` 在令牌 `username` 中写入客户端登录名，而修复后 Go（`abefcc607a06`）与 `tidb-rs` 均按命中的权限账号 `auth_user = ""` 签发与校验，因此即便使用 RSA 证书，旧版 `v8.5.8` 主节点上的匿名登录账号迁移到新版节点也会因用户名不匹配而被拒绝。
+- **已知局限（ECDSA 跨版本影子读）**：如果某个集群配置了 ECDSA 签名证书，且主 Go TiDB 节点仍为未合入 PR `72996` / `73253`（`release-8.5` 提交 `abefcc607a06`）的旧版（例如 `v8.5.8`），该主节点签发的旧格式原始 JSON ECDSA 令牌会被 `tidb-rs` 拒绝（`1045`），导致跨版本 ECDSA 影子读/会话迁移不可用。当前 QA/E2E 环境使用 RSA 证书，不受该局限影响；当主 Go 节点升级至含 `abefcc607a06` 的 `release-8.5` / `>= v8.5.9` 后，RSA、Ed25519 与 ECDSA（`P-256`/`P-384`/`P-521`）三类证书全部双向互通。（注：Go `v8.5.8` 与 `tidb-rs` 的 `matchIdentity` 均按精确用户名查找权限记录、不在登录时匹配匿名 `''@'host'`，因此不存在匿名账号跨版本分歧。）
 
 ---
 
@@ -147,7 +145,7 @@
    - `'auth_session_token'@'%'` 签发的令牌允许不同对端地址（如 `192.0.2.1`）迁移登录；
    - 大小写不同用户名（`'TESTUSER'@'localhost'`、`'AUTH_SESSION_TOKEN'@'%'`，以及将原不区分大小写单测 `crates/privilege/src/session_token.rs` 中 `"ROOT"` / `"adminuser"` 翻转预期为 `"username does not match"`）被拒返回 `1045`；
    - 匹配到不同主机记录的账号（`'testuser'@'%'` 或 `'auth_session_token'@'localhost'`）被拒返回 `1045`；
-   - 匿名权限账号（`''@'localhost'`）以匹配的 `auth_user = ""` 与 `auth_host = "localhost"` 签发并验签通过，而携带非空用户名令牌时被拒；
+   - `validate_token` 对空 `auth_user = ""` 的隔离单测验证仅接受精确匹配的 `username == ""` 令牌；
    - 旧版无 `hostname` 令牌（合法签名）在 `""` / `"%"` / `"localhost"` 匹配主机下均可通过，但大小写不同用户名仍被拒；
    - `create_session_token("test_user", "")` 序列化的 JSON 不含 `"hostname"` 键；
    - `crates/server/tests/session_states.rs` 真实 MySQL 握手集成测试同步验证带 `hostname` 的全曲线 ECDSA + RSA + Ed25519 端到端登录及错账号/错主机 `1045` 拒签。
@@ -160,7 +158,7 @@
 ### 6.1 项目负责人已决（2026-12-03）
 
 1. **采纳上游 PR `72996` / `73253`（`release-8.5` 提交 `abefcc607a06`）的 ECDSA 固定 `SHA-256` 摘要与 `hostname` 绑定**（覆盖 `P-256`/`P-384`/`P-521`，取代 `#661` S2 按曲线选哈希与 `R40` P-521 拒签延伸），作为相对 Go `v8.5.8` 的定向偏离（登记 **`R46`**，跟踪 issue `#678`，`approver = "zhigang-du"`）。
-2. **不引入旧版原始 JSON ECDSA 令牌的升级期兼容开关**（拒绝全部旧格式原始 JSON 令牌，将跨版本 ECDSA 与匿名账号影子读受限记录为已知局限；QA/E2E 使用 RSA 证书不受影响）。
+2. **不引入旧版原始 JSON ECDSA 令牌的升级期兼容开关**（拒绝全部旧格式原始 JSON 令牌，将跨版本 ECDSA 影子读受限记录为已知局限；QA/E2E 使用 RSA 证书不受影响）。
 
 ### 6.2 评审人已确认（宪章第九条 2 — 内部实现选型）
 

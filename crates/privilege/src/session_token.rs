@@ -224,20 +224,22 @@ impl VerifyAlg {
             Self::EcdsaP384Sha256 => {
                 let vk = P384VerifyingKey::from_sec1_bytes(pub_key_bytes)
                     .map_err(|_| errors::new("x509: invalid ECDSA P-384 public key"))?;
-                let der_sig = P384DerSignature::from_bytes(sig)
-                    .map_err(|_| errors::new("x509: ECDSA verification failure"))?;
+                let der_sig = P384DerSignature::from_bytes(sig).map_err(|_| {
+                    errors::new("x509: session token signature verification failed")
+                })?;
                 let digest = Sha256::digest(content);
                 vk.verify_prehash(&digest, &der_sig)
-                    .map_err(|_| errors::new("x509: ECDSA verification failure"))
+                    .map_err(|_| errors::new("x509: session token signature verification failed"))
             }
             Self::EcdsaP521Sha256 => {
                 let vk = P521VerifyingKey::from_sec1_bytes(pub_key_bytes)
                     .map_err(|_| errors::new("x509: invalid ECDSA P-521 public key"))?;
-                let parsed_sig = P521Signature::from_der(sig)
-                    .map_err(|_| errors::new("x509: ECDSA verification failure"))?;
+                let parsed_sig = P521Signature::from_der(sig).map_err(|_| {
+                    errors::new("x509: session token signature verification failed")
+                })?;
                 let padded = p521_sha256_prehash(content);
                 vk.verify_prehash(&padded, &parsed_sig)
-                    .map_err(|_| errors::new("x509: ECDSA verification failure"))
+                    .map_err(|_| errors::new("x509: session token signature verification failed"))
             }
             _ => {
                 let alg: &'static dyn signature::VerificationAlgorithm = match self {
@@ -914,7 +916,8 @@ fn load_signing_key(
                     "ECDSA P-521 private key does not match certificate public key",
                 ));
             }
-            let signing = P521SigningKey::from_bytes(&sk.to_bytes())
+            let raw_bytes = p521::elliptic_curve::zeroize::Zeroizing::new(sk.to_bytes());
+            let signing = P521SigningKey::from_bytes(&raw_bytes)
                 .map_err(|_| errors::new("failed to initialize ECDSA P-521 signing key"))?;
             Ok(SigningKey::EcdsaP521(signing))
         }
@@ -1755,9 +1758,9 @@ mod tests {
             errno::ErrAccessDenied as isize
         );
 
-        // 5. Anonymous account (`''@'localhost'`): a v8.5.8-style token carrying the login name
-        //    `"bob"` is rejected when matched to `auth_user = ""`, while a token bound to
-        //    `("", "localhost")` succeeds.
+        // 5. Direct unit test of empty `auth_user = ""` verification (note: `matchIdentity` in
+        //    both Go v8.5.8 and tidb-rs looks up exact usernames and does not match `''@'host'` at
+        //    login; this checks `validate_token` behavior in isolation when `auth_user == ""`).
         let uid_anon = UserIdentity {
             username: "bob".to_owned(),
             hostname: "127.0.0.1".to_owned(),

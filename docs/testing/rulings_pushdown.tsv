@@ -70,3 +70,4 @@ R41	-	none	protocol
 R43	-	none	status port plaintext /health endpoint (#594)
 R44	-	none	tidb_replica_read='learner' (ordinal 6) rejected with 1235 at SET validation time per client-go parity §3.1.4 (Art. 5, D07.1-D2)
 R45	-	none	parser lexer malformed bare @@ rejected with 1064 syntax error (Art. 9.3, #673); never reaches expression evaluation or TiKV pushdown
+R46	-	none	tidb_session_token verification (auth only, no expression/pushdown)
