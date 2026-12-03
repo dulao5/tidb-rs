@@ -765,8 +765,15 @@ fn issue_680_short_version_comments_and_unicode_whitespace_field_text() {
     }
 
     // Unicode whitespace trimming in unaliased SelectField text (Go `strings.TrimSpace` in
-    // `FieldList`, matching all 25 `unicode.IsSpace` code points and stopping at invalid UTF-8).
+    // `FieldList`, matching all 25 `unicode.IsSpace` code points at BOTH ends and stopping at
+    // 4-byte runes or invalid UTF-8). Note: the last field before `FROM` uses `SelectStmtFromTable`
+    // (`src[last.offset..from_start]`), which preserves untrimmed leading `last.offset`.
     let ws_cases: &[(&[u8], &[&[u8]])] = &[
+        // Trailing ASCII (including \x0b vertical tab and \x0c form feed) and Unicode whitespace.
+        (b"SELECT 1\x0b", &[b"1"]),
+        (b"SELECT 1\x0c", &[b"1"]),
+        (b"SELECT 1 -- x\x0b", &[b"1 -- x"]),
+        (b"SELECT 1 -- x\x0c", &[b"1 -- x"]),
         (b"SELECT 1 -- x\xc2\xa0", &[b"1 -- x"]),
         (b"SELECT 1 -- x\xe3\x80\x80", &[b"1 -- x"]),
         (b"SELECT 1 -- x\xc2\x85", &[b"1 -- x"]),
@@ -778,6 +785,28 @@ fn issue_680_short_version_comments_and_unicode_whitespace_field_text() {
         (b"SELECT 1 -- \xff\xc2\xa0", &[b"1 -- \xff"]),
         (b"SELECT 1 -- \xc2\xa0\xff", &[b"1 -- \xc2\xa0\xff"]),
         (b"SELECT 1 -- \xc3\xa9\xc2\xa0", &[b"1 -- \xc3\xa9"]),
+        // 4-byte UTF-8 rune (U+1F600) stops trimming cleanly.
+        (
+            b"SELECT 1 -- \xf0\x9f\x98\x80\xc2\xa0",
+            &[b"1 -- \xf0\x9f\x98\x80"],
+        ),
+        // Leading Unicode whitespace in FieldList is trimmed (Go lexes >= 0x80 as identifier bytes).
+        (b"SELECT \xe3\x80\x80b*2, 1 FROM t", &[b"b*2", b"1"]),
+        (b"SELECT \xc2\xa0a+1, 1 FROM t", &[b"a+1", b"1"]),
+        (b"SELECT 1, \xc2\xa0a+1, 2 FROM t", &[b"1", b"a+1", b"2"]),
+        (b"SELECT \xc2\xa0a+1", &[b"a+1"]),
+        (b"SELECT \xc2\xa0", &[b""]),
+        (
+            b"SELECT \xf0\x9f\x98\x80a+1, 1 FROM t",
+            &[b"\xf0\x9f\x98\x80a+1", b"1"],
+        ),
+        (b"SELECT \xffa+1, 1 FROM t", &[b"\xffa+1", b"1"]),
+        // Last field before FROM keeps untrimmed leading `last.offset` (`SelectStmtFromTable`).
+        (b"SELECT \xc2\xa0a+1 FROM t", &[b"\xc2\xa0a+1"]),
+        (
+            b"SELECT 1, \xe3\x80\x80b*2 FROM t",
+            &[b"1", b"\xe3\x80\x80b*2"],
+        ),
     ];
     for (sql, expected_fields) in ws_cases {
         let out = parse_bytes(sql, &u).unwrap();

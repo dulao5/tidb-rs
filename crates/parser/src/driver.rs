@@ -58,13 +58,17 @@ impl SrcText for Src<'_> {
     }
 
     #[inline]
-    fn field_text_end(&self, start: usize, end: usize) -> usize {
+    fn field_text_span(&self, start: usize, end: usize) -> Span {
         let next_idx = self.toks.partition_point(|t| t.start < end);
         let next_start = self.toks.get(next_idx).map_or(self.src.len(), |t| t.start);
         if next_start <= start {
-            return end;
+            return Span::new(start, end);
         }
-        start + crate::actions_rt::trim_go_space_end_len(&self.src[start..next_start])
+        let end_trimmed =
+            start + crate::actions_rt::trim_go_space_end_len(&self.src[start..next_start]);
+        let start_trimmed =
+            start + crate::actions_rt::trim_go_space_start_len(&self.src[start..end_trimmed]);
+        Span::new(start_trimmed, end_trimmed)
     }
 }
 

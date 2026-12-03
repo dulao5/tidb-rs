@@ -160,21 +160,13 @@ act("SelectStmtOptsList", "SelectStmtOptsList SelectStmtOpt", """{
 # --- field list ------------------------------------------------------------------------------
 act("SelectStmtFieldList", "FieldList", "Box::new(FieldList { fields: $1 })")
 act("FieldList", "Field", """{
-        let mut field = *$1;
         // goyacc: field.Offset = parser.startOffset(&yyS[yypt]); endOffset := parser.yylval.offset
-        // (lookahead).  Here Field carries its own span (set in Field), trimmed like Go does.
-        if let Some(sp) = field.text {
-            field.offset = sp.start();
-        }
-        vec![field]
+        // (lookahead).  Field already sets untrimmed `offset` and trimmed `text` span.
+        vec![*$1]
     }""")
 act("FieldList", "FieldList ',' Field", """{
         let mut fl = $1;
-        let mut field = *$3;
-        if let Some(sp) = field.text {
-            field.offset = sp.start();
-        }
-        fl.push(field);
+        fl.push(*$3);
         fl
     }""")
 act("Field", "'*'", "Box::new(SelectField { wild_card: Some(Box::new(WildCardField::default())), ..Default::default() })")
@@ -185,12 +177,12 @@ act("Field", "Identifier '.' Identifier '.' '*'",
 act("Field", "Expression FieldAsNameOpt", """{
         let expr = $1;
         let as_name = $2;
-        let text_end = if as_name.name.is_empty() && as_name.raw_name.is_none() {
-            $lexer.field_text_end($span.start(), $span.end())
+        let text = if as_name.name.is_empty() && as_name.raw_name.is_none() {
+            $lexer.field_text_span($span.start(), $span.end())
         } else {
-            $span.end()
+            $span
         };
-        Box::new(SelectField { offset: $span.start(), expr: Some(expr), as_name: CIStr::new(as_name.name), as_name_raw: as_name.raw_name, text: Some(Span::new($span.start(), text_end)), ..Default::default() })
+        Box::new(SelectField { offset: $span.start(), expr: Some(expr), as_name: CIStr::new(as_name.name), as_name_raw: as_name.raw_name, text: Some(text), ..Default::default() })
     }""")
 act("FieldAsNameOpt", "", "FieldAsName::default()")
 act("FieldAsName", "Identifier", "FieldAsName { name: $1, raw_name: $lexer.raw_ident_at_end($span.end()).map(|b| b.to_vec()) }")

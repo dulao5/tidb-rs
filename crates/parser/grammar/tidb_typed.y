@@ -1613,12 +1613,12 @@ Field -> Box<SelectField>:
   | Expression FieldAsNameOpt { {
         let expr = $1;
         let as_name = $2;
-        let text_end = if as_name.name.is_empty() && as_name.raw_name.is_none() {
-            $lexer.field_text_end($span.start(), $span.end())
+        let text = if as_name.name.is_empty() && as_name.raw_name.is_none() {
+            $lexer.field_text_span($span.start(), $span.end())
         } else {
-            $span.end()
+            $span
         };
-        Box::new(SelectField { offset: $span.start(), expr: Some(expr), as_name: CIStr::new(as_name.name), as_name_raw: as_name.raw_name, text: Some(Span::new($span.start(), text_end)), ..Default::default() })
+        Box::new(SelectField { offset: $span.start(), expr: Some(expr), as_name: CIStr::new(as_name.name), as_name_raw: as_name.raw_name, text: Some(text), ..Default::default() })
     } }
   ;
 FieldAsNameOpt -> FieldAsName:
@@ -1633,21 +1633,13 @@ FieldAsName -> FieldAsName:
   ;
 FieldList -> Vec<SelectField>:
     Field { {
-        let mut field = *$1;
         // goyacc: field.Offset = parser.startOffset(&yyS[yypt]); endOffset := parser.yylval.offset
-        // (lookahead).  Here Field carries its own span (set in Field), trimmed like Go does.
-        if let Some(sp) = field.text {
-            field.offset = sp.start();
-        }
-        vec![field]
+        // (lookahead).  Field already sets untrimmed `offset` and trimmed `text` span.
+        vec![*$1]
     } }
   | FieldList ',' Field { {
         let mut fl = $1;
-        let mut field = *$3;
-        if let Some(sp) = field.text {
-            field.offset = sp.start();
-        }
-        fl.push(field);
+        fl.push(*$3);
         fl
     } }
   ;
