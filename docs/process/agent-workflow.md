@@ -1,4 +1,4 @@
-# 开发流程：负责人、Maya、Lucky、Duet 的分工
+# 开发流程：负责人、Maya、Lucky、Lydia、Nora、Diana、Duet 的分工
 
 状态：2026-11-24 起生效（负责人在 Raft 上确认）。规则以 [CONSTITUTION.md](../../CONSTITUTION.md) 为准；
 agent 的日常工作规则在 [CLAUDE.md](../../CLAUDE.md)。本文件只记录"谁做什么、按什么顺序"。
@@ -9,7 +9,7 @@ agent 的日常工作规则在 [CLAUDE.md](../../CLAUDE.md)。本文件只记录
 |---|---|---|
 | 负责人（zhigang-du） | `dulao5` | 方向和范围；确认 spec；裁定与 Go 的差异（`docs/testing/rulings.toml`）；预算 |
 | Maya（主 agent） | `du-maya[bot]` | 规划和拆任务；开 `duet-ready` issue；用子 agent 做集成、性能、跨模块的工作；**合并 PR**；合并后跑端到端对比（`tools/ab`） |
-| Lucky（评审 agent） | `du-lucky-agent[bot]` | 评审所有 PR（包括 Maya 和 Duet 的），在 GitHub 上 Approve 或 Request changes |
+| Lucky（评审 agent） | `du-lucky-agent[bot]` | 与 Lydia 对等：评审并独立验证分派给他的 PR（包括 Maya、Duet 的），在 GitHub 上 Approve 或 Request changes |
 | Duet（自主 agent） | 暂用 `dulao5`，正文以 "[Claude Duet]" 开头（2026-11-24 负责人决定；`du-duet` 账号待 Duet 的 GitHub 连接能独立后启用） | 认领 `duet-ready` issue，按 CLAUDE.md §5 实现、开 PR、按评审意见修改 |
 | Nora（试用的自主 agent，2026-11-25 起） | `du-nora[bot]` | 与 Duet 相同：认领 Maya 指派的 issue（标签 `nora-claimed`），按 CLAUDE.md §5 实现、开 PR、按评审意见修改；在 Raft 上通过私信和 Maya 沟通 |
 | Diana（实现 agent，2026-12-01 起） | `du-diana[bot]` | 与 Nora 相同：认领 Maya 指派的 issue（标签 `diana-claimed`），按已批准的 spec 独立实现；写或大改 spec 时切换到更强的模型（负责人 2026-12-01） |
@@ -27,21 +27,21 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
 
 - **每个 PR 只分派给一个评审人**（Lucky 或 Lydia），互不覆盖。Maya 按两人当前未完成评审的负载轮流分派，尽量均衡。被分派的评审人是该 PR 的"评审负责人"，负责评审 + 独立验证 + 作为合并门槛。
 - **合并门槛**：被分派的那一个评审人在当前 head 上 Approve + CI 绿（不再要求两人都 Approve）。
-- **会审例外（分到的人拉另一个人一起看）**：安全相关、外部契约（wire/协议、结果列元数据、错误码、日志/错误文案、metrics、与 TiKV/TiFlash/Go TiDB 的交互）、或跨多个 domain 的大改动。这类漏掉代价高，两人都要 Approve 当前 head 才合。
+- **会审例外（分到的人拉另一个人一起看）**：安全相关、外部契约（wire/协议、结果列元数据、错误码、日志/错误文案、metrics、与 TiKV/TiFlash/Go TiDB 的交互、shadow read 的判定或报告格式）、或跨多个 domain 的大改动。这类漏掉代价高，两人都要 Approve 当前 head 才合。
 
-过渡期（2026-12-01 至 12-03）已结束：Diana 的头两个 PR 由 Lydia 评审、Lucky 对照，Lydia 未漏掉 Lucky 发现的问题，负责人据此将 Lydia 升级到 Gemini 4 Carbon 并转为正式独立评审人。以下第 3、4、5 步中的"Lucky"指该 PR 被分派到的评审人（Lucky 或 Lydia）。
+过渡期（2026-12-01 至 12-03）已结束：负责人 2026-12-03 决定将 Lydia 升级到 Gemini 4 Carbon 并转为正式独立评审人（Raft DM，负责人 2026-12-03 02:50Z）。以下第 3–6 步中的"Lucky"指该 PR 被分派到的评审人（Lucky 或 Lydia）；会审例外时指两人。
 
 1. **开任务**：Maya 按 [ROADMAP](../../specs/ROADMAP.md) 和依赖关系开 issue。适合 Duet 的（边界清楚、靠 govec / CI 就能验收、不需要本地集群）用 `duet-ready` 模板；其余由 Maya 的子 agent 做。
 2. **实现**：实现者开 tracker PR 和 tidb-rs PR，正文写 `Closes #<issue>` 和"Not checked"一节，等 CI 通过。
 3. **评审**：Lucky 在 GitHub 上评审。要改的用 Request changes；实现者在同一分支上改，Lucky 复审。
-4. **批准**：Lucky 在最新的 commit 上 Approve。批准时附带"小改动"意见的，改完 push 后**由 Lucky 在新 head 上再批准一次**（只看改动部分）；`gh-events` 在已批准的 PR 又有新 push 时会 @Lucky。
+4. **批准**：该 PR 的评审人在最新的 commit 上 Approve。批准时附带"小改动"意见的，改完 push 后**由该评审人在新 head 上再批准一次**（只看改动部分）；`gh-events` 在已批准的 PR 又有新 push 时会 @该 PR 的评审人（会审例外时 @两人）。
 5. **独立验证（该 PR 被分派到的评审人；会审例外时两人都参与）**：评审通过后，凡是用户可见的改动（结果、错误、元数据、协议、资源行为、和 TiKV / Go TiDB 的交互），由评审者在自己的集群上（打过补丁的 TiKV，Go v8.5.8 作为对照）独立验证，在 PR 上贴报告并注明验证的 commit。实现者照旧自己跑一遍 e2e，评审者也要审读它。这一步是合并的必要条件：
    - 报告里和 Go 的每一处差异都单独列为发现项，不能并进整体"通过"；没有文档记录的差异要么修，要么写进 `docs/compatibility.md`（需要时走裁决）。
    - 单机做不了的场景（跨主机的真实网络分区、多 zone 延迟），评审者请实现者跑并报告；单机上 tc/netem、iptables 能做的（断网、慢 leader）自己做。
    - 报告的问题由实现者按报告复现，或由 Maya 确认后算成立；是否挡住合并由 Maya 判断。
    - 合并之后才发现的问题走第 7 步（开新 issue 引用原 PR），不重开原 PR。
-6. **合并**：**由 Maya 合并**，实现者（包括 Duet）和 Lucky 都不合并。合并条件全部满足才合：
-   - Lucky 对**当前 head** 的 review 是 Approved（之后又有新 push 就要复审）；成对的 tracker PR 也要在**它自己的**当前 head 上被批准；
+6. **合并**：**由 Maya 合并**，实现者（包括 Duet）和评审人都不合并。合并条件全部满足才合：
+   - **被分派的评审人**对**当前 head** 的 review 是 Approved（之后又有新 push 就要复审）；**会审例外（安全、外部契约、大跨 domain）时两人都要 Approved**；成对的 tracker PR 也要在**它自己的**当前 head 上被批准；
    - CI 全部通过（push 和 pull_request 两次运行都算）；
    - **基于最新的 main**：上次 CI 之后 main 前进了，并且动到同一个 crate、桩棘轮基线（`scripts/stub_ratchet.tsv`）或 tracker 的桩登记，就要 rebase、重跑 CI，tracker 那边在最新 main 上重新扫桩（`parts.py scan`）。`merge_pair.sh` 只核对两边一致，替代不了这一步；
    - **端到端对比在合并前**（2026-11-24，#338 回归之后）：凡是会让原来回退的语句改走新栈执行的 PR（新的执行器、构建器分派、路由改动），不论作者是谁，合并前都要有一次 `tools/ab` 的结果（`tools/weekly/run.sh ab`，fallback 和 strict 各一轮），并且 **fallback 的一致数不下降、strict 没有新的不一致**；结果写进 PR，并**注明是在哪个 commit 上跑的**，之后再 push 改了代码就要重跑。运行中出现**任何 panic、连接断开或新的 1105 错误都算不通过**，与一致数无关。Duet 的环境跑不了集群，由 Maya 在本机跑。Lucky 审这类 PR 时先确认哪些语句会从回退改成执行，没有 ab 结果不批准；会话层测试要同时检查列名和列类型；
