@@ -721,7 +721,7 @@ async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
                 err.to_string(),
             ),
         },
-        (&Method::GET, "/shadow/mismatches") => response(
+        (&Method::GET, "/shadow/mismatches") if info.shadow_mismatches.is_some() => response(
             StatusCode::OK,
             "application/json",
             tidb_server::http_status::shadow_mismatches_json(
@@ -1264,14 +1264,9 @@ pub(crate) mod tests {
 
         let shadow_resp = get(addr, "/shadow/mismatches?limit=10").await;
         assert!(
-            shadow_resp.starts_with("HTTP/1.1 200 OK"),
-            "/shadow/mismatches: {shadow_resp}"
+            shadow_resp.starts_with("HTTP/1.1 404 Not Found"),
+            "/shadow/mismatches must 404 when --shadow-exec-enabled=false: {shadow_resp}"
         );
-        let shadow_body = shadow_resp.split("\r\n\r\n").nth(1).unwrap();
-        let shadow_json: serde_json::Value =
-            serde_json::from_str(shadow_body).expect("valid /shadow/mismatches JSON");
-        assert_eq!(shadow_json["count"], 0);
-        assert_eq!(shadow_json["capacity"], 0);
 
         for path in ["/", "/info", "/metrics/x"] {
             let resp = get(addr, path).await;

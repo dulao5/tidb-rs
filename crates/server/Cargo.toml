@@ -26,6 +26,8 @@ tidb-expression = { workspace = true }
 tidb-executor = { workspace = true }
 # InfoSchema / ErrTableNotExists (COM_FIELD_LIST and errStrForLog).
 tidb-infoschema = { workspace = true }
+# TableInfo / IndexInfo metadata for plan-aware shadow ordering analysis.
+tidb-model = { workspace = true }
 # PlanCacheStmt and session_plan_cache_key for prepared statement close/logging (rank 13 < 16).
 tidb-planner = { workspace = true }
 # The session the result set belongs to (driver_tidb: TiDBContext -> session).
@@ -67,7 +69,6 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 ring = "0.17"
 sha1 = "0.10"
 futures = { workspace = true }
-tidb-model = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [lints]

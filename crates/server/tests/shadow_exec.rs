@@ -1786,6 +1786,8 @@ async fn shadow_exec_rejects_non_read_session_state_statements() {
         ("SELECT GET_LOCK('k', 0)", "non-read statement"),
         ("SELECT RELEASE_LOCK('k')", "non-read statement"),
         ("SELECT RELEASE_ALL_LOCKS()", "non-read statement"),
+        ("SELECT NEXTVAL(seq)", "non-read statement"),
+        ("SELECT SETVAL(seq, 10)", "non-read statement"),
         ("", "empty query"),
     ] {
         cc.dispatch(&hdr.encode_packet(bad_sql.as_bytes()))

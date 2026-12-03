@@ -378,6 +378,28 @@ fn split_host_port(addr: &str) -> Result<(&str, &str), Error> {
     Ok((host, port))
 }
 
+// glue: resolves active @@tidb_redact_log mode for shadow diagnostics, combining session vars,
+// process-wide global atomic (`redact_log_enabled_load`, R1), and live global sysvar lookup
+fn effective_shadow_redact_mode(ctx: Option<&dyn QueryCtx>) -> String {
+    if let Some(c) = ctx {
+        let mode = c.enable_redact_log();
+        if !mode.is_empty() && !mode.eq_ignore_ascii_case(errors::RedactLogDisable) {
+            return mode;
+        }
+    }
+    let process_mode = errors::redact_log_enabled_load();
+    if !process_mode.is_empty() && !process_mode.eq_ignore_ascii_case(errors::RedactLogDisable) {
+        return process_mode.to_owned();
+    }
+    if let Some(c) = ctx
+        && let Ok(global) = c.get_global_system_var("tidb_redact_log")
+        && !global.is_empty()
+    {
+        return global;
+    }
+    errors::RedactLogDisable.to_owned()
+}
+
 impl ClientConn {
     /// Creates a new [`ClientConn`] initialized with default collation, status, salt, and auth plugin.
     // go: newClientConn L2 (arena/chunk allocators wire in Part 2c)
@@ -2220,10 +2242,7 @@ impl ClientConn {
             let mut sink = DigestPacketSink::new(header.expected.proto_mode);
             sink.record_error(m.code, format_sql_state(&m.state), &m.message);
             let digest_out = sink.finalize();
-            let redact_mode = self.ctx.as_ref().map_or_else(
-                || errors::RedactLogDisable.to_owned(),
-                |c| c.enable_redact_log(),
-            );
+            let redact_mode = effective_shadow_redact_mode(self.ctx.as_deref());
             let raw_sql = match inner_cmd {
                 mysql::ComQuery => {
                     let s = inner_payload.strip_suffix(&[0]).unwrap_or(inner_payload);
@@ -2315,7 +2334,7 @@ impl ClientConn {
             .expect("shadow_sink installed for COM_SHADOW_EXEC");
         let (external_report, physical_plan, redact_mode) = match guard.0.ctx.as_deref_mut() {
             Some(ctx) => {
-                let redact_mode = ctx.enable_redact_log();
+                let redact_mode = effective_shadow_redact_mode(Some(&*ctx));
                 let (report, plan) = match ctx.as_tidb_session_mut() {
                     Some(se) => {
                         se.clear_external_read_config();

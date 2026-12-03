@@ -4543,6 +4543,123 @@ mod tests {
                 .session_mut()
                 .clear_external_read_config();
             assert_eq!(unknown_res.poc.poc_runs, 0);
+
+            // 4c. Kill R4 (EXECUTE session-condition guard on Owner::Both): register stmt 1 as
+            //     Owner::Both and verify `try_execute_prepared_streaming` fails closed with the
+            //     exact session-condition reason (`autocommit=0` and `explicit transaction`) and
+            //     `poc_runs == 0`.
+            unknown_res.router.register_restored_new_stmt(1);
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .vars_mut()
+                .set_status_flag(mysql::ServerStatusAutocommit, false);
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .set_external_read_config(tidb_session::ExternalReadConfig {
+                    mode: tidb_sessiontxn::sctx::ExternalReadTs::Pinned(450_000_000_000_000_000),
+                    schema_wait_timeout: Duration::ZERO,
+                });
+            let ac_err = match unknown_res
+                .router
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 1, &[])
+                .await
+            {
+                crate::router::StreamingOutcome::Error(err) => err,
+                _ => panic!("mode={mode:?}: Owner::Both EXECUTE under autocommit=0 must error"),
+            };
+            let ac_msg = String::from_utf8_lossy(&ac_err.get_msg()).into_owned();
+            assert!(
+                ac_msg.contains("shadow execution:") && ac_msg.contains("autocommit=0"),
+                "mode={mode:?}: expected autocommit=0 shadow error on Owner::Both EXECUTE, got `{ac_msg}`"
+            );
+            assert_eq!(unknown_res.poc.poc_runs, 0);
+
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .vars_mut()
+                .set_status_flag(mysql::ServerStatusAutocommit, true);
+            unknown_res.poc.in_txn = true;
+            let txn_err = match unknown_res
+                .router
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 1, &[])
+                .await
+            {
+                crate::router::StreamingOutcome::Error(err) => err,
+                _ => panic!("mode={mode:?}: Owner::Both EXECUTE under in_txn must error"),
+            };
+            let txn_msg = String::from_utf8_lossy(&txn_err.get_msg()).into_owned();
+            assert!(
+                txn_msg.contains("shadow execution:") && txn_msg.contains("explicit transaction"),
+                "mode={mode:?}: expected explicit transaction shadow error on Owner::Both EXECUTE, got `{txn_msg}`"
+            );
+            assert_eq!(unknown_res.poc.poc_runs, 0);
+            unknown_res.poc.in_txn = false;
+
+            // 4d. Kill R3 (EXECUTE `!external_shadow` fallback flag on Owner::Both in Fallback mode):
+            //     prepare a real Owner::Both statement on the new stack, swap its cached AST to an
+            //     unported UNION so `NewStack::execute_streaming` returns `blocked-by:*`, and verify
+            //     `try_execute_prepared_streaming` returns the blocked error without falling back to PoC.
+            let new_stmt_id = unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .prepare_stmt("SELECT 1")
+                .await
+                .expect("prepare SELECT 1 on new stack")
+                .stmt_id;
+            let union_stmt = tidb_parser::Parser::new()
+                .parse(
+                    "SELECT 1 UNION SELECT 2",
+                    &tidb_parser::ParseOptions::default(),
+                )
+                .unwrap()
+                .stmts
+                .pop()
+                .unwrap();
+            {
+                let se = unknown_res.router.new_stack_mut().session_mut();
+                let ps_any = se
+                    .vars()
+                    .get_prepared_stmt_by_id(new_stmt_id)
+                    .expect("cached prepared stmt");
+                let ps = ps_any
+                    .downcast::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
+                    .expect("PlanCacheStmt");
+                *ps.lock().prepared_ast.stmt = union_stmt;
+            }
+            unknown_res.router.register_restored_new_stmt(new_stmt_id);
+            let blocked_exec_err = match unknown_res
+                .router
+                .try_execute_prepared_streaming(&mut unknown_res.poc, new_stmt_id, &[])
+                .await
+            {
+                crate::router::StreamingOutcome::Error(err) => err,
+                _ => panic!(
+                    "mode={mode:?}: Owner::Both blocked EXECUTE under shadow must error, never fall back to PoC"
+                ),
+            };
+            let blocked_exec_msg =
+                String::from_utf8_lossy(&blocked_exec_err.get_msg()).into_owned();
+            assert!(
+                blocked_exec_msg.contains("shadow execution: blocked-by:")
+                    || tidb_base::blocked::blocked_by(&blocked_exec_err).is_some(),
+                "mode={mode:?}: expected blocked-by error from Owner::Both EXECUTE, got `{blocked_exec_msg}`"
+            );
+            assert_eq!(
+                unknown_res.poc.poc_runs, 0,
+                "mode={mode:?}: R3 fallback flag must never allow PoC execution under shadow"
+            );
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .clear_external_read_config();
         }
 
         // 5. `--new-stack=off` (`as_tidb_session() == None`): must fail closed with

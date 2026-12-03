@@ -207,8 +207,8 @@ struct Args {
     )]
     shadow_mismatch_buffer_size: usize,
     /// Bounded wait duration for pinned shadow read timestamps lagging behind local schema sync
-    /// (Go duration string, e.g. `0s` or `50ms`; default: `0s`).
-    #[arg(long, value_name = "DURATION", default_value = "0s")]
+    /// (Go duration string, e.g. `0s` to disable waiting or `200ms`; default: `200ms`).
+    #[arg(long, value_name = "DURATION", default_value = "200ms")]
     shadow_schema_wait_timeout: String,
 }
 
@@ -1147,7 +1147,7 @@ fn main() {
                 tidb_server::shadow_compare::ShadowComparatorConfig {
                     mismatch_buffer: Some(std::sync::Arc::clone(&buf)),
                     mismatch_log_path: args.shadow_mismatch_log.clone(),
-                    rulings: None,
+                    ..Default::default()
                 },
             )
             .map_err(|e| {
@@ -2382,10 +2382,14 @@ mod tests {
             default_args.shadow_mismatch_buffer_size,
             tidb_server::shadow_compare::DEFAULT_SHADOW_MISMATCH_BUFFER_SIZE
         );
-        assert_eq!(default_args.shadow_schema_wait_timeout, "0s");
+        assert_eq!(default_args.shadow_schema_wait_timeout, "200ms");
         assert_eq!(
             super::parse_shadow_schema_wait_timeout(&default_args.shadow_schema_wait_timeout)
                 .unwrap(),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            super::parse_shadow_schema_wait_timeout("0s").unwrap(),
             Duration::ZERO
         );
 

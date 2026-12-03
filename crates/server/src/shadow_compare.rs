@@ -2,24 +2,27 @@
 //! buffer, JSONL writer, and Prometheus metrics (`specs/tiproxy-shadow-reads/brief.md`
 //! §3.3.3 & §3.3.4).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use tidb_base::errno;
-use tidb_expression::{Column, Expr, ExprRef};
+use tidb_base::{errno, mysql};
+use tidb_expression::{Column, Expr, ExprRef, Schema};
+use tidb_model::{StatePublic, TableInfo};
 use tidb_parser::ast;
 use tidb_planner::base::{PhysicalKind, PhysicalPlan};
 use tidb_planner::core::common_plans::Explain;
 use tidb_planner::core::physical_plans::{
-    NominalSort, PhysicalHashAgg, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalStreamAgg, PhysicalTopN,
+    NominalSort, PhysicalHashAgg, PhysicalIndexLookUpReader, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_session::ExternalReadClassification;
 use tidb_sessiontxn::sctx::ExternalReadTs;
@@ -42,6 +45,12 @@ pub const DEFAULT_SHADOW_MISMATCH_BUFFER_SIZE: usize = 1000;
 
 /// Default maximum records returned by `GET /shadow/mismatches` when `?limit=` is omitted.
 pub const DEFAULT_SHADOW_MISMATCH_QUERY_LIMIT: usize = 100;
+
+/// Default per-file byte threshold for rotating `--shadow-mismatch-log` (64 MiB).
+pub const DEFAULT_SHADOW_MISMATCH_LOG_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum rotated backup files retained alongside `--shadow-mismatch-log` (`.1`..`.4`).
+pub const DEFAULT_SHADOW_MISMATCH_LOG_MAX_BACKUPS: usize = 4;
 
 /// Ordering requirement inferred from an immutable [`PhysicalPlan`] tree (`brief.md` §3.3.3 #4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +110,9 @@ pub fn is_nondeterministic_func_name(name_lower: &str, arg_count: usize) -> bool
         | "found_rows"
         | "row_count"
         | "current_role"
-        | "current_resource_group" => true,
+        | "current_resource_group"
+        | "is_free_lock"
+        | "is_used_lock" => true,
         // `UNIX_TIMESTAMP()` with 0 arguments reads the current wall clock; with 1 argument it
         // deterministically converts its input timestamp.
         "unix_timestamp" => arg_count == 0,
@@ -222,7 +233,301 @@ fn raw_sql_has_nondeterministic_func(raw_sql: &str) -> bool {
     })
 }
 
-// glue: checks whether `by_items` cover at least one non-null unique key (`Schema::keys`)
+// glue: derives non-null unique key column `unique_id` sets directly from `TableInfo` + `Schema`
+// (covers real compiled plans where `BuildKeySolver` did not run because `FlagBuildKeyInfo` was unset)
+fn table_unique_keys_in_schema(table: &TableInfo, schema: &Schema) -> Vec<HashSet<i64>> {
+    let mut keys = Vec::new();
+    let col_id_to_uid: HashMap<i64, i64> = schema
+        .columns
+        .iter()
+        .filter(|c| c.id != 0)
+        .map(|c| (c.id, c.unique_id))
+        .collect();
+    if col_id_to_uid.is_empty() {
+        return keys;
+    }
+
+    let table_cols = table.columns.as_deref().unwrap_or(&[]);
+    if table.pk_is_handle {
+        for ci in table_cols {
+            if (ci.field_type.get_flag() & mysql::PriKeyFlag) != 0
+                && let Some(&uid) = col_id_to_uid.get(&ci.id)
+            {
+                let mut set = HashSet::with_capacity(1);
+                set.insert(uid);
+                keys.push(set);
+            }
+        }
+    }
+
+    for idx in table.indices.as_deref().unwrap_or(&[]) {
+        if idx.state != StatePublic || (!idx.primary && !idx.unique) {
+            continue;
+        }
+        let idx_cols = idx.columns.as_deref().unwrap_or(&[]);
+        if idx_cols.is_empty() {
+            continue;
+        }
+        let mut set = HashSet::with_capacity(idx_cols.len());
+        let mut all_valid = true;
+        for ic in idx_cols {
+            if ic.length != -1 {
+                all_valid = false;
+                break;
+            }
+            let Some(ci) = usize::try_from(ic.offset)
+                .ok()
+                .and_then(|o| table_cols.get(o))
+            else {
+                all_valid = false;
+                break;
+            };
+            if !idx.primary && (ci.field_type.get_flag() & mysql::NotNullFlag) == 0 {
+                all_valid = false;
+                break;
+            }
+            let Some(&uid) = col_id_to_uid.get(&ci.id) else {
+                all_valid = false;
+                break;
+            };
+            set.insert(uid);
+        }
+        if all_valid && !set.is_empty() {
+            keys.push(set);
+        }
+    }
+    keys
+}
+
+// glue: checks whether an `IndexInfo` is a primary key or non-prefix NOT NULL unique index
+fn index_is_strictly_unique(table: &TableInfo, idx: &tidb_model::IndexInfo) -> bool {
+    if idx.primary {
+        return true;
+    }
+    if !idx.unique {
+        return false;
+    }
+    let idx_cols = idx.columns.as_deref().unwrap_or(&[]);
+    if idx_cols.is_empty() {
+        return false;
+    }
+    let table_cols = table.columns.as_deref().unwrap_or(&[]);
+    idx_cols.iter().all(|ic| {
+        ic.length == -1
+            && usize::try_from(ic.offset)
+                .ok()
+                .and_then(|o| table_cols.get(o))
+                .is_some_and(|ci| (ci.field_type.get_flag() & mysql::NotNullFlag) != 0)
+    })
+}
+
+// glue: checks whether top-level SQL `ORDER BY` column names cover a non-null unique key of `table`
+// (handles TiKV secondary index scans satisfying `ORDER BY k, pk_id` via appended handle)
+fn sql_order_by_covers_table_unique_key(raw_sql: &str, table: &TableInfo) -> bool {
+    if raw_sql.is_empty() {
+        return false;
+    }
+    let Ok(parsed) =
+        tidb_parser::Parser::new().parse(raw_sql, &tidb_parser::ParseOptions::default())
+    else {
+        return false;
+    };
+    let Some(stmt) = parsed.stmts.first() else {
+        return false;
+    };
+    let order_by = match stmt {
+        ast::Stmt::Select(sel) => sel.order_by.as_deref(),
+        ast::Stmt::SetOpr(opr) => opr.order_by.as_deref(),
+        _ => None,
+    };
+    let Some(order_by) = order_by else {
+        return false;
+    };
+    let order_col_names: HashSet<String> = order_by
+        .items
+        .iter()
+        .filter_map(|it| match &it.expr {
+            ast::Expr::Column(c) => Some(c.name.l()),
+            _ => None,
+        })
+        .collect();
+    if order_col_names.is_empty() {
+        return false;
+    }
+
+    let table_cols = table.columns.as_deref().unwrap_or(&[]);
+    if table.pk_is_handle
+        && table_cols.iter().any(|ci| {
+            (ci.field_type.get_flag() & mysql::PriKeyFlag) != 0
+                && order_col_names.contains(ci.name.l.as_str())
+        })
+    {
+        return true;
+    }
+    for idx in table.indices.as_deref().unwrap_or(&[]) {
+        if idx.state != StatePublic || !index_is_strictly_unique(table, idx) {
+            continue;
+        }
+        let idx_cols = idx.columns.as_deref().unwrap_or(&[]);
+        if !idx_cols.is_empty()
+            && idx_cols.iter().all(|ic| {
+                usize::try_from(ic.offset)
+                    .ok()
+                    .and_then(|o| table_cols.get(o))
+                    .is_some_and(|ci| order_col_names.contains(ci.name.l.as_str()))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// glue: collects all known non-null unique key `unique_id` sets for `plan` (Schema::keys + TableInfo)
+fn collect_plan_unique_keys(plan: &dyn PhysicalPlan) -> Vec<HashSet<i64>> {
+    let mut keys: Vec<HashSet<i64>> = plan
+        .schema()
+        .keys
+        .iter()
+        .filter(|k| !k.is_empty())
+        .map(|k| k.iter().map(|c| c.unique_id).collect())
+        .collect();
+
+    match plan.kind() {
+        PhysicalKind::TableReader => {
+            if let Some(tr) = plan.as_any().downcast_ref::<PhysicalTableReader>()
+                && let Some(ts) = tr
+                    .table_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+            {
+                keys.extend(table_unique_keys_in_schema(&ts.table, plan.schema()));
+            }
+        }
+        PhysicalKind::IndexReader => {
+            if let Some(ir) = plan.as_any().downcast_ref::<PhysicalIndexReader>()
+                && let Some(is) = ir
+                    .index_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+            {
+                keys.extend(table_unique_keys_in_schema(&is.table, plan.schema()));
+            }
+        }
+        PhysicalKind::IndexLookUpReader => {
+            if let Some(il) = plan.as_any().downcast_ref::<PhysicalIndexLookUpReader>() {
+                if let Some(ts) = il
+                    .table_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+                {
+                    keys.extend(table_unique_keys_in_schema(&ts.table, plan.schema()));
+                } else if let Some(is) = il
+                    .index_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+                {
+                    keys.extend(table_unique_keys_in_schema(&is.table, plan.schema()));
+                }
+            }
+        }
+        PhysicalKind::TableScan => {
+            if let Some(ts) = plan.as_any().downcast_ref::<PhysicalTableScan>() {
+                keys.extend(table_unique_keys_in_schema(&ts.table, plan.schema()));
+            }
+        }
+        PhysicalKind::IndexScan => {
+            if let Some(is) = plan.as_any().downcast_ref::<PhysicalIndexScan>() {
+                keys.extend(table_unique_keys_in_schema(&is.table, plan.schema()));
+            }
+        }
+        PhysicalKind::Selection
+        | PhysicalKind::Sort
+        | PhysicalKind::NominalSort
+        | PhysicalKind::TopN
+        | PhysicalKind::Limit => {
+            if let Some(child) = plan.children().first() {
+                keys.extend(collect_plan_unique_keys(child.as_dyn()));
+            }
+        }
+        PhysicalKind::Projection => {
+            if let Some(proj) = plan.as_any().downcast_ref::<PhysicalProjection>()
+                && let Some(child) = plan.children().first()
+            {
+                let out_cols = &plan.schema().columns;
+                for ck in collect_plan_unique_keys(child.as_dyn()) {
+                    let mut mapped = HashSet::with_capacity(ck.len());
+                    let mut all_present = true;
+                    for uid in ck {
+                        if let Some(pos) = proj.exprs.iter().position(
+                            |e| matches!(e.as_ref(), Expr::Column(c) if c.unique_id == uid),
+                        ) {
+                            let out_uid = out_cols.get(pos).map_or(uid, |oc| oc.unique_id);
+                            mapped.insert(out_uid);
+                        } else {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    if all_present && !mapped.is_empty() {
+                        keys.push(mapped);
+                    }
+                }
+            }
+        }
+        PhysicalKind::HashAgg => {
+            if let Some(agg) = plan.as_any().downcast_ref::<PhysicalHashAgg>()
+                && !agg.base_agg.group_by_items.is_empty()
+                && agg
+                    .base_agg
+                    .group_by_items
+                    .iter()
+                    .all(|e| matches!(e.as_ref(), Expr::Column(_)))
+            {
+                let set: HashSet<i64> = agg
+                    .base_agg
+                    .group_by_items
+                    .iter()
+                    .filter_map(|e| match e.as_ref() {
+                        Expr::Column(c) => Some(c.unique_id),
+                        _ => None,
+                    })
+                    .collect();
+                if !set.is_empty() {
+                    keys.push(set);
+                }
+            }
+        }
+        PhysicalKind::StreamAgg => {
+            if let Some(agg) = plan.as_any().downcast_ref::<PhysicalStreamAgg>()
+                && !agg.base_agg.group_by_items.is_empty()
+                && agg
+                    .base_agg
+                    .group_by_items
+                    .iter()
+                    .all(|e| matches!(e.as_ref(), Expr::Column(_)))
+            {
+                let set: HashSet<i64> = agg
+                    .base_agg
+                    .group_by_items
+                    .iter()
+                    .filter_map(|e| match e.as_ref() {
+                        Expr::Column(c) => Some(c.unique_id),
+                        _ => None,
+                    })
+                    .collect();
+                if !set.is_empty() {
+                    keys.push(set);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    keys
+}
+
+// glue: checks whether `by_items` cover at least one non-null unique key (`Schema::keys` or `TableInfo`)
 fn by_items_cover_unique_key(
     by_items: &[tidb_planner::util::ByItems],
     plan: &dyn PhysicalPlan,
@@ -238,22 +543,92 @@ fn by_items_cover_unique_key(
         return false;
     }
 
-    let check_keys = |schema: &tidb_expression::Schema| -> bool {
-        schema.keys.iter().any(|key| {
-            !key.is_empty() && key.iter().all(|col| sort_col_ids.contains(&col.unique_id))
-        })
-    };
+    collect_plan_unique_keys(plan)
+        .into_iter()
+        .any(|key| !key.is_empty() && key.iter().all(|uid| sort_col_ids.contains(uid)))
+}
 
-    if check_keys(plan.schema()) {
-        return true;
+// glue: classifies ordering guaranteed by a keep-order TiKV scan/reader operator
+fn index_scan_order_mode(is: &PhysicalIndexScan, raw_sql: &str) -> PlanOrderMode {
+    if !is.keep_order {
+        return PlanOrderMode::Unordered;
     }
-    plan.children()
-        .first()
-        .is_some_and(|c| check_keys(c.schema()))
+    if index_is_strictly_unique(&is.table, &is.index)
+        || sql_order_by_covers_table_unique_key(raw_sql, &is.table)
+    {
+        PlanOrderMode::StrictOrdered
+    } else {
+        PlanOrderMode::TiedOrderBy
+    }
+}
+
+// glue: determines the ordering mode produced by a TableReader/IndexReader/IndexLookUpReader
+fn reader_order_mode(plan: &dyn PhysicalPlan, raw_sql: &str) -> PlanOrderMode {
+    match plan.kind() {
+        PhysicalKind::TableReader => {
+            if let Some(tr) = plan.as_any().downcast_ref::<PhysicalTableReader>()
+                && let Some(ts) = tr
+                    .table_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())
+                && ts.keep_order
+            {
+                // TiKV table scan order is by handle (PK / `_tidb_rowid`), which is strictly unique.
+                return PlanOrderMode::StrictOrdered;
+            }
+            PlanOrderMode::Unordered
+        }
+        PhysicalKind::IndexReader => {
+            if let Some(ir) = plan.as_any().downcast_ref::<PhysicalIndexReader>()
+                && let Some(is) = ir
+                    .index_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+            {
+                return index_scan_order_mode(is, raw_sql);
+            }
+            PlanOrderMode::Unordered
+        }
+        PhysicalKind::IndexLookUpReader => {
+            if let Some(il) = plan.as_any().downcast_ref::<PhysicalIndexLookUpReader>()
+                && let Some(is) = il
+                    .index_plans
+                    .first()
+                    .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+                && (il.keep_order || is.keep_order)
+            {
+                if index_is_strictly_unique(&is.table, &is.index)
+                    || sql_order_by_covers_table_unique_key(raw_sql, &is.table)
+                {
+                    return PlanOrderMode::StrictOrdered;
+                }
+                return PlanOrderMode::TiedOrderBy;
+            }
+            PlanOrderMode::Unordered
+        }
+        PhysicalKind::TableScan => {
+            if plan
+                .as_any()
+                .downcast_ref::<PhysicalTableScan>()
+                .is_some_and(|ts| ts.keep_order)
+            {
+                PlanOrderMode::StrictOrdered
+            } else {
+                PlanOrderMode::Unordered
+            }
+        }
+        PhysicalKind::IndexScan => plan
+            .as_any()
+            .downcast_ref::<PhysicalIndexScan>()
+            .map_or(PlanOrderMode::Unordered, |is| {
+                index_scan_order_mode(is, raw_sql)
+            }),
+        _ => PlanOrderMode::Unordered,
+    }
 }
 
 // glue: checks whether `plan` produces at most 1 row or deterministically ordered rows
-fn child_is_strictly_ordered(plan: &dyn PhysicalPlan) -> bool {
+fn child_is_strictly_ordered(plan: &dyn PhysicalPlan, raw_sql: &str) -> bool {
     match plan.kind() {
         PhysicalKind::PointGet | PhysicalKind::TableDual | PhysicalKind::Simple => true,
         PhysicalKind::HashAgg => plan
@@ -276,31 +651,77 @@ fn child_is_strictly_ordered(plan: &dyn PhysicalPlan) -> bool {
             .as_any()
             .downcast_ref::<PhysicalTopN>()
             .is_some_and(|t| by_items_cover_unique_key(&t.by_items, plan)),
-        PhysicalKind::Projection => plan
+        PhysicalKind::TableReader
+        | PhysicalKind::IndexReader
+        | PhysicalKind::IndexLookUpReader
+        | PhysicalKind::TableScan
+        | PhysicalKind::IndexScan => {
+            reader_order_mode(plan, raw_sql) == PlanOrderMode::StrictOrdered
+        }
+        PhysicalKind::Projection | PhysicalKind::Selection => plan
             .children()
             .first()
-            .is_some_and(|c| child_is_strictly_ordered(c.as_dyn())),
+            .is_some_and(|c| child_is_strictly_ordered(c.as_dyn(), raw_sql)),
         _ => false,
     }
 }
 
-// glue: detects any Limit or TopN without a unique-key-covering sort in the plan tree
-fn plan_has_nondeterministic_limit(plan: &dyn PhysicalPlan) -> bool {
+// glue: checks whether pushed-down coprocessor plans contain an unordered Limit or non-unique TopN
+fn pushed_plans_have_nondeterministic_limit(
+    reader: &dyn PhysicalPlan,
+    pushed: &[tidb_planner::PhysicalPlanRef],
+    raw_sql: &str,
+) -> bool {
+    let reader_strict = reader_order_mode(reader, raw_sql) == PlanOrderMode::StrictOrdered;
+    pushed.iter().any(|p| match p.kind() {
+        PhysicalKind::Limit => !reader_strict,
+        PhysicalKind::TopN => !p
+            .as_any()
+            .downcast_ref::<PhysicalTopN>()
+            .is_some_and(|t| by_items_cover_unique_key(&t.by_items, reader)),
+        _ => false,
+    })
+}
+
+// glue: detects any Limit or TopN without a unique-key-covering sort or strict keep-order reader
+fn plan_has_nondeterministic_limit(plan: &dyn PhysicalPlan, raw_sql: &str) -> bool {
     let here = match plan.kind() {
         PhysicalKind::Limit => !plan
             .children()
             .first()
-            .is_some_and(|c| child_is_strictly_ordered(c.as_dyn())),
+            .is_some_and(|c| child_is_strictly_ordered(c.as_dyn(), raw_sql)),
         PhysicalKind::TopN => !plan
             .as_any()
             .downcast_ref::<PhysicalTopN>()
             .is_some_and(|t| by_items_cover_unique_key(&t.by_items, plan)),
+        PhysicalKind::TableReader => plan
+            .as_any()
+            .downcast_ref::<PhysicalTableReader>()
+            .is_some_and(|tr| {
+                pushed_plans_have_nondeterministic_limit(plan, &tr.table_plans, raw_sql)
+            }),
+        PhysicalKind::IndexReader => plan
+            .as_any()
+            .downcast_ref::<PhysicalIndexReader>()
+            .is_some_and(|ir| {
+                pushed_plans_have_nondeterministic_limit(plan, &ir.index_plans, raw_sql)
+            }),
+        PhysicalKind::IndexLookUpReader => plan
+            .as_any()
+            .downcast_ref::<PhysicalIndexLookUpReader>()
+            .is_some_and(|il| {
+                let reader_strict =
+                    reader_order_mode(plan, raw_sql) == PlanOrderMode::StrictOrdered;
+                (il.pushed_limit.is_some() && !reader_strict)
+                    || pushed_plans_have_nondeterministic_limit(plan, &il.index_plans, raw_sql)
+                    || pushed_plans_have_nondeterministic_limit(plan, &il.table_plans, raw_sql)
+            }),
         _ => false,
     };
     here || plan
         .children()
         .iter()
-        .any(|c| plan_has_nondeterministic_limit(c.as_dyn()))
+        .any(|c| plan_has_nondeterministic_limit(c.as_dyn(), raw_sql))
 }
 
 // glue: formats a compact human-readable operator summary (bounded depth)
@@ -356,16 +777,18 @@ pub fn format_explain_brief(plan: &dyn PhysicalPlan) -> String {
 /// into ordering mode, non-determinism flags, and a concise operator tree summary (`brief.md` §3.3.3).
 // glue: immutable PhysicalPlan shadow-comparison analyzer
 pub fn analyze_physical_plan(plan: &dyn PhysicalPlan, raw_sql: &str) -> PlanAnalysis {
-    fn unwrap_proj(p: &dyn PhysicalPlan) -> &dyn PhysicalPlan {
-        if p.kind() == PhysicalKind::Projection
-            && let Some(c) = p.children().first()
-        {
-            return c.as_dyn();
+    fn unwrap_order_preserving(mut p: &dyn PhysicalPlan) -> &dyn PhysicalPlan {
+        while matches!(p.kind(), PhysicalKind::Projection | PhysicalKind::Selection) {
+            if let Some(c) = p.children().first() {
+                p = c.as_dyn();
+            } else {
+                break;
+            }
         }
         p
     }
 
-    let effective_top = unwrap_proj(plan);
+    let effective_top = unwrap_order_preserving(plan);
     let order_mode = match effective_top.kind() {
         PhysicalKind::Simple
         | PhysicalKind::Explain
@@ -423,22 +846,39 @@ pub fn analyze_physical_plan(plan: &dyn PhysicalPlan, raw_sql: &str) -> PlanAnal
             {
                 PlanOrderMode::StrictOrdered
             } else {
-                PlanOrderMode::Unordered
+                // Non-unique TopN still enforces ORDER BY on its returned rows: when the returned
+                // multiset matches Go's (`same_unordered`), `RowOrderMonitor` verifies monotonicity
+                // (`mismatch_order` on violation, never `match`), while disjoint rows with equal
+                // row count still classify as `nondeterministic_limit`.
+                PlanOrderMode::TiedOrderBy
             }
         }
         PhysicalKind::Limit => {
-            if child_is_strictly_ordered(effective_top) {
-                PlanOrderMode::StrictOrdered
+            if let Some(child) = effective_top.children().first() {
+                if child_is_strictly_ordered(child.as_dyn(), raw_sql) {
+                    PlanOrderMode::StrictOrdered
+                } else {
+                    match analyze_physical_plan(child.as_dyn(), raw_sql).order_mode {
+                        PlanOrderMode::StrictOrdered => PlanOrderMode::StrictOrdered,
+                        PlanOrderMode::TiedOrderBy => PlanOrderMode::TiedOrderBy,
+                        PlanOrderMode::Unordered => PlanOrderMode::Unordered,
+                    }
+                }
             } else {
                 PlanOrderMode::Unordered
             }
         }
+        PhysicalKind::TableReader
+        | PhysicalKind::IndexReader
+        | PhysicalKind::IndexLookUpReader
+        | PhysicalKind::TableScan
+        | PhysicalKind::IndexScan => reader_order_mode(effective_top, raw_sql),
         _ => PlanOrderMode::Unordered,
     };
 
     let has_nondeterministic_func =
         physical_plan_has_nondeterministic_func(plan) || raw_sql_has_nondeterministic_func(raw_sql);
-    let has_nondeterministic_limit = plan_has_nondeterministic_limit(plan);
+    let has_nondeterministic_limit = plan_has_nondeterministic_limit(plan, raw_sql);
     let explain_brief = format_explain_brief(plan);
 
     PlanAnalysis {
@@ -449,9 +889,91 @@ pub fn analyze_physical_plan(plan: &dyn PhysicalPlan, raw_sql: &str) -> PlanAnal
     }
 }
 
+// glue: maps a slice of scan sort columns to output Chunk column indices (longest present prefix)
+fn map_scan_cols_to_output(
+    scan_cols: &[Arc<Column>],
+    out_cols: &[Arc<Column>],
+    desc: bool,
+) -> Option<Vec<SortKeyItem>> {
+    let mut keys = Vec::new();
+    for sc in scan_cols {
+        let Some(out_idx) = out_cols
+            .iter()
+            .position(|oc| oc.unique_id == sc.unique_id || (sc.id != 0 && oc.id == sc.id))
+        else {
+            break;
+        };
+        let out_col = Column {
+            index: out_idx as isize,
+            ..(*out_cols[out_idx]).clone()
+        };
+        keys.push(SortKeyItem {
+            expr: Arc::new(Expr::Column(out_col)),
+            desc,
+        });
+    }
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+// glue: extracts PK/handle sort key(s) for a keep-order PhysicalTableReader
+fn extract_table_reader_sort_keys(
+    tr: &PhysicalTableReader,
+    out_cols: &[Arc<Column>],
+) -> Option<Vec<SortKeyItem>> {
+    let ts = tr
+        .table_plans
+        .first()
+        .and_then(|p| p.as_any().downcast_ref::<PhysicalTableScan>())?;
+    if !ts.keep_order {
+        return None;
+    }
+    let table_cols = ts.table.columns.as_deref().unwrap_or(&[]);
+    let mut pk_col_ids: Vec<i64> = Vec::new();
+    if ts.table.pk_is_handle {
+        for ci in table_cols {
+            if (ci.field_type.get_flag() & mysql::PriKeyFlag) != 0 {
+                pk_col_ids.push(ci.id);
+                break;
+            }
+        }
+    } else if let Some(pk_idx) = ts
+        .table
+        .indices
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .find(|idx| idx.primary && idx.state == StatePublic)
+    {
+        for ic in pk_idx.columns.as_deref().unwrap_or(&[]) {
+            if let Some(ci) = usize::try_from(ic.offset)
+                .ok()
+                .and_then(|o| table_cols.get(o))
+            {
+                pk_col_ids.push(ci.id);
+            }
+        }
+    }
+    let mut keys = Vec::new();
+    for cid in pk_col_ids {
+        let Some(out_idx) = out_cols.iter().position(|oc| oc.id == cid) else {
+            break;
+        };
+        let out_col = Column {
+            index: out_idx as isize,
+            ..(*out_cols[out_idx]).clone()
+        };
+        keys.push(SortKeyItem {
+            expr: Arc::new(Expr::Column(out_col)),
+            desc: ts.desc,
+        });
+    }
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
 /// Extracts streaming output-row [`SortKeyItem`] expressions from `plan` when the top-level plan
-/// is a `Sort` / `NominalSort` (or a `Projection` directly wrapping one whose projected columns
-/// retain every sort key) so [`crate::shadow::RowOrderMonitor`] can verify O(1) adjacent-row
+/// is ordered by `Sort` / `NominalSort` or a `keep_order` `TableReader` / `IndexReader` /
+/// `IndexLookUpReader` (including `Projection` / `Selection` / `Limit` wrappers whose output
+/// retains the sort key prefix) so [`crate::shadow::RowOrderMonitor`] can verify O(1) adjacent-row
 /// monotonicity across all streamed rows (`brief.md` §3.3.2 & §3.3.3 #4).
 // glue: extracts output-row SortKeyItems for DigestPacketSink streaming ORDER BY monotonicity
 pub fn extract_streaming_sort_keys(plan: &dyn PhysicalPlan) -> Option<Vec<SortKeyItem>> {
@@ -486,28 +1008,70 @@ pub fn extract_streaming_sort_keys(plan: &dyn PhysicalPlan) -> Option<Vec<SortKe
                     .collect(),
             )
         }
+        PhysicalKind::TopN => {
+            let topn = plan.as_any().downcast_ref::<PhysicalTopN>()?;
+            if topn.by_items.is_empty() {
+                return None;
+            }
+            Some(
+                topn.by_items
+                    .iter()
+                    .map(|it| SortKeyItem {
+                        expr: Arc::clone(&it.expr),
+                        desc: it.desc,
+                    })
+                    .collect(),
+            )
+        }
+        PhysicalKind::TableReader => {
+            let tr = plan.as_any().downcast_ref::<PhysicalTableReader>()?;
+            extract_table_reader_sort_keys(tr, &plan.schema().columns)
+        }
+        PhysicalKind::IndexReader => {
+            let ir = plan.as_any().downcast_ref::<PhysicalIndexReader>()?;
+            let is = ir
+                .index_plans
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())?;
+            if !is.keep_order || is.idx_cols.is_empty() {
+                return None;
+            }
+            map_scan_cols_to_output(&is.idx_cols, &plan.schema().columns, is.desc)
+        }
+        PhysicalKind::IndexLookUpReader => {
+            let il = plan.as_any().downcast_ref::<PhysicalIndexLookUpReader>()?;
+            let is = il
+                .index_plans
+                .first()
+                .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())?;
+            if !(il.keep_order || is.keep_order) || is.idx_cols.is_empty() {
+                return None;
+            }
+            map_scan_cols_to_output(&is.idx_cols, &plan.schema().columns, is.desc)
+        }
+        PhysicalKind::Selection | PhysicalKind::Limit => {
+            let child = plan.children().first()?;
+            extract_streaming_sort_keys(child.as_dyn())
+        }
         PhysicalKind::Projection => {
             let proj = plan.as_any().downcast_ref::<PhysicalProjection>()?;
             let child = plan.children().first()?;
-            let by_items = match child.kind() {
-                PhysicalKind::Sort => &child.as_any().downcast_ref::<PhysicalSort>()?.by_items,
-                PhysicalKind::NominalSort => {
-                    &child.as_any().downcast_ref::<NominalSort>()?.by_items
-                }
-                _ => return None,
-            };
-            if by_items.is_empty() {
-                return None;
-            }
-            // Map each sort-key column unique_id to its output column index in `proj.exprs`.
-            let mut keys = Vec::with_capacity(by_items.len());
-            for item in by_items {
+            let child_keys = extract_streaming_sort_keys(child.as_dyn())?;
+            let mut keys = Vec::with_capacity(child_keys.len());
+            for item in &child_keys {
                 let Expr::Column(sort_col) = item.expr.as_ref() else {
-                    return None;
+                    break;
                 };
-                let out_idx = proj.exprs.iter().position(
-                    |e| matches!(e.as_ref(), Expr::Column(c) if c.unique_id == sort_col.unique_id),
-                )?;
+                let Some(out_idx) = proj.exprs.iter().position(|e| {
+                    matches!(
+                        e.as_ref(),
+                        Expr::Column(c)
+                            if (sort_col.unique_id != 0 && c.unique_id == sort_col.unique_id)
+                                || c.index == sort_col.index
+                    )
+                }) else {
+                    break;
+                };
                 let out_col = Column {
                     index: out_idx as isize,
                     ..sort_col.clone()
@@ -517,7 +1081,7 @@ pub fn extract_streaming_sort_keys(plan: &dyn PhysicalPlan) -> Option<Vec<SortKe
                     desc: item.desc,
                 });
             }
-            Some(keys)
+            if keys.is_empty() { None } else { Some(keys) }
         }
         _ => None,
     }
@@ -538,6 +1102,7 @@ struct ApprovedRuling {
 /// (`tools/ab/prototype-not-supported.txt`), and provisional `N11 D11` (`tidb_rc_read_check_ts`).
 pub struct ShadowRulingsMatcher {
     rulings: Vec<ApprovedRuling>,
+    approved_ids: HashSet<String>,
     t1_patterns: Vec<Regex>,
 }
 
@@ -555,6 +1120,7 @@ impl ShadowRulingsMatcher {
     // glue: rulings + T1 parser
     pub fn from_sources(rulings_toml: &str, t1_src: &str) -> Self {
         let mut rulings = Vec::new();
+        let mut approved_ids = HashSet::new();
         for table in parse_rulings_tables(rulings_toml) {
             let get = |k: &str| table.get(k).map(String::as_str);
             let Some(id) = get("id") else { continue };
@@ -564,9 +1130,15 @@ impl ShadowRulingsMatcher {
             if approver == "pending-owner" {
                 continue;
             }
+            approved_ids.insert(id.to_owned());
             let Some(plane) = get("plane") else { continue };
             let layer = get("layer").unwrap_or("none");
             if layer == "none" {
+                continue;
+            }
+            // Guard `layer == "integrationtest"` entries that rely on `unit` scoping without a
+            // `detail` regex so they never over-match arbitrary production SQL.
+            if layer == "integrationtest" && get("unit").is_some() && get("detail").is_none() {
                 continue;
             }
             let stmt = get("stmt").and_then(|p| Regex::new(p).ok());
@@ -592,12 +1164,14 @@ impl ShadowRulingsMatcher {
 
         Self {
             rulings,
+            approved_ids,
             t1_patterns,
         }
     }
 
-    /// Returns the approved ruling ID (e.g. `"R44"`) if `(plane, raw_sql, err_code, detail)` is
-    /// covered by an approved entry in `docs/testing/rulings.toml`.
+    /// Returns the approved ruling ID (e.g. `"R44"`, `"R29"`, `"R37"`, `"R19"`, `"R20"`) if
+    /// `(plane, raw_sql, err_code, detail)` is covered by an approved entry in
+    /// `docs/testing/rulings.toml`.
     // glue: approved divergence ruling matcher
     pub fn match_ruling(
         &self,
@@ -606,22 +1180,59 @@ impl ShadowRulingsMatcher {
         err_code: Option<u16>,
         detail: &str,
     ) -> Option<&str> {
-        // Explicit check for `R44` (`tidb_replica_read = 'learner'` -> 1235), which has
-        // `layer = "none"` in `docs/testing/rulings.toml` but is explicitly required by
-        // `brief.md` §3.3.3 #1 and §4.4 #5.
-        if plane == "error"
+        let trimmed_sql = raw_sql.trim();
+        let is_err_plane = matches!(plane, "error" | "b_error");
+
+        // Approved `layer = "none"` / wire-level rulings from `docs/testing/rulings.toml` whose
+        // match criteria depend on error codes/messages rather than `tools/ab` diff text:
+        // - `R44`: `tidb_replica_read = 'learner'` -> 1235 (`brief.md` §3.3.3 #1 & §4.4 #5).
+        if is_err_plane
+            && self.approved_ids.contains("R44")
             && err_code == Some(errno::ErrNotSupportedYet)
             && detail.contains("tidb_replica_read")
             && detail.contains("learner")
         {
             return Some("R44");
         }
+        // - `R29` (covering `R29`–`R32`/`R36`): stricter `SELECT`/column privilege checks when
+        //   Go succeeded and tidb-rs rejected with `1142` (`ErrTableaccessDenied`) or `1143`
+        //   (`ErrColumnaccessDenied`), cited in `brief.md` §3.3.3 #1.
+        if plane == "b_error"
+            && self.approved_ids.contains("R29")
+            && matches!(
+                err_code,
+                Some(errno::ErrTableaccessDenied | errno::ErrColumnaccessDenied)
+            )
+        {
+            return Some("R29");
+        }
+        // - `R37`: signed `BIGINT` `0 - (-9223372036854775808)` overflow (`1690`).
+        if plane == "b_error"
+            && self.approved_ids.contains("R37")
+            && err_code == Some(errno::ErrDataOutOfRange)
+            && detail.contains("BIGINT value is out of range")
+            && detail.contains("-9223372036854775808")
+        {
+            return Some("R37");
+        }
+        // - `R19` / `R20`: per-`EXECUTE` prepared-statement `SELECT ?` column metadata/row typing
+        //   divergence on binary `COM_STMT_EXECUTE` (where wire digests cannot produce `tools/ab`
+        //   cell-level `detail` strings).
+        if detail == "binary_prepared" && trimmed_sql.to_ascii_uppercase().starts_with("SELECT ?") {
+            if plane == "rows" && self.approved_ids.contains("R19") {
+                return Some("R19");
+            }
+            if matches!(plane, "columns" | "metadata") && self.approved_ids.contains("R20") {
+                return Some("R20");
+            }
+        }
 
-        let trimmed_sql = raw_sql.trim();
         for r in &self.rulings {
             let plane_ok = if r.plane == "explain" {
                 matches!(plane, "rows" | "order" | "columns" | "metadata")
                     && is_explain_sql(trimmed_sql)
+            } else if plane == "b_error" {
+                matches!(r.plane.as_str(), "error" | "b_error")
             } else {
                 r.plane == plane
             };
@@ -881,31 +1492,117 @@ impl ShadowMismatchBuffer {
     }
 }
 
-/// Append-only JSONL file writer for `--shadow-mismatch-log=<path>`.
+struct JsonlWriterState {
+    writer: BufWriter<File>,
+    current_bytes: u64,
+}
+
+/// Bounded rotating JSONL file writer for `--shadow-mismatch-log=<path>` (`brief.md` §3.3.4 #2).
+///
+/// Rotates `path` -> `path.1` -> ... -> `path.<max_backups>` whenever appending the next record
+/// would exceed `max_bytes`, keeping total on-disk usage bounded on long-running shadow nodes.
 pub struct ShadowMismatchJsonlWriter {
     path: PathBuf,
-    writer: Mutex<BufWriter<File>>,
+    max_bytes: u64,
+    max_backups: usize,
+    state: Mutex<JsonlWriterState>,
 }
 
 impl ShadowMismatchJsonlWriter {
-    /// Opens or creates `path` in append mode for writing one JSON object per line.
-    // glue: JSONL shadow mismatch log file opener
+    /// Opens or creates `path` in append mode using default rotation limits (64 MiB, 4 backups).
+    // glue: JSONL shadow mismatch log file opener (default rotation limits)
     pub fn open(path: PathBuf) -> Result<Self, std::io::Error> {
+        Self::open_with_rotation(
+            path,
+            DEFAULT_SHADOW_MISMATCH_LOG_MAX_BYTES,
+            DEFAULT_SHADOW_MISMATCH_LOG_MAX_BACKUPS,
+        )
+    }
+
+    /// Opens or creates `path` in append mode with explicit `(max_bytes, max_backups)` rotation.
+    // glue: JSONL shadow mismatch log file opener with rotation parameters
+    pub fn open_with_rotation(
+        path: PathBuf,
+        max_bytes: u64,
+        max_backups: usize,
+    ) -> Result<Self, std::io::Error> {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let current_bytes = file.metadata().map_or(0, |m| m.len());
         Ok(Self {
             path,
-            writer: Mutex::new(BufWriter::new(file)),
+            max_bytes,
+            max_backups,
+            state: Mutex::new(JsonlWriterState {
+                writer: BufWriter::new(file),
+                current_bytes,
+            }),
         })
     }
 
-    /// Serializes `record` as one JSON line and flushes it to disk.
-    // glue: JSONL shadow mismatch record writer
+    fn backup_path(base: &Path, idx: usize) -> PathBuf {
+        let mut os = base.as_os_str().to_os_string();
+        os.push(format!(".{idx}"));
+        PathBuf::from(os)
+    }
+
+    fn rotate_locked(&self, state: &mut JsonlWriterState) -> Result<(), std::io::Error> {
+        state.writer.flush()?;
+        if self.max_backups > 0 {
+            let oldest = Self::backup_path(&self.path, self.max_backups);
+            if oldest.exists() {
+                let _ = std::fs::remove_file(&oldest);
+            }
+            for i in (1..self.max_backups).rev() {
+                let src = Self::backup_path(&self.path, i);
+                let dst = Self::backup_path(&self.path, i + 1);
+                if src.exists() {
+                    std::fs::rename(&src, &dst)?;
+                }
+            }
+            if self.path.exists() {
+                std::fs::rename(&self.path, Self::backup_path(&self.path, 1))?;
+            }
+            let fresh = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&self.path)?;
+            state.writer = BufWriter::new(fresh);
+        } else {
+            let fresh = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&self.path)?;
+            state.writer = BufWriter::new(fresh);
+        }
+        state.current_bytes = 0;
+        Ok(())
+    }
+
+    /// Serializes `record` as one JSON line, rotating first if it would exceed `max_bytes`, and
+    /// flushes it to disk.
+    // glue: JSONL shadow mismatch record writer with bounded rotation
     pub fn write_record(&self, record: &ShadowCompareRecord) {
         let Ok(line) = serde_json::to_string(record) else {
             return;
         };
-        let mut w = self.writer.lock();
-        if let Err(err) = writeln!(w, "{line}").and_then(|()| w.flush()) {
+        let write_len = (line.len() + 1) as u64;
+        let mut state = self.state.lock();
+        if self.max_bytes > 0
+            && state.current_bytes > 0
+            && state.current_bytes.saturating_add(write_len) > self.max_bytes
+            && let Err(err) = self.rotate_locked(&mut state)
+        {
+            let path_str = self.path.display().to_string();
+            let err_str = err.to_string();
+            tidb_base::log_warn!(
+                "failed to rotate shadow mismatch JSONL log",
+                "path" => path_str.as_str(),
+                "error" => err_str.as_str(),
+            );
+        }
+        if let Err(err) = writeln!(state.writer, "{line}").and_then(|()| state.writer.flush()) {
             let path_str = self.path.display().to_string();
             let err_str = err.to_string();
             tidb_base::log_warn!(
@@ -913,6 +1610,8 @@ impl ShadowMismatchJsonlWriter {
                 "path" => path_str.as_str(),
                 "error" => err_str.as_str(),
             );
+        } else {
+            state.current_bytes = state.current_bytes.saturating_add(write_len);
         }
     }
 }
@@ -921,6 +1620,13 @@ impl ShadowMismatchJsonlWriter {
 pub struct ShadowComparatorConfig {
     pub mismatch_buffer: Option<Arc<ShadowMismatchBuffer>>,
     pub mismatch_log_path: Option<PathBuf>,
+    /// Maximum byte size of `--shadow-mismatch-log` before rotating (default: 64 MiB; 0 = unlimited).
+    pub mismatch_log_max_bytes: u64,
+    /// Maximum rotated backup files kept alongside `--shadow-mismatch-log` (default: 4).
+    pub mismatch_log_max_backups: usize,
+    /// Optional per-mille sampling rate (`0..=1000`) for recording `match` / `match_unpinned`
+    /// outcomes into the JSONL log (default: `0` — metrics-only for matches, per `brief.md` §3.3.4).
+    pub match_sample_permille: u16,
     /// Optional custom rulings/T1 matcher (defaults to [`ShadowRulingsMatcher::built_in`]).
     pub rulings: Option<Arc<ShadowRulingsMatcher>>,
 }
@@ -932,6 +1638,9 @@ impl Default for ShadowComparatorConfig {
                 DEFAULT_SHADOW_MISMATCH_BUFFER_SIZE,
             ))),
             mismatch_log_path: None,
+            mismatch_log_max_bytes: DEFAULT_SHADOW_MISMATCH_LOG_MAX_BYTES,
+            mismatch_log_max_backups: DEFAULT_SHADOW_MISMATCH_LOG_MAX_BACKUPS,
+            match_sample_permille: 0,
             rulings: None,
         }
     }
@@ -942,6 +1651,8 @@ impl Default for ShadowComparatorConfig {
 pub struct PlanAwareShadowComparator {
     mismatch_buffer: Option<Arc<ShadowMismatchBuffer>>,
     jsonl_writer: Option<ShadowMismatchJsonlWriter>,
+    match_sample_permille: u16,
+    match_sample_seq: AtomicU64,
     rulings: Option<Arc<ShadowRulingsMatcher>>,
 }
 
@@ -950,12 +1661,18 @@ impl PlanAwareShadowComparator {
     // glue: plan-aware shadow comparator constructor
     pub fn new(cfg: ShadowComparatorConfig) -> Result<Self, std::io::Error> {
         let jsonl_writer = match cfg.mismatch_log_path {
-            Some(path) => Some(ShadowMismatchJsonlWriter::open(path)?),
+            Some(path) => Some(ShadowMismatchJsonlWriter::open_with_rotation(
+                path,
+                cfg.mismatch_log_max_bytes,
+                cfg.mismatch_log_max_backups,
+            )?),
             None => None,
         };
         Ok(Self {
             mismatch_buffer: cfg.mismatch_buffer,
             jsonl_writer,
+            match_sample_permille: cfg.match_sample_permille.min(1000),
+            match_sample_seq: AtomicU64::new(0),
             rulings: cfg.rulings,
         })
     }
@@ -984,6 +1701,21 @@ impl PlanAwareShadowComparator {
             .map(|p| analyze_physical_plan(p, &input.raw_sql));
         let explain_brief = plan_analysis.as_ref().map(|a| a.explain_brief.clone());
 
+        let expected = &input.header.expected;
+        let actual = &input.actual;
+
+        // 0) Exact error parity (`both_error`) takes precedence over external read-TS skip reasons
+        //    (e.g. a genuinely nonexistent table/column returning identical 1146/1054 on both Go
+        //    and tidb-rs must not be hidden as `skipped_schema_lag`).
+        if actual.result_kind == SHADOW_RESULT_KIND_ERR
+            && expected.result_kind == SHADOW_RESULT_KIND_ERR
+            && actual.err_code == expected.err_code
+            && actual.sql_state == expected.sql_state
+            && actual.err_msg_digest == expected.err_msg_digest
+        {
+            return ShadowClassification::simple("both_error", explain_brief);
+        }
+
         // 1) External TS preconditions (zero-TS KV plan divergence, GC, schema drift/lag).
         if let Some(report) = input.external_report {
             match report.classification {
@@ -1005,14 +1737,10 @@ impl PlanAwareShadowComparator {
                 ExternalReadClassification::Normal => {}
             }
         }
-        if input.actual.result_kind == SHADOW_RESULT_KIND_ERR
-            && input.actual.err_code == errno::ErrGCTooEarly
-        {
+        if actual.result_kind == SHADOW_RESULT_KIND_ERR && actual.err_code == errno::ErrGCTooEarly {
             return ShadowClassification::simple("skipped_gc", explain_brief);
         }
 
-        let expected = &input.header.expected;
-        let actual = &input.actual;
         let deterministic_ts = input.header.external_read_ts != ExternalReadTs::UnpinnedFresh;
 
         let err_msg_str = input
@@ -1067,10 +1795,13 @@ impl PlanAwareShadowComparator {
                 return ShadowClassification::simple("mismatch_err", explain_brief);
             }
             // Go succeeded while tidb-rs returned ERR.
-            // Check approved rulings (e.g. `R44` `tidb_replica_read = 'learner'`) BEFORE `T1`.
-            if let Some(rid) =
-                matcher.match_ruling("error", &input.raw_sql, Some(actual.err_code), &err_msg_str)
-            {
+            // Check approved rulings (`b_error` / `error`, e.g. `R44`, `R29`, `R37`) BEFORE `T1`.
+            if let Some(rid) = matcher.match_ruling(
+                "b_error",
+                &input.raw_sql,
+                Some(actual.err_code),
+                &err_msg_str,
+            ) {
                 return ShadowClassification::ruled(rid, explain_brief);
             }
             if is_unsupported_1235 {
@@ -1130,10 +1861,15 @@ impl PlanAwareShadowComparator {
 
         // ResultSet path: column definitions and warnings must ALWAYS match.
         debug_assert_eq!(actual.result_kind, SHADOW_RESULT_KIND_RESULT_SET);
+        let rs_detail = if actual.proto_mode == SHADOW_PROTO_MODE_BINARY {
+            "binary_prepared"
+        } else {
+            ""
+        };
         if actual.col_digest != expected.col_digest {
             if let Some(rid) = matcher
-                .match_ruling("columns", &input.raw_sql, None, "")
-                .or_else(|| matcher.match_ruling("metadata", &input.raw_sql, None, ""))
+                .match_ruling("columns", &input.raw_sql, None, rs_detail)
+                .or_else(|| matcher.match_ruling("metadata", &input.raw_sql, None, rs_detail))
             {
                 return ShadowClassification::ruled(rid, explain_brief);
             }
@@ -1191,7 +1927,7 @@ impl PlanAwareShadowComparator {
                     }
                     return ShadowClassification::simple("mismatch_order", explain_brief);
                 }
-                if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, "") {
+                if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, rs_detail) {
                     return ShadowClassification::ruled(rid, explain_brief);
                 }
                 ShadowClassification::simple(row_mismatch_label, explain_brief)
@@ -1213,20 +1949,24 @@ impl PlanAwareShadowComparator {
                             explain_brief,
                         );
                     }
-                    if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, "") {
+                    if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, rs_detail)
+                    {
                         return ShadowClassification::ruled(rid, explain_brief);
                     }
                     return ShadowClassification::simple(row_mismatch_label, explain_brief);
                 }
-                // Multiset and row count match, only order differs: check all-row streaming
-                // local ORDER BY monotonicity (`brief.md` §3.3.3 #4, Lydia `M2`).
-                if input.order_violated {
-                    if let Some(rid) = matcher.match_ruling("order", &input.raw_sql, None, "") {
-                        return ShadowClassification::ruled(rid, explain_brief);
-                    }
-                    return ShadowClassification::simple("mismatch_order", explain_brief);
+                // Multiset and row count match, only order differs: require verified all-row
+                // streaming ORDER BY monotonicity (`order_checked && !order_violated`) before
+                // returning `tie_or_order_diff`. When keys were not verifiable (e.g., unprojected
+                // `ORDER BY` key or eval failure) or monotonicity failed, fail strictly to
+                // `mismatch_order` (`result-comparison.md` §2.1 & §2.3).
+                if input.order_checked && !input.order_violated {
+                    return ShadowClassification::simple("tie_or_order_diff", explain_brief);
                 }
-                ShadowClassification::simple("tie_or_order_diff", explain_brief)
+                if let Some(rid) = matcher.match_ruling("order", &input.raw_sql, None, "") {
+                    return ShadowClassification::ruled(rid, explain_brief);
+                }
+                ShadowClassification::simple("mismatch_order", explain_brief)
             }
             PlanOrderMode::Unordered => {
                 if same_unordered {
@@ -1238,7 +1978,7 @@ impl PlanAwareShadowComparator {
                 if has_nd_limit && same_count {
                     return ShadowClassification::simple("nondeterministic_limit", explain_brief);
                 }
-                if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, "") {
+                if let Some(rid) = matcher.match_ruling("rows", &input.raw_sql, None, rs_detail) {
                     return ShadowClassification::ruled(rid, explain_brief);
                 }
                 ShadowClassification::simple(row_mismatch_label, explain_brief)
@@ -1315,7 +2055,9 @@ impl ShadowCompareHandler for PlanAwareShadowComparator {
         }
 
         // 2) Record every non-match verdict to bounded ring buffer + optional JSONL file
-        //    (`match`, `match_unpinned`, and `both_error` are matching outcomes).
+        //    (`match`, `match_unpinned`, and `both_error` are matching outcomes; when
+        //    `match_sample_permille > 0`, matching outcomes are sampled into the JSONL log only,
+        //    never polluting the mismatch ring buffer).
         let is_match = matches!(
             cls.verdict.as_str(),
             "match" | "match_unpinned" | "both_error"
@@ -1327,6 +2069,15 @@ impl ShadowCompareHandler for PlanAwareShadowComparator {
             }
             if let Some(buf) = &self.mismatch_buffer {
                 buf.push(record);
+            }
+        } else if is_match
+            && self.match_sample_permille > 0
+            && let Some(writer) = &self.jsonl_writer
+        {
+            let seq = self.match_sample_seq.fetch_add(1, Ordering::Relaxed);
+            if (seq % 1000) < u64::from(self.match_sample_permille) {
+                let record = build_compare_record(&input, &cls);
+                writer.write_record(&record);
             }
         }
 
@@ -1362,19 +2113,23 @@ pub fn build_compare_record(
     } else {
         input.raw_sql.clone()
     };
-    let bound_params_redacted = if redact_on {
-        input
+    let bound_params_redacted = match mode_upper.as_str() {
+        "" | "OFF" => input.bound_params_redacted.clone(),
+        "MARKER" => input
+            .bound_params_redacted
+            .iter()
+            .map(|p| tidb_base::redact::string("MARKER", p))
+            .collect(),
+        _ => input
             .bound_params_redacted
             .iter()
             .map(|_| "?".to_owned())
-            .collect()
-    } else {
-        input.bound_params_redacted.clone()
+            .collect(),
     };
     let rs_sample_rows = input
         .sample_rows
         .iter()
-        .map(|row| format_sample_row(row, redact_on))
+        .map(|row| format_sample_row(row, &mode_upper))
         .collect();
     let proto_mode = if input.actual.proto_mode == SHADOW_PROTO_MODE_BINARY {
         "binary"
@@ -1406,13 +2161,15 @@ pub fn build_compare_record(
     }
 }
 
-fn format_sample_row(row: &[u8], redact: bool) -> String {
-    if redact {
-        return format!("<redacted {} bytes>", row.len());
-    }
-    match std::str::from_utf8(row) {
+fn format_sample_row(row: &[u8], mode_upper: &str) -> String {
+    let raw = match std::str::from_utf8(row) {
         Ok(s) if s.chars().all(|c| !c.is_control() || c == '\t') => s.to_owned(),
         _ => format!("0x{}", hex_encode(row)),
+    };
+    match mode_upper {
+        "" | "OFF" => raw,
+        "MARKER" => tidb_base::redact::string("MARKER", &raw),
+        _ => format!("<redacted {} bytes>", row.len()),
     }
 }
 

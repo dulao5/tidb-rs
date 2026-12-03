@@ -295,7 +295,7 @@ fn is_shadow_mutating_expr(expr: &ast::Expr) -> bool {
             let name = f.fn_name.l();
             matches!(
                 name.as_str(),
-                "get_lock" | "release_lock" | "release_all_locks"
+                "get_lock" | "release_lock" | "release_all_locks" | "nextval" | "setval"
             ) || (name.as_str() == "last_insert_id" && !f.args.is_empty())
         }
         _ => false,
@@ -690,12 +690,48 @@ impl RowOrderMonitor {
         }
         if let Some(prev) = self.prev_key.as_ref() {
             for (i, item) in self.keys.iter().enumerate() {
-                let collator = collate::get_collator(item.expr.get_type(eval_ctx).get_collate());
-                let (mut cmp, err) = prev[i].compare(type_ctx, &curr[i], collator);
-                if err.is_err() {
-                    self.eval_failed = true;
-                    return;
-                }
+                // Align NULL, ENUM, and SET ordering with `SortExec` (`tidb_chunk::compare`):
+                // - NULL always sorts smallest (`NULL < non-NULL`, including `NULL < JSON`),
+                // - ENUM and SET sort by numeric `.value` ordinal / bitmask, not string name.
+                let mut cmp = match (prev[i].is_null(), curr[i].is_null()) {
+                    (true, true) => 0,
+                    (true, false) => -1,
+                    (false, true) => 1,
+                    (false, false) => match (prev[i].kind(), curr[i].kind()) {
+                        (tidb_types::datum::KindMysqlEnum, tidb_types::datum::KindMysqlEnum) => {
+                            match prev[i]
+                                .get_mysql_enum()
+                                .value
+                                .cmp(&curr[i].get_mysql_enum().value)
+                            {
+                                std::cmp::Ordering::Less => -1,
+                                std::cmp::Ordering::Equal => 0,
+                                std::cmp::Ordering::Greater => 1,
+                            }
+                        }
+                        (tidb_types::datum::KindMysqlSet, tidb_types::datum::KindMysqlSet) => {
+                            match prev[i]
+                                .get_mysql_set()
+                                .value
+                                .cmp(&curr[i].get_mysql_set().value)
+                            {
+                                std::cmp::Ordering::Less => -1,
+                                std::cmp::Ordering::Equal => 0,
+                                std::cmp::Ordering::Greater => 1,
+                            }
+                        }
+                        _ => {
+                            let collator =
+                                collate::get_collator(item.expr.get_type(eval_ctx).get_collate());
+                            let (c, err) = prev[i].compare(type_ctx, &curr[i], collator);
+                            if err.is_err() {
+                                self.eval_failed = true;
+                                return;
+                            }
+                            c
+                        }
+                    },
+                };
                 if item.desc {
                     cmp = -cmp;
                 }
@@ -1184,6 +1220,23 @@ pub trait ShadowCompareHandler: Send + Sync {
 /// registered on `Server`.
 // glue: default wire-digest shadow verdict classifier
 pub fn default_shadow_digest_verdict(input: &ShadowExecInput) -> ShadowExecOutcome {
+    let expected = &input.header.expected;
+    let actual = &input.actual;
+
+    // Exact error parity (`both_error`) takes precedence over external read-TS skip reasons
+    // (e.g. a genuinely nonexistent table/column returning identical 1146/1054 on both Go and
+    // tidb-rs must not be hidden as `skipped_schema_lag`).
+    if actual.result_kind == SHADOW_RESULT_KIND_ERR
+        && expected.result_kind == SHADOW_RESULT_KIND_ERR
+        && actual.err_code == expected.err_code
+        && actual.sql_state == expected.sql_state
+        && actual.err_msg_digest == expected.err_msg_digest
+    {
+        return ShadowExecOutcome {
+            verdict_label: "both_error".to_owned(),
+        };
+    }
+
     if let Some(report) = input.external_report {
         match report.classification {
             ExternalReadClassification::MismatchPlanKvUnderZeroTs => {
@@ -1210,8 +1263,6 @@ pub fn default_shadow_digest_verdict(input: &ShadowExecInput) -> ShadowExecOutco
         }
     }
 
-    let expected = &input.header.expected;
-    let actual = &input.actual;
     // Both Pinned(ts) and ZeroNonKv(0) are deterministic (even when flags bit 0 is 0 for ts=0);
     // only UnpinnedFresh (MaxTS / fresh TSO) uses the unpinned verdict labels.
     let deterministic_ts = input.header.external_read_ts != ExternalReadTs::UnpinnedFresh;

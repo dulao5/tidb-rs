@@ -23,6 +23,8 @@ use tidb_base::{Error, dbterror, errno, go_args, mysql};
 use tidb_chunk::chunk::Chunk;
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 use tidb_expression::{Column, Expr, Schema};
+use tidb_infoschema::infoschema_v2::new_data;
+use tidb_infoschema::new_builder;
 use tidb_kv::context::Context;
 use tidb_kv::key::Key;
 use tidb_kv::kv::{
@@ -31,6 +33,8 @@ use tidb_kv::kv::{
     Transaction, TxnOption, ValueEntry,
 };
 use tidb_kv::version::Version;
+use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+use tidb_parser::model::CIStr;
 use tidb_planner::PhysicalPlanRef;
 use tidb_planner::core::physical_plans::{
     PhysicalHashAgg, PhysicalLimit, PhysicalProjection, PhysicalSort, PhysicalTableDual,
@@ -205,7 +209,7 @@ fn fault_injection_matrix_all_verdicts() {
     let cmp = PlanAwareShadowComparator::new(ShadowComparatorConfig {
         mismatch_buffer: Some(Arc::clone(&buf)),
         mismatch_log_path: None,
-        rulings: None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -579,6 +583,7 @@ approver = "pending-owner"
             custom_toml,
             "",
         ))),
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(
@@ -770,7 +775,7 @@ fn jsonl_ring_buffer_redaction_http_and_prometheus_metrics() {
     let cmp = PlanAwareShadowComparator::new(ShadowComparatorConfig {
         mismatch_buffer: Some(Arc::clone(&buf)),
         mismatch_log_path: Some(log_path.clone()),
-        rulings: None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -900,6 +905,19 @@ impl GlobalVarAccessor for DummyGlobalVars {
     }
 }
 
+struct DummyResponse;
+impl Response for DummyResponse {
+    fn next<'a>(
+        &'a mut self,
+        _: &'a Context,
+    ) -> KvFuture<'a, Option<Box<dyn tidb_kv::kv::ResultSubset>>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn close(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 struct DummyClient;
 impl Client for DummyClient {
     fn send(
@@ -909,10 +927,10 @@ impl Client for DummyClient {
         _: Option<Box<dyn Any + Send + Sync>>,
         _: &ClientSendOption,
     ) -> Box<dyn Response> {
-        unreachable!()
+        Box::new(DummyResponse)
     }
     fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
-        false
+        true
     }
 }
 
@@ -1207,4 +1225,874 @@ async fn write_chunks_with_cancel_streams_order_monitor_across_twenty_rows() {
     assert_eq!(out.first_order_violation_row, Some(15));
     assert_eq!(out.digest.row_count, 20);
     assert_eq!(out.sample_rows.len(), 5, "sample_rows stays bounded at 5");
+}
+
+// ---------------------------------------------------------------------------
+// Real-planner end-to-end tests: keep-order readers, unique keys without BuildKeySolver,
+// PK-ordered LIMIT, global tidb_redact_log hydration, both_error vs schema lag, and rotation.
+// ---------------------------------------------------------------------------
+
+async fn make_o1_infoschema() -> tidb_sessiontxn::sctx::InfoSchemaRef {
+    // Table `o1(id INT PRIMARY KEY, k INT KEY, s VARCHAR(32), f DOUBLE, u INT UNIQUE NULL, nn INT NOT NULL UNIQUE)`
+    let mut id_ft = new_field_type(mysql::TypeLong);
+    id_ft.add_flag(mysql::PriKeyFlag | mysql::NotNullFlag);
+    let id_col = Arc::new(ColumnInfo {
+        id: 1,
+        name: CIStr::new("id"),
+        offset: 0,
+        state: StatePublic,
+        field_type: id_ft,
+        ..Default::default()
+    });
+    let k_col = Arc::new(ColumnInfo {
+        id: 2,
+        name: CIStr::new("k"),
+        offset: 1,
+        state: StatePublic,
+        field_type: new_field_type(mysql::TypeLong),
+        ..Default::default()
+    });
+    let s_col = Arc::new(ColumnInfo {
+        id: 3,
+        name: CIStr::new("s"),
+        offset: 2,
+        state: StatePublic,
+        field_type: new_field_type(mysql::TypeVarchar),
+        ..Default::default()
+    });
+    let f_col = Arc::new(ColumnInfo {
+        id: 4,
+        name: CIStr::new("f"),
+        offset: 3,
+        state: StatePublic,
+        field_type: new_field_type(mysql::TypeDouble),
+        ..Default::default()
+    });
+    let u_col = Arc::new(ColumnInfo {
+        id: 5,
+        name: CIStr::new("u"),
+        offset: 4,
+        state: StatePublic,
+        field_type: new_field_type(mysql::TypeLong), // nullable UNIQUE
+        ..Default::default()
+    });
+    let mut nn_ft = new_field_type(mysql::TypeLong);
+    nn_ft.add_flag(mysql::NotNullFlag | mysql::UniqueKeyFlag);
+    let nn_col = Arc::new(ColumnInfo {
+        id: 6,
+        name: CIStr::new("nn"),
+        offset: 5,
+        state: StatePublic,
+        field_type: nn_ft,
+        ..Default::default()
+    });
+
+    let idx_k = Arc::new(IndexInfo {
+        id: 1,
+        name: CIStr::new("idx_k"),
+        table: CIStr::new("o1"),
+        state: StatePublic,
+        unique: false,
+        primary: false,
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("k"),
+            offset: 1,
+            length: -1,
+            use_changing_type: false,
+        }]),
+        ..Default::default()
+    });
+    let idx_u = Arc::new(IndexInfo {
+        id: 2,
+        name: CIStr::new("idx_u"),
+        table: CIStr::new("o1"),
+        state: StatePublic,
+        unique: true,
+        primary: false,
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("u"),
+            offset: 4,
+            length: -1,
+            use_changing_type: false,
+        }]),
+        ..Default::default()
+    });
+    let idx_nn = Arc::new(IndexInfo {
+        id: 3,
+        name: CIStr::new("idx_nn"),
+        table: CIStr::new("o1"),
+        state: StatePublic,
+        unique: true,
+        primary: false,
+        columns: Some(vec![IndexColumn {
+            name: CIStr::new("nn"),
+            offset: 5,
+            length: -1,
+            use_changing_type: false,
+        }]),
+        ..Default::default()
+    });
+
+    let tbl = TableInfo {
+        id: 200,
+        name: CIStr::new("o1"),
+        state: StatePublic,
+        pk_is_handle: true,
+        columns: Some(vec![id_col, k_col, s_col, f_col, u_col, nn_col]),
+        indices: Some(vec![idx_k, idx_u, idx_nn]),
+        ..Default::default()
+    };
+    let mut db = DBInfo {
+        id: 1,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(tbl)]);
+
+    let mut builder = new_builder(None, None, new_data());
+    builder
+        .init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1)
+        .await
+        .unwrap();
+    Arc::new(builder.build(u64::MAX).await)
+}
+
+struct ConfigurableGlobalVars {
+    redact_log: String,
+}
+impl GlobalVarAccessor for ConfigurableGlobalVars {
+    fn get_global_sys_var(&self, name: &str) -> Result<String, Error> {
+        if name.eq_ignore_ascii_case("tidb_redact_log") {
+            return Ok(self.redact_log.clone());
+        }
+        Ok(tidb_sessionctx::variable::get_sys_var(name)
+            .map(|sv| sv.value.clone())
+            .unwrap_or_default())
+    }
+    fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+    fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+        Ok(String::new())
+    }
+    fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+async fn compile_real_plan(ctx: &mut Box<dyn QueryCtx>, sql: &str) -> PhysicalPlanRef {
+    let se = ctx.as_tidb_session_mut().expect("TiDB session");
+    let stmt = tidb_parser::Parser::new()
+        .parse(sql, &tidb_parser::ParseOptions::default())
+        .expect("parse SQL")
+        .stmts
+        .pop()
+        .expect("single stmt");
+    let _ = se.execute_stmt(stmt, sql).await;
+    se.take_last_executed_plan()
+        .unwrap_or_else(|| panic!("expected compiled PhysicalPlan for `{sql}`"))
+}
+
+#[tokio::test]
+async fn real_planner_keep_order_readers_unique_sort_keys_and_pk_limit() {
+    let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+    let store = Arc::new(DummyStore);
+    let gvars: GlobalVarsFactory = Arc::new(|| Box::new(DummyGlobalVars));
+    let is = make_o1_infoschema().await;
+    let driver = TiDBDriver::new(
+        Arc::clone(&store) as Arc<dyn Storage>,
+        Arc::clone(&store) as Arc<dyn tidb_sessiontxn::sctx::Oracle>,
+        gvars,
+    )
+    .with_info_schema(is);
+    let mut ctx = driver
+        .open_ctx(11, cap, mysql::DefaultCollationID as u8, "test", None)
+        .await
+        .unwrap();
+    ctx.as_tidb_session_mut().unwrap().vars_mut().current_db = "test".to_owned();
+
+    let cmp = PlanAwareShadowComparator::new(ShadowComparatorConfig::default()).unwrap();
+    let exp_asc = digest_of_rows(b"c", &[b"1,a", b"2,b"], 0);
+    let act_desc = digest_of_rows(b"c", &[b"2,b", b"1,a"], 0);
+    let exp_disjoint = digest_of_rows(b"c", &[b"56", b"57", b"58", b"59", b"60"], 0);
+    let act_disjoint = digest_of_rows(b"c", &[b"1", b"2", b"3", b"4", b"5"], 0);
+
+    // 1) Keep-order TableReader / IndexReader on PK, NOT NULL unique, and (k, pk) -> StrictOrdered -> mismatch_order!
+    for sql in [
+        "SELECT id FROM o1 ORDER BY id",
+        "SELECT id, k FROM o1 ORDER BY id",
+        "SELECT nn FROM o1 ORDER BY nn",
+        "SELECT id, k FROM o1 ORDER BY k, id",
+        "SELECT id, s FROM o1 ORDER BY s, id",
+    ] {
+        let plan = compile_real_plan(&mut ctx, sql).await;
+        let analysis = analyze_physical_plan(plan.as_dyn(), sql);
+        assert_eq!(
+            analysis.order_mode,
+            PlanOrderMode::StrictOrdered,
+            "sql=`{sql}` plan=`{}` must be StrictOrdered",
+            analysis.explain_brief
+        );
+        let res = cmp.on_shadow_exec(base_input(
+            sql,
+            exp_asc.clone(),
+            act_desc.clone(),
+            Some(plan),
+        ));
+        assert_eq!(
+            res.verdict_label, "mismatch_order",
+            "reversed `{sql}` must classify as mismatch_order, not match or tie_or_order_diff"
+        );
+    }
+
+    // 2) Keep-order IndexReader on nullable unique (`u`) and non-unique (`k`):
+    //    TiedOrderBy + extract_streaming_sort_keys extracts the index key so reversed output -> mismatch_order!
+    for sql in [
+        "SELECT id, u FROM o1 ORDER BY u",
+        "SELECT id, k FROM o1 ORDER BY k",
+    ] {
+        let plan = compile_real_plan(&mut ctx, sql).await;
+        let analysis = analyze_physical_plan(plan.as_dyn(), sql);
+        assert_eq!(
+            analysis.order_mode,
+            PlanOrderMode::TiedOrderBy,
+            "sql=`{sql}` plan=`{}` must be TiedOrderBy",
+            analysis.explain_brief
+        );
+        let sort_keys = extract_streaming_sort_keys(plan.as_dyn()).unwrap_or_else(|| {
+            panic!(
+                "expected streaming sort keys for `{sql}` ({})",
+                analysis.explain_brief
+            )
+        });
+        assert!(!sort_keys.is_empty());
+
+        let mut reversed_violated = base_input(
+            sql,
+            exp_asc.clone(),
+            act_desc.clone(),
+            Some(Arc::clone(&plan)),
+        );
+        reversed_violated.order_checked = true;
+        reversed_violated.order_violated = true;
+        reversed_violated.first_order_violation_row = Some(1);
+        assert_eq!(
+            cmp.on_shadow_exec(reversed_violated).verdict_label,
+            "mismatch_order",
+            "reversed `{sql}` with RowOrderMonitor violation must classify as mismatch_order"
+        );
+
+        let mut tie_only = base_input(sql, exp_asc.clone(), act_desc.clone(), Some(plan));
+        tie_only.order_checked = true;
+        tie_only.order_violated = false;
+        assert_eq!(
+            cmp.on_shadow_exec(tie_only).verdict_label,
+            "tie_or_order_diff",
+            "monotonic ties on `{sql}` must classify as tie_or_order_diff"
+        );
+    }
+
+    // 3) PK / NOT NULL unique ORDER BY + LIMIT -> StrictOrdered & deterministic limit -> mismatch_rows (NOT nondeterministic_limit)!
+    for sql in [
+        "SELECT id FROM o1 ORDER BY id LIMIT 5",
+        "SELECT nn FROM o1 ORDER BY nn LIMIT 5",
+    ] {
+        let plan = compile_real_plan(&mut ctx, sql).await;
+        let analysis = analyze_physical_plan(plan.as_dyn(), sql);
+        assert_eq!(
+            analysis.order_mode,
+            PlanOrderMode::StrictOrdered,
+            "sql=`{sql}` plan=`{}` must be StrictOrdered",
+            analysis.explain_brief
+        );
+        assert!(
+            !analysis.has_nondeterministic_limit,
+            "sql=`{sql}` plan=`{}` must NOT be marked nondeterministic_limit",
+            analysis.explain_brief
+        );
+        let res = cmp.on_shadow_exec(base_input(
+            sql,
+            exp_disjoint.clone(),
+            act_disjoint.clone(),
+            Some(plan),
+        ));
+        assert_eq!(
+            res.verdict_label, "mismatch_rows",
+            "disjoint rows on `{sql}` must classify as mismatch_rows"
+        );
+    }
+
+    // 4) Non-unique ORDER BY + LIMIT -> nondeterministic_limit when row count matches.
+    let sql_nd = "SELECT id, s FROM o1 ORDER BY s LIMIT 5";
+    let plan_nd = compile_real_plan(&mut ctx, sql_nd).await;
+    let analysis_nd = analyze_physical_plan(plan_nd.as_dyn(), sql_nd);
+    assert!(analysis_nd.has_nondeterministic_limit);
+    assert_eq!(
+        cmp.on_shadow_exec(base_input(
+            sql_nd,
+            exp_disjoint,
+            act_disjoint,
+            Some(plan_nd),
+        ))
+        .verdict_label,
+        "nondeterministic_limit"
+    );
+}
+
+#[tokio::test]
+async fn real_session_honors_global_tidb_redact_log_in_shadow_records() {
+    for mode in ["ON", "MARKER"] {
+        let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+        let store = Arc::new(DummyStore);
+        let mode_owned = mode.to_owned();
+        let gvars: GlobalVarsFactory = Arc::new(move || {
+            Box::new(ConfigurableGlobalVars {
+                redact_log: mode_owned.clone(),
+            })
+        });
+        let driver = Arc::new(TiDBDriver::new(
+            Arc::clone(&store) as Arc<dyn Storage>,
+            Arc::clone(&store) as Arc<dyn tidb_sessiontxn::sctx::Oracle>,
+            gvars,
+        ));
+        let buf = Arc::new(ShadowMismatchBuffer::new(16));
+        let cmp = Arc::new(
+            PlanAwareShadowComparator::new(ShadowComparatorConfig {
+                mismatch_buffer: Some(Arc::clone(&buf)),
+                mismatch_log_path: None,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let server = Server::new(
+            Arc::clone(&driver) as Arc<dyn IDriver>,
+            ServerSessionManager::new_simple(),
+            None,
+        );
+        server.set_shadow_exec_config(ShadowExecConfig {
+            enabled: true,
+            schema_wait_timeout: Duration::ZERO,
+        });
+        server.set_shadow_compare_handler(Some(cmp));
+
+        let ctx = driver
+            .open_ctx(12, cap, mysql::DefaultCollationID as u8, "", None)
+            .await
+            .unwrap();
+        let (server_io, mut _client_io) = tokio::io::duplex(64 * 1024);
+        let brc = BufferedReadConn::new(Box::new(server_io));
+        let mut cc = ClientConn::with_server(12, Arc::clone(&server), brc);
+        cc.set_capability(cap);
+        cc.set_ctx(Some(ctx));
+
+        // Send a real COM_SHADOW_EXEC whose expected digest intentionally mismatches SELECT 'top-secret-42'.
+        let hdr = ShadowEnvelopeHeader {
+            spec_version: SHADOW_ENVELOPE_VERSION,
+            flags: 0,
+            read_ts: 0,
+            external_read_ts: ExternalReadTs::ZeroNonKv,
+            ts_source: ShadowTsSource::LastQueryInfo,
+            expected: digest_of_rows(b"wrong_col", &[b"different"], 0),
+            inner_cmd: mysql::ComQuery,
+        };
+        let pkt = hdr.encode_packet(b"SELECT 'top-secret-42'");
+        cc.dispatch(&pkt).await.expect("dispatch COM_SHADOW_EXEC");
+
+        let recs = buf.snapshot(10);
+        assert_eq!(recs.len(), 1, "mode={mode}: mismatch must be recorded");
+        let rec = &recs[0];
+        if mode == "ON" {
+            assert!(
+                !rec.raw_sql_redacted.contains("top-secret-42"),
+                "ON mode must redact SQL literal: {}",
+                rec.raw_sql_redacted
+            );
+        } else {
+            assert!(
+                rec.raw_sql_redacted.contains('‹') && rec.raw_sql_redacted.contains('›'),
+                "MARKER mode must wrap SQL literal in redaction markers: {}",
+                rec.raw_sql_redacted
+            );
+        }
+        if mode == "ON" {
+            assert!(
+                rec.rs_sample_rows
+                    .iter()
+                    .all(|r| r.starts_with("<redacted ")),
+                "mode={mode}: sample rows must be redacted, got {:?}",
+                rec.rs_sample_rows
+            );
+        } else {
+            assert!(
+                rec.rs_sample_rows
+                    .iter()
+                    .all(|r| r.starts_with('‹') && r.ends_with('›')),
+                "MARKER mode: sample rows must be marker-wrapped, got {:?}",
+                rec.rs_sample_rows
+            );
+        }
+    }
+
+    // Also verify process-wide `redact_log_enabled_store("ON" / "MARKER")` (R1 global atomic)
+    // redacts records on a fresh connection even when `GlobalVarAccessor` returns `"OFF"` and
+    // `vars.enable_redact_log` was never mutated!
+    struct ResetRedactGuard;
+    impl Drop for ResetRedactGuard {
+        fn drop(&mut self) {
+            tidb_base::errors::redact_log_enabled_store("OFF");
+        }
+    }
+    let _reset = ResetRedactGuard;
+    for mode in ["ON", "MARKER"] {
+        tidb_base::errors::redact_log_enabled_store(mode);
+        let cap = mysql::ClientProtocol41 | mysql::ClientDeprecateEOF;
+        let store = Arc::new(DummyStore);
+        let gvars: GlobalVarsFactory = Arc::new(|| Box::new(DummyGlobalVars));
+        let driver = Arc::new(TiDBDriver::new(
+            Arc::clone(&store) as Arc<dyn Storage>,
+            Arc::clone(&store) as Arc<dyn tidb_sessiontxn::sctx::Oracle>,
+            gvars,
+        ));
+        let buf = Arc::new(ShadowMismatchBuffer::new(16));
+        let cmp = Arc::new(
+            PlanAwareShadowComparator::new(ShadowComparatorConfig {
+                mismatch_buffer: Some(Arc::clone(&buf)),
+                mismatch_log_path: None,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let server = Server::new(
+            Arc::clone(&driver) as Arc<dyn IDriver>,
+            ServerSessionManager::new_simple(),
+            None,
+        );
+        server.set_shadow_exec_config(ShadowExecConfig {
+            enabled: true,
+            schema_wait_timeout: Duration::ZERO,
+        });
+        server.set_shadow_compare_handler(Some(cmp));
+
+        let ctx = driver
+            .open_ctx(13, cap, mysql::DefaultCollationID as u8, "", None)
+            .await
+            .unwrap();
+        assert_eq!(ctx.enable_redact_log(), "OFF");
+        let (server_io, mut _client_io) = tokio::io::duplex(64 * 1024);
+        let brc = BufferedReadConn::new(Box::new(server_io));
+        let mut cc = ClientConn::with_server(13, Arc::clone(&server), brc);
+        cc.set_capability(cap);
+        cc.set_ctx(Some(ctx));
+
+        let hdr = ShadowEnvelopeHeader {
+            spec_version: SHADOW_ENVELOPE_VERSION,
+            flags: 0,
+            read_ts: 0,
+            external_read_ts: ExternalReadTs::ZeroNonKv,
+            ts_source: ShadowTsSource::LastQueryInfo,
+            expected: digest_of_rows(b"wrong_col", &[b"different"], 0),
+            inner_cmd: mysql::ComQuery,
+        };
+        cc.dispatch(&hdr.encode_packet(b"SELECT 'atomic-secret-99'"))
+            .await
+            .expect("dispatch COM_SHADOW_EXEC");
+
+        let recs = buf.snapshot(10);
+        assert_eq!(recs.len(), 1);
+        if mode == "ON" {
+            assert!(!recs[0].raw_sql_redacted.contains("atomic-secret-99"));
+        } else {
+            assert!(
+                recs[0].raw_sql_redacted.contains('‹')
+                    && recs[0].raw_sql_redacted.contains('›')
+                    && recs[0].raw_sql_redacted.contains("atomic-secret-99"),
+                "expected MARKER-wrapped SQL, got {}",
+                recs[0].raw_sql_redacted
+            );
+        }
+    }
+    tidb_base::errors::redact_log_enabled_store("OFF");
+
+    // Verify `build_compare_record` honors MARKER on `bound_params_redacted` (`‹...›`).
+    let mut marker_inp = base_input(
+        "SELECT ?",
+        digest_of_rows(b"c", &[b"a"], 0),
+        digest_of_rows(b"c", &[b"b"], 0),
+        None,
+    );
+    marker_inp.redact_mode = "MARKER".to_owned();
+    marker_inp.bound_params_redacted = vec!["secret-param".to_owned()];
+    marker_inp.sample_rows = vec![b"row-secret".to_vec()];
+    let cmp_marker = PlanAwareShadowComparator::new(ShadowComparatorConfig {
+        mismatch_buffer: Some(Arc::new(ShadowMismatchBuffer::new(4))),
+        mismatch_log_path: None,
+        ..Default::default()
+    })
+    .unwrap();
+    cmp_marker.on_shadow_exec(marker_inp);
+    let mrec = &cmp_marker.mismatch_buffer().unwrap().snapshot(1)[0];
+    assert_eq!(
+        mrec.bound_params_redacted,
+        vec!["‹secret-param›".to_owned()]
+    );
+    assert_eq!(mrec.rs_sample_rows, vec!["‹row-secret›".to_owned()]);
+}
+
+#[test]
+fn row_order_monitor_aligns_null_json_and_enum_set_ordinals_with_sort_exec() {
+    let eval_ctx = tidb_sessionctx::exprstatic::new_eval_context(Vec::new());
+    let type_ctx = tidb_expression::context::type_ctx(eval_ctx.as_ref());
+
+    // 1) JSON + NULL: SortExec orders `NULL < JSON` (whereas Datum::compare returned +1).
+    let json_ft = new_field_type(mysql::TypeJSON);
+    let json_key = vec![SortKeyItem {
+        expr: Arc::new(Expr::Column(make_col(1, 0, mysql::TypeJSON))),
+        desc: false,
+    }];
+    let j1 = tidb_types::json::parse_binary_json_from_string(br#"{"a":1}"#).unwrap();
+    let j2 = tidb_types::json::parse_binary_json_from_string(br#"{"a":2}"#).unwrap();
+    let mut chk_json_ok =
+        tidb_chunk::chunk::new_chunk_with_capacity(std::slice::from_ref(&json_ft), 3);
+    chk_json_ok.append_null(0);
+    chk_json_ok.append_json(0, &j1);
+    chk_json_ok.append_json(0, &j2);
+    let mut mon_json_ok = RowOrderMonitor::new(json_key.clone());
+    for i in 0..chk_json_ok.num_rows() {
+        mon_json_ok.observe_row(chk_json_ok.get_row(i), eval_ctx.as_ref(), &type_ctx);
+    }
+    assert!(mon_json_ok.is_checked());
+    assert!(
+        !mon_json_ok.is_violated(),
+        "[NULL, {{\"a\":1}}, {{\"a\":2}}] is valid ASC under SortExec"
+    );
+
+    let mut chk_json_bad = tidb_chunk::chunk::new_chunk_with_capacity(&[json_ft], 2);
+    chk_json_bad.append_json(0, &j1);
+    chk_json_bad.append_null(0);
+    let mut mon_json_bad = RowOrderMonitor::new(json_key);
+    for i in 0..chk_json_bad.num_rows() {
+        mon_json_bad.observe_row(chk_json_bad.get_row(i), eval_ctx.as_ref(), &type_ctx);
+    }
+    assert!(mon_json_bad.is_checked());
+    assert!(
+        mon_json_bad.is_violated(),
+        "[{{\"a\":1}}, NULL] violates ASC under SortExec"
+    );
+    assert_eq!(mon_json_bad.first_violation_row(), Some(1));
+
+    // 2) ENUM('z', 'a'): ordinal 1 ('z') < ordinal 2 ('a') in SortExec, opposite of lexicographic!
+    let mut enum_ft = new_field_type(mysql::TypeEnum);
+    enum_ft.set_elems(Some(vec![b"z".to_vec(), b"a".to_vec()]));
+    let enum_key = vec![SortKeyItem {
+        expr: Arc::new(Expr::Column(Column {
+            unique_id: 1,
+            index: 0,
+            ret_type: Arc::new(enum_ft.clone()),
+            ..Column::default()
+        })),
+        desc: false,
+    }];
+    let e_z = tidb_types::enum_type::Enum {
+        name: b"z".to_vec(),
+        value: 1,
+    };
+    let e_a = tidb_types::enum_type::Enum {
+        name: b"a".to_vec(),
+        value: 2,
+    };
+    let mut chk_enum_ok =
+        tidb_chunk::chunk::new_chunk_with_capacity(std::slice::from_ref(&enum_ft), 2);
+    chk_enum_ok.append_enum(0, &e_z);
+    chk_enum_ok.append_enum(0, &e_a);
+    let mut mon_enum_ok = RowOrderMonitor::new(enum_key.clone());
+    for i in 0..chk_enum_ok.num_rows() {
+        mon_enum_ok.observe_row(chk_enum_ok.get_row(i), eval_ctx.as_ref(), &type_ctx);
+    }
+    assert!(mon_enum_ok.is_checked());
+    assert!(
+        !mon_enum_ok.is_violated(),
+        "ENUM('z', 'a') ordinal order [1='z', 2='a'] is valid ASC"
+    );
+
+    let mut chk_enum_bad = tidb_chunk::chunk::new_chunk_with_capacity(&[enum_ft], 2);
+    chk_enum_bad.append_enum(0, &e_a);
+    chk_enum_bad.append_enum(0, &e_z);
+    let mut mon_enum_bad = RowOrderMonitor::new(enum_key);
+    for i in 0..chk_enum_bad.num_rows() {
+        mon_enum_bad.observe_row(chk_enum_bad.get_row(i), eval_ctx.as_ref(), &type_ctx);
+    }
+    assert!(mon_enum_bad.is_checked());
+    assert!(
+        mon_enum_bad.is_violated(),
+        "ENUM('z', 'a') [2='a', 1='z'] violates ASC ordinal order"
+    );
+
+    // 3) SET('z', 'a'): bitmask 1 ('z') < bitmask 2 ('a') in SortExec.
+    let mut set_ft = new_field_type(mysql::TypeSet);
+    set_ft.set_elems(Some(vec![b"z".to_vec(), b"a".to_vec()]));
+    let set_key = vec![SortKeyItem {
+        expr: Arc::new(Expr::Column(Column {
+            unique_id: 1,
+            index: 0,
+            ret_type: Arc::new(set_ft.clone()),
+            ..Column::default()
+        })),
+        desc: false,
+    }];
+    let s_z = tidb_types::set_type::Set {
+        name: b"z".to_vec(),
+        value: 1,
+    };
+    let s_a = tidb_types::set_type::Set {
+        name: b"a".to_vec(),
+        value: 2,
+    };
+    let mut chk_set_ok = tidb_chunk::chunk::new_chunk_with_capacity(&[set_ft], 2);
+    chk_set_ok.append_set(0, &s_z);
+    chk_set_ok.append_set(0, &s_a);
+    let mut mon_set_ok = RowOrderMonitor::new(set_key);
+    for i in 0..chk_set_ok.num_rows() {
+        mon_set_ok.observe_row(chk_set_ok.get_row(i), eval_ctx.as_ref(), &type_ctx);
+    }
+    assert!(mon_set_ok.is_checked());
+    assert!(!mon_set_ok.is_violated());
+}
+
+#[test]
+fn tied_order_unchecked_topn_order_violation_and_builtin_rulings_r29_r37_r19_r20() {
+    let cmp = PlanAwareShadowComparator::new(ShadowComparatorConfig::default()).unwrap();
+    let exp_asc = digest_of_rows(b"c", &[b"1,a", b"2,b"], 0);
+    let act_desc = digest_of_rows(b"c", &[b"2,b", b"1,a"], 0);
+
+    // 1) B1.2: TiedOrderBy when `order_checked == false` (e.g., unprojected ORDER BY key or eval failure)
+    //    MUST fail strictly to `mismatch_order`, NOT `tie_or_order_diff` (`result-comparison.md` §2.1/§2.3).
+    let non_uniq_sort = make_sort_plan(2, 1, false, false);
+    let mut unchecked_inp = base_input(
+        "SELECT id FROM t ORDER BY val",
+        exp_asc.clone(),
+        act_desc.clone(),
+        Some(non_uniq_sort),
+    );
+    unchecked_inp.order_checked = false;
+    unchecked_inp.order_violated = false;
+    assert_eq!(
+        cmp.on_shadow_exec(unchecked_inp).verdict_label,
+        "mismatch_order"
+    );
+
+    // 2) B1.3: Non-unique TopN returning same multiset in violated order -> `mismatch_order` (NOT `match`!).
+    let non_uniq_topn = make_topn_plan(2, 1, false);
+    assert!(
+        extract_streaming_sort_keys(non_uniq_topn.as_dyn()).is_some(),
+        "PhysicalTopN must expose streaming sort keys for RowOrderMonitor"
+    );
+    let mut topn_violated = base_input(
+        "SELECT id, val FROM t ORDER BY val LIMIT 5",
+        exp_asc.clone(),
+        act_desc,
+        Some(non_uniq_topn),
+    );
+    topn_violated.order_checked = true;
+    topn_violated.order_violated = true;
+    assert_eq!(
+        cmp.on_shadow_exec(topn_violated).verdict_label,
+        "mismatch_order"
+    );
+
+    // 3) M1: Built-in rulings R29 (1142/1143 privilege denial), R37 (1690 BIGINT overflow),
+    //    and R19/R20 (binary `SELECT ?` per-execute column/row typing).
+    let err_1142 = WireDigest {
+        proto_mode: SHADOW_PROTO_MODE_TEXT,
+        result_kind: SHADOW_RESULT_KIND_ERR,
+        err_code: errno::ErrTableaccessDenied,
+        sql_state: *b"42000",
+        err_msg_digest: digest_error_message(
+            b"SELECT command denied to user 'u'@'%' for table 't'",
+        ),
+        ..WireDigest::default()
+    };
+    let mut inp_r29 = base_input("SELECT 1 FROM t", exp_asc.clone(), err_1142, None);
+    inp_r29.actual_err_msg = Some(b"SELECT command denied to user 'u'@'%' for table 't'".to_vec());
+    assert_eq!(cmp.on_shadow_exec(inp_r29).verdict_label, "ruled:R29");
+
+    let err_1690 = WireDigest {
+        proto_mode: SHADOW_PROTO_MODE_TEXT,
+        result_kind: SHADOW_RESULT_KIND_ERR,
+        err_code: errno::ErrDataOutOfRange,
+        sql_state: *b"22003",
+        err_msg_digest: digest_error_message(
+            b"BIGINT value is out of range in '(0 - -9223372036854775808)'",
+        ),
+        ..WireDigest::default()
+    };
+    let mut inp_r37 = base_input(
+        "SELECT 0 - CAST(-9223372036854775808 AS SIGNED)",
+        exp_asc,
+        err_1690,
+        None,
+    );
+    inp_r37.actual_err_msg =
+        Some(b"BIGINT value is out of range in '(0 - -9223372036854775808)'".to_vec());
+    assert_eq!(cmp.on_shadow_exec(inp_r37).verdict_label, "ruled:R37");
+
+    let bin_exp_col = WireDigest {
+        proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
+        ..digest_of_rows(b"col_signed", &[b"1"], 0)
+    };
+    let bin_act_col = WireDigest {
+        proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
+        ..digest_of_rows(b"col_unsigned", &[b"1"], 0)
+    };
+    assert_eq!(
+        cmp.on_shadow_exec(base_input("SELECT ?", bin_exp_col, bin_act_col, None))
+            .verdict_label,
+        "ruled:R20"
+    );
+
+    let bin_exp_row = WireDigest {
+        proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
+        ..digest_of_rows(b"col_same", &[b"-1"], 0)
+    };
+    let bin_act_row = WireDigest {
+        proto_mode: tidb_server::shadow::SHADOW_PROTO_MODE_BINARY,
+        ..digest_of_rows(b"col_same", &[b"18446744073709551615"], 0)
+    };
+    assert_eq!(
+        cmp.on_shadow_exec(base_input("SELECT ?", bin_exp_row, bin_act_row, None))
+            .verdict_label,
+        "ruled:R19"
+    );
+
+    // 4) M2: IS_FREE_LOCK / IS_USED_LOCK classified as nondeterministic_func.
+    let exp_1 = digest_of_rows(b"c", &[b"1"], 0);
+    let act_1 = digest_of_rows(b"c", &[b"0"], 0);
+    for sql in ["SELECT IS_FREE_LOCK('k')", "SELECT IS_USED_LOCK('k')"] {
+        assert_eq!(
+            cmp.on_shadow_exec(base_input(
+                sql,
+                exp_1.clone(),
+                act_1.clone(),
+                Some(Arc::new(PhysicalTableDual::default())),
+            ))
+            .verdict_label,
+            "nondeterministic_func",
+            "sql={sql}"
+        );
+    }
+}
+
+#[test]
+fn both_error_precedes_skipped_schema_lag_and_jsonl_rotates_with_match_sampling() {
+    let dir =
+        std::env::temp_dir().join(format!("tidb-rs-shadow-rotate-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("mismatches.jsonl");
+
+    // 1) Identical 1146 error on Go and tidb-rs MUST classify as `both_error`, even when
+    //    `external_report` tagged `SkippedSchemaLag` (e.g. under `--shadow-schema-wait-timeout=0s`).
+    let cmp = PlanAwareShadowComparator::new(ShadowComparatorConfig {
+        mismatch_buffer: Some(Arc::new(ShadowMismatchBuffer::new(16))),
+        mismatch_log_path: Some(log_path.clone()),
+        mismatch_log_max_bytes: 600,
+        mismatch_log_max_backups: 2,
+        match_sample_permille: 500, // sample 50% of matches into JSONL only
+        rulings: None,
+    })
+    .unwrap();
+
+    let err_1146 = WireDigest {
+        proto_mode: SHADOW_PROTO_MODE_TEXT,
+        result_kind: SHADOW_RESULT_KIND_ERR,
+        err_code: errno::ErrNoSuchTable,
+        sql_state: *b"42S02",
+        err_msg_digest: digest_error_message(b"Table 'test.nosuch' doesn't exist"),
+        ..WireDigest::default()
+    };
+    let mut both_err_lag = base_input("SELECT * FROM nosuch", err_1146.clone(), err_1146, None);
+    both_err_lag
+        .external_report
+        .as_mut()
+        .unwrap()
+        .classification = ExternalReadClassification::SkippedSchemaLag {
+        external_ts: 500,
+        synced_ts: 400,
+        err_code: errno::ErrNoSuchTable,
+    };
+    assert_eq!(cmp.on_shadow_exec(both_err_lag).verdict_label, "both_error");
+
+    // 2) Write enough mismatch records to force multiple rotations (> 2 backups), verifying bounded
+    //    backup count (`.1` and `.2` exist, `.3` never exists).
+    let exp = digest_of_rows(b"c", &[b"a"], 0);
+    let act = digest_of_rows(b"c", &[b"b"], 0);
+    for i in 0..10u64 {
+        let mut inp = base_input(
+            &format!("SELECT {i} FROM t"),
+            exp.clone(),
+            act.clone(),
+            Some(make_table_reader_plan(true)),
+        );
+        inp.conn_id = i;
+        assert_eq!(cmp.on_shadow_exec(inp).verdict_label, "mismatch_rows");
+    }
+    assert!(log_path.exists(), "active JSONL file must exist");
+    assert!(
+        dir.join("mismatches.jsonl.1").exists(),
+        "rotation must produce .1 backup"
+    );
+    assert!(
+        dir.join("mismatches.jsonl.2").exists(),
+        "rotation must produce .2 backup"
+    );
+    assert!(
+        !dir.join("mismatches.jsonl.3").exists(),
+        "max_backups=2 must prevent .3 from existing"
+    );
+
+    // 3) Verify match_sample_permille records sampled matches in JSONL without polluting ring buffer.
+    let buf_before = cmp.mismatch_buffer().unwrap().len();
+    let sample_dir = dir.join("sample");
+    std::fs::create_dir_all(&sample_dir).unwrap();
+    let sample_path = sample_dir.join("sample.jsonl");
+    let sample_cmp = PlanAwareShadowComparator::new(ShadowComparatorConfig {
+        mismatch_buffer: Some(Arc::new(ShadowMismatchBuffer::new(16))),
+        mismatch_log_path: Some(sample_path.clone()),
+        mismatch_log_max_bytes: 0,
+        mismatch_log_max_backups: 0,
+        match_sample_permille: 500,
+        rulings: None,
+    })
+    .unwrap();
+    for _ in 0..4 {
+        assert_eq!(
+            sample_cmp
+                .on_shadow_exec(base_input(
+                    "SELECT 1",
+                    exp.clone(),
+                    exp.clone(),
+                    Some(make_table_reader_plan(true)),
+                ))
+                .verdict_label,
+            "match"
+        );
+    }
+    assert_eq!(
+        sample_cmp.mismatch_buffer().unwrap().len(),
+        0,
+        "sampled matches must never pollute mismatch ring buffer"
+    );
+    let sampled_lines: Vec<String> = std::fs::read_to_string(&sample_path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        sampled_lines.len(),
+        4,
+        "500 permille samples seq 0..500 out of each 1000 (first 4 match seqs 0,1,2,3)"
+    );
+    assert_eq!(cmp.mismatch_buffer().unwrap().len(), buf_before);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

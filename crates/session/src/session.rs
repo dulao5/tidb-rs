@@ -1038,6 +1038,16 @@ pub fn load_common_global_variables(vars: &mut SessionVars) -> Result<(), Error>
             vars.set_system_var("wait_timeout", &var_val)?;
         }
     }
+    // `tidb_redact_log` is registered as ScopeGlobal-only (so `session_cache` does not include
+    // it); hydrate `SessionVars.enable_redact_log` from the global sysvar at session init so
+    // session logs and shadow diagnostics respect global `ON`/`MARKER` settings.
+    if let Ok(redact) = vars
+        .global_vars_accessor
+        .get_global_sys_var("tidb_redact_log")
+        && !redact.is_empty()
+    {
+        vars.enable_redact_log = redact;
+    }
     Ok(())
 }
 
