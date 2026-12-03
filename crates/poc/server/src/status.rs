@@ -101,6 +101,8 @@ pub struct StatusInfo {
     /// Opt-in plaintext `GET /health` probe support when cluster TLS is enabled
     /// (`status.plaintext-health-check`, default `false`, `#594`, ruling `R43`).
     pub plaintext_health_check: bool,
+    /// Optional bounded shadow-read mismatch ring buffer (`GET /shadow/mismatches`).
+    pub shadow_mismatches: Option<Arc<tidb_server::shadow_compare::ShadowMismatchBuffer>>,
 }
 
 impl StatusInfo {
@@ -719,6 +721,14 @@ async fn handle(req: Request<Incoming>, info: &StatusInfo) -> Response<Body> {
                 err.to_string(),
             ),
         },
+        (&Method::GET, "/shadow/mismatches") => response(
+            StatusCode::OK,
+            "application/json",
+            tidb_server::http_status::shadow_mismatches_json(
+                info.shadow_mismatches.as_deref(),
+                req.uri().query(),
+            ),
+        ),
         (&Method::POST, "/settings") => handle_settings(req).await,
         _ => response(
             StatusCode::NOT_FOUND,
@@ -1185,6 +1195,7 @@ pub(crate) mod tests {
             health: Arc::new(AtomicBool::new(true)),
             cluster_tls: None,
             plaintext_health_check: false,
+            shadow_mismatches: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1250,6 +1261,17 @@ pub(crate) mod tests {
             config_json["security"]["session-token-signing-cert"].is_string(),
             "/config security.session-token-signing-cert missing: {config_body}"
         );
+
+        let shadow_resp = get(addr, "/shadow/mismatches?limit=10").await;
+        assert!(
+            shadow_resp.starts_with("HTTP/1.1 200 OK"),
+            "/shadow/mismatches: {shadow_resp}"
+        );
+        let shadow_body = shadow_resp.split("\r\n\r\n").nth(1).unwrap();
+        let shadow_json: serde_json::Value =
+            serde_json::from_str(shadow_body).expect("valid /shadow/mismatches JSON");
+        assert_eq!(shadow_json["count"], 0);
+        assert_eq!(shadow_json["capacity"], 0);
 
         for path in ["/", "/info", "/metrics/x"] {
             let resp = get(addr, path).await;
@@ -1555,6 +1577,7 @@ pub(crate) mod tests {
                 health: Arc::new(AtomicBool::new(true)),
                 cluster_tls: None,
                 plaintext_health_check: false,
+                shadow_mismatches: None,
             };
             let handle = tokio::spawn(async move {
                 serve(listener, info, async move {
@@ -1639,6 +1662,7 @@ pub(crate) mod tests {
                     health: Arc::new(AtomicBool::new(true)),
                     cluster_tls: None,
                     plaintext_health_check: false,
+                    shadow_mismatches: None,
                 };
                 let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
                 let status_ctrl = ctrl_handle.clone();
@@ -1804,6 +1828,7 @@ pub(crate) mod tests {
             health: Arc::new(AtomicBool::new(true)),
             cluster_tls: None,
             plaintext_health_check: false,
+            shadow_mismatches: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -1983,6 +2008,7 @@ pub(crate) mod tests {
             health: Arc::clone(&health),
             cluster_tls: None,
             plaintext_health_check: false,
+            shadow_mismatches: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = stop_rx.await;
@@ -2180,6 +2206,7 @@ pub(crate) mod tests {
             health: health.unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
             cluster_tls,
             plaintext_health_check,
+            shadow_mismatches: None,
         };
         let handle = tokio::spawn(serve(listener, info, async move {
             let _ = rx.await;
@@ -2744,5 +2771,69 @@ pub(crate) mod tests {
             ),
             other => panic!("expected rustls::Error::General, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn serves_shadow_mismatches_with_limit() {
+        let buf = Arc::new(tidb_server::shadow_compare::ShadowMismatchBuffer::new(10));
+        for conn_id in [11u64, 22u64] {
+            buf.push(tidb_server::shadow_compare::ShadowCompareRecord {
+                timestamp: "2026-12-03T00:00:00.000000Z".to_owned(),
+                conn_id,
+                sql_digest: "deadbeef".to_owned(),
+                normalized_sql: "select ?".to_owned(),
+                raw_sql_redacted: "SELECT ?".to_owned(),
+                param_types: Vec::new(),
+                bound_params_redacted: Vec::new(),
+                read_ts: 450_000 + conn_id,
+                ts_source: "last_query_info",
+                ts_pinned: true,
+                proto_mode: "text",
+                verdict: "mismatch_rows".to_owned(),
+                blocked_by: None,
+                ruling_id: None,
+                expected_digest: tidb_server::shadow_compare::WireDigestSummary::from(
+                    &tidb_server::shadow::WireDigest::default(),
+                ),
+                actual_digest: tidb_server::shadow_compare::WireDigestSummary::from(
+                    &tidb_server::shadow::WireDigest::default(),
+                ),
+                rs_explain_brief: Some("TableReader".to_owned()),
+                rs_sample_rows: Vec::new(),
+                sample_truncated: false,
+                duration_us: 42,
+            });
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let info = StatusInfo {
+            version: "8.0.11-TiDB-v8.5.8-tidb-rs".to_owned(),
+            git_hash: "abc".to_owned(),
+            listen_host: "127.0.0.1".to_owned(),
+            session_mgr: None,
+            label_updater: None,
+            upgrade_guard: None,
+            health: Arc::new(AtomicBool::new(true)),
+            cluster_tls: None,
+            plaintext_health_check: false,
+            shadow_mismatches: Some(buf),
+        };
+        let handle = tokio::spawn(serve(listener, info, async move {
+            let _ = rx.await;
+        }));
+
+        let resp = get(addr, "/shadow/mismatches?limit=1").await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let body = resp.split("\r\n\r\n").nth(1).unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).expect("valid JSON");
+        assert_eq!(json["count"], 1);
+        assert_eq!(json["capacity"], 10);
+        assert_eq!(json["records"][0]["conn_id"], 22);
+        assert_eq!(json["records"][0]["verdict"], "mismatch_rows");
+
+        let _ = tx.send(());
+        let _ = handle.await;
     }
 }

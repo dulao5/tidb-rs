@@ -194,6 +194,32 @@ struct Args {
     /// Slow query log file path (`--log-slow-query`).
     #[arg(long, default_value = "")]
     log_slow_query: String,
+    /// Enable opt-in `COM_SHADOW_EXEC (0xf8)` shadow read comparison (default: false).
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    shadow_exec_enabled: bool,
+    /// Optional JSONL output file for shadow read mismatch records (`--shadow-mismatch-log`).
+    #[arg(long)]
+    shadow_mismatch_log: Option<PathBuf>,
+    /// Maximum records retained in memory for `GET /shadow/mismatches` (default: 1000).
+    #[arg(
+        long,
+        default_value_t = tidb_server::shadow_compare::DEFAULT_SHADOW_MISMATCH_BUFFER_SIZE
+    )]
+    shadow_mismatch_buffer_size: usize,
+    /// Bounded wait duration for pinned shadow read timestamps lagging behind local schema sync
+    /// (Go duration string, e.g. `0s` or `50ms`; default: `0s`).
+    #[arg(long, value_name = "DURATION", default_value = "0s")]
+    shadow_schema_wait_timeout: String,
+}
+
+/// Parses `--shadow-schema-wait-timeout` (`0` / `0s` disables waiting; negative values error).
+fn parse_shadow_schema_wait_timeout(s: &str) -> Result<Duration, String> {
+    let ns = tidb_base::gostd::time::parse_duration(s)
+        .or_else(|_| tidb_base::gostd::time::parse_duration(&format!("{s}s")))?;
+    if ns < 0 {
+        return Err(format!("negative shadow-schema-wait-timeout: {s}"));
+    }
+    Ok(Duration::from_nanos(ns as u64))
 }
 
 /// Parses a TiDB `lease` string (`cmd/tidb-server/main.go:463-472,712-719`):
@@ -1102,6 +1128,41 @@ fn main() {
             },
             Poc(Factory),
         }
+        let (shadow_mismatches, shadow_setup) = if args.shadow_exec_enabled {
+            let schema_wait_timeout =
+                parse_shadow_schema_wait_timeout(&args.shadow_schema_wait_timeout).map_err(
+                    |e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid --shadow-schema-wait-timeout: {e}"),
+                        )
+                    },
+                )?;
+            let buf = std::sync::Arc::new(
+                tidb_server::shadow_compare::ShadowMismatchBuffer::new(
+                    args.shadow_mismatch_buffer_size,
+                ),
+            );
+            let comparator = tidb_server::shadow_compare::PlanAwareShadowComparator::new(
+                tidb_server::shadow_compare::ShadowComparatorConfig {
+                    mismatch_buffer: Some(std::sync::Arc::clone(&buf)),
+                    mismatch_log_path: args.shadow_mismatch_log.clone(),
+                    rulings: None,
+                },
+            )
+            .map_err(|e| {
+                std::io::Error::other(format!("failed to open --shadow-mismatch-log: {e}"))
+            })?;
+            let cfg = tidb_server::shadow::ShadowExecConfig {
+                enabled: true,
+                schema_wait_timeout,
+            };
+            let handler: std::sync::Arc<dyn tidb_server::shadow::ShadowCompareHandler> =
+                std::sync::Arc::new(comparator);
+            (Some(buf), Some((cfg, handler)))
+        } else {
+            (None, None)
+        };
         let engine_init = if args.protocol_engine == "server" {
             tidb_base::log_info!(
                 "MySQL protocol engine set to ported tidb-server transport (Part 2c command loop + handshake + TLS)",
@@ -1129,6 +1190,10 @@ fn main() {
                 std::sync::Arc::clone(&server_ready),
             );
             tidb_server.set_port(effective_port);
+            if let Some((shadow_cfg, shadow_handler)) = shadow_setup {
+                tidb_server.set_shadow_exec_config(shadow_cfg);
+                tidb_server.set_shadow_compare_handler(Some(shadow_handler));
+            }
             if let Some(ref s) = sync {
                 let domain_hooks: std::sync::Arc<dyn tidb_server::server::DomainHooks> =
                     std::sync::Arc::new(PocDomainHooks { sync: s.clone() });
@@ -1277,6 +1342,7 @@ fn main() {
                 health: std::sync::Arc::clone(&health),
                 cluster_tls: status_cluster_tls,
                 plaintext_health_check: tidb_cfg.status.plaintext_health_check,
+                shadow_mismatches,
             };
             let status_ctrl = ctrl_handle.clone();
             ctrl_handle.spawn(async move {
@@ -2305,5 +2371,46 @@ mod tests {
                 .grpc_connection_count,
             4
         );
+    }
+
+    #[test]
+    fn shadow_exec_cli_flags_default_off_and_parse_custom_values() {
+        let default_args = Args::try_parse_from(["tidb-server"]).unwrap();
+        assert!(!default_args.shadow_exec_enabled);
+        assert!(default_args.shadow_mismatch_log.is_none());
+        assert_eq!(
+            default_args.shadow_mismatch_buffer_size,
+            tidb_server::shadow_compare::DEFAULT_SHADOW_MISMATCH_BUFFER_SIZE
+        );
+        assert_eq!(default_args.shadow_schema_wait_timeout, "0s");
+        assert_eq!(
+            super::parse_shadow_schema_wait_timeout(&default_args.shadow_schema_wait_timeout)
+                .unwrap(),
+            Duration::ZERO
+        );
+
+        let custom_args = Args::try_parse_from([
+            "tidb-server",
+            "--shadow-exec-enabled=true",
+            "--shadow-mismatch-log",
+            "/tmp/shadow-mismatches.jsonl",
+            "--shadow-mismatch-buffer-size",
+            "250",
+            "--shadow-schema-wait-timeout",
+            "50ms",
+        ])
+        .unwrap();
+        assert!(custom_args.shadow_exec_enabled);
+        assert_eq!(
+            custom_args.shadow_mismatch_log.as_deref(),
+            Some(std::path::Path::new("/tmp/shadow-mismatches.jsonl"))
+        );
+        assert_eq!(custom_args.shadow_mismatch_buffer_size, 250);
+        assert_eq!(
+            super::parse_shadow_schema_wait_timeout(&custom_args.shadow_schema_wait_timeout)
+                .unwrap(),
+            Duration::from_millis(50)
+        );
+        assert!(super::parse_shadow_schema_wait_timeout("-5ms").is_err());
     }
 }

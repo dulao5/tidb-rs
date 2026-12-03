@@ -238,6 +238,33 @@ impl ClientConn {
                     }
                 }
 
+                if let Some(sink) = self.shadow_sink.as_mut() {
+                    let param_types = stmt.get_params_type().to_vec();
+                    let bound_params = args[..num_params]
+                        .iter()
+                        .map(|p| {
+                            if p.is_null {
+                                "NULL".to_owned()
+                            } else {
+                                let preview = &p.val[..p.val.len().min(64)];
+                                match std::str::from_utf8(preview) {
+                                    Ok(s) if s.chars().all(|c| !c.is_control()) => s.to_owned(),
+                                    _ => {
+                                        let mut h = String::with_capacity(2 + preview.len() * 2);
+                                        h.push_str("0x");
+                                        for &b in preview {
+                                            use std::fmt::Write as _;
+                                            let _ = write!(&mut h, "{b:02x}");
+                                        }
+                                        h
+                                    }
+                                }
+                            }
+                        })
+                        .collect();
+                    sink.set_bound_params(param_types, bound_params);
+                }
+
                 self.execute_plan_cache_stmt_ref(&mut *stmt, &args[..num_params], use_cursor)
                     .await
             }

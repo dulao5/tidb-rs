@@ -1615,5 +1615,54 @@ pub fn init_stats_metrics() {
     LazyLock::force(&READ_STATS_HISTOGRAM);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Shadow read comparison metrics (opt-in COM_SHADOW_EXEC, `tidbrs_shadow_*`).
+
+static SHADOW_COMPARE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidbrs", "shadow", "compare_total"),
+        "Total shadow read comparisons by verdict.",
+        &["verdict"],
+    )
+});
+
+static SHADOW_UNSUPPORTED_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidbrs", "shadow", "unsupported_total"),
+        "Total shadow read comparisons classified as unsupported, by block or reason.",
+        &["block"],
+    )
+});
+
+static SHADOW_COMPARE_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
+    histogram(
+        ("tidbrs", "shadow", "compare_duration_seconds"),
+        "Bucketed duration (s) of shadow read execution and comparison.",
+        exp_buckets(0.0001, 2.0, 20),
+    )
+});
+
+/// Record one shadow read comparison verdict and duration (`tidbrs_shadow_compare_total{verdict}`
+/// and `tidbrs_shadow_compare_duration_seconds`).
+pub fn shadow_compare(verdict: &str, duration: Duration) {
+    SHADOW_COMPARE_TOTAL.with_label_values(&[verdict]).inc();
+    SHADOW_COMPARE_DURATION.observe(duration.as_secs_f64());
+}
+
+/// Record one unsupported shadow read comparison under `tidbrs_shadow_unsupported_total{block}`.
+pub fn shadow_unsupported(block: &str) {
+    SHADOW_UNSUPPORTED_TOTAL.with_label_values(&[block]).inc();
+}
+
+/// Current value of `tidbrs_shadow_compare_total{verdict}` (tests).
+pub fn shadow_compare_total(verdict: &str) -> u64 {
+    SHADOW_COMPARE_TOTAL.with_label_values(&[verdict]).get()
+}
+
+/// Current value of `tidbrs_shadow_unsupported_total{block}` (tests).
+pub fn shadow_unsupported_total(block: &str) -> u64 {
+    SHADOW_UNSUPPORTED_TOTAL.with_label_values(&[block]).get()
+}
+
 #[cfg(test)]
 mod tests;

@@ -17,10 +17,15 @@ use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 use tidb_base::{Error, dbterror, errno, go_args, mysql};
+use tidb_chunk::row::Row;
+use tidb_expression::{EvalContext, EvalState, ExprRef};
 use tidb_parser::ast;
 use tidb_planner::PhysicalPlanRef;
 use tidb_session::{ExternalReadClassification, ExternalReadConfig, ExternalReadReport};
 use tidb_sessiontxn::sctx::ExternalReadTs;
+use tidb_types::collate;
+use tidb_types::context::Context as TypeContext;
+use tidb_types::datum::Datum;
 
 /// Opt-in MySQL extension command opcode for shadow execution (`specs/tiproxy-shadow-reads/brief.md` §3.3.1).
 pub const COM_SHADOW_EXEC: u8 = 0xf8;
@@ -84,13 +89,229 @@ pub fn is_shadow_unsupported_error(err: &Error) -> bool {
         && String::from_utf8_lossy(&err.get_msg()).contains(SHADOW_UNSUPPORTED_PREFIX)
 }
 
-// glue: checks whether a parsed SELECT has no locking clause and no INTO clause
+// glue: visits expressions inside an ast::Expr recursively, short-circuiting on first match
+pub(crate) fn ast_expr_any(expr: &ast::Expr, pred: &mut impl FnMut(&ast::Expr) -> bool) -> bool {
+    if pred(expr) {
+        return true;
+    }
+    match expr {
+        ast::Expr::Binary(b) => ast_expr_any(&b.l, pred) || ast_expr_any(&b.r, pred),
+        ast::Expr::Unary(u) => ast_expr_any(&u.v, pred),
+        ast::Expr::FuncCall(f) => f.args.iter().any(|a| ast_expr_any(a, pred)),
+        ast::Expr::FuncCast(c) => ast_expr_any(&c.expr, pred),
+        ast::Expr::JSONSumCrc32(j) => ast_expr_any(&j.expr, pred),
+        ast::Expr::Aggregate(a) => {
+            a.args.iter().any(|e| ast_expr_any(e, pred))
+                || a.order
+                    .as_ref()
+                    .is_some_and(|o| o.items.iter().any(|it| ast_expr_any(&it.expr, pred)))
+        }
+        ast::Expr::Window(w) => w.args.iter().any(|e| ast_expr_any(e, pred)),
+        ast::Expr::Paren(inner) => ast_expr_any(inner, pred),
+        ast::Expr::PatternIn(p) => {
+            ast_expr_any(&p.expr, pred)
+                || p.list.iter().any(|e| ast_expr_any(e, pred))
+                || p.sel.as_ref().is_some_and(|s| ast_expr_any(s, pred))
+        }
+        ast::Expr::PatternLike(p) => ast_expr_any(&p.expr, pred) || ast_expr_any(&p.pattern, pred),
+        ast::Expr::PatternRegexp(p) => {
+            ast_expr_any(&p.expr, pred) || ast_expr_any(&p.pattern, pred)
+        }
+        ast::Expr::Between(b) => {
+            ast_expr_any(&b.expr, pred)
+                || ast_expr_any(&b.left, pred)
+                || ast_expr_any(&b.right, pred)
+        }
+        ast::Expr::IsNull(n) => ast_expr_any(&n.expr, pred),
+        ast::Expr::IsTruth(t) => ast_expr_any(&t.expr, pred),
+        ast::Expr::Case(c) => {
+            c.value.as_ref().is_some_and(|v| ast_expr_any(v, pred))
+                || c.when_clauses
+                    .iter()
+                    .any(|w| ast_expr_any(&w.expr, pred) || ast_expr_any(&w.result, pred))
+                || c.else_clause
+                    .as_ref()
+                    .is_some_and(|e| ast_expr_any(e, pred))
+        }
+        ast::Expr::Subquery(sq) => ast_result_set_any_expr(&sq.query, pred),
+        ast::Expr::Exists(ex) => ast_expr_any(&ex.sel, pred),
+        ast::Expr::CompareSubquery(cs) => ast_expr_any(&cs.l, pred) || ast_expr_any(&cs.r, pred),
+        ast::Expr::Variable(v) => v.value.as_ref().is_some_and(|e| ast_expr_any(e, pred)),
+        ast::Expr::Row(r) => r.values.iter().any(|e| ast_expr_any(e, pred)),
+        ast::Expr::SetCollation(sc) => ast_expr_any(&sc.expr, pred),
+        ast::Expr::MatchAgainst(ma) => ast_expr_any(&ma.against, pred),
+        ast::Expr::Column(_)
+        | ast::Expr::Value(_)
+        | ast::Expr::ParamMarker(_)
+        | ast::Expr::Default(_)
+        | ast::Expr::Values(_)
+        | ast::Expr::TableName(_)
+        | ast::Expr::TimeUnit(_)
+        | ast::Expr::GetFormatSelector(_)
+        | ast::Expr::TrimDirection(_)
+        | ast::Expr::Position(_)
+        | ast::Expr::Unported(_) => false,
+    }
+}
+
+// glue: visits expressions inside an ast::ResultSetNode recursively
+fn ast_result_set_any_expr(
+    rs: &ast::ResultSetNode,
+    pred: &mut impl FnMut(&ast::Expr) -> bool,
+) -> bool {
+    match rs {
+        ast::ResultSetNode::Select(sel) => ast_select_any_expr(sel, pred),
+        ast::ResultSetNode::SetOpr(opr) => ast_set_opr_any_expr(opr, pred),
+        ast::ResultSetNode::TableSource(ts) => ast_result_set_any_expr(&ts.source, pred),
+        ast::ResultSetNode::Join(j) => {
+            j.left
+                .as_ref()
+                .is_some_and(|l| ast_result_set_any_expr(l, pred))
+                || j.right
+                    .as_ref()
+                    .is_some_and(|r| ast_result_set_any_expr(r, pred))
+                || j.on.as_ref().is_some_and(|o| ast_expr_any(&o.expr, pred))
+        }
+        ast::ResultSetNode::TableName(_) | ast::ResultSetNode::Unported(_) => false,
+    }
+}
+
+// glue: visits expressions inside an ast::SelectStmt recursively
+fn ast_select_any_expr(sel: &ast::SelectStmt, pred: &mut impl FnMut(&ast::Expr) -> bool) -> bool {
+    if sel
+        .with
+        .as_ref()
+        .is_some_and(|w| w.ctes.iter().any(|cte| ast_expr_any(&cte.query, pred)))
+    {
+        return true;
+    }
+    if sel
+        .lists
+        .iter()
+        .any(|row| row.values.iter().any(|e| ast_expr_any(e, pred)))
+    {
+        return true;
+    }
+    if sel
+        .fields
+        .fields
+        .iter()
+        .any(|f| f.expr.as_ref().is_some_and(|e| ast_expr_any(e, pred)))
+    {
+        return true;
+    }
+    if sel.from.as_ref().is_some_and(|f| {
+        f.table_refs
+            .left
+            .as_ref()
+            .is_some_and(|l| ast_result_set_any_expr(l, pred))
+            || f.table_refs
+                .right
+                .as_ref()
+                .is_some_and(|r| ast_result_set_any_expr(r, pred))
+            || f.table_refs
+                .on
+                .as_ref()
+                .is_some_and(|o| ast_expr_any(&o.expr, pred))
+    }) {
+        return true;
+    }
+    if sel.where_.as_ref().is_some_and(|e| ast_expr_any(e, pred)) {
+        return true;
+    }
+    if sel
+        .group_by
+        .as_ref()
+        .is_some_and(|g| g.items.iter().any(|it| ast_expr_any(&it.expr, pred)))
+    {
+        return true;
+    }
+    if sel
+        .having
+        .as_ref()
+        .is_some_and(|h| ast_expr_any(&h.expr, pred))
+    {
+        return true;
+    }
+    if sel
+        .order_by
+        .as_ref()
+        .is_some_and(|o| o.items.iter().any(|it| ast_expr_any(&it.expr, pred)))
+    {
+        return true;
+    }
+    if sel.limit.as_ref().is_some_and(|l| {
+        ast_expr_any(&l.count, pred) || l.offset.as_ref().is_some_and(|o| ast_expr_any(o, pred))
+    }) {
+        return true;
+    }
+    false
+}
+
+// glue: visits expressions inside an ast::SetOprSelectList recursively
+fn ast_set_opr_list_any_expr(
+    list: &ast::SetOprSelectList,
+    pred: &mut impl FnMut(&ast::Expr) -> bool,
+) -> bool {
+    list.selects.iter().any(|node| match node {
+        ast::SetOprNode::Select(sel) => ast_select_any_expr(sel, pred),
+        ast::SetOprNode::List(sub) => ast_set_opr_list_any_expr(sub, pred),
+        ast::SetOprNode::Unported(_) => false,
+    })
+}
+
+// glue: visits expressions inside an ast::SetOprStmt recursively
+fn ast_set_opr_any_expr(opr: &ast::SetOprStmt, pred: &mut impl FnMut(&ast::Expr) -> bool) -> bool {
+    ast_set_opr_list_any_expr(&opr.select_list, pred)
+        || opr
+            .order_by
+            .as_ref()
+            .is_some_and(|o| o.items.iter().any(|it| ast_expr_any(&it.expr, pred)))
+        || opr.limit.as_ref().is_some_and(|l| {
+            ast_expr_any(&l.count, pred) || l.offset.as_ref().is_some_and(|o| ast_expr_any(o, pred))
+        })
+}
+
+// glue: visits all expressions inside an eligible read ast::Stmt
+pub(crate) fn ast_stmt_any_expr(
+    stmt: &ast::Stmt,
+    pred: &mut impl FnMut(&ast::Expr) -> bool,
+) -> bool {
+    match stmt {
+        ast::Stmt::Select(sel) => ast_select_any_expr(sel, pred),
+        ast::Stmt::SetOpr(opr) => ast_set_opr_any_expr(opr, pred),
+        ast::Stmt::Explain(exp) => ast_stmt_any_expr(&exp.stmt, pred),
+        _ => false,
+    }
+}
+
+// glue: returns true if an expression can mutate session or lock state (user-var assignment,
+// LAST_INSERT_ID(expr), GET_LOCK/RELEASE_LOCK/RELEASE_ALL_LOCKS)
+fn is_shadow_mutating_expr(expr: &ast::Expr) -> bool {
+    match expr {
+        // `@x := expr` mutates session user variables.
+        ast::Expr::Variable(v) => !v.is_system && v.value.is_some(),
+        ast::Expr::FuncCall(f) => {
+            let name = f.fn_name.l();
+            matches!(
+                name.as_str(),
+                "get_lock" | "release_lock" | "release_all_locks"
+            ) || (name.as_str() == "last_insert_id" && !f.args.is_empty())
+        }
+        _ => false,
+    }
+}
+
+// glue: checks whether a parsed SELECT has no locking, INTO, or session/lock-mutating expressions
 fn is_shadow_read_select(sel: &ast::SelectStmt) -> bool {
     let has_lock = sel
         .lock_info
         .as_ref()
         .is_some_and(|li| li.lock_type != ast::SelectLockType::None || li.unported.is_some());
-    !has_lock && sel.select_into_opt.is_none()
+    if has_lock || sel.select_into_opt.is_some() {
+        return false;
+    }
+    !ast_select_any_expr(sel, &mut is_shadow_mutating_expr)
 }
 
 // glue: checks whether every arm of a UNION/EXCEPT/INTERSECT list is an eligible read SELECT
@@ -103,8 +324,10 @@ fn is_shadow_read_set_opr_list(list: &ast::SetOprSelectList) -> bool {
 }
 
 /// Returns `true` iff `stmt` is a read-only statement eligible for `COM_SHADOW_EXEC`
-/// (`SELECT` without locking clauses or `INTO`, `UNION`/`EXCEPT`/`INTERSECT` whose arms
-/// satisfy the same rule, or `EXPLAIN` of an eligible read statement).
+/// (`SELECT` without locking clauses, `INTO`, or session/lock-mutating expressions such as
+/// `@x := ...`, `LAST_INSERT_ID(expr)`, `GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`;
+/// `UNION`/`EXCEPT`/`INTERSECT` whose arms satisfy the same rule; or `EXPLAIN` of an eligible
+/// read statement).
 ///
 /// Rejects session-state and control statements (`BEGIN`, `COMMIT`, `ROLLBACK`, `USE`, `SET`,
 /// `SET SESSION_STATES`, `SHOW`, `KILL`, DML/DDL/ADMIN) before execution so a shadow envelope
@@ -113,7 +336,10 @@ fn is_shadow_read_set_opr_list(list: &ast::SetOprSelectList) -> bool {
 pub fn is_shadow_read_stmt(stmt: &ast::Stmt) -> bool {
     match stmt {
         ast::Stmt::Select(sel) => is_shadow_read_select(sel),
-        ast::Stmt::SetOpr(opr) => is_shadow_read_set_opr_list(&opr.select_list),
+        ast::Stmt::SetOpr(opr) => {
+            is_shadow_read_set_opr_list(&opr.select_list)
+                && !ast_set_opr_any_expr(opr, &mut is_shadow_mutating_expr)
+        }
         ast::Stmt::Explain(exp) => is_shadow_read_stmt(&exp.stmt),
         _ => false,
     }
@@ -391,6 +617,120 @@ impl ShadowEnvelopeHeader {
     }
 }
 
+/// One sort key expression paired with its direction (`desc`) for O(1)-memory streaming
+/// all-row `ORDER BY` monotonicity verification (`brief.md` §3.3.2 & §3.3.3 #4).
+#[derive(Clone)]
+pub struct SortKeyItem {
+    pub expr: ExprRef,
+    pub desc: bool,
+}
+
+/// Stateful O(1)-memory streaming adjacent-row sort-key monotonicity checker attached to
+/// [`DigestPacketSink`] during `write_chunks_with_cancel`.
+///
+/// Evaluates `keys` on every output `Chunk::Row` (not just the `<= 5` diagnostic samples),
+/// keeping only the previous row's sort key `Vec<Datum>` in memory.
+pub struct RowOrderMonitor {
+    keys: Vec<SortKeyItem>,
+    eval_state: EvalState,
+    prev_key: Option<Vec<Datum>>,
+    rows_seen: u64,
+    violated: bool,
+    first_violation_row: Option<u64>,
+    eval_failed: bool,
+}
+
+impl RowOrderMonitor {
+    /// Creates a new streaming order monitor for `keys`.
+    // glue: O(1) streaming ORDER BY monotonicity monitor constructor
+    pub fn new(keys: Vec<SortKeyItem>) -> Self {
+        Self {
+            keys,
+            eval_state: EvalState::new(),
+            prev_key: None,
+            rows_seen: 0,
+            violated: false,
+            first_violation_row: None,
+            eval_failed: false,
+        }
+    }
+
+    /// Resets per-attempt state on statement retry.
+    // glue: streaming ORDER BY monitor retry reset
+    pub fn reset(&mut self) {
+        self.prev_key = None;
+        self.rows_seen = 0;
+        self.violated = false;
+        self.first_violation_row = None;
+        self.eval_failed = false;
+    }
+
+    /// Evaluates sort keys on `row` and checks adjacent-row monotonicity against the previous row.
+    // glue: O(1) streaming ORDER BY adjacent-row monotonicity check
+    pub fn observe_row(
+        &mut self,
+        row: Row<'_>,
+        eval_ctx: &dyn EvalContext,
+        type_ctx: &TypeContext,
+    ) {
+        let row_idx = self.rows_seen;
+        self.rows_seen = self.rows_seen.saturating_add(1);
+        if self.violated || self.eval_failed || self.keys.is_empty() {
+            return;
+        }
+        let mut curr = Vec::with_capacity(self.keys.len());
+        for item in &self.keys {
+            match item.expr.eval(eval_ctx, &self.eval_state, row) {
+                Ok(d) => curr.push(d),
+                Err(_) => {
+                    self.eval_failed = true;
+                    return;
+                }
+            }
+        }
+        if let Some(prev) = self.prev_key.as_ref() {
+            for (i, item) in self.keys.iter().enumerate() {
+                let collator = collate::get_collator(item.expr.get_type(eval_ctx).get_collate());
+                let (mut cmp, err) = prev[i].compare(type_ctx, &curr[i], collator);
+                if err.is_err() {
+                    self.eval_failed = true;
+                    return;
+                }
+                if item.desc {
+                    cmp = -cmp;
+                }
+                if cmp > 0 {
+                    self.violated = true;
+                    self.first_violation_row = Some(row_idx);
+                    break;
+                }
+                if cmp < 0 {
+                    break;
+                }
+            }
+        }
+        self.prev_key = Some(curr);
+    }
+
+    /// Returns `true` if monotonicity was checked across streamed rows without evaluation errors.
+    // glue: streaming ORDER BY monitor checked accessor
+    pub const fn is_checked(&self) -> bool {
+        !self.keys.is_empty() && !self.eval_failed
+    }
+
+    /// Returns `true` if any adjacent row pair violated the expected `ORDER BY` direction.
+    // glue: streaming ORDER BY monitor violation accessor
+    pub const fn is_violated(&self) -> bool {
+        self.violated
+    }
+
+    /// Returns the 0-based index of the first row that violated monotonicity, if any.
+    // glue: streaming ORDER BY monitor first violation row accessor
+    pub const fn first_violation_row(&self) -> Option<u64> {
+        self.first_violation_row
+    }
+}
+
 /// Output produced by [`DigestPacketSink::finalize`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowDigestOutput {
@@ -402,6 +742,17 @@ pub struct ShadowDigestOutput {
     pub sample_truncated: bool,
     /// Raw wire error message bytes when `digest.result_kind == SHADOW_RESULT_KIND_ERR`.
     pub err_msg: Option<Vec<u8>>,
+    /// `true` if a streaming [`RowOrderMonitor`] inspected output rows for `ORDER BY` monotonicity.
+    pub order_checked: bool,
+    /// `true` if the streaming [`RowOrderMonitor`] observed an adjacent-row monotonicity violation.
+    pub order_violated: bool,
+    /// 0-based row index of the first detected monotonicity violation, if any.
+    pub first_order_violation_row: Option<u64>,
+    /// Binary parameter type bytes captured for `COM_STMT_EXECUTE`.
+    pub param_types: Vec<u8>,
+    /// Unredacted parameter preview strings captured for `COM_STMT_EXECUTE` (redacted downstream
+    /// according to `@@tidb_redact_log`).
+    pub bound_params: Vec<String>,
 }
 
 struct ResultSetDigestState {
@@ -441,6 +792,9 @@ enum DigestSinkState {
 pub struct DigestPacketSink {
     proto_mode: u8,
     state: DigestSinkState,
+    order_monitor: Option<RowOrderMonitor>,
+    param_types: Vec<u8>,
+    bound_params: Vec<String>,
 }
 
 impl DigestPacketSink {
@@ -450,13 +804,46 @@ impl DigestPacketSink {
         Self {
             proto_mode,
             state: DigestSinkState::Empty,
+            order_monitor: None,
+            param_types: Vec::new(),
+            bound_params: Vec::new(),
         }
+    }
+
+    /// Records binary parameter metadata from `COM_STMT_EXECUTE` for diagnostic logging.
+    // glue: DigestPacketSink binary parameter recorder
+    pub fn set_bound_params(&mut self, param_types: Vec<u8>, bound_params: Vec<String>) {
+        self.param_types = param_types;
+        self.bound_params = bound_params;
     }
 
     /// Resets accumulated digest state (used before statement retries on retryable errors).
     // glue: DigestPacketSink retry reset
     pub fn reset(&mut self) {
         self.state = DigestSinkState::Empty;
+        if let Some(m) = self.order_monitor.as_mut() {
+            m.reset();
+        }
+    }
+
+    /// Attaches an O(1) streaming [`RowOrderMonitor`] for all-row `ORDER BY` monotonicity
+    /// verification during `write_chunks_with_cancel`.
+    // glue: DigestPacketSink streaming ORDER BY monitor installer
+    pub fn set_order_monitor(&mut self, monitor: Option<RowOrderMonitor>) {
+        self.order_monitor = monitor;
+    }
+
+    /// Feeds one `Chunk::Row` to the active streaming [`RowOrderMonitor`], if any.
+    // glue: DigestPacketSink per-row ChunkRow monotonicity hook
+    pub fn observe_chunk_row(
+        &mut self,
+        row: Row<'_>,
+        eval_ctx: &dyn EvalContext,
+        type_ctx: &TypeContext,
+    ) {
+        if let Some(m) = self.order_monitor.as_mut() {
+            m.observe_row(row, eval_ctx, type_ctx);
+        }
     }
 
     /// Returns the protocol mode (`0 = text`, `1 = binary`).
@@ -625,6 +1012,13 @@ impl DigestPacketSink {
     // glue: DigestPacketSink finalizer
     pub fn finalize(self) -> ShadowDigestOutput {
         let proto_mode = self.proto_mode;
+        let param_types = self.param_types;
+        let bound_params = self.bound_params;
+        let (order_checked, order_violated, first_order_violation_row) =
+            match self.order_monitor.as_ref() {
+                Some(m) => (m.is_checked(), m.is_violated(), m.first_violation_row()),
+                None => (false, false, None),
+            };
         match self.state {
             DigestSinkState::Empty => ShadowDigestOutput {
                 digest: WireDigest {
@@ -635,6 +1029,11 @@ impl DigestPacketSink {
                 sample_rows: Vec::new(),
                 sample_truncated: false,
                 err_msg: None,
+                order_checked: false,
+                order_violated: false,
+                first_order_violation_row: None,
+                param_types,
+                bound_params,
             },
             DigestSinkState::Ok {
                 affected_rows,
@@ -650,6 +1049,11 @@ impl DigestPacketSink {
                 sample_rows: Vec::new(),
                 sample_truncated: false,
                 err_msg: None,
+                order_checked: false,
+                order_violated: false,
+                first_order_violation_row: None,
+                param_types,
+                bound_params,
             },
             DigestSinkState::ResultSet(rs) => {
                 let ResultSetDigestState {
@@ -694,6 +1098,11 @@ impl DigestPacketSink {
                     sample_rows,
                     sample_truncated,
                     err_msg: None,
+                    order_checked,
+                    order_violated,
+                    first_order_violation_row,
+                    param_types,
+                    bound_params,
                 }
             }
             DigestSinkState::Err {
@@ -713,6 +1122,11 @@ impl DigestPacketSink {
                 sample_rows: Vec::new(),
                 sample_truncated: false,
                 err_msg: Some(err_msg),
+                order_checked: false,
+                order_violated: false,
+                first_order_violation_row: None,
+                param_types,
+                bound_params,
             },
         }
     }
@@ -733,6 +1147,16 @@ pub struct ShadowExecInput {
     pub raw_sql: String,
     pub elapsed: Duration,
     pub redact_mode: String,
+    /// `true` if the streaming [`RowOrderMonitor`] inspected all streamed output rows.
+    pub order_checked: bool,
+    /// `true` if the streaming [`RowOrderMonitor`] detected an adjacent-row monotonicity violation.
+    pub order_violated: bool,
+    /// 0-based index of the first row that violated monotonicity, if any.
+    pub first_order_violation_row: Option<u64>,
+    /// Binary parameter type bytes from `COM_STMT_EXECUTE` (empty for text `COM_QUERY`).
+    pub param_types: Vec<u8>,
+    /// Redacted parameter previews from `COM_STMT_EXECUTE` (empty for text `COM_QUERY`).
+    pub bound_params_redacted: Vec<String>,
 }
 
 /// Compact verdict returned by [`ShadowCompareHandler`] for the `COM_SHADOW_EXEC` OK packet.

@@ -558,6 +558,7 @@ struct CapturedShadow {
     sample_rows: Vec<Vec<u8>>,
     sample_truncated: bool,
     has_err: bool,
+    err_msg: Option<String>,
     external_report: Option<ExternalReadReport>,
     has_plan: bool,
     raw_sql: String,
@@ -573,6 +574,10 @@ impl ShadowCompareHandler for RecordingHandler {
             sample_rows: input.sample_rows,
             sample_truncated: input.sample_truncated,
             has_err: input.actual_err.is_some(),
+            err_msg: input
+                .actual_err_msg
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned()),
             external_report: input.external_report,
             has_plan: input.physical_plan.is_some(),
             raw_sql: input.raw_sql,
@@ -1688,6 +1693,11 @@ async fn shadow_exec_zero_non_kv_flags_zero_is_deterministic_and_blocked_is_unsu
         raw_sql: "SELECT 1".to_owned(),
         elapsed: Duration::ZERO,
         redact_mode: "OFF".to_owned(),
+        order_checked: false,
+        order_violated: false,
+        first_order_violation_row: None,
+        param_types: Vec::new(),
+        bound_params_redacted: Vec::new(),
     };
     assert_eq!(
         default_shadow_digest_verdict(&input_blocked).verdict_label,
@@ -1707,6 +1717,11 @@ async fn shadow_exec_zero_non_kv_flags_zero_is_deterministic_and_blocked_is_unsu
         raw_sql: "SELECT 1".to_owned(),
         elapsed: Duration::ZERO,
         redact_mode: "OFF".to_owned(),
+        order_checked: false,
+        order_violated: false,
+        first_order_violation_row: None,
+        param_types: Vec::new(),
+        bound_params_redacted: Vec::new(),
     };
     assert_eq!(
         default_shadow_digest_verdict(&input_missing_report).verdict_label,
@@ -1725,6 +1740,8 @@ async fn shadow_exec_rejects_non_read_session_state_statements() {
         }),
     )
     .await;
+    let handler = Arc::new(RecordingHandler::default());
+    cc.set_shadow_compare_handler(Some(Arc::clone(&handler) as Arc<dyn ShadowCompareHandler>));
     let initial_db = cc
         .get_ctx()
         .unwrap()
@@ -1748,16 +1765,28 @@ async fn shadow_exec_rejects_non_read_session_state_statements() {
         inner_cmd: mysql::ComQuery,
     };
 
-    for bad_sql in [
-        "BEGIN",
-        "SET autocommit = 0",
-        "USE mysql",
-        "SET NAMES latin1",
-        "KILL 1",
-        "COMMIT",
-        "ROLLBACK",
-        "SELECT 1 FOR UPDATE",
-        "",
+    for (bad_sql, want_substr) in [
+        ("BEGIN", "non-read statement"),
+        ("SET autocommit = 0", "non-read statement"),
+        ("USE mysql", "non-read statement"),
+        ("SET NAMES latin1", "non-read statement"),
+        ("KILL 1", "non-read statement"),
+        ("COMMIT", "non-read statement"),
+        ("ROLLBACK", "non-read statement"),
+        ("SELECT 1 FOR UPDATE", "non-read statement"),
+        ("SELECT 1 LOCK IN SHARE MODE", "non-read statement"),
+        (
+            "SELECT 1 INTO OUTFILE '/tmp/shadow_reject.csv'",
+            "non-read statement",
+        ),
+        ("SELECT 1 UNION SELECT 2 FOR UPDATE", "non-read statement"),
+        ("EXPLAIN BEGIN", "non-read statement"),
+        ("SELECT @x := 1", "non-read statement"),
+        ("SELECT LAST_INSERT_ID(42)", "non-read statement"),
+        ("SELECT GET_LOCK('k', 0)", "non-read statement"),
+        ("SELECT RELEASE_LOCK('k')", "non-read statement"),
+        ("SELECT RELEASE_ALL_LOCKS()", "non-read statement"),
+        ("", "empty query"),
     ] {
         cc.dispatch(&hdr.encode_packet(bad_sql.as_bytes()))
             .await
@@ -1768,7 +1797,29 @@ async fn shadow_exec_rejects_non_read_session_state_statements() {
             "shadow:unsupported",
             "non-read statement `{bad_sql}` must be rejected as unsupported inside COM_SHADOW_EXEC"
         );
+        let recs = handler.captured.lock();
+        let last = recs.last().expect("recorded rejection");
+        let msg = last.err_msg.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("shadow execution:") && msg.contains(want_substr),
+            "statement `{bad_sql}` must be rejected by shadow read gate ({want_substr}), got `{msg}`"
+        );
     }
+
+    // Verify 0-arg `SELECT LAST_INSERT_ID()` is allowed by the read gate (`is_shadow_read_stmt`).
+    let stmt_0arg = tidb_parser::Parser::new()
+        .parse(
+            "SELECT LAST_INSERT_ID()",
+            &tidb_parser::ParseOptions::default(),
+        )
+        .unwrap()
+        .stmts
+        .pop()
+        .unwrap();
+    assert!(
+        tidb_server::shadow::is_shadow_read_stmt(&stmt_0arg),
+        "0-arg LAST_INSERT_ID() is read-only and must pass is_shadow_read_stmt"
+    );
 
     // Verify none of the rejected statements mutated shadow session state.
     let se = cc.get_ctx().unwrap().as_tidb_session().unwrap();
@@ -1826,6 +1877,14 @@ async fn shadow_exec_rejects_non_read_session_state_statements() {
         .unwrap();
     let ok_pkt = read_one_mysql_packet(&mut client).await;
     assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:unsupported");
+    {
+        let recs = handler.captured.lock();
+        let msg = recs.last().unwrap().err_msg.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("shadow execution:") && msg.contains("non-read prepared statement"),
+            "binary non-read EXECUTE must hit shadow read gate, got `{msg}`"
+        );
+    }
 
     // Text `EXECUTE p` referencing a non-read cached prepared AST must also be rejected before
     // execution (map name `"p"` to stmt_id 1 in SessionVars to exercise the `Stmt::Execute` branch).
@@ -1841,6 +1900,14 @@ async fn shadow_exec_rejects_non_read_session_state_statements() {
     cc.dispatch(&hdr.encode_packet(b"EXECUTE p")).await.unwrap();
     let ok_pkt = read_one_mysql_packet(&mut client).await;
     assert_eq!(read_ok_info_message(&ok_pkt).await, "shadow:unsupported");
+    {
+        let recs = handler.captured.lock();
+        let msg = recs.last().unwrap().err_msg.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("shadow execution:") && msg.contains("non-read statement"),
+            "text EXECUTE of non-read prepared stmt must hit shadow read gate, got `{msg}`"
+        );
+    }
     assert!(
         !cc.get_ctx()
             .unwrap()

@@ -2253,6 +2253,11 @@ impl ClientConn {
                 raw_sql,
                 elapsed: start_instant.elapsed(),
                 redact_mode,
+                order_checked: false,
+                order_violated: false,
+                first_order_violation_row: None,
+                param_types: Vec::new(),
+                bound_params_redacted: Vec::new(),
             };
             let outcome = match self.effective_shadow_compare_handler() {
                 Some(handler) => handler.on_shadow_exec(input),
@@ -2357,6 +2362,11 @@ impl ClientConn {
             raw_sql,
             elapsed: start_instant.elapsed(),
             redact_mode,
+            order_checked: digest_out.order_checked,
+            order_violated: digest_out.order_violated,
+            first_order_violation_row: digest_out.first_order_violation_row,
+            param_types: digest_out.param_types,
+            bound_params_redacted: digest_out.bound_params,
         };
 
         let outcome = match self.effective_shadow_compare_handler() {
@@ -3252,6 +3262,21 @@ impl ClientConn {
         };
         let mut got_column_info = false;
         let mut first_next = true;
+        let mut shadow_eval_ctx: Option<(
+            tidb_sessionctx::exprctx::EvalContextRef,
+            tidb_types::context::Context,
+        )> = None;
+        if let Some(sink) = self.shadow_sink.as_mut()
+            && let Some(se) = self.ctx.as_deref().and_then(|c| c.as_tidb_session())
+            && let Some(plan) = se.last_executed_plan()
+            && let Some(keys) = crate::shadow_compare::extract_streaming_sort_keys(plan.as_dyn())
+        {
+            use tidb_executor::glue::SessionContext as _;
+            let ectx = se.core().get_expr_ctx().get_eval_ctx();
+            let tctx = tidb_expression::context::type_ctx(ectx.as_ref());
+            sink.set_order_monitor(Some(crate::shadow::RowOrderMonitor::new(keys)));
+            shadow_eval_ctx = Some((ectx, tctx));
+        }
 
         loop {
             if let Err(err) = self.check_kill_boundary(finish_tok) {
@@ -3354,6 +3379,9 @@ impl ClientConn {
                     return (false, Err(err));
                 }
                 if let Some(sink) = self.shadow_sink.as_mut() {
+                    if let Some((ectx, tctx)) = shadow_eval_ctx.as_ref() {
+                        sink.observe_chunk_row(req.get_row(i), ectx.as_ref(), tctx);
+                    }
                     sink.push_row(&data[4..]);
                 } else {
                     if let Some(ctx) = self.ctx.as_deref() {

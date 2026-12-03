@@ -6,8 +6,13 @@
 //! `health_check.go:187-222` to read `security.session-token-signing-cert` and set
 //! `SupportRedirection`).
 
+use serde::Serialize;
 use tidb_base::Error;
 use tidb_base::config::{self, Config};
+
+use crate::shadow_compare::{
+    DEFAULT_SHADOW_MISMATCH_QUERY_LIMIT, ShadowCompareRecord, ShadowMismatchBuffer,
+};
 
 /// Returns a sanitized copy of `cfg` suitable for exposure via `GET /config`.
 ///
@@ -38,6 +43,56 @@ pub fn config_json(cfg: &Config) -> Result<String, Error> {
 pub fn global_config_json() -> Result<String, Error> {
     let cfg = config::get_global_config();
     config_json(&cfg)
+}
+
+#[derive(Serialize)]
+struct ShadowMismatchesResponse {
+    count: usize,
+    capacity: usize,
+    records: Vec<ShadowCompareRecord>,
+}
+
+/// Parses the optional `limit=<n>` query parameter for `GET /shadow/mismatches`, defaulting to
+/// [`DEFAULT_SHADOW_MISMATCH_QUERY_LIMIT`] (`100`) and clamping to `1..=10_000`.
+// glue: GET /shadow/mismatches query limit parser
+pub fn parse_shadow_mismatches_limit(query: Option<&str>) -> usize {
+    let parsed = query.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == "limit" {
+                v.parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+    });
+    parsed
+        .unwrap_or(DEFAULT_SHADOW_MISMATCH_QUERY_LIMIT)
+        .clamp(1, 10_000)
+}
+
+/// Serializes recent redacted shadow mismatch records for `GET /shadow/mismatches?limit=N`
+/// (`specs/tiproxy-shadow-reads/brief.md` §3.3.4 #2).
+// glue: GET /shadow/mismatches JSON handler helper
+pub fn shadow_mismatches_json(buf: Option<&ShadowMismatchBuffer>, query: Option<&str>) -> String {
+    let limit = parse_shadow_mismatches_limit(query);
+    let resp = match buf {
+        Some(b) => {
+            let records = b.snapshot(limit);
+            ShadowMismatchesResponse {
+                count: records.len(),
+                capacity: b.capacity(),
+                records,
+            }
+        }
+        None => ShadowMismatchesResponse {
+            count: 0,
+            capacity: 0,
+            records: Vec::new(),
+        },
+    };
+    serde_json::to_string(&resp)
+        .unwrap_or_else(|_| r#"{"count":0,"capacity":0,"records":[]}"#.to_owned())
 }
 
 #[cfg(test)]

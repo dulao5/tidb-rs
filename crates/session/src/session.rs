@@ -2187,6 +2187,13 @@ impl Session {
         self.core.sctx.last_executed_plan.take()
     }
 
+    /// Installs a [`Plan`] for integration tests exercising streaming shadow sinks.
+    // glue: test-only last_executed_plan setter
+    #[doc(hidden)]
+    pub fn set_last_executed_plan_for_test(&mut self, plan: Option<Plan>) {
+        self.core.sctx.last_executed_plan = plan;
+    }
+
     /// The connection's dialect (ADR 0010 §4.4).
     // glue: ADR 0010 §4.4
     pub fn dialect(&self) -> Dialect {

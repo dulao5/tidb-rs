@@ -4241,11 +4241,29 @@ mod tests {
             String::from_utf8_lossy(&pkt[8..8 + msg_len]).into_owned()
         };
 
+        #[derive(Default)]
+        struct CaptureErrHandler(parking_lot::Mutex<Vec<String>>);
+        impl tidb_server::shadow::ShadowCompareHandler for CaptureErrHandler {
+            fn on_shadow_exec(
+                &self,
+                input: tidb_server::shadow::ShadowExecInput,
+            ) -> tidb_server::shadow::ShadowExecOutcome {
+                let msg = input
+                    .actual_err_msg
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                self.0.lock().push(msg);
+                tidb_server::shadow::default_shadow_digest_verdict(&input)
+            }
+        }
+
         for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
             let ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
             let poc = StubPoc::new();
             let router = Router::new(mode, Box::new(ns), &poc.values());
             let ctx = TestDualStackCtx::new(router, poc);
+            let err_capture = Arc::new(CaptureErrHandler::default());
 
             let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
             let mut cc = ClientConn::new(88);
@@ -4255,6 +4273,9 @@ mod tests {
                 enabled: true,
                 schema_wait_timeout: Duration::ZERO,
             }));
+            cc.set_shadow_compare_handler(Some(
+                Arc::clone(&err_capture) as Arc<dyn tidb_server::shadow::ShadowCompareHandler>
+            ));
             cc.set_ctx(Some(Box::new(ctx)));
 
             let pinned_hdr = |flags: u8, inner_cmd: u8| ShadowEnvelopeHeader {
@@ -4326,6 +4347,15 @@ mod tests {
                 "shadow:unsupported",
                 "mode={mode:?}: autocommit=0 must fail closed as unsupported, never run PoC"
             );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution:"),
+                "mode={mode:?}: autocommit=0 query must fail explicitly in router, not via backstop"
+            );
 
             let mut exec_payload = Vec::new();
             exec_payload.extend_from_slice(&1u32.to_le_bytes());
@@ -4342,6 +4372,15 @@ mod tests {
                 read_ok_info(&ok),
                 "shadow:unsupported",
                 "mode={mode:?}: prepared EXECUTE under autocommit=0 must fail closed as unsupported"
+            );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution:"),
+                "mode={mode:?}: autocommit=0 EXECUTE must fail explicitly in router, not via backstop"
             );
             assert_eq!(
                 cc.get_ctx()
@@ -4384,6 +4423,39 @@ mod tests {
                 "shadow:unsupported",
                 "mode={mode:?}: BEGIN / in_txn must fail closed as unsupported"
             );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution:"),
+                "mode={mode:?}: in_txn COM_QUERY must fail explicitly in router"
+            );
+            cc.dispatch(
+                &pinned_hdr(
+                    SHADOW_FLAG_TS_PINNED | SHADOW_FLAG_IN_EXPLICIT_TXN,
+                    mysql::ComStmtExecute,
+                )
+                .encode_packet(&exec_payload),
+            )
+            .await
+            .unwrap();
+            let (_, ok) = read_packet(&mut client_io).await;
+            assert_eq!(
+                read_ok_info(&ok),
+                "shadow:unsupported",
+                "mode={mode:?}: BEGIN / in_txn COM_STMT_EXECUTE must fail closed as unsupported"
+            );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution:"),
+                "mode={mode:?}: in_txn COM_STMT_EXECUTE must fail explicitly in router"
+            );
             assert_eq!(
                 cc.get_ctx()
                     .unwrap()
@@ -4416,6 +4488,15 @@ mod tests {
                 "shadow:unsupported",
                 "mode={mode:?}: blocked query under COM_SHADOW_EXEC must not fall back to PoC"
             );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution: blocked-by:"),
+                "mode={mode:?}: blocked query must return explicit blocked-by shadow error"
+            );
             assert_eq!(
                 cc.get_ctx()
                     .unwrap()
@@ -4426,6 +4507,42 @@ mod tests {
                     .poc_runs,
                 0
             );
+
+            // 4b. Prepared statement with unknown router owner (not registered on new stack)
+            //     must fail closed explicitly rather than delegating to PoC.
+            let unknown_res = cc
+                .get_ctx_mut()
+                .unwrap()
+                .as_any_mut()
+                .downcast_mut::<TestDualStackCtx>()
+                .unwrap();
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .set_external_read_config(tidb_session::ExternalReadConfig {
+                    mode: tidb_sessiontxn::sctx::ExternalReadTs::Pinned(450_000_000_000_000_000),
+                    schema_wait_timeout: Duration::ZERO,
+                });
+            let exec_err = match unknown_res
+                .router
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 999, &[])
+                .await
+            {
+                crate::router::StreamingOutcome::Error(err) => err,
+                _ => panic!("unknown stmt owner under shadow must error"),
+            };
+            assert!(
+                String::from_utf8_lossy(&exec_err.get_msg())
+                    .contains("prepared statement not registered on new stack"),
+                "unexpected unknown-owner error: {exec_err}"
+            );
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .clear_external_read_config();
+            assert_eq!(unknown_res.poc.poc_runs, 0);
         }
 
         // 5. `--new-stack=off` (`as_tidb_session() == None`): must fail closed with
@@ -4619,6 +4736,10 @@ mod tests {
             enabled: true,
             schema_wait_timeout: Duration::ZERO,
         }));
+        let off_capture = Arc::new(CaptureErrHandler::default());
+        cc.set_shadow_compare_handler(Some(
+            Arc::clone(&off_capture) as Arc<dyn tidb_server::shadow::ShadowCompareHandler>
+        ));
         cc.set_ctx(Some(Box::new(off_ctx)));
         let hdr = ShadowEnvelopeHeader {
             spec_version: SHADOW_ENVELOPE_VERSION,
@@ -4640,5 +4761,14 @@ mod tests {
             .unwrap();
         let (_, ok) = read_packet(&mut client_io).await;
         assert_eq!(read_ok_info(&ok), "shadow:unsupported");
+        assert!(
+            off_capture
+                .0
+                .lock()
+                .last()
+                .unwrap()
+                .contains("requires new-stack session"),
+            "--new-stack=off must fail explicitly with requires new-stack session"
+        );
     }
 }
