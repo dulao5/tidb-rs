@@ -703,3 +703,129 @@ fn r45_bare_double_at_rejected_with_1064() {
         assert_eq!(code, 1064, "R45 must reject bare @@ for {sql:?}");
     }
 }
+
+#[test]
+fn issue_680_short_version_comments_and_unicode_whitespace_field_text() {
+    let u = opts("utf8mb4", "utf8mb4", "utf8mb4_bin", strict());
+
+    // P6: `/*!` consumes version digits ONLY when all 5 digits are present (Go
+    // `Scanner.scanVersionDigits(5, 5)`). Fewer than 5 digits rewind and are scanned as SQL tokens.
+    let p6_err_cases: &[(&[u8], &[u8])] = &[
+        (
+            b"SELECT a /*!1 */",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 13 near \"1 */\" ",
+        ),
+        (
+            b"SELECT 1 /*!1234 */",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 16 near \"1234 */\" ",
+        ),
+        (
+            b"SELECT 1 /*!123456 */",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 18 near \"6 */\" ",
+        ),
+        (
+            b"SELECT /*!12345*/",
+            b"You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 17 near \"\" ",
+        ),
+    ];
+    for (sql, expected) in p6_err_cases {
+        let err = parse_bytes(sql, &u).unwrap_err();
+        let (code, msg) = format_parse_error_parts_bytes(sql, &err);
+        assert_eq!(code, 1064);
+        assert_eq!(msg.as_slice(), *expected, "P6 error mismatch for {sql:?}");
+    }
+
+    let p6_ok_cases: &[(&[u8], &[u8])] = &[
+        (b"SELECT /*!1*/", b"1*/"),
+        (b"SELECT /*!1 */", b"1 */"),
+        (b"SELECT /*!1234*/", b"1234*/"),
+        (b"SELECT /*!12345*/ 1", b"1"),
+        (b"SELECT /*!123456*/", b"6*/"),
+        (b"SELECT /*!00000 1*/", b"1*/"),
+        (b"SELECT /*!99999 1*/", b"1*/"),
+        (b"SELECT /*! 1*/", b"1*/"),
+        (b"SELECT /*!1", b"1"),
+        (b"SELECT /*!12345 1", b"1"),
+        (b"SELECT 1 /*!12345 */", b"1 /*!12345 */"),
+        (b"SELECT /*T!1 */", b"1 */"),
+        (b"SELECT /*T!00001 */", b"00001 */"),
+    ];
+    for (sql, expected_text) in p6_ok_cases {
+        let out = parse_bytes(sql, &u).unwrap_or_else(|e| panic!("P6 failed for {sql:?}: {e:?}"));
+        let Stmt::Select(sel) = &out.stmts[0] else {
+            panic!("expected Select for {sql:?}");
+        };
+        assert_eq!(sel.fields.fields.len(), 1);
+        let sp = sel.fields.fields[0].text.expect("field text span");
+        assert_eq!(
+            &sql[sp.start()..sp.end()],
+            *expected_text,
+            "P6 field text mismatch for {sql:?}"
+        );
+    }
+
+    // Unicode whitespace trimming in unaliased SelectField text (Go `strings.TrimSpace` in
+    // `FieldList`, matching all 25 `unicode.IsSpace` code points at BOTH ends and stopping at
+    // 4-byte runes or invalid UTF-8). Note: the last field before `FROM` uses `SelectStmtFromTable`
+    // (`src[last.offset..from_start]`), which preserves untrimmed leading `last.offset`.
+    let ws_cases: &[(&[u8], &[&[u8]])] = &[
+        // Trailing ASCII (including \x0b vertical tab and \x0c form feed) and Unicode whitespace.
+        (b"SELECT 1\x0b", &[b"1"]),
+        (b"SELECT 1\x0c", &[b"1"]),
+        (b"SELECT 1 -- x\x0b", &[b"1 -- x"]),
+        (b"SELECT 1 -- x\x0c", &[b"1 -- x"]),
+        (b"SELECT 1 -- x\xc2\xa0", &[b"1 -- x"]),
+        (b"SELECT 1 -- x\xe3\x80\x80", &[b"1 -- x"]),
+        (b"SELECT 1 -- x\xc2\x85", &[b"1 -- x"]),
+        (b"SELECT 1 -- x\xe2\x80\x83\n", &[b"1 -- x"]),
+        (
+            b"SELECT 1 -- x\xc2\xa0\n, 2 -- y\xe3\x80\x80",
+            &[b"1 -- x", b"2 -- y"],
+        ),
+        (b"SELECT 1 -- \xff\xc2\xa0", &[b"1 -- \xff"]),
+        (b"SELECT 1 -- \xc2\xa0\xff", &[b"1 -- \xc2\xa0\xff"]),
+        (b"SELECT 1 -- \xc3\xa9\xc2\xa0", &[b"1 -- \xc3\xa9"]),
+        // 4-byte UTF-8 rune (U+1F600) stops trimming cleanly.
+        (
+            b"SELECT 1 -- \xf0\x9f\x98\x80\xc2\xa0",
+            &[b"1 -- \xf0\x9f\x98\x80"],
+        ),
+        // Leading Unicode whitespace in FieldList is trimmed (Go lexes >= 0x80 as identifier bytes).
+        (b"SELECT \xe3\x80\x80b*2, 1 FROM t", &[b"b*2", b"1"]),
+        (b"SELECT \xc2\xa0a+1, 1 FROM t", &[b"a+1", b"1"]),
+        (b"SELECT 1, \xc2\xa0a+1, 2 FROM t", &[b"1", b"a+1", b"2"]),
+        (b"SELECT \xc2\xa0a+1", &[b"a+1"]),
+        (b"SELECT \xc2\xa0", &[b""]),
+        (
+            b"SELECT \xf0\x9f\x98\x80a+1, 1 FROM t",
+            &[b"\xf0\x9f\x98\x80a+1", b"1"],
+        ),
+        (b"SELECT \xffa+1, 1 FROM t", &[b"\xffa+1", b"1"]),
+        // Last field before FROM keeps untrimmed leading `last.offset` (`SelectStmtFromTable`).
+        (b"SELECT \xc2\xa0a+1 FROM t", &[b"\xc2\xa0a+1"]),
+        (
+            b"SELECT 1, \xe3\x80\x80b*2 FROM t",
+            &[b"1", b"\xe3\x80\x80b*2"],
+        ),
+    ];
+    for (sql, expected_fields) in ws_cases {
+        let out = parse_bytes(sql, &u).unwrap();
+        let Stmt::Select(sel) = &out.stmts[0] else {
+            panic!("expected Select");
+        };
+        let actual: Vec<&[u8]> = sel
+            .fields
+            .fields
+            .iter()
+            .map(|f| {
+                let sp = f.text.expect("field text span");
+                &sql[sp.start()..sp.end()]
+            })
+            .collect();
+        assert_eq!(
+            actual.as_slice(),
+            *expected_fields,
+            "Unicode TrimSpace mismatch for {sql:?}"
+        );
+    }
+}

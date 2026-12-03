@@ -675,11 +675,18 @@ impl<'a> Lexer<'a> {
         self.p += 2;
         match self.peek() {
             b'!' => {
+                // Go `Scanner.scanVersionDigits(5, 5)` (`pkg/parser/lexer.go:553-558, 980-993`):
+                // consume version digits only when all 5 digits are present; otherwise rewind so
+                // fewer than 5 digits are scanned as normal SQL tokens inside the bang comment.
                 self.p += 1;
+                let digits_start = self.p;
                 let mut n = 0;
                 while n < 5 && self.peek().is_ascii_digit() {
                     self.p += 1;
                     n += 1;
+                }
+                if n < 5 {
+                    self.p = digits_start;
                 }
                 self.in_bang = true;
                 return Ok(());

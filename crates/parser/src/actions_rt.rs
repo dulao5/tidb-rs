@@ -92,12 +92,12 @@ pub trait SrcText {
     fn no_backslash_escapes(&self) -> bool {
         false
     }
-    /// End byte offset of an unaliased `SelectField` text starting at `start` and ending at the
-    /// expression's last token `end`: extends up to the start of the next token (preserving any
-    /// trailing comments like `-- x` / `# x` / `/* x */`) and trims trailing ASCII whitespace,
-    /// matching Go `parser.y` `Field.SetText`.
-    fn field_text_end(&self, _start: usize, end: usize) -> usize {
-        end
+    /// Trimmed source span of an unaliased `SelectField` text starting at `start` and ending at
+    /// the expression's last token `end`: extends up to the start of the next token (preserving
+    /// trailing comments like `-- x` / `# x` / `/* x */`) and trims both ends with Go's
+    /// `strings.TrimSpace` rules, matching Go `parser.y` `FieldList` `Field.SetText`.
+    fn field_text_span(&self, start: usize, end: usize) -> Span {
+        Span::new(start, end)
     }
 }
 
@@ -193,6 +193,86 @@ pub fn trim_ascii_end_len(bytes: &[u8]) -> usize {
         end -= 1;
     }
     end
+}
+
+/// Length of `bytes` after trimming trailing Unicode whitespace matching Go's `strings.TrimSpace`
+/// (`utf8.DecodeLastRuneInString` + `unicode.IsSpace`, stopping on any 4-byte rune, non-space
+/// rune, or invalid UTF-8 tail).
+#[inline]
+pub fn trim_go_space_end_len(bytes: &[u8]) -> usize {
+    let mut end = bytes.len();
+    while end > 0 {
+        let b = bytes[end - 1];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || b == 0x0b {
+                end -= 1;
+                continue;
+            }
+            break;
+        }
+        // Non-ASCII `unicode.IsSpace` code points are 2-byte (U+0085, U+00A0) or 3-byte
+        // (U+1680, U+2000..=U+200A, U+2028, U+2029, U+202F, U+205F, U+3000) UTF-8 scalars.
+        // 4-byte runes (e.g. U+1F600) and invalid UTF-8 tails stop the loop immediately,
+        // matching Go's `utf8.DecodeLastRuneInString` `RuneError` path.
+        let lo = end.saturating_sub(4);
+        let mut trimmed = false;
+        for back in 2..=(end - lo) {
+            if let Ok(s) = std::str::from_utf8(&bytes[end - back..end]) {
+                let mut chars = s.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && ch.is_whitespace()
+                {
+                    end -= back;
+                    trimmed = true;
+                }
+                break;
+            }
+        }
+        if !trimmed {
+            break;
+        }
+    }
+    end
+}
+
+/// Number of leading bytes in `bytes` matched by Go's `strings.TrimSpace`
+/// (`utf8.DecodeRuneInString` + `unicode.IsSpace`, stopping on any 4-byte rune, non-space
+/// rune, or invalid UTF-8 head).
+#[inline]
+pub fn trim_go_space_start_len(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || b == 0x0b {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        // Non-ASCII `unicode.IsSpace` code points are 2-byte (U+0085, U+00A0) or 3-byte
+        // (U+1680, U+2000..=U+200A, U+2028, U+2029, U+202F, U+205F, U+3000) UTF-8 scalars.
+        // 4-byte runes (e.g. U+1F600) and invalid UTF-8 heads stop the loop immediately,
+        // matching Go's `utf8.DecodeRuneInString` `RuneError` path.
+        let max_len = (bytes.len() - i).min(4);
+        let mut trimmed = false;
+        for len in 2..=max_len {
+            if let Ok(s) = std::str::from_utf8(&bytes[i..i + len]) {
+                let mut chars = s.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next())
+                    && ch.is_whitespace()
+                {
+                    i += len;
+                    trimmed = true;
+                }
+                break;
+            }
+        }
+        if !trimmed {
+            break;
+        }
+    }
+    i
 }
 
 pub fn tok_span(t: &Tok) -> Span {
