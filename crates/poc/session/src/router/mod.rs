@@ -1514,7 +1514,11 @@ impl Router {
             }
             return Err(NotRun::NotIdle);
         }
-        let cp = self.new.session().checkpoint();
+        // Only take the PoC fallback checkpoint when fallback to PoC is possible (`#685` / I1).
+        // In `--new-stack=strict`, `external_shadow`, and `Owner::New`, a `blocked-by` boundary
+        // returns 1235 directly and never replays on PoC, so taking a full session snapshot on
+        // every statement is pure overhead; `abort_unopened_attempt` cleans up if blocked.
+        let cp = fallback.then(|| self.new.session().checkpoint());
         if self.poc_dirty {
             self.last
                 .apply_reset_inputs(self.new.session_mut().vars_mut());
@@ -1601,10 +1605,14 @@ impl Router {
                         "kill/OOM/runaway errors must never carry a blocked-by tag"
                     );
                     let block = block.to_owned();
-                    if let Err(e) = self.new.session_mut().restore(cp) {
-                        // Checked idle above: a bug of the checkpoint.
-                        self.note(Engine::New.label(), "error");
-                        return Err(NotRun::Unrestorable(e));
+                    if let Some(cp) = cp {
+                        if let Err(e) = self.new.session_mut().restore(cp) {
+                            // Checked idle above: a bug of the checkpoint.
+                            self.note(Engine::New.label(), "error");
+                            return Err(NotRun::Unrestorable(e));
+                        }
+                    } else {
+                        self.new.session_mut().abort_unopened_attempt();
                     }
                     if fallback {
                         self.note(Engine::Poc.label(), &block);

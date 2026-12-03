@@ -4379,3 +4379,110 @@ fn vs2_04a_issue_605_group_by_mem_quota_query_returns_8175_without_fallback() {
         assert_eq!(r.last.engine, Engine::New, "mode={mode:?}");
     }
 }
+
+/// #685 / #612 (I1): `--new-stack=strict` skips `Session::checkpoint()` in `try_new_core`
+/// while cleaning up runtime state via `abort_unopened_attempt()` if a statement hits a
+/// `blocked-by` boundary before executor open, leaving the session idle and trackers detached
+/// for subsequent statements. Meanwhile `--new-stack=fallback` still takes and restores the
+/// full checkpoint snapshot on `Blocked`.
+#[test]
+fn i1_strict_mode_skips_checkpoint_and_stays_clean_after_blocked() {
+    // 1. Strict mode: Blocked attempt leaves session idle, detaches trackers, cleans txn_ctx,
+    //    and allows subsequent valid statements to run on the new stack without NotIdle.
+    let mut p = poc();
+    let (mut r, script) = scripted(NewStackMode::Strict, &p);
+
+    // Warm up with a successful new-stack query.
+    script.lock().unwrap().answer = Some(Answer::Rows);
+    let ok = block_on(r.query(&mut p, "SELECT 1"));
+    assert!(ok.is_ok(), "initial strict query failed: {ok:?}");
+    assert_eq!(r.last.engine, Engine::New);
+
+    // Directly verify `abort_unopened_attempt` clears `ServerStatusInTrans`, `txn_ctx`,
+    // and detaches attached `mem_tracker`/`disk_tracker` without wiping `SqlKiller`.
+    {
+        let sess = r.new.session_mut();
+        sess.vars_mut().stmt_ctx_mut().init_mem_tracker(1, -1);
+        sess.vars_mut().stmt_ctx_mut().init_disk_tracker(1, -1);
+        let mt = sess.vars().stmt_ctx().mem_tracker.clone().unwrap();
+        let dt = sess.vars().stmt_ctx().disk_tracker.clone().unwrap();
+        mt.attach_to(&sess.vars().mem_root).unwrap();
+        dt.attach_to(&sess.vars().disk_root).unwrap();
+        sess.vars_mut()
+            .set_status_flag(tidb_base::mysql::ServerStatusInTrans, true);
+        sess.vars_mut().state.txn_ctx.start_ts = 777;
+        assert!(!sess.is_idle());
+        sess.abort_unopened_attempt();
+        assert!(sess.is_idle());
+        assert_eq!(sess.vars().state.txn_ctx.start_ts, 0);
+        assert!(sess.vars().mem_root.get_children_for_test().is_empty());
+        assert!(sess.vars().disk_root.get_children_for_test().is_empty());
+    }
+
+    // Now simulate a blocked attempt through `Router::query` in strict mode (no checkpoint taken).
+    script.lock().unwrap().answer = Some(Answer::Blocked("D09.3"));
+    let err = block_on(r.query(&mut p, "SELECT 1")).expect_err("strict blocked must return 1235");
+    assert_eq!(err.code, 1235);
+    assert!(
+        r.new.session().is_idle(),
+        "strict blocked attempt must leave session idle via abort_unopened_attempt"
+    );
+    assert_eq!(
+        r.new.session().vars().state.txn_ctx.start_ts,
+        0,
+        "strict blocked attempt must clean txn_ctx"
+    );
+    assert!(
+        r.new
+            .session()
+            .vars()
+            .mem_root
+            .get_children_for_test()
+            .is_empty(),
+        "strict blocked attempt must detach statement mem_tracker"
+    );
+    assert!(
+        r.new
+            .session()
+            .vars()
+            .disk_root
+            .get_children_for_test()
+            .is_empty(),
+        "strict blocked attempt must detach statement disk_tracker"
+    );
+
+    // Subsequent valid query must succeed on Engine::New (no NotIdle bug).
+    script.lock().unwrap().answer = Some(Answer::Rows);
+    let ok2 = block_on(r.query(&mut p, "SELECT 1"));
+    assert!(
+        ok2.is_ok(),
+        "subsequent strict query after Blocked must succeed: {ok2:?}"
+    );
+    assert_eq!(r.last.engine, Engine::New);
+
+    // 2. Fallback mode: Blocked still takes and restores the full checkpoint snapshot so none
+    //    of `write_statement_state`'s mutations leak into the new session after falling back.
+    let mut p_fb = poc();
+    let (mut r_fb, script_fb) = scripted(NewStackMode::Fallback, &p_fb);
+    script_fb.lock().unwrap().answer = Some(Answer::Blocked("D09.3"));
+    let res_fb = block_on(r_fb.query(&mut p_fb, "SELECT 1"));
+    assert!(res_fb.is_ok(), "fallback blocked must fall back to PoC");
+    assert_eq!(r_fb.last.engine, Engine::Poc);
+    let fb_vars = r_fb.new.session().vars();
+    assert!(
+        fb_vars.stmt_ctx().get_warnings().is_empty(),
+        "fallback restore must discard new-stack warnings"
+    );
+    assert!(
+        fb_vars.stmt_ctx().get_extra_warnings().is_empty(),
+        "fallback restore must discard new-stack extra warnings"
+    );
+    assert!(!fb_vars.found_in_plan_cache);
+    assert!(!fb_vars.found_in_binding);
+    assert_eq!(fb_vars.last_query_info.start_ts, 0);
+    assert_eq!(fb_vars.state.txn_ctx.start_ts, 0);
+    assert_eq!(
+        fb_vars.last_found_rows, p_fb.rows as u64,
+        "last_found_rows must come from PoC (3), not leaked new-stack state (5)"
+    );
+}

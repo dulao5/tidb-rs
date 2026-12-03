@@ -46,7 +46,7 @@ use tidb_types::context::{
 use crate::distsql_ctx::DistSQLContext;
 use crate::errctx;
 use tidb_kv::copr::{ResourceGroupTagBuilder, new_resource_group_tag_builder};
-use tidb_memory::action::LogOnExceed;
+use tidb_memory::action::{ActionRef, LogOnExceed};
 use tidb_memory::tracker::{Tracker, init_tracker};
 use tidb_model::{StatsLoadItem, TableInfo, TableItemID};
 
@@ -529,6 +529,14 @@ pub struct StatementContext {
     pub disk_tracker: Option<Arc<Tracker>>,
     /// UsedStatsInfo records the stats used during the query (physical table id -> UsedStatsInfoForTable).
     used_stats_info: OnceLock<Arc<UsedStatsInfo>>,
+    /// Reusable unshared memory tracker & its default `LogOnExceed` action (Go `sc.cache`, #685 / I1).
+    cached_mem_tracker: Option<Arc<Tracker>>,
+    cached_mem_log_action: Option<Arc<LogOnExceed>>,
+    /// Reusable unshared disk tracker & its default `LogOnExceed` action (Go `sc.cache`, #685 / I1).
+    cached_disk_tracker: Option<Arc<Tracker>>,
+    cached_disk_log_action: Option<Arc<LogOnExceed>>,
+    /// Reusable unshared `RuntimeStatsColl` parked during `StatementContext::reset` (#685 / I1).
+    cached_runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
 }
 
 impl std::fmt::Debug for StatementContext {
@@ -674,59 +682,366 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         mem_tracker: None,
         disk_tracker: None,
         used_stats_info: OnceLock::new(),
+        cached_mem_tracker: None,
+        cached_mem_log_action: None,
+        cached_disk_tracker: None,
+        cached_disk_log_action: None,
+        cached_runtime_stats_coll: None,
     }
 }
 
+/// Clears a string buffer in place while retaining modest capacity across statement reuse
+/// (shrinking oversized buffers so one huge ad-hoc query does not pin memory on the session).
+// glue: bounded string buffer reuse for StatementContext::reset (#685 / I1)
+fn clear_reusable_string(s: &mut String) {
+    const MAX_RETAINED_BYTES: usize = 4096;
+    s.clear();
+    if s.capacity() > MAX_RETAINED_BYTES {
+        s.shrink_to(MAX_RETAINED_BYTES);
+    }
+}
+
+/// Clears a vec buffer in place while retaining modest capacity across statement reuse.
+// glue: bounded vec buffer reuse for StatementContext::reset (#685 / I1)
+fn clear_reusable_vec<T>(v: &mut Vec<T>) {
+    const MAX_RETAINED_CAP: usize = 64;
+    v.clear();
+    if v.capacity() > MAX_RETAINED_CAP {
+        v.shrink_to(MAX_RETAINED_CAP);
+    }
+}
+
+/// Detaches and recycles a statement tracker into its cache slot when unshared (`Arc::get_mut`),
+/// clearing its inner fields (including releasing its `LogOnExceed` action ref so the cached
+/// action's strong count drops back to 1).
+// glue: tracker recycling helper for StatementContext::reset (#685 / I1)
+fn recycle_tracker(slot: &mut Option<Arc<Tracker>>, cache: &mut Option<Arc<Tracker>>) {
+    if let Some(mut t) = slot.take() {
+        let _ = t.detach_without_resetting_killer();
+        if let Some(inner) = Arc::get_mut(&mut t) {
+            inner.reset_for_reuse();
+            *cache = Some(t);
+        }
+    }
+}
+
+/// Initializes a statement tracker in place from `tracker_cache` / `action_cache` when unshared,
+/// falling back to fresh allocations if any external holder still references them.
+// glue: shared body of StatementContext::init_mem_tracker / init_disk_tracker (#685 / I1)
+fn init_cached_tracker(
+    tracker_cache: &mut Option<Arc<Tracker>>,
+    action_cache: &mut Option<Arc<LogOnExceed>>,
+    label: isize,
+    bytes_limit: i64,
+) -> Arc<Tracker> {
+    let t = match tracker_cache.take() {
+        Some(mut t) => {
+            if let Some(inner) = Arc::get_mut(&mut t) {
+                inner.reset_for_reuse();
+                t
+            } else {
+                Arc::new(Tracker::default())
+            }
+        }
+        None => Arc::new(Tracker::default()),
+    };
+    let action: ActionRef = match action_cache {
+        Some(a) => {
+            if let Some(inner) = Arc::get_mut(a) {
+                inner.reset(0);
+                Arc::clone(a) as ActionRef
+            } else {
+                let fresh = LogOnExceed::new(0);
+                *a = Arc::clone(&fresh);
+                fresh as ActionRef
+            }
+        }
+        None => {
+            let fresh = LogOnExceed::new(0);
+            *action_cache = Some(Arc::clone(&fresh));
+            fresh as ActionRef
+        }
+    };
+    init_tracker(&t, label, bytes_limit, Some(action));
+    t
+}
+
 impl StatementContext {
-    /// Reset resets a statement context
+    /// Reset resets a statement context in place without reallocating its inner `Arc` handles
+    /// when unshared (#685 / I1).
     ///
     /// Go keeps `CTEStorageMap`, `LockTableIDs`, `TableStats`, `RelatedTableIDs`,
     /// `TblInfo2UnionScan`, the warning handlers, `IndexUsageCollector` and the three
     /// mutex-guarded parts (reset in place); everything else gets its zero value.
-    // go: StatementContext.Reset L2 (TryLock always succeeds under &mut self)
+    // go: StatementContext.Reset L2 (TryLock always succeeds under &mut self; exhaustive in-place reset)
     pub fn reset(&mut self) -> bool {
-        let warn_handler = self.warn_handler();
-        let extra = Arc::clone(&self.extra_warn_handler);
-        let lock_table_ids = std::mem::take(&mut self.lock_table_ids);
-        let table_stats = std::mem::take(&mut self.table_stats);
-        let related_table_ids = std::mem::take(&mut self.related_table_ids);
-        let mut mu = std::mem::take(self.mu.get_mut().unwrap_or_else(|e| e.into_inner()));
-        let mut stmt_cache =
-            std::mem::take(self.stmt_cache.get_mut().unwrap_or_else(|e| e.into_inner()));
-        let mut stale = std::mem::take(&mut *lock(&self.stale_tso_provider));
-        let warn_sink = Arc::clone(&self.warn_sink);
-        let use_chunk_alloc = Arc::clone(&self.use_chunk_alloc);
-        use_chunk_alloc.store(false, Ordering::SeqCst);
-        *self = new_stmt_ctx_with_time_zone(utc());
-        self.use_chunk_alloc = use_chunk_alloc;
-        // Go: `*sc = StatementContext{...}` keeps these fields.
-        self.warn_sink = warn_sink;
-        self.warn_sink.set(Arc::clone(&warn_handler));
-        self.extra_warn_handler = Arc::clone(&extra);
-        self.lock_table_ids = lock_table_ids;
-        self.table_stats = table_stats;
-        self.related_table_ids = related_table_ids;
-        mu.reset();
-        stmt_cache.reset();
-        stale.reset();
-        *self.mu.get_mut().unwrap_or_else(|e| e.into_inner()) = mu;
-        *self.stmt_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = stmt_cache;
-        *lock(&self.stale_tso_provider) = stale;
-        // The contexts and trackers point at the statement context (the shared sink).
-        let appender: tidb_types::context::WarnHandler = self.warn_sink.clone();
-        self.type_ctx = tidb_types::context::new_context(DefaultStmtFlags, utc(), appender.clone());
-        self.err_ctx = new_err_ctx(&self.type_ctx, DefaultStmtErrLevels, appender.clone());
-        self.plan_cache_tracker = Arc::new(new_plan_cache_tracker(Some(appender.clone())));
-        self.range_fallback_handler = Arc::new(new_range_fallback_handler(
-            Arc::clone(&self.plan_cache_tracker),
-            appender,
-        ));
+        // Destructure EVERY field exhaustively so adding a field to `StatementContext` fails
+        // to compile until its reset behavior is explicitly specified here.
+        let StatementContext {
+            stmt_hints,
+            ctx_id,
+            type_ctx,
+            err_ctx,
+            ranger_ctx_cache,
+            build_pb_ctx_cache,
+            dist_sql_ctx_cache,
+            is_ddl_job_in_queue,
+            ddl_job_id,
+            in_insert_stmt,
+            in_update_stmt,
+            in_delete_stmt,
+            in_select_stmt,
+            in_load_data_stmt,
+            in_explain_stmt,
+            in_explain_analyze_stmt,
+            explain_format,
+            in_create_or_alter_stmt,
+            in_set_session_states_stmt,
+            in_prepared_plan_building,
+            in_show_warning,
+            plan_cache_tracker,
+            range_fallback_handler,
+            ignore_explain_id_suffix,
+            is_staleness,
+            in_restricted_sql,
+            view_depth,
+            mu,
+            warn_sink,
+            extra_warn_handler,
+            prev_affected_rows,
+            prev_last_insert_id,
+            last_insert_id,
+            insert_id,
+            reserved_row_id_alloc,
+            priority,
+            not_fill_cache,
+            resource_group_name,
+            is_tikv,
+            is_tiflash,
+            table_ids,
+            index_names,
+            stmt_type,
+            original_sql,
+            bind_sql,
+            exec_retry_count,
+            exec_success,
+            plan_normalized,
+            encoded_plan,
+            plan_hint,
+            plan_hint_set,
+            binary_plan,
+            index_force,
+            flat_plan,
+            plan,
+            sync_exec_details,
+            runtime_stats_coll,
+            tables,
+            lock_wait_start_time,
+            pessimistic_lock_waited,
+            lock_keys_duration,
+            lock_keys_count,
+            lock_table_ids: _, // kept across Reset (Go stmtctx.go:575); cleared in ResetContextOfStmt
+            task_id,
+            task_map_bak_ts,
+            stmt_cache,
+            set_var_hint_restore,
+            read_from_table_cache,
+            in_verbose_explain,
+            enable_optimize_trace,
+            enable_optimizer_ce_trace,
+            enable_optimizer_debug_trace,
+            wait_lock_lease_time,
+            weak_consistency,
+            stats_load_timeout,
+            stats_load_needed_items,
+            stats_load_result_ch,
+            stats_load_start_time,
+            sysdate_is_now,
+            rc_check_ts,
+            is_sql_registered,
+            is_sql_and_plan_registered,
+            is_read_only,
+            is_sync_stats_failed,
+            use_dynamic_prune_mode,
+            alternative_logical_plan_decorrelated_apply,
+            alternative_logical_plan_same_order_index_join,
+            alternative_logical_plan_prefer_correlate,
+            is_explain_analyze_dml,
+            in_handle_foreign_key_trigger,
+            foreign_key_trigger_savepoint_name,
+            foreign_key_trigger_has_fk_cascades,
+            mpp_query_id,
+            mpp_query_ts,
+            mpp_allocated_task_id,
+            mpp_allocated_gather_id,
+            table_stats: _, // kept across Reset (Go stmtctx.go:576); cleared in ResetContextOfStmt
+            use_chunk_alloc,
+            tiflash_engine_removed_due_to_strict_sql_mode,
+            stale_tso_provider,
+            related_table_ids: _, // kept across Reset (Go stmtctx.go:577); cleared in ResetContextOfStmt
+            for_share_lock_enabled_by_noop,
+            mem_tracker,
+            disk_tracker,
+            used_stats_info,
+            cached_mem_tracker,
+            cached_mem_log_action: _, // released when recycled mem_tracker drops its hard-limit action
+            cached_disk_tracker,
+            cached_disk_log_action: _, // released when recycled disk_tracker drops its hard-limit action
+            cached_runtime_stats_coll,
+        } = self;
+
+        *stmt_hints = crate::hint::StmtHints::default();
+        *ctx_id = gen_context_id();
+
+        let appender: tidb_types::context::WarnHandler = warn_sink.clone();
+        *type_ctx = tidb_types::context::new_context(DefaultStmtFlags, utc(), appender.clone());
+        *err_ctx = new_err_ctx(type_ctx, DefaultStmtErrLevels, appender.clone());
+
+        *ranger_ctx_cache = OnceLock::new();
+        *build_pb_ctx_cache = OnceLock::new();
+        *dist_sql_ctx_cache = OnceLock::new();
+
+        *is_ddl_job_in_queue = false;
+        *ddl_job_id = 0;
+        *in_insert_stmt = false;
+        *in_update_stmt = false;
+        *in_delete_stmt = false;
+        *in_select_stmt = false;
+        *in_load_data_stmt = false;
+        *in_explain_stmt = false;
+        *in_explain_analyze_stmt = false;
+        clear_reusable_string(explain_format);
+        *in_create_or_alter_stmt = false;
+        *in_set_session_states_stmt = false;
+        *in_prepared_plan_building = false;
+        *in_show_warning = false;
+
+        // `range_fallback_handler` holds the second clone of `plan_cache_tracker`, so the pair
+        // is uniquely owned by this `StatementContext` iff strong counts are (2, 1) and weak counts 0.
+        if Arc::strong_count(plan_cache_tracker) == 2
+            && Arc::weak_count(plan_cache_tracker) == 0
+            && let Some(rfh) = Arc::get_mut(range_fallback_handler)
+        {
+            plan_cache_tracker.reset_state();
+            rfh.reset();
+        } else {
+            *plan_cache_tracker = Arc::new(new_plan_cache_tracker(Some(appender.clone())));
+            *range_fallback_handler = Arc::new(new_range_fallback_handler(
+                Arc::clone(plan_cache_tracker),
+                appender,
+            ));
+        }
+
+        *ignore_explain_id_suffix = false;
+        *is_staleness = false;
+        *in_restricted_sql = false;
+        *view_depth = 0;
+
+        mu.get_mut().unwrap_or_else(|e| e.into_inner()).reset();
+
+        let warn_handler = warn_sink.get();
         if !warn_handler.try_reset() {
-            self.warn_sink.set(Arc::new(new_static_warn_handler(0)));
+            warn_sink.set(Arc::new(new_static_warn_handler(0)));
         }
-        if !extra.try_reset() {
-            self.extra_warn_handler = Arc::new(new_static_warn_handler(0));
+        if !extra_warn_handler.try_reset() {
+            *extra_warn_handler = Arc::new(new_static_warn_handler(0));
         }
+
+        *prev_affected_rows = 0;
+        *prev_last_insert_id = 0;
+        last_insert_id.store(0, Ordering::SeqCst);
+        *insert_id = 0;
+        *reserved_row_id_alloc = ReservedRowIDAlloc::default();
+        *priority = PriorityEnum::default();
+        *not_fill_cache = false;
+        clear_reusable_string(resource_group_name);
+        is_tikv.store(false, Ordering::SeqCst);
+        is_tiflash.store(false, Ordering::SeqCst);
+        clear_reusable_vec(table_ids);
+        clear_reusable_vec(index_names);
+        clear_reusable_string(stmt_type);
+        clear_reusable_string(original_sql);
+        clear_reusable_string(bind_sql);
+        *exec_retry_count = 0;
+        *exec_success = false;
+        clear_reusable_string(plan_normalized);
+        clear_reusable_string(encoded_plan);
+        clear_reusable_string(plan_hint);
+        *plan_hint_set = false;
+        clear_reusable_string(binary_plan);
+        *index_force = false;
+        *flat_plan = None;
+        *plan = None;
+
+        if let Some(details) = Arc::get_mut(sync_exec_details) {
+            details.reset();
+        } else {
+            *sync_exec_details = Arc::new(SyncExecDetails::default());
+        }
+        if let Some(mut coll) = runtime_stats_coll.take()
+            && Arc::get_mut(&mut coll).is_some()
+        {
+            *cached_runtime_stats_coll = Some(coll);
+        }
+
+        clear_reusable_vec(tables);
+        lock_wait_start_time.store(0, Ordering::SeqCst);
+        pessimistic_lock_waited.store(0, Ordering::SeqCst);
+        lock_keys_duration.store(0, Ordering::SeqCst);
+        lock_keys_count.store(0, Ordering::SeqCst);
+
+        *task_id = 0;
+        *task_map_bak_ts = 0;
+        stmt_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+        *set_var_hint_restore = None;
+        *read_from_table_cache = false;
+        *in_verbose_explain = false;
+        *enable_optimize_trace = false;
+        *enable_optimizer_ce_trace = false;
+        *enable_optimizer_debug_trace = false;
+        *wait_lock_lease_time = Duration::ZERO;
+        *weak_consistency = false;
+        *stats_load_timeout = Duration::ZERO;
+        clear_reusable_vec(stats_load_needed_items);
+        clear_reusable_vec(stats_load_result_ch);
+        *stats_load_start_time = None;
+        *sysdate_is_now = false;
+        *rc_check_ts = false;
+        is_sql_registered.store(false, Ordering::SeqCst);
+        is_sql_and_plan_registered.store(false, Ordering::SeqCst);
+        *is_read_only = false;
+        *is_sync_stats_failed = false;
+        *use_dynamic_prune_mode = false;
+        *alternative_logical_plan_decorrelated_apply = false;
+        *alternative_logical_plan_same_order_index_join = false;
+        *alternative_logical_plan_prefer_correlate = false;
+        *is_explain_analyze_dml = false;
+        *in_handle_foreign_key_trigger = false;
+        clear_reusable_string(foreign_key_trigger_savepoint_name);
+        *foreign_key_trigger_has_fk_cascades = false;
+        mpp_query_id.store(0, Ordering::SeqCst);
+        mpp_query_ts.store(0, Ordering::SeqCst);
+        mpp_allocated_task_id.store(0, Ordering::SeqCst);
+        mpp_allocated_gather_id.store(0, Ordering::SeqCst);
+        use_chunk_alloc.store(false, Ordering::SeqCst);
+        *tiflash_engine_removed_due_to_strict_sql_mode = false;
+
+        if let Some(provider) = Arc::get_mut(stale_tso_provider) {
+            provider
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
+        } else {
+            *stale_tso_provider = Arc::new(Mutex::new(StaleTSOProvider::default()));
+        }
+
+        *for_share_lock_enabled_by_noop = false;
+        recycle_tracker(mem_tracker, cached_mem_tracker);
+        recycle_tracker(disk_tracker, cached_disk_tracker);
+        *used_stats_info = OnceLock::new();
         true
     }
 
@@ -1423,25 +1738,38 @@ impl StatementContext {
         Arc::clone(self.build_pb_ctx_cache.get_or_init(create))
     }
 
-    /// InitDiskTracker initializes the sc.DiskTracker, use cache to avoid allocation.
-    ///
-    /// Go re-initializes a tracker kept in the statement's cache; here a new tracker is
-    /// created (N2 §3.4: no reuse of per-statement objects).
-    // go: StatementContext.InitDiskTracker L2 (new tracker instead of the cached one, N2 3.4)
+    /// Takes an unshared `RuntimeStatsColl` stashed during `StatementContext::reset` for
+    /// in-place reuse by `RuntimeStatsColl::new(reuse)` (#685 / I1).
+    // glue: reusable RuntimeStatsColl for ResetContextOfStmt
+    pub fn take_reusable_runtime_stats_coll(&mut self) -> Option<Arc<RuntimeStatsColl>> {
+        self.cached_runtime_stats_coll
+            .take()
+            .filter(|c| Arc::strong_count(c) == 1 && Arc::weak_count(c) == 0)
+    }
+
+    /// InitDiskTracker initializes the sc.DiskTracker, reusing the cached tracker and
+    /// `LogOnExceed` action in place when unshared (Go `sc.cache`, #685 / I1).
+    // go: StatementContext.InitDiskTracker L1
     pub fn init_disk_tracker(&mut self, label: isize, bytes_limit: i64) {
-        let t = Arc::new(Tracker::default());
-        init_tracker(&t, label, bytes_limit, Some(LogOnExceed::new(0)));
+        let t = init_cached_tracker(
+            &mut self.cached_disk_tracker,
+            &mut self.cached_disk_log_action,
+            label,
+            bytes_limit,
+        );
         self.disk_tracker = Some(t);
     }
 
-    /// InitMemTracker initializes the sc.MemTracker, use cache to avoid allocation.
-    ///
-    /// Go re-initializes a tracker kept in the statement's cache; here a new tracker is
-    /// created (N2 §3.4: no reuse of per-statement objects).
-    // go: StatementContext.InitMemTracker L2 (new tracker instead of the cached one, N2 3.4)
+    /// InitMemTracker initializes the sc.MemTracker, reusing the cached tracker and
+    /// `LogOnExceed` action in place when unshared (Go `sc.cache`, #685 / I1).
+    // go: StatementContext.InitMemTracker L1
     pub fn init_mem_tracker(&mut self, label: isize, bytes_limit: i64) {
-        let t = Arc::new(Tracker::default());
-        init_tracker(&t, label, bytes_limit, Some(LogOnExceed::new(0)));
+        let t = init_cached_tracker(
+            &mut self.cached_mem_tracker,
+            &mut self.cached_mem_log_action,
+            label,
+            bytes_limit,
+        );
         self.mem_tracker = Some(t);
     }
 

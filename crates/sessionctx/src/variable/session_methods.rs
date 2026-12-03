@@ -964,12 +964,19 @@ impl SessionVars {
     ///   branches (select.go:1231–1238);
     /// - the 3 locks/caches `mu`, `stmtCache`, `StaleTSOProvider`: reset inside `Reset`.
     ///
-    /// So this returns a new context (N2 §2: the cache is dropped, L2). Go's
-    /// `RefCountOfStmtCtx.TryFreeze` exists so that a concurrent `ProcessInfo` reader never
-    /// sees a context while it is being reset; a new `Arc` per statement already gives that
-    /// (the reader keeps a consistent old context), so `RefCountOfStmtCtx` is not ported.
-    // go: SessionVars.InitStatementContext L2 (no cachedStmtCtx; always NewStmtCtx)
+    /// Returns a clean `StatementContext` for the next statement, reusing the spare slot
+    /// parked by [`SessionVars::set_stmt_ctx`] in place (`StatementContext::reset`) when
+    /// `Arc::get_mut` confirms no concurrent holder (`ProcessInfo`, `StmtCheckpoint`, cursor,
+    /// or retry history) references it (#685 / I1). Falls back to `new_stmt_ctx()` if the
+    /// spare slot is empty or shared.
+    // go: SessionVars.InitStatementContext L2 (ping-pong spare Arc<StatementContext> with Arc::get_mut exclusivity instead of RefCountOfStmtCtx.TryFreeze)
     pub fn init_statement_context(&mut self) -> Arc<StatementContext> {
+        if let Some(mut sc_arc) = self.cached_stmt_ctx.take()
+            && let Some(sc) = Arc::get_mut(&mut sc_arc)
+        {
+            sc.reset();
+            return sc_arc;
+        }
         Arc::new(crate::stmtctx::new_stmt_ctx())
     }
 

@@ -555,6 +555,88 @@ fn bench(c: &mut Criterion) {
             }
         })
     });
+    // #53 / #685 (I1): cached `eval_expr` (reusing `RpnState`'s compiled program cache) vs
+    // uncached `RpnProgram::compile_as` per chunk on `LTInt-port`.
+    if let Some(lt) = all.iter().find(|case| case.name == "LTInt-port") {
+        let mut rpn_cached = RpnState::default();
+        let mut rpn_uncached = RpnState::default();
+        let mut res_cached = new_empty_column(&lt.ret);
+        let mut res_uncached = new_empty_column(&lt.ret);
+        tidb_expression::expression::eval_expr(
+            ctx,
+            &st,
+            &mut rpn_cached,
+            true,
+            &lt.expr,
+            tidb_parser::types::ETInt,
+            &lt.input,
+            &mut res_cached,
+        )
+        .unwrap();
+        RpnProgram::compile_as(&lt.expr, tidb_parser::types::ETInt)
+            .eval(ctx, &st, &mut rpn_uncached, &lt.input, &mut res_uncached)
+            .unwrap();
+        ALLOCS.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        for _ in 0..16 {
+            tidb_expression::expression::eval_expr(
+                ctx,
+                &st,
+                &mut rpn_cached,
+                true,
+                &lt.expr,
+                tidb_parser::types::ETInt,
+                &lt.input,
+                &mut res_cached,
+            )
+            .unwrap();
+        }
+        COUNTING.store(false, Ordering::SeqCst);
+        println!(
+            "ALLOCS_EVAL_EXPR_CACHED LTInt-port {}",
+            ALLOCS.load(Ordering::SeqCst).div_ceil(16)
+        );
+        ALLOCS.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        for _ in 0..16 {
+            RpnProgram::compile_as(&lt.expr, tidb_parser::types::ETInt)
+                .eval(ctx, &st, &mut rpn_uncached, &lt.input, &mut res_uncached)
+                .unwrap();
+        }
+        COUNTING.store(false, Ordering::SeqCst);
+        println!(
+            "ALLOCS_EVAL_EXPR_UNCACHED LTInt-port {}",
+            ALLOCS.load(Ordering::SeqCst).div_ceil(16)
+        );
+        c.bench_function("EvalExpr-Cached-LTInt-port", |b| {
+            b.iter(|| {
+                tidb_expression::expression::eval_expr(
+                    ctx,
+                    &st,
+                    &mut rpn_cached,
+                    true,
+                    black_box(&lt.expr),
+                    tidb_parser::types::ETInt,
+                    black_box(&lt.input),
+                    &mut res_cached,
+                )
+                .unwrap()
+            })
+        });
+        c.bench_function("EvalExpr-Uncached-LTInt-port", |b| {
+            b.iter(|| {
+                RpnProgram::compile_as(black_box(&lt.expr), tidb_parser::types::ETInt)
+                    .eval(
+                        ctx,
+                        &st,
+                        &mut rpn_uncached,
+                        black_box(&lt.input),
+                        &mut res_uncached,
+                    )
+                    .unwrap()
+            })
+        });
+    }
     for case in all {
         let prog = RpnProgram::compile(&case.expr);
         let mut rpn = RpnState::default();

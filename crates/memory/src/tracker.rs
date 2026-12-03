@@ -451,7 +451,10 @@ impl Tracker {
                 && let Some(i) = list.iter().position(|c| Arc::ptr_eq(c, old_child))
             {
                 list.remove(i);
-                if list.is_empty() {
+                // Keep the empty `LabelForSQLText` bucket on small child maps so repeated
+                // per-statement attach/detach cycles on `mem_root`/`disk_root` reuse its `Vec`
+                // allocation (#685 / I1). All readers iterate `list` and ignore empty buckets.
+                if list.is_empty() && !(label == LabelForSQLText && children.len() <= 8) {
                     children.remove(&label);
                 }
                 found = true;
@@ -905,6 +908,29 @@ impl Tracker {
     // glue: accessor (Go reads the unexported isGlobal field inside the package)
     pub fn is_global(&self) -> bool {
         self.is_global.load(SeqCst)
+    }
+
+    /// Resets every field to `Tracker::default()` in place so an unshared `Arc<Tracker>` can
+    /// be re-initialized via [`init_tracker`] without reallocating (#685 / I1).
+    // glue: in-place reset of Tracker for StatementContext::init_mem_tracker / init_disk_tracker
+    pub fn reset_for_reuse(&mut self) {
+        self.bytes_hard_limit.store(unlimitedBytesHardLimit, SeqCst);
+        *self.action_mu_for_hard_limit.get_mut() = None;
+        *self.action_mu_for_soft_limit.get_mut() = None;
+        *self.killer.get_mut() = None;
+        if let Some(children) = self.children.get_mut() {
+            children.clear();
+        }
+        *self.children.get_mut() = None;
+        *self.parent.get_mut() = Weak::new();
+        self.label.store(0, SeqCst);
+        self.bytes_consumed.store(0, SeqCst);
+        self.bytes_released.store(0, SeqCst);
+        self.max_consumed.store(0, SeqCst);
+        self.session_id.store(0, SeqCst);
+        self.is_root_tracker_of_sess.store(false, SeqCst);
+        self.is_global.store(false, SeqCst);
+        self.grew.store(false, SeqCst);
     }
 }
 

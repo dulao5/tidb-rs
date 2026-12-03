@@ -191,6 +191,12 @@ impl GoAtomicString {
         self.cell().read().clone()
     }
 
+    /// Compares the wrapped string against `other` case-insensitively without cloning (#685 / I1).
+    // glue: allocation-free atomic.String comparison for ResetContextOfStmt
+    pub fn eq_ignore_ascii_case(&self, other: &str) -> bool {
+        self.cell().read().eq_ignore_ascii_case(other)
+    }
+
     /// Store atomically stores the passed string.
     // glue: atomic.String.Store
     pub fn store(&self, v: String) {

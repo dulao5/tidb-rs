@@ -192,6 +192,17 @@ impl LogOnExceed {
     pub fn set_log_hook(&self, hook: Option<LogHook>) {
         *self.log_hook.lock() = hook;
     }
+
+    /// Resets every field in place so an unshared `Arc<LogOnExceed>` can be reused across
+    /// statements without reallocating (#685 / I1).
+    // glue: in-place reset of LogOnExceed for StatementContext / SessionVars reuse
+    pub fn reset(&mut self, conn_id: u64) {
+        *self.log_hook.get_mut() = None;
+        *self.base.fallback_action.get_mut() = None;
+        self.base.finished.store(0, SeqCst);
+        self.conn_id.store(conn_id, SeqCst);
+        *self.acted.get_mut() = false;
+    }
 }
 
 impl ActionOnExceed for LogOnExceed {
@@ -259,6 +270,18 @@ impl PanicOnExceed {
     // go: PanicOnExceed.SetLogHook L1
     pub fn set_log_hook(&self, hook: Option<LogHook>) {
         *self.log_hook.lock() = hook;
+    }
+
+    /// Resets every field in place so an unshared `Arc<PanicOnExceed>` can be reused across
+    /// statements without reallocating (#685 / I1).
+    // glue: in-place reset of PanicOnExceed for SessionVars reuse
+    pub fn reset(&mut self, killer: Option<Arc<SqlKiller>>, conn_id: u64) {
+        self.killer = killer;
+        *self.log_hook.get_mut() = None;
+        *self.base.fallback_action.get_mut() = None;
+        self.base.finished.store(0, SeqCst);
+        self.conn_id.store(conn_id, SeqCst);
+        *self.acted.get_mut() = false;
     }
 }
 
