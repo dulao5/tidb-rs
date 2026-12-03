@@ -605,10 +605,19 @@ const OPTIMIZER_SKIP_REASONS: &[&str] = &[
     r"in-list is too long",
 ];
 
+/// Prototype plan-cache warning tolerance (T6): Go's plan-cache rebuild failure reasons
+/// (`RebuildPlan4CachedPlan`, `pkg/planner/core/plan_cache_rebuild.go:40`: `skip plan-cache:
+/// plan rebuild failed, <reason>`). The prototype has no plan cache to rebuild (#512, #664).
+const PLAN_REBUILD_SKIP_REASONS: &[&str] = &[
+    r"rebuild to get an unsafe range",
+    r"Convert constant to datum is failed, because the constant has changed after the covert",
+];
+
 static OPTIMIZER_SKIP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        "^skip prepared plan-cache: (?:{})$",
-        OPTIMIZER_SKIP_REASONS.join("|")
+        "^(?:skip prepared plan-cache: (?:{})|skip plan-cache: plan rebuild failed, (?:{}))$",
+        OPTIMIZER_SKIP_REASONS.join("|"),
+        PLAN_REBUILD_SKIP_REASONS.join("|"),
     ))
     .expect("OPTIMIZER_SKIP_REASONS: bad pattern")
 });
@@ -622,8 +631,10 @@ fn cell_text(c: &str) -> String {
     }
 }
 
-/// T6: whether a `SHOW WARNINGS` row is Go's warning for an optimizer-time plan-cache skip
-/// reason (`Warning | 1105 | skip prepared plan-cache: <reason>`, [`OPTIMIZER_SKIP_REASONS`]).
+/// Prototype plan-cache warning tolerance (T6): whether a `SHOW WARNINGS` row is Go's warning
+/// for an optimizer-time or rebuild-time plan-cache skip reason (`Warning | 1105 | skip
+/// prepared plan-cache: <reason>` or `Warning | 1105 | skip plan-cache: plan rebuild failed,
+/// <reason>`, [`OPTIMIZER_SKIP_REASONS`] and [`PLAN_REBUILD_SKIP_REASONS`]).
 pub fn is_optimizer_skip_warning(row: &[String]) -> bool {
     let [level, code, message] = row else {
         return false;
@@ -1692,18 +1703,40 @@ mod tests {
             assert!(!is_optimizer_skip_warning(&row("Note", "1105", &msg)));
             assert!(!is_optimizer_skip_warning(&row("Warning", "1292", &msg)));
         }
+        for reason in [
+            "rebuild to get an unsafe range",
+            "Convert constant to datum is failed, because the constant has changed after the covert",
+        ] {
+            let msg = format!("skip plan-cache: plan rebuild failed, {reason}");
+            assert!(
+                is_optimizer_skip_warning(&row("Warning", "1105", &msg)),
+                "{reason}"
+            );
+            assert!(is_optimizer_skip_warning(&[
+                "Warning".into(),
+                "1105".into(),
+                msg.clone()
+            ]));
+            assert!(!is_optimizer_skip_warning(&row("Note", "1105", &msg)));
+            assert!(!is_optimizer_skip_warning(&row("Warning", "1292", &msg)));
+        }
         for msg in [
             // Prepare-time reasons: the prototype reports them itself (#512).
             "skip prepared plan-cache: query has 'database' is un-cacheable",
             "skip prepared plan-cache: query has user-defined variables is un-cacheable",
             "skip prepared plan-cache: plan cache is disabled",
-            // Optimizer-time, but not in the approved list.
+            // Optimizer-time or rebuild-time, but not in the approved list.
             "skip prepared plan-cache: Static partition pruning mode",
             "skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable",
+            "skip plan-cache: plan rebuild failed, unexpected range for PhysicalIndexScan",
+            "skip plan-cache: plan rebuild failed, get a TableDual plan",
+            "skip prepared plan-cache: rebuild to get an unsafe range",
+            "skip plan-cache: rebuild to get an unsafe range",
             // Not a prepared plan-cache skip, or more text than Go writes.
             "skip non-prepared plan-cache: get a TableDual plan",
             "force plan-cache: may use risky cached plan: get a TableDual plan",
             "skip prepared plan-cache: get a TableDual plan (and more)",
+            "skip plan-cache: plan rebuild failed, rebuild to get an unsafe range (and more)",
             "Truncated incorrect INTEGER value: 'abc'",
         ] {
             assert!(
@@ -1719,6 +1752,11 @@ mod tests {
     fn without_optimizer_skip_warnings_removes_only_those() {
         let w = |m: &str| vec!["Warning".to_string(), "1105".to_string(), m.to_string()];
         let dual = w("skip prepared plan-cache: get a TableDual plan");
+        let rebuild_datum = w(
+            "skip plan-cache: plan rebuild failed, Convert constant to datum is failed, because the constant has changed after the covert",
+        );
+        let rebuild_range =
+            w("skip plan-cache: plan rebuild failed, rebuild to get an unsafe range");
         let other = w("Truncated incorrect INTEGER value: 'x'");
         let ok = |n: u16| Outcome::Ok {
             affected_rows: 0,
@@ -1733,6 +1771,26 @@ mod tests {
         .unwrap();
         assert_eq!(warning_count(&o), 1);
         assert_eq!(kept, vec![other.clone()]);
+        // Out-of-INT32-range point_select on Go emits both rebuild_datum and TableDual (#664).
+        let (a2, b0) = (ok(2), ok(0));
+        let wa_both = vec![rebuild_datum, dual.clone()];
+        let (o2, kept2) = without_optimizer_skip_warnings(
+            Observed::new(&a2, Some(&wa_both)),
+            Observed::new(&b0, Some(&[])),
+        )
+        .unwrap();
+        assert_eq!(warning_count(&o2), 0);
+        assert!(kept2.is_empty());
+        // Range rebuild failure after an empty range (#664).
+        let (a1, b0) = (ok(1), ok(0));
+        let wa_range = vec![rebuild_range];
+        let (o1, kept1) = without_optimizer_skip_warnings(
+            Observed::new(&a1, Some(&wa_range)),
+            Observed::new(&b0, Some(&[])),
+        )
+        .unwrap();
+        assert_eq!(warning_count(&o1), 0);
+        assert!(kept1.is_empty());
         // B reports the same skip warning: nothing to remove.
         let (a, b) = (ok(1), ok(1));
         let both = vec![dual.clone()];
