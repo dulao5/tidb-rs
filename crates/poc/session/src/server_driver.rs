@@ -2341,6 +2341,7 @@ mod tests {
 
     pub(super) struct StubPoc {
         values: PocValues,
+        in_txn: bool,
         set_applied: usize,
         poc_runs: usize,
         begin_command_calls: usize,
@@ -2358,6 +2359,7 @@ mod tests {
                     collation: "utf8mb4_bin".to_owned(),
                     results_charset: Some("utf8mb4".to_owned()),
                 },
+                in_txn: false,
                 set_applied: 0,
                 poc_runs: 0,
                 begin_command_calls: 0,
@@ -2373,7 +2375,7 @@ mod tests {
             None
         }
         fn in_txn(&self) -> bool {
-            false
+            self.in_txn
         }
         fn values(&self) -> PocValues {
             self.values.clone()
@@ -4218,5 +4220,425 @@ mod tests {
             &go_msg,
         )
         .await;
+    }
+
+    /// Workstream B3a (B1 / Lucky M1): `COM_SHADOW_EXEC` through `Router` (`fallback` and
+    /// `strict`) and `--new-stack=off` (`as_tidb_session() == None`) must NEVER execute on or
+    /// fall back to the frozen PoC engine under `autocommit=0`, `BEGIN`, blocked queries, or
+    /// prepared statements — failing closed with `shadow:unsupported` and `poc_runs == 0`.
+    #[tokio::test]
+    async fn shadow_exec_never_routes_or_falls_back_to_poc_across_modes_and_txn_states() {
+        use tidb_server::shadow::{
+            SHADOW_ENVELOPE_VERSION, SHADOW_FLAG_IN_EXPLICIT_TXN, SHADOW_FLAG_TS_PINNED,
+            SHADOW_PROTO_MODE_BINARY, SHADOW_PROTO_MODE_TEXT, SHADOW_RESULT_KIND_RESULT_SET,
+            ShadowEnvelopeHeader, ShadowExecConfig, ShadowTsSource, WireDigest,
+        };
+
+        let read_ok_info = |pkt: &[u8]| -> String {
+            assert_eq!(pkt[0], mysql::OKHeader, "expected OK packet, got {pkt:?}");
+            // aff(1B=0), lid(1B=0), status(2B), warnings(2B), lenenc info msg
+            let msg_len = usize::from(pkt[7]);
+            String::from_utf8_lossy(&pkt[8..8 + msg_len]).into_owned()
+        };
+
+        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+            let ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+            let poc = StubPoc::new();
+            let router = Router::new(mode, Box::new(ns), &poc.values());
+            let ctx = TestDualStackCtx::new(router, poc);
+
+            let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+            let mut cc = ClientConn::new(88);
+            cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+            cc.set_conn(BufferedReadConn::new(server_io));
+            cc.set_shadow_exec_config(Some(ShadowExecConfig {
+                enabled: true,
+                schema_wait_timeout: Duration::ZERO,
+            }));
+            cc.set_ctx(Some(Box::new(ctx)));
+
+            let pinned_hdr = |flags: u8, inner_cmd: u8| ShadowEnvelopeHeader {
+                spec_version: SHADOW_ENVELOPE_VERSION,
+                flags,
+                read_ts: 450_000_000_000_000_000,
+                external_read_ts: tidb_sessiontxn::sctx::ExternalReadTs::Pinned(
+                    450_000_000_000_000_000,
+                ),
+                ts_source: ShadowTsSource::LastQueryInfo,
+                expected: WireDigest {
+                    proto_mode: if inner_cmd == mysql::ComStmtExecute {
+                        SHADOW_PROTO_MODE_BINARY
+                    } else {
+                        SHADOW_PROTO_MODE_TEXT
+                    },
+                    result_kind: SHADOW_RESULT_KIND_RESULT_SET,
+                    ..WireDigest::default()
+                },
+                inner_cmd,
+            };
+
+            // 1. autocommit=1 SELECT 1 + 1 runs on new stack (poc_runs == 0) and compares.
+            cc.dispatch(
+                &pinned_hdr(SHADOW_FLAG_TS_PINNED, mysql::ComQuery).encode_packet(b"SELECT 1 + 1"),
+            )
+            .await
+            .unwrap();
+            let (_, ok) = read_packet(&mut client_io).await;
+            let info = read_ok_info(&ok);
+            assert_eq!(
+                info, "shadow:mismatch_cols",
+                "mode={mode:?}: autocommit=1 runs on new stack and compares against zeroed expected digest"
+            );
+            assert_eq!(
+                cc.get_ctx()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TestDualStackCtx>()
+                    .unwrap()
+                    .poc
+                    .poc_runs,
+                0
+            );
+
+            // 2. Prepare a statement (`SELECT 1`), then switch to `autocommit=0`:
+            //    both COM_QUERY and COM_STMT_EXECUTE under COM_SHADOW_EXEC must fail closed
+            //    with `shadow:unsupported` and `poc_runs == 0`.
+            let mut prep = vec![mysql::ComStmtPrepare];
+            prep.extend_from_slice(b"SELECT 1");
+            cc.dispatch(&prep).await.unwrap();
+            let _ = read_packet(&mut client_io).await; // prepare OK
+            let _ = read_packet(&mut client_io).await; // 1 col def
+
+            cc.get_ctx_mut()
+                .unwrap()
+                .as_tidb_session_mut()
+                .unwrap()
+                .vars_mut()
+                .set_status_flag(mysql::ServerStatusAutocommit, false);
+            cc.dispatch(
+                &pinned_hdr(SHADOW_FLAG_TS_PINNED, mysql::ComQuery).encode_packet(b"SELECT 1 + 1"),
+            )
+            .await
+            .unwrap();
+            let (_, ok) = read_packet(&mut client_io).await;
+            assert_eq!(
+                read_ok_info(&ok),
+                "shadow:unsupported",
+                "mode={mode:?}: autocommit=0 must fail closed as unsupported, never run PoC"
+            );
+
+            let mut exec_payload = Vec::new();
+            exec_payload.extend_from_slice(&1u32.to_le_bytes());
+            exec_payload.push(0); // flags
+            exec_payload.extend_from_slice(&1u32.to_le_bytes());
+            cc.dispatch(
+                &pinned_hdr(SHADOW_FLAG_TS_PINNED, mysql::ComStmtExecute)
+                    .encode_packet(&exec_payload),
+            )
+            .await
+            .unwrap();
+            let (_, ok) = read_packet(&mut client_io).await;
+            assert_eq!(
+                read_ok_info(&ok),
+                "shadow:unsupported",
+                "mode={mode:?}: prepared EXECUTE under autocommit=0 must fail closed as unsupported"
+            );
+            assert_eq!(
+                cc.get_ctx()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TestDualStackCtx>()
+                    .unwrap()
+                    .poc
+                    .poc_runs,
+                0
+            );
+
+            // 3. Explicit transaction (`BEGIN`, `poc.in_txn = true`) with `autocommit=1`:
+            //    both COM_QUERY and COM_STMT_EXECUTE must fail closed with `poc_runs == 0`.
+            cc.get_ctx_mut()
+                .unwrap()
+                .as_tidb_session_mut()
+                .unwrap()
+                .vars_mut()
+                .set_status_flag(mysql::ServerStatusAutocommit, true);
+            cc.get_ctx_mut()
+                .unwrap()
+                .as_any_mut()
+                .downcast_mut::<TestDualStackCtx>()
+                .unwrap()
+                .poc
+                .in_txn = true;
+            cc.dispatch(
+                &pinned_hdr(
+                    SHADOW_FLAG_TS_PINNED | SHADOW_FLAG_IN_EXPLICIT_TXN,
+                    mysql::ComQuery,
+                )
+                .encode_packet(b"SELECT 1 + 1"),
+            )
+            .await
+            .unwrap();
+            let (_, ok) = read_packet(&mut client_io).await;
+            assert_eq!(
+                read_ok_info(&ok),
+                "shadow:unsupported",
+                "mode={mode:?}: BEGIN / in_txn must fail closed as unsupported"
+            );
+            assert_eq!(
+                cc.get_ctx()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TestDualStackCtx>()
+                    .unwrap()
+                    .poc
+                    .poc_runs,
+                0
+            );
+
+            // 4. Unported query hitting `blocked-by:*` in Fallback mode must NEVER fall back
+            //    to PoC; must return `shadow:unsupported` with `poc_runs == 0`.
+            cc.get_ctx_mut()
+                .unwrap()
+                .as_any_mut()
+                .downcast_mut::<TestDualStackCtx>()
+                .unwrap()
+                .poc
+                .in_txn = false;
+            cc.dispatch(
+                &pinned_hdr(SHADOW_FLAG_TS_PINNED, mysql::ComQuery)
+                    .encode_packet(b"SELECT 1 UNION SELECT 2"),
+            )
+            .await
+            .unwrap();
+            let (_, ok) = read_packet(&mut client_io).await;
+            assert_eq!(
+                read_ok_info(&ok),
+                "shadow:unsupported",
+                "mode={mode:?}: blocked query under COM_SHADOW_EXEC must not fall back to PoC"
+            );
+            assert_eq!(
+                cc.get_ctx()
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TestDualStackCtx>()
+                    .unwrap()
+                    .poc
+                    .poc_runs,
+                0
+            );
+        }
+
+        // 5. `--new-stack=off` (`as_tidb_session() == None`): must fail closed with
+        //    `shadow:unsupported` and never execute the query on the PoC engine.
+        struct OffModeCtx(TestDualStackCtx);
+        #[async_trait]
+        impl QueryCtx for OffModeCtx {
+            fn status(&self) -> u16 {
+                self.0.status()
+            }
+            fn last_message(&self) -> String {
+                self.0.last_message()
+            }
+            fn affected_rows(&self) -> u64 {
+                self.0.affected_rows()
+            }
+            fn last_insert_id(&self) -> u64 {
+                self.0.last_insert_id()
+            }
+            fn warnings(&self) -> Vec<SQLWarn> {
+                self.0.warnings()
+            }
+            fn warning_count(&self) -> u16 {
+                self.0.warning_count()
+            }
+            fn max_allowed_packet(&self) -> u64 {
+                self.0.max_allowed_packet()
+            }
+            fn connection_id(&self) -> u64 {
+                self.0.connection_id()
+            }
+            fn session_alias(&self) -> String {
+                self.0.session_alias()
+            }
+            fn enable_redact_log(&self) -> String {
+                self.0.enable_redact_log()
+            }
+            fn set_connection_status(&mut self, s: i32) {
+                self.0.set_connection_status(s)
+            }
+            fn add_in_packet_bytes(&self, b: u64) {
+                self.0.add_in_packet_bytes(b)
+            }
+            fn add_out_packet_bytes(&self, b: u64) {
+                self.0.add_out_packet_bytes(b)
+            }
+            fn get_character_set_results(&mut self) -> Result<String, Error> {
+                self.0.get_character_set_results()
+            }
+            fn get_character_set_client(&mut self) -> Result<String, Error> {
+                self.0.get_character_set_client()
+            }
+            fn get_global_system_var(&self, name: &str) -> Result<String, Error> {
+                self.0.get_global_system_var(name)
+            }
+            fn match_identity(&self, u: &str, h: &str) -> Result<(String, String), Error> {
+                self.0.match_identity(u, h)
+            }
+            fn auth_plugin_for_user(&self, u: &str, h: &str) -> Result<String, Error> {
+                self.0.auth_plugin_for_user(u, h)
+            }
+            fn auth(
+                &mut self,
+                u: &tidb_parser::auth::UserIdentity,
+                d: &[u8],
+                s: &[u8],
+                sock: bool,
+            ) -> Result<(), Error> {
+                self.0.auth(u, d, s, sock)
+            }
+            fn set_port(&mut self, p: &str) {
+                self.0.set_port(p)
+            }
+            fn set_compression_level(&mut self, l: i32) {
+                self.0.set_compression_level(l)
+            }
+            fn set_compression_algorithm(&mut self, a: isize) {
+                self.0.set_compression_algorithm(a)
+            }
+            fn has_connection_admin_priv(&self) -> bool {
+                self.0.has_connection_admin_priv()
+            }
+            fn set_collation(&mut self, c: i32) -> Result<(), Error> {
+                self.0.set_collation(c)
+            }
+            fn set_session_manager(
+                &mut self,
+                sm: Option<Arc<dyn tidb_sessionctx::session_mgr::SessionManager>>,
+            ) {
+                self.0.set_session_manager(sm)
+            }
+            fn show_process(&self) -> Option<Arc<tidb_sessionctx::session_mgr::ProcessInfo>> {
+                self.0.show_process()
+            }
+            fn sql_killer(&self) -> Arc<SqlKiller> {
+                self.0.sql_killer()
+            }
+            fn idle_transaction_timeout(&self) -> i64 {
+                self.0.idle_transaction_timeout()
+            }
+            fn in_txn(&self) -> bool {
+                self.0.in_txn()
+            }
+            fn set_process_info(&mut self, s: &str, t: std::time::SystemTime, c: u8, ts: u64) {
+                self.0.set_process_info(s, t, c, ts)
+            }
+            fn set_command_value(&mut self, c: u8) {
+                self.0.set_command_value(c)
+            }
+            fn reset_packet_bytes(&self) {
+                self.0.reset_packet_bytes()
+            }
+            fn set_in_multi_stmts(&mut self, b: bool) {
+                self.0.set_in_multi_stmts(b)
+            }
+            fn multi_statement_mode(&self) -> i64 {
+                self.0.multi_statement_mode()
+            }
+            fn append_warnings(&mut self, w: &[SQLWarn]) {
+                self.0.append_warnings(w)
+            }
+            fn parse(&mut self, s: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+                self.0.parse(s)
+            }
+            async fn execute_stmt(
+                &mut self,
+                s: QueryStmt,
+            ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+                panic!(
+                    "--new-stack=off must never execute COM_SHADOW_EXEC inner statement: {}",
+                    s.raw_sql
+                );
+            }
+            async fn field_list(&mut self, t: &str) -> Result<Vec<Info>, Error> {
+                self.0.field_list(t).await
+            }
+            fn get_statement(&self, id: u32) -> Option<&dyn PreparedStatement> {
+                self.0.get_statement(id)
+            }
+            fn take_statement(&mut self, id: u32) -> Option<Box<dyn PreparedStatement>> {
+                self.0.take_statement(id)
+            }
+            fn put_statement(&mut self, s: Box<dyn PreparedStatement>) {
+                self.0.put_statement(s)
+            }
+            async fn prepare(&mut self, s: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+                self.0.prepare(s).await
+            }
+            fn set_status_flag(&mut self, f: u16, on: bool) {
+                self.0.set_status_flag(f, on)
+            }
+            fn set_client_capability(&mut self, c: u32) {
+                self.0.set_client_capability(c)
+            }
+            fn set_retrying(&mut self, r: bool) {
+                self.0.set_retrying(r)
+            }
+            fn on_stmt_error_for_next_action(
+                &mut self,
+                p: StmtErrorHandlePoint,
+                e: Error,
+            ) -> (StmtErrorAction, Result<(), Error>) {
+                self.0.on_stmt_error_for_next_action(p, e)
+            }
+            fn as_tidb_session(&self) -> Option<&tidb_session::Session> {
+                None
+            }
+            fn as_tidb_session_mut(&mut self) -> Option<&mut tidb_session::Session> {
+                None
+            }
+            fn close(&mut self) -> Result<(), Error> {
+                self.0.close()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        let poc = StubPoc::new();
+        let router = Router::new(NewStackMode::Fallback, Box::new(ns), &poc.values());
+        let off_ctx = OffModeCtx(TestDualStackCtx::new(router, poc));
+        let (server_io, mut client_io) = tokio::io::duplex(16 * 1024);
+        let mut cc = ClientConn::new(89);
+        cc.set_capability(mysql::ClientProtocol41 | mysql::ClientDeprecateEOF);
+        cc.set_conn(BufferedReadConn::new(server_io));
+        cc.set_shadow_exec_config(Some(ShadowExecConfig {
+            enabled: true,
+            schema_wait_timeout: Duration::ZERO,
+        }));
+        cc.set_ctx(Some(Box::new(off_ctx)));
+        let hdr = ShadowEnvelopeHeader {
+            spec_version: SHADOW_ENVELOPE_VERSION,
+            flags: SHADOW_FLAG_TS_PINNED,
+            read_ts: 450_000_000_000_000_000,
+            external_read_ts: tidb_sessiontxn::sctx::ExternalReadTs::Pinned(
+                450_000_000_000_000_000,
+            ),
+            ts_source: ShadowTsSource::LastQueryInfo,
+            expected: WireDigest {
+                proto_mode: SHADOW_PROTO_MODE_TEXT,
+                result_kind: SHADOW_RESULT_KIND_RESULT_SET,
+                ..WireDigest::default()
+            },
+            inner_cmd: mysql::ComQuery,
+        };
+        cc.dispatch(&hdr.encode_packet(b"SELECT 1 + 1"))
+            .await
+            .unwrap();
+        let (_, ok) = read_packet(&mut client_io).await;
+        assert_eq!(read_ok_info(&ok), "shadow:unsupported");
     }
 }

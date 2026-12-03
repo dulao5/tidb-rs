@@ -126,7 +126,21 @@ impl ClientConn {
         let mut use_cursor = false;
         let exec_res: Result<(), Error> = async {
             if flag & mysql::CursorTypeReadOnly > 0 {
+                if self.shadow_sink.is_some() {
+                    return Err(crate::shadow::shadow_unsupported_error(
+                        "cursor execution is not allowed in COM_SHADOW_EXEC",
+                    ));
+                }
                 use_cursor = true;
+            }
+            if self.shadow_sink.is_some()
+                && let Some(cache_id) = stmt.cache_stmt_id()
+                && let (Some(ps), _) = self.prepared_stmt_id_to_cache_prepared_stmt(cache_id)
+                && !crate::shadow::is_shadow_read_stmt(&ps.lock().prepared_ast.stmt)
+            {
+                return Err(crate::shadow::shadow_unsupported_error(
+                    "non-read prepared statement is not allowed in COM_SHADOW_EXEC",
+                ));
             }
             if flag & mysql::CursorTypeForUpdate > 0 {
                 return Err(crate::err::mysql_sql_error(mysql::new_errf(
@@ -295,6 +309,9 @@ impl ClientConn {
             if retryable && action == tidb_sessiontxn::StmtErrorAction::StmtActionRetryReady {
                 if let Some(ctx) = self.ctx.as_deref_mut() {
                     ctx.set_retrying(true);
+                }
+                if let Some(sink) = self.shadow_sink.as_mut() {
+                    sink.reset();
                 }
                 let (_retryable2, retry_res) = self
                     .execute_prepared_stmt_and_write_result(

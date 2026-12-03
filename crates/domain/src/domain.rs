@@ -566,14 +566,26 @@ impl Domain {
                     *guard = Some(rx.clone());
                     let dom = Arc::clone(self);
                     let task = async move {
-                        let _ = dom.reload().await;
-                        // Clear the slot before notifying waiters so any waiter needing a
-                        // follow-up flight observes an empty slot immediately.
-                        {
-                            let mut g = dom.external_reload_flight.lock();
-                            *g = None;
+                        struct FlightGuard {
+                            dom: Arc<Domain>,
+                            tx: watch::Sender<bool>,
                         }
-                        let _ = tx.send(true);
+                        impl Drop for FlightGuard {
+                            fn drop(&mut self) {
+                                // Clear the slot before notifying waiters (even if `reload()`
+                                // panics) so any follow-up flight observes an empty slot.
+                                {
+                                    let mut g = self.dom.external_reload_flight.lock();
+                                    *g = None;
+                                }
+                                let _ = self.tx.send(true);
+                            }
+                        }
+                        let _flight_guard = FlightGuard {
+                            dom: Arc::clone(&dom),
+                            tx,
+                        };
+                        let _ = dom.reload().await;
                     };
                     let handle = self
                         .ctrl_handle

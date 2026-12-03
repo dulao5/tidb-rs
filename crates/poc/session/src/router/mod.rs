@@ -1134,8 +1134,80 @@ impl Router {
         }
 
         let opts = self.parse_options();
+        let external_shadow = self.new.session().external_read_config().is_some();
         let mut started = false;
         let (poc_stmt, poc_span_sql) = match self.route(&stmt, poc, false) {
+            Route::New | Route::Poc(Reason::Kind | Reason::Ast(_)) if external_shadow => {
+                // Under COM_SHADOW_EXEC, never route or fall back to the frozen PoC engine:
+                // run strictly on the new stack so ExternalReadConfig is always enforced.
+                poc.start_statement(StmtType::Select, parse);
+                let op = if streaming {
+                    NewOp::QueryStreaming(
+                        tidb_server::driver::QueryStmt {
+                            node: Box::new(stmt),
+                            raw_sql: sql.to_owned(),
+                        },
+                        span_sql,
+                    )
+                } else {
+                    NewOp::Query(stmt, sql)
+                };
+                match self.try_new_core(poc, op, false).await {
+                    Ok(Ok(NewExecOutcome::Buffered(resp))) => {
+                        return QueryCoreOutcome::Buffered(Ok(resp));
+                    }
+                    Ok(Ok(NewExecOutcome::Streaming(Some(rs), guards))) => {
+                        return QueryCoreOutcome::StreamingResultSet(rs, guards);
+                    }
+                    Ok(Ok(NewExecOutcome::Streaming(None, _))) => {
+                        return QueryCoreOutcome::StreamingOk;
+                    }
+                    Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(e)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sql_error(&e)))
+                        };
+                    }
+                    Err(NotRun::Blocked(block)) => {
+                        let err = tidb_server::shadow::shadow_unsupported_error(&format!(
+                            "blocked-by:{block}"
+                        ));
+                        let sqle = sql_error(&err);
+                        let _ = self.fail(poc, sqle.clone());
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sqle))
+                        };
+                    }
+                    Err(NotRun::NotIdle) => {
+                        let err = tidb_server::shadow::shadow_unsupported_error(
+                            "new-stack session is not idle",
+                        );
+                        let sqle = sql_error(&err);
+                        let _ = self.fail(poc, sqle.clone());
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sqle))
+                        };
+                    }
+                }
+            }
+            Route::Poc(reason) if external_shadow => {
+                // Step-0 session / schema conditions cannot safely run on PoC under an external
+                // read_ts (PoC ignores read_ts). Fail closed with 1235 unsupported.
+                self.note(NOWHERE, reason.label());
+                let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
+                let sqle = sql_error(&err);
+                let _ = self.fail(poc, sqle.clone());
+                return if streaming {
+                    QueryCoreOutcome::StreamingError(err)
+                } else {
+                    QueryCoreOutcome::Buffered(Err(sqle))
+                };
+            }
             Route::New => {
                 poc.start_statement(StmtType::Select, parse);
                 started = true;
@@ -1856,21 +1928,48 @@ impl Router {
                 QueryCoreOutcome::Buffered(Err(sqle))
             };
         }
+        let external_shadow = self.new.session().external_read_config().is_some();
         let owner = self.owners.get(&stmt_id).cloned();
         let result = match owner {
-            // Unknown here: the PoC reports Go's error for an unknown statement.
+            // Unknown here: the PoC reports Go's error for an unknown statement, except under
+            // external shadow execution where PoC must never run.
+            None if external_shadow => {
+                self.cursor = false;
+                let err = tidb_server::shadow::shadow_unsupported_error(
+                    "prepared statement not registered on new stack",
+                );
+                let sqle = sql_error(&err);
+                let _ = self.fail(poc, sqle.clone());
+                return if streaming {
+                    QueryCoreOutcome::StreamingError(err)
+                } else {
+                    QueryCoreOutcome::Buffered(Err(sqle))
+                };
+            }
             None => {
                 poc.set_prev_stmt(&self.last);
                 exec_params.run_poc(poc, stmt_id).await
             }
             Some(Owner::Poc(reason)) => match reason {
-                Reason::Blocked(block) if self.mode == NewStackMode::Strict => {
+                Reason::Blocked(block) if self.mode == NewStackMode::Strict || external_shadow => {
                     self.note(NOWHERE, &block);
                     self.cursor = false;
                     let err = tidb_base::blocked::blocked(
                         &block,
                         "this prepared statement on the new stack",
                     );
+                    let sqle = sql_error(&err);
+                    let _ = self.fail(poc, sqle.clone());
+                    return if streaming {
+                        QueryCoreOutcome::StreamingError(err)
+                    } else {
+                        QueryCoreOutcome::Buffered(Err(sqle))
+                    };
+                }
+                reason if external_shadow => {
+                    self.note(NOWHERE, reason.label());
+                    self.cursor = false;
+                    let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
                     let sqle = sql_error(&err);
                     let _ = self.fail(poc, sqle.clone());
                     return if streaming {
@@ -1887,10 +1986,34 @@ impl Router {
             },
             Some(Owner::Both { new_id, columns }) => {
                 if let Some(c) = self.session_condition(poc) {
+                    if external_shadow {
+                        self.note(NOWHERE, Reason::Session(c).label());
+                        self.cursor = false;
+                        let err = tidb_server::shadow::shadow_unsupported_error(c);
+                        let sqle = sql_error(&err);
+                        let _ = self.fail(poc, sqle.clone());
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sqle))
+                        };
+                    }
                     self.note(Engine::Poc.label(), Reason::Session(c).label());
                     poc.set_prev_stmt(&self.last);
                     exec_params.run_poc(poc, stmt_id).await
                 } else if let Err(reason) = self.schema_check(poc) {
+                    if external_shadow {
+                        self.note(NOWHERE, reason.label());
+                        self.cursor = false;
+                        let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
+                        let sqle = sql_error(&err);
+                        let _ = self.fail(poc, sqle.clone());
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sqle))
+                        };
+                    }
                     self.note(Engine::Poc.label(), reason.label());
                     poc.set_prev_stmt(&self.last);
                     exec_params.run_poc(poc, stmt_id).await
@@ -1898,13 +2021,13 @@ impl Router {
                     // The statement is started (metrics) only once it is known which engine
                     // answers: the PoC's EXECUTE path starts it itself.
                     poc.begin_command();
-                    let fallback = self.mode != NewStackMode::Strict;
+                    let fallback = !external_shadow && self.mode != NewStackMode::Strict;
                     let (new_res, fallback_exec) = match exec_params {
                         ExecParams::Poc(params, raw) => {
                             let res = self
                                 .try_new_core(poc, NewOp::Execute(new_id, &params, raw), fallback)
                                 .await;
-                            (res, Some(ExecParams::Poc(params, raw)))
+                            (res, fallback.then_some(ExecParams::Poc(params, raw)))
                         }
                         ExecParams::Binary(args) => {
                             let res = self
@@ -1938,12 +2061,28 @@ impl Router {
                                 QueryCoreOutcome::Buffered(Err(sql_error(&e)))
                             };
                         }
-                        Err(NotRun::Blocked(block)) if self.mode == NewStackMode::Strict => {
+                        Err(NotRun::Blocked(block))
+                            if self.mode == NewStackMode::Strict || external_shadow =>
+                        {
                             poc.start_statement(StmtType::Select, Duration::ZERO);
                             self.cursor = false;
                             let err = tidb_base::blocked::blocked(
                                 &block,
                                 "this prepared statement on the new stack",
+                            );
+                            let sqle = sql_error(&err);
+                            let _ = self.fail(poc, sqle.clone());
+                            return if streaming {
+                                QueryCoreOutcome::StreamingError(err)
+                            } else {
+                                QueryCoreOutcome::Buffered(Err(sqle))
+                            };
+                        }
+                        Err(NotRun::NotIdle) if external_shadow => {
+                            poc.start_statement(StmtType::Select, Duration::ZERO);
+                            self.cursor = false;
+                            let err = tidb_server::shadow::shadow_unsupported_error(
+                                "new-stack session is not idle",
                             );
                             let sqle = sql_error(&err);
                             let _ = self.fail(poc, sqle.clone());
@@ -1988,6 +2127,11 @@ impl Router {
                 self.cursor = false;
                 if let Some((reason, why)) = why {
                     self.note(NOWHERE, reason.label());
+                    if external_shadow && streaming {
+                        let err = tidb_server::shadow::shadow_unsupported_error(&why);
+                        let _ = self.fail(poc, sql_error(&err));
+                        return QueryCoreOutcome::StreamingError(err);
+                    }
                     return QueryCoreOutcome::Buffered(self.fail(poc, nothing_to_fall_back(&why)));
                 }
                 poc.begin_command();
@@ -2033,12 +2177,35 @@ impl Router {
                     Ok(Err(e)) | Err(NotRun::Unrestorable(e)) => {
                         QueryCoreOutcome::StreamingError(e)
                     }
-                    Err(NotRun::Blocked(block)) => QueryCoreOutcome::Buffered(
-                        self.fail(poc, nothing_to_fall_back(&format!("blocked-by:{block}"))),
-                    ),
-                    Err(NotRun::NotIdle) => QueryCoreOutcome::Buffered(
-                        self.fail(poc, nothing_to_fall_back("the new session is not idle")),
-                    ),
+                    Err(NotRun::Blocked(block)) => {
+                        if external_shadow {
+                            let err = tidb_server::shadow::shadow_unsupported_error(&format!(
+                                "blocked-by:{block}"
+                            ));
+                            let _ = self.fail(poc, sql_error(&err));
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(
+                                self.fail(
+                                    poc,
+                                    nothing_to_fall_back(&format!("blocked-by:{block}")),
+                                ),
+                            )
+                        }
+                    }
+                    Err(NotRun::NotIdle) => {
+                        if external_shadow {
+                            let err = tidb_server::shadow::shadow_unsupported_error(
+                                "new-stack session is not idle",
+                            );
+                            let _ = self.fail(poc, sql_error(&err));
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(
+                                self.fail(poc, nothing_to_fall_back("the new session is not idle")),
+                            )
+                        }
+                    }
                 };
             }
         };
