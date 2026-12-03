@@ -1077,7 +1077,7 @@ pub fn implicit_eval_real(
 ) -> Result<(), Error> {
     use tidb_parser::types::ETReal;
     if expr.vectorized() && vec_enabled {
-        crate::eval::RpnProgram::compile_as(expr, ETReal).eval(ctx, st, rpn, input, result)
+        rpn.eval_compiled_as(expr, ETReal, ctx, st, input, result)
     } else {
         let n = input.num_rows();
         let mut out = crate::eval::rt::RealOut::new(result, n, &[]);
@@ -1098,9 +1098,9 @@ pub fn implicit_eval_real(
 /// of the hybrid type(ENUM/SET/BIT), we need the invoker decide the actual EvalType.
 ///
 /// The vector path runs `expr` compiled for the RPN driver with the root read as `evalType`
-/// (Go: `expr.VecEvalXxx`); it is compiled on each call (an executor that evaluates the same
-/// expression over many chunks keeps an [`crate::eval::RpnProgram`] instead).
-// go: EvalExpr L2 (vector path through RpnProgram::compile_as, N4 §3.4)
+/// (Go: `expr.VecEvalXxx`), caching the compiled [`crate::eval::RpnProgram`] in `rpn` keyed by
+/// `(Arc::ptr_eq(expr), eval_type)` so repeated chunks reuse it without recompiling (#53).
+// go: EvalExpr L2 (vector path through cached RpnProgram::compile_as, N4 §3.4)
 #[allow(clippy::too_many_arguments)]
 pub fn eval_expr(
     ctx: &dyn EvalContext,
@@ -1120,8 +1120,9 @@ pub fn eval_expr(
     if expr.vectorized() && vec_enabled {
         return match eval_type {
             ETInt | ETReal | ETDuration | ETDatetime | ETTimestamp | ETString | ETJson
-            | ETVectorFloat32 | ETDecimal => crate::eval::RpnProgram::compile_as(expr, eval_type)
-                .eval(ctx, st, rpn, input, result),
+            | ETVectorFloat32 | ETDecimal => {
+                rpn.eval_compiled_as(expr, eval_type, ctx, st, input, result)
+            }
             _ => Err(unsupported_eval_type(eval_type)),
         };
     }

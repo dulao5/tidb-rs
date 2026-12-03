@@ -978,19 +978,102 @@ pub struct RpnProgram {
     root_as: Option<EvalType>,
 }
 
-/// Per-worker state of vector evaluation: reusable intermediate columns and stack.
+/// Reusable intermediate column pool and operand stack for vector evaluation.
 #[derive(Default)]
-pub struct RpnState {
+struct RpnScratch {
     pool: Vec<Column>,
     stack: Vec<Slot>,
+}
+
+/// One cached compiled [`RpnProgram`] entry in [`RpnState`].
+///
+/// Retains the [`ExprRef`] (`Arc<Expr>`) so its heap address cannot be reused by a different
+/// expression while this entry is live (#53).
+struct CachedRpnProgram {
+    expr: ExprRef,
+    eval_type: EvalType,
+    prog: RpnProgram,
+}
+
+/// Maximum cached compiled programs per [`RpnState`] so a long-lived worker state never retains
+/// unbounded expression trees.
+const MAX_CACHED_PROGRAMS: usize = 256;
+
+/// Per-worker state of vector evaluation: reusable intermediate columns, stack, and a bounded
+/// cache of compiled [`RpnProgram`]s keyed by `(Arc::ptr_eq(expr), EvalType)` (#53).
+#[derive(Default)]
+pub struct RpnState {
+    scratch: RpnScratch,
+    prog_cache: Vec<CachedRpnProgram>,
+    next_evict: usize,
 }
 
 impl std::fmt::Debug for RpnState {
     // glue: trait impl
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RpnState")
-            .field("pool", &self.pool.len())
+            .field("pool", &self.scratch.pool.len())
+            .field("cached_programs", &self.prog_cache.len())
             .finish()
+    }
+}
+
+impl RpnState {
+    /// Evaluates `expr` as `et` using the vector driver, caching its compiled [`RpnProgram`]
+    /// in `self` keyed by `(Arc::ptr_eq(expr), et)` while retaining `Arc::clone(expr)` so the
+    /// expression address cannot be reused while cached (#53).
+    // glue: N4 §3.4 / #53 per-worker RpnProgram cache in RpnState
+    pub fn eval_compiled_as(
+        &mut self,
+        expr: &ExprRef,
+        et: EvalType,
+        ctx: &dyn EvalContext,
+        st: &EvalState,
+        input: &Chunk,
+        result: &mut Column,
+    ) -> Result<(), Error> {
+        let idx = self.lookup_or_compile_as(expr, et);
+        self.prog_cache[idx]
+            .prog
+            .eval_with_scratch(ctx, st, &mut self.scratch, input, result)
+    }
+
+    // glue: N4 §3.4 / #53 RpnProgram cache lookup with bounded ring eviction
+    fn lookup_or_compile_as(&mut self, expr: &ExprRef, et: EvalType) -> usize {
+        if let Some(idx) = self
+            .prog_cache
+            .iter()
+            .position(|entry| entry.eval_type == et && Arc::ptr_eq(&entry.expr, expr))
+        {
+            return idx;
+        }
+        let entry = CachedRpnProgram {
+            expr: Arc::clone(expr),
+            eval_type: et,
+            prog: RpnProgram::compile_as(expr, et),
+        };
+        if self.prog_cache.len() < MAX_CACHED_PROGRAMS {
+            self.prog_cache.push(entry);
+            self.prog_cache.len() - 1
+        } else {
+            let slot = self.next_evict % MAX_CACHED_PROGRAMS;
+            self.next_evict = (slot + 1) % MAX_CACHED_PROGRAMS;
+            self.prog_cache[slot] = entry;
+            slot
+        }
+    }
+
+    /// Clears cached compiled [`RpnProgram`] entries, releasing retained [`ExprRef`] handles.
+    // glue: N4 §3.4 / #53 RpnState cache control
+    pub fn clear_program_cache(&mut self) {
+        self.prog_cache.clear();
+        self.next_evict = 0;
+    }
+
+    /// Number of compiled [`RpnProgram`] entries currently cached in this state.
+    // glue: N4 §3.4 / #53 RpnState cache observability
+    pub fn cached_program_count(&self) -> usize {
+        self.prog_cache.len()
     }
 }
 
@@ -1046,15 +1129,27 @@ impl RpnProgram {
         input: &Chunk,
         result: &mut Column,
     ) -> Result<(), Error> {
-        let mut stack = std::mem::take(&mut rpn.stack);
+        self.eval_with_scratch(ctx, st, &mut rpn.scratch, input, result)
+    }
+
+    // glue: N4 §3 evaluation framework (disjoint scratch borrow for RpnState program cache)
+    fn eval_with_scratch(
+        &self,
+        ctx: &dyn EvalContext,
+        st: &EvalState,
+        scratch: &mut RpnScratch,
+        input: &Chunk,
+        result: &mut Column,
+    ) -> Result<(), Error> {
+        let mut stack = std::mem::take(&mut scratch.stack);
         stack.clear();
-        let r = self.eval_inner(ctx, st, rpn, &mut stack, input, result);
+        let r = self.eval_inner(ctx, st, scratch, &mut stack, input, result);
         for s in stack.drain(..) {
             if let Slot::Temp(c) = s {
-                rpn.pool.push(c);
+                scratch.pool.push(c);
             }
         }
-        rpn.stack = stack;
+        scratch.stack = stack;
         r
     }
 
@@ -1063,7 +1158,7 @@ impl RpnProgram {
         &self,
         ctx: &dyn EvalContext,
         st: &EvalState,
-        rpn: &mut RpnState,
+        scratch: &mut RpnScratch,
         stack: &mut Vec<Slot>,
         input: &Chunk,
         result: &mut Column,
@@ -1084,7 +1179,7 @@ impl RpnProgram {
                     match input.sel() {
                         None => stack.push(Slot::Input(*index)),
                         Some(sel) => {
-                            let tmp = rpn.pool.pop();
+                            let tmp = scratch.pool.pop();
                             stack.push(Slot::Temp(
                                 input.column(*index).copy_reconstruct(Some(sel), tmp),
                             ));
@@ -1096,7 +1191,7 @@ impl RpnProgram {
                     if pos == last {
                         return column_conv(ctx, c, *as_type, input, result);
                     }
-                    let mut col = rpn.pool.pop().unwrap_or_else(rt::empty_column);
+                    let mut col = scratch.pool.pop().unwrap_or_else(rt::empty_column);
                     let r = column_conv(ctx, c, *as_type, input, &mut col);
                     stack.push(Slot::Temp(col));
                     r?;
@@ -1105,7 +1200,7 @@ impl RpnProgram {
                     if pos == last {
                         return rt::fill_constant(ctx, st, expr, *as_type, n, result);
                     }
-                    let mut col = rpn.pool.pop().unwrap_or_else(rt::empty_column);
+                    let mut col = scratch.pool.pop().unwrap_or_else(rt::empty_column);
                     let r = rt::fill_constant(ctx, st, expr, *as_type, n, &mut col);
                     stack.push(Slot::Temp(col));
                     r?;
@@ -1114,7 +1209,7 @@ impl RpnProgram {
                     let mut out = if pos == last {
                         None
                     } else {
-                        Some(rpn.pool.pop().unwrap_or_else(rt::empty_column))
+                        Some(scratch.pool.pop().unwrap_or_else(rt::empty_column))
                     };
                     let own = sig_eval_type(func);
                     let et = match self.root_as {
@@ -1126,7 +1221,7 @@ impl RpnProgram {
                             Some(c) => c,
                             None => &mut *result,
                         };
-                        row_fallback_call(ctx, st, rpn, func, args, *rule, et, input, dst)
+                        row_fallback_call(ctx, st, scratch, func, args, *rule, et, input, dst)
                     };
                     match out {
                         Some(c) => stack.push(Slot::Temp(c)),
@@ -1143,7 +1238,7 @@ impl RpnProgram {
                     let mut out = if pos == last {
                         None
                     } else {
-                        Some(rpn.pool.pop().unwrap_or_else(rt::empty_column))
+                        Some(scratch.pool.pop().unwrap_or_else(rt::empty_column))
                     };
                     let r = {
                         let cols: rt::ArgCols<'_> = stack[base..]
@@ -1176,7 +1271,7 @@ impl RpnProgram {
                     };
                     for s in stack.drain(base..) {
                         if let Slot::Temp(c) = s {
-                            rpn.pool.push(c);
+                            scratch.pool.push(c);
                         }
                     }
                     match out {
@@ -1277,7 +1372,7 @@ fn sig_eval_type(func: &ExprRef) -> EvalType {
 fn row_fallback_call(
     ctx: &dyn EvalContext,
     st: &EvalState,
-    rpn: &mut RpnState,
+    scratch: &mut RpnScratch,
     func: &ExprRef,
     args: &[RpnProgram],
     rule: ArgsFallback,
@@ -1296,7 +1391,7 @@ fn row_fallback_call(
     }
     if let ArgsFallback::OwnArgs(vec_fn) = rule {
         let mut eval_arg = |i: usize, c: &mut Column| -> Result<(), Error> {
-            args[i].eval(ctx, st, rpn, input, c)
+            args[i].eval_with_scratch(ctx, st, scratch, input, c)
         };
         return vec_fn(f, ctx, st, &mut eval_arg, input, result);
     }
@@ -1305,9 +1400,9 @@ fn row_fallback_call(
     let mut fallback = false;
     let mut err = None;
     for (i, a) in args.iter().enumerate() {
-        let mut c = rpn.pool.pop().unwrap_or_else(rt::empty_column);
+        let mut c = scratch.pool.pop().unwrap_or_else(rt::empty_column);
         let before_arg = ctx.warning_count();
-        let r = a.eval(ctx, st, rpn, input, &mut c);
+        let r = a.eval_with_scratch(ctx, st, scratch, input, &mut c);
         cols.push(c);
         let after = ctx.warning_count();
         match rule {
@@ -1346,7 +1441,7 @@ fn row_fallback_call(
         let refs: Vec<&Column> = cols.iter().collect();
         f.vec_eval(ctx, et, n, &refs, result)
     };
-    rpn.pool.extend(cols);
+    scratch.pool.extend(cols);
     r
 }
 

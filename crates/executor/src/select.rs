@@ -631,7 +631,7 @@ pub fn reset_context_of_stmt(
     // sc.OptimizeTracer = nil; sc.OptimizerCETrace = nil: the optimizer traces (D09.13).
     sc.is_sync_stats_failed = false;
     sc.is_explain_analyze_dml = false;
-    sc.resource_group_name = vars.resource_group_name.clone();
+    sc.resource_group_name.clone_from(&vars.resource_group_name);
     // Firstly we assume that UseDynamicPruneMode can be enabled according session variable,
     // then we will check other conditions in PlanBuilder.buildDataSource
     sc.use_dynamic_prune_mode = vars.is_dynamic_partition_prune_enabled();
@@ -664,15 +664,13 @@ pub fn reset_context_of_stmt(
         _ => None,
     };
     sc.init_mem_tracker(LabelForSQLText, -1);
-    let oom_action = tidb_sessionctx::variable::tidb_vars::OOMAction.load();
-    if oom_action.eq_ignore_ascii_case(tidb_sessionctx::variable::OOMActionCancel) {
-        let action =
-            tidb_memory::action::PanicOnExceed::new(vars.mem_root.killer(), vars.connection_id);
-        action.set_log_hook(log_hook);
+    if tidb_sessionctx::variable::tidb_vars::OOMAction
+        .eq_ignore_ascii_case(tidb_sessionctx::variable::OOMActionCancel)
+    {
+        let action = vars.reuse_oom_panic(vars.mem_root.killer(), vars.connection_id, log_hook);
         vars.mem_root.set_action_on_exceed(Some(action));
     } else {
-        let action = tidb_memory::action::LogOnExceed::new(vars.connection_id);
-        action.set_log_hook(log_hook);
+        let action = vars.reuse_oom_log(vars.connection_id, log_hook);
         vars.mem_root.set_action_on_exceed(Some(action));
     }
     if let Some(stmt_mem) = &sc.mem_tracker {
@@ -740,17 +738,18 @@ pub fn reset_context_of_stmt(
         None => (s, text),
     };
     // execute missed stmtID uses empty sql
-    sc.original_sql = text.to_owned();
+    sc.original_sql.clear();
+    sc.original_sql.push_str(text);
     let s = if let ast::Stmt::Explain(explain_stmt) = s {
         sc.in_explain_stmt = true;
-        sc.explain_format = explain_stmt.format.clone();
+        sc.explain_format.clone_from(&explain_stmt.format);
         sc.in_explain_analyze_stmt = explain_stmt.analyze;
         let fmt_lower = explain_stmt.format.to_lowercase();
         sc.ignore_explain_id_suffix = fmt_lower == tidb_types::explain_format::ExplainFormatBrief;
         sc.in_verbose_explain = fmt_lower == tidb_types::explain_format::ExplainFormatVerbose;
         &explain_stmt.stmt
     } else {
-        sc.explain_format = String::new();
+        sc.explain_format.clear();
         s
     };
 
@@ -884,8 +883,9 @@ pub fn reset_context_of_stmt(
     if global_config.instance.enable_collect_execution_info.load() {
         // In ExplainFor case, RuntimeStatsColl should not be reset for reuse,
         // because ExplainFor need to display the last statement information.
-        // (The old collector is not reused: it may be shared with the checkpoint, M-POOL.)
-        sc.runtime_stats_coll = Some(RuntimeStatsColl::new(None));
+        // `old.runtime_stats_coll` stays untouched (it may be shared with a checkpoint or
+        // `ProcessInfo`); reuse only the unshared collector stashed on the recycled `sc` (#685).
+        sc.runtime_stats_coll = Some(RuntimeStatsColl::new(sc.take_reusable_runtime_stats_coll()));
         // also enable index usage collector: D11.2.
     } else {
         // turn off the index usage collector: D11.2.

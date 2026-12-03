@@ -103,6 +103,14 @@ pub struct ProcessArgs {
     pub max_execution_time: u64,
 }
 
+/// Builds the `LogHook` invoked when a session exceeds its memory quota.
+// glue: cached mem_exceed_log_hook builder for SessCtx (#685 / I1)
+fn build_mem_exceed_log_hook(sm: Option<Arc<dyn SessionManager>>) -> tidb_memory::action::LogHook {
+    Arc::new(move |conn_id| {
+        crate::expensive_query::log_on_query_exceed_mem_quota_with_sm(sm.as_deref(), conn_id);
+    })
+}
+
 /// The part of the session the transaction context providers see (sessiontxn's
 /// `sessionctx.Context`): variables, the transaction, the store.
 pub struct SessCtx {
@@ -117,6 +125,9 @@ pub struct SessCtx {
     pub(crate) kill_cancel: KillCancel,
     /// `SessionManager`: set by the server/connection layer for `KILL` and process list visibility.
     pub(crate) session_manager: Option<Arc<dyn SessionManager>>,
+    /// Cached `LogHook` bound to `session_manager` so `ResetContextOfStmt` does not allocate a
+    /// new closure `Arc` on every statement (#685 / I1).
+    mem_exceed_log_hook: tidb_memory::action::LogHook,
     /// Lock-free `ProcessInfo` slot shared with `ServerSessionManager`.
     pub(crate) process_info: Arc<ArcSwapOption<ProcessInfo>>,
     store: Arc<dyn Storage>,
@@ -1641,6 +1652,7 @@ impl SessionCore {
     /// `SetSessionManager(sm)`.
     // go: session.SetSessionManager L1
     pub fn set_session_manager(&mut self, sm: Option<Arc<dyn SessionManager>>) {
+        self.sctx.mem_exceed_log_hook = build_mem_exceed_log_hook(sm.clone());
         self.sctx.session_manager = sm;
     }
 
@@ -1740,10 +1752,7 @@ impl SessionContext for SessionCore {
     }
     // glue: ExpensiveQueryHandle.LogOnQueryExceedMemQuota hook on SessionContext (N0 rank 14)
     fn mem_exceed_log_hook(&self) -> Option<tidb_memory::action::LogHook> {
-        let sm = self.sctx.session_manager.clone();
-        Some(Arc::new(move |conn_id| {
-            crate::expensive_query::log_on_query_exceed_mem_quota_with_sm(sm.as_deref(), conn_id);
-        }))
+        Some(Arc::clone(&self.sctx.mem_exceed_log_hook))
     }
     // glue: interface method sessiontxn.TxnManager.GetStmtReadTS
     fn get_stmt_read_ts(&mut self) -> BoxFuture<'_, Result<u64, Error>> {
@@ -2092,6 +2101,7 @@ impl Session {
                     killer,
                     kill_cancel,
                     session_manager: None,
+                    mem_exceed_log_hook: build_mem_exceed_log_hook(None),
                     process_info: Arc::new(ArcSwapOption::empty()),
                     store,
                     oracle,
@@ -2418,7 +2428,7 @@ impl Session {
             .set_killer(Some(Arc::clone(&killer)));
         self.core.sctx.killer = killer;
         self.core.sctx.kill_cancel = kill_cancel;
-        self.core.sctx.session_manager = session_manager;
+        self.core.set_session_manager(session_manager);
         self.core.sctx.process_info = process_info;
     }
 

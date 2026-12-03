@@ -561,6 +561,12 @@ impl PlanCacheTracker {
     pub fn plan_cache_unqualified(&self) -> String {
         self.lock().plan_cache_unqualified.clone()
     }
+
+    /// Resets the planning-time state in place for `StatementContext` reuse (#685 / I1).
+    // glue: in-place reset of PlanCacheTracker for StatementContext::reset
+    pub fn reset_state(&self) {
+        *self.lock() = PlanCacheState::default();
+    }
 }
 
 /// NewPlanCacheTracker creates a new PlanCacheTracker.
@@ -595,6 +601,12 @@ impl RangeFallbackHandler {
                 &[Arg::from(range_max_size)],
             ));
         });
+    }
+
+    /// Resets the one-shot warning gate in place for `StatementContext` reuse (#685 / I1).
+    // glue: in-place reset of RangeFallbackHandler for StatementContext::reset
+    pub fn reset(&mut self) {
+        self.report_range_fallback_warning = Once::new();
     }
 }
 

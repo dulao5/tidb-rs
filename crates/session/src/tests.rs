@@ -5178,4 +5178,155 @@ fn prepare_named_stmt_uses_utf8_client_under_gbk_session() {
     s.drop_prepared_stmt(named.stmt_id).unwrap();
 }
 
+/// #685 / #612 (I1): `StatementContext`, its `mem_tracker`/`disk_tracker`, `RuntimeStatsColl`,
+/// `PlanCacheTracker`/`RangeFallbackHandler`, `SyncExecDetails`, and `mem_root` OOM actions
+/// are reused in place via ping-pong caching when unshared, reset completely with zero field
+/// leakage across statements, and cleanly fall back to fresh allocations whenever any external
+/// holder (`ProcessInfo`, `StmtCheckpoint`, `could_retry`, cursor, or tracker clone) retains
+/// a reference.
+#[test]
+fn i1_stmt_ctx_and_trackers_reuse_in_place_and_fallback_when_shared() {
+    let store = MockStore::new(10);
+    let mut s = session(&store);
+    s.set_domain_info_schema(sbtest_info_schema());
+    s.load_common_global_variables_if_needed().unwrap();
+    s.vars_mut().connection_id = 4242;
+    s.vars_mut().mem_quota_query = 1024 * 1024;
+    let stmt = parse("SELECT 1");
+
+    // Statement 1: installs slot A (fresh), populates dirty state across fields/trackers/handlers.
+    reset_context_of_stmt(s.core_mut(), &stmt, "SELECT 1 /* stmt1 */").unwrap();
+    let sc1_ptr = Arc::as_ptr(&s.vars().stmt_ctx_arc());
+    let mem1_ptr = Arc::as_ptr(s.vars().stmt_ctx().mem_tracker.as_ref().unwrap());
+    let disk1_ptr = Arc::as_ptr(s.vars().stmt_ctx().disk_tracker.as_ref().unwrap());
+    let rsc1_ptr = s
+        .vars()
+        .stmt_ctx()
+        .runtime_stats_coll
+        .as_ref()
+        .map(Arc::as_ptr);
+    let pct1_ptr = Arc::as_ptr(&s.vars().stmt_ctx().plan_cache_tracker);
+    let rfh1_ptr = Arc::as_ptr(&s.vars().stmt_ctx().range_fallback_handler);
+    let sed1_ptr = Arc::as_ptr(&s.vars().stmt_ctx().sync_exec_details);
+    {
+        let sc = s.vars().stmt_ctx();
+        sc.append_warning(tidb_base::errors::new("w1"));
+        sc.append_extra_warning(tidb_base::errors::new("ew1"));
+        sc.plan_cache_tracker.enable_plan_cache();
+        sc.plan_cache_tracker.set_skip_plan_cache("reason1");
+        sc.range_fallback_handler.record_range_fallback(128);
+        sc.sync_exec_details.merge_exec_details(
+            Some(&tidb_execdetails::execdetails::ExecDetails {
+                request_count: 7,
+                ..Default::default()
+            }),
+            None,
+        );
+        let _ = sc.get_used_stats_info(true);
+        sc.mem_tracker.as_ref().unwrap().consume(256).unwrap();
+    }
+    s.vars().stmt_ctx().detach_mem_disk_tracker();
+
+    // Statement 2: installs slot B (ping-pong partner of slot A; slot A moves to spare cache).
+    reset_context_of_stmt(s.core_mut(), &stmt, "SELECT 1 /* stmt2 */").unwrap();
+    let sc2_ptr = Arc::as_ptr(&s.vars().stmt_ctx_arc());
+    assert_ne!(sc1_ptr, sc2_ptr, "consecutive statements must ping-pong");
+    s.vars().stmt_ctx().detach_mem_disk_tracker();
+
+    // Statement 3: reuses slot A in place (same Arc pointers, zero field leakage).
+    reset_context_of_stmt(s.core_mut(), &stmt, "SELECT 1 /* stmt3 */").unwrap();
+    let sc3_arc = s.vars().stmt_ctx_arc();
+    assert_eq!(
+        Arc::as_ptr(&sc3_arc),
+        sc1_ptr,
+        "slot A StatementContext must be reused in place"
+    );
+    assert_eq!(
+        Arc::as_ptr(sc3_arc.mem_tracker.as_ref().unwrap()),
+        mem1_ptr,
+        "mem_tracker must be reused in place"
+    );
+    assert_eq!(
+        Arc::as_ptr(sc3_arc.disk_tracker.as_ref().unwrap()),
+        disk1_ptr,
+        "disk_tracker must be reused in place"
+    );
+    assert_eq!(
+        sc3_arc.runtime_stats_coll.as_ref().map(Arc::as_ptr),
+        rsc1_ptr,
+        "RuntimeStatsColl must be reused in place"
+    );
+    assert_eq!(
+        Arc::as_ptr(&sc3_arc.plan_cache_tracker),
+        pct1_ptr,
+        "PlanCacheTracker must be reused in place"
+    );
+    assert_eq!(
+        Arc::as_ptr(&sc3_arc.range_fallback_handler),
+        rfh1_ptr,
+        "RangeFallbackHandler must be reused in place"
+    );
+    assert_eq!(
+        Arc::as_ptr(&sc3_arc.sync_exec_details),
+        sed1_ptr,
+        "SyncExecDetails must be reused in place"
+    );
+    // Verify every dirty field from Statement 1 was cleared.
+    assert_eq!(sc3_arc.original_sql, "SELECT 1 /* stmt3 */");
+    assert!(sc3_arc.get_warnings().is_empty());
+    assert!(sc3_arc.get_extra_warnings().is_empty());
+    assert!(
+        sc3_arc
+            .plan_cache_tracker
+            .plan_cache_unqualified()
+            .is_empty()
+    );
+    assert_eq!(sc3_arc.get_exec_details().request_count, 0);
+    assert!(sc3_arc.get_used_stats_info(false).is_none());
+    assert_eq!(sc3_arc.mem_tracker.as_ref().unwrap().bytes_consumed(), 0);
+    assert_eq!(sc3_arc.mem_tracker.as_ref().unwrap().max_consumed(), 0);
+    // One-shot RangeFallbackHandler must fire again on the reused StatementContext.
+    sc3_arc.range_fallback_handler.record_range_fallback(256);
+    assert_eq!(
+        sc3_arc.get_warnings().len(),
+        1,
+        "reused RangeFallbackHandler must re-arm its one-shot warning"
+    );
+    drop(sc3_arc);
+    s.vars().stmt_ctx().detach_mem_disk_tracker();
+
+    // Statement 4: while an external holder (e.g. ProcessInfo / StmtCheckpoint) holds slot A,
+    // slot B is installed on stmt 4, then stmt 5 must NOT mutate the held slot A and must
+    // allocate a fresh StatementContext.
+    let held_sc = s.vars().stmt_ctx_arc();
+    let held_sql = held_sc.original_sql.clone();
+    reset_context_of_stmt(s.core_mut(), &stmt, "SELECT 1 /* stmt4 */").unwrap();
+    s.vars().stmt_ctx().detach_mem_disk_tracker();
+    reset_context_of_stmt(s.core_mut(), &stmt, "SELECT 1 /* stmt5 */").unwrap();
+    assert_ne!(
+        Arc::as_ptr(&s.vars().stmt_ctx_arc()),
+        Arc::as_ptr(&held_sc),
+        "held StatementContext must not be reused while external ref exists"
+    );
+    assert_eq!(
+        held_sc.original_sql, held_sql,
+        "held StatementContext snapshot must stay untouched"
+    );
+    drop(held_sc);
+    s.vars().stmt_ctx().detach_mem_disk_tracker();
+
+    // Holding a clone of `mem_tracker` forces a fresh Tracker on reuse without mutating the held one.
+    let held_tracker = Arc::clone(s.vars().stmt_ctx().mem_tracker.as_ref().unwrap());
+    reset_context_of_stmt(s.core_mut(), &stmt, "SELECT 1 /* stmt6 */").unwrap();
+    s.vars().stmt_ctx().detach_mem_disk_tracker();
+    reset_context_of_stmt(s.core_mut(), &stmt, "SELECT 1 /* stmt7 */").unwrap();
+    assert_ne!(
+        Arc::as_ptr(s.vars().stmt_ctx().mem_tracker.as_ref().unwrap()),
+        Arc::as_ptr(&held_tracker),
+        "held mem_tracker must not be reused while external ref exists"
+    );
+    drop(held_tracker);
+    s.vars().stmt_ctx().detach_mem_disk_tracker();
+}
+
 mod sbtest_results;

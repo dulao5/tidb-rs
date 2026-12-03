@@ -503,3 +503,101 @@ fn vector_float32_pair_lends_both() {
     assert_eq!(x.zero_copy_serialize().as_ptr(), c0.get_bytes(0).as_ptr());
     assert_eq!(y.elements().get(2), 6.);
 }
+
+/// #53 / #685 (I1): `RpnState` caches compiled `RpnProgram`s keyed by `(Arc::ptr_eq(expr), eval_type)`,
+/// retains `ExprRef` so dropped caller handles cannot recycle an address to a different expression,
+/// stays `Send`, and bounds its cache capacity.
+#[test]
+fn rpn_state_caches_compiled_programs_safely() {
+    use tidb_expression::expression::eval_expr;
+    use tidb_parser::types::ETInt;
+
+    fn assert_send<T: Send>() {}
+    assert_send::<RpnState>();
+
+    let int = new_field_type(mysql::TypeLonglong);
+    let ctx = new_eval_context(vec![]);
+    let ctx: &dyn EvalContext = &*ctx;
+    let st = EvalState::new();
+
+    let mut chk = new_chunk_with_capacity(&[int.clone(), int.clone()], 4);
+    for i in 0..4_i64 {
+        chk.append_int64(0, i * 10);
+        chk.append_int64(1, i);
+    }
+
+    let add_expr = func(&ADD_SIG, vec![col(0, &int), col(1, &int)], int.clone());
+    let mut rpn = RpnState::default();
+    let mut out = new_empty_column(&int);
+
+    assert_eq!(rpn.cached_program_count(), 0);
+    eval_expr(ctx, &st, &mut rpn, true, &add_expr, ETInt, &chk, &mut out).unwrap();
+    assert_eq!(rpn.cached_program_count(), 1);
+    assert_eq!(out.int64s(), &[0, 11, 22, 33]);
+
+    // Second call with the same `(ExprRef, EvalType)` hits the cache.
+    eval_expr(ctx, &st, &mut rpn, true, &add_expr, ETInt, &chk, &mut out).unwrap();
+    assert_eq!(rpn.cached_program_count(), 1);
+    assert_eq!(out.int64s(), &[0, 11, 22, 33]);
+
+    // Different `EvalType` on the same `ExprRef` caches a distinct entry (a hybrid BIT
+    // Constant read as both `ETInt` and `ETString`).
+    let mut bit_tp = new_field_type(mysql::TypeBit);
+    bit_tp.set_flen(8);
+    let bit_const: ExprRef = Arc::new(Expr::Constant(tidb_expression::Constant::new(
+        tidb_types::datum::new_mysql_bit_datum(tidb_types::binary_literal::BinaryLiteral(vec![42])),
+        bit_tp.clone(),
+    )));
+    let str_tp = new_field_type(mysql::TypeVarString);
+    let mut out_int = new_empty_column(&int);
+    let mut out_str = new_empty_column(&str_tp);
+    eval_expr(
+        ctx,
+        &st,
+        &mut rpn,
+        true,
+        &bit_const,
+        ETInt,
+        &chk,
+        &mut out_int,
+    )
+    .unwrap();
+    eval_expr(
+        ctx,
+        &st,
+        &mut rpn,
+        true,
+        &bit_const,
+        tidb_parser::types::ETString,
+        &chk,
+        &mut out_str,
+    )
+    .unwrap();
+    assert_eq!(rpn.cached_program_count(), 3);
+    assert_eq!(out_int.int64s(), &[42, 42, 42, 42]);
+    for i in 0..4 {
+        assert_eq!(out_str.get_bytes(i), &[42u8]);
+    }
+
+    // Retaining `ExprRef` keeps strong count >= 2 while cached, preventing address reuse;
+    // `clear_program_cache` releases the retained `Arc`.
+    let weak = Arc::downgrade(&add_expr);
+    drop(add_expr);
+    assert!(
+        weak.upgrade().is_some(),
+        "cache must retain ExprRef while entry is live"
+    );
+    rpn.clear_program_cache();
+    assert_eq!(rpn.cached_program_count(), 0);
+    assert!(
+        weak.upgrade().is_none(),
+        "clear_program_cache must release retained ExprRef"
+    );
+
+    // Bounded capacity: inserting > 256 distinct expressions caps cache size at 256.
+    for _ in 0..300 {
+        let e = func(&ADD_SIG, vec![col(0, &int), col(1, &int)], int.clone());
+        eval_expr(ctx, &st, &mut rpn, true, &e, ETInt, &chk, &mut out).unwrap();
+    }
+    assert_eq!(rpn.cached_program_count(), 256);
+}

@@ -135,6 +135,14 @@ pub struct SessionVars {
     /// Tracks whether the missing-`zone` label warning for `tidb_replica_read = 'closest-replicas'`
     /// has already been logged in this session since the last switch into `closest-replicas`.
     missing_closest_zone_warned: std::sync::atomic::AtomicBool,
+    /// Spare `StatementContext` parked when [`SessionVars::set_stmt_ctx`] swaps in the next
+    /// statement's context, enabling Go-like ping-pong reuse (`cachedStmtCtx [2]`) guarded by
+    /// `Arc::get_mut` exclusivity (#685 / I1).
+    pub(super) cached_stmt_ctx: Option<Arc<StatementContext>>,
+    /// Reusable `PanicOnExceed` / `LogOnExceed` actions for `mem_root` in `ResetContextOfStmt`
+    /// (#685 / I1). Reset in place when `Arc::get_mut` confirms no other holder retains them.
+    cached_oom_panic: Option<Arc<tidb_memory::action::PanicOnExceed>>,
+    cached_oom_log: Option<Arc<tidb_memory::action::LogOnExceed>>,
 }
 
 /// The value type of the session's statement caches (Go `any`: planner objects).
@@ -338,11 +346,74 @@ impl SessionVars {
         Arc::clone(&self.stmt_ctx)
     }
 
-    /// Installs the statement context (Go `vars.StmtCtx = sc`).
+    /// Installs the statement context (Go `vars.StmtCtx = sc`), parking the displaced context
+    /// in the spare reuse slot when it is distinct from `sc` (#685 / I1).
     // glue: assignment of the StmtCtx field
     pub fn set_stmt_ctx(&mut self, sc: Arc<StatementContext>) {
         *self.stmt_ctx_slot.lock() = sc.use_chunk_alloc_cell();
-        self.stmt_ctx = sc;
+        let prev = std::mem::replace(&mut self.stmt_ctx, sc);
+        if !Arc::ptr_eq(&prev, &self.stmt_ctx) {
+            self.cached_stmt_ctx = Some(prev);
+        }
+    }
+
+    /// Returns a reset `PanicOnExceed` action for `mem_root`, reusing the session's cached
+    /// `Arc` in place when unshared (`Arc::get_mut`) (#685 / I1).
+    // glue: reusable mem_root PanicOnExceed action for ResetContextOfStmt
+    pub fn reuse_oom_panic(
+        &mut self,
+        killer: Option<Arc<tidb_memory::sqlkiller::SqlKiller>>,
+        conn_id: u64,
+        log_hook: Option<tidb_memory::action::LogHook>,
+    ) -> Arc<tidb_memory::action::PanicOnExceed> {
+        let action = match &mut self.cached_oom_panic {
+            Some(cached) => {
+                if let Some(inner) = Arc::get_mut(cached) {
+                    inner.reset(killer, conn_id);
+                    Arc::clone(cached)
+                } else {
+                    let fresh = tidb_memory::action::PanicOnExceed::new(killer, conn_id);
+                    *cached = Arc::clone(&fresh);
+                    fresh
+                }
+            }
+            None => {
+                let fresh = tidb_memory::action::PanicOnExceed::new(killer, conn_id);
+                self.cached_oom_panic = Some(Arc::clone(&fresh));
+                fresh
+            }
+        };
+        action.set_log_hook(log_hook);
+        action
+    }
+
+    /// Returns a reset `LogOnExceed` action for `mem_root`, reusing the session's cached
+    /// `Arc` in place when unshared (`Arc::get_mut`) (#685 / I1).
+    // glue: reusable mem_root LogOnExceed action for ResetContextOfStmt
+    pub fn reuse_oom_log(
+        &mut self,
+        conn_id: u64,
+        log_hook: Option<tidb_memory::action::LogHook>,
+    ) -> Arc<tidb_memory::action::LogOnExceed> {
+        let action = match &mut self.cached_oom_log {
+            Some(cached) => {
+                if let Some(inner) = Arc::get_mut(cached) {
+                    inner.reset(conn_id);
+                    Arc::clone(cached)
+                } else {
+                    let fresh = tidb_memory::action::LogOnExceed::new(conn_id);
+                    *cached = Arc::clone(&fresh);
+                    fresh
+                }
+            }
+            None => {
+                let fresh = tidb_memory::action::LogOnExceed::new(conn_id);
+                self.cached_oom_log = Some(Arc::clone(&fresh));
+                fresh
+            }
+        };
+        action.set_log_hook(log_hook);
+        action
     }
 
     /// Mutable access to the statement context's plain fields, for the session thread while
@@ -431,6 +502,9 @@ impl SessionVars {
                 crate::session_mgr::SessionMdlState::default(),
             )),
             missing_closest_zone_warned: std::sync::atomic::AtomicBool::new(false),
+            cached_stmt_ctx: None,
+            cached_oom_panic: None,
+            cached_oom_log: None,
         }
     }
 
@@ -464,7 +538,8 @@ impl SessionVars {
         slot.in_restricted_sql = self.in_restricted_sql;
         slot.start_ts = self.state.txn_ctx.start_ts;
         slot.create_time = self.state.txn_ctx.create_time;
-        slot.related_table_for_mdl = self.state.txn_ctx.related_table_for_mdl.clone();
+        slot.related_table_for_mdl
+            .clone_from(&self.state.txn_ctx.related_table_for_mdl);
     }
 
     /// Cleans up `state.txn_ctx` and refreshes `live_mdl`.

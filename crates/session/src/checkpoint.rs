@@ -116,6 +116,24 @@ impl Session {
         Ok(())
     }
 
+    /// Cleans up execution state left by a new-stack attempt that hit a `blocked-by` boundary
+    /// before any executor opened when no [`StmtCheckpoint`] was taken (`fallback == false`,
+    /// e.g. `--new-stack=strict`, `external_shadow`, or `Owner::New`, #685 / I1).
+    ///
+    /// Leaves the session idle (`self.is_idle() == true`), resets `txn_ctx`, and detaches the
+    /// aborted statement's trackers without wiping an in-flight `SqlKiller` signal.
+    // glue: VS1-02 / I1 strict-mode cleanup without fallback checkpoint
+    pub fn abort_unopened_attempt(&mut self) {
+        self.running = None;
+        self.core.sctx.txn.change_to_invalid();
+        self.core.txn_manager = crate::txnmanager::new_txn_manager();
+        let vars = self.vars_mut();
+        vars.stmt_ctx().detach_without_resetting_killer();
+        vars.set_status_flag(tidb_base::mysql::ServerStatusInTrans, false);
+        vars.state.txn_ctx = Default::default();
+        vars.sync_live_mdl();
+    }
+
     /// A serialized snapshot of the session state the router keeps in sync and restores:
     /// every scalar field, the non-scalar state, `LastQueryInfo` and the statement context's
     /// warnings and previous-statement fields. Two snapshots are equal iff the state is
