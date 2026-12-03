@@ -33,3 +33,14 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 - [x] **D03.1-D4**：`2026-11-29` 原选 `(a)` — 曾拟将 `tidb_session_token` 与 `EncodeSessionStates`/`DecodeSessionStates` 推迟至 `ADR 0009 Mode 1/4` + `D12.12`；**2026-12-01 修订（`#609 Q2 / #612`）与 2026-12-03 增补**：负责人已拍板将 `tidb_session_token`（按 2026-12-03 负责人批示对齐上游 PR `72996` 固定 `SHA-256` ECDSA 全曲线与 `hostname` 绑定，详见 [session-token-ecdsa-spec.md](../D04.1-privilege/session-token-ecdsa-spec.md)）与 `SET SESSION_STATES`（`TiDBContext.DecodeSessionStates`）**前移并唯一归属 [TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md) 独立切片交付**（仅当配置 `session-token-signing-cert` 时启用验签，未配置时维持 fail-closed `1045`），而 **`TiDBContext.EncodeSessionStates` 继续唯一归属 `D12.12`**（随 `SHOW SESSION_STATES` 与模式 4 迁出需求交付）；D03.1 Part 2a–2g 本身 `converge` 基线目标维持 `254/301` 不变，`DecodeSessionStates` 在影子读切片完成 tracker 重划与核销，`EncodeSessionStates` 在 `D12.12` 核销。
 - [x] **D03.1-D5**：选 `(a)` — 批准 Part 2e 引入 `zstd` 并结合 CPU 加速后端（`zstd` / `zlib-ng`），完整交付 `zlib` + `zstd` 压缩
 - [x] **D03.1-D6**：选 `(a)` — `COM_SHUTDOWN` / `SHUTDOWN` 照 Go 校验 `ShutdownPriv` 后触发当前只读节点本地优雅停机
+- [x] **`#628` / `#631`（`R47`，2026-12-01 确认）**：未知或已关闭预处理语句句柄采纳方案 A，保留干净 `1243 (HY000)`（不包装进 `1105`），详见 [protocol-error-parity-spec.md](protocol-error-parity-spec.md)
+
+---
+
+## 增补对齐任务（`#628` 线协议错误与告警对齐）
+
+完整规格见 [protocol-error-parity-spec.md](protocol-error-parity-spec.md)（源自 `#622` QA 验证发现的三项线协议错误与告警差异；`#631` 记录第 1 项 Go `1243` 误包装缺陷；`#671` 已在 `#582` 原始字节直通中先行引入 `parse_prepare_bytes`）。
+
+- [ ] **第 1 项（`R47`，已决方案 A）**：在 `docs/testing/rulings.toml` 登记 `R47`、在 `docs/testing/rulings_pushdown.tsv` 添加 `R47\t-\tnone\t...` 并通过 `copr_eval_oracle`、更新 `docs/compatibility.md`，补充会话级线协议测试校验 `COM_STMT_{EXECUTE,RESET,FETCH,SEND_LONG_DATA}` 对未知及已关闭句柄返回完整 `(1243, "HY000", "Unknown prepared statement handler ...")` 且 `SHOW WARNINGS` 不变。
+- [ ] **第 2 项（`8115` 回归与全矩阵验收）**：在 `ClientConn`（`TiDBContext` 与 `PocSessionCtx` `--new-stack=fallback|strict|off`）补充端到端线协议测试，覆盖 `""`、`"   \t\n  "`、`";"`、`"/* comment */"`、`"SELECT 1; SELECT 2"`、尾部 `\0` 变体返回精确 `8115 (HY000)` `"Can not prepare multiple statements"` 并保留前置 `1365` warning，以及 `"SELECT 1;"` 成功并清空前置 warnings（并核查跨引擎成功 `PREPARE` 后 `poc_dirty` / `@@warning_count` 同步边角）。
+- [ ] **第 3 项（`USE` / `COM_INIT_DB` 与失败语句 `SHOW WARNINGS` / `SHOW ERRORS` / 计数）**：遵守 PoC 冻结规则（不改 `crates/mysql-protocol`），在 `PocSessionCtx` 服务端驱动适配器（及对称的新栈 `TiDBStatement::execute` / `NewSession::execute_prepared_streaming` / `admin_flush_plan_cache`、`--new-stack=off` `parse_bytes` 与 `LastStmtInfo` 计数同步边界）补齐失败错误写入 warnings 列表，使 `COM_QUERY("USE ...")`、`COM_INIT_DB` 及其他 PoC/新栈失败语句后 `SHOW WARNINGS`、`SHOW ERRORS` 与 `@@warning_count` / `@@error_count` 与 Go `v8.5.8` 实机一致。

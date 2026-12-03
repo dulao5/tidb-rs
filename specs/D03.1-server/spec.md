@@ -20,6 +20,7 @@
 - 流量接入四种模式：[docs/adr/0009-traffic-entry.md](../../docs/adr/0009-traffic-entry.md)
 - TiProxy 影子读实施简报（2026-12-01 `#609 Q2 / #612` 前移 `tidb_session_token` 与 `SET SESSION_STATES`）：[specs/tiproxy-shadow-reads/brief.md](../tiproxy-shadow-reads/brief.md)
 - 协议与方言分层：[docs/adr/0010-protocol-dialect-layering.md](../../docs/adr/0010-protocol-dialect-layering.md)
+- 线协议错误与告警对齐增补规格（`#628` / `#631` / `R47`：`1243` 不包装为 `1105`、空/多语句 `COM_STMT_PREPARE` `8115`、`USE` / `COM_INIT_DB` 失败后 `SHOW WARNINGS`）：[protocol-error-parity-spec.md](protocol-error-parity-spec.md)
 
 ### 0.2 已确认前提（不再重复请示）
 
@@ -403,7 +404,7 @@
 ### 3.3 压缩包格式与错误码/状态变量/配置清单
 
 - **压缩协议**：7 字节头（3B `compressedLen` + 1B `compressedSeq` + 3B `uncompressedLen`），`minCompressLength = 50`，`maxCompressedSize = 1 MiB`；`zlib` 级别 6 优先于 `zstd`（zstd 受 `D03.1-D5` 支配）。
-- **关键错误码**：`1040`（`Too many connections`，两次建连及 `COM_CHANGE_USER` 检查）、`1044`（库拒止）、`1045`（认证失败 / `InvalidConfig` fail-closed / 非 `auth_socket` 通道拒止）、`1049`（未知库）、`1053`（停机）、`1105`（`"malform packet error"` 握手短包 / panic / 未知错误）、`1142`/`1143`（`COM_FIELD_LIST` 表/列权限）、`1153`（`Got a packet bigger than 'max_allowed_packet' bytes`）、`1184`（`Aborted connection ... init_connect`）、`1203`（`ErrTooManyUserConnections` 内部配额错误：仅在握手 OK 后记 WARN 并关连接，不另发线协议包）、`1235`（当前新栈不支持能力/桩错）、`1243`（未知 stmt handler）、`1251`（缺 `ClientProtocol41` / 认证协议不支持）、`1290`/`1836`/`1792`（只读拒写）、`1317`（`KILL` 中断）、`1326`（`COM_STMT_FETCH` 游标未打开）、`1698`（`openSessionAndDoAuth` 保留的 TCP `auth_socket` 分支，实践中先被 `1045` 拦截）、`1862`（密码过期）、`3024`（`max_execution_time`）、`3118`（账户锁定）、`3159`（`require_secure_transport`）、`8052`（包序号不匹配）、`8130`（`ErrMultiStatementDisabled` 多语句模式 `OFF` 报错 / `WARN` 追加 warning）、`8175`/`8176`（语句/实例内存超限）。
+- **关键错误码**：`1040`（`Too many connections`，两次建连及 `COM_CHANGE_USER` 检查）、`1044`（库拒止）、`1045`（认证失败 / `InvalidConfig` fail-closed / 非 `auth_socket` 通道拒止）、`1049`（未知库；`USE`/`COM_INIT_DB` 失败后写入 `SHOW WARNINGS`/`SHOW ERRORS` 详见 [protocol-error-parity-spec.md](protocol-error-parity-spec.md)）、`1053`（停机）、`1105`（`"malform packet error"` 握手短包 / panic / 未知错误）、`1142`/`1143`（`COM_FIELD_LIST` 表/列权限）、`1153`（`Got a packet bigger than 'max_allowed_packet' bytes`）、`1184`（`Aborted connection ... init_connect`）、`1203`（`ErrTooManyUserConnections` 内部配额错误：仅在握手 OK 后记 WARN 并关连接，不另发线协议包）、`1235`（当前新栈不支持能力/桩错）、`1243`（未知或已关闭预处理 stmt handler，保留干净 `1243 (HY000)` 不包装为 `1105`，裁定 **`R47`** 见 [protocol-error-parity-spec.md](protocol-error-parity-spec.md)）、`1251`（缺 `ClientProtocol41` / 认证协议不支持）、`1290`/`1836`/`1792`（只读拒写）、`1317`（`KILL` 中断）、`1326`（`COM_STMT_FETCH` 游标未打开）、`1698`（`openSessionAndDoAuth` 保留的 TCP `auth_socket` 分支，实践中先被 `1045` 拦截）、`1862`（密码过期）、`3024`（`max_execution_time`）、`3118`（账户锁定）、`3159`（`require_secure_transport`）、`8052`（包序号不匹配）、`8115`（`ErrPrepareMulti`：`COM_STMT_PREPARE` 空/纯空白/纯注释/多语句报错且保留既有 warnings，详见 [protocol-error-parity-spec.md](protocol-error-parity-spec.md)）、`8130`（`ErrMultiStatementDisabled` 多语句模式 `OFF` 报错 / `WARN` 追加 warning）、`8175`/`8176`（语句/实例内存超限）。
 - **状态变量（`SHOW STATUS`）**：`Compression`、`Compression_algorithm`、`Compression_level`（以上 3 项为 **`ScopeSession`**，`conn.go:2847`）；`Ssl_server_not_before`、`Ssl_server_not_after`、`Uptime`（以上 **3 项**在 Go `Server.GetScope` 均返回 `DefaultStatusVarScopeFlag` 即 **`ScopeGlobal | ScopeSession`**，且 `statusvar.go:85` 按 `GetScope` 读取，故 `SHOW SESSION STATUS LIKE 'Uptime'` 可查询）；连接级别 `Ssl_cipher`、`Ssl_version`、`Ssl_cipher_list`（由 rank-0 `tidb_base::TlsConnectionState` 经 `tidb-sessionctx::statusvar` 暴露）。
 - **核心 CLI / 配置与全局变量**：`--host`、`--port`、`--socket`、`--auto-tls`（**D03.1-D3(a) 推荐默认 `false`**，启用时落盘至 `<tmp-storage-path>/{cert,key}.pem` 并忽略 `security.rsa-key-size`）、`--ssl-cert`、`--ssl-key`、`--ssl-ca`、`--token-limit`、`security.tls-version`（`MinTLSVersion`）、`security.auth-token-jwks`、`security.auth-token-refresh-interval`、`@@global.require_secure_transport`（系统变量）、`instance.max-connections`、`performance.max-user-connections`、`performance.tcp-keep-alive`、`performance.tcp-no-delay`、`graceful-wait-before-shutdown`、`enable-tcp4-only`、`proxy-protocol.*`、`enable-global-kill`、`enable-32bits-connection-id`。
 
@@ -531,14 +532,15 @@
 | 13 | TLS 1.2 密码套件集合（影响 `Ssl_cipher` / `Ssl_cipher_list`） | `tls.CipherSuites()` 排除 3DES 后仍包含 AES-CBC 与 static-RSA 套件 | `rustls` **仅支持 AEAD + ECDHE 套件**，不支持 AES-CBC 与 static-RSA（相应在 `Ssl_cipher_list` 与握手协商中不可用） | **`R38`**（**D03.1-D3(b)** 已决，`zhigang-du` 2026-11-29） |
 | 14 | `tidb_auth_token` JWT `ES512`（P-521）算法 | `lestrrat-go/jwx v2.0.21` 全支持 `RS*`/`PS*`/`ES256/384/512`/`EdDSA`/`HS*` | 复用 `ring 0.17.14` 覆盖 `RS*`/`PS*`/`ES256`/`ES384`/`EdDSA`/`HS*`；**`ES512`（P-521）暂不支持并 fail-closed 拒签** | **`R40`**（**D03.1-D2(c)** 已决，`zhigang-du` 2026-11-29） |
 | 15 | 压缩能力位 `ClientCompress \| ClientZstdCompressionAlgorithm` | 默认握手即在服务端宣告压缩能力位 | **Part 2a–2d 过渡期间暂不置位**，Part 2e 起同时开放 `ClientCompress`（zlib/`zlib-ng`）与 `ClientZstdCompressionAlgorithm`（`zstd`） | §3.1 / **D03.1-D5(a)** 已决 |
+| 16 | 未知或已关闭预处理语句句柄（`COM_STMT_{EXECUTE,RESET,FETCH,SEND_LONG_DATA}`） | `pkg/server/conn_stmt.go:148-149, 523-524, 600-601, 620-621` 返回 `*mysql.SQLError(1243)`，`conn.go:1580-1597` `writeError` 仅识别 `*terror.Error`，错包为 `1105 (HY000)` `"ERROR 1243 (HY000): Unknown prepared statement handler ..."` | 返回干净的 **`1243 (HY000)`** `"Unknown prepared statement handler <id> given to stmt_..."`（`SHOW WARNINGS` 不变），见 [protocol-error-parity-spec.md](protocol-error-parity-spec.md) | **`R47`**（`#628` 方案 A，引 `#631`，`zhigang-du` 2026-12-01 已决） |
 
 ---
 
 ## 7. 决策点（严格按宪章第九条划分）
 
-### 7.1 负责人已决事项（宪章第九条 1，全部于 2026-11-29 确认）
+### 7.1 负责人已决事项（宪章第九条 1，2026-11-29 基础决定 + 2026-12-01/12-03 增补）
 
-以下 **6 项**均已由项目负责人 **`zhigang-du`** 于 **2026-11-29** 按维护者推荐方案全部批准，相关长期差异已同步登记至 [rulings.toml](../../docs/testing/rulings.toml)（`R38`–`R41`）：
+以下 **6 项**均已由项目负责人 **`zhigang-du`** 于 **2026-11-29** 按维护者推荐方案全部批准，相关长期差异已同步登记至 [rulings.toml](../../docs/testing/rulings.toml)（`R38`–`R41`）；另 **2026-12-01** 于 `#628`（引 `#631`）确认 **`R47`**（见下表后增补）：
 
 | # | 议题 | 结论（`approver: zhigang-du`, 2026-11-29） | 裁定与落地要求 |
 |---|---|---|---|
@@ -548,6 +550,8 @@
 | **D03.1-D4** | **`tidb_session_token` 与 `EncodeSessionStates` / `DecodeSessionStates` 时机**（§9.1(c)） | **2026-11-29 原决选 (a)**（曾推迟至 `ADR 0009 Mode 1/4` + `D12.12`）；<br>**2026-12-01 修订（`#609 Q2 / #612`）与 2026-12-03 增补**：`tidb_session_token` 验签（按 2026-12-03 负责人批示对齐上游 PR `72996` 固定 `SHA-256` ECDSA 全曲线与 `hostname` 绑定，详见 [session-token-ecdsa-spec.md](../D04.1-privilege/session-token-ecdsa-spec.md)）与 `SET SESSION_STATES`（`TiDBContext.DecodeSessionStates`）**前移并唯一归属 [TiProxy 影子读实施简报](../tiproxy-shadow-reads/brief.md) 独立切片交付**（配置 `session-token-signing-cert` 时启用，未配置仍 fail-closed `1045`）；`TiDBContext.EncodeSessionStates`（`SHOW SESSION_STATES`）继续**唯一归属 `D12.12`** 随模式 4 迁出交付。 | D03.1 Part 2a–2g 原 `converge` 基线目标仍维持 `254/301`（收口 `254/254`）；`DecodeSessionStates` 在影子读切片核销，`EncodeSessionStates` 在 `D12.12` 核销。 |
 | **D03.1-D5** | **Part 2e 协议压缩 Zstd / Zlib 外部依赖选型**（§9.1(d)） | **已决：选 (a)** — 批准 Part 2e 引入 `zstd` 依赖，完整交付 `zlib` + `zstd` 压缩对齐 Go v8.5.8；并采用带 CPU 加速后端的 `zstd` 与 `zlib-ng`（如 `flate2` 的 `zlib-ng` feature，C FFI 隔离在独立小适配器模块内）。 | Part 2e 同时开启 `ClientCompress` 与 `ClientZstdCompressionAlgorithm`。 |
 | **D03.1-D6** | **`COM_SHUTDOWN` / `SHUTDOWN` 在只读节点上的行为**（§9.1(a)/(c)） | **已决：选 (a)** — 按 Go v8.5.8 校验 `ShutdownPriv` 权限后触发当前只读节点的本地优雅停机流程（仅停止本节点）。 | 与 Go 行为 100% 一致，无额外差异。 |
+
+- **2026-12-01 增补已决（`#628` 方案 A，引 `#631`，`approver: zhigang-du`）**：未知或已关闭预处理语句句柄（`COM_STMT_{EXECUTE,RESET,FETCH,SEND_LONG_DATA}`）保持 `tidb-rs` 干净 `1243 (HY000)`（不复制 Go `writeError` 误包进 `1105 (HY000)` 的缺陷），登记 **`R47`** 并于 [protocol-error-parity-spec.md](protocol-error-parity-spec.md) 定义其余两项对齐工作（空/多语句 `COM_STMT_PREPARE` `8115` 回归与 `USE`/`COM_INIT_DB` 失败后 `SHOW WARNINGS`/`SHOW ERRORS` 补齐）。
 
 ### 7.2 维护者已定（宪章第九条 2）
 
