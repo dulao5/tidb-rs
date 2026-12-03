@@ -183,7 +183,7 @@ fn parse_err_code(pkt: &[u8]) -> u16 {
 
 struct SingleStringRs {
     col_name: String,
-    rows: Vec<Vec<String>>,
+    rows: Vec<Vec<Vec<u8>>>,
     idx: usize,
     closed: bool,
     infos: Vec<Info>,
@@ -191,6 +191,15 @@ struct SingleStringRs {
 
 impl SingleStringRs {
     fn new(col_names: &[&str], rows: Vec<Vec<String>>) -> Self {
+        Self::new_raw(
+            col_names,
+            rows.into_iter()
+                .map(|r| r.into_iter().map(String::into_bytes).collect())
+                .collect(),
+        )
+    }
+
+    fn new_raw(col_names: &[&str], rows: Vec<Vec<Vec<u8>>>) -> Self {
         let infos = col_names
             .iter()
             .map(|n| Info {
@@ -230,7 +239,7 @@ impl ResultSet for SingleStringRs {
         }
         for row in &self.rows[self.idx..] {
             for (c, val) in row.iter().enumerate() {
-                req.append_bytes(c, val.as_bytes());
+                req.append_bytes(c, val);
             }
         }
         self.idx = self.rows.len();
@@ -391,7 +400,9 @@ struct CmdTestCtx {
     in_multi_stmts: bool,
     warnings: Vec<SQLWarn>,
     charset_client: String,
+    charset_connection: String,
     charset_results: String,
+    sql_mode: i64,
     wait_timeout: String,
     idle_txn_timeout: i64,
     killer: Arc<SqlKiller>,
@@ -436,7 +447,9 @@ impl IDriver for CmdTestDriver {
             in_multi_stmts: false,
             warnings: Vec::new(),
             charset_client: "utf8mb4".to_owned(),
+            charset_connection: "utf8mb4".to_owned(),
             charset_results: "utf8mb4".to_owned(),
+            sql_mode: mysql::ModeStrictTransTables.0,
             wait_timeout: wt,
             idle_txn_timeout: idle_txn,
             killer,
@@ -689,23 +702,58 @@ impl QueryCtx for CmdTestCtx {
         *self.driver.last_conn_info.lock() = Some(info);
     }
     fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
-        let out = tidb_parser::parse(sql, &tidb_parser::ParseOptions::default())
-            .map_err(|e| terror::ClassParser.synthesize(errno::ErrParse, format!("{e:?}")))?;
-        let pieces: Vec<&str> = sql
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        self.parse_bytes(sql.as_bytes())
+    }
+    fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+        let client_cs = match tidb_parser::normalize_charset_name(&self.charset_client) {
+            "" => tidb_parser::gocharset::CharsetUTF8MB4,
+            cs => cs,
+        };
+        let conn_cs = match tidb_parser::normalize_charset_name(&self.charset_connection) {
+            "" => tidb_parser::gocharset::CharsetUTF8MB4,
+            cs => cs,
+        };
+        let opts = tidb_parser::ParseOptions {
+            sql_mode: mysql::SQLMode(self.sql_mode),
+            charset_client: client_cs,
+            charset_connection: conn_cs,
+            ..tidb_parser::ParseOptions::default()
+        };
+        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
+        let out = tidb_parser::parse_bytes(sql, &opts)
+            .map_err(|e| tidb_parser::format_parse_error_bytes(sql, &e))?;
+        let warns = out
+            .warnings
+            .iter()
+            .map(|d| SQLWarn {
+                level: tidb_base::contextutil::WarnLevelWarning.into(),
+                err: if d.code != 0 {
+                    terror::ClassParser.synthesize(d.code, d.msg.clone())
+                } else {
+                    errors::new(d.msg.clone())
+                },
+            })
+            .collect();
+        let meta: Vec<(Vec<u8>, String)> = (0..out.stmts.len())
+            .map(|idx| {
+                (
+                    out.stmt_raw_bytes(sql, idx).to_vec(),
+                    out.stmt_text_decoded(sql, opts.charset_client, idx),
+                )
+            })
             .collect();
         let stmts = out
             .stmts
             .into_iter()
-            .enumerate()
-            .map(|(idx, node)| QueryStmt {
+            .zip(meta)
+            .map(|(node, (orig_bytes, raw_sql))| QueryStmt {
                 node: Box::new(node),
-                raw_sql: pieces.get(idx).copied().unwrap_or(sql).to_owned(),
+                raw_sql,
+                orig_bytes,
+                client_enc,
             })
             .collect();
-        Ok((stmts, Vec::new()))
+        Ok((stmts, warns))
     }
     async fn execute_stmt(&mut self, stmt: QueryStmt) -> Result<Option<Box<dyn ResultSet>>, Error> {
         self.warnings.clear();
@@ -741,10 +789,14 @@ impl QueryCtx for CmdTestCtx {
                     self.multi_stmt_mode = OnInt;
                 } else if low.contains("character_set_client = 'gbk'") {
                     self.charset_client = "gbk".to_owned();
+                } else if low.contains("character_set_connection = 'gbk'") {
+                    self.charset_connection = "gbk".to_owned();
                 } else if low.contains("character_set_results = 'gbk'") {
                     self.charset_results = "gbk".to_owned();
                 } else if low.contains("character_set_results = 'binary'") {
                     self.charset_results = "binary".to_owned();
+                } else if low.contains("sql_mode = ''") {
+                    self.sql_mode = 0;
                 } else if low.contains("wait_timeout = 0") {
                     self.wait_timeout = "0".to_owned();
                 } else if low.contains("wait_timeout = 1") {
@@ -771,7 +823,7 @@ impl QueryCtx for CmdTestCtx {
                 }
                 Ok(None)
             }
-            tidb_parser::ast::Stmt::Select(_) => {
+            tidb_parser::ast::Stmt::Select(sel) => {
                 let sql = stmt.raw_sql.as_str();
                 if sql.contains("SLEEP") {
                     self.driver.query_started_notify.notify_waiters();
@@ -828,6 +880,25 @@ impl QueryCtx for CmdTestCtx {
                         &["DATABASE()"],
                         vec![vec![self.current_db.clone()]],
                     ))));
+                }
+                if let Some(f0) = sel.fields.fields.first()
+                    && let Some(tidb_parser::ast::Expr::Value(v)) = f0.expr.as_ref()
+                {
+                    match &v.datum {
+                        tidb_parser::ast::Datum::Str(s) => {
+                            return Ok(Some(Box::new(SingleStringRs::new(
+                                &["val"],
+                                vec![vec![s.clone()]],
+                            ))));
+                        }
+                        tidb_parser::ast::Datum::RawBytes(b) => {
+                            return Ok(Some(Box::new(SingleStringRs::new_raw(
+                                &["val"],
+                                vec![vec![b.clone()]],
+                            ))));
+                        }
+                        _ => {}
+                    }
                 }
                 if let Some(start) = sql.find('\'')
                     && let Some(end) = sql[start + 1..].find('\'')
@@ -1335,9 +1406,11 @@ async fn com_refresh_shutdown_stats_ping_gbk_input_decoder_and_show_session_upti
     let uptime_val: i64 = uptime_str.parse().unwrap();
     assert!(uptime_val >= 42, "expected uptime >= 42, got {uptime_val}");
 
-    // InputDecoder non-UTF-8 (`gbk`) + ResultEncoder (`gbk` & `binary`):
+    // Per-token non-UTF-8 (`gbk`) lexer conversion + ResultEncoder (`gbk` & `binary`):
     // "中文" in GBK is 0xd6 0xd0 0xce 0xc4.
     send_pkt(&mut cli, 0, b"\x03SET character_set_client = 'gbk'").await;
+    let _ = recv_pkt(&mut cli).await;
+    send_pkt(&mut cli, 0, b"\x03SET character_set_connection = 'gbk'").await;
     let _ = recv_pkt(&mut cli).await;
     send_pkt(&mut cli, 0, b"\x03SET character_set_results = 'gbk'").await;
     let _ = recv_pkt(&mut cli).await;
@@ -1353,7 +1426,7 @@ async fn com_refresh_shutdown_stats_ping_gbk_input_decoder_and_show_session_upti
     assert_eq!(
         driver.seen_queries.lock().last().map(String::as_str),
         Some("SELECT '中文'"),
-        "InputDecoder must decode GBK query to UTF-8 before parse/execute"
+        "per-token GBK parser path must decode GBK query cleanly"
     );
 
     // Switch character_set_results to 'binary' -> returns raw UTF-8 bytes without transcoding.
@@ -1750,11 +1823,11 @@ async fn wait_timeout_zero_infinite_and_idle_txn_timeout_and_shutdown_drain() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Review #581 Must-Fix 1: Reject invalid UTF-8 / invalid GBK decode instead of U+FFFD or fallback
+// 6. Issue #582: Raw command bytes pass through to per-token charset lexing
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_replacement() {
+async fn raw_bytes_dispatch_per_token_charset_conversion_matches_go() {
     let _global_lock = GLOBAL_METRICS_AND_CONFIG_MUTEX.lock().await;
     let mp = build_privilege(vec![make_user("root", "", SelectPriv, "default")]);
     let driver = CmdTestDriver::new(mp);
@@ -1769,38 +1842,52 @@ async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_r
     let ctx = open_authed_ctx(&driver, 40, cap, "root", "", &salt, "test").await;
     let (mut cli, task) = start_conn(server, 40, cap, "root", "test", salt, ctx);
 
-    // 1. Under utf8mb4: invalid UTF-8 bytes (`0xFF 0xFE`) in COM_QUERY, COM_INIT_DB, COM_FIELD_LIST
-    //    must fail instead of substituting U+FFFD.
-    let mut bad_utf8_query = vec![mysql::ComQuery];
-    bad_utf8_query.extend_from_slice(b"INSERT INTO t(b) VALUES ('\xff\xfe')");
-    send_pkt(&mut cli, 0, &bad_utf8_query).await;
-    let (_, err_utf8) = recv_pkt(&mut cli).await;
-    assert_eq!(parse_err_code(&err_utf8), errno::ErrUnknown);
-    assert!(
-        String::from_utf8_lossy(&err_utf8).contains("invalid UTF-8 in SQL text"),
-        "expected strict invalid UTF-8 error, got: {:?}",
-        String::from_utf8_lossy(&err_utf8)
-    );
-    assert!(
-        driver.seen_queries.lock().is_empty(),
-        "invalid UTF-8 SQL must not reach execution or contain U+FFFD"
+    // 1. Under utf8mb4: raw non-UTF-8 bytes in string literals pass through untouched without
+    //    upfront 1105 whole-payload rejection; COM_INIT_DB & COM_FIELD_LIST also pass through.
+    let mut raw_utf8_query = vec![mysql::ComQuery];
+    raw_utf8_query.extend_from_slice(b"SELECT '\xff\xfe'");
+    send_pkt(&mut cli, 0, &raw_utf8_query).await;
+    let _ = recv_pkt(&mut cli).await; // col count
+    let _ = recv_pkt(&mut cli).await; // col def
+    let (_, raw_row) = recv_pkt(&mut cli).await; // text row: [len=2, 0xff, 0xfe]
+    let _ = recv_pkt(&mut cli).await; // ok/eof
+    assert_eq!(
+        raw_row, b"\x02\xff\xfe",
+        "utf8mb4 string literal must preserve raw bytes"
     );
 
-    let mut bad_utf8_init_db = vec![mysql::ComInitDB];
-    bad_utf8_init_db.extend_from_slice(b"db_\xff\xfe");
-    send_pkt(&mut cli, 0, &bad_utf8_init_db).await;
-    let (_, err_db) = recv_pkt(&mut cli).await;
-    assert_eq!(parse_err_code(&err_db), errno::ErrUnknown);
+    let mut raw_init_db = vec![mysql::ComInitDB];
+    raw_init_db.extend_from_slice(b"db_\xff\xfe");
+    send_pkt(&mut cli, 0, &raw_init_db).await;
+    let (_, ok_db) = recv_pkt(&mut cli).await;
+    assert_eq!(
+        ok_db[0],
+        mysql::OKHeader,
+        "COM_INIT_DB with non-UTF-8 bytes must reach parser (warning only, not upfront 1105)"
+    );
 
-    let mut bad_utf8_fl = vec![mysql::ComFieldList];
-    bad_utf8_fl.extend_from_slice(b"tbl_\xff\xfe\0");
-    send_pkt(&mut cli, 0, &bad_utf8_fl).await;
+    let mut raw_fl = vec![mysql::ComFieldList];
+    raw_fl.extend_from_slice(b"tbl_\xe9\x80\0");
+    send_pkt(&mut cli, 0, &raw_fl).await;
     let (_, err_fl) = recv_pkt(&mut cli).await;
-    assert_eq!(parse_err_code(&err_fl), errno::ErrUnknown);
+    // Table does not exist -> 1146 with per-byte U+FFFD replacement (not upfront 1105 / 1300).
+    assert_eq!(parse_err_code(&err_fl), errno::ErrNoSuchTable);
+    assert!(
+        String::from_utf8_lossy(&err_fl).contains("tbl_\u{FFFD}\u{FFFD}"),
+        "COM_FIELD_LIST must apply per-byte U+FFFD replacement, got: {:?}",
+        String::from_utf8_lossy(&err_fl)
+    );
 
-    // 2. Under gbk: valid GBK decodes cleanly, while invalid GBK sequences fail with 1300
-    //    (ErrInvalidCharacterString) instead of falling back to raw bytes or U+FFFD.
+    // 2. Under gbk (client=gbk, connection=gbk, strict mode):
+    //    - Valid GBK including trail byte 0x5c (`\x81\` = '乗') decodes cleanly.
+    //    - Invalid GBK in string literals fails with 1300 in strict mode.
+    //    - Syntax error before invalid GBK returns 1064 (lazy t.invalid ordering).
+    //    - Non-strict mode turns invalid GBK string literal into warning 1300 + '?' replacement.
+    //    - COM_INIT_DB & COM_FIELD_LIST never fail with 1300.
     send_pkt(&mut cli, 0, b"\x03SET character_set_client = 'gbk'").await;
+    let (_, ok) = recv_pkt(&mut cli).await;
+    assert_eq!(ok[0], mysql::OKHeader);
+    send_pkt(&mut cli, 0, b"\x03SET character_set_connection = 'gbk'").await;
     let (_, ok) = recv_pkt(&mut cli).await;
     assert_eq!(ok[0], mysql::OKHeader);
 
@@ -1812,10 +1899,15 @@ async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_r
     let (_, row) = recv_pkt(&mut cli).await;
     let _ = recv_pkt(&mut cli).await;
     assert_eq!(&row[1..], "中文".as_bytes());
-    assert_eq!(
-        driver.seen_queries.lock().last().map(String::as_str),
-        Some("SELECT '中文'")
-    );
+
+    let mut gbk_trail_backslash = vec![mysql::ComQuery];
+    gbk_trail_backslash.extend_from_slice(b"SELECT '\x81\\'");
+    send_pkt(&mut cli, 0, &gbk_trail_backslash).await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    let (_, trail_row) = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    assert_eq!(&trail_row[1..], "乗".as_bytes());
 
     let seen_before = driver.seen_queries.lock().len();
     for bad_bytes in [
@@ -1830,32 +1922,49 @@ async fn strict_text_decode_rejects_invalid_utf8_and_invalid_gbk_without_lossy_r
         assert_eq!(
             parse_err_code(&err_gbk),
             mysql::ErrInvalidCharacterString,
-            "invalid GBK {bad_bytes:?} must return 1300"
+            "strict GBK {bad_bytes:?} must return 1300"
         );
     }
-    assert_eq!(
-        driver.seen_queries.lock().len(),
-        seen_before,
-        "invalid GBK queries must never fall back or reach parse/execute"
-    );
+    assert_eq!(driver.seen_queries.lock().len(), seen_before);
 
+    // Syntax error before invalid GBK -> 1064 (lazy t.invalid ordering).
+    let mut syntax_before_bad_gbk = vec![mysql::ComQuery];
+    syntax_before_bad_gbk.extend_from_slice(b"SELECT FROM '\x80a'");
+    send_pkt(&mut cli, 0, &syntax_before_bad_gbk).await;
+    let (_, err_syntax) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_syntax), errno::ErrParse);
+
+    // COM_INIT_DB under GBK with invalid byte -> convert2_system warns 1300, never errors 1300.
     let mut bad_gbk_init_db = vec![mysql::ComInitDB];
     bad_gbk_init_db.extend_from_slice(b"db_\xff");
     send_pkt(&mut cli, 0, &bad_gbk_init_db).await;
-    let (_, err_gbk_db) = recv_pkt(&mut cli).await;
-    assert_eq!(
-        parse_err_code(&err_gbk_db),
-        mysql::ErrInvalidCharacterString
-    );
+    let (_, ok_gbk_db) = recv_pkt(&mut cli).await;
+    assert_eq!(ok_gbk_db[0], mysql::OKHeader);
 
+    // COM_FIELD_LIST under GBK with invalid byte -> no 1300, looks up with U+FFFD -> 1146.
     let mut bad_gbk_fl = vec![mysql::ComFieldList];
     bad_gbk_fl.extend_from_slice(b"tbl_\xff\0");
     send_pkt(&mut cli, 0, &bad_gbk_fl).await;
     let (_, err_gbk_fl) = recv_pkt(&mut cli).await;
-    assert_eq!(
-        parse_err_code(&err_gbk_fl),
-        mysql::ErrInvalidCharacterString
-    );
+    assert_eq!(parse_err_code(&err_gbk_fl), errno::ErrNoSuchTable);
+
+    // Non-strict mode under GBK -> invalid GBK succeeds with '?' replacement and warning 1300.
+    send_pkt(&mut cli, 0, b"\x03SET sql_mode = ''").await;
+    let (_, ok_ns) = recv_pkt(&mut cli).await;
+    assert_eq!(ok_ns[0], mysql::OKHeader);
+
+    let mut bad_gbk_ns = vec![mysql::ComQuery];
+    bad_gbk_ns.extend_from_slice(b"SELECT '\xff\xfe'");
+    send_pkt(&mut cli, 0, &bad_gbk_ns).await;
+    let _ = recv_pkt(&mut cli).await;
+    let _ = recv_pkt(&mut cli).await;
+    let (_, ns_row) = recv_pkt(&mut cli).await;
+    let (_, ns_ok) = recv_pkt(&mut cli).await;
+    // GBK `Peek` consumes the 2-byte high-bit sequence `[0xff, 0xfe]` as one replacement `?`.
+    assert_eq!(&ns_row[1..], b"?");
+    // Warning count in OK/EOF packet is > 0 (warning 1300 attached).
+    let warn_count = u16::from_le_bytes([ns_ok[ns_ok.len() - 2], ns_ok[ns_ok.len() - 1]]);
+    assert!(warn_count >= 1, "expected 1300 warning, got ok={ns_ok:?}");
 
     send_pkt(&mut cli, 0, &[mysql::ComQuit]).await;
     task.await.unwrap();
@@ -2109,16 +2218,17 @@ async fn com_stmt_opcodes_dispatch_and_unknown_opcode_returns_1105() {
         );
     }
 
-    // COM_STMT_PREPARE rejects invalid UTF-8 strictly, matching COM_QUERY (#582).
-    let mut bad_prep = vec![mysql::ComStmtPrepare];
-    bad_prep.extend_from_slice(b"SELECT '\xff'");
-    send_pkt(&mut cli, 0, &bad_prep).await;
-    let (_, err_utf8) = recv_pkt(&mut cli).await;
-    assert_eq!(parse_err_code(&err_utf8), errno::ErrUnknown);
+    // COM_STMT_PREPARE passes raw bytes directly to `QueryCtx::prepare_bytes` without upfront
+    // 1105 whole-payload UTF-8 rejection (#582); `CmdTestCtx` reports unsupported prepare.
+    let mut raw_prep = vec![mysql::ComStmtPrepare];
+    raw_prep.extend_from_slice(b"SELECT '\xff'");
+    send_pkt(&mut cli, 0, &raw_prep).await;
+    let (_, err_prep) = recv_pkt(&mut cli).await;
+    assert_eq!(parse_err_code(&err_prep), errno::ErrUnknown);
     assert!(
-        String::from_utf8_lossy(&err_utf8).contains("invalid UTF-8 in SQL text"),
-        "COM_STMT_PREPARE invalid UTF-8 error: {:?}",
-        String::from_utf8_lossy(&err_utf8)
+        String::from_utf8_lossy(&err_prep).contains("prepared statements not supported"),
+        "COM_STMT_PREPARE raw bytes must reach prepare_bytes directly: {:?}",
+        String::from_utf8_lossy(&err_prep)
     );
 
     // Opcode that Go itself rejects with ErrUnknown ("command %d not supported now").

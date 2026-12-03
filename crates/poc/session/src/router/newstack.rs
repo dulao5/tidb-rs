@@ -806,6 +806,18 @@ impl NewStack for NewSession {
         Box::pin(async move { self.ctx.execute_stmt_with_source(stmt, source_sql).await })
     }
 
+    fn execute_streaming_with_source_bytes<'a>(
+        &'a mut self,
+        stmt: QueryStmt,
+        source_bytes: &'a [u8],
+    ) -> BoxFut<'a, Result<Option<ResultSet>, Error>> {
+        Box::pin(async move {
+            self.ctx
+                .execute_stmt_with_source_bytes(stmt, source_bytes)
+                .await
+        })
+    }
+
     fn execute<'a>(
         &'a mut self,
         stmt: ast::Stmt,
@@ -819,11 +831,17 @@ impl NewStack for NewSession {
     }
 
     fn prepare<'a>(&'a mut self, sql: &'a str) -> BoxFut<'a, Result<NewPrepared, Error>> {
+        self.prepare_bytes(sql.as_bytes())
+    }
+
+    fn prepare_bytes<'a>(&'a mut self, sql: &'a [u8]) -> BoxFut<'a, Result<NewPrepared, Error>> {
         Box::pin(async move {
             let _clear = ClearGuards(Arc::clone(&self.ts_guards));
             // Go `TiDBContext.Prepare`: the statement, then its columns (ConvertColumnInfo).
-            let info = self.ctx.session_mut().prepare_stmt(sql).await?;
+            let info = self.ctx.session_mut().prepare_stmt_bytes(sql).await?;
             let columns: Vec<Info> = info.fields.iter().map(convert_column_info).collect();
+            let raw_col_names: Vec<Option<Vec<u8>>> =
+                columns.iter().map(|c| c.raw_name.clone()).collect();
             // Go `writePrepare`: the definitions are dumped with the connection's current
             // result encoder (the default one before the first result set).
             let mut column_packets = Vec::with_capacity(columns.len());
@@ -839,6 +857,7 @@ impl NewStack for NewSession {
                     columns: columns.into_iter().map(column_def).collect(),
                     column_packets,
                 },
+                raw_col_names,
             })
         })
     }

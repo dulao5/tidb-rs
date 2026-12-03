@@ -28,7 +28,7 @@ use tidb_base::dbterror::plannererrors::ErrStmtNotFound;
 use tidb_executor::adapter::ExecStmt;
 use tidb_executor::compiler::Compiler;
 use tidb_executor::glue::{Plan, SessionContext};
-use tidb_executor::prepared::new_prepare_exec;
+use tidb_executor::prepared::new_prepare_exec_bytes;
 use tidb_executor::select::reset_context_of_stmt;
 use tidb_expression::param::BinaryParam;
 use tidb_expression::util::exec_binary_param;
@@ -2351,6 +2351,7 @@ impl Session {
                 column_type: col.info.field_type.clone(),
                 column_name: col.info.name.clone(),
                 column_as_name: col.info.name.clone(),
+                raw_col_name: None,
                 empty_org_name: false,
                 table_name: table_meta.name.clone(),
                 table_as_name: t_name.clone(),
@@ -2558,10 +2559,30 @@ impl Session {
         text: &str,
         span_sql: &str,
     ) -> Result<Option<ExecStmtResult>, Error> {
+        self.execute_stmt_with_raw_span(
+            stmt_node,
+            text,
+            span_sql.as_bytes(),
+            tidb_parser::gocharset::encoding::Encoding::UTF8,
+        )
+        .await
+    }
+
+    /// Executes `stmt_node` like [`Self::execute_stmt_with_span_sql`], resolving AST `Span`
+    /// offsets against the original wire bytes `raw_span_bytes` decoded with parse-time
+    /// `client_enc` (`#582`).
+    // go-part: session.ExecuteStmt
+    pub async fn execute_stmt_with_raw_span(
+        &mut self,
+        stmt_node: ast::Stmt,
+        text: &str,
+        raw_span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
+    ) -> Result<Option<ExecStmtResult>, Error> {
         self.core.sctx.external_read.begin_stmt();
         self.core.sctx.last_executed_plan = None;
         let res = self
-            .execute_stmt_with_span_sql_inner(stmt_node, text, span_sql)
+            .execute_stmt_with_raw_span_inner(stmt_node, text, raw_span_bytes, client_enc)
             .await;
         if self.core.sctx.external_read.last_report.is_none() {
             self.core.finalize_external_read_report(res.as_ref().err());
@@ -2570,11 +2591,12 @@ impl Session {
     }
 
     // go-part: session.ExecuteStmt
-    async fn execute_stmt_with_span_sql_inner(
+    async fn execute_stmt_with_raw_span_inner(
         &mut self,
         mut stmt_node: ast::Stmt,
         text: &str,
-        span_sql: &str,
+        raw_span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<Option<ExecStmtResult>, Error> {
         if let Some(dom) = &self.core.sctx.domain {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
@@ -2643,7 +2665,10 @@ impl Session {
             .core
             .set_process_info(text, SystemTime::now(), cmd_byte, 0);
         guard.se.core.sctx.txn.on_stmt_start(&digest);
-        let res = guard.se.execute_stmt_started(stmt_node, span_sql).await;
+        let res = guard
+            .se
+            .execute_stmt_started(stmt_node, raw_span_bytes, client_enc)
+            .await;
         if guard.se.core.sctx.external_read.last_report.is_none() {
             guard
                 .se
@@ -2700,7 +2725,8 @@ impl Session {
     async fn execute_stmt_started(
         &mut self,
         stmt_node: ast::Stmt,
-        span_sql: &str,
+        raw_span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
     ) -> Result<Option<ExecStmtResult>, Error> {
         self.core.on_txn_manager_stmt_start_or_retry(&stmt_node)?;
 
@@ -2757,8 +2783,13 @@ impl Session {
                 if self.core.sctx.external_read.used_cached_snapshot_schema {
                     self.core.sctx.vars.state.snapshot_infoschema = true;
                 }
-                let r =
-                    compiler.compile_retryable_with_span(&mut self.core, cur_stmt, &text, span_sql);
+                let r = compiler.compile_retryable_with_raw_span(
+                    &mut self.core,
+                    cur_stmt,
+                    &text,
+                    raw_span_bytes,
+                    client_enc,
+                );
                 self.core.sctx.vars.state.snapshot_infoschema = prev_snapshot_is;
                 r
             };
@@ -2981,6 +3012,13 @@ impl Session {
     /// it (D13.1 spec §3).
     // glue: unnamed binary-protocol wrapper around prepare_stmt_inner
     pub async fn prepare_stmt(&mut self, sql: &str) -> Result<PreparedStmtInfo, Error> {
+        self.prepare_stmt_inner("", sql.as_bytes()).await
+    }
+
+    /// Raw-bytes entry point for `COM_STMT_PREPARE` (`#582`): pre-warms referenced tables and
+    /// executes `PrepareExec` directly on wire bytes with full `GetParseParams()`.
+    // glue: unnamed raw-bytes binary-protocol wrapper around prepare_stmt_inner
+    pub async fn prepare_stmt_bytes(&mut self, sql: &[u8]) -> Result<PreparedStmtInfo, Error> {
         self.prepare_stmt_inner("", sql).await
     }
 
@@ -2992,14 +3030,14 @@ impl Session {
         name: &str,
         sql: &str,
     ) -> Result<PreparedStmtInfo, Error> {
-        self.prepare_stmt_inner(name, sql).await
+        self.prepare_stmt_inner(name, sql.as_bytes()).await
     }
 
     // go: session.PrepareStmt L2 (StmtCtx.DetachMemDiskTracker: no session memory tracker, A1; the prepare dedup cache is the plan-cache exception A3)
     async fn prepare_stmt_inner(
         &mut self,
         name: &str,
-        sql: &str,
+        sql: &[u8],
     ) -> Result<PreparedStmtInfo, Error> {
         if let Some(dom) = &self.core.sctx.domain {
             tidb_sessionctx::context::DomainAccessor::check_admission(dom.as_ref())?;
@@ -3031,7 +3069,7 @@ impl Session {
             let vars = &mut core.sctx.vars;
             let (charset, collation) = vars.get_charset_info();
             dedup_key = prepare_dedup_cache_key(
-                sql.as_bytes(),
+                sql,
                 &charset,
                 &collation,
                 &vars.current_db,
@@ -3053,19 +3091,20 @@ impl Session {
 
         // The planner's table lookups do not read TiKV (D06.3 spec §11.2): load the
         // statement's tables into the InfoSchema's table cache first. The prepare executor
-        // parses the text again (Go parses it once, inside the executor).
-        let parse_opts = tidb_parser::ParseOptions {
-            window_functions: core.sctx.vars.enable_window_function,
-            sql_mode: tidb_base::mysql::SQLMode(core.sctx.vars.sql_mode),
-            ..tidb_parser::ParseOptions::default()
-        };
-        let load =
-            tidb_parser::parse(sql, &parse_opts)
-                .ok()
-                .and_then(|out| match out.stmts.as_slice() {
-                    [stmt] => Some(load_stmt_tables(&core.sctx, stmt)),
-                    _ => None,
-                });
+        // parses the raw bytes again (Go parses once, inside the executor).
+        //
+        // Binary `COM_STMT_PREPARE` (`name.is_empty()`) carries raw client bytes and runs
+        // `ResetContextOfStmt` (`need_reset = true`); named text `PREPARE` (e.g. `SET
+        // SESSION_STATES`) carries already-decoded UTF-8 SQL (`need_reset = false`,
+        // matching Go `pkg/executor/prepared.go:97-105`).
+        let need_reset = name.is_empty();
+        let parse_opts = core.sctx.vars.parse_options(need_reset);
+        let load = tidb_parser::parse_bytes(sql, &parse_opts)
+            .ok()
+            .and_then(|out| match out.stmts.as_slice() {
+                [stmt] => Some(load_stmt_tables(&core.sctx, stmt)),
+                _ => None,
+            });
         if let Some(load) = load {
             load.await?;
         }
@@ -3075,9 +3114,9 @@ impl Session {
         let mut retries = 0usize;
         let (prepare_exec, res) = loop {
             let mut prepare_exec = if name.is_empty() {
-                new_prepare_exec(sql)
+                new_prepare_exec_bytes(sql.to_vec(), true)
             } else {
-                new_prepare_exec(sql).with_name(name)
+                new_prepare_exec_bytes(sql.to_vec(), false).with_name(name)
             };
             let res = prepare_exec.next(core);
             let Err(err) = res else {

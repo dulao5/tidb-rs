@@ -307,10 +307,7 @@ impl QueryCtx for TestQueryCtx {
         let stmts = out
             .stmts
             .into_iter()
-            .map(|n| QueryStmt {
-                node: Box::new(n),
-                raw_sql: sql.to_owned(),
-            })
+            .map(|n| QueryStmt::from_utf8(Box::new(n), sql.to_owned()))
             .collect();
         Ok((stmts, Vec::new()))
     }

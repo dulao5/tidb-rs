@@ -1329,6 +1329,7 @@ async fn client_conn_write_result_set_midstream_err_transitions_digest_sink_to_e
             table: "t".to_owned(),
             org_table: "t".to_owned(),
             name: "id".to_owned(),
+            raw_name: None,
             org_name: "id".to_owned(),
             column_length: 20,
             charset: 63,

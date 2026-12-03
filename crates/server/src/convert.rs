@@ -17,6 +17,7 @@ pub fn convert_column_info(fld: &ResultField) -> Info {
     let col = &fld.column_type;
     let mut ci = Info {
         name: fld.column_as_name.o.clone(),
+        raw_name: fld.raw_col_name.clone(),
         org_name: fld.column_name.o.clone(),
         table: fld.table_as_name.o.clone(),
         schema: fld.db_name.o.clone(),

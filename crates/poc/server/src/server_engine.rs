@@ -1073,12 +1073,28 @@ mod tests {
         let (_seq, ok) = read_pkt(&mut c).await;
         assert_eq!(ok[0], mysql::OKHeader);
 
-        // 1. Strict SQL text decoding rejects invalid UTF-8 in COM_STMT_PREPARE (matching COM_QUERY).
+        // 1. Raw bytes in COM_STMT_PREPARE reach tidb-parser directly (#582): invalid SQL bytes
+        //    yield MySQL syntax error 1064 (preserving raw bytes in `near`) rather than 1105;
+        //    empty and multi-statement payloads yield 8115 (ErrPrepareMulti, prepared.go:121-123).
         let mut bad_prep = vec![mysql::ComStmtPrepare];
         bad_prep.extend_from_slice(&[0xff, 0xfe]);
         write_pkt(&mut c, 0, &bad_prep).await;
         let (_, bad_err) = read_pkt(&mut c).await;
-        assert_eq!(parse_err_code(&bad_err), 1105);
+        assert_eq!(parse_err_code(&bad_err), 1064);
+        assert!(
+            bad_err.windows(2).any(|w| w == [0xff, 0xfe]),
+            "1064 error must preserve raw bytes in near text: {bad_err:?}"
+        );
+
+        write_pkt(&mut c, 0, &[mysql::ComStmtPrepare]).await;
+        let (_, empty_prep_err) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&empty_prep_err), 8115);
+
+        let mut multi_prep = vec![mysql::ComStmtPrepare];
+        multi_prep.extend_from_slice(b"SELECT 1; SELECT 2");
+        write_pkt(&mut c, 0, &multi_prep).await;
+        let (_, multi_prep_err) = read_pkt(&mut c).await;
+        assert_eq!(parse_err_code(&multi_prep_err), 8115);
 
         // 2. COM_STMT_PREPARE ("SELECT ? + 1") -> COM_STMT_PREPARE_OK + param meta + col meta.
         let mut prep_add = vec![mysql::ComStmtPrepare];
@@ -1347,7 +1363,7 @@ mod tests {
         async fn execute_stmt_with_source_inner(
             &mut self,
             stmt: tidb_server::driver::QueryStmt,
-            source_sql: Option<&str>,
+            source_bytes: Option<&[u8]>,
         ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
             let sql_lower = stmt.raw_sql.trim().to_ascii_lowercase();
             if sql_lower == "begin" {
@@ -1364,8 +1380,8 @@ mod tests {
                     .set_status_flag(mysql::ServerStatusInTrans, false);
                 return Ok(None);
             }
-            let rs = match source_sql {
-                Some(src) => self.0.execute_stmt_with_source(stmt, src).await?,
+            let rs = match source_bytes {
+                Some(src) => self.0.execute_stmt_with_source_bytes(stmt, src).await?,
                 None => self.0.execute_stmt(stmt).await?,
             };
             Ok(rs.map(|r| Box::new(r) as Box<dyn tidb_server::driver::ResultSet>))
@@ -1513,6 +1529,18 @@ mod tests {
         > {
             self.0.parse(sql)
         }
+        fn parse_bytes(
+            &mut self,
+            sql: &[u8],
+        ) -> Result<
+            (
+                Vec<tidb_server::driver::QueryStmt>,
+                Vec<tidb_base::contextutil::SQLWarn>,
+            ),
+            tidb_base::Error,
+        > {
+            self.0.parse_bytes(sql)
+        }
         async fn execute_stmt(
             &mut self,
             stmt: tidb_server::driver::QueryStmt,
@@ -1524,7 +1552,15 @@ mod tests {
             stmt: tidb_server::driver::QueryStmt,
             source_sql: &str,
         ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
-            self.execute_stmt_with_source_inner(stmt, Some(source_sql))
+            self.execute_stmt_with_source_inner(stmt, Some(source_sql.as_bytes()))
+                .await
+        }
+        async fn execute_stmt_with_source_bytes(
+            &mut self,
+            stmt: tidb_server::driver::QueryStmt,
+            source_bytes: &[u8],
+        ) -> Result<Option<Box<dyn tidb_server::driver::ResultSet>>, tidb_base::Error> {
+            self.execute_stmt_with_source_inner(stmt, Some(source_bytes))
                 .await
         }
         fn close(&mut self) -> Result<(), tidb_base::Error> {

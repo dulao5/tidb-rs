@@ -250,10 +250,7 @@ impl QueryCtx for PrivTestCtx {
         let stmts = parsed
             .stmts
             .drain(..)
-            .map(|node| QueryStmt {
-                raw_sql: sql.to_owned(),
-                node: Box::new(node),
-            })
+            .map(|node| QueryStmt::from_utf8(Box::new(node), sql.to_owned()))
             .collect();
         Ok((stmts, Vec::new()))
     }

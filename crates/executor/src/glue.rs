@@ -194,6 +194,9 @@ pub struct ResultField {
     /// `Column.FieldType`.
     pub column_type: FieldType,
     pub column_as_name: CIStr,
+    /// Optional raw (possibly non-UTF-8) column header bytes preserved for wire metadata
+    /// (`#582`), propagated from `FieldName.raw_col_name` into `column::Info.raw_name`.
+    pub raw_col_name: Option<Vec<u8>>,
     /// EmptyOrgName indicates whether this field has an empty org_name. A field has an empty
     /// org name, if it's an expression. It's not sure whether it's safe to use empty string
     /// in `.Column.Name`, so a new field is added to indicate whether it's empty.

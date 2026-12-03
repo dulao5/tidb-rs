@@ -839,7 +839,10 @@ fn set_charset(
 /// The charsets the prototype converts results to (`SET NAMES`, `SET CHARACTER SET`): any
 /// other charset Go knows is not supported.
 fn prototype_charset(cs: &str) -> bool {
-    matches!(cs, "utf8mb4" | "utf8" | "binary" | "latin1" | "ascii")
+    matches!(
+        cs,
+        "utf8mb4" | "utf8" | "binary" | "latin1" | "ascii" | "gbk"
+    )
 }
 
 /// Session variables the prototype accepts in a session `SET` and keeps in its session
@@ -2538,25 +2541,26 @@ impl Session {
         r
     }
 
-    /// Executes an already-parsed single SQL statement in `--new-stack=off` mode without calling
-    /// `tidb_parser::parse` a second time. `span_sql` is the full query text passed to
-    /// `tidb_parser::parse` so AST `Span` offsets remain valid for multi-statements and
-    /// trimmed leading whitespace.
-    pub(crate) async fn query_parsed(
+    /// Executes an already-parsed single SQL statement in `--new-stack=off` mode using raw wire
+    /// `span_bytes` and parse-time `client_enc` so AST `Span` offsets stay exact for GBK/latin1
+    /// and multi-statement payloads (`#582`).
+    pub(crate) async fn query_parsed_bytes(
         &mut self,
         stmt: &tidb_parser::ast::Stmt,
         sql: &str,
-        span_sql: &str,
+        span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
         parse_dur: Duration,
     ) -> Result<Response, SqlError> {
         router::trace::record(self.state.connection_id, "poc", "new_stack_off");
         let r = self
             .state
-            .query_parsed_inner(stmt, sql, span_sql, parse_dur)
+            .query_parsed_inner_bytes(stmt, sql, span_bytes, client_enc, parse_dur)
             .await;
         self.state.prev_stmt = match &r {
             Err(e)
-                if self.state.stmt.stmt_type.is_none() && matches!(e.code, 1064 | 1115 | 1273) =>
+                if self.state.stmt.stmt_type.is_none()
+                    && matches!(e.code, 1064 | 1115 | 1273 | 1300) =>
             {
                 router::LastStmtInfo::from_parse_error(&self.state.prev_stmt, true)
             }
@@ -2571,6 +2575,26 @@ impl Session {
         self.state.stmt.failed = r.is_err();
         r
     }
+
+    /// Raw-bytes entry point for `COM_STMT_PREPARE`, returning `(PreparedInfo, raw_col_names)`
+    /// so non-UTF-8 column headers propagate into `tidb_server::column::Info.raw_name` without
+    /// modifying frozen `tidb_mysql_protocol::ColumnDef` (`#582`).
+    pub(crate) async fn prepare_bytes(
+        &mut self,
+        stmt_id: u32,
+        sql: &[u8],
+    ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
+        self.state.stmt.stmt_type = None;
+        self.state.stmt.show_warnings = false;
+        match RouterGuard::take(&mut self.router) {
+            None => self
+                .state
+                .prepare_inner_bytes(stmt_id, sql)
+                .await
+                .map(|info| (info, Vec::new())),
+            Some(mut router) => router.prepare_bytes(&mut self.state, stmt_id, sql).await,
+        }
+    }
 }
 
 impl SessionHandler for Session {
@@ -2582,7 +2606,7 @@ impl SessionHandler for Session {
                 self.state.prev_stmt = match &r {
                     Err(e)
                         if self.state.stmt.stmt_type.is_none()
-                            && matches!(e.code, 1064 | 1115 | 1273) =>
+                            && matches!(e.code, 1064 | 1115 | 1273 | 1300) =>
                     {
                         router::LastStmtInfo::from_parse_error(&self.state.prev_stmt, true)
                     }
@@ -2877,13 +2901,9 @@ impl PocState {
     }
 
     fn parse_options(&mut self) -> Result<tidb_parser::ParseOptions, SqlError> {
-        let vars = self.default_vars()?;
-        Ok(tidb_parser::ParseOptions {
-            window_functions: vars.enable_window_function,
-            sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
-            ..tidb_parser::ParseOptions::default()
-        })
+        Ok(self.default_vars_mut()?.parse_options(true))
     }
+
     async fn query_inner(&mut self, sql: &str) -> Result<Response, SqlError> {
         self.timer.begin();
         self.mdl = None;
@@ -2891,10 +2911,11 @@ impl PocState {
         self.stmt.show_warnings = false;
         self.check_admission().map_err(|e| router::sql_error(&e))?;
         let opts = self.parse_options()?;
+        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let start = Instant::now();
-        let stmt = match tidb_sql::ir::parse_one_with(sql, &opts) {
+        let stmt = match tidb_sql::ir::parse_one_with_bytes(sql.as_bytes(), &opts) {
             Ok(s) => s,
-            Err(e) if e.code == tidb_base::errno::ErrParse => {
+            Err(e) if matches!(e.code, 1064 | 1115 | 1273 | 1300) => {
                 // Go fails before `ResetContextOfStmt`: the warnings stay.
                 return Err(router::log_and_wrap_parse_error(
                     self.connection_id,
@@ -2911,14 +2932,16 @@ impl PocState {
         };
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);
-        self.lower_and_run_parsed(&stmt, sql, sql, parse).await
+        self.lower_and_run_parsed_bytes(&stmt, sql, sql.as_bytes(), client_enc, parse)
+            .await
     }
 
-    async fn query_parsed_inner(
+    async fn query_parsed_inner_bytes(
         &mut self,
         stmt: &tidb_parser::ast::Stmt,
         sql: &str,
-        span_sql: &str,
+        span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
         parse: Duration,
     ) -> Result<Response, SqlError> {
         self.timer.begin();
@@ -2926,25 +2949,27 @@ impl PocState {
         self.stmt.stmt_type = None;
         self.stmt.show_warnings = false;
         self.check_admission().map_err(|e| router::sql_error(&e))?;
-        self.lower_and_run_parsed(stmt, sql, span_sql, parse).await
+        self.lower_and_run_parsed_bytes(stmt, sql, span_bytes, client_enc, parse)
+            .await
     }
 
-    async fn lower_and_run_parsed(
+    async fn lower_and_run_parsed_bytes(
         &mut self,
         stmt: &tidb_parser::ast::Stmt,
         sql: &str,
-        span_sql: &str,
+        span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
         parse: Duration,
     ) -> Result<Response, SqlError> {
         // A write in a read-only transaction (D05.4 spec §6.2), or a statement the prototype
         // does not lower: Go would have started it.
-        let lowered = match self
-            .txn_write_error(stmt)
-            .map_or_else(|| tidb_sql::ir::lower_statement(stmt, span_sql), Err)
-        {
+        let lowered = match self.txn_write_error(stmt).map_or_else(
+            || tidb_sql::ir::lower_statement_bytes(stmt, span_bytes, client_enc),
+            Err,
+        ) {
             Ok(l) => l,
             Err(e) => {
-                if matches!(e.code, 1064 | 1115 | 1273) {
+                if matches!(e.code, 1064 | 1115 | 1273 | 1300) {
                     // Go fails before `ResetContextOfStmt`: the warnings stay and the parse error
                     // is appended to the previous statement context.
                     let wrapped = router::log_and_wrap_parse_error(
@@ -2996,17 +3021,26 @@ impl PocState {
     /// prepare-time plan-cache decision with Go's default variables and no InfoSchema
     /// ([`plan_cache`], #512).
     async fn prepare_inner(&mut self, stmt_id: u32, sql: &str) -> Result<PreparedInfo, SqlError> {
+        self.prepare_inner_bytes(stmt_id, sql.as_bytes()).await
+    }
+
+    async fn prepare_inner_bytes(
+        &mut self,
+        stmt_id: u32,
+        sql: &[u8],
+    ) -> Result<PreparedInfo, SqlError> {
         self.check_admission().map_err(|e| router::sql_error(&e))?;
         // A parse error comes before Go's `ResetContextOfStmt` (`PrepareExec.Next`): the
         // warnings stay.
         let opts = self.parse_options()?;
-        let stmt = tidb_sql::ir::parse_one_with(sql, &opts)?;
+        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
+        let stmt = parse_prepare_bytes(sql, &opts)?;
         // A write in a read-only transaction (D05.4 spec §6.2): the prototype cannot prepare
         // a write, so its 1792 comes at PREPARE (Go's at EXECUTE; spec §6.5).
-        let lowered = match self
-            .txn_write_error(&stmt)
-            .map_or_else(|| tidb_sql::ir::lower_statement(&stmt, sql), Err)
-        {
+        let lowered = match self.txn_write_error(&stmt).map_or_else(
+            || tidb_sql::ir::lower_statement_bytes(&stmt, sql, client_enc),
+            Err,
+        ) {
             Ok(l) => l,
             Err(e) => {
                 self.warnings.clear();
@@ -3757,6 +3791,27 @@ async fn tidb_table_rows(kv: &KvClient, schema: &SchemaCache) -> Result<Vec<Vec<
         poc_executor::execute(&plan, &mut snapshot, &cx).await
     })
     .await
+}
+
+/// Parses a `COM_STMT_PREPARE` raw-byte payload matching Go `pkg/executor/prepared.go:121-123`:
+/// empty (`0`) and multi-statement (`> 1`) payloads return `8115 (HY000): Can not prepare
+/// multiple statements` (`ErrPrepareMulti`), preserving raw-byte `1064`/`1300` parse errors.
+pub(crate) fn parse_prepare_bytes(
+    sql: &[u8],
+    opts: &tidb_parser::ParseOptions,
+) -> Result<tidb_parser::ast::Stmt, SqlError> {
+    let out = tidb_parser::parse_bytes(sql, opts).map_err(|e| {
+        let (code, msg) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
+        SqlError::new(code, tidb_parser::go_utf8_replace_per_byte(&msg))
+            .with_source_err(tidb_parser::format_parse_error_bytes(sql, &e))
+    })?;
+    let mut stmts = out.stmts;
+    if stmts.len() != 1 {
+        return Err(router::sql_error(
+            &tidb_base::dbterror::exeerrors::ErrPrepareMulti,
+        ));
+    }
+    Ok(stmts.remove(0))
 }
 
 #[cfg(test)]

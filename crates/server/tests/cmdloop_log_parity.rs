@@ -225,10 +225,7 @@ impl QueryCtx for LogParityCtx {
             .next()
             .unwrap();
         Ok((
-            vec![QueryStmt {
-                node: Box::new(dummy),
-                raw_sql: sql.to_owned(),
-            }],
+            vec![QueryStmt::from_utf8(Box::new(dummy), sql.to_owned())],
             Vec::new(),
         ))
     }

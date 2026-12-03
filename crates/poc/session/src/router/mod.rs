@@ -174,6 +174,9 @@ pub struct NewPrepared {
     pub stmt_id: u32,
     /// Parameter count and column definitions.
     pub info: PreparedInfo,
+    /// Side-channel raw (possibly non-UTF-8) column header bytes (`#582`) carried alongside
+    /// frozen `tidb_mysql_protocol::ColumnDef` for `tidb_server::column::Info.raw_name`.
+    pub raw_col_names: Vec<Option<Vec<u8>>>,
 }
 
 /// The ported stack as the router sees it: the new session plus the glue that turns its
@@ -235,6 +238,17 @@ pub trait NewStack: Send {
     ) -> BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>> {
         self.execute_streaming(stmt)
     }
+    /// Streaming `COM_QUERY` passing raw full-query wire bytes for AST `Span` resolution (`#582`).
+    fn execute_streaming_with_source_bytes<'a>(
+        &'a mut self,
+        stmt: tidb_server::driver::QueryStmt,
+        source_bytes: &'a [u8],
+    ) -> BoxFut<'a, Result<Option<tidb_server::resultset::ResultSet>, Error>> {
+        match std::str::from_utf8(source_bytes) {
+            Ok(s) => self.execute_streaming_with_source(stmt, s),
+            Err(_) => self.execute_streaming(stmt),
+        }
+    }
     /// Active autocommit `StartTsGuard` list for streaming execution cleanup on Drop.
     fn ts_guards(
         &self,
@@ -248,6 +262,16 @@ pub trait NewStack: Send {
     }
     /// `COM_STMT_PREPARE` of `sql` (Go's `PrepareStmt` parses the text itself).
     fn prepare<'a>(&'a mut self, sql: &'a str) -> BoxFut<'a, Result<NewPrepared, Error>>;
+    /// Raw-bytes `COM_STMT_PREPARE` (`#582`).
+    fn prepare_bytes<'a>(&'a mut self, sql: &'a [u8]) -> BoxFut<'a, Result<NewPrepared, Error>> {
+        match std::str::from_utf8(sql) {
+            Ok(s) => self.prepare(s),
+            Err(_) => {
+                let decoded = tidb_parser::go_utf8_replace_per_byte(sql);
+                Box::pin(async move { self.prepare(&decoded).await })
+            }
+        }
+    }
     /// `COM_STMT_EXECUTE` of statement `stmt_id` (the new session's id). `raw` is the
     /// packet's parameter section, which the new stack decodes itself (Go's
     /// `parseBinaryParams`); `params` is the protocol layer's decoding of it.
@@ -481,8 +505,8 @@ fn fallback_after_open(before: u64, after: u64) -> bool {
 enum NewOp<'a> {
     /// `COM_QUERY` (buffered): the statement (handed over, D05.3 spec §9.2) and its text.
     Query(ast::Stmt, &'a str),
-    /// `COM_QUERY` (streaming `tidb-server` path), paired with the full query text for spans.
-    QueryStreaming(tidb_server::driver::QueryStmt, &'a str),
+    /// `COM_QUERY` (streaming `tidb-server` path), paired with the full query raw bytes for spans.
+    QueryStreaming(tidb_server::driver::QueryStmt, &'a [u8]),
     /// `COM_STMT_EXECUTE` of the new session's statement (buffered).
     Execute(u32, &'a [Param], &'a RawParams),
     /// `COM_STMT_EXECUTE` of the new session's statement (streaming `tidb-server` path).
@@ -910,14 +934,9 @@ impl Router {
         None
     }
 
-    /// Parser options for the active session (`sql_mode` and parser config).
+    /// Parser options for the active session (`sql_mode`, parser config, and `GetParseParams()`).
     fn parse_options(&self) -> tidb_parser::ParseOptions {
-        let vars = self.new.session().vars();
-        tidb_parser::ParseOptions {
-            window_functions: vars.enable_window_function,
-            sql_mode: tidb_base::mysql::SQLMode(vars.sql_mode),
-            ..tidb_parser::ParseOptions::default()
-        }
+        self.new.session().vars().parse_options(true)
     }
 
     /// Step 0 for a PREPARE: the new session's global variables are loaded (the other session
@@ -995,7 +1014,7 @@ impl Router {
         sql: &str,
         e: SqlError,
     ) -> SqlError {
-        if !matches!(e.code, 1064 | 1115 | 1273) {
+        if !matches!(e.code, 1064 | 1115 | 1273 | 1300) {
             let _ = self.fail(poc, e.clone());
             return e;
         }
@@ -1047,7 +1066,7 @@ impl Router {
         &mut self,
         poc: &mut dyn PocEngine,
         stmt: tidb_server::driver::QueryStmt,
-        span_sql: Option<&str>,
+        span_bytes: Option<&[u8]>,
         parse: Duration,
     ) -> StreamingOutcome {
         self.new.refresh_info_schema();
@@ -1059,9 +1078,24 @@ impl Router {
             return StreamingOutcome::Error(err);
         }
         let sql = stmt.raw_sql;
-        let span_sql = span_sql.unwrap_or(&sql);
+        let orig_bytes = if stmt.orig_bytes.is_empty() {
+            sql.as_bytes().to_vec()
+        } else {
+            stmt.orig_bytes
+        };
+        let client_enc = stmt.client_enc;
+        let span_slice = span_bytes.unwrap_or(&orig_bytes);
         match self
-            .query_parsed_core(poc, *stmt.node, &sql, span_sql, parse, true)
+            .query_parsed_core(
+                poc,
+                *stmt.node,
+                &sql,
+                &orig_bytes,
+                span_slice,
+                client_enc,
+                parse,
+                true,
+            )
             .await
         {
             QueryCoreOutcome::StreamingResultSet(rs, guards) => {
@@ -1089,12 +1123,15 @@ impl Router {
     /// Single shared routing & execution core for both buffered [`Router::query`] and streaming
     /// [`Router::try_query_streaming`]. Callers invoke `poc.begin_command()` once before parsing
     /// (buffered) or before dispatch (streaming) so parse timing is never reset.
+    #[allow(clippy::too_many_arguments)]
     async fn query_parsed_core(
         &mut self,
         poc: &mut dyn PocEngine,
         stmt: ast::Stmt,
         sql: &str,
-        span_sql: &str,
+        orig_bytes: &[u8],
+        span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
         parse: Duration,
         streaming: bool,
     ) -> QueryCoreOutcome {
@@ -1136,7 +1173,7 @@ impl Router {
         let opts = self.parse_options();
         let external_shadow = self.new.session().external_read_config().is_some();
         let mut started = false;
-        let (poc_stmt, poc_span_sql) = match self.route(&stmt, poc, false) {
+        let (poc_stmt, poc_span_bytes) = match self.route(&stmt, poc, false) {
             Route::New | Route::Poc(Reason::Kind | Reason::Ast(_)) if external_shadow => {
                 // Under COM_SHADOW_EXEC, never route or fall back to the frozen PoC engine:
                 // run strictly on the new stack so ExternalReadConfig is always enforced.
@@ -1146,8 +1183,10 @@ impl Router {
                         tidb_server::driver::QueryStmt {
                             node: Box::new(stmt),
                             raw_sql: sql.to_owned(),
+                            orig_bytes: orig_bytes.to_vec(),
+                            client_enc,
                         },
-                        span_sql,
+                        span_bytes,
                     )
                 } else {
                     NewOp::Query(stmt, sql)
@@ -1217,8 +1256,10 @@ impl Router {
                         tidb_server::driver::QueryStmt {
                             node: Box::new(stmt),
                             raw_sql: sql.to_owned(),
+                            orig_bytes: orig_bytes.to_vec(),
+                            client_enc,
                         },
-                        span_sql,
+                        span_bytes,
                     )
                 } else {
                     NewOp::Query(stmt, sql)
@@ -1265,21 +1306,21 @@ impl Router {
                     }
                 }
                 // The new stack took the statement (its `Compile` writes to it, D05.3 spec
-                // §9.2): the PoC lowers a new parse of the same statement text. Only statements
-                // that fall back are parsed twice, and the new AST's spans index into `sql`.
-                match tidb_sql::ir::parse_one_with(sql, &opts) {
-                    Ok(reparsed) => (reparsed, sql),
+                // §9.2): the PoC lowers a new parse of the same raw bytes. Only statements
+                // that fall back are parsed twice, and the new AST's spans index into `orig_bytes`.
+                match tidb_sql::ir::parse_one_with_bytes(orig_bytes, &opts) {
+                    Ok(reparsed) => (reparsed, orig_bytes),
                     Err(pe) => return QueryCoreOutcome::Poc(Err(pe)),
                 }
             }
             Route::Poc(reason) => {
                 self.note(Engine::Poc.label(), reason.label());
-                (stmt, span_sql)
+                (stmt, span_bytes)
             }
         };
 
         let res = self
-            .run_poc_stmt(poc, &poc_stmt, poc_span_sql, parse, started)
+            .run_poc_stmt(poc, &poc_stmt, poc_span_bytes, client_enc, parse, started)
             .await;
         QueryCoreOutcome::Poc(res)
     }
@@ -1290,7 +1331,8 @@ impl Router {
         &mut self,
         poc: &mut dyn PocEngine,
         stmt: &ast::Stmt,
-        span_sql: &str,
+        span_bytes: &[u8],
+        client_enc: tidb_parser::gocharset::encoding::Encoding,
         parse: Duration,
         started: bool,
     ) -> Result<Response, SqlError> {
@@ -1299,7 +1341,7 @@ impl Router {
         if let Some(e) = poc.txn_write_error(stmt) {
             return self.fail(poc, e);
         }
-        let lowered = match tidb_sql::ir::lower_statement(stmt, span_sql) {
+        let lowered = match tidb_sql::ir::lower_statement_bytes(stmt, span_bytes, client_enc) {
             Ok(l) => l,
             Err(e) => return self.fail(poc, e),
         };
@@ -1454,9 +1496,13 @@ impl Router {
                 .execute(stmt, sql)
                 .await
                 .map(NewExecOutcome::Buffered),
-            NewOp::QueryStreaming(stmt, span_sql) => {
+            NewOp::QueryStreaming(stmt, span_bytes) => {
                 let guards = self.new.ts_guards().map(newstack::ClearGuards);
-                match self.new.execute_streaming_with_source(stmt, span_sql).await {
+                match self
+                    .new
+                    .execute_streaming_with_source_bytes(stmt, span_bytes)
+                    .await
+                {
                     Ok(rs) => Ok(NewExecOutcome::Streaming(rs, guards)),
                     Err(e) => {
                         drop(guards);
@@ -1549,7 +1595,10 @@ impl Router {
     /// statement is finished first, a busy session is not tried (a router bug), and a
     /// `Blocked` restores the session to its state before the PREPARE (§4.6; after it the new
     /// session equals one that never saw the PREPARE). `Ok(Err(e))`: a Go-ported error.
-    async fn try_prepare_new(&mut self, sql: &str) -> Result<Result<NewPrepared, Error>, NotRun> {
+    async fn try_prepare_new_bytes(
+        &mut self,
+        sql: &[u8],
+    ) -> Result<Result<NewPrepared, Error>, NotRun> {
         self.new.session_mut().finish_unfinished_stmt().await;
         if !self.new.session().is_idle() {
             tidb_base::log_error!(
@@ -1558,7 +1607,7 @@ impl Router {
             return Err(NotRun::NotIdle);
         }
         let cp = self.new.session().checkpoint();
-        let r = self.new.prepare(sql).await;
+        let r = self.new.prepare_bytes(sql).await;
         match r {
             Err(e) => match blocked_by(&e) {
                 Some(block) => {
@@ -1622,15 +1671,25 @@ impl Router {
             return self.fail(poc, sql_error(&err));
         }
         let opts = self.parse_options();
+        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let start = Instant::now();
-        let stmt = match tidb_sql::ir::parse_one_with(sql, &opts) {
+        let stmt = match tidb_sql::ir::parse_one_with_bytes(sql.as_bytes(), &opts) {
             Ok(s) => s,
             Err(e) => return Err(self.handle_parse_error(poc, sql, e)),
         };
         let parse = start.elapsed();
         tidb_metrics::parse_duration(parse);
         match self
-            .query_parsed_core(poc, stmt, sql, sql, parse, false)
+            .query_parsed_core(
+                poc,
+                stmt,
+                sql,
+                sql.as_bytes(),
+                sql.as_bytes(),
+                client_enc,
+                parse,
+                false,
+            )
             .await
         {
             QueryCoreOutcome::Buffered(res) | QueryCoreOutcome::Poc(res) => res,
@@ -1677,27 +1736,41 @@ impl Router {
         stmt_id: u32,
         sql: &str,
     ) -> Result<PreparedInfo, SqlError> {
+        self.prepare_bytes(poc, stmt_id, sql.as_bytes())
+            .await
+            .map(|(info, _)| info)
+    }
+
+    /// Raw-bytes `COM_STMT_PREPARE` (`#582`): passes raw bytes directly to both `tidb-session`
+    /// and PoC fallback, returning `(PreparedInfo, raw_col_names)`.
+    pub async fn prepare_bytes(
+        &mut self,
+        poc: &mut dyn PocEngine,
+        stmt_id: u32,
+        sql: &[u8],
+    ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
         self.new.refresh_info_schema();
         self.ensure_globals();
-        let r = self.prepare_inner(poc, stmt_id, sql).await;
+        let r = self.prepare_inner_bytes(poc, stmt_id, sql).await;
         self.stmt_ended = true;
         self.end_of_command(poc);
         r
     }
 
-    /// [`Router::prepare`] before the transaction-end check.
-    async fn prepare_inner(
+    /// [`Router::prepare_bytes`] before the transaction-end check.
+    async fn prepare_inner_bytes(
         &mut self,
         poc: &mut dyn PocEngine,
         stmt_id: u32,
-        sql: &str,
-    ) -> Result<PreparedInfo, SqlError> {
+        sql: &[u8],
+    ) -> Result<(PreparedInfo, Vec<Option<Vec<u8>>>), SqlError> {
         if let Err(err) = self.check_admission() {
             poc.clear_warnings();
             return Err(sql_error(&err));
         }
         let opts = self.parse_options();
-        let stmt = tidb_sql::ir::parse_one_with(sql, &opts)?;
+        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
+        let stmt = crate::parse_prepare_bytes(sql, &opts)?;
         // A write in the PoC's read-only transaction (D05.4 spec §6.2): 1792 at PREPARE, since
         // neither engine prepares a write here (Go's comes at EXECUTE; spec §6.5).
         if let Some(e) = poc.txn_write_error(&stmt) {
@@ -1721,7 +1794,7 @@ impl Router {
                 }
             });
         let new = match candidate {
-            Ok(()) => match self.try_prepare_new(sql).await {
+            Ok(()) => match self.try_prepare_new_bytes(sql).await {
                 Ok(r) => Ok(r),
                 Err(NotRun::NotIdle) => Err(Reason::NotIdle),
                 Err(NotRun::Blocked(block)) => Err(Reason::Blocked(block)),
@@ -1729,7 +1802,7 @@ impl Router {
             },
             Err(reason) => Err(reason),
         };
-        let old = match tidb_sql::ir::lower_statement(&stmt, sql) {
+        let old = match tidb_sql::ir::lower_statement_bytes(&stmt, sql, client_enc) {
             Ok(lowered) => {
                 if matches!(lowered.stmt, Statement::Select(_)) {
                     self.select_stmts.insert(stmt_id);
@@ -1776,9 +1849,12 @@ impl Router {
                     new_id: n.stmt_id,
                     columns: n.info.columns.clone(),
                 }),
-                Ok(n.info),
+                Ok((n.info, n.raw_col_names)),
             ),
-            (Ok(Ok(n)), Err(_)) => (Some(Owner::New { new_id: n.stmt_id }), Ok(n.info)),
+            (Ok(Ok(n)), Err(_)) => (
+                Some(Owner::New { new_id: n.stmt_id }),
+                Ok((n.info, n.raw_col_names)),
+            ),
             // A Go-ported error: returned as it is (§4.3 step 3).
             (Ok(Err(e)), old) => {
                 if old.is_ok() {
@@ -1786,7 +1862,7 @@ impl Router {
                 }
                 (None, Err(sql_error(&e)))
             }
-            (Err(reason), Ok(info)) => (Some(Owner::Poc(reason)), Ok(info)),
+            (Err(reason), Ok(info)) => (Some(Owner::Poc(reason)), Ok((info, Vec::new()))),
             (Err(_), Err(pe)) => (None, Err(pe)),
         };
         if let Some(owner) = owner {

@@ -1786,7 +1786,7 @@ impl ClientConn {
             server_version: tidb_log::release_version(&global_cfg),
             ssl_version,
             pid: env.map_or_else(|| i64::from(std::process::id()), |e| e.pid),
-            db: self.dbname.clone(),
+            db: self.dbname(),
             auth_method: self.auth_plugin.clone(),
             attributes: self.attrs.clone(),
         }

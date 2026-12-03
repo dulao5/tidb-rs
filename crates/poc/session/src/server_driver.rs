@@ -17,7 +17,7 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::contextutil::{SQLWarn, WarnLevelWarning};
-use tidb_base::mysql::{self, SQLMode};
+use tidb_base::mysql;
 use tidb_base::tls::{TlsConnectionState, tls_cipher_to_string};
 use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
 use tidb_expression::param::BinaryParam;
@@ -26,7 +26,6 @@ use tidb_mysql_protocol::{
     ColumnDef, ColumnType, ConnectionInfo, OkInfo, Response, ResultSet as PocResultSet,
     SessionHandler as _, SqlError, Value,
 };
-use tidb_parser::ParseOptions;
 use tidb_parser::auth::UserIdentity;
 use tidb_parser::gocharset::CharsetUTF8MB4;
 use tidb_parser::types::FieldType;
@@ -90,6 +89,7 @@ pub(crate) fn column_def_to_info_owned(col: ColumnDef) -> Info {
         table: col.table,
         org_table: col.org_table,
         name: col.name,
+        raw_name: None,
         org_name: col.org_name,
         column_length: col.column_length,
         charset: col.charset,
@@ -112,6 +112,7 @@ fn column_def_to_info(col: &ColumnDef) -> Info {
         table: col.table.clone(),
         org_table: col.org_table.clone(),
         name: col.name.clone(),
+        raw_name: None,
         org_name: col.org_name.clone(),
         column_length: col.column_length,
         charset: col.charset,
@@ -1100,7 +1101,7 @@ pub struct PocSessionCtx {
     last_ok: OkInfo,
     last_was_new_stack: bool,
     last_parse_duration: Duration,
-    last_parsed_sql: Option<Arc<str>>,
+    last_parsed_sql_bytes: Option<Arc<[u8]>>,
     tls_state: Option<Arc<TlsConnectionState>>,
     fallback_in_bytes: AtomicU64,
     fallback_out_bytes: AtomicU64,
@@ -1122,7 +1123,7 @@ impl PocSessionCtx {
             last_ok: OkInfo::default(),
             last_was_new_stack: false,
             last_parse_duration: Duration::ZERO,
-            last_parsed_sql: None,
+            last_parsed_sql_bytes: None,
             tls_state,
             fallback_in_bytes: AtomicU64::new(0),
             fallback_out_bytes: AtomicU64::new(0),
@@ -1149,7 +1150,7 @@ impl PocSessionCtx {
     async fn execute_stmt_inner(
         &mut self,
         stmt: QueryStmt,
-        source_sql: Option<&str>,
+        source_bytes: Option<&[u8]>,
     ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
         // Match Go `session.Parse` (`pkg/session/session.go:1597`): `DurationParse` is recorded
         // once per `COM_QUERY` and stays visible to every statement in a multi-statement batch
@@ -1157,12 +1158,12 @@ impl PocSessionCtx {
         let parse_dur = self.last_parse_duration;
         self.session
             .set_process_info_command(&stmt.raw_sql, mysql::ComQuery);
-        let owned_span = if source_sql.is_none() {
-            self.last_parsed_sql.as_ref().map(Arc::clone)
+        let owned_span = if source_bytes.is_none() {
+            self.last_parsed_sql_bytes.as_ref().map(Arc::clone)
         } else {
             None
         };
-        let span_opt = source_sql.or(owned_span.as_deref());
+        let span_opt = source_bytes.or(owned_span.as_deref());
         if let tidb_parser::ast::Stmt::SetSessionStates(set_states) = &*stmt.node
             && self.session.router.is_some()
         {
@@ -1274,9 +1275,15 @@ impl PocSessionCtx {
             }
         } else {
             self.last_was_new_stack = false;
-            let span_sql = span_opt.unwrap_or(&stmt.raw_sql);
+            let span_bytes = span_opt.unwrap_or(stmt.orig_bytes());
             self.session
-                .query_parsed(&stmt.node, &stmt.raw_sql, span_sql, parse_dur)
+                .query_parsed_bytes(
+                    &stmt.node,
+                    &stmt.raw_sql,
+                    span_bytes,
+                    stmt.client_enc,
+                    parse_dur,
+                )
                 .await
                 .map_err(sql_error_to_base)?
         };
@@ -1888,35 +1895,38 @@ impl QueryCtx for PocSessionCtx {
     }
 
     fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
-        let opts = if let Some(se) = self.as_tidb_session() {
-            let vars = se.vars();
-            ParseOptions {
-                window_functions: vars.enable_window_function,
-                sql_mode: SQLMode(vars.sql_mode),
-                ..ParseOptions::default()
-            }
+        self.parse_bytes(sql.as_bytes())
+    }
+
+    fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+        let opts = if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().parse_options(true)
         } else {
             self.session
                 .state
                 .parse_options()
                 .map_err(sql_error_to_base)?
         };
+        let client_enc = tidb_parser::resolve_parse_encoding(opts.charset_client);
         let start = Instant::now();
-        let out = match tidb_parser::parse(sql, &opts) {
+        let out = match tidb_parser::parse_bytes(sql, &opts) {
             Ok(out) => out,
             Err(e) => {
-                let (code, msg) = tidb_parser::format_parse_error_parts(sql, &e);
-                let base_err = tidb_parser::format_parse_error(sql, &e);
+                let (code, msg_bytes) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
+                let base_err = tidb_parser::format_parse_error_bytes(sql, &e);
+                let msg = tidb_parser::go_utf8_replace_per_byte(&msg_bytes);
                 let sqle = SqlError::new(code, msg).with_source_err(base_err);
+                let sql_for_log = tidb_parser::go_utf8_replace_per_byte(sql);
                 if let Some(mut router) = RouterGuard::take(&mut self.session.router) {
-                    let wrapped = router.handle_parse_error(&mut self.session.state, sql, sqle);
+                    let wrapped =
+                        router.handle_parse_error(&mut self.session.state, &sql_for_log, sqle);
                     return Err(sql_error_to_base(wrapped));
                 }
                 let wrapped = crate::router::log_and_wrap_parse_error(
                     self.session.state.connection_id,
                     self.session.session_alias(),
                     self.session.redact_mode(),
-                    sql,
+                    &sql_for_log,
                     sqle,
                 );
                 return Err(sql_error_to_base(wrapped));
@@ -1943,18 +1953,25 @@ impl QueryCtx for PocSessionCtx {
                 .stmt_spans
                 .first()
                 .is_some_and(|sp| sp.start() == 0 && sp.end() == sql.len());
-        self.last_parsed_sql = (!is_exact_single).then(|| Arc::from(sql));
+        self.last_parsed_sql_bytes = (!is_exact_single).then(|| Arc::from(sql));
 
-        let stmt_texts: Vec<String> = (0..out.stmts.len())
-            .map(|idx| out.stmt_text(sql, idx).to_owned())
+        let stmt_meta: Vec<(Vec<u8>, String)> = (0..out.stmts.len())
+            .map(|idx| {
+                (
+                    out.stmt_raw_bytes(sql, idx).to_vec(),
+                    out.stmt_text_decoded(sql, opts.charset_client, idx),
+                )
+            })
             .collect();
         let stmts = out
             .stmts
             .into_iter()
-            .zip(stmt_texts)
-            .map(|(node, raw_sql)| QueryStmt {
+            .zip(stmt_meta)
+            .map(|(node, (orig_bytes, raw_sql))| QueryStmt {
                 node: Box::new(node),
                 raw_sql,
+                orig_bytes,
+                client_enc,
             })
             .collect();
         Ok((stmts, warns))
@@ -1972,7 +1989,16 @@ impl QueryCtx for PocSessionCtx {
         stmt: QueryStmt,
         source_sql: &str,
     ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
-        self.execute_stmt_inner(stmt, Some(source_sql)).await
+        self.execute_stmt_inner(stmt, Some(source_sql.as_bytes()))
+            .await
+    }
+
+    async fn execute_stmt_with_source_bytes(
+        &mut self,
+        stmt: QueryStmt,
+        source_bytes: &[u8],
+    ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+        self.execute_stmt_inner(stmt, Some(source_bytes)).await
     }
 
     fn close(&mut self) -> Result<(), Error> {
@@ -2190,15 +2216,19 @@ impl QueryCtx for PocSessionCtx {
     }
 
     async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+        self.prepare_bytes(sql.as_bytes()).await
+    }
+
+    async fn prepare_bytes(&mut self, sql: &[u8]) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
         let mut stmt_id = self.next_stmt_id;
         while self.stmts.contains_key(&stmt_id) {
             stmt_id = stmt_id.checked_add(1).unwrap_or(1);
         }
         self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
 
-        let info = self
+        let (info, raw_col_names) = self
             .session
-            .prepare(stmt_id, sql)
+            .prepare_bytes(stmt_id, sql)
             .await
             .map_err(sql_error_to_base)?;
         self.last_was_new_stack = self
@@ -2213,19 +2243,31 @@ impl QueryCtx for PocSessionCtx {
             .and_then(|r| r.new_stack_stmt_id(stmt_id));
 
         let param_count = usize::from(info.param_count);
-        let columns: Vec<Info> = info.columns.iter().map(column_def_to_info).collect();
+        let columns: Vec<Info> = info
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| {
+                let mut ci = column_def_to_info(col);
+                if let Some(Some(raw)) = raw_col_names.get(i) {
+                    ci.raw_name = Some(raw.clone());
+                }
+                ci
+            })
+            .collect();
         let params: Vec<Info> = (0..param_count)
             .map(|_| Info {
                 tp: mysql::TypeBlob,
                 ..Info::default()
             })
             .collect();
+        let decoded_sql = tidb_parser::go_utf8_replace_per_byte(sql);
         self.stmts.insert(
             stmt_id,
             Box::new(PocPreparedStatement::new(
                 stmt_id,
                 param_count,
-                sql.to_owned(),
+                decoded_sql,
                 new_id,
             )),
         );
@@ -2607,7 +2649,7 @@ mod tests {
         pub(super) router: Router,
         pub(super) poc: StubPoc,
         pub(super) last_parse_dur: Duration,
-        pub(super) last_parsed_sql: Option<Arc<str>>,
+        pub(super) last_parsed_sql_bytes: Option<Arc<[u8]>>,
         pub(super) stmts: HashMap<u32, Box<dyn PreparedStatement>>,
         pub(super) next_stmt_id: u32,
     }
@@ -2618,7 +2660,7 @@ mod tests {
                 router,
                 poc,
                 last_parse_dur: Duration::ZERO,
-                last_parsed_sql: None,
+                last_parsed_sql_bytes: None,
                 stmts: HashMap::new(),
                 next_stmt_id: 1,
             }
@@ -2627,15 +2669,15 @@ mod tests {
         async fn execute_stmt_inner(
             &mut self,
             stmt: QueryStmt,
-            source_sql: Option<&str>,
+            source_bytes: Option<&[u8]>,
         ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
             let parse_dur = self.last_parse_dur;
-            let owned_span = if source_sql.is_none() {
-                self.last_parsed_sql.as_ref().map(Arc::clone)
+            let owned_span = if source_bytes.is_none() {
+                self.last_parsed_sql_bytes.as_ref().map(Arc::clone)
             } else {
                 None
             };
-            let span_opt = source_sql.or(owned_span.as_deref());
+            let span_opt = source_bytes.or(owned_span.as_deref());
             match self
                 .router
                 .try_query_streaming(&mut self.poc, stmt, span_opt, parse_dur)
@@ -2808,14 +2850,22 @@ mod tests {
             self.router.new_stack().session().sql_killer()
         }
         fn parse(&mut self, sql: &str) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
+            self.parse_bytes(sql.as_bytes())
+        }
+        fn parse_bytes(&mut self, sql: &[u8]) -> Result<(Vec<QueryStmt>, Vec<SQLWarn>), Error> {
             let start = Instant::now();
-            let out = match tidb_parser::parse(sql, &ParseOptions::default()) {
+            let opts = tidb_parser::ParseOptions::default();
+            let out = match tidb_parser::parse_bytes(sql, &opts) {
                 Ok(out) => out,
                 Err(e) => {
-                    let (code, msg) = tidb_parser::format_parse_error_parts(sql, &e);
-                    let base_err = tidb_parser::format_parse_error(sql, &e);
+                    let (code, msg_bytes) = tidb_parser::format_parse_error_parts_bytes(sql, &e);
+                    let base_err = tidb_parser::format_parse_error_bytes(sql, &e);
+                    let msg = tidb_parser::go_utf8_replace_per_byte(&msg_bytes);
                     let sqle = SqlError::new(code, msg).with_source_err(base_err);
-                    let wrapped = self.router.handle_parse_error(&mut self.poc, sql, sqle);
+                    let sql_str = tidb_parser::go_utf8_replace_per_byte(sql);
+                    let wrapped = self
+                        .router
+                        .handle_parse_error(&mut self.poc, &sql_str, sqle);
                     return Err(sql_error_to_base(wrapped));
                 }
             };
@@ -2825,17 +2875,24 @@ mod tests {
                     .stmt_spans
                     .first()
                     .is_some_and(|sp| sp.start() == 0 && sp.end() == sql.len());
-            self.last_parsed_sql = (!is_exact_single).then(|| Arc::from(sql));
-            let stmt_texts: Vec<String> = (0..out.stmts.len())
-                .map(|idx| out.stmt_text(sql, idx).to_owned())
+            self.last_parsed_sql_bytes = (!is_exact_single).then(|| Arc::from(sql));
+            let stmt_meta: Vec<(Vec<u8>, String)> = (0..out.stmts.len())
+                .map(|idx| {
+                    (
+                        out.stmt_raw_bytes(sql, idx).to_vec(),
+                        out.stmt_text_decoded(sql, opts.charset_client, idx),
+                    )
+                })
                 .collect();
             Ok((
                 out.stmts
                     .into_iter()
-                    .zip(stmt_texts)
-                    .map(|(node, raw_sql)| QueryStmt {
+                    .zip(stmt_meta)
+                    .map(|(node, (orig_bytes, raw_sql))| QueryStmt {
                         node: Box::new(node),
                         raw_sql,
+                        orig_bytes,
+                        client_enc: tidb_parser::gocharset::encoding::Encoding::UTF8,
                     })
                     .collect(),
                 Vec::new(),
@@ -2852,22 +2909,47 @@ mod tests {
             stmt: QueryStmt,
             source_sql: &str,
         ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
-            self.execute_stmt_inner(stmt, Some(source_sql)).await
+            self.execute_stmt_inner(stmt, Some(source_sql.as_bytes()))
+                .await
+        }
+        async fn execute_stmt_with_source_bytes(
+            &mut self,
+            stmt: QueryStmt,
+            source_bytes: &[u8],
+        ) -> Result<Option<Box<dyn ServerResultSet>>, Error> {
+            self.execute_stmt_inner(stmt, Some(source_bytes)).await
         }
         async fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
+            self.prepare_bytes(sql.as_bytes()).await
+        }
+        async fn prepare_bytes(
+            &mut self,
+            sql: &[u8],
+        ) -> Result<(u32, Vec<Info>, Vec<Info>), Error> {
             let mut stmt_id = self.next_stmt_id;
             while self.stmts.contains_key(&stmt_id) {
                 stmt_id = stmt_id.checked_add(1).unwrap_or(1);
             }
             self.next_stmt_id = stmt_id.checked_add(1).unwrap_or(1);
-            let info = self
+            let (info, raw_col_names) = self
                 .router
-                .prepare(&mut self.poc, stmt_id, sql)
+                .prepare_bytes(&mut self.poc, stmt_id, sql)
                 .await
                 .map_err(sql_error_to_base)?;
             let new_id = self.router.new_stack_stmt_id(stmt_id);
             let param_count = usize::from(info.param_count);
-            let columns: Vec<Info> = info.columns.iter().map(column_def_to_info).collect();
+            let columns: Vec<Info> = info
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, col)| {
+                    let mut ci = column_def_to_info(col);
+                    if let Some(Some(raw)) = raw_col_names.get(i) {
+                        ci.raw_name = Some(raw.clone());
+                    }
+                    ci
+                })
+                .collect();
             let params: Vec<Info> = (0..param_count)
                 .map(|_| Info {
                     tp: mysql::TypeBlob,
@@ -2877,7 +2959,11 @@ mod tests {
             self.stmts.insert(
                 stmt_id,
                 Box::new(TestDualPreparedStatement {
-                    core: PreparedStmtCore::new(stmt_id, param_count, sql.to_owned()),
+                    core: PreparedStmtCore::new(
+                        stmt_id,
+                        param_count,
+                        tidb_parser::go_utf8_replace_per_byte(sql),
+                    ),
                     new_id,
                 }),
             );
@@ -4058,7 +4144,7 @@ mod tests {
             ("SELECT 1; SELECT 1=1", 1, "1=1"),
             ("\nSELECT 1=1", 0, "1=1"),
         ] {
-            let out = tidb_parser::parse(input, &ParseOptions::default()).unwrap();
+            let out = tidb_parser::parse(input, &tidb_parser::ParseOptions::default()).unwrap();
             let lowered = tidb_sql::ir::lower_statement(&out.stmts[idx], input).unwrap();
             let tidb_sql::Statement::Select(sel) = &lowered.stmt else {
                 panic!("expected SELECT");
