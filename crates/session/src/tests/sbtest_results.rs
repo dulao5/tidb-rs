@@ -478,7 +478,18 @@ fn ranges_run_on_new_stack_with_exact_rows_and_column_metadata() {
         }
         (start..=end).map(|id| vec![format!("c{id}")]).collect()
     };
-    let ranges = [(1, 10), (-100, 50), (i64::MIN, i64::MAX), (5, 104), (1, 10)];
+    // Include an empty range (20, 10) followed by a valid range (1, 10): under immutable Arc
+    // plans (A3 / R14 / R48, #665), the empty range never mutates the cached PhysicalTableScan
+    // ranges, so the next valid EXECUTE still hits the cache with 0 warnings.
+    let ranges = [
+        (1, 10),
+        (-100, 50),
+        (20, 10),
+        (1, 10),
+        (i64::MIN, i64::MAX),
+        (5, 104),
+        (1, 10),
+    ];
     for (lo, hi) in ranges {
         let sql = format!("SELECT c FROM sbtest1 WHERE id BETWEEN {lo} AND {hi}");
         let (cols, rows) = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -501,6 +512,11 @@ fn ranges_run_on_new_stack_with_exact_rows_and_column_metadata() {
             s.vars().found_in_plan_cache,
             idx > 0,
             "{what}: FoundInPlanCache"
+        );
+        assert_eq!(
+            s.vars().stmt_ctx().warning_count(),
+            0,
+            "{what}: warning_count"
         );
         assert_eq!(cols, prepared_cols, "{what}");
         assert_eq!(rows, expected_c_rows(lo, hi), "{what}");
@@ -1802,12 +1818,31 @@ fn prepared_unsigned_parameter_selected_as_a_column() {
         (
             "SELECT ? FROM DUAL ORDER BY RAND()",
             vec![
-                (vec![five()], vec![signed], texts(&[&["5"]])),
+                (vec![five()], vec![signed.clone()], texts(&[&["5"]])),
                 (
                     vec![max()],
                     vec![unsigned],
                     texts(&[&["18446744073709551615"]]),
                 ),
+            ],
+        ),
+        // String then signed int (#666 / R49: Go v8.5.8 panics in DumpBinaryRow with 1105).
+        (
+            "SELECT ? FROM DUAL ORDER BY RAND()",
+            vec![
+                (
+                    vec![new_string_datum("x")],
+                    vec![expr_col(
+                        "?",
+                        tidb_base::mysql::TypeVarString,
+                        -1,
+                        -1,
+                        NotNullFlag as u32,
+                        "utf8mb4",
+                    )],
+                    texts(&[&["x"]]),
+                ),
+                (vec![new_int_datum(7)], vec![signed], texts(&[&["7"]])),
             ],
         ),
     ];

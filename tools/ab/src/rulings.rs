@@ -421,4 +421,136 @@ approver = "pending-owner"
         let l = Ledger::parse(BUILT_IN).unwrap();
         assert!(!l.all_ids.is_empty());
     }
+
+    #[test]
+    fn shipped_r48_and_r49_match_only_their_scoped_go_bugs() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+
+        // R48 (#665): exact Go SessionPlanCache unsafe-range warning on prepared BETWEEN ? AND ?
+        let r48_detail = "warnings: count A=1 B=0; warnings: first differing row #0: \
+            A=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range\" B=(none)";
+        for (unit, sql) in [
+            (
+                "prepared_range",
+                "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?",
+            ),
+            (
+                "prepared_pk_only",
+                "SELECT id FROM sbtest1 WHERE id BETWEEN ? AND ?",
+            ),
+            (
+                "simple_range",
+                "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?",
+            ),
+            (
+                "sum_range",
+                "SELECT SUM(k) FROM sbtest1 WHERE id BETWEEN ? AND ?",
+            ),
+            (
+                "order_range",
+                "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c",
+            ),
+            (
+                "distinct_range",
+                "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN ? AND ? ORDER BY c",
+            ),
+        ] {
+            let hit = l.rule("workload", unit, sql, "warnings", r48_detail);
+            assert_eq!(
+                hit.as_ref().map(|h| h.kind("warnings")).as_deref(),
+                Some("ruled:R48"),
+                "{unit}: {sql}"
+            );
+        }
+
+        // Negative cases for R48: other warning text, count != 1/0, unfetched warnings,
+        // non-range template, or wrong plane must NOT match.
+        for bad_detail in [
+            "warnings: count A=1 B=0; warnings: first differing row #0: A=\"Warning\", \"1292\", \"Truncated incorrect INTEGER value: '1x'\" B=(none)",
+            "warnings: count A=1 B=0; warnings: first differing row #0: A=\"Warning\", \"1105\", \"skip prepared plan-cache: get a TableDual plan\" B=(none)",
+            "warnings: count A=2 B=0; warnings: first differing row #0: A=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range\" B=(none)",
+            "warnings: count A=0 B=1; warnings: first differing row #0: A=(none) B=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range\"",
+            "warnings: count A=1 B=0; warnings: contents not fetched (a runner bug)",
+            "warnings: count A=1 B=0",
+        ] {
+            assert_eq!(
+                l.rule(
+                    "workload",
+                    "prepared_range",
+                    "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?",
+                    "warnings",
+                    bad_detail,
+                ),
+                None,
+                "{bad_detail}"
+            );
+        }
+        assert_eq!(
+            l.rule(
+                "workload",
+                "point_select",
+                "SELECT c FROM sbtest1 WHERE id=?",
+                "warnings",
+                r48_detail,
+            ),
+            None
+        );
+        assert_eq!(
+            l.rule(
+                "workload",
+                "prepared_range",
+                "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?",
+                "rows",
+                r48_detail,
+            ),
+            None
+        );
+
+        // R49 (#666): Go DumpBinaryRow 1105 panic on prepared_type_change.sql:50
+        let r49_detail = "B execute vs its prepare: col[0].type: prepare=VAR_STRING(253) execute=LONGLONG(8); \
+            B execute vs its prepare: col[0].length: prepare=5 execute=20; \
+            B execute vs its prepare: col[0].decimals: prepare=31 execute=0; \
+            B execute vs its prepare: col[0].flags: prepare=0x0001[NOT_NULL] execute=0x0081[NOT_NULL|BINARY]; \
+            B execute vs its prepare: col[0].charset: prepare=46(utf8mb4_bin) execute=63(binary); \
+            A error 1105 (runtime error: index out of range [0] with length 0) vs B result set (1 cols, 1 rows)";
+        let hit = l.rule(
+            "workload",
+            "prepared_type_change",
+            "SELECT ? FROM DUAL ORDER BY RAND()",
+            "shape",
+            r49_detail,
+        );
+        assert_eq!(
+            hit.as_ref().map(|h| h.kind("shape")).as_deref(),
+            Some("ruled:R49")
+        );
+
+        // Negative cases for R49: other 1105 error, B failing instead of A, or other query.
+        for bad_detail in [
+            "A error 1105 (some other runtime error) vs B result set (1 cols, 1 rows)",
+            "A result set (1 cols, 1 rows) vs B error 1105 (runtime error: index out of range [0] with length 0)",
+        ] {
+            assert_eq!(
+                l.rule(
+                    "workload",
+                    "prepared_type_change",
+                    "SELECT ? FROM DUAL ORDER BY RAND()",
+                    "shape",
+                    bad_detail,
+                ),
+                None,
+                "{bad_detail}"
+            );
+        }
+        assert_eq!(
+            l.rule(
+                "workload",
+                "prepared_type_change",
+                "SELECT ?, c FROM sbtest1 WHERE id=?",
+                "shape",
+                r49_detail,
+            ),
+            None
+        );
+    }
 }

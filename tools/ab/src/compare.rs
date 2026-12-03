@@ -565,19 +565,26 @@ fn error_diffs(a: &Outcome, b: &Outcome) -> Vec<String> {
 
 fn warning_diffs(a: Observed<'_>, b: Observed<'_>) -> Vec<String> {
     let (na, nb) = (warning_count(a.outcome), warning_count(b.outcome));
-    if na != nb {
-        return vec![format!("warnings: count A={na} B={nb}")];
-    }
-    if na == 0 {
+    if na == 0 && nb == 0 {
         return Vec::new();
     }
-    let (Some(wa), Some(wb)) = (a.warnings, b.warnings) else {
-        return vec!["warnings: contents not fetched (a runner bug)".into()];
-    };
-    match exact_diff(wa, wb) {
-        None => Vec::new(),
-        Some(d) => d.into_iter().map(|s| format!("warnings: {s}")).collect(),
+    let mut d = Vec::new();
+    if na != nb {
+        d.push(format!("warnings: count A={na} B={nb}"));
     }
+    let (Some(wa), Some(wb)) = (a.warnings, b.warnings) else {
+        d.push("warnings: contents not fetched (a runner bug)".into());
+        return d;
+    };
+    if let Some(ed) = exact_diff(wa, wb) {
+        for s in ed {
+            if na != nb && s.starts_with("row count ") {
+                continue;
+            }
+            d.push(format!("warnings: {s}"));
+        }
+    }
+    d
 }
 
 /// T6: the reasons Go's optimizer (not its PREPARE) gives for skipping the plan cache, as
@@ -1916,5 +1923,53 @@ mod tests {
             verify_show_variables_value_lengths(&a, &b_bad_cs, &cs_diffs, 1200, 900),
             Verdict::Mismatch(_)
         ));
+    }
+
+    #[test]
+    fn warning_diffs_includes_first_differing_row_when_counts_differ_and_flags_unfetched() {
+        let ok = |n: u16| Outcome::Ok {
+            affected_rows: 0,
+            warnings: n,
+        };
+        let wa = vec![vec![
+            "\"Warning\"".to_string(),
+            "\"1105\"".to_string(),
+            "\"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range\"".to_string(),
+        ]];
+        let wb: Vec<Vec<String>> = Vec::new();
+        let Verdict::Mismatch(d) = compare(
+            &StmtClass::Unordered,
+            Observed::new(&ok(1), Some(&wa)),
+            Observed::new(&ok(0), Some(&wb)),
+            None,
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            d,
+            vec![
+                "warnings: count A=1 B=0".to_string(),
+                "warnings: first differing row #0: A=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range\" B=(none)".to_string(),
+            ]
+        );
+        assert_eq!(mismatch_kind(&ok(1), &ok(0), &d), "warnings");
+
+        // Unfetched warning rows when na != nb must still report "contents not fetched" so a
+        // broken runner cannot match a warning-text ruling.
+        let Verdict::Mismatch(unfetched) = compare(
+            &StmtClass::Unordered,
+            Observed::new(&ok(1), None),
+            Observed::new(&ok(0), None),
+            None,
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            unfetched,
+            vec![
+                "warnings: count A=1 B=0".to_string(),
+                "warnings: contents not fetched (a runner bug)".to_string(),
+            ]
+        );
     }
 }

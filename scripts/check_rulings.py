@@ -69,21 +69,34 @@ def load(path):
     return doc, problems
 
 
-def statements(path):
-    """(first line, statement) of a mysql-tester .test or a ;-separated SQL file."""
-    out, cur, start = [], [], None
+def statements_with_templates(path):
+    """(first line, statement, workload template) of a mysql-tester .test or ;-separated SQL file."""
+    out, cur, start, template = [], [], None, None
     with open(path, encoding="utf-8", errors="replace") as f:
         for n, line in enumerate(f, 1):
             s = line.rstrip("\n")
             if not cur and (not s.strip() or s.lstrip().startswith(("#", "--"))):
+                if s.lstrip().startswith(("#", "--")):
+                    directive = s.lstrip().lstrip("-#").strip()
+                    parts = directive.split(None, 1)
+                    if parts and parts[0] == "ab:template":
+                        template = parts[1].strip() if len(parts) > 1 else None
                 continue
             if not cur:
                 start = n
             cur.append(s.strip())
             if s.rstrip().endswith(";"):
-                out.append((start, " ".join(cur).rstrip(";").strip()))
+                sql = " ".join(cur).rstrip(";").strip()
+                m = re.match(r"[A-Za-z_@][A-Za-z0-9_@.]*", sql.lstrip("(").lstrip())
+                first = m.group(0).lower() if m else "?"
+                out.append((start, sql, template if template is not None else first))
                 cur = []
     return out
+
+
+def statements(path):
+    """(first line, statement) of a mysql-tester .test or a ;-separated SQL file."""
+    return [(start, sql) for start, sql, _ in statements_with_templates(path)]
 
 
 def check_example(r, tests_dir):
@@ -97,15 +110,16 @@ def check_example(r, tests_dir):
         if tests_dir is None:
             return []
         path = os.path.join(tests_dir, unit + ".test")
-        name = unit
     else:
         path = os.path.join(ROOT, unit)
-        name = os.path.splitext(os.path.basename(unit))[0]
     if not os.path.exists(path):
         return [f"{rid}: example {ex}: no such file {path}"]
-    sql = dict(statements(path)).get(line)
-    if sql is None:
+    by_line = {start: (sql, tmpl) for start, sql, tmpl in statements_with_templates(path)}
+    entry = by_line.get(line)
+    if entry is None:
         return [f"{rid}: example {ex}: no statement starts at line {line}"]
+    sql, tmpl = entry
+    name = unit if r["layer"] == "integrationtest" else tmpl
     problems = []
     if not re.search(r["unit"], name):
         problems.append(f"{rid}: unit {r['unit']!r} does not match its example's unit {name!r}")
