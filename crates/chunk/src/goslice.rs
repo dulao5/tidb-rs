@@ -25,6 +25,12 @@
 //! the first write copies it into an owned buffer of the same capacity (copy on write). Go
 //! limits the capacity of these slices to their length (three-index slices), so an append
 //! reallocates in both languages.
+//!
+//! Owned buffers of at least [`LARGE_ALIGN_THRESHOLD`] (4 KiB) are aligned to
+//! [`LARGE_ALIGN`] (64 bytes, cache-line / AVX-512 width) via the internal [`GoSliceAlloc`]
+//! wrapper so vectorized column scans and expression loops operate on aligned buffers while
+//! keeping small buffers (e.g. 1-row point-get columns), [`ColAlloc`] callers outside
+//! [`GoSlice`], and zero-copy `Shared` views unaffected.
 
 use std::alloc::Layout;
 use std::fmt;
@@ -121,10 +127,123 @@ unsafe impl Allocator for ColAlloc {
     }
 }
 
+/// Minimum owned [`GoSlice`] buffer size (in bytes) that receives 64-byte alignment.
+///
+/// Typical 1024-row fixed-length numeric columns are 8 KiB or larger and hit this path;
+/// small allocations (e.g. 1-row point-get columns and small null bitmaps) keep default
+/// alignment so small-buffer RSS and allocation overhead are unchanged.
+const LARGE_ALIGN_THRESHOLD: usize = 4096;
+
+/// Alignment (in bytes) for owned [`GoSlice`] buffers at or above [`LARGE_ALIGN_THRESHOLD`].
+const LARGE_ALIGN: usize = 64;
+
+/// Internal allocator wrapper for [`GoSlice`]'s owned buffers.
+///
+/// Raises alignment to [`LARGE_ALIGN`] (64 bytes) only for requests of at least
+/// [`LARGE_ALIGN_THRESHOLD`] (4 KiB), keeping [`ColAlloc`] itself unchanged for external
+/// callers (such as `HashAgg` small allocations) and preserving exact [`TrackedAlloc`] byte
+/// accounting (`Layout::size()` is untouched).
+#[derive(Clone, Default, Debug)]
+struct GoSliceAlloc(ColAlloc);
+
+impl GoSliceAlloc {
+    // glue: B3 64-byte alignment for owned GoSlice buffers >= 4 KiB
+    #[inline]
+    fn adjusted_layout(layout: Layout) -> Result<Layout, AllocError> {
+        if layout.size() >= LARGE_ALIGN_THRESHOLD && layout.align() < LARGE_ALIGN {
+            Layout::from_size_align(layout.size(), LARGE_ALIGN).map_err(|_| AllocError)
+        } else {
+            Ok(layout)
+        }
+    }
+}
+
+// SAFETY: Every method deterministically maps its `Layout` through `adjusted_layout` (which
+// preserves `size()` and only raises `align()` to `LARGE_ALIGN` when `size() >= 4096`) and
+// forwards to `self.0` (`ColAlloc` -> `Global` or `TrackedAlloc`). Because `adjusted_layout`
+// is pure, `deallocate` / `grow` / `grow_zeroed` / `shrink` always pass the exact layout
+// with which the block was allocated, and both `Global` and `TrackedAlloc` handle alignment
+// transitions across the 4 KiB threshold safely by allocating, copying, and deallocating.
+#[allow(unsafe_code)]
+unsafe impl Allocator for GoSliceAlloc {
+    // glue: allocator forwarding with 64-byte alignment for buffers >= 4 KiB
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let layout = Self::adjusted_layout(layout)?;
+        self.0.allocate(layout)
+    }
+
+    // glue: allocator forwarding with 64-byte alignment for buffers >= 4 KiB
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let layout = Self::adjusted_layout(layout)?;
+        self.0.allocate_zeroed(layout)
+    }
+
+    // glue: allocator forwarding with 64-byte alignment for buffers >= 4 KiB
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: `ptr` was allocated by `GoSliceAlloc` with `layout`, so `adjusted_layout`
+        // succeeded at allocation time and reproduces the exact layout passed to `self.0`.
+        let layout = Self::adjusted_layout(layout).unwrap_or(layout);
+        unsafe { self.0.deallocate(ptr, layout) }
+    }
+
+    // glue: allocator forwarding with 64-byte alignment for buffers >= 4 KiB
+    #[inline]
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let old_layout = Self::adjusted_layout(old_layout)?;
+        let new_layout = Self::adjusted_layout(new_layout)?;
+        // SAFETY: `old_layout` matches the allocation layout and `size()` ordering is
+        // unchanged; `Global::grow` / `TrackedAlloc::grow` handle differing alignments.
+        unsafe { self.0.grow(ptr, old_layout, new_layout) }
+    }
+
+    // glue: allocator forwarding with 64-byte alignment for buffers >= 4 KiB
+    #[inline]
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let old_layout = Self::adjusted_layout(old_layout)?;
+        let new_layout = Self::adjusted_layout(new_layout)?;
+        // SAFETY: same as `grow`; `Global::grow_zeroed` / `TrackedAlloc::grow_zeroed`
+        // handle differing alignments and zero the grown tail.
+        unsafe {
+            match &self.0 {
+                ColAlloc::Global => Global.grow_zeroed(ptr, old_layout, new_layout),
+                ColAlloc::Tracked(a) => a.grow_zeroed(ptr, old_layout, new_layout),
+            }
+        }
+    }
+
+    // glue: allocator forwarding with 64-byte alignment for buffers >= 4 KiB
+    #[inline]
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let old_layout = Self::adjusted_layout(old_layout)?;
+        let new_layout = Self::adjusted_layout(new_layout)?;
+        // SAFETY: `old_layout` matches the allocation layout and `size()` ordering is
+        // unchanged; `Global::shrink` / `TrackedAlloc::shrink` handle differing alignments.
+        unsafe { self.0.shrink(ptr, old_layout, new_layout) }
+    }
+}
+
 #[derive(Clone)]
 enum Store {
     /// `v.len()` is `start + cap * E`: the whole capacity, initialised.
-    Owned(AVec<u8, ColAlloc>),
+    Owned(AVec<u8, GoSliceAlloc>),
     /// `cap * E` bytes of a shared buffer, starting at element 0.
     Shared(Bytes),
 }
@@ -216,14 +335,14 @@ impl<const E: usize> GoSlice<E> {
     /// A nil slice.
     // glue: Go nil slice
     pub(crate) fn nil(alloc: ColAlloc) -> Self {
-        Self::from_store(Store::Owned(AVec::new_in(alloc)), 0, 0, 0)
+        Self::from_store(Store::Owned(AVec::new_in(GoSliceAlloc(alloc))), 0, 0, 0)
     }
 
     /// `make([]T, len, cap)`: zeroed, capacity exactly `cap`.
     // glue: Go make
     pub(crate) fn make(len: usize, cap: usize, alloc: ColAlloc) -> Self {
         debug_assert!(len <= cap);
-        let mut v = AVec::with_capacity_in(cap * E, alloc);
+        let mut v = AVec::with_capacity_in(cap * E, GoSliceAlloc(alloc));
         v.resize(cap * E, 0);
         Self::from_store(Store::Owned(v), 0, len, cap)
     }
@@ -283,7 +402,7 @@ impl<const E: usize> GoSlice<E> {
     // glue: N5a 3.2
     pub(crate) fn alloc(&self) -> ColAlloc {
         match &self.store {
-            Store::Owned(v) => v.allocator().clone(),
+            Store::Owned(v) => v.allocator().0.clone(),
             Store::Shared(_) => ColAlloc::Global,
         }
     }
@@ -349,7 +468,7 @@ impl<const E: usize> GoSlice<E> {
     #[inline(never)]
     fn unshare(&mut self) {
         if let Store::Shared(b) = &self.store {
-            let mut v = AVec::with_capacity_in(self.cap * E, ColAlloc::Global);
+            let mut v = AVec::with_capacity_in(self.cap * E, GoSliceAlloc(ColAlloc::Global));
             v.extend_from_slice(&b[..self.cap * E]);
             self.store = Store::Owned(v);
             self.start = 0;
@@ -393,7 +512,7 @@ impl<const E: usize> GoSlice<E> {
     fn grow(&mut self, new_len: usize) {
         let newcap = growslice_cap(new_len, self.cap, E);
         let alloc = self.alloc();
-        let mut v = AVec::with_capacity_in(newcap * E, alloc);
+        let mut v = AVec::with_capacity_in(newcap * E, GoSliceAlloc(alloc));
         v.extend_from_slice(self.bytes());
         v.resize(newcap * E, 0);
         self.store = Store::Owned(v);
@@ -567,5 +686,215 @@ mod tests {
         sh.append(&[6]);
         assert_eq!(sh.bytes(), &[8, 7, 6]);
         assert_eq!(sh.cap(), 8);
+    }
+
+    #[test]
+    fn adjusted_layout_threshold_and_preserves_size() {
+        for size in [0, 1, 16, 1024, LARGE_ALIGN_THRESHOLD - 1] {
+            let l = Layout::from_size_align(size, 1).unwrap();
+            let adj = GoSliceAlloc::adjusted_layout(l).unwrap();
+            assert_eq!(adj, l, "size {size} below 4 KiB must keep original layout");
+        }
+        for size in [
+            LARGE_ALIGN_THRESHOLD,
+            LARGE_ALIGN_THRESHOLD + 1,
+            8192,
+            65536,
+        ] {
+            let l = Layout::from_size_align(size, 1).unwrap();
+            let adj = GoSliceAlloc::adjusted_layout(l).unwrap();
+            assert_eq!(adj.size(), size, "size must not be rounded up");
+            assert_eq!(adj.align(), LARGE_ALIGN);
+
+            // Alignment already >= 64 is preserved.
+            let l128 = Layout::from_size_align(size, 128).unwrap();
+            let adj128 = GoSliceAlloc::adjusted_layout(l128).unwrap();
+            assert_eq!(adj128, l128);
+        }
+    }
+
+    #[test]
+    fn owned_large_buffers_are_64b_aligned() {
+        use std::sync::Arc;
+        use tidb_memory::tracker::new_tracker;
+
+        let tracker = new_tracker(1, -1);
+        let tracked = TrackedAlloc::new(Arc::clone(&tracker));
+
+        for alloc in [ColAlloc::Global, ColAlloc::Tracked(tracked.clone())] {
+            for cap in [
+                LARGE_ALIGN_THRESHOLD,
+                LARGE_ALIGN_THRESHOLD + 1,
+                8192,
+                65536,
+            ] {
+                let s: GoSlice<1> = GoSlice::make(cap, cap, alloc.clone());
+                assert_eq!(
+                    s.capb().as_ptr() as usize % LARGE_ALIGN,
+                    0,
+                    "GoSlice<1> cap={cap} must be 64-byte aligned"
+                );
+                let cloned = s.clone();
+                assert_eq!(
+                    cloned.capb().as_ptr() as usize % LARGE_ALIGN,
+                    0,
+                    "cloned GoSlice<1> cap={cap} must be 64-byte aligned"
+                );
+            }
+            for cap in [512, 1024, 2048] {
+                let s: GoSlice<8> = GoSlice::make(cap, cap, alloc.clone());
+                assert_eq!(
+                    s.capb().as_ptr() as usize % LARGE_ALIGN,
+                    0,
+                    "GoSlice<8> cap={cap} ({} bytes) must be 64-byte aligned",
+                    cap * 8
+                );
+            }
+        }
+        tracked.flush();
+        assert_eq!(tracker.bytes_consumed(), 0);
+
+        // Growing from below 4 KiB to >= 4 KiB promotes to a 64-byte aligned buffer and preserves data.
+        let mut s: GoSlice<1> = GoSlice::make(0, 64, ColAlloc::Tracked(tracked.clone()));
+        let prefix: Vec<u8> = (0..64).map(|i| i as u8).collect();
+        s.append(&prefix);
+        let tail = vec![0xABu8; LARGE_ALIGN_THRESHOLD];
+        s.append(&tail);
+        assert!(s.cap() >= LARGE_ALIGN_THRESHOLD);
+        assert_eq!(s.capb().as_ptr() as usize % LARGE_ALIGN, 0);
+        assert_eq!(&s.bytes()[..64], prefix.as_slice());
+        assert_eq!(&s.bytes()[64..], tail.as_slice());
+        let expected = s.cap() as i64;
+        assert_eq!(tracker.bytes_consumed() + tracked.pending(), expected);
+        drop(s);
+        tracked.flush();
+        assert_eq!(tracker.bytes_consumed(), 0);
+    }
+
+    #[test]
+    fn shared_view_stays_zero_copy_until_unshare() {
+        let backing = Bytes::from(vec![0x5Au8; LARGE_ALIGN_THRESHOLD + 128]);
+        // Pick an unaligned sub-slice (offset 1 from whatever base address Bytes uses;
+        // if base % 64 == 63 then offset 2 is guaranteed not 64-byte aligned).
+        let base = backing.as_ptr() as usize;
+        let off = if (base + 1).is_multiple_of(LARGE_ALIGN) {
+            2
+        } else {
+            1
+        };
+        let sub = backing.slice(off..off + LARGE_ALIGN_THRESHOLD);
+        assert_ne!(sub.as_ptr() as usize % LARGE_ALIGN, 0);
+
+        let mut s: GoSlice<1> = GoSlice::shared(sub.clone());
+        assert!(s.is_shared());
+        assert_eq!(s.capb().as_ptr(), sub.as_ptr());
+
+        // First write triggers copy-on-write into an owned, 64-byte aligned buffer.
+        *s.at_mut(0) = 0xFF;
+        assert!(!s.is_shared());
+        assert_eq!(s.capb().as_ptr() as usize % LARGE_ALIGN, 0);
+        assert_eq!(s.at(0), 0xFF);
+        assert!(s.bytes()[1..].iter().all(|&b| b == 0x5A));
+        // Original shared backing is untouched.
+        assert_eq!(sub[0], 0x5A);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn goslice_alloc_grow_shrink_across_threshold() {
+        use std::sync::Arc;
+        use tidb_memory::tracker::new_tracker;
+
+        let tracker = new_tracker(1, -1);
+        let tracked = TrackedAlloc::new(Arc::clone(&tracker));
+
+        for (is_tracked, inner) in [
+            (false, ColAlloc::Global),
+            (true, ColAlloc::Tracked(tracked.clone())),
+        ] {
+            let alloc = GoSliceAlloc(inner);
+
+            // 1) allocate (< 4 KiB) -> grow (>= 4 KiB) -> grow (>= 4 KiB) -> shrink (< 4 KiB) -> deallocate.
+            let l_small = Layout::from_size_align(1024, 1).unwrap();
+            let l_mid = Layout::from_size_align(4096, 1).unwrap();
+            let l_large = Layout::from_size_align(8192, 1).unwrap();
+            let l_shrunk = Layout::from_size_align(2048, 1).unwrap();
+
+            let p = alloc.allocate(l_small).unwrap();
+            unsafe {
+                std::slice::from_raw_parts_mut(p.as_ptr().cast::<u8>(), 1024).fill(0x33);
+            }
+            if is_tracked {
+                assert_eq!(tracker.bytes_consumed() + tracked.pending(), 1024);
+            }
+
+            let p = unsafe { alloc.grow(p.cast(), l_small, l_mid).unwrap() };
+            assert_eq!(p.as_ptr().cast::<u8>() as usize % LARGE_ALIGN, 0);
+            unsafe {
+                let s = std::slice::from_raw_parts_mut(p.as_ptr().cast::<u8>(), 4096);
+                assert!(s[..1024].iter().all(|&b| b == 0x33));
+                s[1024..].fill(0x44);
+            }
+            if is_tracked {
+                assert_eq!(tracker.bytes_consumed() + tracked.pending(), 4096);
+            }
+
+            let p = unsafe { alloc.grow(p.cast(), l_mid, l_large).unwrap() };
+            assert_eq!(p.as_ptr().cast::<u8>() as usize % LARGE_ALIGN, 0);
+            unsafe {
+                let s = std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), 4096);
+                assert!(s[..1024].iter().all(|&b| b == 0x33));
+                assert!(s[1024..4096].iter().all(|&b| b == 0x44));
+            }
+            if is_tracked {
+                assert_eq!(tracker.bytes_consumed() + tracked.pending(), 8192);
+            }
+
+            let p = unsafe { alloc.shrink(p.cast(), l_large, l_shrunk).unwrap() };
+            unsafe {
+                let s = std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), 2048);
+                assert!(s[..1024].iter().all(|&b| b == 0x33));
+                assert!(s[1024..2048].iter().all(|&b| b == 0x44));
+            }
+            if is_tracked {
+                assert_eq!(tracker.bytes_consumed() + tracked.pending(), 2048);
+            }
+
+            unsafe { alloc.deallocate(p.cast(), l_shrunk) };
+            if is_tracked {
+                tracked.flush();
+                assert_eq!(tracker.bytes_consumed(), 0);
+            }
+
+            // 2) allocate_zeroed (< 4 KiB) -> grow_zeroed (>= 4 KiB) -> grow_zeroed (8 KiB) -> deallocate.
+            let p = alloc.allocate_zeroed(l_small).unwrap();
+            unsafe {
+                let s = std::slice::from_raw_parts_mut(p.as_ptr().cast::<u8>(), 1024);
+                assert!(s.iter().all(|&b| b == 0));
+                s.fill(0x77);
+            }
+            let p = unsafe { alloc.grow_zeroed(p.cast(), l_small, l_mid).unwrap() };
+            assert_eq!(p.as_ptr().cast::<u8>() as usize % LARGE_ALIGN, 0);
+            unsafe {
+                let s = std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), 4096);
+                assert!(s[..1024].iter().all(|&b| b == 0x77));
+                assert!(s[1024..].iter().all(|&b| b == 0));
+            }
+            let p = unsafe { alloc.grow_zeroed(p.cast(), l_mid, l_large).unwrap() };
+            assert_eq!(p.as_ptr().cast::<u8>() as usize % LARGE_ALIGN, 0);
+            unsafe {
+                let s = std::slice::from_raw_parts(p.as_ptr().cast::<u8>(), 8192);
+                assert!(s[..1024].iter().all(|&b| b == 0x77));
+                assert!(s[1024..].iter().all(|&b| b == 0));
+            }
+            if is_tracked {
+                assert_eq!(tracker.bytes_consumed() + tracked.pending(), 8192);
+            }
+            unsafe { alloc.deallocate(p.cast(), l_large) };
+            if is_tracked {
+                tracked.flush();
+                assert_eq!(tracker.bytes_consumed(), 0);
+            }
+        }
     }
 }
