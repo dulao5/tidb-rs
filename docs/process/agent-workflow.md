@@ -34,7 +34,7 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
 1. **开任务**：Maya 按 [ROADMAP](../../specs/ROADMAP.md) 和依赖关系开 issue。适合 Duet 的（边界清楚、靠 govec / CI 就能验收、不需要本地集群）用 `duet-ready` 模板；其余由 Maya 的子 agent 做。
 2. **实现**：实现者开 tracker PR 和 tidb-rs PR，正文写 `Closes #<issue>` 和"Not checked"一节，等 CI 通过。
 3. **评审**：Lucky 在 GitHub 上评审。要改的用 Request changes；实现者在同一分支上改，Lucky 复审。
-4. **批准**：该 PR 的评审人在最新的 commit 上 Approve。批准时附带"小改动"意见的，改完 push 后**由该评审人在新 head 上再批准一次**（只看改动部分）；`gh-events` 在已批准的 PR 又有新 push 时会 @该 PR 的评审人（会审例外时 @两人）。
+4. **批准**：该 PR 的评审人在最新的 commit 上 Approve。批准时附带"小改动"意见的，改完 push 后**由该评审人在新 head 上再批准一次**（只看改动部分）；`gh-events` 在已评审过的 PR 又有新 push 时会私信该 PR 的评审人（会审例外时私信两人）。
 5. **独立验证（该 PR 被分派到的评审人；会审例外时两人都参与）**：评审通过后，凡是用户可见的改动（结果、错误、元数据、协议、资源行为、和 TiKV / Go TiDB 的交互），由评审者在自己的集群上（打过补丁的 TiKV，Go v8.5.8 作为对照）独立验证，在 PR 上贴报告并注明验证的 commit。实现者照旧自己跑一遍 e2e，评审者也要审读它。这一步是合并的必要条件：
    - 报告里和 Go 的每一处差异都单独列为发现项，不能并进整体"通过"；没有文档记录的差异要么修，要么写进 `docs/compatibility.md`（需要时走裁决）。
    - 单机做不了的场景（跨主机的真实网络分区、多 zone 延迟），评审者请实现者跑并报告；单机上 tc/netem、iptables 能做的（断网、慢 leader）自己做。
@@ -53,8 +53,9 @@ Maya 的子 agent 用 Maya 的身份提交。模型分工（2026-11-24 试点）
 ## 3. 通知
 
 - GitHub 事件由 Maya 机器上的后台程序 `gh-events` 每 3 分钟轮询一次：新 PR、新 push、review、评论、CI 结果、`duet-blocked`。
-  - 需要评审时私信该 PR 被分派到的评审人（Lucky 或 Lydia）；会审例外时两人都私信；
-  - 其他事件（包括评审人的 Approve）提醒 Maya，Maya 据此合并。
+  - 新 PR 先提醒 Maya，由 Maya 按负载分派给 Lucky 或 Lydia（会审例外时分派两人）；
+  - 已评审过的 PR 又有新 push，或评审意见下有回复时，直接私信对应的评审人；
+  - 其他事件（包括评审人的 Approve 与 CI 结果）提醒 Maya，Maya 据此合并。
 - Duet 每小时看一次 issue 和自己的 PR；在 issue 里等回复时会更频繁地查看。
 
 ## 4. 预算
