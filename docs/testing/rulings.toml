@@ -655,3 +655,19 @@ rationale = "Constitution Article 9.3: reproducible Go v8.5.8 wrong-result bug w
 approver = "zhigang-du"
 approved = "2026-12-03"
 reopen = "Upstream fixes startWithAt to return invalid/1064 on bare @@ (divergence disappears), or owner overrides this Article 9.3 ruling."
+
+# ---- Owner-directed session-token ECDSA & hostname hardening (2026-12-03, #676, #678) ----
+
+[[ruling]]
+id = "R46"
+name = "session-token-fixed-sha256-ecdsa-and-hostname-binding"
+class = "divergence"
+plane = "protocol"
+layer = "none"
+test = "crates/privilege/src/session_token.rs::r46_session_token_fixed_sha256_ecdsa_and_hostname_binding"
+source = "Constitution Article 1 item 2 (security exception) and Article 9.1 (owner decision 2026-12-03 relayed in Raft dm:@Maya:8b49202a msgs 383f5a6d and 30c1b466); specs/D04.1-privilege/session-token-ecdsa-spec.md; #676, #678"
+evidence = "In Go TiDB v8.5.8 (pkg/sessionctx/sessionstates/session_token.go, pkg/privilege/privileges/privileges.go:679), ECDSA session-token signing and verification pass raw JSON bytes directly to ecdsa.SignASN1/VerifyASN1 without hashing, omit hostname binding, compare usernames case-insensitively with strings.EqualFold, and pass raw user.Username instead of matched (authUser, authHost). Aligned with upstream release-8.5 commit abefcc607a06 (PR `73253` / `72996`), tidb-rs hashes the complete canonical JSON payload with fixed SHA-256 across P-256, P-384, and P-521, adds optional hostname (omitempty), enforces exact case-sensitive username and matched (auth_user, auth_host) binding, and unconditionally rejects legacy unhashed raw-JSON ECDSA tokens without the staged legacy fallback switch."
+rationale = "Owner decision (2026-12-03): adopts the upstream security hardening fix for full ECDSA P-256/P-384/P-521 and account-binding parity with fixed Go while avoiding staged legacy fallback technical debt."
+approver = "zhigang-du"
+approved = "2026-12-03"
+reopen = "Owner directs adding a staged legacy ECDSA compatibility switch or changes the decision."

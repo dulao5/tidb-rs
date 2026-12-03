@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 arc-swap = "1"
 base64 = "0.22"
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+p521 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 parking_lot = "0.12"
 ring = "0.17"
 serde = { workspace = true }
