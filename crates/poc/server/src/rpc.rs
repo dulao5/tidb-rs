@@ -944,6 +944,7 @@ mod tests {
             health: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             cluster_tls: None,
             plaintext_health_check: false,
+            shadow_mismatches: None,
         };
         let status_task = tokio::spawn(async move {
             crate::status::serve(listener, info, async move {

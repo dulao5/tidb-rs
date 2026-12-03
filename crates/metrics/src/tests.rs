@@ -213,3 +213,24 @@ fn unknown_metadata_gauge_has_expected_name_and_kinds() {
         assert!(text.contains(want), "missing {want}\n{text}");
     }
 }
+
+#[test]
+fn shadow_metrics_have_expected_names_and_labels() {
+    init(&facts());
+    shadow_compare("match", Duration::from_millis(2));
+    shadow_compare("mismatch_rows", Duration::from_millis(5));
+    shadow_unsupported("D09.1");
+
+    let text = gather_text();
+    for want in [
+        "# TYPE tidbrs_shadow_compare_total counter",
+        r#"tidbrs_shadow_compare_total{verdict="match"}"#,
+        r#"tidbrs_shadow_compare_total{verdict="mismatch_rows"}"#,
+        "# TYPE tidbrs_shadow_unsupported_total counter",
+        r#"tidbrs_shadow_unsupported_total{block="D09.1"}"#,
+        "# TYPE tidbrs_shadow_compare_duration_seconds histogram",
+        "tidbrs_shadow_compare_duration_seconds_count",
+    ] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+}

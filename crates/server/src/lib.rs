@@ -43,6 +43,7 @@ pub mod resultset;
 pub mod server;
 pub mod session_mgr;
 pub mod shadow;
+pub mod shadow_compare;
 pub mod stat;
 pub mod tls;
 pub mod user_connections;

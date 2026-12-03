@@ -4327,11 +4327,42 @@ mod tests {
             String::from_utf8_lossy(&pkt[8..8 + msg_len]).into_owned()
         };
 
-        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
-            let ns = NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+        #[derive(Default)]
+        struct CaptureErrHandler(parking_lot::Mutex<Vec<String>>);
+        impl tidb_server::shadow::ShadowCompareHandler for CaptureErrHandler {
+            fn on_shadow_exec(
+                &self,
+                input: tidb_server::shadow::ShadowExecInput,
+            ) -> tidb_server::shadow::ShadowExecOutcome {
+                let msg = input
+                    .actual_err_msg
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                self.0.lock().push(msg);
+                tidb_server::shadow::default_shadow_digest_verdict(&input)
+            }
+        }
+
+        crate::router::trace::enable();
+        for (mode_idx, mode) in [NewStackMode::Fallback, NewStackMode::Strict]
+            .into_iter()
+            .enumerate()
+        {
+            let route_conn_id = 77_000 + mode_idx as u64;
+            let mut ns =
+                NewSession::with_globals(None, None, None, compiled_defaults_cache(), None);
+            let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+            b.init_with_db_infos(vec![], vec![], vec![], 1)
+                .await
+                .unwrap();
+            ns.session_mut()
+                .set_domain_info_schema(Arc::new(b.build(1).await));
             let poc = StubPoc::new();
-            let router = Router::new(mode, Box::new(ns), &poc.values());
+            let mut router = Router::new(mode, Box::new(ns), &poc.values());
+            router.set_connection_id(route_conn_id);
             let ctx = TestDualStackCtx::new(router, poc);
+            let err_capture = Arc::new(CaptureErrHandler::default());
 
             let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
             let mut cc = ClientConn::new(88);
@@ -4341,6 +4372,9 @@ mod tests {
                 enabled: true,
                 schema_wait_timeout: Duration::ZERO,
             }));
+            cc.set_shadow_compare_handler(Some(
+                Arc::clone(&err_capture) as Arc<dyn tidb_server::shadow::ShadowCompareHandler>
+            ));
             cc.set_ctx(Some(Box::new(ctx)));
 
             let pinned_hdr = |flags: u8, inner_cmd: u8| ShadowEnvelopeHeader {
@@ -4412,6 +4446,15 @@ mod tests {
                 "shadow:unsupported",
                 "mode={mode:?}: autocommit=0 must fail closed as unsupported, never run PoC"
             );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution:"),
+                "mode={mode:?}: autocommit=0 query must fail explicitly in router, not via backstop"
+            );
 
             let mut exec_payload = Vec::new();
             exec_payload.extend_from_slice(&1u32.to_le_bytes());
@@ -4428,6 +4471,15 @@ mod tests {
                 read_ok_info(&ok),
                 "shadow:unsupported",
                 "mode={mode:?}: prepared EXECUTE under autocommit=0 must fail closed as unsupported"
+            );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution:"),
+                "mode={mode:?}: autocommit=0 EXECUTE must fail explicitly in router, not via backstop"
             );
             assert_eq!(
                 cc.get_ctx()
@@ -4470,6 +4522,39 @@ mod tests {
                 "shadow:unsupported",
                 "mode={mode:?}: BEGIN / in_txn must fail closed as unsupported"
             );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution:"),
+                "mode={mode:?}: in_txn COM_QUERY must fail explicitly in router"
+            );
+            cc.dispatch(
+                &pinned_hdr(
+                    SHADOW_FLAG_TS_PINNED | SHADOW_FLAG_IN_EXPLICIT_TXN,
+                    mysql::ComStmtExecute,
+                )
+                .encode_packet(&exec_payload),
+            )
+            .await
+            .unwrap();
+            let (_, ok) = read_packet(&mut client_io).await;
+            assert_eq!(
+                read_ok_info(&ok),
+                "shadow:unsupported",
+                "mode={mode:?}: BEGIN / in_txn COM_STMT_EXECUTE must fail closed as unsupported"
+            );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution:"),
+                "mode={mode:?}: in_txn COM_STMT_EXECUTE must fail explicitly in router"
+            );
             assert_eq!(
                 cc.get_ctx()
                     .unwrap()
@@ -4502,6 +4587,15 @@ mod tests {
                 "shadow:unsupported",
                 "mode={mode:?}: blocked query under COM_SHADOW_EXEC must not fall back to PoC"
             );
+            assert!(
+                err_capture
+                    .0
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .contains("shadow execution: blocked-by:"),
+                "mode={mode:?}: blocked query must return explicit blocked-by shadow error"
+            );
             assert_eq!(
                 cc.get_ctx()
                     .unwrap()
@@ -4512,6 +4606,186 @@ mod tests {
                     .poc_runs,
                 0
             );
+
+            // 4b. Prepared statement with unknown router owner (not registered on new stack)
+            //     must fail closed explicitly rather than delegating to PoC.
+            let unknown_res = cc
+                .get_ctx_mut()
+                .unwrap()
+                .as_any_mut()
+                .downcast_mut::<TestDualStackCtx>()
+                .unwrap();
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .set_external_read_config(tidb_session::ExternalReadConfig {
+                    mode: tidb_sessiontxn::sctx::ExternalReadTs::Pinned(450_000_000_000_000_000),
+                    schema_wait_timeout: Duration::ZERO,
+                });
+            let exec_err = match unknown_res
+                .router
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 999, &[])
+                .await
+            {
+                crate::router::StreamingOutcome::Error(err) => err,
+                _ => panic!("unknown stmt owner under shadow must error"),
+            };
+            assert!(
+                String::from_utf8_lossy(&exec_err.get_msg())
+                    .contains("prepared statement not registered on new stack"),
+                "unexpected unknown-owner error: {exec_err}"
+            );
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .clear_external_read_config();
+            assert_eq!(unknown_res.poc.poc_runs, 0);
+
+            // 4c. Kill R4 (EXECUTE session-condition guard on genuine Owner::Both): prepare stmt 50
+            //     through `Router::prepare` (so `owners` holds `Owner::Both`, NOT `Owner::New`) and
+            //     verify `try_execute_prepared_streaming` fails closed with the exact session-condition
+            //     reason (`autocommit=0` and `explicit transaction`) and `poc_runs == 0`.
+            let before_ids: std::collections::HashSet<u32> = unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .vars()
+                .state
+                .prepared_stmts
+                .keys()
+                .copied()
+                .collect();
+            unknown_res
+                .router
+                .prepare(&mut unknown_res.poc, 50, "SELECT 1")
+                .await
+                .expect("prepare Owner::Both stmt 50");
+            assert_eq!(
+                unknown_res.router.last_stmt().engine,
+                Engine::New,
+                "mode={mode:?}: stmt 50 must be prepared on both stacks (Owner::Both)"
+            );
+            let new_stmt_id = *unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .vars()
+                .state
+                .prepared_stmts
+                .keys()
+                .find(|id| !before_ids.contains(id))
+                .expect("new-stack stmt id created by Router::prepare");
+
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .vars_mut()
+                .set_status_flag(mysql::ServerStatusAutocommit, false);
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .set_external_read_config(tidb_session::ExternalReadConfig {
+                    mode: tidb_sessiontxn::sctx::ExternalReadTs::Pinned(450_000_000_000_000_000),
+                    schema_wait_timeout: Duration::ZERO,
+                });
+            let ac_err = match unknown_res
+                .router
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 50, &[])
+                .await
+            {
+                crate::router::StreamingOutcome::Error(err) => err,
+                _ => panic!("mode={mode:?}: Owner::Both EXECUTE under autocommit=0 must error"),
+            };
+            let ac_msg = String::from_utf8_lossy(&ac_err.get_msg()).into_owned();
+            assert!(
+                ac_msg.contains("shadow execution:") && ac_msg.contains("autocommit=0"),
+                "mode={mode:?}: expected autocommit=0 shadow error on Owner::Both EXECUTE, got `{ac_msg}`"
+            );
+            assert_eq!(unknown_res.poc.poc_runs, 0);
+
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .vars_mut()
+                .set_status_flag(mysql::ServerStatusAutocommit, true);
+            unknown_res.poc.in_txn = true;
+            let txn_err = match unknown_res
+                .router
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 50, &[])
+                .await
+            {
+                crate::router::StreamingOutcome::Error(err) => err,
+                _ => panic!("mode={mode:?}: Owner::Both EXECUTE under in_txn must error"),
+            };
+            let txn_msg = String::from_utf8_lossy(&txn_err.get_msg()).into_owned();
+            assert!(
+                txn_msg.contains("shadow execution:") && txn_msg.contains("explicit transaction"),
+                "mode={mode:?}: expected explicit transaction shadow error on Owner::Both EXECUTE, got `{txn_msg}`"
+            );
+            assert_eq!(unknown_res.poc.poc_runs, 0);
+            unknown_res.poc.in_txn = false;
+
+            // 4d. Kill R3 (EXECUTE `!external_shadow` fallback flag on genuine Owner::Both in
+            //     Fallback mode): swap stmt 50's cached new-stack AST to an unported UNION so
+            //     `NewStack::execute_prepared_streaming` returns `blocked-by:*`, and verify
+            //     `try_execute_prepared_streaming` returns the blocked error without falling back to PoC.
+            let union_stmt = tidb_parser::Parser::new()
+                .parse(
+                    "SELECT 1 UNION SELECT 2",
+                    &tidb_parser::ParseOptions::default(),
+                )
+                .unwrap()
+                .stmts
+                .pop()
+                .unwrap();
+            {
+                let se = unknown_res.router.new_stack_mut().session_mut();
+                let ps_any = se
+                    .vars()
+                    .get_prepared_stmt_by_id(new_stmt_id)
+                    .expect("cached prepared stmt");
+                let ps = ps_any
+                    .downcast::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>()
+                    .expect("PlanCacheStmt");
+                *ps.lock().prepared_ast.stmt = union_stmt;
+            }
+            let blocked_exec_err = match unknown_res
+                .router
+                .try_execute_prepared_streaming(&mut unknown_res.poc, 50, &[])
+                .await
+            {
+                crate::router::StreamingOutcome::Error(err) => err,
+                _ => panic!(
+                    "mode={mode:?}: Owner::Both blocked EXECUTE under shadow must error, never fall back to PoC"
+                ),
+            };
+            let blocked_exec_msg =
+                String::from_utf8_lossy(&blocked_exec_err.get_msg()).into_owned();
+            assert!(
+                blocked_exec_msg.contains("shadow execution: blocked-by:")
+                    || tidb_base::blocked::blocked_by(&blocked_exec_err).is_some(),
+                "mode={mode:?}: expected blocked-by error from Owner::Both EXECUTE, got `{blocked_exec_msg}`"
+            );
+            assert_eq!(
+                unknown_res.poc.poc_runs, 0,
+                "mode={mode:?}: R3 fallback flag must never allow PoC execution under shadow"
+            );
+            let routed = crate::router::trace::get(route_conn_id);
+            assert_eq!(
+                routed.engine, "none",
+                "mode={mode:?}: R3 fallback flag must record route engine='none' (NOWHERE), got `{routed:?}`"
+            );
+            unknown_res
+                .router
+                .new_stack_mut()
+                .session_mut()
+                .clear_external_read_config();
+            crate::router::trace::forget(route_conn_id);
         }
 
         // 5. `--new-stack=off` (`as_tidb_session() == None`): must fail closed with
@@ -4705,6 +4979,10 @@ mod tests {
             enabled: true,
             schema_wait_timeout: Duration::ZERO,
         }));
+        let off_capture = Arc::new(CaptureErrHandler::default());
+        cc.set_shadow_compare_handler(Some(
+            Arc::clone(&off_capture) as Arc<dyn tidb_server::shadow::ShadowCompareHandler>
+        ));
         cc.set_ctx(Some(Box::new(off_ctx)));
         let hdr = ShadowEnvelopeHeader {
             spec_version: SHADOW_ENVELOPE_VERSION,
@@ -4726,5 +5004,14 @@ mod tests {
             .unwrap();
         let (_, ok) = read_packet(&mut client_io).await;
         assert_eq!(read_ok_info(&ok), "shadow:unsupported");
+        assert!(
+            off_capture
+                .0
+                .lock()
+                .last()
+                .unwrap()
+                .contains("requires new-stack session"),
+            "--new-stack=off must fail explicitly with requires new-stack session"
+        );
     }
 }

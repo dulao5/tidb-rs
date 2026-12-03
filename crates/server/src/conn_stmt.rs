@@ -140,14 +140,29 @@ impl ClientConn {
                 }
                 use_cursor = true;
             }
-            if self.shadow_sink.is_some()
-                && let Some(cache_id) = stmt.cache_stmt_id()
-                && let (Some(ps), _) = self.prepared_stmt_id_to_cache_prepared_stmt(cache_id)
-                && !crate::shadow::is_shadow_read_stmt(&ps.lock().prepared_ast.stmt)
-            {
-                return Err(crate::shadow::shadow_unsupported_error(
-                    "non-read prepared statement is not allowed in COM_SHADOW_EXEC",
-                ));
+            if self.shadow_sink.is_some() {
+                let is_allowed_read = if let Some(cache_id) = stmt.cache_stmt_id()
+                    && let (Some(ps), _) = self.prepared_stmt_id_to_cache_prepared_stmt(cache_id)
+                {
+                    crate::shadow::is_shadow_read_stmt(&ps.lock().prepared_ast.stmt)
+                } else {
+                    // Handles restored `TombstonePreparedStatement`s (e.g. DML prepared statements
+                    // from `SET SESSION_STATES` whose `cache_stmt_id()` is `None`) by checking the
+                    // prepared SQL text directly so DML rejects as `shadow:unsupported` rather than
+                    // leaking `1836` (`ErrReadOnly`) as `mismatch_err`.
+                    let sql = stmt.sql();
+                    tidb_parser::Parser::new()
+                        .parse(sql, &tidb_parser::ParseOptions::default())
+                        .ok()
+                        .is_some_and(|p| {
+                            p.stmts.len() == 1 && crate::shadow::is_shadow_read_stmt(&p.stmts[0])
+                        })
+                };
+                if !is_allowed_read {
+                    return Err(crate::shadow::shadow_unsupported_error(
+                        "non-read prepared statement is not allowed in COM_SHADOW_EXEC",
+                    ));
+                }
             }
             if flag & mysql::CursorTypeForUpdate > 0 {
                 return Err(crate::err::mysql_sql_error(mysql::new_errf(
@@ -243,6 +258,15 @@ impl ClientConn {
                             self.prepared_stmt_to_string_with(stmt_id, Some(&*stmt)),
                         ));
                     }
+                }
+
+                if let Some(sink) = self.shadow_sink.as_mut() {
+                    let param_types = stmt.get_params_type().to_vec();
+                    let bound_params = args[..num_params]
+                        .iter()
+                        .map(format_shadow_binary_param_preview)
+                        .collect();
+                    sink.set_bound_params(param_types, bound_params);
                 }
 
                 self.execute_plan_cache_stmt_ref(&mut *stmt, &args[..num_params], use_cursor)
@@ -964,5 +988,66 @@ impl ClientConn {
             Ok(ps) => (Some(ps), false),
             Err(_) => (None, true),
         }
+    }
+}
+
+// glue: type-aware, UTF-8 char-boundary-safe binary parameter preview for shadow diagnostics
+fn format_shadow_binary_param_preview(p: &BinaryParam) -> String {
+    if p.is_null {
+        return "NULL".to_owned();
+    }
+    match p.tp {
+        mysql::TypeTiny if p.val.len() == 1 => {
+            if p.is_unsigned {
+                p.val[0].to_string()
+            } else {
+                (p.val[0] as i8).to_string()
+            }
+        }
+        mysql::TypeShort | mysql::TypeYear if p.val.len() == 2 => {
+            let bytes = [p.val[0], p.val[1]];
+            if p.is_unsigned {
+                u16::from_le_bytes(bytes).to_string()
+            } else {
+                i16::from_le_bytes(bytes).to_string()
+            }
+        }
+        mysql::TypeLong | mysql::TypeInt24 if p.val.len() == 4 => {
+            let bytes = [p.val[0], p.val[1], p.val[2], p.val[3]];
+            if p.is_unsigned {
+                u32::from_le_bytes(bytes).to_string()
+            } else {
+                i32::from_le_bytes(bytes).to_string()
+            }
+        }
+        mysql::TypeLonglong if p.val.len() == 8 => {
+            let bytes: [u8; 8] = p.val[..8].try_into().expect("8 bytes");
+            if p.is_unsigned {
+                u64::from_le_bytes(bytes).to_string()
+            } else {
+                i64::from_le_bytes(bytes).to_string()
+            }
+        }
+        mysql::TypeFloat if p.val.len() == 4 => {
+            let bytes = [p.val[0], p.val[1], p.val[2], p.val[3]];
+            f32::from_le_bytes(bytes).to_string()
+        }
+        mysql::TypeDouble if p.val.len() == 8 => {
+            let bytes: [u8; 8] = p.val[..8].try_into().expect("8 bytes");
+            f64::from_le_bytes(bytes).to_string()
+        }
+        _ => match std::str::from_utf8(&p.val) {
+            Ok(s) if s.chars().all(|c| !c.is_control()) => s.chars().take(64).collect(),
+            _ => {
+                let preview = &p.val[..p.val.len().min(64)];
+                let mut h = String::with_capacity(2 + preview.len() * 2);
+                h.push_str("0x");
+                for &b in preview {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut h, "{b:02x}");
+                }
+                h
+            }
+        },
     }
 }

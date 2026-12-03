@@ -377,6 +377,30 @@ fn split_host_port(addr: &str) -> Result<(&str, &str), Error> {
     Ok((host, port))
 }
 
+// glue: resolves active @@tidb_redact_log mode for shadow diagnostics, combining session vars,
+// process-wide global atomic (`redact_log_enabled_load`, R1), and live global sysvar lookup.
+// Intentionally fail-safe under R1 (ScopeGlobal-only): a session value of `OFF` cannot override
+// a live global `ON` or `MARKER` redaction setting.
+fn effective_shadow_redact_mode(ctx: Option<&dyn QueryCtx>) -> String {
+    if let Some(c) = ctx {
+        let mode = c.enable_redact_log();
+        if !mode.is_empty() && !mode.eq_ignore_ascii_case(errors::RedactLogDisable) {
+            return mode;
+        }
+    }
+    let process_mode = errors::redact_log_enabled_load();
+    if !process_mode.is_empty() && !process_mode.eq_ignore_ascii_case(errors::RedactLogDisable) {
+        return process_mode.to_owned();
+    }
+    if let Some(c) = ctx
+        && let Ok(global) = c.get_global_system_var("tidb_redact_log")
+        && !global.is_empty()
+    {
+        return global;
+    }
+    errors::RedactLogDisable.to_owned()
+}
+
 impl ClientConn {
     /// Creates a new [`ClientConn`] initialized with default collation, status, salt, and auth plugin.
     // go: newClientConn L2 (arena/chunk allocators wire in Part 2c)
@@ -2201,10 +2225,7 @@ impl ClientConn {
             let mut sink = DigestPacketSink::new(header.expected.proto_mode);
             sink.record_error(m.code, format_sql_state(&m.state), &m.message);
             let digest_out = sink.finalize();
-            let redact_mode = self.ctx.as_ref().map_or_else(
-                || errors::RedactLogDisable.to_owned(),
-                |c| c.enable_redact_log(),
-            );
+            let redact_mode = effective_shadow_redact_mode(self.ctx.as_deref());
             let raw_sql = match inner_cmd {
                 mysql::ComQuery => {
                     let s = inner_payload.strip_suffix(&[0]).unwrap_or(inner_payload);
@@ -2234,6 +2255,11 @@ impl ClientConn {
                 raw_sql,
                 elapsed: start_instant.elapsed(),
                 redact_mode,
+                order_checked: false,
+                order_violated: false,
+                first_order_violation_row: None,
+                param_types: Vec::new(),
+                bound_params_redacted: Vec::new(),
             };
             let outcome = match self.effective_shadow_compare_handler() {
                 Some(handler) => handler.on_shadow_exec(input),
@@ -2291,7 +2317,7 @@ impl ClientConn {
             .expect("shadow_sink installed for COM_SHADOW_EXEC");
         let (external_report, physical_plan, redact_mode) = match guard.0.ctx.as_deref_mut() {
             Some(ctx) => {
-                let redact_mode = ctx.enable_redact_log();
+                let redact_mode = effective_shadow_redact_mode(Some(&*ctx));
                 let (report, plan) = match ctx.as_tidb_session_mut() {
                     Some(se) => {
                         se.clear_external_read_config();
@@ -2338,6 +2364,11 @@ impl ClientConn {
             raw_sql,
             elapsed: start_instant.elapsed(),
             redact_mode,
+            order_checked: digest_out.order_checked,
+            order_violated: digest_out.order_violated,
+            first_order_violation_row: digest_out.first_order_violation_row,
+            param_types: digest_out.param_types,
+            bound_params_redacted: digest_out.bound_params,
         };
 
         let outcome = match self.effective_shadow_compare_handler() {
@@ -3262,6 +3293,21 @@ impl ClientConn {
         };
         let mut got_column_info = false;
         let mut first_next = true;
+        let mut shadow_eval_ctx: Option<(
+            tidb_sessionctx::exprctx::EvalContextRef,
+            tidb_types::context::Context,
+        )> = None;
+        if let Some(sink) = self.shadow_sink.as_mut()
+            && let Some(se) = self.ctx.as_deref().and_then(|c| c.as_tidb_session())
+            && let Some(plan) = se.last_executed_plan()
+            && let Some(keys) = crate::shadow_compare::extract_streaming_sort_keys(plan.as_dyn())
+        {
+            use tidb_executor::glue::SessionContext as _;
+            let ectx = se.core().get_expr_ctx().get_eval_ctx();
+            let tctx = tidb_expression::context::type_ctx(ectx.as_ref());
+            sink.set_order_monitor(Some(crate::shadow::RowOrderMonitor::new(keys)));
+            shadow_eval_ctx = Some((ectx, tctx));
+        }
 
         loop {
             if let Err(err) = self.check_kill_boundary(finish_tok) {
@@ -3364,6 +3410,9 @@ impl ClientConn {
                     return (false, Err(err));
                 }
                 if let Some(sink) = self.shadow_sink.as_mut() {
+                    if let Some((ectx, tctx)) = shadow_eval_ctx.as_ref() {
+                        sink.observe_chunk_row(req.get_row(i), ectx.as_ref(), tctx);
+                    }
                     sink.push_row(&data[4..]);
                 } else {
                     if let Some(ctx) = self.ctx.as_deref() {
