@@ -118,6 +118,12 @@ file and over any task description.
     time, and a vertical slice ends with a close-out: every block it touched is either finished
     or its remaining functions are assigned to a named later slice. Progress counts only
     statements the new stack executes in strict mode with results equal to Go.
+16. **Never write bare `@`-mentions of teammates on GitHub (#680)**: never write `@Lucky`,
+    `@Lydia`, `@Nora`, `@Diana` or `@Maya` in GitHub issues, PR bodies, comments or commit
+    messages — those resolve case-insensitively to unrelated real GitHub accounts. Write plain
+    names (`Lucky`, `Lydia`) or backticked bot logins (`` `du-lucky-agent[bot]` ``,
+    `` `du-linda[bot]` ``, `` `du-nora[bot]` ``, `` `du-diana[bot]` ``, `` `du-maya[bot]` ``).
+    Raft `@`-mentions stay normal.
 
 ## 3. Verify before opening a PR
 
