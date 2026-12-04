@@ -222,13 +222,14 @@ Go 的 `FastIntSet` 是值，含 `small uint64` 和 `large *intsets.Sparse`；�
 
 无（本项不引入用户可见的与 Go 不同的行为；旧框架不移植已由 VS-Join 计划 §4.2 确定）。
 
-### 10.2 维护者已定（待 Maya / Lucky 确认）
+### 10.2 维护者已定（Maya 2026-12-05 确认，PR #732）
 
 1. **与 VSJ-01 重叠的 `LogicalJoin.DeriveStats` / `EstimateFullJoinRowCount`**：没有它 join 重排无法运行、govec 无法验证。放在单独一个提交里，PR 正文写明；VSJ-01 先合入时丢弃这个提交，后合入时 VSJ-01 丢弃自己的同名移植。
 2. **新框架的 DP 照 Go 移植**：VS-Join 计划 §4.2 写"`tidb_opt_join_reorder_threshold > 0` 进入 DP 时返回 `blocked`"，那一句针对的是旧框架的 DP（`rule_join_reorder_dp.go`，`X`）；新框架的 DP（`joinOrderDP.*`、`buildBushyTreeFromDP`）在 `functions.tsv` 中是待移植的行，v8.5.8 在 `tidb_opt_enable_advanced_join_reorder = ON`（默认）且阈值不小于顶点数时走它。这里按清单移植，未走旧框架；若维护者认为应按计划原文给新框架的 DP 也留桩，改回很简单（`optimizeForJoinGroup` 一处）。
 3. **节点表 / 边表**（§4.2）、**LEADING 结构**（§4.4）、**`PlannerSelectBlockAsName` 边界**（§4.5）、**`splitPartialAgg` 先无调用方**（§3.1）。
 4. **govec**：新领域 `joinreorder`，伪统计信息下 Go 与 Rust 各自推导、比较每个节点的行数（§7.2）；放弃重排分支没有 govec 记录，由单元测试钉住（§7.2、§7.3）。
 5. **`hint_info` 的共享**：Go 的构建器让同一查询块的 join 共用一个 `*PlanHints`；Rust 的 join 构建器（D09.3）现在给每个 join 一份 `Arc`。`CheckAndGenerateLeadingHint` 按指针比较（§4.4），所以两者在"同一查询块多个 join 带 LEADING"时会不同。生产路径上 Rust 还不解析 hint（D02.2 / D13.3），`hint_info` 中没有 LEADING，走不到这里；解析器移植 hint 时要让构建器按查询块共用 `Arc`。govec 从 Go 的计划重建、按引用号共用，已比较 Go 的行为。
+6. **"failed to construct bushy tree: no valid join edge found"**：6 条记录（DP、未做谓词下推）中 Go 报这个错，Rust 报同样的错。生产路径总是先做谓词下推，目前没有 SQL 复现，暂不开 `upstream-pitfall` issue；找到 SQL 复现时再开（§9）。
 
 ## 本文所用 ID
 
