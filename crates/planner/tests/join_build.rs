@@ -670,7 +670,7 @@ fn join_trait_methods_are_explicit() {
             let topn = with_detached(ctx, id, |n, ctx| {
                 n.push_down_top_n(ctx, id, None, &opt).map(|_| ())
             });
-            assert_eq!(block(topn).as_deref(), Some("D09.11"));
+            assert_eq!(block(topn).as_deref(), Some("D09.3"));
             let cp = with_detached(ctx, id, |n, ctx| {
                 n.constant_propagation(ctx, None, 0, &opt).map(|_| ())
             });
