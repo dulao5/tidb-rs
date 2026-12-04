@@ -94,7 +94,7 @@ while getopts "e:n:a:b:S:A:B:K:P:X:T:d:t:s:D:o:x:W:" opt; do
         o) outdir=$OPTARG ;;
         x) extra=$OPTARG ;;
         W) workload=$OPTARG ;;
-        *) sed -n '2,25p' "$0" >&2; exit 2 ;;
+        *) sed -n '2,31p' "$0" >&2; exit 2 ;;
     esac
 done
 case $skip_trx in
@@ -220,5 +220,5 @@ case $cmd in
                 }
             }' "$rows" | sort -k2 -n
         ;;
-    *) sed -n '2,25p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,31p' "$0" >&2; exit 2 ;;
 esac
