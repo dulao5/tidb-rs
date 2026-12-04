@@ -33,9 +33,9 @@ use tidb_expression::{
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
 use tidb_model::{ColumnInfo, StatePublic, TableInfo, new_extra_handle_col_info};
+use tidb_parser::ast;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
-use tidb_parser::ast;
 use tidb_planner::core::rule_column_pruning::ColumnPruner;
 use tidb_planner::core::rule_derive_topn_from_window::DeriveTopNFromWindow;
 use tidb_planner::core::rule_eliminate_projection::ProjectionEliminator;
@@ -509,7 +509,10 @@ fn build(ctx: &mut PlanCtx<'_>, v: &Value) -> PlanId {
             ds.un_mutable_handle_cols = handle_of(&v["unmut"]);
             ds.pushed_down_conds = trees(&v["pushed"]);
             ds.all_conds = trees(&v["all"]);
-            assert!(v.get("tiflash").is_none(), "TiFlash paths are not in the vectors");
+            assert!(
+                v.get("tiflash").is_none(),
+                "TiFlash paths are not in the vectors"
+            );
             for c in v["tbl_cols"].as_array().unwrap() {
                 ds.append_table_col(Arc::new(col_of(c["col"].as_array().unwrap())));
             }
@@ -1041,10 +1044,14 @@ fn r52_window_without_frame_is_not_a_top_n() {
     // and derives a TopN for the same queries (the frame check is the only difference).
     for rec in records() {
         let args = rec["args"].as_array().unwrap();
-        if args.get(3).is_some_and(|v| v["derive"] == true && v["pipelined"] == true) {
+        if args
+            .get(3)
+            .is_some_and(|v| v["derive"] == true && v["pipelined"] == true)
+        {
             let steps = rec["out"]["steps"].as_array().unwrap();
             if steps.iter().any(|w| {
-                w["rule"] == "derive_topn_from_window" && w["trace"].as_array().is_some_and(|t| !t.is_empty())
+                w["rule"] == "derive_topn_from_window"
+                    && w["trace"].as_array().is_some_and(|t| !t.is_empty())
             }) {
                 derived_when_pipelined += 1;
             }

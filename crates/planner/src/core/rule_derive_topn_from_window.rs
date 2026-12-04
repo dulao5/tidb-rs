@@ -110,11 +110,14 @@ pub fn window_is_top_n(p: &LogicalSelection, ctx: &PlanCtx<'_>) -> (bool, u64) {
     if child.window_func_descs.len() == 1
         && child.window_func_descs[0].name == "row_number"
         && child.frame.as_ref().is_some_and(|frame| {
+            let start = frame
+                .start
+                .as_ref()
+                .expect("a window frame has a start bound");
+            let end = frame.end.as_ref().expect("a window frame has an end bound");
             frame.tp == ast::FrameType::Rows
-                && frame.start.as_ref().expect("a window frame has a start bound").tp
-                    == ast::BoundType::CurrentRow
-                && frame.end.as_ref().expect("a window frame has an end bound").tp
-                    == ast::BoundType::CurrentRow
+                && start.tp == ast::BoundType::CurrentRow
+                && end.tp == ast::BoundType::CurrentRow
         })
         && check_partition_by(child, data_source)
     {
