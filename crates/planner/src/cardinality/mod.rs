@@ -6,6 +6,7 @@
 //! `recordUsedItemStatsStatus`). Ranges are built by `crate::ranger` (D10.4, VS1-25).
 
 pub mod cross_estimation;
+pub mod join;
 pub mod ndv;
 pub mod pseudo;
 pub mod row_count_column;
@@ -17,6 +18,7 @@ pub(crate) mod trace;
 pub use cross_estimation::{
     adjust_row_count_for_index_scan_by_limit, adjust_row_count_for_table_scan_by_limit,
 };
+pub use join::estimate_full_join_row_count;
 pub use ndv::*;
 pub use pseudo::pseudo_avg_count_per_value;
 pub use row_count_column::*;

@@ -19,6 +19,7 @@
 //! - Part B (logical optimization), part C (`Decorrelate`, `ColumnSubstituteAll`) and part E
 //!   (MPP hint checks) come with their tasks.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
@@ -41,6 +42,7 @@ use tidb_types::field_type::new_field_type;
 
 use crate::arena::{PlanArena, PlanId};
 use crate::base::{LogicalPlan, ReplaceMap};
+use crate::cardinality::cross_estimation::SelectionFactor;
 use crate::core::rule_util::resolve_expr_and_replace;
 use crate::hint::hint::{
     PlanHints, PreferBCJoin, PreferHJBuild, PreferHJProbe, PreferHashJoin, PreferINLHJ, PreferINLJ,
@@ -1003,19 +1005,98 @@ impl LogicalPlan for LogicalJoin {
     }
 
     /// DeriveStats implements the base.LogicalPlan.<11th> interface.
-    // glue: stub of LogicalJoin.DeriveStats, blocked-by:D10.6 (cardinality.EstimateFullJoinRowCount)
+    /// If the type of join is SemiJoin, the selectivity of it will be same as selection's.
+    /// If the type of join is LeftOuterSemiJoin, it will not add or remove any row. The last column is a boolean value, whose NDV should be two.
+    /// If the type of join is inner/outer join, the output of join(s, t) should be N(s) * N(t) / (V(s.key) * V(t.key)) * Min(s.key, t.key).
+    /// N(s) stands for the number of rows in relation s. V(s.key) means the NDV of join key in s.
+    /// This is a quite simple strategy: We assume every bucket of relation which will participate join has the same number of rows, and apply cross join for
+    /// every matched bucket.
+    // go: LogicalJoin.DeriveStats L2 (Go writes GroupNDVs into the existing *StatsInfo; the Arc is replaced by an updated copy, and the schemas are read from the arena)
     fn derive_stats(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
+        ctx: &mut PlanCtx<'_>,
         _this: PlanId,
-        _child_stats: &[Arc<StatsInfo>],
-        _col_groups: &[Vec<Arc<Column>>],
+        child_stats: &[Arc<StatsInfo>],
+        col_groups: &[Vec<Arc<Column>>],
     ) -> Result<Arc<StatsInfo>, Error> {
-        let _ = Self::get_group_ndvs;
-        Err(blocked(
-            "D10.6",
-            "LogicalJoin.DeriveStats (cardinality.EstimateFullJoinRowCount)",
-        ))
+        if let Some(existing) = self.base.plan.stats_info() {
+            // Reload GroupNDVs since colGroups may have changed.
+            let mut stats = (**existing).clone();
+            stats.group_ndvs = self.get_group_ndvs(col_groups, child_stats);
+            let stats = Arc::new(stats);
+            self.base.plan.set_stats(Some(Arc::clone(&stats)));
+            return Ok(stats);
+        }
+        let (left_profile, right_profile) = (&child_stats[0], &child_stats[1]);
+        let (left_join_keys, right_join_keys, _, _) = self.get_join_keys();
+        let child0 = self.base.children[0];
+        let child1 = self.base.children[1];
+        self.equal_cond_out_cnt = crate::cardinality::estimate_full_join_row_count(
+            ctx,
+            self.equal_conditions.is_empty(),
+            left_profile,
+            right_profile,
+            &left_join_keys,
+            &right_join_keys,
+            ctx.arena.get(child0).schema(&ctx.arena),
+            ctx.arena.get(child1).schema(&ctx.arena),
+            &[],
+            &[],
+        );
+        if self.join_type == JoinType::SemiJoin || self.join_type == JoinType::AntiSemiJoin {
+            let mut col_ndvs = HashMap::with_capacity(left_profile.col_ndvs.len());
+            for (&id, &c) in &left_profile.col_ndvs {
+                col_ndvs.insert(id, c * SelectionFactor);
+            }
+            let stats = Arc::new(StatsInfo {
+                row_count: left_profile.row_count * SelectionFactor,
+                col_ndvs,
+                ..Default::default()
+            });
+            self.base.plan.set_stats(Some(Arc::clone(&stats)));
+            return Ok(stats);
+        }
+        let self_schema = self.sp.schema(&self.base.children, &ctx.arena);
+        if self.join_type == JoinType::LeftOuterSemiJoin
+            || self.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            let mut col_ndvs = HashMap::with_capacity(self_schema.len());
+            for (&id, &c) in &left_profile.col_ndvs {
+                col_ndvs.insert(id, c);
+            }
+            col_ndvs.insert(self_schema.columns[self_schema.len() - 1].unique_id, 2.0);
+            let group_ndvs = self.get_group_ndvs(col_groups, child_stats);
+            let stats = Arc::new(StatsInfo {
+                row_count: left_profile.row_count,
+                col_ndvs,
+                group_ndvs,
+                ..Default::default()
+            });
+            self.base.plan.set_stats(Some(Arc::clone(&stats)));
+            return Ok(stats);
+        }
+        let mut count = self.equal_cond_out_cnt;
+        if self.join_type == JoinType::LeftOuterJoin {
+            count = tidb_base::gostd::math::max(count, left_profile.row_count);
+        } else if self.join_type == JoinType::RightOuterJoin {
+            count = tidb_base::gostd::math::max(count, right_profile.row_count);
+        }
+        let mut col_ndvs = HashMap::with_capacity(self_schema.len());
+        for (&id, &c) in &left_profile.col_ndvs {
+            col_ndvs.insert(id, tidb_base::gostd::math::min(c, count));
+        }
+        for (&id, &c) in &right_profile.col_ndvs {
+            col_ndvs.insert(id, tidb_base::gostd::math::min(c, count));
+        }
+        let group_ndvs = self.get_group_ndvs(col_groups, child_stats);
+        let stats = Arc::new(StatsInfo {
+            row_count: count,
+            col_ndvs,
+            group_ndvs,
+            ..Default::default()
+        });
+        self.base.plan.set_stats(Some(Arc::clone(&stats)));
+        Ok(stats)
     }
 
     /// ExtractColGroups implements the base.LogicalPlan.<12th> interface.

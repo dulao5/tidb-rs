@@ -648,7 +648,8 @@ fn full_join_is_blocked_not_inner() {
 }
 
 /// Every interface method Go's `LogicalJoin` overrides is explicit: the ones of later
-/// blocks return their block's `blocked` error, never the `BaseLogicalPlan` default.
+/// blocks return their block's `blocked` error, never the `BaseLogicalPlan` default
+/// (`DeriveStats` is ported, with the join reorder that needs it).
 #[test]
 fn join_trait_methods_are_explicit() {
     build_ok(
@@ -684,10 +685,6 @@ fn join_trait_methods_are_explicit() {
                     .map(|_| ())
             });
             assert_eq!(block(exhaust).as_deref(), Some("D10.3"));
-            let stats = with_detached(ctx, id, |n, ctx| {
-                n.derive_stats(ctx, id, &[], &[]).map(|_| ())
-            });
-            assert_eq!(block(stats).as_deref(), Some("D10.6"));
             let explain = ctx.arena.get(id).explain_info(ctx).map(|_| ());
             assert_eq!(block(explain).as_deref(), Some("D10.9"));
             let fd = join_of(ctx, id).extract_fd();
