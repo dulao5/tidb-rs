@@ -11,9 +11,10 @@
 //! - `IsV2` is always true, so `Upsert` (the v1 / v2 switch) is never called by the domain
 //!   (spec §5.4); it is ported for completeness. Its "destroy the old objects" closure has
 //!   nothing to do in Rust: the old versions are dropped with the slice.
-//! - `gcOldVersion` needs `meta.GetOldestSchemaVersion`, which reads the MVCC history of
-//!   the schema version key through `store/helper` (TiKV's MVCC debug API). That is a
-//!   boundary stub (see the function); `Data` keeps the old items until it is ported.
+//! - `gcOldVersion` queries `meta.GetOldestSchemaVersion` through `Storage::mvcc_storage()`
+//!   (`N0` dependency inversion for `store/helper`). `Insert` invokes an optional injected
+//!   [`GcOldVersionTrigger`] after releasing `mu` so `Domain` can drive `gc_old_version`
+//!   asynchronously on `ControlRuntime` without `tidb-infoschema` calling `Handle::current()`.
 //! - metrics (`infoschema_metrics.*Counter`) are not ported (spec §4 item 3).
 
 use std::collections::HashMap;
@@ -70,12 +71,18 @@ struct Inner {
     last_check_time: Option<Instant>,
 }
 
+/// Callback invoked by [`InfoCache::insert`] (after releasing `mu`) when the GC check
+/// threshold (`version > last_check_version + 128 && elapsed > 60s`) triggers.
+/// `Domain` wires this to spawn [`InfoCache::gc_old_version`] onto `ControlRuntime`.
+pub type GcOldVersionTrigger = Arc<dyn Fn(i64) + Send + Sync>;
+
 /// InfoCache handles information schema, including getting and setting.
 /// The cache behavior, however, is transparent and under automatic management.
 /// It only promised to cache the infoschema, if it is newer than all the cached.
 pub struct InfoCache {
     mu: RwLock<Inner>,
     r: Option<Arc<dyn Requirement>>,
+    gc_trigger: RwLock<Option<GcOldVersionTrigger>>,
     /// `Data`: shared by every version the domain builds.
     pub data: Arc<Data>,
 }
@@ -94,6 +101,7 @@ pub fn new_cache(r: Option<Arc<dyn Requirement>>, capacity: usize) -> InfoCache 
             last_check_time: None,
         }),
         r,
+        gc_trigger: RwLock::new(None),
         data: info_data,
     }
 }
@@ -338,56 +346,82 @@ impl InfoCache {
             "schema ts" => schema_ts,
             "schema version" => version,
         );
-        let mut h = self.mu.write();
+        let mut trigger_gc_version: Option<i64> = None;
+        let inserted = {
+            let mut h = self.mu.write();
 
-        if h.last_check_version == 0 {
-            h.last_check_version = version;
-            h.last_check_time = Some(Instant::now());
-        } else if version > h.last_check_version + GC_CHECK_INTERVAL
-            && h.last_check_time
-                .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
-        {
-            h.last_check_version = version;
-            h.last_check_time = Some(Instant::now());
-            self.gc_old_version(h.last_check_version);
-        }
+            if h.last_check_version == 0 {
+                h.last_check_version = version;
+                h.last_check_time = Some(Instant::now());
+            } else if version > h.last_check_version + GC_CHECK_INTERVAL
+                && h.last_check_time
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+            {
+                h.last_check_version = version;
+                h.last_check_time = Some(Instant::now());
+                trigger_gc_version = Some(h.last_check_version);
+            }
 
-        // assume this is the timestamp order as well
-        let i = search_version(&h.cache, version);
+            // assume this is the timestamp order as well
+            let i = search_version(&h.cache, version);
 
-        // cached entry
-        if i < h.cache.len() && h.cache[i].infoschema.schema_meta_version() == version {
-            // IsV2 is true for both (spec §1.2).
-            // update timestamp if it is not 0 and cached one is 0
-            if schema_ts > 0 && h.cache[i].timestamp == 0 {
-                h.cache[i].timestamp = schema_ts as i64;
+            // cached entry
+            if i < h.cache.len() && h.cache[i].infoschema.schema_meta_version() == version {
+                // IsV2 is true for both (spec §1.2).
+                // update timestamp if it is not 0 and cached one is 0
+                if schema_ts > 0 && h.cache[i].timestamp == 0 {
+                    h.cache[i].timestamp = schema_ts as i64;
+                } else {
+                    // update infoschema if it's infoschema v2
+                    h.cache[i].infoschema = is;
+                }
+                true
             } else {
-                // update infoschema if it's infoschema v2
-                h.cache[i].infoschema = is;
+                let entry = SchemaAndTimestamp {
+                    infoschema: is,
+                    timestamp: schema_ts as i64,
+                };
+                if h.cache.len() < h.capacity {
+                    // has free space, grown the slice
+                    h.cache.insert(i, entry);
+                    if h.cache.len() == 1 {
+                        h.first_known_schema_version = version;
+                    }
+                    true
+                } else if i < h.cache.len() {
+                    // drop older schema
+                    h.cache.pop();
+                    h.cache.insert(i, entry);
+                    true
+                } else {
+                    // older than all cached schemas, refuse to cache it
+                    false
+                }
             }
-            return true;
-        }
-
-        let entry = SchemaAndTimestamp {
-            infoschema: is,
-            timestamp: schema_ts as i64,
         };
-        if h.cache.len() < h.capacity {
-            // has free space, grown the slice
-            h.cache.insert(i, entry);
-            if h.cache.len() == 1 {
-                h.first_known_schema_version = version;
-            }
-        } else if i < h.cache.len() {
-            // drop older schema
-            h.cache.pop();
-            h.cache.insert(i, entry);
-        } else {
-            // older than all cached schemas, refuse to cache it
-            return false;
+
+        if let Some(current_version) = trigger_gc_version
+            && let Some(trigger) = self.gc_trigger.read().clone()
+        {
+            trigger(current_version);
         }
 
-        true
+        inserted
+    }
+
+    /// Installs or clears the callback invoked when [`InfoCache::insert`] crosses the
+    /// `gcOldVersion` threshold (`version > last_check_version + 128 && elapsed > 60s`).
+    // glue: N0 dependency inversion so Domain schedules InfoCache::gc_old_version on ControlRuntime
+    pub fn set_gc_trigger(&self, trigger: Option<GcOldVersionTrigger>) {
+        *self.gc_trigger.write() = trigger;
+    }
+
+    /// Backdates `last_check_time` so `Domain` integration tests can exercise the
+    /// `> 60s && delta > 128` GC trigger without sleeping.
+    // glue: test helper for Domain ControlRuntime GC wiring
+    #[doc(hidden)]
+    pub fn backdate_gc_check_time_for_test(&self, age: Duration) {
+        self.mu.write().last_check_time = Some(Instant::now() - age);
     }
 
     /// InsertEmptySchemaVersion inserts empty schema version into a map. If exceeded the
@@ -409,15 +443,36 @@ impl InfoCache {
         }
     }
 
-    /// `gcOldVersion`: `meta.GetOldestSchemaVersion` reads the MVCC history of the schema
-    /// version key with `store/helper` (TiKV's MVCC debug API, not ported); the old items
-    /// stay in `Data` until then (spec §10).
-    // glue: stub of InfoCache.gcOldVersion, blocked-by:D06.2 (meta.GetOldestSchemaVersion needs store/helper's MVCC API)
-    fn gc_old_version(&self, current_version: i64) {
-        let _ = &self.r;
-        tidb_base::log_debug!(
-            "GC compact old schema version skipped: meta.GetOldestSchemaVersion is not ported",
+    /// `gcOldVersion`: reads the oldest schema version from TiKV MVCC history via
+    /// [`crate::meta::get_oldest_schema_version`] and compacts obsolete items in `Data`.
+    // go: InfoCache.gcOldVersion L2 (async method driven on ControlRuntime via GcOldVersionTrigger; N0 no Handle::current in rank 9)
+    pub async fn gc_old_version(&self, current_version: i64) {
+        let Some(r) = self.r.as_ref() else {
+            return;
+        };
+        let store = r.store();
+        let Some(mvcc) = store.mvcc_storage() else {
+            return;
+        };
+        let version = match crate::meta::get_oldest_schema_version(mvcc).await {
+            Ok(v) => v,
+            Err(err) => {
+                tidb_base::log_warn!(
+                    "failed to GC old schema version",
+                    "error" => &err,
+                );
+                return;
+            }
+        };
+        let start = Instant::now();
+        let (deleted, total) = self.data.gc_old_version(version);
+        tidb_base::log_info!(
+            "GC compact old schema version",
             "current version" => current_version,
+            "oldest version" => version,
+            "deleted" => deleted,
+            "total" => total,
+            "takes" => start.elapsed(),
         );
     }
 }
@@ -784,5 +839,234 @@ mod tests {
             }
             _ => panic!("expected Drifted when latest_ts == 0 in multi-entry cache"),
         }
+    }
+
+    struct MockMvccStore {
+        mvcc: parking_lot::Mutex<Result<tidb_kv::kv::MvccInfo, tidb_base::Error>>,
+        seen: parking_lot::Mutex<Vec<(Vec<u8>, u64)>>,
+    }
+
+    impl tidb_kv::kv::MvccStorage for MockMvccStore {
+        fn get_mvcc_by_encoded_key_with_ts<'a>(
+            &'a self,
+            encoded_key: &'a [u8],
+            start_ts: u64,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::kv::MvccInfo> {
+            self.seen.lock().push((encoded_key.to_vec(), start_ts));
+            let res = self.mvcc.lock().clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    impl tidb_kv::kv::Storage for MockMvccStore {
+        fn begin<'a>(
+            &'a self,
+            _: &'a [tidb_kv::kv::TxnOption],
+        ) -> tidb_kv::kv::KvFuture<'a, Box<dyn tidb_kv::kv::Transaction>> {
+            unimplemented!()
+        }
+        fn get_snapshot(&self, _: tidb_kv::version::Version) -> Arc<dyn tidb_kv::kv::Snapshot> {
+            unimplemented!()
+        }
+        fn get_client(&self) -> Arc<dyn tidb_kv::kv::Client> {
+            unimplemented!()
+        }
+        fn close(&self) -> Result<(), tidb_base::Error> {
+            Ok(())
+        }
+        fn uuid(&self) -> String {
+            "mock-mvcc".to_owned()
+        }
+        fn current_version<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> tidb_kv::kv::KvFuture<'a, tidb_kv::version::Version> {
+            unimplemented!()
+        }
+        fn name(&self) -> String {
+            "mock-mvcc".to_owned()
+        }
+        fn describe(&self) -> String {
+            "mock-mvcc".to_owned()
+        }
+        fn get_min_safe_ts(&self, _: &str) -> u64 {
+            0
+        }
+        fn mvcc_storage(&self) -> Option<&dyn tidb_kv::kv::MvccStorage> {
+            Some(self)
+        }
+    }
+
+    struct MockReq(Arc<dyn tidb_kv::kv::Storage>);
+    impl Requirement for MockReq {
+        fn store(&self) -> Arc<dyn tidb_kv::kv::Storage> {
+            Arc::clone(&self.0)
+        }
+    }
+
+    #[test]
+    fn get_oldest_schema_version_and_gc_old_version_compact_safely() {
+        use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
+        use tidb_kv::kv::{MvccInfo, MvccWrite, MvccWriteType};
+        use tidb_model::{DBInfo, TableInfo};
+        use tidb_parser::model::CIStr;
+
+        // 1. Verify meta::get_oldest_schema_version reads writes.last() with start_ts = u64::MAX
+        //    and exact mSchemaVersionKey encoding.
+        let store = Arc::new(MockMvccStore {
+            mvcc: parking_lot::Mutex::new(Ok(MvccInfo {
+                has_lock: false,
+                writes: vec![
+                    MvccWrite {
+                        write_type: MvccWriteType::Put,
+                        start_ts: 300,
+                        commit_ts: 301,
+                        short_value: b"200".to_vec(),
+                    },
+                    MvccWrite {
+                        write_type: MvccWriteType::Put,
+                        start_ts: 200,
+                        commit_ts: 201,
+                        short_value: b"100".to_vec(),
+                    },
+                    MvccWrite {
+                        write_type: MvccWriteType::Put,
+                        start_ts: 100,
+                        commit_ts: 101,
+                        short_value: b"5".to_vec(),
+                    },
+                ],
+            })),
+            seen: parking_lot::Mutex::new(Vec::new()),
+        });
+
+        let oldest = futures::executor::block_on(crate::meta::get_oldest_schema_version(&*store))
+            .expect("oldest schema version");
+        assert_eq!(oldest, 5);
+        {
+            let seen = store.seen.lock();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].1, u64::MAX);
+            let mut expected = Vec::new();
+            expected.extend_from_slice(b"m");
+            tidb_codec::encode_bytes(&mut expected, b"SchemaVersionKey");
+            tidb_codec::encode_uint(
+                &mut expected,
+                u64::from(crate::structure::TypeFlag::StringData.0),
+            );
+            assert_eq!(seen[0].0, expected);
+        }
+
+        // Empty writes -> Go's exact error message.
+        let empty_store = MockMvccStore {
+            mvcc: parking_lot::Mutex::new(Ok(MvccInfo::default())),
+            seen: parking_lot::Mutex::new(Vec::new()),
+        };
+        let err = futures::executor::block_on(crate::meta::get_oldest_schema_version(&empty_store))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("There is no Write MVCC info for the schema version key"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Populate InfoCache::data with multi-version table entries at v1, v3, v8, v200.
+        //    Running gc_old_version with oldest=5 removes v1 while keeping v3 (D06.3 spec §9
+        //    item 7 cut-boundary protection) so a reader pinned at v5 still sees v3, and v200
+        //    sees v200.
+        let req: Arc<dyn Requirement> =
+            Arc::new(MockReq(Arc::clone(&store) as Arc<dyn tidb_kv::kv::Storage>));
+        let ic = Arc::new(new_cache(Some(req), 16));
+        let db_name = CIStr::new("test");
+        ic.data.add_db(
+            1,
+            DBInfo {
+                id: 1,
+                name: db_name.clone(),
+                ..Default::default()
+            },
+        );
+        for v in [1_i64, 3, 8, 200] {
+            let tbl = Arc::new(TableInfo {
+                id: 10,
+                name: CIStr::new("t1"),
+                dbid: 1,
+                state: tidb_model::StatePublic,
+                version: v as u16,
+                ..Default::default()
+            });
+            let t = crate::table::table_from_meta(crate::autoid::Allocators::default(), tbl)
+                .expect("table");
+            ic.data.add(
+                crate::infoschema_v2::TableItem {
+                    db_name: db_name.clone(),
+                    db_id: 1,
+                    table_name: CIStr::new("t1"),
+                    table_id: 10,
+                    schema_version: v,
+                    tomb: false,
+                },
+                t,
+            );
+        }
+        let mut is_v1 = new_info_schema_v2(None, None, Arc::clone(&ic.data));
+        Arc::make_mut(&mut is_v1.misc).schema_meta_version = 1;
+        let is_v1 = Arc::new(is_v1);
+        let mut is_v5 = new_info_schema_v2(None, None, Arc::clone(&ic.data));
+        Arc::make_mut(&mut is_v5.misc).schema_meta_version = 5;
+        let is_v5 = Arc::new(is_v5);
+        let mut is_v200 = new_info_schema_v2(None, None, Arc::clone(&ic.data));
+        Arc::make_mut(&mut is_v200.misc).schema_meta_version = 200;
+        let is_v200 = Arc::new(is_v200);
+
+        // Before GC, v1 reader sees version 1.
+        assert!(is_v1.table_item_by_id(10).is_some());
+
+        // Trigger callback fires only when version > last_check_version + 128 AND elapsed > 60s.
+        let triggered = Arc::new(AtomicI64::new(0));
+        let triggered_cb = Arc::clone(&triggered);
+        let ic_cb = Arc::clone(&ic);
+        ic.set_gc_trigger(Some(Arc::new(move |ver| {
+            // Must be able to acquire `ic.mu.read()` inside trigger (proves mu was released!).
+            let _ = ic_cb.size();
+            triggered_cb.store(ver, AtomicOrdering::SeqCst);
+        })));
+        ic.insert(Arc::clone(&is_v5), 100);
+        assert_eq!(triggered.load(AtomicOrdering::SeqCst), 0);
+        // Backdate last_check_time > 60s ago so threshold fires deterministically.
+        ic.mu.write().last_check_time = Some(Instant::now() - Duration::from_secs(61));
+        ic.insert(Arc::clone(&is_v200), 300);
+        assert_eq!(triggered.load(AtomicOrdering::SeqCst), 200);
+
+        // Run gc_old_version: compacts obsolete v1 (< oldest=5) while keeping v3 for the v5
+        // pinned reader and v8/v200 for newer readers.
+        futures::executor::block_on(ic.gc_old_version(200));
+        assert!(
+            is_v1.table_item_by_id(10).is_none(),
+            "v1 item must be compacted once oldest_version=5"
+        );
+        assert!(is_v5.table_item_by_id(10).is_some());
+        assert_eq!(
+            futures::executor::block_on(is_v5.table_by_name(
+                crate::infoschema_v2::Ctx::default(),
+                &db_name,
+                &CIStr::new("t1"),
+            ))
+            .expect("v5 reader still sees v3 table")
+            .meta()
+            .version,
+            3
+        );
+        assert_eq!(
+            futures::executor::block_on(is_v200.table_by_name(
+                crate::infoschema_v2::Ctx::default(),
+                &db_name,
+                &CIStr::new("t1"),
+            ))
+            .expect("v200 reader still sees v200 table")
+            .meta()
+            .version,
+            200
+        );
     }
 }

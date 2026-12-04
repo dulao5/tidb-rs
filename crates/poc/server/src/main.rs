@@ -170,9 +170,10 @@ struct Args {
     /// `tidb-mysql-protocol`, retired in Part 2g-2).
     #[arg(long, default_value = "server", value_parser = ["poc", "server"])]
     protocol_engine: String,
-    /// Schema sync engine (D06.5 spec §3 Phase 0): `poc` (legacy `poc-domain` sync loop,
-    /// default) or `domain` (ported `tidb-domain` `EtcdSchemaSyncer` + `Domain::load_schema_in_loop`).
-    #[arg(long, default_value = "poc", value_parser = ["poc", "domain"])]
+    /// Schema sync engine (D06.5 spec §3 Phase 2): `domain` (ported `tidb-domain`
+    /// `EtcdSchemaSyncer` + `Domain::load_schema_in_loop` + dual-stack MDL + stats loop,
+    /// default) or `poc` (rollback flag to legacy `poc-domain` sync loop).
+    #[arg(long, default_value = "domain", value_parser = ["poc", "domain"])]
     schema_sync_engine: String,
     /// Record which engine ran each connection's last statement and serve it on the status
     /// port as `GET /debug/route?conn=<id>` (the test harness's coverage census, #260; off by
@@ -988,8 +989,8 @@ fn main() {
         .await
         .map_err(|e| std::io::Error::other(format!("load mysql.* privilege tables: {e}")))?;
         // `Domain::init_domain_sys_vars` (inside `SchemaSync::start_on`) sets the process-wide
-        // callback to `PocStorage`; chain `data_store` behind it so both data-plane and
-        // control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`.
+        // callback to `Domain`'s control-plane `TikvStore`; chain `data_store` behind it so both
+        // data-plane and control-plane `PdOracle`s track `tidb_low_resolution_tso_update_interval`.
         if sync.is_some() {
             install_low_resolution_tso_hook(std::sync::Arc::downgrade(&data_store));
             let tso_ms = tidb_sessionctx::variable::tidb_vars::LowResolutionTSOUpdateInterval
@@ -1856,7 +1857,7 @@ mod tests {
     #[test]
     fn schema_sync_engine_cli_parsing() {
         let default_args = Args::try_parse_from(["tidb-server", "--pd", "127.0.0.1:2379"]).unwrap();
-        assert_eq!(default_args.schema_sync_engine, "poc");
+        assert_eq!(default_args.schema_sync_engine, "domain");
 
         let domain_args = Args::try_parse_from([
             "tidb-server",
