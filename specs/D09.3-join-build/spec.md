@@ -130,7 +130,7 @@ tracker `data/func_blocks.tsv` 中 block 为 `D09.3` 的函数共 **73** 个。*
 | 第 B 部分：逻辑优化用的 `LogicalJoin` 方法 | 11 | 外连接化简、常量传播、等值条件整理、半连接改写、列裁剪辅助 | 第 A 部分 |
 | 第 C 部分：`LogicalApply`、子查询用的 apply 构建、LATERAL | 14 | `LogicalApply` 算子，`buildApplyWithJoinType` / `buildSemiApply` / `buildSemiJoin` / `buildLateralJoin`，`Decorrelate`、`ColumnSubstituteAll` | 第 A、B 部分；与 D09.6 同步；LATERAL 另需 D02.2 |
 | 第 D 部分：集合运算用的 join | 2 | `buildSemiJoinForSetOperator`、`unionJoinFieldType` | 第 A 部分；随 D09.5 |
-| 第 E 部分：物理枚举用的 MPP hint 检查 | 2 | `hasMPPJoinHints`、`isJoinHintSupportedInMPPMode` | 随 D10.3 的 join 部分 |
+| 第 E 部分：物理枚举用的 MPP hint 检查 | 2 | `hasMPPJoinHints`、`isJoinHintSupportedInMPPMode` | 已随 D10.3 的 join 部分移植（VS-Join VSJ-03，`core/logical_plan_builder.rs`，[D10.3 物理 join spec](../D10.3-physical-join/spec.md)） |
 | 豁免（EXC.B） | 4 | 只有 cascades 优化器调用 | 不移植 |
 | **合计** | **73** | `2 + 38 + 11 + 14 + 2 + 2 + 4 = 73` | — |
 
@@ -174,7 +174,7 @@ tracker `data/func_blocks.tsv` 中 block 为 `D09.3` 的函数共 **73** 个。*
 
 ### 3.5 第 E 部分：物理枚举用的 MPP hint 检查（2 个，随 D10.3）
 
-`hasMPPJoinHints`（`:7858`）、`isJoinHintSupportedInMPPMode`（`:7863`），只被 `exhaust_physical_plans.go:2126-2127` 调用。理由：没有出边的小函数，调用方是 D10.3 的 join 枚举，随它移植，计入 D09.3。
+`hasMPPJoinHints`（`:7858`）、`isJoinHintSupportedInMPPMode`（`:7863`），只被 `exhaust_physical_plans.go:2126-2127` 调用。理由：没有出边的小函数，调用方是 D10.3 的 join 枚举，随它移植，计入 D09.3。状态：已移植（VS-Join VSJ-03）。
 
 ### 3.6 豁免（EXC.B：只有 cascades 优化器调用，4 个）
 

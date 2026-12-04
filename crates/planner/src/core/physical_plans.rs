@@ -43,6 +43,7 @@ use tidb_base::kv::StoreType;
 use tidb_execdetails::tracing::opt_trace::{CandidatePlanTrace, PlanTrace};
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode};
 use tidb_expression::ast_funcs as ast;
+use tidb_expression::builtin_compare::CompareFunc;
 use tidb_expression::util::{extract_cor_columns, extract_dependent_columns};
 use tidb_expression::{Column, CorrelatedColumn, ExprRef, Schema};
 use tidb_model::{
@@ -55,6 +56,7 @@ use tidb_sessionctx::ranger::Range;
 use tidb_sessionctx::stmtctx::{StatementContext, UsedStatsInfoForTable};
 use tidb_statistics::HistColl;
 use tidb_types::context::Context as TypeContext;
+use tidb_types::datum::{Datum, EmptyDatumSize};
 use tidb_types::field_name::NameSlice;
 use tidb_types::field_type::new_field_type;
 
@@ -65,7 +67,7 @@ use crate::core::plan_cost_ver1::get_tbl_stats;
 use crate::core::plan_to_pb::find_column_info_by_id;
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::core::util::{PhysicalSchemaProducer, clone_physical_plan};
-use crate::logicalop::LogicalAggregation;
+use crate::logicalop::{JoinType, LogicalAggregation, LogicalJoin};
 use crate::physicalop::{
     BasePhysicalPlan, PhysicalPlanRef, base_physical_plan, make_mut_plan, new_base_physical_plan,
 };
@@ -1853,6 +1855,474 @@ impl PhysicalPlan for PhysicalTopN {
     // glue: dispatch (Go PhysicalTopN.ExplainNormalizedInfo, ported in core/explain.rs)
     fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
         crate::core::explain::top_n_explain_normalized_info(self, ctx)
+    }
+}
+
+/// `unsafe.Sizeof(basePhysicalJoin{})`: Go's size on 64-bit targets (`PhysicalMergeJoin`'s
+/// 504 bytes less its `CompareFuncs` slice and `Desc`, measured with Go v8.5.8 on arm64).
+const EMPTY_BASE_PHYSICAL_JOIN_SIZE: i64 = 472;
+/// `size.SizeOfInterface`.
+const SIZE_OF_INTERFACE: i64 = 16;
+/// `size.SizeOfUint`.
+const SIZE_OF_UINT: i64 = 8;
+/// `size.SizeOfFunc`.
+const SIZE_OF_FUNC: i64 = 8;
+
+/// `basePhysicalJoin` embeds `physicalSchemaProducer` and holds the shared fields of the
+/// physical join operators (`PhysicalHashJoin`, `PhysicalMergeJoin`; the index joins come
+/// with the index join planning). Go's `PhysicalJoin` interface (`PhysicalJoinImplement`,
+/// `getInnerChildIdx`, `GetJoinType`) is these methods on the embedded struct.
+///
+/// The condition slices are Go's `expression.CNFExprs`; the key slices share the column
+/// `Arc`s of the logical join (`M-EXPR`).
+#[derive(Clone, Debug, Default)]
+pub struct BasePhysicalJoin {
+    /// The embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// JoinType.
+    pub join_type: JoinType,
+
+    /// LeftConditions.
+    pub left_conditions: Vec<ExprRef>,
+    /// RightConditions.
+    pub right_conditions: Vec<ExprRef>,
+    /// OtherConditions.
+    pub other_conditions: Vec<ExprRef>,
+
+    /// InnerChildIdx.
+    pub inner_child_idx: isize,
+    /// OuterJoinKeys.
+    pub outer_join_keys: Vec<Arc<Column>>,
+    /// InnerJoinKeys.
+    pub inner_join_keys: Vec<Arc<Column>>,
+    /// LeftJoinKeys.
+    pub left_join_keys: Vec<Arc<Column>>,
+    /// RightJoinKeys.
+    pub right_join_keys: Vec<Arc<Column>>,
+    /// IsNullEQ is used for cases like Except statement where null key should be matched with null key.
+    /// <1,null> is exactly matched with <1,null>, where the null value should not be filtered and
+    /// the null is exactly matched with null only. (while in NAAJ null value should also be matched
+    /// with other non-null item as well)
+    pub is_null_eq: Vec<bool>,
+    /// DefaultValues.
+    pub default_values: Vec<Datum>,
+
+    /// LeftNAJoinKeys.
+    pub left_na_join_keys: Vec<Arc<Column>>,
+    /// RightNAJoinKeys.
+    pub right_na_join_keys: Vec<Arc<Column>>,
+}
+
+impl BasePhysicalJoin {
+    // go: basePhysicalJoin.GetJoinType L1
+    pub fn get_join_type(&self) -> JoinType {
+        self.join_type
+    }
+
+    /// PhysicalJoinImplement implements base.PhysicalJoin interface.
+    // go: basePhysicalJoin.PhysicalJoinImplement L1
+    pub fn physical_join_implement(&self) {}
+
+    // go: basePhysicalJoin.getInnerChildIdx L1
+    pub fn get_inner_child_idx(&self) -> isize {
+        self.inner_child_idx
+    }
+
+    // go: basePhysicalJoin.cloneForPlanCacheWithSelf L1 [M-SELF, M-CTX, M-EXPR]
+    pub fn clone_for_plan_cache_with_self(&self) -> Option<BasePhysicalJoin> {
+        let base = self.sp.clone_for_plan_cache_with_self()?;
+        let mut default_values = Vec::new();
+        for d in &self.default_values {
+            default_values.push(d.clone_datum());
+        }
+        Some(BasePhysicalJoin {
+            sp: base,
+            join_type: self.join_type,
+            left_conditions: clone_exprs(&self.left_conditions),
+            right_conditions: clone_exprs(&self.right_conditions),
+            other_conditions: clone_exprs(&self.other_conditions),
+            inner_child_idx: self.inner_child_idx,
+            outer_join_keys: clone_cols(&self.outer_join_keys),
+            inner_join_keys: clone_cols(&self.inner_join_keys),
+            left_join_keys: clone_cols(&self.left_join_keys),
+            right_join_keys: clone_cols(&self.right_join_keys),
+            is_null_eq: self.is_null_eq.clone(),
+            default_values,
+            left_na_join_keys: clone_cols(&self.left_na_join_keys),
+            right_na_join_keys: clone_cols(&self.right_na_join_keys),
+        })
+    }
+
+    /// Go's `cloneWithSelf` leaves `IsNullEQ` nil (it is not copied); so does this.
+    // go: basePhysicalJoin.cloneWithSelf L1 [M-SELF, M-CTX, M-EXPR]
+    pub fn clone_with_self(&self) -> Result<BasePhysicalJoin, Error> {
+        let base = self.sp.clone_with_self()?;
+        let mut default_values = Vec::new();
+        for d in &self.default_values {
+            default_values.push(d.clone_datum());
+        }
+        Ok(BasePhysicalJoin {
+            sp: base,
+            join_type: self.join_type,
+            left_conditions: clone_exprs(&self.left_conditions),
+            right_conditions: clone_exprs(&self.right_conditions),
+            other_conditions: clone_exprs(&self.other_conditions),
+            inner_child_idx: self.inner_child_idx,
+            outer_join_keys: clone_cols(&self.outer_join_keys),
+            inner_join_keys: clone_cols(&self.inner_join_keys),
+            left_join_keys: clone_cols(&self.left_join_keys),
+            right_join_keys: clone_cols(&self.right_join_keys),
+            left_na_join_keys: clone_cols(&self.left_na_join_keys),
+            right_na_join_keys: clone_cols(&self.right_na_join_keys),
+            default_values,
+            is_null_eq: Vec::new(),
+        })
+    }
+
+    /// ExtractCorrelatedCols implements op.PhysicalPlan interface.
+    // go: basePhysicalJoin.ExtractCorrelatedCols L1
+    pub fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        let mut cor_cols = Vec::with_capacity(
+            self.left_conditions.len() + self.right_conditions.len() + self.other_conditions.len(),
+        );
+        for fun in &self.left_conditions {
+            cor_cols.extend(extract_cor_columns(fun));
+        }
+        for fun in &self.right_conditions {
+            cor_cols.extend(extract_cor_columns(fun));
+        }
+        for fun in &self.other_conditions {
+            cor_cols.extend(extract_cor_columns(fun));
+        }
+        cor_cols
+    }
+
+    /// MemoryUsage return the memory usage of basePhysicalJoin. Go counts
+    /// `cap(p.RightNAJoinKeys)` twice and not `cap(p.RightJoinKeys)`; so does this.
+    // go: basePhysicalJoin.MemoryUsage L1
+    pub fn memory_usage(&self) -> i64 {
+        let mut sum = EMPTY_BASE_PHYSICAL_JOIN_SIZE
+            + self.sp.memory_usage()
+            + self.is_null_eq.capacity() as i64 * SIZE_OF_BOOL
+            + (self.left_conditions.capacity()
+                + self.right_conditions.capacity()
+                + self.other_conditions.capacity()) as i64
+                * SIZE_OF_INTERFACE
+            + (self.outer_join_keys.capacity()
+                + self.inner_join_keys.capacity()
+                + self.left_join_keys.capacity()
+                + self.right_na_join_keys.capacity()
+                + self.left_na_join_keys.capacity()
+                + self.right_na_join_keys.capacity()) as i64
+                * SIZE_OF_POINTER
+            + self.default_values.capacity() as i64 * EmptyDatumSize;
+
+        for cond in &self.left_conditions {
+            sum += cond.memory_usage();
+        }
+        for cond in &self.right_conditions {
+            sum += cond.memory_usage();
+        }
+        for cond in &self.other_conditions {
+            sum += cond.memory_usage();
+        }
+        for col in &self.left_join_keys {
+            sum += col.memory_usage();
+        }
+        for col in &self.right_join_keys {
+            sum += col.memory_usage();
+        }
+        for col in &self.inner_join_keys {
+            sum += col.memory_usage();
+        }
+        for col in &self.outer_join_keys {
+            sum += col.memory_usage();
+        }
+        for datum in &self.default_values {
+            sum += datum.mem_usage();
+        }
+        for col in &self.left_na_join_keys {
+            sum += col.memory_usage();
+        }
+        for col in &self.right_na_join_keys {
+            sum += col.memory_usage();
+        }
+        sum
+    }
+}
+
+/// PhysicalHashJoin represents hash join implementation of LogicalJoin.
+///
+/// `EqualConditions` / `NAEqualConditions` (`[]*expression.ScalarFunction`) are `Vec<ExprRef>`
+/// whose elements are all scalar functions, as in `LogicalJoin`. Go's `runtimeFilterList` is
+/// not carried: runtime filters exist only for TiFlash MPP joins (`DEF.MPP`), so it is always
+/// nil on the plans tidb-rs builds.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalHashJoin {
+    /// The embedded `basePhysicalJoin`.
+    pub base_join: BasePhysicalJoin,
+
+    /// Concurrency.
+    pub concurrency: usize,
+    /// EqualConditions.
+    pub equal_conditions: Vec<ExprRef>,
+
+    /// null aware equal conditions
+    pub na_equal_conditions: Vec<ExprRef>,
+
+    /// use the outer table to build a hash table when the outer table is smaller.
+    pub use_outer_to_build: bool,
+
+    /// on which store the join executes.
+    pub store_tp: StoreType,
+    /// `mppShuffleJoin`.
+    pub mpp_shuffle_join: bool,
+}
+
+impl Deref for PhysicalHashJoin {
+    type Target = BasePhysicalJoin;
+
+    // glue: M-SELF (Go struct embedding of basePhysicalJoin)
+    fn deref(&self) -> &BasePhysicalJoin {
+        &self.base_join
+    }
+}
+
+impl DerefMut for PhysicalHashJoin {
+    // glue: M-SELF (Go struct embedding of basePhysicalJoin)
+    fn deref_mut(&mut self) -> &mut BasePhysicalJoin {
+        &mut self.base_join
+    }
+}
+
+impl PhysicalHashJoin {
+    /// RightIsBuildSide return true when right side is build side
+    // go: PhysicalHashJoin.RightIsBuildSide L1
+    pub fn right_is_build_side(&self) -> bool {
+        if self.use_outer_to_build {
+            return self.inner_child_idx == 0;
+        }
+        self.inner_child_idx != 0
+    }
+}
+
+impl PhysicalPlan for PhysicalHashJoin {
+    crate::physical_plan_boilerplate!(HashJoin, base_join);
+
+    /// `ResolveIndices` (`resolve_indices.go`).
+    // glue: dispatch (Go PhysicalHashJoin.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalHashJoin::resolve_indices(self, ctx)
+    }
+
+    /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
+    /// generated `CloneForPlanCache` succeeds (the children; `runtimeFilterList` is always nil,
+    /// see the type's doc; A3 spec §3.3).
+    // glue: A3 spec §3.3 (whether Go's PhysicalHashJoin.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalHashJoin.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalHashJoin::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalHashJoin.Clone L1 [M-CTX, M-EXPR]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let base = self.base_join.clone_with_self()?;
+        let mut cloned = PhysicalHashJoin {
+            base_join: base,
+            concurrency: self.concurrency,
+            use_outer_to_build: self.use_outer_to_build,
+            ..Default::default()
+        };
+        for c in &self.equal_conditions {
+            cloned.equal_conditions.push(Arc::clone(c));
+        }
+        for c in &self.na_equal_conditions {
+            cloned.na_equal_conditions.push(Arc::clone(c));
+        }
+        // `runtimeFilterList` is always nil (see the type's doc).
+        Ok(Arc::new(cloned))
+    }
+
+    /// ExtractCorrelatedCols implements op.PhysicalPlan interface.
+    // go: PhysicalHashJoin.ExtractCorrelatedCols L1
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        let mut cor_cols = Vec::with_capacity(
+            self.equal_conditions.len()
+                + self.na_equal_conditions.len()
+                + self.left_conditions.len()
+                + self.right_conditions.len()
+                + self.other_conditions.len(),
+        );
+        for fun in &self.equal_conditions {
+            cor_cols.extend(extract_cor_columns(fun));
+        }
+        for fun in &self.na_equal_conditions {
+            cor_cols.extend(extract_cor_columns(fun));
+        }
+        for fun in &self.left_conditions {
+            cor_cols.extend(extract_cor_columns(fun));
+        }
+        for fun in &self.right_conditions {
+            cor_cols.extend(extract_cor_columns(fun));
+        }
+        for fun in &self.other_conditions {
+            cor_cols.extend(extract_cor_columns(fun));
+        }
+        cor_cols
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalHashJoin
+    // go: PhysicalHashJoin.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        let mut sum = self.base_join.memory_usage()
+            + SIZE_OF_UINT
+            + SIZE_OF_SLICE
+            + SIZE_OF_BOOL * 2
+            + SIZE_OF_UINT8;
+
+        for expr in &self.equal_conditions {
+            sum += expr.memory_usage();
+        }
+        for expr in &self.na_equal_conditions {
+            sum += expr.memory_usage();
+        }
+        sum
+    }
+}
+
+/// NewPhysicalHashJoin creates a new PhysicalHashJoin from LogicalJoin.
+// go: NewPhysicalHashJoin L1 [M-CTX]
+pub fn new_physical_hash_join(
+    ctx: &PlanCtx<'_>,
+    p: &LogicalJoin,
+    inner_idx: isize,
+    use_outer_to_build: bool,
+    new_stats: Option<Arc<StatsInfo>>,
+    prop: Vec<Option<Arc<PhysicalProperty>>>,
+) -> PhysicalHashJoin {
+    let (left_join_keys, right_join_keys, is_null_eq, _) = p.get_join_keys();
+    let (left_na_join_keys, right_na_join_keys) = p.get_na_join_keys();
+    let base_join = BasePhysicalJoin {
+        left_conditions: p.left_conditions.clone(),
+        right_conditions: p.right_conditions.clone(),
+        other_conditions: p.other_conditions.clone(),
+        left_join_keys,
+        right_join_keys,
+        // NA join keys
+        left_na_join_keys,
+        right_na_join_keys,
+        is_null_eq,
+        join_type: p.join_type,
+        default_values: p.default_values.clone(),
+        inner_child_idx: inner_idx,
+        ..Default::default()
+    };
+    PhysicalHashJoin {
+        base_join,
+        equal_conditions: p.equal_conditions.clone(),
+        na_equal_conditions: p.na_eq_conditions.clone(),
+        concurrency: ctx.vars.hash_join_concurrency() as usize,
+        use_outer_to_build,
+        ..Default::default()
+    }
+    .init(ctx, new_stats, p.query_block_offset(), prop)
+}
+
+/// PhysicalMergeJoin represents merge join implementation of LogicalJoin.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalMergeJoin {
+    /// The embedded `basePhysicalJoin`.
+    pub base_join: BasePhysicalJoin,
+
+    /// CompareFuncs.
+    pub compare_funcs: Vec<CompareFunc>,
+    /// Desc means whether inner child keep desc order.
+    pub desc: bool,
+}
+
+impl Deref for PhysicalMergeJoin {
+    type Target = BasePhysicalJoin;
+
+    // glue: M-SELF (Go struct embedding of basePhysicalJoin)
+    fn deref(&self) -> &BasePhysicalJoin {
+        &self.base_join
+    }
+}
+
+impl DerefMut for PhysicalMergeJoin {
+    // glue: M-SELF (Go struct embedding of basePhysicalJoin)
+    fn deref_mut(&mut self) -> &mut BasePhysicalJoin {
+        &mut self.base_join
+    }
+}
+
+impl PhysicalPlan for PhysicalMergeJoin {
+    crate::physical_plan_boilerplate!(MergeJoin, base_join);
+
+    /// `ResolveIndices` (`resolve_indices.go`).
+    // glue: dispatch (Go PhysicalMergeJoin.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalMergeJoin::resolve_indices(self, ctx)
+    }
+
+    /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
+    /// generated `CloneForPlanCache` succeeds (the children, A3 spec §3.3).
+    // glue: A3 spec §3.3 (whether Go's PhysicalMergeJoin.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalMergeJoin.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalMergeJoin::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// `ExtractCorrelatedCols` (Go's promoted `basePhysicalJoin.ExtractCorrelatedCols`).
+    // glue: dispatch (Go basePhysicalJoin.ExtractCorrelatedCols)
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        self.base_join.extract_correlated_cols()
+    }
+
+    /// Clone implements op.PhysicalPlan interface.
+    // go: PhysicalMergeJoin.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let base = self.base_join.clone_with_self()?;
+        let mut cloned = PhysicalMergeJoin {
+            base_join: base,
+            ..Default::default()
+        };
+        cloned
+            .compare_funcs
+            .extend(self.compare_funcs.iter().cloned());
+        cloned.desc = self.desc;
+        Ok(Arc::new(cloned))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalMergeJoin
+    // go: PhysicalMergeJoin.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.base_join.memory_usage()
+            + SIZE_OF_SLICE
+            + self.compare_funcs.capacity() as i64 * SIZE_OF_FUNC
+            + SIZE_OF_BOOL
     }
 }
 

@@ -113,7 +113,7 @@ VSJ-10（表达式，第二期；等 VSJ-03/05a/06 合入后才开工，见 §7.
 
 两条规则分开写：
 
-- **规则 a（规划器侧，删桩的时点）**：`logical_join.rs` 的 `exhaust_physical_plans` 桩只能在 VSJ-03 与 VSJ-05a **都合入时**删除。`exhaustPhysicalPlans4LogicalJoin` 对每个非 NAAJ join 在 `getHashJoins` / `GetMergeJoin` 之后都调用 `tryToGetIndexJoin`（`exhaust_physical_plans.go:2186-2199`），只合入 VSJ-03 而在 index join 处留桩，会让所有 join 停在桩上。两者可分两个 PR；先合入的那个保留这个桩，后合入的那个删除它。
+- **规则 a（规划器侧，index join 的边界；2026-12-05 由 VSJ-03 修改，见 `specs/D10.3-physical-join/spec.md` §4.4）**：VSJ-03 删除 `logical_join.rs` 的整函数桩，把边界收窄到 `tryToGetIndexJoin`：能从 Go 代码证明它返回 `(nil, false)` 且不告警时照 Go 返回空，否则返回 `blocked-by:D10.3`。`exhaustPhysicalPlans4LogicalJoin` 对每个非 NAAJ join 都调用 `tryToGetIndexJoin`（`exhaust_physical_plans.go:2186-2199`），所以可能有 index join 候选的 join 仍停在桩上，候选集不会静默变少。VSJ-05a 移植 `tryToGetIndexJoin` 时删除这个判断与桩。
 - **规则 b（路由器侧，执行的时点）**：`precheck.rs` 只在 **VSJ-07** 放开 `JOIN`，此时 VSJ-04、VSJ-05b、VSJ-06 都已合入。在此之前，每合入一项，join 语句都在新栈的下一个 `blocked`（1235）处停下、由路由器回退原型（同 D09.3 spec §3.8），新栈不执行任何 join。
 
 ### 4.2 join 重排（VSJ-02）
@@ -251,7 +251,7 @@ Q5、Q7、Q8、Q9、Q10、Q12、Q14、Q19 同 6.2 第 2、3 条；Stock-Level �
 1. **join 重排只移植默认的新框架**；`tidb_opt_enable_advanced_join_reorder=OFF` 与 `tidb_opt_join_reorder_threshold>0` 返回 `blocked`，转 `VS-JoinReorder-Alt`。
 2. **hash join 只移植 v1**；`tidb_hash_join_version=optimized` 时 builder 返回 `blocked`，转 `VS-HashJoinV2`。
 3. **MergeJoin 计划侧在第一期移植**（候选集与 EXPLAIN 一致需要）；执行器 VSJ-11 放第二期（Q12 实测选中）。IndexMergeJoin 计划侧照移植、执行器 `blocked`。
-4. **两条时点规则**（§4.1）：`exhaust_physical_plans` 桩在 VSJ-03 与 VSJ-05a 都合入时才删除（规则 a）；路由器在 VSJ-07 才放开 `JOIN`（规则 b）。
+4. **两条时点规则**（§4.1）：index join 的边界收窄到 `tryToGetIndexJoin`，由 VSJ-05a 删除（规则 a）；路由器在 VSJ-07 才放开 `JOIN`（规则 b）。
 5. **规则 14 的拆分**：`HashJoinCore`、`IndexLookUpJoinCore`、`IndexHashJoinCore` 为同步类型，外壳保留 Go 的 goroutine / channel 结构（§4.4、§4.5）。
 6. **在途控制**：工作项开工时才登记部分（§7.1），不需要规则 15 的例外。
 7. **人手**（Google AI 额度恢复前）：Maya 做 VSJ-02、VSJ-04、VSJ-05（并发与核心结构）；Duet 做 VSJ-01、VSJ-06、VSJ-07，第二期 VSJ-10、VSJ-11；Lucky 审查全部 PR，并主写 N6 HashAgg 试点 spec。Nora / Diana / Lydia 恢复后按工作项重新分配。

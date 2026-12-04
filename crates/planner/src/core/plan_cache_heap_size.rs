@@ -29,9 +29,10 @@ use tidb_types::field_name::NameSlice;
 use crate::PhysicalKind;
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, PhysicalHashAgg, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual,
-    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    BasePhysicalAgg, BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection,
+    PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
+    PhysicalTopN,
 };
 use crate::core::plan_cache_utils::PlanCacheValue;
 use crate::core::point_get_plan::PointGetPlan;
@@ -349,9 +350,49 @@ impl HeapSizer {
                 };
                 self.base_agg(&x.base_agg);
             }
+            PhysicalKind::HashJoin => {
+                let Some(x) = any.downcast_ref::<PhysicalHashJoin>() else {
+                    return; // a test double of the kind
+                };
+                self.base_join(&x.base_join);
+                self.exprs(&x.equal_conditions);
+                self.exprs(&x.na_equal_conditions);
+            }
+            PhysicalKind::MergeJoin => {
+                let Some(x) = any.downcast_ref::<PhysicalMergeJoin>() else {
+                    return; // a test double of the kind
+                };
+                self.base_join(&x.base_join);
+                self.bytes += (x.compare_funcs.capacity()
+                    * size_of::<tidb_expression::builtin_compare::CompareFunc>())
+                    as i64;
+            }
             // Not cacheable yet (instance_cacheable is false): never walked.
             PhysicalKind::NominalSort | PhysicalKind::Simple | PhysicalKind::Explain => {}
         }
+    }
+
+    // glue: A3 spec §3.5
+    fn base_join(&mut self, x: &BasePhysicalJoin) {
+        self.schema(x.sp.schema());
+        self.exprs(&x.left_conditions);
+        self.exprs(&x.right_conditions);
+        self.exprs(&x.other_conditions);
+        for keys in [
+            &x.outer_join_keys,
+            &x.inner_join_keys,
+            &x.left_join_keys,
+            &x.right_join_keys,
+            &x.left_na_join_keys,
+            &x.right_na_join_keys,
+        ] {
+            self.bytes += (keys.capacity() * size_of::<Arc<Column>>()) as i64;
+            for c in keys {
+                self.column(c);
+            }
+        }
+        self.bytes += x.is_null_eq.capacity() as i64;
+        self.datums(&x.default_values);
     }
 
     // glue: A3 spec §3.5
