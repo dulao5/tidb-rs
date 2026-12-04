@@ -1,0 +1,3 @@
+item	block	file	function	go_lines	not_ported
+D09.11-W	D09.11	pkg/planner/core/rule_derive_topn_from_window.go	checkPartitionBy	22	
+D09.11-W	D09.11	pkg/planner/core/rule_derive_topn_from_window.go	windowIsTopN	44	

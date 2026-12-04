@@ -1,13 +1,19 @@
 //! Replays the govec `logicalrules` vectors (VS1-23: the logical operators of the first
 //! vertical slice, D09.14, and their rules: column pruning and projection elimination D09.7,
-//! predicate push down and simplification D09.8, TopN / Limit push down D09.11) against Go
-//! TiDB v8.5.8 (tracker `govec/domains/logicalrules.go`, which documents the record format).
+//! predicate push down and simplification D09.8, TopN / Limit push down and TopN derivation
+//! from a window D09.11) against Go TiDB v8.5.8 (tracker `govec/domains/logicalrules.go`,
+//! which documents the record format).
 //!
 //! Go builds each record's query into a logical plan and records it ("in", expressions as
 //! trees); this replay rebuilds the plan in the arena with Go's plan ids and column ids and
 //! descriptor-only signatures (as the `rangerbuild` replay), runs the same rules in order and
 //! compares the plan after each rule (operators, schemas, expressions with their types) and
 //! the optimizer trace steps with Go's.
+//!
+//! A step where Go panics is DeriveTopNFromWindow on a window without a frame (`row_number()`
+//! with `tidb_enable_pipelined_window_function` off; Go reads the nil `Frame` at
+//! `rule_derive_topn_from_window.go:103`). tidb-rs returns the plan unchanged there (ruling
+//! R52, #731): `r52_window_without_frame_is_not_a_top_n` checks those steps.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -19,6 +25,7 @@ use tidb_base::Error;
 use tidb_base::blocked::{blocked, blocked_by};
 use tidb_base::errors::RedactLogDisable;
 use tidb_execdetails::tracing::opt_trace::{LogicalOptimizeTracer, PlanTrace};
+use tidb_expression::aggregation::new_window_func_desc;
 use tidb_expression::eval::{self, BuiltinFunc};
 use tidb_expression::{
     Column, Constant, CorrelatedColumn, Expr, ExprRef, ScalarFunction, new_schema,
@@ -26,17 +33,20 @@ use tidb_expression::{
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
 use tidb_model::{ColumnInfo, StatePublic, TableInfo, new_extra_handle_col_info};
+use tidb_parser::ast;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_planner::core::rule_column_pruning::ColumnPruner;
+use tidb_planner::core::rule_derive_topn_from_window::DeriveTopNFromWindow;
 use tidb_planner::core::rule_eliminate_projection::ProjectionEliminator;
 use tidb_planner::core::rule_predicate_push_down::PPDSolver;
 use tidb_planner::core::rule_predicate_simplification::PredicateSimplification;
 use tidb_planner::core::rule_topn_push_down::PushDownTopNOptimizer;
 use tidb_planner::logicalop::{
-    DataSource, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort, LogicalTableDual,
-    LogicalTopN,
+    DataSource, FrameBound, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort,
+    LogicalTableDual, LogicalTopN, LogicalWindow, WindowFrame,
 };
+use tidb_planner::property::SortItem;
 use tidb_planner::util::ByItems;
 use tidb_planner::util::handle_cols::new_int_handle_cols;
 use tidb_planner::util::optimizetrace::LogicalOptimizeOp;
@@ -78,6 +88,12 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("predicate_push_down:D08.9", 8),
     ("predicate_simplification:D08.9", 8),
 ];
+
+/// The DeriveTopNFromWindow steps where Go panics on a window without a frame and tidb-rs
+/// keeps the plan (ruling R52), in the committed vectors: every `row_number()` record with
+/// `tidb_opt_derive_topn` on, `tidb_enable_pipelined_window_function` off, and a filter
+/// that reaches the frame check (tracker `logicalrules.go` `lrWindow`).
+const EXPECTED_R52: usize = 28;
 
 /// Whether the record's input plan has an `in(...)` function (see `EXPECTED_BLOCKED`).
 fn has_in(v: &Value) -> bool {
@@ -363,6 +379,54 @@ fn by_items(v: &Value) -> Vec<ByItems> {
         .collect()
 }
 
+fn sort_items(v: &Value) -> Vec<SortItem> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|b| SortItem {
+            col: Arc::new(col_of(b[0]["col"].as_array().unwrap())),
+            desc: b[1].as_bool().unwrap(),
+        })
+        .collect()
+}
+
+fn bound_type(v: &Value) -> ast::BoundType {
+    // Go's ast.BoundType: Following, Preceding, CurrentRow.
+    match v.as_u64().unwrap() {
+        0 => ast::BoundType::Following,
+        1 => ast::BoundType::Preceding,
+        2 => ast::BoundType::CurrentRow,
+        t => panic!("bound type {t}"),
+    }
+}
+
+fn bound_of(v: &Value) -> FrameBound {
+    FrameBound {
+        tp: bound_type(&v[0]),
+        unbounded: v[1].as_bool().unwrap(),
+        num: v[2].as_u64().unwrap(),
+        ..FrameBound::default()
+    }
+}
+
+fn frame_of(v: &Value) -> Option<WindowFrame> {
+    if v.is_null() {
+        return None;
+    }
+    // Go's ast.FrameType: Rows, Ranges, Groups.
+    let tp = match v[0].as_u64().unwrap() {
+        0 => ast::FrameType::Rows,
+        1 => ast::FrameType::Ranges,
+        2 => ast::FrameType::Groups,
+        t => panic!("frame type {t}"),
+    };
+    Some(WindowFrame {
+        tp,
+        start: Some(bound_of(&v[1])),
+        end: Some(bound_of(&v[2])),
+    })
+}
+
 fn schema_of(v: &Value) -> tidb_expression::Schema {
     new_schema(
         v.as_array()
@@ -445,6 +509,10 @@ fn build(ctx: &mut PlanCtx<'_>, v: &Value) -> PlanId {
             ds.un_mutable_handle_cols = handle_of(&v["unmut"]);
             ds.pushed_down_conds = trees(&v["pushed"]);
             ds.all_conds = trees(&v["all"]);
+            assert!(
+                v.get("tiflash").is_none(),
+                "TiFlash paths are not in the vectors"
+            );
             for c in v["tbl_cols"].as_array().unwrap() {
                 ds.append_table_col(Arc::new(col_of(c["col"].as_array().unwrap())));
             }
@@ -468,13 +536,44 @@ fn build(ctx: &mut PlanCtx<'_>, v: &Value) -> PlanId {
             Box::new(l)
         }
         "Sort" => Box::new(LogicalSort::init(by_items(&v["by"]), ctx, qb)),
-        "TopN" => Box::new(LogicalTopN::init(
-            by_items(&v["by"]),
-            v["offset"].as_u64().unwrap(),
-            v["count"].as_u64().unwrap(),
-            ctx,
-            qb,
-        )),
+        "TopN" => {
+            let mut t = LogicalTopN::init(
+                by_items(&v["by"]),
+                v["offset"].as_u64().unwrap(),
+                v["count"].as_u64().unwrap(),
+                ctx,
+                qb,
+            );
+            if let Some(part) = v.get("part") {
+                t.partition_by = sort_items(part);
+            }
+            Box::new(t)
+        }
+        "Window" => {
+            let mut descs = Vec::new();
+            for f in v["funcs"].as_array().unwrap() {
+                let mut d = new_window_func_desc(
+                    &*ctx.expr_ctx,
+                    f[0].as_str().unwrap(),
+                    trees(&f[1]),
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+                d.base.ret_tp = Arc::new(ft_in(&f[2]));
+                descs.push(d);
+            }
+            let mut w = LogicalWindow::init(
+                descs,
+                sort_items(&v["part"]),
+                sort_items(&v["order"]),
+                frame_of(&v["frame"]),
+                ctx,
+                qb,
+            );
+            w.sp.set_schema(Some(schema_of(&v["schema"])));
+            Box::new(w)
+        }
         "TableDual" => {
             let mut d = LogicalTableDual::init(ctx, qb);
             d.row_count = v["rows"].as_i64().unwrap() as isize;
@@ -558,6 +657,25 @@ fn by_out(ctx: &PlanCtx<'_>, by: &[ByItems]) -> Value {
     )
 }
 
+fn sort_out(ctx: &PlanCtx<'_>, items: &[SortItem]) -> Value {
+    Value::Array(
+        items
+            .iter()
+            .map(|it| json!([light(ctx, &Expr::Column(Column::clone(&it.col))), it.desc]))
+            .collect(),
+    )
+}
+
+fn bound_out(b: &Option<FrameBound>) -> Value {
+    let b = b.as_ref().unwrap();
+    let tp = match b.tp {
+        ast::BoundType::Following => 0,
+        ast::BoundType::Preceding => 1,
+        ast::BoundType::CurrentRow => 2,
+    };
+    json!([tp, b.unbounded, b.num])
+}
+
 fn handle_out(ctx: &PlanCtx<'_>, h: &Option<tidb_planner::util::HandleCols>) -> Value {
     match h {
         None => Value::Null,
@@ -617,6 +735,32 @@ fn dump(ctx: &PlanCtx<'_>, p: PlanId) -> Value {
             o.insert("by".into(), by_out(ctx, &x.by_items));
             o.insert("offset".into(), json!(x.offset));
             o.insert("count".into(), json!(x.count));
+            if !x.partition_by.is_empty() {
+                o.insert("part".into(), sort_out(ctx, &x.partition_by));
+            }
+        }
+        LogicalKind::Window => {
+            let x = node.as_any().downcast_ref::<LogicalWindow>().unwrap();
+            let funcs: Vec<Value> = x
+                .window_func_descs
+                .iter()
+                .map(|d| json!([d.name, lights(ctx, &d.args), ft_out(&d.ret_tp)]))
+                .collect();
+            o.insert("funcs".into(), Value::Array(funcs));
+            o.insert("part".into(), sort_out(ctx, &x.partition_by));
+            o.insert("order".into(), sort_out(ctx, &x.order_by));
+            let frame = match &x.frame {
+                None => Value::Null,
+                Some(f) => {
+                    let tp = match f.tp {
+                        ast::FrameType::Rows => 0,
+                        ast::FrameType::Ranges => 1,
+                        ast::FrameType::Groups => 2,
+                    };
+                    json!([tp, bound_out(&f.start), bound_out(&f.end)])
+                }
+            };
+            o.insert("frame".into(), frame);
         }
         LogicalKind::TableDual => {
             let x = node.as_any().downcast_ref::<LogicalTableDual>().unwrap();
@@ -638,6 +782,7 @@ fn rule_of(name: &str) -> Box<dyn LogicalOptRule> {
         "predicate_push_down" => Box::new(PPDSolver),
         "predicate_simplification" => Box::new(PredicateSimplification),
         "topn_push_down" => Box::new(PushDownTopNOptimizer),
+        "derive_topn_from_window" => Box::new(DeriveTopNFromWindow),
         n => panic!("rule {n}"),
     }
 }
@@ -653,6 +798,15 @@ fn replay(args: &[Value], out: &Value) -> Vec<(StepGot, Value)> {
     let mut vars = SessionVars::new(Box::new(Acc));
     let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
     ctx.client = Some(Arc::new(MockClient));
+    // The record's session variables (Go's defaults without them).
+    let (derive, pipelined) = args.get(3).map_or((false, true), |v| {
+        (
+            v["derive"].as_bool().unwrap(),
+            v["pipelined"].as_bool().unwrap(),
+        )
+    });
+    ctx.vars.allow_derive_top_n = derive;
+    ctx.vars.enable_pipelined_window_exec = pipelined;
     let mut p = build(&mut ctx, &out["in"]);
     ctx.vars.state.plan_id.0.store(
         out["plan_id"].as_i64().unwrap() as i32,
@@ -734,8 +888,8 @@ fn first_diff(a: &Value, b: &Value, path: String) -> Option<String> {
     }
 }
 
-#[test]
-fn govec_logicalrules() {
+/// The committed records (the header checked).
+fn records() -> Vec<Value> {
     let mut s = String::new();
     flate2::read::GzDecoder::new(std::fs::File::open(vectors()).expect("vectors"))
         .read_to_string(&mut s)
@@ -743,26 +897,58 @@ fn govec_logicalrules() {
     let mut lines = s.lines();
     let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(header["domain"], "logicalrules");
-    let (mut records, mut steps_equal, mut traces_equal) = (0usize, 0usize, 0usize);
+    lines
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        // The join records (`op == "join"`) are replayed by `govec_logicalrules_join.rs`.
+        .filter(|r| r["op"] != "join")
+        .collect()
+}
+
+/// A step where Go panicked (DeriveTopNFromWindow on a window without a frame, ruling R52):
+/// tidb-rs must return the plan of the step before it unchanged, with no trace step. Returns
+/// the difference, if any.
+fn r52_check(want: &[Value], i: usize, got: &StepGot, trace: &Value) -> Option<String> {
+    let w = &want[i];
+    if w["rule"] != "derive_topn_from_window" {
+        return Some(format!("Go panicked in {}: {}", w["rule"], w["panic"]));
+    }
+    let StepGot::Plan(plan) = got else {
+        return Some("R52: tidb-rs stopped at a boundary".to_string());
+    };
+    let before = &want[i - 1]["plan"];
+    if plan != before {
+        return Some(format!(
+            "R52: the plan changed: {}",
+            first_diff(before, plan, String::new()).unwrap_or_default()
+        ));
+    }
+    if trace != &json!([]) {
+        return Some(format!("R52: unexpected trace {trace}"));
+    }
+    None
+}
+
+fn replay_caught(args: &[Value], out: &Value) -> Result<Vec<(StepGot, Value)>, String> {
+    catch_unwind(AssertUnwindSafe(|| replay(args, out))).map_err(|e| {
+        e.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    })
+}
+
+#[test]
+fn govec_logicalrules() {
+    let (mut count, mut steps_equal, mut traces_equal, mut r52) = (0usize, 0usize, 0usize, 0usize);
     let mut blocked: BTreeMap<String, usize> = BTreeMap::new();
     let mut diffs = Vec::new();
-    for line in lines {
-        let rec: Value = serde_json::from_str(line).unwrap();
-        // The join records (rules over LogicalJoin) are replayed by govec_logicalrules_join.rs.
-        if rec["op"] == "join" {
-            continue;
-        }
-        records += 1;
+    for rec in records() {
+        count += 1;
         let args = rec["args"].as_array().unwrap();
         let out = &rec["out"];
-        let got = match catch_unwind(AssertUnwindSafe(|| replay(args, out))) {
+        let got = match replay_caught(args, out) {
             Ok(g) => g,
-            Err(e) => {
-                let msg = e
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_default();
+            Err(msg) => {
                 diffs.push(format!("{}: panic {msg}", args[1]));
                 continue;
             }
@@ -770,6 +956,13 @@ fn govec_logicalrules() {
         let want = out["steps"].as_array().unwrap();
         for (i, (g, trace)) in got.iter().enumerate() {
             let w = &want[i];
+            if w.get("panic").is_some() {
+                match r52_check(want, i, g, trace) {
+                    None => r52 += 1,
+                    Some(d) => diffs.push(format!("{} {} step {i}: {d}", args[1], args[3])),
+                }
+                break;
+            }
             match g {
                 StepGot::Blocked(b) => {
                     *blocked
@@ -810,7 +1003,7 @@ fn govec_logicalrules() {
         }
     }
     eprintln!(
-        "logicalrules: {records} records, {steps_equal} rule steps equal to Go ({traces_equal} traces), blocked {blocked:?}, {} differences",
+        "logicalrules: {count} records, {steps_equal} rule steps equal to Go ({traces_equal} traces), {r52} Go panics where tidb-rs keeps the plan (R52), blocked {blocked:?}, {} differences",
         diffs.len()
     );
     for d in diffs.iter().take(15) {
@@ -821,5 +1014,54 @@ fn govec_logicalrules() {
         .map(|(k, v)| (k.to_string(), *v))
         .collect();
     assert_eq!(blocked, pinned, "boundary counts changed");
+    assert_eq!(r52, EXPECTED_R52, "R52 step count changed");
     assert!(diffs.is_empty(), "{} differences", diffs.len());
+}
+
+/// Ruling R52 (#731): Go v8.5.8 panics in `windowIsTopN` on a window without a frame
+/// (`row_number()` with `tidb_opt_derive_topn` on and `tidb_enable_pipelined_window_function`
+/// off: `rule_derive_topn_from_window.go:103` reads the nil `Frame` that
+/// `logical_plan_builder.go:7421` leaves). tidb-rs treats the window as not a TopN: the plan
+/// is the one Go builds with `tidb_opt_derive_topn` off, and no trace step is added. The
+/// same records with the pipelined window function on derive the TopN as Go does.
+#[test]
+fn r52_window_without_frame_is_not_a_top_n() {
+    let (mut checked, mut derived_when_pipelined) = (0usize, 0usize);
+    let mut diffs = Vec::new();
+    for rec in records() {
+        let args = rec["args"].as_array().unwrap();
+        let out = &rec["out"];
+        let want = out["steps"].as_array().unwrap();
+        let Some(i) = want.iter().position(|w| w.get("panic").is_some()) else {
+            continue;
+        };
+        assert_eq!(args[3]["derive"], true, "{}", args[1]);
+        assert_eq!(args[3]["pipelined"], false, "{}", args[1]);
+        let got = replay_caught(args, out).unwrap_or_else(|m| panic!("{}: panic {m}", args[1]));
+        let (g, trace) = &got[i];
+        if let Some(d) = r52_check(want, i, g, trace) {
+            diffs.push(format!("{}: {d}", args[1]));
+        }
+        checked += 1;
+    }
+    // With the pipelined window function on, Go gives row_number() the default frame
+    // and derives a TopN for the same queries (the frame check is the only difference).
+    for rec in records() {
+        let args = rec["args"].as_array().unwrap();
+        if args
+            .get(3)
+            .is_some_and(|v| v["derive"] == true && v["pipelined"] == true)
+        {
+            let steps = rec["out"]["steps"].as_array().unwrap();
+            if steps.iter().any(|w| {
+                w["rule"] == "derive_topn_from_window"
+                    && w["trace"].as_array().is_some_and(|t| !t.is_empty())
+            }) {
+                derived_when_pipelined += 1;
+            }
+        }
+    }
+    assert!(diffs.is_empty(), "{diffs:#?}");
+    assert_eq!(checked, EXPECTED_R52);
+    assert!(checked > 0 && derived_when_pipelined > 0);
 }
