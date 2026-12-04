@@ -15,15 +15,17 @@ use tidb_expression::constant_propagation::{propagate_constant, valid_compare_co
 use tidb_expression::util::{
     contain_virtual_column, extract_columns_from_expressions, extract_cor_columns,
 };
-use tidb_expression::{Column, CorrelatedColumn, ExprRef};
+use tidb_expression::{Column, CorrelatedColumn, Expr, ExprRef};
 
 use crate::arena::PlanId;
 use crate::base::{self, LogicalPlan, ReplaceMap};
 use crate::core::constraint::delete_true_exprs;
+use crate::core::rule_derive_topn_from_window::window_is_top_n;
 use crate::core::rule_util::resolve_expr_and_replace;
 use crate::logicalop::logical_join::conds2_table_dual;
-use crate::logicalop::{BaseLogicalPlan, new_base_logical_plan};
+use crate::logicalop::{BaseLogicalPlan, LogicalTopN, LogicalWindow, new_base_logical_plan};
 use crate::planctx::PlanCtx;
+use crate::util::ByItems;
 use crate::util::logicaltrace::{TraceId, trace_id};
 use crate::util::optimizetrace::LogicalOptimizeOp;
 
@@ -222,19 +224,42 @@ impl LogicalPlan for LogicalSelection {
     }
 
     /// DeriveTopN implements the base.LogicalPlan.<6th> interface.
-    // go: LogicalSelection.DeriveTopN L2 (windowIsTopN over LogicalWindow is blocked-by:D09.11)
+    // go: LogicalSelection.DeriveTopN L1 [M-PLAN, M-SELF]
     fn derive_top_n(
         &mut self,
         ctx: &mut PlanCtx<'_>,
         this: PlanId,
-        _opt: &LogicalOptimizeOp,
+        opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
-        if ctx.arena.get(self.children()[0]).kind() == crate::LogicalKind::Window {
-            // glue: blocked-by:D09.11 (windowIsTopN / DeriveTopNFromWindow over LogicalWindow)
-            return Err(tidb_base::blocked::blocked(
-                "D09.11",
-                "LogicalSelection.DeriveTopN over LogicalWindow (windowIsTopN)",
-            ));
+        let (window_is_top_n, limit_value) = window_is_top_n(self, ctx);
+        if window_is_top_n {
+            let child = self.children()[0];
+            let window = ctx
+                .arena
+                .downcast_ref::<LogicalWindow>(child)
+                .expect("windowIsTopN checked the child is a LogicalWindow");
+            let grand_child = window.children()[0];
+            // Build order by for derived Limit
+            let mut by_items = Vec::with_capacity(window.order_by.len());
+            for col in &window.order_by {
+                by_items.push(ByItems {
+                    expr: Arc::new(Expr::Column(Column::clone(&col.col))),
+                    desc: col.desc,
+                });
+            }
+            let partition_by = window.get_partition_by().to_vec();
+            let window_trace = trace_id(window);
+            // Build derived Limit
+            let qb_offset = ctx.arena.get(grand_child).query_block_offset();
+            let mut derived_top_n = LogicalTopN::init(by_items, 0, limit_value, ctx, qb_offset);
+            derived_top_n.partition_by = partition_by;
+            derived_top_n.set_children(vec![grand_child]);
+            let derived_top_n = ctx.arena.alloc(Box::new(derived_top_n));
+            /* return select->datasource->topN->window */
+            ctx.arena.get_mut(child).set_children(vec![derived_top_n]);
+            self.set_children(vec![child]);
+            append_derived_top_n_trace(trace_id(self), window_trace, opt);
+            return Ok(this);
         }
         Ok(this)
     }
@@ -358,8 +383,9 @@ fn append_selection_predicate_push_down_trace_step(
     }
 }
 
+/// `topN` is Go's argument (the Selection that `DeriveTopN` passes) and `child` its
+/// `Children()[0]` (the window), both read by the caller.
 // go: appendDerivedTopNTrace L1 [M-CTX]
-#[allow(dead_code)] // called by DeriveTopN once the window operator exists (D09.4)
 fn append_derived_top_n_trace(top_n: TraceId, child: TraceId, opt: &LogicalOptimizeOp) {
     let action = || {
         format!(

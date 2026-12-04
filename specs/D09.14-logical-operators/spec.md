@@ -84,7 +84,7 @@ VS1 的清单是按函数名挑的（plan §3.3，精度约 ±20%）。逐个确
 
 1. **IN 内置函数（D08.9）**：IN 的函数类没有移植，tidb-rs 不能新建或折叠 `in(...)`。影响三处：谓词简化重建 `a != c AND a IN (...)` 中的 IN 列表（tidb-rs 返回错误）、常量传播把 `a = c AND a IN (...)` 折叠成常量（tidb-rs 保留原条件）、投影的列替换在 IN 上重建函数（tidb-rs 保留条件不下推）。govec 中这 16 步按 D08.9 边界计数并钉住。路由上，含 IN 的查询要在 IN 移植前回退到 PoC（VS1-21 / VS1-24 处理）。
 2. **谓词简化中列的比较**：Go 用 `*Column` 指针相等（`iCol == jCol`）和 cascades 的 `Column.Equals`。Rust 的 `Expr::Column` 按值持有列，没有指针身份，改为比较 `UniqueID`（L2）。Go 的表达式改写把 schema 中同一个 `*Column` 放进每一处引用，所以两者在改写后的计划上一致；只有某个前面的改写复制过列时才可能不同。govec 未见差异。
-3. **`LogicalSelection.DeriveTopN`**：只在子节点是窗口算子时才有动作，窗口算子（D09.4）还不能出现在树中，这一分支不可达（L2）。
+3. **`LogicalSelection.DeriveTopN`**：只在子节点是窗口算子时才有动作。VS1-23 时窗口算子（D09.4）还不能出现在树中，这一分支是边界桩（L2）；#725 移植了 `windowIsTopN` / `checkPartitionBy`，改为 L1，见 [D09.11 spec](../D09.11-topn-derive/spec.md)。
 4. **`Conds2TableDual` 的 schema**：Go 让 dual 和原来的子节点共享同一个 `*Schema`，Rust 复制一份。共享的 schema 在两者同时在树中时不会被写（M-FT 审计第 5 条）。
 
 **Go 的潜在问题**（#275，标签 `upstream-pitfall`）：`LogicalSelection.PredicatePushDown` 在条件没有全部推下去时直接返回 `p`，没有把子节点换成下推返回的 `child`（`retConditions, child = p.Children()[0].PredicatePushDown(...)`，之后只在条件全部推下时用 `child`）。目前所有算子的下推在这种情况下都返回自己，所以没有可见影响；如果以后某个子算子在保留条件的同时换了根，Selection 会继续指向旧的子节点。Rust 照搬。
