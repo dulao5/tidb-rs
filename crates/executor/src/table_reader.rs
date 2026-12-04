@@ -134,7 +134,7 @@ impl TableReaderExecutorContext {
         self.info_schema.as_ref().map(Arc::clone)
     }
 
-    // go: tableReaderExecutorContext.GetDDLOwner L2 (ServerInfo reduced to server ID u64; domain.DDL is D06.5)
+    // go: tableReaderExecutorContext.GetDDLOwner L2 (ServerInfo reduced to server ID u64)
     pub fn get_ddl_owner(&self, ctx: &tidb_kv::Context) -> Result<u64, Error> {
         if let Some(f) = &self.get_ddl_owner {
             return f(ctx);
@@ -622,7 +622,7 @@ impl TableReaderExecutor {
 
     // go-exception: DEF.MPP TableReaderExecutor.buildKVReqForPartitionTableScan (TiFlash BatchCop only, spec §9.5)
 
-    // go: TableReaderExecutor.buildKVReq L2 (cluster table DDLOwner routing stops at blocked-by:D06.6 when no get_ddl_owner is configured)
+    // go: TableReaderExecutor.buildKVReq L2 (cluster table DDLOwner routing goes through the cached get_ddl_owner of D06.5 Part 2b)
     pub(crate) fn build_kv_req(
         &self,
         ctx: &tidb_kv::Context,
@@ -647,16 +647,10 @@ impl TableReaderExecutor {
             && tidb_infoschema::cluster::get_cluster_table_cop_destination(&tbl.meta().name.l)
                 == tidb_infoschema::cluster::ClusterTableCopDestination::DDLOwner
         {
-            if self.ctx.get_ddl_owner.is_some() {
-                let server_id = self.ctx.get_ddl_owner(ctx)?;
-                builder.set_tidb_server_id(server_id);
-            } else {
-                // glue: stub, blocked-by:D06.6 (cluster memory tables: DDLOwner lookup in TableReaderExecutor.buildKVReq)
-                return Err(blocked(
-                    "D06.6",
-                    "cluster table DDLOwner lookup in TableReaderExecutor.buildKVReq",
-                ));
-            }
+            // Go `table_reader.go:590-595`: without DDL, GetDDLOwner returns
+            // "GetDDLOwner in a context without DDL".
+            let server_id = self.ctx.get_ddl_owner(ctx)?;
+            builder.set_tidb_server_id(server_id);
         }
         builder
             .set_dag_request(self.dag_pb.clone())
