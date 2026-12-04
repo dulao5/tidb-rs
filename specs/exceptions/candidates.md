@@ -97,3 +97,104 @@
 - **N7、N8**：P2 时定下。
 - 每一项在 spec 中先写明"可测量的目标"（基准 SQL、指标，以 Go TiDB 的同一场景为对照）。验收时达不到目标的，按 L1 重新移植那一部分。
 
+## 来源三：架构评审的第三层（S1–S4，C5 之后的重型改造）
+
+来源：[#609 架构评审](https://github.com/dulao5/tidb-rs/issues/609)中 carbon 与 fable 的共识定稿 v1.1（[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7301467502)，fable [确认](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7301779641)），执行计划见 #612。共识把建议分成三层：第一层是现在就埋的基底（下文写作"#609 第一层 B1–B4"，与本文"来源一"的特性例外 B1–B7 无关），第二层是本阶段的受控试点（"#609 第二层 I0–I3"），第三层就是这里的 S1–S4。第三层的约定是**只登记、不动工**：现在不写代码、不在 tracker 开块、不占在制品名额，只写明什么证据出现之后才值得立项。写法同 [ROADMAP](../ROADMAP.md) 第 6 节的推迟项。
+
+S1–S4 现在**不是例外候选**，不进 [README](README.md) 的索引表。触发条件满足后，每一项先按宪章第三条 3 写正式的例外 spec，经项目负责人确认后才能开工。其中会改变用户可见资源行为或改变已确认决定的部分，按宪章第九条 1(a)(b) 由负责人决定，各项下面分别注明。
+
+共同的时间约束：
+
+- **最早阶段**：C5（只读阶段的 go/no-go 检查点：优化器和执行器完成、删除 PoC 原型、TPC-H 22 条与 Go 一致，见 [VISION](../../docs/VISION.md) 附录）之后。负责人 2026-12-01 决定 PoC 不设固定的删除日期（#609 Q5），所以这里的"C5 之后"以 PoC 实际删除为准，而不是日历上的 3 月。
+- **C5 之前不做的事**（四项共同）：不写代码，不引入对应的新依赖，不在 tracker 开块，不改基础设计 spec 中与它相关的已确认决定。N3（并发与算子接口）、N4（表达式求值驱动）、N5a（根节点列格式）虽已标为"阶段六可演进"（#609 B4，2026-12-01 签字），那只表示以后**可以**走例外流程修改，不表示现在可以改。
+- **证据来源**：Go 一侧是 I0（Go v8.5.8 上 TPC-H 22 条的时间分布：root 算子、coprocessor、网络与解码，#702）；tidb-rs 一侧是 C5 的判据场景（#609 Q8：TPC-H、sysbench、TPCC，要求结果一致、延迟和 CPU 都低于 Go，并在内存暴涨、海量表、缓存表这几个 Go 的痛点上明显更好）。下文"C5 基准"指这组场景：TPC-H 见 `tools/weekly/tpch/`，TPCC 见 `scripts/tpcc-prepare.sh` 与 `tools/ab`，sysbench 见 `scripts/sysbench-run.sh`，混合负载见 `scripts/n3-bench.sh`。
+
+| # | 内容 | 来源 | 开工条件（摘要） |
+|---|---|---|---|
+| S1 | 全局 Morsel 流水线调度器，替换重算子的 Go 式 worker 壳 | carbon 蓝图支柱一（[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7299780154)）；三层草案（[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7301133935)） | C5 之后；C5 基准中 tidb-rs 输给 Go 的查询，差距落在 worker 壳的调度开销上；N6（哈希聚合等的数据结构）的 HashAgg 试点证明换内核可行；有固定的多核基准机 |
+| S2 | 全局内存仲裁（`MemoryArbitrator`）与统一 buffer pool（VISION 第 71 行），含缩缓存、同构页压缩落盘、`io_uring` 落盘 | 蓝图支柱二、支柱六第 3 条；三层草案 | C5 之后；内存痛点场景里 tidb-rs 仍被杀或 RSS 暴涨，而可重建的缓存占着大量内存；或落盘的编解码 / IO 成为瓶颈；负责人决定新的杀查询时机 |
+| S3 | Cranelift 分层 JIT，由 A3 plan cache 的热度触发 | 蓝图支柱四；三层草案 | C5 之后；profile 证明 root 侧表达式和算子占 CPU 比例高，且 A5 SIMD 试点之后剩下的是解释开销；两种 CPU 架构的 CI |
+| S4 | `Topology::NumaSteal` 多插槽亲和（含容器 / K8s 退路），以及 Arrow `StringView` / `Decimal128` 布局的端到端评估 | 蓝图支柱五、Horizon 3 第 4 条；三层草案 | C5 之后；真实多路服务器上的跨插槽扩展问题实测；Arrow 布局要有零拷贝读文件或 GPU 这类真实的使用方 |
+
+### S1. 全局 Morsel 流水线调度器（替换 Go 式 worker 壳）
+
+**是什么。** 现在的重算子（并行 HashAgg、并行 Sort，以后的 HashJoin）照 Go 的 goroutine + channel 结构移植，每个算子自己起 worker、自己用 channel 交接数据；讨论中把这层叫作 `GoWorkerShell`。S1 是在阶段六把这层壳换成一个全局的、固定核数的 push 式 Morsel 调度器，算子内核按批次（morsel）被调度执行，不再各自起 worker。出处是 carbon 蓝图的建议 1.2（[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7299780154)，"外层追平期用 `GoWorkerShell`，阶段六直接换 `MorselPipelineDriver`"）和共识 v1.1 第三层。
+
+**触发条件。**
+
+- profile 证据：在 C5 基准的 TPC-H 上，tidb-rs 没有达到"延迟和 CPU 都低于 Go"的查询，主要由 root 侧重算子（HashJoin、HashAgg、Sort）构成，并且 CPU profile 把差距归到壳上（channel 收发、任务唤醒、worker 空闲等待、分区间负载不均），而不是 `*Core` 里的算法本身。另一个触发信号是 N3 第 5 节"高并发分析负载"一项（64 个会话跑 TPC-H Q1、Q9 时同时运行的点查 p99 不高于 Go，用 `scripts/n3-bench.sh` 测）不达标，并且多级反馈队列（N3 第 3.1 节第 11 条记录的升级路径）也解决不了。
+- 前置事实：#609 第二层 I2（N6 HashAgg 试点：在 `HashAggCore` 后面换哈希表，负责人 2026-12-01 批准，#609 Q7）已经证明"`*Core` 后面换芯"不改行为。
+- 硬件：固定的独立基准机，tidb-rs 不与 TiKV、sysbench 同机，核数要足以看出并发扩展（例如 32 核以上）。现在只有单机 playground，没有固定基准机（#609 主楼"价值证明"一节）。
+
+**最早阶段。** C5 之后。C5 之前不做：不替换任何算子的 worker 壳；不改变并发度变量（`tidb_executor_concurrency`、`tidb_hash_join_concurrency` 等）的含义和 EXPLAIN ANALYZE 里的并发信息（这是用户可见行为，立项时按宪章第九条 1(a) 由负责人决定）；不恢复已排除的 `Executor::try_next` 双入口（#609 共识"不做"）。
+
+**已有的切口。**
+
+- 重算子"单线程 `*Core` + worker 壳"的写法规则：`CLAUDE.md` 第 2 节第 14 条（#609 第一层 B1）。新写的重算子从一开始就这样分，壳换掉时 `*Core` 不用重写。
+- 规则落地的现状（2026-12-04 在 main 上核对）：还没有任何重算子拆出 `*Core`。HashAgg 的 worker 仍在 `crates/executor/src/aggregate/agg_hash_executor.rs`、`agg_hash_partial_worker.rs`、`agg_hash_final_worker.rs` 里，拆分是 I2 的第一步；Sort（`crates/executor/src/sortexec/`，含 `parallel_sort_worker.rs`）按共识暂不动；HashJoin（D12.6，hash join 执行器块）尚未开工，要求从开工起就按此结构写。`GoWorkerShell` 只是讨论里的名字，代码里没有这个类型。
+- 运行时：`crates/runtime/src/pool.rs`（唯一的数据面 `ExecPool`、`spawn_with_recover`、两种拓扑）和 `crates/runtime/src/slice.rs`（按时间片让出的 checkpoint，P0 决定 D33 "checkpoint 的形状"）。N3 已标"阶段六可演进"，范围正是"算子的 async 接口与 worker 拓扑"（[N3 spec](N3-A1-concurrency-memory/spec.md) 开头）。
+- 算子接口保持 `#[async_trait] Executor`（`crates/executor/src/internal/exec/executor.rs`）。
+
+### S2. 全局内存仲裁与统一 buffer pool（VISION 第 71 行）
+
+**是什么。** VISION 阶段六"tidb-server 内统一的 buffer pool：各类缓存和算子内存由一个池统一管理和分配"（[VISION](../../docs/VISION.md) 第 71 行）的落地方案：一个全局的 `MemoryArbitrator`，把 plan cache、统计信息缓存、coprocessor cache 和可落盘的算子都登记进来，内存吃紧时先缩可以重建的缓存，再挑占内存最多的算子落盘，最后才杀查询。同一项还包括落盘的两处改造：内存页与落盘页同构（整页写盘，可选快速压缩，读回不再逐列解码），以及 Linux 上 `io_uring` + `O_DIRECT` 的落盘后端。出处是 carbon 蓝图建议 2.2 和支柱六第 3 条（[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7299780154)），三层草案把它推到阶段六（[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7301133935) 第一节第 4 条：改变杀查询的时机）。
+
+**触发条件。**
+
+- profile 证据（内存）：在 C5 判据点名的"内存暴涨"场景里，tidb-rs 在已有的 A1 记账（按实际分配计账）之下仍然出现 8175（单条语句超 `tidb_mem_quota_query`）或 8176（实例超 `tidb_server_memory_limit`）被杀、或 RSS 尖峰，而同一时刻 plan cache、统计信息缓存这类可重建的缓存占着相当一部分内存。只有"可以缩的缓存"确实存在，仲裁才有收益。
+- profile 证据（落盘）：落盘多的查询（大 HashAgg、大 Sort、HashJoin）里，落盘容器的编解码 CPU 或写盘等待在 profile 中占显著份额，或者落盘时脏页回写造成同机其他查询的 p99 毛刺。只有出现后一种情况才值得做 `io_uring` / `O_DIRECT`。
+- 硬件：内存可控的基准机（能稳定复现内存压力，配合 `tidb_server_memory_limit`），本地 NVMe 盘用于落盘。`io_uring` 部分还要求内核开启 `io_uring`、容器的 seccomp 不屏蔽它，并且必须有不可用时退回普通文件 IO 的路径和对应测试（fable 的 F6，[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7300804557)）。
+- 决定权：先缩缓存再落盘会改变"哪条 SQL 在什么时候被杀"，属于用户可见的资源行为，按宪章第九条 1(a) 由负责人决定；同构页落盘要与临时存储配额、落盘文件加密、EXPLAIN ANALYZE 的磁盘用量逐项对齐 Go（fable 的 F5，同一评论）。
+
+**最早阶段。** C5 之后。C5 之前不做：不建全局仲裁器，不给缓存加跨模块的回收回调，不改 8175 / 8176 的触发时机和顺序；D01.10（落盘容器块）第一版的容器格式照 Go（#609 第一层 B2）；不做页池（A1 第 3.4 节把页池推到 N5 / N6 定稿时按实测决定，那是算子内部的事，与本项的全局仲裁分开）；不引入压缩或 `io_uring` 依赖。
+
+**已有的切口。**
+
+- A1（统一内存模型）的记账底座：`crates/memory/src/alloc.rs`（`TrackedAlloc`）、`crates/memory/src/tracker.rs`（`Tracker`，含实例级的 `ServerMemoryLimit`、`MemUsageTop1Tracker`）、`crates/memory/src/action.rs`（超限动作链 `ActionOnExceed`）。实例级的 8176 控制器在 `crates/session/src/server_memory_limit.rs`。仲裁器以后可以挂在这条动作链和实例级控制器上。
+- 按字节记账的缓存：实例级 plan cache `crates/planner/src/core/plan_cache_instance.rs`（字节估算在 `plan_cache_heap_size.rs`），统计信息缓存 `crates/statistics/src/handle/cache/mod.rs`（LFU，按内存配额）。它们都还**没有**"按目标字节数回收"的接口，这个接口要在 S2 立项时设计。coprocessor cache（D07.4，属于 A3）没有移植，`crates/store/src/copr/coprocessor.rs` 中有说明。
+- 列缓冲对齐：`crates/chunk/src/goslice.rs` 中 4 KiB 以上的 `Owned` 缓冲按 64 字节对齐（#609 第一层 B3，#690 已合入），以后换成页式缓冲时对齐已经满足。
+- 落盘：#609 第一层 B2（D01.10 的底层落盘文件流——目录锁、CRC32、可选 `aes128-ctr`、`DiskTracker`——按 L1 独立封装，与容器格式解耦）**尚未实现**。现在 `crates/chunk/src/chunk_in_disk.rs` 只移植了不涉及 IO 的五个方法，写盘和读盘返回 `blocked-by:D01.10`（桩棘轮 `scripts/check_stub_ratchet.py` 现在计 25 处这样的桩）；算子侧的落盘代码在 `crates/executor/src/aggregate/agg_spill.rs`、`crates/executor/src/sortexec/sort_spill.rs`。B2 做完之后，同构页和 `io_uring` 只需替换容器格式和底层后端。
+
+### S3. Cranelift 分层 JIT（由 A3 plan cache 热度触发）
+
+**是什么。** 短查询仍走现在的解释执行（N4 的 `RpnProgram` 向量驱动）；某个缓存计划累计处理的行数越过阈值后，在后台用 Cranelift 把多步表达式融合成一个函数，或生成多列排序 / 分组的专用比较器，编好后挂到实例级 plan cache 里共享，编译失败一律退回解释执行。这是 VISION 阶段六"计划级 JIT"（编译整条执行流水线）的第一步。出处是 carbon 蓝图支柱四（[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7299780154)）和共识 v1.1 第三层。
+
+**触发条件。**
+
+- profile 证据：沿用 VISION 给计划级 JIT 设的前提——TPC-H / ClickBench 的 profile 证明 TiDB 侧（root task）的表达式和算子占 CPU 的比例足够高。Go 一侧的数据来自 I0（#702）；tidb-rs 一侧要在 C5 基准上复测。并且 #609 第二层 I3（A5 乐观 SIMD 试点，同样以 I0 为前提）做过之后，热点里剩下的主要是解释开销：逐节点分派、中间结果列的物化。
+- 使用方式证据：负载里确实有反复执行、处理行数大的缓存计划（AP 类语句）。OLTP 点查不在目标内（VISION）。
+- 前置工程：#313（快路径失败退回通用驱动 + 强制比对开关）完成，编译版本才有逐批与解释版本比对的手段；#312（热循环汇编检查）可以复用来检查生成的代码。
+- 硬件：x86-64 和 arm64 两种架构的 CI 和基准机（Cranelift 两个后端都要测；现在 CI 已有 `ubuntu-24.04-arm` 作业）。
+
+**最早阶段。** C5 之后。C5 之前不做：不引入 Cranelift 或任何代码生成依赖，不新建 JIT crate，不为 JIT 抽取 C ABI 的求值环境结构（蓝图中的 `JitEvalEnv` 不在共识里），不改 N4"函数体只按 Go 逐行版写一份"的规则（`scripts/check_one_translation.py`）。
+
+**已有的切口。**
+
+- 编译单元：N4 的 `RpnNode` / `RpnProgram`（`crates/expression/src/eval/mod.rs`），按后序平铺、不可变、`Send + Sync`，可以直接作为 JIT 的输入。编译结果在 `RpnState` 里缓存（I1 点查优化，#686；`crates/expression/src/expression.rs`）。N4 已标"阶段六可演进"（[N4 spec](N4-expr-eval/spec.md) 开头）。
+- 挂载点：实例级 plan cache（A3，`crates/planner/src/core/plan_cache_instance.rs`）里的计划是不可变的 `Arc<PlanCacheValue>`，可以在实例内共享编译结果。每个条目现在只记 `last_used`，**没有**命中次数或累计行数的计数，触发 JIT 用的热度信号尚不存在，要在 S3 立项时补。
+- 不依赖 JIT 的配套 #311–#314（分配 lint、热循环汇编检查、快路径退回与比对开关、表达式框架的类型层扩展）都还是 open 状态。
+
+### S4. `Topology::NumaSteal` 多插槽亲和，及 Arrow `StringView` / `Decimal128` 端到端评估
+
+**是什么。** 两件事放在一项里，因为都需要现在没有的硬件或使用方。一是新的运行时拓扑 `NumaSteal`：按 NUMA 节点（或共享 L3 的 CCD 组）各建一个绑核的运行时，域内 work stealing、跨域不偷，每个域有自己的 TiKV 连接流和内存分配区域（carbon 蓝图支柱五）。二是评估把根节点的列格式改成 Arrow 的 `StringView`（4 字节前缀内联）和 `Decimal128`（定点整数），为零拷贝读 Parquet / 湖仓、GPU 做准备（蓝图 Horizon 3 第 4 条）。出处见 [蓝图评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7299780154)；三层草案（[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7301133935) 第一节第 2 条）接受了 fable 的意见，只读阶段不写新拓扑。
+
+**触发条件。**
+
+- NUMA 的 profile 证据：在真实多路服务器上，C5 基准（sysbench 点查和 TPC-H 并发）的吞吐从单插槽扩到多插槽时明显不线性，而 profile（例如 `perf c2c`、远端内存访问计数）把损失归到跨节点访问：`Arc` 引用计数的缓存行乒乓、跨节点的 gRPC 任务唤醒、远端内存分配。M4 Mac mini 上"核数少反而快"的现象不算证据：那台机器没有 NUMA（fable 的 F2，[评论](https://github.com/dulao5/tidb-rs/issues/609#issuecomment-7300804557)）。
+- NUMA 的硬件：至少两路（两个 NUMA 节点）的真实服务器；另要一套容器 / K8s 环境（CPU limit、拓扑被屏蔽、不允许绑核），验证拿不到拓扑时退回现有的 `Steal` 拓扑（fable 的 F6，同一评论）。
+- Arrow 的证据：root 侧的字符串比较、十进制运算在 C5 基准的 profile 中占显著份额（`MyDecimal` 是 40 字节结构体，字符串是 offsets + bytes）；并且有真实的使用方需要 Arrow 布局，例如像 DuckDB 那样直接读文件（#173）或 GPU（#172）。评估必须把代价算进去：N5a 沿用 Go Chunk 是为了零拷贝解码 TiKV 返回的 chunk 编码，换布局会丢掉主数据源上的零拷贝（fable 评论第二节的表）。
+- 决定权：`NumaSteal` 改变 P0 决定 D32（一个数据面 `ExecPool` 加一个独立的控制面运行时，语句不交接），Arrow 布局改变 N5a 和 P0 决定 D24（1 字节对齐的小端视图，不为对齐复制），都是改变已确认的决定，按宪章第九条 1(b) 由负责人决定。
+
+**最早阶段。** C5 之后。C5 之前不做：只读阶段不新增运行时拓扑（#609 共识"不做"）；不改 N5a 的列布局；`Steal` 和 `NoSteal` 两种拓扑继续都过测试（N3 第 5 节"两种拓扑"），保证代码不依赖线程局部状态。
+
+**已有的切口。**
+
+- 拓扑枚举与双拓扑测试：`crates/runtime/src/pool.rs` 的 `Topology { Steal, NoSteal }`，文件头规定所有代码必须 `Send`、不依赖线程局部状态，测试在 `crates/runtime/tests/runtime.rs`。`NoSteal` 已经是"连接及其派生任务固定在一个线程上"，是按域固定的雏形；`NumaSteal` 在代码中不存在。控制面运行时在 `crates/runtime/src/control.rs`。架构审核 issue 是 #171（NUMA 与 64 核以上大机型，本里程碑留设计余地）。
+- 列格式：N5a 已标"阶段六可演进"，并注明与 TiKV chunk 零拷贝解码的绑定（[N5a spec](N5a-chunk/spec.md) 开头）。列缓冲在 `crates/chunk/src/goslice.rs`（`Shared` 是借用 TiKV 响应的零拷贝视图，`Owned` 是自有缓冲，4 KiB 以上 64 字节对齐，#609 第一层 B3）和 `crates/chunk/src/column.rs`；十进制是 `crates/types/src/mydecimal.rs`。代码中没有任何 Arrow 类型。
+
+### 编号说明（本节）
+
+- S1–S4：#609 共识第三层的四项重型改造，即本节各条。
+- #609 第一层 B1–B4：现在就埋的基底。B1 重算子单线程 `*Core` + worker 壳；B2 D01.10 的底层落盘文件流独立封装；B3 `GoSlice` 的 `Owned` 缓冲 4 KiB 以上 64 字节对齐；B4 N3、N4、N5a 标为"阶段六可演进"。与"来源一"的特性例外 B1–B7 不是一回事。
+- #609 第二层 I0–I3：本阶段的受控试点。I0 Go 上 TPC-H 的时间分布（#702）；I1 点查分配削减（#686）；I2 N6 HashAgg 试点；I3 A5 乐观 SIMD 试点。
+- C5：只读阶段的 go/no-go 检查点（VISION 附录）。D01.10：落盘容器块。D12.6：hash join 执行器块。D07.4：coprocessor cache 块。D32、D33、D24：[P0 决定清单](P0-decisions.md)中的运行时拓扑、checkpoint 形状、非对齐数据三条决定。
