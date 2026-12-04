@@ -15,8 +15,10 @@
 //! allocates through a `TrackedAlloc` must not hold a tracker lock (it would lock itself).
 //!
 //! The pending counter is per handle (shared by its clones), not per thread: one atomic add
-//! per allocation. A per-thread split is an optimisation left to the benchmark (A1 §5
-//! "记账开销").
+//! per allocation. Parallel workers each take their own account of the operator's tracker with
+//! [`TrackedAlloc::new_account`] (N6 step 0b), so they do not contend on one counter and one
+//! reference count; the tracker then lags the real total by at most 64 KiB per live account,
+//! and each worker flushes its own account before its checkpoints.
 
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -77,6 +79,16 @@ impl TrackedAlloc {
         }
     }
 
+    /// A handle on a new account of the same tracker: its own pending counter and reference
+    /// count, not shared with `self` or its clones. For a parallel worker, so that workers on
+    /// different cores do not contend on one cache line (N6 step 0b). A block allocated through
+    /// one account may be freed through another of the same tracker: both record into it, so
+    /// the total stays exact.
+    // glue: A1 TrackedAlloc (per-worker account, N6 step 0b)
+    pub fn new_account(&self) -> TrackedAlloc {
+        TrackedAlloc::new(Arc::clone(&self.account.tracker))
+    }
+
     /// The tracker the bytes are accounted in.
     // glue: A1 TrackedAlloc
     pub fn tracker(&self) -> &Arc<Tracker> {
@@ -111,8 +123,8 @@ impl TrackedAlloc {
 // SAFETY: every method forwards to `Global` with the same arguments, so the allocator
 // contract (valid, correctly sized and aligned blocks; `deallocate` / `grow` / `shrink` only
 // of blocks from this allocator, i.e. from `Global`) is `Global`'s. The accounting only reads
-// `layout.size()`. Clones share the account and allocate from the same `Global`, so a block
-// may be freed through any clone.
+// `layout.size()`. Clones share the account, and every handle allocates from the same
+// `Global`, so a block may be freed through any handle (a clone, or another account).
 #[allow(unsafe_code)]
 unsafe impl Allocator for TrackedAlloc {
     // glue: A1 TrackedAlloc (forwards to the global allocator, accounts the size)
@@ -223,6 +235,78 @@ mod tests {
         drop(a);
         // The vector holds a clone: the account lives until it is dropped.
         drop(w);
+        assert_eq!(t.bytes_consumed(), 0);
+    }
+
+    /// N6 step 0b: a worker's own account shares the tracker, not the pending counter; a block
+    /// freed through another account still nets to zero; each account's rest is recorded by its
+    /// flush or its last drop.
+    #[test]
+    fn new_account_shares_tracker_not_pending() {
+        let t = new_tracker(1, -1);
+        let a = TrackedAlloc::new(t.clone());
+        let b = a.new_account();
+        assert!(Arc::ptr_eq(a.tracker(), b.tracker()));
+
+        let v: Vec<u8, TrackedAlloc> = Vec::with_capacity_in(100, b.clone());
+        assert_eq!((a.pending(), b.pending()), (0, 100));
+        b.flush();
+        assert_eq!(t.bytes_consumed(), 100);
+
+        // Allocated through `b`, freed through `a` (a partial worker's map merged and dropped
+        // by a final worker that holds another account).
+        let layout = Layout::array::<u8>(300).unwrap();
+        let p = b.allocate(layout).unwrap();
+        // SAFETY: `p` comes from `b`, which allocates from `Global` like `a`, with `layout`.
+        #[allow(unsafe_code)]
+        unsafe {
+            a.deallocate(p.cast(), layout)
+        };
+        assert_eq!((a.pending(), b.pending()), (-300, 300));
+        a.flush();
+        b.flush();
+        assert_eq!(t.bytes_consumed(), 100);
+
+        // The last handle of `b`'s account (inside `v`) records its rest when dropped.
+        drop(b);
+        drop(v);
+        assert_eq!(t.bytes_consumed(), 0);
+        drop(a);
+        assert_eq!(t.bytes_consumed(), 0);
+    }
+
+    /// N6 step 0b: with one account per worker, the tracker lags the real total by less than
+    /// `TRACKED_ALLOC_BATCH` per account, and by nothing once every account is flushed.
+    #[test]
+    fn per_account_lag_is_bounded() {
+        let t = new_tracker(1, -1);
+        let root = TrackedAlloc::new(t.clone());
+        let workers: std::vec::Vec<TrackedAlloc> = (0..10).map(|_| root.new_account()).collect();
+        let mut held = std::vec::Vec::new();
+        let mut real = 0i64;
+        for (i, w) in workers.iter().enumerate() {
+            // 3 x 30 KiB: one batch boundary crossed, ~26 KiB left pending.
+            for _ in 0..3 {
+                held.push(Vec::<u8, TrackedAlloc>::with_capacity_in(
+                    30 << 10,
+                    w.clone(),
+                ));
+                real += 30 << 10;
+            }
+            let lag = real - t.bytes_consumed();
+            assert!(
+                lag < (i as i64 + 1) * TRACKED_ALLOC_BATCH,
+                "lag {lag} after {i}"
+            );
+        }
+        for w in &workers {
+            w.flush();
+        }
+        assert_eq!(t.bytes_consumed(), real);
+        drop(held);
+        for w in &workers {
+            w.flush();
+        }
         assert_eq!(t.bytes_consumed(), 0);
     }
 
