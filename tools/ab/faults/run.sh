@@ -75,12 +75,23 @@ for _ in $(seq 120); do
     sleep 0.5
 done
 
+# FAULTS_METRICS_DIR (optional): /metrics of Go TiDB and tidb-rs before and after faults.py
+# ({start,end}-{go,tidb-rs}.prom), for the weekly report's CPU and fallback-rate columns.
+metrics_snapshot() {
+    [ -n "${FAULTS_METRICS_DIR:-}" ] || return 0
+    mkdir -p "$FAULTS_METRICS_DIR"
+    curl -fsS --max-time 3 "http://127.0.0.1:$((10080 + PLAYGROUND_OFFSET))/metrics" \
+        >"$FAULTS_METRICS_DIR/$1-go.prom" 2>/dev/null || true
+    curl -fsS --max-time 3 http://127.0.0.1:10082/metrics >"$FAULTS_METRICS_DIR/$1-tidb-rs.prom" 2>/dev/null || true
+}
+metrics_snapshot start
 set +e
 python3 "$root/tools/ab/faults/faults.py" --a "$a" --b "$b" --pd "$pd" \
     --scenarios "$scenarios" --phase "$phase" \
     --expected "$root/tools/ab/faults/expected.json" --json "$out/$stamp.json" | tee "$out/$stamp.log"
 status=${PIPESTATUS[0]}
 set -e
+metrics_snapshot end
 if [ -n "$json_out" ] && [ -f "$out/$stamp.json" ]; then cp "$out/$stamp.json" "$json_out"; fi
 echo "results: $out/$stamp.json (exit $status)"
 exit "$status"
