@@ -20,9 +20,9 @@
 //!   (a `WHERE ... IN (...)` that may become a batch point get is `blocked-by:D10.8`);
 //!   point UPDATE / DELETE (`blocked-by:X`); `PhysicalTableDual` for an impossible condition
 //!   (`blocked-by:D10.1`); the explain / trace text needs the access object (`blocked-by:D10.9`);
-//!   partition pruning by value (`blocked-by:D06.4`); the latest-schema index check of
-//!   `FOR UPDATE` / read-committed sessions (`blocked-by:D06.5`); optimizer hints in comments
-//!   (`blocked-by:D02.2`).
+//!   partition pruning by value (`blocked-by:D06.4`); optimizer hints in comments
+//!   (`blocked-by:D02.2`). (The latest-schema index check of `FOR UPDATE` / read-committed
+//!   sessions goes through the domain accessor, `domainmisc::get_latest_index_info`.)
 
 #![allow(non_upper_case_globals)]
 

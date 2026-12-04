@@ -1,10 +1,10 @@
 //! go-file: pkg/executor/internal/exec/indexusage.go
 //!
 //! IndexUsageReporter: the index usage samples of reader executors (`SHOW INDEX USAGE`,
-//! `sys.schema_unused_indexes`). The collector (`indexusage.StmtIndexUsageCollector`) and the
-//! statement's used statistics (`stmtctx.UsedStatsInfo`) are statistics (D11.2): until then
-//! no table has a row count, so every report is skipped, as Go skips a table without valid
-//! statistics.
+//! `sys.schema_unused_indexes`). The collector (`indexusage.StmtIndexUsageCollector`,
+//! `indexusage.NewSample`) is not ported (X), so a sample has no consumer: the reporter
+//! never reads a table row count and every report is skipped, as Go skips a table without
+//! valid statistics.
 
 use std::sync::Arc;
 
@@ -14,14 +14,14 @@ use tidb_model::TableInfo;
 /// IndexUsageReporter is a toolkit to report index usage
 ///
 /// `reporter` (`*indexusage.StmtIndexUsageCollector`) and `statsMap`
-/// (`*stmtctx.UsedStatsInfo`) are D11.2's.
+/// (`*stmtctx.UsedStatsInfo`) are not held: the collector is X (not ported).
 #[derive(Clone)]
 pub struct IndexUsageReporter {
     runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
 }
 
 /// NewIndexUsageReporter creates an index usage reporter util
-// go: NewIndexUsageReporter L2 (the collector and the used statistics are D11.2)
+// go: NewIndexUsageReporter L2 (the collector is X, so the used statistics are not held)
 pub fn new_index_usage_reporter(
     runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
 ) -> IndexUsageReporter {
@@ -95,7 +95,7 @@ impl IndexUsageReporter {
         }
 
         // indexusage.NewSample(0, kvReq, accessRows, tableRowCount) and e.reporter.Update:
-        // D11.2 (unreachable until it provides the row count).
+        // X (the index usage collector is not ported).
         let _ = (table_id, index_id, table_row_count);
     }
 
@@ -138,17 +138,17 @@ impl IndexUsageReporter {
             return;
         };
 
-        // indexusage.NewSample / e.reporter.Update: D11.2.
+        // indexusage.NewSample / e.reporter.Update: X (the index usage collector is not ported).
         let _ = (table_id, index_id, kv_request_total, rows, table_row_count);
     }
 
     /// getTableRowCount returns the `RealtimeCount` of a table
-    // go: IndexUsageReporter.getTableRowCount L2 (boundary stub, blocked-by:D11.2)
+    // go: IndexUsageReporter.getTableRowCount L2 (boundary stub, blocked-by:X: its only consumer, the index usage collector, is not ported)
     fn get_table_row_count(&self, table_id: i64) -> Option<i64> {
         let _ = table_id;
-        // e.statsMap.GetUsedInfo(tableID): no statement records used statistics before D11.2
-        // (Go: `stats == nil` → `(0, false)`).
-        // glue: stub, blocked-by:D11.2 (stmtctx.UsedStatsInfo)
+        // e.statsMap.GetUsedInfo(tableID): the reporter holds no used statistics because
+        // the sample it would feed has no consumer (Go: `stats == nil` → `(0, false)`).
+        // glue: stub, blocked-by:X (indexusage.NewSample / StmtIndexUsageCollector not ported)
         None
     }
 }
@@ -202,7 +202,7 @@ mod tests {
             }),
         ]);
         assert_eq!(get_cluster_index_id(&t), Some(2));
-        // Without statistics (D11.2) every report is skipped.
+        // Without a collector (X) every report is skipped.
         let r = new_index_usage_reporter(None);
         r.report_point_get_index_usage_for_handle(&t, 1, 1, 1);
         r.report_cop_index_usage_for_handle(&t, None, 1);
