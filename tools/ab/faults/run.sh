@@ -51,7 +51,10 @@ fi
 out="$root/target/faults"
 mkdir -p "$out"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-"$bin" -P 28001 --status-port 10082 --pd "$pd" --auto-tls=false >"$out/$stamp-tidb-rs.log" 2>&1 &
+# RS_EXTRA_ARGS (optional): extra flags passed to tidb-rs (e.g. --new-stack=fallback; TIDB_RS_NEW_STACK
+# also overrides --new-stack).
+# shellcheck disable=SC2086
+"$bin" -P 28001 --status-port 10082 --pd "$pd" --auto-tls=false ${RS_EXTRA_ARGS:-} >"$out/$stamp-tidb-rs.log" 2>&1 &
 rs_pid=$!
 cleanup() {
     kill "$rs_pid" 2>/dev/null || true

@@ -34,7 +34,12 @@ def write(d, name, obj):
 
 CENSUS_HEADER = ("layer\texpected\ttotal\tnew_stack\tfallback\terror\tskipped\tnew_stack_equal\t"
                  "negative_control\tstatus\n")
-PART_LAYERS = {"ab": ("workload", "workload-strict"), "tpch": ("tpch",), "integrationtest": ("integrationtest",)}
+PART_LAYERS = {
+    "ab": ("workload", "workload-strict"),
+    "tpch": ("tpch", "tpch-fallback"),
+    "tpcc": ("tpcc", "tpcc-fallback", "tpcc-strict"),
+    "integrationtest": ("integrationtest",),
+}
 
 
 def census_file(d, layer, new_stack=1, fallback=2, error=0, skipped=1, equal=1, expected=None,
@@ -736,6 +741,114 @@ class TikvHeaderTest(unittest.TestCase):
             self.assertIn("[faults]", head)
             self.assertIn("a87863eb7ce3b848f1d9ea964e4a84c823da2359", head)
             self.assertIn("1111111111111111111111111111111111111111", head)
+
+
+class TpccAndFallbackTest(unittest.TestCase):
+    def test_tpcc_green_and_strict_section_rendered(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "fallback": "ok", "strict": "ok"})
+            for name, unsup in (("tpcc-classified.json", 0),
+                                ("tpcc-fallback-classified.json", 0),
+                                ("tpcc-strict-classified.json", 4)):
+                c = classified(unsupported=unsup)
+                c["templates"] = {"os_customer_by_id": {"match": 10, "mismatch": 0, "unsupported": unsup, "both_error": 0}}
+                write(d, name, c)
+            with open(f"{d}/tpcc-strict-routes.txt", "w") as f:
+                f.write('tidbrs_route_total{engine="new",reason="ok"} 10\n')
+                f.write('tidbrs_route_total{engine="none",reason="D10.8"} 4\n')
+            os.makedirs(f"{d}/ab-tpcc-strict", exist_ok=True)
+            with open(f"{d}/ab-tpcc-strict/unsupported.jsonl", "w") as f:
+                f.write(json.dumps({"verdict": "unsupported", "b": {"error": {"code": 1235,
+                                    "message": "This version of TiDB doesn't yet support 'batch (blocked-by:D10.8)'"}}}) + "\n")
+            rc, first = report(d, parts="tpcc")
+            self.assertEqual(rc, 0)
+            self.assertTrue(first.startswith("**GREEN**"), first)
+            text = read(f"{d}/report.md")
+            self.assertIn("## TPC-C read workload", text)
+            self.assertIn("| `os_customer_by_id` |", text)
+            self.assertIn("| `D10.8` | 1 |", text)
+
+    def test_tpcc_mismatch_in_any_mode_is_red(self):
+        for subdir in ("ab-tpcc", "ab-tpcc-fallback", "ab-tpcc-strict"):
+            with tempfile.TemporaryDirectory() as d:
+                write(d, "tpcc.json", {"part": "tpcc", "status": "ok"})
+                os.makedirs(f"{d}/{subdir}", exist_ok=True)
+                with open(f"{d}/{subdir}/results.jsonl", "w") as f:
+                    f.write(json.dumps({"template": "os_customer_by_id", "protocol": "text",
+                                        "verdict": "mismatch", "query": "select 1"}) + "\n")
+                rc, first = report(d, parts="tpcc")
+                self.assertEqual(rc, 1, subdir)
+                self.assertTrue(first.startswith("**RED**"), f"{subdir}: {first}")
+
+    def test_tpcc_missing_census_layer_is_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpcc.json", {"part": "tpcc", "status": "ok"})
+            census_file(f"{d}/ab-tpcc", "tpcc")
+            census_file(f"{d}/ab-tpcc-fallback", "tpcc-fallback")
+            # tpcc-strict census missing
+            rc, first = report(d, parts="tpcc", census=False)
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
+
+    def test_tpcc_strict_unsupported_increase_regresses(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(f"{d}/prev", "tpcc.json", {"part": "tpcc", "status": "ok"})
+            write(f"{d}/prev", "tpcc-strict-classified.json", classified(unsupported=4))
+            write(f"{d}/cur", "tpcc.json", {"part": "tpcc", "status": "ok"})
+            write(f"{d}/cur", "tpcc-strict-classified.json", classified(unsupported=6))
+            rc, first = report(f"{d}/cur", f"{d}/prev", parts="tpcc")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**REGRESSED**"), first)
+            self.assertIn("TPC-C (strict)", read(f"{d}/cur/report.md"))
+
+    def test_fallback_side_by_side_regressions_and_failures(self):
+        # sysbench fallback B/A >15% drop is REGRESSED
+        with tempfile.TemporaryDirectory() as d:
+            sb_prev = {
+                "part": "sysbench", "status": "ok",
+                "results": {"oltp_point_select": {"1": {"A": {"qps": "100"}, "B": {"qps": "100"}}}},
+                "fallback_results": {"oltp_point_select": {"1": {"A": {"qps": "100"}, "B": {"qps": "100"}}}},
+            }
+            sb_cur = {
+                "part": "sysbench", "status": "ok",
+                "results": {"oltp_point_select": {"1": {"A": {"qps": "100"}, "B": {"qps": "100"}}}},
+                "fallback_results": {"oltp_point_select": {"1": {"A": {"qps": "100"}, "B": {"qps": "70"}}}},
+            }
+            write(f"{d}/prev", "sysbench.json", sb_prev)
+            write(f"{d}/cur", "sysbench.json", sb_cur)
+            rc, first = report(f"{d}/cur", f"{d}/prev", parts="sysbench")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**REGRESSED**"), first)
+            text = read(f"{d}/cur/report.md")
+            self.assertIn("fallback B/A", text)
+            self.assertIn("(fallback)", text)
+
+        # tpch fallback query no longer executable is REGRESSED
+        with tempfile.TemporaryDirectory() as d:
+            write(f"{d}/cur", "tpch.json", {"part": "tpch", "status": "ok"})
+            write(f"{d}/cur", "tpch-time.json", {"Q6": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
+            write(f"{d}/cur", "tpch-fallback-time.json", {"Q6": {"a_ms": 1.0, "b_ms": None, "b_error": "1235"}})
+            write(f"{d}/prev", "tpch-time.json", {"Q6": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
+            write(f"{d}/prev", "tpch-fallback-time.json", {"Q6": {"a_ms": 1.0, "b_ms": 2.0, "b_error": None}})
+            rc, first = report(f"{d}/cur", f"{d}/prev", parts="tpch")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**REGRESSED**"), first)
+            self.assertIn("TPC-H (fallback)", read(f"{d}/cur/report.md"))
+
+        # faults & locks fallback wrong results turn RED
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "faults.json", {"part": "faults", "status": "ok"})
+            write(d, "faults-raw.json", {"results": [], "new_inconsistencies": []})
+            write(d, "faults-fallback-raw.json", {"results": [], "new_inconsistencies": ["boom"]})
+            write(d, "locks.json", {"part": "locks", "status": "ok"})
+            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
+            write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": False}])
+            rc, first = report(d, parts="faults,locks")
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
+            text = read(f"{d}/report.md")
+            self.assertIn("### `--new-stack=fallback`", text)
+            self.assertIn("**mismatch** (`fallback`): c / s", text)
 
 
 if __name__ == "__main__":
