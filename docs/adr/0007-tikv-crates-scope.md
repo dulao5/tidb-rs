@@ -64,7 +64,7 @@ replace them.
    **Test-only exception** (owner decision, zhigang-du, 2026-11-28; this replaces the earlier plan
    to remove the vendored crate together with the PoC `query-smoke` test). `tidb_query_expr` stays
    vendored as a **dev-dependency only**, for the coprocessor evaluation oracle
-   (`crates/query-smoke/tests/copr_eval_oracle.rs`, #476). The oracle evaluates every pushed-down
+   (`crates/expr-pushdown/tests/copr_eval_oracle.rs`, #476). The oracle evaluates every pushed-down
    scalar function both in tidb-rs and in TiKV's evaluator. It is the only automatic check that a
    go-bug-fixed ruling (`docs/testing/rulings.toml`) does not make tidb-rs answer differently from
    TiKV for a function that is still pushed down. The crate never enters the production binary:
@@ -83,7 +83,7 @@ replace them.
    | `crates/executor/src/agg.rs` | `mysql::Decimal`, `RoundMode` | D01.2, D12.4 |
    | `crates/executor/src/compare.rs` | `Collator` comparison | D01.9 |
    | `crates/query-smoke/tests/smoke.rs` | `RpnExpressionBuilder` (spike test only) | removed with the crate (point 3) |
-   | `crates/query-smoke/tests/copr_eval_oracle.rs` | `RpnExpressionBuilder`, `EvalConfig`, chunk encoder (test only) | kept, dev-dependency only (point 3, test-only exception) |
+   | `crates/expr-pushdown/tests/copr_eval_oracle.rs` | `RpnExpressionBuilder`, `EvalConfig`, chunk encoder (test only) | kept, dev-dependency only (point 3, test-only exception) |
 
 6. **Branch policy (updated by owner decision, zhigang-du, 2026-11-28, #530).** The vendored
    crates model **TiKV v8.5.8** (tag `v8.5.8`, `a1fdd6a59`), matching the cluster target and

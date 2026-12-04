@@ -4097,6 +4097,7 @@ name = "tidb-expr-pushdown"
 version = "0.0.0"
 dependencies = [
  "arc-swap 1.9.3",
+ "bytes",
  "flate2",
  "protobuf",
  "serde_json",
@@ -4108,6 +4109,8 @@ dependencies = [
  "tidb-parser",
  "tidb-sessionctx",
  "tidb-types",
+ "tidb_query_datatype",
+ "tidb_query_expr",
  "tipb",
 ]
 
@@ -4380,17 +4383,6 @@ dependencies = [
 name = "tidb-query-smoke"
 version = "0.0.0"
 dependencies = [
- "bytes",
- "protobuf",
- "tidb-base",
- "tidb-chunk",
- "tidb-codec",
- "tidb-expr-pushdown",
- "tidb-expression",
- "tidb-kv",
- "tidb-parser",
- "tidb-sessionctx",
- "tidb-types",
  "tidb_query_datatype",
  "tidb_query_expr",
  "tipb",

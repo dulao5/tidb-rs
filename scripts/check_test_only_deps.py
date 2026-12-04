@@ -2,7 +2,7 @@
 """Test-only dependency check (ADR 0007 point 3, test-only exception; owner decision 2026-11-28).
 
 The vendored TiKV evaluator `tidb_query_expr` is kept only for the coprocessor evaluation
-oracle (crates/query-smoke/tests/copr_eval_oracle.rs). It must never reach the production
+oracle (crates/expr-pushdown/tests/copr_eval_oracle.rs). It must never reach the production
 build. This check reads `cargo metadata` and fails when any first-party workspace crate (one
 not under third_party/) reaches a test-only crate through normal or build dependencies,
 directly or through other workspace crates (for example a vendored crate that depends on it

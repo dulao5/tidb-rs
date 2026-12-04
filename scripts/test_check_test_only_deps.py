@@ -32,6 +32,21 @@ class TestOnlyDeps(unittest.TestCase):
         m = meta(EXPR, pkg("tidb-query-smoke", "crates/query-smoke", [("tidb_query_expr", "dev", None)]))
         self.assertEqual(c.violations(m), [])
 
+    def test_dev_dependency_of_a_production_crate_is_allowed(self):
+        # The oracle's home, tidb-expr-pushdown, is itself a normal dependency of production
+        # crates: its dev edge must not be followed from them.
+        pushdown = pkg("tidb-expr-pushdown", "crates/expr-pushdown", [("tidb_query_expr", "dev", None)])
+        planner = pkg("tidb-planner", "crates/planner", [("tidb-expr-pushdown", None, None)])
+        self.assertEqual(c.violations(meta(EXPR, pushdown, planner)), [])
+
+    def test_normal_dependency_of_a_production_crate_fails_for_it_and_its_users(self):
+        pushdown = pkg("tidb-expr-pushdown", "crates/expr-pushdown", [("tidb_query_expr", None, None)])
+        planner = pkg("tidb-planner", "crates/planner", [("tidb-expr-pushdown", None, None)])
+        errs = c.violations(meta(EXPR, pushdown, planner))
+        self.assertEqual(len(errs), 2)
+        self.assertIn("tidb-expr-pushdown -> tidb_query_expr", errs[0])
+        self.assertIn("tidb-planner -> tidb-expr-pushdown -> tidb_query_expr", errs[1])
+
     def test_normal_dependency_fails(self):
         m = meta(EXPR, pkg("tidb-executor", "crates/executor", [("tidb_query_expr", None, None)]))
         errs = c.violations(m)

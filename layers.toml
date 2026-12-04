@@ -213,3 +213,10 @@ tidb-codec = ["codec", "tidb_query_datatype"]
 # tablecodec / rowcodec: dev-dependencies only, the TiKV oracle of crates/tablecodec/tests/tikv_oracle.rs
 # (D01.11 spec §2). collections: TiKV's FxHashSet in cut_row's signature.
 tidb-tablecodec = ["codec", "tidb_query_datatype", "collections"]
+# tidb_query_expr / tidb_query_datatype / tipb / tipb_helper: dev-dependencies only, the
+# coprocessor evaluation oracle of crates/expr-pushdown/tests/copr_eval_oracle.rs (local
+# evaluation vs TiKV's evaluator for push-down expressions; ADR 0007 point 3, test-only
+# exception, owner decision 2026-11-28). scripts/check_test_only_deps.py keeps tidb_query_expr
+# out of production dependencies. (tipb itself is a git crate, not under third_party/, and is
+# also a normal dependency of the crate.)
+tidb-expr-pushdown = ["tidb_query_expr", "tidb_query_datatype", "tipb", "tipb_helper"]
