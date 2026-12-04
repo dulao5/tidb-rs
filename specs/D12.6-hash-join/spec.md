@@ -166,7 +166,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖。
 3. **结果顺序**：多 worker 时输出的 chunk 次序取决于调度，与 Go 一样不确定；单 worker 时与 Go 相同。
 4. **探测 worker 的浅拷贝在建表之后才取**（§4.4），对结果没有影响。
 5. **`Close` 额外 await 所有 task**（§4.5），并取回子执行器。
-6. **`GetOneMatchedRow` 的 `chkBuf`**（hash_table_v1.go:174-181）：Go 在同一个键的第 128 次哈希冲突时调 `c.chkBuf.Reset()`，而行容器在内存中时 `chkBuf` 一直是 `nil`，`(*Chunk).Reset` 先写 `c.sel` 会空指针 panic。这要求 128 个连接键不同、64 位 FNV 哈希相同的建表行，实际不可达，也没有复现；Rust 的 `chkBuf` 恒为空、没有这一步，不会 panic。只是内部差异，按规则 6 应登记 `upstream-pitfall` issue（本任务不能开 issue，见 PR 的 Not checked）。
+6. **`GetOneMatchedRow` 的 `chkBuf`**（hash_table_v1.go:174-181）：Go 在同一个键的第 128 次哈希冲突时调 `c.chkBuf.Reset()`，而行容器在内存中时 `chkBuf` 一直是 `nil`，`(*Chunk).Reset` 先写 `c.sel` 会空指针 panic。这要求 128 个连接键不同、64 位 FNV 哈希相同的建表行，实际不可达，也没有复现；Rust 的 `chkBuf` 恒为空、没有这一步，不会 panic。只是内部差异，已登记 `upstream-pitfall` + `go-bug-fixed` issue #737。
 7. **测试钩子**：`IsChildCloseCalledForTest`、failpoint（`issue30289`、`ConsumeRandomPanic`、`killedInJoin2Chunk` 等）与 `triggerIntest` 不移植。
 
 ## 7. 已决定的点
