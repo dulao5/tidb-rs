@@ -337,6 +337,12 @@ impl Executor for HashAggExec {
         &mut self.base.base
     }
 
+    /// `IsChildReturnEmpty` for `aggExecutorTreeInputEmpty` (D12.6).
+    // glue: M-IFACE (type assertion in aggExecutorTreeInputEmpty)
+    fn agg_is_child_return_empty(&self) -> Option<bool> {
+        Some(self.is_child_return_empty)
+    }
+
     /// Close implements the Executor Close interface.
     ///
     /// In parallel mode, signals `finish_tx`, drains `final_output_rx` via `channel::clear`,

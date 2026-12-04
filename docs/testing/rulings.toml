@@ -744,6 +744,22 @@ approver = "zhigang-du"
 approved = "2026-12-04"
 reopen = "Upstream fixes parser.endOffset to decode UTF-8 runes instead of single bytes (divergence disappears), or owner overrides this ruling."
 
+# ---- Hash join v1 over the memory quota before the row container spill is ported (VS-Join plan §9.1 decision 2) ----
+
+[[ruling]]
+id = "R51"
+name = "hash-join-build-side-over-quota-without-spill"
+class = "divergence"
+plane = "behaviour"
+layer = "none"
+test = "crates/executor/src/join/tests.rs::shell_memory_quota_exceeded_without_spill"
+source = "Owner decision 2026-12-05 on specs/VS-Join/plan.md §9.1 decision 2 (option A); specs/D12.6-hash-join/spec.md §4.7 and §6"
+evidence = "In Go TiDB v8.5.8, BuildWorkerV1.BuildHashTableForList (pkg/executor/join/hash_join_v1.go:1109-1118) registers rowContainer.ActionSpill() on the session memory tracker with FallbackOldAndSetNewAction when tidb_enable_tmp_storage_on_oom = ON (the default), so a hash join whose build side goes over tidb_mem_quota_query first spills the row container to disk and keeps running. tidb-rs has not ported the row container spill (VS-Spill) and registers no spill action: the statement tracker's remaining action chain runs as in Go with the spill disabled, and the statement fails with error 8175 (Go's text). #702 measured all 22 TPC-H SF1 queries on Go v8.5.8 at peak <= 336.7 MiB with 0 bytes spilled under the default 1 GiB quota."
+rationale = "Owner decision 2026-12-05 (VS-Join plan §9.1 decision 2, option A): until the spill is ported, a hash join over its memory quota ends with Go's 8175 error instead of spilling; recorded here as a temporary divergence, not a fence."
+approver = "zhigang-du"
+approved = "2026-12-05"
+reopen = "VS-Spill ports the row container spill and the hash join v1 build side spill action (divergence disappears: remove this ruling), or owner overrides plan §9.1 decision 2."
+
 [[ruling]]
 id = "R52"
 name = "derive-topn-window-without-frame-not-topn"

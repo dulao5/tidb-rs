@@ -128,6 +128,21 @@ impl<'a> Iterator4Slice<'a> {
         self.rows = rows;
         self.cursor = 0;
     }
+
+    /// The index of the current row (`len()` at the end): the number of rows already passed.
+    /// Hash join v1 resumes a match from here after sending a full result chunk (D12.6 spec
+    /// §4.2).
+    // glue: Iterator4Slice.cursor read (Go reads the iterator's position through Current)
+    pub fn position(&self) -> usize {
+        self.cursor.saturating_sub(1).min(self.rows.len())
+    }
+
+    /// Takes the rows back, leaving the iterator empty (Go keeps reusing the slice).
+    // glue: Iterator4Slice.rows taken back for reuse
+    pub fn take_rows(&mut self) -> Vec<Row<'a>> {
+        self.cursor = 0;
+        std::mem::take(&mut self.rows)
+    }
 }
 
 /// NewIterator4Chunk returns a iterator for Chunk.

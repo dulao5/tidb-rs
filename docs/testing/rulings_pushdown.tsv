@@ -75,4 +75,5 @@ R47	-	none	protocol unknown/closed prepared statement handler 1243 vs Go 1105 wr
 R48	-	none	plan cache range rebuild on PhysicalTableScan (#665); TiKV evaluates the pushed table range unchanged
 R49	-	none	prepared statement binary row encoding over per-EXECUTE column metadata (#666, companion to R19/R20)
 R50	-	none	parser SelectStmtFromTable trailing Unicode whitespace trimming on unaliased SelectField column header text (#682); changes no expression evaluation or TiKV pushdown
+R51	-	none	hash join v1 over the memory quota without spill returns 8175 (#738, VS-Join plan decision 2); executor memory behaviour only, no expression evaluation or TiKV pushdown
 R52	-	none	logical rule DeriveTopNFromWindow on a window without a frame (#731): a plan-shape choice in the optimizer; changes no expression evaluation or TiKV pushdown

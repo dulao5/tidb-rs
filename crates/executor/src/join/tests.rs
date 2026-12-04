@@ -1,0 +1,885 @@
+//! Tests of hash join v1 (spec `specs/D12.6-hash-join/spec.md` §5): the synchronous core
+//! (`hash_join_v1_core.rs`) driven directly — the five join types, empty sides, NULL and
+//! null-safe keys, duplicate keys, `UseOuterToBuild`, other conditions, a full result chunk
+//! in the middle of a probe row — and the worker shell (`hash_join_v1.rs`) as an executor:
+//! several probe workers, a child error on either side, `Close` before / in the middle of
+//! the execution, a drop without `Close`, a re-open, and the memory quota (8175, ruling R51:
+//! no spill action).
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use async_trait::async_trait;
+use tidb_base::Error;
+use tidb_base::mysql::{TypeLonglong, TypeTiny};
+use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
+use tidb_expression::scalar_function::{ast_func as ast, new_function};
+use tidb_expression::schema::new_schema;
+use tidb_expression::{Column, Constant, Expr, ExprRef, Schema};
+use tidb_memory::action::PanicOnExceed;
+use tidb_memory::tracker::new_tracker;
+use tidb_parser::types::FieldType;
+use tidb_planner::logicalop::logical_join::JoinType;
+use tidb_types::datum::{Datum, new_int_datum};
+use tidb_types::field_type::new_field_type;
+
+use super::hash_join_v1::{HashJoinV1Exec, new_hash_join_v1_exec};
+use super::hash_join_v1_core::{
+    BuildSide, BuildSideSlot, BuildWorkerV1, HashJoinCtxV1, ProbeStep, ProbeWorkerV1,
+};
+use super::hash_table_v1::{HashContext, new_hash_row_container};
+use super::joiner::{JoinerCtx, new_joiner};
+use crate::adapter::tests::MockSession;
+use crate::exec::ExecCtx;
+use crate::glue::SessionContext;
+use crate::internal::exec::executor::{
+    self as exec, BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2,
+};
+
+/// A child returning one of its chunks per `Next`, then empty chunks; it fails at batch
+/// `err_at` and records whether it was opened, closed, and dropped.
+struct BatchSource {
+    base: BaseExecutorV2,
+    batches: Vec<Chunk>,
+    ptr: usize,
+    err_at: Option<usize>,
+    flags: Flags,
+}
+
+#[derive(Clone, Default)]
+struct Flags {
+    opened: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for BatchSource {
+    fn drop(&mut self) {
+        self.flags.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Executor for BatchSource {
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base
+    }
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        &mut self.base
+    }
+    async fn open(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+        self.ptr = 0;
+        self.flags.opened.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        req.reset();
+        if self.err_at == Some(self.ptr) {
+            return Err(Error::plain("mock child error"));
+        }
+        if self.ptr >= self.batches.len() {
+            return Ok(());
+        }
+        let b = &self.batches[self.ptr];
+        req.append(b, 0, b.num_rows());
+        self.ptr += 1;
+        Ok(())
+    }
+    async fn close(&mut self) -> Result<(), Error> {
+        self.flags.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn session() -> MockSession {
+    let mut ctx = MockSession::new(1);
+    let vars = &mut ctx.vars;
+    vars.init_chunk_size = 32;
+    vars.max_chunk_size = 1024;
+    vars.stmt_ctx_mut().mem_tracker = Some(new_tracker(-1, -1));
+    ctx
+}
+
+fn exec_ctx(sctx: &MockSession) -> ExecCtx {
+    ExecCtx::new(sctx.vars.stmt_ctx_arc())
+}
+
+/// The columns of both sides: `(k BIGINT, v BIGINT)`.
+fn side_types() -> Vec<FieldType> {
+    vec![new_field_type(TypeLonglong), new_field_type(TypeLonglong)]
+}
+
+fn schema_of(types: &[FieldType]) -> Schema {
+    new_schema(
+        types
+            .iter()
+            .enumerate()
+            .map(|(i, tp)| {
+                Arc::new(Column {
+                    unique_id: i as i64 + 1,
+                    index: i as isize,
+                    ret_type: Arc::new(tp.clone()),
+                    ..Column::default()
+                })
+            })
+            .collect(),
+    )
+}
+
+fn col(index: isize) -> ExprRef {
+    Expr::Column(Column {
+        index,
+        ret_type: Arc::new(new_field_type(TypeLonglong)),
+        ..Column::default()
+    })
+    .into_ref()
+}
+
+/// `col(index) > v`.
+fn gt(sctx: &MockSession, index: isize, v: i64) -> ExprRef {
+    new_function(
+        &*sctx.get_expr_ctx(),
+        ast::GT,
+        new_field_type(TypeLonglong),
+        vec![
+            col(index),
+            Expr::Constant(Constant::new(new_int_datum(v), new_field_type(TypeTiny))).into_ref(),
+        ],
+    )
+    .unwrap()
+}
+
+/// One chunk per slice of `(k, v)` rows; `None` is a NULL key.
+fn chunks(batches: &[&[(Option<i64>, i64)]]) -> Vec<Chunk> {
+    batches
+        .iter()
+        .map(|b| {
+            let mut chk = new_chunk_with_capacity(&side_types(), b.len().max(1));
+            for &(k, v) in *b {
+                match k {
+                    Some(k) => chk.append_int64(0, k),
+                    None => chk.append_null(0),
+                }
+                chk.append_int64(1, v);
+            }
+            chk
+        })
+        .collect()
+}
+
+/// `t1 (k, v)`: the left child.
+fn left() -> Vec<Chunk> {
+    chunks(&[
+        &[(Some(1), 10), (Some(2), 20)],
+        &[(None, 30), (Some(4), 40)],
+    ])
+}
+
+/// `t2 (k, v)`: the right child, with a duplicate key and a NULL key.
+fn right() -> Vec<Chunk> {
+    chunks(&[
+        &[(Some(1), 100), (Some(1), 101)],
+        &[(Some(3), 300), (None, 400)],
+    ])
+}
+
+/// A join of `left` and `right` on `left.k = right.k` (or `<=>`).
+struct Case {
+    join_type: JoinType,
+    /// The child the hash table is built from.
+    build_side_child: usize,
+    use_outer_to_build: bool,
+    null_eq: bool,
+    /// Over the joined row `(l.k, l.v, r.k, r.v)`.
+    other: Vec<ExprRef>,
+    /// Over the build side's row (`UseOuterToBuild`).
+    outer_filter: Vec<ExprRef>,
+    left: Vec<Chunk>,
+    right: Vec<Chunk>,
+    concurrency: usize,
+}
+
+impl Case {
+    fn new(join_type: JoinType, build_side_child: usize) -> Case {
+        Case {
+            join_type,
+            build_side_child,
+            use_outer_to_build: false,
+            null_eq: false,
+            other: Vec::new(),
+            outer_filter: Vec::new(),
+            left: left(),
+            right: right(),
+            concurrency: 1,
+        }
+    }
+
+    /// The inner child (Go: `v.InnerChildIdx`): the build side, or the probe side with
+    /// `UseOuterToBuild`.
+    fn inner_child(&self) -> usize {
+        if self.use_outer_to_build {
+            1 - self.build_side_child
+        } else {
+            self.build_side_child
+        }
+    }
+
+    fn out_types(&self) -> Vec<FieldType> {
+        match self.join_type {
+            JoinType::SemiJoin | JoinType::AntiSemiJoin => side_types(),
+            _ => [side_types(), side_types()].concat(),
+        }
+    }
+
+    fn ctx_v1(&self, sctx: &MockSession) -> HashJoinCtxV1 {
+        HashJoinCtxV1 {
+            sess_ctx: joiner_ctx(sctx),
+            concurrency: self.concurrency,
+            is_null_eq: vec![self.null_eq],
+            join_type: self.join_type,
+            is_null_aware: false,
+            use_outer_to_build: self.use_outer_to_build,
+            is_outer_join: matches!(
+                self.join_type,
+                JoinType::LeftOuterJoin | JoinType::RightOuterJoin
+            ),
+            probe_types: side_types(),
+            build_types: side_types(),
+            outer_filter: self.outer_filter.clone(),
+        }
+    }
+
+    fn probe_worker(&self, sctx: &MockSession, worker_id: usize) -> ProbeWorkerV1 {
+        let joiner = new_joiner(
+            &joiner_ctx(sctx),
+            self.join_type,
+            self.inner_child() == 0,
+            &[Datum::default(), Datum::default()],
+            self.other.clone(),
+            &side_types(),
+            &side_types(),
+            None,
+            false,
+        )
+        .unwrap();
+        ProbeWorkerV1::new(worker_id, vec![0], vec![], joiner)
+    }
+}
+
+fn joiner_ctx(sctx: &MockSession) -> JoinerCtx {
+    JoinerCtx {
+        eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+        enable_vectorized_expression: true,
+        init_chunk_size: 32,
+        max_chunk_size: 1024,
+    }
+}
+
+fn row_strings(chk: &Chunk, types: &[FieldType], out: &mut Vec<String>) {
+    for i in 0..chk.num_rows() {
+        let row = chk.get_row(i);
+        let cells: Vec<String> = types
+            .iter()
+            .enumerate()
+            .map(|(c, tp)| {
+                let d = row.get_datum(c, tp);
+                if d.is_null() {
+                    "NULL".to_string()
+                } else {
+                    String::from_utf8(d.to_string().unwrap()).unwrap()
+                }
+            })
+            .collect();
+        out.push(cells.join(","));
+    }
+}
+
+/// Runs the core of one probe worker over the case: the build, the probe of every probe
+/// chunk with result chunks of `out_cap` rows, and (`UseOuterToBuild`) the unmatched build
+/// rows. Returns the result rows in output order.
+fn core_join(sctx: &MockSession, case: &Case, out_cap: usize) -> Vec<String> {
+    let ctx = exec_ctx(sctx);
+    let ctx_v1 = case.ctx_v1(sctx);
+    let (build, probe) = if case.build_side_child == 0 {
+        (&case.left, &case.right)
+    } else {
+        (&case.right, &case.left)
+    };
+
+    // The build (BuildHashTableForList).
+    let mut bw = BuildWorkerV1::new(vec![0], vec![]);
+    let h_ctx = HashContext {
+        all_types: side_types(),
+        key_col_idx: vec![0],
+        ..HashContext::default()
+    };
+    let mut rc = new_hash_row_container(ctx.stmt.type_ctx(), 1024, h_ctx, side_types());
+    let mem = new_tracker(-1, -1);
+    let disk = new_tracker(-1, -1);
+    bw.prepare_row_container(&rc, &mem, &disk).unwrap();
+    let mut status = Vec::new();
+    for chk in build {
+        bw.build_hash_table_for_chunk(&ctx_v1, &mut rc, &mut status, &mem, chk.clone())
+            .unwrap();
+    }
+    let slot: BuildSideSlot = Arc::new(OnceLock::new());
+    assert!(
+        slot.set(BuildSide {
+            row_container: rc,
+            outer_matched_status: status,
+        })
+        .is_ok()
+    );
+
+    // The probe (join2Chunk / join2ChunkForOuterHashJoin), resumed after each full chunk.
+    let out_types = case.out_types();
+    let mut out = Vec::new();
+    let mut pw = case.probe_worker(sctx, 0);
+    pw.begin(&ctx_v1, Arc::clone(&slot));
+    let type_ctx = ctx.stmt.type_ctx();
+    let mut res = new_chunk_with_capacity(&out_types, out_cap);
+    for chk in probe {
+        let mut probe_chk = chk.clone();
+        loop {
+            let step = if case.use_outer_to_build {
+                pw.join2_chunk_for_outer_hash_join(&type_ctx, &ctx.killer, &probe_chk, &mut res)
+            } else {
+                pw.join2_chunk(&ctx_v1, &type_ctx, &ctx.killer, &mut probe_chk, &mut res)
+            }
+            .unwrap();
+            if let ProbeStep::Full = step {
+                assert!(res.num_rows() <= out_cap);
+                row_strings(&res, &out_types, &mut out);
+                res.reset();
+                continue;
+            }
+            break;
+        }
+    }
+    if case.use_outer_to_build {
+        while let ProbeStep::Full = pw
+            .handle_unmatched_rows_from_hash_table(1, &mut res)
+            .unwrap()
+        {
+            row_strings(&res, &out_types, &mut out);
+            res.reset();
+        }
+    }
+    row_strings(&res, &out_types, &mut out);
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// The core.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn core_inner_join_duplicate_keys_in_reverse_insertion_order() {
+    let sctx = session();
+    // The chain of a key is walked from its last inserted row (hashTable.Put inserts at the
+    // head); the NULL keys never match.
+    let rows = core_join(&sctx, &Case::new(JoinType::InnerJoin, 1), 1024);
+    assert_eq!(rows, ["1,10,1,101", "1,10,1,100"]);
+}
+
+#[test]
+fn core_null_safe_key_matches_null() {
+    let sctx = session();
+    let mut case = Case::new(JoinType::InnerJoin, 1);
+    case.null_eq = true;
+    let rows = core_join(&sctx, &case, 1024);
+    assert_eq!(rows, ["1,10,1,101", "1,10,1,100", "NULL,30,NULL,400"]);
+}
+
+#[test]
+fn core_left_outer_join() {
+    let sctx = session();
+    let rows = core_join(&sctx, &Case::new(JoinType::LeftOuterJoin, 1), 1024);
+    assert_eq!(
+        rows,
+        [
+            "1,10,1,101",
+            "1,10,1,100",
+            "2,20,NULL,NULL",
+            "NULL,30,NULL,NULL",
+            "4,40,NULL,NULL"
+        ]
+    );
+}
+
+#[test]
+fn core_right_outer_join() {
+    let sctx = session();
+    let rows = core_join(&sctx, &Case::new(JoinType::RightOuterJoin, 0), 1024);
+    assert_eq!(
+        rows,
+        [
+            "1,10,1,100",
+            "1,10,1,101",
+            "NULL,NULL,3,300",
+            "NULL,NULL,NULL,400"
+        ]
+    );
+}
+
+#[test]
+fn core_semi_and_anti_semi_join() {
+    let sctx = session();
+    let rows = core_join(&sctx, &Case::new(JoinType::SemiJoin, 1), 1024);
+    assert_eq!(rows, ["1,10"]);
+    // A probe row with a NULL key is a miss (OnMissMatch) for the anti semi join.
+    let rows = core_join(&sctx, &Case::new(JoinType::AntiSemiJoin, 1), 1024);
+    assert_eq!(rows, ["2,20", "NULL,30", "4,40"]);
+}
+
+#[test]
+fn core_other_conditions() {
+    let sctx = session();
+    // r.v > 100: one of the two key matches passes.
+    let mut case = Case::new(JoinType::InnerJoin, 1);
+    case.other = vec![gt(&sctx, 3, 100)];
+    assert_eq!(core_join(&sctx, &case, 1024), ["1,10,1,101"]);
+
+    let mut case = Case::new(JoinType::LeftOuterJoin, 1);
+    case.other = vec![gt(&sctx, 3, 100)];
+    assert_eq!(
+        core_join(&sctx, &case, 1024),
+        [
+            "1,10,1,101",
+            "2,20,NULL,NULL",
+            "NULL,30,NULL,NULL",
+            "4,40,NULL,NULL"
+        ]
+    );
+
+    // r.v > 101: the key matches but no other condition passes, so the row is a miss.
+    let mut case = Case::new(JoinType::AntiSemiJoin, 1);
+    case.other = vec![gt(&sctx, 3, 101)];
+    assert_eq!(
+        core_join(&sctx, &case, 1024),
+        ["1,10", "2,20", "NULL,30", "4,40"]
+    );
+    let mut case = Case::new(JoinType::SemiJoin, 1);
+    case.other = vec![gt(&sctx, 3, 101)];
+    assert!(core_join(&sctx, &case, 1024).is_empty());
+}
+
+#[test]
+fn core_empty_build_and_probe() {
+    let sctx = session();
+    let mut case = Case::new(JoinType::LeftOuterJoin, 1);
+    case.right = Vec::new();
+    assert_eq!(
+        core_join(&sctx, &case, 1024),
+        [
+            "1,10,NULL,NULL",
+            "2,20,NULL,NULL",
+            "NULL,30,NULL,NULL",
+            "4,40,NULL,NULL"
+        ]
+    );
+    let mut case = Case::new(JoinType::InnerJoin, 1);
+    case.right = Vec::new();
+    assert!(core_join(&sctx, &case, 1024).is_empty());
+    let mut case = Case::new(JoinType::InnerJoin, 1);
+    case.left = Vec::new();
+    assert!(core_join(&sctx, &case, 1024).is_empty());
+    // An empty chunk on the probe side.
+    let mut case = Case::new(JoinType::LeftOuterJoin, 1);
+    case.left = chunks(&[&[]]);
+    assert!(core_join(&sctx, &case, 1024).is_empty());
+}
+
+#[test]
+fn core_resumes_when_the_result_chunk_is_full() {
+    let sctx = session();
+    for jt in [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::SemiJoin,
+        JoinType::AntiSemiJoin,
+    ] {
+        let case = Case::new(jt, 1);
+        assert_eq!(
+            core_join(&sctx, &case, 1),
+            core_join(&sctx, &case, 1024),
+            "{jt:?}"
+        );
+    }
+    let case = Case::new(JoinType::RightOuterJoin, 0);
+    assert_eq!(core_join(&sctx, &case, 1), core_join(&sctx, &case, 1024));
+    let mut case = Case::new(JoinType::LeftOuterJoin, 0);
+    case.use_outer_to_build = true;
+    assert_eq!(core_join(&sctx, &case, 1), core_join(&sctx, &case, 1024));
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+#[test]
+fn core_use_outer_to_build() {
+    let sctx = session();
+    // Left join built on the left (outer) side: the matched rows while probing, then the
+    // build rows never matched (handleUnmatchedRowsFromHashTable).
+    let mut case = Case::new(JoinType::LeftOuterJoin, 0);
+    case.use_outer_to_build = true;
+    let rows = core_join(&sctx, &case, 1024);
+    assert_eq!(sorted(rows[..2].to_vec()), ["1,10,1,100", "1,10,1,101"]);
+    assert_eq!(
+        rows[2..],
+        ["2,20,NULL,NULL", "NULL,30,NULL,NULL", "4,40,NULL,NULL"]
+    );
+
+    // The outer filter keeps l.v = 10 out of the hash table: every left row is unmatched.
+    let mut case = Case::new(JoinType::LeftOuterJoin, 0);
+    case.use_outer_to_build = true;
+    case.outer_filter = vec![gt(&sctx, 1, 15)];
+    assert_eq!(
+        core_join(&sctx, &case, 1024),
+        [
+            "1,10,NULL,NULL",
+            "2,20,NULL,NULL",
+            "NULL,30,NULL,NULL",
+            "4,40,NULL,NULL"
+        ]
+    );
+
+    // Right join built on the right (outer) side.
+    let mut case = Case::new(JoinType::RightOuterJoin, 1);
+    case.use_outer_to_build = true;
+    let rows = core_join(&sctx, &case, 1024);
+    assert_eq!(sorted(rows[..2].to_vec()), ["1,10,1,100", "1,10,1,101"]);
+    assert_eq!(rows[2..], ["NULL,NULL,3,300", "NULL,NULL,NULL,400"]);
+
+    // With another condition: a key match failing it stays unmatched.
+    let mut case = Case::new(JoinType::LeftOuterJoin, 0);
+    case.use_outer_to_build = true;
+    case.other = vec![gt(&sctx, 3, 100)];
+    assert_eq!(
+        core_join(&sctx, &case, 1024),
+        [
+            "1,10,1,101",
+            "2,20,NULL,NULL",
+            "NULL,30,NULL,NULL",
+            "4,40,NULL,NULL"
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------------------
+// The shell.
+// ---------------------------------------------------------------------------------------
+
+struct Built {
+    e: HashJoinV1Exec,
+    left: Flags,
+    right: Flags,
+}
+
+fn source(
+    sctx: &MockSession,
+    batches: Vec<Chunk>,
+    err_at: Option<usize>,
+    id: isize,
+) -> BatchSource {
+    BatchSource {
+        base: new_base_executor_v2(
+            sctx.get_session_vars(),
+            &sctx.sql_killer(),
+            Some(schema_of(&side_types())),
+            id,
+            Vec::new(),
+        ),
+        batches,
+        ptr: 0,
+        err_at,
+        flags: Flags::default(),
+    }
+}
+
+fn build_exec(
+    sctx: &MockSession,
+    case: Case,
+    left_err: Option<usize>,
+    right_err: Option<usize>,
+) -> Built {
+    let l = source(sctx, case.left.clone(), left_err, 1);
+    let r = source(sctx, case.right.clone(), right_err, 2);
+    let (lf, rf) = (l.flags.clone(), r.flags.clone());
+    let base = new_base_executor(
+        sctx.get_session_vars(),
+        &sctx.sql_killer(),
+        Some(schema_of(&case.out_types())),
+        3,
+        vec![Box::new(l), Box::new(r)],
+    );
+    let workers = (0..case.concurrency)
+        .map(|i| case.probe_worker(sctx, i))
+        .collect();
+    let e = new_hash_join_v1_exec(
+        base,
+        case.ctx_v1(sctx),
+        case.build_side_child,
+        BuildWorkerV1::new(vec![0], vec![]),
+        workers,
+    );
+    Built {
+        e,
+        left: lf,
+        right: rf,
+    }
+}
+
+/// Runs `e` to the end: the rows of every result chunk, and the first error.
+async fn run(ctx: &ExecCtx, e: &mut HashJoinV1Exec) -> (Vec<String>, Option<Error>) {
+    let mut out = Vec::new();
+    let mut chk = exec::new_first_chunk(e);
+    let types: Vec<FieldType> = exec::ret_types(e).iter().map(|t| (**t).clone()).collect();
+    loop {
+        if let Err(err) = e.next(ctx, &mut chk).await {
+            return (out, Some(err));
+        }
+        if chk.num_rows() == 0 {
+            return (out, None);
+        }
+        row_strings(&chk, &types, &mut out);
+    }
+}
+
+/// Many probe chunks of keys `0..n` (each key twice), and build rows of the even keys.
+fn big_case(join_type: JoinType, concurrency: usize) -> Case {
+    let probe: Vec<(Option<i64>, i64)> = (0..4000).map(|i| (Some(i % 2000), i)).collect();
+    let build: Vec<(Option<i64>, i64)> = (0..1000).map(|i| (Some(i * 2), -i)).collect();
+    let mut case = Case::new(join_type, 1);
+    case.left = probe.chunks(100).flat_map(|c| chunks(&[c])).collect();
+    case.right = build.chunks(100).flat_map(|c| chunks(&[c])).collect();
+    case.concurrency = concurrency;
+    case
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_several_probe_workers_give_the_core_result() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    for jt in [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::SemiJoin,
+        JoinType::AntiSemiJoin,
+    ] {
+        let expected = sorted(core_join(&sctx, &big_case(jt, 1), 1024));
+        let mut b = build_exec(&sctx, big_case(jt, 5), None, None);
+        b.e.open(&ctx).await.unwrap();
+        let (rows, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_none(), "{jt:?}: {err:?}");
+        assert_eq!(sorted(rows), expected, "{jt:?}");
+        b.e.close().await.unwrap();
+        assert!(b.left.closed.load(Ordering::SeqCst));
+        assert!(b.right.closed.load(Ordering::SeqCst));
+        assert_eq!(b.e.pending_tasks_for_test(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_use_outer_to_build_with_several_workers() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mut case = big_case(JoinType::LeftOuterJoin, 1);
+    // Build on the left (outer) side, probe the right side.
+    std::mem::swap(&mut case.left, &mut case.right);
+    case.build_side_child = 0;
+    case.use_outer_to_build = true;
+    let expected = sorted(core_join(&sctx, &case, 1024));
+    case.concurrency = 3;
+    let mut b = build_exec(&sctx, case, None, None);
+    b.e.open(&ctx).await.unwrap();
+    let (rows, err) = run(&ctx, &mut b.e).await;
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(sorted(rows), expected);
+    b.e.close().await.unwrap();
+}
+
+/// `UseOuterToBuild` with several probe workers and build rows that nothing matches, spread
+/// over more chunks than workers: the scan for unmatched outer rows (`handleUnmatchedRowsFromHashTable`,
+/// one stride of chunks per worker) must output each of them exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_use_outer_to_build_unmatched_rows_with_several_workers() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mk = || {
+        // Build (outer, left): keys 0, 2, .., 5998 in 30 chunks; the probe side only has keys
+        // 0..1999 (each twice), so the 2000 build rows with key >= 2000 match nothing.
+        let probe: Vec<(Option<i64>, i64)> = (0..4000).map(|i| (Some(i % 2000), i)).collect();
+        let build: Vec<(Option<i64>, i64)> = (0..3000).map(|i| (Some(i * 2), -i)).collect();
+        let mut case = Case::new(JoinType::LeftOuterJoin, 0);
+        case.left = build.chunks(100).flat_map(|c| chunks(&[c])).collect();
+        case.right = probe.chunks(100).flat_map(|c| chunks(&[c])).collect();
+        case.use_outer_to_build = true;
+        case
+    };
+    let expected = sorted(core_join(&sctx, &mk(), 1024));
+    // 1000 matched build rows x 2 probe rows each, plus 2000 unmatched build rows.
+    assert_eq!(expected.len(), 4000);
+    for concurrency in [3, 5] {
+        let mut case = mk();
+        case.concurrency = concurrency;
+        let mut b = build_exec(&sctx, case, None, None);
+        b.e.open(&ctx).await.unwrap();
+        let (rows, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_none(), "{concurrency}: {err:?}");
+        assert_eq!(sorted(rows), expected, "{concurrency}");
+        b.e.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shell_small_cases_match_the_core() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let cases = || {
+        let mut empty_build = Case::new(JoinType::LeftOuterJoin, 1);
+        empty_build.right = Vec::new();
+        let mut empty_build_inner = Case::new(JoinType::InnerJoin, 1);
+        empty_build_inner.right = Vec::new();
+        let mut empty_probe = Case::new(JoinType::RightOuterJoin, 0);
+        empty_probe.right = Vec::new();
+        vec![
+            Case::new(JoinType::InnerJoin, 1),
+            Case::new(JoinType::LeftOuterJoin, 1),
+            Case::new(JoinType::RightOuterJoin, 0),
+            Case::new(JoinType::SemiJoin, 1),
+            Case::new(JoinType::AntiSemiJoin, 1),
+            empty_build,
+            empty_build_inner,
+            empty_probe,
+        ]
+    };
+    for (case, again) in cases().into_iter().zip(cases()) {
+        let jt = case.join_type;
+        let expected = core_join(&sctx, &case, 1024);
+        let mut b = build_exec(&sctx, again, None, None);
+        b.e.open(&ctx).await.unwrap();
+        let (rows, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_none(), "{jt:?}: {err:?}");
+        assert_eq!(rows, expected, "{jt:?}");
+        b.e.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shell_build_side_error_then_close() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 2), None, Some(3));
+    b.e.open(&ctx).await.unwrap();
+    let (_, err) = run(&ctx, &mut b.e).await;
+    assert_eq!(
+        err.expect("the build error").to_string(),
+        "mock child error"
+    );
+    b.e.close().await.unwrap();
+    assert!(b.left.closed.load(Ordering::SeqCst));
+    assert!(b.right.closed.load(Ordering::SeqCst));
+    assert_eq!(b.e.pending_tasks_for_test(), 0);
+}
+
+#[tokio::test]
+async fn shell_probe_side_error_then_close() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mut b = build_exec(&sctx, big_case(JoinType::LeftOuterJoin, 3), Some(5), None);
+    b.e.open(&ctx).await.unwrap();
+    let (_, err) = run(&ctx, &mut b.e).await;
+    assert_eq!(
+        err.expect("the probe error").to_string(),
+        "mock child error"
+    );
+    b.e.close().await.unwrap();
+    assert!(b.left.closed.load(Ordering::SeqCst));
+    assert!(b.right.closed.load(Ordering::SeqCst));
+    assert_eq!(b.e.pending_tasks_for_test(), 0);
+}
+
+#[tokio::test]
+async fn shell_close_before_next() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mut b = build_exec(&sctx, Case::new(JoinType::InnerJoin, 1), None, None);
+    b.e.open(&ctx).await.unwrap();
+    assert!(b.left.opened.load(Ordering::SeqCst));
+    b.e.close().await.unwrap();
+    assert!(b.left.closed.load(Ordering::SeqCst));
+    assert!(b.right.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_close_in_the_middle_then_reopen() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let expected = sorted(core_join(&sctx, &big_case(JoinType::InnerJoin, 1), 1024));
+    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None);
+    b.e.open(&ctx).await.unwrap();
+    let mut chk = exec::new_first_chunk(&b.e);
+    b.e.next(&ctx, &mut chk).await.unwrap();
+    assert!(chk.num_rows() > 0);
+    // The tasks are still running (or blocked on the result channel) when Close starts.
+    b.e.close().await.unwrap();
+    assert_eq!(b.e.pending_tasks_for_test(), 0);
+    assert!(b.left.closed.load(Ordering::SeqCst));
+    assert!(b.right.closed.load(Ordering::SeqCst));
+    assert!(!b.left.dropped.load(Ordering::SeqCst));
+    assert_eq!(b.e.mem_tracker_for_test().unwrap().bytes_consumed(), 0);
+
+    // The children and the workers are back: the executor runs again.
+    b.e.open(&ctx).await.unwrap();
+    let (rows, err) = run(&ctx, &mut b.e).await;
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(sorted(rows), expected);
+    b.e.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_drop_without_close_aborts_the_tasks() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None);
+    b.e.open(&ctx).await.unwrap();
+    let mut chk = exec::new_first_chunk(&b.e);
+    b.e.next(&ctx, &mut chk).await.unwrap();
+    let (left, right) = (b.left.clone(), b.right.clone());
+    drop(b.e);
+    // The aborted tasks drop the children they own.
+    for _ in 0..1000 {
+        if left.dropped.load(Ordering::SeqCst) && right.dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(left.dropped.load(Ordering::SeqCst));
+    assert!(right.dropped.load(Ordering::SeqCst));
+    assert!(!left.closed.load(Ordering::SeqCst));
+}
+
+/// Over the statement's quota the build fails with the quota action's error (8175): no
+/// spill action is registered (ruling R51, plan §9.1 decision 2).
+#[tokio::test]
+async fn shell_memory_quota_exceeded_without_spill() {
+    let sctx = session();
+    let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+    stmt_tracker.set_bytes_limit(32 << 10);
+    stmt_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+    let ctx = exec_ctx(&sctx);
+    let mut case = Case::new(JoinType::InnerJoin, 1);
+    let build: Vec<(Option<i64>, i64)> = (0..20_000).map(|i| (Some(i), i)).collect();
+    case.right = build.chunks(1000).flat_map(|c| chunks(&[c])).collect();
+    let mut b = build_exec(&sctx, case, None, None);
+    b.e.open(&ctx).await.unwrap();
+    let (_, err) = run(&ctx, &mut b.e).await;
+    let err = err.expect("the quota action's error");
+    assert!(err.to_string().starts_with("[executor:8175]"), "{err}");
+    assert!(stmt_tracker.max_consumed() > 32 << 10);
+    b.e.close().await.unwrap();
+    assert_eq!(stmt_tracker.bytes_consumed(), 0);
+}

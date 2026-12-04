@@ -47,6 +47,7 @@ mod govec_aggexec_test;
 #[cfg(test)]
 mod govec_basicexec_test;
 pub mod internal;
+pub mod join;
 pub mod metrics;
 pub mod point_get;
 pub mod prepared;
