@@ -26,7 +26,7 @@ Go TiDB 的很多写法只是因为 Go 运行时才那样写（goroutine、chann
 | M-GO | `go f()` 启动 worker | 在 ExecPool 上 `spawn` 一个 task；worker 数量与 Go 相同，物理并行度由池大小决定 | N3 | 执行器 crate 禁止 `std::thread::spawn` |
 | M-CH | channel 收发、`select` | 取消安全的异步 channel，容量照抄 Go；`select!`。所有收发都经过 `ctx.send` / `ctx.recv`，同时监听取消 | N3 | 禁止直接调用 channel 的 `send` / `recv` |
 | M-WG | `sync.WaitGroup`、`errgroup` | 保存 `JoinHandle`，关闭时逐个 `await` | N3 | — |
-| M-KILL | `HandleSQLKillerSignal` 等检查点；hash build、sort 等不经过 `Next` 的循环 | `ctx.checkpoint().await`，放在 Go 的检查点位置；不经过 `Next` 的循环（hash build、sort、merge、聚合 final 合并的内循环）也调用。每次都做 KILL 检查和内存检查（A1），也每次都看时钟（Go 的检查点是 chunk 级的），本次 poll 超过时间片（默认 1ms）才让出 CPU。逐行调用的内层循环用 `CheckpointStride::new(n)`，每 n 次看一次时钟（TiKV `RescheduleChecker` 的模式） | N3、A1 | — |
+| M-KILL | `HandleSQLKillerSignal` 等检查点；hash build、sort 等不经过 `Next` 的循环 | `ctx.checkpoint().await`，放在 Go 的检查点位置；不经过 `Next` 的循环（hash build、sort、merge、聚合 final 合并的内循环）也调用。每次都做 KILL 检查和内存检查（A1），也每次都看时钟（Go 的检查点是 chunk 级的），本次 poll 超过时间片（默认 1ms）才让出 CPU。逐行调用的内层循环用 `CheckpointStride::new(n)`，第一次和之后每 n 次做一次 KILL / 内存检查并看一次时钟（TiKV `RescheduleChecker` 的模式；N6 步骤 0a，检查本身要读时钟） | N3、A1 | — |
 | M-PANIC | 用 `panic` / `recover` 处理内存超限、KILL 和运行时错误 | 返回 `Result`；只在 task 边界用 `tidb_base::panic_guard::catch_unwind_{silent,capture,future}` 兜底（禁止裸 `std::panic::catch_unwind` / `FutureExt::catch_unwind`），转成与 Go 相同的错误文本与单行堆栈 | N3；D00.3 spec §2.3 | `scripts/check_log_parity.py` 规则 A |
 | M-BLOCK | 在 goroutine 里直接做阻塞 I/O（落盘等）；后台任务的长循环 | `spawn_blocking` 或专用阻塞池（N3 3.6 的 Q3）；后台任务的长循环放时间片让出点（N3 3.7） | N3 | 执行器 crate 禁止 `Runtime::block_on` |
 | M-LOCK | `sync.Mutex` / `RWMutex` | `parking_lot` 的锁（无毒化）；不得跨 `await` 持有。跨连接共享的状态必须用不毒化的锁（`parking_lot`）：连接里的 panic 被恢复后不得让其他连接失败 | N3 | 禁用 `std::sync::Mutex`；`clippy::await_holding_lock` |
