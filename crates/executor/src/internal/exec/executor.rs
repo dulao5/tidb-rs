@@ -155,6 +155,19 @@ pub trait Executor: Send {
     fn as_simple_mut(&mut self) -> Option<&mut crate::simple::SimpleExec> {
         None
     }
+    /// Go's type assertions `e.(*aggregate.HashAggExec)` / `e.(*aggregate.StreamAggExec)` in
+    /// `aggExecutorTreeInputEmpty` (`M-IFACE`, D12.6): an aggregation executor returns its
+    /// `IsChildReturnEmpty`.
+    // glue: M-IFACE (type assertion to *HashAggExec / *StreamAggExec)
+    fn agg_is_child_return_empty(&self) -> Option<bool> {
+        None
+    }
+    /// Go's type assertion `e.(*unionexec.UnionExec)` in `aggExecutorTreeInputEmpty`
+    /// (`M-IFACE`, D12.6). `UnionExec` is not ported yet: no executor returns true.
+    // glue: M-IFACE (type assertion to *unionexec.UnionExec)
+    fn is_union_exec(&self) -> bool {
+        false
+    }
 }
 
 /// Go's `retFieldTypes []*types.FieldType`, shared by an executor's meta and its chunk

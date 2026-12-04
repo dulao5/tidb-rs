@@ -7,6 +7,7 @@ pub mod error;
 pub mod expr_vars;
 pub mod hook_state;
 pub(crate) mod hooks;
+pub mod joinversion;
 pub mod lazy_text;
 pub mod ldap_state;
 pub mod names;
