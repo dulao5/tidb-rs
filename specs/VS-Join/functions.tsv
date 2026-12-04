@@ -1,0 +1,1229 @@
+item	block	file	function	go_lines	not_ported
+VSJ-01	D09.11	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.PushDownTopN	33	
+VSJ-01	D09.11	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.pushDownTopNToChild	62	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	DeriveOtherConditions	41	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractUsedCols	41	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.SemiJoinRewrite	79	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.getProj	15	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.outerJoinPropConst	26	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.updateEQCond	99	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	addCandidateSelection	17	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	appendTopNPushDownJoinTraceStep	32	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	deriveNotNullExpr	19	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	mergeOnClausePredicates	12	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	simplifyOuterJoin	31	
+VSJ-01	D09.7	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.PruneColumns	22	
+VSJ-01	D09.8	pkg/planner/core/constraint/exprs.go	DeleteTrueExprsBySchema	11	
+VSJ-01	D09.8	pkg/planner/core/constraint/exprs.go	isNullWithNotNullColumn	12	
+VSJ-01	D09.8	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ConstantPropagation	29	
+VSJ-01	D09.8	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ConvertOuterToInnerJoin	52	
+VSJ-01	D09.8	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.PredicatePushDown	104	
+VSJ-01	D09.8	pkg/planner/core/rule_outer_to_inner_join.go	ConvertOuterToInnerJoin.Name	3	
+VSJ-01	D09.8	pkg/planner/core/rule_outer_to_inner_join.go	ConvertOuterToInnerJoin.Optimize	4	
+VSJ-01	D10.2	pkg/planner/core/collect_column_stats_usage.go	columnStatsUsageCollector.collectPredicateColumnsForJoin	19	
+VSJ-01	D10.6	pkg/planner/cardinality/join.go	EstimateFullJoinRowCount	26	
+VSJ-01	D10.6	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.DeriveStats	56	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.AddRange	15	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Clear	6	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Copy	9	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.CopyFrom	13	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Difference	5	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.DifferenceWith	7	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Equals	20	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.ForEach	14	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.GetSmallUInt64	6	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Has	9	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Insert	13	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Intersection	5	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.IntersectionWith	10	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Intersects	9	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.IsEmpty	3	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Len	6	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Next	16	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Only1Zero	3	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Remove	8	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Shift	20	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.SortedArray	13	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.String	36	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.SubsetOf	16	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.Union	5	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.UnionWith	16	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.largeToSmall	6	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	FastIntSet.toLarge	10	
+VSJ-02	D00.3	pkg/util/intset/fast_int_set.go	NewFastIntSet	7	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	CheckConnectionResult.Connected	3	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	CheckConnectionResult.NoEQEdge	3	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.Build	24	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.CheckConnection	45	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.HasRemainingEdges	12	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.HasRemainingEdgesInSubset	19	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.MakeJoin	53	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.TryCreateCartesianCheckResult	12	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.buildRecursive	63	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.calcSES	11	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.iterateEdges	12	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.makeEdge	6	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.makeEdgeInternal	62	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.makeInnerEdge	32	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	ConflictDetector.makeNonInnerEdge	24	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	Node.checkUsedEdges	4	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	alignEQConds	40	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	alignNotNullWithSchema	57	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	assoc	5	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	calcCumCost	10	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	calcCumCostByChildren	7	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	edge.checkInnerEdgeApplicable	8	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	edge.checkNonInnerEdgeApplicable	9	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	edge.checkRules	9	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	leftAsscom	5	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	leftToRightRule	9	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	makeInnerJoin	44	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	makeNonInnerJoin	46	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	newCartesianJoin	16	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	newConflictDetector	5	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	rightAsscom	5	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	rightToLeftRule	9	
+VSJ-02	D09.10	pkg/planner/core/joinorder/conflict_detector.go	validateCumCost	12	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	Optimize	3	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	applyCartesianFactor	16	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	buildBushyTreeFromDP	48	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	checkConnectionAndMakeJoin	19	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	collectUsedEdges	9	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	extractJoinGroup	124	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	greedyConnectJoinNodes	55	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	joinGroup.merge	18	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	joinOrderDP.optimize	23	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	joinOrderDP.optimizeWithDetector	92	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	joinOrderGreedy.buildJoinByHint	47	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	joinOrderGreedy.optimize	82	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	makeBushyTree	27	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	makeJoinWithDetector	14	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	makeSingleGroup	7	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	newJoinOrderDP	8	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	newJoinOrderGreedy	8	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	optimizeForJoinGroup	29	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	optimizeRecursive	50	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	replaceJoinGroupVertexes	18	
+VSJ-02	D09.10	pkg/planner/core/joinorder/join_order.go	summarizeEdges	44	
+VSJ-02	D09.10	pkg/planner/core/joinorder/util.go	BuildLeadingTreeFromList	70	
+VSJ-02	D09.10	pkg/planner/core/joinorder/util.go	CheckAndGenerateLeadingHint	19	
+VSJ-02	D09.10	pkg/planner/core/joinorder/util.go	FindAndRemovePlanByAstHint	69	
+VSJ-02	D09.10	pkg/planner/core/joinorder/util.go	IsDerivedTableInLeadingHint	33	
+VSJ-02	D09.10	pkg/planner/core/joinorder/util.go	SetNewJoinWithHint	16	
+VSJ-02	D09.10	pkg/planner/core/joinorder/util.go	containsTableInLeadingList	24	
+VSJ-02	D09.10	pkg/planner/core/joinorder/util.go	extractSelectOffset	8	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	GetDupAgnosticAggCols	25	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	IsColFromInnerTable	8	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	IsColsAllFromOuterTable	14	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	OuterJoinEliminator.Name	3	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	OuterJoinEliminator.Optimize	5	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	OuterJoinEliminator.doOptimize	53	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	OuterJoinEliminator.extractInnerJoinKeys	7	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	OuterJoinEliminator.isInnerJoinKeysContainIndex	22	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	OuterJoinEliminator.isInnerJoinKeysContainUniqueKey	15	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	OuterJoinEliminator.tryToEliminateOuterJoin	63	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	appendOuterJoinEliminateAggregationTraceStep	18	
+VSJ-02	D09.10	pkg/planner/core/rule_join_elimination.go	appendOuterJoinEliminateTraceStep	26	
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	JoinReOrderSolver.Name	3	
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	JoinReOrderSolver.Optimize	13	
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.checkAnyCountAndSum	8	
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.decompose	28	
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.getDefaultValues	12	
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.makeNewAgg	31	
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.splitPartialAgg	23	
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.tryToPushDownAgg	40	
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	appendAggPushDownAcrossJoinTraceStep	26	
+VSJ-02	D09.9	pkg/planner/core/rule_max_min_eliminate.go	MaxMinEliminator.composeAggsByInnerJoin	15	
+VSJ-02	D09.9	pkg/planner/core/rule_max_min_eliminate.go	appendEliminateMultiMinMaxTraceStep	32	
+VSJ-03	D09.0	pkg/planner/core/initialize.go	PhysicalHashJoin.Init	7	
+VSJ-03	D09.0	pkg/planner/core/initialize.go	PhysicalMergeJoin.Init	5	
+VSJ-03	D09.0	pkg/planner/core/plan.go	optimizeByShuffle4MergeJoin	38	
+VSJ-03	D09.0	pkg/planner/core/util.go	BuildPhysicalJoinSchema	18	
+VSJ-03	D09.3	pkg/planner/core/logical_plan_builder.go	hasMPPJoinHints	3	
+VSJ-03	D09.3	pkg/planner/core/logical_plan_builder.go	isJoinHintSupportedInMPPMode	10	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	NewPhysicalHashJoin	26	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	PhysicalHashJoin.Clone	22	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	PhysicalHashJoin.ExtractCorrelatedCols	19	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	PhysicalHashJoin.MemoryUsage	15	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	PhysicalHashJoin.RightIsBuildSide	6	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	PhysicalMergeJoin.Clone	12	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	PhysicalMergeJoin.MemoryUsage	8	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	basePhysicalJoin.ExtractCorrelatedCols	13	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	basePhysicalJoin.GetJoinType	3	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	basePhysicalJoin.MemoryUsage	42	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	basePhysicalJoin.PhysicalJoinImplement	1	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	basePhysicalJoin.cloneForPlanCacheWithSelf	25	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	basePhysicalJoin.cloneWithSelf	23	
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	basePhysicalJoin.getInnerChildIdx	3	
+VSJ-03	D10.1	pkg/planner/core/task.go	PhysicalHashJoin.Attach2Task	11	
+VSJ-03	D10.1	pkg/planner/core/task.go	PhysicalMergeJoin.Attach2Task	8	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	GetMergeJoin	94	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	PhysicalMergeJoin.initCompareFuncs	6	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	PhysicalMergeJoin.tryToGetChildReqProp	24	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	calcChildExpectedCnt	17	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	checkJoinKeyCollation	14	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalJoin	95	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	findMaxPrefixLen	16	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	getEnforcedMergeJoin	83	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	getHashJoin	12	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	getHashJoins	59	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	moveEqualToOtherConditions	20	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	shouldSkipHashJoin	3	
+VSJ-03	D10.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExhaustPhysicalPlans	3	
+VSJ-03	D10.5	pkg/planner/core/plan_cost_ver2.go	PhysicalHashJoin.GetPlanCostVer2	50	
+VSJ-03	D10.5	pkg/planner/core/plan_cost_ver2.go	PhysicalMergeJoin.GetPlanCostVer2	30	
+VSJ-03	D10.9	pkg/planner/core/resolve_indices.go	PhysicalHashJoin.ResolveIndices	7	
+VSJ-03	D10.9	pkg/planner/core/resolve_indices.go	PhysicalHashJoin.ResolveIndicesItself	91	
+VSJ-03	D10.9	pkg/planner/core/resolve_indices.go	PhysicalMergeJoin.ResolveIndices	74	
+VSJ-04	D00.3	pkg/util/bitmap/concurrent.go	ConcurrentBitmap.BytesConsumed	3	
+VSJ-04	D00.3	pkg/util/bitmap/concurrent.go	ConcurrentBitmap.Clone	8	
+VSJ-04	D00.3	pkg/util/bitmap/concurrent.go	ConcurrentBitmap.Reset	12	
+VSJ-04	D00.3	pkg/util/bitmap/concurrent.go	ConcurrentBitmap.Set	25	
+VSJ-04	D00.3	pkg/util/bitmap/concurrent.go	ConcurrentBitmap.UnsafeIsSet	9	
+VSJ-04	D00.3	pkg/util/bitmap/concurrent.go	ConcurrentBitmap.UnsafeSet	8	
+VSJ-04	D00.3	pkg/util/bitmap/concurrent.go	NewConcurrentBitmap	7	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	NewRowContainer	15	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.Add	18	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.AllocChunk	3	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.Close	19	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.GetChunk	11	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.GetDiskTracker	3	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.GetMemTracker	3	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.GetRow	4	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.GetRowAndAppendToChunkIfInDisk	11	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.NumChunks	8	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.NumRow	8	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.NumRowsOfChunk	8	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.Reset	15	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.ShallowCopyWithNewMutex	10	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.alreadySpilled	3	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	mutexForRowContainer.Lock	5	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	mutexForRowContainer.RLock	3	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	mutexForRowContainer.RUnlock	3	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	mutexForRowContainer.Unlock	5	
+VSJ-04	D12.6	pkg/executor/builder.go	executorBuilder.buildHashJoin	161	
+VSJ-04	D12.6	pkg/executor/builder.go	extractUsedColumnsInJoinOtherCondition	8	
+VSJ-04	D12.6	pkg/executor/join/concurrent_map.go	concurrentMap.Get	9	
+VSJ-04	D12.6	pkg/executor/join/concurrent_map.go	concurrentMap.Insert	9	
+VSJ-04	D12.6	pkg/executor/join/concurrent_map.go	concurrentMap.IterCb	10	
+VSJ-04	D12.6	pkg/executor/join/concurrent_map.go	concurrentMap.getShard	3	
+VSJ-04	D12.6	pkg/executor/join/concurrent_map.go	newConcurrentMap	11	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	buildWorkerBase.fetchBuildSideRows	118	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	hashJoinRuntimeStats.Clone	10	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	hashJoinRuntimeStats.Merge	14	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	hashJoinRuntimeStats.String	32	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	hashJoinRuntimeStats.Tp	3	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	hashJoinRuntimeStats.setMaxFetchAndProbeTime	11	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	hashStatistic.String	3	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	probeSideTupleFetcherBase.fetchProbeSideChunks	46	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	probeSideTupleFetcherBase.getProbeSideResource	21	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	probeSideTupleFetcherBase.handleProbeSideFetcherPanic	8	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	probeSideTupleFetcherBase.initializeForProbeBase	19	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	probeWorkerBase.initializeForProbe	8	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	syncerAdd	5	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	syncerDone	5	
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	wait4BuildSide	34	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	BuildWorkerV1.BuildHashTableForList	45	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.Close	56	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.Next	44	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.Open	33	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.fetchAndBuildHashTable	41	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.fetchAndProbeHashTable	26	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.handleFetchAndBuildHashTablePanic	6	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.handleJoinWorkerPanic	5	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.initializeForProbe	11	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	HashJoinV1Exec.waitJoinWorkersAndCloseResultChan	12	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	NewJoinRuntimeStats	6	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.getNewJoinResult	12	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.handleProbeWorkerPanic	5	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.handleUnmatchedRowsFromHashTable	34	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.join2Chunk	103	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.join2ChunkForOuterHashJoin	40	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.joinMatchedProbeSideRow2Chunk	50	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.joinMatchedProbeSideRow2ChunkForOuterHashJoin	40	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.runJoinWorker	70	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.sendingResult	7	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.sendingResultAndCheckSignal	11	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	aggExecutorTreeInputEmpty	30	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	joinRuntimeStats.Clone	10	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	joinRuntimeStats.SetCacheInfo	7	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	joinRuntimeStats.String	15	
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	joinRuntimeStats.Tp	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	HashContext.InitHash	33	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	NewConcurrentMapHashTable	12	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	concurrentMapHashTable.Get	4	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	concurrentMapHashTable.GetAndCleanMemoryDelta	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	concurrentMapHashTable.Iter	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	concurrentMapHashTable.Len	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	concurrentMapHashTable.Put	10	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	entryStore.GetStore	18	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.Close	7	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetAllMatchedRows	65	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetChunk	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetDiskTracker	1	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetMatchedRows	4	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetMatchedRowsAndPtrs	63	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetMemTracker	1	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetOneMatchedRow	39	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetRow	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.Len	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.NumChunks	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.NumRowsOfChunk	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.PutChunk	3	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.PutChunkSelected	72	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.ShallowCopy	7	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.matchJoinKey	10	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	newEntryStore	6	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	newHashRowContainer	17	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	newUnsafeHashTable	6	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	unsafeHashTable.Get	4	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	unsafeHashTable.GetAndCleanMemoryDelta	5	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	unsafeHashTable.Iter	5	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	unsafeHashTable.Len	1	
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	unsafeHashTable.Put	9	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	JoinerType	18	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	NewJoiner	71	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiSemiJoiner.Clone	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiSemiJoiner.OnMissMatch	5	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiSemiJoiner.TryToMatchInners	27	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiSemiJoiner.TryToMatchOuters	27	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiSemiJoiner.isSemiJoinWithoutCondition	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	baseJoiner.Clone	30	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	baseJoiner.filter	33	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	baseJoiner.filterAndCheckOuterRowStatus	32	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	baseJoiner.initDefaultInner	5	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	baseJoiner.makeJoinRowToChunk	6	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	baseJoiner.makeShallowJoinRow	7	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	innerJoiner.Clone	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	innerJoiner.OnMissMatch	1	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	innerJoiner.TryToMatchInners	37	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	innerJoiner.TryToMatchOuters	33	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	innerJoiner.isSemiJoinWithoutCondition	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterJoiner.Clone	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterJoiner.OnMissMatch	4	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterJoiner.TryToMatchInners	34	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterJoiner.TryToMatchOuters	29	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterJoiner.isSemiJoinWithoutCondition	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	rightOuterJoiner.Clone	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	rightOuterJoiner.OnMissMatch	4	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	rightOuterJoiner.TryToMatchInners	33	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	rightOuterJoiner.TryToMatchOuters	26	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	rightOuterJoiner.isSemiJoinWithoutCondition	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	semiJoiner.Clone	3	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	semiJoiner.OnMissMatch	1	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	semiJoiner.TryToMatchInners	30	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	semiJoiner.TryToMatchOuters	29	
+VSJ-04	D12.6	pkg/executor/join/joiner.go	semiJoiner.isSemiJoinWithoutCondition	3	
+VSJ-04	D12.6	pkg/executor/join/joinversion/join_version.go	IsOptimizedVersion	3	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	Iterator.Next	17	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	MVMap.Get	19	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	MVMap.Len	3	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	MVMap.NewIterator	4	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	MVMap.Put	14	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	NewMVMap	9	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	dataStore.get	8	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	dataStore.getEntryData	8	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	dataStore.put	15	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	entryStore.get	3	
+VSJ-05b	D00.3	pkg/util/mvmap/mvmap.go	entryStore.put	13	
+VSJ-05a	D09.0	pkg/planner/core/initialize.go	PhysicalIndexHashJoin.Init	7	
+VSJ-05a	D09.0	pkg/planner/core/initialize.go	PhysicalIndexJoin.Init	6	
+VSJ-05a	D09.0	pkg/planner/core/initialize.go	PhysicalIndexMergeJoin.Init	7	
+VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexHashJoin.Clone	18	
+VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexHashJoin.MemoryUsage	7	
+VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexJoin.Clone	23	
+VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexJoin.MemoryUsage	22	
+VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexMergeJoin.MemoryUsage	9	
+VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalTableScan.ResolveCorrelatedColumns	30	
+VSJ-05a	D10.1	pkg/planner/core/task.go	PhysicalIndexHashJoin.Attach2Task	11	
+VSJ-05a	D10.1	pkg/planner/core/task.go	PhysicalIndexJoin.Attach2Task	14	
+VSJ-05a	D10.1	pkg/planner/core/task.go	PhysicalIndexMergeJoin.Attach2Task	11	
+VSJ-05a	D10.2	pkg/planner/core/find_best_task.go	getIndexCandidateForIndexJoin	17	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	ColWithCmpFuncManager.BuildRangesByRow	23	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	ColWithCmpFuncManager.CompareRow	9	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	ColWithCmpFuncManager.Copy	18	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	ColWithCmpFuncManager.MemoryUsage	24	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	ColWithCmpFuncManager.String	10	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	ColWithCmpFuncManager.appendNewExpr	12	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	ColWithCmpFuncManager.resolveIndices	9	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	appendTailTemplateRange	11	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	getBestIndexJoinPathResult	43	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathBuild	120	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathBuildColManager	36	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathBuildTmpRange	89	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathCompare	33	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathConstructResult	27	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathFindUsefulEQIn	12	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathNewMutableRange	17	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathRangeInfo	30	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathRemoveUselessEQIn	22	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathTmpInit	30	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	indexJoinPathUpdateTmpRange	15	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	mutableIndexJoinRange.CloneForPlanCache	10	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	mutableIndexJoinRange.Range	3	
+VSJ-05a	D10.2	pkg/planner/core/index_join_path.go	mutableIndexJoinRange.Rebuild	17	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	buildIndexJoinInner2IndexScan	59	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	buildIndexJoinInner2TableScan	99	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructIndexHashJoin	24	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructIndexJoin	128	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructIndexJoinInnerSideTask	21	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructIndexJoinInnerSideTaskWithAggCheck	148	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructIndexMergeJoin	107	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructInnerAgg	8	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructInnerIndexScanTask	187	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructInnerProj	11	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructInnerSel	9	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructInnerTableScanTask	77	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	constructInnerUnionScan	12	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	extractIndexJoinInnerChildPattern	31	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	filterIndexJoinBySessionVars	11	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getColsNDVLowerBoundFromHistColl	47	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getIndexJoinByOuterIdx	46	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getIndexJoinSideAndMethod	22	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getNewJoinKeysByOffsets	19	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getNewNullEQByOffsets	19	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getProbeFullScanRowsForIndexJoinPrune	7	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	handleFilterIndexJoinHints	19	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	handleForceIndexJoinHints	52	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	hasForceIndexJoinFamilyHint	6	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	hasPseudoStatsForIndexJoinPrune	4	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	shouldPruneIndexJoinByScanRatio	25	
+VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	tryToGetIndexJoin	41	
+VSJ-05a	D10.5	pkg/planner/core/plan_cost_ver2.go	PhysicalIndexHashJoin.GetPlanCostVer2	3	
+VSJ-05a	D10.5	pkg/planner/core/plan_cost_ver2.go	PhysicalIndexJoin.GetPlanCostVer2	3	
+VSJ-05a	D10.5	pkg/planner/core/plan_cost_ver2.go	PhysicalIndexJoin.getIndexJoinCostVer2	74	
+VSJ-05a	D10.5	pkg/planner/core/plan_cost_ver2.go	PhysicalIndexMergeJoin.GetPlanCostVer2	3	
+VSJ-05a	D10.5	pkg/planner/core/plan_cost_ver2.go	indexJoinSeekingCostVer2	12	
+VSJ-05a	D10.9	pkg/planner/core/resolve_indices.go	PhysicalIndexJoin.ResolveIndices	95	
+VSJ-05b	D12.7	pkg/executor/builder.go	buildKvRangesForIndexJoin	73	
+VSJ-05b	D12.7	pkg/executor/builder.go	buildRangesForIndexJoin	42	
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.BuildExecutorForIndexJoin	5	
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.buildExecutorForIndexJoinInternal	49	
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.buildIndexLookUpReaderForIndexJoin	72	
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.buildIndexReaderForIndexJoin	61	
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.buildProjectionForIndexJoin	50	
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.buildTableReaderForIndexJoin	128	
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.buildTableReaderFromKvRanges	5	
+VSJ-05b	D12.7	pkg/executor/builder.go	executorBuilder.buildIndexLookUpJoin	139	
+VSJ-05b	D12.7	pkg/executor/builder.go	executorBuilder.buildIndexNestedLoopHashJoin	17	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.Close	24	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.Next	11	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.Open	19	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.finishJoinWorkers	29	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.getResultFromChannel	32	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.handleResult	8	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.isDryUpTasks	15	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.newInnerWorker	58	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.newOuterWorker	19	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.runInOrder	22	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.runUnordered	7	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.startWorkers	40	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.supportIncrementalLookUp	7	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	IndexNestedLoopHashJoin.wait4JoinWorkers	9	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.buildHashTableForOuterResult	43	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.collectMatchedInnerPtrs4OuterRows	12	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.doJoinInOrder	64	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.doJoinUnordered	41	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.getMatchedOuterRows	27	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.getNewJoinResult	13	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.handleHashJoinInnerWorkerPanic	9	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.handleTask	94	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.joinMatchedInnerRow2Chunk	43	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinInnerWorker.run	73	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinOuterWorker.buildTask	29	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinOuterWorker.pushToChan	8	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_hash_join.go	indexHashJoinOuterWorker.run	42	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	IndexLookUpJoin.Close	14	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	IndexLookUpJoin.Next	57	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	IndexLookUpJoin.Open	15	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	IndexLookUpJoin.getFinishedTask	31	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	IndexLookUpJoin.lookUpMatchedInners	11	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	IndexLookUpJoin.newInnerWorker	48	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	IndexLookUpJoin.newOuterWorker	16	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	IndexLookUpJoin.startWorkers	18	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	compareRow	13	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	indexLookUpJoinRuntimeStats.Clone	7	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	indexLookUpJoinRuntimeStats.Merge	13	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	indexLookUpJoinRuntimeStats.String	31	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	indexLookUpJoinRuntimeStats.Tp	3	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	innerWorker.buildLookUpMap	34	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	innerWorker.constructDatumLookupKey	41	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	innerWorker.constructLookupContent	66	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	innerWorker.fetchInnerResults	60	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	innerWorker.handleTask	24	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	innerWorker.hasNullInJoinKey	8	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	innerWorker.run	28	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	innerWorker.sortAndDedupLookUpContents	21	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	newList	3	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	outerWorker.buildTask	73	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	outerWorker.increaseBatchSize	8	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	outerWorker.pushToChan	8	
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_join.go	outerWorker.run	37	
+VSJ-06	D09.0	pkg/planner/core/initialize.go	BatchPointGetPlan.Init	9	
+VSJ-06	D10.2	pkg/planner/core/find_best_task.go	convertToBatchPointGet	88	
+VSJ-06	D10.5	pkg/planner/core/plan_cost_ver2.go	BatchPointGetPlan.GetPlanCostVer2	18	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.AppendChildCandidate	1	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.Attach2Task	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.Children	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.Clone	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.Cost	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.ExtractCorrelatedCols	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.GetActualProbeCnt	6	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.GetChildReqProps	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.GetEstRowCountForDisplay	6	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.LoadTableStats	6	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.MemoryUsage	39	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.OutputNames	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.PrunePartitionsAndValues	178	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.ResolveIndices	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.SetChild	1	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.SetChildren	1	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.SetCost	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.SetOutputNames	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.SetProbeParents	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.StatsCount	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.StatsInfo	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.ToPB	3	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	newBatchPointGetPlan	240	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	tryWhereIn2BatchPointGet	110	
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.Close	30	
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.Next	37	
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.Open	24	
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.buildVirtualColumnInfo	9	
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.initialize	242	
+VSJ-06	D12.1	pkg/executor/builder.go	dedupHandles	19	
+VSJ-06	D12.1	pkg/executor/builder.go	executorBuilder.buildBatchPointGet	114	
+VSJ-07	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExplainInfo	20	
+VSJ-07	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.ExplainInfo	3	
+VSJ-07	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.ExplainNormalizedInfo	3	
+VSJ-07	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.OperatorInfo	25	
+VSJ-07	D10.9	pkg/planner/core/access_object.go	BatchPointGetPlan.AccessObject	35	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalHashJoin.ExplainInfo	3	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalHashJoin.ExplainNormalizedInfo	3	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalHashJoin.explainInfo	90	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalIndexJoin.ExplainInfo	3	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalIndexJoin.ExplainNormalizedInfo	3	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalIndexJoin.explainInfo	52	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalIndexMergeJoin.ExplainInfo	3	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalIndexMergeJoin.ExplainNormalizedInfo	3	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalMergeJoin.ExplainInfo	3	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalMergeJoin.ExplainNormalizedInfo	3	
+VSJ-07	D10.9	pkg/planner/core/explain.go	PhysicalMergeJoin.explainInfo	32	
+VSJ-08	D09.0	pkg/planner/core/initialize.go	PhysicalApply.Init	6	
+VSJ-08	D09.0	pkg/planner/core/initialize.go	PhysicalMaxOneRow.Init	6	
+VSJ-08	D09.14	pkg/planner/core/operator/logicalop/logical_max_one_row.go	LogicalMaxOneRow.Init	4	
+VSJ-08	D09.14	pkg/planner/core/operator/logicalop/logical_max_one_row.go	LogicalMaxOneRow.Schema	5	
+VSJ-08	D09.14	pkg/planner/core/operator/logicalop/logical_max_one_row.go	getSingletonStats	10	
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.buildSubquery	38	
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.handleExistSubquery	107	
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.handleInSubquery	161	
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.handleScalarSubquery	104	
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.popExistsSubPlan	21	
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	hasCTEConsumerInSubPlan	11	
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	hasLimit	16	
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	isNoDecorrelate	26	
+VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.buildApplyWithJoinType	19	
+VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.buildSemiApply	15	
+VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.buildSemiJoin	39	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.CanPullUpAgg	9	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.DeCorColFromEqExpr	27	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.ExplainInfo	3	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.Init	4	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.ReplaceExprColumns	9	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.getGroupNDVs	6	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	findChildFullSchema	18	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ColumnSubstituteAll	79	
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.Decorrelate	14	
+VSJ-08	D09.6	pkg/planner/core/logical_plan_builder.go	PlanBuilder.buildMaxOneRow	6	
+VSJ-08	D09.6	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.ExtractCorrelatedCols	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	DecorrelateSolver.Name	3	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	DecorrelateSolver.Optimize	271	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	DecorrelateSolver.aggDefaultValueMap	12	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	ExtractOuterApplyCorrelatedCols	4	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendAddProjTraceStep	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendApplySimplifiedTraceStep	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendModifyAggTraceStep	44	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendMoveProjTraceStep	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendPullUpAggTraceStep	11	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendRemoveLimitTraceStep	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendRemoveMaxOneRowTraceStep	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendRemoveProjTraceStep	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendRemoveSelectionTraceStep	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	appendRemoveSortTraceStep	9	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	extractOuterApplyCorrelatedColsHelper	54	
+VSJ-08	D09.6	pkg/planner/core/rule_decorrelate.go	skipDecorrelateProjectionForLeftOuterApply	30	
+VSJ-08	D09.7	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.PruneColumns	39	
+VSJ-08	D09.8	pkg/planner/core/operator/logicalop/logical_max_one_row.go	LogicalMaxOneRow.PredicatePushDown	5	
+VSJ-08	D10.1	pkg/planner/core/physical_plans.go	PhysicalApply.Clone	16	
+VSJ-08	D10.1	pkg/planner/core/physical_plans.go	PhysicalApply.ExtractCorrelatedCols	9	
+VSJ-08	D10.1	pkg/planner/core/physical_plans.go	PhysicalApply.MemoryUsage	12	
+VSJ-08	D10.1	pkg/planner/core/physical_plans.go	PhysicalApply.PhysicalJoinImplement	1	
+VSJ-08	D10.1	pkg/planner/core/physical_plans.go	PhysicalMaxOneRow.Clone	10	
+VSJ-08	D10.1	pkg/planner/core/physical_plans.go	PhysicalMaxOneRow.MemoryUsage	7	
+VSJ-08	D10.1	pkg/planner/core/task.go	PhysicalApply.Attach2Task	9	
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	GetHashJoin	3	
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalApply	46	
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalMaxOneRow	9	
+VSJ-08	D10.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.ExhaustPhysicalPlans	3	
+VSJ-08	D10.3	pkg/planner/core/operator/logicalop/logical_max_one_row.go	LogicalMaxOneRow.ExhaustPhysicalPlans	3	
+VSJ-08	D10.5	pkg/planner/core/plan_cost_ver2.go	PhysicalApply.GetPlanCostVer2	27	
+VSJ-08	D10.6	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.DeriveStats	82	
+VSJ-08	D10.6	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.ExtractColGroups	19	
+VSJ-08	D10.6	pkg/planner/core/operator/logicalop/logical_max_one_row.go	LogicalMaxOneRow.DeriveStats	7	
+VSJ-08	D10.9	pkg/planner/core/resolve_indices.go	PhysicalApply.ResolveIndices	41	
+VSJ-08	D12.2	pkg/executor/builder.go	executorBuilder.buildMaxOneRow	11	
+VSJ-08	D12.2	pkg/executor/select.go	MaxOneRowExec.Next	31	
+VSJ-08	D12.2	pkg/executor/select.go	MaxOneRowExec.Open	7	
+VSJ-08	D12.2	pkg/executor/select.go	init (EvalSubqueryFirstRow hook, select.go:593)	52	
+VSJ-09	D13.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.popTableHints	7	
+VSJ-09	D13.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.pushHintWithoutTableWarning	9	
+VSJ-09	D13.3	pkg/util/hint/hint.go	CollectUnmatchedHintWarnings	16	
+VSJ-09	D13.3	pkg/util/hint/hint.go	ExtractUnmatchedTables	9	
+VSJ-09	D13.3	pkg/util/hint/hint.go	collectUnmatchedIndexHintWarning	20	
+VSJ-09	D13.3	pkg/util/hint/hint.go	collectUnmatchedJoinHintWarning	14	
+VSJ-09	D13.3	pkg/util/hint/hint.go	collectUnmatchedStorageHintWarning	12	
+VSJ-10	D08.6	pkg/expression/builtin_like.go	builtinLikeSig.Clone	5	
+VSJ-10	D08.6	pkg/expression/builtin_like.go	builtinLikeSig.evalInt	31	
+VSJ-10	D08.6	pkg/expression/builtin_like.go	likeFunctionClass.getFunction	14	
+VSJ-10	D08.6	pkg/expression/builtin_like_vec.go	builtinLikeSig.vecEvalInt	46	
+VSJ-10	D08.6	pkg/expression/builtin_like_vec.go	builtinLikeSig.vectorized	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	addDuration	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	addSubDateFunctionClass.getFunction	389	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	addTime	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.add	7	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.addDate	33	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.addDuration	6	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getDateFromDatetime	15	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getDateFromDecimal	19	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getDateFromInt	19	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getDateFromReal	19	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getDateFromString	24	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getIntervalFromDecimal	53	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getIntervalFromInt	12	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getIntervalFromReal	7	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.getIntervalFromString	10	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.intervalDecimalToString	16	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.intervalReformatString	31	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.opDuration	13	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.sub	7	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.subDuration	6	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetDateFromDatetime	24	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetDateFromDecimal	41	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetDateFromInt	41	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetDateFromReal	41	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetDateFromString	46	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetIntervalFromDecimal	108	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetIntervalFromInt	25	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetIntervalFromReal	23	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	baseDateArithmetical.vecGetIntervalFromString	27	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinAddSubDateAsStringSig.Clone	12	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinAddSubDateAsStringSig.evalString	28	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinAddSubDateDatetimeAnySig.Clone	10	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinAddSubDateDatetimeAnySig.evalTime	19	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinAddSubDateDurationAnySig.Clone	11	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinAddSubDateDurationAnySig.evalDuration	19	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinAddSubDateDurationAnySig.evalTime	24	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinExtractDatetimeFromStringSig.Clone	5	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinExtractDatetimeFromStringSig.evalInt	31	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinExtractDatetimeSig.Clone	5	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinExtractDatetimeSig.evalInt	12	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinExtractDurationSig.Clone	5	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	builtinExtractDurationSig.evalInt	12	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	extractFunctionClass.getFunction	67	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	getDateFromDecimal	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	getDateFromInt	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	getDateFromReal	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	getDateFromString	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	getIntervalFromDecimal	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	getIntervalFromInt	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	getIntervalFromReal	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	getIntervalFromString	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	newDateArithmeticalUtil	5	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	setAdd	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	setSub	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	subDuration	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	subTime	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	vecGetDateFromDecimal	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	vecGetDateFromInt	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	vecGetDateFromReal	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	vecGetDateFromString	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	vecGetIntervalFromDecimal	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	vecGetIntervalFromInt	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	vecGetIntervalFromReal	3	
+VSJ-10	D08.7	pkg/expression/builtin_time.go	vecGetIntervalFromString	3	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinAddSubDateAsStringSig.vecEvalString	55	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinAddSubDateAsStringSig.vectorized	3	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinAddSubDateDatetimeAnySig.vecEvalTime	42	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinAddSubDateDatetimeAnySig.vectorized	3	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinAddSubDateDurationAnySig.vecEvalDuration	45	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinAddSubDateDurationAnySig.vecEvalTime	56	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinAddSubDateDurationAnySig.vectorized	3	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinExtractDatetimeFromStringSig.vecEvalInt	36	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinExtractDatetimeFromStringSig.vectorized	4	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinExtractDatetimeSig.vecEvalInt	36	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinExtractDatetimeSig.vectorized	3	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinExtractDurationSig.vecEvalInt	37	
+VSJ-10	D08.7	pkg/expression/builtin_time_vec.go	builtinExtractDurationSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenDecimalSig.Clone	5	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenDecimalSig.evalDecimal	23	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenDurationSig.Clone	5	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenDurationSig.evalDuration	23	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenIntSig.Clone	5	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenIntSig.evalInt	23	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenJSONSig.Clone	5	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenJSONSig.evalJSON	21	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenRealSig.Clone	5	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenRealSig.evalReal	23	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenStringSig.Clone	5	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenStringSig.evalString	23	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenTimeSig.Clone	5	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenTimeSig.evalTime	23	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenVectorFloat32Sig.Clone	5	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	builtinCaseWhenVectorFloat32Sig.evalVectorFloat32	21	
+VSJ-10	D08.9	pkg/expression/builtin_control.go	caseWhenFunctionClass.getFunction	74	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenDecimalSig.fallbackEvalDecimal	19	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenDecimalSig.vecEvalDecimal	85	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenDecimalSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenDurationSig.fallbackEvalDuration	19	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenDurationSig.vecEvalDuration	85	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenDurationSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenIntSig.fallbackEvalInt	19	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenIntSig.vecEvalInt	85	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenIntSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenJSONSig.fallbackEvalJSON	16	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenJSONSig.vecEvalJSON	86	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenJSONSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenRealSig.fallbackEvalReal	19	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenRealSig.vecEvalReal	85	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenRealSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenStringSig.fallbackEvalString	16	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenStringSig.vecEvalString	86	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenStringSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenTimeSig.fallbackEvalTime	19	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenTimeSig.vecEvalTime	85	
+VSJ-10	D08.9	pkg/expression/builtin_control_vec_generated.go	builtinCaseWhenTimeSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInDecimalSig.Clone	9	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInDecimalSig.buildHashMapForConstArgs	48	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInDecimalSig.evalInt	37	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInDurationSig.Clone	9	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInDurationSig.buildHashMapForConstArgs	42	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInDurationSig.evalInt	32	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInIntSig.Clone	9	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInIntSig.buildHashMapForConstArgs	42	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInIntSig.evalInt	54	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInRealSig.Clone	9	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInRealSig.buildHashMapForConstArgs	42	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInRealSig.evalInt	32	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInStringSig.Clone	9	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInStringSig.buildHashMapForConstArgs	44	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInStringSig.evalInt	34	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInTimeSig.Clone	9	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInTimeSig.buildHashMapForConstArgs	43	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInTimeSig.evalInt	32	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	inFunctionClass.getFunction	77	
+VSJ-10	D08.9	pkg/expression/builtin_other.go	inFunctionClass.verifyArgs	20	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInDecimalSig.vecEvalInt	85	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInDecimalSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInDurationSig.vecEvalInt	78	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInDurationSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInIntSig.vecEvalInt	100	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInIntSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInRealSig.vecEvalInt	78	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInRealSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInStringSig.vecEvalInt	76	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInStringSig.vectorized	3	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInTimeSig.vecEvalInt	78	
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInTimeSig.vectorized	3	
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFD	12	X:D09.14 funcdep; only with tidb_enable_new_only_full_group_by_check=ON (default OFF); keep blocked-by:D09.14 stub
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForInnerJoin	42	X:D09.14 funcdep; only with tidb_enable_new_only_full_group_by_check=ON (default OFF); keep blocked-by:D09.14 stub
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForOuterJoin	93	X:D09.14 funcdep; only with tidb_enable_new_only_full_group_by_check=ON (default OFF); keep blocked-by:D09.14 stub
+VSJ-01	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExtractFDForSemiJoin	18	X:D09.14 funcdep; only with tidb_enable_new_only_full_group_by_check=ON (default OFF); keep blocked-by:D09.14 stub
+VSJ-01	D10.2	pkg/planner/core/collect_column_stats_usage.go	columnStatsUsageCollector.collectPredicateColumnsForUnionAll	15	X:VS-SetOp-CTE (UNION ALL)
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	JoinReOrderSolver.optimizeRecursive	105	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	allJoinOrderToString	14	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	appendJoinReorderTraceStep	25	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.baseNodeCumCost	7	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.buildJoinEdge	21	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.calcJoinCumCost	3	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.checkConnection	39	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.generateJoinOrderNode	16	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.generateLeadingJoinGroup	69	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.injectExpr	20	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.makeBushyJoin	31	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.makeJoin	56	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.newCartesianJoin	14	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.newJoinWithEdges	22	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	baseSingleGroupJoinOrderSolver.propagateJoinMethodHint	11	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	canReuseInjectedJoinExpr	3	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	checkAndGenerateLeadingHint	19	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	extractJoinAndDataSource	12	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	extractJoinGroup	3	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	extractJoinGroupImpl	214	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	findRoots	11	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	joinOrderToString	16	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	joinReorderTrace.appendLogicalJoinCost	7	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	joinReorderTrace.traceJoinReorder	10	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	mergeColExprMap	12	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	restoreSchemaIfChanged	44	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder.go	simplify	21	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_dp.go	findNodeIndexForColumns	20	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_dp.go	findNodeIndexInGroup	8	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_dp.go	joinReorderDPSolver.bfsGraph	19	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_dp.go	joinReorderDPSolver.dpGraph	48	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_dp.go	joinReorderDPSolver.makeBushyJoin	22	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_dp.go	joinReorderDPSolver.newJoinWithEdge	15	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_dp.go	joinReorderDPSolver.nodesAreConnected	31	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_dp.go	joinReorderDPSolver.solve	114	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	chooseBestGreedyStart	15	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	cloneJrNodes	10	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	cumCostSignificantlyLess	7	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	joinReorderGreedySolver.checkConnectionAndMakeJoin	7	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	joinReorderGreedySolver.constructConnectedJoinTree	51	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	joinReorderGreedySolver.solve	44	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	joinReorderGreedySolver.solveWithStart	12	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	joinReorderGreedySolver.solveWithStartInPlace	23	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_greedy.go	moveGreedyStartToFront	10	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	alignJoinEdgeArgs	12	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	buildColExprMapForProjection	23	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	canInlineProjection	48	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	canInlineProjectionBasic	18	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	getEqEdgeArgsAndCols	13	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	isInlineableProjectionExpr	17	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	outerJoinSideFiltersTouchMultipleLeaves	38	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	rewriteExprTree	46	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	substituteColsInEqEdges	9	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	substituteColsInExpr	18	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	substituteColsInExprs	7	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.10	pkg/planner/core/rule_join_reorder_projection_inline.go	tryInlineProjectionForJoinGroup	21	X:legacy join reorder, only with tidb_opt_enable_advanced_join_reorder=OFF (v8.5.8 default ON); blocked stub
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.isDecomposableWithUnion	15	X:VS-SetOp-CTE (agg push down across UNION ALL)
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.pushAggCrossUnion	50	X:VS-SetOp-CTE (agg push down across UNION ALL)
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	AggregationPushDownSolver.tryAggPushDownForUnion	33	X:VS-SetOp-CTE (agg push down across UNION ALL)
+VSJ-02	D09.9	pkg/planner/core/rule_aggregation_push_down.go	appendAggPushDownAcrossUnionTraceStep	26	X:VS-SetOp-CTE (agg push down across UNION ALL)
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	BuildMergeJoinPlan	9	X:test-only helper (no non-test caller)
+VSJ-03	D10.1	pkg/planner/core/physical_plans.go	PhysicalHashJoin.CanUseHashJoinV2	22	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-03	D10.9	pkg/planner/core/plan_clone_generated.go	BatchPointGetPlan.CloneForPlanCache	28	X:A3 instance plan cache: replaced by a cacheable predicate glue (precedent: PhysicalTableReader, A3 spec 3.3); no clone ported
+VSJ-03	D10.9	pkg/planner/core/plan_clone_generated.go	PhysicalHashJoin.CloneForPlanCache	15	X:A3 instance plan cache: replaced by a cacheable predicate glue (precedent: PhysicalTableReader, A3 spec 3.3); no clone ported
+VSJ-03	D10.9	pkg/planner/core/plan_clone_generated.go	PhysicalIndexHashJoin.CloneForPlanCache	11	X:A3 instance plan cache: replaced by a cacheable predicate glue (precedent: PhysicalTableReader, A3 spec 3.3); no clone ported
+VSJ-03	D10.9	pkg/planner/core/plan_clone_generated.go	PhysicalIndexJoin.CloneForPlanCache	25	X:A3 instance plan cache: replaced by a cacheable predicate glue (precedent: PhysicalTableReader, A3 spec 3.3); no clone ported
+VSJ-03	D10.9	pkg/planner/core/plan_clone_generated.go	PhysicalMergeJoin.CloneForPlanCache	10	X:A3 instance plan cache: replaced by a cacheable predicate glue (precedent: PhysicalTableReader, A3 spec 3.3); no clone ported
+VSJ-03	D10.9	pkg/planner/core/plan_to_pb.go	PhysicalHashJoin.ToPB	146	X:DEF.MPP (TiFlash/MPP only); TiKV coprocessor has no join
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinExec.Close	14	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinExec.Next	78	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinExec.Open	14	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinExec.compare	15	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinTable.fetchNextChunk	10	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinTable.fetchNextInnerGroup	70	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinTable.fetchNextOuterGroup	32	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinTable.finish	29	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinTable.hasNullInJoinKey	9	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinTable.init	38	
+VSJ-11	D12.8	pkg/executor/join/merge_join.go	MergeJoinTable.selectNextGroup	12	
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	NewSortedRowContainer	8	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.ActionSpill	9	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.ActionSpillForTest	15	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.AlreadySpilledSafeForTest	5	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.GetRowAndAlwaysAppendToChunk	13	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.SpillToDisk	3	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.hasEnoughDataToSpill	3	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	RowContainer.spillToDisk	48	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortAndSpillDiskAction.Action	3	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortAndSpillDiskAction.WaitForTest	3	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.ActionSpill	9	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.ActionSpillForTest	7	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.Add	10	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.Close	7	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.GetMemTracker	3	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.GetSortedRow	6	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.GetSortedRowAndAlwaysAppendToChunk	6	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.Sort	35	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.SpillToDisk	4	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.hasEnoughDataToSpill	4	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.keyColumnsLess	16	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SortedRowContainer.lessRow	17	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	SpillDiskAction.Action	3	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	baseSpillDiskAction.GetPriority	3	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	baseSpillDiskAction.Reset	6	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	baseSpillDiskAction.WaitForTest	3	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	baseSpillDiskAction.action	34	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	baseSpillDiskAction.getStatus	5	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D01.10	pkg/util/chunk/row_container.go	baseSpillDiskAction.setStatus	5	X:VS-Spill (D01.10 spill-to-disk / sorted row container)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	HashJoinCtxV2.hasOtherCondition	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	NewJoinProbe	57	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.GetProbeCollision	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.IsCurrentChunkProbeDone	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.ResetProbe	10	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.ResetProbeCollision	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.SetChunkForProbe	140	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.SetRestoredChunkForProbe	104	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.SpillRemainingProbeChunks	16	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.appendBuildRowToCachedBuildRowsV1	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.appendBuildRowToCachedBuildRowsV2	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.appendBuildRowToChunk	15	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.appendBuildRowToChunkInternal	71	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.appendProbeRowToChunk	15	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.appendProbeRowToChunkInternal	26	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.batchConstructBuildRows	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.buildResultAfterOtherCondition	61	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.finishCurrentLookupLoop	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.finishLookupCurrentProbeRow	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	baseJoinProbe.prepareForProbe	13	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	checkSQLKiller	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	isKeyMatched	12	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	mockJoinProbe.InitForScanRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	mockJoinProbe.IsScanRowTableDone	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	mockJoinProbe.NeedScanRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	mockJoinProbe.Probe	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	mockJoinProbe.ScanRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	mockJoinProbe.SetChunkForProbe	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	mockJoinProbe.SetRestoredChunkForProbe	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	mockJoinProbe.SpillRemainingProbeChunks	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/base_join_probe.go	newMockJoinProbe	13	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_base.go	checkAndSpillRowTableIfNeeded	12	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill.go	hasEnoughDataToSpill	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill.go	hashJoinSpillAction.Action	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill.go	hashJoinSpillAction.GetPriority	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill.go	hashJoinSpillAction.actionImpl	21	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill.go	hashJoinSpillAction.triggerFallBackAction	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill.go	newHashJoinSpillAction	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.areAllPartitionsSpilled	8	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.areAllPartitionsSpilledForTest	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.canSpill	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.choosePartitionsToSpill	57	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.close	27	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.generateSpilledValidJoinKey	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.getSpilledPartitions	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.getUnspilledPartitions	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.init	21	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.initTmpSpillBuildSideChunks	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isInSpillingNoLock	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isNotSpilledNoLock	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isPartitionSpilled	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isProbeSkippedInRestoreForTest	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isRespillTriggeredForTest	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isSpillNeeded	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isSpillTriggedInBuildingStageForTest	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isSpillTriggered	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isSpillTriggeredBeforeBuildingHashTableForTest	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.isSpillTriggeredForTest	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.prepareForRestoring	45	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.reset	12	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.setCanSpillFlag	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.setInSpilling	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.setNeedSpillNoLock	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.setNotSpilled	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.setPartitionSpilled	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.spillBuildSegmentToDisk	18	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.spillProbeChk	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.spillRemainingRows	20	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.spillRowTable	15	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.spillRowTableImpl	59	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	hashJoinSpillHelper.spillSegmentsToDiskImpl	43	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	newHashJoinSpillHelper	33	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	restoreStack.pop	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_spill_helper.go	restoreStack.push	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy; spill -> VS-Spill)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	NestedLoopApplyExec.Close	19	X:VS-Subquery (Apply executor; only when decorrelation fails)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	NestedLoopApplyExec.Next	63	X:VS-Subquery (Apply executor; only when decorrelation fails)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	NestedLoopApplyExec.Open	28	X:VS-Subquery (Apply executor; only when decorrelation fails)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	NestedLoopApplyExec.fetchAllInners	34	X:VS-Subquery (Apply executor; only when decorrelation fails)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	NestedLoopApplyExec.fetchSelectedOuterRow	37	X:VS-Subquery (Apply executor; only when decorrelation fails)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.joinNAAJMatchProbeSideRow2Chunk	12	X:VS-Subquery (null-aware anti join from NOT IN)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.joinNAALOSJMatchProbeSideRow2Chunk	156	X:VS-Subquery (null-aware anti join from NOT IN)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v1.go	ProbeWorkerV1.joinNAASJMatchProbeSideRow2Chunk	154	X:VS-Subquery (null-aware anti join from NOT IN)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.buildHashTable	20	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.clearSegmentsInRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.getSegmentsInRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.processOneChunk	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.processOneRestoredChunk	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.splitPartitionAndAppendToRowTable	26	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.splitPartitionAndAppendToRowTableForRestore	34	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.splitPartitionAndAppendToRowTableForRestoreImpl	33	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.splitPartitionAndAppendToRowTableImpl	20	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	BuildWorkerV2.updatePartitionData	4	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinCtxV2.SetupPartitionInfo	4	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinCtxV2.initHashTableContext	12	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinCtxV2.resetHashTableContextForRestore	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.Close	41	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.Next	27	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.Open	51	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.buildHashTable	22	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.canSkipProbeIfHashTableIsEmpty	14	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.checkBalance	17	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.controlWorkersForRestore	57	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.createBuildTasks	15	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.createTasks	50	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.fetchAndBuildHashTable	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.fetchAndBuildHashTableImpl	56	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.fetchAndProbeHashTable	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.fetchBuildSideRows	28	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.getRestoredBuildChunkNum	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.handleFetchAndBuildHashTablePanic	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.handleJoinWorkerPanic	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.initMaxSpillRound	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.initializeForProbe	12	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.isAllMemoryClearedForTest	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.releaseDisk	15	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.reset	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.resetProbeStatus	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.splitAndAppendToRowTable	22	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.startBuildAndProbe	46	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.startProbeFetcher	17	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.startProbeJoinWorkers	21	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	HashJoinV2Exec.waitJoinWorkers	18	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	IsHashJoinV2Supported	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	NewJoinBuildWorkerV2	18	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeSideTupleFetcherV2.shouldLimitProbeFetchSize	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.getNewJoinResult	12	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.handleProbeWorkerPanic	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.probeAndSendResult	29	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.processOneProbeChunk	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.processOneRestoredProbeChunk	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.restoreAndProbe	56	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.runJoinWorker	66	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.scanRowTableAfterProbeDone	34	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	ProbeWorkerV2.updateProbeStatistic	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	genHashJoinPartitionNumber	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	generatePartitionIndex	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	getPartitionMaskOffset	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	getProbeSpillChunkFieldTypes	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	handleErr	4	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashJoinRuntimeStatsV2.Clone	17	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashJoinRuntimeStatsV2.Merge	22	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashJoinRuntimeStatsV2.String	30	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashJoinRuntimeStatsV2.Tp	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.build	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.calculateHashTableMemoryUsage	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.clearAllSegmentsInRowTable	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.clearHashTable	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.clearSegmentsInRowTable	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.finalizeCurrentSeg	10	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.getAllMemoryUsageInHashTable	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.getAllSegmentsMemoryUsageInRowTable	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.getCurrentRowSegment	20	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.getPartitionMemoryUsage	10	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.getSegmentsInRowTable	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.lookup	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.mergeRowTablesToHashTable	43	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.reset	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	hashTableContext.tryToSpill	31	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	issue59377Intest	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	rehash	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	setMaxValue	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_join_v2.go	triggerIntest	24	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.ActionSpill	3	X:VS-Spill (hash join v1 build-side spill; keep a stub action)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.AlreadySpilledSafeForTest	3	X:VS-Spill (hash join v1 build-side spill; keep a stub action)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v1.go	hashRowContainer.GetNullBucketRows	83	X:VS-Subquery (null-aware anti join from NOT IN)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	getHashTableLength	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	getHashTableMemoryUsage	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	hashTableV2.clearPartitionSegments	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	hashTableV2.createRowIter	10	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	hashTableV2.createRowPos	27	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	hashTableV2.getPartitionMemoryUsage	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	hashTableV2.isHashTableEmpty	8	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	hashTableV2.totalRowCount	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	newJoinHashTableForTest	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	newSubTable	17	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	nextPowerOfTwo	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	rowIter.getValue	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	rowIter.isEnd	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	rowIter.next	14	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	subTable.atomicUpdateHashValue	12	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	subTable.build	19	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	subTable.getTotalMemoryUsage	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	subTable.lookup	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/hash_table_v2.go	subTable.updateHashValue	8	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/inner_join_probe.go	innerJoinProbe.InitForScanRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/inner_join_probe.go	innerJoinProbe.IsScanRowTableDone	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/inner_join_probe.go	innerJoinProbe.NeedScanRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/inner_join_probe.go	innerJoinProbe.Probe	60	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/inner_join_probe.go	innerJoinProbe.ScanRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	getNextRowAddress	8	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	heapObjectsCanMove	1	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	init	25	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	initializeBitMasks	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	newRowTable	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	newRowTableSegment	8	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.clearSegments	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.getRowPointer	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.getSegments	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.getTotalMemoryUsage	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.getTotalUsedBytesInSegments	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.getValidJoinKeyPos	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.merge	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.rowCount	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTable.validKeyCount	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTableSegment.getRowBytes	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTableSegment.getRowNum	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTableSegment.getRowPointer	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTableSegment.initTaggedBits	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTableSegment.rowCount	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTableSegment.totalUsedBytes	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	rowTableSegment.validKeyCount	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_row_table.go	setNextRowAddress	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	getKeyProp	39	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	joinTableMeta.advanceToRowData	8	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	joinTableMeta.getKeyBytes	12	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	joinTableMeta.getSerializedKeyLength	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	joinTableMeta.isColumnNull	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	joinTableMeta.isColumnNullThreadSafe	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	joinTableMeta.isCurrentRowUsed	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	joinTableMeta.isReadNullMapThreadSafe	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	joinTableMeta.setUsedFlag	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/join_table_meta.go	newTableMeta	177	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiLeftOuterSemiJoiner.Clone	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiLeftOuterSemiJoiner.OnMissMatch	8	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiLeftOuterSemiJoiner.TryToMatchInners	29	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiLeftOuterSemiJoiner.TryToMatchOuters	33	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiLeftOuterSemiJoiner.isSemiJoinWithoutCondition	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	antiLeftOuterSemiJoiner.onMatch	4	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterSemiJoiner.Clone	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterSemiJoiner.OnMissMatch	8	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterSemiJoiner.TryToMatchInners	29	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterSemiJoiner.TryToMatchOuters	30	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterSemiJoiner.isSemiJoinWithoutCondition	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	leftOuterSemiJoiner.onMatch	4	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiLeftOuterSemiJoiner.Clone	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiLeftOuterSemiJoiner.OnMissMatch	8	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiLeftOuterSemiJoiner.TryToMatchInners	34	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiLeftOuterSemiJoiner.TryToMatchOuters	4	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiLeftOuterSemiJoiner.isSemiJoinWithoutCondition	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiLeftOuterSemiJoiner.onMatch	16	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiSemiJoiner.Clone	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiSemiJoiner.OnMissMatch	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiSemiJoiner.TryToMatchInners	29	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiSemiJoiner.TryToMatchOuters	4	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/joiner.go	nullAwareAntiSemiJoiner.isSemiJoinWithoutCondition	3	X:VS-Subquery (LeftOuterSemi/AntiLeftOuterSemi/null-aware joiners: subquery in SELECT list / OR / NOT IN)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	newOuterJoinProbe	18	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.InitForScanRowTable	18	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.IsScanRowTableDone	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.NeedScanRowTable	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.Probe	26	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.ResetProbe	4	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.ScanRowTable	37	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.SetChunkForProbe	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.SetRestoredChunkForProbe	9	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.buildResultForMatchedRowsAfterOtherCondition	64	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.buildResultForNotMatchedRows	29	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.prepareIsNotMatchedRows	16	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.probeForInnerSideBuild	57	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/outer_join_probe.go	outerJoinProbe.probeForOuterSideBuild	47	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	createRowTableBuilder	11	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	fillNextRowPtr	4	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	fillNullMap	14	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	fillRowData	19	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	resizeSlice	8	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.ResetBuffer	32	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.appendRemainingRowLocations	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.appendToRowTable	48	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.fillSerializedKeyAndKeyLengthIfNeeded	34	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.initHashValueAndPartIndexForOneChunk	17	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.initRehashUtil	6	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.processOneChunk	31	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.processOneRestoredChunk	55	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/row_table_builder.go	rowTableBuilder.regenerateHashValueAndPartIndex	4	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/tagged_ptr.go	getTaggedBitsFromUintptr	7	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/tagged_ptr.go	tagPtrHelper.getTaggedValue	3	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/tagged_ptr.go	tagPtrHelper.init	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/tagged_ptr.go	tagPtrHelper.toTaggedPtr	8	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-04	D12.6	pkg/executor/join/tagged_ptr.go	tagPtrHelper.toUnsafePointer	5	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-05b	D12.6	pkg/executor/builder.go	executorBuilder.buildHashJoinV2	170	X:hash join v2 (tidb_hash_join_version=optimized; v8.5.8 default legacy)
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.buildUnionScanForIndexJoin	23	X:write path (UnionScan of a dirty txn)
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.partitionPruning	8	X:D09.12 / D06.4 partitioned inner side; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/builder.go	dataReaderBuilder.prunePartitionForInnerExecutor	58	X:D09.12 / D06.4 partitioned inner side; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/builder.go	executorBuilder.buildIndexLookUpMergeJoin	97	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	IndexLookUpMergeJoin.Close	21	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	IndexLookUpMergeJoin.Next	32	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	IndexLookUpMergeJoin.Open	9	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	IndexLookUpMergeJoin.loadFinishedTask	7	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	IndexLookUpMergeJoin.newInnerMergeWorker	31	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	IndexLookUpMergeJoin.newOuterWorker	18	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	IndexLookUpMergeJoin.startWorkers	29	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.compare	10	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.constructDatumLookupKey	40	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.constructDatumLookupKeys	16	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.dedupDatumLookUpKeys	14	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.doMergeJoin	79	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.fetchInnerRowsWithSameKey	21	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.fetchNewChunkWhenFull	21	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.fetchNextInnerResult	7	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.handleTask	80	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	innerMergeWorker.run	30	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	outerMergeWorker.buildTask	37	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	outerMergeWorker.increaseBatchSize	8	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	outerMergeWorker.pushToChan	8	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-05b	D12.7	pkg/executor/join/index_lookup_merge_join.go	outerMergeWorker.run	38	X:IndexMergeJoin executor: only with tidb_enable_index_merge_join=ON (default OFF) or INL_MERGE_JOIN hint; keep blocked stub
+VSJ-11	D12.8	pkg/executor/builder.go	executorBuilder.buildMergeJoin	74	
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.getPartitionIdxs	27	X:D06.4 / VS-IndexMerge-Part (partitioned table BatchPointGet); keep blocked stub
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	appendVisitInfo4Test	7	X:test-only helper
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	buildOrderedList	58	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	buildPointDeletePlan	39	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	buildPointUpdatePlan	68	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	checkIfAssignmentListHasSubQuery	8	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	getHashOrKeyPartitionColumnName	29	X:D06.4 / VS-IndexMerge-Part (partitioned table BatchPointGet); keep blocked stub
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	isExprHasSubQuery	10	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	setVisitInfo4Test	7	X:test-only helper
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	subQueryChecker.Enter	12	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	subQueryChecker.Leave	4	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	tryDeletePointPlan	51	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D10.8	pkg/planner/core/point_get_plan.go	tryUpdatePointPlan	53	X:write path (point UPDATE/DELETE fast plan)
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	LockKeys	30	X:write path (locking read)
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	MockNewCacheTableSnapShot	3	X:D06.4 cached table; keep blocked stub
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	PessimisticLockCacheGetter.Get	15	X:write path (locking read)
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	cacheBatchGetter.BatchGet	23	X:D06.4 cached table; keep blocked stub
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	cacheTableSnapshot.BatchGet	33	X:D06.4 cached table; keep blocked stub
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	cacheTableSnapshot.Get	10	X:D06.4 cached table; keep blocked stub
+VSJ-06	D12.1	pkg/executor/batch_point_get.go	newCacheBatchGetter	3	X:D06.4 cached table; keep blocked stub
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.buildQuantifierPlan	82	X:VS-Subquery (ANY/ALL/quantified comparison; not in target queries)
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.buildSemiApplyFromEqualSubq	45	X:VS-Subquery (ANY/ALL/quantified comparison; not in target queries)
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.handleCompareSubquery	98	X:VS-Subquery (ANY/ALL/quantified comparison; not in target queries)
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.handleEQAll	42	X:VS-Subquery (ANY/ALL/quantified comparison; not in target queries)
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.handleNEAny	40	X:VS-Subquery (ANY/ALL/quantified comparison; not in target queries)
+VSJ-08	D09.2	pkg/planner/core/expression_rewriter.go	expressionRewriter.handleOtherComparableSubq	35	X:VS-Subquery (ANY/ALL/quantified comparison; not in target queries)
+VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.buildLateralJoin	139	X:LATERAL (parser D02.2 does not build it yet)
+VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	PlanBuilder.buildSemiJoinForSetOperator	30	X:VS-SetOp-CTE (D09.3 part D)
+VSJ-08	D09.3	pkg/planner/core/logical_plan_builder.go	unionJoinFieldType	33	X:VS-SetOp-CTE (D09.3 part D)
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.Equals	19	X:EXC.B cascades
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.ExtractFD	34	X:D09.14 funcdep; default OFF
+VSJ-08	D09.3	pkg/planner/core/operator/logicalop/logical_apply.go	LogicalApply.Hash64	9	X:EXC.B cascades
+VSJ-08	D09.6	pkg/planner/core/logical_plan_builder.go	PlanBuilder.appendAuxiliaryFieldsForSubqueries	40	X:no caller in v8.5.8 (dead code)
+VSJ-08	D09.6	pkg/planner/core/logical_plan_builder.go	subqueryExprExtractor.Enter	20	X:no caller in v8.5.8 (dead code)
+VSJ-08	D09.6	pkg/planner/core/logical_plan_builder.go	subqueryExprExtractor.Leave	3	X:no caller in v8.5.8 (dead code)
+VSJ-08	D09.6	pkg/planner/core/rule_correlate.go	CorrelateSolver.Name	3	X:alternative-plan correlate round, only with tidb_opt_enable_alternative_logical_plans=ON (default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_correlate.go	CorrelateSolver.Optimize	13	X:alternative-plan correlate round, only with tidb_opt_enable_alternative_logical_plans=ON (default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_correlate.go	CorrelateSolver.buildCorrelatedCond	37	X:alternative-plan correlate round, only with tidb_opt_enable_alternative_logical_plans=ON (default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_correlate.go	CorrelateSolver.correlate	160	X:alternative-plan correlate round, only with tidb_opt_enable_alternative_logical_plans=ON (default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_correlate.go	isColEqCol	13	X:alternative-plan correlate round, only with tidb_opt_enable_alternative_logical_plans=ON (default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_correlate.go	liftDataSourceConds	25	X:alternative-plan correlate round, only with tidb_opt_enable_alternative_logical_plans=ON (default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_correlate.go	resetStatsForCorrelatedDS	40	X:alternative-plan correlate round, only with tidb_opt_enable_alternative_logical_plans=ON (default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_semi_join_rewrite.go	SemiJoinRewriter.Name	3	X:VS-Subquery (SemiJoinRewriter only with tidb_opt_enable_semi_join_rewrite / SEMI_JOIN_REWRITE hint, default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_semi_join_rewrite.go	SemiJoinRewriter.Optimize	5	X:VS-Subquery (SemiJoinRewriter only with tidb_opt_enable_semi_join_rewrite / SEMI_JOIN_REWRITE hint, default OFF)
+VSJ-08	D09.6	pkg/planner/core/rule_semi_join_rewrite.go	SemiJoinRewriter.recursivePlan	19	X:VS-Subquery (SemiJoinRewriter only with tidb_opt_enable_semi_join_rewrite / SEMI_JOIN_REWRITE hint, default OFF)
+VSJ-08	D10.1	pkg/planner/core/task.go	PhysicalHashJoin.attach2TaskForMpp	107	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.1	pkg/planner/core/task.go	PhysicalHashJoin.attach2TaskForTiFlash	22	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.1	pkg/planner/core/task.go	PhysicalHashJoin.convertPartitionKeysIfNeed	86	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.1	pkg/planner/core/task.go	needConvert	30	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.1	pkg/planner/core/task.go	negotiateCommonType	26	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	calcBroadcastExchangeSize	10	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	calcBroadcastExchangeSizeByChild	15	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	calcHashExchangeSize	10	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	calcHashExchangeSizeByChild	13	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	canExprsInJoinPushdown	23	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	checkChildFitBC	8	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalCTE	12	X:VS-SetOp-CTE
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalExpand	56	X:VS-Rollup-Window
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalLock	15	X:write path (SELECT ... FOR UPDATE)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalPartitionUnionAll	11	X:VS-SetOp-CTE
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalSequence	33	X:VS-SetOp-CTE
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalUnionAll	44	X:VS-SetOp-CTE
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalUnionScan	14	X:write path (UnionScan of a dirty txn)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	exhaustPhysicalPlans4LogicalWindow	32	X:VS-Rollup-Window
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	isJoinChildFitMPPBCJ	9	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	isJoinFitMPPBCJ	8	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	preferMppBCJ	37	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	tryToGetMppHashJoin	191	X:DEF.MPP (TiFlash/MPP only)
+VSJ-08	D10.3	pkg/planner/core/exhaust_physical_plans.go	tryToGetMppWindows	106	X:DEF.MPP (TiFlash/MPP only)
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInJSONSig.Clone	5	X:IN over JSON/vector (D08.10 / not in target queries)
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInJSONSig.evalInt	22	X:IN over JSON/vector (D08.10 / not in target queries)
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInVectorFloat32Sig.Clone	5	X:IN over JSON/vector (D08.10 / not in target queries)
+VSJ-10	D08.9	pkg/expression/builtin_other.go	builtinInVectorFloat32Sig.evalInt	22	X:IN over JSON/vector (D08.10 / not in target queries)
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInJSONSig.vecEvalInt	53	X:IN over JSON/vector (D08.10 / not in target queries)
+VSJ-10	D08.9	pkg/expression/builtin_other_vec_generated.go	builtinInJSONSig.vectorized	3	X:IN over JSON/vector (D08.10 / not in target queries)
