@@ -1,0 +1,14 @@
+# Prototype plan-cache warning tolerance (T6): out-of-INT32-range signed BIGINT parameter on Go's
+# cached PointGetPlan emits `[types:1690]constant <val> overflows int` from `convertConstant2Datum`
+# -> `ConvertTo` -> `overflow` (#694).
+sql: SELECT c FROM sbtest1 WHERE id = ?
+cols: c
+b_engine: poc
+tolerance: T6
+class: unordered
+verdict: match
+[a]
+[b]
+[a_warnings]
+Warning|1105|skip plan-cache: plan rebuild failed, [types:1690]constant -9223372036854775808 overflows int
+[b_warnings]

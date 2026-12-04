@@ -614,10 +614,12 @@ const OPTIMIZER_SKIP_REASONS: &[&str] = &[
 
 /// Prototype plan-cache warning tolerance (T6): Go's plan-cache rebuild failure reasons
 /// (`RebuildPlan4CachedPlan`, `pkg/planner/core/plan_cache_rebuild.go:40`: `skip plan-cache:
-/// plan rebuild failed, <reason>`). The prototype has no plan cache to rebuild (#512, #664).
+/// plan rebuild failed, <reason>`). The prototype has no plan cache to rebuild (#512, #664,
+/// #694).
 const PLAN_REBUILD_SKIP_REASONS: &[&str] = &[
     r"rebuild to get an unsafe range",
     r"Convert constant to datum is failed, because the constant has changed after the covert",
+    r"\[types:1690\]constant .+ overflows [a-z_]+",
 ];
 
 static OPTIMIZER_SKIP: LazyLock<Regex> = LazyLock::new(|| {
@@ -1713,6 +1715,10 @@ mod tests {
         for reason in [
             "rebuild to get an unsafe range",
             "Convert constant to datum is failed, because the constant has changed after the covert",
+            "[types:1690]constant -9223372036854775808 overflows int",
+            "[types:1690]constant 9223372036854775807 overflows int",
+            "[types:1690]constant 18446744073709551615 overflows bigint",
+            "[types:1690]constant 99999 overflows var_string",
         ] {
             let msg = format!("skip plan-cache: plan rebuild failed, {reason}");
             assert!(
@@ -1737,13 +1743,17 @@ mod tests {
             "skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable",
             "skip plan-cache: plan rebuild failed, unexpected range for PhysicalIndexScan",
             "skip plan-cache: plan rebuild failed, get a TableDual plan",
+            "skip plan-cache: plan rebuild failed, [types:1292]Truncated incorrect INTEGER value: 'abc'",
             "skip prepared plan-cache: rebuild to get an unsafe range",
             "skip plan-cache: rebuild to get an unsafe range",
+            "skip prepared plan-cache: [types:1690]constant -9223372036854775808 overflows int",
+            "skip plan-cache: [types:1690]constant -9223372036854775808 overflows int",
             // Not a prepared plan-cache skip, or more text than Go writes.
             "skip non-prepared plan-cache: get a TableDual plan",
             "force plan-cache: may use risky cached plan: get a TableDual plan",
             "skip prepared plan-cache: get a TableDual plan (and more)",
             "skip plan-cache: plan rebuild failed, rebuild to get an unsafe range (and more)",
+            "skip plan-cache: plan rebuild failed, [types:1690]constant -9223372036854775808 overflows int (and more)",
             "Truncated incorrect INTEGER value: 'abc'",
         ] {
             assert!(
@@ -1764,6 +1774,9 @@ mod tests {
         );
         let rebuild_range =
             w("skip plan-cache: plan rebuild failed, rebuild to get an unsafe range");
+        let rebuild_overflow = w(
+            "skip plan-cache: plan rebuild failed, [types:1690]constant -9223372036854775808 overflows int",
+        );
         let other = w("Truncated incorrect INTEGER value: 'x'");
         let ok = |n: u16| Outcome::Ok {
             affected_rows: 0,
@@ -1798,6 +1811,34 @@ mod tests {
         .unwrap();
         assert_eq!(warning_count(&o1), 0);
         assert!(kept1.is_empty());
+        // Constant-overflow rebuild failure on cached PointGetPlan (#694): tolerated on poc,
+        // still a mismatch on new stack / unknown route where T6 is not applied.
+        let wa_overflow = vec![rebuild_overflow];
+        assert!(matches!(
+            compare(
+                &StmtClass::Unordered,
+                Observed::new(&a1, Some(&wa_overflow)),
+                Observed::new(&b0, Some(&[])),
+                None,
+            ),
+            Verdict::Mismatch(_)
+        ));
+        let (o_ov, kept_ov) = without_optimizer_skip_warnings(
+            Observed::new(&a1, Some(&wa_overflow)),
+            Observed::new(&b0, Some(&[])),
+        )
+        .unwrap();
+        assert_eq!(warning_count(&o_ov), 0);
+        assert!(kept_ov.is_empty());
+        assert_eq!(
+            compare(
+                &StmtClass::Unordered,
+                Observed::new(&o_ov, Some(&kept_ov)),
+                Observed::new(&b0, Some(&[])),
+                None,
+            ),
+            Verdict::Match
+        );
         // B reports the same skip warning: nothing to remove.
         let (a, b) = (ok(1), ok(1));
         let both = vec![dual.clone()];
