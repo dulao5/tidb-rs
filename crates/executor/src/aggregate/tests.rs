@@ -1517,6 +1517,65 @@ async fn hash_agg_parallel_spill_boundary_and_fallback() {
     }
 }
 
+/// N6 §6.2 B1 / B2 at step 0b (one `TrackedAlloc` account per worker): a 1 MiB quota with
+/// parallel spill off ends in `8175`, and with it on triggers the spill (`blocked-by:D01.10`
+/// until D01.10), at partial / final concurrency 2/2 and 5/5; every tracker is back to 0.
+#[tokio::test]
+async fn hash_agg_parallel_1mib_quota_with_worker_accounts() {
+    let tps = child_types();
+    let rows: Vec<(i64, f64)> = (0..60_000).map(|i| (i, i as f64)).collect();
+    for (p, f) in [(2, 2), (5, 5)] {
+        // Spill off: the statement's hard limit.
+        {
+            let mut sctx = parallel_ctx(p, f);
+            sctx.vars.enable_parallel_hashagg_spill = false;
+            let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+            stmt_tracker.set_bytes_limit(1 << 20);
+            stmt_tracker.set_action_on_exceed(Some(PanicOnExceed::new(Some(sctx.sql_killer()), 0)));
+            let ectx = exec_ctx(&sctx);
+            let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+            let input: Vec<Chunk> = rows.chunks(256).flat_map(|c| batches(&[c])).collect();
+            let (mut e, _, closed) =
+                build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+            e.open(&ectx).await.unwrap();
+            let (_, err) = run_exec(&ectx, &mut e).await;
+            let err = err.expect("quota error");
+            assert!(
+                err.to_string().starts_with("[executor:8175]"),
+                "{p}/{f}: {err}"
+            );
+            e.close().await.unwrap();
+            assert!(closed.load(Ordering::SeqCst));
+            assert_eq!(e.mem_tracker.bytes_consumed(), 0, "{p}/{f}");
+            assert_eq!(stmt_tracker.bytes_consumed(), 0, "{p}/{f}");
+        }
+        // Spill on: the session's limit triggers the parallel spill action.
+        {
+            let mut sctx = parallel_ctx(p, f);
+            let sess_tracker = new_tracker(1, 1 << 20);
+            let stmt_tracker = new_tracker(2, -1);
+            stmt_tracker.attach_to(&sess_tracker).unwrap();
+            sctx.vars.stmt_ctx_mut().mem_tracker = Some(Arc::clone(&stmt_tracker));
+            let ectx = exec_ctx(&sctx);
+            let aggs = [desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false)];
+            let input: Vec<Chunk> = rows.chunks(256).flat_map(|c| batches(&[c])).collect();
+            let (mut e, _, closed) =
+                build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+            e.session_mem_tracker = Some(Arc::clone(&sess_tracker));
+            e.open(&ectx).await.unwrap();
+            let (out, err) = run_exec(&ectx, &mut e).await;
+            assert!(out.is_empty(), "{p}/{f}: rows before the spill error");
+            let err = err.expect("parallel spill must stop at the D01.10 boundary");
+            assert_eq!(blocked_by(&err), Some("D01.10"), "{p}/{f}: {err}");
+            e.close().await.unwrap();
+            assert!(closed.load(Ordering::SeqCst));
+            assert_eq!(e.mem_tracker.bytes_consumed(), 0, "{p}/{f}");
+            assert_eq!(stmt_tracker.bytes_consumed(), 0, "{p}/{f}");
+            assert_eq!(sess_tracker.bytes_consumed(), 0, "{p}/{f}");
+        }
+    }
+}
+
 /// Tests `GetGroupKey` for ENUM (`EnumSetAsIntFlag`) and DECIMAL (`flen = 0`), both
 /// vectorized and non-vectorized (spec §4.9).
 #[test]
