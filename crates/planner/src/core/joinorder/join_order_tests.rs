@@ -133,8 +133,11 @@ fn leaves(ctx: &PlanCtx<'_>, p: PlanId, out: &mut Vec<PlanId>) {
     }
 }
 
+/// A captured log line: the message, the level and the fields as `(key, value)` text.
+type CapturedLine = (String, LogLevel, Vec<(String, String)>);
+
 struct CapturingLogger {
-    records: Mutex<Vec<(String, LogLevel, Vec<(String, String)>)>>,
+    records: Mutex<Vec<CapturedLine>>,
 }
 
 impl StructuredLogger for CapturingLogger {

@@ -181,13 +181,18 @@ Go 的 `FastIntSet` 是值，含 `small uint64` 和 `large *intsets.Sparse`；�
 
 新建领域 `joinreorder`（tracker `govec/domains/joinreorder.go`），写法照 `aggrules`（D09.9 §7.2）：Go 用 v8.5.8 的构建器建逻辑计划，先跑 `pre` 规则（列裁剪、key-info、投影消除、谓词下推等）得到本块规则的**输入计划**并记录，再依次跑本块的规则，记录每一步之后的计划、trace、hint 告警和日志。Rust 按 Go 的 plan id、列 id 重建输入计划，跑同样的规则并比较。这样回放不依赖 VSJ-01 的谓词下推和列裁剪。
 
-- **统计信息**：Go 中顶点的统计信息是 `Build` 时推导的（输入计划中还没有）。生成器在规则跑完之后，把输入计划中每个节点推导出的 `StatsInfo`（行数、各列 NDV、`GroupNDVs`）和 DataSource 的 `TableStats` 记下来；Rust 回放前先放到对应节点上，各算子的 `DeriveStats` 在已有统计信息时直接返回（与 Go 同一分支），新建的 join 由 Rust 的 `LogicalJoin.DeriveStats` 推导。DataSource 的统计推导本身由 D10.6 的 `cardinality` / `findbest` 领域覆盖，不在这里重复。
-- **计划节点**：在 `aggrules` 的基础上增加 Join（类型、四类条件、`reordered`、`cartesian`、`straight`、hint 相关字段、`DefaultValues`）。
-- **记录的参数**：`tidb_opt_join_reorder_threshold`、`tidb_enable_outer_join_reorder`、`tidb_opt_join_reorder_through_sel`、`tidb_opt_advanced_join_hint`、`tidb_opt_agg_push_down`；LEADING hint 以已解析的结构（嵌套列表）挂到 Go 计划中对应 join 的 `HintInfo` 上，Rust 照样挂上。
-- **覆盖**：2–8 表的 inner join 链 / 星形 / 带环（如 TPC-H Q5 的 `c_nationkey = s_nationkey`）、笛卡尔积、非等值条件（第二轮）、外连接（有 / 无等值条件、关闭 `tidb_enable_outer_join_reorder`）、外连接与 inner join 混合（冲突规则）、`STRAIGHT_JOIN`、`<=>` 条件、穿过 Selection、LEADING（顺序、嵌套、不可用、多个冲突）、join 方法 hint 与 `tidb_opt_advanced_join_hint`、DP（阈值 > 0，含 `buildBushyTreeFromDP`）、放弃重排（不能用上全部边，记录日志字段）；外连接消除（唯一键、唯一索引、重复不敏感的聚合、`count(*)`）；聚合推过 inner / left / right join；多个 max/min 的 join 连接。
-- `EXPECTED_BLOCKED` 按 `规则:块` 钉住停在边界的条数（`D13.3` 的派生表 LEADING 等）。
+- **统计信息**：Go 中顶点的统计信息是冲突检测器 `Build` / `MakeJoin` 时用 `RecursiveDeriveStats` 推导的（输入计划中还没有）。生成器用不带统计句柄的 mock domain（与 `findbest` 相同），DataSource 用伪统计信息；Rust 回放时同样没有统计句柄，各算子（含 DataSource）的 `DeriveStats` 自己推导。每一步之后的计划记录每个节点推导出的行数（`rows`，float64 的位，没推导时为 null），所以 DataSource、Selection、新 join（`LogicalJoin.DeriveStats`、`EstimateFullJoinRowCount`）的行数都与 Go 逐位比较。
+- **计划节点**：在 `aggrules` 的基础上增加 Join（类型、五类条件、`reordered`、`cartesian`、`straight`、四个 join 方法偏好、`HintInfo`、`DefaultValues`）和每个节点的输出名（`OutputNames`，LEADING 按表名匹配时读它）。`HintInfo` 记 LEADING 的嵌套结构和一个引用号：同一份 dump 中按先序第一次出现的顺序编号，Rust 重建时同号的 join 共用一个 `Arc<PlanHints>`，输出时同样编号，这样 `CheckAndGenerateLeadingHint` 的指针比较（§4.4）也被比较。
+- **记录的参数**：`tidb_opt_enable_advanced_join_reorder`、`tidb_opt_join_reorder_threshold`、`tidb_enable_outer_join_reorder`、`tidb_opt_join_reorder_through_sel`、`tidb_opt_advanced_join_hint`、`tidb_opt_agg_push_down`。LEADING 写在 SQL 里由 Go 解析，记录的是 Go 计划中 join 上的已解析结构，Rust 照样挂上（Rust 解析器还不解析 hint，D02.2）。
+- **记录**：每一步之后的计划和 trace；规则追加的告警（`[级别, 文本]`）；规则写的 Warn 及以上日志（生成器在规则运行期间把全局 logger 换成 zap 的 observer，`[级别, 消息, [[键, 值]]]`），Rust 用捕获的 `StructuredLogger` 比较整条。
+- **覆盖**（507 条：107 条固定用例 + 400 条随机 2–8 表查询）：inner join 链 / 星形 / 带环、8 表链、笛卡尔积、非等值条件（第二轮）、`<=>`、外连接（有 / 无等值条件、关闭 `tidb_enable_outer_join_reorder`、外连接与 inner join 混合）、`STRAIGHT_JOIN`（`SELECT STRAIGHT_JOIN` 和 `a STRAIGHT_JOIN b`）、穿过 Selection（不跑谓词下推，打开 / 关闭 `tidb_opt_join_reorder_through_sel`，含不确定函数）、LEADING（顺序、嵌套、无效表名、库名、`@sel_1`、别名、DP 下不可用、外连接、只一张表、多个 LEADING、派生表）、join 方法 hint 与 `tidb_opt_advanced_join_hint`、DP（阈值 8）、旧框架（`tidb_opt_enable_advanced_join_reorder = OFF`）；外连接消除（主键、唯一索引、组合唯一键、无键、重复不敏感的聚合、`count`、多层外连接）；聚合推过 inner / left / right join（含默认值）；多个 max/min 用 join 连接。Go 侧用 `go test -coverpkg` 核对，覆盖清单中的函数都被执行到。
+- **放弃重排分支**（`join_order.go:603-618`）从 SQL 走不到：每条边的 TES 都能在贪心连接中被满足（Selection 派生的边的 TES 是它下面的全部顶点），v8.5.8 中没有查询能留下用不上的边。govec 中没有这一支的记录（`summarizeEdges` 列入豁免），由 §7.3 的单元测试用手工构造的 join 组钉住日志整条。
+- `EXPECTED_BLOCKED` 按 `规则:块` 钉住停在边界的条数：`join_reorder:X` 1 条（旧框架）、`join_reorder:D13.3` 3 条（派生表 LEADING）。
+- 回放 0 差异：503 条记录的计划、trace、告警、日志全部与 Go 相同，其余 4 条停在上面的边界。其中 6 条 Go 报错 `failed to construct bushy tree: no valid join edge found`（DP、不跑谓词下推、外连接与笛卡尔积混合），Rust 报同样的错（§9 第 3 条）。
 
-`aggrules` 领域中 D09.9 第 2 部分的豁免删掉（改由 `joinreorder` 覆盖）；`aggrules` 中多个 max/min 的 7 条记录在 Go 中输出含 Join（`aggrules` 不序列化 Join，记为 `unsupported`），Rust 回放改为只比较 trace，并删掉 `max_min_eliminate:D09.3` 的钉住条数。
+`aggrules` 领域中 D09.9 第 2 部分的豁免删掉（改由 `joinreorder` 覆盖），只留第 3 部分（UNION ALL）和 `splitPartialAgg`（已移植，唯一调用方在第 3 部分）。`aggrules` 中多个 max/min 的 7 条记录在 Go 中输出含 Join（`aggrules` 不序列化 Join，记为 `unsupported`）：Rust 回放检查计划中有 Join、trace 与 Go 相同，并删掉 `max_min_eliminate:D09.3` 的钉住条数；这些计划本身由 `joinreorder` 的 `sys/maxmin` 记录比较。两个回放测试共用计划的重建与输出（`crates/planner/tests/govec_plan/mod.rs`，从 `govec_aggrules.rs` 移出，加上 Join、输出名、行数和 hint）。
+
+**顺带修正的第 1 部分问题**：`MaxMinEliminator.cloneSubPlans` 复制 DataSource 时 Go 用 `Schema.Clone()`，它只复制 `Keys`、不复制 `UniqueKeys`（`expression/schema.go:69-84`）；Rust 原来用 `Schema` 的 `Clone`，连唯一键一起复制。第 1 部分中这一点看不到（多个 max/min 停在 `blocked-by:D09.3`），`composeAggsByInnerJoin` 移植后 govec 比较出差异，改为 `clone_schema()`（`rule_max_min_eliminate.rs` 的 `clone_data_source`）。
 
 ### 7.3 单元测试
 
@@ -209,6 +214,7 @@ Go 的 `FastIntSet` 是值，含 `small uint64` 和 `large *intsets.Sparse`；�
 
 1. `tryToPushDownAgg` 先改旧聚合、后放弃（D09.9 spec §9 第 2 条），照 Go 移植。
 2. 贪心第二轮的 `TryCreateCartesianCheckResult` 为每个尝试的节点对都在检测器里留下一条空条件的边（§4.2 第 2 条），之后的 `CheckConnection` 会把它们当作已连接。这是 Go 的现有行为，影响的只是选择顺序（代价），不影响结果正确性；照 Go 移植，govec 覆盖。
+3. `makeJoinWithDetector`（`join_order.go:838-846`）在两个节点之间既没有边、又不能建笛卡尔积（非 inner 的 join 组）时报错 `failed to construct bushy tree: no valid join edge found`，整条语句失败。govec 中 6 条随机查询走到这里，都是 DP（阈值 8）、**不跑谓词下推**、外连接与逗号连接混合；生产路径上谓词下推总在 join 重排之前运行，是否有生产查询能走到这里未确认。照 Go 移植（同样的错误）。若找到生产中的复现，按 CLAUDE.md 规则 6 提 `upstream-pitfall` issue。
 
 ## 10. 决定
 
@@ -221,7 +227,8 @@ Go 的 `FastIntSet` 是值，含 `small uint64` 和 `large *intsets.Sparse`；�
 1. **与 VSJ-01 重叠的 `LogicalJoin.DeriveStats` / `EstimateFullJoinRowCount`**：没有它 join 重排无法运行、govec 无法验证。放在单独一个提交里，PR 正文写明；VSJ-01 先合入时丢弃这个提交，后合入时 VSJ-01 丢弃自己的同名移植。
 2. **新框架的 DP 照 Go 移植**：VS-Join 计划 §4.2 写"`tidb_opt_join_reorder_threshold > 0` 进入 DP 时返回 `blocked`"，那一句针对的是旧框架的 DP（`rule_join_reorder_dp.go`，`X`）；新框架的 DP（`joinOrderDP.*`、`buildBushyTreeFromDP`）在 `functions.tsv` 中是待移植的行，v8.5.8 在 `tidb_opt_enable_advanced_join_reorder = ON`（默认）且阈值不小于顶点数时走它。这里按清单移植，未走旧框架；若维护者认为应按计划原文给新框架的 DP 也留桩，改回很简单（`optimizeForJoinGroup` 一处）。
 3. **节点表 / 边表**（§4.2）、**LEADING 结构**（§4.4）、**`PlannerSelectBlockAsName` 边界**（§4.5）、**`splitPartialAgg` 先无调用方**（§3.1）。
-4. **govec**：新领域 `joinreorder`，统计信息由生成器记录后预置（§7.2）。
+4. **govec**：新领域 `joinreorder`，伪统计信息下 Go 与 Rust 各自推导、比较每个节点的行数（§7.2）；放弃重排分支没有 govec 记录，由单元测试钉住（§7.2、§7.3）。
+5. **`hint_info` 的共享**：Go 的构建器让同一查询块的 join 共用一个 `*PlanHints`；Rust 的 join 构建器（D09.3）现在给每个 join 一份 `Arc`。`CheckAndGenerateLeadingHint` 按指针比较（§4.4），所以两者在"同一查询块多个 join 带 LEADING"时会不同。生产路径上 Rust 还不解析 hint（D02.2 / D13.3），`hint_info` 中没有 LEADING，走不到这里；解析器移植 hint 时要让构建器按查询块共用 `Arc`。govec 从 Go 的计划重建、按引用号共用，已比较 Go 的行为。
 
 ## 本文所用 ID
 
