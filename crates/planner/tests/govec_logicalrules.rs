@@ -798,8 +798,14 @@ fn replay(args: &[Value], out: &Value) -> Vec<(StepGot, Value)> {
     let mut vars = SessionVars::new(Box::new(Acc));
     let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
     ctx.client = Some(Arc::new(MockClient));
-    // The record's session variables (Go's defaults without them).
-    let (derive, pipelined) = args.get(3).map_or((false, true), |v| {
+    // The record's session variables. A record without them runs on the generator's mock
+    // context (tracker `rbSession`: `core.MockContext`, pkg/planner/core/mock.go:419 →
+    // `mock.NewContext`, pkg/util/mock/context.go:671 `variable.NewSessionVars`), which never
+    // applies the system variable defaults: `AllowDeriveTopN` and `EnablePipelinedWindowExec`
+    // (pkg/sessionctx/variable/session.go:907, :1130) keep Go's zero value, both off, although
+    // `tidb_enable_pipelined_window_function` defaults to on for a real session
+    // (pkg/sessionctx/variable/tidb_vars.go:1450).
+    let (derive, pipelined) = args.get(3).map_or((false, false), |v| {
         (
             v["derive"].as_bool().unwrap(),
             v["pipelined"].as_bool().unwrap(),
