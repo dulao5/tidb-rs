@@ -108,7 +108,9 @@ L1 逐函数照搬上面的结构，差异是 A1 的记账方式（`TrackedAlloc
 ### 4.1 第 0 步：两处前置修正（不属于 N6，不需要例外）
 
 1. **`CheckpointStride` 只在每 `every` 次调用时检查 KILL**（`crates/runtime/src/slice.rs:334`）：把 `hook.check()?` 移进 `calls >= every` 分支。KILL 的反应延迟从 1 组变成最多 `every` 组（final worker 是 100 组，微秒级），N3 §3.1 第 5 条"长循环可取消"的要求不变。这是 N3 的胶水代码，不是 Go 的行为（Go 的 final worker 不在每组上检查）。影响所有使用 `CheckpointStride` 的循环，所以单独开 issue，由该 issue 的评审确认其他调用点。
-2. **`TrackedAlloc` 每个 worker 一个本地账户**：partial / final worker 各自克隆出一个子账户（各自的 `pending`，满 `TRACKED_ALLOC_BATCH` 再交给共用的 `Tracker`），去掉跨核争用。记账的总量和 `checkpoint()` 的语义不变（`flush` 后 tracker 看到的字节数相同）。属于 A1 的实现细节，单独开 issue。
+2. **`TrackedAlloc` 每个 worker 一个本地账户**：partial / final worker 各自克隆出一个子账户（各自的 `pending`，满 `TRACKED_ALLOC_BATCH`（64 KiB）再交给共用的 `Tracker`），去掉跨核争用。属于 A1 的实现细节，单独开 issue。
+   - **对超限时机的影响（不是"完全不变"）**：L1 所有 worker 共用一个 `pending`，tracker 最多落后真实总量 64 KiB；改成每个 worker 一个之后，最多落后 `worker 数 × 64 KiB`。为了把这个差距压到检查点之间，**每个 worker 在自己的每次 `checkpoint()` 之前先 `flush` 自己的账户**（L1 的调用点已经是 `alloc.flush(); mem_tracker.checkpoint()`，见 `agg_hash_partial_worker.rs`、`agg_hash_final_worker.rs`，只需保证 flush 的是本 worker 的子账户）。所以某个 worker 做检查点时，它自己的分配已经全部记入；其他 worker 未 flush 的部分最多 `(worker 数 − 1) × 64 KiB`，默认并发 5/5 时是 576 KiB。
+   - **为什么可以接受**：Go 的 partial worker 本来就是每批（一个 chunk）`Consume` 一次 `memDelta`，各 worker 之间同样有一批的滞后；`tidb_mem_quota_query` 的默认值是 1 GiB，576 KiB 是 0.05%。为了检验这一点，§6.2 B1 专门加了 1 MiB 限额、并发 5/5 的用例：报错（8175 等）和是否触发落盘动作必须与 L1 相同，触发点允许晚不超过上面的界。
 
 两项都先于第 1 步合入；§6 的"L1 基线"指合入这两项之后的 L1。
 
@@ -161,7 +163,7 @@ FlatGroupTable {
 每批的处理（partial worker；单线程路径相同，只有一个分区）：
 
 1. **编码**：group-by 表达式求值后，用与 `codec.HashGroupKey` 字节完全相同的编码写进一块连续缓冲 `KeyBatch { bytes: Vec<u8>, ends: Vec<u32> }`（跨批复用），代替 `Vec<Vec<u8>>`。这是 `HashGroupKey` 的第二份翻译，标 `// go-dup:`（`docs/porting/provenance.md` "一型一译"），并用性质测试证明与 L1 `hash_group_key` 逐字节相等（§6.1 C3）。
-2. **哈希**：对整批的键各算一次 64 位哈希（foldhash，种子在 `HashAggExec::open` 时随机生成一次，所有 worker 共用，保证同一键在所有 partial worker 里进同一分区；每条语句换种子，防止构造冲突）。
+2. **哈希**：对整批的键各算一次 64 位哈希（foldhash，种子在 `HashAggExec::open` 时随机生成一次，所有 worker 共用，保证同一键在所有 partial worker 里进同一分区；每条语句换种子，防止构造冲突）。种子写进对照模式的失败日志；测试可以通过 `HashAggExec` 的测试钩子固定种子，失败可复现。
 3. **分区**：`(hash >> 32) * final_concurrency >> 32`（乘移代替取模；Go 是 `murmur3 % n`，分区函数不同不影响结果，只影响哪个 final worker 拿到哪个组）。
 4. **查找或插入**：`index.find_or_find_insert_slot(hash, |&g| hashes[g] == hash && key(g) == key, |&g| hashes[g])`。比较先比完整哈希再比字节，**相等只由键字节决定**，不由哈希决定。新组：键追加进 arena，`hashes` / `KeyLoc` 各追加一项，`results` 追加 F 个 `alloc_partial_result()`。得到每行的 `gid`。
 5. **更新**：逐行逐函数 `update_partial_result(rows = [row], &mut results[gid * F + j])`，与 L1 的调用序列相同（每行一次，顺序相同）。
@@ -177,13 +179,13 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 
 ### 4.4 内核选择与对照模式
 
-- **开关**：tidb-rs 启动参数 `--hashagg-kernel=l1|n6|compare`（环境变量 `TIDB_RS_HASHAGG_KERNEL`，与 `--new-stack` / `TIDB_RS_NEW_STACK` 的做法相同）。**不加系统变量**（理由同 N12 §8 第 2 点：`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量）。在每条语句构造 `HashAggExec` 时读取。默认值：第 2 步合入时为 `l1`；第 3 步验收通过、负责人确认后改为 `n6`。
+- **开关**：tidb-rs 启动参数 `--hashagg-kernel=l1|n6|compare|compare-strict`（环境变量 `TIDB_RS_HASHAGG_KERNEL`，与 `--new-stack` / `TIDB_RS_NEW_STACK` 的做法相同）。**不加系统变量**（理由同 N12 §8 第 2 点：`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量）。在每条语句构造 `HashAggExec` 时读取。默认值：第 2 步合入时为 `l1`；第 3 步验收通过、负责人确认后改为 `n6`。
 - **对照模式 `compare`**（诊断用，不作为默认值）：L1 内核照常执行并产出结果；N6 内核在同一批键上只做分组（步骤 1–4，不调用聚合函数，所以不会重复产生 warning）。每批检查：
   1. 每一行在两个内核里"是不是新组"的判断相同。
   2. N6 存的键字节等于这一行的键。
-  3. 每个 worker 的组数相同。
+  3. 每个 **partial** worker 的组数（对它的所有分区求和）相同。final worker 的组数不比较，因为两个内核的分区函数不同，同一个组会落到不同的 final worker。
 
-  由归纳可知，这三条成立时两个内核把行划分成完全相同的组。分区函数不同不影响这个检查，因为"是不是新组"只取决于这个 worker 以前是否见过这个键。语句结束时，再比较两边所有 final worker 的组数之和。不一致时记一条 `error` 日志（键的十六进制、行号、批号）。CI 和 A/B 下让语句失败并返回内部错误；生产二进制下只记日志，仍用 L1 的结果。
+  由归纳可知，这三条成立时两个内核把行划分成完全相同的组。分区函数不同不影响这个检查，因为"是不是新组"只取决于这个 worker 以前是否见过这个键。语句结束时，再比较两边所有 final worker 的组数之和。不一致时记一条 `error` 日志（键的十六进制、行号、批号、本语句的哈希种子，见 §4.3 第 2 步）。开关有两个对照值：`compare` 只记日志，仍用 L1 的结果（生产二进制可用）；`compare-strict` 在第一次不一致时让语句失败，返回内部错误（CI、tools/ab、weekly 构建用这个值）。
 - **完整的双执行比对**（两个内核都调用聚合函数，比较最终输出）只在测试里做（§6.1），因为 warning 和副作用要隔离。
 
 ### 4.5 不变的契约
@@ -212,17 +214,17 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 
 | # | 项 | 方法 | 目标 |
 |---|---|---|---|
-| C1 | govec | `govec_aggexec_test.rs` 的 `hash_agg_unparallel` / `hash_agg_parallel` / `build` 在 `l1`、`n6`、`compare` 三种内核下各跑一遍（测试参数化，CI 三个都跑） | 全过 |
+| C1 | govec | `govec_aggexec_test.rs` 的 `hash_agg_unparallel` / `hash_agg_parallel` / `build` 在 `l1`、`n6`、`compare-strict` 三种内核下各跑一遍（测试参数化，CI 三个都跑） | 全过 |
 | C2 | 双执行比对 | 性质测试（`proptest`）：随机 schema（INT / 无符号 / REAL 含 ±0 和 NaN 的编码 / DECIMAL 不同精度 / DATETIME 与 TIMESTAMP 跨时区 / DURATION / JSON / ENUM / SET / 字符串在 `utf8mb4_bin`、`utf8mb4_general_ci`、`utf8mb4_unicode_ci`、`utf8mb4_0900_ai_ci` 和 PAD SPACE 下大小写和尾部空格不同）、随机 NULL 比例、随机组数（1 … 10⁶）、随机批大小和并发度（1 … 8）；同一输入跑 L1 和 N6，比较最终输出（单线程逐行，并行按多重集）和 `SHOW WARNINGS` | 0 不一致，≥ 10⁴ 个用例 |
 | C3 | 键编码 | 性质测试：`KeyBatch` 第 i 行的字节 == L1 `hash_group_key` 第 i 个键 | 逐字节相等 |
-| C4 | 对照模式 | `compare` 下跑：`crates/executor` 全部测试、integrationtest 普查中走新栈的聚合语句、tools/ab 的 TPC-H / sysbench `distinct_range` / TPCC 读负载、§6.3 的 SQL 基准 | 0 次对照失败 |
+| C4 | 对照模式 | `compare-strict` 下跑：`crates/executor` 全部测试、integrationtest 普查中走新栈的聚合语句、tools/ab 的 TPC-H / sysbench `distinct_range` / TPCC 读负载、§6.3 的 SQL 基准 | 0 次对照失败 |
 | C5 | 边界 | 单元测试：无 group by 且无输入（输出一行默认值）；只有一组；所有键都是 NULL；空字符串和 NULL 不同组；超过 64 KiB 的键；`final_concurrency` = 1；第一个输入直接成为目标表；输出中途 `chk.is_full()` 后继续 | 与 L1 相同 |
 
 ### 6.2 行为
 
 | # | 项 | 方法 | 目标 |
 |---|---|---|---|
-| B1 | 超限 | `tidb_mem_quota_query` 设为 1 MiB，落盘打开 / 关闭 × 单线程 / 并行 × 两种内核 | 错误码、文案、是否触发落盘动作与 L1 相同 |
+| B1 | 超限 | `tidb_mem_quota_query` 设为 1 MiB，落盘打开 / 关闭 × 单线程 / 并行（含并发 5/5）× 两种内核；第 0b 步合入时先对 L1 跑一遍（每个 worker 一个账户前后对比） | 错误码、文案、是否触发落盘动作与 L1 相同；触发时 tracker 的字节数与真实总量之差不超过 §4.1 第 2 项的界 |
 | B2 | 记账归零 | 语句结束（正常、出错、KILL、客户端断开）后 tracker 的字节数 | 0（与 L1 相同的测试套件） |
 | B3 | KILL | 1,000 万组的输出和合并中途 `KILL QUERY` | 100 ms 内返回 1317，所有任务退出 |
 | B4 | 并发度 | partial / final 并发度取 1/1、1/5、5/1、5/5、15/15 | 结果相同；1/1 走单线程路径 |
@@ -234,7 +236,7 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 | # | 基准 | 方法 | 目标 |
 |---|---|---|---|
 | P1 | 算子级 | `crates/executor/benches/hashagg.rs`（criterion）：照 Go `executor/benchmark_test.go` 的 `BenchmarkAggGroupByNDV` / `BenchmarkHashAggRows` 的数据形状（mock 数据源，`SUM` + `FIRST_ROW`，INT 键）加一个字符串键的变体；行数 10⁶，NDV 10、10³、10⁵、10⁶；并发度 1 和 5。同一台机器上跑一次 Go 的同名基准作参考 | NDV ≥ 10⁵：N6 的 CPU 时间 ≤ L1 的 0.7 倍，分组表的峰值 tracker 字节 ≤ L1 的 0.6 倍；NDV ≤ 10³：CPU ≤ L1 的 1.05 倍（不变慢） |
-| P2 | SQL 级 | §3 的 A1、A2、A4、A5、A6（TPC-H SF1，strict），再加 sysbench `oltp_read_only` 的 `distinct_range`（延迟敏感的小查询） | 进程 CPU：A1、A2 ≤ Go 的 0.9 倍且 ≤ L1 的 0.85 倍；其余 ≤ L1 的 1.05 倍。墙钟 ≤ Go 的 1.0 倍。每条语句的峰值 RSS 增量：A1、A2 ≤ L1 的 0.6 倍 |
+| P2 | SQL 级 | §3 的 A1、A2、A4、A5、A6（TPC-H SF1，strict），再加 sysbench `oltp_read_only` 的 `distinct_range`（延迟敏感的小查询）。同时报告算子级份额：Go 一侧取 `EXPLAIN ANALYZE` 中 root `HashAgg` 的 partial + final `tot_exec`（§3.2），tidb-rs 一侧取 `HashAggRuntimeStats` 的同名字段（strict 支持 `EXPLAIN ANALYZE` 之前用微基准 P1 的同形数据代替） | 进程 CPU：A1、A2 ≤ Go 的 0.9 倍且 ≤ L1 的 0.85 倍；其余 ≤ L1 的 1.05 倍。墙钟 ≤ Go 的 1.0 倍。每条语句的峰值 RSS 增量：A1、A2 ≤ L1 的 0.6 倍。进程 CPU 包含 N6 不涉及的 coprocessor 解码和 Projection；没达标时用算子级份额判断差距是否在 HashAgg 里 |
 | P3 | join 形状（VS-Join 可用后补测） | TPC-H Q13、Q17、Q18 全语句 | 与 P2 同样的目标；不阻塞第 3 步 |
 
 结论写进 `specs/exceptions/N6-hashagg/report.md`，标明提交、数据、机器、每项的中位数和置信区间。**P1 或 P2 的 CPU 目标达不到时，不切换默认内核**：N6 内核保留在 `n6` 开关后面，报告写明原因，由负责人决定继续优化（§10 的扩展）还是撤回（删除 N6 内核，保留第 1 步的拆分）。
@@ -248,10 +250,10 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 | 步 | PR | 内容 | 合入条件 | 在制品 |
 |---|---|---|---|---|
 | 0a | issue + PR | `CheckpointStride` 每 N 次检查一次 KILL（§4.1 第 1 项） | N3 相关调用点评审；B3 类的取消测试 | 不占（N3 胶水） |
-| 0b | issue + PR | `TrackedAlloc` 每个 worker 一个账户（§4.1 第 2 项） | A1 记账测试；B2 | 不占（A1 细节） |
+| 0b | issue + PR | `TrackedAlloc` 每个 worker 一个账户（§4.1 第 2 项） | A1 记账测试；B1（1 MiB、并发 5/5）；B2 | 不占（A1 细节） |
 | 1 | PR | Rule 14 拆分：`aggregate/core/`、`GroupTable` trait、`L1GroupTable`、三个 `Core`，以及微基准 `benches/hashagg.rs` 和 SQL 基准脚本 `tools/bench/hashagg/`（也用来测第 0 步的基线） | §4.2 的验收 | 占 N6 的名额（从这一步开始） |
 | 2 | PR | `FlatGroupTable`、`KeyBatch`、开关和对照模式、C1–C5 测试；默认仍是 `l1` | C1–C5、B1–B4 全过 | 同上 |
-| 3 | PR | `report.md`（§6.3）；达标时把默认值改为 `n6`，并在一个周期内让 weekly 构建以 `compare` 跑一遍 | 负责人确认报告 | 同上；合入后 N6 关闭，释放名额 |
+| 3 | PR | `report.md`（§6.3）；达标时把默认值改为 `n6`，并在一个周期内让 weekly 构建以 `compare-strict` 跑一遍 | 负责人确认报告 | 同上；合入后 N6 关闭，释放名额 |
 | 4 | 以后 | L1 内核的去留（§9 第 3 项） | — | — |
 
 - 每个 PR 正文的 "PoC replaced:" 写 none（HashAgg 不在 PoC 里）。
@@ -266,16 +268,21 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 | 第二份 `HashGroupKey` 翻译与 L1 漂移（上游同步只改了一份） | 分组语义不同 | `go-dup` 标注让同步工具同时列出两份；C3 每次 CI 都跑 |
 | `results` 连续存放后，输出过的组的 `Box` 释放了但 `Vec` 本身要到表结束才释放 | 输出阶段峰值略高于 L1 逐组释放 | 每个指针 16 字节，100 万组约 16 MB；可接受，P2 的峰值 RSS 目标包含这一项 |
 | 64 KiB 的 arena 页让小查询的内存变大 | 小组数时比 L1 多用内存 | 第一页按需从小容量增长（与 `Vec` 相同的倍增），到 64 KiB 后再分页 |
-| 对照模式的开销被误用到生产 | CPU 翻倍 | 默认不开；开时每条语句记一次 `info` 日志 |
+| 对照模式的开销被误用到生产 | 分组的 CPU 翻倍 | 默认不开；开时每条语句记一次 `info` 日志 |
 | 收益不足（profile 份额在 VM 上被放大，见 §3.3） | P1/P2 不达标 | 按 §6.3 的规则保留 L1；第 1 步的拆分本身仍有价值（Rule 14） |
 
-## 9. 需要负责人决定
+## 9. 决定
 
-1. **范围和两步法**：本 spec 的第 0–3 步，第 0 步不计入 N6 的在制品名额。
-2. **开关的形式**：启动参数 / 环境变量 `--hashagg-kernel`，不加系统变量；默认值在第 3 步报告确认后才改为 `n6`。
-3. **L1 内核的去留**：建议**保留到 C5**，作为对照模式的参照（weekly 构建定期以 `compare` 跑），也给 D12.6 HashJoin v1 是否复用 N6 的表留出对比基础；C5 删除 PoC 时一起删除。另一个选择是第 3 步一个周期后立即删除，好处是少维护一份代码。
-4. **验收目标**：§6.3 的数字（算子级 0.7× CPU / 0.6× 内存；SQL 级 ≤ 0.9× Go CPU）。
-5. **方法验证判据**：§6.4 是否作为 C5 "工程方法被验证"的一条判据。
+### 9.1 需要负责人决定
+
+1. **范围和步骤**：本 spec 的第 0–3 步；第 0 步（两处前置修正）不计入 N6 的在制品名额。
+2. **验收目标（即合入门槛）**：§6.3 的数字（算子级 CPU ≤ L1 的 0.7 倍、分组表内存 ≤ L1 的 0.6 倍；SQL 级进程 CPU ≤ Go 的 0.9 倍）。达不到就保留 L1 为默认内核。
+3. **方法验证判据**：§6.4（第 2 步在 `core/` 以外的改动 ≤ 50 行）是否作为 C5 "工程方法被验证"的一条判据。
+
+### 9.2 维护者已定（Lucky 提议，Maya 在 #716 评审中同意）
+
+1. **开关的形式**：启动参数 / 环境变量 `--hashagg-kernel=l1|n6|compare|compare-strict`，不加系统变量（`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量；同 N12 §8 第 2 点）。默认值在第 3 步报告经负责人确认后才改为 `n6`。
+2. **L1 内核的去留**：保留到 C5，作为对照模式的参照（weekly 构建定期以 `compare-strict` 跑），也给 D12.6 HashJoin v1 是否复用 N6 的表留出对比基础；C5 删除 PoC 时一起删除。
 
 ## 10. 以后的扩展（不在本 spec 的实现范围内）
 
@@ -289,7 +296,7 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 
 ## 11. 替换的 Go 范围
 
-第 2 步之后，以下 Go 函数在 tidb-rs 中有两份实现：L1 内核保留原来的 `// go:` 标注；N6 内核标 `// go-exception: EXC-N6 <符号>`（本 spec 确认后，`check_provenance` 才认这个引用）。tracker 中这些函数标为"例外 N6"，L1 的移植状态不变。
+第 2 步之后，以下 Go 函数在 tidb-rs 中有两份实现：L1 内核保留原来的 `// go:` 标注；N6 内核标 `// go-exception: EXC-N6 <符号>`。`go-exception` 引用的例外 spec 必须是"已确认"（`docs/porting/provenance.md` 第 4 条），所以第 2 步 PR 同时更新识别这个标注的检查（`scripts/` 中检查标注的脚本和 tracker 的 `rs_provenance` 抽取），让 `EXC-N6` 指向本 spec，CI 才会接受。tracker 中这些函数标为"例外 N6"，L1 的移植状态不变。
 
 | Go 位置 | N6 的改写 |
 |---|---|
