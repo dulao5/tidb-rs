@@ -661,6 +661,9 @@ impl HashAggExec {
         let mut worker_stats = Vec::new();
 
         for (i, input_rx) in partial_input_rxs.into_iter().enumerate() {
+            // Each worker allocates through its own account of the operator's tracker, and
+            // flushes it before its checkpoints (N6 step 0b).
+            let alloc = alloc.new_account();
             let mut partial_results_map = Vec::with_capacity(final_concurrency);
             for _ in 0..final_concurrency {
                 partial_results_map.push(new_agg_partial_result_mapper_in(
@@ -763,6 +766,8 @@ impl HashAggExec {
         let mut worker_stats = Vec::new();
 
         for input_rx in partial_output_rxs {
+            // Its own account, like the partial workers' (N6 step 0b).
+            let alloc = alloc.new_account();
             let mut base_worker = new_base_hash_agg_worker(
                 finish_rx.clone(),
                 self.final_agg_funcs.clone(),

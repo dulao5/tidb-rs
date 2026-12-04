@@ -1,0 +1,45 @@
+-- tpch-q12
+select
+	l_shipmode,
+	sum(case
+		when o_orderpriority = '1-URGENT'
+			or o_orderpriority = '2-HIGH'
+			then 1
+		else 0
+	end) as high_line_count,
+	sum(case
+		when o_orderpriority <> '1-URGENT'
+			and o_orderpriority <> '2-HIGH'
+			then 1
+		else 0
+	end) as low_line_count
+from
+	orders,
+	lineitem
+where
+	o_orderkey = l_orderkey
+	and l_shipmode in ('RAIL', 'FOB')
+	and l_commitdate < l_receiptdate
+	and l_shipdate < l_commitdate
+	and l_receiptdate >= '1997-01-01'
+	and l_receiptdate < date_add('1997-01-01', interval '1' year)
+group by
+	l_shipmode
+order by
+	l_shipmode;
+
++------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| id                                 | estRows    | task      | access object  | operator info                                                                                                                                                                                                                                                                                                              |
++------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Sort                               | 1.00       | root      |                | tpch.lineitem.l_shipmode                                                                                                                                                                                                                                                                                                   |
+| └─Projection                       | 1.00       | root      |                | tpch.lineitem.l_shipmode, Column#26, Column#27                                                                                                                                                                                                                                                                             |
+|   └─HashAgg                        | 1.00       | root      |                | group by:Column#30, funcs:sum(Column#28)->Column#26, funcs:sum(Column#29)->Column#27, funcs:firstrow(Column#30)->tpch.lineitem.l_shipmode                                                                                                                                                                                  |
+|     └─Projection                   | 209343.33  | root      |                | cast(case(or(eq(tpch.orders.o_orderpriority, 1-URGENT), eq(tpch.orders.o_orderpriority, 2-HIGH)), 1, 0), decimal(20,0) BINARY)->Column#28, cast(case(and(ne(tpch.orders.o_orderpriority, 1-URGENT), ne(tpch.orders.o_orderpriority, 2-HIGH)), 1, 0), decimal(20,0) BINARY)->Column#29, tpch.lineitem.l_shipmode->Column#30 |
+|       └─Projection                 | 209343.33  | root      |                | tpch.orders.o_orderpriority, tpch.lineitem.l_shipmode                                                                                                                                                                                                                                                                      |
+|         └─MergeJoin                | 209343.33  | root      |                | inner join, left key:tpch.lineitem.l_orderkey, right key:tpch.orders.o_orderkey                                                                                                                                                                                                                                            |
+|           ├─TableReader(Build)     | 1500000.00 | root      |                | data:TableFullScan                                                                                                                                                                                                                                                                                                         |
+|           │ └─TableFullScan        | 1500000.00 | cop[tikv] | table:orders   | keep order:true                                                                                                                                                                                                                                                                                                            |
+|           └─TableReader(Probe)     | 207614.99  | root      |                | data:Selection                                                                                                                                                                                                                                                                                                             |
+|             └─Selection            | 207614.99  | cop[tikv] |                | ge(tpch.lineitem.l_receiptdate, 1997-01-01 00:00:00.000000), in(tpch.lineitem.l_shipmode, "RAIL", "FOB"), lt(tpch.lineitem.l_commitdate, tpch.lineitem.l_receiptdate), lt(tpch.lineitem.l_receiptdate, 1998-01-01 00:00:00.000000), lt(tpch.lineitem.l_shipdate, tpch.lineitem.l_commitdate)                               |
+|               └─TableFullScan      | 6001215.00 | cop[tikv] | table:lineitem | keep order:true                                                                                                                                                                                                                                                                                                            |
++------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

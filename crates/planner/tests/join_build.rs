@@ -665,7 +665,7 @@ fn join_trait_methods_are_explicit() {
             let prune = with_detached(ctx, id, |n, ctx| {
                 n.prune_columns(ctx, id, Vec::new(), &opt).map(|_| ())
             });
-            assert_eq!(block(prune).as_deref(), Some("D09.7"));
+            assert_eq!(block(prune).as_deref(), Some("D09.3"));
             let topn = with_detached(ctx, id, |n, ctx| {
                 n.push_down_top_n(ctx, id, None, &opt).map(|_| ())
             });

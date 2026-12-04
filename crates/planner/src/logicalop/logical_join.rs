@@ -944,7 +944,7 @@ impl LogicalPlan for LogicalJoin {
     }
 
     /// PruneColumns implements the base.LogicalPlan.<2nd> interface.
-    // glue: stub of LogicalJoin.PruneColumns, blocked-by:D09.7 (column pruning of a join, with the join builder's part B)
+    // glue: stub of LogicalJoin.PruneColumns, blocked-by:D09.3 (column pruning of a join, ported with the join builder's part B)
     fn prune_columns(
         &mut self,
         _ctx: &mut PlanCtx<'_>,
@@ -953,7 +953,7 @@ impl LogicalPlan for LogicalJoin {
         _opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
         Err(blocked(
-            "D09.7",
+            "D09.3",
             "LogicalJoin.PruneColumns (comes with the join builder's part B)",
         ))
     }

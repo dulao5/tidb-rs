@@ -309,8 +309,15 @@ pub async fn checkpoint<H: CheckpointHook + ?Sized>(hook: &H) -> Result<(), H::E
     Ok(())
 }
 
-/// A checkpoint for per-row inner loops (hash build, sort, merge; mapping rule M-KILL): the
-/// hook still runs on every call, the clock is read every `n` calls. Owned by the loop.
+/// A checkpoint for per-row inner loops (hash build, sort, merge, aggregation; mapping rule
+/// M-KILL): on the first call and then every `n` calls it runs the hook and reads the clock;
+/// the other calls only count. Owned by the loop. Checking on the first call means a loop
+/// that starts after a kill stops at once, however few rows it has.
+///
+/// The hook is on the stride too because it is not free: `ExecCtx`'s hook reads the clock in
+/// `SqlKiller::handle_signal`, which per row cost ~13% of a 1.5M-group HashAgg (N6 spec §3).
+/// Go checks once per chunk, so a kill or quota error is seen at most `n - 1` rows later than
+/// on a per-row check, still far finer than Go.
 ///
 /// ```ignore
 /// let mut cp = CheckpointStride::new(64);
@@ -324,9 +331,11 @@ pub struct CheckpointStride {
 impl CheckpointStride {
     // glue: N3 3.1 第 5 条 (per-row loops)
     pub fn new(every: u32) -> CheckpointStride {
+        let every = every.max(1);
+        // The first call is a boundary.
         CheckpointStride {
-            every: every.max(1),
-            calls: 0,
+            every,
+            calls: every - 1,
         }
     }
 
@@ -335,10 +344,10 @@ impl CheckpointStride {
         &mut self,
         hook: &H,
     ) -> Result<(), H::Error> {
-        hook.check()?;
         self.calls += 1;
         if self.calls >= self.every {
             self.calls = 0;
+            hook.check()?;
             if poll_ran_longer_than_quantum() {
                 tokio::task::yield_now().await;
             }
