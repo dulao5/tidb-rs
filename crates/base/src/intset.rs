@@ -324,7 +324,7 @@ impl FastIntSet {
     /// CopyFrom clear the receiver to be a copy of the param.
     ///
     /// As in Go, copying a set without a large part into a set with one keeps the (cleared)
-    /// large part, so `len()` and `for_each` then see no element (Go behaviour, kept).
+    /// large part, so `len()` and `for_each` then see no element (Go behaviour, kept: #717).
     // go: FastIntSet.CopyFrom L1
     pub fn copy_from(&mut self, target: &FastIntSet) {
         self.small = target.small;
