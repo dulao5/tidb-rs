@@ -1,0 +1,37 @@
+[package]
+name = "tidb-expr-pushdown-oracle"
+version = "0.0.0"
+description = "Test-only crate: the coprocessor evaluation oracle of tidb-expr-pushdown (local evaluation vs TiKV's evaluator for push-down expressions), and the regression tests of the vendored TiKV fork's panic fixes"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Tests only: the library is empty, and every dependency is a dev-dependency (layers.toml
+# [test_only]; scripts/check_layers.py fails on a normal or build dependency here, and on any
+# crate that depends on this one).
+[dependencies]
+
+[dev-dependencies]
+# The coprocessor evaluation oracle (tests/copr_eval_oracle.rs): tidb-rs builds and evaluates
+# an expression locally, converts it to tipb as a push-down does, and TiKV's evaluator runs it.
+tidb-base = { workspace = true }
+tidb-types = { workspace = true }
+tidb-parser = { workspace = true }
+tidb-chunk = { workspace = true }
+tidb-codec = { workspace = true }
+tidb-kv = { workspace = true }
+tidb-sessionctx = { workspace = true }
+tidb-expression = { workspace = true }
+tidb-expr-pushdown = { workspace = true }
+tipb = { workspace = true }
+protobuf = { workspace = true }
+# The vendored TiKV crates (ADR 0007 point 3, test-only exception; layers.toml
+# [third_party.users]): TiKV's evaluator, and its datum / chunk codecs and collators.
+tidb_query_datatype = { workspace = true }
+tidb_query_expr = { workspace = true }
+# Decoding TiKV's chunk-format result with the ported chunk codec.
+bytes = { workspace = true }
+
+[lints]
+workspace = true

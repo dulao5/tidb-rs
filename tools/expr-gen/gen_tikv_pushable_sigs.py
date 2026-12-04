@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate the list of scalar function signatures Go TiDB v8.5.8 pushes down to TiKV
-(the denominator of the coprocessor evaluation oracle, crates/expr-pushdown/tests/copr_eval_oracle.rs).
+(the denominator of the coprocessor evaluation oracle, crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs).
 
     tools/expr-gen/gen_tikv_pushable_sigs.py <tidb-checkout>
 
@@ -13,7 +13,7 @@ Reads, from TiDB v8.5.8:
   pkg/expression/builtin_*.go        the pb codes (`tipb.ScalarFuncSig_X`) each function class's
                                      methods set (getFunction and its helpers);
 
-and writes crates/expr-pushdown/tests/data/tikv_pushable_sigs.tsv: one row per (function name,
+and writes crates/expr-pushdown-oracle/tests/data/tikv_pushable_sigs.tsv: one row per (function name,
 pb code) Go may push to TiKV. CAST is not in `funcs`: its rows are the pb codes of the
 `castAs*FunctionClass` classes. The name-level conditions of `scalarExprSupportedByTiKV` are
 applied where they depend only on the pb code (ROUND, RAND); CONV and the REGEXP functions keep
@@ -31,7 +31,7 @@ import sys
 tidb = sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.join(here, "..", "..")
-out = os.path.join(root, "crates", "expr-pushdown", "tests", "data", "tikv_pushable_sigs.tsv")
+out = os.path.join(root, "crates", "expr-pushdown-oracle", "tests", "data", "tikv_pushable_sigs.tsv")
 expr_dir = os.path.join(tidb, "pkg", "expression")
 
 

@@ -29,6 +29,8 @@ members = [
   "crates/expression",
   "crates/expression/macros",
   "crates/expr-pushdown",
+  # Test-only: the coprocessor evaluation oracle of crates/expr-pushdown (layers.toml [test_only]).
+  "crates/expr-pushdown-oracle",
   "crates/execdetails",
   "crates/infoschema",
   "crates/statistics",

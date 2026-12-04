@@ -128,7 +128,7 @@ pub struct BuiltinFunc {
 1. 求值循环和构建器都以 `VectorValue`/`LazyBatchColumnVec`、TiKV `EvalContext`、`tipb::Expr` 为输入；N5a 若选 Go Chunk，这些代码没有一行能原样用。
 2. 宏缺三样 Go 函数体需要的能力：惰性参数、访问参数类型与参数表达式、整列求值后按 warning 回退逐行。补齐等于重写 `rpn_function.rs` 的大部分。
 3. 宏和求值器总共约 3,100 行非测试代码，自写成本可控；不依赖它就不需要 L3 ADR，`third_party/tikv/tidb_query_expr` 可以在 PoC 的 `query-smoke` 冒烟测试移除后删掉（ADR 0007 第 3 条据此定稿）。
-   **已改变（项目负责人 zhigang-du，2026-11-28）**：生产代码仍不依赖 `tidb_query_expr`，但不再删除它。它作为**仅测试用依赖**（只出现在 `[dev-dependencies]`）保留，供协处理器求值对照测试（`crates/expr-pushdown/tests/copr_eval_oracle.rs`，#476）使用。理由：这是唯一自动检查"已修复 Go 缺陷的裁定（`docs/testing/rulings.toml`）在仍下推到 TiKV 的函数上是否与 TiKV 求值结果一致"的手段。`scripts/check_test_only_deps.py`（CI 运行）保证它进不了生产构建。
+   **已改变（项目负责人 zhigang-du，2026-11-28）**：生产代码仍不依赖 `tidb_query_expr`，但不再删除它。它作为**仅测试用依赖**（只出现在 `[dev-dependencies]`）保留，供协处理器求值对照测试（`crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs`，#476）使用。理由：这是唯一自动检查"已修复 Go 缺陷的裁定（`docs/testing/rulings.toml`）在仍下推到 TiKV 的函数上是否与 TiKV 求值结果一致"的手段。`scripts/check_test_only_deps.py`（CI 运行）保证它进不了生产构建。
 
 ### 3.7 上下文、错误与 warning
 

@@ -34,15 +34,6 @@ arc-swap = "1"
 # The govec vectors are committed as .jsonl.gz.
 flate2 = "1.0"
 serde_json = { workspace = true }
-# The coprocessor evaluation oracle (tests/copr_eval_oracle.rs): tidb-rs builds and evaluates
-# an expression locally, converts it to tipb as a push-down does, and TiKV's evaluator runs it.
-# tests/tikv_local_patches.rs pins the vendored TiKV fork's panic fixes. The vendored TiKV
-# crates are dev-dependencies only (layers.toml [third_party.users]; tidb_query_expr is checked
-# by scripts/check_test_only_deps.py).
-tidb_query_datatype = { workspace = true }
-tidb_query_expr = { workspace = true }
-# Decoding TiKV's chunk-format result with the ported chunk codec.
-bytes = { workspace = true }
 
 [lints]
 workspace = true
