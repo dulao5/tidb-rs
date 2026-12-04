@@ -711,9 +711,10 @@ pub fn err_read_only_txn() -> Error {
 }
 
 /// canReuseTxnWhenExplicitBegin returns whether we should reuse the txn when starting a
-/// transaction explicitly. (`TxnCtx.History` is the retry history of writes, always nil
-/// on a read-only node.)
-// go: canReuseTxnWhenExplicitBegin L2 (TxnCtx.History: write path, always nil)
+/// transaction explicitly. (`TxnCtx.History` is populated at the end of the first statement
+/// in a transaction via `finishStmt -> checkStmtLimit -> GetHistory`, equivalent to
+/// `txn_ctx.statement_count == 0` on the read-only node.)
+// go: canReuseTxnWhenExplicitBegin L2 (TxnCtx.History == nil mapped to statement_count == 0)
 pub(crate) fn can_reuse_txn_when_explicit_begin(sctx: &dyn SessionCtx) -> bool {
     let vars = sctx.get_session_vars();
     let txn_ctx = &vars.state.txn_ctx;
@@ -723,7 +724,8 @@ pub(crate) fn can_reuse_txn_when_explicit_begin(sctx: &dyn SessionCtx) -> bool {
     // transaction, we should always create a new transaction. If the variable
     // `tidb_snapshot` is set, we should always create a new transaction because the current
     // txn may be initialized with snapshot ts.
-    !txn_ctx.is_staleness
+    txn_ctx.statement_count == 0
+        && !txn_ctx.is_staleness
         && vars.snapshot_ts == 0
         && sctx
             .external_read_ts()

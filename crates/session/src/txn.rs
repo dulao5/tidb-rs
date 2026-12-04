@@ -36,9 +36,17 @@ pub enum TxnRunningState {
     TxnRollingBack,
 }
 
-/// The fields of `txninfo.TxnInfo` that `LazyTxn` maintains (the rest, the session's user,
-/// host and the related tables, are filled by the `information_schema.tidb_trx` reader, D05.4
-/// part 2).
+/// `txninfo.ProcessInfo` subset attached by [`crate::session::Session::txn_info`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TxnProcessInfo {
+    pub connection_id: u64,
+    pub username: String,
+    pub current_db: String,
+    pub related_table_ids: std::collections::HashSet<i64>,
+}
+
+/// The fields of `txninfo.TxnInfo` that `LazyTxn` maintains, plus optional `ProcessInfo`
+/// attached by [`crate::session::Session::txn_info`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TxnInfo {
     pub start_ts: u64,
@@ -54,6 +62,8 @@ pub struct TxnInfo {
     pub block_start_time: Option<Instant>,
     /// How many entries are in MemDB
     pub entries_count: u64,
+    /// Snapshot of process & MDL table info populated by `Session::txn_info`.
+    pub process_info: Option<TxnProcessInfo>,
 }
 
 /// `txnFuture`: a start ts being fetched, and what to begin the transaction with.
@@ -211,6 +221,7 @@ impl LazyTxn {
             current_sql_digest,
             all_sql_digests,
             block_start_time: None,
+            process_info: None,
         };
     }
 

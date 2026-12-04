@@ -4295,11 +4295,8 @@ mod tests {
         let poc2 = StubPoc::new();
         let router2 = Router::new(NewStackMode::Fallback, Box::new(ns_poc), &poc2.values());
         let mut ctx2 = TestDualStackCtx::new(router2, poc2);
-        // Force Route::Poc directly (autocommit=0 keeps statements on PoC without reparsing).
-        ctx2.as_tidb_session_mut()
-            .unwrap()
-            .vars_mut()
-            .set_status_flag(mysql::ServerStatusAutocommit, false);
+        // Force Route::Poc directly (tidb_snapshot keeps statements on PoC without reparsing).
+        ctx2.as_tidb_session_mut().unwrap().vars_mut().snapshot_ts = 1;
 
         let sql_multi = "SELECT 1; SELECT 1=1";
         let (stmts, _) = ctx2.parse(sql_multi).unwrap();

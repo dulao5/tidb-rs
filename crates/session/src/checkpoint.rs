@@ -90,6 +90,15 @@ impl Session {
             && self.running.is_none()
     }
 
+    /// Whether an unclosed streaming result set is still active (`self.running.is_some()`).
+    /// Unlike [`Self::is_idle`], an active new-stack transaction (`vars.in_txn()`) allows
+    /// subsequent `COM_QUERY` / `COM_STMT_PREPARE` / `COM_STMT_EXECUTE` statements as long
+    /// as no prior streaming result set remains open.
+    // glue: VS2-09 active-transaction readiness check
+    pub fn has_running_stmt(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Puts the session back to `cp`.
     // glue: VS1-02
     pub fn restore(&mut self, cp: StmtCheckpoint) -> Result<(), tidb_base::Error> {

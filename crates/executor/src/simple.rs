@@ -3,19 +3,26 @@
 //! Utility / administrative simple executors (`ADMIN FLUSH ... PLAN_CACHE`, `KILL`).
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use tidb_base::blocked::blocked;
 use tidb_base::{Error, config, errors};
 use tidb_chunk::chunk::Chunk;
-use tidb_planner::core::common_plans::{SimpleKillStmt, SimpleStmt};
+use tidb_expression::errors::ErrFunctionsNoopImpl;
+use tidb_planner::core::common_plans::{
+    SimpleBeginStmt, SimpleKillStmt, SimpleRollbackStmt, SimpleStmt,
+};
 use tidb_sessionctx::context::InstancePlanCache;
 use tidb_sessionctx::globalconn::parse_conn_id;
 use tidb_sessionctx::session_mgr::SessionManager;
 use tidb_sessionctx::sessionstates::SessionStates;
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::session::SessionVars;
+use tidb_sessionctx::variable::varsutil::{OffInt, OnInt};
 
 use crate::exec::ExecCtx;
+use crate::glue::SessionContext;
 use crate::internal::exec::executor::{BaseExecutor, BaseExecutorV2, Executor};
 
 /// `ast.StatementScope` of `ADMIN FLUSH <scope> PLAN_CACHE`.
@@ -176,10 +183,12 @@ pub async fn execute_kill_stmt(
     Ok(())
 }
 
-/// `SimpleExec` executes non-relational utility statements (`KILL`, etc.).
+/// `SimpleExec` executes non-relational utility and transaction statements (`KILL`, `BEGIN`,
+/// `COMMIT`, `ROLLBACK`, etc.).
 pub struct SimpleExec {
     pub(crate) base: BaseExecutor,
     pub(crate) stmt: SimpleStmt,
+    pub(crate) stale_txn_start_ts: u64,
     pub(crate) is_from_remote: bool,
     pub(crate) done: bool,
     pub(crate) session_mgr: Option<Arc<dyn SessionManager>>,
@@ -193,6 +202,7 @@ impl SimpleExec {
     pub fn new(
         base: BaseExecutor,
         stmt: SimpleStmt,
+        stale_txn_start_ts: u64,
         is_from_remote: bool,
         session_mgr: Option<Arc<dyn SessionManager>>,
         connection_id: u64,
@@ -201,12 +211,156 @@ impl SimpleExec {
         SimpleExec {
             base,
             stmt,
+            stale_txn_start_ts,
             is_from_remote,
             done: false,
             session_mgr,
             connection_id,
             source_addr,
         }
+    }
+
+    /// `SimpleExec.autoNewTxn` (`pkg/executor/simple.go:3040`): none of `KILL`, `BEGIN`,
+    /// `COMMIT`, `ROLLBACK` triggers an implicit auto-new-txn commit here.
+    // glue: SimpleExec.autoNewTxn subset for KILL/BEGIN/COMMIT/ROLLBACK
+    pub fn auto_new_txn(&self) -> bool {
+        match &self.stmt {
+            SimpleStmt::Kill(_)
+            | SimpleStmt::SetSessionStates(_)
+            | SimpleStmt::Begin(_)
+            | SimpleStmt::Commit(_)
+            | SimpleStmt::Rollback(_) => false,
+        }
+    }
+
+    /// `SimpleExec.Next`: runs the simple statement on the first call with session context,
+    /// then returns empty.
+    // go: SimpleExec.Next L2 (supports KILL, BEGIN, COMMIT, ROLLBACK; remaining SimpleExec arms handled on their paths)
+    pub async fn next_with_sctx(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        _ctx: &ExecCtx,
+        req: &mut Chunk,
+    ) -> Result<(), Error> {
+        req.reset();
+        if self.done {
+            return Ok(());
+        }
+        let _ = self.auto_new_txn();
+        let res = match self.stmt.clone() {
+            SimpleStmt::Kill(kill_stmt) => {
+                let stmt_ctx = self.base.ctx().map(Arc::as_ref);
+                execute_kill_stmt(
+                    stmt_ctx,
+                    self.connection_id,
+                    self.session_mgr.as_deref(),
+                    self.is_from_remote,
+                    &self.source_addr,
+                    &kill_stmt,
+                )
+                .await
+            }
+            SimpleStmt::SetSessionStates(_json_text) => Err(
+                tidb_base::dbterror::ErrNotSupportedYet.gen_with_stack_by_args(
+                    tidb_base::go_args!["SET SESSION_STATES outside TiDBContext"],
+                ),
+            ),
+            SimpleStmt::Begin(begin_stmt) => self.execute_begin(sctx, &begin_stmt).await,
+            SimpleStmt::Commit(_) => {
+                self.execute_commit(sctx);
+                Ok(())
+            }
+            SimpleStmt::Rollback(rollback_stmt) => self.execute_rollback(sctx, &rollback_stmt),
+        };
+        self.done = true;
+        res
+    }
+
+    /// `SimpleExec.executeBegin` (`pkg/executor/simple.go:618`).
+    // go: SimpleExec.executeBegin L1
+    async fn execute_begin(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        s: &SimpleBeginStmt,
+    ) -> Result<(), Error> {
+        if s.read_only {
+            let noop_funcs_mode = sctx.get_session_vars().noop_funcs_mode;
+            if !s.has_as_of && noop_funcs_mode != OnInt {
+                let err = ErrFunctionsNoopImpl.fast_gen_by_args(vec!["READ ONLY".into()]);
+                if noop_funcs_mode == OffInt {
+                    return Err(err);
+                }
+                sctx.get_session_vars().stmt_ctx().append_warning(err);
+            }
+            if s.has_as_of
+                && sctx
+                    .get_session_vars()
+                    .state
+                    .txn_read_ts
+                    .as_ref()
+                    .is_some_and(|t| t.peak_txn_read_ts() > 0)
+            {
+                return Err(errors::new(
+                    "start transaction read only as of is forbidden after set transaction read only as of",
+                ));
+            }
+        }
+        if s.has_as_of {
+            // START TRANSACTION [READ ONLY] AS OF stale read (D05.4).
+            return Err(blocked("D05.4", "START TRANSACTION ... AS OF"));
+        }
+
+        sctx.enter_new_txn_with_begin_stmt(
+            s.mode.to_owned(),
+            s.causal_consistency_only,
+            self.stale_txn_start_ts,
+        )
+        .await
+    }
+
+    /// `SimpleExec.executeCommit` (`pkg/executor/simple.go:778`).
+    // go: SimpleExec.executeCommit L1
+    fn execute_commit(&self, sctx: &mut dyn SessionContext) {
+        sctx.get_session_vars_mut().set_in_txn(false);
+    }
+
+    /// `SimpleExec.executeRollback` (`pkg/executor/simple.go:782`).
+    // go: SimpleExec.executeRollback L2 (ROLLBACK TO SAVEPOINT is write fence blocked-by:X; ClearDelta is a no-op on read-only node)
+    fn execute_rollback(
+        &self,
+        sctx: &mut dyn SessionContext,
+        s: &SimpleRollbackStmt,
+    ) -> Result<(), Error> {
+        let conn_id = sctx.get_session_vars().connection_id;
+        tidb_base::log_debug!("execute rollback statement", "conn" => conn_id);
+        if !s.savepoint_name.is_empty() {
+            // ROLLBACK TO SAVEPOINT is on the write fence (X).
+            return Err(blocked("X", "ROLLBACK TO SAVEPOINT"));
+        }
+
+        let (txn_valid, is_internal) = sctx.txn_valid_and_internal();
+        let (create_time, is_pessimistic) = {
+            let vars = sctx.get_session_vars_mut();
+            vars.set_in_txn(false);
+            (
+                vars.state.txn_ctx.create_time,
+                vars.state.txn_ctx.is_pessimistic,
+            )
+        };
+        if txn_valid {
+            let duration = create_time
+                .and_then(|ct| SystemTime::now().duration_since(ct).ok())
+                .unwrap_or(Duration::ZERO);
+            tidb_metrics::transaction_ended_scoped(
+                duration,
+                is_pessimistic,
+                tidb_metrics::TxnEnd::Rollback,
+                is_internal,
+            );
+            // TxnCtx.ClearDelta() is a no-op on the read-only node (no table deltas).
+            return sctx.rollback_active_txn();
+        }
+        Ok(())
     }
 }
 
@@ -222,8 +376,14 @@ impl Executor for SimpleExec {
         &mut self.base.base
     }
 
-    /// `SimpleExec.Next`: runs the simple statement on the first call, then returns empty.
-    // go: SimpleExec.Next L2 (supports KILL; remaining SimpleExec arms handled on their paths)
+    // glue: M-IFACE (type assertion to *SimpleExec)
+    fn as_simple_mut(&mut self) -> Option<&mut SimpleExec> {
+        Some(self)
+    }
+
+    /// Fallback `Executor::next` for session-less `KILL` invocations; `ExecStmt::handle_no_delay_executor`
+    /// invokes [`SimpleExec::next_with_sctx`] directly with `&mut dyn SessionContext`.
+    // glue: Executor::next fallback for session-less SimpleExec
     async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         req.reset();
         if self.done {
@@ -247,6 +407,9 @@ impl Executor for SimpleExec {
                 tidb_base::dbterror::ErrNotSupportedYet.gen_with_stack_by_args(
                     tidb_base::go_args!["SET SESSION_STATES outside TiDBContext"],
                 ),
+            ),
+            SimpleStmt::Begin(_) | SimpleStmt::Commit(_) | SimpleStmt::Rollback(_) => Err(
+                errors::new("SimpleExec transaction statement requires SessionContext"),
             ),
         }
     }

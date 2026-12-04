@@ -186,7 +186,7 @@ pub struct SessionPlanCache {
 
 impl SessionPlanCache {
     /// `Delete(key)`: there is no plan to delete; the key is recorded.
-    // glue: stub of LRUPlanCache.Delete, blocked-by:D13.1 (the cache is the plan-cache exception A3: it holds no plans)
+    // glue: stub of pkg/planner/core/plan_cache_lru.go LRUPlanCache.Delete, blocked-by:D13.1 (the cache is the plan-cache exception A3: it holds no plans)
     pub fn delete(&mut self, key: &str) {
         self.deleted_keys.push(key.to_owned());
     }
@@ -816,13 +816,20 @@ impl SessCtx {
     /// `doCommitWithRetry` without the manager's `OnTxnEnd` (the caller runs it). A
     /// read-only commit does not fail, so nothing is retried (`CouldRetry` is always false,
     /// D05.4 spec §4).
-    // go: session.doCommitWithRetry L2 (no retry and no commit metrics: read-only; OnTxnEnd is the caller's)
+    // go: session.doCommitWithRetry L2 (no retry: read-only; OnTxnEnd is the caller's)
     async fn do_commit_with_retry(&mut self) -> Result<(), Error> {
         let r = if !self.txn.valid() {
             // If the transaction is invalid, maybe it has already been rolled back by the
             // client.
             Ok(())
         } else {
+            let is_pessimistic = self.vars.state.txn_ctx.is_pessimistic;
+            let create_time = self.vars.state.txn_ctx.create_time;
+            let is_internal = self
+                .txn
+                .get_option(tidb_kv::option::RequestSourceInternal)
+                .and_then(|v| v.downcast_ref::<bool>().copied())
+                .unwrap_or(false);
             let err = self.do_commit().await;
             // tryReplaceWriteConflictError / retry: write conflicts (write path).
             // log-skip: session.doCommitWithRetry:819 write-conflict retry is write path
@@ -852,7 +859,19 @@ impl SessCtx {
                     "tidb_disable_txn_auto_retry" => disable_txn_auto_retry,
                 );
             }
-            // recordOnTransactionExecution(err, TxnCtx.StatementCount, ...): D14.1.
+            let dur = create_time
+                .and_then(|ct| SystemTime::now().duration_since(ct).ok())
+                .unwrap_or_default();
+            tidb_metrics::transaction_ended_scoped(
+                dur,
+                is_pessimistic,
+                if err.is_ok() {
+                    tidb_metrics::TxnEnd::Commit
+                } else {
+                    tidb_metrics::TxnEnd::Abort
+                },
+                is_internal,
+            );
             if let Err(e) = &err
                 && !err_is_noisy(e)
             {
@@ -1841,7 +1860,7 @@ impl SessionContext for SessionCore {
     /// table. A transaction that wrote is not on the new stack (writes run on the PoC) and
     /// the Rust transaction has no membuffer yet, so the check is then unknown (`None`, a
     /// boundary of the plan builder).
-    // go: session.HasDirtyContent L2 (only the no-write answer: the membuffer is not in the Rust transaction)
+    // go: pkg/session/txn.go session.HasDirtyContent L2 (only the no-write answer: the membuffer is not in the Rust transaction)
     fn get_plan_ctx(&self) -> tidb_planner::planctx::SessionPlanCtx {
         let txn = &self.sctx.txn;
         let no_dirty_content =
@@ -1909,6 +1928,44 @@ impl SessionContext for SessionCore {
     // glue: cached non-blocking DDLOwner lookup into TableReaderExecutor (D06.5 Part 2b)
     fn get_ddl_owner_fn(&self) -> Option<tidb_executor::table_reader::GetDDLOwnerFn> {
         self.sctx.ddl_owner_fn.as_ref().map(Arc::clone)
+    }
+    // glue: interface method sessiontxn.TxnManager.EnterNewTxn for SimpleExec.executeBegin
+    fn enter_new_txn_with_begin_stmt(
+        &mut self,
+        txn_mode: String,
+        causal_consistency_only: bool,
+        stale_read_ts: u64,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        async move {
+            self.txn_manager
+                .enter_new_txn(
+                    &mut self.sctx,
+                    EnterNewTxnRequest {
+                        tp: EnterNewTxnType::EnterNewTxnWithBeginStmt,
+                        provider: None,
+                        txn_mode,
+                        causal_consistency_only,
+                        stale_read_ts,
+                    },
+                )
+                .await
+        }
+        .boxed()
+    }
+    // glue: interface method sessionctx.Context.Txn(false) valid & RequestSourceInternal check
+    fn txn_valid_and_internal(&self) -> (bool, bool) {
+        let valid = self.sctx.txn.valid();
+        let is_internal = self
+            .sctx
+            .txn
+            .get_option(tidb_kv::option::RequestSourceInternal)
+            .and_then(|v| v.downcast_ref::<bool>().copied())
+            .unwrap_or(false);
+        (valid, is_internal)
+    }
+    // glue: interface method kv.Transaction.Rollback for SimpleExec.executeRollback
+    fn rollback_active_txn(&mut self) -> Result<(), Error> {
+        self.sctx.txn.rollback()
     }
 }
 
@@ -2444,6 +2501,50 @@ impl Session {
         self.core.show_process_info()
     }
 
+    /// `session.TxnInfo` (`pkg/session/session.go:473`): returns a read-only copy of the active
+    /// transaction's `TxnInfo` populated with `ProcessInfo` and `RelatedTableForMDL`.
+    // go: session.TxnInfo L1
+    pub fn txn_info(&self) -> Option<crate::txn::TxnInfo> {
+        let mut txn_info = self.core.sctx.txn.txn_info();
+        if txn_info.start_ts == 0 {
+            return None;
+        }
+        let Some(process_info) = self.show_process() else {
+            return Some(txn_info);
+        };
+        let mut related_table_ids = std::collections::HashSet::new();
+        if let Some(mdl) = self.core.sctx.vars.state.txn_ctx.related_table_for_mdl() {
+            for &key in mdl.0.lock().keys() {
+                related_table_ids.insert(key);
+            }
+        }
+        txn_info.process_info = Some(crate::txn::TxnProcessInfo {
+            connection_id: process_info.id,
+            username: process_info.user.clone(),
+            current_db: process_info.db.clone(),
+            related_table_ids,
+        });
+        Some(txn_info)
+    }
+
+    /// `session.checkTxnAborted` (`pkg/session/session.go:1043`): rejects statements after a
+    /// transaction's lock has expired, except `COMMIT` and `ROLLBACK` (including prepared).
+    // go: session.checkTxnAborted L1
+    pub fn check_txn_aborted(&self, stmt: &ExecStmt) -> Result<(), Error> {
+        if self.core.sctx.vars.state.txn_ctx.lock_expire == 0 {
+            return Ok(());
+        }
+        // If the transaction is aborted, the following statements do not need to execute,
+        // except `commit` and `rollback`, because they are used to finish the aborted
+        // transaction.
+        if let Some(node) = stmt.stmt_node.as_deref()
+            && is_end_txn_stmt(node, &self.core.sctx.vars)?
+        {
+            return Ok(());
+        }
+        Err(tidb_kv::error::ErrLockExpire.clone())
+    }
+
     /// The domain's InfoSchema (VS1-17 feeds it from the PoC domain's sync loop).
     // glue: stand-in for the domain's InfoSchema (D06.5, VS1-17)
     pub fn set_domain_info_schema(&mut self, is: InfoSchemaRef) {
@@ -2635,6 +2736,13 @@ impl Session {
         self.core.sctx.load_common_global_variables_if_needed()?;
 
         self.core.sctx.start_time = Some(Instant::now());
+
+        // Write DML statements are still `Stmt::Unported` in the Rust AST (D02.2), so
+        // `reset_context_of_stmt` would otherwise fail with `blocked-by:D02.2` before reaching
+        // `validate_statement_in_txn`. Enforce N11 D8 (1792) up front for unported write DML.
+        if matches!(stmt_node, ast::Stmt::Unported(_)) {
+            validate_statement_in_txn(&self.core.sctx.vars, &stmt_node)?;
+        }
 
         // Some executions are done in compile stage, so we reset them before compile.
         reset_context_of_stmt(&mut self.core, &stmt_node, text)?;
@@ -3460,11 +3568,46 @@ impl Drop for OnStmtEnd<'_> {
     }
 }
 
-/// `validateStatementInTxn`: only `IMPORT INTO` in a transaction is refused; it is not in the
-/// Rust AST.
-// glue: stub of session.validateStatementInTxn, blocked-by:D02.2 (ast.ImportIntoStmt: nothing to refuse)
+/// Whether `stmt` is a write DML or locking `SELECT` (`FOR UPDATE` / `FOR SHARE` /
+/// `LOCK IN SHARE MODE`) rejected with MySQL error 1792 inside a read-only transaction
+/// (N11 D8 / VS2-09).
+// glue: N11 D8 read-only transaction write/locking-read check
+pub fn is_read_only_txn_write_or_lock(stmt: &ast::Stmt, vars: &SessionVars) -> bool {
+    match stmt {
+        ast::Stmt::Execute(exec_stmt) => {
+            if let Ok(ps) = get_prepared_stmt(exec_stmt, vars) {
+                is_read_only_txn_write_or_lock(&ps.lock().prepared_ast.stmt, vars)
+            } else {
+                false
+            }
+        }
+        ast::Stmt::Select(sel) => sel
+            .lock_info
+            .as_ref()
+            .is_some_and(|l| l.lock_type != ast::SelectLockType::None || l.unported.is_some()),
+        ast::Stmt::Unported(n) => matches!(
+            n.kind.split('#').next().unwrap_or(""),
+            "InsertIntoStmt"
+                | "ReplaceIntoStmt"
+                | "UpdateStmt"
+                | "UpdateStmtNoWith"
+                | "DeleteFromStmt"
+                | "DeleteWithoutUsingStmt"
+                | "DeleteWithUsingStmt"
+                | "LoadDataStmt"
+        ),
+        _ => false,
+    }
+}
+
+/// `validateStatementInTxn`: rejects DML writes and locking reads inside an active or
+/// `autocommit=0` read-only transaction with 1792 (`ErrCantExecuteInReadOnlyTransaction`, N11 D8).
+/// (`IMPORT INTO` is not in the Rust AST.)
+// glue: stub of session.validateStatementInTxn, blocked-by:D02.2 (ast.ImportIntoStmt; enforces N11 D8 1792 for writes and locking reads)
 fn validate_statement_in_txn(vars: &SessionVars, node: &ast::Stmt) -> Result<(), Error> {
-    let _ = (vars, node);
+    if (vars.in_txn() || !vars.is_autocommit()) && is_read_only_txn_write_or_lock(node, vars) {
+        return Err(tidb_sessiontxn::isolation::err_read_only_txn());
+    }
     Ok(())
 }
 
@@ -3506,7 +3649,7 @@ pub(crate) async fn run_stmt(
 
     // Save origTxnCtx here to avoid it reset in the transaction retry.
     let orig_txn_start_ts = se.core.sctx.vars.state.txn_ctx.start_ts;
-    // checkTxnAborted: TxnCtx.LockExpire is set by pessimistic locks (write path): never.
+    se.check_txn_aborted(&s)?;
     if se.core.sctx.vars.state.txn_ctx.could_retry && !s.is_read_only(&se.core.sctx.vars)? {
         // Only when the txn is could retry and the statement is not read only, need to do
         // stmt-count-limit check.

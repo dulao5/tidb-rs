@@ -539,11 +539,11 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
                 return Err(ErrUnsupportedPs.clone());
             }
         }
-        Stmt::SetOpr(_) => {}
+        Stmt::SetOpr(_) | Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) => {}
         // ImportInto, LoadData, Prepare, Execute, Deallocate, NonTransactionalDML (all
         // ErrUnsupportedPs) and the DDL check above need statements the Rust AST does not
         // have.
-        // glue: blocked-by:D02.2 (statements other than SELECT in the Rust AST)
+        // glue: blocked-by:D02.2 (statements other than SELECT/BEGIN/COMMIT/ROLLBACK in the Rust AST)
         _ => return Err(blocked("D02.2", "preparing statements other than SELECT")),
     }
 
@@ -625,11 +625,22 @@ pub fn generate_plan_cache_stmt_with_ast_bytes(
     dest_builder.raw_sql = param_sql_bytes;
     dest_builder.client_enc = Some(client_enc);
     dest_builder.resolve_ctx = Some(Arc::clone(&resolve_ctx));
-    let built = dest_builder.build(ctx, &prepared.stmt)?;
-    let p = Some(BuiltPlanInfo {
-        schema: ctx.arena.get(built).schema(&ctx.arena).clone(),
-        output_names: ctx.arena.get(built).output_names(&ctx.arena).clone(),
-    });
+    let p = match &*prepared.stmt {
+        Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_) | Stmt::Kill(_) => {
+            let simple = dest_builder.build_simple(ctx, &prepared.stmt)?;
+            Some(BuiltPlanInfo {
+                schema: simple.schema.clone(),
+                output_names: simple.output_names.clone(),
+            })
+        }
+        _ => {
+            let built = dest_builder.build(ctx, &prepared.stmt)?;
+            Some(BuiltPlanInfo {
+                schema: ctx.arena.get(built).schema(&ctx.arena).clone(),
+                output_names: ctx.arena.get(built).output_names(&ctx.arena).clone(),
+            })
+        }
+    };
     let opt_flag = dest_builder.get_opt_flag();
     let for_update_read = dest_builder.get_is_for_update_read();
     let visit_infos = dest_builder.get_visit_info().to_vec();
@@ -722,7 +733,7 @@ pub struct BuiltPlanInfo {
 const FLAG_PARTITION_PROCESSOR: u64 = 1 << 14;
 
 /// `stmtctx.GetStmtLabel(ctx, node)` for the statements the new stack prepares.
-// glue: stub, blocked-by:D12.0 (stmtctx.GetStmtLabel: the labels of statements other than SELECT)
+// glue: stub, blocked-by:D12.0 (stmtctx.GetStmtLabel: the labels of statements other than SELECT/KILL/BEGIN/COMMIT/ROLLBACK)
 fn get_stmt_label(node: &Stmt) -> Result<String, Error> {
     match node {
         Stmt::Select(_) => Ok("Select".to_owned()),
@@ -736,6 +747,9 @@ fn get_stmt_label(node: &Stmt) -> Result<String, Error> {
                 Ok("ExplainSQL".to_owned())
             }
         }
+        Stmt::Begin(_) => Ok("Begin".to_owned()),
+        Stmt::Commit(_) => Ok("Commit".to_owned()),
+        Stmt::Rollback(_) => Ok("Rollback".to_owned()),
         _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
     }
 }
@@ -1485,5 +1499,187 @@ impl PlanCacheValue {
             stmt_hints: Default::default(),
             mem_bytes: mem,
         }
+    }
+}
+
+#[cfg(test)]
+mod vs2_09_tests {
+    use super::*;
+    use crate::base::PhysicalPlan;
+    use crate::core::common_plans::{Simple, SimpleStmt};
+    use crate::optimize::{OptimizedPlan, ast_is_read_only, optimize_stmt};
+    use crate::planctx::PlanCtx;
+    use tidb_base::blocked::blocked_by;
+    use tidb_parser::ParseOptions;
+    use tidb_sessionctx::exprstatic as es;
+    use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
+
+    struct DummyAcc;
+    impl GlobalVarAccessor for DummyAcc {
+        fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    struct EmptyIs;
+    impl InfoSchemaLookup for EmptyIs {
+        fn table_by_name(
+            &self,
+            schema: &tidb_parser::model::CIStr,
+            table: &tidb_parser::model::CIStr,
+        ) -> Result<Arc<tidb_model::TableInfo>, Error> {
+            Err(
+                tidb_infoschema::error::ErrTableNotExists.fast_gen_by_args(vec![
+                    tidb_base::gofmt::Arg::from(schema.o.clone()),
+                    tidb_base::gofmt::Arg::from(table.o.clone()),
+                ]),
+            )
+        }
+        fn table_by_id(&self, _id: i64) -> Result<Option<Arc<tidb_model::TableInfo>>, Error> {
+            Ok(None)
+        }
+        fn schema_name_by_id(&self, _id: i64) -> Option<tidb_parser::model::CIStr> {
+            None
+        }
+        fn schema_meta_version(&self) -> i64 {
+            1
+        }
+        fn snapshot(&self) -> Arc<dyn InfoSchemaLookup> {
+            Arc::new(EmptyIs)
+        }
+    }
+
+    fn new_vars() -> SessionVars {
+        SessionVars::new(Box::new(DummyAcc))
+    }
+
+    fn new_ctx(vars: &mut SessionVars) -> PlanCtx<'_> {
+        let ev = es::new_eval_context(vec![]);
+        let expr_ctx = es::new_expr_context(vec![es::with_eval_ctx(ev)]);
+        PlanCtx::new(vars, expr_ctx)
+    }
+
+    fn parse_one(sql: &str) -> Stmt {
+        let mut out = tidb_parser::parse(sql, &ParseOptions::default()).unwrap();
+        assert_eq!(out.stmts.len(), 1);
+        out.stmts.pop().unwrap()
+    }
+
+    #[test]
+    fn vs2_09_simple_txn_plans_prepare_labels_and_cacheability() {
+        let is = EmptyIs;
+
+        for (sql, want_label) in [
+            ("BEGIN", "Begin"),
+            ("START TRANSACTION", "Begin"),
+            ("START TRANSACTION READ ONLY", "Begin"),
+            ("BEGIN PESSIMISTIC", "Begin"),
+            ("BEGIN OPTIMISTIC", "Begin"),
+            ("COMMIT", "Commit"),
+            ("ROLLBACK", "Rollback"),
+        ] {
+            let mut vars = new_vars();
+            vars.enable_prepared_plan_cache = true;
+            let stmt = parse_one(sql);
+            assert!(
+                !ast_is_read_only(&stmt).unwrap(),
+                "{sql} must have ast_is_read_only == false"
+            );
+
+            let mut pctx = new_ctx(&mut vars);
+            let (pcs, built_info, param_cnt) =
+                generate_plan_cache_stmt_with_ast(&mut pctx, true, sql, stmt, 0, &is, None)
+                    .unwrap_or_else(|e| panic!("prepare {sql} failed: {e}"));
+            assert_eq!(param_cnt, 0, "{sql}");
+            assert_eq!(pcs.prepared_ast.stmt_type, want_label, "{sql}");
+            assert!(
+                !pcs.stmt_cacheable,
+                "{sql} must be uncacheable in plan cache"
+            );
+            assert_eq!(
+                pcs.uncacheable_reason, "not a SELECT/UPDATE/INSERT/DELETE/SET statement",
+                "{sql}"
+            );
+            let info = built_info.expect("BuiltPlanInfo");
+            assert!(
+                info.schema.is_empty(),
+                "{sql} must produce empty schema (0 columns)"
+            );
+            assert!(info.output_names.is_empty(), "{sql}");
+
+            // Direct optimize_stmt builds Simple plan without running do_optimize_plan,
+            // and Simple::instance_cacheable() == false so new_plan_cache_value returns None.
+            let mut stmt2 = parse_one(sql);
+            let mut nw = new_node_w(&mut stmt2);
+            nw.set_text(sql);
+            let mut pctx2 = new_ctx(&mut vars);
+            let (opt, names) = optimize_stmt(&mut pctx2, &mut nw, &is, None).unwrap();
+            assert!(names.is_empty(), "{sql}");
+            let OptimizedPlan::Physical(plan) = opt else {
+                panic!("expected Physical(Simple) for {sql}");
+            };
+            assert!(
+                plan.as_any().downcast_ref::<Simple>().is_some(),
+                "{sql} must build Simple plan"
+            );
+            assert!(plan.schema().is_empty(), "{sql}");
+            assert!(
+                !plan.instance_cacheable(),
+                "{sql} must not be instance-cacheable"
+            );
+            assert!(
+                new_plan_cache_value(&plan, &names, &[], &Default::default()).is_none(),
+                "{sql}: new_plan_cache_value must return None even under Fix49736"
+            );
+        }
+
+        // Verify BEGIN ... AS OF returns blocked-by:D05.4.
+        let mut vars = new_vars();
+        let mut stmt = parse_one("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        let mut nw = new_node_w(&mut stmt);
+        nw.set_text("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW()");
+        let mut pctx = new_ctx(&mut vars);
+        let err = optimize_stmt(&mut pctx, &mut nw, &is, None)
+            .err()
+            .expect("AS OF must be blocked by D05.4");
+        assert_eq!(blocked_by(&err), Some("D05.4"), "{err}");
+
+        // Verify Fix49736 forces stmt_cacheable=true at prepare time, while Simple still
+        // refuses instance caching.
+        let mut vars = new_vars();
+        vars.enable_prepared_plan_cache = true;
+        vars.state
+            .optimizer_fix_control
+            .insert(crate::util::fixcontrol::Fix49736, "ON".to_owned());
+        let mut pctx = new_ctx(&mut vars);
+        let (pcs, _, _) = generate_plan_cache_stmt_with_ast(
+            &mut pctx,
+            true,
+            "BEGIN",
+            parse_one("BEGIN"),
+            0,
+            &is,
+            None,
+        )
+        .unwrap();
+        assert!(pcs.stmt_cacheable, "Fix49736 sets stmt_cacheable=true");
+        let simple = Simple::from_stmt(
+            &new_ctx(&mut vars),
+            SimpleStmt::Commit(crate::core::common_plans::SimpleCommitStmt {
+                completion_type: tidb_parser::ast::CompletionType::Default,
+            }),
+            0,
+            None,
+        );
+        assert!(!simple.instance_cacheable());
     }
 }

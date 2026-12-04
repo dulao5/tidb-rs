@@ -550,11 +550,14 @@ fn build_and_optimize_with_builder<'ast>(
         let names = explain_plan.output_names();
         return Ok((Arc::new(explain_plan) as PhysicalPlanRef, names, 0.0));
     }
-    if let Stmt::Kill(ref raw) = *node.node {
+    if matches!(
+        *node.node,
+        Stmt::Kill(_) | Stmt::Begin(_) | Stmt::Commit(_) | Stmt::Rollback(_)
+    ) {
         reset_for_build(ctx.vars);
         builder.resolve_ctx = Some(node.get_resolve_context());
         let begin_rewrite = std::time::Instant::now();
-        let simple = builder.build_kill(ctx, raw);
+        let simple = builder.build_simple(ctx, node.node)?;
         ctx.vars.duration_rewrite = begin_rewrite.elapsed().as_nanos() as i64;
         ctx.vars.stmt_ctx_mut().tables = get_db_table_info(builder.get_visit_info());
         check_build_privileges_and_mode(ctx, node, is, builder, checked)?;

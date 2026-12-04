@@ -115,6 +115,9 @@ pub struct TransactionContext {
     pub stale_read_ts: u64,
     /// StatementCount is the number of statements of the transaction (`runStmt`).
     pub statement_count: i32,
+    /// LockExpire indicates whether the transaction has been aborted due to lock expiration
+    /// (Go `TransactionContext.LockExpire uint32`).
+    pub lock_expire: u32,
     /// forUpdateTS is used for pessimistic transaction.
     for_update_ts: u64,
     /// relatedTableForMDL records the `table ID -> schema version` of the tables the

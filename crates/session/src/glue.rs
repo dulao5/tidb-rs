@@ -113,7 +113,7 @@ pub fn stmt_kind(node: &ast::Stmt) -> &'static str {
     }
 }
 
-/// `stmtctx.GetStmtLabel(ctx, node)`: `"Select"` for a SELECT (what the new stack runs).
+/// `stmtctx.GetStmtLabel(ctx, node)`: `"Select"`, `"Kill"`, `"Begin"`, `"Commit"`, `"Rollback"`.
 // glue: stub, blocked-by:D12.0 (stmtctx.GetStmtLabel, inherited from D00.1)
 pub fn get_stmt_label(node: &ast::Stmt) -> Result<String, Error> {
     match node {
@@ -129,6 +129,9 @@ pub fn get_stmt_label(node: &ast::Stmt) -> Result<String, Error> {
                 Ok("ExplainSQL".to_owned())
             }
         }
+        ast::Stmt::Begin(_) => Ok("Begin".to_owned()),
+        ast::Stmt::Commit(_) => Ok("Commit".to_owned()),
+        ast::Stmt::Rollback(_) => Ok("Rollback".to_owned()),
         _ => Err(blocked("D12.0", "stmtctx.GetStmtLabel")),
     }
 }

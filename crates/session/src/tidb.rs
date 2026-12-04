@@ -97,9 +97,14 @@ pub async fn auto_commit_after_stmt(
         .unwrap_or(false);
     if let Some(err) = meets_err {
         if !se.sctx.vars.in_txn() {
+            let was_valid = se.sctx.txn.valid();
+            let is_pessimistic = se.sctx.vars.state.txn_ctx.is_pessimistic;
+            let create_time = se.sctx.vars.state.txn_ctx.create_time;
             tidb_base::log_info!("rollbackTxn called due to ddl/autocommit failure");
             se.rollback_txn();
-            record_abort_txn_duration(&se.sctx.vars, is_internal);
+            if was_valid {
+                record_abort_txn_duration(is_pessimistic, create_time, is_internal);
+            }
         }
         // else if txn.Valid() && txn.IsPessimistic() && ErrDeadlock: pessimistic locks.
         // log-skip: autoCommitAfterStmt:332 pessimistic deadlock rollback is write path
@@ -150,10 +155,20 @@ pub async fn check_stmt_limit(se: &mut SessionCore, is_finish: bool) -> Result<(
     Ok(())
 }
 
-/// recordAbortTxnDuration: the transaction duration histograms are D14.1's.
-// go: recordAbortTxnDuration L2 (the histograms are D14.1)
-fn record_abort_txn_duration(sess_vars: &SessionVars, is_internal: bool) {
-    // duration := time.Since(sessVars.TxnCtx.CreateTime): CreateTime is not kept (D05.4
-    // spec §4); TransactionDuration{Pessimistic,Optimistic}Abort{Internal,General}: D14.1.
-    let _ = (sess_vars.state.txn_ctx.is_pessimistic, is_internal);
+/// recordAbortTxnDuration: observes `tidb_session_transaction_duration_seconds` with `type="abort"`.
+// go: recordAbortTxnDuration L1
+fn record_abort_txn_duration(
+    is_pessimistic: bool,
+    create_time: Option<std::time::SystemTime>,
+    is_internal: bool,
+) {
+    let dur = create_time
+        .and_then(|ct| std::time::SystemTime::now().duration_since(ct).ok())
+        .unwrap_or_default();
+    tidb_metrics::transaction_ended_scoped(
+        dur,
+        is_pessimistic,
+        tidb_metrics::TxnEnd::Abort,
+        is_internal,
+    );
 }

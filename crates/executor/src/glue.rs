@@ -182,6 +182,27 @@ pub trait SessionContext: Send {
     fn get_ddl_owner_fn(&self) -> Option<crate::table_reader::GetDDLOwnerFn> {
         None
     }
+    /// `sessiontxn.GetTxnManager(sctx).EnterNewTxn(ctx, &EnterNewTxnRequest{Type: EnterNewTxnWithBeginStmt, ...})`
+    /// invoked by `SimpleExec::execute_begin` (D12.12 / D05.4).
+    // glue: interface method sessiontxn.TxnManager.EnterNewTxn for SimpleExec.executeBegin
+    fn enter_new_txn_with_begin_stmt(
+        &mut self,
+        _txn_mode: String,
+        _causal_consistency_only: bool,
+        _stale_read_ts: u64,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async { Err(tidb_base::errors::new("EnterNewTxn requires a Session")) })
+    }
+    /// Reports `(txn.Valid(), is_internal)` for `SimpleExec::execute_rollback`.
+    // glue: interface method sessionctx.Context.Txn(false) valid & RequestSourceInternal check
+    fn txn_valid_and_internal(&self) -> (bool, bool) {
+        (false, false)
+    }
+    /// `txn.Rollback()` for `SimpleExec::execute_rollback`.
+    // glue: interface method kv.Transaction.Rollback for SimpleExec.executeRollback
+    fn rollback_active_txn(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// `resolve.ResultField`: one column of a result set, as the protocol layer describes it.

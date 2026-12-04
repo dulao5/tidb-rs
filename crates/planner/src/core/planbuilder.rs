@@ -420,15 +420,66 @@ impl<'ast> PlanBuilder<'ast> {
                 if raw.db_name.is_empty() {
                     return Err(tidb_base::dbterror::plannererrors::ErrNoDB.clone());
                 }
-                // glue: blocked-by:D12.12 (the SIMPLE plan of USE / BEGIN / COMMIT / SET)
                 Err(blocked("D12.12", "the Simple plan"))
             }
             _ => Err(blocked("D12.12", "the plan of this statement")),
         }
     }
 
-    /// Privilege-checked `KILL` builder (Go `PlanBuilder.Build` `*ast.KillStmt` arm).
-    // go-part: PlanBuilder.Build (KillStmt; auto-analyze & SEM checks omitted until ported)
+    /// `PlanBuilder.buildSimple` (`pkg/planner/core/planbuilder.go:3848`): builds a [`Simple`]
+    /// physical plan for non-relational statements (`KILL`, `BEGIN`, `COMMIT`, `ROLLBACK`).
+    // go: PlanBuilder.buildSimple L2 (covers KillStmt, BeginStmt, CommitStmt, RollbackStmt, and UseStmt ErrNoDB; ACL/BRIE/Flush/stale-read AS OF remain stubs)
+    pub fn build_simple(&mut self, ctx: &mut PlanCtx<'_>, node: &Stmt) -> Result<Simple, Error> {
+        let resolve_ctx = self.resolve_ctx.as_ref().map(Arc::clone);
+        match node {
+            Stmt::Kill(raw) => Ok(self.build_kill(ctx, raw)),
+            Stmt::Begin(raw) => {
+                let read_ts = ctx
+                    .vars
+                    .state
+                    .txn_read_ts
+                    .as_ref()
+                    .map_or(0, |t| t.peak_txn_read_ts());
+                let stale_reason = if raw.as_of.is_some() {
+                    Some("START TRANSACTION ... AS OF")
+                } else if read_ts == 0
+                    && ctx.vars.enable_external_ts_read
+                    && !ctx.vars.in_restricted_sql
+                {
+                    Some("external timestamp read in BEGIN")
+                } else {
+                    None
+                };
+                if let Some(reason) = stale_reason {
+                    return Err(blocked("D05.4", reason));
+                }
+                let stale_txn_start_ts = if read_ts > 0 {
+                    // consume read ts here
+                    tidb_sessionctx::variable::session_state::TxnReadTS::use_txn_read_ts(
+                        ctx.vars.state.txn_read_ts.as_mut(),
+                    );
+                    read_ts
+                } else {
+                    0
+                };
+                Ok(Simple::from_begin(
+                    ctx,
+                    raw,
+                    stale_txn_start_ts,
+                    resolve_ctx,
+                ))
+            }
+            Stmt::Commit(raw) => Ok(Simple::from_commit(ctx, raw, resolve_ctx)),
+            Stmt::Rollback(raw) => Ok(Simple::from_rollback(ctx, raw, resolve_ctx)),
+            Stmt::Use(raw) if raw.db_name.is_empty() => {
+                Err(tidb_base::dbterror::plannererrors::ErrNoDB.clone())
+            }
+            _ => Err(blocked("D12.12", "the Simple plan of this statement")),
+        }
+    }
+
+    /// Privilege-checked `KILL` builder (Go `PlanBuilder.buildSimple` `*ast.KillStmt` arm).
+    // go-part: PlanBuilder.buildSimple (KillStmt; auto-analyze & SEM checks omitted until ported)
     pub fn build_kill(&mut self, ctx: &PlanCtx<'_>, raw: &KillStmt) -> Simple {
         self.visit_info.extend(collect_kill_visit_info(
             ctx.session_manager.as_deref(),

@@ -5329,4 +5329,332 @@ fn i1_stmt_ctx_and_trackers_reuse_in_place_and_fallback_when_shared() {
     s.vars().stmt_ctx().detach_mem_disk_tracker();
 }
 
+/// VS2-09: end-to-end explicit read-only transactions (`BEGIN`, `START TRANSACTION [READ ONLY]`,
+/// `COMMIT`, `ROLLBACK`), both text (`COM_QUERY`) and prepared (`COM_STMT_PREPARE` /
+/// `COM_STMT_EXECUTE`), optimistic & default pessimistic modes (`adapter.rs` fix), `Fix49736`
+/// plan-cache non-caching, `autocommit=0` lazy activation, RR vs Pessimistic RC read timestamps,
+/// nested `BEGIN`, `SERVER_STATUS_IN_TRANS` 0->1->0, `@@tidb_current_ts`, `@@tidb_last_txn_info`,
+/// `Session::txn_info()`, `Session::check_txn_aborted()`, 1792 writes & locking reads, and
+/// `ROLLBACK TO SAVEPOINT` write fence.
+#[test]
+fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
+    use tidb_base::mysql::{
+        ErrCantExecuteInReadOnlyTransaction, ServerStatusAutocommit, ServerStatusInTrans,
+    };
+    use tidb_planner::core::plan_cache_instance::new_instance_plan_cache;
+    use tidb_types::datum::new_int_datum;
+
+    let _serial = PREPARED_COUNT.lock();
+    let store = MockStore::new(10);
+    put_row(&store, 110, 1, 2, "one");
+    put_row(&store, 110, 2, 2, "two");
+
+    // Helper: execute a SELECT and return its single row's first column as UTF-8 string.
+    let read_one_str = |s: &mut Session, sql: &str| -> String {
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql} failed: {e}"))
+            .expect("result set");
+        let mut chk = rs.new_chunk().unwrap();
+        block_on(rs.next(s, &mut chk)).unwrap();
+        let val = String::from_utf8(chk.get_row(0).get_string(0).to_vec()).unwrap();
+        block_on(rs.close(s)).unwrap();
+        val
+    };
+
+    // 1. Default Pessimistic mode + Optimistic mode: text & prepared BEGIN/SELECT/COMMIT/ROLLBACK.
+    for txn_mode in ["PESSIMISTIC", "OPTIMISTIC"] {
+        let mut s = session(&store);
+        s.set_domain_info_schema(sbtest_info_schema());
+        let ipc = Arc::new(new_instance_plan_cache(64 << 20, 128 << 20));
+        s.set_instance_plan_cache(Some(Arc::clone(&ipc) as _));
+        s.load_common_global_variables_if_needed().unwrap();
+        s.vars_mut().current_db = "test".to_owned();
+        s.vars_mut().connection_id = 42;
+        s.vars_mut().txn_mode = txn_mode.to_owned();
+        s.vars_mut().enable_prepared_plan_cache = true;
+        s.vars_mut().last_txn_info = "{\"start_ts\":77}".to_owned();
+
+        // Prepare BEGIN, COMMIT, ROLLBACK, and SELECT.
+        let p_begin = block_on(s.prepare_stmt("BEGIN")).unwrap();
+        let p_commit = block_on(s.prepare_stmt("COMMIT")).unwrap();
+        let p_rollback = block_on(s.prepare_stmt("ROLLBACK")).unwrap();
+        let p_sel = block_on(s.prepare_stmt("SELECT c FROM sbtest1 WHERE id = ?")).unwrap();
+        assert_eq!(p_begin.param_count, 0);
+        assert!(
+            p_begin.fields.is_empty(),
+            "PREPARE BEGIN must return 0 cols"
+        );
+        assert!(
+            p_commit.fields.is_empty(),
+            "PREPARE COMMIT must return 0 cols"
+        );
+        assert!(
+            p_rollback.fields.is_empty(),
+            "PREPARE ROLLBACK must return 0 cols"
+        );
+
+        assert_eq!(s.vars().status() & ServerStatusInTrans, 0);
+        assert!(s.txn_info().is_none());
+
+        // Execute prepared BEGIN.
+        assert!(
+            block_on(s.execute_prepared_stmt(p_begin.stmt_id, vec![]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!s.vars().found_in_plan_cache, "@@last_plan_from_cache == 0");
+        assert_ne!(s.vars().status() & ServerStatusInTrans, 0);
+        assert!(s.vars().in_txn());
+        assert!(s.vars().state.txn_ctx.create_time.is_some());
+        let start_ts = s.vars().state.txn_ctx.start_ts;
+        assert!(start_ts > 0);
+        assert_eq!(
+            read_one_str(&mut s, "SELECT @@tidb_current_ts"),
+            start_ts.to_string()
+        );
+        assert_eq!(
+            read_one_str(&mut s, "SELECT @@tidb_last_txn_info"),
+            "{\"start_ts\":77}"
+        );
+
+        // Execute prepared SELECT twice inside RR / Optimistic txn -> reuses exact start_ts.
+        for id in [1i64, 2i64] {
+            let mut rs = block_on(s.execute_prepared_stmt(p_sel.stmt_id, vec![new_int_datum(id)]))
+                .unwrap()
+                .expect("result set");
+            let mut chk = rs.new_chunk().unwrap();
+            block_on(rs.next(&mut s, &mut chk)).unwrap();
+            assert_eq!(chk.num_rows(), 1);
+            block_on(rs.close(&mut s)).unwrap();
+            assert_eq!(s.vars().state.txn_ctx.start_ts, start_ts);
+        }
+
+        // Session::txn_info() returns populated TxnInfo with ProcessInfo & RelatedTableForMDL.
+        let ti = s.txn_info().expect("active TxnInfo");
+        assert_eq!(ti.start_ts, start_ts);
+        let pi = ti.process_info.expect("TxnProcessInfo");
+        assert_eq!(pi.connection_id, 42);
+        assert_eq!(pi.current_db, "test");
+
+        // Writes & locking reads inside read-only txn return 1792 without ending the txn.
+        for bad_sql in [
+            "INSERT INTO sbtest1 VALUES (9, 9, 'x', 'y')",
+            "UPDATE sbtest1 SET k = 1 WHERE id = 1",
+            "DELETE FROM sbtest1 WHERE id = 1",
+            "SELECT c FROM sbtest1 WHERE id = 1 FOR UPDATE",
+            "SELECT c FROM sbtest1 WHERE id = 1 LOCK IN SHARE MODE",
+        ] {
+            let err = block_on(s.execute_stmt(parse(bad_sql), bad_sql))
+                .err()
+                .unwrap_or_else(|| panic!("{bad_sql} must fail with 1792"));
+            assert_eq!(
+                err.code(),
+                ErrCantExecuteInReadOnlyTransaction as isize,
+                "mode={txn_mode} {bad_sql}: {err}"
+            );
+            assert!(s.vars().in_txn(), "1792 must not end active txn");
+            assert_eq!(s.vars().state.txn_ctx.start_ts, start_ts);
+        }
+
+        // Nested BEGIN commits old txn and starts a brand new txn with a newer start_ts.
+        assert!(
+            block_on(s.execute_stmt(parse("BEGIN"), "BEGIN"))
+                .unwrap()
+                .is_none()
+        );
+        let start_ts2 = s.vars().state.txn_ctx.start_ts;
+        assert!(
+            start_ts2 > start_ts,
+            "nested BEGIN must allocate fresh start_ts: {start_ts2} vs {start_ts}"
+        );
+        assert!(s.vars().in_txn());
+
+        // Execute prepared COMMIT (works in both optimistic and pessimistic modes!).
+        assert!(
+            block_on(s.execute_prepared_stmt(p_commit.stmt_id, vec![]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!s.vars().in_txn());
+        assert_eq!(s.vars().status() & ServerStatusInTrans, 0);
+        assert!(!s.vars().found_in_plan_cache);
+        assert!(s.txn_info().is_none());
+        assert_eq!(read_one_str(&mut s, "SELECT @@tidb_current_ts"), "0");
+
+        // Prepared BEGIN + prepared ROLLBACK.
+        assert!(
+            block_on(s.execute_prepared_stmt(p_begin.stmt_id, vec![]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(s.vars().in_txn());
+        let rb_err = block_on(s.execute_stmt(parse("ROLLBACK TO sp1"), "ROLLBACK TO sp1"))
+            .err()
+            .expect("ROLLBACK TO SAVEPOINT must hit write fence");
+        assert_eq!(blocked_by(&rb_err), Some("X"), "{rb_err}");
+        assert!(
+            s.vars().in_txn(),
+            "failed savepoint must preserve active txn"
+        );
+
+        assert!(
+            block_on(s.execute_prepared_stmt(p_rollback.stmt_id, vec![]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!s.vars().in_txn());
+        assert_eq!(s.vars().status() & ServerStatusInTrans, 0);
+        assert!(!s.vars().found_in_plan_cache);
+
+        // Fix49736 enabled: Simple still never enters instance plan cache & @@last_plan_from_cache == 0.
+        s.vars_mut()
+            .state
+            .optimizer_fix_control
+            .insert(tidb_planner::util::fixcontrol::Fix49736, "ON".to_owned());
+        let p_begin_fix = block_on(s.prepare_stmt("BEGIN")).unwrap();
+        let p_commit_fix = block_on(s.prepare_stmt("COMMIT")).unwrap();
+        let before_entries = ipc.values().len();
+        block_on(s.execute_prepared_stmt(p_begin_fix.stmt_id, vec![])).unwrap();
+        assert!(!s.vars().found_in_plan_cache);
+        block_on(s.execute_prepared_stmt(p_commit_fix.stmt_id, vec![])).unwrap();
+        assert!(!s.vars().found_in_plan_cache);
+        assert_eq!(
+            ipc.values().len(),
+            before_entries,
+            "Simple plans must never be inserted into instance plan cache under Fix49736"
+        );
+
+        s.drop_prepared_stmt(p_begin.stmt_id).unwrap();
+        s.drop_prepared_stmt(p_commit.stmt_id).unwrap();
+        s.drop_prepared_stmt(p_rollback.stmt_id).unwrap();
+        s.drop_prepared_stmt(p_sel.stmt_id).unwrap();
+        s.drop_prepared_stmt(p_begin_fix.stmt_id).unwrap();
+        s.drop_prepared_stmt(p_commit_fix.stmt_id).unwrap();
+    }
+
+    // 2. START TRANSACTION READ ONLY + NoopFuncsMode (OFF -> error, WARN -> warning, ON -> clean).
+    {
+        let mut s = session(&store);
+        s.set_domain_info_schema(sbtest_info_schema());
+        s.load_common_global_variables_if_needed().unwrap();
+        s.vars_mut().current_db = "test".to_owned();
+
+        // OFF (0): rejected with ErrFunctionsNoopImpl (1235).
+        s.vars_mut().noop_funcs_mode = tidb_sessionctx::variable::varsutil::OffInt;
+        let err = block_on(s.execute_stmt(
+            parse("START TRANSACTION READ ONLY"),
+            "START TRANSACTION READ ONLY",
+        ))
+        .err()
+        .expect("READ ONLY with NoopFuncsMode=OFF must error");
+        assert_eq!(
+            err.code(),
+            tidb_base::mysql::ErrNotSupportedYet as isize,
+            "{err}"
+        );
+        assert!(!s.vars().in_txn());
+
+        // WARN (2): succeeds with warning.
+        s.vars_mut().noop_funcs_mode = tidb_sessionctx::variable::varsutil::WarnInt;
+        block_on(s.execute_stmt(
+            parse("START TRANSACTION READ ONLY"),
+            "START TRANSACTION READ ONLY",
+        ))
+        .unwrap();
+        assert!(s.vars().in_txn());
+        assert_eq!(s.vars().stmt_ctx().warning_count(), 1);
+        block_on(s.execute_stmt(parse("COMMIT"), "COMMIT")).unwrap();
+
+        // ON (1): succeeds with 0 warnings.
+        s.vars_mut().noop_funcs_mode = tidb_sessionctx::variable::varsutil::OnInt;
+        block_on(s.execute_stmt(
+            parse("START TRANSACTION READ ONLY"),
+            "START TRANSACTION READ ONLY",
+        ))
+        .unwrap();
+        assert!(s.vars().in_txn());
+        assert_eq!(s.vars().stmt_ctx().warning_count(), 0);
+        block_on(s.execute_stmt(parse("COMMIT"), "COMMIT")).unwrap();
+    }
+
+    // 3. autocommit=0 lazy activation & Pessimistic RC fresh TSO per statement.
+    {
+        let mut s = session(&store);
+        s.set_domain_info_schema(sbtest_info_schema());
+        s.load_common_global_variables_if_needed().unwrap();
+        s.vars_mut().current_db = "test".to_owned();
+        s.vars_mut().txn_mode = "PESSIMISTIC".to_owned();
+        s.vars_mut().set_status_flag(ServerStatusAutocommit, false);
+
+        // SELECT 'ok' does not activate a lazy txn.
+        assert_eq!(read_one_str(&mut s, "SELECT 'ok'"), "ok");
+        assert!(!s.vars().in_txn());
+
+        // First table read activates the txn lazily.
+        assert_eq!(
+            read_one_str(&mut s, "SELECT c FROM sbtest1 WHERE id = 1"),
+            "one"
+        );
+        assert!(s.vars().in_txn());
+        let ts1 = s.vars().state.txn_ctx.start_ts;
+        assert!(ts1 > 0);
+        // Second read in RR reuses the same start_ts.
+        assert_eq!(
+            read_one_str(&mut s, "SELECT c FROM sbtest1 WHERE id = 2"),
+            "two"
+        );
+        assert_eq!(s.vars().state.txn_ctx.start_ts, ts1);
+        block_on(s.execute_stmt(parse("COMMIT"), "COMMIT")).unwrap();
+        assert!(!s.vars().in_txn());
+
+        // Pessimistic RC: each statement inside BEGIN ... COMMIT fetches a fresh TSO.
+        s.vars_mut().set_status_flag(ServerStatusAutocommit, true);
+        s.vars_mut()
+            .set_system_var("transaction_isolation", "READ-COMMITTED")
+            .unwrap();
+        block_on(s.execute_stmt(parse("BEGIN"), "BEGIN")).unwrap();
+        let rc_start_ts = s.vars().state.txn_ctx.start_ts;
+        assert_eq!(
+            read_one_str(&mut s, "SELECT c FROM sbtest1 WHERE id = 1"),
+            "one"
+        );
+        let stmt1_ts = s.vars().state.txn_ctx.get_for_update_ts();
+        assert_eq!(
+            read_one_str(&mut s, "SELECT c FROM sbtest1 WHERE id = 2"),
+            "two"
+        );
+        let stmt2_ts = s.vars().state.txn_ctx.get_for_update_ts();
+        assert!(
+            stmt1_ts > rc_start_ts && stmt2_ts > stmt1_ts,
+            "Pessimistic RC must advance stmt TSO: start={rc_start_ts} stmt1={stmt1_ts} stmt2={stmt2_ts}"
+        );
+        block_on(s.execute_stmt(parse("COMMIT"), "COMMIT")).unwrap();
+    }
+
+    // 4. Session::check_txn_aborted: lock_expire != 0 blocks SELECT with ErrLockExpire (8229),
+    //    while allowing text and prepared COMMIT / ROLLBACK.
+    {
+        let mut s = session(&store);
+        s.set_domain_info_schema(sbtest_info_schema());
+        s.load_common_global_variables_if_needed().unwrap();
+        s.vars_mut().current_db = "test".to_owned();
+        let p_rollback = block_on(s.prepare_stmt("ROLLBACK")).unwrap();
+
+        block_on(s.execute_stmt(parse("BEGIN"), "BEGIN")).unwrap();
+        s.vars_mut().state.txn_ctx.lock_expire = 1;
+
+        let err = block_on(s.execute_stmt(parse("SELECT 1"), "SELECT 1"))
+            .err()
+            .expect("SELECT must fail when lock_expire != 0");
+        assert!(
+            tidb_kv::error::ErrLockExpire.equal(&err),
+            "expected ErrLockExpire (8229), got {err}"
+        );
+        // Prepared ROLLBACK is still allowed to end the aborted transaction.
+        block_on(s.execute_prepared_stmt(p_rollback.stmt_id, vec![])).unwrap();
+        assert!(!s.vars().in_txn());
+        s.drop_prepared_stmt(p_rollback.stmt_id).unwrap();
+    }
+}
+
 mod sbtest_results;
