@@ -727,3 +727,19 @@ rationale = "Constitution Article 1 item 2, Article 9.1, and Article 9.3 (owner 
 approver = "zhigang-du"
 approved = "2026-12-03"
 reopen = "Baseline upgrades to a Go version that no longer caches stale EXECUTE ColumnInfos (divergence disappears), or owner overrides #367 / #666."
+
+# ---- Codepoint-aware trailing Unicode whitespace trim before FROM vs Go bytewise parser.endOffset (#682) ----
+
+[[ruling]]
+id = "R50"
+name = "select-from-table-trailing-unicode-space-codepoint-trim"
+class = "divergence"
+plane = "columns"
+layer = "none"
+test = "crates/parser/tests/raw_charset.rs::r50_select_from_table_trailing_unicode_space_trimmed_cleanly"
+source = "Constitution Article 9.1 (owner decision 2026-12-04 recorded on #682 comment https://github.com/dulao5/tidb-rs/issues/682#issuecomment-7399521356); docs/compatibility.md Deliberate deviations; #682"
+evidence = "In Go TiDB v8.5.8, SelectStmtFromTable (pkg/parser/parser.y:9325-9329) trims the last unaliased SelectField's text before FROM using parser.endOffset (pkg/parser/yy_parser.go:276-282), which loops unicode.IsSpace(rune(parser.src[offset-1])) byte by byte instead of decoding UTF-8 runes. On 2-byte Unicode whitespace U+00A0 (NBSP, 0xC2 0xA0) or U+0085 (NEL, 0xC2 0x85) before FROM (e.g. SELECT a+1 -- c\\u00a0\\nFROM t), Go strips only the trailing 0xA0 or 0x85 byte and leaves an invalid orphan 0xC2 byte in the result-set column name (rendered as a+1 -- c? under utf8mb4 conversion), while leaving 3-byte Go unicode.IsSpace scalars (e.g. U+2000..U+200A, U+3000) untrimmed unlike FieldList's strings.TrimSpace on non-last columns. In tidb-rs (crates/parser/grammar/tidb_typed.y SelectStmtFromTable -> trim_go_space_end_len), trailing Go whitespace before FROM is trimmed by complete UTF-8 code points (producing valid UTF-8 column name a+1 -- c while stopping safely on invalid non-UTF-8 tails and 4-byte runes)."
+rationale = "Owner decision (2026-12-04, #682#issuecomment-7399521356, go-bug-fixed): use codepoint-aware trim_go_space_end_len in SelectStmtFromTable so trailing Unicode whitespace before FROM trims complete UTF-8 scalars cleanly instead of copying Go's byte-by-byte UTF-8 splitting bug."
+approver = "zhigang-du"
+approved = "2026-12-04"
+reopen = "Upstream fixes parser.endOffset to decode UTF-8 runes instead of single bytes (divergence disappears), or owner overrides this ruling."

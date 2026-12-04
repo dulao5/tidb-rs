@@ -829,3 +829,99 @@ fn issue_680_short_version_comments_and_unicode_whitespace_field_text() {
         );
     }
 }
+
+#[test]
+fn r50_select_from_table_trailing_unicode_space_trimmed_cleanly() {
+    let u = opts("utf8mb4", "utf8mb4", "utf8mb4_bin", strict());
+    let cases: &[(&[u8], &[u8])] = &[
+        // 2-byte Go unicode.IsSpace (U+00A0 NBSP, U+0085 NEL): Go endOffset strips only the
+        // trailing 0xA0 / 0x85 byte leaving an orphan 0xC2 byte; R50 trims the full code point.
+        (b"SELECT a+1 -- c\xc2\xa0\nFROM t", b"a+1 -- c"),
+        (b"SELECT a+1 -- c\xc2\x85\nFROM t", b"a+1 -- c"),
+        (b"SELECT a+1 # c\xc2\xa0\r\nFROM t", b"a+1 # c"),
+        (b"SELECT a+1 -- \xc2\x85\xc2\xa0\t\nFROM t", b"a+1 --"),
+        // 3-byte Go unicode.IsSpace (U+2000 EN QUAD, U+3000 IDEOGRAPHIC SPACE) before FROM.
+        (b"SELECT a+1 -- c\xe2\x80\x80\nFROM t", b"a+1 -- c"),
+        (b"SELECT a+1 -- c\xe3\x80\x80\nFROM t", b"a+1 -- c"),
+        // Non-UTF-8 tails and 4-byte runes stop trimming safely without panicking or corrupting bytes.
+        (b"SELECT a+1 -- \xff\xc2\xa0\nFROM t", b"a+1 -- \xff"),
+        (
+            b"SELECT a+1 -- \xc2\xa0\xff\nFROM t",
+            b"a+1 -- \xc2\xa0\xff",
+        ),
+        (
+            b"SELECT a+1 -- \xf0\x9f\x98\x80\xc2\xa0\nFROM t",
+            b"a+1 -- \xf0\x9f\x98\x80",
+        ),
+        // Leading `last.offset` stays untrimmed in SelectStmtFromTable while trailing Unicode space trims.
+        (
+            b"SELECT \xc2\xa0a+1 -- c\xc2\xa0\nFROM t",
+            b"\xc2\xa0a+1 -- c",
+        ),
+    ];
+    for (sql, expected) in cases {
+        let out = parse_bytes(sql, &u).unwrap();
+        let Stmt::Select(sel) = &out.stmts[0] else {
+            panic!("expected Select for {sql:?}");
+        };
+        let sp = sel.fields.fields.last().unwrap().text.expect("field text");
+        assert_eq!(
+            &sql[sp.start()..sp.end()],
+            *expected,
+            "R50 SelectStmtFromTable text mismatch for {sql:?}"
+        );
+    }
+}
+
+#[test]
+fn aliased_select_field_original_text_matches_go_trim_space() {
+    type AliasedField<'a> = (&'a str, &'a [u8]);
+    let u = opts("utf8mb4", "utf8mb4", "utf8mb4_bin", strict());
+    let cases: &[(&[u8], &[AliasedField<'_>])] = &[
+        // Unicode-space identifier alias (`#682` Item 2): Go `strings.TrimSpace` trims trailing
+        // `\u{2000}` / `\u{00a0}` from OriginalText() while keeping `as_name`.
+        (b"SELECT a \xe2\x80\x80 FROM t", &[("\u{2000}", b"a")]),
+        (b"SELECT a AS \xc2\xa0 FROM t", &[("\u{00a0}", b"a AS")]),
+        (
+            b"SELECT \xe2\x80\x80 \xe2\x80\x80 FROM t",
+            &[("\u{2000}", b"")],
+        ),
+        // Leading Unicode space + trailing comment with Unicode space on aliased SelectField.
+        (
+            b"SELECT \xe2\x80\x80a AS b -- c\xc2\xa0\n FROM t",
+            &[("b", b"a AS b -- c")],
+        ),
+        // Multiple aliased fields and raw non-UTF-8 string alias.
+        (
+            b"SELECT a \xc2\xa0, \xe3\x80\x80b \xe2\x80\x80 FROM t",
+            &[("\u{00a0}", b"a"), ("\u{2000}", b"b")],
+        ),
+        (
+            b"SELECT 1 AS 'a\xffb'   FROM t",
+            &[("a\u{FFFD}b", b"1 AS 'a\xffb'")],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let out = parse_bytes(sql, &u).unwrap();
+        let Stmt::Select(sel) = &out.stmts[0] else {
+            panic!("expected Select for {sql:?}");
+        };
+        assert_eq!(sel.fields.fields.len(), expected.len(), "for {sql:?}");
+        for (f, (exp_alias, exp_text)) in sel.fields.fields.iter().zip(*expected) {
+            assert_eq!(f.as_name.o, *exp_alias, "alias mismatch for {sql:?}");
+            let sp = f.text.expect("field text");
+            assert_eq!(
+                &sql[sp.start()..sp.end()],
+                *exp_text,
+                "aliased text mismatch for {sql:?}"
+            );
+        }
+    }
+    // Untrimmed `offset` is preserved even when leading Unicode space is trimmed from `text`.
+    let sql = b"SELECT \xe2\x80\x80a AS b FROM t";
+    let out = parse_bytes(sql, &u).unwrap();
+    let f = first_select_field(&out.stmts[0]);
+    assert_eq!(f.offset, 7);
+    let sp = f.text.unwrap();
+    assert_eq!(&sql[sp.start()..sp.end()], b"a AS b");
+}

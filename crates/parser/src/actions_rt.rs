@@ -92,9 +92,9 @@ pub trait SrcText {
     fn no_backslash_escapes(&self) -> bool {
         false
     }
-    /// Trimmed source span of an unaliased `SelectField` text starting at `start` and ending at
-    /// the expression's last token `end`: extends up to the start of the next token (preserving
-    /// trailing comments like `-- x` / `# x` / `/* x */`) and trims both ends with Go's
+    /// Trimmed source span of a `SelectField` text (unaliased or aliased) starting at `start` and
+    /// ending at the field's last token `end`: extends up to the start of the next token
+    /// (preserving trailing comments like `-- x` / `# x` / `/* x */`) and trims both ends with Go's
     /// `strings.TrimSpace` rules, matching Go `parser.y` `FieldList` `Field.SetText`.
     fn field_text_span(&self, start: usize, end: usize) -> Span {
         Span::new(start, end)
