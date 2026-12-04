@@ -215,22 +215,30 @@ jobs:
       - name: Rulings history
         # The hit audit of the divergence ledger (#262, docs/testing/rulings.md) looks at the
         # last N full runs ([audit] runs): this one plus the `weekly-rulings-hits` artifacts of
-        # up to N-1 earlier runs on this branch, newest first (only full runs upload one).
+        # up to N-1 earlier runs, newest first (only full runs upload one). As for the previous
+        # run and the baseline, only completed, not cancelled runs on the default branch count
+        # (#736): a cancelled run's partial rulings-run.tsv would make a ruling look unhit.
         if: needs.plan.outputs.mode == 'weekly'
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           n=$(python3 -c "import tomllib; print(tomllib.load(open('docs/testing/rulings.toml', 'rb'))['audit']['runs'])")
           i=0
           for id in $(gh api "repos/${{ github.repository }}/actions/artifacts?name=weekly-rulings-hits&per_page=100" \
             --jq '.artifacts[] | select(.expired | not)
                   | select(.workflow_run.id != ${{ github.run_id }})
-                  | select(.workflow_run.head_branch == "${{ github.ref_name }}")
-                  | .workflow_run.id' | head -n $((n - 1))); do
+                  | select(.workflow_run.head_branch == env.DEFAULT_BRANCH)
+                  | .workflow_run.id'); do
+            [ "$i" -ge $((n - 1)) ] && break
+            if [ "$(gh api "repos/${{ github.repository }}/actions/runs/$id" \
+                  --jq '.status == "completed" and .conclusion != "cancelled"')" != true ]; then
+              continue
+            fi
             gh run download "$id" -n weekly-rulings-hits -D "rulings-history/$(printf %02d "$i")-$id"
             i=$((i + 1))
           done
-          echo "$i earlier full run(s) for the hit audit (N = $n)"
+          echo "$i earlier full run(s) on $DEFAULT_BRANCH for the hit audit (N = $n)"
       - name: Report
         id: report
         run: |

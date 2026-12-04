@@ -118,6 +118,11 @@ pub struct Side {
     /// re-prepared on next use even when `fresh == false`, so A and B cannot drift when
     /// `mysql_async`'s client statement cache evicts entries at different times.
     stale_prepared_texts: HashSet<String>,
+    /// Whether the last [`Side::prepared`] call sent a COM_STMT_PREPARE for its text: the
+    /// text's first use on this connection (also after a reconnect), or a `fresh` / stale
+    /// re-prepare. Its round trip then includes the PREPARE. A statement that the driver's
+    /// own cache evicted and prepares again is not seen here.
+    prepare_sent: bool,
     session_log: Vec<String>,
     /// Whether the current connection uses TLS (for the banner).
     pub using_tls: bool,
@@ -171,6 +176,7 @@ impl Side {
             conn: None,
             prepared_texts: HashSet::new(),
             stale_prepared_texts: HashSet::new(),
+            prepare_sent: false,
             session_log: Vec::new(),
             using_tls: false,
         })
@@ -280,6 +286,7 @@ impl Side {
         params: &[Value],
         fresh: bool,
     ) -> (Option<PrepareMeta>, Outcome) {
+        self.prepare_sent = false;
         if let Err(o) = self.connect_if_needed().await {
             return (None, o);
         }
@@ -287,8 +294,13 @@ impl Side {
         let Some(conn) = self.conn.as_mut() else {
             return (None, Outcome::Client("not connected".into()));
         };
-        let stale = self.stale_prepared_texts.remove(sql);
-        if (fresh || stale) && self.prepared_texts.remove(sql) {
+        let (close_first, prepare_sent) = plan_prepare(
+            &mut self.prepared_texts,
+            &mut self.stale_prepared_texts,
+            sql,
+            fresh,
+        );
+        if close_first {
             // From the cache, without a round trip (unless the cache dropped it already: then
             // this prepares it, and the close below drops that one again).
             let close = async {
@@ -313,6 +325,7 @@ impl Side {
                 }
             }
         }
+        self.prepare_sent = prepare_sent;
         let stmt = match tokio::time::timeout(timeout, conn.prep(sql)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
@@ -345,6 +358,11 @@ impl Side {
         let out = finish(timeout, fut).await;
         self.drop_conn_on_client_error(&out);
         (Some(meta), out)
+    }
+
+    /// Whether the last [`Side::prepared`] call sent a PREPARE (see `prepare_sent`).
+    pub fn prepare_sent(&self) -> bool {
+        self.prepare_sent
     }
 
     /// After a client-side error the connection state is unknown: reconnect next time.
@@ -428,6 +446,23 @@ async fn finish(
     }
 }
 
+/// What [`Side::prepared`] does for `sql`, from the texts prepared on the current connection
+/// (`prepared`) and those a session statement made stale: `(close_first, prepare_sent)`.
+/// With `fresh`, or a stale text, an earlier statement with this text is closed first and the
+/// text leaves `prepared`. `prepare_sent`: the text is not prepared on this connection (its
+/// first use, also after a reconnect, which clears both sets; or it was closed just now), so
+/// the driver sends a PREPARE before the EXECUTE. The text always leaves `stale`.
+pub fn plan_prepare(
+    prepared: &mut HashSet<String>,
+    stale: &mut HashSet<String>,
+    sql: &str,
+    fresh: bool,
+) -> (bool, bool) {
+    let was_stale = stale.remove(sql);
+    let close_first = (fresh || was_stale) && prepared.remove(sql);
+    (close_first, !prepared.contains(sql))
+}
+
 /// Reads the first result set (or OK) and drains any further ones.
 async fn collect<P: mysql_async::prelude::Protocol>(
     res: &mut mysql_async::QueryResult<'_, '_, P>,
@@ -455,4 +490,36 @@ async fn collect<P: mysql_async::prelude::Protocol>(
         rows,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_use_of_a_text_sends_a_prepare_and_a_second_use_does_not() {
+        let (mut p, mut s) = (HashSet::new(), HashSet::new());
+        let plan = |p: &mut HashSet<String>, s: &mut HashSet<String>, fresh| {
+            let r = plan_prepare(p, s, "q", fresh);
+            // As `Side::prepared` does after a PREPARE that succeeded.
+            p.insert("q".to_string());
+            r
+        };
+        // First use on the connection: PREPARE. Second use: the driver's cache, no PREPARE.
+        assert_eq!(plan(&mut p, &mut s, false), (false, true));
+        assert_eq!(plan(&mut p, &mut s, false), (false, false));
+        // fresh: the earlier statement is closed and the text prepared again.
+        assert_eq!(plan(&mut p, &mut s, true), (true, true));
+        assert_eq!(plan(&mut p, &mut s, false), (false, false));
+        // Stale after a session statement (`log_session`): closed and prepared again, once.
+        s.insert("q".to_string());
+        assert_eq!(plan(&mut p, &mut s, false), (true, true));
+        assert!(s.is_empty());
+        assert_eq!(plan(&mut p, &mut s, false), (false, false));
+        // A reconnect clears both sets: the next use is a first use again.
+        p.clear();
+        assert_eq!(plan(&mut p, &mut s, false), (false, true));
+        // fresh on a text never prepared here: nothing to close, a PREPARE.
+        assert_eq!(plan_prepare(&mut p, &mut s, "r", true), (false, true));
+    }
 }

@@ -9,6 +9,10 @@
 //! sysbench p50 / p99, so both suites' numbers mean the same thing.
 //!
 //! Timing is a side record: it never touches a verdict or a count.
+//!
+//! A prepared execution whose round trip includes a PREPARE (the text's first use on the
+//! connection, after a reconnect, or a fresh / stale re-prepare) is not timed either: it is
+//! not an EXECUTE's latency, and with few timed statements per type it would move p99.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -113,6 +117,10 @@ pub struct Latency {
     /// statement's latency, and timing only the pairs both sides answered keeps A's and B's
     /// histograms over the same statements.
     pub not_timed: u64,
+    /// Prepared executions not timed because A or B sent a PREPARE in the same round trip
+    /// (both sides answered). A statement that mysql_async evicted from its own statement
+    /// cache and prepares again is not seen, so its execution is still timed.
+    pub not_timed_prepare: u64,
 }
 
 fn answered(o: &Outcome) -> bool {
@@ -125,13 +133,25 @@ impl Latency {
             group_of,
             by: BTreeMap::new(),
             not_timed: 0,
+            not_timed_prepare: 0,
         }
     }
 
-    /// One statement's round trip on both sides (`template`'s group), when both answered.
-    pub fn record(&mut self, template: &str, a: (&Outcome, Duration), b: (&Outcome, Duration)) {
+    /// One statement's round trip on both sides (`template`'s group), when both answered and
+    /// neither round trip included a PREPARE (`prepare_sent`, on A or B).
+    pub fn record(
+        &mut self,
+        template: &str,
+        a: (&Outcome, Duration),
+        b: (&Outcome, Duration),
+        prepare_sent: bool,
+    ) {
         if !answered(a.0) || !answered(b.0) {
             self.not_timed += 1;
+            return;
+        }
+        if prepare_sent {
+            self.not_timed_prepare += 1;
             return;
         }
         let g = (self.group_of)(template);
@@ -180,8 +200,11 @@ impl Latency {
         json!({
             "unit": "ms",
             "histogram": "sysbench 1.0: 1024 logarithmic slots, 0.001 to 100000 ms",
-            "timed": "each statement's round trip (text and prepared), when both sides answered",
+            "timed": "each statement's round trip (text and prepared), when both sides answered and \
+                      neither sent a PREPARE in it (a statement mysql_async evicts from its own \
+                      cache and prepares again is not seen, and is still timed)",
             "not_timed": self.not_timed,
+            "not_timed_prepare": self.not_timed_prepare,
             "groups": groups,
         })
     }
@@ -209,6 +232,12 @@ impl Latency {
             println!(
                 "not timed: {} statement(s) where A or B answered an error",
                 self.not_timed
+            );
+        }
+        if self.not_timed_prepare > 0 {
+            println!(
+                "not timed: {} prepared execution(s) that included the PREPARE on A or B",
+                self.not_timed_prepare
             );
         }
     }
@@ -281,10 +310,12 @@ mod tests {
             }
         });
         let ms = Duration::from_millis;
-        l.record("os_x", (&rows(), ms(2)), (&rows(), ms(4)));
-        l.record("os_x", (&rows(), ms(2)), (&err(), ms(1)));
-        l.record("sl_y", (&err(), ms(2)), (&rows(), ms(1)));
+        l.record("os_x", (&rows(), ms(2)), (&rows(), ms(4)), false);
+        l.record("os_x", (&rows(), ms(2)), (&err(), ms(1)), false);
+        l.record("sl_y", (&err(), ms(2)), (&rows(), ms(1)), true);
         assert_eq!(l.not_timed, 2);
+        // An error with a PREPARE is counted as an error, as before.
+        assert_eq!(l.not_timed_prepare, 0);
         assert_eq!(l.histogram("order_status", "A").unwrap().total(), 1);
         assert_eq!(l.histogram("order_status", "B").unwrap().total(), 1);
         assert!(l.histogram("other", "A").is_none());
@@ -295,5 +326,26 @@ mod tests {
         let p50: f64 = b["p50_ms"].as_str().unwrap().parse().unwrap();
         assert!((p50 - 4.0).abs() < 0.05, "{p50}");
         assert_eq!(b["buckets"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn executions_that_sent_a_prepare_are_not_timed() {
+        let mut l = Latency::new(|_| "order_status");
+        let ms = Duration::from_millis;
+        l.record("os_x", (&rows(), ms(50)), (&rows(), ms(60)), true);
+        l.record("os_x", (&rows(), ms(2)), (&rows(), ms(3)), false);
+        assert_eq!((l.not_timed, l.not_timed_prepare), (0, 1));
+        for side in ["A", "B"] {
+            assert_eq!(l.histogram("order_status", side).unwrap().total(), 1);
+        }
+        let j = l.to_json();
+        assert_eq!(j["not_timed"], 0);
+        assert_eq!(j["not_timed_prepare"], 1);
+        let p99: f64 = j["groups"]["order_status"]["A"]["p99_ms"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((p99 - 2.0).abs() < 0.05, "{p99}");
     }
 }

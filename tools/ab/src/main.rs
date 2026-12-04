@@ -363,10 +363,17 @@ impl Report {
     }
 
     /// One compared statement's round trip on A and on B, into the latency record (if any).
+    /// `prepare_sent`: either side sent a PREPARE in that round trip (prepared protocol only).
     /// Called after `record`, with the same outcomes; it changes no verdict and no count.
-    fn time(&mut self, case: &Case, a: (&Outcome, Duration), b: (&Outcome, Duration)) {
+    fn time(
+        &mut self,
+        case: &Case,
+        a: (&Outcome, Duration),
+        b: (&Outcome, Duration),
+        prepare_sent: bool,
+    ) {
         if let Some(l) = &mut self.latency {
-            l.record(&case.template, a, b);
+            l.record(&case.template, a, b, prepare_sent);
         }
     }
 
@@ -590,7 +597,7 @@ async fn run_case(
         if let Err(e) = report.record(case, "text", &text_sql, ra, rb, &v) {
             eprintln!("cannot write report: {e}");
         }
-        report.time(case, (&oa, ta), (&ob, tb));
+        report.time(case, (&oa, ta), (&ob, tb), false);
     }
     if cli.protocol != Protocols::Text && case.prepared {
         let params: Vec<_> = case.params.iter().map(Param::to_value).collect();
@@ -598,10 +605,12 @@ async fn run_case(
         let t = Instant::now();
         let (pa, oa) = a.prepared(&case.sql, &params, fresh).await;
         let ta = t.elapsed();
+        let prepare_sent_a = a.prepare_sent();
         let mark = probe.mark(b).await;
         let t = Instant::now();
         let (pb, ob) = b.prepared(&case.sql, &params, fresh).await;
         let tb = t.elapsed();
+        let prepare_sent = prepare_sent_a || b.prepare_sent();
         let route = probe.route(b, mark).await;
         if cli.plan_cache {
             plan_cache_check(case, &params, a, b, report).await;
@@ -643,7 +652,7 @@ async fn run_case(
         if let Err(e) = report.record(case, "ps", &case.sql, ra, rb, &v) {
             eprintln!("cannot write report: {e}");
         }
-        report.time(case, (&oa, ta), (&ob, tb));
+        report.time(case, (&oa, ta), (&ob, tb), prepare_sent);
     }
 }
 
@@ -1033,6 +1042,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn case(template: &str) -> Case {
         Case {
@@ -1136,7 +1146,7 @@ mod tests {
                     .record(&c, protocol, &c.sql, side(oa), side(ob), v)
                     .unwrap();
                 let ms = Duration::from_millis(1 + i as u64);
-                report.time(&c, (oa, ms), (ob, ms * 3));
+                report.time(&c, (oa, ms), (ob, ms * 3), false);
             }
         }
         report.mismatches.flush().unwrap();
@@ -1191,5 +1201,60 @@ mod tests {
         assert!(l.histogram("stock_level", "A").is_none());
         assert!(l.histogram("payment", "A").is_none());
         assert!(l.histogram("new_order", "A").is_none());
+    }
+
+    #[test]
+    fn first_prepared_use_is_not_timed_and_second_use_is() {
+        let dir = std::env::temp_dir().join(format!("tidb-ab-prepare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| BufWriter::new(File::create(dir.join(name)).unwrap());
+        let mut report = Report {
+            plan_cache: BTreeMap::new(),
+            plan_cache_diffs: Vec::new(),
+            counts: BTreeMap::new(),
+            skipped: BTreeMap::new(),
+            mismatches: open("mismatches.jsonl"),
+            unsupported: open("unsupported.jsonl"),
+            results: open("results.jsonl"),
+            report_rows: 20,
+            verbose: false,
+            ledger: Ledger::parse("").unwrap(),
+            latency: Some(latency::Latency::new(tpcc::transaction_type)),
+        };
+        let c = case("os_customer_by_id");
+        // Each side's texts prepared on its connection, as `Side::prepared` keeps them.
+        let mut sides: [(HashSet<String>, HashSet<String>); 2] = Default::default();
+        let (oa, ob) = (rows("1"), rows("1"));
+        for (n, ms) in [(1, 40), (2, 2)] {
+            let mut sent = false;
+            for (prepared, stale) in &mut sides {
+                let (_, s) = exec::plan_prepare(prepared, stale, &c.sql, c.execute == 1);
+                prepared.insert(c.sql.clone());
+                sent |= s;
+            }
+            assert_eq!(sent, n == 1, "use {n}");
+            let side = |o| SideResult {
+                prepare: None,
+                outcome: o,
+            };
+            report
+                .record(&c, "ps", &c.sql, side(&oa), side(&ob), &Verdict::Match)
+                .unwrap();
+            let d = Duration::from_millis(ms);
+            report.time(&c, (&oa, d), (&ob, d), sent);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        // Both uses are counted as matches; only the second one is timed.
+        assert_eq!(
+            report.counts[&("os_customer_by_id".to_string(), "ps")].matched,
+            2
+        );
+        let l = report.latency.unwrap();
+        assert_eq!((l.not_timed, l.not_timed_prepare), (0, 1));
+        for side in ["A", "B"] {
+            let h = l.histogram("order_status", side).unwrap();
+            assert_eq!(h.total(), 1, "{side}");
+            assert!((h.percentile(1.0).unwrap() - 2.0).abs() < 0.05, "{side}");
+        }
     }
 }
