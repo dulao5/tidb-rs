@@ -978,5 +978,69 @@ class ModesSideBySideTest(unittest.TestCase):
         self.assertEqual(r.percentile([5], 0.99), 5)
 
 
+class CutOffResultsTest(unittest.TestCase):
+    """#706: a tidb-ab file cut off mid-write (the integration tests' time budget killed ab) is
+    reported, never a traceback and never a clean part; any other unreadable line is RED."""
+
+    # The last line of run 47366587569's ab-integrationtest/results.jsonl.
+    CUT = '{"cause":{"line":103,"sql":"'
+
+    def test_truncated_last_line_is_left_out_and_incomplete(self):
+        with tempfile.TemporaryDirectory() as d:
+            it_results(f"{d}/part-integrationtest", [("a/t", "match"), ("a/t", "match")])
+            with open(f"{d}/part-integrationtest/ab-integrationtest/results.jsonl", "a") as f:
+                f.write(self.CUT)
+            rc, first = report(d, parts="integrationtest")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**INCOMPLETE**"), first)
+            text = read(f"{d}/report.md")
+            self.assertIn("| integrationtest | **INCOMPLETE** |", text)
+            self.assertIn("- `part-integrationtest/ab-integrationtest/results.jsonl` line 3: the last line is cut "
+                          "off (tidb-ab stopped mid-write); `integrationtest` is INCOMPLETE", text)
+            # The whole lines still count.
+            self.assertIn("2 match", text)
+
+    def test_truncated_last_line_does_not_hide_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            it_results(f"{d}/part-integrationtest", [("a/t", "match"), ("a/t", "mismatch")])
+            with open(f"{d}/part-integrationtest/ab-integrationtest/results.jsonl", "a") as f:
+                f.write(self.CUT)
+            rc, first = report(d, parts="integrationtest")
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
+
+    def test_truncated_tpcc_round_is_incomplete_in_its_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            os.makedirs(f"{d}/ab-tpcc-fallback")
+            with open(f"{d}/ab-tpcc-fallback/results.jsonl", "w") as f:
+                f.write(json.dumps({"template": "t", "protocol": "text", "verdict": "match"}) + "\n" + self.CUT)
+            rc, _ = report(d, parts="tpcc")
+            self.assertEqual(rc, 2)
+            self.assertIn("| tpcc | **INCOMPLETE** | ok | **INCOMPLETE** |", read(f"{d}/report.md"))
+
+    def test_malformed_line_before_the_last_is_red_and_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            it_results(f"{d}/part-integrationtest", [("a/t", "match")])
+            path = f"{d}/part-integrationtest/ab-integrationtest/results.jsonl"
+            with open(path, "a") as f:
+                f.write("not json\n" + json.dumps({"template": "a/t", "protocol": "text", "verdict": "match",
+                                                    "query": "select 1", "line": 2}) + "\n")
+            out = os.path.join(d, "report.md")
+            exp = os.path.join(d, "it-expected.json")
+            with open(exp, "w") as f:
+                json.dump({}, f)
+            census_file(os.path.join(d, "census-default", "integrationtest"), "integrationtest")
+            p = subprocess.run([sys.executable, os.path.join(HERE, "report.py"), "--in", d, "--parts",
+                                "integrationtest", "--out", out, "--it-expected", exp],
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 1)
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertIn("part-integrationtest/ab-integrationtest/results.jsonl line 2: not JSON", p.stderr)
+            text = read(out)
+            self.assertTrue(text.startswith("**RED**"), text[:80])
+            self.assertIn("- **`part-integrationtest/ab-integrationtest/results.jsonl` line 2: not JSON** (", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -164,6 +164,65 @@ def executable(classified):
 
 PERF_DROP = 0.15
 
+# Problems found in tidb-ab's .jsonl files, by path: ("truncated", line) for a final line cut off
+# without its newline (tidb-ab stopped mid-write, e.g. killed by the integration tests' time
+# budget), ("malformed", line, error) for any other line that is not JSON. Both lines are left
+# out of every count, and both are reported (section_jsonl_problems): a cut-off file makes its
+# part INCOMPLETE, a malformed one RED (#706).
+JSONL_PROBLEMS = {}
+
+
+def read_jsonl(path):
+    """The records of one tidb-ab .jsonl file, without the lines JSONL_PROBLEMS records."""
+    with open(path) as f:
+        text = f.read()
+    lines = text.split("\n")
+    out = []
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except ValueError as e:
+            # Only the last line can lack its newline; anything else is not a cut-off write.
+            if JSONL_PROBLEMS.get(path, ("",))[0] == "malformed":
+                continue  # the first malformed line is the one reported
+            if i == len(lines) - 1:
+                JSONL_PROBLEMS[path] = ("truncated", i + 1)
+            else:
+                JSONL_PROBLEMS[path] = ("malformed", i + 1, str(e))
+    return out
+
+
+def jsonl_owner(path):
+    """(part, mode or None) of a tidb-ab output file, by its directory."""
+    d = os.path.basename(os.path.dirname(path))
+    part, mode = MODE_RESULT_DIRS.get(d, (RESULT_DIRS.get(d, "ab"), None))
+    return part, mode
+
+
+def scan_jsonl(base):
+    """Reads every .jsonl under `base` once, so JSONL_PROBLEMS is complete before the verdict."""
+    for path in sorted(glob.glob(os.path.join(base, "**", "*.jsonl"), recursive=True)):
+        read_jsonl(path)
+    return {p: v for p, v in JSONL_PROBLEMS.items() if os.path.realpath(p).startswith(os.path.realpath(base))}
+
+
+def section_jsonl_problems(base, problems, lines):
+    if not problems:
+        return
+    lines.append("Results cut off or unreadable (the lines are left out of every count):")
+    for path, prob in sorted(problems.items()):
+        part, mode = jsonl_owner(path)
+        who = f"`{part}`" + (f" (`--new-stack={mode}`)" if mode else "")
+        rel = os.path.relpath(path, base)
+        if prob[0] == "truncated":
+            lines.append(f"- `{rel}` line {prob[1]}: the last line is cut off (tidb-ab stopped mid-write); "
+                         f"{who} is INCOMPLETE")
+        else:
+            lines.append(f"- **`{rel}` line {prob[1]}: not JSON** ({prob[2]}); {who} is RED")
+    lines.append("")
+
 
 def wrong_results(base, expected=None):
     """Parts whose raw results show a wrong result, whatever their status says. Integration-test
@@ -175,8 +234,7 @@ def wrong_results(base, expected=None):
     # ab-integrationtest/ to the integrationtest part.
     for path in glob.glob(os.path.join(base, "**", "results.jsonl"), recursive=True):
         part = RESULT_DIRS.get(os.path.basename(os.path.dirname(path)), "ab")
-        with open(path) as f:
-            rows = [json.loads(line) for line in f if line.strip()]
+        rows = read_jsonl(path)
         n = sum(1 for r in rows if r.get("verdict") == "mismatch"
                 and not (part == "integrationtest" and it_key(r) in expected))
         if n:
@@ -227,8 +285,7 @@ def mode_wrong(base):
         key = MODE_RESULT_DIRS.get(os.path.basename(os.path.dirname(path)))
         if not key:
             continue
-        with open(path) as f:
-            n = sum(1 for line in f if line.strip() and json.loads(line).get("verdict") == "mismatch")
+        n = sum(1 for r in read_jsonl(path) if r.get("verdict") == "mismatch")
         if n:
             out[key] = f"{n} mismatches"
     for key, name in MODE_CLASSIFIED.items():
@@ -298,29 +355,25 @@ def integration(base, expected=None):
         return None
     totals, tests, reasons, errors, mismatches, known = Counter(), defaultdict(Counter), Counter(), Counter(), [], []
     ran, rejected, causes, a_only = {}, Counter(), Counter(), Counter()
-    with open(hits[0]) as f:
-        for line in f:
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            v = r.get("verdict", "?")
-            totals[v] += 1
-            tests[r.get("template", "?")][v] += 1
-            if v in SENT:
-                ran[it_key(r)] = v
-            if v == "b_set_rejected" or (v == "b_error" and r.get("kind") == "use rejected"):
-                rejected[norm_sql(r.get("query", ""))] += 1
-            elif v == "skipped":
-                cause = r.get("cause") or {}
-                # A session binding ran on A only (a write B never runs): not a rejection.
-                target = a_only if cause.get("var") == A_ONLY_CAUSE else causes
-                target[norm_sql(cause.get("sql", "?"))] += 1
-            if v == "unsupported":
-                reasons[reason(r.get("detail") or r.get("kind") or "")] += 1
-            elif v == "b_error":
-                errors[f"{r.get('kind', '')}: {reason(r.get('detail') or '')}"] += 1
-            elif v == "mismatch":
-                (known if it_key(r) in expected else mismatches).append(r)
+    for r in read_jsonl(hits[0]):
+        v = r.get("verdict", "?")
+        totals[v] += 1
+        tests[r.get("template", "?")][v] += 1
+        if v in SENT:
+            ran[it_key(r)] = v
+        if v == "b_set_rejected" or (v == "b_error" and r.get("kind") == "use rejected"):
+            rejected[norm_sql(r.get("query", ""))] += 1
+        elif v == "skipped":
+            cause = r.get("cause") or {}
+            # A session binding ran on A only (a write B never runs): not a rejection.
+            target = a_only if cause.get("var") == A_ONLY_CAUSE else causes
+            target[norm_sql(cause.get("sql", "?"))] += 1
+        if v == "unsupported":
+            reasons[reason(r.get("detail") or r.get("kind") or "")] += 1
+        elif v == "b_error":
+            errors[f"{r.get('kind', '')}: {reason(r.get('detail') or '')}"] += 1
+        elif v == "mismatch":
+            (known if it_key(r) in expected else mismatches).append(r)
     # Fixed: the statement ran on tidb-rs this time and did not mismatch (not merely skipped).
     seen = {it_key(r) for r in known}
     fixed = sorted((k, ran[k]) for k in expected if k in ran and k not in seen)
@@ -449,14 +502,10 @@ def blocks_from(base, dir_glob):
     if not base:
         return out
     for path in glob.glob(os.path.join(base, "**", dir_glob, "unsupported.jsonl"), recursive=True):
-        with open(path) as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                r = json.loads(line)
-                msg = ((r.get("b") or {}).get("error") or {}).get("message", "")
-                m = BLOCK_RE.search(msg)
-                out[m.group(1) if m else "(not a boundary stub)"] += 1
+        for r in read_jsonl(path):
+            msg = ((r.get("b") or {}).get("error") or {}).get("message", "")
+            m = BLOCK_RE.search(msg)
+            out[m.group(1) if m else "(not a boundary stub)"] += 1
     return out
 
 
@@ -1074,12 +1123,10 @@ def ruled_records(base):
     """Statements recorded as `ruled` (any part), as (unit, line, ruling kind, query)."""
     out = []
     for path in glob.glob(os.path.join(base, "**", "results.jsonl"), recursive=True):
-        with open(path) as f:
-            for line in f:
-                r = json.loads(line) if line.strip() else {}
-                if r.get("verdict") == "ruled":
-                    out.append((r.get("template", "?"), r.get("line", "-"),
-                                r.get("ruling") or r.get("kind", ""), r.get("query", "")))
+        for r in read_jsonl(path):
+            if r.get("verdict") == "ruled":
+                out.append((r.get("template", "?"), r.get("line", "-"),
+                            r.get("ruling") or r.get("kind", ""), r.get("query", "")))
     return out
 
 
@@ -1358,6 +1405,19 @@ def main():
             status[p] = "fail"
         elif status.get(p) == "ok" and any(v in ("incomplete", "missing") for v in ms.values()):
             status[p] = "incomplete"
+    # tidb-ab files cut off mid-write (INCOMPLETE) or with a line that is not JSON (RED): never a
+    # clean part (#706).
+    jsonl_problems = scan_jsonl(args.inp)
+    for path, prob in jsonl_problems.items():
+        part, mode = jsonl_owner(path)
+        bad = "fail" if prob[0] == "malformed" else "incomplete"
+        print(f"{os.path.relpath(path, args.inp)} line {prob[1]}: "
+              + (f"not JSON: {prob[2]}" if bad == "fail" else "the last line is cut off"), file=sys.stderr)
+        target = part if part in status else next(iter(status))
+        if bad == "fail" or status[target] == "ok":
+            status[target] = bad
+        if mode and part in modes and (bad == "fail" or modes[part][mode] == "ok"):
+            modes[part][mode] = bad
     prev_cen = census_totals(census(args.previous)[0])
     # The baseline only counts when it is another run than the previous one.
     baseline = args.baseline
@@ -1465,6 +1525,7 @@ def main():
         for p in expected:
             lines.append(f"| {p} | {icon.get(status[p], status[p])} |")
         lines.append("")
+    section_jsonl_problems(args.inp, jsonl_problems, lines)
     prev_name = run_name(args.previous, args.previous_run)
     base_name = run_name(baseline, args.baseline_run)
     if prev_name:
