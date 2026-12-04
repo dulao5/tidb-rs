@@ -1,12 +1,11 @@
 //! go-file: pkg/planner/core/rule_max_min_eliminate.go
 //!
-//! `MaxMinEliminator` (block D09.9, Part 1): eliminates single `MAX`/`MIN` scalar aggregations
+//! `MaxMinEliminator` (block D09.9, Parts 1 and 2): eliminates single `MAX`/`MIN` scalar aggregations
 //! into `Agg -> Limit 1 -> Sort -> [Selection(not(isnull(x)))] -> Child`, and splits multi-agg
 //! `MAX`/`MIN` queries whose columns can each use an index.
 //!
-//! - `composeAggsByInnerJoin` and `appendEliminateMultiMinMaxTraceStep` belong to D09.9 Part 2
-//!   (waiting for full `LogicalJoin` / `BuildLogicalJoinSchema`, D09.3). When a multi-agg query
-//!   passes `split_agg_func_and_check_indices`, `eliminate_max_min` returns `blocked-by:D09.3`.
+//! - `composeAggsByInnerJoin` and `appendEliminateMultiMinMaxTraceStep` (D09.9 Part 2) came with
+//!   the join reorder (D09.10, spec `specs/D09.10-join-reorder/spec.md` §3.1).
 //! - `LogicalCTE` does not exist in `LogicalKind` yet (D09.5); the CTE skip at the top of
 //!   `eliminateMaxMin` is added when D09.5 introduces `LogicalCTE` (D09.9 spec §5).
 //! - At `detach_cond_and_build_range_for_index` and `prune_columns` (where Go swallows errors),
@@ -17,7 +16,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::{blocked, blocked_by};
+use tidb_base::blocked::blocked_by;
 use tidb_base::mysql::{self, has_not_null_flag};
 use tidb_expression::util::extract_columns;
 use tidb_expression::{Column, Expr, ExprRef, new_schema};
@@ -27,9 +26,10 @@ use tidb_types::field_type::new_field_type;
 use crate::arena::PlanId;
 use crate::base::{self, LogicalKind, LogicalOptRule, LogicalPlan};
 use crate::core::rule_util::new_function_internal_or_blocked;
+use crate::logicalop::logical_join::build_logical_join_schema;
 use crate::logicalop::{
-    DataSource, LogicalAggregation, LogicalLimit, LogicalSchemaProducer, LogicalSelection,
-    LogicalSort, new_base_logical_plan,
+    DataSource, JoinType, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalSchemaProducer,
+    LogicalSelection, LogicalSort, new_base_logical_plan,
 };
 use crate::planctx::PlanCtx;
 use crate::ranger::detacher::{detach_cond_and_build_range_for_index, detach_conds_for_column};
@@ -48,6 +48,34 @@ use crate::util::optimizetrace::LogicalOptimizeOp;
 pub struct MaxMinEliminator;
 
 impl MaxMinEliminator {
+    /// composeAggsByInnerJoin composes the scalar aggregations by cartesianJoin.
+    // go: MaxMinEliminator.composeAggsByInnerJoin L1 [M-PLAN]
+    fn compose_aggs_by_inner_join(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        origin_agg: PlanId,
+        aggs: &[PlanId],
+        opt: &LogicalOptimizeOp,
+    ) -> PlanId {
+        let mut plan = aggs[0];
+        let mut joins = Vec::new();
+        for &agg in &aggs[1..] {
+            let offset = ctx.arena.get(plan).query_block_offset();
+            let mut join = LogicalJoin::init(ctx, offset);
+            join.join_type = JoinType::InnerJoin;
+            join.set_children(vec![plan, agg]);
+            let schema = build_logical_join_schema(JoinType::InnerJoin, &join, &ctx.arena);
+            join.sp.set_schema(Some(schema));
+            join.cartesian_join = true;
+            joins.push(trace_id(&join));
+            plan = ctx.arena.alloc(Box::new(join));
+        }
+        let origin = trace_id(ctx.arena.get(origin_agg));
+        let agg_traces: Vec<TraceId> = aggs.iter().map(|&a| trace_id(ctx.arena.get(a))).collect();
+        append_eliminate_multi_min_max_trace_step(origin, &agg_traces, &joins, opt);
+        plan
+    }
+
     /// checkColCanUseIndex checks whether there is an AccessPath satisfying:
     /// 1. all of the selection's conditions can be pushed down as AccessConds of the path.
     /// 2. the path can keep order for `col` after pushing down the conditions.
@@ -336,7 +364,7 @@ impl MaxMinEliminator {
     }
 
     /// eliminateMaxMin tries to convert max/min to Limit+Sort operators.
-    // go: MaxMinEliminator.eliminateMaxMin L2 (Result for blocked propagation; composeAggsByInnerJoin is D09.9 Part 2 / D09.3; LogicalCTE wait for D09.5)
+    // go: MaxMinEliminator.eliminateMaxMin L2 (Result for blocked propagation; LogicalCTE wait for D09.5)
     fn eliminate_max_min(
         &self,
         ctx: &mut PlanCtx<'_>,
@@ -392,8 +420,7 @@ impl MaxMinEliminator {
             for agg_i in &mut aggs {
                 *agg_i = self.eliminate_single_max_min(ctx, *agg_i, opt)?;
             }
-            // glue: blocked-by:D09.3 (MaxMinEliminator.composeAggsByInnerJoin: Part 2 joins split max/min aggs with LogicalJoin)
-            return Err(blocked("D09.3", "MaxMinEliminator.composeAggsByInnerJoin"));
+            return Ok(self.compose_aggs_by_inner_join(ctx, p, &aggs, opt));
         }
         Ok(p)
     }
@@ -486,6 +513,50 @@ fn append_eliminate_single_max_min_trace(
         buffer
     };
     opt.append_step_to_current(agg.1 as isize, agg.0, reason, action);
+}
+
+// go: appendEliminateMultiMinMaxTraceStep L1
+fn append_eliminate_multi_min_max_trace_step(
+    origin_agg: TraceId,
+    aggs: &[TraceId],
+    joins: &[TraceId],
+    opt: &LogicalOptimizeOp,
+) {
+    let action = || {
+        let mut buffer = format!("{}_{} splited into [", origin_agg.0, origin_agg.1);
+        for (i, agg) in aggs.iter().enumerate() {
+            if i > 0 {
+                buffer.push(',');
+            }
+            let _ = write!(buffer, "{}_{}", agg.0, agg.1);
+        }
+        buffer.push_str("], and add [");
+        for (i, join) in joins.iter().enumerate() {
+            if i > 0 {
+                buffer.push(',');
+            }
+            let _ = write!(buffer, "{}_{}", join.0, join.1);
+        }
+        let _ = write!(
+            buffer,
+            "] to connect them during eliminating {}_{} multi min/max functions",
+            origin_agg.0, origin_agg.1
+        );
+        buffer
+    };
+    let reason = || {
+        let mut buffer =
+            String::from("each column is sorted and can benefit from index/primary key in [");
+        for (i, agg) in aggs.iter().enumerate() {
+            if i > 0 {
+                buffer.push(',');
+            }
+            let _ = write!(buffer, "{}_{}", agg.0, agg.1);
+        }
+        buffer.push_str("] and none of them has group by clause");
+        buffer
+    };
+    opt.append_step_to_current(origin_agg.1 as isize, origin_agg.0, reason, action);
 }
 
 impl LogicalOptRule for MaxMinEliminator {
