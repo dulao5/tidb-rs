@@ -1,0 +1,61 @@
+-- tpch-q09
+select
+	nation,
+	o_year,
+	sum(amount) as sum_profit
+from
+	(
+		select
+			n_name as nation,
+			extract(year from o_orderdate) as o_year,
+			l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity as amount
+		from
+			part,
+			supplier,
+			lineitem,
+			partsupp,
+			orders,
+			nation
+		where
+			s_suppkey = l_suppkey
+			and ps_suppkey = l_suppkey
+			and ps_partkey = l_partkey
+			and p_partkey = l_partkey
+			and o_orderkey = l_orderkey
+			and s_nationkey = n_nationkey
+			and p_name like '%dim%'
+	) as profit
+group by
+	nation,
+	o_year
+order by
+	nation,
+	o_year desc;
+
++----------------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| id                                           | estRows    | task      | access object  | operator info                                                                                                                                                                                                                          |
++----------------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Sort                                         | 2406.00    | root      |                | tpch.nation.n_name, Column#51:desc                                                                                                                                                                                                     |
+| └─Projection                                 | 2406.00    | root      |                | tpch.nation.n_name, Column#51, Column#53                                                                                                                                                                                               |
+|   └─HashAgg                                  | 2406.00    | root      |                | group by:Column#57, Column#58, funcs:sum(Column#56)->Column#53, funcs:firstrow(Column#57)->tpch.nation.n_name, funcs:firstrow(Column#58)->Column#51                                                                                    |
+|     └─Projection                             | 4940954.46 | root      |                | minus(mul(tpch.lineitem.l_extendedprice, minus(1, tpch.lineitem.l_discount)), mul(tpch.partsupp.ps_supplycost, tpch.lineitem.l_quantity))->Column#56, tpch.nation.n_name->Column#57, extract(YEAR, tpch.orders.o_orderdate)->Column#58 |
+|       └─Projection                           | 4940954.46 | root      |                | tpch.lineitem.l_quantity, tpch.lineitem.l_extendedprice, tpch.lineitem.l_discount, tpch.partsupp.ps_supplycost, tpch.orders.o_orderdate, tpch.nation.n_name                                                                            |
+|         └─HashJoin                           | 4940954.46 | root      |                | inner join, equal:[eq(tpch.lineitem.l_orderkey, tpch.orders.o_orderkey)]                                                                                                                                                               |
+|           ├─TableReader(Build)               | 1500000.00 | root      |                | data:TableFullScan                                                                                                                                                                                                                     |
+|           │ └─TableFullScan                  | 1500000.00 | cop[tikv] | table:orders   | keep order:false                                                                                                                                                                                                                       |
+|           └─HashJoin(Probe)                  | 4900161.94 | root      |                | inner join, equal:[eq(tpch.lineitem.l_suppkey, tpch.partsupp.ps_suppkey) eq(tpch.lineitem.l_partkey, tpch.partsupp.ps_partkey)]                                                                                                        |
+|             ├─TableReader(Build)             | 800000.00  | root      |                | data:TableFullScan                                                                                                                                                                                                                     |
+|             │ └─TableFullScan                | 800000.00  | cop[tikv] | table:partsupp | keep order:false                                                                                                                                                                                                                       |
+|             └─HashJoin(Probe)                | 4875073.11 | root      |                | inner join, equal:[eq(tpch.lineitem.l_partkey, tpch.part.p_partkey)]                                                                                                                                                                   |
+|               ├─TableReader(Build)           | 160000.00  | root      |                | data:Selection                                                                                                                                                                                                                         |
+|               │ └─Selection                  | 160000.00  | cop[tikv] |                | like(tpch.part.p_name, "%dim%", 92)                                                                                                                                                                                                    |
+|               │   └─TableFullScan            | 200000.00  | cop[tikv] | table:part     | keep order:false                                                                                                                                                                                                                       |
+|               └─HashJoin(Probe)              | 6001215.00 | root      |                | inner join, equal:[eq(tpch.supplier.s_suppkey, tpch.lineitem.l_suppkey)]                                                                                                                                                               |
+|                 ├─HashJoin(Build)            | 10000.00   | root      |                | inner join, equal:[eq(tpch.nation.n_nationkey, tpch.supplier.s_nationkey)]                                                                                                                                                             |
+|                 │ ├─TableReader(Build)       | 25.00      | root      |                | data:TableFullScan                                                                                                                                                                                                                     |
+|                 │ │ └─TableFullScan          | 25.00      | cop[tikv] | table:nation   | keep order:false                                                                                                                                                                                                                       |
+|                 │ └─TableReader(Probe)       | 10000.00   | root      |                | data:TableFullScan                                                                                                                                                                                                                     |
+|                 │   └─TableFullScan          | 10000.00   | cop[tikv] | table:supplier | keep order:false                                                                                                                                                                                                                       |
+|                 └─TableReader(Probe)         | 6001215.00 | root      |                | data:TableFullScan                                                                                                                                                                                                                     |
+|                   └─TableFullScan            | 6001215.00 | cop[tikv] | table:lineitem | keep order:false                                                                                                                                                                                                                       |
++----------------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

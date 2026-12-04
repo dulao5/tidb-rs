@@ -1,0 +1,74 @@
+-- tpch-q08
+select
+	o_year,
+	sum(case
+		when nation = 'INDIA' then volume
+		else 0
+	end) / sum(volume) as mkt_share
+from
+	(
+		select
+			extract(year from o_orderdate) as o_year,
+			l_extendedprice * (1 - l_discount) as volume,
+			n2.n_name as nation
+		from
+			part,
+			supplier,
+			lineitem,
+			orders,
+			customer,
+			nation n1,
+			nation n2,
+			region
+		where
+			p_partkey = l_partkey
+			and s_suppkey = l_suppkey
+			and l_orderkey = o_orderkey
+			and o_custkey = c_custkey
+			and c_nationkey = n1.n_nationkey
+			and n1.n_regionkey = r_regionkey
+			and r_name = 'ASIA'
+			and s_nationkey = n2.n_nationkey
+			and o_orderdate between '1995-01-01' and '1996-12-31'
+			and p_type = 'SMALL PLATED COPPER'
+	) as all_nations
+group by
+	o_year
+order by
+	o_year;
+
++---------------------------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| id                                                      | estRows    | task      | access object  | operator info                                                                                                                                                                                                                                                        |
++---------------------------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Sort                                                    | 732.90     | root      |                | Column#61                                                                                                                                                                                                                                                            |
+| └─Projection                                            | 732.90     | root      |                | Column#61, div(Column#63, Column#64)->Column#65                                                                                                                                                                                                                      |
+|   └─HashAgg                                             | 732.90     | root      |                | group by:Column#71, funcs:sum(Column#69)->Column#63, funcs:sum(Column#70)->Column#64, funcs:firstrow(Column#71)->Column#61                                                                                                                                           |
+|     └─Projection                                        | 6909.30    | root      |                | case(eq(tpch.nation.n_name, INDIA), mul(tpch.lineitem.l_extendedprice, minus(1, tpch.lineitem.l_discount)), 0.0000)->Column#69, mul(tpch.lineitem.l_extendedprice, minus(1, tpch.lineitem.l_discount))->Column#70, extract(YEAR, tpch.orders.o_orderdate)->Column#71 |
+|       └─Projection                                      | 6909.30    | root      |                | tpch.lineitem.l_extendedprice, tpch.lineitem.l_discount, tpch.orders.o_orderdate, tpch.nation.n_name                                                                                                                                                                 |
+|         └─HashJoin                                      | 6909.30    | root      |                | inner join, equal:[eq(tpch.supplier.s_nationkey, tpch.nation.n_nationkey)]                                                                                                                                                                                           |
+|           ├─TableReader(Build)                          | 25.00      | root      |                | data:TableFullScan                                                                                                                                                                                                                                                   |
+|           │ └─TableFullScan                             | 25.00      | cop[tikv] | table:n2       | keep order:false                                                                                                                                                                                                                                                     |
+|           └─HashJoin(Probe)                             | 6909.30    | root      |                | inner join, equal:[eq(tpch.lineitem.l_suppkey, tpch.supplier.s_suppkey)]                                                                                                                                                                                             |
+|             ├─HashJoin(Build)                           | 6909.30    | root      |                | inner join, equal:[eq(tpch.lineitem.l_partkey, tpch.part.p_partkey)]                                                                                                                                                                                                 |
+|             │ ├─TableReader(Build)                      | 744.00     | root      |                | data:Selection                                                                                                                                                                                                                                                       |
+|             │ │ └─Selection                             | 744.00     | cop[tikv] |                | eq(tpch.part.p_type, "SMALL PLATED COPPER")                                                                                                                                                                                                                          |
+|             │ │   └─TableFullScan                       | 200000.00  | cop[tikv] | table:part     | keep order:false                                                                                                                                                                                                                                                     |
+|             │ └─IndexHashJoin(Probe)                    | 1829106.93 | root      |                | inner join, inner:TableReader, outer key:tpch.orders.o_orderkey, inner key:tpch.lineitem.l_orderkey, equal cond:eq(tpch.orders.o_orderkey, tpch.lineitem.l_orderkey)                                                                                                 |
+|             │   ├─HashJoin(Build)                       | 453409.64  | root      |                | inner join, equal:[eq(tpch.customer.c_custkey, tpch.orders.o_custkey)]                                                                                                                                                                                               |
+|             │   │ ├─HashJoin(Build)                     | 30000.00   | root      |                | inner join, equal:[eq(tpch.nation.n_nationkey, tpch.customer.c_nationkey)]                                                                                                                                                                                           |
+|             │   │ │ ├─HashJoin(Build)                   | 5.00       | root      |                | inner join, equal:[eq(tpch.region.r_regionkey, tpch.nation.n_regionkey)]                                                                                                                                                                                             |
+|             │   │ │ │ ├─TableReader(Build)              | 1.00       | root      |                | data:Selection                                                                                                                                                                                                                                                       |
+|             │   │ │ │ │ └─Selection                     | 1.00       | cop[tikv] |                | eq(tpch.region.r_name, "ASIA")                                                                                                                                                                                                                                       |
+|             │   │ │ │ │   └─TableFullScan               | 5.00       | cop[tikv] | table:region   | keep order:false                                                                                                                                                                                                                                                     |
+|             │   │ │ │ └─TableReader(Probe)              | 25.00      | root      |                | data:TableFullScan                                                                                                                                                                                                                                                   |
+|             │   │ │ │   └─TableFullScan                 | 25.00      | cop[tikv] | table:n1       | keep order:false                                                                                                                                                                                                                                                     |
+|             │   │ │ └─TableReader(Probe)                | 150000.00  | root      |                | data:TableFullScan                                                                                                                                                                                                                                                   |
+|             │   │ │   └─TableFullScan                   | 150000.00  | cop[tikv] | table:customer | keep order:false                                                                                                                                                                                                                                                     |
+|             │   │ └─TableReader(Probe)                  | 456922.93  | root      |                | data:Selection                                                                                                                                                                                                                                                       |
+|             │   │   └─Selection                         | 456922.93  | cop[tikv] |                | ge(tpch.orders.o_orderdate, 1995-01-01 00:00:00.000000), le(tpch.orders.o_orderdate, 1996-12-31 00:00:00.000000)                                                                                                                                                     |
+|             │   │     └─TableFullScan                   | 1500000.00 | cop[tikv] | table:orders   | keep order:false                                                                                                                                                                                                                                                     |
+|             │   └─TableReader(Probe)                    | 453409.64  | root      |                | data:TableRangeScan                                                                                                                                                                                                                                                  |
+|             │     └─TableRangeScan                      | 453409.64  | cop[tikv] | table:lineitem | range: decided by [eq(tpch.lineitem.l_orderkey, tpch.orders.o_orderkey)], keep order:false                                                                                                                                                                           |
+|             └─TableReader(Probe)                        | 10000.00   | root      |                | data:TableFullScan                                                                                                                                                                                                                                                   |
+|               └─TableFullScan                           | 10000.00   | cop[tikv] | table:supplier | keep order:false                                                                                                                                                                                                                                                     |
++---------------------------------------------------------+------------+-----------+----------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

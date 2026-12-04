@@ -1,0 +1,70 @@
+-- tpch-q07
+select
+	supp_nation,
+	cust_nation,
+	l_year,
+	sum(volume) as revenue
+from
+	(
+		select
+			n1.n_name as supp_nation,
+			n2.n_name as cust_nation,
+			extract(year from l_shipdate) as l_year,
+			l_extendedprice * (1 - l_discount) as volume
+		from
+			supplier,
+			lineitem,
+			orders,
+			customer,
+			nation n1,
+			nation n2
+		where
+			s_suppkey = l_suppkey
+			and o_orderkey = l_orderkey
+			and c_custkey = o_custkey
+			and s_nationkey = n1.n_nationkey
+			and c_nationkey = n2.n_nationkey
+			and (
+				(n1.n_name = 'JAPAN' and n2.n_name = 'INDIA')
+				or (n1.n_name = 'INDIA' and n2.n_name = 'JAPAN')
+			)
+			and l_shipdate between '1995-01-01' and '1996-12-31'
+	) as shipping
+group by
+	supp_nation,
+	cust_nation,
+	l_year
+order by
+	supp_nation,
+	cust_nation,
+	l_year;
+
++-------------------------------------------------+------------+-----------+----------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| id                                              | estRows    | task      | access object  | operator info                                                                                                                                                                                                                           |
++-------------------------------------------------+------------+-----------+----------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Sort                                            | 775.25     | root      |                | tpch.nation.n_name, tpch.nation.n_name, Column#49                                                                                                                                                                                       |
+| └─Projection                                    | 775.25     | root      |                | tpch.nation.n_name, tpch.nation.n_name, Column#49, Column#51                                                                                                                                                                            |
+|   └─HashAgg                                     | 775.25     | root      |                | group by:Column#55, Column#56, Column#57, funcs:sum(Column#54)->Column#51, funcs:firstrow(Column#55)->tpch.nation.n_name, funcs:firstrow(Column#56)->tpch.nation.n_name, funcs:firstrow(Column#57)->Column#49                           |
+|     └─Projection                                | 38838.85   | root      |                | mul(tpch.lineitem.l_extendedprice, minus(1, tpch.lineitem.l_discount))->Column#54, tpch.nation.n_name->Column#55, tpch.nation.n_name->Column#56, extract(YEAR, tpch.lineitem.l_shipdate)->Column#57                                     |
+|       └─Projection                              | 38838.85   | root      |                | tpch.lineitem.l_extendedprice, tpch.lineitem.l_discount, tpch.lineitem.l_shipdate, tpch.nation.n_name, tpch.nation.n_name                                                                                                               |
+|         └─HashJoin                              | 38838.85   | root      |                | inner join, equal:[eq(tpch.customer.c_nationkey, tpch.nation.n_nationkey)], other cond:or(and(eq(tpch.nation.n_name, "JAPAN"), eq(tpch.nation.n_name, "INDIA")), and(eq(tpch.nation.n_name, "INDIA"), eq(tpch.nation.n_name, "JAPAN"))) |
+|           ├─TableReader(Build)                  | 2.00       | root      |                | data:Selection                                                                                                                                                                                                                          |
+|           │ └─Selection                         | 2.00       | cop[tikv] |                | or(eq(tpch.nation.n_name, "INDIA"), eq(tpch.nation.n_name, "JAPAN"))                                                                                                                                                                    |
+|           │   └─TableFullScan                   | 25.00      | cop[tikv] | table:n2       | keep order:false                                                                                                                                                                                                                        |
+|           └─HashJoin(Probe)                     | 485492.10  | root      |                | inner join, equal:[eq(tpch.orders.o_custkey, tpch.customer.c_custkey)]                                                                                                                                                                  |
+|             ├─TableReader(Build)                | 150000.00  | root      |                | data:TableFullScan                                                                                                                                                                                                                      |
+|             │ └─TableFullScan                   | 150000.00  | cop[tikv] | table:customer | keep order:false                                                                                                                                                                                                                        |
+|             └─HashJoin(Probe)                   | 484093.88  | root      |                | inner join, equal:[eq(tpch.lineitem.l_orderkey, tpch.orders.o_orderkey)]                                                                                                                                                                |
+|               ├─HashJoin(Build)                 | 480097.20  | root      |                | inner join, equal:[eq(tpch.supplier.s_suppkey, tpch.lineitem.l_suppkey)]                                                                                                                                                                |
+|               │ ├─HashJoin(Build)               | 800.00     | root      |                | inner join, equal:[eq(tpch.nation.n_nationkey, tpch.supplier.s_nationkey)]                                                                                                                                                              |
+|               │ │ ├─TableReader(Build)          | 2.00       | root      |                | data:Selection                                                                                                                                                                                                                          |
+|               │ │ │ └─Selection                 | 2.00       | cop[tikv] |                | or(eq(tpch.nation.n_name, "JAPAN"), eq(tpch.nation.n_name, "INDIA"))                                                                                                                                                                    |
+|               │ │ │   └─TableFullScan           | 25.00      | cop[tikv] | table:n1       | keep order:false                                                                                                                                                                                                                        |
+|               │ │ └─TableReader(Probe)          | 10000.00   | root      |                | data:TableFullScan                                                                                                                                                                                                                      |
+|               │ │   └─TableFullScan             | 10000.00   | cop[tikv] | table:supplier | keep order:false                                                                                                                                                                                                                        |
+|               │ └─TableReader(Probe)            | 1841814.57 | root      |                | data:Selection                                                                                                                                                                                                                          |
+|               │   └─Selection                   | 1841814.57 | cop[tikv] |                | ge(tpch.lineitem.l_shipdate, 1995-01-01 00:00:00.000000), le(tpch.lineitem.l_shipdate, 1996-12-31 00:00:00.000000)                                                                                                                      |
+|               │     └─TableFullScan             | 6001215.00 | cop[tikv] | table:lineitem | keep order:false                                                                                                                                                                                                                        |
+|               └─TableReader(Probe)              | 1500000.00 | root      |                | data:TableFullScan                                                                                                                                                                                                                      |
+|                 └─TableFullScan                 | 1500000.00 | cop[tikv] | table:orders   | keep order:false                                                                                                                                                                                                                        |
++-------------------------------------------------+------------+-----------+----------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
