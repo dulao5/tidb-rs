@@ -760,7 +760,15 @@ fn index_join_side_provably_empty(
                     return true;
                 }
             }
-            _ => return true,
+            // Go's `default: return nil`. Listed one by one so that a new kind (e.g.
+            // `LogicalUnionScan`, which Go's pattern walks through) fails to compile here
+            // instead of being taken as "no index join".
+            LogicalKind::Limit
+            | LogicalKind::Sort
+            | LogicalKind::TopN
+            | LogicalKind::TableDual
+            | LogicalKind::Window
+            | LogicalKind::Join => return true,
         }
         cur = if child.children().len() == 1 {
             Some(child.children()[0])

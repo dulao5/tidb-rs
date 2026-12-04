@@ -12,10 +12,10 @@ use std::sync::Arc;
 use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
 use tidb_base::kv;
-use tidb_base::mysql::{NotNullFlag, TypeLonglong, TypeTiny, has_not_null_flag};
+use tidb_base::mysql::{NotNullFlag, PriKeyFlag, TypeLonglong, TypeTiny, has_not_null_flag};
 use tidb_expression::scalar_function::new_function_internal;
 use tidb_expression::{Column, Expr, ExprRef, new_schema};
-use tidb_model::{IndexInfo, TableInfo};
+use tidb_model::{ColumnInfo, IndexInfo, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
@@ -186,6 +186,59 @@ fn exhaust_join_with_an_index_on_the_inner_key_is_the_index_join_boundary() {
     // An index on a column that is not a join key gives no index join: not blocked.
     let l = data_source(&mut ctx, 0, None, false);
     let r = data_source(&mut ctx, 10, Some(12), false);
+    let j = join(&mut ctx, l, r, 0);
+    assert!(exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).is_ok());
+}
+
+/// A DataSource of `t2 (c11, c12)` whose int primary key is the handle (`PKIsHandle`), on
+/// column `pk_uid` (11 or 12).
+fn data_source_with_int_pk(ctx: &mut PlanCtx<'_>, pk_uid: i64) -> PlanId {
+    let col_info = |uid: i64| {
+        let mut ft = new_field_type(TypeLonglong);
+        if uid == pk_uid {
+            ft.set_flag(NotNullFlag | PriKeyFlag);
+        }
+        Arc::new(ColumnInfo {
+            id: uid,
+            field_type: ft,
+            ..Default::default()
+        })
+    };
+    let mut ds = DataSource::init(
+        ctx,
+        Arc::new(TableInfo {
+            pk_is_handle: true,
+            ..Default::default()
+        }),
+        CIStr::new("test"),
+        vec![col_info(11), col_info(12)],
+        new_schema(vec![col(11), col(12)]),
+        0,
+    );
+    ds.possible_access_paths = vec![AccessPath {
+        store_type: kv::TiKV,
+        ..Default::default()
+    }];
+    ds.base.plan.set_stats(stats(1000.0));
+    ctx.arena.alloc(Box::new(ds))
+}
+
+/// The most common index join (`orders JOIN customer ON o.c_id = c.id`): the inner table's
+/// int primary key is the join key, so `buildIndexJoinInner2TableScan` may give a candidate
+/// and the join must stop at the index join boundary, not lose it silently (review of #740).
+#[test]
+fn exhaust_join_on_the_inner_int_primary_key_is_the_index_join_boundary() {
+    let mut vars = session();
+    let mut ctx = ctx_of(&mut vars);
+    let l = data_source(&mut ctx, 0, None, false);
+    let r = data_source_with_int_pk(&mut ctx, 11);
+    let j = join(&mut ctx, l, r, 0);
+    let err = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap_err();
+    assert_eq!(blocked_by(&err), Some("D10.3"));
+
+    // The int primary key is not a join key (t2.c12): no table-scan inner side, not blocked.
+    let l = data_source(&mut ctx, 0, None, false);
+    let r = data_source_with_int_pk(&mut ctx, 12);
     let j = join(&mut ctx, l, r, 0);
     assert!(exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).is_ok());
 }
