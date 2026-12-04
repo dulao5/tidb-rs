@@ -171,24 +171,35 @@ jobs:
           pattern: part-*
           path: results
       - name: Previous run and baseline
-        # The previous run: the newest `<mode>-results` artifact of an earlier run on this
-        # branch, whatever its verdict ("Against the last run", the "last run" columns; #510).
-        # The baseline: the newest `<mode>-baseline` artifact, uploaded only by GREEN runs (or
-        # accepted by hand), so a regression stays reported until it is fixed or accepted,
+        # The previous run: the newest `<mode>-results` artifact of an earlier run on the
+        # default branch, whatever its verdict ("Against the last run", the "last run" columns;
+        # #510). The baseline: the newest `<mode>-baseline` artifact, uploaded only by GREEN runs
+        # (or accepted by hand), so a regression stays reported until it is fixed or accepted,
         # instead of becoming next week's normal (#140 review). Both looked up by name, not as
-        # "the last successful run": before Friday's weekly that is Thursday's nightly. The
-        # report names each by its own report.md and run id.
+        # "the last successful run": before Friday's weekly that is Thursday's nightly. Only
+        # completed runs count, never cancelled ones, and only runs on the default branch, so a
+        # cancelled run or a dispatch on a PR branch is never the comparison, and a dispatch on a
+        # PR branch is compared with main (#722). The report names each by its own report.md and
+        # run id.
         id: earlier
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ needs.plan.outputs.mode }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           newest() {
-            gh api "repos/${{ github.repository }}/actions/artifacts?name=$1&per_page=100" \
+            local id
+            for id in $(gh api "repos/${{ github.repository }}/actions/artifacts?name=$1&per_page=100" \
               --jq '.artifacts[] | select(.expired | not)
                     | select(.workflow_run.id != ${{ github.run_id }})
-                    | select(.workflow_run.head_branch == "${{ github.ref_name }}")
-                    | .workflow_run.id' | head -1
+                    | select(.workflow_run.head_branch == env.DEFAULT_BRANCH)
+                    | .workflow_run.id'); do
+              if [ "$(gh api "repos/${{ github.repository }}/actions/runs/$id" \
+                    --jq '.status == "completed" and .conclusion != "cancelled"')" = true ]; then
+                echo "$id"
+                return
+              fi
+            done
           }
           for kind in results baseline; do
             dir=previous; [ "$kind" = baseline ] && dir=baseline
@@ -198,7 +209,7 @@ jobs:
               gh run download "$id" -n "$MODE-$kind" -D "$dir"
               echo "${kind}_run=$id" >> "$GITHUB_OUTPUT"
             else
-              echo "no earlier $MODE-$kind on ${{ github.ref_name }}"
+              echo "no earlier $MODE-$kind of a completed run on $DEFAULT_BRANCH"
             fi
           done
       - name: Rulings history
