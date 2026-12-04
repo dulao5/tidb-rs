@@ -266,6 +266,59 @@ fn checkpoint_runs_hook_every_call() {
     }
 }
 
+/// `CheckpointStride` runs the hook on the first call and then every `n` calls (N6 step 0a),
+/// and a hook error still stops the loop, on the first stride boundary after the kill.
+#[test]
+fn stride_runs_hook_every_n_calls() {
+    struct Killer {
+        checks: AtomicUsize,
+        killed: std::sync::atomic::AtomicBool,
+    }
+    impl tidb_runtime::CheckpointHook for Killer {
+        type Error = &'static str;
+        fn check(&self) -> Result<(), &'static str> {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            if self.killed.load(Ordering::Relaxed) {
+                Err("Query execution was interrupted")
+            } else {
+                Ok(())
+            }
+        }
+    }
+    for rt in runtimes(2) {
+        let pool = rt.pool().clone();
+        let (checks, stopped_at, err) = rt.block_on(async move {
+            pool.spawn("test-stride-kill", async move {
+                let k = Killer {
+                    checks: AtomicUsize::new(0),
+                    killed: std::sync::atomic::AtomicBool::new(false),
+                };
+                let mut cp = tidb_runtime::CheckpointStride::new(8);
+                let mut stopped_at = None;
+                let mut err = None;
+                for row in 1..=100usize {
+                    // The kill arrives while row 21 is processed.
+                    if row == 21 {
+                        k.killed.store(true, Ordering::Relaxed);
+                    }
+                    if let Err(e) = cp.checkpoint(&k).await {
+                        stopped_at = Some(row);
+                        err = Some(e);
+                        break;
+                    }
+                }
+                (k.checks.load(Ordering::Relaxed), stopped_at, err)
+            })
+            .await
+            .unwrap()
+        });
+        // Checks at rows 1, 9, 17, 25: the kill is seen at the next boundary, not later.
+        assert_eq!(checks, 4);
+        assert_eq!(stopped_at, Some(25));
+        assert_eq!(err, Some("Query execution was interrupted"));
+    }
+}
+
 /// CPU time is attributed to the attached recorder, including spawned workers'.
 #[test]
 fn cpu_recorder_inherited() {
