@@ -82,17 +82,15 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.12", 4),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
-    // Joins: built (the join builder, D09.3 part A), they stop at the join's column pruning
-    // (LogicalJoin.PruneColumns, a stub until the join builder's part B).
-    ("D09.3", 6),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
     // Subqueries.
     ("D09.6", 2),
-    // LogicalWindow ExhaustPhysicalPlans (physical enumeration).
-    ("D10.3", 52),
+    // ExhaustPhysicalPlans of LogicalWindow (52) and LogicalJoin (6: the joins pass the logical
+    // rules since the join builder's part B and stop at the physical join enumeration).
+    ("D10.3", 58),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths.
     ("D10.7", 60),
     // BatchPointGet (several point ranges on a unique key).

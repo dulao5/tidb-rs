@@ -53,6 +53,7 @@ pub mod rule_inject_extra_projection;
 pub mod rule_join_elimination;
 pub mod rule_join_reorder;
 pub mod rule_max_min_eliminate;
+pub mod rule_outer_to_inner_join;
 pub mod rule_predicate_push_down;
 pub mod rule_predicate_simplification;
 pub mod rule_result_reorder;

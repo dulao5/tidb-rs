@@ -748,6 +748,10 @@ fn govec_logicalrules() {
     let mut diffs = Vec::new();
     for line in lines {
         let rec: Value = serde_json::from_str(line).unwrap();
+        // The join records (rules over LogicalJoin) are replayed by govec_logicalrules_join.rs.
+        if rec["op"] == "join" {
+            continue;
+        }
         records += 1;
         let args = rec["args"].as_array().unwrap();
         let out = &rec["out"];

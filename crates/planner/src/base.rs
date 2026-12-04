@@ -324,17 +324,19 @@ pub trait LogicalPlan: Any + Send {
         logicalop::base_logical_plan::predicate_simplification(self, ctx, this, opt)
     }
 
-    /// `ConstantPropagation` (only `LogicalJoin` does something; Go's `nil` is `None`). An
+    /// `ConstantPropagation` (only `LogicalJoin` does something; Go's `nil` is `None`).
+    /// `this` is the node's own id (`M-SELF`: the join puts a selection above itself). An
     /// `Err` is a boundary stub (Go returns no error).
     // glue: dispatch (Go BaseLogicalPlan.ConstantPropagation)
     fn constant_propagation(
         &mut self,
         ctx: &mut PlanCtx<'_>,
+        this: PlanId,
         parent: Option<PlanId>,
         current_child_idx: usize,
         opt: &LogicalOptimizeOp,
     ) -> Result<Option<PlanId>, Error> {
-        let _ = (ctx, parent, current_child_idx, opt);
+        let _ = (ctx, this, parent, current_child_idx, opt);
         Ok(logicalop::base_logical_plan::constant_propagation())
     }
 

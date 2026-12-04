@@ -16,23 +16,31 @@
 //!   `PreparePossibleProperties` are ported (their trait methods return no `Result`, and
 //!   their dependencies are ready; spec §5 item 3).
 //! - Cascades-only methods (`Shallow`, `ExtractJoinKeys`) are not ported (`EXC.B`).
-//! - Part B (logical optimization), part C (`Decorrelate`, `ColumnSubstituteAll`) and part E
-//!   (MPP hint checks) come with their tasks.
+//! - Part B (logical optimization: predicate push down, constant propagation, the outer to
+//!   inner join conversion, column pruning, TopN push down; spec §3.2, §10) is ported. Part C
+//!   (`Decorrelate`, `ColumnSubstituteAll`) and part E (MPP hint checks) come with their
+//!   tasks.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
+use tidb_base::blocked::{blocked, blocked_by};
+use tidb_base::errors::RedactLogDisable;
 use tidb_base::mysql::{TypeTiny, has_not_null_flag};
+use tidb_expression::aggregation::new_agg_func_desc;
 use tidb_expression::constant_fold::maybe_over_optimized4_plan_cache;
+use tidb_expression::constant_propagation::{prop_const_over_outer_join, propagate_constant};
 use tidb_expression::expression::is_eq_cond_from_in;
-use tidb_expression::scalar_function::new_function;
+use tidb_expression::scalar_function::{new_function, new_function_internal};
+use tidb_expression::schema::expr_from_schema;
 use tidb_expression::util::{
     build_not_null_expr, derive_relaxed_filters_from_dnf, extract_columns, extract_cor_columns,
+    extract_filters_from_dnfs, remove_dup_exprs,
 };
 use tidb_expression::{
-    Column, CorrelatedColumn, Expr, ExprRef, Schema, merge_schema, sort_columns,
+    Column, CorrelatedColumn, Expr, ExprRef, Schema, column2_exprs, merge_schema, new_schema,
+    scalar_funcs_2_exprs, sort_columns,
 };
 use tidb_parser::ast::funcs as ast_funcs;
 use tidb_sessionctx::stmtctx::type_ctx_or_default;
@@ -41,26 +49,34 @@ use tidb_types::field_name::NameSlice;
 use tidb_types::field_type::new_field_type;
 
 use crate::arena::{PlanArena, PlanId};
-use crate::base::{LogicalPlan, ReplaceMap};
+use crate::base::{self, LogicalKind, LogicalPlan, ReplaceMap};
 use crate::cardinality::cross_estimation::SelectionFactor;
+use crate::core::constraint::delete_true_exprs_by_schema;
+use crate::core::rule::rule_build_key_info::build_key_info;
 use crate::core::rule_util::resolve_expr_and_replace;
 use crate::hint::hint::{
     PlanHints, PreferBCJoin, PreferHJBuild, PreferHJProbe, PreferHashJoin, PreferINLHJ, PreferINLJ,
     PreferINLMJ, PreferLeftAsHJBuild, PreferLeftAsHJProbe, PreferLeftAsINLHJInner,
     PreferLeftAsINLJInner, PreferLeftAsINLMJInner, PreferMergeJoin, PreferNoHashJoin,
     PreferNoIndexHashJoin, PreferNoIndexJoin, PreferNoIndexMergeJoin, PreferNoMergeJoin,
-    PreferRightAsHJBuild, PreferRightAsHJProbe, PreferRightAsINLHJInner, PreferRightAsINLJInner,
-    PreferRightAsINLMJInner, PreferShuffleJoin,
+    PreferRewriteSemiJoin, PreferRightAsHJBuild, PreferRightAsHJProbe, PreferRightAsINLHJInner,
+    PreferRightAsINLJInner, PreferRightAsINLMJInner, PreferShuffleJoin,
 };
-use crate::logicalop::LogicalTableDual;
 use crate::logicalop::base_logical_plan::{BaseLogicalPlan, new_base_logical_plan};
+use crate::logicalop::logical_plans_misc::add_selection;
 use crate::logicalop::logical_schema_producer::{self, LogicalSchemaProducer};
+use crate::logicalop::logical_selection::append_table_dual_trace_step;
+use crate::logicalop::{
+    LogicalAggregation, LogicalProjection, LogicalSelection, LogicalSort, LogicalTableDual,
+    LogicalTopN,
+};
 use crate::physicalop::PhysicalPlanRef;
 use crate::planctx::PlanCtx;
 use crate::property::{
     GroupNDV, MPPPartitionColumn, PhysicalProperty, StatsInfo, get_collate_id_by_name_for_partition,
 };
-use crate::util::logicaltrace::TraceId;
+use crate::util::ByItems;
+use crate::util::logicaltrace::{TraceId, trace_id};
 use crate::util::misc::extract_table_alias;
 use crate::util::null_misc::{is_null_rejected, reset_not_null_flag};
 use crate::util::optimizetrace::LogicalOptimizeOp;
@@ -892,6 +908,485 @@ impl LogicalJoin {
             self.prefer_join_type = 0;
         }
     }
+
+    /// `Conds2TableDual(p, conds)` with the join's schema and query block offset.
+    // glue: M-CTX (Go passes the plan to Conds2TableDual)
+    fn conds_to_table_dual(&self, ctx: &mut PlanCtx<'_>, conds: &[ExprRef]) -> Option<PlanId> {
+        let schema = self.schema(&ctx.arena).clone();
+        conds2_table_dual(ctx, schema, self.query_block_offset(), conds)
+    }
+
+    /// ExtractUsedCols extracts all the needed columns. The children are read from the arena.
+    // go: LogicalJoin.ExtractUsedCols L1 [M-PLAN, M-IFACE]
+    pub fn extract_used_cols(
+        &self,
+        arena: &PlanArena,
+        mut parent_used_cols: Vec<Arc<Column>>,
+    ) -> (Vec<Arc<Column>>, Vec<Arc<Column>>) {
+        for eq_cond in &self.equal_conditions {
+            parent_used_cols.extend(extract_columns(eq_cond));
+        }
+        for left_cond in &self.left_conditions {
+            parent_used_cols.extend(extract_columns(left_cond));
+        }
+        for right_cond in &self.right_conditions {
+            parent_used_cols.extend(extract_columns(right_cond));
+        }
+        for other_cond in &self.other_conditions {
+            parent_used_cols.extend(extract_columns(other_cond));
+        }
+        for naeq_cond in &self.na_eq_conditions {
+            parent_used_cols.extend(extract_columns(naeq_cond));
+        }
+        let l_child = self.children()[0];
+        let r_child = self.children()[1];
+        let l_schema = arena.get(l_child).schema(arena);
+        let r_schema = arena.get(r_child).schema(arena);
+        // parentused col = t2.a
+        // leftChild schema = t1.a(t2.a) + and others
+        // rightChild schema = t3 related + and others
+        let l_full_schema = arena
+            .downcast_ref::<LogicalJoin>(l_child)
+            .and_then(|join| join.full_schema.as_ref());
+        let r_full_schema = arena
+            .downcast_ref::<LogicalJoin>(r_child)
+            .and_then(|join| join.full_schema.as_ref());
+        let mut left_cols = Vec::new();
+        let mut right_cols = Vec::new();
+        for col in parent_used_cols {
+            if l_schema.contains(&col) || l_full_schema.is_some_and(|s| s.contains(&col)) {
+                left_cols.push(col);
+            } else if r_schema.contains(&col) || r_full_schema.is_some_and(|s| s.contains(&col)) {
+                right_cols.push(col);
+            }
+        }
+        (left_cols, right_cols)
+    }
+
+    /// pushDownTopNToChild will push a topN to one child of join. The idx stands for join child index. 0 is for left child.
+    /// When it's outer join and there's unique key information. The TopN can be totally pushed down to the join.
+    /// We just need reserve the ORDER informaion
+    // go: LogicalJoin.pushDownTopNToChild L1 [M-PLAN, M-INT]
+    fn push_down_top_n_to_child(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        top_n: Option<PlanId>,
+        idx: usize,
+        opt: &LogicalOptimizeOp,
+    ) -> Result<(PlanId, bool), Error> {
+        let child = self.children()[idx];
+        let Some(top_n) = top_n else {
+            return Ok((base::push_down_top_n(ctx, child, None, opt)?, false));
+        };
+
+        let t = ctx
+            .arena
+            .downcast_ref::<LogicalTopN>(top_n)
+            .expect("LogicalTopN");
+        let child_schema = ctx.arena.get(child).schema(&ctx.arena);
+        let mut all_in_child = true;
+        'by_items: for by in &t.by_items {
+            let cols = extract_columns(&by.expr);
+            for col in &cols {
+                if !child_schema.contains(col) {
+                    all_in_child = false;
+                    break 'by_items;
+                }
+            }
+        }
+        if !all_in_child {
+            return Ok((base::push_down_top_n(ctx, child, None, opt)?, false));
+        }
+        // Go adds the uint64 values with wrap-around (M-INT).
+        let (mut count, mut offset) = (t.count.wrapping_add(t.offset), 0u64);
+        let mut self_eliminated = false;
+        if self.join_type == JoinType::LeftOuterJoin {
+            let inner_child = self.children()[1];
+            let mut inner_join_key = Vec::with_capacity(self.equal_conditions.len());
+            let mut is_null_eq = false;
+            for eq_cond in &self.equal_conditions {
+                inner_join_key.push(eq_cond_col(eq_cond, 1));
+                if eq_cond
+                    .as_scalar_function()
+                    .expect("scalar function")
+                    .func_name
+                    .l
+                    == ast_funcs::NullEQ
+                {
+                    is_null_eq = true;
+                }
+            }
+            // If it's unique key(unique with not null), we can push the offset down safely whatever the join key is normal eq or nulleq.
+            // If the join key is nulleq, then we can only push the offset down when the inner side is unique key.
+            // Only when the join key is normal eq, we can push the offset down when the inner side is unique(could be null).
+            let inner_schema = ctx.arena.get(inner_child).schema(&ctx.arena);
+            if inner_schema.is_unique(true, &inner_join_key)
+                || (!is_null_eq && inner_schema.is_unique(false, &inner_join_key))
+            {
+                (count, offset) = (t.count, t.offset);
+                self_eliminated = true;
+            }
+        } else if self.join_type == JoinType::RightOuterJoin {
+            let inner_child = self.children()[0];
+            let mut inner_join_key = Vec::with_capacity(self.equal_conditions.len());
+            let mut is_null_eq = false;
+            for eq_cond in &self.equal_conditions {
+                inner_join_key.push(eq_cond_col(eq_cond, 0));
+                if eq_cond
+                    .as_scalar_function()
+                    .expect("scalar function")
+                    .func_name
+                    .l
+                    == ast_funcs::NullEQ
+                {
+                    is_null_eq = true;
+                }
+            }
+            let inner_schema = ctx.arena.get(inner_child).schema(&ctx.arena);
+            if inner_schema.is_unique(true, &inner_join_key)
+                || (!is_null_eq && inner_schema.is_unique(false, &inner_join_key))
+            {
+                (count, offset) = (t.count, t.offset);
+                self_eliminated = true;
+            }
+        }
+
+        let by_items: Vec<ByItems> = t.by_items.iter().map(ByItems::clone_item).collect();
+        let prefer_limit_to_cop = t.prefer_limit_to_cop;
+        let qb_offset = t.query_block_offset();
+        let mut new_top_n = LogicalTopN::init(by_items, offset, count, ctx, qb_offset);
+        new_top_n.prefer_limit_to_cop = prefer_limit_to_cop;
+        append_top_n_push_down_join_trace_step(self, ctx, &new_top_n, idx, opt);
+        let new_top_n = ctx.arena.alloc(Box::new(new_top_n));
+        Ok((
+            base::push_down_top_n(ctx, child, Some(new_top_n), opt)?,
+            self_eliminated,
+        ))
+    }
+
+    /// updateEQCond will extract the arguments of a equal condition that connect two expressions.
+    // go: LogicalJoin.updateEQCond L1 [M-PLAN, M-IFACE]
+    fn update_eq_cond(&mut self, ctx: &mut PlanCtx<'_>) {
+        let (l_child, r_child) = (self.children()[0], self.children()[1]);
+        let mut l_keys: Vec<ExprRef> = Vec::new();
+        let mut r_keys: Vec<ExprRef> = Vec::new();
+        let mut l_na_keys: Vec<ExprRef> = Vec::new();
+        let mut r_na_keys: Vec<ExprRef> = Vec::new();
+        // We need two steps here:
+        // step1: try best to extract normal EQ condition from OtherCondition to join EqualConditions.
+        for i in (0..self.other_conditions.len()).rev() {
+            let mut need2_remove = false;
+            if let Some(eq_cond) = self.other_conditions[i].as_scalar_function()
+                && eq_cond.func_name.l == ast_funcs::EQ
+            {
+                // If it is a column equal condition converted from `[not] in (subq)`, do not move it
+                // to EqualConditions, and keep it in OtherConditions. Reference comments in `extractOnCondition`
+                // for detailed reasons.
+                if is_eq_cond_from_in(&self.other_conditions[i]) {
+                    continue;
+                }
+                let (l_expr, r_expr) = (&eq_cond.get_args()[0], &eq_cond.get_args()[1]);
+                let l_schema = ctx.arena.get(l_child).schema(&ctx.arena);
+                let r_schema = ctx.arena.get(r_child).schema(&ctx.arena);
+                if expr_from_schema(l_expr, l_schema) && expr_from_schema(r_expr, r_schema) {
+                    l_keys.push(Arc::clone(l_expr));
+                    r_keys.push(Arc::clone(r_expr));
+                    need2_remove = true;
+                } else if expr_from_schema(l_expr, r_schema) && expr_from_schema(r_expr, l_schema) {
+                    l_keys.push(Arc::clone(r_expr));
+                    r_keys.push(Arc::clone(l_expr));
+                    need2_remove = true;
+                }
+            }
+            if need2_remove {
+                self.other_conditions.remove(i);
+            }
+        }
+        // eg: explain select * from t1, t3 where t1.a+1 = t3.a;
+        // tidb only accept the join key in EqualCondition as a normal column (join OP take granted for that)
+        // so once we found the left and right children's schema can supply the all columns in complicated EQ condition that used by left/right key.
+        // we will add a layer of projection here to convert the complicated expression of EQ's left or right side to be a normal column.
+        self.adjust_key_form(ctx, l_keys, r_keys, false);
+
+        // Step2: when step1 is finished, then we can determine whether we need to extract NA-EQ from OtherCondition to NAEQConditions.
+        // when there are still no EqualConditions, let's try to be a NAAJ.
+        // todo: by now, when there is already a normal EQ condition, just keep NA-EQ as other-condition filters above it.
+        // eg: select * from stu where stu.name not in (select name from exam where exam.stu_id = stu.id);
+        // combination of <stu.name NAEQ exam.name> and <exam.stu_id EQ stu.id> for join key is little complicated for now.
+        let can_be_naaj = (self.join_type == JoinType::AntiSemiJoin
+            || self.join_type == JoinType::AntiLeftOuterSemiJoin)
+            && self.equal_conditions.is_empty();
+        if can_be_naaj && ctx.vars.optimizer_enable_naaj {
+            let mut other_cond = Vec::new();
+            for i in 0..self.other_conditions.len() {
+                if let Some(eq_cond) = self.other_conditions[i].as_scalar_function()
+                    && eq_cond.func_name.l == ast_funcs::EQ
+                    && is_eq_cond_from_in(&self.other_conditions[i])
+                {
+                    // here must be a EQCondFromIn.
+                    let (l_expr, r_expr) = (&eq_cond.get_args()[0], &eq_cond.get_args()[1]);
+                    let l_schema = ctx.arena.get(l_child).schema(&ctx.arena);
+                    let r_schema = ctx.arena.get(r_child).schema(&ctx.arena);
+                    if expr_from_schema(l_expr, l_schema) && expr_from_schema(r_expr, r_schema) {
+                        l_na_keys.push(Arc::clone(l_expr));
+                        r_na_keys.push(Arc::clone(r_expr));
+                    } else if expr_from_schema(l_expr, r_schema)
+                        && expr_from_schema(r_expr, l_schema)
+                    {
+                        l_na_keys.push(Arc::clone(r_expr));
+                        r_na_keys.push(Arc::clone(l_expr));
+                    }
+                    continue;
+                }
+                other_cond.push(Arc::clone(&self.other_conditions[i]));
+            }
+            self.other_conditions = other_cond;
+            // here is for cases like: select (a+1, b*3) not in (select a,b from t2) from t1.
+            self.adjust_key_form(ctx, l_na_keys, r_na_keys, true);
+        }
+    }
+
+    /// The `adjustKeyForm` closure of `updateEQCond`.
+    // glue: closure of LogicalJoin.updateEQCond (it captures the join)
+    fn adjust_key_form(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        left_keys: Vec<ExprRef>,
+        right_keys: Vec<ExprRef>,
+        is_na: bool,
+    ) {
+        if left_keys.is_empty() {
+            return;
+        }
+        let (mut need_l_proj, mut need_r_proj) = (false, false);
+        for i in 0..left_keys.len() {
+            let l_ok = left_keys[i].as_column().is_some();
+            let r_ok = right_keys[i].as_column().is_some();
+            need_l_proj = need_l_proj || !l_ok;
+            need_r_proj = need_r_proj || !r_ok;
+        }
+
+        let l_proj = if need_l_proj {
+            Some(self.get_proj(ctx, 0))
+        } else {
+            None
+        };
+        let r_proj = if need_r_proj {
+            Some(self.get_proj(ctx, 1))
+        } else {
+            None
+        };
+        for (l_key, r_key) in left_keys.into_iter().zip(right_keys) {
+            let mut l_key = l_key;
+            let mut r_key = r_key;
+            if let Some(l_proj) = l_proj {
+                l_key = append_expr_to_proj(ctx, l_proj, l_key);
+            }
+            if let Some(r_proj) = r_proj {
+                r_key = append_expr_to_proj(ctx, r_proj, r_key);
+            }
+            // Go type-asserts the result to *ScalarFunction, which panics on a nil result.
+            let eq_cond = new_function_internal(
+                &*ctx.expr_ctx,
+                ast_funcs::EQ,
+                new_field_type(TypeTiny),
+                vec![l_key, r_key],
+            )
+            .expect("interface conversion: expression.Expression is nil, not *expression.ScalarFunction");
+            assert!(
+                eq_cond.as_scalar_function().is_some(),
+                "interface conversion: expression.Expression is not *expression.ScalarFunction"
+            );
+            if is_na {
+                self.na_eq_conditions.push(eq_cond);
+            } else {
+                self.equal_conditions.push(eq_cond);
+            }
+        }
+    }
+
+    /// getProj returns the projection child `idx`, putting a new projection above the child
+    /// when it is not one. Returns the projection's id.
+    // go: LogicalJoin.getProj L1 [M-PLAN, M-IFACE]
+    fn get_proj(&mut self, ctx: &mut PlanCtx<'_>, idx: usize) -> PlanId {
+        let child = self.children()[idx];
+        if ctx.arena.get(child).kind() == LogicalKind::Projection {
+            return child;
+        }
+        let child_node = ctx.arena.get(child);
+        let child_schema = child_node.schema(&ctx.arena);
+        let mut exprs = Vec::with_capacity(child_schema.len());
+        for col in &child_schema.columns {
+            exprs.push(Arc::new(Expr::Column((**col).clone())));
+        }
+        let schema = child_schema.clone_schema();
+        let qb_offset = child_node.query_block_offset();
+        let mut proj = LogicalProjection::init(exprs, ctx, qb_offset);
+        proj.sp.set_schema(Some(schema));
+        proj.set_children(vec![child]);
+        let proj = ctx.arena.alloc(Box::new(proj));
+        self.children_mut()[idx] = proj;
+        proj
+    }
+
+    /// outerJoinPropConst propagates constant equal and column equal conditions over outer join.
+    /// `Err` only for a `blocked` boundary of `AttachOnConds`.
+    // go: LogicalJoin.outerJoinPropConst L2 (returns Result: a blocked error of AttachOnConds goes up)
+    fn outer_join_prop_const(
+        &mut self,
+        ctx: &PlanCtx<'_>,
+        predicates: Vec<ExprRef>,
+    ) -> Result<Vec<ExprRef>, Error> {
+        let mut outer_table = self.children()[0];
+        let mut inner_table = self.children()[1];
+        if self.join_type == JoinType::RightOuterJoin {
+            std::mem::swap(&mut inner_table, &mut outer_table);
+        }
+        let len_join_conds = self.equal_conditions.len()
+            + self.left_conditions.len()
+            + self.right_conditions.len()
+            + self.other_conditions.len();
+        let mut join_conds = Vec::with_capacity(len_join_conds);
+        join_conds.append(&mut self.equal_conditions);
+        join_conds.append(&mut self.left_conditions);
+        join_conds.append(&mut self.right_conditions);
+        join_conds.append(&mut self.other_conditions);
+        let null_sensitive = self.join_type == JoinType::AntiLeftOuterSemiJoin
+            || self.join_type == JoinType::LeftOuterSemiJoin;
+        let outer_table_schema = ctx.arena.get(outer_table).schema(&ctx.arena);
+        let inner_table_schema = ctx.arena.get(inner_table).schema(&ctx.arena);
+        let (join_conds, predicates) = prop_const_over_outer_join(
+            &ctx.expr_ctx,
+            &join_conds,
+            &predicates,
+            outer_table_schema,
+            inner_table_schema,
+            null_sensitive,
+        );
+        self.attach_on_conds(ctx, &join_conds)?;
+        Ok(predicates)
+    }
+
+    /// SemiJoinRewrites rewrites semi join to inner join with aggregation.
+    /// Note: This rewriter is only used for exists subquery.
+    /// And it also requires the hint `SEMI_JOIN_REWRITE` or variable tidb_opt_enable_sem_join_rewrite
+    /// to be set.
+    /// For example:
+    ///
+    /// ```text
+    /// select * from t where exists (select /*+ SEMI_JOIN_REWRITE() */ * from s where s.a = t.a);
+    /// ```
+    ///
+    /// will be rewriten to:
+    ///
+    /// ```text
+    /// select * from t join (select a from s group by a) s on t.a = s.a;
+    /// ```
+    ///
+    /// `this` is `p.Self()`. Go returns early when `Self()` is a `*LogicalApply`; there is no
+    /// `LogicalApply` yet (the join builder's part C), so `self` is always a join here.
+    // go: LogicalJoin.SemiJoinRewrite L2 (no LogicalApply yet, see above; [M-SELF, M-PLAN])
+    fn semi_join_rewrite(&mut self, ctx: &mut PlanCtx<'_>, this: PlanId) -> Result<PlanId, Error> {
+        // If it's not a join, or not a (outer) semi join. We just return it since no optimization is needed.
+        // Actually the check of the preferRewriteSemiJoin is a superset of checking the join type. We remain them for a better understanding.
+        if !(self.join_type == JoinType::SemiJoin || self.join_type == JoinType::LeftOuterSemiJoin)
+        {
+            return Ok(this);
+        }
+        // (`p.Self().(*LogicalApply)`: no LogicalApply yet.)
+        // Get by hint or session variable.
+        if (self.prefer_join_type & PreferRewriteSemiJoin) == 0
+            && !ctx.vars.enable_semi_join_rewrite
+        {
+            return Ok(this);
+        }
+        // The preferRewriteSemiJoin flag only be used here. We should reset it in order to not affect other parts.
+        self.prefer_join_type &= !PreferRewriteSemiJoin;
+
+        if self.join_type == JoinType::LeftOuterSemiJoin {
+            ctx.vars
+                .stmt_ctx()
+                .set_hint_warning("SEMI_JOIN_REWRITE() is inapplicable for LeftOuterSemiJoin.");
+            return Ok(this);
+        }
+
+        // If we have jumped the above if condition. We can make sure that the current join is a non-correlated one.
+
+        // If there's left condition or other condition, we cannot rewrite
+        if !self.left_conditions.is_empty() || !self.other_conditions.is_empty() {
+            ctx.vars.stmt_ctx().set_hint_warning(
+                "SEMI_JOIN_REWRITE() is inapplicable for SemiJoin with left conditions or other conditions.",
+            );
+            return Ok(this);
+        }
+
+        let mut inner_child = self.children()[1];
+
+        // If there's right conditions:
+        //   - If it's semi join, then right condition should be pushed.
+        //   - If it's outer semi join, then it still should be pushed since the outer join should not remain any cond of the inner side.
+        // But the aggregation we added may block the predicate push down since we've not maintained the functional dependency to pass the equiv class to guide the push down.
+        // So we create a selection before we build the aggregation.
+        if !self.right_conditions.is_empty() {
+            let qb_offset = ctx.arena.get(inner_child).query_block_offset();
+            let mut sel = LogicalSelection::init(self.right_conditions.clone(), ctx, qb_offset);
+            sel.set_children(vec![inner_child]);
+            inner_child = ctx.arena.alloc(Box::new(sel));
+        }
+
+        let qb_offset = ctx.arena.get(self.children()[1]).query_block_offset();
+        let mut sub_agg = LogicalAggregation::init(
+            Vec::with_capacity(self.equal_conditions.len()),
+            Vec::with_capacity(self.equal_conditions.len()),
+            ctx,
+            qb_offset,
+        );
+
+        let mut agg_output_cols = Vec::with_capacity(self.equal_conditions.len());
+        for eq_cond in &self.equal_conditions {
+            let inner_col = eq_cond_col(eq_cond, 1);
+            let inner_col_expr: ExprRef = Arc::new(Expr::Column((*inner_col).clone()));
+            let first_row = new_agg_func_desc(
+                &*ctx.expr_ctx,
+                ast_funcs::AggFuncFirstRow,
+                vec![Arc::clone(&inner_col_expr)],
+                false,
+            )?;
+            sub_agg.agg_funcs.push(first_row);
+            sub_agg.group_by_items.push(inner_col_expr);
+            agg_output_cols.push(inner_col);
+        }
+        sub_agg.set_children(vec![inner_child]);
+        let mut sub_agg_schema = new_schema(agg_output_cols);
+        sub_agg.build_self_key_info(&mut sub_agg_schema);
+        let sub_agg_schema_clone = sub_agg_schema.clone_schema();
+        sub_agg.sp.set_schema(Some(sub_agg_schema));
+        let sub_agg = ctx.arena.alloc(Box::new(sub_agg));
+
+        let mut inner_join = LogicalJoin::init(ctx, self.query_block_offset());
+        inner_join.join_type = JoinType::InnerJoin;
+        inner_join.hint_info = self.hint_info.clone();
+        inner_join.prefer_join_type = self.prefer_join_type;
+        inner_join.prefer_join_order = self.prefer_join_order;
+        inner_join.equal_conditions = Vec::with_capacity(self.equal_conditions.len());
+        let child0 = self.children()[0];
+        inner_join.set_children(vec![child0, sub_agg]);
+        let child0_schema = ctx.arena.get(child0).schema(&ctx.arena).clone_schema();
+        inner_join.sp.set_schema(merge_schema(
+            Some(&child0_schema),
+            Some(&sub_agg_schema_clone),
+        ));
+        inner_join.attach_on_conds(ctx, &scalar_funcs_2_exprs(&self.equal_conditions))?;
+        let inner_join = ctx.arena.alloc(Box::new(inner_join));
+        let mut proj = LogicalProjection::init(
+            column2_exprs(&child0_schema.columns),
+            ctx,
+            self.query_block_offset(),
+        );
+        proj.set_children(vec![inner_join]);
+        proj.sp.set_schema(Some(child0_schema));
+        Ok(ctx.arena.alloc(Box::new(proj)))
+    }
 }
 
 impl LogicalPlan for LogicalJoin {
@@ -931,62 +1426,298 @@ impl LogicalPlan for LogicalJoin {
     }
 
     /// PredicatePushDown implements the base.LogicalPlan.<1st> interface.
-    // glue: stub of LogicalJoin.PredicatePushDown, blocked-by:D09.8 (predicate push down of a join, with the join builder's part B)
+    ///
+    /// An `Err` is a `blocked` boundary (`IsNullRejected`, `ExtractOnCondition`, or the key
+    /// information of a child), where Go has no error. Go ignores an error of
+    /// `SemiJoinRewrite` and returns the join; a `blocked` error goes up instead (spec §4.3).
+    // go: LogicalJoin.PredicatePushDown L2 (blocked errors go up, see above)
     fn predicate_push_down(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
-        _this: PlanId,
-        _predicates: Vec<ExprRef>,
-        _opt: &LogicalOptimizeOp,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+        mut predicates: Vec<ExprRef>,
+        opt: &LogicalOptimizeOp,
     ) -> Result<(Vec<ExprRef>, PlanId), Error> {
-        Err(blocked(
-            "D09.8",
-            "LogicalJoin.PredicatePushDown (comes with the join builder's part B)",
-        ))
+        simplify_outer_join(self, ctx, &predicates)?;
+        let mut ret: Vec<ExprRef> = Vec::new();
+        let mut left_cond: Vec<ExprRef>;
+        let mut right_cond: Vec<ExprRef>;
+        match self.join_type {
+            JoinType::LeftOuterJoin
+            | JoinType::LeftOuterSemiJoin
+            | JoinType::AntiLeftOuterSemiJoin => {
+                predicates = self.outer_join_prop_const(ctx, predicates)?;
+                if let Some(dual) = self.conds_to_table_dual(ctx, &predicates) {
+                    append_table_dual_trace_step(ctx, trace_id(&*self), dual, &predicates, opt);
+                    return Ok((ret, dual));
+                }
+                // Handle where conditions
+                predicates = extract_filters_from_dnfs(&*ctx.expr_ctx, predicates);
+                // Only derive left where condition, because right where condition cannot be pushed down
+                let (equal_cond, left_push_cond, right_push_cond, other_cond) =
+                    self.extract_on_condition_of_children(ctx, &predicates, true, false)?;
+                left_cond = left_push_cond;
+                // Handle join conditions, only derive right join condition, because left join condition cannot be pushed down
+                let (_, derived_right_join_cond) = {
+                    let left_schema = ctx.arena.get(self.children()[0]).schema(&ctx.arena);
+                    let right_schema = ctx.arena.get(self.children()[1]).schema(&ctx.arena);
+                    derive_other_conditions(self, ctx, left_schema, right_schema, false, true)?
+                };
+                right_cond = std::mem::take(&mut self.right_conditions);
+                right_cond.extend(derived_right_join_cond);
+                ret = scalar_funcs_2_exprs(&equal_cond);
+                ret.extend(other_cond);
+                ret.extend(right_push_cond);
+            }
+            JoinType::RightOuterJoin => {
+                predicates = self.outer_join_prop_const(ctx, predicates)?;
+                if let Some(dual) = self.conds_to_table_dual(ctx, &predicates) {
+                    append_table_dual_trace_step(ctx, trace_id(&*self), dual, &predicates, opt);
+                    return Ok((ret, dual));
+                }
+                // Handle where conditions
+                predicates = extract_filters_from_dnfs(&*ctx.expr_ctx, predicates);
+                // Only derive right where condition, because left where condition cannot be pushed down
+                let (equal_cond, left_push_cond, right_push_cond, other_cond) =
+                    self.extract_on_condition_of_children(ctx, &predicates, false, true)?;
+                right_cond = right_push_cond;
+                // Handle join conditions, only derive left join condition, because right join condition cannot be pushed down
+                let (derived_left_join_cond, _) = {
+                    let left_schema = ctx.arena.get(self.children()[0]).schema(&ctx.arena);
+                    let right_schema = ctx.arena.get(self.children()[1]).schema(&ctx.arena);
+                    derive_other_conditions(self, ctx, left_schema, right_schema, true, false)?
+                };
+                left_cond = std::mem::take(&mut self.left_conditions);
+                left_cond.extend(derived_left_join_cond);
+                ret = scalar_funcs_2_exprs(&equal_cond);
+                ret.extend(other_cond);
+                ret.extend(left_push_cond);
+            }
+            JoinType::SemiJoin | JoinType::InnerJoin => {
+                let mut temp_cond = Vec::with_capacity(
+                    self.left_conditions.len()
+                        + self.right_conditions.len()
+                        + self.equal_conditions.len()
+                        + self.other_conditions.len()
+                        + predicates.len(),
+                );
+                temp_cond.extend(self.left_conditions.iter().cloned());
+                temp_cond.extend(self.right_conditions.iter().cloned());
+                temp_cond.extend(scalar_funcs_2_exprs(&self.equal_conditions));
+                temp_cond.extend(self.other_conditions.iter().cloned());
+                temp_cond.extend(predicates);
+                temp_cond = extract_filters_from_dnfs(&*ctx.expr_ctx, temp_cond);
+                temp_cond = propagate_constant(&ctx.expr_ctx, &temp_cond);
+                // Return table dual when filter is constant false or null.
+                if let Some(dual) = self.conds_to_table_dual(ctx, &temp_cond) {
+                    append_table_dual_trace_step(ctx, trace_id(&*self), dual, &temp_cond, opt);
+                    return Ok((ret, dual));
+                }
+                let (equal_cond, left_push_cond, right_push_cond, other_cond) =
+                    self.extract_on_condition_of_children(ctx, &temp_cond, true, true)?;
+                self.left_conditions = Vec::new();
+                self.right_conditions = Vec::new();
+                self.equal_conditions = equal_cond;
+                self.other_conditions = other_cond;
+                left_cond = left_push_cond;
+                right_cond = right_push_cond;
+            }
+            JoinType::AntiSemiJoin => {
+                predicates = propagate_constant(&ctx.expr_ctx, &predicates);
+                // Return table dual when filter is constant false or null.
+                if let Some(dual) = self.conds_to_table_dual(ctx, &predicates) {
+                    append_table_dual_trace_step(ctx, trace_id(&*self), dual, &predicates, opt);
+                    return Ok((ret, dual));
+                }
+                // `predicates` should only contain left conditions or constant filters.
+                let (_, left_push_cond, right_push_cond, _) =
+                    self.extract_on_condition_of_children(ctx, &predicates, true, true)?;
+                // Do not derive `is not null` for anti join, since it may cause wrong results.
+                // For example:
+                // `select * from t t1 where t1.a not in (select b from t t2)` does not imply `t2.b is not null`,
+                // `select * from t t1 where t1.a not in (select a from t t2 where t1.b = t2.b` does not imply `t1.b is not null`,
+                // `select * from t t1 where not exists (select * from t t2 where t2.a = t1.a)` does not imply `t1.a is not null`,
+                left_cond = left_push_cond;
+                right_cond = std::mem::take(&mut self.right_conditions);
+                right_cond.extend(right_push_cond);
+            }
+        }
+        left_cond = remove_dup_exprs(left_cond);
+        right_cond = remove_dup_exprs(right_cond);
+        let eval_ctx = ctx.eval_ctx();
+        let right_child = self.children()[1];
+        let left_child = self.children()[0];
+        right_cond = delete_true_exprs_by_schema(
+            &*eval_ctx,
+            ctx.arena.get(right_child).schema(&ctx.arena),
+            right_cond,
+        );
+        left_cond = delete_true_exprs_by_schema(
+            &*eval_ctx,
+            ctx.arena.get(left_child).schema(&ctx.arena),
+            left_cond,
+        );
+        let (left_ret, l_ch) = base::predicate_push_down(ctx, left_child, left_cond, opt)?;
+        let (right_ret, r_ch) = base::predicate_push_down(ctx, right_child, right_cond, opt)?;
+        add_selection(self, ctx, l_ch, left_ret, 0, opt);
+        add_selection(self, ctx, r_ch, right_ret, 1, opt);
+        self.update_eq_cond(ctx);
+        // ruleutil.BuildKeyInfoPortal(p): the join is detached, so its children are walked
+        // here and its own BuildKeyInfo is called on `self`.
+        for child in self.children().to_vec() {
+            build_key_info(ctx, child)?;
+        }
+        LogicalJoin::build_key_info(self, &mut ctx.arena);
+        match self.semi_join_rewrite(ctx, this) {
+            Ok(newn_child) => Ok((ret, newn_child)),
+            Err(err) if blocked_by(&err).is_some() => Err(err),
+            Err(_) => Ok((ret, this)),
+        }
     }
 
     /// PruneColumns implements the base.LogicalPlan.<2nd> interface.
-    // glue: stub of LogicalJoin.PruneColumns, blocked-by:D09.3 (column pruning of a join, ported with the join builder's part B)
+    // go: LogicalJoin.PruneColumns L1 [M-PLAN]
     fn prune_columns(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
-        _this: PlanId,
-        _parent_used_cols: Vec<Arc<Column>>,
-        _opt: &LogicalOptimizeOp,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+        mut parent_used_cols: Vec<Arc<Column>>,
+        opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
-        Err(blocked(
-            "D09.3",
-            "LogicalJoin.PruneColumns (comes with the join builder's part B)",
-        ))
+        let (left_cols, right_cols) = self.extract_used_cols(&ctx.arena, parent_used_cols.clone());
+
+        let child0 = self.children()[0];
+        self.children_mut()[0] = base::prune_columns(ctx, child0, left_cols, opt)?;
+
+        let child1 = self.children()[1];
+        self.children_mut()[1] = base::prune_columns(ctx, child1, right_cols, opt)?;
+
+        self.merge_schema(&ctx.arena);
+        if self.join_type == JoinType::LeftOuterSemiJoin
+            || self.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            let schema = self.schema(&ctx.arena);
+            let join_col = Arc::clone(&schema.columns[schema.len() - 1]);
+            parent_used_cols.push(join_col);
+        }
+        logical_schema_producer::inline_projection(self, ctx, &parent_used_cols, opt);
+        Ok(this)
     }
 
     /// PushDownTopN implements the base.LogicalPlan.<5th> interface.
-    // glue: stub of LogicalJoin.PushDownTopN, blocked-by:D09.11 (TopN push down through a join, with the join builder's part B)
+    // go: LogicalJoin.PushDownTopN L1 [M-SELF, M-PLAN]
     fn push_down_top_n(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
-        _this: PlanId,
-        _top_n: Option<PlanId>,
-        _opt: &LogicalOptimizeOp,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+        top_n: Option<PlanId>,
+        opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
-        Err(blocked(
-            "D09.11",
-            "LogicalJoin.PushDownTopN (comes with the join builder's part B)",
-        ))
+        let topn_eliminated;
+        match self.join_type {
+            JoinType::LeftOuterJoin
+            | JoinType::LeftOuterSemiJoin
+            | JoinType::AntiLeftOuterSemiJoin => {
+                let (child, eliminated) = self.push_down_top_n_to_child(ctx, top_n, 0, opt)?;
+                self.children_mut()[0] = child;
+                topn_eliminated = eliminated;
+                let child1 = self.children()[1];
+                self.children_mut()[1] = base::push_down_top_n(ctx, child1, None, opt)?;
+            }
+            JoinType::RightOuterJoin => {
+                let (child, eliminated) = self.push_down_top_n_to_child(ctx, top_n, 1, opt)?;
+                self.children_mut()[1] = child;
+                topn_eliminated = eliminated;
+                let child0 = self.children()[0];
+                self.children_mut()[0] = base::push_down_top_n(ctx, child0, None, opt)?;
+            }
+            _ => {
+                return crate::logicalop::base_logical_plan::push_down_top_n(
+                    self, ctx, this, top_n, opt,
+                );
+            }
+        }
+
+        // The LogicalJoin may be also a LogicalApply. So we must use self to set parents.
+        if let Some(top_n) = top_n {
+            if topn_eliminated {
+                // Add a sort if the topN has order by items.
+                let by_items = ctx
+                    .arena
+                    .downcast_ref::<LogicalTopN>(top_n)
+                    .expect("LogicalTopN")
+                    .by_items
+                    .clone();
+                if !by_items.is_empty() {
+                    let mut sort = LogicalSort::init(by_items, ctx, self.query_block_offset());
+                    sort.set_children(vec![this]);
+                    return Ok(ctx.arena.alloc(Box::new(sort)));
+                }
+                // If the topN has no order by items, simply return the join itself.
+                return Ok(this);
+            }
+            return Ok(LogicalTopN::attach_child_to(ctx, top_n, this, self, opt));
+        }
+        Ok(this)
     }
 
     /// ConstantPropagation implements the base.LogicalPlan.<8th> interface.
-    // glue: stub of LogicalJoin.ConstantPropagation, blocked-by:D09.8 (constant propagation through a join, with the join builder's part B)
+    /// about the logic of constant propagation in From List.
+    /// Query: select * from t, (select a, b from s where s.a>1) tmp where tmp.a=t.a
+    ///
+    ///  1. 'PullUpConstantPredicates': Call this function until find selection and pull up the constant predicate layer by layer
+    ///     LogicalSelection: find the s.a>1
+    ///     LogicalProjection: get the s.a>1 and pull up it, changed to tmp.a>1
+    ///  2. 'addCandidateSelection': Add selection above of LogicalJoin,
+    ///     put all predicates pulled up from the lower layer into the current new selection.
+    ///     LogicalSelection: tmp.a >1
+    ///
+    /// Return nil if the root of plan has not been changed
+    /// Return new root if the root of plan is changed to selection
+    // go: LogicalJoin.ConstantPropagation L1 [M-SELF, M-PLAN]
     fn constant_propagation(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
-        _parent: Option<PlanId>,
-        _current_child_idx: usize,
-        _opt: &LogicalOptimizeOp,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+        parent: Option<PlanId>,
+        current_child_idx: usize,
+        opt: &LogicalOptimizeOp,
     ) -> Result<Option<PlanId>, Error> {
-        Err(blocked(
-            "D09.8",
-            "LogicalJoin.ConstantPropagation (comes with the join builder's part B)",
+        // step1: get constant predicate from left or right according to the JoinType
+        let (get_constant_predicate_from_left, get_constant_predicate_from_right) =
+            match self.join_type {
+                JoinType::LeftOuterJoin => (true, false),
+                JoinType::RightOuterJoin => (false, true),
+                JoinType::InnerJoin => (true, true),
+                _ => return Ok(None),
+            };
+        let mut candidate_constant_predicates = Vec::new();
+        if get_constant_predicate_from_left {
+            candidate_constant_predicates = ctx
+                .arena
+                .get(self.children()[0])
+                .pull_up_constant_predicates(ctx);
+        }
+        if get_constant_predicate_from_right {
+            candidate_constant_predicates.extend(
+                ctx.arena
+                    .get(self.children()[1])
+                    .pull_up_constant_predicates(ctx),
+            );
+        }
+        if candidate_constant_predicates.is_empty() {
+            return Ok(None);
+        }
+
+        // step2: add selection above of LogicalJoin
+        Ok(add_candidate_selection(
+            self,
+            this,
+            ctx,
+            current_child_idx,
+            parent,
+            candidate_constant_predicates,
+            opt,
         ))
     }
 
@@ -1198,18 +1929,67 @@ impl LogicalPlan for LogicalJoin {
         cor_cols
     }
 
-    /// ConvertOuterToInnerJoin implements base.LogicalPlan.<24th> interface.
-    // glue: stub of LogicalJoin.ConvertOuterToInnerJoin, blocked-by:D09.8 (outer join simplification, with the join builder's part B; no flag enables the rule in v8.5.8)
+    /// ConvertOuterToInnerJoin implements base.LogicalPlan.<24th> interface. An `Err` is a
+    /// `blocked` boundary of `IsNullRejected` (Go returns no error).
+    // go: LogicalJoin.ConvertOuterToInnerJoin L1 [M-PLAN]
     fn convert_outer_to_inner_join(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
-        _this: PlanId,
-        _predicates: Vec<ExprRef>,
+        ctx: &mut PlanCtx<'_>,
+        this: PlanId,
+        predicates: Vec<ExprRef>,
     ) -> Result<PlanId, Error> {
-        Err(blocked(
-            "D09.8",
-            "LogicalJoin.ConvertOuterToInnerJoin (comes with the join builder's part B)",
-        ))
+        let mut inner_table = self.children()[0];
+        let mut outer_table = self.children()[1];
+        let mut switch_child = false;
+
+        if self.join_type == JoinType::LeftOuterJoin {
+            std::mem::swap(&mut inner_table, &mut outer_table);
+            switch_child = true;
+        }
+
+        // First, simplify this join
+        if self.join_type == JoinType::LeftOuterJoin || self.join_type == JoinType::RightOuterJoin {
+            let mut can_be_simplified = false;
+            let inner_schema = ctx.arena.get(inner_table).schema(&ctx.arena);
+            for expr in &predicates {
+                let is_ok = is_null_rejected(ctx, inner_schema, expr, true)?;
+                if is_ok {
+                    can_be_simplified = true;
+                    break;
+                }
+            }
+            if can_be_simplified {
+                self.join_type = JoinType::InnerJoin;
+            }
+        }
+
+        // Next simplify join children
+
+        let combined_cond = merge_on_clause_predicates(self, &predicates);
+        if self.join_type == JoinType::LeftOuterJoin || self.join_type == JoinType::RightOuterJoin {
+            inner_table = base::convert_outer_to_inner_join(ctx, inner_table, combined_cond)?;
+            outer_table = base::convert_outer_to_inner_join(ctx, outer_table, predicates)?;
+        } else if self.join_type == JoinType::InnerJoin || self.join_type == JoinType::SemiJoin {
+            inner_table =
+                base::convert_outer_to_inner_join(ctx, inner_table, combined_cond.clone())?;
+            outer_table = base::convert_outer_to_inner_join(ctx, outer_table, combined_cond)?;
+        } else if self.join_type == JoinType::AntiSemiJoin {
+            inner_table = base::convert_outer_to_inner_join(ctx, inner_table, predicates)?;
+            outer_table = base::convert_outer_to_inner_join(ctx, outer_table, combined_cond)?;
+        } else {
+            inner_table = base::convert_outer_to_inner_join(ctx, inner_table, predicates.clone())?;
+            outer_table = base::convert_outer_to_inner_join(ctx, outer_table, predicates)?;
+        }
+
+        if switch_child {
+            self.set_child(0, outer_table);
+            self.set_child(1, inner_table);
+        } else {
+            self.set_child(0, inner_table);
+            self.set_child(1, outer_table);
+        }
+
+        Ok(this)
     }
 }
 
@@ -1303,6 +2083,292 @@ fn set_preferred_join_type_from_one_side(mut prefer_join_type: u64, is_left: boo
     }
     res_join_type |= prefer_join_type;
     res_join_type
+}
+
+/// simplifyOuterJoin transforms "LeftOuterJoin/RightOuterJoin" to "InnerJoin" if possible.
+/// `Err` only for a `blocked` boundary of `IsNullRejected`.
+// go: simplifyOuterJoin L2 (returns Result: a blocked error of IsNullRejected goes up; [M-PLAN])
+fn simplify_outer_join(
+    p: &mut LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    predicates: &[ExprRef],
+) -> Result<(), Error> {
+    if p.join_type != JoinType::LeftOuterJoin
+        && p.join_type != JoinType::RightOuterJoin
+        && p.join_type != JoinType::InnerJoin
+    {
+        return Ok(());
+    }
+
+    let mut inner_table = p.children()[0];
+    let mut outer_table = p.children()[1];
+    if p.join_type == JoinType::LeftOuterJoin {
+        std::mem::swap(&mut inner_table, &mut outer_table);
+    }
+
+    if p.join_type == JoinType::InnerJoin {
+        return Ok(());
+    }
+    // then simplify embedding outer join.
+    let mut can_be_simplified = false;
+    let outer_schema = ctx.arena.get(outer_table).schema(&ctx.arena);
+    let inner_schema = ctx.arena.get(inner_table).schema(&ctx.arena);
+    for expr in predicates {
+        // avoid the case where the expr only refers to the schema of outerTable
+        if expr_from_schema(expr, outer_schema) {
+            continue;
+        }
+        let is_ok = is_null_rejected(ctx, inner_schema, expr, true)?;
+        if is_ok {
+            can_be_simplified = true;
+            break;
+        }
+    }
+    if can_be_simplified {
+        p.join_type = JoinType::InnerJoin;
+    }
+    Ok(())
+}
+
+/// Add a new selection between parent plan and current plan with candidate predicates
+///
+/// ```text
+/// +-------------+                                    +-------------+
+/// | parentPlan  |                                    | parentPlan  |
+/// +-----^-------+                                    +-----^-------+
+///       |           --addCandidateSelection--->            |
+/// +-----+-------+                              +-----------+--------------+
+/// | currentPlan |                              |        selection         |
+/// +-------------+                              |   candidate predicate    |
+///                                              +-----------^--------------+
+///                                                          |
+///                                                          |
+///                                                     +----+--------+
+///                                                     | currentPlan |
+///                                                     +-------------+
+/// ```
+///
+/// If the currentPlan at the top of query plan, return new root plan (selection)
+/// Else return nil
+///
+/// `current_plan` is the detached node `current` (`M-SELF`); `parent_plan` is in the arena.
+// go: addCandidateSelection L1 [M-SELF, M-PLAN]
+fn add_candidate_selection(
+    current_plan: &dyn LogicalPlan,
+    current: PlanId,
+    ctx: &mut PlanCtx<'_>,
+    current_child_idx: usize,
+    parent_plan: Option<PlanId>,
+    candidate_predicates: Vec<ExprRef>,
+    opt: &LogicalOptimizeOp,
+) -> Option<PlanId> {
+    // generate a new selection for candidatePredicates
+    let mut selection =
+        LogicalSelection::init(candidate_predicates, ctx, current_plan.query_block_offset());
+    let sel_tid = trace_id(&selection);
+    // add selection above of p
+    selection.set_children(vec![current]);
+    let selection = ctx.arena.alloc(Box::new(selection));
+    let mut new_root = None;
+    match parent_plan {
+        None => new_root = Some(selection),
+        Some(parent_plan) => ctx
+            .arena
+            .get_mut(parent_plan)
+            .set_child(current_child_idx, selection),
+    }
+    let current_tid = trace_id(current_plan);
+    match parent_plan {
+        Some(parent_plan) => {
+            let parent_tid = trace_id(ctx.arena.get(parent_plan));
+            append_add_selection_trace_step(parent_tid, current_tid, sel_tid, opt);
+        }
+        None => {
+            // Go passes the nil parent: its action reads `p.TP()`, which panics only when
+            // the optimizer trace is on.
+            opt.append_step_to_current(sel_tid.1 as isize, sel_tid.0, String::new, || {
+                panic!("runtime error: invalid memory address or nil pointer dereference")
+            });
+        }
+    }
+    if parent_plan.is_none() {
+        return new_root;
+    }
+    None
+}
+
+/// mergeOnClausePredicates: the join's conditions and `predicates` in one list.
+// go: mergeOnClausePredicates L1
+fn merge_on_clause_predicates(p: &LogicalJoin, predicates: &[ExprRef]) -> Vec<ExprRef> {
+    let mut combined_cond = Vec::with_capacity(
+        p.left_conditions.len()
+            + p.right_conditions.len()
+            + p.equal_conditions.len()
+            + p.other_conditions.len()
+            + predicates.len(),
+    );
+    combined_cond.extend(p.left_conditions.iter().cloned());
+    combined_cond.extend(p.right_conditions.iter().cloned());
+    combined_cond.extend(scalar_funcs_2_exprs(&p.equal_conditions));
+    combined_cond.extend(p.other_conditions.iter().cloned());
+    combined_cond.extend(predicates.iter().cloned());
+    combined_cond
+}
+
+// go: appendTopNPushDownJoinTraceStep L1 [M-CTX]
+fn append_top_n_push_down_join_trace_step(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    top_n: &LogicalTopN,
+    idx: usize,
+    opt: &LogicalOptimizeOp,
+) {
+    let action = || {
+        let mut buffer = format!(
+            "{}_{} is added and pushed into {}_{}'s ",
+            top_n.tp(),
+            top_n.id(),
+            p.tp(),
+            p.id()
+        );
+        if idx == 0 {
+            buffer.push_str("left ");
+        } else {
+            buffer.push_str("right ");
+        }
+        buffer.push_str("table");
+        buffer
+    };
+    let reason = || {
+        let ectx = ctx.eval_ctx();
+        let mut buffer = format!(
+            "{}_{}'s joinType is {}, and all ByItems[",
+            p.tp(),
+            p.id(),
+            p.join_type.string()
+        );
+        for (i, item) in top_n.by_items.iter().enumerate() {
+            if i > 0 {
+                buffer.push(',');
+            }
+            buffer.push_str(&String::from_utf8_lossy(
+                &item.string_with_ctx(&*ectx, RedactLogDisable),
+            ));
+        }
+        buffer.push_str("] contained in ");
+        if idx == 0 {
+            buffer.push_str("left ");
+        } else {
+            buffer.push_str("right ");
+        }
+        buffer.push_str("table");
+        buffer
+    };
+    opt.append_step_to_current(p.id() as isize, p.tp(), reason, action);
+}
+
+/// DeriveOtherConditions given a LogicalJoin, check the OtherConditions to see if we can derive more
+/// conditions for left/right child pushdown. `Err` only for a `blocked` boundary of
+/// `IsNullRejected`.
+// go: DeriveOtherConditions L2 (returns Result: a blocked error of IsNullRejected goes up; [M-CTX])
+pub fn derive_other_conditions(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    left_schema: &Schema,
+    right_schema: &Schema,
+    derive_left: bool,
+    derive_right: bool,
+) -> Result<(Vec<ExprRef>, Vec<ExprRef>), Error> {
+    let mut left_cond = Vec::new();
+    let mut right_cond = Vec::new();
+    let is_outer_semi = (p.join_type == JoinType::LeftOuterSemiJoin)
+        || (p.join_type == JoinType::AntiLeftOuterSemiJoin);
+    for expr in &p.other_conditions {
+        if derive_left {
+            if let Some(left_relaxed_cond) =
+                derive_relaxed_filters_from_dnf(&*ctx.expr_ctx, expr, left_schema)
+            {
+                left_cond.push(left_relaxed_cond);
+            }
+            if let Some(not_null_expr) = derive_not_null_expr(ctx, expr, left_schema)? {
+                left_cond.push(not_null_expr);
+            }
+        }
+        if derive_right {
+            if let Some(right_relaxed_cond) =
+                derive_relaxed_filters_from_dnf(&*ctx.expr_ctx, expr, right_schema)
+            {
+                right_cond.push(right_relaxed_cond);
+            }
+            // For LeftOuterSemiJoin and AntiLeftOuterSemiJoin, we can actually generate
+            // `col is not null` according to expressions in `OtherConditions` now, but we
+            // are putting column equal condition converted from `in (subq)` into
+            // `OtherConditions`(see upstream PR `9051`), then it would
+            // cause wrong results, so we disable this optimization for outer semi joins now.
+            // TODO enable this optimization for outer semi joins later by checking whether
+            // condition in `OtherConditions` is converted from `in (subq)`.
+            if is_outer_semi {
+                continue;
+            }
+            if let Some(not_null_expr) = derive_not_null_expr(ctx, expr, right_schema)? {
+                right_cond.push(not_null_expr);
+            }
+        }
+    }
+    Ok((left_cond, right_cond))
+}
+
+/// deriveNotNullExpr generates a new expression `not(isnull(col))` given `col1 op col2`,
+/// in which `col` is in specified schema. Caller guarantees that only one of `col1` or
+/// `col2` is in schema. `Err` only for a `blocked` boundary of `IsNullRejected`.
+///
+/// Go dereferences `childCol` without a nil check (a panic when neither column is in the
+/// schema, which the callers rule out); this does the same.
+// go: deriveNotNullExpr L2 (returns Result: a blocked error of IsNullRejected goes up; [M-CTX])
+fn derive_not_null_expr(
+    ctx: &PlanCtx<'_>,
+    expr: &ExprRef,
+    schema: &Schema,
+) -> Result<Option<ExprRef>, Error> {
+    let Some(binop) = expr.as_scalar_function() else {
+        return Ok(None);
+    };
+    if binop.get_args().len() != 2 {
+        return Ok(None);
+    }
+    let (Some(arg0), Some(arg1)) = (
+        binop.get_args()[0].as_column(),
+        binop.get_args()[1].as_column(),
+    ) else {
+        return Ok(None);
+    };
+    let child_col = schema
+        .retrieve_column(arg0)
+        .or_else(|| schema.retrieve_column(arg1));
+    if is_null_rejected(ctx, schema, expr, true)? {
+        let child_col =
+            child_col.expect("runtime error: invalid memory address or nil pointer dereference");
+        if !has_not_null_flag(child_col.ret_type.get_flag()) {
+            return Ok(build_not_null_expr(
+                &*ctx.expr_ctx,
+                &Arc::new(Expr::Column((**child_col).clone())),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// `LogicalProjection.AppendExpr` on a projection stored in the arena (`getProj`'s result);
+/// returns the column as an expression.
+// glue: N1 (LogicalProjection.AppendExpr on a child stored in the arena)
+fn append_expr_to_proj(ctx: &mut PlanCtx<'_>, proj: PlanId, expr: ExprRef) -> ExprRef {
+    let col = crate::with_detached(ctx, proj, |node, ctx| {
+        node.as_any_mut()
+            .downcast_mut::<LogicalProjection>()
+            .expect("LogicalProjection")
+            .append_expr(ctx, expr)
+    });
+    Arc::new(Expr::Column((*col).clone()))
 }
 
 /// BuildLogicalJoinSchema builds the schema for join operator. `join`'s children are read
