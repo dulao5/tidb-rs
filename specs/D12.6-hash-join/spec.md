@@ -182,6 +182,12 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖。
 3. `buildHashJoin` 留 `blocked-by:D10.1` 的桩，不移植物理计划；接上 builder 的跟进任务在 VSJ-03 合入后做。
 4. govec 不加（§5.2）。
 
+### 7.1 交给 VS-Subquery 的注意点（#738 审查）
+
+1. 克隆出的 joiner 各自持有关联列值的副本。Apply 下，Apply 写入的关联值不会到达每个 probe worker；VS-Subquery 移植 Apply 时要让各 worker 读到同一份值（照 Go 的共享方式）。
+2. `shallow_copy` 不带 null 桶；null-aware anti join（NAAJ）需要它，VS-Subquery 移植 NAAJ 时要补上。
+3. VSJ-07 的端到端验收要覆盖建在外侧的外连接（`UseOuterToBuild`）和重复很多的连接键（本块没有 govec，靠单元测试与该验收）。
+
 ## 本文所用 ID
 
 - A1：内存记账与配额的设计（`TrackedAlloc`、tracker 树、动作链），并入 N3 spec
