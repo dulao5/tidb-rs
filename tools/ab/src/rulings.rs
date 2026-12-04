@@ -404,7 +404,7 @@ approver = "pending-owner"
         for bad in [
             "[[ruling]]\nid = \"R1\"\nlayer = \"integrationtest\"\nplane = \"rows\"\nunit = '('\nstmt = 'x'\napprover = \"x\"",
             "[[ruling]]\nid = \"R1\"\nlayer = \"integrationtest\"\nplane = \"session\"\nunit = 'a'\nstmt = 'x'\napprover = \"x\"",
-            "[[ruling]]\nid = \"R1\"\nlayer = \"tpcc\"\n",
+            "[[ruling]]\nid = \"R1\"\nlayer = \"unknown-layer\"\n",
             "[[ruling]]\nid = \"R1\"\nid = \"R2\"\n",
             "id = \"R1\"\n",
             "[[ruling]]\nid = [\"R1\"]\n",

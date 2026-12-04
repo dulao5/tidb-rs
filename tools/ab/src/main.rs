@@ -12,6 +12,7 @@ mod mysqltest;
 mod rng;
 mod rulings;
 mod sql;
+mod tpcc;
 mod workload;
 
 use std::collections::BTreeMap;
@@ -51,7 +52,7 @@ struct Cli {
     user: String,
     #[arg(long, short = 'p', global = true, default_value = "")]
     password: String,
-    /// Initial database (default: `sbtest` for the sysbench workload, none for files).
+    /// Initial database (default: `sbtest` for sysbench, `tpcc` for tpcc, none for files).
     #[arg(long, short = 'D', global = true)]
     db: Option<String>,
     /// TLS use (self-signed certificates are always accepted).
@@ -79,8 +80,8 @@ struct Cli {
     /// `--route-trace`. Without it every statement B ran is census path `error`.
     #[arg(long, global = true)]
     b_status: Option<String>,
-    /// Census layer name (integrationtest, workload, workload-strict, tpch; default:
-    /// integrationtest / workload by subcommand). Unknown names are refused.
+    /// Census layer name (integrationtest, workload, workload-strict, tpch, tpch-fallback,
+    /// tpcc, tpcc-fallback, tpcc-strict; default by subcommand). Unknown names are refused.
     #[arg(long, global = true)]
     census_layer: Option<String>,
     /// Fault injection proving the gate goes red: drop-census-record, skip-negative-control,
@@ -126,6 +127,18 @@ enum Workload {
         #[arg(long, short = 'n', default_value_t = 100)]
         per_template: usize,
         /// Skip the edge cases (bounds, empty ranges, region boundaries...).
+        #[arg(long)]
+        no_edge_cases: bool,
+    },
+    /// TPC-C read workload (pure read-only + FOR UPDATE-stripped read templates from go-tpc).
+    Tpcc {
+        /// Number of warehouses (default: MAX(w_id) of warehouse, read from A).
+        #[arg(long)]
+        warehouses: Option<i64>,
+        /// Random cases per template (edge cases come on top).
+        #[arg(long, short = 'n', default_value_t = 50)]
+        per_template: usize,
+        /// Skip the edge cases (missing keys, NULL/non-NULL carrier, region boundaries...).
         #[arg(long)]
         no_edge_cases: bool,
     },
@@ -348,13 +361,13 @@ impl Report {
     fn print_summary(&self) -> Counts {
         println!();
         println!(
-            "{:<20} {:<5} {:>8} {:>8} {:>6} {:>11} {:>10} {:>7}",
+            "{:<26} {:<5} {:>8} {:>8} {:>6} {:>11} {:>10} {:>7}",
             "template", "proto", "match", "mismatch", "ruled", "unsupported", "both_error", "total"
         );
         let mut all = Counts::default();
         for ((t, p), c) in &self.counts {
             println!(
-                "{:<20} {:<5} {:>8} {:>8} {:>6} {:>11} {:>10} {:>7}",
+                "{:<26} {:<5} {:>8} {:>8} {:>6} {:>11} {:>10} {:>7}",
                 t,
                 p,
                 c.matched,
@@ -367,7 +380,7 @@ impl Report {
             all.merge(c);
         }
         println!(
-            "{:<20} {:<5} {:>8} {:>8} {:>6} {:>11} {:>10} {:>7}",
+            "{:<26} {:<5} {:>8} {:>8} {:>6} {:>11} {:>10} {:>7}",
             "TOTAL",
             "",
             all.matched,
@@ -383,11 +396,11 @@ impl Report {
         if !self.plan_cache.is_empty() {
             println!();
             println!(
-                "{:<20} {:>8} {:>8} {:>8} {:>8}   (@@last_plan_from_cache after EXECUTE)",
+                "{:<26} {:>8} {:>8} {:>8} {:>8}   (@@last_plan_from_cache after EXECUTE)",
                 "template", "equal", "A=1", "B=1", "compared"
             );
             for (t, c) in &self.plan_cache {
-                println!("{:<20} {:>8} {:>8} {:>8} {:>8}", t, c[0], c[1], c[2], c[3]);
+                println!("{:<26} {:>8} {:>8} {:>8} {:>8}", t, c[0], c[1], c[2], c[3]);
             }
             for d in &self.plan_cache_diffs {
                 println!("last_plan_from_cache differs: {d}");
@@ -707,6 +720,7 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
     let layer = cli.census_layer.clone().unwrap_or_else(|| {
         match cli.workload {
             Workload::Integrationtest { .. } => "integrationtest",
+            Workload::Tpcc { .. } => "tpcc",
             _ => "workload",
         }
         .to_string()
@@ -748,6 +762,7 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
     }
     let default_db = match &cli.workload {
         Workload::Sysbench { .. } => Some("sbtest".to_string()),
+        Workload::Tpcc { .. } => Some("tpcc".to_string()),
         Workload::File { .. } | Workload::Integrationtest { .. } => None,
     };
     let db = cli.db.clone().or(default_db);
@@ -812,6 +827,28 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
                 },
                 &mut rng,
             )
+        }
+        Workload::Tpcc {
+            warehouses,
+            per_template,
+            no_edge_cases,
+        } => {
+            let spec =
+                tpcc::sample_spec(&mut a, *warehouses, *per_template, !no_edge_cases).await?;
+            println!(
+                "tpcc: {} warehouse(s), {per_template} random cases/template, \
+                 sampled c_last={}, districts={}, orders(null/non-null)={}/{}, \
+                 region boundaries customer={} stock={} order_line={}",
+                spec.warehouses,
+                spec.c_lasts.len(),
+                spec.districts.len(),
+                spec.orders_null_carrier.len(),
+                spec.orders_with_carrier.len(),
+                spec.customer_boundaries.len(),
+                spec.stock_boundaries.len(),
+                spec.order_line_boundaries.len(),
+            );
+            tpcc::tpcc_cases(&spec, &mut rng)
         }
         Workload::File {
             path,

@@ -32,7 +32,16 @@ use tokio::net::TcpStream;
 use crate::exec::{Outcome, Side};
 
 /// Census layers: the test layers that report a census. Anything else is refused.
-pub const LAYERS: &[&str] = &["integrationtest", "workload", "workload-strict", "tpch"];
+pub const LAYERS: &[&str] = &[
+    "integrationtest",
+    "workload",
+    "workload-strict",
+    "tpch",
+    "tpch-fallback",
+    "tpcc",
+    "tpcc-fallback",
+    "tpcc-strict",
+];
 
 /// Fault injections that prove the gate goes red (`--gate-fault`, hidden).
 pub const FAULTS: &[&str] = &[
@@ -524,6 +533,9 @@ mod tests {
     fn unknown_names_fail() {
         assert!(Census::new("integration", &[]).is_err());
         assert!(Census::new("workload", &["drop".into()]).is_err());
+        for layer in ["tpch-fallback", "tpcc", "tpcc-fallback", "tpcc-strict"] {
+            assert!(Census::new(layer, &[]).is_ok(), "{layer}");
+        }
     }
 
     #[test]

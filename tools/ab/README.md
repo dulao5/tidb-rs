@@ -100,6 +100,15 @@ whole-table ranges, and ranges straddling, ending at and starting on every regio
 (read from A with `SHOW TABLE sbtestN REGIONS`). The table size defaults to `MAX(id)` of
 sbtest1 on A.
 
+`tpcc [--warehouses W] [-n 50] [--no-edge-cases]`: the 23 TPC-C read templates from `go-tpc`
+v1.12.0 (Order-Status, Stock-Level with and without `/*+ TIDB_INLJ(...) */`, plus `FOR UPDATE`-stripped
+read statements from New-Order, Payment, and Delivery, including single-key and batched `IN` /
+row-value `IN` variants) against database `tpcc` loaded by `scripts/tpcc-prepare.sh`. Samples live
+`c_last`, `district`, `orders` (`o_carrier_id IS NULL` and non-NULL), `new_order` bounds, and
+`information_schema.tikv_region_status` region boundaries from A, adds deterministic edge cases
+(missing keys, `ol_o_id < 20` boundary, duplicate/unsorted IN lists, region boundaries), and runs
+every case via text and prepared protocols (and `--plan-cache`).
+
 `file PATH [--setup FILE] [--no-prepared]`: statements separated by `;` (outside quotes and
 comments), or one per line if the file has no `;`. `#`/`--` comment lines between statements
 are skipped; mysqltest's `--sorted_result` makes the next statement unordered, other mysqltest
@@ -262,8 +271,8 @@ it was given is `new_stack`, `fallback` (prototype, or 1235 in strict mode, with
 reason / `blocked-by` block), `error` (sent to B, no route attributable) or `skipped` (never sent
 to B). The route comes from tidb-rs's route trace: start tidb-rs with `--route-trace` and pass
 its status address as `--b-status host:port` (without it every statement B ran is `error`).
-`--census-layer` names the layer (`integrationtest`, `workload`, `workload-strict`, `tpch`;
-default by subcommand); unknown names are refused. A negative control (`SELECT 'negative
+`--census-layer` names the layer (`integrationtest`, `workload`, `workload-strict`, `tpch`,
+`tpch-fallback`, `tpcc`, `tpcc-fallback`, `tpcc-strict`; default by subcommand); unknown names are refused. A negative control (`SELECT 'negative
 control'`, B's answer falsified) runs last and must be judged a mismatch. Output:
 `census.tsv`, `census-summary.tsv`, `census-reasons.tsv`. If the four paths do not add up to the
 statements given (INCOMPLETE CENSUS) or the negative control passed / did not run, `ab` exits 3.
@@ -292,6 +301,10 @@ Only `new_stack` statements the comparator judged equal count as new-stack cover
   `SPLIT TABLE ... REGIONS n`, then ANALYZE. It turns off `tidb_ddl_enable_fast_reorg` and
   `tidb_enable_dist_task` globally: the ingest index backfill refuses to run on a nearly full
   disk.
+- `scripts/tpcc-prepare.sh [-H host] [-P port] [-d db] [-w warehouses] [-r regions] [-j threads]`:
+  recreates the `tpcc` database, loads `tiup bench tpcc prepare --no-check` with fast-reorg and
+  dist-task disabled, verifies all 9 tables and `idx_customer`/`idx_order`, optionally splits
+  `customer`, `stock`, and `order_line`, and runs `ANALYZE TABLE` on all 9 tables.
 - `scripts/sysbench-run.sh run|compare ...`: see the header of the script. Raw output goes to
   `target/sysbench/`. p95 comes from `scripts/oltp_read_only_lat.lua` (the stock workload plus
   a per-event latency histogram) because Homebrew's sysbench 1.0.20 on Apple Silicon prints all

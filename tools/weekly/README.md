@@ -6,7 +6,7 @@ and writes one page of report.
 
 | mode | when | parts | report |
 |---|---|---|---|
-| weekly | Fridays 09:00 UTC (18:00 JST), or by hand | ab, sysbench, faults, locks, tpch, integrationtest | artifact, job summary, comment on #54, tag `weekly-YYYY-Www` |
+| weekly | Fridays 09:00 UTC (18:00 JST), or by hand | ab, sysbench, faults, locks, tpch, tpcc, integrationtest | artifact, job summary, comment on #54, tag `weekly-YYYY-Www` |
 | nightly | 18:00 UTC (03:00 JST), or by hand | ab, locks | artifact, job summary |
 
 The parts run in parallel jobs, each against its own cluster (`run.sh <part> <out-dir>`):
@@ -14,10 +14,11 @@ The parts run in parallel jobs, each against its own cluster (`run.sh <part> <ou
 | part | what | cluster |
 |---|---|---|
 | `ab` | `tidb-ab` on the sysbench statements and `tools/ab/workloads/*.sql`; `classify.py` explains every text statement on Go TiDB and counts the verdicts per operator. Then the **strict round** (VS1): the same workloads against a second tidb-rs on 27002 started with `--new-stack=strict` (status port `RS_STATUS_PORT + 1`), with its `tidbrs_route_total` metric (`ab-strict-routes.txt`) | 1 TiKV |
-| `sysbench` | `oltp_point_select` and `oltp_read_only`, 1 and 8 threads, Go TiDB then tidb-rs; B/A QPS | 1 TiKV |
-| `faults` | `tools/ab/faults/run.sh` (needs passwordless sudo, which GitHub's hosted runners have) | 3 TiKV |
-| `locks` | `tools/ab/locks/mixed_locks.py` with `lockgen` | 1 TiKV |
-| `tpch` | TPC-H queries 1-22 (`tpch/queries.sql`, from go-tpc) on `tiup bench tpch prepare --sf 1` data: `tidb-ab` result comparison and per-query time on both sides (`tpch_time.py`, median of 3). SF 1 because `tiup bench` takes an integer scale factor; loading takes about 6 minutes | 1 TiKV |
+| `sysbench` | `oltp_point_select` and `oltp_read_only`, 1 and 8 threads, Go TiDB then tidb-rs (`--new-stack=off` and `--new-stack=fallback` side by side, #612); B/A QPS | 1 TiKV |
+| `faults` | `tools/ab/faults/run.sh` (`--new-stack=off` and `--new-stack=fallback` side by side, #612; needs passwordless sudo, which GitHub's hosted runners have) | 3 TiKV |
+| `locks` | `tools/ab/locks/mixed_locks.py` with `lockgen` (`--new-stack=off` and `--new-stack=fallback` side by side, #612) | 1 TiKV |
+| `tpch` | TPC-H queries 1-22 (`tpch/queries.sql`, from go-tpc) on `tiup bench tpch prepare --sf 1` data: `tidb-ab` result comparison and per-query time on both sides (`tpch_time.py`, median of 3), for `--new-stack=off` and `--new-stack=fallback` side by side (#612). SF 1 because `tiup bench` takes an integer scale factor; loading takes about 6 minutes | 1 TiKV |
+| `tpcc` | TPC-C read workload (`ab tpcc`, #626) on `scripts/tpcc-prepare.sh` data (`W=1`, 4 splits): `tidb-ab` result comparison + `classify.py` across `--new-stack=off` (`tpcc`), `--new-stack=fallback` (`tpcc-fallback`), and `--new-stack=strict` (`tpcc-strict`, with `tidbrs_route_total` and boundary-stub tracking) | 1 TiKV |
 | `integrationtest` | TiDB v8.5.8's `tests/integrationtest` (shallow, sparse clone of pingcap/tidb) through `ab integrationtest` in hybrid mode: every statement on Go TiDB, the reads also on tidb-rs and compared; the playground gets `tools/ab/integrationtest.toml`, `TZ=Asia/Shanghai`. All 246 test files, see below | 1 TiKV |
 
 `report.py` turns the parts' JSON into the report:

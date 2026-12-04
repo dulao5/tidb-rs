@@ -9,12 +9,18 @@
 #             per-operator agreement (classify.py); then the same workloads against a second
 #             tidb-rs with --new-stack=strict (the VS1 new stack, plan §7.2) and its routing
 #             metrics; 1 TiKV
-#   sysbench  oltp_point_select and oltp_read_only on Go TiDB then tidb-rs, B/A QPS ratio; 1 TiKV
-#   faults    tools/ab/faults/run.sh (3 TiKV, its own cluster; needs passwordless sudo)
-#   locks     tools/ab/locks/mixed_locks.py (needs LOCKGEN=path to the lockgen binary); 1 TiKV
+#   sysbench  oltp_point_select and oltp_read_only on Go TiDB then tidb-rs (--new-stack=off and
+#             --new-stack=fallback side by side, #612), B/A QPS ratio; 1 TiKV
+#   faults    tools/ab/faults/run.sh (--new-stack=off and --new-stack=fallback side by side, #612;
+#             3 TiKV, its own cluster; needs passwordless sudo)
+#   locks     tools/ab/locks/mixed_locks.py (--new-stack=off and --new-stack=fallback side by side,
+#             #612; needs LOCKGEN=path to the lockgen binary); 1 TiKV
 #   tpch      TPC-H queries 1-22 (tools/weekly/tpch/queries.sql) on `tiup bench tpch prepare`
 #             data (SF 1: tiup bench takes an integer scale factor): tidb-ab result comparison
-#             and relative time (tpch_time.py); 1 TiKV
+#             and relative time (tpch_time.py) for --new-stack=off and --new-stack=fallback; 1 TiKV
+#   tpcc      TPC-C read workload (`ab tpcc`, #626) on `scripts/tpcc-prepare.sh` data (W=1):
+#             tidb-ab result comparison + classify.py across --new-stack=off, --new-stack=fallback,
+#             and --new-stack=strict (with strict route metrics); 1 TiKV
 #   integrationtest
 #             TiDB's tests/integrationtest from the reference tree (tidb-reference.lock) through
 #             `ab integrationtest` (hybrid mode: everything on Go TiDB, reads also on tidb-rs and
@@ -22,10 +28,11 @@
 #
 # Environment: TIDB_RS_BIN (tidb-server, default target/release/tidb-server), TIDB_AB_BIN
 # (default target/release/ab), SYSBENCH_TIME (seconds per run, default 20),
-# SYSBENCH_THREADS (default "1 8"), IT_TIDB_DIR (an existing tests/integrationtest/t; default:
+# SYSBENCH_THREADS (default "1 8"), TPCC_WAREHOUSES (default 1), TPCC_REGIONS (default 4),
+# TPCC_PER_TEMPLATE (default 50), IT_TIDB_DIR (an existing tests/integrationtest/t; default:
 # the reference tree's), IT_TESTS (tests or prefixes for `ab integrationtest`; default: see the part),
 # IT_BUDGET (seconds, default 2400), RS_STATUS_PORT (tidb-rs's status port, default 10081; the
-# strict tidb-rs of the ab part uses RS_STATUS_PORT + 1).
+# strict tidb-rs uses RS_STATUS_PORT + 1; the fallback tidb-rs uses RS_STATUS_PORT + 2).
 #
 # Every tidb-ab run writes a coverage census (census-summary.tsv in its out-dir; tidb-rs runs with
 # --route-trace, docs/testing/coverage-census.md); ab exits 3 when the census is incomplete or
@@ -46,13 +53,29 @@ ab=${TIDB_AB_BIN:-$root/target/release/ab}
 # 1-TiKV cluster of scripts/playground.sh defaults: Go TiDB 27000 (status 33080), PD 25379.
 a=127.0.0.1:27000 b=127.0.0.1:27001 pd=127.0.0.1:25379
 status_port=${RS_STATUS_PORT:-10081}
-# The ab part's second tidb-rs, with --new-stack=strict (VS1).
+# The strict and fallback tidb-rs instances for side-by-side comparisons (#612, #626).
 bs=127.0.0.1:27002 strict_status_port=$((status_port + 1))
+bf=127.0.0.1:27003 fallback_status_port=$((status_port + 2))
 export PLAYGROUND_TAG=weekly-$part PLAYGROUND_OFFSET=23000
 
-rs_pid= strict_pid=
+rs_pid= strict_pid= fallback_pid=
+stop_rs() {
+    if [ -n "$rs_pid" ]; then
+        kill "$rs_pid" 2>/dev/null || true
+        wait "$rs_pid" 2>/dev/null || true
+        rs_pid=
+    fi
+}
+stop_fallback() {
+    if [ -n "$fallback_pid" ]; then
+        kill "$fallback_pid" 2>/dev/null || true
+        wait "$fallback_pid" 2>/dev/null || true
+        fallback_pid=
+    fi
+}
 cleanup() {
-    [ -n "$rs_pid" ] && kill "$rs_pid" 2>/dev/null && wait "$rs_pid" 2>/dev/null
+    stop_rs
+    stop_fallback
     [ -n "$strict_pid" ] && kill "$strict_pid" 2>/dev/null && wait "$strict_pid" 2>/dev/null
     "$root/scripts/playground.sh" clean >/dev/null 2>&1 || true
 }
@@ -81,6 +104,22 @@ start_cluster() {
         sleep 0.5
     done
     echo "tidb-rs did not come up" >&2
+    return 2
+}
+
+# A second tidb-rs with --new-stack=fallback on 27003 (#612 side-by-side with off).
+start_fallback() {
+    local trace=
+    [ "${ROUTE_TRACE:-0}" = 1 ] && trace=--route-trace
+    # shellcheck disable=SC2086
+    TIDB_RS_NEW_STACK=fallback "$bin" -P 27003 --status-port "$fallback_status_port" --pd "$pd" --auto-tls=false $trace \
+        >"$out/$part-tidb-rs-fallback.log" 2>&1 &
+    fallback_pid=$!
+    for _ in $(seq 120); do
+        mysql -h 127.0.0.1 -P 27003 -u root -N -e 'select 1' >/dev/null 2>&1 && return 0
+        sleep 0.5
+    done
+    echo "tidb-rs --new-stack=fallback did not come up" >&2
     return 2
 }
 
@@ -197,26 +236,42 @@ sysbench)
         "$root/scripts/sysbench-run.sh" compare -a "$a" -b "$b" -W "$w" -o "$out/sysbench-$w" \
             -T "${SYSBENCH_THREADS:-1 8}" -d "${SYSBENCH_TIME:-20}" >"$out/sysbench-$w.log" 2>&1 || rc=2
     done
+    # Side-by-side --new-stack=fallback (#612): stop the off instance first so they never compete
+    # for CPU or RAM on the runner.
+    stop_rs
+    if start_fallback; then
+        for w in oltp_point_select oltp_read_only; do
+            "$root/scripts/sysbench-run.sh" compare -a "$a" -b "$bf" -W "$w" -o "$out/sysbench-fallback-$w" \
+                -T "${SYSBENCH_THREADS:-1 8}" -d "${SYSBENCH_TIME:-20}" >"$out/sysbench-fallback-$w.log" 2>&1 || rc=2
+        done
+    else
+        rc=2
+    fi
     # Rows: "A:host:port threads qps avg p95 errors status file" (scripts/sysbench-run.sh).
     python3 - "$out" "$rc" "${SYSBENCH_THREADS:-1 8}" <<'EOF' || rc=$?
 import glob, json, os, sys
 out, rc, threads = sys.argv[1], int(sys.argv[2]), sys.argv[3].replace(",", " ").split()
-res = {}
-for w in ("oltp_point_select", "oltp_read_only"):
-    rows = {}
-    for f in glob.glob(f"{out}/sysbench-{w}/*-compare.txt"):
-        for line in open(f).read().splitlines()[1:]:
-            c = line.split()
-            if len(c) >= 7:
-                rows.setdefault(c[1], {})[c[0][0]] = {"qps": c[2], "avg_ms": c[3], "p95_ms": c[4],
-                                                       "errors": c[5], "status": c[6]}
-    res[w] = rows
+def collect(prefix):
+    res = {}
+    for w in ("oltp_point_select", "oltp_read_only"):
+        rows = {}
+        for f in glob.glob(f"{out}/{prefix}-{w}/*-compare.txt"):
+            for line in open(f).read().splitlines()[1:]:
+                c = line.split()
+                if len(c) >= 7:
+                    rows.setdefault(c[1], {})[c[0][0]] = {"qps": c[2], "avg_ms": c[3], "p95_ms": c[4],
+                                                           "errors": c[5], "status": c[6]}
+        res[w] = rows
+    return res
+res = collect("sysbench")
+fb_res = collect("sysbench-fallback")
 bad = any(s.get("status") != "ok" or s.get("errors") not in ("0", None)
-          for rows in res.values() for t in rows.values() for s in t.values())
-# Every workload x thread count needs a result on both sides; anything less is incomplete.
-missing = [f"{w} t{t} {side}" for w in res for t in threads for side in "AB" if side not in res[w].get(t, {})]
+          for bucket in (res, fb_res) for rows in bucket.values() for t in rows.values() for s in t.values())
+# Every workload x thread count needs a result on both sides in both modes; anything less is incomplete.
+missing = ([f"{w} t{t} {side}" for w in res for t in threads for side in "AB" if side not in res[w].get(t, {})]
+           + [f"fallback/{w} t{t} {side}" for w in fb_res for t in threads for side in "AB" if side not in fb_res[w].get(t, {})])
 status = "fail" if bad else ("incomplete" if rc or missing else "ok")
-doc = {"part": "sysbench", "status": status, "missing": missing, "results": res}
+doc = {"part": "sysbench", "status": status, "missing": missing, "results": res, "fallback_results": fb_res}
 if os.path.exists(f"{out}/tikv-build.json"):
     doc["tikv"] = json.load(open(f"{out}/tikv-build.json"))
 json.dump(doc, open(f"{out}/sysbench.json", "w"), indent=1)
@@ -225,17 +280,29 @@ EOF
     exit "$rc"
     ;;
 faults)
-    rc=0
+    rc_off=0 rc_fb=0 rc=0
+    worst() { if [ "$1" = 1 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
     # tidb-rs's and the cluster's logs (PD, TiKV, Go TiDB), to diagnose what the report shows.
-    (cd "$root" && FAULTS_LOG_DIR="$out/logs" FAULTS_TIKV_INFO="$out/tikv-build.json" \
+    (cd "$root" && TIDB_RS_NEW_STACK=off FAULTS_LOG_DIR="$out/logs" FAULTS_TIKV_INFO="$out/tikv-build.json" \
         tools/ab/faults/run.sh -b "$bin" -j "$out/faults-raw.json") \
-        >"$out/faults.log" 2>&1 || rc=$?
-    cp /tmp/tidb-rs-playground/maya-faults.log "$out/logs/playground.log" 2>/dev/null
+        >"$out/faults.log" 2>&1 || rc_off=$?
+    cp /tmp/tidb-rs-playground/maya-faults.log "$out/logs/playground.log" 2>/dev/null || true
     if [ ! -f "$out/faults-raw.json" ]; then
         # No results at all: the cluster or tidb-rs did not come up. Incomplete, not a failure.
-        rc=2
+        rc_off=2
     fi
-    write_status "$(status_of $rc)" "{\"raw\": \"faults-raw.json\", \"exit\": $rc}"
+    worst "$rc_off"
+    # Side-by-side --new-stack=fallback (#612) on a fresh 3-TiKV cluster.
+    (cd "$root" && TIDB_RS_NEW_STACK=fallback FAULTS_LOG_DIR="$out/logs-fallback" \
+        tools/ab/faults/run.sh -b "$bin" -j "$out/faults-fallback-raw.json") \
+        >"$out/faults-fallback.log" 2>&1 || rc_fb=$?
+    cp /tmp/tidb-rs-playground/maya-faults.log "$out/logs-fallback/playground.log" 2>/dev/null || true
+    if [ ! -f "$out/faults-fallback-raw.json" ]; then
+        rc_fb=2
+    fi
+    worst "$rc_fb"
+    write_status "$(status_of $rc)" "{\"raw\": \"faults-raw.json\", \"fallback_raw\": \"faults-fallback-raw.json\",
+        \"off_exit\": $rc_off, \"fallback_exit\": $rc_fb, \"exit\": $rc}"
     exit "$rc"
     ;;
 tpch)
@@ -243,21 +310,97 @@ tpch)
     tiup bench tpch --sf "${TPCH_SF:-1}" -H 127.0.0.1 -P 27000 -D tpch -T 4 prepare --analyze --dropdata \
         >"$out/tpch-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpch prepare failed"}'; exit 2; }
     rc=0
+    worst() { if [ "$1" = 1 ] || [ "$1" = 3 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
     "$ab" -a "$a" -b "$b" --b-status "127.0.0.1:$status_port" --census-layer tpch -D tpch --tls off \
         --timeout 600 --out-dir "$out/ab-tpch" \
-        file "$root/tools/weekly/tpch/queries.sql" >"$out/ab-tpch.log" 2>&1 || rc=$?
-    [ "$rc" = 3 ] && rc=1
+        file "$root/tools/weekly/tpch/queries.sql" >"$out/ab-tpch.log" 2>&1; worst $?
     python3 "$root/tools/weekly/classify.py" --a "$a" --db tpch --results "$out/ab-tpch/results.jsonl" \
-        --json "$out/tpch-classified.json" || rc=2
+        --json "$out/tpch-classified.json" || worst 2
     python3 "$root/tools/weekly/tpch_time.py" --queries "$root/tools/weekly/tpch/queries.sql" \
-        --a "$a" --b "$b" --json "$out/tpch-time.json" >"$out/tpch-time.log" 2>&1 || rc=2
+        --a "$a" --b "$b" --json "$out/tpch-time.json" >"$out/tpch-time.log" 2>&1 || worst 2
     # A query Go TiDB cannot run at all means the data or the setup is broken: incomplete.
     if python3 -c "import json,sys; sys.exit(any(r['a_ms'] is None for r in json.load(open(sys.argv[1])).values()))" \
         "$out/tpch-time.json" 2>/dev/null; then :; else
         echo "a TPC-H query failed on Go TiDB (or no timing)" >&2
-        [ "$rc" = 1 ] || rc=2
+        worst 2
     fi
-    write_status "$(status_of $rc)" "{\"classified\": \"tpch-classified.json\", \"time\": \"tpch-time.json\", \"exit\": $rc}"
+    # Side-by-side --new-stack=fallback (#612).
+    stop_rs
+    if ROUTE_TRACE=1 start_fallback; then
+        "$ab" -a "$a" -b "$bf" --b-status "127.0.0.1:$fallback_status_port" --census-layer tpch-fallback -D tpch --tls off \
+            --timeout 600 --out-dir "$out/ab-tpch-fallback" \
+            file "$root/tools/weekly/tpch/queries.sql" >"$out/ab-tpch-fallback.log" 2>&1; worst $?
+        python3 "$root/tools/weekly/classify.py" --a "$a" --db tpch --results "$out/ab-tpch-fallback/results.jsonl" \
+            --json "$out/tpch-fallback-classified.json" || worst 2
+        python3 "$root/tools/weekly/tpch_time.py" --queries "$root/tools/weekly/tpch/queries.sql" \
+            --a "$a" --b "$bf" --json "$out/tpch-fallback-time.json" >"$out/tpch-fallback-time.log" 2>&1 || worst 2
+        if python3 -c "import json,sys; sys.exit(any(r['a_ms'] is None for r in json.load(open(sys.argv[1])).values()))" \
+            "$out/tpch-fallback-time.json" 2>/dev/null; then :; else
+            echo "a TPC-H query failed on Go TiDB in fallback round (or no timing)" >&2
+            worst 2
+        fi
+    else
+        worst 2
+    fi
+    write_status "$(status_of $rc)" "{\"classified\": \"tpch-classified.json\", \"time\": \"tpch-time.json\",
+        \"fallback_classified\": \"tpch-fallback-classified.json\", \"fallback_time\": \"tpch-fallback-time.json\", \"exit\": $rc}"
+    exit "$rc"
+    ;;
+tpcc)
+    ROUTE_TRACE=1 LOAD_SBTEST=0 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
+    "$root/scripts/tpcc-prepare.sh" -P 27000 -w "${TPCC_WAREHOUSES:-1}" -r "${TPCC_REGIONS:-4}" \
+        >"$out/tpcc-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpcc prepare failed"}'; exit 2; }
+    rc=0
+    worst() { if [ "$1" = 1 ] || [ "$1" = 3 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
+    tpcc_n=${TPCC_PER_TEMPLATE:-50}
+    # 1. --new-stack=off (baseline prototype comparison, census layer tpcc).
+    "$ab" -a "$a" -b "$b" --b-status "127.0.0.1:$status_port" --census-layer tpcc -D tpcc --tls off \
+        --out-dir "$out/ab-tpcc" tpcc -n "$tpcc_n" >"$out/ab-tpcc.log" 2>&1; worst $?
+    if [ ! -s "$out/ab-tpcc/results.jsonl" ]; then
+        echo "no TPC-C statements compared (off)" >&2
+        worst 2
+    fi
+    python3 "$root/tools/weekly/classify.py" --a "$a" --db tpcc --results "$out/ab-tpcc/results.jsonl" \
+        --json "$out/tpcc-classified.json" || worst 2
+    # 2. --new-stack=fallback (#612 side-by-side with off, census layer tpcc-fallback).
+    stop_rs
+    fallback=ok
+    if ROUTE_TRACE=1 start_fallback; then
+        "$ab" -a "$a" -b "$bf" --b-status "127.0.0.1:$fallback_status_port" --census-layer tpcc-fallback -D tpcc --tls off \
+            --out-dir "$out/ab-tpcc-fallback" tpcc -n "$tpcc_n" >"$out/ab-tpcc-fallback.log" 2>&1; worst $?
+        if [ ! -s "$out/ab-tpcc-fallback/results.jsonl" ]; then
+            echo "no TPC-C statements compared (fallback)" >&2
+            fallback=incomplete
+            worst 2
+        fi
+        python3 "$root/tools/weekly/classify.py" --a "$a" --db tpcc --results "$out/ab-tpcc-fallback/results.jsonl" \
+            --json "$out/tpcc-fallback-classified.json" || { fallback=incomplete; worst 2; }
+    else
+        fallback=incomplete
+        worst 2
+    fi
+    # 3. --new-stack=strict (C5 new-stack progress tracking, census layer tpcc-strict).
+    stop_fallback
+    strict=ok
+    if start_strict; then
+        "$ab" -a "$a" -b "$bs" --b-status "127.0.0.1:$strict_status_port" --census-layer tpcc-strict -D tpcc --tls off \
+            --out-dir "$out/ab-tpcc-strict" tpcc -n "$tpcc_n" >"$out/ab-tpcc-strict.log" 2>&1; worst $?
+        if [ ! -s "$out/ab-tpcc-strict/results.jsonl" ]; then
+            echo "no TPC-C statements compared (strict)" >&2
+            strict=incomplete
+            worst 2
+        fi
+        curl -sf "http://127.0.0.1:$strict_status_port/metrics" | grep '^tidbrs_route_total' \
+            >"$out/tpcc-strict-routes.txt" || { strict=incomplete; worst 2; }
+        python3 "$root/tools/weekly/classify.py" --a "$a" --db tpcc --results "$out/ab-tpcc-strict/results.jsonl" \
+            --json "$out/tpcc-strict-classified.json" || { strict=incomplete; worst 2; }
+    else
+        strict=incomplete
+        worst 2
+    fi
+    write_status "$(status_of $rc)" "{\"classified\": \"tpcc-classified.json\", \"fallback\": \"$fallback\",
+        \"fallback_classified\": \"tpcc-fallback-classified.json\", \"strict\": \"$strict\",
+        \"strict_classified\": \"tpcc-strict-classified.json\", \"exit\": $rc}"
     exit "$rc"
     ;;
 integrationtest)
@@ -317,23 +460,43 @@ integrationtest)
     ;;
 locks)
     start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
-    rc=0
+    rc=0 rc_off=0 rc_fb=0
+    worst() { if [ "$1" = 1 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
     python3 "$root/tools/ab/locks/mixed_locks.py" --lockgen "${LOCKGEN:?LOCKGEN}" --a "$a" --b "$b" \
         --a-status 127.0.0.1:33080 --b-status "127.0.0.1:$status_port" --pd "$pd" \
-        --json "$out/locks-raw.json" >"$out/locks.log" 2>&1 || rc=$?
+        --base-row 20001 --json "$out/locks-raw.json" >"$out/locks.log" 2>&1 || rc_off=$?
     # mixed_locks.py writes its JSON only after every case: none means its setup failed
     # (incomplete, not wrong results); fewer cases than expected is incomplete too.
-    n=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$out/locks-raw.json" 2>/dev/null || echo 0)
-    if [ "$n" = 0 ]; then
-        rc=2
-    elif [ "$n" -lt "${LOCKS_EXPECTED:-18}" ] && [ "$rc" = 0 ]; then
-        rc=2
+    n_off=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$out/locks-raw.json" 2>/dev/null || echo 0)
+    if [ "$n_off" = 0 ]; then
+        rc_off=2
+    elif [ "$n_off" -lt "${LOCKS_EXPECTED:-18}" ] && [ "$rc_off" = 0 ]; then
+        rc_off=2
     fi
-    write_status "$(status_of $rc)" "{\"raw\": \"locks-raw.json\", \"cases\": $n, \"exit\": $rc}"
+    worst "$rc_off"
+    # Side-by-side --new-stack=fallback (#612) using a disjoint row range (50001..).
+    stop_rs
+    n_fb=0
+    if start_fallback; then
+        python3 "$root/tools/ab/locks/mixed_locks.py" --lockgen "${LOCKGEN:?LOCKGEN}" --a "$a" --b "$bf" \
+            --a-status 127.0.0.1:33080 --b-status "127.0.0.1:$fallback_status_port" --pd "$pd" \
+            --base-row 50001 --json "$out/locks-fallback-raw.json" >"$out/locks-fallback.log" 2>&1 || rc_fb=$?
+        n_fb=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$out/locks-fallback-raw.json" 2>/dev/null || echo 0)
+        if [ "$n_fb" = 0 ]; then
+            rc_fb=2
+        elif [ "$n_fb" -lt "${LOCKS_EXPECTED:-18}" ] && [ "$rc_fb" = 0 ]; then
+            rc_fb=2
+        fi
+        worst "$rc_fb"
+    else
+        worst 2
+    fi
+    write_status "$(status_of $rc)" "{\"raw\": \"locks-raw.json\", \"fallback_raw\": \"locks-fallback-raw.json\",
+        \"cases\": $n_off, \"fallback_cases\": $n_fb, \"exit\": $rc}"
     exit "$rc"
     ;;
 *)
-    sed -n '2,20p' "$0" >&2
+    sed -n '2,27p' "$0" >&2
     exit 2
     ;;
 esac

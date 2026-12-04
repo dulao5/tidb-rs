@@ -20,6 +20,7 @@ OLD (rolled back / not visible) for every row.
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
