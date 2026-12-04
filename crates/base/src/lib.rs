@@ -21,6 +21,7 @@ pub mod gomap;
 pub mod gostd;
 pub mod gotoml;
 pub mod incompatible_metadata;
+pub mod intset;
 pub mod kv;
 pub mod metrics;
 pub mod mysql;
