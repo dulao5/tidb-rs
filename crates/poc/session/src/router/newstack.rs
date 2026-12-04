@@ -192,7 +192,7 @@ impl GlobalVarAccessor for ClusterGlobals {
     }
     // glue: stand-in (the read-only node never writes global variables)
     fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
-        Err(blocked("D06.5", "SET GLOBAL in the new session"))
+        Err(blocked("X", "SET GLOBAL in the new session"))
     }
     // glue: delegates through Domain::get_tidb_table_value when attached, else reads synced mysql.tidb snapshot
     fn get_tidb_table_value(&self, name: &str) -> Result<String, Error> {
@@ -208,7 +208,7 @@ impl GlobalVarAccessor for ClusterGlobals {
     }
     // glue: stand-in (the read-only node never writes mysql.tidb)
     fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
-        Err(blocked("D06.5", "mysql.tidb in the new session"))
+        Err(blocked("X", "mysql.tidb in the new session"))
     }
     // glue: Domain.GetSessionCache through the accessor (after the loader's rebuild; a cache never built is an error, D06.5 spec §8.2)
     fn session_cache(&self) -> Option<Result<HashMap<String, String>, Error>> {

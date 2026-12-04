@@ -143,12 +143,12 @@ impl IndexUsageReporter {
     }
 
     /// getTableRowCount returns the `RealtimeCount` of a table
-    // go: IndexUsageReporter.getTableRowCount L2 (boundary stub, blocked-by:D11.2)
+    // go: IndexUsageReporter.getTableRowCount L2 (boundary stub, blocked-by:D14.2: index usage reporting)
     fn get_table_row_count(&self, table_id: i64) -> Option<i64> {
         let _ = table_id;
         // e.statsMap.GetUsedInfo(tableID): no statement records used statistics before D11.2
         // (Go: `stats == nil` → `(0, false)`).
-        // glue: stub, blocked-by:D11.2 (stmtctx.UsedStatsInfo)
+        // glue: stub, blocked-by:D14.2 (index usage reporting reads stmtctx.UsedStatsInfo)
         None
     }
 }

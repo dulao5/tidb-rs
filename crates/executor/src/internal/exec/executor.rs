@@ -593,15 +593,15 @@ impl BaseExecutor {
     }
 
     /// GetSysSession gets a system session context from executor.
-    // go: BaseExecutor.GetSysSession L2 (boundary stub, blocked-by:D06.5)
+    // go: BaseExecutor.GetSysSession L2 (boundary stub, blocked-by:D12.12: its callers are SHOW / ADMIN / GRANT executors)
     pub fn get_sys_session(&self) -> Result<(), Error> {
-        Err(blocked("D06.5", "the domain's system session pool"))
+        Err(blocked("D12.12", "the domain's system session pool"))
     }
 
     /// ReleaseSysSession releases a system session context to executor.
-    // go: BaseExecutor.ReleaseSysSession L2 (boundary stub, blocked-by:D06.5)
+    // go: BaseExecutor.ReleaseSysSession L2 (boundary stub, blocked-by:D12.12: its callers are SHOW / ADMIN / GRANT executors)
     pub fn release_sys_session(&self) -> Result<(), Error> {
-        Err(blocked("D06.5", "the domain's system session pool"))
+        Err(blocked("D12.12", "the domain's system session pool"))
     }
 }
 

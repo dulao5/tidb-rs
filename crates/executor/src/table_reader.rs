@@ -622,7 +622,7 @@ impl TableReaderExecutor {
 
     // go-exception: DEF.MPP TableReaderExecutor.buildKVReqForPartitionTableScan (TiFlash BatchCop only, spec §9.5)
 
-    // go: TableReaderExecutor.buildKVReq L2 (cluster table DDLOwner routing stops at blocked-by:D06.5 when no get_ddl_owner is configured)
+    // go: TableReaderExecutor.buildKVReq L2 (cluster table DDLOwner routing stops at blocked-by:D06.6 when no get_ddl_owner is configured)
     pub(crate) fn build_kv_req(
         &self,
         ctx: &tidb_kv::Context,
@@ -651,9 +651,9 @@ impl TableReaderExecutor {
                 let server_id = self.ctx.get_ddl_owner(ctx)?;
                 builder.set_tidb_server_id(server_id);
             } else {
-                // glue: stub, blocked-by:D06.5 (cluster table DDLOwner lookup in TableReaderExecutor.buildKVReq)
+                // glue: stub, blocked-by:D06.6 (cluster memory tables: DDLOwner lookup in TableReaderExecutor.buildKVReq)
                 return Err(blocked(
-                    "D06.5",
+                    "D06.6",
                     "cluster table DDLOwner lookup in TableReaderExecutor.buildKVReq",
                 ));
             }

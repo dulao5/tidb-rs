@@ -666,7 +666,7 @@ impl SessCtx {
     /// statements run on the PoC), else the transaction's, else the domain's.
     // go: session.GetInfoSchema L2 (no SnapshotInfoschema / temporary tables: D06.5, D06.4)
     pub fn get_info_schema(&self) -> InfoSchemaRef {
-        // log-skip: session.GetInfoSchema:4494 SnapshotInfoschema is blocked-by:D06.5
+        // log-skip: session.GetInfoSchema:4494 SnapshotInfoschema is blocked-by:D05.4 (stale read)
         if let Some(is) = &self.external_read.cached_info_schema {
             return Arc::clone(is);
         }
@@ -1742,10 +1742,10 @@ impl SessionCore {
 }
 
 /// `getSnapshotInfoSchema(s, snapshotTS)`: the InfoSchema at `tidb_snapshot`.
-// glue: stub of getSnapshotInfoSchema, blocked-by:D06.5 (domain.GetSnapshotInfoSchema; tidb_snapshot runs on the PoC)
+// glue: stub of getSnapshotInfoSchema, blocked-by:D05.4 (stale read: domain.GetSnapshotInfoSchema for tidb_snapshot; tidb_snapshot runs on the PoC)
 pub fn get_snapshot_info_schema(snapshot_ts: u64) -> Result<InfoSchemaRef, Error> {
     let _ = snapshot_ts;
-    Err(blocked("D06.5", "the InfoSchema at tidb_snapshot"))
+    Err(blocked("D05.4", "the InfoSchema at tidb_snapshot"))
 }
 
 impl SessionContext for SessionCore {

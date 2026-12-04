@@ -1,6 +1,6 @@
 //! Integration tests for D06.5 Part 2c-2 session boundary:
 //! - `SessionCore::get_domain`
-//! - `get_snapshot_info_schema` (`blocked-by:D06.5` until `tidb_snapshot` runs on new stack)
+//! - `get_snapshot_info_schema` (`blocked-by:D05.4`, stale read, until `tidb_snapshot` runs on the new stack)
 //! - SIEVE cache `NotResident` miss + bounded async warm-up retry in `Session::execute_stmt`
 //!   and `Session::prepare_stmt`.
 
@@ -452,7 +452,7 @@ async fn session_get_domain_and_snapshot_stub() {
     let Err(err) = get_snapshot_info_schema(10) else {
         panic!("expected blocked error");
     };
-    assert_eq!(blocked_by(&err), Some("D06.5"));
+    assert_eq!(blocked_by(&err), Some("D05.4"));
 }
 
 #[tokio::test]
