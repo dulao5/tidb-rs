@@ -93,7 +93,7 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
 /// keeps the plan (ruling R52), in the committed vectors: every `row_number()` record with
 /// `tidb_opt_derive_topn` on, `tidb_enable_pipelined_window_function` off, and a filter
 /// that reaches the frame check (tracker `logicalrules.go` `lrWindow`).
-const EXPECTED_R52: usize = 0;
+const EXPECTED_R52: usize = 28;
 
 /// Whether the record's input plan has an `in(...)` function (see `EXPECTED_BLOCKED`).
 fn has_in(v: &Value) -> bool {
