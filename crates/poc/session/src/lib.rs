@@ -382,6 +382,7 @@ impl Factory {
             prev_stmt: router::LastStmtInfo::default(),
             set_applied: 0,
             txn: None,
+            new_in_txn: false,
             reopen: Reopen {
                 factory: self.clone(),
                 info: info.clone(),
@@ -585,6 +586,10 @@ struct PocState {
     /// The read-only transaction the session is in (`BEGIN`, or `autocommit = 0` after a
     /// statement took a start ts; Go's `InTxn`), D05.4 spec §6.
     txn: Option<PocTxn>,
+    /// Transient mirror of `Router`'s `new.session().vars().in_txn()` during a PoC-delegated
+    /// statement (`SET`, `SHOW WARNINGS`) so `PocState::set` enforces MySQL `1568` and avoids
+    /// advancing `tx_isolation_one_shot` while a new-stack transaction remains open.
+    new_in_txn: bool,
 }
 
 /// What `COM_RESET_CONNECTION` opens a new session with (Go's `handleResetConnection` calls
@@ -1197,6 +1202,7 @@ impl PocState {
         // (`OneShotSet -> OneShotUse`, or consumes `OneShotUse -> OneShotDef`).
         if res.is_ok()
             && self.txn.is_none()
+            && !self.new_in_txn
             && let Some(vars) = self.default_vars.as_deref_mut()
         {
             vars.set_txn_isolation_level_one_shot_state_for_next_txn();
@@ -1815,7 +1821,7 @@ impl PocState {
     }
 
     fn set(&mut self, assignments: &[SetAssignment]) -> Result<(), SqlError> {
-        let in_txn = self.txn.is_some();
+        let in_txn = self.txn.is_some() || self.new_in_txn;
         self.default_vars_mut()?;
         // Privilege check for supported ScopeInstance `SET GLOBAL` assignments
         // (Go `pkg/planner/core/planbuilder.go:739-742`: only when `IsGlobal`, `withGrant = false`).
@@ -1854,6 +1860,7 @@ impl PocState {
         });
         self.set_applied = applied;
         if turned_on {
+            self.new_in_txn = false;
             self.end_txn(if result.is_ok() {
                 TxnEnd::Commit
             } else {
@@ -2323,12 +2330,17 @@ fn check_set(
                 // Non-literal expressions on `SET` cannot yet be evaluated by the prototype.
                 return Err(SqlError::not_supported("this SET value"));
             };
-            // Go checks InTxn() for `tx_isolation_one_shot` after evaluating the value and before
-            // `SetSystemVar` (`pkg/executor/set.go:188-217`), so mid-txn `SET TRANSACTION ISOLATION
-            // LEVEL SERIALIZABLE` returns 1568 rather than 8048.
+            // Go checks InTxn() for `tx_isolation_one_shot` and `tx_read_ts` after evaluating the
+            // value and before `SetSystemVar` (`pkg/executor/set.go:188-217`), so mid-txn
+            // `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` and `SET SESSION tx_read_ts = ...`
+            // return 1568 rather than 8048 or mutating session state.
             if !is_global
                 && in_txn
-                && sys_var.name == tidb_sessionctx::variable::names::TxnIsolationOneShot
+                && matches!(
+                    sys_var.name,
+                    tidb_sessionctx::variable::names::TxnIsolationOneShot
+                        | tidb_sessionctx::variable::names::TiDBTxnReadTS
+                )
             {
                 return Err(router::sql_error(
                     &tidb_base::dbterror::exeerrors::ErrCantChangeTxCharacteristics
@@ -3671,6 +3683,10 @@ impl router::PocEngine for PocState {
         if let Ok(vars) = self.default_vars_mut() {
             vars.state.txn_isolation_level_one_shot = one_shot;
         }
+    }
+
+    fn set_new_in_txn(&mut self, in_txn: bool) {
+        self.new_in_txn = in_txn;
     }
 
     fn append_error_warning(&mut self, warn: SQLWarn) {
@@ -5483,10 +5499,12 @@ mod fence_tests {
             assert_eq!(e.state, "HY000", "{sql}");
         }
 
-        // Inside an active transaction, 1568 is checked BEFORE validation (so SERIALIZABLE returns 1568, not 8048).
+        // Inside an active transaction, 1568 is checked BEFORE validation (so SERIALIZABLE returns 1568, not 8048),
+        // and `SET SESSION tx_read_ts` is also rejected with 1568 (`pkg/executor/set.go:209-212`).
         for sql in [
             "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
             "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET SESSION tx_read_ts = '2026-12-04 00:00:00'",
         ] {
             let e = run_over_in_txn(&mut defaults, true, sql).1.unwrap_err();
             assert_eq!(
@@ -7131,6 +7149,256 @@ mod kill_and_guard_tests {
             rs2.rows[0][2],
             Value::from("STRICT_TRANS_TABLES"),
             "in-place re-sync must not retain stale sql_mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn vs2_09_mid_txn_set_enforces_1568_and_preserves_one_shot() {
+        use router::newstack::{ClusterGlobals, NewSession, compiled_defaults_cache};
+        use router::{BoxFut, NewStackMode, PocEngine, PocValues, Router};
+        use tidb_sessionctx::variable::session_state::{OneShotState, TxnIsolationLevelOneShot};
+
+        struct RealSetPoc {
+            vars: Box<tidb_sessionctx::variable::session::SessionVars>,
+            new_in_txn: bool,
+            set_applied: usize,
+        }
+
+        impl RealSetPoc {
+            fn new() -> Self {
+                Self {
+                    vars: build_default_vars(ClusterGlobals::compiled_defaults(), &[]).unwrap(),
+                    new_in_txn: false,
+                    set_applied: 0,
+                }
+            }
+        }
+
+        impl PocEngine for RealSetPoc {
+            fn admissible_schema_version(&self) -> Option<i64> {
+                None
+            }
+            fn in_txn(&self) -> bool {
+                false
+            }
+            fn values(&self) -> PocValues {
+                PocValues {
+                    current_db: Some("test".to_owned()),
+                    charset: "utf8mb4".to_owned(),
+                    collation: "utf8mb4_bin".to_owned(),
+                    results_charset: Some("utf8mb4".to_owned()),
+                }
+            }
+            fn set_applied(&self) -> usize {
+                self.set_applied
+            }
+            fn begin_command(&mut self) {}
+            fn start_statement(&mut self, _: StmtType, _: Duration) {}
+            fn run<'a>(
+                &'a mut self,
+                lowered: &'a Lowered,
+            ) -> BoxFut<'a, Result<Response, SqlError>> {
+                let res = match &lowered.stmt {
+                    Statement::Set(assignments) => {
+                        let in_txn = self.new_in_txn;
+                        let mut autocommit = self.vars.is_autocommit();
+                        let mut turned_on = false;
+                        let (applied, r) =
+                            run_set_in_txn(&mut self.vars, in_txn, assignments, |change| {
+                                turned_on |= autocommit_turns_on(&mut autocommit, &change.values);
+                            });
+                        self.set_applied = applied;
+                        if turned_on {
+                            self.new_in_txn = false;
+                        }
+                        r.map(|()| ok())
+                    }
+                    _ => Err(SqlError::new(1105, "unexpected PoC statement in test")),
+                };
+                if res.is_ok() && !self.new_in_txn {
+                    self.vars
+                        .set_txn_isolation_level_one_shot_state_for_next_txn();
+                }
+                Box::pin(async move { res })
+            }
+            fn prepare(
+                &mut self,
+                _: u32,
+                _: Lowered,
+            ) -> BoxFut<'_, Result<PreparedInfo, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "prepare")) })
+            }
+            fn execute(&mut self, _: u32, _: Vec<Param>) -> BoxFut<'_, Result<Response, SqlError>> {
+                Box::pin(async { Err(SqlError::new(1105, "execute")) })
+            }
+            fn close(&mut self, _: u32) {}
+            fn set_prev_stmt(&mut self, _: &router::LastStmtInfo) {}
+            fn isolation_one_shot(&self) -> Option<TxnIsolationLevelOneShot> {
+                Some(self.vars.state.txn_isolation_level_one_shot.clone())
+            }
+            fn set_isolation_one_shot(&mut self, one_shot: TxnIsolationLevelOneShot) {
+                self.vars.state.txn_isolation_level_one_shot = one_shot;
+            }
+            fn set_new_in_txn(&mut self, in_txn: bool) {
+                self.new_in_txn = in_txn;
+            }
+        }
+
+        let mut ns = NewSession::new_with_empty_store(compiled_defaults_cache());
+        let mut b = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+        let t = tidb_model::TableInfo {
+            id: 1,
+            name: tidb_parser::model::CIStr::new("t"),
+            columns: Some(vec![Arc::new(tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_parser::model::CIStr::new("id"),
+                offset: 0,
+                field_type: tidb_parser::types::FieldType::new(tidb_base::mysql::TypeLong),
+                state: tidb_model::StatePublic,
+                ..Default::default()
+            })]),
+            pk_is_handle: true,
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        };
+        let mut db = tidb_model::DBInfo {
+            id: 1,
+            name: tidb_parser::model::CIStr::new("test"),
+            state: tidb_model::StatePublic,
+            ..Default::default()
+        };
+        db.deprecated.tables = Some(vec![Arc::new(t)]);
+        b.init_with_db_infos(vec![db], vec![], vec![], 1)
+            .await
+            .unwrap();
+        ns.session_mut()
+            .set_domain_info_schema(Arc::new(b.build(1).await));
+        ns.session_mut().vars_mut().current_db = "test".to_owned();
+        let mut poc = RealSetPoc::new();
+        let mut router = Router::new(NewStackMode::Strict, Box::new(ns), &poc.values());
+
+        // 1. One-shot isolation + explicit BEGIN: mid-txn SET TRANSACTION ISOLATION LEVEL
+        //    (REPEATABLE READ / SERIALIZABLE) and SET SESSION tx_read_ts must fail with 1568
+        //    without mutating session_condition or advancing OneShotUse!
+        router
+            .query(&mut poc, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        assert_eq!(
+            router
+                .new_stack()
+                .session()
+                .vars()
+                .state
+                .txn_isolation_level_one_shot
+                .state,
+            OneShotState::OneShotUse
+        );
+
+        router.query(&mut poc, "BEGIN").await.unwrap();
+        assert!(router.new_stack().session().vars().in_txn());
+
+        for sql in [
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET SESSION tx_read_ts = '2026-12-04 00:00:00'",
+        ] {
+            let err = router.query(&mut poc, sql).await.unwrap_err();
+            assert_eq!(
+                (err.code, err.state),
+                (1568, "25001"),
+                "mid-txn `{sql}` must return 1568 (25001), got {err:?}"
+            );
+            assert_eq!(
+                router.session_condition(&poc),
+                None,
+                "rejected `{sql}` must not trip session_condition"
+            );
+            assert!(
+                router.new_stack().session().vars().in_txn(),
+                "rejected `{sql}` must preserve active new-stack txn"
+            );
+        }
+
+        // Mid-txn unrelated SET and ADMIN FLUSH PLAN_CACHE must NOT advance OneShotUse while in txn.
+        router
+            .query(&mut poc, "SET @@time_zone = 'UTC'")
+            .await
+            .unwrap();
+        assert_eq!(
+            router
+                .new_stack()
+                .session()
+                .vars()
+                .state
+                .txn_isolation_level_one_shot
+                .state,
+            OneShotState::OneShotUse,
+            "mid-txn SET must not advance OneShotUse"
+        );
+        router
+            .query(&mut poc, "ADMIN FLUSH PLAN_CACHE")
+            .await
+            .unwrap();
+        assert_eq!(
+            router
+                .new_stack()
+                .session()
+                .vars()
+                .state
+                .txn_isolation_level_one_shot
+                .state,
+            OneShotState::OneShotUse,
+            "mid-txn ADMIN FLUSH PLAN_CACHE must not advance OneShotUse"
+        );
+
+        // Subsequent SELECT still runs cleanly on the active new-stack txn, and COMMIT clears OneShotUse.
+        router
+            .query(&mut poc, "SELECT id FROM t WHERE id = 1")
+            .await
+            .unwrap();
+        router.query(&mut poc, "COMMIT").await.unwrap();
+        assert!(!router.new_stack().session().vars().in_txn());
+        assert_eq!(
+            router
+                .new_stack()
+                .session()
+                .vars()
+                .state
+                .txn_isolation_level_one_shot
+                .state,
+            OneShotState::OneShotDef
+        );
+
+        // 2. autocommit=0 lazy activation -> mid-txn SET TRANSACTION ISOLATION LEVEL returns 1568,
+        //    and SET autocommit = 1 implicitly commits & advances OneShotUse -> OneShotDef.
+        router.query(&mut poc, "SET autocommit = 0").await.unwrap();
+        router
+            .query(&mut poc, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        router
+            .query(&mut poc, "SELECT id FROM t WHERE id = 1")
+            .await
+            .unwrap();
+        assert!(router.new_stack().session().vars().in_txn());
+        let err = router
+            .query(&mut poc, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap_err();
+        assert_eq!((err.code, err.state), (1568, "25001"));
+        router.query(&mut poc, "SET autocommit = 1").await.unwrap();
+        assert!(!router.new_stack().session().vars().in_txn());
+        assert_eq!(
+            router
+                .new_stack()
+                .session()
+                .vars()
+                .state
+                .txn_isolation_level_one_shot
+                .state,
+            OneShotState::OneShotDef,
+            "SET autocommit = 1 implicit commit must advance OneShotUse -> OneShotDef"
         );
     }
 }

@@ -4819,12 +4819,127 @@ fn vs2_09_active_new_txn_survives_poc_schema_version_lag() {
         );
         assert_eq!(r.last.engine, Engine::New, "mode={mode:?}");
 
-        // Loss of admissible schema lease (`None`) still reports `Reason::SchemaLease`.
+        // Loss of admissible schema lease (`None`) still reports `Reason::SchemaLease` for reads,
+        // while plain COMMIT / ROLLBACK still route to `Route::New` so an open new-stack txn can
+        // always release MDL and `StartTsGuard` (`[MUST-2]`).
         p.schema_version = None;
         assert_eq!(
             r.route(&parse(POINT), &p, false),
             Route::Poc(Reason::SchemaLease),
-            "mode={mode:?}: missing admissible lease must still be Reason::SchemaLease"
+            "mode={mode:?}: missing admissible lease must still be Reason::SchemaLease for SELECT"
+        );
+        assert_eq!(
+            r.route(&parse("COMMIT"), &p, false),
+            Route::New,
+            "mode={mode:?}: COMMIT must bypass Reason::SchemaLease while new-stack txn is active"
+        );
+        assert_eq!(
+            r.route(&parse("ROLLBACK"), &p, false),
+            Route::New,
+            "mode={mode:?}: ROLLBACK must bypass Reason::SchemaLease while new-stack txn is active"
         );
     }
+}
+
+/// `[MUST-2]` + `[SHOULD-2]` (`M5b`):
+/// 1. Inside an active new-stack txn, both text and prepared `COMMIT` / `ROLLBACK` bypass
+///    `Reason::SchemaLease` and `self.diverged` (except under `COM_SHADOW_EXEC`), and a cursor
+///    flag on a rejected `COM_STMT_EXECUTE` is cleared so subsequent statements are not trapped.
+/// 2. In `NewStackMode::Fallback`, an active new-stack txn hitting `NotRun::Blocked` on either
+///    `Route::New` (`COM_QUERY`) or `Owner::Both` (`COM_STMT_EXECUTE`) returns `1235` with
+///    `poc_runs == 0` and keeps the transaction intact (never falls back to PoC, killing `M5b`).
+#[test]
+fn vs2_09_in_txn_commit_rollback_bypass_step0_and_fallback_blocked_never_runs_poc() {
+    use tidb_base::mysql::ServerStatusInTrans;
+
+    // Part 1: COMMIT / ROLLBACK escape under schema lease loss & diverged var + cursor cleanup.
+    let mut p = poc();
+    let (mut r, script) = scripted(NewStackMode::Strict, &p);
+    script.lock().unwrap().version = Some(1);
+    script.lock().unwrap().prepare = Some(Answer::Rows);
+    script.lock().unwrap().answer = Some(Answer::Rows);
+    p.schema_version = Some(1);
+
+    block_on(r.prepare(&mut p, 10, "COMMIT")).unwrap();
+    block_on(r.prepare(&mut p, 11, "ROLLBACK")).unwrap();
+    assert!(matches!(r.owner(10), Some(Owner::Both { .. })));
+    assert!(matches!(r.owner(11), Some(Owner::Both { .. })));
+
+    r.new
+        .session_mut()
+        .vars_mut()
+        .set_status_flag(ServerStatusInTrans, true);
+    p.schema_version = None;
+    r.diverged.insert("unknown_var".to_owned());
+
+    // Text COMMIT & ROLLBACK bypass step-0 guards when in_txn.
+    assert_eq!(r.route(&parse("COMMIT"), &p, false), Route::New);
+    assert_eq!(r.route(&parse("ROLLBACK"), &p, false), Route::New);
+    block_on(r.query(&mut p, "COMMIT")).unwrap();
+    assert_eq!(r.last.engine, Engine::New);
+    block_on(r.query(&mut p, "ROLLBACK")).unwrap();
+    assert_eq!(r.last.engine, Engine::New);
+
+    // Prepared COMMIT & ROLLBACK also bypass step-0 guards when in_txn.
+    block_on(r.execute(&mut p, 10, vec![])).unwrap();
+    assert_eq!(r.last.engine, Engine::New);
+    block_on(r.execute(&mut p, 11, vec![])).unwrap();
+    assert_eq!(r.last.engine, Engine::New);
+
+    // A rejected cursor EXECUTE on an unknown/PoC/Both stmt clears `self.cursor`.
+    r.diverged.clear();
+    p.schema_version = Some(1);
+    r.set_execute_flags(tidb_mysql_protocol::constants::cursor_type::READ_ONLY);
+    let _ = block_on(r.execute(&mut p, 10, vec![]));
+    assert_eq!(
+        r.session_condition(&p),
+        None,
+        "self.cursor must be cleared after execute_inner_core returns"
+    );
+
+    // Part 2 (`[SHOULD-2]` / `M5b`): In `NewStackMode::Fallback`, `NotRun::Blocked` on `Route::New`
+    // and `Owner::Both` inside an active new-stack txn returns 1235 with `poc_runs == 0`.
+    let mut p2 = poc();
+    let (mut r2, script2) = scripted(NewStackMode::Fallback, &p2);
+    script2.lock().unwrap().prepare = Some(Answer::Rows);
+    block_on(r2.prepare(&mut p2, 1, POINT)).unwrap();
+    assert!(matches!(r2.owner(1), Some(Owner::Both { .. })));
+
+    r2.new
+        .session_mut()
+        .vars_mut()
+        .set_status_flag(ServerStatusInTrans, true);
+    script2.lock().unwrap().answer = Some(Answer::Blocked("D99"));
+    p2.log.clear();
+
+    let err_q = block_on(r2.query(&mut p2, POINT)).unwrap_err();
+    assert_eq!(
+        err_q.code, 1235,
+        "Fallback in-txn query Blocked must return 1235"
+    );
+    assert!(
+        !p2.log.iter().any(|l| l.starts_with("run ")),
+        "Fallback in-txn query Blocked must never fall back to PoC: {:?}",
+        p2.log
+    );
+    assert!(
+        r2.new.session().vars().in_txn(),
+        "Fallback in-txn query Blocked must keep active txn intact"
+    );
+
+    p2.log.clear();
+    let err_e = block_on(r2.execute(&mut p2, 1, vec![])).unwrap_err();
+    assert_eq!(
+        err_e.code, 1235,
+        "Fallback in-txn prepared EXECUTE Blocked must return 1235"
+    );
+    assert!(
+        !p2.log.iter().any(|l| l.starts_with("execute ")),
+        "Fallback in-txn prepared EXECUTE Blocked must never fall back to PoC: {:?}",
+        p2.log
+    );
+    assert!(
+        r2.new.session().vars().in_txn(),
+        "Fallback in-txn prepared EXECUTE Blocked must keep active txn intact"
+    );
 }

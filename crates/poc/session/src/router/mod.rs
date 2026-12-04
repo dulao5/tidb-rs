@@ -441,6 +441,10 @@ pub trait PocEngine: Send {
         _one_shot: tidb_sessionctx::variable::session_state::TxnIsolationLevelOneShot,
     ) {
     }
+    /// Tells the PoC whether an explicit or active `autocommit = 0` transaction is currently open
+    /// on the new stack so PoC-delegated `SET` / `SHOW WARNINGS` statements enforce MySQL `1568`
+    /// (`ER_CANT_CHANGE_TX_CHARACTERISTICS`) and preserve `OneShotState` while in-txn.
+    fn set_new_in_txn(&mut self, _in_txn: bool) {}
     /// Appends an error warning (such as a parse error) to the PoC's current statement warning
     /// list without clearing prior warnings (`session.Parse`, `session.go:1591`).
     fn append_error_warning(&mut self, warn: tidb_base::contextutil::SQLWarn) {
@@ -1057,8 +1061,24 @@ impl Router {
         ])
     }
 
+    /// Returns `true` for plain `COMMIT` / `ROLLBACK` (no savepoint) that terminate an active
+    /// transaction on the new stack.
+    fn is_new_txn_end_stmt(stmt: &ast::Stmt) -> bool {
+        matches!(stmt, ast::Stmt::Commit(_))
+            || matches!(stmt, ast::Stmt::Rollback(r) if r.savepoint_name.is_empty())
+    }
+
     /// Steps 0–2 for a statement.
     pub fn route(&self, stmt: &ast::Stmt, poc: &dyn PocEngine, allow_params: bool) -> Route {
+        // Always allow COMMIT and plain ROLLBACK to terminate an active new-stack transaction
+        // even if the schema lease was lost or a session condition (e.g. `self.diverged` or
+        // `tidb_snapshot`) appeared mid-txn, so MDL and `StartTsGuard` can always be released.
+        if self.new.session().vars().in_txn()
+            && self.new.session().external_read_config().is_none()
+            && Self::is_new_txn_end_stmt(stmt)
+        {
+            return Route::New;
+        }
         if let Some(c) = self.session_condition(poc) {
             return Route::Poc(Reason::Session(c));
         }
@@ -1257,7 +1277,7 @@ impl Router {
                 .admin_flush_plan_cache(&stmt, sql, scope);
             if let Err(ref e) = r {
                 self.new.session().vars().stmt_ctx().append_error(e.clone());
-            } else if !poc.in_txn() {
+            } else if !poc.in_txn() && !self.new.session().vars().in_txn() {
                 self.new
                     .session_mut()
                     .vars_mut()
@@ -1517,10 +1537,12 @@ impl Router {
             vars.stmt_ctx_mut().in_select_stmt = false;
             return Ok(Response::ResultSet(rs));
         }
-        poc.set_prev_stmt(&self.last);
-        let result = poc.run(&lowered).await;
-        let globals_loaded = self.globals_loaded;
         let was_in_new_txn = self.new.session().vars().in_txn();
+        poc.set_prev_stmt(&self.last);
+        poc.set_new_in_txn(was_in_new_txn);
+        let result = poc.run(&lowered).await;
+        poc.set_new_in_txn(false);
+        let globals_loaded = self.globals_loaded;
         let vars = self.new.session_mut().vars_mut();
         match &lowered.stmt {
             // A failing SET keeps the assignments before the failing one (Go's
@@ -2271,6 +2293,9 @@ impl Router {
             .copied()
             .unwrap_or(StmtType::Select);
         let in_new_txn = self.new.session().vars().in_txn();
+        let is_end_txn = in_new_txn
+            && !external_shadow
+            && matches!(stmt_type, StmtType::Commit | StmtType::Rollback);
         let result = match owner {
             // Unknown here: the PoC reports Go's error for an unknown statement, except under
             // external shadow execution where PoC must never run.
@@ -2288,62 +2313,73 @@ impl Router {
                 };
             }
             None => {
+                self.cursor = false;
                 poc.set_prev_stmt(&self.last);
                 exec_params.run_poc(poc, stmt_id).await
             }
-            Some(Owner::Poc(reason)) => match reason {
-                Reason::Blocked(block)
-                    if self.mode == NewStackMode::Strict || external_shadow || in_new_txn =>
-                {
-                    self.note(NOWHERE, &block);
-                    self.cursor = false;
-                    let err = tidb_base::blocked::blocked(
-                        &block,
-                        "this prepared statement on the new stack",
-                    );
-                    let sqle = sql_error(&err);
-                    let _ = self.fail(poc, sqle.clone());
-                    return if streaming {
-                        QueryCoreOutcome::StreamingError(err)
-                    } else {
-                        QueryCoreOutcome::Buffered(Err(sqle))
-                    };
+            Some(Owner::Poc(reason)) => {
+                self.cursor = false;
+                match reason {
+                    Reason::Blocked(block)
+                        if self.mode == NewStackMode::Strict || external_shadow || in_new_txn =>
+                    {
+                        self.note(NOWHERE, &block);
+                        let err = tidb_base::blocked::blocked(
+                            &block,
+                            "this prepared statement on the new stack",
+                        );
+                        let sqle = sql_error(&err);
+                        let _ = self.fail(poc, sqle.clone());
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sqle))
+                        };
+                    }
+                    reason if external_shadow => {
+                        self.note(NOWHERE, reason.label());
+                        let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
+                        let sqle = sql_error(&err);
+                        let _ = self.fail(poc, sqle.clone());
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sqle))
+                        };
+                    }
+                    reason if in_new_txn => {
+                        self.note(NOWHERE, reason.label());
+                        let err = Self::unsupported_in_new_txn_err(reason.label());
+                        let sqle = sql_error(&err);
+                        let _ = self.fail(poc, sqle.clone());
+                        return if streaming {
+                            QueryCoreOutcome::StreamingError(err)
+                        } else {
+                            QueryCoreOutcome::Buffered(Err(sqle))
+                        };
+                    }
+                    reason => {
+                        self.note(Engine::Poc.label(), reason.label());
+                        poc.set_prev_stmt(&self.last);
+                        exec_params.run_poc(poc, stmt_id).await
+                    }
                 }
-                reason if external_shadow => {
-                    self.note(NOWHERE, reason.label());
-                    self.cursor = false;
-                    let err = tidb_server::shadow::shadow_unsupported_error(reason.label());
-                    let sqle = sql_error(&err);
-                    let _ = self.fail(poc, sqle.clone());
-                    return if streaming {
-                        QueryCoreOutcome::StreamingError(err)
-                    } else {
-                        QueryCoreOutcome::Buffered(Err(sqle))
-                    };
-                }
-                reason if in_new_txn => {
-                    self.note(NOWHERE, reason.label());
-                    self.cursor = false;
-                    let err = Self::unsupported_in_new_txn_err(reason.label());
-                    let sqle = sql_error(&err);
-                    let _ = self.fail(poc, sqle.clone());
-                    return if streaming {
-                        QueryCoreOutcome::StreamingError(err)
-                    } else {
-                        QueryCoreOutcome::Buffered(Err(sqle))
-                    };
-                }
-                reason => {
-                    self.note(Engine::Poc.label(), reason.label());
-                    poc.set_prev_stmt(&self.last);
-                    exec_params.run_poc(poc, stmt_id).await
-                }
-            },
+            }
             Some(Owner::Both { new_id, columns }) => {
-                if let Some(c) = self.session_condition(poc) {
+                let sess_cond = if is_end_txn {
+                    None
+                } else {
+                    self.session_condition(poc)
+                };
+                self.cursor = false;
+                let schema_res = if is_end_txn {
+                    Ok(())
+                } else {
+                    self.schema_check(poc)
+                };
+                if let Some(c) = sess_cond {
                     if external_shadow || in_new_txn {
                         self.note(NOWHERE, Reason::Session(c).label());
-                        self.cursor = false;
                         let err = if external_shadow {
                             tidb_server::shadow::shadow_unsupported_error(c)
                         } else {
@@ -2360,10 +2396,9 @@ impl Router {
                     self.note(Engine::Poc.label(), Reason::Session(c).label());
                     poc.set_prev_stmt(&self.last);
                     exec_params.run_poc(poc, stmt_id).await
-                } else if let Err(reason) = self.schema_check(poc) {
+                } else if let Err(reason) = schema_res {
                     if external_shadow || in_new_txn {
                         self.note(NOWHERE, reason.label());
-                        self.cursor = false;
                         let err = if external_shadow {
                             tidb_server::shadow::shadow_unsupported_error(reason.label())
                         } else {
@@ -2487,20 +2522,25 @@ impl Router {
             }
             Some(Owner::New { new_id }) => {
                 // The metric's reason: the schema lease's like its other routes; any other
-                // step-0 condition is counted as `session`, as before.
-                let why = match self.session_condition(poc) {
-                    Some(c) => Some((Reason::Session(c), format!("session condition: {c}"))),
-                    None => match self.schema_check(poc) {
-                        Err(Reason::SchemaLease) => Some((
-                            Reason::SchemaLease,
-                            "the schema lease is not admissible".to_owned(),
-                        )),
-                        Err(_) => Some((
-                            Reason::Session("schema version"),
-                            "InfoSchema versions differ".to_owned(),
-                        )),
-                        Ok(()) => None,
-                    },
+                // step-0 condition is counted as `session`, as before. Plain COMMIT/ROLLBACK
+                // inside an active new-stack txn bypass step-0 guards so the txn can always end.
+                let why = if is_end_txn {
+                    None
+                } else {
+                    match self.session_condition(poc) {
+                        Some(c) => Some((Reason::Session(c), format!("session condition: {c}"))),
+                        None => match self.schema_check(poc) {
+                            Err(Reason::SchemaLease) => Some((
+                                Reason::SchemaLease,
+                                "the schema lease is not admissible".to_owned(),
+                            )),
+                            Err(_) => Some((
+                                Reason::Session("schema version"),
+                                "InfoSchema versions differ".to_owned(),
+                            )),
+                            Ok(()) => None,
+                        },
+                    }
                 };
                 self.cursor = false;
                 if let Some((reason, why)) = why {
@@ -2608,6 +2648,7 @@ impl Router {
     pub(crate) fn reset_after_set_session_states(&mut self, poc: &mut dyn PocEngine) {
         self.owners.clear();
         self.select_stmts.clear();
+        self.prepared_stmt_types.clear();
         self.closed.clear();
         self.diverged.clear();
         self.pending_defaults.clear();
@@ -2619,6 +2660,26 @@ impl Router {
     /// Registers a prepared statement restored on the new stack by `SET SESSION_STATES`.
     pub(crate) fn register_restored_new_stmt(&mut self, stmt_id: u32) {
         self.owners.insert(stmt_id, Owner::New { new_id: stmt_id });
+        if let Some(prepared_ptr) = self
+            .new
+            .session()
+            .vars()
+            .state
+            .prepared_stmts
+            .get(&stmt_id)
+            .cloned()
+            && let Ok(ps) = prepared_ptr
+                .downcast::<parking_lot::Mutex<tidb_planner::core::plan_cache_utils::PlanCacheStmt>>(
+                )
+        {
+            let guard = ps.lock();
+            let stmt: &ast::Stmt = &guard.prepared_ast.stmt;
+            self.prepared_stmt_types
+                .insert(stmt_id, Self::ast_stmt_type(stmt));
+            if matches!(stmt, ast::Stmt::Select(_) | ast::Stmt::SetOpr(_)) {
+                self.select_stmts.insert(stmt_id);
+            }
+        }
     }
 
     /// Refreshes InfoSchema and global variables, then returns the new-stack [`TiDBContext`].
