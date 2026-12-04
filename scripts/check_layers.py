@@ -7,11 +7,15 @@ Reads layers.toml and `cargo metadata`, and fails if a workspace dependency edge
   * a layered crate depends on a layered crate whose rank is not strictly lower;
   * a layered crate depends on a legacy (PoC) crate;
   * a layered crate depends on a third_party/ crate not allowed in [third_party.users];
+  * any crate depends on a [test_only] crate; a test_only crate has a normal or build
+    dependency, or depends on a legacy crate or a third_party/ crate not allowed for it;
   * a workspace member is not registered, or a crate marked `planned` already exists;
   * a block is assigned to two crates; with --blocks, also unknown block IDs and blocks of
     the listed phases that are in no crate and not in [unassigned].
 
-Legacy crates may depend on anything (they adopt ported code while being replaced).
+Legacy crates may depend on anything (they adopt ported code while being replaced), except a
+test_only crate. Test_only crates (tests only, an empty library) may use layered crates of any
+rank, but only as dev-dependencies, so nothing they pull in reaches a production build.
 third_party/ crates are recognised by path.
 
     scripts/check_layers.py [--layers layers.toml] [--blocks ../tidb-rs-tracker/data/blocks.tsv]
@@ -50,6 +54,7 @@ def main():
     cfg = tomllib.loads(Path(args.layers).read_text())
     crates = cfg.get("crate", {})
     legacy = set(cfg.get("legacy", {}).get("crates", []))
+    test_only = set(cfg.get("test_only", {}).get("crates", []))
     tp_users = cfg.get("third_party", {}).get("users", {})
     errors = []
 
@@ -62,6 +67,8 @@ def main():
             if b in owner:
                 errors.append(f"layers.toml: block {b} is in both {owner[b]} and {name}")
             owner[b] = name
+    for name in sorted(test_only & (set(crates) | legacy)):
+        errors.append(f"layers.toml: {name} is in [test_only] and also a layered or legacy crate")
     if args.blocks:
         with open(args.blocks, newline="") as f:
             phase = {row["block"]: row["phase"] for row in csv.DictReader(f, delimiter="\t")}
@@ -91,6 +98,8 @@ def main():
         rel = Path(p["manifest_path"]).relative_to(root)
         if rel.parts[0] == "third_party":
             return "third_party"
+        if name in test_only:
+            return "test_only"
         if name in legacy:
             return "legacy"
         if name in crates:
@@ -105,6 +114,37 @@ def main():
             errors.append(f"{name}: exists but is marked planned in {args.layers}; remove `planned`")
     for name in sorted(legacy - set(pkgs)):
         errors.append(f"layers.toml: legacy crate {name} is not a workspace member; remove it")
+    for name in sorted(test_only - set(pkgs)):
+        errors.append(f"layers.toml: test_only crate {name} is not a workspace member; remove it")
+
+    def workspace_dep(d):
+        # Workspace dependencies are path dependencies onto a workspace member. Match by
+        # path, not by name: a crates.io or out-of-tree crate may share a member's name.
+        return by_dir.get(Path(d["path"]).resolve()) if d.get("path") else None
+
+    # Nothing depends on a test_only crate, whatever its own kind and the edge's kind.
+    for name in sorted(pkgs):
+        for d in pkgs[name]["dependencies"]:
+            dep = workspace_dep(d)
+            if dep is not None and kind(dep) == "test_only":
+                label = f"{name} -> {dep}" + (f" ({d['kind']})" if d["kind"] else "")
+                errors.append(f"{label}: depends on a test_only crate")
+
+    # A test_only crate: dev-dependencies only; layered crates of any rank; no legacy crate;
+    # third_party crates as allowed in [third_party.users].
+    for name in sorted(n for n in pkgs if kind(n) == "test_only"):
+        for d in pkgs[name]["dependencies"]:
+            label = f"{name} -> {d['name']}" + (f" ({d['kind']})" if d["kind"] else "")
+            if d["kind"] != "dev":
+                errors.append(f"{label}: test_only crate may only have dev-dependencies")
+            dep = workspace_dep(d)
+            if dep is None:
+                continue
+            dk = kind(dep)
+            if dk == "legacy":
+                errors.append(f"{label}: test_only crate depends on legacy (PoC) crate")
+            elif dk == "third_party" and dep not in tp_users.get(name, []):
+                errors.append(f"{label}: third_party crate not allowed for {name} ([third_party.users])")
 
     edges = []
     for name in sorted(pkgs):
@@ -112,9 +152,7 @@ def main():
             continue
         rank = crates[name]["rank"]
         for d in pkgs[name]["dependencies"]:
-            # Workspace dependencies are path dependencies onto a workspace member. Match by
-            # path, not by name: a crates.io or out-of-tree crate may share a member's name.
-            dep = by_dir.get(Path(d["path"]).resolve()) if d.get("path") else None
+            dep = workspace_dep(d)
             if dep is None:
                 continue  # crates.io, git, or a path outside the workspace
             dk = kind(dep)
@@ -125,6 +163,8 @@ def main():
             elif dk == "third_party":
                 if dep not in tp_users.get(name, []):
                     errors.append(f"{label}: third_party crate not allowed for {name} ([third_party.users])")
+            elif dk == "test_only":
+                pass  # reported above
             elif dk == "layered":
                 drank = crates[dep]["rank"]
                 if drank >= rank:
@@ -137,11 +177,13 @@ def main():
         for e in edges:
             print("  " + e)
         print("legacy: " + ", ".join(sorted(n for n in pkgs if kind(n) == "legacy")))
+        print("test_only: " + ", ".join(sorted(n for n in pkgs if kind(n) == "test_only")))
 
     for e in errors:
         print("ERROR: " + e)
     n_layered = sum(1 for n in pkgs if kind(n) == "layered")
-    print(f"layers: {n_layered} layered, {len(legacy & set(pkgs))} legacy, {len(edges)} layered edges, "
+    print(f"layers: {n_layered} layered, {len(legacy & set(pkgs))} legacy, "
+          f"{len(test_only & set(pkgs))} test_only, {len(edges)} layered edges, "
           f"{len(errors)} error(s): {'FAIL' if errors else 'OK'}")
     return 1 if errors else 0
 

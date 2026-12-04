@@ -62,7 +62,7 @@ jobs:
             mode="${{ inputs.mode || 'weekly' }}"; publish="${{ inputs.publish || false }}"
           fi
           [ "$mode" = nightly ] && publish=false
-          if [ "$mode" = weekly ]; then parts='["ab","sysbench","faults","locks","tpch","integrationtest"]'; else parts='["ab","locks"]'; fi
+          if [ "$mode" = weekly ]; then parts='["ab","sysbench","faults","locks","tpch","tpcc","integrationtest"]'; else parts='["ab","locks"]'; fi
           { echo "mode=$mode"; echo "parts=$parts"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
 
   build:

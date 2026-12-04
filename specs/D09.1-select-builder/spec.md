@@ -109,7 +109,7 @@ SELECT 构建器开始往这些结构里写之前，先处理了表达式改写�
 | `tableHasDirtyContent` | 规划上下文没有会话的未提交写入检查 | D09.13 |
 | `itemTransformer.Enter` | `ORDER BY ?`（Rust 的位置节点没有参数标记形式，与改写器一致） | D02.2 |
 | `collectGenerateColumn`（`buildProjection` 有 ORDER BY 时） | 被索引覆盖的虚拟生成列（数据源已先停在虚拟生成列） | D09.13 |
-| 桩函数 | `CheckParamTypeInt64orUint64`（参数标记的值，D13.1）；`addAliasName`、`getTableOffset`、`collectTableName`（CREATE VIEW、UPDATE / DELETE，D09.15）；`addExtraPhysTblIDColumn4DS`（D09.12）；`findColumnNameByUniqueID`（D09.6）；`extractSingeValueColNamesFromWhere`、`allColFromAggExprNode`、`allColFromExprNode`、`colNameResolver`、`compareItems`、`getAllByItems`、`restoreByItemText`、`checkOrderByInDistinct`（D09.4） | 见左 |
+| 桩函数 | `CheckParamTypeInt64orUint64`（参数标记的值，D13.1）；`addAliasName`、`getTableOffset`、`collectTableName`（CREATE VIEW、UPDATE / DELETE，D09.15）；`addExtraPhysTblIDColumn4DS`（D09.12）；`findColumnNameByUniqueID`（D09.6）；`extractSingeValueColNamesFromWhere`、`allColFromAggExprNode`、`allColFromExprNode`、`colNameResolver`、`compareItems`、`getAllByItems`、`restoreByItemText`、`checkOrderByInDistinct`（D09.4；`allColFromAggExprNode` 之外均已随 D09.4 第 A / B 部分移植，`allColFromAggExprNode` 于 2026-12-04 改标子查询块 D09.6，见 `tasks.md`） | 见左 |
 
 两处比 Go 停得更早，路由器会回退到原型：
 
@@ -138,6 +138,8 @@ SELECT 构建器开始往这些结构里写之前，先处理了表达式改写�
 可能的上游问题：暂无需要登记的。
 
 ## 8. 第 2 部分（未做）
+
+2026-12-04 收口审计（#707）后，本块按维护者决定保持开放，等视图与虚拟生成列排入后续切片；剩下的函数和桩见 `tasks.md`。
 
 - 视图（`BuildDataSourceFromView`、`buildProjUponView`、`checkRecursiveView`）、虚拟生成列（列的生成表达式要从表定义解析）、UPDATE / DELETE 用的 `updatableTableListResolver`。
 - §5 中其他块的桩随各自的块解除；`getPossibleAccessPaths` 中注释形式 hint 和 `HYPO_INDEX` 的分支随 hint 框架（D13.3）解除，`GetLatestIndexInfo` 和 index lookup 下推的检查随访问路径（VS1-28）解除。
