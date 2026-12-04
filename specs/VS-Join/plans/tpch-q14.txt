@@ -1,0 +1,28 @@
+-- tpch-q14
+select
+	100.00 * sum(case
+		when p_type like 'PROMO%'
+			then l_extendedprice * (1 - l_discount)
+		else 0
+	end) / sum(l_extendedprice * (1 - l_discount)) as promo_revenue
+from
+	lineitem,
+	part
+where
+	l_partkey = p_partkey
+	and l_shipdate >= '1996-12-01'
+	and l_shipdate < date_add('1996-12-01', interval '1' month);
+
++---------------------------------+------------+-----------+----------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| id                              | estRows    | task      | access object  | operator info                                                                                                                                                                                                          |
++---------------------------------+------------+-----------+----------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Projection                      | 1.00       | root      |                | div(mul(100.00, Column#26), Column#27)->Column#28                                                                                                                                                                      |
+| └─HashAgg                       | 1.00       | root      |                | funcs:sum(Column#30)->Column#26, funcs:sum(Column#31)->Column#27                                                                                                                                                       |
+|   └─Projection                  | 82066.13   | root      |                | case(like(tpch.part.p_type, PROMO%, 92), mul(tpch.lineitem.l_extendedprice, minus(1, tpch.lineitem.l_discount)), 0.0000)->Column#30, mul(tpch.lineitem.l_extendedprice, minus(1, tpch.lineitem.l_discount))->Column#31 |
+|     └─HashJoin                  | 82066.13   | root      |                | inner join, equal:[eq(tpch.lineitem.l_partkey, tpch.part.p_partkey)]                                                                                                                                                   |
+|       ├─TableReader(Build)      | 80818.73   | root      |                | data:Selection                                                                                                                                                                                                         |
+|       │ └─Selection             | 80818.73   | cop[tikv] |                | ge(tpch.lineitem.l_shipdate, 1996-12-01 00:00:00.000000), lt(tpch.lineitem.l_shipdate, 1997-01-01 00:00:00.000000)                                                                                                     |
+|       │   └─TableFullScan       | 6001215.00 | cop[tikv] | table:lineitem | keep order:false                                                                                                                                                                                                       |
+|       └─TableReader(Probe)      | 200000.00  | root      |                | data:TableFullScan                                                                                                                                                                                                     |
+|         └─TableFullScan         | 200000.00  | cop[tikv] | table:part     | keep order:false                                                                                                                                                                                                       |
++---------------------------------+------------+-----------+----------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

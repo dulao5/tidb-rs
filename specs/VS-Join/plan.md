@@ -6,7 +6,7 @@
 
 函数级清单：[functions.tsv](functions.tsv)（1,228 行：747 个本切片待移植 Go 函数、18,978 行 Go 函数体；481 个有意不做的函数以 `X:<原因>` 标注、10,536 行）。由 tracker `data/func_blocks.tsv` × `data/go_funcs.tsv` 与 tidb-rs `main`（`0918291e`）的 `//! go-file:` / `// go:` 标注逐行核对生成，方法同 VS2 计划 §3。任务列表：[tasks.md](tasks.md)。
 
-引用：Go TiDB `v8.5.8`（`8b857efa2`）。下文标 **[实测]** 的数字来自 #702 在 Go v8.5.8 上的 `EXPLAIN ANALYZE`；标 **[推断]** 的算子选择由 Go 优化器规则推得，开工前需在集群上 `EXPLAIN` 确认（见 VSJ-00）。
+引用：Go TiDB `v8.5.8`（`8b857efa2`）。下文标 **[实测]** 的数字来自 #702 在 Go v8.5.8 上的 `EXPLAIN ANALYZE`；2026-12-05 在本地补丁 TiKV 集群（TPC-H SF1、TPC-C W=1，`ANALYZE` 后）用 Go v8.5.8 `EXPLAIN FORMAT='brief'` 逐条确认的标 **[实测]**，原文见 [plans/](plans/)（VSJ-00，已完成）。
 
 ---
 
@@ -34,13 +34,13 @@
 
 | 查询 | Go v8.5.8 的 join 形态 | 期 | 额外需要 |
 |---|---|---|---|
-| TPC-C NewOrder `customer, warehouse` | 两边常量传播后都是 `Point_Get`，等值条件消失 → `HashJoin` CARTESIAN inner join [推断] | 1 | — |
-| TPC-C NewOrder `item` / `stock` `IN (...)`；ab Delivery 批量变体 | `Batch_Point_Get` [推断] | 1 | 快速计划路径不需要 `IN` 函数类；一般路径需要（第二期） |
-| TPC-C Stock-Level（无 hint 版，ab `SQL_SL_STOCK_COUNT_NOHINT`） | `IndexHashJoin` / `IndexJoin` / `HashJoin` 之一，取决于代价 [推断] | 1 | — |
+| TPC-C NewOrder `customer, warehouse` | 两边都是 `Point_Get`，`HashJoin` CARTESIAN inner join [实测] | 1 | — |
+| TPC-C NewOrder `item` / `stock` `IN (...)`；ab Delivery 批量变体 | `Batch_Point_Get` [实测] | 1 | 快速计划路径不需要 `IN` 函数类；一般路径需要（第二期） |
+| TPC-C Stock-Level（无 hint 版，ab `SQL_SL_STOCK_COUNT_NOHINT`） | `IndexJoin`（内侧 TableReader + Selection 下推），上面 `HashAgg` [实测] | 1 | — |
 | TPC-C Stock-Level（go-tpc 原样，带 `/*+ TIDB_INLJ(order_line,stock) */`） | `IndexJoin` | 2 | hint 语法（D02.2） |
 | TPC-H Q3 | `HashJoin` + `IndexJoin` + TopN [实测] | 1 | — |
-| TPC-H Q5 | 6 表 `HashJoin`（含环）[实测 HashJoin] | 2 | `DATE_ADD` |
-| TPC-H Q7 / Q8 / Q9 | 派生表内 6–8 表 `HashJoin` [实测 HashJoin] | 2 | `EXTRACT`、`CASE`、`LIKE`，派生表路由 |
+| TPC-H Q5 | 6 表 `HashJoin`（含环）[实测] | 2 | `DATE_ADD` |
+| TPC-H Q7 / Q8 / Q9 | 派生表内 6–8 表 `HashJoin`；Q8 另有一个 `IndexHashJoin` [实测] | 2 | `EXTRACT`、`CASE`、`LIKE`，派生表路由 |
 | TPC-H Q10 | 4 表 `HashJoin` + `IndexJoin` + TopN [实测] | 2 | `DATE_ADD` |
 | TPC-H Q12 | 2 表 **`MergeJoin`** [实测] | 2 | `IN` 列表、`CASE`、`DATE_ADD` |
 | TPC-H Q14 / Q19 | 2 表 `HashJoin` [实测] | 2 | `CASE`、`LIKE`、`DATE_ADD`、`IN` 列表 |
@@ -99,9 +99,9 @@
 
 ## 4. 实施顺序与关键技术设计
 
-### 4.0 VSJ-00：开工前的集群确认（半天，不移植代码）
+### 4.0 VSJ-00：开工前的集群确认（2026-12-05 已完成，结果见 [plans/](plans/)）
 
-在本地补丁 TiKV 集群上（`scripts/playground.sh`），对 TPC-C 读查询与 TPC-H Q3、Q5、Q7、Q8、Q9、Q10、Q12、Q14、Q19 跑 Go v8.5.8 的 `EXPLAIN`（`ANALYZE TABLE` 之后），把实际算子树存进 `specs/VS-Join/plans/`。用途：确认 §1.1 中标 [推断] 的选择（特别是 TPC-C NewOrder 的 CARTESIAN join 与 Stock-Level 无 hint 版），作为 VSJ-07 与验收的基准。若有任一第一期查询选中 `MergeJoin`，把 VSJ-11 提前到第一期（12 个函数，体量小）。
+在本地补丁 TiKV 集群上（`scripts/playground.sh`），对 TPC-C 读查询与 TPC-H Q3、Q5、Q7、Q8、Q9、Q10、Q12、Q14、Q19 跑 Go v8.5.8 的 `EXPLAIN`（`ANALYZE TABLE` 之后），把实际算子树存进 `specs/VS-Join/plans/`。用途：确认 §1.1 中标 [推断] 的选择（特别是 TPC-C NewOrder 的 CARTESIAN join 与 Stock-Level 无 hint 版），作为 VSJ-07 与验收的基准。结果：第一期查询都没有选中 `MergeJoin`（只有 Q12 选中），VSJ-11 留在第二期；Stock-Level 无 hint 版与带 hint 版选中同一个 `IndexJoin` 计划；Q8 用到 `IndexHashJoin`（VSJ-05b 已覆盖）。
 
 ### 4.1 依赖拓扑
 

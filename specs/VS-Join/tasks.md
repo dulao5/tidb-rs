@@ -14,7 +14,7 @@
 
 | # | 任务 | 块 | 函数 / Go 行 | 依赖 | 替换 PoC | 完成条件 | 状态 |
 |---|---|---|--:|---|---|---|---|
-| VSJ-00 | 集群确认：Go v8.5.8 对 TPC-C 读查询与 TPC-H Q3/Q5/Q7/Q8/Q9/Q10/Q12/Q14/Q19 的 `EXPLAIN`（`ANALYZE` 后），存入 `specs/VS-Join/plans/` | — | — | — | none | 计划文件入库；plan §1.1 的 [推断] 项逐条确认或修正 | 待开始 |
+| VSJ-00 | 集群确认：Go v8.5.8 对 TPC-C 读查询与 TPC-H Q3/Q5/Q7/Q8/Q9/Q10/Q12/Q14/Q19 的 `EXPLAIN`（`ANALYZE` 后），存入 `specs/VS-Join/plans/` | — | — | — | none | 计划文件入库；plan §1.1 的 [推断] 项逐条确认或修正 | 完成（`plans/`，全部与推断一致） |
 | VSJ-01 | join 的逻辑优化方法（D09.3 第 B 部分）、外连接转内连接、join 基数估算 | D09.3、D09.7、D09.8、D09.11、D10.2、D10.6 | 24 / 845 | — | none | `logicalrules` govec 覆盖 join 的谓词下推 / 常量传播 / 外连接转内连接 / 列裁剪 / TopN 下推；`cardinality` 覆盖 `EstimateFullJoinRowCount`；删除 `logical_join.rs` 6 个桩与 `optimizer.rs` `CONVERT_OUTER_TO_INNER_JOIN` 桩 | 待开始 |
 | VSJ-02 | join 重排新框架（`joinorder/`）、`OuterJoinEliminator`、跨 join 聚合下推（D09.9 第 2 部分） | D09.10、D09.9、D00.3 | 112 / 2,457 | VSJ-01 | none | 新 govec 领域 `joinreorder`（2–8 表链 / 星形 / 带环、外连接阻断、`STRAIGHT_JOIN`、`LEADING`、放弃重排分支及其日志）；删除 `optimizer.rs` 两个重排 / 消除桩、`rule_aggregation_push_down.rs` 与 `rule_max_min_eliminate.rs` 的 `blocked-by:D09.3` 桩；旧框架与 DP 留 `blocked` 桩 | 待开始 |
 | VSJ-03 | 物理 `HashJoin` / `MergeJoin` 计划、代价 v2、`ResolveIndices`、D09.3 第 E 部分 | D09.0、D09.3、D10.1、D10.3、D10.5、D10.9 | 40 / 1,016 | VSJ-02 | none | `physops` / `findbest` / `costver2` / `postprocess` govec 新增 join 用例且 0 diff；`logical_join.rs` `exhaust_physical_plans` 桩删除（与 VSJ-05 计划部分同批，plan §4.1） | 待开始 |
