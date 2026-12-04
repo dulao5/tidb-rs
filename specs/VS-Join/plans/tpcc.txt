@@ -1,0 +1,68 @@
+-- SELECT c_discount, c_last, c_credit, w_tax FROM customer, warehouse WHERE w_id = 1 AND c_w_id = w_id AND c_d_id = 1 AND c_id = 1
++--------------------------+---------+------+---------------------------------------------------------------+----------------------------------------------------------------------------------------------+
+| id                       | estRows | task | access object                                                 | operator info                                                                                |
++--------------------------+---------+------+---------------------------------------------------------------+----------------------------------------------------------------------------------------------+
+| Projection               | 1.00    | root |                                                               | tpcc.customer.c_discount, tpcc.customer.c_last, tpcc.customer.c_credit, tpcc.warehouse.w_tax |
+| └─HashJoin               | 1.00    | root |                                                               | CARTESIAN inner join                                                                         |
+|   ├─Point_Get(Build)     | 1.00    | root | table:warehouse                                               | handle:1                                                                                     |
+|   └─Point_Get(Probe)     | 1.00    | root | table:customer, clustered index:PRIMARY(c_w_id, c_d_id, c_id) |                                                                                              |
++--------------------------+---------+------+---------------------------------------------------------------+----------------------------------------------------------------------------------------------+
+
+-- SELECT /*+ TIDB_INLJ(order_line,stock) */ COUNT(DISTINCT (s_i_id)) stock_count FROM order_line, stock WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id < 3001 AND ol_o_id >= 3001 - 20 AND s_w_id = 1 AND s_i_id = ol_i_id AND s_quantity < 15
++----------------------------+---------+-----------+------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+| id                         | estRows | task      | access object    | operator info                                                                                                                                            |
++----------------------------+---------+-----------+------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+| HashAgg                    | 1.00    | root      |                  | funcs:count(distinct tpcc.stock.s_i_id)->Column#28                                                                                                       |
+| └─IndexJoin                | 191.91  | root      |                  | inner join, inner:TableReader, outer key:tpcc.order_line.ol_i_id, inner key:tpcc.stock.s_i_id, equal cond:eq(tpcc.order_line.ol_i_id, tpcc.stock.s_i_id) |
+|   ├─TableReader(Build)     | 604.75  | root      |                  | data:TableRangeScan                                                                                                                                      |
+|   │ └─TableRangeScan       | 604.75  | cop[tikv] | table:order_line | range:[1 1 2981,1 1 3001), keep order:false                                                                                                              |
+|   └─TableReader(Probe)     | 33.14   | root      |                  | data:Selection                                                                                                                                           |
+|     └─Selection            | 33.14   | cop[tikv] |                  | eq(tpcc.stock.s_w_id, 1), lt(tpcc.stock.s_quantity, 15)                                                                                                  |
+|       └─TableRangeScan     | 604.75  | cop[tikv] | table:stock      | range: decided by [eq(tpcc.stock.s_i_id, tpcc.order_line.ol_i_id) eq(tpcc.stock.s_w_id, 1)], keep order:false                                            |
++----------------------------+---------+-----------+------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- SELECT COUNT(DISTINCT (s_i_id)) stock_count FROM order_line, stock WHERE ol_w_id = 1 AND ol_d_id = 1 AND ol_o_id < 3001 AND ol_o_id >= 3001 - 20 AND s_w_id = 1 AND s_i_id = ol_i_id AND s_quantity < 15
++----------------------------+---------+-----------+------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+| id                         | estRows | task      | access object    | operator info                                                                                                                                            |
++----------------------------+---------+-----------+------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+| HashAgg                    | 1.00    | root      |                  | funcs:count(distinct tpcc.stock.s_i_id)->Column#28                                                                                                       |
+| └─IndexJoin                | 191.91  | root      |                  | inner join, inner:TableReader, outer key:tpcc.order_line.ol_i_id, inner key:tpcc.stock.s_i_id, equal cond:eq(tpcc.order_line.ol_i_id, tpcc.stock.s_i_id) |
+|   ├─TableReader(Build)     | 604.75  | root      |                  | data:TableRangeScan                                                                                                                                      |
+|   │ └─TableRangeScan       | 604.75  | cop[tikv] | table:order_line | range:[1 1 2981,1 1 3001), keep order:false                                                                                                              |
+|   └─TableReader(Probe)     | 33.14   | root      |                  | data:Selection                                                                                                                                           |
+|     └─Selection            | 33.14   | cop[tikv] |                  | eq(tpcc.stock.s_w_id, 1), lt(tpcc.stock.s_quantity, 15)                                                                                                  |
+|       └─TableRangeScan     | 604.75  | cop[tikv] | table:stock      | range: decided by [eq(tpcc.stock.s_i_id, tpcc.order_line.ol_i_id) eq(tpcc.stock.s_w_id, 1)], keep order:false                                            |
++----------------------------+---------+-----------+------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------+
+
+-- SELECT i_price, i_name, i_data, i_id FROM item WHERE i_id IN (1,2,3,4,5)
++-----------------+---------+------+---------------+--------------------------------------------------+
+| id              | estRows | task | access object | operator info                                    |
++-----------------+---------+------+---------------+--------------------------------------------------+
+| Batch_Point_Get | 5.00    | root | table:item    | handle:[1 2 3 4 5], keep order:false, desc:false |
++-----------------+---------+------+---------------+--------------------------------------------------+
+
+-- SELECT s_i_id, s_quantity, s_data FROM stock WHERE (s_w_id, s_i_id) IN ((1,1),(1,2),(1,3))
++-----------------+---------+------+------------------------------------------------------+------------------------------+
+| id              | estRows | task | access object                                        | operator info                |
++-----------------+---------+------+------------------------------------------------------+------------------------------+
+| Batch_Point_Get | 3.00    | root | table:stock, clustered index:PRIMARY(s_w_id, s_i_id) | keep order:false, desc:false |
++-----------------+---------+------+------------------------------------------------------+------------------------------+
+
+-- SELECT o_d_id, o_c_id FROM orders WHERE (o_w_id, o_d_id, o_id) IN ((1,1,2100),(1,2,2100))
++-----------------+---------+------+-------------------------------------------------------------+------------------------------+
+| id              | estRows | task | access object                                               | operator info                |
++-----------------+---------+------+-------------------------------------------------------------+------------------------------+
+| Batch_Point_Get | 2.00    | root | table:orders, clustered index:PRIMARY(o_w_id, o_d_id, o_id) | keep order:false, desc:false |
++-----------------+---------+------+-------------------------------------------------------------+------------------------------+
+
+-- SELECT ol_d_id, SUM(ol_amount) FROM order_line WHERE (ol_w_id, ol_d_id, ol_o_id) IN ((1,1,2100),(1,2,2100)) GROUP BY ol_d_id
++----------------------------+---------+-----------+------------------+-------------------------------------------------------------------------------------------------------------------------------------+
+| id                         | estRows | task      | access object    | operator info                                                                                                                       |
++----------------------------+---------+-----------+------------------+-------------------------------------------------------------------------------------------------------------------------------------+
+| Projection                 | 1.00    | root      |                  | tpcc.order_line.ol_d_id, Column#11                                                                                                  |
+| └─HashAgg                  | 1.00    | root      |                  | group by:tpcc.order_line.ol_d_id, funcs:sum(Column#12)->Column#11, funcs:firstrow(tpcc.order_line.ol_d_id)->tpcc.order_line.ol_d_id |
+|   └─TableReader            | 1.00    | root      |                  | data:HashAgg                                                                                                                        |
+|     └─HashAgg              | 1.00    | cop[tikv] |                  | group by:tpcc.order_line.ol_d_id, funcs:sum(tpcc.order_line.ol_amount)->Column#12                                                   |
+|       └─TableRangeScan     | 62.40   | cop[tikv] | table:order_line | range:[1 1 2100,1 1 2100], [1 2 2100,1 2 2100], keep order:false                                                                    |
++----------------------------+---------+-----------+------------------+-------------------------------------------------------------------------------------------------------------------------------------+
+

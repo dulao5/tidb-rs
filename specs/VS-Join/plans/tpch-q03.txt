@@ -1,0 +1,44 @@
+-- tpch-q03
+select
+	l_orderkey,
+	sum(l_extendedprice * (1 - l_discount)) as revenue,
+	o_orderdate,
+	o_shippriority
+from
+	customer,
+	orders,
+	lineitem
+where
+	c_mktsegment = 'AUTOMOBILE'
+	and c_custkey = o_custkey
+	and l_orderkey = o_orderkey
+	and o_orderdate < '1995-03-13'
+	and l_shipdate > '1995-03-13'
+group by
+	l_orderkey,
+	o_orderdate,
+	o_shippriority
+order by
+	revenue desc,
+	o_orderdate
+limit 10;
+
++---------------------------------------+------------+-----------+----------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| id                                    | estRows    | task      | access object  | operator info                                                                                                                                                                                                                             |
++---------------------------------------+------------+-----------+----------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Projection                            | 10.00      | root      |                | tpch.lineitem.l_orderkey, Column#34, tpch.orders.o_orderdate, tpch.orders.o_shippriority                                                                                                                                                  |
+| └─TopN                                | 10.00      | root      |                | Column#34:desc, tpch.orders.o_orderdate, offset:0, count:10                                                                                                                                                                               |
+|   └─HashAgg                           | 806212.73  | root      |                | group by:Column#36, Column#37, Column#38, funcs:sum(Column#35)->Column#34, funcs:firstrow(Column#36)->tpch.orders.o_orderdate, funcs:firstrow(Column#37)->tpch.orders.o_shippriority, funcs:firstrow(Column#38)->tpch.lineitem.l_orderkey |
+|     └─Projection                      | 1815900.60 | root      |                | mul(tpch.lineitem.l_extendedprice, minus(1, tpch.lineitem.l_discount))->Column#35, tpch.orders.o_orderdate->Column#36, tpch.orders.o_shippriority->Column#37, tpch.lineitem.l_orderkey->Column#38                                         |
+|       └─IndexJoin                     | 1815900.60 | root      |                | inner join, inner:TableReader, outer key:tpch.orders.o_orderkey, inner key:tpch.lineitem.l_orderkey, equal cond:eq(tpch.orders.o_orderkey, tpch.lineitem.l_orderkey)                                                                      |
+|         ├─HashJoin(Build)             | 450135.98  | root      |                | inner join, equal:[eq(tpch.customer.c_custkey, tpch.orders.o_custkey)]                                                                                                                                                                    |
+|         │ ├─TableReader(Build)        | 29783.40   | root      |                | data:Selection                                                                                                                                                                                                                            |
+|         │ │ └─Selection               | 29783.40   | cop[tikv] |                | eq(tpch.customer.c_mktsegment, "AUTOMOBILE")                                                                                                                                                                                              |
+|         │ │   └─TableFullScan         | 150000.00  | cop[tikv] | table:customer | keep order:false, stats:partial[c_custkey:allEvicted]                                                                                                                                                                                     |
+|         │ └─TableReader(Probe)        | 726712.88  | root      |                | data:Selection                                                                                                                                                                                                                            |
+|         │   └─Selection               | 726712.88  | cop[tikv] |                | lt(tpch.orders.o_orderdate, 1995-03-13 00:00:00.000000)                                                                                                                                                                                   |
+|         │     └─TableFullScan         | 1500000.00 | cop[tikv] | table:orders   | keep order:false, stats:partial[o_orderkey:allEvicted]                                                                                                                                                                                    |
+|         └─TableReader(Probe)          | 243950.96  | root      |                | data:Selection                                                                                                                                                                                                                            |
+|           └─Selection                 | 243950.96  | cop[tikv] |                | gt(tpch.lineitem.l_shipdate, 1995-03-13 00:00:00.000000)                                                                                                                                                                                  |
+|             └─TableRangeScan          | 450135.98  | cop[tikv] | table:lineitem | range: decided by [eq(tpch.lineitem.l_orderkey, tpch.orders.o_orderkey)], keep order:false                                                                                                                                                |
++---------------------------------------+------------+-----------+----------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
