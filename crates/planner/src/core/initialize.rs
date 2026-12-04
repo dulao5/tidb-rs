@@ -11,7 +11,8 @@
 //!   variables.
 //! - `props ...*property.PhysicalProperty` is a `Vec` of required child properties (Go's
 //!   nil entries are `None`).
-//! - The other operators' `Init` come with the operators; `PointGetPlan.Init` is the point
+//! - The joins' `Init` (hash join, merge join) came with the physical join plans (VS-Join
+//!   work item VSJ-03). The other operators' `Init` come with the operators; `PointGetPlan.Init` is the point
 //!   get's (D10.8).
 
 // Plan type names and read request types keep their Go names (M-GONAME).
@@ -26,10 +27,11 @@ use tidb_base::kv;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
-    BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalHashAgg, PhysicalIndexLookUpReader,
-    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection,
-    PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
-    PhysicalTopN, set_mpp_or_batch_cop_for_table_scan,
+    BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalHashAgg, PhysicalHashJoin,
+    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
+    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -61,6 +63,10 @@ const TypeIndexReader: &str = "IndexReader";
 const TypeIndexLookUp: &str = "IndexLookUp";
 /// `plancodec.TypeLocalIndexLookUp`.
 pub(crate) const TypeLocalIndexLookUp: &str = "LocalIndexLookUp";
+/// `plancodec.TypeHashJoin`.
+pub(crate) const TypeHashJoin: &str = "HashJoin";
+/// `plancodec.TypeMergeJoin`.
+pub(crate) const TypeMergeJoin: &str = "MergeJoin";
 /// `plancodec.TypeHashAgg`.
 pub(crate) const TypeHashAgg: &str = "HashAgg";
 /// `plancodec.TypeStreamAgg`.
@@ -164,6 +170,39 @@ impl PhysicalLimit {
         self.sp.base = new_base_physical_plan(ctx, TypeLimit, offset);
         self.sp.base.set_children_req_props(props);
         self.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalHashJoin {
+    /// Init initializes PhysicalHashJoin.
+    // go: PhysicalHashJoin.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> PhysicalHashJoin {
+        let tp = TypeHashJoin;
+        self.base_join.sp.base = new_base_physical_plan(ctx, tp, offset);
+        self.base_join.sp.base.set_children_req_props(props);
+        self.base_join.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalMergeJoin {
+    /// Init initializes PhysicalMergeJoin.
+    // go: PhysicalMergeJoin.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+    ) -> PhysicalMergeJoin {
+        self.base_join.sp.base = new_base_physical_plan(ctx, TypeMergeJoin, offset);
+        self.base_join.sp.base.plan.set_stats(stats);
         self
     }
 }

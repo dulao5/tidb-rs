@@ -26,15 +26,18 @@ use tidb_base::Error;
 use tidb_base::disjointset::new_int_set;
 use tidb_base::errors;
 use tidb_base::gofmt::Arg;
-use tidb_expression::{Column, Expr, Schema, new_schema};
+use tidb_expression::scalar_function::new_function_internal;
+use tidb_expression::{Column, Expr, ExprRef, Schema, merge_schema, new_schema};
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::initialize::flatten_list_push_down_plan;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, NominalSort, PhysicalIndexReader, PhysicalLimit, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    BasePhysicalAgg, NominalSort, PhysicalHashJoin, PhysicalIndexReader, PhysicalLimit,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::util::{BaseSchemaProducer, PhysicalSchemaProducer};
+use crate::logicalop::JoinType;
 use crate::physicalop::make_mut_plan;
 use crate::planctx::PlanCtx;
 use crate::util::ByItems;
@@ -59,6 +62,213 @@ impl PhysicalProjection {
     pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
         self.sp.resolve_indices(ctx)?;
         self.resolve_indices_itself()
+    }
+}
+
+/// `lArg.(*expression.Column)`: the resolved argument of an equal condition, a column (Go's
+/// type assertion panics otherwise, as does this).
+// glue: M-IFACE (type assertion to *expression.Column)
+fn resolved_column(e: &ExprRef) -> Arc<Column> {
+    Arc::new(
+        e.as_column()
+            .expect("interface conversion: expression.Expression is not *expression.Column")
+            .clone(),
+    )
+}
+
+impl PhysicalHashJoin {
+    /// ResolveIndicesItself resolve indices for PhyicalPlan itself
+    ///
+    /// Go writes the new `NewFunctionInternal` result into `EqualConditions[i]` and asserts it
+    /// is a `*ScalarFunction`; a nil result (an error, logged) panics at that assertion, as
+    /// does this.
+    // go: PhysicalHashJoin.ResolveIndicesItself L1 [M-CTX, M-EXPR]
+    pub fn resolve_indices_itself(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        let l_schema = self.children()[0].schema().clone_schema();
+        let r_schema = self.children()[1].schema().clone_schema();
+        let expr_ctx = &*ctx.expr_ctx;
+        for i in 0..self.equal_conditions.len() {
+            let fun = Arc::clone(&self.equal_conditions[i]);
+            let sf = fun.as_scalar_function().expect("a scalar function");
+            let l_arg = sf.get_args()[0].resolve_indices(&l_schema)?;
+            self.base_join.left_join_keys[i] = resolved_column(&l_arg);
+            let r_arg = sf.get_args()[1].resolve_indices(&r_schema)?;
+            self.base_join.right_join_keys[i] = resolved_column(&r_arg);
+            self.equal_conditions[i] = new_function_internal(
+                expr_ctx,
+                &sf.func_name.l,
+                sf.get_static_type().clone(),
+                vec![l_arg, r_arg],
+            )
+            .filter(|e| e.as_scalar_function().is_some())
+            .expect(
+                "interface conversion: expression.Expression is not *expression.ScalarFunction",
+            );
+        }
+        for i in 0..self.na_equal_conditions.len() {
+            let fun = Arc::clone(&self.na_equal_conditions[i]);
+            let sf = fun.as_scalar_function().expect("a scalar function");
+            let l_arg = sf.get_args()[0].resolve_indices(&l_schema)?;
+            self.base_join.left_na_join_keys[i] = resolved_column(&l_arg);
+            let r_arg = sf.get_args()[1].resolve_indices(&r_schema)?;
+            self.base_join.right_na_join_keys[i] = resolved_column(&r_arg);
+            self.na_equal_conditions[i] = new_function_internal(
+                expr_ctx,
+                &sf.func_name.l,
+                sf.get_static_type().clone(),
+                vec![l_arg, r_arg],
+            )
+            .filter(|e| e.as_scalar_function().is_some())
+            .expect(
+                "interface conversion: expression.Expression is not *expression.ScalarFunction",
+            );
+        }
+        for i in 0..self.left_conditions.len() {
+            self.base_join.left_conditions[i] =
+                self.left_conditions[i].resolve_indices(&l_schema)?;
+        }
+        for i in 0..self.right_conditions.len() {
+            self.base_join.right_conditions[i] =
+                self.right_conditions[i].resolve_indices(&r_schema)?;
+        }
+
+        let merged_schema =
+            merge_schema(Some(&l_schema), Some(&r_schema)).expect("both schemas are given");
+
+        for i in 0..self.other_conditions.len() {
+            self.base_join.other_conditions[i] =
+                self.other_conditions[i].resolve_indices(&merged_schema)?;
+        }
+
+        let mut cols_need_resolving = self.schema().len();
+        // The last output column of this two join is the generated column to indicate whether the row is matched or not.
+        if self.join_type == JoinType::LeftOuterSemiJoin
+            || self.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            cols_need_resolving -= 1;
+        }
+        // To avoid that two plan shares the same column slice.
+        let shallow_col_slice = self.schema().columns.clone();
+        self.set_schema(new_schema(shallow_col_slice));
+        let mut found_cnt = 0;
+
+        // Here we want to resolve all join schema columns directly as a merged schema, and you know same name
+        // col in join schema should be separately redirected to corresponded same col in child schema. But two
+        // column sets are **NOT** always ordered, see comment: `pingcap/tidb#45831` (discussion_r1481031471)
+        // we are using mapping mechanism instead of moving j forward.
+        let mut marked = vec![false; merged_schema.len()];
+        let schema = self.base_join.sp.schema_mut();
+        for i in 0..cols_need_resolving {
+            let mut find_idx: isize = -1;
+            for (j, merged_col) in merged_schema.columns.iter().enumerate() {
+                if !schema.columns[i].equal_column(&Expr::Column(Column::clone(merged_col)))
+                    || marked[j]
+                {
+                    continue;
+                }
+                // resolve to a same unique id one, and it not being marked.
+                find_idx = j as isize;
+                break;
+            }
+            if find_idx != -1 {
+                // valid one.
+                let mut col = Column::clone(&schema.columns[i]);
+                col.index = find_idx;
+                schema.columns[i] = Arc::new(col);
+                marked[find_idx as usize] = true;
+                found_cnt += 1;
+            }
+        }
+        if found_cnt < cols_need_resolving {
+            return Err(errors::errorf(
+                "Some columns of %v cannot find the reference from its child(ren)",
+                &[Arg::from(self.explain_id(Some(ctx.vars.stmt_ctx())))],
+            ));
+        }
+        Ok(())
+    }
+
+    /// ResolveIndices implements Plan interface.
+    // go: PhysicalHashJoin.ResolveIndices L1 [M-CTX]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.base_join.sp.resolve_indices(ctx)?;
+        self.resolve_indices_itself(ctx)
+    }
+}
+
+impl PhysicalMergeJoin {
+    /// ResolveIndices implements Plan interface.
+    // go: PhysicalMergeJoin.ResolveIndices L1 [M-CTX, M-EXPR]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.base_join.sp.resolve_indices(ctx)?;
+        let l_schema = self.children()[0].schema().clone_schema();
+        let r_schema = self.children()[1].schema().clone_schema();
+        for i in 0..self.left_join_keys.len() {
+            let new_key = Arc::new(Expr::Column(Column::clone(&self.left_join_keys[i])))
+                .resolve_indices(&l_schema)?;
+            self.base_join.left_join_keys[i] = resolved_column(&new_key);
+        }
+        for i in 0..self.right_join_keys.len() {
+            let new_key = Arc::new(Expr::Column(Column::clone(&self.right_join_keys[i])))
+                .resolve_indices(&r_schema)?;
+            self.base_join.right_join_keys[i] = resolved_column(&new_key);
+        }
+        for i in 0..self.left_conditions.len() {
+            self.base_join.left_conditions[i] =
+                self.left_conditions[i].resolve_indices(&l_schema)?;
+        }
+        for i in 0..self.right_conditions.len() {
+            self.base_join.right_conditions[i] =
+                self.right_conditions[i].resolve_indices(&r_schema)?;
+        }
+
+        let merged_schema =
+            merge_schema(Some(&l_schema), Some(&r_schema)).expect("both schemas are given");
+
+        for i in 0..self.other_conditions.len() {
+            self.base_join.other_conditions[i] =
+                self.other_conditions[i].resolve_indices(&merged_schema)?;
+        }
+
+        let mut cols_need_resolving = self.schema().len();
+        // The last output column of this two join is the generated column to indicate whether the row is matched or not.
+        if self.join_type == JoinType::LeftOuterSemiJoin
+            || self.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            cols_need_resolving -= 1;
+        }
+        // To avoid that two plan shares the same column slice.
+        let shallow_col_slice = self.schema().columns.clone();
+        self.set_schema(new_schema(shallow_col_slice));
+        let mut found_cnt = 0;
+        // The two column sets are all ordered. And the colsNeedResolving is the subset of the mergedSchema.
+        // So we can just move forward j if there's no matching is found.
+        // We don't use the normal ResolvIndices here since there might be duplicate columns in the schema.
+        //   e.g. The schema of child_0 is [col0, col0, col1]
+        //        ResolveIndices will only resolve all col0 reference of the current plan to the first col0.
+        let schema = self.base_join.sp.schema_mut();
+        let (mut i, mut j) = (0, 0);
+        while i < cols_need_resolving && j < merged_schema.columns.len() {
+            if !schema.columns[i]
+                .equal_column(&Expr::Column(Column::clone(&merged_schema.columns[j])))
+            {
+                j += 1;
+                continue;
+            }
+            let mut col = Column::clone(&schema.columns[i]);
+            col.index = j as isize;
+            schema.columns[i] = Arc::new(col);
+            i += 1;
+            j += 1;
+            found_cnt += 1;
+        }
+        if found_cnt < cols_need_resolving {
+            return Err(errors::errorf(
+                "Some columns of %v cannot find the reference from its child(ren)",
+                &[Arg::from(self.explain_id(Some(ctx.vars.stmt_ctx())))],
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -1,10 +1,12 @@
 //! go-file: pkg/planner/core/exhaust_physical_plans.go
 //!
 //! `exhaustPhysicalPlans` of the logical operators of the first vertical slice (Selection,
-//! Projection, Limit, TopN, Sort): the physical candidates of an operator for a required
-//! property, each with the properties it requires from its child. The join, aggregation,
-//! window, apply, union, lock, CTE, sequence and max-one-row parts of the file are outside
-//! the slice and not ported yet.
+//! Projection, Limit, TopN, Sort), the aggregation and the join: the physical candidates of
+//! an operator for a required property, each with the properties it requires from its
+//! children. The join part (hash joins, merge joins; VS-Join work item VSJ-03,
+//! `specs/D10.3-physical-join/spec.md`) stops at the index join planning
+//! (`tryToGetIndexJoin`) unless the index join candidates are provably empty. The window,
+//! apply, union, lock, CTE, sequence and max-one-row parts of the file are not ported yet.
 //!
 //! - Go's `exhaustPhysicalPlans4LogicalXxx(lp base.LogicalPlan, ...)` type-asserts `lp`;
 //!   here the operator's `ExhaustPhysicalPlans` passes itself, detached from the arena
@@ -19,42 +21,57 @@
 //!   planning context has a store client (D09.13): an `Err` is that boundary stub.
 //! - `Offset + Count` wraps like Go's `uint64` addition.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use tidb_base::Error;
+use tidb_base::blocked::blocked;
 use tidb_base::gostd::math;
 use tidb_base::kv;
+use tidb_base::mysql::{TypeEnum, TypeSet};
 use tidb_expr_pushdown::infer_pushdown::can_exprs_push_down;
-use tidb_expression::Expr;
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, new_agg_func_desc};
 use tidb_expression::ast_funcs as ast;
+use tidb_expression::builtin_compare::get_cmp_function;
 use tidb_expression::builtin_vec::extract_vector_helper;
 use tidb_expression::util::{contain_virtual_column, projection_benefits_from_pushed_down};
+use tidb_expression::{Column, Expr, ExprRef, Schema, new_schema};
+use tidb_parser::types::ETString;
 
 use crate::arena::{PlanArena, PlanId};
 use crate::base::{LogicalKind, LogicalPlan, PhysicalPlan};
 use crate::core::find_best_task::{
     get_prop_by_order_by_items, get_prop_by_order_by_items_contain_scalar_func,
 };
+use crate::core::logical_plan_builder::{has_mpp_join_hints, is_join_hint_supported_in_mpp_mode};
 use crate::core::physical_plans::{
-    AggMppRunMode, BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalLimit,
-    PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTopN, new_physical_hash_agg,
+    AggMppRunMode, BasePhysicalAgg, BasePhysicalJoin, NominalSort, PhysicalHashAgg,
+    PhysicalHashJoin, PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection,
+    PhysicalSort, PhysicalTopN, new_physical_hash_agg, new_physical_hash_join,
 };
 use crate::core::task::check_agg_can_push_cop;
-use crate::hint::hint::{PreferMPP1PhaseAgg, PreferMPP2PhaseAgg, PreferStreamAgg};
+use crate::hint::hint::{
+    PreferBCJoin, PreferHashJoin, PreferLeftAsHJBuild, PreferLeftAsHJProbe, PreferLeftAsINLHJInner,
+    PreferLeftAsINLJInner, PreferLeftAsINLMJInner, PreferMPP1PhaseAgg, PreferMPP2PhaseAgg,
+    PreferMergeJoin, PreferNoHashJoin, PreferNoIndexHashJoin, PreferNoIndexJoin,
+    PreferNoIndexMergeJoin, PreferNoMergeJoin, PreferRightAsHJBuild, PreferRightAsHJProbe,
+    PreferRightAsINLHJInner, PreferRightAsINLJInner, PreferRightAsINLMJInner, PreferShuffleJoin,
+    PreferStreamAgg, PreferTiFlash,
+};
 use crate::logicalop::logical_plans_misc::can_push_to_cop_impl;
 use crate::logicalop::{
-    DataSource, LogicalAggregation, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort,
-    LogicalTopN,
+    DataSource, JoinType, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalProjection,
+    LogicalSelection, LogicalSort, LogicalTopN,
 };
 use crate::physicalop::PhysicalPlanRef;
 use crate::planctx::PlanCtx;
 use crate::property::{
     AnyType, BroadcastType, CopMultiReadTaskType, CopSingleReadTaskType, HashType,
     MPPPartitionColumn, MppTaskType, PartialOrderInfo, PhysicalProperty, RootTaskType, SortItem,
-    StatsInfo, TaskType, sort_items_from_cols,
+    StatsInfo, TaskType, new_physical_property, sort_items_from_cols,
 };
 use crate::util::ByItems;
+use crate::util::misc::get_max_sort_prefix;
 
 /// The logical operator's stats, which Go dereferences without a check (derived before the
 /// physical optimization).
@@ -64,6 +81,820 @@ fn stats_of(p: &dyn LogicalPlan) -> &Arc<StatsInfo> {
         .plan
         .stats_info()
         .expect("runtime error: invalid memory address or nil pointer dereference")
+}
+
+/// `expression.Column` as an `Expression` argument (Go passes the `*Column` itself).
+// glue: M-IFACE (a *expression.Column used as an expression.Expression)
+fn col_expr(col: &Arc<Column>) -> ExprRef {
+    Arc::new(Expr::Column(Column::clone(col)))
+}
+
+/// `a.EqualColumn(b)` of two `*expression.Column`.
+// glue: M-IFACE (Column.EqualColumn takes an expression.Expression)
+fn equal_column(a: &Column, b: &Column) -> bool {
+    a.equal_column(&Expr::Column(b.clone()))
+}
+
+// go: findMaxPrefixLen L1
+fn find_max_prefix_len(candidates: &[Vec<Arc<Column>>], keys: &[Arc<Column>]) -> usize {
+    let mut max_len = 0;
+    for candidate_keys in candidates {
+        let mut matched_len = 0;
+        for i in 0..keys.len() {
+            if !(i < candidate_keys.len() && equal_column(&keys[i], &candidate_keys[i])) {
+                break;
+            }
+            matched_len += 1;
+        }
+        if matched_len > max_len {
+            max_len = matched_len;
+        }
+    }
+    max_len
+}
+
+// go: moveEqualToOtherConditions L1
+fn move_equal_to_other_conditions(p: &LogicalJoin, offsets: &[isize]) -> Vec<ExprRef> {
+    // Construct used equal condition set based on the equal condition offsets.
+    let mut used_eq_conds = HashSet::new();
+    for &eq_cond_idx in offsets {
+        used_eq_conds.insert(eq_cond_idx);
+    }
+
+    // Construct otherConds, which is composed of the original other conditions
+    // and the remained unused equal conditions.
+    let num_other_conds = p.other_conditions.len() + p.equal_conditions.len() - used_eq_conds.len();
+    let mut other_conds = Vec::with_capacity(num_other_conds);
+    other_conds.extend(p.other_conditions.iter().cloned());
+    for (eq_cond_idx, eq_cond) in p.equal_conditions.iter().enumerate() {
+        if !used_eq_conds.contains(&(eq_cond_idx as isize)) {
+            other_conds.push(Arc::clone(eq_cond));
+        }
+    }
+
+    other_conds
+}
+
+impl PhysicalMergeJoin {
+    /// Only if the input required prop is the prefix fo join keys, we can pass through this
+    /// property. Go's `(nil, false)` is `None`.
+    // go: PhysicalMergeJoin.tryToGetChildReqProp L1
+    fn try_to_get_child_req_prop(&self, prop: &PhysicalProperty) -> Option<Vec<PhysicalProperty>> {
+        let (all, desc) = prop.all_same_order();
+        let mut l_prop =
+            new_physical_property(RootTaskType, &self.left_join_keys, desc, f64::MAX, false);
+        let mut r_prop =
+            new_physical_property(RootTaskType, &self.right_join_keys, desc, f64::MAX, false);
+        l_prop.cte_producer_status = prop.cte_producer_status;
+        r_prop.cte_producer_status = prop.cte_producer_status;
+        if !prop.is_sort_item_empty() {
+            // sort merge join fits the cases of massive ordered data, so desc scan is always expensive.
+            if !all {
+                return None;
+            }
+            if !prop.is_prefix(&l_prop) && !prop.is_prefix(&r_prop) {
+                return None;
+            }
+            if prop.is_prefix(&r_prop) && self.join_type == JoinType::LeftOuterJoin {
+                return None;
+            }
+            if prop.is_prefix(&l_prop) && self.join_type == JoinType::RightOuterJoin {
+                return None;
+            }
+        }
+
+        Some(vec![l_prop, r_prop])
+    }
+}
+
+/// calcChildExpectedCnt computes the expected row count for a child of an
+/// ordered join given the parent's ExpectedCnt. It accounts for
+/// OptOrderingIdxSelRatio to model extra rows that may need to be scanned
+/// before enough matching rows are produced.
+// go: calcChildExpectedCnt L1 [M-CTX]
+fn calc_child_expected_cnt(
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    child_row_count: f64,
+    estimated_row_count: f64,
+) -> f64 {
+    let has_order = !prop.is_sort_item_empty();
+    let mut order_ratio = 0.0;
+    if has_order {
+        order_ratio = ctx.vars.opt_ordering_idx_sel_ratio;
+    }
+    if (prop.expected_cnt < estimated_row_count)
+        || (has_order
+            && order_ratio > 0.0
+            && child_row_count > estimated_row_count
+            && prop.expected_cnt < child_row_count
+            && estimated_row_count > 0.0)
+    {
+        let mut rows_to_meet_first = 0.0;
+        if has_order && order_ratio > 0.0 {
+            rows_to_meet_first =
+                math::max(0.0, (child_row_count - estimated_row_count) * order_ratio);
+        }
+        let exp_cnt_scale = prop.expected_cnt / estimated_row_count;
+        return (child_row_count * exp_cnt_scale) + rows_to_meet_first;
+    }
+    f64::MAX
+}
+
+// go: checkJoinKeyCollation L1
+fn check_join_key_collation(left_keys: &[Arc<Column>], right_keys: &[Arc<Column>]) -> bool {
+    // if a left key and its corresponding right key have different collation, don't use MergeJoin since
+    // the their children may sort their records in different ways
+    for i in 0..left_keys.len() {
+        let lt = &left_keys[i].ret_type;
+        let rt = &right_keys[i].ret_type;
+        if (lt.eval_type() == ETString && rt.eval_type() == ETString)
+            && (left_keys[i].ret_type.get_charset() != right_keys[i].ret_type.get_charset()
+                || left_keys[i].ret_type.get_collate() != right_keys[i].ret_type.get_collate())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// GetMergeJoin convert the logical join to physical merge join based on the physical property.
+// go: GetMergeJoin L1 [M-CTX]
+pub fn get_merge_join(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    schema: &Schema,
+    stats_info: &Arc<StatsInfo>,
+    left_stats_info: &Arc<StatsInfo>,
+    right_stats_info: &Arc<StatsInfo>,
+) -> Vec<PhysicalPlanRef> {
+    let mut joins: Vec<PhysicalPlanRef> = Vec::with_capacity(p.left_properties.len() + 1);
+    // The LeftProperties caches all the possible properties that are provided by its children.
+    let (left_join_keys, right_join_keys, is_null_eq, has_null_eq) = p.get_join_keys();
+
+    // EnumType/SetType Unsupported: merge join conflicts with index order.
+    // ref: `pingcap/tidb#24473`, `pingcap/tidb#25669`
+    for left_key in &left_join_keys {
+        if left_key.ret_type.get_type() == TypeEnum || left_key.ret_type.get_type() == TypeSet {
+            return Vec::new();
+        }
+    }
+    for right_key in &right_join_keys {
+        if right_key.ret_type.get_type() == TypeEnum || right_key.ret_type.get_type() == TypeSet {
+            return Vec::new();
+        }
+    }
+
+    // TODO: support null equal join keys for merge join
+    if has_null_eq {
+        return Vec::new();
+    }
+    for lhs_child_property in &p.left_properties {
+        let mut offsets = get_max_sort_prefix(lhs_child_property, &left_join_keys);
+        // If not all equal conditions hit properties. We ban merge join heuristically. Because in this case, merge join
+        // may get a very low performance. In executor, executes join results before other conditions filter it.
+        // And skip the cartesian join case, unless we force to use merge join.
+        if offsets.len() < left_join_keys.len() || left_join_keys.is_empty() {
+            continue;
+        }
+
+        let mut left_keys = lhs_child_property[..offsets.len()].to_vec();
+        let mut right_keys = new_schema(right_join_keys.clone()).columns_by_indices(&offsets);
+        let mut new_is_null_eq = Vec::with_capacity(offsets.len());
+        for &offset in &offsets {
+            new_is_null_eq.push(is_null_eq[offset as usize]);
+        }
+
+        let prefix_len = find_max_prefix_len(&p.right_properties, &right_keys);
+        // right side should also be full match.
+        if prefix_len < offsets.len() || prefix_len == 0 {
+            continue;
+        }
+
+        left_keys.truncate(prefix_len);
+        right_keys.truncate(prefix_len);
+        new_is_null_eq.truncate(prefix_len);
+        if !check_join_key_collation(&left_keys, &right_keys) {
+            continue;
+        }
+        offsets.truncate(prefix_len);
+        let base_join = BasePhysicalJoin {
+            join_type: p.join_type,
+            left_conditions: p.left_conditions.clone(),
+            right_conditions: p.right_conditions.clone(),
+            default_values: p.default_values.clone(),
+            left_join_keys: left_keys,
+            right_join_keys: right_keys,
+            is_null_eq: new_is_null_eq,
+            ..Default::default()
+        };
+        let mut merge_join = PhysicalMergeJoin {
+            base_join,
+            ..Default::default()
+        }
+        .init(
+            ctx,
+            Some(stats_info.scale_by_expect_cnt(prop.expected_cnt)),
+            p.query_block_offset(),
+        );
+        merge_join.set_schema(schema.clone_schema());
+        merge_join.other_conditions = move_equal_to_other_conditions(p, &offsets);
+        merge_join.init_compare_funcs(ctx);
+        if let Some(mut req_props) = merge_join.try_to_get_child_req_prop(prop) {
+            // Adjust expected count for children nodes.
+            if prop.expected_cnt < stats_info.row_count {
+                req_props[0].expected_cnt = calc_child_expected_cnt(
+                    ctx,
+                    prop,
+                    left_stats_info.row_count,
+                    stats_info.row_count,
+                );
+                req_props[1].expected_cnt = calc_child_expected_cnt(
+                    ctx,
+                    prop,
+                    right_stats_info.row_count,
+                    stats_info.row_count,
+                );
+            }
+            merge_join
+                .base_physical_mut()
+                .set_children_req_props(req_props.into_iter().map(|r| Some(Arc::new(r))).collect());
+            let (_, desc) = prop.all_same_order();
+            merge_join.desc = desc;
+            joins.push(Arc::new(merge_join));
+        }
+    }
+
+    if p.prefer_join_type & PreferNoMergeJoin > 0 {
+        if p.prefer_join_type & PreferMergeJoin == 0 {
+            return Vec::new();
+        }
+        ctx.vars.stmt_ctx().set_hint_warning(
+            "Some MERGE_JOIN and NO_MERGE_JOIN hints conflict, NO_MERGE_JOIN is ignored",
+        );
+    }
+
+    // If TiDB_SMJ hint is existed, it should consider enforce merge join,
+    // because we can't trust lhsChildProperty completely.
+    if (p.prefer_join_type & PreferMergeJoin) > 0 || should_skip_hash_join(p, ctx) {
+        // if hash join is not allowed, generate as many other types of join as possible to avoid 'cant-find-plan' error.
+        joins.extend(get_enforced_merge_join(p, ctx, prop, schema, stats_info));
+    }
+
+    joins
+}
+
+/// Change JoinKeys order, by offsets array
+/// offsets array is generate by prop check
+// go: getNewJoinKeysByOffsets L1
+fn get_new_join_keys_by_offsets(
+    old_join_keys: &[Arc<Column>],
+    offsets: &[usize],
+) -> Vec<Arc<Column>> {
+    let mut new_keys = Vec::with_capacity(old_join_keys.len());
+    for &offset in offsets {
+        new_keys.push(Arc::clone(&old_join_keys[offset]));
+    }
+    for (pos, key) in old_join_keys.iter().enumerate() {
+        let mut is_exist = false;
+        for &p in offsets {
+            if p == pos {
+                is_exist = true;
+                break;
+            }
+        }
+        if !is_exist {
+            new_keys.push(Arc::clone(key));
+        }
+    }
+    new_keys
+}
+
+// go: getNewNullEQByOffsets L1
+fn get_new_null_eq_by_offsets(old_null_eq: &[bool], offsets: &[usize]) -> Vec<bool> {
+    let mut new_null_eq = Vec::with_capacity(old_null_eq.len());
+    for &offset in offsets {
+        new_null_eq.push(old_null_eq[offset]);
+    }
+    for (pos, &key) in old_null_eq.iter().enumerate() {
+        let mut is_exist = false;
+        for &p in offsets {
+            if p == pos {
+                is_exist = true;
+                break;
+            }
+        }
+        if !is_exist {
+            new_null_eq.push(key);
+        }
+    }
+    new_null_eq
+}
+
+// go: getEnforcedMergeJoin L1 [M-CTX]
+fn get_enforced_merge_join(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    schema: &Schema,
+    stats_info: &Arc<StatsInfo>,
+) -> Vec<PhysicalPlanRef> {
+    // Check whether SMJ can satisfy the required property
+    let (left_join_keys, right_join_keys, is_null_eq, has_null_eq) = p.get_join_keys();
+    // TODO: support null equal join keys for merge join
+    if has_null_eq {
+        return Vec::new();
+    }
+    let mut offsets: Vec<usize> = Vec::with_capacity(left_join_keys.len());
+    let (all, desc) = prop.all_same_order();
+    if !all {
+        return Vec::new();
+    }
+    for item in &prop.sort_items {
+        let (mut is_exist, mut has_left_col_in_prop, mut has_right_col_in_prop) =
+            (false, false, false);
+        for join_key_pos in 0..left_join_keys.len() {
+            let mut key: Option<&Arc<Column>> = None;
+            if item
+                .col
+                .equal(&Expr::Column(Column::clone(&left_join_keys[join_key_pos])))
+            {
+                key = Some(&left_join_keys[join_key_pos]);
+                has_left_col_in_prop = true;
+            }
+            if item
+                .col
+                .equal(&Expr::Column(Column::clone(&right_join_keys[join_key_pos])))
+            {
+                key = Some(&right_join_keys[join_key_pos]);
+                has_right_col_in_prop = true;
+            }
+            if key.is_none() {
+                continue;
+            }
+            for &offset in &offsets {
+                if offset == join_key_pos {
+                    is_exist = true;
+                    break;
+                }
+            }
+            if !is_exist {
+                offsets.push(join_key_pos);
+            }
+            is_exist = true;
+            break;
+        }
+        if !is_exist {
+            return Vec::new();
+        }
+        // If the output wants the order of the inner side. We should reject it since we might add null-extend rows of that side.
+        if p.join_type == JoinType::LeftOuterJoin && has_right_col_in_prop {
+            return Vec::new();
+        }
+        if p.join_type == JoinType::RightOuterJoin && has_left_col_in_prop {
+            return Vec::new();
+        }
+    }
+    // Generate the enforced sort merge join
+    let mut left_keys = get_new_join_keys_by_offsets(&left_join_keys, &offsets);
+    let mut right_keys = get_new_join_keys_by_offsets(&right_join_keys, &offsets);
+    let mut new_null_eq = get_new_null_eq_by_offsets(&is_null_eq, &offsets);
+    let mut other_conditions =
+        Vec::with_capacity(p.other_conditions.len() + p.equal_conditions.len());
+    other_conditions.extend(p.other_conditions.iter().cloned());
+    if !check_join_key_collation(&left_keys, &right_keys) {
+        // if the join keys' collation are conflicted, we use the empty join key
+        // and move EqualConditions to OtherConditions.
+        left_keys = Vec::new();
+        right_keys = Vec::new();
+        new_null_eq = Vec::new();
+        // expression.ScalarFuncs2Exprs: the equal conditions are already expressions here.
+        other_conditions.extend(p.equal_conditions.iter().cloned());
+    }
+    let l_prop = new_physical_property(RootTaskType, &left_keys, desc, f64::MAX, true);
+    let r_prop = new_physical_property(RootTaskType, &right_keys, desc, f64::MAX, true);
+    let base_join = BasePhysicalJoin {
+        join_type: p.join_type,
+        left_conditions: p.left_conditions.clone(),
+        right_conditions: p.right_conditions.clone(),
+        default_values: p.default_values.clone(),
+        left_join_keys: left_keys,
+        right_join_keys: right_keys,
+        is_null_eq: new_null_eq,
+        other_conditions,
+        ..Default::default()
+    };
+    let mut enforced_physical_merge_join = PhysicalMergeJoin {
+        base_join,
+        desc,
+        ..Default::default()
+    }
+    .init(
+        ctx,
+        Some(stats_info.scale_by_expect_cnt(prop.expected_cnt)),
+        p.query_block_offset(),
+    );
+    enforced_physical_merge_join.set_schema(schema.clone_schema());
+    enforced_physical_merge_join
+        .base_physical_mut()
+        .set_children_req_props(vec![Some(Arc::new(l_prop)), Some(Arc::new(r_prop))]);
+    enforced_physical_merge_join.init_compare_funcs(ctx);
+    vec![Arc::new(enforced_physical_merge_join)]
+}
+
+impl PhysicalMergeJoin {
+    // go: PhysicalMergeJoin.initCompareFuncs L1 [M-CTX]
+    fn init_compare_funcs(&mut self, ctx: &PlanCtx<'_>) {
+        self.compare_funcs = Vec::with_capacity(self.left_join_keys.len());
+        for i in 0..self.left_join_keys.len() {
+            let f = get_cmp_function(
+                &*ctx.expr_ctx,
+                &col_expr(&self.left_join_keys[i]),
+                &col_expr(&self.right_join_keys[i]),
+            );
+            self.compare_funcs.push(f);
+        }
+    }
+}
+
+// go: shouldSkipHashJoin L1 [M-CTX]
+fn should_skip_hash_join(p: &LogicalJoin, ctx: &PlanCtx<'_>) -> bool {
+    (p.prefer_join_type & PreferNoHashJoin) > 0 || ctx.vars.disable_hash_join
+}
+
+/// `getHashJoins`: the hash join candidates and whether a hint forces them. Go's nil `joins`
+/// is an empty `Vec`.
+// go: getHashJoins L1 [M-CTX]
+fn get_hash_joins(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> (Vec<PhysicalPlanRef>, bool) {
+    if !prop.is_sort_item_empty() {
+        // hash join doesn't promise any orders
+        return (Vec::new(), false);
+    }
+
+    let mut force_left_to_build = ((p.prefer_join_type & PreferLeftAsHJBuild) > 0)
+        || ((p.prefer_join_type & PreferRightAsHJProbe) > 0);
+    let mut force_right_to_build = ((p.prefer_join_type & PreferRightAsHJBuild) > 0)
+        || ((p.prefer_join_type & PreferLeftAsHJProbe) > 0);
+    if force_left_to_build && force_right_to_build {
+        ctx.vars.stmt_ctx().set_hint_warning(
+            "Some HASH_JOIN_BUILD and HASH_JOIN_PROBE hints are conflicts, please check the hints",
+        );
+        force_left_to_build = false;
+        force_right_to_build = false;
+    }
+
+    let mut joins: Vec<PhysicalPlanRef> = Vec::with_capacity(2);
+    match p.join_type {
+        JoinType::SemiJoin
+        | JoinType::AntiSemiJoin
+        | JoinType::LeftOuterSemiJoin
+        | JoinType::AntiLeftOuterSemiJoin => {
+            joins.push(Arc::new(get_hash_join(p, ctx, prop, 1, false)));
+            if force_left_to_build || force_right_to_build {
+                // Do not support specifying the build and probe side for semi join.
+                ctx.vars.stmt_ctx().set_hint_warning(&format!(
+                    "We can't use the HASH_JOIN_BUILD or HASH_JOIN_PROBE hint for {}, please check the hint",
+                    p.join_type.string()
+                ));
+                force_left_to_build = false;
+                force_right_to_build = false;
+            }
+        }
+        JoinType::LeftOuterJoin => {
+            if !force_left_to_build {
+                joins.push(Arc::new(get_hash_join(p, ctx, prop, 1, false)));
+            }
+            if !force_right_to_build {
+                joins.push(Arc::new(get_hash_join(p, ctx, prop, 1, true)));
+            }
+        }
+        JoinType::RightOuterJoin => {
+            if !force_left_to_build {
+                joins.push(Arc::new(get_hash_join(p, ctx, prop, 0, true)));
+            }
+            if !force_right_to_build {
+                joins.push(Arc::new(get_hash_join(p, ctx, prop, 0, false)));
+            }
+        }
+        JoinType::InnerJoin => {
+            if force_left_to_build {
+                joins.push(Arc::new(get_hash_join(p, ctx, prop, 0, false)));
+            } else if force_right_to_build {
+                joins.push(Arc::new(get_hash_join(p, ctx, prop, 1, false)));
+            } else {
+                joins.push(Arc::new(get_hash_join(p, ctx, prop, 1, false)));
+                joins.push(Arc::new(get_hash_join(p, ctx, prop, 0, false)));
+            }
+        }
+    }
+
+    let forced =
+        (p.prefer_join_type & PreferHashJoin > 0) || force_left_to_build || force_right_to_build;
+    let should_skip_hash_join = should_skip_hash_join(p, ctx);
+    if !forced && should_skip_hash_join {
+        return (Vec::new(), false);
+    } else if forced && should_skip_hash_join {
+        ctx.vars.stmt_ctx().set_hint_warning(
+            "A conflict between the HASH_JOIN hint and the NO_HASH_JOIN hint, or the tidb_opt_enable_hash_join system variable, the HASH_JOIN hint will take precedence.",
+        );
+    }
+    (joins, forced)
+}
+
+// go: getHashJoin L1 [M-CTX]
+fn get_hash_join(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    inner_idx: usize,
+    use_outer_to_build: bool,
+) -> PhysicalHashJoin {
+    let child_prop = || PhysicalProperty {
+        expected_cnt: f64::MAX,
+        cte_producer_status: prop.cte_producer_status,
+        ..Default::default()
+    };
+    let mut ch_req_props = vec![child_prop(), child_prop()];
+    let stats = stats_of(p);
+    if prop.expected_cnt < stats.row_count {
+        let exp_cnt_scale = prop.expected_cnt / stats.row_count;
+        let outer = ctx.arena.get(p.children()[1 - inner_idx]);
+        ch_req_props[1 - inner_idx].expected_cnt = stats_of(outer).row_count * exp_cnt_scale;
+    }
+    let mut hash_join = new_physical_hash_join(
+        ctx,
+        p,
+        inner_idx as isize,
+        use_outer_to_build,
+        Some(stats.scale_by_expect_cnt(prop.expected_cnt)),
+        ch_req_props
+            .into_iter()
+            .map(|r| Some(Arc::new(r)))
+            .collect(),
+    );
+    hash_join.set_schema(p.schema(&ctx.arena).clone_schema());
+    hash_join
+}
+
+// go: hasForceIndexJoinFamilyHint L1
+fn has_force_index_join_family_hint(p: &LogicalJoin) -> bool {
+    p.prefer_any(&[
+        PreferRightAsINLJInner,
+        PreferRightAsINLHJInner,
+        PreferRightAsINLMJInner,
+        PreferLeftAsINLJInner,
+        PreferLeftAsINLHJInner,
+        PreferLeftAsINLMJInner,
+    ])
+}
+
+/// `tryToGetIndexJoin` returns all available index join plans, and the second returned value
+/// indicates whether this plan is enforced by hints. Index join planning (the index join,
+/// index hash join and index merge join candidates, `index_join_path.go`) is not ported
+/// yet: where the candidates can be proved empty without it
+/// ([`index_join_candidates_provably_empty`]) Go's answer is `(nil, false)` and is returned;
+/// anywhere else this is the boundary.
+// glue: stub of tryToGetIndexJoin, blocked-by:D10.3 (index join planning: the index join, index hash join and index merge join candidates, when they cannot be proved empty)
+fn try_to_get_index_join(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    enable_ratio_prune: bool,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    // Pruning by the scan ratio only removes candidates (getIndexJoinByOuterIdx).
+    let _ = enable_ratio_prune;
+    if index_join_candidates_provably_empty(p, ctx, prop) {
+        return Ok((Vec::new(), false));
+    }
+    Err(blocked(
+        "D10.3",
+        "tryToGetIndexJoin (index join planning: the inner side may use an index or the handle)",
+    ))
+}
+
+/// Whether Go's `tryToGetIndexJoin(p, prop, ...)` provably returns `(nil, false)` without a
+/// warning, read off its code (VSJ-03 spec §4.4):
+///
+/// 1. No index join hint (`INL_JOIN` / `INL_HASH_JOIN` / `INL_MERGE_JOIN` and their `NO_`
+///    forms): those warn even without a candidate (`tryToGetIndexJoin`,
+///    `handleForceIndexJoinHints`).
+/// 2. For each side the join type lets be the outer side (the switch of
+///    `tryToGetIndexJoin`), `getIndexJoinByOuterIdx` returns nil, because
+///    - the required order is not all from the outer child or not all one direction, or
+///    - `extractIndexJoinInnerChildPattern` finds no DataSource (the inner child is not a
+///      chain of Projection / Selection / Aggregation over a DataSource; those three need
+///      `tidb_enable_inl_join_inner_multi_pattern`), or the DataSource prefers TiFlash, or
+///    - neither inner builder can find a path: the int handle is not an inner join key
+///      (`buildIndexJoinInner2TableScan`: `pkMatched`), and no common handle path or index
+///      path has a column among the inner join keys (`indexJoinPathBuild`: `matchedKeyCnt
+///      <= 0` with join keys; a path without columns gives nothing). Without join keys any
+///      common handle or index path with columns may give a candidate (`notKeyEqAndIn`
+///      from the pushed conditions), so it is not proved empty.
+///
+/// Anything else (the pruning by the scan ratio, the range checks of a matching path) is
+/// left to the real port: the answer is then "not proved" and the caller stops at the
+/// boundary.
+// glue: the index join cases this work item proves empty before tryToGetIndexJoin is ported (VSJ-03 spec §4.4)
+fn index_join_candidates_provably_empty(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> bool {
+    if p.prefer_any(&[
+        PreferLeftAsINLJInner,
+        PreferRightAsINLJInner,
+        PreferLeftAsINLHJInner,
+        PreferRightAsINLHJInner,
+        PreferLeftAsINLMJInner,
+        PreferRightAsINLMJInner,
+        PreferNoIndexJoin,
+        PreferNoIndexHashJoin,
+        PreferNoIndexMergeJoin,
+    ]) {
+        return false;
+    }
+    let (support_left_outer, support_right_outer) = match p.join_type {
+        JoinType::SemiJoin
+        | JoinType::AntiSemiJoin
+        | JoinType::LeftOuterSemiJoin
+        | JoinType::AntiLeftOuterSemiJoin
+        | JoinType::LeftOuterJoin => (true, false),
+        JoinType::RightOuterJoin => (false, true),
+        JoinType::InnerJoin => (true, true),
+    };
+    (!support_left_outer || index_join_side_provably_empty(p, ctx, prop, 0))
+        && (!support_right_outer || index_join_side_provably_empty(p, ctx, prop, 1))
+}
+
+/// One outer side of [`index_join_candidates_provably_empty`]: Go's
+/// `getIndexJoinByOuterIdx(p, prop, outerIdx, ...)` returns nil.
+// glue: the index join cases this work item proves empty before tryToGetIndexJoin is ported (VSJ-03 spec §4.4)
+fn index_join_side_provably_empty(
+    p: &LogicalJoin,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    outer_idx: usize,
+) -> bool {
+    let outer_child = ctx.arena.get(p.children()[outer_idx]);
+    let (all, _) = prop.all_same_order();
+    if !prop.all_cols_from_schema(outer_child.schema(&ctx.arena)) || !all {
+        return true;
+    }
+    // extractIndexJoinInnerChildPattern
+    let mut cur = Some(p.children()[1 - outer_idx]);
+    let mut ds: Option<&DataSource> = None;
+    while let Some(id) = cur {
+        let child = ctx.arena.get(id);
+        match child.kind() {
+            LogicalKind::DataSource => {
+                ds = ctx.arena.downcast_ref::<DataSource>(id);
+                break;
+            }
+            LogicalKind::Projection | LogicalKind::Selection | LogicalKind::Aggregation => {
+                if !ctx.vars.enable_inl_join_inner_multi_pattern {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+        cur = if child.children().len() == 1 {
+            Some(child.children()[0])
+        } else {
+            None
+        };
+    }
+    let Some(ds) = ds else {
+        return true;
+    };
+    if ds.prefer_store_type & PreferTiFlash != 0 {
+        return true;
+    }
+    let (left_keys, right_keys, _, _) = p.get_join_keys();
+    let inner_join_keys = if outer_idx == 0 {
+        right_keys
+    } else {
+        left_keys
+    };
+    let is_inner_key = |col: &Column| inner_join_keys.iter().any(|k| k.unique_id == col.unique_id);
+    // buildIndexJoinInner2TableScan over an int handle.
+    if !ds.table_info.is_common_handle
+        && let Some(pk_col) = ds.get_pk_is_handle_col(ctx)
+        && is_inner_key(&pk_col)
+    {
+        return false;
+    }
+    // getBestIndexJoinPathResult over the common handle path (buildIndexJoinInner2TableScan)
+    // and the index paths (buildIndexJoinInner2IndexScan).
+    for path in &ds.possible_access_paths {
+        if path.is_table_path() && !path.is_common_handle_path {
+            continue;
+        }
+        if path.idx_cols.is_empty() {
+            continue;
+        }
+        if inner_join_keys.is_empty() || path.idx_cols.iter().any(|c| is_inner_key(c)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `exhaustPhysicalPlans4LogicalJoin`: the physical join candidates of a logical join for a
+/// required property (the hash joins of both build sides, the merge joins and, through
+/// [`try_to_get_index_join`], the index joins), with the hint and session variable filters.
+/// The `MockOnlyEnableIndexHashJoin` failpoint (Go tests only) is not carried.
+// go: exhaustPhysicalPlans4LogicalJoin L1 [M-IFACE, M-CTX]
+pub fn exhaust_physical_plans4_logical_join(
+    p: &mut LogicalJoin,
+    ctx: &mut PlanCtx<'_>,
+    prop: &PhysicalProperty,
+) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
+    if !is_join_hint_supported_in_mpp_mode(p.prefer_join_type) {
+        if has_mpp_join_hints(p.prefer_join_type) {
+            // If there are MPP hints but has some conflicts join method hints, all the join hints are invalid.
+            ctx.vars.stmt_ctx().set_hint_warning("The MPP join hints are in conflict, and you can only specify join method hints that are currently supported by MPP mode now");
+            p.prefer_join_type = 0;
+        } else {
+            // If there are no MPP hints but has some conflicts join method hints, the MPP mode will be blocked.
+            ctx.vars.raise_warning_when_mpp_enforced("MPP mode may be blocked because you have used hint to specify a join algorithm which is not supported by mpp now.");
+            if prop.is_flash_prop() {
+                return Ok((Vec::new(), false));
+            }
+        }
+    }
+    if prop.mpp_partition_tp == BroadcastType {
+        return Ok((Vec::new(), false));
+    }
+    let mut joins: Vec<PhysicalPlanRef> = Vec::with_capacity(8);
+    let can_push_to_ti_flash = p.can_push_to_cop(ctx, kv::TiFlash);
+    if ctx.vars.is_mpp_allowed() && can_push_to_ti_flash {
+        // The shuffle / broadcast hints and preferMppBCJ choose among tryToGetMppHashJoin's
+        // candidates (MPP joins, `DEF.MPP`).
+        // glue: blocked-by:DEF.MPP (tryToGetMppHashJoin: the MPP hash joins of a join TiFlash can run)
+        return Err(blocked(
+            "DEF.MPP",
+            "tryToGetMppHashJoin (the MPP hash join candidates)",
+        ));
+    } else {
+        let mut has_mpp_hints = false;
+        let mut err_msg = "";
+        if (p.prefer_join_type & PreferShuffleJoin) > 0 {
+            err_msg =
+                "The join can not push down to the MPP side, the shuffle_join() hint is invalid";
+            has_mpp_hints = true;
+        }
+        if (p.prefer_join_type & PreferBCJoin) > 0 {
+            err_msg =
+                "The join can not push down to the MPP side, the broadcast_join() hint is invalid";
+            has_mpp_hints = true;
+        }
+        if has_mpp_hints {
+            ctx.vars.stmt_ctx().set_hint_warning(err_msg);
+        }
+    }
+    if prop.is_flash_prop() {
+        return Ok((joins, true));
+    }
+
+    let (hash_joins, forced) = get_hash_joins(p, ctx, prop);
+    if forced && !hash_joins.is_empty() {
+        return Ok((hash_joins, true));
+    }
+
+    if !p.is_naaj() {
+        // naaj refuse merge join and index join.
+        let stats = Arc::clone(stats_of(p));
+        let left_stats = Arc::clone(stats_of(ctx.arena.get(p.children()[0])));
+        let right_stats = Arc::clone(stats_of(ctx.arena.get(p.children()[1])));
+        let schema = p.schema(&ctx.arena).clone_schema();
+        let merge_joins = get_merge_join(p, ctx, prop, &schema, &stats, &left_stats, &right_stats);
+        if (p.prefer_join_type & PreferMergeJoin) > 0 && !merge_joins.is_empty() {
+            return Ok((merge_joins, true));
+        }
+        joins.extend(merge_joins);
+
+        let enable_ratio_prune = !hash_joins.is_empty() && !has_force_index_join_family_hint(p);
+        let (index_joins, forced) = try_to_get_index_join(p, ctx, prop, enable_ratio_prune)?;
+        if forced {
+            return Ok((index_joins, true));
+        }
+        joins.extend(index_joins);
+    }
+
+    joins.extend(hash_joins);
+
+    if p.prefer_join_type > 0 {
+        // If we reach here, it means we have a hint that doesn't work.
+        // It might be affected by the required property, so we enforce
+        // this property and try the hint again.
+        return Ok((joins, false));
+    }
+    Ok((joins, true))
 }
 
 /// `exhaustPhysicalPlans4LogicalProjection`.

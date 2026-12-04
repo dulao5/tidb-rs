@@ -380,12 +380,12 @@ VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	filterIndexJoinBySessio
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getColsNDVLowerBoundFromHistColl	47	
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getIndexJoinByOuterIdx	46	
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getIndexJoinSideAndMethod	22	
-VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getNewJoinKeysByOffsets	19	
-VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getNewNullEQByOffsets	19	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	getNewJoinKeysByOffsets	19	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	getNewNullEQByOffsets	19	
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	getProbeFullScanRowsForIndexJoinPrune	7	
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	handleFilterIndexJoinHints	19	
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	handleForceIndexJoinHints	52	
-VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	hasForceIndexJoinFamilyHint	6	
+VSJ-03	D10.3	pkg/planner/core/exhaust_physical_plans.go	hasForceIndexJoinFamilyHint	6	
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	hasPseudoStatsForIndexJoinPrune	4	
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	shouldPruneIndexJoinByScanRatio	25	
 VSJ-05a	D10.3	pkg/planner/core/exhaust_physical_plans.go	tryToGetIndexJoin	41	

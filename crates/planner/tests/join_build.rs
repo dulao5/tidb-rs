@@ -30,7 +30,6 @@ use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::logicalop::{JoinType, LogicalJoin, LogicalSelection};
 use tidb_planner::optimize::optimize_ast_node;
 use tidb_planner::planctx::SessionPlanCtx;
-use tidb_planner::property::PhysicalProperty;
 use tidb_planner::util::optimizetrace::default_logical_optimize_option;
 use tidb_planner::{LogicalKind, PlanCtx, PlanId, with_detached};
 use tidb_privilege::{
@@ -680,11 +679,8 @@ fn join_trait_methods_are_explicit() {
                     .map(|_| ())
             });
             assert_eq!(block(o2i).as_deref(), Some("D09.8"));
-            let exhaust = with_detached(ctx, id, |n, ctx| {
-                n.exhaust_physical_plans(ctx, id, &PhysicalProperty::default())
-                    .map(|_| ())
-            });
-            assert_eq!(block(exhaust).as_deref(), Some("D10.3"));
+            // exhaustPhysicalPlans is ported by the physical join (VSJ-03, D10.3); its
+            // candidates are pinned by the physops `exhaust_join` vectors.
             let explain = ctx.arena.get(id).explain_info(ctx).map(|_| ());
             assert_eq!(block(explain).as_deref(), Some("D10.9"));
             let fd = join_of(ctx, id).extract_fd();

@@ -3,10 +3,11 @@
 //! The cost model v2 of the ported operators (D10.5;
 //! `specs/D10.5-cost-model/spec.md`): `getPlanCost`, `GetPlanCostVer2` of Selection,
 //! Projection, TableScan, IndexScan, TableReader, IndexReader, IndexLookUpReader, Sort, TopN,
-//! PhysicalStreamAgg, PhysicalHashAgg, and the point get, the formula helpers and
-//! the factor table. The other operators (joins, MPP, CTE, the batch point get) are not ported
-//! yet: their nodes cannot exist, so the arms of the type switches below that name them are
-//! left out (each place says which).
+//! PhysicalStreamAgg, PhysicalHashAgg, PhysicalMergeJoin, PhysicalHashJoin (VS-Join work item
+//! VSJ-03) and the point get, the formula helpers and the factor table. The other operators
+//! (index joins, MPP, CTE, the batch point get) are not ported yet: their nodes cannot exist,
+//! so the arms of the type switches below that name them are left out (each place says
+//! which).
 //!
 //! - The context of `p.SCtx()` is a parameter (`M-CTX`).
 //! - The memo (`PlanCostInit` / `PlanCostVer2`) is the embedded `BasePhysicalPlan`'s, written
@@ -35,6 +36,7 @@ use tidb_base::gostd::math;
 use tidb_base::kv::{self, StoreType};
 use tidb_base::mysql::has_unsigned_flag;
 use tidb_expression::aggregation::AggFuncDesc;
+use tidb_expression::column::column2_exprs;
 use tidb_expression::{Expr, ExprRef};
 use tidb_model::{TableInfo, TempTableNone};
 use tidb_sessionctx::ranger::types::has_full_range;
@@ -42,9 +44,9 @@ use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
-    PhysicalHashAgg, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN,
+    PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexLookUpReader, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::plan_cost_ver1::{get_cardinality, get_tbl_stats, has_cost_flag, modelVer2};
 use crate::core::point_get_plan::PointGetPlan;
@@ -637,6 +639,163 @@ impl PhysicalHashAgg {
         ]);
         // Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
         plan_cost = mul_cost_ver2(&plan_cost, ctx.vars.hash_agg_cost_factor);
+        set_cost(base, plan_cost)
+    }
+}
+
+impl PhysicalMergeJoin {
+    /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
+    /// plan-cost = left-child-cost + right-child-cost + filter-cost + group-cost
+    // go: PhysicalMergeJoin.GetPlanCostVer2 L1 [M-CTX, M-LOCK]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        let base = &self.base_join.sp.base;
+        if let Some(c) = cached_cost(base, option) {
+            return Ok(c);
+        }
+
+        let left_rows = math::max(
+            MinNumRows,
+            get_cardinality(ctx, self.children()[0].as_ref(), option.cost_flag),
+        );
+        let right_rows = math::max(
+            MinNumRows,
+            get_cardinality(ctx, self.children()[1].as_ref(), option.cost_flag),
+        );
+        let cpu_factor = get_task_cpu_factor_ver2(self, task_type);
+
+        let filter_cost = sum_cost_ver2(&[
+            filter_cost_ver2(option, left_rows, &self.left_conditions, cpu_factor),
+            filter_cost_ver2(option, right_rows, &self.right_conditions, cpu_factor),
+            filter_cost_ver2(
+                option,
+                left_rows + right_rows,
+                &self.other_conditions,
+                cpu_factor,
+            ),
+        ]); // OtherConditions are applied to both sides
+        let group_cost = sum_cost_ver2(&[
+            group_cost_ver2(
+                option,
+                left_rows,
+                &column2_exprs(&self.left_join_keys),
+                cpu_factor,
+            ),
+            group_cost_ver2(
+                option,
+                right_rows,
+                &column2_exprs(&self.right_join_keys),
+                cpu_factor,
+            ),
+        ]);
+
+        let left_child_cost = self.children()[0].get_plan_cost_ver2(ctx, task_type, option)?;
+        let right_child_cost = self.children()[1].get_plan_cost_ver2(ctx, task_type, option)?;
+
+        let mut plan_cost =
+            sum_cost_ver2(&[left_child_cost, right_child_cost, filter_cost, group_cost]);
+        // Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
+        plan_cost = mul_cost_ver2(&plan_cost, ctx.vars.merge_join_cost_factor);
+        set_cost(base, plan_cost)
+    }
+}
+
+impl PhysicalHashJoin {
+    /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
+    /// plan-cost = build-child-cost + probe-child-cost +
+    /// build-hash-cost + build-filter-cost +
+    /// (probe-filter-cost + probe-hash-cost) / concurrency
+    // go: PhysicalHashJoin.GetPlanCostVer2 L1 [M-CTX, M-LOCK]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        let base = &self.base_join.sp.base;
+        if let Some(c) = cached_cost(base, option) {
+            return Ok(c);
+        }
+
+        let (mut build, mut probe) = (self.children()[0].as_ref(), self.children()[1].as_ref());
+        let (mut build_filters, mut probe_filters) =
+            (&self.left_conditions, &self.right_conditions);
+        let (build_keys, probe_keys) = (&self.left_join_keys, &self.right_join_keys);
+        if (self.inner_child_idx == 1 && !self.use_outer_to_build)
+            || (self.inner_child_idx == 0 && self.use_outer_to_build)
+        {
+            (build, probe) = (probe, build);
+            (build_filters, probe_filters) = (probe_filters, build_filters);
+        }
+        let build_rows = math::max(MinNumRows, get_cardinality(ctx, build, option.cost_flag));
+        let probe_rows = get_cardinality(ctx, probe, option.cost_flag);
+        let build_row_size = math::max(
+            MinRowSize,
+            get_avg_row_size(stats_of(build), &build.schema().columns),
+        );
+        let tidb_concurrency = self.concurrency as f64;
+        let mpp_concurrency = 3.0; // TODO: remove this empirical value
+        let cpu_factor = get_task_cpu_factor_ver2(self, task_type);
+        let mem_factor = get_task_mem_factor_ver2(self, task_type);
+
+        let build_filter_cost = filter_cost_ver2(option, build_rows, build_filters, cpu_factor);
+        let build_hash_cost = hash_build_cost_ver2(
+            option,
+            build_rows,
+            build_row_size,
+            build_keys.len() as f64,
+            cpu_factor,
+            mem_factor,
+        );
+
+        let probe_filter_cost = filter_cost_ver2(option, probe_rows, probe_filters, cpu_factor);
+        let probe_hash_cost =
+            hash_probe_cost_ver2(option, probe_rows, probe_keys.len() as f64, cpu_factor);
+
+        let build_child_cost = build.get_plan_cost_ver2(ctx, task_type, option)?;
+        let probe_child_cost = probe.get_plan_cost_ver2(ctx, task_type, option)?;
+
+        let mut plan_cost = if task_type == MppTaskType {
+            // BCast or Shuffle Join, use mppConcurrency
+            sum_cost_ver2(&[
+                build_child_cost,
+                probe_child_cost,
+                div_cost_ver2(
+                    &sum_cost_ver2(&[
+                        build_hash_cost,
+                        build_filter_cost,
+                        probe_hash_cost,
+                        probe_filter_cost,
+                    ]),
+                    mpp_concurrency,
+                ),
+            ])
+        } else {
+            // TiDB HashJoin
+            let start_cost = new_cost_ver2(
+                Some(option),
+                cpu_factor,
+                10.0 * 3.0 * cpu_factor.value, // 10rows * 3func * cpuFactor
+                || sprintf_s("cpu(10*3*%v)", &[factor_arg(cpu_factor)]),
+            );
+            sum_cost_ver2(&[
+                start_cost,
+                build_child_cost,
+                probe_child_cost,
+                build_hash_cost,
+                build_filter_cost,
+                div_cost_ver2(
+                    &sum_cost_ver2(&[probe_filter_cost, probe_hash_cost]),
+                    tidb_concurrency,
+                ),
+            ])
+        };
+        // Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
+        plan_cost = mul_cost_ver2(&plan_cost, ctx.vars.hash_join_cost_factor);
         set_cost(base, plan_cost)
     }
 }

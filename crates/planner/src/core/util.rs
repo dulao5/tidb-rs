@@ -13,13 +13,13 @@
 //!   connection ID instead of the session (`M-CTX`).
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
 use tidb_base::mysql::{SQLMode, TypeEnum, TypeString, TypeVarString, TypeVarchar};
 use tidb_codec::encode_key;
-use tidb_expression::{Schema, new_schema};
+use tidb_expression::{Schema, merge_schema, new_schema};
 use tidb_infoschema::table::column::cast_value_with_stmt_ctx;
 use tidb_kv::error::ErrNotExist;
 use tidb_model::{IndexInfo, TableInfo};
@@ -32,9 +32,12 @@ use tidb_types::enum_type::parse_enum_name;
 use tidb_types::errors as terr;
 use tidb_types::field_name::NameSlice;
 
+use crate::base::PhysicalPlan;
 use crate::baseimpl::Plan;
 use crate::core::expression_rewriter::ByAddr;
+use crate::logicalop::JoinType;
 use crate::physicalop::{BasePhysicalPlan, PhysicalPlanRef};
+use crate::util::null_misc::reset_not_null_flag;
 use tidb_parser::ast::{AggregateFuncExpr, Expr as AstExpr, WindowFuncExpr};
 
 /// AggregateFuncExtractor visits Expr tree.
@@ -256,6 +259,32 @@ impl BaseSchemaProducer {
 // glue: stub of GetStatsInfo, blocked-by:D10.9 (CollectPlanStatsVersion, the DML plans)
 pub fn get_stats_info() -> Result<(), Error> {
     Err(blocked("D10.9", "GetStatsInfo (CollectPlanStatsVersion)"))
+}
+
+/// BuildPhysicalJoinSchema builds the schema of PhysicalJoin from it's children's schema.
+// go: BuildPhysicalJoinSchema L1 [M-FT]
+pub fn build_physical_join_schema(join_type: JoinType, join: &dyn PhysicalPlan) -> Schema {
+    let left_schema = join.children()[0].schema();
+    match join_type {
+        JoinType::SemiJoin | JoinType::AntiSemiJoin => {
+            return left_schema.clone_schema();
+        }
+        JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => {
+            let mut new_schema = left_schema.clone_schema();
+            new_schema.append([Arc::clone(&join.schema().columns[join.schema().len() - 1])]);
+            return new_schema;
+        }
+        _ => {}
+    }
+    let mut new_schema = merge_schema(Some(left_schema), Some(join.children()[1].schema()))
+        .expect("both schemas are given");
+    if join_type == JoinType::LeftOuterJoin {
+        let n = new_schema.len();
+        reset_not_null_flag(&mut new_schema, left_schema.len(), n);
+    } else if join_type == JoinType::RightOuterJoin {
+        reset_not_null_flag(&mut new_schema, 0, left_schema.len());
+    }
+    new_schema
 }
 
 /// extractStringFromStringSet helps extract string info from set.StringSet.

@@ -289,7 +289,7 @@ fn enumerate_physical_plans4_task<P: LogicalPlan + ?Sized>(
         // Optimize by shuffle executor to running in parallel manner.
         if !matches!(cur_task, Task::Mpp(_)) && prop.is_sort_item_empty() {
             // Currently, we do not regard shuffled plan as a new plan.
-            cur_task = crate::core::plan::optimize_by_shuffle(cur_task, ctx);
+            cur_task = crate::core::plan::optimize_by_shuffle(cur_task, ctx)?;
         }
 
         cnt_plan += cur_cnt_plan;

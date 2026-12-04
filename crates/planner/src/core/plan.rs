@@ -17,7 +17,8 @@ use tidb_base::blocked::blocked;
 use tidb_execdetails::execdetails::RuntimeStatsColl;
 use tidb_expression::Expr;
 
-use crate::core::physical_plans::PhysicalSort;
+use crate::base::{PhysicalKind, PhysicalPlan};
+use crate::core::physical_plans::{PhysicalMergeJoin, PhysicalSort};
 use crate::core::task::attach2_task;
 use crate::core::task_base::Task;
 use crate::physicalop::PhysicalPlanRef;
@@ -130,11 +131,49 @@ pub fn get_actual_probe_cnt_from_probe_parents(
 
 /// `optimizeByShuffle` inserts a `PhysicalShuffle` to optimize performance by running in a
 /// parallel manner. Only `PhysicalWindow`, `PhysicalMergeJoin` and `PhysicalStreamAgg` get a
-/// shuffle; none of them is ported (windows D09.4, joins D09.3, aggregation D09.4), so the
-/// task is returned as is.
-// go: optimizeByShuffle L2 (the window / merge join / stream aggregation arms come with those operators)
-pub fn optimize_by_shuffle(tsk: Task, ctx: &PlanCtx<'_>) -> Task {
-    let _ = ctx;
-    // switch p := tsk.Plan().(type): no ported operator gets a shuffle.
-    tsk
+/// shuffle. The merge join arm is ported (its shuffle branch is blocked, see
+/// [`optimize_by_shuffle4_merge_join`]); the window (D09.4) and stream aggregation arms are
+/// not, so those tasks are returned as is.
+// go: optimizeByShuffle L2 (the window / stream aggregation arms come with those operators)
+pub fn optimize_by_shuffle(tsk: Task, ctx: &PlanCtx<'_>) -> Result<Task, Error> {
+    let Some(p) = tsk.plan() else {
+        return Ok(tsk);
+    };
+
+    if let Some(p) = p.as_any().downcast_ref::<PhysicalMergeJoin>() {
+        optimize_by_shuffle4_merge_join(p, ctx)?;
+    }
+    Ok(tsk)
+}
+
+/// `optimizeByShuffle4MergeJoin`: the `PhysicalShuffle` running a merge join over sorted
+/// children in parallel, or none.
+///
+/// `PhysicalShuffle` (D09.0) is not ported, so `Ok(())` stands for Go's nil and the branch
+/// that would build a shuffle is a blocked stub. It is reached only with
+/// `tidb_merge_join_concurrency` > 1 and both children a `PhysicalSort`.
+// go: optimizeByShuffle4MergeJoin L1 [M-CTX]
+pub fn optimize_by_shuffle4_merge_join(
+    pp: &PhysicalMergeJoin,
+    ctx: &PlanCtx<'_>,
+) -> Result<(), Error> {
+    let concurrency = ctx.vars.merge_join_concurrency();
+    if concurrency <= 1 {
+        return Ok(());
+    }
+
+    let children = pp.children();
+    for child in children {
+        if child.kind() != PhysicalKind::Sort {
+            // Multi-thread executing on SORTED data source is not effective enough by current implementation.
+            // TODO: Implement a better one.
+            return Ok(());
+        }
+    }
+
+    // glue: blocked-by:D09.0 (the PhysicalShuffle over the merge join: PhysicalShuffle and its Init are not ported)
+    Err(blocked(
+        "D09.0",
+        "optimizeByShuffle4MergeJoin: PhysicalShuffle (tidb_merge_join_concurrency > 1) is not ported",
+    ))
 }

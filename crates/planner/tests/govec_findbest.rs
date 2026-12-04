@@ -34,9 +34,9 @@ use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
-    PhysicalHashAgg, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN,
+    BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -46,7 +46,10 @@ use tidb_planner::core::preprocess::{
 };
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::core::rule::logical_rules::{
-    FlagCollectPredicateColumnsPoint, FlagSyncWaitStatsLoadPoint,
+    FlagCollectPredicateColumnsPoint, FlagConstantPropagation, FlagConvertOuterToInnerJoin,
+    FlagDecorrelate, FlagEliminateOuterJoin, FlagPredicatePushDown, FlagPredicateSimplification,
+    FlagPruneColumns, FlagPruneColumnsAgain, FlagPushDownAgg, FlagPushDownTopN,
+    FlagSemiJoinRewrite, FlagSyncWaitStatsLoadPoint,
 };
 use tidb_planner::core::rule::rule_prune_indexes::prune_indexes_by_where_and_order;
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
@@ -464,6 +467,19 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
             o.insert("gby".into(), es_out(ctx, &x.group_by_items));
             o.insert("isFinal".into(), json!(x.is_final_agg()));
         }
+        PhysicalKind::HashJoin => {
+            let x = any.downcast_ref::<PhysicalHashJoin>().unwrap();
+            join_out(ctx, &mut o, &x.base_join);
+            o.insert("eq".into(), es_out(ctx, &x.equal_conditions));
+            o.insert("naEq".into(), es_out(ctx, &x.na_equal_conditions));
+            o.insert("outerBuild".into(), json!(x.use_outer_to_build));
+            o.insert("conc".into(), json!(x.concurrency));
+        }
+        PhysicalKind::MergeJoin => {
+            let x = any.downcast_ref::<PhysicalMergeJoin>().unwrap();
+            join_out(ctx, &mut o, &x.base_join);
+            o.insert("desc".into(), json!(x.desc));
+        }
         _ => {
             o.insert("other".into(), json!(true));
         }
@@ -471,6 +487,41 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
     let children: Vec<Value> = p.children().iter().map(|c| dump(ctx, &**c)).collect();
     o.insert("children".into(), Value::Array(children));
     Value::Object(o)
+}
+
+/// Go's fbJoinDump: the fields of a physical join (VSJ-03).
+fn join_out(ctx: &PlanCtx<'_>, o: &mut serde_json::Map<String, Value>, b: &BasePhysicalJoin) {
+    o.insert("joinType".into(), json!(b.join_type.string()));
+    o.insert("inner".into(), json!(b.inner_child_idx));
+    o.insert("lConds".into(), es_out(ctx, &b.left_conditions));
+    o.insert("rConds".into(), es_out(ctx, &b.right_conditions));
+    o.insert("oConds".into(), es_out(ctx, &b.other_conditions));
+    o.insert("lKeys".into(), cols_out(ctx, &b.left_join_keys));
+    o.insert("rKeys".into(), cols_out(ctx, &b.right_join_keys));
+    o.insert("nullEQ".into(), json!(b.is_null_eq));
+}
+
+/// Go's fbJoinMaskedRules: the logical rules a `join_rules` record does not run (their
+/// LogicalJoin arms are not ported yet).
+const JOIN_MASKED_RULES: u64 = FlagPruneColumns
+    | FlagPruneColumnsAgain
+    | FlagPredicatePushDown
+    | FlagConstantPropagation
+    | FlagConvertOuterToInnerJoin
+    | FlagEliminateOuterJoin
+    | FlagPushDownTopN
+    | FlagPushDownAgg
+    | FlagPredicateSimplification
+    | FlagSemiJoinRewrite
+    | FlagDecorrelate;
+
+/// Go's fbJoinRun.
+fn join_run(run: u64, opts: &Value) -> u64 {
+    if opts["join_rules"].as_bool() == Some(true) {
+        run & !JOIN_MASKED_RULES
+    } else {
+        run
+    }
 }
 
 fn err_out(e: &Error) -> Value {
@@ -611,7 +662,10 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
         args[1].as_str().unwrap(),
         &args[2],
         &mut |ctx, flag, p| {
-            let run = flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
+            let run = join_run(
+                flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint),
+                &args[2],
+            );
             let (plan, _) = do_optimize_plan(ctx, run, p)?;
             Ok(json!({ "plan": dump(ctx, &*plan) }))
         },
