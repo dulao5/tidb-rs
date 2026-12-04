@@ -1,6 +1,6 @@
 # Which rulings of docs/testing/rulings.toml change a scalar function signature that is pushed
 # down to TiKV, and why that is safe (#476). Checked by
-# crates/query-smoke/tests/copr_eval_oracle.rs::go_bug_fixed_rulings_stay_off_pushdown_or_match_tikv.
+# crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs::go_bug_fixed_rulings_stay_off_pushdown_or_match_tikv.
 #
 # TiKV evaluates a pushed signature with its own code, which follows Go, not tidb-rs. A ruling
 # that changes how tidb-rs evaluates a signature that still goes to TiKV can therefore give
@@ -11,7 +11,7 @@
 # Columns (tab-separated):
 #   ruling          the ruling id (R<n>)
 #   sigs            Go ScalarFuncSig names (comma-separated, as in
-#                   crates/query-smoke/tests/data/tikv_pushable_sigs.tsv), or - when the ruling
+#                   crates/expr-pushdown-oracle/tests/data/tikv_pushable_sigs.tsv), or - when the ruling
 #                   changes no scalar function evaluation
 #   justification   none          (sigs = -) nothing to check; the note says why
 #                   tikv-oracle   the coprocessor evaluation oracle covers every listed

@@ -6,6 +6,8 @@
 #   - layered crate 不能依赖 legacy crate；
 #   - third_party crate 只能被 `users` 中列出的 crate 依赖；
 #   - legacy crate 不受方向约束（可以依赖 layered crate，以便逐步换上移植代码）。
+#   - test_only crate 只能有 dev-dependencies，可以依赖任意 rank 的 layered crate（不能依赖
+#     legacy crate，third_party crate 同样按 users 检查）；任何 crate 都不能依赖 test_only crate。
 #
 # 规划中的 crate（planned = true）还没有建立，只用来固定位置；建立时去掉 planned。
 # blocks 是 tracker data/blocks.tsv 中的功能块 ID，每个块恰好属于一个 crate。
@@ -203,6 +205,15 @@ crates = [
   "poc-executor", "poc-session", "poc-domain", "tidb-query-smoke", "tidb-ab",
 ]
 
+# ---------------------------------------------------------------- test_only
+# 只放测试的 crate（库为空，全部依赖都是 dev-dependencies），不属于任何层，也不拥有块。
+# 它们可以依赖任意 rank 的 layered crate；任何 crate（layered、legacy、test_only）都不能依赖它们，
+# 所以测试专用的依赖（例如 vendored TiKV 求值器）进不了生产构建。
+[test_only]
+crates = [
+  "tidb-expr-pushdown-oracle",   # 协处理器求值对照（tidb-expr-pushdown 的下推结果 vs TiKV 求值器）
+]
+
 # ---------------------------------------------------------------- third_party（ADR 0007）
 # third_party/ 下的包（vendored TiKV crate 及其 shim）按路径识别，不在此登记。
 # 它们只复用字节格式；layered crate 要使用，必须在这里列出，并在 PR 中说明理由。
@@ -213,3 +224,9 @@ tidb-codec = ["codec", "tidb_query_datatype"]
 # tablecodec / rowcodec: dev-dependencies only, the TiKV oracle of crates/tablecodec/tests/tikv_oracle.rs
 # (D01.11 spec §2). collections: TiKV's FxHashSet in cut_row's signature.
 tidb-tablecodec = ["codec", "tidb_query_datatype", "collections"]
+# tidb_query_expr / tidb_query_datatype: the coprocessor evaluation oracle of
+# crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs (local evaluation vs TiKV's evaluator for
+# push-down expressions; ADR 0007 point 3, test-only exception, owner decision 2026-11-28). The
+# crate is in [test_only], so these are dev-dependencies by construction and no other crate can
+# depend on it; scripts/check_test_only_deps.py also keeps tidb_query_expr out of production.
+tidb-expr-pushdown-oracle = ["tidb_query_expr", "tidb_query_datatype"]

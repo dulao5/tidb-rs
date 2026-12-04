@@ -2,8 +2,8 @@
 """Test-only dependency check (ADR 0007 point 3, test-only exception; owner decision 2026-11-28).
 
 The vendored TiKV evaluator `tidb_query_expr` is kept only for the coprocessor evaluation
-oracle (crates/query-smoke/tests/copr_eval_oracle.rs). It must never reach the production
-build. This check reads `cargo metadata` and fails when any first-party workspace crate (one
+oracle (crates/expr-pushdown-oracle/tests/copr_eval_oracle.rs), which lives in a test-only crate,
+`tidb-expr-pushdown-oracle`. Neither must ever reach the production build. This check reads `cargo metadata` and fails when any first-party workspace crate (one
 not under third_party/) reaches a test-only crate through normal or build dependencies,
 directly or through other workspace crates (for example a vendored crate that depends on it
 normally). Dev-dependencies are allowed: they are not part of what a crate ships.
@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 # Crates that may only be used as dev-dependencies by first-party code.
-TEST_ONLY = ["tidb_query_expr"]
+TEST_ONLY = ["tidb_query_expr", "tidb-expr-pushdown-oracle"]
 
 
 def load_metadata():

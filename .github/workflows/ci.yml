@@ -250,7 +250,7 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: test
-        run: cargo test --locked -p tidb-query-smoke --test copr_eval_oracle
+        run: cargo test --locked -p tidb-expr-pushdown-oracle --test copr_eval_oracle
 
   # One translation per Go symbol (#264): no Go function, std/module function or Go type gets
   # a second Rust translation (scripts/check_one_translation.py; known duplicates are listed
