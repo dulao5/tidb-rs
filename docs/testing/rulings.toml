@@ -759,3 +759,17 @@ rationale = "Owner decision 2026-12-05 (VS-Join plan §9.1 decision 2, option A)
 approver = "zhigang-du"
 approved = "2026-12-05"
 reopen = "VS-Spill ports the row container spill and the hash join v1 build side spill action (divergence disappears: remove this ruling), or owner overrides plan §9.1 decision 2."
+
+[[ruling]]
+id = "R52"
+name = "derive-topn-window-without-frame-not-topn"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/planner/tests/govec_logicalrules.rs::r52_window_without_frame_is_not_a_top_n"
+source = "Constitution Article 9.3 (maintainer confirmation 2026-12-05 on #725); #731"
+evidence = "Reproduced on the Go TiDB v8.5.8 planner (govec logicalrules harness, tidb-rs #731): with tidb_opt_derive_topn=ON and tidb_enable_pipelined_window_function=OFF, SELECT * FROM (SELECT a, b, row_number() OVER (ORDER BY a) AS rn FROM t) s WHERE rn < 3 panics with a nil pointer dereference in windowIsTopN (pkg/planner/core/rule_derive_topn_from_window.go:103 reads child.Frame.Type). PlanBuilder.handleDefaultFrame (pkg/planner/core/logical_plan_builder.go:7410-7428) drops the frame of row_number() and adds the default ROWS CURRENT ROW frame only when the pipelined window function is on (:7421), so the frame is nil. clientConn.Run (pkg/server/conn.go:1073) recovers the panic, sends it to the client as an error and closes the connection. With either variable at its default the query plans normally; MySQL 8.0 returns the rows. tidb-rs treats a window without a frame as not a TopN (the plan Go builds with tidb_opt_derive_topn=OFF) and returns the rows; the derived TopN changes no rows in any case."
+rationale = "Constitution Article 9.3: a reproducible Go v8.5.8 planner panic where another Go path (tidb_opt_derive_topn=OFF, or the pipelined window function on) gives the correct result; copying Go would fail the statement and drop the connection. Option (a) on #725: not a TopN, rather than deriving a TopN that Go never derives on this path."
+approver = "zhigang-du"
+approved = "2026-12-03"
+reopen = "Upstream checks Frame for nil in windowIsTopN (divergence disappears), or owner overrides this Article 9.3 ruling."

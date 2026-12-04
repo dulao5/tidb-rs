@@ -962,7 +962,7 @@ impl LogicalPlan for LogicalJoin {
     }
 
     /// PushDownTopN implements the base.LogicalPlan.<5th> interface.
-    // glue: stub of LogicalJoin.PushDownTopN, blocked-by:D09.11 (TopN push down through a join, with the join builder's part B)
+    // glue: stub of LogicalJoin.PushDownTopN, blocked-by:D09.3 (TopN push down through a join, with the join builder's part B)
     fn push_down_top_n(
         &mut self,
         _ctx: &mut PlanCtx<'_>,
@@ -971,7 +971,7 @@ impl LogicalPlan for LogicalJoin {
         _opt: &LogicalOptimizeOp,
     ) -> Result<PlanId, Error> {
         Err(blocked(
-            "D09.11",
+            "D09.3",
             "LogicalJoin.PushDownTopN (comes with the join builder's part B)",
         ))
     }
