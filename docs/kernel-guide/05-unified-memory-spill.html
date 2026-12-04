@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>05 统一内存与落盘机制 — tidb-rs 内核通俗图解手册</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <span>tidb-rs 内核通俗图解手册</span>
+        <span class="brand-badge">第 05 章</span>
+      </a>
+      <nav class="nav-pills">
+        <a class="nav-pill" href="index.html">00 总导读</a>
+        <a class="nav-pill" href="01-execution-model.html">01 执行与线程</a>
+        <a class="nav-pill" href="02-memory-allocation.html">02 生命周期分配</a>
+        <a class="nav-pill" href="03-simd-and-layout.html">03 SIMD与列布局</a>
+        <a class="nav-pill" href="04-jit-compilation.html">04 JIT编译亲和</a>
+        <a class="nav-pill active" href="05-unified-memory-spill.html">05 统一内存与落盘</a>
+        <a class="nav-pill" href="06-numa-scalability.html">06 NUMA多核扩展</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div class="hero-eyebrow">对应总览表第 5 行 · 统一内存与落盘（Unified Memory &amp; Spill-to-Disk）</div>
+      <h1>为什么明明机器还有空闲内存，大查询却被冤枉杀掉或慢成蜗牛？</h1>
+      <p>
+        本章从零讲清：操作系统虚拟内存与 <strong>OS Page Cache（内核页缓存）双重缓存陷阱</strong>、什么是 <code>O_DIRECT</code> 与 Linux <code>io_uring</code>、为什么链式散装哈希表和“序列化落盘”烧干了 CPU，以及如何通过近期的 <strong><code>B2</code> 落盘流解耦 + <code>I2</code> <code>HashAgg</code> 换芯试点</strong> 走向 <code>VISION L71</code> 的全局统一内存池（<code>S2</code>）。
+      </p>
+    </section>
+
+    <!-- 0. 生活类比 -->
+    <section class="section">
+      <span class="section-tag tag-analogy">0. 先用生活常识秒懂</span>
+      <h2>“部门私设小金库 + 拆家具搬仓库” vs “全行统一资金池 + 集装箱整箱吊装”</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h4>❌ 传统孤岛内存 + 拆散重装落盘（Go / tidb-rs 现状）</h4>
+          <p>
+            1. <strong>部门小金库互不相让</strong>：计划缓存部圈走 2GB 预算睡大觉，统计缓存部圈走 2GB；结果隔壁聚合计算部只差 100MB 内存周转，缓存部一分钱不肯借，聚合部要么当场破产被强杀（报 <code>8176 OOM</code>），要么被迫去租城外慢速仓库（写磁盘）！<br/>
+            2. <strong>拆散家具搬仓库（序列化落盘）</strong>：内存里的桌子椅子摆得好好的，要搬去磁盘仓库时，工人居然<strong>把每把椅子拆成木板逐根打包编号（重编码字节流）</strong>，拉到仓库门口还要先堆在物业大厅（操作系统内核缓存，挤占大楼办公面积！）再慢慢搬进库房！
+          </p>
+        </div>
+        <div class="card">
+          <h4>✅ 现代全局内存仲裁 + 同构集装箱直装（Velox / Umbra）</h4>
+          <p>
+            1. <strong>央行行长统一调配（<code>MemoryArbitrator</code>）</strong>：全大楼所有缓存和计算都向同一个标准集装箱池（<code>PagePool</code>）领 64KB/2MB 标准箱。计算部急用钱时，行长先下令：“缓存部把闲置箱子吐出来！”实在不够，才让占箱子最多的大查询去存仓库。<br/>
+            2. <strong>集装箱免拆直吊（同构页 + <code>O_DIRECT</code> / <code>io_uring</code>）</strong>：数据在内存里本来就整整齐齐装在 64KB 标准集装箱里！存盘时<strong>一根螺丝都不用拆（零序列化）</strong>，用 <code>LZ4</code> 一秒压扁，吊车绕过物业大厅直接异步甩进 SSD 货场！
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1. OS 与数据结构底层补课 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">1. 硬核底座补课（OS 页缓存陷阱 · O_DIRECT · io_uring · 开放寻址扁平表）</span>
+      <h2>补齐这 4 个操作系统与内存布局常识</h2>
+
+      <h3>常识 ①：什么是 OS Page Cache（操作系统页缓存）的“双重缓存自杀陷阱”？</h3>
+      <p>
+        当你用普通文件接口 <code>std::fs::File::write()</code> 往磁盘写 1GB 临时落盘数据时，<strong>操作系统并不会直接写进 SSD 硬盘！</strong> Linux 内核会先从物理内存里划出 1GB 当作“内核页缓存（Page Cache）”，把你的数据拷贝进去就骗你说“写完了”，等后台慢慢刷盘。
+      </p>
+      <p>
+        <strong>这对数据库为什么是灾难？</strong> 数据库之所以要落盘，本来就是因为<strong>机器内存快满了（比如 64GB 用了 60GB）</strong>！结果你为了省出 4GB 数据库内存往磁盘写 4GB 文件，Linux 内核反手就在同一台机器上吃掉 4GB 物理内存做 Page Cache——<strong>内存一分钱没省下来，直接触发 Linux 内核 OOM Killer 把整个数据库进程一枪毙命！</strong>
+      </p>
+
+      <h3>常识 ②：什么是 <code>O_DIRECT</code> 与 Linux <code>io_uring</code>？</h3>
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 250" xmlns="http://www.w3.org/2000/svg">
+          <!-- Left: Double Buffering Trap -->
+          <rect x="15" y="15" width="455" height="220" rx="12" fill="#fff1f2" stroke="#fda4af" stroke-width="2"/>
+          <text x="32" y="42" fill="#9f1239" font-size="14.5" font-weight="bold">❌ 普通文件 write() 落盘：双重缓存自杀陷阱</text>
+          <rect x="35" y="60" width="185" height="62" rx="6" fill="#ffe4e6" stroke="#f43f5e"/>
+          <text x="46" y="84" fill="#881337" font-size="12" font-weight="bold">tidb-rs 用户态内存 (4GB)</text>
+          <text x="46" y="105" fill="#9f1239" font-size="11.5">先把列拆散重编码成字节流</text>
+          <text x="228" y="96" fill="#e11d48" font-size="16" font-weight="bold">→</text>
+          <rect x="252" y="60" width="198" height="62" rx="6" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="263" y="84" fill="#881337" font-size="12" font-weight="bold">OS 内核 Page Cache (又占4GB!)</text>
+          <text x="263" y="105" fill="#be123c" font-size="11.5">再吃掉机器 4GB 物理内存！</text>
+          <rect x="35" y="140" width="415" height="75" rx="6" fill="#ffffff" stroke="#f43f5e"/>
+          <text x="48" y="166" fill="#be123c" font-size="12.5" font-weight="bold">💥 后果：4GB + 4GB = 8GB！本来就是因为内存满才落盘，</text>
+          <text x="48" y="190" fill="#881337" font-size="12">结果内核缓存反手把最后一点内存吃光，直接触发系统 OOM 杀进程！</text>
+
+          <!-- Right: Arbitrator + O_DIRECT + io_uring -->
+          <rect x="490" y="15" width="455" height="220" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2"/>
+          <text x="508" y="42" fill="#065f46" font-size="14.5" font-weight="bold">✅ S2 终极形态：全局仲裁 + 同构页 O_DIRECT + io_uring</text>
+          <rect x="510" y="60" width="205" height="62" rx="6" fill="#d1fae5" stroke="#10b981"/>
+          <text x="520" y="84" fill="#065f46" font-size="12" font-weight="bold">4K对齐 PagePool + LZ4 秒压</text>
+          <text x="520" y="105" fill="#047857" font-size="11.5">先命令闲置 PlanCache 让出内存页</text>
+          <text x="723" y="96" fill="#059669" font-size="16" font-weight="bold">→</text>
+          <rect x="748" y="60" width="178" height="62" rx="6" fill="#34d399" stroke="#059669"/>
+          <text x="760" y="84" fill="#064e3b" font-size="12" font-weight="bold">NVMe SSD 硬件直通</text>
+          <text x="760" y="105" fill="#064e3b" font-size="11.5">DMA 绕过内核缓存直写！</text>
+          <rect x="510" y="140" width="416" height="75" rx="6" fill="#ffffff" stroke="#10b981"/>
+          <text x="522" y="166" fill="#065f46" font-size="12.5" font-weight="bold">🚀 效果：0 字节内核 Page Cache 浪费、0 序列化拆装、</text>
+          <text x="522" y="190" fill="#047857" font-size="12">io_uring 环形队列提交零线程阻塞，跑满 NVMe 数 GB/s 硬件带宽！</text>
+        </svg>
+        <div class="diagram-caption">绕过 OS Page Cache（<code>O_DIRECT</code>）+ 全局内存仲裁（<code>MemoryArbitrator</code>），是大并发分析型数据库稳如泰山的秘密</div>
+      </div>
+      <ul>
+        <li><strong><code>O_DIRECT</code>（直接 I/O 标志）</strong>：打开文件时告诉 Linux 内核：“别多管闲事建 Page Cache！让网卡/NVMe 硬盘控制器通过 DMA 直接从我给你的内存块（要求地址按 4096 字节对齐）搬进 SSD！”彻底消灭双重内存占用与内核拷贝！</li>
+        <li><strong><code>io_uring</code>（Linux 新一代异步环形队列 I/O）</strong>：传统阻塞读写要开一堆 <code>spawn_blocking</code> 后台线程排着队调系统调用；而 <code>io_uring</code> 在用户态和内核态之间建了两个无锁共享环形数组（提交环 SQ + 完成环 CQ），数据库主线程只需往数组里塞一张条子，<strong>零线程阻塞、零上下文切换</strong>，NVMe 硬盘写完后自动往完成环里放回执！</li>
+      </ul>
+
+      <h3>常识 ③：散装分配哈希表 vs 开放寻址扁平哈希表 + 连续键块（<code>N6</code>）</h3>
+      <div class="diagram-box">
+        <svg viewBox="0 0 960 265" xmlns="http://www.w3.org/2000/svg">
+          <!-- Left -->
+          <rect x="15" y="15" width="455" height="235" rx="12" fill="#fff1f2" stroke="#fda4af" stroke-width="2"/>
+          <text x="32" y="44" fill="#9f1239" font-size="15" font-weight="bold">❌ 散装哈希表（1000 万个分组 = 1000 万次小分配）</text>
+          <rect x="35" y="68" width="110" height="120" rx="6" fill="#ffe4e6" stroke="#f43f5e"/>
+          <text x="48" y="95" fill="#881337" font-size="12.5" font-weight="bold">桶指针数组</text>
+          <text x="48" y="120" fill="#881337" font-size="12">[ptr 1] ───┐</text>
+          <text x="48" y="145" fill="#881337" font-size="12">[ptr 2] ─┐ │</text>
+          <text x="48" y="170" fill="#881337" font-size="12">[ptr 3] ┐│ │</text>
+
+          <rect x="195" y="68" width="115" height="32" rx="5" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="205" y="89" fill="#881337" font-size="11.5">String("北京") 堆块</text>
+          <rect x="325" y="112" width="125" height="32" rx="5" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="335" y="133" fill="#881337" font-size="11.5">PartialResult 堆块</text>
+          <rect x="210" y="156" width="120" height="32" rx="5" fill="#fecdd3" stroke="#e11d48"/>
+          <text x="220" y="177" fill="#881337" font-size="11.5">String("上海") 堆块</text>
+
+          <text x="32" y="222" fill="#be123c" font-size="12" font-weight="bold">到处是 8 字节指针开销 + 随机跳内存 Cache Miss + 释放时千万次 free！</text>
+
+          <!-- Right -->
+          <rect x="490" y="15" width="455" height="235" rx="12" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2"/>
+          <text x="508" y="44" fill="#065f46" font-size="15" font-weight="bold">✅ N6 开放寻址扁平哈希表 + 连续键存储块（Arena/Page）</text>
+
+          <rect x="510" y="68" width="415" height="52" rx="6" fill="#d1fae5" stroke="#10b981"/>
+          <text x="522" y="90" fill="#065f46" font-size="12.5" font-weight="bold">开放寻址扁平槽数组：[1B指纹 | 键偏移 | 聚合状态(SUM/COUNT内联)]</text>
+          <text x="522" y="110" fill="#047857" font-size="11.5">探测冲突直接在相邻缓存行滑动，SIMD 一次比对 16 个槽指纹！</text>
+
+          <rect x="510" y="135" width="415" height="55" rx="6" fill="#a7f3d0" stroke="#059669"/>
+          <text x="522" y="158" fill="#065f46" font-size="12.5" font-weight="bold">连续大内存块（64KB/2MB 整块申请）：["北京"|"上海"|"深圳"|...]</text>
+          <text x="522" y="178" fill="#047857" font-size="11.5">1000 万个键只向 jemalloc 申请几十个大块，查询结束一秒整块释放！</text>
+
+          <text x="508" y="222" fill="#065f46" font-size="12" font-weight="bold">内存省 40%+，CPU 缓存极度友好，且大块天生可直接整页刷盘！</text>
+        </svg>
+        <div class="diagram-caption">这就是我们在 <code>I2</code> 中拿 <code>HashAgg</code> 做两步走换芯试点的核心武器！</div>
+      </div>
+
+      <h3>常识 ④：为什么落盘用 <code>LZ4</code> 压缩反而比“不压缩”写得更快？</h3>
+      <p>
+        现代 CPU 跑 <code>LZ4</code> 极速压缩算法的速度高达 <strong>5–8 GB/秒/核</strong>，而一块云盘或普通 NVMe 的写入带宽往往只有 <strong>0.5–2 GB/秒</strong>。花一点点空闲 CPU 把 64KB 页压成 20KB 再写盘，不仅磁盘配额省了 3 倍，<strong>等磁盘 I/O 的总时间反而缩短了一大半！</strong>
+      </p>
+    </section>
+
+    <!-- 2, 3, 4 & 5. tidb-rs 现状与近期 B2 + I2 方案 -->
+    <section class="section">
+      <span class="section-tag tag-plan">2, 3, 4 &amp; 5. tidb-rs 现状与我们近期能改善的地方（B2 + I2）</span>
+      <h2>一手抓落盘流隔离（<code>B2</code>），一手抓 <code>HashAgg</code> 换芯试点（<code>I2</code>）</h2>
+      <p>
+        在 <code>VISION.md</code> 第 71 行中，项目早就立下了阶段六宏伟目标：<em>“<code>tidb-server</code> 内统一的 buffer pool：各类缓存和算子内存由一个池统一管理和分配”</em>。为什么不在现在立刻把全局页池和仲裁器全写出来？因为 `D01.10`（落盘块）马上要为 C4/C5 交付，如果现在推翻文件格式和全套缓存淘汰协议，战线太长。
+      </p>
+      <p>
+        因此共识方案精准切出了两项近期动作：
+      </p>
+      <div class="grid-2">
+        <div class="card-white">
+          <h4><span class="badge badge-b">当下必做 B2</span> 独立封装 <code>SpillFile</code> 底层字节流</h4>
+          <p>
+            在移植 <code>D01.10</code> 落盘容器时，把最底层管<strong>“临时目录锁 <code>_dir.lock</code> + 每 1020 字节算 CRC32 校验码 + 可选 AES-128-CTR 加密 + <code>DiskTracker</code> 磁盘配额记账”</strong>的逻辑独立封装成一个干净的 <code>SpillFile</code> 流模块。<br/>
+            第一版上层先照搬 Go 的 <code>DataInDiskByChunks / Rows</code> 快速跑通 C4/C5，<strong>严禁上层算子直接耦合底层文件偏移</strong>——将来 `S2` 换同构页和 `io_uring` 时只需替换底层后端！
+          </p>
+        </div>
+        <div class="card-white">
+          <h4><span class="badge badge-i">本阶段核心革新 I2</span> <code>HashAgg</code> 两步走换芯试点</h4>
+          <p>
+            正式新栈已经合入了 L1 版 <code>HashAgg</code> 且有近两万条 <code>govec</code> 测试向量护航，是绝佳的试验田：<br/>
+            • <strong>第 1 步</strong>：纯重构拆出同步 <code>HashAggCore</code> + 外壳，确认测试全绿；<br/>
+            • <strong>第 2 步</strong>：在 <code>Core</code> 里换上<strong>开放寻址扁平哈希表 + 连续块分组键存储（挂 <code>TrackedAlloc</code> 真实记账）</strong>，并在同一个二进制里跟旧 L1 核逐批核对计算结果与内存超限点！<br/>
+            这不仅直接消灭聚合的细碎分配，更是<strong>硬核证明“我们 L1 移植出来的代码真的能低成本换上现代引擎心脏”！</strong>
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 实施后的状态 vs 将来要做的做法 -->
+    <section class="section">
+      <span class="section-tag tag-modern">6. 实施提案后的状态 vs 将来（C5 后 S2）的做法</span>
+      <h2>解消度拆解：近期解决 ~20%–25%，C5 后落 S2 解决 ~90%</h2>
+
+      <div class="meter-wrap">
+        <div class="meter-label">
+          <span>统一内存与高效落盘目标达成度</span>
+          <span>本阶段 B2+I2 解决 ~22%（蓝） → C5 后落 S2 解决 ~90%（绿）</span>
+        </div>
+        <div class="meter-track">
+          <div class="meter-bar-now" style="width: 22%"></div>
+          <div class="meter-bar-future" style="width: 68%"></div>
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>阶段</th>
+            <th>达成的状态</th>
+            <th>还差哪些是将来（<code>C5</code> 后 <code>S2</code>）要做的？具体怎么做？</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>本阶段<br/>（<code>B2 + I2</code>）</strong></td>
+            <td><code>HashAgg</code> 彻底告别千万级细碎字符串分配，内存紧凑且查询结束秒释放；<code>D01.10</code> 落盘具备完整的安全加密、CRC 校验与流式隔离边界。</td>
+            <td rowspan="2">
+              <strong>将来 <code>C5</code> 后实施 <code>S2</code> 的三大工程动作</strong>：<br/>
+              1. <strong>建立 4096B 对齐的分档页池 <code>PagePool</code>（64KiB / 256KiB / 2MiB）</strong>：让 <code>HashAgg</code>、<code>HashJoin</code>、<code>Sort</code> 统一从页池领标准对齐页；<br/>
+              2. <strong>上线全局内存仲裁器 <code>MemoryArbitrator</code></strong>：打通 <code>PlanCache</code>、<code>StatsCache</code>、<code>CoprCache</code> 与算子内存。当整机内存达软水位（如 80%），先同步收缩可随时重建的缓存页；仍不够时，挑选当前占内存最大的查询触发整页 <code>LZ4</code> 压缩落盘，彻底杜绝冤枉 <code>8176</code> 强杀；<br/>
+              3. <strong>挂载 Linux <code>io_uring + O_DIRECT</code> 落盘后端</strong>（保留普通文件读写作为容器环境 seccomp 禁用时的自动退路）。
+            </td>
+          </tr>
+          <tr>
+            <td><strong>远期<br/>（<code>C5</code> 后 <code>+S2</code>）</strong></td>
+            <td>全面兑现 <code>VISION L71</code> 统一 Buffer Pool 愿景：零孤岛浪费、零重序列化刷盘、零 OS Page Cache 双重占用（解决 <strong>~90%</strong>）。</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 7. 原表逐词翻译器 -->
+    <section class="section">
+      <span class="section-tag tag-foundation">7. 回到原表 · 逐句白话破译器</span>
+      <h2>逐词拆解原表第 5 行</h2>
+      <div class="decoder-list">
+        <div class="decoder-item">
+          <div class="decoder-term">“TrackedAlloc 直通 jemalloc 无页池；Cache 与算子内存割裂”</div>
+          <div class="decoder-desc">现在的记账分配器只是记个数然后直接向系统申请零散内存，没有按标准大页统一复用；各个缓存和执行算子各管各的配额，不能互相调剂救急。</div>
+        </div>
+        <div class="decoder-item">
+          <div class="decoder-term">“64KiB/2MiB 页池 + 全局内存仲裁器 + 同构页 O_DIRECT/io_uring + LZ4”</div>
+          <div class="decoder-desc">全系统用统一标准大页管理内存，由仲裁器在缓存和算子间动态抽水调配；落盘时内存页不用拆散重编码（同构页），用 <code>LZ4</code> 秒压后绕过内核缓存异步直写 SSD。</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="footer-nav">
+      <a class="footer-btn" href="04-jit-compilation.html">
+        <small>← 上一章</small>
+        04 JIT 编译亲和度：5µs 机器码模板拼接
+      </a>
+      <a class="footer-btn" href="06-numa-scalability.html" style="text-align:right;">
+        <small>下一章 →</small>
+        06 NUMA 与多核扩展：MESI 协议与 Arc 缓存行乒乓
+      </a>
+    </div>
+  </main>
+</body>
+</html>
