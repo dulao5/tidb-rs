@@ -2322,8 +2322,16 @@ pub fn derive_other_conditions(
 /// in which `col` is in specified schema. Caller guarantees that only one of `col1` or
 /// `col2` is in schema. `Err` only for a `blocked` boundary of `IsNullRejected`.
 ///
-/// Go dereferences `childCol` without a nil check (a panic when neither column is in the
-/// schema, which the callers rule out); this does the same.
+/// Go dereferences `childCol` without a nil check (`logical_join.go:2023`); this does the
+/// same with an `expect`, which cannot fire. `childCol` is nil only when neither column is in
+/// `schema`, and the dereference sits behind `IsNullRejected(schema, expr)` (`&&` in Go, the
+/// `if` here). For `col1 op col2` with both columns outside `schema`, `IsNullRejected`
+/// (`pkg/planner/util/null_misc.go:95-444`, `util/null_misc.rs`) is always false: nullifying
+/// the inner-side columns replaces nothing, so `tryFoldNullifiedConstant` cannot fold two
+/// columns into a constant, and in the symbolic proof every leaf is a column outside the
+/// inner schema, which proves neither `nonTrue` nor `mustNull`; no builtin rule (AND / OR /
+/// NOT / IN / the NULL tests / the NULL-preserving list) makes either bit true without a
+/// child that does. So the panic needs no ruling.
 // go: deriveNotNullExpr L2 (returns Result: a blocked error of IsNullRejected goes up; [M-CTX])
 fn derive_not_null_expr(
     ctx: &PlanCtx<'_>,

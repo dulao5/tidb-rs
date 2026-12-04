@@ -782,6 +782,46 @@ fn update_eq_cond_reverse_order() {
     );
 }
 
+/// An equality whose left operand comes from the right child and whose right operand comes
+/// from the left child (`t2.a = t1.a + 1`) is not a column equality, so it stays in
+/// `OtherConditions` after `extractOnCondition`; `updateEQCond` takes its second branch
+/// (`logical_join.go:1601-1604`), swaps the operands into the keys, puts a projection on the
+/// left child for `t1.a + 1` and moves the condition to `EqualConditions`.
+#[test]
+fn update_eq_cond_swaps_operands_from_the_other_side() {
+    for sql in [
+        "SELECT * FROM t1 JOIN t2 ON t2.a = t1.a + 1",
+        "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.b + 1",
+    ] {
+        build_ok(sql, |ctx, root| {
+            let root = run_rule(ctx, root, &PPDSolver);
+            let id = find_join(ctx, root);
+            let join = join_of(ctx, id);
+            assert!(
+                join.other_conditions.is_empty(),
+                "{sql}: {:?}",
+                exprs(ctx, &join.other_conditions)
+            );
+            let eq = exprs(ctx, &join.equal_conditions);
+            assert_eq!(eq.len(), 1, "{sql}: {eq:?}");
+            // The left key is the projected column of `t1.x + 1`, the right key the t2 column.
+            assert!(eq[0].starts_with("eq(Column#"), "{sql}: {eq:?}");
+            assert!(
+                eq[0].ends_with(", test.t2.a)") || eq[0].ends_with(", test.t2.b)"),
+                "{sql}: {eq:?}"
+            );
+            let left = join.children()[0];
+            assert_eq!(ctx.arena.get(left).kind(), LogicalKind::Projection, "{sql}");
+            let right = join.children()[1];
+            assert_ne!(
+                ctx.arena.get(right).kind(),
+                LogicalKind::Projection,
+                "{sql}"
+            );
+        });
+    }
+}
+
 /// Column pruning asks each side only for the columns the parent and the join conditions use.
 #[test]
 fn column_pruning_through_a_join() {
