@@ -707,11 +707,18 @@ impl Server {
     /// `tidb_server_get_token_duration_seconds`.
     // go: Server.getToken L1
     pub async fn get_token(&self) -> Token {
+        self.get_token_with_limiter().await.1
+    }
+
+    /// Acquires one statement-admission token alongside the [`TokenLimiter`] handle so the
+    /// caller can release it directly without a second `concurrent_limiter` lock.
+    // glue: avoids a second RwLock read on Server.concurrent_limiter at dispatch exit
+    pub(crate) async fn get_token_with_limiter(&self) -> (TokenLimiter, Token) {
         let limiter = self.concurrent_limiter.read().clone();
         let start = Instant::now();
         let tok = limiter.get().await;
         tidb_metrics::token_acquired(start.elapsed());
-        tok
+        (limiter, tok)
     }
 
     /// Releases a statement-admission token and decrements `tidb_server_tokens`.

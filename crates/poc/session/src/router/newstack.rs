@@ -238,6 +238,7 @@ struct TrackedOracle<O = tidb_session::glue::StoreOracle> {
     inner: O,
     tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
     guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
+    guards_dirty: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<O: Oracle> Oracle for TrackedOracle<O> {
@@ -245,6 +246,7 @@ impl<O: Oracle> Oracle for TrackedOracle<O> {
         let fut = self.inner.get_timestamp_async(txn_scope);
         let tracker = Arc::clone(&self.tracker);
         let guards = Arc::clone(&self.guards);
+        let guards_dirty = Arc::clone(&self.guards_dirty);
         Box::pin(async move {
             let ts = fut.await?;
             let maybe_tracker = tracker.lock().clone();
@@ -252,6 +254,7 @@ impl<O: Oracle> Oracle for TrackedOracle<O> {
                 && let Some(guard) = t.register(ts)
             {
                 guards.lock().push((ts, guard));
+                guards_dirty.store(true, Ordering::Release);
             }
             Ok(ts)
         })
@@ -304,22 +307,28 @@ pub(crate) fn prune_ts_guards(guards: &Mutex<Vec<(u64, StartTsGuard)>>, keep_ts:
 pub struct ClearGuards {
     guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
     retained_txn_ts: Arc<AtomicU64>,
+    guards_dirty: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ClearGuards {
     pub(crate) fn new(
         guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
         retained_txn_ts: Arc<AtomicU64>,
+        guards_dirty: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         Self {
             guards,
             retained_txn_ts,
+            guards_dirty,
         }
     }
 }
 
 impl Drop for ClearGuards {
     fn drop(&mut self) {
+        if !self.guards_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let keep = self.retained_txn_ts.load(Ordering::Acquire);
         prune_ts_guards(&self.guards, keep);
     }
@@ -343,6 +352,9 @@ pub struct NewSession {
     /// Active transaction `start_ts` whose `StartTsGuard` must persist across statements until
     /// `COMMIT`/`ROLLBACK`/disconnect (`0` when not in a transaction).
     retained_txn_ts: Arc<AtomicU64>,
+    /// Fast-path flag: set whenever a new `StartTsGuard` is pushed or `retained_txn_ts` changes,
+    /// avoiding `ts_guards.lock()` on read statements that reuse an existing explicit-txn `start_ts`.
+    ts_guards_dirty: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for NewSession {
@@ -397,12 +409,14 @@ impl NewSession {
         let ts_tracker = Arc::new(Mutex::new(None));
         let ts_guards = Arc::new(Mutex::new(Vec::new()));
         let retained_txn_ts = Arc::new(AtomicU64::new(0));
+        let ts_guards_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut session = match store {
             Some(store) => {
                 let oracle = Arc::new(TrackedOracle {
                     inner: tidb_session::glue::StoreOracle(store.get_oracle()),
                     tracker: Arc::clone(&ts_tracker),
                     guards: Arc::clone(&ts_guards),
+                    guards_dirty: Arc::clone(&ts_guards_dirty),
                 });
                 Session::with_store(Dialect::MySQL, accessor, store, oracle)
             }
@@ -422,6 +436,7 @@ impl NewSession {
             ts_tracker,
             ts_guards,
             retained_txn_ts,
+            ts_guards_dirty,
         }
     }
 
@@ -444,8 +459,11 @@ impl NewSession {
         } else {
             0
         };
-        self.retained_txn_ts.store(keep, Ordering::Release);
-        prune_ts_guards(&self.ts_guards, keep);
+        let prev = self.retained_txn_ts.swap(keep, Ordering::AcqRel);
+        let dirty = self.ts_guards_dirty.swap(false, Ordering::AcqRel);
+        if prev != keep || dirty {
+            prune_ts_guards(&self.ts_guards, keep);
+        }
     }
 
     /// Test-only [`NewSession`] wired to a minimal in-memory empty store whose DAG coprocessor
@@ -459,8 +477,13 @@ impl NewSession {
         let ts_tracker = Arc::new(Mutex::new(None));
         let ts_guards = Arc::new(Mutex::new(Vec::new()));
         let retained_txn_ts = Arc::new(AtomicU64::new(0));
-        let session =
-            new_empty_wired_test_session(accessor, Arc::clone(&ts_tracker), Arc::clone(&ts_guards));
+        let ts_guards_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let session = new_empty_wired_test_session(
+            accessor,
+            Arc::clone(&ts_tracker),
+            Arc::clone(&ts_guards),
+            Arc::clone(&ts_guards_dirty),
+        );
         NewSession {
             ctx: TiDBContext::from_session(session),
             domain: None,
@@ -469,6 +492,7 @@ impl NewSession {
             ts_tracker,
             ts_guards,
             retained_txn_ts,
+            ts_guards_dirty,
         }
     }
 }
@@ -603,6 +627,7 @@ fn new_empty_wired_test_session(
     accessor: Box<dyn GlobalVarAccessor>,
     ts_tracker: Arc<Mutex<Option<Arc<MinStartTsTracker>>>>,
     ts_guards: Arc<Mutex<Vec<(u64, StartTsGuard)>>>,
+    ts_guards_dirty: Arc<std::sync::atomic::AtomicBool>,
 ) -> Session {
     struct EmptyClient;
     impl tidb_kv::kv::Client for EmptyClient {
@@ -836,6 +861,7 @@ fn new_empty_wired_test_session(
         inner: ArcOracle(Arc::clone(&store)),
         tracker: ts_tracker,
         guards: ts_guards,
+        guards_dirty: ts_guards_dirty,
     });
     let mut s = Session::with_store(
         Dialect::MySQL,
@@ -896,6 +922,7 @@ impl NewStack for NewSession {
         Some(ClearGuards::new(
             Arc::clone(&self.ts_guards),
             Arc::clone(&self.retained_txn_ts),
+            Arc::clone(&self.ts_guards_dirty),
         ))
     }
 
@@ -948,6 +975,7 @@ impl NewStack for NewSession {
             let _clear = ClearGuards::new(
                 Arc::clone(&self.ts_guards),
                 Arc::clone(&self.retained_txn_ts),
+                Arc::clone(&self.ts_guards_dirty),
             );
             let res = async {
                 let rs = match self.ctx.session_mut().execute_stmt(stmt, sql).await {
@@ -980,6 +1008,7 @@ impl NewStack for NewSession {
             let _clear = ClearGuards::new(
                 Arc::clone(&self.ts_guards),
                 Arc::clone(&self.retained_txn_ts),
+                Arc::clone(&self.ts_guards_dirty),
             );
             // Go `TiDBContext.Prepare`: the statement, then its columns (ConvertColumnInfo).
             let res = async {
@@ -1021,6 +1050,7 @@ impl NewStack for NewSession {
             let _clear = ClearGuards::new(
                 Arc::clone(&self.ts_guards),
                 Arc::clone(&self.retained_txn_ts),
+                Arc::clone(&self.ts_guards_dirty),
             );
             // Go `executePreparedStmtAndWriteResult`: parseBinaryParams with the statement's
             // long data and parameter types, then Session::execute_stmt evaluates ExecBinaryParam
@@ -1187,14 +1217,20 @@ mod tests {
         let tracker = MinStartTsTracker::new();
         let guards = Arc::new(Mutex::new(Vec::new()));
         let retained = Arc::new(AtomicU64::new(0));
+        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tso = (1_700_000_000_000_u64 << 18) + 1;
         let oracle = TrackedOracle {
             inner: FixedOracle(tso),
             tracker: Arc::new(Mutex::new(Some(Arc::clone(&tracker)))),
             guards: Arc::clone(&guards),
+            guards_dirty: Arc::clone(&dirty),
         };
         {
-            let _clear = ClearGuards::new(Arc::clone(&guards), Arc::clone(&retained));
+            let _clear = ClearGuards::new(
+                Arc::clone(&guards),
+                Arc::clone(&retained),
+                Arc::clone(&dirty),
+            );
             let got = block_on(oracle.get_timestamp_async("global")).unwrap();
             assert_eq!(got, tso);
             assert_eq!(tracker.active_count(), 1);
@@ -1205,7 +1241,11 @@ mod tests {
         // When retained_txn_ts matches the active transaction start_ts, ClearGuards keeps it.
         retained.store(tso, Ordering::Release);
         {
-            let _clear = ClearGuards::new(Arc::clone(&guards), Arc::clone(&retained));
+            let _clear = ClearGuards::new(
+                Arc::clone(&guards),
+                Arc::clone(&retained),
+                Arc::clone(&dirty),
+            );
             assert_eq!(block_on(oracle.get_timestamp_async("global")).unwrap(), tso);
             assert_eq!(tracker.active_count(), 1);
         }
@@ -1218,9 +1258,14 @@ mod tests {
             inner: FixedOracle(u64::MAX),
             tracker: Arc::new(Mutex::new(Some(Arc::clone(&tracker)))),
             guards: Arc::clone(&guards),
+            guards_dirty: Arc::clone(&dirty),
         };
         {
-            let _clear = ClearGuards::new(Arc::clone(&guards), Arc::clone(&retained));
+            let _clear = ClearGuards::new(
+                Arc::clone(&guards),
+                Arc::clone(&retained),
+                Arc::clone(&dirty),
+            );
             assert_eq!(
                 block_on(max_oracle.get_timestamp_async("global")).unwrap(),
                 u64::MAX

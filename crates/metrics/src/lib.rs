@@ -126,6 +126,21 @@ impl StmtType {
             StmtType::Rollback => "Rollback",
         }
     }
+
+    /// Parses a known [`StmtType`] label for zero-lock cached child lookup.
+    pub fn from_label(s: &str) -> Option<StmtType> {
+        match s {
+            GENERAL => Some(StmtType::General),
+            "Select" => Some(StmtType::Select),
+            "Use" => Some(StmtType::Use),
+            "Set" => Some(StmtType::Set),
+            "Show" => Some(StmtType::Show),
+            "Begin" => Some(StmtType::Begin),
+            "Commit" => Some(StmtType::Commit),
+            "Rollback" => Some(StmtType::Rollback),
+            _ => None,
+        }
+    }
 }
 
 /// Go `server/metrics.CmdToString`: named commands, others as their decimal number.
@@ -229,6 +244,15 @@ static QUERY_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 });
 static QUERY_DURATION_CHILDREN: [OnceLock<Histogram>; StmtType::COUNT] =
     [const { OnceLock::new() }; StmtType::COUNT];
+static QUERY_RPC_COUNT_CHILDREN: [OnceLock<Histogram>; StmtType::COUNT] =
+    [const { OnceLock::new() }; StmtType::COUNT];
+static QUERY_PROCESSED_KEYS_CHILDREN: [OnceLock<Histogram>; StmtType::COUNT] =
+    [const { OnceLock::new() }; StmtType::COUNT];
+/// `[pessimistic: 0|1][end: Commit=0, Rollback=1, Abort=2][internal: 0|1]`.
+static TRANSACTION_DURATION_CHILDREN: [[[OnceLock<Histogram>; 2]; 3]; 2] =
+    [const { [const { [const { OnceLock::new() }; 2] }; 3] }; 2];
+static ROUTE_NEW_OK: LazyLock<IntCounter> =
+    LazyLock::new(|| ROUTE_TOTAL.with_label_values(&["new", "ok"]));
 
 static QUERY_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter_vec(
@@ -916,7 +940,11 @@ static ROUTE_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
 /// A statement routed to `engine` (`new` / `poc`, or `none`: answered 1235, run nowhere) for `reason` (`ok`, `error`, `session`,
 /// `schema_lease`, `schema_version`, `schema_uninitialized`, `kind`, `ast`, or the block of a boundary stub).
 pub fn route(engine: &str, reason: &str) {
-    ROUTE_TOTAL.with_label_values(&[engine, reason]).inc();
+    if engine == "new" && reason == "ok" {
+        ROUTE_NEW_OK.inc();
+    } else {
+        ROUTE_TOTAL.with_label_values(&[engine, reason]).inc();
+    }
 }
 
 /// `tidbrs_sysvar_cache_loaded`: 1 once the sysvar cache was built from the cluster's
@@ -1195,6 +1223,13 @@ pub fn observe_query_duration(sql_type: &str, db: &str, resource_group: &str, el
     } else {
         resource_group
     };
+    if db.is_empty()
+        && rg == DEFAULT_RESOURCE_GROUP
+        && let Some(st) = StmtType::from_label(sql_type)
+    {
+        query_duration_child(st).observe(elapsed.as_secs_f64());
+        return;
+    }
     QUERY_DURATION
         .with_label_values(&[sql_type, db, rg])
         .observe(elapsed.as_secs_f64());
@@ -1202,6 +1237,14 @@ pub fn observe_query_duration(sql_type: &str, db: &str, resource_group: &str, el
 
 /// Observes `tidb_server_query_statement_rpc_count{sql_type, db}`.
 pub fn observe_query_rpc_count(sql_type: &str, db: &str, count: f64) {
+    if db.is_empty()
+        && let Some(st) = StmtType::from_label(sql_type)
+    {
+        QUERY_RPC_COUNT_CHILDREN[st as usize]
+            .get_or_init(|| QUERY_RPC_COUNT.with_label_values(&[st.as_str(), NO_DB]))
+            .observe(count);
+        return;
+    }
     QUERY_RPC_COUNT
         .with_label_values(&[sql_type, db])
         .observe(count);
@@ -1209,6 +1252,14 @@ pub fn observe_query_rpc_count(sql_type: &str, db: &str, count: f64) {
 
 /// Observes `tidb_server_query_statement_processed_keys{sql_type, db}`.
 pub fn observe_query_processed_keys(sql_type: &str, db: &str, keys: f64) {
+    if db.is_empty()
+        && let Some(st) = StmtType::from_label(sql_type)
+    {
+        QUERY_PROCESSED_KEYS_CHILDREN[st as usize]
+            .get_or_init(|| QUERY_PROCESSED_KEYS.with_label_values(&[st.as_str(), NO_DB]))
+            .observe(keys);
+        return;
+    }
     QUERY_PROCESSED_KEYS
         .with_label_values(&[sql_type, db])
         .observe(keys);
@@ -1354,19 +1405,26 @@ pub fn transaction_ended(d: Duration, pessimistic: bool, end: TxnEnd) {
 /// Scoped variant of [`transaction_ended`] distinguishing `"internal"` vs `"general"` sessions
 /// (Go `TransactionDuration{Pessimistic,Optimistic}{Commit,Rollback,Abort}{Internal,General}`).
 pub fn transaction_ended_scoped(d: Duration, pessimistic: bool, end: TxnEnd, internal: bool) {
-    let mode = if pessimistic {
-        "pessimistic"
-    } else {
-        "optimistic"
+    let end_idx = match end {
+        TxnEnd::Commit => 0,
+        TxnEnd::Rollback => 1,
+        TxnEnd::Abort => 2,
     };
-    let tp = match end {
-        TxnEnd::Commit => "commit",
-        TxnEnd::Rollback => "rollback",
-        TxnEnd::Abort => "abort",
-    };
-    let scope = if internal { "internal" } else { GENERAL };
-    TRANSACTION_DURATION
-        .with_label_values(&[mode, tp, scope])
+    TRANSACTION_DURATION_CHILDREN[usize::from(pessimistic)][end_idx][usize::from(internal)]
+        .get_or_init(|| {
+            let mode = if pessimistic {
+                "pessimistic"
+            } else {
+                "optimistic"
+            };
+            let tp = match end {
+                TxnEnd::Commit => "commit",
+                TxnEnd::Rollback => "rollback",
+                TxnEnd::Abort => "abort",
+            };
+            let scope = if internal { "internal" } else { GENERAL };
+            TRANSACTION_DURATION.with_label_values(&[mode, tp, scope])
+        })
         .observe(d.as_secs_f64());
 }
 

@@ -135,6 +135,9 @@ pub struct Case {
     pub kind: Kind,
     /// Where it came from (file:line), if from a file.
     pub source: Option<String>,
+    /// Run via the text protocol (`COM_QUERY`). Defaults to `true`; set to `false` for
+    /// prepared-only explicit transaction cycles so `BEGIN`/`COMMIT` are not nested across protocols.
+    pub text: bool,
     /// Also run as a server-side prepared statement.
     pub prepared: bool,
     /// Setup statement: runs on A only (session statements on both); not compared.
@@ -253,6 +256,7 @@ pub fn sysbench_cases(spec: &SysbenchSpec, rng: &mut Rng) -> Vec<Case> {
             params,
             kind: Kind::Read,
             source: None,
+            text: true,
             prepared: true,
             setup: false,
             execute: 0,
@@ -311,6 +315,48 @@ pub fn sysbench_cases(spec: &SysbenchSpec, rng: &mut Rng) -> Vec<Case> {
             params,
         ));
     }
+
+    // Explicit read-only transaction cycles matching real `sysbench oltp_read_only --skip_trx=off
+    // --db-ps-mode=auto` (VS2-10): 1 text cycle + 2 prepared cycles of BEGIN -> 10 point_selects +
+    // 4 range queries -> COMMIT. Running two prepared cycles validates 0-column PREPARE metadata,
+    // Simple non-cacheability (`@@last_plan_from_cache = 0`), and SELECT plan-cache hits (= 1).
+    let mut push_trx_cycle = |text: bool, prepared: bool| {
+        let mk_trx = |template: &str, sql: String, params: Vec<Param>| Case {
+            template: template.to_string(),
+            sorted: false,
+            sql,
+            params,
+            kind: Kind::Read,
+            source: None,
+            text,
+            prepared,
+            setup: false,
+            execute: 0,
+        };
+        cases.push(mk_trx("trx_begin", "BEGIN".to_string(), Vec::new()));
+        let table = rng.range(1, spec.tables.max(1) as i64) as u32;
+        for _ in 0..10 {
+            let a = rng.range(1, size);
+            cases.push(mk_trx(
+                "trx_point_select",
+                SYSBENCH_TEMPLATES[0].1.replace("{}", &table.to_string()),
+                vec![Param::Int(a)],
+            ));
+        }
+        for (name, fmt) in &SYSBENCH_TEMPLATES[1..] {
+            let a = rng.range(1, size);
+            cases.push(mk_trx(
+                &format!("trx_{name}"),
+                fmt.replace("{}", &table.to_string()),
+                vec![Param::Int(a), Param::Int(a + r - 1)],
+            ));
+        }
+        cases.push(mk_trx("trx_commit", "COMMIT".to_string(), Vec::new()));
+    };
+    push_trx_cycle(true, false);
+    push_trx_cycle(false, true);
+    push_trx_cycle(false, true);
+
     cases
 }
 
@@ -346,6 +392,7 @@ pub fn file_cases(
                 params,
                 kind: kind.clone(),
                 source: Some(source.clone()),
+                text: true,
                 prepared,
                 setup,
                 execute,
@@ -404,7 +451,13 @@ mod tests {
         let key = |v: &[Case]| v.iter().map(Case::text_sql).collect::<Vec<_>>();
         assert_eq!(key(&a), key(&b));
         assert_ne!(key(&a), key(&c));
-        assert!(a.iter().all(|c| c.prepared && c.kind == Kind::Read));
+        assert!(
+            a.iter()
+                .all(|c| (c.text || c.prepared) && c.kind == Kind::Read)
+        );
+        assert!(a.iter().any(|c| c.sql == "BEGIN" && c.text && !c.prepared));
+        assert!(a.iter().any(|c| c.sql == "BEGIN" && !c.text && c.prepared));
+        assert!(a.iter().any(|c| c.sql == "COMMIT" && !c.text && c.prepared));
         assert!(
             a.iter()
                 .any(|c| c.text_sql() == "SELECT c FROM sbtest1 WHERE id=500")
