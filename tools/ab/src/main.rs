@@ -893,6 +893,19 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
         .iter()
         .map(|c| case_protocols(c, &cli).len() as u64)
         .sum();
+    let no_protocol = cases
+        .iter()
+        .filter(|c| case_protocols(c, &cli).is_empty())
+        .count();
+    if no_protocol > 0 {
+        // e.g. `--protocol text` drops the prepared-only explicit-txn cycles: say so, so a
+        // text-only run does not look like full coverage.
+        eprintln!(
+            "note: {no_protocol} cases run under no protocol with --protocol {:?} \
+             (prepared-only cases need ps); they are not run and not in the census",
+            cli.protocol
+        );
+    }
     for case in &cases {
         if case.setup {
             run_setup(case, &mut a, &mut b).await;
