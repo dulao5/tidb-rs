@@ -1104,6 +1104,15 @@ impl Executor for HashJoinV1Exec {
                 w.release_build_side();
             }
             let mut build_side = run.build_side;
+            if Arc::get_mut(&mut build_side).is_none() {
+                // Every task has been joined and every probe worker released its handle, so
+                // the build side must be unshared here; otherwise its row container would be
+                // left unclosed and its memory still charged.
+                debug_assert!(false, "hash join build side still shared at Close");
+                // glue: A1 (diagnostic for a row container that cannot be closed; not in Go)
+                tidb_base::log_warn!("hash join build side still shared at Close, row container not closed",
+                    "references" => Arc::strong_count(&build_side));
+            }
             if let Some(side) = Arc::get_mut(&mut build_side).and_then(OnceLock::get_mut) {
                 if let Err(err) = side.row_container.close() {
                     let stack = tidb_base::errors::format_backtrace_string(

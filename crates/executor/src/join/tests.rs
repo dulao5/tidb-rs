@@ -701,6 +701,39 @@ async fn shell_use_outer_to_build_with_several_workers() {
     b.e.close().await.unwrap();
 }
 
+/// `UseOuterToBuild` with several probe workers and build rows that nothing matches, spread
+/// over more chunks than workers: the scan for unmatched outer rows (`handleUnmatchedRowsFromHashTable`,
+/// one stride of chunks per worker) must output each of them exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_use_outer_to_build_unmatched_rows_with_several_workers() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mk = || {
+        // Build (outer, left): keys 0, 2, .., 5998 in 30 chunks; the probe side only has keys
+        // 0..1999 (each twice), so the 2000 build rows with key >= 2000 match nothing.
+        let probe: Vec<(Option<i64>, i64)> = (0..4000).map(|i| (Some(i % 2000), i)).collect();
+        let build: Vec<(Option<i64>, i64)> = (0..3000).map(|i| (Some(i * 2), -i)).collect();
+        let mut case = Case::new(JoinType::LeftOuterJoin, 0);
+        case.left = build.chunks(100).flat_map(|c| chunks(&[c])).collect();
+        case.right = probe.chunks(100).flat_map(|c| chunks(&[c])).collect();
+        case.use_outer_to_build = true;
+        case
+    };
+    let expected = sorted(core_join(&sctx, &mk(), 1024));
+    // 1000 matched build rows x 2 probe rows each, plus 2000 unmatched build rows.
+    assert_eq!(expected.len(), 4000);
+    for concurrency in [3, 5] {
+        let mut case = mk();
+        case.concurrency = concurrency;
+        let mut b = build_exec(&sctx, case, None, None);
+        b.e.open(&ctx).await.unwrap();
+        let (rows, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_none(), "{concurrency}: {err:?}");
+        assert_eq!(sorted(rows), expected, "{concurrency}");
+        b.e.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn shell_small_cases_match_the_core() {
     let sctx = session();
