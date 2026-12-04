@@ -60,7 +60,9 @@
 ## 6. 验证
 
 - **govec**（tracker `govec/domains/logicalrules.go`，回放 `crates/planner/tests/govec_logicalrules.rs`）：记录增加窗口算子（无参数的窗口函数、不带区间偏移的 frame）和规则 `derive_topn_from_window`，按优化器的顺序排在谓词下推之后；记录可以带会话变量 `tidb_opt_derive_topn`、`tidb_enable_pipelined_window_function`。24 个窗口形状 × 4 种变量组合（推导开 / 关 × pipelined 开 / 关），每个跑完整规则链和到推导为止的前缀。形状覆盖：推导出 TopN（无分区、按 int handle 分区、`<` 和 `<=`、非整数常量）；分区不匹配（普通列、列数多于 handle、没有主键的表、非聚簇主键）；非 `row_number`（`rank`、`dense_rank`）；同一窗口两个函数；不是上界的条件（`>`、`< 1`、`<= 0`、`3 > rn`、两个条件、条件不在窗口列上）；窗口的子节点不是 DataSource；查询里写了 frame（`row_number` 忽略它）。Go panic 的步骤按 §4 第 1 条检查（计划不变、没有 trace），条数钉住。
+- **向量的现状**：生成器的改动在 tracker#187，CI 生成了 amd64 / arm64 向量（只有 logicalrules 变化，其他 domain 不变），但这次的执行环境下载不了 CI 产物，所以本 PR 里提交的 `logicalrules.jsonl.gz` 还是原来那份，没有窗口记录。对 CI 新向量的回放和 R52 测试（`EXPECTED_R52`，目前是 0）要等 CI 向量提交后才算数，在 #725 上请维护者决定怎么拿到向量；不用本地生成的向量代替 amd64。
 - 原有的单元测试 `join_build.rs` 改为断言 D09.3。
+- converge（`--block D09.11 --part specs/D09.11-topn-derive/functions.tsv --item D09.11-W`）：2/2。
 
 ## 7. 维护者已定
 
