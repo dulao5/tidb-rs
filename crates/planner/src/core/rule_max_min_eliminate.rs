@@ -427,7 +427,7 @@ impl MaxMinEliminator {
 }
 
 /// Quick clone of a `DataSource` inside `MaxMinEliminator.cloneSubPlans` (Go: `newDs := *p`,
-/// then fresh `BaseLogicalPlan`, cloned `Schema`, copied `Columns`, copied `AllPossibleAccessPaths`
+/// then fresh `BaseLogicalPlan`, `Schema.Clone` (without the unique keys), copied `Columns`, copied `AllPossibleAccessPaths`
 /// and `PossibleAccessPaths` pointing to all paths; D09.9 spec §4.6).
 // go-part: MaxMinEliminator.cloneSubPlans (DataSource shallow clone) L2 [M-SHARE]
 fn clone_data_source(ds: &DataSource, ctx: &PlanCtx<'_>) -> DataSource {
@@ -435,7 +435,8 @@ fn clone_data_source(ds: &DataSource, ctx: &PlanCtx<'_>) -> DataSource {
     let possible_access_paths = all_access_paths.clone();
     DataSource {
         base: new_base_logical_plan(ctx, ds.tp(), ds.query_block_offset()),
-        sp: LogicalSchemaProducer::new(Some(ds.schema(&ctx.arena).clone())),
+        // `Schema.Clone` keeps the keys but not the unique keys.
+        sp: LogicalSchemaProducer::new(Some(ds.schema(&ctx.arena).clone_schema())),
         is_cluster_table: ds.is_cluster_table,
         table_info: Arc::clone(&ds.table_info),
         columns: ds.columns.clone(),
