@@ -72,6 +72,19 @@ pub const TPCC_TEMPLATE_NAMES: &[&str] = &[
     "del_order_line_sum_batch",
 ];
 
+/// The TPC-C transaction a template's statement comes from (its name's prefix), the group
+/// `ab tpcc` reports latency by (#722).
+pub fn transaction_type(template: &str) -> &'static str {
+    match template.split('_').next() {
+        Some("os") => "order_status",
+        Some("sl") => "stock_level",
+        Some("no") => "new_order",
+        Some("pay") => "payment",
+        Some("del") => "delivery",
+        _ => "other",
+    }
+}
+
 const DISTRICTS_PER_WAREHOUSE: i64 = 10;
 const CUSTOMERS_PER_DISTRICT: i64 = 3000;
 const ITEMS: i64 = 100_000;
@@ -1126,7 +1139,7 @@ pub fn tpcc_cases(spec: &TpccSpec, rng: &mut Rng) -> Vec<Case> {
 mod tests {
     use super::*;
     use crate::sql;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn sample() -> TpccSpec {
         TpccSpec {
@@ -1173,6 +1186,25 @@ mod tests {
                 case.sql
             );
         }
+    }
+
+    #[test]
+    fn every_template_has_a_transaction_type() {
+        let mut per_type: BTreeMap<&str, usize> = BTreeMap::new();
+        for t in TPCC_TEMPLATE_NAMES {
+            *per_type.entry(transaction_type(t)).or_default() += 1;
+        }
+        let want: BTreeMap<&str, usize> = [
+            ("delivery", 5),
+            ("new_order", 6),
+            ("order_status", 5),
+            ("payment", 4),
+            ("stock_level", 3),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(per_type, want);
+        assert_eq!(transaction_type("negative-control"), "other");
     }
 
     #[test]

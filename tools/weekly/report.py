@@ -36,7 +36,9 @@ own column and verdict line, so that a red fallback round does not hide a green 
 reverse; the part's status, and the run's verdict, are the worse of the two. A side-by-side
 section puts the modes next to each other per suite: results, p50 / p99 latency, CPU seconds
 (<part>-cpu.tsv) and the share of statements that fell back to the PoC
-(<part>-fallback-routes.txt).
+(<part>-fallback-routes.txt). tpcc latency comes from tidb-ab's latency.json (ab-tpcc/,
+ab-tpcc-fallback/): each statement's round trip per TPC-C transaction type, in sysbench's
+histogram (#722).
 
 Coverage census (#260, docs/testing/coverage-census.md): every tidb-ab run writes
 census-summary.tsv. A census that does not add up (INCOMPLETE CENSUS), a negative control that
@@ -119,6 +121,9 @@ MODE_RAW = {
     ("locks", "fallback"): "locks-fallback-raw.json",
 }
 CENSUS_MODES = {"tpch": "off", "tpch-fallback": "fallback", "tpcc": "off", "tpcc-fallback": "fallback"}
+# tidb-ab's tpcc latency (latency.json) per mode, and the order of the TPC-C transaction types (#722).
+TPCC_LATENCY_DIRS = {"off": "ab-tpcc", "fallback": "ab-tpcc-fallback"}
+TPCC_TXNS = ("new_order", "payment", "order_status", "delivery", "stock_level")
 
 
 def it_expected(path=None):
@@ -205,16 +210,22 @@ def scan_jsonl(base):
     """Reads every .jsonl under `base` once, so JSONL_PROBLEMS is complete before the verdict."""
     for path in sorted(glob.glob(os.path.join(base, "**", "*.jsonl"), recursive=True)):
         read_jsonl(path)
-    return {p: v for p, v in JSONL_PROBLEMS.items() if os.path.realpath(p).startswith(os.path.realpath(base))}
+    # With the separator, so that `run1` does not take the files of `run10`.
+    root = os.path.join(os.path.realpath(base), "")
+    return {p: v for p, v in JSONL_PROBLEMS.items() if os.path.realpath(p).startswith(root)}
 
 
-def section_jsonl_problems(base, problems, lines):
+def section_jsonl_problems(base, problems, lines, parts=None):
+    """`parts`: the run's parts; a file whose part is not one of them makes the run itself
+    INCOMPLETE or RED, and no part is named for it."""
     if not problems:
         return
     lines.append("Results cut off or unreadable (the lines are left out of every count):")
     for path, prob in sorted(problems.items()):
         part, mode = jsonl_owner(path)
         who = f"`{part}`" + (f" (`--new-stack={mode}`)" if mode else "")
+        if parts is not None and part not in parts:
+            who = f"`{part}` is not a part of this run, so the run"
         rel = os.path.relpath(path, base)
         if prob[0] == "truncated":
             lines.append(f"- `{rel}` line {prob[1]}: the last line is cut off (tidb-ab stopped mid-write); "
@@ -615,9 +626,10 @@ def run_verdict(base):
     return m.group(1) if m else None
 
 
-def turned_red_notice(title, status, wrong, prev_name, modes=None):
+def turned_red_notice(title, status, wrong, prev_name, modes=None, other=None):
     """The short #54 notice for a run that turned RED (the workflow adds the run's link). A
-    side-by-side part names the modes that failed (#706)."""
+    side-by-side part names the modes that failed (#706). `other`: what failed outside the
+    run's parts (an unreadable results file no part of the run owns)."""
     modes = modes or {}
 
     def name(p):
@@ -631,6 +643,7 @@ def turned_red_notice(title, status, wrong, prev_name, modes=None):
              "",
              "Failing parts: " + (", ".join(name(p) for p in failing) or "none") + "."]
     lines += [f"- `{p}`: {why}" for p, why in sorted(wrong.items())]
+    lines += [f"- {why}" for why in other or []]
     lines += ["", "The full report is in the run's summary and its results artifact."]
     return "\n".join(lines) + "\n"
 
@@ -810,6 +823,33 @@ def cpu_by_mode(base, part):
     return out
 
 
+def tpcc_latency(base, mode):
+    """tidb-ab's latency.json of the tpcc round in `mode` (#722), or None when there is none."""
+    if not base:
+        return None
+    hits = sorted(glob.glob(os.path.join(base, "**", TPCC_LATENCY_DIRS[mode], "latency.json"), recursive=True))
+    if not hits:
+        return None
+    try:
+        with open(hits[0]) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) and isinstance(doc.get("groups"), dict) else None
+
+
+def tpcc_txns(lat):
+    """The (transaction type, {side: stats}) of a latency.json, in TPC-C's order."""
+    groups = lat.get("groups", {})
+    order = {t: i for i, t in enumerate(TPCC_TXNS)}
+    return sorted(groups.items(), key=lambda kv: (order.get(kv[0], len(order)), kv[0]))
+
+
+def pp(side):
+    """p50 / p99 of one side, as sysbench.json and latency.json give them (ms, as text)."""
+    return f"{side.get('p50_ms', '—')} / {side.get('p99_ms', '—')}"
+
+
 def mode_cells(base, part, mode):
     """(results, latency, fell back) cells of one part's round in one mode."""
     sfx = "" if mode == "off" else "-fallback"
@@ -820,9 +860,6 @@ def mode_cells(base, part, mode):
         def errors(side):
             v = str(side.get("errors") or "0")
             return int(v) if v.isdigit() else 0
-
-        def pp(side):
-            return f"{side.get('p50_ms', '—')} / {side.get('p99_ms', '—')}"
 
         errs = {x: sum(errors(by_side.get(x, {})) for rows in res.values() for by_side in rows.values())
                 for x in "AB"}
@@ -839,7 +876,17 @@ def mode_cells(base, part, mode):
         c = load(base, MODE_CLASSIFIED[(part, mode)])
         if c:
             t = c["totals"]
-            results = f"{t['match']} match, {t['mismatch']} mismatch, {t['unsupported']} unsupported"
+            # Every verdict, so that the numbers add up to the statements compared.
+            results = (f"{t['match']} match, {t['mismatch']} mismatch, {t.get('ruled', 0)} ruled, "
+                       f"{t.get('both_error', 0)} both error, {t['unsupported']} unsupported")
+        if part == "tpcc":
+            lat = tpcc_latency(base, mode)
+            if lat is None:
+                latency = "not recorded"
+            else:
+                cells = [f"{txn}: {pp(sides.get('A', {}))} → {pp(sides.get('B', {}))}"
+                         for txn, sides in tpcc_txns(lat)]
+                latency = "<br>".join(cells) or "none timed"
         if part == "tpch":
             times = load(base, f"tpch{sfx}-time.json") or {}
             if times:
@@ -854,7 +901,7 @@ def mode_cells(base, part, mode):
     elif part == "locks":
         raw = load(base, MODE_RAW[(part, mode)])
         if raw is not None:
-            results = f"{sum(1 for r in raw if r['same'])} / {len(raw)} lock cases the same"
+            results = f"{sum(1 for r in raw if r.get('same', True))} / {len(raw)} lock cases the same"
     if mode == "off":
         fell = "— (all on the PoC)"
     else:
@@ -876,9 +923,10 @@ def section_modes(base, expected, modes, lines):
     lines.append("Each suite runs once per mode against the same Go TiDB, and each mode has its own status: "
                  "a red round does not make the other mode red. Latency: p50 / p99 in ms, Go TiDB → tidb-rs "
                  "(sysbench: per event, from sysbench's histogram, per workload and thread count; TPC-H: over "
-                 "the per-query times). CPU: each server's `process_cpu_seconds_total` over the mode's "
-                 "round. Fell back: statements the fallback tidb-rs ran on the PoC, of all it routed "
-                 "(`tidbrs_route_total`).\n")
+                 "the per-query times; TPC-C: per statement, text and prepared, per transaction type, in "
+                 "sysbench's histogram, over the statements both sides answered). CPU: each server's "
+                 "`process_cpu_seconds_total` over the mode's round. Fell back: statements the fallback "
+                 "tidb-rs ran on the PoC, of all it routed (`tidbrs_route_total`).\n")
     lines.append("| suite | mode | status | results | latency p50 / p99 (ms) | CPU s, Go / tidb-rs | fell back to the PoC |")
     lines.append("|---|---|---|---|---|---|---|")
     icon = {"ok": "ok", "fail": "**FAIL**", "incomplete": "**INCOMPLETE**", "missing": "**MISSING**"}
@@ -986,7 +1034,8 @@ def section_tpch(classified, times, prev_times, lines, fb_classified=None, fb_ti
     lines.append("")
 
 
-def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_strict_routes_map, blocks, lines):
+def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_strict_routes_map, blocks, lines,
+                 latency=None):
     lines.append("## TPC-C read workload (tools/ab tpcc, C5)\n")
     if not off_cls and not fb_cls and not strict_cls:
         lines.append("_Not run._\n")
@@ -1007,6 +1056,23 @@ def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_st
             f"{t.get('ruled', 0)} | {t['unsupported']} | {t['both_error']} | {pct(agree, ran)} |"
         )
     lines.append("")
+    latency = {m: lat for m, lat in (latency or {}).items() if lat}
+    if latency:
+        def p3(side):
+            return " / ".join(str(side.get(k, "—")) for k in ("p50_ms", "p95_ms", "p99_ms"))
+
+        lines.append("Statement latency by transaction type (#722), in ms: each statement's round trip, text and "
+                     "prepared, in sysbench's histogram, over the statements both Go TiDB and tidb-rs answered "
+                     "(an error on either side is not timed).\n")
+        lines.append("| transaction | mode | statements timed | Go TiDB p50 / p95 / p99 | tidb-rs p50 / p95 / p99 |")
+        lines.append("|---|---|---|---|---|")
+        for m in MODES:
+            for txn, sides in tpcc_txns(latency.get(m, {})):
+                a, b = sides.get("A", {}), sides.get("B", {})
+                lines.append(f"| {txn} | `{m}` | {a.get('count', b.get('count', 0))} | {p3(a)} | {p3(b)} |")
+        lines.append("")
+        not_timed = [f"{lat.get('not_timed', 0)} (`{m}`)" for m, lat in latency.items()]
+        lines.append("Not timed (an error on either side): " + ", ".join(not_timed) + ".\n")
     templates = sorted(
         set((off_cls or {}).get("templates", {}))
         | set((fb_cls or {}).get("templates", {}))
@@ -1302,17 +1368,17 @@ def section_locks(raw, lines, fallback_raw=None):
         lines.append("_Not run._\n")
         return
     if raw is not None:
-        same = sum(1 for r in raw if r["same"])
+        same = sum(1 for r in raw if r.get("same", True))
         prefix = "`--new-stack=off`: " if fallback_raw is not None else ""
         lines.append(f"{prefix}{same} / {len(raw)} lock cases read the same on both sides.")
         for r in raw:
-            if not r["same"]:
+            if not r.get("same", True):
                 lines.append(f"- **mismatch** (`off`): {r['case']} / {r['shape']}")
     if fallback_raw is not None:
-        same = sum(1 for r in fallback_raw if r["same"])
+        same = sum(1 for r in fallback_raw if r.get("same", True))
         lines.append(f"`--new-stack=fallback`: {same} / {len(fallback_raw)} lock cases read the same on both sides.")
         for r in fallback_raw:
-            if not r["same"]:
+            if not r.get("same", True):
                 lines.append(f"- **mismatch** (`fallback`): {r['case']} / {r['shape']}")
     lines.append("")
 
@@ -1408,14 +1474,19 @@ def main():
     # tidb-ab files cut off mid-write (INCOMPLETE) or with a line that is not JSON (RED): never a
     # clean part (#706).
     jsonl_problems = scan_jsonl(args.inp)
+    # Files whose part is not one of this run's: no part is guessed for them; they make the run
+    # itself INCOMPLETE (cut off) or RED (malformed), and section_jsonl_problems names them.
+    unowned = {}
     for path, prob in jsonl_problems.items():
         part, mode = jsonl_owner(path)
         bad = "fail" if prob[0] == "malformed" else "incomplete"
         print(f"{os.path.relpath(path, args.inp)} line {prob[1]}: "
               + (f"not JSON: {prob[2]}" if bad == "fail" else "the last line is cut off"), file=sys.stderr)
-        target = part if part in status else next(iter(status))
-        if bad == "fail" or status[target] == "ok":
-            status[target] = bad
+        if part not in status:
+            unowned[path] = bad
+            continue
+        if bad == "fail" or status[part] == "ok":
+            status[part] = bad
         if mode and part in modes and (bad == "fail" or modes[part][mode] == "ok"):
             modes[part][mode] = bad
     prev_cen = census_totals(census(args.previous)[0])
@@ -1483,9 +1554,9 @@ def main():
         base_regressed += census_regressions(census_totals(cen_rows), base_cen)
     # An expired cosmetic ruling (still firing or not) is a warning: yellow, not a pass.
     regressed += [f"divergence ledger: {w}" for w in rl_warnings]
-    if any(s == "fail" for s in status.values()):
+    if any(s == "fail" for s in status.values()) or "fail" in unowned.values():
         verdict, code = "RED", 1
-    elif any(s in ("incomplete", "missing") for s in status.values()):
+    elif any(s in ("incomplete", "missing") for s in status.values()) or unowned:
         verdict, code = "INCOMPLETE", 2
     elif regressed or base_regressed:
         verdict, code = "REGRESSED", 2
@@ -1516,7 +1587,7 @@ def main():
             lines.append(f"| {p} | {icon.get(status[p], status[p])} | {cells[0]} | {cells[1]} |")
         lines.append("")
         by_mode = mode_verdicts(modes)
-        lines.append("By mode (" + ", ".join(modes) + "): " + "; ".join(
+        lines.append("By mode (parts: " + ", ".join(modes) + "): " + "; ".join(
             f"`--new-stack={m}` " + (f"**{v}** ({', '.join(ps)})" if ps else v)
             for m, (v, ps) in by_mode.items()) + ".\n")
     else:
@@ -1525,7 +1596,7 @@ def main():
         for p in expected:
             lines.append(f"| {p} | {icon.get(status[p], status[p])} |")
         lines.append("")
-    section_jsonl_problems(args.inp, jsonl_problems, lines)
+    section_jsonl_problems(args.inp, jsonl_problems, lines, status)
     prev_name = run_name(args.previous, args.previous_run)
     base_name = run_name(baseline, args.baseline_run)
     if prev_name:
@@ -1558,7 +1629,7 @@ def main():
     if "tpcc" in expected:
         section_tpcc(load(args.inp, "tpcc.json"), cur_tpcc, cur_tpcc_fb, cur_tpcc_strict,
                      tpcc_strict_routes(args.inp), tpcc_strict_routes(args.previous),
-                     tpcc_strict_blocks(args.inp), lines)
+                     tpcc_strict_blocks(args.inp), lines, {m: tpcc_latency(args.inp, m) for m in MODES})
     if "integrationtest" in expected:
         section_integration(load(args.inp, "integrationtest.json"), cur_it, prev_it, lines, accepted)
     if cen_rows or cen_problems:
@@ -1578,7 +1649,9 @@ def main():
         os.remove(notice)
     if verdict == "RED" and run_verdict(args.previous) != "RED":
         with open(notice, "w") as f:
-            f.write(turned_red_notice(args.title, status, wrong, prev_name, modes))
+            other = [f"`{os.path.relpath(p, args.inp)}`: not JSON, and not a file of this run's parts"
+                     for p, bad in sorted(unowned.items()) if bad == "fail"]
+            f.write(turned_red_notice(args.title, status, wrong, prev_name, modes, other))
 
     with open(args.out, "w") as f:
         f.write("\n".join(lines))

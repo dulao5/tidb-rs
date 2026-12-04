@@ -107,7 +107,17 @@ row-value `IN` variants) against database `tpcc` loaded by `scripts/tpcc-prepare
 `c_last`, `district`, `orders` (`o_carrier_id IS NULL` and non-NULL), `new_order` bounds, and
 `information_schema.tikv_region_status` region boundaries from A, adds deterministic edge cases
 (missing keys, `ol_o_id < 20` boundary, duplicate/unsorted IN lists, region boundaries), and runs
-every case via text and prepared protocols (and `--plan-cache`).
+every case via text and prepared protocols (and `--plan-cache`). It also times every statement's
+round trip on A and on B (#722) and prints p50 / p95 / p99 per TPC-C transaction type (the template's
+prefix: `new_order`, `payment`, `order_status`, `delivery`, `stock_level`), also written to
+`<out-dir>/latency.json` with the histogram's non-empty slots. The histogram is sysbench 1.0's
+(`--histogram`: 1024 logarithmic slots from 0.001 to 100000 ms); a percentile is the first slot whose
+cumulative count reaches it, as `tools/weekly/run.sh` reads sysbench's. Only statements both sides
+answered are timed (an error's round trip is not a statement's latency; `not_timed` counts the rest),
+so A's and B's numbers cover the same statements. Timing is a side record: verdicts, counts and the
+exit status are the same with or without it. The round trip includes the driver's PREPARE on a
+statement's first prepared execution (its statement cache), and the route probe and comparison are not
+timed.
 
 `file PATH [--setup FILE] [--no-prepared]`: statements separated by `;` (outside quotes and
 comments), or one per line if the file has no `;`. `#`/`--` comment lines between statements
