@@ -119,6 +119,12 @@ impl Executor for StreamAggExec {
         &mut self.base.base
     }
 
+    /// `IsChildReturnEmpty` for `aggExecutorTreeInputEmpty` (D12.6).
+    // glue: M-IFACE (type assertion in aggExecutorTreeInputEmpty)
+    fn agg_is_child_return_empty(&self) -> Option<bool> {
+        Some(self.is_child_return_empty)
+    }
+
     /// Open implements the Executor Open interface.
     ///
     /// Go's `defer closeBaseExecutor(&e.BaseExecutor)` recovers a panic of `OpenSelf`; here

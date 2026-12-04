@@ -25,8 +25,9 @@ zerocopy = "0.8"
 # Arc<Column> without weak references: uniqueness checks are a load, not a compare-exchange
 # (std Arc::get_mut / make_mut CAS the weak count on every column write; N5a 3.2).
 triomphe = "0.1"
-# Go sync.Mutex of syncAllocator (mapping rule M-LOCK).
-parking_lot = "0.12"
+# Go sync.Mutex of syncAllocator and the RWMutexes of RowContainer (mapping rule M-LOCK;
+# `arc_lock`: RowContainer's writer locks every reader's lock, held by Arc guards).
+parking_lot = { version = "0.12", features = ["arc_lock"] }
 
 [dev-dependencies]
 # The govec vectors are committed as .jsonl.gz.

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bitmap;
 pub mod blocked;
 pub mod config;
 pub mod contextutil;

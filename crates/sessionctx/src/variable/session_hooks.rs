@@ -2530,8 +2530,7 @@ fn ss_tidb_enable_clustered_index(s: &mut SessionVars, val: &str) -> Result<(), 
 
 // go-part: defaultSysVars (sysvar.go:L2612 tidb_hash_join_version SetSession closure) L1
 fn ss_tidb_hash_join_version(s: &mut SessionVars, val: &str) -> Result<(), Error> {
-    // joinversion.IsOptimizedVersion: strings.ToLower(v) == HashJoinVersionOptimized
-    s.use_hash_join_v2 = gostd::to_lower(val) == "optimized";
+    s.use_hash_join_v2 = super::joinversion::is_optimized_version(val);
     Ok(())
 }
 

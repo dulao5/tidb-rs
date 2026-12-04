@@ -2484,6 +2484,30 @@ pub fn get_physical_table_id(t: &dyn tidb_infoschema::table::Table) -> i64 {
     t.meta().id
 }
 
+impl ExecutorBuilder {
+    /// buildHashJoin builds hash join v1 (`join.HashJoinV1Exec`, D12.6) from a
+    /// `PhysicalHashJoin`. The physical hash join is D10.1 (task VSJ-03, not merged): no plan
+    /// of that kind exists yet, so `build` has no branch for it; the executor is
+    /// `crate::join::hash_join_v1::HashJoinV1Exec` (spec `specs/D12.6-hash-join/spec.md` §3).
+    // glue: stub of executorBuilder.buildHashJoin, blocked-by:D10.1 (PhysicalHashJoin is VSJ-03, not merged; the executor is ported, spec D12.6 §3)
+    pub fn build_hash_join(&mut self, v: &Plan) -> Option<Box<dyn Executor>> {
+        let _ = v;
+        self.err = Some(blocked("D10.1", "hash join (PhysicalHashJoin)"));
+        None
+    }
+}
+
+/// extractUsedColumnsInJoinOtherCondition: the columns of the other join conditions, for
+/// hash join v2 (`buildHashJoinV2` is its only caller; VS-HashJoinV2).
+// glue: stub of extractUsedColumnsInJoinOtherCondition, blocked-by:D12.6 (hash join v2 only, VS-HashJoinV2)
+pub fn extract_used_columns_in_join_other_condition(
+    expr: &[ExprRef],
+    col_pos: &HashMap<i64, usize>,
+) -> Result<Vec<usize>, Error> {
+    let _ = (expr, col_pos);
+    Err(blocked("D12.6", "hash join v2 (VS-HashJoinV2)"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
