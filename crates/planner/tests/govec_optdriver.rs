@@ -99,14 +99,15 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.12", 4),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
+    // Joins: logical optimization stops at the column pruning of a join (LogicalJoin.PruneColumns,
+    // a stub until the join builder's part B).
+    ("D09.3", 6),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
     // Subqueries.
     ("D09.6", 2),
-    // Joins: logical optimization stops at the column pruning of a join (LogicalJoin.PruneColumns).
-    ("D09.7", 6),
 ];
 
 fn vectors() -> String {
