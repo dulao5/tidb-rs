@@ -73,7 +73,8 @@ python3 tools/weekly/report.py --in /tmp/weekly --parts ab --out /tmp/weekly/rep
 A read an approved ruling of the divergence ledger covers is `ruled` (`docs/testing/rulings.md`):
 shown and counted, not RED. A weekly (full) run also writes `rulings-run.tsv`, kept as the
 `weekly-rulings-hits` artifact; the report audits the ledger over the last N full runs (N =
-`[audit] runs` in `docs/testing/rulings.toml`): a ruling the comparator can match that had no hit
+`[audit] runs` in `docs/testing/rulings.toml`; the earlier runs are completed, not cancelled runs on
+the default branch, as for the "last run" and baseline, #736): a ruling the comparator can match that had no hit
 in any of them is RED, an expired cosmetic ruling a warning (REGRESSED).
 
 A `mismatch` makes the run RED unless it is listed in `integrationtest-expected.json`: accepted

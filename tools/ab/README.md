@@ -115,8 +115,11 @@ prefix: `new_order`, `payment`, `order_status`, `delivery`, `stock_level`), also
 cumulative count reaches it, as `tools/weekly/run.sh` reads sysbench's. Only statements both sides
 answered are timed (an error's round trip is not a statement's latency; `not_timed` counts the rest),
 so A's and B's numbers cover the same statements. Timing is a side record: verdicts, counts and the
-exit status are the same with or without it. The round trip includes the driver's PREPARE on a
-statement's first prepared execution (its statement cache), and the route probe and comparison are not
+exit status are the same with or without it. A prepared execution in which `ab` sent a PREPARE on
+either side (the text's first use on that connection, after a reconnect, or a fresh / stale re-prepare)
+is not timed either, and `not_timed_prepare` counts those (#736): its round trip is not an EXECUTE's.
+Limit: a statement that mysql_async evicts from its own statement cache and prepares again is not seen
+by `ab`, so that execution is still timed with its PREPARE. The route probe and comparison are not
 timed.
 
 `file PATH [--setup FILE] [--no-prepared]`: statements separated by `;` (outside quotes and
