@@ -1,6 +1,6 @@
 # VS-Join：多表连接纵向切片计划
 
-状态：规划草案（2026-12-05，待评审；只写 spec，无实现代码）。类型：跨块的纵向切片排期、集成与收口计划，不是新的功能块，也不是例外。承接 [VS2 计划](../VS2-sysbench-readonly/plan.md) §7.2 命名的后续切片 `VS-Join`，依据 #702（I0：Go v8.5.8 TPC-H SF1 时间拆分）与 #609 / #612 的 C5 准则。
+状态：规划草案（2026-12-05，待评审；只写 spec，无实现代码）。§9.1 两项已由负责人于 2026-12-05 批复（均选 A）。类型：跨块的纵向切片排期、集成与收口计划，不是新的功能块，也不是例外。承接 [VS2 计划](../VS2-sysbench-readonly/plan.md) §7.2 命名的后续切片 `VS-Join`，依据 #702（I0：Go v8.5.8 TPC-H SF1 时间拆分）与 #609 / #612 的 C5 准则。
 
 相关：[ROADMAP](../ROADMAP.md)、[宪章](../../CONSTITUTION.md)（第四条 3 边界桩、第七条 4 端到端不退化、第九条 决定权）、[CLAUDE.md](../../CLAUDE.md)（规则 12 日志对齐、13 原型冻结、14 重算子核壳分离、15 在途上限与切片收口）、[D09.3 join 构建 spec](../D09.3-join-build/spec.md)（§3.8 最小块序列）、[VS2 计划](../VS2-sysbench-readonly/plan.md)、[实例级计划缓存 spec（A3）](../exceptions/A3-plan-cache/spec.md)、[并发与内存记账 spec（N3 / A1）](../exceptions/N3-A1-concurrency-memory/spec.md)、[计划树表示 spec（N1）](../exceptions/N1-plan-representation/spec.md)。
 
@@ -22,7 +22,7 @@
    - **join 重排默认走新框架**：`tidb_opt_enable_advanced_join_reorder` 默认 `ON`（`sessionctx/variable/tidb_vars.go:1455`），`JoinReOrderSolver.Optimize` 直接进 `joinorder.Optimize`（`planner/core/rule_join_reorder.go:281-285`，冲突检测 + 贪心）。D09.3 spec §3.8 设想的旧贪心 / DP 路径只在变量为 `OFF` 时走。本切片移植新框架，旧路径留 `blocked` 桩（§9.2）。
    - **hash join 默认 v1**：`tidb_hash_join_version` 默认 `legacy`（`tidb_vars.go:1675`）。本切片移植 v1；v2（`optimized`）留 `blocked` 桩，转命名切片 `VS-HashJoinV2`。
    - **落盘**：v1 在 `tidb_enable_tmp_storage_on_oom=ON`（默认）时给行容器挂落盘动作。#702 实测 22 条查询峰值内存最大 336.7 MiB（Q18），**全部 0 字节落盘**（默认 `tidb_mem_quota_query` 1 GiB）。本切片只移植行容器的内存部分，落盘归 `VS-Spill`；超额时的行为差异见 §9.1 决定 2。
-5. **负责人决定（§9.1）**：两项——子查询 join 的归属（推荐交给 `VS-Subquery`），以及落盘前的超额行为（推荐按 Go 的超额错误报错并登记裁定）。其余均为维护者已定（§9.2）。
+5. **负责人决定（§9.1，已批复）**：子查询 join 交给 `VS-Subquery`；落盘移植前超额时报 Go 的 8175 并登记裁定。其余均为维护者已定（§9.2）。
 
 ---
 
@@ -204,7 +204,7 @@ Q5、Q7、Q8、Q9、Q10、Q12、Q14、Q19 同 6.2 第 2、3 条；Stock-Level �
 
 | 命名切片 | 范围 |
 |---|---|
-| `VS-Subquery`（VS2 已命名，扩充） | VSJ-08 全部 66 个函数（若 §9.1 决定 1 采纳 A），加上 LeftOuterSemi / NAAJ / Apply 执行器 / 量化比较 |
+| `VS-Subquery`（VS2 已命名，扩充） | VSJ-08 全部 66 个函数（§9.1 决定 1），加上 LeftOuterSemi / NAAJ / Apply 执行器 / 量化比较 |
 | `VS-HashJoinV2`（新） | hash join v2 全部 246 个函数 |
 | `VS-JoinReorder-Alt`（新） | 旧 join 重排 56 个函数、重排 DP、IndexMergeJoin 执行器 22 个函数、`tidb_opt_enable_alternative_logical_plans` 的相关轮次 |
 | `VS-Spill`（VS2 已命名，扩充） | 行容器落盘、排序行容器、hash join v1 建表侧落盘动作 |
@@ -231,14 +231,14 @@ Q5、Q7、Q8、Q9、Q10、Q12、Q14、Q19 同 6.2 第 2、3 条；Stock-Level �
 
 ## 9. 决定（按宪章第九条拆分）
 
-### 9.1 负责人决定（待批复）
+### 9.1 负责人决定（2026-12-05 已批复：决定 1 选 A，决定 2 选 A）
 
-**决定 1：子查询改写成的 join（VSJ-08，66 个函数）归哪个切片**（范围与关卡）
+**决定 1：子查询改写成的 join（VSJ-08，66 个函数）归哪个切片**（范围与关卡）——**已批复 A**
 
 - **A（推荐）**：移交 `VS-Subquery`，在 VS-Join 第一期验收后紧接开工。理由：VSJ-08 的函数全部是子查询改写与去关联（D09.2 / D09.6），与 `VS-Subquery` 的范围完全重叠；放在 VS-Join 里会让在途块再多 2 个（D09.6、D09.2），且其验收（Q2/Q11/Q17/Q18/Q21）离不开 Apply 与 semi join 的全部变体。
 - B：并入 VS-Join 第二期。好处是 TPC-H 22 条中 VS-Join 一次覆盖 14 条；代价是第二期变长、在途块更多。
 
-**决定 2：落盘移植之前，hash join / index join 超过 `tidb_mem_quota_query` 时的行为**（与 Go 的用户可见差异）
+**决定 2：落盘移植之前，hash join / index join 超过 `tidb_mem_quota_query` 时的行为**（与 Go 的用户可见差异）——**已批复 A**；`rulings.toml` 条目随 VSJ-04 一起提交
 
 - **A（推荐）**：不注册落盘动作，超额时按 Go 的动作链走到取消，返回 Go 的超额错误（8175，文案与 Go 相同）；在 `docs/testing/rulings.toml` 登记这一差异，`VS-Spill` 完成后撤销。依据：#702 实测 22 条 TPC-H 峰值 ≤ 336.7 MiB、全部 0 字节落盘（默认额度 1 GiB），C5 场景不受影响；TPC-C 读查询的 join 规模更小。
 - B：把行容器落盘（D01.10 落盘部分约 29 个函数 + hash join v1 建表侧落盘动作）提前到 VS-Join 第一期。行为与 Go 完全一致，但第一期多约 450 行 Go 和一套磁盘临时文件的测试。

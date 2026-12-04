@@ -1,6 +1,6 @@
 # VS-Join：tasks
 
-状态截至 2026-12-05：[plan.md](plan.md) 待评审，§9.1 两项待负责人批复。逐函数清单见 [functions.tsv](functions.tsv)。
+状态截至 2026-12-05：[plan.md](plan.md) 待评审；§9.1 两项负责人已批复（均选 A）。逐函数清单见 [functions.tsv](functions.tsv)。
 
 **通用完成条件**（下表不再重复，同 VS2 tasks.md）：
 - 所含函数 `scripts/converge.py --block <块> --part specs/VS-Join/functions.tsv --item <工作项>` 达到 100%；
@@ -33,8 +33,8 @@
 | VSJ-12 | 路由器放开派生表；第二期验收与收口 | glue（router） | — | VSJ-10、VSJ-11 | 原型派生表路径 | plan §6.3 | 待开始 |
 | VSJ-09 | join hint 告警、`popTableHints`；Stock-Level 带 hint 版 | D13.3 | 7 / 87 | D02.2 hint 语法、VSJ-05b | none | Stock-Level 带 hint 版 `tools/ab tpcc` 0 mismatch | 等 D02.2 |
 
-## 移交（待 plan §9.1 决定 1）
+## 移交（plan §9.1 决定 1，已批复）
 
 | # | 任务 | 去向 |
 |---|---|---|
-| VSJ-08 | 子查询改写成的 semi / anti / outer join（Q2、Q11、Q17、Q18、Q21），66 个函数 / 1,722 行 | 推荐 `VS-Subquery` |
+| VSJ-08 | 子查询改写成的 semi / anti / outer join（Q2、Q11、Q17、Q18、Q21），66 个函数 / 1,722 行 | `VS-Subquery` |
