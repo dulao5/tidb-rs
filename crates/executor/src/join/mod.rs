@@ -1,0 +1,13 @@
+//! Go's `pkg/executor/join`: hash join v1 and its joiners (block D12.6, task VSJ-04; spec
+//! `specs/D12.6-hash-join/spec.md`). Hash join v2, the null-aware anti joins, Apply and the
+//! spill are not ported (spec §2.1).
+
+pub mod concurrent_map;
+pub mod hash_join_base;
+pub mod hash_join_v1;
+pub mod hash_join_v1_core;
+pub mod hash_table_v1;
+pub mod joiner;
+
+#[cfg(test)]
+mod tests;
