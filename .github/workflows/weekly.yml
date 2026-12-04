@@ -171,24 +171,35 @@ jobs:
           pattern: part-*
           path: results
       - name: Previous run and baseline
-        # The previous run: the newest `<mode>-results` artifact of an earlier run on this
-        # branch, whatever its verdict ("Against the last run", the "last run" columns; #510).
-        # The baseline: the newest `<mode>-baseline` artifact, uploaded only by GREEN runs (or
-        # accepted by hand), so a regression stays reported until it is fixed or accepted,
+        # The previous run: the newest `<mode>-results` artifact of an earlier run on the
+        # default branch, whatever its verdict ("Against the last run", the "last run" columns;
+        # #510). The baseline: the newest `<mode>-baseline` artifact, uploaded only by GREEN runs
+        # (or accepted by hand), so a regression stays reported until it is fixed or accepted,
         # instead of becoming next week's normal (#140 review). Both looked up by name, not as
-        # "the last successful run": before Friday's weekly that is Thursday's nightly. The
-        # report names each by its own report.md and run id.
+        # "the last successful run": before Friday's weekly that is Thursday's nightly. Only
+        # completed runs count, never cancelled ones, and only runs on the default branch, so a
+        # cancelled run or a dispatch on a PR branch is never the comparison, and a dispatch on a
+        # PR branch is compared with main (#722). The report names each by its own report.md and
+        # run id.
         id: earlier
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ needs.plan.outputs.mode }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           newest() {
-            gh api "repos/${{ github.repository }}/actions/artifacts?name=$1&per_page=100" \
+            local id
+            for id in $(gh api "repos/${{ github.repository }}/actions/artifacts?name=$1&per_page=100" \
               --jq '.artifacts[] | select(.expired | not)
                     | select(.workflow_run.id != ${{ github.run_id }})
-                    | select(.workflow_run.head_branch == "${{ github.ref_name }}")
-                    | .workflow_run.id' | head -1
+                    | select(.workflow_run.head_branch == env.DEFAULT_BRANCH)
+                    | .workflow_run.id'); do
+              if [ "$(gh api "repos/${{ github.repository }}/actions/runs/$id" \
+                    --jq '.status == "completed" and .conclusion != "cancelled"')" = true ]; then
+                echo "$id"
+                return
+              fi
+            done
           }
           for kind in results baseline; do
             dir=previous; [ "$kind" = baseline ] && dir=baseline
@@ -198,28 +209,36 @@ jobs:
               gh run download "$id" -n "$MODE-$kind" -D "$dir"
               echo "${kind}_run=$id" >> "$GITHUB_OUTPUT"
             else
-              echo "no earlier $MODE-$kind on ${{ github.ref_name }}"
+              echo "no earlier $MODE-$kind of a completed run on $DEFAULT_BRANCH"
             fi
           done
       - name: Rulings history
         # The hit audit of the divergence ledger (#262, docs/testing/rulings.md) looks at the
         # last N full runs ([audit] runs): this one plus the `weekly-rulings-hits` artifacts of
-        # up to N-1 earlier runs on this branch, newest first (only full runs upload one).
+        # up to N-1 earlier runs, newest first (only full runs upload one). As for the previous
+        # run and the baseline, only completed, not cancelled runs on the default branch count
+        # (#736): a cancelled run's partial rulings-run.tsv would make a ruling look unhit.
         if: needs.plan.outputs.mode == 'weekly'
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           n=$(python3 -c "import tomllib; print(tomllib.load(open('docs/testing/rulings.toml', 'rb'))['audit']['runs'])")
           i=0
           for id in $(gh api "repos/${{ github.repository }}/actions/artifacts?name=weekly-rulings-hits&per_page=100" \
             --jq '.artifacts[] | select(.expired | not)
                   | select(.workflow_run.id != ${{ github.run_id }})
-                  | select(.workflow_run.head_branch == "${{ github.ref_name }}")
-                  | .workflow_run.id' | head -n $((n - 1))); do
+                  | select(.workflow_run.head_branch == env.DEFAULT_BRANCH)
+                  | .workflow_run.id'); do
+            [ "$i" -ge $((n - 1)) ] && break
+            if [ "$(gh api "repos/${{ github.repository }}/actions/runs/$id" \
+                  --jq '.status == "completed" and .conclusion != "cancelled"')" != true ]; then
+              continue
+            fi
             gh run download "$id" -n weekly-rulings-hits -D "rulings-history/$(printf %02d "$i")-$id"
             i=$((i + 1))
           done
-          echo "$i earlier full run(s) for the hit audit (N = $n)"
+          echo "$i earlier full run(s) on $DEFAULT_BRANCH for the hit audit (N = $n)"
       - name: Report
         id: report
         run: |

@@ -947,10 +947,10 @@ class ModesSideBySideTest(unittest.TestCase):
                           "point_select t1: 0.900 / 4.500 → 0.900 / 4.500 | 12.2 / 9.5 | — (all on the PoC) |", text)
             self.assertIn("| 12.2 / 9.5 | 10.0% (10 / 100) |", text)
             # TPC-H: nearest-rank p50 / p99 over the per-query times (Q4 failed on tidb-rs in fallback).
-            self.assertIn("| tpch | `off` | ok | 10 match, 0 mismatch, 0 unsupported | 20.00 / 40.00 → 40.00 / 80.00 |"
-                          " not recorded | — (all on the PoC) |", text)
-            self.assertIn("| tpch | `fallback` | ok | 10 match, 0 mismatch, 2 unsupported | 20.00 / 40.00 → "
-                          "40.00 / 60.00 | not recorded | not recorded |", text)
+            self.assertIn("| tpch | `off` | ok | 10 match, 0 mismatch, 0 ruled, 0 both error, 0 unsupported | "
+                          "20.00 / 40.00 → 40.00 / 80.00 | not recorded | — (all on the PoC) |", text)
+            self.assertIn("| tpch | `fallback` | ok | 10 match, 0 mismatch, 0 ruled, 0 both error, 2 unsupported | "
+                          "20.00 / 40.00 → 40.00 / 60.00 | not recorded | not recorded |", text)
 
     def test_turned_red_notice_names_the_mode(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1040,6 +1040,175 @@ class CutOffResultsTest(unittest.TestCase):
             text = read(out)
             self.assertTrue(text.startswith("**RED**"), text[:80])
             self.assertIn("- **`part-integrationtest/ab-integrationtest/results.jsonl` line 2: not JSON** (", text)
+
+
+def tpcc_latency_file(d, groups, not_timed=0, not_timed_prepare=None):
+    """A latency.json as `ab tpcc` writes it (#722): {txn: (count, (A p50, p95, p99), (B ...))}.
+    `not_timed_prepare` is left out unless given, as in a file from before #736."""
+    doc = {"unit": "ms", "not_timed": not_timed, "groups": {}}
+    if not_timed_prepare is not None:
+        doc["not_timed_prepare"] = not_timed_prepare
+    for txn, (n, a, b) in groups.items():
+        doc["groups"][txn] = {side: {"count": n, "p50_ms": p[0], "p95_ms": p[1], "p99_ms": p[2],
+                                     "buckets": [[p[0], n]]}
+                              for side, p in (("A", a), ("B", b))}
+    write(d, "latency.json", doc)
+
+
+class TpccLatencyTest(unittest.TestCase):
+    """#722: tpcc latency per transaction type and mode, from tidb-ab's latency.json."""
+
+    def tpcc_run(self, d):
+        write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+        write(d, "tpcc-classified.json", classified(unsupported=3))
+        fb = classified()
+        fb["totals"].update(ruled=1, both_error=2)
+        write(d, "tpcc-fallback-classified.json", fb)
+        tpcc_latency_file(f"{d}/ab-tpcc", {
+            "stock_level": (4, ("1.100", "1.500", "2.000"), ("1.200", "1.800", "2.500")),
+            "order_status": (10, ("0.500", "0.700", "0.900"), ("0.600", "0.800", "1.000")),
+        }, not_timed=3)
+        tpcc_latency_file(f"{d}/ab-tpcc-fallback", {
+            "order_status": (12, ("0.510", "0.710", "0.910"), ("0.650", "0.850", "1.050")),
+        })
+
+    def test_side_by_side_has_tpcc_latency_per_transaction(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.tpcc_run(d)
+            rc, first = report(d, parts="tpcc")
+            self.assertEqual(rc, 0, first)
+            text = read(f"{d}/report.md")
+            # Same cell format as sysbench: p50 / p99, Go TiDB → tidb-rs; TPC-C's transaction order.
+            self.assertIn("| tpcc | `off` | ok | 10 match, 0 mismatch, 0 ruled, 0 both error, 3 unsupported | "
+                          "order_status: 0.500 / 0.900 → 0.600 / 1.000<br>stock_level: 1.100 / 2.000 → "
+                          "1.200 / 2.500 |", text)
+            self.assertIn("| tpcc | `fallback` | ok | 10 match, 0 mismatch, 1 ruled, 2 both error, 0 unsupported | "
+                          "order_status: 0.510 / 0.910 → 0.650 / 1.050 |", text)
+
+    def test_tpcc_section_has_p50_p95_p99_per_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.tpcc_run(d)
+            self.assertEqual(report(d, parts="tpcc")[0], 0)
+            text = read(f"{d}/report.md")
+            self.assertIn("| transaction | mode | statements timed | Go TiDB p50 / p95 / p99 | "
+                          "tidb-rs p50 / p95 / p99 |", text)
+            self.assertIn("| order_status | `off` | 10 | 0.500 / 0.700 / 0.900 | 0.600 / 0.800 / 1.000 |", text)
+            self.assertIn("| stock_level | `off` | 4 | 1.100 / 1.500 / 2.000 | 1.200 / 1.800 / 2.500 |", text)
+            self.assertIn("| order_status | `fallback` | 12 | 0.510 / 0.710 / 0.910 | 0.650 / 0.850 / 1.050 |",
+                          text)
+            self.assertIn("Not timed (an error on either side): 3 (`off`), 0 (`fallback`).", text)
+            # Files from before #736 carry no PREPARE count: no such line.
+            self.assertNotIn("Not timed (a PREPARE in the round trip)", text)
+            self.assertIn("mysql_async evicts from its own statement cache", text)
+
+    def test_tpcc_not_timed_prepare_per_mode(self):
+        # #736: prepared executions whose round trip included a PREPARE, per mode; a mode whose
+        # latency.json has no such count shows "—", not 0.
+        with tempfile.TemporaryDirectory() as d:
+            self.tpcc_run(d)
+            tpcc_latency_file(f"{d}/ab-tpcc", {
+                "order_status": (10, ("0.500", "0.700", "0.900"), ("0.600", "0.800", "1.000")),
+            }, not_timed=3, not_timed_prepare=23)
+            self.assertEqual(report(d, parts="tpcc")[0], 0)
+            text = read(f"{d}/report.md")
+            self.assertIn("Not timed (an error on either side): 3 (`off`), 0 (`fallback`).", text)
+            self.assertIn("Not timed (a PREPARE in the round trip): 23 (`off`), — (`fallback`).", text)
+
+    def test_latency_changes_no_status(self):
+        # Latency is reported only: a mismatch is RED with or without it, and a run without
+        # latency.json (an older run, or tidb-ab stopped early) is not marked down for it.
+        with tempfile.TemporaryDirectory() as d:
+            self.tpcc_run(d)
+            os.makedirs(f"{d}/ab-tpcc-fallback", exist_ok=True)
+            with open(f"{d}/ab-tpcc-fallback/results.jsonl", "w") as f:
+                f.write(json.dumps({"template": "os_customer_by_id", "protocol": "text",
+                                    "verdict": "mismatch", "query": "select 1"}) + "\n")
+            self.assertEqual(report(d, parts="tpcc")[0], 1)
+            self.assertIn("| tpcc | **FAIL** | ok | **FAIL** |", read(f"{d}/report.md"))
+        with tempfile.TemporaryDirectory() as d:
+            self.tpcc_run(d)
+            os.remove(f"{d}/ab-tpcc/latency.json")
+            self.assertEqual(report(d, parts="tpcc")[0], 0)
+            text = read(f"{d}/report.md")
+            self.assertIn("3 unsupported | not recorded |", text)
+            self.assertNotIn("Not timed (an error on either side): 3", text)
+
+    def test_unreadable_latency_file_is_not_recorded(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.tpcc_run(d)
+            with open(f"{d}/ab-tpcc/latency.json", "w") as f:
+                f.write('{"groups": ')
+            self.assertEqual(report(d, parts="tpcc")[0], 0)
+            self.assertIn("3 unsupported | not recorded |", read(f"{d}/report.md"))
+
+
+class ReviewFollowUpsTest(unittest.TestCase):
+    """The optional review points of #719, carried into #722."""
+
+    def test_locks_row_without_same_counts_as_the_same(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            write(d, "locks-raw.json", [{"case": "c", "shape": "s"}, {"case": "d", "shape": "s", "same": True}])
+            write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": True}])
+            rc, first = report(d, parts="locks")
+            self.assertEqual(rc, 0, first)
+            self.assertIn("| locks | `off` | ok | 2 / 2 lock cases the same |", read(f"{d}/report.md"))
+
+    def test_by_mode_line_names_parts(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
+            report(d, parts="locks")
+            self.assertIn("By mode (parts: locks): `--new-stack=off` ok; `--new-stack=fallback` ok.",
+                          read(f"{d}/report.md"))
+
+    def unowned(self, d, content):
+        """A clean locks run plus an ab-sysbench/results.jsonl, whose part (ab) the run lacks."""
+        write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+        write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
+        write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": True}])
+        os.makedirs(f"{d}/ab-sysbench")
+        with open(f"{d}/ab-sysbench/results.jsonl", "w") as f:
+            f.write(content)
+
+    def test_cut_off_file_of_no_part_makes_the_run_incomplete(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.unowned(d, json.dumps({"verdict": "match"}) + "\n" + CutOffResultsTest.CUT)
+            rc, first = report(d, parts="locks")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**INCOMPLETE**"), first)
+            text = read(f"{d}/report.md")
+            # No part is blamed for it: locks stays ok.
+            self.assertIn("| locks | ok | ok | ok |", text)
+            self.assertIn("- `ab-sysbench/results.jsonl` line 2: the last line is cut off (tidb-ab stopped "
+                          "mid-write); `ab` is not a part of this run, so the run is INCOMPLETE", text)
+
+    def test_malformed_file_of_no_part_makes_the_run_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.unowned(d, "not json\n" + json.dumps({"verdict": "match"}) + "\n")
+            rc, first = report(d, parts="locks")
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
+            text = read(f"{d}/report.md")
+            self.assertIn("| locks | ok | ok | ok |", text)
+            self.assertIn("- **`ab-sysbench/results.jsonl` line 1: not JSON** (", text)
+            self.assertIn("`ab` is not a part of this run, so the run is RED", text)
+            notice = read(f"{d}/turned-red.md")
+            self.assertIn("Failing parts: none.", notice)
+            self.assertIn("- `ab-sysbench/results.jsonl`: not JSON, and not a file of this run's parts", notice)
+
+    def test_scan_jsonl_does_not_take_a_sibling_with_a_longer_name(self):
+        sys.path.insert(0, HERE)
+        import report as r
+        with tempfile.TemporaryDirectory() as d:
+            for run, content in (("run1", '{"verdict": "match"}\n'), ("run10", '{"verdict": "ma')):
+                os.makedirs(f"{d}/{run}/ab-tpcc")
+                with open(f"{d}/{run}/ab-tpcc/results.jsonl", "w") as f:
+                    f.write(content)
+            r.JSONL_PROBLEMS.clear()
+            self.assertEqual(len(r.scan_jsonl(f"{d}/run10")), 1)
+            self.assertEqual(r.scan_jsonl(f"{d}/run1"), {})
+            r.JSONL_PROBLEMS.clear()
 
 
 if __name__ == "__main__":

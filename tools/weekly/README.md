@@ -18,17 +18,18 @@ The parts run in parallel jobs, each against its own cluster (`run.sh <part> <ou
 | `faults` | `tools/ab/faults/run.sh` (`--new-stack=off` and `--new-stack=fallback` side by side, #612; needs passwordless sudo, which GitHub's hosted runners have) | 3 TiKV |
 | `locks` | `tools/ab/locks/mixed_locks.py` with `lockgen` (`--new-stack=off` and `--new-stack=fallback` side by side, #612) | 1 TiKV |
 | `tpch` | TPC-H queries 1-22 (`tpch/queries.sql`, from go-tpc) on `tiup bench tpch prepare --sf 1` data: `tidb-ab` result comparison and per-query time on both sides (`tpch_time.py`, median of 3), for `--new-stack=off` and `--new-stack=fallback` side by side (#612). SF 1 because `tiup bench` takes an integer scale factor; loading takes about 6 minutes | 1 TiKV |
-| `tpcc` | TPC-C read workload (`ab tpcc`, #626) on `scripts/tpcc-prepare.sh` data (`W=1`, 4 splits): `tidb-ab` result comparison + `classify.py` across `--new-stack=off` (`tpcc`), `--new-stack=fallback` (`tpcc-fallback`), and `--new-stack=strict` (`tpcc-strict`, with `tidbrs_route_total` and boundary-stub tracking) | 1 TiKV |
+| `tpcc` | TPC-C read workload (`ab tpcc`, #626) on `scripts/tpcc-prepare.sh` data (`W=1`, 4 splits): `tidb-ab` result comparison + `classify.py` across `--new-stack=off` (`tpcc`), `--new-stack=fallback` (`tpcc-fallback`), and `--new-stack=strict` (`tpcc-strict`, with `tidbrs_route_total` and boundary-stub tracking); each round's `latency.json` has every statement's round trip on both sides per transaction type (#722) | 1 TiKV |
 | `integrationtest` | TiDB v8.5.8's `tests/integrationtest` (shallow, sparse clone of pingcap/tidb) through `ab integrationtest` in hybrid mode: every statement on Go TiDB, the reads also on tidb-rs and compared; the playground gets `tools/ab/integrationtest.toml`, `TZ=Asia/Shanghai`. All 246 test files, see below | 1 TiKV |
 
 `report.py` turns the parts' JSON into the report:
 
 - the verdict, commit, and the TiKV build in use (recorded from each part's PD check);
 - the status of every part, and for the parts that run `--new-stack=off` and `--new-stack=fallback` side by side (sysbench, faults, locks, tpch, tpcc) the status of each mode on its own, with one verdict line per mode, so that a red `fallback` round does not hide a green `off` round, or the reverse (#706);
-- the two modes side by side per suite: status, results (match / mismatch, or errors, wrong reads, lock cases), p50 / p99 latency of Go TiDB and tidb-rs (sysbench: per event from sysbench's `--histogram`; TPC-H: over the per-query times; the other suites are not timed), CPU seconds of each server over the mode's round (`<part>-cpu.tsv`), and the share of statements the fallback tidb-rs ran on the PoC (`<part>-fallback-routes.txt`, `tidbrs_route_total`);
+- the two modes side by side per suite: status, results (match / mismatch, or errors, wrong reads, lock cases), p50 / p99 latency of Go TiDB and tidb-rs (sysbench: per event from sysbench's `--histogram`; TPC-H: over the per-query times; TPC-C: per statement and transaction type, from `ab tpcc`'s `latency.json`, #722; faults and locks are correctness scenarios and not timed), CPU seconds of each server over the mode's round (`<part>-cpu.tsv`), and the share of statements the fallback tidb-rs ran on the PoC (`<part>-fallback-routes.txt`, `tidbrs_route_total`);
 - agreement per operator (Go's plan), and which operators tidb-rs executed for the first time this week;
 - the new stack (VS1, `specs/VS1-vertical-slice/plan.md` §7.2): how many statements of the strict round ran on the new stack, the fallback reasons (`tidbrs_route_total{engine, reason}`), the boundary stubs named by its 1235 answers, and the agreement per VS1 operator. Its `unsupported` statements are expected and never a failure; a mismatch is RED like any other;
 - sysbench B/A ratios;
+- TPC-C: verdicts per mode and template, and statement latency per transaction type and mode (p50 / p95 / p99 of Go TiDB and tidb-rs, over the statements both answered; #722);
 - the fault scenarios;
 - the lock cases;
 - the integration tests: reads sent to tidb-rs and their verdicts, agreement on what tidb-rs
@@ -38,8 +39,8 @@ The parts run in parallel jobs, each against its own cluster (`run.sh <part> <ou
 
 It compares with two earlier runs of the same mode, and names each (title, verdict and run id, from its own `report.md`):
 
-- the **last run**: the previous run's `<mode>-results` artifact, whatever its verdict. Every run keeps its own, 90 days. "Against the last run" and the "last run" columns use it (#510: they used to compare with the baseline, so the week-48 report compared with week 46, the last GREEN week, not with week 47);
-- the **baseline**: the `<mode>-baseline` artifact, uploaded only by GREEN runs (or by a manual run with `accept_baseline`, never a RED one), kept 90 days. What is still worse than it is listed under "Against the baseline" and keeps the run REGRESSED, so a regression stays reported until it is fixed or accepted, even when the last run was already as bad.
+- the **last run**: the `<mode>-results` artifact of the newest completed run on `main`, whatever its verdict; a cancelled run, or a dispatch on another branch, is never the last run, and a dispatch on another branch is compared with `main` (#722). Every run keeps its own, 90 days. "Against the last run" and the "last run" columns use it (#510: they used to compare with the baseline, so the week-48 report compared with week 46, the last GREEN week, not with week 47);
+- the **baseline**: the `<mode>-baseline` artifact (also of a completed run on `main`), uploaded only by GREEN runs (or by a manual run with `accept_baseline`, never a RED one), kept 90 days. What is still worse than it is listed under "Against the baseline" and keeps the run REGRESSED, so a regression stays reported until it is fixed or accepted, even when the last run was already as bad.
 
 A scheduled run that is not posted in full (the nightly) and turned RED (the last run of the same mode was not RED, or there is none) posts a short notice on #54 with the failing parts (and their failing `--new-stack` modes) and the run's link (`turned-red.md`, written by `report.py`).
 
@@ -72,7 +73,8 @@ python3 tools/weekly/report.py --in /tmp/weekly --parts ab --out /tmp/weekly/rep
 A read an approved ruling of the divergence ledger covers is `ruled` (`docs/testing/rulings.md`):
 shown and counted, not RED. A weekly (full) run also writes `rulings-run.tsv`, kept as the
 `weekly-rulings-hits` artifact; the report audits the ledger over the last N full runs (N =
-`[audit] runs` in `docs/testing/rulings.toml`): a ruling the comparator can match that had no hit
+`[audit] runs` in `docs/testing/rulings.toml`; the earlier runs are completed, not cancelled runs on
+the default branch, as for the "last run" and baseline, #736): a ruling the comparator can match that had no hit
 in any of them is RED, an expired cosmetic ruling a warning (REGRESSED).
 
 A `mismatch` makes the run RED unless it is listed in `integrationtest-expected.json`: accepted
