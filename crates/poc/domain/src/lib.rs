@@ -21,7 +21,6 @@
 
 pub mod keys;
 pub mod min_start_ts;
-pub mod ported_domain;
 pub mod privilege_loader;
 mod registry;
 mod schema_validator;

@@ -276,4 +276,142 @@ async fn schema_ts_lookup_with_and_without_mvcc_storage() {
             ],
         );
     }
+
+    // 4. Domain wires InfoCache::gc_old_version onto ControlRuntime: crossing the >128 version
+    //    delta & >60s threshold queries `mSchemaVersionKey` via `MvccStorage` (`start_ts =
+    //    u64::MAX`), compacts versions older than `oldest_version` while keeping readers pinned at
+    //    `oldest_version` intact, and shuts down cleanly in `Domain::close()`.
+    {
+        let store = Arc::new(StoreWithMvcc::new());
+        let mut schema_ver_key = Vec::new();
+        schema_ver_key.extend_from_slice(b"m");
+        tidb_codec::encode_bytes(&mut schema_ver_key, b"SchemaVersionKey");
+        tidb_codec::encode_uint(&mut schema_ver_key, u64::from(b's'));
+        store.mvcc.write().insert(
+            schema_ver_key.clone(),
+            MvccInfo {
+                has_lock: false,
+                writes: vec![
+                    MvccWrite {
+                        write_type: MvccWriteType::Put,
+                        start_ts: 200,
+                        commit_ts: 201,
+                        short_value: b"150".to_vec(),
+                    },
+                    MvccWrite {
+                        write_type: MvccWriteType::Put,
+                        start_ts: 50,
+                        commit_ts: 51,
+                        short_value: b"5".to_vec(),
+                    },
+                ],
+            },
+        );
+        let t1 = table(110, "sbtest1");
+        let d1 = create_diff(1, 110);
+        store
+            .inner
+            .states
+            .write()
+            .push((10, Arc::new(state(1, &[&t1], std::slice::from_ref(&d1)))));
+        store.set_diff_mvcc(
+            1,
+            MvccInfo {
+                has_lock: false,
+                writes: vec![MvccWrite {
+                    write_type: MvccWriteType::Put,
+                    start_ts: 9,
+                    commit_ts: 10,
+                    short_value: Vec::new(),
+                }],
+            },
+        );
+
+        let ctrl_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("control runtime");
+        let domain = Arc::new(new_domain(Arc::clone(&store) as Arc<dyn Storage>));
+        domain.set_ctrl_handle(ctrl_rt.handle().clone());
+
+        let r1 = domain.reload_at(10).await.unwrap();
+        assert_eq!(r1.is.schema_meta_version(), 1);
+        assert!(r1.is.table_item_by_id(110).is_some());
+
+        // Add v3 and v150 states and jump past the >128 / >60s threshold so `insert` triggers
+        // `gc_old_version` asynchronously on `ctrl_rt`.
+        let t1_v3 = table(110, "sbtest1");
+        let d3 = create_diff(3, 110);
+        store
+            .inner
+            .states
+            .write()
+            .push((30, Arc::new(state(3, &[&t1_v3], &[d1.clone(), d3.clone()]))));
+        store.set_diff_mvcc(
+            3,
+            MvccInfo {
+                has_lock: false,
+                writes: vec![MvccWrite {
+                    write_type: MvccWriteType::Put,
+                    start_ts: 29,
+                    commit_ts: 30,
+                    short_value: Vec::new(),
+                }],
+            },
+        );
+        let r3 = domain.reload_at(30).await.unwrap();
+        assert_eq!(r3.is.schema_meta_version(), 3);
+
+        let t1_v150 = table(110, "sbtest1");
+        let d150 = create_diff(150, 110);
+        store
+            .inner
+            .states
+            .write()
+            .push((150, Arc::new(state(150, &[&t1_v150], &[d1, d3, d150]))));
+        store.set_diff_mvcc(
+            150,
+            MvccInfo {
+                has_lock: false,
+                writes: vec![MvccWrite {
+                    write_type: MvccWriteType::Put,
+                    start_ts: 149,
+                    commit_ts: 150,
+                    short_value: Vec::new(),
+                }],
+            },
+        );
+        domain
+            .info_cache()
+            .backdate_gc_check_time_for_test(std::time::Duration::from_secs(61));
+        let r150 = domain.reload_at(150).await.unwrap();
+        assert_eq!(r150.is.schema_meta_version(), 150);
+
+        // Wait up to 2s for ControlRuntime to run `gc_old_version` and compact v1 (< oldest=5).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while r1.is.table_item_by_id(110).is_some() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            r1.is.table_item_by_id(110).is_none(),
+            "ControlRuntime gc_old_version must compact v1 once oldest=5"
+        );
+        assert!(
+            r3.is.table_item_by_id(110).is_some(),
+            "cut-boundary item v3 must stay visible for readers at oldest=5"
+        );
+        assert!(r150.is.table_item_by_id(110).is_some());
+        assert!(
+            store
+                .seen_calls
+                .read()
+                .iter()
+                .any(|(k, ts)| k == &schema_ver_key && *ts == u64::MAX),
+            "expected GetOldestSchemaVersion call with mSchemaVersionKey and u64::MAX"
+        );
+
+        domain.close().await;
+        ctrl_rt.shutdown_background();
+    }
 }

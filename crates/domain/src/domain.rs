@@ -310,8 +310,10 @@ pub struct Domain {
     /// `m`: Reload runs once at a time (held across the loads' awaits).
     m: tokio::sync::Mutex<()>,
     /// Optional explicit control-plane runtime handle (`ControlRuntime`) for lazy domain tasks
-    /// such as the instance plan cache background loops (`plan_cache.rs`).
-    pub(crate) ctrl_handle: RwLock<Option<tokio::runtime::Handle>>,
+    /// such as the instance plan cache background loops (`plan_cache.rs`) and `InfoCache` GC.
+    pub(crate) ctrl_handle: Arc<RwLock<Option<tokio::runtime::Handle>>>,
+    /// In-flight `InfoCache::gc_old_version` task spawned on `ControlRuntime` (at most one).
+    gc_old_version_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// Ensures `planCacheEvictTrigger` / `planCacheMetricsAndVars` are spawned at most once.
     pub(crate) plan_cache_loops_started: AtomicBool,
     /// Background task handles for the instance plan cache loops.
@@ -387,6 +389,48 @@ pub fn new_domain_with_lease_and_guard(
     ));
     let (exit_tx, _) = watch::channel(false);
     let (mdl_check_tx, mdl_check_rx) = mpsc::channel(1);
+    let ctrl_handle: Arc<RwLock<Option<tokio::runtime::Handle>>> = Arc::new(RwLock::new(None));
+    let gc_old_version_handle: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let gc_running = Arc::new(AtomicBool::new(false));
+    {
+        let ic_weak = Arc::downgrade(&info_cache);
+        let ctrl_slot = Arc::clone(&ctrl_handle);
+        let handle_slot = Arc::clone(&gc_old_version_handle);
+        let running = Arc::clone(&gc_running);
+        let exit_rx = exit_tx.subscribe();
+        info_cache.set_gc_trigger(Some(Arc::new(move |current_version| {
+            if *exit_rx.borrow() {
+                return;
+            }
+            if running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let rt = ctrl_slot
+                .read()
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            let (Some(rt), Some(ic)) = (rt, ic_weak.upgrade()) else {
+                running.store(false, Ordering::Release);
+                return;
+            };
+            let running_done = Arc::clone(&running);
+            let h = rt.spawn(async move {
+                struct GcGuard(Arc<AtomicBool>);
+                impl Drop for GcGuard {
+                    // glue: clears in-flight gc_old_version flag on exit or abort
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = GcGuard(running_done);
+                ic.gc_old_version(current_version).await;
+            });
+            *handle_slot.lock() = Some(h);
+        })));
+    }
     let domain = Domain {
         info_cache,
         schema_lease,
@@ -418,7 +462,8 @@ pub fn new_domain_with_lease_and_guard(
         requirement,
         store,
         m: tokio::sync::Mutex::new(()),
-        ctrl_handle: RwLock::new(None),
+        ctrl_handle,
+        gc_old_version_handle,
         plan_cache_loops_started: AtomicBool::new(false),
         plan_cache_handles: Mutex::new(Vec::new()),
         stats_lease: RwLock::new(Some(DEFAULT_STATS_LEASE)),
@@ -571,6 +616,7 @@ impl Domain {
                             tx: watch::Sender<bool>,
                         }
                         impl Drop for FlightGuard {
+                            // glue: clears singleflight slot and wakes waiters on exit or panic
                             fn drop(&mut self) {
                                 // Clear the slot before notifying waiters (even if `reload()`
                                 // panics) so any follow-up flight observes an empty slot.
@@ -2037,12 +2083,14 @@ impl Domain {
             release_fn().await;
         }
         self.exit_tx.send_replace(true);
+        self.info_cache.set_gc_trigger(None);
         let mut handles: Vec<JoinHandle<()>> = [
             self.schema_loop_handle.lock().take(),
             self.mdl_check_handle.lock().take(),
             self.min_job_id_handle.lock().take(),
             self.info_keeper_handle.lock().take(),
             self.topology_keeper_handle.lock().take(),
+            self.gc_old_version_handle.lock().take(),
         ]
         .into_iter()
         .flatten()

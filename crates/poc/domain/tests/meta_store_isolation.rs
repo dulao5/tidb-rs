@@ -1,5 +1,5 @@
-//! Integration test for the production `PocStorage::get_snapshot -> TikvStore::get_snapshot`
-//! delegation path under `MetaReadPolicy` (`#481` regression guard):
+//! Integration test for the production `KvClient::store_driver -> TikvStore::get_snapshot`
+//! path under `MetaReadPolicy` (`#481` regression guard):
 //! - Stalled first scan page RPC exceeding `TiKVClientReadTimeout` fails locally within the
 //!   policy timeout (`1s` Probe) rather than waiting 30s/60s over `BatchCommands` or unary gRPC;
 //! - `MetaReadPolicy::retry_budgeted` retries within `schema_lease` and recovers on attempt 2;
@@ -25,12 +25,10 @@ use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use parking_lot::Mutex;
-use poc_domain::ported_domain::PocStorage;
 use poc_kv::KvClient;
 use prost::Message as _;
 use tidb_domain::{MetaReadPolicy, MetaReadTier};
 use tidb_kv::Key;
-use tidb_kv::kv::Storage as _;
 use tidb_kv::version::new_version;
 use tikv_client::proto::tikvpb::{
     BatchCommandsRequest, BatchCommandsResponse, batch_commands_request, batch_commands_response,
@@ -409,7 +407,7 @@ async fn poc_storage_delegates_to_tikv_store_and_recovers_via_meta_read_policy()
 
     let kv = KvClient::connect_with(vec![pd_addr], 1).await.unwrap();
     kv.safe_point_cache().update(0, Instant::now());
-    let storage = PocStorage::try_new(kv.clone()).unwrap();
+    let storage = kv.store_driver().unwrap();
 
     // Deterministic local Probe timeout test (no wall-clock upper bound that flakes on busy CI):
     // block the first scan RPC indefinitely on `gate_rx` until *after* `retry_budgeted` succeeds,

@@ -76,10 +76,10 @@ pub struct SyncConfig {
     /// Build and reload the ported domain (D06.5 part 1) for the new stack: only when the
     /// new stack is on (`--new-stack` not `off`). Off by default.
     pub ported_domain: bool,
-    /// Opt-in Phase 0 switch (`--schema-sync-engine=domain`, D06.5 spec §3): hand ownership of
+    /// Phase 2 schema sync switch (`--schema-sync-engine=domain`, default in `tidb-server`;
+    /// `--schema-sync-engine=poc` rollback flag, D06.5 spec §3): hand ownership of
     /// `/tidb/ddl/all_schema_versions/<ddl_id>`, `/tidb/ddl/global_schema_version` watch, and
     /// `Domain::load_schema_in_loop` to `tidb-domain`'s `EtcdSchemaSyncer` + `Domain`.
-    /// Off (`false`) by default.
     pub use_domain_sync_loop: bool,
     /// Acquire and maintain `/tidb/server_id/<id>` lease for cluster global KILL.
     pub acquire_server_id: bool,
@@ -405,8 +405,7 @@ impl SchemaSync {
                     )
                     .with_runtime_handle(handle.clone()),
                 );
-                let storage: Arc<dyn tidb_kv::kv::Storage> =
-                    Arc::new(crate::ported_domain::PocStorage::try_new(kv.clone())?);
+                let storage: Arc<dyn tidb_kv::kv::Storage> = Arc::new(kv.store_driver()?);
                 let kv_backend: Arc<dyn SyncKvBackend> = Arc::new(kv);
                 Self::start_with_backends_inner(
                     kv_backend,
@@ -443,23 +442,22 @@ impl SchemaSync {
             .upgrade_guard
             .clone()
             .unwrap_or_else(|| Arc::new(tidb_domain::UpgradeGuard::new()));
-        let ported =
-            crate::ported_domain::ported_domain_if(should_build_ported_domain(&cfg), || {
-                let domain = Arc::new(tidb_domain::new_domain_with_lease_and_guard(
-                    Arc::clone(&storage),
-                    cfg.limits.schema_lease,
-                    Arc::clone(&upgrade_guard),
-                ));
-                if let Some(cache) = &cfg.sys_var_cache {
-                    domain.set_sys_var_cache(Arc::clone(cache));
-                }
-                if let Some(table) = &cfg.tidb_table {
-                    domain.set_tidb_table(Arc::clone(table));
-                }
-                domain.set_ctrl_handle(ctrl_handle.clone());
-                domain.set_meta_read_policy(cfg.meta_read_policy.clone());
-                domain
-            });
+        let ported = should_build_ported_domain(&cfg).then(|| {
+            let domain = Arc::new(tidb_domain::new_domain_with_lease_and_guard(
+                Arc::clone(&storage),
+                cfg.limits.schema_lease,
+                Arc::clone(&upgrade_guard),
+            ));
+            if let Some(cache) = &cfg.sys_var_cache {
+                domain.set_sys_var_cache(Arc::clone(cache));
+            }
+            if let Some(table) = &cfg.tidb_table {
+                domain.set_tidb_table(Arc::clone(table));
+            }
+            domain.set_ctrl_handle(ctrl_handle.clone());
+            domain.set_meta_read_policy(cfg.meta_read_policy.clone());
+            domain
+        });
         if ported.is_some() {
             // `Domain`'s validator is the sole log emitter when `ported` is active
             // (PoC's adapter never emits Prometheus metrics in any mode).

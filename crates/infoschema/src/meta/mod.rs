@@ -8,7 +8,7 @@
 //!
 //! Part 2 (specs/D06.2-meta/plan.md): `FastUnmarshalTableNameInfo` / `ListSimpleTables`
 //! and the job name filter (`pkg/util/partialjson`), `IterAllTables`, `GetRUStats`,
-//! `GetOldestSchemaVersion`, `pkg/meta/autoid`, `pkg/meta/metabuild`.
+//! `pkg/meta/autoid`, `pkg/meta/metabuild` (`GetOldestSchemaVersion` is ported here).
 //!
 //! Go-shaped results (M-ERRVAL): where Go returns a value together with an error that its
 //! callers read (`GetInt64`'s clamped value, a partially decoded `DBInfo`, ...), the Rust
@@ -1401,4 +1401,23 @@ pub async fn get_table_info_with_attributes(
         })
         .await;
     (table_infos, err)
+}
+
+/// GetOldestSchemaVersion returns the oldest schema version retained in TiKV MVCC history
+/// for `mSchemaVersionKey`.
+// go: GetOldestSchemaVersion L2 (N0 MvccStorage trait instead of Go *helper.Helper)
+pub async fn get_oldest_schema_version(mvcc: &dyn tidb_kv::kv::MvccStorage) -> Result<i64, Error> {
+    let mut ek = Vec::with_capacity(mMetaPrefix.len() + mSchemaVersionKey.len() + 24);
+    ek.extend_from_slice(mMetaPrefix);
+    tidb_codec::encode_bytes(&mut ek, mSchemaVersionKey);
+    tidb_codec::encode_uint(&mut ek, u64::from(crate::structure::TypeFlag::StringData.0));
+    let mvcc_info = mvcc.get_mvcc_by_encoded_key_with_ts(&ek, u64::MAX).await?;
+    let Some(v) = mvcc_info.writes.last() else {
+        return Err(tidb_base::errors::new(
+            "There is no Write MVCC info for the schema version key",
+        ));
+    };
+    let (n, err) = strconv::parse_int(&v.short_value, "ParseInt");
+    err.map_err(Error::plain)?;
+    Ok(n)
 }
