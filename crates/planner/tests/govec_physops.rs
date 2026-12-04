@@ -1,7 +1,8 @@
 //! Replay of the govec domain `physops` (tracker `govec/domains/physops.go`): the pure
 //! helpers of the physical operators and tasks, and `exhaustPhysicalPlans` of the logical
-//! Limit, TopN, Sort, Selection and Projection over a DataSource or a TableDual, compared
-//! with Go v8.5.8's results (`specs/D10.1-physical-plans/spec.md` §6).
+//! Limit, TopN, Sort, Selection and Projection over a DataSource or a TableDual, and of the
+//! logical Join over two of them (`exhaust_join`, `specs/D10.3-physical-join/spec.md` §7),
+//! compared with Go v8.5.8's results (`specs/D10.1-physical-plans/spec.md` §6).
 
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,8 +14,9 @@ use serde_json::{Value, json};
 use tidb_base::Error;
 use tidb_base::gostd::strconv::format_float;
 use tidb_base::kv;
-use tidb_base::mysql::{TypeLonglong, TypeVarchar};
+use tidb_base::mysql::{TypeLonglong, TypeTiny, TypeVarchar};
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, new_agg_func_desc};
+use tidb_expression::scalar_function::new_function_internal;
 use tidb_expression::{
     Column, Constant, CorrSlot, CorrelatedColumn, Expr, ExprRef, Schema, new_schema,
 };
@@ -26,9 +28,10 @@ use tidb_parser::types::FieldType;
 use tidb_planner::base::exhaust_physical_plans;
 use tidb_planner::core::exhaust_physical_plans::match_items;
 use tidb_planner::core::physical_plans::{
-    NominalSort, PhysicalHashAgg, PhysicalLimit, PhysicalProjection, PhysicalSelection,
-    PhysicalSort, PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
-    ReadReqType, expand_virtual_column, new_physical_hash_agg,
+    BasePhysicalJoin, NominalSort, PhysicalHashAgg, PhysicalHashJoin, PhysicalLimit,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN, ReadReqType, expand_virtual_column,
+    new_physical_hash_agg,
 };
 use tidb_planner::core::task::{
     AggInfo, attach2_task, build_final_mode_aggregation, calc_paging_cost, check_agg_can_push_cop,
@@ -37,8 +40,8 @@ use tidb_planner::core::task::{
 };
 use tidb_planner::core::task_base::{CopTask, RootTask, Task};
 use tidb_planner::logicalop::{
-    DataSource, LogicalAggregation, LogicalLimit, LogicalProjection, LogicalSelection, LogicalSort,
-    LogicalTableDual, LogicalTopN,
+    DataSource, JoinType, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalProjection,
+    LogicalSelection, LogicalSort, LogicalTableDual, LogicalTopN,
 };
 use tidb_planner::property::{
     MPPPartitionColumn, MPPPartitionType, PartialOrderInfo, PhysicalProperty, SortItem, StatsInfo,
@@ -885,6 +888,271 @@ fn agg_push(c: &Value) -> Result<Value, Error> {
     }))
 }
 
+// ---------------------------------------------------------------- exhaust_join (VSJ-03)
+
+fn col_id(uid: i64) -> i64 {
+    (uid - 1) % 10 + 1
+}
+
+fn join_child(ctx: &mut PlanCtx<'_>, kind: &str, base: i64, rows: &str) -> PlanId {
+    let cols = vec![col(base + 1, 1), col(base + 2, 2), col(base + 3, 3)];
+    let r: f64 = rows.parse().unwrap();
+    let mk_ds = |ctx: &mut PlanCtx<'_>, flash: bool| {
+        let mut ds = DataSource::init(
+            ctx,
+            Arc::new(TableInfo {
+                id: 100 + base,
+                ..Default::default()
+            }),
+            CIStr::default(),
+            Vec::new(),
+            new_schema(cols.clone()),
+            0,
+        );
+        ds.possible_access_paths = vec![AccessPath {
+            store_type: kv::TiKV,
+            ..Default::default()
+        }];
+        if flash {
+            ds.possible_access_paths.push(AccessPath {
+                store_type: kv::TiFlash,
+                ..Default::default()
+            });
+        }
+        ds.base.plan.set_stats(stats(r));
+        ctx.arena.alloc(Box::new(ds))
+    };
+    match kind {
+        "dual" => {
+            let mut d = LogicalTableDual::init(ctx, 0);
+            d.sp.set_schema(Some(new_schema(cols.clone())));
+            d.base.plan.set_stats(stats(r));
+            ctx.arena.alloc(Box::new(d))
+        }
+        "sel_ds" => {
+            let ds = mk_ds(ctx, false);
+            let mut s = LogicalSelection::init(vec![col_expr(base + 1)], ctx, 0);
+            s.set_children(vec![ds]);
+            s.base.plan.set_stats(stats(r / 2.0));
+            ctx.arena.alloc(Box::new(s))
+        }
+        other => mk_ds(ctx, other == "ds_flash"),
+    }
+}
+
+fn join_eq(ctx: &PlanCtx<'_>, name: &str, l: i64, r: i64) -> ExprRef {
+    let f = new_function_internal(
+        &*ctx.expr_ctx,
+        name,
+        new_field_type(TypeTiny),
+        vec![
+            Arc::new(Expr::Column((*col(l, col_id(l))).clone())),
+            Arc::new(Expr::Column((*col(r, col_id(r))).clone())),
+        ],
+    )
+    .unwrap();
+    assert!(f.as_scalar_function().is_some());
+    f
+}
+
+fn join_cols(v: &Value) -> Vec<ExprRef> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .map(|u| {
+                    let u = u.as_i64().unwrap();
+                    Arc::new(Expr::Column((*col(u, col_id(u))).clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn join_props(v: &Value) -> Vec<Vec<Arc<Column>>> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .map(|ps| {
+                    ps.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|u| {
+                            let u = u.as_i64().unwrap();
+                            col(u, col_id(u))
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn join_schema(jt: JoinType) -> Schema {
+    let mut cols = vec![col(1, 1), col(2, 2), col(3, 3)];
+    match jt {
+        JoinType::SemiJoin | JoinType::AntiSemiJoin => {}
+        JoinType::LeftOuterSemiJoin | JoinType::AntiLeftOuterSemiJoin => cols.push(col(99, 0)),
+        _ => cols.extend([col(11, 1), col(12, 2), col(13, 3)]),
+    }
+    new_schema(cols)
+}
+
+fn join_type_of(n: i64) -> JoinType {
+    match n {
+        0 => JoinType::InnerJoin,
+        1 => JoinType::LeftOuterJoin,
+        2 => JoinType::RightOuterJoin,
+        3 => JoinType::SemiJoin,
+        4 => JoinType::AntiSemiJoin,
+        5 => JoinType::LeftOuterSemiJoin,
+        6 => JoinType::AntiLeftOuterSemiJoin,
+        _ => panic!("join type {n}"),
+    }
+}
+
+fn exhaust_join(c: &Value) -> Result<Value, Error> {
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.allow_mpp_execution = c["mpp"].as_bool().unwrap();
+    vars.disable_hash_join = c["no_hash"].as_bool().unwrap();
+    vars.set_hash_join_concurrency(c["hash_conc"].as_i64().unwrap());
+    let mut ctx = new_ctx(&mut vars);
+
+    let left = join_child(
+        &mut ctx,
+        c["left"].as_str().unwrap(),
+        0,
+        c["l_rows"].as_str().unwrap(),
+    );
+    let right = join_child(
+        &mut ctx,
+        c["right"].as_str().unwrap(),
+        10,
+        c["r_rows"].as_str().unwrap(),
+    );
+    let jt = join_type_of(c["join_type"].as_i64().unwrap());
+    let mut j = LogicalJoin::init(&mut ctx, 0);
+    j.join_type = jt;
+    j.prefer_join_type = c["prefer"].as_u64().unwrap();
+    j.set_children(vec![left, right]);
+    j.sp.set_schema(Some(join_schema(jt)));
+    j.base
+        .plan
+        .set_stats(stats(c["rows"].as_str().unwrap().parse().unwrap()));
+    for e in c["eq"].as_array().into_iter().flatten() {
+        let name = if e[2].as_bool().unwrap() {
+            "nulleq"
+        } else {
+            "eq"
+        };
+        j.equal_conditions.push(join_eq(
+            &ctx,
+            name,
+            e[0].as_i64().unwrap(),
+            e[1].as_i64().unwrap(),
+        ));
+    }
+    for e in c["na_eq"].as_array().into_iter().flatten() {
+        j.na_eq_conditions.push(join_eq(
+            &ctx,
+            "eq",
+            e[0].as_i64().unwrap(),
+            e[1].as_i64().unwrap(),
+        ));
+    }
+    j.left_conditions = join_cols(&c["l_conds"]);
+    j.right_conditions = join_cols(&c["r_conds"]);
+    j.other_conditions = join_cols(&c["o_conds"]);
+    j.left_properties = join_props(&c["l_props"]);
+    j.right_properties = join_props(&c["r_props"]);
+    let id = ctx.arena.alloc(Box::new(j));
+    let prop = PhysicalProperty {
+        task_tp: TaskType(c["prop_tp"].as_i64().unwrap() as isize),
+        sort_items: sort_items(&c["prop_sort"]),
+        expected_cnt: c["prop_exp"].as_str().unwrap().parse().unwrap(),
+        reject_sort: c["reject"].as_bool().unwrap(),
+        can_add_enforcer: c["enforcer"].as_bool().unwrap(),
+        mpp_partition_tp: MPPPartitionType(c["mpp_part_tp"].as_i64().unwrap() as isize),
+        ..Default::default()
+    };
+    let (plans, hint) = exhaust_physical_plans(&mut ctx, id, &prop)?;
+    let prefer_after = ctx
+        .arena
+        .downcast_ref::<LogicalJoin>(id)
+        .unwrap()
+        .prefer_join_type;
+    let warnings: Vec<String> = ctx
+        .vars
+        .stmt_ctx()
+        .get_warnings()
+        .iter()
+        .map(|w| w.err.to_string())
+        .collect();
+    Ok(json!({
+        "plans": plans.iter().map(join_candidate).collect::<Vec<_>>(),
+        "hint": hint,
+        "prefer": prefer_after,
+        "warnings": warnings,
+    }))
+}
+
+fn uids(cols: &[Arc<Column>]) -> Value {
+    Value::Array(cols.iter().map(|c| json!(c.unique_id)).collect())
+}
+
+fn exprs_out(es: &[ExprRef]) -> Value {
+    Value::Array(es.iter().map(uid_of).collect())
+}
+
+fn sf_args(fs: &[ExprRef]) -> Value {
+    Value::Array(
+        fs.iter()
+            .map(|f| {
+                let sf = f.as_scalar_function().unwrap();
+                let mut a = vec![json!(sf.func_name.l)];
+                a.extend(sf.get_args().iter().map(uid_of));
+                Value::Array(a)
+            })
+            .collect(),
+    )
+}
+
+fn base_join_out(o: &mut Value, b: &BasePhysicalJoin) {
+    o["join_type"] = json!(b.join_type as u8);
+    o["inner"] = json!(b.inner_child_idx);
+    o["l_conds"] = exprs_out(&b.left_conditions);
+    o["r_conds"] = exprs_out(&b.right_conditions);
+    o["o_conds"] = exprs_out(&b.other_conditions);
+    o["l_keys"] = uids(&b.left_join_keys);
+    o["r_keys"] = uids(&b.right_join_keys);
+    o["outer_keys"] = uids(&b.outer_join_keys);
+    o["inner_keys"] = uids(&b.inner_join_keys);
+    o["l_na"] = uids(&b.left_na_join_keys);
+    o["r_na"] = uids(&b.right_na_join_keys);
+    o["null_eq"] = json!(b.is_null_eq);
+    o["n_default"] = json!(b.default_values.len());
+}
+
+fn join_candidate(p: &PhysicalPlanRef) -> Value {
+    let mut o = candidate(p);
+    o["child1"] = prop_out(p.get_child_req_props(1));
+    o["schema"] = schema_out(p.schema());
+    let a = p.as_any();
+    if let Some(x) = a.downcast_ref::<PhysicalHashJoin>() {
+        base_join_out(&mut o, &x.base_join);
+        o["conc"] = json!(x.concurrency);
+        o["eq"] = sf_args(&x.equal_conditions);
+        o["na_eq"] = sf_args(&x.na_equal_conditions);
+        o["outer_build"] = json!(x.use_outer_to_build);
+        o["right_build"] = json!(x.right_is_build_side());
+        o["store"] = json!(x.store_tp.0);
+    } else if let Some(x) = a.downcast_ref::<PhysicalMergeJoin>() {
+        base_join_out(&mut o, &x.base_join);
+        o["desc"] = json!(x.desc);
+        o["n_cmp"] = json!(x.compare_funcs.len());
+    }
+    o
+}
+
 fn replay(op: &str, args: &[Value]) -> Value {
     match op {
         "read_req" => json!(ReadReqType(args[0].as_u64().unwrap() as u8).name()),
@@ -900,6 +1168,7 @@ fn replay(op: &str, args: &[Value]) -> Value {
         "avg_row_size" => avg_row_size(args),
         "exhaust" => exhaust(&args[0]).expect("exhaust"),
         "agg_push" => agg_push(&args[0]).expect("agg_push"),
+        "exhaust_join" => exhaust_join(&args[0]).expect("exhaust_join"),
         _ => panic!("unknown op {op}"),
     }
 }
@@ -935,7 +1204,7 @@ fn govec_physops() {
         };
         if got == rec["out"] {
             *by_op.entry(op.to_owned()).or_default() += 1;
-            if op == "exhaust" {
+            if op == "exhaust" || op == "exhaust_join" {
                 candidates += got["plans"].as_array().unwrap().len();
             }
         } else {

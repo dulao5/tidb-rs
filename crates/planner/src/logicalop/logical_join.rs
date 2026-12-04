@@ -18,8 +18,9 @@
 //! - Cascades-only methods (`Shallow`, `ExtractJoinKeys`) are not ported (`EXC.B`).
 //! - Part B (logical optimization: predicate push down, constant propagation, the outer to
 //!   inner join conversion, column pruning, TopN push down; spec §3.2, §10) is ported. Part C
-//!   (`Decorrelate`, `ColumnSubstituteAll`) and part E (MPP hint checks) come with their
-//!   tasks.
+//!   (`Decorrelate`, `ColumnSubstituteAll`) comes with its task; part E (the MPP hint checks,
+//!   `core/logical_plan_builder.rs`) came with the physical join plans (VS-Join work item
+//!   VSJ-03), which `ExhaustPhysicalPlans` calls.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1722,17 +1723,14 @@ impl LogicalPlan for LogicalJoin {
     }
 
     /// ExhaustPhysicalPlans implements the base.LogicalPlan.<14th> interface.
-    // glue: stub of LogicalJoin.ExhaustPhysicalPlans, blocked-by:D10.3 (ExhaustPhysicalPlans4LogicalJoin and the physical join operators, D10.1)
+    // go: LogicalJoin.ExhaustPhysicalPlans L1 [M-CTX]
     fn exhaust_physical_plans(
         &mut self,
-        _ctx: &mut PlanCtx<'_>,
+        ctx: &mut PlanCtx<'_>,
         _this: PlanId,
-        _prop: &PhysicalProperty,
+        prop: &PhysicalProperty,
     ) -> Result<(Vec<PhysicalPlanRef>, bool), Error> {
-        Err(blocked(
-            "D10.3",
-            "LogicalJoin.ExhaustPhysicalPlans (physical join enumeration)",
-        ))
+        crate::core::exhaust_physical_plans::exhaust_physical_plans4_logical_join(self, ctx, prop)
     }
 
     /// DeriveStats implements the base.LogicalPlan.<11th> interface.
@@ -1742,6 +1740,11 @@ impl LogicalPlan for LogicalJoin {
     /// N(s) stands for the number of rows in relation s. V(s.key) means the NDV of join key in s.
     /// This is a quite simple strategy: We assume every bucket of relation which will participate join has the same number of rows, and apply cross join for
     /// every matched bucket.
+    ///
+    /// In the branch where the stats are already set, Go mutates the shared `*StatsInfo` in
+    /// place while this installs a new `Arc`; no reader holds a join's stats `Arc` across a
+    /// `DeriveStats` call (the join reorder nodes and the cost code read `stats_info()`
+    /// afresh), so the difference is not visible.
     // go: LogicalJoin.DeriveStats L2 (Go writes GroupNDVs into the existing *StatsInfo; the Arc is replaced by an updated copy, and the schemas are read from the arena)
     fn derive_stats(
         &mut self,

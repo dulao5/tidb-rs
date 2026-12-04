@@ -38,7 +38,6 @@ use tidb_planner::core::rule_topn_push_down::PushDownTopNOptimizer;
 use tidb_planner::logicalop::{JoinType, LogicalJoin, LogicalSelection, LogicalTopN};
 use tidb_planner::optimize::optimize_ast_node;
 use tidb_planner::planctx::SessionPlanCtx;
-use tidb_planner::property::PhysicalProperty;
 use tidb_planner::util::optimizetrace::default_logical_optimize_option;
 use tidb_planner::{LogicalKind, LogicalOptRule, LogicalPlan, PlanCtx, PlanId, with_detached};
 use tidb_privilege::{
@@ -692,11 +691,8 @@ fn join_trait_methods_are_explicit() {
                 n.prune_columns(ctx, id, Vec::new(), &opt).map(|_| ())
             });
             assert_eq!(block(prune), None);
-            let exhaust = with_detached(ctx, id, |n, ctx| {
-                n.exhaust_physical_plans(ctx, id, &PhysicalProperty::default())
-                    .map(|_| ())
-            });
-            assert_eq!(block(exhaust).as_deref(), Some("D10.3"));
+            // exhaustPhysicalPlans is ported by the physical join (VSJ-03, D10.3); its
+            // candidates are pinned by the physops `exhaust_join` vectors.
             let explain = ctx.arena.get(id).explain_info(ctx).map(|_| ());
             assert_eq!(block(explain).as_deref(), Some("D10.9"));
             let fd = join_of(ctx, id).extract_fd();
@@ -1063,8 +1059,10 @@ fn join_privilege_errors_before_the_boundary() {
     let err = plan_as("u_t1", "SELECT 1 FROM t1 JOIN t2 ON t1.a = t2.a").unwrap_err();
     assert_eq!(err.code(), 1142, "{err}");
     assert!(msg(&err).contains("for table 't2'"), "{}", msg(&err));
-    // With the privileges, the join passes the check and stops at a later block's boundary
-    // stub (1235), so that the router falls back.
+    // With the privileges, the join passes the check: it either plans (the logical rules and
+    // the physical HashJoin / MergeJoin are ported) or stops at a later block's boundary stub
+    // (1235, e.g. the index join candidates), so that the router falls back. It never answers
+    // a privilege error.
     for (user, sql) in [
         ("u_cola", "SELECT t1.a FROM t1 JOIN t2 USING (a)"),
         ("root", "SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a"),
@@ -1073,8 +1071,9 @@ fn join_privilege_errors_before_the_boundary() {
             "SELECT t1._tidb_rowid FROM t1 JOIN t2 ON t1.a = t2.a",
         ),
     ] {
-        let err = plan_as(user, sql).unwrap_err();
-        assert!(blocked_by(&err).is_some(), "{user} `{sql}`: {err}");
+        if let Err(err) = plan_as(user, sql) {
+            assert!(blocked_by(&err).is_some(), "{user} `{sql}`: {err}");
+        }
     }
 }
 

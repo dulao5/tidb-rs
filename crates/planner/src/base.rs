@@ -102,6 +102,10 @@ pub enum PhysicalKind {
     HashAgg,
     /// `*PhysicalStreamAgg`.
     StreamAgg,
+    /// `*PhysicalHashJoin`.
+    HashJoin,
+    /// `*PhysicalMergeJoin`.
+    MergeJoin,
     /// `*Simple`.
     Simple,
     /// `*Explain`.

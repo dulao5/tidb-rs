@@ -64,8 +64,8 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// `BuildCastFunctionWithCheck` clears `NotNullFlag` on it in place when the substituted
 /// argument is nullable (`pkg/expression/builtin_cast.go:2466-2471`), so the original CAST,
 /// still kept on the DataSource, loses NOT NULL too; tidb-rs's `try_to_replace_cond` clones
-/// the type. Expression layer, not this block; issue #747 decides between porting the
-/// aliasing and a ruling (D09.3 spec §10.4). Pinned by statement in `CAST_NOT_NULL_ALIAS`.
+/// the type. Expression layer, not this block; issue #746 ports the aliasing as Go does
+/// (D09.3 spec §10.4). Pinned by statement in `CAST_NOT_NULL_ALIAS`.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("predicate_push_down:D08.9", IFNULL_BOUNDARY.len()),
     (
@@ -93,7 +93,7 @@ const IFNULL_BOUNDARY: &[&str] = &[
     r#"["column_prune","build_keys","aggregation_eliminate","projection_eliminate","constant_propagation","convert_outer_to_inner","predicate_push_down","predicate_simplification","topn_push_down","column_prune"] SELECT x0.d, x2.d, x2.a FROM t3 x0 JOIN t4 x1 ON x0.c = x1.b LEFT JOIN t4 x2 ON x1.a = x2.b AND x1.d > 6 WHERE x2.b + 2 > 9 AND (x0.b < 1 OR IFNULL(x0.c, 0) = 1) ORDER BY x1.a LIMIT 4"#,
 ];
 
-/// The steps of `predicate_push_down:cast-not-null` (#747), in the same form.
+/// The steps of `predicate_push_down:cast-not-null` (#746), in the same form.
 const CAST_NOT_NULL_ALIAS: &[&str] = &[
     r#"["constant_propagation","convert_outer_to_inner","predicate_push_down","topn_push_down","column_prune"] SELECT x1.b, x1.a, x0.b FROM t1 x0 JOIN t4 x1 ON x0.a = x1.c AND IFNULL(x0.a, 0) = 0 RIGHT JOIN t4 x2 ON x0.c = x2.a AND (x2.c != 1 AND x1.c IS NOT NULL) OR (x2.b > x2.b AND x2.c IS NOT NULL)"#,
 ];

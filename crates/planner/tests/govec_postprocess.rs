@@ -32,6 +32,7 @@ use tidb_base::gostd::time::utc;
 use tidb_base::kv::{TiFlash, TiKV};
 use tidb_base::mysql::SQLMode;
 use tidb_expression::aggregation::AggFuncDesc;
+use tidb_expression::scalar_function::new_function_internal;
 use tidb_expression::{Column, Expr, ExprRef, Schema, new_schema};
 use tidb_kv::checker::RequestTypeSupportedChecker;
 use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
@@ -45,10 +46,10 @@ use tidb_planner::core::access_object::{
 };
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
-    NominalSort, PhysicalHashAgg, PhysicalIndexLookUpReader, PhysicalIndexReader,
-    PhysicalIndexScan, PhysicalLimit, PhysicalLocalIndexLookUp, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan,
-    PhysicalTopN,
+    BasePhysicalJoin, NominalSort, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexLookUpReader,
+    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalLocalIndexLookUp,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
+    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -61,6 +62,7 @@ use tidb_planner::core::rule::logical_rules::{
     FlagCollectPredicateColumnsPoint, FlagSyncWaitStatsLoadPoint,
 };
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
+use tidb_planner::logicalop::JoinType;
 use tidb_planner::property::SortItem;
 use tidb_planner::util::ByItems;
 use tidb_planner::{PhysicalKind, PhysicalPlan, PhysicalPlanRef, PlanCtx, PlanId, make_mut_plan};
@@ -408,6 +410,13 @@ fn acc(a: &dyn AccessObject) -> Value {
     })
 }
 
+/// Go's ppHasJoin: the root ToPB of a node over a join is not dumped (HashJoin.ToPB is MPP
+/// only, DEF.MPP).
+fn has_join(p: &dyn PhysicalPlan) -> bool {
+    matches!(p.kind(), PhysicalKind::HashJoin | PhysicalKind::MergeJoin)
+        || p.children().iter().any(|c| has_join(&**c))
+}
+
 fn has_point_get(p: &dyn PhysicalPlan) -> bool {
     p.kind() == PhysicalKind::PointGet || p.children().iter().any(|c| has_point_get(&**c))
 }
@@ -563,11 +572,21 @@ fn dump(
             o.insert("gby".into(), idxs(&x.base_agg.group_by_items));
             root_pb = true;
         }
+        PhysicalKind::HashJoin => {
+            let x = any.downcast_ref::<PhysicalHashJoin>().unwrap();
+            join_out(&mut o, &x.base_join, x.schema());
+            o.insert("eq".into(), idxs(&x.equal_conditions));
+            o.insert("naEq".into(), idxs(&x.na_equal_conditions));
+        }
+        PhysicalKind::MergeJoin => {
+            let x = any.downcast_ref::<PhysicalMergeJoin>().unwrap();
+            join_out(&mut o, &x.base_join, x.schema());
+        }
         _ => {
             o.insert("other".into(), json!(true));
         }
     }
-    if root && root_pb && !has_point_get(p) {
+    if root && root_pb && !has_point_get(p) && !has_join(p) {
         o.insert("pb".into(), pb(p.to_pb(bctx, TiKV))?);
     }
     let children = p
@@ -856,6 +875,18 @@ fn run_missing(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
                 .base_agg
                 .group_by_items
                 .push(miss),
+            PhysicalKind::HashJoin => any
+                .downcast_mut::<PhysicalHashJoin>()
+                .unwrap()
+                .base_join
+                .other_conditions
+                .push(miss),
+            PhysicalKind::MergeJoin => any
+                .downcast_mut::<PhysicalMergeJoin>()
+                .unwrap()
+                .base_join
+                .other_conditions
+                .push(miss),
             _ => return Ok(json!({"tp": tp, "skip": true})),
         }
         match p.resolve_indices(ctx) {
@@ -864,6 +895,146 @@ fn run_missing(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
             Ok(()) => Ok(json!({"tp": tp, "err": null})),
         }
     })
+}
+
+// ---------------------------------------------------------------- joins (VSJ-03)
+
+fn col_idxs(cs: &[Arc<Column>]) -> Value {
+    Value::Array(cs.iter().map(|c| json!([c.index])).collect())
+}
+
+/// Go's ppJoinDump.
+fn join_out(o: &mut serde_json::Map<String, Value>, b: &BasePhysicalJoin, schema: &Schema) {
+    o.insert("lConds".into(), idxs(&b.left_conditions));
+    o.insert("rConds".into(), idxs(&b.right_conditions));
+    o.insert("oConds".into(), idxs(&b.other_conditions));
+    o.insert("lKeys".into(), col_idxs(&b.left_join_keys));
+    o.insert("rKeys".into(), col_idxs(&b.right_join_keys));
+    o.insert("lNA".into(), col_idxs(&b.left_na_join_keys));
+    o.insert("rNA".into(), col_idxs(&b.right_na_join_keys));
+    o.insert("cols".into(), cols(schema));
+}
+
+fn jcol(uid: i64) -> Arc<Column> {
+    Arc::new(Column {
+        unique_id: uid,
+        id: uid,
+        ret_type: Arc::new(new_field_type(tidb_base::mysql::TypeLonglong)),
+        ..Default::default()
+    })
+}
+
+fn jcols(v: &Value) -> Vec<Arc<Column>> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|u| jcol(u.as_i64().unwrap()))
+        .collect()
+}
+
+fn jexprs(v: &Value) -> Vec<ExprRef> {
+    jcols(v)
+        .into_iter()
+        .map(|c| Arc::new(Expr::Column((*c).clone())))
+        .collect()
+}
+
+/// Go's ppJoinResolve.
+fn run_join_resolve(c: &Value) -> Value {
+    let mut vars = SessionVars::new(Box::new(Acc));
+    let ctx = PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+    let stats = || {
+        Some(Arc::new(tidb_planner::property::StatsInfo {
+            row_count: 1.0,
+            ..Default::default()
+        }))
+    };
+    let child = |uids: &Value| -> PhysicalPlanRef {
+        let mut d = PhysicalTableDual::default().init(&ctx, stats(), 0);
+        d.set_schema(new_schema(jcols(uids)));
+        Arc::new(d)
+    };
+    let (left, right) = (child(&c["left"]), child(&c["right"]));
+    let pairs = |v: &Value| -> Vec<(i64, i64)> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|k| (k[0].as_i64().unwrap(), k[1].as_i64().unwrap()))
+            .collect()
+    };
+    let (keys, na_keys) = (pairs(&c["keys"]), pairs(&c["na_keys"]));
+    let eqs = |ks: &[(i64, i64)]| -> Vec<ExprRef> {
+        ks.iter()
+            .map(|(l, r)| {
+                new_function_internal(
+                    &*ctx.expr_ctx,
+                    "eq",
+                    new_field_type(tidb_base::mysql::TypeTiny),
+                    vec![
+                        Arc::new(Expr::Column((*jcol(*l)).clone())),
+                        Arc::new(Expr::Column((*jcol(*r)).clone())),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect()
+    };
+    let base_join = BasePhysicalJoin {
+        join_type: [
+            JoinType::InnerJoin,
+            JoinType::LeftOuterJoin,
+            JoinType::RightOuterJoin,
+            JoinType::SemiJoin,
+            JoinType::AntiSemiJoin,
+            JoinType::LeftOuterSemiJoin,
+            JoinType::AntiLeftOuterSemiJoin,
+        ][c["join_type"].as_u64().unwrap() as usize],
+        left_join_keys: keys.iter().map(|k| jcol(k.0)).collect(),
+        right_join_keys: keys.iter().map(|k| jcol(k.1)).collect(),
+        left_conditions: jexprs(&c["l_conds"]),
+        right_conditions: jexprs(&c["r_conds"]),
+        other_conditions: jexprs(&c["o_conds"]),
+        ..Default::default()
+    };
+    let schema = new_schema(jcols(&c["schema"]));
+    let mut p: PhysicalPlanRef = if c["merge"].as_bool().unwrap() {
+        let mut mj = PhysicalMergeJoin {
+            base_join,
+            ..Default::default()
+        }
+        .init(&ctx, stats(), 0);
+        mj.set_children(vec![left, right]);
+        mj.set_schema(schema);
+        Arc::new(mj)
+    } else {
+        let mut base_join = base_join;
+        base_join.left_na_join_keys = na_keys.iter().map(|k| jcol(k.0)).collect();
+        base_join.right_na_join_keys = na_keys.iter().map(|k| jcol(k.1)).collect();
+        let mut hj = PhysicalHashJoin {
+            base_join,
+            equal_conditions: eqs(&keys),
+            na_equal_conditions: eqs(&na_keys),
+            ..Default::default()
+        }
+        .init(&ctx, stats(), 0, Vec::new());
+        hj.set_children(vec![left, right]);
+        hj.set_schema(schema);
+        Arc::new(hj)
+    };
+    if let Err(e) = make_mut_plan(&mut p).resolve_indices(&ctx) {
+        return json!({"err": gs(&e.error())});
+    }
+    let mut o = serde_json::Map::new();
+    o.insert("err".into(), Value::Null);
+    if let Some(x) = p.as_any().downcast_ref::<PhysicalHashJoin>() {
+        join_out(&mut o, &x.base_join, x.schema());
+        o.insert("eq".into(), idxs(&x.equal_conditions));
+        o.insert("naEq".into(), idxs(&x.na_equal_conditions));
+    } else {
+        let x = p.as_any().downcast_ref::<PhysicalMergeJoin>().unwrap();
+        join_out(&mut o, &x.base_join, x.schema());
+    }
+    Value::Object(o)
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -954,13 +1125,17 @@ fn govec_postprocess() {
             tables = Some(Arc::new(Tables(ts)));
             continue;
         }
-        if op == "access" {
-            let got = run_access(args);
+        if op == "access" || op == "join_resolve" {
+            let got = if op == "access" {
+                run_access(args)
+            } else {
+                run_join_resolve(&args[0])
+            };
             if &got == out {
                 *counts.entry(op.to_owned()).or_default() += 1;
             } else {
                 diffs.push(format!(
-                    "access {args:?}: {}",
+                    "{op} {args:?}: {}",
                     first_diff(out, &got, String::new()).unwrap_or_default()
                 ));
             }

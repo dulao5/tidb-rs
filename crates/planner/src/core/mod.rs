@@ -17,6 +17,8 @@ pub mod initialize;
 pub mod joinorder;
 pub mod logical_plan_builder;
 pub mod optimizer;
+#[cfg(test)]
+mod physical_join_tests;
 pub mod physical_plans;
 #[cfg(test)]
 mod physical_plans_tests;

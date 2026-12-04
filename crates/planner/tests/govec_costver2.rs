@@ -17,15 +17,16 @@ use tidb_base::kv::StoreType;
 use tidb_base::mysql::{PriKeyFlag, TypeLonglong, TypeVarchar, UnsignedFlag};
 use tidb_expression::aggregation::{AggFuncDesc, new_agg_func_desc};
 use tidb_expression::scalar_function::new_function_internal;
-use tidb_expression::{Column, Constant, Expr, ExprRef, new_schema};
+use tidb_expression::{Column, Constant, Expr, ExprRef, merge_schema, new_schema};
 use tidb_model::{ColumnInfo, IndexColumn, IndexInfo, TableInfo, TempTableGlobal};
 use tidb_parser::model::CIStr;
 use tidb_parser::types::UnspecifiedLength;
 use tidb_planner::baseimpl::new_base_plan;
 use tidb_planner::core::physical_plans::{
-    BasePhysicalAgg, PhysPlanPartInfo, PhysicalIndexLookUpReader, PhysicalIndexReader,
-    PhysicalIndexScan, PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    BasePhysicalAgg, BasePhysicalJoin, PhysPlanPartInfo, PhysicalHashJoin,
+    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cost_ver1::get_tbl_stats;
 use tidb_planner::core::plan_cost_ver2::{
@@ -36,6 +37,7 @@ use tidb_planner::core::plan_cost_ver2::{
     scan_cost_ver2,
 };
 use tidb_planner::core::point_get_plan::PointGetPlan;
+use tidb_planner::logicalop::JoinType;
 use tidb_planner::property::{StatsInfo, TaskType};
 use tidb_planner::util::ByItems;
 use tidb_planner::util::costusage::{CostFlagTrace, CostVer2, CostVer2Factor};
@@ -259,6 +261,8 @@ fn type_name(p: &dyn PhysicalPlan) -> &'static str {
         PhysicalKind::NominalSort => "NominalSort",
         PhysicalKind::HashAgg => "PhysicalHashAgg",
         PhysicalKind::StreamAgg => "PhysicalStreamAgg",
+        PhysicalKind::HashJoin => "PhysicalHashJoin",
+        PhysicalKind::MergeJoin => "PhysicalMergeJoin",
         _ => "other",
     }
 }
@@ -944,11 +948,167 @@ fn formula(args: &[Value]) -> Value {
     Value::Array(cost_out(&c))
 }
 
+// ---------------------------------------------------------------- join (VSJ-03)
+
+fn join_child(ctx: &PlanCtx<'_>, s: &Value, uid_base: i64) -> (PhysicalPlanRef, Vec<Arc<Column>>) {
+    let tps: Vec<u8> = s["cols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_u64().unwrap() as u8)
+        .collect();
+    let tbl = table(false, false, false, &tps);
+    let cols: Vec<Arc<Column>> = tps
+        .iter()
+        .enumerate()
+        .map(|(i, tp)| Arc::new(column(uid_base + i as i64 + 1, *tp)))
+        .collect();
+    let hist = Arc::new(hist_coll(
+        &json!({"pseudo": true, "modify": 0, "count": -1, "null": 0}),
+    ));
+    let stats = |rows: &Value| {
+        Some(Arc::new(StatsInfo {
+            row_count: fl(rows),
+            ..Default::default()
+        }))
+    };
+    let mut ts = PhysicalTableScan {
+        table: Arc::new(tbl),
+        store_type: tidb_base::kv::TiKV,
+        ranges: vec![range("int")],
+        tbl_cols: cols.clone(),
+        tbl_col_hists: Some(hist),
+        ..Default::default()
+    }
+    .init(ctx, 0);
+    ts.set_schema(new_schema(cols.clone()));
+    ts.set_stats(stats(&s["scan_rows"]));
+    let mut reader = PhysicalTableReader {
+        table_plan: Some(Arc::new(ts)),
+        store_type: tidb_base::kv::TiKV,
+        ..Default::default()
+    }
+    .init(ctx, 0);
+    reader.set_stats(stats(&s["reader_rows"]));
+    let mut cur: PhysicalPlanRef = Arc::new(reader);
+    if s["sort"].as_bool().unwrap() {
+        let mut sort = PhysicalSort {
+            by_items: vec![ByItems {
+                expr: Arc::new(Expr::Column((*cols[0]).clone())),
+                desc: false,
+            }],
+            ..Default::default()
+        }
+        .init(ctx, stats(&s["sort_rows"]), 0, Vec::new());
+        sort.set_children(vec![cur]);
+        cur = Arc::new(sort);
+    }
+    (cur, cols)
+}
+
+fn join_type_of(n: i64) -> JoinType {
+    [
+        JoinType::InnerJoin,
+        JoinType::LeftOuterJoin,
+        JoinType::RightOuterJoin,
+        JoinType::SemiJoin,
+        JoinType::AntiSemiJoin,
+        JoinType::LeftOuterSemiJoin,
+        JoinType::AntiLeftOuterSemiJoin,
+    ][n as usize]
+}
+
+fn join(c: &Value) -> Result<Value, Error> {
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.enable_chunk_rpc = true;
+    for (i, name) in FACTOR_VARS.iter().enumerate() {
+        *factor_var(&mut vars, name) = fl(&c["factors"][i]);
+    }
+    let merge = c["merge"].as_bool().unwrap();
+    if merge {
+        vars.merge_join_cost_factor = fl(&c["join_factor"]);
+    } else {
+        vars.hash_join_cost_factor = fl(&c["join_factor"]);
+    }
+    vars.allow_mpp_execution = true;
+    vars.cost_model_version = 2;
+    // Go's cvSession: tidb_opt_prefer_range_scan OFF.
+    vars.set_allow_prefer_range_scan(false);
+    EnableTmpStorageOnOOM.store(
+        tidb_sessionctx::variable::tidb_defs::DefTiDBEnableTmpStorageOnOOM,
+        SeqCst,
+    );
+    let ctx = PlanCtx::new(&mut vars, es::new_expr_context(Vec::new()));
+
+    let (left, lcols) = join_child(&ctx, &c["left"], 0);
+    let (right, rcols) = join_child(&ctx, &c["right"], 100);
+    let conds = |kinds: &Value, col: &Column| -> Vec<ExprRef> {
+        kinds
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|k| expr(&ctx, k.as_str().unwrap(), col))
+            .collect()
+    };
+    let stats = Some(Arc::new(StatsInfo {
+        row_count: fl(&c["rows"]),
+        ..Default::default()
+    }));
+    let schema = merge_schema(Some(left.schema()), Some(right.schema())).unwrap();
+    let n_keys = c["n_keys"].as_u64().unwrap() as usize;
+    let base_join = BasePhysicalJoin {
+        join_type: join_type_of(c["join_type"].as_i64().unwrap()),
+        inner_child_idx: c["inner_idx"].as_i64().unwrap() as isize,
+        left_conditions: conds(&c["l_conds"], &lcols[0]),
+        right_conditions: conds(&c["r_conds"], &rcols[0]),
+        other_conditions: conds(&c["o_conds"], &lcols[0]),
+        left_join_keys: lcols[..n_keys].to_vec(),
+        right_join_keys: rcols[..n_keys].to_vec(),
+        ..Default::default()
+    };
+    let root: PhysicalPlanRef = if merge {
+        let mut mj = PhysicalMergeJoin {
+            base_join,
+            ..Default::default()
+        }
+        .init(&ctx, stats, 0);
+        mj.set_children(vec![left, right]);
+        mj.set_schema(schema);
+        Arc::new(mj)
+    } else {
+        let mut hj = PhysicalHashJoin {
+            base_join,
+            concurrency: c["conc"].as_u64().unwrap() as usize,
+            use_outer_to_build: c["outer_build"].as_bool().unwrap(),
+            ..Default::default()
+        }
+        .init(&ctx, stats, 0, Vec::new());
+        hj.set_children(vec![left, right]);
+        hj.set_schema(schema);
+        Arc::new(hj)
+    };
+
+    let mut opt = new_default_plan_cost_option();
+    opt.with_cost_flag(c["flags"].as_u64().unwrap());
+    let task_type = TaskType(c["task"].as_i64().unwrap() as isize);
+    let cost = get_plan_cost(&ctx, root.as_ref(), task_type, &opt)?;
+    let mut nodes = Vec::new();
+    collect(root.as_ref(), &mut nodes);
+    for name in FACTOR_VARS {
+        *factor_var(ctx.vars, name) *= 2.0;
+    }
+    ctx.vars.hash_join_cost_factor *= 2.0;
+    ctx.vars.merge_join_cost_factor *= 2.0;
+    let again = get_plan_cost(&ctx, root.as_ref(), task_type, &opt)?;
+    Ok(json!({"cost": f(cost), "nodes": nodes, "again": f(again)}))
+}
+
 fn replay(op: &str, args: &[Value]) -> Result<Value, Error> {
     match op {
         "plan" => plan(&args[0]),
         "factor" => Ok(factor(args)),
         "formula" => Ok(formula(args)),
+        "join" => join(&args[0]),
         _ => panic!("unknown op {op}"),
     }
 }

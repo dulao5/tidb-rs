@@ -106,6 +106,10 @@ use crate::core::rule::logical_rules::{
     FlagPushDownTopN, FlagSkewDistinctAgg,
 };
 use crate::core::util::{AggregateFuncExtractor, WindowFuncExtractor, table_has_dirty_content};
+use crate::hint::hint::{
+    PreferBCJoin, PreferHashJoin, PreferLeftAsHJBuild, PreferLeftAsHJProbe, PreferRightAsHJBuild,
+    PreferRightAsHJProbe, PreferShuffleJoin,
+};
 use crate::hint::{PlanHints, parse_plan_hints};
 use crate::logicalop::{
     DataSource, FrameBound, JoinType, LogicalAggregation, LogicalJoin, LogicalLimit,
@@ -461,6 +465,7 @@ fn trim_spec_field_comments(text: &str) -> String {
 
 /// Byte-preserving counterpart of [`trim_spec_field_comments`] for non-UTF-8 `latin1`/`binary`
 /// expression headers (e.g. `SELECT HEX('\xe9\xff')`).
+// glue: parser.SpecFieldPattern with parser.TrimComment over raw bytes (yy_parser.go, D02.2)
 fn trim_spec_field_comments_bytes(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -6160,6 +6165,29 @@ pub fn get_inner_from_parentheses_and_unary_plus(expr: &Expr) -> &Expr {
         return get_inner_from_parentheses_and_unary_plus(&uexpr.v);
     }
     expr
+}
+
+// go: hasMPPJoinHints L1
+pub fn has_mpp_join_hints(prefer_join_type: u64) -> bool {
+    (prefer_join_type & PreferBCJoin > 0) || (prefer_join_type & PreferShuffleJoin > 0)
+}
+
+/// isJoinHintSupportedInMPPMode is used to check if the specified join hint is available under MPP mode.
+// go: isJoinHintSupportedInMPPMode L1
+pub fn is_join_hint_supported_in_mpp_mode(prefer_join_type: u64) -> bool {
+    if prefer_join_type == 0 {
+        return true;
+    }
+    let mpp_mask = PreferShuffleJoin ^ PreferBCJoin;
+    // Currently, TiFlash only supports HASH JOIN, so the hint for HASH JOIN is available while other join method hints are forbidden.
+    let join_method_hint_supported_by_tiflash = PreferHashJoin
+        ^ PreferLeftAsHJBuild
+        ^ PreferRightAsHJBuild
+        ^ PreferLeftAsHJProbe
+        ^ PreferRightAsHJProbe;
+    let ones_count =
+        (prefer_join_type & !join_method_hint_supported_by_tiflash & !mpp_mask).count_ones();
+    ones_count < 1
 }
 
 // ---------------------------------------------------------------- SELECT and data source

@@ -44,9 +44,9 @@ use crate::cardinality::selectivity::selectivity;
 use crate::core::find_best_task::get_prop_by_order_by_items;
 use crate::core::initialize::TypeStreamAgg;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalLimit, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN,
-    expand_virtual_column,
+    BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalHashJoin, PhysicalLimit,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
+    PhysicalTableScan, PhysicalTopN, expand_virtual_column,
 };
 use crate::core::task_base::{CopTask, MppTask, RootTask, Task};
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan};
@@ -107,6 +107,8 @@ pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Re
         PhysicalKind::NominalSort => Ok(attach2_task_nominal_sort(p, tasks)),
         PhysicalKind::StreamAgg => attach2_task_stream_agg(ctx, p, tasks),
         PhysicalKind::HashAgg => attach2_task_hash_agg(ctx, p, tasks),
+        PhysicalKind::HashJoin => attach2_task_hash_join(ctx, p, tasks),
+        PhysicalKind::MergeJoin => attach2_task_merge_join(ctx, p, tasks),
         PhysicalKind::PointGet => {
             panic!("runtime error: invalid memory address or nil pointer dereference")
         }
@@ -720,6 +722,54 @@ fn attach2_task_nominal_sort(p: PhysicalPlanRef, tasks: &[Task]) -> Task {
     let mut t = tasks[0].copy();
     t = attach_plan2_task(p, t);
     t
+}
+
+/// Attach2Task implements PhysicalPlan interface.
+///
+/// The TiFlash branch (`attach2TaskForTiFlash`) is MPP-only and not ported (X): it is
+/// blocked. `exhaust_physical_plans4_logical_join` already blocks before any MPP join is
+/// built, so the branch is unreachable today.
+// go: PhysicalHashJoin.Attach2Task L1 [M-CTX, M-PLAN]
+fn attach2_task_hash_join(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    if downcast::<PhysicalHashJoin>(p.as_ref()).store_tp == kv::TiFlash {
+        // glue: stub of PhysicalHashJoin.attach2TaskForTiFlash, blocked-by:DEF.MPP (MPP join tasks are not ported)
+        return Err(blocked(
+            "DEF.MPP",
+            "PhysicalHashJoin.attach2TaskForTiFlash: TiFlash (MPP) hash join tasks are not ported",
+        ));
+    }
+    let l_task = tasks[0].convert_to_root_task(ctx)?;
+    let r_task = tasks[1].convert_to_root_task(ctx)?;
+    make_mut_plan(&mut p).set_children(vec![
+        deref(l_task.plan().cloned()),
+        deref(r_task.plan().cloned()),
+    ]);
+    let mut task = RootTask::default();
+    task.set_plan(p);
+    Ok(Task::Root(task))
+}
+
+/// Attach2Task implements PhysicalPlan interface.
+// go: PhysicalMergeJoin.Attach2Task L1 [M-CTX, M-PLAN]
+fn attach2_task_merge_join(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    debug_assert!(p.as_any().is::<PhysicalMergeJoin>());
+    let l_task = tasks[0].convert_to_root_task(ctx)?;
+    let r_task = tasks[1].convert_to_root_task(ctx)?;
+    make_mut_plan(&mut p).set_children(vec![
+        deref(l_task.plan().cloned()),
+        deref(r_task.plan().cloned()),
+    ]);
+    let mut t = RootTask::default();
+    t.set_plan(p);
+    Ok(Task::Root(t))
 }
 
 impl PhysicalTopN {

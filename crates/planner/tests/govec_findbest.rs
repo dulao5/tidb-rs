@@ -34,9 +34,9 @@ use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
-    PhysicalHashAgg, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN,
+    BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -88,8 +88,10 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.5", 4),
     // Subqueries.
     ("D09.6", 2),
-    // ExhaustPhysicalPlans of LogicalWindow (52) and LogicalJoin (6: the joins pass the logical
-    // rules since the join builder's part B and stop at the physical join enumeration).
+    // ExhaustPhysicalPlans of LogicalWindow (52) and of LogicalJoin (6): the joins of t2 / t3
+    // pass the logical rules (the join builder's part B) and stop at the index join
+    // candidates of the physical join enumeration (tryToGetIndexJoin, a boundary until
+    // VS-Join work item VSJ-05a).
     ("D10.3", 58),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths.
     ("D10.7", 60),
@@ -462,6 +464,19 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
             o.insert("gby".into(), es_out(ctx, &x.group_by_items));
             o.insert("isFinal".into(), json!(x.is_final_agg()));
         }
+        PhysicalKind::HashJoin => {
+            let x = any.downcast_ref::<PhysicalHashJoin>().unwrap();
+            join_out(ctx, &mut o, &x.base_join);
+            o.insert("eq".into(), es_out(ctx, &x.equal_conditions));
+            o.insert("naEq".into(), es_out(ctx, &x.na_equal_conditions));
+            o.insert("outerBuild".into(), json!(x.use_outer_to_build));
+            o.insert("conc".into(), json!(x.concurrency));
+        }
+        PhysicalKind::MergeJoin => {
+            let x = any.downcast_ref::<PhysicalMergeJoin>().unwrap();
+            join_out(ctx, &mut o, &x.base_join);
+            o.insert("desc".into(), json!(x.desc));
+        }
         _ => {
             o.insert("other".into(), json!(true));
         }
@@ -469,6 +484,18 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
     let children: Vec<Value> = p.children().iter().map(|c| dump(ctx, &**c)).collect();
     o.insert("children".into(), Value::Array(children));
     Value::Object(o)
+}
+
+/// Go's fbJoinDump: the fields of a physical join (VSJ-03).
+fn join_out(ctx: &PlanCtx<'_>, o: &mut serde_json::Map<String, Value>, b: &BasePhysicalJoin) {
+    o.insert("joinType".into(), json!(b.join_type.string()));
+    o.insert("inner".into(), json!(b.inner_child_idx));
+    o.insert("lConds".into(), es_out(ctx, &b.left_conditions));
+    o.insert("rConds".into(), es_out(ctx, &b.right_conditions));
+    o.insert("oConds".into(), es_out(ctx, &b.other_conditions));
+    o.insert("lKeys".into(), cols_out(ctx, &b.left_join_keys));
+    o.insert("rKeys".into(), cols_out(ctx, &b.right_join_keys));
+    o.insert("nullEQ".into(), json!(b.is_null_eq));
 }
 
 fn err_out(e: &Error) -> Value {
