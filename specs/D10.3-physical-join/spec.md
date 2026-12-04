@@ -205,7 +205,7 @@ join 的 `CloneForPlanCache` 不移植。照 `PhysicalTableReader` 的先例（A
 
 无（本项不引入用户可见的与 Go 不同的行为；生产路径上 join 仍在 VSJ-07 之前回退原型）。
 
-### 10.2 维护者已定（待维护者确认）
+### 10.2 维护者已定（Maya 2026-12-05 确认，含规则 a 的修改）
 
 1. **规则 a 的修改提议（§4.4）**：本项删除 `logical_join.rs` 的整函数桩，把边界收窄到 `tryToGetIndexJoin`，并在能从 Go 代码证明候选为空时照 Go 返回空。理由：规则 a 担心的"所有 join 停在桩上"不会发生（没有索引的 join 照常得到 hash / merge join），而且这样 VSJ-03 的 hash / merge 候选可以经 `findbest` 从 SQL 验证；可能有 index join 候选的 join 仍停在 `blocked-by:D10.3`，与整函数桩的效果相同。若维护者坚持规则 a 原文，恢复整函数桩即可（`LogicalJoin.ExhaustPhysicalPlans` 一处），其余不变。
 2. **3 个函数从 VSJ-05a 移到 VSJ-03**（§3.2）。
