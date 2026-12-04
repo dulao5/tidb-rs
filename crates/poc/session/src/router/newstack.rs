@@ -1213,6 +1213,60 @@ mod tests {
     }
 
     #[test]
+    fn clear_guards_prunes_only_when_dirty() {
+        let tracker = MinStartTsTracker::new();
+        let guards = Arc::new(Mutex::new(Vec::new()));
+        let retained = Arc::new(AtomicU64::new(0));
+        let dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let oracle = |ts: u64| TrackedOracle {
+            inner: FixedOracle(ts),
+            tracker: Arc::new(Mutex::new(Some(Arc::clone(&tracker)))),
+            guards: Arc::clone(&guards),
+            guards_dirty: Arc::clone(&dirty),
+        };
+        let clear = || {
+            ClearGuards::new(
+                Arc::clone(&guards),
+                Arc::clone(&retained),
+                Arc::clone(&dirty),
+            )
+        };
+        let listed = || guards.lock().iter().map(|(t, _)| *t).collect::<Vec<_>>();
+        let txn_ts = (1_700_000_000_000_u64 << 18) + 1;
+        let stale_ts = txn_ts + (1 << 18);
+        let late_ts = txn_ts + (2 << 18);
+
+        // An explicit transaction registers its start_ts and retains it.
+        retained.store(txn_ts, Ordering::Release);
+        {
+            let _clear = clear();
+            block_on(oracle(txn_ts).get_timestamp_async("global")).unwrap();
+        }
+        assert_eq!(listed(), vec![txn_ts]);
+        assert!(!dirty.load(Ordering::Acquire));
+
+        // Not dirty and `keep` unchanged: the fast path must not prune. A guard slipped in
+        // without marking the flag stays, which is how this test observes "no prune".
+        guards
+            .lock()
+            .push((stale_ts, tracker.register(stale_ts).unwrap()));
+        drop(clear());
+        assert_eq!(listed(), vec![txn_ts, stale_ts]);
+
+        // A late push through the oracle marks the flag, so the drop prunes back to the
+        // retained transaction guard. Dropping `store(true)` in TrackedOracle fails here.
+        {
+            let _clear = clear();
+            block_on(oracle(late_ts).get_timestamp_async("global")).unwrap();
+            assert!(dirty.load(Ordering::Acquire));
+            assert_eq!(listed(), vec![txn_ts, stale_ts, late_ts]);
+        }
+        assert_eq!(listed(), vec![txn_ts]);
+        assert!(!dirty.load(Ordering::Acquire));
+        assert_eq!(tracker.active_count(), 1);
+    }
+
+    #[test]
     fn tracked_oracle_registers_real_tso_until_clear_and_skips_max_ts() {
         let tracker = MinStartTsTracker::new();
         let guards = Arc::new(Mutex::new(Vec::new()));
