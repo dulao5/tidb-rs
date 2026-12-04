@@ -1,6 +1,6 @@
 # D09.9 聚合相关的逻辑优化规则（spec）
 
-状态：**第 1 部分已实现（VS2-01，28/50 函数，PR #638）**（负责人 2026-11-24 在 Raft 上确认，§10 全部选 A，由 Maya 在 PR #340 转达；第 2/3 部分 Join/UnionAll 留待后续切片；issue #334）。块：D09.9（聚合相关规则：下推、消除、skew 改写、max/min 消除，ROADMAP P3），crate `tidb-planner`。相关：[D09.14 spec](../D09.14-logical-operators/spec.md)（逻辑算子与基本规则，写法照它）、[D09.13 spec](../D09.13-optimizer/spec.md)（优化器驱动与规则表）、[D10.2 spec](../D10.2-find-best-task/spec.md) §4 第 2 条（访问路径的指针共享）、[N1 计划表示](../exceptions/N1-plan-representation/spec.md)、[映射规则](../../docs/porting/mappings.md)；同批的 spec：聚合函数描述 D08.11（`specs/D08.11-aggregation/spec.md`，#333）、聚合执行器 D12.3（#335）、聚合函数实现 D12.4（#336）。
+状态：**第 1 部分已实现（VS2-01，28/50 函数，PR #638）；第 2 部分随 D09.10 join 重排实现（VSJ-02，issue #727，见 [D09.10 spec](../D09.10-join-reorder/spec.md) §3.1、§7.2）**（负责人 2026-11-24 在 Raft 上确认，§10 全部选 A，由 Maya 在 PR #340 转达；第 2/3 部分 Join/UnionAll 留待后续切片；issue #334）。块：D09.9（聚合相关规则：下推、消除、skew 改写、max/min 消除，ROADMAP P3），crate `tidb-planner`。相关：[D09.14 spec](../D09.14-logical-operators/spec.md)（逻辑算子与基本规则，写法照它）、[D09.13 spec](../D09.13-optimizer/spec.md)（优化器驱动与规则表）、[D10.2 spec](../D10.2-find-best-task/spec.md) §4 第 2 条（访问路径的指针共享）、[N1 计划表示](../exceptions/N1-plan-representation/spec.md)、[映射规则](../../docs/porting/mappings.md)；同批的 spec：聚合函数描述 D08.11（`specs/D08.11-aggregation/spec.md`，#333）、聚合执行器 D12.3（#335）、聚合函数实现 D12.4（#336）。
 
 引用：TiDB `v8.5.8`（`8b857efa2`），路径相对于 `pkg/planner/core/`，另有说明的除外。
 

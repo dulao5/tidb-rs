@@ -135,11 +135,24 @@ pub struct HintTimeRange {
     pub to: String,
 }
 
-/// `ast.LeadingList` (the argument of a recursive `LEADING`): not in the Rust AST (D02.2),
-/// so `PlanHints.LeadingList` is always nil.
+/// `ast.LeadingList` (the argument of a recursive `LEADING`, e.g.
+/// `LEADING(t1, (t2, t3))`): not in the Rust AST, which does not parse the hint grammar
+/// (D02.2), so `PlanHints.LeadingList` is nil on the production path until the parser
+/// produces it. Go's `Items []interface{}` only ever holds `*ast.HintTable` or
+/// `*ast.LeadingList`, which [`LeadingItem`] spells out (the join reorder spec D09.10 §4.4).
 // glue: ast.LeadingList (the parser's hint grammar is not ported, D02.2)
-#[derive(Debug)]
-pub enum LeadingList {}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeadingList {
+    pub items: Vec<LeadingItem>,
+}
+
+/// An element of `ast.LeadingList.Items`.
+// glue: ast.LeadingList.Items element (*ast.HintTable or *ast.LeadingList)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeadingItem {
+    Table(HintTable),
+    List(LeadingList),
+}
 
 /// Go's `hypoIndexChecker func(db, tbl, col pmodel.CIStr) (colOffset int, err error)`.
 pub type HypoIndexChecker<'a> = &'a dyn Fn(&CIStr, &CIStr, &CIStr) -> Result<isize, Error>;
@@ -216,7 +229,7 @@ pub struct PlanHints {
     pub tikv_tables: Vec<HintedTable>,
     /// leading
     pub leading_join_order: Vec<HintedTable>,
-    /// leading recursive (always nil: see [`LeadingList`])
+    /// leading recursive (nil on the production path: see [`LeadingList`])
     pub leading_list: Option<Box<LeadingList>>,
     /// hash_join_build
     pub hj_build: Vec<HintedTable>,

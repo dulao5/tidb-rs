@@ -8,6 +8,7 @@ mod census;
 mod compare;
 mod exec;
 mod integration;
+mod latency;
 mod mysqltest;
 mod rng;
 mod rulings;
@@ -164,7 +165,7 @@ enum Workload {
     },
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Counts {
     matched: u64,
     mismatch: u64,
@@ -212,6 +213,9 @@ struct Report {
     report_rows: usize,
     verbose: bool,
     ledger: Ledger,
+    /// `tpcc`: each statement's round trip on A and B per transaction type (#722). A side
+    /// record: `record` and the counts never read it.
+    latency: Option<latency::Latency>,
 }
 
 fn column_json(c: &ColumnMeta) -> Json {
@@ -356,6 +360,14 @@ impl Report {
             rec["b"]["prepare"] = prepare_json(b.prepare);
         }
         writeln!(out, "{rec}")
+    }
+
+    /// One compared statement's round trip on A and on B, into the latency record (if any).
+    /// Called after `record`, with the same outcomes; it changes no verdict and no count.
+    fn time(&mut self, case: &Case, a: (&Outcome, Duration), b: (&Outcome, Duration)) {
+        if let Some(l) = &mut self.latency {
+            l.record(&case.template, a, b);
+        }
     }
 
     fn print_summary(&self) -> Counts {
@@ -538,9 +550,13 @@ async fn run_case(
 ) {
     let text_sql = case.text_sql();
     if case.text && (cli.protocol != Protocols::Ps || !case.prepared) {
+        let t = Instant::now();
         let oa = a.query(&text_sql).await;
+        let ta = t.elapsed();
         let mark = probe.mark(b).await;
+        let t = Instant::now();
         let ob = b.query(&text_sql).await;
+        let tb = t.elapsed();
         let route = probe.route(b, mark).await;
         if case.kind == Kind::Session {
             if !matches!(oa, Outcome::Error { .. } | Outcome::Client(_)) {
@@ -574,13 +590,18 @@ async fn run_case(
         if let Err(e) = report.record(case, "text", &text_sql, ra, rb, &v) {
             eprintln!("cannot write report: {e}");
         }
+        report.time(case, (&oa, ta), (&ob, tb));
     }
     if cli.protocol != Protocols::Text && case.prepared {
         let params: Vec<_> = case.params.iter().map(Param::to_value).collect();
         let fresh = case.execute == 1;
+        let t = Instant::now();
         let (pa, oa) = a.prepared(&case.sql, &params, fresh).await;
+        let ta = t.elapsed();
         let mark = probe.mark(b).await;
+        let t = Instant::now();
         let (pb, ob) = b.prepared(&case.sql, &params, fresh).await;
+        let tb = t.elapsed();
         let route = probe.route(b, mark).await;
         if cli.plan_cache {
             plan_cache_check(case, &params, a, b, report).await;
@@ -622,6 +643,7 @@ async fn run_case(
         if let Err(e) = report.record(case, "ps", &case.sql, ra, rb, &v) {
             eprintln!("cannot write report: {e}");
         }
+        report.time(case, (&oa, ta), (&ob, tb));
     }
 }
 
@@ -886,6 +908,9 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
         report_rows: cli.report_rows,
         verbose: cli.verbose,
         ledger,
+        // Only the tpcc scenario is timed; faults and locks are correctness scenarios (#722).
+        latency: matches!(cli.workload, Workload::Tpcc { .. })
+            .then(|| latency::Latency::new(tpcc::transaction_type)),
     };
 
     let started = Instant::now();
@@ -947,6 +972,15 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
         .map_err(|e| e.to_string())?;
 
     let all = report.print_summary();
+    if let Some(l) = &report.latency {
+        l.print();
+        let p = cli.out_dir.join("latency.json");
+        // Not fatal: the latency file is a side record, and the exit status stays the
+        // comparison's (the report then shows the latency as not recorded).
+        if let Err(e) = std::fs::write(&p, format!("{:#}\n", l.to_json())) {
+            eprintln!("cannot write {}: {e}", p.display());
+        }
+    }
     println!(
         "{} statement(s) in {:.1}s; mismatches: {}, unsupported: {}",
         cases.len(),
@@ -993,5 +1027,169 @@ fn main() -> ExitCode {
             eprintln!("ab: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn case(template: &str) -> Case {
+        Case {
+            template: template.into(),
+            sql: format!("SELECT 1 /* {template} */"),
+            params: Vec::new(),
+            sorted: false,
+            kind: Kind::Read,
+            source: None,
+            text: true,
+            prepared: true,
+            setup: false,
+            execute: 0,
+        }
+    }
+
+    fn rows(v: &str) -> Outcome {
+        Outcome::Rows {
+            columns: Vec::new(),
+            rows: vec![vec![v.to_string()]],
+            warnings: 0,
+        }
+    }
+
+    fn error(code: u16) -> Outcome {
+        Outcome::Error {
+            code,
+            state: "HY000".into(),
+            message: format!("error {code}"),
+        }
+    }
+
+    type Replayed = (
+        BTreeMap<(String, &'static str), Counts>,
+        [String; 3],
+        Option<latency::Latency>,
+    );
+
+    /// The same statements, verdicts and round trips through a report with or without the
+    /// latency record: the counts, [results, mismatches, unsupported].jsonl, and the latency.
+    fn replay(dir: &std::path::Path, timed: bool) -> Replayed {
+        std::fs::create_dir_all(dir).unwrap();
+        let open = |name: &str| BufWriter::new(File::create(dir.join(name)).unwrap());
+        let mut report = Report {
+            plan_cache: BTreeMap::new(),
+            plan_cache_diffs: Vec::new(),
+            counts: BTreeMap::new(),
+            skipped: BTreeMap::new(),
+            mismatches: open("mismatches.jsonl"),
+            unsupported: open("unsupported.jsonl"),
+            results: open("results.jsonl"),
+            report_rows: 20,
+            verbose: false,
+            ledger: Ledger::parse("").unwrap(),
+            latency: timed.then(|| latency::Latency::new(tpcc::transaction_type)),
+        };
+        let steps = [
+            ("os_customer_by_id", rows("1"), rows("1"), Verdict::Match),
+            (
+                "os_customer_by_id",
+                rows("1"),
+                rows("2"),
+                Verdict::Mismatch(vec!["row 1 differs".into()]),
+            ),
+            (
+                "sl_district_next_oid",
+                rows("3"),
+                error(1235),
+                Verdict::Unsupported,
+            ),
+            (
+                "pay_warehouse",
+                error(1146),
+                error(1146),
+                Verdict::BothError,
+            ),
+            (
+                "del_order_point",
+                rows("4"),
+                rows("5"),
+                Verdict::Ruled {
+                    id: "R1".into(),
+                    diff: vec!["row 1 differs".into()],
+                },
+            ),
+            (
+                "no_district",
+                rows("6"),
+                error(1105),
+                Verdict::Mismatch(vec!["B failed".into()]),
+            ),
+        ];
+        for (i, (tpl, oa, ob, v)) in steps.iter().enumerate() {
+            let c = case(tpl);
+            for protocol in ["text", "ps"] {
+                let side = |o| SideResult {
+                    prepare: None,
+                    outcome: o,
+                };
+                report
+                    .record(&c, protocol, &c.sql, side(oa), side(ob), v)
+                    .unwrap();
+                let ms = Duration::from_millis(1 + i as u64);
+                report.time(&c, (oa, ms), (ob, ms * 3));
+            }
+        }
+        report.mismatches.flush().unwrap();
+        report.unsupported.flush().unwrap();
+        report.results.flush().unwrap();
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap();
+        let files = [
+            read("results.jsonl"),
+            read("mismatches.jsonl"),
+            read("unsupported.jsonl"),
+        ];
+        (report.counts, files, report.latency)
+    }
+
+    #[test]
+    fn timing_does_not_change_mismatch_counting() {
+        let base = std::env::temp_dir().join(format!("tidb-ab-timing-{}", std::process::id()));
+        let (plain_counts, plain_files, none) = replay(&base.join("plain"), false);
+        let (timed_counts, timed_files, latency) = replay(&base.join("timed"), true);
+        std::fs::remove_dir_all(&base).ok();
+        assert!(none.is_none());
+        // The same counts per template and protocol, and the same records, byte for byte.
+        assert_eq!(plain_counts, timed_counts);
+        assert_eq!(plain_files, timed_files);
+        let mut all = Counts::default();
+        for c in timed_counts.values() {
+            all.merge(c);
+        }
+        assert_eq!(
+            (
+                all.matched,
+                all.mismatch,
+                all.ruled,
+                all.unsupported,
+                all.both_error
+            ),
+            (2, 4, 2, 2, 2)
+        );
+        // Timed: the statements both sides answered, mismatches and rulings included; the
+        // three where a side answered an error (x 2 protocols) are not.
+        let l = latency.unwrap();
+        assert_eq!(l.not_timed, 6);
+        for (group, n) in [("order_status", 4), ("delivery", 2)] {
+            for side in ["A", "B"] {
+                assert_eq!(
+                    l.histogram(group, side).map(|h| h.total()),
+                    Some(n),
+                    "{group} {side}"
+                );
+            }
+        }
+        assert!(l.histogram("stock_level", "A").is_none());
+        assert!(l.histogram("payment", "A").is_none());
+        assert!(l.histogram("new_order", "A").is_none());
     }
 }

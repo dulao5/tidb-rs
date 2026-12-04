@@ -21,7 +21,8 @@
 #             and relative time (tpch_time.py) for --new-stack=off and --new-stack=fallback; 1 TiKV
 #   tpcc      TPC-C read workload (`ab tpcc`, #626) on `scripts/tpcc-prepare.sh` data (W=1):
 #             tidb-ab result comparison + classify.py across --new-stack=off, --new-stack=fallback,
-#             and --new-stack=strict (with strict route metrics); 1 TiKV
+#             and --new-stack=strict (with strict route metrics); each round's ab-tpcc*/latency.json has
+#             the statement latency per transaction type (#722); 1 TiKV
 #   integrationtest
 #             TiDB's tests/integrationtest from the reference tree (tidb-reference.lock) through
 #             `ab integrationtest` (hybrid mode: everything on Go TiDB, reads also on tidb-rs and

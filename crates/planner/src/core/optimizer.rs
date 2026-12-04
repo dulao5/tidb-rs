@@ -136,18 +136,6 @@ const CONVERT_OUTER_TO_INNER_JOIN: UnportedRule = UnportedRule {
     name: "convert_outer_to_inner_joins",
     block: "D09.8",
 };
-// glue: blocked-by:D09.10 (OuterJoinEliminator.Optimize: outer join elimination, with join reorder)
-// glue: blocked-by:D09.10 (OuterJoinEliminator.Name: outer join elimination, with join reorder)
-const OUTER_JOIN_ELIMINATOR: UnportedRule = UnportedRule {
-    name: "outer_join_eliminate",
-    block: "D09.10",
-};
-// glue: blocked-by:D09.10 (JoinReOrderSolver.Optimize: join reorder)
-// glue: blocked-by:D09.10 (JoinReOrderSolver.Name: join reorder)
-const JOIN_RE_ORDER_SOLVER: UnportedRule = UnportedRule {
-    name: "join_reorder",
-    block: "D09.10",
-};
 // glue: blocked-by:D09.6 (CorrelateSolver.Optimize: subqueries)
 // glue: blocked-by:D09.6 (CorrelateSolver.Name: subqueries)
 const CORRELATE_SOLVER: UnportedRule = UnportedRule {
@@ -235,7 +223,7 @@ pub fn opt_rule_list() -> [&'static dyn LogicalOptRule; 26] {
         &ConstantPropagationSolver,
         &CONVERT_OUTER_TO_INNER_JOIN,
         &PPDSolver,
-        &OUTER_JOIN_ELIMINATOR,
+        &crate::core::rule_join_elimination::OuterJoinEliminator,
         &PartitionProcessorBoundary,
         &COLLECT_PREDICATE_COLUMNS_POINT,
         &AggregationPushDownSolver,
@@ -243,7 +231,7 @@ pub fn opt_rule_list() -> [&'static dyn LogicalOptRule; 26] {
         &PredicateSimplification,
         &PushDownTopNOptimizer,
         &SYNC_WAIT_STATS_LOAD_POINT,
-        &JOIN_RE_ORDER_SOLVER,
+        &crate::core::rule_join_reorder::JoinReOrderSolver,
         &CORRELATE_SOLVER,
         &ColumnPruner, // column pruning again at last, note it will mess up the results of buildKeySolver
         &PUSH_DOWN_SEQUENCE_SOLVER,

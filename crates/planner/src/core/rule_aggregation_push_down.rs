@@ -1,38 +1,50 @@
 //! go-file: pkg/planner/core/rule_aggregation_push_down.go
 //!
-//! `AggregationPushDownSolver` (block D09.9, Part 1): tries aggregation elimination first, then
+//! `AggregationPushDownSolver` (block D09.9, Parts 1 and 2): tries aggregation elimination first, then
 //! merges a directly underlying `LogicalProjection` into the `LogicalAggregation` when there are
 //! no side effects and `EvalType` stays compatible.
 //!
 //! - `oldAggEliminationCheck` is held on a stack-local [`AggregationEliminateChecker`] per
 //!   `Optimize` call instead of on the global rule singleton (D09.9 spec §4.3 item 2, §8 item 1;
 //!   upstream data race tracked as issue #346).
-//! - Join-pushdown eligibility (`checkValidJoin`, `splitAggFuncsAndGbyCols` and its pure helpers)
-//!   runs directly; only eligible join pushdowns return `blocked-by:D09.3` (D09.9 Part 2).
+//! - Part 2 (the join branch: `tryToPushDownAgg`, `makeNewAgg`, `decompose`, ...) came with the
+//!   join reorder (D09.10, spec `specs/D09.10-join-reorder/spec.md` §3.1): the aggregate
+//!   functions of each join side are indices into the old aggregation, whose functions
+//!   `decompose` rewrites in place (D09.9 spec §4.3).
 //! - `LogicalUnionAll` and `LogicalPartitionUnionAll` do not exist in `LogicalKind` yet (D09.5)
 //!   and belong to D09.9 Part 3.
 
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
+use tidb_base::blocked::blocked_by;
 use tidb_base::errors::RedactLogDisable;
-use tidb_expression::aggregation::AggFuncDesc;
+use tidb_base::mysql::{self, NotNullFlag};
+use tidb_expression::aggregation::{
+    AggFuncDesc, AggFunctionMode, is_all_first_row, new_agg_func_desc,
+};
 use tidb_expression::util::{
     column_substitute_impl, exprs_has_side_effects, extract_columns,
     extract_columns_from_expressions,
 };
-use tidb_expression::{Column, Expr, ExprRef, Schema};
+use tidb_expression::{
+    Column, Constant, Expr, ExprRef, Schema, column2_exprs, merge_schema, new_schema,
+};
 use tidb_parser::ast::funcs as ast;
 
 use crate::arena::PlanId;
 use crate::base::{LogicalKind, LogicalOptRule, LogicalPlan};
+use crate::core::rule::rule_build_key_info::build_key_info;
 use crate::core::rule_aggregation_elimination::AggregationEliminateChecker;
+use crate::core::task::{AggInfo, build_final_mode_aggregation};
 use crate::logicalop::{JoinType, LogicalAggregation, LogicalJoin, LogicalProjection};
 use crate::planctx::PlanCtx;
 use crate::util::ByItems;
 use crate::util::logicaltrace::{TraceId, trace_id};
+use crate::util::null_misc::reset_not_null_flag;
 use crate::util::optimizetrace::LogicalOptimizeOp;
+use tidb_types::datum::{Datum, new_int_datum};
+use tidb_types::field_type::new_field_type;
 
 /// AggregationPushDownSolver pushes down aggregation across join, projection, or union.
 #[derive(Clone, Copy, Debug, Default)]
@@ -98,20 +110,23 @@ impl AggregationPushDownSolver {
     /// `left_agg_funcs` and `right_agg_funcs` whose arguments are all from left child or right
     /// child separately. If some aggregate functions have arguments with columns from both left
     /// and right children, the whole aggregation is forbidden to push down.
-    // go: AggregationPushDownSolver.collectAggFuncs L1 [M-PLAN]
-    fn collect_agg_funcs<'a>(
+    ///
+    /// L2: the two parts are indices into `agg.agg_funcs` (Go's slices share the
+    /// `*AggFuncDesc` pointers that `decompose` later rewrites in place; D09.9 spec §4.3).
+    // go: AggregationPushDownSolver.collectAggFuncs L2 (indices into agg.AggFuncs instead of shared pointers, D09.9 spec §4.3)
+    fn collect_agg_funcs(
         &self,
         ctx: &PlanCtx<'_>,
-        agg: &'a LogicalAggregation,
+        agg: &LogicalAggregation,
         join: &LogicalJoin,
-    ) -> (bool, Vec<&'a AggFuncDesc>, Vec<&'a AggFuncDesc>) {
+    ) -> (bool, Vec<usize>, Vec<usize>) {
         let mut left_agg_funcs = Vec::new();
         let mut right_agg_funcs = Vec::new();
         let left_child = join.children()[0];
         let right_child = join.children()[1];
         let left_schema = ctx.arena.get(left_child).schema(&ctx.arena);
         let right_schema = ctx.arena.get(right_child).schema(&ctx.arena);
-        for agg_func in &agg.agg_funcs {
+        for (agg_func_idx, agg_func) in agg.agg_funcs.iter().enumerate() {
             if !self.is_decomposable_with_join(agg_func) {
                 return (false, Vec::new(), Vec::new());
             }
@@ -123,7 +138,7 @@ impl AggregationPushDownSolver {
                     {
                         return (false, Vec::new(), Vec::new());
                     }
-                    left_agg_funcs.push(agg_func);
+                    left_agg_funcs.push(agg_func_idx);
                 }
                 1 => {
                     if join.join_type == JoinType::LeftOuterJoin
@@ -131,14 +146,14 @@ impl AggregationPushDownSolver {
                     {
                         return (false, Vec::new(), Vec::new());
                     }
-                    right_agg_funcs.push(agg_func);
+                    right_agg_funcs.push(agg_func_idx);
                 }
                 2 => {
                     // arguments are constant
                     match join.join_type {
-                        JoinType::LeftOuterJoin => left_agg_funcs.push(agg_func),
-                        JoinType::RightOuterJoin => right_agg_funcs.push(agg_func),
-                        _ => right_agg_funcs.push(agg_func),
+                        JoinType::LeftOuterJoin => left_agg_funcs.push(agg_func_idx),
+                        JoinType::RightOuterJoin => right_agg_funcs.push(agg_func_idx),
+                        _ => right_agg_funcs.push(agg_func_idx),
                     }
                 }
                 _ => return (false, Vec::new(), Vec::new()),
@@ -206,17 +221,17 @@ impl AggregationPushDownSolver {
         (left_gby_cols, right_gby_cols)
     }
 
-    // go: AggregationPushDownSolver.splitAggFuncsAndGbyCols L1 [M-PLAN]
+    // go: AggregationPushDownSolver.splitAggFuncsAndGbyCols L2 (the aggregate functions are indices into agg.AggFuncs, see collectAggFuncs)
     #[allow(clippy::type_complexity)]
-    fn split_agg_funcs_and_gby_cols<'a>(
+    fn split_agg_funcs_and_gby_cols(
         &self,
         ctx: &PlanCtx<'_>,
-        agg: &'a LogicalAggregation,
+        agg: &LogicalAggregation,
         join: &LogicalJoin,
     ) -> (
         bool,
-        Vec<&'a AggFuncDesc>,
-        Vec<&'a AggFuncDesc>,
+        Vec<usize>,
+        Vec<usize>,
         Vec<Arc<Column>>,
         Vec<Arc<Column>>,
     ) {
@@ -283,8 +298,424 @@ impl AggregationPushDownSolver {
         true
     }
 
+    /// decompose splits an aggregate function to two parts: a final mode function and a partial
+    /// mode function. Currently there are no differences between partial mode and complete
+    /// mode, so we can confuse them.
+    ///
+    /// Go rewrites `aggFunc` (the old aggregation's function) in place; the caller passes the
+    /// old aggregation's function and writes it back (D09.9 spec §4.3).
+    // go: AggregationPushDownSolver.decompose L1 [M-SHARE, M-FT]
+    fn decompose(
+        &self,
+        ctx: &PlanCtx<'_>,
+        agg_func: &mut AggFuncDesc,
+        mut schema: Schema,
+        null_generating: bool,
+    ) -> (Vec<AggFuncDesc>, Schema) {
+        // Result is a slice because avg should be decomposed to sum and count. Currently we don't process this case.
+        let result = vec![agg_func.clone_desc()];
+        for agg_func in &result {
+            schema.append([Arc::new(Column {
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                ret_type: Arc::clone(&agg_func.base.ret_tp),
+                ..Column::default()
+            })]);
+        }
+        let cols = schema.columns[schema.len() - result.len()..].to_vec();
+        agg_func.base.args = Vec::with_capacity(cols.len());
+        // if the partial aggregation is on the null generating side, we have to clear the NOT NULL flag
+        // for the final aggregate functions' arguments
+        for col in cols {
+            if null_generating {
+                let mut arg = (*col).clone();
+                let mut new_field_type = (*arg.ret_type).clone();
+                new_field_type.del_flag(NotNullFlag);
+                arg.ret_type = Arc::new(new_field_type);
+                agg_func.base.args.push(Arc::new(Expr::Column(arg)));
+            } else {
+                agg_func
+                    .base
+                    .args
+                    .push(Arc::new(Expr::Column((*col).clone())));
+            }
+        }
+        agg_func.mode = AggFunctionMode::FinalMode;
+        (result, schema)
+    }
+
+    /// tryToPushDownAgg tries to push down an aggregate function into a join path. If all
+    /// aggFuncs are first row, we won't process it temporarily. If not, We will add additional
+    /// group by columns and first row functions. We make a new aggregation operator.
+    /// If the pushed aggregation is grouped by unique key, it's no need to push it down.
+    ///
+    /// `agg_funcs` are indices into `old_agg`'s functions (see `collectAggFuncs`).
+    // go: AggregationPushDownSolver.tryToPushDownAgg L2 (aggFuncs are indices into the old aggregation; getDefaultValues' blocked error propagates, D09.9 spec §4.4)
+    #[allow(clippy::too_many_arguments)]
+    fn try_to_push_down_agg(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        old_agg: PlanId,
+        agg_funcs: &[usize],
+        gby_cols: &[Arc<Column>],
+        join: PlanId,
+        child_idx: usize,
+        block_offset: isize,
+        opt: &LogicalOptimizeOp,
+    ) -> Result<PlanId, Error> {
+        let (child, join_type) = {
+            let j = ctx
+                .arena
+                .get(join)
+                .as_any()
+                .downcast_ref::<LogicalJoin>()
+                .expect("a LogicalJoin");
+            (j.children()[child_idx], j.join_type)
+        };
+        let (prefer_agg_type, prefer_agg_to_cop, all_first_row) = {
+            let old = ctx
+                .arena
+                .get(old_agg)
+                .as_any()
+                .downcast_ref::<LogicalAggregation>()
+                .expect("a LogicalAggregation");
+            let funcs: Vec<AggFuncDesc> = agg_funcs
+                .iter()
+                .map(|&i| old.agg_funcs[i].clone())
+                .collect();
+            (
+                old.prefer_agg_type,
+                old.prefer_agg_to_cop,
+                is_all_first_row(&funcs),
+            )
+        };
+        if all_first_row {
+            return Ok(child);
+        }
+        // If the join is multiway-join, we forbid pushing down.
+        if ctx.arena.get(child).kind() == LogicalKind::Join {
+            return Ok(child);
+        }
+        let tmp_schema = new_schema(gby_cols.to_vec());
+        for key in &ctx.arena.get(child).schema(&ctx.arena).keys {
+            if tmp_schema.columns_indices(key).is_some() {
+                // gby item need to be covered by key.
+                return Ok(child);
+            }
+        }
+        let null_generating = (join_type == JoinType::LeftOuterJoin && child_idx == 1)
+            || (join_type == JoinType::RightOuterJoin && child_idx == 0);
+        let mut agg = self.make_new_agg(
+            ctx,
+            old_agg,
+            agg_funcs,
+            gby_cols,
+            prefer_agg_type,
+            prefer_agg_to_cop,
+            block_offset,
+            null_generating,
+        )?;
+        agg.set_children(vec![child]);
+        // If agg has no group-by item, it will return a default value, which may cause some bugs.
+        // So here we add a group-by item forcely.
+        if agg.group_by_items.is_empty() {
+            agg.group_by_items = vec![Arc::new(Expr::Constant(Constant::new(
+                new_int_datum(0),
+                new_field_type(mysql::TypeLong),
+            )))];
+        }
+        if (child_idx == 0 && join_type == JoinType::RightOuterJoin)
+            || (child_idx == 1 && join_type == JoinType::LeftOuterJoin)
+        {
+            let (default_values, exists_default_values) = self.get_default_values(ctx, &agg)?;
+            ctx.arena
+                .get_mut(join)
+                .as_any_mut()
+                .downcast_mut::<LogicalJoin>()
+                .expect("a LogicalJoin")
+                .default_values = default_values;
+            if !exists_default_values {
+                return Ok(child);
+            }
+        }
+        let new_agg_trace = trace_id(&agg);
+        let agg_id = ctx.arena.alloc(Box::new(agg));
+        append_agg_push_down_across_join_trace_step(
+            ctx,
+            old_agg,
+            new_agg_trace,
+            agg_funcs,
+            join,
+            child_idx,
+            opt,
+        );
+        Ok(agg_id)
+    }
+
+    /// Go swallows the error of `EvalNullValueInOuterJoin` ("treat it as no default value");
+    /// a `blocked` error is returned instead (D09.9 spec §4.4).
+    // go: AggregationPushDownSolver.getDefaultValues L2 (a blocked error propagates, D09.9 spec §4.4)
+    fn get_default_values(
+        &self,
+        ctx: &PlanCtx<'_>,
+        agg: &LogicalAggregation,
+    ) -> Result<(Vec<Datum>, bool), Error> {
+        let child_schema = ctx.arena.get(agg.children()[0]).schema(&ctx.arena);
+        let mut default_values = Vec::with_capacity(agg.schema(&ctx.arena).len());
+        for agg_func in &agg.agg_funcs {
+            let (value, exists_default_value) =
+                match agg_func.eval_null_value_in_outer_join(&*ctx.expr_ctx, child_schema) {
+                    Ok(r) => r,
+                    Err(e) if blocked_by(&e).is_some() => return Err(e),
+                    // if err is not null, just treat it as no default value.
+                    Err(_) => return Ok((Vec::new(), false)),
+                };
+            if !exists_default_value {
+                return Ok((Vec::new(), false));
+            }
+            default_values.push(value);
+        }
+        Ok((default_values, true))
+    }
+
+    // go: AggregationPushDownSolver.checkAnyCountAndSum L1
+    fn check_any_count_and_sum(&self, agg_funcs: &[&AggFuncDesc]) -> bool {
+        for fun in agg_funcs {
+            if fun.base.name == ast::AggFuncSum || fun.base.name == ast::AggFuncCount {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// makeNewAgg builds the partial aggregation pushed to one side of the join. It decomposes
+    /// the old aggregation's functions at `agg_funcs` in place (see `decompose`). The new
+    /// aggregation is returned before it is put in the arena (its plan id comes from `Init`).
+    // go: AggregationPushDownSolver.makeNewAgg L2 (aggFuncs are indices into the old aggregation, whose functions decompose rewrites)
+    #[allow(clippy::too_many_arguments)]
+    fn make_new_agg(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        old_agg: PlanId,
+        agg_funcs: &[usize],
+        gby_cols: &[Arc<Column>],
+        prefer_agg_type: u64,
+        prefer_agg_to_cop: bool,
+        block_offset: isize,
+        null_generating: bool,
+    ) -> Result<LogicalAggregation, Error> {
+        let mut agg =
+            LogicalAggregation::init(Vec::new(), column2_exprs(gby_cols), ctx, block_offset);
+        agg.prefer_agg_type = prefer_agg_type;
+        agg.prefer_agg_to_cop = prefer_agg_to_cop;
+        let agg_len = agg_funcs.len() + gby_cols.len();
+        let mut new_agg_func_descs = Vec::with_capacity(agg_len);
+        let mut schema = new_schema(Vec::with_capacity(agg_len));
+        for &i in agg_funcs {
+            let mut agg_func = ctx
+                .arena
+                .downcast_ref::<LogicalAggregation>(old_agg)
+                .expect("a LogicalAggregation")
+                .agg_funcs[i]
+                .clone();
+            let (new_funcs, new_schema) =
+                self.decompose(ctx, &mut agg_func, schema, null_generating);
+            schema = new_schema;
+            ctx.arena
+                .downcast_mut::<LogicalAggregation>(old_agg)
+                .expect("a LogicalAggregation")
+                .agg_funcs[i] = agg_func;
+            new_agg_func_descs.extend(new_funcs);
+        }
+        for gby_col in gby_cols {
+            let first_row = new_agg_func_desc(
+                &*ctx.expr_ctx,
+                ast::AggFuncFirstRow,
+                vec![Arc::new(Expr::Column((**gby_col).clone()))],
+                false,
+            )?;
+            let mut new_col = (**gby_col).clone();
+            new_col.ret_type = Arc::clone(&first_row.base.ret_tp);
+            new_agg_func_descs.push(first_row);
+            schema.append([Arc::new(new_col)]);
+        }
+        agg.agg_funcs = new_agg_func_descs;
+        agg.sp.set_schema(Some(schema));
+        // TODO: Add a Projection if any argument of aggregate funcs or group by items are scalar functions.
+        // agg.buildProjectionIfNecessary()
+        Ok(agg)
+    }
+
+    /// splitPartialAgg splits `agg` into the final aggregation (kept in `agg`) and the partial
+    /// aggregation it returns (not yet in the arena). Its only caller is the UNION push down
+    /// (`tryAggPushDownForUnion`, with the set operators, VS-SetOp-CTE).
+    // go: AggregationPushDownSolver.splitPartialAgg L1 [M-PLAN]
+    pub fn split_partial_agg(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        agg_id: PlanId,
+    ) -> Option<LogicalAggregation> {
+        let (agg_funcs, group_by_items, schema, prefer_agg_type, prefer_agg_to_cop, offset) = {
+            let agg = ctx
+                .arena
+                .downcast_ref::<LogicalAggregation>(agg_id)
+                .expect("a LogicalAggregation");
+            (
+                agg.agg_funcs.clone(),
+                agg.group_by_items.clone(),
+                agg.schema(&ctx.arena).clone(),
+                agg.prefer_agg_type,
+                agg.prefer_agg_to_cop,
+                agg.query_block_offset(),
+            )
+        };
+        let (partial, final_, _) = build_final_mode_aggregation(
+            ctx,
+            AggInfo {
+                agg_funcs,
+                group_by_items,
+                schema,
+            },
+            false,
+            false,
+        );
+        let partial = partial?;
+        {
+            let agg = ctx
+                .arena
+                .downcast_mut::<LogicalAggregation>(agg_id)
+                .expect("a LogicalAggregation");
+            agg.sp.set_schema(Some(final_.schema));
+            agg.agg_funcs = final_.agg_funcs;
+            agg.group_by_items = final_.group_by_items;
+        }
+
+        let mut pushed_agg =
+            LogicalAggregation::init(partial.agg_funcs, partial.group_by_items, ctx, offset);
+        pushed_agg.prefer_agg_type = prefer_agg_type;
+        pushed_agg.prefer_agg_to_cop = prefer_agg_to_cop;
+        pushed_agg.sp.set_schema(Some(partial.schema));
+        Some(pushed_agg)
+    }
+
+    /// The join branch of `aggPushDown` (Go lines 495-559): pushes the decomposable aggregate
+    /// functions to the two sides of the join, then retries the aggregation elimination.
+    // go-part: AggregationPushDownSolver.aggPushDown (the join branch) L1 [M-PLAN]
+    #[allow(clippy::too_many_arguments)]
+    fn push_down_agg_across_join(
+        &self,
+        ctx: &mut PlanCtx<'_>,
+        checker: &mut AggregationEliminateChecker,
+        mut p: PlanId,
+        join: PlanId,
+        left_agg_funcs: &[usize],
+        right_agg_funcs: &[usize],
+        left_gby_cols: Vec<Arc<Column>>,
+        right_gby_cols: Vec<Arc<Column>>,
+        opt: &LogicalOptimizeOp,
+    ) -> Result<PlanId, Error> {
+        let agg_id = p;
+        let (right_invalid, left_invalid, agg_offset) = {
+            let agg = ctx
+                .arena
+                .downcast_ref::<LogicalAggregation>(agg_id)
+                .expect("a LogicalAggregation");
+            let left: Vec<&AggFuncDesc> =
+                left_agg_funcs.iter().map(|&i| &agg.agg_funcs[i]).collect();
+            let right: Vec<&AggFuncDesc> =
+                right_agg_funcs.iter().map(|&i| &agg.agg_funcs[i]).collect();
+            // If there exist count or sum functions in left join path, we can't push any
+            // aggregate function into right join path.
+            (
+                self.check_any_count_and_sum(&left),
+                self.check_any_count_and_sum(&right),
+                agg.query_block_offset(),
+            )
+        };
+        let mut r_child = if right_invalid {
+            ctx.arena.get(join).children()[1]
+        } else {
+            self.try_to_push_down_agg(
+                ctx,
+                agg_id,
+                right_agg_funcs,
+                &right_gby_cols,
+                join,
+                1,
+                agg_offset,
+                opt,
+            )?
+        };
+        let mut l_child = if left_invalid {
+            ctx.arena.get(join).children()[0]
+        } else {
+            self.try_to_push_down_agg(
+                ctx,
+                agg_id,
+                left_agg_funcs,
+                &left_gby_cols,
+                join,
+                0,
+                agg_offset,
+                opt,
+            )?
+        };
+        {
+            let l_len = ctx.arena.get(l_child).schema(&ctx.arena).len();
+            let mut schema = merge_schema(
+                Some(ctx.arena.get(l_child).schema(&ctx.arena)),
+                Some(ctx.arena.get(r_child).schema(&ctx.arena)),
+            )
+            .expect("both children have a schema");
+            let j = ctx
+                .arena
+                .downcast_mut::<LogicalJoin>(join)
+                .expect("a LogicalJoin");
+            j.set_children(vec![l_child, r_child]);
+            if j.join_type == JoinType::LeftOuterJoin {
+                let len = schema.len();
+                reset_not_null_flag(&mut schema, l_len, len);
+            } else if j.join_type == JoinType::RightOuterJoin {
+                reset_not_null_flag(&mut schema, 0, l_len);
+            }
+            j.sp.set_schema(Some(schema));
+        }
+        build_key_info(ctx, join)?;
+        // count(a) -> ifnull(col#x, 0, 1) in rewriteExpr of agg function, since col#x is already the final
+        // pushed-down aggregation's result, we don't need to take every row as count 1 when they don't have
+        // not-null flag in a.tryToEliminateAggregation(oldAgg, opt), which is not suitable here.
+        let old_check = checker.old_agg_elimination_check;
+        checker.old_agg_elimination_check = true;
+        let proj = checker.try_to_eliminate_aggregation(ctx, agg_id, opt);
+        checker.old_agg_elimination_check = old_check;
+        if let Some(proj) = proj? {
+            p = proj;
+        }
+
+        // Combine the aggregation elimination logic below since new agg's child key info has changed.
+        // Notice that even if we eliminate new agg below if possible, the agg's schema is inherited by proj.
+        // Therefore, we don't need to set the join's schema again, just build the keyInfo again.
+        let mut changed = false;
+        if ctx.arena.get(l_child).kind() == LogicalKind::Aggregation
+            && let Some(proj) = checker.try_to_eliminate_aggregation(ctx, l_child, opt)?
+        {
+            l_child = proj;
+            changed = true;
+        }
+        if ctx.arena.get(r_child).kind() == LogicalKind::Aggregation
+            && let Some(proj) = checker.try_to_eliminate_aggregation(ctx, r_child, opt)?
+        {
+            r_child = proj;
+            changed = true;
+        }
+        if changed {
+            ctx.arena.get_mut(join).set_children(vec![l_child, r_child]);
+            build_key_info(ctx, join)?;
+        }
+        Ok(p)
+    }
+
     /// aggPushDown tries to push down aggregate functions.
-    // go: AggregationPushDownSolver.aggPushDown L2 (stack-local AggregationEliminateChecker; join pushdown rewrite is D09.9 Part 2 / D09.3; union pushdown is D09.9 Part 3 / D09.5)
+    // go: AggregationPushDownSolver.aggPushDown L2 (stack-local AggregationEliminateChecker; the join branch is push_down_agg_across_join; union pushdown is D09.9 Part 3 / D09.5)
     pub(crate) fn agg_push_down(
         &self,
         ctx: &mut PlanCtx<'_>,
@@ -299,7 +730,7 @@ impl AggregationPushDownSolver {
                 let child = ctx.arena.get(p).children()[0];
                 match ctx.arena.get(child).kind() {
                     LogicalKind::Join if ctx.vars.allow_agg_push_down => {
-                        let should_push = {
+                        let split = {
                             let join = ctx
                                 .arena
                                 .get(child)
@@ -312,15 +743,31 @@ impl AggregationPushDownSolver {
                                 .as_any()
                                 .downcast_ref::<LogicalAggregation>()
                                 .expect("a LogicalAggregation");
-                            self.check_valid_join(join)
-                                && self.split_agg_funcs_and_gby_cols(ctx, agg, join).0
+                            if self.check_valid_join(join) {
+                                Some(self.split_agg_funcs_and_gby_cols(ctx, agg, join))
+                            } else {
+                                None
+                            }
                         };
-                        if should_push {
-                            // glue: blocked-by:D09.3 (AggregationPushDownSolver.aggPushDown join branch: Part 2 eager aggregation across LogicalJoin)
-                            return Err(blocked(
-                                "D09.3",
-                                "AggregationPushDownSolver.aggPushDown (join)",
-                            ));
+                        if let Some((
+                            true,
+                            left_agg_funcs,
+                            right_agg_funcs,
+                            left_gby_cols,
+                            right_gby_cols,
+                        )) = split
+                        {
+                            p = self.push_down_agg_across_join(
+                                ctx,
+                                checker,
+                                p,
+                                child,
+                                &left_agg_funcs,
+                                &right_agg_funcs,
+                                left_gby_cols,
+                                right_gby_cols,
+                                opt,
+                            )?;
                         }
                     }
                     LogicalKind::Projection => {
@@ -514,6 +961,50 @@ impl AggregationPushDownSolver {
     }
 }
 
+// go: appendAggPushDownAcrossJoinTraceStep L1 [M-CTX]
+fn append_agg_push_down_across_join_trace_step(
+    ctx: &PlanCtx<'_>,
+    old_agg: PlanId,
+    new_agg: TraceId,
+    agg_funcs: &[usize],
+    join: PlanId,
+    child_idx: usize,
+    opt: &LogicalOptimizeOp,
+) {
+    let old = ctx
+        .arena
+        .downcast_ref::<LogicalAggregation>(old_agg)
+        .expect("a LogicalAggregation");
+    let old_trace = trace_id(old);
+    let join_trace = trace_id(ctx.arena.get(join));
+    let eval_ctx = ctx.eval_ctx();
+    let reason = || {
+        let mut buffer = format!("{}_{}'s functions[", old_trace.0, old_trace.1);
+        for (i, &agg_func) in agg_funcs.iter().enumerate() {
+            if i > 0 {
+                buffer.push(',');
+            }
+            let s = old.agg_funcs[agg_func].string_with_ctx(&*eval_ctx, RedactLogDisable);
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        }
+        buffer.push_str("] are decomposable with join");
+        buffer
+    };
+    let action = || {
+        let mut buffer = format!(
+            "{}_{} pushed down across {}_{}, ",
+            old_trace.0, old_trace.1, join_trace.0, join_trace.1
+        );
+        let side = if child_idx == 0 { "left" } else { "right" };
+        buffer.push_str(&format!(
+            "and {}_{} {} path becomes {}_{}",
+            join_trace.0, join_trace.1, side, new_agg.0, new_agg.1
+        ));
+        buffer
+    };
+    opt.append_step_to_current(join_trace.1 as isize, join_trace.0, reason, action);
+}
+
 // go: appendAggPushDownAcrossProjTraceStep L1
 fn append_agg_push_down_across_proj_trace_step(
     ctx: &PlanCtx<'_>,
@@ -574,7 +1065,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use tidb_base::blocked::blocked_by;
     use tidb_base::mysql::{self, NotNullFlag, PriKeyFlag};
     use tidb_expression::aggregation::{AggFuncDesc, BaseFuncDesc};
     use tidb_expression::{Column, Expr, new_schema};
@@ -885,8 +1375,8 @@ mod tests {
         };
         let opt = default_logical_optimize_option();
 
-        // 1. Eligible InnerJoin + SUM(a): unchanged when allow_agg_push_down=false,
-        //    blocked-by:D09.3 when allow_agg_push_down=true.
+        // 1. Eligible InnerJoin + SUM(a): unchanged when allow_agg_push_down=false, pushed to
+        //    the left side of the join when allow_agg_push_down=true.
         {
             let mut vars = SessionVars::new(Box::new(DummyAcc));
             let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
@@ -903,14 +1393,41 @@ mod tests {
             ctx.vars.allow_agg_push_down = false;
             let (out, _) = AggregationPushDownSolver
                 .optimize(&mut ctx, agg_id, &opt)
-                .expect("default allow_agg_push_down=false must not hit D09.3 join stub");
+                .expect("default allow_agg_push_down=false leaves the join alone");
             assert_eq!(out, agg_id);
 
             ctx.vars.allow_agg_push_down = true;
-            let err = AggregationPushDownSolver
+            let (out, _) = AggregationPushDownSolver
                 .optimize(&mut ctx, agg_id, &opt)
-                .expect_err("eligible InnerJoin + SUM(a) must return blocked-by:D09.3");
-            assert_eq!(blocked_by(&err), Some("D09.3"));
+                .expect("eligible InnerJoin + SUM(a) is pushed down");
+            assert_eq!(out, agg_id);
+            let join_id = ctx.arena.get(agg_id).children()[0];
+            let join = ctx.arena.downcast_ref::<LogicalJoin>(join_id).unwrap();
+            // SUM(a) is on the left: nothing may be pushed to the right side.
+            assert_eq!(
+                ctx.arena.get(join.children()[1]).kind(),
+                LogicalKind::DataSource
+            );
+            let pushed = ctx
+                .arena
+                .downcast_ref::<LogicalAggregation>(join.children()[0])
+                .expect("the partial aggregation on the left side");
+            assert_eq!(pushed.agg_funcs.len(), 1);
+            assert_eq!(pushed.agg_funcs[0].base.name, ast::AggFuncSum);
+            // No group-by column: Go adds the constant group-by item `0`.
+            assert_eq!(pushed.group_by_items.len(), 1);
+            assert!(matches!(&*pushed.group_by_items[0], Expr::Constant(_)));
+            // decompose rewrote the old aggregation's function: final mode over the new column.
+            let pushed_col = Arc::clone(&pushed.schema(&ctx.arena).columns[0]);
+            let old = ctx
+                .arena
+                .downcast_ref::<LogicalAggregation>(agg_id)
+                .unwrap();
+            assert_eq!(old.agg_funcs[0].mode, AggFunctionMode::FinalMode);
+            assert_eq!(
+                old.agg_funcs[0].base.args[0].as_column().unwrap().unique_id,
+                pushed_col.unique_id
+            );
         }
 
         // 2. Non-valid joins (SemiJoin, AntiSemiJoin) must leave the plan unchanged even when
@@ -935,7 +1452,7 @@ mod tests {
             let agg_id = build_join_agg(&mut ctx, jt, sum_a, Vec::new());
             let (out, _) = AggregationPushDownSolver
                 .optimize(&mut ctx, agg_id, &opt)
-                .expect("Semi/AntiSemi join must not trigger D09.3 join pushdown stub");
+                .expect("Semi/AntiSemi join leaves the plan unchanged");
             assert_eq!(out, agg_id);
         }
 
@@ -961,7 +1478,7 @@ mod tests {
             let agg_id = build_join_agg(&mut ctx, JoinType::InnerJoin, desc, Vec::new());
             let (out, _) = AggregationPushDownSolver
                 .optimize(&mut ctx, agg_id, &opt)
-                .expect("non-decomposable agg must not trigger D09.3 join pushdown stub");
+                .expect("non-decomposable agg leaves the plan unchanged");
             assert_eq!(out, agg_id);
         }
 
@@ -991,7 +1508,7 @@ mod tests {
             let agg_id = build_join_agg(&mut ctx, JoinType::InnerJoin, desc, Vec::new());
             let (out, _) = AggregationPushDownSolver
                 .optimize(&mut ctx, agg_id, &opt)
-                .expect("cross-input agg arg must not trigger D09.3 join pushdown stub");
+                .expect("cross-input agg arg leaves the plan unchanged");
             assert_eq!(out, agg_id);
         }
 
@@ -1022,9 +1539,7 @@ mod tests {
             let agg_id = build_join_agg(&mut ctx, JoinType::LeftOuterJoin, desc, Vec::new());
             let (out, _) = AggregationPushDownSolver
                 .optimize(&mut ctx, agg_id, &opt)
-                .expect(
-                    "LeftOuterJoin non-column right arg must not trigger D09.3 join pushdown stub",
-                );
+                .expect("LeftOuterJoin non-column right arg leaves the plan unchanged");
             assert_eq!(out, agg_id);
         }
 
