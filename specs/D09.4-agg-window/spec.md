@@ -213,7 +213,7 @@ sysbench 聚合链的直接前置。
 | 第 B 部分 | `WindowFuncExtractor.Enter` / `Leave`（`core/util.go:82,91`）、`getAllByItems`（`:7147`）、`restoreByItemText`（`:7158`）、`compareItems`（`:7168`） | D09.0 / D09.1 | 后 3 个目前在 `logical_plan_builder.rs` 为 `blocked-by:D09.4` 桩 |
 | 第 B 部分 | `LogicalWindow` 的 `PruneColumns`（`:215`）、`PredicatePushDown`（`:197`）、`DeriveStats`（`:261`）、`ExtractColGroups`（`:285`）、`PreparePossibleProperties`（`:302`）、`ExtractCorrelatedCols`（`:319`） | D09.7 / D09.8 / D10.6 / D10.2 / D09.6 | 与 `LogicalAggregation` 同理 |
 | 第 C 部分 | `ResolveExpand.Optimize` / `Name` / `genExpand`（`core/rule_resolve_grouping_expand.go:80,89,93`）；`LogicalExpand` 的 `PruneColumns`（`:95`）、`PredicatePushDown`（`:78`）、`ExtractCorrelatedCols`（`:146`） | D09.13 / D09.7 / D09.8 / D09.6 | 消除 `optimizer.rs:184` 的 `blocked-by:D09.4` 桩 |
-| 第 D 部分 | `allColFromAggExprNode`（`:4062`） | D09.1 | 目前为 `blocked-by:D09.4` 桩，仅 `resolveCorrelatedAggregates` 调用 |
+| 第 D 部分 | `allColFromAggExprNode`（`:4062`） | D09.1 | 原为 `blocked-by:D09.4` 桩（2026-12-04 收口审计时改标子查询块 D09.6，见 §5.1），仅 `resolveCorrelatedAggregates` 调用 |
 
 ## 4. Go → Rust 的结构映射
 
@@ -335,7 +335,7 @@ Go 的 `PlanBuilder` 在构建期间有多处直接改写传入的 `*ast.SelectS
 - **第 A 部分消除 `stubs.tsv`（7 行完整消除 + 1 行部分消除 + 1 行 D08.11 关联桩）**：`logical_plan_builder.rs` 中 `build_select_rest`（`buildAggregation`、`buildDistinct`）、`check_only_full_group_by`、`check_only_full_group_by_with_out_group_clause`、`check_order_by_in_distinct`、`extract_singe_value_col_names_from_where`、`all_col_from_expr_node`（含 `colNameResolver`），以及 `build_select_inner` 中的 GROUP BY 支（`build_select_inner` 在 `stubs.tsv` 占 1 行，窗口支留至第 B 部分）；同时实现 `crates/planner/src/util/logicaltrace.rs:90` 的 `append_function_prune_trace_step` 消除 `stubs.tsv:297`（`blocked-by:D08.11`）。
 - **第 B 部分消除 `stubs.tsv`（2 行）**：`logical_plan_builder.rs` 中 `build_select_inner`（窗口支，至此该行彻底消失）、`compare_items`（含 `getAllByItems`、`restoreByItemText`）。
 - **第 C 部分消除 `stubs.tsv`（2 行）**：`expression_rewriter.rs:1151`（`leave` 中 `GROUPING()` 从 `D09.4` 改标更精确的 `D08.9`）、`optimizer.rs:184-188`（`RESOLVE_EXPAND`）。
-- **第 D 部分消除 `stubs.tsv`（1 行）**：`logical_plan_builder.rs` 中 `all_col_from_agg_expr_node`。
+- **第 D 部分消除 `stubs.tsv`（1 行）**：`logical_plan_builder.rs` 中 `all_col_from_agg_expr_node`。2026-12-04 收口审计（#707）时，按维护者决定把这一行从 `blocked-by:D09.4` 改标子查询与去关联块 D09.6：相关聚合要等 D09.6 的子查询上下文，属于具名后续切片 VS-Subquery；Go 函数仍计入 D09.1，第 D 部分的 10 个函数仍计入本块。本块不随之收口，保持开放到 VS-Rollup-Window（见 `tasks.md`）。
 - **归其他块、本块不消除（5 行，本块第 A 部分完成后应改标实际阻塞块）**：`optimizer.rs` 的 4 条聚合规则（`AGGREGATION_ELIMINATOR`、`AGGREGATION_PUSH_DOWN_SOLVER`、`MAX_MIN_ELIMINATOR`、`SKEW_DISTINCT_AGG_REWRITER`，实属 **D09.9**，现标 `D09.4`）、`rule_inject_extra_projection.rs:100` 的 `inject_proj_below_agg`（在 tracker 中属 D09.13，本块完成后应改标 `blocked-by:D10.1`）。
 - **除 `stubs.tsv` 16 行之外，各部分还需同步更新的 `D09.4` 注释与测试断言**：
   - `crates/planner/src/core/logical_plan_builder.rs:1559, 1819, 1840` 的 `// go:` L2 注释（删去其中的 `blocked-by:D09.4`）；
@@ -552,6 +552,7 @@ Go 的 `PlanBuilder` 在构建期间有多处直接改写传入的 `*ast.SelectS
 - D12.9：其他执行器（含窗口执行器等）
 - D13.3：优化器 hint 框架
 - D14.2：plan 编码与慢日志摘要
+- VS-Subquery、VS-Rollup-Window：具名后续切片（子查询与去关联；`GROUP BY ... WITH ROLLUP` 与窗口执行），见 `specs/VS2-sysbench-readonly/plan.md` §7.2
 - N0：crate 分层设计（规则 6 为跨 crate 自由函数上移）
 - N1：计划树和表达式树的表示与所有权（§4 摘出分派、§5 共享修改审计）
 - N13：长期共享元数据与 `Arc<FieldType>` 写时复制

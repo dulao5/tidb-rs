@@ -4491,10 +4491,10 @@ pub fn find_column_name_by_unique_id() -> Result<(), Error> {
     Err(blocked("D09.6", "findColumnNameByUniqueID (subqueries)"))
 }
 
-// glue: stub of allColFromAggExprNode, blocked-by:D09.4 (correlated aggregates, D09.4 part D)
+// glue: stub of allColFromAggExprNode, blocked-by:D09.6 (correlated aggregates in subqueries, with the subquery context)
 pub fn all_col_from_agg_expr_node() -> Result<(), Error> {
     Err(blocked(
-        "D09.4",
+        "D09.6",
         "allColFromAggExprNode (correlated aggregates)",
     ))
 }
