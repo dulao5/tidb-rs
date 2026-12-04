@@ -1042,9 +1042,12 @@ class CutOffResultsTest(unittest.TestCase):
             self.assertIn("- **`part-integrationtest/ab-integrationtest/results.jsonl` line 2: not JSON** (", text)
 
 
-def tpcc_latency_file(d, groups, not_timed=0):
-    """A latency.json as `ab tpcc` writes it (#722): {txn: (count, (A p50, p95, p99), (B ...))}."""
+def tpcc_latency_file(d, groups, not_timed=0, not_timed_prepare=None):
+    """A latency.json as `ab tpcc` writes it (#722): {txn: (count, (A p50, p95, p99), (B ...))}.
+    `not_timed_prepare` is left out unless given, as in a file from before #736."""
     doc = {"unit": "ms", "not_timed": not_timed, "groups": {}}
+    if not_timed_prepare is not None:
+        doc["not_timed_prepare"] = not_timed_prepare
     for txn, (n, a, b) in groups.items():
         doc["groups"][txn] = {side: {"count": n, "p50_ms": p[0], "p95_ms": p[1], "p99_ms": p[2],
                                      "buckets": [[p[0], n]]}
@@ -1094,6 +1097,22 @@ class TpccLatencyTest(unittest.TestCase):
             self.assertIn("| order_status | `fallback` | 12 | 0.510 / 0.710 / 0.910 | 0.650 / 0.850 / 1.050 |",
                           text)
             self.assertIn("Not timed (an error on either side): 3 (`off`), 0 (`fallback`).", text)
+            # Files from before #736 carry no PREPARE count: no such line.
+            self.assertNotIn("Not timed (a PREPARE in the round trip)", text)
+            self.assertIn("mysql_async evicts from its own statement cache", text)
+
+    def test_tpcc_not_timed_prepare_per_mode(self):
+        # #736: prepared executions whose round trip included a PREPARE, per mode; a mode whose
+        # latency.json has no such count shows "—", not 0.
+        with tempfile.TemporaryDirectory() as d:
+            self.tpcc_run(d)
+            tpcc_latency_file(f"{d}/ab-tpcc", {
+                "order_status": (10, ("0.500", "0.700", "0.900"), ("0.600", "0.800", "1.000")),
+            }, not_timed=3, not_timed_prepare=23)
+            self.assertEqual(report(d, parts="tpcc")[0], 0)
+            text = read(f"{d}/report.md")
+            self.assertIn("Not timed (an error on either side): 3 (`off`), 0 (`fallback`).", text)
+            self.assertIn("Not timed (a PREPARE in the round trip): 23 (`off`), — (`fallback`).", text)
 
     def test_latency_changes_no_status(self):
         # Latency is reported only: a mismatch is RED with or without it, and a run without

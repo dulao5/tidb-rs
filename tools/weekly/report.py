@@ -1063,7 +1063,11 @@ def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_st
 
         lines.append("Statement latency by transaction type (#722), in ms: each statement's round trip, text and "
                      "prepared, in sysbench's histogram, over the statements both Go TiDB and tidb-rs answered "
-                     "(an error on either side is not timed).\n")
+                     "(an error on either side is not timed). A prepared execution in which `ab` sent a PREPARE "
+                     "on either side (the text's first use on the connection, after a reconnect, or a fresh "
+                     "re-prepare) is not timed either (#736). Limit: a statement that mysql_async evicts from "
+                     "its own statement cache and prepares again is not seen by `ab`, so that execution is "
+                     "still timed with its PREPARE.\n")
         lines.append("| transaction | mode | statements timed | Go TiDB p50 / p95 / p99 | tidb-rs p50 / p95 / p99 |")
         lines.append("|---|---|---|---|---|")
         for m in MODES:
@@ -1073,6 +1077,10 @@ def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_st
         lines.append("")
         not_timed = [f"{lat.get('not_timed', 0)} (`{m}`)" for m, lat in latency.items()]
         lines.append("Not timed (an error on either side): " + ", ".join(not_timed) + ".\n")
+        if any("not_timed_prepare" in lat for lat in latency.values()):
+            # A latency.json from before #736 has no such count: "—", not 0.
+            with_prepare = [f"{lat.get('not_timed_prepare', '—')} (`{m}`)" for m, lat in latency.items()]
+            lines.append("Not timed (a PREPARE in the round trip): " + ", ".join(with_prepare) + ".\n")
     templates = sorted(
         set((off_cls or {}).get("templates", {}))
         | set((fb_cls or {}).get("templates", {}))
