@@ -103,7 +103,7 @@ impl Drop for WriteResultGuard {
 /// RAII guard ensuring `SqlKiller::reset` and statement-admission token release run on normal
 /// exit, error, cancellation, or unwind during `ClientConn::dispatch`.
 struct DispatchGuard {
-    server: Option<Arc<Server>>,
+    limiter: Option<tidb_runtime::admission::TokenLimiter>,
     token: Option<Token>,
     killer: Option<Arc<SqlKiller>>,
 }
@@ -114,8 +114,9 @@ impl Drop for DispatchGuard {
         if let Some(killer) = self.killer.take() {
             killer.reset();
         }
-        if let (Some(server), Some(tok)) = (self.server.take(), self.token.take()) {
-            server.release_token(tok);
+        if let (Some(limiter), Some(tok)) = (self.limiter.take(), self.token.take()) {
+            limiter.put(tok);
+            tidb_metrics::token_released();
         }
     }
 }
@@ -2055,16 +2056,19 @@ impl ClientConn {
         let cmd = data[0];
         let mut payload = &data[1..];
 
-        let token = match self.server.as_ref().map(Arc::clone) {
-            Some(server) => Some(server.get_token().await),
-            None => None,
+        let (limiter, token) = match self.server.as_ref().map(Arc::clone) {
+            Some(server) => {
+                let (lim, tok) = server.get_token_with_limiter().await;
+                (Some(lim), Some(tok))
+            }
+            None => (None, None),
         };
         let killer = self.ctx.as_ref().map(|c| c.sql_killer());
         if let Some(k) = killer.as_ref() {
             k.reset();
         }
         let _guard = DispatchGuard {
-            server: self.server.as_ref().map(Arc::clone),
+            limiter,
             token,
             killer,
         };

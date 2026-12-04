@@ -419,6 +419,7 @@ fn mk_case(template: &str, sql: impl Into<String>, params: Vec<Param>) -> Case {
         sorted: false,
         kind: Kind::Read,
         source: None,
+        text: true,
         prepared: true,
         setup: false,
         execute: 0,

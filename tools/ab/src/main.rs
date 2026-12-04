@@ -473,7 +473,7 @@ fn case_protocols(case: &Case, cli: &Cli) -> Vec<&'static str> {
         return vec!["text"];
     }
     let mut v = Vec::new();
-    if cli.protocol != Protocols::Ps || !case.prepared {
+    if case.text && (cli.protocol != Protocols::Ps || !case.prepared) {
         v.push("text");
     }
     if cli.protocol != Protocols::Text && case.prepared {
@@ -515,6 +515,7 @@ async fn run_control(a: &mut Side, b: &mut Side, census: &mut Census) {
         sorted: false,
         kind: Kind::Read,
         source: None,
+        text: true,
         prepared: false,
         setup: false,
         execute: 0,
@@ -536,7 +537,7 @@ async fn run_case(
     census: &mut Census,
 ) {
     let text_sql = case.text_sql();
-    if cli.protocol != Protocols::Ps || !case.prepared {
+    if case.text && (cli.protocol != Protocols::Ps || !case.prepared) {
         let oa = a.query(&text_sql).await;
         let mark = probe.mark(b).await;
         let ob = b.query(&text_sql).await;
