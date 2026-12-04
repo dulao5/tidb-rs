@@ -10,7 +10,8 @@
 #             tidb-rs with --new-stack=strict (the VS1 new stack, plan §7.2) and its routing
 #             metrics; 1 TiKV
 #   sysbench  oltp_point_select and oltp_read_only on Go TiDB then tidb-rs (--new-stack=off and
-#             --new-stack=fallback side by side, #612), B/A QPS ratio; 1 TiKV
+#             --new-stack=fallback side by side, #612), B/A QPS ratio, p50 / p99 latency (sysbench
+#             --histogram) and CPU per run; 1 TiKV
 #   faults    tools/ab/faults/run.sh (--new-stack=off and --new-stack=fallback side by side, #612;
 #             3 TiKV, its own cluster; needs passwordless sudo)
 #   locks     tools/ab/locks/mixed_locks.py (--new-stack=off and --new-stack=fallback side by side,
@@ -33,6 +34,10 @@
 # the reference tree's), IT_TESTS (tests or prefixes for `ab integrationtest`; default: see the part),
 # IT_BUDGET (seconds, default 2400), RS_STATUS_PORT (tidb-rs's status port, default 10081; the
 # strict tidb-rs uses RS_STATUS_PORT + 1; the fallback tidb-rs uses RS_STATUS_PORT + 2).
+#
+# The side-by-side parts (sysbench, faults, locks, tpch, tpcc) also write <part>-cpu.tsv (CPU
+# seconds of Go TiDB and tidb-rs around each mode's round) and <part>-fallback-routes.txt
+# (tidbrs_route_total of the fallback tidb-rs), and "modes" in their JSON (#706).
 #
 # Every tidb-ab run writes a coverage census (census-summary.tsv in its out-dir; tidb-rs runs with
 # --route-trace, docs/testing/coverage-census.md); ab exits 3 when the census is incomplete or
@@ -156,6 +161,40 @@ EOF
 
 status_of() { case $1 in 0) echo ok ;; 1) echo fail ;; *) echo incomplete ;; esac; }
 
+# The parts that run --new-stack=off and --new-stack=fallback side by side (sysbench, tpch, tpcc,
+# faults, locks) keep each mode's outcome apart, so that a red fallback round does not hide a
+# green off round, or the reverse (#706): the part's JSON has "modes": {"off": status,
+# "fallback": status} next to the part's own (worse) status.
+#
+# fold <var> <exit code>: the worse of <var> and this exit code, into <var>; 1 and 3 (a wrong
+# result, or the census / negative control failed) win over 2 (an error).
+fold() {
+    local cur=${!1}
+    if [ "$2" = 1 ] || [ "$2" = 3 ] || [ "$cur" = 1 ]; then
+        printf -v "$1" 1
+    elif [ "$2" != 0 ]; then
+        printf -v "$1" %s "$2"
+    fi
+}
+modes_json() { echo "\"modes\": {\"off\": \"$(status_of "$1")\", \"fallback\": \"$(status_of "$2")\"}"; }
+
+# process_cpu_seconds_total from a Prometheus text page on stdin (nothing when there is none).
+cpu_seconds() { awk '/^process_cpu_seconds_total([[:space:]]|\{)/ { print $NF; exit }'; }
+# cpu_line <mode> <server> <start|end> <seconds>: one row of <part>-cpu.tsv, the CPU seconds of
+# Go TiDB and of tidb-rs at the start and the end of a mode's round (report.py: the CPU column).
+cpu_line() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:--}" >>"$out/$part-cpu.tsv"; }
+# cpu_mark <mode> <start|end> <tidb-rs status host:port>: both servers of the 1-TiKV cluster.
+cpu_mark() {
+    cpu_line "$1" go "$2" "$(curl -fsS --max-time 3 http://127.0.0.1:33080/metrics 2>/dev/null | cpu_seconds)"
+    cpu_line "$1" tidb-rs "$2" "$(curl -fsS --max-time 3 "http://$3/metrics" 2>/dev/null | cpu_seconds)"
+}
+# fallback_routes <tidb-rs status host:port>: tidbrs_route_total of the --new-stack=fallback
+# tidb-rs at the end of its round (report.py: the share of statements that fell back to the PoC).
+fallback_routes() {
+    curl -fsS --max-time 3 "http://$1/metrics" 2>/dev/null | grep '^tidbrs_route_total' \
+        >"$out/$part-fallback-routes.txt" || true
+}
+
 case $part in
 ab)
     ROUTE_TRACE=1 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
@@ -231,47 +270,91 @@ ab)
     ;;
 sysbench)
     start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
-    rc=0
+    rc=0 rc_off=0 rc_fb=0
+    # -A / -B: each server's CPU seconds per run (scripts/sysbench-run.sh); --histogram: sysbench's
+    # own latency histogram in the raw output, for p50 / p99 of every workload.
+    sb=(-T "${SYSBENCH_THREADS:-1 8}" -d "${SYSBENCH_TIME:-20}" -x --histogram=on -A 127.0.0.1:33080)
+    cpu_mark off start "127.0.0.1:$status_port"
     for w in oltp_point_select oltp_read_only; do
         "$root/scripts/sysbench-run.sh" compare -a "$a" -b "$b" -W "$w" -o "$out/sysbench-$w" \
-            -T "${SYSBENCH_THREADS:-1 8}" -d "${SYSBENCH_TIME:-20}" >"$out/sysbench-$w.log" 2>&1 || rc=2
+            "${sb[@]}" -B "127.0.0.1:$status_port" >"$out/sysbench-$w.log" 2>&1 || rc_off=2
     done
+    cpu_mark off end "127.0.0.1:$status_port"
     # Side-by-side --new-stack=fallback (#612): stop the off instance first so they never compete
     # for CPU or RAM on the runner.
     stop_rs
     if start_fallback; then
+        cpu_mark fallback start "127.0.0.1:$fallback_status_port"
         for w in oltp_point_select oltp_read_only; do
             "$root/scripts/sysbench-run.sh" compare -a "$a" -b "$bf" -W "$w" -o "$out/sysbench-fallback-$w" \
-                -T "${SYSBENCH_THREADS:-1 8}" -d "${SYSBENCH_TIME:-20}" >"$out/sysbench-fallback-$w.log" 2>&1 || rc=2
+                "${sb[@]}" -B "127.0.0.1:$fallback_status_port" >"$out/sysbench-fallback-$w.log" 2>&1 || rc_fb=2
         done
+        cpu_mark fallback end "127.0.0.1:$fallback_status_port"
+        fallback_routes "127.0.0.1:$fallback_status_port"
     else
-        rc=2
+        rc_fb=2
     fi
-    # Rows: "A:host:port threads qps avg p95 errors status file" (scripts/sysbench-run.sh).
-    python3 - "$out" "$rc" "${SYSBENCH_THREADS:-1 8}" <<'EOF' || rc=$?
-import glob, json, os, sys
-out, rc, threads = sys.argv[1], int(sys.argv[2]), sys.argv[3].replace(",", " ").split()
+    # Rows of scripts/sysbench-run.sh's <stamp>-compare.txt, read by their header ("endpoint thr
+    # QPS avg_ms p95_ms cpu_s cpu_us/q errors status raw_output"; before the CPU columns there
+    # were none).
+    python3 - "$out" "$rc_off" "$rc_fb" "${SYSBENCH_THREADS:-1 8}" <<'EOF' || rc=$?
+import glob, json, os, re, sys
+out, rc_off, rc_fb, threads = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4].replace(",", " ").split()
+# sysbench --histogram: "<value ms> |<stars> <count>" per non-empty bucket.
+HIST = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s+\|\**\s+([0-9]+)\s*$")
+def percentiles(path):
+    try:
+        with open(path) as f:
+            buckets = sorted((float(m.group(1)), int(m.group(2))) for m in map(HIST.match, f) if m)
+    except OSError:
+        return {}
+    total, res = sum(n for _, n in buckets), {}
+    for name, q in (("p50_ms", 0.50), ("p99_ms", 0.99)):
+        acc = 0
+        for v, n in buckets:
+            acc += n
+            if total and acc >= q * total:
+                res[name] = f"{v:.3f}"
+                break
+    return res
 def collect(prefix):
     res = {}
     for w in ("oltp_point_select", "oltp_read_only"):
         rows = {}
         for f in glob.glob(f"{out}/{prefix}-{w}/*-compare.txt"):
-            for line in open(f).read().splitlines()[1:]:
+            lines = open(f).read().splitlines()
+            if not lines:
+                continue
+            col = {name: i for i, name in enumerate(lines[0].split())}
+            for line in lines[1:]:
                 c = line.split()
-                if len(c) >= 7:
-                    rows.setdefault(c[1], {})[c[0][0]] = {"qps": c[2], "avg_ms": c[3], "p95_ms": c[4],
-                                                           "errors": c[5], "status": c[6]}
+                if len(c) < len(col):
+                    continue
+                get = lambda name: c[col[name]] if name in col else None
+                side = {"qps": get("QPS"), "avg_ms": get("avg_ms"), "p95_ms": get("p95_ms"),
+                        "errors": get("errors"), "status": get("status")}
+                for name, key in (("cpu_s", "cpu_s"), ("cpu_us/q", "cpu_us_q")):
+                    if get(name) not in (None, "-"):
+                        side[key] = get(name)
+                if get("raw_output"):
+                    side.update(percentiles(get("raw_output")))
+                rows.setdefault(c[col["thr"]], {})[c[0][0]] = side
         res[w] = rows
     return res
+def mode_status(res, rc, label):
+    bad = any(s.get("status") != "ok" or s.get("errors") not in ("0", None)
+              for rows in res.values() for t in rows.values() for s in t.values())
+    # Every workload x thread count needs a result on both sides; anything less is incomplete.
+    missing = [f"{label}{w} t{t} {side}" for w in res for t in threads for side in "AB"
+               if side not in res[w].get(t, {})]
+    return ("fail" if bad else ("incomplete" if rc or missing else "ok")), missing
 res = collect("sysbench")
 fb_res = collect("sysbench-fallback")
-bad = any(s.get("status") != "ok" or s.get("errors") not in ("0", None)
-          for bucket in (res, fb_res) for rows in bucket.values() for t in rows.values() for s in t.values())
-# Every workload x thread count needs a result on both sides in both modes; anything less is incomplete.
-missing = ([f"{w} t{t} {side}" for w in res for t in threads for side in "AB" if side not in res[w].get(t, {})]
-           + [f"fallback/{w} t{t} {side}" for w in fb_res for t in threads for side in "AB" if side not in fb_res[w].get(t, {})])
-status = "fail" if bad else ("incomplete" if rc or missing else "ok")
-doc = {"part": "sysbench", "status": status, "missing": missing, "results": res, "fallback_results": fb_res}
+st_off, miss_off = mode_status(res, rc_off, "")
+st_fb, miss_fb = mode_status(fb_res, rc_fb, "fallback/")
+status = "fail" if "fail" in (st_off, st_fb) else ("incomplete" if "incomplete" in (st_off, st_fb) else "ok")
+doc = {"part": "sysbench", "status": status, "missing": miss_off + miss_fb, "results": res,
+       "fallback_results": fb_res, "modes": {"off": st_off, "fallback": st_fb}}
 if os.path.exists(f"{out}/tikv-build.json"):
     doc["tikv"] = json.load(open(f"{out}/tikv-build.json"))
 json.dump(doc, open(f"{out}/sysbench.json", "w"), indent=1)
@@ -283,8 +366,18 @@ faults)
     rc_off=0 rc_fb=0 rc=0
     worst() { if [ "$1" = 1 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
     # tidb-rs's and the cluster's logs (PD, TiKV, Go TiDB), to diagnose what the report shows.
+    # CPU seconds and routes from the /metrics snapshots tools/ab/faults/run.sh takes around
+    # faults.py (FAULTS_METRICS_DIR); the cluster and tidb-rs are its own.
+    faults_metrics() {
+        local when server
+        for when in start end; do
+            for server in go tidb-rs; do
+                cpu_line "$1" "$server" "$when" "$(cpu_seconds 2>/dev/null <"$2/$when-$server.prom")"
+            done
+        done
+    }
     (cd "$root" && TIDB_RS_NEW_STACK=off FAULTS_LOG_DIR="$out/logs" FAULTS_TIKV_INFO="$out/tikv-build.json" \
-        tools/ab/faults/run.sh -b "$bin" -j "$out/faults-raw.json") \
+        FAULTS_METRICS_DIR="$out/metrics-off" tools/ab/faults/run.sh -b "$bin" -j "$out/faults-raw.json") \
         >"$out/faults.log" 2>&1 || rc_off=$?
     cp /tmp/tidb-rs-playground/maya-faults.log "$out/logs/playground.log" 2>/dev/null || true
     if [ ! -f "$out/faults-raw.json" ]; then
@@ -292,25 +385,32 @@ faults)
         rc_off=2
     fi
     worst "$rc_off"
+    faults_metrics off "$out/metrics-off"
     # Side-by-side --new-stack=fallback (#612) on a fresh 3-TiKV cluster.
     (cd "$root" && TIDB_RS_NEW_STACK=fallback FAULTS_LOG_DIR="$out/logs-fallback" \
-        tools/ab/faults/run.sh -b "$bin" -j "$out/faults-fallback-raw.json") \
+        FAULTS_METRICS_DIR="$out/metrics-fallback" tools/ab/faults/run.sh -b "$bin" -j "$out/faults-fallback-raw.json") \
         >"$out/faults-fallback.log" 2>&1 || rc_fb=$?
     cp /tmp/tidb-rs-playground/maya-faults.log "$out/logs-fallback/playground.log" 2>/dev/null || true
     if [ ! -f "$out/faults-fallback-raw.json" ]; then
         rc_fb=2
     fi
     worst "$rc_fb"
+    faults_metrics fallback "$out/metrics-fallback"
+    grep '^tidbrs_route_total' "$out/metrics-fallback/end-tidb-rs.prom" >"$out/$part-fallback-routes.txt" 2>/dev/null || true
     write_status "$(status_of $rc)" "{\"raw\": \"faults-raw.json\", \"fallback_raw\": \"faults-fallback-raw.json\",
-        \"off_exit\": $rc_off, \"fallback_exit\": $rc_fb, \"exit\": $rc}"
+        \"off_exit\": $rc_off, \"fallback_exit\": $rc_fb, $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
     exit "$rc"
     ;;
 tpch)
     ROUTE_TRACE=1 LOAD_SBTEST=0 PLAYGROUND_EXTRA_CONFIG=$root/tools/weekly/tpch/tidb.toml start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
     tiup bench tpch --sf "${TPCH_SF:-1}" -H 127.0.0.1 -P 27000 -D tpch -T 4 prepare --analyze --dropdata \
         >"$out/tpch-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpch prepare failed"}'; exit 2; }
-    rc=0
-    worst() { if [ "$1" = 1 ] || [ "$1" = 3 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
+    rc=0 rc_off=0 rc_fb=0 mode=off
+    worst() {
+        if [ "$1" = 1 ] || [ "$1" = 3 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi
+        fold "rc_$mode" "$1"
+    }
+    cpu_mark off start "127.0.0.1:$status_port"
     "$ab" -a "$a" -b "$b" --b-status "127.0.0.1:$status_port" --census-layer tpch -D tpch --tls off \
         --timeout 600 --out-dir "$out/ab-tpch" \
         file "$root/tools/weekly/tpch/queries.sql" >"$out/ab-tpch.log" 2>&1; worst $?
@@ -324,9 +424,12 @@ tpch)
         echo "a TPC-H query failed on Go TiDB (or no timing)" >&2
         worst 2
     fi
+    cpu_mark off end "127.0.0.1:$status_port"
     # Side-by-side --new-stack=fallback (#612).
     stop_rs
+    mode=fb
     if ROUTE_TRACE=1 start_fallback; then
+        cpu_mark fallback start "127.0.0.1:$fallback_status_port"
         "$ab" -a "$a" -b "$bf" --b-status "127.0.0.1:$fallback_status_port" --census-layer tpch-fallback -D tpch --tls off \
             --timeout 600 --out-dir "$out/ab-tpch-fallback" \
             file "$root/tools/weekly/tpch/queries.sql" >"$out/ab-tpch-fallback.log" 2>&1; worst $?
@@ -339,21 +442,30 @@ tpch)
             echo "a TPC-H query failed on Go TiDB in fallback round (or no timing)" >&2
             worst 2
         fi
+        cpu_mark fallback end "127.0.0.1:$fallback_status_port"
+        fallback_routes "127.0.0.1:$fallback_status_port"
     else
         worst 2
     fi
     write_status "$(status_of $rc)" "{\"classified\": \"tpch-classified.json\", \"time\": \"tpch-time.json\",
-        \"fallback_classified\": \"tpch-fallback-classified.json\", \"fallback_time\": \"tpch-fallback-time.json\", \"exit\": $rc}"
+        \"fallback_classified\": \"tpch-fallback-classified.json\", \"fallback_time\": \"tpch-fallback-time.json\",
+        $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
     exit "$rc"
     ;;
 tpcc)
     ROUTE_TRACE=1 LOAD_SBTEST=0 start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
     "$root/scripts/tpcc-prepare.sh" -P 27000 -w "${TPCC_WAREHOUSES:-1}" -r "${TPCC_REGIONS:-4}" \
         >"$out/tpcc-prepare.log" 2>&1 || { write_status incomplete '{"error": "tpcc prepare failed"}'; exit 2; }
-    rc=0
-    worst() { if [ "$1" = 1 ] || [ "$1" = 3 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
+    # rc_strict: the strict round's, folded by worst() through rc_$mode like the other two.
+    # shellcheck disable=SC2034
+    rc=0 rc_off=0 rc_fb=0 rc_strict=0 mode=off
+    worst() {
+        if [ "$1" = 1 ] || [ "$1" = 3 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi
+        fold "rc_$mode" "$1"
+    }
     tpcc_n=${TPCC_PER_TEMPLATE:-50}
     # 1. --new-stack=off (baseline prototype comparison, census layer tpcc).
+    cpu_mark off start "127.0.0.1:$status_port"
     "$ab" -a "$a" -b "$b" --b-status "127.0.0.1:$status_port" --census-layer tpcc -D tpcc --tls off \
         --out-dir "$out/ab-tpcc" tpcc -n "$tpcc_n" >"$out/ab-tpcc.log" 2>&1; worst $?
     if [ ! -s "$out/ab-tpcc/results.jsonl" ]; then
@@ -362,10 +474,12 @@ tpcc)
     fi
     python3 "$root/tools/weekly/classify.py" --a "$a" --db tpcc --results "$out/ab-tpcc/results.jsonl" \
         --json "$out/tpcc-classified.json" || worst 2
+    cpu_mark off end "127.0.0.1:$status_port"
     # 2. --new-stack=fallback (#612 side-by-side with off, census layer tpcc-fallback).
     stop_rs
-    fallback=ok
+    fallback=ok mode=fb
     if ROUTE_TRACE=1 start_fallback; then
+        cpu_mark fallback start "127.0.0.1:$fallback_status_port"
         "$ab" -a "$a" -b "$bf" --b-status "127.0.0.1:$fallback_status_port" --census-layer tpcc-fallback -D tpcc --tls off \
             --out-dir "$out/ab-tpcc-fallback" tpcc -n "$tpcc_n" >"$out/ab-tpcc-fallback.log" 2>&1; worst $?
         if [ ! -s "$out/ab-tpcc-fallback/results.jsonl" ]; then
@@ -375,13 +489,15 @@ tpcc)
         fi
         python3 "$root/tools/weekly/classify.py" --a "$a" --db tpcc --results "$out/ab-tpcc-fallback/results.jsonl" \
             --json "$out/tpcc-fallback-classified.json" || { fallback=incomplete; worst 2; }
+        cpu_mark fallback end "127.0.0.1:$fallback_status_port"
+        fallback_routes "127.0.0.1:$fallback_status_port"
     else
         fallback=incomplete
         worst 2
     fi
     # 3. --new-stack=strict (C5 new-stack progress tracking, census layer tpcc-strict).
     stop_fallback
-    strict=ok
+    strict=ok mode=strict
     if start_strict; then
         "$ab" -a "$a" -b "$bs" --b-status "127.0.0.1:$strict_status_port" --census-layer tpcc-strict -D tpcc --tls off \
             --out-dir "$out/ab-tpcc-strict" tpcc -n "$tpcc_n" >"$out/ab-tpcc-strict.log" 2>&1; worst $?
@@ -400,7 +516,7 @@ tpcc)
     fi
     write_status "$(status_of $rc)" "{\"classified\": \"tpcc-classified.json\", \"fallback\": \"$fallback\",
         \"fallback_classified\": \"tpcc-fallback-classified.json\", \"strict\": \"$strict\",
-        \"strict_classified\": \"tpcc-strict-classified.json\", \"exit\": $rc}"
+        \"strict_classified\": \"tpcc-strict-classified.json\", $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
     exit "$rc"
     ;;
 integrationtest)
@@ -462,9 +578,11 @@ locks)
     start_cluster || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
     rc=0 rc_off=0 rc_fb=0
     worst() { if [ "$1" = 1 ] || [ "$rc" = 1 ]; then rc=1; elif [ "$1" != 0 ]; then rc=$1; fi; }
+    cpu_mark off start "127.0.0.1:$status_port"
     python3 "$root/tools/ab/locks/mixed_locks.py" --lockgen "${LOCKGEN:?LOCKGEN}" --a "$a" --b "$b" \
         --a-status 127.0.0.1:33080 --b-status "127.0.0.1:$status_port" --pd "$pd" \
         --base-row 20001 --json "$out/locks-raw.json" >"$out/locks.log" 2>&1 || rc_off=$?
+    cpu_mark off end "127.0.0.1:$status_port"
     # mixed_locks.py writes its JSON only after every case: none means its setup failed
     # (incomplete, not wrong results); fewer cases than expected is incomplete too.
     n_off=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$out/locks-raw.json" 2>/dev/null || echo 0)
@@ -478,9 +596,12 @@ locks)
     stop_rs
     n_fb=0
     if start_fallback; then
+        cpu_mark fallback start "127.0.0.1:$fallback_status_port"
         python3 "$root/tools/ab/locks/mixed_locks.py" --lockgen "${LOCKGEN:?LOCKGEN}" --a "$a" --b "$bf" \
             --a-status 127.0.0.1:33080 --b-status "127.0.0.1:$fallback_status_port" --pd "$pd" \
             --base-row 50001 --json "$out/locks-fallback-raw.json" >"$out/locks-fallback.log" 2>&1 || rc_fb=$?
+        cpu_mark fallback end "127.0.0.1:$fallback_status_port"
+        fallback_routes "127.0.0.1:$fallback_status_port"
         n_fb=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))))" "$out/locks-fallback-raw.json" 2>/dev/null || echo 0)
         if [ "$n_fb" = 0 ]; then
             rc_fb=2
@@ -489,10 +610,11 @@ locks)
         fi
         worst "$rc_fb"
     else
+        rc_fb=2
         worst 2
     fi
     write_status "$(status_of $rc)" "{\"raw\": \"locks-raw.json\", \"fallback_raw\": \"locks-fallback-raw.json\",
-        \"cases\": $n_off, \"fallback_cases\": $n_fb, \"exit\": $rc}"
+        \"cases\": $n_off, \"fallback_cases\": $n_fb, $(modes_json "$rc_off" "$rc_fb"), \"exit\": $rc}"
     exit "$rc"
     ;;
 *)

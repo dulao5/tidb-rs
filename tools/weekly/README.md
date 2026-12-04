@@ -24,7 +24,8 @@ The parts run in parallel jobs, each against its own cluster (`run.sh <part> <ou
 `report.py` turns the parts' JSON into the report:
 
 - the verdict, commit, and the TiKV build in use (recorded from each part's PD check);
-- the status of every part;
+- the status of every part, and for the parts that run `--new-stack=off` and `--new-stack=fallback` side by side (sysbench, faults, locks, tpch, tpcc) the status of each mode on its own, with one verdict line per mode, so that a red `fallback` round does not hide a green `off` round, or the reverse (#706);
+- the two modes side by side per suite: status, results (match / mismatch, or errors, wrong reads, lock cases), p50 / p99 latency of Go TiDB and tidb-rs (sysbench: per event from sysbench's `--histogram`; TPC-H: over the per-query times; the other suites are not timed), CPU seconds of each server over the mode's round (`<part>-cpu.tsv`), and the share of statements the fallback tidb-rs ran on the PoC (`<part>-fallback-routes.txt`, `tidbrs_route_total`);
 - agreement per operator (Go's plan), and which operators tidb-rs executed for the first time this week;
 - the new stack (VS1, `specs/VS1-vertical-slice/plan.md` §7.2): how many statements of the strict round ran on the new stack, the fallback reasons (`tidbrs_route_total{engine, reason}`), the boundary stubs named by its 1235 answers, and the agreement per VS1 operator. Its `unsupported` statements are expected and never a failure; a mismatch is RED like any other;
 - sysbench B/A ratios;
@@ -40,7 +41,7 @@ It compares with two earlier runs of the same mode, and names each (title, verdi
 - the **last run**: the previous run's `<mode>-results` artifact, whatever its verdict. Every run keeps its own, 90 days. "Against the last run" and the "last run" columns use it (#510: they used to compare with the baseline, so the week-48 report compared with week 46, the last GREEN week, not with week 47);
 - the **baseline**: the `<mode>-baseline` artifact, uploaded only by GREEN runs (or by a manual run with `accept_baseline`, never a RED one), kept 90 days. What is still worse than it is listed under "Against the baseline" and keeps the run REGRESSED, so a regression stays reported until it is fixed or accepted, even when the last run was already as bad.
 
-A scheduled run that is not posted in full (the nightly) and turned RED (the last run of the same mode was not RED, or there is none) posts a short notice on #54 with the failing parts and the run's link (`turned-red.md`, written by `report.py`).
+A scheduled run that is not posted in full (the nightly) and turned RED (the last run of the same mode was not RED, or there is none) posts a short notice on #54 with the failing parts (and their failing `--new-stack` modes) and the run's link (`turned-red.md`, written by `report.py`).
 
 A wrong result in the raw data (a mismatch, a wrong fault-scenario read, a lock case that differs) makes the run RED whatever the part's exit status; `test_report.py` covers the verdicts and runs in CI.
 

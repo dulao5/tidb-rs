@@ -851,5 +851,196 @@ class TpccAndFallbackTest(unittest.TestCase):
             self.assertIn("**mismatch** (`fallback`): c / s", text)
 
 
+def sysbench_doc(modes=None, fb_errors="0"):
+    """A sysbench.json as tools/weekly/run.sh writes it, with p50 / p99 and CPU per run."""
+    def rows(errors):
+        side = {"qps": "100", "avg_ms": "1.0", "p95_ms": "2.0", "errors": "0", "status": "ok",
+                "cpu_s": "3.000", "cpu_us_q": "10.0", "p50_ms": "0.900", "p99_ms": "4.500"}
+        return {"oltp_point_select": {"1": {"A": dict(side), "B": dict(side, errors=errors)}}}
+    doc = {"part": "sysbench", "status": "ok", "results": rows("0"), "fallback_results": rows(fb_errors)}
+    if modes is not None:
+        doc["modes"] = modes
+    return doc
+
+
+class ModesSideBySideTest(unittest.TestCase):
+    """#706: --new-stack=off and --new-stack=fallback reported side by side, each on its own."""
+
+    def test_red_fallback_does_not_hide_green_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "sysbench.json", dict(sysbench_doc({"off": "ok", "fallback": "fail"}, fb_errors="3"),
+                                           status="fail"))
+            rc, first = report(d, parts="sysbench")
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
+            text = read(f"{d}/report.md")
+            self.assertIn("| part | status | `--new-stack=off` | `--new-stack=fallback` |", text)
+            self.assertIn("| sysbench | **FAIL** | ok | **FAIL** |", text)
+            self.assertIn("`--new-stack=off` ok; `--new-stack=fallback` **RED** (sysbench).", text)
+            self.assertIn("| sysbench | `off` | ok | no result comparison; errors Go / tidb-rs: 0 / 0 |", text)
+            self.assertIn("| sysbench | `fallback` | **FAIL** | no result comparison; errors Go / tidb-rs: 0 / 3 |",
+                          text)
+
+    def test_red_off_does_not_hide_green_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": False}])
+            write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": True}])
+            rc, first = report(d, parts="locks")
+            self.assertEqual(rc, 1)
+            text = read(f"{d}/report.md")
+            self.assertIn("| locks | **FAIL** | **FAIL** | ok |", text)
+            self.assertIn("`--new-stack=off` **RED** (locks); `--new-stack=fallback` ok.", text)
+            self.assertIn("| locks | `off` | **FAIL** | 0 / 1 lock cases the same |", text)
+            self.assertIn("| locks | `fallback` | ok | 1 / 1 lock cases the same |", text)
+
+    def test_mismatch_and_census_problem_count_for_their_own_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            os.makedirs(f"{d}/ab-tpcc-fallback")
+            with open(f"{d}/ab-tpcc-fallback/results.jsonl", "w") as f:
+                f.write(json.dumps({"template": "t", "protocol": "text", "verdict": "mismatch"}) + "\n")
+            rc, _ = report(d, parts="tpcc")
+            self.assertEqual(rc, 1)
+            self.assertIn("| tpcc | **FAIL** | ok | **FAIL** |", read(f"{d}/report.md"))
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            census_file(f"{d}/ab-tpch", "tpch")
+            census_file(f"{d}/ab-tpch-fallback", "tpch-fallback", expected=99)
+            rc, _ = report(d, parts="tpch", census=False)
+            self.assertEqual(rc, 1)
+            self.assertIn("| tpch | **FAIL** | ok | **FAIL** |", read(f"{d}/report.md"))
+
+    def test_incomplete_mode_is_incomplete_not_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "faults.json", {"part": "faults", "status": "incomplete",
+                                     "modes": {"off": "ok", "fallback": "incomplete"}})
+            write(d, "faults-raw.json", {"results": [], "new_inconsistencies": []})
+            rc, first = report(d, parts="faults")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**INCOMPLETE**"), first)
+            self.assertIn("`--new-stack=off` ok; `--new-stack=fallback` **INCOMPLETE** (faults).",
+                          read(f"{d}/report.md"))
+
+    def test_side_by_side_metrics(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "sysbench.json", sysbench_doc({"off": "ok", "fallback": "ok"}))
+            with open(f"{d}/sysbench-cpu.tsv", "w") as f:
+                for mode, go, rs in (("off", 10.0, 7.5), ("fallback", 20.0, 16.0)):
+                    f.write(f"{mode}\tgo\tstart\t{go}\n{mode}\ttidb-rs\tstart\t{rs}\n")
+                    f.write(f"{mode}\tgo\tend\t{go + 12.25}\n{mode}\ttidb-rs\tend\t{rs + 9.5}\n")
+            with open(f"{d}/sysbench-fallback-routes.txt", "w") as f:
+                f.write('tidbrs_route_total{engine="new",reason="ok"} 90\n')
+                f.write('tidbrs_route_total{engine="poc",reason="kind"} 8\n')
+                f.write('tidbrs_route_total{engine="poc",reason="ast"} 2\n')
+            write(d, "tpch.json", {"part": "tpch", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            write(d, "tpch-classified.json", classified())
+            write(d, "tpch-fallback-classified.json", classified(unsupported=2))
+            times = {f"Q{i}": {"a_ms": float(i * 10), "b_ms": float(i * 20), "b_error": None} for i in range(1, 5)}
+            write(d, "tpch-time.json", times)
+            write(d, "tpch-fallback-time.json", dict(times, Q4={"a_ms": 40.0, "b_ms": None, "b_error": "1235"}))
+            rc, first = report(d, parts="sysbench,tpch")
+            self.assertEqual(rc, 0, first)
+            text = read(f"{d}/report.md")
+            self.assertIn("## `--new-stack=off` and `--new-stack=fallback` side by side", text)
+            self.assertIn("| sysbench | `off` | ok | no result comparison; errors Go / tidb-rs: 0 / 0 | "
+                          "point_select t1: 0.900 / 4.500 → 0.900 / 4.500 | 12.2 / 9.5 | — (all on the PoC) |", text)
+            self.assertIn("| 12.2 / 9.5 | 10.0% (10 / 100) |", text)
+            # TPC-H: nearest-rank p50 / p99 over the per-query times (Q4 failed on tidb-rs in fallback).
+            self.assertIn("| tpch | `off` | ok | 10 match, 0 mismatch, 0 unsupported | 20.00 / 40.00 → 40.00 / 80.00 |"
+                          " not recorded | — (all on the PoC) |", text)
+            self.assertIn("| tpch | `fallback` | ok | 10 match, 0 mismatch, 2 unsupported | 20.00 / 40.00 → "
+                          "40.00 / 60.00 | not recorded | not recorded |", text)
+
+    def test_turned_red_notice_names_the_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "locks.json", {"part": "locks", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
+            write(d, "locks-fallback-raw.json", [{"case": "c", "shape": "s", "same": False}])
+            self.assertEqual(report(d, parts="locks")[0], 1)
+            self.assertIn("Failing parts: `locks` (`--new-stack=fallback`).", read(f"{d}/turned-red.md"))
+
+    def test_runs_before_modes_keep_the_one_status_column(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "locks.json", {"part": "locks", "status": "ok"})
+            write(d, "locks-raw.json", [{"case": "c", "shape": "s", "same": True}])
+            self.assertEqual(report(d, parts="locks")[0], 0)
+            text = read(f"{d}/report.md")
+            self.assertIn("| part | status |\n|---|---|\n| locks | ok |", text)
+            self.assertIn("| locks | `off` | — | 1 / 1 lock cases the same |", text)
+
+    def test_percentile_is_nearest_rank(self):
+        sys.path.insert(0, HERE)
+        import report as r
+        self.assertIsNone(r.percentile([], 0.5))
+        self.assertEqual(r.percentile([3, 1, 2], 0.5), 2)
+        self.assertEqual(r.percentile(list(range(1, 101)), 0.99), 99)
+        self.assertEqual(r.percentile([5], 0.99), 5)
+
+
+class CutOffResultsTest(unittest.TestCase):
+    """#706: a tidb-ab file cut off mid-write (the integration tests' time budget killed ab) is
+    reported, never a traceback and never a clean part; any other unreadable line is RED."""
+
+    # The last line of run 47366587569's ab-integrationtest/results.jsonl.
+    CUT = '{"cause":{"line":103,"sql":"'
+
+    def test_truncated_last_line_is_left_out_and_incomplete(self):
+        with tempfile.TemporaryDirectory() as d:
+            it_results(f"{d}/part-integrationtest", [("a/t", "match"), ("a/t", "match")])
+            with open(f"{d}/part-integrationtest/ab-integrationtest/results.jsonl", "a") as f:
+                f.write(self.CUT)
+            rc, first = report(d, parts="integrationtest")
+            self.assertEqual(rc, 2)
+            self.assertTrue(first.startswith("**INCOMPLETE**"), first)
+            text = read(f"{d}/report.md")
+            self.assertIn("| integrationtest | **INCOMPLETE** |", text)
+            self.assertIn("- `part-integrationtest/ab-integrationtest/results.jsonl` line 3: the last line is cut "
+                          "off (tidb-ab stopped mid-write); `integrationtest` is INCOMPLETE", text)
+            # The whole lines still count.
+            self.assertIn("2 match", text)
+
+    def test_truncated_last_line_does_not_hide_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            it_results(f"{d}/part-integrationtest", [("a/t", "match"), ("a/t", "mismatch")])
+            with open(f"{d}/part-integrationtest/ab-integrationtest/results.jsonl", "a") as f:
+                f.write(self.CUT)
+            rc, first = report(d, parts="integrationtest")
+            self.assertEqual(rc, 1)
+            self.assertTrue(first.startswith("**RED**"), first)
+
+    def test_truncated_tpcc_round_is_incomplete_in_its_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tpcc.json", {"part": "tpcc", "status": "ok", "modes": {"off": "ok", "fallback": "ok"}})
+            os.makedirs(f"{d}/ab-tpcc-fallback")
+            with open(f"{d}/ab-tpcc-fallback/results.jsonl", "w") as f:
+                f.write(json.dumps({"template": "t", "protocol": "text", "verdict": "match"}) + "\n" + self.CUT)
+            rc, _ = report(d, parts="tpcc")
+            self.assertEqual(rc, 2)
+            self.assertIn("| tpcc | **INCOMPLETE** | ok | **INCOMPLETE** |", read(f"{d}/report.md"))
+
+    def test_malformed_line_before_the_last_is_red_and_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            it_results(f"{d}/part-integrationtest", [("a/t", "match")])
+            path = f"{d}/part-integrationtest/ab-integrationtest/results.jsonl"
+            with open(path, "a") as f:
+                f.write("not json\n" + json.dumps({"template": "a/t", "protocol": "text", "verdict": "match",
+                                                    "query": "select 1", "line": 2}) + "\n")
+            out = os.path.join(d, "report.md")
+            exp = os.path.join(d, "it-expected.json")
+            with open(exp, "w") as f:
+                json.dump({}, f)
+            census_file(os.path.join(d, "census-default", "integrationtest"), "integrationtest")
+            p = subprocess.run([sys.executable, os.path.join(HERE, "report.py"), "--in", d, "--parts",
+                                "integrationtest", "--out", out, "--it-expected", exp],
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 1)
+            self.assertNotIn("Traceback", p.stderr)
+            self.assertIn("part-integrationtest/ab-integrationtest/results.jsonl line 2: not JSON", p.stderr)
+            text = read(out)
+            self.assertTrue(text.startswith("**RED**"), text[:80])
+            self.assertIn("- **`part-integrationtest/ab-integrationtest/results.jsonl` line 2: not JSON** (", text)
+
+
 if __name__ == "__main__":
     unittest.main()
