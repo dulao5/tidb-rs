@@ -196,7 +196,7 @@ pub enum ArgsFallback {
     /// returned); when `args[1]` fails or adds warnings, the warnings since `args[0]` are
     /// truncated and the chunk is evaluated by the row version.
     SecondArg,
-    /// `builtinCoalesce*Sig` (and later CASE WHEN): the arguments are evaluated in order;
+    /// `builtinCoalesce*Sig` and `builtinCaseWhen*Sig`: the arguments are evaluated in order;
     /// when any of them (the first one too) fails or adds warnings, the warnings it added
     /// are truncated (only when there are new ones) and the chunk is evaluated by the row
     /// version.
@@ -1381,10 +1381,10 @@ fn sig_eval_type(func: &ExprRef) -> EvalType {
 ///   evaluated (its error is returned), then `args[1]`; when that fails or adds warnings,
 ///   the warnings since `args[0]` are truncated and the chunk is evaluated by the row
 ///   version (`fallbackEvalInt`).
-/// - `EveryArg` (`builtinCoalesce*Sig.vecEvalXxx`): every argument in order; when one of
-///   them fails or adds warnings (counted from before `args[0]`), the warnings are
-///   truncated to before `args[0]` if there are new ones and the chunk is evaluated by the
-///   row version (`fallbackEvalXxx`).
+/// - `EveryArg` (`builtinCoalesce*Sig.vecEvalXxx`, `builtinCaseWhen*Sig.vecEvalXxx`): every
+///   argument in order; when one of them fails or adds warnings (counted from before
+///   `args[0]`), the warnings are truncated to before `args[0]` if there are new ones and the
+///   chunk is evaluated by the row version (`fallbackEvalXxx`).
 ///
 /// Otherwise the signature's (lazy) vector driver merges the argument columns.
 // go: pkg/expression/builtin_op_vec.go builtinLogicAndSig.vecEvalInt L2 (the arguments are RPN sub-programs; the merge is the lazy body's vector driver)
@@ -1477,6 +1477,13 @@ fn row_fallback_call(
 // go: pkg/expression/builtin_compare_vec_generated.go builtinCoalesceTimeSig.fallbackEvalTime L1
 // go: pkg/expression/builtin_compare_vec_generated.go builtinCoalesceDurationSig.fallbackEvalDuration L1
 // go: pkg/expression/builtin_compare_vec_generated.go builtinCoalesceJSONSig.fallbackEvalJSON L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenIntSig.fallbackEvalInt L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenRealSig.fallbackEvalReal L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenDecimalSig.fallbackEvalDecimal L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenStringSig.fallbackEvalString L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenTimeSig.fallbackEvalTime L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenDurationSig.fallbackEvalDuration L1
+// go: pkg/expression/builtin_control_vec_generated.go builtinCaseWhenJSONSig.fallbackEvalJSON L1
 fn eval_rows_into(
     ctx: &dyn EvalContext,
     st: &EvalState,

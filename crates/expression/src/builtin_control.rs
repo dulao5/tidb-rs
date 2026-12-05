@@ -1,27 +1,43 @@
 //! go-file: pkg/expression/builtin_control.go
+//! go-file: pkg/expression/builtin_control_vec_generated.go
 //!
-//! The type inference of the control functions (`pkg/expression/builtin_control.go`, block
-//! D08.9): `InferType4ControlFuncs` and its helpers. Ported ahead of the control functions
-//! because COALESCE (D08.4 batch 2) uses it; IF, IFNULL, NULLIF, CASE WHEN, LEAD and LAG
-//! come with D08.9.
+//! The control functions (`pkg/expression/builtin_control.go`, block D08.9): the type
+//! inference `InferType4ControlFuncs` and its helpers (ported ahead of the control functions
+//! because COALESCE, D08.4 batch 2, uses it), and CASE WHEN (`caseWhenFunctionClass` and the
+//! eight `builtinCaseWhen*Sig` signatures with their vector versions; work item "CASE WHEN
+//! expression function", specs/D08.9-misc-funcs/spec.md §7). IF, IFNULL, NULLIF, LEAD and LAG
+//! are later parts of D08.9.
 
 #![allow(non_upper_case_globals)]
+
+use std::sync::Arc;
 
 use tidb_base::Error;
 use tidb_base::mysql::{
     self, BinaryFlag, DefaultCharset, DefaultCollationName, MaxRealWidth, NotNullFlag,
 };
 use tidb_parser::ast::funcs as ast;
-use tidb_parser::types::{ETDecimal, ETInt, ETString, EvalType, UnspecifiedLength};
+use tidb_parser::types::{
+    ETDatetime, ETDecimal, ETDuration, ETInt, ETJson, ETReal, ETString, ETTimestamp,
+    ETVectorFloat32, EvalType, UnspecifiedLength,
+};
 use tidb_types::etc::{FieldType, is_binary_str, is_non_binary_str, is_string};
 use tidb_types::field_type::{
     agg_field_type, aggregate_eval_type, set_bin_chs_cln_flag, set_type_flag,
     try_to_fix_flen_of_datetime,
 };
+use tidb_types::json::BinaryJSON;
+use tidb_types::mydecimal::MyDecimal;
+use tidb_types::time::{Duration, Time};
+use tidb_types::vector::VectorFloat32;
 
+use crate::builtin::{BaseFunctionClass, new_base_builtin_func_with_field_types};
+use crate::builtin_registry::FunctionClass;
 use crate::collation::check_and_derive_collation_from_exprs;
-use crate::context::BuildContext;
-use crate::expression::ExprRef;
+use crate::context::{BuildContext, EvalContext};
+use crate::eval::{Args, BuiltinFunc, SigDesc, SigView};
+use crate::expression::{ExprRef, wrap_with_is_true};
+use tidb_expression_macros::eval_fn;
 
 /// The larger of two display widths; -1 (unknown, e.g. an expression) gives `MaxRealWidth`.
 // go: maxlen L1
@@ -294,3 +310,328 @@ pub fn infer_type4_control_funcs(
     }
     Ok(result_field_type)
 }
+
+// ---------------------------------------------------------------- CASE WHEN
+
+/// `caseWhenFunctionClass`.
+#[derive(Debug)]
+pub struct CaseWhenFunctionClass {
+    /// The embedded baseFunctionClass.
+    pub base: BaseFunctionClass,
+}
+
+/// The function class of `case`.
+pub static CASE_WHEN_CLASS: CaseWhenFunctionClass = CaseWhenFunctionClass {
+    base: BaseFunctionClass {
+        func_name: ast::Case,
+        min_args: 1,
+        max_args: -1,
+    },
+};
+
+impl FunctionClass for CaseWhenFunctionClass {
+    /// The arguments are `when1, then1, when2, then2, ..[, else]`. The result type is
+    /// inferred from the THEN and ELSE arguments, always nullable; each WHEN is wrapped in
+    /// `istrue_with_null` unless it is already an integer, and each THEN / ELSE is cast to the
+    /// result type.
+    // go: caseWhenFunctionClass.getFunction L1
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        mut args: Vec<ExprRef>,
+    ) -> Result<BuiltinFunc, Error> {
+        self.base.verify_args(&args)?;
+        let l = args.len();
+        // Fill in each 'THEN' clause parameter type.
+        let mut then_args: Vec<ExprRef> = Vec::with_capacity(l.div_ceil(2));
+        let mut i = 1;
+        while i < l {
+            then_args.push(Arc::clone(&args[i]));
+            i += 2;
+        }
+        if l % 2 == 1 {
+            then_args.push(Arc::clone(&args[l - 1]));
+        }
+        let mut field_tp = infer_type4_control_funcs(ctx, self.base.func_name, &then_args)?;
+        // Here we turn off NotNullFlag. Because if all when-clauses are false,
+        // the result of case-when expr is NULL.
+        let mut temp_flag = field_tp.get_flag();
+        set_type_flag(&mut temp_flag, NotNullFlag, false);
+        field_tp.set_flag(temp_flag);
+        let tp = field_tp.eval_type();
+
+        let mut arg_tps: Vec<FieldType> = Vec::with_capacity(l);
+        let mut i = 0;
+        while i + 1 < l {
+            args[i] = wrap_with_is_true(ctx, true, Arc::clone(&args[i]), false)?;
+            arg_tps.push(args[i].get_type(&*ctx.get_eval_ctx()).into_owned());
+            arg_tps.push(field_tp.clone());
+            i += 2;
+        }
+        if l % 2 == 1 {
+            arg_tps.push(field_tp.clone());
+        }
+        let arg_tp_refs: Vec<&FieldType> = arg_tps.iter().collect();
+        let mut bf = new_base_builtin_func_with_field_types(
+            ctx,
+            self.base.func_name,
+            args,
+            tp,
+            &arg_tp_refs,
+        )?;
+        field_tp.set_charset(bf.tp.get_charset());
+        field_tp.set_collate(bf.tp.get_collate());
+        bf.tp = Arc::new(field_tp);
+
+        let sig: &'static SigDesc = match tp {
+            ETInt => {
+                Arc::make_mut(&mut bf.tp).set_decimal(0);
+                &builtinCaseWhenIntSig
+            }
+            ETReal => &builtinCaseWhenRealSig,
+            ETDecimal => &builtinCaseWhenDecimalSig,
+            ETString => {
+                Arc::make_mut(&mut bf.tp).set_decimal(UnspecifiedLength);
+                &builtinCaseWhenStringSig
+            }
+            ETDatetime | ETTimestamp => &builtinCaseWhenTimeSig,
+            ETDuration => &builtinCaseWhenDurationSig,
+            ETJson => &builtinCaseWhenJSONSig,
+            ETVectorFloat32 => &builtinCaseWhenVectorFloat32Sig,
+            other => {
+                return Err(Error::plain(format!(
+                    "{} is not supported for CASE WHEN",
+                    other.to_string()
+                )));
+            }
+        };
+        Ok(bf.with_sig(sig))
+    }
+}
+
+// The bodies are the row versions (`evalXxx`): the THEN argument of the first WHEN that is
+// true (not NULL and not 0), else the ELSE argument when there is one (an odd number of
+// arguments), else NULL; an error of a WHEN or of the chosen argument is returned. The vector
+// versions (`vecEvalXxx`) evaluate every argument column in order (`when1, then1, ..,
+// else`) and fall back to the row version (`fallbackEvalXxx`) when one of them fails or warns,
+// truncating the warnings (ArgsFallback::EveryArg); their merge is the lazy body over the
+// evaluated columns.
+
+/// The index of the argument a CASE WHEN row takes its value from: the THEN after the first
+/// true WHEN, else the ELSE; `None` when no WHEN is true and there is no ELSE (the result is
+/// NULL). The WHENs are evaluated in order, up to the first true one. This is the loop that
+/// the eight `evalXxx` bodies share; each body then evaluates the chosen argument as its type.
+// go-part: builtinCaseWhenIntSig.evalInt
+// go-part: builtinCaseWhenRealSig.evalReal
+// go-part: builtinCaseWhenDecimalSig.evalDecimal
+// go-part: builtinCaseWhenStringSig.evalString
+// go-part: builtinCaseWhenTimeSig.evalTime
+// go-part: builtinCaseWhenDurationSig.evalDuration
+// go-part: builtinCaseWhenJSONSig.evalJSON
+// go-part: builtinCaseWhenVectorFloat32Sig.evalVectorFloat32
+fn case_when_pick(ctx: &dyn EvalContext, args: &mut impl Args) -> Result<Option<usize>, Error> {
+    let l = args.len();
+    let mut i = 0;
+    while i + 1 < l {
+        let condition = args.int(ctx, i)?;
+        if condition.is_none_or(|c| c == 0) {
+            i += 2;
+            continue;
+        }
+        return Ok(Some(i + 1));
+    }
+    // when clause(condition, result) -> args[i], args[i+1]; (i >= 0 && i+1 < l-1)
+    // else clause -> args[l-1]
+    // If case clause has else clause, l%2 == 1.
+    if l % 2 == 1 {
+        return Ok(Some(l - 1));
+    }
+    Ok(None)
+}
+
+/// CASE WHEN with an integer result.
+// go: builtinCaseWhenIntSig.evalInt L1
+// go: builtinCaseWhenIntSig.vecEvalInt L2 (RpnNode::RowFallback with ArgsFallback::EveryArg; the merge is this lazy body's vector driver)
+// go: builtinCaseWhenIntSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCaseWhenIntSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Int, lazy)]
+pub fn case_when_int(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<i64>, Error> {
+    match case_when_pick(ctx, args)? {
+        Some(i) => args.int(ctx, i),
+        None => Ok(None),
+    }
+}
+
+/// CASE WHEN with a real result.
+// go: builtinCaseWhenRealSig.evalReal L1
+// go: builtinCaseWhenRealSig.vecEvalReal L2 (RpnNode::RowFallback with ArgsFallback::EveryArg; the merge is this lazy body's vector driver)
+// go: builtinCaseWhenRealSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCaseWhenRealSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Real, lazy)]
+pub fn case_when_real(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<f64>, Error> {
+    match case_when_pick(ctx, args)? {
+        Some(i) => args.real(ctx, i),
+        None => Ok(None),
+    }
+}
+
+/// CASE WHEN with a decimal result.
+// go: builtinCaseWhenDecimalSig.evalDecimal L1
+// go: builtinCaseWhenDecimalSig.vecEvalDecimal L2 (RpnNode::RowFallback with ArgsFallback::EveryArg; the merge is this lazy body's vector driver)
+// go: builtinCaseWhenDecimalSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCaseWhenDecimalSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Decimal, lazy)]
+pub fn case_when_decimal(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<MyDecimal>, Error> {
+    match case_when_pick(ctx, args)? {
+        Some(i) => args.decimal(ctx, i),
+        None => Ok(None),
+    }
+}
+
+/// CASE WHEN with a string result.
+// go: builtinCaseWhenStringSig.evalString L1
+// go: builtinCaseWhenStringSig.vecEvalString L2 (RpnNode::RowFallback with ArgsFallback::EveryArg; the merge is this lazy body's vector driver)
+// go: builtinCaseWhenStringSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCaseWhenStringSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(String, lazy)]
+pub fn case_when_string(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+    out: &mut Vec<u8>,
+) -> Result<Option<()>, Error> {
+    let Some(i) = case_when_pick(ctx, args)? else {
+        return Ok(None);
+    };
+    Ok(args.string(ctx, i)?.map(|v| out.extend_from_slice(&v)))
+}
+
+/// CASE WHEN with a DATETIME / DATE / TIMESTAMP result: the value of the chosen argument as
+/// it is (its type and fsp are the result's, by the CAST of `getFunction`).
+// go: builtinCaseWhenTimeSig.evalTime L1
+// go: builtinCaseWhenTimeSig.vecEvalTime L2 (RpnNode::RowFallback with ArgsFallback::EveryArg; the merge is this lazy body's vector driver)
+// go: builtinCaseWhenTimeSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCaseWhenTimeSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Time, lazy)]
+pub fn case_when_time(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<Time>, Error> {
+    match case_when_pick(ctx, args)? {
+        Some(i) => args.time(ctx, i),
+        None => Ok(None),
+    }
+}
+
+/// CASE WHEN with a TIME result. Go returns `isNull = true` with the error of a WHEN; only
+/// the error is read.
+// go: builtinCaseWhenDurationSig.evalDuration L1
+// go: builtinCaseWhenDurationSig.vecEvalDuration L2 (RpnNode::RowFallback with ArgsFallback::EveryArg; the merge is this lazy body's vector driver)
+// go: builtinCaseWhenDurationSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCaseWhenDurationSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Duration, lazy)]
+pub fn case_when_duration(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<Duration>, Error> {
+    match case_when_pick(ctx, args)? {
+        Some(i) => args.duration(ctx, i),
+        None => Ok(None),
+    }
+}
+
+/// CASE WHEN with a JSON result.
+// go: builtinCaseWhenJSONSig.evalJSON L1
+// go: builtinCaseWhenJSONSig.vecEvalJSON L2 (RpnNode::RowFallback with ArgsFallback::EveryArg; the merge is this lazy body's vector driver)
+// go: builtinCaseWhenJSONSig.Clone L2 (BuiltinFunc::clone_from_base)
+// go: builtinCaseWhenJSONSig.vectorized L2 (SigDesc.vectorized)
+#[eval_fn(Json, lazy)]
+pub fn case_when_json(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<BinaryJSON<'static>>, Error> {
+    let Some(i) = case_when_pick(ctx, args)? else {
+        return Ok(None);
+    };
+    Ok(args.json(ctx, i)?.map(|v| v.into_owned()))
+}
+
+/// CASE WHEN with a VECTOR(FLOAT32) result (no vector version in Go).
+// go: builtinCaseWhenVectorFloat32Sig.evalVectorFloat32 L1
+// go: builtinCaseWhenVectorFloat32Sig.Clone L2 (BuiltinFunc::clone_from_base)
+#[eval_fn(VectorFloat32, lazy, novec)]
+pub fn case_when_vector_float32(
+    ctx: &dyn EvalContext,
+    _f: &impl SigView,
+    args: &mut impl Args,
+) -> Result<Option<VectorFloat32<'static>>, Error> {
+    let Some(i) = case_when_pick(ctx, args)? else {
+        return Ok(None);
+    };
+    Ok(args.vector_float32(ctx, i)?.map(|v| v.clone()))
+}
+
+// ---------------------------------------------------------------- signature descriptors
+
+macro_rules! case_when_sig {
+    ($name:ident, $pb:expr, $vec:expr, $drivers:ident, $fallback:ident) => {
+        #[doc = concat!("`", stringify!($name), "`.")]
+        pub static $name: SigDesc = SigDesc {
+            name: stringify!($name),
+            pb_code: $pb,
+            vectorized: $vec,
+            drivers: $drivers,
+            args_fallback: crate::eval::ArgsFallback::$fallback,
+        };
+    };
+}
+
+// go-tipb ScalarFuncSig_CaseWhen*; the VECTOR signature has no code (Go comments its
+// setPbCode out) and no vector version.
+case_when_sig!(builtinCaseWhenIntSig, 4208, true, CASE_WHEN_INT, EveryArg);
+case_when_sig!(builtinCaseWhenRealSig, 4209, true, CASE_WHEN_REAL, EveryArg);
+case_when_sig!(
+    builtinCaseWhenDecimalSig,
+    4210,
+    true,
+    CASE_WHEN_DECIMAL,
+    EveryArg
+);
+case_when_sig!(
+    builtinCaseWhenStringSig,
+    4211,
+    true,
+    CASE_WHEN_STRING,
+    EveryArg
+);
+case_when_sig!(builtinCaseWhenTimeSig, 4212, true, CASE_WHEN_TIME, EveryArg);
+case_when_sig!(
+    builtinCaseWhenDurationSig,
+    4213,
+    true,
+    CASE_WHEN_DURATION,
+    EveryArg
+);
+case_when_sig!(builtinCaseWhenJSONSig, 4214, true, CASE_WHEN_JSON, EveryArg);
+case_when_sig!(
+    builtinCaseWhenVectorFloat32Sig,
+    0,
+    false,
+    CASE_WHEN_VECTOR_FLOAT32,
+    None
+);

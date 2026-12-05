@@ -2752,6 +2752,24 @@ fn eval_tipb_expr(expr: &tipb::Expr, row: &[tidb_types::datum::Datum]) -> tidb_t
                         new_int_datum(0)
                     }
                 }
+                // `CASE WHEN` (TiKV `case_when`): the THEN of the first WHEN that is true (not
+                // NULL, not 0), else the ELSE, else NULL. The WHENs are integers (Go wraps the
+                // others in `istrue_with_null`).
+                tipb::ScalarFuncSig::CaseWhenInt | tipb::ScalarFuncSig::CaseWhenString => {
+                    let mut i = 0;
+                    while i + 1 < children.len() {
+                        let w = eval_tipb_expr(&children[i], row);
+                        if !w.is_null() && w.get_int64() != 0 {
+                            return eval_tipb_expr(&children[i + 1], row);
+                        }
+                        i += 2;
+                    }
+                    if children.len() % 2 == 1 {
+                        eval_tipb_expr(&children[children.len() - 1], row)
+                    } else {
+                        Datum::default()
+                    }
+                }
                 other => panic!("MockClient: unsupported ScalarFuncSig {other:?}"),
             }
         }

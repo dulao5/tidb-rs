@@ -247,13 +247,6 @@ const COLLATOR_WEIGHT_SIGS: &[&str] = &[
 /// Pushable signatures (in the families the oracle covers) that it does not reach, and why.
 /// A listed signature that the oracle now reaches fails the test (remove the row).
 const NOT_COVERED: &[(&str, &str)] = &[
-    ("CaseWhenDecimal", CONTROL_UNPORTED),
-    ("CaseWhenDuration", CONTROL_UNPORTED),
-    ("CaseWhenInt", CONTROL_UNPORTED),
-    ("CaseWhenJson", CONTROL_UNPORTED),
-    ("CaseWhenReal", CONTROL_UNPORTED),
-    ("CaseWhenString", CONTROL_UNPORTED),
-    ("CaseWhenTime", CONTROL_UNPORTED),
     ("IfDecimal", CONTROL_UNPORTED),
     ("IfDuration", CONTROL_UNPORTED),
     ("IfInt", CONTROL_UNPORTED),
@@ -293,8 +286,7 @@ const NOT_COVERED: &[(&str, &str)] = &[
     ("VectorFloat32IsNull", NO_VECTOR_ARG),
 ];
 
-const CONTROL_UNPORTED: &str =
-    "tidb-rs cannot build IF / IFNULL / CASE yet (control functions, D08.9)";
+const CONTROL_UNPORTED: &str = "tidb-rs cannot build IF / IFNULL yet (control functions, D08.9)";
 const IS_FALSE_WITH_NULL: &str = "Go v8.5.8 never builds IS FALSE that keeps NULL (pkg/expression/builtin.go \
      registers IS FALSE with keepNull false; only IS TRUE gets keepNull in expression.go), so no SQL reaches it";
 const INT_TO_DEC: &str = "Go v8.5.8 never selects it: getEvalTp4FloorAndCeil (pkg/expression/builtin_math.go) \
