@@ -19,7 +19,7 @@
 
 ## 索引
 
-2026-11-01：以下各项项目负责人均"原则同意"，团队评审中。2026-11-02：基础设计 spec N1、N2、N3+A1（含 A2）和 A4 已写好，等待确认。2026-11-04：N4、N8 和 N5a（列格式）提前到 P1 之前定稿（PR #1 评审），spec 已写好，等待确认。2026-11-14：N1 按 D09.7 设计试点修订后确认（#149）。2026-11-15：N13（长期共享元数据的 `Arc` 与写时复制）确认（#242）。2026-11-23：A3 的 plan cache spec（实例级计划缓存）已写好，同日负责人在 #305 决定 11 个待定项并确认。2026-12-01：基础设计签字前的[写路径纸面推演](write-path-drill.md)（#609 Q1）。
+2026-11-01：以下各项项目负责人均"原则同意"，团队评审中。2026-11-02：基础设计 spec N1、N2、N3+A1（含 A2）和 A4 已写好，等待确认。2026-11-04：N4、N8 和 N5a（列格式）提前到 P1 之前定稿（PR #1 评审），spec 已写好，等待确认。2026-11-14：N1 按 D09.7 设计试点修订后确认（#149）。2026-11-15：N13（长期共享元数据的 `Arc` 与写时复制）确认（#242）。2026-11-23：A3 的 plan cache spec（实例级计划缓存）已写好，同日负责人在 #305 决定 11 个待定项并确认。2026-12-06：A3 的 coprocessor cache spec 已写好，等待确认（#791）。2026-12-01：基础设计签字前的[写路径纸面推演](write-path-drill.md)（#609 Q1）。
 
 | ID | 名称 | 类型 | 状态 | 计划定稿时间 |
 |---|---|---|---|---|
@@ -29,7 +29,7 @@
 | [N3](N3-A1-concurrency-memory/spec.md) | 并发、取消与错误边界（含 A2） | 实现（基础设计） | 已确认（指标待回填），阶段六可演进（2026-12-01） | P1 之前 |
 | [A1](N3-A1-concurrency-memory/spec.md) | 统一内存模型（缓冲区、语句级内存、可计算预算） | 实现（基础设计） | 已确认（指标待回填）（2026-12-01） | P1 之前 |
 | A2 | 执行模型：算子结构不变，worker 映射到共享线程池 | 实现 | 已确认（并入 N3，2026-12-01） | P1 之前 |
-| A3 | 缓存：coprocessor cache、plan cache、infoschema v2、统计信息缓存（4 个 spec）。plan cache：[实例级计划缓存](A3-plan-cache/spec.md)（Go 实例级缓存的行为；不可变 `Arc` 计划 + 命中时路径复制、分片查找、按实际字节记账） | 实现（plan cache 含特性例外：默认 ON、OFF 时不缓存、`ADMIN FLUSH INSTANCE PLAN_CACHE` 生效） | plan cache：已确认（2026-11-23，[#305](https://github.com/dulao5/tidb-rs/issues/305)）；其余 3 个：原则同意 | 各自所属块排期时（plan cache：VS1-39） |
+| A3 | 缓存：coprocessor cache、plan cache、infoschema v2、统计信息缓存（4 个 spec）。plan cache：[实例级计划缓存](A3-plan-cache/spec.md)（Go 实例级缓存的行为；不可变 `Arc` 计划 + 命中时路径复制、分片查找、按实际字节记账）。coprocessor cache：[coprocessor 响应缓存](A3-copr-cache/spec.md)（Go 的准入、key、失效与可观测面；`Bytes` 共享的零拷贝条目、分片查找、抽样最久未用淘汰、按实际字节记账） | 实现（plan cache 含特性例外：默认 ON、OFF 时不缓存、`ADMIN FLUSH INSTANCE PLAN_CACHE` 生效） | plan cache：已确认（2026-11-23，[#305](https://github.com/dulao5/tidb-rs/issues/305)）；coprocessor cache：spec 待确认（2026-12-06，#791）；其余 2 个：原则同意 | 各自所属块排期时（plan cache：VS1-39；coprocessor cache：D07.4） |
 | [A4](A4-json/spec.md) | JSON：二进制格式兼容，实现重写 | 实现 | 已确认（2026-12-01） | P1 |
 | A5 | SIMD / 向量化求值（按函数族启用） | 实现 | 原则同意 | P1 之后按函数族 |
 | A6 | 读取路径：零拷贝解码、批量请求 | 实现 | 原则同意 | P2 |
