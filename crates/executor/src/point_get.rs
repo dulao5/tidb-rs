@@ -226,26 +226,26 @@ impl ExecutorBuilder {
 
 /// What `Next` reads from the session (Go's `e.Ctx()`), taken by `Init` (N2).
 #[derive(Clone)]
-struct SessionState {
+pub(crate) struct SessionState {
     /// `sctx.GetExprCtx()`.
-    expr_ctx: ExprContextRef,
+    pub(crate) expr_ctx: ExprContextRef,
     /// `sctx.GetSessionVars().Location()`.
-    location: Arc<Location>,
+    pub(crate) location: Arc<Location>,
     /// `sctx.GetSessionVars().IsPessimisticReadConsistency()`.
-    pessimistic_read_consistency: bool,
+    pub(crate) pessimistic_read_consistency: bool,
     /// `sctx.GetSessionVars().EnablePointGetCache`.
-    enable_point_get_cache: bool,
+    pub(crate) enable_point_get_cache: bool,
     /// `sctx.GetSessionVars().SQLMode` and `.ConnectionID`: `table.CastValue` of the unique
     /// index values (`EncodeUniqueIndexValuesForKey`).
-    sql_mode: SQLMode,
-    connection_id: u64,
+    pub(crate) sql_mode: SQLMode,
+    pub(crate) connection_id: u64,
     /// `sctx.GetSessionVars().EnableRedactLog` (the inconsistency report).
-    enable_redact_log: String,
+    pub(crate) enable_redact_log: String,
 }
 
 impl SessionState {
     // glue: N2 (the session state an executor keeps)
-    fn of(sctx: &mut dyn SessionContext) -> SessionState {
+    pub(crate) fn of(sctx: &mut dyn SessionContext) -> SessionState {
         let expr_ctx = sctx.get_expr_ctx();
         let vars = sctx.get_session_vars_mut();
         SessionState {
@@ -315,7 +315,11 @@ pub fn get_phys_id(tbl_info: &TableInfo, idx: Option<isize>) -> i64 {
 }
 
 // go: matchPartitionNames L1
-fn match_partition_names(pid: i64, partition_names: &[CIStr], pi: &PartitionInfo) -> bool {
+pub(crate) fn match_partition_names(
+    pid: i64,
+    partition_names: &[CIStr],
+    pi: &PartitionInfo,
+) -> bool {
     if partition_names.is_empty() {
         return true;
     }

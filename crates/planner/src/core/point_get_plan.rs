@@ -16,11 +16,16 @@
 //! - **The embedding (`M-SELF`).** Go's `PointGetPlan` embeds `baseimpl.Plan` and implements
 //!   every `PhysicalPlan` method itself; it embeds a `BasePhysicalPlan` here for the trait's
 //!   accessors (its `plan` is the `baseimpl.Plan`), and overrides each method Go defines.
-//! - **Not ported here (stubs):** `BatchPointGetPlan` and `tryWhereIn2BatchPointGet`
-//!   (a `WHERE ... IN (...)` that may become a batch point get is `blocked-by:D10.8`);
-//!   point UPDATE / DELETE (`blocked-by:X`); `PhysicalTableDual` for an impossible condition
-//!   (`blocked-by:D10.1`); the explain / trace text needs the access object (`blocked-by:D10.9`);
-//!   partition pruning by value (`blocked-by:D06.4`); optimizer hints in comments
+//! - **The batch point get (VSJ-06).** `BatchPointGetPlan`, `newBatchPointGetPlan` and
+//!   `tryWhereIn2BatchPointGet` are ported (`specs/D10.8-point-get/spec.md` §9). Go's
+//!   executor writes the pruned values back into the plan (`PrunePartitionsAndValues`); the
+//!   plan is shared here, so the pruned values are returned to the executor. Its explain
+//!   text (`ExplainInfo`, `OperatorInfo`, `AccessObject`) is VSJ-07's (EXPLAIN stops at
+//!   `blocked-by:D10.9`).
+//! - **Not ported here (stubs):** point UPDATE / DELETE (`blocked-by:X`); `PhysicalTableDual`
+//!   for an impossible condition (`blocked-by:D10.1`); the explain / trace text needs the access object (`blocked-by:D10.9`);
+//!   partition pruning by value and the partition expression of a batch point get
+//!   (`blocked-by:D06.4`); optimizer hints in comments
 //!   (`blocked-by:D02.2`). (The latest-schema index check of `FOR UPDATE` / read-committed
 //!   sessions goes through the domain accessor, `domainmisc::get_latest_index_info`.)
 
@@ -44,7 +49,7 @@ use tidb_expression::expression::{EvalState, ExprRef};
 use tidb_expression::util::param_marker_expression;
 use tidb_expression::{Column, Schema, new_schema};
 use tidb_infoschema::metadef::is_mem_db;
-use tidb_kv::key::{Handle, IntHandle};
+use tidb_kv::key::{Handle, IntHandle, new_handle_map};
 use tidb_model::{
     ColumnInfo, ExtraHandleName, ExtraRowChecksumID, IndexInfo, PartitionInfo, StatePublic,
     TableInfo, find_column_info, new_extra_handle_col_info,
@@ -500,6 +505,448 @@ impl PointGetPlan {
     }
 }
 
+/// `unsafe.Sizeof(BatchPointGetPlan{})` on 64-bit Go (`emptyBatchPointGetPlanSize`, measured
+/// with Go 1.25 on the v8.5.8 tree).
+const EMPTY_BATCH_POINT_GET_PLAN_SIZE: i64 = 576;
+/// `size.SizeOfInterface`, `size.SizeOfSlice`.
+const SIZE_OF_INTERFACE: i64 = 16;
+const SIZE_OF_SLICE: i64 = 24;
+
+/// `plancodec.TypeBatchPointGet`.
+pub(crate) const TypeBatchPointGet: &str = "Batch_Point_Get";
+
+/// BatchPointGetPlan represents a physical plan which contains a bunch of
+/// keys reference the same table and use the same `unique key`
+///
+/// Go embeds `baseSchemaProducer` (the schema, the output names and `baseimpl.Plan`): the
+/// plan is `base.plan`, as in [`PointGetPlan`]. Go's unexported fields are public here: the
+/// executor (D12.1) and its tests read them. Go's `ctx` is not kept (`M-CTX`).
+#[derive(Clone, Default)]
+pub struct BatchPointGetPlan {
+    /// Go embeds `baseimpl.Plan` through `baseSchemaProducer` (`base.plan`).
+    pub base: BasePhysicalPlan,
+    /// `baseSchemaProducer.schema`.
+    pub schema: Schema,
+    /// `baseSchemaProducer.names`.
+    pub names: NameSlice,
+
+    /// probeParents records the IndexJoins and Applys with this operator in their inner children.
+    /// Please see comments in PhysicalPlan for details.
+    pub probe_parents: Vec<PhysicalPlanRef>,
+    /// explicit partition selection
+    pub partition_names: Vec<CIStr>,
+
+    pub db_name: String,
+    pub tbl_info: Arc<TableInfo>,
+    pub index_info: Option<Arc<IndexInfo>>,
+    pub handles: Vec<Handle>,
+    /// Go points into the handle column's `FieldType`; a copy in an `Arc` here (module doc).
+    pub handle_type: Option<Arc<FieldType>>,
+    /// record all Parameters for Plan-Cache (Go's nil entries are `None`)
+    pub handle_params: Vec<Option<Arc<Constant>>>,
+    pub index_values: Vec<Vec<Datum>>,
+    /// record all Parameters for Plan-Cache (Go's nil entries are `None`)
+    pub index_value_params: Vec<Vec<Option<Arc<Constant>>>>,
+    /// Go's `[]*types.FieldType` with nil entries (a literal value has no type here).
+    pub index_col_types: Vec<Option<Arc<FieldType>>>,
+    pub access_conditions: Vec<ExprRef>,
+    pub idx_cols: Vec<Arc<Column>>,
+    pub idx_col_lens: Vec<isize>,
+    /// Offset to column used for handle
+    pub handle_col_offset: usize,
+    /// Static prune mode converted to BatchPointGet
+    pub single_partition: bool,
+    /// pre-calculated partition definition indexes
+    /// for Handles or IndexValues
+    pub partition_idxs: Vec<isize>,
+    pub keep_order: bool,
+    pub desc: bool,
+    pub lock: bool,
+    pub lock_wait_time: i64,
+    pub columns: Vec<Arc<ColumnInfo>>,
+    pub cost: f64,
+
+    /// unfoldFromWildCard indicates whether the FieldName in 'outputNames' is unfolded from wildcard
+    /// It is used by checking column privileges. Why do not add the field name to visitInfo onsite?
+    /// Because if the BatchPointGetPlan is inside UPDATE or DELETE, we need not to check the SelectPriv of
+    /// all output names. In the above two statements, only columns in WHERE clause are needed to check.
+    pub unfold_from_wild_card: Vec<bool>,
+    /// columns in the where clause should be check privilege
+    pub cols_in_where_clause: Vec<String>,
+
+    // required by cost model
+    // (Go's `planCostInit`, `planCost` and `planCostVer2` are the memo of the embedded
+    // `BasePhysicalPlan`, as for the point get.)
+    /// accessCols represents actual columns the PointGet will access, which are used to calculate row-size
+    pub access_cols: Vec<Arc<Column>>,
+}
+
+/// What `PrunePartitionsAndValues` leaves for the executor: Go writes the pruned values back
+/// into the plan (`p.Handles`, `p.IndexValues`, `p.PartitionIdxs`), which is shared here
+/// (N1 §3.4), so they are returned.
+#[derive(Clone, Debug, Default)]
+pub struct BatchPointGetValues {
+    /// `p.Handles` after the deduplication (the handle path); Go's returned handles are
+    /// `handles` (nil for a unique index that is not the clustered primary key).
+    pub handles: Vec<Handle>,
+    /// `p.IndexValues` without the NULL values and the values that match no row.
+    pub index_values: Vec<Vec<Datum>>,
+    /// `p.PartitionIdxs` after pruning.
+    pub partition_idxs: Vec<isize>,
+}
+
+impl PhysicalPlan for BatchPointGetPlan {
+    crate::physical_plan_boilerplate!(BatchPointGet);
+
+    /// CloneForPlanCache of the instance plan cache: the probe parents must be cacheable
+    /// (A3 spec §3.3; Go's generated clone fails only there).
+    // glue: A3 spec §3.3 (whether Go's BatchPointGetPlan.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        self.probe_parents.iter().all(|p| p.instance_cacheable())
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go BatchPointGetPlan.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &crate::util::optimizetrace::PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        BatchPointGetPlan::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// `baseSchemaProducer.Schema`.
+    // glue: dispatch (Go baseSchemaProducer.Schema, promoted)
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+    /// `baseSchemaProducer.SetSchema`.
+    // glue: dispatch (Go baseSchemaProducer.SetSchema, promoted)
+    fn set_schema(&mut self, schema: Schema) {
+        self.schema = schema;
+    }
+    /// OutputNames returns the outputting names of each column.
+    // go: BatchPointGetPlan.OutputNames L1
+    fn output_names(&self) -> NameSlice {
+        self.names.clone()
+    }
+    /// SetOutputNames sets the outputting name by the given slice.
+    // go: BatchPointGetPlan.SetOutputNames L1
+    fn set_output_names(&mut self, names: NameSlice) {
+        self.names = names;
+    }
+    /// GetChildReqProps gets the required property by child index.
+    // go: BatchPointGetPlan.GetChildReqProps L1
+    fn get_child_req_props(&self, _idx: isize) -> Option<&Arc<PhysicalProperty>> {
+        None
+    }
+    /// StatsCount will return the RowCount of property.StatsInfo for this plan.
+    // go: BatchPointGetPlan.StatsCount L1
+    fn stats_count(&self) -> f64 {
+        self.base
+            .plan
+            .stats_info()
+            .expect("runtime error: invalid memory address or nil pointer dereference")
+            .row_count
+    }
+    /// StatsInfo will return the StatsInfo of property.StatsInfo for this plan.
+    // go: BatchPointGetPlan.StatsInfo L1
+    fn stats_info(&self) -> Option<&Arc<StatsInfo>> {
+        self.base.plan.stats_info()
+    }
+    /// ExtractCorrelatedCols implements PhysicalPlan interface.
+    // go: BatchPointGetPlan.ExtractCorrelatedCols L1
+    fn extract_correlated_cols(&self) -> Vec<Arc<tidb_expression::column::CorrelatedColumn>> {
+        Vec::new()
+    }
+    /// Children gets all the children.
+    // go: BatchPointGetPlan.Children L1
+    fn children(&self) -> &[PhysicalPlanRef] {
+        &[]
+    }
+    /// SetChildren sets the children for the plan.
+    // go: BatchPointGetPlan.SetChildren L1
+    fn set_children(&mut self, _children: Vec<PhysicalPlanRef>) {}
+    /// SetChild sets a specific child for the plan.
+    // go: BatchPointGetPlan.SetChild L1
+    fn set_child(&mut self, _i: isize, _child: PhysicalPlanRef) {}
+    /// ResolveIndices resolves the indices for columns. After doing this, the columns can evaluate the rows by their indices.
+    // go: BatchPointGetPlan.ResolveIndices L1 [M-CTX]
+    fn resolve_indices(&mut self, _ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        // resolveIndicesForVirtualColumn(p.schema.Columns, p.schema): as the point get's, the
+        // schema is read through a shallow copy, which is skipped without a virtual column
+        // (Go's loop writes nothing then).
+        if !self.schema.columns.iter().any(|c| c.virtual_expr.is_some()) {
+            return Ok(());
+        }
+        let schema = self.schema.clone();
+        crate::core::resolve_indices::resolve_indices_for_virtual_column(
+            &mut self.schema.columns,
+            &schema,
+        )
+    }
+    /// Clone implements PhysicalPlan interface.
+    // go: BatchPointGetPlan.Clone L1 [M-ERR]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Err(Error::plain(
+            "*core.BatchPointGetPlan doesn't support cloning".to_owned(),
+        ))
+    }
+    /// AppendChildCandidate implements PhysicalPlan interface.
+    // go: BatchPointGetPlan.AppendChildCandidate L1
+    fn append_child_candidate(
+        &self,
+        _ctx: &PlanCtx<'_>,
+        _op: &crate::util::optimizetrace::PhysicalOptimizeOp,
+    ) {
+    }
+    /// MemoryUsage return the memory usage of BatchPointGetPlan
+    // go: BatchPointGetPlan.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        // p.baseSchemaProducer.MemoryUsage() (`core/util.rs` BaseSchemaProducer::memory_usage;
+        // the schema is never nil here).
+        let mut base_schema_producer = SIZE_OF_POINTER
+            + SIZE_OF_SLICE
+            + self.names.capacity() as i64 * SIZE_OF_POINTER
+            + self.base.plan.memory_usage()
+            + self.schema.memory_usage();
+        for name in &self.names {
+            base_schema_producer += name.memory_usage();
+        }
+        let mut sum = EMPTY_BATCH_POINT_GET_PLAN_SIZE
+            + base_schema_producer
+            + self.db_name.len() as i64
+            + (self.idx_col_lens.capacity() + self.partition_idxs.capacity()) as i64 * SIZE_OF_INT
+            + self.handles.capacity() as i64 * SIZE_OF_INTERFACE
+            + (self.handle_params.capacity()
+                + self.index_col_types.capacity()
+                + self.idx_cols.capacity()
+                + self.columns.capacity()
+                + self.access_cols.capacity()) as i64
+                * SIZE_OF_POINTER;
+        if let Some(ft) = &self.handle_type {
+            sum += ft.memory_usage();
+        }
+
+        for constant in self.handle_params.iter().flatten() {
+            sum += constant.memory_usage();
+        }
+        for values in &self.index_values {
+            for value in values {
+                sum += value.mem_usage();
+            }
+        }
+        for params in &self.index_value_params {
+            for param in params.iter().flatten() {
+                sum += param.memory_usage();
+            }
+        }
+        for idx_type in self.index_col_types.iter().flatten() {
+            sum += idx_type.memory_usage();
+        }
+        for cond in &self.access_conditions {
+            sum += cond.memory_usage();
+        }
+        for col in &self.idx_cols {
+            sum += col.memory_usage();
+        }
+        for col in &self.access_cols {
+            sum += col.memory_usage();
+        }
+        sum
+    }
+    /// SetProbeParents implements PhysicalPlan interface.
+    // go: BatchPointGetPlan.SetProbeParents L1
+    fn set_probe_parents(&mut self, probe_parents: Vec<PhysicalPlanRef>) {
+        self.probe_parents = probe_parents;
+    }
+    /// GetEstRowCountForDisplay implements PhysicalPlan interface.
+    // go: BatchPointGetPlan.GetEstRowCountForDisplay L1
+    fn get_est_row_count_for_display(&self) -> f64 {
+        let row_count = self
+            .stats_info()
+            .expect("runtime error: invalid memory address or nil pointer dereference")
+            .row_count;
+        row_count * get_estimated_probe_cnt_from_probe_parents(&self.probe_parents)
+    }
+    /// GetActualProbeCnt implements PhysicalPlan interface.
+    // go: BatchPointGetPlan.GetActualProbeCnt L1
+    fn get_actual_probe_cnt(&self, stats_coll: &RuntimeStatsColl) -> i64 {
+        get_actual_probe_cnt_from_probe_parents(&self.probe_parents, stats_coll)
+    }
+}
+
+impl BatchPointGetPlan {
+    /// Cost implements PhysicalPlan interface
+    // go: BatchPointGetPlan.Cost L1
+    pub fn cost(&self) -> f64 {
+        self.cost
+    }
+
+    /// SetCost implements PhysicalPlan interface
+    // go: BatchPointGetPlan.SetCost L1
+    pub fn set_cost(&mut self, cost: f64) {
+        self.cost = cost;
+    }
+
+    /// Attach2Task makes the current physical plan as the father of task's physicalPlan and updates the cost of
+    /// current task. If the child's task is cop task, some operator may close this task and return a new rootTask.
+    ///
+    /// A batch point get attaches to no task: Go returns nil, which is `None`.
+    // go: BatchPointGetPlan.Attach2Task L1
+    pub fn attach2_task(&self) -> Option<crate::core::task_base::Task> {
+        None
+    }
+
+    /// ToPB converts physical plan to tipb executor.
+    // go: BatchPointGetPlan.ToPB L1
+    pub fn to_pb(&self) -> Result<Option<tipb::Executor>, Error> {
+        Ok(None)
+    }
+
+    /// LoadTableStats preloads the stats data for the physical table
+    // go: BatchPointGetPlan.LoadTableStats L1
+    pub fn load_table_stats(&self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        // as a `BatchPointGet` can access multiple partitions, and we cannot distinguish how many rows come from each
+        // partitions in the existing statistics information, we treat all index usage through a `BatchPointGet` just
+        // like a normal global index.
+        crate::core::stats::load_table_stats(ctx, &self.tbl_info, self.tbl_info.id)
+    }
+
+    /// Map each index value to Partition ID
+    ///
+    /// Needs the partitioned table of the info schema (`GetPartitionIdxByRow`, D06.4 part 2).
+    /// A batch point get of a partitioned table stops before it is built (in
+    /// `newBatchPointGetPlan` and in `FindBestTask`, D09.12), so no plan reaches this.
+    // glue: stub of BatchPointGetPlan.getPartitionIdxs, blocked-by:D06.4 (GetPartitionIdxByRow of the partitioned table)
+    fn get_partition_idxs(&self) -> Result<Vec<isize>, Error> {
+        Err(blocked(
+            "D06.4",
+            "partition pruning of a batch point get (GetPartitionIdxByRow)",
+        ))
+    }
+
+    /// PrunePartitionsAndValues will check which partition to use
+    /// returns:
+    /// slice of non-duplicated handles (or nil if IndexValues is used)
+    /// true if no matching partition (TableDual plan can be used)
+    ///
+    /// Go writes the pruned `Handles` / `IndexValues` / `PartitionIdxs` into the plan; the plan
+    /// is shared (N1 §3.4), so they go into the returned [`BatchPointGetValues`] (its
+    /// `handles` are Go's returned handles, empty for Go's nil). `sc`, `sql_mode` and
+    /// `connection_id` are what `EncodeUniqueIndexValuesForKey` reads from the session
+    /// (`M-CTX`). Mapping a value to its partition needs the partitioned table (D06.4): those
+    /// branches are a boundary stub.
+    // go: BatchPointGetPlan.PrunePartitionsAndValues L2 (returns the pruned values instead of writing the shared plan, N1; mapping values to partitions is blocked-by:D06.4)
+    pub fn prune_partitions_and_values(
+        &self,
+        sc: &StatementContext,
+        sql_mode: tidb_base::mysql::SQLMode,
+        connection_id: u64,
+    ) -> Result<(BatchPointGetValues, bool), Error> {
+        let mut pi = self.tbl_info.get_partition_info();
+        if self.index_info.as_ref().is_some_and(|i| i.global) {
+            // Reading from a global index, i.e. base table ID
+            // Skip pruning partitions here
+            pi = None;
+        }
+        let mut out = BatchPointGetValues {
+            handles: Vec::new(),
+            index_values: self.index_values.clone(),
+            partition_idxs: self.partition_idxs.clone(),
+        };
+        // reset the PartitionIDs
+        if pi.is_some() && !self.single_partition {
+            out.partition_idxs.clear();
+        }
+        if let Some(idx_info) = &self.index_info
+            && !(self.tbl_info.is_common_handle && idx_info.primary)
+        {
+            // For all x, 'x IN (null)' evaluate to null, so the query get no result.
+            out.index_values
+                .retain(|idx_vals| !tidb_types::datum::datums_contain_null(idx_vals));
+            if pi.is_some() {
+                // partIdxs := p.getPartitionIdxs(sctx), then the values that match no
+                // partition (or another one) are removed: the mapping is a boundary stub.
+                let Err(err) = self.get_partition_idxs() else {
+                    unreachable!("getPartitionIdxs is a boundary stub (D06.4)");
+                };
+                return Err(err);
+            }
+            return Ok((out, false));
+        }
+        let mut handles: Vec<Handle> = Vec::with_capacity(self.handles.len());
+        let mut dedup = new_handle_map::<bool>();
+        if self.index_info.is_none() {
+            for handle in &self.handles {
+                if dedup.get(handle).is_some() {
+                    continue;
+                }
+                dedup.set(handle, true);
+                handles.push(handle.clone());
+            }
+            if pi.is_some() {
+                // is.TableByID(...).(table.PartitionedTable), then GetPartitionIdxByRow of
+                // each handle.
+                // glue: blocked-by:D06.4 (GetPartitionIdxByRow of the partitioned table)
+                return Err(blocked(
+                    "D06.4",
+                    "partition pruning of a batch point get (GetPartitionIdxByRow)",
+                ));
+            }
+            out.handles = handles;
+        } else {
+            let Some(idx_info) = &self.index_info else {
+                unreachable!("checked above");
+            };
+            let mut used_values = vec![false; out.index_values.len()];
+            for (i, value) in out.index_values.iter_mut().enumerate() {
+                if tidb_types::datum::datums_contain_null(value) {
+                    continue;
+                }
+                let handle_bytes = match crate::core::util::encode_unique_index_values_for_key(
+                    sc,
+                    sql_mode,
+                    connection_id,
+                    &self.tbl_info,
+                    idx_info,
+                    value,
+                ) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        if tidb_kv::error::ErrNotExist.equal(&err) {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                };
+                let handle =
+                    Handle::Common(Arc::new(tidb_kv::key::new_common_handle(handle_bytes)?));
+                if dedup.get(&handle).is_some() {
+                    continue;
+                }
+                dedup.set(&handle, true);
+                handles.push(handle);
+                used_values[i] = true;
+            }
+            let mut used = used_values.into_iter();
+            out.index_values
+                .retain(|_| used.next().expect("one flag per value"));
+            if pi.is_some() {
+                // partIdxs := p.getPartitionIdxs(sctx), then the handles and values of other
+                // partitions are removed: the mapping is a boundary stub.
+                let Err(err) = self.get_partition_idxs() else {
+                    unreachable!("getPartitionIdxs is a boundary stub (D06.4)");
+                };
+                return Err(err);
+            }
+            out.handles = handles;
+        }
+        Ok((out, false))
+    }
+}
+
 // go: isInExplicitPartitions L1
 pub fn is_in_explicit_partitions(pi: Option<&PartitionInfo>, idx: isize, names: &[CIStr]) -> bool {
     if names.is_empty() {
@@ -525,10 +972,10 @@ pub fn is_in_explicit_partitions(pi: Option<&PartitionInfo>, idx: isize, names: 
 /// TryFastPlan tries to use the PointGetPlan for the query.
 ///
 /// Go returns a `base.Plan` (nil: no fast plan); here `Ok(None)` is nil and `Ok(Some(p))` the
-/// point get. The other results of Go are boundary stubs (`Err(blocked)`): a batch point get
-/// for `WHERE ... IN (...)`, the table dual of an impossible condition, the point UPDATE /
-/// DELETE plans and the optimizer trace (see the module doc).
-// go: TryFastPlan L2 (BatchPointGet, TableDual, point UPDATE / DELETE and the optimizer trace are stubs)
+/// point get or the batch point get. The other results of Go are boundary stubs
+/// (`Err(blocked)`): the table dual of an impossible condition, the point UPDATE / DELETE
+/// plans and the optimizer trace (see the module doc).
+// go: TryFastPlan L2 (TableDual, point UPDATE / DELETE and the optimizer trace are stubs)
 pub fn try_fast_plan(
     ctx: &mut PlanCtx<'_>,
     node: &NodeW<'_>,
@@ -557,13 +1004,35 @@ pub fn try_fast_plan(
             if x.select_into_opt.is_some() {
                 return Ok(None);
             }
-            let mut p: Option<PointGetPlan> = None;
+            let mut p: Option<PhysicalPlanRef> = None;
             // `p` is a PhysicalTableDual (not ported: D10.1).
             let mut table_dual = false;
             // Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
             // `PhysicalUnionAll` which children are `PointGet` if exists an unique key (a, b, c) in table `t`
-            try_where_in2_batch_point_get(ctx, x, &node.get_resolve_context())?;
-            if let Some(mut fp) = try_point_get_plan(
+            if let Some(mut fp) =
+                try_where_in2_batch_point_get(ctx, x, &node.get_resolve_context())?
+            {
+                let Some(visit_infos) = get_visit_info(
+                    &user_name,
+                    &host_name,
+                    &fp.db_name,
+                    &fp.tbl_info.name.l,
+                    &fp.names,
+                    &fp.unfold_from_wild_card,
+                    &fp.cols_in_where_clause,
+                ) else {
+                    return Ok(None);
+                };
+                if check_fast_plan_privilege(ctx, &visit_infos).is_err() {
+                    return Ok(None);
+                }
+                if is_mem_db(&fp.db_name) {
+                    return Ok(None);
+                }
+                (fp.lock, fp.lock_wait_time) =
+                    get_lock_wait_time(ctx.vars, x.lock_info.as_deref())?;
+                p = Some(Arc::new(fp));
+            } else if let Some(mut fp) = try_point_get_plan(
                 ctx,
                 x,
                 &node.get_resolve_context(),
@@ -594,7 +1063,7 @@ pub fn try_fast_plan(
                 } else {
                     (fp.lock, fp.lock_wait_time) =
                         get_lock_wait_time(ctx.vars, x.lock_info.as_deref())?;
-                    p = Some(fp);
+                    p = Some(Arc::new(fp));
                 }
             }
             // The deferred function of Go.
@@ -621,7 +1090,7 @@ pub fn try_fast_plan(
                     "the optimizer trace of a fast plan (ExplainInfo)",
                 ));
             }
-            Ok(p.map(|p| Arc::new(p) as PhysicalPlanRef))
+            Ok(p)
         }
         Stmt::Unported(n) if n.kind.starts_with("Update") || n.kind.starts_with("Delete") => {
             // tryUpdatePointPlan / tryDeletePointPlan: the write path.
@@ -815,17 +1284,291 @@ fn get_lock_wait_time(
     Ok((lock, wait_time))
 }
 
-/// `tryWhereIn2BatchPointGet`: a `WHERE (cols) IN (...)` on a unique key becomes a
-/// `BatchPointGetPlan`. The batch point get is not ported (VS1-11 excludes it): the checks Go
-/// makes before building one are ported, and a statement that passes them stops here (Go
-/// returns a batch point get or, when no key matches, nil; the point get path cannot match an
-/// `IN` condition either).
-// glue: stub of tryWhereIn2BatchPointGet, blocked-by:D10.8 (BatchPointGetPlan, not in VS1)
+/// A value of a batch point get's `IN` list and its parameter marker constant, if any.
+type BatchOperand = (Datum, Option<Arc<Constant>>);
+
+/// A literal's datum or a parameter marker's value (`expression.ParamMarkerExpression(ctx,
+/// x, true)`, then `con.Eval`) for `newBatchPointGetPlan`. `Ok(None)` is Go's `return nil`
+/// (an expression of another kind, or building / evaluating the marker failed); a boundary
+/// error is returned as it is.
+// go-part: newBatchPointGetPlan (the switch on a *driver.ValueExpr / *driver.ParamMarkerExpr item)
+fn batch_point_get_operand(
+    ctx: &PlanCtx<'_>,
+    e: &Expr,
+) -> Result<Option<BatchOperand>, Error> {
+    match e {
+        Expr::Value(x) => Ok(Some((value_expr_datum(x), None))),
+        Expr::ParamMarker(x) => {
+            let con = match param_marker_expression(&*ctx.expr_ctx, x.order(), true) {
+                Ok(con) => con,
+                Err(err) if blocked_by(&err).is_some() => return Err(err),
+                Err(_) => return Ok(None),
+            };
+            let eval_ctx = ctx.eval_ctx();
+            match con.eval(&*eval_ctx, &EvalState::new(), Row::default()) {
+                Ok(d) => Ok(Some((d, Some(Arc::new(con))))),
+                Err(err) if blocked_by(&err).is_some() => Err(err),
+                Err(_) => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `newBatchPointGetPlan` (Go's nil is `Ok(None)`).
+///
+/// A partitioned table needs its partition expression (`partitionTable.PartitionExpr`, D06.4
+/// part 2): that branch is a boundary stub.
+// go: newBatchPointGetPlan L2 (the partition expression check of a partitioned table is blocked-by:D06.4)
+#[allow(clippy::too_many_arguments)]
+fn new_batch_point_get_plan<T>(
+    ctx: &PlanCtx<'_>,
+    pattern_in_expr: &ast::PatternInExpr,
+    handle_col: Option<&Arc<ColumnInfo>>,
+    tbl: &Arc<TableInfo>,
+    schema: Schema,
+    names: NameSlice,
+    where_col_names: &[String],
+    index_hints: &[IndexHint],
+    db_name: &str,
+    tbl_alias: &str,
+    tbl_hints: &[T],
+) -> Result<Option<BatchPointGetPlan>, Error> {
+    let stats_info = Arc::new(StatsInfo {
+        row_count: pattern_in_expr.list.len() as f64,
+        ..Default::default()
+    });
+    if tbl.get_partition_info().is_some() {
+        // TODO: remove this limitation
+        // Only keeping it for now to limit impact of
+        // enable plan cache for partitioned tables PR.
+        // (is.TableByID(tbl.ID).(partitionTable).PartitionExpr(): a column, or no plan.)
+        // glue: blocked-by:D06.4 (partitionTable.PartitionExpr of the partitioned table)
+        return Err(blocked(
+            "D06.4",
+            "the partition expression of a batch point get (PartitionExpr)",
+        ));
+    }
+
+    if let Some(handle_col) = handle_col {
+        // condition key of where is primary key
+        let mut handles: Vec<Handle> = Vec::with_capacity(pattern_in_expr.list.len());
+        let mut handle_params: Vec<Option<Arc<Constant>>> =
+            Vec::with_capacity(pattern_in_expr.list.len());
+        for item in &pattern_in_expr.list {
+            // SELECT * FROM t WHERE (key) in ((1), (2))
+            let mut item = item;
+            if let Expr::Paren(p) = item {
+                item = p;
+            }
+            let Some((mut d, con)) = batch_point_get_operand(ctx, item)? else {
+                return Ok(None);
+            };
+            if d.is_null() {
+                return Ok(None);
+            }
+            let Some(int_datum) = get_point_get_value(ctx.vars.stmt_ctx(), handle_col, &mut d)
+            else {
+                return Ok(None);
+            };
+            handles.push(Handle::Int(IntHandle(int_datum.get_int64())));
+            handle_params.push(con);
+        }
+
+        let p = BatchPointGetPlan {
+            tbl_info: Arc::clone(tbl),
+            handles,
+            handle_params,
+            handle_type: Some(Arc::new(handle_col.field_type.clone())),
+            handle_col_offset: handle_col.offset as usize,
+            ..Default::default()
+        };
+
+        return Ok(Some(p.init(ctx, Some(stats_info), schema, names, 0)));
+    }
+
+    // The columns in where clause should be covered by unique index
+    let mut match_idx_info: Option<&Arc<IndexInfo>> = None;
+    let mut permutations: Vec<usize> = vec![0; where_col_names.len()];
+    let mut col_infos: Vec<Option<&Arc<ColumnInfo>>> = vec![None; where_col_names.len()];
+    for (i, inner_col) in where_col_names.iter().enumerate() {
+        for col in sl(&tbl.columns) {
+            if col.name.l == *inner_col {
+                col_infos[i] = Some(col);
+            }
+        }
+    }
+    for idx_info in sl(&tbl.indices) {
+        if !idx_info.unique
+            || idx_info.state != StatePublic
+            || (idx_info.invisible && !ctx.vars.optimizer_use_invisible_indexes)
+            || idx_info.mv_index
+            || idx_info.has_condition()
+            || !index_is_available_by_hints(
+                &ctx.vars.current_db,
+                db_name,
+                tbl_alias,
+                Some(idx_info),
+                tbl_hints,
+                index_hints,
+            )?
+        {
+            continue;
+        }
+        if sl(&idx_info.columns).len() != where_col_names.len() || idx_info.has_prefix_index() {
+            continue;
+        }
+        // TODO: not sure is there any function to reuse
+        let mut matched = true;
+        for (where_col_index, inner_col) in where_col_names.iter().enumerate() {
+            let mut found = false;
+            for (i, col) in sl(&idx_info.columns).iter().enumerate() {
+                if *inner_col == col.name.l {
+                    permutations[where_col_index] = i;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            match_idx_info = Some(idx_info);
+            break;
+        }
+    }
+    let Some(match_idx_info) = match_idx_info else {
+        return Ok(None);
+    };
+    // A where column always names a column of the table here: the matched index's columns
+    // are table columns (Go dereferences colInfos[i] below).
+    let col_info = |i: usize| -> &Arc<ColumnInfo> {
+        col_infos[i].expect("runtime error: invalid memory address or nil pointer dereference")
+    };
+
+    let mut index_values: Vec<Vec<Datum>> = Vec::with_capacity(pattern_in_expr.list.len());
+    let mut index_value_params: Vec<Vec<Option<Arc<Constant>>>> =
+        Vec::with_capacity(pattern_in_expr.list.len());
+
+    // Go's nil `indexTypes` is `None`.
+    let mut index_types: Option<Vec<Option<Arc<FieldType>>>> = None;
+    for item in &pattern_in_expr.list {
+        // SELECT * FROM t WHERE (key) in ((1), (2)) or SELECT * FROM t WHERE (key1, key2) in ((1, 1), (2, 2))
+        let mut item = item;
+        if let Expr::Paren(p) = item {
+            item = p;
+        }
+        let values: Vec<Datum>;
+        let values_params: Vec<Option<Arc<Constant>>>;
+        match item {
+            Expr::Row(x) => {
+                // The `len(values) == len(valuesParams)` should be satisfied in this mode
+                if x.values.len() != where_col_names.len() {
+                    return Ok(None);
+                }
+                let mut vals = vec![Datum::default(); x.values.len()];
+                let mut params: Vec<Option<Arc<Constant>>> = vec![None; x.values.len()];
+                let mut init_types = false;
+                if index_types.is_none() {
+                    // only init once
+                    index_types = Some(vec![None; x.values.len()]);
+                    init_types = true;
+                }
+                for (index, inner) in x.values.iter().enumerate() {
+                    // permutations is used to match column and value.
+                    let perm_index = permutations[index];
+                    match inner {
+                        Expr::Value(inner_x) => {
+                            let mut d = value_expr_datum(inner_x);
+                            let Some(dval) =
+                                get_point_get_value(ctx.vars.stmt_ctx(), col_info(index), &mut d)
+                            else {
+                                return Ok(None);
+                            };
+                            vals[perm_index] = dval;
+                        }
+                        Expr::ParamMarker(_) => {
+                            let Some((mut d, con)) = batch_point_get_operand(ctx, inner)? else {
+                                return Ok(None);
+                            };
+                            let Some(dval) =
+                                get_point_get_value(ctx.vars.stmt_ctx(), col_info(index), &mut d)
+                            else {
+                                return Ok(None);
+                            };
+                            vals[perm_index] = dval;
+                            params[perm_index] = con;
+                            if init_types {
+                                index_types.as_mut().expect("initialised above")[perm_index] =
+                                    Some(Arc::new(col_info(index).field_type.clone()));
+                            }
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                values = vals;
+                values_params = params;
+            }
+            Expr::Value(x) => {
+                // if any item is `ValueExpr` type, `Expr` should contain only one column,
+                // otherwise column count doesn't match and no plan can be built.
+                if where_col_names.len() != 1 {
+                    return Ok(None);
+                }
+                let mut d = value_expr_datum(x);
+                let Some(dval) = get_point_get_value(ctx.vars.stmt_ctx(), col_info(0), &mut d)
+                else {
+                    return Ok(None);
+                };
+                values = vec![dval];
+                values_params = vec![None];
+            }
+            Expr::ParamMarker(_) => {
+                if where_col_names.len() != 1 {
+                    return Ok(None);
+                }
+                let Some((mut d, con)) = batch_point_get_operand(ctx, item)? else {
+                    return Ok(None);
+                };
+                let Some(dval) = get_point_get_value(ctx.vars.stmt_ctx(), col_info(0), &mut d)
+                else {
+                    return Ok(None);
+                };
+                values = vec![dval];
+                values_params = vec![con];
+                if index_types.is_none() {
+                    // only init once
+                    index_types = Some(vec![Some(Arc::new(col_info(0).field_type.clone()))]);
+                }
+            }
+            _ => return Ok(None),
+        }
+        index_values.push(values);
+        index_value_params.push(values_params);
+    }
+
+    let p = BatchPointGetPlan {
+        tbl_info: Arc::clone(tbl),
+        index_info: Some(Arc::clone(match_idx_info)),
+        index_values,
+        index_value_params,
+        index_col_types: index_types.unwrap_or_default(),
+        ..Default::default()
+    };
+
+    Ok(Some(p.init(ctx, Some(stats_info), schema, names, 0)))
+}
+
+/// `tryWhereIn2BatchPointGet`: a `WHERE (cols) IN (...)` on the int handle or a unique key
+/// becomes a `BatchPointGetPlan` (Go's nil is `Ok(None)`).
+// go: tryWhereIn2BatchPointGet L1
 fn try_where_in2_batch_point_get(
     ctx: &PlanCtx<'_>,
     sel_stmt: &SelectStmt,
     resolve_ctx: &ContextRef,
-) -> Result<(), Error> {
+) -> Result<Option<BatchPointGetPlan>, Error> {
     if sel_stmt.order_by.is_some()
         || sel_stmt.group_by.is_some()
         || sel_stmt.limit.is_some()
@@ -833,44 +1576,50 @@ fn try_where_in2_batch_point_get(
         || sel_stmt.distinct
         || !sel_stmt.window_specs.is_empty()
     {
-        return Ok(());
+        return Ok(None);
     }
     // `expr1 in (1, 2) and expr2 in (1, 2)` isn't PatternInExpr, so it can't use tryWhereIn2BatchPointGet.
     // (expr1, expr2) in ((1, 1), (2, 2)) can hit it.
     let Some(Expr::PatternIn(in_)) = &sel_stmt.where_ else {
-        return Ok(());
+        return Ok(None);
     };
     if in_.not || in_.list.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+
     let (Some(tbl_name), tbl_alias) = get_single_table_name_and_alias(sel_stmt.from.as_deref())
     else {
-        return Ok(());
+        return Ok(None);
     };
     // tnW might be nil, in some ut, query is directly 'optimized' without pre-process
     let Some(tn_w) = resolve_ctx.lock().get_table_name(tbl_name).cloned() else {
-        return Ok(());
+        return Ok(None);
     };
     let tbl = &tn_w.table_info;
     // Skip the optimization with partition selection.
+    // TODO: Add test and remove this!
     if !tbl_name.partition_names.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
+
     for col in sl(&tbl.columns) {
         if col.is_generated() || col.state != StatePublic {
-            return Ok(());
+            return Ok(None);
         }
     }
-    if build_schema_from_fields(
+
+    let Some((schema, names, unfold)) = build_schema_from_fields(
         &ci(&tbl_name.schema),
         tbl,
         &tbl_alias,
         &sel_stmt.fields.fields,
-    )
-    .is_none()
-    {
-        return Ok(());
-    }
+    ) else {
+        return Ok(None);
+    };
+
+    let mut handle_col: Option<&Arc<ColumnInfo>> = None;
+    let mut where_col_names: Vec<String> = Vec::new();
+
     // SELECT * FROM t WHERE (key) in ((1), (2))
     let mut col_expr = &in_.expr;
     if let Expr::Paren(p) = col_expr {
@@ -878,28 +1627,64 @@ fn try_where_in2_batch_point_get(
     }
     match col_expr {
         Expr::Column(col_name) => {
-            if !col_name.table.o.is_empty() && col_name.table.l() != tbl_alias.l {
-                return Ok(());
+            let name = col_name.table.l();
+            if !name.is_empty() && name != tbl_alias.l {
+                return Ok(None);
+            }
+            // Try use handle
+            if tbl.pk_is_handle {
+                for col in sl(&tbl.columns) {
+                    if has_pri_key_flag(col.get_flag()) && col.name.l == col_name.name.l() {
+                        handle_col = Some(col);
+                        where_col_names.push(col.name.l.clone());
+                        break;
+                    }
+                }
+            }
+            if handle_col.is_none() {
+                // Downgrade to use unique index
+                where_col_names.push(col_name.name.l());
             }
         }
         Expr::Row(row) => {
             for col in &row.values {
                 let Expr::Column(c) = col else {
-                    return Ok(());
+                    return Ok(None);
                 };
-                if !c.table.o.is_empty() && c.table.l() != tbl_alias.l {
-                    return Ok(());
+                let name = c.table.l();
+                if !name.is_empty() && name != tbl_alias.l {
+                    return Ok(None);
                 }
+                where_col_names.push(c.name.l());
             }
         }
-        _ => return Ok(()),
+        _ => return Ok(None),
     }
-    let _ = ctx;
-    // newBatchPointGetPlan(...)
-    Err(blocked(
-        "D10.8",
-        "BatchPointGetPlan (WHERE ... IN (...) on a unique key)",
-    ))
+
+    let mut db_name = ci(&tbl_name.schema).l;
+    if db_name.is_empty() {
+        db_name = ctx.vars.current_db.clone();
+    }
+    let Some(mut p) = new_batch_point_get_plan(
+        ctx,
+        in_,
+        handle_col,
+        tbl,
+        schema,
+        names,
+        &where_col_names,
+        &tbl_name.index_hints,
+        &db_name,
+        &tbl_alias.l,
+        &sel_stmt.table_hints,
+    )?
+    else {
+        return Ok(None);
+    };
+    p.db_name = db_name;
+    p.unfold_from_wild_card = unfold;
+    p.cols_in_where_clause = where_col_names;
+    Ok(Some(p))
 }
 
 /// tryPointGetPlan determine if the SelectStmt can use a PointGetPlan.

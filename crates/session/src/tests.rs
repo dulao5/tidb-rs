@@ -96,13 +96,22 @@ impl Retriever for MockSnapshot {
     }
 }
 impl BatchGetter for MockSnapshot {
+    /// The rows of `keys` that the store has (a missing key is not in the map, as client-go's).
     fn batch_get<'a>(
         &'a self,
         _: &'a Context,
-        _: &'a [Key],
+        keys: &'a [Key],
         _: &'a [BatchGetOption],
     ) -> KvFuture<'a, HashMap<Vec<u8>, ValueEntry>> {
-        unimplemented!()
+        let rows = self.0.lock();
+        let found: HashMap<Vec<u8>, ValueEntry> = keys
+            .iter()
+            .filter_map(|k| {
+                rows.get(&k.0)
+                    .map(|v| (k.0.clone(), tidb_kv::kv::new_value_entry(v.clone(), 0)))
+            })
+            .collect();
+        Box::pin(async move { Ok(found) })
     }
 }
 impl Snapshot for MockSnapshot {
@@ -4006,6 +4015,75 @@ fn seed_sbtest1_with_k_1(store: &MockStore) {
         );
         store.rows.lock().insert(row_key.0, val);
     }
+}
+
+/// The batch point get end to end (the batch point get plan and executor, VSJ-06):
+/// `SELECT ... WHERE id IN (...)` on the integer primary key is planned on the fast path as a
+/// `BatchPointGetPlan`, built and run by `BatchPointGetExec` over the mock store. Go v8.5.8
+/// returns the rows in the order of the IN list with duplicates removed, skips a missing
+/// handle, and gives the columns' own metadata (the same as the live capture of
+/// `prepare_index_reader_column_metadata_matches_tidb_v858`: `id` type 3 flags 515, `k` type 3
+/// flags 9, both flen 11, binary).
+#[test]
+fn batch_point_get_by_primary_key_returns_go_rows_and_columns() {
+    use std::sync::atomic::Ordering;
+    use tidb_planner::base::PhysicalKind;
+
+    let store = MockStore::new(10);
+    seed_sbtest1_with_k_1(&store);
+    let cache = new_test_cache();
+    let mut s = cached_session(&store, sbtest_with_secondary_index_info_schema(), &cache);
+
+    let run =
+        |s: &mut Session, sql: &str| -> (Vec<(i64, i64)>, Vec<tidb_executor::glue::ResultField>) {
+            let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("a result set");
+            assert!(
+                s.vars().stmt_ctx().get_plan().is_some_and(|p| p
+                    .downcast_ref::<tidb_planner::PhysicalPlanRef>()
+                    .is_some_and(|p| p.kind() == PhysicalKind::BatchPointGet)),
+                "{sql}: the fast plan's batch point get"
+            );
+            assert!(s.vars().stmt_ctx().is_tikv.load(Ordering::Relaxed), "{sql}");
+            let fields = rs.fields(s).unwrap();
+            let mut got = Vec::new();
+            loop {
+                let mut chk = rs.new_chunk().unwrap();
+                block_on(rs.next(s, &mut chk)).unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                for i in 0..chk.num_rows() {
+                    let row = chk.get_row(i);
+                    got.push((row.get_int64(0), row.get_int64(1)));
+                }
+            }
+            block_on(rs.close(s)).unwrap();
+            assert!(s.is_idle(), "{sql}: {}", s.state_snapshot());
+            (got, fields)
+        };
+
+    let (rows, fields) = run(&mut s, "SELECT id, k FROM sbtest1 WHERE id IN (1,2,3)");
+    assert_eq!(rows, vec![(1, 10), (2, 20), (3, 30)]);
+    assert_eq!(fields.len(), 2);
+    for (f, name, flag) in [(&fields[0], "id", 515), (&fields[1], "k", 9)] {
+        assert_eq!(f.db_name.o, "test");
+        assert_eq!(f.table_name.o, "sbtest1");
+        assert_eq!(f.table_as_name.o, "sbtest1");
+        assert_eq!(f.column_name.o, name);
+        assert_eq!(f.column_as_name.o, name);
+        assert_eq!(f.column_type.get_type(), 3, "{name}");
+        assert_eq!(f.column_type.get_flag(), flag, "{name}");
+        assert_eq!(f.column_type.get_flen(), 11, "{name}");
+        assert_eq!(f.column_type.get_decimal(), 0, "{name}");
+        assert_eq!(f.column_type.get_charset(), "binary", "{name}");
+        assert_eq!(f.column_type.get_collate(), "binary", "{name}");
+    }
+
+    // The IN list's order, a duplicate read once, a missing handle (9) skipped.
+    let (rows, _) = run(&mut s, "SELECT id, k FROM sbtest1 WHERE id IN (3, 1, 9, 3)");
+    assert_eq!(rows, vec![(3, 30), (1, 10)]);
 }
 
 /// Executing a covering `IndexReader` query plans a `PhysicalIndexReader`, builds and runs

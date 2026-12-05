@@ -25,6 +25,7 @@ use tidb_base::blocked::blocked_by;
 use tidb_base::contextutil::new_static_warn_handler;
 use tidb_base::gostd::time::{Location, fixed_zone, utc};
 use tidb_base::mysql::{SQLMode, ServerStatusAutocommit};
+use tidb_kv::key::Handle;
 use tidb_model::{DBInfo, TableInfo};
 use tidb_parser::ast::{Stmt, TableName};
 use tidb_parser::model::CIStr;
@@ -32,7 +33,7 @@ use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::PhysicalPlan;
 use tidb_planner::core::point_get_plan::{
-    PointGetPlan, get_single_table_name_and_alias, try_fast_plan,
+    BatchPointGetPlan, PointGetPlan, get_single_table_name_and_alias, try_fast_plan,
 };
 use tidb_planner::core::resolve::{TableNameW, new_node_w, table_name_key};
 use tidb_planner::planctx::PlanCtx;
@@ -49,14 +50,13 @@ use tidb_types::field_name::NameSlice;
 ///
 /// - D02.2: optimizer hints in comments are not in the Rust AST;
 /// - D10.1: `PhysicalTableDual`;
-/// - D10.8: `WHERE ... IN (...)` that may become a `BatchPointGetPlan`;
-/// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`).
+/// - D10.9: the optimizer trace of the fast plan (`tidb_enable_optimize_trace`), for a point
+///   get and for a batch point get.
 const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
     ("D02.2", "Point_Get", 13),
     ("D02.2", "nil", 17),
     ("D10.1", "TableDual", 62),
-    ("D10.8", "Batch_Point_Get", 11),
-    ("D10.8", "nil", 3),
+    ("D10.9", "Batch_Point_Get", 1),
     ("D10.9", "Point_Get", 38),
 ];
 
@@ -322,6 +322,195 @@ fn plan_out(p: &PointGetPlan, vars: &SessionVars) -> Value {
     Value::Object(o)
 }
 
+/// handleSpec (govec kv domain): `{"t": "int", "v"}`, `{"t": "common", "enc", "offs"}` or
+/// `{"t": "part", "pid", "h"}`, Go's `omitempty` fields left out when zero.
+fn spec_out(h: &Handle) -> Value {
+    let mut m = serde_json::Map::new();
+    match h {
+        Handle::Int(x) => {
+            m.insert("t".into(), json!("int"));
+            if x.int_value() != 0 {
+                m.insert("v".into(), json!(x.int_value()));
+            }
+        }
+        Handle::Common(c) => {
+            m.insert("t".into(), json!("common"));
+            if !c.encoded().is_empty() {
+                m.insert("enc".into(), json!(hex(c.encoded())));
+            }
+            let mut end = 0u16;
+            let offs: Vec<u16> = (0..c.num_cols())
+                .map(|i| {
+                    end += c.encoded_col(i).len() as u16;
+                    end
+                })
+                .collect();
+            if !offs.is_empty() {
+                m.insert("offs".into(), json!(offs));
+            }
+        }
+        Handle::Partition(p) => {
+            m.insert("t".into(), json!("part"));
+            if p.partition_id != 0 {
+                m.insert("pid".into(), json!(p.partition_id));
+            }
+            m.insert("h".into(), spec_out(&p.handle));
+        }
+    }
+    Value::Object(m)
+}
+
+/// Go's fpBatchOut: the batch point get plan (VSJ-06), then what `PrunePartitionsAndValues`
+/// gives the executor builder.
+fn batch_out(p: &BatchPointGetPlan, vars: &SessionVars) -> Value {
+    let mut o = serde_json::Map::new();
+    o.insert("tp".into(), json!("Batch_Point_Get"));
+    o.insert("id".into(), json!(p.id()));
+    o.insert("db".into(), json!(p.db_name));
+    o.insert("tbl".into(), json!(p.tbl_info.id));
+    o.insert("handle_col_offset".into(), json!(p.handle_col_offset));
+    o.insert("single_partition".into(), json!(p.single_partition));
+    o.insert("keep_order".into(), json!(p.keep_order));
+    o.insert("desc".into(), json!(p.desc));
+    o.insert("lock".into(), json!(p.lock));
+    o.insert("lock_wait".into(), json!(p.lock_wait_time));
+    // The capacity difference of the field types counted (see `plan_out`).
+    let mut fts: Vec<&FieldType> = p.schema.columns.iter().map(|c| &*c.ret_type).collect();
+    fts.extend(p.index_col_types.iter().flatten().map(|f| &**f));
+    fts.extend(p.handle_type.iter().map(|f| &**f));
+    let adjust: i64 = fts.iter().map(|f| go_cap_adjust(f)).sum();
+    o.insert("mem".into(), json!(p.memory_usage() + adjust));
+    o.insert(
+        "rows".into(),
+        num(p.stats_info().map_or(0.0, |s| s.row_count)),
+    );
+    o.insert("est_rows".into(), num(p.get_est_row_count_for_display()));
+    o.insert("stats_count".into(), num(p.stats_count()));
+    o.insert(
+        "plan_col_id".into(),
+        json!(
+            vars.state
+                .plan_column_id
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst)
+        ),
+    );
+    o.insert(
+        "handles".into(),
+        Value::Array(p.handles.iter().map(spec_out).collect()),
+    );
+    o.insert(
+        "handle_params".into(),
+        json!(
+            p.handle_params
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>()
+        ),
+    );
+    if let Some(ft) = &p.handle_type {
+        o.insert("handle_ft".into(), ft_out(ft));
+    }
+    if let Some(idx) = &p.index_info {
+        o.insert("index".into(), json!(idx.name.l));
+    }
+    let rows_out = |rows: &[Vec<Datum>]| -> Value {
+        Value::Array(
+            rows.iter()
+                .map(|r| Value::Array(r.iter().map(datum_out).collect()))
+                .collect(),
+        )
+    };
+    o.insert("index_values".into(), rows_out(&p.index_values));
+    o.insert(
+        "index_value_params".into(),
+        json!(
+            p.index_value_params
+                .iter()
+                .map(|r| r.iter().map(Option::is_some).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        ),
+    );
+    o.insert(
+        "index_col_types".into(),
+        Value::Array(
+            p.index_col_types
+                .iter()
+                .map(|f| f.as_ref().map_or(Value::Null, |f| ft_out(f)))
+                .collect(),
+        ),
+    );
+    o.insert(
+        "idx_cols".into(),
+        Value::Array(p.idx_cols.iter().map(|c| json!(c.unique_id)).collect()),
+    );
+    o.insert("idx_col_lens".into(), json!(p.idx_col_lens));
+    o.insert(
+        "access_cols".into(),
+        Value::Array(p.access_cols.iter().map(|c| json!(c.unique_id)).collect()),
+    );
+    o.insert(
+        "columns".into(),
+        json!(p.columns.iter().map(|c| c.id).collect::<Vec<_>>()),
+    );
+    o.insert(
+        "partition_names".into(),
+        Value::Array(p.partition_names.iter().map(|n| json!(n.l)).collect()),
+    );
+    o.insert(
+        "schema".into(),
+        Value::Array(
+            p.schema
+                .columns
+                .iter()
+                .map(|c| {
+                    json!({"id": c.id, "uid": c.unique_id, "idx": c.index, "orig": c.orig_name,
+                        "ft": ft_out(&c.ret_type)})
+                })
+                .collect(),
+        ),
+    );
+    o.insert("names".into(), names_out(&p.names));
+    o.insert("unfold".into(), json!(p.unfold_from_wild_card));
+    o.insert("where_cols".into(), json!(p.cols_in_where_clause));
+    o.insert(
+        "stmt_tables".into(),
+        Value::Array(
+            vars.stmt_ctx()
+                .tables
+                .iter()
+                .map(|t| json!([t.db, t.table]))
+                .collect(),
+        ),
+    );
+    let prune = match p.prune_partitions_and_values(
+        vars.stmt_ctx(),
+        SQLMode(vars.sql_mode),
+        vars.connection_id,
+    ) {
+        Ok((v, dual)) => json!({
+            "handles": v.handles.iter().map(spec_out).collect::<Vec<_>>(),
+            "index_values": rows_out(&v.index_values),
+            "partition_idxs": v.partition_idxs,
+            "dual": dual,
+        }),
+        Err(e) => json!({"err": gs(e.to_string().as_bytes())}),
+    };
+    o.insert("prune".into(), prune);
+    Value::Object(o)
+}
+
+/// The vectors made before the batch point get was ported record only its `tp` (and the
+/// findbest ones only the common fields): the Rust plan is compared on the fields Go
+/// recorded.
+fn trim_batch_to_go(got: &mut Value, out: &Value) {
+    if out["p"]["tp"] == "Batch_Point_Get"
+        && let (Some(g), Some(o)) = (got["p"].as_object_mut(), out["p"].as_object())
+    {
+        g.retain(|k, _| o.contains_key(k));
+    }
+}
+
 enum Outcome {
     Value(Value),
     Unparsed,
@@ -431,11 +620,15 @@ fn run(rec: &Value) -> Outcome {
         }
         Ok(Ok(None)) => Value::Null,
         Ok(Ok(Some(p))) => {
-            let pg = p
-                .as_any()
-                .downcast_ref::<PointGetPlan>()
-                .expect("a point get");
-            plan_out(pg, &vars)
+            if let Some(bp) = p.as_any().downcast_ref::<BatchPointGetPlan>() {
+                batch_out(bp, &vars)
+            } else {
+                let pg = p
+                    .as_any()
+                    .downcast_ref::<PointGetPlan>()
+                    .expect("a point get");
+                plan_out(pg, &vars)
+            }
         }
     };
     let w: Vec<Value> = vars
@@ -484,7 +677,14 @@ fn govec_fastplan() {
             continue;
         }
         let sql = rec["args"][3].as_str().unwrap().to_owned();
-        match run(&rec) {
+        let outcome = match run(&rec) {
+            Outcome::Value(mut got) => {
+                trim_batch_to_go(&mut got, out);
+                Outcome::Value(got)
+            }
+            o => o,
+        };
+        match outcome {
             Outcome::Unparsed => unparsed.push(sql),
             Outcome::Blocked(b) => blocked
                 .entry((b, go_kind(out)))
