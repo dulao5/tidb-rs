@@ -2,7 +2,7 @@
 
 状态：只做了 EXTRACT 一部分（工作项"EXTRACT 与 DATE_ADD / DATE_SUB 表达式函数"，#714 的第一个 PR）：`extractFunctionClass` 与 3 个签名 `builtinExtractDatetimeFromStringSig`、`builtinExtractDatetimeSig`、`builtinExtractDurationSig`（逐行版、向量版、`Clone`）。同一工作项的 DATE_ADD / DATE_SUB 一族（`addSubDateFunctionClass` 与它的签名、`baseDateArithmetical` 的辅助函数，64 个函数）在第二个 PR 中移植。本块的其余函数（NOW、DATE_FORMAT、STR_TO_DATE、TIMESTAMPDIFF 等）是后续部分，仍是 `blocked-by:D08.7`。
 
-收敛检查（EXTRACT 部分）：`scripts/converge.py --block D08.7 --part <VS-Join functions.tsv 中 EXTRACT 的 13 行（builtin_time.go 与 builtin_time_vec.go 的 VSJ-10 行里名字含 Extract 的）> --item VSJ-10c`，matched 13/13，0 missing，0 extra，0 duplicated（文件：`crates/expression/src/builtin_time.rs`）。govec `cast` 领域新增 `extractbuild`（3,000 条）与 `mathclone` 的来源 `extractclone`（300 条），追加在原有记录之后。
+收敛检查（EXTRACT 部分）：`scripts/converge.py --block D08.7 --part <VS-Join functions.tsv 中 EXTRACT 的 13 行（builtin_time.go 与 builtin_time_vec.go 的 VSJ-10 行里名字含 Extract 的）> --item VSJ-10c`，matched 13/13，0 missing，0 extra，0 duplicated（文件：`crates/expression/src/builtin_time.rs`）。govec `cast` 领域新增 `extractbuild`（3,000 条）与 `mathclone` 的来源 `extractclone`（300 条）以及定向的 `extractyear0`（60 条），追加在原有记录之后。
 
 ## 1. 范围
 
@@ -60,6 +60,7 @@ Go 的 `scalarExprSupportedByTiKV`（`infer_pushdown.go:160`）不含 `ast.Extra
 - govec `cast` 领域（tracker `govec/domains/cast_zextract.go`）：
   - `extractbuild`（来源 `extract`，3,000 条）：单位是改写器形式的 VARCHAR 常量（20 个单位、小写或首字母大写、无效单位、NULL 常量、整数常量）；第二个参数是各种比较类型的列（有 / 无符号整数、DOUBLE、FLOAT、DECIMAL、多种 collation 的字符串、BIT / ENUM / SET、YEAR、DATE / DATETIME / TIMESTAMP、TIME、JSON、VECTOR）、时间与日期时间字符串列（合法与非法）、像日期时间的整数与 DECIMAL 列、常量、以及列到 DATETIME / DATE / TIME 的 CAST；构建方式 `NewFunctionBase` / `NewFunction` / `NewFunctionTryFold`，求值时关闭与打开向量化各一次。
   - `mathclone`（来源 `extractclone`，300 条）：克隆后交替求值原表达式和克隆。
+  - `extractbuild`（来源 `extractyear0`，60 条，追加在最后）：定向记录，4 个 `DAY_*` 单位作用于 `'0000-01-01 10:11:12'`、`'0000-01-02 03:04:05.5'`、`'0000-00-00 10:11:12'`、`'0001-01-02 03:04:05'`，串分别是常量和 VARCHAR 列，固定 `builtinExtractDatetimeFromStringSig` 的年份检查（`builtin_time.go:2691`：DATETIME 读法的年份为 0 时保留 TIME 读法，例如 `DAY_SECOND` 得 101112、30405、101112、2030405）。去掉 `dt.year() > 0` 的变异在本地生成的向量上有 36 条记录不同（Lucky 评审 #790）。
   - 回放：`crates/expression/tests/govec_cast.rs`（`cast_math` 把 `extractbuild` 交给 `arbuild`）。
 - 会话级测试 `extract_runs_on_new_stack_with_exact_rows_and_column_metadata`：选择列表中分别走到 3 个签名的 EXTRACT（`DAY` / `YEAR_MONTH` 读整数为 DATETIME，`MINUTE` 读整数为 TIME，`DAY_MINUTE` / `DAY_SECOND` 读整数转成的字符串），以及 WHERE 中的 EXTRACT（不下推，在 TiDB 中过滤），逐行比对结果、列元数据，并要求 warning 数为 0。
 - `distsql_builtin::gen_tests`：pb 边界桩 299 个。
