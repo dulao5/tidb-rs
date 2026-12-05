@@ -32,6 +32,9 @@ use super::sort::{SortExec, new_sort_exec};
 use super::sort_partition::new_sort_partition;
 use super::topn::{TopNExec, new_top_n_exec};
 use crate::exec::ExecCtx;
+use crate::final_detach::testutil::{
+    DropWatch, Gate, OpenOnDrop, is_attached, wait_last_owner_gone,
+};
 use crate::internal::exec::executor::{
     BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2, new_first_chunk,
 };
@@ -71,6 +74,18 @@ struct MockDataSource {
     fail_after: Option<usize>,
     /// Dropped with the source (its strong count tells whether the source is alive).
     _alive: Arc<()>,
+    /// The `Next` call (counted from 1) that blocks at the gate.
+    gate: Option<(usize, Arc<Gate>)>,
+    /// Told when the source is dropped.
+    drop_watch: Option<Arc<DropWatch>>,
+}
+
+impl Drop for MockDataSource {
+    fn drop(&mut self) {
+        if let Some(w) = &self.drop_watch {
+            w.record();
+        }
+    }
 }
 
 #[async_trait]
@@ -88,6 +103,13 @@ impl Executor for MockDataSource {
     }
     async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
         let n = self.nexts.fetch_add(1, Ordering::SeqCst);
+        if let Some((at, gate)) = &self.gate
+            && *at == n + 1
+        {
+            gate.pass();
+            // One suspension: an aborted caller is dropped here, with the source inside it.
+            tokio::task::yield_now().await;
+        }
         if self.fail_after.is_some_and(|f| n >= f) {
             return Err(Error::plain("mock child failed"));
         }
@@ -179,6 +201,8 @@ fn failing_data_source(vars: &SessionVars, data: Chunk, fail_after: Option<usize
         opened: Arc::clone(&opened),
         fail_after,
         _alive: Arc::clone(&alive),
+        gate: None,
+        drop_watch: None,
     });
     Child {
         exec,
@@ -186,6 +210,38 @@ fn failing_data_source(vars: &SessionVars, data: Chunk, fail_after: Option<usize
         opened,
         alive,
     }
+}
+
+/// A source whose `block_at`-th `Next` (if any) blocks at the returned gate, and which tells
+/// the returned watch when it is dropped.
+fn watched_data_source(
+    vars: &SessionVars,
+    data: Chunk,
+    block_at: Option<usize>,
+) -> (Child, Arc<Gate>, Arc<DropWatch>) {
+    let gate = Arc::new(Gate::default());
+    let watch = Arc::new(DropWatch::default());
+    let nexts = Arc::new(AtomicUsize::new(0));
+    let opened = Arc::new(AtomicBool::new(false));
+    let alive = Arc::new(());
+    let exec = Box::new(MockDataSource {
+        base: new_base_executor_v2(vars, &SqlKiller::new(), Some(schema()), 1, Vec::new()),
+        data,
+        next_row: 0,
+        nexts: Arc::clone(&nexts),
+        opened: Arc::clone(&opened),
+        fail_after: None,
+        _alive: Arc::clone(&alive),
+        gate: block_at.map(|at| (at, Arc::clone(&gate))),
+        drop_watch: Some(Arc::clone(&watch)),
+    });
+    let child = Child {
+        exec,
+        nexts,
+        opened,
+        alive,
+    };
+    (child, gate, watch)
 }
 
 fn col(i: usize) -> ExprRef {
@@ -868,7 +924,9 @@ async fn poll_until_suspension<F: std::future::Future + Unpin>(
 
 /// Drop-at-every-`.await` safety net for `SortExec`: dropping `SortExec` mid-execution at any
 /// suspension point aborts background workers, zeroes `stmt_tracker`, and preserves an
-/// in-flight `SqlKiller` signal without calling `SqlKiller::reset`.
+/// in-flight `SqlKiller` signal without calling `SqlKiller::reset`. The checks run once the
+/// last of the executor and its tasks is gone (their futures dropped) and the final
+/// zero-and-detach has run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_sort_drop_at_every_await_zeroes_memory_and_preserves_killer() {
     let mut vars = vars(32);
@@ -883,10 +941,14 @@ async fn parallel_sort_drop_at_every_await_zeroes_memory_and_preserves_killer() 
         let alive = child.alive;
         let mut exe =
             build_sort_exec_with_killer(&vars, child.exec, by_items(&[(col(0), false)]), &killer);
+        let gone = exe.last_owner_gone();
+        let sort_tracker = Arc::new(parking_lot::Mutex::new(None));
+        let sort_tracker_ref = Arc::clone(&sort_tracker);
         let killer_ref = Arc::clone(&killer);
         let ctx_ref = ctx.clone();
         let fut = Box::pin(async move {
             exe.open(&ctx_ref).await?;
+            *sort_tracker_ref.lock() = exe.mem_tracker().cloned();
             let mut chk = new_first_chunk(&exe);
             let mut rows = 0usize;
             loop {
@@ -903,12 +965,9 @@ async fn parallel_sort_drop_at_every_await_zeroes_memory_and_preserves_killer() 
         });
 
         let finished = poll_until_suspension(fut, max_polls).await;
-        for _ in 0..1000 {
-            if Arc::strong_count(&alive) == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        // The executor is gone; wait until the last of its tasks is too (its future dropped)
+        // and the final zero-and-detach has run.
+        wait_last_owner_gone(gone).await;
         assert_eq!(
             Arc::strong_count(&alive),
             1,
@@ -919,6 +978,17 @@ async fn parallel_sort_drop_at_every_await_zeroes_memory_and_preserves_killer() 
             0,
             "memory leaked at max_polls={max_polls}"
         );
+        if let Some(t) = sort_tracker.lock().take() {
+            assert_eq!(
+                t.bytes_consumed(),
+                0,
+                "sort tracker not zeroed at max_polls={max_polls}"
+            );
+            assert!(
+                !is_attached(&stmt_tracker, &t),
+                "sort tracker still attached at max_polls={max_polls}"
+            );
+        }
         if max_polls > 2 && killer.get_kill_signal() != 0 {
             assert_eq!(killer.get_kill_signal(), QueryInterrupted);
         }
@@ -960,6 +1030,213 @@ async fn parallel_sort_drop_aborts_the_tasks() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert_eq!(Arc::strong_count(&alive), 1);
+}
+
+/// The sort's own memory tracker (made by `Open`).
+fn sort_tracker(exe: &SortExec) -> Arc<Tracker> {
+    Arc::clone(exe.mem_tracker().expect("an opened sort"))
+}
+
+/// The final zero-and-detach has run: nothing is left on the statement tracker or the
+/// sort's tracker, and the sort's tracker is no longer a child of the statement tracker.
+fn assert_zeroed_and_detached(stmt_tracker: &Arc<Tracker>, sort: &Arc<Tracker>) {
+    assert_eq!(
+        stmt_tracker.bytes_consumed(),
+        0,
+        "bytes left on the statement tracker"
+    );
+    assert_eq!(sort.bytes_consumed(), 0, "bytes left on the sort tracker");
+    assert!(
+        !is_attached(stmt_tracker, sort),
+        "the sort tracker is still attached to the statement tracker"
+    );
+}
+
+/// A cancelled statement while the fetcher is in the middle of a poll on another thread (it
+/// is inside the child's `Next`, which `abort()` cannot stop): the trackers stay attached
+/// until that task's future is dropped, and what the task consumes after the executor is
+/// gone is zeroed before the detach. The child, dropped with the fetcher's future, still sees
+/// the tracker attached: the task's share goes after its future.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sort_dropped_while_a_task_is_inside_a_poll_detaches_after_it() {
+    let mut vars = vars(32);
+    vars.executor_concurrency = 4;
+    let (child, gate, watch) = watched_data_source(&vars, gen_data(4096, false), Some(1));
+    let alive = child.alive;
+    let mut exe = build_sort_exec(&vars, child.exec, by_items(&[(col(0), false)]));
+    let (ctx, stmt_tracker) = exec_ctx();
+    let gone = exe.last_owner_gone();
+    exe.open(&ctx).await.unwrap();
+    let sort = sort_tracker(&exe);
+    watch.watch(&stmt_tracker, &sort);
+    let _open_gate = OpenOnDrop(Arc::clone(&gate));
+    // `Next` starts the tasks and waits for the result; the fetcher blocks in the child's
+    // first `Next`. The statement is cancelled there: its future, with the executor, is
+    // dropped.
+    let stmt = tokio::spawn(async move {
+        let mut chk = new_first_chunk(&exe);
+        let _ = exe.next(&ctx, &mut chk).await;
+        exe
+    });
+    gate.wait_entered().await;
+    stmt.abort();
+    let Err(err) = stmt.await else {
+        panic!("the statement ended by itself");
+    };
+    assert!(err.is_cancelled());
+    assert!(
+        is_attached(&stmt_tracker, &sort),
+        "detached while the fetcher is inside a poll"
+    );
+    gate.open();
+    wait_last_owner_gone(gone).await;
+    assert_eq!(Arc::strong_count(&alive), 1, "the fetcher kept the child");
+    assert_eq!(
+        watch.attached_at_drop(),
+        Some(true),
+        "the fetcher's share went before its future"
+    );
+    assert_zeroed_and_detached(&stmt_tracker, &sort);
+}
+
+/// Dropped after `Open`, before any task starts: the child goes with the executor's other
+/// fields, before the executor's share (its last field), so it still sees the tracker
+/// attached; then the guard zeroes and detaches the trackers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sort_dropped_before_its_tasks_start_detaches_after_its_fields() {
+    let mut vars = vars(32);
+    vars.executor_concurrency = 4;
+    let (child, _gate, watch) = watched_data_source(&vars, gen_data(100, false), None);
+    let alive = child.alive;
+    let mut exe = build_sort_exec(&vars, child.exec, by_items(&[(col(0), false)]));
+    let (ctx, stmt_tracker) = exec_ctx();
+    let gone = exe.last_owner_gone();
+    exe.open(&ctx).await.unwrap();
+    let sort = sort_tracker(&exe);
+    sort.consume(100).unwrap();
+    watch.watch(&stmt_tracker, &sort);
+    drop(exe);
+    wait_last_owner_gone(gone).await;
+    assert_eq!(Arc::strong_count(&alive), 1);
+    assert_eq!(
+        watch.attached_at_drop(),
+        Some(true),
+        "the executor's share went before its child"
+    );
+    assert_zeroed_and_detached(&stmt_tracker, &sort);
+}
+
+/// A statement that returns early, without `Close`, while the tasks run: after an error of
+/// the child (returned with `?`), and after the first chunk. The guard runs once the last
+/// task is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sort_dropped_on_an_error_or_early_return_detaches_after_its_last_task() {
+    for fail_after in [Some(20), None] {
+        let mut vars = vars(32);
+        vars.executor_concurrency = 4;
+        let child = failing_data_source(&vars, gen_data(20000, false), fail_after);
+        let alive = child.alive;
+        let mut exe = build_sort_exec(&vars, child.exec, by_items(&[(col(0), false)]));
+        let (ctx, stmt_tracker) = exec_ctx();
+        let gone = exe.last_owner_gone();
+        exe.open(&ctx).await.unwrap();
+        let sort = sort_tracker(&exe);
+        // The statement's future: it returns on the first error or after the first chunk,
+        // dropping the executor without `Close`.
+        let res: Result<usize, Error> = async move {
+            let mut chk = new_first_chunk(&exe);
+            exe.next(&ctx, &mut chk).await?;
+            Ok(chk.num_rows())
+        }
+        .await;
+        match fail_after {
+            Some(_) => assert_eq!(res.unwrap_err().to_string(), "mock child failed"),
+            None => assert_eq!(res.unwrap(), 32),
+        }
+        wait_last_owner_gone(gone).await;
+        assert_eq!(Arc::strong_count(&alive), 1);
+        assert_zeroed_and_detached(&stmt_tracker, &sort);
+    }
+}
+
+/// `Close` joins the tasks first, so the executor is the last owner and the zero-and-detach
+/// has run when `Close` returns (on success and after a child's error); the drop runs a guard
+/// of its own, which finds nothing left to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sort_close_runs_the_final_detach() {
+    for fail_after in [None, Some(20)] {
+        let mut vars = vars(32);
+        vars.executor_concurrency = 4;
+        let child = failing_data_source(&vars, gen_data(5000, false), fail_after);
+        let mut exe = build_sort_exec(&vars, child.exec, by_items(&[(col(0), false)]));
+        let (ctx, stmt_tracker) = exec_ctx();
+        exe.open(&ctx).await.unwrap();
+        let sort = sort_tracker(&exe);
+        let read = execute(&mut exe, &ctx).await;
+        assert_eq!(read.is_err(), fail_after.is_some());
+        exe.close().await.unwrap();
+        assert_eq!(exe.parallel_state_for_test().0, 0);
+        assert_zeroed_and_detached(&stmt_tracker, &sort);
+        let gone = exe.last_owner_gone();
+        drop(exe);
+        wait_last_owner_gone(gone).await;
+        assert_zeroed_and_detached(&stmt_tracker, &sort);
+    }
+}
+
+/// Every task of the parallel sort (each worker, the fetcher and the result generator) holds a
+/// share of the guard of the final zero-and-detach from its spawn until `Close` takes its
+/// value back (a task that has ended keeps its share in its value): after the first `Next`
+/// and after the last, the shares are counted exactly, so a task kind that did not take its
+/// share is caught.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sort_every_task_holds_a_share_of_the_final_detach() {
+    const WORKERS: usize = 4;
+    let mut vars = vars(32);
+    vars.executor_concurrency = WORKERS as i64;
+    let child = data_source(&vars, gen_data(5000, false));
+    let mut exe = build_sort_exec(&vars, child.exec, by_items(&[(col(0), false)]));
+    let (ctx, stmt_tracker) = exec_ctx();
+    exe.open(&ctx).await.unwrap();
+    let sort = sort_tracker(&exe);
+    assert_eq!(
+        exe.final_detach_shares_for_test(),
+        1,
+        "shares before `Next`"
+    );
+    let executor = 1;
+    let fetcher = 1;
+    let generator = 1;
+    let mut chk = new_first_chunk(&exe);
+    exe.next(&ctx, &mut chk).await.unwrap();
+    assert!(chk.num_rows() > 0);
+    assert_eq!(
+        exe.parallel_state_for_test().0,
+        WORKERS + fetcher + generator
+    );
+    assert_eq!(
+        exe.final_detach_shares_for_test(),
+        executor + WORKERS + fetcher + generator,
+        "after the first `Next`: a task kind does not hold its share"
+    );
+    loop {
+        exe.next(&ctx, &mut chk).await.unwrap();
+        if chk.num_rows() == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        exe.final_detach_shares_for_test(),
+        executor + WORKERS + fetcher + generator,
+        "after the last `Next`: a task kind does not hold its share"
+    );
+    exe.close().await.unwrap();
+    assert_eq!(
+        exe.final_detach_shares_for_test(),
+        0,
+        "shares after `Close`"
+    );
+    assert_zeroed_and_detached(&stmt_tracker, &sort);
 }
 
 /// Outside a tokio runtime and without a pool the tasks cannot start: `Next` returns an
@@ -1111,6 +1388,8 @@ fn string_key_sort_under_the_stall_check() {
                 opened: Arc::new(AtomicBool::new(false)),
                 fail_after: None,
                 _alive: Arc::new(()),
+                gate: None,
+                drop_watch: None,
             });
             let mut exe = new_sort_exec(
                 new_base_executor(
