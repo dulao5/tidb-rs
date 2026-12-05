@@ -2325,3 +2325,33 @@ async fn close_then_drop() {
         }
     }
 }
+
+/// A re-`Open` after `Close` (an `Apply` re-opens its inner side once per outer row) keeps
+/// the tracker attached to the statement's: the hash join reuses its tracker and its guard
+/// (a new guard would drop the old one, which no task holds any more, and detach the
+/// tracker `Open` has just attached again); the lookup join makes a new tracker and guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopen_after_close_keeps_the_tracker_attached() {
+    for shell in SHELLS {
+        let what = format!("{shell:?}");
+        let sctx = session_with(32, 32);
+        let ctx = exec_ctx(&sctx);
+        let stmt = stmt_tracker(&sctx);
+        let case = many_tasks_case();
+        let b = build_shell(&sctx, &case, shell);
+        let mut e = b.e;
+        exec::open(&ctx, e.exec()).await.unwrap();
+        let _ = run(&ctx, e.exec()).await;
+        exec::close(e.exec()).await.unwrap();
+        exec::open(&ctx, e.exec()).await.unwrap();
+        let mem = e.mem_tracker();
+        assert!(
+            is_attached(&stmt, &mem),
+            "{what}: re-Open left the tracker detached"
+        );
+        let (_, err) = run(&ctx, e.exec()).await;
+        assert!(err.is_none(), "{what}");
+        exec::close(e.exec()).await.unwrap();
+        assert!(is_attached(&stmt, &mem), "{what}: second run detached");
+    }
+}

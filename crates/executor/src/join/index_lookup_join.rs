@@ -1063,11 +1063,13 @@ impl Drop for IndexLookUpJoin {
         self.finished.store(true, Ordering::SeqCst);
         self.run = None;
         self.task = None;
-        // A tracker without a guard is still released; no task holds it then. (The index
-        // hash join takes the tracker of its embedded lookup into its own guard first.)
-        if self.final_detach.is_none() && self.mem_tracker.is_some() {
-            self.final_detach = Some(self.new_final_detach());
-        }
+        // A tracker never lacks its guard here: `Open` makes both with nothing in between
+        // that can fail, `Close` clears both, and the index hash join takes the tracker of
+        // its embedded lookup into its own guard before the lookup is dropped.
+        debug_assert!(
+            self.final_detach.is_some() || self.mem_tracker.is_none(),
+            "an index lookup join tracker without the guard of its final detach"
+        );
     }
 }
 
