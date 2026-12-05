@@ -75,8 +75,6 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // Comment-style hints (`/*+ USE_INDEX(...) */`, `/*+ HASH_AGG() */`, ...): the parser keeps them opaque.
     ("D02.2", 5),
-    // Time functions not ported yet (DATE_ADD / DATE_SUB for window RANGE INTERVAL bounds).
-    ("D08.7", 2),
     // Built-in function families not ported yet (ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
     ("D08.9", 8),
     // Virtual generated columns.
@@ -92,8 +90,9 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // Subqueries; 30 of them are the index join records of the semi / anti semi joins
     // (EXISTS, IN, NOT EXISTS, NOT IN subqueries: 6 queries x 5 options).
     ("D09.6", 32),
-    // ExhaustPhysicalPlans of LogicalWindow.
-    ("D10.3", 52),
+    // ExhaustPhysicalPlans of LogicalWindow (2 of them with a window RANGE INTERVAL bound,
+    // which builds since DATE_ADD / DATE_SUB, D08.7, are ported).
+    ("D10.3", 54),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths
     // (6 of them with `IN`, which build since the IN function class, D08.9, is ported); 35 of
     // them are the index join records with an OR of constants on an inner index column

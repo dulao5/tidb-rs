@@ -1,8 +1,15 @@
 # D08.7 时间函数：spec
 
-状态：只做了 EXTRACT 一部分（工作项"EXTRACT 与 DATE_ADD / DATE_SUB 表达式函数"，#714 的第一个 PR）：`extractFunctionClass` 与 3 个签名 `builtinExtractDatetimeFromStringSig`、`builtinExtractDatetimeSig`、`builtinExtractDurationSig`（逐行版、向量版、`Clone`）。同一工作项的 DATE_ADD / DATE_SUB 一族（`addSubDateFunctionClass` 与它的签名、`baseDateArithmetical` 的辅助函数，64 个函数）在第二个 PR 中移植。本块的其余函数（NOW、DATE_FORMAT、STR_TO_DATE、TIMESTAMPDIFF 等）是后续部分，仍是 `blocked-by:D08.7`。
+状态：工作项"EXTRACT 与 DATE_ADD / DATE_SUB 表达式函数"（#714）分两个 PR 完成：
+
+- 第一部分（EXTRACT，#790）：`extractFunctionClass` 与 3 个签名 `builtinExtractDatetimeFromStringSig`、`builtinExtractDatetimeSig`、`builtinExtractDurationSig`（逐行版、向量版、`Clone`），§1–§5。
+- 第二部分（DATE_ADD / DATE_SUB 一族，本 PR）：`addSubDateFunctionClass`（`ADDDATE`、`DATE_ADD`、`SUBDATE`、`DATE_SUB` 四个名字）、它的 3 个签名类型 `builtinAddSubDateAsStringSig`、`builtinAddSubDateDatetimeAnySig`、`builtinAddSubDateDurationAnySig`（逐行版、向量版、`Clone`）、`baseDateArithmetical` 的全部方法以及 `addTime` / `getDateFrom*` / `getIntervalFrom*` 等 64 个函数，§6–§9。
+
+本块的其余函数（NOW、DATE_FORMAT、STR_TO_DATE、TIMESTAMPDIFF 等）是后续部分，仍是 `blocked-by:D08.7`。
 
 收敛检查（EXTRACT 部分）：`scripts/converge.py --block D08.7 --part <VS-Join functions.tsv 中 EXTRACT 的 13 行（builtin_time.go 与 builtin_time_vec.go 的 VSJ-10 行里名字含 Extract 的）> --item VSJ-10c`，matched 13/13，0 missing，0 extra，0 duplicated（文件：`crates/expression/src/builtin_time.rs`）。govec `cast` 领域新增 `extractbuild`（3,000 条）与 `mathclone` 的来源 `extractclone`（300 条）以及定向的 `extractyear0`（60 条），追加在原有记录之后。
+
+收敛检查（两部分合计）：`python3 scripts/converge.py --block D08.7 --part specs/VS-Join/functions.tsv --item VSJ-10 --func-blocks ../tidb-rs-tracker/data/func_blocks.tsv crates/expression/src/builtin_time.rs`：VSJ-10 中 D08.7 的 77 个 Go 函数（EXTRACT 13 个 + DATE_ADD / DATE_SUB 64 个，`builtin_time.go` 与 `builtin_time_vec.go`），matched 77/77，missing 0，extra 0，duplicated 0；L1 61 个、L2 16 个。govec `cast` 领域再追加 `dateaddbuild`（来源 `dateadd` 5,000 条、`dateaddedge` 80 条）与 `mathclone` 的来源 `dateaddclone`（300 条）。
 
 ## 1. 范围
 
@@ -67,9 +74,79 @@ Go 的 `scalarExprSupportedByTiKV`（`infer_pushdown.go:160`）不含 `ast.Extra
 - 规划器的向量回放：以前在 `extract` 处返回 `blocked-by:D08.7` 的记录现在能构建并与 Go 比对：`govec_rewrite` 中 D08.7 的边界记录 20 → 18（0 differ），`govec_selectbuild`、`govec_findbest`、`govec_optdriver` 的 2 条仍停在其他时间函数，不变。
 - `copr_eval_oracle`：EXTRACT 不能下推到 TiKV，不在覆盖的签名中，无变化。
 
+## 6. 第二部分范围：DATE_ADD / DATE_SUB
+
+| Go | Rust |
+|---|---|
+| `addSubDateFunctionClass` 与 `getFunction`（`builtin_time.go:3566-3961`） | `builtin_time.rs`：`AddSubDateFunctionClass { base, sub }`，`ADDDATE_CLASS`、`DATE_ADD_CLASS`、`SUBDATE_CLASS`、`DATE_SUB_CLASS`（3 个参数），在 `builtin_registry.rs` 中注册为 `adddate`、`date_add`、`subdate`、`date_sub` |
+| `baseDateArithmetical` 与 `newDateArithmeticalUtil`（`:2752-2762`） | 无状态的 `BaseDateArithmetical`；Go 的正则 `^[+-]?[\d]+` 写成固定的匹配函数 `interval_regexp_find_string`（L2，`go-std` 标注） |
+| `baseDateArithmetical` 的逐行方法 `getDateFrom*`、`getIntervalFrom*`、`intervalReformatString`、`intervalDecimalToString`、`add`、`addDate`、`sub`、`opDuration`、`addDuration`、`subDuration`（`:2763-3078`） | `impl BaseDateArithmetical` 的同名方法（L1） |
+| 向量方法 `vecGetDateFrom*`、`vecGetIntervalFrom*`（`:3079-3465`） | 同名方法（L1），按 Go 的方式在自己的缓冲列上求参数 |
+| 函数变量 `addTime`、`subTime`、`addDuration`、`subDuration`、`setAdd`、`setSub`、`getDateFrom*`、`vecGetDateFrom*`、`getIntervalFrom*`、`vecGetIntervalFrom*`（`:3466-3565`） | 同名自由函数（L1）；签名中的函数指针字段写成枚举 `DateArithGetDate`、`DateArithGetInterval` 与 `sub` 标志，存在 `SigExtra::DateArith(DateArithFns)` 中，`clone_from_base` 随签名复制（D08.1 spec §3.5 (a) 的字段读取，`glue` 标注） |
+| 3 个签名类型的 `evalString` / `evalTime` / `evalDuration`、`Clone`、`vectorized`（`:3963-4125`） | 4 个 `#[eval_fn]` 函数体：`add_sub_date_as_string`（String）、`add_sub_date_datetime_any`（Time）、`add_sub_date_duration_any_as_datetime`（Time）、`add_sub_date_duration_any`（Duration） |
+| 向量版 `vecEvalString` / `vecEvalTime` / `vecEvalDuration`（`builtin_time_vec.go:2786-2999`） | `ArgsFallback::OwnArgs` 的向量函数（Go 的向量版自己求参数，求值顺序与逐行版不同，见 §7.3），`vectorized` 为 true |
+
+`builtinAddSubDateDurationAnySig` 在 Go 中是一个类型、两种结果：`getFunction` 按单位把结果设为 TIME（`evalDuration` / `vecEvalDuration`）或 DATETIME（`evalTime` / `vecEvalTime`）。Rust 的一个 `SigDesc` 只有一种求值类型，所以写成两个 `SigDesc`，名字都是 `builtinAddSubDateDurationAnySig`（第二个的 Rust 名是 `builtinAddSubDateDurationAnyAsDatetimeSig`）。
+
+## 7. 第二部分设计
+
+### 7.1 选签名（`getFunction`）
+
+照 Go 移植（L1，`builtin_time.go:3573`）：
+
+- 日期参数的求值类型：TIMESTAMP 读成 DATETIME，JSON 读成字符串，其余（含 INT / REAL / DECIMAL）保持原样；间隔参数：JSON 读成字符串，不是字符串 / DECIMAL / REAL 的都读成整数。
+- 单位在空行上求值一次（与 EXTRACT 相同，SQL 中总是改写器生成的 VARCHAR 常量）。`IsClockUnit` / `IsDateUnit` / `IsMicrosecondUnit` 不分大小写；但 `unit == "SECOND"` 与 `unit != "DAY_MICROSECOND"` 两处比较区分大小写，照 Go 保留（小写的 `second` 不按 SECOND 取间隔的 fsp）。
+- 结果类型：日期参数的类型是 DATE 时，非时钟单位得 DATE，时钟单位得 DATETIME；日期是 DURATION 时，日期单位（`DAY_MICROSECOND` 除外）得 DATETIME，否则得 TIME；日期是 DATETIME 时得 DATETIME；其余（字符串、整数、实数、DECIMAL）得 `VARCHAR`，flen 29（`MaxDatetimeFullWidth`），decimal 0。
+- 结果 fsp：微秒单位为 6；否则为 `min(6, max(日期的 decimal, 间隔 fsp))`，间隔 fsp 只在单位是 `SECOND` 时不为 0（字符串、实数间隔为 6，其余取间隔类型的 decimal）。fsp 从包了 CAST 之后的参数类型读：`newBaseBuiltinFuncWithTp` 原地替换 `args[i]`（`builtin.go:190`），之后 Go 读的 `args` 已是包了 CAST 的参数；Rust 读 `bf.args`，结果相同。
+- 28 种（日期求值类型 × 间隔求值类型 × 结果类型）组合各对应一个签名与 add / sub 两个 pb code，由 `setPbCodeOp`（`setAdd` / `setSub`）按实例设置；所有 `SigDesc` 的 `pb_code` 都是 0，pb code 只在实例上。
+- 日期参数是 VECTOR（求值类型 `ETVectorFloat32`）时没有匹配的 `case`，Go 的 `sig` 为 nil，随后 `sig.setPbCode` 解引用 nil 而 panic；Rust 同样 `panic!`（§8 第 3 条）。
+
+### 7.2 逐行版
+
+4 个函数体照 Go 移植（L1），参数顺序与 Go 相同：先求单位，再求日期，再求间隔，任何一个为 NULL 就返回 NULL：
+
+- `builtinAddSubDateAsStringSig.evalString`：日期 `InvalidZero`（月或日为零）时返回 NULL，并把 `Incorrect datetime value` 交给 `handleInvalidTimeError`（warning 或错误）；结果的微秒为 0 时 fsp 设为 0，否则为 6，结果是日期或日期时间的字符串（纯日期格式的字符串配日期单位仍得日期）。
+- `builtinAddSubDateDatetimeAnySig.evalTime`：日期取 DATETIME，`timeOp` 后返回。
+- `builtinAddSubDateDurationAnySig.evalDuration` / `evalTime`：日期取 TIME；结果是 DATETIME 时，先 `Duration.ConvertToTime`（取当天日期，读挂钟，§8 第 2 条；出错时返回 NULL 与该错误）再 `timeOp`。
+- `addDate`：`AddDate` 的年、月、日、纳秒分量先取反（DATE_SUB），Go 的一元负号对 `MinInt64` 回绕，Rust 用 `wrapping_neg`；结果越界（`datetimeIsOverflow`）报 `ErrDatetimeFunctionOverflow`，经 `handleInvalidTimeError` 变成 warning 与 NULL 或错误。
+- 间隔：字符串经 `intervalReformatString`（单位为单值时用正则取开头的整数；非法时按 `ErrTruncatedWrongVal`（`DECIMAL`）报 warning 或错误）；DECIMAL 按单位四舍五入或补小数位；整数、实数直接格式化。
+
+### 7.3 向量版
+
+Go 的向量版与逐行版的求值顺序不同，照 Go 移植：
+
+- 单位只在空行上求一次（`b.args[2].EvalString(ctx, chunk.Row{})`）；`builtinAddSubDateAsStringSig.vecEvalString` 中单位为 NULL 时，Go 先 `result.ReserveString(n)` 再 `result.SetNulls(0, n, true)`，对 n > 0 的结果列 panic（字符串列没有固定长度的 NULL 位图可设）；Rust 同样 panic（govec 的向量 panic 记录两边一致）。
+- 先求间隔列，再求日期列（逐行版是先日期后间隔），所以两个参数都出错时报的是间隔的错误；
+- `builtinAddSubDateDurationAnySig.vecEvalTime`：`ConvertToTime` 出错时把该行设为 NULL，但仍调用 `timeOp`（Go 没有 `continue`），照 Go 保留；
+- `vecGetIntervalFromDecimal` 在单值单位下逐行重新求 `args[1]`（`b.args[1].EvalDecimal(ctx, input.GetRow(i))`），照 Go 保留；
+- `vecGetIntervalFromString` 把缓冲列的字节直接当作字符串传给 `intervalReformatString`（Go 的 `buf.GetString(i)` 不复制），见 §8 第 1 条。
+
+### 7.4 下推
+
+`scalarExprSupportedByTiKV`（`infer_pushdown.go:208`）含 `DateAdd`、`AddDate`、`DateSub`、`SubDate`，所有签名都能下推到 TiKV；`scalarExprSupportedByFlash`（`:356-364`）只认 `AddDateDatetimeInt`、`AddDateStringInt`、`AddDateStringReal` 与对应的 SubDate（tidb-expr-pushdown 已照 Go 移植，行为不变）。`getSignatureByPB`（D08.3，`distsql_builtin.go:909-973`）的 56 个 `AddDate*` / `SubDate*` pb code 调用 `addSubDateFunctionClass{ast.AddDate / ast.SubDate, ...}.getFunction(ctx, args)` 再 `setPbCode`：`distsql_builtin.rs` 中 `Ctor::AddSubDate { sub }` 在查 `SigDesc` 之前调用 `ADDDATE_CLASS` / `SUBDATE_CLASS` 的 `get_function`，然后 `set_pb_code`，不再是边界桩；重跑 `tools/expr-gen/gen_pb_sigs.py` 后 pb 边界桩从 299 个减为 243 个。
+
+## 8. 第二部分已知差异与边界
+
+1. **向量版的 `Truncated incorrect DECIMAL value` warning 读到池化缓冲区的字节**（Go 的内存别名，`builtin_time.go:2875-2905` `intervalReformatString` 与 `:3277-3303` `vecGetIntervalFromString`）：Go 的向量版从对象池取缓冲列，把列中的字节当作 Go 字符串（不复制）传下去，warning 的参数在 `SHOW WARNINGS` 时才格式化，那时缓冲列已经还回池中并被后面的求值覆盖，所以 Go 显示的串可能是别的行或别的表达式的字节。Rust 显示的是当行的间隔串。与 DOUBLE 的池化 warning（裁定 R7，#97，映射规则 M-POOL）是同一类；govec 两边都把向量路径中这条 warning 的参数记为 `'<pooled>'`，逐行路径照常比对。已按 CLAUDE.md 规则 6 写入 `docs/testing/rulings.toml`（裁定 R57，`approver = "pending-owner"`），并在 upstream-pitfall issue #800 中给出 v8.5.8 的复现方法，等负责人批准。
+2. **TIME 日期配日期单位读挂钟**（`builtin_time.go:4075-4098`，`Duration.ConvertToTime` 取当天日期）：结果随运行的日期变化。govec 把这类表达式（DURATION 日期、DATETIME 结果）非 NULL 的逐行与向量结果都记为 `<clock>`（NULL、错误与 warning 照常比对），生成器不用 TIME 常量（构建时折叠会取生成当天的日期），间隔避开在今天附近某天才溢出的值。会话级测试也不用这个组合。
+3. **VECTOR 日期 panic**（§7.1）：Go 的 nil 签名在 `setPbCode` 时 panic，Rust 照样 panic，不改成错误。SQL 中 `DATE_ADD(vec_col, ...)` 会使 Go TiDB 的这条语句 panic（被会话恢复为错误），Rust 相同。
+4. **`builtinAddSubDateDurationAnySig` 的另一种求值方法不可达**：结果是 TIME 的实例上 Go 的 `evalTime`、结果是 DATETIME 的实例上 Go 的 `evalDuration` 只有类型不符的调用者才会走到，v8.5.8 中没有这样的调用者；Rust 的两个 `SigDesc` 各只有一种求值类型（§6），没有行为差异。
+
+## 9. 第二部分测试
+
+- govec `cast` 领域（tracker `govec/domains/cast_zdateadd.go`，追加在 EXTRACT 的记录之后，原有记录不变）：
+  - `dateaddbuild`（来源 `dateadd`，5,000 条）：名字是四个之一；单位是改写器形式的 VARCHAR 常量（全部单位，小写或首字母大写，无效单位，NULL 常量，整数常量）；日期是各种比较类型的列、日期 / 日期时间 / 时间字符串列（合法、非法、零日期）、像日期时间的整数 / DOUBLE / DECIMAL 列、DATE / DATETIME / TIMESTAMP / TIME 列、JSON 列、列到时间类型的 CAST、常量；间隔是有 / 无符号整数、DOUBLE、DECIMAL、VARCHAR（单值与复合格式，合法与非法）、JSON、DATETIME / TIME 列，或这些类型的常量，或 NULL；SQL 模式含 `NO_ZERO_DATE` 与严格模式、截断错误级别；构建方式 `NewFunctionBase` / `NewFunction` / `NewFunctionTryFold`，求值时关闭与打开向量化各一次。
+  - `dateaddbuild`（来源 `dateaddedge`，80 条）：定向记录，4 个名字 × 20 个单位，日期为 DATETIME(6) 列的边界值（0 年、1 年、9999-12-31 23:59:59.999999、月末、闰日、1000 年），间隔为 VARCHAR 列（溢出、0 年结果、负的复合间隔、不能解析的串）。
+  - `mathclone`（来源 `dateaddclone`，300 条）：克隆后交替求值原表达式和克隆（不用 TIME 日期：挂钟；只用数值间隔：池化 warning）。
+  - 回放：`crates/expression/tests/govec_cast.rs`（`cast_math` 把 `dateaddbuild` 交给 `cast_arith::arbuild`，并传入 §8 第 1、2 条的两个屏蔽规则）。本地生成的 amd64 向量（只用于本地验证，不提交）全部回放通过：5,380 条 DATE_ADD 记录，其中 57 条向量 panic 两边一致，142 条按 `<clock>` 屏蔽，235 条屏蔽了池化 warning 参数。正式向量由 tracker CI 生成后提交，在那之前 tracker 的 `TestDomains/cast` 报 stale。
+- 会话级测试 `date_add_runs_on_new_stack_with_exact_rows_and_column_metadata`：选择列表中走到 3 个签名类型的 DATE_ADD / DATE_SUB / ADDDATE / SUBDATE（字符串与整数日期得 VARCHAR(29)；DATETIME 日期得 DATETIME，`INTERVAL id + 0.5 SECOND` 得 DATETIME(1)；DATE 日期配月单位得 DATE；TIME 日期配分钟单位得 TIME），逐行比对结果与列元数据（类型、长度、decimal、flag、charset），NULL 日期得 NULL，无效日期串得 NULL 与每行一条 `Incorrect datetime value: '2020-13-1'` warning（`checkMonthDay` 用 `%d-%d-%d` 写日期）。
+- `distsql_builtin::gen_tests`：pb 边界桩 243 个。
+- 规划器的向量回放：以前停在 DATE_ADD / DATE_SUB 的记录现在能构建并与 Go 比对：`govec_rewrite` 中 D08.7 的边界记录 18 → 14；`govec_selectbuild`、`govec_findbest`、`govec_optdriver` 中窗口 `RANGE INTERVAL` 边界的 2 条记录不再停在 D08.7，前两者分别多出 2 条精确比对的 `R29` 记录（2,547 → 2,549）与 2 条停在窗口的 `ExhaustPhysicalPlans`（D10.3，52 → 54）。规划器单元测试 `window_range_compound_decimal_interval_uses_decimal_date_func` 的完整构建现在成功。
+- `copr_eval_oracle`：时间函数不在覆盖的函数族中（`COVERED_FAMILIES`），78 个可下推的时间签名都未覆盖，无新的不一致，`rulings_pushdown.tsv` 不变。
+
 ## 所用 ID
 
-- D01.3：时间类型（`pkg/types/time.go`）；D08.1：表达式框架；D08.3：表达式下推（pb）；D08.5：算术与数学函数；D08.7：时间函数；D08.8：CAST 函数。
-- N13：共享元数据只读的基础设计；M-EVAL：内置函数一份函数体、两种驱动的映射规则。
+- D01.3：时间类型（`pkg/types/time.go`）；D08.1：表达式框架；D08.3：表达式下推（pb）；D08.5：算术与数学函数；D08.7：时间函数；D08.8：CAST 函数；D10.3：物理计划枚举（`ExhaustPhysicalPlans`）。
+- N13：共享元数据只读的基础设计；M-EVAL：内置函数一份函数体、两种驱动的映射规则；M-ERRVAL：Go 的（值，错误）返回写成 `Result` 的映射规则；M-POOL：池化缓冲区别名的映射规则；R7：DOUBLE 池化 warning 的裁定；R57：本部分 DECIMAL 池化 warning 的裁定（待批准）；R29：规划器向量的精确比对记录。
 - VS-Join：连接垂直切片；VSJ-10：其表达式函数工作项；VSJ-10c：本工作项（EXTRACT 与 DATE_ADD / DATE_SUB，#714）。
 - L1 / L2：逐行移植 / 改写移植（来源标注等级）；upstream-pitfall：Go 本身问题的 issue 标签。

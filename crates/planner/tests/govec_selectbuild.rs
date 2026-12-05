@@ -74,8 +74,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // Comment-style optimizer hints (`/*+ ... */`): the Rust parser does not parse the hint
     // grammar, so the hint skeleton stops at a non-empty hint list.
     ("D02.2", 2),
-    // Time functions not ported yet (DATE_ADD / DATE_SUB for window RANGE INTERVAL bounds).
-    ("D08.7", 2),
     // Built-in function families not ported yet (ANY_VALUE, user variables, ...).
     ("D08.9", 6),
     // Virtual generated columns.
@@ -1633,8 +1631,9 @@ fn run_joinop(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
 /// the 2 records of `@@` system variable reads unblocked by `rewrite_system_variable` (#541),
 /// and the 165 join statements that build (join plan building part A, D09.3): one exact `R29`
 /// entry per base table of the join, and the 57 statements with `IN` that build since the IN
-/// function class (D08.9) is ported.
-const EXPECTED_R29_NORMALIZED: usize = 2547;
+/// function class (D08.9) is ported, and the 2 window statements with a RANGE INTERVAL bound
+/// that build since DATE_ADD / DATE_SUB (the time functions, D08.7) are ported.
+const EXPECTED_R29_NORMALIZED: usize = 2549;
 
 fn select_list_has_group_by(list: &tidb_parser::ast::SetOprSelectList) -> bool {
     list.selects.iter().any(|s| match s {
