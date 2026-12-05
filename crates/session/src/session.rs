@@ -1476,8 +1476,8 @@ impl SessionCore {
             sync_exec_details: Some(Arc::clone(&sc.sync_exec_details)),
             in_restricted_sql: sc.in_restricted_sql,
             affected_rows: sc.affected_rows(),
-            table_ids: sc.table_ids.clone(),
-            index_names: sc.index_names.clone(),
+            table_ids: sc.table_ids(),
+            index_names: sc.index_names(),
             stats_info,
             oom_alarm_variables_info,
         };

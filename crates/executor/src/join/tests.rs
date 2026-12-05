@@ -17,7 +17,7 @@ use tidb_expression::scalar_function::{ast_func as ast, new_function};
 use tidb_expression::schema::new_schema;
 use tidb_expression::{Column, Constant, Expr, ExprRef, Schema};
 use tidb_memory::action::PanicOnExceed;
-use tidb_memory::tracker::new_tracker;
+use tidb_memory::tracker::{Tracker, new_tracker};
 use tidb_parser::types::FieldType;
 use tidb_planner::logicalop::logical_join::JoinType;
 use tidb_types::datum::{Datum, new_int_datum};
@@ -31,6 +31,9 @@ use super::hash_table_v1::{HashContext, new_hash_row_container};
 use super::joiner::{JoinerCtx, new_joiner};
 use crate::adapter::tests::MockSession;
 use crate::exec::ExecCtx;
+use crate::final_detach::testutil::{
+    DropWatch, Gate, OpenOnDrop, is_attached, wait_last_owner_gone,
+};
 use crate::glue::SessionContext;
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2,
@@ -44,6 +47,8 @@ struct BatchSource {
     ptr: usize,
     err_at: Option<usize>,
     flags: Flags,
+    /// The `Next` call (counted from 1) that blocks at the gate.
+    gate: Option<(usize, Arc<Gate>)>,
 }
 
 #[derive(Clone, Default)]
@@ -51,10 +56,13 @@ struct Flags {
     opened: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
+    /// What the source sees of the join's tracker when it is dropped.
+    drop_watch: Arc<DropWatch>,
 }
 
 impl Drop for BatchSource {
     fn drop(&mut self) {
+        self.flags.drop_watch.record();
         self.flags.dropped.store(true, Ordering::SeqCst);
     }
 }
@@ -73,6 +81,13 @@ impl Executor for BatchSource {
         Ok(())
     }
     async fn next(&mut self, _ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        if let Some((at, gate)) = &self.gate
+            && *at == self.ptr + 1
+        {
+            gate.pass();
+            // One suspension: an aborted caller is dropped here, with the source inside it.
+            tokio::task::yield_now().await;
+        }
         req.reset();
         if self.err_at == Some(self.ptr) {
             return Err(Error::plain("mock child error"));
@@ -596,6 +611,7 @@ fn source(
         ptr: 0,
         err_at,
         flags: Flags::default(),
+        gate: None,
     }
 }
 
@@ -605,8 +621,26 @@ fn build_exec(
     left_err: Option<usize>,
     right_err: Option<usize>,
 ) -> Built {
-    let l = source(sctx, case.left.clone(), left_err, 1);
-    let r = source(sctx, case.right.clone(), right_err, 2);
+    build_exec_gated(sctx, case, left_err, right_err, None)
+}
+
+/// [`build_exec`] with a gate at the `n`-th `Next` (counted from 1) of child `idx`.
+fn build_exec_gated(
+    sctx: &MockSession,
+    case: Case,
+    left_err: Option<usize>,
+    right_err: Option<usize>,
+    gate: Option<(usize, usize, Arc<Gate>)>,
+) -> Built {
+    let mut l = source(sctx, case.left.clone(), left_err, 1);
+    let mut r = source(sctx, case.right.clone(), right_err, 2);
+    if let Some((idx, at, gate)) = gate {
+        if idx == 0 {
+            l.gate = Some((at, gate));
+        } else {
+            r.gate = Some((at, gate));
+        }
+    }
     let (lf, rf) = (l.flags.clone(), r.flags.clone());
     let base = new_base_executor(
         sctx.get_session_vars(),
@@ -860,6 +894,431 @@ async fn shell_drop_without_close_aborts_the_tasks() {
     assert!(left.dropped.load(Ordering::SeqCst));
     assert!(right.dropped.load(Ordering::SeqCst));
     assert!(!left.closed.load(Ordering::SeqCst));
+}
+
+// ---------------------------------------------------------------------------------------
+// The final zero-and-detach of the trackers (the executor and its tasks hold shares).
+// ---------------------------------------------------------------------------------------
+
+/// A session whose statement has a disk tracker too.
+fn session_with_disk_tracker() -> MockSession {
+    let mut sctx = session();
+    sctx.vars.stmt_ctx_mut().disk_tracker = Some(new_tracker(-1, -1));
+    sctx
+}
+
+/// The join's memory and disk trackers (made by `Open`).
+fn join_trackers(e: &HashJoinV1Exec) -> (Arc<Tracker>, Arc<Tracker>) {
+    (
+        Arc::clone(e.mem_tracker_for_test().expect("an opened join")),
+        Arc::clone(e.disk_tracker_for_test().expect("an opened join")),
+    )
+}
+
+/// The final zero-and-detach has run: nothing is left on the statement's trackers or the
+/// join's, and the join's trackers are no longer children of the statement's.
+fn assert_zeroed_and_detached(sctx: &MockSession, mem: &Arc<Tracker>, disk: &Arc<Tracker>) {
+    let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+    let stmt_disk = sctx.vars.stmt_ctx().disk_tracker.clone().unwrap();
+    assert_eq!(
+        stmt_mem.bytes_consumed(),
+        0,
+        "bytes left on the statement tracker"
+    );
+    assert_eq!(
+        stmt_disk.bytes_consumed(),
+        0,
+        "bytes left on the statement disk tracker"
+    );
+    assert_eq!(mem.bytes_consumed(), 0, "bytes left on the join tracker");
+    assert_eq!(
+        disk.bytes_consumed(),
+        0,
+        "bytes left on the join disk tracker"
+    );
+    assert!(
+        !is_attached(&stmt_mem, mem),
+        "the join tracker is still attached"
+    );
+    assert!(
+        !is_attached(&stmt_disk, disk),
+        "the join disk tracker is still attached"
+    );
+}
+
+/// Polls `fut` until either it completes (`Some(out)`) or it has suspended `max_polls` times,
+/// dropping it in place at that exact `.await` boundary.
+async fn poll_until_suspension<F: std::future::Future + Unpin>(
+    mut fut: F,
+    max_polls: usize,
+) -> Option<F::Output> {
+    let mut suspensions = 0usize;
+    std::future::poll_fn(|cx| match std::pin::Pin::new(&mut fut).poll(cx) {
+        std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+        std::task::Poll::Pending => {
+            suspensions += 1;
+            if suspensions >= max_polls {
+                std::task::Poll::Ready(None)
+            } else {
+                std::task::Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
+/// Drop-at-every-`.await` safety net for `HashJoinV1Exec`: dropping the join at any
+/// suspension point aborts its tasks, drops the children they own, zeroes and detaches the
+/// trackers once the last of the executor and its tasks is gone, and preserves an in-flight
+/// `SqlKiller` signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_drop_at_every_await_zeroes_memory_and_preserves_killer() {
+    let mut completed = false;
+    for max_polls in 1..=1024 {
+        let sctx = session_with_disk_tracker();
+        let ctx = exec_ctx(&sctx);
+        let killer = sctx.sql_killer();
+        let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None);
+        let (left, right) = (b.left.clone(), b.right.clone());
+        let mut e = b.e;
+        let gone = e.last_owner_gone();
+        let trackers = Arc::new(parking_lot::Mutex::new(None));
+        let trackers_ref = Arc::clone(&trackers);
+        let killer_ref = Arc::clone(&killer);
+        let fut = Box::pin(async move {
+            e.open(&ctx).await?;
+            *trackers_ref.lock() = Some(join_trackers(&e));
+            let mut chk = exec::new_first_chunk(&e);
+            let mut rows = 0usize;
+            loop {
+                if rows > 0 {
+                    killer_ref.send_kill_signal(tidb_memory::sqlkiller::QueryInterrupted);
+                }
+                e.next(&ctx, &mut chk).await?;
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                rows += chk.num_rows();
+            }
+            e.close().await
+        });
+
+        let finished = poll_until_suspension(fut, max_polls).await;
+        // The executor is gone; wait until the last of its tasks is too (its future dropped)
+        // and the final zero-and-detach has run.
+        wait_last_owner_gone(gone).await;
+        assert!(
+            left.dropped.load(Ordering::SeqCst) && right.dropped.load(Ordering::SeqCst),
+            "a child leaked at max_polls={max_polls}"
+        );
+        let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+        assert_eq!(
+            stmt_mem.bytes_consumed(),
+            0,
+            "join memory leaked at max_polls={max_polls}"
+        );
+        if let Some((mem, disk)) = trackers.lock().take() {
+            assert_zeroed_and_detached(&sctx, &mem, &disk);
+        }
+        if killer.get_kill_signal() != 0 {
+            assert_eq!(
+                killer.get_kill_signal(),
+                tidb_memory::sqlkiller::QueryInterrupted
+            );
+        }
+        if let Some(res) = finished {
+            assert!(
+                res.is_ok()
+                    || tidb_base::dbterror::exeerrors::ErrQueryInterrupted
+                        .equal(res.as_ref().unwrap_err()),
+                "{res:?}"
+            );
+            completed = true;
+            break;
+        }
+    }
+    assert!(
+        completed,
+        "expected the hash join future to finish within 1024 suspensions"
+    );
+}
+
+/// A cancelled statement while the build side fetcher is in the middle of a poll on another
+/// thread (it is inside the build child's `Next`, which `abort()` cannot stop): the trackers
+/// stay attached until that task's future is dropped. The build child, dropped with that
+/// task's future, still sees the tracker attached: the task's share goes after its future.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_dropped_while_a_task_is_inside_a_poll_detaches_after_it() {
+    let sctx = session_with_disk_tracker();
+    let ctx = exec_ctx(&sctx);
+    let gate = Arc::new(Gate::default());
+    let case = big_case(JoinType::InnerJoin, 4);
+    let build_child = case.build_side_child;
+    let b = build_exec_gated(
+        &sctx,
+        case,
+        None,
+        None,
+        Some((build_child, 1, Arc::clone(&gate))),
+    );
+    let (left, right) = (b.left.clone(), b.right.clone());
+    let build_flags = if build_child == 0 {
+        left.clone()
+    } else {
+        right.clone()
+    };
+    let mut e = b.e;
+    let gone = e.last_owner_gone();
+    e.open(&ctx).await.unwrap();
+    let (mem, disk) = join_trackers(&e);
+    let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+    build_flags.drop_watch.watch(&stmt_mem, &mem);
+    let _open_gate = OpenOnDrop(Arc::clone(&gate));
+    // `Next` starts the tasks and waits for a result; the build side fetcher blocks in the
+    // build child's first `Next`. The statement is cancelled there: its future, with the
+    // executor, is dropped.
+    let stmt = tokio::spawn(async move {
+        let mut chk = exec::new_first_chunk(&e);
+        let _ = e.next(&ctx, &mut chk).await;
+        e
+    });
+    gate.wait_entered().await;
+    stmt.abort();
+    let Err(err) = stmt.await else {
+        panic!("the statement ended by itself");
+    };
+    assert!(err.is_cancelled());
+    assert!(
+        is_attached(&stmt_mem, &mem),
+        "detached while the build side fetcher is inside a poll"
+    );
+    // Let the runtime drop the other aborted tasks (idle at an `.await`) first, so that the
+    // build side fetcher most likely holds the last share: this only sharpens the check of
+    // its drop order below; every assertion holds whatever the order.
+    let probe_flags = if build_child == 0 { &right } else { &left };
+    for _ in 0..1000 {
+        if probe_flags.dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    gate.open();
+    wait_last_owner_gone(gone).await;
+    assert!(left.dropped.load(Ordering::SeqCst));
+    assert!(right.dropped.load(Ordering::SeqCst));
+    assert!(!left.closed.load(Ordering::SeqCst));
+    assert_eq!(
+        build_flags.drop_watch.attached_at_drop(),
+        Some(true),
+        "the build side fetcher's share went before its future"
+    );
+    assert_zeroed_and_detached(&sctx, &mem, &disk);
+}
+
+/// Dropped after `Open`, before any task starts: the children go with the executor's other
+/// fields, before the executor's share (its last field), so they still see the tracker
+/// attached; then the guard zeroes and detaches the trackers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_dropped_before_its_tasks_start_detaches_after_its_fields() {
+    let sctx = session_with_disk_tracker();
+    let ctx = exec_ctx(&sctx);
+    let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, None);
+    let left = b.left.clone();
+    let mut e = b.e;
+    let gone = e.last_owner_gone();
+    e.open(&ctx).await.unwrap();
+    let (mem, disk) = join_trackers(&e);
+    mem.consume(100).unwrap();
+    disk.consume(200).unwrap();
+    let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+    left.drop_watch.watch(&stmt_mem, &mem);
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert!(left.dropped.load(Ordering::SeqCst));
+    assert_eq!(
+        left.drop_watch.attached_at_drop(),
+        Some(true),
+        "the executor's share went before its children"
+    );
+    assert_zeroed_and_detached(&sctx, &mem, &disk);
+}
+
+/// A statement that returns early, without `Close`, while the tasks run: after an error of
+/// either child (returned with `?`), and after the first chunk. The guard runs once the last
+/// task is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_dropped_on_an_error_or_early_return_detaches_after_its_last_task() {
+    for (left_err, right_err) in [(None, Some(3)), (Some(3), None), (None, None)] {
+        let sctx = session_with_disk_tracker();
+        let ctx = exec_ctx(&sctx);
+        let b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), left_err, right_err);
+        let (left, right) = (b.left.clone(), b.right.clone());
+        let mut e = b.e;
+        let gone = e.last_owner_gone();
+        e.open(&ctx).await.unwrap();
+        let (mem, disk) = join_trackers(&e);
+        // The statement's future: it returns on the first error or after the first chunk,
+        // dropping the executor without `Close`.
+        let res: Result<usize, Error> = async move {
+            let mut chk = exec::new_first_chunk(&e);
+            loop {
+                e.next(&ctx, &mut chk).await?;
+                if chk.num_rows() > 0 || left_err.is_none() && right_err.is_none() {
+                    return Ok(chk.num_rows());
+                }
+            }
+        }
+        .await;
+        match (left_err, right_err) {
+            (None, None) => assert!(res.unwrap() > 0),
+            _ => assert_eq!(res.unwrap_err().to_string(), "mock child error"),
+        }
+        wait_last_owner_gone(gone).await;
+        assert!(left.dropped.load(Ordering::SeqCst));
+        assert!(right.dropped.load(Ordering::SeqCst));
+        assert_zeroed_and_detached(&sctx, &mem, &disk);
+    }
+}
+
+/// `Close` joins the tasks and releases the row container, but does not detach the trackers
+/// (as in Go); the executor is then the last owner, and its drop runs the zero-and-detach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_close_then_drop_runs_the_final_detach() {
+    for right_err in [None, Some(3)] {
+        let sctx = session_with_disk_tracker();
+        let ctx = exec_ctx(&sctx);
+        let mut b = build_exec(&sctx, big_case(JoinType::InnerJoin, 4), None, right_err);
+        let gone = b.e.last_owner_gone();
+        b.e.open(&ctx).await.unwrap();
+        let (mem, disk) = join_trackers(&b.e);
+        let (_, err) = run(&ctx, &mut b.e).await;
+        assert_eq!(err.is_some(), right_err.is_some());
+        b.e.close().await.unwrap();
+        assert_eq!(b.e.pending_tasks_for_test(), 0);
+        let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+        assert_eq!(stmt_mem.bytes_consumed(), 0);
+        assert!(is_attached(&stmt_mem, &mem), "Close detached the tracker");
+        drop(b.e);
+        wait_last_owner_gone(gone).await;
+        assert_zeroed_and_detached(&sctx, &mem, &disk);
+    }
+}
+
+/// Starts the join's tasks: polls its first `Next` until it first waits (or returns), then
+/// drops that call. The tasks run on; the executor is free again.
+async fn start_tasks(ctx: &ExecCtx, e: &mut HashJoinV1Exec) {
+    let mut chk = exec::new_first_chunk(e);
+    let _ = poll_until_suspension(Box::pin(e.next(ctx, &mut chk)), 1).await;
+}
+
+/// Waits until `value()` equals `expected`, polling it; panics with `what` and the last
+/// value otherwise.
+async fn wait_until(what: &str, mut value: impl FnMut() -> usize, expected: usize) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let got = value();
+        if got == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: {got}, expected {expected}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// Every task holds a share of the guard of the final zero-and-detach while it lives (and,
+/// once it has ended, in its value until an owner takes it back); the build task and the
+/// waiter, which spawn tasks of their own, hold one more for those. With every task parked
+/// (the build side fetcher blocks in the build child's first `Next`, so nothing can end),
+/// the shares are counted exactly: a task kind that did not take its share is caught.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_every_task_holds_a_share_of_the_final_detach() {
+    const WORKERS: usize = 4;
+    let sctx = session_with_disk_tracker();
+    let ctx = exec_ctx(&sctx);
+    let gate = Arc::new(Gate::default());
+    let case = big_case(JoinType::InnerJoin, WORKERS);
+    let build_child = case.build_side_child;
+    let b = build_exec_gated(
+        &sctx,
+        case,
+        None,
+        None,
+        Some((build_child, 1, Arc::clone(&gate))),
+    );
+    let mut e = b.e;
+    let gone = e.last_owner_gone();
+    e.open(&ctx).await.unwrap();
+    let (mem, disk) = join_trackers(&e);
+    assert_eq!(e.final_detach_shares_for_test(), 1, "shares before `Next`");
+    let _open_gate = OpenOnDrop(Arc::clone(&gate));
+    start_tasks(&ctx, &mut e).await;
+    gate.wait_entered().await;
+    let executor = 1;
+    let build = 2; // the build task, and its share for the build side fetcher
+    let build_side_fetcher = 1;
+    let probe_side_fetcher = 1;
+    let probe_workers = WORKERS;
+    let waiter = 2; // the waiter, and its share for the scans of the unmatched rows
+    assert_eq!(
+        e.final_detach_shares_for_test(),
+        executor + build + build_side_fetcher + probe_side_fetcher + probe_workers + waiter,
+        "a task kind does not hold its share"
+    );
+    gate.open();
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert_zeroed_and_detached(&sctx, &mem, &disk);
+}
+
+/// The scans of the unmatched build rows (`UseOuterToBuild`) hold a share each. The probe
+/// side is empty, so every build row is unmatched and each scan has more rows than its one
+/// join chunk holds: the scans park, waiting for their chunk to come back from `Next`, which
+/// the test no longer calls. The probe workers have been taken back by the waiter, and the
+/// build task and the probe side fetcher have ended (their values, not taken back before
+/// `Close`, keep one share each).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_every_unmatched_rows_scan_holds_a_share_of_the_final_detach() {
+    const WORKERS: usize = 3;
+    let sctx = session_with_disk_tracker();
+    let ctx = exec_ctx(&sctx);
+    let build: Vec<(Option<i64>, i64)> = (0..12_000).map(|i| (Some(i), i)).collect();
+    let mut case = Case::new(JoinType::LeftOuterJoin, 0);
+    case.left = build.chunks(1000).flat_map(|c| chunks(&[c])).collect();
+    case.right = Vec::new();
+    case.use_outer_to_build = true;
+    case.concurrency = WORKERS;
+    let b = build_exec(&sctx, case, None, None);
+    let mut e = b.e;
+    let gone = e.last_owner_gone();
+    e.open(&ctx).await.unwrap();
+    let (mem, disk) = join_trackers(&e);
+    start_tasks(&ctx, &mut e).await;
+    // The build, its fetcher, the probe side fetcher, the probe workers, the waiter and the
+    // scans have all been started.
+    wait_until(
+        "tasks started",
+        || e.pending_tasks_for_test(),
+        4 + 2 * WORKERS,
+    )
+    .await;
+    let executor = 1;
+    let build = 1;
+    let probe_side_fetcher = 1;
+    let waiter = 2; // the waiter, and its share for the scans
+    let scans = WORKERS;
+    wait_until(
+        "shares with the scans parked (a scan does not hold its share)",
+        || e.final_detach_shares_for_test(),
+        executor + build + probe_side_fetcher + waiter + scans,
+    )
+    .await;
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert_zeroed_and_detached(&sctx, &mem, &disk);
 }
 
 /// Over the statement's quota the build fails with the quota action's error (8175): no

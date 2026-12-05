@@ -19,10 +19,8 @@
 //!   executor and its tasks: `Close` runs it after joining the tasks (Go: after `e.wg.Wait()`),
 //!   and an executor dropped without `Close` leaves it to the last of them to go (glue).
 
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_trait::async_trait;
 use tidb_base::Error;
@@ -41,6 +39,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::exec::ExecCtx;
+use crate::final_detach::{FinalDetach, Owned, OwnedTask};
 use crate::glue::SessionContext;
 use crate::internal::exec::executor::{self as exec, BaseExecutorV2, Executor};
 
@@ -289,7 +288,7 @@ impl Executor for ProjectionExec {
                 Some(h) => {
                     let r = h.await;
                     self.fetcher_handle = None;
-                    joined(r, "fetcher").map(|o| o.value)
+                    joined(r, "fetcher").map(Owned::into_value)
                 }
                 None => None,
             };
@@ -297,7 +296,7 @@ impl Executor for ProjectionExec {
             while let Some(h) = self.worker_handles.first_mut() {
                 let r = h.await;
                 self.worker_handles.remove(0);
-                workers.push(joined(r, "worker").map(|o| o.value));
+                workers.push(joined(r, "worker").map(Owned::into_value));
             }
 
             // clear fetcher
@@ -360,7 +359,7 @@ impl ProjectionExec {
         }
         let alloc = TrackedAlloc::new(Arc::clone(&mem_tracker));
         self.alloc = Some(alloc.clone());
-        let final_detach = FinalDetach::new(Arc::clone(&mem_tracker), alloc.clone());
+        let final_detach = FinalDetach::new(vec![Arc::clone(&mem_tracker)], Some(alloc.clone()));
         #[cfg(test)]
         let final_detach = final_detach.notifying(self.last_owner_gone_tx.lock().take());
         self.final_detach = Some(Arc::new(final_detach));
@@ -620,113 +619,6 @@ impl Drop for ProjectionExec {
         self.output_rx = None;
         self.fetcher_output_tx = None;
     }
-}
-
-/// The final zero-and-detach of the projection's memory tracker: the last `TrackedAlloc`
-/// flush, `replace_bytes_used(0)` and `detach_without_resetting_killer()` (an in-flight `KILL`
-/// is kept). It runs once: from `Close`, which has joined the tasks, or else when the last
-/// share goes. The executor and each fetcher/worker task hold a share and drop it after
-/// everything else they own (the task's future, then the value it hands back), so when the
-/// last share goes no task can still record in the tracker. Detaching earlier could lose a
-/// racing record: `Tracker::remove` unlinks the child before it subtracts the child's bytes
-/// from the parent, while a record adds to the child before it reads the parent, so the
-/// parent would keep a wrong balance for good. Go has no such path: its `Close` waits for
-/// the goroutines (`e.wg.Wait()`) and an executor is never dropped without `Close`.
-// glue: drop-without-Close memory zeroing/detach by the last owner (M-DEFER, A1)
-pub(crate) struct FinalDetach {
-    mem_tracker: Arc<Tracker>,
-    alloc: TrackedAlloc,
-    /// Set once the zero-and-detach has succeeded.
-    done: AtomicBool,
-    /// Tests: sent once the guard has run and is being dropped.
-    #[cfg(test)]
-    gone_tx: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl FinalDetach {
-    // glue: constructor of FinalDetach
-    fn new(mem_tracker: Arc<Tracker>, alloc: TrackedAlloc) -> FinalDetach {
-        FinalDetach {
-            mem_tracker,
-            alloc,
-            done: AtomicBool::new(false),
-            #[cfg(test)]
-            gone_tx: None,
-        }
-    }
-
-    /// Tests: the guard sends on `gone_tx` once it has run and is being dropped.
-    // glue: test hook of FinalDetach
-    #[cfg(test)]
-    fn notifying(mut self, gone_tx: Option<tokio::sync::oneshot::Sender<()>>) -> FinalDetach {
-        self.gone_tx = gone_tx;
-        self
-    }
-
-    /// Flushes the last pending bytes, zeroes the tracker and detaches it, unless that has
-    /// already succeeded. An error leaves it to be tried again when the last share goes.
-    // glue: the zero-and-detach that ProjectionExec.Close and the last owner run (A1)
-    fn zero_and_detach(&self) -> Result<(), Error> {
-        if self.done.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        self.alloc.flush();
-        self.mem_tracker.replace_bytes_used(0)?;
-        self.mem_tracker.detach_without_resetting_killer()?;
-        self.done.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-impl Drop for FinalDetach {
-    // glue: the last owner runs the zero-and-detach (errors ignored, as in any drop)
-    fn drop(&mut self) {
-        let _ = self.zero_and_detach();
-        #[cfg(test)]
-        if let Some(tx) = self.gone_tx.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-/// A fetcher or worker task with its share of the [`FinalDetach`]. Fields are dropped in
-/// declaration order: an aborted task's future (its chunks, channels and allocator handle)
-/// goes before its share.
-// glue: a task's share of FinalDetach (M-GO, M-DEFER)
-struct OwnedTask<F> {
-    fut: Pin<Box<F>>,
-    share: Option<Arc<FinalDetach>>,
-}
-
-impl<F: Future> OwnedTask<F> {
-    // glue: constructor of OwnedTask
-    fn new(fut: F, share: Option<Arc<FinalDetach>>) -> OwnedTask<F> {
-        OwnedTask {
-            fut: Box::pin(fut),
-            share,
-        }
-    }
-}
-
-impl<F: Future> Future for OwnedTask<F> {
-    type Output = Owned<F::Output>;
-
-    // glue: polls the task's future; the share moves into the value handed back
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let value = std::task::ready!(self.fut.as_mut().poll(cx));
-        Poll::Ready(Owned {
-            value,
-            _share: self.share.take(),
-        })
-    }
-}
-
-/// What a task hands back, with its share of the [`FinalDetach`]. The handle may drop it on
-/// any thread (or the runtime may, when nobody joins it); `value` goes before the share.
-// glue: a task's share of FinalDetach after the task has ended
-pub(crate) struct Owned<T> {
-    value: T,
-    _share: Option<Arc<FinalDetach>>,
 }
 
 /// `go f()` (M-GO): on the statement's `ExecPool` when the context has one, else on the
@@ -1096,111 +988,6 @@ mod tests {
             },
         )
         .await
-    }
-
-    /// A statement tracker with a projection tracker attached, an allocator on the
-    /// projection tracker and a guard of its final zero-and-detach.
-    fn guarded_tracker() -> (Arc<Tracker>, Arc<Tracker>, TrackedAlloc, Arc<FinalDetach>) {
-        let stmt_tracker = new_tracker(LabelForSQLText, -1);
-        let proj = new_tracker(7, -1);
-        proj.attach_to(&stmt_tracker).unwrap();
-        let alloc = TrackedAlloc::new(Arc::clone(&proj));
-        let guard = Arc::new(FinalDetach::new(Arc::clone(&proj), alloc.clone()));
-        (stmt_tracker, proj, alloc, guard)
-    }
-
-    fn tracked_chunk(alloc: &TrackedAlloc) -> Chunk {
-        let chk = chunk::new_in(
-            &[new_field_type(TypeLonglong)],
-            32,
-            32,
-            ColAlloc::Tracked(alloc.clone()),
-        );
-        alloc.flush();
-        chk
-    }
-
-    fn is_attached(stmt_tracker: &Arc<Tracker>, proj: &Arc<Tracker>) -> bool {
-        stmt_tracker
-            .get_children_for_test()
-            .iter()
-            .any(|c| Arc::ptr_eq(c, proj))
-    }
-
-    /// The executor's share goes first: the zero-and-detach waits for the task, which still
-    /// holds memory, and runs when the value the task handed back (the last share) goes.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn final_detach_runs_when_the_last_task_share_goes() {
-        let (stmt_tracker, proj, alloc, guard) = guarded_tracker();
-        let chk = tracked_chunk(&alloc);
-        assert!(stmt_tracker.bytes_consumed() > 0);
-        let release = Arc::new(tokio::sync::Notify::new());
-        let release_task = Arc::clone(&release);
-        let task = tokio::spawn(OwnedTask::new(
-            async move {
-                release_task.notified().await;
-                drop(chk);
-            },
-            Some(Arc::clone(&guard)),
-        ));
-        drop(alloc);
-        drop(guard);
-        assert!(is_attached(&stmt_tracker, &proj));
-        assert!(stmt_tracker.bytes_consumed() > 0);
-
-        release.notify_one();
-        let owned = task.await.unwrap();
-        // The task's future is gone, but the value it handed back still holds a share.
-        assert!(is_attached(&stmt_tracker, &proj));
-        drop(owned);
-        assert!(!is_attached(&stmt_tracker, &proj));
-        assert_eq!(stmt_tracker.bytes_consumed(), 0);
-        assert_eq!(proj.bytes_consumed(), 0);
-    }
-
-    /// An aborted task (the executor dropped without `Close`): the task's future, with the
-    /// memory it holds, is dropped before its share, and the share is the last one.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn final_detach_runs_when_an_aborted_task_is_dropped() {
-        let (stmt_tracker, proj, alloc, guard) = guarded_tracker();
-        let chk = tracked_chunk(&alloc);
-        let task = tokio::spawn(OwnedTask::new(
-            async move {
-                std::future::pending::<()>().await;
-                drop(chk);
-            },
-            Some(Arc::clone(&guard)),
-        ));
-        drop(alloc);
-        drop(guard);
-        assert!(is_attached(&stmt_tracker, &proj));
-        task.abort();
-        // A cancelled handle completes once the task's future has been dropped.
-        let Err(err) = task.await else {
-            panic!("the aborted task ended by itself");
-        };
-        assert!(err.is_cancelled());
-        assert!(!is_attached(&stmt_tracker, &proj));
-        assert_eq!(stmt_tracker.bytes_consumed(), 0);
-        // The future's chunk was freed before the detach: a share dropped before the future
-        // would leave the free on the detached tracker (a negative balance).
-        assert_eq!(proj.bytes_consumed(), 0, "freed before the detach");
-    }
-
-    /// `Close` runs the zero-and-detach; the guard does not run it again when it goes.
-    #[test]
-    fn final_detach_runs_once() {
-        let (stmt_tracker, proj, alloc, guard) = guarded_tracker();
-        let chk = tracked_chunk(&alloc);
-        drop(chk);
-        guard.zero_and_detach().unwrap();
-        assert!(!is_attached(&stmt_tracker, &proj));
-        assert_eq!(stmt_tracker.bytes_consumed(), 0);
-        // Attached again by someone else: dropping the guard must leave it alone.
-        proj.attach_to(&stmt_tracker).unwrap();
-        drop(alloc);
-        drop(guard);
-        assert!(is_attached(&stmt_tracker, &proj));
     }
 
     /// Drop-at-every-`.await` safety net for `ProjectionExec`: dropping a parallel projection

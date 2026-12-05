@@ -118,7 +118,7 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上，与 D
 
 - `Close` 按 Go 的顺序：发 `closeCh`、置 `finished`；若 `Prepared`：排空 `buildFinished`、排空 `joinResultCh`（等 waiter 丢弃发送端），然后 **await 所有 task**（Go 没有这一步，Go 的 `Clear` 已经保证 goroutine 结束；Rust 还要取回子执行器），丢弃各资源通道，让每个探测 worker 放下对建表结果的引用（胶水 `release_build_side`：Go 靠 GC 共享行容器，Rust 要独占它才能关闭；不放下时行容器的 tracker 不会脱离，`Close` 后执行器 tracker 仍有余额，单测检查了这一点），关闭行容器（Go 用 `WithRecovery` 包住并记 warn 日志，Rust 记同样的日志），等 waiter。随后写统计、`BaseExecutor.Close`、注册统计。
 - `Open` 失败、`Next` 之前 `Close`（`Prepared` 为假）：没有 task，只关闭 `closeCh`。
-- **`Drop`**（Rust 独有，N3 §3.5）：没有 `Close` 就被丢弃时，发 `closeCh`、置 `finished`、abort 所有 task。
+- **`Drop`**（Rust 独有，N3 §3.5）：没有 `Close` 就被丢弃时，发 `closeCh`、置 `finished`、abort 所有 task。abort 不等 task 结束（正在另一个线程上执行的 task 要到下一个等待点才停，被取消的 future 稍后才在运行时上丢弃），这时脱离 tracker 可能让语句 tracker 永久留下错误的余额（`Tracker::remove` 先断开再减去子 tracker 的字节，记账先加子 tracker 再读父 tracker），所以执行器 tracker（内存与磁盘）的最终清零与脱离由执行器和每个 task 共享的 `FinalDetach`（胶水，`final_detach.rs`）完成：执行器把它放在最后一个字段，task 在 future（或交回的值）丢弃之后才放下自己的份额，最后一个放下的执行它，此时已没有 task 能再记账（#776，与并行 projection 的 #757 相同）。`Close` 不脱离 tracker（与 Go 相同），执行器之后被丢弃时由它执行。
 - 任何一个 task 不能完成（runtime 关闭）时，`Close` 在其他步骤做完后返回该错误（与 D12.5 相同）。
 
 ### 4.6 panic、错误与 `defer`（`M-PANIC`、`M-DEFER`）

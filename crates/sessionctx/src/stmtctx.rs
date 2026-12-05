@@ -392,8 +392,12 @@ pub struct StatementContext {
     pub resource_group_name: String,
     pub is_tikv: AtomicBool,
     pub is_tiflash: AtomicBool,
-    pub table_ids: Vec<i64>,
-    pub index_names: Vec<String>,
+    /// TableIDs (Go `[]int64`). Behind a lock: the executor builder appends to it while
+    /// executors built earlier in the same statement already share the context (a join's
+    /// second child); read with [`StatementContext::table_ids`].
+    table_ids: Mutex<Vec<i64>>,
+    /// IndexNames (Go `[]string`), behind a lock for the same reason as `table_ids`.
+    index_names: Mutex<Vec<String>>,
     pub stmt_type: String,
     pub original_sql: String,
     /// BindSQL used to construct the key for plan cache. It records the binding used by the
@@ -619,8 +623,8 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         resource_group_name: String::new(),
         is_tikv: AtomicBool::new(false),
         is_tiflash: AtomicBool::new(false),
-        table_ids: Vec::new(),
-        index_names: Vec::new(),
+        table_ids: Mutex::new(Vec::new()),
+        index_names: Mutex::new(Vec::new()),
         stmt_type: String::new(),
         original_sql: String::new(),
         bind_sql: String::new(),
@@ -959,8 +963,8 @@ impl StatementContext {
         clear_reusable_string(resource_group_name);
         is_tikv.store(false, Ordering::SeqCst);
         is_tiflash.store(false, Ordering::SeqCst);
-        clear_reusable_vec(table_ids);
-        clear_reusable_vec(index_names);
+        clear_reusable_vec(table_ids.get_mut().unwrap_or_else(|e| e.into_inner()));
+        clear_reusable_vec(index_names.get_mut().unwrap_or_else(|e| e.into_inner()));
         clear_reusable_string(stmt_type);
         clear_reusable_string(original_sql);
         clear_reusable_string(bind_sql);
@@ -1273,6 +1277,54 @@ impl StatementContext {
         self.last_insert_id.store(id, Ordering::SeqCst);
     }
 
+    /// TableIDs (Go reads the field; a copy, the field is behind a lock).
+    // glue: accessor of the TableIDs field (locked, see the field)
+    pub fn table_ids(&self) -> Vec<i64> {
+        lock(&self.table_ids).clone()
+    }
+
+    /// Appends to TableIDs (Go `sc.TableIDs = append(sc.TableIDs, id)`).
+    // glue: accessor of the TableIDs field (locked, see the field)
+    pub fn append_table_id(&self, id: i64) {
+        lock(&self.table_ids).push(id);
+    }
+
+    /// The length of TableIDs (to undo the builder's appends on fallback).
+    // glue: accessor of the TableIDs field (locked, see the field)
+    pub fn table_ids_len(&self) -> usize {
+        lock(&self.table_ids).len()
+    }
+
+    /// Truncates TableIDs to `len` (the builder's undo on fallback, spec D09.3 §11.2).
+    // glue: accessor of the TableIDs field (locked, see the field)
+    pub fn truncate_table_ids(&self, len: usize) {
+        lock(&self.table_ids).truncate(len);
+    }
+
+    /// IndexNames (Go reads the field; a copy, the field is behind a lock).
+    // glue: accessor of the IndexNames field (locked, see the field)
+    pub fn index_names(&self) -> Vec<String> {
+        lock(&self.index_names).clone()
+    }
+
+    /// Appends to IndexNames (Go `sc.IndexNames = append(sc.IndexNames, name)`).
+    // glue: accessor of the IndexNames field (locked, see the field)
+    pub fn append_index_name(&self, name: String) {
+        lock(&self.index_names).push(name);
+    }
+
+    /// The length of IndexNames (to undo the builder's appends on fallback).
+    // glue: accessor of the IndexNames field (locked, see the field)
+    pub fn index_names_len(&self) -> usize {
+        lock(&self.index_names).len()
+    }
+
+    /// Truncates IndexNames to `len` (the builder's undo on fallback).
+    // glue: accessor of the IndexNames field (locked, see the field)
+    pub fn truncate_index_names(&self, len: usize) {
+        lock(&self.index_names).truncate(len);
+    }
+
     /// The shared cell behind `useChunkAlloc`, for the session's chunk allocator hook.
     // glue: the hook's reference to useChunkAlloc (Go: the closure reads s.StmtCtx)
     pub fn use_chunk_alloc_cell(&self) -> Arc<AtomicBool> {
@@ -1581,8 +1633,8 @@ impl StatementContext {
     pub fn reset_for_retry(&mut self) {
         self.reset_mu_for_retry();
         self.reserved_row_id_alloc.reset(0, 0);
-        self.table_ids.clear();
-        self.index_names.clear();
+        lock(&self.table_ids).clear();
+        lock(&self.index_names).clear();
         self.task_id = allocate_task_id();
         self.sync_exec_details.reset();
         self.warn_handler().truncate_warnings(0);

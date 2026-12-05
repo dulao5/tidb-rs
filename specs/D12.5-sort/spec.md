@@ -139,7 +139,7 @@ worker 数和 `chunkChannel` 的容量都等于会话变量 `tidb_executor_concu
 
 kill：worker 在比较中每 20000 次检查一次 kill 信号（`keyColumnsLess`，`parallel_sort_worker.go:236-254`），多路归并本地有序段时每 100 行检查一次（`parallel_sort_worker.go:139-144`）。检查点与 Go 相同；channel 上的等待不会被 kill 唤醒，与 Go 相同（N3-A1 §3.3 第 2 条的语句级取消 token 还不在 `ExecCtx` 里），`Close` 总能经 `finishCh` 唤醒它们。
 
-不 `Close` 就 drop 执行器（出错路径、unwind）：执行器持有所有 task 的 `JoinHandle`，drop 时取消（abort）它们，task 在下一个等待点结束，fetcher 持有的子执行器随 task 一起释放（N3-A1 §3.5 第 2 条的安全网；那里写的是取消并 join，Rust 的 `Drop` 不能 await，所以只取消，见 §7.8 第 4 条）。
+不 `Close` 就 drop 执行器（出错路径、unwind）：执行器持有所有 task 的 `JoinHandle`，drop 时取消（abort）它们，task 在下一个等待点结束，fetcher 持有的子执行器随 task 一起释放（N3-A1 §3.5 第 2 条的安全网；那里写的是取消并 join，Rust 的 `Drop` 不能 await，所以只取消，见 §7.8 第 4 条）。因为只取消不 join，执行器 tracker（内存与磁盘）的最终清零与脱离不在 `Drop` 里直接做：正在另一个线程上执行的 task 要到下一个等待点才停，被取消的 future 稍后才在运行时上丢弃，这时脱离可能让语句 tracker 永久留下错误的余额。执行器和每个 task 共享一个 `FinalDetach`（胶水，`final_detach.rs`），执行器把它放在最后一个字段，task 在 future（或交回的值）丢弃之后才放下自己的份额，最后一个放下的执行清零与脱离（#776，与并行 projection 的 #757 相同）。`Close` 在 await 所有 task 之后自己执行它（顺序不变）；`Close` 之后或没有经过 sort 的 `Open`（top-n 的 tracker）时，`Drop` 照旧再清零、脱离一次。
 
 ### 7.5 panic 恢复
 

@@ -14,7 +14,9 @@
 //!   the goroutines) and puts the children back before closing them.
 //! - The build task owns the hash row container and publishes it (`BuildSideSlot`) before
 //!   it closes `buildFinished`; the probe workers take their shallow copies after the build.
-//! - Dropping the executor without `Close` aborts the tasks (N3 §3.5).
+//! - Dropping the executor without `Close` aborts the tasks (N3 §3.5). The executor and every
+//!   task hold a share of the final zero-and-detach of the trackers (`FinalDetach`, glue):
+//!   the last of them to go runs it, when no task can still record.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -40,6 +42,7 @@ use super::hash_join_v1_core::{
 };
 use super::hash_table_v1::{HashContext, HashRowContainer, new_hash_row_container};
 use crate::exec::ExecCtx;
+use crate::final_detach::{FinalDetach, Owned, OwnedTask};
 use crate::internal::exec::executor::{BaseExecutor, BaseExecutorV2, Executor};
 use crate::sortexec::sort_util::{FinishCh, get_recover_error, new_finish_ch};
 
@@ -66,13 +69,14 @@ pub(crate) fn run_in<T: Send + 'static>(
 
 /// The tasks of one execution: `Close` takes and awaits them; dropping them aborts them.
 /// What the build task gives back: the build side child and the build worker.
+/// Each task hands its value back with its share of the final detach ([`Owned`]).
 type BuildTaskOutput = (Option<Box<dyn Executor>>, BuildWorkerV1);
 
 #[derive(Default)]
 struct HashJoinTasks {
-    build: Option<JoinHandle<BuildTaskOutput>>,
-    probe_fetcher: Option<JoinHandle<Box<dyn Executor>>>,
-    waiter: Option<JoinHandle<Vec<Option<ProbeWorkerV1>>>>,
+    build: Option<JoinHandle<Owned<BuildTaskOutput>>>,
+    probe_fetcher: Option<JoinHandle<Owned<Box<dyn Executor>>>>,
+    waiter: Option<JoinHandle<Owned<Vec<Option<ProbeWorkerV1>>>>>,
     /// Every task, also those the tasks spawn (the build side fetcher, the probe workers,
     /// the scans of the unmatched rows): Go's goroutines have no parent, but a Rust task must
     /// not outlive the executor (N3 §3.5).
@@ -126,6 +130,15 @@ pub struct HashJoinV1Exec {
     stmt_runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
     run: Option<RunState>,
     worker_wg: Arc<WaitGroup>,
+    /// Tests: the sender handed to the next [`FinalDetach`], which sends once it has run and
+    /// is gone (see [`HashJoinV1Exec::last_owner_gone`]).
+    #[cfg(test)]
+    last_owner_gone_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// The executor's share of the final zero-and-detach of `mem_tracker` and `disk_tracker`
+    /// (made by `Open`; every task holds a share too). It must stay the **last field**:
+    /// fields are dropped in declaration order, so the executor's share goes only after
+    /// everything else it owns.
+    final_detach: Option<Arc<FinalDetach>>,
 }
 
 /// A hash join v1 executor over `base` (whose children are the two sides) (Go: the
@@ -153,6 +166,9 @@ pub fn new_hash_join_v1_exec(
         stmt_runtime_stats_coll: None,
         run: None,
         worker_wg: Arc::new(WaitGroup::new()),
+        #[cfg(test)]
+        last_owner_gone_tx: parking_lot::Mutex::new(None),
+        final_detach: None,
     }
 }
 
@@ -236,24 +252,29 @@ impl HashJoinV1Exec {
             mpsc::channel::<HashjoinWorkerResult>(self.ctx_v1.concurrency + 1);
         let base = self.ctx_base(&join_result_tx, &build_finished);
         let mut tasks = HashJoinTasks::default();
+        let share = self.final_detach.clone();
 
         // The build.
         let build = run_in(
             ctx,
             &self.worker_wg,
             "hash join build",
-            fetch_and_build_hash_table(
-                ctx.clone(),
-                base.clone(),
-                Arc::clone(&self.ctx_v1),
-                build_worker,
-                build_child,
-                row_container,
-                Arc::clone(&build_side),
-                build_finished_tx,
-                self.stats.clone(),
-                Arc::clone(&self.worker_wg),
-                Arc::clone(&tasks.aborts),
+            OwnedTask::new(
+                fetch_and_build_hash_table(
+                    ctx.clone(),
+                    base.clone(),
+                    Arc::clone(&self.ctx_v1),
+                    build_worker,
+                    build_child,
+                    row_container,
+                    Arc::clone(&build_side),
+                    build_finished_tx,
+                    self.stats.clone(),
+                    Arc::clone(&self.worker_wg),
+                    Arc::clone(&tasks.aborts),
+                    share.clone(),
+                ),
+                share.clone(),
             ),
         );
         tasks.aborts.lock().push(build.abort_handle());
@@ -266,6 +287,7 @@ impl HashJoinV1Exec {
             join_result_tx,
             &build_side,
             &mut tasks,
+            share,
         );
 
         self.run = Some(RunState {
@@ -311,7 +333,8 @@ impl HashJoinV1Exec {
 
     /// The probe side fetcher, the probe workers and the waiter. Returns the executor's
     /// sender of `probeChkResourceCh` and the fetcher's `requiredRows`.
-    // go: HashJoinV1Exec.fetchAndProbeHashTable L2 (the tasks are registered for Close and Drop; the workers take the published build side [M-GO, M-WG])
+    #[allow(clippy::too_many_arguments)]
+    // go: HashJoinV1Exec.fetchAndProbeHashTable L2 (the tasks are registered for Close and Drop and hold a share of the final detach; the workers take the published build side [M-GO, M-WG])
     fn fetch_and_probe_hash_table(
         &mut self,
         ctx: &ExecCtx,
@@ -320,6 +343,7 @@ impl HashJoinV1Exec {
         join_result_tx: mpsc::Sender<HashjoinWorkerResult>,
         build_side: &BuildSideSlot,
         tasks: &mut HashJoinTasks,
+        share: Option<Arc<FinalDetach>>,
     ) -> (
         mpsc::Sender<ProbeChkResource>,
         Arc<std::sync::atomic::AtomicI64>,
@@ -340,29 +364,32 @@ impl HashJoinV1Exec {
                 ctx,
                 &self.worker_wg,
                 "hash join probe side fetcher",
-                async move {
-                    let is_build_empty =
-                        move || slot.get().is_none_or(|s| s.row_container.is_empty());
-                    let check_spill = || false;
-                    let ret = tidb_base::panic_guard::catch_unwind_future(
-                        fetcher.fetch_probe_side_chunks(
-                            &ctx2,
-                            max_chunk_size,
-                            &is_build_empty,
-                            &check_spill,
-                            join_type == JoinType::InnerJoin || join_type == JoinType::SemiJoin,
-                            false,
-                            is_outer_join,
-                            &base2,
-                        ),
-                    )
-                    .await;
-                    fetcher
-                        .handle_probe_side_fetcher_panic(ret.err().map(|(r, _)| r))
+                OwnedTask::new(
+                    async move {
+                        let is_build_empty =
+                            move || slot.get().is_none_or(|s| s.row_container.is_empty());
+                        let check_spill = || false;
+                        let ret = tidb_base::panic_guard::catch_unwind_future(
+                            fetcher.fetch_probe_side_chunks(
+                                &ctx2,
+                                max_chunk_size,
+                                &is_build_empty,
+                                &check_spill,
+                                join_type == JoinType::InnerJoin || join_type == JoinType::SemiJoin,
+                                false,
+                                is_outer_join,
+                                &base2,
+                            ),
+                        )
                         .await;
-                    drop(base2);
-                    fetcher.probe_side_exec
-                },
+                        fetcher
+                            .handle_probe_side_fetcher_panic(ret.err().map(|(r, _)| r))
+                            .await;
+                        drop(base2);
+                        fetcher.probe_side_exec
+                    },
+                    share.clone(),
+                ),
             )
         };
         tasks.aborts.lock().push(probe_fetcher.abort_handle());
@@ -379,7 +406,7 @@ impl HashJoinV1Exec {
             let base2 = base.clone();
             let ctx_v1 = Arc::clone(&self.ctx_v1);
             let stats = self.stats.clone();
-            let h = run_in(ctx, &self.worker_wg, "hash join probe worker", async move {
+            let worker = async move {
                 let mut wb = wb;
                 let ret = tidb_base::panic_guard::catch_unwind_future(run_join_worker(
                     &mut w,
@@ -393,7 +420,13 @@ impl HashJoinV1Exec {
                 handle_probe_worker_panic(&base2, ret.err().map(|(r, _)| r)).await;
                 drop(base2);
                 (w, wb)
-            });
+            };
+            let h = run_in(
+                ctx,
+                &self.worker_wg,
+                "hash join probe worker",
+                OwnedTask::new(worker, share.clone()),
+            );
             tasks.aborts.lock().push(h.abort_handle());
             worker_handles.push(h);
         }
@@ -404,15 +437,19 @@ impl HashJoinV1Exec {
             let wg = Arc::clone(&self.worker_wg);
             let ctx_v1 = Arc::clone(&self.ctx_v1);
             let concurrency = self.ctx_v1.concurrency;
-            let fut = wait_join_workers_and_close_result_chan(
-                ctx2,
-                wg,
-                worker_handles,
-                ctx_v1,
-                base,
-                join_result_tx,
-                concurrency,
-                Arc::clone(&tasks.aborts),
+            let fut = OwnedTask::new(
+                wait_join_workers_and_close_result_chan(
+                    ctx2,
+                    wg,
+                    worker_handles,
+                    ctx_v1,
+                    base,
+                    join_result_tx,
+                    concurrency,
+                    Arc::clone(&tasks.aborts),
+                    share.clone(),
+                ),
+                share,
             );
             match &ctx.pool {
                 Some(pool) => pool.spawn("hash join waiter", fut),
@@ -434,7 +471,7 @@ impl HashJoinV1Exec {
         let mut first_err = None;
         let mut children: [Option<Box<dyn Executor>>; 2] = [None, None];
         if let Some(h) = tasks.build.take() {
-            match h.await {
+            match h.await.map(Owned::into_value) {
                 Ok((child, bw)) => {
                     children[self.build_side_child] = child;
                     self.build_worker = Some(bw);
@@ -445,7 +482,7 @@ impl HashJoinV1Exec {
             }
         }
         if let Some(h) = tasks.probe_fetcher.take() {
-            match h.await {
+            match h.await.map(Owned::into_value) {
                 Ok(child) => children[1 - self.build_side_child] = Some(child),
                 Err(e) => {
                     first_err.get_or_insert(join_error(e));
@@ -453,7 +490,7 @@ impl HashJoinV1Exec {
             }
         }
         if let Some(h) = tasks.waiter.take() {
-            match h.await {
+            match h.await.map(Owned::into_value) {
                 Ok(workers) => {
                     for (i, w) in workers.into_iter().enumerate() {
                         if w.is_some() {
@@ -485,7 +522,7 @@ fn join_error(e: tokio::task::JoinError) -> Error {
 /// the build has drained `buildSideResultCh` and received `fetchBuildSideRowsOk`); the
 /// build side is published before `buildFinished` is closed (spec §4.4).
 #[allow(clippy::too_many_arguments)]
-// go: HashJoinV1Exec.fetchAndBuildHashTable L2 (a task that owns the build; the fetcher's child is taken back at the end, see the comment [M-GO, M-CH, M-DEFER])
+// go: HashJoinV1Exec.fetchAndBuildHashTable L2 (a task that owns the build; the fetcher's child is taken back at the end, see the comment; the fetcher holds a share of the final detach [M-GO, M-CH, M-DEFER])
 async fn fetch_and_build_hash_table(
     ctx: ExecCtx,
     base: HashJoinCtxBase,
@@ -498,10 +535,11 @@ async fn fetch_and_build_hash_table(
     stats: Option<Arc<HashJoinRuntimeStats>>,
     worker_wg: Arc<WaitGroup>,
     aborts: TaskAborts,
+    share: Option<Arc<FinalDetach>>,
 ) -> (Option<Box<dyn Executor>>, BuildWorkerV1) {
     let start = Instant::now();
     let mut outer_matched_status: Vec<ConcurrentBitmap> = Vec::new();
-    let mut fetcher: Option<JoinHandle<Box<dyn Executor>>> = None;
+    let mut fetcher: Option<JoinHandle<Owned<Box<dyn Executor>>>> = None;
     let ret = tidb_base::panic_guard::catch_unwind_future(fetch_and_build_hash_table_body(
         &ctx,
         &base,
@@ -513,6 +551,7 @@ async fn fetch_and_build_hash_table(
         &build_finished,
         &worker_wg,
         &aborts,
+        &share,
         &mut fetcher,
     ))
     .await;
@@ -527,8 +566,9 @@ async fn fetch_and_build_hash_table(
     });
     handle_fetch_and_build_hash_table_panic(build_finished, ret.err().map(|(r, _)| r)).await;
     // The build side fetcher (counted in workerWg like Go's goroutine) gives the child back.
+    // This task keeps its own share while it holds the child.
     let child = match fetcher {
-        Some(h) => h.await.ok(),
+        Some(h) => h.await.ok().map(Owned::into_value),
         None => None,
     };
     drop(base);
@@ -596,7 +636,8 @@ async fn fetch_and_build_hash_table_body(
     build_finished: &mpsc::Sender<Error>,
     worker_wg: &Arc<WaitGroup>,
     aborts: &TaskAborts,
-    fetcher_handle: &mut Option<JoinHandle<Box<dyn Executor>>>,
+    share: &Option<Arc<FinalDetach>>,
+    fetcher_handle: &mut Option<JoinHandle<Owned<Box<dyn Executor>>>>,
 ) {
     // buildSideResultCh transfers build side chunk from build side fetch to build hash table.
     let (build_side_result_tx, mut build_side_result_ch) = mpsc::channel::<Chunk>(1);
@@ -607,7 +648,7 @@ async fn fetch_and_build_hash_table_body(
     };
     let ctx2 = ctx.clone();
     let base2 = base.clone();
-    let h = run_in(ctx, worker_wg, "hash join build side fetcher", async move {
+    let build_side_fetcher = async move {
         let ret =
             tidb_base::panic_guard::catch_unwind_future(build_worker_base.fetch_build_side_rows(
                 &ctx2,
@@ -626,7 +667,13 @@ async fn fetch_and_build_hash_table_body(
         drop(ok_tx);
         drop(base2);
         build_worker_base.build_side_exec
-    });
+    };
+    let h = run_in(
+        ctx,
+        worker_wg,
+        "hash join build side fetcher",
+        OwnedTask::new(build_side_fetcher, share.clone()),
+    );
     aborts.lock().push(h.abort_handle());
     *fetcher_handle = Some(h);
 
@@ -691,22 +738,24 @@ async fn build_hash_table_for_list(
 /// the unmatched build rows with `UseOuterToBuild`, then closes the result channel (drops
 /// the last sender). Returns the probe workers for `Close`.
 #[allow(clippy::too_many_arguments)]
-// go: HashJoinV1Exec.waitJoinWorkersAndCloseResultChan L2 (the workers come back through their handles; close is the drop of the last sender [M-CH, M-WG])
+// go: HashJoinV1Exec.waitJoinWorkersAndCloseResultChan L2 (the workers come back through their handles; close is the drop of the last sender; the scans hold a share of the final detach [M-CH, M-WG])
 async fn wait_join_workers_and_close_result_chan(
     ctx: ExecCtx,
     worker_wg: Arc<WaitGroup>,
-    worker_handles: Vec<JoinHandle<(ProbeWorkerV1, ProbeWorkerBase)>>,
+    worker_handles: Vec<JoinHandle<Owned<(ProbeWorkerV1, ProbeWorkerBase)>>>,
     ctx_v1: Arc<HashJoinCtxV1>,
     base: HashJoinCtxBase,
     join_result_ch: mpsc::Sender<HashjoinWorkerResult>,
     concurrency: usize,
     aborts: TaskAborts,
+    share: Option<Arc<FinalDetach>>,
 ) -> Vec<Option<ProbeWorkerV1>> {
     let n = worker_handles.len();
     worker_wg.wait().await;
+    // This task keeps its own share while it holds the workers.
     let mut workers: Vec<Option<(ProbeWorkerV1, ProbeWorkerBase)>> = Vec::with_capacity(n);
     for h in worker_handles {
-        workers.push(h.await.ok());
+        workers.push(h.await.ok().map(Owned::into_value));
     }
     if ctx_v1.use_outer_to_build {
         // Concurrently handling unmatched rows from the hash table at the tail
@@ -717,7 +766,7 @@ async fn wait_join_workers_and_close_result_chan(
                 continue;
             };
             let base2 = base.clone();
-            let h = run_in(&ctx, &worker_wg, "hash join unmatched rows", async move {
+            let scan = async move {
                 let ret = tidb_base::panic_guard::catch_unwind_future(
                     handle_unmatched_rows_from_hash_table(&mut w, &mut wb, &base2, concurrency),
                 )
@@ -725,14 +774,20 @@ async fn wait_join_workers_and_close_result_chan(
                 handle_join_worker_panic(&base2, ret.err().map(|(r, _)| r)).await;
                 drop(base2);
                 (w, wb)
-            });
+            };
+            let h = run_in(
+                &ctx,
+                &worker_wg,
+                "hash join unmatched rows",
+                OwnedTask::new(scan, share.clone()),
+            );
             aborts.lock().push(h.abort_handle());
             handles.push(Some(h));
         }
         worker_wg.wait().await;
         for h in handles {
             workers.push(match h {
-                Some(h) => h.await.ok(),
+                Some(h) => h.await.ok().map(Owned::into_value),
                 None => None,
             });
         }
@@ -1024,6 +1079,12 @@ impl Executor for HashJoinV1Exec {
             disk_tracker.attach_to(stmt_tracker)?;
         }
         self.disk_tracker = Some(disk_tracker);
+        // The trackers are the same on every `Open` (reset and attached again above), so one
+        // guard serves every run: `Close` does not detach them (as in Go), the guard runs
+        // when the last of the executor and its tasks goes.
+        if self.final_detach.is_none() {
+            self.final_detach = Some(self.new_final_detach());
+        }
 
         self.worker_wg = Arc::new(WaitGroup::new());
         let (close_ch, _) = new_finish_ch();
@@ -1153,23 +1214,42 @@ impl Executor for HashJoinV1Exec {
     }
 }
 
+impl HashJoinV1Exec {
+    /// The guard of the final zero-and-detach of the executor's trackers (the memory
+    /// tracker, then the disk tracker).
+    // glue: constructor of the executor's FinalDetach (M-DEFER, A1)
+    fn new_final_detach(&self) -> Arc<FinalDetach> {
+        let trackers = [&self.mem_tracker, &self.disk_tracker]
+            .into_iter()
+            .flatten()
+            .map(Arc::clone)
+            .collect();
+        let final_detach = FinalDetach::new(trackers, None);
+        #[cfg(test)]
+        let final_detach = final_detach.notifying(self.last_owner_gone_tx.lock().take());
+        Arc::new(final_detach)
+    }
+}
+
 /// Aborts the tasks when the executor is dropped without `Close` (a statement future
-/// cancelled mid-`.await`), and releases the memory the executor's tracker holds.
+/// cancelled mid-`.await`). `abort()` does not wait for a task to end (one in the middle of a
+/// poll on another thread runs on until its next `.await`, and an aborted task's future is
+/// dropped later on the runtime), so the trackers are not zeroed and detached here: the
+/// executor's share of the [`FinalDetach`] (its last field) goes after the rest of its
+/// fields, and the last of the executor and its tasks to go runs it (the `SqlKiller` signal
+/// is preserved). Go has no such path (a goroutine is never dropped).
 impl Drop for HashJoinV1Exec {
-    // glue: N3 §3.1/§3.5 & A1 (drop-safety guard; the SqlKiller signal is preserved)
+    // glue: N3 §3.1/§3.5 & A1 (drop-safety guard; the tracker detach is left to the last owner)
     fn drop(&mut self) {
         if let Some(close_ch) = &self.close_ch {
             close_ch.send_replace(true);
         }
         self.finished.store(true, Ordering::SeqCst);
         self.run = None;
-        if let Some(mem_tracker) = &self.mem_tracker {
-            let _ = mem_tracker.replace_bytes_used(0);
-            let _ = mem_tracker.detach_without_resetting_killer();
-        }
-        if let Some(disk_tracker) = &self.disk_tracker {
-            let _ = disk_tracker.replace_bytes_used(0);
-            let _ = disk_tracker.detach_without_resetting_killer();
+        // An executor whose `Open` failed before it made the guard still has trackers to
+        // release; no task exists then.
+        if self.final_detach.is_none() {
+            self.final_detach = Some(self.new_final_detach());
         }
     }
 }
@@ -1186,5 +1266,28 @@ impl HashJoinV1Exec {
     // glue: test accessor
     pub(crate) fn mem_tracker_for_test(&self) -> Option<&Arc<Tracker>> {
         self.mem_tracker.as_ref()
+    }
+
+    /// The executor's disk tracker.
+    // glue: test accessor
+    pub(crate) fn disk_tracker_for_test(&self) -> Option<&Arc<Tracker>> {
+        self.disk_tracker.as_ref()
+    }
+
+    /// The shares of the guard of the final zero-and-detach (0 before the first `Open`): the
+    /// executor's, and one for each task that holds it.
+    // glue: test accessor
+    pub(crate) fn final_detach_shares_for_test(&self) -> usize {
+        self.final_detach.as_ref().map_or(0, Arc::strong_count)
+    }
+
+    /// A receiver that completes once the final zero-and-detach of the guard the next `Open`
+    /// makes has run and its last owner (the executor, or the last task once its future has
+    /// been dropped) is gone. Call it before the first `Open`.
+    // glue: test hook of FinalDetach
+    pub(crate) fn last_owner_gone(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.last_owner_gone_tx.lock() = Some(tx);
+        rx
     }
 }
