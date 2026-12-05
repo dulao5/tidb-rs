@@ -400,7 +400,7 @@ async fn unique_index_point_get() {
     assert_eq!(rows[0][0].get_int64(), 5);
     assert_eq!(rows[0][1].get_string(), b"x");
     assert_eq!(gets, [idx_key.clone(), row_key.clone()]);
-    assert_eq!(s.vars.stmt_ctx().index_names, ["t:u"]);
+    assert_eq!(s.vars.stmt_ctx().index_names(), ["t:u"]);
 
     // No index entry: no row, the row key is not read.
     let (_, rows, gets) = run(MemSnapshot::default(), mk_plan()).await;

@@ -94,6 +94,8 @@ use crate::join::index_lookup_join_core::{
     IndexJoinLookUpContent, InnerCtx, OuterCtx, OuterFilterCtx,
 };
 use crate::join::joiner::{JoinerCtx, new_joiner};
+use crate::join::merge_join::{MergeJoinExec, new_merge_join_exec};
+use crate::join::merge_join_core::{MergeJoinCtx, new_merge_join_core, new_merge_join_table};
 use crate::projection::{ProjectionExec, new_projection_executor_context};
 use crate::select::{LimitExec, SelectionExec, TableDualExec, new_selection_executor_context};
 use crate::simple::SimpleExec;
@@ -108,7 +110,9 @@ use tidb_planner::core::index_join_path::ColWithCmpFuncManager;
 use tidb_planner::core::physical_plans::{
     PhysicalHashAgg, PhysicalSort, PhysicalStreamAgg, PhysicalTopN,
 };
-use tidb_planner::core::physical_plans::{PhysicalIndexHashJoin, PhysicalIndexJoin};
+use tidb_planner::core::physical_plans::{
+    PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalMergeJoin,
+};
 use tidb_planner::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use tidb_planner::logicalop::logical_join::JoinType;
 use tidb_planner::ranger::ranger::union_ranges;
@@ -312,6 +316,18 @@ impl ExecutorBuilder {
             };
             return self.build_stream_agg(sctx, stream_agg).await;
         }
+        if v.kind() == PhysicalKind::MergeJoin {
+            // b.buildMergeJoin(v): `case *plannercore.PhysicalMergeJoin`.
+            let Some(mj) = v.as_any().downcast_ref::<PhysicalMergeJoin>() else {
+                self.err = Some(Error::plain(
+                    "a MergeJoin plan that is not a *core.PhysicalMergeJoin".to_owned(),
+                ));
+                return None;
+            };
+            return Box::pin(self.build_merge_join(sctx, mj))
+                .await
+                .map(|e| Box::new(e) as Box<dyn Executor>);
+        }
         if v.kind() == PhysicalKind::IndexJoin {
             // b.buildIndexLookUpJoin(v): `case *plannercore.PhysicalIndexJoin`.
             let Some(ij) = v.as_any().downcast_ref::<PhysicalIndexJoin>() else {
@@ -397,6 +413,7 @@ impl ExecutorBuilder {
             | PhysicalKind::TableReader
             | PhysicalKind::IndexReader
             | PhysicalKind::IndexLookUpReader
+            | PhysicalKind::MergeJoin
             | PhysicalKind::IndexJoin
             | PhysicalKind::IndexHashJoin
             | PhysicalKind::IndexMergeJoin => {
@@ -1580,14 +1597,10 @@ impl ExecutorBuilder {
                 .is_tikv
                 .store(true, Ordering::SeqCst);
         }
-        let prev_table_ids_len = sctx.get_session_vars().stmt_ctx().table_ids.len();
-        // TODO(D09.3/D09.5): stmt_ctx_mut() uses Arc::get_mut and would panic if an earlier
-        // executor already holds StatementContext; switch table_ids to interior mutability
-        // before multi-child builders (Join/Union/Apply) land.
-        sctx.get_session_vars_mut()
-            .stmt_ctx_mut()
-            .table_ids
-            .push(ts.table.id);
+        let prev_table_ids_len = sctx.get_session_vars().stmt_ctx().table_ids_len();
+        sctx.get_session_vars()
+            .stmt_ctx()
+            .append_table_id(ts.table.id);
 
         let mut ret = match build_no_range_table_reader(self, sctx, v).await {
             Ok(e) => e,
@@ -1597,11 +1610,9 @@ impl ExecutorBuilder {
                     .stmt_ctx()
                     .is_tikv
                     .store(prev_is_tikv, Ordering::SeqCst);
-                // TODO(D09.3/D09.5): see table_ids interior-mutability note above.
-                sctx.get_session_vars_mut()
-                    .stmt_ctx_mut()
-                    .table_ids
-                    .truncate(prev_table_ids_len);
+                sctx.get_session_vars()
+                    .stmt_ctx()
+                    .truncate_table_ids(prev_table_ids_len);
                 self.err = Some(err);
                 return None;
             }
@@ -1812,11 +1823,10 @@ impl ExecutorBuilder {
             .stmt_ctx()
             .is_tikv
             .load(Ordering::SeqCst);
-        let prev_index_names_len = sctx.get_session_vars().stmt_ctx().index_names.len();
-        sctx.get_session_vars_mut()
-            .stmt_ctx_mut()
-            .index_names
-            .push(format!("{}:{}", is.table.name.o, is.index.name.o));
+        let prev_index_names_len = sctx.get_session_vars().stmt_ctx().index_names_len();
+        sctx.get_session_vars()
+            .stmt_ctx()
+            .append_index_name(format!("{}:{}", is.table.name.o, is.index.name.o));
 
         let mut ret = match build_no_range_index_reader(self, sctx, v).await {
             Ok(e) => e,
@@ -1825,10 +1835,9 @@ impl ExecutorBuilder {
                     .stmt_ctx()
                     .is_tikv
                     .store(prev_is_tikv, Ordering::SeqCst);
-                sctx.get_session_vars_mut()
-                    .stmt_ctx_mut()
-                    .index_names
-                    .truncate(prev_index_names_len);
+                sctx.get_session_vars()
+                    .stmt_ctx()
+                    .truncate_index_names(prev_index_names_len);
                 self.err = Some(err);
                 return None;
             }
@@ -1969,16 +1978,14 @@ impl ExecutorBuilder {
             .stmt_ctx()
             .is_tikv
             .load(Ordering::SeqCst);
-        let prev_index_names_len = sctx.get_session_vars().stmt_ctx().index_names.len();
-        let prev_table_ids_len = sctx.get_session_vars().stmt_ctx().table_ids.len();
-        sctx.get_session_vars_mut()
-            .stmt_ctx_mut()
-            .index_names
-            .push(format!("{}:{}", is.table.name.o, is.index.name.o));
-        sctx.get_session_vars_mut()
-            .stmt_ctx_mut()
-            .table_ids
-            .push(ts.table.id);
+        let prev_index_names_len = sctx.get_session_vars().stmt_ctx().index_names_len();
+        let prev_table_ids_len = sctx.get_session_vars().stmt_ctx().table_ids_len();
+        sctx.get_session_vars()
+            .stmt_ctx()
+            .append_index_name(format!("{}:{}", is.table.name.o, is.index.name.o));
+        sctx.get_session_vars()
+            .stmt_ctx()
+            .append_table_id(ts.table.id);
 
         let mut ret = match build_no_range_index_look_up_reader(self, sctx, v).await {
             Ok(e) => e,
@@ -1990,14 +1997,12 @@ impl ExecutorBuilder {
                     .stmt_ctx()
                     .is_tikv
                     .store(prev_is_tikv, Ordering::SeqCst);
-                sctx.get_session_vars_mut()
-                    .stmt_ctx_mut()
-                    .index_names
-                    .truncate(prev_index_names_len);
-                sctx.get_session_vars_mut()
-                    .stmt_ctx_mut()
-                    .table_ids
-                    .truncate(prev_table_ids_len);
+                sctx.get_session_vars()
+                    .stmt_ctx()
+                    .truncate_index_names(prev_index_names_len);
+                sctx.get_session_vars()
+                    .stmt_ctx()
+                    .truncate_table_ids(prev_table_ids_len);
                 self.err = Some(err);
                 return None;
             }
@@ -2885,6 +2890,148 @@ impl ExecutorBuilder {
             },
         };
         Some(new_index_look_up_join(parts))
+    }
+
+    /// buildMergeJoin builds MergeJoinExec executor.
+    ///
+    /// The session values the executor reads are taken here (N2). Go's `defaultValues == nil`
+    /// is an empty `DefaultValues` (the planner never sets an empty non-nil slice). The
+    /// executor counter (`ExecutorCounterMergeJoinExec`) is not ported (D14.1 metrics), and
+    /// the `StmtCtx` field is not kept (never read).
+    // go: executorBuilder.buildMergeJoin L2 (session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)
+    pub async fn build_merge_join(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalMergeJoin,
+    ) -> Option<MergeJoinExec> {
+        use tidb_planner::PhysicalPlan as _;
+        let left_exec = Box::pin(self.build(sctx, Some(&v.children()[0]))).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let left_exec = left_exec?;
+
+        let right_exec = Box::pin(self.build(sctx, Some(&v.children()[1]))).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let right_exec = right_exec?;
+        self.build_merge_join_from_child_execs(sctx, v, left_exec, right_exec)
+    }
+
+    /// The part of `buildMergeJoin` after the children are built: tests pass child executors
+    /// (Go's tests give the builder mock plans that return them).
+    // go-part: executorBuilder.buildMergeJoin L1 (after the children are built)
+    pub fn build_merge_join_from_child_execs(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalMergeJoin,
+        left_exec: Box<dyn Executor>,
+        right_exec: Box<dyn Executor>,
+    ) -> Option<MergeJoinExec> {
+        use tidb_planner::PhysicalPlan as _;
+        let mut default_values = v.default_values.clone();
+        if default_values.is_empty() {
+            if v.join_type == JoinType::RightOuterJoin {
+                default_values =
+                    vec![tidb_types::datum::Datum::default(); left_exec.schema().len()];
+            } else {
+                default_values =
+                    vec![tidb_types::datum::Datum::default(); right_exec.schema().len()];
+            }
+        }
+
+        let mut cols_from_children: &[Arc<Column>] = &v.schema().columns;
+        if v.join_type == JoinType::LeftOuterSemiJoin
+            || v.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            cols_from_children = &cols_from_children[..cols_from_children.len() - 1];
+        }
+
+        let left_types: Vec<tidb_parser::types::FieldType> = exec::ret_types(left_exec.as_ref())
+            .iter()
+            .map(|f| (**f).clone())
+            .collect();
+        let right_types: Vec<tidb_parser::types::FieldType> = exec::ret_types(right_exec.as_ref())
+            .iter()
+            .map(|f| (**f).clone())
+            .collect();
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            vec![left_exec, right_exec],
+        );
+        let children_used = mark_children_used_cols(
+            cols_from_children,
+            &[v.children()[0].schema(), v.children()[1].schema()],
+        );
+        let children_used: [Vec<usize>; 2] = [children_used[0].clone(), children_used[1].clone()];
+        let joiner_ctx = JoinerCtx {
+            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            enable_vectorized_expression: vars.enable_vectorized_expression,
+            init_chunk_size: vars.init_chunk_size as usize,
+            max_chunk_size: vars.max_chunk_size as usize,
+        };
+        let joiner = match new_joiner(
+            &joiner_ctx,
+            v.join_type,
+            v.join_type == JoinType::RightOuterJoin,
+            &default_values,
+            v.other_conditions.clone(),
+            &left_types,
+            &right_types,
+            Some(&children_used),
+            false,
+        ) {
+            Ok(j) => j,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
+
+        let left_table =
+            new_merge_join_table(0, v.left_join_keys.clone(), v.left_conditions.clone());
+        let right_table =
+            new_merge_join_table(1, v.right_join_keys.clone(), v.right_conditions.clone());
+
+        let (mut inner_table, outer_table) = if v.join_type == JoinType::RightOuterJoin {
+            (left_table, right_table)
+        } else {
+            (right_table, left_table)
+        };
+        inner_table.is_inner = true;
+
+        // optimizer should guarantee that filters on inner table are pushed down
+        // to tikv or extracted to a Selection.
+        if !inner_table.filters.is_empty() {
+            self.err = Some(tidb_base::errors::annotate(
+                tidb_base::dbterror::exeerrors::ErrBuildExecutor.clone(),
+                "merge join's inner filter should be empty.",
+            ));
+            return None;
+        }
+
+        let core = new_merge_join_core(
+            v.compare_funcs.clone(),
+            joiner,
+            v.join_type.is_outer_join(),
+            v.desc,
+            inner_table,
+            outer_table,
+            MergeJoinCtx {
+                eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+                enable_vectorized_expression: vars.enable_vectorized_expression,
+                // `e.MaxChunkSize()`: read again when the executor opens.
+                max_chunk_size: vars.max_chunk_size as usize,
+            },
+        );
+        // executor_metrics.ExecutorCounterMergeJoinExec.Inc(): the executor metrics (D14.1)
+        // are not ported.
+        Some(new_merge_join_exec(base, core))
     }
 
     /// The index hash join over the index lookup join `buildIndexLookUpJoin` makes, with a
