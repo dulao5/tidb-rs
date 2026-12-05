@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # N6 operator-level benchmark P1 (specs/exceptions/N6-hashagg/spec.md §6.3): tidb-rs
 # `hashagg_bench` (both kernels, one binary) and its Go v8.5.8 counterpart
-# (tools/bench/hashagg/go/n6_hashagg_bench_test.go, same data shape) run alternately in
+# (tools/bench/hashagg/go/hashagg_bench_test.go, same data shape) run alternately in
 # separate processes on the same machine, ROUNDS rounds; the kernel order alternates between
 # rounds. p1_summary.py turns the outputs into the report table (median over rounds of the
 # per-process medians, 95% confidence interval, ratios).
@@ -31,8 +31,8 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
 # The Go file joins pkg/executor through an overlay: the reference tree is not modified.
-printf '{"Replace":{"%s":"%s"}}\n' "$TIDB_SRC/pkg/executor/zz_n6_hashagg_bench_test.go" \
-  "$root/tools/bench/hashagg/go/n6_hashagg_bench_test.go" >"$out/overlay.json"
+printf '{"Replace":{"%s":"%s"}}\n' "$TIDB_SRC/pkg/executor/zz_hashagg_bench_test.go" \
+  "$root/tools/bench/hashagg/go/hashagg_bench_test.go" >"$out/overlay.json"
 (cd "$TIDB_SRC" && go test -c -overlay "$out/overlay.json" -o "$out/executor.test" ./pkg/executor)
 
 rust_bin=$(cd "$root" && cargo test -p tidb-executor --release --lib --no-run --message-format=json |
@@ -46,7 +46,7 @@ for l in sys.stdin:
 export HASHAGG_BENCH_RUNS=$runs
 # The Go test binary runs in its package directory (it loads testdata/ at start).
 go_bench() {
-  (cd "$TIDB_SRC/pkg/executor" && N6_GO_BENCH=1 "$out/executor.test" -test.run '^TestN6HashAggBench$' -test.v 2>&1) |
+  (cd "$TIDB_SRC/pkg/executor" && HASHAGG_GO_BENCH=1 "$out/executor.test" -test.run '^TestHashAggBench$' -test.v 2>&1) |
     grep -o 'hashagg_bench key=.*' >>"$out/go.txt"
 }
 for i in $(seq 1 "$rounds"); do

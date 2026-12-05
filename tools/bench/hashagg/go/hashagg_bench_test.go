@@ -33,7 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/mock"
 )
 
-func n6List(name, def string) []string {
+func hashAggBenchList(name, def string) []string {
 	v := os.Getenv(name)
 	if v == "" {
 		v = def
@@ -41,27 +41,27 @@ func n6List(name, def string) []string {
 	return strings.Split(v, ",")
 }
 
-func n6CPU() float64 {
+func hashAggBenchCPU() float64 {
 	var ru syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
 	return float64(ru.Utime.Nano()+ru.Stime.Nano()) / 1e6
 }
 
-func n6Med(v []float64) (float64, float64, float64) {
+func hashAggBenchMedian(v []float64) (float64, float64, float64) {
 	sort.Float64s(v)
 	return v[len(v)/2], v[0], v[len(v)-1]
 }
 
-func TestN6HashAggBench(t *testing.T) {
-	if os.Getenv("N6_GO_BENCH") == "" {
-		t.Skip("set N6_GO_BENCH=1")
+func TestHashAggBench(t *testing.T) {
+	if os.Getenv("HASHAGG_GO_BENCH") == "" {
+		t.Skip("set HASHAGG_GO_BENCH=1")
 	}
 	const rows = 1000000
-	runs, _ := strconv.Atoi(n6List("HASHAGG_BENCH_RUNS", "7")[0])
-	for _, key := range n6List("HASHAGG_BENCH_KEYS", "int,str") {
-		for _, ndvS := range n6List("HASHAGG_BENCH_NDV", "10,1000,100000,1000000") {
+	runs, _ := strconv.Atoi(hashAggBenchList("HASHAGG_BENCH_RUNS", "7")[0])
+	for _, key := range hashAggBenchList("HASHAGG_BENCH_KEYS", "int,str") {
+		for _, ndvS := range hashAggBenchList("HASHAGG_BENCH_NDV", "10,1000,100000,1000000") {
 			ndv, _ := strconv.Atoi(ndvS)
-			for _, concS := range n6List("HASHAGG_BENCH_CONC", "1,5") {
+			for _, concS := range hashAggBenchList("HASHAGG_BENCH_CONC", "1,5") {
 				conc, _ := strconv.Atoi(concS)
 				ctx := mock.NewContext()
 				ctx.GetSessionVars().InitChunkSize = variable.DefInitChunkSize
@@ -124,7 +124,7 @@ func TestN6HashAggBench(t *testing.T) {
 					src.PrepareChunks()
 					chk := exec.NewFirstChunk(e)
 					bg := context.Background()
-					c0 := n6CPU()
+					c0 := hashAggBenchCPU()
 					t0 := time.Now()
 					if err := e.Open(bg); err != nil {
 						t.Fatal(err)
@@ -140,7 +140,7 @@ func TestN6HashAggBench(t *testing.T) {
 						groups += chk.NumRows()
 					}
 					walls = append(walls, float64(time.Since(t0).Nanoseconds())/1e6)
-					cpus = append(cpus, n6CPU()-c0)
+					cpus = append(cpus, hashAggBenchCPU()-c0)
 					if err := e.Close(); err != nil {
 						t.Fatal(err)
 					}
@@ -148,8 +148,8 @@ func TestN6HashAggBench(t *testing.T) {
 						t.Fatalf("groups %d != ndv %d", groups, ndv)
 					}
 				}
-				c, cmin, cmax := n6Med(cpus)
-				w, wmin, wmax := n6Med(walls)
+				c, cmin, cmax := hashAggBenchMedian(cpus)
+				w, wmin, wmax := hashAggBenchMedian(walls)
 				fmt.Printf("hashagg_bench key=%s ndv=%7d conc=%d kernel=go cpu=%9.2fms [%.2f,%.2f] wall=%9.2fms [%.2f,%.2f] runs=%d\n",
 					key, ndv, conc, c, cmin, cmax, w, wmin, wmax, runs)
 			}

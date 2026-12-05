@@ -28,7 +28,7 @@
 
 ## 2. P1 算子级（`hashagg_bench`）
 
-方法：`tools/bench/hashagg/p1.sh -n 10 -r 5`。每轮一个 tidb-rs 进程（两种内核，轮间交替先后）和一个 Go 进程（`TestN6HashAggBench`，同样的数据形状：10⁶ 行 `(v DOUBLE, g)`，`g = i % NDV`，`SUM(v) + FIRST_ROW(v) GROUP BY g`，并发度 1 与 5），每个进程每个用例跑 5 次取中位数；表中是 10 轮的中位数和 95% bootstrap 置信区间，比值是同一轮内的比值。CPU 是进程 CPU（`getrusage`），峰值是算子 tracker 的 `max_consumed`（Go 侧不报）。
+方法：`tools/bench/hashagg/p1.sh -n 10 -r 5`。每轮一个 tidb-rs 进程（两种内核，轮间交替先后）和一个 Go 进程（`TestHashAggBench`，同样的数据形状：10⁶ 行 `(v DOUBLE, g)`，`g = i % NDV`，`SUM(v) + FIRST_ROW(v) GROUP BY g`，并发度 1 与 5），每个进程每个用例跑 5 次取中位数；表中是 10 轮的中位数和 95% bootstrap 置信区间，比值是同一轮内的比值。CPU 是进程 CPU（`getrusage`），峰值是算子 tracker 的 `max_consumed`（Go 侧不报）。
 
 ### 2.1 arm64（P1 的判定数据）
 
