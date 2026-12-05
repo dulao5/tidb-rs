@@ -198,7 +198,7 @@ Go 的 `EXPLAIN ANALYZE`（3 次）中 root `HashAgg` 的 partial + final `tot_e
 
 ## 5. 后续
 
-- weekly：合入后的第一个 weekly 周期，结果类部分（除 `sysbench`）的 tidb-rs 以 `TIDB_RS_HASHAGG_KERNEL=compare-strict` 运行（`tools/weekly/run.sh`），两种内核在同样的键上比对，不一致时语句失败并被结果比对报告。之后删除这几行（跟踪 issue 见 PR）。这个周期 tpch / tpcc 的耗时数字含比对开销，不与其他周期比较。
+- weekly：合入后的第一个 weekly 周期，结果类部分（除 `sysbench`）的 tidb-rs 以 `TIDB_RS_HASHAGG_KERNEL=compare-strict` 运行（`tools/weekly/run.sh`），两种内核在同样的键上比对，不一致时语句失败并被结果比对报告。之后删除这几行（#772）。这个周期 tpch / tpcc 的耗时数字含比对开销，不与其他周期比较。
 - P3（Q13、Q17、Q18 全语句）在 VS-Join 可用后补测，不阻塞本步（spec §6.3）。
 - L1 内核的去留是第 4 步（spec §7）。
 
