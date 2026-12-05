@@ -165,8 +165,18 @@ impl RowContainer {
     }
 
     /// Reset resets RowContainer.
-    // go: RowContainer.Reset L1
+    // go: RowContainer.Reset L2 (the write locks are skipped when the records are not shared: with `&mut self` and no shallow copy alive, no read guard exists and no one can contend)
     pub fn reset(&mut self) -> Result<(), Error> {
+        if let Some(records) = Arc::get_mut(&mut self.m.records) {
+            if let Some(d) = &records.in_disk {
+                match *d {}
+            }
+            return records
+                .in_memory
+                .as_mut()
+                .expect("RowContainer used after Close (Go: nil List)")
+                .reset();
+        }
         let guards = self.m.lock();
         let r = (|| {
             if let Some(d) = &self.m.records.in_disk {

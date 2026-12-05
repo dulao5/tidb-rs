@@ -864,6 +864,13 @@ impl Chunk {
         self.sel = sel;
     }
 
+    /// `SetSel(nil)` that hands the old selection back, so a caller that sets a new one per
+    /// group reuses its buffer (Go's caller shares one slice with the chunk).
+    // glue: SetSel(nil) returning the previous sel (buffer reuse)
+    pub fn take_sel(&mut self) -> Option<Vec<usize>> {
+        self.sel.take()
+    }
+
     /// CloneEmpty returns an empty chunk that has the same schema with current chunk
     // go: Chunk.CloneEmpty L1
     pub fn clone_empty(&self, max_capacity: usize) -> Chunk {
