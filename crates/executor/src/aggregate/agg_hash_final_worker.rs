@@ -1,6 +1,8 @@
 //! go-file: pkg/executor/aggregate/agg_hash_final_worker.go
 //!
-//! Final worker of parallel `HashAggExec` (D12.3 part B2).
+//! Final worker of parallel `HashAggExec` (D12.3 part B2). The worker is a shell (N6 step 1,
+//! Rule 14 split): channels, error reporting, stats and the `CheckpointStride` awaits; the
+//! merge and the emission run as budgeted synchronous steps of [`HashAggFinalCore`].
 //!
 //! Mapping differences from Go (spec §4):
 //! - Per-row loops (`mergeInputIntoResultMap` and `generateResultAndSend`) include
@@ -24,18 +26,18 @@ use tidb_runtime::{CheckpointStride, DoneGuard, WaitGroup};
 use tidb_sessionctx::exprctx::EvalContextRef;
 use tokio::sync::mpsc;
 
-use crate::aggfuncs::AggPartialResultMapper;
 use crate::exec::ExecCtx;
 
 use super::agg_hash_base_worker::{BaseHashAggWorker, wait_finish};
-use super::agg_hash_executor::nil_agg_func;
 use super::agg_spill::ParallelHashAggSpillHelper;
 use super::agg_util::{
     AggWorkerStat, recovery_hash_agg, update_exec_time, update_wait_time, update_worker_time,
 };
+use super::core::{HashAggFinalCore, L1GroupTable};
 
-/// Checkpoint stride for per-group loops in the final worker (spec §4.7, N3-A1 §3.1 item 5).
-const FINAL_WORKER_CHECKPOINT_STRIDE: u32 = 100;
+/// Checkpoint stride for per-group loops in the final worker (spec §4.7, N3-A1 §3.1 item 5):
+/// the KILL check (and cooperative yield) runs before group 0, 100, 200, ... of each loop.
+const FINAL_WORKER_CHECKPOINT_STRIDE: usize = 100;
 
 /// `AfFinalResult` carries either a finalized result chunk (with its give-back channel) or
 /// an error from a worker/fetcher to the main `parallelExec` loop.
@@ -83,8 +85,9 @@ impl Drop for WaitTimeGuard<'_> {
 pub struct HashAggFinalWorker {
     pub(crate) base: BaseHashAggWorker,
 
-    pub(crate) partial_result_map: AggPartialResultMapper<ColAlloc>,
-    pub(crate) input_rx: mpsc::Receiver<AggPartialResultMapper<ColAlloc>>,
+    /// The synchronous algorithm state (the result table).
+    pub(crate) core: HashAggFinalCore<L1GroupTable>,
+    pub(crate) input_rx: mpsc::Receiver<L1GroupTable>,
     pub(crate) output_tx: mpsc::Sender<AfFinalResult>,
     pub(crate) final_result_holder_rx: mpsc::Receiver<Chunk>,
     pub(crate) final_result_holder_tx: mpsc::Sender<Chunk>,
@@ -96,7 +99,7 @@ pub struct HashAggFinalWorker {
 
 impl HashAggFinalWorker {
     // go: HashAggFinalWorker.getPartialInput L2 (async tokio::select!; WaitTimeGuard for defer updateWaitTime)
-    async fn get_partial_input(&mut self) -> Option<AggPartialResultMapper<ColAlloc>> {
+    async fn get_partial_input(&mut self) -> Option<L1GroupTable> {
         let _wait_guard = WaitTimeGuard {
             stats: self.base.stats.as_deref(),
             start: Instant::now(),
@@ -108,40 +111,28 @@ impl HashAggFinalWorker {
     }
 
     // go: HashAggFinalWorker.mergeInputIntoResultMap L2 (async: CheckpointStride in merge loop per spec §4.7; A1 TrackedAlloc checkpoint; fast path skips empty input maps)
-    async fn merge_input_into_result_map(
-        &mut self,
-        input: AggPartialResultMapper<ColAlloc>,
-    ) -> Result<(), Error> {
-        // Fast path: skip iterating, flushing, and checkpointing empty partition maps.
-        // (This also originally avoided a hashbrown 0.17.1 allocator leak on zero-capacity
-        // `HashMap::into_iter()`, which is fixed at the root by bumping hashbrown to 0.17.2.)
-        if input.m.is_empty() {
+    async fn merge_input_into_result_map(&mut self, input: L1GroupTable) -> Result<(), Error> {
+        // Fast paths (empty input; first input becomes the result table) in `begin_merge`.
+        let Some(mut src) = self.core.begin_merge(input) else {
             return Ok(());
-        }
-        // As w.partialResultMap is empty when we get the first input, directly assign it.
-        if self.partial_result_map.m.is_empty() {
-            self.partial_result_map = input;
-            return Ok(());
-        }
+        };
 
         let exec_start = Instant::now();
         let eval_ctx = &*self.eval_ctx;
         let exec_ctx = self.exec_ctx.clone();
-        let mut stride = CheckpointStride::new(FINAL_WORKER_CHECKPOINT_STRIDE);
+        // Every call checks; `until` counts the groups left before the next check, so the
+        // check runs before group 0, 100, 200, ... and never after the last group.
+        let mut stride = CheckpointStride::new(1);
+        let mut until = 0;
 
-        for (key, mut value) in input.m {
-            stride.checkpoint(&exec_ctx).await?;
-            if let Some(dst_val) = self.partial_result_map.m.get_mut(&key) {
-                for (j, af) in self.base.agg_funcs.iter().enumerate() {
-                    nil_agg_func(af)?.merge_partial_result(
-                        eval_ctx,
-                        &mut value[j],
-                        &mut dst_val[j],
-                    )?;
-                }
-            } else {
-                self.partial_result_map.set(key, value);
+        while src.len() > 0 {
+            if until == 0 {
+                stride.checkpoint(&exec_ctx).await?;
+                until = FINAL_WORKER_CHECKPOINT_STRIDE;
             }
+            until -= self
+                .core
+                .merge_step(&mut src, until, &self.base.agg_funcs, eval_ctx)?;
         }
 
         self.base.alloc.flush();
@@ -166,34 +157,37 @@ impl HashAggFinalWorker {
         &mut self,
         mut result: Chunk,
     ) -> Result<Option<Chunk>, Error> {
-        let mut stride = CheckpointStride::new(FINAL_WORKER_CHECKPOINT_STRIDE);
+        // Every call checks; `until` counts the groups left before the next check, so the
+        // check runs before group 0, 100, 200, ... (counting across full chunks) and never
+        // after the last group.
+        let mut stride = CheckpointStride::new(1);
+        let mut until = 0;
 
         // Drain keys/values out of the map so partial results are freed as rows are emitted.
-        let mut map = std::mem::replace(
-            &mut self.partial_result_map,
-            crate::aggfuncs::new_agg_partial_result_mapper_in(
-                ColAlloc::Tracked(self.base.alloc.clone()),
-                0,
-            ),
-        );
+        let mut groups = self
+            .core
+            .take_groups(ColAlloc::Tracked(self.base.alloc.clone()));
         let exec_ctx = self.exec_ctx.clone();
-        for (_, mut results) in map.m.drain() {
-            stride.checkpoint(&exec_ctx).await?;
+        while groups.len() > 0 {
+            if until == 0 {
+                stride.checkpoint(&exec_ctx).await?;
+                until = FINAL_WORKER_CHECKPOINT_STRIDE;
+            }
             let eval_ctx = &*self.eval_ctx;
-            for (j, af) in self.base.agg_funcs.iter().enumerate() {
-                let f = nil_agg_func(af)?;
-                // Ruling R21 (#384, owner 2026-11-25): propagate AppendFinalResult2Chunk errors
-                // instead of Go v8.5.8's log-and-continue (which misaligns chunk columns or
-                // panics on out-of-range reads), matching unparallelExec and StreamAggExec.
-                // log-skip: HashAggFinalWorker.generateResultAndSend:127 Ruling R21 (#384) propagates AppendFinalResult2Chunk errors instead of log-and-continue
-                f.append_final_result2_chunk(eval_ctx, &mut results[j], &mut result)?;
-            }
+            // Ruling R21 (#384, owner 2026-11-25): propagate AppendFinalResult2Chunk errors
+            // instead of Go v8.5.8's log-and-continue (which misaligns chunk columns or
+            // panics on out-of-range reads), matching unparallelExec and StreamAggExec.
+            // log-skip: HashAggFinalWorker.generateResultAndSend:127 Ruling R21 (#384) propagates AppendFinalResult2Chunk errors instead of log-and-continue
+            let (n, full) = self.core.emit_step(
+                &mut groups,
+                &mut result,
+                until,
+                &self.base.agg_funcs,
+                eval_ctx,
+            )?;
+            until -= n;
 
-            if self.base.agg_funcs.is_empty() {
-                result.set_num_virtual_rows(result.num_rows() + 1);
-            }
-
-            if result.is_full() {
+            if full {
                 let send_msg = AfFinalResult::chunk(result, self.final_result_holder_tx.clone());
                 let sent = tokio::select! {
                     _ = wait_finish(&mut self.base.finish_ch) => false,
@@ -315,8 +309,7 @@ impl HashAggFinalWorker {
             recovery_hash_agg(&self.output_tx, r, bt).await;
         }
         // Release partialResultMap bytes into TrackedAlloc before Done.
-        self.partial_result_map.m.clear();
-        self.partial_result_map.m.shrink_to_fit();
+        self.core.clear_and_shrink();
         self.base.alloc.flush();
         update_worker_time(self.base.stats.as_deref(), start);
         drop(wg_guard);

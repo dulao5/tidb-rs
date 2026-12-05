@@ -1922,6 +1922,8 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
 
     // 6. Final worker CheckpointStride KILL hook returns ErrQueryInterrupted inside merge/output.
     {
+        use super::core::GroupTable;
+
         let sctx = parallel_ctx(2, 2);
         let killer = sctx.sql_killer();
         let tracker = new_tracker(99, -1);
@@ -1944,19 +1946,17 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
             .unwrap(),
         );
         // Send two partial maps so mergeInputIntoResultMap enters the merge loop, and arm KILL.
-        let mut m1 =
-            crate::aggfuncs::new_agg_partial_result_mapper_in(ColAlloc::Tracked(alloc.clone()), 0);
-        let mut m2 =
-            crate::aggfuncs::new_agg_partial_result_mapper_in(ColAlloc::Tracked(alloc.clone()), 0);
+        let mut m1 = super::core::L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()));
+        let mut m2 = super::core::L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()));
         let k1 =
             super::agg_hash_executor::tracked_key_box(&[1u8], ColAlloc::Tracked(alloc.clone()));
         let k2 =
             super::agg_hash_executor::tracked_key_box(&[2u8], ColAlloc::Tracked(alloc.clone()));
-        m1.set(
+        m1.insert_group(
             k1,
             allocator_api2::vec::Vec::new_in(ColAlloc::Tracked(alloc.clone())),
         );
-        m2.set(
+        m2.insert_group(
             k2,
             allocator_api2::vec::Vec::new_in(ColAlloc::Tracked(alloc.clone())),
         );
@@ -1974,10 +1974,9 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
                 Arc::clone(&tracker),
                 alloc,
             ),
-            partial_result_map: crate::aggfuncs::new_agg_partial_result_mapper_in(
+            core: super::core::HashAggFinalCore::new(super::core::L1GroupTable::new_in(
                 ColAlloc::Global,
-                0,
-            ),
+            )),
             input_rx,
             output_tx,
             final_result_holder_rx: holder_rx,
