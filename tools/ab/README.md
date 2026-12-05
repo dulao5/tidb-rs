@@ -249,8 +249,9 @@ Outcome per statement:
   connections, not as skipped reads.
   Also `privileges diverged`: the reads of a connection whose account's rows in a privilege
   table (`mysql.user`, `db`, `tables_priv`, `columns_priv`, `global_priv`, `global_grants`,
-  `role_edges`, `default_roles`) were written directly by INSERT / REPLACE / UPDATE / DELETE,
-  until `FLUSH PRIVILEGES` or an account statement (GRANT, REVOKE, CREATE / DROP / ALTER /
+  `role_edges`, `default_roles`) were written directly by INSERT / REPLACE / UPDATE / DELETE
+  (the table must be the statement's target, qualified or bare after `USE mysql`; reading one
+  in a subquery or `INSERT .. SELECT` does not count), until `FLUSH PRIVILEGES` or an account statement (GRANT, REVOKE, CREATE / DROP / ALTER /
   RENAME USER or ROLE, SET PASSWORD) makes Go reload its cache. Go's cache predates the write;
   B reloads in the background and may load the rows after it (`executor/simple`
   TestFlushPrivileges), as a second Go TiDB would. The accounts are matched against the

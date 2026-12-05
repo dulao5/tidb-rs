@@ -94,6 +94,9 @@ impl FileCounts {
 struct Conn {
     /// The account both sides logged in as (lower case).
     user: String,
+    /// The current database on A (lower case; `USE` changes it): a bare table name in a write
+    /// resolves against it (`mysqltest::privilege_dml_names`).
+    db: String,
     a: Side,
     b: Side,
     /// Why B could not log in, if it could not.
@@ -695,6 +698,7 @@ impl Runner<'_> {
         }
         Ok(Conn {
             user: user.to_lowercase(),
+            db: db.unwrap_or_default().to_lowercase(),
             a,
             b,
             b_login,
@@ -893,10 +897,13 @@ impl Runner<'_> {
             return out;
         }
 
+        if !a_failed && let Some(db) = mysqltest::use_target(sql) {
+            conn.db = db;
+        }
         match class {
             Class::Write => {
                 if !a_failed {
-                    if let Some(names) = mysqltest::privilege_dml_names(sql) {
+                    if let Some(names) = mysqltest::privilege_dml_names(sql, &conn.db) {
                         self.privilege_dml.extend(names);
                     } else if mysqltest::reloads_privileges(sql) {
                         self.privilege_dml.clear();
