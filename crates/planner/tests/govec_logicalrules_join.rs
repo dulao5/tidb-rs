@@ -57,22 +57,10 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// input plan: Go's builder folds `IFNULL(<NOT NULL column>, c)` into a CAST of the column.
 /// Each such step is also pinned by statement in `IFNULL_BOUNDARY`.
 ///
-/// `cast-not-null`: one record whose only difference after the predicate push down is the
-/// NOT NULL flag of such a CAST (Go 128, tidb-rs 129). Go's `tryToReplaceCond` rebuilds the
-/// function with the original function's own type pointer
-/// (`pkg/expression/constant_propagation.go:206`, `GetType` returns `RetType` itself), and
-/// `BuildCastFunctionWithCheck` clears `NotNullFlag` on it in place when the substituted
-/// argument is nullable (`pkg/expression/builtin_cast.go:2466-2471`), so the original CAST,
-/// still kept on the DataSource, loses NOT NULL too; tidb-rs's `try_to_replace_cond` clones
-/// the type. Expression layer, not this block; issue #746 ports the aliasing as Go does
-/// (D09.3 spec §10.4). Pinned by statement in `CAST_NOT_NULL_ALIAS`.
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("predicate_push_down:D08.9", IFNULL_BOUNDARY.len()),
-    (
-        "predicate_push_down:cast-not-null",
-        CAST_NOT_NULL_ALIAS.len(),
-    ),
-];
+/// One record used to differ only in the NOT NULL flag of such a CAST (Go's
+/// `tryToReplaceCond` clears it on the original CAST through the shared type pointer); the
+/// expression layer now does the same (#746, D09.3 spec §10.4), and the record equals Go.
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[("predicate_push_down:D08.9", IFNULL_BOUNDARY.len())];
 
 /// The steps of `predicate_push_down:D08.9`, as `<rules> <statement>` (the record's rule list
 /// as JSON, a space, the statement), in vector order.
@@ -91,11 +79,6 @@ const IFNULL_BOUNDARY: &[&str] = &[
     r#"["column_prune","build_keys","aggregation_eliminate","projection_eliminate","constant_propagation","convert_outer_to_inner","predicate_push_down","predicate_simplification","topn_push_down","column_prune"] SELECT * FROM t2 x0 LEFT JOIN t1 x1 ON x0.b = x1.a AND IFNULL(x0.b, 0) = 2 RIGHT JOIN t1 x2 ON x0.a = x2.b WHERE x1.a >= 7 AND (x0.d IS NOT NULL OR x2.b < 4)"#,
     r#"["constant_propagation","convert_outer_to_inner","predicate_push_down","topn_push_down","column_prune"] SELECT x0.a, x0.c, x2.a FROM t2 x0 JOIN t2 x1 ON x0.b = x1.c RIGHT JOIN t3 x2 ON x1.a = x2.b AND x2.d > x0.d WHERE x0.a = x1.c AND (x2.b != 4 AND x0.d + 1 > 5) OR (x0.d != 5 AND IFNULL(x2.b, 1) = 1)"#,
     r#"["column_prune","build_keys","aggregation_eliminate","projection_eliminate","constant_propagation","convert_outer_to_inner","predicate_push_down","predicate_simplification","topn_push_down","column_prune"] SELECT x0.d, x2.d, x2.a FROM t3 x0 JOIN t4 x1 ON x0.c = x1.b LEFT JOIN t4 x2 ON x1.a = x2.b AND x1.d > 6 WHERE x2.b + 2 > 9 AND (x0.b < 1 OR IFNULL(x0.c, 0) = 1) ORDER BY x1.a LIMIT 4"#,
-];
-
-/// The steps of `predicate_push_down:cast-not-null` (#746), in the same form.
-const CAST_NOT_NULL_ALIAS: &[&str] = &[
-    r#"["constant_propagation","convert_outer_to_inner","predicate_push_down","topn_push_down","column_prune"] SELECT x1.b, x1.a, x0.b FROM t1 x0 JOIN t4 x1 ON x0.a = x1.c AND IFNULL(x0.a, 0) = 0 RIGHT JOIN t4 x2 ON x0.c = x2.a AND (x2.c != 1 AND x1.c IS NOT NULL) OR (x2.b > x2.b AND x2.c IS NOT NULL)"#,
 ];
 
 /// The fewest `join` records the committed vectors must hold (the tracker's coverage minimum).
@@ -282,15 +265,10 @@ fn govec_logicalrules_join() {
                         steps_equal += 1;
                     } else if args[1].as_str().unwrap().contains("IFNULL") {
                         let key = format!("{} {}", args[3], args[1].as_str().unwrap());
-                        let bucket = if CAST_NOT_NULL_ALIAS.contains(&key.as_str()) {
-                            "cast-not-null"
-                        } else {
-                            "D08.9"
-                        };
                         if list_blocked {
-                            eprintln!("blocked {rname}:{bucket}: {key}");
+                            eprintln!("blocked {rname}:D08.9: {key}");
                         }
-                        *blocked.entry(format!("{rname}:{bucket}")).or_default() += 1;
+                        *blocked.entry(format!("{rname}:D08.9")).or_default() += 1;
                         pinned_steps.push(key);
                         stopped = true;
                         break;
@@ -358,16 +336,12 @@ fn govec_logicalrules_join() {
     );
     assert!(diffs.is_empty(), "{} differences", diffs.len());
     assert_eq!(blocked, pinned, "boundary counts changed");
-    let mut want_sorted: Vec<&str> = IFNULL_BOUNDARY
-        .iter()
-        .chain(CAST_NOT_NULL_ALIAS)
-        .copied()
-        .collect();
+    let mut want_sorted: Vec<&str> = IFNULL_BOUNDARY.to_vec();
     want_sorted.sort_unstable();
     let mut got_sorted: Vec<&str> = pinned_steps.iter().map(String::as_str).collect();
     got_sorted.sort_unstable();
     assert_eq!(
         got_sorted, want_sorted,
-        "the statements at the IFNULL / CAST NOT NULL boundaries changed"
+        "the statements at the IFNULL boundary changed"
     );
 }
