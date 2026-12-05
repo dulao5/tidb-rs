@@ -177,11 +177,13 @@ converge（`--part specs/VS-Join/functions.tsv --item VSJ-06`）：D10.8 24/24�
 ### 9.5 与 Go 的差异
 
 1. 裁剪结果不写回计划（§9.2 第 1 条，Go `point_get_plan.go` `PrunePartitionsAndValues` 末尾的 `p.Handles = ...` / `p.IndexValues = ...` / `p.PartitionIdxs = ...`）。Go 之后读到的计划（例如 `EXPLAIN ANALYZE` 的执行信息、同一缓存计划的下一次执行）看到的是裁剪后的值；Rust 的计划总是原值。EXPLAIN 是 VSJ-07 的，届时由执行器提供裁剪后的值。
+   - **对计划缓存的可见影响**（评审在 Go v8.5.8 上验证）：Go 把去重后的 `Handles`、去掉 NULL 的 `IndexValues` 写回缓存计划，下一次执行时 `rebuildRange` 的长度检查失败，Go 不命中缓存而重新生成计划，并给出警告 `skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff`（唯一索引为 `IndexValue length diff`；Go 自己的测试 `plan_cache_partition_table_test.go:259`、`:742-744`）。Rust 保留原长度，所以命中缓存。例：`prepare s from 'select * from ti where id in (?,?)'`，先用 `(1,1)` 执行（去重后只剩 1 个 handle），再用 `(1,2)` 执行，`@@last_plan_from_cache` 在 Go 为 0、在 Rust 为 1；`uk in (?,?)` 先用 `(NULL,1)` 再用 `(1,2)` 同理。返回的行相同，不同的是是否命中缓存、这条警告和 Go 的重新生成计划。这属于计划缓存的元数据和警告文本（宪章第 9.3 条不比较的部分），是否保留为记录在案的差异，由 Maya 按宪章决定（见 #754 的讨论）。
+   - 目前在节点上还走不到这条路径：二进制协议 `COM_STMT_PREPARE` 准备 `... IN (?,?)` 时，原型 IR 在进入新栈之前就返回 `1235 This version of TiDB doesn't yet support 'IN'`（`crates/sql/src/ir.rs:805`，早于本 PR）。所以预处理语句的批量点查及其缓存重建，在节点上暂时无法到达。
 2. 根计划不调用 `ToPB`（§9.2 第 3 条）：Go 调用后得到 nil，结果相同。
 
 ### 9.6 测试
 
-- **govec `fastplan` 的 `fast`**：原来停在 `blocked-by:D10.8` 的 14 条中，13 条与 Go 相同，1 条打开了优化器 trace，停在 D10.9（`EXPECTED_BLOCKED` 中的 `("D10.9", "Batch_Point_Get", 1)`）。现在为 1850 条与 Go 相同，131 条停在边界桩。tracker 的生成器为批量点查补了全部字段（`fpBatchOut`：handle、索引值及其参数、列、schema、`MemoryUsage`、`PrunePartitionsAndValues` 的结果），并新增 `sys/fast_batch`（42 条语句 × 各会话设置）和 `sys/fast_batch_sess`（会话变量的特殊组合）。新字段的向量要由 tracker CI 重新生成（amd64 与 arm64），在提交之前，回放只比较旧向量记录的字段（`trim_batch_to_go`）。
+- **govec `fastplan` 的 `fast`**：原来停在 `blocked-by:D10.8` 的 14 条中，13 条与 Go 相同，1 条打开了优化器 trace，停在 D10.9（`EXPECTED_BLOCKED` 中的 `("D10.9", "Batch_Point_Get", 1)`）。现在为 1850 条与 Go 相同，131 条停在边界桩。tracker 的生成器为批量点查补了全部字段（`fpBatchOut`：handle、索引值及其参数、列、schema、`MemoryUsage`、`PrunePartitionsAndValues` 的结果），并新增 `sys/fast_batch`（42 条语句 × 各会话设置）和 `sys/fast_batch_sess`（会话变量的特殊组合）。新字段的向量要由 tracker CI 重新生成（amd64 与 arm64），在提交之前，回放只比较旧向量记录的字段（`trim_batch_to_go`）。tracker CI 生成的新向量（run 47458047002，amd64 与 arm64）已经提交（tracker#191 `55eb8e2`，本仓库 `f1ad259e`）；关掉 `trim_batch_to_go`、`align_batch_to_go`、`without_batch_point_get_pb` 后，三个领域都是 0 差异，这三个过渡开关已经不起作用。
 - **govec `findbest`**：原来固定的 7 条 `D10.8` 差异去掉，0 diff；tracker 的 `fbDump` 为批量点查补了表、handle、索引、索引值、访问条件、`keep_order`、`desc`，旧向量只有 `other` 标记，回放对旧向量按 Go 记录的键比较（`align_batch_to_go`）。
 - **govec `postprocess`**：原来固定的 `D10.8` 差异（缺 6、计划 2）去掉；批量点查列入 `has_point_get`，旧向量中 Go 对含 `Batch_Point_Get` 的根计划记下了 `pb`，回放对旧向量去掉它（重新生成后 Go 一侧也不再记录）。
 - **单测**（`core/point_get_plan/tests.rs`）：`batch_trivial_methods`（`Clone` 的错误文本、`Cost` / `SetCost`、`Attach2Task` / `ToPB` 为空、`GetAvgRowSize` 停在 D10.5）、`batch_prune_deduplicates_handles`（去重保持首次出现的顺序、计划不变、分区表停在 D06.4）、`batch_prune_drops_null_index_values`（去掉 NULL 值、唯一索引不返回 handle、分区表停在 D06.4、全局索引不裁剪）。
