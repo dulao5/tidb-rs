@@ -2400,6 +2400,17 @@ impl QueryCtx for PocSessionCtx {
         }
     }
 
+    /// Releases the PoC statement's metadata-lock entry (`StmtGuard`, held while its response
+    /// is written) and records its statement metrics, as `ClientConn::run` of the retired
+    /// `tidb-mysql-protocol` engine did. Without this the entry stayed registered until the
+    /// connection's next statement (`begin_command`), so an idle connection whose last
+    /// statement fell back to the PoC held back every DDL on the tables it read (#729).
+    /// The server engine does not time the response write separately, so the phase timing's
+    /// `Write` share is folded into `Total`.
+    fn command_done(&mut self, total: Duration) {
+        self.session.command_done(Duration::ZERO, total);
+    }
+
     fn set_connection_info(
         &mut self,
         info: tidb_sessionctx::variable::session_methods::ConnectionInfo,
@@ -5085,6 +5096,9 @@ mod tests {
             }
             fn reset_packet_bytes(&self) {
                 self.0.reset_packet_bytes()
+            }
+            fn command_done(&mut self, total: Duration) {
+                self.0.command_done(total)
             }
             fn set_in_multi_stmts(&mut self, b: bool) {
                 self.0.set_in_multi_stmts(b)
