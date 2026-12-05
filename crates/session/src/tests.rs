@@ -1394,6 +1394,27 @@ fn sbtest_info_schema_and(
     Arc::new(block_on(b.build(1)))
 }
 
+/// Repro, not a fix: a condition on a string column whose `FieldType` has an empty collation
+/// panics in the planner (`invalid memory address or nil pointer dereference`, raised by
+/// `new_field_type_with_collation`, crates/types/src/field_type.rs). Path: statistics
+/// derivation of the DataSource (`derive_stats_by_filter` -> `selectivity` ->
+/// `get_mask_and_ranges` -> `build_column_range` -> ranger `new_field_type_for_ranger`), which
+/// builds the range field type with `NewFieldTypeWithCollation(tp, col.GetCollate(), ...)`.
+/// Go v8.5.8 does the same (`util/ranger/ranger.go:797`, `types/field_type.go:56`: the
+/// `*Collation` of an unknown name is nil and `coll.CharsetName` dereferences it), so this is
+/// Go's behaviour. Only the hand-built fixture (`sbtest_info_schema`, `c` without charset and
+/// collation) reaches it here: TiDB's DDL always fills the collation of a string column. Kept
+/// ignored as a record until the maintainer decides; run with `--ignored` to see the panic.
+#[test]
+#[ignore = "repro of a panic Go has too; only a fixture without collation reaches it"]
+#[should_panic(expected = "invalid memory address or nil pointer dereference")]
+fn string_condition_on_a_column_without_collation_panics() {
+    let store = MockStore::new(10);
+    let mut s = sbtest_session(&store);
+    let sql = "SELECT c FROM sbtest1 WHERE c = 'c03'";
+    let _ = block_on(s.execute_stmt(parse(sql), sql));
+}
+
 /// A session over `store` whose domain InfoSchema has `test.sbtest1`, with
 /// `tidb_enable_metadata_lock` on (Go's default; read at transaction start).
 fn sbtest_session(store: &Arc<MockStore>) -> Session {
