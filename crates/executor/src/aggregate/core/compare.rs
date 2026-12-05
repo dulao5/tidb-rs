@@ -32,6 +32,9 @@ pub(crate) struct CompareCtx {
     pub(crate) hasher: FlatHasher,
     pub(crate) seed: u64,
     pub(crate) strict: bool,
+    /// Whether the executor has been opened with this kernel before (a reopen, e.g. the inner
+    /// side of an apply, logs the new seed at debug level only).
+    pub(crate) opened: bool,
     /// Final workers of the statement; the last one to start emitting compares the sums.
     final_workers: AtomicUsize,
     final_started: AtomicUsize,
@@ -48,6 +51,7 @@ impl CompareCtx {
             hasher: FlatHasher::new(seed),
             seed,
             strict,
+            opened: false,
             final_workers: AtomicUsize::new(0),
             final_started: AtomicUsize::new(0),
             final_l1: AtomicUsize::new(0),
@@ -116,6 +120,7 @@ impl GroupTable for CompareGroupTable {
     type MergeSrc = CompareMergeSrc;
     type EmitSrc = CompareEmitSrc;
     const ORDERED: bool = false;
+    const CHECKS: bool = true;
 
     // glue: N6 step 2 (compare table)
     fn new_in(alloc: ColAlloc, ctx: &Arc<CompareCtx>) -> Self {

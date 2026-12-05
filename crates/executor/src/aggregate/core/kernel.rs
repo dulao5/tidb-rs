@@ -141,13 +141,25 @@ impl KernelCtx {
         let seed = TEST_SEED
             .with(Cell::get)
             .unwrap_or_else(rand::random::<u64>);
+        let reopen = matches!(self, KernelCtx::Compare(c) if c.opened);
         *self = Self::with_seed(kind, seed);
         if let KernelCtx::Compare(c) = self {
-            tidb_base::log_info!(
-                "hash aggregation runs in compare mode",
-                "seed" => c.seed,
-                "strict" => c.strict,
-            );
+            if let Some(c) = Arc::get_mut(c) {
+                c.opened = true;
+            }
+            if reopen {
+                tidb_base::log_debug!(
+                    "hash aggregation reopened in compare mode",
+                    "seed" => c.seed,
+                    "strict" => c.strict,
+                );
+            } else {
+                tidb_base::log_info!(
+                    "hash aggregation runs in compare mode",
+                    "seed" => c.seed,
+                    "strict" => c.strict,
+                );
+            }
         }
     }
 

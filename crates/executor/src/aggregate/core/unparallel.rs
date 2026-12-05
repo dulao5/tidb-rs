@@ -148,6 +148,7 @@ impl<T: GroupTable> UnparallelIn<T> {
     /// §3.3).
     // go: HashAggExec.getPartialResults L2 (generic over the group table; split borrows for zero-copy key; A1 checkpoint only on new group; returns Result for nil AggFunc/quota)
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn get_partial_results_in<'a>(
         partial_result_map: &'a mut T,
         ctx: &T::Ctx,
@@ -163,7 +164,9 @@ impl<T: GroupTable> UnparallelIn<T> {
             agg.agg_funcs,
             agg.agg_funcs.len(),
         )?;
-        partial_result_map.check_lookup(ctx, group_key, row, batch)?;
+        if T::CHECKS {
+            partial_result_map.check_lookup(ctx, group_key, row, batch)?;
+        }
         if new {
             agg.alloc.flush();
             agg.mem_tracker.checkpoint()?;

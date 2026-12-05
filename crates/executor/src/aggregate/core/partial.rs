@@ -59,6 +59,7 @@ struct Scratch<'a> {
 /// If the group key has appeared before, reuse its partial result; otherwise allocate empty
 /// partial results in the target final worker's table.
 // go: HashAggPartialWorker.getPartialResultsOfEachRow L2 (generic over the group table: one hash, the kernel's partition and one lookup per row; A1 TrackedAlloc checkpoint; returns Result for nil AggFunc/quota; stores target final-worker indices and group ids)
+#[inline(always)]
 fn get_partial_results_of_each_row<T: GroupTable>(
     p: &mut KernelParts<T>,
     keys: &T::KeyBuf,
@@ -82,9 +83,11 @@ fn get_partial_results_of_each_row<T: GroupTable>(
         let (gid, new) = table
             .find_or_insert_new(key, hash, agg.agg_funcs, partial_result_num_in_row)
             .map_err(CoreErr::Regular)?;
-        table
-            .check_lookup(&p.ctx, key, i, p.batch)
-            .map_err(CoreErr::Regular)?;
+        if T::CHECKS {
+            table
+                .check_lookup(&p.ctx, key, i, p.batch)
+                .map_err(CoreErr::Regular)?;
+        }
         p.gids.push(gid);
         any_new |= new;
     }
@@ -93,7 +96,10 @@ fn get_partial_results_of_each_row<T: GroupTable>(
         agg.alloc.flush();
         agg.mem_tracker.checkpoint().map_err(CoreErr::MemQuota)?;
     }
-    T::check_partitions(&p.tables, &p.ctx, p.batch).map_err(CoreErr::Regular)
+    if T::CHECKS {
+        T::check_partitions(&p.tables, &p.ctx, p.batch).map_err(CoreErr::Regular)?;
+    }
+    Ok(())
 }
 
 // go: HashAggPartialWorker.updatePartialResult L2 (generic over the group table and its key buffer; A1 TrackedAlloc checkpoint; no failpoints)

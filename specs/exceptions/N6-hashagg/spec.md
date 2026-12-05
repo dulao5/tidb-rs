@@ -126,6 +126,7 @@ pub(crate) trait GroupTable: Send + Sized + 'static {
     type MergeSrc: Send;                       // 被合并的源表（消费中）
     type EmitSrc: Send;                        // 正在输出的表（消费中）
     const ORDERED: bool;                       // 组号按首次出现排序（N6 true：单线程路径不需要 group_keys）
+    const CHECKS: bool = false;                // 只有对照表为 true：核心里的 check_lookup / check_partitions 只在它上面编译进热循环
 
     fn new_in(alloc: ColAlloc, ctx: &Self::Ctx) -> Self;
     fn new_like(&self, alloc: ColAlloc) -> Self;
@@ -170,6 +171,8 @@ pub(crate) enum CoreErr { Regular(Error), MemQuota(Error) }  // 保留 L1 的区
 - `L1GroupTable`：现有代码**原样搬入**（`MemAwareMap`、murmur3 分区），`find_or_insert_new` = 原来的 `contains_key` + `insert`，`results_mut` = 原来的 `get_mut`，map 调用序列与拆分前相同。壳（`agg_hash_partial_worker.rs`、`agg_hash_final_worker.rs`、`agg_hash_executor.rs`）只剩 channel、任务、`finishCh`、错误上报、runtime stats，以及对 core 的调用。
 - **验收**（第 1 步 PR）：govec `aggexec` 全过；`crates/executor` 现有测试全过；§6.3 的微基准与拆分前相比 ±3% 以内；`// go:` 标注数不减少（`check_one_translation.py` 通过）。
 
+落地的 trait 没有第 1 步计划里的 `for_each_group`：N6 表的 `into_emit_src` 不保留键。D01.10 C 部分（HashAgg 落盘写出）需要遍历键和部分结果，届时要给 trait 加一个方法。
+
 ### 4.3 第 2 步：N6 内核 `FlatGroupTable`
 
 每个分区一个表：
@@ -210,17 +213,17 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 - **释放**：合并源表在 `into_merge_src` 时先丢掉索引，合并时释放游标之前的块和键页；输出时一开始就丢掉索引、`hashes`、`KeyLoc` 和键页（输出只需要 `results`），输出过的块随即释放。释放的 partial result 换成零大小的 `Box`，不再记账。
 - **`KeyBatch`**：`ends` 是 `u32`（一批的键字节超过 4 GiB 时返回内部错误）。编码按列进行（`HashGroupKey` 的顺序），再按行把各列拼起来。Go 的 `HashGroupKey` 在 `EncodeMySQLTime` 出错时把这一行的整个 `buf[i]` 置为 nil（前面各列的字节也丢掉）；`KeyBatch` 用 `ColumnKeys.reset` 记下这一行，拼接时这一行从空开始，与 L1 逐字节相同（§6.1 C3 覆盖）。`codec` 本身没有改动：`varintFlag` + `encode_varint`、`compactBytesFlag` + `encode_compact_bytes` 在 `key_batch.rs` 里内联（整段标 `// go-dup:`）。
 - **哈希**：`foldhash::fast::FixedState::with_seed(seed)`。种子在 `HashAggExec::open` 时由 `KernelCtx::renew` 生成；测试用线程局部的钩子固定种子。
-- **组号 `u32`**：`u32::MAX` 作为对照模式里 L1 单独查找的占位值，所以单个分区最多 2³² − 2 个组。
+- **组号 `u32`**：`u32::MAX` 保留给对照表 `find` 里"只有 L1 有这个组"的占位值，所以单个分区最多 2³² − 2 个组。目前对照表不是 `ORDERED`，单线程落盘模式查的是 L1 的 `groupSet`，不会调用 `find`；保留这个上限是为了以后有路径调用 `find` 时不用再改组号的取值范围。
 
 ### 4.4 内核选择与对照模式
 
 - **开关**：tidb-rs 启动参数 `--hashagg-kernel=l1|n6|compare|compare-strict`（环境变量 `TIDB_RS_HASHAGG_KERNEL` 优先，与 `--new-stack` / `TIDB_RS_NEW_STACK` 的做法相同；值无效时启动失败，退出码 2）。**不加系统变量**（理由同 N12 §8 第 2 点：`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量）。实现：进程级的 `AtomicU8`（`set_hashagg_kernel`，启动时设置一次）；测试用线程局部的钩子覆盖内核和种子。在构造 `HashAggExec` 时读取（`KernelCtx::current()`），`open` 时生成本语句的种子。默认值：第 2 步合入时为 `l1`；第 3 步验收通过、负责人确认后改为 `n6`。
 - **对照模式 `compare`**（诊断用，不作为默认值）：L1 内核照常执行并产出结果；N6 内核在同一批键上只做分组（步骤 1–4，表里的函数个数 F = 0，不调用聚合函数，所以不会重复产生 warning）。**分区用 L1 的 murmur3**，所以两个内核的每个分区、每个 final worker 拿到的键完全相同。检查：
-  1. 每次查找后（`check_lookup`）：这一行在两个内核里"是不是新组"的判断相同；N6 存的键字节等于这一行的键。单线程路径的落盘模式（只查不插）检查两边"组是否存在"相同。
+  1. 每次查找后（`check_lookup`）：这一行在两个内核里"是不是新组"的判断相同；N6 存的键字节等于这一行的键。单线程路径的落盘模式（只查不插）走 L1 的 `groupSet`，不经过表的 `find`，所以这里没有额外的检查（对照表的 `find` 里写了这项检查，但当前没有调用方）。
   2. partial worker 每批之后（`check_partitions`）：它所有分区的组数之和相同。
   3. final worker 合并完一个输入之后：两边组数相同；开始输出时：本 worker 的组数相同。最后一个开始输出的 final worker 再比较所有 final worker 的组数之和（因为分区相同，这几条都成立才对）。
 
-  由归纳可知，第 1 条成立时两个内核把行划分成完全相同的组；第 2、3 条覆盖整表移动和合并。单线程路径只有第 1 条（它不经过合并）。不一致时记一条 `error` 日志 `hash aggregation kernels disagree`（检查项、键的十六进制、行号、批号、本语句的哈希种子）；每条语句开始时记一条 `info` 日志 `hash aggregation runs in compare mode`（种子）。开关有两个对照值：`compare` 只记日志，仍用 L1 的结果（生产二进制可用）；`compare-strict` 在第一次不一致时让语句失败，返回内部错误 `internal error: the hash aggregation kernels disagree (compare-strict)`（CI、tools/ab、weekly 构建用这个值）。final worker 开始输出时发现的不一致，在它第一次输出时返回。
+  由归纳可知，第 1 条成立时两个内核把行划分成完全相同的组；第 2、3 条覆盖整表移动和合并。单线程路径只有第 1 条（它不经过合并）。不一致时记一条 `error` 日志 `hash aggregation kernels disagree`（检查项、键的十六进制、行号、批号、本语句的哈希种子）；`HashAggExec` 第一次 `Open` 时记一条 `info` 日志 `hash aggregation runs in compare mode`（种子）；同一个执行器再次 `Open`（例如 apply 的内侧，每次换种子）只记 `debug` 日志，避免刷屏。对照模式下 L1 表和 N6 表用同一个 `ColAlloc`，语句的内存跟踪器看到两张表的字节：接近内存限额时，`compare` 可能比 `l1` 更早触发 8175 或落盘动作。所以"仍用 L1 的结果"只指结果行，不保证内存行为与 `l1` 相同；在内存紧的生产环境打开对照模式前要考虑这一点。开关有两个对照值：`compare` 只记日志，仍用 L1 的结果（生产二进制可用）；`compare-strict` 在第一次不一致时让语句失败，返回内部错误 `internal error: the hash aggregation kernels disagree (compare-strict)`（CI、tools/ab、weekly 构建用这个值）。final worker 开始输出时发现的不一致，在它第一次输出时返回。
 - **完整的双执行比对**（两个内核都调用聚合函数，比较最终输出）只在测试里做（§6.1），因为 warning 和副作用要隔离。
 
 ### 4.5 不变的契约

@@ -117,6 +117,10 @@ pub(crate) trait GroupTable: Send + Sized + 'static {
     /// single-threaded path then needs no separate group set and key list (`groupSet`,
     /// `groupKeys`) and emits the table in group order.
     const ORDERED: bool;
+    /// Whether the table checks its lookups ([`GroupTable::check_lookup`],
+    /// [`GroupTable::check_partitions`]): the compare mode only. The cores skip the calls
+    /// otherwise, so that the hot loops of the other kernels compile as if they were not there.
+    const CHECKS: bool = false;
 
     /// An empty table allocating in `alloc`.
     fn new_in(alloc: ColAlloc, ctx: &Self::Ctx) -> Self;

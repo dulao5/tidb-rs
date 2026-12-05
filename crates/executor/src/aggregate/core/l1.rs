@@ -65,6 +65,7 @@ impl L1GroupTable {
 
     /// Whether group `key` is in the table.
     // glue: N6 step 1 (Rule 14 split: L1 table)
+    #[inline(always)]
     pub(crate) fn contains(&self, key: &[u8]) -> bool {
         self.m.m.contains_key(key)
     }
@@ -119,7 +120,7 @@ impl GroupTable for L1GroupTable {
     }
 
     // glue: N6 step 2 (L1 table: contains_key, then insert when new, as before the split)
-    #[inline]
+    #[inline(always)]
     fn find_or_insert_new(
         &mut self,
         key: &[u8],
@@ -135,7 +136,7 @@ impl GroupTable for L1GroupTable {
     }
 
     // glue: N6 step 1 (Rule 14 split: L1 table, get_mut)
-    #[inline]
+    #[inline(always)]
     fn results_mut(&mut self, _gid: (), key: &[u8]) -> &mut [PartialResult] {
         self.m
             .m
