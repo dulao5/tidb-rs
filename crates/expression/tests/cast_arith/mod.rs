@@ -19,6 +19,21 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
     if op != "arbuild" {
         return None;
     }
+    Some(arbuild(p, |_, _| false, false))
+}
+
+/// "arbuild"; `reads_clock(built, ctx)` says whether the values of the built function take
+/// the wall clock: its non-NULL row and vector values are then recorded as `"<clock>"`, as
+/// the generator records them (the DATE_ADD / DATE_SUB of a TIME date with a DATETIME
+/// result, `govec/domains/cast_zdateadd.go`). `pooled_decimal`: the argument of a
+/// "Truncated incorrect DECIMAL value" warning of the vector evaluation is recorded as
+/// `'<pooled>'` (Go formats it lazily from a pooled column's bytes; tidb-rs copies the
+/// string), as the DATE_ADD / DATE_SUB generator records it.
+pub(super) fn arbuild(
+    p: &[Value],
+    reads_clock: impl Fn(&ExprRef, &dyn EvalContext) -> bool,
+    pooled_decimal: bool,
+) -> Value {
     let st = EvalState::new();
     let ctx = ctx_of(&p[3]);
     let ev = &ctx.1;
@@ -40,7 +55,7 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         }),
     );
     let Some(args) = args else {
-        return Some(Value::Object(m));
+        return Value::Object(m);
     };
     let mut built: Option<ExprRef> = None;
     m.insert(
@@ -67,6 +82,7 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
     if let Some(e) = built {
         let tp = e.get_type(&**ev).into_owned();
         let et = tp.eval_type();
+        let clock = reads_clock(&e, &**ev);
         for (key, on) in [("row", false), ("vec", true)] {
             m.insert(
                 key.into(),
@@ -76,14 +92,34 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
                     let r = eval_expr(&**ev, &st, &mut rpn, on, &e, et, &input, &mut col);
                     let mut o = Map::new();
                     o.insert("err".into(), err_or_null(&r));
-                    o.insert("warns".into(), warns(&ev.truncate_warnings(0)));
+                    let mut w = warns(&ev.truncate_warnings(0));
+                    if on
+                        && pooled_decimal
+                        && let Value::Array(ws) = &mut w
+                    {
+                        const P: &str = "Truncated incorrect DECIMAL value: ";
+                        for msg in ws.iter_mut().filter_map(|w| w.get_mut(1)) {
+                            if let Some(s) = msg.as_str()
+                                && let Some(i) = s.find(P)
+                            {
+                                *msg = Value::from(format!("{}'<pooled>'", &s[..i + P.len()]));
+                            }
+                        }
+                    }
+                    o.insert("warns".into(), w);
                     if r.is_ok() {
-                        o.insert("v".into(), column(&col, &tp, col.rows()));
+                        let mut v = column(&col, &tp, col.rows());
+                        if clock && let Value::Array(cells) = &mut v {
+                            for c in cells.iter_mut().filter(|c| !c.is_null()) {
+                                *c = Value::from("<clock>");
+                            }
+                        }
+                        o.insert("v".into(), v);
                     }
                     Value::Object(o)
                 }),
             );
         }
     }
-    Some(Value::Object(m))
+    Value::Object(m)
 }
