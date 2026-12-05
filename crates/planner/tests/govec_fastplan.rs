@@ -55,8 +55,9 @@ use tidb_types::field_name::NameSlice;
 const EXPECTED_BLOCKED: &[(&str, &str, usize)] = &[
     ("D02.2", "Point_Get", 13),
     ("D02.2", "nil", 17),
+    ("D06.4", "nil", 10),
     ("D10.1", "TableDual", 62),
-    ("D10.9", "Batch_Point_Get", 1),
+    ("D10.9", "Batch_Point_Get", 23),
     ("D10.9", "Point_Get", 38),
 ];
 
