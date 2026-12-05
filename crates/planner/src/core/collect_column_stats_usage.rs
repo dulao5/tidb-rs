@@ -5,8 +5,8 @@
 //! the statistics loading point reads (`DataSource.InterestingColumns`, then
 //! `PruneIndexesByWhereAndOrder`).
 //!
-//! The operators of the walk are the slice's (DataSource, Selection, Projection, Sort, TopN,
-//! Limit, TableDual); joins, applies, windows, aggregations, unions and CTEs are not ported
+//! The operators of the walk are the ported ones (DataSource, Selection, Projection, Sort,
+//! TopN, Limit, TableDual, Aggregation, Window, Join); applies, unions and CTEs are not ported
 //! (their arms come with the operators). The predicate columns are collected as Go does, but
 //! nothing reads them: the statistics usage record (`UpdateColStatsUsage`) and the loading
 //! are the statistics cache (D11.2), which the new stack does not have.
@@ -24,8 +24,8 @@ use tidb_parser::ast::funcs as ast_funcs;
 use crate::arena::PlanId;
 use crate::base::{LogicalKind, LogicalPlan};
 use crate::logicalop::{
-    DataSource, LogicalAggregation, LogicalProjection, LogicalSelection, LogicalSort, LogicalTopN,
-    LogicalWindow,
+    DataSource, LogicalAggregation, LogicalJoin, LogicalProjection, LogicalSelection, LogicalSort,
+    LogicalTopN, LogicalWindow,
 };
 use crate::planctx::PlanCtx;
 
@@ -225,15 +225,41 @@ impl ColumnStatsUsageCollector {
         }
     }
 
+    // go: columnStatsUsageCollector.collectPredicateColumnsForJoin L1
+    fn collect_predicate_columns_for_join(&mut self, p: &LogicalJoin) {
+        // The only schema change is merging two schemas so there is no new column.
+        // Assume statistics of all the columns in EqualConditions/LeftConditions/RightConditions/OtherConditions are needed.
+        let mut exprs = Vec::with_capacity(
+            p.equal_conditions.len()
+                + p.left_conditions.len()
+                + p.right_conditions.len()
+                + p.other_conditions.len(),
+        );
+        for cond in &p.equal_conditions {
+            exprs.push(Arc::clone(cond));
+        }
+        for cond in &p.left_conditions {
+            exprs.push(Arc::clone(cond));
+        }
+        for cond in &p.right_conditions {
+            exprs.push(Arc::clone(cond));
+        }
+        for cond in &p.other_conditions {
+            exprs.push(Arc::clone(cond));
+        }
+        // Currently, join predicates only need meta info like NDV.
+        self.add_predicate_columns_from_expressions(&exprs, false);
+    }
+
     /// collectFromPlan will dive into the tree to collect base column stats usage, in this
     /// process we also make the use of the dive process down to passing the parent
     /// operator's column groups requirement to notify the underlying datasource to maintain
     /// the possible group ndv. accumulatedJoinCols and accumulatedOrderingCols (which
     /// includes GROUP BY columns) are propagated down the tree for index pruning.
     ///
-    /// The operators outside the slice (joins, applies, windows, aggregations, unions,
-    /// CTEs, the old cascades scans) are not ported; their arms come with them.
-    // go: columnStatsUsageCollector.collectFromPlan L2 (the arms of the operators outside the slice come with them)
+    /// The operators that are not ported (applies, unions, CTEs, the old cascades scans)
+    /// have no arm; their arms come with them.
+    // go: columnStatsUsageCollector.collectFromPlan L2 (the arms of the operators not ported yet come with them)
     fn collect_from_plan(
         &mut self,
         ctx: &PlanCtx<'_>,
@@ -247,12 +273,30 @@ impl ColumnStatsUsageCollector {
         let cur_col_groups = node.extract_col_groups(&ctx.arena, asked_col_groups);
 
         // Track columns for index pruning as we traverse
-        let current_join_cols = accumulated_join_cols.to_vec();
+        let mut current_join_cols = accumulated_join_cols.to_vec();
         let mut current_ordering_cols = accumulated_ordering_cols.to_vec();
 
         // Extract join and ordering columns from this node before visiting children
         if self.interesting_cols_by_ds.is_some() {
             match node.kind() {
+                LogicalKind::Join => {
+                    let x = node
+                        .as_any()
+                        .downcast_ref::<LogicalJoin>()
+                        .expect("LogicalJoin");
+                    // Extract join columns from EqualConditions and OtherConditions
+                    current_join_cols.extend(extract_columns_from_expressions(
+                        Vec::new(),
+                        &x.equal_conditions,
+                        None,
+                    ));
+                    current_join_cols.extend(extract_columns_from_expressions(
+                        Vec::new(),
+                        &x.other_conditions,
+                        None,
+                    ));
+                }
+                // LogicalApply: not ported.
                 LogicalKind::Sort => {
                     let x = node
                         .as_any()
@@ -304,7 +348,6 @@ impl ColumnStatsUsageCollector {
                         }
                     }
                 }
-                // LogicalJoin / LogicalApply: not ported.
                 _ => {}
             }
         }
@@ -390,6 +433,14 @@ impl ColumnStatsUsageCollector {
                     self.update_col_map_from_expressions(col, &x.window_func_descs[i].base.args);
                 }
             }
+            LogicalKind::Join => {
+                let x = node
+                    .as_any()
+                    .downcast_ref::<LogicalJoin>()
+                    .expect("LogicalJoin");
+                self.collect_predicate_columns_for_join(x);
+            }
+            // LogicalApply: not ported.
             LogicalKind::Sort => {
                 let x = node
                     .as_any()
@@ -422,8 +473,7 @@ impl ColumnStatsUsageCollector {
     }
 }
 
-// `collectPredicateColumnsForJoin` / `collectPredicateColumnsForUnionAll` come with joins (D09.3)
-// and set operations (D09.5).
+// `collectPredicateColumnsForUnionAll` comes with set operations (D09.5).
 
 /// The result of [`collect_column_stats_usage`]: the predicate columns (whether full
 /// statistics are needed), the visited table ids and the partition ids of the tables.

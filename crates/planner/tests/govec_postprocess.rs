@@ -60,10 +60,7 @@ use tidb_planner::core::preprocess::{
 };
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::core::rule::logical_rules::{
-    FlagCollectPredicateColumnsPoint, FlagConstantPropagation, FlagConvertOuterToInnerJoin,
-    FlagDecorrelate, FlagEliminateOuterJoin, FlagPredicatePushDown, FlagPredicateSimplification,
-    FlagPruneColumns, FlagPruneColumnsAgain, FlagPushDownAgg, FlagPushDownTopN,
-    FlagSemiJoinRewrite, FlagSyncWaitStatsLoadPoint,
+    FlagCollectPredicateColumnsPoint, FlagSyncWaitStatsLoadPoint,
 };
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_planner::logicalop::JoinType;
@@ -96,11 +93,18 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("missing D09.1", 18),
     // Partitioned tables (table tp).
     ("missing D09.12", 18),
+    // The index join queries with an IN list (the IN function, 4 queries) and with an EXISTS /
+    // IN / NOT EXISTS / NOT IN subquery (subqueries, 6 queries): 2 options each, 4 missing
+    // records per query.
+    ("missing D08.9", 16),
+    ("missing D09.6", 24),
     // BatchPointGet (`id = 3 OR id = 9`).
     ("missing D10.8", 6),
     ("plan D08.6", 4),
+    ("plan D08.9", 8),
     ("plan D09.1", 6),
     ("plan D09.12", 6),
+    ("plan D09.6", 12),
     ("plan D10.8", 2),
 ];
 
@@ -246,6 +250,11 @@ fn with_built(
     vars.stmt_ctx_mut().use_dynamic_prune_mode = opts["dynamic"].as_bool().unwrap();
     // pkg/util/mock/context.go:687: vars.EnableChunkRPC = true (the row sizes of the cost model).
     vars.enable_chunk_rpc = true;
+    // The tracker's rbSession(rbDefaultOpts) (govec/domains/rangerbuild.go): NULL as a point
+    // and the prefix index single scan (a filter on a prefix index column such as
+    // `isnull(c)` stays on the index side).
+    vars.regard_null_as_point = true;
+    vars.opt_prefix_index_single_scan = true;
     // The index join records (Go's odOpts.InlMulti / IndexMergeJoin / NoHashJoin, fbJoinVars).
     vars.enable_inl_join_inner_multi_pattern = opts["inl_multi"].as_bool() == Some(true);
     vars.enable_index_merge_join = opts["index_merge_join"].as_bool() == Some(true);
@@ -636,10 +645,7 @@ fn with_plan(
         args[1].as_str().unwrap(),
         &args[2],
         &mut |ctx, flag, p| {
-            let run = join_run(
-                flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint),
-                &args[2],
-            );
+            let run = flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
             let (plan, _) = do_optimize_plan(ctx, run, p)?;
             f(ctx, plan)
         },
@@ -979,29 +985,6 @@ fn index_join_out(o: &mut serde_json::Map<String, Value>, x: &PhysicalIndexJoin)
         })
     });
     o.insert("cmpFilters".into(), cf);
-}
-
-/// Go's fbJoinMaskedRules (domain findbest): the logical rules a `join_rules` record does not
-/// run.
-const JOIN_MASKED_RULES: u64 = FlagPruneColumns
-    | FlagPruneColumnsAgain
-    | FlagPredicatePushDown
-    | FlagConstantPropagation
-    | FlagConvertOuterToInnerJoin
-    | FlagEliminateOuterJoin
-    | FlagPushDownTopN
-    | FlagPushDownAgg
-    | FlagPredicateSimplification
-    | FlagSemiJoinRewrite
-    | FlagDecorrelate;
-
-/// Go's fbJoinRun.
-fn join_run(run: u64, opts: &Value) -> u64 {
-    if opts["join_rules"].as_bool() == Some(true) {
-        run & !JOIN_MASKED_RULES
-    } else {
-        run
-    }
 }
 
 fn jcol(uid: i64) -> Arc<Column> {

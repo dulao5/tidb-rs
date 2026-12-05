@@ -48,10 +48,7 @@ use tidb_planner::core::preprocess::{
 };
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::core::rule::logical_rules::{
-    FlagCollectPredicateColumnsPoint, FlagConstantPropagation, FlagConvertOuterToInnerJoin,
-    FlagDecorrelate, FlagEliminateOuterJoin, FlagPredicatePushDown, FlagPredicateSimplification,
-    FlagPruneColumns, FlagPruneColumnsAgain, FlagPushDownAgg, FlagPushDownTopN,
-    FlagSemiJoinRewrite, FlagSyncWaitStatsLoadPoint,
+    FlagCollectPredicateColumnsPoint, FlagSyncWaitStatsLoadPoint,
 };
 use tidb_planner::core::rule::rule_prune_indexes::prune_indexes_by_where_and_order;
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
@@ -80,24 +77,23 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D02.2", 5),
     // Time functions not ported yet (DATE_ADD / DATE_SUB for window RANGE INTERVAL bounds).
     ("D08.7", 2),
-    // Built-in function families not ported yet (IN, ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
-    ("D08.9", 42),
+    // Built-in function families not ported yet (IN, ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...);
+    // 20 of them are the index join records with an IN list (4 queries x 5 options).
+    ("D08.9", 62),
     // Virtual generated columns.
     ("D09.1", 2),
     // Partitioned tables.
     ("D09.12", 4),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
-    // Joins: built (the join builder, D09.3 part A), they stop at the join's column pruning
-    // (LogicalJoin.PruneColumns, a stub until the join builder's part B).
-    ("D09.3", 6),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
-    // Subqueries.
-    ("D09.6", 2),
-    // LogicalWindow ExhaustPhysicalPlans (physical enumeration).
+    // Subqueries; 30 of them are the index join records of the semi / anti semi joins
+    // (EXISTS, IN, NOT EXISTS, NOT IN subqueries: 6 queries x 5 options).
+    ("D09.6", 32),
+    // ExhaustPhysicalPlans of LogicalWindow.
     ("D10.3", 52),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths.
     ("D10.7", 60),
@@ -561,29 +557,6 @@ fn join_out(ctx: &PlanCtx<'_>, o: &mut serde_json::Map<String, Value>, b: &BaseP
     o.insert("nullEQ".into(), json!(b.is_null_eq));
 }
 
-/// Go's fbJoinMaskedRules: the logical rules a `join_rules` record does not run (their
-/// LogicalJoin arms are not ported yet).
-const JOIN_MASKED_RULES: u64 = FlagPruneColumns
-    | FlagPruneColumnsAgain
-    | FlagPredicatePushDown
-    | FlagConstantPropagation
-    | FlagConvertOuterToInnerJoin
-    | FlagEliminateOuterJoin
-    | FlagPushDownTopN
-    | FlagPushDownAgg
-    | FlagPredicateSimplification
-    | FlagSemiJoinRewrite
-    | FlagDecorrelate;
-
-/// Go's fbJoinRun.
-fn join_run(run: u64, opts: &Value) -> u64 {
-    if opts["join_rules"].as_bool() == Some(true) {
-        run & !JOIN_MASKED_RULES
-    } else {
-        run
-    }
-}
-
 fn err_out(e: &Error) -> Value {
     json!({"err": gs(&e.error()), "code": e.code()})
 }
@@ -650,6 +623,11 @@ fn with_built(
     vars.enable_paging = true;
     // pkg/util/mock/context.go:687: vars.EnableChunkRPC = true (the row sizes of the cost model).
     vars.enable_chunk_rpc = true;
+    // The tracker's rbSession(rbDefaultOpts) (govec/domains/rangerbuild.go): NULL as a point
+    // and the prefix index single scan (a filter on a prefix index column such as
+    // `isnull(c)` stays on the index side).
+    vars.regard_null_as_point = true;
+    vars.opt_prefix_index_single_scan = true;
     vars.current_db = "test".to_owned();
     vars.sql_mode = mode;
     vars.remove_orderby_in_subquery = !opts["keep_order"].as_bool().unwrap();
@@ -728,10 +706,7 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
         args[1].as_str().unwrap(),
         &args[2],
         &mut |ctx, flag, p| {
-            let run = join_run(
-                flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint),
-                &args[2],
-            );
+            let run = flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
             let (plan, _) = do_optimize_plan(ctx, run, p)?;
             Ok(json!({ "plan": dump(ctx, &*plan) }))
         },

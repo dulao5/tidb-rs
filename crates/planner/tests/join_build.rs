@@ -1,7 +1,9 @@
-//! Plan-level tests of the join builder (block D09.3 part A, `specs/D09.3-join-build/spec.md`
-//! §6.3): the logical plan shape, the schema, the NOT NULL flags and the full schema of each
-//! join type; ON / USING / NATURAL; the error order and the restore of `checkColPriv`; the
-//! boundary stubs of `LogicalJoin`; and the privilege rulings R29 / R32 on joins.
+//! Plan-level tests of the join builder (block D09.3 parts A and B,
+//! `specs/D09.3-join-build/spec.md` §6.3, §10): the logical plan shape, the schema, the NOT
+//! NULL flags and the full schema of each join type; ON / USING / NATURAL; the error order and
+//! the restore of `checkColPriv`; the boundary stubs of `LogicalJoin`; the privilege rulings
+//! R29 / R32 on joins; and the logical optimization methods of the join (predicate push down,
+//! the outer to inner join conversion, constant propagation, column pruning, TopN push down).
 
 use std::sync::Arc;
 
@@ -19,6 +21,7 @@ use tidb_parser::auth::UserIdentity;
 use tidb_parser::model::CIStr;
 use tidb_parser::types::FieldType;
 use tidb_parser::{ParseOptions, parse};
+use tidb_planner::core::collect_column_stats_usage::collect_column_stats_usage;
 use tidb_planner::core::expression_rewriter::CheckSelectColumnPrivOption;
 use tidb_planner::core::plan_cache_utils::{InfoSchemaLookup, table_is_view};
 use tidb_planner::core::planbuilder::{PlanBuilder, VisitInfo, new_plan_builder};
@@ -27,11 +30,16 @@ use tidb_planner::core::preprocess::{
     with_privilege_manager,
 };
 use tidb_planner::core::resolve::new_node_w;
-use tidb_planner::logicalop::{JoinType, LogicalJoin, LogicalSelection};
+use tidb_planner::core::rule::rule_constant_propagation::ConstantPropagationSolver;
+use tidb_planner::core::rule_column_pruning::ColumnPruner;
+use tidb_planner::core::rule_outer_to_inner_join::ConvertOuterToInnerJoin;
+use tidb_planner::core::rule_predicate_push_down::PPDSolver;
+use tidb_planner::core::rule_topn_push_down::PushDownTopNOptimizer;
+use tidb_planner::logicalop::{JoinType, LogicalJoin, LogicalSelection, LogicalTopN};
 use tidb_planner::optimize::optimize_ast_node;
 use tidb_planner::planctx::SessionPlanCtx;
 use tidb_planner::util::optimizetrace::default_logical_optimize_option;
-use tidb_planner::{LogicalKind, PlanCtx, PlanId, with_detached};
+use tidb_planner::{LogicalKind, LogicalOptRule, LogicalPlan, PlanCtx, PlanId, with_detached};
 use tidb_privilege::{
     ColumnsPrivRecord, Handle, MySQLPrivilege, PrivilegeManagerRef, TablesPrivRecord,
     UserPrivileges, UserRecord,
@@ -107,6 +115,9 @@ impl Client for MockClient {
 fn int_col(id: i64, offset: isize, name: &str, not_null: bool) -> Arc<ColumnInfo> {
     let mut ft = FieldType::new(TypeLong);
     ft.set_flen(11);
+    // An INT column's charset and collation (the constant propagation compares them).
+    ft.set_charset("binary");
+    ft.set_collate("binary");
     if not_null {
         ft.set_flag(NotNullFlag);
     }
@@ -219,6 +230,7 @@ fn with_plan<R>(
     builder.resolve_ctx = Some(resolve_ctx);
     let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx());
     ctx.has_dirty_content = Some(Arc::new(|_| false));
+    ctx.client = Some(Arc::new(MockClient));
     let res = builder.build(&mut ctx, &stmt);
     f(&builder, &mut ctx, res)
 }
@@ -647,8 +659,8 @@ fn full_join_is_blocked_not_inner() {
 }
 
 /// Every interface method Go's `LogicalJoin` overrides is explicit: the ones of later
-/// blocks return their block's `blocked` error, never the `BaseLogicalPlan` default
-/// (`DeriveStats` is ported, with the join reorder that needs it).
+/// blocks return their block's `blocked` error, never the `BaseLogicalPlan` default; the
+/// logical optimization methods (the join builder's part B) and `DeriveStats` are ported.
 #[test]
 fn join_trait_methods_are_explicit() {
     build_ok(
@@ -658,27 +670,27 @@ fn join_trait_methods_are_explicit() {
             let opt = default_logical_optimize_option();
             let block =
                 |r: Result<(), Error>| r.err().and_then(|e| blocked_by(&e).map(str::to_owned));
-            let ppd = with_detached(ctx, id, |n, ctx| {
-                n.predicate_push_down(ctx, id, Vec::new(), &opt).map(|_| ())
-            });
-            assert_eq!(block(ppd).as_deref(), Some("D09.8"));
-            let prune = with_detached(ctx, id, |n, ctx| {
-                n.prune_columns(ctx, id, Vec::new(), &opt).map(|_| ())
-            });
-            assert_eq!(block(prune).as_deref(), Some("D09.3"));
-            let topn = with_detached(ctx, id, |n, ctx| {
-                n.push_down_top_n(ctx, id, None, &opt).map(|_| ())
-            });
-            assert_eq!(block(topn).as_deref(), Some("D09.3"));
             let cp = with_detached(ctx, id, |n, ctx| {
-                n.constant_propagation(ctx, None, 0, &opt).map(|_| ())
+                n.constant_propagation(ctx, id, None, 0, &opt).map(|_| ())
             });
-            assert_eq!(block(cp).as_deref(), Some("D09.8"));
+            assert_eq!(block(cp), None);
             let o2i = with_detached(ctx, id, |n, ctx| {
                 n.convert_outer_to_inner_join(ctx, id, Vec::new())
                     .map(|_| ())
             });
-            assert_eq!(block(o2i).as_deref(), Some("D09.8"));
+            assert_eq!(block(o2i), None);
+            let topn = with_detached(ctx, id, |n, ctx| {
+                n.push_down_top_n(ctx, id, None, &opt).map(|_| ())
+            });
+            assert_eq!(block(topn), None);
+            let ppd = with_detached(ctx, id, |n, ctx| {
+                n.predicate_push_down(ctx, id, Vec::new(), &opt).map(|_| ())
+            });
+            assert_eq!(block(ppd), None);
+            let prune = with_detached(ctx, id, |n, ctx| {
+                n.prune_columns(ctx, id, Vec::new(), &opt).map(|_| ())
+            });
+            assert_eq!(block(prune), None);
             // exhaustPhysicalPlans is ported by the physical join (VSJ-03, D10.3); its
             // candidates are pinned by the physops `exhaust_join` vectors.
             let explain = ctx.arena.get(id).explain_info(ctx).map(|_| ());
@@ -691,8 +703,197 @@ fn join_trait_methods_are_explicit() {
     );
 }
 
+/// Runs one logical rule on the plan and returns the new root.
+fn run_rule(ctx: &mut PlanCtx<'_>, root: PlanId, rule: &dyn LogicalOptRule) -> PlanId {
+    let opt = default_logical_optimize_option();
+    rule.optimize(ctx, root, &opt)
+        .unwrap_or_else(|e| panic!("{}: {e}", rule.name()))
+        .0
+}
+
+/// A WHERE condition that rejects the NULL rows of the inner side turns a left join into an
+/// inner join (Go `simplifyOuterJoin`), and the ON condition becomes an equal condition.
+#[test]
+fn null_rejecting_filter_turns_left_join_into_inner_join() {
+    build_ok(
+        "SELECT * FROM t1 LEFT JOIN t3 ON t1.a = t3.a WHERE t3.c > 1",
+        |ctx, root| {
+            let root = run_rule(ctx, root, &PPDSolver);
+            let id = find_join(ctx, root);
+            let join = join_of(ctx, id);
+            assert_eq!(join.join_type, JoinType::InnerJoin);
+            assert_eq!(
+                exprs(ctx, &join.equal_conditions),
+                vec!["eq(test.t1.a, test.t3.a)"]
+            );
+            assert!(join.other_conditions.is_empty());
+            // `t3.c > 1` and the derived `not(isnull(t3.a))` went into the data source.
+            let right = join.children()[1];
+            assert_eq!(ctx.arena.get(right).kind(), LogicalKind::DataSource);
+        },
+    );
+}
+
+/// The outer to inner join rule makes the same conversion from the WHERE condition above.
+#[test]
+fn outer_to_inner_join_rule_converts_left_join() {
+    build_ok(
+        "SELECT * FROM t1 LEFT JOIN t3 ON t1.a = t3.a WHERE t3.c > 1",
+        |ctx, root| {
+            let root = run_rule(ctx, root, &ConvertOuterToInnerJoin);
+            let id = find_join(ctx, root);
+            assert_eq!(join_of(ctx, id).join_type, JoinType::InnerJoin);
+        },
+    );
+    build_ok(
+        "SELECT * FROM t1 LEFT JOIN t3 ON t1.a = t3.a WHERE t1.b > 1",
+        |ctx, root| {
+            let root = run_rule(ctx, root, &ConvertOuterToInnerJoin);
+            let id = find_join(ctx, root);
+            assert_eq!(join_of(ctx, id).join_type, JoinType::LeftOuterJoin);
+        },
+    );
+}
+
+/// An equal condition on an expression gets a projection on that side (Go `getProj`), and
+/// `updateEQCond` takes the conditions from the back of `OtherConditions`.
+#[test]
+fn update_eq_cond_reverse_order() {
+    build_ok(
+        "SELECT * FROM t1 JOIN t2 ON t1.a + 1 = t2.a AND t1.b + 1 = t2.b",
+        |ctx, root| {
+            let root = run_rule(ctx, root, &PPDSolver);
+            let id = find_join(ctx, root);
+            let join = join_of(ctx, id);
+            assert!(join.other_conditions.is_empty());
+            let eq = exprs(ctx, &join.equal_conditions);
+            assert_eq!(eq.len(), 2, "{eq:?}");
+            assert!(eq[0].ends_with("test.t2.b)"), "{eq:?}");
+            assert!(eq[1].ends_with("test.t2.a)"), "{eq:?}");
+            let left = join.children()[0];
+            assert_eq!(ctx.arena.get(left).kind(), LogicalKind::Projection);
+            let right = join.children()[1];
+            assert_ne!(ctx.arena.get(right).kind(), LogicalKind::Projection);
+        },
+    );
+}
+
+/// An equality whose left operand comes from the right child and whose right operand comes
+/// from the left child (`t2.a = t1.a + 1`) is not a column equality, so it stays in
+/// `OtherConditions` after `extractOnCondition`; `updateEQCond` takes its second branch
+/// (`logical_join.go:1601-1604`), swaps the operands into the keys, puts a projection on the
+/// left child for `t1.a + 1` and moves the condition to `EqualConditions`.
+#[test]
+fn update_eq_cond_swaps_operands_from_the_other_side() {
+    for sql in [
+        "SELECT * FROM t1 JOIN t2 ON t2.a = t1.a + 1",
+        "SELECT * FROM t1 LEFT JOIN t2 ON t2.b = t1.b + 1",
+    ] {
+        build_ok(sql, |ctx, root| {
+            let root = run_rule(ctx, root, &PPDSolver);
+            let id = find_join(ctx, root);
+            let join = join_of(ctx, id);
+            assert!(
+                join.other_conditions.is_empty(),
+                "{sql}: {:?}",
+                exprs(ctx, &join.other_conditions)
+            );
+            let eq = exprs(ctx, &join.equal_conditions);
+            assert_eq!(eq.len(), 1, "{sql}: {eq:?}");
+            // The left key is the projected column of `t1.x + 1`, the right key the t2 column.
+            assert!(eq[0].starts_with("eq(Column#"), "{sql}: {eq:?}");
+            assert!(
+                eq[0].ends_with(", test.t2.a)") || eq[0].ends_with(", test.t2.b)"),
+                "{sql}: {eq:?}"
+            );
+            let left = join.children()[0];
+            assert_eq!(ctx.arena.get(left).kind(), LogicalKind::Projection, "{sql}");
+            let right = join.children()[1];
+            assert_ne!(
+                ctx.arena.get(right).kind(),
+                LogicalKind::Projection,
+                "{sql}"
+            );
+        });
+    }
+}
+
+/// Column pruning asks each side only for the columns the parent and the join conditions use.
+#[test]
+fn column_pruning_through_a_join() {
+    build_ok("SELECT t1.b FROM t1 JOIN t2 ON t1.a = t2.a", |ctx, root| {
+        let root = run_rule(ctx, root, &ColumnPruner);
+        let id = find_join(ctx, root);
+        let join = join_of(ctx, id);
+        let (left, right) = (join.children()[0], join.children()[1]);
+        assert_eq!(ctx.arena.get(left).schema(&ctx.arena).len(), 2);
+        assert_eq!(ctx.arena.get(right).schema(&ctx.arena).len(), 1);
+        assert_eq!(ctx.arena.get(id).schema(&ctx.arena).len(), 3);
+    });
+}
+
+/// A TopN on the outer side's columns goes into the outer side of a left join; the TopN
+/// above the join stays (the inner side has no unique key on the join key).
+#[test]
+fn top_n_goes_into_the_outer_side_of_a_left_join() {
+    build_ok(
+        "SELECT * FROM t1 LEFT JOIN t3 ON t1.a = t3.a ORDER BY t1.b LIMIT 3",
+        |ctx, root| {
+            let root = run_rule(ctx, root, &PushDownTopNOptimizer);
+            let id = find_join(ctx, root);
+            let left = join_of(ctx, id).children()[0];
+            let top_n = ctx
+                .arena
+                .downcast_ref::<LogicalTopN>(left)
+                .expect("a TopN on the left side");
+            assert_eq!((top_n.count, top_n.offset), (3, 0));
+            assert_eq!(
+                ctx.arena.get(join_of(ctx, id).children()[1]).kind(),
+                LogicalKind::DataSource
+            );
+        },
+    );
+}
+
+/// A constant condition of a derived table is pulled up into a new selection above the join
+/// (Go `ConstantPropagation` / `addCandidateSelection`).
+#[test]
+fn constant_condition_of_a_derived_table_goes_above_the_join() {
+    build_ok(
+        "SELECT * FROM t1 JOIN (SELECT a, b FROM t2 WHERE t2.a > 1) tmp ON tmp.a = t1.a",
+        |ctx, root| {
+            let before = kinds(ctx, root);
+            let root = run_rule(ctx, root, &ConstantPropagationSolver);
+            let after = kinds(ctx, root);
+            assert_eq!(after.len(), before.len() + 1, "{before:?} -> {after:?}");
+            assert_eq!(after[after.len() - 2], LogicalKind::Selection, "{after:?}");
+            assert_eq!(after[after.len() - 1], LogicalKind::Join, "{after:?}");
+        },
+    );
+}
+
 /// R29: a join registers the table-read `("*", 1142)` once per base table, from each data
 /// source, and nothing for the join itself.
+/// The columns of a join's conditions are predicate columns (Go
+/// `collectPredicateColumnsForJoin`): after predicate push down, `t1.b + t3.c > 0` is an
+/// other condition of the join (nothing is derived for the children), and only the join's
+/// walk records its two columns, without full statistics.
+#[test]
+fn join_conditions_are_predicate_columns() {
+    build_ok(
+        "SELECT t1.a FROM t1 JOIN t3 ON t1.b + t3.c > 0",
+        |ctx, root| {
+            let root = run_rule(ctx, root, &PPDSolver);
+            let id = find_join(ctx, root);
+            assert_eq!(join_of(ctx, id).other_conditions.len(), 1);
+            let (predicate_cols, ..) = collect_column_stats_usage(ctx, root).unwrap();
+            assert_eq!(predicate_cols.get(&(10, 2, false)), Some(&false));
+            assert_eq!(predicate_cols.get(&(12, 2, false)), Some(&false));
+            assert!(!predicate_cols.contains_key(&(10, 1, false)));
+        },
+    );
+}
+
 #[test]
 fn r29_one_table_read_per_base_table() {
     for sql in [
@@ -858,8 +1059,10 @@ fn join_privilege_errors_before_the_boundary() {
     let err = plan_as("u_t1", "SELECT 1 FROM t1 JOIN t2 ON t1.a = t2.a").unwrap_err();
     assert_eq!(err.code(), 1142, "{err}");
     assert!(msg(&err).contains("for table 't2'"), "{}", msg(&err));
-    // With the privileges, the join passes the check and stops at a later block's boundary
-    // stub (1235), so that the router falls back.
+    // With the privileges, the join passes the check: it either plans (the logical rules and
+    // the physical HashJoin / MergeJoin are ported) or stops at a later block's boundary stub
+    // (1235, e.g. the index join candidates), so that the router falls back. It never answers
+    // a privilege error.
     for (user, sql) in [
         ("u_cola", "SELECT t1.a FROM t1 JOIN t2 USING (a)"),
         ("root", "SELECT * FROM t1 LEFT JOIN t2 ON t1.a = t2.a"),
@@ -868,8 +1071,9 @@ fn join_privilege_errors_before_the_boundary() {
             "SELECT t1._tidb_rowid FROM t1 JOIN t2 ON t1.a = t2.a",
         ),
     ] {
-        let err = plan_as(user, sql).unwrap_err();
-        assert!(blocked_by(&err).is_some(), "{user} `{sql}`: {err}");
+        if let Err(err) = plan_as(user, sql) {
+            assert!(blocked_by(&err).is_some(), "{user} `{sql}`: {err}");
+        }
     }
 }
 

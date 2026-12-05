@@ -156,7 +156,7 @@ join 的 `CloneForPlanCache` 不移植。照 `PhysicalTableReader` 的先例（A
 |---|--:|---|
 | `physops` | 1500（op `exhaust_join`） | 随机生成的 join（7 种连接类型、0–3 个等值条件（含 null-eq）、NAAJ 条件、左 / 右 / 其他条件、子节点顺序属性、所需属性（任务类型、期望行数、排序、MPP 分区）、join hint 位、MPP 开关、`tidb_opt_enable_hash_join`、hash join 并发；子节点为 TiKV / TiFlash 的 DataSource 等），比较 `exhaustPhysicalPlans4LogicalJoin` 的全部候选（类型、key、条件、子节点所需属性、`CompareFuncs`、`Desc`、`UseOuterToBuild`、`InnerChildIdx`、统计信息）、`hint_can_work` 与 hint 告警 |
 | `costver2` | 600（op `join`） | hash join / merge join 的代价 v2，两侧子节点的代价与行数、并发、落盘 |
-| `findbest` | 51（1 条建表记录 + 50 条 join 查询） | 从 SQL 经 `FindBestTask` 到物理计划，比较整个计划树；join 查询用 `join_rules` 选项屏蔽 VSJ-01 尚未完全移植的逻辑规则（§10.2 第 3 条） |
+| `findbest` | 51（1 条建表记录 + 50 条 join 查询） | 从 SQL 经 `FindBestTask` 到物理计划，比较整个计划树；join 查询起初用 `join_rules` 选项屏蔽 VSJ-01 尚未完全移植的逻辑规则，VSJ-01（join 的逻辑优化方法）合入时已去掉（§10.2 第 3 条） |
 | `postprocess` | 726（1 条建表 + 25 条计划 + 100 条缺列 + 600 条 `join_resolve`） | 后处理后的计划（含 `ResolveIndices`）；缺列时的错误；`join_resolve` 直接对随机构造的 hash / merge join 跑 `ResolveIndices` |
 
 回放 0 差异（arm64）。`findbest` 的 `EXPECTED_BLOCKED` 不变（D09.3 6 条）。amd64 向量来自 tracker CI 的产物，不从 arm64 改名。
@@ -209,7 +209,7 @@ join 的 `CloneForPlanCache` 不移植。照 `PhysicalTableReader` 的先例（A
 
 1. **规则 a 的修改提议（§4.4）**：本项删除 `logical_join.rs` 的整函数桩，把边界收窄到 `tryToGetIndexJoin`，并在能从 Go 代码证明候选为空时照 Go 返回空。理由：规则 a 担心的"所有 join 停在桩上"不会发生（没有索引的 join 照常得到 hash / merge join），而且这样 VSJ-03 的 hash / merge 候选可以经 `findbest` 从 SQL 验证；可能有 index join 候选的 join 仍停在 `blocked-by:D10.3`，与整函数桩的效果相同。若维护者坚持规则 a 原文，恢复整函数桩即可（`LogicalJoin.ExhaustPhysicalPlans` 一处），其余不变。
 2. **3 个函数从 VSJ-05a 移到 VSJ-03**（§3.2）。
-3. **`findbest` / `postprocess` 的 `join_rules` 选项**：join 查询在 Go 与 Rust 两侧都屏蔽同一组逻辑规则（列裁剪、谓词下推、常量传播、外连接化简、TopN / 聚合下推、谓词化简、半连接改写、去相关），只比较物理部分。这些规则对 join 的部分属于 VSJ-01，VSJ-01 合入后可以去掉屏蔽。
+3. **`findbest` / `postprocess` 的 `join_rules` 选项**：join 查询在 Go 与 Rust 两侧都屏蔽同一组逻辑规则（列裁剪、谓词下推、常量传播、外连接化简、TopN / 聚合下推、谓词化简、半连接改写、去相关），只比较物理部分。这些规则对 join 的部分属于 VSJ-01（join 的逻辑优化方法）。VSJ-01 已在 Go 生成器与 Rust 测试两侧去掉这个选项，join 查询跑全部逻辑规则，向量重新生成。
 4. **USING / NATURAL 不进 govec**、**带 join 的计划不跑根节点 `ToPB`**（§7.2）。
 5. **`Attach2Task` 等在 `physops` 覆盖中豁免**、`hasMPPJoinHints` / `isJoinHintSupportedInMPPMode` 不单列（§7.2）。
 6. **`optimize_by_shuffle4_merge_join` 返回 `Result<(), Error>`**（§4.5）。
@@ -288,16 +288,19 @@ tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`po
 
 | 领域 | 新增记录 | 内容 |
 |---|--:|---|
-| `findbest` | 226（`sys/index_join`：1 条建表 + 45 条查询 × 5 组选项） | 4 张内侧表（int 主键加二级索引、聚簇 common handle、前缀 / 唯一 / 复合索引、无符号 int 主键）；左 / 右外连接，下一列上的比较条件（compare filters），两侧过滤，按外侧或内侧 key 排序，三表；派生表在 join 与 DataSource 之间留下 Selection / Projection / Aggregation（含 common handle 上的聚合、`DISTINCT`）。选项：hash join 开 / 关（`tidb_opt_enable_hash_join`）、`tidb_enable_index_merge_join`、`tidb_enable_inl_join_inner_multi_pattern` 开 / 关、`KeepOrder`。index join 节点比较 outer / inner keys、区间、`KeyOff2IdxOff`、`IdxColLens`、`CompareFilters`、两侧 hash key、代价 v2，index hash join 加 `KeepOuterOrder`，index merge join 加 `KeyOff2KeyOffOrderByIdx`、`NeedOuterSort`、`Desc`、比较函数个数 |
-| `postprocess` | 271（同一组表与查询 × 2 组选项，另有缺列 0–3 个） | 后处理后的计划（`ResolveIndices`：outer / inner keys、两侧 hash key、`CompareFilters` 的参数与受影响列的下标），缺列时的错误 |
+| `findbest` | 395（`sys/index_join`：1 条建表 + 78 条查询 × 5 组选项；比 main 多 396 条，另 1 条是新内侧表 `ti5` 的建表） | 5 张内侧表（int 主键加二级索引、聚簇 common handle、前缀 / 唯一 / 复合索引、无符号 int 主键、`ti5` 的三列复合索引与前缀索引）；内连接、左 / 右外连接、semi / anti semi join（`EXISTS` / `IN` / `NOT EXISTS` / `NOT IN` 子查询），下一列上的比较条件（compare filters），常量前缀等值加下一列区间、`IN` 列表，join key 之后的前缀索引列，两侧过滤，按外侧或内侧 key 排序，三表；派生表在 join 与 DataSource 之间留下 Selection / Projection / Aggregation（含 common handle 上的聚合、`DISTINCT`、嵌套聚合）。各组选项都跑 join 的逻辑规则（VSJ-01 去掉了 `JoinRules` 屏蔽）。选项：hash join 开 / 关（`tidb_opt_enable_hash_join`）、`tidb_enable_index_merge_join`、`tidb_enable_inl_join_inner_multi_pattern` 开 / 关、`KeepOrder`。index join 节点比较 outer / inner keys、区间、`KeyOff2IdxOff`、`IdxColLens`、`CompareFilters`、两侧 hash key、代价 v2，index hash join 加 `KeepOuterOrder`，index merge join 加 `KeyOff2KeyOffOrderByIdx`、`NeedOuterSort`、`Desc`、比较函数个数 |
+| `postprocess` | 比 main 多 475 条（同一组表与查询 × 2 组选项，另有缺列 0–3 个） | 后处理后的计划（`ResolveIndices`：outer / inner keys、两侧 hash key、`CompareFilters` 的参数与受影响列的下标），缺列时的错误 |
 
-结果：`findbest` 共 2752 条全部相同；新增记录中 index join 41 个计划、index hash join 59 个、index merge join 32 个（其余为 hash / merge join 与 7 条错误）。`postprocess` 共 2163 条全部相同。
+结果：`findbest` 共 2922 条（计划 2264 条、剪枝 420 条），比较的记录全部相同；`sys/index_join` 的计划中 index join 节点 113 个、index hash join 74 个、index merge join 51 个（其余为 hash / merge join 与 33 条错误）。`postprocess` 共 2367 条，比较的记录全部相同。semi / anti semi join 与 `IN` 列表的记录在 Rust 中停在子查询（D09.6）与 `IN`（D08.9）的边界，记入两个领域的 `EXPECTED_BLOCKED`（`findbest` D09.6 +30、D08.9 +20；`postprocess` 各按缺列与计划两类计入），这两个块移植后自动转为比较。
+
+分支验证（变异）：把 `index_join_path.rs` 中下一列区间的分支（`next_col_in_range`）改成不进入，`findbest` / `postprocess` 分别有 29 / 15 条差异；前缀长度分支 5 / 2 条；所有索引列都被覆盖时把剩余过滤条件放回的分支 42 / 18 条，把 `last_col_pos == idx_cols.len()` 改成假时 panic。
 
 **覆盖说明**：
 
 - 不用 hint：Rust 解析器把注释 hint 当作不透明（D02.2），index join 由会话变量选出；hint 路径（强制、过滤、告警）由单元测试覆盖（`restore2_join_hint` 的边界）。
 - Go 的 mock 上下文打开 `EnableChunkRPC`（`pkg/util/mock/context.go:687`），行宽按 chunk 编码计算；Rust 的 replay 原来没有设置，本项补上（`findbest` 与 `postprocess` 两处），否则代价差约 269.5。
-- 一些派生表在 Rust 中比 Go 多一个 Projection（只取部分列的派生表、带聚合函数列的派生表、外侧是派生表），没有索引时也如此，属于逻辑优化（列裁剪被屏蔽时的投影消除），不是本项的问题；这类查询不进 govec（§11.9 第 13 条）。
+- Go 的 govec 会话用 `rbSession(rbDefaultOpts)`，打开 `RegardNULLAsPoint` 与 `OptPrefixIndexSingleScan`（`govec/domains/rangerbuild.go:196-210`）；Rust 的 replay 原来没有设置，前缀索引列的 `not(isnull(c))` 因此留在表侧。本项在 `findbest` 与 `postprocess` 两处补上。
+- 原来派生表在 Rust 中比 Go 多一个 Projection 的 9 条查询（#752）在合入 VSJ-01 后与 Go 相同，已加回 `sys/index_join`，没有排除的查询（§11.9 第 13 条）。
 - `physops` / `costver2` 不加手工构造的 index join 记录：index join 的内侧需要带索引和统计信息的 DataSource，代价由 `findbest` 的 index join 节点比较。两个领域的覆盖中 index join 的函数列为豁免并写明理由。
 - 规划语句走不到的 6 个函数（`BuildRangesByRow`、`CompareRow`、`Copy`、`MemoryUsage`、`mutableIndexJoinRange.CloneForPlanCache`、`Rebuild`）只由执行器、计划克隆或计划缓存调用，`findbest` 覆盖中列为豁免，由 §11.7 的单元测试覆盖。
 
@@ -336,14 +339,14 @@ tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`po
 10. **`rebuildChildTasks` 遇到 nil 属性**（`find_best_task.go:147-176`）：`nth_plan` 下内侧子节点的 task 为 nil；Rust 用占位 task，index join 的 `Attach2Task` 不读它。
 11. **内侧 task 为 nil 时 `constructIndexJoin` panic**（`exhaust_physical_plans.go:590`，`innerTask.Plan()`）：调用方总是先检查内侧 task，走不到。
 12. **计划缓存的区间被覆盖**（`plan_cache_rebuild.go:86-101`）：`rebuildRange` 先把可变区间写进内侧扫描（`updateRange`），随后又对子节点递归 `rebuildRange`，内侧扫描按自己的访问条件重建区间，覆盖刚写入的值。照 Go。
-13. **（tidb-rs 自己的）派生表多一个 Projection**：§11.6，属于逻辑优化（VSJ-01 / D09.x），本项不修。
-14. **（tidb-rs 自己的）govec replay 缺 `EnableChunkRPC`**：§11.6，已补。
+13. **（tidb-rs 自己的）派生表多一个 Projection**（#752）：属于逻辑优化，合入 VSJ-01 后已与 Go 相同，查询已加回 govec（§11.6）。
+14. **（tidb-rs 自己的）govec replay 缺 `EnableChunkRPC`、`RegardNULLAsPoint`、`OptPrefixIndexSingleScan`**：§11.6，已补。
 
 ### 11.10 维护者已定与待决问题
 
 1. **`PhysicalTableScan.ResolveCorrelatedColumns` 保留桩**（`physical_plans.go:1099-1126`）：它在 VSJ-05a 的清单中，但只有执行器（index join 内侧与 Apply 的重建区间）调用，需要 `SubstituteCorCol2Constant`（D08.12）与执行器的求值状态 `EvalState`；Go 的实现还往 `ts.Ranges` 的共享切片上追加（§11.9 第 1 条）。**维护者已定（Maya，2026-12-05）：归 VSJ-05b（执行器）**，本项保留原来的 `blocked-by:D10.1` 桩；`specs/VS-Join/functions.tsv` 中这一行已改为 VSJ-05b。它同时列在第一个垂直切片的 `functions.tsv`（VS1-27，已完成，当时记为桩）中，tracker 的 `part_funcs.tsv` 不允许一个函数属于两个部分，所以本项导入 tracker 时只导入其余 65 个，这一行留在 VS1-27。
 2. **hint 路径的验证**：hint 由 D02.2 解析之前，index join hint 的强制 / 过滤 / 告警只有单元测试，没有 govec；D02.2 合入后在 `findbest` 中补带 hint 的记录。维护者已定：本项不等 D02.2，用会话变量覆盖 index join 的选择；hint 的 govec 记录由 VSJ-09（join hint）补。
-3. **派生表比 Go 多一个 `Projection`**（逻辑阶段，与 index join 无关）：子集列、聚合函数列和外侧派生表的几种形状下，tidb-rs 的逻辑计划比 Go 多一个 `Projection`。这些查询暂不进 `findbest` 的 index join 用例；归因与修复见 #752（等 VSJ-01 #745 合入后复查），修好后把这些查询加回 `sys/index_join`。
+3. **派生表比 Go 多一个 `Projection`**（逻辑阶段，与 index join 无关）：子集列、聚合函数列和外侧派生表的几种形状下，tidb-rs 的逻辑计划比 Go 多一个 `Projection`。归因见 #752。合入 VSJ-01（#745）后复查：这些查询的计划都与 Go 相同，已加回 `sys/index_join`。
 
 ## 本文所用 ID
 

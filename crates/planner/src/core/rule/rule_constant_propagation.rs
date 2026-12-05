@@ -1,6 +1,6 @@
 //! go-file: pkg/planner/core/rule/rule_constant_propagation.go
 //!
-//! The constant propagation rule (block D09.13). Only `LogicalJoin` (D09.3) implements
+//! The constant propagation rule (block D09.13). Only `LogicalJoin` (the join builder, D09.3) implements
 //! `ConstantPropagation`; every ported operator takes the base method, which does nothing.
 
 use tidb_base::Error;

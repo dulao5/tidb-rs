@@ -99,9 +99,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.12", 4),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
-    // Joins: logical optimization stops at the column pruning of a join (LogicalJoin.PruneColumns,
-    // a stub until the join builder's part B).
-    ("D09.3", 6),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // WITH and set operations.
@@ -529,6 +526,25 @@ enum Outcome {
     Value(Value),
 }
 
+/// The generator's `odSupported`: the type of the first operator the dump does not support
+/// (a join, for example), walking the tree in pre-order.
+fn od_supported(ctx: &PlanCtx<'_>, p: PlanId) -> Option<String> {
+    let node = ctx.arena.get(p);
+    match node.kind() {
+        LogicalKind::DataSource
+        | LogicalKind::Selection
+        | LogicalKind::Projection
+        | LogicalKind::Limit
+        | LogicalKind::Sort
+        | LogicalKind::TableDual
+        | LogicalKind::TopN
+        | LogicalKind::Window
+        | LogicalKind::Aggregation => {}
+        _ => return Some(node.tp().to_owned()),
+    }
+    node.children().iter().find_map(|&c| od_supported(ctx, c))
+}
+
 fn new_expr_ctx(
     mode: i64,
     wh: &Arc<StaticWarnHandler>,
@@ -604,15 +620,24 @@ fn run_optimize(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     ctx.client = Some(Arc::new(MockClient));
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let p = builder.build(&mut ctx, &stmt)?;
+        // The generator dumps only the operators of `odSupported`, before and after the
+        // logical optimization.
+        if let Some(tp) = od_supported(&ctx, p) {
+            return Ok(Err(tp));
+        }
         let flag = adjust_optimization_flags(ctx.vars, builder.get_opt_flag());
         let run = flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
         let p = logical_optimize_test(&mut ctx, run, p)?;
-        Ok::<_, Error>((flag, p))
+        if let Some(tp) = od_supported(&ctx, p) {
+            return Ok(Err(tp));
+        }
+        Ok::<_, Error>(Ok((flag, p)))
     }));
     match res {
         Err(_) => Outcome::Value(json!({"panic": true})),
         Ok(Err(e)) => blocked_or(e),
-        Ok(Ok((flag, p))) => {
+        Ok(Ok(Err(tp))) => Outcome::Value(json!({"unsupported": tp})),
+        Ok(Ok(Ok((flag, p)))) => {
             let plan = dump(&ctx, p);
             let plan_id = ctx.vars.state.plan_id.0.load(Ordering::SeqCst);
             let col_id = ctx.vars.state.plan_column_id.0.load(Ordering::SeqCst);
@@ -1230,7 +1255,7 @@ fn govec_optdriver() {
                         continue;
                     }
                     Outcome::Value(v) => {
-                        if out.get("unsupported").is_some() {
+                        if out.get("unsupported").is_some() && &v != out {
                             diffs.push(format!(
                                 "{sql}: Go plans {}, tidb-rs gives {v}",
                                 out["unsupported"]
