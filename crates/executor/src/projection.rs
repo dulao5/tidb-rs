@@ -1182,6 +1182,9 @@ mod tests {
         assert!(err.is_cancelled());
         assert!(!is_attached(&stmt_tracker, &proj));
         assert_eq!(stmt_tracker.bytes_consumed(), 0);
+        // The future's chunk was freed before the detach: a share dropped before the future
+        // would leave the free on the detached tracker (a negative balance).
+        assert_eq!(proj.bytes_consumed(), 0, "freed before the detach");
     }
 
     /// `Close` runs the zero-and-detach; the guard does not run it again when it goes.
