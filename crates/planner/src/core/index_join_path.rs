@@ -1271,7 +1271,7 @@ pub fn append_tail_template_range(
 }
 
 /// `symmetricOp`.
-// go: symmetricOp L1
+// glue: the map symmetricOp as a match (a Go package variable, not a function)
 pub fn symmetric_op(op: &str) -> &'static str {
     match op {
         ast::LT => ast::GT,

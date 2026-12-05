@@ -53,7 +53,7 @@ impl GlobalVarAccessor for Acc {
     }
 }
 
-fn session() -> SessionVars {
+pub(super) fn session() -> SessionVars {
     SessionVars::new(Box::new(Acc))
 }
 
@@ -75,13 +75,13 @@ impl Client for MockClient {
     }
 }
 
-fn ctx_of(vars: &mut SessionVars) -> PlanCtx<'_> {
+pub(super) fn ctx_of(vars: &mut SessionVars) -> PlanCtx<'_> {
     let mut ctx = PlanCtx::new(vars, es::new_expr_context(Vec::new()));
     ctx.client = Some(Arc::new(MockClient));
     ctx
 }
 
-fn col(uid: i64) -> Arc<Column> {
+pub(super) fn col(uid: i64) -> Arc<Column> {
     Arc::new(Column {
         unique_id: uid,
         id: uid,
@@ -90,18 +90,18 @@ fn col(uid: i64) -> Arc<Column> {
     })
 }
 
-fn col_expr(uid: i64) -> ExprRef {
+pub(super) fn col_expr(uid: i64) -> ExprRef {
     Arc::new(Expr::Column((*col(uid)).clone()))
 }
 
-fn stats(rows: f64) -> Option<Arc<StatsInfo>> {
+pub(super) fn stats(rows: f64) -> Option<Arc<StatsInfo>> {
     Some(Arc::new(StatsInfo {
         row_count: rows,
         ..Default::default()
     }))
 }
 
-fn eq(ctx: &PlanCtx<'_>, l: i64, r: i64) -> ExprRef {
+pub(super) fn eq(ctx: &PlanCtx<'_>, l: i64, r: i64) -> ExprRef {
     new_function_internal(
         &*ctx.expr_ctx,
         "eq",
@@ -113,7 +113,12 @@ fn eq(ctx: &PlanCtx<'_>, l: i64, r: i64) -> ExprRef {
 
 /// A DataSource with columns `base+1`, `base+2`; `index_on` gives it an index path whose
 /// column is that UniqueID; `flash` adds a TiFlash path.
-fn data_source(ctx: &mut PlanCtx<'_>, base: i64, index_on: Option<i64>, flash: bool) -> PlanId {
+pub(super) fn data_source(
+    ctx: &mut PlanCtx<'_>,
+    base: i64,
+    index_on: Option<i64>,
+    flash: bool,
+) -> PlanId {
     let mut ds = DataSource::init(
         ctx,
         Arc::new(TableInfo::default()),
@@ -149,7 +154,7 @@ fn data_source(ctx: &mut PlanCtx<'_>, base: i64, index_on: Option<i64>, flash: b
 }
 
 /// `t1 JOIN t2 ON t1.c1 = t2.c11` (columns 1, 2 and 11, 12).
-fn join(ctx: &mut PlanCtx<'_>, left: PlanId, right: PlanId, prefer: u64) -> PlanId {
+pub(super) fn join(ctx: &mut PlanCtx<'_>, left: PlanId, right: PlanId, prefer: u64) -> PlanId {
     let mut j = LogicalJoin::init(ctx, 0);
     j.prefer_join_type = prefer;
     j.set_children(vec![left, right]);
@@ -196,7 +201,7 @@ fn exhaust_join_without_an_index_plans_hash_and_merge_joins() {
 
 /// A DataSource of `t2 (c11, c12)` whose int primary key is the handle (`PKIsHandle`), on
 /// column `pk_uid` (11 or 12).
-fn data_source_with_int_pk(ctx: &mut PlanCtx<'_>, pk_uid: i64) -> PlanId {
+pub(super) fn data_source_with_int_pk(ctx: &mut PlanCtx<'_>, pk_uid: i64) -> PlanId {
     let col_info = |uid: i64| {
         let mut ft = new_field_type(TypeLonglong);
         if uid == pk_uid {

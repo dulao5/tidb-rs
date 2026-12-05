@@ -14,6 +14,8 @@ pub mod expression_rewriter;
 pub mod find_best_task;
 pub mod flat_plan;
 pub mod index_join_path;
+#[cfg(test)]
+mod index_join_tests;
 pub mod initialize;
 pub mod joinorder;
 pub mod logical_plan_builder;
