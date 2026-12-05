@@ -1159,15 +1159,22 @@ mod tests {
     async fn write_packet_exact_buf_writer_capacity_honors_conn_shutdown() {
         use std::pin::Pin;
         use std::task::{Context, Poll};
+        use tokio::sync::oneshot;
 
-        struct StalledWriter;
+        /// Never accepts bytes; reports (once) that a write reached it and is now blocked.
+        struct StalledWriter {
+            blocked: Option<oneshot::Sender<()>>,
+        }
 
         impl tokio::io::AsyncWrite for StalledWriter {
             fn poll_write(
-                self: Pin<&mut Self>,
+                mut self: Pin<&mut Self>,
                 _cx: &mut Context<'_>,
                 _buf: &[u8],
             ) -> Poll<std::io::Result<usize>> {
+                if let Some(tx) = self.blocked.take() {
+                    let _ = tx.send(());
+                }
                 Poll::Pending
             }
 
@@ -1186,24 +1193,31 @@ mod tests {
             }
         }
 
+        let (blocked_tx, blocked_rx) = oneshot::channel();
         let mut pkt = PacketIO::new_for_test(BufWriter::with_capacity(
             DEFAULT_WRITER_SIZE,
-            Box::new(StalledWriter),
+            Box::new(StalledWriter {
+                blocked: Some(blocked_tx),
+            }),
         ));
         let shutdown = ChildToken::new();
         pkt.set_conn_shutdown(Some(shutdown.clone()));
+        // Cancel only once the write is blocked inside the transport, so the test exercises the
+        // cancellation of a blocked write rather than the already-cancelled check on entry.
         let cancel_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            blocked_rx
+                .await
+                .expect("write_packet must reach the stalled transport");
             shutdown.cancel();
         });
 
         let mut frame = vec![0xab_u8; DEFAULT_WRITER_SIZE];
-        let start = tokio::time::Instant::now();
-        let err = pkt
-            .write_packet(&mut frame)
+        // The transport never completes, so only the shutdown can end this write; the bound only
+        // turns a missed shutdown into a failure instead of a hang.
+        let err = tokio::time::timeout(Duration::from_secs(10), pkt.write_packet(&mut frame))
             .await
+            .expect("blocked write_packet must observe conn_shutdown")
             .expect_err("exact buf_writer_cap write must cancel on conn_shutdown");
-        assert!(start.elapsed() < Duration::from_secs(1));
         assert!(
             mysql::ErrBadConn.equal(&err),
             "expected ErrBadConn, got {err}"
