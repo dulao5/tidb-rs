@@ -491,7 +491,7 @@ VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.Next	37
 VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.Open	24	
 VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.buildVirtualColumnInfo	9	
 VSJ-06	D12.1	pkg/executor/batch_point_get.go	BatchPointGetExec.initialize	242	
-VSJ-06	D12.1	pkg/executor/builder.go	dedupHandles	19	
+VSJ-05b	D12.1	pkg/executor/builder.go	dedupHandles	19	
 VSJ-06	D12.1	pkg/executor/builder.go	executorBuilder.buildBatchPointGet	114	
 VSJ-07	D09.3	pkg/planner/core/operator/logicalop/logical_join.go	LogicalJoin.ExplainInfo	20	
 VSJ-07	D10.8	pkg/planner/core/point_get_plan.go	BatchPointGetPlan.ExplainInfo	3	

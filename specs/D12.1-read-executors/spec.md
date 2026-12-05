@@ -569,6 +569,56 @@ D12.1 全部 **245** 个 Go 函数（来自 tracker `origin/main:data/func_block
 
 ---
 
+## 16. 第 3A 部分：BatchPointGet 执行器（VS-Join 工作项 VSJ-06）
+
+计划部分见 [D10.8 spec](../D10.8-point-get/spec.md) §9；范围与 converge 也在那里（D12.1 6/6）。
+
+### 16.1 范围
+
+| Go | Rust（`crates/executor/src/`） | 内容 |
+|---|---|---|
+| `builder.go` | `batch_point_get.rs` | `executorBuilder.buildBatchPointGet` |
+| `batch_point_get.go` | `batch_point_get.rs` | `BatchPointGetExec` 的 `buildVirtualColumnInfo`、`Open`、`Close`、`Next`、`initialize` |
+
+`builder.rs` 中 `build` 的分派按 Go `case *plannercore.BatchPointGetPlan` 调用它，原来覆盖批量点查的默认桩分支不再包含它。会话的计划类型（`session/src/glue.rs`）把 `BatchPointGet` 及其 `Lock` 交给语句执行。不移植：`LockKeys`、`PessimisticLockCacheGetter.Get`（加锁读，X）；`cacheBatchGetter.BatchGet`、`MockNewCacheTableSnapShot`（缓存表，D06.4 第 2 部分）。`dedupHandles` 按维护者决定移到 VSJ-05b（index join 的读表构造是它唯一的调用方）。
+
+### 16.2 承载方式
+
+1. **会话（N2，同 §2 第 1 条）。** `Open` / `Next` 要读的会话状态在建立时取一份（复用点查的 `SessionState`：表达式上下文、时区、`IsPessimisticReadConsistency`、`tidb_enable_point_get_cache`）。Go 的 `Open` 读 `e.Ctx().Txn(false)` 判断事务是否有效，Rust 在 build 的最后读 `sctx.txn_start_ts()`，结果（含错误）存在执行器中，`Open` 时返回同一个结果。
+2. **共享计划（N1）。** Go 在建立时调用 `PrunePartitionsAndValues` 并写回计划；Rust 拿返回的 `BatchPointGetValues`，handle、索引值、分区下标归执行器所有（D10.8 spec §9.2 第 1 条）。
+3. **`defer` 变 drop guard。** Go 在 `buildBatchPointGet` 开头 `if !b.inSelectLockStmt { b.inSelectLockStmt = true; defer func() { b.inSelectLockStmt = false }() }`。Rust 是 `InSelectLockStmtReset`：只有设置了标志的那次 build 在 drop 时清除，提前返回和出错都会执行；单测 `in_select_lock_stmt_is_reset_only_by_the_build_that_set_it` 检查成功、出错两种退出以及外层已设置时不清除。
+4. **事务的 mem buffer。** tidb-rs 的事务从不写（只读节点），Go 的 `driver.NewBufferBatchGetter(txn.GetMemBuffer(), nil, snapshot)` 读空 buffer 后读快照，所以 batch getter 就是快照（同 §3 点查 `get` 一行）。
+5. **一次 `BatchGet`。** `initialize` 按 Go 的顺序：唯一索引路径先编码索引 key（`ErrNotExist` 的值跳过），一次 `BatchGet` 取 handle，按 `keep_order` / `desc` 排序（无符号 handle 用无符号比较），去重后再一次 `BatchGet` 取行；索引有而行没有时报 `ReportLookupInconsistent` 的错误（8133，文本与 Go 相同）。全局索引从索引值中解出分区 ID，显式分区选择不匹配的行不出。
+6. **快照运行时统计、index usage**：同 §2 第 6 条；`Close` 用 `get_cmd_rpc_count_batch_get`（client-go `SnapshotRuntimeStats.GetCmdRPCCount`，替身返回 0）报告 index usage 的行数，与点查相同。
+
+### 16.3 边界桩
+
+| 位置 | 情况 | 处理 |
+|---|---|---|
+| `buildBatchPointGet` | `plan.Lock`（`SELECT ... FOR UPDATE`）：for-update 的快照 | `getSnapshot` 已有的 `blocked-by:X`，在建执行器之前报错 |
+| `Open` / `initialize` | 加锁读的悲观锁缓存、`LockKeys` | `blocked-by:X`（不可达，build 已拒绝） |
+| `Open` | `LOCK TABLES ... READ` 且 `tidb_enable_point_get_cache`（`newCacheBatchGetter`） | `blocked-by:D06.4` |
+| `buildBatchPointGet` | 缓存表（`getCacheTable`） | `blocked-by:D06.4`（第 2 部分） |
+| `buildBatchPointGet` | 分区表（`PrunePartitionsAndValues` 按值裁剪） | `blocked-by:D06.4`（计划侧的桩，D10.8 spec §9.4） |
+| `buildBatchPointGet` | 裁剪后没有分区（Go 返回 `TableDualExec`） | 返回 0 行的 `TableDualExec`；目前到不了（分区表在裁剪处已停） |
+| `buildBatchPointGet` | `tidb_replica_read=closest-adaptive` 的 `GetAvgRowSize` | `blocked-by:D10.5`；与点查相同，改读 leader（`specs/D07.1-store/client-go-parity.md` §3.1.4 第 2 条），只影响路由，结果相同 |
+| failpoint | `batchPointGetRepeatableReadTest-step1/2` 等 | 不移植（测试钩子） |
+
+### 16.4 与 Go 的差异
+
+1. 裁剪结果不写回计划（`point_get_plan.go` `PrunePartitionsAndValues` 末尾的赋值）：之后读计划的地方看到原值，执行结果相同（D10.8 spec §9.5 第 1 条）。
+2. 先取快照再建执行器（`builder.go` `buildBatchPointGet` 中 `b.getSnapshot()` 在 `&BatchPointGetExec{...}` 之后）：建执行器没有可观察的副作用，取快照失败时 Go 建好的执行器被丢弃，所以顺序不影响结果；这样 `StmtCtx.IndexNames` 在执行器共享语句上下文之前写入（同 §4 第 1 条）。
+3. `Txn(false)` 在 build 时读（§16.2 第 1 条，Go `batch_point_get.go` `Open` 开头）：build 与 `Open` 之间同一条语句的事务不变。
+4. closest-adaptive 副本读改读 leader（§16.3），与点查相同。
+
+### 16.5 测试
+
+- **执行器单测**（`batch_point_get/tests.rs`，内存快照记录每次 `BatchGet` 的 key）：按计划顺序一次读完 handle；`keep_order` 下有符号与无符号 handle 的排序；唯一索引先读 handle 再读行；索引有行无报 Go 的 8133 错误；各边界（加锁 X、分区 D06.4、缓存表 D06.4、`LOCK TABLES READ` 的缓存 D06.4）；`inSelectLockStmt` 的 drop guard。
+- **会话测试**：`SELECT id, k FROM sbtest1 WHERE id IN (1,2,3)` 的行与列元数据与 Go 相同（D10.8 spec §9.6）。
+- **端到端**：维护者合入后用 `tools/ab tpcc` 比较（NewOrder 的 `item` / `stock` 读）；本地没有集群，未跑。
+
+---
+
 ## 本文所用 ID
 
 - A1：统一内存记账与配额设计（`TrackedAlloc`、tracker 树、动作链），并入 N3 spec
@@ -598,5 +648,7 @@ D12.1 全部 **245** 个 Go 函数（来自 tracker `origin/main:data/func_block
 - N0 / N1 / N2 / N3 / N5a / N13：基础设计 spec（crate 分层、计划表示、会话与语句上下文、并发取消与内存、Chunk 表示、共享元数据 `Arc` 与写时复制）
 - P0 / P4：路线图阶段编号（P0 基础决定含 D4–D9；P4 后续完整覆盖阶段）
 - VS1-11 / VS1-12 / VS1-13 / VS1-14 / VS1-18 / VS1-20 / VS1-33 / VS1-34 / VS1-35：第一条纵向切片（VS1）的各工作项编号
+- VSJ-05b / VSJ-06 / VSJ-07：VS-Join 切片的工作项（IndexLookUpJoin / IndexHashJoin 执行器、BatchPointGet 计划与执行器、join 与 BatchPointGet 的 EXPLAIN）
+- X：写路径等永不移植到只读节点的部分
 - X：不在 tidb-rs 范围内的代码（写路径、加锁、DDL 运维、测试钩子等）
 - PoC：原型实现（新栈路由器回退的目标）

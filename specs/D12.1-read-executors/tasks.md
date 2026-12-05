@@ -15,7 +15,7 @@ spec：[spec.md](spec.md)。状态截至 2026-11-15：第 1 部分（VS1-12）�
 
 ## 块内其余（`blocked-by:D12.1`）
 
-- BatchPointGet（`batch_point_get.go`）
+- [x] BatchPointGet（`batch_point_get.go`、`buildBatchPointGet`）：VS-Join 工作项 VSJ-06（spec §16）；加锁读 `blocked-by:X`，缓存表与 `LOCK TABLES READ` 的缓存 `blocked-by:D06.4`
 - TableReader（`table_reader.go` 除 `buildVirtualColumnIndex`，VS1-34）、`newClosestReadAdjuster`（桩，`blocked-by:D07.3`）
 - IndexReader、IndexLookUp（`distsql.go`）、IndexMerge、UnionScan、mem reader、TABLESAMPLE
 - 点查的加锁路径（`SELECT ... FOR UPDATE`）：写路径，`blocked-by:X`

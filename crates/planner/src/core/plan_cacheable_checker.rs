@@ -736,6 +736,7 @@ pub fn is_physical_plan_cacheable(
             }
         }
         PhysicalKind::PointGet
+        | PhysicalKind::BatchPointGet
         | PhysicalKind::Selection
         | PhysicalKind::Projection
         | PhysicalKind::Limit

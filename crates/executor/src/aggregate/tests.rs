@@ -1922,6 +1922,8 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
 
     // 6. Final worker CheckpointStride KILL hook returns ErrQueryInterrupted inside merge/output.
     {
+        use super::core::GroupTable;
+
         let sctx = parallel_ctx(2, 2);
         let killer = sctx.sql_killer();
         let tracker = new_tracker(99, -1);
@@ -1944,19 +1946,17 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
             .unwrap(),
         );
         // Send two partial maps so mergeInputIntoResultMap enters the merge loop, and arm KILL.
-        let mut m1 =
-            crate::aggfuncs::new_agg_partial_result_mapper_in(ColAlloc::Tracked(alloc.clone()), 0);
-        let mut m2 =
-            crate::aggfuncs::new_agg_partial_result_mapper_in(ColAlloc::Tracked(alloc.clone()), 0);
+        let mut m1 = super::core::L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()));
+        let mut m2 = super::core::L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()));
         let k1 =
             super::agg_hash_executor::tracked_key_box(&[1u8], ColAlloc::Tracked(alloc.clone()));
         let k2 =
             super::agg_hash_executor::tracked_key_box(&[2u8], ColAlloc::Tracked(alloc.clone()));
-        m1.set(
+        m1.insert_group(
             k1,
             allocator_api2::vec::Vec::new_in(ColAlloc::Tracked(alloc.clone())),
         );
-        m2.set(
+        m2.insert_group(
             k2,
             allocator_api2::vec::Vec::new_in(ColAlloc::Tracked(alloc.clone())),
         );
@@ -1974,10 +1974,9 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
                 Arc::clone(&tracker),
                 alloc,
             ),
-            partial_result_map: crate::aggfuncs::new_agg_partial_result_mapper_in(
+            core: super::core::HashAggFinalCore::new(super::core::L1GroupTable::new_in(
                 ColAlloc::Global,
-                0,
-            ),
+            )),
             input_rx,
             output_tx,
             final_result_holder_rx: holder_rx,
@@ -2282,4 +2281,88 @@ async fn hash_agg_final_worker_empty_map_merge_drops_tracked_alloc() {
     drop(ectx);
     drop(sctx);
     assert_eq!(Arc::strong_count(&tracker), 1);
+}
+
+/// N6 microbenchmark (spec `specs/exceptions/N6-hashagg/spec.md` §6.3 P1; step 1 acceptance:
+/// within ±3% of the code before the split). The data shape of Go's
+/// `BenchmarkAggGroupByNDV` (`pkg/executor/benchmark_test.go`): 10⁶ rows of `(g BIGINT, v
+/// DOUBLE)` with `g` cycling through NDV values, `SUM(v)` + `FIRST_ROW(v)` grouped by `g`,
+/// concurrency 1 (unparallel) and 5 (5 partial, 5 final workers). Prints the median and the
+/// spread of `HASHAGG_BENCH_RUNS` runs (default 7) per case; it asserts nothing.
+///
+/// `cargo test -p tidb-executor --release --lib hashagg_bench -- --ignored --nocapture`
+/// (`HASHAGG_BENCH_NDV=1000,100000` to select cases).
+// glue: N6 step 1 (P1 microbenchmark; a test because the mock session is crate-private)
+#[test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+fn hashagg_bench() {
+    const ROWS: usize = 1_000_000;
+    const CHUNK: usize = 1024;
+    let runs: usize = std::env::var("HASHAGG_BENCH_RUNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(7);
+    let ndvs: Vec<usize> = std::env::var("HASHAGG_BENCH_NDV")
+        .ok()
+        .map(|s| s.split(',').map(|v| v.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|| vec![10, 1_000, 100_000, 1_000_000]);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    for &ndv in &ndvs {
+        for conc in [1i64, 5] {
+            let mut times = Vec::with_capacity(runs);
+            for _ in 0..runs {
+                let mut sctx = parallel_ctx(conc, conc);
+                sctx.vars.enable_parallel_hashagg_spill = false;
+                let tps = child_types();
+                let mut input = Vec::with_capacity(ROWS / CHUNK + 1);
+                let mut r = 0;
+                while r < ROWS {
+                    let n = CHUNK.min(ROWS - r);
+                    let mut chk = new_chunk_with_capacity(&tps, n);
+                    for i in r..r + n {
+                        chk.append_int64(0, (i % ndv) as i64);
+                        chk.append_float64(1, i as f64);
+                    }
+                    input.push(chk);
+                    r += n;
+                }
+                let aggs = [
+                    desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+                    desc(&sctx, ast::AggFuncFirstRow, col(&tps[1], 1), false),
+                ];
+                let (mut e, _, _) =
+                    build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
+                let ectx = exec_ctx(&sctx);
+                let elapsed = rt.block_on(async {
+                    let start = std::time::Instant::now();
+                    exec::open(&ectx, &mut e).await.unwrap();
+                    let mut chk = exec::new_first_chunk(&e);
+                    let mut groups = 0usize;
+                    loop {
+                        e.next(&ectx, &mut chk).await.unwrap();
+                        if chk.num_rows() == 0 {
+                            break;
+                        }
+                        groups += chk.num_rows();
+                    }
+                    let elapsed = start.elapsed();
+                    e.close().await.unwrap();
+                    assert_eq!(groups, ndv);
+                    elapsed
+                });
+                times.push(elapsed.as_secs_f64() * 1e3);
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            eprintln!(
+                "hashagg_bench ndv={ndv:>7} conc={conc} median={:>8.2}ms min={:>8.2}ms max={:>8.2}ms runs={runs}",
+                times[runs / 2],
+                times[0],
+                times[runs - 1]
+            );
+        }
+    }
 }

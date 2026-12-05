@@ -914,6 +914,15 @@ impl Explain {
                     pg.operator_info(false, &ctx.vars.enable_redact_log),
                 )
             }
+            PhysicalKind::BatchPointGet => {
+                // x.AccessObject().String(), x.OperatorInfo(false): the explain text of the
+                // batch point get is VS-Join work item VSJ-07's.
+                // glue: blocked-by:D10.9 (BatchPointGetPlan.AccessObject / OperatorInfo)
+                return Err(blocked(
+                    "D10.9",
+                    "the EXPLAIN of a batch point get (AccessObject, OperatorInfo)",
+                ));
+            }
             PhysicalKind::TableScan => {
                 let ts = p
                     .as_any()

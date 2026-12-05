@@ -1,6 +1,6 @@
 # N6 试点：HashAgg 内核（同步 `HashAggCore` + worker 壳；扁平分组表；同二进制双内核对照）
 
-状态：**spec 待确认**（2026-12-04，起草：Lucky；评审：Maya）。类型：实现例外（N6 的第一个试点，只限 HashAgg）。依据：[#609](https://github.com/dulao5/tidb-rs/issues/609) 共识 v1.1 的 B1 / I2 与负责人决定 Q7（"N6 HashAgg 引擎试点：同意；N6 spec 交负责人；占一个在制品名额"），执行计划 [#612](https://github.com/dulao5/tidb-rs/issues/612)；性能依据 [#702](https://github.com/dulao5/tidb-rs/issues/702)（I0，Go v8.5.8 TPC-H 时间分布）和本 spec §3 的实测。
+状态：**已确认**（2026-12-05；起草：Lucky，2026-12-04；评审：Maya，#716；§9.1 的三项由负责人通过卡片 d5132490 于 2026-12-04 23:32Z 全部同意）。类型：实现例外（N6 的第一个试点，只限 HashAgg）。依据：[#609](https://github.com/dulao5/tidb-rs/issues/609) 共识 v1.1 的 B1 / I2 与负责人决定 Q7（"N6 HashAgg 引擎试点：同意；N6 spec 交负责人；占一个在制品名额"），执行计划 [#612](https://github.com/dulao5/tidb-rs/issues/612)；性能依据 [#702](https://github.com/dulao5/tidb-rs/issues/702)（I0，Go v8.5.8 TPC-H 时间分布）和本 spec §3 的实测。
 
 引用：TiDB `v8.5.8`（`8b857efa2`），路径相对于 `pkg/`；tidb-rs `main` `0918291e`。凡是从代码推出、没有直接测到的结论，标"推断"。
 
@@ -235,7 +235,7 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 
 | # | 基准 | 方法 | 目标 |
 |---|---|---|---|
-| P1 | 算子级 | `crates/executor/benches/hashagg.rs`（criterion）：照 Go `executor/benchmark_test.go` 的 `BenchmarkAggGroupByNDV` / `BenchmarkHashAggRows` 的数据形状（mock 数据源，`SUM` + `FIRST_ROW`，INT 键）加一个字符串键的变体；行数 10⁶，NDV 10、10³、10⁵、10⁶；并发度 1 和 5。同一台机器上跑一次 Go 的同名基准作参考 | NDV ≥ 10⁵：N6 的 CPU 时间 ≤ L1 的 0.7 倍，分组表的峰值 tracker 字节 ≤ L1 的 0.6 倍；NDV ≤ 10³：CPU ≤ L1 的 1.05 倍（不变慢） |
+| P1 | 算子级 | `crates/executor/src/aggregate/tests.rs` 的 `hashagg_bench`（`#[ignore]` 的测试，`cargo test -p tidb-executor --release --lib hashagg_bench -- --ignored --nocapture`；mock 会话是 crate 内部的，criterion 基准在 `benches/` 里用不到它，第 1 步 PR 中改成这样）：照 Go `executor/benchmark_test.go` 的 `BenchmarkAggGroupByNDV` / `BenchmarkHashAggRows` 的数据形状（mock 数据源，`SUM` + `FIRST_ROW`，INT 键）加一个字符串键的变体；行数 10⁶，NDV 10、10³、10⁵、10⁶；并发度 1 和 5。同一台机器上跑一次 Go 的同名基准作参考 | NDV ≥ 10⁵：N6 的 CPU 时间 ≤ L1 的 0.7 倍，分组表的峰值 tracker 字节 ≤ L1 的 0.6 倍；NDV ≤ 10³：CPU ≤ L1 的 1.05 倍（不变慢） |
 | P2 | SQL 级 | §3 的 A1、A2、A4、A5、A6（TPC-H SF1，strict），再加 sysbench `oltp_read_only` 的 `distinct_range`（延迟敏感的小查询）。同时报告算子级份额：Go 一侧取 `EXPLAIN ANALYZE` 中 root `HashAgg` 的 partial + final `tot_exec`（§3.2），tidb-rs 一侧取 `HashAggRuntimeStats` 的同名字段（strict 支持 `EXPLAIN ANALYZE` 之前用微基准 P1 的同形数据代替） | 进程 CPU：A1、A2 ≤ Go 的 0.9 倍且 ≤ L1 的 0.85 倍；其余 ≤ L1 的 1.05 倍。墙钟 ≤ Go 的 1.0 倍。每条语句的峰值 RSS 增量：A1、A2 ≤ L1 的 0.6 倍。进程 CPU 包含 N6 不涉及的 coprocessor 解码和 Projection；没达标时用算子级份额判断差距是否在 HashAgg 里 |
 | P3 | join 形状（VS-Join 可用后补测） | TPC-H Q13、Q17、Q18 全语句 | 与 P2 同样的目标；不阻塞第 3 步 |
 
@@ -251,7 +251,7 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 |---|---|---|---|---|
 | 0a | issue + PR | `CheckpointStride` 每 N 次检查一次 KILL（§4.1 第 1 项） | N3 相关调用点评审；B3 类的取消测试 | 不占（N3 胶水） |
 | 0b | issue + PR | `TrackedAlloc` 每个 worker 一个账户（§4.1 第 2 项） | A1 记账测试；B1（1 MiB、并发 5/5）；B2 | 不占（A1 细节） |
-| 1 | PR | Rule 14 拆分：`aggregate/core/`、`GroupTable` trait、`L1GroupTable`、三个 `Core`，以及微基准 `benches/hashagg.rs` 和 SQL 基准脚本 `tools/bench/hashagg/`（也用来测第 0 步的基线） | §4.2 的验收 | 占 N6 的名额（从这一步开始） |
+| 1 | PR | Rule 14 拆分：`aggregate/core/`、`GroupTable` trait、`L1GroupTable`、三个 `Core`，以及微基准 `hashagg_bench`（第 1 步先有 INT 键、10⁶ 行、四种 NDV、并发度 1 / 5；字符串键的变体和分组表峰值 tracker 字节在第 2 步加上）和 SQL 基准脚本 `tools/bench/hashagg/`（也用来测第 0 步的基线） | §4.2 的验收 | 占 N6 的名额（从这一步开始） |
 | 2 | PR | `FlatGroupTable`、`KeyBatch`、开关和对照模式、C1–C5 测试；默认仍是 `l1` | C1–C5、B1–B4 全过 | 同上 |
 | 3 | PR | `report.md`（§6.3）；达标时把默认值改为 `n6`，并在一个周期内让 weekly 构建以 `compare-strict` 跑一遍 | 负责人确认报告 | 同上；合入后 N6 关闭，释放名额 |
 | 4 | 以后 | L1 内核的去留（§9 第 3 项） | — | — |
@@ -273,7 +273,7 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 
 ## 9. 决定
 
-### 9.1 需要负责人决定
+### 9.1 负责人已定（卡片 d5132490，2026-12-04 23:32Z，三项全部同意）
 
 1. **范围和步骤**：本 spec 的第 0–3 步；第 0 步（两处前置修正）不计入 N6 的在制品名额。
 2. **验收目标（即合入门槛）**：§6.3 的数字（算子级 CPU ≤ L1 的 0.7 倍、分组表内存 ≤ L1 的 0.6 倍；SQL 级进程 CPU ≤ Go 的 0.9 倍）。达不到就保留 L1 为默认内核。

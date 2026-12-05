@@ -735,6 +735,7 @@ pub fn format_explain_brief(plan: &dyn PhysicalPlan) -> String {
         }
         let label = match plan.kind() {
             PhysicalKind::PointGet => "PointGet",
+            PhysicalKind::BatchPointGet => "BatchPointGet",
             PhysicalKind::TableReader => "TableReader",
             PhysicalKind::TableScan => "TableScan",
             PhysicalKind::IndexReader => "IndexReader",

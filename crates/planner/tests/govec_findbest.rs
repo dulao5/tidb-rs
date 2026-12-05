@@ -42,7 +42,7 @@ use tidb_planner::core::physical_plans::{
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
-use tidb_planner::core::point_get_plan::PointGetPlan;
+use tidb_planner::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use tidb_planner::core::preprocess::{
     InfoSchemaHandle, PreprocessorReturn, preprocess, with_preprocessor_return,
 };
@@ -97,8 +97,6 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D10.3", 52),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths.
     ("D10.7", 60),
-    // BatchPointGet (several point ranges on a unique key).
-    ("D10.8", 7),
 ];
 
 fn vectors() -> String {
@@ -425,6 +423,40 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
                 ),
             );
             o.insert("access".into(), es_out(ctx, &x.access_conditions));
+        }
+        PhysicalKind::BatchPointGet => {
+            let x = any.downcast_ref::<BatchPointGetPlan>().unwrap();
+            o.insert("table".into(), json!(x.tbl_info.name.o));
+            o.insert(
+                "handles".into(),
+                Value::Array(
+                    x.handles
+                        .iter()
+                        .map(|h| gs(h.string().as_bytes()))
+                        .collect(),
+                ),
+            );
+            if let Some(i) = &x.index_info {
+                o.insert("index".into(), json!(i.name.o));
+            }
+            o.insert(
+                "values".into(),
+                Value::Array(
+                    x.index_values
+                        .iter()
+                        .map(|row| {
+                            Value::Array(
+                                row.iter()
+                                    .map(|d| gs(&d.to_string().unwrap_or_default()))
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                ),
+            );
+            o.insert("access".into(), es_out(ctx, &x.access_conditions));
+            o.insert("keep".into(), json!(x.keep_order));
+            o.insert("desc".into(), json!(x.desc));
         }
         PhysicalKind::Selection => {
             let x = any.downcast_ref::<PhysicalSelection>().unwrap();
@@ -791,6 +823,29 @@ fn run_prune(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
     )
 }
 
+/// The vectors made before the batch point get was ported (VSJ-06) dump it as an operator
+/// outside the slice (`other`): the Rust node is then compared on the fields Go recorded.
+fn align_batch_to_go(go: &Value, rust: &mut Value) {
+    if go["tp"] == "Batch_Point_Get"
+        && go.get("other").is_some()
+        && let (Some(g), Some(r)) = (go.as_object(), rust.as_object_mut())
+    {
+        r.retain(|k, _| g.contains_key(k));
+        r.insert("other".into(), json!(true));
+    }
+    if let (Some(g), Some(r)) = (go.get("tbl"), rust.get_mut("tbl")) {
+        align_batch_to_go(g, r);
+    }
+    if let (Some(gs), Some(rs)) = (
+        go.get("children").and_then(Value::as_array),
+        rust.get_mut("children").and_then(Value::as_array_mut),
+    ) {
+        for (g, r) in gs.iter().zip(rs.iter_mut()) {
+            align_batch_to_go(g, r);
+        }
+    }
+}
+
 /// Whether a Go plan has an operator outside the slice (`other`: an index reader).
 fn has_other(v: &Value) -> bool {
     v.get("other").is_some()
@@ -916,6 +971,10 @@ fn govec_findbest() {
                 v
             }
         };
+        let mut got = got;
+        if let (Some(g), Some(r)) = (out.get("plan"), got.get_mut("plan")) {
+            align_batch_to_go(g, r);
+        }
         if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
             if src == "sys/vs1" {

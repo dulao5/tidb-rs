@@ -3,11 +3,11 @@
 //! FindBestTask (block D10.2, specs/D10.2-find-best-task): the physical plan enumeration of
 //! the logical plan with its memo (`findBestTask`, `enumeratePhysicalPlans4Task`,
 //! `compareTaskCost`), the `TableDual` and `DataSource` tasks, the skyline pruning of the
-//! access paths and the table paths (`convertToTableScan`, `convertToPointGet`).
+//! access paths and the table paths (`convertToTableScan`, `convertToPointGet`,
+//! `convertToBatchPointGet` of VS-Join work item VSJ-06).
 //!
 //! Boundaries (spec §5): an index path left after the skyline pruning (`convertToIndexScan`:
-//! IndexReader / IndexLookUp, D10.2 part 2) and the batch point get (D10.8); index merge is
-//! D10.7; TiFlash and MPP tasks are D10.1; the other
+//! IndexReader / IndexLookUp, D10.2 part 2); index merge is D10.7; TiFlash and MPP tasks are D10.1; the other
 //! logical operators' tasks (memory tables, CTEs, SHOW) come with those operators.
 //!
 //! Mapping (spec §4):
@@ -46,7 +46,7 @@ use crate::core::physical_plans::{
     PhysPlanPartInfo, PhysicalIndexScan, PhysicalSelection, PhysicalTableDual, PhysicalTableScan,
 };
 use crate::core::plan::enforce_property;
-use crate::core::point_get_plan::PointGetPlan;
+use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::core::task::attach2_task;
 use crate::core::task_base::{CopTask, RootTask, Task};
 use crate::logicalop::base_logical_plan::{
@@ -1888,8 +1888,7 @@ fn convert_candidates(
                 let point_get_task = if path.ranges.len() == 1 {
                     convert_to_point_get(ds, ctx, prop, &candidate)?
                 } else {
-                    // glue: blocked-by:D10.8 (convertToBatchPointGet: BatchPointGet)
-                    return Err(blocked("D10.8", "BatchPointGet (convertToBatchPointGet)"));
+                    convert_to_batch_point_get(ds, ctx, prop, &candidate)
                 };
 
                 // Batch/PointGet plans may be over-optimized, like `a>=1(?) and a<=1(?)` --> `a=1` --> PointGet(a=1).
@@ -2932,6 +2931,129 @@ fn convert_to_point_get(
         }
     }
     Ok(Task::Root(r_tsk))
+}
+
+/// `convertToBatchPointGet`.
+// go: convertToBatchPointGet L1 [M-CTX]
+fn convert_to_batch_point_get(
+    ds: &DataSource,
+    ctx: &PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    candidate: &CandidatePath,
+) -> Task {
+    // For batch point get, we don't try to satisfy the sort property with an extra merge sort,
+    // so only PropMatched is allowed.
+    if !prop.is_sort_item_empty() && candidate.match_prop_result != PropMatched {
+        return Task::invalid_task();
+    }
+    if prop.task_tp == CopMultiReadTaskType && candidate.path.is_single_scan
+        || prop.task_tp == CopSingleReadTaskType && !candidate.path.is_single_scan
+    {
+        return Task::invalid_task();
+    }
+
+    let access_cnt = candidate
+        .path
+        .count_after_access
+        .min(candidate.path.ranges.len() as f64);
+    let table_stats = ds.table_stats.as_ref().expect("initStats");
+    let mut batch_point_get_plan = BatchPointGetPlan {
+        db_name: ds.db_name.l.clone(),
+        access_conditions: candidate.path.access_conds.clone(),
+        tbl_info: Arc::clone(&ds.table_info),
+        keep_order: !prop.is_sort_item_empty(),
+        columns: ds.columns.clone(),
+        partition_names: ds.partition_names.clone(),
+        ..Default::default()
+    };
+    if let Some(idx) = ds.partition_def_idx {
+        batch_point_get_plan.single_partition = true;
+        batch_point_get_plan.partition_idxs = vec![idx as isize];
+    }
+    if batch_point_get_plan.keep_order {
+        batch_point_get_plan.desc = prop.sort_items[0].desc;
+    }
+    // Go calls Init on the plan before it puts a Selection on top, or at the end: once,
+    // with the same arguments either way.
+    let mut sel_conds: Option<Vec<ExprRef>> = None;
+    if candidate.path.is_int_handle_path {
+        for ran in &candidate.path.ranges {
+            batch_point_get_plan
+                .handles
+                .push(Handle::Int(IntHandle(ran.low_val[0].get_int64())));
+        }
+        batch_point_get_plan.access_cols = ds.tbl_cols.clone();
+        let handle_col_id = ds
+            .handle_cols
+            .as_ref()
+            .and_then(|h| h.get_col(0))
+            .expect("the int handle column")
+            .id;
+        let mut found = false;
+        for c in &ds.columns {
+            if c.id == handle_col_id {
+                batch_point_get_plan.handle_col_offset = c.offset as usize;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Task::invalid_task();
+        }
+
+        // Add filter condition to table plan now.
+        if !candidate.path.table_filters.is_empty() {
+            sel_conds = Some(candidate.path.table_filters.clone());
+        }
+    } else {
+        batch_point_get_plan.index_info = candidate.path.index.clone();
+        batch_point_get_plan.idx_cols = candidate.path.idx_cols.clone();
+        batch_point_get_plan.idx_col_lens = candidate.path.idx_col_lens.clone();
+        for ran in &candidate.path.ranges {
+            batch_point_get_plan.index_values.push(ran.low_val.clone());
+        }
+        if !prop.is_sort_item_empty() {
+            batch_point_get_plan.keep_order = true;
+            batch_point_get_plan.desc = prop.sort_items[0].desc;
+        }
+        if candidate.path.is_single_scan {
+            batch_point_get_plan.access_cols = candidate.path.idx_cols.clone();
+        } else {
+            batch_point_get_plan.access_cols = ds.tbl_cols.clone();
+        }
+        // Add index condition to table plan now.
+        if candidate.path.index_filters.len() + candidate.path.table_filters.len() > 0 {
+            let mut conds = candidate.path.index_filters.clone();
+            conds.extend(candidate.path.table_filters.iter().map(Arc::clone));
+            sel_conds = Some(conds);
+        }
+    }
+    let batch_point_get: PhysicalPlanRef = Arc::new(batch_point_get_plan.init(
+        ctx,
+        Some(table_stats.scale_by_expect_cnt(access_cnt)),
+        ds.schema(&ctx.arena).clone_schema(),
+        ds.output_names(&ctx.arena).clone(),
+        ds.query_block_offset(),
+    ));
+    let mut r_tsk = RootTask::default();
+    match sel_conds {
+        None => r_tsk.set_plan(batch_point_get),
+        Some(conditions) => {
+            let mut sel = PhysicalSelection {
+                conditions,
+                ..Default::default()
+            }
+            .init(
+                ctx,
+                Some(ds_stats_of(ds).scale_by_expect_cnt(prop.expected_cnt)),
+                ds.query_block_offset(),
+                Vec::new(),
+            );
+            sel.set_children(vec![batch_point_get]);
+            r_tsk.set_plan(Arc::new(sel));
+        }
+    }
+    Task::Root(r_tsk)
 }
 
 impl PhysicalTableScan {

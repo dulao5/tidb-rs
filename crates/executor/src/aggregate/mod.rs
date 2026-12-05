@@ -4,7 +4,8 @@
 //!   ([`agg_stream_executor`]) and `closeBaseExecutor` ([`agg_util`]).
 //! - Part B (§2.2): the hash aggregation (single-threaded and parallel execution in
 //!   [`agg_hash_executor`], [`agg_hash_base_worker`], [`agg_hash_partial_worker`],
-//!   [`agg_hash_final_worker`], [`agg_spill`], and [`agg_util`]). The builders
+//!   [`agg_hash_final_worker`], [`agg_spill`], and [`agg_util`]; the synchronous algorithm
+//!   state behind the `GroupTable` trait in `core`, N6 step 1). The builders
 //!   (`buildStreamAggFromChildExec`, `buildHashAggFromChildExec`) are in [`crate::builder`].
 
 pub mod agg_hash_base_worker;
@@ -14,6 +15,7 @@ pub mod agg_hash_partial_worker;
 pub mod agg_spill;
 pub mod agg_stream_executor;
 pub mod agg_util;
+mod core;
 
 pub use agg_hash_executor::{HashAggExec, HashAggInput, new_hash_agg_exec};
 pub use agg_hash_final_worker::{AfFinalResult, HashAggFinalWorker};

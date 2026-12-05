@@ -1,0 +1,6 @@
+A1	SELECT l_orderkey, SUM(l_quantity) FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300
+A2	SELECT l_partkey, 0.2*AVG(l_quantity) FROM lineitem GROUP BY l_partkey
+A3	SELECT o_custkey, COUNT(*) FROM orders WHERE o_comment NOT LIKE '%special%requests%' GROUP BY o_custkey
+A4	SELECT ps_partkey, SUM(ps_supplycost*ps_availqty) FROM partsupp GROUP BY ps_partkey
+A5	SELECT c_name, COUNT(*) FROM customer GROUP BY c_name
+A6	SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice), AVG(l_discount), COUNT(*) FROM lineitem WHERE l_shipdate <= '1998-09-02' GROUP BY l_returnflag, l_linestatus

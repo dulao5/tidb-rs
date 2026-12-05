@@ -72,6 +72,8 @@ pub enum LogicalKind {
 pub enum PhysicalKind {
     /// `*PointGetPlan`.
     PointGet,
+    /// `*BatchPointGetPlan`.
+    BatchPointGet,
     /// `*PhysicalTableReader`.
     TableReader,
     /// `*PhysicalTableScan`.

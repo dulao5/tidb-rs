@@ -21,8 +21,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::kv;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
@@ -506,10 +504,40 @@ impl crate::core::point_get_plan::PointGetPlan {
     }
 }
 
-/// The `Init` of the batch point get plan.
-// glue: stub of BatchPointGetPlan.Init, blocked-by:D10.8 (BatchPointGetPlan)
-pub fn init_point_get_plan() -> Result<(), Error> {
-    Err(blocked("D10.8", "the Init of a batch point get plan"))
+impl crate::core::point_get_plan::BatchPointGetPlan {
+    /// Init initializes BatchPointGetPlan.
+    // go: BatchPointGetPlan.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        schema: tidb_expression::Schema,
+        names: tidb_types::field_name::NameSlice,
+        offset: isize,
+    ) -> crate::core::point_get_plan::BatchPointGetPlan {
+        self.base = crate::physicalop::BasePhysicalPlan::default();
+        self.base.plan = crate::baseimpl::new_base_plan(
+            ctx,
+            crate::core::point_get_plan::TypeBatchPointGet,
+            offset,
+        );
+        self.schema = schema;
+        self.names = names;
+        self.base.plan.set_stats(stats);
+        let tbl_columns: Vec<Arc<tidb_model::ColumnInfo>> = self
+            .tbl_info
+            .columns
+            .iter()
+            .flatten()
+            .map(Arc::clone)
+            .collect();
+        self.columns = crate::core::physical_plans::expand_virtual_column(
+            &self.columns,
+            &mut self.schema,
+            &tbl_columns,
+        );
+        self
+    }
 }
 
 /// flattenPlanWithPreorderTraversal flattens a plan tree to a list with preorder traversal.

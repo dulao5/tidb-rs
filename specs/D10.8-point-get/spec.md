@@ -1,6 +1,6 @@
 # D10.8 点查快速路径（spec）
 
-状态：第 1 部分（VS1-11）评审中（2026-11-15）。块：D10.8（ROADMAP P3），crate `tidb-planner`（N0 rank 13）。相关：[VS1 plan](../VS1-vertical-slice/plan.md) §3（D10.8 一行）、§5（VS1-11）；[D12.1 spec](../D12.1-read-executors/spec.md)（点查执行器，VS1-12，本项替换它的计划承载类型）；[N1](../exceptions/N1-plan-representation/spec.md)（计划表示）；[N13](../exceptions/N13-shared-metadata/spec.md)（共享元数据）。
+状态：第 1 部分（VS1-11）已合入；第 2 部分（批量点查，VS-Join 工作项 VSJ-06）评审中（2026-12-05，§9）。块：D10.8（ROADMAP P3），crate `tidb-planner`（N0 rank 13）。相关：[VS1 plan](../VS1-vertical-slice/plan.md) §3（D10.8 一行）、§5（VS1-11）；[D12.1 spec](../D12.1-read-executors/spec.md)（点查执行器，VS1-12，本项替换它的计划承载类型）；[N1](../exceptions/N1-plan-representation/spec.md)（计划表示）；[N13](../exceptions/N13-shared-metadata/spec.md)（共享元数据）。
 
 ## 1. 范围
 
@@ -24,7 +24,7 @@ converge：
 
 ### 1.2 块内其余（`blocked-by:D10.8`）
 
-`BatchPointGetPlan` 及其方法、`newBatchPointGetPlan`、`tryWhereIn2BatchPointGet`（VS1 不做批量点查）；点更新 / 点删除（`tryUpdatePointPlan`、`buildPointUpdatePlan` 等，写路径 X）；两个测试钩子（failpoint，不移植）。
+`BatchPointGetPlan` 及其方法、`newBatchPointGetPlan`、`tryWhereIn2BatchPointGet` 已由第 2 部分（VSJ-06，§9）移植，其 EXPLAIN 文本归 VSJ-07（join 与批量点查的 EXPLAIN）；点更新 / 点删除（`tryUpdatePointPlan`、`buildPointUpdatePlan` 等，写路径 X）；两个测试钩子（failpoint，不移植）。
 
 ## 2. 承载方式
 
@@ -44,7 +44,7 @@ Go 的每个"不出点查"的条件，Rust 都按同一顺序移植；govec `fas
 |---|---|---|
 | `tidb_enable_stable_result_mode`（非 DML）、fix control 52592 为 ON | `TryFastPlan` 开头 | nil |
 | `SELECT ... INTO` | `TryFastPlan` | nil |
-| `WHERE (a, b) IN (...)` / `a IN (...)` 且无 ORDER BY / GROUP BY / LIMIT / HAVING / DISTINCT / 窗口、单表 | `tryWhereIn2BatchPointGet` | BatchPointGet（Rust：`blocked-by:D10.8`） |
+| `WHERE (a, b) IN (...)` / `a IN (...)` 且无 ORDER BY / GROUP BY / LIMIT / HAVING / DISTINCT / 窗口、单表 | `tryWhereIn2BatchPointGet` | BatchPointGet（第 2 部分已移植，§9；分区表停在 `blocked-by:D06.4`） |
 | HAVING、ORDER BY；LIMIT 的 count 为 0、offset 大于 0 或不是非负整数 | `tryPointGetPlan` | nil |
 | 不是单表（JOIN、多表、子查询作数据源） | `getSingleTableNameAndAlias` | nil |
 | 表有生成列、有非 public 的列 | `tryPointGetPlan` | nil |
@@ -76,7 +76,7 @@ Go 的每个"不出点查"的条件，Rust 都按同一顺序移植；govec `fas
 | `TryFastPlan` | 条件不可能成立时的 `PhysicalTableDual` | `blocked-by:D10.1`（物理算子，VS1-27）；`sql_select_limit` 已设置时与 Go 一样不出计划 |
 | `TryFastPlan` | `tidb_enable_optimize_trace`：`SetFastPlan(p.BuildPlanTrace())` 要 `ExplainInfo` | `blocked-by:D10.9` |
 | `TryFastPlan` | UPDATE / DELETE（`tryUpdatePointPlan` / `tryDeletePointPlan`） | `blocked-by:X`（写路径，永久） |
-| `tryWhereIn2BatchPointGet` | 通过前置检查后建 `BatchPointGetPlan` | `blocked-by:D10.8`（VS1 不做） |
+| `newBatchPointGetPlan` | 分区表的分区表达式（`PartitionExpr`） | `blocked-by:D06.4`（§9.4） |
 | `getUintFromNode` | `LIMIT ?` 中参数标记的值 | `blocked-by:D13.1`（Go 看参数标记的 `InExecute`，Rust AST 没有这个标志；点查路径上的 `LIMIT ?` 很少见，留给预处理语句的规划） |
 | `indexIsAvailableByHints` | 注释形式的 hint、AST 未建模的 index hint | `blocked-by:D02.2` |
 | `checkTblIndexForPointPlan` | `GetLatestIndexInfo` | `blocked-by:D06.5` |
@@ -87,7 +87,7 @@ Go 的每个"不出点查"的条件，Rust 都按同一顺序移植；govec `fas
 | `LoadTableStats` | `loadTableStats` | `blocked-by:D10.2` |
 | `PrunePartitions` | 按值裁剪 | `blocked-by:D06.4` |
 | `GetAvgRowSize`（`plan_cost_ver1.go`） | `tidb_replica_read=closest-adaptive` 的行大小 | `blocked-by:D10.5` |
-| `getHashOrKeyPartitionColumnName` | 分区表达式（只有 BatchPointGet 用） | `blocked-by:D06.4` |
+| `getHashOrKeyPartitionColumnName` | 分区表达式（只有 BatchPointGet 用） | `blocked-by:D06.4`（第 2 部分仍保留，§9.4） |
 | `isExprHasSubQuery`、`subQueryChecker` | 只有点更新 / 点删除用 | `blocked-by:X` |
 
 ## 4a. 参数标记（VS1-20，点查纵向集成）
@@ -123,7 +123,7 @@ Go 的每个"不出点查"的条件，Rust 都按同一顺序移植；govec `fas
 ## 7. 测试
 
 - **govec 领域 `fastplan`**（tracker `govec/domains/fastplan.go`，5370 条）。
-  - `fast`（2199 条，`crates/planner/tests/govec_fastplan.rs`）：语句经 Go parser、preprocess（mock info schema）后交给 `TryFastPlan`，比较是否出计划及计划的全部字段与 warning。Rust 的 preprocess 还不能解析基表（D06.3 第 2 部分），回放时自己把 FROM 中唯一的表名解析到记录的表并补上库名（Go 的 preprocess 也这样做）。Go 解析或 preprocess 失败的 218 条跳过。结果：1811 条与 Go 相同（其中 477 条出点查），170 条停在边界桩，桩的条数按块和 Go 的结果固定在测试中：D02.2（注释 hint）30、D06.5 26、D10.1（TableDual）62、D10.8（BatchPointGet）14、D10.9（trace）38。
+  - `fast`（2199 条，`crates/planner/tests/govec_fastplan.rs`）：语句经 Go parser、preprocess（mock info schema）后交给 `TryFastPlan`，比较是否出计划及计划的全部字段与 warning。Rust 的 preprocess 还不能解析基表（D06.3 第 2 部分），回放时自己把 FROM 中唯一的表名解析到记录的表并补上库名（Go 的 preprocess 也这样做）。Go 解析或 preprocess 失败的 218 条跳过。结果（第 1 部分时）：1811 条与 Go 相同（其中 477 条出点查），170 条停在边界桩，桩的条数按块和 Go 的结果固定在测试中：D02.2（注释 hint）30、D06.5 26、D10.1（TableDual）62、D10.8（BatchPointGet）14、D10.9（trace）38。第 2 部分之后见 §9.6。
   - `uidx`（3171 条，`crates/executor/tests/govec_fastplan_uidx.rs`）：先直接比较两个编码函数的 key、错误、转换后的值和 warning；Go 能建出索引值和行的 2596 条再经完整的点查执行器回放：执行器读的 key 必须依次是 Go 的索引 key 和行 key，返回的行与 Go 解码的相同；去掉行后必须报 Go 的不一致错误。
   - CI：arm64 job 回放 arm64 向量；`govec_fastplan_uidx` 也在 `TZ=America/Sao_Paulo` 下运行。
 - **单测**（`core/point_get_plan/tests.rs`）：`OperatorInfo`（无符号 handle、加锁、redact 的 ON / MARKER）、`PrunePartitions` 各分支、`isInExplicitPartitions`、`Clone` 的错误、各桩、点更新 / 点删除的 handle 列（`buildHandleCols`）、`getPointGetValue`、UPDATE / DELETE 停在 X。执行器单测（`point_get/tests.rs`）新增唯一索引点查：读到的 key、行、无索引项、不一致错误。
@@ -131,3 +131,60 @@ Go 的每个"不出点查"的条件，Rust 都按同一顺序移植；govec `fas
 ## 8. 可能的上游问题
 
 无。
+
+## 9. 第 2 部分（VSJ-06：批量点查的计划）
+
+VS-Join 工作项 VSJ-06（BatchPointGet 计划与执行器，[VS-Join plan](../VS-Join/plan.md) §4.6）。执行器部分见 [D12.1 spec](../D12.1-read-executors/spec.md) §16。
+
+### 9.1 范围
+
+函数清单是 `specs/VS-Join/functions.tsv` 中 item 为 VSJ-06、`not_ported` 为空的 33 行（1201 行 Go）。`dedupHandles` 按维护者决定（2026-12-05，选项 1）移到 VSJ-05b（它唯一的调用方是 index join 的读表构造），不在本项。
+
+| 块 | Go | Rust | 函数 |
+|---|---|---|---|
+| D10.8 | `point_get_plan.go` | `crates/planner/src/core/point_get_plan.rs` | `tryWhereIn2BatchPointGet`、`newBatchPointGetPlan`、`BatchPointGetPlan` 的 22 个方法（含 `PrunePartitionsAndValues`、`MemoryUsage`、`LoadTableStats`） |
+| D09.0 | `initialize.go` | `crates/planner/src/core/initialize.rs` | `BatchPointGetPlan.Init` |
+| D10.2 | `find_best_task.go` | `crates/planner/src/core/find_best_task.rs` | `convertToBatchPointGet`（一般路径） |
+| D10.5 | `plan_cost_ver2.go` | `crates/planner/src/core/plan_cost_ver2.rs` | `BatchPointGetPlan.GetPlanCostVer2` |
+| D12.1 | `batch_point_get.go`、`builder.go` | `crates/executor/src/batch_point_get.rs` | 执行器 6 个函数（D12.1 spec §16） |
+
+不移植的行：点更新 / 点删除及其子查询检查（写路径，X）；两个测试钩子；`getPartitionIdxs`、`getHashOrKeyPartitionColumnName`（分区表，D06.4，保留桩）；执行器的 `LockKeys`、`PessimisticLockCacheGetter.Get`（加锁读，X）和缓存表的 `cacheBatchGetter.BatchGet`、`MockNewCacheTableSnapShot`（D06.4）。
+
+converge（`--part specs/VS-Join/functions.tsv --item VSJ-06`）：D10.8 24/24、D09.0 1/1、D10.2 1/1、D10.5 1/1、D12.1 6/6，共 33/33。
+
+### 9.2 承载方式
+
+1. **计划共享，裁剪结果返回（N1 §3.4）。** Go 的执行器在建立时调用 `PrunePartitionsAndValues`，把去重后的 `Handles`、去掉 NULL 与不存在值后的 `IndexValues`、`PartitionIdxs` 写回计划（计划缓存中的计划也被改写）。Rust 的计划是共享的 `Arc`，这三项放进返回的 `BatchPointGetValues`，执行器持有它们；计划本身不变。Go 返回的 `handles` 在唯一索引（非聚簇主键）时为 nil，Rust 为空。读会话的三项（`StmtCtx`、`SQLMode`、`ConnectionID`，`EncodeUniqueIndexValuesForKey` 用）由调用方传入（`M-CTX`，同 §2 第 6 条）。
+2. **`Init`。** Go 的 `Init` 读 `ctx` 分配计划 ID 并设置统计信息、schema、名字；Rust 的 `init` 拿 `PlanCtx`。一般路径中 Go 在加 Selection 之前或最后调用一次 `Init`，参数相同，Rust 在一处调用（代码注释写明）。
+3. **`ToPB`。** Go 的 `ToPB` 返回 nil；Rust 的固有方法同样返回 `None`。`PhysicalPlan::to_pb` 在 trait 上不能表达"对根上的点查返回 nil 而不出错"，所以根计划的 `ToPB`（`postprocess` 的 `ppHasPointGet`）对点查和批量点查都不做，这与 Go 生成向量的一侧相同（tracker 的 `postprocess.go` 也把批量点查列入 `ppHasPointGet`）。
+4. **`MemoryUsage`。** `emptyBatchPointGetPlanSize` 是 Go 64 位上的 `unsafe.Sizeof(BatchPointGetPlan{})`（576）；`FieldType` 的 `cap(Elems)` 差异同 §5 第 3 条，govec 回放按容量差调整。
+5. **EXPLAIN。** `ExplainInfo` / `ExplainNormalizedInfo` / `OperatorInfo`（含 `AccessObject`）归 VSJ-07（join 与批量点查的 EXPLAIN），计划的 explain 分支停在 `blocked-by:D10.9`；快速路径打开 `tidb_enable_optimize_trace` 时同样停在 D10.9。
+
+### 9.3 两条路径
+
+- **快速计划**：`TryFastPlan` 先试 `tryWhereIn2BatchPointGet`（单表、无 ORDER BY / GROUP BY / LIMIT / HAVING / DISTINCT / 窗口、WHERE 是一个 `IN`，列是 int handle 或唯一索引的全部列，值是字面量或参数标记），与 Go 逐条相同。这是 `SELECT ... WHERE pk IN (1,2,3)` 实际走的路径。
+- **一般路径**：`findBestTask` 的候选中，点查候选的范围多于一个时 `convertToBatchPointGet`（只接受 `PropMatched`；int handle 路径记 handle，唯一索引路径记索引值，过滤条件放到上面的 Selection）。语句中的 `IN (...)` 在一般路径上要先改写成 `in` 函数，`in` 函数类尚未移植（VSJ-10），所以 `WHERE pk IN (...)` 在一般路径上照旧停在既有的 `blocked`；`a = 1 OR a = 2` 等能出多个点范围的条件已经可以走到批量点查。
+
+### 9.4 边界桩
+
+| 位置 | 情况 | 处理 |
+|---|---|---|
+| `newBatchPointGetPlan` | 分区表要看分区表达式（`partitionTable.PartitionExpr`） | `blocked-by:D06.4`（分区表对象是 D06.4 第 2 部分） |
+| `PrunePartitionsAndValues` / `getPartitionIdxs` | 分区表按值映射到分区（`GetPartitionIdxByRow`） | `blocked-by:D06.4`；全局索引读表 ID，不裁剪，已移植 |
+| `GetAvgRowSize`（`plan_cost_ver1.go`） | `tidb_replica_read=closest-adaptive` 的行大小 | `blocked-by:D10.5`；执行器按点查的做法改读 leader（D12.1 spec §16.3） |
+| `ExplainInfo` / `OperatorInfo` | EXPLAIN 文本 | `blocked-by:D10.9`（VSJ-07） |
+
+### 9.5 与 Go 的差异
+
+1. 裁剪结果不写回计划（§9.2 第 1 条，Go `point_get_plan.go` `PrunePartitionsAndValues` 末尾的 `p.Handles = ...` / `p.IndexValues = ...` / `p.PartitionIdxs = ...`）。Go 之后读到的计划（例如 `EXPLAIN ANALYZE` 的执行信息、同一缓存计划的下一次执行）看到的是裁剪后的值；Rust 的计划总是原值。EXPLAIN 是 VSJ-07 的，届时由执行器提供裁剪后的值。
+   - **对计划缓存的可见影响**（评审在 Go v8.5.8 上验证）：Go 把去重后的 `Handles`、去掉 NULL 的 `IndexValues` 写回缓存计划，下一次执行时 `rebuildRange` 的长度检查失败，Go 不命中缓存而重新生成计划，并给出警告 `skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff`（唯一索引为 `IndexValue length diff`；Go 自己的测试 `plan_cache_partition_table_test.go:259`、`:742-744`）。Rust 保留原长度，所以命中缓存。例：`prepare s from 'select * from ti where id in (?,?)'`，先用 `(1,1)` 执行（去重后只剩 1 个 handle），再用 `(1,2)` 执行，`@@last_plan_from_cache` 在 Go 为 0、在 Rust 为 1；`uk in (?,?)` 先用 `(NULL,1)` 再用 `(1,2)` 同理。返回的行相同，不同的是是否命中缓存、这条警告和 Go 的重新生成计划。这属于计划缓存的元数据和警告文本（宪章第 9.3 条不比较的部分），是否保留为记录在案的差异，由 Maya 按宪章决定（见 #754 的讨论）。
+   - 目前在节点上还走不到这条路径：二进制协议 `COM_STMT_PREPARE` 准备 `... IN (?,?)` 时，原型 IR 在进入新栈之前就返回 `1235 This version of TiDB doesn't yet support 'IN'`（`crates/sql/src/ir.rs:805`，早于本 PR）。所以预处理语句的批量点查及其缓存重建，在节点上暂时无法到达。
+2. 根计划不调用 `ToPB`（§9.2 第 3 条）：Go 调用后得到 nil，结果相同。
+
+### 9.6 测试
+
+- **govec `fastplan` 的 `fast`**：原来停在 `blocked-by:D10.8` 的 14 条中，13 条与 Go 相同，1 条打开了优化器 trace，停在 D10.9（`EXPECTED_BLOCKED` 中的 `("D10.9", "Batch_Point_Get", 1)`）。现在为 1850 条与 Go 相同，131 条停在边界桩。tracker 的生成器为批量点查补了全部字段（`fpBatchOut`：handle、索引值及其参数、列、schema、`MemoryUsage`、`PrunePartitionsAndValues` 的结果），并新增 `sys/fast_batch`（42 条语句 × 各会话设置）和 `sys/fast_batch_sess`（会话变量的特殊组合）。新字段的向量要由 tracker CI 重新生成（amd64 与 arm64），在提交之前，回放只比较旧向量记录的字段（`trim_batch_to_go`）。tracker CI 生成的新向量（run 47458047002，amd64 与 arm64）已经提交（tracker#191 `55eb8e2`，本仓库 `f1ad259e`）；关掉 `trim_batch_to_go`、`align_batch_to_go`、`without_batch_point_get_pb` 后，三个领域都是 0 差异，这三个过渡开关已经不起作用。
+- **govec `findbest`**：原来固定的 7 条 `D10.8` 差异去掉，0 diff；tracker 的 `fbDump` 为批量点查补了表、handle、索引、索引值、访问条件、`keep_order`、`desc`，旧向量只有 `other` 标记，回放对旧向量按 Go 记录的键比较（`align_batch_to_go`）。
+- **govec `postprocess`**：原来固定的 `D10.8` 差异（缺 6、计划 2）去掉；批量点查列入 `has_point_get`，旧向量中 Go 对含 `Batch_Point_Get` 的根计划记下了 `pb`，回放对旧向量去掉它（重新生成后 Go 一侧也不再记录）。
+- **单测**（`core/point_get_plan/tests.rs`）：`batch_trivial_methods`（`Clone` 的错误文本、`Cost` / `SetCost`、`Attach2Task` / `ToPB` 为空、`GetAvgRowSize` 停在 D10.5）、`batch_prune_deduplicates_handles`（去重保持首次出现的顺序、计划不变、分区表停在 D06.4）、`batch_prune_drops_null_index_values`（去掉 NULL 值、唯一索引不返回 handle、分区表停在 D06.4、全局索引不裁剪）。
+- **会话测试**（`crates/session/src/tests.rs` `batch_point_get_by_primary_key_returns_go_rows_and_columns`）：`SELECT id, k FROM sbtest1 WHERE id IN (1,2,3)` 的行与列元数据（类型、flag、长度、库表名）与 Go 相同，计划是 `BatchPointGet`；`IN (3, 1, 9, 3)` 去重并保持顺序。
