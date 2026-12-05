@@ -319,6 +319,8 @@ tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`po
 
 ### 11.9 发现（Go 的问题与特殊行为，照 Go 移植）
 
+以下 Go 的问题已登记为 #751（`upstream-pitfall`、`go-bug-kept`），tidb-rs 照 Go 移植。
+
 1. **`ResolveCorrelatedColumns` 往共享的区间切片上追加**（`physical_plans.go:1099-1126`）：见 §11.10 第 1 条。
 2. **NDV 下界的 map 遍历顺序不确定**（`exhaust_physical_plans.go:1204-1251`）：§11.8 第 2 条。
 3. **`getIndexJoinCostVer2` 读从未设置的 `LeftJoinKeys` / `RightJoinKeys`**（`plan_cost_ver2.go:694`、`:698`）：`constructIndexJoin` 只设置 `OuterJoinKeys` / `InnerJoinKeys`，hash 表代价中的 key 个数总是 0；`LeftConditions` / `RightConditions` 不论 `InnerChildIdx` 都当作 build / probe 的过滤条件（`:666`）。照 Go。
@@ -334,10 +336,11 @@ tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`po
 13. **（tidb-rs 自己的）派生表多一个 Projection**：§11.6，属于逻辑优化（VSJ-01 / D09.x），本项不修。
 14. **（tidb-rs 自己的）govec replay 缺 `EnableChunkRPC`**：§11.6，已补。
 
-### 11.10 待决问题
+### 11.10 维护者已定与待决问题
 
-1. **`PhysicalTableScan.ResolveCorrelatedColumns` 保留桩**（`physical_plans.go:1099-1126`）：它在 VSJ-05a 的清单中，但只有执行器（index join 内侧与 Apply 的重建区间）调用，需要 `SubstituteCorCol2Constant`（D08.12）与执行器的求值状态 `EvalState`；Go 的实现还往 `ts.Ranges` 的共享切片上追加（§11.9 第 1 条）。本项保留原来的 `blocked-by:D10.1` 桩，请维护者确认归到 VSJ-05b（执行器）还是本项补上。它同时列在第一个垂直切片的 `functions.tsv`（VS1-27，已完成，当时记为桩）中，tracker 的 `part_funcs.tsv` 不允许一个函数属于两个部分，所以本项导入 tracker 时只导入其余 65 个，这一行留在 VS1-27。
-2. **hint 路径的验证**：hint 由 D02.2 解析之前，index join hint 的强制 / 过滤 / 告警只有单元测试，没有 govec；D02.2 合入后在 `findbest` 中补带 hint 的记录。
+1. **`PhysicalTableScan.ResolveCorrelatedColumns` 保留桩**（`physical_plans.go:1099-1126`）：它在 VSJ-05a 的清单中，但只有执行器（index join 内侧与 Apply 的重建区间）调用，需要 `SubstituteCorCol2Constant`（D08.12）与执行器的求值状态 `EvalState`；Go 的实现还往 `ts.Ranges` 的共享切片上追加（§11.9 第 1 条）。**维护者已定（Maya，2026-12-05）：归 VSJ-05b（执行器）**，本项保留原来的 `blocked-by:D10.1` 桩；`specs/VS-Join/functions.tsv` 中这一行已改为 VSJ-05b。它同时列在第一个垂直切片的 `functions.tsv`（VS1-27，已完成，当时记为桩）中，tracker 的 `part_funcs.tsv` 不允许一个函数属于两个部分，所以本项导入 tracker 时只导入其余 65 个，这一行留在 VS1-27。
+2. **hint 路径的验证**：hint 由 D02.2 解析之前，index join hint 的强制 / 过滤 / 告警只有单元测试，没有 govec；D02.2 合入后在 `findbest` 中补带 hint 的记录。维护者已定：本项不等 D02.2，用会话变量覆盖 index join 的选择；hint 的 govec 记录由 VSJ-09（join hint）补。
+3. **派生表比 Go 多一个 `Projection`**（逻辑阶段，与 index join 无关）：子集列、聚合函数列和外侧派生表的几种形状下，tidb-rs 的逻辑计划比 Go 多一个 `Projection`。这些查询暂不进 `findbest` 的 index join 用例；归因与修复见 #752（等 VSJ-01 #745 合入后复查），修好后把这些查询加回 `sys/index_join`。
 
 ## 本文所用 ID
 

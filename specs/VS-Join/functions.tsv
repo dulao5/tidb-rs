@@ -334,7 +334,7 @@ VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexHashJoin.MemoryUsa
 VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexJoin.Clone	23	
 VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexJoin.MemoryUsage	22	
 VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalIndexMergeJoin.MemoryUsage	9	
-VSJ-05a	D10.1	pkg/planner/core/physical_plans.go	PhysicalTableScan.ResolveCorrelatedColumns	30	
+VSJ-05b	D10.1	pkg/planner/core/physical_plans.go	PhysicalTableScan.ResolveCorrelatedColumns	30	
 VSJ-05a	D10.1	pkg/planner/core/task.go	PhysicalIndexHashJoin.Attach2Task	11	
 VSJ-05a	D10.1	pkg/planner/core/task.go	PhysicalIndexJoin.Attach2Task	14	
 VSJ-05a	D10.1	pkg/planner/core/task.go	PhysicalIndexMergeJoin.Attach2Task	11	
