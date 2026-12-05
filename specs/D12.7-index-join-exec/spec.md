@@ -170,11 +170,12 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 - `IndexNestedLoopHashJoin.Close`：发出取消；排空 `resultCh` / `taskCh` 直到关闭（等 waiter，也就等所有 worker）；await 所有 task；丢弃资源通道；其余同上。
 - **`Drop`**（Rust 独有，N3 §3.5）：没有 `Close` 就被丢弃时，发出取消、abort 所有 task。worker 持有的内侧执行器随 task 被丢弃（它们自己的 `Drop` 中止各自的读）。
 - 任何一个 task 不能完成（runtime 关闭）时，`Close` 在其他步骤做完后返回该错误（同 D12.6）。
+- **`startWorkers` 中途出错**（评审第 1 轮）：外侧 worker 先起（外侧子执行器随它移进 task），之后建某个内侧 worker 出错（例如超过内存配额，Go 在 `Consume` 中 panic）。Go 的语句仍会 `Close` 这个执行器：取消、等外侧 goroutine、`BaseExecutor.Close` 关闭子执行器。Rust 在这条错误路径上也保存运行状态（已起的 task 与通道），`Close` 照常取回子执行器并关闭它，正好一次。两种执行器都这样，测试 `inner_worker_creation_failure_still_closes_the_outer_child`。
 
 ### 4.6 panic、错误与 `defer`（`M-PANIC`、`M-DEFER`）
 
 - 每个 worker 的主体用 `catch_unwind_future` 包住，panic 转成 `get_recover_error` 的错误，按 Go 各自的 recover 处理：`IndexLookUpJoin` 的外侧 worker 置 `Finished`、记 warn 日志 `outerWorker panicked`（字段 `recover`、`stack`）并发一个带错误的 task；内侧 worker 置 `Finished`、记 `innerWorker panicked`，错误写进当前 task 的 `doneCh`；index hash join 走 `finishJoinWorkers`。
-- `handleTask` 结束时把内侧 worker 的 tracker 清零（Go 的 defer），用 drop guard。`fetchInnerResults` 的"不再需要就关闭内侧执行器"是 drop guard。`buildProjectionForIndexJoin` 出错时关闭子执行器同理。
+- `handleTask` 结束时把内侧 worker 的 tracker 清零（Go 的 defer），两种执行器都用跨过主体的 drop guard，主体 panic 时也清零（评审第 1 轮修正 index hash join 原来在主体返回后才清零的问题，测试 `inner_panic_releases_the_inner_worker_memory`）。`fetchInnerResults` 的"不再需要就关闭内侧执行器"是 drop guard。`buildProjectionForIndexJoin` 出错时关闭子执行器同理。
 - 超过内存配额时 Go 在 `Consume` 中 panic，Rust 是 `consume` 返回的错误，走同一条错误路径（N3 3.4）。
 - index hash join 建哈希表出错时 Go `panic(err.Error())` 再 recover 成 `errors.Errorf("%v", r)`：错误变成只有消息的普通错误（1105）。Rust 照此把错误换成 `Error::plain(消息)`，并同样发一次到 `resultCh`。
 
@@ -197,9 +198,11 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 ### 5.1 Rust 单测（实际写的，全部通过）
 
 - `crates/base/src/mvmap/mod.rs`：`put_get_len_and_iterate`（同 key 多值按插入顺序、不同 key、空 key、`Len`、`Iterator`）、`fnv_hash_matches_go`、`slices_roll_over`（data slice 超过 64 KiB 换页）。`crates/base/src/gostd/fnv.rs`：`io_write_matches_hasher_write`（`Sum64` 作为 `io::Write`）。
-- `crates/executor/src/join/index_join_tests.rs`（12 个，连跑 8 次稳定）：
+- `crates/executor/src/join/index_join_tests.rs`（25 个）：
   - Core：`hash_join_core_in_order_resumes_at_full_chunks`、`hash_join_core_unordered_resumes_at_full_chunks`（结果 chunk 满时返回 `Full`，下次从断点继续，结果与按定义算出的相同）、`hash_join_core_semi_join_outputs_each_outer_row_once`。
-  - 外壳（mock 外侧子执行器 + mock `IndexJoinExecutorBuilder`）：`lookup_join_every_joiner_keeps_the_outer_order`（`IndexLookUpJoin` 的 inner / left outer / semi / anti semi，结果按外侧顺序；结束后 tracker 归零）、`hash_join_every_joiner_in_both_orders`（index hash join 有序与无序）、`small_result_chunks`、`outer_filter_rows_are_unmatched`、`hash_join_incremental_fetch`（`maxRowsPerFetch` 的增量取内侧行）、`errors_and_panics_reach_next`（内侧出错、外侧出错、内侧 panic）、`close_in_the_middle_then_reopen`、`drop_in_the_middle_aborts_the_tasks`、`killed_statement_returns_the_kill_error`。
+  - 外壳（mock 外侧子执行器 + mock `IndexJoinExecutorBuilder`）：`lookup_join_every_joiner_keeps_the_outer_order`（`IndexLookUpJoin` 的 inner / left outer / semi / anti semi，结果按外侧顺序；结束后 tracker 归零）、`hash_join_every_joiner_in_both_orders`（index hash join 有序与无序）、`small_result_chunks`、`outer_filter_rows_are_unmatched`、`hash_join_incremental_fetch`（`maxRowsPerFetch` 的增量取内侧行）、`errors_and_panics_reach_next`（内侧出错、外侧出错、内侧 panic）、`close_in_the_middle_then_reopen`、`drop_in_the_middle_aborts_the_tasks`、`killed_statement_returns_the_kill_error`。评审第 1 轮加：`inner_worker_creation_failure_still_closes_the_outer_child`（第二个内侧 worker 超过内存配额，`Close` 关闭外侧子执行器正好一次，§4.5）、`inner_panic_releases_the_inner_worker_memory`（§4.6）。
+  - 查找键（评审第 1 轮，`lookup_keys` 模块，每个测试都用变异验证过：把对应分支改坏时失败）：转换后值不同不查找（DOUBLE 1.5 → BIGINT）、溢出与 NULL 与外侧过滤不查找且不报错（BIGINT 300 → TINYINT）、YEAR 越界（`ErrWarnDataOutOfRange`）不查找、ENUM / SET 的截断不是错误（其他类型是）、查找键只含索引列而哈希键含全部 join key、按 key 排序去重（含不区分大小写的排序规则）、`compareRow`、前缀索引列的查找键截到前缀长度、查找表跳过 NULL join key、index hash join 哈希命中后再比较 key（哈希冲突不连接）。
+  - 没有 join key 的 left outer index join 加外侧过滤（评审第 1 轮的调查）：`no_join_key_rejected_outer_row_joins_every_inner_row_like_go`。Go v8.5.8 的 `IndexLookUpJoin` 中，被外侧过滤拒绝的行没有查找键，编码键是 NULL，字节为空；没有 join key 时内侧行的编码键也为空，`lookUpMatchedInners` 找到所有内侧行，`Next` 不看 `outerMatch`，于是这行与内侧行连接而不是补 NULL（规划器能产生这种计划：`indexJoinPathBuild` 在下一列有引用外侧列的比较条件时接受 0 个 join key，`index_join_path.go:268-286`）。本移植与 Go 相同，测试固定这个行为；index hash join 建哈希表时跳过被拒绝的行，结果正确。是否登记为 `upstream-pitfall` 由维护者决定。
 - `crates/executor/src/builder.rs`：`index_join_plans_dispatch_to_their_builders`；Go 单测 `TestBuildKvRangesForIndexJoinWithoutCwc`（30 个区间，顺序相同）、`TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker`（只比较"区间数翻倍时记账翻倍"，数值见 §6 第 10 条）的移植；`build_ranges_for_index_join_without_cwc`、`dedup_handles_keeps_rows_with_one_handle`。
 - `crates/expression/src/util.rs`：`substitute_cor_col2_constant_folds_correlated_values`。
 - `crates/planner/src/core/physical_plans_tests.rs`：`resolve_correlated_columns_builds_the_int_handle_range_of_the_current_value`。
@@ -208,7 +211,6 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 **计划了但没有写的**（原因）：
 
 - 内侧四种形态（TableReader、IndexReader、IndexLookUpReader、Projection on TableReader）的执行：要 mock select result 与 distsql 的存储层，测试的 mock 内侧直接给出行。由 VSJ-07 的端到端验收覆盖（§8 第 1 条）。
-- `IndexLookUpJoin` Core 的逐个函数单测（`construct_datum_lookup_key` 的各分支、`sort_and_dedup_lookup_contents`、`compare_row`）：只经由外壳测试间接覆盖（外侧过滤、NULL key、重复 key）。
 - `ResolveCorrelatedColumns` 的 common handle 一支：要建聚簇索引的表与主键索引信息，只测了 int handle 一支。
 
 ### 5.2 govec

@@ -269,8 +269,15 @@ impl IndexLookUpJoin {
         );
         tasks.aborts.lock().push(outer.abort_handle());
         tasks.outer = Some(outer);
+        let mut res = Ok(());
         for _ in 0..concurrency {
-            let iw = self.new_inner_worker(ctx)?;
+            let iw = match self.new_inner_worker(ctx) {
+                Ok(iw) => iw,
+                Err(err) => {
+                    res = Err(err);
+                    break;
+                }
+            };
             let h = run_in(
                 ctx,
                 &self.worker_wg,
@@ -280,11 +287,15 @@ impl IndexLookUpJoin {
             tasks.aborts.lock().push(h.abort_handle());
             tasks.inners.push(h);
         }
+        // Go's newInnerWorker panics (the memory quota) after the outer worker has started;
+        // Close still cancels it, waits for it and closes the outer child. The run state is
+        // kept on that error too, so that Close takes the child back from the outer worker's
+        // task and closes it.
         self.run = Some(RunState {
             result_ch: result_rx,
             tasks,
         });
-        Ok(())
+        res
     }
 
     /// The outer worker over the outer child (moved into its task).

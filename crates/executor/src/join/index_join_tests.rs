@@ -54,6 +54,8 @@ type Rows = Vec<(Option<i64>, i64)>;
 struct Flags {
     opened: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    /// The number of `Close` calls.
+    close_calls: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
 }
 
@@ -101,6 +103,7 @@ impl Executor for Source {
     }
     async fn close(&mut self) -> Result<(), Error> {
         self.flags.closed.store(true, Ordering::SeqCst);
+        self.flags.close_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -139,8 +142,12 @@ impl IndexJoinExecutorBuilder for MockInner {
             if self.panic_at == Some(n) {
                 panic!("mock inner panic");
             }
+            // Without a join key the lookup keys are empty: every inner row is read (the
+            // ranges come from the inner side's own conditions).
+            let no_keys = lookup_contents.iter().all(|c| c.keys.is_empty());
             let keys: HashSet<i64> = lookup_contents
                 .iter()
+                .filter(|c| !c.keys.is_empty())
                 .map(|c| {
                     assert!(!c.keys[0].is_null(), "a NULL key is never looked up");
                     c.keys[0].get_int64()
@@ -149,7 +156,7 @@ impl IndexJoinExecutorBuilder for MockInner {
             let matched: Rows = self
                 .rows
                 .iter()
-                .filter(|(k, _)| k.is_some_and(|k| keys.contains(&k)))
+                .filter(|(k, _)| no_keys || k.is_some_and(|k| keys.contains(&k)))
                 .copied()
                 .collect();
             let batches = matched
@@ -319,6 +326,8 @@ struct Case {
     outer_err_at: Option<usize>,
     inner_err_at: Option<usize>,
     inner_panic_at: Option<usize>,
+    /// No join key (a join on the inner side's own conditions only).
+    no_join_keys: bool,
 }
 
 impl Case {
@@ -336,6 +345,7 @@ impl Case {
             outer_err_at: None,
             inner_err_at: None,
             inner_panic_at: None,
+            no_join_keys: false,
         }
     }
 
@@ -413,11 +423,12 @@ impl Case {
     }
 
     fn outer_ctx(&self, sctx: &MockSession) -> OuterCtx {
+        let keys = usize::from(!self.no_join_keys);
         OuterCtx {
             row_types: side_types(),
-            key_cols: vec![0],
-            hash_types: vec![new_field_type(TypeLonglong)],
-            hash_cols: vec![0],
+            key_cols: vec![0; keys],
+            hash_types: vec![new_field_type(TypeLonglong); keys],
+            hash_cols: vec![0; keys],
             filter: self
                 .outer_filter_gt
                 .map(|x| gt(sctx, 1, x))
@@ -428,6 +439,18 @@ impl Case {
 }
 
 fn inner_ctx() -> InnerCtx {
+    inner_ctx_of(&Case::new(JoinType::InnerJoin))
+}
+
+fn inner_ctx_of(case: &Case) -> InnerCtx {
+    if case.no_join_keys {
+        return InnerCtx {
+            row_types: side_types(),
+            key_cols: Arc::from(Vec::<usize>::new()),
+            key_col_ids: Arc::from(Vec::<i64>::new()),
+            ..Default::default()
+        };
+    }
     InnerCtx {
         row_types: side_types(),
         key_cols: Arc::from(vec![0usize]),
@@ -503,12 +526,16 @@ fn build_lookup_join(sctx: &MockSession, case: &Case) -> Built<IndexLookUpJoin> 
     let e = new_index_look_up_join(IndexLookUpJoinParts {
         base,
         outer_ctx: case.outer_ctx(sctx),
-        inner_ctx: inner_ctx(),
+        inner_ctx: inner_ctx_of(case),
         reader_builder: Arc::clone(&inner) as Arc<dyn IndexJoinExecutorBuilder>,
         joiner: case.joiner(sctx),
         is_outer_join: case.join_type.is_outer_join(),
         index_ranges: Vec::new(),
-        key_off2_idx_off: vec![0],
+        key_off2_idx_off: if case.no_join_keys {
+            Vec::new()
+        } else {
+            vec![0]
+        },
         last_col_helper: None,
         concurrency: case.concurrency,
         max_batch_size: case.max_batch_size,
@@ -1089,5 +1116,633 @@ async fn killed_statement_returns_the_kill_error() {
             tidb_base::dbterror::exeerrors::ErrQueryInterrupted.equal(&err),
             "{which}: {err}"
         );
+    }
+}
+
+/// The memory quota exceeded while the second inner worker is made (Go's `newInnerWorker`
+/// panics in `Consume`), after the outer worker has started with the outer child: `Next`
+/// returns the error and `Close` still takes the child back and closes it, once.
+#[tokio::test]
+async fn inner_worker_creation_failure_still_closes_the_outer_child() {
+    let range = Range {
+        low_val: vec![new_int_datum(1)],
+        high_val: vec![new_int_datum(1)],
+        collators: tidb_types::collate::get_binary_collator_slice(1),
+        low_exclude: false,
+        high_exclude: false,
+    };
+    // Each inner worker consumes twice the copied ranges' size from the statement's
+    // tracker: the first one fits, the second one does not.
+    let per_worker = 2 * tidb_types::datum::estimated_mem_usage(&range.low_val, 1);
+    let mk_session = || {
+        let sctx = session();
+        let stmt_tracker = new_tracker(-1, per_worker + 1);
+        stmt_tracker.set_action_on_exceed(Some(tidb_memory::action::PanicOnExceed::new(
+            Some(sctx.sql_killer()),
+            0,
+        ) as tidb_memory::ActionRef));
+        let mut sctx = sctx;
+        sctx.vars.stmt_ctx_mut().mem_tracker = Some(stmt_tracker);
+        sctx
+    };
+    let mut case = Case::new(JoinType::InnerJoin);
+    case.concurrency = 3;
+    for which in 0..3 {
+        // A current-thread runtime: the spawned outer worker does not run before
+        // startWorkers returns, so the inner worker's creation is what fails.
+        let sctx = mk_session();
+        let ctx = exec_ctx(&sctx);
+        let (outer, err, pending) = if which == 0 {
+            let mut b = build_lookup_join(&sctx, &case);
+            b.e.index_ranges = vec![range.clone()];
+            b.e.open(&ctx).await.unwrap();
+            let mut chk = exec::new_first_chunk(&b.e);
+            let err = b.e.next(&ctx, &mut chk).await.unwrap_err();
+            assert_eq!(b.outer.close_calls.load(Ordering::SeqCst), 0);
+            b.e.close().await.unwrap();
+            (b.outer, err, b.e.pending_tasks_for_test())
+        } else {
+            case.keep_outer_order = which == 2;
+            let mut b = build_hash_join(&sctx, &case);
+            b.e.lookup.index_ranges = vec![range.clone()];
+            b.e.open(&ctx).await.unwrap();
+            let mut chk = exec::new_first_chunk(&b.e);
+            let err = b.e.next(&ctx, &mut chk).await.unwrap_err();
+            assert_eq!(b.outer.close_calls.load(Ordering::SeqCst), 0);
+            b.e.close().await.unwrap();
+            (b.outer, err, b.e.pending_tasks_for_test())
+        };
+        assert!(
+            tidb_base::dbterror::exeerrors::ErrMemoryExceedForQuery.equal(&err),
+            "{which}: {err}"
+        );
+        assert_eq!(outer.close_calls.load(Ordering::SeqCst), 1, "{which}");
+        assert_eq!(pending, 0, "{which}");
+    }
+}
+
+/// A panic of the inner side after the lookup contents were built (they are charged to the
+/// inner worker's tracker): the inner worker's tracker is back at zero (Go's deferred
+/// `iw.memTracker.Consume(-iw.memTracker.BytesConsumed())` runs during the panic too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inner_panic_releases_the_inner_worker_memory() {
+    fn inner_worker_bytes(exec_tracker: &Arc<Tracker>) -> Vec<i64> {
+        exec_tracker
+            .get_children_for_test()
+            .iter()
+            .filter(|t| t.label() == tidb_memory::tracker::LabelForIndexJoinInnerWorker)
+            .map(|t| t.bytes_consumed())
+            .collect()
+    }
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mut case = Case::new(JoinType::InnerJoin);
+    case.inner_panic_at = Some(0);
+    {
+        let mut b = build_lookup_join(&sctx, &case);
+        b.e.open(&ctx).await.unwrap();
+        let (_, err) = run(&ctx, &mut b.e).await;
+        assert_eq!(err.unwrap().to_string(), "mock inner panic");
+        let exec_tracker = Arc::clone(b.e.mem_tracker_for_test().unwrap());
+        b.e.close().await.unwrap();
+        assert_eq!(inner_worker_bytes(&exec_tracker), vec![0], "lookup");
+    }
+    for keep_outer_order in [false, true] {
+        case.keep_outer_order = keep_outer_order;
+        let mut b = build_hash_join(&sctx, &case);
+        b.e.open(&ctx).await.unwrap();
+        let (_, err) = run(&ctx, &mut b.e).await;
+        assert_eq!(err.unwrap().to_string(), "mock inner panic");
+        let exec_tracker = Arc::clone(b.e.lookup.mem_tracker_for_test().unwrap());
+        b.e.close().await.unwrap();
+        assert_eq!(
+            inner_worker_bytes(&exec_tracker),
+            vec![0],
+            "hash keep order {keep_outer_order}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The inner worker's lookup keys (constructDatumLookupKey, constructLookupContent,
+// sortAndDedupLookUpContents, compareRow, buildLookUpMap) and the hash join's re-check.
+// ---------------------------------------------------------------------------------------
+
+mod lookup_keys {
+    use tidb_base::mvmap::new_mv_map;
+    use tidb_base::mysql::{TypeDouble, TypeEnum, TypeSet, TypeTiny, TypeVarchar, TypeYear};
+    use tidb_chunk::list::{List, RowPtr};
+    use tidb_types::collate::{Collator, GeneralCICollator};
+    use tidb_types::datum::{new_float64_datum, new_string_datum};
+
+    use super::super::index_lookup_hash_join_core::{
+        JoinStep, JoinTaskRefs, new_index_hash_join_inner_core,
+    };
+    use super::super::index_lookup_join_core::{
+        IndexJoinLookUpContent, InnerCtx, InnerWorkerCore, OuterCtx, compare_row,
+    };
+    use super::*;
+
+    const BINARY: &str = "binary";
+
+    fn ft(tp: u8) -> FieldType {
+        new_field_type(tp)
+    }
+
+    fn varchar(collate: &str) -> FieldType {
+        let mut t = ft(TypeVarchar);
+        t.set_charset(if collate == BINARY {
+            "binary"
+        } else {
+            "utf8mb4"
+        });
+        t.set_collate(collate);
+        t
+    }
+
+    fn with_elems(tp: u8, elems: &[&str]) -> FieldType {
+        let mut t = ft(tp);
+        t.set_charset("utf8mb4");
+        t.set_collate("utf8mb4_bin");
+        t.set_elems(Some(elems.iter().map(|e| e.as_bytes().to_vec()).collect()));
+        t
+    }
+
+    /// The outer rows (one chunk) of columns `types`.
+    fn outer_list(types: &[FieldType], rows: &[Vec<Datum>]) -> List {
+        let mut chk = new_chunk_with_capacity(types, rows.len().max(1));
+        for r in rows {
+            for (i, d) in r.iter().enumerate() {
+                chk.append_datum(i, d);
+            }
+        }
+        let mut list = new_list(types.to_vec(), 4, 1024);
+        list.add(chk).unwrap();
+        list
+    }
+
+    /// An inner worker joining outer columns `0..n` (types `outer`) with inner columns
+    /// `0..n` (types `inner`); the first `key_len` are the index's columns (the lookup key),
+    /// all are hashed. `col_lens` are the index columns' prefix lengths.
+    fn worker(
+        sctx: &MockSession,
+        outer: &[FieldType],
+        inner: &[FieldType],
+        key_len: usize,
+        collators: &[&'static dyn Collator],
+        col_lens: &[isize],
+    ) -> InnerWorkerCore {
+        let n = outer.len();
+        let has_prefix_col = col_lens.iter().any(|&l| l != UnspecifiedLength);
+        InnerWorkerCore {
+            inner_ctx: Arc::new(InnerCtx {
+                row_types: inner.to_vec(),
+                key_cols: Arc::from((0..key_len).collect::<Vec<_>>()),
+                key_col_ids: Arc::from((0..key_len as i64).collect::<Vec<_>>()),
+                key_collators: collators[..key_len].to_vec(),
+                hash_types: inner.to_vec(),
+                hash_cols: (0..n).collect(),
+                hash_collators: collators.to_vec(),
+                col_lens: col_lens.to_vec(),
+                has_prefix_col,
+            }),
+            outer_ctx: Arc::new(OuterCtx {
+                row_types: outer.to_vec(),
+                key_cols: (0..key_len).collect(),
+                hash_types: outer.to_vec(),
+                hash_cols: (0..n).collect(),
+                filter: Vec::new(),
+            }),
+            index_ranges: Vec::new(),
+            next_col_compare_filters: None,
+            key_off2_idx_off: Arc::from((0..key_len as isize).collect::<Vec<_>>()),
+            max_fetch_size: 0,
+            stats: None,
+            mem_tracker: new_tracker(-1, -1),
+            stmt: sctx.vars.stmt_ctx_arc(),
+            eval_state: EvalState::new(),
+        }
+    }
+
+    fn bin() -> &'static dyn Collator {
+        get_collator(BINARY)
+    }
+
+    /// The lookup key of each outer row of `list` (`None`: the row is not looked up).
+    fn lookup_keys(w: &InnerWorkerCore, list: &List) -> Vec<Option<Vec<Datum>>> {
+        (0..list.get_chunk(0).num_rows())
+            .map(|r| {
+                w.construct_datum_lookup_key(list, None, 0, r)
+                    .unwrap()
+                    .map(|(k, _)| k)
+            })
+            .collect()
+    }
+
+    /// A converted value that differs from the outer value is not looked up; an equal one
+    /// is looked up with the inner column's value.
+    #[test]
+    fn a_value_changed_by_the_conversion_is_not_looked_up() {
+        let sctx = session();
+        let w = worker(
+            &sctx,
+            &[ft(TypeDouble)],
+            &[ft(TypeLonglong)],
+            1,
+            &[bin()],
+            &[UnspecifiedLength],
+        );
+        let list = outer_list(
+            &[ft(TypeDouble)],
+            &[vec![new_float64_datum(1.5)], vec![new_float64_datum(2.0)]],
+        );
+        let keys = lookup_keys(&w, &list);
+        assert!(keys[0].is_none(), "{keys:?}");
+        let k = keys[1].as_ref().expect("2.0 is looked up");
+        assert_eq!(k.len(), 1);
+        assert_eq!(k[0].get_int64(), 2);
+    }
+
+    /// A value out of the inner column's range (overflow) is not looked up, without an
+    /// error; a NULL, or a row the outer filter rejects, neither.
+    #[test]
+    fn an_overflowing_value_or_null_is_not_looked_up() {
+        let sctx = session();
+        let w = worker(
+            &sctx,
+            &[ft(TypeLonglong)],
+            &[ft(TypeTiny)],
+            1,
+            &[bin()],
+            &[UnspecifiedLength],
+        );
+        let list = outer_list(
+            &[ft(TypeLonglong)],
+            &[
+                vec![new_int_datum(300)],
+                vec![new_int_datum(-129)],
+                vec![Datum::default()],
+                vec![new_int_datum(7)],
+            ],
+        );
+        let keys = lookup_keys(&w, &list);
+        assert!(
+            keys[0].is_none() && keys[1].is_none() && keys[2].is_none(),
+            "{keys:?}"
+        );
+        assert_eq!(keys[3].as_ref().unwrap()[0].get_int64(), 7);
+        // The outer filter rejected the last row.
+        let outer_match = vec![vec![true, true, true, false]];
+        assert!(
+            w.construct_datum_lookup_key(&list, Some(&outer_match), 0, 3)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A value out of the YEAR range (`AdjustYear` returns ErrWarnDataOutOfRange) is not
+    /// looked up either, without an error.
+    #[test]
+    fn a_value_out_of_the_year_range_is_not_looked_up() {
+        let sctx = session();
+        let w = worker(
+            &sctx,
+            &[ft(TypeLonglong)],
+            &[ft(TypeYear)],
+            1,
+            &[bin()],
+            &[UnspecifiedLength],
+        );
+        let list = outer_list(
+            &[ft(TypeLonglong)],
+            &[vec![new_int_datum(3000)], vec![new_int_datum(2001)]],
+        );
+        let r = w.construct_datum_lookup_key(&list, None, 0, 0);
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert!(lookup_keys(&w, &list)[1].is_some());
+    }
+
+    /// A string that is not an element of the inner ENUM / SET is truncated by the
+    /// conversion: the error is ignored for ENUM and SET (the row is not looked up because
+    /// the value changed), and returned for other types.
+    #[test]
+    fn set_and_enum_truncation_is_not_an_error() {
+        let sctx = session();
+        for inner in [
+            with_elems(TypeEnum, &["a", "b"]),
+            with_elems(TypeSet, &["a", "b"]),
+        ] {
+            let outer = varchar("utf8mb4_bin");
+            let w = worker(
+                &sctx,
+                std::slice::from_ref(&outer),
+                std::slice::from_ref(&inner),
+                1,
+                &[bin()],
+                &[UnspecifiedLength],
+            );
+            let list = outer_list(
+                &[outer],
+                &[vec![new_string_datum("x")], vec![new_string_datum("b")]],
+            );
+            let r = w.construct_datum_lookup_key(&list, None, 0, 0);
+            assert!(matches!(r, Ok(None)), "type {}: {r:?}", inner.get_type());
+            let k = w
+                .construct_datum_lookup_key(&list, None, 0, 1)
+                .unwrap()
+                .expect("an element is looked up");
+            assert_eq!(k.0[0].to_string().unwrap(), b"b");
+        }
+        // The same truncation into a non ENUM / SET type is an error.
+        let outer = varchar("utf8mb4_bin");
+        let w = worker(
+            &sctx,
+            std::slice::from_ref(&outer),
+            &[ft(TypeLonglong)],
+            1,
+            &[bin()],
+            &[UnspecifiedLength],
+        );
+        let list = outer_list(&[outer], &[vec![new_string_datum("1x")]]);
+        assert!(w.construct_datum_lookup_key(&list, None, 0, 0).is_err());
+    }
+
+    /// The lookup key has the index's columns only; the hash key has every join key.
+    #[test]
+    fn the_lookup_key_has_the_index_columns_and_the_hash_key_all() {
+        let sctx = session();
+        let types = [ft(TypeLonglong), ft(TypeLonglong)];
+        let w = worker(
+            &sctx,
+            &types,
+            &types,
+            1,
+            &[bin(), bin()],
+            &[UnspecifiedLength, UnspecifiedLength],
+        );
+        let list = outer_list(&types, &[vec![new_int_datum(1), new_int_datum(2)]]);
+        let (lookup, hash) = w
+            .construct_datum_lookup_key(&list, None, 0, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lookup.iter().map(|d| d.get_int64()).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            hash.iter().map(|d| d.get_int64()).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
+    fn content<'a>(list: &'a List, row: usize, keys: Vec<Datum>) -> IndexJoinLookUpContent<'a> {
+        IndexJoinLookUpContent {
+            keys,
+            row: list.get_chunk(0).get_row(row),
+            key_cols: Arc::from(vec![0usize]),
+            key_col_ids: Arc::from(vec![0i64]),
+        }
+    }
+
+    /// The lookup contents are sorted by key and equal keys (by the key's collation) are
+    /// kept once.
+    #[test]
+    fn equal_lookup_keys_are_deduplicated() {
+        let sctx = session();
+        let types = [ft(TypeLonglong)];
+        let w = worker(&sctx, &types, &types, 1, &[bin()], &[UnspecifiedLength]);
+        let rows: Vec<Vec<Datum>> = [3, 1, 3, 2, 1]
+            .iter()
+            .map(|&v| vec![new_int_datum(v)])
+            .collect();
+        let list = outer_list(&types, &rows);
+        let contents = (0..5).map(|r| content(&list, r, rows[r].clone())).collect();
+        let out = w.sort_and_dedup_lookup_contents(contents);
+        assert_eq!(
+            out.iter()
+                .map(|c| c.keys[0].get_int64())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // A case-insensitive collation: "a" and "A" are one key.
+        let ci: &'static dyn Collator = &GeneralCICollator;
+        let types = [varchar("utf8mb4_general_ci")];
+        let w = worker(&sctx, &types, &types, 1, &[ci], &[UnspecifiedLength]);
+        let rows: Vec<Vec<Datum>> = ["b", "A", "a", "B"]
+            .iter()
+            .map(|&v| vec![new_string_datum(v)])
+            .collect();
+        let list = outer_list(&types, &rows);
+        let contents = (0..4).map(|r| content(&list, r, rows[r].clone())).collect();
+        let out = w.sort_and_dedup_lookup_contents(contents);
+        assert_eq!(
+            out.iter()
+                .map(
+                    |c| String::from_utf8(c.keys[0].to_string().unwrap().to_ascii_lowercase())
+                        .unwrap()
+                )
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+    }
+
+    /// `compareRow` compares column by column and returns -1 / 0 / 1.
+    #[test]
+    fn compare_row_orders_column_by_column() {
+        let sctx = session();
+        let sc = sctx.vars.stmt_ctx_arc();
+        let d = |v: &[i64]| v.iter().map(|&x| new_int_datum(x)).collect::<Vec<_>>();
+        let c = [bin(), bin()];
+        assert_eq!(compare_row(&sc, &d(&[1, 2]), &d(&[1, 3]), &c), -1);
+        assert_eq!(compare_row(&sc, &d(&[2, 0]), &d(&[1, 9]), &c), 1);
+        assert_eq!(compare_row(&sc, &d(&[1, 2]), &d(&[1, 2]), &c), 0);
+    }
+
+    /// A prefix index column: the lookup key is cut to the prefix length (the inner rows are
+    /// read by the prefix and re-checked by the hash key), the encoded key is the full value.
+    #[test]
+    fn the_lookup_key_of_a_prefix_column_is_cut() {
+        let sctx = session();
+        let mut t = varchar("utf8mb4_bin");
+        t.set_flen(10);
+        let types = [t];
+        let w = worker(
+            &sctx,
+            &types,
+            &types,
+            1,
+            &[get_collator("utf8mb4_bin")],
+            &[2],
+        );
+        let list = outer_list(&types, &[vec![new_string_datum("abcd")]]);
+        let blob = [new_field_type(tidb_base::mysql::TypeBlob)];
+        let mut encoded = vec![new_chunk_with_capacity(&blob, 1)];
+        let contents = w
+            .construct_lookup_content(&list, None, &mut encoded, &new_tracker(-1, -1))
+            .unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0].keys[0].to_string().unwrap(), b"ab");
+        // Not cut without a prefix length.
+        let w = worker(
+            &sctx,
+            &types,
+            &types,
+            1,
+            &[get_collator("utf8mb4_bin")],
+            &[UnspecifiedLength],
+        );
+        let mut encoded = vec![new_chunk_with_capacity(&blob, 1)];
+        let contents = w
+            .construct_lookup_content(&list, None, &mut encoded, &new_tracker(-1, -1))
+            .unwrap();
+        assert_eq!(contents[0].keys[0].to_string().unwrap(), b"abcd");
+    }
+
+    /// The lookup map has the inner rows without a NULL join key.
+    #[test]
+    fn the_lookup_map_skips_null_join_keys() {
+        let sctx = session();
+        let types = side_types();
+        let w = worker(
+            &sctx,
+            &types[..1],
+            &types,
+            1,
+            &[bin()],
+            &[UnspecifiedLength],
+        );
+        let mut inner = new_list(side_types(), 4, 1024);
+        for chk in chunks(&[&[(Some(1), 10), (None, 11), (Some(2), 12)]]) {
+            inner.add(chk).unwrap();
+        }
+        let mut map = new_mv_map();
+        w.build_lookup_map(&inner, &mut map).unwrap();
+        assert_eq!(map.len(), 2);
+    }
+
+    /// The index hash join finds the outer rows of an inner row by the hash of the join
+    /// keys, then compares the keys: an outer row in the same hash bucket with another key
+    /// (a collision) does not join.
+    #[test]
+    fn a_hash_collision_does_not_join() {
+        let sctx = session();
+        let ctx = exec_ctx(&sctx);
+        let mut case = Case::new(JoinType::InnerJoin);
+        case.outer = vec![(Some(1), 100)];
+        case.inner = vec![(Some(2), 200)];
+        let mut task = core_task(&case, false);
+        // core_task gives the inner rows matching the outer keys: put the inner row in.
+        let mut inner_result = new_list(side_types(), 4, 1024);
+        for chk in chunks(&[&[(Some(2), 200)]]) {
+            inner_result.add(chk).unwrap();
+        }
+        task.lookup.inner_result = Some(inner_result);
+        let mut core = new_index_hash_join_inner_core(
+            case.joiner(&sctx),
+            Arc::new(case.outer_ctx(&sctx)),
+            Arc::new(inner_ctx()),
+            Arc::clone(&ctx.stmt),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            1024,
+        );
+        core.build_hash_table_for_outer_result(
+            &task.lookup.outer_result,
+            None,
+            &mut task.lookup_map,
+        )
+        .unwrap();
+        // The outer row (key 1) also goes in the bucket of the inner row's key 2.
+        let inner_row = task
+            .lookup
+            .inner_result
+            .as_ref()
+            .unwrap()
+            .get_chunk(0)
+            .get_row(0);
+        let mut h = tidb_base::gostd::fnv::new64();
+        let mut buf = [0u8; 1];
+        tidb_codec::codec::hash_chunk_row(
+            &sctx.vars.stmt_ctx().type_ctx(),
+            &mut h,
+            inner_row,
+            &inner_ctx().hash_types,
+            &inner_ctx().hash_cols,
+            &mut buf,
+        )
+        .unwrap();
+        use super::super::hash_table_v1::BaseHashTable as _;
+        task.lookup_map.as_mut().unwrap().put(
+            h.sum64(),
+            RowPtr {
+                chk_idx: 0,
+                row_idx: 0,
+            },
+        );
+        let out_types = case.out_types();
+        let mut res = new_chunk_with_capacity(&out_types, 1024);
+        let mut refs = JoinTaskRefs {
+            outer_result: &task.lookup.outer_result,
+            inner_result: task.lookup.inner_result.as_ref().unwrap(),
+            inner_exec_done: true,
+            lookup_map: task.lookup_map.as_ref().unwrap(),
+            outer_row_status: &mut task.outer_row_status,
+            matched_inner_row_ptrs: &mut task.matched_inner_row_ptrs,
+        };
+        core.reset_cursors();
+        let (step, _) = core.do_join_unordered_step(&mut refs, &mut res).unwrap();
+        assert_eq!(step, JoinStep::Done);
+        assert_eq!(res.num_rows(), 0);
+    }
+}
+
+/// A left outer index join without a join key and with an outer filter (the review's
+/// question, `upstream-pitfall` candidate). The planner can build it: `indexJoinPathBuild`
+/// accepts zero matched join keys when the next index column has a compare filter on outer
+/// columns (`index_join_path.go:268-286`), e.g. `tj1 LEFT JOIN ti1 ON ti1.a = 1 AND
+/// ti1.b > tj1.b AND tj1.c > 5` with an index `ti1(a, b)`; `tj1.c > 5` is the outer filter.
+///
+/// A row the outer filter rejects gets no lookup key (`constructDatumLookupKey` returns nil),
+/// so its encoded key is a NULL, whose bytes are empty (`Column.GetBytes`). Without join keys
+/// every inner row's encoded key is empty too, so `lookUpMatchedInners` finds them all for
+/// the rejected row, and `IndexLookUpJoin.Next` does not look at `outerMatch`: the rejected
+/// row is joined with every inner row instead of being NULL-padded. The port does what Go
+/// v8.5.8 does; this test pins it. The index hash join skips rejected rows when it builds the
+/// hash table (`buildHashTableForOuterResult`), so it NULL-pads them.
+#[tokio::test]
+async fn no_join_key_rejected_outer_row_joins_every_inner_row_like_go() {
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let mut case = Case::new(JoinType::LeftOuterJoin);
+    case.no_join_keys = true;
+    case.outer = vec![(Some(1), 1), (Some(2), 10)];
+    case.inner = vec![(Some(5), 50), (Some(6), 60)];
+    case.outer_filter_gt = Some(5);
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut b = build_lookup_join(&sctx, &case);
+    b.e.open(&ctx).await.unwrap();
+    let (rows, err) = run(&ctx, &mut b.e).await;
+    assert!(err.is_none(), "{err:?}");
+    // Go v8.5.8's rows: the rejected outer row (1,1) is joined with every inner row.
+    // The correct LEFT JOIN result has "1,1,NULL,NULL" instead of its two rows.
+    assert_eq!(
+        rows,
+        s(&["1,1,5,50", "1,1,6,60", "2,10,5,50", "2,10,6,60"]),
+        "lookup"
+    );
+    b.e.close().await.unwrap();
+    for keep_outer_order in [false, true] {
+        case.keep_outer_order = keep_outer_order;
+        let mut b = build_hash_join(&sctx, &case);
+        b.e.open(&ctx).await.unwrap();
+        let (rows, err) = run(&ctx, &mut b.e).await;
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(
+            sorted(rows),
+            s(&["1,1,NULL,NULL", "2,10,5,50", "2,10,6,60"]),
+            "hash keep order {keep_outer_order}"
+        );
+        b.e.close().await.unwrap();
     }
 }

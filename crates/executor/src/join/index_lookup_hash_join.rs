@@ -335,15 +335,22 @@ impl IndexNestedLoopHashJoin {
             joiners.push(self.lookup.core.joiner.clone_joiner());
         }
         let mut joiners = joiners.into_iter();
+        let mut res = Ok(());
         for (worker_id, rx) in resource_rx.into_iter().enumerate() {
             let joiner = joiners.next().expect("one joiner per worker");
-            let iw = self.new_inner_worker(
+            let iw = match self.new_inner_worker(
                 ctx,
                 joiner,
                 rx,
                 join_chk_resource_ch[worker_id].clone(),
                 result_tx.clone(),
-            )?;
+            ) {
+                Ok(iw) => iw,
+                Err(err) => {
+                    res = Err(err);
+                    break;
+                }
+            };
             let h = run_in(
                 ctx,
                 &self.lookup.worker_wg,
@@ -363,6 +370,10 @@ impl IndexNestedLoopHashJoin {
         // The workers hold the senders: the channels close when they end (wait4JoinWorkers).
         drop(finisher);
         drop(result_tx);
+        // Go's newInnerWorker panics (the memory quota) after the outer worker has started;
+        // Close still cancels it, waits for it and closes the outer child. The run state is
+        // kept on that error too, so that Close takes the child back from the outer worker's
+        // task and closes it.
         self.run = Some(RunState {
             result_ch: result_rx,
             task_ch: task_rx,
@@ -371,7 +382,7 @@ impl IndexNestedLoopHashJoin {
             ctx_with_cancel,
             tasks,
         });
-        Ok(())
+        res
     }
 
     /// The outer worker over the outer child (moved into its task).
@@ -871,7 +882,7 @@ impl IndexHashJoinInnerWorker {
         }
     }
 
-    // go: indexHashJoinInnerWorker.handleTask L2 (the hash table is built before the inner rows are fetched, not concurrently (spec §5); the deferred statistics, the tracker reset and the ordered send are run after the body [M-DEFER, M-GO])
+    // go: indexHashJoinInnerWorker.handleTask L2 (the hash table is built before the inner rows are fetched, not concurrently (spec §5); the deferred statistics and the ordered send are run after the body, the tracker reset is a guard [M-DEFER, M-GO])
     async fn handle_task(
         &mut self,
         ctx: &ExecCtx,
@@ -883,6 +894,8 @@ impl IndexHashJoinInnerWorker {
         let start = self.core.stats.as_ref().map(|_| Instant::now());
         let mut join_start_time: Option<Instant> = None;
         let tracker = Arc::clone(&self.inner.core.mem_tracker);
+        // Go's first deferred function: the tracker is zeroed also when the body panics.
+        let release = ReleaseWorkerMemory(&tracker);
         let data = task
             .data
             .as_mut()
@@ -912,7 +925,7 @@ impl IndexHashJoinInnerWorker {
                 );
             }
         }
-        drop(ReleaseWorkerMemory(&tracker));
+        drop(release);
         if task.keep_outer_order {
             if let (Err(err), Some(ch)) = (&ret, &result_ch) {
                 join_result.err = Some(err.clone());
