@@ -1,6 +1,6 @@
 //! Unit tests of block D08.2 part 1 that govec cannot reach: `builtinFuncCache` is generic
 //! (no linkname into Go), its users (LIKE, ILIKE, REGEXP, JSON_SCHEMA_VALID) come with their
-//! function families.
+//! function families. Also a directed test of the CASE WHEN fallback (D08.9).
 
 use std::cell::Cell;
 
@@ -149,4 +149,174 @@ fn like_clone_keeps_the_collator_of_the_original() {
         .collect();
     collate::set_new_collation_enabled_for_test(prev);
     assert_eq!(old, vec![(1, 1), (1, 1)], "new collations disabled");
+}
+
+/// CASE WHEN (the control functions, D08.9): Go's vector version evaluates every argument
+/// column, so an ELSE that fails on rows where a WHEN is true makes it fall back to the row
+/// version (`fallbackEvalXxx`), which evaluates the ELSE only on the rows that reach it. With
+/// the default (strict) context `c / 0` is an error: no row reaches the ELSE when every `c` is
+/// true, so both drivers return the THEN values; a row with `c = 0` makes both drivers return
+/// the error; a CASE without ELSE is NULL there.
+#[test]
+fn case_when_vector_version_falls_back_when_an_unchosen_branch_fails() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{TypeLonglong, TypeUnspecified};
+    use tidb_chunk::chunk::new_chunk_with_capacity;
+    use tidb_expression::eval::{RpnState, rt};
+    use tidb_expression::expression::eval_expr;
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, Constant, EvalState, Expr, ExprRef};
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let ift = new_field_type(TypeLonglong);
+    let col = Expr::Column(Column {
+        unique_id: 1,
+        index: 0,
+        ret_type: Arc::new(ift.clone()),
+        orig_name: "c".into(),
+        ..Column::default()
+    })
+    .into_ref();
+    let int_const = |v: i64| -> ExprRef {
+        Expr::Constant(Constant::new(new_int_datum(v), ift.clone())).into_ref()
+    };
+    let build = |name: &str, args: Vec<ExprRef>| {
+        new_function_base(&*ctx, name, new_field_type(TypeUnspecified), args).unwrap()
+    };
+    let div = build("div", vec![Arc::clone(&col), int_const(0)]);
+    let with_else = build("case", vec![Arc::clone(&col), int_const(7), div]);
+    let without_else = build("case", vec![Arc::clone(&col), int_const(7)]);
+    let st = EvalState::new();
+    let eval = |x: &ExprRef, vectorized: bool, input: &[i64]| {
+        let mut chk = new_chunk_with_capacity(std::slice::from_ref(&ift), input.len());
+        for &v in input {
+            chk.append_datum(0, &new_int_datum(v));
+        }
+        let et = x.get_type(&*ev).eval_type();
+        let mut out = rt::empty_column();
+        let mut rpn = RpnState::default();
+        eval_expr(&*ev, &st, &mut rpn, vectorized, x, et, &chk, &mut out)
+            .map(|()| {
+                (0..input.len())
+                    .map(|i| {
+                        (!out.is_null(i)).then(|| {
+                            if x.get_type(&*ev).get_type() == TypeLonglong {
+                                out.get_int64(i).to_string()
+                            } else {
+                                String::from_utf8(out.get_decimal(i).to_string()).unwrap()
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|e| e.to_string())
+    };
+    let seven = || Some("7".to_owned());
+    // The result is DECIMAL with the scale of `c / 0` (4) when there is an ELSE.
+    let seven_dec = || Some("7.0000".to_owned());
+    for vectorized in [false, true] {
+        let what = format!("vectorized {vectorized}");
+        assert_eq!(
+            eval(&with_else, vectorized, &[1, 5, 3]),
+            Ok(vec![seven_dec(), seven_dec(), seven_dec()]),
+            "{what}"
+        );
+        let err = eval(&with_else, vectorized, &[1, 0, 3]).unwrap_err();
+        assert!(err.contains("Division by 0"), "{what}: {err}");
+        assert_eq!(
+            eval(&without_else, vectorized, &[1, 0, 3]),
+            Ok(vec![seven(), None, seven()]),
+            "{what}"
+        );
+    }
+}
+
+/// TryPushCastIntoControlFunctionForHybridType over CASE (D08.9 spec §7.4): a CAST to INT of a
+/// CASE with an ENUM THEN wraps every THEN and the ELSE with WrapWithCastAsInt (the ENUM
+/// column gets EnumSetAsIntFlag, a string ELSE a CAST) and rebuilds the CASE; a CASE without a
+/// hybrid THEN is left as it is.
+#[test]
+fn cast_of_case_with_enum_branch_is_pushed_into_the_branches() {
+    use std::sync::Arc;
+    use tidb_base::mysql::{
+        EnumSetAsIntFlag, TypeEnum, TypeLonglong, TypeUnspecified, TypeVarchar,
+    };
+    use tidb_expression::builtin_cast::build_cast_function;
+    use tidb_expression::scalar_function::new_function_base;
+    use tidb_expression::{Column, Constant, Expr, ExprRef};
+    use tidb_parser::types::ETInt;
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::field_type::new_field_type;
+
+    let ctx = es::new_expr_context(vec![]);
+    let ev = tidb_expression::BuildContext::get_eval_ctx(&*ctx);
+    let col = |id: i64, ft: tidb_types::etc::FieldType| -> ExprRef {
+        Expr::Column(Column {
+            unique_id: id,
+            index: id as isize,
+            ret_type: Arc::new(ft),
+            orig_name: format!("c{id}"),
+            ..Column::default()
+        })
+        .into_ref()
+    };
+    let mut eft = new_field_type(TypeEnum);
+    eft.set_charset("utf8mb4");
+    eft.set_collate("utf8mb4_bin");
+    eft.set_flen(1);
+    eft.set_elems(Some(vec![b"x".to_vec(), b"y".to_vec()]));
+    let mut sft = new_field_type(TypeVarchar);
+    sft.set_charset("utf8mb4");
+    sft.set_collate("utf8mb4_bin");
+    sft.set_flen(10);
+    let cond = col(0, new_field_type(TypeLonglong));
+    let three = Expr::Constant(Constant::new(
+        new_int_datum(3),
+        new_field_type(TypeLonglong),
+    ))
+    .into_ref();
+    let case = |then: ExprRef, with_else: bool| {
+        let mut args = vec![Arc::clone(&cond), then];
+        if with_else {
+            args.push(Arc::clone(&three));
+        }
+        new_function_base(&*ctx, "case", new_field_type(TypeUnspecified), args).unwrap()
+    };
+    let sig = |e: &ExprRef| e.as_scalar_function().unwrap().function.sig.name;
+    let int_tp = new_field_type(TypeLonglong);
+    let pushed = |c: &ExprRef| {
+        let cast = build_cast_function(&*ctx, Arc::clone(c), int_tp.clone()).unwrap();
+        Arc::clone(&cast.as_scalar_function().unwrap().get_args()[0])
+    };
+
+    // CASE c WHEN .. THEN enum END: the only THEN is an ENUM read as INT, so the CASE is INT.
+    let enum_case = case(col(1, eft.clone()), false);
+    assert_eq!(sig(&enum_case), "builtinCaseWhenStringSig");
+    let inner = pushed(&enum_case);
+    assert_eq!(sig(&inner), "builtinCaseWhenIntSig");
+    assert_eq!(inner.get_type(&*ev).eval_type(), ETInt);
+    let then = &inner.as_scalar_function().unwrap().get_args()[1];
+    assert!(then.as_column().is_some());
+    assert_ne!(then.get_type(&*ev).get_flag() & EnumSetAsIntFlag, 0);
+    // The CASE node was shared with `enum_case`: tidb-rs changes a copy.
+    assert_eq!(sig(&enum_case), "builtinCaseWhenStringSig");
+
+    // With an INT ELSE: AggFieldType of the ENUM read as INT and BIGINT is still VARCHAR, so
+    // the rebuilt CASE is a string CASE again, whose own WrapWithCastAsString casts the ENUM
+    // column (now flagged as INT) to a string.
+    let with_else = case(col(1, eft), true);
+    let inner = pushed(&with_else);
+    assert!(!Arc::ptr_eq(&inner, &with_else));
+    assert_eq!(sig(&inner), "builtinCaseWhenStringSig");
+    let then = &inner.as_scalar_function().unwrap().get_args()[1];
+    let then_arg = &then.as_scalar_function().unwrap().get_args()[0];
+    assert_ne!(then_arg.get_type(&*ev).get_flag() & EnumSetAsIntFlag, 0);
+
+    // No hybrid THEN: unchanged.
+    let str_case = case(col(2, sft), true);
+    let inner = pushed(&str_case);
+    assert!(Arc::ptr_eq(&inner, &str_case));
 }

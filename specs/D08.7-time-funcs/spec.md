@@ -42,7 +42,7 @@
 
 ### 2.4 下推
 
-Go 的 `scalarExprSupportedByTiKV`（`infer_pushdown.go:160`）不含 `ast.Extract`，EXTRACT 不下推到 TiKV，过滤条件留在 TiDB 的 Selection 中；`scalarExprSupportedByFlash`（`:377`）对 `ExtractDatetime`、`ExtractDuration` 返回 true（tidb-expr-pushdown 已照 Go 移植，行为不变）。`getSignatureByPB`（D08.3）的 3 个 pb code 不再是边界桩：重跑 `tools/expr-gen/gen_pb_sigs.py` 后桩从 309 个减为 306 个。
+Go 的 `scalarExprSupportedByTiKV`（`infer_pushdown.go:160`）不含 `ast.Extract`，EXTRACT 不下推到 TiKV，过滤条件留在 TiDB 的 Selection 中；`scalarExprSupportedByFlash`（`:377`）对 `ExtractDatetime`、`ExtractDuration` 返回 true（tidb-expr-pushdown 已照 Go 移植，行为不变）。`getSignatureByPB`（D08.3）的 3 个 pb code 不再是边界桩：重跑 `tools/expr-gen/gen_pb_sigs.py` 后桩从 302 个（CASE WHEN 合入后）减为 299 个。
 
 ## 3. 维护者已定
 
@@ -62,8 +62,8 @@ Go 的 `scalarExprSupportedByTiKV`（`infer_pushdown.go:160`）不含 `ast.Extra
   - `mathclone`（来源 `extractclone`，300 条）：克隆后交替求值原表达式和克隆。
   - 回放：`crates/expression/tests/govec_cast.rs`（`cast_math` 把 `extractbuild` 交给 `arbuild`）。
 - 会话级测试 `extract_runs_on_new_stack_with_exact_rows_and_column_metadata`：选择列表中分别走到 3 个签名的 EXTRACT（`DAY` / `YEAR_MONTH` 读整数为 DATETIME，`MINUTE` 读整数为 TIME，`DAY_MINUTE` / `DAY_SECOND` 读整数转成的字符串），以及 WHERE 中的 EXTRACT（不下推，在 TiDB 中过滤），逐行比对结果、列元数据，并要求 warning 数为 0。
-- `distsql_builtin::gen_tests`：pb 边界桩 306 个。
-- 规划器的向量回放：以前在 `extract` 处返回 `blocked-by:D08.7` 的记录现在能构建，`EXPECTED_BLOCKED` 按实际结果更新。
+- `distsql_builtin::gen_tests`：pb 边界桩 299 个。
+- 规划器的向量回放：以前在 `extract` 处返回 `blocked-by:D08.7` 的记录现在能构建并与 Go 比对：`govec_rewrite` 中 D08.7 的边界记录 20 → 18（0 differ），`govec_selectbuild`、`govec_findbest`、`govec_optdriver` 的 2 条仍停在其他时间函数，不变。
 - `copr_eval_oracle`：EXTRACT 不能下推到 TiKV，不在覆盖的签名中，无变化。
 
 ## 所用 ID

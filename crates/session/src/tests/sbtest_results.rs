@@ -2836,6 +2836,66 @@ fn in_with_colliding_constants_plans_the_access_path_as_go_does() {
     }
 }
 
+/// `CASE WHEN` (the CASE WHEN function class, D08.9) runs on the new stack, in the select list
+/// and in the filter (pushed to the coprocessor as `CaseWhenString` / `CaseWhenInt`), with the
+/// column type Go v8.5.8 gives it: `InferType4ControlFuncs` over the THENs and the ELSE, then
+/// `caseWhenFunctionClass.getFunction` clears `NotNullFlag` (no WHEN may be true).
+///
+/// - three string constants (VAR_STRING): `AggFieldType` merges VAR_STRING with VAR_STRING into
+///   VARCHAR (`fieldTypeMergeRules`), the length is the longest THEN / ELSE
+///   (`setFlenFromArgs`, 5), the collation is derived from the arguments and no argument is
+///   binary, so the flag is 0 (not NOT NULL although every argument is);
+/// - two INT columns (the simple CASE form, `CASE k WHEN ..`): INT of length 10 + 1 (signed),
+///   decimal 0, charset `binary` and `BinaryFlag` (`AggregateEvalType` of a non-string type).
+#[test]
+fn case_when_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+    use tidb_base::mysql::{BinaryFlag, TypeLong, TypeVarchar};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    let str_case = "CASE WHEN k > 30 THEN 'big' WHEN k = 30 THEN 'eq' ELSE 'small' END";
+    let int_case = "CASE k WHEN 20 THEN k WHEN 40 THEN id END";
+    let cases: Vec<(String, Ran)> = vec![
+        (
+            format!("SELECT id, {str_case} FROM sbtest1 WHERE id BETWEEN 2 AND 5"),
+            (
+                vec![
+                    col_id(),
+                    expr_col(str_case, TypeVarchar, 5, -1, 0, "utf8mb4"),
+                ],
+                texts(&[&["2", "small"], &["3", "eq"], &["4", "big"], &["5", "big"]]),
+            ),
+        ),
+        (
+            format!("SELECT id, {int_case} FROM sbtest1 WHERE id BETWEEN 2 AND 4"),
+            (
+                vec![
+                    col_id(),
+                    expr_col(int_case, TypeLong, 11, 0, BinaryFlag as u32, "binary"),
+                ],
+                texts(&[&["2", "20"], &["3", "NULL"], &["4", "4"]]),
+            ),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND CASE WHEN k > 200 THEN pad ELSE c END = 'c15'"
+                .to_owned(),
+            (vec![col_c()], texts(&[&["c15"]])),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND CASE WHEN k < 50 THEN 1 WHEN k > 280 THEN 1 ELSE 0 END = 1"
+                .to_owned(),
+            (
+                vec![col_c()],
+                texts(&[&["c1"], &["c2"], &["c3"], &["c4"], &["c29"], &["c30"]]),
+            ),
+        ),
+    ];
+    for (sql, want) in cases {
+        let got = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(got, want, "{sql}");
+    }
+}
+
 /// `EXTRACT` (the EXTRACT function class, D08.7) runs on the new stack, in the select list and
 /// in the filter (EXTRACT is not pushed to TiKV, so the filter stays in TiDB), with the column
 /// type Go v8.5.8 gives it: `newBaseBuiltinFuncWithTp(.., ETInt, ..)`, BIGINT of length 20
