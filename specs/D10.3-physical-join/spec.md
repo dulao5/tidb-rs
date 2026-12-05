@@ -156,7 +156,7 @@ join 的 `CloneForPlanCache` 不移植。照 `PhysicalTableReader` 的先例（A
 |---|--:|---|
 | `physops` | 1500（op `exhaust_join`） | 随机生成的 join（7 种连接类型、0–3 个等值条件（含 null-eq）、NAAJ 条件、左 / 右 / 其他条件、子节点顺序属性、所需属性（任务类型、期望行数、排序、MPP 分区）、join hint 位、MPP 开关、`tidb_opt_enable_hash_join`、hash join 并发；子节点为 TiKV / TiFlash 的 DataSource 等），比较 `exhaustPhysicalPlans4LogicalJoin` 的全部候选（类型、key、条件、子节点所需属性、`CompareFuncs`、`Desc`、`UseOuterToBuild`、`InnerChildIdx`、统计信息）、`hint_can_work` 与 hint 告警 |
 | `costver2` | 600（op `join`） | hash join / merge join 的代价 v2，两侧子节点的代价与行数、并发、落盘 |
-| `findbest` | 51（1 条建表记录 + 50 条 join 查询） | 从 SQL 经 `FindBestTask` 到物理计划，比较整个计划树；join 查询用 `join_rules` 选项屏蔽 VSJ-01 尚未完全移植的逻辑规则（§10.2 第 3 条） |
+| `findbest` | 51（1 条建表记录 + 50 条 join 查询） | 从 SQL 经 `FindBestTask` 到物理计划，比较整个计划树；join 查询起初用 `join_rules` 选项屏蔽 VSJ-01 尚未完全移植的逻辑规则，VSJ-01（join 的逻辑优化方法）合入时已去掉（§10.2 第 3 条） |
 | `postprocess` | 726（1 条建表 + 25 条计划 + 100 条缺列 + 600 条 `join_resolve`） | 后处理后的计划（含 `ResolveIndices`）；缺列时的错误；`join_resolve` 直接对随机构造的 hash / merge join 跑 `ResolveIndices` |
 
 回放 0 差异（arm64）。`findbest` 的 `EXPECTED_BLOCKED` 不变（D09.3 6 条）。amd64 向量来自 tracker CI 的产物，不从 arm64 改名。
@@ -209,7 +209,7 @@ join 的 `CloneForPlanCache` 不移植。照 `PhysicalTableReader` 的先例（A
 
 1. **规则 a 的修改提议（§4.4）**：本项删除 `logical_join.rs` 的整函数桩，把边界收窄到 `tryToGetIndexJoin`，并在能从 Go 代码证明候选为空时照 Go 返回空。理由：规则 a 担心的"所有 join 停在桩上"不会发生（没有索引的 join 照常得到 hash / merge join），而且这样 VSJ-03 的 hash / merge 候选可以经 `findbest` 从 SQL 验证；可能有 index join 候选的 join 仍停在 `blocked-by:D10.3`，与整函数桩的效果相同。若维护者坚持规则 a 原文，恢复整函数桩即可（`LogicalJoin.ExhaustPhysicalPlans` 一处），其余不变。
 2. **3 个函数从 VSJ-05a 移到 VSJ-03**（§3.2）。
-3. **`findbest` / `postprocess` 的 `join_rules` 选项**：join 查询在 Go 与 Rust 两侧都屏蔽同一组逻辑规则（列裁剪、谓词下推、常量传播、外连接化简、TopN / 聚合下推、谓词化简、半连接改写、去相关），只比较物理部分。这些规则对 join 的部分属于 VSJ-01，VSJ-01 合入后可以去掉屏蔽。
+3. **`findbest` / `postprocess` 的 `join_rules` 选项**：join 查询在 Go 与 Rust 两侧都屏蔽同一组逻辑规则（列裁剪、谓词下推、常量传播、外连接化简、TopN / 聚合下推、谓词化简、半连接改写、去相关），只比较物理部分。这些规则对 join 的部分属于 VSJ-01（join 的逻辑优化方法）。VSJ-01 已在 Go 生成器与 Rust 测试两侧去掉这个选项，join 查询跑全部逻辑规则，向量重新生成。
 4. **USING / NATURAL 不进 govec**、**带 join 的计划不跑根节点 `ToPB`**（§7.2）。
 5. **`Attach2Task` 等在 `physops` 覆盖中豁免**、`hasMPPJoinHints` / `isJoinHintSupportedInMPPMode` 不单列（§7.2）。
 6. **`optimize_by_shuffle4_merge_join` 返回 `Result<(), Error>`**（§4.5）。

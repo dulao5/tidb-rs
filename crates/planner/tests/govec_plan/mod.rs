@@ -212,7 +212,11 @@ pub fn col_of(a: &[Value]) -> Column {
 pub fn tree(v: &Value) -> ExprRef {
     let o = v.as_object().unwrap();
     if let Some(a) = o.get("col") {
-        return Expr::Column(col_of(a.as_array().unwrap())).into_ref();
+        let mut c = col_of(a.as_array().unwrap());
+        // Column.InOperand (a `[not] in (subq)` condition), written by the logicalrules join
+        // records only.
+        c.in_operand = o.get("in_operand").is_some_and(|b| b.as_bool().unwrap());
+        return Expr::Column(c).into_ref();
     }
     if let Some(a) = o.get("corr") {
         let a = a.as_array().unwrap();

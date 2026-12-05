@@ -323,7 +323,8 @@ tidb-rs 不支持 `tidb_enable_cascades_planner=1`（与 D09.4、D09.14 一致�
 | `build_join` 对 `ast::JoinType::FullJoin` | 无（Go 语法不接受） | 临时 `blocked-by:D02.2` | 1235，D02.2 修正解析器后删除 |
 | `LogicalJoin.explain_info` | `logical_join.go:180` | 临时 `blocked-by:D10.9` | 1235，与 `LogicalSelection` 一致 |
 | `LogicalJoin.extract_fd*`（4 个）、`LogicalApply.extract_fd` | `logical_join.go:715, 798, 818, 862`、`logical_apply.go:333` | 临时 `blocked-by:D09.14` | 1235（默认开关关闭时不可达） |
-| `LogicalJoin` 的 `predicate_push_down`、`constant_propagation`、`convert_outer_to_inner_join`（D09.8）、`prune_columns`（原标 D09.7；2026-12-04 D09.7 收口时改标 D09.3：Go 函数仍计入 D09.7，但由本块第 B 部分移植）、`push_down_top_n`（D09.11）、`derive_stats`（D10.6）（仅第 A 部分期间；`extract_col_groups`、`prepare_possible_properties`、`extract_correlated_cols` 已移植，见 §4.2 第 3 条） | `logical_join.go` 各处 | 临时，标各自的块 | 1235；第 B 部分换成实现 |
+| `LogicalJoin` 的 `predicate_push_down`、`constant_propagation`、`convert_outer_to_inner_join`（D09.8）、`prune_columns`（原标 D09.7；2026-12-04 D09.7 收口时改标 D09.3：Go 函数仍计入 D09.7，但由本块第 B 部分移植）、`push_down_top_n`（D09.11）、`derive_stats`（D10.6）（仅第 A 部分期间；`extract_col_groups`、`prepare_possible_properties`、`extract_correlated_cols` 已移植，见 §4.2 第 3 条） | `logical_join.go` 各处 | **已删除**：第 B 部分（§10）换成实现；`derive_stats` 由 #732 移植 | — |
+| `optimizer.rs` 的 `CONVERT_OUTER_TO_INNER_JOIN`（`UnportedRule`） | `rule_outer_to_inner_join.go` | **已删除**：第 B 部分移植 `ConvertOuterToInnerJoin` 规则（`core/rule_outer_to_inner_join.rs`） | — |
 | `LogicalJoin` / `LogicalApply` 的 `exhaust_physical_plans` | `logical_join.go:680`、`logical_apply.go:305` | 临时 `blocked-by:D10.3` | 1235 |
 | `buildJoin` 中递归 CTE 在 LEFT JOIN 右边的检查、`setIsInApplyForCTE` 的 CTE 分支 | `logical_plan_builder.go:818-820, 5859-5866` | 不可达（Rust 没有 `LogicalCTETable` / `LogicalCTE`），随 D09.5 | 不另加桩，L2 理由写明 |
 | `buildUsingClause` / `buildNaturalJoin` 中 `inUpdateStmt || inDeleteStmt` 分支 | `logical_plan_builder.go:1112-1115, 1132-1135` | 不可达：UPDATE / DELETE 的计划构建属于写路径（D09.15），只读阶段由 Go TiDB 承担，Rust 的 `PlanBuilder` 没有这两个标志 | 不另加桩，L2 理由写明 |
@@ -352,7 +353,7 @@ tidb-rs 不支持 `tidb_enable_cascades_planner=1`（与 D09.4、D09.14 一致�
   - 逻辑算子方法的 op：`ExtractOnCondition`（四种分类、`deriveLeft` / `deriveRight`、`IN` 改写的等值条件）、`pushDownConstExpr`（7 种 join 类型）、`BuildKeyInfo`、`BuildLogicalJoinSchema`、`GetJoinKeys` / `GetNAJoinKeys` / `GetPotentialPartitionKeys` / `IsNAAJ` / `PreferAny` / `getGroupNDVs`、`containDifferentJoinTypes` / `setPreferredJoinTypeFromOneSide`（按位输入，不需要 hint 语法）、`JoinType.String`。
   - 随第 A 部分移植的 `util/null_misc.go`：在 `planutil` 领域加 `IsNullRejected` 的 op（各类表达式、`IS NULL`、`IN`、`COALESCE` / `IF` / `IFNULL`、常量）。**实现时的调整**：`planutil` 领域没有从 SQL 建表达式的入口，第 A 部分没有加这个 op；改为（1）把 Go 单测 `TestIsNullRejectedProofModes` 的 33 个用例移植为 Rust 单元测试（其中 20 个用到尚未移植的内建函数，断言为对应块的 `blocked`），（2）`selectbuild` 的 `joinop` 中 `extract` 一类记录在 `deriveLeft` / `deriveRight` 下经 `ExtractOnCondition`（`logical_join.go:1320, 1326`）走到 `IsNullRejected`，与 Go 逐条比对。tracker `planutil` 领域对 `null_misc.go` 的豁免理由同步改为"已移植"。
   - **实际的 `joinop`**（tracker `govec/domains/selectbuild_join.go`）：`inspect`（7 种 join 类型的 `String` / `IsOuterJoin` / `IsSemiJoin` 与 `BuildLogicalJoinSchema`，`GetJoinKeys` / `GetNAJoinKeys` / `IsNAAJ` / `PreferAny` / `GetPotentialPartitionKeys`）、`keyinfo`（按列偏移设置子节点 key 后 `BuildKeyInfo`，可改 join 类型）、`attach`（把 inner join 上方 Selection 的条件按 7 种 join 类型 `AttachOnConds`，覆盖 `pushDownConstExpr`）、`extract`（`ExtractOnCondition` 的 4 种 derive 组合）、`hints`（`SetPreferredJoinType` 的左右按位输入，覆盖 `containDifferentJoinTypes` / `setPreferredJoinTypeFromOneSide` 与冲突 warning）、`replace`（`ReplaceExprColumns`）。`getGroupNDVs` 只经 `DeriveStats`（D10.6）调用，第 A 部分没有记录。
-- **扩展 `logicalrules`**（第 B 部分，`Blocks` 加 `D09.3`）：谓词下推、外连接化简、常量传播、列裁剪、TopN 下推在 join 上的结果计划；`updateEQCond` 的非列等值键（产生 `getProj` 投影）、`OtherConditions` 从后往前取出的顺序；`SemiJoinRewrite`（`tidb_opt_enable_sem_join_rewrite` 开 / 关，等 D09.6 有 semi join 后补）；`TestJoinPredicatePushDown` 等 Go 单测的 SQL。
+- **扩展 `logicalrules`**（第 B 部分，`Blocks` 加 `D09.3`）：谓词下推、外连接化简、常量传播、列裁剪、TopN 下推在 join 上的结果计划；`updateEQCond` 的非列等值键（产生 `getProj` 投影）、`OtherConditions` 从后往前取出的顺序；`SemiJoinRewrite`（`tidb_opt_enable_sem_join_rewrite` 开 / 关，等 D09.6 有 semi join 后补）；`TestJoinPredicatePushDown` 等 Go 单测的 SQL。**实际做法见 §10.3**（新的 `join` 记录）。
 - **第 C 部分**：apply 与 LATERAL 的构建，等 D09.6 / D02.2 后补；`ReplaceExprColumns` 同步关联列的回归用例；`buildSemiApply` 的 plan id 用 `selectbuild` 向量固定（领域已比较 `plan_id` / `col_id` 的增量），证明把 join 移进 `LogicalApply` 时没有多分配 id、arena 中也没有留下孤立的节点，不能只靠单元测试。
 - 向量双架构：amd64 与 arm64 两份都由 tracker CI `scripts/govec.sh --check` 逐字节校验，amd64 来自 CI 产物。
 
@@ -389,6 +390,9 @@ tidb-rs 不支持 `tidb_enable_cascades_planner=1`（与 D09.4、D09.14 一致�
 9. **临时边界差异（随对应块消失）**：`ExtractTableAlias`（D13.3，随第 A 部分移植，L2）：Rust 的会话变量没有 `PlannerSelectBlockAsName`（派生表的查询块名，D13.3 的 hint 部分），所以 Go `pkg/planner/util/misc.go:316` 起的 `blockAsNames != nil && blockAsNames[qbOffset].TableName.L != ""` 在 Rust 中恒为假，派生表的别名用它自己的查询块偏移而不是外层的；这个偏移只用来与表级 join hint 比较，而 hint 列表解析之前（`blocked-by:D02.2`）表级 hint 总是空的，没有可见差异。`FULL OUTER JOIN`（Rust 解析器接受、Go 语法错误；`blocked-by:D02.2`，§4.7）、LATERAL（`blocked-by:D02.2` / 第 C 部分）、ON 里的子查询（`blocked-by:D09.6`，Go 报 1105）、`LogicalJoin.ExplainInfo`（`blocked-by:D10.9`）、`ExtractFD*`（`blocked-by:D09.14`）、物理 join 枚举（`blocked-by:D10.3`）、join 重排（`blocked-by:D09.10`）。
 10. **LATERAL 的 ON 子句登记列权限**（裁定 R36，负责人 2026-11-28 决定 B，§9.1 第 1 点）：Go 的 `buildLateralJoin` 改写 ON 时不切换 `checkColPriv`（`pkg/planner/core/logical_plan_builder.go:1068-1070`；对照普通 join 的切换 `:923-926`），而 `checkColPriv` 的默认值 `noCheckOption`（`planbuilder.go:207`）下改写器收集到的列不登记权限（`expression_rewriter.go:304-305`）。所以 v8.5.8 中只有 `SELECT(a)` 权限的用户可以在 `t1 JOIN LATERAL (...) d ON t1.b = d.x` 中引用 `t1.b`。tidb-rs 与普通 `JOIN ... ON` 一样登记 ON 中的列，没有列权限报 1143（Go 允许的语句 tidb-rs 报错，用户可见的错误差异，权限方向与 R29–R32 相同）。第 C 部分实现；在那之前 LATERAL 在解析阶段就停住（第 9 条），新栈上没有这条路径。
 11. **待裁定：USING / NATURAL 的视图列检查用的是别名（#548，`upstream-pitfall`）**：Go `coalesceCommonColumns`（`pkg/planner/core/logical_plan_builder.go:1287-1290`）用 `fieldName.TblName`（有别名时是别名）调用 `TableIsView`；别名恰好是同库某个视图的名字时，列权限检查改成查视图的列而不是原表的列，例如 `SELECT COUNT(*) FROM t1 AS v1 JOIN t2 USING (b)` 查 `v1.b` 而不是 `t1.b`。第 A 部分照 Go 移植（现在没有差异），`join_build.rs::using_registers_through_table_is_view` 固定了这个行为；是否改成用原表名检查，等负责人在 #548 中裁定。
+12. **第 B 部分：Go 忽略错误或继续执行的地方，遇到 `blocked` 向上返回**（§10.2）：`IsNullRejected`（`pkg/planner/util/null_misc.go`）在 `simplifyOuterJoin`（`logical_join.go:330`）、`ConvertOuterToInnerJoin`（`logical_join.go:758` 起）和 `deriveNotNullExpr`（`logical_join.go:2009`）中，`AttachOnConds`（`outerJoinPropConst`，`logical_join.go:1698`）、子节点的 `BuildKeyInfo`（`ruleutil.BuildKeyInfoPortal`，`logical_join.go:321`），以及 `SemiJoinRewrite` 的错误（Go 在 `logical_join.go:322-325` 忽略，Rust 只忽略非 `blocked` 的错误）。只在命中未移植块的桩时生效；正常路径与 Go 相同。
+13. **第 B 部分：`SemiJoinRewrite` 对 `LogicalApply` 的提前返回不可达**（`logical_join.go:1755-1757`）：Rust 还没有 `LogicalApply`（第 C 部分），`semi_join_rewrite` 只对 `LogicalJoin` 调用；L2，没有可见差异，第 C 部分补上这个判断。
+14. **列等价传播重建 CAST 时不共享原函数的类型（#746，决定照 Go 移植）**：Go `tryToReplaceCond`（`pkg/expression/constant_propagation.go:206`）用原函数的类型指针重建，`BuildCastFunctionWithCheck`（`pkg/expression/builtin_cast.go:2469-2471`）在新参数可为空时就地清掉原 CAST 的 NOT NULL；Rust 复制类型，原 CAST 保留 NOT NULL。只影响类型标志，见 §10.4。
 
 ## 8. 读代码发现的可能的 Go 问题（均未复现）
 
@@ -432,6 +436,47 @@ tidb-rs 不支持 `tidb_enable_cascades_planner=1`（与 D09.4、D09.14 一致�
 14. **§8 的几条由对应部分的实现任务先在 v8.5.8 上复现，复现成立再开 issue**。理由：本次没有集群；与 #343 的做法一致。
 15. **权限检查按 §4.8 接入**：第 A 部分在权限 PR #468–#471、#480 合并之后开工；join 的列保留 `unique_id`；外层列传 `unique_id`；`EXPECTED_R29_NORMALIZED` 在第 A 部分更新。理由：按已确认的裁定 R29–R32 实现，不是新的决定。
 
+## 10. 第 B 部分的实现（VSJ-01，join 的逻辑优化方法）
+
+### 10.1 范围
+
+`specs/VS-Join/functions.tsv` 中 item 为 VSJ-01、`not_ported` 为空的 24 个函数，除 `EstimateFullJoinRowCount`、`LogicalJoin.DeriveStats`（D10.6，#732 已移植，本任务不动）外全部移植：
+
+- D09.3（§3.2 的 11 个）：`simplifyOuterJoin`、`LogicalJoin.ExtractUsedCols`、`addCandidateSelection`、`LogicalJoin.updateEQCond`、`LogicalJoin.getProj`、`LogicalJoin.outerJoinPropConst`、`mergeOnClausePredicates`、`LogicalJoin.SemiJoinRewrite`、`appendTopNPushDownJoinTraceStep`、`DeriveOtherConditions`、`deriveNotNullExpr`，都在 `crates/planner/src/logicalop/logical_join.rs`。
+- D09.7：`LogicalJoin.PruneColumns`（L1）。
+- D09.8：`LogicalJoin.PredicatePushDown`（L2，见 §10.2）、`LogicalJoin.ConstantPropagation`（L1）、`LogicalJoin.ConvertOuterToInnerJoin`（L1）；`constraint/exprs.go` 的 `DeleteTrueExprsBySchema`、`isNullWithNotNullColumn`（`core/constraint/exprs.rs`，L1）；`rule_outer_to_inner_join.go` 的 `ConvertOuterToInnerJoin.Optimize` / `Name`（新文件 `core/rule_outer_to_inner_join.rs`，L1）。
+- D09.11：`LogicalJoin.PushDownTopN`、`LogicalJoin.pushDownTopNToChild`（L1）。
+- D10.2：`columnStatsUsageCollector.collectPredicateColumnsForJoin`（`core/collect_column_stats_usage.rs`，L1；`collectFromPlan` 中 join 的两个分支同时接上）。
+
+移植后的 Go 文件：`pkg/planner/core/operator/logicalop/logical_join.go`（上述方法）、`pkg/planner/core/constraint/exprs.go`、`pkg/planner/core/rule_outer_to_inner_join.go`、`pkg/planner/core/collect_column_stats_usage.go`（join 部分）。
+
+保留的桩：`ExtractFD*`（D09.14）、`ExplainInfo`（D10.9）、`ExhaustPhysicalPlans`（D10.3）。join 语句现在通过逻辑优化，停在物理 join 枚举（`LogicalJoin.ExhaustPhysicalPlans`，`blocked-by:D10.3`），仍然在执行之前停住，新栈上不执行 join（会话测试 `every_fallback_point_restores_the_session` 改为 D10.3）。
+
+### 10.2 结构映射
+
+1. **`ConstantPropagation` 需要自己的 id**（`M-SELF`）：Go 用 `p.Self()` 作为新 Selection 的子节点（`addCandidateSelection`，`logical_join.go:1244`）。trait 方法 `constant_propagation` 增加参数 `this: PlanId`（`base.rs` 的默认实现和 `optimizer.rs` 的分派一起改），其他算子不用它。
+2. **`BuildKeyInfoPortal`**（`logical_join.go:321`）：Go 的钩子先递归子节点再算本节点。Rust 在 `predicate_push_down` 中对每个子节点调用 `rule_build_key_info::build_key_info`，再调用 `LogicalJoin::build_key_info`（本节点已从 arena 摘出，子节点通过 arena 读）。
+3. **`getProj`**（`logical_join.go:1681`）：新建的 `LogicalProjection` 放进 arena，替换 join 的子节点，返回它的 id；投影的表达式由子节点 schema 的列生成，与 Go 相同。
+4. **`addCandidateSelection` 的父节点为 nil 时**：Go 在 `AppendAddSelectionTraceStep` 里解引用 nil 父节点会 panic（`logical_join.go:1863`，只在开了 tracer 时）。Rust 的父节点是 `Option<PlanId>`，`None` 且开了 tracer 时同样 panic（Go-panic 约定的 `expect`），没开 tracer 时与 Go 一样直接返回新 Selection。
+5. **`updateEQCond`**（`logical_join.go:1581`）：从后往前扫 `OtherConditions`、跳过 `IsEQCondFromIn` 的条件、非列等值键时调用 `getProj` 生成投影，逐行对应（L1）；NA 等值一轮在 `tidb_enable_null_aware_anti_join` 打开时从前往后，与 Go 相同。键的类型调整（Go 的局部闭包）写成私有函数 `adjust_key_form`（glue）。
+6. **`DeriveOtherConditions` / `deriveNotNullExpr`**：`IsNullRejected` 返回 `Result`（只有 `blocked` 会出错），所以这两个函数返回 `Result`（L2）。外半连接不推导 `col is not null` 的注释保留，引用的上游 PR 只写编号 `9051`，不写链接。
+7. **`SemiJoinRewrite`**（L2）：只对 `LogicalJoin` 调用（第 C 部分前没有 `LogicalApply`，§7 第 13 条）；改写成 inner join + 聚合 + 投影时新建的算子都进 arena；hint warning 的文字与 Go 逐字相同。
+
+### 10.3 govec 向量与测试
+
+- **tracker `logicalrules` 领域新增 `join` 记录**（`govec/domains/logicalrules_join.go`，`Blocks` 加 `D09.3`）：照 `joinreorder` 领域的方式在 Go 中建计划（预处理、hint、计划构建，无统计信息的 mock domain），记录输入计划（`jrDump` 完整形式），再逐条运行规则并记录每条规则之后的计划、trace 和 warning。规则：列裁剪、`build_keys`、聚合消除、投影消除、常量传播、外连接转内连接、谓词下推、谓词简化、TopN 下推、再一次列裁剪（`optRuleList` 的顺序），以及单条规则。SQL：手写的 join 形状（inner / left / right、ON 中的单边条件、DNF、常量、派生表中的常量条件、USING / NATURAL、TopN / Limit）、来自 `IN` 子查询的 semi / anti semi / left outer semi join（`tidb_opt_insubq_to_join_and_agg` 关闭，`decorrelate` 只在 Go 中作为预处理规则，含 `SEMI_JOIN_REWRITE()`）和随机生成的 2–3 表 join。输入计划中 `[not] in (subq)` 条件的列带 `"in_operand": true`（`Column.InOperand`，`IsEQCondFromIn` 读它；只有 `join` 记录写，其他记录的字节不变）。
+- **Rust 重放** `crates/planner/tests/govec_logicalrules_join.rs`：用 `govec_plan` 从 Go 的输入计划重建，逐条规则比较计划、trace 和 warning；`govec_plan::tree` 读 `in_operand`。`govec_logicalrules.rs` 跳过 `join` 记录。
+- **边界计数**：IFNULL 的函数类没有移植（D08.9），谓词下推的列等价传播在 IFNULL 内替换列时 Rust 无法新建 `ifnull(...)`，条件保留原来的列、留在 join 上方（Go `tryToReplaceCond`，`pkg/expression/constant_propagation.go:149-209`）。语句中有 IFNULL 且结果与 Go 不同的规则步骤计入 `predicate_push_down:D08.9`（14 条）。其中原来算在这里的一条（Go 的计划构建把 `IFNULL(非空列, 0)` 折叠成 CAST）在谓词下推之后只差 CAST 返回类型的 NOT NULL 标志（Go 128，Rust 129），原因是表达式层的类型指针共享（§10.4，#746），单独计入 `predicate_push_down:cast-not-null`（1 条）。两个桶都按语句固定：测试里列出每一条的语句和规则序列（`IFNULL_BOUNDARY`、`CAST_NOT_NULL_ALIAS`），某一条变成与 Go 相同、或换成别的语句，测试都会失败，而不只是条数变化时失败。
+- **固定 SQL 的补充（review 中变异测试发现的空缺）**：`updateEQCond` 的第二个分支（等式左边来自右子节点、右边来自左子节点，如 `t1 JOIN t2 ON t2.a = t1.a + 1`，`logical_join.go:1601-1604`：交换成键、在左子节点加投影）；anti semi join 下面的外连接（`ConvertOuterToInnerJoin` 的 `AntiSemiJoin` 分支，`logical_join.go:765-767`：join 自己的条件加上传下来的条件只交给右子节点，即子查询一侧，左子节点只拿到传下来的条件；`NOT IN` / `NOT EXISTS` 子查询中的 `LEFT` / `RIGHT JOIN`，以及外连接在 anti semi join 的外侧时不转换），`tidb_opt_insubq_to_join_and_agg` 开关两种；外连接一侧重复的条件（谓词下推后的 `RemoveDupExprs`，`logical_join.go:308-309`）。`join_build.rs` 另加单元测试 `update_eq_cond_swaps_operands_from_the_other_side`，在新向量提交之前也覆盖第二个分支（等值条件、左子节点上的投影、`OtherConditions` 为空）。
+- **其他测试的调整**：`govec_findbest.rs` 的 `("D09.3", 6)` 去掉，join 记录推进到 `("D10.3", 58)`；`govec_optdriver.rs` 照 Go 测试工具的 `odSupported` 加 `od_supported`（Go 把含 join 的计划报为 unsupported），并去掉 `("D09.3", 6)`；`join_build.rs` 的 INT 列固定 binary 字符集与排序规则（常量传播比较排序规则）、`with_plan` 设置 `ctx.client`（谓词下推读下推上下文），新增外连接转内连接、`update_eq_cond_reverse_order`、列裁剪、TopN 下推、派生表常量条件上提、join 条件的谓词列（`collectPredicateColumnsForJoin`）等单元测试。
+- tracker 的豁免同步删除：`logicalrules_exempt.go` 中 10 个、`selectbuild_exempt.go` 中 13 个（含只从 join 谓词下推调用的 `AppendAddSelectionTraceStep`、`Conds2TableDual`）；`findbest_exempt.go` 中 `collectPredicateColumnsForJoin` 和 `LogicalJoin.PreparePossibleProperties` 的理由改为"已移植，findbest 不记录 join 计划"。
+
+### 10.4 CAST 的 NOT NULL 标志：Go 共享类型指针（#746）
+
+- 语句 `SELECT x1.b, x1.a, x0.b FROM t1 x0 JOIN t4 x1 ON x0.a = x1.c AND IFNULL(x0.a, 0) = 0 RIGHT JOIN t4 x2 ON ...`（随机记录），谓词下推之后 `t1` 上的条件 `eq(cast(t1.a), 0)` 中 CAST 的返回类型 Go 为 128（无 NOT NULL），Rust 为 129。
+- 原因（Lucky 在 #745 的 review 中指出，已对照 v8.5.8 源码核实）：Go 的 `tryToReplaceCond` 替换参数中的列之后，用**原函数自己的类型指针**重建函数：`NewFunctionInternal(ctx, sf.FuncName.L, sf.GetType(ctx.GetEvalCtx()), args...)`（`pkg/expression/constant_propagation.go:206`）；`GetType` 返回的就是 `sf.RetType` 本身（`pkg/expression/scalar_function.go:369-376`）。对 `cast`，`newFunctionImpl` 把这个指针交给 `BuildCastFunction`（`scalar_function.go:211-212`），而新参数可为空时 `BuildCastFunctionWithCheck` 执行 `tp.DelFlag(mysql.NotNullFlag)`（`pkg/expression/builtin_cast.go:2466-2471`）。所以把可为空的列（这里是 `t4` 的 `x1.c`）代入 `cast(t1.a)` 时，Go 通过共享的指针把**原来那个** CAST 的 NOT NULL 标志也清掉了，即使原表达式仍留在计划中（`t1` DataSource 上的条件）。Rust 的 `try_to_replace_cond` 传的是 `sf.ret_type().clone()`（`crates/expression/src/constant_propagation.rs:292-297`），原表达式保留 129。
+- 位置在表达式层（`constant_propagation.rs`），不在本部分移植的函数中，不阻塞合并。Maya 在 #746 中决定照 Go 移植这个别名（重建 CAST 时清掉原 CAST 类型上的 NOT NULL），由 #746 单独处理（#746 与它重复，已关闭）；只是元数据（一个标志），不属于宪章第九条 3 的情形。在那之前这条记录在 `govec_logicalrules_join.rs` 中单独计入 `predicate_push_down:cast-not-null`，并按语句固定。
+
 ## 本文所用 ID
 
 - A1：统一内存模型（`TrackedAlloc` 记账），并入 N3
@@ -444,6 +489,7 @@ tidb-rs 不支持 `tidb_enable_cascades_planner=1`（与 D09.4、D09.14 一致�
 - D05.2：`SessionVars` 与 `StatementContext`
 - D06.3：infoschema
 - D08.1：表达式框架
+- D08.9：其他内建函数（IN、IFNULL 等函数类）
 - D08.12：表达式工具函数（含 explain 文本）
 - D09.0：计划构建器公共部分
 - D09.1：SELECT 逻辑计划构建
@@ -488,4 +534,5 @@ tidb-rs 不支持 `tidb_enable_cascades_planner=1`（与 D09.4、D09.14 一致�
 - R36：负责人 2026-11-28 的裁定，LATERAL 的 ON 子句像普通 join 的 ON 一样登记列权限（§9.1 第 1 点），见 `docs/testing/rulings.toml`
 - S / V0 / V1：N1 §5 共享修改审计的结论（S：只改本处新建或已复制的对象；V0：共享但没有可见影响；V1：共享且改变计划、结果或客户端列定义）
 - VS1 / VS1-23：第一条纵向切片及其逻辑算子与基本规则任务
+- VSJ-01：join 纵向切片的第一个任务（本块第 B 部分、外连接转内连接、join 基数估算）
 - X：不在 tidb-rs 范围内的代码（写路径等）

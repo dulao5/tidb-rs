@@ -65,6 +65,7 @@ use crate::core::rule_derive_topn_from_window::DeriveTopNFromWindow;
 use crate::core::rule_eliminate_projection::{ProjectionEliminator, eliminate_physical_projection};
 use crate::core::rule_inject_extra_projection::inject_extra_projection;
 use crate::core::rule_max_min_eliminate::MaxMinEliminator;
+use crate::core::rule_outer_to_inner_join::ConvertOuterToInnerJoin;
 use crate::core::rule_predicate_push_down::PPDSolver;
 use crate::core::rule_predicate_simplification::PredicateSimplification;
 use crate::core::rule_result_reorder::ResultReorder;
@@ -129,12 +130,6 @@ const DECORRELATE_SOLVER: UnportedRule = UnportedRule {
 const SEMI_JOIN_REWRITER: UnportedRule = UnportedRule {
     name: "semi_join_rewrite",
     block: "D09.6",
-};
-// glue: blocked-by:D09.8 (ConvertOuterToInnerJoin.Optimize: the outer-to-inner join rule of predicate push down)
-// glue: blocked-by:D09.8 (ConvertOuterToInnerJoin.Name: the outer-to-inner join rule of predicate push down)
-const CONVERT_OUTER_TO_INNER_JOIN: UnportedRule = UnportedRule {
-    name: "convert_outer_to_inner_joins",
-    block: "D09.8",
 };
 // glue: blocked-by:D09.6 (CorrelateSolver.Optimize: subqueries)
 // glue: blocked-by:D09.6 (CorrelateSolver.Name: subqueries)
@@ -221,7 +216,7 @@ pub fn opt_rule_list() -> [&'static dyn LogicalOptRule; 26] {
         &ProjectionEliminator,
         &MaxMinEliminator,
         &ConstantPropagationSolver,
-        &CONVERT_OUTER_TO_INNER_JOIN,
+        &ConvertOuterToInnerJoin,
         &PPDSolver,
         &crate::core::rule_join_elimination::OuterJoinEliminator,
         &PartitionProcessorBoundary,
@@ -1543,6 +1538,6 @@ pub fn dispatch_constant_propagation(
     opt: &LogicalOptimizeOp,
 ) -> Result<Option<PlanId>, Error> {
     with_detached(ctx, p, |node, ctx| {
-        node.constant_propagation(ctx, parent, current_child_idx, opt)
+        node.constant_propagation(ctx, p, parent, current_child_idx, opt)
     })
 }

@@ -23,7 +23,8 @@ use crate::core::physical_plans::{
     AggMppRunMode, PhysicalHashAgg, PhysicalProjection, PhysicalStreamAgg, PhysicalTableReader,
 };
 use crate::core::rule_util::resolve_column_and_replace;
-use crate::logicalop::LogicalProjection;
+use crate::logicalop::logical_join::build_logical_join_schema;
+use crate::logicalop::{LogicalJoin, LogicalProjection};
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan, map_children};
 use crate::planctx::PlanCtx;
 use crate::util::logicaltrace::{TraceId, trace_id};
@@ -182,8 +183,8 @@ impl LogicalOptRule for ProjectionEliminator {
 
 impl ProjectionEliminator {
     /// eliminate eliminates the redundant projection in a logical plan. Go's type switch
-    /// arms for operators not ported yet (CTE, UnionAll, Aggregation, Window, Join, Apply)
-    /// cannot be reached: those operators are not in the tree.
+    /// arms for operators not ported yet (CTE, UnionAll, Apply) cannot be reached: those
+    /// operators are not in the tree.
     // go: ProjectionEliminator.eliminate L1 [M-PLAN, M-IFACE, M-EXPR, M-FT]
     pub fn eliminate(
         &self,
@@ -209,8 +210,20 @@ impl ProjectionEliminator {
         }
 
         // replace logical plan schema
-        // (*LogicalJoin / *LogicalApply: BuildLogicalJoinSchema, with the join, D09.3)
-        {
+        // (*LogicalApply: not ported yet.)
+        if kind == LogicalKind::Join {
+            let join_type = ctx
+                .arena
+                .downcast_ref::<LogicalJoin>(p)
+                .expect("LogicalJoin")
+                .join_type;
+            let schema = build_logical_join_schema(join_type, ctx.arena.get(p), &ctx.arena);
+            ctx.arena
+                .downcast_mut::<LogicalJoin>(p)
+                .expect("LogicalJoin")
+                .sp
+                .set_schema(Some(schema));
+        } else {
             let schema = ctx.arena.schema_mut(p);
             for dst in schema.columns.iter_mut() {
                 *dst = resolve_column_and_replace(dst, replace);
