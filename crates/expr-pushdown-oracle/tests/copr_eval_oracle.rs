@@ -749,6 +749,29 @@ enum Arg {
     Const(Datum, FieldType),
 }
 
+/// Cases that a ruling keeps off TiKV on purpose because TiKV answers differently there:
+/// (ruling, case label). The oracle checks that tidb-rs refuses each of them and evaluates
+/// them anyway, locally and with TiKV, to record the rows where TiKV differs (the reason for
+/// the refusal; at least one per ruling), instead of comparing them as pushed calls. A ruling
+/// listed here satisfies its `not-pushable` row of rulings_pushdown.tsv when every case is
+/// refused, even though other calls of the same signature are still pushed.
+const RULED_OFF_PUSHDOWN: &[(&str, &str)] = &[
+    // R53 (#765, owner's decision pending): IN over INT with constants of the same int64 bits
+    // and different signedness.
+    ("R53", "in(bigint, 18446744073709551615, -1)"),
+    ("R53", "in(bigint, -1, 18446744073709551615)"),
+    ("R53", "in(bigint unsigned, 18446744073709551615, -1)"),
+    ("R53", "in(bigint unsigned, -1, 18446744073709551615)"),
+];
+
+/// The ruling of [`RULED_OFF_PUSHDOWN`] that keeps the case `label` off TiKV.
+fn ruled_off_pushdown(label: &str) -> Option<&'static str> {
+    RULED_OFF_PUSHDOWN
+        .iter()
+        .find(|(_, l)| *l == label)
+        .map(|(r, _)| *r)
+}
+
 struct Case {
     label: String,
     func: &'static str,
@@ -996,8 +1019,13 @@ fn cases(types: &[ArgType]) -> Vec<Case> {
     }
     // IN with -1 and 18446744073709551615, the same int64 bits with different signedness
     // (#765): Go v8.5.8 prunes the later constant as a duplicate, and TiKV keys its constant
-    // set by the bits too (impl_compare_in.rs, the first constant wins), so the local
-    // signature and TiKV's in_int must agree on these lists in both orders.
+    // set by the bits too (impl_compare_in.rs, the first constant wins, and its lookup rejects
+    // a value of the other signedness). Under ruling R53 tidb-rs keeps both constants, so the
+    // local signature answers 1 where TiKV answers 0 (the column value -1 or
+    // 18446744073709551615 that is the pruned constant). That difference is why tidb-rs keeps
+    // these lists off TiKV: the cases are in [`RULED_OFF_PUSHDOWN`], the oracle checks that
+    // each is refused and records the rows where TiKV would differ as the reason, not as
+    // mismatches.
     let uint_ft = num_ft(mysql::TypeLonglong, 20, 0, true);
     for t in ["bigint", "bigint unsigned"] {
         let minus_one = Arg::Const(dm::new_int_datum(-1), int_ft.clone());
@@ -1061,6 +1089,13 @@ struct Outcome {
     mismatches: Vec<Mismatch>,
     /// (issue, signature) of the pushed calls that ran on an input of [`FORK_DIVERGENCES`].
     fork_divergences: BTreeSet<(&'static str, String)>,
+    /// (ruling, root signature, label) of the cases of [`RULED_OFF_PUSHDOWN`] tidb-rs refused.
+    ruled_refused: BTreeSet<(&'static str, String, String)>,
+    /// (ruling, root signature, label) of the cases of [`RULED_OFF_PUSHDOWN`] that were pushed.
+    ruled_pushed: BTreeSet<(&'static str, String, String)>,
+    /// The rows of the refused cases of [`RULED_OFF_PUSHDOWN`] where TiKV, given the call
+    /// anyway, answers otherwise than tidb-rs: the reason for the refusal.
+    ruled_evidence: Vec<Mismatch>,
     cases_run: usize,
     rows_compared: usize,
 }
@@ -1413,6 +1448,72 @@ fn tikv_eval(
     Ok((values, warnings))
 }
 
+/// Evaluates a refused case of [`RULED_OFF_PUSHDOWN`] row by row, locally and with TiKV (its
+/// pb is built as if it were pushed), and records the rows where they differ in
+/// `out.ruled_evidence`.
+fn record_ruled_evidence(
+    env: &Env,
+    types: &[ArgType],
+    c: &Case,
+    expr: &ExprRef,
+    out: &mut Outcome,
+) {
+    let pc = new_pb_converter(
+        &*env.client,
+        env.ctx(),
+        tidb_expr_pushdown::empty_eval_state(),
+    );
+    let pb = pc
+        .expr_to_pb(expr)
+        .expect("a call TiDB evaluates converts to tipb");
+    let ret = expr.get_type(env.ctx()).into_owned();
+    let col_types: Vec<FieldType> = c
+        .args
+        .iter()
+        .map(|a| match a {
+            Arg::Col(i) => types[*i].ft.clone(),
+            Arg::Const(_, ft) => ft.clone(),
+        })
+        .collect();
+    let rows = case_rows(types, c);
+    let mut chk = new_chunk_with_capacity(&col_types, rows.len().max(1));
+    for r in &rows {
+        for (ci, d) in r.iter().enumerate() {
+            chk.append_datum(ci, d);
+        }
+    }
+    let schema: Vec<tipb::FieldType> = col_types
+        .iter()
+        .map(tidb_expr_pushdown::to_pb_field_type)
+        .collect();
+    let raws: Vec<Vec<Vec<u8>>> = (0..col_types.len())
+        .map(|ci| {
+            rows.iter()
+                .map(|r| {
+                    let mut b = Vec::new();
+                    encode_value(&utc(), &mut b, std::slice::from_ref(&r[ci])).unwrap();
+                    b
+                })
+                .collect()
+        })
+        .collect();
+    let local = local_scalar(env, expr, &chk, &ret);
+    for (i, l) in local.iter().enumerate() {
+        let t = tikv_row(env, &pb, &schema, &raws, i, &ret);
+        if let Some(kind) = row_kind(l, &t) {
+            out.ruled_evidence.push(Mismatch {
+                root_sig: root_sig(expr),
+                kind,
+                case: c.label.clone(),
+                tree: tree_string(env, expr),
+                input: input_string(&rows[i], c, types),
+                local: format!("{:?}", l.value),
+                tikv: format!("{:?}", t.value),
+            });
+        }
+    }
+}
+
 fn run_case(env: &Env, types: &[ArgType], c: &Case, out: &mut Outcome) {
     let expr = match build_case(env, types, c) {
         Ok(e) => e,
@@ -1432,9 +1533,19 @@ fn run_case(env: &Env, types: &[ArgType], c: &Case, out: &mut Outcome) {
         None,
         1024,
     );
+    let ruled = ruled_off_pushdown(&c.label);
     if !can_exprs_push_down(&pctx, std::slice::from_ref(&expr), TiKV) {
         collect_sigs(&expr, &mut out.not_pushed);
+        if let Some(ruling) = ruled {
+            out.ruled_refused
+                .insert((ruling, root_sig(&expr), c.label.clone()));
+            record_ruled_evidence(env, types, c, &expr, out);
+        }
         return;
+    }
+    if let Some(ruling) = ruled {
+        out.ruled_pushed
+            .insert((ruling, root_sig(&expr), c.label.clone()));
     }
     let pc = new_pb_converter(
         &*env.client,
@@ -2028,6 +2139,39 @@ fn go_bug_fixed_rulings_stay_off_pushdown_or_match_tikv() {
                         ));
                     }
                 }
+                // A ruling with cases in RULED_OFF_PUSHDOWN keeps those calls off TiKV, not
+                // the whole signature: each case must be refused, and TiKV must differ from
+                // tidb-rs on at least one row of them (else the refusal has no reason). The
+                // refusal follows the ruling's condition, not the rows, so a case where TiKV
+                // happens to agree (the column's signedness matches the first constant) is
+                // refused too.
+                "not-pushable" if RULED_OFF_PUSHDOWN.iter().any(|(id, _)| *id == r.ruling) => {
+                    let cases = RULED_OFF_PUSHDOWN.iter().filter(|(id, _)| *id == r.ruling);
+                    for (id, label) in cases.clone() {
+                        let key = (*id, sig.clone(), (*label).to_owned());
+                        if o.ruled_pushed.contains(&key) {
+                            failures.push(format!(
+                                "{}: {sig} case {label} is justified by not-pushable but it is pushed to TiKV",
+                                r.ruling
+                            ));
+                        } else if !o.ruled_refused.contains(&key) {
+                            failures.push(format!(
+                                "{}: {sig} case {label} of RULED_OFF_PUSHDOWN is not an oracle case of that signature",
+                                r.ruling
+                            ));
+                        }
+                    }
+                    if !o
+                        .ruled_evidence
+                        .iter()
+                        .any(|m| m.root_sig == *sig && cases.clone().any(|(_, l)| m.case == *l))
+                    {
+                        failures.push(format!(
+                            "{}: {sig} is kept off TiKV but TiKV agrees with tidb-rs on every row of its cases: drop the refusal",
+                            r.ruling
+                        ));
+                    }
+                }
                 "not-pushable" => {
                     if rs_pushes || (!rs_builds && go_pushes) {
                         failures.push(format!(
@@ -2065,5 +2209,84 @@ fn go_bug_fixed_rulings_stay_off_pushdown_or_match_tikv() {
             }
         }
     }
+    for m in &o.ruled_evidence {
+        eprintln!(
+            "kept off TiKV ({}): {} on {}: tidb-rs {}, TiKV {}",
+            m.root_sig, m.case, m.input, m.local, m.tikv
+        );
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Ruling R53 (#765): the refusal holds for every store that evaluates the call itself (TiKV
+/// and TiFlash), while TiDB and `UnSpecified` (whether anything evaluates it, which the data
+/// source's pushed conditions and `ExprToPB` ask) answer as in Go; a list without a collision,
+/// including the same non-negative number with both signedness, is pushed as in Go.
+#[test]
+fn colliding_in_over_int_stays_off_tikv_and_tiflash() {
+    use tidb_base::kv::{TiDB, TiFlash, UnSpecified};
+    use tidb_expr_pushdown::can_func_be_pushed;
+    let env = Env::new();
+    let types = arg_types();
+    let idx = |name: &str| types.iter().position(|t| t.name == name).unwrap();
+    let int_ft = num_ft(mysql::TypeLonglong, 20, 0, false);
+    let uint_ft = num_ft(mysql::TypeLonglong, 20, 0, true);
+    let int = |v: i64| Arg::Const(dm::new_int_datum(v), int_ft.clone());
+    let uint = |v: u64| Arg::Const(dm::new_uint_datum(v), uint_ft.clone());
+    let lists: Vec<(&str, Vec<Arg>, bool)> = vec![
+        (
+            "18446744073709551615, -1",
+            vec![uint(u64::MAX), int(-1)],
+            true,
+        ),
+        (
+            "-1, 18446744073709551615",
+            vec![int(-1), uint(u64::MAX)],
+            true,
+        ),
+        (
+            "9223372036854775808, -9223372036854775808",
+            vec![uint(1 << 63), int(i64::MIN)],
+            true,
+        ),
+        ("5, 5 unsigned", vec![int(5), uint(5)], false),
+        ("-1, 1", vec![int(-1), int(1)], false),
+        (
+            "18446744073709551615, 1",
+            vec![uint(u64::MAX), int(1)],
+            false,
+        ),
+    ];
+    for t in ["bigint", "bigint unsigned"] {
+        for (label, list, collide) in &lists {
+            let mut args = vec![Arg::Col(idx(t))];
+            args.extend(list.iter().cloned());
+            let c = Case {
+                label: format!("in({t}, {label})"),
+                func: ast::In,
+                args,
+                cast_to: None,
+            };
+            let expr = build_case(&env, &types, &c).unwrap();
+            let sf = expr.as_scalar_function().expect("IN over INT stays a call");
+            assert_eq!(sig_name(sf.function.pb_code()), "InInt", "{}", c.label);
+            for store in [TiKV, TiFlash] {
+                assert_eq!(
+                    can_func_be_pushed(env.ctx(), sf, store),
+                    !collide,
+                    "{} to {}",
+                    c.label,
+                    store.name()
+                );
+            }
+            for store in [TiDB, UnSpecified] {
+                assert!(
+                    can_func_be_pushed(env.ctx(), sf, store),
+                    "{} to {}",
+                    c.label,
+                    store.name()
+                );
+            }
+        }
+    }
 }

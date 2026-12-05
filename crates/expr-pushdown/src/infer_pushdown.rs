@@ -27,6 +27,7 @@ use tidb_base::kv::{StoreType, TiDB, TiFlash, TiKV, UnSpecified};
 use tidb_base::mysql;
 use tidb_expression::ast_funcs as ast;
 use tidb_expression::builtin_convert_charset::{InternalFuncFromBinary, InternalFuncToBinary};
+use tidb_expression::builtin_other::in_int_refuses_pushdown;
 use tidb_expression::{EvalContext, EvalState, Expr, ExprRef, ScalarFunction, is_binary_literal};
 use tidb_kv::kv::Client;
 use tidb_parser::gocharset::{CharsetBin, CollationBin};
@@ -46,8 +47,16 @@ pub static DefaultExprPushDownBlacklist: LazyLock<ArcSwap<HashMap<String, u32>>>
 /// we invalid all cached plans to avoid error.
 pub static ExprPushDownBlackListReloadTimeStamp: AtomicI64 = AtomicI64::new(0);
 
-/// The failpoint `PushDownTestSwitcher` (integration tests only) is not ported.
-// go: canFuncBePushed L2 (test-only failpoint not ported)
+/// The failpoint `PushDownTestSwitcher` (integration tests only) is not ported. One deliberate
+/// difference from Go (ruling R53, #765, the owner's decision): `IN` over INT whose list holds
+/// two constants with the same int64 bits and different signedness, or parameter markers of
+/// both signedness ([`in_int_refuses_pushdown`]), is not pushed to TiKV or TiFlash (MPP
+/// included): those stores key their constant set by the bits and would miss rows, so the
+/// plan keeps the filter in TiDB where Go pushes it (spec D08.9 §4 item 7). `UnSpecified`
+/// (whether TiDB or any store evaluates it, the data source's pushed conditions and
+/// `ExprToPB`) and the TiDB store still answer as in Go, so ranges are built as in Go and the
+/// filter stops only at the store boundary.
+// go: canFuncBePushed L2 (test-only failpoint not ported; ruling R53 refuses a colliding IN over INT for TiKV and TiFlash, #765)
 pub fn can_func_be_pushed(
     ctx: &dyn EvalContext,
     sf: &ScalarFunction,
@@ -65,6 +74,11 @@ pub fn can_func_be_pushed(
                 || scalar_expr_supported_by_flash(ctx, sf)
         }
         _ => {}
+    }
+
+    // Ruling R53: the store would key the colliding constants by their bits and miss rows.
+    if ret && matches!(store_type, TiKV | TiFlash) && in_int_refuses_pushdown(ctx, sf) {
+        ret = false;
     }
 
     if ret {

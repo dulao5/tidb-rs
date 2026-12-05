@@ -2681,9 +2681,58 @@ fn eval_tipb_expr(expr: &tipb::Expr, row: &[tidb_types::datum::Datum]) -> tidb_t
                     pattern.compile(p.get_bytes(), e.get_int64() as u8);
                     new_int_datum(i64::from(pattern.do_match(v.get_bytes())))
                 }
-                // `IN` (TiKV `in_int` / `in_string` over utf8mb4_bin): 1 on a match, else NULL
-                // when the value or an item is NULL, else 0.
-                tipb::ScalarFuncSig::InInt | tipb::ScalarFuncSig::InString => {
+                // `IN` over INT as TiKV evaluates it (`compare_in_int_type_by_hash`,
+                // `init_compare_in_data` in third_party impl_compare_in.rs): the constant items
+                // go into a map keyed by their int64 bits, where the first constant of a bit
+                // pattern keeps its unsigned flag; the value matches a map entry when it is not
+                // negative or the flags agree, and then each non-constant item with the same
+                // rule. So a pushed `IN (18446744073709551615, -1)` misses the signed -1, as
+                // TiKV does: a session test that sees the right rows proves the filter stayed
+                // in TiDB (ruling R53, #765).
+                tipb::ScalarFuncSig::InInt => {
+                    let v = eval_tipb_expr(&children[0], row);
+                    if v.is_null() {
+                        return Datum::default();
+                    }
+                    let unsigned = |e: &tipb::Expr| {
+                        tidb_base::mysql::has_unsigned_flag(e.get_field_type().get_flag() as usize)
+                    };
+                    let (base, base_unsigned) = (v.get_int64(), unsigned(&children[0]));
+                    let matches = |item_unsigned: bool| base >= 0 || base_unsigned == item_unsigned;
+                    let mut has_null = false;
+                    let mut lookup: HashMap<i64, bool> = HashMap::new();
+                    let mut non_const = Vec::new();
+                    for c in children[1..].iter().rev() {
+                        match c.get_tp() {
+                            tipb::ExprType::ScalarFunc | tipb::ExprType::ColumnRef => {
+                                non_const.push(c)
+                            }
+                            tipb::ExprType::Null => has_null = true,
+                            _ => {
+                                lookup.insert(eval_tipb_expr(c, row).get_int64(), unsigned(c));
+                            }
+                        }
+                    }
+                    if lookup.get(&base).is_some_and(|&u| matches(u)) {
+                        return new_int_datum(1);
+                    }
+                    for c in non_const.into_iter().rev() {
+                        let x = eval_tipb_expr(c, row);
+                        if x.is_null() {
+                            has_null = true;
+                        } else if x.get_int64() == base && matches(unsigned(c)) {
+                            return new_int_datum(1);
+                        }
+                    }
+                    if has_null {
+                        Datum::default()
+                    } else {
+                        new_int_datum(0)
+                    }
+                }
+                // `IN` (TiKV `in_string` over utf8mb4_bin): 1 on a match, else NULL when the
+                // value or an item is NULL, else 0.
+                tipb::ScalarFuncSig::InString => {
                     let v = eval_tipb_expr(&children[0], row);
                     if v.is_null() {
                         return Datum::default();
@@ -2693,11 +2742,7 @@ fn eval_tipb_expr(expr: &tipb::Expr, row: &[tidb_types::datum::Datum]) -> tidb_t
                         let x = eval_tipb_expr(c, row);
                         if x.is_null() {
                             has_null = true;
-                        } else if (sig == tipb::ScalarFuncSig::InInt
-                            && x.get_int64() == v.get_int64())
-                            || (sig == tipb::ScalarFuncSig::InString
-                                && x.get_bytes() == v.get_bytes())
-                        {
+                        } else if x.get_bytes() == v.get_bytes() {
                             return new_int_datum(1);
                         }
                     }
