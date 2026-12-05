@@ -232,22 +232,31 @@ fn valid_equal_cond<'a>(
 ///   bool: if a replacement happened
 ///   bool: if 'cond' contains non-deterministic expression
 ///   Expression: the replaced expression, or original 'cond' if the replacement didn't happen
+///
+/// Go also changes 'cond' itself in one place: a rebuilt CAST gets the original CAST's own
+/// `*FieldType`, on which `BuildCastFunctionWithCheck` clears `NotNullFlag` in place (#746).
+/// 'cond' is `&mut` so that the caller's condition carries that change (as a changed copy,
+/// D08.1 spec §4), also when no replacement is returned.
 // go: tryToReplaceCond L2 (a failed NewFunctionInternal keeps 'cond'; Go returns nil, spec §4)
 fn try_to_replace_cond(
     ctx: &dyn BuildContext,
     src: &Column,
     tgt: &Arc<Column>,
-    cond: &ExprRef,
+    cond: &mut ExprRef,
     null_aware: bool,
 ) -> (bool, bool, ExprRef) {
     if src.ret_type.get_type() != tgt.ret_type.get_type() {
         return (false, false, Arc::clone(cond));
     }
-    let Some(sf) = cond.as_scalar_function() else {
+    let orig = Arc::clone(cond);
+    let Some(sf) = orig.as_scalar_function() else {
         return (false, false, Arc::clone(cond));
     };
     let mut replaced = false;
     let mut args: Option<Vec<ExprRef>> = None;
+    // The arguments of 'cond' after the in-place changes made by the recursive calls (Go
+    // changes the argument nodes themselves, which 'cond' and 'args' share; #746).
+    let mut cond_args: Option<Vec<ExprRef>> = None;
     if unFoldableFunctions.contains(&sf.func_name.l.as_str()) {
         return (false, true, Arc::clone(cond));
     }
@@ -276,30 +285,77 @@ fn try_to_replace_cond(
                 continue;
             }
             replaced = true;
-            args.get_or_insert_with(|| sf.get_args().to_vec())[idx] =
-                Expr::Column((**tgt).clone()).into_ref();
+            args.get_or_insert_with(|| {
+                cond_args.clone().unwrap_or_else(|| sf.get_args().to_vec())
+            })[idx] = Expr::Column((**tgt).clone()).into_ref();
         } else {
+            let mut sub = Arc::clone(expr);
             let (sub_replaced, is_non_deterministic, sub_expr) =
-                try_to_replace_cond(ctx, src, tgt, expr, null_aware);
+                try_to_replace_cond(ctx, src, tgt, &mut sub, null_aware);
+            if !Arc::ptr_eq(&sub, expr) {
+                // The recursive call changed this argument node in place (#746).
+                cond_args.get_or_insert_with(|| sf.get_args().to_vec())[idx] = Arc::clone(&sub);
+                if let Some(a) = args.as_mut() {
+                    a[idx] = sub;
+                }
+            }
             if is_non_deterministic {
+                write_back_in_place_changes(cond, sf, cond_args, false);
                 return (false, true, Arc::clone(cond));
             } else if sub_replaced {
                 replaced = true;
-                args.get_or_insert_with(|| sf.get_args().to_vec())[idx] = sub_expr;
+                args.get_or_insert_with(|| {
+                    cond_args.clone().unwrap_or_else(|| sf.get_args().to_vec())
+                })[idx] = sub_expr;
             }
         }
     }
-    if replaced
-        && let Some(e) = new_function_internal(
-            ctx,
-            &sf.func_name.l,
-            sf.ret_type().clone(),
-            args.expect("set with replaced"),
-        )
-    {
-        return (true, false, e);
+    if replaced {
+        let args = args.expect("set with replaced");
+        // Go: `NewFunctionInternal(ctx, sf.FuncName.L, sf.GetType(..), args...)` passes the
+        // original function's own RetType (`GetType` returns the pointer, not a copy;
+        // `pkg/expression/scalar_function.go:369-376`). For `cast`, `newFunctionImpl` hands
+        // it to `BuildCastFunction` (`scalar_function.go:211-212`), and
+        // `BuildCastFunctionWithCheck` runs `tp.DelFlag(mysql.NotNullFlag)` on it when the new
+        // argument is nullable (`pkg/expression/builtin_cast.go:2468-2471`). Go aliases the
+        // pointer, so the original CAST in 'cond' loses NOT NULL as well, before the build
+        // (also when it fails). Only this flag is carried over (#746, D08.2 spec §4).
+        let clear_not_null = sf.func_name.l == ast::Cast
+            && !mysql::has_not_null_flag(args[0].get_type(&*ctx.get_eval_ctx()).get_flag());
+        write_back_in_place_changes(cond, sf, cond_args, clear_not_null);
+        if let Some(e) = new_function_internal(ctx, &sf.func_name.l, sf.ret_type().clone(), args) {
+            return (true, false, e);
+        }
+    } else {
+        write_back_in_place_changes(cond, sf, cond_args, false);
     }
     (false, false, Arc::clone(cond))
+}
+
+/// Puts Go's in-place changes to the nodes of 'cond' into the caller's `cond` (#746): the
+/// changed argument nodes, and the NOT NULL flag the rebuilt CAST cleared on the type it
+/// shares with `sf`. `sf` is the function `cond` held on entry; nothing is written when
+/// nothing changed.
+// glue: the in-place change of the shared nodes of tryToReplaceCond's 'cond' (D08.1 spec §4)
+fn write_back_in_place_changes(
+    cond: &mut ExprRef,
+    sf: &ScalarFunction,
+    cond_args: Option<Vec<ExprRef>>,
+    clear_not_null: bool,
+) {
+    let clear_not_null = clear_not_null && mysql::has_not_null_flag(sf.ret_type().get_flag());
+    if cond_args.is_none() && !clear_not_null {
+        return;
+    }
+    let mut changed = sf.clone();
+    if let Some(a) = cond_args {
+        changed.function.args = a;
+        changed.clean_hash_code();
+    }
+    if clear_not_null {
+        changed.ret_type_mut().del_flag(mysql::NotNullFlag);
+    }
+    *cond = Expr::ScalarFunction(changed).into_ref();
 }
 
 /// The constant `false` (`&Constant{Value: types.NewDatum(false), RetType: TypeTiny}`).
@@ -416,14 +472,24 @@ impl PropConstSolver {
                         // cond_k has been used to retrieve equality relation
                         continue;
                     }
-                    let cond = Arc::clone(&self.conditions[k]);
-                    let (replaced, _, new_expr) =
-                        try_to_replace_cond(self.base.bctx(), &coli, &colj, &cond, false);
+                    // Go's tryToReplaceCond may change cond_k in place (#746): pass the slot.
+                    let (replaced, _, new_expr) = try_to_replace_cond(
+                        self.base.bctx(),
+                        &coli,
+                        &colj,
+                        &mut self.conditions[k],
+                        false,
+                    );
                     if replaced {
                         self.conditions.push(new_expr);
                     }
-                    let (replaced, _, new_expr) =
-                        try_to_replace_cond(self.base.bctx(), &colj, &coli, &cond, false);
+                    let (replaced, _, new_expr) = try_to_replace_cond(
+                        self.base.bctx(),
+                        &colj,
+                        &coli,
+                        &mut self.conditions[k],
+                        false,
+                    );
                     if replaced {
                         self.conditions.push(new_expr);
                     }
@@ -720,13 +786,22 @@ impl PropOuterJoinConstSolver<'_> {
                 // condition has been used to retrieve equality relation or contains column beyond children schema.
                 continue;
             }
-            let cond = &conds[k];
-            if !expr_from_schema(cond, schema) {
+            let mut cond = Arc::clone(&conds[k]);
+            if !expr_from_schema(&cond, schema) {
                 visited[k + offset] = true;
                 continue;
             }
             let (replaced, _, new_expr) =
-                try_to_replace_cond(self.base.bctx(), outer_col, inner_col, cond, true);
+                try_to_replace_cond(self.base.bctx(), outer_col, inner_col, &mut cond, true);
+            // Go's tryToReplaceCond may change the condition in place (#746); `conds` shares
+            // the nodes of the solver's list in Go.
+            if !Arc::ptr_eq(&cond, &conds[k]) {
+                if filter_conds {
+                    self.filter_conds[k] = cond;
+                } else {
+                    self.join_conds[k] = cond;
+                }
+            }
             if replaced {
                 self.join_conds.push(new_expr);
             }
@@ -895,4 +970,224 @@ pub fn prop_const_over_outer_join(
         null_sensitive,
     };
     solver.solve(join_conds, filter_conds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtin_cast::build_cast_function;
+    use tidb_parser::types::FieldType;
+    use tidb_sessionctx::exprstatic as es;
+
+    /// An INT column (binary collation, as constant propagation compares collations).
+    fn int_col(unique_id: i64, not_null: bool) -> Arc<Column> {
+        let mut tp = new_field_type(mysql::TypeLong);
+        tp.set_charset("binary");
+        tp.set_collate("binary");
+        if not_null {
+            tp.add_flag(mysql::NotNullFlag);
+        }
+        Arc::new(Column {
+            unique_id,
+            ret_type: Arc::new(tp),
+            ..Default::default()
+        })
+    }
+
+    fn col_expr(c: &Arc<Column>) -> ExprRef {
+        Expr::Column((**c).clone()).into_ref()
+    }
+
+    /// `eq(cast(<col> AS DOUBLE), 0)`; the CAST keeps NOT NULL from the NOT NULL column.
+    fn eq_cast_zero(ctx: &dyn BuildContext, c: &Arc<Column>) -> ExprRef {
+        let mut tp = new_field_type(mysql::TypeDouble);
+        tp.set_charset("binary");
+        tp.set_collate("binary");
+        tp.add_flag(mysql::NotNullFlag);
+        let cast = build_cast_function(ctx, col_expr(c), tp).unwrap();
+        let zero = Expr::Constant(Constant::new(
+            new_int_datum(0),
+            new_field_type(mysql::TypeLonglong),
+        ))
+        .into_ref();
+        new_function_internal(
+            ctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![cast, zero],
+        )
+        .unwrap()
+    }
+
+    /// The return type of the CAST under `eq(cast(..), 0)`.
+    fn cast_type(cond: &ExprRef) -> FieldType {
+        let eq = cond.as_scalar_function().unwrap();
+        let cast = eq.get_args()[0].as_scalar_function().unwrap();
+        assert_eq!(cast.func_name.l, ast::Cast);
+        cast.ret_type().clone()
+    }
+
+    fn cast_arg_id(cond: &ExprRef) -> i64 {
+        let eq = cond.as_scalar_function().unwrap();
+        let cast = eq.get_args()[0].as_scalar_function().unwrap();
+        cast.get_args()[0].as_column().unwrap().unique_id
+    }
+
+    /// Go's `tryToReplaceCond` rebuilds `cast(a)` as `cast(c)` with the original CAST's own
+    /// type pointer, and `BuildCastFunctionWithCheck` clears NOT NULL on it because `c` is
+    /// nullable: the new CAST and the original one both lose NOT NULL (#746).
+    #[test]
+    fn replacing_with_a_nullable_column_clears_not_null_on_the_original_cast() {
+        let ctx = es::new_expr_context(vec![]);
+        let (a, c) = (int_col(1, true), int_col(2, false));
+        let mut cond = eq_cast_zero(&*ctx, &a);
+        let before = Arc::clone(&cond);
+        assert!(mysql::has_not_null_flag(cast_type(&cond).get_flag()));
+
+        let (replaced, non_det, new_expr) = try_to_replace_cond(&*ctx, &a, &c, &mut cond, false);
+        assert!(replaced && !non_det);
+        // The new CAST: over `c`, without NOT NULL.
+        assert_eq!(cast_arg_id(&new_expr), 2);
+        assert!(!mysql::has_not_null_flag(cast_type(&new_expr).get_flag()));
+        // The original CAST: still over `a`, and without NOT NULL now, as in Go.
+        assert_eq!(cast_arg_id(&cond), 1);
+        assert!(!mysql::has_not_null_flag(cast_type(&cond).get_flag()));
+        // Only the flag changed on the original.
+        let mut want = cast_type(&before);
+        want.del_flag(mysql::NotNullFlag);
+        assert!(cast_type(&cond).equal(&want));
+        // The node held before the call is not changed (the caller gets a changed copy).
+        assert!(mysql::has_not_null_flag(cast_type(&before).get_flag()));
+    }
+
+    /// A NOT NULL target column keeps NOT NULL on both CASTs, and the caller's condition is
+    /// left as it was.
+    #[test]
+    fn replacing_with_a_not_null_column_keeps_not_null() {
+        let ctx = es::new_expr_context(vec![]);
+        let (a, b) = (int_col(1, true), int_col(3, true));
+        let mut cond = eq_cast_zero(&*ctx, &a);
+        let before = Arc::clone(&cond);
+
+        let (replaced, _, new_expr) = try_to_replace_cond(&*ctx, &a, &b, &mut cond, false);
+        assert!(replaced);
+        assert_eq!(cast_arg_id(&new_expr), 3);
+        assert!(mysql::has_not_null_flag(cast_type(&new_expr).get_flag()));
+        assert!(Arc::ptr_eq(&cond, &before));
+        assert!(mysql::has_not_null_flag(cast_type(&cond).get_flag()));
+    }
+
+    /// Through `PropagateConstant`: `a = c AND cast(a) = 0` derives `cast(c) = 0`, and the
+    /// original condition kept in the result loses NOT NULL on its CAST, as in Go.
+    #[test]
+    fn propagate_constant_keeps_the_cleared_original_cast() {
+        let ctx = es::new_expr_context(vec![]);
+        let (a, c) = (int_col(1, true), int_col(2, false));
+        let a_eq_c = new_function_internal(
+            &*ctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![col_expr(&a), col_expr(&c)],
+        )
+        .unwrap();
+        let conds = vec![a_eq_c, eq_cast_zero(&*ctx, &a)];
+        let ectx: ExprContextRef = ctx;
+        let out = propagate_constant(&ectx, &conds);
+        let casts: Vec<(i64, bool)> = out
+            .iter()
+            .filter(|e| {
+                e.as_scalar_function()
+                    .is_some_and(|f| f.get_args()[0].as_scalar_function().is_some())
+            })
+            .map(|e| {
+                (
+                    cast_arg_id(e),
+                    mysql::has_not_null_flag(cast_type(e).get_flag()),
+                )
+            })
+            .collect();
+        assert_eq!(casts, vec![(1, false), (2, false)]);
+    }
+
+    /// `eq(cast(a), rand())`: the CAST under argument 0 is rebuilt over `c` (Go clears NOT
+    /// NULL on the shared type there), then argument 1 is non-deterministic and the
+    /// replacement is dropped. The caller's condition still carries the in-place change.
+    #[test]
+    fn non_deterministic_return_keeps_the_cleared_original_cast() {
+        let ctx = es::new_expr_context(vec![]);
+        let (a, c) = (int_col(1, true), int_col(2, false));
+        let mut tp = new_field_type(mysql::TypeDouble);
+        tp.set_charset("binary");
+        tp.set_collate("binary");
+        tp.add_flag(mysql::NotNullFlag);
+        let cast = build_cast_function(&*ctx, col_expr(&a), tp).unwrap();
+        let rand =
+            new_function_internal(&*ctx, ast::Rand, new_field_type(mysql::TypeDouble), vec![])
+                .unwrap();
+        let mut cond = new_function_internal(
+            &*ctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![cast, rand],
+        )
+        .unwrap();
+        assert!(mysql::has_not_null_flag(cast_type(&cond).get_flag()));
+
+        let (replaced, non_det, ret) = try_to_replace_cond(&*ctx, &a, &c, &mut cond, false);
+        assert!(!replaced && non_det);
+        // The returned expression is the caller's (changed) condition, not a new one.
+        assert!(Arc::ptr_eq(&ret, &cond));
+        assert_eq!(cast_arg_id(&cond), 1);
+        assert!(!mysql::has_not_null_flag(cast_type(&cond).get_flag()));
+    }
+
+    /// Through `PropConstOverOuterJoin` (`deriveConds`, both arms): with `a = c` (outer `a`
+    /// NOT NULL, inner `c` nullable) and `cast(a) = 0` in the join conditions and in the
+    /// filter conditions, each kept original loses NOT NULL on its CAST, in its own list,
+    /// and the derived `cast(c) = 0` conditions are appended to the join conditions.
+    #[test]
+    fn outer_join_derive_conds_keeps_the_cleared_original_casts() {
+        let ctx = es::new_expr_context(vec![]);
+        let (a, c) = (int_col(1, true), int_col(2, false));
+        let outer = new_schema(vec![Arc::clone(&a)]);
+        let inner = new_schema(vec![Arc::clone(&c)]);
+        let a_eq_c = new_function_internal(
+            &*ctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![col_expr(&a), col_expr(&c)],
+        )
+        .unwrap();
+        let join_conds = vec![Arc::clone(&a_eq_c), eq_cast_zero(&*ctx, &a)];
+        let filter_conds = vec![eq_cast_zero(&*ctx, &a)];
+        let ectx: ExprContextRef = ctx;
+        let (jc, fc) =
+            prop_const_over_outer_join(&ectx, &join_conds, &filter_conds, &outer, &inner, false);
+
+        // The `cast(..) = 0` conditions (the solver also adds `not(isnull(c))`).
+        let casts = |list: &[ExprRef]| -> Vec<(i64, bool)> {
+            list.iter()
+                .filter(|e| {
+                    e.as_scalar_function().is_some_and(|f| {
+                        f.get_args()[0]
+                            .as_scalar_function()
+                            .is_some_and(|g| g.func_name.l == ast::Cast)
+                    })
+                })
+                .map(|e| {
+                    (
+                        cast_arg_id(e),
+                        mysql::has_not_null_flag(cast_type(e).get_flag()),
+                    )
+                })
+                .collect()
+        };
+        // The join equality stays first; the join conditions keep the original `cast(a) = 0`
+        // (cleared) and get `cast(c) = 0` derived from the join and from the filter condition.
+        assert!(Arc::ptr_eq(&jc[0], &a_eq_c));
+        assert_eq!(casts(&jc), vec![(1, false), (2, false), (2, false)]);
+        // The filter conditions keep only their original, cleared too.
+        assert_eq!(fc.len(), 1);
+        assert_eq!(casts(&fc), vec![(1, false)]);
+    }
 }
