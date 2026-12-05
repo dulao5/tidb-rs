@@ -7,9 +7,10 @@
 //! ranger only reads function names, types and collations, and evaluates constants), runs the
 //! ported ranger and compares every result with Go's.
 //!
-//! Boundaries (spec D10.4 §5): rebuilding an `in(...)` condition (`points2EqOrInCond`) and
-//! evaluating `tidb_shard()` (`AddGcColumn4*`) need D08.9; such a result is
-//! `blocked-by:D08.9` in tidb-rs and is counted (pinned in `EXPECTED_BLOCKED`).
+//! Boundaries (spec D10.4 §5): evaluating `tidb_shard()` (`AddGcColumn4*`) needs D08.9; such
+//! a result is `blocked-by:D08.9` in tidb-rs and is counted (pinned in `EXPECTED_BLOCKED`).
+//! Rebuilding an `in(...)` condition (`points2EqOrInCond`) compares against Go since the IN
+//! function class (D08.9) is ported.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -53,18 +54,12 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 };
 
 /// The results that stop at a boundary, per `op.result:block`, in the committed vectors (the
-/// same on both targets; constitution §7.3). All are D08.9: 25 `index` records whose
-/// conditions merge into an `in(...)` that `points2EqOrInCond` rebuilds (each of the four
-/// results of the record stops there), and 21 shard indexes whose `AddGcColumn4*` evaluates
-/// `tidb_shard()`. A boundary that starts answering, or a new one, fails here: update the pin
-/// in the same PR.
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("index.eqin:D08.9", 25),
-    ("index.idx:D08.9", 25),
-    ("index.part:D08.9", 25),
-    ("index.simple:D08.9", 25),
-    ("shard.add:D08.9", 21),
-];
+/// same on both targets; constitution §7.3). All are D08.9: 21 shard indexes whose
+/// `AddGcColumn4*` evaluates `tidb_shard()`. (The 25 `index` records whose conditions merge
+/// into an `in(...)` that `points2EqOrInCond` rebuilds compare against Go since the IN
+/// function class is ported.) A boundary that starts answering, or a new one, fails here:
+/// update the pin in the same PR.
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[("shard.add:D08.9", 21)];
 
 fn vectors() -> String {
     format!(

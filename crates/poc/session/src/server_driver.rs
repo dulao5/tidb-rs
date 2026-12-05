@@ -6713,7 +6713,10 @@ mod tests {
             if mode == NewStackMode::Strict {
                 for (sql, expect_blocked_by) in [
                     ("SELECT SLEEP(0)", false),
-                    ("SELECT 'a' LIKE 'a' ESCAPE '!'", true),
+                    // LIKE is ported (the string functions, D08.6); the operator REGEXP is a
+                    // string function whose class is not ported yet, and operators pass the
+                    // router's precheck.
+                    ("SELECT 'a' REGEXP 'a'", true),
                 ] {
                     let _ = parity_query(&mut cc, &mut client, "SELECT 1/0")
                         .await

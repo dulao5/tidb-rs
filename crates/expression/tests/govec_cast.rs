@@ -766,6 +766,80 @@ fn is_minus_int_ruling_diff(rec: &Value, got: &Value) -> bool {
     })
 }
 
+/// Records on which ruling R54 (#766, maintainer ruling, owner approval pending) changes the
+/// result: one "likeinclone" record, `'ß' LIKE '_'` under `utf8mb4_0900_bin`. Go v8.5.8's
+/// `cloneFrom` turns `derivedBinCollator` into `binCollator`, so its clone matches `_` byte by
+/// byte and returns 0 where the original returns 1; tidb-rs's clone keeps the collator and
+/// returns 1 (MySQL's and TiKV's answer). Pinned once the committed file holds
+/// "likeinclone" records.
+const EXPECTED_LIKE_CLONE_RULED: usize = 1;
+
+/// Whether `got` differs from Go's `out` only as ruling R54 says: a "likeinclone" record whose
+/// built tree (the same in both) is `builtinLikeSig` under `utf8mb4_0900_bin`, where the steps
+/// on the original are equal and each step on the clone that differs has the same error and
+/// warnings, and a row differs only where tidb-rs returns the original's 1 and Go returns 0.
+fn is_like_clone_ruling_diff(rec: &Value, got: &Value) -> bool {
+    let out = &rec["out"];
+    if rec["src"] != "likeinclone" || out["res"] != got["res"] {
+        return false;
+    }
+    let f = &out["res"]["f"];
+    if f[2] != "builtinLikeSig" || f[7] != "utf8mb4_0900_bin" {
+        return false;
+    }
+    let (Some(steps), Some(go), Some(rs)) = (
+        rec["args"][7].as_array(),
+        out["steps"].as_array(),
+        got["steps"].as_array(),
+    ) else {
+        return false;
+    };
+    if steps.len() != go.len() || go.len() != rs.len() {
+        return false;
+    }
+    let mut differs = false;
+    for ((s, g), r) in steps.iter().zip(go).zip(rs) {
+        if g == r {
+            continue;
+        }
+        let on_clone = s.as_i64().is_some_and(|s| s & 1 != 0);
+        if !on_clone || g["err"] != r["err"] || g["warns"] != r["warns"] {
+            return false;
+        }
+        let (Some(gv), Some(rv)) = (g["v"].as_array(), r["v"].as_array()) else {
+            return false;
+        };
+        if gv.len() != rv.len() {
+            return false;
+        }
+        for (a, b) in gv.iter().zip(rv) {
+            let one = |v: &Value| v == &json!(1) || v == &json!("1");
+            let zero = |v: &Value| v == &json!(0) || v == &json!("0");
+            if a != b && !(zero(a) && one(b)) {
+                return false;
+            }
+        }
+        differs = true;
+    }
+    differs
+}
+
+/// The boundary of IN over JSON and VECTOR(FLOAT32) (spec D08.9 §4 item 4): Go builds
+/// `builtinInJSONSig` / `builtinInVectorFloat32Sig`, tidb-rs returns `blocked-by:D08.9` at
+/// build time. Pinned per op for the committed file ("inbuild" records and their
+/// "likeinclone" clones, op "mathclone"); a boundary that starts answering, or a new one,
+/// fails here: update the pin in the same PR.
+const EXPECTED_IN_BOUNDARY: &[(&str, usize)] = &[("inbuild", 281), ("mathclone", 50)];
+
+/// Whether `got` is the IN over JSON / VECTOR boundary where Go built the signature.
+fn is_in_json_vector_boundary(rec: &Value, got: &Value) -> bool {
+    let sig = &rec["out"]["res"]["f"][2];
+    (sig == "builtinInJSONSig" || sig == "builtinInVectorFloat32Sig")
+        && got["res"]["err"]
+            .as_str()
+            .is_some_and(|e| e.contains("blocked-by:D08.9"))
+}
+
 fn replay(path: &str) {
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
@@ -783,11 +857,15 @@ fn replay(path: &str) {
     let mut in_place = 0;
     let mut in_place_type = 0;
     let mut minus_int_ruled = 0;
+    let mut in_boundary: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut like_clone_ruled = 0;
+    let mut like_clone_records = 0;
     let lenient = std::env::var("GOVEC_CPROP_STRICT").is_err();
     for line in lines {
         n += 1;
         let mut rec: Value = serde_json::from_str(line).unwrap();
         let is_cprop = rec["op"] == "cprop" || rec["op"] == "util";
+        like_clone_records += usize::from(rec["src"] == "likeinclone");
         cprop += usize::from(is_cprop);
         // "evnull" records are marked the same way (Go's PropagateType on a DECIMAL constant
         // of the input) but compared exactly: their results do not depend on the change.
@@ -807,6 +885,15 @@ fn replay(path: &str) {
         }
         if is_minus_int_ruling_diff(&rec, &got) {
             minus_int_ruled += 1;
+            continue;
+        }
+        if is_in_json_vector_boundary(&rec, &got) {
+            let op = rec["op"].as_str().unwrap().to_owned();
+            *in_boundary.entry(op).or_insert(0usize) += 1;
+            continue;
+        }
+        if is_like_clone_ruling_diff(&rec, &got) {
+            like_clone_ruled += 1;
             continue;
         }
         if lenient && is_cprop && marked && !got.to_string().contains(r#""panic":true"#) {
@@ -868,7 +955,21 @@ fn replay(path: &str) {
             "{path}: records ruled by R37 (signed 0 - MinInt64 is an overflow error)"
         );
     }
-    eprintln!("{path}: {minus_int_ruled} records ruled (R37)");
+    if path == vectors() {
+        let got: Vec<(&str, usize)> = in_boundary.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        assert_eq!(
+            got, EXPECTED_IN_BOUNDARY,
+            "{path}: IN over JSON / VECTOR boundary records per op (pin EXPECTED_IN_BOUNDARY)"
+        );
+    }
+    eprintln!("{path}: IN over JSON / VECTOR boundary {in_boundary:?}");
+    if path == vectors() && like_clone_records > 0 {
+        assert_eq!(
+            like_clone_ruled, EXPECTED_LIKE_CLONE_RULED,
+            "{path}: records ruled by R54 (a LIKE clone keeps the collator)"
+        );
+    }
+    eprintln!("{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54)");
 }
 
 #[test]

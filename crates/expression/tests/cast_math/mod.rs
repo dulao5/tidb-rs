@@ -23,6 +23,10 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         "mathbuild" => super::cast_arith::exec("arbuild", p),
         // D08.5 batch 5 (CONV, CRC32, `govec/domains/cast_d085e.go`): batch 1's "arbuild".
         "convbuild" => super::cast_arith::exec("arbuild", p),
+        // LIKE (the string functions, D08.6) and IN (the miscellaneous functions, D08.9),
+        // `govec/domains/cast_likein.go`: batch 1's "arbuild" under their own op names; their
+        // clones are "mathclone" records.
+        "likebuild" | "inbuild" => super::cast_arith::exec("arbuild", p),
         "mathclone" => Some(clone(p)),
         "gomath" => Some(go_math(p)),
         _ => None,

@@ -28,8 +28,8 @@
 ruling	sigs	justification	note
 R1	-	none	session variable scope (SET tidb_redact_log)
 R2	-	none	system variable parsing (tidb_opt_fix_control)
-R3	EQString,NEString,LTString,LEString,GTString,GEString,NullEQString	tikv-oracle	utf8mb4_0900_ai_ci string comparisons, U+2CEA1 included, against the vendored TiKV fork; TiKV v8.5.8 panics on U+2CEA1 (#524) and the fork's fix, upstream TiKV's own (third_party/tikv/PROVENANCE.md; listed in the oracle's FORK_DIVERGENCES), also fixes the PoC's own collator comparisons, but a cluster's TiKV still panics when such a comparison is pushed down, as under Go TiDB
-R3	InString,LikeSig,Strcmp,FieldString	unported	the same collator in IN, LIKE, STRCMP, FIELD (families not ported yet)
+R3	EQString,NEString,LTString,LEString,GTString,GEString,NullEQString,InString,LikeSig	tikv-oracle	utf8mb4_0900_ai_ci string comparisons (IN and LIKE included), U+2CEA1 included, against the vendored TiKV fork; TiKV v8.5.8 panics on U+2CEA1 (#524) and the fork's fix, upstream TiKV's own (third_party/tikv/PROVENANCE.md; listed in the oracle's FORK_DIVERGENCES), also fixes the PoC's own collator comparisons, but a cluster's TiKV still panics when such a comparison is pushed down, as under Go TiDB
+R3	Strcmp,FieldString	unported	the same collator in STRCMP, FIELD (families not ported yet)
 R4	-	none	KILL signal handling
 R5	-	none	URL redaction in variable output
 R6	-	none	log tool
@@ -77,4 +77,6 @@ R49	-	none	prepared statement binary row encoding over per-EXECUTE column metada
 R50	-	none	parser SelectStmtFromTable trailing Unicode whitespace trimming on unaliased SelectField column header text (#682); changes no expression evaluation or TiKV pushdown
 R51	-	none	hash join v1 over the memory quota without spill returns 8175 (#738, VS-Join plan decision 2); executor memory behaviour only, no expression evaluation or TiKV pushdown
 R52	-	none	logical rule DeriveTopNFromWindow on a window without a frame (#731): a plan-shape choice in the optimizer; changes no expression evaluation or TiKV pushdown
+R53	-	none	IndexLookUpJoin treats an outer row rejected by the outer filter as unmatched (#770); executor join matching only, no expression evaluation or TiKV pushdown
+R54	LikeSig	tikv-oracle	a cloned LIKE keeps its collator (#766; Go's derivedBinCollator clones to binCollator); TiKV builds its own collator from the pushed collation, as tidb-rs keeps it; the oracle covers LikeSig and finds no mismatch on it
 R55	-	none	merge join over the memory quota without spill returns 8175 (VSJ-11, extends R51); executor memory behaviour only, no expression evaluation or TiKV pushdown

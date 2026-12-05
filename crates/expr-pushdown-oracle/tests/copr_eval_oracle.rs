@@ -138,6 +138,11 @@ const KNOWN_MISMATCHES: &[(&str, &str, &str)] = &[
     ("Exp", "value", "#491"),
     ("GEJson", "value", "#496"),
     ("GTJson", "value", "#496"),
+    ("InDecimal", "warning", "#493"),
+    ("InDuration", "warning", "#493"),
+    ("InInt", "warning", "#493"),
+    ("InReal", "warning", "#493"),
+    ("InTime", "warning", "#493"),
     ("IntDivideDecimal", "warning", "#493"),
     ("IntDivideInt", "warning", "#493"),
     ("LEJson", "value", "#496"),
@@ -195,7 +200,9 @@ const FORK_DIVERGENCES: &[(&str, &str, &str)] = &[
     ("#524", "GEString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
     ("#524", "GTString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
     ("#524", "LEString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
+    ("#524", "InString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
     ("#524", "LTString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
+    ("#524", "LikeSig", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
     ("#524", "NEString", "U+2CEA1 in a utf8mb4_0900_ai_ci column"),
     (
         "#524",
@@ -261,16 +268,9 @@ const NOT_COVERED: &[(&str, &str)] = &[
     ("IfNullReal", CONTROL_UNPORTED),
     ("IfNullString", CONTROL_UNPORTED),
     ("IfNullTime", CONTROL_UNPORTED),
-    ("InDecimal", CONTROL_UNPORTED),
-    ("InDuration", CONTROL_UNPORTED),
-    ("InInt", CONTROL_UNPORTED),
-    ("InJson", CONTROL_UNPORTED),
-    ("InReal", CONTROL_UNPORTED),
-    ("InString", CONTROL_UNPORTED),
-    ("InTime", CONTROL_UNPORTED),
     (
-        "LikeSig",
-        "tidb-rs cannot build LIKE yet (string functions, D08.6)",
+        "InJson",
+        "tidb-rs builds IN over JSON as a boundary error (the IN function class, D08.9)",
     ),
     ("DecimalIsFalseWithNull", IS_FALSE_WITH_NULL),
     ("IntIsFalseWithNull", IS_FALSE_WITH_NULL),
@@ -294,7 +294,7 @@ const NOT_COVERED: &[(&str, &str)] = &[
 ];
 
 const CONTROL_UNPORTED: &str =
-    "tidb-rs cannot build IF / IFNULL / CASE / IN yet (control functions, D08.9)";
+    "tidb-rs cannot build IF / IFNULL / CASE yet (control functions, D08.9)";
 const IS_FALSE_WITH_NULL: &str = "Go v8.5.8 never builds IS FALSE that keeps NULL (pkg/expression/builtin.go \
      registers IS FALSE with keepNull false; only IS TRUE gets keepNull in expression.go), so no SQL reaches it";
 const INT_TO_DEC: &str = "Go v8.5.8 never selects it: getEvalTp4FloorAndCeil (pkg/expression/builtin_math.go) \
@@ -916,8 +916,111 @@ fn cases(types: &[ArgType]) -> Vec<Case> {
             });
         }
     }
-    // CONV with constant bases.
     let int_ft = num_ft(mysql::TypeLonglong, 20, 0, false);
+    // LIKE (value, pattern, escape): the planner always passes the escape as an integer
+    // constant (`\\` by default). Value and pattern are columns of the same string type (every
+    // collation), or a string column with a pattern column of another type.
+    for t in [
+        "varchar utf8mb4_bin",
+        "varchar utf8mb4_general_ci",
+        "varchar utf8mb4_unicode_ci",
+        "varchar utf8mb4_0900_ai_ci",
+        "varbinary",
+        "bigint",
+        "double",
+        "datetime(6)",
+    ] {
+        for esc in [i64::from(b'\\'), i64::from(b'a')] {
+            v.push(Case {
+                label: format!("like({t}, {t}, {esc})"),
+                func: ast::Like,
+                args: vec![
+                    Arg::Col(idx(t)),
+                    Arg::Col(idx(t)),
+                    Arg::Const(dm::new_int_datum(esc), int_ft.clone()),
+                ],
+                cast_to: None,
+            });
+        }
+    }
+    // IN with several arguments: three columns of one type, and a column with constants (the
+    // constants go into the hash set of the local signature, TiKV builds its own) and a NULL.
+    for a in PAIR_TYPES {
+        v.push(Case {
+            label: format!("in({a}, {a}, {a})"),
+            func: ast::In,
+            args: vec![Arg::Col(idx(a)), Arg::Col(idx(a)), Arg::Col(idx(a))],
+            cast_to: None,
+        });
+    }
+    for (t, consts) in [
+        (
+            "bigint",
+            vec![
+                dm::new_int_datum(0),
+                dm::new_int_datum(-1),
+                dm::new_int_datum(1),
+            ],
+        ),
+        (
+            "bigint unsigned",
+            vec![
+                dm::new_int_datum(0),
+                dm::new_int_datum(-1),
+                dm::new_int_datum(1),
+            ],
+        ),
+        (
+            "double",
+            vec![
+                dm::new_int_datum(0),
+                dm::new_int_datum(1),
+                dm::new_int_datum(-1),
+            ],
+        ),
+    ] {
+        let mut args = vec![Arg::Col(idx(t))];
+        for d in consts {
+            args.push(Arg::Const(d, int_ft.clone()));
+        }
+        args.push(Arg::Const(
+            Datum::default(),
+            num_ft(mysql::TypeNull, 0, 0, false),
+        ));
+        v.push(Case {
+            label: format!("in({t}, 0, -1, 1, NULL)"),
+            func: ast::In,
+            args,
+            cast_to: None,
+        });
+    }
+    // IN with -1 and 18446744073709551615, the same int64 bits with different signedness
+    // (#765): Go v8.5.8 prunes the later constant as a duplicate, and TiKV keys its constant
+    // set by the bits too (impl_compare_in.rs, the first constant wins), so the local
+    // signature and TiKV's in_int must agree on these lists in both orders. The owner kept
+    // Go's behaviour (go-bug-kept).
+    let uint_ft = num_ft(mysql::TypeLonglong, 20, 0, true);
+    for t in ["bigint", "bigint unsigned"] {
+        let minus_one = Arg::Const(dm::new_int_datum(-1), int_ft.clone());
+        let max_uint = Arg::Const(dm::new_uint_datum(u64::MAX), uint_ft.clone());
+        for (label, list) in [
+            (
+                "18446744073709551615, -1",
+                [max_uint.clone(), minus_one.clone()],
+            ),
+            ("-1, 18446744073709551615", [minus_one, max_uint]),
+        ] {
+            let mut args = vec![Arg::Col(idx(t))];
+            args.extend(list);
+            v.push(Case {
+                label: format!("in({t}, {label})"),
+                func: ast::In,
+                args,
+                cast_to: None,
+            });
+        }
+    }
+    // CONV with constant bases.
     for t in ["varchar utf8mb4_bin", "bigint", "bigint unsigned", "double"] {
         for (from, to) in [(10, 2), (16, 10), (10, -10), (36, 10)] {
             v.push(Case {

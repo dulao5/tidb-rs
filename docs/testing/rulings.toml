@@ -774,6 +774,34 @@ approver = "zhigang-du"
 approved = "2026-12-03"
 reopen = "Upstream checks Frame for nil in windowIsTopN (divergence disappears), or owner overrides this Article 9.3 ruling."
 
+# ---- Constitution Art. 9.3 go-bug-fixed: index lookup join joins outer rows rejected by the outer filter (#770) ----
+
+[[ruling]]
+id = "R53"
+name = "index-lookup-join-rejected-outer-row-unmatched"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/executor/src/join/index_join_tests.rs::outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys"
+source = "Constitution Article 9.3 (go-bug-fixed); #770; specs/D12.7-index-join-exec/spec.md §5.1 and §6 item 14"
+evidence = "Reproduced on Go TiDB v8.5.8: tj1(id pk,a,b,c) rows (1,1,0,1),(2,1,0,10),(3,1,5,2),(4,1,5,20); ti1(id pk,a,b,v, key ab(a,b)) rows (1,1,3,100),(2,1,7,200),(3,2,9,300); SELECT /*+ INL_JOIN(ti1) */ * FROM tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5 joins tj1 rows 1 and 3 (rejected by the outer filter tj1.c > 5) with the fetched ti1 rows instead of NULL-padding them. indexJoinPathBuild accepts zero equal join keys here (pkg/planner/core/index_join_path.go:268-286). A rejected row gets no lookup key (constructDatumLookupKey, pkg/executor/join/index_lookup_join.go:645-647), so its encoded key is a NULL with empty bytes; with zero join keys every inner row's encoded key is empty too, lookUpMatchedInners (:366-376) finds all of them and Next (:276-332) never reads outerMatch. The correct result (tj1 1 and 3 NULL-padded, tj1 2 joins ti1 1 and 2, tj1 4 joins ti1 2) is what Go's IndexNestedLoopHashJoin (buildHashTableForOuterResult skips rejected rows, index_lookup_hash_join.go:644-646) and HashJoin return. tidb-rs's IndexLookUpJoin gives a rejected outer row no matched inner rows, so the joiner's on_miss_match NULL-pads it (left outer) or treats it as unmatched (inner, semi, anti semi); with join keys nothing changes."
+rationale = "Constitution Article 9.3: a reproducible Go v8.5.8 wrong-rows bug where another Go path (IndexNestedLoopHashJoin, HashJoin) returns the correct rows; copying Go would join outer rows that fail the ON condition."
+approver = "pending-owner"
+reopen = "Upstream makes IndexLookUpJoin skip outer rows rejected by the outer filter (divergence disappears), or owner overrides this Article 9.3 ruling; add layer/unit/stmt once a test layer runs index joins without join keys."
+
+[[ruling]]
+id = "R54"
+name = "like-clone-keeps-the-collator"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::like_clone_keeps_the_collator_of_the_original"
+source = "Constitution Article 9.3 (maintainer ruling on #766); #766; specs/D08.6-string-funcs/spec.md §4 item 2"
+evidence = "In Go TiDB v8.5.8, baseBuiltinFunc.cloneFrom (pkg/expression/builtin.go:421, b.ctor = from.ctor.Clone() at :430) clones the collator of a signature. derivedBinCollator (pkg/util/collate/bin.go:52) embeds binCollator and overrides only Pattern() (:57), so its Clone() is binCollator.Clone() (:48), which returns a binCollator: a cloned builtinLikeSig matches _ and % byte by byte. Under utf8mb4_0900_bin, 'ß' LIKE '_' and 'é' LIKE '_' return 1 on the original and 0 on the clone (govec likeinclone record; live, SELECT c LIKE '_' returns 0 for those rows on Go while the predicate pushed down to TiKV returns them, and MySQL returns 1). With the new collations disabled, GetCollator returns derivedBinCollator for every collation, so LIKE under every collation is affected in that mode. tidb-rs keeps the same collator after a clone in both modes; no code change. The directed test covers utf8mb4_0900_bin with the new collations and utf8mb4_general_ci with them disabled, on the original and on the clone, with both drivers."
+rationale = "Constitution Article 9.3: a reproducible wrong result in Go v8.5.8 (the rows depend on whether TiDB evaluates a cloned signature or TiKV evaluates the pushed-down predicate) where TiKV and MySQL give the correct result; copying Go would return wrong rows. Ruling by the maintainer on #766; the owner's approval is pending."
+approver = "pending-owner"
+reopen = "Upstream gives derivedBinCollator its own Clone() (divergence disappears: remove this ruling), or the owner overrides this Article 9.3 ruling."
+
 [[ruling]]
 id = "R55"
 name = "merge-join-inner-group-over-quota-without-spill"

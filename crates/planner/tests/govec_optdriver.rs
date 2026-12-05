@@ -91,8 +91,8 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D02.2", 2),
     // Time functions not ported yet (DATE_ADD / DATE_SUB for window RANGE INTERVAL bounds).
     ("D08.7", 2),
-    // Built-in function families not ported yet (IN, ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
-    ("D08.9", 63),
+    // Built-in function families not ported yet (ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
+    ("D08.9", 8),
     // Virtual generated columns.
     ("D09.1", 2),
     // Partitioned tables (2 of them: Go's mock context panics in the partition pruning).
@@ -105,6 +105,20 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.5", 4),
     // Subqueries.
     ("D09.6", 2),
+];
+
+/// `optimize` records whose plan differs from Go's only by a documented deviation, by SQL.
+///
+/// - Predicate simplification compares the columns of `a != c` and `a IN (...)` by unique id
+///   where Go compares the `*Column` pointers (D09.14 spec §4 item 2). In this statement the
+///   two references to `b` reach the rule as different pointers in Go (an earlier rewrite
+///   copied one of them), so Go keeps `b != 8`; tidb-rs sees one column and drops it as
+///   redundant (8 is not in the list). The rows are the same. The statement was blocked at
+///   `IN` before the IN function class (D08.9) was ported.
+///
+/// A listed statement whose plan matches Go's fails the test (remove the row).
+const KNOWN_PLAN_DIFFS: &[&str] = &[
+    "SELECT * FROM (SELECT a, b, c FROM ti) s WHERE a BETWEEN 2 AND 13 AND b IN (4, 2, 2) AND b != 8 LIMIT 9",
 ];
 
 fn vectors() -> String {
@@ -1200,6 +1214,7 @@ fn govec_optdriver() {
     let mut blocked: BTreeMap<String, usize> = BTreeMap::new();
     let (mut diffs, mut unparsed) = (Vec::new(), Vec::new());
     let mut records = 0usize;
+    let mut known = 0usize;
     for line in lines {
         let rec: Value = serde_json::from_str(line).unwrap();
         records += 1;
@@ -1277,6 +1292,17 @@ fn govec_optdriver() {
         };
         if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
+            if op == "optimize" && KNOWN_PLAN_DIFFS.contains(&args[1].as_str().unwrap_or_default())
+            {
+                diffs.push(format!(
+                    "{}: listed in KNOWN_PLAN_DIFFS but equal to Go",
+                    args[1]
+                ));
+            }
+        } else if op == "optimize"
+            && KNOWN_PLAN_DIFFS.contains(&args[1].as_str().unwrap_or_default())
+        {
+            known += 1;
         } else {
             diffs.push(format!(
                 "{op} {}: {}",
@@ -1293,7 +1319,7 @@ fn govec_optdriver() {
     collate::set_new_collation_enabled_for_test(true);
     assert_eq!(records as u64, header["records"].as_u64().unwrap());
     eprintln!(
-        "optdriver: {records} records, equal to Go {counts:?}, blocked {blocked:?}, {} not parsed, {} differences",
+        "optdriver: {records} records, equal to Go {counts:?}, {known} known plan differences, blocked {blocked:?}, {} not parsed, {} differences",
         unparsed.len(),
         diffs.len()
     );
@@ -1301,6 +1327,7 @@ fn govec_optdriver() {
         eprintln!("{d}");
     }
     assert!(diffs.is_empty(), "{} differences", diffs.len());
+    assert_eq!(known, KNOWN_PLAN_DIFFS.len(), "known plan differences");
     assert!(
         unparsed.is_empty(),
         "Go parses, Rust does not: {unparsed:?}"

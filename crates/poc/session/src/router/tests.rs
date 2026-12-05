@@ -4943,3 +4943,40 @@ fn vs2_09_in_txn_commit_rollback_bypass_step0_and_fallback_blocked_never_runs_po
         "Fallback in-txn prepared EXECUTE Blocked must keep active txn intact"
     );
 }
+
+/// A binary-protocol PREPARE of `IN (?, ?)`: the PoC lowering rejects `IN` (`ir.rs`, frozen),
+/// and the new stack prepares it now that the IN function class is ported, so the statement
+/// is the new stack's alone (`Owner::New`) and its EXECUTE runs there; no change to the PoC is
+/// needed for the prepared IN path.
+#[test]
+fn prepared_in_list_is_owned_by_the_new_stack() {
+    let mut p = poc();
+    p.values.current_db = Some("test".into());
+    let mut r = real(NewStackMode::Fallback, &p);
+
+    block_on(r.prepare(&mut p, 1, "SELECT c FROM sbtest1 WHERE id IN (?, ?)")).unwrap();
+    assert!(matches!(r.owner(1), Some(Owner::New { .. })));
+
+    let info = block_on(r.prepare(&mut p, 2, "SELECT ? IN (1, 2)")).unwrap();
+    assert!(matches!(r.owner(2), Some(Owner::New { .. })));
+    assert_eq!(info.columns[0].column_type, ColumnType::LongLong);
+    r.set_execute_raw_params(RawParams {
+        null_bitmap: vec![0],
+        param_types: vec![tidb_base::mysql::TypeLonglong, 0],
+        param_values: 2i64.to_le_bytes().to_vec(),
+        bound: vec![None],
+    });
+    let Ok(Response::Encoded(rs)) = block_on(r.execute(
+        &mut p,
+        2,
+        vec![Param {
+            ty: ColumnType::LongLong,
+            unsigned: false,
+            value: Value::Int(2),
+        }],
+    )) else {
+        panic!("expected new-stack encoded execute result");
+    };
+    // One binary-protocol row: header 0x00, the NULL bitmap, the BIGINT 1.
+    assert_eq!(rs.rows, vec![vec![0, 0, 1, 0, 0, 0, 0, 0, 0, 0]]);
+}
