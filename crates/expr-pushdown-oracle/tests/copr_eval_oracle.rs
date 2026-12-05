@@ -994,6 +994,31 @@ fn cases(types: &[ArgType]) -> Vec<Case> {
             cast_to: None,
         });
     }
+    // IN with -1 and 18446744073709551615, the same int64 bits with different signedness
+    // (#765): Go v8.5.8 prunes the later constant as a duplicate, and TiKV keys its constant
+    // set by the bits too (impl_compare_in.rs, the first constant wins), so the local
+    // signature and TiKV's in_int must agree on these lists in both orders.
+    let uint_ft = num_ft(mysql::TypeLonglong, 20, 0, true);
+    for t in ["bigint", "bigint unsigned"] {
+        let minus_one = Arg::Const(dm::new_int_datum(-1), int_ft.clone());
+        let max_uint = Arg::Const(dm::new_uint_datum(u64::MAX), uint_ft.clone());
+        for (label, list) in [
+            (
+                "18446744073709551615, -1",
+                [max_uint.clone(), minus_one.clone()],
+            ),
+            ("-1, 18446744073709551615", [minus_one, max_uint]),
+        ] {
+            let mut args = vec![Arg::Col(idx(t))];
+            args.extend(list);
+            v.push(Case {
+                label: format!("in({t}, {label})"),
+                func: ast::In,
+                args,
+                cast_to: None,
+            });
+        }
+    }
     // CONV with constant bases.
     for t in ["varchar utf8mb4_bin", "bigint", "bigint unsigned", "double"] {
         for (from, to) in [(10, 2), (16, 10), (10, -10), (36, 10)] {

@@ -773,3 +773,16 @@ rationale = "Constitution Article 9.3: a reproducible Go v8.5.8 planner panic wh
 approver = "zhigang-du"
 approved = "2026-12-03"
 reopen = "Upstream checks Frame for nil in windowIsTopN (divergence disappears), or owner overrides this Article 9.3 ruling."
+
+[[ruling]]
+id = "R54"
+name = "like-clone-keeps-the-collator"
+class = "divergence"
+plane = "rows"
+layer = "none"
+test = "crates/expression/tests/builtin_unit.rs::like_clone_keeps_the_collator_of_the_original"
+source = "Constitution Article 9.3 (maintainer ruling on #766); #766; specs/D08.6-string-funcs/spec.md §4 item 2"
+evidence = "In Go TiDB v8.5.8, baseBuiltinFunc.cloneFrom (pkg/expression/builtin.go:421, b.ctor = from.ctor.Clone() at :430) clones the collator of a signature. derivedBinCollator (pkg/util/collate/bin.go:52) embeds binCollator and overrides only Pattern() (:57), so its Clone() is binCollator.Clone() (:48), which returns a binCollator: a cloned builtinLikeSig matches _ and % byte by byte. Under utf8mb4_0900_bin, 'ß' LIKE '_' and 'é' LIKE '_' return 1 on the original and 0 on the clone (govec likeinclone record; live, SELECT c LIKE '_' returns 0 for those rows on Go while the predicate pushed down to TiKV returns them, and MySQL returns 1). With the new collations disabled, GetCollator returns derivedBinCollator for every collation, so LIKE under every collation is affected in that mode. tidb-rs keeps the same collator after a clone in both modes; no code change. The directed test covers utf8mb4_0900_bin with the new collations and utf8mb4_general_ci with them disabled, on the original and on the clone, with both drivers."
+rationale = "Constitution Article 9.3: a reproducible wrong result in Go v8.5.8 (the rows depend on whether TiDB evaluates a cloned signature or TiKV evaluates the pushed-down predicate) where TiKV and MySQL give the correct result; copying Go would return wrong rows. Ruling by the maintainer on #766; the owner's approval is pending."
+approver = "pending-owner"
+reopen = "Upstream gives derivedBinCollator its own Clone() (divergence disappears: remove this ruling), or the owner overrides this Article 9.3 ruling."

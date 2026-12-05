@@ -629,7 +629,7 @@ impl BuiltinFunc {
     /// The argument nodes are immutable and shared (M-EXPR), so cloning the list is the
     /// deep copy Go makes.
     // go: baseBuiltinFunc.Clone L2 (a signature's Clone is BuiltinFunc's; Go's base method only panics and is never reached)
-    // go: baseBuiltinFunc.cloneFrom L2 (args shared, M-EXPR; ctor.Clone() of the stateless collators is the same collator)
+    // go: baseBuiltinFunc.cloneFrom L2 (args shared, M-EXPR; the clone keeps the same collator: Go's ctor.Clone() does too except for derivedBinCollator, whose inherited Clone() returns a binCollator, ruling R54, #766)
     // go: baseBuiltinCastFunc.cloneFrom L2 (inUnion is SigExtra::Cast of the BuiltinFunc, copied)
     pub fn clone_from_base(&self) -> BuiltinFunc {
         let mut c = self.clone();

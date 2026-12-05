@@ -53,7 +53,8 @@ TiKV 对 LIKE 的实现与 Go 一致的部分由 `copr_eval_oracle` 比对（新
 ## 4. 已知差异
 
 1. **不缓存 pattern**（`builtin_like.go:56`、`:82-89`）：见 §2.1，调用方看不到区别。
-2. 没有其他与 Go 的差异。
+2. **克隆后的 LIKE 保留原来的 collator**（`builtin.go:430`，`baseBuiltinFunc.cloneFrom` 的 `b.ctor = from.ctor.Clone()`；`collate/bin.go:48-57`；#766，裁定 R54，`approver = "pending-owner"`，依据宪法第 9.3 条）：`derivedBinCollator` 嵌入 `binCollator`，只覆盖 `Pattern()`，`Clone()` 继承自 `binCollator`，返回 `new(binCollator)`。所以 Go 中克隆后的 LIKE 签名按字节匹配 `_` / `%`：`utf8mb4_0900_bin` 下 `'ß' LIKE '_'` 原表达式得 1、克隆得 0，同一个谓词由 TiDB 求值与下推到 TiKV 时行不同，MySQL 得 1。关闭新 collation 时 Go 的 `GetCollator` 对所有 collation 都返回 `derivedBinCollator`，这时所有 collation 下的 LIKE 都有同样的问题。tidb-rs 克隆时保留同一个 collator，两种模式下都与 MySQL、TiKV 相同；不改代码。定向测试：`crates/expression/tests/builtin_unit.rs` 的 `like_clone_keeps_the_collator_of_the_original`（`utf8mb4_0900_bin` 下的 `'ß'`、`'é'`，以及关闭新 collation 时 `utf8mb4_general_ci` 下的同样两个值，原表达式与克隆，两个驱动）。govec 中唯一受影响的 `likeinclone` 记录在 `govec_cast.rs` 的 `is_like_clone_ruling_diff` 中豁免，个数固定为 1。
+3. 没有其他与 Go 的差异。
 
 ## 5. 后续
 

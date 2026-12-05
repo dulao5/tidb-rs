@@ -62,7 +62,7 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 1. **共享的哈希表放在 `Arc` 里**（`builtin_other.go:247` 等 6 处 `Clone`）：Go 共享 map，Rust 共享 `Arc`，调用方看不到区别。
 2. **`buildHashMapForConstArgs` 合成一个函数体**（`builtin_other.go:204`、`:318`、`:414`、`:506`、`:609`、`:702`）：L2，求值与键的差别按类型分派，步骤与 Go 相同。
 3. **REAL 哈希表用 `HashSet<Float64Key>`**（`builtin_other.go:414-455`）：键语义来自 tidb-kv 的 `Float64Key`，与 Go 的 `map[float64]struct{}` 相同。
-4. **IN 对 JSON 与 VECTOR 是边界桩**（`builtin_other.go:155-160`）：`args[0]` 是 JSON 或 VECTOR(FLOAT32) 时构建返回 `blocked-by:D08.9`（`builtin_in_json_sig`、`builtin_in_vector_float32_sig`，tracker `stubs.tsv` 已登记）。JSON 函数是 D08.10，目标查询中没有这两种 IN。其他求值类型返回 Go 的错误文字 `<类型> is not supported for IN()`。
+4. **IN 对 JSON 与 VECTOR 是边界桩**（`builtin_other.go:155-160`）：`args[0]` 是 JSON 或 VECTOR(FLOAT32) 时构建返回 `blocked-by:D08.9`（`builtin_in_json_sig`、`builtin_in_vector_float32_sig`，tracker `stubs.tsv` 已登记）。JSON 函数是 D08.10，目标查询中没有这两种 IN。govec 中 Go 能构建、tidb-rs 返回边界的记录在 `govec_cast.rs` 的 `EXPECTED_IN_BOUNDARY` 中按 op 固定：`inbuild` 281 条、`mathclone` 50 条（共 331 条）。其他求值类型返回 Go 的错误文字 `<类型> is not supported for IN()`。
 5. **下推时的 warning**：`In{Decimal,Duration,Int,Real,Time}` 在 TiKV 上对每个参数都求值，Go 的逐行版在 `args[0]` 为 NULL 时直接返回，两边的 warning 可能不同。这是已有的 upstream-pitfall #493 的同一类，`copr_eval_oracle` 的 `KNOWN_MISMATCHES` 登记了这 5 个签名；`InString` 另有 collation 分叉（#524，`FORK_DIVERGENCES`）。
 6. **预处理语句中的 `IN (?, ?)`**：PoC 的语句 IR（`crates/sql/src/ir.rs`，已冻结）拒绝 `IN`。这不需要改 PoC：新栈能准备这条语句、PoC 不能时，路由器（`crates/poc/session/src/router`，`prepare_inner_bytes`）把语句归新栈所有（`Owner::New`），EXECUTE 也在新栈执行。路由器测试 `prepared_in_list_is_owned_by_the_new_stack` 覆盖 `SELECT c FROM sbtest1 WHERE id IN (?, ?)` 与 `SELECT ? IN (1, 2)`。
 
@@ -81,6 +81,6 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
   - `inbuild`：来源 `in`（各种比较类型的列：有 / 无符号整数、DOUBLE、FLOAT、DECIMAL、各种字符集的字符串、BIT / ENUM / SET、YEAR、DATE / DATETIME / TIMESTAMP、TIME；常量取自列自己的行以便命中和重复，另有其他类型的常量、NULL 常量、其他列、列的 CAST）、`inbit`（BIT 列对正负整数常量，`verifyArgs`）、`instr`（大小写不敏感与 PAD SPACE collation 下的 `'a'` / `'A'` / `'a '`）、`inreal`（`+0` / `-0` 与重复值）。
   - `mathclone`（来源 `likeinclone`）：克隆后交替求值原表达式和克隆，结果逐条比对。
   - 回放：`crates/expression/tests/govec_cast.rs`（`cast_math` 把 `inbuild` 交给 `arbuild`）。
-- `copr_eval_oracle`：6 个签名对 TiKV 比对（每种 PAIR_TYPE 的三列 IN；BIGINT、BIGINT UNSIGNED、DOUBLE 对常量 0、-1、1、NULL）。
+- `copr_eval_oracle`：6 个签名对 TiKV 比对（每种 PAIR_TYPE 的三列 IN；BIGINT、BIGINT UNSIGNED、DOUBLE 对常量 0、-1、1、NULL；BIGINT、BIGINT UNSIGNED 对 `18446744073709551615, -1` 的两种顺序，#765：TiKV 的常量哈希表也按 int64 位作键、保留第一个，与 Go 相同）。
 - 规划器的向量回放：IN 不再计入 `EXPECTED_BLOCKED`（`govec_rangerbuild`、`govec_logicalrules`、`govec_cardinality`、`govec_selectbuild`、`govec_postprocess`、`govec_findbest`、`govec_optdriver`、`govec_rewrite` 的计数已按实际结果更新）；`rule_max_min_eliminate` 与 `null_misc` 的单元测试改为期望能构建 IN。
 - 会话级测试 `like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata`：选择列表与 WHERE 中的 `IN`、`NOT IN`，以及二进制协议的预处理 `k IN (?, ?)`（三组参数，第二次起命中计划缓存，warning 数为 0），逐行比对结果和列元数据。

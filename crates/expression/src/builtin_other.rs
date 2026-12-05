@@ -593,8 +593,11 @@ fn in_sig_arg_type(sig: &SigDesc) -> EvalType {
         ETDecimal
     } else if std::ptr::eq(sig, &builtinInTimeSig) {
         ETDatetime
-    } else {
+    } else if std::ptr::eq(sig, &builtinInDurationSig) {
         ETDuration
+    } else {
+        // Only the six IN descriptors name `in_vec_eval_int` (built from the class or from pb).
+        unreachable!("{} is not an IN signature", sig.name)
     }
 }
 
