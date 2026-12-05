@@ -20,7 +20,7 @@
 
 use super::*;
 
-use tidb_types::datum::{Datum, new_int_datum, new_string_datum, new_uint_datum};
+use tidb_types::datum::{Datum, new_int_datum, new_string_datum};
 
 /// `TableInfo` of `test.sbtest1` (see the module doc).
 const SBTEST1_TABLE_INFO: &str = include_str!("sbtest1_table_info.json");
@@ -2521,77 +2521,41 @@ fn like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata() {
     s.drop_prepared_stmt(info.stmt_id).unwrap();
 }
 
-/// The task (`root`, `cop[tikv]`, ...) of every Selection of the last executed plan whose
-/// conditions hold an `IN`.
-fn in_selection_tasks(s: &Session) -> Vec<String> {
-    use tidb_planner::core::flat_plan::flatten_physical_plan;
-    use tidb_planner::core::physical_plans::PhysicalSelection;
-    let plan = s.last_executed_plan().expect("a compiled plan");
-    let flat = flatten_physical_plan(Some(plan), false).expect("a flat plan");
-    flat.main
-        .0
-        .iter()
-        .filter(|op| {
-            op.origin
-                .as_any()
-                .downcast_ref::<PhysicalSelection>()
-                .is_some_and(|sel| {
-                    sel.conditions.iter().any(|c| {
-                        c.as_scalar_function()
-                            .is_some_and(|f| f.func_name.l == "in")
-                    })
-                })
-        })
-        .map(|op| {
-            if op.is_root {
-                "root".to_owned()
-            } else {
-                format!("{}[{}]", op.req_type.name(), op.store_type.name())
-            }
-        })
-        .collect()
-}
-
-/// `IN` keeps a constant whose int64 bits equal an earlier constant of the other signedness
-/// (ruling R53, #765, the owner's decision): -1 and 18446744073709551615 are two numbers, so
-/// each of them still matches its own value in either list order. Go v8.5.8 prunes the second
-/// constant as a duplicate of the first and returns 0 for the statements marked below (MySQL
-/// returns 1). TiKV keys its constant set by the bits the same way, so such a filter is not
-/// pushed down: the plan keeps it in TiDB (Go pushes it to `cop[tikv]`). The mock store's
-/// `in_int` evaluates as TiKV does, so a filter pushed by mistake would lose the row of -1.
-/// `k + -11` is the signed -1 on row 1 (and 9 on row 2, the negative control). Both drivers
-/// of the projection.
+/// `IN` over INT drops a constant whose int64 bits equal an earlier constant of the other
+/// signedness, as Go v8.5.8 does: this pins a known Go bug (#765, go-bug-kept: the owner kept
+/// Go's behaviour). Go's `buildHashMapForConstArgs` keys the constants by their bits, so in
+/// `IN (18446744073709551615, -1)` the -1 is pruned and the lookup then rejects the signed -1
+/// on its signedness: `-1 IN (18446744073709551615, -1)` is 0 (MySQL: 1), while the list in
+/// the other order gives 1. TiKV keys its set the same way (impl_compare_in.rs), and the
+/// pushed expression carries only the first constant. `k + -11` is the signed -1 on row 1 (9
+/// on row 2). Both drivers. When Go fixes #765, this test changes.
 #[test]
-fn in_keeps_constants_whose_bits_collide_across_signedness() {
+fn in_drops_a_constant_whose_bits_collide_across_signedness_as_go_does() {
     let _serial = PREPARED_COUNT.lock();
     let (_store, mut s) = sysbench_cached_session();
     let cases: [(&str, Vec<Vec<String>>); 8] = [
-        // Go: 0.
-        ("SELECT -1 IN (18446744073709551615, -1)", texts(&[&["1"]])),
+        ("SELECT -1 IN (18446744073709551615, -1)", texts(&[&["0"]])),
         ("SELECT -1 IN (-1, 18446744073709551615)", texts(&[&["1"]])),
-        // Go: 0.
         (
             "SELECT CAST(18446744073709551615 AS UNSIGNED) IN (-1, 18446744073709551615)",
-            texts(&[&["1"]]),
+            texts(&[&["0"]]),
         ),
-        // Go: 0 on row 1.
         (
             "SELECT id, (k + -11) IN (18446744073709551615, -1) FROM sbtest1 WHERE id BETWEEN 1 AND 2",
-            texts(&[&["1", "1"], &["2", "0"]]),
+            texts(&[&["1", "0"], &["2", "0"]]),
         ),
         (
             "SELECT id, (k + -11) IN (-1, 18446744073709551615) FROM sbtest1 WHERE id BETWEEN 1 AND 2",
             texts(&[&["1", "1"], &["2", "0"]]),
         ),
-        // Go: 0 on row 1.
         (
             "SELECT id, CAST(k + -11 AS UNSIGNED) IN (-1, 18446744073709551615) FROM sbtest1 WHERE id BETWEEN 1 AND 2",
-            texts(&[&["1", "1"], &["2", "0"]]),
+            texts(&[&["1", "0"], &["2", "0"]]),
         ),
-        // Go: 0 (the filter is pushed to TiKV, which misses the row).
+        // Pushed to the mock store, whose in_int evaluates as TiKV does.
         (
             "SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 3 AND (k + -11) IN (18446744073709551615, -1)",
-            texts(&[&["1"]]),
+            texts(&[&["0"]]),
         ),
         (
             "SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 3 AND (k + -11) IN (-1, 18446744073709551615)",
@@ -2607,108 +2571,29 @@ fn in_keeps_constants_whose_bits_collide_across_signedness() {
     }
     s.vars_mut().enable_vectorized_expression = true;
 
-    // The colliding filter stays in TiDB with both constants (Go: `cop[tikv]`, with
-    // `in(..., 18446744073709551615)` alone), and EXPLAIN warns that it is not pushed; a list
-    // without a collision is pushed exactly as in Go.
-    let explain = |s: &mut Session, sql: &str| -> String {
-        let (_, rows) = run_text(s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        rows.iter()
-            .map(|r| r.join("\t"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let in_rows = |plan: &str| -> Vec<String> {
-        plan.lines()
-            .filter(|l| l.contains("in(plus("))
-            .map(|l| l.split('\t').nth(2).unwrap_or_default().to_owned())
-            .collect()
-    };
-    for list in ["18446744073709551615, -1", "-1, 18446744073709551615"] {
+    // The filter is pushed to TiKV with the first constant only, in either order.
+    for (list, kept) in [
+        ("18446744073709551615, -1", "18446744073709551615)"),
+        ("-1, 18446744073709551615", "-1)"),
+    ] {
         let sql = format!(
             "EXPLAIN SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 3 AND (k + -11) IN ({list})"
         );
-        let plan = explain(&mut s, &sql);
-        assert_eq!(in_rows(&plan), vec!["root"], "{sql}:\n{plan}");
-        assert!(plan.contains(&format!("{list})")), "{sql}:\n{plan}");
-        let warns: Vec<String> = s
-            .vars()
-            .stmt_ctx()
-            .get_warnings()
+        let (_, rows) = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let plan = rows
             .iter()
-            .map(|w| String::from_utf8_lossy(&w.err.error()).into_owned())
-            .collect();
+            .map(|r| r.join("\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let in_rows: Vec<&str> = plan.lines().filter(|l| l.contains("in(plus(")).collect();
+        assert_eq!(in_rows.len(), 1, "{sql}:\n{plan}");
+        let fields: Vec<&str> = in_rows[0].split('\t').collect();
+        assert_eq!(fields[2], "cop[tikv]", "{sql}:\n{plan}");
         assert!(
-            warns.iter().any(|w| w.contains(
-                "Scalar function 'in'(signature: InInt, return type: bigint(1)) is not supported to push down to tikv now."
-            )),
-            "{sql}: {warns:?}"
+            fields[4].ends_with(&format!("in(plus(test.sbtest1.k, -11), {kept}")),
+            "{sql}:\n{plan}"
         );
-    }
-    let sql =
-        "EXPLAIN SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 3 AND (k + -11) IN (9, 19)";
-    let plan = explain(&mut s, sql);
-    assert_eq!(in_rows(&plan), vec!["cop[tikv]"], "{sql}:\n{plan}");
-    assert_eq!(s.vars().stmt_ctx().warning_count(), 0, "{sql}");
-    let (_, rows) = run_text(&mut s, &sql["EXPLAIN ".len()..]).unwrap();
-    assert_eq!(rows, texts(&[&["2"]]), "{sql}");
-
-    // Prepared `IN (?, ?)` (the parameters stay out of the hash set): the refusal depends only
-    // on whether the parameters are of both signedness, which the plan cache matches (the
-    // unsigned flag of an INT parameter is part of the key), so each cached plan is right for
-    // every execution that hits it. Both directions: signed parameters first, then a signed
-    // and an unsigned one, and the reverse in a fresh cache.
-    let sql = "SELECT id FROM sbtest1 WHERE id BETWEEN 1 AND 8 AND (id + -2) IN (?, ?)";
-    let signed = || vec![new_int_datum(5), new_int_datum(3)];
-    let mixed = || vec![new_uint_datum(u64::MAX), new_int_datum(-1)];
-    let rows_signed = texts(&[&["5"], &["7"]]);
-    let rows_mixed = texts(&[&["1"]]);
-    for signed_first in [true, false] {
-        s.set_instance_plan_cache(Some(new_test_cache()));
-        let info = block_on(s.prepare_stmt(sql)).unwrap();
-        let runs = if signed_first {
-            [
-                ("signed", false),
-                ("signed", true),
-                ("mixed", false),
-                ("mixed", true),
-                ("signed", true),
-            ]
-        } else {
-            [
-                ("mixed", false),
-                ("mixed", true),
-                ("signed", false),
-                ("signed", true),
-                ("mixed", true),
-            ]
-        };
-        for vectorized in [true, false] {
-            s.vars_mut().enable_vectorized_expression = vectorized;
-            for (idx, (kind, hit)) in runs.into_iter().enumerate() {
-                // The second pass (row driver) finds every plan in the cache.
-                let hit = hit || !vectorized;
-                let what = format!(
-                    "{sql} run {idx} ({kind}, signed first {signed_first}, vectorized {vectorized})"
-                );
-                let (params, want, task) = if kind == "signed" {
-                    (signed(), &rows_signed, "cop[tikv]")
-                } else {
-                    (mixed(), &rows_mixed, "root")
-                };
-                let (_, rows) = run_prepared(&mut s, info.stmt_id, params)
-                    .unwrap_or_else(|e| panic!("{what}: {e}"));
-                assert_eq!(&rows, want, "{what}");
-                assert_eq!(
-                    s.vars().found_in_plan_cache,
-                    hit,
-                    "{what}: FoundInPlanCache"
-                );
-                // The plan of the mixed parameters keeps the filter in TiDB.
-                assert_eq!(in_selection_tasks(&s), vec![task], "{what}: plan");
-            }
-        }
-        s.vars_mut().enable_vectorized_expression = true;
-        s.drop_prepared_stmt(info.stmt_id).unwrap();
+        assert_eq!(s.vars().stmt_ctx().warning_count(), 0, "{sql}");
     }
 }
 
@@ -2759,24 +2644,21 @@ fn access_path(s: &Session) -> Vec<String> {
         .collect()
 }
 
-/// Ruling R53 (#765) does not change how an `IN` list with -1 and 18446744073709551615 picks
-/// its access path: the IN is wholly an access condition (no Selection is left, so the
-/// pushdown refusal has nothing to act on), and the plan is the one Go v8.5.8 builds for the
-/// list as tidb-rs keeps it. Table `tb (id BIGINT PRIMARY KEY, b BIGINT NOT NULL, c INT,
-/// KEY ib (b))` with the rows (-1, -1, 100), (1, 10, 101), (2, 20, 102).
-///
-/// Go's plans, measured on v8.5.8 (the tracker's findbest harness over the same table: the
-/// fast plan declines every statement, because 18446744073709551615 overflows the signed
-/// handle in `getPointGetValue`, so `DoOptimize` plans them), are in the comments. With -1
-/// first, Go prunes 18446744073709551615 and plans exactly what tidb-rs plans. With
-/// 18446744073709551615 first, Go prunes the -1 (the R53 fault), its only range is the
-/// overflowing constant, which the range builder drops, and it plans a TableDual (or the
-/// remaining points) and misses the row of -1; tidb-rs keeps the -1 and plans what Go plans
-/// for the same list without the collision (`IN (18446744073709551615, -2)` is
-/// `PointGet(-2)` in Go). That difference comes from the kept constant, not from the pushdown
-/// refusal (spec D08.9 §4 item 7).
+/// The access path of an `IN` list with -1 and 18446744073709551615 on a BIGINT primary key
+/// and on an indexed BIGINT column is Go v8.5.8's, including Go's known fault (#765,
+/// go-bug-kept: the owner kept Go's behaviour). Go keys the IN constants by their int64 bits,
+/// so the later of the two is pruned as a duplicate, and the pruned list also gives the
+/// ranges: with 18446744073709551615 first, the -1 is gone, the range of the overflowing
+/// constant is dropped by the range builder, and the plan is a TableDual (or only the other
+/// points) that misses the row of -1; with -1 first, the plan is a point on -1. The IN is
+/// wholly an access condition, so no Selection is left. Table `tb (id BIGINT PRIMARY KEY,
+/// b BIGINT NOT NULL, c INT, KEY ib (b))` with the rows (-1, -1, 100), (1, 10, 101),
+/// (2, 20, 102). Go's plans, measured on v8.5.8 with the tracker's findbest harness over the
+/// same table, are in the comments (the fast plan declines every statement, because
+/// 18446744073709551615 overflows the signed handle in `getPointGetValue`, so `DoOptimize`
+/// plans them). When Go fixes #765, this test changes.
 #[test]
-fn in_with_colliding_constants_keeps_the_access_path() {
+fn in_with_colliding_constants_plans_the_access_path_as_go_does() {
     use tidb_base::mysql::{MultipleKeyFlag, NotNullFlag, PriKeyFlag, TypeLong, TypeLonglong};
     use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
     use tidb_parser::model::CIStr;
@@ -2864,76 +2746,76 @@ fn in_with_colliding_constants_keeps_the_access_path() {
     let cache = new_test_cache();
     let mut s = cached_session(&store, is, &cache);
 
-    // (statement, rows, tidb-rs access path); Go's plan and rows in the comment.
+    // (statement, rows, access path); Go's plan in the comment.
     type Case<'a> = (&'a str, Vec<Vec<String>>, &'a [&'a str]);
     let cases: [Case<'_>; 12] = [
-        // Go: Dual, no row.
+        // Go: Dual (the -1 is pruned; MySQL returns the row 100).
         (
             "SELECT c FROM tb WHERE id IN (18446744073709551615, -1)",
-            texts(&[&["100"]]),
-            &["PointGet(-1)"],
+            Vec::new(),
+            &["TableDual"],
         ),
-        // Go: PointGet(Handle(tb.id)-1), the same.
+        // Go: PointGet(Handle(tb.id)-1).
         (
             "SELECT c FROM tb WHERE id IN (-1, 18446744073709551615)",
             texts(&[&["100"]]),
             &["PointGet(-1)"],
         ),
-        // Go: PointGet(Handle(tb.id)1), the row 101 only.
+        // Go: PointGet(Handle(tb.id)1) (the -1 is pruned).
         (
             "SELECT c FROM tb WHERE id IN (18446744073709551615, -1, 1)",
-            texts(&[&["100"], &["101"]]),
-            &["BatchPointGet[-1 1]"],
+            texts(&[&["101"]]),
+            &["PointGet(1)"],
         ),
-        // Go: BatchPointGet(Handle(tb.id)[-1 1]), the same.
+        // Go: BatchPointGet(Handle(tb.id)[-1 1]).
         (
             "SELECT c FROM tb WHERE id IN (-1, 18446744073709551615, 1)",
             texts(&[&["100"], &["101"]]),
             &["BatchPointGet[-1 1]"],
         ),
-        // Go: PointGet(Handle(tb.id)-2), the same (no collision).
+        // Go: PointGet(Handle(tb.id)-2) (no collision).
         (
             "SELECT c FROM tb WHERE id IN (18446744073709551615, -2)",
             Vec::new(),
             &["PointGet(-2)"],
         ),
-        // Go: BatchPointGet(Handle(tb.id)[-2 1]), the same (no collision).
+        // Go: BatchPointGet(Handle(tb.id)[-2 1]) (no collision).
         (
             "SELECT c FROM tb WHERE id IN (18446744073709551615, -2, 1)",
             texts(&[&["101"]]),
             &["BatchPointGet[-2 1]"],
         ),
-        // Go: Dual, no row.
+        // Go: Dual (the -1 is pruned; MySQL returns the row -1).
         (
             "SELECT id FROM tb WHERE b IN (18446744073709551615, -1)",
-            texts(&[&["-1"]]),
-            &["IndexRangeScan(ib)[[-1,-1]]"],
+            Vec::new(),
+            &["TableDual"],
         ),
-        // Go: IndexReader(Index(tb.ib)[[-1,-1]]), the same.
+        // Go: IndexReader(Index(tb.ib)[[-1,-1]]).
         (
             "SELECT id FROM tb WHERE b IN (-1, 18446744073709551615)",
             texts(&[&["-1"]]),
             &["IndexRangeScan(ib)[[-1,-1]]"],
         ),
-        // Go: IndexReader(Index(tb.ib)[[10,10]]), the row 1 only.
+        // Go: IndexReader(Index(tb.ib)[[10,10]]) (the -1 is pruned).
         (
             "SELECT id FROM tb WHERE b IN (18446744073709551615, -1, 10)",
-            texts(&[&["-1"], &["1"]]),
-            &["IndexRangeScan(ib)[[-1,-1] [10,10]]"],
+            texts(&[&["1"]]),
+            &["IndexRangeScan(ib)[[10,10]]"],
         ),
-        // Go: IndexReader(Index(tb.ib)[[-1,-1] [10,10]]), the same.
+        // Go: IndexReader(Index(tb.ib)[[-1,-1] [10,10]]).
         (
             "SELECT id FROM tb WHERE b IN (-1, 18446744073709551615, 10)",
             texts(&[&["-1"], &["1"]]),
             &["IndexRangeScan(ib)[[-1,-1] [10,10]]"],
         ),
-        // Go: IndexReader(Index(tb.ib)[[-2,-2]]), the same (no collision).
+        // Go: IndexReader(Index(tb.ib)[[-2,-2]]) (no collision).
         (
             "SELECT id FROM tb WHERE b IN (18446744073709551615, -2)",
             Vec::new(),
             &["IndexRangeScan(ib)[[-2,-2]]"],
         ),
-        // Go: IndexReader(Index(tb.ib)[[-2,-2] [10,10]]), the same (no collision).
+        // Go: IndexReader(Index(tb.ib)[[-2,-2] [10,10]]) (no collision).
         (
             "SELECT id FROM tb WHERE b IN (18446744073709551615, -2, 10)",
             texts(&[&["1"]]),

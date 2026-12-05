@@ -2687,8 +2687,7 @@ fn eval_tipb_expr(expr: &tipb::Expr, row: &[tidb_types::datum::Datum]) -> tidb_t
                 // pattern keeps its unsigned flag; the value matches a map entry when it is not
                 // negative or the flags agree, and then each non-constant item with the same
                 // rule. So a pushed `IN (18446744073709551615, -1)` misses the signed -1, as
-                // TiKV does: a session test that sees the right rows proves the filter stayed
-                // in TiDB (ruling R53, #765).
+                // TiKV does (#765, a Go and TiKV fault kept as Go has it, go-bug-kept).
                 tipb::ScalarFuncSig::InInt => {
                     let v = eval_tipb_expr(&children[0], row);
                     if v.is_null() {

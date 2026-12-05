@@ -16,10 +16,7 @@
 #   justification   none          (sigs = -) nothing to check; the note says why
 #                   tikv-oracle   the coprocessor evaluation oracle covers every listed
 #                                 signature and finds no mismatch on it (the test checks)
-#                   not-pushable  tidb-rs keeps every listed signature off TiKV (the test checks);
-#                                 for a ruling with cases in the oracle's RULED_OFF_PUSHDOWN,
-#                                 only those calls: each must be refused, and TiKV must differ
-#                                 from tidb-rs on a row of them (the reason for the refusal)
+#                   not-pushable  tidb-rs keeps every listed signature off TiKV (the test checks)
 #                   unported      tidb-rs cannot build the signature yet; the test fails once it
 #                                 can, so the oracle must then cover it
 #                   evidence:<text>  a recorded check the test cannot run (e.g. EXPLAIN on v8.5.8
@@ -80,5 +77,4 @@ R49	-	none	prepared statement binary row encoding over per-EXECUTE column metada
 R50	-	none	parser SelectStmtFromTable trailing Unicode whitespace trimming on unaliased SelectField column header text (#682); changes no expression evaluation or TiKV pushdown
 R51	-	none	hash join v1 over the memory quota without spill returns 8175 (#738, VS-Join plan decision 2); executor memory behaviour only, no expression evaluation or TiKV pushdown
 R52	-	none	logical rule DeriveTopNFromWindow on a window without a frame (#731): a plan-shape choice in the optimizer; changes no expression evaluation or TiKV pushdown
-R53	InInt	not-pushable	IN over INT keeps a constant whose int64 bits equal an earlier constant of the other signedness (-1 and 18446744073709551615, #765), and TiKV keys its IN set by the bits as Go does (impl_compare_in.rs), so such a list, and a list with parameter markers of both signedness, is not pushed to TiKV or TiFlash; other InInt calls are pushed as in Go. Checked on the oracle's cases in RULED_OFF_PUSHDOWN: each is refused, and TiKV given the call anyway answers 0 where tidb-rs answers 1 (the reason, recorded, not a mismatch)
 R54	LikeSig	tikv-oracle	a cloned LIKE keeps its collator (#766; Go's derivedBinCollator clones to binCollator); TiKV builds its own collator from the pushed collation, as tidb-rs keeps it; the oracle covers LikeSig and finds no mismatch on it

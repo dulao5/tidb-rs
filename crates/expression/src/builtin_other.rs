@@ -34,7 +34,6 @@ use crate::constant_fold::maybe_over_optimized4_plan_cache;
 use crate::context::{BuildContext, EvalContext};
 use crate::eval::{ArgColumnFn, Args, BuiltinFunc, SigDesc, SigExtra, SigView, rt};
 use crate::expression::{ConstStrict, EvalState, Expr, ExprRef};
-use crate::scalar_function::ScalarFunction;
 use crate::util::disable_parse_json_flag4_expr;
 use tidb_expression_macros::eval_fn;
 
@@ -235,11 +234,8 @@ fn builtin_in_vector_float32_sig() -> Error {
 /// go into the hash set (a duplicate value is dropped from `args`, so is every NULL but the
 /// first, which sets `hasNull`); the other arguments stay, and their indices (in the
 /// truncated `args`) are `nonConstArgsIdx`. The six Go methods differ only in how they
-/// evaluate the constant and make its key. One deliberate difference from Go (ruling R53,
-/// #765): an INT constant whose bits equal an earlier constant of the other signedness and
-/// whose signed value is negative is a different number ([`in_int_constants_collide`]), so it
-/// is kept as a compared argument instead of being pruned (spec §4 item 7).
-// go: builtinInIntSig.buildHashMapForConstArgs L2 (one body for the six types; the key is the difference; ruling R53 keeps a different-signedness collision, #765)
+/// evaluate the constant and make its key.
+// go: builtinInIntSig.buildHashMapForConstArgs L2 (one body for the six types; the key is the difference)
 // go: builtinInStringSig.buildHashMapForConstArgs L2 (one body for the six types; the key is the difference)
 // go: builtinInRealSig.buildHashMapForConstArgs L2 (one body for the six types; the key is the difference)
 // go: builtinInDecimalSig.buildHashMapForConstArgs L2 (one body for the six types; the key is the difference)
@@ -266,9 +262,6 @@ fn build_hash_map_for_const_args(
         _ => InHashSet::Duration(HashSet::with_capacity(b.args.len() - 1)),
     };
 
-    // The INT keys kept as compared arguments under ruling R53 (see below).
-    let mut collided: HashSet<i64> = HashSet::new();
-
     // Keep track of unique args count for in-place modification
     let mut unique_arg_count = 1; // Start with 1 for the first arg (value to check)
 
@@ -284,37 +277,14 @@ fn build_hash_map_for_const_args(
         let row = Row::default();
         // Whether the constant is new; `None` when it is NULL.
         let fresh: Option<bool> = match &mut hash_set {
-            InHashSet::Int(m) => match arg.eval_int(ectx, &st, row)? {
-                None => None,
-                Some(val) => {
-                    let is_unsigned = has_unsigned_flag(arg.get_type(ectx).get_flag());
-                    match m.entry(val) {
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(is_unsigned);
-                            Some(true)
-                        }
-                        // Ruling R53 (#765, the owner's decision): the same int64 bits with the
-                        // other signedness and a negative signed value (-1 and
-                        // 18446744073709551615) are two different numbers. Go prunes the
-                        // second one as a duplicate, and its lookup then rejects it on the
-                        // signedness check (wrong rows). It stays in `args` as a compared
-                        // argument (`nonConstArgsIdx`) instead, once per value; every other
-                        // duplicate is pruned as in Go. Such a list is never pushed down
-                        // (`in_int_refuses_pushdown`): TiKV keys its set the same way.
-                        std::collections::hash_map::Entry::Occupied(e)
-                            if in_int_constants_collide(val, *e.get(), is_unsigned) =>
-                        {
-                            if collided.insert(val) {
-                                b.args[unique_arg_count] = arg;
-                                non_const_args_idx.push(unique_arg_count);
-                                unique_arg_count += 1;
-                            }
-                            continue;
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => Some(false),
-                    }
+            InHashSet::Int(m) => arg.eval_int(ectx, &st, row)?.map(|val| {
+                if let std::collections::hash_map::Entry::Vacant(e) = m.entry(val) {
+                    e.insert(has_unsigned_flag(arg.get_type(ectx).get_flag()));
+                    true
+                } else {
+                    false
                 }
-            },
+            }),
             InHashSet::String(s) => match arg.eval_string(ectx, &st, row)? {
                 None => None,
                 Some(val) => {
@@ -371,68 +341,6 @@ fn build_hash_map_for_const_args(
         hash_set: Arc::new(hash_set),
     };
     Ok(())
-}
-
-/// Ruling R53 (#765, the owner's decision), the shared part: two INT constants of an IN list
-/// with the same int64 bits `bits` are different numbers when their signedness differs and the
-/// signed reading is negative (-1 and 18446744073709551615). Go v8.5.8 and TiKV key their
-/// constant sets by the bits alone and treat them as one; tidb-rs keeps both (pruning in
-/// [`build_hash_map_for_const_args`]) and never pushes such a list down
-/// ([`in_int_refuses_pushdown`]).
-// glue: predicate of ruling R53, no Go counterpart (Go prunes on the bits alone, builtin_other.go:229)
-pub fn in_int_constants_collide(bits: i64, a_unsigned: bool, b_unsigned: bool) -> bool {
-    a_unsigned != b_unsigned && bits < 0
-}
-
-/// Ruling R53 (#765, the owner's decision): whether `IN` over INT (`builtinInIntSig`) must stay
-/// in TiDB for every store type, because the store's own evaluation would give a wrong answer.
-/// TiKV keys its constant set by the int64 bits as Go does (`impl_compare_in.rs`: the first
-/// constant of a bit pattern wins, and the lookup then rejects a value of the other
-/// signedness), so a pushed list of colliding constants misses rows. Two parts:
-///
-/// 1. Two strict constants among `args[1..]` collide ([`in_int_constants_collide`]): the same
-///    predicate the hash set uses to keep the second one. A constant whose evaluation fails
-///    counts as colliding, so the error surfaces in TiDB.
-/// 2. Pushdown only: the list holds a parameter marker, and its constants and parameter
-///    markers include both signed and unsigned INT types. The decision then depends only on
-///    the types, which the plan cache matches (unsigned flag included), never on the values,
-///    so a cached plan is right for every execution: `IN (?, ?)` with 5 and 3 and then with
-///    18446744073709551615 and -1 (or the reverse) share the plan, and it evaluates in TiDB.
-///
-/// Every other `IN` list is pushed down exactly as in Go.
-// glue: pushdown refusal of ruling R53, no Go counterpart (Go pushes builtinInIntSig to TiKV and TiFlash, infer_pushdown.go)
-pub fn in_int_refuses_pushdown(ctx: &dyn EvalContext, sf: &ScalarFunction) -> bool {
-    if !std::ptr::eq(sf.function.sig, &builtinInIntSig) {
-        return false;
-    }
-    let list = &sf.get_args()[1..];
-    let st = EvalState::new();
-    let mut seen: HashMap<i64, bool> = HashMap::with_capacity(list.len());
-    let (mut has_param, mut has_signed, mut has_unsigned) = (false, false, false);
-    for arg in list {
-        let Some(c) = arg.as_constant() else {
-            continue;
-        };
-        let is_unsigned = has_unsigned_flag(arg.get_type(ctx).get_flag());
-        has_param |= c.param_marker.is_some();
-        has_unsigned |= is_unsigned;
-        has_signed |= !is_unsigned;
-        if arg.const_level() != ConstStrict {
-            continue;
-        }
-        match arg.eval_int(ctx, &st, Row::default()) {
-            Err(_) => return true,
-            Ok(None) => {}
-            Ok(Some(val)) => match seen.get(&val) {
-                Some(&first) if in_int_constants_collide(val, first, is_unsigned) => return true,
-                Some(_) => {}
-                None => {
-                    seen.insert(val, is_unsigned);
-                }
-            },
-        }
-    }
-    has_param && has_signed && has_unsigned
 }
 
 /// The arguments the row versions compare with: `args[1:]`, or `nonConstArgsIdx` when the

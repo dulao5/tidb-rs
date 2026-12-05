@@ -766,153 +766,6 @@ fn is_minus_int_ruling_diff(rec: &Value, got: &Value) -> bool {
     })
 }
 
-/// Records on which ruling R53 (#765, the owner's decision, approval pending) changes the
-/// result: `IN` over INT where a constant has the same int64 bits as an earlier constant of the
-/// other signedness and a negative signed reading (-1 and 18446744073709551615, or
-/// -9223372036854775808 and 9223372036854775808 after refining). Go v8.5.8 prunes it as a
-/// duplicate (one argument fewer in the tree, and a missed row where the value is the pruned
-/// number); tidb-rs keeps it as a compared argument. Pinned per record source for the
-/// committed file: "in" (7 random records whose constants, as built, collide; most differ only
-/// in the tree) and "incollide" (20 of the 24 directed records). A source the file does not
-/// hold is skipped; every other IN record must match Go byte for byte.
-const EXPECTED_IN_COLLISION_RULED: &[(&str, usize)] = &[("in", 7), ("incollide", 20)];
-
-/// The int64 bits and the unsigned flag of an INT constant in a dumped tree.
-fn int_const_bits(v: &Value) -> Option<(i64, bool)> {
-    let c = v.get("const")?.as_array()?;
-    let d = c.first()?.as_array()?;
-    let unsigned = c.get(1)?.get(1)?.as_u64()? & tidb_base::mysql::UnsignedFlag as u64 != 0;
-    let kind = d.first()?.as_u64()?;
-    let bits = if kind == u64::from(dm::KindInt64) {
-        d.get(1)?.as_i64()?
-    } else if kind == u64::from(dm::KindUint64) {
-        d.get(1)?.as_u64()? as i64
-    } else {
-        return None;
-    };
-    Some((bits, unsigned))
-}
-
-/// The int64 bits and the unsigned flag of an INT constant argument of a record
-/// (`["const", [kind, v], ft]`).
-fn int_const_arg_bits(v: &Value) -> Option<(i64, bool)> {
-    let a = v.as_array()?;
-    if a.first()? != "const" {
-        return None;
-    }
-    int_const_bits(&json!({ "const": [a.get(1)?, a.get(2)?] }))
-}
-
-/// Whether `rest` holds a constant that collides with an earlier one of the other signedness
-/// with a negative signed reading (the case of ruling R53).
-fn has_signedness_collision(
-    rest: &[Value],
-    bits_of: impl Fn(&Value) -> Option<(i64, bool)>,
-) -> bool {
-    rest.iter().enumerate().any(|(i, a)| {
-        bits_of(a).is_some_and(|(bits, unsigned)| {
-            bits < 0
-                && rest[..i]
-                    .iter()
-                    .any(|e| bits_of(e) == Some((bits, !unsigned)))
-        })
-    })
-}
-
-/// Whether `got` differs from Go's `out` only as ruling R53 says, on an "inbuild" record.
-/// Either the built `builtinInIntSig` has Go's arguments plus kept constants that each collide
-/// with an earlier built constant (every other part of the tree equal), or the function was
-/// folded to a constant (the same type) that is 1 in tidb-rs and 0 in Go while the record's
-/// own list has such a collision. The build warnings
-/// and the arguments are equal, and with the row and the vector driver alike the errors and
-/// warnings are equal and a row differs only where tidb-rs returns 1 and Go returns 0 or NULL.
-fn is_in_collision_ruling_diff(rec: &Value, got: &Value) -> bool {
-    let out = &rec["out"];
-    if rec["op"] != "inbuild" || out["bwarns"] != got["bwarns"] || out["args"] != got["args"] {
-        return false;
-    }
-    let tree_ok = match (out["res"]["f"].as_array(), got["res"]["f"].as_array()) {
-        // Each kept argument is checked against the built (refined) constants.
-        (Some(go_f), Some(rs_f)) => in_tree_keeps_collisions(go_f, rs_f),
-        _ => {
-            // Folded: the collision is between constants of the record's own list.
-            let list = rec["args"][2].as_array().map_or(&[][..], |l| &l[..]);
-            let (go_c, rs_c) = (&out["res"]["const"], &got["res"]["const"]);
-            list.len() >= 3
-                && has_signedness_collision(&list[1..], int_const_arg_bits)
-                && go_c[0] == json!([dm::KindInt64, 0])
-                && rs_c[0] == json!([dm::KindInt64, 1])
-                && go_c[1] == rs_c[1]
-                && !go_c[1].is_null()
-        }
-    };
-    if !tree_ok {
-        return false;
-    }
-    let is_one = |v: &Value| v == &json!(1) || v == &json!("1");
-    let is_zero_or_null = |v: &Value| v.is_null() || v == &json!(0) || v == &json!("0");
-    for k in ["row", "vec"] {
-        let (go, rs) = (&out[k], &got[k]);
-        if go["err"] != rs["err"] || go["warns"] != rs["warns"] {
-            return false;
-        }
-        let (Some(gv), Some(rv)) = (go["v"].as_array(), rs["v"].as_array()) else {
-            if go["v"] != rs["v"] {
-                return false;
-            }
-            continue;
-        };
-        if gv.len() != rv.len() {
-            return false;
-        }
-        for (g, r) in gv.iter().zip(rv) {
-            if g != r && !(is_one(r) && is_zero_or_null(g)) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Whether the dumped `builtinInIntSig` `rs_f` is Go's `go_f` plus constants that each collide
-/// with an earlier constant of the other signedness (negative signed reading), and nothing else.
-fn in_tree_keeps_collisions(go_f: &[Value], rs_f: &[Value]) -> bool {
-    if go_f.get(2) != Some(&json!("builtinInIntSig")) || go_f.len() != rs_f.len() {
-        return false;
-    }
-    let (Some(go_args), Some(rs_args)) = (go_f[4].as_array(), rs_f[4].as_array()) else {
-        return false;
-    };
-    if rs_args.len() <= go_args.len() {
-        return false;
-    }
-    let mut j = 0;
-    for (i, a) in rs_args.iter().enumerate() {
-        if go_args.get(j) == Some(a) {
-            j += 1;
-            continue;
-        }
-        // An extra argument must be a constant colliding with an earlier one.
-        let Some((bits, unsigned)) = int_const_bits(a) else {
-            return false;
-        };
-        if i == 0
-            || bits >= 0
-            || !rs_args[1..i]
-                .iter()
-                .any(|e| int_const_bits(e) == Some((bits, !unsigned)))
-        {
-            return false;
-        }
-    }
-    if j != go_args.len() {
-        return false;
-    }
-    let mut rs_same = rs_f.to_vec();
-    rs_same[4] = go_f[4].clone();
-    rs_same == go_f
-}
-
 /// Records on which ruling R54 (#766, maintainer ruling, owner approval pending) changes the
 /// result: one "likeinclone" record, `'ß' LIKE '_'` under `utf8mb4_0900_bin`. Go v8.5.8's
 /// `cloneFrom` turns `derivedBinCollator` into `binCollator`, so its clone matches `_` byte by
@@ -1004,9 +857,7 @@ fn replay(path: &str) {
     let mut in_place = 0;
     let mut in_place_type = 0;
     let mut minus_int_ruled = 0;
-    let mut in_collision_ruled: std::collections::BTreeMap<String, usize> = Default::default();
     let mut in_boundary: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut in_sources: std::collections::BTreeSet<String> = Default::default();
     let mut like_clone_ruled = 0;
     let mut like_clone_records = 0;
     let lenient = std::env::var("GOVEC_CPROP_STRICT").is_err();
@@ -1014,9 +865,6 @@ fn replay(path: &str) {
         n += 1;
         let mut rec: Value = serde_json::from_str(line).unwrap();
         let is_cprop = rec["op"] == "cprop" || rec["op"] == "util";
-        if rec["op"] == "inbuild" {
-            in_sources.insert(rec["src"].as_str().unwrap_or_default().to_owned());
-        }
         like_clone_records += usize::from(rec["src"] == "likeinclone");
         cprop += usize::from(is_cprop);
         // "evnull" records are marked the same way (Go's PropagateType on a DECIMAL constant
@@ -1042,11 +890,6 @@ fn replay(path: &str) {
         if is_in_json_vector_boundary(&rec, &got) {
             let op = rec["op"].as_str().unwrap().to_owned();
             *in_boundary.entry(op).or_insert(0usize) += 1;
-            continue;
-        }
-        if is_in_collision_ruling_diff(&rec, &got) {
-            let src = rec["src"].as_str().unwrap_or_default().to_owned();
-            *in_collision_ruled.entry(src).or_insert(0usize) += 1;
             continue;
         }
         if is_like_clone_ruling_diff(&rec, &got) {
@@ -1120,31 +963,13 @@ fn replay(path: &str) {
         );
     }
     eprintln!("{path}: IN over JSON / VECTOR boundary {in_boundary:?}");
-    if path == vectors() {
-        let want: Vec<(&str, usize)> = EXPECTED_IN_COLLISION_RULED
-            .iter()
-            .filter(|(src, _)| in_sources.contains(*src))
-            .copied()
-            .filter(|(_, n)| *n > 0)
-            .collect();
-        let got: Vec<(&str, usize)> = in_collision_ruled
-            .iter()
-            .map(|(k, v)| (k.as_str(), *v))
-            .collect();
-        assert_eq!(
-            got, want,
-            "{path}: records ruled by R53 per source (IN keeps a constant colliding across signedness)"
-        );
-    }
     if path == vectors() && like_clone_records > 0 {
         assert_eq!(
             like_clone_ruled, EXPECTED_LIKE_CLONE_RULED,
             "{path}: records ruled by R54 (a LIKE clone keeps the collator)"
         );
     }
-    eprintln!(
-        "{path}: {minus_int_ruled} records ruled (R37), {in_collision_ruled:?} (R53), {like_clone_ruled} (R54)"
-    );
+    eprintln!("{path}: {minus_int_ruled} records ruled (R37), {like_clone_ruled} (R54)");
 }
 
 #[test]
