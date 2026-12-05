@@ -20,6 +20,9 @@
 //!   back before it closes it (N3 3.5); dropping the executor without `Close` aborts the
 //!   tasks. The order of rows with equal sort keys depends on the scheduling of the
 //!   workers, as in Go.
+//! - The executor and every task hold a share of the final zero-and-detach of the trackers
+//!   (`FinalDetach`, glue): `Close` runs it after joining the tasks, and an executor dropped
+//!   without `Close` leaves it to the last of them to go, when no task can still record.
 //! - Spill itself is not triggered (its actions are not registered: the session memory
 //!   tracker of the memory exception A1); the spill branches stop with `Blocked` (D01.10).
 
@@ -64,6 +67,7 @@ use super::sort_util::{
     process_panic_and_log,
 };
 use crate::exec::ExecCtx;
+use crate::final_detach::{FinalDetach, Owned, OwnedTask};
 use crate::internal::exec::executor::{
     self as exec, BaseExecutor, BaseExecutorV2, Executor, ret_types, try_new_cache_chunk,
 };
@@ -159,12 +163,13 @@ pub struct Parallel {
 
 /// The tasks of a parallel sort (Go's goroutines, which cannot be joined): `Close` takes and
 /// awaits them; dropping them without `Close` aborts them (the safety net of N3 3.5, which
-/// also drops the child the fetcher owns).
+/// also drops the child the fetcher owns). Each task hands its value back with its share of
+/// the final detach ([`Owned`]).
 #[derive(Default)]
 struct ParallelTasks {
-    fetcher: Option<JoinHandle<Box<dyn Executor>>>,
-    workers: Vec<JoinHandle<ParallelSortWorker>>,
-    generator: Option<JoinHandle<()>>,
+    fetcher: Option<JoinHandle<Owned<Box<dyn Executor>>>>,
+    workers: Vec<JoinHandle<Owned<ParallelSortWorker>>>,
+    generator: Option<JoinHandle<Owned<()>>>,
 }
 
 impl ParallelTasks {
@@ -237,6 +242,15 @@ pub struct SortExec {
     executor_concurrency: i64,
     /// Set by [`SortExec::set_unparallel_for_test`].
     unparallel_for_test: bool,
+    /// Tests: the sender handed to the next [`FinalDetach`], which sends once it has run and
+    /// is gone (see [`SortExec::last_owner_gone`]).
+    #[cfg(test)]
+    last_owner_gone_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// The executor's share of the final zero-and-detach of `mem_tracker` and `disk_tracker`
+    /// (made by `Open`, run and dropped by `Close`; every task of the parallel sort holds a
+    /// share too). It must stay the **last field**: fields are dropped in declaration order,
+    /// so the executor's share goes only after everything else it owns.
+    final_detach: Option<Arc<FinalDetach>>,
 }
 
 /// A sort executor of `by_items` over the base executor `base` (Go's composite literal in
@@ -271,6 +285,9 @@ pub fn new_sort_exec(
         session_mem_bytes_limit,
         executor_concurrency,
         unparallel_for_test: false,
+        #[cfg(test)]
+        last_owner_gone_tx: parking_lot::Mutex::new(None),
+        final_detach: None,
     }
 }
 
@@ -516,7 +533,7 @@ impl SortExec {
     /// The child moves into the fetcher until `Close` gets it back. The merger `Open` made
     /// gets the sort keys `Next` has just built: Go's merger calls the method value
     /// `e.lessRow`, which reads them when it compares.
-    // go: SortExec.fetchChunksParallel L2 (tasks kept for Close; the child moves into the fetcher; the merger gets the sort keys built by Next, see the comment [M-GO, M-WG])
+    // go: SortExec.fetchChunksParallel L2 (tasks kept for Close and holding a share of the final detach; the child moves into the fetcher; the merger gets the sort keys built by Next, see the comment [M-GO, M-WG])
     fn fetch_chunks_parallel(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let spawner = match Spawner::new(ctx) {
             Ok(spawner) => spawner,
@@ -570,6 +587,7 @@ impl SortExec {
             .take()
             .expect("Open made the chunk channel");
         let max_chunk_size = self.max_chunk_size() as usize;
+        let share = self.final_detach.clone();
 
         for i in 0..self.parallel.workers.len() {
             let mut worker = new_parallel_sort_worker(
@@ -585,11 +603,16 @@ impl SortExec {
                 Arc::clone(&spill_helper),
                 ctx.clone(),
             );
-            let handle = spawner.run_in(&workers_waiter, "parallel sort worker", async move {
+            let worker = async move {
                 worker.run().await;
                 worker.exit();
                 worker
-            });
+            };
+            let handle = spawner.run_in(
+                &workers_waiter,
+                "parallel sort worker",
+                OwnedTask::new(worker, share.clone()),
+            );
             self.parallel.tasks.workers.push(handle);
         }
 
@@ -607,8 +630,11 @@ impl SortExec {
             mem_tracker,
             spill_helper: Arc::clone(&spill_helper),
         };
-        self.parallel.tasks.fetcher =
-            Some(spawner.run_in(&fetcher_waiter, "parallel sort fetcher", fetcher.run()));
+        self.parallel.tasks.fetcher = Some(spawner.run_in(
+            &fetcher_waiter,
+            "parallel sort fetcher",
+            OwnedTask::new(fetcher.run(), share.clone()),
+        ));
 
         let mut merger = self.parallel.merger.take();
         if let Some(merger) = &mut merger {
@@ -626,7 +652,10 @@ impl SortExec {
         };
         self.parallel.tasks.generator = Some(spawner.spawn(
             "parallel sort result generator",
-            generator.generate_result(vec![workers_waiter, fetcher_waiter]),
+            OwnedTask::new(
+                generator.generate_result(vec![workers_waiter, fetcher_waiter]),
+                share,
+            ),
         ));
         Ok(())
     }
@@ -779,6 +808,10 @@ impl Executor for SortExec {
             }
             self.disk_tracker = Some(disk_tracker);
         }
+        // The guard of this run (`Close` runs and drops the guard of the run before).
+        if self.final_detach.is_none() {
+            self.final_detach = Some(self.new_final_detach());
+        }
 
         self.is_unparallel = false;
         if self.unparallel_for_test {
@@ -895,14 +928,18 @@ impl Executor for SortExec {
             }
         }
 
-        if let Some(mem_tracker) = &self.mem_tracker {
-            mem_tracker.replace_bytes_used(0)?;
-            mem_tracker.detach_without_resetting_killer()?;
+        // Every task has been joined: the executor is the last owner of the trackers, so the
+        // final zero-and-detach runs here. A failure keeps the guard, so that its last owner
+        // tries again.
+        let final_detach = self
+            .final_detach
+            .take()
+            .unwrap_or_else(|| self.new_final_detach());
+        if let Err(err) = final_detach.zero_and_detach() {
+            self.final_detach = Some(final_detach);
+            return Err(err);
         }
-        if let Some(disk_tracker) = &self.disk_tracker {
-            disk_tracker.replace_bytes_used(0)?;
-            disk_tracker.detach_without_resetting_killer()?;
-        }
+        drop(final_detach);
 
         // A task that did not complete (join_err) may have taken the child with it; the
         // child is closed when it is back, and the task's error comes first.
@@ -918,10 +955,15 @@ impl Executor for SortExec {
     }
 }
 
-/// Aborts in-flight parallel tasks and zeroes/detaches memory trackers without resetting `SqlKiller`
-/// when `SortExec` is dropped without `close` (e.g. a statement future cancelled mid-`.await`).
+/// Aborts in-flight parallel tasks when `SortExec` is dropped without `close` (e.g. a
+/// statement future cancelled mid-`.await`). `abort()` does not wait for a task to end (one in
+/// the middle of a poll on another thread runs on until its next `.await`, and an aborted
+/// task's future is dropped later on the runtime), so the trackers are not zeroed and
+/// detached here: the executor's share of the [`FinalDetach`] (its last field) goes after the
+/// rest of its fields, and the last of the executor and its tasks to go runs it, without
+/// resetting `SqlKiller`. Go has no such path (a goroutine is never dropped).
 impl Drop for SortExec {
-    // glue: N3 §3.1/§3.5 & A1 (drop-safety guard preserves in-flight SqlKiller signal)
+    // glue: N3 §3.1/§3.5 & A1 (drop-safety guard; the tracker detach is left to the last owner)
     fn drop(&mut self) {
         if let Some(finish_ch) = &self.finish_ch {
             finish_ch.send_replace(true);
@@ -939,14 +981,29 @@ impl Drop for SortExec {
         self.parallel.chunk_channel_tx = None;
         self.parallel.result_channel = None;
         self.parallel.result_channel_tx = None;
-        if let Some(mem_tracker) = &self.mem_tracker {
-            let _ = mem_tracker.replace_bytes_used(0);
-            let _ = mem_tracker.detach_without_resetting_killer();
+        // After `Close`, or without `Open` (the trackers of a top-n, which does not run the
+        // sort's `Open`), the trackers are zeroed and detached once more, by a guard of its
+        // own; no task exists then.
+        if self.final_detach.is_none() {
+            self.final_detach = Some(self.new_final_detach());
         }
-        if let Some(disk_tracker) = &self.disk_tracker {
-            let _ = disk_tracker.replace_bytes_used(0);
-            let _ = disk_tracker.detach_without_resetting_killer();
-        }
+    }
+}
+
+impl SortExec {
+    /// The guard of the final zero-and-detach of the executor's trackers (the memory
+    /// tracker, then the disk tracker).
+    // glue: constructor of the executor's FinalDetach (M-DEFER, A1)
+    fn new_final_detach(&self) -> Arc<FinalDetach> {
+        let trackers = [&self.mem_tracker, &self.disk_tracker]
+            .into_iter()
+            .flatten()
+            .map(Arc::clone)
+            .collect();
+        let final_detach = FinalDetach::new(trackers, None);
+        #[cfg(test)]
+        let final_detach = final_detach.notifying(self.last_owner_gone_tx.lock().take());
+        Arc::new(final_detach)
     }
 }
 
@@ -962,13 +1019,14 @@ impl SortExec {
         let fetcher = tasks.fetcher.take();
         let workers = std::mem::take(&mut tasks.workers);
         let generator = tasks.generator.take();
+        // The executor keeps its own share while it takes the values back.
         if let Some(h) = generator
             && let Err(e) = h.await
         {
             first_err.get_or_insert(join_error(e));
         }
         if let Some(h) = fetcher {
-            match h.await {
+            match h.await.map(Owned::into_value) {
                 Ok(child) => self.put_child_back(child),
                 Err(e) => {
                     first_err.get_or_insert(join_error(e));
@@ -976,7 +1034,7 @@ impl SortExec {
             }
         }
         for (i, h) in workers.into_iter().enumerate() {
-            match h.await {
+            match h.await.map(Owned::into_value) {
                 Ok(worker) => self.parallel.workers[i] = Some(worker),
                 Err(e) => {
                     first_err.get_or_insert(join_error(e));
@@ -1010,6 +1068,16 @@ impl SortExec {
             .max()
             .unwrap_or(1);
         (tasks, syncer, iters)
+    }
+
+    /// A receiver that completes once the final zero-and-detach of the next guard (made by
+    /// `Open`, or by the drop) has run and its last owner (the executor, or the last task of
+    /// the parallel sort once its future has been dropped) is gone.
+    // glue: test hook of FinalDetach
+    pub(crate) fn last_owner_gone(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.last_owner_gone_tx.lock() = Some(tx);
+        rx
     }
 }
 
