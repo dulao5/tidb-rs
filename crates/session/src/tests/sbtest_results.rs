@@ -2850,9 +2850,9 @@ fn in_with_colliding_constants_plans_the_access_path_as_go_does() {
 ///   by `builtinExtractDatetimeFromStringSig` (not vectorized). The 14 digits of
 ///   `20200100000000 + id * 1000000 + k * 100` are not a TIME (the hours overflow), so
 ///   `ParseDuration` falls back to the DATETIME 2020-01-0<id> 00:<k>:00 and keeps its clock;
-///   the DATETIME reading has the same clock and a year, so it wins (day * 10000 + hour * 100
-///   + minute). `k * 100 + 5` is the TIME 00:<k>:05 (four digits are no DATETIME with that
-///   clock): hour * 10000 + minute * 100 + second.
+///   the DATETIME reading has the same clock and a year, so it wins (day * 10000 +
+///   hour * 100 + minute). `k * 100 + 5` is the TIME 00:<k>:05 (four digits are no DATETIME
+///   with that clock): hour * 10000 + minute * 100 + second.
 ///
 /// `k * 100` is a valid TIME only while k < 60 (id 1 to 5 in the filters): from id 6 the
 /// minutes overflow, the CAST to TIME warns and `ParseDuration` in

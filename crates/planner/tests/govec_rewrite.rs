@@ -49,10 +49,10 @@ use tidb_types::datum::{self as dm, Datum};
 /// - D08.6 / D08.7 / D08.9: built-in function families whose classes are not ported yet
 ///   (string functions; time functions; CASE, IF / IFNULL / NULLIF, ROW, ...): the rewriter
 ///   builds the call, the registry stops it. LIKE and IN compare against Go since their
-///   function classes are ported.
+///   function classes are ported; so does EXTRACT (time functions).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D08.6", 130),
-    ("D08.7", 20),
+    ("D08.7", 18),
     ("D08.9", 447),
     ("D09.15", 4),
     ("D09.4", 2),
