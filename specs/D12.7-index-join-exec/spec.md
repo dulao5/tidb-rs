@@ -240,7 +240,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 8. **测试钩子**：failpoint（`inlNewInnerPanic`、`ConsumeRandomPanic`、`TestIssue30211`、`testIndexHashJoin*`、`TestIssue49692` 等）与 `runtime/trace` 区域不移植。
 9. **执行器计数器** `ExecutorCounterIndexLookUpJoin`：执行器的指标向量（D14.1）未移植，同其他执行器。
 10. **`buildKvRangesForIndexJoin` 的内存记账数值**（`builder.go` 的 `memTracker.Consume`，Go 单测 `TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker` 期望 25560）：Rust 是 18240。distsql 把区间换成 kv 区间时按 Rust 实际分配的容量记账（A1），Go 按 Go 切片的大小。移植的单测只比较"区间数翻倍时记账翻倍"的关系。只影响内存配额，不影响结果。
-11. **`finishJoinWorkers` 先记 `panicErr` 再取消**（`index_lookup_hash_join.go:199-220`）：Go 先 `cancelFunc()` 再加锁写 `panicErr`；Rust 先写再取消，保证主线程被取消唤醒时一定看到这个错误。Go 里主线程可能先看到通道关闭、漏掉错误（竞争），Rust 不会漏。
+11. **`finishJoinWorkers` 先记 `panicErr` 再取消**（`index_lookup_hash_join.go:199-220`）：Go 先 `cancelFunc()` 再加锁写 `panicErr`；Rust 先写再取消，保证主线程被取消唤醒时一定看到这个错误。Go 里主线程可能先看到通道关闭、漏掉错误（竞争），Rust 不会漏。见 #768（`upstream-pitfall`、`go-bug-fixed`，理论上的竞争，未在 Go 上复现）。
 12. **取结果时偏向结果通道**（`index_lookup_hash_join.go:305-313`）：Go 的 `select` 在结果与 ctx 取消同时就绪时随机选；Rust 的 `select!` 是 `biased`，先取结果。只影响取消与最后一个结果同时到达时的先后。
 13. **joiner 移进 worker**：Go 的 worker 共享执行器的 `joiners[i]`；Rust 把每个 joiner 移进它的 worker 任务，`Close` 时取回（再 `Open` 时还要用）。没有可见差异。
 
