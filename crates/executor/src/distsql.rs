@@ -3866,7 +3866,7 @@ mod tests {
                 Some("D06.4")
             );
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names.is_empty());
+            assert!(s.vars.stmt_ctx().index_names().is_empty());
         }
 
         // 2. Dynamic partition pruning -> blocked-by:D09.12
@@ -3898,7 +3898,7 @@ mod tests {
                 Some("D09.12")
             );
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names.is_empty());
+            assert!(s.vars.stmt_ctx().index_names().is_empty());
         }
 
         // 3. Cached table -> blocked-by:D06.4
@@ -3927,7 +3927,7 @@ mod tests {
                 Some("D06.4")
             );
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names.is_empty());
+            assert!(s.vars.stmt_ctx().index_names().is_empty());
         }
 
         // 4. Correlated column in access condition -> blocked-by:D10.1
@@ -3961,7 +3961,7 @@ mod tests {
                 Some("D10.1")
             );
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names.is_empty());
+            assert!(s.vars.stmt_ctx().index_names().is_empty());
         }
     }
 
@@ -4828,8 +4828,8 @@ mod tests {
             );
             assert!(!ti.use_table_look_up.load(Ordering::SeqCst));
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names.is_empty());
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().index_names().is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
         // 2. Dynamic partition pruning -> blocked-by:D09.12
@@ -4860,8 +4860,8 @@ mod tests {
                 Some("D09.12")
             );
             assert!(!ti.use_table_look_up.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names.is_empty());
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().index_names().is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
         // 3. Cached table -> blocked-by:D06.4
@@ -4888,8 +4888,8 @@ mod tests {
                 Some("D06.4")
             );
             assert!(!ti.use_table_look_up.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names.is_empty());
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().index_names().is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
         // 4. Correlated column in access condition -> blocked-by:D10.1
@@ -4922,8 +4922,8 @@ mod tests {
                 Some("D10.1")
             );
             assert!(!ti.use_table_look_up.load(Ordering::SeqCst));
-            assert!(s.vars.stmt_ctx().index_names.is_empty());
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().index_names().is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
     }
 

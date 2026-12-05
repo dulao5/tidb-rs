@@ -1270,7 +1270,7 @@ async fn replay_index_reader(args: &[Value]) -> Result<Value, Error> {
         ir.set_dummy();
     }
     let tbl_id_check = ir.table().unwrap().meta().id;
-    let index_names = sctx.vars.stmt_ctx().index_names.clone();
+    let index_names = sctx.vars.stmt_ctx().index_names();
     let output_offsets = ir.dag_pb.get_output_offsets().to_vec();
 
     let reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2459,8 +2459,8 @@ async fn replay_index_lookup(args: &[Value]) -> Result<Value, Error> {
         ilu.set_dummy();
     }
     let tbl_id_check = ilu.table().unwrap().meta().id;
-    let index_names = sctx.vars.stmt_ctx().index_names.clone();
-    let table_ids = sctx.vars.stmt_ctx().table_ids.clone();
+    let index_names = sctx.vars.stmt_ctx().index_names();
+    let table_ids = sctx.vars.stmt_ctx().table_ids();
 
     let exec_ctx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
     let mut err_str = String::new();

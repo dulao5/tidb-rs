@@ -1387,7 +1387,7 @@ mod tests {
             );
             assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
             assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("DEF.MPP"));
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
             assert!(!s.vars.stmt_ctx().is_tikv.load(Ordering::SeqCst));
         }
 
@@ -1424,7 +1424,7 @@ mod tests {
             );
             assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
             assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("D06.4"));
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
         // 4. Dynamic partition -> D09.12
@@ -1446,7 +1446,7 @@ mod tests {
             );
             assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
             assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("D09.12"));
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
         // 5. Correlated column in access condition -> D10.1
@@ -1505,7 +1505,7 @@ mod tests {
             let mut b = new_executor_builder(&s, Some(cis), Arc::new(TelemetryInfo::default()));
             assert!(b.build(&mut s, Some(&plan_ref)).await.is_none());
             assert_eq!(blocked_by(b.err.as_ref().unwrap()), Some("D06.4"));
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
     }
 
@@ -1826,7 +1826,7 @@ mod tests {
                     .contains("table id 42 not found in infoschema"),
                 "unexpected error: {err}"
             );
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
         // 2. Builder whose InfoSchema cannot resolve table_id (e.g. lazy-load miss) fails.
@@ -1845,7 +1845,7 @@ mod tests {
                     .contains("table id 42 not found in infoschema"),
                 "unexpected error: {err}"
             );
-            assert!(s.vars.stmt_ctx().table_ids.is_empty());
+            assert!(s.vars.stmt_ctx().table_ids().is_empty());
         }
 
         // 3. Direct build_kv_req with table == None returns an error (no table id 0 fallback).

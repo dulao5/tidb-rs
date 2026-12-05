@@ -29,7 +29,7 @@
 | # | 任务 | 块 | 函数 / Go 行 | 依赖 | 替换 PoC | 完成条件 | 状态 |
 |---|---|---|--:|---|---|---|---|
 | VSJ-10 | 表达式函数：`LIKE`、`EXTRACT`、`DATE_ADD/SUB` 全族、`CASE`、`IN` | D08.6、D08.7、D08.9 | 152 / 4,003 | VSJ-03、VSJ-05a、VSJ-06 合入（在途上限，plan §7.1） | none | 每个函数类 govec 0 diff 并加入 `PORTED_FUNCTION_CLASSES`；可按函数类拆多个 PR | 待开始 |
-| VSJ-11 | MergeJoin 执行器（Q12） | D12.8 | 12 / 395 | VSJ-04 | none | 单测覆盖内外侧分组、NULL 键、外连接 | 待开始 |
+| VSJ-11 | MergeJoin 执行器（Q12） | D12.8 | 12 / 395 | VSJ-04 | none | 单测覆盖内外侧分组、NULL 键、外连接 | 已实现，待评审（issue #771；spec `specs/D12.8-merge-join/spec.md`；converge D12.8 12/12；Core + 外壳（`merge_join_core.rs` / `merge_join.rs`）与 `buildMergeJoin`，删除 builder 默认分支对 MergeJoin 的 D12.0 覆盖；`StatementContext` 的 `TableIDs` / `IndexNames` 改为内部可变，多子节点 builder 不再 panic（spec §4.6）；新增登记过的桩：内侧行容器落盘动作的注释桩（D01.10，同 hash join），棘轮 executor 107 → 108；单测 12 个执行器测试（含 1500 组随机差分）+ 移植的 Go 单测 `TestMergeJoinRequiredRows` + 会话测试 `join_on_the_primary_key_runs_as_a_merge_join`；会话回退测试的 join 用例改为笛卡尔积（仍停在 D12.0）；govec 不加（spec §5.2）；超额不落盘按 plan §9.1 决定 2 处理，R51 是否扩到 merge join 待负责人确认（spec §7.1）） |
 | VSJ-12 | 路由器放开派生表；第二期验收与收口 | glue（router） | — | VSJ-10、VSJ-11 | 原型派生表路径 | plan §6.3 | 待开始 |
 | VSJ-09 | join hint 告警、`popTableHints`；Stock-Level 带 hint 版 | D13.3 | 7 / 87 | D02.2 hint 语法、VSJ-05b | none | Stock-Level 带 hint 版 `tools/ab tpcc` 0 mismatch | 等 D02.2 |
 
