@@ -1400,12 +1400,49 @@ impl LogicalPlan for LogicalJoin {
     }
 
     /// ExplainInfo implements Plan interface.
-    // glue: stub of LogicalJoin.ExplainInfo, blocked-by:D10.9 (expression.SortedExplainExpressionList and the %v of the equal conditions)
-    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> Result<String, Error> {
-        Err(blocked(
-            "D10.9",
-            "LogicalJoin.ExplainInfo (SortedExplainExpressionList)",
-        ))
+    ///
+    /// `%v` of `p.EqualConditions` (`[]*ScalarFunction`) is `[` and each element's
+    /// `String()` separated by spaces, then `]`.
+    // go: LogicalJoin.ExplainInfo L1 [M-CTX]
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> Result<String, Error> {
+        let eval_ctx = ctx.eval_ctx();
+        let mut buffer = String::from(self.join_type.string());
+        if !self.equal_conditions.is_empty() {
+            buffer.push_str(", equal:[");
+            for (i, cond) in self.equal_conditions.iter().enumerate() {
+                if i != 0 {
+                    buffer.push(' ');
+                }
+                let sf = cond.as_scalar_function().expect("eq condition");
+                buffer.push_str(&String::from_utf8_lossy(&sf.to_string()));
+            }
+            buffer.push(']');
+        }
+        if !self.left_conditions.is_empty() {
+            let s = tidb_expression::explain::sorted_explain_expression_list(
+                &*eval_ctx,
+                &self.left_conditions,
+            );
+            buffer.push_str(", left cond:");
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        }
+        if !self.right_conditions.is_empty() {
+            let s = tidb_expression::explain::sorted_explain_expression_list(
+                &*eval_ctx,
+                &self.right_conditions,
+            );
+            buffer.push_str(", right cond:");
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        }
+        if !self.other_conditions.is_empty() {
+            let s = tidb_expression::explain::sorted_explain_expression_list(
+                &*eval_ctx,
+                &self.other_conditions,
+            );
+            buffer.push_str(", other cond:");
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        }
+        Ok(buffer)
     }
 
     /// ReplaceExprColumns implements base.LogicalPlan interface.

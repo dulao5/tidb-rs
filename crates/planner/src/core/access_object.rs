@@ -27,7 +27,7 @@ use crate::core::physical_plans::{
     PhysPlanPartInfo, PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader,
     PhysicalTableScan,
 };
-use crate::core::point_get_plan::PointGetPlan;
+use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::planctx::PlanCtx;
 
 /// DynamicPartitionAccessObject represents the partitions accessed by the children of this
@@ -337,6 +337,51 @@ impl PointGetPlan {
             } else if let Some(pi) = self.tbl_info.get_partition_info() {
                 let definitions = pi.definitions.as_deref().unwrap_or(&[]);
                 res.partitions = vec![definitions[idx as usize].name.o.clone()];
+            }
+        }
+        if let Some(index_info) = &self.index_info {
+            let index = IndexAccess {
+                name: index_info.name.o.clone(),
+                is_clustered_index: index_info.primary && self.tbl_info.is_common_handle,
+                cols: index_access_cols(
+                    &self.tbl_info,
+                    index_info.columns.as_deref().unwrap_or(&[]),
+                ),
+            };
+            res.indexes = vec![index];
+        }
+        Box::new(res)
+    }
+}
+
+impl BatchPointGetPlan {
+    /// AccessObject implements physicalScan interface.
+    ///
+    /// Go indexes `p.TblInfo.Partition.Definitions` (a nil partition info panics); a batch
+    /// point get of a partitioned table stops before it is built (D09.12), so its
+    /// `PartitionIdxs` are empty here.
+    // go: BatchPointGetPlan.AccessObject L1
+    pub fn access_object(&self) -> Box<dyn AccessObject> {
+        let mut res = ScanAccessObject {
+            database: self.db_name.clone(),
+            table: self.tbl_info.name.o.clone(),
+            ..Default::default()
+        };
+        let unique_idx: std::collections::BTreeSet<isize> =
+            self.partition_idxs.iter().copied().collect();
+        if !unique_idx.is_empty() {
+            // The keys of Go's map, sorted (sort.Ints).
+            let definitions = self
+                .tbl_info
+                .partition
+                .as_ref()
+                .expect("runtime error: invalid memory address or nil pointer dereference")
+                .definitions
+                .as_deref()
+                .unwrap_or(&[]);
+            for idx in unique_idx {
+                res.partitions
+                    .push(definitions[idx as usize].name.o.clone());
             }
         }
         if let Some(index_info) = &self.index_info {

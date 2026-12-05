@@ -1,7 +1,9 @@
 //! go-file: pkg/planner/core/explain.go
 //!
 //! The EXPLAIN text of the VS1+VS2 physical operators (`ExplainInfo`, `ExplainNormalizedInfo`,
-//! `OperatorInfo`, `TP`, `ExplainID`).
+//! `OperatorInfo`, `TP`, `ExplainID`) and of the physical joins (VS-Join work item VSJ-07:
+//! hash join, index join, index merge join, merge join; the index hash join uses the index
+//! join's, which Go promotes).
 
 #![allow(non_upper_case_globals)]
 
@@ -9,19 +11,25 @@ use std::sync::atomic::Ordering;
 
 use tidb_base::errors::{RedactLogDisable, RedactLogEnable, RedactLogMarker};
 use tidb_base::kv;
+use tidb_base::mysql::TypeLonglong;
 use tidb_expression::aggregation::explain_agg_func;
+use tidb_expression::ast_funcs as ast;
 use tidb_expression::explain::{
-    explain_expression_list, sorted_explain_expression_list,
+    explain_column_list, explain_expression_list, sorted_explain_expression_list,
     sorted_explain_expression_list_ignore_inlist, sorted_explain_normalized_expression_list,
 };
+use tidb_expression::scalar_function::new_function_base;
+use tidb_expression::{EvalContext, Expr, ExprRef};
 use tidb_sessionctx::stmtctx::StatementContext;
 use tidb_sessionctx::variable::tidb_vars::IgnoreInlistPlanDigest;
 use tidb_statistics::table::PseudoVersion;
+use tidb_types::field_type::new_field_type;
 
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, MPP, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalLimit, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableDual,
+    BasePhysicalAgg, MPP, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
+    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableDual,
     PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::planctx::PlanCtx;
@@ -564,6 +572,264 @@ fn base_physical_agg_explain_info_impl(
 // go: basePhysicalAgg.ExplainNormalizedInfo L1 [M-CTX]
 pub fn base_physical_agg_explain_normalized_info(p: &BasePhysicalAgg, ctx: &PlanCtx<'_>) -> String {
     base_physical_agg_explain_info_impl(p, ctx, true)
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalIndexJoin.ExplainInfo L1 [M-CTX]
+pub fn index_join_explain_info(p: &PhysicalIndexJoin, ctx: &PlanCtx<'_>) -> String {
+    index_join_explain_info_impl(p, ctx, false, false)
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalIndexMergeJoin.ExplainInfo L1 [M-CTX]
+pub fn index_merge_join_explain_info(p: &PhysicalIndexMergeJoin, ctx: &PlanCtx<'_>) -> String {
+    index_join_explain_info_impl(&p.index_join, ctx, false, true)
+}
+
+/// The sorted EXPLAIN text of `exprs`: Go's local `sortedExplainExpressionList`, which is
+/// `expression.SortedExplainNormalizedExpressionList` (the context ignored) when
+/// `normalized`.
+// go-part: PhysicalIndexJoin.explainInfo L1 (the sortedExplainExpressionList closure, shared by the join explainInfo functions)
+fn join_sorted_explain_expression_list(
+    eval_ctx: &dyn EvalContext,
+    exprs: &[ExprRef],
+    normalized: bool,
+) -> Vec<u8> {
+    if normalized {
+        return sorted_explain_normalized_expression_list(exprs);
+    }
+    sorted_explain_expression_list(eval_ctx, exprs)
+}
+
+// go: PhysicalIndexJoin.explainInfo L1 [M-CTX]
+fn index_join_explain_info_impl(
+    p: &PhysicalIndexJoin,
+    ctx: &PlanCtx<'_>,
+    normalized: bool,
+    is_index_merge_join: bool,
+) -> String {
+    let expr_ctx = &*ctx.expr_ctx;
+    let eval_ctx = ctx.eval_ctx();
+    let mut buffer = String::from(p.join_type.string());
+    buffer.push_str(", inner:");
+    let inner = &PhysicalPlan::children(p)[p.inner_child_idx as usize];
+    if normalized {
+        buffer.push_str(inner.tp());
+    } else {
+        buffer.push_str(&inner.explain_id(Some(ctx.vars.stmt_ctx())));
+    }
+    if !p.outer_join_keys.is_empty() {
+        buffer.push_str(", outer key:");
+        let s = explain_column_list(&*eval_ctx, &p.outer_join_keys);
+        buffer.push_str(&String::from_utf8_lossy(&s));
+    }
+    if !p.inner_join_keys.is_empty() {
+        buffer.push_str(", inner key:");
+        let s = explain_column_list(&*eval_ctx, &p.inner_join_keys);
+        buffer.push_str(&String::from_utf8_lossy(&s));
+    }
+
+    if !p.outer_hash_keys.is_empty() && !is_index_merge_join {
+        let mut exprs: Vec<ExprRef> = Vec::with_capacity(p.outer_hash_keys.len());
+        for i in 0..p.outer_hash_keys.len() {
+            let args = vec![
+                Expr::Column((*p.outer_hash_keys[i]).clone()).into_ref(),
+                Expr::Column((*p.inner_hash_keys[i]).clone()).into_ref(),
+            ];
+            match new_function_base(expr_ctx, ast::EQ, new_field_type(TypeLonglong), args) {
+                Ok(expr) => exprs.push(expr),
+                Err(err) => {
+                    tidb_base::log_warn!("fail to NewFunctionBase", "error" => &err);
+                    // Go appends the nil expression and dereferences it below.
+                    panic!("runtime error: invalid memory address or nil pointer dereference");
+                }
+            }
+        }
+        buffer.push_str(", equal cond:");
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &exprs, normalized);
+        buffer.push_str(&String::from_utf8_lossy(&s));
+    }
+    if !p.left_conditions.is_empty() {
+        buffer.push_str(", left cond:");
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &p.left_conditions, normalized);
+        buffer.push_str(&String::from_utf8_lossy(&s));
+    }
+    if !p.right_conditions.is_empty() {
+        buffer.push_str(", right cond:");
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &p.right_conditions, normalized);
+        buffer.push_str(&String::from_utf8_lossy(&s));
+    }
+    if !p.other_conditions.is_empty() {
+        buffer.push_str(", other cond:");
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &p.other_conditions, normalized);
+        buffer.push_str(&String::from_utf8_lossy(&s));
+    }
+    buffer
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalIndexJoin.ExplainNormalizedInfo L1 [M-CTX]
+pub fn index_join_explain_normalized_info(p: &PhysicalIndexJoin, ctx: &PlanCtx<'_>) -> String {
+    index_join_explain_info_impl(p, ctx, true, false)
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalIndexMergeJoin.ExplainNormalizedInfo L1 [M-CTX]
+pub fn index_merge_join_explain_normalized_info(
+    p: &PhysicalIndexMergeJoin,
+    ctx: &PlanCtx<'_>,
+) -> String {
+    index_join_explain_info_impl(&p.index_join, ctx, true, true)
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalHashJoin.ExplainInfo L1 [M-CTX]
+pub fn hash_join_explain_info(p: &PhysicalHashJoin, ctx: &PlanCtx<'_>) -> String {
+    hash_join_explain_info_impl(p, ctx, false)
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalHashJoin.ExplainNormalizedInfo L1 [M-CTX]
+pub fn hash_join_explain_normalized_info(p: &PhysicalHashJoin, ctx: &PlanCtx<'_>) -> String {
+    hash_join_explain_info_impl(p, ctx, true)
+}
+
+/// `SortedExplainNormalizedScalarFuncList(p.EqualConditions)`: the equal conditions are
+/// already the `[]Expression` it converts them to (`PhysicalHashJoin` keeps them as
+/// expressions, all scalar functions), so the conversion is the identity. Go's
+/// `runtimeFilterList` is not carried (TiFlash MPP only, always nil here; see the type's
+/// doc), so its branch never writes.
+// go: PhysicalHashJoin.explainInfo L2 (the equal conditions are already expressions; runtimeFilterList is not carried, always nil)
+fn hash_join_explain_info_impl(
+    p: &PhysicalHashJoin,
+    ctx: &PlanCtx<'_>,
+    normalized: bool,
+) -> String {
+    let redact = ctx.vars.enable_redact_log.as_str();
+    let mut buffer = String::new();
+
+    if p.equal_conditions.is_empty() {
+        if p.na_equal_conditions.is_empty() {
+            buffer.push_str("CARTESIAN ");
+        } else {
+            buffer.push_str("Null-aware ");
+        }
+    }
+
+    buffer.push_str(p.join_type.string());
+
+    let eval_ctx = ctx.eval_ctx();
+    if !p.equal_conditions.is_empty() {
+        if normalized {
+            buffer.push_str(", equal:");
+            let s = sorted_explain_normalized_expression_list(&p.equal_conditions);
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        } else {
+            buffer.push_str(", equal:[");
+            for (i, equal_conditions) in p.equal_conditions.iter().enumerate() {
+                if i != 0 {
+                    buffer.push(' ');
+                }
+                let s = equal_conditions.string_with_ctx(&*eval_ctx, redact);
+                buffer.push_str(&String::from_utf8_lossy(&s));
+            }
+            buffer.push(']');
+        }
+    }
+    if !p.na_equal_conditions.is_empty() {
+        if normalized {
+            buffer.push_str(", equal:");
+            let s = sorted_explain_normalized_expression_list(&p.na_equal_conditions);
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        } else {
+            buffer.push_str(", equal:[");
+            for (i, na_equal_condition) in p.na_equal_conditions.iter().enumerate() {
+                if i != 0 {
+                    buffer.push(' ');
+                }
+                let s = na_equal_condition.string_with_ctx(&*eval_ctx, redact);
+                buffer.push_str(&String::from_utf8_lossy(&s));
+            }
+            buffer.push(']');
+        }
+    }
+    if !p.left_conditions.is_empty() {
+        if normalized {
+            buffer.push_str(", left cond:");
+            let s = sorted_explain_normalized_expression_list(&p.left_conditions);
+            buffer.push_str(&String::from_utf8_lossy(&s));
+        } else {
+            buffer.push_str(", left cond:[");
+            for (i, left_conditions) in p.left_conditions.iter().enumerate() {
+                if i != 0 {
+                    buffer.push(' ');
+                }
+                let s = left_conditions.string_with_ctx(&*eval_ctx, redact);
+                buffer.push_str(&String::from_utf8_lossy(&s));
+            }
+            buffer.push(']');
+        }
+    }
+    if !p.right_conditions.is_empty() {
+        buffer.push_str(", right cond:");
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &p.right_conditions, normalized);
+        buffer.push_str(&String::from_utf8_lossy(&s));
+    }
+    if !p.other_conditions.is_empty() {
+        buffer.push_str(", other cond:");
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &p.other_conditions, normalized);
+        buffer.push_str(&String::from_utf8_lossy(&s));
+    }
+    let stream_cnt = p.sp.base.tiflash_fine_grained_shuffle_stream_count;
+    if stream_cnt > 0 {
+        buffer.push_str(&format!(", stream_count: {stream_cnt}"));
+    }
+
+    // for runtime filter: p.runtimeFilterList is always empty (see the doc).
+    buffer
+}
+
+/// ExplainInfo implements Plan interface.
+// go: PhysicalMergeJoin.ExplainInfo L1 [M-CTX]
+pub fn merge_join_explain_info(p: &PhysicalMergeJoin, ctx: &PlanCtx<'_>) -> String {
+    merge_join_explain_info_impl(p, ctx, false)
+}
+
+// go: PhysicalMergeJoin.explainInfo L1 [M-CTX]
+fn merge_join_explain_info_impl(
+    p: &PhysicalMergeJoin,
+    ctx: &PlanCtx<'_>,
+    normalized: bool,
+) -> String {
+    let eval_ctx = ctx.eval_ctx();
+    let mut buffer = String::from(p.join_type.string());
+    if !p.left_join_keys.is_empty() {
+        let s = explain_column_list(&*eval_ctx, &p.left_join_keys);
+        buffer.push_str(&format!(", left key:{}", String::from_utf8_lossy(&s)));
+    }
+    if !p.right_join_keys.is_empty() {
+        let s = explain_column_list(&*eval_ctx, &p.right_join_keys);
+        buffer.push_str(&format!(", right key:{}", String::from_utf8_lossy(&s)));
+    }
+    if !p.left_conditions.is_empty() {
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &p.left_conditions, normalized);
+        buffer.push_str(&format!(", left cond:{}", String::from_utf8_lossy(&s)));
+    }
+    if !p.right_conditions.is_empty() {
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &p.right_conditions, normalized);
+        buffer.push_str(&format!(", right cond:{}", String::from_utf8_lossy(&s)));
+    }
+    if !p.other_conditions.is_empty() {
+        let s = join_sorted_explain_expression_list(&*eval_ctx, &p.other_conditions, normalized);
+        buffer.push_str(&format!(", other cond:{}", String::from_utf8_lossy(&s)));
+    }
+    buffer
+}
+
+/// ExplainNormalizedInfo implements Plan interface.
+// go: PhysicalMergeJoin.ExplainNormalizedInfo L1 [M-CTX]
+pub fn merge_join_explain_normalized_info(p: &PhysicalMergeJoin, ctx: &PlanCtx<'_>) -> String {
+    merge_join_explain_info_impl(p, ctx, true)
 }
 
 /// ExplainInfo implements Plan interface.

@@ -108,17 +108,17 @@ fn sysbench_cached_session() -> (Arc<MockStore>, Session) {
 /// expression), table alias, table, database; type, flen, decimal, flag and charset of its
 /// field type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Col {
-    name: String,
-    org_name: String,
-    table: String,
-    org_table: String,
-    schema: String,
-    tp: u8,
-    flen: isize,
-    decimal: isize,
-    flag: u32,
-    charset: String,
+pub(super) struct Col {
+    pub(super) name: String,
+    pub(super) org_name: String,
+    pub(super) table: String,
+    pub(super) org_table: String,
+    pub(super) schema: String,
+    pub(super) tp: u8,
+    pub(super) flen: isize,
+    pub(super) decimal: isize,
+    pub(super) flag: u32,
+    pub(super) charset: String,
 }
 
 fn col_of(f: &tidb_executor::glue::ResultField) -> Col {
@@ -211,10 +211,10 @@ fn int_col(name: &str, flen: isize) -> Col {
 }
 
 /// The result of a statement that ran: its columns and its rows.
-type Ran = (Vec<Col>, Vec<Vec<String>>);
+pub(super) type Ran = (Vec<Col>, Vec<Vec<String>>);
 
 /// Runs a text query to the end.
-fn run_text(s: &mut Session, sql: &str) -> Result<Ran, Error> {
+pub(super) fn run_text(s: &mut Session, sql: &str) -> Result<Ran, Error> {
     let mut rs = block_on(s.execute_stmt(parse(sql), sql))?.expect("a result set");
     let cols = rs.fields(s).unwrap().iter().map(col_of).collect();
     let rows = rows_of(s, &mut rs);
@@ -233,7 +233,7 @@ fn run_prepared(s: &mut Session, stmt_id: u32, params: Vec<Datum>) -> Result<Ran
     Ok((cols, rows))
 }
 
-fn texts(rows: &[&[&str]]) -> Vec<Vec<String>> {
+pub(super) fn texts(rows: &[&[&str]]) -> Vec<Vec<String>> {
     rows.iter()
         .map(|r| r.iter().map(|v| (*v).to_owned()).collect())
         .collect()

@@ -142,8 +142,8 @@ pub struct HashJoinV1Exec {
 }
 
 /// A hash join v1 executor over `base` (whose children are the two sides) (Go: the
-/// builder fills the struct; `buildHashJoin` is not ported, spec §3).
-// glue: Go struct literal HashJoinV1Exec{...} (the builder, buildHashJoin, waits for the physical join plan, spec §3)
+/// builder, `buildHashJoin`, fills the struct).
+// glue: Go struct literal HashJoinV1Exec{...} (filled by executorBuilder.buildHashJoin)
 pub fn new_hash_join_v1_exec(
     base: BaseExecutor,
     ctx_v1: HashJoinCtxV1,

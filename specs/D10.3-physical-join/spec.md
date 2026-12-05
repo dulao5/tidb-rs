@@ -349,6 +349,70 @@ tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`po
 2. **hint 路径的验证**：hint 由 D02.2 解析之前，index join hint 的强制 / 过滤 / 告警只有单元测试，没有 govec；D02.2 合入后在 `findbest` 中补带 hint 的记录。维护者已定：本项不等 D02.2，用会话变量覆盖 index join 的选择；hint 的 govec 记录由 VSJ-09（join hint）补。
 3. **派生表比 Go 多一个 `Projection`**（逻辑阶段，与 index join 无关）：子集列、聚合函数列和外侧派生表的几种形状下，tidb-rs 的逻辑计划比 Go 多一个 `Projection`。归因见 #752。合入 VSJ-01（#745）后复查：这些查询的计划都与 Go 相同，已加回 `sys/index_join`。
 
+## 12. join 与 BatchPointGet 的 EXPLAIN，路由器放开 JOIN（VS-Join 工作项 VSJ-07，issue #782）
+
+状态：已实现，待评审。第一期验收（plan §6.2，集群上 `tools/ab` 对比）由维护者在合入前运行，本项没有运行。
+
+### 12.1 范围
+
+`specs/VS-Join/functions.tsv` 中 item 为 VSJ-07 的 16 个函数（284 行 Go）：
+
+| 块 | 函数 | Rust 位置 |
+|---|---|---|
+| D09.3 | `LogicalJoin.ExplainInfo`（`logical_join.go:180`） | `crates/planner/src/logicalop/logical_join.rs`，替换原来的 `blocked-by:D10.9` 桩 |
+| D10.8 | `BatchPointGetPlan.ExplainInfo` / `ExplainNormalizedInfo` / `OperatorInfo`（`point_get_plan.go:553-580`） | `crates/planner/src/core/point_get_plan.rs` |
+| D10.9 | `BatchPointGetPlan.AccessObject`（`access_object.go`） | `crates/planner/src/core/access_object.rs` |
+| D10.9 | `PhysicalHashJoin` / `PhysicalIndexJoin` / `PhysicalMergeJoin` 的 `ExplainInfo`、`ExplainNormalizedInfo`、`explainInfo`，`PhysicalIndexMergeJoin` 的 `ExplainInfo`、`ExplainNormalizedInfo`（`explain.go`） | `crates/planner/src/core/explain.rs`；`physical_plans.rs` 中各 join 的 `PhysicalPlan` 实现把 `explain_info` / `explain_normalized_info` 分派过去（`PhysicalIndexHashJoin` 用嵌入的 `PhysicalIndexJoin` 的方法，Go 的方法提升） |
+
+converge（`--part specs/VS-Join/functions.tsv --item VSJ-07`）：D09.3 1/1、D10.8 3/3、D10.9 12/12。
+
+### 12.2 本项另外接上的部分
+
+1. **EXPLAIN 树的 Build / Probe 标签**：`FlatPhysicalPlan.flattenRecursively`（`flat_plan.go:265-299`）原来只移植了 `PhysicalLocalIndexLookUp` 一支，本项补上 `PhysicalHashJoin`（看 `UseOuterToBuild` 与 `InnerChildIdx`）、`PhysicalMergeJoin`（右外连接时左边是 Build）、`PhysicalIndexJoin` / `PhysicalIndexMergeJoin` / `PhysicalIndexHashJoin`（内侧是 Probe）。`PhysicalApply` 一支随 Apply 移植。没有这一步，join 的子节点没有 `(Build)` / `(Probe)` 后缀，也不按 build 侧在前调整顺序。
+2. **`common_plans.rs` 的 `getOperatorInfo`**：BatchPointGet 一支原来是 `blocked-by:D10.9` 桩，现在照 Go 输出 `AccessObject().String()` 与 `OperatorInfo(false)`（`EXPLAIN FORMAT = 'dot'` / `tidb_json` 等用到）。
+3. **`executorBuilder.buildHashJoin`**（D12.6，VSJ-04 留下的 `blocked-by:D10.1` 整函数桩）：VSJ-03 已合入物理 `PhysicalHashJoin`，路由器放开 JOIN 后会话层的 hash join 必须能执行，所以本项接上：建两个子执行器，然后照 Go 选 build / probe 侧、算 key 下标与类型（`SetFlag` 与等值条件的排序规则）、每个 probe worker 一个 `joiner`、`HashJoinCtxV1` 与 worker，最后 `new_hash_join_v1_exec`。`tidb_hash_join_version = optimized`（`UseHashJoinV2`）时 Go 还要看 `IsHashJoinV2Supported()` 与 `CanUseHashJoinV2()`，两者都属于 hash join v2（未移植），所以这一支在建子执行器之前停在 `blocked-by:D12.6`。默认值 `legacy` 不受影响。
+4. **路由器**（`crates/poc/session/src/router/precheck.rs`，plan §4.1 规则 b）：`single_table()` 换成按 FROM 子句遍历的检查，`JOIN`（内连接、左 / 右外连接、逗号连接、`USING` / `NATURAL`）交给新栈；ON 条件和其他表达式一样过表达式检查（子查询、未移植的函数、用户变量、参数标记照旧拒绝），表名照旧检查 `AS OF`。派生表（`FROM (SELECT ...)`，包括 join 中的派生表）仍然拒绝，归 VSJ-12。新栈还不支持的 join 形态都在打开执行器之前停在 `blocked`（1235），fallback 模式下回退到原型；会话回退测试 `every_fallback_point_restores_the_session` 的 join 用例换成 hash join v2（D12.6）与 index merge join（D12.7）两个边界。
+
+### 12.3 边界桩与棘轮
+
+- 删除：`logical_join.rs` `explain_info`（D10.9）、`common_plans.rs` BatchPointGet 的 EXPLAIN 分支（D10.9）、`builder.rs` `build_hash_join` 整函数桩（D10.1，计 2 处）。
+- 新增：`build_hash_join` 中 `UseHashJoinV2` 一支（`blocked-by:D12.6`，hash join v2）。
+- 棘轮：executor 108 → 107，planner 279 → 277，合计 454 → 451。
+
+### 12.4 govec
+
+tracker 的 `explain` 领域（`govec/domains/explain.go`）：
+
+- `plan` 新增 join 记录：hash join（等值、笛卡尔积、其他条件、左 / 右外连接）、merge join、index join / index hash join（内侧表、索引回表、Selection），五种格式（row / brief / verbose / dot / tidb_json），以及 redact 与 `IgnoreInlistPlanDigest` 变体；打开 `tidb_enable_index_merge_join` 的 index merge join 记录（row / brief / verbose）。记录显式设置 join 相关的会话变量（`opts.join`：`EnableINLJoinInnerMultiPattern`、`EnableIndexMergeJoin`），因为 `fbSession` 的上下文由多个领域共享。
+- 会话测试用的两张表（`sbtest1(id BIGINT NOT NULL PRIMARY KEY, c CHAR(120))`、`t2(a INT, b INT, KEY idx_a (a))`）上的 12 条语句（含 BatchPointGet），row 与 brief 两种格式，来源 `sys/session_join_plan`，会话测试的期望文本直接取自这些记录。
+- 新操作 `ljoin`：建出逻辑计划（`PlanBuilder.Build`，ONLY_FULL_GROUP_BY），前序遍历每个 `LogicalJoin` 的 `ExplainInfo`，14 条。
+- 覆盖：`plan` 的 GoFuncs 加上本项的 15 个 D10.8 / D10.9 函数，`ljoin` 覆盖 `LogicalJoin.ExplainInfo`；`postprocess_exempt.go`、`fastplan.go`、`selectbuild_exempt.go` 中这些函数的豁免删除。
+- arm64 本地生成 371 → 609 条，Rust 回放（`crates/planner/tests/govec_explain.rs`，新增 `ljoin` 与 `opts.join`）0 差异。amd64 向量等 tracker CI 生成后入库。
+
+### 12.5 测试
+
+- 会话测试（`crates/session/src/tests/join_results.rs`，新栈，严格模式）：
+  - `joins_return_go_rows_and_columns`：merge join（内连接）、hash join（内连接、左外连接、右外连接、两个点查的笛卡尔积、内侧是表达式的左外连接）、index hash join（外侧索引回表；左外连接；内侧索引回表）、index join、BatchPointGet，比较全部行和结果列的元数据（列名、原列名、表别名、原表名、库名、类型、长度、小数位、flag、字符集）。期望的元数据取自 Go 对同样两张表、同样语句的 `planner.Optimize` 输出（`colNames2ResultFields` 用计划 schema 列的 `RetType`），例如左外连接内侧的 `id` 去掉 NOT NULL（flag 4099 → 4098）。hash join 的输出顺序不固定，join 的行排序后比较；BatchPointGet 按 `IN` 列表去重后的顺序。
+  - `explain_of_joins_is_go_text`：上面每条语句的 `EXPLAIN` 与 `EXPLAIN FORMAT = 'brief'`，整行比较 Go 的文本。
+- `every_fallback_point_restores_the_session`：join 用例见 §12.2 第 4 条。
+- 路由器单测（`crates/poc/session/src/router/tests.rs`）：join 语句改为走新栈；新增拒绝用例：join 中的派生表、ON 中的子查询、ON 中未移植的函数、`AS OF`、用户变量、参数标记。
+- 会话测试的模拟 coprocessor 补上 `IntIsNull`（TiKV `int_is_null`），hash join 下推的 `not(isnull(...))` 要用。
+
+### 12.6 与 Go 的已知差异
+
+1. **`PhysicalHashJoin.explainInfo` 不输出 runtime filter**（`explain.go:729-737`）：`runtimeFilterList` 只在 TiFlash MPP 的 hash join 上生成（DEF.MPP），Rust 不带这个字段，等同于 Go 的空列表。
+2. **`UseHashJoinV2` 时停在 `blocked`**（§12.2 第 3 条）：Go 在 `CanUseHashJoinV2()` 为假时仍用 v1，Rust 一律停下回退，不会给出不同的结果。
+3. **分区表的 BatchPointGet**：`AccessObject` 照 Go 读 `PartitionIdxs`；分区裁剪结果不写回计划（D10.8 spec §9 第 1 条），分区表的批量点查本身停在 D06.4，到不了 EXPLAIN。
+
+### 12.7 发现
+
+没有复现到 Go 的错误结果。
+
+### 12.8 待决问题（维护者）
+
+1. `buildHashJoin` 属于 VSJ-04 的函数清单，本项把它的桩接上（§12.2 第 3 条），是否按此归属记录。
+2. `flattenRecursively` 属于第一个垂直切片已完成的函数（L2），本项补上 join 分支，标注仍是 L2（Apply 等分支随其算子）。
+
 ## 本文所用 ID
 
 - A3：实例计划缓存的设计例外
@@ -366,6 +430,8 @@ tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`po
 - D09.5：集合运算、CTE
 - D10.1：物理算子定义与 task；D10.3：物理计划枚举（本块的 join 部分）；D10.5：代价模型；D10.9：后处理（`ResolveIndices`、EXPLAIN）；D10.10：物理属性与优化器工具
 - DEF.MPP：TiFlash / MPP，推迟的范围
+- D06.4：分区表；D10.8：点查与批量点查；D12.6：hash join 执行器；D12.7：index join 执行器
+- VSJ-12：派生表
 - VSJ-01：join 逻辑优化方法与 join 基数估算；VSJ-02：join 重排；VSJ-03：本项（issue #735）；VSJ-04：HashJoin 执行器；VSJ-05a：index join 计划部分；VSJ-07：join 与 BatchPointGet 的 EXPLAIN、路由器放开 `JOIN`
 - N1：计划表示的设计（arena 与 `PlanId`、`Arc` 计划树）
 - M-SELF、M-CTX、M-EXPR、M-PLAN、M-FT、M-SHARE、M-IFACE、M-LOCK：`docs/porting/mappings.md` 中的映射规则
