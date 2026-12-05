@@ -24,6 +24,8 @@ use tidb_parser::types::FieldType;
 use tidb_types::field_type::new_field_type;
 
 use super::StreamAggExec;
+use super::core::HashAggKernel;
+use super::core::kernel::{set_test_kernel, set_test_seed};
 use crate::adapter::TelemetryInfo;
 use crate::adapter::tests::MockSession;
 use crate::builder::new_executor_builder;
@@ -450,6 +452,74 @@ async fn build_stream_agg_approx_count_distinct() {
     e.close().await.unwrap();
 }
 
+// ---------------------------------------------------------------- kernels (N6)
+
+/// The kernels every HashAgg test runs under (N6 spec §6.1 C1): the faithful port, the flat
+/// table, and both with any disagreement failing the statement.
+pub(crate) const KERNELS: [HashAggKernel; 3] = [
+    HashAggKernel::Faithful,
+    HashAggKernel::Flat,
+    HashAggKernel::CompareStrict,
+];
+
+/// Sets the kernel and a fixed hash seed of the hash aggregations opened on this thread until
+/// dropped.
+pub(crate) struct KernelGuard;
+
+impl KernelGuard {
+    pub(crate) fn set(k: HashAggKernel) -> Self {
+        set_test_kernel(Some(k));
+        set_test_seed(Some(0x0005_eed0_fa66));
+        KernelGuard
+    }
+}
+
+impl Drop for KernelGuard {
+    fn drop(&mut self) {
+        set_test_kernel(None);
+        set_test_seed(None);
+    }
+}
+
+/// The flat kernel's key batch of `input`, as one `Vec` per row (N6 spec §6.1 C3).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn key_batch_of(
+    eval_ctx: &dyn tidb_expression::context::EvalContext,
+    err_ctx: &tidb_sessionctx::errctx::Context,
+    loc: &Arc<tidb_base::gostd::time::Location>,
+    vec_enabled: bool,
+    st: &tidb_expression::expression::EvalState,
+    rpn: &mut tidb_expression::eval::RpnState,
+    input: &Chunk,
+    group_by_items: &[ExprRef],
+) -> Result<Vec<Vec<u8>>, Error> {
+    use super::core::KeyBuffer;
+    let mut b = super::core::key_batch::KeyBatch::default();
+    b.encode(
+        eval_ctx,
+        err_ctx,
+        loc,
+        vec_enabled,
+        st,
+        rpn,
+        input,
+        group_by_items,
+    )?;
+    Ok((0..b.num_keys()).map(|i| b.key(i).to_vec()).collect())
+}
+
+/// Runs `f` once under each of [`KERNELS`].
+pub(crate) async fn each_kernel<F, Fut>(f: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    for k in KERNELS {
+        let _g = KernelGuard::set(k);
+        f().await;
+    }
+}
+
 // ---------------------------------------------------------------- HashAgg (Part B1)
 
 fn build_hash_agg(
@@ -531,6 +601,10 @@ fn unparallel_ctx() -> MockSession {
 
 #[tokio::test]
 async fn hash_agg_unparallel_groups_and_order() {
+    each_kernel(hash_agg_unparallel_groups_and_order_once).await;
+}
+
+async fn hash_agg_unparallel_groups_and_order_once() {
     let sctx = unparallel_ctx();
     let ctx = exec_ctx(&sctx);
     let tps = child_types();
@@ -557,6 +631,10 @@ async fn hash_agg_unparallel_groups_and_order() {
 
 #[tokio::test]
 async fn hash_agg_unparallel_empty_input_and_distinct() {
+    each_kernel(hash_agg_unparallel_empty_input_and_distinct_once).await;
+}
+
+async fn hash_agg_unparallel_empty_input_and_distinct_once() {
     let sctx = unparallel_ctx();
     let ectx = exec_ctx(&sctx);
     let tps = child_types();
@@ -605,6 +683,10 @@ async fn hash_agg_unparallel_empty_input_and_distinct() {
 
 #[tokio::test]
 async fn hash_agg_unparallel_spill_action_and_boundary() {
+    each_kernel(hash_agg_unparallel_spill_action_and_boundary_once).await;
+}
+
+async fn hash_agg_unparallel_spill_action_and_boundary_once() {
     use std::sync::atomic::AtomicUsize;
     use tidb_memory::action::{ActionOnExceed, BaseOOMAction, DefSpillPriority};
     use tidb_memory::tracker::Tracker;
@@ -704,6 +786,10 @@ async fn hash_agg_unparallel_spill_action_and_boundary() {
 ///   without error, detaching cleanly afterward.
 #[tokio::test]
 async fn hash_agg_action_on_exceed_priority_chains() {
+    each_kernel(hash_agg_action_on_exceed_priority_chains_once).await;
+}
+
+async fn hash_agg_action_on_exceed_priority_chains_once() {
     use std::sync::atomic::Ordering;
     use tidb_memory::action::{
         ActionOnExceed, ActionRef, BaseOOMAction, DefRateLimitPriority, DefSpillPriority,
@@ -921,6 +1007,10 @@ fn test_hash_agg_runtime_stat() {
 /// Executor-level port of Go's `TestParallelHashAgg` case-variant keys (`aggregate_test.go:388`).
 #[tokio::test]
 async fn test_parallel_hash_agg_case_variants() {
+    each_kernel(test_parallel_hash_agg_case_variants_once).await;
+}
+
+async fn test_parallel_hash_agg_case_variants_once() {
     use tidb_base::mysql::TypeVarchar;
 
     let mut sctx = parallel_ctx(4, 4);
@@ -998,6 +1088,10 @@ async fn test_parallel_hash_agg_case_variants() {
 
 #[tokio::test]
 async fn hash_agg_parallel_multi_agg_avg_empty_and_stats() {
+    each_kernel(hash_agg_parallel_multi_agg_avg_empty_and_stats_once).await;
+}
+
+async fn hash_agg_parallel_multi_agg_avg_empty_and_stats_once() {
     use tidb_execdetails::execdetails::RuntimeStatsColl;
 
     let mut sctx = parallel_ctx(3, 3);
@@ -1095,6 +1189,10 @@ impl Executor for FaultySource {
 /// exceeded) plus stats registration on Close error (spec §4.5, §5.3).
 #[tokio::test]
 async fn hash_agg_parallel_error_panic_quota_and_close_stats() {
+    each_kernel(hash_agg_parallel_error_panic_quota_and_close_stats_once).await;
+}
+
+async fn hash_agg_parallel_error_panic_quota_and_close_stats_once() {
     use tidb_execdetails::execdetails::RuntimeStatsColl;
 
     let tps = child_types();
@@ -1187,6 +1285,10 @@ async fn hash_agg_parallel_error_panic_quota_and_close_stats() {
 /// Close, and Close future dropped mid-await.
 #[tokio::test]
 async fn hash_agg_parallel_lifecycle_and_cancellation() {
+    each_kernel(hash_agg_parallel_lifecycle_and_cancellation_once).await;
+}
+
+async fn hash_agg_parallel_lifecycle_and_cancellation_once() {
     use std::pin::Pin;
     use std::task::{Context, Waker};
 
@@ -1366,6 +1468,10 @@ async fn hash_agg_parallel_lifecycle_and_cancellation() {
 /// 1-thread `tidb_runtime::Runtime` (`ExecPool`, spec §5.3).
 #[tokio::test(flavor = "current_thread")]
 async fn hash_agg_parallel_on_single_thread_runtime() {
+    each_kernel(hash_agg_parallel_on_single_thread_runtime_once).await;
+}
+
+async fn hash_agg_parallel_on_single_thread_runtime_once() {
     use tidb_runtime::{Runtime, RuntimeConfig};
 
     let tps = child_types();
@@ -1416,6 +1522,10 @@ async fn hash_agg_parallel_on_single_thread_runtime() {
 ///    spilling.
 #[tokio::test]
 async fn hash_agg_parallel_spill_boundary_and_fallback() {
+    each_kernel(hash_agg_parallel_spill_boundary_and_fallback_once).await;
+}
+
+async fn hash_agg_parallel_spill_boundary_and_fallback_once() {
     use std::sync::atomic::AtomicUsize;
     use tidb_memory::action::{ActionOnExceed, ActionRef, BaseOOMAction, DefSpillPriority};
     use tidb_memory::tracker::Tracker;
@@ -1522,6 +1632,10 @@ async fn hash_agg_parallel_spill_boundary_and_fallback() {
 /// until D01.10), at partial / final concurrency 2/2 and 5/5; every tracker is back to 0.
 #[tokio::test]
 async fn hash_agg_parallel_1mib_quota_with_worker_accounts() {
+    each_kernel(hash_agg_parallel_1mib_quota_with_worker_accounts_once).await;
+}
+
+async fn hash_agg_parallel_1mib_quota_with_worker_accounts_once() {
     let tps = child_types();
     let rows: Vec<(i64, f64)> = (0..60_000).map(|i| (i, i as f64)).collect();
     for (p, f) in [(2, 2), (5, 5)] {
@@ -1663,6 +1777,10 @@ fn test_get_group_key_enum_and_decimal() {
 /// `agg_spill_test.go`, spec §5.1): verifies no hangs and tracker returns to 0 on every run.
 #[tokio::test]
 async fn hash_agg_parallel_random_fail_and_reopen_stress() {
+    each_kernel(hash_agg_parallel_random_fail_and_reopen_stress_once).await;
+}
+
+async fn hash_agg_parallel_random_fail_and_reopen_stress_once() {
     let tps = child_types();
     let rows: Vec<(i64, f64)> = (0..1000).map(|i| (i % 200, i as f64)).collect();
     let input: Vec<Chunk> = rows.chunks(32).flat_map(|c| batches(&[c])).collect();
@@ -1729,6 +1847,10 @@ async fn hash_agg_parallel_random_fail_and_reopen_stress() {
 /// checkpointing.
 #[tokio::test]
 async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
+    each_kernel(hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once).await;
+}
+
+async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
     use tidb_chunk::ColAlloc;
     use tidb_memory::TrackedAlloc;
     use tidb_memory::sqlkiller::QueryInterrupted;
@@ -1946,22 +2068,24 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
             .unwrap(),
         );
         // Send two partial maps so mergeInputIntoResultMap enters the merge loop, and arm KILL.
-        let mut m1 = super::core::L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()));
-        let mut m2 = super::core::L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()));
-        let k1 =
-            super::agg_hash_executor::tracked_key_box(&[1u8], ColAlloc::Tracked(alloc.clone()));
-        let k2 =
-            super::agg_hash_executor::tracked_key_box(&[2u8], ColAlloc::Tracked(alloc.clone()));
-        m1.insert_group(
-            k1,
-            allocator_api2::vec::Vec::new_in(ColAlloc::Tracked(alloc.clone())),
+        let mut m1 = super::core::faithful::FaithfulGroupTable::new_in(
+            ColAlloc::Tracked(alloc.clone()),
+            &(),
         );
-        m2.insert_group(
-            k2,
-            allocator_api2::vec::Vec::new_in(ColAlloc::Tracked(alloc.clone())),
+        let mut m2 = super::core::faithful::FaithfulGroupTable::new_in(
+            ColAlloc::Tracked(alloc.clone()),
+            &(),
         );
-        input_tx.send(m1).await.unwrap();
-        input_tx.send(m2).await.unwrap();
+        m1.find_or_insert_new(&[1u8], 0, &[], 0).unwrap();
+        m2.find_or_insert_new(&[2u8], 0, &[], 0).unwrap();
+        input_tx
+            .send(super::core::KernelTable::Faithful(m1))
+            .await
+            .unwrap();
+        input_tx
+            .send(super::core::KernelTable::Faithful(m2))
+            .await
+            .unwrap();
         drop(input_tx);
 
         killer.send_kill_signal(QueryInterrupted);
@@ -1974,9 +2098,10 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
                 Arc::clone(&tracker),
                 alloc,
             ),
-            core: super::core::HashAggFinalCore::new(super::core::L1GroupTable::new_in(
+            core: super::core::HashAggFinalCore::new_in(
                 ColAlloc::Global,
-            )),
+                &super::core::KernelCtx::Faithful,
+            ),
             input_rx,
             output_tx,
             final_result_holder_rx: holder_rx,
@@ -2011,6 +2136,10 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill() {
 /// truncation) instead of Go v8.5.8's log-and-continue, which misaligns chunk columns or panics.
 #[tokio::test]
 async fn hash_agg_parallel_propagates_decimal_append_final_error() {
+    each_kernel(hash_agg_parallel_propagates_decimal_append_final_error_once).await;
+}
+
+async fn hash_agg_parallel_propagates_decimal_append_final_error_once() {
     use tidb_base::mysql::TypeNewDecimal;
     use tidb_types::MyDecimal;
 
@@ -2099,6 +2228,10 @@ async fn hash_agg_parallel_propagates_decimal_append_final_error() {
 /// leaked `Arc<Tracker>` / `TrackedAlloc` handles.
 #[tokio::test]
 async fn hash_agg_parallel_concurrent_data_and_child_error() {
+    each_kernel(hash_agg_parallel_concurrent_data_and_child_error_once).await;
+}
+
+async fn hash_agg_parallel_concurrent_data_and_child_error_once() {
     use tidb_base::mysql::TypeNewDecimal;
     use tidb_types::MyDecimal;
 
@@ -2241,6 +2374,10 @@ async fn hash_agg_parallel_concurrent_data_and_child_error() {
 /// non-empty final worker both drop `TrackedAlloc` / `Arc<Tracker>` with no leaked handles.
 #[tokio::test]
 async fn hash_agg_final_worker_empty_map_merge_drops_tracked_alloc() {
+    each_kernel(hash_agg_final_worker_empty_map_merge_drops_tracked_alloc_once).await;
+}
+
+async fn hash_agg_final_worker_empty_map_merge_drops_tracked_alloc_once() {
     use tidb_chunk::ColAlloc;
     use tidb_memory::TrackedAlloc;
 
@@ -2283,86 +2420,154 @@ async fn hash_agg_final_worker_empty_map_merge_drops_tracked_alloc() {
     assert_eq!(Arc::strong_count(&tracker), 1);
 }
 
-/// N6 microbenchmark (spec `specs/exceptions/N6-hashagg/spec.md` §6.3 P1; step 1 acceptance:
-/// within ±3% of the code before the split). The data shape of Go's
-/// `BenchmarkAggGroupByNDV` (`pkg/executor/benchmark_test.go`): 10⁶ rows of `(g BIGINT, v
+/// N6 microbenchmark (spec `specs/exceptions/N6-hashagg/spec.md` §6.3 P1). The data shape
+/// of Go's `BenchmarkAggGroupByNDV` (`pkg/executor/benchmark_test.go`): 10⁶ rows of `(g, v
 /// DOUBLE)` with `g` cycling through NDV values, `SUM(v)` + `FIRST_ROW(v)` grouped by `g`,
-/// concurrency 1 (unparallel) and 5 (5 partial, 5 final workers). Prints the median and the
-/// spread of `HASHAGG_BENCH_RUNS` runs (default 7) per case; it asserts nothing.
+/// concurrency 1 (unparallel) and 5 (5 partial, 5 final workers), for each kernel (`faithful`,
+/// `flat`) and key type (`int`: BIGINT; `str`: a 16-byte VARCHAR under `utf8mb4_bin`). Prints
+/// per case the median and spread of `HASHAGG_BENCH_RUNS` runs (default 7) of the wall time
+/// and of the process CPU time (`getrusage`), and the median peak of the operator's memory
+/// tracker (the group tables, the partial results and a few chunks); it asserts nothing.
 ///
 /// `cargo test -p tidb-executor --release --lib hashagg_bench -- --ignored --nocapture`
-/// (`HASHAGG_BENCH_NDV=1000,100000` to select cases).
+/// (`HASHAGG_BENCH_NDV=1000,100000`, `HASHAGG_BENCH_KERNELS=faithful,flat`, `HASHAGG_BENCH_KEYS=int,str`,
+/// `HASHAGG_BENCH_CONC=1,5` to select cases).
 // glue: N6 step 1 (P1 microbenchmark; a test because the mock session is crate-private)
 #[test]
 #[ignore = "benchmark: run with --release --ignored --nocapture"]
 fn hashagg_bench() {
+    use tidb_base::mysql::TypeVarchar;
+
     const ROWS: usize = 1_000_000;
     const CHUNK: usize = 1024;
-    let runs: usize = std::env::var("HASHAGG_BENCH_RUNS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7);
-    let ndvs: Vec<usize> = std::env::var("HASHAGG_BENCH_NDV")
-        .ok()
-        .map(|s| s.split(',').map(|v| v.trim().parse().unwrap()).collect())
-        .unwrap_or_else(|| vec![10, 1_000, 100_000, 1_000_000]);
+    fn list<T: std::str::FromStr>(var: &str, default: &str) -> Vec<T>
+    where
+        T::Err: std::fmt::Debug,
+    {
+        std::env::var(var)
+            .unwrap_or_else(|_| default.to_string())
+            .split(',')
+            .map(|v| v.trim().parse().unwrap())
+            .collect()
+    }
+    fn med(v: &mut [f64]) -> (f64, f64, f64) {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (v[v.len() / 2], v[0], v[v.len() - 1])
+    }
+    let runs: usize = list("HASHAGG_BENCH_RUNS", "7")[0];
+    let ndvs: Vec<usize> = list("HASHAGG_BENCH_NDV", "10,1000,100000,1000000");
+    let kernels: Vec<String> = list("HASHAGG_BENCH_KERNELS", "faithful,flat");
+    let keys: Vec<String> = list("HASHAGG_BENCH_KEYS", "int,str");
+    let concs: Vec<i64> = list("HASHAGG_BENCH_CONC", "1,5");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
         .build()
         .unwrap();
-    for &ndv in &ndvs {
-        for conc in [1i64, 5] {
-            let mut times = Vec::with_capacity(runs);
-            for _ in 0..runs {
-                let mut sctx = parallel_ctx(conc, conc);
-                sctx.vars.enable_parallel_hashagg_spill = false;
-                let tps = child_types();
-                let mut input = Vec::with_capacity(ROWS / CHUNK + 1);
-                let mut r = 0;
-                while r < ROWS {
-                    let n = CHUNK.min(ROWS - r);
-                    let mut chk = new_chunk_with_capacity(&tps, n);
-                    for i in r..r + n {
+    let mut str_ft = new_field_type(TypeVarchar);
+    str_ft.set_flen(16);
+    str_ft.set_charset("utf8mb4");
+    str_ft.set_collate("utf8mb4_bin");
+    for key in &keys {
+        let tps = match key.as_str() {
+            "int" => child_types(),
+            "str" => vec![str_ft.clone(), new_field_type(TypeDouble)],
+            other => panic!("unknown key type {other}"),
+        };
+        for &ndv in &ndvs {
+            let mut input = Vec::with_capacity(ROWS / CHUNK + 1);
+            let mut r = 0;
+            while r < ROWS {
+                let n = CHUNK.min(ROWS - r);
+                let mut chk = new_chunk_with_capacity(&tps, n);
+                for i in r..r + n {
+                    if key == "int" {
                         chk.append_int64(0, (i % ndv) as i64);
-                        chk.append_float64(1, i as f64);
+                    } else {
+                        chk.append_string(0, format!("key-{:012}", i % ndv).as_bytes());
                     }
-                    input.push(chk);
-                    r += n;
+                    chk.append_float64(1, i as f64);
                 }
-                let aggs = [
-                    desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
-                    desc(&sctx, ast::AggFuncFirstRow, col(&tps[1], 1), false),
-                ];
-                let (mut e, _, _) =
-                    build_hash_agg(&sctx, input, None, vec![col(&tps[0], 0)], &aggs);
-                let ectx = exec_ctx(&sctx);
-                let elapsed = rt.block_on(async {
-                    let start = std::time::Instant::now();
-                    exec::open(&ectx, &mut e).await.unwrap();
-                    let mut chk = exec::new_first_chunk(&e);
-                    let mut groups = 0usize;
-                    loop {
-                        e.next(&ectx, &mut chk).await.unwrap();
-                        if chk.num_rows() == 0 {
-                            break;
-                        }
-                        groups += chk.num_rows();
-                    }
-                    let elapsed = start.elapsed();
-                    e.close().await.unwrap();
-                    assert_eq!(groups, ndv);
-                    elapsed
-                });
-                times.push(elapsed.as_secs_f64() * 1e3);
+                input.push(chk);
+                r += n;
             }
-            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            eprintln!(
-                "hashagg_bench ndv={ndv:>7} conc={conc} median={:>8.2}ms min={:>8.2}ms max={:>8.2}ms runs={runs}",
-                times[runs / 2],
-                times[0],
-                times[runs - 1]
-            );
+            for &conc in &concs {
+                for kernel in &kernels {
+                    let _g = KernelGuard::set(kernel.parse().unwrap());
+                    let (mut wall, mut cpu, mut peak) = (Vec::new(), Vec::new(), Vec::new());
+                    for _ in 0..runs {
+                        let mut sctx = parallel_ctx(conc, conc);
+                        sctx.vars.enable_parallel_hashagg_spill = false;
+                        let aggs = [
+                            desc(&sctx, ast::AggFuncSum, col(&tps[1], 1), false),
+                            desc(&sctx, ast::AggFuncFirstRow, col(&tps[1], 1), false),
+                        ];
+                        let src = BatchSource {
+                            base: new_base_executor_v2(
+                                sctx.get_session_vars(),
+                                &sctx.sql_killer(),
+                                Some(schema_of(&tps)),
+                                1,
+                                Vec::new(),
+                            ),
+                            batches: input.clone(),
+                            ptr: 0,
+                            err_at: None,
+                            opened: Arc::new(AtomicBool::new(false)),
+                            closed: Arc::new(AtomicBool::new(false)),
+                            dropped: None,
+                        };
+                        let out: Vec<FieldType> =
+                            aggs.iter().map(|d| (*d.base.ret_tp).clone()).collect();
+                        let mut b =
+                            new_executor_builder(&sctx, None, Arc::new(TelemetryInfo::default()));
+                        let mut e = b
+                            .build_hash_agg_from_child_exec(
+                                &sctx,
+                                Some(Box::new(src)),
+                                &schema_of(&out),
+                                2,
+                                &[col(&tps[0], 0)],
+                                &aggs,
+                            )
+                            .expect("built hash agg");
+                        let ectx = exec_ctx(&sctx);
+                        let (w, c, p) = rt.block_on(async {
+                            let cpu0 = tidb_metrics::process::cpu_seconds().unwrap_or(0.0);
+                            let start = std::time::Instant::now();
+                            exec::open(&ectx, &mut e).await.unwrap();
+                            let mut chk = exec::new_first_chunk(&e);
+                            let mut groups = 0usize;
+                            loop {
+                                e.next(&ectx, &mut chk).await.unwrap();
+                                if chk.num_rows() == 0 {
+                                    break;
+                                }
+                                groups += chk.num_rows();
+                            }
+                            let w = start.elapsed().as_secs_f64() * 1e3;
+                            let c =
+                                (tidb_metrics::process::cpu_seconds().unwrap_or(0.0) - cpu0) * 1e3;
+                            let p = e.mem_tracker.max_consumed();
+                            e.close().await.unwrap();
+                            assert_eq!(groups, ndv);
+                            (w, c, p as f64)
+                        });
+                        wall.push(w);
+                        cpu.push(c);
+                        peak.push(p);
+                    }
+                    let (w, wmin, wmax) = med(&mut wall);
+                    let (c, cmin, cmax) = med(&mut cpu);
+                    let (p, _, _) = med(&mut peak);
+                    eprintln!(
+                        "hashagg_bench key={key} ndv={ndv:>7} conc={conc} kernel={kernel} \
+                         cpu={c:>8.2}ms [{cmin:.2},{cmax:.2}] wall={w:>8.2}ms [{wmin:.2},{wmax:.2}] \
+                         peak={:>9.0}KiB runs={runs}",
+                        p / 1024.0
+                    );
+                }
+            }
         }
     }
 }

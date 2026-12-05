@@ -32,7 +32,7 @@ use super::agg_spill::ParallelHashAggSpillHelper;
 use super::agg_util::{
     recovery_hash_agg, try_recycle_buffer, update_exec_time, update_wait_time, update_worker_time,
 };
-use super::core::{AggCtx, CoreErr, HashAggPartialCore, L1GroupTable};
+use super::core::{AggCtx, CoreErr, HashAggPartialCore, KernelTable};
 
 /// `HashAggPartialWorker` indicates the partial workers of parallel hash agg execution,
 /// the number of which is controlled by `tidb_hashagg_partial_concurrency`.
@@ -40,10 +40,10 @@ pub struct HashAggPartialWorker {
     pub(crate) base: BaseHashAggWorker,
     pub(crate) worker_id: usize,
     /// The synchronous algorithm state (group tables, group keys, evaluation state).
-    pub(crate) core: HashAggPartialCore<L1GroupTable>,
+    pub(crate) core: HashAggPartialCore,
 
     pub(crate) input_rx: mpsc::Receiver<Chunk>,
-    pub(crate) output_txs: Vec<mpsc::Sender<L1GroupTable>>,
+    pub(crate) output_txs: Vec<mpsc::Sender<KernelTable>>,
     pub(crate) global_output_tx: mpsc::Sender<AfFinalResult>,
 
     /// Transmits `HashAggInput` back to the data fetcher.

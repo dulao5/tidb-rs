@@ -145,7 +145,7 @@ impl Collector for ProcessCollector {
 }
 
 /// User + system CPU seconds of the whole process.
-fn cpu_seconds() -> Option<f64> {
+pub fn cpu_seconds() -> Option<f64> {
     let usage = nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_SELF).ok()?;
     let secs = |tv: nix::sys::time::TimeVal| tv.tv_sec() as f64 + tv.tv_usec() as f64 / 1e6;
     Some(secs(usage.user_time()) + secs(usage.system_time()))

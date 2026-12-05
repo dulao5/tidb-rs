@@ -119,6 +119,22 @@ When running alongside a TiDB cluster undergoing a rolling upgrade past v8.5.x, 
   - While refused, lightweight connection/protocol housekeeping commands (`COM_INIT_DB`, `COM_PING`, `COM_STMT_CLOSE`, `COM_STMT_RESET`, `COM_STMT_SEND_LONG_DATA`, `COM_STMT_FETCH`) still bypass statement admission so existing connections can switch databases, ping, or close/fetch handles cleanly, while queries (`COM_QUERY`), `PREPARE`, `EXECUTE`, `COM_FIELD_LIST`, and new connections during PD disconnect follow admission/health rules.
   - Tables isolated at L3 return `1105 (HY000)` on direct SQL/table lookup instead of degrading to `1146 Table doesn't exist`, and are omitted from `SHOW TABLES` and `information_schema` listings.
 
+## Implementation exceptions (internal, not visible to users)
+
+Exceptions to the function-by-function port that change no result, warning, error, EXPLAIN output, runtime stats or system variable. They are listed here because their specs require it; the design is in each spec.
+
+### Hash aggregation kernel (exception N6)
+
+Design in [`specs/exceptions/N6-hashagg/spec.md`](../specs/exceptions/N6-hashagg/spec.md) §4 and §5. tidb-rs has a second hash aggregation group table (a flat table with one 64-bit hash per row), chosen per process with the environment variable `TIDB_RS_HASHAGG_KERNEL=faithful|flat|compare|compare-strict`, read once. Unset or empty means `faithful`, the faithful port (the default). An unknown value makes every hash aggregation fail when it is opened; there is no silent fallback. There is no system variable.
+
+| Area | v8.5.8 behavior | tidb-rs behavior with `flat` | Why it is not visible |
+|---|---|---|---|
+| Which final worker gets a group | `murmur3(key) % final_concurrency` | `((foldhash(key) >> 32) * final_concurrency) >> 32`, with a hash seed drawn per statement | Every group still goes to exactly one final worker; only the assignment differs. |
+| Output order of the parallel path | Go map iteration order (random) | Each final worker emits its groups in first-merge order | The order was already undefined. The single-threaded path emits groups in first-appearance order with every kernel, as Go does. |
+| Memory accounting values (`tidb_mem_quota_query`, spill trigger) | Go's estimated sizes | Real allocated bytes (A1 `TrackedAlloc`, as with `faithful`); the flat table uses fewer bytes, so the same quota is reached later | A1 already counts different numbers from Go; checkpoint positions, error codes and texts are unchanged. |
+
+`compare` runs both tables on the same keys and returns the `faithful` result; a disagreement is logged at `error` (`hash aggregation kernels disagree`). `compare-strict` fails the statement with an internal error instead. These two values are diagnostics for tests and A/B runs.
+
 ## Transitional gaps (until the session layer is ported)
 
 tidb-rs still uses its prototype session layer until block D05.3. Until then:
