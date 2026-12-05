@@ -2710,8 +2710,11 @@ fn eval_tipb_expr(expr: &tipb::Expr, row: &[tidb_types::datum::Datum]) -> tidb_t
                     let bv = !b.is_null() && b.get_int64() != 0;
                     new_int_datum(i64::from(av || bv))
                 }
-                // `ISNULL` of an INT (TiKV `int_is_null`): 1 for NULL, else 0, never NULL.
-                tipb::ScalarFuncSig::IntIsNull => {
+                // `ISNULL` of an INT, a REAL or a string (TiKV `int_is_null`, `real_is_null`,
+                // `string_is_null`): 1 for NULL, else 0, never NULL.
+                tipb::ScalarFuncSig::IntIsNull
+                | tipb::ScalarFuncSig::RealIsNull
+                | tipb::ScalarFuncSig::StringIsNull => {
                     let a = eval_tipb_expr(&children[0], row);
                     new_int_datum(i64::from(a.is_null()))
                 }
