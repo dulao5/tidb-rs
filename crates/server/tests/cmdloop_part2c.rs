@@ -666,7 +666,9 @@ impl QueryCtx for CmdTestCtx {
         }
     }
     fn command_done(&mut self, _total: Duration) {
-        self.driver.command_done_calls.fetch_add(1, Ordering::SeqCst);
+        self.driver
+            .command_done_calls
+            .fetch_add(1, Ordering::SeqCst);
     }
     fn set_retrying(&mut self, retrying: bool) {
         self.retrying = retrying;

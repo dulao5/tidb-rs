@@ -346,7 +346,10 @@ async fn server_engine_command_done_releases_mdl_entry() {
     assert_eq!(env.sync.registry().in_flight(), 0);
     let mut ddl_a = go_spawn(&env.port, &format!("ALTER TABLE {DB}.a ADD COLUMN x INT"));
     let took = wait_child(&mut ddl_a, Duration::from_secs(20)).await;
-    assert!(took.is_some(), "DDL on a must not wait for an idle connection");
+    assert!(
+        took.is_some(),
+        "DDL on a must not wait for an idle connection"
+    );
     drop(ctx);
     env.stop().await;
 }
