@@ -87,19 +87,16 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// answering, or a new one, fails here: update the pin in the same PR. Set
 /// `GOVEC_POSTPROCESS_BLOCKED=1` to list the statements.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // String functions (LENGTH, LIKE).
-    ("missing D08.6", 12),
+    // String functions (LENGTH; LIKE compares against Go since it is ported).
+    ("missing D08.6", 6),
     // Virtual generated columns (table tg).
     ("missing D09.1", 18),
     // Partitioned tables (table tp).
     ("missing D09.12", 18),
-    // The index join queries with an IN list (the IN function, 4 queries) and with an EXISTS /
-    // IN / NOT EXISTS / NOT IN subquery (subqueries, 6 queries): 2 options each, 4 missing
-    // records per query.
-    ("missing D08.9", 16),
+    // The index join queries with an EXISTS / IN / NOT EXISTS / NOT IN subquery (subqueries,
+    // 6 queries): 2 options each, 4 missing records per query.
     ("missing D09.6", 24),
-    ("plan D08.6", 4),
-    ("plan D08.9", 8),
+    ("plan D08.6", 2),
     ("plan D09.1", 6),
     ("plan D09.12", 6),
     ("plan D09.6", 12),

@@ -22,6 +22,8 @@ tidb-model = { workspace = true }
 tidb-parser = { workspace = true }
 # exprctx (EvalContext, BuildContext, ParamValues), errctx (D00.1).
 tidb-sessionctx = { workspace = true }
+# util/set Float64Key: the float64 hash set of IN (the miscellaneous functions, D08.9).
+tidb-kv = { workspace = true }
 parking_lot = "0.12"
 # #[eval_fn] (N4 §3.2).
 tidb-expression-macros = { workspace = true }

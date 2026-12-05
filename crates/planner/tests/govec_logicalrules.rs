@@ -78,33 +78,17 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// same on both targets; constitution §7.3). A boundary that starts answering, or a new
 /// one, fails here: update the pin in the same PR.
 ///
-/// All are the IN builtin (D08.9: its function class is not ported, so tidb-rs cannot build
-/// or fold an `in(...)`): predicate simplification rebuilds the IN list of `a != c AND a IN
-/// (...)` (an error in tidb-rs), constant propagation folds `a = c AND a IN (...)` into a
-/// constant and the projection's column substitution rebuilds an IN over the projected
-/// expressions (tidb-rs keeps the condition). A step of a record whose input has an IN and
-/// whose result differs from Go's is counted here, not as a difference.
-const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("predicate_push_down:D08.9", 8),
-    ("predicate_simplification:D08.9", 8),
-];
+/// None since the IN function class (D08.9) is ported: the 16 steps that stopped at it
+/// (predicate simplification rebuilding the IN list of `a != c AND a IN (...)`, constant
+/// propagation folding `a = c AND a IN (...)`, the projection's column substitution
+/// rebuilding an IN) now compare equal to Go.
+const EXPECTED_BLOCKED: &[(&str, usize)] = &[];
 
 /// The DeriveTopNFromWindow steps where Go panics on a window without a frame and tidb-rs
 /// keeps the plan (ruling R52), in the committed vectors: every `row_number()` record with
 /// `tidb_opt_derive_topn` on, `tidb_enable_pipelined_window_function` off, and a filter
 /// that reaches the frame check (tracker `logicalrules.go` `lrWindow`).
 const EXPECTED_R52: usize = 28;
-
-/// Whether the record's input plan has an `in(...)` function (see `EXPECTED_BLOCKED`).
-fn has_in(v: &Value) -> bool {
-    match v {
-        Value::Object(m) => {
-            m.get("f").and_then(|f| f.get(0)).is_some_and(|n| n == "in") || m.values().any(has_in)
-        }
-        Value::Array(a) => a.iter().any(has_in),
-        _ => false,
-    }
-}
 
 fn vectors() -> String {
     format!(
@@ -849,13 +833,6 @@ fn replay(args: &[Value], out: &Value) -> Vec<(StepGot, Value)> {
                     got.push((StepGot::Blocked(b.to_string()), Value::Null));
                     break;
                 }
-                None if e
-                    .to_string()
-                    .contains("the function class of in is not ported yet") =>
-                {
-                    got.push((StepGot::Blocked("D08.9".to_string()), Value::Null));
-                    break;
-                }
                 None => {
                     got.push((StepGot::Plan(json!({"err": e.to_string()})), Value::Null));
                     break;
@@ -978,11 +955,6 @@ fn govec_logicalrules() {
                 StepGot::Plan(plan) => {
                     if plan == &w["plan"] {
                         steps_equal += 1;
-                    } else if has_in(&out["in"]) {
-                        *blocked
-                            .entry(format!("{}:D08.9", w["rule"].as_str().unwrap()))
-                            .or_default() += 1;
-                        break;
                     } else {
                         diffs.push(format!(
                             "{} {} step {i} {}: {}",

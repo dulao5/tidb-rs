@@ -726,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn check_col_can_use_index_propagates_blocked_instead_of_swallowing() {
+    fn check_col_can_use_index_builds_the_in_of_merged_points() {
         let mut vars = SessionVars::new(Box::new(DummyAcc));
         let mut ctx = PlanCtx::new(&mut vars, es::new_expr_context(vec![]));
         let col_a = make_col(1, 1, "test.t.a");
@@ -735,7 +735,9 @@ mod tests {
 
         // Build `(b = 1 OR b = 2) AND (b = 2 OR b = 1 OR b = 3)`:
         // ranger intersects the two multi-point DNF items on `b` into `{1, 2}` and calls
-        // `points2_eq_or_in_cond` -> `new_function("in")` -> `blocked-by:D08.9`.
+        // `points2_eq_or_in_cond` -> `new_function("in")` (the IN function class, D08.9; a
+        // boundary error until it was ported, which the rule propagates instead of swallowing).
+        // Every condition is an access condition of `idx_b`, whose first column is `b`.
         let b_expr = Expr::Column((*col_b).clone()).into_ref();
         let c1 = Expr::Constant(Constant::new(
             new_int_datum(1),
@@ -795,10 +797,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = MaxMinEliminator
+        let can = MaxMinEliminator
             .check_col_can_use_index(&ctx, ds_id, &col_b, vec![or1, or2])
-            .expect_err("blocked error from ranger must be propagated, not swallowed");
-        assert_eq!(blocked_by(&err), Some("D08.9"));
+            .expect("the ranger builds the IN of the merged points");
+        assert!(can);
     }
 
     #[test]

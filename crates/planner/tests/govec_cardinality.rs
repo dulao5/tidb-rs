@@ -75,13 +75,11 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 };
 
 /// The `selectivity` records that stop at a boundary, per block, in the committed vectors
-/// (the same on both targets; constitution §7.3, as VS1-10's preprocess replay). They must
-/// drop to 0 when the block lands: D08.9 (the IN builtin: the 32 records whose conditions
-/// contain `in(...)`, which the replay cannot build before the IN function class is ported).
-/// The 410 D10.4 records (range building) compare against Go since VS1-25. A boundary that
-/// starts answering, or a new one, fails here; update the pin in the same PR (and these
-/// records then compare against Go).
-const EXPECTED_BLOCKED: [(&str, usize); 1] = [("D08.9", 32)];
+/// (the same on both targets; constitution §7.3, as VS1-10's preprocess replay). None left:
+/// the 32 D08.9 records (conditions with `in(...)`) compare against Go since the IN function
+/// class is ported, the 410 D10.4 records (range building) since VS1-25. A new boundary fails
+/// here; update the pin in the same PR.
+const EXPECTED_BLOCKED: [(&str, usize); 0] = [];
 
 fn vectors() -> String {
     format!(
@@ -466,10 +464,6 @@ fn exec_op(op: &str, p: &[Value]) -> Got {
             for e in arr(&p[2]) {
                 match expr(&ctx, &cs, e) {
                     Some(x) => exprs.push(x),
-                    // The IN builtin is D08.9 (not ported): Go builds it, tidb-rs cannot yet.
-                    None if e.to_string().contains(r#""f","in""#) => {
-                        return Got::Blocked("D08.9".to_string());
-                    }
                     None => return Got::Value(json!("nilexpr")),
                 }
             }

@@ -2404,3 +2404,434 @@ fn explain_non_analyze_end_to_end() {
     assert_eq!(blocked_by(&err), Some("D13.1"), "{err}");
     s.vars_mut().enable_non_prepared_plan_cache = false;
 }
+
+/// `LIKE` and `IN` (the LIKE function class, D08.6, and the IN function class, D08.9) run on
+/// the new stack, in the select list and in the filter, over the text protocol and over
+/// `PREPARE` / `EXECUTE` of `k IN (?, ?)` (the binary-protocol path the PoC lowering rejects:
+/// the router answers with the new stack whenever it prepares the statement, so the prepared
+/// IN path is reachable without changing the frozen PoC IR).
+///
+/// The column of a LIKE or IN expression is the type Go v8.5.8 gives the function:
+/// `newBaseBuiltinFuncWithTp` returns `BIGINT BINARY`, `getFunction` sets the length to 1,
+/// the rewriter marks a boolean function `IsBooleanFlag`, and neither function is in a set of
+/// `adjustNullFlagForReturnType`, so it stays nullable even over NOT NULL columns. The same
+/// type is in Go's govec `rewrite` records of `in` and `like` (`[8, 524416, 1, 0, ...]`).
+#[test]
+fn like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata() {
+    use tidb_base::mysql::{BinaryFlag, IsBooleanFlag, TypeLonglong};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let _serial = PREPARED_COUNT.lock();
+    let (_store, mut s) = sysbench_cached_session();
+    let bool_col = |name: &str| {
+        expr_col(
+            name,
+            TypeLonglong,
+            1,
+            0,
+            (BinaryFlag | IsBooleanFlag) as u32,
+            "binary",
+        )
+    };
+    let cases: Vec<(&str, Ran)> = vec![
+        (
+            "SELECT id, c LIKE 'c1%' FROM sbtest1 WHERE id BETWEEN 9 AND 11",
+            (
+                vec![col_id(), bool_col("c LIKE 'c1%'")],
+                texts(&[&["9", "0"], &["10", "1"], &["11", "1"]]),
+            ),
+        ),
+        (
+            "SELECT id, k IN (30, 50, NULL), c IN ('c2', 'c3') FROM sbtest1 WHERE id BETWEEN 2 AND 5",
+            (
+                vec![
+                    col_id(),
+                    bool_col("k IN (30, 50, NULL)"),
+                    bool_col("c IN ('c2', 'c3')"),
+                ],
+                texts(&[
+                    &["2", "NULL", "1"],
+                    &["3", "1", "1"],
+                    &["4", "NULL", "0"],
+                    &["5", "1", "0"],
+                ]),
+            ),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND c LIKE 'c1_'",
+            (
+                vec![col_c()],
+                (10..=19).map(|id| vec![format!("c{id}")]).collect(),
+            ),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND pad IN ('p7', 'p21', 'p99', 'x')",
+            (vec![col_c()], texts(&[&["c7"], &["c21"]])),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND c NOT LIKE '%1%' AND k NOT IN (20, 30)",
+            (
+                vec![col_c()],
+                [4, 5, 6, 7, 8, 9, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+                    .iter()
+                    .map(|id| vec![format!("c{id}")])
+                    .collect(),
+            ),
+        ),
+    ];
+    for (sql, want) in cases {
+        let got = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(got, want, "{sql}");
+    }
+
+    let sql = "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND k IN (?, ?)";
+    let info = block_on(s.prepare_stmt(sql)).unwrap();
+    let prepared_cols: Vec<Col> = info.fields.iter().map(col_of).collect();
+    assert_eq!(prepared_cols, vec![col_c()]);
+    // The parameters are constants only in the context (`ConstOnlyInContext`), so they stay
+    // out of the hash set of constants and the plan is cached (Go does not skip the cache).
+    for (idx, (a, b, want)) in [
+        (30, 70, texts(&[&["c3"], &["c7"]])),
+        (300, 110, texts(&[&["c11"], &["c30"]])),
+        (5, 6, Vec::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{sql} ({a}, {b})");
+        let (cols, rows) = run_prepared(
+            &mut s,
+            info.stmt_id,
+            vec![new_int_datum(a), new_int_datum(b)],
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(cols, prepared_cols, "{what}");
+        assert_eq!(rows, want, "{what}");
+        assert_eq!(
+            s.vars().found_in_plan_cache,
+            idx > 0,
+            "{what}: FoundInPlanCache"
+        );
+        assert_eq!(
+            s.vars().stmt_ctx().warning_count(),
+            0,
+            "{what}: warning_count"
+        );
+    }
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+}
+
+/// `IN` over INT drops a constant whose int64 bits equal an earlier constant of the other
+/// signedness, as Go v8.5.8 does: this pins a known Go bug (#765, go-bug-kept: the owner kept
+/// Go's behaviour). Go's `buildHashMapForConstArgs` keys the constants by their bits, so in
+/// `IN (18446744073709551615, -1)` the -1 is pruned and the lookup then rejects the signed -1
+/// on its signedness: `-1 IN (18446744073709551615, -1)` is 0 (MySQL: 1), while the list in
+/// the other order gives 1. TiKV keys its set the same way (impl_compare_in.rs), and the
+/// pushed expression carries only the first constant. `k + -11` is the signed -1 on row 1 (9
+/// on row 2). Both drivers. When Go fixes #765, this test changes.
+#[test]
+fn in_drops_a_constant_whose_bits_collide_across_signedness_as_go_does() {
+    let _serial = PREPARED_COUNT.lock();
+    let (_store, mut s) = sysbench_cached_session();
+    let cases: [(&str, Vec<Vec<String>>); 8] = [
+        ("SELECT -1 IN (18446744073709551615, -1)", texts(&[&["0"]])),
+        ("SELECT -1 IN (-1, 18446744073709551615)", texts(&[&["1"]])),
+        (
+            "SELECT CAST(18446744073709551615 AS UNSIGNED) IN (-1, 18446744073709551615)",
+            texts(&[&["0"]]),
+        ),
+        (
+            "SELECT id, (k + -11) IN (18446744073709551615, -1) FROM sbtest1 WHERE id BETWEEN 1 AND 2",
+            texts(&[&["1", "0"], &["2", "0"]]),
+        ),
+        (
+            "SELECT id, (k + -11) IN (-1, 18446744073709551615) FROM sbtest1 WHERE id BETWEEN 1 AND 2",
+            texts(&[&["1", "1"], &["2", "0"]]),
+        ),
+        (
+            "SELECT id, CAST(k + -11 AS UNSIGNED) IN (-1, 18446744073709551615) FROM sbtest1 WHERE id BETWEEN 1 AND 2",
+            texts(&[&["1", "0"], &["2", "0"]]),
+        ),
+        // Pushed to the mock store, whose in_int evaluates as TiKV does.
+        (
+            "SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 3 AND (k + -11) IN (18446744073709551615, -1)",
+            texts(&[&["0"]]),
+        ),
+        (
+            "SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 3 AND (k + -11) IN (-1, 18446744073709551615)",
+            texts(&[&["1"]]),
+        ),
+    ];
+    for vectorized in [true, false] {
+        s.vars_mut().enable_vectorized_expression = vectorized;
+        for (sql, want) in &cases {
+            let (_, rows) = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(&rows, want, "{sql} (vectorized {vectorized})");
+        }
+    }
+    s.vars_mut().enable_vectorized_expression = true;
+
+    // The filter is pushed to TiKV with the first constant only, in either order.
+    for (list, kept) in [
+        ("18446744073709551615, -1", "18446744073709551615)"),
+        ("-1, 18446744073709551615", "-1)"),
+    ] {
+        let sql = format!(
+            "EXPLAIN SELECT COUNT(*) FROM sbtest1 WHERE id BETWEEN 1 AND 3 AND (k + -11) IN ({list})"
+        );
+        let (_, rows) = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let plan = rows
+            .iter()
+            .map(|r| r.join("\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let in_rows: Vec<&str> = plan.lines().filter(|l| l.contains("in(plus(")).collect();
+        assert_eq!(in_rows.len(), 1, "{sql}:\n{plan}");
+        let fields: Vec<&str> = in_rows[0].split('\t').collect();
+        assert_eq!(fields[2], "cop[tikv]", "{sql}:\n{plan}");
+        assert!(
+            fields[4].ends_with(&format!("in(plus(test.sbtest1.k, -11), {kept}")),
+            "{sql}:\n{plan}"
+        );
+        assert_eq!(s.vars().stmt_ctx().warning_count(), 0, "{sql}");
+    }
+}
+
+/// The access path of the last executed plan, one entry per operator that reads or filters:
+/// `PointGet(<handle>)`, `BatchPointGet[<handles>]`, `IndexRangeScan(<index>)[<ranges>]`,
+/// `TableScan[<ranges>]`, `TableDual`, `Selection`.
+fn access_path(s: &Session) -> Vec<String> {
+    use tidb_planner::core::flat_plan::flatten_physical_plan;
+    use tidb_planner::core::physical_plans::{
+        PhysicalIndexScan, PhysicalSelection, PhysicalTableDual, PhysicalTableScan,
+    };
+    use tidb_planner::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
+    let ranges = |rs: &[tidb_sessionctx::ranger::types::Range]| {
+        rs.iter()
+            .map(|r| String::from_utf8_lossy(&r.string()).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let plan = s.last_executed_plan().expect("a compiled plan");
+    let flat = flatten_physical_plan(Some(plan), false).expect("a flat plan");
+    flat.main
+        .0
+        .iter()
+        .filter_map(|op| {
+            let o = op.origin.as_any();
+            if let Some(p) = o.downcast_ref::<PointGetPlan>() {
+                let h = p.handle.as_ref().map(|h| h.to_string()).unwrap_or_default();
+                Some(format!("PointGet({h})"))
+            } else if let Some(p) = o.downcast_ref::<BatchPointGetPlan>() {
+                let hs: Vec<String> = p.handles.iter().map(|h| h.to_string()).collect();
+                Some(format!("BatchPointGet[{}]", hs.join(" ")))
+            } else if let Some(p) = o.downcast_ref::<PhysicalIndexScan>() {
+                Some(format!(
+                    "IndexRangeScan({})[{}]",
+                    p.index.name.o,
+                    ranges(&p.ranges)
+                ))
+            } else if let Some(p) = o.downcast_ref::<PhysicalTableScan>() {
+                Some(format!("TableScan[{}]", ranges(&p.ranges)))
+            } else if o.downcast_ref::<PhysicalTableDual>().is_some() {
+                Some("TableDual".to_owned())
+            } else if o.downcast_ref::<PhysicalSelection>().is_some() {
+                Some("Selection".to_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The access path of an `IN` list with -1 and 18446744073709551615 on a BIGINT primary key
+/// and on an indexed BIGINT column is Go v8.5.8's, including Go's known fault (#765,
+/// go-bug-kept: the owner kept Go's behaviour). Go keys the IN constants by their int64 bits,
+/// so the later of the two is pruned as a duplicate, and the pruned list also gives the
+/// ranges: with 18446744073709551615 first, the -1 is gone, the range of the overflowing
+/// constant is dropped by the range builder, and the plan is a TableDual (or only the other
+/// points) that misses the row of -1; with -1 first, the plan is a point on -1. The IN is
+/// wholly an access condition, so no Selection is left. Table `tb (id BIGINT PRIMARY KEY,
+/// b BIGINT NOT NULL, c INT, KEY ib (b))` with the rows (-1, -1, 100), (1, 10, 101),
+/// (2, 20, 102). Go's plans, measured on v8.5.8 with the tracker's findbest harness over the
+/// same table, are in the comments (the fast plan declines every statement, because
+/// 18446744073709551615 overflows the signed handle in `getPointGetValue`, so `DoOptimize`
+/// plans them). When Go fixes #765, this test changes.
+#[test]
+fn in_with_colliding_constants_plans_the_access_path_as_go_does() {
+    use tidb_base::mysql::{MultipleKeyFlag, NotNullFlag, PriKeyFlag, TypeLong, TypeLonglong};
+    use tidb_model::{ColumnInfo, DBInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+    use tidb_parser::model::CIStr;
+    use tidb_parser::types::{FieldType, UnspecifiedLength};
+    let _serial = PREPARED_COUNT.lock();
+    let col = |id: i64, name: &str, offset: isize, tp: u8, flen: isize, flags: usize| {
+        let mut ft = FieldType::new(tp);
+        ft.set_flen(flen);
+        ft.set_decimal(0);
+        ft.set_charset("binary");
+        ft.set_collate("binary");
+        ft.add_flag(flags);
+        Arc::new(ColumnInfo {
+            id,
+            name: CIStr::new(name),
+            offset,
+            field_type: ft,
+            state: StatePublic,
+            ..Default::default()
+        })
+    };
+    let table_id = 220;
+    let tb = TableInfo {
+        id: table_id,
+        dbid: TEST_DB_ID,
+        name: CIStr::new("tb"),
+        columns: Some(vec![
+            col(1, "id", 0, TypeLonglong, 20, NotNullFlag | PriKeyFlag),
+            col(2, "b", 1, TypeLonglong, 20, NotNullFlag | MultipleKeyFlag),
+            col(3, "c", 2, TypeLong, 11, 0),
+        ]),
+        indices: Some(vec![Arc::new(IndexInfo {
+            id: 1,
+            name: CIStr::new("ib"),
+            table: CIStr::new("tb"),
+            columns: Some(vec![IndexColumn {
+                name: CIStr::new("b"),
+                offset: 1,
+                length: UnspecifiedLength,
+                ..Default::default()
+            }]),
+            state: StatePublic,
+            ..Default::default()
+        })]),
+        pk_is_handle: true,
+        state: StatePublic,
+        version: 5,
+        max_column_id: 3,
+        max_index_id: 1,
+        ..Default::default()
+    };
+    let mut db = DBInfo {
+        id: TEST_DB_ID,
+        name: CIStr::new("test"),
+        state: StatePublic,
+        ..Default::default()
+    };
+    db.deprecated.tables = Some(vec![Arc::new(tb)]);
+    let mut isb = tidb_infoschema::new_builder(None, None, tidb_infoschema::new_data());
+    block_on(isb.init_with_db_infos(vec![db], vec![], vec![], 1)).unwrap();
+    let is = Arc::new(block_on(isb.build(1)));
+
+    let store = MockStore::new(10);
+    for (id, b, c) in [(-1_i64, -1_i64, 100_i64), (1, 10, 101), (2, 20, 102)] {
+        let mut enc = tidb_tablecodec::rowcodec::Encoder::default();
+        enc.enable = true;
+        let row = [new_int_datum(b), new_int_datum(c)];
+        let val = tidb_tablecodec::encode_row(None, &row, &[2, 3], None, Some(&mut enc)).unwrap();
+        let key = tidb_tablecodec::encode_row_key_with_handle(
+            table_id,
+            &tidb_kv::Handle::Int(tidb_kv::key::IntHandle(id)),
+        );
+        let mut idx_val = Vec::new();
+        tidb_codec::codec::encode_key(
+            &tidb_base::gostd::time::utc(),
+            &mut idx_val,
+            &[new_int_datum(b), new_int_datum(id)],
+        )
+        .unwrap();
+        let idx_key = tidb_tablecodec::encode_index_seek_key(table_id, 1, &idx_val);
+        let mut rows = store.rows.lock();
+        rows.insert(key.0, val);
+        rows.insert(idx_key.0, vec![b'0']);
+    }
+    let cache = new_test_cache();
+    let mut s = cached_session(&store, is, &cache);
+
+    // (statement, rows, access path); Go's plan in the comment.
+    type Case<'a> = (&'a str, Vec<Vec<String>>, &'a [&'a str]);
+    let cases: [Case<'_>; 12] = [
+        // Go: Dual (the -1 is pruned; MySQL returns the row 100).
+        (
+            "SELECT c FROM tb WHERE id IN (18446744073709551615, -1)",
+            Vec::new(),
+            &["TableDual"],
+        ),
+        // Go: PointGet(Handle(tb.id)-1).
+        (
+            "SELECT c FROM tb WHERE id IN (-1, 18446744073709551615)",
+            texts(&[&["100"]]),
+            &["PointGet(-1)"],
+        ),
+        // Go: PointGet(Handle(tb.id)1) (the -1 is pruned).
+        (
+            "SELECT c FROM tb WHERE id IN (18446744073709551615, -1, 1)",
+            texts(&[&["101"]]),
+            &["PointGet(1)"],
+        ),
+        // Go: BatchPointGet(Handle(tb.id)[-1 1]).
+        (
+            "SELECT c FROM tb WHERE id IN (-1, 18446744073709551615, 1)",
+            texts(&[&["100"], &["101"]]),
+            &["BatchPointGet[-1 1]"],
+        ),
+        // Go: PointGet(Handle(tb.id)-2) (no collision).
+        (
+            "SELECT c FROM tb WHERE id IN (18446744073709551615, -2)",
+            Vec::new(),
+            &["PointGet(-2)"],
+        ),
+        // Go: BatchPointGet(Handle(tb.id)[-2 1]) (no collision).
+        (
+            "SELECT c FROM tb WHERE id IN (18446744073709551615, -2, 1)",
+            texts(&[&["101"]]),
+            &["BatchPointGet[-2 1]"],
+        ),
+        // Go: Dual (the -1 is pruned; MySQL returns the row -1).
+        (
+            "SELECT id FROM tb WHERE b IN (18446744073709551615, -1)",
+            Vec::new(),
+            &["TableDual"],
+        ),
+        // Go: IndexReader(Index(tb.ib)[[-1,-1]]).
+        (
+            "SELECT id FROM tb WHERE b IN (-1, 18446744073709551615)",
+            texts(&[&["-1"]]),
+            &["IndexRangeScan(ib)[[-1,-1]]"],
+        ),
+        // Go: IndexReader(Index(tb.ib)[[10,10]]) (the -1 is pruned).
+        (
+            "SELECT id FROM tb WHERE b IN (18446744073709551615, -1, 10)",
+            texts(&[&["1"]]),
+            &["IndexRangeScan(ib)[[10,10]]"],
+        ),
+        // Go: IndexReader(Index(tb.ib)[[-1,-1] [10,10]]).
+        (
+            "SELECT id FROM tb WHERE b IN (-1, 18446744073709551615, 10)",
+            texts(&[&["-1"], &["1"]]),
+            &["IndexRangeScan(ib)[[-1,-1] [10,10]]"],
+        ),
+        // Go: IndexReader(Index(tb.ib)[[-2,-2]]) (no collision).
+        (
+            "SELECT id FROM tb WHERE b IN (18446744073709551615, -2)",
+            Vec::new(),
+            &["IndexRangeScan(ib)[[-2,-2]]"],
+        ),
+        // Go: IndexReader(Index(tb.ib)[[-2,-2] [10,10]]) (no collision).
+        (
+            "SELECT id FROM tb WHERE b IN (18446744073709551615, -2, 10)",
+            texts(&[&["1"]]),
+            &["IndexRangeScan(ib)[[-2,-2] [10,10]]"],
+        ),
+    ];
+    for vectorized in [true, false] {
+        s.vars_mut().enable_vectorized_expression = vectorized;
+        for (sql, want_rows, want_path) in &cases {
+            let what = format!("{sql} (vectorized {vectorized})");
+            let (_, mut rows) = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{what}: {e}"));
+            rows.sort();
+            let mut want_rows = want_rows.clone();
+            want_rows.sort();
+            assert_eq!(rows, want_rows, "{what}: rows");
+            assert_eq!(access_path(&s), *want_path, "{what}: access path");
+        }
+    }
+}
