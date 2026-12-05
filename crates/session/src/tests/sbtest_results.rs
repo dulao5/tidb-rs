@@ -2531,9 +2531,10 @@ fn like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata() {
 /// and warns `skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles
 /// length diff` on the next EXECUTE; tidb-rs ports only the instance-level cache (A3, the
 /// plan cache's architecture exception; ledger R14, the instance cache on by default, and
-/// R56, this warning in `tools/ab`). The sequences are the TPC-C
-/// `no_item_batch` edge cases of `tools/ab` (scaled to the 100 rows here: a duplicate, then
-/// ids that are all missing, 0 and -1 among them) and `tools/ab/workloads/prepared.sql:33`.
+/// R56, this warning in `tools/ab`). The sequences are `IN (1, 1)` then `IN (1, 2)` (#756),
+/// the TPC-C `no_item_batch` edge cases of `tools/ab` (scaled to the 100 rows here: a
+/// duplicate, then ids that are all missing, 0 and -1 among them) and
+/// `tools/ab/workloads/prepared.sql:33`.
 /// The rows are Go's: the handles in the IN list's order, a duplicate read once, a missing id
 /// skipped.
 #[test]
@@ -2555,7 +2556,12 @@ fn prepared_batch_point_get_after_duplicate_handles_still_hits_the_cache() {
     };
     // One EXECUTE: its parameters and the rows it must return.
     type Execution = (Vec<i64>, Vec<Vec<String>>);
-    let cases: [(&str, Vec<Execution>); 2] = [
+    let cases: [(&str, Vec<Execution>); 3] = [
+        // #756: the shortest sequence, a duplicate handle then two distinct ones.
+        (
+            "SELECT id, c FROM sbtest1 WHERE id IN (?, ?)",
+            vec![(vec![1, 1], id_c(&[1])), (vec![1, 2], id_c(&[1, 2]))],
+        ),
         (
             "SELECT id, c FROM sbtest1 WHERE id IN (?, ?, ?, ?, ?)",
             vec![
