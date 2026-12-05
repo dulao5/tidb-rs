@@ -29,10 +29,10 @@ use tidb_types::field_name::NameSlice;
 use crate::PhysicalKind;
 use crate::base::PhysicalPlan;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexReader,
-    PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection,
-    PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan,
-    PhysicalTopN,
+    BasePhysicalAgg, BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin,
+    PhysicalIndexJoin, PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::plan_cache_utils::PlanCacheValue;
 use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
@@ -94,11 +94,6 @@ pub fn seal_plan(p: &dyn PhysicalPlan) {
     }
     for inner in inner_plans(p) {
         seal_plan(inner.as_ref());
-    }
-    if let Some(pg) = p.as_any().downcast_ref::<PointGetPlan>() {
-        for pp in &pg.probe_parents {
-            seal_plan(pp.as_ref());
-        }
     }
 }
 
@@ -373,6 +368,28 @@ impl HeapSizer {
                     * size_of::<tidb_expression::builtin_compare::CompareFunc>())
                     as i64;
             }
+            PhysicalKind::IndexJoin => {
+                let Some(x) = any.downcast_ref::<PhysicalIndexJoin>() else {
+                    return; // a test double of the kind
+                };
+                self.index_join(x);
+            }
+            PhysicalKind::IndexHashJoin => {
+                let Some(x) = any.downcast_ref::<PhysicalIndexHashJoin>() else {
+                    return; // a test double of the kind
+                };
+                self.index_join(&x.index_join);
+            }
+            PhysicalKind::IndexMergeJoin => {
+                let Some(x) = any.downcast_ref::<PhysicalIndexMergeJoin>() else {
+                    return; // a test double of the kind
+                };
+                self.index_join(&x.index_join);
+                self.bytes += x.key_off2_key_off_order_by_idx.capacity() as i64 * 8;
+                self.bytes += ((x.compare_funcs.capacity() + x.outer_compare_funcs.capacity())
+                    * size_of::<tidb_expression::builtin_compare::CompareFunc>())
+                    as i64;
+            }
             // Not cacheable yet (instance_cacheable is false): never walked.
             PhysicalKind::NominalSort | PhysicalKind::Simple | PhysicalKind::Explain => {}
         }
@@ -399,6 +416,28 @@ impl HeapSizer {
         }
         self.bytes += x.is_null_eq.capacity() as i64;
         self.datums(&x.default_values);
+    }
+
+    /// The index join's own fields: `innerPlan` is the inner child (walked with the
+    /// children), the ranges, the offsets and the hash keys; the compare filters' manager
+    /// is counted with its Go memory usage.
+    // glue: A3 spec §3.5
+    fn index_join(&mut self, x: &PhysicalIndexJoin) {
+        self.base_join(&x.base_join);
+        if let crate::core::index_join_path::IndexJoinRanges::Mutable(m) = &x.ranges {
+            self.bytes += m.range_info.capacity() as i64;
+        }
+        self.ranges(x.ranges.range());
+        self.bytes += ((x.key_off2_idx_off.capacity() + x.idx_col_lens.capacity()) * 8) as i64;
+        if let Some(cf) = &x.compare_filters {
+            self.bytes += cf.memory_usage();
+        }
+        for keys in [&x.outer_hash_keys, &x.inner_hash_keys] {
+            self.bytes += (keys.capacity() * size_of::<Arc<Column>>()) as i64;
+            for c in keys {
+                self.column(c);
+            }
+        }
     }
 
     // glue: A3 spec §3.5
@@ -431,9 +470,15 @@ impl HeapSizer {
 
     // glue: A3 spec §3.5
     fn point_get(&mut self, x: &PointGetPlan) {
-        self.bytes += (x.probe_parents.capacity() * size_of::<crate::PhysicalPlanRef>()) as i64;
+        self.bytes += (x.probe_parents.capacity()
+            * size_of::<crate::physicalop::base_physical_plan::ProbeParent>())
+            as i64;
         for pp in &x.probe_parents {
-            self.plan(pp);
+            if let Some(stats) = &pp.outer_child_stats
+                && self.first(stats)
+            {
+                self.bytes += std::mem::size_of_val(stats.as_ref()) as i64 + ARC_HEADER;
+            }
         }
         self.bytes += (x.partition_names.capacity() * size_of::<CIStr>()) as i64;
         for n in &x.partition_names {
@@ -509,9 +554,15 @@ impl HeapSizer {
 
     // glue: A3 spec §3.5 (the heap of a BatchPointGetPlan)
     fn batch_point_get(&mut self, x: &BatchPointGetPlan) {
-        self.bytes += (x.probe_parents.capacity() * size_of::<crate::PhysicalPlanRef>()) as i64;
+        self.bytes += (x.probe_parents.capacity()
+            * size_of::<crate::physicalop::base_physical_plan::ProbeParent>())
+            as i64;
         for pp in &x.probe_parents {
-            self.plan(pp);
+            if let Some(stats) = &pp.outer_child_stats
+                && self.first(stats)
+            {
+                self.bytes += std::mem::size_of_val(stats.as_ref()) as i64 + ARC_HEADER;
+            }
         }
         self.bytes += (x.partition_names.capacity() * size_of::<CIStr>()) as i64;
         for n in &x.partition_names {
@@ -743,7 +794,7 @@ pub fn plan_structure_hash(p: &dyn PhysicalPlan) -> u64 {
             format!("{:?}", x.handle).hash(h);
             format!("{:?}", x.index_values).hash(h);
             for pp in &x.probe_parents {
-                structure_into(pp.as_ref(), h);
+                format!("{:?}/{}", pp.kind, pp.outer_child_id).hash(h);
             }
         }
         if let Some(x) = p.as_any().downcast_ref::<PhysicalTableScan>() {

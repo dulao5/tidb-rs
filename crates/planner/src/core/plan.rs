@@ -4,11 +4,9 @@
 //! `utilfuncp` function pointers to break an import cycle; here they are called directly).
 //!
 //! Only `PhysicalApply`, `PhysicalIndexJoin`, `PhysicalIndexHashJoin` and
-//! `PhysicalIndexMergeJoin` count as probe parents. Those operators are the join part of
-//! D10.1 and have no [`crate::PhysicalKind`] yet, so every probe parent falls into Go's
-//! default branch (no factor), as Go does for any other operator. The join arms (outer child
-//! `pp.Children()[1-getInnerChildIdx()]`) are added with those operators; until then nothing
-//! sets probe parents (`propagateProbeParents`, VS1-24).
+//! `PhysicalIndexMergeJoin` count as probe parents. A probe parent is a record of the
+//! parent's type and outer child (`ProbeParent`, the optimizer spec D09.13 decision), set by
+//! `propagateProbeParents`; Apply is not ported, so only the index joins are recorded.
 
 use std::sync::Arc;
 
@@ -21,7 +19,7 @@ use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{PhysicalMergeJoin, PhysicalSort};
 use crate::core::task::attach2_task;
 use crate::core::task_base::Task;
-use crate::physicalop::PhysicalPlanRef;
+use crate::physicalop::base_physical_plan::ProbeParent;
 use crate::planctx::PlanCtx;
 use crate::property::{MppTaskType, PhysicalProperty, RootTaskType};
 use crate::util::ByItems;
@@ -102,29 +100,59 @@ pub fn enforce_property(
     attach2_task(ctx, Arc::new(sort), &[tsk])
 }
 
+/// The probe parents are records of the parent's type and outer child
+/// ([`ProbeParent`]); the type switch reads the recorded type (Apply is not ported, so only
+/// the index joins are ever recorded).
 // go: getEstimatedProbeCntFromProbeParents L1 [M-IFACE]
-pub fn get_estimated_probe_cnt_from_probe_parents(probe_parents: &[PhysicalPlanRef]) -> f64 {
-    let res = 1.0f64;
+pub fn get_estimated_probe_cnt_from_probe_parents(probe_parents: &[ProbeParent]) -> f64 {
+    let mut res = 1.0f64;
     for pp in probe_parents {
-        // `case *PhysicalApply, *PhysicalIndexHashJoin, *PhysicalIndexMergeJoin,
-        // *PhysicalIndexJoin`: res *= outer.StatsInfo().RowCount (see the module doc).
-        // glue: blocked-by:D10.1 (the join arms come with the join operators)
-        let _ = pp.kind();
+        match pp.kind {
+            PhysicalKind::IndexHashJoin
+            | PhysicalKind::IndexMergeJoin
+            | PhysicalKind::IndexJoin => {
+                let outer_stats = pp
+                    .outer_child_stats
+                    .as_ref()
+                    .expect("runtime error: invalid memory address or nil pointer dereference");
+                res *= outer_stats.row_count;
+            }
+            _ => {}
+        }
     }
     res
 }
 
+/// The probe parents are records of the parent's type and outer child ([`ProbeParent`]).
 // go: getActualProbeCntFromProbeParents L1 [M-IFACE]
 pub fn get_actual_probe_cnt_from_probe_parents(
-    pps: &[PhysicalPlanRef],
+    pps: &[ProbeParent],
     stats_coll: &RuntimeStatsColl,
 ) -> i64 {
-    let res = 1i64;
+    let mut res = 1i64;
     for pp in pps {
-        // `case *PhysicalApply, ...`: res *= the actual rows of the outer child from
-        // stats_coll (see the module doc).
-        // glue: blocked-by:D10.1 (the join arms come with the join operators)
-        let _ = (pp.kind(), stats_coll);
+        match pp.kind {
+            PhysicalKind::IndexHashJoin
+            | PhysicalKind::IndexMergeJoin
+            | PhysicalKind::IndexJoin => {
+                let outer_child_id = i64::from(pp.outer_child_id);
+                let mut act_rows = 1i64;
+                if stats_coll.exists_root_stats(outer_child_id) {
+                    act_rows = stats_coll.get_root_stats(outer_child_id).get_act_rows();
+                }
+                if stats_coll.exists_cop_stats(outer_child_id) {
+                    act_rows = stats_coll
+                        .get_cop_stats(outer_child_id)
+                        .expect("exists")
+                        .lock()
+                        .expect("cop stats lock")
+                        .get_act_rows();
+                }
+                // TODO: For PhysicalApply, we need to consider cache hit ratio in JoinRuntimeStats and use actRows/(1-ratio) here.
+                res = res.wrapping_mul(act_rows);
+            }
+            _ => {}
+        }
     }
     res
 }

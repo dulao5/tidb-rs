@@ -75,6 +75,7 @@ use crate::core::task_base::Task;
 use crate::logicalop::DataSource;
 use crate::logicalop::base_logical_plan::TaskMap;
 use crate::logicalop::{JoinType, LogicalJoin};
+use crate::physicalop::base_physical_plan::ProbeParent;
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan, map_children};
 use crate::planctx::PlanCtx;
 use crate::property::{PhysicalProperty, StatsInfo};
@@ -972,17 +973,44 @@ fn setup_fine_grained_shuffle(plan: &PhysicalPlanRef) {
 /// It's for handling the inconsistency between row count in the statsInfo and the recorded actual row count. Please
 /// see comments in PhysicalPlan for details.
 ///
-/// Probe parents are only added below `PhysicalApply` and the index joins, which are not
-/// ported: every operator here gets Go's empty list. Their representation without `Arc`
-/// cycles (the parents' outer-child id and statistics, not the parent nodes) comes with
-/// those operators (spec, the probe-parents section).
-// go: propagateProbeParents L2 (the Apply / index join arms come with those operators; the readers' index plans with the index readers)
-fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[PhysicalPlanRef]) {
+/// Probe parents are records of the parent's type and outer child (`ProbeParent`, not the
+/// parent's `Arc`: see the optimizer spec D09.13). `PhysicalApply` and the index merge
+/// reader are not ported, so their arms are absent.
+// go: propagateProbeParents L2 (the Apply / index merge reader arms come with those operators; a parent is recorded as its type and outer child)
+fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[ProbeParent]) {
     if plan.base_physical().probe_parents().is_empty() && probe_parents.is_empty() {
         // Go's SetProbeParents(nil) on a node that has none: nothing to write (and no copy
         // of a shared node).
     } else {
         make_mut_plan(plan).set_probe_parents(probe_parents.to_vec());
+    }
+    if matches!(
+        plan.kind(),
+        PhysicalKind::IndexJoin | PhysicalKind::IndexHashJoin | PhysicalKind::IndexMergeJoin
+    ) {
+        let inner_idx = index_join_inner_child_idx(plan.as_ref());
+        let outer_idx = 1 - inner_idx;
+        let outer = &plan.children()[outer_idx];
+        // The core logic of this method:
+        // Record every Apply and Index Join we met, record it in a slice, and set it in their inner children.
+        let mut new_parents = Vec::with_capacity(probe_parents.len() + 1);
+        new_parents.extend(probe_parents.iter().cloned());
+        new_parents.push(ProbeParent {
+            kind: plan.kind(),
+            outer_child_id: outer.id(),
+            outer_child_stats: outer.stats_info().cloned(),
+        });
+        let mut children = plan.children().to_vec();
+        propagate_probe_parents(&mut children[outer_idx], probe_parents);
+        propagate_probe_parents(&mut children[inner_idx], &new_parents);
+        let unchanged = children
+            .iter()
+            .zip(plan.children())
+            .all(|(a, b)| Arc::ptr_eq(a, b));
+        if !unchanged {
+            make_mut_plan(plan).set_children(children);
+        }
+        return;
     }
     if plan.kind() == PhysicalKind::TableReader {
         if probe_parents.is_empty() && !has_probe_parents_below(plan) {
@@ -1029,6 +1057,25 @@ fn propagate_probe_parents(plan: &mut PhysicalPlanRef, probe_parents: &[Physical
         propagate_probe_parents(&mut child, probe_parents);
         child
     });
+}
+
+/// `join.getInnerChildIdx()` of an index join of any of the three kinds.
+// glue: M-IFACE (Go's interface{ getInnerChildIdx() int } assertion)
+fn index_join_inner_child_idx(p: &dyn PhysicalPlan) -> usize {
+    use crate::core::physical_plans::{
+        PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexMergeJoin,
+    };
+    let any = p.as_any();
+    let idx = if let Some(j) = any.downcast_ref::<PhysicalIndexJoin>() {
+        j.get_inner_child_idx()
+    } else if let Some(j) = any.downcast_ref::<PhysicalIndexHashJoin>() {
+        j.get_inner_child_idx()
+    } else {
+        any.downcast_ref::<PhysicalIndexMergeJoin>()
+            .expect("an index join")
+            .get_inner_child_idx()
+    };
+    idx as usize
 }
 
 /// Whether a node of the reader's pushed-down plan has probe parents (to clear).

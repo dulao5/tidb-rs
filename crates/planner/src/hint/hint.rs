@@ -191,6 +191,29 @@ pub fn parse_stmt_hints(
     ))
 }
 
+/// TiDBIndexNestedLoopJoin is hint enforce index nested loop join.
+#[allow(non_upper_case_globals)]
+pub const TiDBIndexNestedLoopJoin: &str = "tidb_inlj";
+/// HintINLJ is hint enforce index nested loop join.
+#[allow(non_upper_case_globals)]
+pub const HintINLJ: &str = "inl_join";
+/// HintINLHJ is hint enforce index nested loop hash join.
+#[allow(non_upper_case_globals)]
+pub const HintINLHJ: &str = "inl_hash_join";
+/// Deprecated: HintINLMJ is hint enforce index nested loop merge join.
+#[allow(non_upper_case_globals)]
+pub const HintINLMJ: &str = "inl_merge_join";
+
+/// Restore2JoinHint restores join hint to string.
+// glue: stub of Restore2JoinHint, blocked-by:D13.3 (restoring a hint to its SQL text is not ported; only the warning of an index join hint that cannot be applied needs it)
+pub fn restore2_join_hint(hint_type: &str, hint_tables: &[HintedTable]) -> Result<String, Error> {
+    let _ = (hint_type, hint_tables);
+    Err(blocked(
+        "D13.3",
+        "Restore2JoinHint: restoring a join hint to its SQL text (the warning of an inapplicable index join hint)",
+    ))
+}
+
 /// IndexJoinHints stores hint information about index nested loop join.
 #[derive(Clone, Debug, Default)]
 pub struct IndexJoinHints {

@@ -44,9 +44,10 @@ use crate::cardinality::selectivity::selectivity;
 use crate::core::find_best_task::get_prop_by_order_by_items;
 use crate::core::initialize::TypeStreamAgg;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalHashJoin, PhysicalLimit,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
-    PhysicalTableScan, PhysicalTopN, expand_virtual_column,
+    BasePhysicalAgg, NominalSort, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin,
+    PhysicalIndexJoin, PhysicalIndexMergeJoin, PhysicalLimit, PhysicalMergeJoin,
+    PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableScan,
+    PhysicalTopN, expand_virtual_column,
 };
 use crate::core::task_base::{CopTask, MppTask, RootTask, Task};
 use crate::physicalop::{PhysicalPlanRef, make_mut_plan};
@@ -109,6 +110,9 @@ pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Re
         PhysicalKind::HashAgg => attach2_task_hash_agg(ctx, p, tasks),
         PhysicalKind::HashJoin => attach2_task_hash_join(ctx, p, tasks),
         PhysicalKind::MergeJoin => attach2_task_merge_join(ctx, p, tasks),
+        PhysicalKind::IndexMergeJoin => attach2_task_index_merge_join(ctx, p, tasks),
+        PhysicalKind::IndexHashJoin => attach2_task_index_hash_join(ctx, p, tasks),
+        PhysicalKind::IndexJoin => attach2_task_index_join(ctx, p, tasks),
         PhysicalKind::PointGet | PhysicalKind::BatchPointGet => {
             panic!("runtime error: invalid memory address or nil pointer dereference")
         }
@@ -200,6 +204,75 @@ impl CopTask {
         }
         kv::TiKV
     }
+}
+
+/// Attach2Task implements PhysicalPlan interface.
+// go: PhysicalIndexMergeJoin.Attach2Task L1 [M-CTX, M-PLAN]
+fn attach2_task_index_merge_join(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    let x = downcast::<PhysicalIndexMergeJoin>(p.as_ref());
+    let inner_child_idx = x.inner_child_idx;
+    let inner_plan = deref(x.inner_plan.clone());
+    let outer_task = tasks[(1 - inner_child_idx) as usize].convert_to_root_task(ctx)?;
+    if inner_child_idx == 1 {
+        make_mut_plan(&mut p).set_children(vec![deref(outer_task.plan().cloned()), inner_plan]);
+    } else {
+        make_mut_plan(&mut p).set_children(vec![inner_plan, deref(outer_task.plan().cloned())]);
+    }
+    let mut t = RootTask::default();
+    t.set_plan(p);
+    Ok(Task::Root(t))
+}
+
+/// Attach2Task implements PhysicalPlan interface.
+// go: PhysicalIndexHashJoin.Attach2Task L1 [M-CTX, M-PLAN]
+fn attach2_task_index_hash_join(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    let x = downcast::<PhysicalIndexHashJoin>(p.as_ref());
+    let inner_child_idx = x.inner_child_idx;
+    let inner_plan = deref(x.inner_plan.clone());
+    let outer_task = tasks[(1 - inner_child_idx) as usize].convert_to_root_task(ctx)?;
+    if inner_child_idx == 1 {
+        make_mut_plan(&mut p).set_children(vec![deref(outer_task.plan().cloned()), inner_plan]);
+    } else {
+        make_mut_plan(&mut p).set_children(vec![inner_plan, deref(outer_task.plan().cloned())]);
+    }
+    let mut t = RootTask::default();
+    t.set_plan(p);
+    Ok(Task::Root(t))
+}
+
+/// Attach2Task implements PhysicalPlan interface.
+// go: PhysicalIndexJoin.Attach2Task L1 [M-CTX, M-PLAN]
+fn attach2_task_index_join(
+    ctx: &PlanCtx<'_>,
+    mut p: PhysicalPlanRef,
+    tasks: &[Task],
+) -> Result<Task, Error> {
+    let x = downcast::<PhysicalIndexJoin>(p.as_ref());
+    let inner_child_idx = x.inner_child_idx;
+    let from_decorrelated_apply = x.from_decorrelated_apply;
+    let inner_plan = deref(x.inner_plan.clone());
+    let outer_task = tasks[(1 - inner_child_idx) as usize].convert_to_root_task(ctx)?;
+    if from_decorrelated_apply {
+        ctx.vars
+            .stmt_ctx()
+            .mark_alternative_logical_plan_same_order_index_join();
+    }
+    if inner_child_idx == 1 {
+        make_mut_plan(&mut p).set_children(vec![deref(outer_task.plan().cloned()), inner_plan]);
+    } else {
+        make_mut_plan(&mut p).set_children(vec![inner_plan, deref(outer_task.plan().cloned())]);
+    }
+    let mut t = RootTask::default();
+    t.set_plan(p);
+    Ok(Task::Root(t))
 }
 
 /// RowSize for cost model ver2 is simplified, always use this function to calculate row size.
