@@ -571,6 +571,16 @@ fn kind_and_ast_precheck() {
         "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c",
         "SELECT DISTINCT c FROM sbtest1 WHERE id BETWEEN 1 AND 100 ORDER BY c LIMIT 10 OFFSET 2",
         "SELECT DISTINCT k, SUM(id) FROM sbtest1 GROUP BY k HAVING SUM(id) > 10 ORDER BY k",
+        // VSJ-07 (VS-Join plan §4.1 rule b): joins of base tables route to the new stack.
+        "SELECT c FROM t JOIN u ON t.id = u.id",
+        "SELECT DISTINCT c FROM t JOIN u ON t.id = u.id",
+        "SELECT c FROM t, u",
+        "SELECT c FROM t AS x LEFT JOIN u AS y ON x.id = y.id AND y.k > 1",
+        "SELECT c FROM t RIGHT JOIN u USING (id)",
+        "SELECT c FROM t NATURAL JOIN u",
+        "SELECT c FROM t STRAIGHT_JOIN u ON t.id = u.id",
+        "SELECT c FROM t JOIN (u JOIN v ON u.id = v.id) ON t.id = u.id",
+        "SELECT c FROM t CROSS JOIN u CROSS JOIN v WHERE t.id = u.id",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
@@ -582,12 +592,36 @@ fn kind_and_ast_precheck() {
             "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
             Reason::Kind,
         ),
-        ("SELECT c FROM t JOIN u ON t.id = u.id", Reason::Ast("join")),
+        // Derived tables stay with the PoC (VSJ-12), also inside a join; so do subqueries,
+        // unported functions and AS OF in a join's ON condition or table.
         (
-            "SELECT DISTINCT c FROM t JOIN u ON t.id = u.id",
-            Reason::Ast("join"),
+            "SELECT c FROM t JOIN (SELECT id FROM u) x ON t.id = x.id",
+            Reason::Ast("derived table"),
         ),
-        ("SELECT c FROM t, u", Reason::Ast("join")),
+        (
+            "SELECT c FROM (SELECT id FROM u) x JOIN t ON t.id = x.id",
+            Reason::Ast("derived table"),
+        ),
+        (
+            "SELECT c FROM t JOIN u ON t.id IN (SELECT id FROM v)",
+            Reason::Ast("subquery"),
+        ),
+        (
+            "SELECT c FROM t JOIN u ON no_such_function(t.id) = u.id",
+            Reason::Ast("function not ported"),
+        ),
+        (
+            "SELECT c FROM t JOIN u AS OF TIMESTAMP NOW() ON t.id = u.id",
+            Reason::Ast("AS OF"),
+        ),
+        (
+            "SELECT c FROM t JOIN u ON t.id = @x",
+            Reason::Ast("variable"),
+        ),
+        (
+            "SELECT c FROM t JOIN u ON t.id = ?",
+            Reason::Ast("parameter marker"),
+        ),
         (
             "SELECT c FROM (SELECT c FROM t) x",
             Reason::Ast("derived table"),
@@ -4604,15 +4638,12 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         // 6. NEVER silently fall back to PoC inside an active new-stack txn (Fallback & Strict):
-        //    - Unsupported COM_QUERY (JOIN) -> 1235, PoC never runs, txn stays intact!
-        //    - Unsupported COM_STMT_PREPARE (JOIN) -> 1235, PoC never prepares, txn stays intact!
+        //    - Unsupported COM_QUERY (derived table) -> 1235, PoC never runs, txn stays intact!
+        //    - Unsupported COM_STMT_PREPARE (derived table) -> 1235, PoC never prepares, txn stays intact!
         //    - COM_STMT_EXECUTE of Owner::Poc stmt 14 -> 1235, PoC never executes, txn stays intact!
         p.log.clear();
         let e_q = rt
-            .block_on(r.query(
-                &mut p,
-                "SELECT a.id FROM sbtest1 a JOIN sbtest1 b ON a.id = b.id",
-            ))
+            .block_on(r.query(&mut p, "SELECT a.id FROM (SELECT id FROM sbtest1) a"))
             .unwrap_err();
         assert_eq!(e_q.code, 1235, "mode={mode:?}: {e_q:?}");
         assert!(
@@ -4625,11 +4656,7 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(tracker.active_count(), 1);
 
         let e_p = rt
-            .block_on(r.prepare(
-                &mut p,
-                16,
-                "SELECT a.id FROM sbtest1 a JOIN sbtest1 b ON a.id = b.id",
-            ))
+            .block_on(r.prepare(&mut p, 16, "SELECT a.id FROM (SELECT id FROM sbtest1) a"))
             .unwrap_err();
         assert_eq!(e_p.code, 1235, "mode={mode:?}: {e_p:?}");
         assert!(r.owner(16).is_none());

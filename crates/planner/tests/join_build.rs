@@ -693,8 +693,12 @@ fn join_trait_methods_are_explicit() {
             assert_eq!(block(prune), None);
             // exhaustPhysicalPlans is ported by the physical join (VSJ-03, D10.3); its
             // candidates are pinned by the physops `exhaust_join` vectors.
-            let explain = ctx.arena.get(id).explain_info(ctx).map(|_| ());
-            assert_eq!(block(explain).as_deref(), Some("D10.9"));
+            // ExplainInfo is ported with the join EXPLAIN (VSJ-07); the text is pinned by the
+            // explain govec `ljoin` records.
+            assert_eq!(
+                ctx.arena.get(id).explain_info(ctx).unwrap(),
+                "left outer join, equal:[eq(test.t1.a, test.t2.a)]"
+            );
             let fd = join_of(ctx, id).extract_fd();
             assert_eq!(block(fd).as_deref(), Some("D09.14"));
             // Ported with the join: no correlated columns in a plain join.

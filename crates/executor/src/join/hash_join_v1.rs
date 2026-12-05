@@ -142,8 +142,8 @@ pub struct HashJoinV1Exec {
 }
 
 /// A hash join v1 executor over `base` (whose children are the two sides) (Go: the
-/// builder fills the struct; `buildHashJoin` is not ported, spec §3).
-// glue: Go struct literal HashJoinV1Exec{...} (the builder, buildHashJoin, waits for the physical join plan, spec §3)
+/// builder, `buildHashJoin`, fills the struct).
+// glue: Go struct literal HashJoinV1Exec{...} (filled by executorBuilder.buildHashJoin)
 pub fn new_hash_join_v1_exec(
     base: BaseExecutor,
     ctx_v1: HashJoinCtxV1,
@@ -1260,6 +1260,15 @@ impl HashJoinV1Exec {
     // glue: test accessor
     pub(crate) fn pending_tasks_for_test(&self) -> usize {
         self.run.as_ref().map_or(0, |r| r.tasks.aborts.lock().len())
+    }
+
+    /// Whether the build task has published the build side (its row container) for the
+    /// probe side.
+    // glue: test accessor
+    pub(crate) fn build_side_published_for_test(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|r| r.build_side.get().is_some())
     }
 
     /// The executor's memory tracker.

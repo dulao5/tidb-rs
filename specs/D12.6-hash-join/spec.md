@@ -56,7 +56,7 @@
 
 | Rust 位置 | Go 位置 | 类型 | 调用时 |
 |---|---|---|---|
-| `build_hash_join` | builder.go `buildHashJoin` | 临时 `blocked-by:D10.1` | `PhysicalHashJoin` 未移植（VSJ-03）；路由器在 VSJ-07 之前不会把 join 交给新栈 |
+| `build_hash_join` | builder.go `buildHashJoin` | 临时 `blocked-by:D10.1`；VSJ-07 已接上（D10.3 spec §12.2 第 3 条），只剩 `UseHashJoinV2` 一支 `blocked-by:D12.6` | `PhysicalHashJoin` 未移植（VSJ-03）；路由器在 VSJ-07 之前不会把 join 交给新栈 |
 | `extract_used_columns_in_join_other_condition` | builder.go | `blocked-by:D12.6`（hash join v2） | 只有 `buildHashJoinV2` 调用 |
 | `new_joiner` 对 LeftOuterSemi、AntiLeftOuterSemi、`isNA` | joiner.go `NewJoiner` | `blocked-by:D12.6`（VS-Subquery），返回错误 | 建执行器时（Go 是 panic 之外的正常分支；Rust 改为 `Result`，L2） |
 | `fetch_build_side_rows` 的 `syncer` / `spillHelper` 参数非空 | hash_join_base.go | `blocked-by:D12.6`（hash join v2 的落盘） | v1 总是传 `nil` |

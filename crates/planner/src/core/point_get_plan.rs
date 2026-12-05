@@ -20,10 +20,10 @@
 //!   `tryWhereIn2BatchPointGet` are ported (`specs/D10.8-point-get/spec.md` §9). Go's
 //!   executor writes the pruned values back into the plan (`PrunePartitionsAndValues`); the
 //!   plan is shared here, so the pruned values are returned to the executor. Its explain
-//!   text (`ExplainInfo`, `OperatorInfo`, `AccessObject`) is VSJ-07's (EXPLAIN stops at
-//!   `blocked-by:D10.9`).
+//!   text (`ExplainInfo`, `OperatorInfo`; `AccessObject` in `access_object.rs`) is ported
+//!   with the join EXPLAIN (VSJ-07).
 //! - **Not ported here (stubs):** point UPDATE / DELETE (`blocked-by:X`); `PhysicalTableDual`
-//!   for an impossible condition (`blocked-by:D10.1`); the explain / trace text needs the access object (`blocked-by:D10.9`);
+//!   for an impossible condition (`blocked-by:D10.1`); the optimizer trace of the fast plan (`blocked-by:D10.9`);
 //!   partition pruning by value and the partition expression of a batch point get
 //!   (`blocked-by:D06.4`); optimizer hints in comments
 //!   (`blocked-by:D02.2`). (The latest-schema index check of `FOR UPDATE` / read-committed
@@ -639,6 +639,16 @@ impl PhysicalPlan for BatchPointGetPlan {
     fn set_output_names(&mut self, names: NameSlice) {
         self.names = names;
     }
+    /// ExplainInfo implements Plan interface.
+    // go: BatchPointGetPlan.ExplainInfo L1
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        self.access_object().to_string() + ", " + &self.operator_info(false)
+    }
+    /// ExplainNormalizedInfo implements Plan interface.
+    // go: BatchPointGetPlan.ExplainNormalizedInfo L1
+    fn explain_normalized_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        self.access_object().normalized_string() + ", " + &self.operator_info(true)
+    }
     /// GetChildReqProps gets the required property by child index.
     // go: BatchPointGetPlan.GetChildReqProps L1
     fn get_child_req_props(&self, _idx: isize) -> Option<&Arc<PhysicalProperty>> {
@@ -809,6 +819,34 @@ impl BatchPointGetPlan {
     // go: BatchPointGetPlan.ToPB L1
     pub fn to_pb(&self) -> Result<Option<tipb::Executor>, Error> {
         Ok(None)
+    }
+
+    /// OperatorInfo implements dataAccesser interface.
+    // go: BatchPointGetPlan.OperatorInfo L1
+    pub fn operator_info(&self, normalized: bool) -> String {
+        let mut buffer = String::new();
+        if self.index_info.is_none() {
+            if normalized {
+                buffer.push_str("handle:?, ");
+            } else {
+                buffer.push_str("handle:[");
+                for (i, handle) in self.handles.iter().enumerate() {
+                    if i != 0 {
+                        buffer.push(' ');
+                    }
+                    buffer.push_str(&handle.string());
+                }
+                buffer.push_str("], ");
+            }
+        }
+        buffer.push_str("keep order:");
+        buffer.push_str(if self.keep_order { "true" } else { "false" });
+        buffer.push_str(", desc:");
+        buffer.push_str(if self.desc { "true" } else { "false" });
+        if self.lock {
+            buffer.push_str(", lock");
+        }
+        buffer
     }
 
     /// LoadTableStats preloads the stats data for the physical table

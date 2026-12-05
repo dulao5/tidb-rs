@@ -2149,6 +2149,18 @@ impl PhysicalHashJoin {
 impl PhysicalPlan for PhysicalHashJoin {
     crate::physical_plan_boilerplate!(HashJoin, base_join);
 
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalHashJoin.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::hash_join_explain_info(self, ctx)
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalHashJoin.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::hash_join_explain_normalized_info(self, ctx)
+    }
+
     /// `ResolveIndices` (`resolve_indices.go`).
     // glue: dispatch (Go PhysicalHashJoin.ResolveIndices, ported in core/resolve_indices.rs)
     fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
@@ -2309,6 +2321,18 @@ impl DerefMut for PhysicalMergeJoin {
 
 impl PhysicalPlan for PhysicalMergeJoin {
     crate::physical_plan_boilerplate!(MergeJoin, base_join);
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalMergeJoin.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::merge_join_explain_info(self, ctx)
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalMergeJoin.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::merge_join_explain_normalized_info(self, ctx)
+    }
 
     /// `ResolveIndices` (`resolve_indices.go`).
     // glue: dispatch (Go PhysicalMergeJoin.ResolveIndices, ported in core/resolve_indices.rs)
@@ -2474,6 +2498,18 @@ impl PhysicalIndexJoin {
 impl PhysicalPlan for PhysicalIndexJoin {
     crate::physical_plan_boilerplate!(IndexJoin, base_join);
 
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalIndexJoin.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_join_explain_info(self, ctx)
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalIndexJoin.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_join_explain_normalized_info(self, ctx)
+    }
+
     /// `ResolveIndices` (`resolve_indices.go`).
     // glue: dispatch (Go PhysicalIndexJoin.ResolveIndices, ported in core/resolve_indices.rs)
     fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
@@ -2560,6 +2596,18 @@ impl DerefMut for PhysicalIndexMergeJoin {
 impl PhysicalPlan for PhysicalIndexMergeJoin {
     crate::physical_plan_boilerplate!(IndexMergeJoin, index_join);
 
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalIndexMergeJoin.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_merge_join_explain_info(self, ctx)
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalIndexMergeJoin.ExplainNormalizedInfo, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_merge_join_explain_normalized_info(self, ctx)
+    }
+
     /// `ResolveIndices` (Go's promoted `PhysicalIndexJoin.ResolveIndices`).
     // glue: dispatch (Go PhysicalIndexJoin.ResolveIndices, ported in core/resolve_indices.rs)
     fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
@@ -2638,6 +2686,18 @@ impl DerefMut for PhysicalIndexHashJoin {
 
 impl PhysicalPlan for PhysicalIndexHashJoin {
     crate::physical_plan_boilerplate!(IndexHashJoin, index_join);
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalIndexJoin.ExplainInfo, promoted, ported in core/explain.rs)
+    fn explain_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_join_explain_info(&self.index_join, ctx)
+    }
+
+    /// ExplainNormalizedInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalIndexJoin.ExplainNormalizedInfo, promoted, ported in core/explain.rs)
+    fn explain_normalized_info(&self, ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::index_join_explain_normalized_info(&self.index_join, ctx)
+    }
 
     /// `ResolveIndices` (Go's promoted `PhysicalIndexJoin.ResolveIndices`).
     // glue: dispatch (Go PhysicalIndexJoin.ResolveIndices, ported in core/resolve_indices.rs)

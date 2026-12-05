@@ -47,10 +47,10 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     if sel.select_into_opt.is_some() {
         return Err("SELECT INTO");
     }
-    if let Some(from) = &sel.from {
-        single_table(&from.table_refs)?;
-    }
     let v = Walker { allow_params };
+    if let Some(from) = &sel.from {
+        table_refs(&from.table_refs, &v)?;
+    }
     for f in &sel.fields.fields {
         if let Some(e) = &f.expr {
             v.expr(e)?;
@@ -81,28 +81,37 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     Ok(())
 }
 
-/// FROM is a single base table (no join, no derived table).
-fn single_table(j: &tidb_parser::ast::Join) -> Result<(), &'static str> {
-    if j.right.is_some() {
-        return Err("join");
+/// FROM is base tables, joined or not (VS-Join plan §4.1 rule b: joins route to the new stack
+/// once their EXPLAIN and executors are ported, VSJ-07); no derived table (VSJ-12). The ON
+/// conditions go through the expression walker (no subquery, functions ported).
+fn table_refs(j: &tidb_parser::ast::Join, v: &Walker) -> Result<(), &'static str> {
+    match &j.left {
+        Some(node) => result_set_node(node, v)?,
+        None => return Err("unported syntax"),
     }
-    let table = match &j.left {
-        Some(ResultSetNode::TableName(t)) => t,
-        Some(ResultSetNode::TableSource(ts)) => match &ts.source {
-            ResultSetNode::TableName(t) => t,
-            ResultSetNode::Join(inner) => return single_table(inner),
-            ResultSetNode::Select(_) | ResultSetNode::SetOpr(_) => return Err("derived table"),
-            ResultSetNode::TableSource(_) | ResultSetNode::Unported(_) => {
-                return Err("unported syntax");
-            }
+    if let Some(right) = &j.right {
+        result_set_node(right, v)?;
+    }
+    if let Some(on) = &j.on {
+        v.expr(&on.expr)?;
+    }
+    Ok(())
+}
+
+/// One side of a join: a base table (with or without an alias) or a nested join.
+fn result_set_node(n: &ResultSetNode, v: &Walker) -> Result<(), &'static str> {
+    match n {
+        ResultSetNode::TableName(t) => table_name(t),
+        ResultSetNode::TableSource(ts) => match &ts.source {
+            ResultSetNode::TableName(t) => table_name(t),
+            ResultSetNode::Join(inner) => table_refs(inner, v),
+            ResultSetNode::Select(_) | ResultSetNode::SetOpr(_) => Err("derived table"),
+            ResultSetNode::TableSource(_) | ResultSetNode::Unported(_) => Err("unported syntax"),
         },
-        Some(ResultSetNode::Join(inner)) => return single_table(inner),
-        Some(ResultSetNode::Select(_)) | Some(ResultSetNode::SetOpr(_)) => {
-            return Err("derived table");
-        }
-        Some(ResultSetNode::Unported(_)) | None => return Err("unported syntax"),
-    };
-    table_name(table)
+        ResultSetNode::Join(inner) => table_refs(inner, v),
+        ResultSetNode::Select(_) | ResultSetNode::SetOpr(_) => Err("derived table"),
+        ResultSetNode::Unported(_) => Err("unported syntax"),
+    }
 }
 
 fn table_name(t: &TableName) -> Result<(), &'static str> {
