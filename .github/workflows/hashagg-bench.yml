@@ -1,4 +1,4 @@
-name: HashAgg benchmark (N6 §6.3 P1, amd64)
+name: HashAgg benchmark (amd64)
 
 # The N6 operator-level benchmark on an amd64 runner (specs/exceptions/N6-hashagg/spec.md §6.3
 # P1, report.md "architecture check"): tidb-rs `hashagg_bench` (faithful and flat kernels) and
