@@ -1262,6 +1262,15 @@ impl HashJoinV1Exec {
         self.run.as_ref().map_or(0, |r| r.tasks.aborts.lock().len())
     }
 
+    /// Whether the build task has published the build side (its row container) for the
+    /// probe side.
+    // glue: test accessor
+    pub(crate) fn build_side_published_for_test(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|r| r.build_side.get().is_some())
+    }
+
     /// The executor's memory tracker.
     // glue: test accessor
     pub(crate) fn mem_tracker_for_test(&self) -> Option<&Arc<Tracker>> {

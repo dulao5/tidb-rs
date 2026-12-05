@@ -18,9 +18,15 @@
 //! - a running or aborted task: the spawned future is an [`OwnedTask`], which drops the
 //!   task's future before its share;
 //! - a task that has ended: the value it hands back is an [`Owned`], which drops the value
-//!   before its share, whichever thread drops it.
+//!   before its share, whichever thread drops it;
+//! - a block allocated through the executor's `TrackedAlloc`, for an executor whose blocks
+//!   leave it (the parallel projection's output columns, which `swap_columns` hands to the
+//!   parent, and which a parallel parent may free on a task of its own): the allocator's
+//!   account holds a share (`TrackedAlloc::new_holding`), released after the account's last
+//!   record, when its last handle (a clone, or a block that keeps one) goes, on whatever
+//!   thread frees it.
 //!
-//! When the last share goes, no task can still record, and the guard runs. Go has no such
+//! When the last share goes, nothing can still record, and the guard runs. Go has no such
 //! path: its `Close` waits for the goroutines before anything is detached, and an executor is
 //! never dropped without `Close`. An executor's `Close` keeps Go's order (it joins its tasks
 //! and is then the last owner).
@@ -38,7 +44,10 @@ use tidb_memory::tracker::Tracker;
 /// (if it has one), then for each tracker in order `replace_bytes_used(0)` and
 /// `detach_without_resetting_killer()` (an in-flight `KILL` is kept). It runs once: from the
 /// executor's `Close` when that does it (after joining the tasks), or else when the last
-/// share goes (see the module comment).
+/// share goes (see the module comment). The `TrackedAlloc` given here is never one whose
+/// account holds a share of this guard (`TrackedAlloc::new_holding`): the guard would keep
+/// its own last share alive and never run. Such an account records its last bytes itself,
+/// before it lets its share go.
 // glue: drop-without-Close tracker zeroing/detach by the last owner (M-DEFER, A1)
 pub(crate) struct FinalDetach {
     /// Zeroed and detached in this order (the memory tracker, then the disk tracker).

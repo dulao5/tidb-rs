@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::mysql::{TypeLonglong, TypeTiny};
 use tidb_chunk::chunk::{Chunk, new_chunk_with_capacity};
+use tidb_expression::evaluator::new_evaluator_suite;
 use tidb_expression::scalar_function::{ast_func as ast, new_function};
 use tidb_expression::schema::new_schema;
 use tidb_expression::{Column, Constant, Expr, ExprRef, Schema};
@@ -38,6 +39,7 @@ use crate::glue::SessionContext;
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2,
 };
+use crate::projection::{ProjectionExec, new_projection_executor_context};
 
 /// A child returning one of its chunks per `Next`, then empty chunks; it fails at batch
 /// `err_at` and records whether it was opened, closed, and dropped.
@@ -1203,6 +1205,117 @@ async fn shell_close_then_drop_runs_the_final_detach() {
         wait_last_owner_gone(gone).await;
         assert_zeroed_and_detached(&sctx, &mem, &disk);
     }
+}
+
+/// A parallel projection as the build child. Its output columns are allocated through its
+/// allocator, `swap_columns` hands them to the build side, and the row container keeps them.
+/// The probe side fetcher holds the build side from its start and blocks in the middle of a
+/// poll (in the probe child's first `Next`) while the build runs and is published. The
+/// statement is then dropped without `Close`: the join, the projection and every other task
+/// go first; the row container goes later, with the probe side fetcher's future, and frees
+/// the projection's columns then. The projection's tracker must stay attached until the last
+/// of them is freed (its allocator's account holds a share of its final detach): detached
+/// earlier, those frees would land on the detached tracker and leave it below zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_frees_a_projection_childs_columns_before_its_final_detach() {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let tasks_before = metrics.num_alive_tasks();
+    let sctx = session_with_disk_tracker();
+    let ctx = exec_ctx(&sctx);
+    let gate = Arc::new(Gate::default());
+    let case = big_case(JoinType::InnerJoin, 4);
+    assert_eq!(
+        case.build_side_child, 1,
+        "the right child is the build side"
+    );
+    let mut probe = source(&sctx, case.left.clone(), None, 1);
+    probe.gate = Some((1, Arc::clone(&gate)));
+    let probe_flags = probe.flags.clone();
+    let build = source(&sctx, case.right.clone(), None, 2);
+    let build_flags = build.flags.clone();
+    let mut proj = ProjectionExec::new(
+        new_projection_executor_context(&sctx),
+        new_base_executor_v2(
+            sctx.get_session_vars(),
+            &sctx.sql_killer(),
+            Some(schema_of(&side_types())),
+            4,
+            vec![Box::new(build)],
+        ),
+        2,
+        new_evaluator_suite(&[col(0), col(1)], true),
+        false,
+    );
+    let proj_tracker = new_tracker(4, -1);
+    proj.mem_tracker = Some(Arc::clone(&proj_tracker));
+    let proj_gone = proj.last_owner_gone();
+    let base = new_base_executor(
+        sctx.get_session_vars(),
+        &sctx.sql_killer(),
+        Some(schema_of(&case.out_types())),
+        3,
+        vec![Box::new(probe), Box::new(proj)],
+    );
+    let workers = (0..case.concurrency)
+        .map(|i| case.probe_worker(&sctx, i))
+        .collect();
+    let mut e = new_hash_join_v1_exec(
+        base,
+        case.ctx_v1(&sctx),
+        case.build_side_child,
+        BuildWorkerV1::new(vec![0], vec![]),
+        workers,
+    );
+    let gone = e.last_owner_gone();
+    e.open(&ctx).await.unwrap();
+    let (mem, disk) = join_trackers(&e);
+    let stmt_mem = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+    let _open_gate = OpenOnDrop(Arc::clone(&gate));
+    start_tasks(&ctx, &mut e).await;
+    gate.wait_entered().await;
+    wait_until(
+        "build side published",
+        || usize::from(e.build_side_published_for_test()),
+        1,
+    )
+    .await;
+    assert!(is_attached(&stmt_mem, &proj_tracker));
+    drop(e);
+    // Everything but the probe side fetcher goes: the join, the projection (in the build
+    // task's value), the projection's tasks and the join's other tasks.
+    wait_until(
+        "alive tasks",
+        || metrics.num_alive_tasks(),
+        tasks_before + 1,
+    )
+    .await;
+    assert!(
+        build_flags.dropped.load(Ordering::SeqCst),
+        "the projection is gone"
+    );
+    assert!(!probe_flags.dropped.load(Ordering::SeqCst));
+    assert!(
+        is_attached(&stmt_mem, &proj_tracker),
+        "the projection's tracker was detached while the build side holds its columns"
+    );
+    assert!(
+        proj_tracker.bytes_consumed() > 0,
+        "the build side holds the projection's columns"
+    );
+    gate.open();
+    wait_last_owner_gone(proj_gone).await;
+    wait_last_owner_gone(gone).await;
+    assert!(probe_flags.dropped.load(Ordering::SeqCst));
+    assert_eq!(
+        proj_tracker.bytes_consumed(),
+        0,
+        "bytes left on the projection tracker"
+    );
+    assert!(
+        !is_attached(&stmt_mem, &proj_tracker),
+        "the projection tracker is still attached"
+    );
+    assert_zeroed_and_detached(&sctx, &mem, &disk);
 }
 
 /// Starts the join's tasks: polls its first `Next` until it first waits (or returns), then
