@@ -114,35 +114,60 @@ L1 逐函数照搬上面的结构，差异是 A1 的记账方式（`TrackedAlloc
 
 两项都先于第 1 步合入；§6 的"L1 基线"指合入这两项之后的 L1。
 
-### 4.2 第 1 步：按 Rule 14 拆分（行为不变）
+### 4.2 第 1 步：按 Rule 14 拆分（行为不变）；第 2 步落地后的 trait
 
-新模块 `crates/executor/src/aggregate/core/`：
+新模块 `crates/executor/src/aggregate/core/`。第 1 步把同步部分搬进 core；第 2 步把分组表抽成 trait，下面是**合入的版本**（`core/mod.rs`）。它比最初设想的 `update_batch` / `for_each_group` 更细：trait 只管"查找、插入、合并、输出"，键的编码、逐行逐函数的 `update_partial_result`、检查点和 KILL 都留在泛型的调用方里，所以调用序列和检查点位置在两个内核里由同一段代码保证（§4.5）。
 
 ```rust
-/// 分组表：按批处理分组和聚合函数的更新。L1 和 N6 各一个实现。
-pub(crate) trait GroupTable: Send + Sized {
-    /// 对一批输入：按 `keys` 分组（L1：逐行查 map；N6：§4.3），然后逐行逐函数
-    /// `update_partial_result`。`part_of_row` 给出每行的分区（final worker 下标），
-    /// 单线程路径只有一个分区。新组的检查点位置与 L1 相同（§4.5）。
-    fn update_batch(&mut self, b: &mut UpdateBatch<'_>) -> Result<(), CoreErr>;
-    /// 单线程落盘模式：只更新已存在的组，返回不存在的行（L1 `execute` 的 `sel`）。
-    fn update_existing_only(&mut self, b: &mut UpdateBatch<'_>, sel: &mut Vec<usize>) -> Result<(), CoreErr>;
-    /// final：把 `src` 合并进来，最多处理 `budget` 个组；返回是否还有剩余。
-    fn merge_step(&mut self, src: &mut Self, cur: &mut MergeCursor, budget: usize, ctx: &AggCtx) -> Result<Progress, CoreErr>;
-    /// 输出：最多 `budget` 个组追加到 `chk`（`chk.is_full()` 时也停），输出过的组随即释放。
-    fn emit_step(&mut self, cur: &mut EmitCursor, chk: &mut Chunk, budget: usize, ctx: &AggCtx) -> Result<Progress, CoreErr>;
+pub(crate) trait GroupTable: Send + Sized + 'static {
+    type Ctx: Clone + Send + Sync + 'static;   // 语句级状态：L1 `()`，N6 哈希种子，对照模式 Arc<CompareCtx>
+    type Gid: Copy + Send + 'static;           // 组号：L1 `()`（按键查），N6 `u32`
+    type KeyBuf: KeyBuffer;                    // 一批的键：L1 `Vec<Vec<u8>>`，N6 `KeyBatch`
+    type MergeSrc: Send;                       // 被合并的源表（消费中）
+    type EmitSrc: Send;                        // 正在输出的表（消费中）
+    const ORDERED: bool;                       // 组号按首次出现排序（N6 true：单线程路径不需要 group_keys）
+
+    fn new_in(alloc: ColAlloc, ctx: &Self::Ctx) -> Self;
+    fn new_like(&self, alloc: ColAlloc) -> Self;
+    fn is_empty(&self) -> bool;
     fn group_count(&self) -> usize;
-    /// 落盘用（D01.10 第 C 部分接上）：按组遍历键和 partial result。
-    fn for_each_group(&mut self, f: &mut dyn FnMut(&[u8], &mut [PartialResult]) -> Result<(), CoreErr>) -> Result<(), CoreErr>;
+    fn hash_key(ctx: &Self::Ctx, key: &[u8]) -> u64;          // L1 恒为 0（不用哈希）
+    fn partition(key: &[u8], hash: u64, n: usize) -> usize;   // L1 murmur3 % n；N6 乘移
+    fn find(&mut self, key: &[u8], hash: u64) -> Option<Self::Gid>;   // 单线程落盘模式
+    fn find_or_insert_new(&mut self, key: &[u8], hash: u64,
+        agg_funcs: &[Option<Arc<dyn AggFunc>>], cap: usize) -> Result<(Self::Gid, bool), Error>;
+    fn results_mut(&mut self, gid: Self::Gid, key: &[u8]) -> &mut [PartialResult];
+    fn check_lookup(&mut self, _ctx: &Self::Ctx, _key: &[u8], _row: usize, _batch: u64)
+        -> Result<(), Error> { Ok(()) }                        // 对照模式：每次查找后的检查
+    fn check_partitions(_tables: &[Self], _ctx: &Self::Ctx, _batch: u64)
+        -> Result<(), Error> { Ok(()) }                        // 对照模式：每批后的组数检查
+    fn into_merge_src(self) -> Self::MergeSrc;
+    fn merge_src_len(src: &Self::MergeSrc) -> usize;
+    fn merge_step<F: FnMut(&mut [PartialResult], &mut [PartialResult]) -> Result<(), Error>>(
+        &mut self, src: &mut Self::MergeSrc, budget: usize, merge: F) -> Result<usize, Error>;
+    fn into_emit_src(self) -> Self::EmitSrc;
+    fn emit_src_len(src: &Self::EmitSrc) -> usize;
+    fn emit_step<F: FnMut(&mut [PartialResult]) -> Result<bool, Error>>(
+        src: &mut Self::EmitSrc, budget: usize, emit: F) -> Result<(usize, bool), Error>;
+    fn clear_and_shrink(&mut self);
+}
+
+pub(crate) trait KeyBuffer: Default + Send {   // 一批的分组键（GetGroupKey 的两份翻译）
+    fn encode(&mut self, eval_ctx, err_ctx, loc, vec_enabled, st, rpn, input: &Chunk,
+              group_by_items: &[ExprRef]) -> Result<(), Error>;
+    fn num_keys(&self) -> usize;
+    fn key(&self, i: usize) -> &[u8];
+    fn go_mem_usage(&self) -> i64;
 }
 
 pub(crate) enum CoreErr { Regular(Error), MemQuota(Error) }  // 保留 L1 的区分（D12.3 spec §4.5）
 ```
 
-- `HashAggPartialCore<T>`：持有 `partitions: Vec<T>`、批内键缓冲、`EvalState` / `RpnState`；`update_chunk(&mut self, chk) -> Result<(), CoreErr>` = L1 `updatePartialResult` 的同步部分（`GetGroupKey` + `update_batch`）；`take_partitions()` 供壳 `shuffleIntermData` 发送。
-- `HashAggFinalCore<T>`：持有一个 `T`；`merge_step` / `emit_step` 带预算，**壳在两步之间 `await` `CheckpointStride`**。这样核心保持同步，N3 的协作让出（M-KILL）留在壳里。
-- `HashAggUnparallelCore<T>`：L1 `execute` 循环体和 `unparallelExec` 输出部分的同步版本。
-- `L1GroupTable`：现有代码**原样搬入**（`MemAwareMap`、`group_set`、`group_keys`、murmur3 分区），保留全部 `// go:` 标注。壳（`agg_hash_partial_worker.rs`、`agg_hash_final_worker.rs`、`agg_hash_executor.rs`）只剩 channel、任务、`finishCh`、错误上报、runtime stats，以及对 `Core` 的调用。
+- **分派**：每个内核是一份单态化的代码。语句的内核由 `KernelCtx`（`L1` / `Flat(FlatHasher)` / `Compare(Arc<CompareCtx>)`）决定，枚举 `Partitions`（partial worker 的表）、`KernelTable`（partial → final 发送的表）、`MergeSrc` / `EmitSrc`（final）和单线程路径的内部枚举在**每批或每步 match 一次**，进入泛型函数后没有逐行的动态分派。
+- `HashAggPartialCore`（不带类型参数）：`update_partial_result(ctx, chk, agg, final_concurrency)` 分派到泛型的 `update_partial_result::<T>` / `get_partial_results_of_each_row::<T>`（保留 `// go:` 标注）；`take_partitions() -> Vec<KernelTable>` 供壳 `shuffleIntermData` 发送。
+- `HashAggFinalCore`：持有一个 `KernelTable`；`begin_merge`（保留两条快速路径：空输入跳过、第一个输入直接成为目标表）、`merge_step` / `emit_step` 带预算，**壳在两步之间 `await` `CheckpointStride`**。核心保持同步，N3 的协作让出（M-KILL）留在壳里。
+- `HashAggUnparallelCore`：L1 `execute` 循环体（含键编码）和 `unparallelExec` 输出部分的同步版本。`!ORDERED`（L1、对照模式）沿用 `group_set` / `group_keys`；`ORDERED`（N6）直接按组号输出，落盘模式用 `find`，"没有输入时补一个空组"在输出时插入（带检查点）。
+- `L1GroupTable`：现有代码**原样搬入**（`MemAwareMap`、murmur3 分区），`find_or_insert_new` = 原来的 `contains_key` + `insert`，`results_mut` = 原来的 `get_mut`，map 调用序列与拆分前相同。壳（`agg_hash_partial_worker.rs`、`agg_hash_final_worker.rs`、`agg_hash_executor.rs`）只剩 channel、任务、`finishCh`、错误上报、runtime stats，以及对 core 的调用。
 - **验收**（第 1 步 PR）：govec `aggexec` 全过；`crates/executor` 现有测试全过；§6.3 的微基准与拆分前相比 ±3% 以内；`// go:` 标注数不减少（`check_one_translation.py` 通过）。
 
 ### 4.3 第 2 步：N6 内核 `FlatGroupTable`
@@ -177,15 +202,25 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 - 并行路径的输出顺序本来就不确定（D12.3 spec `M-MAPORDER`）；N6 的 final worker 按插入顺序输出，比 L1 的 map 遍历顺序更稳定，但仍按多重集比较。
 - 组号是 `u32`：单个分区超过 2³² − 1 个组时返回内部错误（内存限额会先触发；推断：按每组至少 40 字节，需要 > 160 GiB）。
 
+**合入版本与上面设计的差异**（第 2 步，`core/flat.rs`、`core/key_batch.rs`）：
+
+- **按组的列分块存放**：`hashes`、`KeyLoc`、`results` 不是普通 `Vec`，而是每块 4096 个组的分段数组（`Segs`）：第一块像 `Vec` 一样倍增，之后每块整块分配。表增长时不复制这些列，最多浪费一个没用满的块；倍增的 `Vec` 最多空一半容量，扩容时还要新旧两份同时在内存里（并发 5/5、NDV 1e5 时峰值曾是 L1 的 0.8 倍以上，改成分块后约 0.5 倍）。`hashes` 仍是每组一个 `u64`。
+- **`KeyLoc` 压成一个 `u64`**：页号 24 位 | 页内偏移 16 位 | 长度 24 位；超过一页的键单独一页，长度字段用哨兵值，真实长度取页的长度。上限：2²⁴ 页 × 64 KiB = 1 TiB 键字节，超过时返回内部错误（内存限额会先触发）。第一页也按倍增分配，所以组很少的表不会先占 64 KiB。
+- **索引里的哈希**：`HashTable` 用 `hash.rotate_left(32)` 作为槽位哈希，因为分区已经用了高 32 位，同一分区里的键高位相近。
+- **释放**：合并源表在 `into_merge_src` 时先丢掉索引，合并时释放游标之前的块和键页；输出时一开始就丢掉索引、`hashes`、`KeyLoc` 和键页（输出只需要 `results`），输出过的块随即释放。释放的 partial result 换成零大小的 `Box`，不再记账。
+- **`KeyBatch`**：`ends` 是 `u32`（一批的键字节超过 4 GiB 时返回内部错误）。编码按列进行（`HashGroupKey` 的顺序），再按行把各列拼起来。Go 的 `HashGroupKey` 在 `EncodeMySQLTime` 出错时把这一行的整个 `buf[i]` 置为 nil（前面各列的字节也丢掉）；`KeyBatch` 用 `ColumnKeys.reset` 记下这一行，拼接时这一行从空开始，与 L1 逐字节相同（§6.1 C3 覆盖）。`codec` 本身没有改动：`varintFlag` + `encode_varint`、`compactBytesFlag` + `encode_compact_bytes` 在 `key_batch.rs` 里内联（整段标 `// go-dup:`）。
+- **哈希**：`foldhash::fast::FixedState::with_seed(seed)`。种子在 `HashAggExec::open` 时由 `KernelCtx::renew` 生成；测试用线程局部的钩子固定种子。
+- **组号 `u32`**：`u32::MAX` 作为对照模式里 L1 单独查找的占位值，所以单个分区最多 2³² − 2 个组。
+
 ### 4.4 内核选择与对照模式
 
-- **开关**：tidb-rs 启动参数 `--hashagg-kernel=l1|n6|compare|compare-strict`（环境变量 `TIDB_RS_HASHAGG_KERNEL`，与 `--new-stack` / `TIDB_RS_NEW_STACK` 的做法相同）。**不加系统变量**（理由同 N12 §8 第 2 点：`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量）。在每条语句构造 `HashAggExec` 时读取。默认值：第 2 步合入时为 `l1`；第 3 步验收通过、负责人确认后改为 `n6`。
-- **对照模式 `compare`**（诊断用，不作为默认值）：L1 内核照常执行并产出结果；N6 内核在同一批键上只做分组（步骤 1–4，不调用聚合函数，所以不会重复产生 warning）。每批检查：
-  1. 每一行在两个内核里"是不是新组"的判断相同。
-  2. N6 存的键字节等于这一行的键。
-  3. 每个 **partial** worker 的组数（对它的所有分区求和）相同。final worker 的组数不比较，因为两个内核的分区函数不同，同一个组会落到不同的 final worker。
+- **开关**：tidb-rs 启动参数 `--hashagg-kernel=l1|n6|compare|compare-strict`（环境变量 `TIDB_RS_HASHAGG_KERNEL` 优先，与 `--new-stack` / `TIDB_RS_NEW_STACK` 的做法相同；值无效时启动失败，退出码 2）。**不加系统变量**（理由同 N12 §8 第 2 点：`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量）。实现：进程级的 `AtomicU8`（`set_hashagg_kernel`，启动时设置一次）；测试用线程局部的钩子覆盖内核和种子。在构造 `HashAggExec` 时读取（`KernelCtx::current()`），`open` 时生成本语句的种子。默认值：第 2 步合入时为 `l1`；第 3 步验收通过、负责人确认后改为 `n6`。
+- **对照模式 `compare`**（诊断用，不作为默认值）：L1 内核照常执行并产出结果；N6 内核在同一批键上只做分组（步骤 1–4，表里的函数个数 F = 0，不调用聚合函数，所以不会重复产生 warning）。**分区用 L1 的 murmur3**，所以两个内核的每个分区、每个 final worker 拿到的键完全相同。检查：
+  1. 每次查找后（`check_lookup`）：这一行在两个内核里"是不是新组"的判断相同；N6 存的键字节等于这一行的键。单线程路径的落盘模式（只查不插）检查两边"组是否存在"相同。
+  2. partial worker 每批之后（`check_partitions`）：它所有分区的组数之和相同。
+  3. final worker 合并完一个输入之后：两边组数相同；开始输出时：本 worker 的组数相同。最后一个开始输出的 final worker 再比较所有 final worker 的组数之和（因为分区相同，这几条都成立才对）。
 
-  由归纳可知，这三条成立时两个内核把行划分成完全相同的组。分区函数不同不影响这个检查，因为"是不是新组"只取决于这个 worker 以前是否见过这个键。语句结束时，再比较两边所有 final worker 的组数之和。不一致时记一条 `error` 日志（键的十六进制、行号、批号、本语句的哈希种子，见 §4.3 第 2 步）。开关有两个对照值：`compare` 只记日志，仍用 L1 的结果（生产二进制可用）；`compare-strict` 在第一次不一致时让语句失败，返回内部错误（CI、tools/ab、weekly 构建用这个值）。
+  由归纳可知，第 1 条成立时两个内核把行划分成完全相同的组；第 2、3 条覆盖整表移动和合并。单线程路径只有第 1 条（它不经过合并）。不一致时记一条 `error` 日志 `hash aggregation kernels disagree`（检查项、键的十六进制、行号、批号、本语句的哈希种子）；每条语句开始时记一条 `info` 日志 `hash aggregation runs in compare mode`（种子）。开关有两个对照值：`compare` 只记日志，仍用 L1 的结果（生产二进制可用）；`compare-strict` 在第一次不一致时让语句失败，返回内部错误 `internal error: the hash aggregation kernels disagree (compare-strict)`（CI、tools/ab、weekly 构建用这个值）。final worker 开始输出时发现的不一致，在它第一次输出时返回。
 - **完整的双执行比对**（两个内核都调用聚合函数，比较最终输出）只在测试里做（§6.1），因为 warning 和副作用要隔离。
 
 ### 4.5 不变的契约

@@ -165,6 +165,11 @@ struct Args {
     /// TIDB_RS_NEW_STACK, when set, overrides this flag.
     #[arg(long, default_value = "off", value_parser = ["off", "fallback", "strict"])]
     new_stack: String,
+    /// Group-table kernel of the hash aggregation (N6 spec §4.4): `l1` (the faithful port, the
+    /// default), `n6` (the flat table), `compare` / `compare-strict` (both, disagreements
+    /// logged / failing the statement). TIDB_RS_HASHAGG_KERNEL, when set, overrides this flag.
+    #[arg(long, default_value = "l1", value_parser = ["l1", "n6", "compare", "compare-strict"])]
+    hashagg_kernel: String,
     /// MySQL protocol engine: `server` (ported `tidb-server` `BufferedReadConn`, `PacketIO`,
     /// and `ClientConn` transport, default) or `poc` (temporary emergency rollback to legacy
     /// `tidb-mysql-protocol`, retired in Part 2g-2).
@@ -304,6 +309,14 @@ fn validate_schema_lease_limits(
 /// `--new-stack`, overridden by `TIDB_RS_NEW_STACK` (vertical-slice plan §4.3).
 fn new_stack_mode(flag: &str) -> Result<poc_session::router::NewStackMode, String> {
     match std::env::var("TIDB_RS_NEW_STACK") {
+        Ok(v) if !v.is_empty() => v.parse(),
+        _ => flag.parse(),
+    }
+}
+
+/// `--hashagg-kernel`, overridden by `TIDB_RS_HASHAGG_KERNEL` (N6 spec §4.4).
+fn hashagg_kernel(flag: &str) -> Result<tidb_executor::aggregate::HashAggKernel, String> {
+    match std::env::var("TIDB_RS_HASHAGG_KERNEL") {
         Ok(v) if !v.is_empty() => v.parse(),
         _ => flag.parse(),
     }
@@ -549,6 +562,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+    match hashagg_kernel(&args.hashagg_kernel) {
+        Ok(k) => tidb_executor::aggregate::set_hashagg_kernel(k),
+        Err(e) => {
+            tidb_base::log_error!("invalid TIDB_RS_HASHAGG_KERNEL", "error" => e.as_str());
+            let _ = tidb_log::sync();
+            std::process::exit(2);
+        }
+    }
     if let Err(e) = poc_kv::point_get_store_driver_from_env() {
         tidb_base::log_error!("invalid TIDB_RS_POINT_GET", "error" => e.as_str());
         let _ = tidb_log::sync();
