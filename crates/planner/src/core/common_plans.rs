@@ -44,7 +44,7 @@ use crate::core::physical_plans::{
 };
 use crate::core::plan_cache_utils::PlanCacheStmtRef;
 use crate::core::plan_cost_ver2::get_plan_cost;
-use crate::core::point_get_plan::PointGetPlan;
+use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::core::resolve::ContextRef;
 use crate::physicalop::{BasePhysicalPlan, new_base_physical_plan};
 use crate::planctx::PlanCtx;
@@ -915,13 +915,11 @@ impl Explain {
                 )
             }
             PhysicalKind::BatchPointGet => {
-                // x.AccessObject().String(), x.OperatorInfo(false): the explain text of the
-                // batch point get is VS-Join work item VSJ-07's.
-                // glue: blocked-by:D10.9 (BatchPointGetPlan.AccessObject / OperatorInfo)
-                return Err(blocked(
-                    "D10.9",
-                    "the EXPLAIN of a batch point get (AccessObject, OperatorInfo)",
-                ));
+                let bpg = p
+                    .as_any()
+                    .downcast_ref::<BatchPointGetPlan>()
+                    .expect("PhysicalKind::BatchPointGet must be BatchPointGetPlan");
+                (bpg.access_object().to_string(), bpg.operator_info(false))
             }
             PhysicalKind::TableScan => {
                 let ts = p
