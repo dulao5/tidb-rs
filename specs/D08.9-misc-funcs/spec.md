@@ -116,12 +116,12 @@ Rust 的逐行驱动与向量驱动分别与关闭 / 打开向量化的 Go 相�
 
 ### 7.4 `TryPushCastIntoControlFunctionForHybridType` 的 CASE 分支
 
-照 Go：目标类型是 INT（`WrapWithCastAsInt`）或 DOUBLE（`WrapWithCastAsReal`），并且某个 THEN 或 ELSE 是 ENUM / SET（BIT 除外）时，给每个 THEN 和 ELSE 包上这个 CAST，用 `funcs[ast.Case]`（注册表的 `function_class("case")`）重新构建签名，节点的类型取新签名的 `getRetTp()`（字符串结果长度超过 65535 时改成 MEDIUMBLOB / LONGBLOB，govec `casecast` 记录覆盖了这一点）。重新构建失败时返回原表达式，与 Go 相同。差异见 §7.5 第 1、2 条。
+照 Go：目标类型是 INT（`WrapWithCastAsInt`）或 DOUBLE（`WrapWithCastAsReal`），并且某个 THEN 或 ELSE 是 ENUM / SET（BIT 除外）时，给每个 THEN 和 ELSE 包上这个 CAST，用 `funcs[ast.Case]`（注册表的 `function_class("case")`）重新构建签名，节点的类型取新签名的 `getRetTp()`（字符串结果长度超过 65535 时改成 MEDIUMBLOB / LONGBLOB，govec `casecast` 记录覆盖了这一点）。重新构建失败时返回原表达式（Go 保留已经原地包上的 CAST，见 §7.5 第 2 条）。差异见 §7.5 第 1、2 条。
 
 ### 7.5 已知差异与边界
 
 1. **原地修改换成改副本**（`builtin_cast.go:2781-2791`）：Go 原地改 CASE 节点的参数和签名，所有持有这个节点的地方都看到新的 CASE；Rust 的节点不可变，共享的节点先复制再改（与 `with_type_mut` 相同，D08.1 spec §4），其他持有者保留旧的 CASE。这是 D08.4 spec §4 第 1 条、D08.8 spec §4.6 的同一类（upstream-pitfall #104），单元测试 `cast_of_case_with_enum_branch_is_pushed_into_the_branches` 检查了这一点。
-2. **CAST 出错时**（`builtin_cast.go:2782`、`:2785`，`WrapWithCastAsInt` / `WrapWithCastAsReal` 经 `BuildCastFunction`（`:2459-2463`）只记日志）：Go 拿到一个没有签名的 CAST 节点继续构建 CASE，之后求值会出问题；tidb-rs 返回原表达式（与 Go 重新构建失败时的处理相同）。CAST 到 INT / DOUBLE 对 ENUM / SET / 其他 THEN 不会出错，这条路径走不到。
+2. **CAST 出错时**（`builtin_cast.go:2782`、`:2785`，`WrapWithCastAsInt` / `WrapWithCastAsReal` 经 `BuildCastFunction`（`:2459-2463`）只记日志）：Go 拿到一个没有签名的 CAST 节点继续构建 CASE，之后求值会出问题；tidb-rs 返回原表达式。**重新构建失败时**（`:2787-2789`）：Go 的 `args := sf.GetArgs()` 是签名自己的切片，`args[i+1] = wrapCastFunc(..)` 在 `getFunction` 之前已经写进去，`getFunction` 失败时 Go 返回的节点 THEN / ELSE 已经包上 CAST、签名却是旧的；tidb-rs 返回原节点。两条路径都走不到：CAST 到 INT / DOUBLE 对 ENUM / SET / 其他 THEN 不会出错，CAST 到 INT / DOUBLE 的结果类型也总能重新构建。
 3. **CASE WHEN 自身没有行为差异**：`case_when_pick` 合并 8 个 `evalXxx` 的分支选择、向量版用 `ArgsFallback::EveryArg` 都是 L2 结构调整，步骤、求值顺序与错误顺序与 Go 相同。
 4. **下推**：7 个签名（除 VECTOR(FLOAT32)）可以下推到 TiKV（`infer_pushdown.rs` 已列出 `case`），`copr_eval_oracle` 逐个对 TiKV 比对，没有新的不一致，所以从 `NOT_COVERED` 中删掉了这 7 行；IF / IFNULL 仍在其中。`getSignatureByPB` 的边界桩从 309 个减到 302 个（D08.3 spec §6.1）。
 5. **移植后新暴露的已有偏离**：以前在 `CASE` 处就返回 `blocked` 的规划器向量记录（`govec_rewrite` 的 D08.9 计数从 447 降到 168；同时调用字符串函数的 8 条现在停在字符串函数处，D08.6 计数从 130 升到 138）现在能构建，其中 2 条显示**已有的、与 CASE 无关**的偏离，登记在 `KNOWN_ALIASING_DIFFS`：

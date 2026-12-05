@@ -2801,8 +2801,10 @@ pub fn build_cast_function_with_check(
 /// INT / REAL and the signature is rebuilt. Go changes the arguments and the node in place;
 /// a node shared with other holders is copied first here (they keep the old CASE, as with
 /// `with_type_mut`, D08.1 spec §4). When the CAST of an argument fails (Go logs the error and
-/// goes on with a CAST node without signature), the expression is returned unchanged, as when
-/// Go's rebuild fails (D08.9 spec §7.5). IF and ELT are not ported, so no
+/// goes on with a CAST node without signature), or when the rebuild fails, the original
+/// expression is returned. Go's `args` is the signature's own slice, so on a failed rebuild Go
+/// returns a node whose THENs / ELSE are already cast but whose signature is the old one; that
+/// path is unreachable (D08.9 spec §7.5 item 2). IF and ELT are not ported, so no
 /// node built by tidb-rs can be one of them: their branches stay a temporary stub
 /// (constitution art. 4.3; IF with D08.9, ELT with the string functions D08.6).
 // go: TryPushCastIntoControlFunctionForHybridType L2 (shared nodes copied before the change; the IF and ELT branches are a temporary stub: IF / ELT are not ported, D08.9 / D08.6)
