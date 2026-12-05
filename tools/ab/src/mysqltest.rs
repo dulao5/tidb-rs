@@ -316,7 +316,7 @@ pub fn session_vars(sql: &str) -> Vec<(String, bool)> {
 }
 
 /// The non-DEFAULT plain assignments of a session `SET`: variable (lower case) and the value
-/// as written, upper-cased, without quotes (`set tidb_cost_model_version = 2`,
+/// as written, without quotes (`set tidb_cost_model_version = 2`,
 /// `set @@x = 'dynamic'`, `set y = on`). Expressions (`@v`, `1 + 1`, functions) and the
 /// `SET NAMES` / `CHARSET` / `USE` forms are left out.
 pub fn session_var_values(sql: &str) -> Vec<(String, String)> {
@@ -342,18 +342,20 @@ pub fn session_var_values(sql: &str) -> Vec<(String, String)> {
 /// is the value a `SET` assigned (`assigned`, from [`session_var_values`]): then B rejecting
 /// that `SET` changes nothing (#749: `set tidb_cost_model_version=2`, the default).
 pub fn same_setting(b_value: &str, assigned: &str) -> bool {
+    // Booleans compare by meaning; anything else as Go shows it, case included (Go keeps
+    // `set mpp_version = unspecified` lower case, while tidb-rs's default is UNSPECIFIED).
     fn norm(v: &str) -> String {
-        let v = v.trim().trim_matches('"').to_ascii_uppercase();
-        match v.as_str() {
+        let v = v.trim().trim_matches('"');
+        match v.to_ascii_uppercase().as_str() {
             "ON" | "TRUE" | "1" => "1".into(),
             "OFF" | "FALSE" | "0" => "0".into(),
-            _ => v,
+            _ => v.to_string(),
         }
     }
     norm(b_value) == norm(assigned)
 }
 
-/// `session_vars` plus each assignment's value text (upper case; None for SET NAMES / USE).
+/// `session_vars` plus each assignment's value text (as written; None for SET NAMES / USE).
 fn session_assignments(sql: &str) -> Vec<(String, bool, Option<String>)> {
     let w = words(sql);
     let first = w.first().map_or("", |x| x.text.as_str());
@@ -410,7 +412,8 @@ fn session_assignments(sql: &str) -> Vec<(String, bool, Option<String>)> {
     for item in items {
         let Some(eq) = item.find('=') else { continue };
         let target = item[..eq].trim_end_matches(':').trim().to_ascii_lowercase();
-        let value = item[eq + 1..].trim().to_ascii_uppercase();
+        let raw = item[eq + 1..].trim();
+        let value = raw.to_ascii_uppercase();
         let mut name = target.as_str();
         for p in ["session ", "local "] {
             if let Some(r) = name.strip_prefix(p) {
@@ -429,7 +432,7 @@ fn session_assignments(sql: &str) -> Vec<(String, bool, Option<String>)> {
         out.push((
             name.trim_matches('`').to_string(),
             value == "DEFAULT",
-            Some(value),
+            Some(raw.to_string()),
         ));
     }
     out
@@ -1337,14 +1340,15 @@ mod tests {
             session_var_values("set @@tidb_partition_prune_mode = 'dynamic', @@x = default"),
             [(
                 "tidb_partition_prune_mode".to_string(),
-                "DYNAMIC".to_string()
+                "dynamic".to_string()
             )]
         );
         assert!(session_var_values("set @@sql_mode = @old_sql_mode").is_empty());
         assert!(session_var_values("set names gbk").is_empty());
         assert!(session_var_values("set a = 1 + 1").is_empty());
         assert!(same_setting("\"2\"", "2"));
-        assert!(same_setting("\"dynamic\"", "DYNAMIC"));
+        assert!(same_setting("\"dynamic\"", "dynamic"));
+        assert!(!same_setting("\"UNSPECIFIED\"", "unspecified"));
         assert!(same_setting("\"ON\"", "1"));
         assert!(same_setting("1", "TRUE"));
         assert!(!same_setting("\"2\"", "1"));
