@@ -16,8 +16,14 @@
 //! - the deferred `recover()` of each goroutine is a `catch_unwind` around the task's loop
 //!   (M-PANIC); an error of a memory tracker's action (Go: a panic) takes the same path;
 //! - the final zero-and-detach of the memory tracker is a [`FinalDetach`] shared by the
-//!   executor and its tasks: `Close` runs it after joining the tasks (Go: after `e.wg.Wait()`),
-//!   and an executor dropped without `Close` leaves it to the last of them to go (glue).
+//!   executor, its tasks and its allocator's account (`TrackedAlloc::new_holding`): `Close`
+//!   runs it after joining the tasks (Go: after `e.wg.Wait()`), and an executor dropped
+//!   without `Close` leaves it to the last of them to go (glue). The account is among them
+//!   because the output columns are allocated through it and `swap_columns` hands them to the
+//!   parent: a parallel parent (the hash join's row container or probe workers, the sort's
+//!   workers) may free them on a task of its own after the executor and its tasks are gone,
+//!   and each free records on the projection's tracker. The account lets its share go only
+//!   after its last record, when the last of those columns is gone.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -150,7 +156,8 @@ pub struct ProjectionExec {
     /// is gone (see [`ProjectionExec::last_owner_gone`]).
     #[cfg(test)]
     last_owner_gone_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    /// The executor's share of the final zero-and-detach of `mem_tracker` (set by `Open`).
+    /// The executor's share of the final zero-and-detach of `mem_tracker` (set by `Open`;
+    /// the tasks and the account of `alloc` hold the other shares).
     /// It must stay the **last field**: fields are dropped in declaration order, so the
     /// executor's share goes only after everything else it owns.
     final_detach: Option<Arc<FinalDetach>>,
@@ -191,8 +198,9 @@ impl ProjectionExec {
     }
 
     /// Tests: a receiver that completes once the final zero-and-detach of the next `Open` has
-    /// run and its last owner (the executor, or the last fetcher/worker task once its future
-    /// has been dropped) is gone. It is closed without a value when the executor goes before
+    /// run and its last owner (the executor, the last fetcher/worker task once its future
+    /// has been dropped, or the allocator's account once the last column allocated through it
+    /// is freed) is gone. It is closed without a value when the executor goes before
     /// any `Open` made the guard: no task exists then either.
     // glue: test hook of FinalDetach
     #[cfg(test)]
@@ -312,9 +320,16 @@ impl Executor for ProjectionExec {
                 self.drain_output_ch(w.output_rx);
             }
         }
-        // Every task has been joined and its channels drained: the executor is the last owner
-        // of the projection's memory, so the final zero-and-detach runs here, once.
+        // Every task has been joined and its channels drained: the final zero-and-detach runs
+        // here, once. The executor's handle shares the account of every handle of this run,
+        // so its flush records the last pending bytes (the guard flushes no allocator: the
+        // account holds a share of it). Output columns the parent still holds are freed
+        // later on the detached tracker; the parent has joined its own tasks before it closes
+        // its children, so no free runs during the detach.
         if let Some(final_detach) = &self.final_detach {
+            if let Some(alloc) = &self.alloc {
+                alloc.flush();
+            }
             final_detach.zero_and_detach()?;
         }
         if self.base.stats.runtime_stats().is_some() {
@@ -339,9 +354,15 @@ impl ProjectionExec {
         self.prepared = false;
         self.parent_req_rows
             .store(self.max_chunk_size() as i64, Ordering::SeqCst);
-        // The guard of an earlier run (already run by its Close) goes before the tracker is
-        // reset and attached again.
-        self.final_detach = None;
+        // The guard of an earlier run goes before the tracker is reset and attached again.
+        // Its Close ran it, unless Close failed before; it runs now in that case (as when it
+        // was let go here before the allocator's account held a share), and is marked done
+        // either way, so that a column of the earlier run that the parent frees later cannot
+        // run it against the tracker attached again below.
+        if let Some(old) = self.final_detach.take() {
+            let _ = old.zero_and_detach();
+            old.leave_attached();
+        }
 
         let mem_tracker = match &self.mem_tracker {
             Some(t) => {
@@ -357,12 +378,18 @@ impl ProjectionExec {
         if let Some(parent) = &self.ctx.stmt_mem_tracker {
             mem_tracker.attach_to(parent)?;
         }
-        let alloc = TrackedAlloc::new(Arc::clone(&mem_tracker));
-        self.alloc = Some(alloc.clone());
-        let final_detach = FinalDetach::new(vec![Arc::clone(&mem_tracker)], Some(alloc.clone()));
+        let final_detach = FinalDetach::new(vec![Arc::clone(&mem_tracker)], None);
         #[cfg(test)]
         let final_detach = final_detach.notifying(self.last_owner_gone_tx.lock().take());
-        self.final_detach = Some(Arc::new(final_detach));
+        let final_detach = Arc::new(final_detach);
+        // Every handle of this run (the executor's, the tasks', the columns') shares one
+        // account, which holds a share of the guard until its last record.
+        let alloc = TrackedAlloc::new_holding(
+            Arc::clone(&mem_tracker),
+            Arc::clone(&final_detach) as Arc<dyn Send + Sync>,
+        );
+        self.alloc = Some(alloc.clone());
+        self.final_detach = Some(final_detach);
 
         // For now a Projection can not be executed vectorially only because it
         // contains "SetVar" or "GetVar" functions, in this scenario this
@@ -475,10 +502,11 @@ impl ProjectionExec {
                 .as_ref()
                 .expect("ProjectionExec.prepare before Open"),
         );
+        // Open made the handle with the tracker; it holds the account's share of the guard.
         let alloc = self
             .alloc
             .clone()
-            .unwrap_or_else(|| TrackedAlloc::new(Arc::clone(&mem_tracker)));
+            .expect("ProjectionExec.prepare before Open");
         let (finish_tx, finish_rx) = watch::channel(false);
         let (output_tx, output_rx) = mpsc::channel(num_workers);
 
@@ -600,9 +628,11 @@ impl ProjectionExec {
 /// A statement dropped without `Close` (a cancelled future, M-DEFER): the tasks are told to
 /// finish and stopped. `abort()` does not wait for a task to end (one in the middle of a poll
 /// on another thread runs on until its next `.await`, and its future is dropped later on the
-/// runtime), so the tracker is not zeroed and detached here: the executor's share of the
-/// [`FinalDetach`] (its last field) goes after the rest of its fields, and the last of the
-/// executor and its tasks to go runs it. Go has no such path (a goroutine is never dropped).
+/// runtime), and the parent may still hold output columns allocated through `alloc`, so the
+/// tracker is not zeroed and detached here: the executor's share of the [`FinalDetach`] (its
+/// last field) goes after the rest of its fields, and the last of the executor, its tasks and
+/// the allocator's account (once the last column is freed) to go runs it. Go has no such path
+/// (a goroutine is never dropped).
 impl Drop for ProjectionExec {
     // glue: cancellation of the tasks on a drop without Close (M-DEFER)
     fn drop(&mut self) {

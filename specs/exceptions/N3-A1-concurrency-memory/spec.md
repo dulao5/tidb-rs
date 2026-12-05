@@ -117,6 +117,7 @@ TiKV 的做法（`release-8.5` 分支）可以直接作为模板：
 1. **`close()` 保留且必须显式调用**，顺序逐行对应 Go：先取消（对应 `close(closeCh)`）→ drain channel → **await 全部 worker 的 `JoinHandle`**（比 Go 严格：Go 有时只等 `waiterWg`）→ **fetcher 归还子执行器** → 注册 runtime stats → 释放磁盘 → 关闭子节点（返回第一个错误）。显式 Close 有可见副作用（EXPLAIN ANALYZE 统计、慢日志），不能只靠 Drop。
    - 子执行器的所有权：Go 的 fetcher 在另一个 goroutine 里调用子节点的 `Next`（如 `projectionInputFetcher.run`），Rust 中子执行器被 move 进 fetcher task。fetcher 退出时把子执行器作为 `JoinHandle` 的返回值交回，父节点 Close 时取回后再关闭。这是所有带 fetcher 的算子共用的模板规则。
 2. **Drop 是安全网**：未 Close 就被丢弃（错误路径、unwind）时，Drop 取消并 join worker、删除落盘文件、内存记账随缓冲区释放自动归零；但不注册 stats。
+   - **最后的归零与摘除由谁执行**（2026-12-05，#780）：`JoinHandle::abort` 不等 task 结束（正在另一个线程上 poll 的 task 要到下一个 `.await` 才停，被 abort 的 future 稍后才由 runtime 丢弃），所以执行器不能在 `Drop` 里立刻把自己的 tracker 归零并从语句 tracker 上摘除：`Tracker::remove` 先断开子节点、再从父节点减去子节点的字节，`record` 先加到子节点、再读父节点，两者交错时语句 tracker 会永久留下错误的余额。这一步由共享的守卫 `FinalDetach`（`crates/executor/src/final_detach.rs`）执行，持有份额的有：执行器（份额是它的最后一个字段）、它的每个 task（task 的 future 先于份额释放）和 task 交回的值（值先于份额释放）。输出缓冲会离开本算子的执行器还要加上它的 `TrackedAlloc` 账户（`TrackedAlloc::new_holding`，3.3 第 1 条）：并行 Projection 的输出列经它分配，`swap_columns` 把它们交给父算子，并行的父算子（hash join 的行容器和 probe worker、sort 的 worker）可能在 Projection 和它的 task 都已消失之后、在自己的 task 上释放这些列，每次释放都记在 Projection 的 tracker 上。账户在自己的最后一次记账之后才释放份额，也就是经它分配的最后一块内存被释放、它的最后一个句柄消失时。最后一个份额消失时，再也没有记账能到达这个 tracker，守卫才归零并摘除。显式 `Close` 不受影响，仍按各算子自己的规则（join task 之后由 `Close` 执行，或让 tracker 保持挂接）；`Close` 之后父算子才释放的列记在已摘除的 tracker 上，不会到达语句 tracker，父算子在关闭子节点之前已 join 自己的 task，这些释放不会与摘除并发。不采用的做法：让 `remove` 与 `record` 互斥（会改到每次记账的热路径），或让 tracker 一直挂到语句结束（改变 tracker 离开语句树的时间）。
 3. "Close 与 Next 并发"在 Rust 中不存在：外部（KILL、内存控制器、`FinishResultSet`）只发信号，Close 永远由持有者执行。
 4. future 被 drop 即取消：语句 future 只在连接断开或 Drop 安全网的情形下被 drop；正常路径和 KILL 都走显式 Close。写请求例外：已发出的 Commit / Cleanup / PessimisticRollback 不随语句 future 一起被取消（3.3 第 6 条）。
 
@@ -266,7 +267,7 @@ v8.5.8 中的事实：
 
 #### 3.3 记账与检查点（核心机制）
 
-1. **`TrackedAlloc`**（`M-MEM`）：所有大块内存通过一个实现 `allocator_api2::Allocator` 的 `TrackedAlloc` 分配，它把字节数记到 tracker 后转发给 jemalloc，自己不管理内存（`Vec<u8, TrackedAlloc>`、`hashbrown::HashMap<_, _, _, TrackedAlloc>`、bump arena 都能用）。`TrackedAlloc` 持有一个 tracker 叶子节点的句柄，分配/释放时把**实际字节数**记进去。
+1. **`TrackedAlloc`**（`M-MEM`）：所有大块内存通过一个实现 `allocator_api2::Allocator` 的 `TrackedAlloc` 分配，它把字节数记到 tracker 后转发给 jemalloc，自己不管理内存（`Vec<u8, TrackedAlloc>`、`hashbrown::HashMap<_, _, _, TrackedAlloc>`、bump arena 都能用）。`TrackedAlloc` 持有一个 tracker 叶子节点的句柄，分配/释放时把**实际字节数**记进去。账户还可以额外持有一个 `Arc`（`TrackedAlloc::new_holding`，2026-12-05，#780），在账户的最后一次记账之后、最后一个句柄消失时才释放；输出缓冲会离开本算子的执行器用它持有自己最后归零与摘除的份额（3.5 第 2 条）。热路径不碰它。
 2. **热路径只做原子加**：分配路径中不执行动作、不打日志、不加锁。每个线程按句柄批量累计，满 64KiB（或释放）时才沿父链传播；越过硬/软限额时只在对应节点上置"已超限"标志。批量误差上界 = 64KiB × 该语句线程数，在验收中计入。
 3. **检查点执行动作链**：`mem.checkpoint() -> Result<()>` 检查标志，按 Go `Consume` 的顺序执行：先 `HandleSignal`（kill），再硬限额动作链，再软限额动作链。动作若是 `PanicOnExceed` 就发 `QueryMemoryExceeded` 信号并返回 8175；若是 spill 就置落盘标志；若是 LOG 就打 8001 文本的日志。检查点放在 Go 中正向 `Consume` 的同一位置，再加上 `exec::next` 前后——所以"在哪一步报错"与 Go 相同，只是报错依据的是实际字节数。
    - **实现与偏离**（2026-11-07，D15.1 及其评审）：不设"已超限"标志，检查点按当时的消耗重新沿父链判断；另设"自上次检查点后有增长"标志（`record` 在 `bs > 0` 时沿路径置位，`checkpoint` 读出并清零），没有增长就不执行动作链，对应 Go 只在 `Consume` 的 `bs > 0` 时执行。否则一个超限但正在释放内存的算子（如刚落盘完）会在每个 chunk 的检查点都执行动作链，直接沿 fallback 升级到取消查询，而 Go 要等下一次增长才升级。

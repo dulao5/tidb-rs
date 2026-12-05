@@ -19,6 +19,13 @@
 //! [`TrackedAlloc::new_account`] (N6 step 0b), so they do not contend on one counter and one
 //! reference count; the tracker then lags the real total by at most 64 KiB per live account,
 //! and each worker flushes its own account before its checkpoints.
+//!
+//! An account can hold one extra `Arc` for its whole life ([`TrackedAlloc::new_holding`]): it
+//! is released only after the account's last record, when the last handle of the account
+//! goes. An operator whose buffers leave it (the parallel projection hands its columns to its
+//! parent with `swap_columns`) holds its share of the final zero-and-detach of its tracker
+//! this way, so that the detach runs after the last record that can reach the tracker (N3
+//! §3.5, the drop of an executor without `Close`).
 
 use std::alloc::Layout;
 use std::ptr::NonNull;
@@ -38,6 +45,8 @@ pub const TRACKED_ALLOC_BATCH: i64 = 64 << 10;
 struct Account {
     tracker: Arc<Tracker>,
     pending: AtomicI64,
+    /// Released after the account's last record (see [`TrackedAlloc::new_holding`]).
+    held: Option<Arc<dyn Send + Sync>>,
 }
 
 impl Drop for Account {
@@ -47,6 +56,8 @@ impl Drop for Account {
         if d != 0 {
             self.tracker.record(d);
         }
+        // The fields, `held` among them, are dropped after this body: the record above is
+        // the account's last, and it happens before `held` is released.
     }
 }
 
@@ -63,6 +74,7 @@ impl std::fmt::Debug for TrackedAlloc {
         f.debug_struct("TrackedAlloc")
             .field("tracker", &self.account.tracker)
             .field("pending", &self.pending())
+            .field("holding", &self.account.held.is_some())
             .finish()
     }
 }
@@ -71,10 +83,28 @@ impl TrackedAlloc {
     /// A handle accounting in `tracker` (a leaf, normally an operator's tracker).
     // glue: A1 TrackedAlloc
     pub fn new(tracker: Arc<Tracker>) -> TrackedAlloc {
+        TrackedAlloc::with_held(tracker, None)
+    }
+
+    /// A handle accounting in `tracker` whose account holds `held` until the account's last
+    /// record: `held` is released when the last handle of the account goes (every clone, and
+    /// every block allocated through it that keeps a clone), after the remaining pending bytes
+    /// are recorded. Handles made from it with [`TrackedAlloc::new_account`] hold it too. An
+    /// operator passes its share of the final zero-and-detach of `tracker` here, so that the
+    /// detach cannot run before a block allocated through the handle is freed (N3 §3.5). The
+    /// hot path does not touch `held`.
+    // glue: A1 TrackedAlloc (an account that holds the operator's share of its final detach, N3 §3.5)
+    pub fn new_holding(tracker: Arc<Tracker>, held: Arc<dyn Send + Sync>) -> TrackedAlloc {
+        TrackedAlloc::with_held(tracker, Some(held))
+    }
+
+    // glue: A1 TrackedAlloc (constructor of the account)
+    fn with_held(tracker: Arc<Tracker>, held: Option<Arc<dyn Send + Sync>>) -> TrackedAlloc {
         TrackedAlloc {
             account: Arc::new(Account {
                 tracker,
                 pending: AtomicI64::new(0),
+                held,
             }),
         }
     }
@@ -83,10 +113,11 @@ impl TrackedAlloc {
     /// count, not shared with `self` or its clones. For a parallel worker, so that workers on
     /// different cores do not contend on one cache line (N6 step 0b). A block allocated through
     /// one account may be freed through another of the same tracker: both record into it, so
-    /// the total stays exact.
+    /// the total stays exact. The new account holds what `self`'s holds
+    /// ([`TrackedAlloc::new_holding`]).
     // glue: A1 TrackedAlloc (per-worker account, N6 step 0b)
     pub fn new_account(&self) -> TrackedAlloc {
-        TrackedAlloc::new(Arc::clone(&self.account.tracker))
+        TrackedAlloc::with_held(Arc::clone(&self.account.tracker), self.account.held.clone())
     }
 
     /// The tracker the bytes are accounted in.
@@ -308,6 +339,53 @@ mod tests {
             w.flush();
         }
         assert_eq!(t.bytes_consumed(), 0);
+    }
+
+    /// What an account holds is released when the last handle of the account goes, after
+    /// the account's last record; a worker's own account holds it too.
+    #[test]
+    fn held_is_released_after_the_last_record() {
+        /// Records, when dropped, what the tracker held at that moment.
+        struct Held {
+            tracker: Arc<Tracker>,
+            seen: Arc<std::sync::Mutex<Option<i64>>>,
+        }
+        impl Drop for Held {
+            fn drop(&mut self) {
+                *self.seen.lock().unwrap() = Some(self.tracker.bytes_consumed());
+            }
+        }
+
+        let root = new_tracker(1, -1);
+        let t = new_tracker(2, -1);
+        t.attach_to(&root).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let held = Arc::new(Held {
+            tracker: t.clone(),
+            seen: seen.clone(),
+        });
+        let a = TrackedAlloc::new_holding(t.clone(), held.clone());
+        let w = a.new_account();
+        drop(held);
+        let v: Vec<u8, TrackedAlloc> = Vec::with_capacity_in(100, a.clone());
+        let x: Vec<u8, TrackedAlloc> = Vec::with_capacity_in(1 << 17, w.clone());
+        a.flush();
+        w.flush();
+        assert_eq!(t.bytes_consumed(), 100 + (1 << 17));
+        drop(a);
+        drop(w);
+        // The worker's account goes with `x`; `v` still holds a handle of the first account.
+        drop(x);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            None,
+            "released while a block is alive"
+        );
+        // Freed with less than a batch pending: the account's drop records it, then releases
+        // what it holds, which sees the tracker at zero.
+        drop(v);
+        assert_eq!(*seen.lock().unwrap(), Some(0));
+        assert_eq!(root.bytes_consumed(), 0);
     }
 
     #[test]
