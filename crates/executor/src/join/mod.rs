@@ -8,6 +8,8 @@ pub mod hash_join_base;
 pub mod hash_join_v1;
 pub mod hash_join_v1_core;
 pub mod hash_table_v1;
+pub mod index_lookup_hash_join;
+pub mod index_lookup_hash_join_core;
 pub mod index_lookup_join;
 pub mod index_lookup_join_core;
 pub mod joiner;

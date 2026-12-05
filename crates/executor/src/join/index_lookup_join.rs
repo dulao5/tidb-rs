@@ -146,15 +146,15 @@ pub struct IndexLookUpJoin {
     pub outer_filter_ctx: OuterFilterCtx,
 
     pub finished: Arc<AtomicBool>,
-    required_rows: Arc<AtomicI64>,
-    mem_tracker: Option<Arc<Tracker>>,
-    stats: Option<Arc<IndexLookUpJoinRuntimeStats>>,
-    stmt_runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
+    pub(crate) required_rows: Arc<AtomicI64>,
+    pub(crate) mem_tracker: Option<Arc<Tracker>>,
+    pub(crate) stats: Option<Arc<IndexLookUpJoinRuntimeStats>>,
+    pub(crate) stmt_runtime_stats_coll: Option<Arc<RuntimeStatsColl>>,
     prepared: bool,
     task: Option<Box<LookUpJoinTask>>,
     cancel: Option<watch::Sender<bool>>,
     run: Option<RunState>,
-    worker_wg: Arc<WaitGroup>,
+    pub(crate) worker_wg: Arc<WaitGroup>,
 }
 
 /// The fields of `IndexLookUpJoin` the builder fills (Go's struct literal in
@@ -227,7 +227,7 @@ pub(crate) struct OuterWorker {
 impl IndexLookUpJoin {
     /// The executor's tracker (made by `Open`).
     // glue: e.memTracker after Open
-    fn tracker(&self) -> Result<&Arc<Tracker>, Error> {
+    pub(crate) fn tracker(&self) -> Result<&Arc<Tracker>, Error> {
         self.mem_tracker
             .as_ref()
             .ok_or_else(|| Error::plain("internal error: IndexLookUpJoin.Next before Open"))
@@ -270,12 +270,12 @@ impl IndexLookUpJoin {
         tasks.aborts.lock().push(outer.abort_handle());
         tasks.outer = Some(outer);
         for _ in 0..concurrency {
-            let iw = self.new_inner_worker(ctx, Arc::clone(&inner_rx))?;
+            let iw = self.new_inner_worker(ctx)?;
             let h = run_in(
                 ctx,
                 &self.worker_wg,
                 "index lookup join inner worker",
-                inner_worker_run(iw, ctx.clone(), cancel.clone()),
+                inner_worker_run(iw, Arc::clone(&inner_rx), ctx.clone(), cancel.clone()),
             );
             tasks.aborts.lock().push(h.abort_handle());
             tasks.inners.push(h);
@@ -289,7 +289,10 @@ impl IndexLookUpJoin {
 
     /// The outer worker over the outer child (moved into its task).
     // go: IndexLookUpJoin.newOuterWorker L2 (the channels are the run's arguments; the child moves into the worker [M-GO])
-    fn new_outer_worker(&mut self, init_batch_size: usize) -> Result<OuterWorker, Error> {
+    pub(crate) fn new_outer_worker(
+        &mut self,
+        init_batch_size: usize,
+    ) -> Result<OuterWorker, Error> {
         let max_batch_size = self.max_batch_size;
         let batch_size = init_batch_size.min(max_batch_size);
         let mut children = self.base.base.meta.take_all_children();
@@ -313,11 +316,7 @@ impl IndexLookUpJoin {
     }
 
     // go: IndexLookUpJoin.newInnerWorker L2 (the statement tracker from ExecCtx; failpoint inlNewInnerPanic not ported [M-MEM])
-    fn new_inner_worker(
-        &self,
-        ctx: &ExecCtx,
-        task_ch: SharedInnerCh,
-    ) -> Result<InnerWorker, Error> {
+    pub(crate) fn new_inner_worker(&self, ctx: &ExecCtx) -> Result<InnerWorker, Error> {
         // Since multiple inner workers run concurrently, we should copy join's IndexRanges for every worker to avoid data race.
         let copied_ranges: Vec<Range> = self.index_ranges.to_vec();
 
@@ -362,7 +361,6 @@ impl IndexLookUpJoin {
                 stmt: Arc::clone(&ctx.stmt),
                 eval_state: EvalState::new(),
             },
-            task_ch,
             reader_builder: Arc::clone(&self.reader_builder),
             finished: Arc::clone(&self.finished),
             init_chunk_size: self.init_chunk_size,
@@ -616,7 +614,6 @@ impl OuterWorker {
 /// The inner worker: the core and what it needs from the executor.
 pub(crate) struct InnerWorker {
     pub(crate) core: InnerWorkerCore,
-    task_ch: SharedInnerCh,
     pub(crate) reader_builder: Arc<dyn IndexJoinExecutorBuilder>,
     /// `iw.lookup.Finished`: the interrupt signal of the kv range building.
     pub(crate) finished: Arc<AtomicBool>,
@@ -627,7 +624,7 @@ pub(crate) struct InnerWorker {
 /// Zeroes the inner worker's tracker when `handleTask` returns (Go's deferred
 /// `iw.memTracker.Consume(-iw.memTracker.BytesConsumed())`).
 // glue: M-DEFER guard
-struct ReleaseWorkerMemory<'a>(&'a Arc<Tracker>);
+pub(crate) struct ReleaseWorkerMemory<'a>(pub(crate) &'a Arc<Tracker>);
 
 impl Drop for ReleaseWorkerMemory<'_> {
     // glue: M-DEFER
@@ -639,10 +636,16 @@ impl Drop for ReleaseWorkerMemory<'_> {
 
 /// The inner worker's goroutine.
 // go: innerWorker.run L2 (the recover handler after catch_unwind_future sends the panic's error through the current task's doneCh; no trace region [M-PANIC, M-CH])
-async fn inner_worker_run(mut iw: InnerWorker, ctx: ExecCtx, cancel: FinishCh) {
+async fn inner_worker_run(
+    mut iw: InnerWorker,
+    task_ch: SharedInnerCh,
+    ctx: ExecCtx,
+    cancel: FinishCh,
+) {
     let mut current: Option<TaskDone> = None;
     let ret = tidb_base::panic_guard::catch_unwind_future(inner_worker_loop(
         &mut iw,
+        &task_ch,
         &ctx,
         &cancel,
         &mut current,
@@ -666,6 +669,7 @@ async fn inner_worker_run(mut iw: InnerWorker, ctx: ExecCtx, cancel: FinishCh) {
 // glue: the body of innerWorker.run under its deferred recover (M-PANIC)
 async fn inner_worker_loop(
     iw: &mut InnerWorker,
+    task_ch: &SharedInnerCh,
     ctx: &ExecCtx,
     cancel: &FinishCh,
     current: &mut Option<TaskDone>,
@@ -673,7 +677,7 @@ async fn inner_worker_loop(
     let mut cancel_wait = cancel.clone();
     loop {
         let item = {
-            let task_ch = Arc::clone(&iw.task_ch);
+            let task_ch = Arc::clone(task_ch);
             let mut task_ch = tokio::select! {
                 _ = cancel_wait.closed() => return,
                 g = task_ch.lock_owned() => g,

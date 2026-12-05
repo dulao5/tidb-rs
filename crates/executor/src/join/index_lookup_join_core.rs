@@ -49,6 +49,9 @@ use tidb_types::field_type::new_field_type;
 use super::joiner::Joiner;
 use crate::internal::exec::executor::Executor;
 
+/// The lookup key and the hash key of an outer row (`dLookupKey`, `dHashKey`).
+pub type LookupKeys = (Vec<Datum>, Vec<Datum>);
+
 /// OuterCtx is the outer ctx used in index lookup join
 #[derive(Clone, Debug, Default)]
 pub struct OuterCtx {
@@ -236,7 +239,7 @@ impl InnerWorkerCore {
         let mut lookup_contents = Vec::with_capacity(outer_result.len());
         let mut key_buf: Vec<u8> = Vec::with_capacity(64);
         let tz = self.stmt.time_zone();
-        for chk_idx in 0..outer_result.num_chunks() {
+        for (chk_idx, encoded_keys) in encoded_lookup_keys.iter_mut().enumerate() {
             let chk = outer_result.get_chunk(chk_idx);
             let num_rows = chk.num_rows();
             for row_idx in 0..num_rows {
@@ -250,7 +253,7 @@ impl InnerWorkerCore {
                     Err(err) => {
                         if error_is(&err, &ErrWrongValue) {
                             // We ignore rows with invalid datetime.
-                            encoded_lookup_keys[chk_idx].append_null(0);
+                            encoded_keys.append_null(0);
                             continue;
                         }
                         return Err(err);
@@ -263,7 +266,7 @@ impl InnerWorkerCore {
                 }
                 let Some((mut d_lookup_key, d_hash_key)) = keys else {
                     // Append null to make lookUpKeys the same length as Outer Result.
-                    encoded_lookup_keys[chk_idx].append_null(0);
+                    encoded_keys.append_null(0);
                     continue;
                 };
                 key_buf.clear();
@@ -272,13 +275,13 @@ impl InnerWorkerCore {
                 {
                     if error_is(&err, &ErrWrongValue) {
                         // we ignore rows with invalid datetime
-                        encoded_lookup_keys[chk_idx].append_null(0);
+                        encoded_keys.append_null(0);
                         continue;
                     }
                     return Err(err);
                 }
                 // Store the encoded lookup key in chunk, so we can use it to lookup the matched inners directly.
-                encoded_lookup_keys[chk_idx].append_bytes(0, &key_buf);
+                encoded_keys.append_bytes(0, &key_buf);
                 if self.inner_ctx.has_prefix_col {
                     for (i, &outer_offset) in self.key_off2_idx_off.iter().enumerate() {
                         // If it's a prefix column. Try to fix it.
@@ -319,7 +322,7 @@ impl InnerWorkerCore {
         outer_match: Option<&[Vec<bool>]>,
         chk_idx: usize,
         row_idx: usize,
-    ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>, Error> {
+    ) -> Result<Option<LookupKeys>, Error> {
         if let Some(outer_match) = outer_match
             && !outer_match[chk_idx][row_idx]
         {

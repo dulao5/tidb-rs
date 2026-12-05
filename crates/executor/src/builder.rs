@@ -84,6 +84,9 @@ use crate::internal::exec::executor::{
     self as exec, Executor, new_base_executor, new_base_executor_v2,
 };
 use crate::internal::exec::indexusage::IndexUsageReporter;
+use crate::join::index_lookup_hash_join::{
+    IndexNestedLoopHashJoin, new_index_nested_loop_hash_join,
+};
 use crate::join::index_lookup_join::{
     IndexJoinExecutorBuilder, IndexLookUpJoin, IndexLookUpJoinParts, new_index_look_up_join,
 };
@@ -102,10 +105,10 @@ use tidb_base::terror;
 use tidb_memory::tracker::Tracker;
 use tidb_planner::core::common_plans::{Explain, Simple};
 use tidb_planner::core::index_join_path::ColWithCmpFuncManager;
-use tidb_planner::core::physical_plans::PhysicalIndexJoin;
 use tidb_planner::core::physical_plans::{
     PhysicalHashAgg, PhysicalSort, PhysicalStreamAgg, PhysicalTopN,
 };
+use tidb_planner::core::physical_plans::{PhysicalIndexHashJoin, PhysicalIndexJoin};
 use tidb_planner::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use tidb_planner::logicalop::logical_join::JoinType;
 use tidb_planner::ranger::ranger::union_ranges;
@@ -321,6 +324,18 @@ impl ExecutorBuilder {
                 .await
                 .map(|e| Box::new(e) as Box<dyn Executor>);
         }
+        if v.kind() == PhysicalKind::IndexHashJoin {
+            // b.buildIndexNestedLoopHashJoin(v): `case *plannercore.PhysicalIndexHashJoin`.
+            let Some(ij) = v.as_any().downcast_ref::<PhysicalIndexHashJoin>() else {
+                self.err = Some(Error::plain(
+                    "an IndexHashJoin plan that is not a *core.PhysicalIndexHashJoin".to_owned(),
+                ));
+                return None;
+            };
+            return Box::pin(self.build_index_nested_loop_hash_join(sctx, ij))
+                .await
+                .map(|e| Box::new(e) as Box<dyn Executor>);
+        }
         if v.kind() == PhysicalKind::IndexMergeJoin {
             // b.buildIndexLookUpMergeJoin(v): `case *plannercore.PhysicalIndexMergeJoin`.
             return self.build_index_look_up_merge_join(v);
@@ -383,6 +398,7 @@ impl ExecutorBuilder {
             | PhysicalKind::IndexReader
             | PhysicalKind::IndexLookUpReader
             | PhysicalKind::IndexJoin
+            | PhysicalKind::IndexHashJoin
             | PhysicalKind::IndexMergeJoin => {
                 unreachable!("built above")
             }
@@ -2871,6 +2887,30 @@ impl ExecutorBuilder {
         Some(new_index_look_up_join(parts))
     }
 
+    /// The index hash join over the index lookup join `buildIndexLookUpJoin` makes, with a
+    /// copy of its joiner for each inner worker.
+    // go: executorBuilder.buildIndexNestedLoopHashJoin L1
+    pub async fn build_index_nested_loop_hash_join(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalIndexHashJoin,
+    ) -> Option<IndexNestedLoopHashJoin> {
+        let join_exec = self.build_index_look_up_join(sctx, &v.index_join).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let e = join_exec?;
+        let concurrency = e.concurrency;
+        let joiners = (0..concurrency)
+            .map(|_| e.core.joiner.clone_joiner())
+            .collect();
+        Some(new_index_nested_loop_hash_join(
+            e,
+            joiners,
+            v.keep_outer_order,
+        ))
+    }
+
     /// buildIndexLookUpMergeJoin: the IndexMergeJoin executor is not ported (spec D12.7 §2.1:
     /// only with `tidb_enable_index_merge_join=ON` or the `INL_MERGE_JOIN` hint).
     // glue: stub of executorBuilder.buildIndexLookUpMergeJoin, blocked-by:D12.7 (the IndexMergeJoin executor is not ported, spec D12.7 §2.1)
@@ -2898,6 +2938,9 @@ impl ExecutorBuilder {
 /// the readers without ranges (`buildNoRange*`), and the session values of the Projection,
 /// Selection and aggregation executors. Each task copies it and builds its executors from the
 /// copy (`build_executor_for_index_join_internal`).
+///
+/// The readers are held by value: one node per inner plan node, made once per join.
+#[allow(clippy::large_enum_variant)]
 pub enum IndexJoinInner {
     TableReader {
         plan: Plan,
