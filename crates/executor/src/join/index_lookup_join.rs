@@ -14,6 +14,9 @@
 //! - The workers' context (`cancelFunc`) is a `FinishCh` that `Close` closes.
 //! - The outer child moves into the outer worker's task and comes back through its
 //!   `JoinHandle`; `Close` puts it back before closing it.
+//! - Dropping the executor without `Close` aborts the tasks (N3 §3.5). The executor and every
+//!   task hold a share of the final zero-and-detach of the tracker (`FinalDetach`, glue): the
+//!   last of them to go runs it, when no task can still record.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -45,6 +48,7 @@ use super::index_lookup_join_core::{
     task_has_rows_left,
 };
 use crate::exec::ExecCtx;
+use crate::final_detach::{FinalDetach, Owned, OwnedTask};
 use crate::internal::exec::executor::{self as exec, BaseExecutor, BaseExecutorV2, Executor};
 use crate::sortexec::sort_util::{FinishCh, get_recover_error, new_finish_ch};
 
@@ -85,10 +89,11 @@ type SharedInnerCh = Arc<tokio::sync::Mutex<mpsc::Receiver<InnerItem>>>;
 type TaskAborts = Arc<parking_lot::Mutex<Vec<AbortHandle>>>;
 
 /// The tasks of one execution: `Close` takes and awaits them; dropping them aborts them.
+/// Each task hands its value back with its share of the final detach ([`Owned`]).
 #[derive(Default)]
 struct LookUpJoinTasks {
-    outer: Option<JoinHandle<Box<dyn Executor>>>,
-    inners: Vec<JoinHandle<()>>,
+    outer: Option<JoinHandle<Owned<Box<dyn Executor>>>>,
+    inners: Vec<JoinHandle<Owned<()>>>,
     aborts: TaskAborts,
 }
 
@@ -155,6 +160,15 @@ pub struct IndexLookUpJoin {
     cancel: Option<watch::Sender<bool>>,
     run: Option<RunState>,
     pub(crate) worker_wg: Arc<WaitGroup>,
+    /// Tests: the sender handed to the next [`FinalDetach`], which sends once it has run and
+    /// is gone (see [`IndexLookUpJoin::last_owner_gone`]).
+    #[cfg(test)]
+    last_owner_gone_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// The executor's share of the final zero-and-detach of `mem_tracker` (made by `Open`
+    /// with the tracker; every task holds a share too). It must stay the **last field**:
+    /// fields are dropped in declaration order, so the executor's share goes only after
+    /// everything else it owns.
+    final_detach: Option<Arc<FinalDetach>>,
 }
 
 /// The fields of `IndexLookUpJoin` the builder fills (Go's struct literal in
@@ -207,6 +221,9 @@ pub fn new_index_look_up_join(p: IndexLookUpJoinParts) -> IndexLookUpJoin {
         cancel: None,
         run: None,
         worker_wg: Arc::new(WaitGroup::new()),
+        #[cfg(test)]
+        last_owner_gone_tx: parking_lot::Mutex::new(None),
+        final_detach: None,
     }
 }
 
@@ -233,7 +250,7 @@ impl IndexLookUpJoin {
             .ok_or_else(|| Error::plain("internal error: IndexLookUpJoin.Next before Open"))
     }
 
-    // go: IndexLookUpJoin.startWorkers L2 (tasks on the ExecPool; the workers' context is a FinishCh [M-GO, M-CH, M-GOCTX])
+    // go: IndexLookUpJoin.startWorkers L2 (tasks on the ExecPool, each with a share of the final detach; the workers' context is a FinishCh [M-GO, M-CH, M-GOCTX])
     fn start_workers(&mut self, ctx: &ExecCtx, init_batch_size: usize) -> Result<(), Error> {
         if ctx.pool.is_none() && tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::plain(
@@ -254,17 +271,21 @@ impl IndexLookUpJoin {
         let mut tasks = LookUpJoinTasks::default();
 
         let ow = self.new_outer_worker(init_batch_size)?;
+        let share = self.final_detach.clone();
         let outer = run_in(
             ctx,
             &self.worker_wg,
             "index lookup join outer worker",
-            outer_worker_run(
-                ow,
-                ctx.clone(),
-                result_tx,
-                inner_tx,
-                cancel.clone(),
-                Arc::clone(&self.finished),
+            OwnedTask::new(
+                outer_worker_run(
+                    ow,
+                    ctx.clone(),
+                    result_tx,
+                    inner_tx,
+                    cancel.clone(),
+                    Arc::clone(&self.finished),
+                ),
+                share.clone(),
             ),
         );
         tasks.aborts.lock().push(outer.abort_handle());
@@ -282,7 +303,10 @@ impl IndexLookUpJoin {
                 ctx,
                 &self.worker_wg,
                 "index lookup join inner worker",
-                inner_worker_run(iw, Arc::clone(&inner_rx), ctx.clone(), cancel.clone()),
+                OwnedTask::new(
+                    inner_worker_run(iw, Arc::clone(&inner_rx), ctx.clone(), cancel.clone()),
+                    share.clone(),
+                ),
             );
             tasks.aborts.lock().push(h.abort_handle());
             tasks.inners.push(h);
@@ -414,12 +438,13 @@ impl IndexLookUpJoin {
     }
 
     /// Awaits the tasks and puts the outer child back. A task that did not complete (the
-    /// runtime shut down) is an error, returned after the other steps of `Close`.
+    /// runtime shut down) is an error, returned after the other steps of `Close`. The
+    /// executor keeps its own share of the final detach while it takes the values back.
     // glue: N3 3.5 (Close joins the tasks; WorkerWg.Wait)
     async fn join_tasks(&mut self, tasks: &mut LookUpJoinTasks) -> Option<Error> {
         let mut first_err = None;
         if let Some(h) = tasks.outer.take() {
-            match h.await {
+            match h.await.map(Owned::into_value) {
                 Ok(child) => self.base.base.meta.set_all_children(vec![child]),
                 Err(e) => {
                     first_err.get_or_insert(join_error(e));
@@ -427,7 +452,7 @@ impl IndexLookUpJoin {
             }
         }
         for h in tasks.inners.drain(..) {
-            if let Err(e) = h.await {
+            if let Err(e) = h.await.map(Owned::into_value) {
                 first_err.get_or_insert(join_error(e));
             }
         }
@@ -914,7 +939,11 @@ impl Executor for IndexLookUpJoin {
     }
 
     /// Open implements the Executor interface.
-    // go: IndexLookUpJoin.Open L2 (the statement's tracker and statistics from ExecCtx, N2)
+    ///
+    /// Each `Open` makes a new tracker, with a new guard of its final zero-and-detach; a
+    /// guard left from an earlier `Open` without `Close` lets its tracker go attached, as
+    /// Go's does.
+    // go: IndexLookUpJoin.Open L2 (the statement's tracker and statistics from ExecCtx, N2; the guard of the final detach is glue, N3 §3.5)
     async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         {
             let child = self
@@ -928,6 +957,10 @@ impl Executor for IndexLookUpJoin {
             mem_tracker.attach_to(stmt_tracker)?;
         }
         self.mem_tracker = Some(mem_tracker);
+        if let Some(old) = self.final_detach.take() {
+            old.leave_attached();
+        }
+        self.final_detach = Some(self.new_final_detach());
         self.finished.store(false, Ordering::SeqCst);
         if self.base.base.stats.runtime_stats().is_some() {
             let stats = Arc::new(IndexLookUpJoinRuntimeStats::default());
@@ -967,8 +1000,10 @@ impl Executor for IndexLookUpJoin {
     /// Close implements the Executor interface.
     ///
     /// Go's `WorkerWg.Wait` awaits the tasks; the outer child comes back from its task
-    /// before `BaseExecutor.Close` closes it.
-    // go: IndexLookUpJoin.Close L2 (the tasks are awaited and the outer child taken back; the deferred RegisterStats runs at the end [M-WG, M-DEFER])
+    /// before `BaseExecutor.Close` closes it. Go's `e.memTracker = nil` leaves the tracker
+    /// attached to the statement's: the tasks are joined, so the guard of its final detach
+    /// is let go without running.
+    // go: IndexLookUpJoin.Close L2 (the tasks are awaited and the outer child taken back; the guard of the final detach is let go without running; the deferred RegisterStats runs at the end [M-WG, M-DEFER])
     async fn close(&mut self) -> Result<(), Error> {
         if let Some(cancel) = &self.cancel {
             cancel.send_replace(true);
@@ -980,6 +1015,9 @@ impl Executor for IndexLookUpJoin {
         }
         self.worker_wg.wait().await;
         self.mem_tracker = None;
+        if let Some(guard) = self.final_detach.take() {
+            guard.leave_attached();
+        }
         self.task = None;
         self.core.reset_iter();
         self.finished.store(false, Ordering::SeqCst);
@@ -997,10 +1035,27 @@ impl Executor for IndexLookUpJoin {
     }
 }
 
+impl IndexLookUpJoin {
+    /// The guard of the final zero-and-detach of the executor's tracker.
+    // glue: constructor of the executor's FinalDetach (M-DEFER, A1)
+    fn new_final_detach(&self) -> Arc<FinalDetach> {
+        let final_detach =
+            FinalDetach::new(self.mem_tracker.iter().map(Arc::clone).collect(), None);
+        #[cfg(test)]
+        let final_detach = final_detach.notifying(self.last_owner_gone_tx.lock().take());
+        Arc::new(final_detach)
+    }
+}
+
 /// Aborts the tasks when the executor is dropped without `Close` (a statement future
-/// cancelled mid-`.await`), and releases the memory the executor's tracker holds.
+/// cancelled mid-`.await`). `abort()` does not wait for a task to end (one in the middle of a
+/// poll on another thread runs on until its next `.await`, and an aborted task's future is
+/// dropped later on the runtime), so the tracker is not zeroed and detached here: the
+/// executor's share of the [`FinalDetach`] (its last field) goes after the rest of its
+/// fields, and the last of the executor and its tasks to go runs it (the `SqlKiller` signal
+/// is preserved). Go has no such path (a goroutine is never dropped).
 impl Drop for IndexLookUpJoin {
-    // glue: N3 §3.1/§3.5 & A1 (drop-safety guard; the SqlKiller signal is preserved)
+    // glue: N3 §3.1/§3.5 & A1 (drop-safety guard; the tracker detach is left to the last owner)
     fn drop(&mut self) {
         if let Some(cancel) = &self.cancel {
             cancel.send_replace(true);
@@ -1008,10 +1063,13 @@ impl Drop for IndexLookUpJoin {
         self.finished.store(true, Ordering::SeqCst);
         self.run = None;
         self.task = None;
-        if let Some(mem_tracker) = &self.mem_tracker {
-            let _ = mem_tracker.replace_bytes_used(0);
-            let _ = mem_tracker.detach_without_resetting_killer();
-        }
+        // A tracker never lacks its guard here: `Open` makes both with nothing in between
+        // that can fail, `Close` clears both, and the index hash join takes the tracker of
+        // its embedded lookup into its own guard before the lookup is dropped.
+        debug_assert!(
+            self.final_detach.is_some() || self.mem_tracker.is_none(),
+            "an index lookup join tracker without the guard of its final detach"
+        );
     }
 }
 
@@ -1027,5 +1085,22 @@ impl IndexLookUpJoin {
     // glue: test accessor
     pub(crate) fn mem_tracker_for_test(&self) -> Option<&Arc<Tracker>> {
         self.mem_tracker.as_ref()
+    }
+
+    /// The shares of the guard of the final zero-and-detach (0 without one): the
+    /// executor's, and one for each task that holds it.
+    // glue: test accessor
+    pub(crate) fn final_detach_shares_for_test(&self) -> usize {
+        self.final_detach.as_ref().map_or(0, Arc::strong_count)
+    }
+
+    /// A receiver that completes once the final zero-and-detach of the guard the next `Open`
+    /// makes has run (or been let go by `Close`) and its last owner (the executor, or the
+    /// last task once its future has been dropped) is gone. Call it before that `Open`.
+    // glue: test hook of FinalDetach
+    pub(crate) fn last_owner_gone(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.last_owner_gone_tx.lock() = Some(tx);
+        rx
     }
 }
