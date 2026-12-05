@@ -15,4 +15,6 @@ pub mod index_lookup_join_core;
 pub mod joiner;
 
 #[cfg(test)]
+mod index_join_tests;
+#[cfg(test)]
 mod tests;

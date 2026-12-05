@@ -4315,4 +4315,198 @@ mod tests {
             }]
         );
     }
+
+    /// The index join plans dispatch to their builders (Go's type switch): a plan of the
+    /// kind that is not of the physical type is an error, the index merge join is a stub.
+    #[tokio::test]
+    async fn index_join_plans_dispatch_to_their_builders() {
+        let mut s = MockSession::new(u64::MAX);
+        for (kind, msg) in [
+            (
+                PhysicalKind::IndexJoin,
+                "an IndexJoin plan that is not a *core.PhysicalIndexJoin",
+            ),
+            (
+                PhysicalKind::IndexHashJoin,
+                "an IndexHashJoin plan that is not a *core.PhysicalIndexHashJoin",
+            ),
+        ] {
+            let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+            assert!(b.build(&mut s, Some(&test_plan(kind))).await.is_none());
+            assert_eq!(b.err.unwrap().to_string(), msg);
+        }
+        let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+        assert!(
+            b.build(&mut s, Some(&test_plan(PhysicalKind::IndexMergeJoin)))
+                .await
+                .is_none()
+        );
+        assert!(b.err.unwrap().to_string().contains("blocked-by:D12.7"));
+    }
+
+    // ------------------------------------------------------------------ index join ranges
+
+    /// generateIndexRange of `executor_pkg_test.go`: a point range over `vals`.
+    fn generate_index_range(vals: &[i64]) -> Range {
+        let low = generate_datum_slice(vals);
+        Range {
+            high_val: low.clone(),
+            low_val: low,
+            collators: tidb_types::collate::get_binary_collator_slice(vals.len()),
+            low_exclude: false,
+            high_exclude: false,
+        }
+    }
+
+    /// generateDatumSlice of `executor_pkg_test.go`.
+    fn generate_datum_slice(vals: &[i64]) -> Vec<tidb_types::datum::Datum> {
+        vals.iter()
+            .map(|&v| tidb_types::datum::new_int_datum(v))
+            .collect()
+    }
+
+    fn lookup_content(keys: &[i64]) -> IndexJoinLookUpContent<'static> {
+        IndexJoinLookUpContent {
+            keys: generate_datum_slice(keys),
+            row: tidb_chunk::row::Row::default(),
+            key_cols: Arc::from(Vec::<usize>::new()),
+            key_col_ids: Arc::from(Vec::<i64>::new()),
+        }
+    }
+
+    fn index_ranges() -> Vec<Range> {
+        vec![
+            generate_index_range(&[1, 1, 1, 1, 1]),
+            generate_index_range(&[1, 1, 2, 1, 1]),
+            generate_index_range(&[1, 1, 2, 1, 2]),
+            generate_index_range(&[1, 1, 3, 1, 1]),
+            generate_index_range(&[2, 1, 1, 1, 1]),
+            generate_index_range(&[2, 1, 2, 1, 1]),
+        ]
+    }
+
+    /// The kv ranges are in order and do not overlap.
+    fn assert_kv_ranges_in_order(kv_ranges: &[KeyRange]) {
+        for (i, r) in kv_ranges.iter().enumerate() {
+            assert!(r.start_key.0 < r.end_key.0);
+            if i > 0 {
+                assert!(r.start_key.0 >= kv_ranges[i - 1].end_key.0);
+            }
+        }
+    }
+
+    /// Port of `TestBuildKvRangesForIndexJoinWithoutCwc` (`pkg/executor/executor_pkg_test.go`).
+    #[test]
+    fn build_kv_ranges_for_index_join_without_cwc() {
+        let s = MockSession::new(1);
+        let rctx = s.get_ranger_ctx();
+        let contents: Vec<_> = [[1, 1], [1, 2], [2, 1], [2, 2], [2, 3]]
+            .iter()
+            .map(|k| lookup_content(k))
+            .collect();
+        let mut ranges = index_ranges();
+        let kv_ranges = build_kv_ranges_for_index_join(
+            None,
+            &rctx,
+            0,
+            0,
+            &contents,
+            &mut ranges,
+            &[1, 3],
+            None,
+            &EvalState::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(kv_ranges.len(), 30);
+        assert_kv_ranges_in_order(&kv_ranges);
+    }
+
+    /// Port of `TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker`: twice the
+    /// lookup rows consume twice the memory. Go's figure for 10 rows (25560 bytes) is not
+    /// checked: the kv range building accounts the capacities of the keys Rust allocates
+    /// (`indexRangesToKVWithoutSplit` L2, A1), not Go's (spec D12.7 §5).
+    #[test]
+    fn build_kv_ranges_for_index_join_with_memory_tracker() {
+        let s = MockSession::new(1);
+        let rctx = s.get_ranger_ctx();
+        let consumed = |n: i64| {
+            let contents: Vec<_> = (0..n).map(|i| lookup_content(&[1, i])).collect();
+            let mut ranges = index_ranges();
+            let mem_tracker =
+                tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForIndexWorker, -1);
+            let kv_ranges = build_kv_ranges_for_index_join(
+                None,
+                &rctx,
+                0,
+                0,
+                &contents,
+                &mut ranges,
+                &[1, 3],
+                None,
+                &EvalState::new(),
+                Some(&mem_tracker),
+                None,
+            )
+            .unwrap();
+            assert_kv_ranges_in_order(&kv_ranges);
+            mem_tracker.bytes_consumed()
+        };
+        let bytes_consumed1 = consumed(10);
+        let bytes_consumed2 = consumed(20);
+        assert_eq!(2 * bytes_consumed1, bytes_consumed2);
+        assert!(bytes_consumed1 > 0);
+    }
+
+    /// Without the next column's filters the ranges are the index ranges with the lookup
+    /// keys written at `keyOff2IdxOff`, one copy per lookup row.
+    #[test]
+    fn build_ranges_for_index_join_without_cwc() {
+        let s = MockSession::new(1);
+        let rctx = s.get_ranger_ctx();
+        let contents = vec![lookup_content(&[7, 8]), lookup_content(&[9, 10])];
+        let mut ranges = vec![
+            generate_index_range(&[1, 2, 3]),
+            generate_index_range(&[4, 5, 6]),
+        ];
+        let out = build_ranges_for_index_join(
+            &rctx,
+            &contents,
+            &mut ranges,
+            &[0, 2],
+            None,
+            &EvalState::new(),
+        )
+        .unwrap();
+        let vals: Vec<Vec<i64>> = out
+            .iter()
+            .map(|r| r.low_val.iter().map(|d| d.get_int64()).collect())
+            .collect();
+        assert_eq!(
+            vals,
+            vec![vec![7, 2, 8], vec![7, 5, 8], vec![9, 2, 10], vec![9, 5, 10]]
+        );
+        for r in &out {
+            let low: Vec<i64> = r.low_val.iter().map(|d| d.get_int64()).collect();
+            let high: Vec<i64> = r.high_val.iter().map(|d| d.get_int64()).collect();
+            assert_eq!(low, high);
+        }
+    }
+
+    /// dedupHandles keeps the lookup rows whose keys are all the same integer (the handle).
+    #[test]
+    fn dedup_handles_keeps_rows_with_one_handle() {
+        let contents = vec![
+            lookup_content(&[1, 1]),
+            lookup_content(&[2, 3]),
+            lookup_content(&[4, 4]),
+        ];
+        let (handles, valid) = dedup_handles(&contents);
+        assert_eq!(handles.len(), 2);
+        assert_eq!(handles[0].int_value(), 1);
+        assert_eq!(handles[1].int_value(), 4);
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[1].keys[0].get_int64(), 4);
+    }
 }

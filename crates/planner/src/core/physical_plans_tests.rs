@@ -2273,3 +2273,60 @@ fn aggregation_plan_cache_rebuild_copy_on_path_and_zero_copy() {
     assert_eq!(cached_ts.ranges[0].low_val[0].get_int64(), 1);
     assert_eq!(cached_ts.ranges[0].high_val[0].get_int64(), 10);
 }
+
+/// `ResolveCorrelatedColumns` of an int handle scan (`physical_plans.go:1099-1126`): the
+/// access condition `t.id = <correlated column>` gives the point range of the value in the
+/// caller's evaluation state, and a new value gives a new range; the shared plan keeps its
+/// own ranges (D12.7 spec §6 item 7).
+#[test]
+fn resolve_correlated_columns_builds_the_int_handle_range_of_the_current_value() {
+    use tidb_base::mysql::{NotNullFlag, PriKeyFlag, TypeTiny};
+    use tidb_expression::{CorrSlot, CorrelatedColumn, EvalState};
+    use tidb_types::datum::new_int_datum;
+
+    let mut vars = session();
+    let ctx = ctx_of(&mut vars);
+    let mut pk_ft = new_field_type(TypeLonglong);
+    pk_ft.set_flag(NotNullFlag | PriKeyFlag);
+    let cor = CorrelatedColumn {
+        column: (*col(1)).clone(),
+        slot: CorrSlot(1),
+    };
+    let cond = tidb_expression::scalar_function::new_function_internal(
+        &*ctx.expr_ctx,
+        "eq",
+        new_field_type(TypeTiny),
+        vec![
+            col_expr(&col(11)),
+            Arc::new(Expr::CorrelatedColumn(cor.clone())),
+        ],
+    )
+    .unwrap();
+    let ts = PhysicalTableScan {
+        table: Arc::new(TableInfo {
+            pk_is_handle: true,
+            columns: Some(vec![Arc::new(ColumnInfo {
+                id: 11,
+                field_type: pk_ft,
+                ..Default::default()
+            })]),
+            ..Default::default()
+        }),
+        access_condition: vec![cond],
+        store_type: kv::TiKV,
+        ..Default::default()
+    };
+    let ranger_ctx = ctx.ranger_ctx();
+    let ranges_of = |v: i64| -> Vec<String> {
+        let mut st = EvalState::new();
+        st.set_correlated(&cor, new_int_datum(v));
+        ts.resolve_correlated_columns(&ranger_ctx, &st)
+            .unwrap()
+            .iter()
+            .map(|r| String::from_utf8(r.string()).unwrap())
+            .collect()
+    };
+    assert_eq!(ranges_of(5), vec!["[5,5]"]);
+    assert_eq!(ranges_of(-3), vec!["[-3,-3]"]);
+    assert!(ts.ranges.is_empty());
+}

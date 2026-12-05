@@ -192,36 +192,57 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 - `ctx.Err()`：worker 的 ctx 被取消时 Go 返回 `context.Canceled`，Rust 返回消息为 `context canceled` 的普通错误。`Next` 的 ctx（会话的）在 Rust 中由丢弃 future 取消（`M-GOCTX`），没有对应的 `select`。
 - 运行时统计：`indexLookUpJoinRuntimeStats` 的计数用 `AtomicI64`（Go 用 `atomic.AddInt64`），`Close` 时注册它的快照。
 
-## 5. 测试计划
+## 5. 测试计划与结果
 
-### 5.1 Rust 单测（`crates/executor/src/join/index_join_tests.rs` 等）
+### 5.1 Rust 单测（实际写的，全部通过）
 
-- `MVMap`：Put / Get（同 key 多值按插入顺序、哈希冲突的不同 key、空 key）、Len、Iterator 跨 slice、data slice 换页（超过 64 KiB）。
-- Core：`construct_datum_lookup_key`（NULL、外侧过滤、溢出、转换后不等、SET / ENUM 截断）、`sort_and_dedup_lookup_contents`（含 compare filters）、`compare_row`、`build_lookup_map` 与 `look_up_matched_inners`、`join_one_step` 的五种 joiner（inner、left / right outer、semi、anti semi）、重复外侧 key、NULL join key、结果 chunk 满时的恢复；index hash join 的有序 / 无序 Core（同样的 joiner、semi join 跳过已匹配的外侧行、结果满时恢复、增量取内侧行）。
-- 外壳（mock 外侧子执行器 + mock `IndexJoinExecutorBuilder`，内侧执行器是 mock 读表）：三种结构都与按定义算出的结果一致（多 worker、小批量）；有序结果与外侧顺序一致；外侧子执行器出错、内侧建执行器出错、内侧执行器出错；`Next` 之前 `Close`；`Next` 中途 `Close` 后再 `Open` 重跑；不 `Close` 直接 drop（task 被 abort）；KILL（`SqlKiller` 发出信号后 `Next` 返回 1317）。
-- builder：`build_ranges_for_index_join` / `build_kv_ranges_for_index_join`（有无 `cwc`、common handle、空区间）、`dedup_handles`；内侧四种形态（TableReader、IndexReader、IndexLookUpReader、Projection on TableReader）用 mock select result 执行。
-- `ResolveCorrelatedColumns`（int handle 与 common handle）与 `SubstituteCorCol2Constant`。
-- 会话测试：`every_fallback_point_restores_the_session` 的 join 用例改到语句现在停下的位置（§6 第 3 条）。
+- `crates/base/src/mvmap/mod.rs`：`put_get_len_and_iterate`（同 key 多值按插入顺序、不同 key、空 key、`Len`、`Iterator`）、`fnv_hash_matches_go`、`slices_roll_over`（data slice 超过 64 KiB 换页）。`crates/base/src/gostd/fnv.rs`：`io_write_matches_hasher_write`（`Sum64` 作为 `io::Write`）。
+- `crates/executor/src/join/index_join_tests.rs`（12 个，连跑 8 次稳定）：
+  - Core：`hash_join_core_in_order_resumes_at_full_chunks`、`hash_join_core_unordered_resumes_at_full_chunks`（结果 chunk 满时返回 `Full`，下次从断点继续，结果与按定义算出的相同）、`hash_join_core_semi_join_outputs_each_outer_row_once`。
+  - 外壳（mock 外侧子执行器 + mock `IndexJoinExecutorBuilder`）：`lookup_join_every_joiner_keeps_the_outer_order`（`IndexLookUpJoin` 的 inner / left outer / semi / anti semi，结果按外侧顺序；结束后 tracker 归零）、`hash_join_every_joiner_in_both_orders`（index hash join 有序与无序）、`small_result_chunks`、`outer_filter_rows_are_unmatched`、`hash_join_incremental_fetch`（`maxRowsPerFetch` 的增量取内侧行）、`errors_and_panics_reach_next`（内侧出错、外侧出错、内侧 panic）、`close_in_the_middle_then_reopen`、`drop_in_the_middle_aborts_the_tasks`、`killed_statement_returns_the_kill_error`。
+- `crates/executor/src/builder.rs`：`index_join_plans_dispatch_to_their_builders`；Go 单测 `TestBuildKvRangesForIndexJoinWithoutCwc`（30 个区间，顺序相同）、`TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker`（只比较"区间数翻倍时记账翻倍"，数值见 §6 第 10 条）的移植；`build_ranges_for_index_join_without_cwc`、`dedup_handles_keeps_rows_with_one_handle`。
+- `crates/expression/src/util.rs`：`substitute_cor_col2_constant_folds_correlated_values`。
+- `crates/planner/src/core/physical_plans_tests.rs`：`resolve_correlated_columns_builds_the_int_handle_range_of_the_current_value`。
+- 会话测试：`every_fallback_point_restores_the_session` 的 join 用例仍停在执行器 builder 的 D12.0 默认分支，只改了注释（§6 第 3 条）。
+
+**计划了但没有写的**（原因）：
+
+- 内侧四种形态（TableReader、IndexReader、IndexLookUpReader、Projection on TableReader）的执行：要 mock select result 与 distsql 的存储层，测试的 mock 内侧直接给出行。由 VSJ-07 的端到端验收覆盖（§8 第 1 条）。
+- `IndexLookUpJoin` Core 的逐个函数单测（`construct_datum_lookup_key` 的各分支、`sort_and_dedup_lookup_contents`、`compare_row`）：只经由外壳测试间接覆盖（外侧过滤、NULL key、重复 key）。
+- `ResolveCorrelatedColumns` 的 common handle 一支：要建聚簇索引的表与主键索引信息，只测了 int handle 一支。
 
 ### 5.2 govec
 
-`buildRangesForIndexJoin` / `buildKvRangesForIndexJoin` / `dedupHandles` / `MVMap` 的输入是纯数据，可以用向量回放（在已有领域上加生成记录，§7.2）。执行器本身同 D12.6 不加 govec（输入是执行器级的）。
+计划中 `buildRangesForIndexJoin` / `buildKvRangesForIndexJoin` / `dedupHandles` 的向量没有加：这几个函数的输入要执行器级的区间、`IndexJoinLookUpContent` 与外侧行，在 govec 的生成器里要另建一套执行器上下文；改为移植 Go 自己的两个单测（§5.1）。执行器本身同 D12.6 不加 govec。
+
+本任务加的 govec 记录是 VSJ-05a 评审的后续（规划部分，D10.3）：`findbest` 的 `sys/index_join` 加 17 条查询 × 5 组选项 = 85 条（2922 → 3007），arm64 回放 0 差异：
+
+- 内侧聚合按比索引更多的列分组（3 条，hash join 关闭时选 index join）；
+- 下一个索引列上常量的 `OR`（不经 `in` 函数的两个区间，7 条）：Rust 中停在 D10.7（`EXPECTED_BLOCKED` 的 D10.7 从 60 改为 95）；
+- `<>` 给出两个区间（3 条，选 index hash join），与 Go 相同；
+- 没有 join key、常量覆盖内侧索引的笛卡尔积（4 条，D10.3 spec §11.6 的说明）。
+
+amd64 向量来自 tracker CI，本任务没有重新生成。
 
 ### 5.3 端到端
 
-VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `IndexJoin`、TPC-H Q8 的 `IndexHashJoin`）。
+VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `IndexJoin`、TPC-H Q8 的 `IndexHashJoin`）。会话层现在走不到 index join：伪统计信息下 join 选 MergeJoin（merge join 执行器未移植），解析器不支持 hint（D02.2）。
 
 ## 6. 与 Go 的已知差异
 
 1. **内侧执行器的会话部分在建 join 执行器时做一次**（§4.3）。结果相同；`buildNoRange*` 的错误提前到建执行器时返回。
 2. **index hash join 的建表与取内侧行不并发**（`handleTask` :714-734）：Rust 在同一个 worker 任务里先建哈希表、再取内侧行（Go 起一个 goroutine 并发）；错误的先后照 Go（先看取内侧行的错误，再看建表的错误），建表出错时同样先发一次错误到 `resultCh`。只影响时间，不影响结果。
-3. **会话测试中 join 语句停下的位置**：原来停在执行器 builder 的 D12.0 默认分支；现在 index join 执行器能建出来，停在后面的边界或执行成功（§5.1 最后一条，写明实际位置）。
+3. **会话测试中 join 语句停下的位置**：仍停在执行器 builder 的 D12.0 默认分支。伪统计信息下这个 join 的计划是 MergeJoin（不是 index join），merge join 执行器未移植；VSJ-05a 时测试注释说停在 index join，是错的，已改。
 4. **结果顺序**：`IndexLookUpJoin` 与有序的 index hash join 与 Go 相同（外侧顺序）；无序 index hash join 多 worker 时的输出顺序取决于调度，与 Go 一样不确定。
 5. **内存记账的数值**：`List` 的 chunk 照 D12.6 按实际大小记账；其余是 Go 的估算值。
 6. **`Close` 额外 await 所有 task**（同 D12.6 §6 第 5 条）。
 7. **`ResolveCorrelatedColumns` 不写回 `ts.Ranges`**（physical_plans.go:1119、:1123）：计划是共享、只读的（规则 9），区间作为返回值交给调用方，Go 写回计划节点（并发执行时是数据竞争）。int handle 一支 Go 直接对含关联列的条件建区间（ranger 求值时读关联列的 `Data`），Rust 的 ranger 求值没有求值状态，所以先用 `SubstituteCorCol2Constant` 把关联列换成值再建区间，点集相同。
 8. **测试钩子**：failpoint（`inlNewInnerPanic`、`ConsumeRandomPanic`、`TestIssue30211`、`testIndexHashJoin*`、`TestIssue49692` 等）与 `runtime/trace` 区域不移植。
 9. **执行器计数器** `ExecutorCounterIndexLookUpJoin`：执行器的指标向量（D14.1）未移植，同其他执行器。
+10. **`buildKvRangesForIndexJoin` 的内存记账数值**（`builder.go` 的 `memTracker.Consume`，Go 单测 `TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker` 期望 25560）：Rust 是 18240。distsql 把区间换成 kv 区间时按 Rust 实际分配的容量记账（A1），Go 按 Go 切片的大小。移植的单测只比较"区间数翻倍时记账翻倍"的关系。只影响内存配额，不影响结果。
+11. **`finishJoinWorkers` 先记 `panicErr` 再取消**（`index_lookup_hash_join.go:199-220`）：Go 先 `cancelFunc()` 再加锁写 `panicErr`；Rust 先写再取消，保证主线程被取消唤醒时一定看到这个错误。Go 里主线程可能先看到通道关闭、漏掉错误（竞争），Rust 不会漏。
+12. **取结果时偏向结果通道**（`index_lookup_hash_join.go:305-313`）：Go 的 `select` 在结果与 ctx 取消同时就绪时随机选；Rust 的 `select!` 是 `biased`，先取结果。只影响取消与最后一个结果同时到达时的先后。
+13. **joiner 移进 worker**：Go 的 worker 共享执行器的 `joiners[i]`；Rust 把每个 joiner 移进它的 worker 任务，`Close` 时取回（再 `Open` 时还要用）。没有可见差异。
 
 ## 7. 已决定的点
 
@@ -234,7 +255,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 1. Core / 外壳的切分按 §4.2；task 在 worker 之间移交而不是共享（§4.4）。
 2. 内侧执行器的会话部分在建 join 执行器时做一次，存成只读模板（§4.3）；聚合的两个构造函数改为读 `AggBuildEnv`。
 3. index hash join 的建表在 worker 任务内顺序执行（§6 第 2 条）。
-4. govec 只覆盖纯数据的函数（§5.2）：`buildRangesForIndexJoin` / `buildKvRangesForIndexJoin` / `dedupHandles` 加在已有领域，执行器靠单元测试与 VSJ-07 的端到端验收。
+4. 执行器与 builder 不加 govec（§5.2）：`buildRangesForIndexJoin` / `buildKvRangesForIndexJoin` / `dedupHandles` 由移植的 Go 单测覆盖，执行器靠单元测试与 VSJ-07 的端到端验收。（原计划加 govec，实现时改了，待维护者确认。）
 5. `ResolveCorrelatedColumns` 本任务移植并删除整函数桩，`TableReaderExecutor.Open` 的关联列分支等 Apply（§1.5）。
 
 ## 8. 交给后续任务的注意点

@@ -2517,3 +2517,81 @@ pub fn substitute_cor_col2_constant(
         _ => Ok(Arc::clone(expr)),
     }
 }
+
+#[cfg(test)]
+mod substitute_cor_col_tests {
+    use std::sync::Arc;
+
+    use tidb_base::mysql::TypeLonglong;
+    use tidb_sessionctx::exprstatic::new_expr_context;
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::field_type::new_field_type;
+
+    use super::*;
+    use crate::column::{Column, CorrelatedColumn};
+    use crate::expression::EvalState;
+    use crate::scalar_function::new_function;
+
+    fn int_col(unique_id: i64, index: isize) -> Column {
+        Column {
+            unique_id,
+            index,
+            ret_type: Arc::new(new_field_type(TypeLonglong)),
+            ..Column::default()
+        }
+    }
+
+    /// SubstituteCorCol2Constant: a function of correlated columns and constants folds into
+    /// a constant of the correlated values; with a plain column argument the function is
+    /// rebuilt with the correlated argument replaced by its value.
+    #[test]
+    fn substitute_cor_col2_constant_folds_correlated_values() {
+        let ctx = new_expr_context(vec![]);
+        let cor = CorrelatedColumn::new(int_col(7, 0));
+        let mut st = EvalState::new();
+        st.set_correlated(&cor, new_int_datum(5));
+        let cor_ref = Expr::CorrelatedColumn(cor).into_ref();
+        let one = Expr::Constant(Constant::new(
+            new_int_datum(1),
+            new_field_type(TypeLonglong),
+        ))
+        .into_ref();
+
+        // cor + 1 -> 6
+        let plus = new_function(
+            &*ctx,
+            ast::Plus,
+            new_field_type(TypeLonglong),
+            vec![Arc::clone(&cor_ref), Arc::clone(&one)],
+        )
+        .unwrap();
+        let folded = substitute_cor_col2_constant(&*ctx, &st, &plus).unwrap();
+        let Expr::Constant(c) = &*folded else {
+            panic!("a constant: {folded:?}");
+        };
+        assert_eq!(c.value.get_int64(), 6);
+
+        // col + cor -> col + 5
+        let col = Expr::Column(int_col(1, 0)).into_ref();
+        let plus = new_function(
+            &*ctx,
+            ast::Plus,
+            new_field_type(TypeLonglong),
+            vec![col, Arc::clone(&cor_ref)],
+        )
+        .unwrap();
+        let rebuilt = substitute_cor_col2_constant(&*ctx, &st, &plus).unwrap();
+        let Expr::ScalarFunction(f) = &*rebuilt else {
+            panic!("a function: {rebuilt:?}");
+        };
+        assert!(matches!(&*f.get_args()[0], Expr::Column(_)));
+        let Expr::Constant(c) = &*f.get_args()[1] else {
+            panic!("the correlated argument is a constant");
+        };
+        assert_eq!(c.value.get_int64(), 5);
+
+        // A correlated column alone becomes its value.
+        let alone = substitute_cor_col2_constant(&*ctx, &st, &cor_ref).unwrap();
+        assert!(matches!(&*alone, Expr::Constant(c) if c.value.get_int64() == 5));
+    }
+}

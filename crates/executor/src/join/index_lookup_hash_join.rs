@@ -257,6 +257,7 @@ async fn with_recovery<T>(
 
 impl IndexNestedLoopHashJoin {
     // go: IndexNestedLoopHashJoin.startWorkers L2 (tasks on the ExecPool; wait4JoinWorkers is the drop of the workers' senders; the joiners move into the workers [M-GO, M-CH, M-GOCTX])
+    // go: IndexNestedLoopHashJoin.wait4JoinWorkers L2 (folded into startWorkers: Go waits for the workers and closes resultCh / taskCh; here the channels close when the workers drop their senders [M-WG, M-CH])
     fn start_workers(&mut self, ctx: &ExecCtx, init_batch_size: usize) -> Result<(), Error> {
         if ctx.pool.is_none() && tokio::runtime::Handle::try_current().is_err() {
             return Err(Error::plain(
