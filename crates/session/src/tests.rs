@@ -3792,6 +3792,117 @@ fn unique_index_point_get_does_not_write_the_cached_index_values() {
     s.drop_prepared_stmt(p.stmt_id).unwrap();
 }
 
+/// A prepared batch point get over a unique secondary index (`k IN (?, ?)` on `uk1`) keeps its
+/// cached plan after an EXECUTE with a NULL value (#756, D10.8 §9.5 item 1). Go's
+/// `PrunePartitionsAndValues` drops the NULL index values in place (`x IN (NULL)` is NULL,
+/// `point_get_plan.go:746-753`). Go v8.5.8 with the instance plan cache on clones the plan
+/// before `Put` (`plan_cache.go:320-328`) and on every hit (`plan_cache.go:253-256`;
+/// `BatchPointGetPlan.CloneForPlanCache` deep-copies `IndexValues`,
+/// `plan_clone_generated.go:301-304`), so the filter writes a copy: `(NULL, 1)` then
+/// `(NULL, 2)` hits the cache with no warning. Go's default session-level cache keeps the
+/// filtered values in the cached plan and warns `skip plan-cache: plan rebuild failed,
+/// rebuild to get an unsafe range, IndexValue length diff` on the next EXECUTE (the rebuild,
+/// `plan_cache_rebuild.go:240-260`, which is not ported); tidb-rs ports only the
+/// instance-level cache (A3, the plan cache's architecture exception; ledger R14, the
+/// instance cache on by default, R48 and R56, the session cache's warnings).
+///
+/// `(NULL, 1)` then `(1, 2)` misses instead, in Go's session and instance modes alike, and
+/// with no warning: a NULL parameter takes the type VAR_STRING (utf8mb4; `ExecBinaryParam`,
+/// `InferParamTypeFromUnderlyingValue`, `expression/util.go:2157-2160`,
+/// `types/field_type.go:196-203`), an integer LONGLONG, and both caches return a plan only to
+/// parameters of compatible types (`checkTypesCompatibility4PC`, `plan_cache_utils.go:661-688`;
+/// the instance cache's `getPlanFromList`, `plan_cache_instance.go:89-96`), so the EXECUTE
+/// plans again and puts a second plan under the same key.
+///
+/// The rows are Go's: NULL never matches, the values in the IN list's order.
+#[test]
+fn prepared_unique_index_batch_point_get_after_a_null_value_still_hits_the_cache() {
+    use tidb_planner::base::PhysicalKind;
+    use tidb_types::datum::{Datum, new_int_datum as int};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let _serial = PREPARED_COUNT.lock();
+    let store = MockStore::new(10);
+    // `(k, id, c)`: the handle differs from `k`, so the rows are read through the index.
+    for (k, h, c) in [(1, 10, "one"), (2, 20, "two")] {
+        let mut enc = Vec::new();
+        tidb_codec::encode_key(&tidb_base::gostd::time::utc(), &mut enc, &[int(k)]).unwrap();
+        let handle = tidb_kv::Handle::Int(tidb_kv::key::IntHandle(h));
+        store.rows.lock().insert(
+            tidb_tablecodec::encode_index_seek_key(111, 1, &enc).0,
+            tidb_tablecodec::encode_handle_in_unique_index_value(&handle, false),
+        );
+        put_row(&store, 111, h, 3, c);
+    }
+    let null = Datum::default;
+    // One EXECUTE: its parameters, the rows it must return, FoundInPlanCache and the number
+    // of plans in the cache after it.
+    type Execution = (Vec<Datum>, Vec<&'static str>, bool, i64);
+    let sequences: [(&str, Vec<Execution>); 2] = [
+        (
+            "the same parameter types: a hit",
+            vec![
+                (vec![null(), int(1)], vec!["one"], false, 1),
+                (vec![null(), int(2)], vec!["two"], true, 1),
+            ],
+        ),
+        (
+            "other parameter types: a miss",
+            vec![
+                (vec![null(), int(1)], vec!["one"], false, 1),
+                (vec![int(1), int(2)], vec!["one", "two"], false, 2),
+            ],
+        ),
+    ];
+    for (name, executions) in sequences {
+        let cache = new_test_cache();
+        let mut s = cached_session(&store, uk_info_schema(), &cache);
+        let p = block_on(s.prepare_stmt("SELECT c FROM uk1 WHERE k IN (?, ?)")).unwrap();
+        for (params, want, hit, plans) in executions {
+            let what = format!("{name}: {params:?}");
+            let mut rs = block_on(s.execute_prepared_stmt(p.stmt_id, params))
+                .unwrap_or_else(|e| panic!("{what}: {e}"))
+                .expect("a result set");
+            let mut rows = Vec::new();
+            loop {
+                let mut chk = rs.new_chunk().unwrap();
+                block_on(rs.next(&mut s, &mut chk)).unwrap();
+                if chk.num_rows() == 0 {
+                    break;
+                }
+                for i in 0..chk.num_rows() {
+                    rows.push(String::from_utf8_lossy(chk.get_row(i).get_string(0)).into_owned());
+                }
+            }
+            block_on(rs.close(&mut s)).unwrap();
+            assert!(s.is_idle(), "{what}: {}", s.state_snapshot());
+            assert!(
+                s.vars().stmt_ctx().get_plan().is_some_and(|p| p
+                    .downcast_ref::<tidb_planner::PhysicalPlanRef>()
+                    .is_some_and(|p| p.kind() == PhysicalKind::BatchPointGet)),
+                "{what}: the fast plan's batch point get"
+            );
+            assert_eq!(rows, want, "{what}");
+            assert_eq!(
+                s.vars().found_in_plan_cache,
+                hit,
+                "{what}: FoundInPlanCache"
+            );
+            assert_eq!(
+                s.vars().stmt_ctx().warning_count(),
+                0,
+                "{what}: warning_count"
+            );
+            assert_eq!(cache.size(), plans, "{what}: plans in the cache");
+        }
+        s.drop_prepared_stmt(p.stmt_id).unwrap();
+    }
+}
+
 /// Counts the bytes this thread frees while [`FREED`] is armed (the accuracy test of the
 /// plan cache's memory accounting).
 struct CountingAlloc;
