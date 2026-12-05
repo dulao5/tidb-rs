@@ -1,6 +1,6 @@
 # D10.3 物理 join：HashJoin / MergeJoin 的枚举、代价与列下标（spec，VS-Join 工作项 VSJ-03）
 
-状态：待评审（VSJ-03，issue #735）。块：D10.3（物理计划枚举）的 join 部分，连带 D10.1（物理 join 算子与 task）、D10.5（代价 v2）、D10.9（`ResolveIndices`）、D09.0（`Init`、`BuildPhysicalJoinSchema`、merge join 的 shuffle）的 join 行，以及 D09.3 第 E 部分（两个 MPP hint 检查）。crate `tidb-planner`。
+状态：待评审（VSJ-03，issue #735；index join 的计划部分见 §11，VSJ-05a，issue #748）。块：D10.3（物理计划枚举）的 join 部分，连带 D10.1（物理 join 算子与 task）、D10.5（代价 v2）、D10.9（`ResolveIndices`）、D09.0（`Init`、`BuildPhysicalJoinSchema`、merge join 的 shuffle）的 join 行，以及 D09.3 第 E 部分（两个 MPP hint 检查）。crate `tidb-planner`。
 
 相关：[VS-Join 计划](../VS-Join/plan.md) §4.1（规则 a / b）、[VS-Join 任务表](../VS-Join/tasks.md) VSJ-03 行、[D09.3 spec](../D09.3-join-build/spec.md)（`LogicalJoin` 的表示，§3.5 第 E 部分）、[D10.1 spec](../D10.1-physical-plans/spec.md)（物理算子与 task 的表示）、[D10.5 spec](../D10.5-cost-model/spec.md)（代价 v2）、[D10.9 spec](../D10.9-postprocess/spec.md)（`ResolveIndices`）、[A3 实例计划缓存](../exceptions/A3-instance-plan-cache/spec.md)（§3.3 可缓存谓词）、[N1 计划表示](../exceptions/N1-plan-representation/spec.md)、[映射规则](../../docs/porting/mappings.md)。
 
@@ -216,10 +216,148 @@ join 的 `CloneForPlanCache` 不移植。照 `PhysicalTableReader` 的先例（A
 7. **A3**：join 的 `CloneForPlanCache` 不移植，只加可缓存谓词（§4.6）。
 8. **`LogicalJoin.DeriveStats` 的 L2 说明**补一句：已有统计信息时 Go 原地改共享的 `*StatsInfo`，Rust 换一个新的 `Arc`；读统计信息的地方（join 重排的节点、本项的枚举与代价）都每次重新读 `stats_info()`，不跨 `DeriveStats` 持有旧的 `Arc`，所以差异不可见。
 
+## 11. index join 的计划部分（VS-Join 工作项 VSJ-05a，issue #748）
+
+状态：已实现，待评审。本节补 §1 第 5 步：IndexJoin / IndexHashJoin / IndexMergeJoin 的候选枚举、内侧访问路径与区间、代价 v2、`Attach2Task`、`ResolveIndices`、克隆与内存大小，以及计划缓存的 index join 区间重建。执行器（VSJ-05b）不在本项。
+
+### 11.1 Go 里做什么
+
+`tryToGetIndexJoin`（`exhaust_physical_plans.go:1649-1689`）对连接类型允许做外侧的每一侧调用 `getIndexJoinByOuterIdx`（`:743-788`）：
+
+1. **内侧形态**（`extractIndexJoinInnerChildPattern`，`:861-891`）：内侧必须是 DataSource；`tidb_enable_inl_join_inner_multi_pattern` 打开时，也可以是 DataSource 上的 Selection / Projection / Aggregation 链。
+2. **访问路径**：int handle 是内侧 join key 时走 `buildIndexJoinInner2TableScan`（`:898-996`），否则（以及 common handle、索引路径）由 `getBestIndexJoinPathResult`（`index_join_path.go`）对每条路径跑 `indexJoinPathBuild`：哪些 join key 和下推的 eq / in 条件能组成区间，下一列上的比较条件（`ColWithCmpFuncManager`，执行时按外侧行填值），模板区间（`appendTailTemplateRange`），再按 `indexJoinPathCompare` 选最优。index 路径走 `buildIndexJoinInner2IndexScan`（`:998-1056`）。按扫描比例剪枝（`shouldPruneIndexJoinByScanRatio` 等）在其中。
+3. **内侧 task**：`constructInnerTableScanTask` / `constructInnerIndexScanTask` 建内侧的 reader，`constructIndexJoinInnerSideTask`（含聚合检查的变体）把 Selection / Projection / Aggregation 套回去。
+4. **候选**：`constructIndexJoin`（`:477-604`）、`constructIndexHashJoin`、`constructIndexMergeJoin`（需要内侧保序，比较外侧 key 是否是所需顺序的前缀）。
+5. **hint 与变量**：`handleForceIndexJoinHints`（强制 hint，找不到候选时告警）、`handleFilterIndexJoinHints`（`NO_INDEX_*` hint）、`filterIndexJoinBySessionVars`（`tidb_enable_index_merge_join`）。
+
+另外：`getIndexJoinCostVer2`（`plan_cost_ver2.go:655-728`）与三个 `GetPlanCostVer2`；三个 `Attach2Task`（`task.go`，只读外侧 task，内侧计划已建好）；`PhysicalIndexJoin.ResolveIndices`（`resolve_indices.go:263-357`，含 `CompareFilters` 的列下标）；`Clone` / `MemoryUsage`；`rebuildRange` 的 index join 一支（`plan_cache_rebuild.go:77-101`，可变区间按本次执行的参数重建并写进内侧扫描）。`findBestTask` 对内侧子节点所需属性为 nil 的情况直接返回（index join 的内侧自己建计划）。
+
+### 11.2 函数清单与划分
+
+`functions.tsv` 中 item 为 VSJ-05a 的 66 行（2,187 行 Go）：
+
+| 块 | 个数 | 内容 | Rust 文件 |
+|---|--:|---|---|
+| D09.0 | 3 | 三个 `Init` | `core/initialize.rs` |
+| D10.1 | 9 | `Clone`、`MemoryUsage`、`Attach2Task`；`PhysicalTableScan.ResolveCorrelatedColumns`（保留桩，§11.10 第 1 条） | `core/physical_plans.rs`、`core/task.rs` |
+| D10.2 | 24 | `index_join_path.go` 全部 23 个函数、`getIndexCandidateForIndexJoin` | `core/index_join_path.rs`、`core/find_best_task.rs` |
+| D10.3 | 24 | `exhaust_physical_plans.go` 的 index join 部分；`constructInnerUnionScan` 为桩（§11.4） | `core/exhaust_physical_plans.rs` |
+| D10.5 | 5 | 代价 v2 | `core/plan_cost_ver2.rs` |
+| D10.9 | 1 | `PhysicalIndexJoin.ResolveIndices` | `core/resolve_indices.rs` |
+
+移植 64 个，桩 2 个。converge：D09.0 3/3、D10.1 8/9（1 桩）、D10.2 24/24、D10.3 23/24（1 桩）、D10.5 5/5、D10.9 1/1。
+
+另外随本项改动的已移植函数：`findBestTask` 的 nil 属性检查（`find_best_task.rs`，原 `child_req_prop` 桩）、`propagateProbeParents` 的 index join 一支（`optimizer.rs`）、`updateRange` 与 `rebuildRange` 的 index join 一支（`plan_cache_rebuild.rs`）、`plan.rs` 中 `optimizeByShuffle` 的 IndexJoin 一支、`plan_cache_heap_size.rs` / `plan_cacheable_checker.rs` 的三个 join 分支（A3）。
+
+### 11.3 Go → Rust 的结构映射
+
+- **区间**：Go 的 `ranger.MutableRanges` 接口（`ranger.Ranges` 或 `*mutableIndexJoinRange`）写成枚举 `IndexJoinRanges { Ranges, Mutable }`（M-IFACE）：`ranger::MutableRanges` trait 的重建拿的是 `dyn PlanContext`，index join 区间的重建需要规划器的上下文（`indexJoinPathBuild`）。
+- **三个算子**：`PhysicalIndexJoin` 以 `base_join: BasePhysicalJoin` 嵌入（与 §4.1 相同），`PhysicalIndexHashJoin` / `PhysicalIndexMergeJoin` 以字段 `index_join` 嵌入 `PhysicalIndexJoin`，`Deref` / `DerefMut` 对应 Go 的嵌入（M-SELF）。`innerPlan` 是 `Option<PhysicalPlanRef>`，跟着内侧子节点（Go 的指针就是子节点本身）。
+- **`ColWithCmpFuncManager`**：同一路径建出的候选共享一个 `Arc`，与 Go 共享指针相同；`ResolveIndices` 用 `Arc::make_mut` 改计划自己的副本（§11.9 第 7 条）。`compareFuncs` 中 Go 的 nil 函数写成 `None`。`BuildRangesByRow` 的求值状态 `EvalState` 由调用方（执行器）传入（N4 §3.4）；Go 写共享的 `TmpConstant[i]`，这里换成装着新值的新常量。
+- **访问路径**：Go 指向 DataSource 路径的 `*util.AccessPath` 写成每条路径复制一次的 `Arc`（`getBestIndexJoinPathResult`）；`indexJoinPathInfo` 只读共享。
+- **nil 属性**：`findBestTask` 中内侧的 nil 属性写成 `get_child_req_props` 返回 `None`，结果 task 是 `None`，调用方在该位置放一个占位 task，index join 的 `Attach2Task` 只读外侧 task，不读它。
+- **probe parents**：记录父节点的类型与外侧子节点（`ProbeParent`，不持有父节点的 `Arc`，避免环，见优化器 spec D09.13）；Apply 与 index merge reader 的分支随这两个算子。
+- **内存记账**：`sc.MemTracker.Consume` 在超额时返回 tracker 的 kill 错误，Go 是 panic（N3 3.4）。`getBestIndexJoinPathResult` 对 `indexJoinPathBuild` 的错误照 Go 记日志后试下一条路径；但 kill / OOM 错误（Go 的 panic）与边界桩的 `blocked` 错误不是 Go 的 error，直接返回，语句中止，与 Go 相同。
+- **`nth_plan` 的计数**：内侧子节点的 nil 属性在 Rust 中由调用方统一判断；子节点是 DataSource 时照 `findBestTask4LogicalDataSource`（`find_best_task.go:1762-1765`）先把 plan counter 减一，其他算子照 `findBestTask`（`:512-514`）不减。
+- **实例计划缓存（A3）**：三个 join 的 `CloneForPlanCache` 不移植（§3.3），照 A3 spec §3.3 写成 `instance_cacheable` 谓词；Go 没有 `PhysicalIndexMergeJoin.CloneForPlanCache`，提升来的 `PhysicalIndexJoin.CloneForPlanCache` 返回 `*PhysicalIndexJoin`（§11.9 第 8 条）。
+
+### 11.4 边界桩与棘轮
+
+| Rust 位置 | Go 位置 | 类型 | 何时解除 |
+|---|---|---|---|
+| `exhaust_physical_plans.rs` `construct_inner_union_scan` | `exhaust_physical_plans.go` `constructInnerUnionScan` | 新增 `blocked-by:D09.8` | 移植 UnionScan（D09.8）时；内侧形态里不会出现 UnionScan（`LogicalUnionScan` 未移植），`extractIndexJoinInnerChildPattern` 的这一支走不到 |
+| `hint/hint.rs` `restore2_join_hint` | `pkg/util/hint` `Restore2JoinHint` | 新增 `blocked-by:D13.3` | 移植 hint 还原（D13.3）时；只有"index join hint 不能用"的告警需要它 |
+| `physical_plans.rs` `resolve_correlated_columns` | `physical_plans.go:1099-1126` | 保留 `blocked-by:D10.1` | 见 §11.10 第 1 条 |
+| `find_best_task.rs` `child_req_prop`、`plan.rs` IndexJoin 一支、`plan_cache_rebuild.rs` `update_range`、`exhaust_physical_plans.rs` `try_to_get_index_join` 与 `index_join_candidates_provably_empty`（§4.4） | — | **删除** | 本项 |
+
+**棘轮**：planner 区域 290 → 287（删除 5 个，新增 2 个），`scripts/stub_ratchet.tsv` 相应调低。§4.4 的"能证明为空"判断随边界桩一起删除。
+
+### 11.5 共享修改的审计（N1 §5，映射规则 M-FT / M-SHARE）
+
+| Go 位置 | 内容 | 结论 | 处理 |
+|---|---|---|---|
+| `resolve_indices.go:301-313` | 原地改 `CompareFilters` 的参数与受影响列的下标，`CompareFilters` 由同一路径的候选共享 | 共享对象 | `Arc::make_mut`，只改本计划的副本（§11.9 第 7 条） |
+| `index_join_path.go` `BuildRangesByRow` | 写 `TmpConstant[i].Value` | 执行期、共享 | 换成新常量（§11.3） |
+| `exhaust_physical_plans.go` `constructInnerTableScanTask` 等 | 新建扫描、reader、条件 | S | 照写 |
+| `plan_cache_rebuild.go:51-75`（`updateRange`） | 写内侧扫描的 `Ranges` / `rangeInfo` | 计划节点 | `make_mut_plan`（M-PLAN） |
+| `constructIndexJoin` | key、条件由新切片组成 | S | 新 `Vec` |
+
+### 11.6 govec
+
+tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`postprocess.go`），arm64 向量回放 0 差异，amd64 向量来自 tracker CI 的产物：
+
+| 领域 | 新增记录 | 内容 |
+|---|--:|---|
+| `findbest` | 395（`sys/index_join`：1 条建表 + 78 条查询 × 5 组选项；比 main 多 396 条，另 1 条是新内侧表 `ti5` 的建表） | 5 张内侧表（int 主键加二级索引、聚簇 common handle、前缀 / 唯一 / 复合索引、无符号 int 主键、`ti5` 的三列复合索引与前缀索引）；内连接、左 / 右外连接、semi / anti semi join（`EXISTS` / `IN` / `NOT EXISTS` / `NOT IN` 子查询），下一列上的比较条件（compare filters），常量前缀等值加下一列区间、`IN` 列表，join key 之后的前缀索引列，两侧过滤，按外侧或内侧 key 排序，三表；派生表在 join 与 DataSource 之间留下 Selection / Projection / Aggregation（含 common handle 上的聚合、`DISTINCT`、嵌套聚合）。各组选项都跑 join 的逻辑规则（VSJ-01 去掉了 `JoinRules` 屏蔽）。选项：hash join 开 / 关（`tidb_opt_enable_hash_join`）、`tidb_enable_index_merge_join`、`tidb_enable_inl_join_inner_multi_pattern` 开 / 关、`KeepOrder`。index join 节点比较 outer / inner keys、区间、`KeyOff2IdxOff`、`IdxColLens`、`CompareFilters`、两侧 hash key、代价 v2，index hash join 加 `KeepOuterOrder`，index merge join 加 `KeyOff2KeyOffOrderByIdx`、`NeedOuterSort`、`Desc`、比较函数个数 |
+| `postprocess` | 比 main 多 475 条（同一组表与查询 × 2 组选项，另有缺列 0–3 个） | 后处理后的计划（`ResolveIndices`：outer / inner keys、两侧 hash key、`CompareFilters` 的参数与受影响列的下标），缺列时的错误 |
+
+结果：`findbest` 共 2922 条（计划 2264 条、剪枝 420 条），比较的记录全部相同；`sys/index_join` 的计划中 index join 节点 113 个、index hash join 74 个、index merge join 51 个（其余为 hash / merge join 与 33 条错误）。`postprocess` 共 2367 条，比较的记录全部相同。semi / anti semi join 与 `IN` 列表的记录在 Rust 中停在子查询（D09.6）与 `IN`（D08.9）的边界，记入两个领域的 `EXPECTED_BLOCKED`（`findbest` D09.6 +30、D08.9 +20；`postprocess` 各按缺列与计划两类计入），这两个块移植后自动转为比较。
+
+分支验证（变异）：把 `index_join_path.rs` 中下一列区间的分支（`next_col_in_range`）改成不进入，`findbest` / `postprocess` 分别有 29 / 15 条差异；前缀长度分支 5 / 2 条；所有索引列都被覆盖时把剩余过滤条件放回的分支 42 / 18 条，把 `last_col_pos == idx_cols.len()` 改成假时 panic。
+
+**覆盖说明**：
+
+- 不用 hint：Rust 解析器把注释 hint 当作不透明（D02.2），index join 由会话变量选出；hint 路径（强制、过滤、告警）由单元测试覆盖（`restore2_join_hint` 的边界）。
+- Go 的 mock 上下文打开 `EnableChunkRPC`（`pkg/util/mock/context.go:687`），行宽按 chunk 编码计算；Rust 的 replay 原来没有设置，本项补上（`findbest` 与 `postprocess` 两处），否则代价差约 269.5。
+- Go 的 govec 会话用 `rbSession(rbDefaultOpts)`，打开 `RegardNULLAsPoint` 与 `OptPrefixIndexSingleScan`（`govec/domains/rangerbuild.go:196-210`）；Rust 的 replay 原来没有设置，前缀索引列的 `not(isnull(c))` 因此留在表侧。本项在 `findbest` 与 `postprocess` 两处补上。
+- 原来派生表在 Rust 中比 Go 多一个 Projection 的 9 条查询（#752）在合入 VSJ-01 后与 Go 相同，已加回 `sys/index_join`，没有排除的查询（§11.9 第 13 条）。
+- `physops` / `costver2` 不加手工构造的 index join 记录：index join 的内侧需要带索引和统计信息的 DataSource，代价由 `findbest` 的 index join 节点比较。两个领域的覆盖中 index join 的函数列为豁免并写明理由。
+- 规划语句走不到的 6 个函数（`BuildRangesByRow`、`CompareRow`、`Copy`、`MemoryUsage`、`mutableIndexJoinRange.CloneForPlanCache`、`Rebuild`）只由执行器、计划克隆或计划缓存调用，`findbest` 覆盖中列为豁免，由 §11.7 的单元测试覆盖。
+
+### 11.7 单元测试
+
+`crates/planner/src/core/index_join_tests.rs`：
+
+- `ColWithCmpFuncManager`：`appendNewExpr` 对同一受影响列只加一次（比较函数也只一个）、`String` 的完整输出、`Copy` 互相独立且内存大小按容量计算、`CompareRow` 按受影响列的顺序比较、`BuildRangesByRow` 按外侧行求值建区间（空区间与 `(3,10)`）。
+- 可变区间：开计划缓存且访问条件含参数时得到 `Mutable`；`CloneForPlanCache` 后换参数 `Rebuild` 只改克隆（区间与 `rangeInfo`），参数为 NULL 时返回 `failed to rebuild range: empty range`；不用计划缓存时是固定区间，`Rebuild` 不变。
+- 三个 join 的 `Clone`（内侧计划深复制；index merge join 克隆成 index join，照 Go）与 `MemoryUsage`。
+- 计划缓存重建缓存的 index join（`plan_cache_rebuild.go:86-101`）：内侧条件含参数（`t1.c1 = t2.c11 AND t2.c12 > ?`）的缓存计划，换参数后 `rebuildRange` 重建 index join 自己的区间与 `rangeInfo`（`Ranges.Rebuild`），并把新的 `rangeInfo` 写进内侧扫描（`updateRange`）；内侧扫描随后按自己（为空）的访问条件重建成全区间，`rangeInfo` 保留（§11.9 第 12 条）；缓存的计划不变。删掉 `Ranges.Rebuild` 或 `updateRange` 任一调用，这个测试都会失败（已用变异验证）。
+- 按扫描比例剪枝（`shouldPruneIndexJoinByScanRatio`，`exhaust_physical_plans.go:815-839`）：非伪统计信息下比例达到阈值时去掉 index join 候选；阈值为 0、index join 探测行数不足 100000、内侧为伪统计信息、内侧实时行数未知时不剪。govec 记录都用伪统计信息，走不到这里，所以由单元测试覆盖（各个判断都用变异验证过）。
+
+`crates/planner/src/core/physical_join_tests.rs`：内侧 int 主键是 join key 时得到 index join 与 index hash join（区间照 Go 为空，§11.9 第 9 条），打开 `tidb_enable_index_merge_join` 时得到 index merge join（`KeyOff2KeyOffOrderByIdx`、`NeedOuterSort`、比较函数）；int 主键不是 join key 时没有 index join；不能用的 `INL_JOIN` hint 停在 `blocked-by:D13.3`。
+
+### 11.8 与 Go 的已知差异
+
+1. **模板区间的排序规则**（`index_join_path.go:790`）：`appendTailTemplateRange` 给每个区间追加 nil collator；Rust 的区间没有 nil collator，用二进制 collator 代替。模板区间的末列是空 datum，执行时由 `BuildRangesByRow` 的结果替换，不参与比较，没有可见差异。
+2. **`getColsNDVLowerBoundFromHistColl` 的遍历顺序**（`exhaust_physical_plans.go:1204-1251`）：Go 遍历 `Idx2ColUniqueIDs` map（随机顺序），Rust 的 map 按索引 id 有序，第一个匹配的索引按 id 顺序选出。Go 本身的结果在多个索引都匹配时不确定；只影响剪枝用的 NDV 下界。
+3. **内存超额**：`sc.MemTracker.Consume` 超额时 Go panic，Rust 返回 tracker 的错误（N3 3.4）。
+4. **`MockOnlyEnableIndexHashJoin` failpoint**（`buildIndexJoinInner2TableScan`）：Go 测试用，不带。
+
+### 11.9 发现（Go 的问题与特殊行为，照 Go 移植）
+
+以下 Go 的问题已登记为 #751（`upstream-pitfall`、`go-bug-kept`），tidb-rs 照 Go 移植。
+
+1. **`ResolveCorrelatedColumns` 往共享的区间切片上追加**（`physical_plans.go:1099-1126`）：见 §11.10 第 1 条。
+2. **NDV 下界的 map 遍历顺序不确定**（`exhaust_physical_plans.go:1204-1251`）：§11.8 第 2 条。
+3. **`getIndexJoinCostVer2` 读从未设置的 `LeftJoinKeys` / `RightJoinKeys`**（`plan_cost_ver2.go:694`、`:698`）：`constructIndexJoin` 只设置 `OuterJoinKeys` / `InnerJoinKeys`，hash 表代价中的 key 个数总是 0；`LeftConditions` / `RightConditions` 不论 `InnerChildIdx` 都当作 build / probe 的过滤条件（`:666`）。照 Go。
+4. **`indexJoinPathTmpInit` 在排序规则推导出错时解引用 nil**（`index_join_path.go:502`）：Go 记一条错误日志后读 nil 结果（panic）；Rust 同样记日志后 panic。
+5. **`PhysicalIndexHashJoin.Clone` 克隆两次 base**（`physical_plans.go:1816-1834`）：先克隆 `basePhysicalJoin`，再整体用 `PhysicalIndexJoin.Clone` 的结果覆盖；照 Go（第一次克隆的错误仍先返回）。
+6. **模板区间的 nil collator**（`index_join_path.go:790`）：§11.8 第 1 条。
+7. **`ResolveIndices` 原地改共享的 `CompareFilters`**（`resolve_indices.go:301-313`）：同一路径的多个候选共享 `CompareFilters`，Go 对其中一个计划解析下标会改到其他候选；最终只有选中的计划被解析，没有可见影响。Rust 改本计划的副本。
+8. **`PhysicalIndexMergeJoin` 没有 `Clone`**（`plan_clone_generated.go:336`、`:363` 只有 index join 与 index hash join）：提升来的 `PhysicalIndexJoin.Clone` 返回 `*PhysicalIndexJoin`，index merge join 的字段丢失。照 Go。
+9. **int handle 内侧的区间被遮蔽**（`exhaust_physical_plans.go:954`）：`buildIndexJoinInner2TableScan` 在 int handle 分支中用 `:=` 声明新的 `ranges`（整个 int 区间），遮蔽了外层的 `ranges`，所以 index join 拿到的是外层的空 `ranges`（`EXPLAIN` 与执行器靠内侧扫描自己的区间）。照 Go，`findbest` 记录中可见。
+10. **`rebuildChildTasks` 遇到 nil 属性**（`find_best_task.go:147-176`）：`nth_plan` 下内侧子节点的 task 为 nil；Rust 用占位 task，index join 的 `Attach2Task` 不读它。
+11. **内侧 task 为 nil 时 `constructIndexJoin` panic**（`exhaust_physical_plans.go:590`，`innerTask.Plan()`）：调用方总是先检查内侧 task，走不到。
+12. **计划缓存的区间被覆盖**（`plan_cache_rebuild.go:86-101`）：`rebuildRange` 先把可变区间写进内侧扫描（`updateRange`），随后又对子节点递归 `rebuildRange`，内侧扫描按自己的访问条件重建区间，覆盖刚写入的值。照 Go。
+13. **（tidb-rs 自己的）派生表多一个 Projection**（#752）：属于逻辑优化，合入 VSJ-01 后已与 Go 相同，查询已加回 govec（§11.6）。
+14. **（tidb-rs 自己的）govec replay 缺 `EnableChunkRPC`、`RegardNULLAsPoint`、`OptPrefixIndexSingleScan`**：§11.6，已补。
+
+### 11.10 维护者已定与待决问题
+
+1. **`PhysicalTableScan.ResolveCorrelatedColumns` 保留桩**（`physical_plans.go:1099-1126`）：它在 VSJ-05a 的清单中，但只有执行器（index join 内侧与 Apply 的重建区间）调用，需要 `SubstituteCorCol2Constant`（D08.12）与执行器的求值状态 `EvalState`；Go 的实现还往 `ts.Ranges` 的共享切片上追加（§11.9 第 1 条）。**维护者已定（Maya，2026-12-05）：归 VSJ-05b（执行器）**，本项保留原来的 `blocked-by:D10.1` 桩；`specs/VS-Join/functions.tsv` 中这一行已改为 VSJ-05b。它同时列在第一个垂直切片的 `functions.tsv`（VS1-27，已完成，当时记为桩）中，tracker 的 `part_funcs.tsv` 不允许一个函数属于两个部分，所以本项导入 tracker 时只导入其余 65 个，这一行留在 VS1-27。
+2. **hint 路径的验证**：hint 由 D02.2 解析之前，index join hint 的强制 / 过滤 / 告警只有单元测试，没有 govec；D02.2 合入后在 `findbest` 中补带 hint 的记录。维护者已定：本项不等 D02.2，用会话变量覆盖 index join 的选择；hint 的 govec 记录由 VSJ-09（join hint）补。
+3. **派生表比 Go 多一个 `Projection`**（逻辑阶段，与 index join 无关）：子集列、聚合函数列和外侧派生表的几种形状下，tidb-rs 的逻辑计划比 Go 多一个 `Projection`。归因见 #752。合入 VSJ-01（#745）后复查：这些查询的计划都与 Go 相同，已加回 `sys/index_join`。
+
 ## 本文所用 ID
 
 - A3：实例计划缓存的设计例外
 - D02.2：解析器的其余语法（含 hint 语法）
+- D09.8：UnionScan 等其余逻辑算子
+- D09.13：优化器驱动（probe parents）
+- D10.2：FindBestTask 与访问路径
+- D13.3：hint 的还原与告警
+- N3：内存记账的设计；N4：表达式求值状态的设计
+- VSJ-05b：index join 执行器
 - D04.x：排序规则
 - D08.1：表达式框架；D08.12：表达式工具
 - D09.0：计划构建公共部分（含 `Init`、`PhysicalShuffle`）

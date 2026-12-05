@@ -487,7 +487,9 @@ pub struct StatementContext {
     /// UseDynamicPruneMode indicates whether use UseDynamicPruneMode in query stmt
     pub use_dynamic_prune_mode: bool,
     pub alternative_logical_plan_decorrelated_apply: bool,
-    pub alternative_logical_plan_same_order_index_join: bool,
+    /// Written by the index join's `Attach2Task` through the shared statement context
+    /// (Go writes the field; an atomic here, as `is_sql_registered`).
+    pub alternative_logical_plan_same_order_index_join: AtomicBool,
     pub alternative_logical_plan_prefer_correlate: bool,
     /// IsExplainAnalyzeDML is true if the statement is "explain analyze DML executors",
     /// before responding the explain results to the client, the transaction should be
@@ -663,7 +665,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         is_sync_stats_failed: false,
         use_dynamic_prune_mode: false,
         alternative_logical_plan_decorrelated_apply: false,
-        alternative_logical_plan_same_order_index_join: false,
+        alternative_logical_plan_same_order_index_join: AtomicBool::new(false),
         alternative_logical_plan_prefer_correlate: false,
         is_explain_analyze_dml: false,
         in_handle_foreign_key_trigger: false,
@@ -1016,7 +1018,7 @@ impl StatementContext {
         *is_sync_stats_failed = false;
         *use_dynamic_prune_mode = false;
         *alternative_logical_plan_decorrelated_apply = false;
-        *alternative_logical_plan_same_order_index_join = false;
+        alternative_logical_plan_same_order_index_join.store(false, Ordering::SeqCst);
         *alternative_logical_plan_prefer_correlate = false;
         *is_explain_analyze_dml = false;
         *in_handle_foreign_key_trigger = false;
@@ -1050,7 +1052,8 @@ impl StatementContext {
     // go: StatementContext.ResetAlternativeLogicalPlanSignals L1
     pub fn reset_alternative_logical_plan_signals(&mut self) {
         self.alternative_logical_plan_decorrelated_apply = false;
-        self.alternative_logical_plan_same_order_index_join = false;
+        self.alternative_logical_plan_same_order_index_join
+            .store(false, Ordering::SeqCst);
         self.alternative_logical_plan_prefer_correlate = false;
     }
 
@@ -1064,8 +1067,9 @@ impl StatementContext {
     /// MarkAlternativeLogicalPlanSameOrderIndexJoin records that the current first round has
     /// already produced a same-order index join candidate for a decorrelated Apply.
     // go: StatementContext.MarkAlternativeLogicalPlanSameOrderIndexJoin L1
-    pub fn mark_alternative_logical_plan_same_order_index_join(&mut self) {
-        self.alternative_logical_plan_same_order_index_join = true;
+    pub fn mark_alternative_logical_plan_same_order_index_join(&self) {
+        self.alternative_logical_plan_same_order_index_join
+            .store(true, Ordering::SeqCst);
     }
 
     /// MarkAlternativeLogicalPlanPreferCorrelate records that the current logical build

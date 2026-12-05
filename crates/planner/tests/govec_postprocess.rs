@@ -46,10 +46,11 @@ use tidb_planner::core::access_object::{
 };
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
-    BasePhysicalJoin, NominalSort, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexLookUpReader,
-    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalLocalIndexLookUp,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
-    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    BasePhysicalJoin, NominalSort, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin,
+    PhysicalIndexJoin, PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalLimit, PhysicalLocalIndexLookUp, PhysicalMergeJoin,
+    PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -92,9 +93,13 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("missing D09.1", 18),
     // Partitioned tables (table tp).
     ("missing D09.12", 18),
+    // The index join queries with an EXISTS / IN / NOT EXISTS / NOT IN subquery (subqueries,
+    // 6 queries): 2 options each, 4 missing records per query.
+    ("missing D09.6", 24),
     ("plan D08.6", 2),
     ("plan D09.1", 6),
     ("plan D09.12", 6),
+    ("plan D09.6", 12),
 ];
 
 fn vectors() -> String {
@@ -237,6 +242,17 @@ fn with_built(
     vars.remove_orderby_in_subquery = !opts["keep_order"].as_bool().unwrap();
     vars.enable_stable_result_mode = opts["stable"].as_bool().unwrap();
     vars.stmt_ctx_mut().use_dynamic_prune_mode = opts["dynamic"].as_bool().unwrap();
+    // pkg/util/mock/context.go:687: vars.EnableChunkRPC = true (the row sizes of the cost model).
+    vars.enable_chunk_rpc = true;
+    // The tracker's rbSession(rbDefaultOpts) (govec/domains/rangerbuild.go): NULL as a point
+    // and the prefix index single scan (a filter on a prefix index column such as
+    // `isnull(c)` stays on the index side).
+    vars.regard_null_as_point = true;
+    vars.opt_prefix_index_single_scan = true;
+    // The index join records (Go's odOpts.InlMulti / IndexMergeJoin / NoHashJoin, fbJoinVars).
+    vars.enable_inl_join_inner_multi_pattern = opts["inl_multi"].as_bool() == Some(true);
+    vars.enable_index_merge_join = opts["index_merge_join"].as_bool() == Some(true);
+    vars.disable_hash_join = opts["no_hash_join"].as_bool() == Some(true);
     if let Some(policy) = opts["pushdown_policy"].as_str() {
         vars.index_look_up_push_down_policy = policy.to_owned();
         vars.set_system_var("transaction_isolation", "REPEATABLE-READ")
@@ -410,8 +426,14 @@ fn acc(a: &dyn AccessObject) -> Value {
 /// Go's ppHasJoin: the root ToPB of a node over a join is not dumped (HashJoin.ToPB is MPP
 /// only, DEF.MPP).
 fn has_join(p: &dyn PhysicalPlan) -> bool {
-    matches!(p.kind(), PhysicalKind::HashJoin | PhysicalKind::MergeJoin)
-        || p.children().iter().any(|c| has_join(&**c))
+    matches!(
+        p.kind(),
+        PhysicalKind::HashJoin
+            | PhysicalKind::MergeJoin
+            | PhysicalKind::IndexJoin
+            | PhysicalKind::IndexHashJoin
+            | PhysicalKind::IndexMergeJoin
+    ) || p.children().iter().any(|c| has_join(&**c))
 }
 
 /// Go's ppHasPointGet: `PointGetPlan.ToPB` (and `BatchPointGetPlan.ToPB`) return a nil
@@ -605,6 +627,17 @@ fn dump(
         PhysicalKind::MergeJoin => {
             let x = any.downcast_ref::<PhysicalMergeJoin>().unwrap();
             join_out(&mut o, &x.base_join, x.schema());
+        }
+        PhysicalKind::IndexJoin => {
+            index_join_out(&mut o, any.downcast_ref::<PhysicalIndexJoin>().unwrap());
+        }
+        PhysicalKind::IndexHashJoin => {
+            let x = any.downcast_ref::<PhysicalIndexHashJoin>().unwrap();
+            index_join_out(&mut o, &x.index_join);
+        }
+        PhysicalKind::IndexMergeJoin => {
+            let x = any.downcast_ref::<PhysicalIndexMergeJoin>().unwrap();
+            index_join_out(&mut o, &x.index_join);
         }
         _ => {
             o.insert("other".into(), json!(true));
@@ -911,6 +944,26 @@ fn run_missing(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
                 .base_join
                 .other_conditions
                 .push(miss),
+            PhysicalKind::IndexJoin => any
+                .downcast_mut::<PhysicalIndexJoin>()
+                .unwrap()
+                .base_join
+                .other_conditions
+                .push(miss),
+            PhysicalKind::IndexHashJoin => any
+                .downcast_mut::<PhysicalIndexHashJoin>()
+                .unwrap()
+                .index_join
+                .base_join
+                .other_conditions
+                .push(miss),
+            PhysicalKind::IndexMergeJoin => any
+                .downcast_mut::<PhysicalIndexMergeJoin>()
+                .unwrap()
+                .index_join
+                .base_join
+                .other_conditions
+                .push(miss),
             _ => return Ok(json!({"tp": tp, "skip": true})),
         }
         match p.resolve_indices(ctx) {
@@ -937,6 +990,22 @@ fn join_out(o: &mut serde_json::Map<String, Value>, b: &BasePhysicalJoin, schema
     o.insert("lNA".into(), col_idxs(&b.left_na_join_keys));
     o.insert("rNA".into(), col_idxs(&b.right_na_join_keys));
     o.insert("cols".into(), cols(schema));
+}
+
+/// Go's ppIndexJoinDump (the index join family, VSJ-05a).
+fn index_join_out(o: &mut serde_json::Map<String, Value>, x: &PhysicalIndexJoin) {
+    join_out(o, &x.base_join, x.schema());
+    o.insert("outerKeys".into(), col_idxs(&x.outer_join_keys));
+    o.insert("innerKeys".into(), col_idxs(&x.inner_join_keys));
+    o.insert("outerHashKeys".into(), col_idxs(&x.outer_hash_keys));
+    o.insert("innerHashKeys".into(), col_idxs(&x.inner_hash_keys));
+    let cf = x.compare_filters.as_ref().map_or(Value::Null, |cf| {
+        json!({
+            "args": idxs(&cf.op_arg),
+            "affected": cf.affected_col_schema.as_ref().map_or(Value::Null, cols),
+        })
+    });
+    o.insert("cmpFilters".into(), cf);
 }
 
 fn jcol(uid: i64) -> Arc<Column> {

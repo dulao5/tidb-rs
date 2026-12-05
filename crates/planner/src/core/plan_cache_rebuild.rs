@@ -11,14 +11,16 @@
 //!
 //! First stage (A3 spec §7): `PointGetPlan` and `PhysicalTableReader` → `PhysicalTableScan`;
 //! the other cacheable operators take Go's "rebuild the children" branch. `BatchPointGetPlan`
-//! came with VS-Join work item VSJ-06. The index joins, the index merge reader and the DML
+//! came with VS-Join work item VSJ-06. The index joins (VSJ-05a) rebuild their ranges and
+//! write them into their inner side (`updateRange`). The index readers, the index merge
+//! reader and the DML
 //! plans cannot be cached yet (`instance_cacheable` is false), so their branches are never
 //! reached.
 
 use std::sync::Arc;
 
 use tidb_base::Error;
-use tidb_base::blocked::{blocked, blocked_by};
+use tidb_base::blocked::blocked_by;
 use tidb_chunk::Row;
 use tidb_expression::constant::Constant;
 use tidb_expression::expression::{EvalState, ExprRef};
@@ -31,9 +33,11 @@ use tidb_types::datum::Datum;
 
 use crate::base::PhysicalPlan;
 use crate::core::find_best_task::group_ranges_by_cols;
+use crate::core::index_join_path::IndexJoinRanges;
 use crate::core::initialize::flatten_list_push_down_plan;
 use crate::core::physical_plans::{
-    PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader, PhysicalTableScan,
+    PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexMergeJoin, PhysicalIndexReader,
+    PhysicalIndexScan, PhysicalTableReader, PhysicalTableScan,
 };
 use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::planctx::PlanCtx;
@@ -188,6 +192,9 @@ pub fn rebuild_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(
                 x.index_plans_un_nature_orders = uno.unwrap_or_default();
                 x.index_plan = Some(new_chain);
             }
+        }
+        PhysicalKind::IndexHashJoin | PhysicalKind::IndexMergeJoin | PhysicalKind::IndexJoin => {
+            rebuild_index_join_range(ctx, p)?
         }
         PhysicalKind::PointGet => rebuild_point_get(ctx, p)?,
         PhysicalKind::BatchPointGet => rebuild_batch_point_get(ctx, p)?,
@@ -683,15 +690,179 @@ pub fn build_range_for_index_scan(
     Ok(Some((ranges, grouped_ranges)))
 }
 
-/// updateRange writes an index join's rebuilt ranges into its inner scan: index joins are not
-/// ported (D10.1), so a plan with them is not cacheable (`instance_cacheable` is false) and
-/// this is never reached.
-// glue: stub of updateRange, blocked-by:D10.1 (index joins are not ported: their plans are not cached)
-pub fn update_range() -> Result<(), Error> {
-    Err(blocked(
-        "D10.1",
-        "the range update of a cached index join (updateRange)",
-    ))
+/// updateRange writes an index join's rebuilt ranges into its inner side: the scan itself,
+/// or the scan at the bottom of a reader's chain (`TablePlans[0]` / `IndexPlans[0]`); any
+/// other operator is left as is. `p` is a slot (path copying, A3 spec §3.2).
+// go: updateRange L1 [M-PLAN]
+pub fn update_range(p: &mut PhysicalPlanRef, ranges: &[Range], range_info: &str) {
+    match p.kind() {
+        PhysicalKind::TableScan => {
+            let x = make_mut_plan(p)
+                .as_any_mut()
+                .downcast_mut::<PhysicalTableScan>()
+                .expect("PhysicalTableScan");
+            x.ranges = ranges.to_vec();
+            x.range_info = range_info.to_owned();
+        }
+        PhysicalKind::IndexScan => {
+            let x = make_mut_plan(p)
+                .as_any_mut()
+                .downcast_mut::<PhysicalIndexScan>()
+                .expect("PhysicalIndexScan");
+            x.ranges = ranges.to_vec();
+            x.range_info = range_info.to_owned();
+        }
+        PhysicalKind::TableReader => {
+            let x = p
+                .as_any()
+                .downcast_ref::<PhysicalTableReader>()
+                .expect("PhysicalTableReader");
+            let Some(chain) = &x.table_plan else {
+                return;
+            };
+            let mut new_chain = Arc::clone(chain);
+            update_chain_bottom(&mut new_chain, ranges, range_info);
+            let x = make_mut_plan(p)
+                .as_any_mut()
+                .downcast_mut::<PhysicalTableReader>()
+                .expect("PhysicalTableReader");
+            x.table_plans = flatten_list_push_down_plan(&new_chain);
+            x.table_plan = Some(new_chain);
+        }
+        PhysicalKind::IndexReader => {
+            let x = p
+                .as_any()
+                .downcast_ref::<PhysicalIndexReader>()
+                .expect("PhysicalIndexReader");
+            let Some(chain) = &x.index_plan else {
+                return;
+            };
+            let mut new_chain = Arc::clone(chain);
+            update_chain_bottom(&mut new_chain, ranges, range_info);
+            let x = make_mut_plan(p)
+                .as_any_mut()
+                .downcast_mut::<PhysicalIndexReader>()
+                .expect("PhysicalIndexReader");
+            x.index_plans = flatten_list_push_down_plan(&new_chain);
+            x.index_plan = Some(new_chain);
+        }
+        PhysicalKind::IndexLookUpReader => {
+            let x = p
+                .as_any()
+                .downcast_ref::<crate::core::physical_plans::PhysicalIndexLookUpReader>()
+                .expect("PhysicalIndexLookUpReader");
+            let Some(chain) = &x.index_plan else {
+                return;
+            };
+            let mut new_chain = Arc::clone(chain);
+            update_chain_bottom(&mut new_chain, ranges, range_info);
+            let x = make_mut_plan(p)
+                .as_any_mut()
+                .downcast_mut::<crate::core::physical_plans::PhysicalIndexLookUpReader>()
+                .expect("PhysicalIndexLookUpReader");
+            let (flat, uno) = crate::core::initialize::flatten_tree_push_down_plan(&new_chain);
+            x.index_plans = flat;
+            x.index_plans_un_nature_orders = uno.unwrap_or_default();
+            x.index_plan = Some(new_chain);
+        }
+        _ => {}
+    }
+}
+
+/// `updateRange(x.TablePlans[0], ...)` on the reader's chain: the leaf of the chain, reached
+/// through the chain's first children.
+// glue: N1 §3 item 9 (TablePlans[0] is the bottom of the chain)
+fn update_chain_bottom(p: &mut PhysicalPlanRef, ranges: &[Range], range_info: &str) {
+    if p.children().is_empty() {
+        update_range(p, ranges, range_info);
+        return;
+    }
+    let mut first = true;
+    map_children(p, |mut child| {
+        if first {
+            update_chain_bottom(&mut child, ranges, range_info);
+        }
+        first = false;
+        child
+    });
+}
+
+/// The embedded `PhysicalIndexJoin` of an index join of any of the three kinds (Go's
+/// `&x.PhysicalIndexJoin`), for writing.
+// glue: M-SELF (Go struct embedding of PhysicalIndexJoin)
+fn index_join_mut(p: &mut dyn PhysicalPlan) -> &mut PhysicalIndexJoin {
+    let any = p.as_any_mut();
+    if any.is::<PhysicalIndexJoin>() {
+        return any.downcast_mut::<PhysicalIndexJoin>().expect("checked");
+    }
+    if any.is::<PhysicalIndexHashJoin>() {
+        return &mut any
+            .downcast_mut::<PhysicalIndexHashJoin>()
+            .expect("checked")
+            .index_join;
+    }
+    &mut any
+        .downcast_mut::<PhysicalIndexMergeJoin>()
+        .expect("an index join")
+        .index_join
+}
+
+/// The embedded `PhysicalIndexJoin` of an index join of any of the three kinds.
+// glue: M-SELF (Go struct embedding of PhysicalIndexJoin)
+fn index_join_of(p: &dyn PhysicalPlan) -> &PhysicalIndexJoin {
+    let any = p.as_any();
+    if let Some(x) = any.downcast_ref::<PhysicalIndexJoin>() {
+        return x;
+    }
+    if let Some(x) = any.downcast_ref::<PhysicalIndexHashJoin>() {
+        return &x.index_join;
+    }
+    &any.downcast_ref::<PhysicalIndexMergeJoin>()
+        .expect("an index join")
+        .index_join
+}
+
+/// The index join arms of `rebuildRange`: the index hash / merge joins rebuild their embedded
+/// index join; the index join rebuilds its ranges (a mutable range is rebuilt for the current
+/// parameters and written into the inner side, `updateRange`), then its children. The
+/// `innerPlan` field follows the inner child (Go's pointer is the child itself).
+// go-part: rebuildRange (case *PhysicalIndexHashJoin, *PhysicalIndexMergeJoin, *PhysicalIndexJoin)
+fn rebuild_index_join_range(ctx: &mut PlanCtx<'_>, p: &mut PhysicalPlanRef) -> Result<(), Error> {
+    let ij = index_join_of(p.as_ref());
+    let mut ranges = ij.ranges.clone();
+    ranges.rebuild(ctx)?;
+    if let IndexJoinRanges::Mutable(mutable_range) = &ranges {
+        let range_info = mutable_range.range_info.clone();
+        let inner_idx = ij.inner_child_idx as usize;
+        let mut inner_plan = Arc::clone(&p.children()[inner_idx]);
+        update_range(&mut inner_plan, ranges.range(), &range_info);
+        let node = make_mut_plan(p);
+        node.children_mut()[inner_idx] = inner_plan;
+        index_join_mut(node).ranges = ranges;
+    }
+    let mut err = None;
+    map_children(p, |mut child| {
+        if err.is_none()
+            && let Err(e) = rebuild_range(ctx, &mut child)
+        {
+            err = Some(e);
+        }
+        child
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    let ij = index_join_of(p.as_ref());
+    let inner = &p.children()[ij.inner_child_idx as usize];
+    if !ij
+        .inner_plan
+        .as_ref()
+        .is_some_and(|ip| Arc::ptr_eq(ip, inner))
+    {
+        let inner = Arc::clone(inner);
+        index_join_mut(make_mut_plan(p)).inner_plan = Some(inner);
+    }
+    Ok(())
 }
 
 /// checkRebuiltRange checks whether the re-built range is safe.

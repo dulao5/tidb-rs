@@ -24,6 +24,7 @@ use tidb_base::Error;
 use tidb_base::blocked::blocked_by;
 use tidb_base::contextutil::{StaticWarnHandler, WarnHandler, new_static_warn_handler};
 use tidb_base::errors::RedactLogDisable;
+use tidb_base::gostd::strconv::format_float;
 use tidb_base::gostd::time::utc;
 use tidb_base::mysql::SQLMode;
 use tidb_expression::{Expr, ExprRef};
@@ -34,9 +35,10 @@ use tidb_parser::model::CIStr;
 use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::optimizer::{adjust_optimization_flags, do_optimize_plan};
 use tidb_planner::core::physical_plans::{
-    BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexReader, PhysicalIndexScan,
-    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    BasePhysicalJoin, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
+    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
+    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -51,6 +53,7 @@ use tidb_planner::core::rule::logical_rules::{
 use tidb_planner::core::rule::rule_prune_indexes::prune_indexes_by_where_and_order;
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_planner::logicalop::DataSource;
+use tidb_planner::util::optimizetrace::new_default_plan_cost_option;
 use tidb_planner::util::{AccessPath, ByItems};
 use tidb_planner::{LogicalKind, LogicalPlan, PhysicalKind, PhysicalPlan, PlanCtx, PlanId};
 use tidb_sessionctx::exprstatic as es;
@@ -86,13 +89,11 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
-    // Subqueries.
-    ("D09.6", 2),
-    // ExhaustPhysicalPlans of LogicalWindow (52) and of LogicalJoin (6): the joins of t2 / t3
-    // pass the logical rules (the join builder's part B) and stop at the index join
-    // candidates of the physical join enumeration (tryToGetIndexJoin, a boundary until
-    // VS-Join work item VSJ-05a).
-    ("D10.3", 58),
+    // Subqueries; 30 of them are the index join records of the semi / anti semi joins
+    // (EXISTS, IN, NOT EXISTS, NOT IN subqueries: 6 queries x 5 options).
+    ("D09.6", 32),
+    // ExhaustPhysicalPlans of LogicalWindow.
+    ("D10.3", 52),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths
     // (6 of them with `IN`, which build since the IN function class, D08.9, is ported).
     ("D10.7", 66),
@@ -510,6 +511,27 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
             join_out(ctx, &mut o, &x.base_join);
             o.insert("desc".into(), json!(x.desc));
         }
+        PhysicalKind::IndexJoin => {
+            let x = any.downcast_ref::<PhysicalIndexJoin>().unwrap();
+            index_join_out(ctx, &mut o, x, p);
+        }
+        PhysicalKind::IndexHashJoin => {
+            let x = any.downcast_ref::<PhysicalIndexHashJoin>().unwrap();
+            index_join_out(ctx, &mut o, &x.index_join, p);
+            o.insert("keepOuterOrder".into(), json!(x.keep_outer_order));
+        }
+        PhysicalKind::IndexMergeJoin => {
+            let x = any.downcast_ref::<PhysicalIndexMergeJoin>().unwrap();
+            index_join_out(ctx, &mut o, &x.index_join, p);
+            o.insert(
+                "keyOff2KeyOffOrderByIdx".into(),
+                json!(x.key_off2_key_off_order_by_idx),
+            );
+            o.insert("needOuterSort".into(), json!(x.need_outer_sort));
+            o.insert("desc".into(), json!(x.desc));
+            o.insert("nCmp".into(), json!(x.compare_funcs.len()));
+            o.insert("nOuterCmp".into(), json!(x.outer_compare_funcs.len()));
+        }
         _ => {
             o.insert("other".into(), json!(true));
         }
@@ -517,6 +539,42 @@ fn dump(ctx: &PlanCtx<'_>, p: &dyn PhysicalPlan) -> Value {
     let children: Vec<Value> = p.children().iter().map(|c| dump(ctx, &**c)).collect();
     o.insert("children".into(), Value::Array(children));
     Value::Object(o)
+}
+
+/// Go's fbIndexJoinDump: the fields of an index join (the index join family, VSJ-05a), with
+/// the join's root cost (the memoized cost of the physical optimization).
+fn index_join_out(
+    ctx: &PlanCtx<'_>,
+    o: &mut serde_json::Map<String, Value>,
+    x: &PhysicalIndexJoin,
+    p: &dyn PhysicalPlan,
+) {
+    join_out(ctx, o, &x.base_join);
+    o.insert("outerKeys".into(), cols_out(ctx, &x.outer_join_keys));
+    o.insert("innerKeys".into(), cols_out(ctx, &x.inner_join_keys));
+    o.insert(
+        "ranges".into(),
+        Value::Array(x.ranges.range().iter().map(|r| gs(&r.string())).collect()),
+    );
+    o.insert("keyOff2IdxOff".into(), json!(x.key_off2_idx_off));
+    o.insert("idxColLens".into(), json!(x.idx_col_lens));
+    o.insert(
+        "cmpFilters".into(),
+        x.compare_filters
+            .as_ref()
+            .map_or(Value::Null, |c| gs(c.string().as_bytes())),
+    );
+    o.insert("outerHashKeys".into(), cols_out(ctx, &x.outer_hash_keys));
+    o.insert("innerHashKeys".into(), cols_out(ctx, &x.inner_hash_keys));
+    let cost = match p.get_plan_cost_ver2(
+        ctx,
+        tidb_planner::property::RootTaskType,
+        &new_default_plan_cost_option(),
+    ) {
+        Ok(c) => json!(format_float(c.get_cost(), b'g', -1, 64)),
+        Err(e) => json!({"err": gs(e.to_string().as_bytes())}),
+    };
+    o.insert("cost".into(), cost);
 }
 
 /// Go's fbJoinDump: the fields of a physical join (VSJ-03).
@@ -595,6 +653,13 @@ fn with_built(
     let mut vars = SessionVars::new(Box::new(Acc));
     // Matches Go mock.NewContext() (pkg/util/mock/context.go:685: vars.EnablePaging = DefTiDBEnablePaging).
     vars.enable_paging = true;
+    // pkg/util/mock/context.go:687: vars.EnableChunkRPC = true (the row sizes of the cost model).
+    vars.enable_chunk_rpc = true;
+    // The tracker's rbSession(rbDefaultOpts) (govec/domains/rangerbuild.go): NULL as a point
+    // and the prefix index single scan (a filter on a prefix index column such as
+    // `isnull(c)` stays on the index side).
+    vars.regard_null_as_point = true;
+    vars.opt_prefix_index_single_scan = true;
     vars.current_db = "test".to_owned();
     vars.sql_mode = mode;
     vars.remove_orderby_in_subquery = !opts["keep_order"].as_bool().unwrap();
@@ -603,6 +668,10 @@ fn with_built(
     if opts["no_index_merge"].as_bool() == Some(true) {
         vars.set_enable_index_merge(false);
     }
+    // The index join records (Go's odOpts.InlMulti / IndexMergeJoin / NoHashJoin).
+    vars.enable_inl_join_inner_multi_pattern = opts["inl_multi"].as_bool() == Some(true);
+    vars.enable_index_merge_join = opts["index_merge_join"].as_bool() == Some(true);
+    vars.disable_hash_join = opts["no_hash_join"].as_bool() == Some(true);
     if let Some(policy) = opts["pushdown_policy"].as_str() {
         vars.index_look_up_push_down_policy = policy.to_owned();
         vars.set_system_var("transaction_isolation", "REPEATABLE-READ")

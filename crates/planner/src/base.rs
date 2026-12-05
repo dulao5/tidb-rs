@@ -108,6 +108,12 @@ pub enum PhysicalKind {
     HashJoin,
     /// `*PhysicalMergeJoin`.
     MergeJoin,
+    /// `*PhysicalIndexJoin`.
+    IndexJoin,
+    /// `*PhysicalIndexHashJoin`.
+    IndexHashJoin,
+    /// `*PhysicalIndexMergeJoin`.
+    IndexMergeJoin,
     /// `*Simple`.
     Simple,
     /// `*Explain`.
@@ -777,7 +783,10 @@ pub trait PhysicalPlan: Any + Send + Sync {
     }
     /// `SetProbeParents`.
     // glue: dispatch (Go BasePhysicalPlan.SetProbeParents)
-    fn set_probe_parents(&mut self, probe_parents: Vec<PhysicalPlanRef>) {
+    fn set_probe_parents(
+        &mut self,
+        probe_parents: Vec<crate::physicalop::base_physical_plan::ProbeParent>,
+    ) {
         self.base_physical_mut().set_probe_parents(probe_parents);
     }
     /// `GetEstRowCountForDisplay`.

@@ -100,12 +100,28 @@ pub struct BasePhysicalPlan {
 
     /// probeParents records the IndexJoins and Applys with this operator in their inner children.
     /// Please see comments in op.PhysicalPlan for details.
-    probe_parents: Vec<PhysicalPlanRef>,
+    probe_parents: Vec<ProbeParent>,
 
     /// Only for MPP. If TiFlashFineGrainedShuffleStreamCount > 0:
     /// 1. For ExchangeSender, means its output will be partitioned by hash key.
     /// 2. For ExchangeReceiver/Window/Sort, means its input is already partitioned.
     pub tiflash_fine_grained_shuffle_stream_count: u64,
+}
+
+/// One of Go's `probeParents`: an Apply or an index join that has the operator in its inner
+/// child. Go keeps the parent node; only its type and its outer child's plan id and
+/// statistics are read (`getEstimatedProbeCntFromProbeParents`,
+/// `getActualProbeCntFromProbeParents`), so those are kept, not an `Arc` of the parent,
+/// which would make a cycle through the parent's inner child (the optimizer spec D09.13,
+/// the probe parents decision).
+#[derive(Clone, Debug)]
+pub struct ProbeParent {
+    /// The parent's type.
+    pub kind: crate::base::PhysicalKind,
+    /// `pp.Children()[1-join.getInnerChildIdx()].ID()`.
+    pub outer_child_id: i32,
+    /// `pp.Children()[1-join.getInnerChildIdx()].StatsInfo()`.
+    pub outer_child_stats: Option<Arc<crate::property::StatsInfo>>,
 }
 
 impl Clone for BasePhysicalPlan {
@@ -414,13 +430,13 @@ impl BasePhysicalPlan {
 
     /// The probe parents (Go reads the unexported field `probeParents`).
     // glue: accessor of BasePhysicalPlan.probeParents
-    pub fn probe_parents(&self) -> &[PhysicalPlanRef] {
+    pub fn probe_parents(&self) -> &[ProbeParent] {
         &self.probe_parents
     }
 
     /// SetProbeParents implements base.PhysicalPlan.<17th> interface.
     // go: BasePhysicalPlan.SetProbeParents L1
-    pub fn set_probe_parents(&mut self, probe_parents: Vec<PhysicalPlanRef>) {
+    pub fn set_probe_parents(&mut self, probe_parents: Vec<ProbeParent>) {
         self.probe_parents = probe_parents;
     }
 
