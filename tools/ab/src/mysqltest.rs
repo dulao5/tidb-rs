@@ -614,19 +614,107 @@ const PRIVILEGE_TABLES: &[&str] = &[
     "MYSQL.DEFAULT_ROLES",
 ];
 
-/// For a direct write (`INSERT` / `REPLACE` / `UPDATE` / `DELETE`) to a privilege table: the
-/// string literals it holds, lower-cased, a superset of the accounts whose rows it may change
+/// The tables a write (`INSERT` / `REPLACE` / `UPDATE` / `DELETE`) names as its target, upper
+/// case, a bare name qualified with `db` (the connection's current database). `INSERT INTO t
+/// SELECT .. FROM mysql.user` writes `t` only. `UPDATE` and multi-table `DELETE` list every
+/// name of their table references (aliases and `ON` columns too: a superset is harmless here).
+/// Backquoted parts are unquoted (`` `mysql`.`user` ``). Empty for any other statement.
+fn write_targets(sql: &str, db: &str) -> Vec<String> {
+    // Depth-0 names: a Word (`mysql.user`) or Quoted parts joined by `.`.
+    let mut names: Vec<String> = Vec::new();
+    let mut joinable = false;
+    let mut after_dot = false;
+    for t in sql::tokens(sql).iter().filter(|t| t.depth == 0) {
+        let text = t.text(sql);
+        match t.kind {
+            TokenKind::Word | TokenKind::Quoted => {
+                let part = if t.kind == TokenKind::Quoted {
+                    unquote(text).to_ascii_uppercase()
+                } else {
+                    text.to_ascii_uppercase()
+                };
+                match names.last_mut() {
+                    Some(last) if after_dot => {
+                        last.push('.');
+                        last.push_str(&part);
+                    }
+                    _ => names.push(part),
+                }
+                joinable = true;
+                after_dot = false;
+            }
+            TokenKind::Punct if text == "." && joinable => after_dot = true,
+            _ => {
+                // A Word that is a keyword is a name too here; the callers stop at keywords.
+                joinable = false;
+                after_dot = false;
+                if !names.last().is_some_and(String::is_empty) {
+                    names.push(String::new());
+                }
+            }
+        }
+    }
+    let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+    let n = |i: usize| names.get(i).map_or("", String::as_str);
+    const MODIFIERS: &[&str] = &[
+        "LOW_PRIORITY",
+        "DELAYED",
+        "HIGH_PRIORITY",
+        "IGNORE",
+        "QUICK",
+    ];
+    let mut i = 1;
+    while MODIFIERS.contains(&n(i)) {
+        i += 1;
+    }
+    let until = |from: usize, stop: &[&str]| -> Vec<String> {
+        names[from.min(names.len())..]
+            .iter()
+            .take_while(|x| !stop.contains(&x.as_str()))
+            .cloned()
+            .collect()
+    };
+    let targets = match n(0) {
+        "INSERT" | "REPLACE" => {
+            if n(i) == "INTO" {
+                i += 1;
+            }
+            names.get(i).cloned().into_iter().collect()
+        }
+        "UPDATE" => until(i, &["SET"]),
+        "DELETE" if n(i) == "FROM" => {
+            // DELETE FROM t1, t2 USING ..: the targets are before USING.
+            until(
+                i + 1,
+                &["USING", "WHERE", "ORDER", "LIMIT", "PARTITION", "AS"],
+            )
+        }
+        "DELETE" => until(i, &["FROM"]),
+        _ => Vec::new(),
+    };
+    let db = db.to_ascii_uppercase();
+    targets
+        .into_iter()
+        .map(|t| {
+            if t.contains('.') {
+                t
+            } else {
+                format!("{db}.{t}")
+            }
+        })
+        .collect()
+}
+
+/// For a direct write (`INSERT` / `REPLACE` / `UPDATE` / `DELETE`) whose target is a privilege
+/// table ([`write_targets`]; `db` is the connection's current database): the string literals
+/// it holds, lower-cased, a superset of the accounts whose rows it may change
 /// (`WHERE User="testflush"`, `values ('%','r_1','%','u_1')`). None for any other statement.
 /// Go's own cache does not see such a write until a reload ([`reloads_privileges`]), while
 /// tidb-rs reloads its cache in the background and may load the rows after it (#749).
-pub fn privilege_dml_names(sql: &str) -> Option<std::collections::BTreeSet<String>> {
-    let w = words(sql);
-    if !w
-        .first()
-        .is_some_and(|x| matches!(x.text.as_str(), "INSERT" | "REPLACE" | "UPDATE" | "DELETE"))
-        || !w
-            .iter()
-            .any(|x| PRIVILEGE_TABLES.contains(&x.text.as_str()))
+pub fn privilege_dml_names(sql: &str, db: &str) -> Option<std::collections::BTreeSet<String>> {
+    if !write_targets(sql, db)
+        .iter()
+        .any(|t| PRIVILEGE_TABLES.contains(&t.as_str()))
     {
         return None;
     }
@@ -637,6 +725,23 @@ pub fn privilege_dml_names(sql: &str) -> Option<std::collections::BTreeSet<Strin
             .map(|t| unquote(t.text(sql)).to_lowercase())
             .collect(),
     )
+}
+
+/// The database a `USE db` switches to (lower case, unquoted).
+pub fn use_target(sql: &str) -> Option<String> {
+    let toks = sql::tokens(sql);
+    let mut it = toks
+        .iter()
+        .filter(|t| t.kind != TokenKind::Punct || t.text(sql) != ";");
+    let first = it.next()?;
+    if first.kind != TokenKind::Word || !first.text(sql).eq_ignore_ascii_case("USE") {
+        return None;
+    }
+    let db = it.next()?;
+    Some(match db.kind {
+        TokenKind::Quoted => unquote(db.text(sql)).to_lowercase(),
+        _ => db.text(sql).to_lowercase(),
+    })
 }
 
 /// Whether a statement makes Go reload its whole privilege cache from the tables:
@@ -1358,23 +1463,76 @@ mod tests {
     fn privilege_table_writes() {
         let names = privilege_dml_names(
             "UPDATE mysql.User SET Select_priv='Y' WHERE User=\"testflush\" and Host=\"localhost\"",
+            "test",
         )
         .unwrap();
         assert!(names.contains("testflush"));
         let names = privilege_dml_names(
             "insert into mysql.role_edges (FROM_HOST,FROM_USER,TO_HOST,TO_USER) values ('%','r_1','%','u_1')",
+            "test",
         )
         .unwrap();
         assert!(names.contains("u_1") && names.contains("r_1"));
-        assert_eq!(privilege_dml_names("update t set a = 'x'"), None);
+        assert_eq!(privilege_dml_names("update t set a = 'x'", "test"), None);
         assert_eq!(
-            privilege_dml_names("select * from mysql.user where user = 'a'"),
+            privilege_dml_names("select * from mysql.user where user = 'a'", "test"),
             None
         );
         assert_eq!(
-            privilege_dml_names("update mysql.tidb set variable_value = 'x'"),
+            privilege_dml_names("update mysql.tidb set variable_value = 'x'", "test"),
             None
         );
+        // Only the target counts: reading a privilege table is not a write to it.
+        assert_eq!(
+            privilege_dml_names(
+                "insert into t select user from mysql.user where user = 'a'",
+                "test"
+            ),
+            None
+        );
+        assert_eq!(
+            privilege_dml_names(
+                "delete from t where a in (select user from mysql.db)",
+                "mysql"
+            ),
+            None
+        );
+        // A table named `user` outside mysql is not one.
+        assert_eq!(privilege_dml_names("update user set a = 'x'", "test"), None);
+        // After USE mysql, the bare names are; backquoted names too.
+        for (q, db) in [
+            (
+                "update user set Select_priv = 'Y' where user = 'u1'",
+                "mysql",
+            ),
+            (
+                "UPDATE `mysql`.`user` SET Select_priv = 'Y' WHERE user = 'u1'",
+                "test",
+            ),
+            ("insert ignore into `db` values ('%', 'd', 'u1')", "mysql"),
+            ("delete from mysql.tables_priv where user = 'u1'", "test"),
+            (
+                "delete low_priority quick from mysql.global_priv where user = 'u1'",
+                "test",
+            ),
+            (
+                "delete mysql.user from mysql.user join t on t.a = 1 where user = 'u1'",
+                "test",
+            ),
+            ("update t join mysql.db on t.a = 1 set t.b = 'u1'", "test"),
+            (
+                "replace into mysql.default_roles values ('%', 'u1', '%', 'r')",
+                "test",
+            ),
+        ] {
+            assert!(
+                privilege_dml_names(q, db).is_some_and(|n| n.contains("u1")),
+                "{q}"
+            );
+        }
+        assert_eq!(use_target("use mysql"), Some("mysql".into()));
+        assert_eq!(use_target("USE `MySQL`;"), Some("mysql".into()));
+        assert_eq!(use_target("select 1"), None);
         for q in [
             "flush privileges",
             "FLUSH NO_WRITE_TO_BINLOG PRIVILEGES",
