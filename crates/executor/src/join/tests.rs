@@ -1205,6 +1205,122 @@ async fn shell_close_then_drop_runs_the_final_detach() {
     }
 }
 
+/// Starts the join's tasks: polls its first `Next` until it first waits (or returns), then
+/// drops that call. The tasks run on; the executor is free again.
+async fn start_tasks(ctx: &ExecCtx, e: &mut HashJoinV1Exec) {
+    let mut chk = exec::new_first_chunk(e);
+    let _ = poll_until_suspension(Box::pin(e.next(ctx, &mut chk)), 1).await;
+}
+
+/// Waits until `value()` equals `expected`, polling it; panics with `what` and the last
+/// value otherwise.
+async fn wait_until(what: &str, mut value: impl FnMut() -> usize, expected: usize) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let got = value();
+        if got == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: {got}, expected {expected}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// Every task holds a share of the guard of the final zero-and-detach while it lives (and,
+/// once it has ended, in its value until an owner takes it back); the build task and the
+/// waiter, which spawn tasks of their own, hold one more for those. With every task parked
+/// (the build side fetcher blocks in the build child's first `Next`, so nothing can end),
+/// the shares are counted exactly: a task kind that did not take its share is caught.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_every_task_holds_a_share_of_the_final_detach() {
+    const WORKERS: usize = 4;
+    let sctx = session_with_disk_tracker();
+    let ctx = exec_ctx(&sctx);
+    let gate = Arc::new(Gate::default());
+    let case = big_case(JoinType::InnerJoin, WORKERS);
+    let build_child = case.build_side_child;
+    let b = build_exec_gated(
+        &sctx,
+        case,
+        None,
+        None,
+        Some((build_child, 1, Arc::clone(&gate))),
+    );
+    let mut e = b.e;
+    let gone = e.last_owner_gone();
+    e.open(&ctx).await.unwrap();
+    let (mem, disk) = join_trackers(&e);
+    assert_eq!(e.final_detach_shares_for_test(), 1, "shares before `Next`");
+    let _open_gate = OpenOnDrop(Arc::clone(&gate));
+    start_tasks(&ctx, &mut e).await;
+    gate.wait_entered().await;
+    let executor = 1;
+    let build = 2; // the build task, and its share for the build side fetcher
+    let build_side_fetcher = 1;
+    let probe_side_fetcher = 1;
+    let probe_workers = WORKERS;
+    let waiter = 2; // the waiter, and its share for the scans of the unmatched rows
+    assert_eq!(
+        e.final_detach_shares_for_test(),
+        executor + build + build_side_fetcher + probe_side_fetcher + probe_workers + waiter,
+        "a task kind does not hold its share"
+    );
+    gate.open();
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert_zeroed_and_detached(&sctx, &mem, &disk);
+}
+
+/// The scans of the unmatched build rows (`UseOuterToBuild`) hold a share each. The probe
+/// side is empty, so every build row is unmatched and each scan has more rows than its one
+/// join chunk holds: the scans park, waiting for their chunk to come back from `Next`, which
+/// the test no longer calls. The probe workers have been taken back by the waiter, and the
+/// build task and the probe side fetcher have ended (their values, not taken back before
+/// `Close`, keep one share each).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_every_unmatched_rows_scan_holds_a_share_of_the_final_detach() {
+    const WORKERS: usize = 3;
+    let sctx = session_with_disk_tracker();
+    let ctx = exec_ctx(&sctx);
+    let build: Vec<(Option<i64>, i64)> = (0..12_000).map(|i| (Some(i), i)).collect();
+    let mut case = Case::new(JoinType::LeftOuterJoin, 0);
+    case.left = build.chunks(1000).flat_map(|c| chunks(&[c])).collect();
+    case.right = Vec::new();
+    case.use_outer_to_build = true;
+    case.concurrency = WORKERS;
+    let b = build_exec(&sctx, case, None, None);
+    let mut e = b.e;
+    let gone = e.last_owner_gone();
+    e.open(&ctx).await.unwrap();
+    let (mem, disk) = join_trackers(&e);
+    start_tasks(&ctx, &mut e).await;
+    // The build, its fetcher, the probe side fetcher, the probe workers, the waiter and the
+    // scans have all been started.
+    wait_until(
+        "tasks started",
+        || e.pending_tasks_for_test(),
+        4 + 2 * WORKERS,
+    )
+    .await;
+    let executor = 1;
+    let build = 1;
+    let probe_side_fetcher = 1;
+    let waiter = 2; // the waiter, and its share for the scans
+    let scans = WORKERS;
+    wait_until(
+        "shares with the scans parked (a scan does not hold its share)",
+        || e.final_detach_shares_for_test(),
+        executor + build + probe_side_fetcher + waiter + scans,
+    )
+    .await;
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert_zeroed_and_detached(&sctx, &mem, &disk);
+}
+
 /// Over the statement's quota the build fails with the quota action's error (8175): no
 /// spill action is registered (ruling R51, plan §9.1 decision 2).
 #[tokio::test]

@@ -1274,6 +1274,13 @@ impl HashJoinV1Exec {
         self.disk_tracker.as_ref()
     }
 
+    /// The shares of the guard of the final zero-and-detach (0 before the first `Open`): the
+    /// executor's, and one for each task that holds it.
+    // glue: test accessor
+    pub(crate) fn final_detach_shares_for_test(&self) -> usize {
+        self.final_detach.as_ref().map_or(0, Arc::strong_count)
+    }
+
     /// A receiver that completes once the final zero-and-detach of the guard the next `Open`
     /// makes has run and its last owner (the executor, or the last task once its future has
     /// been dropped) is gone. Call it before the first `Open`.

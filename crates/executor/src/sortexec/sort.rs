@@ -1070,6 +1070,13 @@ impl SortExec {
         (tasks, syncer, iters)
     }
 
+    /// The shares of the guard of the final zero-and-detach (0 before `Open` and after
+    /// `Close`): the executor's, and one for each task that holds it.
+    // glue: test accessor
+    pub(crate) fn final_detach_shares_for_test(&self) -> usize {
+        self.final_detach.as_ref().map_or(0, Arc::strong_count)
+    }
+
     /// A receiver that completes once the final zero-and-detach of the next guard (made by
     /// `Open`, or by the drop) has run and its last owner (the executor, or the last task of
     /// the parallel sort once its future has been dropped) is gone.

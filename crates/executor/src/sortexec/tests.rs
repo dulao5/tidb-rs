@@ -1184,6 +1184,61 @@ async fn parallel_sort_close_runs_the_final_detach() {
     }
 }
 
+/// Every task of the parallel sort (each worker, the fetcher and the result generator) holds a
+/// share of the guard of the final zero-and-detach from its spawn until `Close` takes its
+/// value back (a task that has ended keeps its share in its value): after the first `Next`
+/// and after the last, the shares are counted exactly, so a task kind that did not take its
+/// share is caught.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sort_every_task_holds_a_share_of_the_final_detach() {
+    const WORKERS: usize = 4;
+    let mut vars = vars(32);
+    vars.executor_concurrency = WORKERS as i64;
+    let child = data_source(&vars, gen_data(5000, false));
+    let mut exe = build_sort_exec(&vars, child.exec, by_items(&[(col(0), false)]));
+    let (ctx, stmt_tracker) = exec_ctx();
+    exe.open(&ctx).await.unwrap();
+    let sort = sort_tracker(&exe);
+    assert_eq!(
+        exe.final_detach_shares_for_test(),
+        1,
+        "shares before `Next`"
+    );
+    let executor = 1;
+    let fetcher = 1;
+    let generator = 1;
+    let mut chk = new_first_chunk(&exe);
+    exe.next(&ctx, &mut chk).await.unwrap();
+    assert!(chk.num_rows() > 0);
+    assert_eq!(
+        exe.parallel_state_for_test().0,
+        WORKERS + fetcher + generator
+    );
+    assert_eq!(
+        exe.final_detach_shares_for_test(),
+        executor + WORKERS + fetcher + generator,
+        "after the first `Next`: a task kind does not hold its share"
+    );
+    loop {
+        exe.next(&ctx, &mut chk).await.unwrap();
+        if chk.num_rows() == 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        exe.final_detach_shares_for_test(),
+        executor + WORKERS + fetcher + generator,
+        "after the last `Next`: a task kind does not hold its share"
+    );
+    exe.close().await.unwrap();
+    assert_eq!(
+        exe.final_detach_shares_for_test(),
+        0,
+        "shares after `Close`"
+    );
+    assert_zeroed_and_detached(&stmt_tracker, &sort);
+}
+
 /// Outside a tokio runtime and without a pool the tasks cannot start: `Next` returns an
 /// error and `Close` still closes the child.
 #[test]
