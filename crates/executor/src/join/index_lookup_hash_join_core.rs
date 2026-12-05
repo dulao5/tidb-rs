@@ -160,7 +160,9 @@ pub struct IndexHashJoinInnerCore {
 }
 
 /// Empties a row buffer for reuse beyond its rows' lifetime: the rows are dropped and
-/// the in-place collect keeps the allocation (same layout).
+/// the in-place collect keeps the allocation (same layout). Keeping the allocation is a
+/// compiler optimization, not a guarantee: if it stops applying, this stays correct and
+/// only allocates again.
 // glue: buffer reuse (Go reallocates the matched rows slice per inner row)
 fn recycle_rows(mut rows: Vec<Row<'_>>) -> Vec<Row<'static>> {
     rows.clear();
