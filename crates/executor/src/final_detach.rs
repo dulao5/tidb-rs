@@ -2,7 +2,8 @@
 //!
 //! The final zero-and-detach of an executor's trackers, run by the last of the executor and
 //! its tasks to go. An executor that runs tasks (the parallel projection, the hash join, the
-//! parallel sort) and is dropped without `Close` (a cancelled statement future) aborts its
+//! parallel sort, the index lookup join and the index hash join) and is dropped without
+//! `Close` (a cancelled statement future) aborts its
 //! tasks, but `JoinHandle::abort` does not wait: a task in the middle of a poll on another
 //! thread runs on until its next `.await`, and an aborted task's future is dropped later on
 //! the runtime. Either can still record in the executor's trackers. Detaching a tracker at
@@ -89,6 +90,15 @@ impl FinalDetach {
         }
         self.done.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Lets the guard go without zeroing or detaching the trackers: for an executor whose
+    /// `Close` drops its tracker and leaves it attached to the statement's, as Go's does
+    /// (the index lookup join's `e.memTracker = nil`). Only once the executor has joined its
+    /// tasks, so that no task can still record.
+    // glue: an executor's Close that leaves its tracker attached (A1)
+    pub(crate) fn leave_attached(&self) {
+        self.done.store(true, Ordering::SeqCst);
     }
 }
 

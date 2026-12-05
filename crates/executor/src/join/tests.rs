@@ -948,7 +948,7 @@ fn assert_zeroed_and_detached(sctx: &MockSession, mem: &Arc<Tracker>, disk: &Arc
 
 /// Polls `fut` until either it completes (`Some(out)`) or it has suspended `max_polls` times,
 /// dropping it in place at that exact `.await` boundary.
-async fn poll_until_suspension<F: std::future::Future + Unpin>(
+pub(super) async fn poll_until_suspension<F: std::future::Future + Unpin>(
     mut fut: F,
     max_polls: usize,
 ) -> Option<F::Output> {
