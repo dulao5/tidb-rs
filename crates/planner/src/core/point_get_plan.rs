@@ -1292,10 +1292,7 @@ type BatchOperand = (Datum, Option<Arc<Constant>>);
 /// (an expression of another kind, or building / evaluating the marker failed); a boundary
 /// error is returned as it is.
 // go-part: newBatchPointGetPlan (the switch on a *driver.ValueExpr / *driver.ParamMarkerExpr item)
-fn batch_point_get_operand(
-    ctx: &PlanCtx<'_>,
-    e: &Expr,
-) -> Result<Option<BatchOperand>, Error> {
+fn batch_point_get_operand(ctx: &PlanCtx<'_>, e: &Expr) -> Result<Option<BatchOperand>, Error> {
     match e {
         Expr::Value(x) => Ok(Some((value_expr_datum(x), None))),
         Expr::ParamMarker(x) => {
