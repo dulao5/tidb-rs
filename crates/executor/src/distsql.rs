@@ -4751,7 +4751,7 @@ mod tests {
             let krs = req
                 .key_ranges
                 .as_ref()
-                .map(|k| k.append_self_to(Vec::new()))
+                .map(|k| k.clone().append_self_to(Vec::new()))
                 .unwrap_or_default();
             Box::pin(async move {
                 let mut rows = Vec::new();
@@ -4968,7 +4968,7 @@ mod tests {
             *cr.lock() = req
                 .key_ranges
                 .as_ref()
-                .map(|kr| kr.ranges().iter().flatten().cloned().collect())
+                .map(|kr| kr.ranges().iter().flat_map(|r| r.iter()).cloned().collect())
                 .unwrap_or_default();
             *cf.lock() = Some((req.keep_order, req.desc));
             let c = Arc::clone(&tc);

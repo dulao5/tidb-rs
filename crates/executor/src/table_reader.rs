@@ -206,7 +206,10 @@ pub struct TableReaderExecutor {
     pub group_by_col_idxs: Vec<isize>,
 
     /// kv_ranges are only used for union scan.
-    pub kv_ranges: Vec<KeyRange>,
+    ///
+    /// Go's `[]kv.KeyRange` shares its keys with the requests it was appended from; the port
+    /// keeps the requests' shared partitions in order, so appending copies no key.
+    pub kv_ranges: Vec<Arc<Vec<KeyRange>>>,
     pub dag_pb: tipb::DagRequest,
     pub start_ts: u64,
     pub txn_scope: String,
@@ -258,14 +261,16 @@ impl TableReaderExecutor {
         self.dummy = true;
     }
 
-    // go: TableReaderExecutor.memUsage L2 (A1 memory estimate using Rust struct size and key_range_slice_mem_usage)
+    // go: TableReaderExecutor.memUsage L2 (A1 memory estimate using Rust struct size and key_range_slice_mem_usage, summed over the shared kv range partitions)
     pub fn mem_usage(&self) -> i64 {
         let mut res = size_of::<Self>() as i64;
         res += (size_of::<Range>() * self.ranges.capacity()) as i64;
         for v in &self.ranges {
             res += v.mem_usage();
         }
-        res += key_range_slice_mem_usage(&self.kv_ranges);
+        for part in &self.kv_ranges {
+            res += key_range_slice_mem_usage(part);
+        }
         res += i64::from(self.dag_pb.compute_size());
         res
     }
@@ -356,15 +361,13 @@ impl TableReaderExecutor {
             for ranges in &first_part_grouped_ranges {
                 let kv_req = self.build_kv_req(&kv_ctx, ranges)?;
                 if let Some(krs) = &kv_req.key_ranges {
-                    let existing = std::mem::take(&mut self.kv_ranges);
-                    self.kv_ranges = krs.append_self_to(existing);
+                    self.kv_ranges.extend(krs.ranges().iter().cloned());
                 }
             }
             for ranges in &second_part_grouped_ranges {
                 let kv_req = self.build_kv_req(&kv_ctx, ranges)?;
                 if let Some(krs) = &kv_req.key_ranges {
-                    let existing = std::mem::take(&mut self.kv_ranges);
-                    self.kv_ranges = krs.append_self_to(existing);
+                    self.kv_ranges.extend(krs.ranges().iter().cloned());
                 }
             }
             return Ok(());
@@ -485,7 +488,9 @@ impl TableReaderExecutor {
             let kv_req = self.build_kv_req(ctx, &[])?;
             kv_reqs.push(kv_req);
         }
-        self.kv_ranges = Self::sort_and_get_kv_ranges_from_reqs(&mut kv_reqs);
+        self.kv_ranges = vec![Arc::new(Self::sort_and_get_kv_ranges_from_reqs(
+            &mut kv_reqs,
+        ))];
         let ret_types: Vec<Arc<FieldType>> = self.base.meta.ret_field_types().to_vec();
         let cop_plan_ids = get_physical_plan_ids(&self.plans);
         let root_plan_id = self.base.meta.id();
@@ -562,7 +567,7 @@ impl TableReaderExecutor {
                     CmpOrdering::Equal => 0,
                     CmpOrdering::Greater => 1,
                 });
-                kv_ranges = krs.append_self_to(kv_ranges);
+                kv_ranges = krs.clone().append_self_to(kv_ranges);
             }
         }
         kv_ranges.sort_by(|i, j| i.start_key.0.cmp(&j.start_key.0));

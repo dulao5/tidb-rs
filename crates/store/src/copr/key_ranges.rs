@@ -18,7 +18,7 @@ use super::tikv::sort_search;
 /// The middle part of a [`KeyRanges`]: Go's `[]kv.KeyRange` window into a shared array.
 #[derive(Clone, Debug, Default)]
 struct Mid {
-    buf: Arc<[KeyRange]>,
+    buf: Arc<Vec<KeyRange>>,
     off: usize,
     len: usize,
 }
@@ -53,11 +53,18 @@ pub struct KeyRanges {
 /// NewKeyRanges constructs a KeyRanges instance.
 // go: NewKeyRanges L1
 pub fn new_key_ranges(ranges: Vec<KeyRange>) -> KeyRanges {
+    new_key_ranges_shared(Arc::new(ranges))
+}
+
+/// [`new_key_ranges`] over a partition of a `kv.KeyRanges` (Go passes the partition's
+/// slice, sharing its backing array; the port shares the partition's `Arc`).
+// glue: NewKeyRanges over a shared slice (Go slices share their backing array)
+pub fn new_key_ranges_shared(ranges: Arc<Vec<KeyRange>>) -> KeyRanges {
     let len = ranges.len();
     KeyRanges {
         first: None,
         mid: Mid {
-            buf: ranges.into(),
+            buf: ranges,
             off: 0,
             len,
         },
@@ -120,6 +127,17 @@ impl KeyRanges {
     // glue: test accessor of the unexported fields first / mid / last
     pub fn shape(&self) -> (bool, usize, bool) {
         (self.first.is_some(), self.mid.len, self.last.is_some())
+    }
+
+    /// The ranges as one slice when there is no extra range at the head or the tail (no
+    /// copy is needed to see them as Go's `[]kv.KeyRange`).
+    // glue: the middle part as a slice when first and last are absent
+    pub fn as_contiguous(&self) -> Option<&[KeyRange]> {
+        if self.first.is_none() && self.last.is_none() {
+            Some(self.mid.as_slice())
+        } else {
+            None
+        }
     }
 
     /// RefAt returns the reference at the ith position without copy.

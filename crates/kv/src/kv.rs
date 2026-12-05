@@ -378,9 +378,15 @@ pub const ReqSubTypeAnalyzeCol: i64 = 10005;
 /// Go's `rowCountHints` is a nil-able slice of nil-able slices: only its length is read,
 /// and a partition's hints may be nil (passed as nil to `ForEachPartitionWithErr`'s
 /// callback), so the port keeps `Vec<Option<Vec<isize>>>`.
+///
+/// Go's partitions are slices that share their backing arrays with every copy of the
+/// `KeyRanges` (a `kv.Request` copy, the coprocessor's tasks); the port shares each
+/// partition through an `Arc`, so cloning a request does not copy its keys, and the
+/// coprocessor splits a partition by region without copying it either. The only writer,
+/// `SortByFunc`, copies a partition that is still shared (copy on write).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeyRanges {
-    ranges: Vec<Vec<KeyRange>>,
+    ranges: Vec<Arc<Vec<KeyRange>>>,
     row_count_hints: Vec<Option<Vec<isize>>>,
     is_partitioned: bool,
 }
@@ -405,7 +411,7 @@ pub fn new_partitioned_key_ranges_with_hints(
     hints: Vec<Option<Vec<isize>>>,
 ) -> KeyRanges {
     KeyRanges {
-        ranges,
+        ranges: ranges.into_iter().map(Arc::new).collect(),
         row_count_hints: hints,
         is_partitioned: true,
     }
@@ -419,7 +425,7 @@ pub fn new_non_paritioned_key_ranges_with_hint(
     hints: Option<Vec<isize>>,
 ) -> KeyRanges {
     let mut rr = KeyRanges {
-        ranges: vec![ranges],
+        ranges: vec![Arc::new(ranges)],
         row_count_hints: Vec::new(),
         is_partitioned: false,
     };
@@ -475,10 +481,23 @@ impl KeyRanges {
     }
 
     /// AppendSelfTo appends itself to another slice.
-    // go: KeyRanges.AppendSelfTo L1
-    pub fn append_self_to(&self, mut ranges: Vec<KeyRange>) -> Vec<KeyRange> {
-        for r in &self.ranges {
-            ranges.extend_from_slice(r);
+    ///
+    /// Go appends the `KeyRange` headers, sharing the keys. The port consumes `self`: a
+    /// partition no other `KeyRanges` shares is moved, a shared one is copied (a caller that
+    /// keeps its `KeyRanges` passes a clone, which shares every partition).
+    // go: KeyRanges.AppendSelfTo L2 (consumes self: unshared partitions are moved, not copied)
+    pub fn append_self_to(self, mut ranges: Vec<KeyRange>) -> Vec<KeyRange> {
+        for r in self.ranges {
+            match Arc::try_unwrap(r) {
+                Ok(owned) => {
+                    if ranges.is_empty() {
+                        ranges = owned;
+                    } else {
+                        ranges.extend(owned);
+                    }
+                }
+                Err(shared) => ranges.extend_from_slice(&shared),
+            }
         }
         ranges
     }
@@ -497,7 +516,10 @@ impl KeyRanges {
         }
         for i in 0..self.ranges.len() {
             if !is_sorted_func(&self.ranges[i], &mut sort_func) {
-                sort_func_impl(&mut self.ranges[i], &mut sort_func);
+                sort_func_impl(
+                    Arc::make_mut(&mut self.ranges[i]).as_mut_slice(),
+                    &mut sort_func,
+                );
             }
         }
     }
@@ -546,10 +568,17 @@ impl KeyRanges {
     }
 
     /// The ranges of every partition (Go: the unexported field, read by tests in package
-    /// kv).
+    /// kv and by the coprocessor's task building, which shares a partition's slice).
     // glue: field access
-    pub fn ranges(&self) -> &[Vec<KeyRange>] {
+    pub fn ranges(&self) -> &[Arc<Vec<KeyRange>>] {
         &self.ranges
+    }
+
+    /// The row count hints of partition `i` (Go: `rowCountHints[i]` when present, as
+    /// `ForEachPartitionWithErr` reads it).
+    // glue: field access (ForEachPartitionWithErr's hint lookup)
+    pub fn row_count_hints_at(&self, i: usize) -> Option<&[isize]> {
+        self.row_count_hints.get(i).and_then(|h| h.as_deref())
     }
 
     /// Whether the ranges are partitioned (Go: the unexported field).
@@ -562,10 +591,10 @@ impl KeyRanges {
 /// The outer `slices.SortFunc` of `SortByFunc`, comparing partitions by their first range.
 // glue: closure of KeyRanges.SortByFunc (the outer comparator)
 fn sort_func_outer(
-    ranges: &mut [Vec<KeyRange>],
+    ranges: &mut [Arc<Vec<KeyRange>>],
     sort_func: &mut impl FnMut(&KeyRange, &KeyRange) -> isize,
 ) {
-    sort_func_impl(ranges, |i: &Vec<KeyRange>, j: &Vec<KeyRange>| {
+    sort_func_impl(ranges, |i: &Arc<Vec<KeyRange>>, j: &Arc<Vec<KeyRange>>| {
         if i.is_empty() {
             return -1;
         }

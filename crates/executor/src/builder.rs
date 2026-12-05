@@ -2060,7 +2060,7 @@ impl Clone for DataReaderBuilder {
 impl DataReaderBuilder {
     /// buildTableReaderBase constructs the table-side KV request (without attaching a memory
     /// tracker, matching Go `builder.go:4911` and spec §10.6) and opens the `TableResultHandler`.
-    // go: dataReaderBuilder.buildTableReaderBase L1 [M-GOCTX]
+    // go: dataReaderBuilder.buildTableReaderBase L2 (AppendSelfTo keeps the request's shared kv range partitions, copying no key; M-GOCTX)
     pub async fn build_table_reader_base(
         &self,
         kv_ctx: &tidb_kv::Context,
@@ -2092,8 +2092,7 @@ impl DataReaderBuilder {
             .build()?;
 
         if let Some(krs) = &kv_req.key_ranges {
-            let existing = std::mem::take(&mut e.kv_ranges);
-            e.kv_ranges = krs.append_self_to(existing);
+            e.kv_ranges.extend(krs.ranges().iter().cloned());
         }
         let result = self
             .select_result_hook
