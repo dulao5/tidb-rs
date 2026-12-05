@@ -532,9 +532,15 @@ impl TikvStore {
         enable_gc: bool,
     ) -> Result<TikvStore, Error> {
         let copr = ClientRustStore::with_safe_point(client.clone(), safe_point.clone())?;
+        // Go `copr.NewStore(s, &config.GetGlobalConfig().TiKVClient.CoprCache)`.
+        let copr_cache_config = tidb_base::config::get_global_config()
+            .tikv_client
+            .copr_cache
+            .clone();
+        let copr_store = new_copr_store(Arc::new(copr), Some(&copr_cache_config), pool, 0)?;
         Ok(TikvStore {
             kv_store: KVStore::new_with_safe_point(client, safe_point),
-            copr_store: Arc::new(new_copr_store(Arc::new(copr), pool, 0)),
+            copr_store: Arc::new(copr_store),
             codec: Codec {
                 api_version: kvrpcpb::ApiVersion::V1,
             },

@@ -2,7 +2,7 @@
 //! TiKV store: what Go's `copr_test` package checks with mockstore (keep order, region
 //! errors rebuilding the tasks, locks, paging, other errors, the lite worker).
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -311,7 +311,7 @@ async fn run_with(
     req: Request,
     option: &ClientSendOption,
 ) -> Result<Vec<String>, Error> {
-    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, 0));
+    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, None, 0).unwrap());
     let client = store.get_client();
     let mut it = client
         .build_cop_iterator(req, Variables::default(), option)
@@ -501,7 +501,7 @@ async fn dropping_the_iterator_stops_the_workers() {
         }
         echo(m, req, region)
     }));
-    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, 0));
+    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, None, 0).unwrap());
     let client = store.get_client();
     let mut it = client
         .build_cop_iterator(
@@ -549,7 +549,7 @@ async fn kill_signal_stops_the_workers() {
         }
         echo(m, req, region)
     }));
-    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, 0));
+    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, None, 0).unwrap());
     let client = store.get_client();
     let killed = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let vars = Variables {
@@ -623,7 +623,7 @@ async fn distsql_select_eager_concurrency_tagger_and_post_close_stats() {
             }
         },
     ));
-    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, 0));
+    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, None, 0).unwrap());
     let client: Arc<dyn tidb_kv::kv::Client> = Arc::new(store.get_client());
     let coll = Arc::new(RuntimeStatsColl::default());
     let mut dctx = DistSQLContext {
@@ -696,7 +696,7 @@ async fn copr_request_rate_limit_caps_inflight_and_releases_tokens() {
     let mock = Arc::new(mock);
 
     let rl = Arc::new(RateLimit::new(1));
-    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, 0));
+    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, None, 0).unwrap());
     let client = store.get_client();
 
     let mut req = request(&[b"a", b"z"]);
@@ -737,7 +737,7 @@ async fn copr_request_rate_limit_caps_inflight_and_releases_tokens() {
         other_error: "boom".into(),
         ..Default::default()
     }));
-    let err_store = Arc::new(new_store(Arc::new(Shared(err_mock)), None, 0));
+    let err_store = Arc::new(new_store(Arc::new(Shared(err_mock)), None, None, 0).unwrap());
     let mut err_req = request(&[b"a", b"z"]);
     err_req.concurrency = 2;
     err_req.copr_request_rate_limit = Some(Arc::clone(&rl));
@@ -768,7 +768,7 @@ async fn cop_iterator_cancels_immediately_on_kill_cancel() {
     let killer2 = Arc::clone(&killer);
     killer.set_on_kill(Some(Box::new(move || kc_hook.notify())));
 
-    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, 0));
+    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, None, 0).unwrap());
     let vars = Variables {
         killed: Some(killer.signal_handle()),
         kill_cancel: Some(kc.clone()),
@@ -806,7 +806,8 @@ async fn cop_iterator_forwards_replica_read_and_rejects_learner_with_1235() {
 
     let run = |req: Request| async move {
         let mock = Arc::new(MockStore::new(&[], echo));
-        let store = Arc::new(new_store(Arc::new(Shared(Arc::clone(&mock))), None, 0));
+        let store =
+            Arc::new(new_store(Arc::new(Shared(Arc::clone(&mock))), None, None, 0).unwrap());
         let mut it = store
             .get_client()
             .build_cop_iterator(req, Variables::default(), &ClientSendOption::default())
@@ -882,4 +883,369 @@ async fn cop_iterator_forwards_replica_read_and_rejects_learner_with_1235() {
     assert_eq!(err.code(), tidb_base::errno::ErrNotSupportedYet as isize);
     assert!(err.to_string().contains("learner"), "{err}");
     assert!(sent.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The coprocessor cache (D07.4, exception A3): Go's admission, version check and hit
+// handling (`buildCacheKey`, `handleCopCache`) against a mock TiKV that implements TiKV's
+// side of the protocol.
+
+/// What the mock TiKV saw in one request: `is_cache_enabled`, `cache_if_match_version`.
+type SeenCache = Arc<Mutex<Vec<(bool, u64)>>>;
+
+/// A mock TiKV with a coprocessor cache: the data version of every region is `version`;
+/// a request whose `cache_if_match_version` equals it gets `is_cache_hit` and no data,
+/// any other request is computed (`describe`) and marked cacheable with that version,
+/// taking `process_ms` milliseconds of processing time.
+fn caching_tikv(
+    version: Arc<AtomicU64>,
+    process_ms: u64,
+    seen: SeenCache,
+    computed: Arc<AtomicUsize>,
+) -> impl Fn(&MockStore, &coprocessor::Request, RegionVerID) -> coprocessor::Response + Send + Sync
+{
+    move |_m, req, region| {
+        seen.lock()
+            .unwrap()
+            .push((req.is_cache_enabled, req.cache_if_match_version));
+        let v = version.load(Ordering::SeqCst);
+        let exec_details_v2 = Some(kvrpcpb::ExecDetailsV2 {
+            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                process_wall_time_ns: process_ms * 1_000_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        if req.is_cache_enabled && req.cache_if_match_version == v {
+            return coprocessor::Response {
+                is_cache_hit: true,
+                exec_details_v2,
+                ..Default::default()
+            };
+        }
+        computed.fetch_add(1, Ordering::SeqCst);
+        coprocessor::Response {
+            data: describe(req, region),
+            can_be_cached: true,
+            cache_last_version: v,
+            exec_details_v2,
+            ..Default::default()
+        }
+    }
+}
+
+fn cache_config(capacity_mb: f64) -> tidb_base::config::TikvCoprocessorCache {
+    tidb_base::config::TikvCoprocessorCache {
+        capacity_mb,
+        admission_max_ranges: 500,
+        admission_max_result_mb: 10.0,
+        admission_min_process_ms: 5,
+    }
+}
+
+fn stats_on() -> ClientSendOption {
+    ClientSendOption {
+        enable_collect_execution_info: true,
+        ..Default::default()
+    }
+}
+
+type CacheStore = tidb_store::copr::store::Store<Shared>;
+
+/// Runs `req` on `store`: (data, copr_cache_hit) of each response.
+async fn run_store(
+    store: &Arc<CacheStore>,
+    req: Request,
+    option: &ClientSendOption,
+) -> Result<Vec<(String, bool)>, Error> {
+    let client = store.get_client();
+    let mut it = client
+        .build_cop_iterator(req, Variables::default(), option)
+        .await?;
+    it.open(None);
+    let ctx = tidb_kv::Context::background();
+    let mut out = Vec::new();
+    loop {
+        match it.next(&ctx).await {
+            Ok(Some(r)) => out.push((
+                String::from_utf8(r.get_data().to_vec()).unwrap(),
+                r.get_cop_runtime_stats().is_some_and(|s| s.copr_cache_hit),
+            )),
+            Ok(None) => break,
+            Err(e) => {
+                it.close().await?;
+                return Err(e);
+            }
+        }
+    }
+    it.close().await?;
+    Ok(out)
+}
+
+struct CacheFixture {
+    store: Arc<CacheStore>,
+    version: Arc<AtomicU64>,
+    seen: SeenCache,
+    computed: Arc<AtomicUsize>,
+}
+
+fn cache_fixture(
+    splits: &[&[u8]],
+    config: Option<tidb_base::config::TikvCoprocessorCache>,
+    process_ms: u64,
+) -> CacheFixture {
+    let version = Arc::new(AtomicU64::new(7));
+    let seen: SeenCache = Arc::new(Mutex::new(Vec::new()));
+    let computed = Arc::new(AtomicUsize::new(0));
+    let mock = Arc::new(MockStore::new(
+        splits,
+        caching_tikv(version.clone(), process_ms, seen.clone(), computed.clone()),
+    ));
+    let store = Arc::new(new_store(Arc::new(Shared(mock)), config.as_ref(), None, 0).unwrap());
+    CacheFixture {
+        store,
+        version,
+        seen,
+        computed,
+    }
+}
+
+fn cacheable(keys: &[&[u8]]) -> Request {
+    let mut req = request(keys);
+    req.cacheable = true;
+    req.keep_order = true;
+    req
+}
+
+#[tokio::test]
+async fn copr_cache_hit_returns_the_cached_data() {
+    let f = cache_fixture(&[b"g"], Some(cache_config(1.0)), 10);
+    let first = run_store(&f.store, cacheable(&[b"a", b"c", b"h", b"p"]), &stats_on())
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        vec![("1:a-c".to_owned(), false), ("2:h-p".to_owned(), false)]
+    );
+    assert_eq!(*f.seen.lock().unwrap(), vec![(true, 0), (true, 0)]);
+
+    let second = run_store(&f.store, cacheable(&[b"a", b"c", b"h", b"p"]), &stats_on())
+        .await
+        .unwrap();
+    assert_eq!(
+        second,
+        vec![("1:a-c".to_owned(), true), ("2:h-p".to_owned(), true)]
+    );
+    assert_eq!(f.seen.lock().unwrap()[2..], [(true, 7), (true, 7)]);
+    // TiKV computed each region once.
+    assert_eq!(f.computed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn copr_cache_new_region_data_version_is_computed_and_cached_again() {
+    let f = cache_fixture(&[], Some(cache_config(1.0)), 10);
+    let req = || cacheable(&[b"a", b"c"]);
+    run_store(&f.store, req(), &stats_on()).await.unwrap();
+    // A write bumps the region's data version: TiKV ignores the stale version.
+    f.version.store(8, Ordering::SeqCst);
+    let got = run_store(&f.store, req(), &stats_on()).await.unwrap();
+    assert_eq!(got, vec![("1:a-c".to_owned(), false)]);
+    let got = run_store(&f.store, req(), &stats_on()).await.unwrap();
+    assert_eq!(got, vec![("1:a-c".to_owned(), true)]);
+    assert_eq!(
+        *f.seen.lock().unwrap(),
+        vec![(true, 0), (true, 7), (true, 8)]
+    );
+    assert_eq!(f.computed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn copr_cache_older_read_ts_or_other_region_does_not_send_the_version() {
+    let f = cache_fixture(&[], Some(cache_config(1.0)), 10);
+    run_store(&f.store, cacheable(&[b"a", b"c"]), &stats_on())
+        .await
+        .unwrap();
+    // The cached value was read at ts 100: a read at ts 99 must not use it.
+    let mut older = cacheable(&[b"a", b"c"]);
+    older.start_ts = 99;
+    let got = run_store(&f.store, older, &stats_on()).await.unwrap();
+    assert_eq!(got, vec![("1:a-c".to_owned(), false)]);
+    assert_eq!(*f.seen.lock().unwrap(), vec![(true, 0), (true, 0)]);
+}
+
+#[tokio::test]
+async fn copr_cache_request_admission() {
+    // Not cacheable: no cache flag at all.
+    let f = cache_fixture(&[], Some(cache_config(1.0)), 10);
+    let mut req = cacheable(&[b"a", b"c"]);
+    req.cacheable = false;
+    run_store(&f.store, req.clone(), &stats_on()).await.unwrap();
+    run_store(&f.store, req, &stats_on()).await.unwrap();
+    assert_eq!(*f.seen.lock().unwrap(), vec![(false, 0), (false, 0)]);
+
+    // More ranges than admission-max-ranges.
+    let mut config = cache_config(1.0);
+    config.admission_max_ranges = 1;
+    let f = cache_fixture(&[], Some(config), 10);
+    let req = cacheable(&[b"a", b"b", b"c", b"d"]);
+    run_store(&f.store, req.clone(), &stats_on()).await.unwrap();
+    run_store(&f.store, req, &stats_on()).await.unwrap();
+    assert_eq!(*f.seen.lock().unwrap(), vec![(false, 0), (false, 0)]);
+
+    // capacity-mb = 0: the cache is off, requests are as without it.
+    let f = cache_fixture(&[], Some(cache_config(0.0)), 10);
+    run_store(&f.store, cacheable(&[b"a", b"c"]), &stats_on())
+        .await
+        .unwrap();
+    run_store(&f.store, cacheable(&[b"a", b"c"]), &stats_on())
+        .await
+        .unwrap();
+    assert_eq!(*f.seen.lock().unwrap(), vec![(false, 0), (false, 0)]);
+}
+
+#[tokio::test]
+async fn copr_cache_response_admission() {
+    // Processing time under admission-min-process-ms: not cached.
+    let f = cache_fixture(&[], Some(cache_config(1.0)), 4);
+    run_store(&f.store, cacheable(&[b"a", b"c"]), &stats_on())
+        .await
+        .unwrap();
+    run_store(&f.store, cacheable(&[b"a", b"c"]), &stats_on())
+        .await
+        .unwrap();
+    assert_eq!(*f.seen.lock().unwrap(), vec![(true, 0), (true, 0)]);
+
+    // No execution info collected (`resp.detail == nil`): not cached.
+    let f = cache_fixture(&[], Some(cache_config(1.0)), 10);
+    let off = ClientSendOption::default();
+    run_store(&f.store, cacheable(&[b"a", b"c"]), &off)
+        .await
+        .unwrap();
+    run_store(&f.store, cacheable(&[b"a", b"c"]), &off)
+        .await
+        .unwrap();
+    assert_eq!(*f.seen.lock().unwrap(), vec![(true, 0), (true, 0)]);
+
+    // Empty data: not cached.
+    let seen: SeenCache = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let mock = Arc::new(MockStore::new(&[], move |_, req, _| {
+        s.lock()
+            .unwrap()
+            .push((req.is_cache_enabled, req.cache_if_match_version));
+        coprocessor::Response {
+            can_be_cached: true,
+            cache_last_version: 7,
+            exec_details_v2: Some(kvrpcpb::ExecDetailsV2 {
+                time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                    process_wall_time_ns: 10_000_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }));
+    let store =
+        Arc::new(new_store(Arc::new(Shared(mock)), Some(&cache_config(1.0)), None, 0).unwrap());
+    run_store(&store, cacheable(&[b"a", b"c"]), &stats_on())
+        .await
+        .unwrap();
+    run_store(&store, cacheable(&[b"a", b"c"]), &stats_on())
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![(true, 0), (true, 0)]);
+}
+
+#[tokio::test]
+async fn copr_cache_hit_without_a_cached_value_is_an_error() {
+    let mock = Arc::new(MockStore::new(&[], |_, _, _| coprocessor::Response {
+        is_cache_hit: true,
+        ..Default::default()
+    }));
+    let store =
+        Arc::new(new_store(Arc::new(Shared(mock)), Some(&cache_config(1.0)), None, 0).unwrap());
+    let err = run_store(&store, cacheable(&[b"a", b"c"]), &stats_on())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Internal error: received illegal TiKV response"
+    );
+}
+
+#[tokio::test]
+async fn copr_cache_paging_hit_continues_after_the_cached_range() {
+    let version = 7u64;
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let sz = sizes.clone();
+    let mock = Arc::new(MockStore::new(&[], move |_m, req, region| {
+        sz.lock().unwrap().push(req.paging_size);
+        let exec_details_v2 = Some(kvrpcpb::ExecDetailsV2 {
+            time_detail_v2: Some(kvrpcpb::TimeDetailV2 {
+                process_wall_time_ns: 10_000_000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        if req.is_cache_enabled && req.cache_if_match_version == version {
+            // TiKV's hit response carries no range: the cached one is used.
+            return coprocessor::Response {
+                is_cache_hit: true,
+                exec_details_v2,
+                ..Default::default()
+            };
+        }
+        let first = &req.ranges[0].start;
+        coprocessor::Response {
+            data: describe(req, region),
+            range: Some(coprocessor::KeyRange {
+                start: first.clone(),
+                end: vec![first[0] + 1],
+            }),
+            can_be_cached: true,
+            cache_last_version: version,
+            exec_details_v2,
+            ..Default::default()
+        }
+    }));
+    let store =
+        Arc::new(new_store(Arc::new(Shared(mock)), Some(&cache_config(1.0)), None, 0).unwrap());
+    let req = || {
+        let mut req = cacheable(&[b"a", b"d"]);
+        req.paging.enable = true;
+        req.paging.min_paging_size = 128;
+        req.paging.max_paging_size = 50000;
+        req
+    };
+    let first = run_store(&store, req(), &stats_on()).await.unwrap();
+    let second = run_store(&store, req(), &stats_on()).await.unwrap();
+    let data = |v: &[(String, bool)]| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+    assert_eq!(data(&first), vec!["1:a-d", "1:b-d", "1:c-d"]);
+    assert_eq!(data(&second), data(&first));
+    assert!(second.iter().all(|x| x.1));
+    assert_eq!(*sizes.lock().unwrap(), vec![128, 256, 512, 128, 256, 512]);
+}
+
+#[test]
+fn shared_response_data_counts_as_go_pb_resp_data() {
+    let data = b"some response bytes".to_vec();
+    let in_pb = CopResponse {
+        pb_resp: Some(coprocessor::Response {
+            data: data.clone(),
+            cache_last_version: 7,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let shared = CopResponse {
+        pb_resp: Some(coprocessor::Response {
+            cache_last_version: 7,
+            ..Default::default()
+        }),
+        data: Some(bytes::Bytes::from(data)),
+        ..Default::default()
+    };
+    assert_eq!(shared.get_data(), in_pb.get_data());
+    assert_eq!(shared.mem_size(), in_pb.mem_size());
 }
