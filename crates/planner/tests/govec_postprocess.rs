@@ -86,13 +86,13 @@ const GO_TARGET: &str = if cfg!(target_arch = "x86_64") {
 /// answering, or a new one, fails here: update the pin in the same PR. Set
 /// `GOVEC_POSTPROCESS_BLOCKED=1` to list the statements.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    // String functions (LENGTH, LIKE).
-    ("missing D08.6", 12),
+    // String functions (LENGTH; LIKE compares against Go since it is ported).
+    ("missing D08.6", 6),
     // Virtual generated columns (table tg).
     ("missing D09.1", 18),
     // Partitioned tables (table tp).
     ("missing D09.12", 18),
-    ("plan D08.6", 4),
+    ("plan D08.6", 2),
     ("plan D09.1", 6),
     ("plan D09.12", 6),
 ];

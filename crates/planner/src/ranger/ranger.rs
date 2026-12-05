@@ -11,8 +11,9 @@
 //! - `UnionRanges` sorts and merges by value: Go writes the merged high bound into the
 //!   caller's `*Range` objects and reuses the input slice; every caller replaces its ranges
 //!   with the result, so the effect is the same.
-//! - `points2EqOrInCond` builds `in(...)`: the IN builtin is D08.9, so it returns the
-//!   boundary error `blocked-by:D08.9` until that block lands (spec §5).
+//! - `points2EqOrInCond` builds `in(...)` with the IN function class (the miscellaneous
+//!   functions, D08.9); IN over JSON or a vector column stays the boundary error
+//!   `blocked-by:D08.9`.
 
 // AST function names and type codes keep their Go names (M-GONAME).
 #![allow(non_upper_case_globals)]

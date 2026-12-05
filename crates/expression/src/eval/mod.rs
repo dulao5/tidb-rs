@@ -333,6 +333,17 @@ pub enum SigExtra {
         /// `hasNullable`.
         has_nullable: bool,
     },
+    /// `baseInSig` and the `hashSet` of the `builtinIn*Sig` signatures (D08.9, the IN function
+    /// class). Go's `Clone` copies `nonConstArgsIdx` and `hasNull` and shares the map, so does
+    /// the clone of the `Arc`.
+    In {
+        /// `nonConstArgsIdx`.
+        non_const_args_idx: Vec<usize>,
+        /// `hasNull`.
+        has_null: bool,
+        /// `hashSet`.
+        hash_set: std::sync::Arc<crate::builtin_other::InHashSet>,
+    },
 }
 
 impl PartialEq for SigExtra {
@@ -373,6 +384,18 @@ impl PartialEq for SigExtra {
                 SigExtra::IntervalReal { has_nullable: a },
                 SigExtra::IntervalReal { has_nullable: b },
             ) => a == b,
+            (
+                SigExtra::In {
+                    non_const_args_idx: a0,
+                    has_null: a1,
+                    hash_set: a2,
+                },
+                SigExtra::In {
+                    non_const_args_idx: b0,
+                    has_null: b1,
+                    hash_set: b2,
+                },
+            ) => a0 == b0 && a1 == b1 && a2 == b2,
             _ => false,
         }
     }

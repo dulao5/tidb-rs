@@ -681,12 +681,10 @@ mod tests {
 
     /// Cases whose builtin is not in the Rust expression layer yet (they must be `blocked`):
     /// `trim`, `format`, `field`, `quote`, `unhex` (string builtins, D08.6), `week` /
-    /// `yearweek` (time builtins, D08.7), `in`, `if`, `aes_encrypt` (D08.9), and the JSON
+    /// `yearweek` (time builtins, D08.7), `if`, `aes_encrypt` (D08.9), and the JSON
     /// builtins (D08.10).
     const BLOCKED: &[&str] = &[
         "null_preserving_wrapper_propagates_must_null",
-        "in_with_all_list_items_null_rejected",
-        "in_with_non_null_candidate_is_not_proven",
         "format_with_null_locale_is_not_null_rejected",
         "field_with_null_input_can_make_not_predicate_true",
         "quote_with_null_input_can_make_not_predicate_true",

@@ -4144,6 +4144,7 @@ dependencies = [
  "tidb-chunk",
  "tidb-codec",
  "tidb-expression-macros",
+ "tidb-kv",
  "tidb-model",
  "tidb-parser",
  "tidb-sessionctx",

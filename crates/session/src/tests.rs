@@ -2660,6 +2660,51 @@ fn eval_tipb_expr(expr: &tipb::Expr, row: &[tidb_types::datum::Datum]) -> tidb_t
                     let bv = !b.is_null() && b.get_int64() != 0;
                     new_int_datum(i64::from(av || bv))
                 }
+                tipb::ScalarFuncSig::UnaryNotInt => {
+                    let a = eval_tipb_expr(&children[0], row);
+                    if a.is_null() {
+                        return Datum::default();
+                    }
+                    new_int_datum(i64::from(a.get_int64() == 0))
+                }
+                // `LIKE` over the mock's utf8mb4_bin strings (TiKV `like`).
+                tipb::ScalarFuncSig::LikeSig => {
+                    let v = eval_tipb_expr(&children[0], row);
+                    let p = eval_tipb_expr(&children[1], row);
+                    let e = eval_tipb_expr(&children[2], row);
+                    if v.is_null() || p.is_null() || e.is_null() {
+                        return Datum::default();
+                    }
+                    let mut pattern = tidb_types::collate::get_collator("utf8mb4_bin").pattern();
+                    pattern.compile(p.get_bytes(), e.get_int64() as u8);
+                    new_int_datum(i64::from(pattern.do_match(v.get_bytes())))
+                }
+                // `IN` (TiKV `in_int` / `in_string` over utf8mb4_bin): 1 on a match, else NULL
+                // when the value or an item is NULL, else 0.
+                tipb::ScalarFuncSig::InInt | tipb::ScalarFuncSig::InString => {
+                    let v = eval_tipb_expr(&children[0], row);
+                    if v.is_null() {
+                        return Datum::default();
+                    }
+                    let mut has_null = false;
+                    for c in &children[1..] {
+                        let x = eval_tipb_expr(c, row);
+                        if x.is_null() {
+                            has_null = true;
+                        } else if (sig == tipb::ScalarFuncSig::InInt
+                            && x.get_int64() == v.get_int64())
+                            || (sig == tipb::ScalarFuncSig::InString
+                                && x.get_bytes() == v.get_bytes())
+                        {
+                            return new_int_datum(1);
+                        }
+                    }
+                    if has_null {
+                        Datum::default()
+                    } else {
+                        new_int_datum(0)
+                    }
+                }
                 other => panic!("MockClient: unsupported ScalarFuncSig {other:?}"),
             }
         }

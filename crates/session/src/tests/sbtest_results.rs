@@ -2404,3 +2404,119 @@ fn explain_non_analyze_end_to_end() {
     assert_eq!(blocked_by(&err), Some("D13.1"), "{err}");
     s.vars_mut().enable_non_prepared_plan_cache = false;
 }
+
+/// `LIKE` and `IN` (the LIKE function class, D08.6, and the IN function class, D08.9) run on
+/// the new stack, in the select list and in the filter, over the text protocol and over
+/// `PREPARE` / `EXECUTE` of `k IN (?, ?)` (the binary-protocol path the PoC lowering rejects:
+/// the router answers with the new stack whenever it prepares the statement, so the prepared
+/// IN path is reachable without changing the frozen PoC IR).
+///
+/// The column of a LIKE or IN expression is the type Go v8.5.8 gives the function:
+/// `newBaseBuiltinFuncWithTp` returns `BIGINT BINARY`, `getFunction` sets the length to 1,
+/// the rewriter marks a boolean function `IsBooleanFlag`, and neither function is in a set of
+/// `adjustNullFlagForReturnType`, so it stays nullable even over NOT NULL columns. The same
+/// type is in Go's govec `rewrite` records of `in` and `like` (`[8, 524416, 1, 0, ...]`).
+#[test]
+fn like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata() {
+    use tidb_base::mysql::{BinaryFlag, IsBooleanFlag, TypeLonglong};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let _serial = PREPARED_COUNT.lock();
+    let (_store, mut s) = sysbench_cached_session();
+    let bool_col = |name: &str| {
+        expr_col(
+            name,
+            TypeLonglong,
+            1,
+            0,
+            (BinaryFlag | IsBooleanFlag) as u32,
+            "binary",
+        )
+    };
+    let cases: Vec<(&str, Ran)> = vec![
+        (
+            "SELECT id, c LIKE 'c1%' FROM sbtest1 WHERE id BETWEEN 9 AND 11",
+            (
+                vec![col_id(), bool_col("c LIKE 'c1%'")],
+                texts(&[&["9", "0"], &["10", "1"], &["11", "1"]]),
+            ),
+        ),
+        (
+            "SELECT id, k IN (30, 50, NULL), c IN ('c2', 'c3') FROM sbtest1 WHERE id BETWEEN 2 AND 5",
+            (
+                vec![
+                    col_id(),
+                    bool_col("k IN (30, 50, NULL)"),
+                    bool_col("c IN ('c2', 'c3')"),
+                ],
+                texts(&[
+                    &["2", "NULL", "1"],
+                    &["3", "1", "1"],
+                    &["4", "NULL", "0"],
+                    &["5", "1", "0"],
+                ]),
+            ),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND c LIKE 'c1_'",
+            (
+                vec![col_c()],
+                (10..=19).map(|id| vec![format!("c{id}")]).collect(),
+            ),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND pad IN ('p7', 'p21', 'p99', 'x')",
+            (vec![col_c()], texts(&[&["c7"], &["c21"]])),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND c NOT LIKE '%1%' AND k NOT IN (20, 30)",
+            (
+                vec![col_c()],
+                [4, 5, 6, 7, 8, 9, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+                    .iter()
+                    .map(|id| vec![format!("c{id}")])
+                    .collect(),
+            ),
+        ),
+    ];
+    for (sql, want) in cases {
+        let got = run_text(&mut s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(got, want, "{sql}");
+    }
+
+    let sql = "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND k IN (?, ?)";
+    let info = block_on(s.prepare_stmt(sql)).unwrap();
+    let prepared_cols: Vec<Col> = info.fields.iter().map(col_of).collect();
+    assert_eq!(prepared_cols, vec![col_c()]);
+    // The parameters are constants only in the context (`ConstOnlyInContext`), so they stay
+    // out of the hash set of constants and the plan is cached (Go does not skip the cache).
+    for (idx, (a, b, want)) in [
+        (30, 70, texts(&[&["c3"], &["c7"]])),
+        (300, 110, texts(&[&["c11"], &["c30"]])),
+        (5, 6, Vec::new()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{sql} ({a}, {b})");
+        let (cols, rows) = run_prepared(
+            &mut s,
+            info.stmt_id,
+            vec![new_int_datum(a), new_int_datum(b)],
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(cols, prepared_cols, "{what}");
+        assert_eq!(rows, want, "{what}");
+        assert_eq!(
+            s.vars().found_in_plan_cache,
+            idx > 0,
+            "{what}: FoundInPlanCache"
+        );
+        assert_eq!(
+            s.vars().stmt_ctx().warning_count(),
+            0,
+            "{what}: warning_count"
+        );
+    }
+    s.drop_prepared_stmt(info.stmt_id).unwrap();
+}

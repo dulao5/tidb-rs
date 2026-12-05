@@ -47,12 +47,13 @@ use tidb_types::datum::{self as dm, Datum};
 /// - D08.9: user variables;
 /// - D09.4: GROUPING(); D09.6: subqueries; D09.15: DEFAULT() and VALUES().
 /// - D08.6 / D08.7 / D08.9: built-in function families whose classes are not ported yet
-///   (LIKE, string functions; time functions; IN, CASE, IF / IFNULL / NULLIF, ROW, ...): the
-///   rewriter builds the call, the registry stops it.
+///   (string functions; time functions; CASE, IF / IFNULL / NULLIF, ROW, ...): the rewriter
+///   builds the call, the registry stops it. LIKE and IN compare against Go since their
+///   function classes are ported.
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("D08.6", 407),
+    ("D08.6", 130),
     ("D08.7", 20),
-    ("D08.9", 473),
+    ("D08.9", 447),
     ("D09.15", 4),
     ("D09.4", 2),
     ("D09.6", 12),
@@ -84,29 +85,74 @@ impl GlobalVarAccessor for Acc {
     }
 }
 
-/// Records that differ from Go only by a Go aliasing effect that is not emulated (D09.2
-/// spec §5 item 3): Go pushes the schema's `*Column` itself for every reference to a column,
-/// so the coercibility one reference derives lazily is cached for all of them; an ENUM column
-/// first compared as a string (implicit coercibility) and then cast to INT keeps "implicit"
-/// on the cast's clone, where tidb-rs derives "numeric" from the INT-flagged type. The value
-/// only matters for string collation derivation, which an INT context never does.
+/// Records that differ from Go only by a Go aliasing effect that is not emulated.
 ///
-/// Each entry is the expression and the JSON pointer of the one value that differs (the
-/// coercibility of the ENUM column under the cast); the record must match Go with that value blanked out on both
-/// sides (review of the expression rewriter, point 3).
-const KNOWN_ALIASING_DIFFS: &[(&str, &str)] = &[(
-    "((('10' = j) >= f) <= ((cast(h as signed)) div (j << true)))",
-    "/e/f/4/1/f/4/1/f/4/0/col/5",
-)];
+/// - D09.2 spec §5 item 3: Go pushes the schema's `*Column` itself for every reference to a
+///   column, so the coercibility one reference derives lazily is cached for all of them; an
+///   ENUM column first compared as a string (implicit coercibility) and then cast to INT keeps
+///   "implicit" on the cast's clone, where tidb-rs derives "numeric" from the INT-flagged type.
+///   The value only matters for string collation derivation, which an INT context never does.
+/// - Go changes shared constants and types in place where tidb-rs changes a copy (the
+///   comparison functions, D08.4 spec §4 item 1; `PropagateType`, D08.8 spec §4.6). The
+///   rewriter shares one node between several functions (`a IN (x, y)` with non-constant
+///   items is `a = x OR a = y`, `a BETWEEN l AND r` is `a >= l AND a <= r`), so a later
+///   comparison's refining (a YEAR constant 1 becomes 2001, `RemoveMutableConst` drops the
+///   parameter marker) or a later `CAST(.. AS DOUBLE)` of a DECIMAL division (its flen and
+///   decimal) also shows in the earlier function in Go. These records were blocked at `IN` /
+///   `LIKE` before the IN and LIKE function classes (D08.9, D08.6) were ported; the
+///   differences are in the comparison and cast functions, not in IN or LIKE (D08.9 spec §5).
+///
+/// Each entry is the expression and the JSON pointers of the values that differ; the record
+/// must match Go with those values blanked out on both sides (review of the expression
+/// rewriter, point 3).
+const KNOWN_ALIASING_DIFFS: &[(&str, &[&str])] = &[
+    (
+        "((('10' = j) >= f) <= ((cast(h as signed)) div (j << true)))",
+        &["/e/f/4/1/f/4/1/f/4/0/col/5"],
+    ),
+    // YEAR refining of `true <= n` changes the shared `true` of `true >= q` to 2001.
+    (
+        "((true between q and n) <= ((b is null) like 'abc'))",
+        &["/e/f/4/0/f/4/0/f/4/0/const/0/1", "/s"],
+    ),
+    // `RemoveMutableConst` of `? = q` drops the parameter marker of the shared `?` of `? = j`.
+    (
+        "(((? in (j, q)) or (1 in (1, '10'))) in (null, n))",
+        &["/e/f/4/0/f/4/0/f/4/0/f/4/0/const/2"],
+    ),
+    // YEAR refining and `RemoveMutableConst` of `x <= n` change the shared deferred constant
+    // `x` of `x >= abs(-3)`.
+    (
+        "(q in (n, ((2.5 or ?) between (abs(-3)) and n)))",
+        &[
+            "/e/f/4/2/f/4/0/const/3/f/4/0/const/0/1",
+            "/e/f/4/2/f/4/0/const/3/f/4/0/const/3",
+            "/s",
+        ],
+    ),
+    // `PropagateType` of `CAST(div AS DOUBLE)` in `div = j` changes the flen / decimal of the
+    // shared DECIMAL division of `div = (-b) / ..`.
+    (
+        "(((c in ('10', 0)) / (n like 'a%')) in (((-b) / (i like '_')), j))",
+        &["/e/f/4/0/f/4/0/f/3/2", "/e/f/4/0/f/4/0/f/3/3"],
+    ),
+    // `RemoveMutableConst` of the second comparison drops the parameter marker of the shared `?`.
+    (
+        "(? in (h, ((0 like '_') is null)))",
+        &["/e/f/4/0/f/4/0/const/3/f/4/0/const/2"],
+    ),
+];
 
 /// `got` and `want` with the known aliasing difference of `expr` blanked out, when `expr` has
 /// one.
 fn without_known_aliasing(expr: &str, got: &Value, want: &Value) -> Option<(Value, Value)> {
-    let (_, ptr) = KNOWN_ALIASING_DIFFS.iter().find(|(e, _)| *e == expr)?;
+    let (_, ptrs) = KNOWN_ALIASING_DIFFS.iter().find(|(e, _)| *e == expr)?;
     let (mut g, mut w) = (got.clone(), want.clone());
-    for v in [&mut g, &mut w] {
-        *v.pointer_mut(ptr)
-            .unwrap_or_else(|| panic!("{expr}: no value at {ptr}")) = Value::Null;
+    for ptr in *ptrs {
+        for v in [&mut g, &mut w] {
+            *v.pointer_mut(ptr)
+                .unwrap_or_else(|| panic!("{expr}: no value at {ptr}")) = Value::Null;
+        }
     }
     Some((g, w))
 }

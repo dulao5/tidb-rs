@@ -4,7 +4,7 @@ area	stubs
 chunk	3
 executor	99
 expr-pushdown	1
-expression	1
+expression	5
 infoschema	16
 planner	283
 poc/session	2

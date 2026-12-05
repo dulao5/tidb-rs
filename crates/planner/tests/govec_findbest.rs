@@ -74,8 +74,8 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D02.2", 5),
     // Time functions not ported yet (DATE_ADD / DATE_SUB for window RANGE INTERVAL bounds).
     ("D08.7", 2),
-    // Built-in function families not ported yet (IN, ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
-    ("D08.9", 42),
+    // Built-in function families not ported yet (ANY_VALUE, user variables, IF/IFNULL in agg elimination, ...).
+    ("D08.9", 8),
     // Virtual generated columns.
     ("D09.1", 2),
     // Partitioned tables.
@@ -93,8 +93,9 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // candidates of the physical join enumeration (tryToGetIndexJoin, a boundary until
     // VS-Join work item VSJ-05a).
     ("D10.3", 58),
-    // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths.
-    ("D10.7", 60),
+    // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths
+    // (6 of them with `IN`, which build since the IN function class, D08.9, is ported).
+    ("D10.7", 66),
 ];
 
 fn vectors() -> String {
