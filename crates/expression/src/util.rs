@@ -2448,3 +2448,72 @@ mod position_expr_tests {
         assert_eq!(pos_from_position_expr(&*bc, &pos2).unwrap(), (0, true));
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// SubstituteCorCol2Constant (block D08.12), ported with its first user,
+// `PhysicalTableScan.ResolveCorrelatedColumns` (the index join executors' task, D12.7).
+
+/// SubstituteCorCol2Constant will substitute correlated column to constant value which it contains.
+/// If the args of one scalar function are all constant, we will substitute it to constant.
+///
+/// The value of a correlated column is in the evaluation state of the executor that wrote
+/// it (N4 §3.4, Go's `CorrelatedColumn.Data`), passed in as `st`. The `GROUPING` branch is a
+/// boundary: the `GROUPING` function (D09.4, Expand) is not ported.
+// go: SubstituteCorCol2Constant L2 (the correlated values come from the EvaluationState st, N4 §3.4; the GROUPING branch is blocked-by:D09.4)
+pub fn substitute_cor_col2_constant(
+    ctx: &dyn BuildContext,
+    st: &crate::expression::EvalState,
+    expr: &ExprRef,
+) -> Result<ExprRef, Error> {
+    match &**expr {
+        Expr::ScalarFunction(x) => {
+            let mut all_constant = true;
+            let mut new_args: Vec<ExprRef> = Vec::with_capacity(x.get_args().len());
+            for arg in x.get_args() {
+                let new_arg = substitute_cor_col2_constant(ctx, st, arg)?;
+                let ok = matches!(&*new_arg, Expr::Constant(_));
+                new_args.push(new_arg);
+                all_constant = all_constant && ok;
+            }
+            if all_constant {
+                let ectx = ctx.get_eval_ctx();
+                let val = expr.eval(&*ectx, st, tidb_chunk::row::Row::default())?;
+                return Ok(Expr::Constant(Constant::new(val, x.get_type().clone())).into_ref());
+            }
+            if x.func_name.l == ast::Cast {
+                crate::builtin_cast::build_cast_function(
+                    ctx,
+                    Arc::clone(&new_args[0]),
+                    x.get_type().clone(),
+                )
+            } else if x.func_name.l == ast::Grouping {
+                // glue: stub of SubstituteCorCol2Constant's GROUPING branch, blocked-by:D09.4 (the GROUPING function of Expand is not ported)
+                Err(tidb_base::blocked::blocked(
+                    "D09.4",
+                    "SubstituteCorCol2Constant of a GROUPING function",
+                ))
+            } else {
+                new_function(ctx, &x.func_name.l, x.get_type().clone(), new_args)
+            }
+        }
+        Expr::CorrelatedColumn(x) => {
+            let ectx = ctx.get_eval_ctx();
+            let tp = expr.get_type(&*ectx).into_owned();
+            Ok(Expr::Constant(Constant::new(st.correlated(x).clone(), tp)).into_ref())
+        }
+        Expr::Constant(x) if x.deferred_expr.is_some() => {
+            let new_expr = crate::constant_fold::fold_constant(ctx, Arc::clone(expr));
+            let ectx = ctx.get_eval_ctx();
+            let tp = expr.get_type(&*ectx).into_owned();
+            let value = match &*new_expr {
+                Expr::Constant(c) => c.value.clone(),
+                // Go's `newExpr.(*Constant)` type assertion panics otherwise.
+                _ => panic!(
+                    "interface conversion: expression.Expression is not *expression.Constant"
+                ),
+            };
+            Ok(Expr::Constant(Constant::new(value, tp)).into_ref())
+        }
+        _ => Ok(Arc::clone(expr)),
+    }
+}

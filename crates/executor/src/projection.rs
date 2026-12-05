@@ -307,7 +307,7 @@ impl Executor for ProjectionExec {
 
 impl ProjectionExec {
     // go: ProjectionExec.open L1
-    fn open_inner(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+    pub(crate) fn open_inner(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
         self.prepared = false;
         self.parent_req_rows
             .store(self.max_chunk_size() as i64, Ordering::SeqCst);
