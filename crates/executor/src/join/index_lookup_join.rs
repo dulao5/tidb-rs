@@ -475,6 +475,17 @@ pub(crate) fn context_canceled() -> Error {
     tidb_base::errors::new("context canceled")
 }
 
+/// A yield point between two synchronous phases of an inner task (spec §4.2): building the
+/// lookup contents, building the inner reader, building the lookup map or the hash table.
+/// It yields only when the current poll has used up its time slice (N3 §3.1 item 5), so one
+/// task no longer holds a runtime thread for all its synchronous phases in one poll (#792).
+/// It runs no KILL or memory check: where Go checks them is unchanged. Go needs nothing
+/// here, its scheduler preempts a long-running goroutine.
+// glue: N3 §3.1 item 5 time-sliced yield (the checkpoint without a hook)
+pub(crate) async fn yield_between_phases() {
+    let Ok(()) = tidb_runtime::checkpoint(&()).await;
+}
+
 /// `pushToChan`: sends `item` unless the workers' context is cancelled first (or the
 /// receiver is gone: the executor was dropped). Returns whether the worker should stop.
 // go: outerWorker.pushToChan L2 (generic over the channel's element; a closed receiver also stops the worker [M-CH])
@@ -760,8 +771,10 @@ impl InnerWorker {
         ret
     }
 
-    /// The body of `handleTask` under its deferred functions.
-    // glue: the body of innerWorker.handleTask under its defers (M-DEFER)
+    /// The body of `handleTask` under its deferred functions. A yield point
+    /// ([`yield_between_phases`]) comes before each synchronous phase: the lookup contents,
+    /// the inner reader (the first await of `fetchInnerResults`) and the lookup map.
+    // glue: the body of innerWorker.handleTask under its defers (M-DEFER); the yield points between its phases (N3 §3.1 item 5)
     async fn handle_task_body(
         &mut self,
         ctx: &ExecCtx,
@@ -779,12 +792,16 @@ impl InnerWorker {
             ..
         } = task;
         {
+            // The previous task's lookup map and this task's lookup contents in separate
+            // polls: a task waiting on the inner channel is received without a suspension.
+            yield_between_phases().await;
             let lookup_contents = self.core.construct_lookup_content(
                 outer_result,
                 outer_match.as_deref(),
                 encoded_lookup_keys,
                 mem_tracker,
             )?;
+            yield_between_phases().await;
             self.fetch_inner_results(
                 ctx,
                 cancel,
@@ -798,6 +815,7 @@ impl InnerWorker {
         let inner_result = inner_result
             .as_ref()
             .expect("fetchInnerResults made the inner result");
+        yield_between_phases().await;
         self.core.build_lookup_map(inner_result, lookup_map)?;
         Ok(())
     }
