@@ -22,7 +22,7 @@ pub use agg_hash_final_worker::{AfFinalResult, HashAggFinalWorker};
 pub use agg_hash_partial_worker::HashAggPartialWorker;
 pub use agg_stream_executor::StreamAggExec;
 pub use agg_util::{AggWorkerInfo, AggWorkerStat, HashAggRuntimeStats, get_group_key};
-pub use core::{HashAggKernel, set_hashagg_kernel};
+pub use core::{HASHAGG_KERNEL_ENV, HashAggKernel, hashagg_kernel};
 
 #[cfg(test)]
 pub(crate) mod tests;

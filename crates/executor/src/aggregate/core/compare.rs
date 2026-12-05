@@ -24,8 +24,8 @@ use tidb_chunk::ColAlloc;
 use crate::aggfuncs::{AggFunc, PartialResult};
 
 use super::GroupTable;
+use super::faithful::{FaithfulGroupTable, FaithfulGroups};
 use super::flat::{FlatGroupTable, FlatGroups, FlatHasher};
-use super::l1::{L1GroupTable, L1Groups};
 
 /// The per-statement state of the compare mode.
 pub(crate) struct CompareCtx {
@@ -38,7 +38,7 @@ pub(crate) struct CompareCtx {
     /// Final workers of the statement; the last one to start emitting compares the sums.
     final_workers: AtomicUsize,
     final_started: AtomicUsize,
-    final_l1: AtomicUsize,
+    final_faithful: AtomicUsize,
     final_flat: AtomicUsize,
     /// Disagreements seen (tests).
     pub(crate) mismatches: AtomicU64,
@@ -54,7 +54,7 @@ impl CompareCtx {
             opened: false,
             final_workers: AtomicUsize::new(0),
             final_started: AtomicUsize::new(0),
-            final_l1: AtomicUsize::new(0),
+            final_faithful: AtomicUsize::new(0),
             final_flat: AtomicUsize::new(0),
             mismatches: AtomicU64::new(0),
         }
@@ -94,7 +94,7 @@ impl CompareCtx {
 
 /// The L1 table and the flat table on the same keys.
 pub(crate) struct CompareGroupTable {
-    l1: L1GroupTable,
+    faithful: FaithfulGroupTable,
     flat: FlatGroupTable,
     ctx: Arc<CompareCtx>,
     /// The check the last lookup failed, reported by [`GroupTable::check_lookup`].
@@ -103,13 +103,13 @@ pub(crate) struct CompareGroupTable {
 
 /// The groups of a compare table being merged.
 pub(crate) struct CompareMergeSrc {
-    l1: L1Groups,
+    faithful: FaithfulGroups,
     flat: FlatGroups,
 }
 
 /// The groups of a compare table being emitted: L1's, after the count check.
 pub(crate) struct CompareEmitSrc {
-    l1: L1Groups,
+    faithful: FaithfulGroups,
     pending: Option<Error>,
 }
 
@@ -125,7 +125,7 @@ impl GroupTable for CompareGroupTable {
     // glue: N6 step 2 (compare table)
     fn new_in(alloc: ColAlloc, ctx: &Arc<CompareCtx>) -> Self {
         CompareGroupTable {
-            l1: L1GroupTable::new_in(alloc.clone(), &()),
+            faithful: FaithfulGroupTable::new_in(alloc.clone(), &()),
             flat: FlatGroupTable::new(alloc),
             ctx: Arc::clone(ctx),
             mismatch: None,
@@ -139,12 +139,12 @@ impl GroupTable for CompareGroupTable {
 
     // glue: N6 step 2 (compare table: L1 decides)
     fn is_empty(&self) -> bool {
-        self.l1.is_empty()
+        self.faithful.is_empty()
     }
 
     // glue: N6 step 2 (compare table: L1 decides)
     fn group_count(&self) -> usize {
-        self.l1.group_count()
+        self.faithful.group_count()
     }
 
     // glue: N6 step 2 (compare table: the flat table's hash; L1 does not use one)
@@ -156,21 +156,21 @@ impl GroupTable for CompareGroupTable {
     // glue: N6 step 2 (compare table: L1's partition)
     #[inline]
     fn partition(key: &[u8], hash: u64, n: usize) -> usize {
-        L1GroupTable::partition(key, hash, n)
+        FaithfulGroupTable::partition(key, hash, n)
     }
 
     // glue: N6 step 2 (compare table)
     fn find(&mut self, key: &[u8], hash: u64) -> Option<((), u32)> {
-        let l1 = self.l1.find(key, hash);
+        let faithful = self.faithful.find(key, hash);
         let flat = self.flat.find(key, hash);
-        if l1.is_some() != flat.is_some() {
+        if faithful.is_some() != flat.is_some() {
             self.mismatch = Some("group exists");
         } else if let Some(g) = flat
             && self.flat.key(g) != key
         {
             self.mismatch = Some("stored key");
         }
-        l1.map(|()| ((), flat.unwrap_or(u32::MAX)))
+        faithful.map(|()| ((), flat.unwrap_or(u32::MAX)))
     }
 
     // glue: N6 step 2 (compare table: L1 inserts with the functions, the flat table without)
@@ -181,20 +181,22 @@ impl GroupTable for CompareGroupTable {
         agg_funcs: &[Option<Arc<dyn AggFunc>>],
         cap: usize,
     ) -> Result<(((), u32), bool), Error> {
-        let ((), l1_new) = self.l1.find_or_insert_new(key, hash, agg_funcs, cap)?;
+        let ((), faithful_new) = self
+            .faithful
+            .find_or_insert_new(key, hash, agg_funcs, cap)?;
         let (g, flat_new) = self.flat.find_or_insert_new(key, hash, &[], 0)?;
-        if l1_new != flat_new {
+        if faithful_new != flat_new {
             self.mismatch = Some("new group");
         } else if self.flat.key(g) != key {
             self.mismatch = Some("stored key");
         }
-        Ok((((), g), l1_new))
+        Ok((((), g), faithful_new))
     }
 
     // glue: N6 step 2 (compare table: L1's results)
     fn results_mut(&mut self, gid: ((), u32), key: &[u8]) -> &mut [PartialResult] {
         let ((), _) = gid;
-        self.l1.results_mut((), key)
+        self.faithful.results_mut((), key)
     }
 
     // glue: N6 step 2 (compare table: per-lookup check, spec §4.4 items 1-2)
@@ -213,9 +215,9 @@ impl GroupTable for CompareGroupTable {
 
     // glue: N6 step 2 (compare table: a partial worker's group counts, spec §4.4 item 3)
     fn check_partitions(tables: &[Self], ctx: &Arc<CompareCtx>, batch: u64) -> Result<(), Error> {
-        let l1: usize = tables.iter().map(|t| t.l1.group_count()).sum();
+        let faithful: usize = tables.iter().map(|t| t.faithful.group_count()).sum();
         let flat: usize = tables.iter().map(|t| t.flat.group_count()).sum();
-        if l1 != flat {
+        if faithful != flat {
             return ctx.report("partial worker group count", b"", 0, batch);
         }
         Ok(())
@@ -224,14 +226,14 @@ impl GroupTable for CompareGroupTable {
     // glue: N6 step 2 (compare table)
     fn into_merge_src(self) -> CompareMergeSrc {
         CompareMergeSrc {
-            l1: self.l1.into_merge_src(),
+            faithful: self.faithful.into_merge_src(),
             flat: self.flat.into_merge_src(),
         }
     }
 
     // glue: N6 step 2 (compare table: L1 decides)
     fn merge_src_len(src: &CompareMergeSrc) -> usize {
-        L1GroupTable::merge_src_len(&src.l1)
+        FaithfulGroupTable::merge_src_len(&src.faithful)
     }
 
     // glue: N6 step 2 (compare table: both merge the same number of groups; counts checked at the end)
@@ -244,12 +246,12 @@ impl GroupTable for CompareGroupTable {
     where
         F: FnMut(&mut [PartialResult], &mut [PartialResult]) -> Result<(), Error>,
     {
-        let n = self.l1.merge_step(&mut src.l1, budget, merge)?;
+        let n = self.faithful.merge_step(&mut src.faithful, budget, merge)?;
         self.flat.merge_step(&mut src.flat, n, |_, _| Ok(()))?;
-        if L1GroupTable::merge_src_len(&src.l1) == 0 {
+        if FaithfulGroupTable::merge_src_len(&src.faithful) == 0 {
             let rest = FlatGroupTable::merge_src_len(&src.flat);
             self.flat.merge_step(&mut src.flat, rest, |_, _| Ok(()))?;
-            if self.l1.group_count() != self.flat.group_count() {
+            if self.faithful.group_count() != self.flat.group_count() {
                 self.ctx.report("merged group count", b"", 0, 0)?;
             }
         }
@@ -259,29 +261,29 @@ impl GroupTable for CompareGroupTable {
     // glue: N6 step 2 (compare table: the final counts, spec §4.4)
     fn into_emit_src(self) -> CompareEmitSrc {
         let ctx = &self.ctx;
-        let (l1, flat) = (self.l1.group_count(), self.flat.group_count());
+        let (faithful, flat) = (self.faithful.group_count(), self.flat.group_count());
         let mut pending = None;
-        if l1 != flat {
+        if faithful != flat {
             pending = ctx.report("final worker group count", b"", 0, 0).err();
         }
-        ctx.final_l1.fetch_add(l1, Ordering::SeqCst);
+        ctx.final_faithful.fetch_add(faithful, Ordering::SeqCst);
         ctx.final_flat.fetch_add(flat, Ordering::SeqCst);
         let started = ctx.final_started.fetch_add(1, Ordering::SeqCst) + 1;
         if started == ctx.final_workers.load(Ordering::SeqCst)
-            && ctx.final_l1.load(Ordering::SeqCst) != ctx.final_flat.load(Ordering::SeqCst)
+            && ctx.final_faithful.load(Ordering::SeqCst) != ctx.final_flat.load(Ordering::SeqCst)
             && let Err(err) = ctx.report("statement group count", b"", 0, 0)
         {
             pending.get_or_insert(err);
         }
         CompareEmitSrc {
-            l1: self.l1.into_emit_src(),
+            faithful: self.faithful.into_emit_src(),
             pending,
         }
     }
 
     // glue: N6 step 2 (compare table)
     fn emit_src_len(src: &CompareEmitSrc) -> usize {
-        L1GroupTable::emit_src_len(&src.l1) + usize::from(src.pending.is_some())
+        FaithfulGroupTable::emit_src_len(&src.faithful) + usize::from(src.pending.is_some())
     }
 
     // glue: N6 step 2 (compare table: L1's emission after a pending compare-strict error)
@@ -296,12 +298,12 @@ impl GroupTable for CompareGroupTable {
         if let Some(err) = src.pending.take() {
             return Err(err);
         }
-        L1GroupTable::emit_step(&mut src.l1, budget, emit)
+        FaithfulGroupTable::emit_step(&mut src.faithful, budget, emit)
     }
 
     // glue: N6 step 2 (compare table)
     fn clear_and_shrink(&mut self) {
-        self.l1.clear_and_shrink();
+        self.faithful.clear_and_shrink();
         self.flat.clear_and_shrink();
     }
 }

@@ -18,13 +18,13 @@ use crate::aggfuncs::{AggFunc, PartialResult};
 
 use super::super::agg_hash_executor::nil_agg_func;
 use super::compare::CompareGroupTable;
+use super::faithful::FaithfulGroupTable;
 use super::flat::FlatGroupTable;
-use super::l1::L1GroupTable;
 use super::{GroupTable, KernelCtx, KernelTable};
 
 /// The groups of an input table being merged, of the statement's kernel.
 pub(crate) enum MergeSrc {
-    L1(<L1GroupTable as GroupTable>::MergeSrc),
+    Faithful(<FaithfulGroupTable as GroupTable>::MergeSrc),
     Flat(<FlatGroupTable as GroupTable>::MergeSrc),
     Compare(<CompareGroupTable as GroupTable>::MergeSrc),
 }
@@ -34,7 +34,7 @@ impl MergeSrc {
     // glue: N6 step 2 (kernel dispatch)
     pub(crate) fn len(&self) -> usize {
         match self {
-            MergeSrc::L1(s) => L1GroupTable::merge_src_len(s),
+            MergeSrc::Faithful(s) => FaithfulGroupTable::merge_src_len(s),
             MergeSrc::Flat(s) => FlatGroupTable::merge_src_len(s),
             MergeSrc::Compare(s) => CompareGroupTable::merge_src_len(s),
         }
@@ -43,7 +43,7 @@ impl MergeSrc {
 
 /// The groups of the result table being emitted, of the statement's kernel.
 pub(crate) enum EmitSrc {
-    L1(<L1GroupTable as GroupTable>::EmitSrc),
+    Faithful(<FaithfulGroupTable as GroupTable>::EmitSrc),
     Flat(<FlatGroupTable as GroupTable>::EmitSrc),
     Compare(<CompareGroupTable as GroupTable>::EmitSrc),
 }
@@ -53,7 +53,7 @@ impl EmitSrc {
     // glue: N6 step 2 (kernel dispatch)
     pub(crate) fn len(&self) -> usize {
         match self {
-            EmitSrc::L1(s) => L1GroupTable::emit_src_len(s),
+            EmitSrc::Faithful(s) => FaithfulGroupTable::emit_src_len(s),
             EmitSrc::Flat(s) => FlatGroupTable::emit_src_len(s),
             EmitSrc::Compare(s) => CompareGroupTable::emit_src_len(s),
         }
@@ -139,7 +139,9 @@ impl HashAggFinalCore {
             Some(input.into_merge_src())
         }
         match (&mut self.partial_result_map, input) {
-            (KernelTable::L1(d), KernelTable::L1(i)) => begin(d, i).map(MergeSrc::L1),
+            (KernelTable::Faithful(d), KernelTable::Faithful(i)) => {
+                begin(d, i).map(MergeSrc::Faithful)
+            }
             (KernelTable::Flat(d), KernelTable::Flat(i)) => begin(d, i).map(MergeSrc::Flat),
             (KernelTable::Compare(d), KernelTable::Compare(i)) => {
                 begin(d, i).map(MergeSrc::Compare)
@@ -158,7 +160,7 @@ impl HashAggFinalCore {
         eval_ctx: &dyn EvalContext,
     ) -> Result<usize, Error> {
         match (&mut self.partial_result_map, src) {
-            (KernelTable::L1(d), MergeSrc::L1(s)) => {
+            (KernelTable::Faithful(d), MergeSrc::Faithful(s)) => {
                 merge_step_in(d, s, budget, agg_funcs, eval_ctx)
             }
             (KernelTable::Flat(d), MergeSrc::Flat(s)) => {
@@ -180,7 +182,7 @@ impl HashAggFinalCore {
             std::mem::replace(t, empty).into_emit_src()
         }
         match &mut self.partial_result_map {
-            KernelTable::L1(t) => EmitSrc::L1(take(t, alloc)),
+            KernelTable::Faithful(t) => EmitSrc::Faithful(take(t, alloc)),
             KernelTable::Flat(t) => EmitSrc::Flat(take(t, alloc)),
             KernelTable::Compare(t) => EmitSrc::Compare(take(t, alloc)),
         }
@@ -200,7 +202,9 @@ impl HashAggFinalCore {
         eval_ctx: &dyn EvalContext,
     ) -> Result<(usize, bool), Error> {
         match src {
-            EmitSrc::L1(s) => emit_step_in::<L1GroupTable>(s, result, budget, agg_funcs, eval_ctx),
+            EmitSrc::Faithful(s) => {
+                emit_step_in::<FaithfulGroupTable>(s, result, budget, agg_funcs, eval_ctx)
+            }
             EmitSrc::Flat(s) => {
                 emit_step_in::<FlatGroupTable>(s, result, budget, agg_funcs, eval_ctx)
             }
@@ -214,7 +218,7 @@ impl HashAggFinalCore {
     // glue: N6 step 1 (Rule 14 split: release of partialResultMap in HashAggFinalWorker.cleanup)
     pub(crate) fn clear_and_shrink(&mut self) {
         match &mut self.partial_result_map {
-            KernelTable::L1(t) => t.clear_and_shrink(),
+            KernelTable::Faithful(t) => t.clear_and_shrink(),
             KernelTable::Flat(t) => t.clear_and_shrink(),
             KernelTable::Compare(t) => t.clear_and_shrink(),
         }

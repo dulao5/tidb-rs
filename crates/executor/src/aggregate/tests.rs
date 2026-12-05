@@ -457,12 +457,12 @@ async fn build_stream_agg_approx_count_distinct() {
 /// The kernels every HashAgg test runs under (N6 spec §6.1 C1): the faithful port, the flat
 /// table, and both with any disagreement failing the statement.
 pub(crate) const KERNELS: [HashAggKernel; 3] = [
-    HashAggKernel::L1,
+    HashAggKernel::Faithful,
     HashAggKernel::Flat,
     HashAggKernel::CompareStrict,
 ];
 
-/// Sets the kernel and a fixed hash seed of the hash aggregations built on this thread until
+/// Sets the kernel and a fixed hash seed of the hash aggregations opened on this thread until
 /// dropped.
 pub(crate) struct KernelGuard;
 
@@ -2068,16 +2068,22 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
             .unwrap(),
         );
         // Send two partial maps so mergeInputIntoResultMap enters the merge loop, and arm KILL.
-        let mut m1 = super::core::l1::L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()), &());
-        let mut m2 = super::core::l1::L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()), &());
+        let mut m1 = super::core::faithful::FaithfulGroupTable::new_in(
+            ColAlloc::Tracked(alloc.clone()),
+            &(),
+        );
+        let mut m2 = super::core::faithful::FaithfulGroupTable::new_in(
+            ColAlloc::Tracked(alloc.clone()),
+            &(),
+        );
         m1.find_or_insert_new(&[1u8], 0, &[], 0).unwrap();
         m2.find_or_insert_new(&[2u8], 0, &[], 0).unwrap();
         input_tx
-            .send(super::core::KernelTable::L1(m1))
+            .send(super::core::KernelTable::Faithful(m1))
             .await
             .unwrap();
         input_tx
-            .send(super::core::KernelTable::L1(m2))
+            .send(super::core::KernelTable::Faithful(m2))
             .await
             .unwrap();
         drop(input_tx);
@@ -2094,7 +2100,7 @@ async fn hash_agg_reopen_asymmetric_concurrency_nil_and_kill_once() {
             ),
             core: super::core::HashAggFinalCore::new_in(
                 ColAlloc::Global,
-                &super::core::KernelCtx::L1,
+                &super::core::KernelCtx::Faithful,
             ),
             input_rx,
             output_tx,
@@ -2417,14 +2423,14 @@ async fn hash_agg_final_worker_empty_map_merge_drops_tracked_alloc_once() {
 /// N6 microbenchmark (spec `specs/exceptions/N6-hashagg/spec.md` §6.3 P1). The data shape
 /// of Go's `BenchmarkAggGroupByNDV` (`pkg/executor/benchmark_test.go`): 10⁶ rows of `(g, v
 /// DOUBLE)` with `g` cycling through NDV values, `SUM(v)` + `FIRST_ROW(v)` grouped by `g`,
-/// concurrency 1 (unparallel) and 5 (5 partial, 5 final workers), for each kernel (`l1`,
-/// `n6`) and key type (`int`: BIGINT; `str`: a 16-byte VARCHAR under `utf8mb4_bin`). Prints
+/// concurrency 1 (unparallel) and 5 (5 partial, 5 final workers), for each kernel (`faithful`,
+/// `flat`) and key type (`int`: BIGINT; `str`: a 16-byte VARCHAR under `utf8mb4_bin`). Prints
 /// per case the median and spread of `HASHAGG_BENCH_RUNS` runs (default 7) of the wall time
 /// and of the process CPU time (`getrusage`), and the median peak of the operator's memory
 /// tracker (the group tables, the partial results and a few chunks); it asserts nothing.
 ///
 /// `cargo test -p tidb-executor --release --lib hashagg_bench -- --ignored --nocapture`
-/// (`HASHAGG_BENCH_NDV=1000,100000`, `HASHAGG_BENCH_KERNELS=l1,n6`, `HASHAGG_BENCH_KEYS=int,str`,
+/// (`HASHAGG_BENCH_NDV=1000,100000`, `HASHAGG_BENCH_KERNELS=faithful,flat`, `HASHAGG_BENCH_KEYS=int,str`,
 /// `HASHAGG_BENCH_CONC=1,5` to select cases).
 // glue: N6 step 1 (P1 microbenchmark; a test because the mock session is crate-private)
 #[test]
@@ -2450,7 +2456,7 @@ fn hashagg_bench() {
     }
     let runs: usize = list("HASHAGG_BENCH_RUNS", "7")[0];
     let ndvs: Vec<usize> = list("HASHAGG_BENCH_NDV", "10,1000,100000,1000000");
-    let kernels: Vec<String> = list("HASHAGG_BENCH_KERNELS", "l1,n6");
+    let kernels: Vec<String> = list("HASHAGG_BENCH_KERNELS", "faithful,flat");
     let keys: Vec<String> = list("HASHAGG_BENCH_KEYS", "int,str");
     let concs: Vec<i64> = list("HASHAGG_BENCH_CONC", "1,5");
     let rt = tokio::runtime::Builder::new_multi_thread()

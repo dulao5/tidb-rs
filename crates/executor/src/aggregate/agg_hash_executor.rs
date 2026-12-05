@@ -158,7 +158,7 @@ pub struct HashAggExec {
     /// The single-threaded algorithm state (`partialResultMap`, `groupSet`, `groupKeys`,
     /// `cursor4GroupKey`).
     unparallel_core: HashAggUnparallelCore,
-    /// The group-table kernel, read when built; the hash seed is drawn in `Open` (N6).
+    /// The group-table kernel and its hash seed, both set in `Open` (N6).
     pub(crate) kernel: KernelCtx,
     pub group_by_items: Vec<ExprRef>,
 
@@ -243,7 +243,7 @@ pub fn new_hash_agg_exec(
         partial_agg_funcs: Vec::new(),
         final_agg_funcs: Vec::new(),
         unparallel_core: HashAggUnparallelCore::new(),
-        kernel: KernelCtx::current(),
+        kernel: KernelCtx::Faithful,
         group_by_items,
         finish_rx: None,
         final_output_tx: None,
@@ -525,7 +525,7 @@ impl HashAggExec {
         }
 
         self.mem_tracker.reset()?;
-        self.kernel.renew();
+        self.kernel.open().map_err(Error::plain)?;
 
         if self.track_aggregate_memory_usage
             && let Some(parent) = &ctx.stmt.mem_tracker

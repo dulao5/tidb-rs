@@ -1,32 +1,32 @@
 //! The kernel switch (spec `specs/exceptions/N6-hashagg/spec.md` §4.4): which group table a
 //! hash aggregation uses, chosen once per statement.
 //!
-//! The process-wide value is set at start-up from `--hashagg-kernel` /
-//! `TIDB_RS_HASHAGG_KERNEL` (`crates/poc/server/src/main.rs`); `HashAggExec` reads it when it
-//! is built and draws the statement's hash seed when it is opened ([`KernelCtx`]). There is no
-//! system variable (spec §9.2 item 1).
+//! The process-wide value comes from the environment variable `TIDB_RS_HASHAGG_KERNEL`, read
+//! once per process; unset or empty means `faithful`, an unknown value fails every hash
+//! aggregation's `Open` (no silent fallback). `HashAggExec` reads the kernel and draws the
+//! statement's hash seed when it is opened ([`KernelCtx::open`]). There is no system variable
+//! (spec §9.2 item 1).
 
 use std::cell::Cell;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use tidb_chunk::ColAlloc;
 
 use super::GroupTable;
 use super::compare::{CompareCtx, CompareGroupTable};
+use super::faithful::FaithfulGroupTable;
 use super::flat::{FlatGroupTable, FlatHasher};
-use super::l1::L1GroupTable;
 
-/// The hash aggregation kernel (`--hashagg-kernel`).
+/// The hash aggregation kernel (`TIDB_RS_HASHAGG_KERNEL`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HashAggKernel {
-    /// The faithful port (`l1`, the default).
+    /// The faithful port of Go's table (L1; `faithful`, the default).
     #[default]
-    L1,
-    /// The flat group table (`n6`).
+    Faithful,
+    /// The flat group table (N6; `flat`).
     Flat,
-    /// Both on the same keys, L1's result, disagreements logged (`compare`).
+    /// Both on the same keys, the faithful kernel's result, disagreements logged (`compare`).
     Compare,
     /// As `Compare`, a disagreement fails the statement (`compare-strict`).
     CompareStrict,
@@ -35,49 +35,55 @@ pub enum HashAggKernel {
 impl FromStr for HashAggKernel {
     type Err = String;
 
-    // glue: N6 step 2 (--hashagg-kernel values, spec §4.4)
+    // glue: N6 step 2 (TIDB_RS_HASHAGG_KERNEL values, spec §4.4)
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "l1" => Ok(HashAggKernel::L1),
-            "n6" => Ok(HashAggKernel::Flat),
+            "faithful" => Ok(HashAggKernel::Faithful),
+            "flat" => Ok(HashAggKernel::Flat),
             "compare" => Ok(HashAggKernel::Compare),
             "compare-strict" => Ok(HashAggKernel::CompareStrict),
             other => Err(format!(
-                "unknown hash aggregation kernel {other:?} (want l1, n6, compare or compare-strict)"
+                "unknown hash aggregation kernel {other:?} (want faithful, flat, compare or compare-strict)"
             )),
         }
     }
 }
 
-static KERNEL: AtomicU8 = AtomicU8::new(0);
+/// The environment variable that selects the kernel (spec §4.4).
+pub const HASHAGG_KERNEL_ENV: &str = "TIDB_RS_HASHAGG_KERNEL";
+
+static KERNEL: OnceLock<Result<HashAggKernel, String>> = OnceLock::new();
 
 thread_local! {
-    /// Test hooks: the kernel and the hash seed of the hash aggregations built on this thread.
+    /// Test hooks: the kernel and the hash seed of the hash aggregations opened on this thread.
     static TEST_KERNEL: Cell<Option<HashAggKernel>> = const { Cell::new(None) };
     static TEST_SEED: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Sets the process-wide kernel (start-up).
+/// Parses a `TIDB_RS_HASHAGG_KERNEL` value; unset or empty is the default kernel.
 // glue: N6 step 2 (kernel switch, spec §4.4)
-pub fn set_hashagg_kernel(k: HashAggKernel) {
-    KERNEL.store(k as u8, Ordering::SeqCst);
+pub(crate) fn parse_kernel_env(v: Option<&str>) -> Result<HashAggKernel, String> {
+    match v {
+        None | Some("") => Ok(HashAggKernel::default()),
+        Some(v) => v
+            .parse()
+            .map_err(|e: String| format!("invalid {HASHAGG_KERNEL_ENV}: {e}")),
+    }
 }
 
-/// The kernel a hash aggregation built now uses.
+/// The kernel a hash aggregation opened now uses: `TIDB_RS_HASHAGG_KERNEL`, read once per
+/// process; an unknown value is an error.
 // glue: N6 step 2 (kernel switch, spec §4.4)
-pub fn hashagg_kernel() -> HashAggKernel {
+pub fn hashagg_kernel() -> Result<HashAggKernel, String> {
     if let Some(k) = TEST_KERNEL.with(Cell::get) {
-        return k;
+        return Ok(k);
     }
-    match KERNEL.load(Ordering::SeqCst) {
-        1 => HashAggKernel::Flat,
-        2 => HashAggKernel::Compare,
-        3 => HashAggKernel::CompareStrict,
-        _ => HashAggKernel::L1,
-    }
+    KERNEL
+        .get_or_init(|| parse_kernel_env(std::env::var(HASHAGG_KERNEL_ENV).ok().as_deref()))
+        .clone()
 }
 
-/// Test hook: the kernel of the hash aggregations built on this thread (`None`: the
+/// Test hook: the kernel of the hash aggregations opened on this thread (`None`: the
 /// process-wide one).
 // glue: N6 step 2 (test hook)
 #[cfg(test)]
@@ -96,22 +102,23 @@ pub(crate) fn set_test_seed(seed: Option<u64>) {
 /// `HashAggExec` is opened, shared by all its workers).
 #[derive(Clone)]
 pub(crate) enum KernelCtx {
-    L1,
+    Faithful,
     Flat(FlatHasher),
     Compare(Arc<CompareCtx>),
 }
 
 impl KernelCtx {
-    /// The kernel of a hash aggregation built now (the seed is drawn by [`Self::renew`]).
-    // glue: N6 step 2 (kernel read when HashAggExec is built)
-    pub(crate) fn current() -> Self {
-        Self::with_seed(hashagg_kernel(), 0)
+    /// The kernel of a hash aggregation opened now, with seed 0 (tests).
+    // glue: N6 step 2 (for tests)
+    #[cfg(test)]
+    pub(crate) fn current() -> Result<Self, String> {
+        Ok(Self::with_seed(hashagg_kernel()?, 0))
     }
 
     // glue: N6 step 2 (per-statement kernel state)
     fn with_seed(kind: HashAggKernel, seed: u64) -> Self {
         match kind {
-            HashAggKernel::L1 => KernelCtx::L1,
+            HashAggKernel::Faithful => KernelCtx::Faithful,
             HashAggKernel::Flat => KernelCtx::Flat(FlatHasher::new(seed)),
             HashAggKernel::Compare => KernelCtx::Compare(Arc::new(CompareCtx::new(seed, false))),
             HashAggKernel::CompareStrict => {
@@ -122,21 +129,24 @@ impl KernelCtx {
 
     /// The kind of the kernel.
     // glue: N6 step 2 (kernel switch)
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> HashAggKernel {
         match self {
-            KernelCtx::L1 => HashAggKernel::L1,
+            KernelCtx::Faithful => HashAggKernel::Faithful,
             KernelCtx::Flat(_) => HashAggKernel::Flat,
             KernelCtx::Compare(c) if c.strict => HashAggKernel::CompareStrict,
             KernelCtx::Compare(_) => HashAggKernel::Compare,
         }
     }
 
-    /// Fresh per-statement state with a new random hash seed (`HashAggExec.Open`).
-    // glue: N6 step 2 (the statement's hash seed, spec §4.3 step 2)
-    pub(crate) fn renew(&mut self) {
-        let kind = self.kind();
-        if kind == HashAggKernel::L1 {
-            return;
+    /// The statement's kernel and a new random hash seed (`HashAggExec.Open`): reads the
+    /// process-wide kernel, failing on an invalid `TIDB_RS_HASHAGG_KERNEL`.
+    // glue: N6 step 2 (the statement's kernel and hash seed, spec §4.3 step 2, §4.4)
+    pub(crate) fn open(&mut self) -> Result<(), String> {
+        let kind = hashagg_kernel()?;
+        if kind == HashAggKernel::Faithful {
+            *self = KernelCtx::Faithful;
+            return Ok(());
         }
         let seed = TEST_SEED
             .with(Cell::get)
@@ -161,6 +171,7 @@ impl KernelCtx {
                 );
             }
         }
+        Ok(())
     }
 
     /// The compare mode's state (tests).
@@ -176,7 +187,7 @@ impl KernelCtx {
 
 /// A group table of one of the kernels: what a partial worker sends to a final worker.
 pub(crate) enum KernelTable {
-    L1(L1GroupTable),
+    Faithful(FaithfulGroupTable),
     Flat(FlatGroupTable),
     Compare(CompareGroupTable),
 }
@@ -186,7 +197,7 @@ impl KernelTable {
     // glue: N6 step 2 (kernel dispatch)
     pub(crate) fn new_in(alloc: ColAlloc, kernel: &KernelCtx) -> Self {
         match kernel {
-            KernelCtx::L1 => KernelTable::L1(L1GroupTable::new_in(alloc, &())),
+            KernelCtx::Faithful => KernelTable::Faithful(FaithfulGroupTable::new_in(alloc, &())),
             KernelCtx::Flat(h) => KernelTable::Flat(FlatGroupTable::new_in(alloc, h)),
             KernelCtx::Compare(c) => KernelTable::Compare(CompareGroupTable::new_in(alloc, c)),
         }
@@ -216,7 +227,7 @@ impl<T: GroupTable> KernelParts<T> {
 
 /// A partial worker's tables of the statement's kernel (`partialResultsMap`).
 pub(crate) enum Partitions {
-    L1(KernelParts<L1GroupTable>),
+    Faithful(KernelParts<FaithfulGroupTable>),
     /// The flat tables and their key buffer.
     Flat(KernelParts<FlatGroupTable>, super::key_batch::KeyBatch),
     Compare(KernelParts<CompareGroupTable>),
@@ -227,7 +238,7 @@ impl Partitions {
     // glue: N6 step 2 (kernel dispatch)
     pub(crate) fn new_in(kernel: &KernelCtx, n: usize, alloc: ColAlloc) -> Self {
         match kernel {
-            KernelCtx::L1 => Partitions::L1(KernelParts::new(n, &alloc, &())),
+            KernelCtx::Faithful => Partitions::Faithful(KernelParts::new(n, &alloc, &())),
             KernelCtx::Flat(h) => {
                 Partitions::Flat(KernelParts::new(n, &alloc, h), Default::default())
             }
@@ -239,7 +250,7 @@ impl Partitions {
     // glue: N6 step 2 (kernel dispatch)
     pub(crate) fn len(&self) -> usize {
         match self {
-            Partitions::L1(p) => p.tables.len(),
+            Partitions::Faithful(p) => p.tables.len(),
             Partitions::Flat(p, _) => p.tables.len(),
             Partitions::Compare(p) => p.tables.len(),
         }
@@ -249,7 +260,7 @@ impl Partitions {
     // glue: N6 step 2 (kernel dispatch)
     pub(crate) fn clear(&mut self) {
         match self {
-            Partitions::L1(p) => p.tables.clear(),
+            Partitions::Faithful(p) => p.tables.clear(),
             Partitions::Flat(p, _) => p.tables.clear(),
             Partitions::Compare(p) => p.tables.clear(),
         }
@@ -259,7 +270,7 @@ impl Partitions {
     // glue: N6 step 2 (kernel dispatch)
     pub(crate) fn take(&mut self) -> Vec<KernelTable> {
         match self {
-            Partitions::L1(p) => p.tables.drain(..).map(KernelTable::L1).collect(),
+            Partitions::Faithful(p) => p.tables.drain(..).map(KernelTable::Faithful).collect(),
             Partitions::Flat(p, _) => p.tables.drain(..).map(KernelTable::Flat).collect(),
             Partitions::Compare(p) => p.tables.drain(..).map(KernelTable::Compare).collect(),
         }

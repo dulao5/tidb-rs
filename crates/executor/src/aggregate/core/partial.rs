@@ -185,7 +185,7 @@ impl HashAggPartialCore {
             rpn: &mut self.rpn,
         };
         match &mut self.partial_results_map {
-            Partitions::L1(p) => update_partial_result(
+            Partitions::Faithful(p) => update_partial_result(
                 s,
                 p,
                 &mut self.group_key_buf,

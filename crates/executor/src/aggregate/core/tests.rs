@@ -208,14 +208,30 @@ fn flat_partition_in_range() {
 #[test]
 fn kernel_names() {
     for (s, k) in [
-        ("l1", HashAggKernel::L1),
-        ("n6", HashAggKernel::Flat),
+        ("faithful", HashAggKernel::Faithful),
+        ("flat", HashAggKernel::Flat),
         ("compare", HashAggKernel::Compare),
         ("compare-strict", HashAggKernel::CompareStrict),
     ] {
         assert_eq!(s.parse::<HashAggKernel>(), Ok(k));
+        assert_eq!(super::kernel::parse_kernel_env(Some(s)), Ok(k));
     }
-    assert!("flat".parse::<HashAggKernel>().is_err());
+    // Unset or empty: the default; anything else is an error, never a silent fallback.
+    assert_eq!(
+        super::kernel::parse_kernel_env(None),
+        Ok(HashAggKernel::Faithful)
+    );
+    assert_eq!(
+        super::kernel::parse_kernel_env(Some("")),
+        Ok(HashAggKernel::Faithful)
+    );
+    for bad in ["l1", "n6", "Flat", " flat", "compare_strict"] {
+        let err = super::kernel::parse_kernel_env(Some(bad)).unwrap_err();
+        assert!(
+            err.starts_with("invalid TIDB_RS_HASHAGG_KERNEL: "),
+            "{bad}: {err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- random schemas
@@ -627,11 +643,11 @@ async fn run_case(case: &Case, kernel: HashAggKernel, seed: u64) -> Outcome {
         )
         .expect("built hash agg");
     assert_eq!(e.is_unparallel_exec, single);
-    assert_eq!(e.kernel.kind(), kernel);
     let ectx = ExecCtx::new(sctx.vars.stmt_ctx_arc());
     let mut rows = Vec::new();
     let mut err = None;
     e.open(&ectx).await.unwrap();
+    assert_eq!(e.kernel.kind(), kernel);
     let mut chk = exec::new_first_chunk(&e);
     loop {
         if let Err(e) = e.next(&ectx, &mut chk).await {
@@ -693,15 +709,15 @@ async fn double_execution(seed: u64, cases: usize, parallel: bool) {
     for n in 0..cases {
         let case = Case::random(&mut rng, parallel);
         let hash_seed = rng.r#gen::<u64>();
-        let l1 = run_case(&case, HashAggKernel::L1, hash_seed).await;
+        let faithful = run_case(&case, HashAggKernel::Faithful, hash_seed).await;
         let flat = run_case(&case, HashAggKernel::Flat, hash_seed).await;
         assert_eq!(
-            l1, flat,
+            faithful, flat,
             "case {n} (seed {seed}, hash seed {hash_seed}): {case:?}"
         );
         if n % 8 == 0 {
             let cmp = run_case(&case, HashAggKernel::CompareStrict, hash_seed).await;
-            assert_eq!(l1, cmp, "case {n} (seed {seed}): {case:?}");
+            assert_eq!(faithful, cmp, "case {n} (seed {seed}): {case:?}");
         }
     }
 }
@@ -747,10 +763,10 @@ async fn double_execution_large_group_counts() {
             final_,
             group_by: true,
         };
-        let l1 = run_case(&case, HashAggKernel::L1, 77).await;
+        let faithful = run_case(&case, HashAggKernel::Faithful, 77).await;
         let flat = run_case(&case, HashAggKernel::Flat, 77).await;
-        assert!(!l1.rows.is_empty());
-        assert!(l1 == flat, "{kind:?} {ngroups} {partial}/{final_}");
+        assert!(!faithful.rows.is_empty());
+        assert!(faithful == flat, "{kind:?} {ngroups} {partial}/{final_}");
     }
 }
 
@@ -934,10 +950,10 @@ async fn edge_long_key_and_final_concurrency_one() {
     // final_concurrency = 1 with many partial workers.
     let rows: Vec<Option<u64>> = (0..500).map(|i| Some(i % 37)).collect();
     let case = rows_case(Kind::Int, &rows, 6, 1, 16);
-    let l1 = run_case(&case, HashAggKernel::L1, 2).await;
-    assert_eq!(l1.rows.len(), 37);
+    let faithful = run_case(&case, HashAggKernel::Faithful, 2).await;
+    assert_eq!(faithful.rows.len(), 37);
     for k in KERNELS {
-        assert_eq!(run_case(&case, k, 2).await, l1, "{k:?}");
+        assert_eq!(run_case(&case, k, 2).await, faithful, "{k:?}");
     }
 }
 
@@ -1043,7 +1059,9 @@ async fn memory_quota_same_error_every_kernel() {
 async fn each_kernel_switches_the_kernel() {
     let seen = std::sync::Mutex::new(Vec::new());
     each_kernel(|| async {
-        seen.lock().unwrap().push(KernelCtx::current().kind());
+        seen.lock()
+            .unwrap()
+            .push(KernelCtx::current().unwrap().kind());
     })
     .await;
     assert_eq!(*seen.lock().unwrap(), KERNELS.to_vec());

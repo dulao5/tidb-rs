@@ -30,8 +30,8 @@ use crate::exec::ExecCtx;
 
 use super::super::agg_hash_executor::{nil_agg_func, tracked_key_box};
 use super::compare::CompareGroupTable;
+use super::faithful::FaithfulGroupTable;
 use super::flat::FlatGroupTable;
-use super::l1::L1GroupTable;
 use super::{AggCtx, GroupTable, KernelCtx, KeyBuffer};
 
 /// The algorithm state of the single-threaded `HashAggExec` with table `T` (Go's
@@ -55,7 +55,7 @@ pub(crate) struct UnparallelIn<T: GroupTable> {
 
 /// The single-threaded state of the statement's kernel.
 enum Kernel {
-    L1(UnparallelIn<L1GroupTable>),
+    Faithful(UnparallelIn<FaithfulGroupTable>),
     Flat(UnparallelIn<FlatGroupTable>),
     Compare(UnparallelIn<CompareGroupTable>),
 }
@@ -68,7 +68,7 @@ pub(crate) struct HashAggUnparallelCore {
 macro_rules! dispatch {
     ($self:expr, $u:ident => $e:expr) => {
         match &mut $self.k {
-            Kernel::L1($u) => $e,
+            Kernel::Faithful($u) => $e,
             Kernel::Flat($u) => $e,
             Kernel::Compare($u) => $e,
         }
@@ -414,7 +414,7 @@ impl HashAggUnparallelCore {
     // glue: N6 step 1 (Rule 14 split: unparallel core)
     pub(crate) fn new() -> Self {
         HashAggUnparallelCore {
-            k: Kernel::L1(UnparallelIn::new(())),
+            k: Kernel::Faithful(UnparallelIn::new(())),
         }
     }
 
@@ -423,7 +423,7 @@ impl HashAggUnparallelCore {
     // glue: N6 step 2 (kernel dispatch of the container reset)
     pub(crate) fn reset(&mut self, alloc: ColAlloc, kernel: &KernelCtx) {
         match (&mut self.k, kernel) {
-            (Kernel::L1(u), KernelCtx::L1) => u.reset(alloc),
+            (Kernel::Faithful(u), KernelCtx::Faithful) => u.reset(alloc),
             (Kernel::Flat(u), KernelCtx::Flat(h)) => {
                 u.ctx = h.clone();
                 u.reset(alloc);
@@ -434,7 +434,7 @@ impl HashAggUnparallelCore {
             }
             (k, kernel) => {
                 *k = match kernel {
-                    KernelCtx::L1 => Kernel::L1(UnparallelIn::new(())),
+                    KernelCtx::Faithful => Kernel::Faithful(UnparallelIn::new(())),
                     KernelCtx::Flat(h) => Kernel::Flat(UnparallelIn::new(h.clone())),
                     KernelCtx::Compare(c) => Kernel::Compare(UnparallelIn::new(Arc::clone(c))),
                 };

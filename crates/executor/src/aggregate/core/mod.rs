@@ -11,7 +11,7 @@
 //! - [`unparallel`] runs the per-row body of `HashAggExec.execute` and the output part of
 //!   `HashAggExec.unparallelExec`.
 //!
-//! Three group tables implement the trait: [`l1::L1GroupTable`] (the faithful port, Go's
+//! Three group tables implement the trait: [`l1::FaithfulGroupTable`] (the faithful port, Go's
 //! `AggPartialResultMapper`), [`flat::FlatGroupTable`] (the flat table of the exception, §4.3) and
 //! [`compare::CompareGroupTable`] (both on the same keys, §4.4). The kernel is chosen once per
 //! statement ([`kernel`]); the shells hold the non-generic wrappers ([`HashAggPartialCore`],
@@ -38,11 +38,11 @@ use tidb_sessionctx::errctx::Context as ErrCtx;
 use crate::aggfuncs::{AggFunc, PartialResult};
 
 pub(crate) mod compare;
+pub(crate) mod faithful;
 pub(crate) mod final_;
 pub(crate) mod flat;
 pub(crate) mod kernel;
 pub(crate) mod key_batch;
-pub(crate) mod l1;
 pub(crate) mod partial;
 pub(crate) mod unparallel;
 
@@ -50,7 +50,7 @@ pub(crate) mod unparallel;
 mod tests;
 
 pub(crate) use final_::HashAggFinalCore;
-pub use kernel::{HashAggKernel, set_hashagg_kernel};
+pub use kernel::{HASHAGG_KERNEL_ENV, HashAggKernel, hashagg_kernel};
 pub(crate) use kernel::{KernelCtx, KernelTable, Partitions};
 pub(crate) use partial::HashAggPartialCore;
 pub(crate) use unparallel::HashAggUnparallelCore;

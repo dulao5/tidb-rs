@@ -30,7 +30,7 @@ use super::super::agg_util::{get_group_key, get_group_key_mem_usage, murmur3_sum
 use super::{GroupTable, KeyBuffer};
 
 /// The groups of an L1 table moved out by its consuming iterator.
-pub(crate) type L1Groups = <hashbrown::HashMap<
+pub(crate) type FaithfulGroups = <hashbrown::HashMap<
     AllocBox<[u8], ColAlloc>,
     AllocVec<PartialResult, ColAlloc>,
     hashbrown::DefaultHashBuilder,
@@ -39,11 +39,11 @@ pub(crate) type L1Groups = <hashbrown::HashMap<
 
 /// The L1 group table: Go's `aggfuncs.AggPartialResultMapper`, with keys, partial-result
 /// slices and the table allocated in the table's `ColAlloc` (A1).
-pub(crate) struct L1GroupTable {
+pub(crate) struct FaithfulGroupTable {
     m: AggPartialResultMapper<ColAlloc>,
 }
 
-impl L1GroupTable {
+impl FaithfulGroupTable {
     /// Inserts group `key`, which is not in the table, with freshly allocated partial results.
     // glue: N6 step 1 (Rule 14 split: L1 table, the new-group allocation of getPartialResults / getPartialResultsOfEachRow)
     fn insert_new_group(
@@ -71,17 +71,17 @@ impl L1GroupTable {
     }
 }
 
-impl GroupTable for L1GroupTable {
+impl GroupTable for FaithfulGroupTable {
     type Ctx = ();
     type Gid = ();
     type KeyBuf = Vec<Vec<u8>>;
-    type MergeSrc = L1Groups;
-    type EmitSrc = L1Groups;
+    type MergeSrc = FaithfulGroups;
+    type EmitSrc = FaithfulGroups;
     const ORDERED: bool = false;
 
     // glue: N6 step 1 (Rule 14 split: L1 table, NewAggPartialResultMapper in an allocator)
     fn new_in(alloc: ColAlloc, _ctx: &()) -> Self {
-        L1GroupTable {
+        FaithfulGroupTable {
             m: new_agg_partial_result_mapper_in(alloc, 0),
         }
     }
@@ -146,19 +146,19 @@ impl GroupTable for L1GroupTable {
     }
 
     // glue: N6 step 1 (Rule 14 split: L1 table, consuming iteration of the map)
-    fn into_merge_src(self) -> L1Groups {
+    fn into_merge_src(self) -> FaithfulGroups {
         self.m.m.into_iter()
     }
 
     // glue: N6 step 2 (L1 table: groups left in the consuming iterator)
-    fn merge_src_len(src: &L1Groups) -> usize {
+    fn merge_src_len(src: &FaithfulGroups) -> usize {
         src.len()
     }
 
     // glue: N6 step 1 (Rule 14 split: budgeted merge loop of HashAggFinalWorker.mergeInputIntoResultMap)
     fn merge_step<F>(
         &mut self,
-        src: &mut L1Groups,
+        src: &mut FaithfulGroups,
         budget: usize,
         mut merge: F,
     ) -> Result<usize, Error>
@@ -182,17 +182,21 @@ impl GroupTable for L1GroupTable {
     }
 
     // glue: N6 step 1 (Rule 14 split: drain of HashAggFinalWorker.generateResultAndSend)
-    fn into_emit_src(self) -> L1Groups {
+    fn into_emit_src(self) -> FaithfulGroups {
         self.m.m.into_iter()
     }
 
     // glue: N6 step 2 (L1 table: groups left in the consuming iterator)
-    fn emit_src_len(src: &L1Groups) -> usize {
+    fn emit_src_len(src: &FaithfulGroups) -> usize {
         src.len()
     }
 
     // glue: N6 step 1 (Rule 14 split: budgeted emit loop of HashAggFinalWorker.generateResultAndSend)
-    fn emit_step<F>(src: &mut L1Groups, budget: usize, mut emit: F) -> Result<(usize, bool), Error>
+    fn emit_step<F>(
+        src: &mut FaithfulGroups,
+        budget: usize,
+        mut emit: F,
+    ) -> Result<(usize, bool), Error>
     where
         F: FnMut(&mut [PartialResult]) -> Result<bool, Error>,
     {

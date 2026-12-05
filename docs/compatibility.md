@@ -125,15 +125,15 @@ Exceptions to the function-by-function port that change no result, warning, erro
 
 ### Hash aggregation kernel (exception N6)
 
-Design in [`specs/exceptions/N6-hashagg/spec.md`](../specs/exceptions/N6-hashagg/spec.md) §4 and §5. tidb-rs has a second hash aggregation group table (a flat table with one 64-bit hash per row), chosen at start-up with `--hashagg-kernel=l1|n6|compare|compare-strict` or `TIDB_RS_HASHAGG_KERNEL` (the environment variable wins). The default is `l1`, the faithful port. There is no system variable.
+Design in [`specs/exceptions/N6-hashagg/spec.md`](../specs/exceptions/N6-hashagg/spec.md) §4 and §5. tidb-rs has a second hash aggregation group table (a flat table with one 64-bit hash per row), chosen per process with the environment variable `TIDB_RS_HASHAGG_KERNEL=faithful|flat|compare|compare-strict`, read once. Unset or empty means `faithful`, the faithful port (the default). An unknown value makes every hash aggregation fail when it is opened; there is no silent fallback. There is no system variable.
 
-| Area | v8.5.8 behavior | tidb-rs behavior with `n6` | Why it is not visible |
+| Area | v8.5.8 behavior | tidb-rs behavior with `flat` | Why it is not visible |
 |---|---|---|---|
 | Which final worker gets a group | `murmur3(key) % final_concurrency` | `((foldhash(key) >> 32) * final_concurrency) >> 32`, with a hash seed drawn per statement | Every group still goes to exactly one final worker; only the assignment differs. |
 | Output order of the parallel path | Go map iteration order (random) | Each final worker emits its groups in first-merge order | The order was already undefined. The single-threaded path emits groups in first-appearance order with every kernel, as Go does. |
-| Memory accounting values (`tidb_mem_quota_query`, spill trigger) | Go's estimated sizes | Real allocated bytes (A1 `TrackedAlloc`, as with `l1`); the flat table uses fewer bytes, so the same quota is reached later | A1 already counts different numbers from Go; checkpoint positions, error codes and texts are unchanged. |
+| Memory accounting values (`tidb_mem_quota_query`, spill trigger) | Go's estimated sizes | Real allocated bytes (A1 `TrackedAlloc`, as with `faithful`); the flat table uses fewer bytes, so the same quota is reached later | A1 already counts different numbers from Go; checkpoint positions, error codes and texts are unchanged. |
 
-`compare` runs both tables on the same keys and returns the `l1` result; a disagreement is logged at `error` (`hash aggregation kernels disagree`). `compare-strict` fails the statement with an internal error instead. These two values are diagnostics for tests and A/B runs.
+`compare` runs both tables on the same keys and returns the `faithful` result; a disagreement is logged at `error` (`hash aggregation kernels disagree`). `compare-strict` fails the statement with an internal error instead. These two values are diagnostics for tests and A/B runs.
 
 ## Transitional gaps (until the session layer is ported)
 
