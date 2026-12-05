@@ -208,11 +208,13 @@ fn rebuild_child_tasks(
 }
 
 /// `child.FindBestTask(pp.GetChildReqProps(j), planCounter, opt)`. Go's nil property is
-/// the inner side of an index join, which builds its inner plan itself: `findBestTask`
-/// returns `(nil, 1, nil)` for it without touching the plan counter. Go's nil task is
-/// `None`; the callers put a placeholder task in its slot, which the index join's
-/// `Attach2Task` never reads (it reads only the outer task).
+/// the inner side of an index join, which builds its inner plan itself: the child returns
+/// `(nil, 1, nil)` for it. `findBestTask4LogicalDataSource` decrements the plan counter
+/// first (`find_best_task.go:1762-1765`); the other plans' `findBestTask` does not
+/// (`:512-514`). Go's nil task is `None`; the callers put a placeholder task in its slot,
+/// which the index join's `Attach2Task` never reads (it reads only the outer task).
 // go-part: findBestTask (the nil property check)
+// go-part: findBestTask4LogicalDataSource (the nil property check)
 fn find_best_task_of_child_prop(
     ctx: &mut PlanCtx<'_>,
     child: PlanId,
@@ -225,6 +227,9 @@ fn find_best_task_of_child_prop(
     // If p is an inner plan in an IndexJoin, the IndexJoin will generate an inner plan by itself,
     // and set inner child prop nil, so here we do nothing.
     let Some(child_prop) = pp.get_child_req_props(j as isize).map(Arc::clone) else {
+        if ctx.arena.downcast_ref::<DataSource>(child).is_some() {
+            plan_counter.dec(1);
+        }
         return Ok((None, 1));
     };
     let (task, cnt) = base::find_best_task(ctx, child, memo, &child_prop, plan_counter, opt)?;

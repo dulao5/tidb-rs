@@ -2,7 +2,9 @@
 //! (VS-Join VSJ-05a, `specs/D10.3-physical-join/spec.md` §11): the column manager's
 //! `CompareRow` / `BuildRangesByRow` (called by the index join executors), its `Copy` /
 //! `MemoryUsage` (plan cloning and the instance plan cache), the mutable range's
-//! `CloneForPlanCache` / `Rebuild` (the plan cache), and the clones of the three index joins.
+//! `CloneForPlanCache` / `Rebuild` and the rebuild of a cached index join plan (the plan
+//! cache), the clones of the three index joins, and the scan-ratio pruning (non-pseudo
+//! statistics, which the govec records do not have).
 //!
 //! Planning itself (candidates, ranges, compare filters, costs, resolved indices) is compared
 //! with Go v8.5.8 by the govec domains findbest and postprocess (the index join records).
@@ -31,12 +33,18 @@ use crate::PlanCtx;
 use crate::base::{PhysicalKind, PhysicalPlan, exhaust_physical_plans};
 use crate::core::index_join_path::{
     ColWithCmpFuncManager, IndexJoinPathInfo, IndexJoinRanges, index_join_path_build,
+    index_join_path_range_info,
 };
 use crate::core::physical_plans::{
-    PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexMergeJoin,
+    BasePhysicalJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexMergeJoin,
+    PhysicalIndexReader, PhysicalIndexScan, PhysicalTableDual,
 };
-use crate::property::PhysicalProperty;
+use crate::core::plan_cache_rebuild::rebuild_range;
+use crate::logicalop::LogicalJoin;
+use crate::physicalop::PhysicalPlanRef;
+use crate::property::{PhysicalProperty, StatsInfo};
 use crate::util::AccessPath;
+use tidb_statistics::HistColl;
 
 /// A BIGINT column with UniqueID `uid` at offset `index` of its row.
 fn col_at(uid: i64, index: isize) -> Arc<Column> {
@@ -190,8 +198,8 @@ fn param_ctx<'a>(vars: &'a mut SessionVars, params: &[Datum], use_cache: bool) -
     PlanCtx::new(vars, expr_ctx)
 }
 
-/// `t1 JOIN t2 ON t1.c1 = t2.c11 WHERE t2.c12 = ?` over the index `t2(c11, c12)`.
-fn param_join_path(ctx: &PlanCtx<'_>) -> (Arc<AccessPath>, Arc<IndexJoinPathInfo>) {
+/// `t1 JOIN t2 ON t1.c1 = t2.c11 WHERE t2.c12 <op> ?` over the index `t2(c11, c12)`.
+fn param_join_path(ctx: &PlanCtx<'_>, op: &str) -> (Arc<AccessPath>, Arc<IndexJoinPathInfo>) {
     let path = Arc::new(AccessPath {
         store_type: kv::TiKV,
         index: Some(Arc::new(IndexInfo {
@@ -207,7 +215,7 @@ fn param_join_path(ctx: &PlanCtx<'_>) -> (Arc<AccessPath>, Arc<IndexJoinPathInfo
     param.param_marker = Some(ParamMarker { order: 0 });
     let pushed = new_function_internal(
         &*ctx.expr_ctx,
-        "eq",
+        op,
         new_field_type(TypeTiny),
         vec![col_expr(12), Arc::new(Expr::Constant(param))],
     )
@@ -227,7 +235,7 @@ fn param_join_path(ctx: &PlanCtx<'_>) -> (Arc<AccessPath>, Arc<IndexJoinPathInfo
 fn mutable_range_is_cloned_and_rebuilt_with_the_new_parameters() {
     let mut vars = session();
     let ctx = param_ctx(&mut vars, &[new_int_datum(5)], true);
-    let (path, info) = param_join_path(&ctx);
+    let (path, info) = param_join_path(&ctx, "eq");
     let (res, empty) = index_join_path_build(&ctx, &path, &info, false).unwrap();
     assert!(!empty);
     let res = res.unwrap();
@@ -264,7 +272,7 @@ fn ranges_without_parameters_are_not_rebuilt() {
     let mut vars = session();
     // The plan cache is not used: the ranges are fixed.
     let ctx = param_ctx(&mut vars, &[new_int_datum(5)], false);
-    let (path, info) = param_join_path(&ctx);
+    let (path, info) = param_join_path(&ctx, "eq");
     let (res, _) = index_join_path_build(&ctx, &path, &info, false).unwrap();
     let mut ranges = res.unwrap().chosen_ranges;
     assert!(matches!(ranges, IndexJoinRanges::Ranges(_)));
@@ -326,4 +334,200 @@ fn index_join_clones_are_deep_and_count_memory_as_go() {
     assert_eq!(c.kind(), PhysicalKind::IndexJoin);
     assert!(imj.memory_usage() > imj_ref.index_join.memory_usage());
     ctx.vars.enable_index_merge_join = false;
+}
+
+/// A cached index join plan of `t1 JOIN t2 ON t1.c1 = t2.c11 AND t2.c12 > ?` (`? = 5`): the
+/// index join over a dual outer side and an index reader of `t2(c11, c12)` on the inner
+/// side, as `constructIndexJoin` / `constructInnerIndexScanTask` build it (the inner scan
+/// has the template ranges and the range info, no access condition).
+fn cached_index_join(ctx: &PlanCtx<'_>) -> PhysicalPlanRef {
+    let (path, info) = param_join_path(ctx, "gt");
+    let (res, _) = index_join_path_build(ctx, &path, &info, false).unwrap();
+    let res = res.unwrap();
+    assert!(matches!(res.chosen_ranges, IndexJoinRanges::Mutable(_)));
+    let range_info = index_join_path_range_info(ctx, &info.outer_join_keys, &res);
+    let mut is = PhysicalIndexScan {
+        idx_cols: path.idx_cols.clone(),
+        idx_col_lens: path.idx_col_lens.clone(),
+        ranges: res.chosen_ranges.range().to_vec(),
+        range_info,
+        ..Default::default()
+    }
+    .init(ctx, 0);
+    is.set_schema(new_schema(vec![col(11), col(12)]));
+    let mut ir = PhysicalIndexReader {
+        index_plan: Some(Arc::new(is)),
+        ..Default::default()
+    }
+    .init(ctx, 0);
+    ir.set_schema(new_schema(vec![col(11), col(12)]));
+    let inner: PhysicalPlanRef = Arc::new(ir);
+    let mut dual = PhysicalTableDual::default().init(ctx, stats(1.0), 0);
+    dual.set_schema(new_schema(vec![col(1), col(2)]));
+    let mut ij = PhysicalIndexJoin {
+        base_join: BasePhysicalJoin {
+            inner_child_idx: 1,
+            outer_join_keys: vec![col(1)],
+            inner_join_keys: vec![col(11)],
+            ..Default::default()
+        },
+        inner_plan: Some(Arc::clone(&inner)),
+        ranges: res.chosen_ranges,
+        key_off2_idx_off: vec![0],
+        ..Default::default()
+    }
+    .init(ctx, stats(10.0), 0, vec![None, None]);
+    ij.set_schema(new_schema(vec![col(1), col(2), col(11), col(12)]));
+    ij.set_children(vec![Arc::new(dual), inner]);
+    Arc::new(ij)
+}
+
+/// The inner index scan of an index join built by [`cached_index_join`].
+fn inner_scan(p: &PhysicalPlanRef) -> &PhysicalIndexScan {
+    let ij = p.as_any().downcast_ref::<PhysicalIndexJoin>().unwrap();
+    let ir = p.children()[ij.inner_child_idx as usize]
+        .as_any()
+        .downcast_ref::<PhysicalIndexReader>()
+        .unwrap();
+    ir.index_plans[0]
+        .as_any()
+        .downcast_ref::<PhysicalIndexScan>()
+        .unwrap()
+}
+
+fn strings(ranges: &[tidb_sessionctx::ranger::types::Range]) -> Vec<String> {
+    ranges
+        .iter()
+        .map(|r| String::from_utf8(r.string()).unwrap())
+        .collect()
+}
+
+/// `rebuildRange` of a cached index join (`plan_cache_rebuild.go:86-101`): the mutable
+/// range is rebuilt for the new parameter (`x.Ranges.Rebuild`) and written into the inner
+/// scan (`updateRange`, ranges and range info); the inner scan is then rebuilt from its own
+/// (empty) access conditions, which overwrites its ranges with the full range but keeps the
+/// range info (Go v8.5.8, spec §11.9 item 12).
+#[test]
+fn cached_index_join_rebuilds_its_ranges_and_the_inner_scan_for_new_parameters() {
+    let mut vars = session();
+    let ctx = param_ctx(&mut vars, &[new_int_datum(5)], true);
+    let cached = cached_index_join(&ctx);
+    let ij = cached.as_any().downcast_ref::<PhysicalIndexJoin>().unwrap();
+    assert_eq!(strings(ij.ranges.range()), vec!["(NULL 5,NULL +inf]"]);
+    let old_info = inner_scan(&cached).range_info.clone();
+    assert_eq!(old_info, "[eq(Column#11, Column#1) gt(Column#12, 5)]");
+    drop(ctx);
+
+    let ctx = param_ctx(&mut vars, &[new_int_datum(7)], true);
+    let mut ctx = ctx;
+    let mut p = Arc::clone(&cached);
+    rebuild_range(&mut ctx, &mut p).unwrap();
+    // The index join's own ranges and range info follow the new parameter.
+    let ij = p.as_any().downcast_ref::<PhysicalIndexJoin>().unwrap();
+    assert_eq!(strings(ij.ranges.range()), vec!["(NULL 7,NULL +inf]"]);
+    let IndexJoinRanges::Mutable(m) = &ij.ranges else {
+        panic!("a mutable range");
+    };
+    let new_info = "[eq(Column#11, Column#1) gt(Column#12, 7)]";
+    assert_eq!(m.range_info, new_info);
+    // updateRange wrote the new range info into the inner scan; its ranges were rebuilt
+    // again from its access conditions (none): the full range.
+    let is = inner_scan(&p);
+    assert_eq!(is.range_info, new_info);
+    assert_eq!(strings(&is.ranges), vec!["[NULL,+inf]"]);
+    // innerPlan follows the new inner child.
+    assert!(Arc::ptr_eq(
+        ij.inner_plan.as_ref().unwrap(),
+        &p.children()[1]
+    ));
+    // The cached plan is untouched.
+    assert_eq!(inner_scan(&cached).range_info, old_info);
+    let cached_ij = cached.as_any().downcast_ref::<PhysicalIndexJoin>().unwrap();
+    assert_eq!(
+        strings(cached_ij.ranges.range()),
+        vec!["(NULL 5,NULL +inf]"]
+    );
+}
+
+/// Statistics of `rows` rows with a histogram collection of `realtime_count`.
+fn hist_stats(rows: f64, realtime_count: i64, pseudo: bool) -> Option<Arc<StatsInfo>> {
+    let mut coll = HistColl::default();
+    coll.realtime_count = realtime_count;
+    coll.pseudo = pseudo;
+    Some(Arc::new(StatsInfo {
+        row_count: rows,
+        hist_coll: Some(Arc::new(coll)),
+        ..Default::default()
+    }))
+}
+
+/// The index join candidates of `t1 JOIN t2 ON t1.c1 = t2.c11` (t2's int handle) with 1000
+/// outer rows, `equal_cond_out_cnt` join rows, t2's real-time count `inner_count` and
+/// `tidb_opt_index_join_max_scan_rows_ratio = threshold` (non-pseudo statistics on both
+/// sides unless `pseudo_inner`).
+fn index_joins_with_scan_ratio(
+    threshold: f64,
+    equal_cond_out_cnt: f64,
+    inner_count: i64,
+    pseudo_inner: bool,
+) -> usize {
+    let mut vars = session();
+    vars.index_join_max_scan_rows_ratio = threshold;
+    let mut ctx = ctx_of(&mut vars);
+    let l = data_source(&mut ctx, 0, None, false);
+    let r = data_source_with_int_pk(&mut ctx, 11);
+    ctx.arena
+        .get_mut(l)
+        .base_mut()
+        .plan
+        .set_stats(hist_stats(1000.0, 1000, false));
+    ctx.arena
+        .get_mut(r)
+        .base_mut()
+        .plan
+        .set_stats(hist_stats(1000.0, inner_count, pseudo_inner));
+    let j = join(&mut ctx, l, r, 0);
+    ctx.arena
+        .downcast_mut::<LogicalJoin>(j)
+        .unwrap()
+        .equal_cond_out_cnt = equal_cond_out_cnt;
+    let (plans, _) = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap();
+    plans
+        .iter()
+        .filter(|p| {
+            matches!(
+                p.kind(),
+                PhysicalKind::IndexJoin
+                    | PhysicalKind::IndexHashJoin
+                    | PhysicalKind::IndexMergeJoin
+            )
+        })
+        .count()
+}
+
+/// `shouldPruneIndexJoinByScanRatio` (`exhaust_physical_plans.go:815-839`): with a hash
+/// join candidate and no index join hint, the index joins are dropped when
+/// `(buildRows + buildRows*probeRowsOne) / (buildRows + innerFullScanRows) >= threshold`,
+/// only with a positive threshold, non-pseudo statistics, at least 100 build rows and
+/// 100000 index join probe rows.
+#[test]
+fn index_joins_are_pruned_by_the_scan_ratio() {
+    // 1000 outer rows, 200 rows per probe: 201000 / (1000 + 1000) = 100.5 >= 10.
+    assert_eq!(index_joins_with_scan_ratio(10.0, 200_000.0, 1000, false), 0);
+    // The same ratio under the threshold 200 keeps them.
+    assert_eq!(
+        index_joins_with_scan_ratio(200.0, 200_000.0, 1000, false),
+        2
+    );
+    // A large inner table: 201000 / (1000 + 1000000) < 10.
+    assert_eq!(
+        index_joins_with_scan_ratio(10.0, 200_000.0, 1_000_000, false),
+        2
+    );
+    // The gates: threshold 0 (the default), fewer than 100000 probe rows, pseudo inner
+    // statistics (with the same real-time count), an unknown inner real-time count.
+    assert_eq!(index_joins_with_scan_ratio(0.0, 200_000.0, 1000, false), 2);
+    assert_eq!(index_joins_with_scan_ratio(10.0, 99_000.0, 1000, false), 2);
+    assert_eq!(index_joins_with_scan_ratio(10.0, 200_000.0, 1000, true), 2);
+    assert_eq!(index_joins_with_scan_ratio(10.0, 200_000.0, 0, false), 2);
 }

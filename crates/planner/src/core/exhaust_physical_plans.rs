@@ -1286,7 +1286,8 @@ fn build_index_join_inner2_table_scan(
             inner_join_keys,
             &outer_join_keys,
             &|path: &AccessPath| path.is_common_handle_path,
-        ) else {
+        )?
+        else {
             return Ok(None);
         };
         key_off2_idx_off = key_offs;
@@ -1472,8 +1473,14 @@ fn build_index_join_inner2_index_scan(
         .arena
         .downcast_ref::<DataSource>(wrapper.ds)
         .expect("a DataSource node");
-    let Some((index_join_result, key_off2_idx_off)) =
-        get_best_index_join_path_result(p, ctx, ds, inner_join_keys, outer_join_keys, &index_valid)
+    let Some((index_join_result, key_off2_idx_off)) = get_best_index_join_path_result(
+        p,
+        ctx,
+        ds,
+        inner_join_keys,
+        outer_join_keys,
+        &index_valid,
+    )?
     else {
         return Ok(None);
     };

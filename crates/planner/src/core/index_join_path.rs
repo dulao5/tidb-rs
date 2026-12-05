@@ -35,6 +35,7 @@ use tidb_expression::constant_fold::maybe_over_optimized4_plan_cache;
 use tidb_expression::scalar_function::new_function;
 use tidb_expression::util::extract_columns;
 use tidb_expression::{Column, EvalState, Expr, ExprRef, Schema, new_schema};
+use tidb_memory::sqlkiller::is_runtime_kill_or_oom_error;
 use tidb_parser::types::{ETInt, UnspecifiedLength};
 use tidb_sessionctx::ranger::context::RangerContext;
 use tidb_sessionctx::ranger::types::{Range, Ranges, ranges_mem_usage};
@@ -1006,6 +1007,11 @@ pub fn index_join_path_remove_useless_eq_in(
 
 /// getBestIndexJoinPathResult tries to iterate all possible access paths of the inner child and builds
 /// index join path for each access path. It returns the best index join path result and the mapping.
+///
+/// Go logs the error of `indexJoinPathBuild` and tries the next path. Two kinds of `Err`
+/// are not Go errors and abort the statement instead, as in Go: the kill / OOM error of the
+/// statement's memory tracker (Go's `sc.MemTracker.Consume` panics with it, N3 3.4) and a
+/// boundary stub (`blocked`).
 // go: getBestIndexJoinPathResult L1 [M-CTX]
 pub fn get_best_index_join_path_result(
     join: &LogicalJoin,
@@ -1014,7 +1020,7 @@ pub fn get_best_index_join_path_result(
     inner_join_keys: &[Arc<Column>],
     outer_join_keys: &[Arc<Column>],
     check_path_valid: &dyn Fn(&AccessPath) -> bool,
-) -> Option<(IndexJoinPathResult, Vec<isize>)> {
+) -> Result<Option<(IndexJoinPathResult, Vec<isize>)>, Error> {
     let index_join_info = Arc::new(IndexJoinPathInfo {
         join_other_conditions: join.other_conditions.clone(),
         outer_join_keys: outer_join_keys.to_vec(),
@@ -1028,8 +1034,14 @@ pub fn get_best_index_join_path_result(
         if check_path_valid(path) {
             let path = Arc::new(path.clone());
             let result = match index_join_path_build(sctx, &path, &index_join_info, false) {
-                Ok((_, true)) => return None,
+                Ok((_, true)) => return Ok(None),
                 Ok((result, false)) => result,
+                Err(err)
+                    if tidb_base::blocked::blocked_by(&err).is_some()
+                        || is_runtime_kill_or_oom_error(&err) =>
+                {
+                    return Err(err);
+                }
                 Err(err) => {
                     tidb_base::log_warn!("build index join failed", "error" => &err);
                     continue;
@@ -1040,14 +1052,16 @@ pub fn get_best_index_join_path_result(
             }
         }
     }
-    let best_result = best_result?;
+    let Some(best_result) = best_result else {
+        return Ok(None);
+    };
     let mut key_off2_idx_off = vec![-1isize; inner_join_keys.len()];
     for (idx_off, &key_off) in best_result.idx_off2_key_off.iter().enumerate() {
         if key_off != -1 {
             key_off2_idx_off[key_off as usize] = idx_off as isize;
         }
     }
-    Some((best_result, key_off2_idx_off))
+    Ok(Some((best_result, key_off2_idx_off)))
 }
 
 /// ColWithCmpFuncManager is used in index join to handle the column with compare functions(>=, >, <, <=).

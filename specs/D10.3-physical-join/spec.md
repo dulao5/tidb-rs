@@ -257,7 +257,8 @@ join 的 `CloneForPlanCache` 不移植。照 `PhysicalTableReader` 的先例（A
 - **访问路径**：Go 指向 DataSource 路径的 `*util.AccessPath` 写成每条路径复制一次的 `Arc`（`getBestIndexJoinPathResult`）；`indexJoinPathInfo` 只读共享。
 - **nil 属性**：`findBestTask` 中内侧的 nil 属性写成 `get_child_req_props` 返回 `None`，结果 task 是 `None`，调用方在该位置放一个占位 task，index join 的 `Attach2Task` 只读外侧 task，不读它。
 - **probe parents**：记录父节点的类型与外侧子节点（`ProbeParent`，不持有父节点的 `Arc`，避免环，见优化器 spec D09.13）；Apply 与 index merge reader 的分支随这两个算子。
-- **内存记账**：`sc.MemTracker.Consume` 在超额时返回 tracker 的 kill 错误，Go 是 panic（N3 3.4）。
+- **内存记账**：`sc.MemTracker.Consume` 在超额时返回 tracker 的 kill 错误，Go 是 panic（N3 3.4）。`getBestIndexJoinPathResult` 对 `indexJoinPathBuild` 的错误照 Go 记日志后试下一条路径；但 kill / OOM 错误（Go 的 panic）与边界桩的 `blocked` 错误不是 Go 的 error，直接返回，语句中止，与 Go 相同。
+- **`nth_plan` 的计数**：内侧子节点的 nil 属性在 Rust 中由调用方统一判断；子节点是 DataSource 时照 `findBestTask4LogicalDataSource`（`find_best_task.go:1762-1765`）先把 plan counter 减一，其他算子照 `findBestTask`（`:512-514`）不减。
 - **实例计划缓存（A3）**：三个 join 的 `CloneForPlanCache` 不移植（§3.3），照 A3 spec §3.3 写成 `instance_cacheable` 谓词；Go 没有 `PhysicalIndexMergeJoin.CloneForPlanCache`，提升来的 `PhysicalIndexJoin.CloneForPlanCache` 返回 `*PhysicalIndexJoin`（§11.9 第 8 条）。
 
 ### 11.4 边界桩与棘轮
@@ -307,6 +308,8 @@ tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`po
 - `ColWithCmpFuncManager`：`appendNewExpr` 对同一受影响列只加一次（比较函数也只一个）、`String` 的完整输出、`Copy` 互相独立且内存大小按容量计算、`CompareRow` 按受影响列的顺序比较、`BuildRangesByRow` 按外侧行求值建区间（空区间与 `(3,10)`）。
 - 可变区间：开计划缓存且访问条件含参数时得到 `Mutable`；`CloneForPlanCache` 后换参数 `Rebuild` 只改克隆（区间与 `rangeInfo`），参数为 NULL 时返回 `failed to rebuild range: empty range`；不用计划缓存时是固定区间，`Rebuild` 不变。
 - 三个 join 的 `Clone`（内侧计划深复制；index merge join 克隆成 index join，照 Go）与 `MemoryUsage`。
+- 计划缓存重建缓存的 index join（`plan_cache_rebuild.go:86-101`）：内侧条件含参数（`t1.c1 = t2.c11 AND t2.c12 > ?`）的缓存计划，换参数后 `rebuildRange` 重建 index join 自己的区间与 `rangeInfo`（`Ranges.Rebuild`），并把新的 `rangeInfo` 写进内侧扫描（`updateRange`）；内侧扫描随后按自己（为空）的访问条件重建成全区间，`rangeInfo` 保留（§11.9 第 12 条）；缓存的计划不变。删掉 `Ranges.Rebuild` 或 `updateRange` 任一调用，这个测试都会失败（已用变异验证）。
+- 按扫描比例剪枝（`shouldPruneIndexJoinByScanRatio`，`exhaust_physical_plans.go:815-839`）：非伪统计信息下比例达到阈值时去掉 index join 候选；阈值为 0、index join 探测行数不足 100000、内侧为伪统计信息、内侧实时行数未知时不剪。govec 记录都用伪统计信息，走不到这里，所以由单元测试覆盖（各个判断都用变异验证过）。
 
 `crates/planner/src/core/physical_join_tests.rs`：内侧 int 主键是 join key 时得到 index join 与 index hash join（区间照 Go 为空，§11.9 第 9 条），打开 `tidb_enable_index_merge_join` 时得到 index merge join（`KeyOff2KeyOffOrderByIdx`、`NeedOuterSort`、比较函数）；int 主键不是 join key 时没有 index join；不能用的 `INL_JOIN` hint 停在 `blocked-by:D13.3`。
 
