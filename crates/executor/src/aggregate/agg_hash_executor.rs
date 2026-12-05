@@ -5,6 +5,8 @@
 //! Implements both single-threaded (`unparallelExec`) and parallel (`parallelExec`) execution
 //! paths plus the spill-trigger state machines; real disk writes stop at `blocked-by:D01.10`
 //! (`DataInDiskByChunks.Add` / `GetChunk` for unparallel, `HashAggExec.spill` for parallel).
+//! The synchronous single-threaded algorithm state (group set, group keys, group table) is in
+//! [`HashAggUnparallelCore`] (N6 step 1, Rule 14 split).
 //!
 //! Differences from Go (spec §4, §6):
 //! - Memory accounting follows A1 (`TrackedAlloc`): `group_set`, `group_keys`,
@@ -45,7 +47,6 @@ use tidb_execdetails::execdetails::{RuntimeStats, RuntimeStatsColl};
 use tidb_expression::ExprRef;
 use tidb_expression::eval::RpnState;
 use tidb_expression::expression::EvalState;
-use tidb_kv::set::{StringSetWithMemoryUsage, new_string_set_with_memory_usage};
 use tidb_memory::TrackedAlloc;
 use tidb_memory::action::ActionOnExceed;
 use tidb_memory::tracker::{Tracker, new_tracker};
@@ -58,9 +59,7 @@ use tidb_types::field_type::new_field_type;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::aggfuncs::{
-    AggFunc, AggPartialResultMapper, PartialResult, new_agg_partial_result_mapper_in,
-};
+use crate::aggfuncs::AggFunc;
 use crate::exec::ExecCtx;
 use crate::internal::exec::executor::{self as exec, BaseExecutor, BaseExecutorV2, Executor};
 
@@ -72,6 +71,9 @@ use super::agg_spill::{
 };
 use super::agg_util::{
     AggWorkerStat, HashAggRuntimeStats, get_buffer, get_group_key, recovery_hash_agg,
+};
+use super::core::{
+    AggCtx, GroupTable, HashAggFinalCore, HashAggPartialCore, HashAggUnparallelCore, L1GroupTable,
 };
 
 /// `HashAggInput` indicates the input chunk recycled between the data fetcher and a specific
@@ -154,10 +156,9 @@ pub struct HashAggExec {
 
     pub partial_agg_funcs: Vec<Option<Arc<dyn AggFunc>>>,
     pub final_agg_funcs: Vec<Option<Arc<dyn AggFunc>>>,
-    partial_result_map: Option<AggPartialResultMapper<ColAlloc>>,
-    group_set: Option<StringSetWithMemoryUsage<ColAlloc>>,
-    group_keys: AllocVec<AllocBox<[u8], ColAlloc>, ColAlloc>,
-    cursor4_group_key: usize,
+    /// The single-threaded algorithm state (`partialResultMap`, `groupSet`, `groupKeys`,
+    /// `cursor4GroupKey`).
+    unparallel_core: HashAggUnparallelCore<L1GroupTable>,
     pub group_by_items: Vec<ExprRef>,
     group_key_buffer: Vec<Vec<u8>>,
 
@@ -241,10 +242,7 @@ pub fn new_hash_agg_exec(
         base,
         partial_agg_funcs: Vec::new(),
         final_agg_funcs: Vec::new(),
-        partial_result_map: None,
-        group_set: None,
-        group_keys: AllocVec::new_in(ColAlloc::Global),
-        cursor4_group_key: 0,
+        unparallel_core: HashAggUnparallelCore::new(),
         group_by_items,
         group_key_buffer: Vec::new(),
         finish_rx: None,
@@ -550,9 +548,7 @@ impl HashAggExec {
     /// every released byte is recorded in `mem_tracker` before reset/close.
     // glue: A1 release of unparallel tracked containers
     fn drop_unparallel_tracked_state(&mut self) {
-        self.group_keys = AllocVec::new_in(ColAlloc::Global);
-        self.group_set = None;
-        self.partial_result_map = None;
+        self.unparallel_core.drop_tracked_state();
         self.alloc.flush();
     }
 
@@ -567,11 +563,7 @@ impl HashAggExec {
     // go: HashAggExec.initForUnparallelExec L2 (A1: TrackedAlloc containers; session tracker optional per spec §8.2 decision 6; no failpoint)
     fn init_for_unparallel_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let alloc = self.col_alloc();
-        let (group_set, _) = new_string_set_with_memory_usage(alloc.clone());
-        self.group_set = Some(group_set);
-        self.partial_result_map = Some(new_agg_partial_result_mapper_in(alloc.clone(), 0));
-        self.group_keys = AllocVec::new_in(alloc);
-        self.cursor4_group_key = 0;
+        self.unparallel_core.reset(alloc);
         self.checkpoint_mem()?;
 
         self.group_key_buffer = Vec::with_capacity(8);
@@ -630,7 +622,7 @@ impl HashAggExec {
         partial_concurrency: usize,
         final_concurrency: usize,
         partial_input_rxs: Vec<mpsc::Receiver<Chunk>>,
-        partial_output_txs: &[mpsc::Sender<AggPartialResultMapper<ColAlloc>>],
+        partial_output_txs: &[mpsc::Sender<L1GroupTable>],
     ) -> Result<(), Error> {
         let mut mem_usage: i64 = 0;
         let mem_tracker = Arc::clone(&self.mem_tracker);
@@ -672,10 +664,7 @@ impl HashAggExec {
             let alloc = alloc.new_account();
             let mut partial_results_map = Vec::with_capacity(final_concurrency);
             for _ in 0..final_concurrency {
-                partial_results_map.push(new_agg_partial_result_mapper_in(
-                    ColAlloc::Tracked(alloc.clone()),
-                    0,
-                ));
+                partial_results_map.push(L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone())));
             }
             let (partial_results_buffer, group_key_buf) = get_buffer();
             let mut base_worker = new_base_hash_agg_worker(
@@ -702,24 +691,26 @@ impl HashAggExec {
             let worker = HashAggPartialWorker {
                 base: base_worker,
                 worker_id: i,
-                eval_ctx: Arc::clone(&self.eval_ctx),
-                enable_vectorized_expression: self.enable_vectorized_expression,
+                core: HashAggPartialCore {
+                    eval_ctx: Arc::clone(&self.eval_ctx),
+                    enable_vectorized_expression: self.enable_vectorized_expression,
+                    partial_results_buffer,
+                    partial_result_num_in_row,
+                    partial_results_map,
+                    group_by_items: self.group_by_items.clone(),
+                    group_key_buf,
+                    eval_state: EvalState::default(),
+                    rpn: RpnState::default(),
+                },
                 input_rx,
                 output_txs: partial_output_txs.to_vec(),
                 global_output_tx: final_output_tx.clone(),
                 give_back_tx: input_tx.clone(),
-                partial_results_buffer,
-                partial_result_num_in_row,
-                partial_results_map,
                 partial_results_map_mem: AtomicI64::new(0),
-                group_by_items: self.group_by_items.clone(),
-                group_key_buf,
                 chk,
                 spill_helper: Arc::clone(&spill_helper),
                 spilled_chunks_io: Vec::new(),
                 inflight_chunk_sync: Arc::clone(&inflight_chunk_sync),
-                eval_state: EvalState::default(),
-                rpn: RpnState::default(),
             };
             self.partial_workers.push(worker);
 
@@ -748,7 +739,7 @@ impl HashAggExec {
         &mut self,
         ctx: &ExecCtx,
         final_concurrency: usize,
-        partial_output_rxs: Vec<mpsc::Receiver<AggPartialResultMapper<ColAlloc>>>,
+        partial_output_rxs: Vec<mpsc::Receiver<L1GroupTable>>,
     ) -> Result<(), Error> {
         let mem_tracker = Arc::clone(&self.mem_tracker);
         let alloc = self.alloc.clone();
@@ -793,10 +784,7 @@ impl HashAggExec {
 
             let worker = HashAggFinalWorker {
                 base: base_worker,
-                partial_result_map: new_agg_partial_result_mapper_in(
-                    ColAlloc::Tracked(alloc.clone()),
-                    0,
-                ),
+                core: HashAggFinalCore::new(L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()))),
                 input_rx,
                 output_tx: final_output_tx.clone(),
                 final_result_holder_rx: holder_rx,
@@ -1246,36 +1234,13 @@ impl HashAggExec {
         chk.reset();
         loop {
             if self.prepared {
-                // Since we return e.MaxChunkSize() rows every time, we should not traverse
-                // `groupSet` because of its randomness.
-                while self.cursor4_group_key < self.group_keys.len() {
-                    let map = self
-                        .partial_result_map
-                        .as_mut()
-                        .expect("Open initialized partialResultMap");
-                    let partial_results = Self::get_partial_results_in(
-                        map,
-                        &self.partial_agg_funcs,
-                        &self.alloc,
-                        &self.mem_tracker,
-                        self.group_keys[self.cursor4_group_key].as_ref(),
-                    )?;
-                    if self.partial_agg_funcs.is_empty() {
-                        chk.set_num_virtual_rows(chk.num_rows() + 1);
-                    }
-                    let eval_ctx = &*self.eval_ctx;
-                    for (i, af) in self.partial_agg_funcs.iter().enumerate() {
-                        nil_agg_func(af)?.append_final_result2_chunk(
-                            eval_ctx,
-                            &mut partial_results[i],
-                            chk,
-                        )?;
-                    }
-                    if chk.is_full() {
-                        self.cursor4_group_key += 1;
-                        return Ok(());
-                    }
-                    self.cursor4_group_key += 1;
+                let agg = AggCtx {
+                    agg_funcs: &self.partial_agg_funcs,
+                    alloc: &self.alloc,
+                    mem_tracker: &self.mem_tracker,
+                };
+                if self.unparallel_core.emit(chk, &agg, &*self.eval_ctx)? {
+                    return Ok(());
                 }
                 self.reset_spill_mode();
             }
@@ -1283,22 +1248,14 @@ impl HashAggExec {
                 return Ok(());
             }
             self.execute(ctx).await?;
-            let group_count = self
-                .group_set
-                .as_ref()
-                .expect("Open initialized groupSet")
-                .count();
+            let group_count = self.unparallel_core.group_count();
             if group_count == 0 && self.group_by_items.is_empty() {
                 // If no groupby and no data, we should add an empty group.
                 // For example:
                 // "select count(c) from t;" should return one row [0]
                 // "select count(c) from t group by c1;" should return empty result set.
                 let alloc = self.col_alloc();
-                self.group_set
-                    .as_mut()
-                    .expect("Open initialized groupSet")
-                    .insert(b"");
-                self.group_keys.push(tracked_key_box(b"", alloc));
+                self.unparallel_core.add_empty_group(alloc);
                 self.checkpoint_mem()?;
             }
             self.prepared = true;
@@ -1307,13 +1264,10 @@ impl HashAggExec {
 
     // go: HashAggExec.resetSpillMode L2 (A1: drops old tracked containers and flushes without OOM checkpoint, matching Go ReplaceBytesUsed)
     fn reset_spill_mode(&mut self) {
-        self.cursor4_group_key = 0;
+        self.unparallel_core.rewind();
         self.drop_unparallel_tracked_state();
         let alloc = self.col_alloc();
-        let (group_set, _) = new_string_set_with_memory_usage(alloc.clone());
-        self.group_set = Some(group_set);
-        self.partial_result_map = Some(new_agg_partial_result_mapper_in(alloc.clone(), 0));
-        self.group_keys = AllocVec::new_in(alloc);
+        self.unparallel_core.reset(alloc);
         self.prepared = false;
         let num_chunks = self
             .data_in_disk
@@ -1384,43 +1338,21 @@ impl HashAggExec {
             )?;
 
             let mut sel: Vec<usize> = Vec::with_capacity(num_rows);
-            let group_set = self.group_set.as_mut().expect("Open initialized groupSet");
-            let partial_result_map = self
-                .partial_result_map
-                .as_mut()
-                .expect("Open initialized partialResultMap");
             let child_ref = self.child_result.as_ref().expect(CHILD_RESULT);
-            let eval_ctx = &*self.eval_ctx;
-            for j in 0..num_rows {
-                let group_key = self.group_key_buffer[j].as_slice();
-                if !group_set.exist(group_key) {
-                    if self.in_spill_mode.load(Ordering::SeqCst) == 1 && group_set.count() > 0 {
-                        sel.push(j);
-                        continue;
-                    }
-                    group_set.insert(group_key);
-                    self.group_keys.push(tracked_key_box(
-                        group_key,
-                        ColAlloc::Tracked(self.alloc.clone()),
-                    ));
-                }
-                let partial_results = Self::get_partial_results_in(
-                    partial_result_map,
-                    &self.partial_agg_funcs,
-                    &self.alloc,
-                    &self.mem_tracker,
-                    group_key,
-                )?;
-                let tmp_buf = [child_ref.get_row(j)];
-                for (i, af) in self.partial_agg_funcs.iter().enumerate() {
-                    nil_agg_func(af)?.update_partial_result(
-                        eval_ctx,
-                        &self.eval_state,
-                        &tmp_buf,
-                        &mut partial_results[i],
-                    )?;
-                }
-            }
+            let agg = AggCtx {
+                agg_funcs: &self.partial_agg_funcs,
+                alloc: &self.alloc,
+                mem_tracker: &self.mem_tracker,
+            };
+            self.unparallel_core.update_chunk(
+                child_ref,
+                &self.group_key_buffer,
+                &self.in_spill_mode,
+                &agg,
+                &*self.eval_ctx,
+                &self.eval_state,
+                &mut sel,
+            )?;
 
             // spill unprocessed data when exceeded.
             if !sel.is_empty() {
@@ -1481,39 +1413,6 @@ impl HashAggExec {
             self.offset_of_spilled_chks += 1;
         }
         Ok(())
-    }
-
-    /// Looks up (or allocates) the partial results slice for `group_key`.
-    ///
-    /// Takes split borrows of `HashAggExec` fields so callers can borrow `group_key`
-    /// zero-copy from `group_key_buffer` / `group_keys` (spec §4.1). Runs the memory
-    /// checkpoint only when a new group is created (matching Go's positive `Consume` in
-    /// `getPartialResults`, A1 §3.3).
-    // go: HashAggExec.getPartialResults L2 (split borrows for zero-copy key; A1 checkpoint only on new group; returns Result for nil AggFunc/quota)
-    fn get_partial_results_in<'a>(
-        partial_result_map: &'a mut AggPartialResultMapper<ColAlloc>,
-        partial_agg_funcs: &[Option<Arc<dyn AggFunc>>],
-        alloc: &TrackedAlloc,
-        mem_tracker: &Arc<Tracker>,
-        group_key: &[u8],
-    ) -> Result<&'a mut AllocVec<PartialResult, ColAlloc>, Error> {
-        if !partial_result_map.m.contains_key(group_key) {
-            let col_alloc = ColAlloc::Tracked(alloc.clone());
-            let mut partial_results =
-                AllocVec::with_capacity_in(partial_agg_funcs.len(), col_alloc.clone());
-            for af in partial_agg_funcs {
-                let pr: PartialResult = nil_agg_func(af)?.alloc_partial_result();
-                partial_results.push(pr);
-            }
-            let key_box = tracked_key_box(group_key, col_alloc);
-            partial_result_map.set(key_box, partial_results);
-            alloc.flush();
-            mem_tracker.checkpoint()?;
-        }
-        Ok(partial_result_map
-            .m
-            .get_mut(group_key)
-            .expect("key present after lookup or insert"))
     }
 
     // go: HashAggExec.initRuntimeStats L1
