@@ -19,6 +19,7 @@ use tidb_planner::core::physical_plans::{
 };
 use tidb_planner::property::stats_info::StatsInfo;
 use tidb_types::field_type::new_field_type;
+use tokio::sync::Notify;
 
 use crate::adapter::TelemetryInfo;
 use crate::adapter::tests::MockSession;
@@ -41,6 +42,32 @@ struct Probe {
     nexts: AtomicUsize,
     closed: AtomicUsize,
     dropped: AtomicBool,
+    /// Notified when a `Next` enters its hang (`Fault::Hang`).
+    hanging: Notify,
+    /// Notified when the source is dropped.
+    dropped_signal: Notify,
+}
+
+/// How long a test waits for a signal of the source before it fails. The signals are
+/// deterministic; this bound only keeps a broken executor from hanging the test run.
+const SIGNAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl Probe {
+    /// Waits until a `Next` of the source has entered its hang: from then on the task that
+    /// called it (the fetcher) holds the child and never finishes by itself.
+    async fn wait_for_hang(&self) {
+        tokio::time::timeout(SIGNAL_TIMEOUT, self.hanging.notified())
+            .await
+            .expect("the child never entered its hanging Next");
+    }
+
+    /// Waits until the source has been dropped.
+    async fn wait_for_drop(&self) {
+        tokio::time::timeout(SIGNAL_TIMEOUT, self.dropped_signal.notified())
+            .await
+            .expect("the fetcher task kept the child");
+        assert!(self.dropped.load(Ordering::SeqCst));
+    }
 }
 
 /// How the test source misbehaves at its `n`-th `Next` (counted from 1).
@@ -109,7 +136,10 @@ impl Executor for Source {
             Fault::Error(at) if at == call => {
                 return Err(Error::plain("mock source failed".to_owned()));
             }
-            Fault::Hang(at) if at == call => std::future::pending::<()>().await,
+            Fault::Hang(at) if at == call => {
+                self.probe.hanging.notify_one();
+                std::future::pending::<()>().await
+            }
             _ => {}
         }
         req.reset();
@@ -128,6 +158,7 @@ impl Executor for Source {
 impl Drop for Source {
     fn drop(&mut self) {
         self.probe.dropped.store(true, Ordering::SeqCst);
+        self.probe.dropped_signal.notify_one();
     }
 }
 
@@ -223,18 +254,11 @@ async fn parallel_projection_dropped_without_close_stops_its_tasks() {
     e.open(&ctx).await.unwrap();
     let mut chk = exec::new_first_chunk(e.as_ref());
     exec::next(&ctx, e.as_mut(), &mut chk).await.unwrap();
-    // The fetcher now waits for the child forever; a cancelled statement drops the tree.
+    // `Next` returns before the fetcher asks the child for the second chunk; wait until it
+    // has. The fetcher now waits for the child forever; a cancelled statement drops the tree.
+    probe.wait_for_hang().await;
     drop(e);
-    for _ in 0..100 {
-        if probe.dropped.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        probe.dropped.load(Ordering::SeqCst),
-        "the fetcher task kept the child"
-    );
+    probe.wait_for_drop().await;
     assert_eq!(probe.closed.load(Ordering::SeqCst), 0);
 }
 
@@ -247,22 +271,20 @@ async fn parallel_projection_close_dropped_halfway_still_stops_its_tasks() {
     e.open(&ctx).await.unwrap();
     let mut chk = exec::new_first_chunk(e.as_ref());
     exec::next(&ctx, e.as_mut(), &mut chk).await.unwrap();
+    // `Next` returns before the fetcher asks the child for the second chunk. If Close set the
+    // finish channel before that, the fetcher could leave without calling the child again
+    // (Go's `readProjection` picks either ready case, and so does `select!`), and Close
+    // would finish. Wait until the fetcher is inside the hanging `Next`.
+    probe.wait_for_hang().await;
     // The fetcher waits for the child forever, so Close waits for the fetcher forever; the
     // statement is cancelled while Close waits. The handles are still in the executor, and
     // dropping it aborts the tasks.
     let r = tokio::time::timeout(Duration::from_millis(50), e.close()).await;
     assert!(r.is_err(), "close cannot finish while the child hangs");
     drop(e);
-    for _ in 0..100 {
-        if probe.dropped.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        probe.dropped.load(Ordering::SeqCst),
-        "the fetcher task kept the child"
-    );
+    probe.wait_for_drop().await;
+    // Close never got the child back, so nobody closed it.
+    assert_eq!(probe.closed.load(Ordering::SeqCst), 0);
 }
 
 /// Polls `fut` until either it completes (`Some(out)`) or it has suspended `max_polls` times,
