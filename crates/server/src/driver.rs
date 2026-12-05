@@ -645,6 +645,14 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx reset_packet_bytes
     fn reset_packet_bytes(&self) {}
 
+    /// Called at dispatch exit after a `COM_QUERY` / `COM_STMT_EXECUTE` response was written
+    /// (also after errors); `total` is the time since the command packet was read. The PoC
+    /// fallback session releases the statement's metadata-lock entry here and records its
+    /// statement metrics, as the retired `tidb-mysql-protocol` engine did through
+    /// `SessionHandler::command_done` (#729).
+    // glue: QueryCtx command_done hook (no Go counterpart: the ported session has no PoC state)
+    fn command_done(&mut self, _total: std::time::Duration) {}
+
     /// Stores connection metadata (`SessionVars.connection_info`) on reset/change-user.
     // glue: QueryCtx set_connection_info updater
     fn set_connection_info(

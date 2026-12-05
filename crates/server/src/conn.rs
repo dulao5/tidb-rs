@@ -2169,6 +2169,9 @@ impl ClientConn {
         };
 
         if let Some(ctx) = self.ctx.as_deref_mut() {
+            if matches!(cmd, mysql::ComQuery | mysql::ComStmtExecute | COM_SHADOW_EXEC) {
+                ctx.command_done(now_instant.elapsed());
+            }
             ctx.set_process_info("", now_sys, mysql::ComSleep, 0);
             ctx.reset_packet_bytes();
         }

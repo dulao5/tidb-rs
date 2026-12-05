@@ -366,6 +366,7 @@ struct CmdTestDriver {
     stmt_error_mode: Arc<parking_lot::Mutex<StmtErrorTestMode>>,
     seen_retrying_states: Arc<parking_lot::Mutex<Vec<bool>>>,
     retrying_attempts: Arc<AtomicUsize>,
+    command_done_calls: Arc<AtomicUsize>,
 }
 
 impl CmdTestDriver {
@@ -384,6 +385,7 @@ impl CmdTestDriver {
             stmt_error_mode: Arc::new(parking_lot::Mutex::new(StmtErrorTestMode::None)),
             seen_retrying_states: Arc::new(parking_lot::Mutex::new(Vec::new())),
             retrying_attempts: Arc::new(AtomicUsize::new(0)),
+            command_done_calls: Arc::new(AtomicUsize::new(0)),
         })
     }
 }
@@ -470,6 +472,7 @@ impl IDriver for CmdTestDriver {
                 stmt_error_mode: Arc::clone(&self.stmt_error_mode),
                 seen_retrying_states: Arc::clone(&self.seen_retrying_states),
                 retrying_attempts: Arc::clone(&self.retrying_attempts),
+                command_done_calls: Arc::clone(&self.command_done_calls),
             }),
         }))
     }
@@ -661,6 +664,9 @@ impl QueryCtx for CmdTestCtx {
                 Err(tidb_kv::error::ErrWriteConflict.clone()),
             ),
         }
+    }
+    fn command_done(&mut self, _total: Duration) {
+        self.driver.command_done_calls.fetch_add(1, Ordering::SeqCst);
     }
     fn set_retrying(&mut self, retrying: bool) {
         self.retrying = retrying;
@@ -2240,6 +2246,22 @@ async fn com_stmt_opcodes_dispatch_and_unknown_opcode_returns_1105() {
         "unexpected unknown command error: {:?}",
         String::from_utf8_lossy(&err_unk)
     );
+
+    // `QueryCtx::command_done` runs once at the end of each COM_STMT_EXECUTE / COM_QUERY
+    // dispatch, also when it failed, and never for other commands (#729: the PoC fallback
+    // session releases its statement MDL entry there).
+    assert_eq!(driver.command_done_calls.load(Ordering::SeqCst), 1);
+    let mut begin = vec![mysql::ComQuery];
+    begin.extend_from_slice(b"BEGIN");
+    send_pkt(&mut cli, 0, &begin).await;
+    let (_, ok_pkt) = recv_pkt(&mut cli).await;
+    assert_eq!(ok_pkt[0], 0x00, "BEGIN must return OK: {ok_pkt:?}");
+    // The hook runs after the response is written: the PING reply orders the read after it.
+    for _ in 0..2 {
+        send_pkt(&mut cli, 0, &[mysql::ComPing]).await;
+        let _ = recv_pkt(&mut cli).await;
+        assert_eq!(driver.command_done_calls.load(Ordering::SeqCst), 2);
+    }
 
     send_pkt(&mut cli, 0, &[mysql::ComQuit]).await;
     task.await.unwrap();

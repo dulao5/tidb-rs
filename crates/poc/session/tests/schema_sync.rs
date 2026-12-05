@@ -327,6 +327,30 @@ async fn in_flight_statement_holds_back_ddl_on_its_table_only() {
     env.stop().await;
 }
 
+/// (b2) #729: through the server protocol engine the statement's MDL entry is released by
+/// `QueryCtx::command_done` at the end of the dispatch, so an idle connection whose last
+/// statement ran on the PoC no longer holds back a DDL on the table it read.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_engine_command_done_releases_mdl_entry() {
+    use tidb_server::driver::QueryCtx;
+    let _serial = SERIAL.lock().await;
+    let Some(env) = setup(39_107).await else {
+        return;
+    };
+    let mut s = env.session().await;
+    let (_, r) = rows(s.query("SELECT * FROM a ORDER BY id").await.unwrap());
+    assert_eq!(r.len(), 3);
+    assert_eq!(env.sync.registry().in_flight(), 1);
+    let mut ctx = poc_session::server_driver::PocSessionCtx::new(s);
+    QueryCtx::command_done(&mut ctx, Duration::ZERO);
+    assert_eq!(env.sync.registry().in_flight(), 0);
+    let mut ddl_a = go_spawn(&env.port, &format!("ALTER TABLE {DB}.a ADD COLUMN x INT"));
+    let took = wait_child(&mut ddl_a, Duration::from_secs(20)).await;
+    assert!(took.is_some(), "DDL on a must not wait for an idle connection");
+    drop(ctx);
+    env.stop().await;
+}
+
 /// (d) A stuck sync loop: within the schema lease the node keeps admitting statements on the
 /// cached schema (#136); it deregisters within the staleness bound, so DDL proceeds; it keeps
 /// answering correctly on the fallback (ADR 0003) path; once the loop resumes it registers
