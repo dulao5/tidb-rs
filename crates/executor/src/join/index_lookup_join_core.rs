@@ -540,13 +540,27 @@ impl IndexLookUpJoinCore {
 
     /// The inner rows that match the outer row at `row_ptr`, as `RowPtr`s in
     /// `task.matched_inners` (Go reuses `e.innerPtrBytes` for the map's values, M-POOL).
-    // go: IndexLookUpJoin.lookUpMatchedInners L2 (the matched rows are RowPtrs [M-ROW]; innerPtrBytes is not reused [M-POOL])
+    ///
+    /// Deviation from Go v8.5.8 (#770, ruling R53, constitution art. 9.3): an outer row the
+    /// outer filter rejected (`outerMatch == false`) matches no inner row, so `join_one_step`
+    /// sends it to `on_miss_match` (NULL-padded for a LEFT OUTER join, unmatched for the
+    /// semi joins), as `IndexNestedLoopHashJoin` does (`buildHashTableForOuterResult` skips
+    /// it). Go looks the row up by its encoded key, a NULL whose bytes are empty; with zero
+    /// equal join keys every inner row's encoded key is empty too, so Go joins the rejected
+    /// row with every inner row. With join keys an inner key is never empty and nothing
+    /// changes.
+    // go: IndexLookUpJoin.lookUpMatchedInners L2 (the matched rows are RowPtrs [M-ROW]; innerPtrBytes is not reused [M-POOL]; a row rejected by the outer filter matches nothing, #770 / R53)
     pub fn look_up_matched_inners(task: &mut LookUpJoinTask, row_ptr: RowPtr) {
+        task.matched_inners.clear();
+        if let Some(outer_match) = &task.outer_match
+            && !outer_match[row_ptr.chk_idx as usize][row_ptr.row_idx as usize]
+        {
+            return;
+        }
         let outer_key = task.encoded_lookup_keys[row_ptr.chk_idx as usize]
             .get_row(row_ptr.row_idx as usize)
             .get_bytes(0);
         let inner_ptr_bytes = task.lookup_map.get(outer_key, Vec::new());
-        task.matched_inners.clear();
 
         for b in inner_ptr_bytes {
             task.matched_inners.push(row_ptr_from_bytes(b));

@@ -287,6 +287,168 @@ async fn parallel_projection_close_dropped_halfway_still_stops_its_tasks() {
     assert_eq!(probe.closed.load(Ordering::SeqCst), 0);
 }
 
+/// A receiver that completes once the projection's final zero-and-detach has run and its last
+/// owner (the executor, or the last fetcher/worker task once its future is dropped) is gone.
+fn last_owner_gone(e: &dyn Executor) -> tokio::sync::oneshot::Receiver<()> {
+    e.as_projection().expect("a projection").last_owner_gone()
+}
+
+/// Waits for [`last_owner_gone`]'s signal. A closed receiver (the executor went before any
+/// `Open` made the guard) means the same: no task exists then.
+async fn wait_last_owner_gone(gone: tokio::sync::oneshot::Receiver<()>) {
+    let _ = tokio::time::timeout(SIGNAL_TIMEOUT, gone)
+        .await
+        .expect("the last owner of the projection's memory never went");
+}
+
+/// The projection's own memory tracker (made by `Open`).
+fn projection_tracker(e: &dyn Executor) -> Arc<tidb_memory::tracker::Tracker> {
+    let t = e
+        .as_projection()
+        .expect("a projection")
+        .mem_tracker
+        .as_ref();
+    Arc::clone(t.expect("an opened projection"))
+}
+
+/// The final zero-and-detach has run: nothing is left on the statement tracker and the
+/// projection's tracker is no longer one of its children.
+fn assert_zeroed_and_detached(sctx: &MockSession, proj: &Arc<tidb_memory::tracker::Tracker>) {
+    let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+    assert_eq!(
+        stmt_tracker.bytes_consumed(),
+        0,
+        "bytes left on the statement tracker"
+    );
+    assert_eq!(
+        proj.bytes_consumed(),
+        0,
+        "bytes left on the projection tracker"
+    );
+    assert!(
+        !stmt_tracker
+            .get_children_for_test()
+            .iter()
+            .any(|c| Arc::ptr_eq(c, proj)),
+        "the projection tracker is still attached to the statement tracker"
+    );
+}
+
+/// Reads an opened projection to its end, then closes it; an error returns early, dropping
+/// the executor without `Close` (a statement whose future ends on the error).
+async fn drain_then_close(mut e: Box<dyn Executor>, ctx: &ExecCtx) -> Result<usize, Error> {
+    let rows = drain(e.as_mut(), ctx).await?.len();
+    e.close().await?;
+    Ok(rows)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_projection_dropped_without_close_detaches_after_its_last_task() {
+    // The fetcher is inside a `Next` of the child that never returns when the executor is
+    // dropped: the aborted task's future is dropped later, on the runtime.
+    let sctx = default_ctx();
+    let ctx = exec_ctx(&sctx);
+    let (child, probe) = source(&sctx, 100_000, Fault::Hang(2));
+    let mut e = projection_over(&sctx, child, 2);
+    let gone = last_owner_gone(e.as_ref());
+    e.open(&ctx).await.unwrap();
+    let proj = projection_tracker(e.as_ref());
+    let mut chk = exec::new_first_chunk(e.as_ref());
+    exec::next(&ctx, e.as_mut(), &mut chk).await.unwrap();
+    probe.wait_for_hang().await;
+    let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
+    assert!(
+        stmt_tracker.bytes_consumed() > 0,
+        "the running projection holds memory"
+    );
+    drop(chk);
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert!(probe.dropped.load(Ordering::SeqCst));
+    assert_eq!(probe.closed.load(Ordering::SeqCst), 0);
+    assert_zeroed_and_detached(&sctx, &proj);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_projection_dropped_early_without_close_detaches_after_its_last_task() {
+    // An early return: the parent stops after one chunk while the tasks are still running.
+    let sctx = default_ctx();
+    let ctx = exec_ctx(&sctx);
+    let (child, probe) = source(&sctx, 100_000, Fault::None);
+    let mut e = projection_over(&sctx, child, 4);
+    let gone = last_owner_gone(e.as_ref());
+    e.open(&ctx).await.unwrap();
+    let proj = projection_tracker(e.as_ref());
+    let mut chk = exec::new_first_chunk(e.as_ref());
+    exec::next(&ctx, e.as_mut(), &mut chk).await.unwrap();
+    assert!(chk.num_rows() > 0);
+    drop(chk);
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert!(probe.dropped.load(Ordering::SeqCst));
+    assert_zeroed_and_detached(&sctx, &proj);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_projection_dropped_on_an_error_detaches_after_its_last_task() {
+    // The child fails; the statement returns the error and drops the executor without Close.
+    let sctx = default_ctx();
+    let ctx = exec_ctx(&sctx);
+    let (child, probe) = source(&sctx, 100_000, Fault::Error(3));
+    let mut e = projection_over(&sctx, child, 2);
+    let gone = last_owner_gone(e.as_ref());
+    e.open(&ctx).await.unwrap();
+    let proj = projection_tracker(e.as_ref());
+    let err = drain_then_close(e, &ctx).await.unwrap_err();
+    assert_eq!(err.to_string(), "mock source failed");
+    wait_last_owner_gone(gone).await;
+    assert!(probe.dropped.load(Ordering::SeqCst));
+    assert_eq!(probe.closed.load(Ordering::SeqCst), 0);
+    assert_zeroed_and_detached(&sctx, &proj);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_projection_close_runs_the_final_detach() {
+    // Close joins the tasks first (Go: `e.wg.Wait()`), so the executor is the last owner and
+    // the zero-and-detach has run when Close returns, on success and after a child's error.
+    for fault in [Fault::None, Fault::Error(2)] {
+        let sctx = default_ctx();
+        let ctx = exec_ctx(&sctx);
+        let (child, probe) = source(&sctx, 10_000, fault);
+        let mut e = projection_over(&sctx, child, 3);
+        let gone = last_owner_gone(e.as_ref());
+        e.open(&ctx).await.unwrap();
+        let proj = projection_tracker(e.as_ref());
+        let read = drain(e.as_mut(), &ctx).await;
+        assert_eq!(read.is_err(), matches!(fault, Fault::Error(_)));
+        e.close().await.unwrap();
+        assert_eq!(probe.closed.load(Ordering::SeqCst), 1);
+        assert_zeroed_and_detached(&sctx, &proj);
+        drop(e);
+        wait_last_owner_gone(gone).await;
+        assert_zeroed_and_detached(&sctx, &proj);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unparallel_projection_dropped_without_close_runs_the_final_detach() {
+    let sctx = default_ctx();
+    let ctx = exec_ctx(&sctx);
+    let (child, probe) = source(&sctx, 10_000, Fault::None);
+    let mut e = projection_over(&sctx, child, 0);
+    let gone = last_owner_gone(e.as_ref());
+    e.open(&ctx).await.unwrap();
+    let proj = projection_tracker(e.as_ref());
+    let mut chk = exec::new_first_chunk(e.as_ref());
+    exec::next(&ctx, e.as_mut(), &mut chk).await.unwrap();
+    assert!(chk.num_rows() > 0);
+    drop(chk);
+    drop(e);
+    wait_last_owner_gone(gone).await;
+    assert!(probe.dropped.load(Ordering::SeqCst));
+    assert_zeroed_and_detached(&sctx, &proj);
+}
+
 /// Polls `fut` until either it completes (`Some(out)`) or it has suspended `max_polls` times,
 /// dropping it in place at that exact `.await` boundary.
 async fn poll_until_suspension<F: std::future::Future + Unpin>(
@@ -318,6 +480,7 @@ async fn parallel_projection_drop_at_every_await_zeroes_memory_and_preserves_kil
         let mut e = projection_over(&sctx, child, 2);
         let stmt_tracker = sctx.vars.stmt_ctx().mem_tracker.clone().unwrap();
         let killer = sctx.sql_killer();
+        let gone = last_owner_gone(e.as_ref());
         let ctx_ref = ctx.clone();
         let fut = Box::pin(async move {
             e.open(&ctx_ref).await?;
@@ -337,12 +500,9 @@ async fn parallel_projection_drop_at_every_await_zeroes_memory_and_preserves_kil
         });
 
         let finished = poll_until_suspension(fut, max_polls).await;
-        for _ in 0..200 {
-            if probe.dropped.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // The executor is gone; wait until the last of its tasks is too (its future dropped)
+        // and the final zero-and-detach has run.
+        wait_last_owner_gone(gone).await;
         assert!(
             probe.dropped.load(Ordering::SeqCst),
             "child leaked at max_polls={max_polls}"
