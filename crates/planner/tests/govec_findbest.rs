@@ -46,10 +46,7 @@ use tidb_planner::core::preprocess::{
 };
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::core::rule::logical_rules::{
-    FlagCollectPredicateColumnsPoint, FlagConstantPropagation, FlagConvertOuterToInnerJoin,
-    FlagDecorrelate, FlagEliminateOuterJoin, FlagPredicatePushDown, FlagPredicateSimplification,
-    FlagPruneColumns, FlagPruneColumnsAgain, FlagPushDownAgg, FlagPushDownTopN,
-    FlagSemiJoinRewrite, FlagSyncWaitStatsLoadPoint,
+    FlagCollectPredicateColumnsPoint, FlagSyncWaitStatsLoadPoint,
 };
 use tidb_planner::core::rule::rule_prune_indexes::prune_indexes_by_where_and_order;
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
@@ -85,17 +82,17 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("D09.12", 4),
     // The lock operator (SELECT ... FOR UPDATE).
     ("D09.14", 2),
-    // Joins: built (the join builder, D09.3 part A), they stop at the join's column pruning
-    // (LogicalJoin.PruneColumns, a stub until the join builder's part B).
-    ("D09.3", 6),
     // GROUP BY ... WITH ROLLUP (D09.4 part C).
     ("D09.4", 2),
     // WITH and set operations.
     ("D09.5", 4),
     // Subqueries.
     ("D09.6", 2),
-    // LogicalWindow ExhaustPhysicalPlans (physical enumeration).
-    ("D10.3", 52),
+    // ExhaustPhysicalPlans of LogicalWindow (52) and of LogicalJoin (6): the joins of t2 / t3
+    // pass the logical rules (the join builder's part B) and stop at the index join
+    // candidates of the physical join enumeration (tryToGetIndexJoin, a boundary until
+    // VS-Join work item VSJ-05a).
+    ("D10.3", 58),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths.
     ("D10.7", 60),
 ];
@@ -533,29 +530,6 @@ fn join_out(ctx: &PlanCtx<'_>, o: &mut serde_json::Map<String, Value>, b: &BaseP
     o.insert("nullEQ".into(), json!(b.is_null_eq));
 }
 
-/// Go's fbJoinMaskedRules: the logical rules a `join_rules` record does not run (their
-/// LogicalJoin arms are not ported yet).
-const JOIN_MASKED_RULES: u64 = FlagPruneColumns
-    | FlagPruneColumnsAgain
-    | FlagPredicatePushDown
-    | FlagConstantPropagation
-    | FlagConvertOuterToInnerJoin
-    | FlagEliminateOuterJoin
-    | FlagPushDownTopN
-    | FlagPushDownAgg
-    | FlagPredicateSimplification
-    | FlagSemiJoinRewrite
-    | FlagDecorrelate;
-
-/// Go's fbJoinRun.
-fn join_run(run: u64, opts: &Value) -> u64 {
-    if opts["join_rules"].as_bool() == Some(true) {
-        run & !JOIN_MASKED_RULES
-    } else {
-        run
-    }
-}
-
 fn err_out(e: &Error) -> Value {
     json!({"err": gs(&e.error()), "code": e.code()})
 }
@@ -694,10 +668,7 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Outcome {
         args[1].as_str().unwrap(),
         &args[2],
         &mut |ctx, flag, p| {
-            let run = join_run(
-                flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint),
-                &args[2],
-            );
+            let run = flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
             let (plan, _) = do_optimize_plan(ctx, run, p)?;
             Ok(json!({ "plan": dump(ctx, &*plan) }))
         },

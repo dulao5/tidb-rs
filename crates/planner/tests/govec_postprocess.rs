@@ -59,10 +59,7 @@ use tidb_planner::core::preprocess::{
 };
 use tidb_planner::core::resolve::new_node_w;
 use tidb_planner::core::rule::logical_rules::{
-    FlagCollectPredicateColumnsPoint, FlagConstantPropagation, FlagConvertOuterToInnerJoin,
-    FlagDecorrelate, FlagEliminateOuterJoin, FlagPredicatePushDown, FlagPredicateSimplification,
-    FlagPruneColumns, FlagPruneColumnsAgain, FlagPushDownAgg, FlagPushDownTopN,
-    FlagSemiJoinRewrite, FlagSyncWaitStatsLoadPoint,
+    FlagCollectPredicateColumnsPoint, FlagSyncWaitStatsLoadPoint,
 };
 use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_planner::logicalop::JoinType;
@@ -636,10 +633,7 @@ fn with_plan(
         args[1].as_str().unwrap(),
         &args[2],
         &mut |ctx, flag, p| {
-            let run = join_run(
-                flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint),
-                &args[2],
-            );
+            let run = flag & !(FlagCollectPredicateColumnsPoint | FlagSyncWaitStatsLoadPoint);
             let (plan, _) = do_optimize_plan(ctx, run, p)?;
             f(ctx, plan)
         },
@@ -943,29 +937,6 @@ fn join_out(o: &mut serde_json::Map<String, Value>, b: &BasePhysicalJoin, schema
     o.insert("lNA".into(), col_idxs(&b.left_na_join_keys));
     o.insert("rNA".into(), col_idxs(&b.right_na_join_keys));
     o.insert("cols".into(), cols(schema));
-}
-
-/// Go's fbJoinMaskedRules (domain findbest): the logical rules a `join_rules` record does not
-/// run.
-const JOIN_MASKED_RULES: u64 = FlagPruneColumns
-    | FlagPruneColumnsAgain
-    | FlagPredicatePushDown
-    | FlagConstantPropagation
-    | FlagConvertOuterToInnerJoin
-    | FlagEliminateOuterJoin
-    | FlagPushDownTopN
-    | FlagPushDownAgg
-    | FlagPredicateSimplification
-    | FlagSemiJoinRewrite
-    | FlagDecorrelate;
-
-/// Go's fbJoinRun.
-fn join_run(run: u64, opts: &Value) -> u64 {
-    if opts["join_rules"].as_bool() == Some(true) {
-        run & !JOIN_MASKED_RULES
-    } else {
-        run
-    }
 }
 
 fn jcol(uid: i64) -> Arc<Column> {

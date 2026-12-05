@@ -791,13 +791,13 @@ fn every_fallback_point_restores_the_session() {
             "D10.3"
         }),
         ("after Compile (join boundary stub)", |s| {
-            // A join is built on the new stack (the join builder, D09.3 part A) and stops at
-            // the column pruning of the join in logical optimization (LogicalJoin.PruneColumns,
-            // a stub until the join builder's part B, D09.3).
+            // A join is built on the new stack (the join builder, D09.3), passes the logical
+            // rules (its part B) and stops at physical join enumeration
+            // (LogicalJoin.ExhaustPhysicalPlans, D10.3) before any executor opens.
             let sql = "SELECT s1.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id = s2.id";
             let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
-            assert_eq!(blocked(&e), Some("D09.3"), "{e:?}");
-            "D09.3"
+            assert_eq!(blocked(&e), Some("D10.3"), "{e:?}");
+            "D10.3"
         }),
         ("after the warm-up (TSO pending)", |s| {
             let _ = compile(s, "SELECT a FROM t", 1);

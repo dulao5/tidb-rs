@@ -903,7 +903,11 @@ fn records() -> Vec<Value> {
     let mut lines = s.lines();
     let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(header["domain"], "logicalrules");
-    lines.map(|l| serde_json::from_str(l).unwrap()).collect()
+    lines
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        // The join records (`op == "join"`) are replayed by `govec_logicalrules_join.rs`.
+        .filter(|r| r["op"] != "join")
+        .collect()
 }
 
 /// A step where Go panicked (DeriveTopNFromWindow on a window without a frame, ruling R52):

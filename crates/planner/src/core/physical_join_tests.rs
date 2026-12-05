@@ -5,7 +5,8 @@
 //!
 //! The candidates, costs and resolved indices themselves are compared with Go v8.5.8 by the
 //! govec domains physops (`exhaust_join`), costver2 (`join`), findbest / postprocess (the
-//! `join_rules` records) and postprocess (`join_resolve`).
+//! join records, with every logical rule since the join logical optimization methods,
+//! VS-Join work item VSJ-01) and postprocess (`join_resolve`).
 
 use std::sync::Arc;
 
