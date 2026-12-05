@@ -996,7 +996,14 @@ async fn errors_and_panics_reach_next() {
     let faults: Vec<(&str, Fault)> = vec![
         ("mock inner error", |c| c.inner_err_at = Some(1)),
         ("mock outer error", |c| c.outer_err_at = Some(1)),
-        ("mock inner panic", |c| c.inner_panic_at = Some(0)),
+        // One inner worker: Go's finishJoinWorkers (index_lookup_hash_join.go L202-L220)
+        // cancels the workers' context before it sends the panic, so a second inner worker
+        // can see the cancel in fetchInnerResults and send `context canceled` first. Go has
+        // the same race; with one worker the panic is the only error.
+        ("mock inner panic", |c| {
+            c.inner_panic_at = Some(0);
+            c.concurrency = 1;
+        }),
     ];
     for (msg, fault) in faults {
         let mut case = Case::new(JoinType::InnerJoin);
