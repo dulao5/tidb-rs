@@ -27,6 +27,9 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // `govec/domains/cast_likein.go`: batch 1's "arbuild" under their own op names; their
         // clones are "mathclone" records.
         "likebuild" | "inbuild" => super::cast_arith::exec("arbuild", p),
+        // CASE WHEN (the control functions, D08.9), `govec/domains/cast_zcasewhen.go`: batch
+        // 1's "arbuild" under its own op name; its clones are "mathclone" records.
+        "casebuild" => super::cast_arith::exec("arbuild", p),
         "mathclone" => Some(clone(p)),
         "gomath" => Some(go_math(p)),
         _ => None,

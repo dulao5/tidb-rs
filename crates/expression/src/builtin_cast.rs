@@ -2793,10 +2793,19 @@ pub fn build_cast_function_with_check(
     Ok(res)
 }
 
-/// The control functions TryPushCastIntoControlFunctionForHybridType rebuilds (IF, CASE,
-/// ELT) are not ported yet, so no node built by tidb-rs can be one of them: the function
-/// returns `expr` (temporary stub, constitution art. 4.3; rebuilt with D08.9).
-// go: TryPushCastIntoControlFunctionForHybridType L2 (temporary stub: IF/CASE/ELT are not ported, D08.9)
+/// TryPushCastIntoControlFunctionForHybridType try to push cast into control function for
+/// Hybrid Type. If necessary, it will rebuild control function using changed args. When
+/// rebuilding, we ignore the errors to ensure that the transformation is successful.
+///
+/// CASE is ported (D08.9, the control functions): its THENs and ELSE are wrapped in a CAST to
+/// INT / REAL and the signature is rebuilt. Go changes the arguments and the node in place;
+/// a node shared with other holders is copied first here (they keep the old CASE, as with
+/// `with_type_mut`, D08.1 spec §4). When the CAST of an argument fails (Go logs the error and
+/// goes on with a CAST node without signature), the expression is returned unchanged, as when
+/// Go's rebuild fails (D08.9 spec §7.5). IF and ELT are not ported, so no
+/// node built by tidb-rs can be one of them: their branches stay a temporary stub
+/// (constitution art. 4.3; IF with D08.9, ELT with the string functions D08.6).
+// go: TryPushCastIntoControlFunctionForHybridType L2 (shared nodes copied before the change; the IF and ELT branches are a temporary stub: IF / ELT are not ported, D08.9 / D08.6)
 pub fn try_push_cast_into_control_function_for_hybrid_type(
     ctx: &dyn BuildContext,
     expr: ExprRef,
@@ -2805,35 +2814,76 @@ pub fn try_push_cast_into_control_function_for_hybrid_type(
     let Some(sf) = expr.as_scalar_function() else {
         return expr;
     };
-    if !matches!(tp.eval_type(), ETInt | ETReal) {
-        return expr;
-    }
+    let wrap_cast_func: fn(&dyn BuildContext, ExprRef) -> Result<ExprRef, Error> =
+        match tp.eval_type() {
+            ETInt => wrap_with_cast_as_int,
+            ETReal => wrap_with_cast_as_real,
+            _ => return expr,
+        };
     let ectx = ctx.get_eval_ctx();
     let is_hybrid = |e: &ExprRef| {
         let ft = e.get_type(&*ectx);
         // todo: compatible with mysql control function using bit type. issue 24725
         ft.hybrid() && ft.get_type() != mysql::TypeBit
     };
-    let args = sf.get_args();
-    let needs = match sf.func_name.l.as_str() {
-        ast::If => is_hybrid(&args[1]) || is_hybrid(&args[2]),
+    let mut args = sf.get_args().to_vec();
+    match sf.func_name.l.as_str() {
+        ast::If if is_hybrid(&args[1]) || is_hybrid(&args[2]) => {
+            unimplemented!(
+                "TryPushCastIntoControlFunctionForHybridType: if is not ported yet (D08.9)"
+            );
+        }
         ast::Case => {
-            let mut has = false;
+            let mut has_hybrid = false;
             let mut i = 0;
             while i + 1 < args.len() {
-                has = has || is_hybrid(&args[i + 1]);
+                has_hybrid = has_hybrid || is_hybrid(&args[i + 1]);
                 i += 2;
             }
-            has || (args.len() % 2 == 1 && is_hybrid(&args[args.len() - 1]))
+            if args.len() % 2 == 1 {
+                has_hybrid = has_hybrid || is_hybrid(&args[args.len() - 1]);
+            }
+            if !has_hybrid {
+                return expr;
+            }
+            drop(ectx);
+
+            let mut i = 0;
+            while i + 1 < args.len() {
+                let Ok(a) = wrap_cast_func(ctx, Arc::clone(&args[i + 1])) else {
+                    return expr;
+                };
+                args[i + 1] = a;
+                i += 2;
+            }
+            if args.len() % 2 == 1 {
+                let last = args.len() - 1;
+                let Ok(a) = wrap_cast_func(ctx, Arc::clone(&args[last])) else {
+                    return expr;
+                };
+                args[last] = a;
+            }
+            let Some(class) = crate::builtin_registry::function_class(ast::Case) else {
+                return expr;
+            };
+            let Ok(mut f) = class.get_function(ctx, args) else {
+                return expr;
+            };
+            // sf.RetType, sf.Function = f.getRetTp(), f: the node's type is the signature's
+            // tp (one type, D08.1 spec §3.2), after getRetTp's BLOB / charset fix.
+            f.get_ret_tp();
+            let mut expr = expr;
+            if let Expr::ScalarFunction(sf) = Arc::make_mut(&mut expr) {
+                sf.function = f;
+            }
+            return expr;
         }
-        ast::Elt => args[1..].iter().any(is_hybrid),
-        _ => false,
-    };
-    if needs {
-        unimplemented!(
-            "TryPushCastIntoControlFunctionForHybridType: {} is not ported yet (D08.9)",
-            sf.func_name.l
-        );
+        ast::Elt if args[1..].iter().any(is_hybrid) => {
+            unimplemented!(
+                "TryPushCastIntoControlFunctionForHybridType: elt is not ported yet (D08.6)"
+            );
+        }
+        _ => {}
     }
     expr
 }

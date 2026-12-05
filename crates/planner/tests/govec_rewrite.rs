@@ -47,13 +47,14 @@ use tidb_types::datum::{self as dm, Datum};
 /// - D08.9: user variables;
 /// - D09.4: GROUPING(); D09.6: subqueries; D09.15: DEFAULT() and VALUES().
 /// - D08.6 / D08.7 / D08.9: built-in function families whose classes are not ported yet
-///   (string functions; time functions; CASE, IF / IFNULL / NULLIF, ROW, ...): the rewriter
-///   builds the call, the registry stops it. LIKE and IN compare against Go since their
-///   function classes are ported.
+///   (string functions; time functions; IF / IFNULL / NULLIF, ROW, ...): the rewriter
+///   builds the call, the registry stops it. LIKE, IN and CASE compare against Go since their
+///   function classes are ported (a CASE record that also calls a string function is now
+///   stopped at that function, D08.6).
 const EXPECTED_BLOCKED: &[(&str, usize)] = &[
-    ("D08.6", 130),
+    ("D08.6", 138),
     ("D08.7", 20),
-    ("D08.9", 447),
+    ("D08.9", 168),
     ("D09.15", 4),
     ("D09.4", 2),
     ("D09.6", 12),
@@ -99,8 +100,9 @@ impl GlobalVarAccessor for Acc {
 ///   comparison's refining (a YEAR constant 1 becomes 2001, `RemoveMutableConst` drops the
 ///   parameter marker) or a later `CAST(.. AS DOUBLE)` of a DECIMAL division (its flen and
 ///   decimal) also shows in the earlier function in Go. These records were blocked at `IN` /
-///   `LIKE` before the IN and LIKE function classes (D08.9, D08.6) were ported; the
-///   differences are in the comparison and cast functions, not in IN or LIKE (D08.9 spec §5).
+///   `LIKE` / `CASE` before the IN, LIKE and CASE WHEN function classes (D08.9, D08.6) were
+///   ported; the differences are in the comparison, cast and constant-folding functions, not
+///   in IN, LIKE or CASE (D08.9 spec §5, §7).
 ///
 /// Each entry is the expression and the JSON pointers of the values that differ; the record
 /// must match Go with those values blanked out on both sides (review of the expression
@@ -140,6 +142,22 @@ const KNOWN_ALIASING_DIFFS: &[(&str, &[&str])] = &[
     (
         "(? in (h, ((0 like '_') is null)))",
         &["/e/f/4/0/f/4/0/const/3/f/4/0/const/2"],
+    ),
+    // `FoldConstant` of `case when true then j else -3 end` gives the column it returns the
+    // CASE's repertoire (UNICODE) in place: in Go that is the schema's `*Column` j, which every
+    // reference shares (D09.2 spec §5 item 3), so the j of the comparison keeps UNICODE; in
+    // tidb-rs the folded copy has it and the comparison's j derives ASCII from its ENUM type.
+    // Blocked at CASE before the CASE WHEN function class (D08.9) was ported.
+    (
+        "(0 between ((e in (2.5, ?)) in ((case when true then j else -3 end), (cast(a as decimal(8,3))))) and (~(2.5 like '_')))",
+        &["/e/f/4/0/f/4/1/f/4/0/f/4/1/col/6"],
+    ),
+    // `PropagateType` of the `CAST(.. AS DOUBLE)` in the comparison with `i` changes the flen /
+    // decimal of the shared DECIMAL cast of the folded CASE (`-h`) in the comparison with the
+    // inner IN. Blocked at CASE before the CASE WHEN function class (D08.9) was ported.
+    (
+        "((case when (cast(-3 as signed)) then (-h) else (q * 1) end) in (((cast(j as decimal(8,3))) in ((c between null and -3), 0)), i))",
+        &["/e/f/4/0/f/4/0/f/3/2", "/e/f/4/0/f/4/0/f/3/3", "/s"],
     ),
 ];
 
