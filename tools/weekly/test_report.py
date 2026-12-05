@@ -639,6 +639,8 @@ class VerdictTest(unittest.TestCase):
             self.assertTrue(e.get("reason"), key)
             if e["class"] == "bug":
                 self.assertTrue(e.get("issue"), key)
+            if "category" in e:
+                self.assertIn(e["category"], ("explain-only", "warning/error", "existing issue", "harness"), key)
 
 
 class CensusTest(unittest.TestCase):

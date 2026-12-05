@@ -80,7 +80,10 @@ in any of them is RED, an expired cosmetic ruling a warning (REGRESSED).
 A `mismatch` makes the run RED unless it is listed in `integrationtest-expected.json`: accepted
 mismatches keyed by `test:line` (the tests are pinned to v8.5.8, so lines are stable), each with
 a `class` (`bug`: a tidb-rs bug, with the `issue` that tracks it; `nondeterministic`: an answer
-whose row order the test does not fix) and a one-line `reason`. Listed mismatches are counted as
+that varies between runs, such as a row order the test does not fix, an EXPLAIN inside tidb-rs's
+stats lease after an ANALYZE on Go (#811) or Go's per-run `[conn=<id>]` (#812)), a one-line
+`reason` and, for entries added since #749, a `category` (`explain-only`, `warning/error`,
+`existing issue`, `harness`). Listed mismatches are counted as
 known; a listed statement that ran on tidb-rs and no longer mismatches is reported as "fixed,
 remove from integrationtest-expected.json" (not a failure): delete the entry. Mismatches the
 harness causes are fixed in `ab`, not listed: for example `ab` skips the reads of a connection
