@@ -795,10 +795,12 @@ impl PropOuterJoinConstSolver<'_> {
                 try_to_replace_cond(self.base.bctx(), outer_col, inner_col, &mut cond, true);
             // Go's tryToReplaceCond may change the condition in place (#746); `conds` shares
             // the nodes of the solver's list in Go.
-            if filter_conds {
-                self.filter_conds[k] = cond;
-            } else {
-                self.join_conds[k] = cond;
+            if !Arc::ptr_eq(&cond, &conds[k]) {
+                if filter_conds {
+                    self.filter_conds[k] = cond;
+                } else {
+                    self.join_conds[k] = cond;
+                }
             }
             if replaced {
                 self.join_conds.push(new_expr);
@@ -1105,5 +1107,87 @@ mod tests {
             })
             .collect();
         assert_eq!(casts, vec![(1, false), (2, false)]);
+    }
+
+    /// `eq(cast(a), rand())`: the CAST under argument 0 is rebuilt over `c` (Go clears NOT
+    /// NULL on the shared type there), then argument 1 is non-deterministic and the
+    /// replacement is dropped. The caller's condition still carries the in-place change.
+    #[test]
+    fn non_deterministic_return_keeps_the_cleared_original_cast() {
+        let ctx = es::new_expr_context(vec![]);
+        let (a, c) = (int_col(1, true), int_col(2, false));
+        let mut tp = new_field_type(mysql::TypeDouble);
+        tp.set_charset("binary");
+        tp.set_collate("binary");
+        tp.add_flag(mysql::NotNullFlag);
+        let cast = build_cast_function(&*ctx, col_expr(&a), tp).unwrap();
+        let rand =
+            new_function_internal(&*ctx, ast::Rand, new_field_type(mysql::TypeDouble), vec![])
+                .unwrap();
+        let mut cond = new_function_internal(
+            &*ctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![cast, rand],
+        )
+        .unwrap();
+        assert!(mysql::has_not_null_flag(cast_type(&cond).get_flag()));
+
+        let (replaced, non_det, ret) = try_to_replace_cond(&*ctx, &a, &c, &mut cond, false);
+        assert!(!replaced && non_det);
+        // The returned expression is the caller's (changed) condition, not a new one.
+        assert!(Arc::ptr_eq(&ret, &cond));
+        assert_eq!(cast_arg_id(&cond), 1);
+        assert!(!mysql::has_not_null_flag(cast_type(&cond).get_flag()));
+    }
+
+    /// Through `PropConstOverOuterJoin` (`deriveConds`, both arms): with `a = c` (outer `a`
+    /// NOT NULL, inner `c` nullable) and `cast(a) = 0` in the join conditions and in the
+    /// filter conditions, each kept original loses NOT NULL on its CAST, in its own list,
+    /// and the derived `cast(c) = 0` conditions are appended to the join conditions.
+    #[test]
+    fn outer_join_derive_conds_keeps_the_cleared_original_casts() {
+        let ctx = es::new_expr_context(vec![]);
+        let (a, c) = (int_col(1, true), int_col(2, false));
+        let outer = new_schema(vec![Arc::clone(&a)]);
+        let inner = new_schema(vec![Arc::clone(&c)]);
+        let a_eq_c = new_function_internal(
+            &*ctx,
+            ast::EQ,
+            new_field_type(mysql::TypeTiny),
+            vec![col_expr(&a), col_expr(&c)],
+        )
+        .unwrap();
+        let join_conds = vec![Arc::clone(&a_eq_c), eq_cast_zero(&*ctx, &a)];
+        let filter_conds = vec![eq_cast_zero(&*ctx, &a)];
+        let ectx: ExprContextRef = ctx;
+        let (jc, fc) =
+            prop_const_over_outer_join(&ectx, &join_conds, &filter_conds, &outer, &inner, false);
+
+        // The `cast(..) = 0` conditions (the solver also adds `not(isnull(c))`).
+        let casts = |list: &[ExprRef]| -> Vec<(i64, bool)> {
+            list.iter()
+                .filter(|e| {
+                    e.as_scalar_function().is_some_and(|f| {
+                        f.get_args()[0]
+                            .as_scalar_function()
+                            .is_some_and(|g| g.func_name.l == ast::Cast)
+                    })
+                })
+                .map(|e| {
+                    (
+                        cast_arg_id(e),
+                        mysql::has_not_null_flag(cast_type(e).get_flag()),
+                    )
+                })
+                .collect()
+        };
+        // The join equality stays first; the join conditions keep the original `cast(a) = 0`
+        // (cleared) and get `cast(c) = 0` derived from the join and from the filter condition.
+        assert!(Arc::ptr_eq(&jc[0], &a_eq_c));
+        assert_eq!(casts(&jc), vec![(1, false), (2, false), (2, false)]);
+        // The filter conditions keep only their original, cleared too.
+        assert_eq!(fc.len(), 1);
+        assert_eq!(casts(&fc), vec![(1, false)]);
     }
 }
