@@ -81,9 +81,11 @@ pub(super) fn ast_precheck(sel: &SelectStmt, allow_params: bool) -> Result<(), &
     Ok(())
 }
 
-/// FROM is base tables, joined or not (VS-Join plan §4.1 rule b: joins route to the new stack
-/// once their EXPLAIN and executors are ported, VSJ-07); no derived table (VSJ-12). The ON
-/// conditions go through the expression walker (no subquery, functions ported).
+/// FROM is base tables and derived tables, joined or not (VS-Join plan §4.1 rule b: joins route
+/// to the new stack once their EXPLAIN and executors are ported, VSJ-07; derived tables since
+/// VSJ-12). A derived table's `SELECT` is checked like the statement itself (no CTE, set
+/// operation, window, subquery in an expression, ...); a derived set operation is rejected.
+/// The ON conditions go through the expression walker (no subquery, functions ported).
 fn table_refs(j: &tidb_parser::ast::Join, v: &Walker) -> Result<(), &'static str> {
     match &j.left {
         Some(node) => result_set_node(node, v)?,
@@ -98,18 +100,21 @@ fn table_refs(j: &tidb_parser::ast::Join, v: &Walker) -> Result<(), &'static str
     Ok(())
 }
 
-/// One side of a join: a base table (with or without an alias) or a nested join.
+/// One side of a join: a base table (with or without an alias), a derived table or a nested
+/// join.
 fn result_set_node(n: &ResultSetNode, v: &Walker) -> Result<(), &'static str> {
     match n {
         ResultSetNode::TableName(t) => table_name(t),
         ResultSetNode::TableSource(ts) => match &ts.source {
             ResultSetNode::TableName(t) => table_name(t),
             ResultSetNode::Join(inner) => table_refs(inner, v),
-            ResultSetNode::Select(_) | ResultSetNode::SetOpr(_) => Err("derived table"),
+            ResultSetNode::Select(sel) => ast_precheck(sel, v.allow_params),
+            ResultSetNode::SetOpr(_) => Err("set operation"),
             ResultSetNode::TableSource(_) | ResultSetNode::Unported(_) => Err("unported syntax"),
         },
         ResultSetNode::Join(inner) => table_refs(inner, v),
-        ResultSetNode::Select(_) | ResultSetNode::SetOpr(_) => Err("derived table"),
+        ResultSetNode::Select(sel) => ast_precheck(sel, v.allow_params),
+        ResultSetNode::SetOpr(_) => Err("set operation"),
         ResultSetNode::Unported(_) => Err("unported syntax"),
     }
 }

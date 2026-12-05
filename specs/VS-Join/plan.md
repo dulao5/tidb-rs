@@ -155,7 +155,7 @@ VSJ-10（表达式，第二期；等 VSJ-03/05a/06 合入后才开工，见 §7.
 | 位置 | 现在的限制 | 何时放开 |
 |---|---|---|
 | `single_table()` 行 85-88 | `FROM` 有 `right` 即 `Err("join")` | VSJ-07（§4.1 规则 b） |
-| 行 94、100 | 派生表 `Err("derived table")` | 第二期（Q7/Q8/Q9；计划侧派生表 D09.1 已可用） |
+| 行 94、100 | 派生表 `Err("derived table")` | VSJ-12 第一部分（已放开：派生表的 `SELECT` 与语句本身走同一套检查，派生集合运算仍拒绝；Q7/Q8/Q9 由此走新栈） |
 | 行 143-147 | 函数不在 `PORTED_FUNCTION_CLASSES` | VSJ-10 逐个函数类加入 |
 | `Walker::expr` 行 130、151 | 子查询 | `VS-Subquery` |
 
