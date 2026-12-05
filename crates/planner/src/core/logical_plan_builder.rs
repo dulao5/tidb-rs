@@ -7986,7 +7986,8 @@ mod tests {
             &*ectx, &sf_dec
         ));
 
-        // Verify full plan building reaches DateSub (blocked-by:D08.7 until time funcs land).
+        // Verify full plan building now builds the plan, including the DateSub of the bound (the
+        // DATE_ADD / DATE_SUB function class, D08.7, previously blocked here).
         let mut dt_col_ft = FieldType::default();
         dt_col_ft.set_type(tidb_base::mysql::TypeDatetime);
         dt_col_ft.set_charset("binary");
@@ -8004,8 +8005,7 @@ mod tests {
             crate::core::preprocess::InfoSchemaHandle(Arc::new(SingleTableIS(Arc::new(tbl))) as _);
         let sql = "SELECT SUM(a) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1.0+0.5 DAY PRECEDING AND CURRENT ROW) FROM t";
         let (stmt, rctx) = parse_and_preprocess_t(sql, &is);
-        let err = build_stmt_once(&stmt, sql, &rctx, &is, 0, vec![], false).unwrap_err();
-        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D08.7"));
+        build_stmt_once(&stmt, sql, &rctx, &is, 0, vec![], false).unwrap();
 
         // Verify system-variable INTERVAL RANGE bound evaluates cleanly when SessionVars is
         // provided, and returns a non-constant error (no panic) when SessionVars is absent.

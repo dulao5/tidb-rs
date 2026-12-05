@@ -33,10 +33,28 @@ pub(super) fn exec(op: &str, p: &[Value]) -> Option<Value> {
         // EXTRACT (the time functions, D08.7), `govec/domains/cast_zextract.go`: batch 1's
         // "arbuild" under its own op name; its clones are "mathclone" records.
         "extractbuild" => super::cast_arith::exec("arbuild", p),
+        // DATE_ADD / DATE_SUB (the time functions, D08.7), `govec/domains/cast_zdateadd.go`:
+        // batch 1's "arbuild" with the values of a TIME date with a DATETIME result masked
+        // (they take today's date) and the vector version's "Truncated incorrect DECIMAL
+        // value" argument as '<pooled>'; its clones are "mathclone" records.
+        "dateaddbuild" => Some(super::cast_arith::arbuild(p, date_add_reads_clock, true)),
         "mathclone" => Some(clone(p)),
         "gomath" => Some(go_math(p)),
         _ => None,
     }
+}
+
+/// The DATE_ADD / DATE_SUB of a TIME date with a DATETIME result
+/// (`builtinAddSubDateDurationAnySig.evalTime`): its values take today's date
+/// (`Duration::convert_to_time`), so "dateaddbuild" records them masked.
+fn date_add_reads_clock(e: &ExprRef, ctx: &dyn EvalContext) -> bool {
+    let Expr::ScalarFunction(sf) = &**e else {
+        return false;
+    };
+    let args = sf.get_args();
+    args.len() == 3
+        && args[0].get_type(ctx).eval_type() == tidb_parser::types::ETDuration
+        && sf.ret_type().get_type() == tidb_base::mysql::TypeDatetime
 }
 
 fn clone(p: &[Value]) -> Value {

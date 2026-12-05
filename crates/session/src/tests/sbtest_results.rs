@@ -3074,3 +3074,149 @@ fn extract_runs_on_new_stack_with_exact_rows_and_column_metadata() {
         );
     }
 }
+
+/// `DATE_ADD` / `DATE_SUB` / `ADDDATE` / `SUBDATE` (the DATE_ADD / DATE_SUB function class,
+/// D08.7) run on the new stack with the rows and column types Go v8.5.8 gives them
+/// (`addSubDateFunctionClass.getFunction`), one statement per signature (k is 10 * id):
+///
+/// - a string or an integer date is `builtinAddSubDateAsStringSig`: `VARCHAR` of length 29
+///   (`MaxDatetimeFullWidth`), decimal 0, the connection charset, nullable; a pure date string
+///   with a date unit stays a date (`'2020-01-0<id+1>'`), a datetime string keeps its clock, and
+///   the integer `20200100 + id` with a clock unit becomes a datetime;
+/// - a DATETIME date is `builtinAddSubDateDatetimeAnySig`: `DATETIME` of fsp
+///   `max(date fsp, interval fsp)`, so `INTERVAL id + 0.5 SECOND` (a decimal of scale 1) gives
+///   `DATETIME(1)` of length 21; a DATE date with a date unit gives `DATE` of length 10;
+/// - a TIME date with a clock unit is `builtinAddSubDateDurationAnySig`: `TIME` of length 10
+///   (a TIME date with a date unit reads the wall clock, so it is left to the vectors).
+///
+/// The time results are `BinaryFlag` with charset `binary`. A NULL date gives NULL; an invalid
+/// date string gives NULL and one `Incorrect datetime value` warning per row, with the date
+/// written as `checkMonthDay` writes it (`%d-%d-%d`, so `'2020-13-1'`).
+#[test]
+fn date_add_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+    use tidb_base::mysql::{BinaryFlag, TypeDate, TypeDatetime, TypeDuration, TypeVarString};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    let str_col = |name: &str| expr_col(name, TypeVarString, 29, 0, 0, "utf8mb4");
+    let time_col = |name: &str, tp: u8, flen: isize, decimal: isize| {
+        expr_col(name, tp, flen, decimal, BinaryFlag as u32, "binary")
+    };
+    let str_day = "DATE_ADD('2020-01-01', INTERVAL id DAY)";
+    let str_sub = "SUBDATE('2020-01-10 10:00:00', id)";
+    let int_minute = "DATE_ADD(20200100 + id, INTERVAL k MINUTE)";
+    let null_date = "DATE_ADD(CASE WHEN id = 3 THEN NULL ELSE '2020-01-01' END, INTERVAL 1 DAY)";
+    let dt_hour = "DATE_SUB(CAST('2020-01-01 00:00:00' AS DATETIME), INTERVAL id HOUR)";
+    let dt_second = "DATE_ADD(CAST('2020-01-01' AS DATETIME), INTERVAL id + 0.5 SECOND)";
+    let date_month = "ADDDATE(CAST('2020-01-31' AS DATE), INTERVAL id MONTH)";
+    let time_minute = "DATE_SUB(CAST('10:00:00' AS TIME), INTERVAL k MINUTE)";
+    let cases: Vec<(String, Ran)> = vec![
+        (
+            format!(
+                "SELECT id, {str_day}, {str_sub}, {int_minute}, {null_date} FROM sbtest1 WHERE id BETWEEN 2 AND 4"
+            ),
+            (
+                vec![
+                    col_id(),
+                    str_col(str_day),
+                    str_col(str_sub),
+                    str_col(int_minute),
+                    str_col(null_date),
+                ],
+                texts(&[
+                    &[
+                        "2",
+                        "2020-01-03",
+                        "2020-01-08 10:00:00",
+                        "2020-01-02 00:20:00",
+                        "2020-01-02",
+                    ],
+                    &[
+                        "3",
+                        "2020-01-04",
+                        "2020-01-07 10:00:00",
+                        "2020-01-03 00:30:00",
+                        "NULL",
+                    ],
+                    &[
+                        "4",
+                        "2020-01-05",
+                        "2020-01-06 10:00:00",
+                        "2020-01-04 00:40:00",
+                        "2020-01-02",
+                    ],
+                ]),
+            ),
+        ),
+        (
+            format!(
+                "SELECT id, {dt_hour}, {dt_second}, {date_month}, {time_minute} FROM sbtest1 WHERE id BETWEEN 2 AND 4"
+            ),
+            (
+                vec![
+                    col_id(),
+                    time_col(dt_hour, TypeDatetime, 19, 0),
+                    time_col(dt_second, TypeDatetime, 21, 1),
+                    time_col(date_month, TypeDate, 10, 0),
+                    time_col(time_minute, TypeDuration, 10, 0),
+                ],
+                texts(&[
+                    &[
+                        "2",
+                        "2019-12-31 22:00:00",
+                        "2020-01-01 00:00:02.5",
+                        "2020-03-31",
+                        "09:40:00",
+                    ],
+                    &[
+                        "3",
+                        "2019-12-31 21:00:00",
+                        "2020-01-01 00:00:03.5",
+                        "2020-04-30",
+                        "09:30:00",
+                    ],
+                    &[
+                        "4",
+                        "2019-12-31 20:00:00",
+                        "2020-01-01 00:00:04.5",
+                        "2020-05-31",
+                        "09:20:00",
+                    ],
+                ]),
+            ),
+        ),
+    ];
+    for (sql, want) in cases {
+        let got = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(got, want, "{sql}");
+        assert_eq!(
+            s.vars().stmt_ctx().warning_count(),
+            0,
+            "{sql}: warning_count"
+        );
+    }
+
+    let bad = "DATE_ADD('2020-13-01', INTERVAL id DAY)";
+    let sql = format!("SELECT id, {bad} FROM sbtest1 WHERE id BETWEEN 2 AND 4");
+    let got = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(
+        got,
+        (
+            vec![col_id(), str_col(bad)],
+            texts(&[&["2", "NULL"], &["3", "NULL"], &["4", "NULL"]])
+        ),
+        "{sql}"
+    );
+    let warns: Vec<String> = s
+        .vars()
+        .stmt_ctx()
+        .get_warnings()
+        .iter()
+        .map(|w| String::from_utf8_lossy(&w.err.error()).into_owned())
+        .collect();
+    assert_eq!(
+        warns,
+        vec!["[types:1292]Incorrect datetime value: '2020-13-1'".to_owned(); 3],
+        "{sql}: warnings"
+    );
+}

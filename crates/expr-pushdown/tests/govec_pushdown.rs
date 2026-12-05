@@ -749,11 +749,7 @@ fn pb_back(loc: Option<i64>, pbs: &[tipb::Expr], want: Option<&Value>) -> Value 
                 && w.is_array()
                 && msg.contains("is not ported yet")
             {
-                let mut sig = msg.split(' ').nth(1).unwrap();
-                if sig == "addSubDateFunctionClass" {
-                    // getFunction of the class picks the signature (D08.7).
-                    sig = "builtinAddSubDate";
-                }
+                let sig = msg.split(' ').nth(1).unwrap();
                 assert!(
                     STUB_BLOCKS.iter().any(|b| msg.ends_with(b)) && w.to_string().contains(sig),
                     "stub {msg} for {w}"
