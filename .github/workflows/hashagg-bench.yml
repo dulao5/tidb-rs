@@ -6,8 +6,7 @@ name: HashAgg benchmark (amd64)
 # the same runner (tools/bench/hashagg/p1.sh). Shared runners are noisy: compare the ratios
 # (flat / faithful, × Go), not absolute times. The P1 pass bar is measured on the arm64 VM.
 #
-# Manual: gh workflow run hashagg-bench.yml --ref <branch> [-f rounds=7]. It also runs on a push
-# that changes the benchmark scripts or this workflow; it costs nothing otherwise.
+# Manual only: gh workflow run hashagg-bench.yml --ref <branch> [-f rounds=7].
 
 on:
   workflow_dispatch:
@@ -15,12 +14,6 @@ on:
       rounds:
         description: Processes per side
         default: "7"
-  push:
-    paths:
-      - tools/bench/hashagg/p1.sh
-      - tools/bench/hashagg/p1_summary.py
-      - tools/bench/hashagg/go/**
-      - .github/workflows/hashagg-bench.yml
 
 env:
   CARGO_TERM_COLOR: always
