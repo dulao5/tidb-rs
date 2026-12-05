@@ -150,8 +150,23 @@ pub struct IndexHashJoinInnerCore {
     h: fnv::Sum64,
     join_key_buf: Vec<u8>,
     outer_row_status: Vec<OuterRowStatusFlag>,
+    /// The buffer of the matched outer row pointers of the last probed inner row, reused by
+    /// the next probe (Go allocates the slice per inner row).
+    matched_ptr_buf: Vec<RowPtr>,
+    /// The (empty) buffer of the matched outer rows passed to `TryToMatchOuters`, reused.
+    matched_rows_buf: Vec<Row<'static>>,
     unordered: UnorderedCursor,
     ordered: OrderedCursor,
+}
+
+/// Empties a row buffer for reuse beyond its rows' lifetime: the rows are dropped and
+/// the in-place collect keeps the allocation (same layout). Keeping the allocation is a
+/// compiler optimization, not a guarantee: if it stops applying, this stays correct and
+/// only allocates again.
+// glue: buffer reuse (Go reallocates the matched rows slice per inner row)
+fn recycle_rows(mut rows: Vec<Row<'_>>) -> Vec<Row<'static>> {
+    rows.clear();
+    rows.into_iter().map(|_| Row::default()).collect()
 }
 
 /// The inner worker's core.
@@ -175,6 +190,8 @@ pub fn new_index_hash_join_inner_core(
         h: fnv::new64(),
         join_key_buf: vec![0u8; 1],
         outer_row_status: Vec::with_capacity(max_chunk_size),
+        matched_ptr_buf: Vec::new(),
+        matched_rows_buf: Vec::new(),
         unordered: UnorderedCursor::default(),
         ordered: OrderedCursor::default(),
     }
@@ -224,7 +241,7 @@ impl IndexHashJoinInnerCore {
         // in a tracker of its own, attached to nothing.
         let alloc = TrackedAlloc::new(new_tracker(-1, -1));
         let lookup_map = lookup_map.insert(new_unsafe_hash_table(outer_result.len(), &alloc));
-        let tc = self.stmt.type_ctx();
+        let tc = self.stmt.type_ctx_ref();
         for chk_idx in 0..num_chks {
             let chk = outer_result.get_chunk(chk_idx);
             let num_rows = chk.num_rows();
@@ -246,7 +263,7 @@ impl IndexHashJoinInnerCore {
                 }
                 self.h.reset();
                 codec::hash_chunk_row(
-                    &tc,
+                    tc,
                     &mut self.h,
                     row,
                     &self.outer_ctx.hash_types,
@@ -265,7 +282,7 @@ impl IndexHashJoinInnerCore {
 
     /// The outer rows whose hash keys equal the inner row's, as `RowPtr`s (Go also returns
     /// the rows; the callers take them from the pointers).
-    // go: indexHashJoinInnerWorker.getMatchedOuterRows L2 (only the RowPtrs are returned; the task's fields are passed apart [M-ROW])
+    // go: indexHashJoinInnerWorker.getMatchedOuterRows L2 (only the RowPtrs are returned, in the reused buffer of the previous probe; the task's fields are passed apart [M-ROW])
     fn get_matched_outer_rows(
         &mut self,
         inner_row: Row<'_>,
@@ -273,10 +290,10 @@ impl IndexHashJoinInnerCore {
         lookup_map: &UnsafeHashTable,
         outer_row_status: &[Vec<OuterRowStatusFlag>],
     ) -> Result<Vec<RowPtr>, Error> {
-        let tc = self.stmt.type_ctx();
+        let tc = self.stmt.type_ctx_ref();
         self.h.reset();
         codec::hash_chunk_row(
-            &tc,
+            tc,
             &mut self.h,
             inner_row,
             &self.inner_ctx.hash_types,
@@ -284,7 +301,8 @@ impl IndexHashJoinInnerCore {
             &mut self.join_key_buf,
         )?;
         let mut matched_outer_entry = lookup_map.get(self.h.sum64());
-        let mut matched_row_ptr = Vec::new();
+        let mut matched_row_ptr = std::mem::take(&mut self.matched_ptr_buf);
+        matched_row_ptr.clear();
         if matched_outer_entry.is_nil() {
             return Ok(matched_row_ptr);
         }
@@ -296,7 +314,7 @@ impl IndexHashJoinInnerCore {
             let ptr = entry.ptr;
             let outer_row = outer_result.get_row(ptr);
             let ok = codec::equal_chunk_row(
-                &tc,
+                tc,
                 inner_row,
                 &self.inner_ctx.hash_types,
                 &self.inner_ctx.hash_cols,
@@ -331,16 +349,19 @@ impl IndexHashJoinInnerCore {
         };
         let inner_row = t.inner_result.get_row(inner_ptr);
         while cursor < matched_outer_row_ptr.len() {
-            let rows: Vec<Row<'_>> = matched_outer_row_ptr[cursor..]
-                .iter()
-                .map(|p| t.outer_result.get_row(*p))
-                .collect();
+            let mut rows: Vec<Row<'_>> = std::mem::take(&mut self.matched_rows_buf);
+            rows.extend(
+                matched_outer_row_ptr[cursor..]
+                    .iter()
+                    .map(|p| t.outer_result.get_row(*p)),
+            );
             let mut iter = new_iterator4_slice(rows);
             iter.begin();
             let status_buf = std::mem::take(&mut self.outer_row_status);
             self.outer_row_status = self
                 .joiner
                 .try_to_match_outers(&mut iter, inner_row, chk, status_buf)?;
+            self.matched_rows_buf = recycle_rows(iter.into_rows());
             for &status in &self.outer_row_status {
                 let RowPtr { chk_idx, row_idx } = matched_outer_row_ptr[cursor];
                 let s = &mut t.outer_row_status[chk_idx as usize][row_idx as usize];
@@ -356,6 +377,7 @@ impl IndexHashJoinInnerCore {
                 return Ok(JoinStep::Full);
             }
         }
+        self.matched_ptr_buf = matched_outer_row_ptr;
         Ok(JoinStep::Done)
     }
 
@@ -398,6 +420,7 @@ impl IndexHashJoinInnerCore {
                     t.outer_row_status,
                 )?;
                 if matched.is_empty() {
+                    self.matched_ptr_buf = matched;
                     continue;
                 }
                 self.unordered.current = Some((next, matched, 0));
@@ -447,10 +470,11 @@ impl IndexHashJoinInnerCore {
             t.lookup_map,
             t.outer_row_status,
         )?;
-        for outer_row_ptr in matched_outer_row_idx {
+        for &outer_row_ptr in &matched_outer_row_idx {
             let (chk_idx, row_idx) = (outer_row_ptr.chk_idx, outer_row_ptr.row_idx);
             t.matched_inner_row_ptrs[chk_idx as usize][row_idx as usize].push(inner_row_ptr);
         }
+        self.matched_ptr_buf = matched_outer_row_idx;
         Ok(())
     }
 

@@ -261,6 +261,8 @@ pub struct MergeJoinTable {
     pub(crate) child_chunk: Option<Chunk>,
     pub(crate) group_checker: Option<VecGroupChecker>,
     pub(crate) group_rows_selected: Vec<usize>,
+    /// The buffer of the last selection set on the child chunk, reused for the next one.
+    spare_sel: Option<Vec<usize>>,
     /// `groupRowsIter` and `childChunkIter` (module doc).
     pub(crate) group_rows_iter: GroupRowsIter,
 
@@ -301,6 +303,7 @@ pub fn new_merge_join_table(
         child_chunk: None,
         group_checker: None,
         group_rows_selected: Vec::new(),
+        spare_sel: None,
         group_rows_iter: GroupRowsIter::default(),
         row_container: None,
         filters_selected: Vec::new(),
@@ -411,10 +414,16 @@ impl MergeJoinTable {
         for i in begin..end {
             self.group_rows_selected.push(i);
         }
-        self.child_chunk
-            .as_mut()
-            .expect(FINISHED)
-            .set_sel(Some(self.group_rows_selected.clone()));
+        // Go's chunk shares the slice; the port copies it into the buffer of the previous
+        // selection (no allocation per group).
+        let chk = self.child_chunk.as_mut().expect(FINISHED);
+        let mut sel = chk
+            .take_sel()
+            .or_else(|| self.spare_sel.take())
+            .unwrap_or_default();
+        sel.clear();
+        sel.extend_from_slice(&self.group_rows_selected);
+        chk.set_sel(Some(sel));
     }
 
     /// `t.groupChecker.IsExhausted()`.
@@ -449,7 +458,10 @@ impl MergeJoinTable {
     /// calls [`MergeJoinTable::fetch_next_inner_group`] until it returns `Done`.
     // go-part: MergeJoinTable.fetchNextInnerGroup L1 (the statements before the fetchNext label)
     pub fn start_inner_group(&mut self) -> Result<(), Error> {
-        self.child_chunk.as_mut().expect(FINISHED).set_sel(None);
+        // SetSel(nil), keeping the buffer for the next group's selection.
+        if let Some(sel) = self.child_chunk.as_mut().expect(FINISHED).take_sel() {
+            self.spare_sel = Some(sel);
+        }
         self.row_container.as_mut().expect(FINISHED).reset()?;
         self.phase = InnerGroupPhase::FetchNext;
         Ok(())

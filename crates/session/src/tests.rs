@@ -2875,7 +2875,7 @@ impl Client for MockClient {
         let key_ranges = req
             .key_ranges
             .as_ref()
-            .map(|krs| krs.append_self_to(Vec::new()))
+            .map(|krs| krs.clone().append_self_to(Vec::new()))
             .unwrap_or_default();
         let mut matched: Vec<(Vec<u8>, Vec<u8>)> = {
             let store = self.0.lock();

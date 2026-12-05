@@ -1072,18 +1072,27 @@ impl<S: TiKVStore> CopClient<S> {
         // region which break some assumption.
         // Keep it split by partition would be more safe.
         // (Go passes a closure to ForEachPartitionWithErr; the closure awaits here, so the
-        // partitions are collected first, L2.)
-        let mut parts: Vec<(Vec<KeyRange>, Option<Vec<isize>>)> = Vec::new();
-        if let Some(krs) = &req.key_ranges {
-            krs.for_each_partition_with_err(|r, h| {
-                parts.push((r.to_vec(), h.map(|h| h.to_vec())));
-                Ok(())
-            })?;
-        }
+        // partitions are walked directly, L2. Go's closure gets the partition's slice, which
+        // shares the request's backing array: the port shares the partition's `Arc`.)
+        type Partition = (Arc<Vec<KeyRange>>, Option<Vec<isize>>);
+        let parts: Vec<Partition> = match &req.key_ranges {
+            Some(krs) => krs
+                .ranges()
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    (
+                        Arc::clone(r),
+                        krs.row_count_hints_at(i).map(<[isize]>::to_vec),
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         let cache = self.store.get_region_cache();
         let mut result: Result<(), Error> = Ok(());
         for (ranges, hints) in &parts {
-            let key_ranges = super::key_ranges::new_key_ranges(ranges.clone());
+            let key_ranges = super::key_ranges::new_key_ranges_shared(Arc::clone(ranges));
             let mut opt = BuildCopTaskOpt::new(&req, &cache);
             opt.resp_chan = req.keep_order;
             opt.elapsed = Some(&mut elapsed);
@@ -2367,15 +2376,25 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
 
         self.check_resp_oom(&mut resp);
         let batched = task.batch_task_list.take();
-        let pb_resp = resp.pb_resp.clone().unwrap_or_default();
+        // Go builds the result around the response pointer, then reads the same response's
+        // batch responses; the port reads them before moving the response into the result
+        // (no copy of the response and its data).
+        let empty;
+        let pb_resp = match resp.pb_resp.as_ref() {
+            Some(pb) => pb,
+            None => {
+                empty = coprocessor::Response::default();
+                &empty
+            }
+        };
+        let (batch_resp_list, batch_remain_tasks) = self
+            .handle_batch_cop_response(bo, rpc_ctx, pb_resp, batched.unwrap_or_default())
+            .await
+            .map_err(|(e, _)| e)?;
         let mut result = CopTaskResult {
             resp: Some(resp),
             ..Default::default()
         };
-        let (batch_resp_list, batch_remain_tasks) = self
-            .handle_batch_cop_response(bo, rpc_ctx, &pb_resp, batched.unwrap_or_default())
-            .await
-            .map_err(|(e, _)| e)?;
         result.batch_resp_list = batch_resp_list;
         result.remains = batch_remain_tasks;
         Ok((result, Some(task)))

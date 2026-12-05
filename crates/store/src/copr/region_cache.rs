@@ -153,7 +153,7 @@ impl<C: TiKVRegionCache> RegionCache<C> {
         Ok(ret)
     }
 
-    // go: RegionCache.splitKeyRangesByLocation L1
+    // go: RegionCache.splitKeyRangesByLocation L2 (the loop reads the ranges in place; only the range it stops at is copied, as Go's At shares the keys)
     fn split_key_ranges_by_location(
         &self,
         loc: &Arc<KeyLocation>,
@@ -161,10 +161,9 @@ impl<C: TiKVRegionCache> RegionCache<C> {
         res: &mut Vec<LocationKeyRanges>,
     ) -> (KeyRanges, bool) {
         // Iterate to the first range that is not complete in the region.
-        let mut r = KeyRange::default();
         let mut i = 0;
         while i < ranges.len() {
-            r = ranges.at(i);
+            let r = ranges.ref_at(i);
             if !(loc.contains(&r.end_key) || loc.end_key == r.end_key.0) {
                 break;
             }
@@ -178,6 +177,7 @@ impl<C: TiKVRegionCache> RegionCache<C> {
             });
             return (ranges, true);
         }
+        let r = ranges.at(i);
         if loc.contains(&r.start_key) {
             // Part of r is not in the region. We need to split it.
             let mut task_ranges = ranges.slice(0, i);
@@ -211,7 +211,7 @@ impl<C: TiKVRegionCache> RegionCache<C> {
     /// SplitKeyRangesByLocations splits the KeyRanges by logical info in the cache.
     /// The buckets in the returned LocationKeyRanges are empty, regardless of whether the
     /// region is split by bucket.
-    // go: RegionCache.SplitKeyRangesByLocations L1 [M-ERR]
+    // go: RegionCache.SplitKeyRangesByLocations L2 (contiguous ranges are lent, not copied; M-ERR)
     pub async fn split_key_ranges_by_locations(
         &self,
         bo: &mut C::Backoffer,
@@ -224,16 +224,26 @@ impl<C: TiKVRegionCache> RegionCache<C> {
             return Ok(Vec::new());
         }
 
-        let mut kv_ranges = Vec::with_capacity(ranges.len());
-        for i in 0..ranges.len() {
-            kv_ranges.push(KeyRange {
-                start_key: ranges.ref_at(i).start_key.clone(),
-                end_key: ranges.ref_at(i).end_key.clone(),
-            });
-        }
+        // Go copies the `KeyRange` headers (sharing the keys); the port lends the ranges
+        // without copying when they are one slice, and copies them otherwise.
+        let copied: Vec<KeyRange>;
+        let kv_ranges: &[KeyRange] = match ranges.as_contiguous() {
+            Some(r) => r,
+            None => {
+                let mut v = Vec::with_capacity(ranges.len());
+                for i in 0..ranges.len() {
+                    v.push(KeyRange {
+                        start_key: ranges.ref_at(i).start_key.clone(),
+                        end_key: ranges.ref_at(i).end_key.clone(),
+                    });
+                }
+                copied = v;
+                &copied
+            }
+        };
         let locs = self
             .cache
-            .batch_locate_key_ranges(bo, &kv_ranges, need_leader, buckets)
+            .batch_locate_key_ranges(bo, kv_ranges, need_leader, buckets)
             .await?;
         let locs: Vec<Arc<KeyLocation>> = locs.into_iter().map(Arc::new).collect();
 

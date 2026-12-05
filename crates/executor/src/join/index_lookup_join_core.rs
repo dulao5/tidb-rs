@@ -329,7 +329,7 @@ impl InnerWorkerCore {
             return Ok(None);
         }
         let outer_row = outer_result.get_chunk(chk_idx).get_row(row_idx);
-        let tc = self.stmt.type_ctx();
+        let tc = self.stmt.type_ctx_ref();
         let key_len = self.inner_ctx.key_cols.len();
         let mut d_lookup_key = Vec::with_capacity(key_len);
         let mut d_hash_key = Vec::with_capacity(self.inner_ctx.hash_cols.len());
@@ -343,7 +343,7 @@ impl InnerWorkerCore {
                 return Ok(None);
             }
             let inner_col_type = &self.inner_ctx.row_types[self.inner_ctx.hash_cols[i]];
-            let (inner_value, err) = outer_value.convert_to(&tc, inner_col_type);
+            let (inner_value, err) = outer_value.convert_to(tc, inner_col_type);
             if let Err(err) = err
                 && !(error_is(&err, &ErrTruncated)
                     && (inner_col_type.get_type() == tidb_base::mysql::TypeSet
@@ -356,7 +356,7 @@ impl InnerWorkerCore {
                 return Err(err);
             }
             let (cmp, err) =
-                outer_value.compare(&tc, &inner_value, self.inner_ctx.hash_collators[i]);
+                outer_value.compare(tc, &inner_value, self.inner_ctx.hash_collators[i]);
             err?;
             if cmp != 0 {
                 // If the converted outerValue is not equal to the origin outerValue, we don't need to lookup it.
@@ -491,9 +491,9 @@ pub fn compare_row(
     right: &[Datum],
     ctors: &[&'static dyn Collator],
 ) -> isize {
-    let tc = sc.type_ctx();
+    let tc = sc.type_ctx_ref();
     for idx in 0..left.len() {
-        let (cmp, err) = left[idx].compare(&tc, &right[idx], ctors[idx]);
+        let (cmp, err) = left[idx].compare(tc, &right[idx], ctors[idx]);
         // We only compare rows with the same type, no error to return.
         terror::log(err.err().as_ref());
         if cmp > 0 {

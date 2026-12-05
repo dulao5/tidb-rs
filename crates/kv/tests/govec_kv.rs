@@ -714,7 +714,7 @@ fn exec(op: &str, args: &[Value]) -> (Value, Option<Error>) {
             };
             let mut res = json!({"num": rr.partition_num(), "first": ranges_out(rr.first_partition_range()),
                 "sorted": rr.is_fully_sorted(),
-                "append": ranges_out(&rr.append_self_to(vec![KeyRange { start_key: Key(b"x".to_vec()), end_key: Key::default() }]))});
+                "append": ranges_out(&rr.clone().append_self_to(vec![KeyRange { start_key: Key(b"x".to_vec()), end_key: Key::default() }]))});
             let fail_at = args[5].as_i64().unwrap() as usize;
             let mut visits = vec![];
             let ferr = rr.for_each_partition_with_err(|r, h| {

@@ -858,7 +858,7 @@ async fn replay_table_reader(args: &[Value]) -> Result<Value, Error> {
                 let krs: Vec<Value> = kv_req
                     .key_ranges
                     .as_ref()
-                    .map(|kr| kr.append_self_to(Vec::new()))
+                    .map(|kr| kr.clone().append_self_to(Vec::new()))
                     .unwrap_or_default()
                     .into_iter()
                     .map(|kr| {
@@ -906,6 +906,7 @@ async fn replay_table_reader(args: &[Value]) -> Result<Value, Error> {
     let captured_kv_ranges: Vec<Value> = tr
         .kv_ranges
         .iter()
+        .flat_map(|part| part.iter())
         .map(|kr| json!({ "start": hex(&kr.start_key), "end": hex(&kr.end_key) }))
         .collect();
 
@@ -1287,7 +1288,7 @@ async fn replay_index_reader(args: &[Value]) -> Result<Value, Error> {
                 let krs: Vec<Value> = kv_req
                     .key_ranges
                     .as_ref()
-                    .map(|kr| kr.append_self_to(Vec::new()))
+                    .map(|kr| kr.clone().append_self_to(Vec::new()))
                     .unwrap_or_default()
                     .into_iter()
                     .map(|kr| {
@@ -1765,7 +1766,7 @@ impl KvClient for LookUpMockClient {
             let krs = req
                 .key_ranges
                 .as_ref()
-                .map(|k| k.append_self_to(Vec::new()))
+                .map(|k| k.clone().append_self_to(Vec::new()))
                 .unwrap_or_default();
             let kr_out: Vec<Value> = krs
                 .iter()
@@ -1845,7 +1846,7 @@ impl KvClient for LookUpMockClient {
         let krs = req
             .key_ranges
             .as_ref()
-            .map(|k| k.append_self_to(Vec::new()))
+            .map(|k| k.clone().append_self_to(Vec::new()))
             .unwrap_or_default();
         let mut matched: Vec<Vec<Value>> = Vec::new();
         for kr in &krs {

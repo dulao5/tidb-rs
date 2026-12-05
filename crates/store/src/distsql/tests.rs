@@ -1625,7 +1625,7 @@ fn test_index_ranges_interrupt_signal_and_mem_tracker() {
     )
     .unwrap();
     assert!(!krs.is_partitioned());
-    assert_eq!(krs.ranges().iter().map(Vec::len).sum::<usize>(), 0);
+    assert_eq!(krs.ranges().iter().map(|r| r.len()).sum::<usize>(), 0);
 
     // MemTracker accounts actual built KeyRange capacities.
     let tracker = new_tracker(-1, -1);
@@ -1638,7 +1638,7 @@ fn test_index_ranges_interrupt_signal_and_mem_tracker() {
         None,
     )
     .unwrap();
-    assert_eq!(krs.ranges().iter().map(Vec::len).sum::<usize>(), 12);
+    assert_eq!(krs.ranges().iter().map(|r| r.len()).sum::<usize>(), 12);
     assert!(tracker.bytes_consumed() > 0);
 
     // Killed tracker returns ErrQueryInterrupted.

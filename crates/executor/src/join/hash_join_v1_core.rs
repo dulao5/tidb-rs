@@ -244,7 +244,9 @@ fn container_row(rc: &HashRowContainer, ptr: RowPtr) -> Result<Row<'_>, Error> {
     rc.get_row(ptr)
 }
 
-/// Reuses the allocation of a row buffer across container borrows (it is empty).
+/// Reuses the allocation of a row buffer across container borrows (it is empty). Keeping
+/// the allocation relies on the in-place collect optimization, not a guarantee: without it
+/// this stays correct and only allocates again.
 // glue: Go reuses the []chunk.Row slice; the rows borrow the container, so only the
 // allocation is kept (in-place collect keeps it: same element layout)
 #[allow(clippy::unnecessary_filter_map)] // filter_map changes the lifetime; filter cannot

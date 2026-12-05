@@ -41,8 +41,7 @@ use tidb_sessionctx::variable::tidb_defs::DefDistSQLScanConcurrency;
 use tidb_tablecodec::tablecodec::{
     encode_index_seek_key, encode_row_key, verify_table_id_for_ranges,
 };
-use tidb_types::collate::get_binary_collator_slice;
-use tidb_types::datum::{KindInt64, new_bytes_datum, new_uint_datum};
+use tidb_types::datum::{KindInt64, new_uint_datum};
 
 /// Go `placement.DCLabelKey` (`"zone"`).
 const DCLabelKey: &str = "zone";
@@ -860,36 +859,28 @@ pub(crate) fn index_ranges_to_kv_ranges_for_tables_with_interrupt_signal(
 }
 
 /// CommonHandleRangesToKVRanges converts common handle ranges to [`KeyRanges`].
-// go: CommonHandleRangesToKVRanges L1
+///
+/// Go wraps each encoded `(low, high)` pair in a local one-column `ranger.Range` with
+/// `LowExclude: false`, then reads the bytes back (its `PrefixNext` branch never runs and
+/// the ranges never leave the function). The port keeps the encoded pairs and builds the
+/// row keys from them directly: same keys, same errors, without the per-range datums.
+// go: CommonHandleRangesToKVRanges L2 (the local one-column ranges are the encoded key pairs; LowExclude is always false)
 pub fn common_handle_ranges_to_kv_ranges(
     dctx: Option<&DistSQLContext>,
     tids: &[i64],
     ranges: &[Range],
 ) -> Result<KeyRanges, Error> {
-    let mut rans = Vec::with_capacity(ranges.len());
+    let mut rans: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(ranges.len());
     for ran in ranges {
-        let (low, high) = encode_index_key(dctx, ran)?;
-        rans.push(Range {
-            low_val: vec![new_bytes_datum(low)],
-            high_val: vec![new_bytes_datum(high)],
-            low_exclude: false,
-            high_exclude: true,
-            collators: get_binary_collator_slice(1),
-        });
+        rans.push(encode_index_key(dctx, ran)?);
     }
     let mut krs: Vec<Vec<KeyRange>> = (0..tids.len())
         .map(|_| Vec::with_capacity(ranges.len()))
         .collect();
-    for ran in &mut rans {
-        let mut low = ran.low_val[0].get_bytes().to_vec();
-        let high = ran.high_val[0].get_bytes().to_vec();
-        if ran.low_exclude {
-            low = Key(low).prefix_next().0;
-        }
-        ran.low_val[0].set_bytes(low.clone());
+    for (low, high) in &rans {
         for (i, &tid) in tids.iter().enumerate() {
-            let start_key = encode_row_key(tid, &low);
-            let end_key = encode_row_key(tid, &high);
+            let start_key = encode_row_key(tid, low);
+            let end_key = encode_row_key(tid, high);
             krs[i].push(KeyRange { start_key, end_key });
         }
     }
@@ -990,13 +981,19 @@ pub fn encode_index_key(
     dctx: Option<&DistSQLContext>,
     ran: &Range,
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    // Go copies the context's fields (plain values); the port borrows them, as cloning
+    // their `Arc`s once per range would keep writing reference counts shared by the workers.
+    let defaults;
     let (tz, err_ctx) = match dctx {
-        Some(ctx) => (Arc::clone(&ctx.location), ctx.err_ctx.clone()),
-        None => (utc(), StrictNoWarningContext.clone()),
+        Some(ctx) => (&ctx.location, &ctx.err_ctx),
+        None => {
+            defaults = (utc(), StrictNoWarningContext.clone());
+            (&defaults.0, &defaults.1)
+        }
     };
 
     let mut low = Vec::new();
-    if let Err(e) = encode_key(&tz, &mut low, &ran.low_val) {
+    if let Err(e) = encode_key(tz, &mut low, &ran.low_val) {
         err_ctx.handle_error(e)?;
     }
     if ran.low_exclude {
@@ -1004,7 +1001,7 @@ pub fn encode_index_key(
     }
 
     let mut high = Vec::new();
-    if let Err(e) = encode_key(&tz, &mut high, &ran.high_val) {
+    if let Err(e) = encode_key(tz, &mut high, &ran.high_val) {
         err_ctx.handle_error(e)?;
     }
     if !ran.high_exclude {
