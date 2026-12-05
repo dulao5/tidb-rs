@@ -52,6 +52,20 @@ impl std::hash::Hasher for Sum64 {
     }
 }
 
+impl std::io::Write for Sum64 {
+    /// `hash.Hash64` is an `io.Writer` (`codec.HashChunkRow` writes the encoded keys into it).
+    // glue: io.Writer of hash.Hash64 (the index hash join hashes its keys through codec)
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        std::hash::Hasher::write(self, data);
+        Ok(data.len())
+    }
+
+    // glue: io.Writer has no flush
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::hash::Hasher;
@@ -70,5 +84,14 @@ mod tests {
         assert_eq!(h.finish(), 0xcbf29ce484222325);
         h.write(b"a");
         assert_eq!(h.sum64(), 0xaf63bd4c8601b7be);
+    }
+
+    /// Writing through `io::Write` hashes the same bytes as `Hasher::write`.
+    #[test]
+    fn io_write_matches_hasher_write() {
+        use std::io::Write;
+        let mut h = new64();
+        h.write_all(b"hello").unwrap();
+        assert_eq!(h.sum64(), 0x7b495389bdbdd4c7);
     }
 }

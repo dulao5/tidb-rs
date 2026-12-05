@@ -25,6 +25,7 @@ pub mod incompatible_metadata;
 pub mod intset;
 pub mod kv;
 pub mod metrics;
+pub mod mvmap;
 pub mod mysql;
 pub mod panic_guard;
 pub mod redact;

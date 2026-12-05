@@ -302,6 +302,7 @@ tracker 已有领域上加 index join 记录（`govec/domains/findbest.go`、`po
 - Go 的 govec 会话用 `rbSession(rbDefaultOpts)`，打开 `RegardNULLAsPoint` 与 `OptPrefixIndexSingleScan`（`govec/domains/rangerbuild.go:196-210`）；Rust 的 replay 原来没有设置，前缀索引列的 `not(isnull(c))` 因此留在表侧。本项在 `findbest` 与 `postprocess` 两处补上。
 - 原来派生表在 Rust 中比 Go 多一个 Projection 的 9 条查询（#752）在合入 VSJ-01 后与 Go 相同，已加回 `sys/index_join`，没有排除的查询（§11.9 第 13 条）。
 - `physops` / `costver2` 不加手工构造的 index join 记录：index join 的内侧需要带索引和统计信息的 DataSource，代价由 `findbest` 的 index join 节点比较。两个领域的覆盖中 index join 的函数列为豁免并写明理由。
+- **所有索引列都被覆盖、却没有 join key 的出口**（`index_join_path.go` 中 `lastColPos == len(path.IdxCols)` 分支里的 `matchedKeyCnt == 0`，Rust `index_join_path.rs` 同名分支）：VSJ-05a 评审时以为 SQL 走不到。复查 Go 后结论相反，**SQL 能走到**：`tryToGetIndexJoin` 不要求 join 有等值 key，没有 join key 的笛卡尔积 join 也会对内侧的每条索引路径跑 `indexJoinPathBuild`；常量等值条件覆盖内侧二级索引的所有列时就停在这个出口，例如 `SELECT * FROM tj1, ti1 WHERE ti1.a = 1 AND ti1.b = 1`（Go 源码的注释就举了这个例子）。int handle 路径走 `buildIndexJoinInner2TableScan`，不经过这里。VSJ-05b 在 `findbest` 中加了 4 条这种查询（× 5 组选项）。但这些记录的内侧在 Rust 中走 index reader / index lookup，现在停在 D10.2（索引读取的物理计划）的边界，所以这个出口在 Rust 中暂时测不到：把它改成不返回，`findbest` 没有差异（VSJ-05b 用变异验证过）。D10.2 移植后这些记录自动转为比较。
 - 规划语句走不到的 6 个函数（`BuildRangesByRow`、`CompareRow`、`Copy`、`MemoryUsage`、`mutableIndexJoinRange.CloneForPlanCache`、`Rebuild`）只由执行器、计划克隆或计划缓存调用，`findbest` 覆盖中列为豁免，由 §11.7 的单元测试覆盖。
 
 ### 11.7 单元测试

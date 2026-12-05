@@ -60,7 +60,11 @@ use tidb_planner::util::handle_cols::{HandleCols, new_common_handle_cols, new_in
 use tidb_sessionctx::distsql_ctx::DistSQLContext;
 use tidb_sessionctx::exprctx::ExprContextRef;
 use tidb_sessionctx::ranger::Range;
-use tidb_store::distsql::{RequestBuilder, table_handle_ranges_to_kv_ranges};
+use tidb_sessionctx::ranger::context::RangerContext;
+use tidb_store::distsql::{
+    RequestBuilder, common_handle_ranges_to_kv_ranges,
+    index_ranges_to_kv_ranges_with_interrupt_signal, table_handle_ranges_to_kv_ranges,
+};
 use tidb_tablecodec::rowcodec::decoder::{ChunkDecoder, ColInfo, DefDatumFn, new_chunk_decoder};
 use tidb_types::field_type::new_field_type;
 use tikv_client::proto::metapb;
@@ -70,6 +74,7 @@ use crate::distsql::{
     IndexLookUpExecutor, IndexReaderExecutor, get_physical_plan_ids,
     new_index_look_up_executor_context, new_index_reader_executor_context,
 };
+use crate::exec::ExecCtx;
 use crate::explain::ExplainExec;
 use crate::glue::{InfoSchemaRef, Plan, SessionContext};
 use crate::internal::builder::builder_utils::{
@@ -79,6 +84,16 @@ use crate::internal::exec::executor::{
     self as exec, Executor, new_base_executor, new_base_executor_v2,
 };
 use crate::internal::exec::indexusage::IndexUsageReporter;
+use crate::join::index_lookup_hash_join::{
+    IndexNestedLoopHashJoin, new_index_nested_loop_hash_join,
+};
+use crate::join::index_lookup_join::{
+    IndexJoinExecutorBuilder, IndexLookUpJoin, IndexLookUpJoinParts, new_index_look_up_join,
+};
+use crate::join::index_lookup_join_core::{
+    IndexJoinLookUpContent, InnerCtx, OuterCtx, OuterFilterCtx,
+};
+use crate::join::joiner::{JoinerCtx, new_joiner};
 use crate::projection::{ProjectionExec, new_projection_executor_context};
 use crate::select::{LimitExec, SelectionExec, TableDualExec, new_selection_executor_context};
 use crate::simple::SimpleExec;
@@ -86,11 +101,17 @@ use crate::table_reader::{
     KvRangeBuilder, SelectResultHook, TableReaderExecutor, TableResultHandler,
     new_table_reader_executor_context, table_reader_schema,
 };
+use tidb_base::terror;
+use tidb_memory::tracker::Tracker;
 use tidb_planner::core::common_plans::{Explain, Simple};
+use tidb_planner::core::index_join_path::ColWithCmpFuncManager;
 use tidb_planner::core::physical_plans::{
     PhysicalHashAgg, PhysicalSort, PhysicalStreamAgg, PhysicalTopN,
 };
+use tidb_planner::core::physical_plans::{PhysicalIndexHashJoin, PhysicalIndexJoin};
 use tidb_planner::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
+use tidb_planner::logicalop::logical_join::JoinType;
+use tidb_planner::ranger::ranger::union_ranges;
 use tidb_planner::util::byitem::ByItems;
 
 use crate::aggfuncs;
@@ -291,6 +312,34 @@ impl ExecutorBuilder {
             };
             return self.build_stream_agg(sctx, stream_agg).await;
         }
+        if v.kind() == PhysicalKind::IndexJoin {
+            // b.buildIndexLookUpJoin(v): `case *plannercore.PhysicalIndexJoin`.
+            let Some(ij) = v.as_any().downcast_ref::<PhysicalIndexJoin>() else {
+                self.err = Some(Error::plain(
+                    "an IndexJoin plan that is not a *core.PhysicalIndexJoin".to_owned(),
+                ));
+                return None;
+            };
+            return Box::pin(self.build_index_look_up_join(sctx, ij))
+                .await
+                .map(|e| Box::new(e) as Box<dyn Executor>);
+        }
+        if v.kind() == PhysicalKind::IndexHashJoin {
+            // b.buildIndexNestedLoopHashJoin(v): `case *plannercore.PhysicalIndexHashJoin`.
+            let Some(ij) = v.as_any().downcast_ref::<PhysicalIndexHashJoin>() else {
+                self.err = Some(Error::plain(
+                    "an IndexHashJoin plan that is not a *core.PhysicalIndexHashJoin".to_owned(),
+                ));
+                return None;
+            };
+            return Box::pin(self.build_index_nested_loop_hash_join(sctx, ij))
+                .await
+                .map(|e| Box::new(e) as Box<dyn Executor>);
+        }
+        if v.kind() == PhysicalKind::IndexMergeJoin {
+            // b.buildIndexLookUpMergeJoin(v): `case *plannercore.PhysicalIndexMergeJoin`.
+            return self.build_index_look_up_merge_join(v);
+        }
         match v.kind() {
             PhysicalKind::Limit => {
                 if let Some(v) = v.as_any().downcast_ref::<PhysicalLimit>() {
@@ -347,7 +396,10 @@ impl ExecutorBuilder {
             | PhysicalKind::StreamAgg
             | PhysicalKind::TableReader
             | PhysicalKind::IndexReader
-            | PhysicalKind::IndexLookUpReader => {
+            | PhysicalKind::IndexLookUpReader
+            | PhysicalKind::IndexJoin
+            | PhysicalKind::IndexHashJoin
+            | PhysicalKind::IndexMergeJoin => {
                 unreachable!("built above")
             }
             // A table scan or index scan is pushed down inside a reader, never built on its own:
@@ -718,15 +770,9 @@ impl ExecutorBuilder {
         .map(|e| Box::new(e) as Box<dyn Executor>)
     }
 
-    /// buildStreamAggFromChildExec: the stream aggregation executor over `child_exec`.
-    ///
-    /// Takes the plan's schema, id, group-by items, and aggregate functions (also called directly
-    /// by unit/govec tests with synthetic plans). `v.IsFinalAgg()` is computed on the aggregate
-    /// functions as Go does. The executor gets the session values it reads (N2). An aggregate
-    /// function that `aggfuncs.Build` cannot build yet sets `b.err` and builds nothing; Go's
-    /// `Build` has no error. The executor counter (`executor_metrics.ExecutorStreamAggExec`) is
-    /// not ported (the metric vectors of D14.1), as `buildSort`'s.
-    // go: executorBuilder.buildStreamAggFromChildExec L2 (plan fields passed in; Build's temporary blocked error sets b.err; executor counter not ported)
+    /// The stream aggregation executor over `child_exec` with the session's values
+    /// ([`AggBuildEnv::from_session`]); an error sets `b.err` (Go's `Build` has none).
+    // glue: buildStreamAggFromChildExec with the session's values, the error set in b.err (spec D12.7 §4.3)
     pub fn build_stream_agg_from_child_exec(
         &mut self,
         sctx: &dyn SessionContext,
@@ -736,52 +782,21 @@ impl ExecutorBuilder {
         group_by_items: &[ExprRef],
         agg_funcs: &[AggFuncDesc],
     ) -> Option<StreamAggExec> {
-        let expr_ctx = sctx.get_expr_ctx();
-        let killer = sctx.sql_killer();
-        let vars = sctx.get_session_vars();
-        let child_exec = child_exec.expect("invalid memory address or nil pointer dereference");
-        let mut e = new_stream_agg_exec(
-            new_base_executor(
-                vars,
-                &killer,
-                Some(schema.clone()),
-                id as isize,
-                vec![child_exec],
-            ),
-            new_vec_group_checker(
-                expr_ctx.get_eval_ctx(),
-                vars.enable_vectorized_expression,
-                group_by_items.to_vec(),
-            ),
-            expr_ctx.get_eval_ctx(),
-            vars.track_aggregate_memory_usage,
-        );
-        e.agg_funcs = Vec::with_capacity(agg_funcs.len());
-
-        if !group_by_items.is_empty() || is_all_first_row(agg_funcs) {
-            e.default_val = None;
-        } else {
-            // Only do this for final agg, see issue `#35295`, `#30923`
-            if is_final_agg(agg_funcs) {
-                e.default_val = Some(chunk::new(exec::ret_types(&e), 1, 1));
+        let env = AggBuildEnv::from_session(sctx);
+        match build_stream_agg_from_child_exec_with_env(
+            &env,
+            child_exec,
+            schema,
+            id,
+            group_by_items,
+            agg_funcs,
+        ) {
+            Ok(e) => Some(e),
+            Err(err) => {
+                self.err = Some(err);
+                None
             }
         }
-        for (i, agg_desc) in agg_funcs.iter().enumerate() {
-            let agg_func = match aggfuncs::build(&*expr_ctx, agg_desc, i as isize) {
-                Ok(agg_func) => agg_func,
-                Err(err) => {
-                    self.err = Some(err);
-                    return None;
-                }
-            };
-            e.agg_funcs.push(agg_func);
-            if let Some(default_val) = &mut e.default_val {
-                let value = agg_desc.get_default_value();
-                default_val.append_datum(i, &value);
-            }
-        }
-
-        Some(e)
     }
 
     /// buildHashAgg builds a `HashAggExec` from a `PhysicalHashAgg` plan.
@@ -806,12 +821,9 @@ impl ExecutorBuilder {
         .map(|e| Box::new(e) as Box<dyn Executor>)
     }
 
-    /// buildHashAggFromChildExec: the hash aggregation executor over `child_exec`.
-    ///
-    /// Takes the plan's schema, id, group-by items, and aggregate functions (also called directly
-    /// by unit/govec tests with synthetic plans). The executor counter
-    /// (`ExecutorCounterHashAggExec`) is not ported (D14.1 metrics).
-    // go: executorBuilder.buildHashAggFromChildExec L2 (plan fields passed in; Build's temporary blocked error sets b.err; executor counter not ported)
+    /// The hash aggregation executor over `child_exec` with the session's values
+    /// ([`AggBuildEnv::from_session`]); an error sets `b.err` (Go's `Build` has none).
+    // glue: buildHashAggFromChildExec with the session's values, the error set in b.err (spec D12.7 §4.3)
     pub fn build_hash_agg_from_child_exec(
         &mut self,
         sctx: &dyn SessionContext,
@@ -821,100 +833,220 @@ impl ExecutorBuilder {
         group_by_items: &[ExprRef],
         agg_funcs: &[AggFuncDesc],
     ) -> Option<HashAggExec> {
-        let expr_ctx = sctx.get_expr_ctx();
-        let killer = sctx.sql_killer();
-        let vars = sctx.get_session_vars();
-        let child_exec = child_exec.expect("invalid memory address or nil pointer dereference");
-        let final_con = vars.hash_agg_final_concurrency();
-        let partial_con = vars.hash_agg_partial_concurrency();
+        let env = AggBuildEnv::from_session(sctx);
+        match build_hash_agg_from_child_exec_with_env(
+            &env,
+            child_exec,
+            schema,
+            id,
+            group_by_items,
+            agg_funcs,
+        ) {
+            Ok(e) => Some(e),
+            Err(err) => {
+                self.err = Some(err);
+                None
+            }
+        }
+    }
+}
 
-        let mut e = new_hash_agg_exec(
-            new_base_executor(
-                vars,
-                &killer,
+/// The session values the two aggregation builders read (N2): taken once, so that an index
+/// join's inner worker can build an aggregation per task without the session (spec D12.7
+/// §4.3). `base` is a prototype base executor of the session; the executors' bases are made
+/// from it with `BuildNewBaseExecutorV2`, which gives what `NewBaseExecutor` gives.
+pub struct AggBuildEnv {
+    pub expr_ctx: ExprContextRef,
+    pub base: exec::BaseExecutorV2,
+    pub stats_coll: Option<Arc<tidb_execdetails::execdetails::RuntimeStatsColl>>,
+    pub enable_vectorized_expression: bool,
+    pub track_aggregate_memory_usage: bool,
+    pub enable_parallel_hashagg_spill: bool,
+    pub hash_agg_final_concurrency: i64,
+    pub hash_agg_partial_concurrency: i64,
+}
+
+impl AggBuildEnv {
+    /// The values of the session.
+    // glue: the session values buildHashAggFromChildExec / buildStreamAggFromChildExec read (N2)
+    pub fn from_session(sctx: &dyn SessionContext) -> AggBuildEnv {
+        let vars = sctx.get_session_vars();
+        AggBuildEnv {
+            expr_ctx: sctx.get_expr_ctx(),
+            base: new_base_executor_v2(vars, &sctx.sql_killer(), None, 0, Vec::new()),
+            stats_coll: vars.stmt_ctx().runtime_stats_coll.clone(),
+            enable_vectorized_expression: vars.enable_vectorized_expression,
+            track_aggregate_memory_usage: vars.track_aggregate_memory_usage,
+            enable_parallel_hashagg_spill: vars.enable_parallel_hashagg_spill,
+            hash_agg_final_concurrency: vars.hash_agg_final_concurrency(),
+            hash_agg_partial_concurrency: vars.hash_agg_partial_concurrency(),
+        }
+    }
+
+    /// A copy (the prototype base without children).
+    // glue: copy of the captured session values
+    pub fn copy(&self) -> AggBuildEnv {
+        AggBuildEnv {
+            expr_ctx: Arc::clone(&self.expr_ctx),
+            base: self.base.clone_without_children(),
+            stats_coll: self.stats_coll.clone(),
+            enable_vectorized_expression: self.enable_vectorized_expression,
+            track_aggregate_memory_usage: self.track_aggregate_memory_usage,
+            enable_parallel_hashagg_spill: self.enable_parallel_hashagg_spill,
+            hash_agg_final_concurrency: self.hash_agg_final_concurrency,
+            hash_agg_partial_concurrency: self.hash_agg_partial_concurrency,
+        }
+    }
+
+    /// `exec.NewBaseExecutor(b.sctx, schema, id, children...)` from the prototype.
+    // glue: NewBaseExecutor through BaseExecutorV2.BuildNewBaseExecutorV2 of the captured base
+    pub fn new_base_executor(
+        &self,
+        schema: &Schema,
+        id: i32,
+        children: Vec<Box<dyn Executor>>,
+    ) -> exec::BaseExecutor {
+        exec::BaseExecutor {
+            base: self.base.build_new_base_executor_v2(
+                self.stats_coll.as_ref(),
                 Some(schema.clone()),
                 id as isize,
-                vec![child_exec],
+                children,
             ),
-            group_by_items.to_vec(),
-            expr_ctx.get_eval_ctx(),
-            vars.enable_vectorized_expression,
-            vars.track_aggregate_memory_usage,
-            vars.enable_parallel_hashagg_spill,
-            partial_con.max(0) as usize,
-            final_con.max(0) as usize,
-        );
-        e.partial_agg_funcs = Vec::with_capacity(agg_funcs.len());
+        }
+    }
+}
 
-        if !group_by_items.is_empty() || is_all_first_row(agg_funcs) {
-            e.default_val = None;
-        } else if is_final_agg(agg_funcs) {
+/// buildStreamAggFromChildExec: the stream aggregation executor over `child_exec`.
+///
+/// Takes the plan's schema, id, group-by items, and aggregate functions (also called directly
+/// by unit/govec tests with synthetic plans). `v.IsFinalAgg()` is computed on the aggregate
+/// functions as Go does. The executor gets the session values it reads (N2) from `env`. An
+/// aggregate function that `aggfuncs.Build` cannot build yet is an error; Go's `Build` has no
+/// error. The executor counter (`executor_metrics.ExecutorStreamAggExec`) is not ported (the
+/// metric vectors of D14.1), as `buildSort`'s.
+// go: executorBuilder.buildStreamAggFromChildExec L2 (plan fields passed in; the session values from AggBuildEnv; Build's temporary blocked error is returned; executor counter not ported)
+pub fn build_stream_agg_from_child_exec_with_env(
+    env: &AggBuildEnv,
+    child_exec: Option<Box<dyn Executor>>,
+    schema: &Schema,
+    id: i32,
+    group_by_items: &[ExprRef],
+    agg_funcs: &[AggFuncDesc],
+) -> Result<StreamAggExec, Error> {
+    let expr_ctx = &env.expr_ctx;
+    let child_exec = child_exec.expect("invalid memory address or nil pointer dereference");
+    let mut e = new_stream_agg_exec(
+        env.new_base_executor(schema, id, vec![child_exec]),
+        new_vec_group_checker(
+            expr_ctx.get_eval_ctx(),
+            env.enable_vectorized_expression,
+            group_by_items.to_vec(),
+        ),
+        expr_ctx.get_eval_ctx(),
+        env.track_aggregate_memory_usage,
+    );
+    e.agg_funcs = Vec::with_capacity(agg_funcs.len());
+
+    if !group_by_items.is_empty() || is_all_first_row(agg_funcs) {
+        e.default_val = None;
+    } else {
+        // Only do this for final agg, see issue `#35295`, `#30923`
+        if is_final_agg(agg_funcs) {
             e.default_val = Some(chunk::new(exec::ret_types(&e), 1, 1));
         }
-
-        for agg_desc in agg_funcs {
-            if agg_desc.has_distinct || !agg_desc.order_by_items.is_empty() {
-                e.is_unparallel_exec = true;
-            }
+    }
+    for (i, agg_desc) in agg_funcs.iter().enumerate() {
+        let agg_func = aggfuncs::build(&**expr_ctx, agg_desc, i as isize)?;
+        e.agg_funcs.push(agg_func);
+        if let Some(default_val) = &mut e.default_val {
+            let value = agg_desc.get_default_value();
+            default_val.append_datum(i, &value);
         }
-        // When both tidb_hashagg_final_concurrency and tidb_hashagg_partial_concurrency are
-        // 1 (or either is <= 0), execute single-threaded.
-        if final_con <= 0 || partial_con <= 0 || (final_con == 1 && partial_con == 1) {
+    }
+
+    Ok(e)
+}
+
+/// buildHashAggFromChildExec: the hash aggregation executor over `child_exec`.
+///
+/// Takes the plan's schema, id, group-by items, and aggregate functions (also called directly
+/// by unit/govec tests with synthetic plans); the session values from `env`. The executor
+/// counter (`ExecutorCounterHashAggExec`) is not ported (D14.1 metrics).
+// go: executorBuilder.buildHashAggFromChildExec L2 (plan fields passed in; the session values from AggBuildEnv; Build's temporary blocked error is returned; executor counter not ported)
+pub fn build_hash_agg_from_child_exec_with_env(
+    env: &AggBuildEnv,
+    child_exec: Option<Box<dyn Executor>>,
+    schema: &Schema,
+    id: i32,
+    group_by_items: &[ExprRef],
+    agg_funcs: &[AggFuncDesc],
+) -> Result<HashAggExec, Error> {
+    let expr_ctx = &env.expr_ctx;
+    let child_exec = child_exec.expect("invalid memory address or nil pointer dereference");
+    let final_con = env.hash_agg_final_concurrency;
+    let partial_con = env.hash_agg_partial_concurrency;
+
+    let mut e = new_hash_agg_exec(
+        env.new_base_executor(schema, id, vec![child_exec]),
+        group_by_items.to_vec(),
+        expr_ctx.get_eval_ctx(),
+        env.enable_vectorized_expression,
+        env.track_aggregate_memory_usage,
+        env.enable_parallel_hashagg_spill,
+        partial_con.max(0) as usize,
+        final_con.max(0) as usize,
+    );
+    e.partial_agg_funcs = Vec::with_capacity(agg_funcs.len());
+
+    if !group_by_items.is_empty() || is_all_first_row(agg_funcs) {
+        e.default_val = None;
+    } else if is_final_agg(agg_funcs) {
+        e.default_val = Some(chunk::new(exec::ret_types(&e), 1, 1));
+    }
+
+    for agg_desc in agg_funcs {
+        if agg_desc.has_distinct || !agg_desc.order_by_items.is_empty() {
             e.is_unparallel_exec = true;
         }
-
-        let mut partial_ordinal: isize = 0;
-        for (i, agg_desc) in agg_funcs.iter().enumerate() {
-            if e.is_unparallel_exec {
-                let agg_func = match aggfuncs::build(&*expr_ctx, agg_desc, i as isize) {
-                    Ok(agg_func) => agg_func,
-                    Err(err) => {
-                        self.err = Some(err);
-                        return None;
-                    }
-                };
-                e.push_partial_agg_func(agg_func);
-            } else {
-                let mut ordinal = vec![partial_ordinal];
-                partial_ordinal += 1;
-                if agg_desc.base.name == tidb_expression::ast_funcs::AggFuncAvg {
-                    ordinal.push(partial_ordinal + 1);
-                    partial_ordinal += 1;
-                }
-                let (partial_agg_desc, final_desc) = agg_desc.split(&ordinal);
-                let partial_agg_func =
-                    match aggfuncs::build(&*expr_ctx, &partial_agg_desc, i as isize) {
-                        Ok(agg_func) => agg_func,
-                        Err(err) => {
-                            self.err = Some(err);
-                            return None;
-                        }
-                    };
-                let mut final_agg_func = match aggfuncs::build(&*expr_ctx, &final_desc, i as isize)
-                {
-                    Ok(agg_func) => agg_func,
-                    Err(err) => {
-                        self.err = Some(err);
-                        return None;
-                    }
-                };
-                if let (Some(partial_fn), Some(final_fn)) =
-                    (partial_agg_func.as_ref(), final_agg_func.as_mut())
-                    && let Some(truncated) = partial_fn.get_truncated()
-                {
-                    final_fn.set_truncated(truncated);
-                }
-                e.push_partial_agg_func(partial_agg_func);
-                e.push_final_agg_func(final_agg_func);
-            }
-            if let Some(default_val) = &mut e.default_val {
-                let value = agg_desc.get_default_value();
-                default_val.append_datum(i, &value);
-            }
-        }
-
-        Some(e)
     }
+    // When both tidb_hashagg_final_concurrency and tidb_hashagg_partial_concurrency are
+    // 1 (or either is <= 0), execute single-threaded.
+    if final_con <= 0 || partial_con <= 0 || (final_con == 1 && partial_con == 1) {
+        e.is_unparallel_exec = true;
+    }
+
+    let mut partial_ordinal: isize = 0;
+    for (i, agg_desc) in agg_funcs.iter().enumerate() {
+        if e.is_unparallel_exec {
+            let agg_func = aggfuncs::build(&**expr_ctx, agg_desc, i as isize)?;
+            e.push_partial_agg_func(agg_func);
+        } else {
+            let mut ordinal = vec![partial_ordinal];
+            partial_ordinal += 1;
+            if agg_desc.base.name == tidb_expression::ast_funcs::AggFuncAvg {
+                ordinal.push(partial_ordinal + 1);
+                partial_ordinal += 1;
+            }
+            let (partial_agg_desc, final_desc) = agg_desc.split(&ordinal);
+            let partial_agg_func = aggfuncs::build(&**expr_ctx, &partial_agg_desc, i as isize)?;
+            let mut final_agg_func = aggfuncs::build(&**expr_ctx, &final_desc, i as isize)?;
+            if let (Some(partial_fn), Some(final_fn)) =
+                (partial_agg_func.as_ref(), final_agg_func.as_mut())
+                && let Some(truncated) = partial_fn.get_truncated()
+            {
+                final_fn.set_truncated(truncated);
+            }
+            e.push_partial_agg_func(partial_agg_func);
+            e.push_final_agg_func(final_agg_func);
+        }
+        if let Some(default_val) = &mut e.default_val {
+            let value = agg_desc.get_default_value();
+            default_val.append_datum(i, &value);
+        }
+    }
+
+    Ok(e)
 }
 
 /// `v.IsFinalAgg()` of the stream aggregation plan: the plan (D10.1) is not ported, so it is
@@ -1743,6 +1875,7 @@ impl ExecutorBuilder {
             builder: builder_for_data_reader,
             dctx,
             select_result_hook: SelectResultHook::default(),
+            index_join_inner: None,
         })
     }
 
@@ -1883,6 +2016,10 @@ pub struct DataReaderBuilder {
     pub builder: ExecutorBuilder,
     pub dctx: Arc<DistSQLContext>,
     pub select_result_hook: SelectResultHook,
+    /// The inner side of an index join prepared when the join is built (spec D12.7 §4.3):
+    /// the part of each task's inner executor that needs the session. `None` for the table
+    /// lookups of `IndexLookUpExecutor`.
+    pub index_join_inner: Option<Arc<parking_lot::Mutex<IndexJoinInner>>>,
 }
 
 impl Clone for DataReaderBuilder {
@@ -1894,6 +2031,7 @@ impl Clone for DataReaderBuilder {
                 .clone_for_data_reader(self.builder.data_reader_ts),
             dctx: Arc::clone(&self.dctx),
             select_result_hook: self.select_result_hook.clone(),
+            index_join_inner: self.index_join_inner.clone(),
         }
     }
 }
@@ -2520,6 +2658,1426 @@ pub fn extract_used_columns_in_join_other_condition(
     Err(blocked("D12.6", "hash join v2 (VS-HashJoinV2)"))
 }
 
+impl ExecutorBuilder {
+    /// buildIndexLookUpJoin: the index lookup join over the outer child's executor; the inner
+    /// side is built per task by the data reader builder.
+    ///
+    /// After `newDataReaderBuilder` the inner side's session part is prepared once
+    /// (`prepare_index_join_inner`, spec D12.7 §4.3): an error there (a `blocked` reader) is
+    /// returned now, before any executor is opened. The session values the workers read are
+    /// taken here (N2). The executor counter (`ExecutorCounterIndexLookUpJoin`) is not ported
+    /// (D14.1 metrics).
+    // go: executorBuilder.buildIndexLookUpJoin L2 (the inner side's session part is prepared at build time; the workers' session values are taken here; executor counter not ported [M-CTX])
+    pub async fn build_index_look_up_join(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalIndexJoin,
+    ) -> Option<IndexLookUpJoin> {
+        use tidb_planner::PhysicalPlan as _;
+        let inner_child_idx = v.inner_child_idx as usize;
+        let outer_exec = Box::pin(self.build(sctx, Some(&v.children()[1 - inner_child_idx]))).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let outer_exec = outer_exec?;
+        let mut outer_types: Vec<tidb_parser::types::FieldType> =
+            exec::ret_types(outer_exec.as_ref())
+                .iter()
+                .map(|f| (**f).clone())
+                .collect();
+        let inner_plan = Arc::clone(&v.children()[inner_child_idx]);
+        let mut inner_types = Vec::with_capacity(inner_plan.schema().len());
+        for col in &inner_plan.schema().columns {
+            let mut t = (*col.ret_type).clone();
+            // The `innerTypes` would be called for `Datum.ConvertTo` when converting the columns from outer table
+            // to build hash map or construct lookup keys. So we need to modify its flen otherwise there would be
+            // truncate error. See issue https://github.com/pingcap/tidb/issues/21232 for example.
+            if t.eval_type() == tidb_parser::types::ETString {
+                t.set_flen(tidb_parser::types::UnspecifiedLength);
+            }
+            inner_types.push(t);
+        }
+
+        // Use the probe table's collation.
+        for (i, col) in v.outer_hash_keys.iter().enumerate() {
+            let collate = inner_types[v.inner_hash_keys[i].index as usize].get_collate();
+            let t = &mut outer_types[col.index as usize];
+            t.set_collate(collate);
+            t.set_flag(col.ret_type.get_flag());
+        }
+
+        // We should use JoinKey to construct the type information using by hashing, instead of using the child's schema directly.
+        // When a hybrid type column is hashed multiple times, we need to distinguish what field types are used.
+        // For example, the condition `enum = int and enum = string`, we should use ETInt to hash the first column,
+        // and use ETString to hash the second column, although they may be the same column.
+        let mut inner_hash_types = Vec::with_capacity(v.inner_hash_keys.len());
+        let mut outer_hash_types = Vec::with_capacity(v.outer_hash_keys.len());
+        for col in &v.inner_hash_keys {
+            let mut t = inner_types[col.index as usize].clone();
+            t.set_flag(col.ret_type.get_flag());
+            inner_hash_types.push(t);
+        }
+        for col in &v.outer_hash_keys {
+            let mut t = outer_types[col.index as usize].clone();
+            t.set_flag(col.ret_type.get_flag());
+            outer_hash_types.push(t);
+        }
+
+        let (outer_filter, left_types, right_types) = if inner_child_idx == 0 {
+            if !v.left_conditions.is_empty() {
+                self.err = Some(tidb_base::errors::annotate(
+                    tidb_base::dbterror::exeerrors::ErrBuildExecutor.clone(),
+                    "join's inner condition should be empty",
+                ));
+                return None;
+            }
+            (
+                v.right_conditions.clone(),
+                inner_types.clone(),
+                outer_types.clone(),
+            )
+        } else {
+            if !v.right_conditions.is_empty() {
+                self.err = Some(tidb_base::errors::annotate(
+                    tidb_base::dbterror::exeerrors::ErrBuildExecutor.clone(),
+                    "join's inner condition should be empty",
+                ));
+                return None;
+            }
+            (
+                v.left_conditions.clone(),
+                outer_types.clone(),
+                inner_types.clone(),
+            )
+        };
+        let default_values = if v.default_values.is_empty() {
+            vec![tidb_types::datum::Datum::default(); inner_types.len()]
+        } else {
+            v.default_values.clone()
+        };
+        let has_prefix_col = v
+            .idx_col_lens
+            .iter()
+            .any(|&l| l != tidb_parser::types::UnspecifiedLength);
+
+        let mut reader_builder = match self
+            .new_data_reader_builder(sctx, Some(Arc::clone(&inner_plan)))
+            .await
+        {
+            Ok(rb) => rb,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
+        match Box::pin(prepare_index_join_inner(
+            &mut reader_builder.builder,
+            sctx,
+            &inner_plan,
+        ))
+        .await
+        {
+            Ok(inner) => {
+                reader_builder.index_join_inner = Some(Arc::new(parking_lot::Mutex::new(inner)));
+            }
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        }
+
+        let vars = sctx.get_session_vars();
+        let base = new_base_executor(
+            vars,
+            &sctx.sql_killer(),
+            Some(v.schema().clone()),
+            v.id() as isize,
+            vec![outer_exec],
+        );
+        let mut cols_from_children: &[Arc<Column>] = &v.schema().columns;
+        if v.join_type == JoinType::LeftOuterSemiJoin
+            || v.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            cols_from_children = &cols_from_children[..cols_from_children.len() - 1];
+        }
+        let children_used = mark_children_used_cols(
+            cols_from_children,
+            &[v.children()[0].schema(), v.children()[1].schema()],
+        );
+        let children_used: [Vec<usize>; 2] = [children_used[0].clone(), children_used[1].clone()];
+        let joiner_ctx = JoinerCtx {
+            eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+            enable_vectorized_expression: vars.enable_vectorized_expression,
+            init_chunk_size: vars.init_chunk_size as usize,
+            max_chunk_size: vars.max_chunk_size as usize,
+        };
+        let joiner = match new_joiner(
+            &joiner_ctx,
+            v.join_type,
+            inner_child_idx == 0,
+            &default_values,
+            v.other_conditions.clone(),
+            &left_types,
+            &right_types,
+            Some(&children_used),
+            false,
+        ) {
+            Ok(j) => j,
+            Err(err) => {
+                self.err = Some(err);
+                return None;
+            }
+        };
+        let outer_key_cols: Vec<usize> =
+            v.outer_join_keys.iter().map(|c| c.index as usize).collect();
+        let inner_key_cols: Vec<usize> =
+            v.inner_join_keys.iter().map(|c| c.index as usize).collect();
+        let inner_key_col_ids: Vec<i64> = v.inner_join_keys.iter().map(|c| c.id).collect();
+        let key_collators = v
+            .inner_join_keys
+            .iter()
+            .map(|c| tidb_types::collate::get_collator(c.ret_type.get_collate()))
+            .collect();
+
+        let outer_hash_cols: Vec<usize> =
+            v.outer_hash_keys.iter().map(|c| c.index as usize).collect();
+        let inner_hash_cols: Vec<usize> =
+            v.inner_hash_keys.iter().map(|c| c.index as usize).collect();
+        let hash_collators = v
+            .inner_hash_keys
+            .iter()
+            .map(|c| tidb_types::collate::get_collator(c.ret_type.get_collate()))
+            .collect();
+
+        let parts = IndexLookUpJoinParts {
+            base,
+            outer_ctx: OuterCtx {
+                row_types: outer_types,
+                key_cols: outer_key_cols,
+                hash_types: outer_hash_types,
+                hash_cols: outer_hash_cols,
+                filter: outer_filter,
+            },
+            inner_ctx: InnerCtx {
+                row_types: inner_types,
+                key_cols: Arc::from(inner_key_cols),
+                key_col_ids: Arc::from(inner_key_col_ids),
+                key_collators,
+                hash_types: inner_hash_types,
+                hash_cols: inner_hash_cols,
+                hash_collators,
+                col_lens: v.idx_col_lens.clone(),
+                has_prefix_col,
+            },
+            reader_builder: Arc::new(reader_builder),
+            joiner,
+            is_outer_join: v.join_type.is_outer_join(),
+            index_ranges: v.ranges.range().to_vec(),
+            key_off2_idx_off: v.key_off2_idx_off.clone(),
+            last_col_helper: v.compare_filters.clone(),
+            concurrency: vars.index_lookup_join_concurrency().max(0) as usize,
+            max_batch_size: vars.index_join_batch_size.max(0) as usize,
+            init_chunk_size: vars.init_chunk_size as usize,
+            max_chunk_size: vars.max_chunk_size as usize,
+            outer_filter_ctx: OuterFilterCtx {
+                eval_ctx: sctx.get_expr_ctx().get_eval_ctx(),
+                enable_vectorized_expression: vars.enable_vectorized_expression,
+            },
+        };
+        Some(new_index_look_up_join(parts))
+    }
+
+    /// The index hash join over the index lookup join `buildIndexLookUpJoin` makes, with a
+    /// copy of its joiner for each inner worker.
+    // go: executorBuilder.buildIndexNestedLoopHashJoin L1
+    pub async fn build_index_nested_loop_hash_join(
+        &mut self,
+        sctx: &mut dyn SessionContext,
+        v: &PhysicalIndexHashJoin,
+    ) -> Option<IndexNestedLoopHashJoin> {
+        let join_exec = self.build_index_look_up_join(sctx, &v.index_join).await;
+        if self.err.is_some() {
+            return None;
+        }
+        let e = join_exec?;
+        let concurrency = e.concurrency;
+        let joiners = (0..concurrency)
+            .map(|_| e.core.joiner.clone_joiner())
+            .collect();
+        Some(new_index_nested_loop_hash_join(
+            e,
+            joiners,
+            v.keep_outer_order,
+        ))
+    }
+
+    /// buildIndexLookUpMergeJoin: the IndexMergeJoin executor is not ported (spec D12.7 §2.1:
+    /// only with `tidb_enable_index_merge_join=ON` or the `INL_MERGE_JOIN` hint).
+    // glue: stub of executorBuilder.buildIndexLookUpMergeJoin, blocked-by:D12.7 (the IndexMergeJoin executor is not ported, spec D12.7 §2.1)
+    pub fn build_index_look_up_merge_join(&mut self, v: &Plan) -> Option<Box<dyn Executor>> {
+        let _ = v;
+        self.err = Some(blocked(
+            "D12.7",
+            "the index merge join executor (IndexMergeJoin)",
+        ));
+        None
+    }
+
+    /// buildHashJoinV2: hash join v2 (`tidb_hash_join_version=optimized`; v8.5.8's default is
+    /// the legacy v1).
+    // glue: stub of executorBuilder.buildHashJoinV2, blocked-by:D12.6 (hash join v2, VS-HashJoinV2)
+    pub fn build_hash_join_v2(&mut self, v: &Plan) -> Option<Box<dyn Executor>> {
+        let _ = v;
+        self.err = Some(blocked("D12.6", "hash join v2 (VS-HashJoinV2)"));
+        None
+    }
+}
+
+/// The inner side of an index join, prepared when the join is built (spec D12.7 §4.3): one
+/// node per inner plan node, with the part of Go's per-task building that needs the session —
+/// the readers without ranges (`buildNoRange*`), and the session values of the Projection,
+/// Selection and aggregation executors. Each task copies it and builds its executors from the
+/// copy (`build_executor_for_index_join_internal`).
+///
+/// The readers are held by value: one node per inner plan node, made once per join.
+#[allow(clippy::large_enum_variant)]
+pub enum IndexJoinInner {
+    TableReader {
+        plan: Plan,
+        reader: TableReaderExecutor,
+        use_dynamic_partition_prune: bool,
+    },
+    IndexReader {
+        plan: Plan,
+        reader: IndexReaderExecutor,
+        use_dynamic_partition_prune: bool,
+    },
+    IndexLookUpReader {
+        plan: Plan,
+        reader: IndexLookUpExecutor,
+        use_dynamic_partition_prune: bool,
+    },
+    Projection {
+        plan: Plan,
+        ctx: crate::projection::ProjectionExecutorContext,
+        base: exec::BaseExecutorV2,
+        stats_coll: Option<Arc<tidb_execdetails::execdetails::RuntimeStatsColl>>,
+        num_workers: i64,
+        max_chunk_size: i64,
+        child: Box<IndexJoinInner>,
+    },
+    Selection {
+        plan: Plan,
+        ctx: crate::select::SelectionExecutorContext,
+        base: exec::BaseExecutorV2,
+        stats_coll: Option<Arc<tidb_execdetails::execdetails::RuntimeStatsColl>>,
+        child: Box<IndexJoinInner>,
+    },
+    HashAgg {
+        plan: Plan,
+        env: AggBuildEnv,
+        child: Box<IndexJoinInner>,
+    },
+    StreamAgg {
+        plan: Plan,
+        env: AggBuildEnv,
+        child: Box<IndexJoinInner>,
+    },
+}
+
+impl IndexJoinInner {
+    /// A copy for one task: the readers are copied field by field (what `buildNoRange*` would
+    /// build again), the prototype bases without children.
+    // glue: per-task copy of the prepared inner side (spec D12.7 §4.3)
+    pub fn copy_for_task(&self) -> IndexJoinInner {
+        match self {
+            IndexJoinInner::TableReader {
+                plan,
+                reader,
+                use_dynamic_partition_prune,
+            } => IndexJoinInner::TableReader {
+                plan: Arc::clone(plan),
+                reader: copy_table_reader(reader),
+                use_dynamic_partition_prune: *use_dynamic_partition_prune,
+            },
+            IndexJoinInner::IndexReader {
+                plan,
+                reader,
+                use_dynamic_partition_prune,
+            } => IndexJoinInner::IndexReader {
+                plan: Arc::clone(plan),
+                reader: copy_index_reader(reader),
+                use_dynamic_partition_prune: *use_dynamic_partition_prune,
+            },
+            IndexJoinInner::IndexLookUpReader {
+                plan,
+                reader,
+                use_dynamic_partition_prune,
+            } => IndexJoinInner::IndexLookUpReader {
+                plan: Arc::clone(plan),
+                reader: copy_index_look_up_reader(reader),
+                use_dynamic_partition_prune: *use_dynamic_partition_prune,
+            },
+            IndexJoinInner::Projection {
+                plan,
+                ctx,
+                base,
+                stats_coll,
+                num_workers,
+                max_chunk_size,
+                child,
+            } => IndexJoinInner::Projection {
+                plan: Arc::clone(plan),
+                ctx: ctx.clone(),
+                base: base.clone_without_children(),
+                stats_coll: stats_coll.clone(),
+                num_workers: *num_workers,
+                max_chunk_size: *max_chunk_size,
+                child: Box::new(child.copy_for_task()),
+            },
+            IndexJoinInner::Selection {
+                plan,
+                ctx,
+                base,
+                stats_coll,
+                child,
+            } => IndexJoinInner::Selection {
+                plan: Arc::clone(plan),
+                ctx: ctx.clone(),
+                base: base.clone_without_children(),
+                stats_coll: stats_coll.clone(),
+                child: Box::new(child.copy_for_task()),
+            },
+            IndexJoinInner::HashAgg { plan, env, child } => IndexJoinInner::HashAgg {
+                plan: Arc::clone(plan),
+                env: env.copy(),
+                child: Box::new(child.copy_for_task()),
+            },
+            IndexJoinInner::StreamAgg { plan, env, child } => IndexJoinInner::StreamAgg {
+                plan: Arc::clone(plan),
+                env: env.copy(),
+                child: Box::new(child.copy_for_task()),
+            },
+        }
+    }
+}
+
+/// Prepares the inner side of an index join (spec D12.7 §4.3): walks the inner plan as
+/// `buildExecutorForIndexJoinInternal` does, and does the part of each case that needs the
+/// session. The branches Go stops at in the first task (a UnionScan, a partitioned inner side
+/// with dynamic pruning) stop here, before any executor is opened.
+// glue: build-time half of dataReaderBuilder.buildExecutorForIndexJoinInternal (N2, spec D12.7 §4.3)
+pub async fn prepare_index_join_inner(
+    b: &mut ExecutorBuilder,
+    sctx: &mut dyn SessionContext,
+    plan: &Plan,
+) -> Result<IndexJoinInner, Error> {
+    use tidb_planner::PhysicalPlan as _;
+    let use_dynamic_partition_prune = sctx
+        .get_session_vars()
+        .stmt_ctx()
+        .use_dynamic_partition_prune();
+    let any = plan.as_any();
+    if let Some(v) = any.downcast_ref::<PhysicalTableReader>() {
+        let reader = build_no_range_table_reader(b, sctx, v).await?;
+        let partitioned = reader
+            .table
+            .as_ref()
+            .is_some_and(|t| t.meta().get_partition_info().is_some());
+        if partitioned && use_dynamic_partition_prune {
+            partition_pruning(v.plan_part_info.as_deref())?;
+        }
+        return Ok(IndexJoinInner::TableReader {
+            plan: Arc::clone(plan),
+            reader,
+            use_dynamic_partition_prune,
+        });
+    }
+    if let Some(v) = any.downcast_ref::<PhysicalIndexReader>() {
+        let reader = build_no_range_index_reader(b, sctx, v).await?;
+        let partitioned = reader
+            .table
+            .as_ref()
+            .is_some_and(|t| t.meta().get_partition_info().is_some());
+        if partitioned && use_dynamic_partition_prune {
+            prune_partition_for_inner_executor(v.plan_part_info.as_deref())?;
+        }
+        return Ok(IndexJoinInner::IndexReader {
+            plan: Arc::clone(plan),
+            reader,
+            use_dynamic_partition_prune,
+        });
+    }
+    if let Some(v) = any.downcast_ref::<PhysicalIndexLookUpReader>() {
+        let reader = build_no_range_index_look_up_reader(b, sctx, v).await?;
+        let partitioned = reader
+            .table
+            .as_ref()
+            .is_some_and(|t| t.meta().get_partition_info().is_some());
+        if partitioned && use_dynamic_partition_prune {
+            prune_partition_for_inner_executor(v.plan_part_info.as_deref())?;
+        }
+        return Ok(IndexJoinInner::IndexLookUpReader {
+            plan: Arc::clone(plan),
+            reader,
+            use_dynamic_partition_prune,
+        });
+    }
+    // case *plannercore.PhysicalUnionScan: the plan does not exist yet (the planner stops at
+    // `constructInnerUnionScan`, blocked-by:D09.8); its builder is the
+    // `build_union_scan_for_index_join` stub.
+    if let Some(v) = any.downcast_ref::<PhysicalProjection>() {
+        let child = Box::pin(prepare_index_join_inner(b, sctx, &v.children()[0])).await?;
+        let vars = sctx.get_session_vars();
+        return Ok(IndexJoinInner::Projection {
+            plan: Arc::clone(plan),
+            ctx: new_projection_executor_context(&*sctx),
+            base: new_base_executor_v2(vars, &sctx.sql_killer(), None, 0, Vec::new()),
+            stats_coll: vars.stmt_ctx().runtime_stats_coll.clone(),
+            num_workers: vars.projection_concurrency(),
+            max_chunk_size: vars.max_chunk_size,
+            child: Box::new(child),
+        });
+    }
+    if let Some(v) = any.downcast_ref::<PhysicalSelection>() {
+        let child = Box::pin(prepare_index_join_inner(b, sctx, &v.children()[0])).await?;
+        let vars = sctx.get_session_vars();
+        return Ok(IndexJoinInner::Selection {
+            plan: Arc::clone(plan),
+            ctx: new_selection_executor_context(&*sctx),
+            base: new_base_executor_v2(vars, &sctx.sql_killer(), None, 0, Vec::new()),
+            stats_coll: vars.stmt_ctx().runtime_stats_coll.clone(),
+            child: Box::new(child),
+        });
+    }
+    if let Some(v) = any.downcast_ref::<PhysicalHashAgg>() {
+        let child = Box::pin(prepare_index_join_inner(b, sctx, &v.children()[0])).await?;
+        return Ok(IndexJoinInner::HashAgg {
+            plan: Arc::clone(plan),
+            env: AggBuildEnv::from_session(&*sctx),
+            child: Box::new(child),
+        });
+    }
+    if let Some(v) = any.downcast_ref::<PhysicalStreamAgg>() {
+        let child = Box::pin(prepare_index_join_inner(b, sctx, &v.children()[0])).await?;
+        return Ok(IndexJoinInner::StreamAgg {
+            plan: Arc::clone(plan),
+            env: AggBuildEnv::from_session(&*sctx),
+            child: Box::new(child),
+        });
+    }
+    Err(tidb_base::errors::new(
+        "Wrong plan type for dataReaderBuilder",
+    ))
+}
+
+/// A copy of a table reader without ranges (what `buildNoRangeTableReader` built).
+// glue: field copy of a no-range TableReaderExecutor (spec D12.7 §4.3)
+fn copy_table_reader(e: &TableReaderExecutor) -> TableReaderExecutor {
+    TableReaderExecutor {
+        ctx: e.ctx.clone(),
+        base: e.base.clone_without_children(),
+        index_usage_reporter: e.index_usage_reporter.clone(),
+        table: e.table.clone(),
+        kv_range_builder: e.kv_range_builder.clone(),
+        ranges: e.ranges.clone(),
+        grouped_ranges: e.grouped_ranges.clone(),
+        group_by_col_idxs: e.group_by_col_idxs.clone(),
+        kv_ranges: e.kv_ranges.clone(),
+        dag_pb: e.dag_pb.clone(),
+        start_ts: e.start_ts,
+        txn_scope: e.txn_scope.clone(),
+        read_replica_scope: e.read_replica_scope.clone(),
+        is_staleness: e.is_staleness,
+        net_data_size: e.net_data_size,
+        columns: e.columns.clone(),
+        result_handler: None,
+        plans: e.plans.clone(),
+        table_plan: e.table_plan.clone(),
+        mem_tracker: e.mem_tracker.clone(),
+        select_result_hook: e.select_result_hook.clone(),
+        keep_order: e.keep_order,
+        desc: e.desc,
+        by_items: e.by_items.clone(),
+        paging: e.paging,
+        store_type: e.store_type,
+        cor_col_in_filter: e.cor_col_in_filter,
+        cor_col_in_access: e.cor_col_in_access,
+        virtual_column_index: e.virtual_column_index.clone(),
+        virtual_column_ret_field_types: e.virtual_column_ret_field_types.clone(),
+        batch_cop: e.batch_cop,
+        dummy: e.dummy,
+    }
+}
+
+/// A copy of an index reader without ranges (what `buildNoRangeIndexReader` built).
+// glue: field copy of a no-range IndexReaderExecutor (spec D12.7 §4.3)
+fn copy_index_reader(e: &IndexReaderExecutor) -> IndexReaderExecutor {
+    IndexReaderExecutor {
+        ctx: e.ctx.clone(),
+        base: e.base.clone_without_children(),
+        index_usage_reporter: e.index_usage_reporter.clone(),
+        table: e.table.as_ref().map(Arc::clone),
+        index: Arc::clone(&e.index),
+        physical_table_id: e.physical_table_id,
+        ranges: e.ranges.clone(),
+        grouped_ranges: e.grouped_ranges.clone(),
+        partitions: e.partitions.clone(),
+        part_range_map: e.part_range_map.clone(),
+        kv_ranges: e.kv_ranges.clone(),
+        dag_pb: e.dag_pb.clone(),
+        start_ts: e.start_ts,
+        txn_scope: e.txn_scope.clone(),
+        read_replica_scope: e.read_replica_scope.clone(),
+        is_staleness: e.is_staleness,
+        net_data_size: e.net_data_size,
+        result: None,
+        columns: e.columns.clone(),
+        output_columns: e.output_columns.clone(),
+        partition_id_map: e.partition_id_map.clone(),
+        paging: e.paging,
+        keep_order: e.keep_order,
+        desc: e.desc,
+        by_items: e.by_items.clone(),
+        cor_col_in_filter: e.cor_col_in_filter,
+        cor_col_in_access: e.cor_col_in_access,
+        idx_cols: e.idx_cols.clone(),
+        col_lens: e.col_lens.clone(),
+        plans: e.plans.clone(),
+        mem_tracker: e.mem_tracker.as_ref().map(Arc::clone),
+        select_result_hook: e.select_result_hook.clone(),
+        dummy: e.dummy,
+    }
+}
+
+/// A copy of an index lookup reader without ranges (what `buildNoRangeIndexLookUpReader`
+/// built).
+// glue: field copy of a no-range IndexLookUpExecutor (spec D12.7 §4.3)
+fn copy_index_look_up_reader(e: &IndexLookUpExecutor) -> IndexLookUpExecutor {
+    IndexLookUpExecutor {
+        ctx: e.ctx.clone(),
+        base: e.base.clone_without_children(),
+        index_usage_reporter: e.index_usage_reporter.clone(),
+        table: e.table.as_ref().map(Arc::clone),
+        index: Arc::clone(&e.index),
+        ranges: e.ranges.clone(),
+        grouped_ranges: e.grouped_ranges.clone(),
+        dag_pb: e.dag_pb.clone(),
+        start_ts: e.start_ts,
+        txn_scope: e.txn_scope.clone(),
+        read_replica_scope: e.read_replica_scope.clone(),
+        is_staleness: e.is_staleness,
+        handle_idx: e.handle_idx.clone(),
+        handle_cols: e.handle_cols.clone(),
+        primary_key_index: e.primary_key_index.as_ref().map(Arc::clone),
+        table_request: e.table_request.clone(),
+        columns: e.columns.clone(),
+        partition_id_map: e.partition_id_map.clone(),
+        data_reader_builder: e.data_reader_builder.clone(),
+        idx_net_data_size: e.idx_net_data_size,
+        avg_row_size: e.avg_row_size,
+        partition_table_mode: e.partition_table_mode,
+        pruned_partitions: e.pruned_partitions.clone(),
+        partition_range_map: e.partition_range_map.clone(),
+        finished_tx: None,
+        result_rx: None,
+        result_curr: None,
+        idx_worker_handle: None,
+        tbl_worker_handles: Vec::new(),
+        mem_tracker: e.mem_tracker.as_ref().map(Arc::clone),
+        check_index_value: e.check_index_value.clone(),
+        grouped_kv_ranges: e.grouped_kv_ranges.clone(),
+        worker_started: false,
+        by_items: e.by_items.clone(),
+        keep_order: e.keep_order,
+        desc: e.desc,
+        index_paging: e.index_paging,
+        cor_col_in_idx_side: e.cor_col_in_idx_side,
+        cor_col_in_tbl_side: e.cor_col_in_tbl_side,
+        cor_col_in_access: e.cor_col_in_access,
+        idx_plans: e.idx_plans.clone(),
+        idx_plan_un_nature_orders: e.idx_plan_un_nature_orders.clone(),
+        tbl_plans: e.tbl_plans.clone(),
+        idx_cols: e.idx_cols.clone(),
+        col_lens: e.col_lens.clone(),
+        pushed_limit: e.pushed_limit,
+        stats: None,
+        select_result_hook: e.select_result_hook.clone(),
+        dummy: e.dummy,
+        index_look_up_push_down: e.index_look_up_push_down,
+    }
+}
+
+/// buildUnionScanForIndexJoin: the inner side under a UnionScan (a dirty transaction, the
+/// write path). The planner stops before (`constructInnerUnionScan`, `blocked-by:D09.8`).
+// glue: stub of dataReaderBuilder.buildUnionScanForIndexJoin, blocked-by:X (the UnionScan of a dirty transaction: the write path, spec D12.7 §3)
+pub fn build_union_scan_for_index_join(v: &Plan) -> Error {
+    let _ = v;
+    blocked(
+        "X",
+        "an index join's inner side under a UnionScan (write path)",
+    )
+}
+
+/// partitionPruning of the data reader builder: the partitions an index join's partitioned
+/// inner table reader reads (dynamic pruning).
+// glue: stub of dataReaderBuilder.partitionPruning, blocked-by:D09.12 (a partitioned inner side with dynamic pruning, spec D12.7 §3)
+pub fn partition_pruning(
+    plan_part_info: Option<&tidb_planner::core::physical_plans::PhysPlanPartInfo>,
+) -> Result<Vec<Arc<dyn PhysicalTable>>, Error> {
+    let _ = plan_part_info;
+    Err(blocked(
+        "D09.12",
+        "partition pruning of an index join's inner side",
+    ))
+}
+
+/// prunePartitionForInnerExecutor: the partitions an index join's partitioned inner index
+/// reader / index lookup reader reads, by the lookup keys (dynamic pruning).
+// glue: stub of dataReaderBuilder.prunePartitionForInnerExecutor, blocked-by:D09.12 (a partitioned inner side with dynamic pruning, spec D12.7 §3)
+pub fn prune_partition_for_inner_executor(
+    plan_part_info: Option<&tidb_planner::core::physical_plans::PhysPlanPartInfo>,
+) -> Result<Vec<Arc<dyn PhysicalTable>>, Error> {
+    let _ = plan_part_info;
+    Err(blocked(
+        "D09.12",
+        "partition pruning of an index join's inner side",
+    ))
+}
+
+impl DataReaderBuilder {
+    /// BuildExecutorForIndexJoin: the inner executor of one task, built from a copy of the
+    /// prepared inner side (Go walks `builder.plan` with the session, spec D12.7 §4.3).
+    #[allow(clippy::too_many_arguments)]
+    // go: dataReaderBuilder.BuildExecutorForIndexJoin L2 (walks the prepared inner side instead of the plan; the execution context and the evaluation state are passed in [M-GOCTX])
+    pub async fn build_executor_for_index_join(
+        &self,
+        ctx: &ExecCtx,
+        lookup_contents: &[IndexJoinLookUpContent<'_>],
+        index_ranges: &mut [Range],
+        key_off2_idx_off: &[isize],
+        cwc: Option<&mut ColWithCmpFuncManager>,
+        st: &EvalState,
+        can_reorder_handles: bool,
+        mem_tracker: Option<&Arc<Tracker>>,
+        interrupt_signal: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn Executor>, Error> {
+        let inner = self
+            .index_join_inner
+            .as_ref()
+            .ok_or_else(|| tidb_base::errors::new("Wrong plan type for dataReaderBuilder"))?
+            .lock()
+            .copy_for_task();
+        self.build_executor_for_index_join_internal(
+            ctx,
+            inner,
+            lookup_contents,
+            index_ranges,
+            key_off2_idx_off,
+            cwc,
+            st,
+            can_reorder_handles,
+            mem_tracker,
+            interrupt_signal,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // go: dataReaderBuilder.buildExecutorForIndexJoinInternal L2 (the switch is on the prepared inner side; the UnionScan case stops at build time; the test mock reader case is not ported [M-GOCTX])
+    fn build_executor_for_index_join_internal<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        plan: IndexJoinInner,
+        lookup_contents: &'a [IndexJoinLookUpContent<'a>],
+        index_ranges: &'a mut [Range],
+        key_off2_idx_off: &'a [isize],
+        cwc: Option<&'a mut ColWithCmpFuncManager>,
+        st: &'a EvalState,
+        can_reorder_handles: bool,
+        mem_tracker: Option<&'a Arc<Tracker>>,
+        interrupt_signal: &'a Arc<std::sync::atomic::AtomicBool>,
+    ) -> futures::future::BoxFuture<'a, Result<Box<dyn Executor>, Error>> {
+        Box::pin(async move {
+            match plan {
+                IndexJoinInner::TableReader {
+                    plan,
+                    reader,
+                    use_dynamic_partition_prune,
+                } => {
+                    let v = plan
+                        .as_any()
+                        .downcast_ref::<PhysicalTableReader>()
+                        .expect("a TableReader inner side");
+                    self.build_table_reader_for_index_join(
+                        v,
+                        reader,
+                        use_dynamic_partition_prune,
+                        lookup_contents,
+                        index_ranges,
+                        key_off2_idx_off,
+                        cwc,
+                        st,
+                        can_reorder_handles,
+                        mem_tracker,
+                        interrupt_signal,
+                    )
+                    .await
+                }
+                IndexJoinInner::IndexReader {
+                    plan,
+                    reader,
+                    use_dynamic_partition_prune,
+                } => {
+                    let v = plan
+                        .as_any()
+                        .downcast_ref::<PhysicalIndexReader>()
+                        .expect("an IndexReader inner side");
+                    self.build_index_reader_for_index_join(
+                        v,
+                        reader,
+                        use_dynamic_partition_prune,
+                        lookup_contents,
+                        index_ranges,
+                        key_off2_idx_off,
+                        cwc,
+                        st,
+                        mem_tracker,
+                        interrupt_signal,
+                    )
+                    .await
+                }
+                IndexJoinInner::IndexLookUpReader {
+                    plan,
+                    reader,
+                    use_dynamic_partition_prune,
+                } => {
+                    let v = plan
+                        .as_any()
+                        .downcast_ref::<PhysicalIndexLookUpReader>()
+                        .expect("an IndexLookUpReader inner side");
+                    self.build_index_look_up_reader_for_index_join(
+                        ctx,
+                        v,
+                        reader,
+                        use_dynamic_partition_prune,
+                        lookup_contents,
+                        index_ranges,
+                        key_off2_idx_off,
+                        cwc,
+                        st,
+                        mem_tracker,
+                        interrupt_signal,
+                    )
+                    .await
+                }
+                IndexJoinInner::Projection { .. } => {
+                    self.build_projection_for_index_join(
+                        ctx,
+                        plan,
+                        lookup_contents,
+                        index_ranges,
+                        key_off2_idx_off,
+                        cwc,
+                        st,
+                        can_reorder_handles,
+                        mem_tracker,
+                        interrupt_signal,
+                    )
+                    .await
+                }
+                // Need to support physical selection because after PR 16389, TiDB will push down all the expr supported by TiKV or TiFlash
+                // in predicate push down stage, so if there is an expr which only supported by TiFlash, a physical selection will be added after index read
+                IndexJoinInner::Selection {
+                    plan,
+                    ctx: sel_ctx,
+                    base,
+                    stats_coll,
+                    child,
+                } => {
+                    let v = plan
+                        .as_any()
+                        .downcast_ref::<PhysicalSelection>()
+                        .expect("a Selection inner side");
+                    let child_exec = self
+                        .build_executor_for_index_join_internal(
+                            ctx,
+                            *child,
+                            lookup_contents,
+                            index_ranges,
+                            key_off2_idx_off,
+                            cwc,
+                            st,
+                            can_reorder_handles,
+                            mem_tracker,
+                            interrupt_signal,
+                        )
+                        .await?;
+                    let mut e = SelectionExec {
+                        ctx: sel_ctx,
+                        base: base.build_new_base_executor_v2(
+                            stats_coll.as_ref(),
+                            Some(v.schema().clone()),
+                            v.id() as isize,
+                            vec![child_exec],
+                        ),
+                        batched: false,
+                        filters: v.conditions.clone(),
+                        selected: Vec::new(),
+                        input_row: None,
+                        child_result: None,
+                        mem_tracker: None,
+                        eval_state: EvalState::new(),
+                        rpn: RpnState::default(),
+                    };
+                    e.open_inner(ctx)?;
+                    Ok(Box::new(e) as Box<dyn Executor>)
+                }
+                IndexJoinInner::HashAgg { plan, env, child } => {
+                    let v = plan
+                        .as_any()
+                        .downcast_ref::<PhysicalHashAgg>()
+                        .expect("a HashAgg inner side");
+                    let child_exec = self
+                        .build_executor_for_index_join_internal(
+                            ctx,
+                            *child,
+                            lookup_contents,
+                            index_ranges,
+                            key_off2_idx_off,
+                            cwc,
+                            st,
+                            can_reorder_handles,
+                            mem_tracker,
+                            interrupt_signal,
+                        )
+                        .await?;
+                    let mut e = build_hash_agg_from_child_exec_with_env(
+                        &env,
+                        Some(child_exec),
+                        v.schema(),
+                        v.id(),
+                        &v.group_by_items,
+                        &v.agg_funcs,
+                    )?;
+                    e.open_self(ctx)?;
+                    Ok(Box::new(e) as Box<dyn Executor>)
+                }
+                IndexJoinInner::StreamAgg { plan, env, child } => {
+                    let v = plan
+                        .as_any()
+                        .downcast_ref::<PhysicalStreamAgg>()
+                        .expect("a StreamAgg inner side");
+                    let child_exec = self
+                        .build_executor_for_index_join_internal(
+                            ctx,
+                            *child,
+                            lookup_contents,
+                            index_ranges,
+                            key_off2_idx_off,
+                            cwc,
+                            st,
+                            can_reorder_handles,
+                            mem_tracker,
+                            interrupt_signal,
+                        )
+                        .await?;
+                    let mut e = build_stream_agg_from_child_exec_with_env(
+                        &env,
+                        Some(child_exec),
+                        v.schema(),
+                        v.id(),
+                        &v.group_by_items,
+                        &v.agg_funcs,
+                    )?;
+                    e.open_self(ctx)?;
+                    Ok(Box::new(e) as Box<dyn Executor>)
+                }
+            }
+        })
+    }
+
+    /// The table reader of a task: the prepared reader's copy (Go's `buildNoRangeTableReader`)
+    /// reading the task's handles or common handle ranges.
+    #[allow(clippy::too_many_arguments)]
+    // go: dataReaderBuilder.buildTableReaderForIndexJoin L2 (the no-range reader is the prepared copy; the partitioned branch is the partitionPruning stub, blocked-by:D09.12 [M-GOCTX])
+    async fn build_table_reader_for_index_join(
+        &self,
+        v: &PhysicalTableReader,
+        mut e: TableReaderExecutor,
+        use_dynamic_partition_prune: bool,
+        lookup_contents: &[IndexJoinLookUpContent<'_>],
+        index_ranges: &mut [Range],
+        key_off2_idx_off: &[isize],
+        cwc: Option<&mut ColWithCmpFuncManager>,
+        st: &EvalState,
+        can_reorder_handles: bool,
+        mem_tracker: Option<&Arc<Tracker>>,
+        interrupt_signal: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn Executor>, Error> {
+        if !can_reorder_handles {
+            // `canReorderHandles` is set to false only in IndexMergeJoin. IndexMergeJoin will trigger a dead loop problem
+            // when enabling paging(tidb/issues/35831). But IndexMergeJoin is not visible to the user and is deprecated
+            // for now. Thus, we disable paging here.
+            e.paging = false;
+        }
+        let tbl = e
+            .table
+            .clone()
+            .ok_or_else(|| Error::plain("buildTableReaderForIndexJoin: table is None"))?;
+        let tb_info = tbl.meta();
+        if tb_info.get_partition_info().is_none() || !use_dynamic_partition_prune {
+            let kv_ctx = crate::table_reader::kv_ctx_from_dctx(&e.ctx.dctx);
+            if v.is_common_handle {
+                let kv_ranges = build_kv_ranges_for_index_join(
+                    Some(&e.ctx.dctx),
+                    &e.ctx.rctx,
+                    get_physical_table_id(tbl.as_ref()),
+                    -1,
+                    lookup_contents,
+                    index_ranges,
+                    key_off2_idx_off,
+                    cwc,
+                    st,
+                    mem_tracker,
+                    Some(interrupt_signal),
+                )?;
+                return self
+                    .build_table_reader_from_kv_ranges(&kv_ctx, e, kv_ranges)
+                    .await;
+            }
+            let (handles, _) = dedup_handles(lookup_contents);
+            return self
+                .build_table_reader_from_handles(&kv_ctx, e, handles, can_reorder_handles)
+                .await
+                .map(|e| Box::new(e) as Box<dyn Executor>);
+        }
+        partition_pruning(v.plan_part_info.as_deref())?;
+        Err(blocked(
+            "D09.12",
+            "partition pruning of an index join's inner side",
+        ))
+    }
+
+    /// buildTableReaderFromKvRanges: the table reader over `ranges`.
+    // go: dataReaderBuilder.buildTableReaderFromKvRanges L1 [M-GOCTX]
+    pub async fn build_table_reader_from_kv_ranges(
+        &self,
+        kv_ctx: &tidb_kv::Context,
+        e: TableReaderExecutor,
+        ranges: Vec<KeyRange>,
+    ) -> Result<Box<dyn Executor>, Error> {
+        let mut b = RequestBuilder::default();
+        b.set_key_ranges(ranges);
+        self.build_table_reader_base(kv_ctx, e, b)
+            .await
+            .map(|e| Box::new(e) as Box<dyn Executor>)
+    }
+
+    /// The index reader of a task: the prepared reader's copy opened over the task's kv
+    /// ranges.
+    #[allow(clippy::too_many_arguments)]
+    // go: dataReaderBuilder.buildIndexReaderForIndexJoin L2 (the no-range reader is the prepared copy; the global index and partitioned branches are blocked-by:D09.12 [M-GOCTX])
+    async fn build_index_reader_for_index_join(
+        &self,
+        v: &PhysicalIndexReader,
+        mut e: IndexReaderExecutor,
+        use_dynamic_partition_prune: bool,
+        lookup_contents: &[IndexJoinLookUpContent<'_>],
+        index_ranges: &mut [Range],
+        key_off2_idx_off: &[isize],
+        cwc: Option<&mut ColWithCmpFuncManager>,
+        st: &EvalState,
+        memory_tracker: Option<&Arc<Tracker>>,
+        interrupt_signal: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn Executor>, Error> {
+        let partitioned = e
+            .table
+            .as_ref()
+            .is_some_and(|t| t.meta().get_partition_info().is_some());
+        if !partitioned || !use_dynamic_partition_prune {
+            let kv_ranges = build_kv_ranges_for_index_join(
+                Some(&e.ctx.dctx),
+                &e.ctx.rctx,
+                e.physical_table_id,
+                e.index.id,
+                lookup_contents,
+                index_ranges,
+                key_off2_idx_off,
+                cwc,
+                st,
+                memory_tracker,
+                Some(interrupt_signal),
+            )?;
+            let kv_ctx = crate::table_reader::kv_ctx_from_dctx(&e.ctx.dctx);
+            e.open_with_kv_ranges(&kv_ctx, kv_ranges).await?;
+            return Ok(Box::new(e));
+        }
+
+        let is_global = v
+            .index_plans
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+            .is_some_and(|is| is.index.global);
+        if is_global {
+            // glue: stub, blocked-by:D09.12 (getPartitionIDsAfterPruning of a global index on an index join's inner side)
+            return Err(blocked(
+                "D09.12",
+                "a global index on an index join's inner side",
+            ));
+        }
+        prune_partition_for_inner_executor(v.plan_part_info.as_deref())?;
+        Err(blocked(
+            "D09.12",
+            "partition pruning of an index join's inner side",
+        ))
+    }
+
+    /// The index lookup reader of a task: the prepared reader's copy opened over the task's
+    /// kv ranges.
+    #[allow(clippy::too_many_arguments)]
+    // go: dataReaderBuilder.buildIndexLookUpReaderForIndexJoin L2 (the no-range reader is the prepared copy; the global index and partitioned branches are blocked-by:D09.12 [M-GOCTX])
+    async fn build_index_look_up_reader_for_index_join(
+        &self,
+        ctx: &ExecCtx,
+        v: &PhysicalIndexLookUpReader,
+        mut e: IndexLookUpExecutor,
+        use_dynamic_partition_prune: bool,
+        lookup_contents: &[IndexJoinLookUpContent<'_>],
+        index_ranges: &mut [Range],
+        key_off2_idx_off: &[isize],
+        cwc: Option<&mut ColWithCmpFuncManager>,
+        st: &EvalState,
+        mem_tracker: Option<&Arc<Tracker>>,
+        interrupt_signal: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn Executor>, Error> {
+        self.builder
+            .ti
+            .use_table_look_up
+            .store(true, Ordering::SeqCst);
+
+        let tbl = e
+            .table
+            .clone()
+            .ok_or_else(|| Error::plain("buildIndexLookUpReaderForIndexJoin: table is None"))?;
+        let tb_info = tbl.meta();
+        if tb_info.get_partition_info().is_none() || !use_dynamic_partition_prune {
+            let physical_table_id = get_physical_table_id(tbl.as_ref());
+            let kv_range = build_kv_ranges_for_index_join(
+                Some(&e.ctx.table_ctx.dctx),
+                &e.ctx.table_ctx.rctx,
+                physical_table_id,
+                e.index.id,
+                lookup_contents,
+                index_ranges,
+                key_off2_idx_off,
+                cwc,
+                st,
+                mem_tracker,
+                Some(interrupt_signal),
+            )?;
+            e.grouped_kv_ranges = vec![crate::distsql::KvRangesWithPhysicalTblID {
+                physical_table_id,
+                key_ranges: kv_range,
+            }];
+            e.open_internal(ctx)?;
+            return Ok(Box::new(e));
+        }
+
+        let is_global = v
+            .index_plans
+            .first()
+            .and_then(|p| p.as_any().downcast_ref::<PhysicalIndexScan>())
+            .is_some_and(|is| is.index.global);
+        if is_global {
+            // glue: stub, blocked-by:D09.12 (getPartitionIDsAfterPruning of a global index on an index join's inner side)
+            return Err(blocked(
+                "D09.12",
+                "a global index on an index join's inner side",
+            ));
+        }
+        prune_partition_for_inner_executor(v.plan_part_info.as_deref())?;
+        Err(blocked(
+            "D09.12",
+            "partition pruning of an index join's inner side",
+        ))
+    }
+
+    /// The projection over a task's inner executor. Go's deferred recover (for a failpoint's
+    /// panic) is not ported; on an error the child is closed as in Go.
+    #[allow(clippy::too_many_arguments)]
+    // go: dataReaderBuilder.buildProjectionForIndexJoin L2 (the session values from the prepared inner side; the deferred recover serves a failpoint and is not ported [M-DEFER])
+    async fn build_projection_for_index_join(
+        &self,
+        ctx: &ExecCtx,
+        v: IndexJoinInner,
+        lookup_contents: &[IndexJoinLookUpContent<'_>],
+        index_ranges: &mut [Range],
+        key_off2_idx_off: &[isize],
+        cwc: Option<&mut ColWithCmpFuncManager>,
+        st: &EvalState,
+        can_reorder_handles: bool,
+        mem_tracker: Option<&Arc<Tracker>>,
+        interrupt_signal: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn Executor>, Error> {
+        let IndexJoinInner::Projection {
+            plan,
+            ctx: proj_ctx,
+            base,
+            stats_coll,
+            num_workers,
+            max_chunk_size,
+            child,
+        } = v
+        else {
+            return Err(tidb_base::errors::new(
+                "Wrong plan type for dataReaderBuilder",
+            ));
+        };
+        let v = plan
+            .as_any()
+            .downcast_ref::<PhysicalProjection>()
+            .expect("a Projection inner side");
+        let child_exec = self
+            .build_executor_for_index_join_internal(
+                ctx,
+                *child,
+                lookup_contents,
+                index_ranges,
+                key_off2_idx_off,
+                cwc,
+                st,
+                can_reorder_handles,
+                mem_tracker,
+                interrupt_signal,
+            )
+            .await?;
+
+        let mut e = ProjectionExec::new(
+            proj_ctx,
+            base.build_new_base_executor_v2(
+                stats_coll.as_ref(),
+                Some(v.schema().clone()),
+                v.id() as isize,
+                vec![child_exec],
+            ),
+            num_workers,
+            new_evaluator_suite(&v.exprs, v.avoid_column_evaluator),
+            v.calculate_no_delay,
+        );
+
+        // If the calculation row count for this Projection operator is smaller
+        // than a Chunk size, we turn back to the un-parallel Projection
+        // implementation to reduce the goroutine overhead.
+        if (v.stats_count() as i64) < max_chunk_size {
+            e.num_workers = 0;
+        }
+        if let Err(err) = e.open_inner(ctx) {
+            for mut child in e.base.meta.take_all_children() {
+                terror::log(exec::close(child.as_mut()).await.err().as_ref());
+            }
+            return Err(err);
+        }
+        Ok(Box::new(e))
+    }
+}
+
+impl IndexJoinExecutorBuilder for DataReaderBuilder {
+    // glue: Go interface method IndexJoinExecutorBuilder.BuildExecutorForIndexJoin (dataReaderBuilder's)
+    fn build_executor_for_index_join<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        lookup_contents: &'a [IndexJoinLookUpContent<'a>],
+        index_ranges: &'a mut [Range],
+        key_off2_idx_off: &'a [isize],
+        cwc: Option<&'a mut ColWithCmpFuncManager>,
+        st: &'a EvalState,
+        can_reorder_handles: bool,
+        mem_tracker: Option<&'a Arc<Tracker>>,
+        interrupt_signal: &'a Arc<std::sync::atomic::AtomicBool>,
+    ) -> futures::future::BoxFuture<'a, Result<Box<dyn Executor>, Error>> {
+        Box::pin(DataReaderBuilder::build_executor_for_index_join(
+            self,
+            ctx,
+            lookup_contents,
+            index_ranges,
+            key_off2_idx_off,
+            cwc,
+            st,
+            can_reorder_handles,
+            mem_tracker,
+            interrupt_signal,
+        ))
+    }
+}
+
+/// dedupHandles: the int handles of the lookup contents whose keys all equal the first one,
+/// and those contents.
+// go: dedupHandles L1
+pub fn dedup_handles<'c, 'a>(
+    lookup_contents: &'c [IndexJoinLookUpContent<'a>],
+) -> (Vec<Handle>, Vec<&'c IndexJoinLookUpContent<'a>>) {
+    let mut handles = Vec::with_capacity(lookup_contents.len());
+    let mut valid_lookup_contents = Vec::with_capacity(lookup_contents.len());
+    for content in lookup_contents {
+        let mut is_valid_handle = true;
+        let handle = tidb_kv::key::IntHandle(content.keys[0].get_int64());
+        for key in &content.keys {
+            if handle.0 != key.get_int64() {
+                is_valid_handle = false;
+                break;
+            }
+        }
+        if is_valid_handle {
+            handles.push(Handle::Int(handle));
+            valid_lookup_contents.push(content);
+        }
+    }
+    (handles, valid_lookup_contents)
+}
+
+/// buildRangesForIndexJoin builds kv ranges for index join when the inner plan is index scan plan.
+// go: buildRangesForIndexJoin L2 (the compare filters' evaluation state is passed in [N4])
+pub fn build_ranges_for_index_join(
+    rctx: &RangerContext,
+    lookup_contents: &[IndexJoinLookUpContent<'_>],
+    ranges: &mut [Range],
+    key_off2_idx_off: &[isize],
+    mut cwc: Option<&mut ColWithCmpFuncManager>,
+    st: &EvalState,
+) -> Result<Vec<Range>, Error> {
+    let mut ret_ranges = Vec::with_capacity(ranges.len() * lookup_contents.len());
+    let last_pos = ranges[0].low_val.len() - 1;
+    let mut tmp_datum_ranges = Vec::with_capacity(lookup_contents.len());
+    for content in lookup_contents {
+        for ran in ranges.iter_mut() {
+            for (key_off, &idx_off) in key_off2_idx_off.iter().enumerate() {
+                ran.low_val[idx_off as usize] = content.keys[key_off].clone();
+                ran.high_val[idx_off as usize] = content.keys[key_off].clone();
+            }
+        }
+        let Some(cwc) = cwc.as_deref_mut() else {
+            // A deep copy is need here because the old []*range.Range is overwritten
+            for ran in ranges.iter() {
+                ret_ranges.push(ran.clone());
+            }
+            continue;
+        };
+        let next_col_ranges = cwc.build_ranges_by_row(rctx, st, content.row)?;
+        for next_col_ran in &next_col_ranges {
+            for ran in ranges.iter_mut() {
+                ran.low_val[last_pos] = next_col_ran.low_val[0].clone();
+                ran.high_val[last_pos] = next_col_ran.high_val[0].clone();
+                ran.low_exclude = next_col_ran.low_exclude;
+                ran.high_exclude = next_col_ran.high_exclude;
+                ran.collators = next_col_ran.collators.clone();
+                tmp_datum_ranges.push(ran.clone());
+            }
+        }
+    }
+
+    if cwc.is_none() {
+        return Ok(ret_ranges);
+    }
+
+    union_ranges(rctx, tmp_datum_ranges, true)
+}
+
+/// buildKvRangesForIndexJoin builds kv ranges for index join when the inner plan is index scan plan.
+#[allow(clippy::too_many_arguments)]
+// go: buildKvRangesForIndexJoin L2 (the compare filters' evaluation state is passed in; failpoint testIssue49033 not ported [N4, M-MEM])
+pub fn build_kv_ranges_for_index_join(
+    dctx: Option<&DistSQLContext>,
+    pctx: &RangerContext,
+    table_id: i64,
+    index_id: i64,
+    lookup_contents: &[IndexJoinLookUpContent<'_>],
+    ranges: &mut [Range],
+    key_off2_idx_off: &[isize],
+    mut cwc: Option<&mut ColWithCmpFuncManager>,
+    st: &EvalState,
+    mem_tracker: Option<&Arc<Tracker>>,
+    interrupt_signal: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Vec<KeyRange>, Error> {
+    let mut kv_ranges: Vec<KeyRange> = Vec::with_capacity(ranges.len() * lookup_contents.len());
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let interrupt_signal = interrupt_signal.map(|s| &**s);
+    let last_pos = ranges[0].low_val.len() - 1;
+    let mut tmp_datum_ranges = Vec::with_capacity(lookup_contents.len());
+    for content in lookup_contents {
+        for ran in ranges.iter_mut() {
+            for (key_off, &idx_off) in key_off2_idx_off.iter().enumerate() {
+                ran.low_val[idx_off as usize] = content.keys[key_off].clone();
+                ran.high_val[idx_off as usize] = content.keys[key_off].clone();
+            }
+        }
+        let Some(cwc) = cwc.as_deref_mut() else {
+            // Index id is -1 means it's a common handle.
+            let tmp_kv_ranges = if index_id == -1 {
+                common_handle_ranges_to_kv_ranges(dctx, &[table_id], ranges)?
+            } else {
+                index_ranges_to_kv_ranges_with_interrupt_signal(
+                    dctx,
+                    table_id,
+                    index_id,
+                    ranges,
+                    mem_tracker,
+                    interrupt_signal,
+                )?
+            };
+            kv_ranges = tmp_kv_ranges.append_self_to(kv_ranges);
+            continue;
+        };
+        let next_col_ranges = cwc.build_ranges_by_row(pctx, st, content.row)?;
+        for next_col_ran in &next_col_ranges {
+            for ran in ranges.iter_mut() {
+                ran.low_val[last_pos] = next_col_ran.low_val[0].clone();
+                ran.high_val[last_pos] = next_col_ran.high_val[0].clone();
+                ran.low_exclude = next_col_ran.low_exclude;
+                ran.high_exclude = next_col_ran.high_exclude;
+                ran.collators = next_col_ran.collators.clone();
+                tmp_datum_ranges.push(ran.clone());
+            }
+        }
+    }
+    if let Some(mem_tracker) = mem_tracker {
+        if let Some(first) = kv_ranges.first() {
+            mem_tracker.consume((2 * first.start_key.0.capacity() * kv_ranges.len()) as i64)?;
+        }
+        if let Some(first) = tmp_datum_ranges.first() {
+            mem_tracker.consume(
+                2 * tidb_types::datum::estimated_mem_usage(
+                    &first.low_val,
+                    tmp_datum_ranges.len() as isize,
+                ),
+            )?;
+        }
+    }
+    if cwc.is_none() {
+        kv_ranges.sort_by(|i, j| i.start_key.0.cmp(&j.start_key.0));
+        return Ok(kv_ranges);
+    }
+
+    let tmp_datum_ranges = union_ranges(pctx, tmp_datum_ranges, true)?;
+    // Index id is -1 means it's a common handle.
+    if index_id == -1 {
+        let tmp_key_ranges =
+            common_handle_ranges_to_kv_ranges(dctx, &[table_id], &tmp_datum_ranges)?;
+        return Ok(tmp_key_ranges.first_partition_range().to_vec());
+    }
+    let tmp_key_ranges = index_ranges_to_kv_ranges_with_interrupt_signal(
+        dctx,
+        table_id,
+        index_id,
+        &tmp_datum_ranges,
+        mem_tracker,
+        interrupt_signal,
+    )?;
+    Ok(tmp_key_ranges.first_partition_range().to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2756,5 +4314,199 @@ mod tests {
                 value: "z2".to_owned(),
             }]
         );
+    }
+
+    /// The index join plans dispatch to their builders (Go's type switch): a plan of the
+    /// kind that is not of the physical type is an error, the index merge join is a stub.
+    #[tokio::test]
+    async fn index_join_plans_dispatch_to_their_builders() {
+        let mut s = MockSession::new(u64::MAX);
+        for (kind, msg) in [
+            (
+                PhysicalKind::IndexJoin,
+                "an IndexJoin plan that is not a *core.PhysicalIndexJoin",
+            ),
+            (
+                PhysicalKind::IndexHashJoin,
+                "an IndexHashJoin plan that is not a *core.PhysicalIndexHashJoin",
+            ),
+        ] {
+            let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+            assert!(b.build(&mut s, Some(&test_plan(kind))).await.is_none());
+            assert_eq!(b.err.unwrap().to_string(), msg);
+        }
+        let mut b = new_executor_builder(&s, None, Arc::new(TelemetryInfo::default()));
+        assert!(
+            b.build(&mut s, Some(&test_plan(PhysicalKind::IndexMergeJoin)))
+                .await
+                .is_none()
+        );
+        assert!(b.err.unwrap().to_string().contains("blocked-by:D12.7"));
+    }
+
+    // ------------------------------------------------------------------ index join ranges
+
+    /// generateIndexRange of `executor_pkg_test.go`: a point range over `vals`.
+    fn generate_index_range(vals: &[i64]) -> Range {
+        let low = generate_datum_slice(vals);
+        Range {
+            high_val: low.clone(),
+            low_val: low,
+            collators: tidb_types::collate::get_binary_collator_slice(vals.len()),
+            low_exclude: false,
+            high_exclude: false,
+        }
+    }
+
+    /// generateDatumSlice of `executor_pkg_test.go`.
+    fn generate_datum_slice(vals: &[i64]) -> Vec<tidb_types::datum::Datum> {
+        vals.iter()
+            .map(|&v| tidb_types::datum::new_int_datum(v))
+            .collect()
+    }
+
+    fn lookup_content(keys: &[i64]) -> IndexJoinLookUpContent<'static> {
+        IndexJoinLookUpContent {
+            keys: generate_datum_slice(keys),
+            row: tidb_chunk::row::Row::default(),
+            key_cols: Arc::from(Vec::<usize>::new()),
+            key_col_ids: Arc::from(Vec::<i64>::new()),
+        }
+    }
+
+    fn index_ranges() -> Vec<Range> {
+        vec![
+            generate_index_range(&[1, 1, 1, 1, 1]),
+            generate_index_range(&[1, 1, 2, 1, 1]),
+            generate_index_range(&[1, 1, 2, 1, 2]),
+            generate_index_range(&[1, 1, 3, 1, 1]),
+            generate_index_range(&[2, 1, 1, 1, 1]),
+            generate_index_range(&[2, 1, 2, 1, 1]),
+        ]
+    }
+
+    /// The kv ranges are in order and do not overlap.
+    fn assert_kv_ranges_in_order(kv_ranges: &[KeyRange]) {
+        for (i, r) in kv_ranges.iter().enumerate() {
+            assert!(r.start_key.0 < r.end_key.0);
+            if i > 0 {
+                assert!(r.start_key.0 >= kv_ranges[i - 1].end_key.0);
+            }
+        }
+    }
+
+    /// Port of `TestBuildKvRangesForIndexJoinWithoutCwc` (`pkg/executor/executor_pkg_test.go`).
+    #[test]
+    fn build_kv_ranges_for_index_join_without_cwc() {
+        let s = MockSession::new(1);
+        let rctx = s.get_ranger_ctx();
+        let contents: Vec<_> = [[1, 1], [1, 2], [2, 1], [2, 2], [2, 3]]
+            .iter()
+            .map(|k| lookup_content(k))
+            .collect();
+        let mut ranges = index_ranges();
+        let kv_ranges = build_kv_ranges_for_index_join(
+            None,
+            &rctx,
+            0,
+            0,
+            &contents,
+            &mut ranges,
+            &[1, 3],
+            None,
+            &EvalState::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(kv_ranges.len(), 30);
+        assert_kv_ranges_in_order(&kv_ranges);
+    }
+
+    /// Port of `TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker`: twice the
+    /// lookup rows consume twice the memory. Go's figure for 10 rows (25560 bytes) is not
+    /// checked: the kv range building accounts the capacities of the keys Rust allocates
+    /// (`indexRangesToKVWithoutSplit` L2, A1), not Go's (spec D12.7 §5).
+    #[test]
+    fn build_kv_ranges_for_index_join_with_memory_tracker() {
+        let s = MockSession::new(1);
+        let rctx = s.get_ranger_ctx();
+        let consumed = |n: i64| {
+            let contents: Vec<_> = (0..n).map(|i| lookup_content(&[1, i])).collect();
+            let mut ranges = index_ranges();
+            let mem_tracker =
+                tidb_memory::tracker::new_tracker(tidb_memory::tracker::LabelForIndexWorker, -1);
+            let kv_ranges = build_kv_ranges_for_index_join(
+                None,
+                &rctx,
+                0,
+                0,
+                &contents,
+                &mut ranges,
+                &[1, 3],
+                None,
+                &EvalState::new(),
+                Some(&mem_tracker),
+                None,
+            )
+            .unwrap();
+            assert_kv_ranges_in_order(&kv_ranges);
+            mem_tracker.bytes_consumed()
+        };
+        let bytes_consumed1 = consumed(10);
+        let bytes_consumed2 = consumed(20);
+        assert_eq!(2 * bytes_consumed1, bytes_consumed2);
+        assert!(bytes_consumed1 > 0);
+    }
+
+    /// Without the next column's filters the ranges are the index ranges with the lookup
+    /// keys written at `keyOff2IdxOff`, one copy per lookup row.
+    #[test]
+    fn build_ranges_for_index_join_without_cwc() {
+        let s = MockSession::new(1);
+        let rctx = s.get_ranger_ctx();
+        let contents = vec![lookup_content(&[7, 8]), lookup_content(&[9, 10])];
+        let mut ranges = vec![
+            generate_index_range(&[1, 2, 3]),
+            generate_index_range(&[4, 5, 6]),
+        ];
+        let out = build_ranges_for_index_join(
+            &rctx,
+            &contents,
+            &mut ranges,
+            &[0, 2],
+            None,
+            &EvalState::new(),
+        )
+        .unwrap();
+        let vals: Vec<Vec<i64>> = out
+            .iter()
+            .map(|r| r.low_val.iter().map(|d| d.get_int64()).collect())
+            .collect();
+        assert_eq!(
+            vals,
+            vec![vec![7, 2, 8], vec![7, 5, 8], vec![9, 2, 10], vec![9, 5, 10]]
+        );
+        for r in &out {
+            let low: Vec<i64> = r.low_val.iter().map(|d| d.get_int64()).collect();
+            let high: Vec<i64> = r.high_val.iter().map(|d| d.get_int64()).collect();
+            assert_eq!(low, high);
+        }
+    }
+
+    /// dedupHandles keeps the lookup rows whose keys are all the same integer (the handle).
+    #[test]
+    fn dedup_handles_keeps_rows_with_one_handle() {
+        let contents = vec![
+            lookup_content(&[1, 1]),
+            lookup_content(&[2, 3]),
+            lookup_content(&[4, 4]),
+        ];
+        let (handles, valid) = dedup_handles(&contents);
+        assert_eq!(handles.len(), 2);
+        assert_eq!(handles[0].int_value(), 1);
+        assert_eq!(handles[1].int_value(), 4);
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[1].keys[0].get_int64(), 4);
     }
 }
