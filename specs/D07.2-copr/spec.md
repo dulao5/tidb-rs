@@ -110,12 +110,12 @@ Go `make(chan *copResponse, 2 或 18)`；移植用容量相同的 `tokio::sync::
 6. **错误转换**：D07.1 的 `derr.ToTiDBErr` 还没有，client-rust 的错误转成带原消息的普通错误。
 7. **锁集合**：client-rust 的锁提示从空开始，不预先放入 `start_ts`（Go `resolvedLocks.Put(req.StartTs)`，只对 pipelined DML 写入的锁有意义，属于写路径）。
 8. **未移植的 `kv.Request` 字段**（D07.0 spec §4 第 3 条）：`CoprRequestRateLimit`（`GetRequestRateLimit` 返回 None）、`ResourceGroupTagger`（N9，D07.0 T8）、`RunawayChecker`（N10）。`ResourceControlContext` 只填组名（N10 未定）。
-9. **coprocessor cache**（D07.4，例外 A3）：`buildCacheKey` 不生成 key；TiKV 报 cache hit 时按 Go 返回 "Internal error: received illegal TiKV response"。
+9. **coprocessor cache**（D07.4，例外 A3）：2026-12-06 起由 D07.4 接上（`buildCacheKey`、`handleCopCache` 完整实现，见 [D07.4 spec](../D07.4-copr-cache/spec.md)）；此前 `buildCacheKey` 不生成 key。
 10. **`trxevents` 回调**未移植：`handleLockErr` 照 Go 无回调时的分支打 debug 日志。
 11. **`rpcCancel.CancelAll()`**：client-rust 没有逐 RPC 的取消器；`Close` 后 worker 在下一次发送或检查 `finishCh` 时退出，进行中的 RPC 跑完。
 12. **`regionErr.String()`**（gogo 文本格式）在退避错误消息中写成 prost 的 `Debug` 格式。
 13. **`copResponse.MemSize`**：不缓存到 `respSize`，每次重算（值相同）；`pbResp.Size()` 是 prost 的 `encoded_len`。
-14. **`OnSendFailForBatchRegions`、`GetMPPClient`**（DEF.MPP），**`kvStore.GetTiKVClient` 与 `tikvClient.*`**（client-go `tikv.Client` 的透传，读路径上没有调用方，ADR 0008），**`metrics.go`**（coprocessor cache 的指标，A3）：不移植。
+14. **`OnSendFailForBatchRegions`、`GetMPPClient`**（DEF.MPP），**`kvStore.GetTiKVClient` 与 `tikvClient.*`**（client-go `tikv.Client` 的透传，读路径上没有调用方，ADR 0008），**`metrics.go`**（coprocessor cache 的指标，A3）：不移植（2026-12-06 随 D07.4 在 `tidb-metrics` 中定义 `tidb_distsql_copr_cache`）。
 15. **client-rust#22 的 `CopSender` 与 client-go `SendReqCtx` 的两处差异**：
     - (a) MaxTimestampNotSynced、ReadIndexNotReady、DataIsNotReady 等 region 错误：client-go 在调用内部按各自的退避（`BoMaxTsNotSynced`、`BoRegionScheduling`、stale read 的 DataIsNotReady 处理）重试；`CopSender` 把它们交回调用方，copr 按 `BoRegionMiss` 退避后重新拆分任务（多一次 region 定位，结果相同）。
     - (b) 设了读超时（`tikv_client_read_timeout`）时，第一次尝试的 gRPC DeadlineExceeded：client-go 不退避、立即重试（`onReadReqConfigurableTimeout`）；`CopSender` 按 `TikvRpc` 退避后重试（只对 TiKV 返回的 ServerIsBusy "deadline is exceeded" 立即重试）。

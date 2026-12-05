@@ -82,6 +82,20 @@ Go `handleCopPagingResult` 在 `handleCopResponse` 返回之后读 `resp.pbResp.
 - converge：`--block D07.4` 8/8。
 - 性能（A3 §5.2）：TPC-H SF1 Q3 热身后，cache 开时墙钟与 TiDB CPU ≤ 1.0 × Go（两边都开）；两边都关时不退化；8 条验收查询不退化；结果与 EXPLAIN 相同。测量结果写进 PR。
 
+### 5.1 实现记录（2026-12-06）
+
+- 测试：`coprocessor_cache.rs` 9 个单测；`copr_iter.rs` 新增 8 个（7 个 mock store 端到端、1 个 `MemSize` 对照）；govec `coprcache` 426 条（arm64）全部一致；converge `--block D07.4` 8/8；桩棘轮不变（451）。
+- 测量（maya-vsj12 playground：1 PD、1 TiKV，TPC-H SF1；Go v8.5.8 默认配置 = cache 开；tidb-rs `TIDB_RS_NEW_STACK=strict`；cache 关用 `[tikv-client.copr-cache] capacity-mb = 0`）。Q3，交替顺序 4 块（每块 2 次热身 + 9 次计时，取中位数），另用 8 块的 ABBA 墙钟复核：
+
+| Q3 | Go 墙钟 | rs 墙钟 | 墙钟比 | TiDB CPU 比 | TiKV CPU 比 | 命中率 Go / rs（全部 cop 响应） |
+|---|--:|--:|--:|--:|--:|--:|
+| 两边 cache 开 | 0.251 s | 0.254 s | 1.011（ABBA 8 块 1.011） | 0.895 | 0.988 | 0.28 / 0.25 |
+| 两边 cache 关 | 0.528 s | 0.526 s | 0.995（ABBA 8 块 0.994） | 0.835 | 0.995 | 0 / 0 |
+
+  结果行、列名、EXPLAIN（brief）与 Go 相同。cache 开时墙钟比 1.011，**没有达到 ≤ 1.0 的门槛**（TiDB CPU 达到）。命中率差别来自 D07.2 §6.3 第 2 条（client-rust 没有 region bucket）：Go 按 bucket 把 `orders` 扫描切成更多任务（每次 33 个响应、21 个命中），tidb-rs 按 region 切（23 个响应、19 个命中）；单表 `customer` 扫描两边的命中数相同。剩余的 1% 是否来自任务切分的不同，还没有定位。
+
+- 8 条验收查询（每条 2 块）：cache 关时墙钟比 0.965–1.012，TiDB CPU 比 0.60–0.93，相对本块之前无退化；cache 开时 Q5 0.957、Q9 0.828、Q14 1.013、Q19 1.003、Q10 1.019、Q8 1.036、Q12 1.057、Q7 1.072（Q12 的 TiKV CPU 比 1.39：命中率相同，未命中的页更大，推测同样来自任务切分与 paging 序号 > 50 不缓存的组合）。
+
 ## 6. 决定
 
 ### 需要负责人决定
