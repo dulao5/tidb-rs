@@ -2553,7 +2553,9 @@ fn prepared_batch_point_get_after_duplicate_handles_still_hits_the_cache() {
             .map(|id| vec![id.to_string(), (id * 10).to_string()])
             .collect()
     };
-    let cases: [(&str, Vec<(Vec<i64>, Vec<Vec<String>>)>); 2] = [
+    // One EXECUTE: its parameters and the rows it must return.
+    type Execution = (Vec<i64>, Vec<Vec<String>>);
+    let cases: [(&str, Vec<Execution>); 2] = [
         (
             "SELECT id, c FROM sbtest1 WHERE id IN (?, ?, ?, ?, ?)",
             vec![
