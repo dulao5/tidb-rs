@@ -85,6 +85,8 @@ impl Executor for BatchSource {
             && *at == self.ptr + 1
         {
             gate.pass();
+            // One suspension: an aborted caller is dropped here, with the source inside it.
+            tokio::task::yield_now().await;
         }
         req.reset();
         if self.err_at == Some(self.ptr) {
@@ -1043,9 +1045,8 @@ async fn shell_drop_at_every_await_zeroes_memory_and_preserves_killer() {
 
 /// A cancelled statement while the build side fetcher is in the middle of a poll on another
 /// thread (it is inside the build child's `Next`, which `abort()` cannot stop): the trackers
-/// stay attached until that task's future is dropped. The build child, which goes with that
-/// task, still sees the tracker attached: the task's share goes after its future (or after
-/// the value it hands back).
+/// stay attached until that task's future is dropped. The build child, dropped with that
+/// task's future, still sees the tracker attached: the task's share goes after its future.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shell_dropped_while_a_task_is_inside_a_poll_detaches_after_it() {
     let sctx = session_with_disk_tracker();
@@ -1091,6 +1092,17 @@ async fn shell_dropped_while_a_task_is_inside_a_poll_detaches_after_it() {
         is_attached(&stmt_mem, &mem),
         "detached while the build side fetcher is inside a poll"
     );
+    // Let the runtime drop the other aborted tasks (idle at an `.await`) first, so that the
+    // build side fetcher most likely holds the last share: this only sharpens the check of
+    // its drop order below; every assertion holds whatever the order.
+    let probe_flags = if build_child == 0 { &right } else { &left };
+    for _ in 0..1000 {
+        if probe_flags.dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     gate.open();
     wait_last_owner_gone(gone).await;
     assert!(left.dropped.load(Ordering::SeqCst));

@@ -107,6 +107,8 @@ impl Executor for MockDataSource {
             && *at == n + 1
         {
             gate.pass();
+            // One suspension: an aborted caller is dropped here, with the source inside it.
+            tokio::task::yield_now().await;
         }
         if self.fail_after.is_some_and(|f| n >= f) {
             return Err(Error::plain("mock child failed"));
