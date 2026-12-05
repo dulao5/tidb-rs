@@ -45,6 +45,7 @@ use super::index_lookup_hash_join_core::{
 };
 use super::index_lookup_join::{
     IndexLookUpJoin, InnerWorker, OuterWorker, ReleaseWorkerMemory, context_canceled,
+    yield_between_phases,
 };
 use super::index_lookup_join_core::{IndexLookUpJoinRuntimeStats, LookUpJoinTask};
 use super::joiner::{Joiner, joiner_type};
@@ -972,8 +973,11 @@ impl IndexHashJoinInnerWorker {
         ret
     }
 
-    /// The body of `handleTask` under its deferred functions.
-    // glue: the body of indexHashJoinInnerWorker.handleTask under its defers (M-DEFER)
+    /// The body of `handleTask` under its deferred functions. A yield point
+    /// ([`yield_between_phases`]) comes before each synchronous phase: the hash table, the
+    /// lookup contents, the inner reader (the first await of `fetchInnerResults`) and the
+    /// join.
+    // glue: the body of indexHashJoinInnerWorker.handleTask under its defers (M-DEFER); the yield points between its phases (N3 §3.1 item 5)
     async fn handle_task_body(
         &mut self,
         ctx: &ExecCtx,
@@ -1001,6 +1005,9 @@ impl IndexHashJoinInnerWorker {
             ..
         } = &mut **lookup;
 
+        // The previous task's join and this task's hash table in separate polls: a task
+        // waiting on the inner channel is received without a suspension.
+        yield_between_phases().await;
         // TODO(XuHuaiyu): we may always use the smaller side to build the hashtable.
         let core = &mut self.core;
         let build = tidb_base::panic_guard::catch_unwind_capture(AssertUnwindSafe(|| {
@@ -1015,6 +1022,7 @@ impl IndexHashJoinInnerWorker {
         Self::handle_hash_join_inner_worker_panic(result_ch, build_hash_table_err.as_ref()).await;
 
         let outer_result: &tidb_chunk::list::List = outer_result;
+        yield_between_phases().await;
         let lookup_contents = self.inner.core.construct_lookup_content(
             outer_result,
             outer_match.as_deref(),
@@ -1026,6 +1034,7 @@ impl IndexHashJoinInnerWorker {
             Err(e) => (Vec::new(), Some(e)),
         };
         if err.is_none() {
+            yield_between_phases().await;
             err = self
                 .inner
                 .fetch_inner_results(
@@ -1049,6 +1058,7 @@ impl IndexHashJoinInnerWorker {
             return Err(err);
         }
 
+        yield_between_phases().await;
         if !keep_outer_order {
             loop {
                 let ret = {

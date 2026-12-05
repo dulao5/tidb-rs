@@ -8,8 +8,12 @@
 //! middle, and KILL.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -25,6 +29,7 @@ use tidb_memory::tracker::{Tracker, new_tracker};
 use tidb_parser::types::{FieldType, UnspecifiedLength};
 use tidb_planner::core::index_join_path::ColWithCmpFuncManager;
 use tidb_planner::logicalop::logical_join::JoinType;
+use tidb_runtime::{Runtime, RuntimeConfig, SliceConfig};
 use tidb_sessionctx::ranger::Range;
 use tidb_types::collate::get_collator;
 use tidb_types::datum::{Datum, new_int_datum};
@@ -51,6 +56,7 @@ use crate::glue::SessionContext;
 use crate::internal::exec::executor::{
     self as exec, BaseExecutorV2, Executor, new_base_executor, new_base_executor_v2,
 };
+use crate::sortexec::sort_util::new_finish_ch;
 
 type Rows = Vec<(Option<i64>, i64)>;
 
@@ -990,7 +996,14 @@ async fn errors_and_panics_reach_next() {
     let faults: Vec<(&str, Fault)> = vec![
         ("mock inner error", |c| c.inner_err_at = Some(1)),
         ("mock outer error", |c| c.outer_err_at = Some(1)),
-        ("mock inner panic", |c| c.inner_panic_at = Some(0)),
+        // One inner worker: Go's finishJoinWorkers (index_lookup_hash_join.go L202-L220)
+        // cancels the workers' context before it sends the panic, so a second inner worker
+        // can see the cancel in fetchInnerResults and send `context canceled` first. Go has
+        // the same race; with one worker the panic is the only error.
+        ("mock inner panic", |c| {
+            c.inner_panic_at = Some(0);
+            c.concurrency = 1;
+        }),
     ];
     for (msg, fault) in faults {
         let mut case = Case::new(JoinType::InnerJoin);
@@ -2354,4 +2367,242 @@ async fn reopen_after_close_keeps_the_tracker_attached() {
         exec::close(e.exec()).await.unwrap();
         assert!(is_attached(&stmt, &mem), "{what}: second run detached");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// The yield points between the phases of an inner task (#792, spec §4.2).
+// ---------------------------------------------------------------------------------------
+
+/// A runtime of one worker thread whose time slice is `quantum`: with `Duration::ZERO` every
+/// checkpoint yields, with a long one none does.
+fn runtime_with_quantum(quantum: Duration) -> Runtime {
+    Runtime::new(RuntimeConfig {
+        worker_threads: 1,
+        slice: SliceConfig {
+            quantum,
+            ..SliceConfig::default()
+        },
+        ..RuntimeConfig::default()
+    })
+    .unwrap()
+}
+
+/// Counts the polls of a future (in `polls`).
+struct CountPolls<F> {
+    fut: Pin<Box<F>>,
+    polls: Arc<AtomicUsize>,
+}
+
+impl<F: Future> Future for CountPolls<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        self.fut.as_mut().poll(cx)
+    }
+}
+
+/// The polls of an inner task (counted from 1) at which something happened.
+#[derive(Default)]
+struct PhasePolls {
+    /// The poll that is running (the counter of [`CountPolls`]).
+    now: Arc<AtomicUsize>,
+    /// The poll in which the inner reader was built.
+    built: AtomicUsize,
+    /// The poll in which the inner reader was closed (the last step of reading it).
+    closed: Arc<AtomicUsize>,
+}
+
+/// The mock inner side, recording in which poll of the inner task it builds the reader and
+/// the reader is closed.
+struct PollProbe {
+    inner: Arc<MockInner>,
+    polls: Arc<PhasePolls>,
+}
+
+impl IndexJoinExecutorBuilder for PollProbe {
+    fn build_executor_for_index_join<'a>(
+        &'a self,
+        ctx: &'a ExecCtx,
+        lookup_contents: &'a [IndexJoinLookUpContent<'a>],
+        index_ranges: &'a mut [Range],
+        key_off2_idx_off: &'a [isize],
+        cwc: Option<&'a mut ColWithCmpFuncManager>,
+        st: &'a EvalState,
+        can_reorder_handles: bool,
+        mem_tracker: Option<&'a Arc<Tracker>>,
+        interrupt_signal: &'a Arc<AtomicBool>,
+    ) -> BoxFuture<'a, Result<Box<dyn Executor>, Error>> {
+        Box::pin(async move {
+            let polls = &self.polls;
+            polls
+                .built
+                .store(polls.now.load(Ordering::SeqCst), Ordering::SeqCst);
+            let e = self
+                .inner
+                .build_executor_for_index_join(
+                    ctx,
+                    lookup_contents,
+                    index_ranges,
+                    key_off2_idx_off,
+                    cwc,
+                    st,
+                    can_reorder_handles,
+                    mem_tracker,
+                    interrupt_signal,
+                )
+                .await?;
+            Ok(Box::new(CloseProbe {
+                inner: e,
+                now: Arc::clone(&polls.now),
+                closed: Arc::clone(&polls.closed),
+            }) as Box<dyn Executor>)
+        })
+    }
+}
+
+/// An inner reader that records in which poll it is closed.
+struct CloseProbe {
+    inner: Box<dyn Executor>,
+    now: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Executor for CloseProbe {
+    fn base(&self) -> &BaseExecutorV2 {
+        self.inner.base()
+    }
+    fn base_mut(&mut self) -> &mut BaseExecutorV2 {
+        self.inner.base_mut()
+    }
+    async fn open(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
+        self.inner.open(ctx).await
+    }
+    async fn next(&mut self, ctx: &ExecCtx, req: &mut Chunk) -> Result<(), Error> {
+        self.inner.next(ctx, req).await
+    }
+    async fn close(&mut self) -> Result<(), Error> {
+        self.closed
+            .store(self.now.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.inner.close().await
+    }
+}
+
+/// Handles one task of the lookup join (all the outer rows) with an inner worker in a task
+/// of a runtime with time slice `quantum`; returns the polls of `handleTask` at which the
+/// inner reader was built and closed, and the number of polls in all.
+fn inner_task_polls(quantum: Duration) -> (usize, usize, usize) {
+    let rt = runtime_with_quantum(quantum);
+    let sctx = session();
+    let ctx = exec_ctx(&sctx);
+    let case = Case::new(JoinType::InnerJoin);
+    let mut b = build_lookup_join(&sctx, &case);
+    let inner = Arc::clone(&b.inner);
+    let expected_inner_rows = case
+        .inner
+        .iter()
+        .filter(|(k, _)| k.is_some_and(|k| case.outer.iter().any(|(o, _)| *o == Some(k))))
+        .count();
+    rt.block_on(async move {
+        b.e.open(&ctx).await.unwrap();
+        let mut ow = b.e.new_outer_worker(1024).unwrap();
+        let mut task = ow.build_task(&ctx).await.unwrap().expect("outer rows");
+        let mut iw = b.e.new_inner_worker(&ctx).unwrap();
+        let polls = Arc::new(PhasePolls::default());
+        iw.reader_builder = Arc::new(PollProbe {
+            inner,
+            polls: Arc::clone(&polls),
+        });
+        let (_cancel_tx, cancel) = new_finish_ch();
+        CountPolls {
+            fut: Box::pin(iw.handle_task(&ctx, &cancel, &mut task)),
+            polls: Arc::clone(&polls.now),
+        }
+        .await
+        .unwrap();
+        assert_eq!(
+            task.inner_result.as_ref().map(|r| r.len()),
+            Some(expected_inner_rows),
+            "the inner rows of the task were read"
+        );
+        assert!(!task.lookup_map.is_empty(), "the lookup map was built");
+        drop(ow);
+        (
+            polls.built.load(Ordering::SeqCst),
+            polls.closed.load(Ordering::SeqCst),
+            polls.now.load(Ordering::SeqCst),
+        )
+    })
+}
+
+/// The inner worker of the lookup join yields before each synchronous phase of a task once
+/// its time slice is used up (#792): the lookup contents are built in the second poll (the
+/// first yields: the previous task's lookup map ran in it), the inner reader in the third,
+/// and the lookup map in a poll after the one that read the inner reader to its end and
+/// closed it. With a time slice that is never used up the whole task runs in one poll: the
+/// yield points cost nothing then.
+#[test]
+fn inner_worker_yields_before_each_phase_of_a_task() {
+    let (built, closed, total) = inner_task_polls(Duration::ZERO);
+    assert_eq!(
+        built, 3,
+        "a yield before the lookup contents and before the reader"
+    );
+    assert!(closed > built, "the reader was read after it was built");
+    assert_eq!(total, closed + 1, "a yield before the lookup map");
+
+    let (built, closed, total) = inner_task_polls(Duration::from_secs(3600));
+    assert_eq!(
+        (built, closed, total),
+        (1, 1, 1),
+        "no yield inside the time slice"
+    );
+}
+
+/// Both shells, every joiner, several tasks and inner workers, on an `ExecPool` whose every
+/// checkpoint yields (the outer and inner workers run in its instrumented tasks, so every
+/// yield point between the phases suspends): the results, the outer order and the memory are
+/// as without the yields.
+#[test]
+fn both_shells_are_correct_when_every_yield_point_suspends() {
+    let rt = runtime_with_quantum(Duration::ZERO);
+    let pool = rt.pool().clone();
+    let sctx = session_with(32, 32);
+    let mut ctx = exec_ctx(&sctx);
+    ctx.pool = Some(pool);
+    let mut runs = Vec::new();
+    for shell in SHELLS {
+        for jt in ALL_TYPES {
+            let mut case = many_tasks_case();
+            case.join_type = jt;
+            let expected = case.expected();
+            let in_order = !matches!(
+                shell,
+                Shell::Hash {
+                    keep_outer_order: false
+                }
+            );
+            runs.push((
+                format!("{shell:?} {jt:?}"),
+                build_shell(&sctx, &case, shell),
+                expected,
+                in_order,
+            ));
+        }
+    }
+    rt.block_on(async move {
+        for (what, b, expected, in_order) in runs {
+            let mut e = b.e;
+            exec::open(&ctx, e.exec()).await.unwrap();
+            let mem = e.mem_tracker();
+            let (rows, err) = run(&ctx, e.exec()).await;
+            assert!(err.is_none(), "{what}: {err:?}");
+            assert_result(&rows, &expected, in_order, &what);
+            exec::close(e.exec()).await.unwrap();
+            assert_eq!(e.pending_tasks(), 0, "{what}");
+            assert!(b.outer.closed.load(Ordering::SeqCst), "{what}");
+            assert_eq!(inner_worker_bytes(&mem), 0, "{what}");
+        }
+    });
 }
