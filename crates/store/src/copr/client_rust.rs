@@ -164,9 +164,9 @@ impl TiKVRegionCache for ClientRustStore {
         _need_leader: bool,
         _need_buckets: bool,
     ) -> Result<Vec<KeyLocation>, Error> {
-        let ranges: Vec<(Vec<u8>, Vec<u8>)> = key_ranges
+        let ranges: Vec<(&[u8], &[u8])> = key_ranges
             .iter()
-            .map(|r| (r.start_key.0.clone(), r.end_key.0.clone()))
+            .map(|r| (r.start_key.0.as_slice(), r.end_key.0.as_slice()))
             .collect();
         let kill_cancel = bo.kill_cancel.clone();
         let fut = self.cache_sender.locate_key_ranges(&mut bo.bo, &ranges);
