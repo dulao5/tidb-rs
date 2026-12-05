@@ -581,6 +581,16 @@ fn kind_and_ast_precheck() {
         "SELECT c FROM t STRAIGHT_JOIN u ON t.id = u.id",
         "SELECT c FROM t JOIN (u JOIN v ON u.id = v.id) ON t.id = u.id",
         "SELECT c FROM t CROSS JOIN u CROSS JOIN v WHERE t.id = u.id",
+        // VSJ-12: derived tables route to the new stack, alone, nested, inside a join and with
+        // their own clauses; their SELECT is checked like the statement.
+        "SELECT c FROM (SELECT c FROM t) x",
+        "SELECT DISTINCT c FROM (SELECT c FROM t) x",
+        "SELECT x.c FROM (SELECT c AS c FROM t WHERE id > 1) AS x",
+        "SELECT c FROM t JOIN (SELECT id FROM u) x ON t.id = x.id",
+        "SELECT c FROM (SELECT id FROM u) x JOIN t ON t.id = x.id",
+        "SELECT c FROM (SELECT c FROM (SELECT c FROM t) y) x",
+        "SELECT k, n FROM (SELECT k, COUNT(*) AS n FROM t GROUP BY k HAVING n > 1 ORDER BY k LIMIT 3) x",
+        "SELECT c FROM t LEFT JOIN (u JOIN (SELECT id FROM v) w ON u.id = w.id) ON t.id = u.id",
     ] {
         assert_eq!(route(ok), Route::New, "{ok}");
     }
@@ -592,16 +602,8 @@ fn kind_and_ast_precheck() {
             "SELECT DISTINCT c FROM t UNION SELECT c FROM t",
             Reason::Kind,
         ),
-        // Derived tables stay with the PoC (VSJ-12), also inside a join; so do subqueries,
-        // unported functions and AS OF in a join's ON condition or table.
-        (
-            "SELECT c FROM t JOIN (SELECT id FROM u) x ON t.id = x.id",
-            Reason::Ast("derived table"),
-        ),
-        (
-            "SELECT c FROM (SELECT id FROM u) x JOIN t ON t.id = x.id",
-            Reason::Ast("derived table"),
-        ),
+        // Subqueries, unported functions and AS OF in a join's ON condition or table stay with
+        // the PoC.
         (
             "SELECT c FROM t JOIN u ON t.id IN (SELECT id FROM v)",
             Reason::Ast("subquery"),
@@ -622,13 +624,64 @@ fn kind_and_ast_precheck() {
             "SELECT c FROM t JOIN u ON t.id = ?",
             Reason::Ast("parameter marker"),
         ),
+        // A derived table's SELECT goes through the same checks as the statement (VSJ-12): what
+        // the new stack cannot run inside it stays with the PoC, at any depth.
         (
-            "SELECT c FROM (SELECT c FROM t) x",
-            Reason::Ast("derived table"),
+            "SELECT c FROM (SELECT c FROM t UNION SELECT c FROM u) x",
+            Reason::Ast("set operation"),
         ),
         (
-            "SELECT DISTINCT c FROM (SELECT c FROM t) x",
-            Reason::Ast("derived table"),
+            "SELECT c FROM t JOIN (SELECT c FROM t UNION ALL SELECT c FROM u) x ON t.c = x.c",
+            Reason::Ast("set operation"),
+        ),
+        (
+            "SELECT c FROM (WITH w AS (SELECT c FROM t) SELECT c FROM w) x",
+            Reason::Ast("CTE"),
+        ),
+        (
+            "SELECT c FROM (SELECT c FROM t WHERE id IN (SELECT id FROM u)) x",
+            Reason::Ast("subquery"),
+        ),
+        (
+            "SELECT c FROM (SELECT (SELECT 1) AS c FROM t) x",
+            Reason::Ast("subquery"),
+        ),
+        (
+            "SELECT c FROM (SELECT c FROM (SELECT c FROM t WHERE EXISTS (SELECT 1 FROM u)) y) x",
+            Reason::Ast("subquery"),
+        ),
+        (
+            "SELECT c FROM (SELECT c FROM t FOR UPDATE) x",
+            Reason::Ast("locking clause"),
+        ),
+        (
+            "SELECT c FROM (SELECT c, ROW_NUMBER() OVER () AS r FROM t) x",
+            Reason::Ast("window"),
+        ),
+        (
+            "SELECT c FROM (SELECT no_such_function(c) AS c FROM t) x",
+            Reason::Ast("function not ported"),
+        ),
+        (
+            "SELECT c FROM (SELECT c FROM t AS OF TIMESTAMP NOW()) x",
+            Reason::Ast("AS OF"),
+        ),
+        (
+            "SELECT c FROM (SELECT c FROM t WHERE id = @x) x",
+            Reason::Ast("variable"),
+        ),
+        (
+            "SELECT c FROM (SELECT c FROM t WHERE id = ?) x",
+            Reason::Ast("parameter marker"),
+        ),
+        // A subquery in an expression of a statement with a derived table is still caught.
+        (
+            "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id = (SELECT MAX(id) FROM u)",
+            Reason::Ast("subquery"),
+        ),
+        (
+            "SELECT c FROM (SELECT c, id FROM t) x WHERE x.id IN (SELECT id FROM u)",
+            Reason::Ast("subquery"),
         ),
         (
             "SELECT c FROM t WHERE id IN (SELECT id FROM u)",
@@ -1595,6 +1648,112 @@ fn phase0_session_falls_back_or_reports_1235() {
     let e = block_on(r.query(&mut p, POINT)).unwrap_err();
     assert_eq!((e.code, e.state), (1046, "3D000"), "{}", e.message);
     assert!(!p.log.iter().any(|l| l.starts_with("run")));
+}
+
+/// The prototype's answers to a derived table and to a join: it can lower neither
+/// (`crates/sql` ir).
+const POC_DERIVED: &str =
+    "This version of TiDB doesn't yet support 'derived tables (subqueries in FROM)'";
+const POC_JOIN: &str = "This version of TiDB doesn't yet support 'joins'";
+
+/// Derived tables pass the precheck and go to the real new session (VSJ-12). Where the new
+/// stack stops (here every table read: the router's session has no store client, D09.13)
+/// it stops before anything ran, so fallback mode hands the statement to the prototype with
+/// the new session as if the statement never ran there (the prototype has no derived
+/// tables: it answers its own 1235), and strict mode answers the new stack's 1235. A derived
+/// table without a table read runs on the new stack. Shapes the precheck rejects (a derived
+/// set operation, a scalar subquery in WHERE) go to the prototype in both modes without
+/// starting on the new session.
+#[test]
+fn derived_tables_reach_the_new_stack_and_fall_back_before_side_effects() {
+    // (statement, the prototype's answer)
+    let derived = [
+        (
+            "SELECT x.c FROM (SELECT id, c FROM sbtest1 WHERE id > 7) x",
+            POC_DERIVED,
+        ),
+        (
+            "SELECT x.c FROM (SELECT c FROM (SELECT id, c FROM sbtest1) y WHERE y.id < 3) x",
+            POC_DERIVED,
+        ),
+        (
+            "SELECT s.c FROM sbtest1 s JOIN (SELECT id FROM sbtest1 ORDER BY id LIMIT 2) x ON s.id = x.id",
+            POC_JOIN,
+        ),
+        (
+            "SELECT x.n FROM (SELECT COUNT(*) AS n FROM sbtest1 GROUP BY c) x",
+            POC_DERIVED,
+        ),
+    ];
+    for (sql, poc_answer) in derived {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(NewStackMode::Fallback, &p);
+        let res = block_on(r.query(&mut p, sql));
+        let e = res.clone().unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (1235, poc_answer), "{sql}");
+        assert!(
+            p.log.iter().any(|l| l == "start Select"),
+            "{sql}: {:?}",
+            p.log
+        );
+        assert_eq!(r.last_stmt().engine, Engine::Poc, "{sql}");
+        assert_eq!(r.new.session().executed_stmts(), 0, "{sql}");
+        assert!(r.new.session().is_idle(), "{sql}");
+        // Only the prototype's previous-statement state was written.
+        let mut expected = real(NewStackMode::Fallback, &p);
+        LastStmtInfo::from_poc(&LastStmtInfo::default(), &res)
+            .apply_to(expected.new.session_mut().vars_mut());
+        assert_eq!(snap(&r), snap(&expected), "{sql}");
+
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(NewStackMode::Strict, &p);
+        let e = block_on(r.query(&mut p, sql)).unwrap_err();
+        assert_eq!(e.code, 1235, "{sql}: {e:?}");
+        assert!(
+            e.message.contains("blocked-by:D09.13"),
+            "{sql}: {}",
+            e.message
+        );
+        assert!(!p.log.iter().any(|l| l.starts_with("run")), "{sql}");
+        assert_eq!(r.new.session().executed_stmts(), 0, "{sql}");
+        assert!(r.new.session().is_idle(), "{sql}");
+    }
+
+    // No table read: the derived table runs on the new stack in both modes.
+    for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+        let mut p = poc();
+        p.values.current_db = Some("test".into());
+        let mut r = real(mode, &p);
+        let sql = "SELECT x.a FROM (SELECT 1 AS a) x";
+        let (cols, rows) = decode_encoded_rows(block_on(r.query(&mut p, sql)).unwrap());
+        assert_eq!((cols[0].name.as_str(), cols[0].table.as_str()), ("a", "x"));
+        assert_eq!(rows, vec![vec![Some("1".to_owned())]], "{mode:?}");
+        assert_eq!(r.last_stmt().engine, Engine::New, "{mode:?}");
+        assert!(!p.log.iter().any(|l| l.starts_with("run")), "{mode:?}");
+    }
+
+    // Rejected by the precheck: the prototype's answer, also in strict mode; the new session
+    // never starts the statement.
+    for sql in [
+        "SELECT x.c FROM (SELECT c FROM sbtest1 UNION SELECT c FROM sbtest1) x",
+        "SELECT x.c FROM (SELECT id, c FROM sbtest1) x WHERE x.id = (SELECT MAX(id) FROM sbtest1)",
+    ] {
+        for mode in [NewStackMode::Fallback, NewStackMode::Strict] {
+            let mut p = poc();
+            p.values.current_db = Some("test".into());
+            let mut r = real(mode, &p);
+            let e = block_on(r.query(&mut p, sql)).unwrap_err();
+            assert_eq!(
+                (e.code, e.message.as_str()),
+                (1235, POC_DERIVED),
+                "{mode:?} {sql}"
+            );
+            assert_eq!(r.last_stmt().engine, Engine::Poc, "{mode:?} {sql}");
+            assert_eq!(r.new.session().executed_stmts(), 0, "{mode:?} {sql}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4638,12 +4797,15 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(r.new.session().vars().state.txn_ctx.start_ts, txn_start_ts);
 
         // 6. NEVER silently fall back to PoC inside an active new-stack txn (Fallback & Strict):
-        //    - Unsupported COM_QUERY (derived table) -> 1235, PoC never runs, txn stays intact!
-        //    - Unsupported COM_STMT_PREPARE (derived table) -> 1235, PoC never prepares, txn stays intact!
+        //    - Unsupported COM_QUERY (derived set operation) -> 1235, PoC never runs, txn stays intact!
+        //    - Unsupported COM_STMT_PREPARE (derived set operation) -> 1235, PoC never prepares, txn stays intact!
         //    - COM_STMT_EXECUTE of Owner::Poc stmt 14 -> 1235, PoC never executes, txn stays intact!
         p.log.clear();
         let e_q = rt
-            .block_on(r.query(&mut p, "SELECT a.id FROM (SELECT id FROM sbtest1) a"))
+            .block_on(r.query(
+                &mut p,
+                "SELECT a.id FROM (SELECT id FROM sbtest1 UNION SELECT id FROM sbtest1) a",
+            ))
             .unwrap_err();
         assert_eq!(e_q.code, 1235, "mode={mode:?}: {e_q:?}");
         assert!(
@@ -4656,7 +4818,11 @@ fn vs2_09_router_explicit_ro_txn_prepared_guards_and_no_fallback_in_txn() {
         assert_eq!(tracker.active_count(), 1);
 
         let e_p = rt
-            .block_on(r.prepare(&mut p, 16, "SELECT a.id FROM (SELECT id FROM sbtest1) a"))
+            .block_on(r.prepare(
+                &mut p,
+                16,
+                "SELECT a.id FROM (SELECT id FROM sbtest1 UNION SELECT id FROM sbtest1) a",
+            ))
             .unwrap_err();
         assert_eq!(e_p.code, 1235, "mode={mode:?}: {e_p:?}");
         assert!(r.owner(16).is_none());

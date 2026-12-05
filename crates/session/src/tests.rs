@@ -816,6 +816,33 @@ fn every_fallback_point_restores_the_session() {
                 "D12.7"
             },
         ),
+        (
+            "after Compile (derived table: set operation boundary stub)",
+            |s| {
+                // A derived table is built on the new stack (buildResultSetNode); a derived set
+                // operation stops at buildSetOpr (D09.5) while the plan is built, before any
+                // executor opens. The router's precheck keeps this shape on the prototype; the
+                // stop is the new stack's own guard.
+                let sql = "SELECT x.c FROM (SELECT c FROM sbtest1 UNION SELECT c FROM sbtest1) x";
+                let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
+                assert_eq!(blocked(&e), Some("D09.5"), "{e:?}");
+                "D09.5"
+            },
+        ),
+        (
+            "after Compile (derived table joined by a hash join v2 executor boundary stub)",
+            |s| {
+                // A derived table joined to a base table without an equal condition plans as
+                // a hash join; with `tidb_hash_join_version = optimized` (set below) the
+                // executor builder stops at the second hash join implementation (D12.6) before
+                // any executor opens, so the router can still fall back.
+                let sql =
+                    "SELECT x.c FROM (SELECT id, c FROM sbtest1 WHERE id > 1) x JOIN sbtest1 s2";
+                let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
+                assert_eq!(blocked(&e), Some("D12.6"), "{e:?}");
+                "D12.6"
+            },
+        ),
         ("after the warm-up (TSO pending)", |s| {
             let _ = compile(s, "SELECT a FROM t", 1);
             assert!(s.core.sctx.lazy_txn().pending());
@@ -6012,6 +6039,7 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
     }
 }
 
+mod derived_table_results;
 mod join_results;
 mod sbtest_results;
 

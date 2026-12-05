@@ -279,7 +279,7 @@ fn int_or_null(v: Option<i64>) -> Datum {
 }
 
 /// Puts the rows of the three tables (and the `idx_a` entries of `t2`) into a fresh mock store.
-fn join_tables_store() -> Arc<MockStore> {
+pub(super) fn join_tables_store() -> Arc<MockStore> {
     let store = MockStore::new(10);
     for id in 1..=10 {
         put_row(&store, SBTEST1_ID, id, 2, &format!("c{id:02}"));
@@ -356,7 +356,7 @@ fn join_tables_store() -> Arc<MockStore> {
 }
 
 /// A session over [`join_tables_store`] with [`join_tables_info_schema`].
-fn join_tables_session(store: &Arc<MockStore>) -> Session {
+pub(super) fn join_tables_session(store: &Arc<MockStore>) -> Session {
     tidb_sessionctx::variable::tidb_vars::EnableMDL.store(true, SeqCst);
     let mut s = session(store);
     s.set_domain_info_schema(join_tables_info_schema());
@@ -365,7 +365,7 @@ fn join_tables_session(store: &Arc<MockStore>) -> Session {
 }
 
 /// The executors of a join run workers on the runtime.
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -570,7 +570,7 @@ fn joins_return_go_rows_and_columns() {
 }
 
 /// The EXPLAIN columns: `id`, `estRows`, `task`, `access object`, `operator info`.
-fn explain_rows(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
+pub(super) fn explain_rows(s: &mut Session, sql: &str) -> Vec<Vec<String>> {
     let (cols, rows) = run_text(s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
     let names: Vec<_> = cols.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
