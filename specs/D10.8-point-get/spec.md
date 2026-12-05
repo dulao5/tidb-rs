@@ -172,7 +172,7 @@ converge（`--part specs/VS-Join/functions.tsv --item VSJ-06`）：D10.8 24/24�
 | `newBatchPointGetPlan` | 分区表要看分区表达式（`partitionTable.PartitionExpr`） | `blocked-by:D06.4`（分区表对象是 D06.4 第 2 部分） |
 | `PrunePartitionsAndValues` / `getPartitionIdxs` | 分区表按值映射到分区（`GetPartitionIdxByRow`） | `blocked-by:D06.4`；全局索引读表 ID，不裁剪，已移植 |
 | `GetAvgRowSize`（`plan_cost_ver1.go`） | `tidb_replica_read=closest-adaptive` 的行大小 | `blocked-by:D10.5`；执行器按点查的做法改读 leader（D12.1 spec §16.3） |
-| `ExplainInfo` / `OperatorInfo` | EXPLAIN 文本 | `blocked-by:D10.9`（VSJ-07） |
+| `ExplainInfo` / `OperatorInfo` | EXPLAIN 文本 | VSJ-07 已移植（D10.3 spec §12） |
 
 ### 9.5 与 Go 的差异
 

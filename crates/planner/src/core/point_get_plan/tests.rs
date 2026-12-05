@@ -390,6 +390,41 @@ fn batch_trivial_methods() {
     );
 }
 
+/// The operator info of a batch point get, Go's text: the handles (unless read through an
+/// index), keep order, desc, and `lock` for `SELECT ... FOR UPDATE` in a transaction (Go
+/// v8.5.8 explains `SELECT id FROM k WHERE id IN (3, 1, 9, 3) FOR UPDATE` in a pessimistic
+/// transaction as `handle:[3 1 9], keep order:false, desc:false, lock`).
+#[test]
+fn batch_operator_info() {
+    let t = table();
+    let mut p = batch_of(t.clone());
+    p.handles = [3, 1, 9]
+        .into_iter()
+        .map(|h| Handle::Int(IntHandle(h)))
+        .collect();
+    assert_eq!(
+        p.operator_info(false),
+        "handle:[3 1 9], keep order:false, desc:false"
+    );
+    assert_eq!(
+        p.operator_info(true),
+        "handle:?, keep order:false, desc:false"
+    );
+    p.lock = true;
+    assert_eq!(
+        p.operator_info(false),
+        "handle:[3 1 9], keep order:false, desc:false, lock"
+    );
+    assert_eq!(
+        p.operator_info(true),
+        "handle:?, keep order:false, desc:false, lock"
+    );
+    p.keep_order = true;
+    p.desc = true;
+    p.index_info = Some(Arc::clone(&t.indices.as_ref().unwrap()[0]));
+    assert_eq!(p.operator_info(false), "keep order:true, desc:true, lock");
+}
+
 #[test]
 fn batch_prune_deduplicates_handles() {
     let mut p = batch_of(table());

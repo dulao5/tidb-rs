@@ -39,14 +39,16 @@ use tidb_planner::core::explain::table_reader_operator_info;
 use tidb_planner::core::flat_plan::flatten_physical_plan;
 use tidb_planner::core::physical_plans::PhysicalTableReader;
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
+use tidb_planner::core::planbuilder::new_plan_builder;
 use tidb_planner::core::preprocess::{
     InfoSchemaHandle, PreprocessorReturn, preprocess, with_preprocessor_return,
 };
 use tidb_planner::core::resolve::new_node_w;
+use tidb_planner::hint::hint_query_block::new_qb_hint_handler;
 use tidb_planner::logicalop::LogicalAggregation;
 use tidb_planner::optimize::{OptimizedPlan, optimize_stmt};
 use tidb_planner::util::ByItems;
-use tidb_planner::{LogicalPlan, PhysicalKind, PlanCtx};
+use tidb_planner::{LogicalKind, LogicalPlan, PhysicalKind, PlanCtx};
 use tidb_sessionctx::exprstatic as es;
 use tidb_sessionctx::variable::session::{GlobalVarAccessor, SessionVars};
 use tidb_sessionctx::variable::tidb_vars::IgnoreInlistPlanDigest;
@@ -461,6 +463,12 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
     if let Some(r) = opts["redact"].as_str() {
         vars.enable_redact_log = r.to_owned();
     }
+    // The join variables of the record (Go's opts.Join): the inner multi pattern and the
+    // index merge join.
+    if let Some(join) = opts.get("join") {
+        vars.enable_inl_join_inner_multi_pattern = join["inl_multi"].as_bool() == Some(true);
+        vars.enable_index_merge_join = join["index_merge_join"].as_bool() == Some(true);
+    }
     let prev_ignore = opts["ignore_inlist"]
         .as_bool()
         .map(|b| IgnoreInlistPlanDigest.swap(b, Ordering::SeqCst));
@@ -604,6 +612,66 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
     Value::Object(out_map)
 }
 
+/// The `ljoin` record: the logical plan of the SELECT as the Go generator's `fbBuild` builds
+/// it (only-full-group-by mode), then `LogicalJoin.ExplainInfo` of every join in pre-order.
+fn run_ljoin(tables: &Arc<Tables>, args: &[Value]) -> Value {
+    collate::set_new_collation_enabled_for_test(true);
+    let sql = args[1].as_str().unwrap();
+    let out = parse(sql, &ParseOptions::default()).expect("ljoin SQL parses");
+    let mut stmt = out.stmts.into_iter().next().expect("one stmt");
+    let mode = tidb_base::mysql::ModeOnlyFullGroupBy.0;
+    let mut vars = SessionVars::new(Box::new(Acc));
+    vars.enable_paging = true;
+    vars.enable_chunk_rpc = true;
+    vars.current_db = "test".to_owned();
+    vars.sql_mode = mode;
+    let is = InfoSchemaHandle(Arc::clone(tables) as Arc<dyn InfoSchemaLookup>);
+    let resolve_ctx = {
+        let mut node = new_node_w(&mut stmt);
+        let (_, res) = preprocess(
+            &mut vars,
+            &mut node,
+            vec![with_preprocessor_return(PreprocessorReturn {
+                info_schema: Some(is.clone()),
+                ..Default::default()
+            })],
+        );
+        if let Err(e) = res {
+            return err_out(&e);
+        }
+        node.get_resolve_context()
+    };
+    let mut hint_processor = new_qb_hint_handler();
+    if let Err(e) = hint_processor.accept(&stmt, Some(vars.stmt_ctx())) {
+        return err_out(&e);
+    }
+    vars.state.plan_id.0.store(0, Ordering::SeqCst);
+    vars.state.plan_column_id.0.store(0, Ordering::SeqCst);
+    let mut builder = new_plan_builder(&[]);
+    builder.init(&mut vars, Some(is), Some(Arc::new(hint_processor)));
+    builder.raw_sql = sql.as_bytes();
+    builder.resolve_ctx = Some(resolve_ctx);
+    let wh = Arc::new(new_static_warn_handler(0));
+    let mut ctx = PlanCtx::new(&mut vars, new_expr_ctx(mode, "OFF", &wh));
+    ctx.has_dirty_content = Some(Arc::new(|_| false));
+    ctx.client = Some(Arc::new(MockClient));
+    let root = match builder.build(&mut ctx, &stmt) {
+        Ok(p) => p,
+        Err(e) => return err_out(&e),
+    };
+    let mut joins = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let node = ctx.arena.get(id);
+        if node.kind() == LogicalKind::Join {
+            joins.push(gs_str(&node.explain_info(&ctx).unwrap()));
+        }
+        // Pre-order: push the children in reverse.
+        stack.extend(node.children().iter().rev().copied());
+    }
+    json!({ "joins": joins })
+}
+
 fn first_diff(a: &Value, b: &Value, path: String) -> Option<String> {
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => {
@@ -674,6 +742,7 @@ fn govec_explain() {
             "expr" => run_expr(args),
             "agg" => run_agg(args),
             "plan" => run_plan(tables.as_ref().expect("tables first"), args),
+            "ljoin" => run_ljoin(tables.as_ref().expect("tables first"), args),
             other => panic!("unknown op {other}"),
         };
 

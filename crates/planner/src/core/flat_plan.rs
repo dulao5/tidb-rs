@@ -13,8 +13,11 @@ use crate::PhysicalPlanRef;
 use crate::base::PhysicalKind;
 use crate::core::common_plans::Explain;
 use crate::core::physical_plans::{
-    Cop, PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalTableReader, ReadReqType,
+    Cop, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader,
+    PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalMergeJoin, PhysicalTableReader,
+    ReadReqType,
 };
+use crate::logicalop::JoinType;
 
 /// FlatPhysicalPlan provides an easier structure to traverse a plan and collect needed information.
 #[derive(Debug, Default)]
@@ -195,7 +198,7 @@ impl FlatPhysicalPlan {
     }
 
     /// Note that info should not be modified in this method.
-    // go: FlatPhysicalPlan.flattenRecursively L2 (only ported VS1+VS2 operators exist; Join/Apply/IndexMerge/CTE/DML arms come with their slices)
+    // go: FlatPhysicalPlan.flattenRecursively L2 (only ported operators exist; Apply/IndexMerge/CTE/DML arms come with their slices)
     fn flatten_recursively(
         &mut self,
         p: &PhysicalPlanRef,
@@ -222,9 +225,57 @@ impl FlatPhysicalPlan {
         if !matches!(p.kind(), PhysicalKind::Explain | PhysicalKind::Simple) {
             let orig_children = p.children();
             let mut label = vec![OperatorLabel::Empty; orig_children.len()];
-            if p.kind() == PhysicalKind::LocalIndexLookUp && label.len() >= 2 {
-                label[0] = OperatorLabel::BuildSide;
-                label[1] = OperatorLabel::ProbeSide;
+            // The inner child of an index join is the probe side (Go's `label[plan.InnerChildIdx]`).
+            let index_join_labels = |label: &mut [OperatorLabel], j: &PhysicalIndexJoin| {
+                let inner = j.base_join.inner_child_idx as usize;
+                label[inner] = OperatorLabel::ProbeSide;
+                label[1 - inner] = OperatorLabel::BuildSide;
+            };
+            let any = p.as_any();
+            match p.kind() {
+                PhysicalKind::HashJoin => {
+                    if let Some(plan) = any.downcast_ref::<PhysicalHashJoin>() {
+                        let inner = plan.base_join.inner_child_idx as usize;
+                        if plan.use_outer_to_build {
+                            label[inner] = OperatorLabel::ProbeSide;
+                            label[1 - inner] = OperatorLabel::BuildSide;
+                        } else {
+                            label[inner] = OperatorLabel::BuildSide;
+                            label[1 - inner] = OperatorLabel::ProbeSide;
+                        }
+                    }
+                }
+                PhysicalKind::MergeJoin => {
+                    if let Some(plan) = any.downcast_ref::<PhysicalMergeJoin>() {
+                        if plan.base_join.join_type == JoinType::RightOuterJoin {
+                            label[0] = OperatorLabel::BuildSide;
+                            label[1] = OperatorLabel::ProbeSide;
+                        } else {
+                            label[0] = OperatorLabel::ProbeSide;
+                            label[1] = OperatorLabel::BuildSide;
+                        }
+                    }
+                }
+                PhysicalKind::IndexJoin => {
+                    if let Some(plan) = any.downcast_ref::<PhysicalIndexJoin>() {
+                        index_join_labels(&mut label, plan);
+                    }
+                }
+                PhysicalKind::IndexMergeJoin => {
+                    if let Some(plan) = any.downcast_ref::<PhysicalIndexMergeJoin>() {
+                        index_join_labels(&mut label, &plan.index_join);
+                    }
+                }
+                PhysicalKind::IndexHashJoin => {
+                    if let Some(plan) = any.downcast_ref::<PhysicalIndexHashJoin>() {
+                        index_join_labels(&mut label, &plan.index_join);
+                    }
+                }
+                PhysicalKind::LocalIndexLookUp if label.len() >= 2 => {
+                    label[0] = OperatorLabel::BuildSide;
+                    label[1] = OperatorLabel::ProbeSide;
+                }
+                _ => {}
             }
             let mut children: Vec<PhysicalPlanRef> = orig_children.iter().map(Arc::clone).collect();
             if label.len() == 2
