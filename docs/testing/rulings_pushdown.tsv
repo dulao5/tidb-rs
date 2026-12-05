@@ -77,3 +77,4 @@ R49	-	none	prepared statement binary row encoding over per-EXECUTE column metada
 R50	-	none	parser SelectStmtFromTable trailing Unicode whitespace trimming on unaliased SelectField column header text (#682); changes no expression evaluation or TiKV pushdown
 R51	-	none	hash join v1 over the memory quota without spill returns 8175 (#738, VS-Join plan decision 2); executor memory behaviour only, no expression evaluation or TiKV pushdown
 R52	-	none	logical rule DeriveTopNFromWindow on a window without a frame (#731): a plan-shape choice in the optimizer; changes no expression evaluation or TiKV pushdown
+R53	-	none	IndexLookUpJoin treats an outer row rejected by the outer filter as unmatched (#770); executor join matching only, no expression evaluation or TiKV pushdown

@@ -198,11 +198,11 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 ### 5.1 Rust 单测（实际写的，全部通过）
 
 - `crates/base/src/mvmap/mod.rs`：`put_get_len_and_iterate`（同 key 多值按插入顺序、不同 key、空 key、`Len`、`Iterator`）、`fnv_hash_matches_go`、`slices_roll_over`（data slice 超过 64 KiB 换页）。`crates/base/src/gostd/fnv.rs`：`io_write_matches_hasher_write`（`Sum64` 作为 `io::Write`）。
-- `crates/executor/src/join/index_join_tests.rs`（25 个）：
+- `crates/executor/src/join/index_join_tests.rs`（25 个；#770 用一个新测试替换了原来固定 Go 行为的测试，仍是 25 个）：
   - Core：`hash_join_core_in_order_resumes_at_full_chunks`、`hash_join_core_unordered_resumes_at_full_chunks`（结果 chunk 满时返回 `Full`，下次从断点继续，结果与按定义算出的相同）、`hash_join_core_semi_join_outputs_each_outer_row_once`。
   - 外壳（mock 外侧子执行器 + mock `IndexJoinExecutorBuilder`）：`lookup_join_every_joiner_keeps_the_outer_order`（`IndexLookUpJoin` 的 inner / left outer / semi / anti semi，结果按外侧顺序；结束后 tracker 归零）、`hash_join_every_joiner_in_both_orders`（index hash join 有序与无序）、`small_result_chunks`、`outer_filter_rows_are_unmatched`、`hash_join_incremental_fetch`（`maxRowsPerFetch` 的增量取内侧行）、`errors_and_panics_reach_next`（内侧出错、外侧出错、内侧 panic）、`close_in_the_middle_then_reopen`、`drop_in_the_middle_aborts_the_tasks`、`killed_statement_returns_the_kill_error`。评审第 1 轮加：`inner_worker_creation_failure_still_closes_the_outer_child`（第二个内侧 worker 超过内存配额，`Close` 关闭外侧子执行器正好一次，§4.5）、`inner_panic_releases_the_inner_worker_memory`（§4.6）。
   - 查找键（评审第 1 轮，`lookup_keys` 模块，每个测试都用变异验证过：把对应分支改坏时失败）：转换后值不同不查找（DOUBLE 1.5 → BIGINT）、溢出与 NULL 与外侧过滤不查找且不报错（BIGINT 300 → TINYINT）、YEAR 越界（`ErrWarnDataOutOfRange`）不查找、ENUM / SET 的截断不是错误（其他类型是）、查找键只含索引列而哈希键含全部 join key、按 key 排序去重（含不区分大小写的排序规则）、`compareRow`、前缀索引列的查找键截到前缀长度、查找表跳过 NULL join key、index hash join 哈希命中后再比较 key（哈希冲突不连接）。
-  - 没有 join key 的 left outer index join 加外侧过滤（评审第 1 轮的调查）：`no_join_key_rejected_outer_row_joins_every_inner_row_like_go`。Go v8.5.8 的 `IndexLookUpJoin` 中，被外侧过滤拒绝的行没有查找键，编码键是 NULL，字节为空；没有 join key 时内侧行的编码键也为空，`lookUpMatchedInners` 找到所有内侧行，`Next` 不看 `outerMatch`，于是这行与内侧行连接而不是补 NULL（规划器能产生这种计划：`indexJoinPathBuild` 在下一列有引用外侧列的比较条件时接受 0 个 join key，`index_join_path.go:268-286`）。本移植与 Go 相同，测试固定这个行为；index hash join 建哈希表时跳过被拒绝的行，结果正确。是否登记为 `upstream-pitfall` 由维护者决定。
+  - 被外侧过滤拒绝的外侧行算作未匹配（#770，裁定 R53）：`outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys`。没有 join key 与有 join key 两种情况，inner / left outer / semi / anti semi 四种 joiner，`IndexLookUpJoin` 与有序、无序的 index hash join（并发 1 与 2、批大小 25000 与 1，外侧 2 行一块）。外侧过滤 `v > 5` 拒绝 (1,1) 与 (3,2)，其中 (1,1) 的 key 在内侧有行：left outer join 给它们补 NULL，anti semi join 输出它们，inner 与 semi join 不输出。没有 join key 的计划规划器能产生（`indexJoinPathBuild` 在下一列有引用外侧列的比较条件时接受 0 个 join key，`index_join_path.go:268-286`），例如 `tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5`（索引 `ti1(a, b)`）。去掉修正时这个测试失败（被拒绝的行与每个内侧行连接，即 Go v8.5.8 的结果，§6 第 14 条）。left outer semi 两种 joiner 是 D12.6 的边界桩（VS-Subquery），本测试不覆盖。
 - `crates/executor/src/builder.rs`：`index_join_plans_dispatch_to_their_builders`；Go 单测 `TestBuildKvRangesForIndexJoinWithoutCwc`（30 个区间，顺序相同）、`TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker`（只比较"区间数翻倍时记账翻倍"，数值见 §6 第 10 条）的移植；`build_ranges_for_index_join_without_cwc`、`dedup_handles_keeps_rows_with_one_handle`。
 - `crates/expression/src/util.rs`：`substitute_cor_col2_constant_folds_correlated_values`。
 - `crates/planner/src/core/physical_plans_tests.rs`：`resolve_correlated_columns_builds_the_int_handle_range_of_the_current_value`。
@@ -245,6 +245,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 11. **`finishJoinWorkers` 先记 `panicErr` 再取消**（`index_lookup_hash_join.go:199-220`）：Go 先 `cancelFunc()` 再加锁写 `panicErr`；Rust 先写再取消，保证主线程被取消唤醒时一定看到这个错误。Go 里主线程可能先看到通道关闭、漏掉错误（竞争），Rust 不会漏。见 #768（`upstream-pitfall`、`go-bug-fixed`，理论上的竞争，未在 Go 上复现）。
 12. **取结果时偏向结果通道**（`index_lookup_hash_join.go:305-313`）：Go 的 `select` 在结果与 ctx 取消同时就绪时随机选；Rust 的 `select!` 是 `biased`，先取结果。只影响取消与最后一个结果同时到达时的先后。
 13. **joiner 移进 worker**：Go 的 worker 共享执行器的 `joiners[i]`；Rust 把每个 joiner 移进它的 worker 任务，`Close` 时取回（再 `Open` 时还要用）。没有可见差异。
+14. **被外侧过滤拒绝的外侧行在 `IndexLookUpJoin` 中算作未匹配**（`index_lookup_join.go:366-376` `lookUpMatchedInners`、:276-332 `Next`）：Go v8.5.8 中被拒绝的行没有查找键（`constructDatumLookupKey` :645-647 返回 nil），编码键是 NULL，字节为空；没有 join key 时内侧行的编码键也为空，`lookUpMatchedInners` 找到所有内侧行，`Next` 不看 `outerMatch`，于是这行与每个内侧行连接，而不是补 NULL（LEFT）或算作未匹配（semi / anti semi / inner）。已在 v8.5.8 上复现：`tj1(id pk,a,b,c)` 行 (1,1,0,1)、(2,1,0,10)、(3,1,5,2)、(4,1,5,20)，`ti1(id pk,a,b,v, key ab(a,b))` 行 (1,1,3,100)、(2,1,7,200)、(3,2,9,300)，`SELECT /*+ INL_JOIN(ti1) */ * FROM tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5` 中 tj1 的 1、3 两行没有补 NULL。正确结果是 tj1 1、3 补 NULL，tj1 2 连接 ti1 1、2，tj1 4 连接 ti1 2；Go 的 `IndexNestedLoopHashJoin`（`buildHashTableForOuterResult` :644-646 跳过被拒绝的行）与 `HashJoin` 给出正确结果。tidb-rs 在 `look_up_matched_inners` 中对被拒绝的行不查找（没有匹配的内侧行），由 `on_miss_match` 补 NULL 或算作未匹配，与 index hash join 相同；其余操作顺序照 Go。有 join key 时内侧编码键不会为空，结果不变。见 #770（`upstream-pitfall`、`go-bug-fixed`），裁定 R53（宪章第九条 3：在 v8.5.8 上复现的结果错误，Go 的另一条路径正确；`approver = "pending-owner"`），测试 `outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys`。
 
 ## 7. 已决定的点
 
@@ -281,6 +282,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 - D14.1：执行器的指标
 - N0：crate 分层；N2：会话与语句上下文的设计；N3：并发、取消与错误边界；N4：表达式的求值状态
 - VS-Join：多表连接纵向切片；VSJ-05a：index join 计划；VSJ-05b：本任务；VSJ-07：join 的 EXPLAIN 与路由放开
+- R53：`docs/testing/rulings.toml` 中本块的裁定（被外侧过滤拒绝的外侧行算作未匹配）
 - VS-Subquery、VS-HashJoinV2：承接本切片不做的函数的后续命名切片
 - M-CH、M-CTX、M-DEFER、M-GO、M-GOCTX、M-IFACE、M-MEM、M-PANIC、M-WG：`docs/porting/mappings.md` 中的映射规则
 - L1 / L2：来源标注的等级（L1 逐行对应；L2 有理由的改写）
