@@ -37,7 +37,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tidb_base::Error;
-use tidb_base::blocked::blocked;
 use tidb_base::errors;
 use tidb_base::kv::StoreType;
 use tidb_execdetails::tracing::opt_trace::{CandidatePlanTrace, PlanTrace};
@@ -1415,16 +1414,55 @@ impl PhysicalTableScan {
     /// We already limit range mem usage when building ranges in optimizer phase, so we don't need and shouldn't limit range
     /// mem usage when rebuilding ranges during the execution phase.
     ///
-    /// `expression.SubstituteCorCol2Constant` reads the value of a correlated column, which
-    /// lives in the executor's evaluation state in tidb-rs (D08.1 spec §3.2); only the Apply
-    /// and index join executors call this, both outside the first slice
-    /// (`specs/D10.1-physical-plans/tasks.md` P1-1).
-    // glue: stub of PhysicalTableScan.ResolveCorrelatedColumns, blocked-by:D10.1 (SubstituteCorCol2Constant needs the executor's evaluation state; Apply / index join are outside the first slice)
-    pub fn resolve_correlated_columns(&mut self) -> Result<Vec<Range>, Error> {
-        Err(blocked(
-            "D10.1",
-            "PhysicalTableScan.ResolveCorrelatedColumns (SubstituteCorCol2Constant)",
-        ))
+    /// The plan is shared and read-only (CLAUDE.md rule 9): the ranges are returned, Go also
+    /// writes them into `ts.Ranges`. The correlated values are in the caller's evaluation
+    /// state `st` (N4 §3.4). Go builds the common handle ranges from the access conditions
+    /// followed by their substituted copies, and the int handle ranges from the access
+    /// conditions themselves (the ranger evaluates the correlated column, reading its
+    /// `Data`); the Rust ranger evaluates without an evaluation state, so both branches build
+    /// from the substituted conditions, which give the same points (D12.7 spec §6 item 7).
+    // go: PhysicalTableScan.ResolveCorrelatedColumns L2 (ranges returned, not written into the shared plan; built from the substituted conditions, see the comment)
+    pub fn resolve_correlated_columns(
+        &self,
+        ctx: &tidb_sessionctx::ranger::context::RangerContext,
+        st: &tidb_expression::expression::EvalState,
+    ) -> Result<Vec<Range>, Error> {
+        let access = &self.access_condition;
+        let mut substituted: Vec<ExprRef> = Vec::with_capacity(access.len());
+        for cond in access {
+            let new_cond =
+                tidb_expression::util::substitute_cor_col2_constant(&*ctx.expr_ctx, st, cond)?;
+            substituted.push(new_cond);
+        }
+        if self.table.is_common_handle {
+            let pk_idx = tidb_infoschema::tables::find_primary_index(&self.table)
+                .expect("a clustered table has a primary index");
+            let (idx_cols, idx_col_lens) = crate::util::column::index_info2_prefix_cols(
+                &self.columns,
+                &self.schema().columns,
+                pk_idx,
+            );
+            // All of access conditions must be used to build ranges, so we don't limit range memory usage.
+            let res = crate::ranger::detacher::detach_cond_and_build_range_for_index(
+                ctx,
+                &substituted,
+                &idx_cols,
+                &idx_col_lens,
+                0,
+            )?;
+            Ok(res.ranges)
+        } else {
+            let pk_tp = self
+                .table
+                .get_pk_col_info()
+                .expect("runtime error: invalid memory address or nil pointer dereference")
+                .field_type
+                .clone();
+            // All of access conditions must be used to build ranges, so we don't limit range memory usage.
+            let (ranges, _, _) =
+                crate::ranger::ranger::build_table_range(substituted, ctx, &pk_tp, 0)?;
+            Ok(ranges)
+        }
     }
 
     /// SetIsChildOfIndexLookUp is to set the bool if is a child of IndexLookUpReader

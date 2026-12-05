@@ -2448,3 +2448,150 @@ mod position_expr_tests {
         assert_eq!(pos_from_position_expr(&*bc, &pos2).unwrap(), (0, true));
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// SubstituteCorCol2Constant (block D08.12), ported with its first user,
+// `PhysicalTableScan.ResolveCorrelatedColumns` (the index join executors' task, D12.7).
+
+/// SubstituteCorCol2Constant will substitute correlated column to constant value which it contains.
+/// If the args of one scalar function are all constant, we will substitute it to constant.
+///
+/// The value of a correlated column is in the evaluation state of the executor that wrote
+/// it (N4 §3.4, Go's `CorrelatedColumn.Data`), passed in as `st`. The `GROUPING` branch is a
+/// boundary: the `GROUPING` function (D09.4, Expand) is not ported.
+// go: SubstituteCorCol2Constant L2 (the correlated values come from the EvaluationState st, N4 §3.4; the GROUPING branch is blocked-by:D09.4)
+pub fn substitute_cor_col2_constant(
+    ctx: &dyn BuildContext,
+    st: &crate::expression::EvalState,
+    expr: &ExprRef,
+) -> Result<ExprRef, Error> {
+    match &**expr {
+        Expr::ScalarFunction(x) => {
+            let mut all_constant = true;
+            let mut new_args: Vec<ExprRef> = Vec::with_capacity(x.get_args().len());
+            for arg in x.get_args() {
+                let new_arg = substitute_cor_col2_constant(ctx, st, arg)?;
+                let ok = matches!(&*new_arg, Expr::Constant(_));
+                new_args.push(new_arg);
+                all_constant = all_constant && ok;
+            }
+            if all_constant {
+                let ectx = ctx.get_eval_ctx();
+                let val = expr.eval(&*ectx, st, tidb_chunk::row::Row::default())?;
+                return Ok(Expr::Constant(Constant::new(val, x.get_type().clone())).into_ref());
+            }
+            if x.func_name.l == ast::Cast {
+                crate::builtin_cast::build_cast_function(
+                    ctx,
+                    Arc::clone(&new_args[0]),
+                    x.get_type().clone(),
+                )
+            } else if x.func_name.l == ast::Grouping {
+                // glue: stub of SubstituteCorCol2Constant's GROUPING branch, blocked-by:D09.4 (the GROUPING function of Expand is not ported)
+                Err(tidb_base::blocked::blocked(
+                    "D09.4",
+                    "SubstituteCorCol2Constant of a GROUPING function",
+                ))
+            } else {
+                new_function(ctx, &x.func_name.l, x.get_type().clone(), new_args)
+            }
+        }
+        Expr::CorrelatedColumn(x) => {
+            let ectx = ctx.get_eval_ctx();
+            let tp = expr.get_type(&*ectx).into_owned();
+            Ok(Expr::Constant(Constant::new(st.correlated(x).clone(), tp)).into_ref())
+        }
+        Expr::Constant(x) if x.deferred_expr.is_some() => {
+            let new_expr = crate::constant_fold::fold_constant(ctx, Arc::clone(expr));
+            let ectx = ctx.get_eval_ctx();
+            let tp = expr.get_type(&*ectx).into_owned();
+            let value = match &*new_expr {
+                Expr::Constant(c) => c.value.clone(),
+                // Go's `newExpr.(*Constant)` type assertion panics otherwise.
+                _ => panic!(
+                    "interface conversion: expression.Expression is not *expression.Constant"
+                ),
+            };
+            Ok(Expr::Constant(Constant::new(value, tp)).into_ref())
+        }
+        _ => Ok(Arc::clone(expr)),
+    }
+}
+
+#[cfg(test)]
+mod substitute_cor_col_tests {
+    use std::sync::Arc;
+
+    use tidb_base::mysql::TypeLonglong;
+    use tidb_sessionctx::exprstatic::new_expr_context;
+    use tidb_types::datum::new_int_datum;
+    use tidb_types::field_type::new_field_type;
+
+    use super::*;
+    use crate::column::{Column, CorrelatedColumn};
+    use crate::expression::EvalState;
+    use crate::scalar_function::new_function;
+
+    fn int_col(unique_id: i64, index: isize) -> Column {
+        Column {
+            unique_id,
+            index,
+            ret_type: Arc::new(new_field_type(TypeLonglong)),
+            ..Column::default()
+        }
+    }
+
+    /// SubstituteCorCol2Constant: a function of correlated columns and constants folds into
+    /// a constant of the correlated values; with a plain column argument the function is
+    /// rebuilt with the correlated argument replaced by its value.
+    #[test]
+    fn substitute_cor_col2_constant_folds_correlated_values() {
+        let ctx = new_expr_context(vec![]);
+        let cor = CorrelatedColumn::new(int_col(7, 0));
+        let mut st = EvalState::new();
+        st.set_correlated(&cor, new_int_datum(5));
+        let cor_ref = Expr::CorrelatedColumn(cor).into_ref();
+        let one = Expr::Constant(Constant::new(
+            new_int_datum(1),
+            new_field_type(TypeLonglong),
+        ))
+        .into_ref();
+
+        // cor + 1 -> 6
+        let plus = new_function(
+            &*ctx,
+            ast::Plus,
+            new_field_type(TypeLonglong),
+            vec![Arc::clone(&cor_ref), Arc::clone(&one)],
+        )
+        .unwrap();
+        let folded = substitute_cor_col2_constant(&*ctx, &st, &plus).unwrap();
+        let Expr::Constant(c) = &*folded else {
+            panic!("a constant: {folded:?}");
+        };
+        assert_eq!(c.value.get_int64(), 6);
+
+        // col + cor -> col + 5
+        let col = Expr::Column(int_col(1, 0)).into_ref();
+        let plus = new_function(
+            &*ctx,
+            ast::Plus,
+            new_field_type(TypeLonglong),
+            vec![col, Arc::clone(&cor_ref)],
+        )
+        .unwrap();
+        let rebuilt = substitute_cor_col2_constant(&*ctx, &st, &plus).unwrap();
+        let Expr::ScalarFunction(f) = &*rebuilt else {
+            panic!("a function: {rebuilt:?}");
+        };
+        assert!(matches!(&*f.get_args()[0], Expr::Column(_)));
+        let Expr::Constant(c) = &*f.get_args()[1] else {
+            panic!("the correlated argument is a constant");
+        };
+        assert_eq!(c.value.get_int64(), 5);
+
+        // A correlated column alone becomes its value.
+        let alone = substitute_cor_col2_constant(&*ctx, &st, &cor_ref).unwrap();
+        assert!(matches!(&*alone, Expr::Constant(c) if c.value.get_int64() == 5));
+    }
+}

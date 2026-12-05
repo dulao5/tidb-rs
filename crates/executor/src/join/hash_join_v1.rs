@@ -46,7 +46,7 @@ use crate::sortexec::sort_util::{FinishCh, get_recover_error, new_finish_ch};
 /// `go f()` (M-GO) counted in `wg` until it ends (also when it panics or is aborted): on
 /// the statement's `ExecPool` when the context has one, else on the current runtime.
 // glue: util.WaitGroupWrapper.Run as a task on the N3 ExecPool (M-GO, M-WG)
-fn run_in<T: Send + 'static>(
+pub(crate) fn run_in<T: Send + 'static>(
     ctx: &ExecCtx,
     wg: &Arc<WaitGroup>,
     name: &'static str,

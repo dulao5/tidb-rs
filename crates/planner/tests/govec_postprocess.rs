@@ -103,6 +103,11 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("plan D09.1", 6),
     ("plan D09.12", 6),
     ("plan D09.6", 12),
+    // The index join queries with an OR of constants on the next index column (7 queries, the
+    // seek-cost records added for the index join executors): they stop at the D10.7 boundary,
+    // as in govec_findbest.
+    ("missing D10.7", 28),
+    ("plan D10.7", 14),
 ];
 
 fn vectors() -> String {
