@@ -202,9 +202,16 @@ tidb-server = { path = "crates/server" }
 # (`client-rust#49`, `#50`), PD startup `initRetry` (`client-rust#51`), hung-PD TSO timing
 # parity / lock-free PD RPCs / failed-reconnect coalescing (`client-rust#52`, `#53`),
 # `MaxTS`/`SafeTsCache`/`BatchCommands` failpoints (`client-rust#54`), `ScanLockRequest`
-# `apply_shard` end-key OOM fix (`client-rust#55`), and optimistic prewrite early
-# `WriteConflict` on larger-TS locks (`client-rust#56`, merged).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "46225d764ab7241318b7697681da3a5d03f446fc", default-features = false, features = ["client-go-metrics"] }
+# `apply_shard` end-key OOM fix (`client-rust#55`), optimistic prewrite early
+# `WriteConflict` on larger-TS locks (`client-rust#56`, merged);
+# Slices 4-5 txn parity suites and fixes (`client-rust#57`, `#60`), govec region-error / key-encoding
+# / replica-selector / lock-resolver vectors and their fixes (`client-rust#61`, `#63`, `#64`),
+# SchemaValidator hook (`client-rust#65`), StaleCommand / DownPeers routing (`client-rust#66`, `#67`),
+# client-go provenance markers (`client-rust#74`..`#113`, `#119`), txnsnapshot / txnlock read fixes
+# (`client-rust#114`), PD client fixes (`client-rust#115`), write-path fixes (`client-rust#116`),
+# API v2 keyspaces in `CopSender` (`client-rust#117`), and rawkv scan fixes (`client-rust#118`,
+# `#120`) (fork master, tidb-rs#759).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "1c5ae588e84afd9f75a094acabb72cf1eb4f22ef", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
