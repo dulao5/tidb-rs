@@ -129,6 +129,12 @@ impl<'a> Iterator4Slice<'a> {
         self.cursor = 0;
     }
 
+    /// Hands the rows back, so a caller that builds a slice per use reuses its buffer.
+    // glue: Iterator4Slice.rows read (Go's caller keeps the slice it passed to Reset)
+    pub fn into_rows(self) -> Vec<Row<'a>> {
+        self.rows
+    }
+
     /// The index of the current row (`len()` at the end): the number of rows already passed.
     /// Hash join v1 resumes a match from here after sending a full result chunk (D12.6 spec
     /// §4.2).

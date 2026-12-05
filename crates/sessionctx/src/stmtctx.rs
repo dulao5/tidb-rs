@@ -1108,6 +1108,14 @@ impl StatementContext {
         self.type_ctx.clone()
     }
 
+    /// TypeCtx without the copy: Go returns the context by value, a plain struct copy; the
+    /// port's context holds `Arc`s, whose shared reference counts the per-row callers
+    /// (several join workers at once) would keep writing.
+    // glue: TypeCtx by reference (Go copies a struct; cloning the port's Arcs per row contends)
+    pub fn type_ctx_ref(&self) -> &TypeContext {
+        &self.type_ctx
+    }
+
     /// ErrCtx returns the error context
     // go: StatementContext.ErrCtx L1
     pub fn err_ctx(&self) -> errctx::Context {
