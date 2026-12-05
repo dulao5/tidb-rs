@@ -499,7 +499,7 @@ class VerdictTest(unittest.TestCase):
             with open(f"{d}/cur/report.md") as f:
                 text = f.read()
             self.assertIn("(`session diverged`): **0**.", text)
-            self.assertIn("(`rejected setting in effect`, `privileges diverged`): **2**.", text)
+            self.assertIn("(`rejected setting in effect`, `privileges diverged`, `instance variable set on A`): **2**.", text)
             self.assertIn("| `set tidb_cost_model_version=1` | 1 | 0 | 2 |", text)
             self.assertNotIn("`session diverged` up by", text)
 

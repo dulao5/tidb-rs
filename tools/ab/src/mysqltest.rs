@@ -520,6 +520,24 @@ pub fn reads_session_var(sql: &str, var: &str) -> bool {
     reads_one_session_var(sql, var) || alias.is_some_and(|a| reads_one_session_var(sql, a))
 }
 
+/// Whether a read shows variable `var` (lower case) in any scope: `@@[session.|local.|global.]var`
+/// or a `SHOW [GLOBAL|SESSION] VARIABLES` whose pattern matches it.
+pub fn reads_var_any_scope(sql: &str, var: &str) -> bool {
+    if let Some(sv) = parse_show_variables(sql) {
+        return match &sv.like_literal {
+            Some(lit) => like_matches(&unquote(lit), var),
+            None => true,
+        };
+    }
+    words(sql).iter().any(|x| {
+        let t = x.text.to_ascii_lowercase();
+        ["@@session.", "@@local.", "@@global.", "@@"]
+            .iter()
+            .find_map(|p| t.strip_prefix(p))
+            .is_some_and(|name| name == var)
+    })
+}
+
 fn reads_one_session_var(sql: &str, var: &str) -> bool {
     if let Some(sv) = parse_show_variables(sql) {
         if sv.global {
@@ -1270,6 +1288,22 @@ mod tests {
             "tidb_prepared_plan_cache_size"
         ));
         assert_eq!(history("select @@local.warning_count"), History::Previous);
+        assert!(reads_var_any_scope(
+            "select @@global.max_connections",
+            "max_connections"
+        ));
+        assert!(reads_var_any_scope(
+            "select @@max_connections",
+            "max_connections"
+        ));
+        assert!(reads_var_any_scope(
+            "show global variables like 'max_conn%'",
+            "max_connections"
+        ));
+        assert!(!reads_var_any_scope(
+            "select @@max_connections_x",
+            "max_connections"
+        ));
         let s = "tidb_sysdate_is_now";
         assert!(reads_session_var(
             "show variables like '%tidb_sysdate_is_now%'",

@@ -410,8 +410,10 @@ A_ONLY_CAUSE = "session binding"
 # counted apart from "session diverged" (tools/ab/src/integration.rs): REJECTED_SETTING, a read
 # that shows a plan (EXPLAIN) or a plan-only variable while a setting of it that tidb-rs
 # rejected is in effect; PRIVILEGES_DIVERGED, a read by an account whose privilege rows were
-# written directly with no FLUSH PRIVILEGES since (Go's cache predates the write).
-HARNESS_SKIP_KINDS = ("rejected setting in effect", "privileges diverged")
+# written directly with no FLUSH PRIVILEGES since (Go's cache predates the write);
+# INSTANCE_SET, a read of an INSTANCE-scope variable a SET GLOBAL changed on A only.
+HARNESS_SKIP_KINDS = ("rejected setting in effect", "privileges diverged",
+                      "instance variable set on A")
 
 # results.jsonl verdicts of reads sent to tidb-rs (the others: "b_set_rejected", a session
 # statement tidb-rs rejected; "skipped", a read not sent because the session diverged).
@@ -1274,8 +1276,9 @@ def section_diverged(cur, prev, lines):
     lines.append(
         f"Reads skipped because they show a plan (EXPLAIN) or a plan-only variable while a setting "
         f"tidb-rs rejected is in effect, or run as an account whose privilege rows were written "
-        f"directly with no FLUSH PRIVILEGES since (`rejected setting in effect`, `privileges "
-        f"diverged`): **{sum(settings.values())}**.\n")
+        f"directly with no FLUSH PRIVILEGES since, or read an INSTANCE variable set on Go TiDB only "
+        f"(`rejected setting in effect`, `privileges diverged`, `instance variable set on A`): "
+        f"**{sum(settings.values())}**.\n")
     if a_only:
         lines.append(
             f"Plan-source reads (`@@last_plan_from_cache` / `@@last_plan_from_binding`) skipped as "

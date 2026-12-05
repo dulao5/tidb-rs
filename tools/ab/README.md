@@ -255,6 +255,9 @@ Outcome per statement:
   B reloads in the background and may load the rows after it (`executor/simple`
   TestFlushPrivileges), as a second Go TiDB would. The accounts are matched against the
   string literals of the write.
+  Also `instance variable set on A`: the reads (any scope, or `SHOW VARIABLES`) of an
+  INSTANCE-scope variable that a `SET GLOBAL` changed on A only (`max_connections`; B's
+  instance keeps its own value), until A's value matches B's again.
 - `write`: a session or write statement that A ran as the test expected.
 
 One statement is never run: `SET GLOBAL tidb_enable_ddl = OFF` (`ddl/db_integration`). The test
@@ -290,7 +293,7 @@ Output in `--out-dir`:
   statement B rejected (verdict `b_set_rejected`, `detail` = B's error; a rejected `USE` is a
   `b_error`), and every read skipped as `session diverged` or `rejected setting in effect`
   (verdict `skipped`, with `cause`: the `line`, `sql` and variable of the rejected statement)
-  or `privileges diverged` (verdict `skipped`, no `cause`). The weekly build's
+  or `privileges diverged` / `instance variable set on A` (verdict `skipped`, no `cause`). The weekly build's
   `integrationtest` part reads it (`tools/weekly`).
 
 The tidb-rs-tracker imports the directory (`scripts/tracker.py import-integration`) and

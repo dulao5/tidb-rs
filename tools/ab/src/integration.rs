@@ -483,6 +483,9 @@ struct Runner<'a> {
     /// privilege cache (`mysqltest::privilege_dml_names`): a connection whose user is one of
     /// them may see different privileges on B, which reloads in the background (#749).
     privilege_dml: BTreeSet<String>,
+    /// INSTANCE-scope variables a `SET GLOBAL` changed on A only (`max_connections`): B's
+    /// instance keeps its own value, so reads of them are skipped until A's matches B's again.
+    instance_set: BTreeSet<String>,
 }
 
 impl Runner<'_> {
@@ -500,7 +503,10 @@ impl Runner<'_> {
                 continue;
             };
             match single_cell_result(&self.b_admin.query(&q).await) {
-                Ok(b_val) if b_val == a_val => continue,
+                Ok(b_val) if b_val == a_val => {
+                    self.instance_set.remove(&var);
+                    continue;
+                }
                 Err(()) => continue,
                 Ok(_) => {}
             }
@@ -511,6 +517,8 @@ impl Runner<'_> {
             if let Ok(scope) = single_cell_result(&self.admin.query(&scope_q).await)
                 && scope.trim_matches('"').eq_ignore_ascii_case("INSTANCE")
             {
+                // Only A's instance changed (`max_connections`): B keeps its own value.
+                self.instance_set.insert(var);
                 continue;
             }
             let _ = wait_until_global_synced(
@@ -1010,6 +1018,20 @@ impl Runner<'_> {
                     Some(h) => (Some(h), SESSION_DIVERGED),
                     None => (plan_shown, REJECTED_SETTING),
                 };
+                if let Some(var) = self
+                    .instance_set
+                    .iter()
+                    .find(|v| mysqltest::reads_var_any_scope(sql, v))
+                {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = INSTANCE_SET.into();
+                    out.detail = format!("instance variable `{var}` set on A only");
+                    out.result = Some((
+                        "skipped",
+                        json!({"kind": INSTANCE_SET, "detail": out.detail}),
+                    ));
+                    return out;
+                }
                 if self.privilege_dml.contains(&conn.user) {
                     out.verdict = StmtOutcome::Skipped;
                     out.kind = PRIVILEGES_DIVERGED.into();
@@ -1303,6 +1325,7 @@ pub async fn run(
         b_admin,
         show_vars_cache: BTreeMap::new(),
         privilege_dml: BTreeSet::new(),
+        instance_set: BTreeSet::new(),
         totals: FileCounts::default(),
         probe,
         census: Vec::new(),
@@ -1439,6 +1462,9 @@ const REJECTED_SETTING: &str = "rejected setting in effect";
 /// (no FLUSH PRIVILEGES since): Go's cache predates the write, B's background reload may not
 /// (#749, executor/simple TestFlushPrivileges).
 const PRIVILEGES_DIVERGED: &str = "privileges diverged";
+
+/// Skip kind of a read of an INSTANCE-scope variable that a `SET GLOBAL` changed on A only.
+const INSTANCE_SET: &str = "instance variable set on A";
 
 /// After a session statement A ran: records in `diverged` the result-affecting variables it
 /// set that B rejected, and forgets those it set on both sides or to the value B already has
