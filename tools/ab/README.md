@@ -230,13 +230,29 @@ Outcome per statement:
   `time_zone`, `tidb_mem_quota_query`, `tidb_enable_external_ts_read`, ...; the list is
   `mysqltest::affects_results`), so B's session no longer answers like A's. Reads in that
   connection are skipped until the variable is set again on both sides, or set back to `DEFAULT`
-  on A (B never changed it). Rejected settings of other variables (cost model, concurrency,
-  chunk sizes, plan cache switches, ...) do not stop the comparison, except for the reads of
-  where the last plan came from (`@@last_plan_from_cache`, `@@last_plan_from_binding`): those
-  are skipped (`session diverged`) after such a rejected setting, until it is set again on both
-  sides or back to `DEFAULT`, and after a session binding A created (`CREATE [SESSION]
-  BINDING`, a write B never runs). `SET GLOBAL` is a write, not tracked: B
-  rejecting one shows up as mismatches in later connections, not as skipped reads.
+  on A (B never changed it). The variables that change Go's warnings or errors count too
+  (`tidb_enable_vectorized_expression`, `tidb_enable_new_only_full_group_by_check`,
+  `tidb_opt_range_max_size`). Rejected settings of other variables (cost model, concurrency,
+  chunk sizes, plan cache switches, ...) do not stop the comparison, except for the reads
+  that show them, until the variable is set again on both sides or back to `DEFAULT`:
+  - the reads of where the last plan came from (`@@last_plan_from_cache`,
+    `@@last_plan_from_binding`), skipped as `session diverged`, also after a session binding A
+    created (`CREATE [SESSION] BINDING`, a write B never runs);
+  - plans (`EXPLAIN` / `DESC` of a statement, any format) and the variable's own value
+    (`@@x`, `@@session.x`, `SHOW [SESSION] VARIABLES` whose pattern matches it), skipped as
+    `rejected setting in effect` (#749: B plans with its defaults, so the plan text differs
+    by construction).
+
+  `SET GLOBAL` is a write, not tracked: B rejecting one shows up as mismatches in later
+  connections, not as skipped reads.
+  Also `privileges diverged`: the reads of a connection whose account's rows in a privilege
+  table (`mysql.user`, `db`, `tables_priv`, `columns_priv`, `global_priv`, `global_grants`,
+  `role_edges`, `default_roles`) were written directly by INSERT / REPLACE / UPDATE / DELETE,
+  until `FLUSH PRIVILEGES` or an account statement (GRANT, REVOKE, CREATE / DROP / ALTER /
+  RENAME USER or ROLE, SET PASSWORD) makes Go reload its cache. Go's cache predates the write;
+  B reloads in the background and may load the rows after it (`executor/simple`
+  TestFlushPrivileges), as a second Go TiDB would. The accounts are matched against the
+  string literals of the write.
 - `write`: a session or write statement that A ran as the test expected.
 
 One statement is never run: `SET GLOBAL tidb_enable_ddl = OFF` (`ddl/db_integration`). The test
@@ -270,8 +286,9 @@ Output in `--out-dir`:
   `text`, `verdict`, `query`) plus `line`, and for anything but a match the `kind` and
   `detail` of `statements.tsv`. Also what the session divergence hides: every session
   statement B rejected (verdict `b_set_rejected`, `detail` = B's error; a rejected `USE` is a
-  `b_error`), and every read skipped as `session diverged` (verdict `skipped`, with `cause`:
-  the `line`, `sql` and variable of the rejected statement). The weekly build's
+  `b_error`), and every read skipped as `session diverged` or `rejected setting in effect`
+  (verdict `skipped`, with `cause`: the `line`, `sql` and variable of the rejected statement)
+  or `privileges diverged` (verdict `skipped`, no `cause`). The weekly build's
   `integrationtest` part reads it (`tools/weekly`).
 
 The tidb-rs-tracker imports the directory (`scripts/tracker.py import-integration`) and

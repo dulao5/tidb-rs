@@ -393,8 +393,14 @@ pub fn is_use(sql: &str) -> bool {
 /// Whether a session variable can change what a read returns (the database, character sets
 /// and collations, SQL mode, time, memory quota, snapshot / external timestamp reads, ...).
 /// When tidb-rs rejects setting one of these, its session no longer answers like Go's; the
-/// other variables only steer plans and execution (cost model, concurrency, chunk sizes, ...),
-/// and a mismatch after rejecting one of those is reported.
+/// other variables only steer plans and execution (cost model, concurrency, chunk sizes, ...).
+/// After rejecting one of those, only the reads that show the plan or the variable itself
+/// differ ([`reads_plan`], [`reads_session_var`]); the other reads are still compared.
+/// Variables that change the errors or warnings Go returns count as result-affecting:
+/// `tidb_enable_vectorized_expression` (the vectorized and row-based builtins warn
+/// differently), `tidb_enable_new_only_full_group_by_check` (a different ONLY_FULL_GROUP_BY
+/// check and message) and `tidb_opt_range_max_size` (warning 1105 when ranges fall back to a
+/// full range).
 pub fn affects_results(var: &str) -> bool {
     var.starts_with("character_set_")
         || var.starts_with("collation_")
@@ -420,7 +426,81 @@ pub fn affects_results(var: &str) -> bool {
                 // The seeds of RAND() without an argument (`set @@rand_seed1=..`).
                 | "rand_seed1"
                 | "rand_seed2"
+                | "tidb_enable_vectorized_expression"
+                | "tidb_enable_new_only_full_group_by_check"
+                | "tidb_opt_range_max_size"
         )
+}
+
+/// Whether a read shows a plan (`EXPLAIN` / `DESC` of a statement, any `FORMAT`): its answer
+/// follows every plan-only session variable (cost model, concurrency, `tidb_opt_*`, fix
+/// controls) and session binding. `DESC t` / `EXPLAIN t` (the columns of a table) is not.
+pub fn reads_plan(sql: &str) -> bool {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    matches!(t(0), "EXPLAIN" | "DESC" | "DESCRIBE")
+        && matches!(
+            t(1),
+            "FORMAT"
+                | "ANALYZE"
+                | "SELECT"
+                | "WITH"
+                | "TABLE"
+                | "VALUES"
+                | "INSERT"
+                | "REPLACE"
+                | "UPDATE"
+                | "DELETE"
+                | "FOR"
+        )
+}
+
+/// Whether a read shows session variable `var` (lower case): `@@var`, `@@session.var` or
+/// `@@local.var` (not `@@global.var`), or `SHOW [SESSION] VARIABLES` whose `LIKE` pattern
+/// matches it (any other `SHOW VARIABLES` filter is taken to show it).
+pub fn reads_session_var(sql: &str, var: &str) -> bool {
+    if let Some(sv) = parse_show_variables(sql) {
+        if sv.global {
+            return false;
+        }
+        return match &sv.like_literal {
+            Some(lit) => like_matches(&unquote(lit), var),
+            None => true,
+        };
+    }
+    words(sql).iter().any(|x| {
+        let t = x.text.to_ascii_lowercase();
+        ["@@session.", "@@local.", "@@"]
+            .iter()
+            .find_map(|p| t.strip_prefix(p))
+            .is_some_and(|name| !name.starts_with("global.") && name == var)
+    })
+}
+
+/// The text of a quoted SQL string literal (`'a''b'` -> `a'b`; backslash escapes kept).
+fn unquote(lit: &str) -> String {
+    let q = lit.chars().next().unwrap_or('\'');
+    lit.get(1..lit.len().saturating_sub(1))
+        .unwrap_or("")
+        .replace(&format!("{q}{q}"), &q.to_string())
+}
+
+/// SQL `LIKE` (case-insensitive, `%`, `_`, backslash escape) of `pattern` against `s`.
+fn like_matches(pattern: &str, s: &str) -> bool {
+    fn go(p: &[char], s: &[char]) -> bool {
+        match p.split_first() {
+            None => s.is_empty(),
+            Some(('%', rest)) => (0..=s.len()).any(|i| go(rest, &s[i..])),
+            Some(('_', rest)) => !s.is_empty() && go(rest, &s[1..]),
+            Some(('\\', rest)) if !rest.is_empty() => {
+                s.first() == Some(&rest[0]) && go(&rest[1..], &s[1..])
+            }
+            Some((c, rest)) => s.first() == Some(c) && go(rest, &s[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let s: Vec<char> = s.to_lowercase().chars().collect();
+    go(&p, &s)
 }
 
 /// Whether a read asks where the last plan came from (`@@last_plan_from_cache`,
@@ -435,6 +515,59 @@ pub fn reads_last_plan_source(sql: &str) -> bool {
             "LAST_PLAN_FROM_CACHE" | "LAST_PLAN_FROM_BINDING"
         )
     })
+}
+
+/// The `mysql.*` tables Go's privilege cache loads (`pkg/privilege/privileges/cache.go`
+/// `LoadAll`), as [`words`] spells them.
+const PRIVILEGE_TABLES: &[&str] = &[
+    "MYSQL.USER",
+    "MYSQL.DB",
+    "MYSQL.TABLES_PRIV",
+    "MYSQL.COLUMNS_PRIV",
+    "MYSQL.GLOBAL_PRIV",
+    "MYSQL.GLOBAL_GRANTS",
+    "MYSQL.ROLE_EDGES",
+    "MYSQL.DEFAULT_ROLES",
+];
+
+/// For a direct write (`INSERT` / `REPLACE` / `UPDATE` / `DELETE`) to a privilege table: the
+/// string literals it holds, lower-cased, a superset of the accounts whose rows it may change
+/// (`WHERE User="testflush"`, `values ('%','r_1','%','u_1')`). None for any other statement.
+/// Go's own cache does not see such a write until a reload ([`reloads_privileges`]), while
+/// tidb-rs reloads its cache in the background and may load the rows after it (#749).
+pub fn privilege_dml_names(sql: &str) -> Option<std::collections::BTreeSet<String>> {
+    let w = words(sql);
+    if !w
+        .first()
+        .is_some_and(|x| matches!(x.text.as_str(), "INSERT" | "REPLACE" | "UPDATE" | "DELETE"))
+        || !w
+            .iter()
+            .any(|x| PRIVILEGE_TABLES.contains(&x.text.as_str()))
+    {
+        return None;
+    }
+    Some(
+        sql::tokens(sql)
+            .iter()
+            .filter(|t| t.kind == TokenKind::Str)
+            .map(|t| unquote(t.text(sql)).to_lowercase())
+            .collect(),
+    )
+}
+
+/// Whether a statement makes Go reload its whole privilege cache from the tables:
+/// `FLUSH PRIVILEGES` and account management (GRANT, REVOKE, CREATE / DROP / ALTER / RENAME
+/// USER or ROLE, SET PASSWORD; `domain.NotifyUpdatePrivilege`).
+pub fn reloads_privileges(sql: &str) -> bool {
+    let w = words(sql);
+    let t = |i: usize| w.get(i).map_or("", |x| x.text.as_str());
+    match t(0) {
+        "FLUSH" => w.iter().skip(1).any(|x| x.text == "PRIVILEGES"),
+        "GRANT" | "REVOKE" => true,
+        "CREATE" | "DROP" | "ALTER" | "RENAME" => matches!(t(1), "USER" | "ROLE"),
+        "SET" => t(1) == "PASSWORD",
+        _ => false,
+    }
 }
 
 /// Whether a statement creates a session binding (`CREATE [SESSION] BINDING ..`; without a
@@ -895,6 +1028,10 @@ mod tests {
         assert!(affects_results("rand_seed1"));
         assert!(affects_results("rand_seed2"));
         assert!(!affects_results("tidb_enable_non_prepared_plan_cache"));
+        // They change Go's warnings / errors (#749).
+        assert!(affects_results("tidb_enable_vectorized_expression"));
+        assert!(affects_results("tidb_enable_new_only_full_group_by_check"));
+        assert!(affects_results("tidb_opt_range_max_size"));
         assert!(creates_session_binding(
             "create binding for select a from t using select a from t"
         ));
@@ -1015,5 +1152,113 @@ mod tests {
             Some((false, "SHOW VARIABLES".to_owned()))
         );
         assert_eq!(parse_show_variables("SHOW WARNINGS"), None);
+    }
+
+    /// The #749 weekly shapes: EXPLAIN reads and reads of a variable B rejected setting.
+    #[test]
+    fn plan_and_variable_reads() {
+        for q in [
+            "explain format = 'brief' select a from t where b < 3",
+            "EXPLAIN SELECT 1",
+            "desc format='brief' select * from t1, t2",
+            "explain analyze select * from t",
+            "explain format = 'verbose' with c as (select 1) select * from c",
+            "explain for connection 1",
+        ] {
+            assert!(reads_plan(q), "{q}");
+        }
+        for q in [
+            "desc t",
+            "explain t",
+            "describe t a",
+            "select 'explain select'",
+        ] {
+            assert!(!reads_plan(q), "{q}");
+        }
+        let v = "tidb_session_plan_cache_size";
+        assert!(reads_session_var(
+            "select @@session.tidb_session_plan_cache_size",
+            v
+        ));
+        assert!(reads_session_var(
+            "SELECT @@tidb_session_plan_cache_size",
+            v
+        ));
+        assert!(reads_session_var(
+            "select @@local.TIDB_SESSION_PLAN_CACHE_SIZE",
+            v
+        ));
+        assert!(!reads_session_var(
+            "select @@global.tidb_session_plan_cache_size",
+            v
+        ));
+        assert!(!reads_session_var(
+            "select @@tidb_session_plan_cache_size_x",
+            v
+        ));
+        assert!(!reads_session_var(
+            "select 'tidb_session_plan_cache_size'",
+            v
+        ));
+        let s = "tidb_sysdate_is_now";
+        assert!(reads_session_var(
+            "show variables like '%tidb_sysdate_is_now%'",
+            s
+        ));
+        assert!(reads_session_var(
+            "SHOW SESSION VARIABLES LIKE 'TIDB\\_SYSDATE%'",
+            s
+        ));
+        assert!(reads_session_var(
+            "show variables where variable_name = 'x'",
+            s
+        ));
+        assert!(!reads_session_var("show variables like 'tidb_sysdate'", s));
+        assert!(!reads_session_var(
+            "show global variables like '%sysdate%'",
+            s
+        ));
+        assert!(like_matches("a_c%", "abcdef"));
+        assert!(!like_matches("a\\_c", "abc"));
+        assert!(like_matches("a\\_c", "a_c"));
+    }
+
+    #[test]
+    fn privilege_table_writes() {
+        let names = privilege_dml_names(
+            "UPDATE mysql.User SET Select_priv='Y' WHERE User=\"testflush\" and Host=\"localhost\"",
+        )
+        .unwrap();
+        assert!(names.contains("testflush"));
+        let names = privilege_dml_names(
+            "insert into mysql.role_edges (FROM_HOST,FROM_USER,TO_HOST,TO_USER) values ('%','r_1','%','u_1')",
+        )
+        .unwrap();
+        assert!(names.contains("u_1") && names.contains("r_1"));
+        assert_eq!(privilege_dml_names("update t set a = 'x'"), None);
+        assert_eq!(
+            privilege_dml_names("select * from mysql.user where user = 'a'"),
+            None
+        );
+        assert_eq!(
+            privilege_dml_names("update mysql.tidb set variable_value = 'x'"),
+            None
+        );
+        for q in [
+            "flush privileges",
+            "FLUSH NO_WRITE_TO_BINLOG PRIVILEGES",
+            "grant select on *.* to u",
+            "revoke all on *.* from u",
+            "create user u",
+            "drop role r",
+            "alter user u identified by 'x'",
+            "rename user a to b",
+            "set password for u = 'x'",
+        ] {
+            assert!(reloads_privileges(q), "{q}");
+        }
+        for q in ["flush tables", "create table user (a int)", "set @@x = 1"] {
+            assert!(!reloads_privileges(q), "{q}");
+        }
     }
 }

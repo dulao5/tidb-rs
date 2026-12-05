@@ -460,7 +460,7 @@ class VerdictTest(unittest.TestCase):
             with open(f"{d}/cur/report.md") as f:
                 text = f.read()
             self.assertIn("`session diverged` up by 2 (0 → 2)", text)
-            self.assertIn("| `use db1` **(new)** | 1 | 2 |", text)
+            self.assertIn("| `use db1` **(new)** | 1 | 2 | 0 |", text)
             self.assertIn("use rejected: 1049", text)  # a rejected USE is a tidb-rs error
             self.assertIn("1 reads sent to tidb-rs", text)  # skipped reads are not sent
 
@@ -480,8 +480,28 @@ class VerdictTest(unittest.TestCase):
             self.assertIn("(`session diverged`): **1**.", text)
             self.assertIn("after a session binding that ran on A only (not rejected: tidb-rs never "
                           "runs writes): **1**, after 1 distinct statements.", text)
-            self.assertIn("| `set x = 1` | 1 | 1 |", text)
+            self.assertIn("| `set x = 1` | 1 | 1 | 0 |", text)
             self.assertNotIn("| `create binding", text)
+
+    def test_integrationtest_rejected_setting_skips_are_counted_apart(self):
+        # #749: an EXPLAIN (or a read of the variable) while a plan setting tidb-rs rejected is
+        # in effect is skipped as "rejected setting in effect": its own line and column, and it
+        # neither counts as "session diverged" nor moves that growth line.
+        rej = {"verdict": "b_set_rejected", "query": "set tidb_cost_model_version=1", "line": 1,
+               "kind": "session", "detail": "1235: x"}
+        with tempfile.TemporaryDirectory() as d:
+            setting = diverged(2, 1, "set tidb_cost_model_version=1")
+            setting["kind"] = "rejected setting in effect"
+            it_records(f"{d}/prev", [rej])
+            it_records(f"{d}/cur", [rej, setting, dict(setting, line=3)])
+            rc, first = report(f"{d}/cur", prev=f"{d}/prev", parts="integrationtest")
+            self.assertTrue(first.startswith("**GREEN**"), first)
+            with open(f"{d}/cur/report.md") as f:
+                text = f.read()
+            self.assertIn("(`session diverged`): **0**.", text)
+            self.assertIn("(`rejected setting in effect`, `privileges diverged`): **2**.", text)
+            self.assertIn("| `set tidb_cost_model_version=1` | 1 | 0 | 2 |", text)
+            self.assertNotIn("`session diverged` up by", text)
 
     def test_integrationtest_rejected_statement_seen_before_is_not_new(self):
         with tempfile.TemporaryDirectory() as d:
@@ -493,7 +513,7 @@ class VerdictTest(unittest.TestCase):
             self.assertTrue(first.startswith("**GREEN**"), first)
             with open(f"{d}/cur/report.md") as f:
                 text = f.read()
-            self.assertIn("| `set names gbk` | 1 | 1 |", text)
+            self.assertIn("| `set names gbk` | 1 | 1 | 0 |", text)
             self.assertNotIn("(new)", text)
 
     def test_integrationtest_baseline_without_rejected_records_is_not_compared(self):

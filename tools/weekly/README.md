@@ -84,8 +84,10 @@ whose row order the test does not fix) and a one-line `reason`. Listed mismatche
 known; a listed statement that ran on tidb-rs and no longer mismatches is reported as "fixed,
 remove from integrationtest-expected.json" (not a failure): delete the entry. Mismatches the
 harness causes are fixed in `ab`, not listed: for example `ab` skips the reads of a connection
-whose session diverged (tidb-rs rejected a result-affecting `SET` / `USE`; `tools/ab/README.md`).
-Those skips must not hide defects, so the report counts them, lists the rejected session
+whose session diverged (tidb-rs rejected a result-affecting `SET` / `USE`; `tools/ab/README.md`),
+and the plans and variable reads that a rejected plan setting or a direct privilege-table write
+changes by construction (`rejected setting in effect`, `privileges diverged`; counted on their
+own line, #749). Those skips must not hide defects, so the report counts them, lists the rejected session
 statements with the reads skipped after each (statements not rejected in the previous run are
 marked **new**), and an increase over the tests both runs ran is REGRESSED. A rejected `USE`
 also counts as a tidb-rs error. Plan-source reads (`@@last_plan_from_cache`,

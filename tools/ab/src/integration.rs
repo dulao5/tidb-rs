@@ -92,6 +92,8 @@ impl FileCounts {
 
 /// One session pair: A and B connected as the same user to the same database.
 struct Conn {
+    /// The account both sides logged in as (lower case).
+    user: String,
     a: Side,
     b: Side,
     /// Why B could not log in, if it could not.
@@ -115,7 +117,8 @@ struct Conn {
     /// (`tidb_enable_non_prepared_plan_cache`, `tidb_opt_fix_control`, ...) and session
     /// bindings A created (B never runs them). Reads of where the last plan came from
     /// (`@@last_plan_from_cache`, `@@last_plan_from_binding`) are skipped as "session
-    /// diverged" while any is in effect; other reads are still compared (#510).
+    /// diverged" while any is in effect (#510); EXPLAIN reads and reads of such a variable's
+    /// value as "rejected setting in effect" (#749); other reads are still compared.
     plan_diverged: BTreeMap<String, (usize, String)>,
     /// The previous statement ran on B too (so SHOW WARNINGS etc. are comparable).
     last_on_both: bool,
@@ -476,6 +479,10 @@ struct Runner<'a> {
     census: Vec<Record>,
     /// The divergence ledger: mismatches it covers become `ruled:<id>`.
     ledger: &'a mut Ledger,
+    /// String literals of direct writes to privilege tables since Go last reloaded its
+    /// privilege cache (`mysqltest::privilege_dml_names`): a connection whose user is one of
+    /// them may see different privileges on B, which reloads in the background (#749).
+    privilege_dml: BTreeSet<String>,
 }
 
 impl Runner<'_> {
@@ -679,6 +686,7 @@ impl Runner<'_> {
             }
         }
         Ok(Conn {
+            user: user.to_lowercase(),
             a,
             b,
             b_login,
@@ -880,6 +888,11 @@ impl Runner<'_> {
         match class {
             Class::Write => {
                 if !a_failed {
+                    if let Some(names) = mysqltest::privilege_dml_names(sql) {
+                        self.privilege_dml.extend(names);
+                    } else if mysqltest::reloads_privileges(sql) {
+                        self.privilege_dml.clear();
+                    }
                     if mysqltest::creates_session_binding(sql) {
                         conn.plan_diverged
                             .insert(SESSION_BINDING.into(), (line, sql.to_string()));
@@ -966,14 +979,38 @@ impl Runner<'_> {
                     out.kind = why.into();
                     return out;
                 }
-                let plan_diverged = conn
+                // Plan-only state B lacks hides the reads that show it: where the last plan
+                // came from ("session diverged", #510), and the plan itself or the variable's
+                // own value ("rejected setting in effect", #749), counted apart in the report.
+                let plan_last_source = conn
                     .plan_diverged
                     .iter()
                     .next()
                     .filter(|_| mysqltest::reads_last_plan_source(sql));
-                if let Some((var, (at, stmt))) = conn.diverged.iter().next().or(plan_diverged) {
+                let plan_shown = conn.plan_diverged.iter().find(|(var, _)| {
+                    mysqltest::reads_plan(sql)
+                        || (*var != SESSION_BINDING && mysqltest::reads_session_var(sql, var))
+                });
+                let (hit, kind) = match conn.diverged.iter().next().or(plan_last_source) {
+                    Some(h) => (Some(h), SESSION_DIVERGED),
+                    None => (plan_shown, REJECTED_SETTING),
+                };
+                if self.privilege_dml.contains(&conn.user) {
                     out.verdict = StmtOutcome::Skipped;
-                    out.kind = "session diverged".into();
+                    out.kind = PRIVILEGES_DIVERGED.into();
+                    out.detail = format!(
+                        "privilege tables of `{}` written directly since the last FLUSH PRIVILEGES",
+                        conn.user
+                    );
+                    out.result = Some((
+                        "skipped",
+                        json!({"kind": PRIVILEGES_DIVERGED, "detail": out.detail}),
+                    ));
+                    return out;
+                }
+                if let Some((var, (at, stmt))) = hit {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = kind.into();
                     out.detail = if var == SESSION_BINDING {
                         format!("A only: `{}` ({var}, line {at})", truncate(stmt, 120))
                     } else {
@@ -982,7 +1019,7 @@ impl Runner<'_> {
                     out.result = Some((
                         "skipped",
                         json!({
-                            "kind": "session diverged",
+                            "kind": kind,
                             "detail": out.detail,
                             "cause": {"line": at, "sql": stmt, "var": var},
                         }),
@@ -1250,6 +1287,7 @@ pub async fn run(
         admin,
         b_admin,
         show_vars_cache: BTreeMap::new(),
+        privilege_dml: BTreeSet::new(),
         totals: FileCounts::default(),
         probe,
         census: Vec::new(),
@@ -1374,6 +1412,19 @@ pub async fn run(
 /// The `plan_diverged` key of a session binding A created (a write, never run on B).
 const SESSION_BINDING: &str = "session binding";
 
+/// Skip kind of a read B's session would answer differently (a result-affecting setting B
+/// rejected, or a plan-source read after plan-only state B lacks).
+const SESSION_DIVERGED: &str = "session diverged";
+
+/// Skip kind of a read that shows a plan (EXPLAIN) or a plan-only variable's value while a
+/// setting of it that B rejected is in effect (#749).
+const REJECTED_SETTING: &str = "rejected setting in effect";
+
+/// Skip kind of a read on a connection whose account's privilege rows were written directly
+/// (no FLUSH PRIVILEGES since): Go's cache predates the write, B's background reload may not
+/// (#749, executor/simple TestFlushPrivileges).
+const PRIVILEGES_DIVERGED: &str = "privileges diverged";
+
 /// After a session statement A ran: records in `diverged` the result-affecting variables it
 /// set that B rejected, and forgets those it set on both sides. Set back to DEFAULT on A, a
 /// variable agrees again even if B rejected that too (B never changed it). The other
@@ -1487,6 +1538,34 @@ mod tests {
         );
         assert_eq!(d.keys().collect::<Vec<_>>(), ["rand_seed1", "rand_seed2"]);
         assert!(p.is_empty());
+    }
+
+    /// #749: plan-only settings B rejects stay plan-only (EXPLAIN reads and the variable's
+    /// own reads are skipped by the read path), the warning / error ones diverge results.
+    #[test]
+    fn warning_settings_diverge_results() {
+        let (mut d, mut p) = (BTreeMap::new(), BTreeMap::new());
+        track_divergence(&mut d, &mut p, 3, "set tidb_cost_model_version=1", true);
+        track_divergence(
+            &mut d,
+            &mut p,
+            4,
+            "set @@tidb_enable_vectorized_expression = off",
+            true,
+        );
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["tidb_cost_model_version"]);
+        assert_eq!(
+            d.keys().collect::<Vec<_>>(),
+            ["tidb_enable_vectorized_expression"]
+        );
+        track_divergence(
+            &mut d,
+            &mut p,
+            5,
+            "set @@tidb_enable_vectorized_expression = default",
+            true,
+        );
+        assert!(d.is_empty());
     }
 
     fn j(

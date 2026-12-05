@@ -356,8 +356,11 @@ def integration(base, expected=None):
     "rejected": Counter (normalized session statements tidb-rs rejected: `b_set_rejected` records
     and `USE` counted as b_error), "causes": Counter (normalized causing statement -> reads
     skipped as "session diverged"), "a_only": Counter (the same for statements that ran on A only:
-    a session binding, which hides the plan-source reads after it)}, or None when there is none. Per test, "skipped" counts the
-    reads skipped as "session diverged"."""
+    a session binding, which hides the plan-source reads after it), "settings": Counter (the same
+    for reads skipped as "rejected setting in effect" or "privileges diverged", HARNESS_SKIP_KINDS,
+    #749)}, or None when there is none.
+    Per test, "skipped" counts the reads skipped as "session diverged" and "skipped_setting"
+    those skipped for HARNESS_SKIP_KINDS."""
     expected = expected or {}
     if not base:
         return None
@@ -365,9 +368,12 @@ def integration(base, expected=None):
     if not hits:
         return None
     totals, tests, reasons, errors, mismatches, known = Counter(), defaultdict(Counter), Counter(), Counter(), [], []
-    ran, rejected, causes, a_only = {}, Counter(), Counter(), Counter()
+    ran, rejected, causes, a_only, settings = {}, Counter(), Counter(), Counter(), Counter()
     for r in read_jsonl(hits[0]):
         v = r.get("verdict", "?")
+        if v == "skipped" and r.get("kind") in HARNESS_SKIP_KINDS:
+            v = "skipped_setting"
+            settings[norm_sql((r.get("cause") or {}).get("sql") or r.get("kind"))] += 1
         totals[v] += 1
         tests[r.get("template", "?")][v] += 1
         if v in SENT:
@@ -390,7 +396,7 @@ def integration(base, expected=None):
     fixed = sorted((k, ran[k]) for k in expected if k in ran and k not in seen)
     return {"totals": totals, "tests": tests, "reasons": reasons, "errors": errors,
             "mismatches": mismatches, "known": known, "fixed": fixed, "rejected": rejected,
-            "causes": causes, "a_only": a_only,
+            "causes": causes, "a_only": a_only, "settings": settings,
             # Results written before ab recorded rejected session statements have none; every
             # real run has some (the tests set plan variables tidb-rs does not know).
             "records_rejected": bool(rejected)}
@@ -399,6 +405,13 @@ def integration(base, expected=None):
 # The `cause.var` of a read skipped after a statement that ran on A only, not one tidb-rs
 # rejected (tools/ab/src/integration.rs SESSION_BINDING).
 A_ONLY_CAUSE = "session binding"
+
+# The `kind`s of reads skipped because Go's and tidb-rs's state differ by construction (#749),
+# counted apart from "session diverged" (tools/ab/src/integration.rs): REJECTED_SETTING, a read
+# that shows a plan (EXPLAIN) or a plan-only variable while a setting of it that tidb-rs
+# rejected is in effect; PRIVILEGES_DIVERGED, a read by an account whose privilege rows were
+# written directly with no FLUSH PRIVILEGES since (Go's cache predates the write).
+HARNESS_SKIP_KINDS = ("rejected setting in effect", "privileges diverged")
 
 # results.jsonl verdicts of reads sent to tidb-rs (the others: "b_set_rejected", a session
 # statement tidb-rs rejected; "skipped", a read not sent because the session diverged).
@@ -1257,6 +1270,12 @@ def section_diverged(cur, prev, lines):
         f"a rejected `USE` also counts as a tidb-rs error). Reads skipped because a rejected "
         f"statement left tidb-rs's session answering differently (`session diverged`): "
         f"**{sum(causes.values())}**.\n")
+    settings = cur.get("settings") or Counter()
+    lines.append(
+        f"Reads skipped because they show a plan (EXPLAIN) or a plan-only variable while a setting "
+        f"tidb-rs rejected is in effect, or run as an account whose privilege rows were written "
+        f"directly with no FLUSH PRIVILEGES since (`rejected setting in effect`, `privileges "
+        f"diverged`): **{sum(settings.values())}**.\n")
     if a_only:
         lines.append(
             f"Plan-source reads (`@@last_plan_from_cache` / `@@last_plan_from_binding`) skipped as "
@@ -1273,15 +1292,17 @@ def section_diverged(cur, prev, lines):
     new = [q for q in rejected if before is not None and q not in before]
     if new:
         lines.append(f"Newly rejected (not rejected last run): {len(new)}.\n")
-    lines.append("| rejected session statement | times | reads skipped after it |")
-    lines.append("|---|---|---|")
+    lines.append("| rejected session statement | times | reads skipped after it | plan / variable reads skipped |")
+    lines.append("|---|---|---|---|")
     # New ones first, then by the reads they hide.
-    order = sorted(rejected, key=lambda q: (q not in new, -causes.get(q, 0), -rejected[q], q))
+    order = sorted(rejected, key=lambda q: (q not in new, -causes.get(q, 0) - settings.get(q, 0),
+                                            -rejected[q], q))
     for q in order[:20]:
         mark = " **(new)**" if q in new else ""
-        lines.append(f"| `{q.replace('|', '/')}`{mark} | {rejected[q]} | {causes.get(q, 0)} |")
+        lines.append(f"| `{q.replace('|', '/')}`{mark} | {rejected[q]} | {causes.get(q, 0)} | "
+                     f"{settings.get(q, 0)} |")
     if len(order) > 20:
-        lines.append(f"| … {len(order) - 20} more | | |")
+        lines.append(f"| … {len(order) - 20} more | | | |")
     lines.append("")
 
 
