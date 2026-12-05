@@ -219,11 +219,11 @@ fn kernel_names() {
     // Unset or empty: the default; anything else is an error, never a silent fallback.
     assert_eq!(
         super::kernel::parse_kernel_env(None),
-        Ok(HashAggKernel::Faithful)
+        Ok(HashAggKernel::Flat)
     );
     assert_eq!(
         super::kernel::parse_kernel_env(Some("")),
-        Ok(HashAggKernel::Faithful)
+        Ok(HashAggKernel::Flat)
     );
     for bad in ["l1", "n6", "Flat", " flat", "compare_strict"] {
         let err = super::kernel::parse_kernel_env(Some(bad)).unwrap_err();
