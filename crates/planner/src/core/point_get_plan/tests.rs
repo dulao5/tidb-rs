@@ -352,3 +352,91 @@ fn name_value_pairs_of_a_parameter_marker() {
     let (pairs, dual) = pairs_of("select a from t where b = ?", big);
     assert!(pairs.is_some() && dual);
 }
+
+fn batch_of(t: TableInfo) -> BatchPointGetPlan {
+    let t = Arc::new(t);
+    let (schema, names, _) =
+        build_schema_from_fields(&CIStr::new("test"), &t, &t.name, &[]).unwrap();
+    BatchPointGetPlan {
+        schema,
+        names,
+        tbl_info: t,
+        ..BatchPointGetPlan::default()
+    }
+}
+
+fn prune(p: &BatchPointGetPlan) -> Result<(BatchPointGetValues, bool), Error> {
+    let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+    p.prune_partitions_and_values(&sc, tidb_base::mysql::SQLMode(0), 0)
+}
+
+#[test]
+fn batch_trivial_methods() {
+    let mut p = batch_of(table());
+    p.set_cost(1.5);
+    assert_eq!(p.cost(), 1.5);
+    assert!(p.attach2_task().is_none());
+    assert!(p.to_pb().unwrap().is_none());
+    assert!(p.children().is_empty());
+    assert!(p.get_child_req_props(0).is_none());
+    assert!(p.extract_correlated_cols().is_empty());
+    assert_eq!(
+        p.clone_plan().err().unwrap().to_string(),
+        "*core.BatchPointGetPlan doesn't support cloning"
+    );
+    assert_eq!(
+        blocked_by(&p.get_avg_row_size().unwrap_err()),
+        Some("D10.5")
+    );
+}
+
+#[test]
+fn batch_prune_deduplicates_handles() {
+    let mut p = batch_of(table());
+    p.handles = [3, 1, 3, 2, 1]
+        .into_iter()
+        .map(|h| Handle::Int(IntHandle(h)))
+        .collect();
+    let (out, dual) = prune(&p).unwrap();
+    assert!(!dual);
+    let got: Vec<i64> = out.handles.iter().map(|h| h.int_value()).collect();
+    assert_eq!(got, vec![3, 1, 2]);
+    // The shared plan keeps its handles (N1).
+    assert_eq!(p.handles.len(), 5);
+
+    // A partitioned table maps each handle to its partition (D06.4).
+    let mut p = batch_of(with_partitions(table()));
+    p.handles = vec![Handle::Int(IntHandle(1))];
+    assert_eq!(blocked_by(&prune(&p).unwrap_err()), Some("D06.4"));
+}
+
+#[test]
+fn batch_prune_drops_null_index_values() {
+    let t = table();
+    let mut p = batch_of(t.clone());
+    p.index_info = Some(Arc::clone(&t.indices.as_ref().unwrap()[0]));
+    p.index_values = vec![
+        vec![tidb_types::datum::new_int_datum(1)],
+        vec![Datum::default()],
+        vec![tidb_types::datum::new_int_datum(2)],
+    ];
+    let (out, dual) = prune(&p).unwrap();
+    assert!(!dual);
+    // A unique index that is not the clustered primary key returns no handles.
+    assert!(out.handles.is_empty());
+    let got: Vec<i64> = out.index_values.iter().map(|v| v[0].get_int64()).collect();
+    assert_eq!(got, vec![1, 2]);
+
+    // The partitioned table: values are mapped to partitions (D06.4) ...
+    let t = with_partitions(table());
+    let mut p = batch_of(t.clone());
+    p.index_info = Some(Arc::clone(&t.indices.as_ref().unwrap()[0]));
+    p.index_values = vec![vec![tidb_types::datum::new_int_datum(1)]];
+    assert_eq!(blocked_by(&prune(&p).unwrap_err()), Some("D06.4"));
+    // ... unless the index is global, which reads the table ID.
+    let mut idx = (*t.indices.as_ref().unwrap()[0]).clone();
+    idx.global = true;
+    p.index_info = Some(Arc::new(idx));
+    let (out, _) = prune(&p).unwrap();
+    assert_eq!(out.index_values.len(), 1);
+}

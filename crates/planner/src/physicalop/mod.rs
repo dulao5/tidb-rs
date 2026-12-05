@@ -88,6 +88,7 @@ pub fn clone_node_calls() -> u64 {
 pub fn physical_plan_reads_kv(plan: &dyn PhysicalPlan) -> bool {
     match plan.kind() {
         PhysicalKind::PointGet
+        | PhysicalKind::BatchPointGet
         | PhysicalKind::TableReader
         | PhysicalKind::TableScan
         | PhysicalKind::IndexReader

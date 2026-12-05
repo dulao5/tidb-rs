@@ -93,8 +93,8 @@ fn downcast_mut<T: 'static>(p: &mut PhysicalPlanRef) -> &mut T {
 /// If the child's task is cop task, some operator may close this task and return a new
 /// rootTask.
 ///
-/// Go's `PointGetPlan.Attach2Task` returns a nil task (a point get is never attached: it is a
-/// task of its own); a nil task has no value here, so that arm panics, as the caller's first
+/// Go's `PointGetPlan.Attach2Task` and `BatchPointGetPlan.Attach2Task` return a nil task (a
+/// point get is never attached: it is a task of its own); a nil task has no value here, so that arm panics, as the caller's first
 /// use of Go's nil task would.
 // glue: dispatch (Go base.PhysicalPlan.Attach2Task)
 pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Result<Task, Error> {
@@ -109,7 +109,7 @@ pub fn attach2_task(ctx: &PlanCtx<'_>, p: PhysicalPlanRef, tasks: &[Task]) -> Re
         PhysicalKind::HashAgg => attach2_task_hash_agg(ctx, p, tasks),
         PhysicalKind::HashJoin => attach2_task_hash_join(ctx, p, tasks),
         PhysicalKind::MergeJoin => attach2_task_merge_join(ctx, p, tasks),
-        PhysicalKind::PointGet => {
+        PhysicalKind::PointGet | PhysicalKind::BatchPointGet => {
             panic!("runtime error: invalid memory address or nil pointer dereference")
         }
         _ => crate::physicalop::base_physical_plan::attach2_task(ctx, p, tasks),

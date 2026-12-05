@@ -90,7 +90,7 @@ use tidb_planner::core::common_plans::{Explain, Simple};
 use tidb_planner::core::physical_plans::{
     PhysicalHashAgg, PhysicalSort, PhysicalStreamAgg, PhysicalTopN,
 };
-use tidb_planner::core::point_get_plan::PointGetPlan;
+use tidb_planner::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use tidb_planner::util::byitem::ByItems;
 
 use crate::aggfuncs;
@@ -198,6 +198,18 @@ impl ExecutorBuilder {
                 return None;
             };
             return self.build_point_get(sctx, pg).await;
+        }
+        if v.kind() == PhysicalKind::BatchPointGet {
+            // b.buildBatchPointGet(v): `case *plannercore.BatchPointGetPlan`.
+            let Some(bpg) = v.as_any().downcast_ref::<BatchPointGetPlan>() else {
+                // A plan whose kind is BatchPointGet is a BatchPointGetPlan (only a test mock
+                // is not).
+                self.err = Some(Error::plain(
+                    "a BatchPointGet plan that is not a *core.BatchPointGetPlan".to_owned(),
+                ));
+                return None;
+            };
+            return self.build_batch_point_get(sctx, bpg).await;
         }
         if v.kind() == PhysicalKind::TableReader {
             // b.buildTableReader(v): `case *plannercore.PhysicalTableReader`.
@@ -314,7 +326,7 @@ impl ExecutorBuilder {
         }
         // glue: stub, blocked-by:D12.1, D12.0 (the buildXxx of each executor)
         let (block, what) = match v.kind() {
-            PhysicalKind::PointGet => unreachable!("built above"),
+            PhysicalKind::PointGet | PhysicalKind::BatchPointGet => unreachable!("built above"),
             // A plan of these kinds that is not their physical plan type (only a test mock):
             // Go's type switch takes the `default` branch.
             PhysicalKind::Limit

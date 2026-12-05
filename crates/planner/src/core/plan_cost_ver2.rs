@@ -4,8 +4,8 @@
 //! `specs/D10.5-cost-model/spec.md`): `getPlanCost`, `GetPlanCostVer2` of Selection,
 //! Projection, TableScan, IndexScan, TableReader, IndexReader, IndexLookUpReader, Sort, TopN,
 //! PhysicalStreamAgg, PhysicalHashAgg, PhysicalMergeJoin, PhysicalHashJoin (VS-Join work item
-//! VSJ-03) and the point get, the formula helpers and the factor table. The other operators
-//! (index joins, MPP, CTE, the batch point get) are not ported yet: their nodes cannot exist,
+//! VSJ-03), the point get and the batch point get (VSJ-06), the formula helpers and the
+//! factor table. The other operators (index joins, MPP, CTE) are not ported yet: their nodes cannot exist,
 //! so the arms of the type switches below that name them are left out (each place says
 //! which).
 //!
@@ -49,7 +49,7 @@ use crate::core::physical_plans::{
     PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::plan_cost_ver1::{get_cardinality, get_tbl_stats, has_cost_flag, modelVer2};
-use crate::core::point_get_plan::PointGetPlan;
+use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::core::task::get_avg_row_size;
 use crate::physicalop::BasePhysicalPlan;
 use crate::planctx::PlanCtx;
@@ -1049,8 +1049,40 @@ impl PointGetPlan {
     }
 }
 
-// `BatchPointGetPlan.GetPlanCostVer2`, `PhysicalCTE.GetPlanCostVer2`,
-// `indexJoinSeekingCostVer2`: not ported (see the module doc).
+impl BatchPointGetPlan {
+    /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
+    ///
+    /// As the point get's: the memo is the embedded `BasePhysicalPlan`'s, and an empty
+    /// `accessCols` is Go's nil (the fast plan does not set it; `FindBestTask` sets the
+    /// accessed columns of the table or the index, never an empty list).
+    // go: BatchPointGetPlan.GetPlanCostVer2 L2 (an empty accessCols is Go's nil)
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        if let Some(c) = cached_cost(&self.base, option) {
+            return Ok(c);
+        }
+
+        if self.access_cols.is_empty() {
+            // from fast plan code path
+            set_cost(&self.base, ZeroCostVer2.clone())?;
+            return Ok(ZeroCostVer2.clone());
+        }
+        let rows = get_cardinality(ctx, self, option.cost_flag);
+        let row_size = get_avg_row_size(stats_of(self), &self.schema.columns);
+        let net_factor = get_task_net_factor_ver2(self, task_type);
+
+        set_cost(
+            &self.base,
+            net_cost_ver2(option, rows, row_size, net_factor),
+        )
+    }
+}
+
+// `PhysicalCTE.GetPlanCostVer2`, `indexJoinSeekingCostVer2`: not ported (see the module doc).
 
 // go: scanCostVer2 L1
 pub fn scan_cost_ver2(

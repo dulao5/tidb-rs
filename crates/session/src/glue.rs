@@ -60,6 +60,15 @@ impl PlanInfo for PhysicalPlanInfo<'_> {
     fn plan_kind(&self) -> PlanKind<'_> {
         match self.plan.kind() {
             PhysicalKind::PointGet => PlanKind::PointGet { lock: false },
+            // `*plannercore.BatchPointGetPlan` with its `Lock` (a locking read stops at the
+            // executor builder's for-update snapshot, block X).
+            PhysicalKind::BatchPointGet => PlanKind::BatchPointGet {
+                lock: self
+                    .plan
+                    .as_any()
+                    .downcast_ref::<tidb_planner::core::point_get_plan::BatchPointGetPlan>()
+                    .is_some_and(|p| p.lock),
+            },
             _ => PlanKind::Physical {
                 children: self.children.iter().map(|c| c as &dyn PlanInfo).collect(),
                 is_lock: false,

@@ -299,4 +299,9 @@ impl SnapshotRuntimeStats {
     pub fn get_cmd_rpc_count_get(&self) -> i64 {
         0
     }
+    /// `GetCmdRPCCount(tikvrpc.CmdBatchGet)`: no RPC counted.
+    // glue: client-go SnapshotRuntimeStats.GetCmdRPCCount
+    pub fn get_cmd_rpc_count_batch_get(&self) -> i64 {
+        0
+    }
 }

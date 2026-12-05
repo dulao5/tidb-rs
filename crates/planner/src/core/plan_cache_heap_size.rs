@@ -35,7 +35,7 @@ use crate::core::physical_plans::{
     PhysicalTopN,
 };
 use crate::core::plan_cache_utils::PlanCacheValue;
-use crate::core::point_get_plan::PointGetPlan;
+use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::property::MPPPartitionColumn;
 use crate::util::ByItems;
 
@@ -165,6 +165,12 @@ impl HeapSizer {
                     return; // a test double of the kind
                 };
                 self.point_get(x);
+            }
+            PhysicalKind::BatchPointGet => {
+                let Some(x) = any.downcast_ref::<BatchPointGetPlan>() else {
+                    return; // a test double of the kind
+                };
+                self.batch_point_get(x);
             }
             PhysicalKind::TableReader => {
                 let Some(x) = any.downcast_ref::<PhysicalTableReader>() else {
@@ -471,6 +477,80 @@ impl HeapSizer {
         self.bytes += (x.idx_col_lens.capacity() * size_of::<isize>()) as i64;
         self.exprs(&x.access_conditions);
         self.names(&x.output_names);
+        // `columns` are the table's ColumnInfos (InfoSchema metadata): only the vector.
+        self.bytes += (x.columns.capacity() * size_of::<usize>()) as i64;
+        self.bytes += x.unfold_from_wild_card.capacity() as i64;
+        self.bytes += (x.cols_in_where_clause.capacity() * size_of::<String>()) as i64;
+        for s in &x.cols_in_where_clause {
+            self.bytes += s.capacity() as i64;
+        }
+        self.bytes += (x.access_cols.capacity() * size_of::<usize>()) as i64;
+        for c in &x.access_cols {
+            self.column(c);
+        }
+    }
+
+    // glue: A3 spec §3.5
+    fn constant(&mut self, c: &Arc<tidb_expression::constant::Constant>) {
+        if self.first(c) {
+            self.bytes += size_of::<tidb_expression::constant::Constant>() as i64 + ARC_HEADER;
+            self.datum_heap(&c.value);
+            self.field_type_heap(&c.ret_type);
+        }
+    }
+
+    // glue: A3 spec §3.5
+    fn field_type(&mut self, ft: &Arc<FieldType>) {
+        if self.first(ft) {
+            self.bytes += size_of::<FieldType>() as i64 + ARC_HEADER;
+            self.field_type_heap(ft);
+        }
+    }
+
+    // glue: A3 spec §3.5 (the heap of a BatchPointGetPlan)
+    fn batch_point_get(&mut self, x: &BatchPointGetPlan) {
+        self.bytes += (x.probe_parents.capacity() * size_of::<crate::PhysicalPlanRef>()) as i64;
+        for pp in &x.probe_parents {
+            self.plan(pp);
+        }
+        self.bytes += (x.partition_names.capacity() * size_of::<CIStr>()) as i64;
+        for n in &x.partition_names {
+            self.cistr(n);
+        }
+        self.bytes += x.db_name.capacity() as i64;
+        self.schema(&x.schema);
+        self.names(&x.names);
+        // The handles of a batch point get are int handles (no heap of their own).
+        self.bytes += (x.handles.capacity() * size_of::<tidb_kv::key::Handle>()) as i64;
+        if let Some(ft) = &x.handle_type {
+            self.field_type(ft);
+        }
+        self.bytes += (x.handle_params.capacity() * size_of::<usize>()) as i64;
+        for c in x.handle_params.iter().flatten() {
+            self.constant(c);
+        }
+        self.bytes += (x.index_values.capacity() * size_of::<Vec<Datum>>()) as i64;
+        for vals in &x.index_values {
+            self.datums(vals);
+        }
+        self.bytes += (x.index_value_params.capacity() * size_of::<Vec<usize>>()) as i64;
+        for params in &x.index_value_params {
+            self.bytes += (params.capacity() * size_of::<usize>()) as i64;
+            for c in params.iter().flatten() {
+                self.constant(c);
+            }
+        }
+        self.bytes += (x.index_col_types.capacity() * size_of::<usize>()) as i64;
+        for ft in x.index_col_types.iter().flatten() {
+            self.field_type(ft);
+        }
+        self.exprs(&x.access_conditions);
+        self.bytes += (x.idx_cols.capacity() * size_of::<usize>()) as i64;
+        for c in &x.idx_cols {
+            self.column(c);
+        }
+        self.bytes += (x.idx_col_lens.capacity() * size_of::<isize>()) as i64;
+        self.bytes += (x.partition_idxs.capacity() * size_of::<isize>()) as i64;
         // `columns` are the table's ColumnInfos (InfoSchema metadata): only the vector.
         self.bytes += (x.columns.capacity() * size_of::<usize>()) as i64;
         self.bytes += x.unfold_from_wild_card.capacity() as i64;

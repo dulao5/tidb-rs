@@ -24,7 +24,7 @@ use crate::cardinality::row_size::get_avg_row_size_with_vars;
 use crate::core::physical_plans::{
     PhysicalIndexReader, PhysicalIndexScan, PhysicalTableReader, PhysicalTableScan,
 };
-use crate::core::point_get_plan::PointGetPlan;
+use crate::core::point_get_plan::{BatchPointGetPlan, PointGetPlan};
 use crate::planctx::PlanCtx;
 use crate::util::costusage::CostFlagUseTrueCardinality;
 
@@ -46,6 +46,18 @@ impl PointGetPlan {
         Err(blocked(
             "D10.5",
             "the row size of a point get (tidb_replica_read=closest-adaptive)",
+        ))
+    }
+}
+
+impl BatchPointGetPlan {
+    /// `GetAvgRowSize` (`plan_cost_ver1.go`, D10.5): the row size estimate of the
+    /// closest-adaptive replica read adjuster (cardinality of the accessed columns).
+    // glue: stub of BatchPointGetPlan.GetAvgRowSize, blocked-by:D10.5 (row size of a batch point get for tidb_replica_read=closest-adaptive)
+    pub fn get_avg_row_size(&self) -> Result<f64, Error> {
+        Err(blocked(
+            "D10.5",
+            "the row size of a batch point get (tidb_replica_read=closest-adaptive)",
         ))
     }
 }

@@ -15,5 +15,6 @@ spec：[spec.md](spec.md)。状态截至 2026-11-15：第 1 部分（VS1-11）�
 
 ## 块内其余（`blocked-by:D10.8`）
 
-- `BatchPointGetPlan`（`tryWhereIn2BatchPointGet`、`newBatchPointGetPlan` 及方法）：VS1 不做
+- [x] `BatchPointGetPlan`（`tryWhereIn2BatchPointGet`、`newBatchPointGetPlan` 及方法，含一般路径 `convertToBatchPointGet`）：VS-Join 工作项 VSJ-06 已移植（spec §9）；EXPLAIN 归 VSJ-07；分区表的 `getPartitionIdxs` / `getHashOrKeyPartitionColumnName` 仍是 `blocked-by:D06.4`
+- [ ] 批量点查新字段的 `fastplan` / `findbest` / `postprocess` 向量（tracker CI 重新生成 amd64 与 arm64 后提交，spec §9.6）
 - 点更新 / 点删除（`tryUpdatePointPlan`、`tryDeletePointPlan` 等）：写路径，`blocked-by:X`

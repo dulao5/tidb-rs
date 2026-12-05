@@ -1246,26 +1246,29 @@ fn avoid_column_evaluator_for_proj_below_union(p: PhysicalPlanRef) -> PhysicalPl
 
 /// eliminateUnionScanAndLock set lock property for PointGet and BatchPointGet and eliminates UnionScan and Lock.
 ///
-/// `PhysicalLock`, `PhysicalUnionScan` and `BatchPointGetPlan` are not ported (the lock
-/// operator D09.14, the union scan of dirty transactions, the batch point get D10.8): with
-/// neither a lock nor a union scan in the plan, Go returns the plan unchanged.
-// go: eliminateUnionScanAndLock L2 (the Lock / UnionScan / BatchPointGet arms come with those operators)
+/// `PhysicalLock` and `PhysicalUnionScan` are not ported (the lock operator D09.14, the
+/// union scan of dirty transactions): with neither a lock nor a union scan in the plan, Go
+/// returns the plan unchanged.
+// go: eliminateUnionScanAndLock L2 (the Lock / UnionScan arms come with those operators)
 fn eliminate_union_scan_and_lock(
     ctx: &PlanCtx<'_>,
     p: PhysicalPlanRef,
 ) -> Result<PhysicalPlanRef, Error> {
     let _ = ctx;
     let mut point_get = false;
+    let mut batch_point_get = false;
     iterate_physical_plan(&p, &mut |p| {
         if p.children().len() > 1 {
             return false;
         }
-        if p.kind() == PhysicalKind::PointGet {
-            point_get = true;
+        match p.kind() {
+            PhysicalKind::PointGet => point_get = true,
+            PhysicalKind::BatchPointGet => batch_point_get = true,
+            _ => {}
         }
         true
     });
-    if !point_get {
+    if !point_get && !batch_point_get {
         return Ok(p);
     }
     // physLock == nil && unionScan == nil: neither operator is ported.
@@ -1332,8 +1335,8 @@ fn disable_reuse_chunk_if_needed(ctx: &mut PlanCtx<'_>, plan: &PhysicalPlanRef) 
 /// chunk owned by the current statement, so higher-level physical operators only decide whether the
 /// traversal should continue.
 ///
-/// The index readers and the batch point get are not ported operators.
-// go: checkSkipReuseChunkForOverlongType L2 (the index reader / index lookup / index merge / batch point get arms come with those operators)
+/// The index merge reader is not a ported operator.
+// go: checkSkipReuseChunkForOverlongType L2 (the index merge arm comes with that operator)
 fn check_skip_reuse_chunk_for_overlong_type(
     ctx: &mut PlanCtx<'_>,
     plan: &PhysicalPlanRef,
@@ -1342,7 +1345,8 @@ fn check_skip_reuse_chunk_for_overlong_type(
         PhysicalKind::TableReader
         | PhysicalKind::IndexReader
         | PhysicalKind::IndexLookUpReader
-        | PhysicalKind::PointGet => {
+        | PhysicalKind::PointGet
+        | PhysicalKind::BatchPointGet => {
             if should_skip_reuse_chunk_for_physical_plan(ctx, &**plan) {
                 ctx.vars.clear_alloc(None, false);
                 return (true, false);
@@ -1491,7 +1495,7 @@ fn has_usable_overlong_type_size_stats(
 /// estimate together with a flag indicating whether the caller may use observed average row sizes.
 /// Point gets and batch point gets have an exact operator-level row bound. Non-point readers only
 /// enter the relaxed path when row-count stats are trusted.
-// go: estimateReusableChunkRowsForOverlongType L2 (the batch point get and index reader arms come with those operators)
+// go: estimateReusableChunkRowsForOverlongType L2 (the index merge reader arm comes with that operator)
 fn estimate_reusable_chunk_rows_for_overlong_type(plan: &dyn PhysicalPlan) -> (f64, bool) {
     let Some(stats_info) = plan.stats_info() else {
         return (0.0, false);
@@ -1502,6 +1506,10 @@ fn estimate_reusable_chunk_rows_for_overlong_type(plan: &dyn PhysicalPlan) -> (f
 
     match plan.kind() {
         PhysicalKind::PointGet => (stats_info.row_count.ceil(), true),
+        PhysicalKind::BatchPointGet => match &stats_info.hist_coll {
+            Some(h) if !h.pseudo => (stats_info.row_count.ceil(), true),
+            _ => (stats_info.row_count.ceil(), false),
+        },
         PhysicalKind::TableReader | PhysicalKind::IndexReader | PhysicalKind::IndexLookUpReader => {
             // Non-point readers only take the relaxed path when row-count stats are trusted.
             match &stats_info.hist_coll {

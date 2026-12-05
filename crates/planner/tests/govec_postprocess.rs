@@ -92,12 +92,9 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     ("missing D09.1", 18),
     // Partitioned tables (table tp).
     ("missing D09.12", 18),
-    // BatchPointGet (`id = 3 OR id = 9`).
-    ("missing D10.8", 6),
     ("plan D08.6", 4),
     ("plan D09.1", 6),
     ("plan D09.12", 6),
-    ("plan D10.8", 2),
 ];
 
 fn vectors() -> String {
@@ -417,8 +414,35 @@ fn has_join(p: &dyn PhysicalPlan) -> bool {
         || p.children().iter().any(|c| has_join(&**c))
 }
 
+/// Go's ppHasPointGet: `PointGetPlan.ToPB` (and `BatchPointGetPlan.ToPB`) return a nil
+/// executor, which the Rust `ToPB` dispatch cannot (it returns an executor or an error; the
+/// point gets' own `to_pb` give `None`), so the root ToPB of a node over one is not dumped.
 fn has_point_get(p: &dyn PhysicalPlan) -> bool {
-    p.kind() == PhysicalKind::PointGet || p.children().iter().any(|c| has_point_get(&**c))
+    matches!(
+        p.kind(),
+        PhysicalKind::PointGet | PhysicalKind::BatchPointGet
+    ) || p.children().iter().any(|c| has_point_get(&**c))
+}
+
+/// Whether a Go plan dump has a batch point get node.
+fn go_has_batch_point_get(v: &Value) -> bool {
+    v["tp"] == "Batch_Point_Get"
+        || v["children"]
+            .as_array()
+            .is_some_and(|cs| cs.iter().any(go_has_batch_point_get))
+}
+
+/// The vectors made before the batch point get was ported (VSJ-06) dump the root ToPB of a
+/// node over a batch point get (Go's child is nil); the generator now leaves it out as for
+/// a point get (`has_point_get`).
+fn without_batch_point_get_pb(out: &Value) -> std::borrow::Cow<'_, Value> {
+    if out.get("plan").is_some_and(go_has_batch_point_get) && out["plan"].get("pb").is_some() {
+        let mut o = out.clone();
+        o["plan"].as_object_mut().unwrap().remove("pb");
+        std::borrow::Cow::Owned(o)
+    } else {
+        std::borrow::Cow::Borrowed(out)
+    }
 }
 
 fn build_pb_ctx(ctx: &PlanCtx<'_>) -> BuildPBContext {
@@ -1164,6 +1188,7 @@ fn govec_postprocess() {
             }
             Outcome::Value(v) => v,
         };
+        let out = &*without_batch_point_get_pb(out);
         if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
         } else {
