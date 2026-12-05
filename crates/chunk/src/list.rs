@@ -127,6 +127,13 @@ impl List {
         &self.chunks[chk_idx]
     }
 
+    /// The chunk at `chk_idx`, mutable (Go's `GetChunk` returns a pointer the caller may
+    /// write through: the index join's outer filter evaluates on it).
+    // glue: List.GetChunk through a mutable reference (Go returns *Chunk)
+    pub fn get_chunk_mut(&mut self, chk_idx: usize) -> &mut Chunk {
+        &mut self.chunks[chk_idx]
+    }
+
     /// AppendRow appends a row to the List, the row is copied to the List.
     // go: List.AppendRow L1
     pub fn append_row(&mut self, row: Row<'_>) -> Result<RowPtr, Error> {

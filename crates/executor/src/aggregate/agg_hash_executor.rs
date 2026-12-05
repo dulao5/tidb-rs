@@ -69,11 +69,10 @@ use super::agg_hash_partial_worker::HashAggPartialWorker;
 use super::agg_spill::{
     AggSpillDiskAction, ParallelAggSpillDiskAction, ParallelHashAggSpillHelper, new_spill_helper,
 };
-use super::agg_util::{
-    AggWorkerStat, HashAggRuntimeStats, get_buffer, get_group_key, recovery_hash_agg,
-};
+use super::agg_util::{AggWorkerStat, HashAggRuntimeStats, get_buffer, recovery_hash_agg};
 use super::core::{
-    AggCtx, GroupTable, HashAggFinalCore, HashAggPartialCore, HashAggUnparallelCore, L1GroupTable,
+    AggCtx, HashAggFinalCore, HashAggPartialCore, HashAggUnparallelCore, KernelCtx, KernelTable,
+    Partitions,
 };
 
 /// `HashAggInput` indicates the input chunk recycled between the data fetcher and a specific
@@ -158,9 +157,10 @@ pub struct HashAggExec {
     pub final_agg_funcs: Vec<Option<Arc<dyn AggFunc>>>,
     /// The single-threaded algorithm state (`partialResultMap`, `groupSet`, `groupKeys`,
     /// `cursor4GroupKey`).
-    unparallel_core: HashAggUnparallelCore<L1GroupTable>,
+    unparallel_core: HashAggUnparallelCore,
+    /// The group-table kernel and its hash seed, both set in `Open` (N6).
+    pub(crate) kernel: KernelCtx,
     pub group_by_items: Vec<ExprRef>,
-    group_key_buffer: Vec<Vec<u8>>,
 
     // Parallel execution channels and workers (populated in initForParallelExec, moved into
     // tasks in prepare4ParallelExec).
@@ -243,8 +243,8 @@ pub fn new_hash_agg_exec(
         partial_agg_funcs: Vec::new(),
         final_agg_funcs: Vec::new(),
         unparallel_core: HashAggUnparallelCore::new(),
+        kernel: KernelCtx::Faithful,
         group_by_items,
-        group_key_buffer: Vec::new(),
         finish_rx: None,
         final_output_tx: None,
         final_output_rx: None,
@@ -525,6 +525,7 @@ impl HashAggExec {
         }
 
         self.mem_tracker.reset()?;
+        self.kernel.open().map_err(Error::plain)?;
 
         if self.track_aggregate_memory_usage
             && let Some(parent) = &ctx.stmt.mem_tracker
@@ -563,10 +564,9 @@ impl HashAggExec {
     // go: HashAggExec.initForUnparallelExec L2 (A1: TrackedAlloc containers; session tracker optional per spec §8.2 decision 6; no failpoint)
     fn init_for_unparallel_exec(&mut self, ctx: &ExecCtx) -> Result<(), Error> {
         let alloc = self.col_alloc();
-        self.unparallel_core.reset(alloc);
+        self.unparallel_core.reset(alloc, &self.kernel);
         self.checkpoint_mem()?;
 
-        self.group_key_buffer = Vec::with_capacity(8);
         let child_result = exec::try_new_cache_chunk(self.base.base.meta.children(0).as_ref());
         let child_mem = child_result.memory_usage();
         self.child_result = Some(child_result);
@@ -622,7 +622,7 @@ impl HashAggExec {
         partial_concurrency: usize,
         final_concurrency: usize,
         partial_input_rxs: Vec<mpsc::Receiver<Chunk>>,
-        partial_output_txs: &[mpsc::Sender<L1GroupTable>],
+        partial_output_txs: &[mpsc::Sender<KernelTable>],
     ) -> Result<(), Error> {
         let mut mem_usage: i64 = 0;
         let mem_tracker = Arc::clone(&self.mem_tracker);
@@ -662,10 +662,11 @@ impl HashAggExec {
             // Each worker allocates through its own account of the operator's tracker, and
             // flushes it before its checkpoints (N6 step 0b).
             let alloc = alloc.new_account();
-            let mut partial_results_map = Vec::with_capacity(final_concurrency);
-            for _ in 0..final_concurrency {
-                partial_results_map.push(L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone())));
-            }
+            let partial_results_map = Partitions::new_in(
+                &self.kernel,
+                final_concurrency,
+                ColAlloc::Tracked(alloc.clone()),
+            );
             let (partial_results_buffer, group_key_buf) = get_buffer();
             let mut base_worker = new_base_hash_agg_worker(
                 finish_rx.clone(),
@@ -739,7 +740,7 @@ impl HashAggExec {
         &mut self,
         ctx: &ExecCtx,
         final_concurrency: usize,
-        partial_output_rxs: Vec<mpsc::Receiver<L1GroupTable>>,
+        partial_output_rxs: Vec<mpsc::Receiver<KernelTable>>,
     ) -> Result<(), Error> {
         let mem_tracker = Arc::clone(&self.mem_tracker);
         let alloc = self.alloc.clone();
@@ -784,7 +785,7 @@ impl HashAggExec {
 
             let worker = HashAggFinalWorker {
                 base: base_worker,
-                core: HashAggFinalCore::new(L1GroupTable::new_in(ColAlloc::Tracked(alloc.clone()))),
+                core: HashAggFinalCore::new_in(ColAlloc::Tracked(alloc.clone()), &self.kernel),
                 input_rx,
                 output_tx: final_output_tx.clone(),
                 final_result_holder_rx: holder_rx,
@@ -1267,7 +1268,7 @@ impl HashAggExec {
         self.unparallel_core.rewind();
         self.drop_unparallel_tracked_state();
         let alloc = self.col_alloc();
-        self.unparallel_core.reset(alloc);
+        self.unparallel_core.reset(alloc, &self.kernel);
         self.prepared = false;
         let num_chunks = self
             .data_in_disk
@@ -1321,22 +1322,6 @@ impl HashAggExec {
                 return Ok(());
             }
 
-            let buf = std::mem::take(&mut self.group_key_buffer);
-            let child_ref = self.child_result.as_ref().expect(CHILD_RESULT);
-            let loc = ctx.stmt.time_zone();
-            let err_ctx = ctx.stmt.err_ctx();
-            self.group_key_buffer = get_group_key(
-                &*self.eval_ctx,
-                &err_ctx,
-                &loc,
-                self.enable_vectorized_expression,
-                &self.eval_state,
-                &mut self.rpn,
-                child_ref,
-                buf,
-                &self.group_by_items,
-            )?;
-
             let mut sel: Vec<usize> = Vec::with_capacity(num_rows);
             let child_ref = self.child_result.as_ref().expect(CHILD_RESULT);
             let agg = AggCtx {
@@ -1345,8 +1330,11 @@ impl HashAggExec {
                 mem_tracker: &self.mem_tracker,
             };
             self.unparallel_core.update_chunk(
+                ctx,
                 child_ref,
-                &self.group_key_buffer,
+                &self.group_by_items,
+                self.enable_vectorized_expression,
+                &mut self.rpn,
                 &self.in_spill_mode,
                 &agg,
                 &*self.eval_ctx,

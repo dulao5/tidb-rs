@@ -372,6 +372,7 @@ impl Executor for TableDualExec {
 }
 
 /// selectionExecutorContext is the execution context for the `SelectionExec`
+#[derive(Clone)]
 pub struct SelectionExecutorContext {
     /// `nil` (no statement tracker: contexts that did not run `ResetContextOfStmt`) is `None`.
     pub(crate) stmt_mem_tracker: Option<Arc<Tracker>>,
@@ -490,7 +491,7 @@ impl Executor for SelectionExec {
 
 impl SelectionExec {
     // go: SelectionExec.open L1
-    fn open_inner(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
+    pub(crate) fn open_inner(&mut self, _ctx: &ExecCtx) -> Result<(), Error> {
         let mem_tracker = match &self.mem_tracker {
             Some(t) => {
                 t.reset()?;

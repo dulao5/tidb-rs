@@ -553,7 +553,7 @@ fn run_group_key(cfg: &Value) -> (Value, Option<Error>) {
     let err_ctx = sctx.vars.stmt_ctx().err_ctx();
     let st = EvalState::default();
     let mut rpn = RpnState::default();
-    match get_group_key(
+    let res = get_group_key(
         &*eval_ctx,
         &err_ctx,
         &loc,
@@ -563,7 +563,24 @@ fn run_group_key(cfg: &Value) -> (Value, Option<Error>) {
         &c,
         Vec::new(),
         &group_by,
-    ) {
+    );
+    // The flat kernel's key batch (N6 spec §6.1 C3) has the same bytes and error.
+    let batch = crate::aggregate::tests::key_batch_of(
+        &*eval_ctx,
+        &err_ctx,
+        &loc,
+        vec_enabled,
+        &st,
+        &mut rpn,
+        &c,
+        &group_by,
+    );
+    assert_eq!(
+        batch.as_ref().map_err(|e| e.to_string()),
+        res.as_ref().map_err(|e| e.to_string()),
+        "key batch differs from GetGroupKey"
+    );
+    match res {
         Ok(keys) => {
             let encoded: Vec<Value> = keys.iter().map(|k| json!(hex(k))).collect();
             (json!({"keys": encoded}), None)
@@ -935,14 +952,18 @@ async fn replay(path: &str) {
     eprintln!("{path}: {} records", lines.len());
 }
 
+/// Replays the vectors under each hash aggregation kernel (N6 spec §6.1 C1).
 #[tokio::test]
 async fn govec_aggexec() {
-    match std::env::var("GOVEC_AGGEXEC_FILES") {
-        Ok(files) => {
-            for f in files.split(',').filter(|f| !f.is_empty()) {
-                replay(f).await;
+    for k in crate::aggregate::tests::KERNELS {
+        let _g = crate::aggregate::tests::KernelGuard::set(k);
+        match std::env::var("GOVEC_AGGEXEC_FILES") {
+            Ok(files) => {
+                for f in files.split(',').filter(|f| !f.is_empty()) {
+                    replay(f).await;
+                }
             }
+            Err(_) => replay(&vectors("aggexec")).await,
         }
-        Err(_) => replay(&vectors("aggexec")).await,
     }
 }

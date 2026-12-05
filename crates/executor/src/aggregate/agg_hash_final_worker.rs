@@ -33,7 +33,7 @@ use super::agg_spill::ParallelHashAggSpillHelper;
 use super::agg_util::{
     AggWorkerStat, recovery_hash_agg, update_exec_time, update_wait_time, update_worker_time,
 };
-use super::core::{HashAggFinalCore, L1GroupTable};
+use super::core::{HashAggFinalCore, KernelTable};
 
 /// Checkpoint stride for per-group loops in the final worker (spec §4.7, N3-A1 §3.1 item 5):
 /// the KILL check (and cooperative yield) runs before group 0, 100, 200, ... of each loop.
@@ -86,8 +86,8 @@ pub struct HashAggFinalWorker {
     pub(crate) base: BaseHashAggWorker,
 
     /// The synchronous algorithm state (the result table).
-    pub(crate) core: HashAggFinalCore<L1GroupTable>,
-    pub(crate) input_rx: mpsc::Receiver<L1GroupTable>,
+    pub(crate) core: HashAggFinalCore,
+    pub(crate) input_rx: mpsc::Receiver<KernelTable>,
     pub(crate) output_tx: mpsc::Sender<AfFinalResult>,
     pub(crate) final_result_holder_rx: mpsc::Receiver<Chunk>,
     pub(crate) final_result_holder_tx: mpsc::Sender<Chunk>,
@@ -99,7 +99,7 @@ pub struct HashAggFinalWorker {
 
 impl HashAggFinalWorker {
     // go: HashAggFinalWorker.getPartialInput L2 (async tokio::select!; WaitTimeGuard for defer updateWaitTime)
-    async fn get_partial_input(&mut self) -> Option<L1GroupTable> {
+    async fn get_partial_input(&mut self) -> Option<KernelTable> {
         let _wait_guard = WaitTimeGuard {
             stats: self.base.stats.as_deref(),
             start: Instant::now(),
@@ -111,7 +111,7 @@ impl HashAggFinalWorker {
     }
 
     // go: HashAggFinalWorker.mergeInputIntoResultMap L2 (async: CheckpointStride in merge loop per spec §4.7; A1 TrackedAlloc checkpoint; fast path skips empty input maps)
-    async fn merge_input_into_result_map(&mut self, input: L1GroupTable) -> Result<(), Error> {
+    async fn merge_input_into_result_map(&mut self, input: KernelTable) -> Result<(), Error> {
         // Fast paths (empty input; first input becomes the result table) in `begin_merge`.
         let Some(mut src) = self.core.begin_merge(input) else {
             return Ok(());

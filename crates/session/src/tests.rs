@@ -793,9 +793,9 @@ fn every_fallback_point_restores_the_session() {
         ("after Compile (join executor boundary stub)", |s| {
             // A join is built on the new stack (the join builder, D09.3), passes the logical
             // rules (its part B) and the physical join enumeration (D10.3; with pseudo
-            // statistics the primary-key equality picks an index join, VSJ-05a), and stops
-            // at the executor builder (D12.0; the index join executors are VSJ-05b) before
-            // any executor opens.
+            // statistics both sides are ordered by the primary key and the cheapest plan is a
+            // merge join), and stops at the executor builder (D12.0: the merge join executor
+            // is not ported; the index join executors are, D12.7) before any executor opens.
             let sql = "SELECT s1.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id = s2.id";
             let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
             assert_eq!(blocked(&e), Some("D12.0"), "{e:?}");

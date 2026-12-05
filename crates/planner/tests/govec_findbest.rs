@@ -95,8 +95,10 @@ const EXPECTED_BLOCKED: &[(&str, usize)] = &[
     // ExhaustPhysicalPlans of LogicalWindow.
     ("D10.3", 52),
     // `OR` conditions over two or more paths, or multi-valued indexes: index merge paths
-    // (6 of them with `IN`, which build since the IN function class, D08.9, is ported).
-    ("D10.7", 66),
+    // (6 of them with `IN`, which build since the IN function class, D08.9, is ported); 35 of
+    // them are the index join records with an OR of constants on an inner index column
+    // (7 queries x 5 options).
+    ("D10.7", 101),
 ];
 
 fn vectors() -> String {

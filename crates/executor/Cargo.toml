@@ -12,6 +12,9 @@ publish.workspace = true
 async-trait = { workspace = true }
 # Allocator-aware containers for A1 TrackedAlloc (AggPartialResultMapper, HashAggExec).
 allocator-api2 = "0.2"
+# The flat group table of the HashAgg kernel exception (N6 spec §4.3): its index and hash.
+hashbrown = "0.17.2"
+foldhash = "0.2"
 # Errors (M-ERR).
 tidb-base = { workspace = true }
 # Chunk (D01.7, N5a).
