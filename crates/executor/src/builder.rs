@@ -89,6 +89,7 @@ use crate::join::index_lookup_hash_join::{
 };
 use crate::join::index_lookup_join::{
     IndexJoinExecutorBuilder, IndexLookUpJoin, IndexLookUpJoinParts, new_index_look_up_join,
+    yield_between_phases,
 };
 use crate::join::index_lookup_join_core::{
     IndexJoinLookUpContent, InnerCtx, OuterCtx, OuterFilterCtx,
@@ -3747,7 +3748,7 @@ impl DataReaderBuilder {
     /// The table reader of a task: the prepared reader's copy (Go's `buildNoRangeTableReader`)
     /// reading the task's handles or common handle ranges.
     #[allow(clippy::too_many_arguments)]
-    // go: dataReaderBuilder.buildTableReaderForIndexJoin L2 (the no-range reader is the prepared copy; the partitioned branch is the partitionPruning stub, blocked-by:D09.12 [M-GOCTX])
+    // go: dataReaderBuilder.buildTableReaderForIndexJoin L2 (the no-range reader is the prepared copy; the partitioned branch is the partitionPruning stub, blocked-by:D09.12; a time-sliced yield between building the ranges or handles and building the reader, N3 §3.1 item 5 [M-GOCTX])
     async fn build_table_reader_for_index_join(
         &self,
         v: &PhysicalTableReader,
@@ -3789,11 +3790,13 @@ impl DataReaderBuilder {
                     mem_tracker,
                     Some(interrupt_signal),
                 )?;
+                yield_between_phases().await;
                 return self
                     .build_table_reader_from_kv_ranges(&kv_ctx, e, kv_ranges)
                     .await;
             }
             let (handles, _) = dedup_handles(lookup_contents);
+            yield_between_phases().await;
             return self
                 .build_table_reader_from_handles(&kv_ctx, e, handles, can_reorder_handles)
                 .await
@@ -3824,7 +3827,7 @@ impl DataReaderBuilder {
     /// The index reader of a task: the prepared reader's copy opened over the task's kv
     /// ranges.
     #[allow(clippy::too_many_arguments)]
-    // go: dataReaderBuilder.buildIndexReaderForIndexJoin L2 (the no-range reader is the prepared copy; the global index and partitioned branches are blocked-by:D09.12 [M-GOCTX])
+    // go: dataReaderBuilder.buildIndexReaderForIndexJoin L2 (the no-range reader is the prepared copy; the global index and partitioned branches are blocked-by:D09.12; a time-sliced yield between building the ranges and opening the reader, N3 §3.1 item 5 [M-GOCTX])
     async fn build_index_reader_for_index_join(
         &self,
         v: &PhysicalIndexReader,
@@ -3857,6 +3860,7 @@ impl DataReaderBuilder {
                 Some(interrupt_signal),
             )?;
             let kv_ctx = crate::table_reader::kv_ctx_from_dctx(&e.ctx.dctx);
+            yield_between_phases().await;
             e.open_with_kv_ranges(&kv_ctx, kv_ranges).await?;
             return Ok(Box::new(e));
         }
@@ -3883,7 +3887,7 @@ impl DataReaderBuilder {
     /// The index lookup reader of a task: the prepared reader's copy opened over the task's
     /// kv ranges.
     #[allow(clippy::too_many_arguments)]
-    // go: dataReaderBuilder.buildIndexLookUpReaderForIndexJoin L2 (the no-range reader is the prepared copy; the global index and partitioned branches are blocked-by:D09.12 [M-GOCTX])
+    // go: dataReaderBuilder.buildIndexLookUpReaderForIndexJoin L2 (the no-range reader is the prepared copy; the global index and partitioned branches are blocked-by:D09.12; a time-sliced yield between building the ranges and opening the reader, N3 §3.1 item 5 [M-GOCTX])
     async fn build_index_look_up_reader_for_index_join(
         &self,
         ctx: &ExecCtx,
@@ -3927,6 +3931,7 @@ impl DataReaderBuilder {
                 physical_table_id,
                 key_ranges: kv_range,
             }];
+            yield_between_phases().await;
             e.open_internal(ctx)?;
             return Ok(Box::new(e));
         }

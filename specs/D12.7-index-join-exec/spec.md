@@ -125,6 +125,12 @@
   - `IndexLookUpJoin.Next`：取 task（等 `doneCh`）在外壳；每个外侧行的那一步（`lookUpMatchedInners`、`TryToMatchInners`、`OnMissMatch`、游标）是 Core 的 `join_one_step`，外壳按 Go 的循环调用它直到 `req` 满或 task 做完。
   - index hash join 的 `joinMatchedInnerRow2Chunk` / `doJoinUnordered` / `doJoinInOrder`：在 Go 发送结果 chunk 的地方（`resultCh <- joinResult`）Core 返回 `JoinStep::Full`，游标留在状态里；外壳发出结果、取新 chunk（`getNewJoinResult`）后再调同一个函数，从游标处继续（同 D12.6 §4.2）。匹配行保存为 `RowPtr`，恢复时在剩下的行上重建 `Iterator4Slice`。
 - 结果相同的理由：Core 的每一步与 Go 循环体的一次迭代一一对应，外壳在 Go 收发的位置收发，背压（每个 worker 同时最多 1 个或 4 个结果 chunk）与 Go 相同。
+- **内侧 task 各阶段之间的让出点**（#792，N3 §3.1 第 5 条）：内侧 worker 处理一个 task 的几个同步阶段（`constructLookupContent` 连同其中的 `sortAndDedupLookUpContents`、`buildKvRangesForIndexJoin` 与建内侧读表执行器、`buildLookUpMap`；index hash join 还有 `buildHashTableForOuterResult` 与之后的连接）原来在一次 poll 里连着跑完：等在 `innerCh` 里的下一个 task 收下时不挂起，上一个 task 的 `buildLookUpMap` 也连进来。TPC-H Q3（SF1）上每个 task 这样占住运行时线程约 11 ms（p50，最长 37 ms），超过 10 ms 的 poll 停顿阈值（#787）。外壳在每个阶段之前加一个让出点 `yield_between_phases`：
+  - `IndexLookUpJoin`（`handle_task_body`）：`constructLookupContent` 之前、`fetchInnerResults` 之前、`buildLookUpMap` 之前；
+  - `IndexNestedLoopHashJoin`（`handle_task_body`）：建哈希表之前、`constructLookupContent` 之前、`fetchInnerResults` 之前、连接之前；
+  - builder（`buildTableReaderForIndexJoin`、`buildIndexReaderForIndexJoin`、`buildIndexLookUpReaderForIndexJoin`）：建好 kv 区间（或 `dedupHandles`）之后、建或打开读表执行器之前。
+  
+  让出点就是不带检查的 checkpoint（`tidb_runtime::checkpoint(&())`）：本次 poll 用完时间片（默认 1 ms）才让出，否则只读一次时钟；不做 KILL 检查和内存检查，所以 Go 检查 KILL 与配额的位置不变（`M-KILL` 的检查点仍只在 Go 的位置）。Core 不变，仍是同步的；各阶段的先后、错误的先后与 Go 相同，让出只把一个 task 分到几次 poll 里。一个阶段本身超过阈值时（例如单个 task 的 `constructLookupContent` 很长）要在 Core 里分步，本任务不做，需要时另开 issue。
 
 ### 4.3 内侧执行器在执行时怎么建（N2）
 
@@ -199,12 +205,13 @@ goroutine → `ExecPool` 上的 task（没有池时在当前 runtime 上），�
 ### 5.1 Rust 单测（实际写的，全部通过）
 
 - `crates/base/src/mvmap/mod.rs`：`put_get_len_and_iterate`（同 key 多值按插入顺序、不同 key、空 key、`Len`、`Iterator`）、`fnv_hash_matches_go`、`slices_roll_over`（data slice 超过 64 KiB 换页）。`crates/base/src/gostd/fnv.rs`：`io_write_matches_hasher_write`（`Sum64` 作为 `io::Write`）。
-- `crates/executor/src/join/index_join_tests.rs`（25 个；#770 用一个新测试替换了原来固定 Go 行为的测试，仍是 25 个；#781 加 8 个，共 33 个）：
+- `crates/executor/src/join/index_join_tests.rs`（25 个；#770 用一个新测试替换了原来固定 Go 行为的测试，仍是 25 个；#781 加 8 个，#792 加 2 个，共 35 个）：
   - Core：`hash_join_core_in_order_resumes_at_full_chunks`、`hash_join_core_unordered_resumes_at_full_chunks`（结果 chunk 满时返回 `Full`，下次从断点继续，结果与按定义算出的相同）、`hash_join_core_semi_join_outputs_each_outer_row_once`。
   - 外壳（mock 外侧子执行器 + mock `IndexJoinExecutorBuilder`）：`lookup_join_every_joiner_keeps_the_outer_order`（`IndexLookUpJoin` 的 inner / left outer / semi / anti semi，结果按外侧顺序；结束后 tracker 归零）、`hash_join_every_joiner_in_both_orders`（index hash join 有序与无序）、`small_result_chunks`、`outer_filter_rows_are_unmatched`、`hash_join_incremental_fetch`（`maxRowsPerFetch` 的增量取内侧行）、`errors_and_panics_reach_next`（内侧出错、外侧出错、内侧 panic）、`close_in_the_middle_then_reopen`、`drop_in_the_middle_aborts_the_tasks`、`killed_statement_returns_the_kill_error`。评审第 1 轮加：`inner_worker_creation_failure_still_closes_the_outer_child`（第二个内侧 worker 超过内存配额，`Close` 关闭外侧子执行器正好一次，§4.5）、`inner_panic_releases_the_inner_worker_memory`（§4.6）。
   - tracker 的最终清零与脱离（#781，§4.5，三种外壳：`IndexLookUpJoin`、无序与有序的 index hash join）：`drop_at_every_await_zeroes_memory_and_preserves_killer`（在每个等待点丢弃语句）、`dropped_while_the_outer_worker_is_inside_a_poll_detaches_after_it` 与 `dropped_while_an_inner_worker_is_inside_a_poll_detaches_after_it`（被丢弃时某个 task 正卡在一次 poll 里，tracker 要等它的 future 丢弃后才脱离）、`every_task_holds_a_share_of_the_final_detach`（task 都停住时守卫的份额正好是 1 + 外侧 worker + 内侧 worker 数）、`dropped_before_its_tasks_start_detaches_after_its_fields`、`dropped_on_an_error_or_early_return_detaches_after_its_last_task`（外侧出错、内侧出错、读到第一块就返回，都不调 `Close`）、`close_then_drop`、`reopen_after_close_keeps_the_tracker_attached`（`Close` 后再 `Open`：index hash join 复用同一个 tracker 和守卫，换新守卫会让旧守卫立刻执行，把刚挂上的 tracker 又脱离）。
   - 查找键（评审第 1 轮，`lookup_keys` 模块，每个测试都用变异验证过：把对应分支改坏时失败）：转换后值不同不查找（DOUBLE 1.5 → BIGINT）、溢出与 NULL 与外侧过滤不查找且不报错（BIGINT 300 → TINYINT）、YEAR 越界（`ErrWarnDataOutOfRange`）不查找、ENUM / SET 的截断不是错误（其他类型是）、查找键只含索引列而哈希键含全部 join key、按 key 排序去重（含不区分大小写的排序规则）、`compareRow`、前缀索引列的查找键截到前缀长度、查找表跳过 NULL join key、index hash join 哈希命中后再比较 key（哈希冲突不连接）。
   - 被外侧过滤拒绝的外侧行算作未匹配（#770，裁定 R53）：`outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys`。没有 join key 与有 join key 两种情况，inner / left outer / semi / anti semi 四种 joiner，`IndexLookUpJoin` 与有序、无序的 index hash join（并发 1 与 2、批大小 25000 与 1，外侧 2 行一块）。外侧过滤 `v > 5` 拒绝 (1,1) 与 (3,2)，其中 (1,1) 的 key 在内侧有行：left outer join 给它们补 NULL，anti semi join 输出它们，inner 与 semi join 不输出。没有 join key 的计划规划器能产生（`indexJoinPathBuild` 在下一列有引用外侧列的比较条件时接受 0 个 join key，`index_join_path.go:268-286`），例如 `tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5`（索引 `ti1(a, b)`）。去掉修正时这个测试失败（被拒绝的行与每个内侧行连接，即 Go v8.5.8 的结果，§6 第 14 条）。left outer semi 两种 joiner 是 D12.6 的边界桩（VS-Subquery），本测试不覆盖。
+  - 内侧 task 各阶段之间的让出点（#792，§4.2）：`inner_worker_yields_before_each_phase_of_a_task`（在时间片为 0 的 `ExecPool` 任务里跑 `IndexLookUpJoin` 内侧 worker 的 `handleTask`，数它的 poll：lookup contents 在第 2 次 poll、内侧读表执行器在第 3 次 poll 建，读完并关闭内侧执行器的那次 poll 之后还有一次 poll 才建 lookup map；时间片用不完时整个 task 只有 1 次 poll，让出点不额外挂起）、`both_shells_are_correct_when_every_yield_point_suspends`（两种外壳、三种顺序、四种 joiner、多个 task 与内侧 worker，worker 跑在时间片为 0 的 `ExecPool` 上，每个让出点都挂起；结果、外侧顺序与内存都与不让出时相同）。其余测试跑在普通 tokio runtime 上，checkpoint 在那里不让出。
 - `crates/executor/src/builder.rs`：`index_join_plans_dispatch_to_their_builders`；Go 单测 `TestBuildKvRangesForIndexJoinWithoutCwc`（30 个区间，顺序相同）、`TestBuildKvRangesForIndexJoinWithoutCwcAndWithMemoryTracker`（只比较"区间数翻倍时记账翻倍"，数值见 §6 第 10 条）的移植；`build_ranges_for_index_join_without_cwc`、`dedup_handles_keeps_rows_with_one_handle`。
 - `crates/expression/src/util.rs`：`substitute_cor_col2_constant_folds_correlated_values`。
 - `crates/planner/src/core/physical_plans_tests.rs`：`resolve_correlated_columns_builds_the_int_handle_range_of_the_current_value`。
@@ -248,6 +255,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 12. **取结果时偏向结果通道**（`index_lookup_hash_join.go:305-313`）：Go 的 `select` 在结果与 ctx 取消同时就绪时随机选；Rust 的 `select!` 是 `biased`，先取结果。只影响取消与最后一个结果同时到达时的先后。
 13. **joiner 移进 worker**：Go 的 worker 共享执行器的 `joiners[i]`；Rust 把每个 joiner 移进它的 worker 任务，`Close` 时取回（再 `Open` 时还要用）。没有可见差异。
 14. **被外侧过滤拒绝的外侧行在 `IndexLookUpJoin` 中算作未匹配**（`index_lookup_join.go:366-376` `lookUpMatchedInners`、:276-332 `Next`）：Go v8.5.8 中被拒绝的行没有查找键（`constructDatumLookupKey` :645-647 返回 nil），编码键是 NULL，字节为空；没有 join key 时内侧行的编码键也为空，`lookUpMatchedInners` 找到所有内侧行，`Next` 不看 `outerMatch`，于是这行与每个内侧行连接，而不是补 NULL（LEFT）或算作未匹配（semi / anti semi / inner）。已在 v8.5.8 上复现：`tj1(id pk,a,b,c)` 行 (1,1,0,1)、(2,1,0,10)、(3,1,5,2)、(4,1,5,20)，`ti1(id pk,a,b,v, key ab(a,b))` 行 (1,1,3,100)、(2,1,7,200)、(3,2,9,300)，`SELECT /*+ INL_JOIN(ti1) */ * FROM tj1 LEFT JOIN ti1 ON ti1.a = 1 AND ti1.b > tj1.b AND tj1.c > 5` 中 tj1 的 1、3 两行没有补 NULL。正确结果是 tj1 1、3 补 NULL，tj1 2 连接 ti1 1、2，tj1 4 连接 ti1 2；Go 的 `IndexNestedLoopHashJoin`（`buildHashTableForOuterResult` :644-646 跳过被拒绝的行）与 `HashJoin` 给出正确结果。tidb-rs 在 `look_up_matched_inners` 中对被拒绝的行不查找（没有匹配的内侧行），由 `on_miss_match` 补 NULL 或算作未匹配，与 index hash join 相同；其余操作顺序照 Go。有 join key 时内侧编码键不会为空，结果不变。见 #770（`upstream-pitfall`、`go-bug-fixed`），裁定 R53（宪章第九条 3：在 v8.5.8 上复现的结果错误，Go 的另一条路径正确；`approver = "pending-owner"`），测试 `outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys`。
+15. **内侧 task 各阶段之间的让出点**（§4.2，#792；`index_lookup_join.go` :552-575 `handleTask`、:722 `fetchInnerResults`，`index_lookup_hash_join.go` :679-771 `handleTask`，`builder.go` :4701 `buildTableReaderForIndexJoin`、:4968 `buildIndexReaderForIndexJoin`、:5030 `buildIndexLookUpReaderForIndexJoin`）：Go 里这些阶段在一个 goroutine 里连着跑，长时间运行的 goroutine 由 Go 的调度器抢占；Rust 没有抢占，外壳在阶段之间放让出点，本次 poll 用完时间片才让出。只影响调度，不做额外的 KILL 或内存检查，结果与错误不变。
 
 ## 7. 已决定的点
 
@@ -262,6 +270,7 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 3. index hash join 的建表在 worker 任务内顺序执行（§6 第 2 条）。
 4. 执行器与 builder 不加 govec（§5.2）：`buildRangesForIndexJoin` / `buildKvRangesForIndexJoin` / `dedupHandles` 由移植的 Go 单测覆盖，执行器靠单元测试与 VSJ-07 的端到端验收。（原计划加 govec，实现时改了，待维护者确认。）
 5. `ResolveCorrelatedColumns` 本任务移植并删除整函数桩，`TableReaderExecutor.Open` 的关联列分支等 Apply（§1.5）。
+6. 内侧 task 各阶段之间的让出点只加在外壳与 builder 的异步函数里，Core 不变；让出点只让出、不做 KILL 与内存检查（§4.2，#792 的提议）。一个阶段本身超过 poll 停顿阈值时在 Core 里分步，另开 issue。（待维护者确认。）
 
 ## 8. 交给后续任务的注意点
 
@@ -286,6 +295,6 @@ VSJ-07 放开路由后由 plan §6.2 的验收覆盖（TPC-C Stock-Level 的 `In
 - VS-Join：多表连接纵向切片；VSJ-05a：index join 计划；VSJ-05b：本任务；VSJ-07：join 的 EXPLAIN 与路由放开
 - R53：`docs/testing/rulings.toml` 中本块的裁定（被外侧过滤拒绝的外侧行算作未匹配）
 - VS-Subquery、VS-HashJoinV2：承接本切片不做的函数的后续命名切片
-- M-CH、M-CTX、M-DEFER、M-GO、M-GOCTX、M-IFACE、M-MEM、M-PANIC、M-WG：`docs/porting/mappings.md` 中的映射规则
+- M-CH、M-CTX、M-DEFER、M-GO、M-GOCTX、M-IFACE、M-KILL、M-MEM、M-PANIC、M-WG：`docs/porting/mappings.md` 中的映射规则
 - L1 / L2：来源标注的等级（L1 逐行对应；L2 有理由的改写）
 - X：不移植（写路径等）
