@@ -359,7 +359,8 @@ impl Case {
         }
     }
 
-    /// The result by nested loops, in outer order.
+    /// The result by nested loops, in outer order. Without join keys every inner row matches
+    /// an outer row the outer filter accepts.
     fn expected(&self) -> Vec<String> {
         let mut out = Vec::new();
         for &(ok, ov) in &self.outer {
@@ -367,7 +368,7 @@ impl Case {
             let matches: Vec<(Option<i64>, i64)> = self
                 .inner
                 .iter()
-                .filter(|(ik, _)| passes && ok.is_some() && *ik == ok)
+                .filter(|(ik, _)| passes && (self.no_join_keys || (ok.is_some() && *ik == ok)))
                 .copied()
                 .collect();
             let o = format!("{},{}", key_str(ok), ov);
@@ -1697,52 +1698,81 @@ mod lookup_keys {
     }
 }
 
-/// A left outer index join without a join key and with an outer filter (the review's
-/// question, `upstream-pitfall` candidate). The planner can build it: `indexJoinPathBuild`
+/// An outer row the outer filter rejects is unmatched in both executors: NULL-padded by a
+/// left outer join, kept by an anti semi join, dropped by the inner and semi joins.
+///
+/// Without a join key the planner can still build an index join: `indexJoinPathBuild`
 /// accepts zero matched join keys when the next index column has a compare filter on outer
 /// columns (`index_join_path.go:268-286`), e.g. `tj1 LEFT JOIN ti1 ON ti1.a = 1 AND
 /// ti1.b > tj1.b AND tj1.c > 5` with an index `ti1(a, b)`; `tj1.c > 5` is the outer filter.
-///
-/// A row the outer filter rejects gets no lookup key (`constructDatumLookupKey` returns nil),
-/// so its encoded key is a NULL, whose bytes are empty (`Column.GetBytes`). Without join keys
-/// every inner row's encoded key is empty too, so `lookUpMatchedInners` finds them all for
-/// the rejected row, and `IndexLookUpJoin.Next` does not look at `outerMatch`: the rejected
-/// row is joined with every inner row instead of being NULL-padded. The port does what Go
-/// v8.5.8 does; this test pins it. The index hash join skips rejected rows when it builds the
-/// hash table (`buildHashTableForOuterResult`), so it NULL-pads them.
-#[tokio::test]
-async fn no_join_key_rejected_outer_row_joins_every_inner_row_like_go() {
+/// A rejected row's encoded lookup key is a NULL, whose bytes are empty, and so is every
+/// inner row's key without join keys: Go v8.5.8's `IndexLookUpJoin` joins the rejected row
+/// with every inner row (#770). tidb-rs treats it as unmatched, as `IndexNestedLoopHashJoin`
+/// does (ruling R53, constitution art. 9.3: a reproduced wrong-rows bug where another Go
+/// path is correct). With a join key, a rejected row whose key matches an inner row is
+/// unmatched too (unchanged from Go). The left outer semi joins are a boundary stub of the
+/// joiners (hash join, D12.6, VS-Subquery) and are not covered here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outer_row_rejected_by_the_outer_filter_is_unmatched_with_and_without_join_keys() {
     let sctx = session();
     let ctx = exec_ctx(&sctx);
-    let mut case = Case::new(JoinType::LeftOuterJoin);
-    case.no_join_keys = true;
-    case.outer = vec![(Some(1), 1), (Some(2), 10)];
-    case.inner = vec![(Some(5), 50), (Some(6), 60)];
-    case.outer_filter_gt = Some(5);
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    let mut b = build_lookup_join(&sctx, &case);
-    b.e.open(&ctx).await.unwrap();
-    let (rows, err) = run(&ctx, &mut b.e).await;
-    assert!(err.is_none(), "{err:?}");
-    // Go v8.5.8's rows: the rejected outer row (1,1) is joined with every inner row.
-    // The correct LEFT JOIN result has "1,1,NULL,NULL" instead of its two rows.
-    assert_eq!(
-        rows,
-        s(&["1,1,5,50", "1,1,6,60", "2,10,5,50", "2,10,6,60"]),
-        "lookup"
-    );
-    b.e.close().await.unwrap();
-    for keep_outer_order in [false, true] {
-        case.keep_outer_order = keep_outer_order;
-        let mut b = build_hash_join(&sctx, &case);
-        b.e.open(&ctx).await.unwrap();
-        let (rows, err) = run(&ctx, &mut b.e).await;
-        assert!(err.is_none(), "{err:?}");
-        assert_eq!(
-            sorted(rows),
-            s(&["1,1,NULL,NULL", "2,10,5,50", "2,10,6,60"]),
-            "hash keep order {keep_outer_order}"
-        );
-        b.e.close().await.unwrap();
+    for no_join_keys in [true, false] {
+        for jt in ALL_TYPES {
+            for (concurrency, batch) in [(1, 25000), (2, 1)] {
+                let mut case = Case::new(jt);
+                case.no_join_keys = no_join_keys;
+                // The outer filter `v > 5` rejects (1,1) and (3,2); the key of (1,1) has an
+                // inner row.
+                case.outer = vec![(Some(1), 1), (Some(2), 10), (Some(3), 2), (Some(4), 20)];
+                case.inner = vec![(Some(1), 70), (Some(2), 80), (Some(5), 50)];
+                case.outer_filter_gt = Some(5);
+                case.outer_chunk_rows = 2;
+                case.concurrency = concurrency;
+                case.max_batch_size = batch;
+                let expected = case.expected();
+                if jt == JoinType::LeftOuterJoin {
+                    let want = if no_join_keys {
+                        s(&[
+                            "1,1,NULL,NULL",
+                            "2,10,1,70",
+                            "2,10,2,80",
+                            "2,10,5,50",
+                            "3,2,NULL,NULL",
+                            "4,20,1,70",
+                            "4,20,2,80",
+                            "4,20,5,50",
+                        ])
+                    } else {
+                        s(&[
+                            "1,1,NULL,NULL",
+                            "2,10,2,80",
+                            "3,2,NULL,NULL",
+                            "4,20,NULL,NULL",
+                        ])
+                    };
+                    assert_eq!(expected, want, "the nested loop result");
+                }
+                let what = format!(
+                    "{jt:?} no join keys {no_join_keys} concurrency {concurrency} batch {batch}"
+                );
+                let mut b = build_lookup_join(&sctx, &case);
+                b.e.open(&ctx).await.unwrap();
+                let (rows, err) = run(&ctx, &mut b.e).await;
+                assert!(err.is_none(), "lookup {what}: {err:?}");
+                assert_result(&rows, &expected, true, &format!("lookup {what}"));
+                b.e.close().await.unwrap();
+                for keep_outer_order in [false, true] {
+                    case.keep_outer_order = keep_outer_order;
+                    let mut b = build_hash_join(&sctx, &case);
+                    b.e.open(&ctx).await.unwrap();
+                    let (rows, err) = run(&ctx, &mut b.e).await;
+                    let what = format!("hash {what} keep order {keep_outer_order}");
+                    assert!(err.is_none(), "{what}: {err:?}");
+                    assert_result(&rows, &expected, keep_outer_order, &what);
+                    b.e.close().await.unwrap();
+                }
+            }
+        }
     }
 }
