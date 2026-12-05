@@ -55,6 +55,13 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)
 bin=${TIDB_RS_BIN:-$root/target/release/tidb-server}
 ab=${TIDB_AB_BIN:-$root/target/release/ab}
+# N6 step 3 (specs/exceptions/N6-hashagg/spec.md §7): for one weekly cycle every tidb-rs of the
+# result parts runs the hash aggregation in compare-strict mode (both kernels on the same keys;
+# a disagreement fails the statement, which the result comparison reports). The sysbench part
+# measures performance and keeps the default kernel. Remove after that cycle (report.md §5).
+if [ "$part" != sysbench ] && [ -z "${TIDB_RS_HASHAGG_KERNEL:-}" ]; then
+    export TIDB_RS_HASHAGG_KERNEL=compare-strict
+fi
 
 # 1-TiKV cluster of scripts/playground.sh defaults: Go TiDB 27000 (status 33080), PD 25379.
 a=127.0.0.1:27000 b=127.0.0.1:27001 pd=127.0.0.1:25379

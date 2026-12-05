@@ -217,7 +217,7 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 
 ### 4.4 内核选择与对照模式
 
-- **开关**：环境变量 `TIDB_RS_HASHAGG_KERNEL=faithful|flat|compare|compare-strict`，由 `tidb-executor` 自己读取，每个进程只读一次（`OnceLock`，`hashagg_kernel()`）；没设或为空时是 `faithful`。**值无效时不回退**：每个 HashAgg 在 `Open` 时返回错误 `invalid TIDB_RS_HASHAGG_KERNEL: unknown hash aggregation kernel ...`。不加启动参数（`crates/poc` 按 CLAUDE.md 规则 13 冻结；#760 评审），**不加系统变量**（理由同 N12 §8 第 2 点：`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量）。取值不用项目编号（CLAUDE.md 规则 5）：`faithful` 是忠实移植的 L1 内核，`flat` 是 N6 的扁平分组表；代码里对应 `HashAggKernel::Faithful` / `Flat`、`FaithfulGroupTable`（`core/faithful.rs`）/ `FlatGroupTable`。实现：`HashAggExec::open` 调用 `KernelCtx::open`，读取内核并生成本语句的种子；测试用线程局部的钩子覆盖内核和种子。默认值：第 2 步合入时为 `faithful`；第 3 步验收通过、负责人确认后改为 `flat`。
+- **开关**：环境变量 `TIDB_RS_HASHAGG_KERNEL=faithful|flat|compare|compare-strict`，由 `tidb-executor` 自己读取，每个进程只读一次（`OnceLock`，`hashagg_kernel()`）；没设或为空时是 `flat`（第 3 步起；第 2 步时是 `faithful`）。**值无效时不回退**：每个 HashAgg 在 `Open` 时返回错误 `invalid TIDB_RS_HASHAGG_KERNEL: unknown hash aggregation kernel ...`。不加启动参数（`crates/poc` 按 CLAUDE.md 规则 13 冻结；#760 评审），**不加系统变量**（理由同 N12 §8 第 2 点：`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量）。取值不用项目编号（CLAUDE.md 规则 5）：`faithful` 是忠实移植的 L1 内核，`flat` 是 N6 的扁平分组表；代码里对应 `HashAggKernel::Faithful` / `Flat`、`FaithfulGroupTable`（`core/faithful.rs`）/ `FlatGroupTable`。实现：`HashAggExec::open` 调用 `KernelCtx::open`，读取内核并生成本语句的种子；测试用线程局部的钩子覆盖内核和种子。默认值：第 2 步合入时为 `faithful`；第 3 步验收通过（`report.md`），随第 3 步的 PR 改为 `flat`，该 PR 在负责人确认报告后合入。
 - **对照模式 `compare`**（诊断用，不作为默认值）：L1 内核照常执行并产出结果；N6 内核在同一批键上只做分组（步骤 1–4，表里的函数个数 F = 0，不调用聚合函数，所以不会重复产生 warning）。**分区用 L1 的 murmur3**，所以两个内核的每个分区、每个 final worker 拿到的键完全相同。检查：
   1. 每次查找后（`check_lookup`）：这一行在两个内核里"是不是新组"的判断相同；N6 存的键字节等于这一行的键。单线程路径的落盘模式（只查不插）走 L1 的 `groupSet`，不经过表的 `find`，所以这里没有额外的检查（对照表的 `find` 里写了这项检查，但当前没有调用方）。
   2. partial worker 每批之后（`check_partitions`）：它所有分区的组数之和相同。
@@ -331,7 +331,7 @@ partial → final：`shuffleIntermData` 发送的是 `FlatGroupTable`（整张�
 
 ### 9.2 维护者已定（Lucky 提议，Maya 在 #716 评审中同意）
 
-1. **开关的形式**：环境变量 `TIDB_RS_HASHAGG_KERNEL=faithful|flat|compare|compare-strict`（原为启动参数，#760 评审改为只用环境变量），不加系统变量（`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量；同 N12 §8 第 2 点）。默认值在第 3 步报告经负责人确认后才改为 `flat`。
+1. **开关的形式**：环境变量 `TIDB_RS_HASHAGG_KERNEL=faithful|flat|compare|compare-strict`（原为启动参数，#760 评审改为只用环境变量），不加系统变量（`tidb_rs_*` 写进 `mysql.global_variables`，Go 节点读到不认识的变量；同 N12 §8 第 2 点）。默认值随第 3 步的 PR 改为 `flat`（报告 `report.md`），该 PR 在负责人确认报告后合入。
 2. **L1 内核的去留**：保留到 C5，作为对照模式的参照（weekly 构建定期以 `compare-strict` 跑），也给 D12.6 HashJoin v1 是否复用 N6 的表留出对比基础；C5 删除 PoC 时一起删除。
 
 ## 10. 以后的扩展（不在本 spec 的实现范围内）
