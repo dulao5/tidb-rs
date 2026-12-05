@@ -309,11 +309,57 @@ pub fn prepare_parts(sql: &str) -> Option<(String, Option<String>)> {
 /// assign the connection's character set variables; `USE` assigns `database`. User variables
 /// (`@x`) and other statements give nothing.
 pub fn session_vars(sql: &str) -> Vec<(String, bool)> {
+    session_assignments(sql)
+        .into_iter()
+        .map(|(var, default, _)| (var, default))
+        .collect()
+}
+
+/// The non-DEFAULT plain assignments of a session `SET`: variable (lower case) and the value
+/// as written, upper-cased, without quotes (`set tidb_cost_model_version = 2`,
+/// `set @@x = 'dynamic'`, `set y = on`). Expressions (`@v`, `1 + 1`, functions) and the
+/// `SET NAMES` / `CHARSET` / `USE` forms are left out.
+pub fn session_var_values(sql: &str) -> Vec<(String, String)> {
+    session_assignments(sql)
+        .into_iter()
+        .filter(|(var, default, _)| !default && var != "database" && is_valid_sysvar_ident(var))
+        .filter_map(|(var, _, value)| {
+            let v = value?;
+            let plain = if let Some(q) = v.chars().next().filter(|c| *c == '\'' || *c == '"') {
+                let inner = v.strip_prefix(q)?.strip_suffix(q)?;
+                (!inner.contains(q)).then(|| inner.to_string())?
+            } else {
+                v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                    .then(|| v.clone())?
+            };
+            Some((var, plain))
+        })
+        .collect()
+}
+
+/// Whether B's answer to `SELECT @@SESSION.x` (`b_value`, as `single_cell_result` gives it)
+/// is the value a `SET` assigned (`assigned`, from [`session_var_values`]): then B rejecting
+/// that `SET` changes nothing (#749: `set tidb_cost_model_version=2`, the default).
+pub fn same_setting(b_value: &str, assigned: &str) -> bool {
+    fn norm(v: &str) -> String {
+        let v = v.trim().trim_matches('"').to_ascii_uppercase();
+        match v.as_str() {
+            "ON" | "TRUE" | "1" => "1".into(),
+            "OFF" | "FALSE" | "0" => "0".into(),
+            _ => v,
+        }
+    }
+    norm(b_value) == norm(assigned)
+}
+
+/// `session_vars` plus each assignment's value text (upper case; None for SET NAMES / USE).
+fn session_assignments(sql: &str) -> Vec<(String, bool, Option<String>)> {
     let w = words(sql);
     let first = w.first().map_or("", |x| x.text.as_str());
     let second = w.get(1).map_or("", |x| x.text.as_str());
     if first == "USE" {
-        return vec![("database".into(), false)];
+        return vec![("database".into(), false, None)];
     }
     if first != "SET" {
         return Vec::new();
@@ -331,7 +377,7 @@ pub fn session_vars(sql: &str) -> Vec<(String, bool)> {
             "collation_connection",
         ]
         .iter()
-        .map(|v| (v.to_string(), default))
+        .map(|v| (v.to_string(), default, None))
         .collect();
     }
     // `SET a = x, @@b = y, SESSION c := z`: split at top-level commas.
@@ -380,7 +426,11 @@ pub fn session_vars(sql: &str) -> Vec<(String, bool)> {
         if name.is_empty() || name.starts_with('@') {
             continue;
         }
-        out.push((name.trim_matches('`').to_string(), value == "DEFAULT"));
+        out.push((
+            name.trim_matches('`').to_string(),
+            value == "DEFAULT",
+            Some(value),
+        ));
     }
     out
 }
@@ -399,8 +449,9 @@ pub fn is_use(sql: &str) -> bool {
 /// Variables that change the errors or warnings Go returns count as result-affecting:
 /// `tidb_enable_vectorized_expression` (the vectorized and row-based builtins warn
 /// differently), `tidb_enable_new_only_full_group_by_check` (a different ONLY_FULL_GROUP_BY
-/// check and message) and `tidb_opt_range_max_size` (warning 1105 when ranges fall back to a
-/// full range).
+/// check and message), `tidb_opt_range_max_size` (warning 1105 when ranges fall back to a
+/// full range) and `tidb_enable_non_prepared_plan_cache` (a cached plan does not repeat the
+/// warnings of building it: `planner/core/plan_cache` TestIssue43311).
 pub fn affects_results(var: &str) -> bool {
     var.starts_with("character_set_")
         || var.starts_with("collation_")
@@ -429,6 +480,7 @@ pub fn affects_results(var: &str) -> bool {
                 | "tidb_enable_vectorized_expression"
                 | "tidb_enable_new_only_full_group_by_check"
                 | "tidb_opt_range_max_size"
+                | "tidb_enable_non_prepared_plan_cache"
         )
 }
 
@@ -459,6 +511,16 @@ pub fn reads_plan(sql: &str) -> bool {
 /// `@@local.var` (not `@@global.var`), or `SHOW [SESSION] VARIABLES` whose `LIKE` pattern
 /// matches it (any other `SHOW VARIABLES` filter is taken to show it).
 pub fn reads_session_var(sql: &str, var: &str) -> bool {
+    // Go keeps an alias pair in step: setting one sets the other.
+    let alias = match var {
+        "tidb_prepared_plan_cache_size" => Some("tidb_session_plan_cache_size"),
+        "tidb_session_plan_cache_size" => Some("tidb_prepared_plan_cache_size"),
+        _ => None,
+    };
+    reads_one_session_var(sql, var) || alias.is_some_and(|a| reads_one_session_var(sql, a))
+}
+
+fn reads_one_session_var(sql: &str, var: &str) -> bool {
     if let Some(sv) = parse_show_variables(sql) {
         if sv.global {
             return false;
@@ -511,6 +573,7 @@ pub fn reads_last_plan_source(sql: &str) -> bool {
         matches!(
             x.text
                 .trim_start_matches("@@SESSION.")
+                .trim_start_matches("@@LOCAL.")
                 .trim_start_matches("@@"),
             "LAST_PLAN_FROM_CACHE" | "LAST_PLAN_FROM_BINDING"
         )
@@ -695,6 +758,7 @@ pub fn history(sql: &str) -> History {
         let v = x
             .text
             .trim_start_matches("@@SESSION.")
+            .trim_start_matches("@@LOCAL.")
             .trim_start_matches("@@");
         match v {
             "LAST_INSERT_ID" | "TIDB_LAST_TXN_INFO" | "TIDB_LAST_QUERY_INFO" | "IDENTITY" => {
@@ -1027,11 +1091,12 @@ mod tests {
         assert!(!affects_results("tidb_cost_model_version"));
         assert!(affects_results("rand_seed1"));
         assert!(affects_results("rand_seed2"));
-        assert!(!affects_results("tidb_enable_non_prepared_plan_cache"));
+        assert!(!affects_results("tidb_opt_fix_control"));
         // They change Go's warnings / errors (#749).
         assert!(affects_results("tidb_enable_vectorized_expression"));
         assert!(affects_results("tidb_enable_new_only_full_group_by_check"));
         assert!(affects_results("tidb_opt_range_max_size"));
+        assert!(affects_results("tidb_enable_non_prepared_plan_cache"));
         assert!(creates_session_binding(
             "create binding for select a from t using select a from t"
         ));
@@ -1200,6 +1265,11 @@ mod tests {
             "select 'tidb_session_plan_cache_size'",
             v
         ));
+        assert!(reads_session_var(
+            "select @@tidb_session_plan_cache_size",
+            "tidb_prepared_plan_cache_size"
+        ));
+        assert_eq!(history("select @@local.warning_count"), History::Previous);
         let s = "tidb_sysdate_is_now";
         assert!(reads_session_var(
             "show variables like '%tidb_sysdate_is_now%'",
@@ -1221,6 +1291,29 @@ mod tests {
         assert!(like_matches("a_c%", "abcdef"));
         assert!(!like_matches("a\\_c", "abc"));
         assert!(like_matches("a\\_c", "a_c"));
+    }
+
+    #[test]
+    fn setting_values() {
+        assert_eq!(
+            session_var_values("set tidb_cost_model_version=2"),
+            [("tidb_cost_model_version".to_string(), "2".to_string())]
+        );
+        assert_eq!(
+            session_var_values("set @@tidb_partition_prune_mode = 'dynamic', @@x = default"),
+            [(
+                "tidb_partition_prune_mode".to_string(),
+                "DYNAMIC".to_string()
+            )]
+        );
+        assert!(session_var_values("set @@sql_mode = @old_sql_mode").is_empty());
+        assert!(session_var_values("set names gbk").is_empty());
+        assert!(session_var_values("set a = 1 + 1").is_empty());
+        assert!(same_setting("\"2\"", "2"));
+        assert!(same_setting("\"dynamic\"", "DYNAMIC"));
+        assert!(same_setting("\"ON\"", "1"));
+        assert!(same_setting("1", "TRUE"));
+        assert!(!same_setting("\"2\"", "1"));
     }
 
     #[test]

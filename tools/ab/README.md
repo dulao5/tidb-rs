@@ -232,7 +232,9 @@ Outcome per statement:
   connection are skipped until the variable is set again on both sides, or set back to `DEFAULT`
   on A (B never changed it). The variables that change Go's warnings or errors count too
   (`tidb_enable_vectorized_expression`, `tidb_enable_new_only_full_group_by_check`,
-  `tidb_opt_range_max_size`). Rejected settings of other variables (cost model, concurrency,
+  `tidb_opt_range_max_size`, `tidb_enable_non_prepared_plan_cache`). A rejected setting of
+  the value B already has (`set tidb_cost_model_version=2`, the default; `ab` asks B for
+  `@@SESSION.x` after the rejection) changes nothing and is not tracked. Rejected settings of other variables (cost model, concurrency,
   chunk sizes, plan cache switches, ...) do not stop the comparison, except for the reads
   that show them, until the variable is set again on both sides or back to `DEFAULT`:
   - the reads of where the last plan came from (`@@last_plan_from_cache`,

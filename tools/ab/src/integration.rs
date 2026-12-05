@@ -114,7 +114,7 @@ struct Conn {
     /// line and text.
     diverged: BTreeMap<String, (usize, String)>,
     /// The same for the session state that only steers plans: plan-only variables B rejected
-    /// (`tidb_enable_non_prepared_plan_cache`, `tidb_opt_fix_control`, ...) and session
+    /// (`tidb_opt_fix_control`, cost model, concurrency, ...) and session
     /// bindings A created (B never runs them). Reads of where the last plan came from
     /// (`@@last_plan_from_cache`, `@@last_plan_from_binding`) are skipped as "session
     /// diverged" while any is in effect (#510); EXPLAIN reads and reads of such a variable's
@@ -926,12 +926,27 @@ impl Runner<'_> {
                 let ob = conn.b.query(sql).await;
                 out.census = Some(self.probe.route(&conn.b, mark).await.path(&ob));
                 let b_failed = matches!(ob, Outcome::Error { .. } | Outcome::Client(_));
+                // A rejected SET of the value B already has changes nothing (#749:
+                // `set tidb_cost_model_version=2`, the default): ask B (whose previous
+                // statement already failed, so no history read is affected).
+                let mut agree = BTreeSet::new();
+                if b_failed {
+                    for (var, value) in mysqltest::session_var_values(sql) {
+                        let q = format!("SELECT @@SESSION.{var}");
+                        if single_cell_result(&conn.b.query(&q).await)
+                            .is_ok_and(|b| mysqltest::same_setting(&b, &value))
+                        {
+                            agree.insert(var);
+                        }
+                    }
+                }
                 track_divergence(
                     &mut conn.diverged,
                     &mut conn.plan_diverged,
                     line,
                     sql,
                     b_failed,
+                    &agree,
                 );
                 if b_failed {
                     counts.b_set_rejected += 1;
@@ -1426,7 +1441,8 @@ const REJECTED_SETTING: &str = "rejected setting in effect";
 const PRIVILEGES_DIVERGED: &str = "privileges diverged";
 
 /// After a session statement A ran: records in `diverged` the result-affecting variables it
-/// set that B rejected, and forgets those it set on both sides. Set back to DEFAULT on A, a
+/// set that B rejected, and forgets those it set on both sides or to the value B already has
+/// (`agree`). Set back to DEFAULT on A, a
 /// variable agrees again even if B rejected that too (B never changed it). The other
 /// (plan-only) variables go to `plan_diverged` the same way: they change only where the last
 /// plan came from. `SET GLOBAL` / `@@global.x` are not session statements
@@ -1438,6 +1454,7 @@ fn track_divergence(
     line: usize,
     sql: &str,
     b_failed: bool,
+    agree: &BTreeSet<String>,
 ) {
     for (var, default) in mysqltest::session_vars(sql) {
         let map = if mysqltest::affects_results(&var) {
@@ -1445,7 +1462,7 @@ fn track_divergence(
         } else {
             &mut *plan_diverged
         };
-        if b_failed && !default {
+        if b_failed && !default && !agree.contains(&var) {
             map.insert(var, (line, sql.to_string()));
         } else {
             map.remove(&var);
@@ -1477,20 +1494,48 @@ mod tests {
     fn divergence() {
         let (mut d, mut p) = (BTreeMap::new(), BTreeMap::new());
         // Rejected plan-only setting: no result divergence, a plan-source one.
-        track_divergence(&mut d, &mut p, 1, "set tidb_cost_model_version = 2", true);
+        track_divergence(
+            &mut d,
+            &mut p,
+            1,
+            "set tidb_cost_model_version = 2",
+            true,
+            &BTreeSet::new(),
+        );
         assert!(d.is_empty());
         assert_eq!(p.keys().collect::<Vec<_>>(), ["tidb_cost_model_version"]);
-        track_divergence(&mut d, &mut p, 1, "set names gbk", true);
-        track_divergence(&mut d, &mut p, 1, "set sql_mode = ''", true);
+        track_divergence(&mut d, &mut p, 1, "set names gbk", true, &BTreeSet::new());
+        track_divergence(
+            &mut d,
+            &mut p,
+            1,
+            "set sql_mode = ''",
+            true,
+            &BTreeSet::new(),
+        );
         assert_eq!(d.len(), 5);
         // Set on both sides again / back to DEFAULT (even if B rejects that too).
-        track_divergence(&mut d, &mut p, 1, "set names utf8mb4", false);
+        track_divergence(
+            &mut d,
+            &mut p,
+            1,
+            "set names utf8mb4",
+            false,
+            &BTreeSet::new(),
+        );
         assert_eq!(d.keys().collect::<Vec<_>>(), ["sql_mode"]);
-        track_divergence(&mut d, &mut p, 1, "set @@sql_mode = default", true);
+        track_divergence(
+            &mut d,
+            &mut p,
+            1,
+            "set @@sql_mode = default",
+            true,
+            &BTreeSet::new(),
+        );
         assert!(d.is_empty());
-        track_divergence(&mut d, &mut p, 7, "use db1", true);
+        track_divergence(&mut d, &mut p, 7, "use db1", true, &BTreeSet::new());
         assert_eq!(d["database"], (7, "use db1".to_string()));
-        track_divergence(&mut d, &mut p, 1, "use db2", false);
+        track_divergence(&mut d, &mut p, 1, "use db2", false, &BTreeSet::new());
         assert!(d.is_empty());
         track_divergence(
             &mut d,
@@ -1498,6 +1543,7 @@ mod tests {
             1,
             "set tidb_cost_model_version = default",
             true,
+            &BTreeSet::new(),
         );
         assert!(p.is_empty());
     }
@@ -1507,13 +1553,10 @@ mod tests {
     #[test]
     fn plan_source_divergence() {
         let (mut d, mut p) = (BTreeMap::new(), BTreeMap::new());
-        let sql = "set session tidb_enable_non_prepared_plan_cache=1";
-        track_divergence(&mut d, &mut p, 7, sql, true);
+        let sql = "set session tidb_opt_fix_control = '44262:ON'";
+        track_divergence(&mut d, &mut p, 7, sql, true, &BTreeSet::new());
         assert!(d.is_empty());
-        assert_eq!(
-            p["tidb_enable_non_prepared_plan_cache"],
-            (7, sql.to_string())
-        );
+        assert_eq!(p["tidb_opt_fix_control"], (7, sql.to_string()));
         assert!(mysqltest::reads_last_plan_source(
             "select @@last_plan_from_cache"
         ));
@@ -1525,8 +1568,9 @@ mod tests {
             &mut d,
             &mut p,
             14,
-            "set session tidb_enable_non_prepared_plan_cache=DEFAULT",
+            "set session tidb_opt_fix_control=DEFAULT",
             false,
+            &BTreeSet::new(),
         );
         assert!(p.is_empty());
         track_divergence(
@@ -1535,6 +1579,7 @@ mod tests {
             201,
             "set @@rand_seed1=10000000,@@rand_seed2=1000000",
             true,
+            &BTreeSet::new(),
         );
         assert_eq!(d.keys().collect::<Vec<_>>(), ["rand_seed1", "rand_seed2"]);
         assert!(p.is_empty());
@@ -1545,13 +1590,21 @@ mod tests {
     #[test]
     fn warning_settings_diverge_results() {
         let (mut d, mut p) = (BTreeMap::new(), BTreeMap::new());
-        track_divergence(&mut d, &mut p, 3, "set tidb_cost_model_version=1", true);
+        track_divergence(
+            &mut d,
+            &mut p,
+            3,
+            "set tidb_cost_model_version=1",
+            true,
+            &BTreeSet::new(),
+        );
         track_divergence(
             &mut d,
             &mut p,
             4,
             "set @@tidb_enable_vectorized_expression = off",
             true,
+            &BTreeSet::new(),
         );
         assert_eq!(p.keys().collect::<Vec<_>>(), ["tidb_cost_model_version"]);
         assert_eq!(
@@ -1564,8 +1617,20 @@ mod tests {
             5,
             "set @@tidb_enable_vectorized_expression = default",
             true,
+            &BTreeSet::new(),
         );
         assert!(d.is_empty());
+        // B already has the value A set (`set tidb_cost_model_version=2`, the default).
+        let agree: BTreeSet<String> = ["tidb_cost_model_version".to_string()].into();
+        track_divergence(
+            &mut d,
+            &mut p,
+            6,
+            "set tidb_cost_model_version=2",
+            true,
+            &agree,
+        );
+        assert!(p.is_empty());
     }
 
     fn j(
