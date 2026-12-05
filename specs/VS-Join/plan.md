@@ -185,7 +185,7 @@ VSJ-10（表达式，第二期；等 VSJ-03/05a/06 合入后才开工，见 §7.
 
 1. `tools/ab tpcc`（文本 + 预处理，`--plan-cache` 开与关）`strict`：NewOrder 的 join 与批量点查、Stock-Level 无 hint 版、Delivery 批量读 **0 mismatch、0 1235、0 panic**；
 2. TPC-H Q3（SF1，`tools/weekly` tpch 套件）`strict`：结果与 Go 一致；`ANALYZE` 后 `EXPLAIN` / `EXPLAIN FORMAT='brief'` 与 Go 逐行一致。`operator info` 中的 `stats:partial[...]` 取决于实例已加载哪些列的统计（D11.2 同步 / 异步加载），所以比较前固定预热步骤：两边先各执行一次被比较的查询（让所需列的统计加载完），且两边 `tidb_stats_load_sync_wait` 取同一值；预热后连同 `stats:` 标注一起逐行比较。预热后仍不一致即为差异，不做屏蔽；
-3. 性能（C5，#609 Q8）：Q3 的墙钟延迟与 TiDB CPU ≤ 1.0× Go；TPC-C 读事务的 p95 与每事务 CPU ≤ 1.0× Go；峰值内存不高于 Go；
+3. 性能（C5，#609 Q8）：Q3 的墙钟延迟与 TiDB CPU ≤ 1.0× Go；TPC-C 读事务的 p95 与每事务 CPU ≤ 1.0× Go；峰值内存不高于 Go。比较时两边都关闭 coprocessor cache（Go 设 `copr-cache.capacity-mb = 0`；tidb-rs 尚未移植该缓存），开缓存的数字照常报告、不作门槛；默认配置（开缓存）下的 C5 在 coprocessor cache 移植（#791）完成后再验（负责人 2026-12-05 决定；依据 #787：Q3 与 Go 的差距全部来自 Go 的 coprocessor cache，关缓存后为 1.01×）；
 4. 周构建默认模式不退化（宪章第七条 4）。
 
 ### 6.3 第二期验收（VS-Join-2）
