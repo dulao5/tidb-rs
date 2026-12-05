@@ -773,3 +773,16 @@ rationale = "Constitution Article 9.3: a reproducible Go v8.5.8 planner panic wh
 approver = "zhigang-du"
 approved = "2026-12-03"
 reopen = "Upstream checks Frame for nil in windowIsTopN (divergence disappears), or owner overrides this Article 9.3 ruling."
+
+[[ruling]]
+id = "R55"
+name = "merge-join-inner-group-over-quota-without-spill"
+class = "divergence"
+plane = "behaviour"
+layer = "none"
+test = "crates/executor/src/join/merge_join_tests.rs::memory_quota_exceeded_without_spill"
+source = "Extends the owner decision 2026-12-05 on specs/VS-Join/plan.md §9.1 decision 2 (option A, recorded for the hash join as R51) to the merge join; specs/D12.8-merge-join/spec.md §6 item 1"
+evidence = "In Go TiDB v8.5.8, mergeJoinTable.init (pkg/executor/join/merge_join.go:100-108) registers the inner row container's ActionSpill() on the session memory tracker with FallbackOldAndSetNewAction when tidb_enable_tmp_storage_on_oom = ON (the default), so a merge join whose inner group goes over tidb_mem_quota_query first spills the row container to disk and keeps running. tidb-rs has not ported the row container spill (VS-Spill) and registers no spill action: the statement tracker's remaining action chain runs as in Go with the spill disabled, and the statement fails with error 8175 (Go's text)."
+rationale = "Same temporary divergence as R51 (VS-Join plan §9.1 decision 2, option A), applied to the merge join executor ported in VSJ-11: until the spill is ported, a merge join over its memory quota ends with Go's 8175 error instead of spilling. The owner's decision named the hash join and the index join, so this extension waits for the owner's approval."
+approver = "pending-owner"
+reopen = "VS-Spill ports the row container spill and the merge join registers its spill action (remove this ruling together with R51)."

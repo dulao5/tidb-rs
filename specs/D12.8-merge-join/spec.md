@@ -132,7 +132,7 @@ Go 的 `groupRowsIter` / `childChunkIter` 是持有 chunk 指针的迭代器，�
 
 ## 6. 与 Go 的已知差异
 
-1. **不注册落盘动作**（`merge_join.go:100-108`）：Go 在 `tidb_enable_tmp_storage_on_oom=ON`（默认）时给内侧行容器注册落盘动作，内侧组超过 `tidb_mem_quota_query` 时先落盘、继续执行；Rust 没有移植落盘（VS-Spill），不注册，超额时按 Go 动作链（落盘一环除外）走到取消，返回 8175。与 hash join 同（plan §9.1 决定 2 选 A，裁定 R51）；R51 的文字只写了 hash join（§7.1）。
+1. **不注册落盘动作**（`merge_join.go:100-108`）：Go 在 `tidb_enable_tmp_storage_on_oom=ON`（默认）时给内侧行容器注册落盘动作，内侧组超过 `tidb_mem_quota_query` 时先落盘、继续执行；Rust 没有移植落盘（VS-Spill），不注册，超额时按 Go 动作链（落盘一环除外）走到取消，返回 8175。与 hash join 同（plan §9.1 决定 2 选 A，hash join 的裁定是 R51）；负责人的决定只点名了 hash join 和 index join，所以 merge join 另登记裁定 R55（待负责人批准）。
 2. **组行迭代器保存为位置**（§4.3）：没有可见差异。
 3. **`groupRowsSelected` 拷贝进 `Sel`**（§4.7）：没有可见差异。
 4. **`Consume` 超额返回错误而不是 panic**（§4.5）：错误码与文案相同。
@@ -149,7 +149,7 @@ Go 的 `groupRowsIter` / `childChunkIter` 是持有 chunk 指针的迭代器，�
 
 ### 7.1 需要负责人决定
 
-无（没有宪章第九条 1 的四类事项）。说明：§6 第 1 条的超额行为按 plan §9.1 决定 2（已批复 A）的同一原则处理；该决定与裁定 R51 的文字只写了 hash join / index join，是否把 R51 扩到 merge join（或另登一条裁定）请负责人在评审时确认，本任务没有改 `rulings.toml`。
+无（没有宪章第九条 1 的四类事项）。说明：§6 第 1 条的超额行为按 plan §9.1 决定 2（已批复 A）的同一原则处理；该决定与裁定 R51 的文字只写了 hash join / index join，所以 merge join 另登记裁定 R55（`approver = "pending-owner"`），由协调人请负责人批准。
 
 ### 7.2 维护者已定（按本 spec 的建议）
 
@@ -179,6 +179,7 @@ Go 的 `groupRowsIter` / `childChunkIter` 是持有 chunk 指针的迭代器，�
 - D14.1：执行器的指标
 - N0：crate 分层；N2：会话与语句上下文的设计；N3：并发、取消与错误边界
 - R51：偏差台账中 hash join 超额不落盘的裁定
+- R55：偏差台账中 merge join 超额不落盘的裁定（待负责人批准）
 - VS-Join：多表连接纵向切片；VSJ-07：join 的 EXPLAIN 与路由放开；VSJ-11：本任务；VSJ-12：第二期验收
 - VS-Spill、VS-Subquery：承接落盘与子查询 join 的后续命名切片
 - M-CTX、M-ROW：`docs/porting/mappings.md` 中的映射规则
