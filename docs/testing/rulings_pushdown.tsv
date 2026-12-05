@@ -79,3 +79,4 @@ R51	-	none	hash join v1 over the memory quota without spill returns 8175 (#738, 
 R52	-	none	logical rule DeriveTopNFromWindow on a window without a frame (#731): a plan-shape choice in the optimizer; changes no expression evaluation or TiKV pushdown
 R53	-	none	IndexLookUpJoin treats an outer row rejected by the outer filter as unmatched (#770); executor join matching only, no expression evaluation or TiKV pushdown
 R54	LikeSig	tikv-oracle	a cloned LIKE keeps its collator (#766; Go's derivedBinCollator clones to binCollator); TiKV builds its own collator from the pushed collation, as tidb-rs keeps it; the oracle covers LikeSig and finds no mismatch on it
+R55	-	none	merge join over the memory quota without spill returns 8175 (VSJ-11, extends R51); executor memory behaviour only, no expression evaluation or TiKV pushdown

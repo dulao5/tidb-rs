@@ -1010,3 +1010,140 @@ async fn index_reader_required_rows() {
         check_num_next_called(&num_next_called, &tc.expected_rows_ds).unwrap();
     }
 }
+
+/// Go `TestMergeJoinRequiredRows`: an outer join without filters pushes the rows `Next` still
+/// needs down to the outer child (`fetchNextOuterGroup`), so the outer data source returns
+/// exactly the required rows of each call. Go draws the required rows at random; here they
+/// come from a fixed sequence. Go's LeftOuterSemi / AntiLeftOuterSemi cases need their
+/// joiners (VS-Subquery): building them is a `blocked` error, checked instead.
+#[tokio::test]
+async fn merge_join_required_rows() {
+    use tidb_planner::logicalop::logical_join::JoinType;
+    let just_return1 = || -> Generator {
+        Box::new(|val_type: &FieldType| match val_type.get_type() {
+            TypeLonglong => Value::Int(1),
+            TypeDouble => Value::Float(1.0),
+            _ => panic!("not support"),
+        })
+    };
+    let mut seed = 20261205u64;
+    for join_type in [JoinType::RightOuterJoin, JoinType::LeftOuterJoin] {
+        let mut ctx = default_ctx();
+        let max_chunk_size = ctx.vars.max_chunk_size as usize;
+        let required: Vec<usize> = (0..100)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((seed >> 33) as usize) % max_chunk_size + 1
+            })
+            .collect();
+        // just return one row: (1, 1)
+        let (inner_src, _) =
+            new_required_rows_data_source_with_generator(&ctx, 1, None, just_return1());
+        // always return (1, 1)
+        let (outer_src, outer_next_called) = new_required_rows_data_source_with_generator(
+            &ctx,
+            10_000_000,
+            Some(required.clone()),
+            just_return1(),
+        );
+        let mut executor = build_merge_join_exec(
+            &mut ctx,
+            join_type,
+            Box::new(inner_src),
+            Box::new(outer_src),
+        )
+        .unwrap();
+        let ectx = exec_ctx(&ctx);
+        executor.open(&ectx).await.unwrap();
+
+        let mut chk = exec::new_first_chunk(executor.as_ref());
+        for &r in &required {
+            chk.set_required_rows(r as isize, max_chunk_size);
+            executor.next(&ectx, &mut chk).await.unwrap();
+        }
+        executor.close().await.unwrap();
+        check_num_next_called(&outer_next_called, &required).unwrap();
+    }
+
+    for join_type in [JoinType::LeftOuterSemiJoin, JoinType::AntiLeftOuterSemiJoin] {
+        let mut ctx = default_ctx();
+        let (inner_src, _) = new_required_rows_data_source(&ctx, 1, None);
+        let (outer_src, _) = new_required_rows_data_source(&ctx, 1, None);
+        let err = build_merge_join_exec(
+            &mut ctx,
+            join_type,
+            Box::new(inner_src),
+            Box::new(outer_src),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(tidb_base::blocked::blocked_by(&err), Some("D12.6"), "{err}");
+    }
+}
+
+/// Go `buildMergeJoinExec`: the plan of `plannercore.BuildMergeJoinPlan` (outer columns as
+/// the left keys, inner columns as the right keys, default values `[1, 1]`; the plan
+/// constructor is D10.1, not ported, so its fields are set here) over mock plans of the data
+/// sources' schemas; the builder takes the data sources as the children's executors.
+fn build_merge_join_exec(
+    ctx: &mut MockSession,
+    join_type: tidb_planner::logicalop::logical_join::JoinType,
+    mut inner_src: Box<dyn Executor>,
+    mut outer_src: Box<dyn Executor>,
+) -> Result<Box<dyn Executor>, Error> {
+    use tidb_planner::PhysicalPlan as _;
+    use tidb_planner::core::physical_plans::{BasePhysicalJoin, PhysicalMergeJoin};
+    use tidb_planner::logicalop::logical_join::JoinType;
+    if join_type == JoinType::RightOuterJoin {
+        std::mem::swap(&mut inner_src, &mut outer_src);
+    }
+
+    let inner_cols = inner_src.schema().columns.clone();
+    let outer_cols = outer_src.schema().columns.clone();
+    let mut j = PhysicalMergeJoin {
+        base_join: BasePhysicalJoin {
+            join_type,
+            default_values: vec![new_int_datum(1), new_int_datum(1)],
+            left_join_keys: outer_cols.clone(),
+            right_join_keys: inner_cols.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mock_plan = |schema: Schema| -> crate::glue::Plan {
+        let (p, _) = crate::testutil::mock_plan(0);
+        let mut mock = p
+            .as_any()
+            .downcast_ref::<crate::testutil::MockPhysicalPlan>()
+            .unwrap()
+            .clone();
+        mock.set_schema(schema);
+        Arc::new(mock)
+    };
+    j.set_children(vec![
+        mock_plan(outer_src.schema()),
+        mock_plan(inner_src.schema()),
+    ]);
+    let cols = [outer_cols, inner_cols].concat();
+    j.set_schema(new_schema(cols));
+
+    let expr = |c: &Arc<Column>| Expr::Column(Column::clone(c)).into_ref();
+    j.compare_funcs = (0..j.left_join_keys.len())
+        .map(|i| {
+            tidb_expression::builtin_compare::get_cmp_function(
+                &*ctx.get_expr_ctx(),
+                &expr(&j.left_join_keys[i]),
+                &expr(&j.right_join_keys[i]),
+            )
+        })
+        .collect();
+
+    let mut b = new_executor_builder(ctx, None, Arc::new(TelemetryInfo::default()));
+    match b.build_merge_join_from_child_execs(ctx, &j, outer_src, inner_src) {
+        Some(e) => Ok(Box::new(e)),
+        None => Err(b.err.unwrap()),
+    }
+}

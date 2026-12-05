@@ -302,7 +302,7 @@ async fn a_unique_index_reads_handles_then_rows() {
     let gets = snap.batch_gets.lock().clone();
     assert_eq!(gets.len(), 2, "the index keys, then the row keys");
     assert_eq!(gets[0].len(), 3, "duplicate index keys are fetched once");
-    assert_eq!(s.vars.stmt_ctx().index_names, vec!["t:u"]);
+    assert_eq!(s.vars.stmt_ctx().index_names(), vec!["t:u"]);
     // The executor shares the statement context; the next statement's build writes it.
     drop(e);
 

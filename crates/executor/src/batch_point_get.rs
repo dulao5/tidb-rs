@@ -178,10 +178,7 @@ impl ExecutorBuilder {
 
         if let Some(idx) = &plan.index_info {
             let name = format!("{}:{}", plan.tbl_info.name.o, idx.name.o);
-            sctx.get_session_vars_mut()
-                .stmt_ctx_mut()
-                .index_names
-                .push(name);
+            sctx.get_session_vars().stmt_ctx().append_index_name(name);
         }
 
         let index_usage_reporter = b.build_index_usage_reporter(sctx, plan);

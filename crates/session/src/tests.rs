@@ -792,11 +792,12 @@ fn every_fallback_point_restores_the_session() {
         }),
         ("after Compile (join executor boundary stub)", |s| {
             // A join is built on the new stack (the join builder, D09.3), passes the logical
-            // rules (its part B) and the physical join enumeration (D10.3; with pseudo
-            // statistics both sides are ordered by the primary key and the cheapest plan is a
-            // merge join), and stops at the executor builder (D12.0: the merge join executor
-            // is not ported; the index join executors are, D12.7) before any executor opens.
-            let sql = "SELECT s1.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id = s2.id";
+            // rules (its part B) and the physical join enumeration (D10.3), and stops at the
+            // executor builder before any executor opens. An equi-join on the primary key is
+            // a merge join, whose executor is ported (D12.8, see
+            // `join_on_the_primary_key_runs_as_a_merge_join`); a join without an equal
+            // condition is a hash join, whose builder is not wired yet (D12.0).
+            let sql = "SELECT s1.c FROM sbtest1 s1 JOIN sbtest1 s2";
             let e = block_on(s.execute_stmt(parse(sql), sql)).err().unwrap();
             assert_eq!(blocked(&e), Some("D12.0"), "{e:?}");
             "D12.0"
@@ -4218,7 +4219,7 @@ fn index_reader_executes_and_double_read_stops_without_mutating_stmt_ctx() {
         .unwrap()
         .expect("result set");
     assert!(s.vars().stmt_ctx().is_tikv.load(Ordering::Relaxed));
-    assert_eq!(s.vars().stmt_ctx().index_names, vec!["sbtest1:k_1"]);
+    assert_eq!(s.vars().stmt_ctx().index_names(), vec!["sbtest1:k_1"]);
     let mut chk = rs.new_chunk().unwrap();
     let mut got = Vec::new();
     loop {
@@ -4277,8 +4278,8 @@ fn index_reader_executes_and_double_read_stops_without_mutating_stmt_ctx() {
             .unwrap()
             .expect("result set");
         assert!(s.vars().stmt_ctx().is_tikv.load(Ordering::Relaxed));
-        assert_eq!(s.vars().stmt_ctx().index_names, vec!["sbtest1:k_1"]);
-        assert_eq!(s.vars().stmt_ctx().table_ids, vec![110]);
+        assert_eq!(s.vars().stmt_ctx().index_names(), vec!["sbtest1:k_1"]);
+        assert_eq!(s.vars().stmt_ctx().table_ids(), vec![110]);
         let mut chk = rs.new_chunk().unwrap();
         let mut out = Vec::new();
         loop {
@@ -5828,3 +5829,52 @@ fn vs2_09_explicit_ro_txn_text_prepared_rr_rc_autocommit_and_invariants() {
 }
 
 mod sbtest_results;
+
+/// An equi-join on the primary key is planned as a merge join (pseudo statistics: both
+/// sides are read in key order, D10.3) and now runs end-to-end on the new stack (D12.8
+/// merge join executor over two `TableReaderExecutor`s, the second child built while the
+/// first already shares the statement context), for an inner and a left outer join.
+#[test]
+fn join_on_the_primary_key_runs_as_a_merge_join() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _enter = rt.enter();
+    let store = MockStore::new(10);
+    for id in 1..=10 {
+        put_row(&store, 110, id, 2, &format!("c{id:02}"));
+    }
+    let mut s = sbtest_session(&store);
+    for sql in [
+        "SELECT s1.c, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id = s2.id",
+        "SELECT s1.c, s2.c FROM sbtest1 s1 LEFT JOIN sbtest1 s2 ON s1.id = s2.id",
+    ] {
+        let mut rs = block_on(s.execute_stmt(parse(sql), sql))
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .expect("a result set");
+        let mut chk = rs.new_chunk().unwrap();
+        let mut got = Vec::new();
+        loop {
+            block_on(rs.next(&mut s, &mut chk)).unwrap();
+            if chk.num_rows() == 0 {
+                break;
+            }
+            for i in 0..chk.num_rows() {
+                let row = chk.get_row(i);
+                got.push((
+                    String::from_utf8_lossy(row.get_string(0)).into_owned(),
+                    String::from_utf8_lossy(row.get_string(1)).into_owned(),
+                ));
+            }
+        }
+        block_on(rs.close(&mut s)).unwrap();
+        assert!(s.is_idle(), "{sql}: {}", s.state_snapshot());
+        let want: Vec<_> = (1..=10)
+            .map(|i| (format!("c{i:02}"), format!("c{i:02}")))
+            .collect();
+        assert_eq!(got, want, "{sql}");
+        assert_eq!(s.vars().stmt_ctx().table_ids(), vec![110, 110], "{sql}");
+    }
+}

@@ -145,10 +145,7 @@ impl ExecutorBuilder {
             // Written here, before the executor below shares the statement context (Go
             // appends after building it; nothing reads IndexNames in between).
             let name = format!("{}:{}", p.tbl_info.name.o, idx.name.o);
-            sctx.get_session_vars_mut()
-                .stmt_ctx_mut()
-                .index_names
-                .push(name);
+            sctx.get_session_vars().stmt_ctx().append_index_name(name);
         }
 
         let index_usage_reporter = self.build_index_usage_reporter(sctx, p);
