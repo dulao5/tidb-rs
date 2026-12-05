@@ -2524,12 +2524,14 @@ fn like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata() {
 /// A prepared batch point get (`id IN (?, ...)` over the int primary key, the fast plan) keeps
 /// its cached plan after an EXECUTE whose handles hold a duplicate, so the next EXECUTE with
 /// as many distinct handles as parameters still hits the cache with no warning (#789, #756).
-/// That is Go v8.5.8 with the instance plan cache on: it clones the cached plan on every hit
-/// (`plan_cache.go:253-256`, `BatchPointGetPlan.CloneForPlanCache` deep-copies `Handles`,
+/// That is Go v8.5.8 with the instance plan cache on: it clones the plan before `Put`
+/// (`plan_cache.go:320-328`) and on every hit (`plan_cache.go:253-256`;
+/// `BatchPointGetPlan.CloneForPlanCache` deep-copies `Handles`,
 /// `plan_clone_generated.go:301-304`), so `PrunePartitionsAndValues` deduplicates a copy.
 /// Go's default session-level cache instead keeps the deduplicated handles in the cached plan
 /// and warns `skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles
-/// length diff` on the next EXECUTE; tidb-rs ports only the instance-level cache (A3, the
+/// length diff` on the next EXECUTE (the rebuild, `plan_cache_rebuild.go:240-260`, which is
+/// not ported); tidb-rs ports only the instance-level cache (A3, the
 /// plan cache's architecture exception; ledger R14, the instance cache on by default, and
 /// R56, this warning in `tools/ab`). The sequences are `IN (1, 1)` then `IN (1, 2)` (#756),
 /// the TPC-C `no_item_batch` edge cases of `tools/ab` (scaled to the 100 rows here: a
