@@ -32,6 +32,7 @@ use tidb_codec::decimal::decode_decimal;
 use tidb_codec::float::decode_float;
 use tidb_codec::number::{decode_int, decode_uint};
 use tidb_expression::builtin::{new_base_builtin_cast_func, new_base_builtin_func_with_field_type};
+use tidb_expression::builtin_registry::FunctionClass;
 use tidb_expression::eval::{BuiltinFunc, SigDesc, SigExtra};
 use tidb_expression::{
     BuildContext, Column, Constant, ErrFunctionNotExists, Expr, ExprRef, ScalarFunction,
@@ -173,6 +174,18 @@ fn get_signature_by_pb(
             Arg::from(scalar_func_sig_string(sig_code)),
         ]));
     };
+    // f, e = (&addSubDateFunctionClass{baseFunctionClass{ast.AddDate (ast.SubDate), 3, 3},
+    // addTime (subTime), addDuration (subDuration), setAdd (setSub)}).getFunction(ctx, args)
+    if let Ctor::AddSubDate { sub } = ctor {
+        let class = if sub {
+            &tidb_expression::builtin_time::SUBDATE_CLASS
+        } else {
+            &tidb_expression::builtin_time::ADDDATE_CLASS
+        };
+        let mut f = class.get_function(ctx, base.args.clone())?;
+        f.set_pb_code(sig_code);
+        return Ok(f);
+    }
     let Some(sig) = ported_sig(go, sig_code) else {
         return Err(not_ported(go, sig_code, block));
     };
@@ -195,10 +208,12 @@ fn get_signature_by_pb(
                 cannot_convert_string_as_warning,
             }
         }
-        // The fields of these literals come with their families (D08.6, D08.7).
-        Ctor::MaxAllowedPacket | Ctor::AddSubDate { .. } => {
+        // The fields of these literals come with their family (D08.6).
+        Ctor::MaxAllowedPacket => {
             return Err(not_ported(go, sig_code, block));
         }
+        // Built by the function class above.
+        Ctor::AddSubDate { .. } => unreachable!("addSubDateFunctionClass is built above"),
     }
     f.set_pb_code(sig_code);
     Ok(f)
@@ -603,8 +618,9 @@ mod gen_tests {
         names.extend(scanned.iter().map(|s| s.split("::").nth(1).unwrap()));
         let mut stubs = 0;
         for &(code, go, ctor, block) in PB_SIGS {
-            let stub = ported_sig(go, code).is_none()
-                || matches!(ctor, Ctor::MaxAllowedPacket | Ctor::AddSubDate { .. });
+            // addSubDateFunctionClass builds its signature itself (no SigDesc by pb code).
+            let stub = (ported_sig(go, code).is_none() && !matches!(ctor, Ctor::AddSubDate { .. }))
+                || matches!(ctor, Ctor::MaxAllowedPacket);
             if !stub {
                 continue;
             }
@@ -622,7 +638,7 @@ mod gen_tests {
             );
         }
         assert_eq!(
-            stubs, 299,
+            stubs, 243,
             "stubs left (update spec §6.1 when this changes)"
         );
     }

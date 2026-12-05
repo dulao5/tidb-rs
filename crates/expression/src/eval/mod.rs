@@ -344,6 +344,12 @@ pub enum SigExtra {
         /// `hashSet`.
         hash_set: std::sync::Arc<crate::builtin_other::InHashSet>,
     },
+    /// The function-pointer fields of `builtinAddSubDateAsStringSig`,
+    /// `builtinAddSubDateDatetimeAnySig` and `builtinAddSubDateDurationAnySig` (D08.7, the
+    /// time functions): `getDate`/`vecGetDate`, `getInterval`/`vecGetInterval` and
+    /// `timeOp`/`durationOp`, chosen by `addSubDateFunctionClass.getFunction`; their `Clone`
+    /// copies them.
+    DateArith(crate::builtin_time::DateArithFns),
 }
 
 impl PartialEq for SigExtra {
@@ -396,6 +402,7 @@ impl PartialEq for SigExtra {
                     hash_set: b2,
                 },
             ) => a0 == b0 && a1 == b1 && a2 == b2,
+            (SigExtra::DateArith(a), SigExtra::DateArith(b)) => a == b,
             _ => false,
         }
     }

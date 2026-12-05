@@ -833,3 +833,18 @@ evidence = "In Go TiDB v8.5.8, buildBatchPointGet (pkg/executor/builder.go:5554)
 rationale = "Same class as R48: a Go SessionPlanCache in-place plan write that only causes a rebuild-failed warning on a later EXECUTE, rows unchanged; tidb-rs follows Go with the instance plan cache on (A3 §0 and §2.3 row 9c, owner-confirmed in #305; R14). The maintainer chose this on #756 and asked for the extension of R48 to wait for the owner, R48's approver."
 approver = "pending-owner"
 reopen = "Upstream stops writing the pruned handles into a cached plan, or ab runs Go with tidb_enable_instance_plan_cache = ON (divergence disappears), or the owner overrides #756 option A; extend unit and stmt when another workload template shows the same warning."
+
+# ---- Go vectorized DATE_ADD / DATE_SUB warning reading a pooled buffer (#800; same class as R7) ----
+
+[[ruling]]
+id = "R57"
+name = "truncated-decimal-interval-warning-value"
+class = "divergence"
+plane = "warnings"
+layer = "none"
+test = "crates/expression/tests/govec_cast.rs::govec_cast"
+source = "#800 (upstream-pitfall); #714; specs/D08.7-time-funcs/spec.md §8 item 1; same class as R7 (#97)"
+evidence = "In Go TiDB v8.5.8, baseDateArithmetical.vecGetIntervalFromString (pkg/expression/builtin_time.go:3277-3303) evaluates the string interval into a buffer from bufAllocator, put back by defer, and passes buf.GetString(i) (no copy) to intervalReformatString (:2875-2905), whose ErrTruncatedWrongVal.GenWithStackByArgs(\"DECIMAL\", str) formats the message only when read: SHOW WARNINGS can show bytes of another row or of a later evaluation. The row-by-row path shows the row's interval. tidb-rs shows the row's interval in both paths; the govec cast domain (dateaddbuild) records this warning's argument as '<pooled>' in the vector path on both sides (235 local records)."
+rationale = "Copying Go would show unrelated (possibly another statement's) data in a warning; tidb-rs has no column buffer pool (M-POOL). Extends R7 from the DOUBLE text to the DECIMAL text of the date arithmetic functions, so it waits for the owner's approval."
+approver = "pending-owner"
+reopen = "Upstream copies the string before keeping it in the error, or tidb-rs introduces column reuse; merge into R7 if the owner widens R7 instead."
