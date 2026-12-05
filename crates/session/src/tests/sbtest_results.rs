@@ -2983,3 +2983,86 @@ fn case_when_runs_on_new_stack_with_exact_rows_and_column_metadata() {
         assert_eq!(got, want, "{sql}");
     }
 }
+
+/// `EXTRACT` (the EXTRACT function class, D08.7) runs on the new stack, in the select list and
+/// in the filter (EXTRACT is not pushed to TiKV, so the filter stays in TiDB), with the column
+/// type Go v8.5.8 gives it: `newBaseBuiltinFuncWithTp(.., ETInt, ..)`, BIGINT of length 20
+/// (`MaxIntWidth`), decimal 0, `BinaryFlag`, charset `binary`, nullable. One statement reaches
+/// each of the three signatures (k is 10 * id):
+///
+/// - `DAY` / `YEAR_MONTH` are date units: the integer argument is cast to DATETIME
+///   (`20200100 + id` is 2020-01-0<id>), `builtinExtractDatetimeSig`;
+/// - `MINUTE` is a clock unit: the integer argument is cast to TIME (`k * 100` is
+///   00:<k>:00), `builtinExtractDurationSig`;
+/// - `DAY_MINUTE` / `DAY_SECOND` are both: an integer argument is cast to a string and read
+///   by `builtinExtractDatetimeFromStringSig` (not vectorized). The 14 digits of
+///   `20200100000000 + id * 1000000 + k * 100` are not a TIME (the hours overflow), so
+///   `ParseDuration` falls back to the DATETIME 2020-01-0<id> 00:<k>:00 and keeps its clock;
+///   the DATETIME reading has the same clock and a year, so it wins (day * 10000 +
+///   hour * 100 + minute). `k * 100 + 5` is the TIME 00:<k>:05 (four digits are no DATETIME
+///   with that clock): hour * 10000 + minute * 100 + second.
+///
+/// `k * 100` is a valid TIME only while k < 60 (id 1 to 5 in the filters): from id 6 the
+/// minutes overflow, the CAST to TIME warns and `ParseDuration` in
+/// `builtinExtractDatetimeFromStringSig` returns its error, as in Go.
+#[test]
+fn extract_runs_on_new_stack_with_exact_rows_and_column_metadata() {
+    use tidb_base::mysql::{BinaryFlag, TypeLonglong};
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let (_store, mut s) = sysbench_cached_session();
+    let int_col = |name: &str| expr_col(name, TypeLonglong, 20, 0, BinaryFlag as u32, "binary");
+    let day = "EXTRACT(DAY FROM 20200100 + id)";
+    let year_month = "EXTRACT(YEAR_MONTH FROM 20200100 + id)";
+    let minute = "EXTRACT(MINUTE FROM k * 100)";
+    let day_minute = "EXTRACT(DAY_MINUTE FROM 20200100000000 + id * 1000000 + k * 100)";
+    let day_second = "EXTRACT(DAY_SECOND FROM k * 100 + 5)";
+    let cases: Vec<(String, Ran)> = vec![
+        (
+            format!("SELECT id, {day}, {year_month}, {minute} FROM sbtest1 WHERE id BETWEEN 2 AND 4"),
+            (
+                vec![col_id(), int_col(day), int_col(year_month), int_col(minute)],
+                texts(&[
+                    &["2", "2", "202001", "20"],
+                    &["3", "3", "202001", "30"],
+                    &["4", "4", "202001", "40"],
+                ]),
+            ),
+        ),
+        (
+            format!("SELECT id, {day_minute}, {day_second} FROM sbtest1 WHERE id BETWEEN 2 AND 4"),
+            (
+                vec![col_id(), int_col(day_minute), int_col(day_second)],
+                texts(&[
+                    &["2", "20020", "2005"],
+                    &["3", "30030", "3005"],
+                    &["4", "40040", "4005"],
+                ]),
+            ),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 30 AND EXTRACT(DAY FROM 20200100 + id) IN (7, 12)"
+                .to_owned(),
+            (vec![col_c()], texts(&[&["c7"], &["c12"]])),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 5 AND EXTRACT(MINUTE FROM k * 100) = 50"
+                .to_owned(),
+            (vec![col_c()], texts(&[&["c5"]])),
+        ),
+        (
+            "SELECT c FROM sbtest1 WHERE id BETWEEN 1 AND 5 AND EXTRACT(DAY_SECOND FROM k * 100 + 5) > 3000"
+                .to_owned(),
+            (vec![col_c()], texts(&[&["c3"], &["c4"], &["c5"]])),
+        ),
+    ];
+    for (sql, want) in cases {
+        let got = run_text(&mut s, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(got, want, "{sql}");
+        assert_eq!(
+            s.vars().stmt_ctx().warning_count(),
+            0,
+            "{sql}: warning_count"
+        );
+    }
+}
