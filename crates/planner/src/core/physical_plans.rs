@@ -62,6 +62,7 @@ use tidb_types::field_type::new_field_type;
 
 use crate::base::{LogicalPlan, PhysicalKind, PhysicalPlan};
 use crate::core::cost::AggFuncFactor;
+use crate::core::index_join_path::{ColWithCmpFuncManager, IndexJoinRanges};
 use crate::core::initialize::{TypeLocalIndexLookUp, flatten_list_push_down_plan};
 use crate::core::plan_cost_ver1::get_tbl_stats;
 use crate::core::plan_to_pb::find_column_info_by_id;
@@ -2323,6 +2324,331 @@ impl PhysicalPlan for PhysicalMergeJoin {
             + SIZE_OF_SLICE
             + self.compare_funcs.capacity() as i64 * SIZE_OF_FUNC
             + SIZE_OF_BOOL
+    }
+}
+
+/// PhysicalIndexJoin represents the plan of index look up join.
+/// NOTICE: When adding any member variables, remember to modify the Clone method.
+///
+/// `innerPlan` is the inner task's plan, which `Attach2Task` makes the inner child; the field
+/// keeps its own `Arc` of it, as Go keeps the pointer. `CompareFilters` is shared by the
+/// index join candidates built from one inner path, as Go shares the pointer
+/// (`index_join_path.rs` module doc).
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalIndexJoin {
+    /// The embedded `basePhysicalJoin`.
+    pub base_join: BasePhysicalJoin,
+
+    /// innerPlan.
+    pub inner_plan: Option<PhysicalPlanRef>,
+
+    /// Ranges stores the IndexRanges when the inner plan is index scan.
+    pub ranges: IndexJoinRanges,
+    /// KeyOff2IdxOff maps the offsets in join key to the offsets in the index.
+    pub key_off2_idx_off: Vec<isize>,
+    /// IdxColLens stores the length of each index column.
+    pub idx_col_lens: Vec<isize>,
+    /// CompareFilters stores the filters for last column if those filters need to be evaluated during execution.
+    /// e.g. select * from t, t1 where t.a = t1.a and t.b > t1.b and t.b < t1.b+10
+    ///      If there's index(t.a, t.b). All the filters can be used to construct index range but t.b > t1.b and t.b < t1.b+10
+    ///      need to be evaluated after we fetch the data of t1.
+    /// This struct stores them and evaluate them to ranges.
+    pub compare_filters: Option<Arc<ColWithCmpFuncManager>>,
+    /// OuterHashKeys indicates the outer keys used to build hash table during
+    /// execution. OuterJoinKeys is the prefix of OuterHashKeys.
+    pub outer_hash_keys: Vec<Arc<Column>>,
+    /// InnerHashKeys indicates the inner keys used to build hash table during
+    /// execution. InnerJoinKeys is the prefix of InnerHashKeys.
+    pub inner_hash_keys: Vec<Arc<Column>>,
+    /// FromDecorrelatedApply is true only when this IndexJoin keeps the original
+    /// Apply outer/inner order after decorrelation.
+    pub from_decorrelated_apply: bool,
+}
+
+impl Deref for PhysicalIndexJoin {
+    type Target = BasePhysicalJoin;
+
+    // glue: M-SELF (Go struct embedding of basePhysicalJoin)
+    fn deref(&self) -> &BasePhysicalJoin {
+        &self.base_join
+    }
+}
+
+impl DerefMut for PhysicalIndexJoin {
+    // glue: M-SELF (Go struct embedding of basePhysicalJoin)
+    fn deref_mut(&mut self) -> &mut BasePhysicalJoin {
+        &mut self.base_join
+    }
+}
+
+impl PhysicalIndexJoin {
+    /// Clone implements op.PhysicalPlan interface. Go's nil `innerPlan` is dereferenced
+    /// (a panic); so is this.
+    // go: PhysicalIndexJoin.Clone L1 [M-CTX, M-EXPR]
+    pub fn clone_index_join(&self) -> Result<PhysicalIndexJoin, Error> {
+        let base = self.base_join.clone_with_self()?;
+        let mut cloned = PhysicalIndexJoin {
+            base_join: base,
+            ..Default::default()
+        };
+        cloned.inner_plan = Some(
+            self.inner_plan
+                .as_ref()
+                .expect("runtime error: invalid memory address or nil pointer dereference")
+                .clone_plan()?,
+        );
+        cloned.ranges = self.ranges.clone_for_plan_cache(); // this clone is deep copy
+        cloned.key_off2_idx_off = self.key_off2_idx_off.clone();
+        cloned.idx_col_lens = self.idx_col_lens.clone();
+        cloned.compare_filters = self.compare_filters.as_ref().map(|c| Arc::new(c.copy()));
+        cloned.outer_hash_keys = clone_cols(&self.outer_hash_keys);
+        cloned.inner_hash_keys = clone_cols(&self.inner_hash_keys);
+        cloned.from_decorrelated_apply = self.from_decorrelated_apply;
+        Ok(cloned)
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalIndexJoin
+    // go: PhysicalIndexJoin.MemoryUsage L1
+    pub fn index_join_memory_usage(&self) -> i64 {
+        let mut sum = self.base_join.memory_usage()
+            + SIZE_OF_INTERFACE * 2
+            + SIZE_OF_SLICE * 4
+            + (self.key_off2_idx_off.capacity() + self.idx_col_lens.capacity()) as i64
+                * SIZE_OF_INT
+            + SIZE_OF_POINTER;
+        if let Some(inner) = &self.inner_plan {
+            sum += inner.memory_usage();
+        }
+        if let Some(cf) = &self.compare_filters {
+            sum += cf.memory_usage();
+        }
+
+        for col in &self.outer_hash_keys {
+            sum += col.memory_usage();
+        }
+        for col in &self.inner_hash_keys {
+            sum += col.memory_usage();
+        }
+        sum
+    }
+}
+
+impl PhysicalPlan for PhysicalIndexJoin {
+    crate::physical_plan_boilerplate!(IndexJoin, base_join);
+
+    /// `ResolveIndices` (`resolve_indices.go`).
+    // glue: dispatch (Go PhysicalIndexJoin.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalIndexJoin::resolve_indices(self, ctx)
+    }
+
+    /// CloneForPlanCache of the instance plan cache: whether the node can be cached, as the
+    /// generated `CloneForPlanCache` succeeds (the children and `innerPlan`; the ranges
+    /// always clone; A3 spec §3.3).
+    // glue: A3 spec §3.3 (whether Go's PhysicalIndexJoin.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        crate::core::plan_cache_heap_size::children_instance_cacheable(self)
+            && self
+                .inner_plan
+                .as_ref()
+                .is_none_or(|p| p.instance_cacheable())
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalIndexJoin.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalIndexJoin::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// `ExtractCorrelatedCols` (Go's promoted `basePhysicalJoin.ExtractCorrelatedCols`).
+    // glue: dispatch (Go basePhysicalJoin.ExtractCorrelatedCols)
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        self.base_join.extract_correlated_cols()
+    }
+
+    /// `Clone`.
+    // glue: dispatch (Go PhysicalIndexJoin.Clone)
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.clone_index_join()?))
+    }
+
+    /// `MemoryUsage`.
+    // glue: dispatch (Go PhysicalIndexJoin.MemoryUsage)
+    fn memory_usage(&self) -> i64 {
+        self.index_join_memory_usage()
+    }
+}
+
+/// PhysicalIndexMergeJoin represents the plan of index look up merge join.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalIndexMergeJoin {
+    /// The embedded `PhysicalIndexJoin`.
+    pub index_join: PhysicalIndexJoin,
+
+    /// KeyOff2KeyOffOrderByIdx maps the offsets in join keys to the offsets in join keys order by index.
+    pub key_off2_key_off_order_by_idx: Vec<isize>,
+    /// CompareFuncs store the compare functions for outer join keys and inner join key.
+    pub compare_funcs: Vec<CompareFunc>,
+    /// OuterCompareFuncs store the compare functions for outer join keys and outer join
+    /// keys, it's for outer rows sort's convenience.
+    pub outer_compare_funcs: Vec<CompareFunc>,
+    /// NeedOuterSort means whether outer rows should be sorted to build range.
+    pub need_outer_sort: bool,
+    /// Desc means whether inner child keep desc order.
+    pub desc: bool,
+}
+
+impl Deref for PhysicalIndexMergeJoin {
+    type Target = PhysicalIndexJoin;
+
+    // glue: M-SELF (Go struct embedding of PhysicalIndexJoin)
+    fn deref(&self) -> &PhysicalIndexJoin {
+        &self.index_join
+    }
+}
+
+impl DerefMut for PhysicalIndexMergeJoin {
+    // glue: M-SELF (Go struct embedding of PhysicalIndexJoin)
+    fn deref_mut(&mut self) -> &mut PhysicalIndexJoin {
+        &mut self.index_join
+    }
+}
+
+impl PhysicalPlan for PhysicalIndexMergeJoin {
+    crate::physical_plan_boilerplate!(IndexMergeJoin, index_join);
+
+    /// `ResolveIndices` (Go's promoted `PhysicalIndexJoin.ResolveIndices`).
+    // glue: dispatch (Go PhysicalIndexJoin.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalIndexJoin::resolve_indices(&mut self.index_join, ctx)
+    }
+
+    /// CloneForPlanCache of the instance plan cache: Go's promoted
+    /// `PhysicalIndexJoin.CloneForPlanCache` (A3 spec §3.3; Go's clone is a
+    /// `PhysicalIndexJoin`, see the index join spec's known differences).
+    // glue: A3 spec §3.3 (whether Go's promoted PhysicalIndexJoin.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        self.index_join.instance_cacheable()
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalIndexMergeJoin.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalIndexMergeJoin::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// `ExtractCorrelatedCols` (Go's promoted `basePhysicalJoin.ExtractCorrelatedCols`).
+    // glue: dispatch (Go basePhysicalJoin.ExtractCorrelatedCols)
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        self.index_join.base_join.extract_correlated_cols()
+    }
+
+    /// `Clone`: Go's promoted `PhysicalIndexJoin.Clone`, which returns a
+    /// `*PhysicalIndexJoin` (the merge join fields are lost); so does this.
+    // glue: dispatch (Go PhysicalIndexJoin.Clone, promoted)
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        Ok(Arc::new(self.index_join.clone_index_join()?))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalIndexMergeJoin
+    // go: PhysicalIndexMergeJoin.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.index_join.index_join_memory_usage()
+            + SIZE_OF_SLICE * 3
+            + self.key_off2_key_off_order_by_idx.capacity() as i64 * SIZE_OF_INT
+            + (self.compare_funcs.capacity() + self.outer_compare_funcs.capacity()) as i64
+                * SIZE_OF_FUNC
+            + SIZE_OF_BOOL * 2
+    }
+}
+
+/// PhysicalIndexHashJoin represents the plan of index look up hash join.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalIndexHashJoin {
+    /// The embedded `PhysicalIndexJoin`.
+    pub index_join: PhysicalIndexJoin,
+    /// KeepOuterOrder indicates whether keeping the output result order as the
+    /// outer side.
+    pub keep_outer_order: bool,
+}
+
+impl Deref for PhysicalIndexHashJoin {
+    type Target = PhysicalIndexJoin;
+
+    // glue: M-SELF (Go struct embedding of PhysicalIndexJoin)
+    fn deref(&self) -> &PhysicalIndexJoin {
+        &self.index_join
+    }
+}
+
+impl DerefMut for PhysicalIndexHashJoin {
+    // glue: M-SELF (Go struct embedding of PhysicalIndexJoin)
+    fn deref_mut(&mut self) -> &mut PhysicalIndexJoin {
+        &mut self.index_join
+    }
+}
+
+impl PhysicalPlan for PhysicalIndexHashJoin {
+    crate::physical_plan_boilerplate!(IndexHashJoin, index_join);
+
+    /// `ResolveIndices` (Go's promoted `PhysicalIndexJoin.ResolveIndices`).
+    // glue: dispatch (Go PhysicalIndexJoin.ResolveIndices, ported in core/resolve_indices.rs)
+    fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        PhysicalIndexJoin::resolve_indices(&mut self.index_join, ctx)
+    }
+
+    /// CloneForPlanCache of the instance plan cache: whether the generated
+    /// `CloneForPlanCache` succeeds, which is the embedded index join's (A3 spec §3.3).
+    // glue: A3 spec §3.3 (whether Go's PhysicalIndexHashJoin.CloneForPlanCache succeeds; nothing is cloned)
+    fn instance_cacheable(&self) -> bool {
+        self.index_join.instance_cacheable()
+    }
+
+    /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
+    // glue: dispatch (Go PhysicalIndexHashJoin.GetPlanCostVer2, ported in core/plan_cost_ver2.rs)
+    fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        PhysicalIndexHashJoin::get_plan_cost_ver2(self, ctx, task_type, option)
+    }
+
+    /// `ExtractCorrelatedCols` (Go's promoted `basePhysicalJoin.ExtractCorrelatedCols`).
+    // glue: dispatch (Go basePhysicalJoin.ExtractCorrelatedCols)
+    fn extract_correlated_cols(&self) -> Vec<Arc<CorrelatedColumn>> {
+        self.index_join.base_join.extract_correlated_cols()
+    }
+
+    /// Clone implements op.PhysicalPlan interface. Go clones the embedded join twice: once
+    /// with `cloneWithSelf`, which the embedded index join's clone then overwrites; so does
+    /// this (the first clone's error still returns first).
+    // go: PhysicalIndexHashJoin.Clone L1 [M-CTX]
+    fn clone_plan(&self) -> Result<PhysicalPlanRef, Error> {
+        let base = self.index_join.base_join.clone_with_self()?;
+        let mut cloned = PhysicalIndexHashJoin::default();
+        cloned.index_join.base_join = base;
+        let index_join = self.index_join.clone_index_join()?;
+        cloned.index_join = index_join;
+        cloned.keep_outer_order = self.keep_outer_order;
+        Ok(Arc::new(cloned))
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalIndexHashJoin
+    // go: PhysicalIndexHashJoin.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        self.index_join.index_join_memory_usage() + SIZE_OF_BOOL
     }
 }
 

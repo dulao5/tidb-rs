@@ -32,9 +32,9 @@ use tidb_expression::{Column, Expr, ExprRef, Schema, merge_schema, new_schema};
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::initialize::flatten_list_push_down_plan;
 use crate::core::physical_plans::{
-    BasePhysicalAgg, NominalSort, PhysicalHashJoin, PhysicalIndexReader, PhysicalLimit,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableReader,
-    PhysicalTableScan, PhysicalTopN,
+    BasePhysicalAgg, NominalSort, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexReader,
+    PhysicalLimit, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::util::{BaseSchemaProducer, PhysicalSchemaProducer};
 use crate::logicalop::JoinType;
@@ -228,6 +228,105 @@ impl PhysicalMergeJoin {
         for i in 0..self.other_conditions.len() {
             self.base_join.other_conditions[i] =
                 self.other_conditions[i].resolve_indices(&merged_schema)?;
+        }
+
+        let mut cols_need_resolving = self.schema().len();
+        // The last output column of this two join is the generated column to indicate whether the row is matched or not.
+        if self.join_type == JoinType::LeftOuterSemiJoin
+            || self.join_type == JoinType::AntiLeftOuterSemiJoin
+        {
+            cols_need_resolving -= 1;
+        }
+        // To avoid that two plan shares the same column slice.
+        let shallow_col_slice = self.schema().columns.clone();
+        self.set_schema(new_schema(shallow_col_slice));
+        let mut found_cnt = 0;
+        // The two column sets are all ordered. And the colsNeedResolving is the subset of the mergedSchema.
+        // So we can just move forward j if there's no matching is found.
+        // We don't use the normal ResolvIndices here since there might be duplicate columns in the schema.
+        //   e.g. The schema of child_0 is [col0, col0, col1]
+        //        ResolveIndices will only resolve all col0 reference of the current plan to the first col0.
+        let schema = self.base_join.sp.schema_mut();
+        let (mut i, mut j) = (0, 0);
+        while i < cols_need_resolving && j < merged_schema.columns.len() {
+            if !schema.columns[i]
+                .equal_column(&Expr::Column(Column::clone(&merged_schema.columns[j])))
+            {
+                j += 1;
+                continue;
+            }
+            let mut col = Column::clone(&schema.columns[i]);
+            col.index = j as isize;
+            schema.columns[i] = Arc::new(col);
+            i += 1;
+            j += 1;
+            found_cnt += 1;
+        }
+        if found_cnt < cols_need_resolving {
+            return Err(errors::errorf(
+                "Some columns of %v cannot find the reference from its child(ren)",
+                &[Arg::from(self.explain_id(Some(ctx.vars.stmt_ctx())))],
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl PhysicalIndexJoin {
+    /// ResolveIndices implements Plan interface.
+    ///
+    /// Go writes the shared `CompareFilters` in place; here the plan's own copy is written
+    /// (`Arc::make_mut`, `index_join_path.rs` module doc).
+    // go: PhysicalIndexJoin.ResolveIndices L1 [M-CTX, M-EXPR]
+    pub fn resolve_indices(&mut self, ctx: &PlanCtx<'_>) -> Result<(), Error> {
+        self.base_join.sp.resolve_indices(ctx)?;
+        let l_schema = self.children()[0].schema().clone_schema();
+        let r_schema = self.children()[1].schema().clone_schema();
+        let inner_idx = self.inner_child_idx as usize;
+        let outer_schema = self.children()[1 - inner_idx].schema().clone_schema();
+        let inner_schema = self.children()[inner_idx].schema().clone_schema();
+        for i in 0..self.inner_join_keys.len() {
+            let new_outer_key = Arc::new(Expr::Column(Column::clone(&self.outer_join_keys[i])))
+                .resolve_indices(&outer_schema)?;
+            self.base_join.outer_join_keys[i] = resolved_column(&new_outer_key);
+            let new_inner_key = Arc::new(Expr::Column(Column::clone(&self.inner_join_keys[i])))
+                .resolve_indices(&inner_schema)?;
+            self.base_join.inner_join_keys[i] = resolved_column(&new_inner_key);
+        }
+        for i in 0..self.left_conditions.len() {
+            self.base_join.left_conditions[i] =
+                self.left_conditions[i].resolve_indices(&l_schema)?;
+        }
+        for i in 0..self.right_conditions.len() {
+            self.base_join.right_conditions[i] =
+                self.right_conditions[i].resolve_indices(&r_schema)?;
+        }
+        let merged_schema =
+            merge_schema(Some(&l_schema), Some(&r_schema)).expect("both schemas are given");
+        for i in 0..self.other_conditions.len() {
+            self.base_join.other_conditions[i] =
+                self.other_conditions[i].resolve_indices(&merged_schema)?;
+        }
+        if let Some(cf) = &mut self.compare_filters {
+            let cf = Arc::make_mut(cf);
+            cf.resolve_indices(&outer_schema)?;
+            let affected = cf
+                .affected_col_schema
+                .as_mut()
+                .expect("runtime error: invalid memory address or nil pointer dereference");
+            for i in 0..affected.columns.len() {
+                let resolved_col = Arc::new(Expr::Column(Column::clone(&affected.columns[i])))
+                    .resolve_indices(&outer_schema)?;
+                affected.columns[i] = resolved_column(&resolved_col);
+            }
+        }
+        for i in 0..self.outer_hash_keys.len() {
+            let outer_key = Arc::new(Expr::Column(Column::clone(&self.outer_hash_keys[i])))
+                .resolve_indices(&outer_schema)?;
+            let inner_key = Arc::new(Expr::Column(Column::clone(&self.inner_hash_keys[i])))
+                .resolve_indices(&inner_schema)?;
+            (self.outer_hash_keys[i], self.inner_hash_keys[i]) =
+                (resolved_column(&outer_key), resolved_column(&inner_key));
         }
 
         let mut cols_need_resolving = self.schema().len();

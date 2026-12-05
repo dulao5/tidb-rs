@@ -44,9 +44,10 @@ use tidb_sessionctx::variable::tidb_vars::EnableTmpStorageOnOOM;
 
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
-    PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexLookUpReader, PhysicalIndexReader,
-    PhysicalIndexScan, PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort,
-    PhysicalStreamAgg, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexHashJoin, PhysicalIndexJoin,
+    PhysicalIndexLookUpReader, PhysicalIndexMergeJoin, PhysicalIndexReader, PhysicalIndexScan,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
+    PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
 };
 use crate::core::plan_cost_ver1::{get_cardinality, get_tbl_stats, has_cost_flag, modelVer2};
 use crate::core::point_get_plan::PointGetPlan;
@@ -59,7 +60,7 @@ use crate::property::{
 use crate::util::ByItems;
 use crate::util::costusage::{
     CostFlagRecalculate, CostVer2, CostVer2Factor, ZeroCostVer2, div_cost_ver2, mul_cost_ver2,
-    new_cost_ver2, sum_cost_ver2,
+    new_cost_ver2, new_zero_cost_ver2, sum_cost_ver2, trace_cost,
 };
 use crate::util::optimizetrace::PlanCostOption;
 
@@ -800,6 +801,183 @@ impl PhysicalHashJoin {
     }
 }
 
+impl PhysicalIndexJoin {
+    /// Go reads `len(p.RightJoinKeys)` / `len(p.LeftJoinKeys)` for the hash table cost,
+    /// which `constructIndexJoin` never sets (always 0), and uses `LeftConditions` /
+    /// `RightConditions` as the build / probe filters whatever `InnerChildIdx` is; so does
+    /// this (the index join spec's findings).
+    // go: PhysicalIndexJoin.getIndexJoinCostVer2 L1 [M-CTX, M-LOCK]
+    pub fn get_index_join_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+        index_join_type: isize,
+    ) -> Result<CostVer2, Error> {
+        let base = &self.base_join.sp.base;
+        if let Some(c) = cached_cost(base, option) {
+            return Ok(c);
+        }
+
+        let inner_idx = self.inner_child_idx as usize;
+        let (build, probe) = (
+            self.children()[1 - inner_idx].as_ref(),
+            self.children()[inner_idx].as_ref(),
+        );
+        let build_rows = get_cardinality(ctx, build, option.cost_flag);
+        let build_row_size = get_avg_row_size(stats_of(build), &build.schema().columns);
+        let probe_rows_one = get_cardinality(ctx, probe, option.cost_flag);
+        let probe_rows_tot = probe_rows_one * build_rows;
+        let probe_row_size = get_avg_row_size(stats_of(probe), &probe.schema().columns);
+        let (build_filters, probe_filters) = (&self.left_conditions, &self.right_conditions);
+        let probe_concurrency = ctx.vars.index_lookup_join_concurrency() as f64;
+        let cpu_factor = get_task_cpu_factor_ver2(self, task_type);
+        let mem_factor = get_task_mem_factor_ver2(self, task_type);
+        let request_factor = get_task_request_factor_ver2(self, task_type);
+        let scan_factor = get_task_scan_factor_ver2(self, kv::TiKV, task_type);
+
+        let build_filter_cost = filter_cost_ver2(option, build_rows, build_filters, cpu_factor);
+        let build_child_cost = build.get_plan_cost_ver2(ctx, task_type, option)?;
+        let build_task_cost = new_cost_ver2(
+            Some(option),
+            cpu_factor,
+            build_rows * 10.0 * cpu_factor.value,
+            || {
+                sprintf_s(
+                    "cpu(%v*10*%v)",
+                    &[f64_arg(build_rows), factor_arg(cpu_factor)],
+                )
+            },
+        );
+        let start_cost = new_cost_ver2(
+            Some(option),
+            cpu_factor,
+            10.0 * 3.0 * cpu_factor.value,
+            || sprintf_s("cpu(10*3*%v)", &[factor_arg(cpu_factor)]),
+        );
+
+        let probe_filter_cost = filter_cost_ver2(option, probe_rows_tot, probe_filters, cpu_factor);
+        let probe_child_cost = probe.get_plan_cost_ver2(ctx, task_type, option)?;
+
+        let hash_table_cost = match index_join_type {
+            1 => {
+                // IndexHashJoin
+                hash_build_cost_ver2(
+                    option,
+                    build_rows,
+                    build_row_size,
+                    self.right_join_keys.len() as f64,
+                    cpu_factor,
+                    mem_factor,
+                )
+            }
+            2 => {
+                // IndexMergeJoin
+                new_zero_cost_ver2(trace_cost(Some(option)))
+            }
+            _ => {
+                // IndexJoin
+                hash_build_cost_ver2(
+                    option,
+                    probe_rows_tot,
+                    probe_row_size,
+                    self.left_join_keys.len() as f64,
+                    cpu_factor,
+                    mem_factor,
+                )
+            }
+        };
+
+        // IndexJoin executes a batch of rows at a time, so the actual cost of this part should be
+        //  `innerCostPerBatch * numberOfBatches` instead of `innerCostPerRow * numberOfOuterRow`.
+        // Use an empirical value batchRatio to handle this now.
+        // TODO: remove this empirical value.
+        let batch_ratio = 6.0;
+        let probe_cost = div_cost_ver2(&mul_cost_ver2(&probe_child_cost, build_rows), batch_ratio);
+
+        // Double Read Cost
+        let mut double_read_cost = new_zero_cost_ver2(trace_cost(Some(option)));
+        if ctx.vars.index_join_double_read_penalty_cost_rate > 0.0 {
+            let batch_size = ctx.vars.index_join_batch_size as f64;
+            let task_per_batch = 1024.0; // TODO: remove this magic number
+            let double_read_tasks = build_rows / batch_size * task_per_batch;
+            double_read_cost = double_read_cost_ver2(option, double_read_tasks, request_factor);
+            double_read_cost = mul_cost_ver2(
+                &double_read_cost,
+                ctx.vars.index_join_double_read_penalty_cost_rate,
+            );
+        }
+
+        // consider the seeking cost of the probe side of index join,
+        // since this part of cost might be magnified by index join, see upstream issue `62499`.
+        let num_ranges = get_number_of_ranges(probe);
+        let seeking_cost =
+            index_join_seeking_cost_ver2(option, build_rows, num_ranges as f64, scan_factor);
+
+        let mut plan_cost = sum_cost_ver2(&[
+            start_cost,
+            build_child_cost,
+            build_filter_cost,
+            build_task_cost,
+            seeking_cost,
+            div_cost_ver2(
+                &sum_cost_ver2(&[
+                    double_read_cost,
+                    probe_cost,
+                    probe_filter_cost,
+                    hash_table_cost,
+                ]),
+                probe_concurrency,
+            ),
+        ]);
+        // Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
+        plan_cost = mul_cost_ver2(&plan_cost, ctx.vars.index_join_cost_factor);
+        set_cost(base, plan_cost)
+    }
+
+    /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
+    /// plan-cost = build-child-cost + build-filter-cost +
+    /// (probe-cost + probe-filter-cost) / concurrency
+    /// probe-cost = probe-child-cost * build-rows / batchRatio
+    // go: PhysicalIndexJoin.GetPlanCostVer2 L1 [M-CTX]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        self.get_index_join_cost_ver2(ctx, task_type, option, 0)
+    }
+}
+
+impl PhysicalIndexHashJoin {
+    /// GetPlanCostVer2 implements PhysicalPlan interface.
+    // go: PhysicalIndexHashJoin.GetPlanCostVer2 L1 [M-CTX]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        self.index_join
+            .get_index_join_cost_ver2(ctx, task_type, option, 1)
+    }
+}
+
+impl PhysicalIndexMergeJoin {
+    /// GetPlanCostVer2 implements PhysicalPlan interface.
+    // go: PhysicalIndexMergeJoin.GetPlanCostVer2 L1 [M-CTX]
+    pub fn get_plan_cost_ver2(
+        &self,
+        ctx: &PlanCtx<'_>,
+        task_type: TaskType,
+        option: &PlanCostOption,
+    ) -> Result<CostVer2, Error> {
+        self.index_join
+            .get_index_join_cost_ver2(ctx, task_type, option, 2)
+    }
+}
+
 impl PhysicalSort {
     /// GetPlanCostVer2 returns the plan-cost of this sub-plan, which is:
     ///
@@ -1318,6 +1496,38 @@ pub fn double_read_cost_ver2(
             sprintf_s(
                 "doubleRead(tasks(%v)*%v)",
                 &[f64_arg(num_tasks), factor_arg(request_factor)],
+            )
+        },
+    )
+}
+
+// go: indexJoinSeekingCostVer2 L1
+pub fn index_join_seeking_cost_ver2(
+    option: &PlanCostOption,
+    build_rows: f64,
+    num_ranges: f64,
+    scan_factor: &CostVer2Factor,
+) -> CostVer2 {
+    if build_rows <= 1.0 || num_ranges <= 1.0 {
+        // ignore seeking cost
+        return ZeroCostVer2.clone();
+    }
+    // Large IN lists like `a in (1, 2, 3...)` could generate a large number of ranges and seeking operations, which could be magnified by IndexJoin
+    // and slow down the query performance obviously, we need to consider this part of cost. Please see a case in upstream issue `62499`.
+    // To simplify the calculation of seeking cost, we treat a seeking operation as a scan of 10 rows with 8 row-width.
+    // 10 is based on a simple experiment (upstream issue `62499`).
+    new_cost_ver2(
+        Some(option),
+        scan_factor,
+        build_rows * 10.0 * math::log2(8.0) * num_ranges * scan_factor.value,
+        || {
+            sprintf_s(
+                "seeking(%v*%v*10*log2(8)*%v)",
+                &[
+                    f64_arg(build_rows),
+                    f64_arg(num_ranges),
+                    factor_arg(scan_factor),
+                ],
             )
         },
     )

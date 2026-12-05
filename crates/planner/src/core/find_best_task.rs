@@ -189,36 +189,46 @@ fn rebuild_child_tasks(
     for (j, &child) in children.iter().enumerate() {
         mult_all /= child_cnts[j];
         let mut cur_clock = PlanCounterTp((plan_counter - 1) / mult_all + 1);
-        let child_prop = child_req_prop(pp, j)?;
-        let r = base::find_best_task(ctx, child, memo, &child_prop, &mut cur_clock, opt);
+        let r = find_best_task_of_child_prop(ctx, child, memo, pp, j, &mut cur_clock, opt);
         plan_counter = (plan_counter - 1) % mult_all + 1;
         let (child_task, _) = r?;
         if cur_clock.0 != 0 {
             return Err(Error::plain("PlanCounterTp planCounter is not handled"));
         }
-        if child_task.invalid() {
+        if let Some(child_task) = &child_task
+            && child_task.invalid()
+        {
             return Err(Error::plain(
                 "The current plan is invalid, please skip this plan",
             ));
         }
-        child_tasks.push(child_task);
+        child_tasks.push(child_task.unwrap_or_else(Task::invalid_task));
     }
     Ok(())
 }
 
-/// `pp.GetChildReqProps(j)`. Go's nil property is the inner side of an index join, which
-/// builds its inner plan itself (`findBestTask` returns a nil task for it): index joins are
-/// not ported, so a nil property is a boundary.
-// glue: GetChildReqProps of the candidates (a nil property is the index join's inner side)
-fn child_req_prop(pp: &PhysicalPlanRef, j: usize) -> Result<Arc<PhysicalProperty>, Error> {
-    match pp.get_child_req_props(j as isize) {
-        Some(p) => Ok(Arc::clone(p)),
-        // glue: blocked-by:D10.3 (a nil child property: the inner side of an index join)
-        None => Err(blocked(
-            "D10.3",
-            "a nil child property (the inner side of an index join)",
-        )),
-    }
+/// `child.FindBestTask(pp.GetChildReqProps(j), planCounter, opt)`. Go's nil property is
+/// the inner side of an index join, which builds its inner plan itself: `findBestTask`
+/// returns `(nil, 1, nil)` for it without touching the plan counter. Go's nil task is
+/// `None`; the callers put a placeholder task in its slot, which the index join's
+/// `Attach2Task` never reads (it reads only the outer task).
+// go-part: findBestTask (the nil property check)
+fn find_best_task_of_child_prop(
+    ctx: &mut PlanCtx<'_>,
+    child: PlanId,
+    memo: &mut TaskMap,
+    pp: &PhysicalPlanRef,
+    j: usize,
+    plan_counter: &mut PlanCounterTp,
+    opt: &PhysicalOptimizeOp,
+) -> Result<(Option<Task>, i64), Error> {
+    // If p is an inner plan in an IndexJoin, the IndexJoin will generate an inner plan by itself,
+    // and set inner child prop nil, so here we do nothing.
+    let Some(child_prop) = pp.get_child_req_props(j as isize).map(Arc::clone) else {
+        return Ok((None, 1));
+    };
+    let (task, cnt) = base::find_best_task(ctx, child, memo, &child_prop, plan_counter, opt)?;
+    Ok((Some(task), cnt))
 }
 
 /// `enumeratePhysicalPlans4Task`. The candidates are moved into `Attach2Task` (N1 §3
@@ -324,16 +334,24 @@ fn iterate_physical_plan4_base_logical(
     // The curCntPlan records the number of possible plans for pp
     let mut cur_cnt_plan: i64 = 1;
     for (j, &child) in children.iter().enumerate() {
-        let child_prop = child_req_prop(self_physical_plan, j)?;
         let mut counter = PLAN_COUNTER_DISABLED;
-        let (child_task, cnt) =
-            base::find_best_task(ctx, child, memo, &child_prop, &mut counter, opt)?;
+        let (child_task, cnt) = find_best_task_of_child_prop(
+            ctx,
+            child,
+            memo,
+            self_physical_plan,
+            j,
+            &mut counter,
+            opt,
+        )?;
         child_cnts[j] = cnt;
         cur_cnt_plan = cur_cnt_plan.wrapping_mul(cnt);
-        if child_task.invalid() {
+        if let Some(child_task) = &child_task
+            && child_task.invalid()
+        {
             return Ok((Vec::new(), 0));
         }
-        child_tasks.push(child_task);
+        child_tasks.push(child_task.unwrap_or_else(Task::invalid_task));
     }
 
     // This check makes sure that there is no invalid child task.
@@ -481,9 +499,9 @@ pub fn append_plan_cost_detail4_physical_optimize_op(pop: &PhysicalOptimizeOp) {
 /// encapsulation, it should be defined in core pkg, and be called by logic plan in their
 /// logic interface implementation.
 ///
-/// Go's nil `prop` (the inner side of an index join) is not representable: the caller
-/// returns that boundary ([`child_req_prop`]). The candidates are moved into the
-/// enumeration (N1 §3 item 9.2).
+/// Go's nil `prop` (the inner side of an index join) is checked by the caller
+/// ([`find_best_task_of_child_prop`]). The candidates are moved into the enumeration (N1 §3
+/// item 9.2).
 // go: findBestTask L1 [M-SELF, M-PLAN]
 pub fn find_best_task<P: LogicalPlan + ?Sized>(
     p: &mut P,
@@ -691,7 +709,7 @@ fn is_mv_index_path(path: &AccessPath) -> bool {
 /// candidate path is better. The return value is 1 if lhs is better, -1 if rhs is better,
 /// 0 if they are equivalent or not comparable.
 // go: compareCandidates L1 [M-CTX]
-fn compare_candidates(
+pub(crate) fn compare_candidates(
     sctx: &PlanCtx<'_>,
     stats_tbl: Option<&Table>,
     prop: &PhysicalProperty,
@@ -1227,6 +1245,61 @@ fn get_index_candidate(
     Ok(candidate)
 }
 
+/// The candidate of an index join's inner access path, for skyline pruning among the
+/// index join paths (`indexJoinPathCompare`).
+// go: getIndexCandidateForIndexJoin L1 [M-CTX]
+pub(crate) fn get_index_candidate_for_index_join(
+    sctx: &PlanCtx<'_>,
+    path: &AccessPath,
+    index_join_cols: usize,
+) -> CandidatePath {
+    let mut candidate = CandidatePath {
+        path: path.clone(),
+        index_join_cols: index_join_cols as isize,
+        ..Default::default()
+    };
+    // cherry-pick from the master: false instead of property.PropNotMatched in PR#63958
+    candidate.match_prop_result = PropNotMatched;
+    let ectx = sctx.eval_ctx();
+    candidate.access_conds_col_map = extract_col2_len(
+        &*ectx,
+        &path.access_conds,
+        Some(&path.idx_cols),
+        &path.idx_col_lens,
+    );
+    let mut conds = path.access_conds.clone();
+    conds.extend(path.index_filters.iter().map(Arc::clone));
+    let full_cols: Vec<Arc<Column>> = path
+        .full_idx_cols
+        .iter()
+        .flatten()
+        .map(Arc::clone)
+        .collect();
+    // Go passes FullIdxCols with nil entries; extractCol2Len skips them with their lengths.
+    let full_lens: Vec<isize> = path
+        .full_idx_cols
+        .iter()
+        .zip(&path.full_idx_col_lens)
+        .filter(|(c, _)| c.is_some())
+        .map(|(_, l)| *l)
+        .collect();
+    candidate.index_conds_col_map = extract_col2_len(&*ectx, &conds, Some(&full_cols), &full_lens);
+    // AccessConds could miss some predicates since the DataSource can't see join predicates.
+    // For example, `where t1.a=t2.a and t2.b=1`, `t1=a=t2.a` is not pushed down to t2's accessConds since it's a join
+    // predicate. We need to set columns used as join keys to accessCondsColMap/indexCondsColMap manually.
+    for i in 0..index_join_cols {
+        candidate
+            .access_conds_col_map
+            .insert(path.idx_cols[i].unique_id, path.idx_col_lens[i]);
+        candidate
+            .index_conds_col_map
+            .insert(path.idx_cols[i].unique_id, path.idx_col_lens[i]);
+    }
+    candidate.is_full_range = tidb_sessionctx::ranger::types::has_full_range(&path.ranges, false);
+    candidate.eq_or_in_count = candidate.equal_predicate_count();
+    candidate
+}
+
 // glue: stub of expressionContainsHash, blocked-by:D10.7 (the filters of index merge paths)
 // glue: stub of checkColinSchema, blocked-by:D10.7 (the partial table scans of index merge)
 // glue: stub of PhysicalTableScan.addPushedDownSelectionToMppTask, blocked-by:D10.1 (the MPP task of a TiFlash table scan)
@@ -1240,7 +1313,7 @@ pub fn find_best_task_boundary(what: &str, block: &str) -> Error {
 
 impl PhysicalTableScan {
     // go: PhysicalTableScan.appendExtraHandleCol L1 [M-CTX]
-    fn append_extra_handle_col(
+    pub(crate) fn append_extra_handle_col(
         &mut self,
         ds: &DataSource,
         ctx: &PlanCtx<'_>,
@@ -2884,7 +2957,7 @@ impl PhysicalTableScan {
 /// `addPushedDownSelection`: the table scan (Go's receiver) goes into the cop task, under a
 /// selection of the conditions that can be pushed down.
 // go: PhysicalTableScan.addPushedDownSelection L1 [M-PLAN, M-CTX]
-fn add_pushed_down_selection(
+pub(crate) fn add_pushed_down_selection(
     mut ts: PhysicalTableScan,
     ctx: &PlanCtx<'_>,
     cop_task: &mut CopTask,

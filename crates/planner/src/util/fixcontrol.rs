@@ -19,6 +19,9 @@ pub const Fix54337: u64 = 54337;
 pub const Fix52592: u64 = 52592;
 /// Fix44830 controls whether to allow to cache Batch/PointGet from some complex scenarios.
 pub const Fix44830: u64 = 44830;
+/// Fix44855 controls whether to use a more accurate upper bound when estimating row count of index
+/// range scan under inner side of index join.
+pub const Fix44855: u64 = 44855;
 /// Fix45132 controls whether to use access range row count to determine access path on the Skyline pruning.
 pub const Fix45132: u64 = 45132;
 /// Fix46177 controls whether to explore enforced plans for DataSource if it has already found an unenforced plan.

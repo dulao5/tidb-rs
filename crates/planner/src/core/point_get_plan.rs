@@ -123,7 +123,7 @@ pub struct PointGetPlan {
 
     /// probeParents records the IndexJoins and Applys with this operator in their inner children.
     /// Please see comments in PhysicalPlan for details.
-    pub probe_parents: Vec<PhysicalPlanRef>,
+    pub probe_parents: Vec<crate::physicalop::base_physical_plan::ProbeParent>,
     /// explicit partition selection
     pub partition_names: Vec<CIStr>,
 
@@ -178,11 +178,11 @@ pub struct NameValuePair {
 impl PhysicalPlan for PointGetPlan {
     crate::physical_plan_boilerplate!(PointGet);
 
-    /// CloneForPlanCache of the instance plan cache: the probe parents must be cacheable
-    /// (A3 spec §3.3).
+    /// CloneForPlanCache of the instance plan cache: Go clones the probe parents; they are
+    /// records of the parents' outer child here, which always clone (A3 spec §3.3).
     // glue: A3 spec §3.3 (whether Go's PointGetPlan.CloneForPlanCache succeeds; nothing is cloned)
     fn instance_cacheable(&self) -> bool {
-        self.probe_parents.iter().all(|p| p.instance_cacheable())
+        true
     }
 
     /// `GetPlanCostVer2` (`plan_cost_ver2.go`).
@@ -352,7 +352,10 @@ impl PhysicalPlan for PointGetPlan {
     }
     /// SetProbeParents implements PhysicalPlan interface.
     // go: PointGetPlan.SetProbeParents L1
-    fn set_probe_parents(&mut self, probe_parents: Vec<PhysicalPlanRef>) {
+    fn set_probe_parents(
+        &mut self,
+        probe_parents: Vec<crate::physicalop::base_physical_plan::ProbeParent>,
+    ) {
         self.probe_parents = probe_parents;
     }
     /// GetEstRowCountForDisplay implements PhysicalPlan interface.

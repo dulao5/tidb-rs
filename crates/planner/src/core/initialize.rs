@@ -28,10 +28,10 @@ use tidb_base::kv;
 use crate::base::{PhysicalKind, PhysicalPlan};
 use crate::core::physical_plans::{
     BasePhysicalAgg, BatchCop, Cop, MPP, NominalSort, PhysicalHashAgg, PhysicalHashJoin,
-    PhysicalIndexLookUpReader, PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit,
-    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalStreamAgg,
-    PhysicalTableDual, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
-    set_mpp_or_batch_cop_for_table_scan,
+    PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalIndexLookUpReader, PhysicalIndexMergeJoin,
+    PhysicalIndexReader, PhysicalIndexScan, PhysicalLimit, PhysicalMergeJoin, PhysicalProjection,
+    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN, set_mpp_or_batch_cop_for_table_scan,
 };
 use crate::core::task::set_table_scan_to_table_row_id_scan;
 use crate::physicalop::{PhysicalPlanRef, new_base_physical_plan};
@@ -67,6 +67,12 @@ pub(crate) const TypeLocalIndexLookUp: &str = "LocalIndexLookUp";
 pub(crate) const TypeHashJoin: &str = "HashJoin";
 /// `plancodec.TypeMergeJoin`.
 pub(crate) const TypeMergeJoin: &str = "MergeJoin";
+/// `plancodec.TypeIndexJoin`.
+pub(crate) const TypeIndexJoin: &str = "IndexJoin";
+/// `plancodec.TypeIndexMergeJoin`.
+pub(crate) const TypeIndexMergeJoin: &str = "IndexMergeJoin";
+/// `plancodec.TypeIndexHashJoin`.
+pub(crate) const TypeIndexHashJoin: &str = "IndexHashJoin";
 /// `plancodec.TypeHashAgg`.
 pub(crate) const TypeHashAgg: &str = "HashAgg";
 /// `plancodec.TypeStreamAgg`.
@@ -203,6 +209,65 @@ impl PhysicalMergeJoin {
     ) -> PhysicalMergeJoin {
         self.base_join.sp.base = new_base_physical_plan(ctx, TypeMergeJoin, offset);
         self.base_join.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalIndexJoin {
+    /// Init initializes PhysicalIndexJoin.
+    // go: PhysicalIndexJoin.Init L1 [M-SELF, M-CTX]
+    pub fn init(
+        mut self,
+        ctx: &PlanCtx<'_>,
+        stats: Option<Arc<StatsInfo>>,
+        offset: isize,
+        props: Vec<Option<Arc<PhysicalProperty>>>,
+    ) -> PhysicalIndexJoin {
+        self.base_join.sp.base = new_base_physical_plan(ctx, TypeIndexJoin, offset);
+        self.base_join.sp.base.set_children_req_props(props);
+        self.base_join.sp.base.plan.set_stats(stats);
+        self
+    }
+}
+
+impl PhysicalIndexMergeJoin {
+    /// Init initializes PhysicalIndexMergeJoin: a new type and plan id on the embedded
+    /// index join's plan (Go's `Self` is the value itself here, `M-SELF`).
+    // go: PhysicalIndexMergeJoin.Init L1 [M-SELF, M-CTX]
+    pub fn init(mut self, ctx: &PlanCtx<'_>) -> PhysicalIndexMergeJoin {
+        self.index_join
+            .base_join
+            .sp
+            .base
+            .plan
+            .set_tp(TypeIndexMergeJoin);
+        self.index_join
+            .base_join
+            .sp
+            .base
+            .plan
+            .set_id(ctx.alloc_plan_id());
+        self
+    }
+}
+
+impl PhysicalIndexHashJoin {
+    /// Init initializes PhysicalIndexHashJoin: a new type and plan id on the embedded
+    /// index join's plan (Go's `Self` is the value itself here, `M-SELF`).
+    // go: PhysicalIndexHashJoin.Init L1 [M-SELF, M-CTX]
+    pub fn init(mut self, ctx: &PlanCtx<'_>) -> PhysicalIndexHashJoin {
+        self.index_join
+            .base_join
+            .sp
+            .base
+            .plan
+            .set_tp(TypeIndexHashJoin);
+        self.index_join
+            .base_join
+            .sp
+            .base
+            .plan
+            .set_id(ctx.alloc_plan_id());
         self
     }
 }
