@@ -376,7 +376,8 @@ fn step(e: &mut Env, s: &[Value]) -> Value {
             }
             return json!([
                 e.sc.alternative_logical_plan_decorrelated_apply,
-                e.sc.alternative_logical_plan_same_order_index_join,
+                e.sc.alternative_logical_plan_same_order_index_join
+                    .load(std::sync::atomic::Ordering::SeqCst),
                 e.sc.alternative_logical_plan_prefer_correlate
             ]);
         }

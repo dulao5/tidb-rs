@@ -747,6 +747,9 @@ pub fn is_physical_plan_cacheable(
         | PhysicalKind::StreamAgg
         | PhysicalKind::HashJoin
         | PhysicalKind::MergeJoin
+        | PhysicalKind::IndexJoin
+        | PhysicalKind::IndexHashJoin
+        | PhysicalKind::IndexMergeJoin
         | PhysicalKind::Simple
         | PhysicalKind::Explain => {}
     }

@@ -16,6 +16,8 @@ use tidb_base::kv;
 use tidb_base::mysql::{NotNullFlag, PriKeyFlag, TypeLonglong, TypeTiny, has_not_null_flag};
 use tidb_expression::scalar_function::new_function_internal;
 use tidb_expression::{Column, Expr, ExprRef, new_schema};
+use tidb_kv::checker::RequestTypeSupportedChecker;
+use tidb_kv::kv::{Client, ClientSendOption, Request, Response};
 use tidb_model::{ColumnInfo, IndexInfo, TableInfo};
 use tidb_parser::model::CIStr;
 use tidb_sessionctx::exprstatic as es;
@@ -52,15 +54,35 @@ impl GlobalVarAccessor for Acc {
     }
 }
 
-fn session() -> SessionVars {
+pub(super) fn session() -> SessionVars {
     SessionVars::new(Box::new(Acc))
 }
 
-fn ctx_of(vars: &mut SessionVars) -> PlanCtx<'_> {
-    PlanCtx::new(vars, es::new_expr_context(Vec::new()))
+struct MockClient;
+
+impl Client for MockClient {
+    fn send(
+        &self,
+        _: &tidb_kv::Context,
+        _: &Request,
+        _: Option<tidb_kv::kv::OptionValue>,
+        _: &ClientSendOption,
+    ) -> Box<dyn Response> {
+        unreachable!("MockClient.send")
+    }
+
+    fn is_request_type_supported(&self, req_type: i64, sub_type: i64) -> bool {
+        RequestTypeSupportedChecker.is_request_type_supported(req_type, sub_type)
+    }
 }
 
-fn col(uid: i64) -> Arc<Column> {
+pub(super) fn ctx_of(vars: &mut SessionVars) -> PlanCtx<'_> {
+    let mut ctx = PlanCtx::new(vars, es::new_expr_context(Vec::new()));
+    ctx.client = Some(Arc::new(MockClient));
+    ctx
+}
+
+pub(super) fn col(uid: i64) -> Arc<Column> {
     Arc::new(Column {
         unique_id: uid,
         id: uid,
@@ -69,18 +91,18 @@ fn col(uid: i64) -> Arc<Column> {
     })
 }
 
-fn col_expr(uid: i64) -> ExprRef {
+pub(super) fn col_expr(uid: i64) -> ExprRef {
     Arc::new(Expr::Column((*col(uid)).clone()))
 }
 
-fn stats(rows: f64) -> Option<Arc<StatsInfo>> {
+pub(super) fn stats(rows: f64) -> Option<Arc<StatsInfo>> {
     Some(Arc::new(StatsInfo {
         row_count: rows,
         ..Default::default()
     }))
 }
 
-fn eq(ctx: &PlanCtx<'_>, l: i64, r: i64) -> ExprRef {
+pub(super) fn eq(ctx: &PlanCtx<'_>, l: i64, r: i64) -> ExprRef {
     new_function_internal(
         &*ctx.expr_ctx,
         "eq",
@@ -92,7 +114,12 @@ fn eq(ctx: &PlanCtx<'_>, l: i64, r: i64) -> ExprRef {
 
 /// A DataSource with columns `base+1`, `base+2`; `index_on` gives it an index path whose
 /// column is that UniqueID; `flash` adds a TiFlash path.
-fn data_source(ctx: &mut PlanCtx<'_>, base: i64, index_on: Option<i64>, flash: bool) -> PlanId {
+pub(super) fn data_source(
+    ctx: &mut PlanCtx<'_>,
+    base: i64,
+    index_on: Option<i64>,
+    flash: bool,
+) -> PlanId {
     let mut ds = DataSource::init(
         ctx,
         Arc::new(TableInfo::default()),
@@ -128,7 +155,7 @@ fn data_source(ctx: &mut PlanCtx<'_>, base: i64, index_on: Option<i64>, flash: b
 }
 
 /// `t1 JOIN t2 ON t1.c1 = t2.c11` (columns 1, 2 and 11, 12).
-fn join(ctx: &mut PlanCtx<'_>, left: PlanId, right: PlanId, prefer: u64) -> PlanId {
+pub(super) fn join(ctx: &mut PlanCtx<'_>, left: PlanId, right: PlanId, prefer: u64) -> PlanId {
     let mut j = LogicalJoin::init(ctx, 0);
     j.prefer_join_type = prefer;
     j.set_children(vec![left, right]);
@@ -173,27 +200,9 @@ fn exhaust_join_without_an_index_plans_hash_and_merge_joins() {
     assert_eq!(hj.equal_conditions.len(), 1);
 }
 
-#[test]
-fn exhaust_join_with_an_index_on_the_inner_key_is_the_index_join_boundary() {
-    let mut vars = session();
-    let mut ctx = ctx_of(&mut vars);
-    let l = data_source(&mut ctx, 0, None, false);
-    // An index on t2.c11, an inner join key when t1 is the outer side.
-    let r = data_source(&mut ctx, 10, Some(11), false);
-    let j = join(&mut ctx, l, r, 0);
-    let err = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D10.3"));
-
-    // An index on a column that is not a join key gives no index join: not blocked.
-    let l = data_source(&mut ctx, 0, None, false);
-    let r = data_source(&mut ctx, 10, Some(12), false);
-    let j = join(&mut ctx, l, r, 0);
-    assert!(exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).is_ok());
-}
-
 /// A DataSource of `t2 (c11, c12)` whose int primary key is the handle (`PKIsHandle`), on
 /// column `pk_uid` (11 or 12).
-fn data_source_with_int_pk(ctx: &mut PlanCtx<'_>, pk_uid: i64) -> PlanId {
+pub(super) fn data_source_with_int_pk(ctx: &mut PlanCtx<'_>, pk_uid: i64) -> PlanId {
     let col_info = |uid: i64| {
         let mut ft = new_field_type(TypeLonglong);
         if uid == pk_uid {
@@ -218,6 +227,7 @@ fn data_source_with_int_pk(ctx: &mut PlanCtx<'_>, pk_uid: i64) -> PlanId {
     );
     ds.possible_access_paths = vec![AccessPath {
         store_type: kv::TiKV,
+        is_int_handle_path: true,
         ..Default::default()
     }];
     ds.base.plan.set_stats(stats(1000.0));
@@ -225,35 +235,91 @@ fn data_source_with_int_pk(ctx: &mut PlanCtx<'_>, pk_uid: i64) -> PlanId {
 }
 
 /// The most common index join (`orders JOIN customer ON o.c_id = c.id`): the inner table's
-/// int primary key is the join key, so `buildIndexJoinInner2TableScan` may give a candidate
-/// and the join must stop at the index join boundary, not lose it silently (review of #740).
+/// int primary key is the join key, so `buildIndexJoinInner2TableScan` gives the index join
+/// and the index hash join over a table scan of the handle (the int handle's full range is
+/// shadowed: the joins get Go's empty `ranges`), and the index merge join over a keep-order
+/// scan; the hint and session variable filters leave the index merge join out by default.
 #[test]
-fn exhaust_join_on_the_inner_int_primary_key_is_the_index_join_boundary() {
+fn exhaust_join_on_the_inner_int_primary_key_gives_the_index_joins() {
     let mut vars = session();
     let mut ctx = ctx_of(&mut vars);
     let l = data_source(&mut ctx, 0, None, false);
     let r = data_source_with_int_pk(&mut ctx, 11);
     let j = join(&mut ctx, l, r, 0);
-    let err = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D10.3"));
+    let (plans, _) = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap();
+    let kinds: Vec<_> = plans.iter().map(|p| p.kind()).collect();
+    // getMergeJoin, the index join and index hash join of each outer side (t1 outer: the
+    // int handle of t2), the hash joins; tidb_enable_index_merge_join is off.
+    assert_eq!(
+        kinds,
+        vec![
+            PhysicalKind::MergeJoin,
+            PhysicalKind::IndexJoin,
+            PhysicalKind::IndexHashJoin,
+            PhysicalKind::HashJoin,
+            PhysicalKind::HashJoin,
+        ]
+    );
+    let ij = plans[1]
+        .as_any()
+        .downcast_ref::<PhysicalIndexJoin>()
+        .unwrap();
+    assert_eq!(ij.inner_child_idx, 1);
+    assert_eq!(ij.key_off2_idx_off, vec![0]);
+    // Go's shadowed `ranges`: the int handle path leaves the join's ranges empty.
+    assert!(ij.ranges.range().is_empty());
+    assert!(ij.get_child_req_props(1).is_none());
+    let inner = ij.inner_plan.as_ref().unwrap();
+    assert_eq!(inner.kind(), PhysicalKind::TableReader);
+    let ihj = plans[2]
+        .as_any()
+        .downcast_ref::<PhysicalIndexHashJoin>()
+        .unwrap();
+    assert!(!ihj.keep_outer_order);
+    assert_ne!(ihj.id(), ij.id());
 
-    // The int primary key is not a join key (t2.c12): no table-scan inner side, not blocked.
+    // With tidb_enable_index_merge_join the index merge join over a keep-order scan joins.
+    ctx.vars.enable_index_merge_join = true;
+    let l = data_source(&mut ctx, 0, None, false);
+    let r = data_source_with_int_pk(&mut ctx, 11);
+    let j = join(&mut ctx, l, r, 0);
+    let (plans, _) = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap();
+    let imj = plans
+        .iter()
+        .find(|p| p.kind() == PhysicalKind::IndexMergeJoin)
+        .expect("an index merge join");
+    let imj = imj
+        .as_any()
+        .downcast_ref::<PhysicalIndexMergeJoin>()
+        .unwrap();
+    assert_eq!(imj.key_off2_key_off_order_by_idx, vec![0]);
+    // No sort items: the outer keys are not a prefix of them, so the outer side is sorted.
+    assert!(imj.need_outer_sort);
+    assert_eq!(imj.compare_funcs.len(), 1);
+    ctx.vars.enable_index_merge_join = false;
+
+    // The int primary key is not a join key (t2.c12): no table-scan inner side.
     let l = data_source(&mut ctx, 0, None, false);
     let r = data_source_with_int_pk(&mut ctx, 12);
     let j = join(&mut ctx, l, r, 0);
-    assert!(exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).is_ok());
+    let (plans, _) = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap();
+    assert!(plans.iter().all(|p| !matches!(
+        p.kind(),
+        PhysicalKind::IndexJoin | PhysicalKind::IndexHashJoin | PhysicalKind::IndexMergeJoin
+    )));
 }
 
+/// `INL_JOIN` without any index join candidate warns with the hint restored to its SQL text
+/// (`handleForceIndexJoinHints`, `Restore2JoinHint`), which is the hint restore boundary.
 #[test]
-fn exhaust_join_with_an_index_join_hint_is_the_index_join_boundary() {
+fn exhaust_join_with_an_inapplicable_index_join_hint_is_the_hint_restore_boundary() {
     let mut vars = session();
     let mut ctx = ctx_of(&mut vars);
     let l = data_source(&mut ctx, 0, None, false);
     let r = data_source(&mut ctx, 10, None, false);
-    // INL_JOIN warns even without a candidate (handleForceIndexJoinHints).
     let j = join(&mut ctx, l, r, PreferLeftAsINLJInner);
     let err = exhaust_physical_plans(&mut ctx, j, &PhysicalProperty::default()).unwrap_err();
-    assert_eq!(blocked_by(&err), Some("D10.3"));
+    assert_eq!(blocked_by(&err), Some("D13.3"));
 }
 
 #[test]
