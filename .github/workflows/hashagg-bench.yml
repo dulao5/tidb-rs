@@ -1,0 +1,82 @@
+name: HashAgg benchmark (amd64)
+
+# The N6 operator-level benchmark on an amd64 runner (specs/exceptions/N6-hashagg/spec.md §6.3
+# P1, report.md "architecture check"): tidb-rs `hashagg_bench` (faithful and flat kernels) and
+# its Go v8.5.8 counterpart (tools/bench/hashagg/go/) run alternately in separate processes on
+# the same runner (tools/bench/hashagg/p1.sh). Shared runners are noisy: compare the ratios
+# (flat / faithful, × Go), not absolute times. The P1 pass bar is measured on the arm64 VM.
+#
+# Manual: gh workflow run hashagg-bench.yml --ref <branch> [-f rounds=7]. It also runs on a push
+# that changes the benchmark scripts or this workflow; it costs nothing otherwise.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Processes per side
+        default: "7"
+  push:
+    paths:
+      - tools/bench/hashagg/p1.sh
+      - tools/bench/hashagg/p1_summary.py
+      - tools/bench/hashagg/go/**
+      - .github/workflows/hashagg-bench.yml
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # As in ci.yml: grpcio-sys's bundled gRPC needs <cstdint> on GCC 13.
+  CXXFLAGS: -include cstdint
+
+jobs:
+  p1:
+    name: HashAgg P1 (ubuntu-24.04, amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      # The Go tree is the pinned reference (tidb-reference.lock), fetched and verified by
+      # scripts/tidb-reference.sh (sha256 + commit), cached per lock.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/tidb-rs
+          key: tidb-reference-${{ hashFiles('tidb-reference.lock') }}
+      - name: Reference tree (tidb-reference.lock)
+        id: ref
+        run: |
+          scripts/tidb-reference.sh >/dev/null
+          echo "dir=$(scripts/tidb-reference.sh --check)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ steps.ref.outputs.dir }}/go.mod
+          cache-dependency-path: ${{ steps.ref.outputs.dir }}/go.sum
+      # Same native build dependencies as ci.yml (the workspace's vendored TiKV crates).
+      - name: Install system dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update || echo "::warning::apt-get update failed"
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            build-essential cmake pkg-config libssl-dev zlib1g-dev protobuf-compiler \
+            || echo "::warning::apt-get install failed"
+          if ! command -v protoc >/dev/null; then
+            v=29.3
+            curl -fsSL --retry 5 -o /tmp/protoc.zip \
+              "https://github.com/protocolbuffers/protobuf/releases/download/v$v/protoc-$v-linux-x86_64.zip"
+            echo "3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a  /tmp/protoc.zip" | sha256sum -c -
+            sudo unzip -q -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
+          fi
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Benchmark
+        run: TIDB_SRC="${{ steps.ref.outputs.dir }}" tools/bench/hashagg/p1.sh -n "${{ inputs.rounds || '7' }}" -o p1-amd64
+      - name: Job summary
+        if: always()
+        run: cat p1-amd64/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hashagg-p1-amd64
+          path: |
+            p1-amd64/*.txt
+            p1-amd64/summary.md

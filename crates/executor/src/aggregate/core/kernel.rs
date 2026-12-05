@@ -2,7 +2,8 @@
 //! hash aggregation uses, chosen once per statement.
 //!
 //! The process-wide value comes from the environment variable `TIDB_RS_HASHAGG_KERNEL`, read
-//! once per process; unset or empty means `faithful`, an unknown value fails every hash
+//! once per process; unset or empty means `flat` (N6 step 3, report
+//! `specs/exceptions/N6-hashagg/report.md`), an unknown value fails every hash
 //! aggregation's `Open` (no silent fallback). `HashAggExec` reads the kernel and draws the
 //! statement's hash seed when it is opened ([`KernelCtx::open`]). There is no system variable
 //! (spec §9.2 item 1).
@@ -21,10 +22,10 @@ use super::flat::{FlatGroupTable, FlatHasher};
 /// The hash aggregation kernel (`TIDB_RS_HASHAGG_KERNEL`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HashAggKernel {
-    /// The faithful port of Go's table (L1; `faithful`, the default).
-    #[default]
+    /// The faithful port of Go's table (L1; `faithful`).
     Faithful,
-    /// The flat group table (N6; `flat`).
+    /// The flat group table (N6; `flat`, the default since step 3).
+    #[default]
     Flat,
     /// Both on the same keys, the faithful kernel's result, disagreements logged (`compare`).
     Compare,
