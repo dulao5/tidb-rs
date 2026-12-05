@@ -92,6 +92,8 @@ impl FileCounts {
 
 /// One session pair: A and B connected as the same user to the same database.
 struct Conn {
+    /// The account both sides logged in as (lower case).
+    user: String,
     a: Side,
     b: Side,
     /// Why B could not log in, if it could not.
@@ -112,10 +114,11 @@ struct Conn {
     /// line and text.
     diverged: BTreeMap<String, (usize, String)>,
     /// The same for the session state that only steers plans: plan-only variables B rejected
-    /// (`tidb_enable_non_prepared_plan_cache`, `tidb_opt_fix_control`, ...) and session
+    /// (`tidb_opt_fix_control`, cost model, concurrency, ...) and session
     /// bindings A created (B never runs them). Reads of where the last plan came from
     /// (`@@last_plan_from_cache`, `@@last_plan_from_binding`) are skipped as "session
-    /// diverged" while any is in effect; other reads are still compared (#510).
+    /// diverged" while any is in effect (#510); EXPLAIN reads and reads of such a variable's
+    /// value as "rejected setting in effect" (#749); other reads are still compared.
     plan_diverged: BTreeMap<String, (usize, String)>,
     /// The previous statement ran on B too (so SHOW WARNINGS etc. are comparable).
     last_on_both: bool,
@@ -476,6 +479,13 @@ struct Runner<'a> {
     census: Vec<Record>,
     /// The divergence ledger: mismatches it covers become `ruled:<id>`.
     ledger: &'a mut Ledger,
+    /// String literals of direct writes to privilege tables since Go last reloaded its
+    /// privilege cache (`mysqltest::privilege_dml_names`): a connection whose user is one of
+    /// them may see different privileges on B, which reloads in the background (#749).
+    privilege_dml: BTreeSet<String>,
+    /// INSTANCE-scope variables a `SET GLOBAL` changed on A only (`max_connections`): B's
+    /// instance keeps its own value, so reads of them are skipped until A's matches B's again.
+    instance_set: BTreeSet<String>,
 }
 
 impl Runner<'_> {
@@ -493,7 +503,10 @@ impl Runner<'_> {
                 continue;
             };
             match single_cell_result(&self.b_admin.query(&q).await) {
-                Ok(b_val) if b_val == a_val => continue,
+                Ok(b_val) if b_val == a_val => {
+                    self.instance_set.remove(&var);
+                    continue;
+                }
                 Err(()) => continue,
                 Ok(_) => {}
             }
@@ -504,6 +517,8 @@ impl Runner<'_> {
             if let Ok(scope) = single_cell_result(&self.admin.query(&scope_q).await)
                 && scope.trim_matches('"').eq_ignore_ascii_case("INSTANCE")
             {
+                // Only A's instance changed (`max_connections`): B keeps its own value.
+                self.instance_set.insert(var);
                 continue;
             }
             let _ = wait_until_global_synced(
@@ -679,6 +694,7 @@ impl Runner<'_> {
             }
         }
         Ok(Conn {
+            user: user.to_lowercase(),
             a,
             b,
             b_login,
@@ -880,6 +896,11 @@ impl Runner<'_> {
         match class {
             Class::Write => {
                 if !a_failed {
+                    if let Some(names) = mysqltest::privilege_dml_names(sql) {
+                        self.privilege_dml.extend(names);
+                    } else if mysqltest::reloads_privileges(sql) {
+                        self.privilege_dml.clear();
+                    }
                     if mysqltest::creates_session_binding(sql) {
                         conn.plan_diverged
                             .insert(SESSION_BINDING.into(), (line, sql.to_string()));
@@ -913,12 +934,27 @@ impl Runner<'_> {
                 let ob = conn.b.query(sql).await;
                 out.census = Some(self.probe.route(&conn.b, mark).await.path(&ob));
                 let b_failed = matches!(ob, Outcome::Error { .. } | Outcome::Client(_));
+                // A rejected SET of the value B already has changes nothing (#749:
+                // `set tidb_cost_model_version=2`, the default): ask B (whose previous
+                // statement already failed, so no history read is affected).
+                let mut agree = BTreeSet::new();
+                if b_failed {
+                    for (var, value) in mysqltest::session_var_values(sql) {
+                        let q = format!("SELECT @@SESSION.{var}");
+                        if single_cell_result(&conn.b.query(&q).await)
+                            .is_ok_and(|b| mysqltest::same_setting(&b, &value))
+                        {
+                            agree.insert(var);
+                        }
+                    }
+                }
                 track_divergence(
                     &mut conn.diverged,
                     &mut conn.plan_diverged,
                     line,
                     sql,
                     b_failed,
+                    &agree,
                 );
                 if b_failed {
                     counts.b_set_rejected += 1;
@@ -966,14 +1002,52 @@ impl Runner<'_> {
                     out.kind = why.into();
                     return out;
                 }
-                let plan_diverged = conn
+                // Plan-only state B lacks hides the reads that show it: where the last plan
+                // came from ("session diverged", #510), and the plan itself or the variable's
+                // own value ("rejected setting in effect", #749), counted apart in the report.
+                let plan_last_source = conn
                     .plan_diverged
                     .iter()
                     .next()
                     .filter(|_| mysqltest::reads_last_plan_source(sql));
-                if let Some((var, (at, stmt))) = conn.diverged.iter().next().or(plan_diverged) {
+                let plan_shown = conn.plan_diverged.iter().find(|(var, _)| {
+                    mysqltest::reads_plan(sql)
+                        || (*var != SESSION_BINDING && mysqltest::reads_session_var(sql, var))
+                });
+                let (hit, kind) = match conn.diverged.iter().next().or(plan_last_source) {
+                    Some(h) => (Some(h), SESSION_DIVERGED),
+                    None => (plan_shown, REJECTED_SETTING),
+                };
+                if let Some(var) = self
+                    .instance_set
+                    .iter()
+                    .find(|v| mysqltest::reads_var_any_scope(sql, v))
+                {
                     out.verdict = StmtOutcome::Skipped;
-                    out.kind = "session diverged".into();
+                    out.kind = INSTANCE_SET.into();
+                    out.detail = format!("instance variable `{var}` set on A only");
+                    out.result = Some((
+                        "skipped",
+                        json!({"kind": INSTANCE_SET, "detail": out.detail}),
+                    ));
+                    return out;
+                }
+                if self.privilege_dml.contains(&conn.user) {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = PRIVILEGES_DIVERGED.into();
+                    out.detail = format!(
+                        "privilege tables of `{}` written directly since the last FLUSH PRIVILEGES",
+                        conn.user
+                    );
+                    out.result = Some((
+                        "skipped",
+                        json!({"kind": PRIVILEGES_DIVERGED, "detail": out.detail}),
+                    ));
+                    return out;
+                }
+                if let Some((var, (at, stmt))) = hit {
+                    out.verdict = StmtOutcome::Skipped;
+                    out.kind = kind.into();
                     out.detail = if var == SESSION_BINDING {
                         format!("A only: `{}` ({var}, line {at})", truncate(stmt, 120))
                     } else {
@@ -982,7 +1056,7 @@ impl Runner<'_> {
                     out.result = Some((
                         "skipped",
                         json!({
-                            "kind": "session diverged",
+                            "kind": kind,
                             "detail": out.detail,
                             "cause": {"line": at, "sql": stmt, "var": var},
                         }),
@@ -1250,6 +1324,8 @@ pub async fn run(
         admin,
         b_admin,
         show_vars_cache: BTreeMap::new(),
+        privilege_dml: BTreeSet::new(),
+        instance_set: BTreeSet::new(),
         totals: FileCounts::default(),
         probe,
         census: Vec::new(),
@@ -1374,8 +1450,25 @@ pub async fn run(
 /// The `plan_diverged` key of a session binding A created (a write, never run on B).
 const SESSION_BINDING: &str = "session binding";
 
+/// Skip kind of a read B's session would answer differently (a result-affecting setting B
+/// rejected, or a plan-source read after plan-only state B lacks).
+const SESSION_DIVERGED: &str = "session diverged";
+
+/// Skip kind of a read that shows a plan (EXPLAIN) or a plan-only variable's value while a
+/// setting of it that B rejected is in effect (#749).
+const REJECTED_SETTING: &str = "rejected setting in effect";
+
+/// Skip kind of a read on a connection whose account's privilege rows were written directly
+/// (no FLUSH PRIVILEGES since): Go's cache predates the write, B's background reload may not
+/// (#749, executor/simple TestFlushPrivileges).
+const PRIVILEGES_DIVERGED: &str = "privileges diverged";
+
+/// Skip kind of a read of an INSTANCE-scope variable that a `SET GLOBAL` changed on A only.
+const INSTANCE_SET: &str = "instance variable set on A";
+
 /// After a session statement A ran: records in `diverged` the result-affecting variables it
-/// set that B rejected, and forgets those it set on both sides. Set back to DEFAULT on A, a
+/// set that B rejected, and forgets those it set on both sides or to the value B already has
+/// (`agree`). Set back to DEFAULT on A, a
 /// variable agrees again even if B rejected that too (B never changed it). The other
 /// (plan-only) variables go to `plan_diverged` the same way: they change only where the last
 /// plan came from. `SET GLOBAL` / `@@global.x` are not session statements
@@ -1387,6 +1480,7 @@ fn track_divergence(
     line: usize,
     sql: &str,
     b_failed: bool,
+    agree: &BTreeSet<String>,
 ) {
     for (var, default) in mysqltest::session_vars(sql) {
         let map = if mysqltest::affects_results(&var) {
@@ -1394,7 +1488,7 @@ fn track_divergence(
         } else {
             &mut *plan_diverged
         };
-        if b_failed && !default {
+        if b_failed && !default && !agree.contains(&var) {
             map.insert(var, (line, sql.to_string()));
         } else {
             map.remove(&var);
@@ -1426,20 +1520,48 @@ mod tests {
     fn divergence() {
         let (mut d, mut p) = (BTreeMap::new(), BTreeMap::new());
         // Rejected plan-only setting: no result divergence, a plan-source one.
-        track_divergence(&mut d, &mut p, 1, "set tidb_cost_model_version = 2", true);
+        track_divergence(
+            &mut d,
+            &mut p,
+            1,
+            "set tidb_cost_model_version = 2",
+            true,
+            &BTreeSet::new(),
+        );
         assert!(d.is_empty());
         assert_eq!(p.keys().collect::<Vec<_>>(), ["tidb_cost_model_version"]);
-        track_divergence(&mut d, &mut p, 1, "set names gbk", true);
-        track_divergence(&mut d, &mut p, 1, "set sql_mode = ''", true);
+        track_divergence(&mut d, &mut p, 1, "set names gbk", true, &BTreeSet::new());
+        track_divergence(
+            &mut d,
+            &mut p,
+            1,
+            "set sql_mode = ''",
+            true,
+            &BTreeSet::new(),
+        );
         assert_eq!(d.len(), 5);
         // Set on both sides again / back to DEFAULT (even if B rejects that too).
-        track_divergence(&mut d, &mut p, 1, "set names utf8mb4", false);
+        track_divergence(
+            &mut d,
+            &mut p,
+            1,
+            "set names utf8mb4",
+            false,
+            &BTreeSet::new(),
+        );
         assert_eq!(d.keys().collect::<Vec<_>>(), ["sql_mode"]);
-        track_divergence(&mut d, &mut p, 1, "set @@sql_mode = default", true);
+        track_divergence(
+            &mut d,
+            &mut p,
+            1,
+            "set @@sql_mode = default",
+            true,
+            &BTreeSet::new(),
+        );
         assert!(d.is_empty());
-        track_divergence(&mut d, &mut p, 7, "use db1", true);
+        track_divergence(&mut d, &mut p, 7, "use db1", true, &BTreeSet::new());
         assert_eq!(d["database"], (7, "use db1".to_string()));
-        track_divergence(&mut d, &mut p, 1, "use db2", false);
+        track_divergence(&mut d, &mut p, 1, "use db2", false, &BTreeSet::new());
         assert!(d.is_empty());
         track_divergence(
             &mut d,
@@ -1447,6 +1569,7 @@ mod tests {
             1,
             "set tidb_cost_model_version = default",
             true,
+            &BTreeSet::new(),
         );
         assert!(p.is_empty());
     }
@@ -1456,13 +1579,10 @@ mod tests {
     #[test]
     fn plan_source_divergence() {
         let (mut d, mut p) = (BTreeMap::new(), BTreeMap::new());
-        let sql = "set session tidb_enable_non_prepared_plan_cache=1";
-        track_divergence(&mut d, &mut p, 7, sql, true);
+        let sql = "set session tidb_opt_fix_control = '44262:ON'";
+        track_divergence(&mut d, &mut p, 7, sql, true, &BTreeSet::new());
         assert!(d.is_empty());
-        assert_eq!(
-            p["tidb_enable_non_prepared_plan_cache"],
-            (7, sql.to_string())
-        );
+        assert_eq!(p["tidb_opt_fix_control"], (7, sql.to_string()));
         assert!(mysqltest::reads_last_plan_source(
             "select @@last_plan_from_cache"
         ));
@@ -1474,8 +1594,9 @@ mod tests {
             &mut d,
             &mut p,
             14,
-            "set session tidb_enable_non_prepared_plan_cache=DEFAULT",
+            "set session tidb_opt_fix_control=DEFAULT",
             false,
+            &BTreeSet::new(),
         );
         assert!(p.is_empty());
         track_divergence(
@@ -1484,8 +1605,57 @@ mod tests {
             201,
             "set @@rand_seed1=10000000,@@rand_seed2=1000000",
             true,
+            &BTreeSet::new(),
         );
         assert_eq!(d.keys().collect::<Vec<_>>(), ["rand_seed1", "rand_seed2"]);
+        assert!(p.is_empty());
+    }
+
+    /// #749: plan-only settings B rejects stay plan-only (EXPLAIN reads and the variable's
+    /// own reads are skipped by the read path), the warning / error ones diverge results.
+    #[test]
+    fn warning_settings_diverge_results() {
+        let (mut d, mut p) = (BTreeMap::new(), BTreeMap::new());
+        track_divergence(
+            &mut d,
+            &mut p,
+            3,
+            "set tidb_cost_model_version=1",
+            true,
+            &BTreeSet::new(),
+        );
+        track_divergence(
+            &mut d,
+            &mut p,
+            4,
+            "set @@tidb_enable_vectorized_expression = off",
+            true,
+            &BTreeSet::new(),
+        );
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["tidb_cost_model_version"]);
+        assert_eq!(
+            d.keys().collect::<Vec<_>>(),
+            ["tidb_enable_vectorized_expression"]
+        );
+        track_divergence(
+            &mut d,
+            &mut p,
+            5,
+            "set @@tidb_enable_vectorized_expression = default",
+            true,
+            &BTreeSet::new(),
+        );
+        assert!(d.is_empty());
+        // B already has the value A set (`set tidb_cost_model_version=2`, the default).
+        let agree: BTreeSet<String> = ["tidb_cost_model_version".to_string()].into();
+        track_divergence(
+            &mut d,
+            &mut p,
+            6,
+            "set tidb_cost_model_version=2",
+            true,
+            &agree,
+        );
         assert!(p.is_empty());
     }
 
