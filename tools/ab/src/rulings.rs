@@ -553,4 +553,91 @@ approver = "pending-owner"
             None
         );
     }
+
+    /// R56 (#789, #756): Go's SessionPlanCache keeps a prepared batch point get's deduplicated
+    /// handles in the cached plan, so the next EXECUTE warns "Handles length diff"; pending the
+    /// owner, so it is named on the mismatch but rules nothing out. R48 and R56 do not match
+    /// each other's warning text.
+    #[test]
+    fn shipped_r56_names_only_the_batch_point_get_handles_length_warning() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        let r56_detail = "warnings: count A=1 B=0; warnings: first differing row #0: \
+            A=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff\" B=(none)";
+        let r48_detail = "warnings: count A=1 B=0; warnings: first differing row #0: \
+            A=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range\" B=(none)";
+        let no_item_batch = |n: usize| {
+            format!(
+                "SELECT i_price, i_name, i_data, i_id FROM item WHERE i_id IN ({})",
+                vec!["?"; n].join(", ")
+            )
+        };
+        let mut covered = vec![(
+            "prepared_range",
+            "SELECT id, k FROM sbtest1 WHERE id IN (?, ?, ?)".to_string(),
+        )];
+        covered.extend((5..=15).map(|n| ("no_item_batch", no_item_batch(n))));
+        for (unit, sql) in &covered {
+            let hit = l.rule("workload", unit, sql, "warnings", r56_detail);
+            assert_eq!(
+                hit.as_ref().map(|h| h.kind("warnings")).as_deref(),
+                Some("warnings (pending ruling R56)"),
+                "{unit}: {sql}"
+            );
+            assert!(!hit.unwrap().approved, "{unit}: pending rules nothing out");
+            assert_eq!(
+                l.rule("workload", unit, sql, "warnings", r48_detail),
+                None,
+                "{unit}: {sql}: R48's text without the suffix"
+            );
+        }
+        assert_eq!(l.hits("R56"), covered.len() as u64);
+
+        // Not covered: another arity or template, another plane, another warning or count.
+        for (unit, sql) in [
+            ("no_item_batch", no_item_batch(4)),
+            ("no_item_batch", no_item_batch(16)),
+            (
+                "prepared_pk_only",
+                "SELECT id FROM sbtest1 WHERE id IN (?, ?, ?)".to_string(),
+            ),
+            (
+                "prepared_range",
+                "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                l.rule("workload", unit, &sql, "warnings", r56_detail),
+                None,
+                "{unit}: {sql}"
+            );
+        }
+        let sql = "SELECT id, k FROM sbtest1 WHERE id IN (?, ?, ?)";
+        assert_eq!(
+            l.rule("workload", "prepared_range", sql, "rows", r56_detail),
+            None
+        );
+        for bad_detail in [
+            "warnings: count A=2 B=0; warnings: first differing row #0: A=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff\" B=(none)",
+            "warnings: count A=1 B=0; warnings: first differing row #0: A=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, IndexValue length diff\" B=(none)",
+            "warnings: count A=0 B=1; warnings: first differing row #0: A=(none) B=\"Warning\", \"1105\", \"skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles length diff\"",
+        ] {
+            assert_eq!(
+                l.rule("workload", "prepared_range", sql, "warnings", bad_detail),
+                None,
+                "{bad_detail}"
+            );
+        }
+        // R48's own statements keep R48.
+        let hit = l.rule(
+            "workload",
+            "prepared_range",
+            "SELECT c FROM sbtest1 WHERE id BETWEEN ? AND ?",
+            "warnings",
+            r48_detail,
+        );
+        assert_eq!(
+            hit.as_ref().map(|h| h.kind("warnings")).as_deref(),
+            Some("ruled:R48")
+        );
+    }
 }

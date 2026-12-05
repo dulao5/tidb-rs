@@ -2521,6 +2521,92 @@ fn like_and_in_run_on_new_stack_with_exact_rows_and_column_metadata() {
     s.drop_prepared_stmt(info.stmt_id).unwrap();
 }
 
+/// A prepared batch point get (`id IN (?, ...)` over the int primary key, the fast plan) keeps
+/// its cached plan after an EXECUTE whose handles hold a duplicate, so the next EXECUTE with
+/// as many distinct handles as parameters still hits the cache with no warning (#789, #756).
+/// That is Go v8.5.8 with the instance plan cache on: it clones the cached plan on every hit
+/// (`plan_cache.go:253-256`, `BatchPointGetPlan.CloneForPlanCache` deep-copies `Handles`,
+/// `plan_clone_generated.go:301-304`), so `PrunePartitionsAndValues` deduplicates a copy.
+/// Go's default session-level cache instead keeps the deduplicated handles in the cached plan
+/// and warns `skip plan-cache: plan rebuild failed, rebuild to get an unsafe range, Handles
+/// length diff` on the next EXECUTE; tidb-rs ports only the instance-level cache (A3, the
+/// plan cache's architecture exception; ledger R14, the instance cache on by default, and
+/// R56, this warning in `tools/ab`). The sequences are the TPC-C
+/// `no_item_batch` edge cases of `tools/ab` (scaled to the 100 rows here: a duplicate, then
+/// ids that are all missing, 0 and -1 among them) and `tools/ab/workloads/prepared.sql:33`.
+/// The rows are Go's: the handles in the IN list's order, a duplicate read once, a missing id
+/// skipped.
+#[test]
+fn prepared_batch_point_get_after_duplicate_handles_still_hits_the_cache() {
+    use tidb_planner::base::PhysicalKind;
+    let rt = multi_thread_runtime();
+    let _enter = rt.enter();
+    let _serial = PREPARED_COUNT.lock();
+    let (_store, mut s) = sysbench_cached_session();
+    let id_c = |ids: &[i64]| -> Vec<Vec<String>> {
+        ids.iter()
+            .map(|id| vec![id.to_string(), format!("c{id}")])
+            .collect()
+    };
+    let id_k = |ids: &[i64]| -> Vec<Vec<String>> {
+        ids.iter()
+            .map(|id| vec![id.to_string(), (id * 10).to_string()])
+            .collect()
+    };
+    let cases: [(&str, Vec<(Vec<i64>, Vec<Vec<String>>)>); 2] = [
+        (
+            "SELECT id, c FROM sbtest1 WHERE id IN (?, ?, ?, ?, ?)",
+            vec![
+                (vec![2, 3, 4, 5, 6], id_c(&[2, 3, 4, 5, 6])),
+                (vec![50, 1, 50, 100, 42], id_c(&[50, 1, 100, 42])),
+                (vec![0, -1, 101, 102, 103], Vec::new()),
+                (vec![7, 8, 9, 10, 11], id_c(&[7, 8, 9, 10, 11])),
+            ],
+        ),
+        (
+            "SELECT id, k FROM sbtest1 WHERE id IN (?, ?, ?)",
+            vec![
+                (vec![1, 2, 3], id_k(&[1, 2, 3])),
+                (vec![42, 7, 100001], id_k(&[42, 7])),
+                (vec![5, 5, 5], id_k(&[5])),
+                (vec![3, 2, 1], id_k(&[3, 2, 1])),
+            ],
+        ),
+    ];
+    for (sql, executions) in cases {
+        let info = block_on(s.prepare_stmt(sql)).unwrap();
+        let prepared_cols: Vec<Col> = info.fields.iter().map(col_of).collect();
+        for (idx, (params, want)) in executions.into_iter().enumerate() {
+            let what = format!("{sql} {params:?}");
+            let (cols, rows) = run_prepared(
+                &mut s,
+                info.stmt_id,
+                params.iter().map(|&v| new_int_datum(v)).collect(),
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(
+                s.vars().stmt_ctx().get_plan().is_some_and(|p| p
+                    .downcast_ref::<tidb_planner::PhysicalPlanRef>()
+                    .is_some_and(|p| p.kind() == PhysicalKind::BatchPointGet)),
+                "{what}: the fast plan's batch point get"
+            );
+            assert_eq!(cols, prepared_cols, "{what}");
+            assert_eq!(rows, want, "{what}");
+            assert_eq!(
+                s.vars().found_in_plan_cache,
+                idx > 0,
+                "{what}: FoundInPlanCache"
+            );
+            assert_eq!(
+                s.vars().stmt_ctx().warning_count(),
+                0,
+                "{what}: warning_count"
+            );
+        }
+        s.drop_prepared_stmt(info.stmt_id).unwrap();
+    }
+}
+
 /// `IN` over INT drops a constant whose int64 bits equal an earlier constant of the other
 /// signedness, as Go v8.5.8 does: this pins a known Go bug (#765, go-bug-kept: the owner kept
 /// Go's behaviour). Go's `buildHashMapForConstArgs` keys the constants by their bits, so in
