@@ -68,10 +68,15 @@ impl Ctx {
     }
     /// goyacc `yylex.AppendError(err)` without `return 1`: the parse continues but fails.
     pub fn error(&self, msg: impl Into<String>, pos: usize) {
+        self.error_code(0, msg, pos);
+    }
+    /// goyacc `yylex.AppendError(terr.GenWithStackByArgs(..))` without `return 1`, for a TiDB
+    /// error of MySQL code `code` (see [`Diagnostic::code`]).
+    pub fn error_code(&self, code: u16, msg: impl Into<String>, pos: usize) {
         self.errors.borrow_mut().push(Diagnostic {
             msg: msg.into(),
             pos,
-            code: 0,
+            code,
         });
     }
     #[allow(dead_code)]

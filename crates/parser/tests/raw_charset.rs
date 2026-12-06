@@ -476,7 +476,7 @@ fn like_escape_preserves_single_non_utf8_byte() {
     // 2-byte ESCAPE still fails with "Incorrect arguments to ESCAPE".
     let err = parse_bytes(b"SELECT a LIKE b ESCAPE '\xe9\x80'", &l).unwrap_err();
     assert!(
-        matches!(err, ParseError::Semantic(ref d) if d.msg.contains("ESCAPE")),
+        matches!(err, ParseError::Semantic(ref d) if d.code == 1210 && d.msg == "Incorrect arguments to ESCAPE"),
         "expected ESCAPE error, got {err:?}"
     );
 }

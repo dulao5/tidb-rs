@@ -39,13 +39,14 @@ fn syntax_error_at_end_of_input() {
 
 #[test]
 fn action_error_aborts_with_position() {
-    // goyacc: `yylex.AppendError(ErrWrongUsage...); return 1` in SelectStmtOpts.
+    // goyacc: `yylex.AppendError(ErrWrongUsage...); return 1` in SelectStmtOpts; the TiDB
+    // error keeps its code (1221), like `ErrWrongDBName` (1102) below.
     assert_eq!(
         err("SELECT ALL DISTINCT a FROM t"),
         ParseError::Semantic(Diagnostic {
             msg: "Incorrect usage of ALL and DISTINCT".into(),
             pos: 7,
-            code: 0
+            code: 1221
         })
     );
     // TableName with an invalid schema name.
@@ -54,7 +55,7 @@ fn action_error_aborts_with_position() {
         ParseError::Semantic(Diagnostic {
             msg: "Incorrect database name 'a '".into(),
             pos: 14,
-            code: 0
+            code: 1102
         })
     );
 }
