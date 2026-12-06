@@ -39,7 +39,8 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use crate::copr::client_rust::ClientRustStore;
 use crate::copr::coprocessor::CopClient;
-use crate::copr::store::{Store as CoprStore, new_store as new_copr_store};
+use crate::copr::coprocessor_cache::process_copr_cache;
+use crate::copr::store::{Store as CoprStore, new_store_with_cache as new_copr_store_with_cache};
 use error::to_tidb_err;
 use tikv::{KVStore, PdOracle, TxnOptions};
 
@@ -532,12 +533,10 @@ impl TikvStore {
         enable_gc: bool,
     ) -> Result<TikvStore, Error> {
         let copr = ClientRustStore::with_safe_point(client.clone(), safe_point.clone())?;
-        // Go `copr.NewStore(s, &config.GetGlobalConfig().TiKVClient.CoprCache)`.
-        let copr_cache_config = tidb_base::config::get_global_config()
-            .tikv_client
-            .copr_cache
-            .clone();
-        let copr_store = new_copr_store(Arc::new(copr), Some(&copr_cache_config), pool, 0)?;
+        // Go `copr.NewStore(s, &config.GetGlobalConfig().TiKVClient.CoprCache)`: the
+        // process-wide cache, whose config error fails the open as in Go.
+        let copr_cache = process_copr_cache()?;
+        let copr_store = new_copr_store_with_cache(Arc::new(copr), copr_cache, pool, 0);
         Ok(TikvStore {
             kv_store: KVStore::new_with_safe_point(client, safe_point),
             copr_store: Arc::new(copr_store),

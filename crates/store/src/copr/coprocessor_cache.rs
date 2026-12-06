@@ -10,12 +10,13 @@
 //! entries are evicted by sampling (the least recently used of 5 entries drawn uniformly
 //! from the whole cache, A3 spec §3.3). `last_used` is written at most once per millisecond
 //! per entry (A3 spec §3.2). Evicted and replaced values are dropped after the shard lock is
-//! released.
+//! released. Go has one cache per process; [`process_copr_cache`] is that cache, built once
+//! from the global config and shared by every coprocessor store (A3 spec §3.6).
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -25,7 +26,8 @@ use tidb_base::errors::Error;
 use tidb_base::gostd::time::{Duration, MILLISECOND};
 use tikv_client::proto::coprocessor;
 
-/// coprCache is the coprocessor cache shared by all the workers of a store.
+/// coprCache is the coprocessor cache shared by all the workers of all the coprocessor stores
+/// of the process.
 // go-part: coprCache (the ristretto cache is a sharded map, A3 spec §3.2)
 pub struct CoprCache {
     shards: Box<[RwLock<Shard>]>,
@@ -184,6 +186,27 @@ pub fn new_copr_cache(config: Option<&TikvCoprocessorCache>) -> Result<Option<Co
         admission_min_process_time: (config.admission_min_process_ms as Duration)
             .wrapping_mul(MILLISECOND),
     }))
+}
+
+/// The process-wide coprocessor cache (Go has one: `copr.NewStore` is called once, with
+/// `config.GetGlobalConfig().TiKVClient.CoprCache`). Built on first use from the global
+/// config and shared by every coprocessor store; `Ok(None)` when the cache is disabled. A
+/// config error is kept and returned to every caller (Go's `NewStore` error).
+// glue: A3 spec §3.6 (one cache per process)
+pub fn process_copr_cache() -> Result<Option<Arc<CoprCache>>, Error> {
+    static CACHE: OnceLock<Result<Option<Arc<CoprCache>>, String>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let config = tidb_base::config::get_global_config()
+                .tikv_client
+                .copr_cache
+                .clone();
+            new_copr_cache(Some(&config))
+                .map(|c| c.map(Arc::new))
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(Error::plain)
 }
 
 /// coprCacheBuildKey builds the cache key of a coprocessor request.
@@ -875,5 +898,14 @@ mod tests {
             assert!(!cache.set(Bytes::from_static(b"after"), value(b"data")));
             assert!(cache.get(b"after").is_none());
         }
+    }
+
+    #[test]
+    fn process_cache_is_built_once() {
+        // The default global config enables the cache (capacity-mb = 1000).
+        let a = process_copr_cache().unwrap().unwrap();
+        let b = process_copr_cache().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.capacity, 1000 * 1024 * 1024);
     }
 }

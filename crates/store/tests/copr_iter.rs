@@ -11,7 +11,8 @@ use tidb_kv::kv::{ClientSendOption, ReqTypeDAG, Request, new_non_partitioned_key
 use tidb_kv::option::ReplicaReadType;
 use tidb_kv::{Key, KeyRange};
 use tidb_store::copr::coprocessor::{CopResponse, build_key_ranges};
-use tidb_store::copr::store::new_store;
+use tidb_store::copr::coprocessor_cache::{CoprCache, new_copr_cache};
+use tidb_store::copr::store::new_store_with_cache;
 use tidb_store::copr::tikv::*;
 use tikv_client::proto::{coprocessor, errorpb, kvrpcpb};
 
@@ -311,7 +312,7 @@ async fn run_with(
     req: Request,
     option: &ClientSendOption,
 ) -> Result<Vec<String>, Error> {
-    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(Arc::new(Shared(mock)), None, None, 0));
     let client = store.get_client();
     let mut it = client
         .build_cop_iterator(req, Variables::default(), option)
@@ -501,7 +502,12 @@ async fn dropping_the_iterator_stops_the_workers() {
         }
         echo(m, req, region)
     }));
-    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(
+        Arc::new(Shared(mock.clone())),
+        None,
+        None,
+        0,
+    ));
     let client = store.get_client();
     let mut it = client
         .build_cop_iterator(
@@ -549,7 +555,12 @@ async fn kill_signal_stops_the_workers() {
         }
         echo(m, req, region)
     }));
-    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(
+        Arc::new(Shared(mock.clone())),
+        None,
+        None,
+        0,
+    ));
     let client = store.get_client();
     let killed = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let vars = Variables {
@@ -623,7 +634,7 @@ async fn distsql_select_eager_concurrency_tagger_and_post_close_stats() {
             }
         },
     ));
-    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(Arc::new(Shared(mock)), None, None, 0));
     let client: Arc<dyn tidb_kv::kv::Client> = Arc::new(store.get_client());
     let coll = Arc::new(RuntimeStatsColl::default());
     let mut dctx = DistSQLContext {
@@ -696,7 +707,12 @@ async fn copr_request_rate_limit_caps_inflight_and_releases_tokens() {
     let mock = Arc::new(mock);
 
     let rl = Arc::new(RateLimit::new(1));
-    let store = Arc::new(new_store(Arc::new(Shared(mock.clone())), None, None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(
+        Arc::new(Shared(mock.clone())),
+        None,
+        None,
+        0,
+    ));
     let client = store.get_client();
 
     let mut req = request(&[b"a", b"z"]);
@@ -737,7 +753,12 @@ async fn copr_request_rate_limit_caps_inflight_and_releases_tokens() {
         other_error: "boom".into(),
         ..Default::default()
     }));
-    let err_store = Arc::new(new_store(Arc::new(Shared(err_mock)), None, None, 0).unwrap());
+    let err_store = Arc::new(new_store_with_cache(
+        Arc::new(Shared(err_mock)),
+        None,
+        None,
+        0,
+    ));
     let mut err_req = request(&[b"a", b"z"]);
     err_req.concurrency = 2;
     err_req.copr_request_rate_limit = Some(Arc::clone(&rl));
@@ -768,7 +789,7 @@ async fn cop_iterator_cancels_immediately_on_kill_cancel() {
     let killer2 = Arc::clone(&killer);
     killer.set_on_kill(Some(Box::new(move || kc_hook.notify())));
 
-    let store = Arc::new(new_store(Arc::new(Shared(mock)), None, None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(Arc::new(Shared(mock)), None, None, 0));
     let vars = Variables {
         killed: Some(killer.signal_handle()),
         kill_cancel: Some(kc.clone()),
@@ -806,8 +827,12 @@ async fn cop_iterator_forwards_replica_read_and_rejects_learner_with_1235() {
 
     let run = |req: Request| async move {
         let mock = Arc::new(MockStore::new(&[], echo));
-        let store =
-            Arc::new(new_store(Arc::new(Shared(Arc::clone(&mock))), None, None, 0).unwrap());
+        let store = Arc::new(new_store_with_cache(
+            Arc::new(Shared(Arc::clone(&mock))),
+            None,
+            None,
+            0,
+        ));
         let mut it = store
             .get_client()
             .build_cop_iterator(req, Variables::default(), &ClientSendOption::default())
@@ -989,9 +1014,23 @@ struct CacheFixture {
     computed: Arc<AtomicUsize>,
 }
 
+/// The cache a store gets for `config` (Go's `newCoprCache`).
+fn cache_of(config: Option<&tidb_base::config::TikvCoprocessorCache>) -> Option<Arc<CoprCache>> {
+    new_copr_cache(config).unwrap().map(Arc::new)
+}
+
 fn cache_fixture(
     splits: &[&[u8]],
     config: Option<tidb_base::config::TikvCoprocessorCache>,
+    process_ms: u64,
+) -> CacheFixture {
+    cache_fixture_on(splits, cache_of(config.as_ref()), process_ms)
+}
+
+/// A fixture whose store uses `cache` (shared with other stores when cloned).
+fn cache_fixture_on(
+    splits: &[&[u8]],
+    cache: Option<Arc<CoprCache>>,
     process_ms: u64,
 ) -> CacheFixture {
     let version = Arc::new(AtomicU64::new(7));
@@ -1001,7 +1040,7 @@ fn cache_fixture(
         splits,
         caching_tikv(version.clone(), process_ms, seen.clone(), computed.clone()),
     ));
-    let store = Arc::new(new_store(Arc::new(Shared(mock)), config.as_ref(), None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(Arc::new(Shared(mock)), cache, None, 0));
     CacheFixture {
         store,
         version,
@@ -1039,6 +1078,45 @@ async fn copr_cache_hit_returns_the_cached_data() {
     assert_eq!(f.seen.lock().unwrap()[2..], [(true, 7), (true, 7)]);
     // TiKV computed each region once.
     assert_eq!(f.computed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn copr_cache_is_shared_by_the_stores_given_one_cache() {
+    // A3 spec §3.6: one cache per process, shared by every coprocessor store.
+    let cache = cache_of(Some(&cache_config(1.0)));
+    let a = cache_fixture_on(&[b"g"], cache.clone(), 10);
+    let b = cache_fixture_on(&[b"g"], cache.clone(), 10);
+    let req = || cacheable(&[b"a", b"c", b"h", b"p"]);
+    let got = run_store(&a.store, req(), &stats_on()).await.unwrap();
+    assert_eq!(
+        got,
+        vec![("1:a-c".to_owned(), false), ("2:h-p".to_owned(), false)]
+    );
+    // The other store hits what the first one cached; its TiKV computes nothing.
+    let got = run_store(&b.store, req(), &stats_on()).await.unwrap();
+    assert_eq!(
+        got,
+        vec![("1:a-c".to_owned(), true), ("2:h-p".to_owned(), true)]
+    );
+    assert_eq!(*b.seen.lock().unwrap(), vec![(true, 7), (true, 7)]);
+    assert_eq!(b.computed.load(Ordering::SeqCst), 0);
+    assert_eq!(cache.as_ref().unwrap().entry_count(), 2);
+
+    // Closing one store closes the shared cache for both (Go closes its one cache).
+    a.store.close();
+    let got = run_store(&b.store, req(), &stats_on()).await.unwrap();
+    assert_eq!(
+        got,
+        vec![("1:a-c".to_owned(), false), ("2:h-p".to_owned(), false)]
+    );
+    assert_eq!(cache.as_ref().unwrap().entry_count(), 0);
+
+    // A store with its own cache does not see them.
+    let c = cache_fixture(&[b"g"], Some(cache_config(1.0)), 10);
+    let d = cache_fixture(&[b"g"], Some(cache_config(1.0)), 10);
+    run_store(&c.store, req(), &stats_on()).await.unwrap();
+    let got = run_store(&d.store, req(), &stats_on()).await.unwrap();
+    assert!(got.iter().all(|(_, hit)| !hit));
 }
 
 #[tokio::test]
@@ -1146,8 +1224,12 @@ async fn copr_cache_response_admission() {
             ..Default::default()
         }
     }));
-    let store =
-        Arc::new(new_store(Arc::new(Shared(mock)), Some(&cache_config(1.0)), None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(
+        Arc::new(Shared(mock)),
+        cache_of(Some(&cache_config(1.0))),
+        None,
+        0,
+    ));
     run_store(&store, cacheable(&[b"a", b"c"]), &stats_on())
         .await
         .unwrap();
@@ -1163,8 +1245,12 @@ async fn copr_cache_hit_without_a_cached_value_is_an_error() {
         is_cache_hit: true,
         ..Default::default()
     }));
-    let store =
-        Arc::new(new_store(Arc::new(Shared(mock)), Some(&cache_config(1.0)), None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(
+        Arc::new(Shared(mock)),
+        cache_of(Some(&cache_config(1.0))),
+        None,
+        0,
+    ));
     let err = run_store(&store, cacheable(&[b"a", b"c"]), &stats_on())
         .await
         .unwrap_err();
@@ -1209,8 +1295,12 @@ async fn copr_cache_paging_hit_continues_after_the_cached_range() {
             ..Default::default()
         }
     }));
-    let store =
-        Arc::new(new_store(Arc::new(Shared(mock)), Some(&cache_config(1.0)), None, 0).unwrap());
+    let store = Arc::new(new_store_with_cache(
+        Arc::new(Shared(mock)),
+        cache_of(Some(&cache_config(1.0))),
+        None,
+        0,
+    ));
     let req = || {
         let mut req = cacheable(&[b"a", b"d"]);
         req.paging.enable = true;

@@ -15,7 +15,8 @@
   1. 条目的数据是 `bytes::Bytes`。**命中只增加一次引用计数**，数据不复制；放入时把 TiKV 响应的 `Vec<u8>` 直接转成 `Bytes`（不复制），本次响应和缓存共享同一块内存；
   2. 分片哈希表，每片一把 `parking_lot::RwLock`；查找只持读锁做一次哈希查找和一次 `Arc::clone`；
   3. `Set` 同步生效；淘汰为"抽样 + 最久未用"（每次在整个缓存中随机抽 5 个条目，淘汰最久未用的一个），`last_used` 1 ms 内不重复写（同 A3-plan-cache 决定 7）；
-  4. 容量按条目实际持有的字节计（§3.4）。
+  4. 容量按条目实际持有的字节计（§3.4）；
+  5. 一个进程只有一个缓存（同 Go）：首次使用时按全局配置建好，所有 copr store 共享（§3.6）。
 - **验收**：Go 单测 `coprocessor_cache_test.go` 全部移植；govec `coprcache` 领域（key、准入、`Len` 的对照，见块 spec）；mock store 上命中 / 失效 / paging 的端到端测试；性能：TPC-H SF1 Q3 热身后墙钟时间与 TiDB CPU **≤ 1.0 × Go v8.5.8（默认配置，两边都开 cache）**，两边都关时不退化（§5）。
 
 ## 1. 范围
@@ -35,7 +36,8 @@
 | paging：`handleCopPagingResult` 用 `handleCopResponse` **之后**的响应 `range` 计算剩余区间（命中时就是缓存中的区间） | `coprocessor.go:1509-1537` | 现有移植在调用前取 `range`，命中时会取错；本块改为调用后取（块 spec §3.3） |
 | EXPLAIN ANALYZE：`capacity-mb > 0` 时 `cop_task` 中写 `copr_cache_hit_ratio: <命中数 / 响应数，两位小数>`，否则写 `copr_cache: disabled` | `distsql/select_result.go:1090-1095`、`:1146-1156` | D07.3 已移植，本块让命中数有真实值 |
 | metrics：`tidb_distsql_copr_cache{type="hit"|"miss"|"evict"}`，hit / miss 在上面两处各加 1，evict 每淘汰一个条目加 1 | `metrics/distsql.go:70-75`、`store/copr/metrics/metrics.go:24-37` | 名字、标签、help 文本不变；evict 的数值随淘汰算法不同（§4 第 1 条） |
-| `Store.Close` 关闭缓存，之后 `Get` 返回空、`Set` 返回 false | `store.go:113-118`、ristretto `Close` | |
+| 一个进程一个缓存：driver 用全局配置调用一次 `copr.NewStore`，`capacity-mb` 是整个进程的上限 | `store/driver/tikv_driver.go:230-231`、`store/copr/store.go:98-110` | tidb-rs 的服务器建了几个 copr store，它们共享同一个缓存（§3.6） |
+| `Store.Close` 关闭缓存，之后 `Get` 返回空、`Set` 返回 false | `store.go:113-118`、ristretto `Close` | 缓存共享，关闭任一 store 即关闭这个缓存（§3.6） |
 
 ### 1.2 重新设计的部分（本例外替换的 Go 范围，宪章第三条 4）
 
@@ -106,6 +108,13 @@
 - `Store::close` 调 `CoprCache::close`：置关闭标志，然后逐片在写锁下清空（锁外释放）；之后 `Get` 返回 `None`、`Set` 返回 false，与 ristretto 关闭后相同。
 - 与 `close` 并发的 `Set`：`Set` 在分片写锁内再检查一次关闭标志。`close` 先置标志再逐片加锁清空，所以一个 `Set` 要么在该片被清空之前放入（随后被清空），要么在之后拿到锁、看到标志并返回 false；关闭之后缓存里不会留下条目。
 
+### 3.6 一个进程一个缓存
+
+- Go 的 TiDB 只有一个 store，driver 用 `config.GetGlobalConfig().TiKVClient.CoprCache` 调用一次 `copr.NewStore`，所以只有一个缓存，`capacity-mb` 是整个进程的上限。tidb-rs 的服务器建了三个 copr store（控制面的 `KvClient`、新栈用的驱动 `TikvStore`、PoC 读路径的 `KvClient::from_driver_store`）。
+- `coprocessor_cache::process_copr_cache()`：进程级的 `OnceLock`，首次调用时按全局配置建缓存（`new_copr_cache`），之后每次返回同一个 `Arc<CoprCache>`（关闭时为 `None`）；配置错误保存下来，每次调用都返回同一个错误。
+- `store::new_store(s, pool, seed)`（签名与本块之前相同）使用这个缓存，所以 PoC 的调用点不需要改动，与本块之前逐字相同。驱动用 `new_store_with_cache(s, process_copr_cache()?, pool, seed)`，配置错误使打开失败，与 Go 的 `NewStore` 返回错误相同（服务器先读配置、再打开 store，所以缓存按最终的配置建）。`new_store_with_cache` 也供测试传入自己的缓存。
+- `Store::close` 仍关闭缓存（Go 的 `Store.Close`）。缓存共享，关闭任一 store 就关闭了整个进程的缓存；服务器只在退出时关闭 store，之后各 store 都按没有缓存处理（`Get` 返回 `None`、`Set` 返回 false）。
+
 ## 4. 与 Go 的差异（全部登记）
 
 1. **淘汰与准入策略**（决定 2）：Go 的 TinyLFU 会拒绝估计频率低的新条目，并按频率淘汰；Rust 总是放入，按最久未用抽样淘汰。容量不够时，命中率与 `evict` 计数会不同；容量够时（TPC-H SF1 远小于 1000 MB）两者都不淘汰，行为相同。只有在缓存写满时可以观察到（`copr_cache_hit_ratio`、metrics）。
@@ -122,6 +131,7 @@
 - govec `coprcache`（块 spec §5）：`coprCacheBuildKey` 的随机请求逐字节对照、两个准入函数的边界、`newCoprCache` 的错误。
 - mock store 端到端（`crates/store/tests/copr_iter.rs`）：第一次未命中并放入、第二次带 `cache_if_match_version` 且 TiKV 报命中时返回缓存数据并标记 `copr_cache_hit`；region id 不同、`start_ts` 小于缓存时间戳时不带版本；`Cacheable = false`、range 数超限时不带 `is_cache_enabled`；处理时间不足、数据为空、paging 序号超过 50 时不放入；paging 命中时剩余区间按缓存的区间计算；非法命中报错；`capacity-mb = 0` 时请求与现在完全相同。
 - 命中零拷贝：测试中断言两次命中拿到的 `get_data()` 指向同一块内存（指针相等）。
+- 一个进程一个缓存：`process_copr_cache()` 两次返回同一个 `Arc`；两个 store 共用一个缓存时，一个放入的条目另一个能命中（第二个 store 的 TiKV 不再计算），关闭其中一个后另一个也不再命中；各有缓存的两个 store 互不命中。
 - 淘汰：容量很小时总代价始终不超过容量；最久未用的条目先被淘汰（多次抽样下统计成立）；被淘汰的值在锁外释放；并发 `Get`/`Set` 下总代价与各条目代价之和相等；条目远少于分片时抽样在条目上近似等概率（每个条目的抽中次数在期望的 ±25% 内）；与 `close` 并发的 `Set` 结束后缓存为空、总代价为 0。
 
 ### 5.2 性能
@@ -134,7 +144,7 @@
 
 1. **确认本 spec**（第九条 1(b)）。
 2. **淘汰与准入策略**（第九条 1(a)：容量写满时命中率与 metrics 可观察）。建议：抽样最久未用、总是放入（§3.3）。理由：实现小（约 200 行），命中路径只有读锁和节流的原子写；Go 的 TinyLFU 需要计数草图、门卫与异步缓冲，移植量大，而默认 1000 MB 在常见负载下很少写满。备选：照 ristretto 移植 TinyLFU 准入（计数草图 + 门卫），命中率在写满时更接近 Go。
-3. **容量按实际字节记账**（第九条 1(a)：资源行为）。建议：按条目实际占用的内存（§3.4），与 A3-plan-cache 决定 4、A1 一致。备选：照 Go 公式（120 + 各切片长度 + 56），记账数值与 Go 相同但不反映 Rust 的实际内存。两者每条只差约 100 字节。
+3. **容量按实际字节记账**（第九条 1(a)：资源行为）。建议：按条目实际占用的内存（§3.4），与 A3-plan-cache 决定 4、A1 一致。缓存每个进程只有一个（§3.6），所以这个上限约束的是整个进程，与 Go 相同。备选：照 Go 公式（120 + 各切片长度 + 56），记账数值与 Go 相同但不反映 Rust 的实际内存。两者每条只差约 100 字节。
 
 ## 7. 维护者已定（宪章第九条 2）
 
@@ -146,7 +156,7 @@
 
 1. **TinyLFU 缺位时的扫描污染**：大量只出现一次、但处理时间超过 5 ms 的请求会挤掉热点条目（Go 的频率准入会挡住它们）。默认容量下要写满 1000 MB 才会发生；若出现，按决定 2 的备选补上门卫。
 2. **热点条目的引用计数争用**：所有会话命中同一条目时，`Arc` 与 `Bytes` 的引用计数落在同一缓存行上。每次命中各 1 次原子加减，相对一次 TiKV RPC 可以忽略。
-3. **一个进程里有几个 copr store**：Go 的 TiDB 只有一个 store，所以只有一个缓存。tidb-rs 的服务器现在建了三个 copr store（控制面的 `KvClient`、新栈用的驱动 `TikvStore`、PoC 读路径的 `KvClient::from_driver_store`），各有一个缓存、各自以 `capacity-mb` 为上限。缓存按需填充，只有经过该 store 且通过准入的查询才占内存；strict 模式下用户查询走驱动的那一个。最坏情况下总内存是容量的三倍。PoC 读路径随 PoC 退役消失；在那之前若要严格只有一个上限，可以让几个 store 共享同一个 `Arc<CoprCache>`（PoC 冻结，本块不改 PoC 的结构）。
+3. **几个 copr store 共享一个缓存**（已按 §3.6 解决：一个进程一个缓存，`capacity-mb` 约束整个进程）。剩下的风险：关闭任一 store 会关闭共享的缓存。现在只在服务器退出时关闭；以后若有运行中替换 store 的路径，要改为不关闭共享缓存（或按引用计数在最后一个 store 关闭时关闭）。
 
 ## 9. 评审检查项
 

@@ -514,19 +514,11 @@ fn copr_store(
         Arc::clone(safe_point),
     )
     .map_err(Error::Copr)?;
-    // Go `copr.NewStore(s, &config.GetGlobalConfig().TiKVClient.CoprCache)`
-    // (`store/driver/tikv_driver.go`): the coprocessor cache follows the global config.
-    let copr_cache_config = tidb_base::config::get_global_config()
-        .tikv_client
-        .copr_cache
-        .clone();
-    tidb_store::copr::store::new_store(
+    Ok(tidb_store::copr::store::new_store(
         std::sync::Arc::new(store),
-        Some(&copr_cache_config),
         pool,
         rand_seed(),
-    )
-    .map_err(Error::Copr)
+    ))
 }
 
 /// Go `rand.Uint32()` for the replica-read seed of `copr.NewStore`.

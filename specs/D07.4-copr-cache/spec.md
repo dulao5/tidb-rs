@@ -20,20 +20,20 @@ tracker 中 D07.4 有 8 个函数，都在 `pkg/store/copr/coprocessor_cache.go`
 | `coprCache.CheckResponseAdmission` | 192-211 | `check_response_admission` | L1 |
 | `coprCache.Set` | 216-223 | `CoprCache::set`：同步放入、按需淘汰（A3 §3.3） | L2 |
 
-Go 中 `*coprCache` 为 nil 时各方法返回空 / false（nil 接收者）。Rust 中缓存是 `Option<CoprCache>`，调用方只在 `Some` 时调用；`TestDisable` 中对 nil 接收者的断言改为对 `None` 的断言（`new_copr_cache` 返回 `Ok(None)`）。
+Go 中 `*coprCache` 为 nil 时各方法返回空 / false（nil 接收者）。Rust 中缓存是 `Option<Arc<CoprCache>>`，调用方只在 `Some` 时调用；`TestDisable` 中对 nil 接收者的断言改为对 `None` 的断言（`new_copr_cache` 返回 `Ok(None)`）。
 
 本块同时把 D07.2 中为 cache 留下的位置接上（这些函数属于 D07.2，标注不变或由 L1 改写为完整实现）：
 
 | Go | 行 | 改动 |
 |---|---|---|
-| `Store.coprCache` 字段、`NewStore` | `store.go:92`、`:98-110` | `copr_cache: Option<CoprCache>`；`new_store` 增加配置参数并返回 `Result`（Go 返回 `error`） |
+| `Store.coprCache` 字段、`NewStore` | `store.go:92`、`:98-110` | `copr_cache: Option<Arc<CoprCache>>`，进程内共享一个（A3 §3.6）；`new_store` 签名不变、使用进程级缓存，`new_store_with_cache` 传入缓存（驱动与测试用） |
 | `Store.Close` | `store.go:113-118` | 关闭缓存 |
 | `copIteratorWorker.buildCacheKey` | `coprocessor.go:1851-1874` | 完整实现；key 建不出时打 warn 日志 `Failed to build copr cache key`（字段 `error`） |
 | `copIteratorWorker.handleCopCache` | `coprocessor.go:1876-1940` | 完整实现；数据零拷贝（A3 §3.1） |
 | `copIteratorWorker.handleCopPagingResult` | `coprocessor.go:1509-1537` | 在 `handleCopResponse` 之后取响应的 `range`（§3.3） |
 | `copResponse.GetData` / `MemSize` | `coprocessor.go`（`copResponse`） | 读 / 计入共享的数据（§3.2） |
 | copr metrics：`init`、`InitMetricsVars` | `store/copr/metrics/metrics.go:29-37` | `tidb_distsql_copr_cache{type}` 的 hit / miss / evict（`metrics/distsql.go:70-75`）；在 `tidb-metrics` 中定义 |
-| driver：`copr.NewStore(s, &config.GetGlobalConfig().TiKVClient.CoprCache)` | `store/driver/tikv_driver.go:230-231` | 服务器建 copr store 的地方（`poc-kv` 的 `copr_store`）传入全局配置 |
+| driver：`copr.NewStore(s, &config.GetGlobalConfig().TiKVClient.CoprCache)` | `store/driver/tikv_driver.go:230-231` | 进程级缓存 `process_copr_cache()` 首次使用时按全局配置建；驱动打开时取它，配置错误使打开失败；`poc-kv` 不改 |
 
 配置：`tikv-client.copr-cache.capacity-mb`（默认 1000）、`admission-max-ranges`（500）、`admission-max-result-mb`（10）、`admission-min-process-ms`（5），client-go `config/client.go:138-150`、`:185-190`；`tidb-base` 的 `TikvCoprocessorCache` 已有这四项与默认值。
 
@@ -71,7 +71,7 @@ Go `handleCopPagingResult` 在 `handleCopResponse` 返回之后读 `resp.pbResp.
 
 1. A3-copr-cache §4 的 5 条（淘汰与准入策略、记账、`Set` 同步、不复制、无哈希冲突）。
 2. `coprCacheValue.Len` 的数值不同（A3 §3.4）；`TestCacheValueLen` 的 120 改为性质断言。
-3. `new_store` 的签名：多一个配置参数、返回 `Result`（Go 的 `NewStore` 同样返回 `error`）；测试与 `poc-kv` 之外没有调用方。
+3. `new_store` 的签名与本块之前相同（不返回 `Result`）：缓存配置的错误由 `process_copr_cache()` 返回，驱动打开时检查（Go 的 `NewStore` 返回 `error`）；`new_store_with_cache` 是新增的入口。
 4. 无边界桩：本块所需的能力（kvproto 的 `is_cache_enabled` / `cache_if_match_version` / `is_cache_hit` / `can_be_cached` / `cache_last_version`、运行时统计、配置、metrics）都已就绪。D07.2 中 `buildCacheKey` 的 `log-skip` 与两处 `unreachable!` 去掉。
 
 ## 5. 验收
@@ -104,7 +104,7 @@ Go `handleCopPagingResult` 在 `handleCopResponse` 返回之后读 `resp.pbResp.
 
 ### 维护者已定
 
-- 数据零拷贝的方式（§3.2）、`new_store` 的签名、paging 区间的读取时机（§3.3，照 Go）。
+- 数据零拷贝的方式（§3.2）、`new_store` / `new_store_with_cache` 的签名与进程级缓存（A3 §3.6）、paging 区间的读取时机（§3.3，照 Go）。
 - govec 领域的划分与 `Len` / `String` 的豁免。
 - metrics 定义放在 `tidb-metrics`（与其他 `tidb_distsql_*` 一起）。
 
