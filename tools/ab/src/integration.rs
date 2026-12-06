@@ -43,6 +43,8 @@ pub struct Options {
     pub out_dir: PathBuf,
     pub report_rows: usize,
     pub verbose: bool,
+    /// Wait after an ANALYZE that succeeded on A, for B's stats lease (zero: no wait).
+    pub analyze_wait: Duration,
 }
 
 /// Outcome of one statement.
@@ -914,6 +916,11 @@ impl Runner<'_> {
                     }
                     if conn.b_login.is_none() {
                         self.sync_global_vars(sql).await;
+                    }
+                    // B loads the statistics A's ANALYZE wrote on its next stats lease (#811):
+                    // give it that time before the next statement reads them.
+                    if mysqltest::is_analyze(sql) && !self.opts.analyze_wait.is_zero() {
+                        tokio::time::sleep(self.opts.analyze_wait).await;
                     }
                 }
                 out

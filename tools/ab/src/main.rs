@@ -162,6 +162,12 @@ enum Workload {
         dir: PathBuf,
         /// Tests to run (`executor/aggregate`, or a prefix ending in `/`); default all.
         tests: Vec<String>,
+        /// Milliseconds to wait after each ANALYZE that succeeded on A before the next
+        /// statement, so B (which loads new statistics once per stats lease) serves them:
+        /// about two of B's stats leases (`[performance] stats-lease`). 0 (default) does not
+        /// wait.
+        #[arg(long, value_name = "MS", default_value_t = 0)]
+        analyze_wait_ms: u64,
     },
 }
 
@@ -768,7 +774,12 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
         .check()
         .await
         .map_err(|e| format!("route trace of B: {e}"))?;
-    if let Workload::Integrationtest { dir, tests } = &cli.workload {
+    if let Workload::Integrationtest {
+        dir,
+        tests,
+        analyze_wait_ms,
+    } = &cli.workload
+    {
         let ep = integration::Endpoints {
             a: cli.a.clone(),
             b: cli.b.clone(),
@@ -783,6 +794,7 @@ async fn run(cli: Cli) -> Result<RunResult, String> {
             out_dir: cli.out_dir.clone(),
             report_rows: cli.report_rows,
             verbose: cli.verbose,
+            analyze_wait: Duration::from_millis(*analyze_wait_ms),
         };
         let no_mismatch = integration::run(&ep, &opts, &probe, &mut census, &mut ledger).await?;
         ledger.write_hits(&cli.out_dir.join(rulings::HITS_FILE))?;

@@ -759,6 +759,12 @@ pub fn reloads_privileges(sql: &str) -> bool {
     }
 }
 
+/// Whether a statement is `ANALYZE ..` (it writes statistics on A; B loads them on its next
+/// stats lease). `EXPLAIN ANALYZE` is not.
+pub fn is_analyze(sql: &str) -> bool {
+    words(sql).first().is_some_and(|w| w.text == "ANALYZE")
+}
+
 /// Whether a statement creates a session binding (`CREATE [SESSION] BINDING ..`; without a
 /// scope a binding is the session's). It runs on A only (a write), so B's session never has
 /// it.
@@ -1246,6 +1252,11 @@ mod tests {
         assert_eq!(txn_effect("start transaction read only"), TxnEffect::Begin);
         assert_eq!(txn_effect("commit"), TxnEffect::End);
         assert_eq!(txn_effect("rollback to s1"), TxnEffect::None);
+        assert!(is_analyze("analyze table t"));
+        assert!(is_analyze("ANALYZE TABLE t INDEX idx"));
+        assert!(is_analyze("/* c */ analyze table t"));
+        assert!(!is_analyze("explain analyze select 1"));
+        assert!(!is_analyze("select 'analyze'"));
         // TiDB's ANALYZE does not commit the open transaction.
         assert_eq!(txn_effect("analyze table t"), TxnEffect::None);
         assert_eq!(txn_effect("rollback to savepoint s1"), TxnEffect::None);

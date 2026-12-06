@@ -223,26 +223,35 @@ fn parse_shadow_schema_wait_timeout(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_nanos(ns as u64))
 }
 
-/// Parses a TiDB `lease` string (`cmd/tidb-server/main.go:463-472,712-719`):
-/// tries Go `time.ParseDuration(s)`, retries `format!("{s}s")` (so bare `"45"` -> `45s`),
-/// returns `Err` for unparsable or negative durations (`FATAL "invalid lease duration"`),
-/// and warns + falls back to [`tidb_domain::DEFAULT_SCHEMA_LEASE`] (`45s`, matching Go) when `== 0`.
-// go: parseLease L1
-fn parse_lease(s: &str) -> Result<Duration, String> {
+/// Parses a lease argument string (Go `parseDuration`, `cmd/tidb-server/main.go:462-472`):
+/// tries Go `time.ParseDuration(s)`, retries `format!("{s}s")` (so bare `"3"` -> `3s`), and
+/// returns `Err` for unparsable or negative durations (the caller logs Go's
+/// `FATAL "invalid lease duration"` and exits).
+// go: cmd/tidb-server/main.go parseDuration L1
+fn parse_duration(s: &str) -> Result<Duration, String> {
     let ns = tidb_base::gostd::time::parse_duration(s)
         .or_else(|_| tidb_base::gostd::time::parse_duration(&format!("{s}s")))?;
     if ns < 0 {
         return Err(format!("negative lease duration: {s}"));
     }
-    if ns == 0 {
-        let dur_str = tidb_base::gostd::time::duration_string(ns);
+    Ok(Duration::from_nanos(ns as u64))
+}
+
+/// Parses a TiDB `lease` string (`cmd/tidb-server/main.go:463-472,712-719`): [`parse_duration`]
+/// (so bare `"45"` -> `45s`; `Err` for unparsable or negative durations, `FATAL "invalid lease
+/// duration"`), and warns + falls back to [`tidb_domain::DEFAULT_SCHEMA_LEASE`] (`45s`, matching Go) when `== 0`.
+// go: parseLease L1
+fn parse_lease(s: &str) -> Result<Duration, String> {
+    let d = parse_duration(s)?;
+    if d.is_zero() {
+        let dur_str = tidb_base::gostd::time::duration_string(0);
         tidb_base::log_warn!(
             "schema lease is invalid, use default value",
             "lease" => dur_str.as_str(),
         );
         return Ok(tidb_domain::DEFAULT_SCHEMA_LEASE);
     }
-    Ok(Duration::from_nanos(ns as u64))
+    Ok(d)
 }
 
 /// Returns whether a TOML config document explicitly defines a top-level `lease` key (before the
@@ -480,6 +489,19 @@ fn main() {
             tidb_base::log_fatal!(
                 "invalid lease duration",
                 "lease" => tidb_cfg.lease.as_str(),
+            );
+            let _ = tidb_log::sync();
+            std::process::exit(1);
+        }
+    };
+    // Go `cmd/tidb-server/main.go:721-722`: `session.SetStatsLease(parseDuration(cfg.Performance.StatsLease))`;
+    // the ported domain's stats loop takes it through `SyncConfig::stats_lease`.
+    let stats_lease = match parse_duration(&tidb_cfg.performance.stats_lease) {
+        Ok(d) => d,
+        Err(_) => {
+            tidb_base::log_fatal!(
+                "invalid lease duration",
+                "lease" => tidb_cfg.performance.stats_lease.as_str(),
             );
             let _ = tidb_log::sync();
             std::process::exit(1);
@@ -935,6 +957,7 @@ fn main() {
             let mut cfg = SyncConfig::new(args.pd.clone(), info, dag.clone());
             cfg.limits.schema_lease = effective_lease;
             cfg.limits.max_staleness = effective_max_staleness;
+            cfg.stats_lease = stats_lease;
             cfg.stall_file = args.schema_sync_stall_file.clone();
             // The new stack's InfoSchema (the ported domain) only when the new stack is on.
             cfg.ported_domain = new_stack.uses_ported_domain();
@@ -1829,9 +1852,23 @@ mod tests {
     use tidb_sessionctx::variable::tidb_vars::ForcePriority;
 
     use super::{
-        Args, apply_startup_global_vars, parse_lease, system_hostname, toml_sets_top_level_lease,
-        validate_schema_lease_limits,
+        Args, apply_startup_global_vars, parse_duration, parse_lease, system_hostname,
+        toml_sets_top_level_lease, validate_schema_lease_limits,
     };
+
+    #[test]
+    fn parse_duration_follows_go() {
+        // Go `parseDuration` (cmd/tidb-server/main.go:462-472): bare seconds retry, zero kept
+        // (unlike the schema lease, Go does not replace a zero stats lease), negative or
+        // unparsable is an error (the caller logs FATAL "invalid lease duration").
+        assert_eq!(parse_duration("3s").unwrap(), Duration::from_secs(3));
+        assert_eq!(parse_duration("3").unwrap(), Duration::from_secs(3));
+        assert_eq!(parse_duration("100ms").unwrap(), Duration::from_millis(100));
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert!(parse_duration("-1s").is_err());
+        assert!(parse_duration("-1").is_err());
+        assert!(parse_duration("soon").is_err());
+    }
 
     #[test]
     fn cli_auto_tls_default_is_false_per_r41() {
