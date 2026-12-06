@@ -3136,7 +3136,7 @@ impl ExecutorBuilder {
         let parts = IndexLookUpJoinParts {
             base,
             outer_ctx: OuterCtx {
-                row_types: outer_types,
+                row_types: outer_types.into_iter().map(Arc::new).collect(),
                 key_cols: outer_key_cols,
                 hash_types: outer_hash_types,
                 hash_cols: outer_hash_cols,

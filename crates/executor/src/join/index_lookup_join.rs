@@ -34,7 +34,6 @@ use tidb_expression::expression::EvalState;
 use tidb_memory::tracker::{
     LabelForBuildSideResult, LabelForIndexJoinInnerWorker, Tracker, new_tracker,
 };
-use tidb_parser::types::FieldType;
 use tidb_planner::core::index_join_path::ColWithCmpFuncManager;
 use tidb_runtime::WaitGroup;
 use tidb_sessionctx::ranger::Range;
@@ -612,19 +611,11 @@ impl OuterWorker {
             next_chunk_cap = chunk::InitialCapacity as isize;
         }
         let mut remaining_rows = required_rows as isize - task.outer_result.len() as isize;
-        // Go's `outerCtx.rowTypes` is a `[]*types.FieldType`; the allocator takes shared types.
-        let row_types: Vec<Arc<FieldType>> = self
-            .outer_ctx
-            .row_types
-            .iter()
-            .cloned()
-            .map(Arc::new)
-            .collect();
         while remaining_rows > 0 {
             let fetch_required_rows = remaining_rows.min(max_chunk_size);
             let chk_cap = next_chunk_cap.min(fetch_required_rows);
             let mut chk = self.executor.base().alloc.new_chunk_with_capacity(
-                &row_types,
+                &self.outer_ctx.row_types,
                 chk_cap,
                 max_chunk_size,
             );

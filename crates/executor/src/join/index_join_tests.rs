@@ -460,7 +460,7 @@ impl Case {
     fn outer_ctx(&self, sctx: &MockSession) -> OuterCtx {
         let keys = usize::from(!self.no_join_keys);
         OuterCtx {
-            row_types: side_types(),
+            row_types: side_types().into_iter().map(Arc::new).collect(),
             key_cols: vec![0; keys],
             hash_types: vec![new_field_type(TypeLonglong); keys],
             hash_cols: vec![0; keys],
@@ -1353,7 +1353,7 @@ mod lookup_keys {
                 has_prefix_col,
             }),
             outer_ctx: Arc::new(OuterCtx {
-                row_types: outer.to_vec(),
+                row_types: outer.iter().cloned().map(Arc::new).collect(),
                 key_cols: (0..key_len).collect(),
                 hash_types: outer.to_vec(),
                 hash_cols: (0..n).collect(),

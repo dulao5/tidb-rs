@@ -55,7 +55,8 @@ pub type LookupKeys = (Vec<Datum>, Vec<Datum>);
 /// OuterCtx is the outer ctx used in index lookup join
 #[derive(Clone, Debug, Default)]
 pub struct OuterCtx {
-    pub row_types: Vec<FieldType>,
+    /// Go's `[]*types.FieldType`: shared, so each fetch hands the allocator the same types.
+    pub row_types: Vec<Arc<FieldType>>,
     pub key_cols: Vec<usize>,
     pub hash_types: Vec<FieldType>,
     pub hash_cols: Vec<usize>,
