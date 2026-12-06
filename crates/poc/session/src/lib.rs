@@ -2478,7 +2478,26 @@ pub(crate) fn warnings_result_set(warns: &[SQLWarn], errors: bool) -> ResultSet 
             Value::Bytes(message),
         ]);
     }
+    widen_varchar_columns(&mut rs, &[0, 2], 64);
     rs
+}
+
+/// Go `ShowExec.Next` (executor/show.go:141-152): after fetching all rows, every varchar column's
+/// flen grows to the byte length of its longest value; `ConvertColumnInfo` then reports
+/// `flen * Maxlen` of the column charset (utf8mb4: 4) as the wire column length.
+// go-part: ShowExec.Next (executor/show.go:141-152)
+fn widen_varchar_columns(rs: &mut ResultSet, varchar_cols: &[usize], schema_flen: usize) {
+    for &idx in varchar_cols {
+        let mut flen = schema_flen;
+        for row in &rs.rows {
+            if let Value::Bytes(b) = &row[idx]
+                && flen < b.len()
+            {
+                flen = b.len();
+            }
+        }
+        rs.columns[idx].column_length = u32::try_from(flen * 4).unwrap_or(u32::MAX);
+    }
 }
 
 /// The columns of `SHOW WARNINGS` / `SHOW ERRORS` (Go `buildShowWarningsSchema` +
