@@ -823,8 +823,10 @@ fn main() {
             .load_system_tz()
             .map_err(|e| std::io::Error::other(format!("read mysql.tidb system_tz: {e}")))?;
         // Go: then `collate.SetNewCollationEnabledForTest(loadCollationParameter(..))`,
-        // before the domain starts and any session is served.
-        let new_collation = tidb_table.new_collation_enabled();
+        // before the domain starts and any session is served; a missing row fails the start.
+        let new_collation = tidb_table.new_collation_enabled().map_err(|e| {
+            std::io::Error::other(format!("read mysql.tidb new_collation_enabled: {e}"))
+        })?;
         poc_session::TidbTable::apply_new_collation_enabled(new_collation);
         let pd_refs: Vec<&str> = args.pd.iter().map(String::as_str).collect();
         tidb_base::log_info!(

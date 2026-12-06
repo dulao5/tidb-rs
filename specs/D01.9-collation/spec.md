@@ -69,6 +69,7 @@ collate 的 `newCollationEnabled` 是 `AtomicI32`。`newCollatorMap` / `newColla
 - **比较的回绕**：`sign(int(an) - int(bn))` 按回绕计算。
 - **pinyin**：`utf8mb4_zh_pinyin_tidb_as_cs` 的所有方法都 panic（`implement me`）。
 - **charset 的 init**：不调用 `switchDefaultCollation`，所以 gbk 的默认排序规则是 `gbk_bin`。服务器启动时才按 `mysql.tidb` 的 `new_collation_enabled` 调用 `SetNewCollationEnabledForTest`（Go `BootstrapSession`，session.go:3698-3703；tidb-rs 在 `TidbTable::apply_new_collation_enabled`，由服务器 `main` 在读完 `system_tz` 之后调用），新排序规则开启的集群上 gbk 的默认排序规则随之变为 `gbk_chinese_ci`（`SET NAMES gbk`、`character_set_connection = gbk` 都用它）。
+- **`new_collation_enabled` 的读取**：照搬 Go `loadCollationParameter`（session.go:3362）：值只认 `True` / `False`，其他值（包括 NULL，读作空串）记 Go 的警告并当作 `False`；行不存在时返回 Go `getTableValue` 的 `errResultIsEmpty`（8117 "Result is empty"），`BootstrapSession`（session.go:3699-3702）把它返回，服务器启动失败。tidb-rs 在 `TidbTable::new_collation_enabled`，服务器 `main` 遇到错误同样退出。Go 引导的集群都有这一行（`doDMLWorks` 写入，`upgradeToVer40` 给旧集群补上），所以只影响损坏或手工改过的集群。
 
 ### 2.6 名字
 

@@ -3724,25 +3724,36 @@ impl TidbTable {
         })
     }
 
-    /// `new_collation_enabled` (set once at cluster bootstrap; Go: `loadCollationParameter`).
-    /// Only the exact values `True` and `False` are accepted; any other value logs Go's warning
-    /// and counts as `False`. Missing row: old framework (Go fails bootstrap instead; the
-    /// prototype keeps serving).
-    // go: loadCollationParameter L2 (reads the prototype's mysql.tidb snapshot; a missing row is false, not an error)
-    pub fn new_collation_enabled(&self) -> bool {
-        match self.value("new_collation_enabled") {
-            Some(Some(b)) if b == b"True" => true,
-            Some(Some(b)) if b == b"False" => false,
-            Some(Some(b)) => {
-                let value = String::from_utf8_lossy(b);
-                tidb_base::log_warn!(
-                    "Unexpected value of 'new_collation_enabled' in 'mysql.tidb', use 'False' instead",
-                    "value" => value.as_ref()
-                );
-                false
-            }
-            _ => false,
+    /// The value of row `name`, as Go's `session.getTableValue` (session.go:1264) reads it:
+    /// a missing row is `errResultIsEmpty` (8117 "Result is empty"); a NULL value is ""
+    /// (`Datum.ToString` of a NULL datum).
+    // glue: getTableValue(mysql.tidb, name) on the prototype's mysql.tidb snapshot
+    fn table_value(&self, name: &str) -> Result<String, SqlError> {
+        // Go's `errResultIsEmpty` (`dbterror.ClassExecutor.NewStd(errno.ErrResultIsEmpty)`).
+        let value = self
+            .value(name)
+            .ok_or_else(|| router::sql_error(&tidb_base::dbterror::exeerrors::ErrResultIsEmpty))?;
+        Ok(String::from_utf8_lossy(value.unwrap_or_default()).into_owned())
+    }
+
+    /// `new_collation_enabled` (set once at cluster bootstrap). Only the exact values `True`
+    /// and `False` are accepted; any other value (also NULL, read as "") logs Go's warning and
+    /// counts as `False`. A missing row is Go's `errResultIsEmpty`, which fails the server
+    /// start (`BootstrapSession`, session.go:3699-3702). Every cluster Go bootstraps has the
+    /// row (`doDMLWorks` writes it, `upgradeToVer40` adds it to older clusters).
+    // go: loadCollationParameter L2 (reads the prototype's mysql.tidb snapshot instead of a restricted SQL)
+    pub fn new_collation_enabled(&self) -> Result<bool, SqlError> {
+        let para = self.table_value("new_collation_enabled")?;
+        if para == "True" {
+            return Ok(true);
+        } else if para == "False" {
+            return Ok(false);
         }
+        tidb_base::log_warn!(
+            "Unexpected value of 'new_collation_enabled' in 'mysql.tidb', use 'False' instead",
+            "value" => para.as_str()
+        );
+        Ok(false)
     }
 
     /// Hands the cluster's collation framework flag to the collation package, as Go's
@@ -3772,14 +3783,7 @@ impl TidbTable {
     /// zone is "" or "System".
     // glue: BootstrapSession's getTableValue(mysql.tidb, system_tz) on the prototype's mysql.tidb read, then the server start
     pub fn load_system_tz(&self) -> Result<(), SqlError> {
-        let value = self
-            .value("system_tz")
-            // Go's `errResultIsEmpty`.
-            .ok_or_else(|| {
-                let e = tidb_base::mysql::new_err(tidb_base::errno::ErrResultIsEmpty, vec![]);
-                SqlError::new(e.code, String::from_utf8_lossy(&e.message).into_owned())
-            })?;
-        let tz = String::from_utf8_lossy(value.unwrap_or_default()).into_owned();
+        let tz = self.table_value("system_tz")?;
         tidb_base::timeutil::set_system_tz(&tz);
         tidb_server::server::set_system_time_zone_variable();
         Ok(())
@@ -3788,7 +3792,7 @@ impl TidbTable {
 
 /// Reads `new_collation_enabled` from `mysql.tidb` ([`TidbTable::new_collation_enabled`]).
 pub async fn detect_new_collation(kv: &KvClient, schema: &SchemaCache) -> Result<bool, SqlError> {
-    Ok(TidbTable::read(kv, schema).await?.new_collation_enabled())
+    TidbTable::read(kv, schema).await?.new_collation_enabled()
 }
 
 /// Whether a startup `mysql.tidb` read failure is transient (e.g. busy TiKV / per-try read
@@ -4277,6 +4281,7 @@ mod fence_tests {
                 ]],
             }
             .new_collation_enabled()
+            .unwrap()
         };
         assert!(flag(b"True"));
         assert!(!flag(b"False"));
@@ -4284,7 +4289,22 @@ mod fence_tests {
         assert!(!flag(b"TRUE"));
         assert!(!flag(b"true"));
         assert!(!flag(b"1"));
-        assert!(!TidbTable { rows: vec![] }.new_collation_enabled());
+        // A NULL value is "" (`Datum.ToString`): the warning, then false.
+        let null = TidbTable {
+            rows: vec![vec![Value::from("new_collation_enabled"), Value::Null]],
+        };
+        assert!(!null.new_collation_enabled().unwrap());
+    }
+
+    /// A missing `new_collation_enabled` row is Go's `errResultIsEmpty` (`getTableValue`),
+    /// which `BootstrapSession` returns, failing the server start.
+    #[test]
+    fn new_collation_flag_missing_row_is_result_is_empty() {
+        let err = TidbTable { rows: vec![] }
+            .new_collation_enabled()
+            .unwrap_err();
+        assert_eq!(err.code, tidb_base::errno::ErrResultIsEmpty);
+        assert_eq!(err.message, "Result is empty");
     }
 
     /// A cluster bootstrapped with the new collation framework (`new_collation_enabled` =
@@ -4301,7 +4321,7 @@ mod fence_tests {
                 Value::Bytes(b"True".to_vec()),
             ]],
         };
-        TidbTable::apply_new_collation_enabled(table.new_collation_enabled());
+        TidbTable::apply_new_collation_enabled(table.new_collation_enabled().unwrap());
         assert!(tidb_types::collate::new_collation_enabled());
         assert_eq!(
             tidb_parser::gocharset::get_default_collation("gbk").unwrap(),
