@@ -22,6 +22,7 @@ serde_json = { workspace = true }
 tidb-base = { workspace = true }
 # Unified logging, startup banner, version injection, and panic hook (D00.3).
 tidb-log = { workspace = true }
+tidb-parser = { workspace = true }
 # Startup override of `version` sysvar via OVERLAY without modifying generated sysvar_data.rs.
 tidb-executor = { workspace = true }
 tidb-planner = { workspace = true }
