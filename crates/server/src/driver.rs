@@ -731,6 +731,22 @@ pub trait QueryCtx: Send {
     // glue: QueryCtx prepare_for_stmt_fetch
     fn prepare_for_stmt_fetch(&mut self) {}
 
+    /// `cc.ctx.GetSessionVars().SetAlloc(alloc)`: lends the connection's chunk allocator to
+    /// the session for the command. A context without session variables has nothing to set.
+    // glue: QueryCtx access to SessionVars.SetAlloc
+    fn set_alloc(&mut self, _alloc: Option<Arc<dyn tidb_chunk::alloc::Allocator>>) {}
+
+    /// `cc.ctx.GetSessionVars().ClearAlloc(alloc, hasErr)`: takes the chunk allocator back from
+    /// the session (with `hasErr`, `alloc` gets a new allocator). A context without session
+    /// variables has nothing to clear.
+    // glue: QueryCtx access to SessionVars.ClearAlloc
+    fn clear_alloc(
+        &mut self,
+        _alloc: Option<&mut Arc<dyn tidb_chunk::alloc::Allocator>>,
+        _has_err: bool,
+    ) {
+    }
+
     /// Borrows the underlying layered `tidb_session::Session`, when backed by one.
     // glue: zero-lock Session borrow for TiDBResultSet
     fn as_tidb_session(&self) -> Option<&Session> {

@@ -164,7 +164,7 @@ pub fn finish_outer_task(
         }
         task.outer_match = Some(outer_match_all);
     }
-    let blob = [new_field_type(tidb_base::mysql::TypeBlob)];
+    let blob = [Arc::new(new_field_type(tidb_base::mysql::TypeBlob))];
     task.encoded_lookup_keys = (0..num_chks)
         .map(|i| {
             let n = task.outer_result.get_chunk(i).num_rows() as isize;

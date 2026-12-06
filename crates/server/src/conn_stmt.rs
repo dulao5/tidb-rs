@@ -181,8 +181,13 @@ impl ClientConn {
                 )));
             }
 
-            if use_cursor && let Some(ctx) = self.ctx.as_deref_mut() {
-                ctx.set_status_flag(mysql::ServerStatusCursorExists, true);
+            if use_cursor {
+                if let Some(ctx) = self.ctx.as_deref_mut() {
+                    ctx.set_status_flag(mysql::ServerStatusCursorExists, true);
+                }
+            } else if let Some(ctx) = self.ctx.as_deref_mut() {
+                // not using streaming ,can reuse chunk
+                ctx.set_alloc(Some(Arc::clone(&self.chunk_alloc)));
             }
             // skip iteration-count, always 1
             pos += 4;
@@ -648,6 +653,7 @@ impl ClientConn {
     pub async fn handle_stmt_fetch(&mut self, data: &[u8]) -> Result<(), Error> {
         if let Some(ctx) = self.ctx.as_deref_mut() {
             ctx.prepare_for_stmt_fetch();
+            ctx.clear_alloc(None, false);
             ctx.set_status_flag(mysql::ServerStatusCursorExists, true);
         }
 

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_chunk::alloc::Allocator;
 use tidb_chunk::chunk::{self, Chunk};
 use tidb_execdetails::execdetails::{RuntimeStats, TpHashJoinRuntimeStats, format_duration};
 use tidb_memory::tracker::Tracker;
@@ -59,6 +60,8 @@ pub struct HashJoinCtxBase {
     /// `SessCtx.GetSessionVars().InitChunkSize` / `MaxChunkSize` (N2).
     pub init_chunk_size: usize,
     pub max_chunk_size: usize,
+    /// ChunkAllocPool: the executor's `AllocPool` (`executorBuilder.buildHashJoin`).
+    pub chunk_alloc_pool: Arc<dyn Allocator>,
 }
 
 /// probeChkResource stores the result of the join probe side fetch worker,
@@ -462,7 +465,7 @@ impl BuildWorkerBase {
             }
 
             let chk_cap = next_chunk_cap.min(max_chunk_size);
-            let mut chk = chunk::new(
+            let mut chk = hash_join_ctx.chunk_alloc_pool.alloc(
                 self.build_side_exec.ret_field_types(),
                 chk_cap,
                 max_chunk_size,

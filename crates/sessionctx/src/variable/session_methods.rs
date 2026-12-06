@@ -868,19 +868,15 @@ impl SessionVars {
 impl SessionVars {
     /// GetChunkAllocator returns a valid chunk allocator.
     ///
-    /// Go returns the session's allocator (an interface value shared with the caller). Rust
-    /// lends it for the call: `f` runs with the session's allocator, or with a new
-    /// `emptyAllocator` when there is none, as Go returns `chunk.NewEmptyAllocator()`.
-    /// Executors that allocate through `GetChunkAllocator().Alloc` in Go must allocate
-    /// through this in Rust too, or `@@last_sql_use_alloc` differs from Go (spec §3.8).
-    // go: SessionVars.GetChunkAllocator L2 (lends the allocator to a closure)
-    pub fn get_chunk_allocator<R>(
-        &mut self,
-        f: impl FnOnce(&mut dyn tidb_chunk::alloc::Allocator) -> R,
-    ) -> R {
-        match self.chunk_pool_mut() {
-            Some(pool) => f(pool),
-            None => f(tidb_chunk::alloc::new_empty_allocator().as_mut()),
+    /// Go returns the session's allocator, an interface value the caller keeps (an executor
+    /// keeps it as its `AllocPool`); here it is a shared `Arc`. Executors that allocate
+    /// through `GetChunkAllocator().Alloc` in Go must allocate through this in Rust too, or
+    /// `@@last_sql_use_alloc` differs from Go (spec §3.8).
+    // go: SessionVars.GetChunkAllocator L1
+    pub fn get_chunk_allocator(&self) -> Arc<dyn tidb_chunk::alloc::Allocator> {
+        match self.chunk_pool() {
+            None => tidb_chunk::alloc::new_empty_allocator(),
+            Some(pool) => Arc::clone(pool),
         }
     }
 
@@ -900,7 +896,7 @@ impl SessionVars {
     ///
     /// `alloc` is Go's interface value: `None` is a nil allocator.
     // go: SessionVars.SetAlloc L1
-    pub fn set_alloc(&mut self, alloc: Option<Box<dyn tidb_chunk::alloc::Allocator>>) {
+    pub fn set_alloc(&mut self, alloc: Option<Arc<dyn tidb_chunk::alloc::Allocator>>) {
         if !self.enable_reuse_chunk {
             self.set_chunk_pool(None);
             return;
@@ -936,7 +932,7 @@ impl SessionVars {
     // go: SessionVars.ClearAlloc L1
     pub fn clear_alloc(
         &mut self,
-        alloc: Option<&mut Box<dyn tidb_chunk::alloc::Allocator>>,
+        alloc: Option<&mut Arc<dyn tidb_chunk::alloc::Allocator>>,
         has_err: bool,
     ) {
         if !has_err {

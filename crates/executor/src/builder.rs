@@ -26,7 +26,7 @@ use tidb_base::blocked::blocked;
 use tidb_base::config;
 use tidb_base::gostd::conv::f64_to_i64;
 use tidb_base::kv::{TiFlash, TiKV};
-use tidb_chunk::chunk::{self, Chunk};
+use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_util::new_column_swap_helper;
 use tidb_expression::aggregation::{AggFuncDesc, AggFunctionMode, is_all_first_row};
 use tidb_expression::eval::RpnState;
@@ -986,7 +986,12 @@ pub fn build_stream_agg_from_child_exec_with_env(
     } else {
         // Only do this for final agg, see issue `#35295`, `#30923`
         if is_final_agg(agg_funcs) {
-            e.default_val = Some(chunk::new(exec::ret_types(&e), 1, 1));
+            let default_val = e
+                .base
+                .base
+                .alloc
+                .new_chunk_with_capacity(exec::ret_types(&e), 1, 1);
+            e.default_val = Some(default_val);
         }
     }
     for (i, agg_desc) in agg_funcs.iter().enumerate() {
@@ -1035,7 +1040,12 @@ pub fn build_hash_agg_from_child_exec_with_env(
     if !group_by_items.is_empty() || is_all_first_row(agg_funcs) {
         e.default_val = None;
     } else if is_final_agg(agg_funcs) {
-        e.default_val = Some(chunk::new(exec::ret_types(&e), 1, 1));
+        let default_val = e
+            .base
+            .base
+            .alloc
+            .new_chunk_with_capacity(exec::ret_types(&e), 1, 1);
+        e.default_val = Some(default_val);
     }
 
     for agg_desc in agg_funcs {
@@ -2662,8 +2672,8 @@ impl ExecutorBuilder {
     /// `join.IsHashJoinV2Supported()` and `v.CanUseHashJoinV2()`; neither is ported (hash
     /// join v2 is `VS-HashJoinV2`), so that branch stops at `blocked` before the children are
     /// built instead of picking v1 for a join Go would run with v2. The session values the
-    /// executor reads are taken here (N2); Go's `ChunkAllocPool` is not carried (the shell
-    /// allocates its chunks) and the executor counter (`ExecutorCountHashJoinExec`) is not
+    /// executor reads are taken here (N2); Go's `ChunkAllocPool = e.AllocPool` is taken when
+    /// the executor makes its `hashJoinCtxBase` (`HashJoinV1Exec::ctx_base`) and the executor counter (`ExecutorCountHashJoinExec`) is not
     /// ported (D14.1 metrics). Go's `defaultValues == nil` is an empty `DefaultValues` (the
     /// planner never sets an empty non-nil slice), as for the merge join.
     // go: executorBuilder.buildHashJoin L2 (the hash join v2 branch is a blocked stub; session values taken here [M-CTX]; NewJoiner returns an error where Go panics; executor counter not ported)

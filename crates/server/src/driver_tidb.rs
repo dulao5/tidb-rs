@@ -2005,6 +2005,20 @@ impl QueryCtx for TiDBContext {
         vars.sys_warning_count = 0;
     }
 
+    // glue: QueryCtx.set_alloc
+    fn set_alloc(&mut self, alloc: Option<Arc<dyn tidb_chunk::alloc::Allocator>>) {
+        self.session.vars_mut().set_alloc(alloc);
+    }
+
+    // glue: QueryCtx.clear_alloc
+    fn clear_alloc(
+        &mut self,
+        alloc: Option<&mut Arc<dyn tidb_chunk::alloc::Allocator>>,
+        has_err: bool,
+    ) {
+        self.session.vars_mut().clear_alloc(alloc, has_err);
+    }
+
     // glue: QueryCtx.sql_cpu_usages
     fn sql_cpu_usages(&self) -> Option<Arc<tidb_execdetails::ppcpuusage::SQLCPUUsages>> {
         Some(Arc::clone(&self.session.vars().sql_cpu_usages))

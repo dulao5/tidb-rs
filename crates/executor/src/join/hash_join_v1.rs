@@ -191,6 +191,8 @@ impl HashJoinV1Exec {
             disk_tracker: Arc::clone(self.disk_tracker.as_ref().expect("Open made the tracker")),
             init_chunk_size: self.ctx_v1.sess_ctx.init_chunk_size,
             max_chunk_size: self.ctx_v1.sess_ctx.max_chunk_size,
+            // Go: executorBuilder.buildHashJoin sets e.HashJoinCtxV1.ChunkAllocPool = e.AllocPool.
+            chunk_alloc_pool: Arc::clone(self.base.base.alloc.alloc_pool()),
         }
     }
 

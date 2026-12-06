@@ -151,6 +151,9 @@ pub struct ClientConn {
     input_decoder_charset: String,
     pub(crate) write_buf: Vec<u8>,
     pub(crate) stmt_args: Vec<BinaryParam>,
+    /// chunkAlloc: the connection's chunk allocator, lent to the session per command
+    /// (`SetAlloc` / `ClearAlloc`).
+    pub(crate) chunk_alloc: Arc<dyn tidb_chunk::alloc::Allocator>,
     cached_alive_probe: Option<Arc<AliveFn>>,
     reusable_dispatch_cancel: Option<CancellationToken>,
     fallback_finish_cancel: Option<Arc<ChildToken>>,
@@ -437,6 +440,7 @@ impl ClientConn {
             input_decoder_charset: String::new(),
             write_buf: Vec::new(),
             stmt_args: Vec::new(),
+            chunk_alloc: tidb_chunk::alloc::new_allocator(),
             cached_alive_probe: None,
             reusable_dispatch_cancel: None,
             fallback_finish_cancel: None,
@@ -1822,6 +1826,10 @@ impl ClientConn {
                 let start_time = Instant::now();
                 let cmd = read_buf[0];
                 let dispatch_res = self.dispatch(&read_buf).await;
+                if let Some(ctx) = self.ctx.as_deref_mut() {
+                    ctx.clear_alloc(Some(&mut self.chunk_alloc), dispatch_res.is_err());
+                }
+                self.chunk_alloc.reset();
                 if let Err(err) = dispatch_res {
                     // TODO(audit-plugin #448): Go calls cc.audit(context.Background(), plugin.Error) at pkg/server/conn.go:1189
                     if is_eof_error(&err) {
@@ -2661,6 +2669,7 @@ impl ClientConn {
                 .ctx
                 .as_deref_mut()
                 .ok_or_else(|| errors::new("clientConn has no QueryCtx"))?;
+            ctx.set_alloc(Some(Arc::clone(&self.chunk_alloc)));
             ctx.parse_bytes(sql)?
         };
 

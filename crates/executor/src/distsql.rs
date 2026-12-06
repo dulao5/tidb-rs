@@ -2520,15 +2520,16 @@ impl IndexWorker {
         Ok(())
     }
 
-    // go: indexWorker.prepareHandleFetch L2 (direct chunk alloc per M-POOL; updates shared index_scan_basic_stats)
+    // go: indexWorker.prepareHandleFetch L2 (updates shared index_scan_basic_stats)
     fn prepare_handle_fetch(
         &self,
         index_types: &[Arc<FieldType>],
     ) -> Result<(Option<Chunk>, Vec<usize>), Error> {
         let chk = if !self.shared.index_look_up_push_down {
-            Some(chunk::new_chunk_with_capacity(
+            Some(self.shared.base.alloc.new_chunk_with_capacity(
                 index_types,
-                self.max_chunk_size,
+                self.max_chunk_size as isize,
+                self.max_chunk_size as isize,
             ))
         } else {
             None
@@ -3109,10 +3110,6 @@ impl TableWorker {
         alloc.flush();
         self.mem_tracker.checkpoint()?;
 
-        let ret_types = exec::ret_types(table_reader).to_vec();
-        let init_cap = table_reader.base.alloc.init_cap().max(0) as usize;
-        let max_chunk_size = table_reader.base.alloc.max_chunk_size().max(0) as usize;
-
         let mut rows: Vec<RowHandle> = Vec::with_capacity(handle_cnt);
         let mut cancelled = false;
         loop {
@@ -3120,12 +3117,11 @@ impl TableWorker {
                 cancelled = true;
                 break;
             }
-            let mut chk = chunk::new_in(
-                &ret_types,
-                init_cap,
-                max_chunk_size,
-                ColAlloc::Tracked(alloc.clone()),
-            );
+            // Go: chk := exec.TryNewCacheChunk(tableReader).
+            let mut chk = table_reader
+                .base
+                .alloc
+                .new_chunk_in(ColAlloc::Tracked(alloc.clone()));
             let mut fin = self.finished_rx.clone();
             let next_res = tokio::select! {
                 biased;
