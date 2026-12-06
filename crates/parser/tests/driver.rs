@@ -162,3 +162,45 @@ fn counts_the_parameter_markers_it_builds() {
     assert_eq!(p.parse("SELECT ?, ?", &opts).unwrap().param_markers, 2);
     assert_eq!(p.parse("SELECT ?", &opts).unwrap().param_markers, 1);
 }
+
+/// Go `startWithSlash`'s `'+'` case (`pkg/parser/lexer.go:575-593`): a `/*+` comment not
+/// right after SELECT / INSERT / REPLACE / UPDATE / DELETE / CREATE / PARTITION is a plain
+/// comment with warning 8066; after `FOR UPDATE` it is a comment with a `near '/*+'` syntax
+/// warning, except in `CREATE BINDING FOR UPDATE`.
+#[test]
+fn misplaced_optimizer_hint_warns() {
+    let o = ParseOptions::default();
+    let warns = |sql: &str| -> Vec<Diagnostic> { parse(sql, &o).expect(sql).warnings };
+    let wrong_pos = Diagnostic {
+        msg: "Optimizer hint can only be followed by certain keywords like SELECT, INSERT, etc."
+            .into(),
+        pos: 14,
+        code: 8066,
+    };
+    assert_eq!(warns("select 1 from /*+ test1() */ t"), vec![wrong_pos]);
+    assert_eq!(
+        warns("select count(*) /*+ stream_agg() */ from t")
+            .iter()
+            .map(|d| (d.code, d.pos))
+            .collect::<Vec<_>>(),
+        vec![(8066, 16)]
+    );
+    // A second hint comment right after the first one: the last token is the hint.
+    assert_eq!(
+        warns("select /*+ a() */ /*+ b() */ 1")
+            .iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>(),
+        vec![8066]
+    );
+    assert!(warns("select /*+ use_index(t) */ * from t").is_empty());
+    assert!(warns("select /* not a hint */ 1").is_empty());
+    assert_eq!(
+        warns("select * from t for update\n/*+ x() */"),
+        vec![Diagnostic {
+            msg: "near '/*+' at line 2".into(),
+            pos: 27,
+            code: 0,
+        }]
+    );
+}
