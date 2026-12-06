@@ -125,46 +125,6 @@
     "reason": "SET default_storage_engine = @@GLOBAL.default_storage_engine (a value expression) rejected by the prototype's SET",
     "issue": "#810"
   },
-  "expression/builtin:1588": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
-  },
-  "expression/builtin:1594": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
-  },
-  "expression/builtin:1600": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
-  },
-  "expression/builtin:1606": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
-  },
-  "expression/builtin:1612": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
-  },
-  "expression/builtin:1624": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
-  },
-  "expression/builtin:1630": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
-  },
-  "expression/builtin:1636": {
-    "class": "bug",
-    "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
-    "issue": "#278"
-  },
   "expression/builtin:491": {
     "class": "bug",
     "reason": "column length metadata of the literal",
@@ -174,16 +134,6 @@
     "class": "bug",
     "reason": "column length metadata of the literal",
     "issue": "#191"
-  },
-  "expression/builtin:610": {
-    "class": "bug",
-    "reason": "same message, error code 1064 instead of 1115",
-    "issue": "#188"
-  },
-  "expression/builtin:910": {
-    "class": "bug",
-    "reason": "same message, error code 1064 instead of 1115",
-    "issue": "#188"
   },
   "expression/builtin:963": {
     "class": "bug",
