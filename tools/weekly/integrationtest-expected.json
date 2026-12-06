@@ -54,12 +54,6 @@
     "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
     "issue": "#809"
   },
-  "executor/charset:10": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "collation_connection gbk_bin instead of Go's gbk_chinese_ci (default collation of gbk)",
-    "issue": "#805"
-  },
   "executor/executor:2358": {
     "class": "nondeterministic",
     "category": "harness",
