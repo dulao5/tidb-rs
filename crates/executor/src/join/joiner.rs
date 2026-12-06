@@ -206,8 +206,8 @@ pub fn new_joiner(
         rpn: RpnState::default(),
     };
     if let Some(children_used) = children_used {
-        base.l_used = Some(Arc::from(children_used[0].as_slice()));
-        base.r_used = Some(Arc::from(children_used[1].as_slice()));
+        base.l_used = Some(Box::from(children_used[0].as_slice()));
+        base.r_used = Some(Box::from(children_used[1].as_slice()));
         let l_used: Vec<i64> = children_used[0].iter().map(|&i| i as i64).collect();
         let r_used: Vec<i64> = children_used[1].iter().map(|&i| i as i64).collect();
         tidb_base::log_debug!("InlineProjection",
@@ -290,9 +290,9 @@ pub struct BaseJoiner {
     /// 1. every columns are used if lUsed/rUsed is nil.
     /// 2. no columns are used if lUsed/rUsed is not nil but the size of lUsed/rUsed is 0.
     ///
-    /// Immutable after `NewJoiner`: shared by clones (`Arc`).
-    l_used: Option<Arc<[usize]>>,
-    r_used: Option<Arc<[usize]>>,
+    /// Immutable after `NewJoiner`; each clone has its own copy (Go `Clone` copies them).
+    l_used: Option<Box<[usize]>>,
+    r_used: Option<Box<[usize]>>,
 
     /// The evaluation state of the conditions (N4 §3.4).
     eval_state: EvalState,
@@ -354,14 +354,9 @@ impl BaseJoiner {
     /// indicates whether the outer row matches any inner rows.
     ///
     /// The input is the joiner's own `chk` (Go passes it in).
-    // go: baseJoiner.filter L2 (the input is the joiner's chk)
-    fn filter(
-        &mut self,
-        output: &mut Chunk,
-        outer_col_len: usize,
-        l_used: Option<&[usize]>,
-        r_used: Option<&[usize]>,
-    ) -> Result<bool, Error> {
+    // go: baseJoiner.filter L2 (the input is the joiner's chk; lUsed / rUsed are the joiner's own, which every caller passes: borrowed, not copied per row)
+    fn filter(&mut self, output: &mut Chunk, outer_col_len: usize) -> Result<bool, Error> {
+        let (l_used, r_used) = (self.l_used.as_deref(), self.r_used.as_deref());
         let input = self.chk.as_mut().expect("NewJoiner made the chunk");
         self.selected = vectorized_filter(
             &*self.ctx.eval_ctx,
@@ -424,15 +419,14 @@ impl BaseJoiner {
     /// each outer row (matched/unmatched/hasNull).
     ///
     /// The input is the joiner's own `chk` (Go passes it in).
-    // go: baseJoiner.filterAndCheckOuterRowStatus L2 (the input is the joiner's chk)
+    // go: baseJoiner.filterAndCheckOuterRowStatus L2 (the input is the joiner's chk; lUsed / rUsed are the joiner's own, which every caller passes: borrowed, not copied per row)
     fn filter_and_check_outer_row_status(
         &mut self,
         output: &mut Chunk,
         inner_cols_len: usize,
         mut outer_row_status: Vec<OuterRowStatusFlag>,
-        l_used: Option<&[usize]>,
-        r_used: Option<&[usize]>,
     ) -> Result<Vec<OuterRowStatusFlag>, Error> {
+        let (l_used, r_used) = (self.l_used.as_deref(), self.r_used.as_deref());
         let input = self.chk.as_mut().expect("NewJoiner made the chunk");
         let (selected, is_null) = vectorized_filter_consider_null(
             &*self.ctx.eval_ctx,
@@ -509,37 +503,31 @@ impl BaseJoiner {
             base.default_inner = Some(default_inner.clone_row());
         }
         if let Some(l_used) = &self.l_used {
-            base.l_used = Some(Arc::clone(l_used));
+            base.l_used = Some(l_used.clone());
         }
         if let Some(r_used) = &self.r_used {
-            base.r_used = Some(Arc::clone(r_used));
+            base.r_used = Some(r_used.clone());
         }
         base
     }
 
     /// The rows of the matched (inner) side for an outer row: `chk` or, with conditions, the
-    /// joiner's `chk` reset (the common head of the outer and inner joiners' `TryToMatch*`).
-    // glue: `chkForJoin := chk; if len(j.conditions) > 0 { j.chk.Reset(); chkForJoin = j.chk ... }`
-    fn chk_for_join<'c>(&'c mut self, chk: &'c mut Chunk) -> &'c mut Chunk {
+    /// joiner's `chk` reset, with the `lUsed, rUsed` of the appended rows (`nil` with
+    /// conditions), borrowed from the joiner (the common head of the outer and inner joiners'
+    /// `TryToMatch*`).
+    // glue: `chkForJoin := chk; lUsed, rUsed := j.lUsed, j.rUsed; if len(j.conditions) > 0 { j.chk.Reset(); chkForJoin = j.chk; lUsed, rUsed = nil, nil ... }`
+    #[allow(clippy::type_complexity)]
+    fn chk_for_join<'c>(
+        &'c mut self,
+        chk: &'c mut Chunk,
+    ) -> (&'c mut Chunk, Option<&'c [usize]>, Option<&'c [usize]>) {
         if self.conditions.is_empty() {
-            chk
+            (chk, self.l_used.as_deref(), self.r_used.as_deref())
         } else {
             let own = self.chk.as_mut().expect("NewJoiner made the chunk");
             own.reset();
-            own
+            (own, None, None)
         }
-    }
-
-    /// `lUsed, rUsed` for the rows appended to `chkForJoin` (`nil` with conditions) and for
-    /// the filter (`nil` without).
-    // glue: the lUsed / rUsed choice of the outer and inner joiners' TryToMatch*
-    #[allow(clippy::type_complexity)]
-    fn used_cols(&self) -> (Option<Arc<[usize]>>, Option<Arc<[usize]>>, bool) {
-        (
-            self.l_used.clone(),
-            self.r_used.clone(),
-            !self.conditions.is_empty(),
-        )
     }
 }
 
@@ -774,15 +762,10 @@ impl Joiner for LeftOuterJoiner {
         if inners.is_empty() {
             return Ok((false, false));
         }
-        let (l_used, r_used, has_cond) = self.base.used_cols();
-        let (l_used_join, r_used_join) = if has_cond {
-            (None, None)
-        } else {
-            (l_used.as_deref(), r_used.as_deref())
-        };
+        let has_cond = !self.base.conditions.is_empty();
         let mut num_to_append = num_to_append(chk);
         {
-            let chk_for_join = self.base.chk_for_join(chk);
+            let (chk_for_join, l_used_join, r_used_join) = self.base.chk_for_join(chk);
             while inners.current() != inners.end() && num_to_append > 0 {
                 BaseJoiner::make_join_row_to_chunk(
                     chk_for_join,
@@ -803,9 +786,7 @@ impl Joiner for LeftOuterJoiner {
         }
 
         // reach here, chkForJoin is j.chk
-        let matched = self
-            .base
-            .filter(chk, outer.len(), l_used.as_deref(), r_used.as_deref())?;
+        let matched = self.base.filter(chk, outer.len())?;
         Ok((matched, false))
     }
 
@@ -817,16 +798,11 @@ impl Joiner for LeftOuterJoiner {
         chk: &mut Chunk,
         mut outer_row_status: Vec<OuterRowStatusFlag>,
     ) -> Result<Vec<OuterRowStatusFlag>, Error> {
-        let (l_used, r_used, has_cond) = self.base.used_cols();
-        let (l_used_join, r_used_join) = if has_cond {
-            (None, None)
-        } else {
-            (l_used.as_deref(), r_used.as_deref())
-        };
+        let has_cond = !self.base.conditions.is_empty();
         let num_to_append = num_to_append(chk);
         let mut cursor = 0isize;
         {
-            let chk_for_join = self.base.chk_for_join(chk);
+            let (chk_for_join, l_used_join, r_used_join) = self.base.chk_for_join(chk);
             let mut outer = outers.current();
             while outer != outers.end() && cursor < num_to_append {
                 BaseJoiner::make_join_row_to_chunk(
@@ -851,13 +827,8 @@ impl Joiner for LeftOuterJoiner {
             return Ok(outer_row_status);
         }
         // reach here, chkForJoin is j.chk
-        self.base.filter_and_check_outer_row_status(
-            chk,
-            inner.len(),
-            outer_row_status,
-            l_used.as_deref(),
-            r_used.as_deref(),
-        )
+        self.base
+            .filter_and_check_outer_row_status(chk, inner.len(), outer_row_status)
     }
 
     /// onMissMatch implements joiner interface.
@@ -910,15 +881,10 @@ impl Joiner for RightOuterJoiner {
         if inners.is_empty() {
             return Ok((false, false));
         }
-        let (l_used, r_used, has_cond) = self.base.used_cols();
-        let (l_used_join, r_used_join) = if has_cond {
-            (None, None)
-        } else {
-            (l_used.as_deref(), r_used.as_deref())
-        };
+        let has_cond = !self.base.conditions.is_empty();
         let mut num_to_append = num_to_append(chk);
         {
-            let chk_for_join = self.base.chk_for_join(chk);
+            let (chk_for_join, l_used_join, r_used_join) = self.base.chk_for_join(chk);
             while inners.current() != inners.end() && num_to_append > 0 {
                 BaseJoiner::make_join_row_to_chunk(
                     chk_for_join,
@@ -939,9 +905,7 @@ impl Joiner for RightOuterJoiner {
         }
 
         // reach here, chkForJoin is j.chk
-        let matched = self
-            .base
-            .filter(chk, outer.len(), l_used.as_deref(), r_used.as_deref())?;
+        let matched = self.base.filter(chk, outer.len())?;
         Ok((matched, false))
     }
 
@@ -954,16 +918,11 @@ impl Joiner for RightOuterJoiner {
         chk: &mut Chunk,
         mut outer_row_status: Vec<OuterRowStatusFlag>,
     ) -> Result<Vec<OuterRowStatusFlag>, Error> {
-        let (l_used, r_used, has_cond) = self.base.used_cols();
-        let (l_used_join, r_used_join) = if has_cond {
-            (None, None)
-        } else {
-            (l_used.as_deref(), r_used.as_deref())
-        };
+        let has_cond = !self.base.conditions.is_empty();
         let num_to_append = num_to_append(chk);
         let mut cursor = 0isize;
         {
-            let chk_for_join = self.base.chk_for_join(chk);
+            let (chk_for_join, l_used_join, r_used_join) = self.base.chk_for_join(chk);
             let mut outer = outers.current();
             while outer != outers.end() && cursor < num_to_append {
                 BaseJoiner::make_join_row_to_chunk(
@@ -986,13 +945,8 @@ impl Joiner for RightOuterJoiner {
             return Ok(outer_row_status);
         }
         // reach here, chkForJoin is j.chk
-        self.base.filter_and_check_outer_row_status(
-            chk,
-            inner.len(),
-            outer_row_status,
-            l_used.as_deref(),
-            r_used.as_deref(),
-        )
+        self.base
+            .filter_and_check_outer_row_status(chk, inner.len(), outer_row_status)
     }
 
     /// onMissMatch implements joiner interface.
@@ -1042,16 +996,11 @@ impl Joiner for InnerJoiner {
         if inners.is_empty() {
             return Ok((false, false));
         }
-        let (l_used, r_used, has_cond) = self.base.used_cols();
-        let (l_used_join, r_used_join) = if has_cond {
-            (None, None)
-        } else {
-            (l_used.as_deref(), r_used.as_deref())
-        };
+        let has_cond = !self.base.conditions.is_empty();
         let outer_is_right = self.base.outer_is_right;
         let mut num_to_append = num_to_append(chk);
         {
-            let chk_for_join = self.base.chk_for_join(chk);
+            let (chk_for_join, l_used_join, r_used_join) = self.base.chk_for_join(chk);
             let mut inner = inners.current();
             while inner != inners.end() && num_to_append > 0 {
                 if outer_is_right {
@@ -1083,9 +1032,7 @@ impl Joiner for InnerJoiner {
         }
 
         // reach here, chkForJoin is j.chk
-        let matched = self
-            .base
-            .filter(chk, outer.len(), l_used.as_deref(), r_used.as_deref())?;
+        let matched = self.base.filter(chk, outer.len())?;
         Ok((matched, false))
     }
 
@@ -1097,17 +1044,12 @@ impl Joiner for InnerJoiner {
         chk: &mut Chunk,
         mut outer_row_status: Vec<OuterRowStatusFlag>,
     ) -> Result<Vec<OuterRowStatusFlag>, Error> {
-        let (l_used, r_used, has_cond) = self.base.used_cols();
-        let (l_used_join, r_used_join) = if has_cond {
-            (None, None)
-        } else {
-            (l_used.as_deref(), r_used.as_deref())
-        };
+        let has_cond = !self.base.conditions.is_empty();
         let outer_is_right = self.base.outer_is_right;
         let num_to_append = num_to_append(chk);
         let mut cursor = 0isize;
         {
-            let chk_for_join = self.base.chk_for_join(chk);
+            let (chk_for_join, l_used_join, r_used_join) = self.base.chk_for_join(chk);
             let mut outer = outers.current();
             while outer != outers.end() && cursor < num_to_append {
                 if outer_is_right {
@@ -1142,13 +1084,8 @@ impl Joiner for InnerJoiner {
             return Ok(outer_row_status);
         }
         // reach here, chkForJoin is j.chk
-        self.base.filter_and_check_outer_row_status(
-            chk,
-            inner.len(),
-            outer_row_status,
-            l_used.as_deref(),
-            r_used.as_deref(),
-        )
+        self.base
+            .filter_and_check_outer_row_status(chk, inner.len(), outer_row_status)
     }
 
     // go: innerJoiner.OnMissMatch L1
