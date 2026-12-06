@@ -3725,9 +3725,24 @@ impl TidbTable {
     }
 
     /// `new_collation_enabled` (set once at cluster bootstrap; Go: `loadCollationParameter`).
-    /// Missing row: old framework.
+    /// Only the exact values `True` and `False` are accepted; any other value logs Go's warning
+    /// and counts as `False`. Missing row: old framework (Go fails bootstrap instead; the
+    /// prototype keeps serving).
+    // go: loadCollationParameter L2 (reads the prototype's mysql.tidb snapshot; a missing row is false, not an error)
     pub fn new_collation_enabled(&self) -> bool {
-        matches!(self.value("new_collation_enabled"), Some(Some(b)) if b.eq_ignore_ascii_case(b"true"))
+        match self.value("new_collation_enabled") {
+            Some(Some(b)) if b == b"True" => true,
+            Some(Some(b)) if b == b"False" => false,
+            Some(Some(b)) => {
+                let value = String::from_utf8_lossy(b);
+                tidb_base::log_warn!(
+                    "Unexpected value of 'new_collation_enabled' in 'mysql.tidb', use 'False' instead",
+                    "value" => value.as_ref()
+                );
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Hands the cluster's collation framework flag to the collation package, as Go's
@@ -4258,6 +4273,26 @@ mod fence_tests {
     /// collation is `gbk_chinese_ci`, so `SET NAMES gbk` and `character_set_connection = gbk`
     /// leave `collation_connection` = `gbk_chinese_ci`, as on Go. Only the `True` case is run:
     /// the flag is process-wide and the other tests here run with the new framework on.
+    #[test]
+    fn new_collation_flag_accepts_only_go_exact_values() {
+        let flag = |v: &[u8]| {
+            TidbTable {
+                rows: vec![vec![
+                    Value::from("new_collation_enabled"),
+                    Value::Bytes(v.to_vec()),
+                ]],
+            }
+            .new_collation_enabled()
+        };
+        assert!(flag(b"True"));
+        assert!(!flag(b"False"));
+        // Go compares with varTrue / varFalse exactly; anything else warns and is false.
+        assert!(!flag(b"TRUE"));
+        assert!(!flag(b"true"));
+        assert!(!flag(b"1"));
+        assert!(!TidbTable { rows: vec![] }.new_collation_enabled());
+    }
+
     #[test]
     fn new_collation_bootstrap_switches_gbk_default_collation() {
         let table = TidbTable {
