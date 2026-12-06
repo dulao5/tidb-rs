@@ -543,19 +543,19 @@
   "planner/core/casetest/index/index:241": {
     "class": "nondeterministic",
     "category": "harness",
-    "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
+    "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
     "issue": "#811"
   },
   "planner/core/casetest/index/index:244": {
     "class": "nondeterministic",
     "category": "harness",
-    "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
+    "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
     "issue": "#811"
   },
   "planner/core/casetest/index/index:247": {
     "class": "nondeterministic",
     "category": "harness",
-    "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
+    "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
     "issue": "#811"
   },
   "planner/core/casetest/index/index:250": {
@@ -597,19 +597,19 @@
   "planner/core/join_reorder_through_projection:593": {
     "class": "nondeterministic",
     "category": "harness",
-    "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
+    "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
     "issue": "#811"
   },
   "planner/core/join_reorder_through_projection:841": {
     "class": "nondeterministic",
     "category": "harness",
-    "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
+    "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
     "issue": "#811"
   },
   "planner/core/join_reorder_through_projection:891": {
     "class": "nondeterministic",
     "category": "harness",
-    "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
+    "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
     "issue": "#811"
   },
   "planner/core/physical_plan:51": {
@@ -631,10 +631,10 @@
     "issue": "#809"
   },
   "planner/core/plan:152": {
-    "class": "nondeterministic",
-    "category": "harness",
-    "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
-    "issue": "#811"
+    "class": "bug",
+    "category": "explain-only",
+    "reason": "hypothetical index (CREATE UNIQUE INDEX ... TYPE HYPO) is session state that runs on Go only and is not ported (D10.2 EXPLAIN hypo indexes): Go plans Point_Get on hypo_a, tidb-rs a table scan",
+    "issue": "#809"
   },
   "planner/core/plan:158": {
     "class": "bug",
