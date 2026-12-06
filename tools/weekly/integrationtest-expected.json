@@ -143,12 +143,6 @@
     "reason": "SET SESSION default_storage_engine = DEFAULT rejected by tidb-rs",
     "issue": "#810"
   },
-  "executor/simple:447": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "privilege error code 1142 instead of Go's column-level 1143",
-    "issue": "#806"
-  },
   "expression/builtin:1588": {
     "class": "bug",
     "reason": "syntax error: same code and near text, different column in \"line 1 column N\"",
@@ -816,12 +810,6 @@
     "category": "existing issue",
     "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
     "issue": "#604"
-  },
-  "privilege/privileges:228": {
-    "class": "bug",
-    "category": "existing issue",
-    "reason": "privilege error code 1142 instead of Go's column-level 1143",
-    "issue": "#806"
   },
   "privilege/privileges:706": {
     "class": "bug",

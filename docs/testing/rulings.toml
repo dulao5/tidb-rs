@@ -441,7 +441,11 @@ id = "R30"
 name = "select-table-denied-before-column-denied"
 class = "divergence"
 plane = "error"
-layer = "none"
+layer = "integrationtest"
+unit = '^(executor/simple|privilege/privileges)$'
+stmt = '(?i)^select (authentication_string from mysql\.user where |user, host, user_attributes from mysql\.user |\* from privilege__privileges\.t where id = 1)'
+detail = '^error: code A=1143 B=1142(;|$)'
+example = "executor/simple:447"
 test = "crates/planner/tests/privilege_r30_r31.rs::r30_table_denied_1142_precedes_column_denied_1143"
 source = "Constitution Article 1 item 2 and Article 9.1 (owner decision 2026-11-26, D3 option A); specs/D04.1-privilege/spec.md §5.3 item 1 and §6.1 D3; docs/compatibility.md Privilege checks row 2; #438"
 evidence = "In Go TiDB v8.5.8, a user with zero SELECT privilege on test.t receives error 1143 (SELECT command denied for column 'a' in table 't') on SELECT a FROM test.t, versus error 1142 (for table 'nosuch') on SELECT a FROM test.nosuch, allowing table-existence enumeration; on DEFINER/INVOKER views, inner 1356 can also precede caller view denial. tidb-rs checks table/view read access (1142) first (and before view expansion / 1356), returning 1142 uniformly when the user has no table/view read access, and returning 1143 only when the user already has table read access (e.g. SELECT(a)) but lacks privilege on a specific column (e.g. b)."

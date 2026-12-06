@@ -640,4 +640,63 @@ approver = "pending-owner"
             Some("ruled:R48")
         );
     }
+
+    #[test]
+    fn shipped_r30_covers_only_the_table_denied_integrationtest_statements() {
+        let mut l = Ledger::parse(BUILT_IN).unwrap();
+        // Go answers 1143 (first column), tidb-rs 1142 (table read checked first, R30).
+        let d = "error: code A=1143 B=1142; error: message A=\"SELECT command denied ... for column 'user' in table 'user'\" B=\"...\"";
+        for (unit, sql) in [
+            (
+                "executor/simple",
+                "SELECT authentication_string FROM mysql.User WHERE User=\"testflush\" and Host=\"localhost\";",
+            ),
+            (
+                "executor/simple",
+                "SELECT user, host, user_attributes FROM mysql.user ORDER BY user;",
+            ),
+            (
+                "privilege/privileges",
+                "select * from privilege__privileges.t where id = 1;",
+            ),
+        ] {
+            let hit = l.rule("integrationtest", unit, sql, "error", d);
+            assert_eq!(
+                hit.as_ref().map(|h| h.kind("error")).as_deref(),
+                Some("ruled:R30"),
+                "{unit}: {sql}"
+            );
+        }
+        let sql = "select * from privilege__privileges.t where id = 1;";
+        // Another code pair, another plane, another file or statement: not R30.
+        for bad in [
+            "error: code A=1143 B=1105; error: message ...",
+            "error: code A=1142 B=1143; error: message ...",
+            "error: code A=11430 B=1142",
+        ] {
+            assert_eq!(
+                l.rule("integrationtest", "privilege/privileges", sql, "error", bad),
+                None,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            l.rule("integrationtest", "privilege/privileges", sql, "rows", d),
+            None
+        );
+        assert_eq!(
+            l.rule("integrationtest", "executor/other", sql, "error", d),
+            None
+        );
+        assert_eq!(
+            l.rule(
+                "integrationtest",
+                "privilege/privileges",
+                "update privilege__privileges.t set v = 2 where id = 1;",
+                "error",
+                d
+            ),
+            None
+        );
+    }
 }
