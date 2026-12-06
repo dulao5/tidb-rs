@@ -121,6 +121,7 @@ impl BenchPoc {
         Self {
             values: PocValues {
                 current_db: Some("test".into()),
+                collation_database: None,
                 charset: "utf8mb4".into(),
                 collation: "utf8mb4_bin".into(),
                 results_charset: Some("utf8mb4".into()),

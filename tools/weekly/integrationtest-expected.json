@@ -22,26 +22,6 @@
     "category": "harness",
     "reason": "which row raises the first truncation warning depends on join order; Go itself answers 'a' or '-' between runs"
   },
-  "collation_misc:56": {
-    "class": "bug",
-    "reason": "B answers utf8mb4 / utf8mb4_bin after USE of a utf8 database",
-    "issue": "#183"
-  },
-  "collation_misc:57": {
-    "class": "bug",
-    "reason": "B answers utf8mb4 / utf8mb4_bin after USE of a utf8 database",
-    "issue": "#183"
-  },
-  "collation_misc:60": {
-    "class": "bug",
-    "reason": "B answers utf8mb4 / utf8mb4_bin after USE of a utf8 database",
-    "issue": "#183"
-  },
-  "collation_misc:61": {
-    "class": "bug",
-    "reason": "B answers utf8mb4 / utf8mb4_bin after USE of a utf8 database",
-    "issue": "#183"
-  },
   "ddl/db_partition:245": {
     "class": "bug",
     "category": "explain-only",

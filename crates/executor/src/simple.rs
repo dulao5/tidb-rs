@@ -414,3 +414,80 @@ impl Executor for SimpleExec {
         }
     }
 }
+
+/// The collation `USE` gives the session's `collation_database` (and through its `SetSession`
+/// hook `character_set_database`): the database's own collation, the default collation of
+/// its charset when it has none, switched to the default collation when new collations do
+/// not support it. The privilege check, the schema lookup and `CurrentDB` are done by the
+/// caller (the statement runs on the prototype, which then syncs the new session).
+// go-part: SimpleExec.executeUse (from `dbCollate := dbinfo.Collate` to the end)
+pub fn use_db_collate(db_charset: &str, db_collate: &str) -> String {
+    let mut db_collate = db_collate.to_owned();
+    if db_collate.is_empty() {
+        db_collate = crate::show::get_default_collate(db_charset);
+    }
+    // If new collations are enabled, switch to the default
+    // collation if this one is not supported.
+    // The SetSystemVar will also update the CharsetDatabase
+    tidb_types::collate::substitute_missing_collation_to_default(&db_collate)
+}
+
+/// `sessionVars.SetSystemVarWithoutValidation(variable.CollationDatabase, dbCollate)`, the
+/// last step of `executeUse`, with the collation [`use_db_collate`] chose.
+// go-part: SimpleExec.executeUse (the final SetSystemVarWithoutValidation)
+pub fn set_use_db_collation(vars: &mut SessionVars, db_collate: &str) -> Result<(), Error> {
+    vars.set_system_var_without_validation(
+        tidb_sessionctx::variable::names::CollationDatabase,
+        db_collate,
+    )
+}
+
+#[cfg(test)]
+mod use_db_tests {
+    use tidb_sessionctx::variable::session::GlobalVarAccessor;
+
+    use super::*;
+
+    struct NoGlobals;
+
+    impl GlobalVarAccessor for NoGlobals {
+        fn get_global_sys_var(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_global_sys_var_only(&mut self, _: &str, _: &str, _: bool) -> Result<(), Error> {
+            Ok(())
+        }
+        fn get_tidb_table_value(&self, _: &str) -> Result<String, Error> {
+            Ok(String::new())
+        }
+        fn set_tidb_table_value(&mut self, _: &str, _: &str, _: &str) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn use_db_collate_follows_the_database() {
+        // The database's own collation.
+        assert_eq!(use_db_collate("utf8", "utf8_bin"), "utf8_bin");
+        // No collation: the charset's default.
+        assert_eq!(use_db_collate("latin1", ""), "latin1_bin");
+        // A collation new collations do not support: the default collation.
+        assert_eq!(use_db_collate("utf8", "utf8_no_such_ci"), "utf8mb4_bin");
+    }
+
+    #[test]
+    fn set_use_db_collation_also_sets_the_charset() {
+        let mut vars = SessionVars::new(Box::new(NoGlobals));
+        set_use_db_collation(&mut vars, "utf8_bin").unwrap();
+        assert_eq!(
+            vars.systems().get("collation_database").map(String::as_str),
+            Some("utf8_bin")
+        );
+        assert_eq!(
+            vars.systems()
+                .get("character_set_database")
+                .map(String::as_str),
+            Some("utf8")
+        );
+    }
+}

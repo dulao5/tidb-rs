@@ -2617,6 +2617,7 @@ mod tests {
             Self {
                 values: PocValues {
                     current_db: None,
+                    collation_database: None,
                     charset: "utf8mb4".to_owned(),
                     collation: "utf8mb4_bin".to_owned(),
                     results_charset: Some("utf8mb4".to_owned()),
@@ -5260,6 +5261,7 @@ mod tests {
             Self {
                 values: PocValues {
                     current_db: Some("test".to_owned()),
+                    collation_database: None,
                     charset: "utf8mb4".to_owned(),
                     collation: "utf8mb4_bin".to_owned(),
                     results_charset: Some("utf8mb4".to_owned()),

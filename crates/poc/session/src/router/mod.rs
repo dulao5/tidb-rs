@@ -318,6 +318,8 @@ pub trait NewStack: Send {
 pub struct PocValues {
     /// `USE`.
     pub current_db: Option<String>,
+    /// The `collation_database` the last `USE` set (Go `executeUse`); `None` before any.
+    pub collation_database: Option<String>,
     /// `SET NAMES` charset (`character_set_client` / `connection`).
     pub charset: String,
     /// `SET NAMES` collation (`collation_connection`).
