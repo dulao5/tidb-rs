@@ -55,6 +55,7 @@ pub mod point_get;
 pub mod prepared;
 pub mod projection;
 pub mod select;
+pub mod show;
 pub mod simple;
 pub mod sortexec;
 pub mod table_reader;

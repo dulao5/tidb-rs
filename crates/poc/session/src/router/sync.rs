@@ -248,6 +248,12 @@ pub(crate) fn sync_set(
 /// After the PoC changed the current database (`USE`, `COM_INIT_DB`, the handshake).
 pub(super) fn sync_db(vars: &mut SessionVars, poc: &PocValues) {
     vars.current_db = poc.current_db.clone().unwrap_or_default();
+    // Go `executeUse` also sets `collation_database` (and through it
+    // `character_set_database`) to the database's collation.
+    if let Some(co) = &poc.collation_database {
+        // The only error is `ErrUnknownSystemVar`, and `collation_database` is registered.
+        let _ = tidb_executor::simple::set_use_db_collation(vars, co);
+    }
 }
 
 /// Whether `name` is synced (`SET` of anything else is rejected by the PoC): a variable of

@@ -71,6 +71,7 @@ fn poc() -> FakePoc {
     FakePoc {
         values: PocValues {
             current_db: None,
+            collation_database: None,
             charset: "utf8mb4".into(),
             collation: "utf8mb4_bin".into(),
             results_charset: Some("utf8mb4".into()),
@@ -2172,12 +2173,20 @@ fn session_state_sync() {
     assert_eq!(get(&mut r, "innodb_lock_wait_timeout"), "100");
     assert_eq!(get(&mut r, "max_execution_time"), "2000");
     assert_eq!(r.session_condition(&p), None);
+    // Go `executeUse` sets `collation_database` (and through it `character_set_database`)
+    // to the database's collation.
+    p.values.collation_database = Some("utf8_bin".into());
     block_on(r.query(&mut p, "USE test")).unwrap();
     assert_eq!(r.new.session().current_db(), "test");
+    assert_eq!(get(&mut r, "collation_database"), "utf8_bin");
+    assert_eq!(get(&mut r, "character_set_database"), "utf8");
     // COM_INIT_DB.
     p.values.current_db = Some("other".into());
+    p.values.collation_database = Some("latin1_bin".into());
     r.use_db(&p);
     assert_eq!(r.new.session().current_db(), "other");
+    assert_eq!(get(&mut r, "collation_database"), "latin1_bin");
+    assert_eq!(get(&mut r, "character_set_database"), "latin1");
     // A value the new session rejects diverges, until it is set back.
     block_on(r.query(&mut p, "SET time_zone = 'not a zone'")).unwrap();
     assert_eq!(

@@ -346,6 +346,7 @@ impl Factory {
             ctrl: Arc::clone(&ctrl),
             poc_live_mdl: Arc::clone(&poc_live_mdl),
             current_db: None,
+            collation_database: None,
             conn_db: None,
             raw_user: info.user.clone(),
             peer_host: host.to_owned(),
@@ -519,6 +520,9 @@ struct PocState {
     poc_live_mdl: Arc<parking_lot::Mutex<SessionMdlState>>,
     /// Current database as given to `USE` (Go `CurrentDB`).
     current_db: Option<String>,
+    /// The `collation_database` the last successful `USE` set (Go `executeUse`), `None`
+    /// before any: the session keeps the global value.
+    collation_database: Option<String>,
     /// The connection's database (Go `clientConn.dbname`): set only by the handshake and
     /// `COM_INIT_DB` when their `USE` succeeds (`conn.go:641, 1502`), never by a SQL `USE`.
     /// `COM_RESET_CONNECTION` restores this one (`conn.go:2693-2694`).
@@ -994,10 +998,15 @@ impl PocState {
     fn sync_poc_context_to_default_vars(&mut self) -> Result<(), SqlError> {
         let connection_id = self.connection_id;
         let current_db = self.current_db.clone().unwrap_or_default();
+        let collation_database = self.collation_database.clone();
         let prev_stmt = self.prev_stmt.clone();
         let vars = self.default_vars_mut()?;
         vars.connection_id = connection_id;
         vars.current_db = current_db;
+        if let Some(co) = collation_database {
+            tidb_executor::simple::set_use_db_collation(vars, &co)
+                .map_err(|e| router::sql_error(&e))?;
+        }
         prev_stmt.apply_to(vars);
         Ok(())
     }
@@ -3039,6 +3048,7 @@ impl PocState {
     fn poc_values(&self) -> PocValues {
         PocValues {
             current_db: self.current_db.clone(),
+            collation_database: self.collation_database.clone(),
             charset: self.charset.clone(),
             collation: self.collation.clone(),
             results_charset: self.results_charset.clone(),
@@ -3198,6 +3208,7 @@ impl PocState {
         let restored_results_charset = vars.systems().get("character_set_results").cloned();
         let restored_db = vars.current_db.clone();
         self.current_db = (!restored_db.is_empty()).then_some(restored_db);
+        self.collation_database = vars.systems().get("collation_database").cloned();
         self.warnings = restored_warnings;
         self.prev_stmt = prev_stmt;
         if let Some(cs) = restored_charset {
@@ -3551,10 +3562,12 @@ impl PocState {
             ));
         }
         let is = self.name_schema().await?;
-        if is.schema_by_name(db).is_none() {
+        let Some(dbinfo) = is.schema_by_name(db) else {
             return Err(SqlError::bad_db(db));
-        }
+        };
+        let db_collate = tidb_executor::simple::use_db_collate(&dbinfo.charset, &dbinfo.collate);
         self.current_db = Some(db.to_owned());
+        self.collation_database = Some(db_collate);
         Ok(())
     }
 }
@@ -6011,6 +6024,7 @@ mod fence_tests {
         };
         let poc_vals = PocValues {
             current_db: None,
+            collation_database: None,
             charset: "utf8mb4".to_owned(),
             collation: "utf8mb4_bin".to_owned(),
             results_charset: Some("utf8mb4".to_owned()),
@@ -6125,6 +6139,7 @@ mod kill_and_guard_tests {
             fn values(&self) -> PocValues {
                 PocValues {
                     current_db: None,
+                    collation_database: None,
                     charset: "utf8mb4".into(),
                     collation: "utf8mb4_bin".into(),
                     results_charset: Some("utf8mb4".into()),
@@ -7114,6 +7129,7 @@ mod kill_and_guard_tests {
             fn values(&self) -> PocValues {
                 PocValues {
                     current_db: self.current_db.clone(),
+                    collation_database: None,
                     charset: "utf8mb4".to_owned(),
                     collation: "utf8mb4_bin".to_owned(),
                     results_charset: Some("utf8mb4".to_owned()),
@@ -7372,6 +7388,7 @@ mod kill_and_guard_tests {
             fn values(&self) -> PocValues {
                 PocValues {
                     current_db: Some("test".to_owned()),
+                    collation_database: None,
                     charset: "utf8mb4".to_owned(),
                     collation: "utf8mb4_bin".to_owned(),
                     results_charset: Some("utf8mb4".to_owned()),
