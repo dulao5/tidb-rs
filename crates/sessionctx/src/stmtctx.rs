@@ -27,12 +27,15 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
+
 use tidb_base::contextutil::{
-    PlanCacheTracker, RangeFallbackHandler, SQLWarn, WarnAppender, WarnHandlerExtRef,
-    gen_context_id, new_plan_cache_tracker, new_range_fallback_handler, new_static_warn_handler,
+    PlanCacheTracker, RangeFallbackHandler, SQLWarn, WarnAppender, WarnHandlerExt,
+    WarnHandlerExtRef, gen_context_id, new_plan_cache_tracker, new_range_fallback_handler,
+    new_static_warn_handler,
 };
 use tidb_base::dbterror::plannererrors;
 use tidb_base::gostd::time::{Location, utc};
@@ -277,11 +280,22 @@ pub struct TableEntry {
 
 /// The `WarnAppender` role of the statement context: it forwards to the current
 /// `WarnHandler` (Go passes `sc` itself to the type / error contexts and the trackers).
+///
+/// The handler is an `ArcSwap` (M-SNAP): Go reads the interface field without a lock, and
+/// the evaluation workers of a statement read it for every `WarningCount`; a lock or a
+/// reference count would be written by all of them.
 pub struct StmtWarnSink {
-    handler: RwLock<WarnHandlerExtRef>,
+    handler: ArcSwap<WarnHandlerExtRef>,
 }
 
 impl StmtWarnSink {
+    // glue: the field sc.WarnHandler with its initial value
+    fn new(h: WarnHandlerExtRef) -> StmtWarnSink {
+        StmtWarnSink {
+            handler: ArcSwap::from_pointee(h),
+        }
+    }
+
     /// The current `WarnHandler` (Go: `sc.WarnHandler`), for the session's expression
     /// context, which keeps the sink rather than the statement context (N2).
     // glue: reads sc.WarnHandler (an interface field)
@@ -289,14 +303,21 @@ impl StmtWarnSink {
         self.get()
     }
 
+    /// Calls `f` with the current `WarnHandler` without taking a reference to it (Go:
+    /// `sc.WarnHandler.Method(...)`).
+    // glue: reads sc.WarnHandler (an interface field) for one method call
+    pub fn with_handler<R>(&self, f: impl FnOnce(&(dyn WarnHandlerExt + Send + Sync)) -> R) -> R {
+        f(&***self.handler.load())
+    }
+
     // glue: reads sc.WarnHandler (an interface field)
     fn get(&self) -> WarnHandlerExtRef {
-        Arc::clone(&self.handler.read().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(&self.handler.load())
     }
 
     // glue: assigns sc.WarnHandler
     fn set(&self, h: WarnHandlerExtRef) {
-        *self.handler.write().unwrap_or_else(|e| e.into_inner()) = h;
+        self.handler.store(Arc::new(h));
     }
 }
 
@@ -571,9 +592,7 @@ pub fn new_stmt_ctx() -> StatementContext {
 /// NewStmtCtxWithTimeZone creates a new StatementContext with the given timezone
 // go: NewStmtCtxWithTimeZone L1
 pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
-    let warn_sink = Arc::new(StmtWarnSink {
-        handler: RwLock::new(Arc::new(new_static_warn_handler(0))),
-    });
+    let warn_sink = Arc::new(StmtWarnSink::new(Arc::new(new_static_warn_handler(0))));
     let appender: tidb_types::context::WarnHandler = warn_sink.clone();
     let type_ctx = tidb_types::context::new_context(DefaultStmtFlags, tz, appender.clone());
     let err_ctx = new_err_ctx(&type_ctx, DefaultStmtErrLevels, appender.clone());
@@ -1554,7 +1573,7 @@ impl StatementContext {
         if self.in_show_warning {
             return 0;
         }
-        self.warn_handler().warning_count() as u16
+        self.warn_sink.with_handler(|h| h.warning_count()) as u16
     }
 
     /// NumErrorWarnings gets warning and error count.

@@ -469,7 +469,7 @@ impl WarnHandler for EvalContext {
         if self.sctx.in_show_warning {
             return 0;
         }
-        i64::from(self.sctx.warn_sink.handler().warning_count() as u16)
+        i64::from(self.sctx.warn_sink.with_handler(|h| h.warning_count()) as u16)
     }
 
     /// TruncateWarnings truncates warnings begin from start and returns the truncated warnings.

@@ -19,7 +19,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 use crate::Arg;
@@ -178,7 +178,42 @@ pub type WarnHandlerExtRef = Arc<dyn WarnHandlerExt + Send + Sync>;
 /// StaticWarnHandler implements the WarnHandler interface.
 #[derive(Debug, Default)]
 pub struct StaticWarnHandler {
-    warnings: Mutex<Vec<SQLWarn>>,
+    warnings: parking_lot::Mutex<Vec<SQLWarn>>,
+    /// `len(warnings)`, stored by every holder of the lock before it unlocks, so that
+    /// `WarningCount` reads it without the lock: the vector evaluation of `AND`, `OR`,
+    /// `COALESCE` and `CASE` reads the count for every chunk on every worker of the
+    /// statement, and the lock is written by each of them.
+    count: AtomicUsize,
+}
+
+/// The lock of [`StaticWarnHandler`]: on unlock it publishes the length of the warnings.
+// glue: sync.Mutex held on h.warnings (the count published for WarningCount)
+struct WarningsGuard<'a> {
+    warnings: parking_lot::MutexGuard<'a, Vec<SQLWarn>>,
+    count: &'a AtomicUsize,
+}
+
+impl std::ops::Deref for WarningsGuard<'_> {
+    type Target = Vec<SQLWarn>;
+
+    // glue: h.warnings under the lock
+    fn deref(&self) -> &Vec<SQLWarn> {
+        &self.warnings
+    }
+}
+
+impl std::ops::DerefMut for WarningsGuard<'_> {
+    // glue: h.warnings under the lock
+    fn deref_mut(&mut self) -> &mut Vec<SQLWarn> {
+        &mut self.warnings
+    }
+}
+
+impl Drop for WarningsGuard<'_> {
+    // glue: sync.Mutex.Unlock (publishes the count first)
+    fn drop(&mut self) {
+        self.count.store(self.warnings.len(), Ordering::Release);
+    }
 }
 
 /// NewStaticWarnHandler creates a new StaticWarnHandler.
@@ -193,7 +228,8 @@ pub fn new_static_warn_handler(slice_cap: i64) -> StaticWarnHandler {
         Vec::new()
     };
     StaticWarnHandler {
-        warnings: Mutex::new(warnings),
+        warnings: parking_lot::Mutex::new(warnings),
+        count: AtomicUsize::new(0),
     }
 }
 
@@ -216,8 +252,11 @@ pub fn new_static_warn_handler_with_handler(h: Option<&dyn WarnHandler>) -> Stat
 
 impl StaticWarnHandler {
     // glue: sync.Mutex.Lock (a panic while held does not poison the warnings, as in Go)
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<SQLWarn>> {
-        self.warnings.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> WarningsGuard<'_> {
+        WarningsGuard {
+            warnings: self.warnings.lock(),
+            count: &self.count,
+        }
     }
 
     /// Reset resets the warnings of this handler.
@@ -253,9 +292,9 @@ impl WarnAppender for StaticWarnHandler {
 
 impl WarnHandler for StaticWarnHandler {
     /// WarningCount implements the StaticWarnHandler.WarningCount.
-    // go: StaticWarnHandler.WarningCount L1
+    // go: StaticWarnHandler.WarningCount L2 (reads the length the last holder of the lock published, without the lock)
     fn warning_count(&self) -> i64 {
-        self.lock().len() as i64
+        self.count.load(Ordering::Acquire) as i64
     }
 
     /// TruncateWarnings implements the StaticWarnHandler.TruncateWarnings.
