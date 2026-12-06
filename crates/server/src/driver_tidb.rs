@@ -573,6 +573,20 @@ impl TiDBStatement {
     }
 }
 
+/// `util.SyntaxWarn` (`pkg/session/session.go:1603-1605` wraps every parser warning): a
+/// warning that is not a TiDB error (a parser [`tidb_parser::Diagnostic`] with code `0`, such
+/// as the `near '/*+' at line 1` of a hint after `FOR UPDATE`) becomes `ErrParse` (1064) with
+/// the syntax error prefix; a TiDB error (code other than `0`) is passed through unchanged.
+// go-part: pkg/util/misc.go SyntaxWarn (the non-terror branch) L1
+fn syntax_warn(msg: &str) -> Error {
+    tidb_base::terror::ClassParser
+        .new_std(errno::ErrParse)
+        .fast_gen_by_args(go_args![
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use",
+            msg.to_owned(),
+        ])
+}
+
 #[async_trait]
 impl PreparedStatement for TiDBStatement {
     // glue: PreparedStatement.id
@@ -1729,7 +1743,7 @@ impl QueryCtx for TiDBContext {
                 err: if d.code != 0 {
                     tidb_base::terror::ClassParser.synthesize(d.code, d.msg.clone())
                 } else {
-                    tidb_base::errors::new(d.msg.clone())
+                    syntax_warn(&d.msg)
                 },
             })
             .collect();
@@ -2150,5 +2164,21 @@ impl driver::ResultSet for crate::resultset::ResultSet {
     // glue: driver::ResultSet bridge for crate::resultset::ResultSet::on_fetch_returned
     fn on_fetch_returned(&mut self) {
         crate::resultset::ResultSet::on_fetch_returned(self);
+    }
+}
+
+#[cfg(test)]
+mod syntax_warn_tests {
+    use super::*;
+
+    /// A parser warning that is not a TiDB error becomes Go's `ErrParse` warning.
+    #[test]
+    fn plain_parser_warning_becomes_err_parse() {
+        let e = tidb_base::terror::to_sql_error(&syntax_warn("near '/*+' at line 1"));
+        assert_eq!(e.code, 1064);
+        assert_eq!(
+            String::from_utf8(e.message).unwrap(),
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near '/*+' at line 1"
+        );
     }
 }

@@ -1,0 +1,546 @@
+//! go-file: pkg/infoschema/tables.go
+//!
+//! The definitions of the `INFORMATION_SCHEMA` memory tables (block D06.6, the memory table
+//! definitions and cluster tables) and the table type the memory schema builds them with
+//! (`createInfoSchemaTable`, `infoschemaTable`).
+//!
+//! Only the cluster diagnostics tables are defined so far: `CLUSTER_INFO`, `CLUSTER_CONFIG`,
+//! `CLUSTER_LOG`, `CLUSTER_LOAD`, `CLUSTER_HARDWARE` and `CLUSTER_SYSTEMINFO`. Their reads
+//! (the planner's memory-table path and the retrievers) are boundary stubs; defining them
+//! lets the privilege check of their retrievers run before that stub, as in Go
+//! (`executor/memtable_reader.go`). The other entries of Go's `tableNameToColumns` and
+//! `tableIDMap` are not defined yet (D06.6): a query of such a table is `1146` (table
+//! doesn't exist), as before this module.
+
+// Constants keep their Go names (mapping rule M-GONAME).
+#![allow(non_upper_case_globals)]
+
+use std::sync::{Arc, LazyLock};
+
+use tidb_base::Error;
+use tidb_base::mysql;
+use tidb_kv::key::Key;
+use tidb_model::{AnyValue, ColumnInfo, IndexColumn, IndexInfo, StatePublic, TableInfo};
+use tidb_parser::gocharset;
+use tidb_parser::model::CIStr;
+use tidb_parser::types::{FieldType, UnspecifiedLength};
+
+use crate::autoid::{Allocators, InformationSchemaDBID};
+use crate::builder::Factory;
+use crate::metadef::InformationSchemaName;
+use crate::table::{
+    CachedTable, ClusterTable, ColumnRef, IndexRef, PartitionedTable, PhysicalTable, Table,
+    TableRef, Type, VirtualTable, column,
+};
+
+/// TableClusterInfo is the string constant of cluster info memory table.
+pub const TableClusterInfo: &str = "CLUSTER_INFO";
+/// TableClusterConfig is the string constant of cluster configuration memory table.
+pub const TableClusterConfig: &str = "CLUSTER_CONFIG";
+/// TableClusterLog is the string constant of cluster log memory table.
+pub const TableClusterLog: &str = "CLUSTER_LOG";
+/// TableClusterLoad is the string constant of cluster load memory table.
+pub const TableClusterLoad: &str = "CLUSTER_LOAD";
+/// TableClusterHardware is the string constant of cluster hardware table.
+pub const TableClusterHardware: &str = "CLUSTER_HARDWARE";
+/// TableClusterSystemInfo is the string constant of cluster system info table.
+pub const TableClusterSystemInfo: &str = "CLUSTER_SYSTEMINFO";
+
+/// The names of the memory tables that [`crate::cluster`] maps to their cluster tables.
+/// TableProcesslist is the string constant of infoschema table.
+pub const TableProcesslist: &str = "PROCESSLIST";
+/// TableSlowQuery is the string constant of slow query memory table.
+pub const TableSlowQuery: &str = "SLOW_QUERY";
+/// TableStatementsSummary is the string constant of statement summary table.
+pub const TableStatementsSummary: &str = "STATEMENTS_SUMMARY";
+/// TableStatementsSummaryHistory is the string constant of statements summary history table.
+pub const TableStatementsSummaryHistory: &str = "STATEMENTS_SUMMARY_HISTORY";
+/// TableStatementsSummaryEvicted is the string constant of statements summary evicted table.
+pub const TableStatementsSummaryEvicted: &str = "STATEMENTS_SUMMARY_EVICTED";
+/// TableTiDBTrx is current running transaction status table.
+pub const TableTiDBTrx: &str = "TIDB_TRX";
+/// TableDeadlocks is the string constant of deadlock table.
+pub const TableDeadlocks: &str = "DEADLOCKS";
+/// TableTrxSummary is the string constant of transaction summary table.
+pub const TableTrxSummary: &str = "TRX_SUMMARY";
+/// TableMemoryUsage is the memory usage status of tidb instance.
+pub const TableMemoryUsage: &str = "MEMORY_USAGE";
+/// TableMemoryUsageOpsHistory is the memory control operators history of tidb instance.
+pub const TableMemoryUsageOpsHistory: &str = "MEMORY_USAGE_OPS_HISTORY";
+/// TableTiDBIndexUsage is a table to show the usage stats of indexes in the current instance.
+pub const TableTiDBIndexUsage: &str = "TIDB_INDEX_USAGE";
+
+/// The IDs of the defined tables (Go `tableIDMap`, the entries of the tables defined here).
+const TABLE_ID_MAP: &[(&str, i64)] = &[
+    (TableClusterInfo, InformationSchemaDBID + 42),
+    (TableClusterConfig, InformationSchemaDBID + 43),
+    (TableClusterLoad, InformationSchemaDBID + 44),
+    (TableClusterLog, InformationSchemaDBID + 48),
+    (TableClusterHardware, InformationSchemaDBID + 49),
+    (TableClusterSystemInfo, InformationSchemaDBID + 50),
+];
+
+/// The ID of the memory table `name` (Go `tableIDMap[name]`).
+// glue: Go map lookup tableIDMap[name]
+pub(crate) fn table_id(name: &str) -> Option<i64> {
+    TABLE_ID_MAP
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, id)| *id)
+}
+
+/// columnInfo represents the basic column information of all kinds of INFORMATION_SCHEMA tables
+#[derive(Clone, Debug, Default)]
+#[allow(non_camel_case_types)]
+pub struct columnInfo {
+    /// name of column
+    pub name: &'static str,
+    /// tp is column type
+    pub tp: u8,
+    /// represent size of bytes of the column
+    pub size: isize,
+    /// represent decimal length of the column
+    pub decimal: isize,
+    /// flag represent NotNull, Unsigned, PriKey flags etc.
+    pub flag: usize,
+    /// deflt is default value
+    pub deflt: AnyValue,
+    /// comment for the column
+    pub comment: &'static str,
+    /// enumElems represent all possible literal string values of an enum column
+    pub enum_elems: Option<Vec<&'static str>>,
+}
+
+/// A `columnInfo{name, tp, size}` literal (the other fields zero).
+// glue: Go composite literal columnInfo{name: .., tp: .., size: ..}
+fn col(name: &'static str, tp: u8, size: isize) -> columnInfo {
+    columnInfo {
+        name,
+        tp,
+        size,
+        ..columnInfo::default()
+    }
+}
+
+/// `tableClusterInfoCols`.
+fn table_cluster_info_cols() -> Vec<columnInfo> {
+    vec![
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("STATUS_ADDRESS", mysql::TypeVarchar, 64),
+        col("VERSION", mysql::TypeVarchar, 64),
+        col("GIT_HASH", mysql::TypeVarchar, 64),
+        col("START_TIME", mysql::TypeDatetime, 19),
+        col("UPTIME", mysql::TypeVarchar, 32),
+        columnInfo {
+            comment: "invalid if the configuration item `enable-global-kill` is set to FALSE",
+            ..col("SERVER_ID", mysql::TypeLonglong, 21)
+        },
+    ]
+}
+
+/// `tableClusterConfigCols`.
+fn table_cluster_config_cols() -> Vec<columnInfo> {
+    vec![
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("KEY", mysql::TypeVarchar, 256),
+        col("VALUE", mysql::TypeLongBlob, UnspecifiedLength),
+    ]
+}
+
+/// `tableClusterLogCols`.
+fn table_cluster_log_cols() -> Vec<columnInfo> {
+    vec![
+        col("TIME", mysql::TypeVarchar, 32),
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("LEVEL", mysql::TypeVarchar, 8),
+        col("MESSAGE", mysql::TypeLongBlob, UnspecifiedLength),
+    ]
+}
+
+/// `tableClusterLoadCols`.
+fn table_cluster_load_cols() -> Vec<columnInfo> {
+    vec![
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("DEVICE_TYPE", mysql::TypeVarchar, 64),
+        col("DEVICE_NAME", mysql::TypeVarchar, 64),
+        col("NAME", mysql::TypeVarchar, 256),
+        col("VALUE", mysql::TypeVarchar, 128),
+    ]
+}
+
+/// `tableClusterHardwareCols`.
+fn table_cluster_hardware_cols() -> Vec<columnInfo> {
+    vec![
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("DEVICE_TYPE", mysql::TypeVarchar, 64),
+        col("DEVICE_NAME", mysql::TypeVarchar, 64),
+        col("NAME", mysql::TypeVarchar, 256),
+        col("VALUE", mysql::TypeVarchar, 128),
+    ]
+}
+
+/// `tableClusterSystemInfoCols`.
+fn table_cluster_system_info_cols() -> Vec<columnInfo> {
+    vec![
+        col("TYPE", mysql::TypeVarchar, 64),
+        col("INSTANCE", mysql::TypeVarchar, 64),
+        col("SYSTEM_TYPE", mysql::TypeVarchar, 64),
+        col("SYSTEM_NAME", mysql::TypeVarchar, 64),
+        col("NAME", mysql::TypeVarchar, 256),
+        col("VALUE", mysql::TypeVarchar, 128),
+    ]
+}
+
+/// Go `tableNameToColumns` after the package's `init` functions: the defined tables in Go's
+/// source order (Go iterates the map in random order; any fixed order is one Go may give,
+/// M-MAPORDER), then the cluster tables `cluster.go`'s `init` adds for them.
+pub static TABLE_NAME_TO_COLUMNS: LazyLock<Vec<(&'static str, Vec<columnInfo>)>> =
+    LazyLock::new(|| {
+        let mut m = vec![
+            (TableClusterInfo, table_cluster_info_cols()),
+            (TableClusterConfig, table_cluster_config_cols()),
+            (TableClusterLog, table_cluster_log_cols()),
+            (TableClusterLoad, table_cluster_load_cols()),
+            (TableClusterHardware, table_cluster_hardware_cols()),
+            (TableClusterSystemInfo, table_cluster_system_info_cols()),
+        ];
+        crate::cluster::init(&mut m);
+        m
+    });
+
+// go: buildColumnInfo L1
+fn build_column_info(col_id: i64, col: &columnInfo) -> ColumnInfo {
+    let mut m_charset = gocharset::CharsetBin;
+    let mut m_collation = gocharset::CharsetBin;
+    if col.tp == mysql::TypeVarchar
+        || col.tp == mysql::TypeBlob
+        || col.tp == mysql::TypeLongBlob
+        || col.tp == mysql::TypeEnum
+    {
+        m_charset = gocharset::CharsetUTF8MB4;
+        m_collation = gocharset::CollationUTF8MB4;
+    }
+    let mut field_type = FieldType::default();
+    field_type.set_type(col.tp);
+    field_type.set_charset(m_charset);
+    field_type.set_collate(m_collation);
+    field_type.set_flen(col.size);
+    field_type.set_decimal(col.decimal);
+    field_type.set_flag(col.flag);
+    field_type.set_elems(
+        col.enum_elems
+            .as_ref()
+            .map(|e| e.iter().map(|s| s.as_bytes().to_vec()).collect()),
+    );
+    ColumnInfo {
+        id: col_id,
+        name: CIStr::new(col.name),
+        field_type,
+        state: StatePublic,
+        default_value: col.deflt.clone(),
+        comment: col.comment.to_owned(),
+        ..ColumnInfo::default()
+    }
+}
+
+// go: buildTableMeta L1
+pub fn build_table_meta(table_name: &str, cs: &[columnInfo]) -> TableInfo {
+    let mut cols = Vec::with_capacity(cs.len());
+    let mut primary_indices: Vec<Arc<IndexInfo>> = Vec::with_capacity(1);
+    let mut tbl_info = TableInfo {
+        name: CIStr::new(table_name),
+        state: StatePublic,
+        charset: mysql::DefaultCharset.to_owned(),
+        collate: mysql::DefaultCollationName.to_owned(),
+        ..TableInfo::default()
+    };
+    for (offset, c) in cs.iter().enumerate() {
+        if tbl_info.name.o == crate::cluster::ClusterTableSlowLog && mysql::has_pri_key_flag(c.flag)
+        {
+            match c.tp {
+                mysql::TypeLong
+                | mysql::TypeLonglong
+                | mysql::TypeTiny
+                | mysql::TypeShort
+                | mysql::TypeInt24 => {
+                    tbl_info.pk_is_handle = true;
+                }
+                _ => {
+                    tbl_info.is_common_handle = true;
+                    tbl_info.common_handle_version = 1;
+                    let index = IndexInfo {
+                        name: CIStr::new("primary"),
+                        state: StatePublic,
+                        primary: true,
+                        unique: true,
+                        columns: Some(vec![IndexColumn {
+                            name: CIStr::new(c.name),
+                            offset: offset as isize,
+                            length: UnspecifiedLength,
+                            ..IndexColumn::default()
+                        }]),
+                        ..IndexInfo::default()
+                    };
+                    primary_indices.push(Arc::new(index));
+                    tbl_info.indices = Some(primary_indices.clone());
+                }
+            }
+        }
+        cols.push(build_column_info(offset as i64, c));
+    }
+    for (i, col) in cols.iter_mut().enumerate() {
+        col.offset = i as isize;
+    }
+    tbl_info.columns = Some(cols.into_iter().map(Arc::new).collect());
+    tbl_info
+}
+
+// go: createInfoSchemaTable L1
+pub(crate) fn create_info_schema_table(
+    _allocs: Allocators,
+    _factory: Option<&Factory>,
+    meta: Arc<TableInfo>,
+) -> Result<TableRef, Error> {
+    let columns: Vec<ColumnRef> = meta
+        .columns
+        .iter()
+        .flatten()
+        .map(|col| Arc::new(column::to_column(Arc::clone(col))))
+        .collect();
+    let mut tp = VirtualTable;
+    if crate::cluster::is_cluster_table_by_name(&InformationSchemaName.o, &meta.name.o) {
+        tp = ClusterTable;
+    }
+    let mem_size = crate::table::table_info_mem_size(&meta);
+    Ok(Arc::new(infoschemaTable {
+        meta,
+        cols: columns,
+        tp,
+        mem_size,
+        no_key: Key::default(),
+    }))
+}
+
+/// `infoschemaTable`: a table of `INFORMATION_SCHEMA`. It stores no data; the read-only half
+/// of Go's methods is here (the record mutations are the write path, D06.4 spec §1.2).
+#[allow(non_camel_case_types)]
+pub struct infoschemaTable {
+    meta: Arc<TableInfo>,
+    cols: Vec<ColumnRef>,
+    tp: Type,
+    /// The heap size the schema cache charges (exception A3).
+    mem_size: u64,
+    /// Go's `RecordPrefix` / `IndexPrefix` return `nil`.
+    no_key: Key,
+}
+
+impl Table for infoschemaTable {
+    /// Cols implements table.Table Cols interface.
+    // go: infoschemaTable.Cols L1
+    fn cols(&self) -> &[ColumnRef] {
+        &self.cols
+    }
+
+    /// VisibleCols implements table.Table VisibleCols interface.
+    // go: infoschemaTable.VisibleCols L1
+    fn visible_cols(&self) -> &[ColumnRef] {
+        &self.cols
+    }
+
+    /// HiddenCols implements table.Table HiddenCols interface.
+    // go: infoschemaTable.HiddenCols L1
+    fn hidden_cols(&self) -> &[ColumnRef] {
+        &[]
+    }
+
+    /// WritableCols implements table.Table WritableCols interface.
+    // go: infoschemaTable.WritableCols L1
+    fn writable_cols(&self) -> &[ColumnRef] {
+        &self.cols
+    }
+
+    /// DeletableCols implements table DeletableCols interface.
+    // go: infoschemaTable.DeletableCols L1
+    fn deletable_cols(&self) -> &[ColumnRef] {
+        &self.cols
+    }
+
+    /// FullHiddenColsAndVisibleCols implements table FullHiddenColsAndVisibleCols interface.
+    // go: infoschemaTable.FullHiddenColsAndVisibleCols L1
+    fn full_hidden_cols_and_visible_cols(&self) -> &[ColumnRef] {
+        &self.cols
+    }
+
+    /// Indices implements table.Table Indices interface.
+    // go: infoschemaTable.Indices L1
+    fn indices(&self) -> &[IndexRef] {
+        &[]
+    }
+
+    /// DeletableIndices implements table.Table DeletableIndices interface.
+    // go: infoschemaTable.DeletableIndices L1
+    fn deletable_indices(&self) -> &[IndexRef] {
+        &[]
+    }
+
+    /// RecordPrefix implements table.Table RecordPrefix interface.
+    // go: infoschemaTable.RecordPrefix L1
+    fn record_prefix(&self) -> &Key {
+        &self.no_key
+    }
+
+    /// IndexPrefix implements table.Table IndexPrefix interface.
+    // go: infoschemaTable.IndexPrefix L1
+    fn index_prefix(&self) -> &Key {
+        &self.no_key
+    }
+
+    /// Allocators implements table.Table Allocators interface.
+    // go: infoschemaTable.Allocators L1
+    fn allocators(&self) -> Allocators {
+        Allocators::default()
+    }
+
+    /// Meta implements table.Table Meta interface.
+    // go: infoschemaTable.Meta L1
+    fn meta(&self) -> &Arc<TableInfo> {
+        &self.meta
+    }
+
+    /// Type implements table.Table Type interface.
+    // go: infoschemaTable.Type L1
+    fn type_(&self) -> Type {
+        self.tp
+    }
+
+    /// GetPartitionedTable implements table.Table GetPartitionedTable interface.
+    // go: infoschemaTable.GetPartitionedTable L1
+    fn get_partitioned_table(&self) -> Option<&dyn PartitionedTable> {
+        None
+    }
+
+    // glue: type assertion t.(table.PhysicalTable) (M-IFACE)
+    fn as_physical_table(&self) -> Option<&dyn PhysicalTable> {
+        Some(self)
+    }
+
+    // glue: type assertion t.(table.CachedTable) (M-IFACE)
+    fn as_cached_table(&self) -> Option<&dyn CachedTable> {
+        None
+    }
+
+    // glue: A3
+    fn mem_size(&self) -> u64 {
+        self.mem_size
+    }
+
+    // glue: type assertion (M-IFACE)
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl PhysicalTable for infoschemaTable {
+    /// GetPhysicalID implements table.Table GetPhysicalID interface.
+    // go: infoschemaTable.GetPhysicalID L1
+    fn get_physical_id(&self) -> i64 {
+        self.meta.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_config_meta_matches_go() {
+        let cols = &TABLE_NAME_TO_COLUMNS
+            .iter()
+            .find(|(n, _)| *n == TableClusterConfig)
+            .unwrap()
+            .1;
+        let meta = build_table_meta(TableClusterConfig, cols);
+        assert_eq!(meta.name.o, "CLUSTER_CONFIG");
+        assert_eq!(meta.charset, "utf8mb4");
+        assert_eq!(meta.collate, "utf8mb4_bin");
+        let cols = meta.columns.as_ref().unwrap();
+        let names: Vec<&str> = cols.iter().map(|c| c.name.o.as_str()).collect();
+        assert_eq!(names, ["TYPE", "INSTANCE", "KEY", "VALUE"]);
+        let key = &cols[2];
+        assert_eq!(key.offset, 2);
+        assert_eq!(key.field_type.get_type(), mysql::TypeVarchar);
+        assert_eq!(key.field_type.get_flen(), 256);
+        assert_eq!(key.field_type.get_charset(), "utf8mb4");
+        assert_eq!(key.field_type.get_collate(), "utf8mb4_bin");
+        let value = &cols[3];
+        assert_eq!(value.field_type.get_type(), mysql::TypeLongBlob);
+        assert_eq!(value.field_type.get_flen(), UnspecifiedLength);
+        assert!(meta.indices.is_none());
+        assert!(!meta.pk_is_handle);
+    }
+
+    #[test]
+    fn non_string_columns_are_binary() {
+        let cols = table_cluster_info_cols();
+        let start = build_column_info(5, &cols[5]);
+        assert_eq!(start.name.o, "START_TIME");
+        assert_eq!(start.field_type.get_type(), mysql::TypeDatetime);
+        assert_eq!(start.field_type.get_charset(), "binary");
+        assert_eq!(start.field_type.get_collate(), "binary");
+        let server_id = build_column_info(7, &cols[7]);
+        assert_eq!(
+            server_id.comment,
+            "invalid if the configuration item `enable-global-kill` is set to FALSE"
+        );
+    }
+
+    #[test]
+    fn info_schema_tables_are_virtual() {
+        let cols = table_cluster_log_cols();
+        let mut meta = build_table_meta(TableClusterLog, &cols);
+        meta.id = table_id(TableClusterLog).unwrap();
+        let t = create_info_schema_table(Allocators::default(), None, Arc::new(meta)).unwrap();
+        assert!(t.type_().is_virtual_table());
+        assert_eq!(t.cols().len(), 5);
+        assert_eq!(
+            t.as_physical_table().unwrap().get_physical_id(),
+            InformationSchemaDBID + 48
+        );
+    }
+
+    /// A full load registers `information_schema` (Go's package `init`) with the defined
+    /// tables, resolved case-insensitively; an undefined one is still missing.
+    #[test]
+    fn full_load_registers_information_schema() {
+        let mut builder = crate::new_builder(None, None, crate::new_data());
+        futures::executor::block_on(builder.init_with_db_infos(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            1,
+        ))
+        .unwrap();
+        let is = futures::executor::block_on(builder.build(u64::MAX));
+        let db = CIStr::new("INFORMATION_SCHEMA");
+        let t = is
+            .table_by_name_resident(&db, &CIStr::new("cluster_HARDWARE"))
+            .unwrap()
+            .expect("CLUSTER_HARDWARE is defined");
+        assert_eq!(t.meta().id, InformationSchemaDBID + 49);
+        assert_eq!(t.meta().dbid, InformationSchemaDBID);
+        assert_eq!(t.meta().max_column_id, 6);
+        let ids: Vec<i64> = t.meta().columns.iter().flatten().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+        assert!(t.type_().is_virtual_table());
+        assert!(
+            is.table_by_name_resident(&db, &CIStr::new("tables"))
+                .map(|t| t.is_none())
+                .unwrap_or(true)
+        );
+    }
+}

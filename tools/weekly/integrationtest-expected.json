@@ -208,12 +208,6 @@
     "reason": "result column name of a literal",
     "issue": "#190"
   },
-  "expression/misc:170": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "missing Go warning 8066 for a misplaced or unknown hint",
-    "issue": "#810"
-  },
   "expression/time:296": {
     "class": "bug",
     "category": "existing issue",
@@ -619,18 +613,6 @@
     "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
     "issue": "#811"
   },
-  "planner/core/casetest/hint/hint:7": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "missing Go warning 8066 for a misplaced or unknown hint",
-    "issue": "#810"
-  },
-  "planner/core/casetest/hint/hint:8": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "missing Go warning 8066 for a misplaced or unknown hint",
-    "issue": "#810"
-  },
   "planner/core/casetest/index/index:199": {
     "class": "bug",
     "category": "warning/error",
@@ -810,78 +792,6 @@
     "category": "existing issue",
     "reason": "SQL bindings (D13.2) not ported: the bound plan / SET_VAR hint is not applied",
     "issue": "#604"
-  },
-  "privilege/privileges:706": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:708": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:710": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:712": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:714": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:716": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:725": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:727": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:729": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:731": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:742": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
-  },
-  "privilege/privileges:744": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "cluster_* memtables: error 1146 instead of Go's 1227",
-    "issue": "#810"
   },
   "statistics/integration:20": {
     "class": "nondeterministic",

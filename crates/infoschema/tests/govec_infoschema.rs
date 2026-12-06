@@ -598,6 +598,8 @@ fn first_diff(a: &Value, b: &Value, path: &str) -> Option<String> {
 }
 
 fn replay(path: &str) {
+    // The generator builds its records without the memory schemas (drivers emptied).
+    tidb_infoschema::builder::clear_virtual_tables_for_tests();
     let mut gz = flate2::read::GzDecoder::new(std::fs::File::open(path).expect("vectors"));
     let mut text = String::new();
     gz.read_to_string(&mut text).unwrap();

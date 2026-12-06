@@ -40,6 +40,18 @@ pub struct LexError {
     pub is_unterminated_comment: bool,
 }
 
+/// ParseErrorWith returns "You have a syntax error near..." error message compatible with mysql.
+// go: pkg/parser/yy_parser.go ParseErrorWith L1 (the error is its message: `fmt.Errorf`)
+fn parse_error_with(errstr: &[u8], lineno: usize) -> String {
+    let limit = tidb_base::mysql::ErrTextLength as usize;
+    let errstr = &errstr[..errstr.len().min(limit)];
+    // `%-.80s`: at most 80 runes, a no-op after the 80-byte cut above.
+    format!(
+        "near '{}' at line {lineno}",
+        crate::go_utf8_replace_per_byte(errstr)
+    )
+}
+
 /// Converted token payload stored in [`TokenArena`] when a token cannot use the zero-copy
 /// source slice fast path (`Tok::val_idx == u32::MAX`).
 #[derive(Debug, Clone)]
@@ -163,6 +175,9 @@ pub(crate) struct Ids {
     to_tso: u32,
     optionally_enclosed_by: u32,
     full_join_type: u32,
+    // optimizer hint position
+    for_kwd: u32,
+    binding: u32,
 }
 
 impl TokenTable {
@@ -229,6 +244,8 @@ impl TokenTable {
             to_tso: id("toTSO"),
             optionally_enclosed_by: id("optionallyEnclosedBy"),
             full_join_type: id("fullJoinType"),
+            for_kwd: id("forKwd"),
+            binding: id("binding"),
         };
         let hinted = HINTED_TOKENS
             .iter()
@@ -664,6 +681,46 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// The `'+'` case of Go `startWithSlash` (`pkg/parser/lexer.go:575-593`): whether the
+    /// `/*+` comment starting at `start` is an optimizer hint. Go's `lastKeyword`,
+    /// `lastKeyword2` and `lastKeyword3` are the keyword ids of the last three tokens
+    /// returned (`0` for a token that is not a keyword); here they are the last three tokens
+    /// pushed, whose ids are keyword ids exactly when Go records them (`isTokenIdentifier`).
+    /// Go's `keepHint` is only set by the digester (`Normalize` with `KeepHint`), whose
+    /// lexer warnings are never read, so it is not kept here.
+    // go-part: pkg/parser/lexer.go startWithSlash (the '/*+' optimizer hint case) L1
+    fn optimizer_hint_at(&mut self, start: usize) -> bool {
+        let n = self.out.len();
+        let last_keyword = |k: usize| n.checked_sub(k).map(|i| self.out[i].id);
+        if last_keyword(1).is_some_and(|id| self.tt.hinted.contains(&id)) {
+            // only recognize optimizers hints directly followed by certain
+            // keywords like SELECT, INSERT, etc., only a special case "FOR UPDATE" needs to be handled
+            // we will report a warning in order to match MySQL's behavior, but the hint content will be ignored
+            if last_keyword(2) == Some(self.tt.t.for_kwd) {
+                if last_keyword(3) == Some(self.tt.t.binding) {
+                    // special case of `create binding for update`
+                    return true;
+                }
+                // `ParseErrorWith(s.r.data(&pos), s.r.p.Line)`: the text read so far is `/*+`.
+                let line = 1 + self.s[..self.p].iter().filter(|&&c| c == b'\n').count();
+                self.warnings.push(Diagnostic {
+                    msg: parse_error_with(&self.s[start..self.p + 1], line),
+                    pos: start,
+                    code: 0,
+                });
+                return false;
+            }
+            return true;
+        }
+        // s.AppendWarn(ErrWarnOptimizerHintWrongPos)
+        self.warnings.push(Diagnostic {
+            msg: crate::ctx::tidb_message(tidb_base::mysql::ErrWarnOptimizerHintWrongPos, vec![]),
+            pos: start,
+            code: tidb_base::mysql::ErrWarnOptimizerHintWrongPos,
+        });
+        false
+    }
+
     fn skip_line(&mut self) {
         while self.p < self.s.len() && self.s[self.p] != b'\n' {
             self.p += 1;
@@ -704,11 +761,7 @@ impl<'a> Lexer<'a> {
             }
             _ => {}
         }
-        let is_hint = self.peek() == b'+'
-            && self
-                .out
-                .last()
-                .is_some_and(|tk| self.tt.hinted.contains(&tk.id));
+        let is_hint = self.peek() == b'+' && self.optimizer_hint_at(start);
         match self.s[self.p..].windows(2).position(|w| w == b"*/") {
             Some(k) => self.p += k + 2,
             None => {
