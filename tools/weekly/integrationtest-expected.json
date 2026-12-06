@@ -119,16 +119,6 @@
     "reason": "SET default_storage_engine = @@GLOBAL.default_storage_engine (a value expression) rejected by the prototype's SET",
     "issue": "#810"
   },
-  "expression/builtin:491": {
-    "class": "bug",
-    "reason": "column length metadata of the literal",
-    "issue": "#191"
-  },
-  "expression/builtin:492": {
-    "class": "bug",
-    "reason": "column length metadata of the literal",
-    "issue": "#191"
-  },
   "expression/builtin:963": {
     "class": "bug",
     "reason": "result column name of a literal",
