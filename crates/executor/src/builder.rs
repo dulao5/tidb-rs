@@ -515,7 +515,7 @@ impl ExecutorBuilder {
     }
 
     /// buildExplain builds an explain executor.
-    // go: executorBuilder.buildExplain L2 (non-ANALYZE only; renders Explain rows up front via Explain.RenderResult so ExplainExec does not hold SessionContext or mutate shared plans)
+    // go: executorBuilder.buildExplain L2 (non-ANALYZE only; of building the target plan only its plan writes are made, on a private copy; renders Explain rows up front via Explain.RenderResult so ExplainExec does not hold SessionContext or mutate shared plans)
     fn build_explain(
         &mut self,
         sctx: &mut dyn SessionContext,
@@ -531,13 +531,25 @@ impl ExecutorBuilder {
             v.id() as isize,
             Vec::new(),
         );
+        // Go builds the target plan's executor here ("to get partition pruning"); building
+        // writes into the plan, which the rendered rows show. The planner makes those writes
+        // on a private copy of the target plan (the executor never writes a plan).
+        let mut v = v.clone();
+        if let Err(err) = v.apply_target_build_writes(
+            vars.stmt_ctx(),
+            tidb_base::mysql::SQLMode(vars.sql_mode),
+            vars.connection_id,
+        ) {
+            self.err = Some(err);
+            return None;
+        }
         let plan_ctx = parts.plan_ctx(vars);
         let rendered = v.render_result(&plan_ctx);
         if v.analyze {
             self.err = rendered.err();
             return None;
         }
-        Some(Box::new(ExplainExec::new(base, v.clone(), None, rendered)))
+        Some(Box::new(ExplainExec::new(base, v, None, rendered)))
     }
 
     // go: executorBuilder.buildLimit L1 [M-INT]

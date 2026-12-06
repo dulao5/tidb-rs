@@ -989,6 +989,25 @@ impl BatchPointGetPlan {
         }
         Ok((out, false))
     }
+
+    /// Writes what `PrunePartitionsAndValues` writes into Go's plan: the non-NULL index
+    /// values that match a row, the pruned partition indexes, and (on the handle path only,
+    /// Go's `p.Handles = handles`) the de-duplicated handles. Only a plan nothing else shares
+    /// may be written (N1 §3.4): the EXPLAIN of a statement writes a private copy, as Go's
+    /// `buildExplain` writes the target plan by building its executor.
+    // glue: the plan writes of BatchPointGetPlan.PrunePartitionsAndValues (the values are returned instead, N1 §3.4)
+    pub fn set_pruned_values(&mut self, values: BatchPointGetValues) {
+        let BatchPointGetValues {
+            handles,
+            index_values,
+            partition_idxs,
+        } = values;
+        if self.index_info.is_none() {
+            self.handles = handles;
+        }
+        self.index_values = index_values;
+        self.partition_idxs = partition_idxs;
+    }
 }
 
 // go: isInExplicitPartitions L1

@@ -374,6 +374,43 @@ pub fn json_to_string(j: Option<&[ExplainInfoForEncode]>) -> Result<String, Erro
     Ok(out)
 }
 
+/// The plan writes of building the executor of `p` and its children, on a private copy of
+/// the nodes that change (see [`Explain::apply_target_build_writes`]).
+// glue: the plan writes of executorBuilder.build in executorBuilder.buildExplain (N1 §3.4)
+fn apply_build_writes(
+    p: &mut PhysicalPlanRef,
+    sc: &tidb_sessionctx::stmtctx::StatementContext,
+    sql_mode: tidb_base::mysql::SQLMode,
+    connection_id: u64,
+) -> Result<(), Error> {
+    let mut err = None;
+    crate::physicalop::map_children(p, |mut child| {
+        if err.is_none()
+            && let Err(e) = apply_build_writes(&mut child, sc, sql_mode, connection_id)
+        {
+            err = Some(e);
+        }
+        child
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    if let Some(bpg) = p.as_any().downcast_ref::<BatchPointGetPlan>() {
+        // buildBatchPointGet: `plan.PrunePartitionsAndValues(b.sctx)`; Go writes the plan
+        // only when it does not turn into a table dual (the handles are written last).
+        let (values, is_table_dual) =
+            bpg.prune_partitions_and_values(sc, sql_mode, connection_id)?;
+        if !is_table_dual {
+            crate::physicalop::make_mut_plan(p)
+                .as_any_mut()
+                .downcast_mut::<BatchPointGetPlan>()
+                .expect("a copy of a batch point get")
+                .set_pruned_values(values);
+        }
+    }
+    Ok(())
+}
+
 /// Helper matching Go `buildColumnWithName` (`pkg/planner/core/planbuilder.go:3603`) for EXPLAIN
 /// schema columns.
 // glue: helper matching buildColumnWithName for Explain.prepareSchema
@@ -596,6 +633,31 @@ impl Explain {
         self.set_schema(new_schema(cols));
         self.output_names = names;
         Ok(())
+    }
+
+    /// Go's `executorBuilder.buildExplain` builds the executor of the target plan even when
+    /// it does not run it ("to get partition pruning"), and building writes into the plan
+    /// that `RenderResult` then shows: a batch point get keeps only its de-duplicated handles
+    /// and the index values that match a row (`PrunePartitionsAndValues`, written by
+    /// `buildBatchPointGet`). The target plan may be shared (the instance plan cache, N1
+    /// §3.4), so this writes a private copy of the nodes that change (copy-on-write), which
+    /// the EXPLAIN executor renders. A building error is the EXPLAIN's error, as Go's
+    /// `b.err`. Children are visited before their parent, as Go's builders build the child
+    /// executor first.
+    ///
+    /// Only the batch point get's writes are made: the other plan writes of Go's builders
+    /// are not ported yet (the point get's `PrunePartitions`, issue #809).
+    // glue: the plan writes of executorBuilder.build(v.TargetPlan) in executorBuilder.buildExplain (N1 §3.4: a private copy is written)
+    pub fn apply_target_build_writes(
+        &mut self,
+        sc: &tidb_sessionctx::stmtctx::StatementContext,
+        sql_mode: tidb_base::mysql::SQLMode,
+        connection_id: u64,
+    ) -> Result<(), Error> {
+        let Some(target_plan) = &mut self.target_plan else {
+            return Ok(());
+        };
+        apply_build_writes(target_plan, sc, sql_mode, connection_id)
     }
 
     /// RenderResult renders the explain result as specified format.

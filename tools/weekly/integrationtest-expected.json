@@ -781,18 +781,6 @@
     "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
     "issue": "#809"
   },
-  "planner/core/point_get_plan:43": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
-    "issue": "#809"
-  },
-  "planner/core/point_get_plan:47": {
-    "class": "bug",
-    "category": "explain-only",
-    "reason": "EXPLAIN differs (Point_Get partition name, Batch_Point_Get dedup, IndexMerge intersection, hypothetical index); rows agree",
-    "issue": "#809"
-  },
   "planner/core/rule_join_reorder:106": {
     "class": "bug",
     "category": "existing issue",

@@ -1356,14 +1356,14 @@ fn explain_of_joins_is_go_text() {
                 "4.00",
                 "root",
                 "table:sbtest1",
-                "handle:[3 1 9 3], keep order:false, desc:false",
+                "handle:[3 1 9], keep order:false, desc:false",
             ]],
             &[&[
                 "Batch_Point_Get",
                 "4.00",
                 "root",
                 "table:sbtest1",
-                "handle:[3 1 9 3], keep order:false, desc:false",
+                "handle:[3 1 9], keep order:false, desc:false",
             ]],
         ),
         (
