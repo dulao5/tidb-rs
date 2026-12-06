@@ -15,6 +15,22 @@ pub struct Diagnostic {
     /// `ErrUnknownCharacterSet`, 1115), which Go's `util.SyntaxError` passes to the client
     /// unchanged. `0` for a plain error, which `util.SyntaxError` wraps as `ErrParse` (1064).
     pub code: u16,
+    /// For an error made by `Scanner.Errorf` (a grammar action's `yylex.Errorf`), the scanner
+    /// position when the action ran, which Go's message carries as `line L column C near
+    /// "..."`. `None` for any other diagnostic.
+    pub scan: Option<ScanPos>,
+}
+
+/// The scanner state `Scanner.Errorf` (`pkg/parser/lexer.go:131-141`) reads. goyacc reads the
+/// lookahead before every reduction, so while an action runs the scanner has just returned the
+/// token after the rule (end of input at the end).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanPos {
+    /// `s.lastScanOffset`: byte offset of the lookahead token, where `near "..."` starts.
+    pub last_scan_offset: usize,
+    /// `s.r.p.Offset`: byte offset right after the lookahead token, which gives `line` and
+    /// `column`.
+    pub offset: usize,
 }
 
 // Fields and methods not used by the hand-ported actions yet are kept: they are the targets of
@@ -42,6 +58,8 @@ pub struct Ctx {
     /// How many parameter markers (`?`) the actions built, over the whole input. No Go
     /// counterpart: PREPARE compares it with the markers its AST walk finds (#356).
     pub param_markers: Cell<usize>,
+    /// The scanner position `Scanner.Errorf` reads; the driver sets it before every reduction.
+    pub scan: Cell<ScanPos>,
 }
 
 impl Ctx {
@@ -52,10 +70,6 @@ impl Ctx {
             ..Default::default()
         }
     }
-    /// goyacc `yylex.AppendError(err); return 1`
-    pub fn fail(&self, msg: impl Into<String>, pos: usize) {
-        self.fail_code(0, msg, pos);
-    }
     /// goyacc `yylex.AppendError(terr.GenWithStackByArgs(..)); return 1` for a TiDB error of
     /// MySQL code `code` (see [`Diagnostic::code`]).
     pub fn fail_code(&self, code: u16, msg: impl Into<String>, pos: usize) {
@@ -63,12 +77,9 @@ impl Ctx {
             msg: msg.into(),
             pos,
             code,
+            scan: None,
         });
         self.abort.set(true);
-    }
-    /// goyacc `yylex.AppendError(err)` without `return 1`: the parse continues but fails.
-    pub fn error(&self, msg: impl Into<String>, pos: usize) {
-        self.error_code(0, msg, pos);
     }
     /// goyacc `yylex.AppendError(terr.GenWithStackByArgs(..))` without `return 1`, for a TiDB
     /// error of MySQL code `code` (see [`Diagnostic::code`]).
@@ -77,6 +88,24 @@ impl Ctx {
             msg: msg.into(),
             pos,
             code,
+            scan: None,
+        });
+    }
+    /// goyacc `yylex.AppendError(yylex.Errorf(format, a...)); return 1`.
+    pub fn fail_errorf(&self, msg: impl Into<String>) {
+        self.append_errorf(msg);
+        self.abort.set(true);
+    }
+    /// goyacc `yylex.AppendError(yylex.Errorf(format, a...))` without `return 1`: the parse
+    /// continues but fails. `msg` is the `fmt.Sprintf(format, a...)` part; the position text is
+    /// added from [`Diagnostic::scan`] when the error is formatted (`format_parse_error_parts`).
+    pub fn append_errorf(&self, msg: impl Into<String>) {
+        let scan = self.scan.get();
+        self.errors.borrow_mut().push(Diagnostic {
+            msg: msg.into(),
+            pos: scan.last_scan_offset,
+            code: 0,
+            scan: Some(scan),
         });
     }
     #[allow(dead_code)]
@@ -85,6 +114,7 @@ impl Ctx {
             msg: msg.into(),
             pos,
             code: 0,
+            scan: None,
         });
     }
 }

@@ -176,7 +176,7 @@ pub fn go_utf8_replace_per_byte(bytes: &[u8]) -> String {
 
 /// Statistics of the generated LR tables (states, table sizes, reducer count; informational).
 pub const TABLE_STATS: &str = token_map::BUILD_REPORT;
-pub use ctx::Diagnostic;
+pub use ctx::{Diagnostic, ScanPos};
 pub use restore::restore_window_spec_raw;
 pub use span::Span;
 pub use tidb_base::mysql::SQLMode;
@@ -587,7 +587,18 @@ pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec
         }
         ParseError::Lex { start, pos, .. } => ((*start).min(sql.len()), (*pos).min(sql.len())),
         ParseError::Semantic(d) if d.code != 0 => return (d.code, d.msg.as_bytes().to_vec()),
+        ParseError::Semantic(Diagnostic {
+            scan: Some(scan), ..
+        }) => (
+            scan.last_scan_offset.min(sql.len()),
+            scan.offset.min(sql.len()),
+        ),
         ParseError::Semantic(d) => return (tidb_base::errno::ErrParse, d.msg.as_bytes().to_vec()),
+    };
+    // The `fmt.Sprintf(format, a...)` text of a grammar action's `yylex.Errorf`.
+    let errorf_msg = match err {
+        ParseError::Semantic(d) => d.msg.as_str(),
+        _ => "",
     };
 
     // Exact port of Go `reader.inc()` (`pkg/parser/lexer.go:1103-1110`).
@@ -613,10 +624,13 @@ pub fn format_parse_error_parts_bytes(sql: &[u8], err: &ParseError) -> (u16, Vec
     let prefix = format!(
         "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {col} near \""
     );
-    let mut msg = Vec::with_capacity(prefix.len() + near.len() + 2 + len_str.len());
+    let mut msg =
+        Vec::with_capacity(prefix.len() + near.len() + errorf_msg.len() + 2 + len_str.len());
     msg.extend_from_slice(prefix.as_bytes());
     msg.extend_from_slice(near);
-    msg.extend_from_slice(b"\" ");
+    msg.push(b'"');
+    msg.extend_from_slice(errorf_msg.as_bytes());
+    msg.push(b' ');
     msg.extend_from_slice(len_str.as_bytes());
     (tidb_base::errno::ErrParse, msg)
 }
@@ -669,7 +683,18 @@ pub fn format_parse_error_parts(sql: &str, err: &ParseError) -> (u16, String) {
         }
         ParseError::Lex { start, pos, .. } => ((*start).min(sql.len()), (*pos).min(sql.len())),
         ParseError::Semantic(d) if d.code != 0 => return (d.code, d.msg.clone()),
+        ParseError::Semantic(Diagnostic {
+            scan: Some(scan), ..
+        }) => (
+            scan.last_scan_offset.min(sql.len()),
+            scan.offset.min(sql.len()),
+        ),
         ParseError::Semantic(d) => return (tidb_base::errno::ErrParse, d.msg.clone()),
+    };
+    // The `fmt.Sprintf(format, a...)` text of a grammar action's `yylex.Errorf`.
+    let errorf_msg = match err {
+        ParseError::Semantic(d) => d.msg.as_str(),
+        _ => "",
     };
 
     // Exact port of Go `reader.inc()` (`pkg/parser/lexer.go:1103-1110`).
@@ -695,7 +720,7 @@ pub fn format_parse_error_parts(sql: &str, err: &ParseError) -> (u16, String) {
         (rest, String::new())
     };
     let msg = format!(
-        "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {col} near \"{near}\" {len_str}"
+        "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {col} near \"{near}\"{errorf_msg} {len_str}"
     );
     (tidb_base::errno::ErrParse, msg)
 }
@@ -782,6 +807,85 @@ mod format_and_span_tests {
             tail.len()
         );
         assert_eq!(long_msg, expected);
+    }
+
+    #[test]
+    fn format_errorf_action_error_matches_go_v858() {
+        // A grammar action's `yylex.Errorf(...)` carries the scanner position when the action
+        // ran: the lookahead token after the rule (`near ""` at the end of input), then the
+        // action's text. Whole messages checked against a live Go TiDB v8.5.8.
+        let prefix = "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use";
+        let range = "is out of range [–9223372036854775808,9223372036854775807]";
+        let cases = [
+            (
+                "SELECT CAST(1 AS VECTOR<DOUBLE>)",
+                "line 1 column 32 near \")\"Only VECTOR is supported for now ".to_string(),
+            ),
+            (
+                "SELECT CAST(1 AS VECTOR<DOUBLE>(3))",
+                "line 1 column 35 near \")\"Only VECTOR is supported for now ".to_string(),
+            ),
+            (
+                "SELECT CAST(1 AS\n VECTOR<DOUBLE>\n  )",
+                "line 3 column 4 near \")\"Only VECTOR is supported for now ".to_string(),
+            ),
+            // The VECTOR action does not `return 1`: the later syntax error is not reported.
+            (
+                "SELECT CAST(1 AS VECTOR<DOUBLE>) FROM",
+                "line 1 column 32 near \") FROM\"Only VECTOR is supported for now ".to_string(),
+            ),
+            (
+                "SHOW IMPORT JOB 9223372036854775808",
+                format!("line 1 column 35 near \"\"9223372036854775808 {range} "),
+            ),
+            // `%d` of the number: no leading zeros.
+            (
+                "SHOW IMPORT JOB 009223372036854775808",
+                format!("line 1 column 37 near \"\"9223372036854775808 {range} "),
+            ),
+            (
+                "SHOW DISTRIBUTION JOB 18446744073709551615 x",
+                format!("line 1 column 44 near \"x\"18446744073709551615 {range} "),
+            ),
+            // Int64Num inside a statement whose action is not ported yet.
+            (
+                "ADMIN SHOW DDL JOBS 9223372036854775808",
+                format!("line 1 column 39 near \"\"9223372036854775808 {range} "),
+            ),
+            (
+                "SELECT SETVAL(s, -9223372036854775809)",
+                "line 1 column 38 near \")\"the Signed Value should be at the range of [-9223372036854775808, 9223372036854775807]. ".to_string(),
+            ),
+        ];
+        for (sql, tail) in cases {
+            let err = parse(sql, &ParseOptions::default()).unwrap_err();
+            let want = format!("{prefix} {tail}");
+            assert_eq!(
+                format_parse_error_parts(sql, &err),
+                (tidb_base::errno::ErrParse, want.clone()),
+                "sql={sql:?}"
+            );
+            assert_eq!(
+                format_parse_error_parts_bytes(sql.as_bytes(), &err),
+                (tidb_base::errno::ErrParse, want.into_bytes()),
+                "sql={sql:?}"
+            );
+        }
+
+        // More than 2048 bytes after the lookahead: `near` is cut, `(total length N)` follows
+        // the action's text.
+        let rest = format!(") FROM {}", "a".repeat(2100));
+        let sql = format!("SELECT CAST(1 AS VECTOR<DOUBLE>{rest}");
+        let err = parse(&sql, &ParseOptions::default()).unwrap_err();
+        let want = format!(
+            "{prefix} line 1 column 32 near \"{}\"Only VECTOR is supported for now (total length {})",
+            &rest[..2048],
+            rest.len()
+        );
+        assert_eq!(
+            format_parse_error_parts(&sql, &err),
+            (tidb_base::errno::ErrParse, want)
+        );
     }
 
     #[test]
