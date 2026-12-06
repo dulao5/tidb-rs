@@ -175,11 +175,6 @@
     "reason": "same message, error code 1064 instead of 1115",
     "issue": "#188"
   },
-  "expression/builtin:963": {
-    "class": "bug",
-    "reason": "result column name of a literal",
-    "issue": "#190"
-  },
   "expression/time:296": {
     "class": "bug",
     "category": "existing issue",
