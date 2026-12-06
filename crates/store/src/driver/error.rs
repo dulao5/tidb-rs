@@ -303,6 +303,22 @@ pub fn store_signal_to_error(signal: KillSignal) -> Error {
     store_signal_to_error_with_conn(signal, None)
 }
 
+/// The error of `pdOracle.GetExternalTimestamp` as the domain hook returns it. Go's PD client
+/// turns a PD response-header error into `errors.New("[pd]" + resErr.Message)` and nothing
+/// above it (client-go oracle, `Domain.getExternalTimestamp`) wraps it, so the SQL error is
+/// `1105` with that text. The fork returns the header message bare as
+/// `Error::PdClientError`; the `[pd]` prefix is added here. Other client-rust errors (gRPC
+/// transport, PD unreachable) go through [`to_tidb_err`], which keeps their message.
+// glue: PD client GetExternalTimestamp header-error text ("[pd]" + message) for the fork's PdClientError
+pub fn external_timestamp_err(err: TiKVError) -> Error {
+    if let TiKVError::Client(e) = &err
+        && let tikv_client::Error::PdClientError(msg) = &**e
+    {
+        return tidb_base::errors::new(format!("[pd]{msg}"));
+    }
+    to_tidb_err(err)
+}
+
 /// ToTiDBErr checks and converts a tikv error to a tidb error.
 ///
 /// Go's checks in Go's order; the ones whose client-go error client-rust never returns are
@@ -598,5 +614,27 @@ mod tests {
         let rendered = err.to_string();
         assert_eq!(rendered, "[tikv:9001]PD server timeout: ");
         assert!(!rendered.contains(".rs:") && !rendered.contains("Member {"));
+    }
+    #[test]
+    fn external_timestamp_pd_header_error_gets_pd_prefix() {
+        let err = external_timestamp_err(
+            tikv_client::Error::PdClientError("external timestamp unavailable".to_owned()).into(),
+        );
+        // A plain Go error, not a *terror.Error: the server writes it as 1105 with
+        // `err.Error()` as the message.
+        assert!(!err.is_normalized());
+        assert_eq!(err.error(), b"[pd]external timestamp unavailable".to_vec());
+    }
+
+    #[test]
+    fn external_timestamp_other_errors_go_through_to_tidb_err() {
+        let err = external_timestamp_err(
+            tikv_client::Error::BackoffExhausted {
+                kind: BackoffType::PdRpc,
+                last: Box::new(tikv_client::Error::PdClientError("unreachable".to_owned())),
+            }
+            .into(),
+        );
+        assert!(ErrPDServerTimeout.equal(&err));
     }
 }

@@ -296,6 +296,14 @@ impl PdOracle {
         Ok(())
     }
 
+    /// `GetExternalTimestamp`: the cluster's external timestamp read from the PD leader
+    /// (`client-go/oracle/oracles/pd.go:638-640` forwards to the PD client). PD answers `0`
+    /// when none was set.
+    // go-l3: ADR-0008 client-go oracle/oracles pdOracle.GetExternalTimestamp
+    pub async fn get_external_timestamp(&self) -> Result<u64, TiKVError> {
+        Ok(self.store.client.get_external_timestamp().await?)
+    }
+
     /// `ValidateReadTS`: verifies `read_ts` does not exceed PD's latest allocated TSO
     /// (`client-go/oracle/oracles/pd.go:667-714`), preserving `ErrFutureTSRead` /
     /// `ErrLatestStaleRead` / out-of-range error strings verbatim.
@@ -355,6 +363,17 @@ impl Oracle for PdOracle {
     ) -> Result<(), Error> {
         PdOracle::set_low_resolution_timestamp_update_interval(self, interval)
             .map_err(super::error::to_tidb_err)
+    }
+
+    // glue: dispatch (client-go pdOracle.GetExternalTimestamp)
+    fn get_external_timestamp(&self) -> TsFuture {
+        let oracle = self.clone();
+        Box::pin(async move {
+            oracle
+                .get_external_timestamp()
+                .await
+                .map_err(super::error::external_timestamp_err)
+        })
     }
 
     // glue: dispatch (client-go pdOracle.ValidateReadTS)

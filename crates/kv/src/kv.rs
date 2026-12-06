@@ -957,6 +957,18 @@ pub trait Oracle: Send + Sync {
     ) -> KvFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+
+    /// `GetExternalTimestamp(ctx)`: the cluster's external timestamp kept by PD
+    /// (`@@global.tidb_external_ts`). An oracle without one (the test doubles) reports an
+    /// error instead of a made-up value.
+    // glue: interface method oracle.Oracle.GetExternalTimestamp
+    fn get_external_timestamp(&self) -> TsFuture {
+        Box::pin(async {
+            Err(tidb_base::errors::new(
+                "GetExternalTimestamp is not supported by this oracle",
+            ))
+        })
+    }
 }
 
 /// Pure-Rust TLS material returned by [`EtcdBackend::tls_config`] so `tidb-kv` (N0 rank 5)

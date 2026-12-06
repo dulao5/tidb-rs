@@ -2,13 +2,16 @@
 //!
 //! Domain-level system variable callbacks (`pkg/domain/domain_sysvars.go`).
 //!
-//! Part 2c wires [`Domain::init_domain_sys_vars`] and [`Domain::set_low_resolution_tso_update_interval`]
-//! to `hook_state::SetLowResolutionTSOUpdateInterval`; the remaining `domain_sysvars.go`
-//! hooks belong to `D06.5` Part 2c.
+//! [`Domain::init_domain_sys_vars`] registers `hook_state::SetLowResolutionTSOUpdateInterval`
+//! ([`Domain::set_low_resolution_tso_update_interval`]) and `hook_state::GetExternalTimestamp`
+//! ([`Domain::get_external_timestamp`]); the remaining `domain_sysvars.go` hooks belong to the
+//! domain block (D06.5) Part 2c. `SetExternalTimestamp` writes PD and stays fenced on the
+//! read-only node.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use tidb_base::Error;
 use tidb_kv::kv::Storage;
 
@@ -25,14 +28,93 @@ pub(crate) fn set_low_resolution_tso_update_interval_on_store(
     Ok(())
 }
 
+// glue: runs `store.GetOracle().GetExternalTimestamp(ctx)` for the synchronous sysvar hook
+pub(crate) fn get_external_timestamp_on_store(
+    store: &dyn Storage,
+    ctrl: Option<tokio::runtime::Handle>,
+) -> Result<u64, Error> {
+    let Some(oracle) = store.get_oracle() else {
+        return Err(tidb_base::errors::new(
+            "GetExternalTimestamp: the store has no oracle",
+        ));
+    };
+    wait_on_ctrl_runtime(oracle.get_external_timestamp(), ctrl)
+}
+
+/// Registers `hook_state::GetExternalTimestamp` (Go `variable.GetExternalTimestamp`) to read
+/// through `store`'s oracle, with the request run on the runtime `ctrl` names. The domain
+/// registers it in [`Domain::init_domain_sys_vars`]; the server binary also registers it over
+/// its control-plane store when it runs without a domain, since the hook is called by every
+/// `@@global.tidb_external_ts` read (Go always has a domain).
+// glue: shared GetExternalTimestamp registration (Domain.initDomainSysVars and the domain-less server)
+pub fn register_get_external_timestamp(
+    store: std::sync::Weak<dyn Storage>,
+    ctrl: impl Fn() -> Option<tokio::runtime::Handle> + Send + Sync + 'static,
+) {
+    let get_ext: Arc<dyn Fn() -> Result<u64, Error> + Send + Sync> = Arc::new(move || {
+        let Some(store) = store.upgrade() else {
+            return Err(tidb_base::errors::new(
+                "GetExternalTimestamp: the store is closed",
+            ));
+        };
+        get_external_timestamp_on_store(&*store, ctrl())
+    });
+    *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = Some(get_ext);
+}
+
+/// Waits for `fut` from synchronous code, which may itself run on a runtime worker (the
+/// sysvar `GetGlobal` hooks are synchronous, as in Go where the goroutine blocks on the PD
+/// RPC). The future runs on the control-plane runtime (`ctrl`), where the domain store's PD
+/// connections live; without one (a domain that was never started), or when the caller is
+/// itself on the control runtime (waiting there would park one of its own workers on its own
+/// work), it runs on a scoped thread with its own current-thread runtime.
+///
+/// Cost versus Go: the caller's OS thread blocks for the whole request, where Go parks only a
+/// goroutine. During a PD leader change the fork's PD client retries for about 5 s or more
+/// before it answers, so one session thread can be held that long. That is accepted because
+/// only `@@global.tidb_external_ts` reads take this path, and they are rare.
+// glue: sync-over-async bridge for a blocking Go call made from a synchronous hook
+fn wait_on_ctrl_runtime<T: Send + 'static>(
+    fut: BoxFuture<'static, Result<T, Error>>,
+    ctrl: Option<tokio::runtime::Handle>,
+) -> Result<T, Error> {
+    let on_ctrl = |ctrl: &tokio::runtime::Handle| {
+        tokio::runtime::Handle::try_current().is_ok_and(|cur| cur.id() == ctrl.id())
+    };
+    if let Some(ctrl) = ctrl.filter(|ctrl| !on_ctrl(ctrl)) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        ctrl.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        return rx.recv().unwrap_or_else(|_| {
+            Err(tidb_base::errors::new(
+                "GetExternalTimestamp: the control runtime dropped the request",
+            ))
+        });
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| tidb_base::errors::new(e.to_string()))?
+                .block_on(fut)
+        })
+        .join()
+        .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
+}
+
 impl Domain {
     /// Initializes domain-bound global system variable callbacks (`variable.SetLowResolutionTSOUpdateInterval`).
     ///
     /// Uses a `Weak` reference to `self.store` so closing and dropping the domain releases
     /// storage handles cleanly without reference cycles.
-    // go: Domain.initDomainSysVars L2 (registers SetLowResolutionTSOUpdateInterval; remaining domain sysvar hooks deferred to D06.5 Part 2c)
+    // go: Domain.initDomainSysVars L2 (registers SetLowResolutionTSOUpdateInterval and GetExternalTimestamp; SetExternalTimestamp is a PD write fenced on the read-only node; remaining domain sysvar hooks deferred to D06.5 Part 2c)
     pub fn init_domain_sys_vars(&self) {
         let store = self.store();
+        let ctrl_slot = Arc::clone(&self.ctrl_handle);
+        register_get_external_timestamp(Arc::downgrade(&store), move || ctrl_slot.read().clone());
         let weak_store = Arc::downgrade(&store);
         let cb: Arc<dyn Fn(Duration) -> Result<(), Error> + Send + Sync> =
             Arc::new(move |interval: Duration| {
@@ -43,6 +125,13 @@ impl Domain {
             });
         *tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval.write() =
             Some(cb);
+    }
+
+    /// Reads the cluster's external timestamp from PD (`@@global.tidb_external_ts`).
+    // go: Domain.getExternalTimestamp L1
+    pub fn get_external_timestamp(&self) -> Result<u64, Error> {
+        let ctrl = self.ctrl_handle.read().clone();
+        get_external_timestamp_on_store(&*self.store(), ctrl)
     }
 
     /// Updates `tidb_low_resolution_tso_update_interval` on this domain's store oracle.
@@ -125,6 +214,7 @@ mod tests {
 
     struct SpyOracle {
         last_interval_ms: AtomicU64,
+        external_ts: AtomicU64,
     }
     impl Oracle for SpyOracle {
         fn get_timestamp_async(&self, _: &str) -> TsFuture {
@@ -143,6 +233,17 @@ mod tests {
             self.last_interval_ms
                 .store(interval.as_millis() as u64, Ordering::SeqCst);
             Ok(())
+        }
+        fn get_external_timestamp(&self) -> TsFuture {
+            let ts = self.external_ts.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if ts == u64::MAX {
+                    return Err(tidb_base::errors::new("[pd]external timestamp unavailable"));
+                }
+                // Yield once so the wait really crosses a runtime turn.
+                tokio::task::yield_now().await;
+                Ok(ts)
+            })
         }
     }
 
@@ -211,6 +312,7 @@ mod tests {
 
         let oracle = Arc::new(SpyOracle {
             last_interval_ms: AtomicU64::new(0),
+            external_ts: AtomicU64::new(0),
         });
         let store: Arc<dyn Storage> = Arc::new(OracleStore {
             oracle: Arc::clone(&oracle),
@@ -231,5 +333,81 @@ mod tests {
         assert_eq!(oracle.last_interval_ms.load(Ordering::SeqCst), 750);
 
         *tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval.write() = prev_cb;
+    }
+
+    #[test]
+    fn init_domain_sys_vars_wires_get_external_timestamp() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap();
+        let prev_ext = tidb_sessionctx::variable::hook_state::GetExternalTimestamp
+            .write()
+            .take();
+        let prev_tso = tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval
+            .read()
+            .clone();
+
+        let oracle = Arc::new(SpyOracle {
+            last_interval_ms: AtomicU64::new(0),
+            external_ts: AtomicU64::new(19980613),
+        });
+        let store: Arc<dyn Storage> = Arc::new(OracleStore {
+            oracle: Arc::clone(&oracle),
+        });
+        let domain = new_domain(store);
+        assert!(
+            tidb_sessionctx::variable::hook_state::GetExternalTimestamp
+                .read()
+                .is_some()
+        );
+
+        let sv = tidb_sessionctx::variable::variable::get_sys_var("tidb_external_ts").unwrap();
+        let mut vars = SessionVars::new(Box::new(NoopVarsAccessor));
+        // No control runtime yet: the read runs on a scoped thread.
+        assert_eq!(sv.get_global_from_hook(&mut vars).unwrap(), "19980613");
+
+        // With the control runtime set, the read runs there, also when the caller is itself a
+        // current-thread runtime worker.
+        let ctrl_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        *domain.ctrl_handle.write() = Some(ctrl_rt.handle().clone());
+        oracle.external_ts.store(42, Ordering::SeqCst);
+        let data_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let got = data_rt.block_on(async {
+            let mut vars = SessionVars::new(Box::new(NoopVarsAccessor));
+            sv.get_global_from_hook(&mut vars)
+        });
+        assert_eq!(got.unwrap(), "42");
+        assert_eq!(domain.get_external_timestamp().unwrap(), 42);
+
+        // Called on the control runtime's only worker: without the guard the worker would
+        // wait for a task queued behind itself and never return.
+        oracle.external_ts.store(7, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sv_on_ctrl = sv.clone();
+        ctrl_rt.spawn(async move {
+            let mut vars = SessionVars::new(Box::new(NoopVarsAccessor));
+            let _ = tx.send(sv_on_ctrl.get_global_from_hook(&mut vars));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the hook must not wait on its own control-runtime worker");
+        assert_eq!(got.unwrap(), "7");
+
+        // The oracle error reaches the statement unchanged.
+        oracle.external_ts.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(
+            sv.get_global_from_hook(&mut vars).unwrap_err().to_string(),
+            "[pd]external timestamp unavailable"
+        );
+
+        drop(domain);
+        *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() = prev_ext;
+        *tidb_sessionctx::variable::hook_state::SetLowResolutionTSOUpdateInterval.write() =
+            prev_tso;
     }
 }

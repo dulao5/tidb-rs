@@ -676,10 +676,7 @@ pub(super) fn sg_tidb_external_ts(s: &mut SessionVars, val: &str) -> Result<(), 
 
 // go-part: defaultSysVars (sysvar.go:L2940 tidb_external_ts GetGlobal closure) L1
 pub(super) fn gg_tidb_external_ts(_s: &mut SessionVars) -> Result<String, Error> {
-    let ts = match GetExternalTimestamp.read().as_ref() {
-        Some(f) => f()?,
-        None => 0,
-    };
+    let ts = registered(&GetExternalTimestamp)()?;
     Ok((ts as i64).to_string())
 }
 
@@ -1034,6 +1031,55 @@ mod tests {
         fn uses_cached_globals(&self) -> bool {
             self.cached
         }
+    }
+
+    #[test]
+    fn external_ts_get_global_calls_the_registered_hook_and_panics_when_unset() {
+        use std::sync::Arc;
+
+        use crate::variable::hook_state::GetExternalTimestamp;
+
+        let sv = get_sys_var("tidb_external_ts").unwrap();
+        let new_vars = || {
+            SessionVars::new(Box::new(StubGlobalAccessor {
+                cached: false,
+                vals: HashMap::new(),
+            }))
+        };
+        let prev = GetExternalTimestamp.write().take();
+
+        // Go calls the nil package-level func value: a nil-pointer panic, never "0".
+        let unset = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut vars = new_vars();
+            let _ = sv.get_global_from_hook(&mut vars);
+        }))
+        .unwrap_err();
+        assert_eq!(
+            unset.downcast_ref::<String>().map(String::as_str),
+            Some("runtime error: invalid memory address or nil pointer dereference")
+        );
+
+        *GetExternalTimestamp.write() = Some(Arc::new(|| Ok(19980613)));
+        assert_eq!(
+            sv.get_global_from_hook(&mut new_vars()).unwrap(),
+            "19980613"
+        );
+
+        // strconv.Itoa(int(ts)) wraps a uint64 above MaxInt64.
+        *GetExternalTimestamp.write() = Some(Arc::new(|| Ok(u64::MAX)));
+        assert_eq!(sv.get_global_from_hook(&mut new_vars()).unwrap(), "-1");
+
+        *GetExternalTimestamp.write() = Some(Arc::new(|| {
+            Err(tidb_base::errors::new("[pd]external timestamp unavailable"))
+        }));
+        assert_eq!(
+            sv.get_global_from_hook(&mut new_vars())
+                .unwrap_err()
+                .to_string(),
+            "[pd]external timestamp unavailable"
+        );
+
+        *GetExternalTimestamp.write() = prev;
     }
 
     #[test]
