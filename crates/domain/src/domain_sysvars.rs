@@ -65,14 +65,23 @@ pub fn register_get_external_timestamp(
 /// Waits for `fut` from synchronous code, which may itself run on a runtime worker (the
 /// sysvar `GetGlobal` hooks are synchronous, as in Go where the goroutine blocks on the PD
 /// RPC). The future runs on the control-plane runtime (`ctrl`), where the domain store's PD
-/// connections live; without one (a domain that was never started) it runs on a scoped
-/// thread with its own current-thread runtime.
+/// connections live; without one (a domain that was never started), or when the caller is
+/// itself on the control runtime (waiting there would park one of its own workers on its own
+/// work), it runs on a scoped thread with its own current-thread runtime.
+///
+/// Cost versus Go: the caller's OS thread blocks for the whole request, where Go parks only a
+/// goroutine. During a PD leader change the fork's PD client retries for about 5 s or more
+/// before it answers, so one session thread can be held that long. That is accepted because
+/// only `@@global.tidb_external_ts` reads take this path, and they are rare.
 // glue: sync-over-async bridge for a blocking Go call made from a synchronous hook
 fn wait_on_ctrl_runtime<T: Send + 'static>(
     fut: BoxFuture<'static, Result<T, Error>>,
     ctrl: Option<tokio::runtime::Handle>,
 ) -> Result<T, Error> {
-    if let Some(ctrl) = ctrl {
+    let on_ctrl = |ctrl: &tokio::runtime::Handle| {
+        tokio::runtime::Handle::try_current().is_ok_and(|cur| cur.id() == ctrl.id())
+    };
+    if let Some(ctrl) = ctrl.filter(|ctrl| !on_ctrl(ctrl)) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         ctrl.spawn(async move {
             let _ = tx.send(fut.await);
@@ -374,6 +383,20 @@ mod tests {
         });
         assert_eq!(got.unwrap(), "42");
         assert_eq!(domain.get_external_timestamp().unwrap(), 42);
+
+        // Called on the control runtime's only worker: without the guard the worker would
+        // wait for a task queued behind itself and never return.
+        oracle.external_ts.store(7, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sv_on_ctrl = sv.clone();
+        ctrl_rt.spawn(async move {
+            let mut vars = SessionVars::new(Box::new(NoopVarsAccessor));
+            let _ = tx.send(sv_on_ctrl.get_global_from_hook(&mut vars));
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the hook must not wait on its own control-runtime worker");
+        assert_eq!(got.unwrap(), "7");
 
         // The oracle error reaches the statement unchanged.
         oracle.external_ts.store(u64::MAX, Ordering::SeqCst);
