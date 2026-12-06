@@ -781,6 +781,17 @@ mod format_and_span_tests {
             ),
             ("describe t 'I%'", "line 1 column 15 near \"'I%'\" "),
             ("describe t I%", "line 1 column 13 near \"%\" "),
+            // Tokens the lexer fuses (`Scanner.Lex`, pkg/parser/lexer.go): `near` starts at the
+            // last fused word, where Go moves `lastScanOffset`.
+            ("select 1 as of", "line 1 column 14 near \"of\" "),
+            (
+                "select * from t optionally enclosed by",
+                "line 1 column 38 near \"by\" ",
+            ),
+            (
+                "select 1 to timestamp '2020-01-01'",
+                "line 1 column 21 near \"timestamp '2020-01-01'\" ",
+            ),
         ];
         for (sql, expected_tail) in cases {
             let err = parse(sql, &ParseOptions::default()).unwrap_err();

@@ -1128,9 +1128,10 @@ impl<'a> Lexer<'a> {
             };
             match fused {
                 Some((id, n)) => {
+                    // Go moves `lastScanOffset` and `v.offset` to the last fused word.
                     o.push(Tok {
                         id,
-                        start: a.start,
+                        start: v[i + n - 1].start,
                         end: v[i + n - 1].end,
                         val_idx: u32::MAX,
                     });
