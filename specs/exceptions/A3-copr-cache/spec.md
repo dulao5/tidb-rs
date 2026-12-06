@@ -137,6 +137,8 @@
 ### 5.2 性能
 
 - TPC-H SF1 Q3（playground，1 PD、1 TiKV），热身后墙钟时间与 TiDB CPU **≤ 1.0 × Go v8.5.8 默认配置（两边都开 cache）**；同时报告 TiKV CPU 与命中率（EXPLAIN ANALYZE 的 `copr_cache_hit_ratio`）。
+- 测量方法：两边的缓存要有相同的历史。也就是两边同时重启，交替跑相同的热身，然后用交替顺序计时。paging 序号 > 50 的页不放入，而序号取决于每次执行的发出顺序，所以哪些页留在缓存里取决于缓存建好以来的全部执行。缓存历史不同时，同一条查询的 TiKV CPU 可以相差 1.4–1.8 倍（D07.4 §5.2）。
+- 门槛不依赖 region bucket：playground 的 TiKV 没有 bucket，Go 与 tidb-rs 的任务切分相同（D07.4 §5.2）。
 - 两边都关（`capacity-mb = 0`）时 Q3 与 8 条验收查询不退化（相对本块之前的 tidb-rs）。
 - 结果行与 EXPLAIN（去掉 estRows / 执行信息）与 Go 相同。
 

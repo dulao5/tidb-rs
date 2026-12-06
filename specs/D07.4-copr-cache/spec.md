@@ -92,9 +92,50 @@ Go `handleCopPagingResult` 在 `handleCopResponse` 返回之后读 `resp.pbResp.
 | 两边 cache 开 | 0.251 s | 0.254 s | 1.011（ABBA 8 块 1.011） | 0.895 | 0.988 | 0.28 / 0.25 |
 | 两边 cache 关 | 0.528 s | 0.526 s | 0.995（ABBA 8 块 0.994） | 0.835 | 0.995 | 0 / 0 |
 
-  结果行、列名、EXPLAIN（brief）与 Go 相同。cache 开时墙钟比 1.011，**没有达到 ≤ 1.0 的门槛**（TiDB CPU 达到）。命中率差别来自 D07.2 §6.3 第 2 条（client-rust 没有 region bucket）：Go 按 bucket 把 `orders` 扫描切成更多任务（每次 33 个响应、21 个命中），tidb-rs 按 region 切（23 个响应、19 个命中）；单表 `customer` 扫描两边的命中数相同。剩余的 1% 是否来自任务切分的不同，还没有定位。
+  结果行、列名、EXPLAIN（brief）与 Go 相同。cache 开时墙钟比 1.011（TiDB CPU 达到门槛）。**更正**：当时把命中率差别归因于 region bucket，这是错的，见 §5.2：这个 TiKV 上没有 bucket，两边的任务切分相同；Go 多出的响应与未命中来自 Go 后台内部 SQL 的 cop 请求（计入同一个 metrics）。
 
-- 8 条验收查询（每条 2 块）：cache 关时墙钟比 0.965–1.012，TiDB CPU 比 0.60–0.93，相对本块之前无退化；cache 开时 Q5 0.957、Q9 0.828、Q14 1.013、Q19 1.003、Q10 1.019、Q8 1.036、Q12 1.057、Q7 1.072（Q12 的 TiKV CPU 比 1.39：命中率相同，未命中的页更大，推测同样来自任务切分与 paging 序号 > 50 不缓存的组合）。
+- 8 条验收查询（每条 2 块）：cache 关时墙钟比 0.965–1.012，TiDB CPU 比 0.60–0.93，相对本块之前无退化；cache 开时 Q5 0.957、Q9 0.828、Q14 1.013、Q19 1.003、Q10 1.019、Q8 1.036、Q12 1.057、Q7 1.072（Q12 的 TiKV CPU 比 1.39 的原因见 §5.2：两个缓存的历史不同，不是移植的差别）。
+
+### 5.2 cache 开时的差距：调查（2026-12-06）
+
+**region bucket 不是原因。** playground 的 TiKV（raft-kv，`coprocessor.enable-region-bucket` 未设置）没有 bucket：TiKV status `/region/<id>` 对全部 26 个 region 返回空的 `bucket_keys`。所以 Go 的 `SplitKeyRangesByBuckets` 只按 region 切，与 tidb-rs 相同。每个 reader 的任务数两边一致（Go 来自 EXPLAIN ANALYZE；tidb-rs 来自本地临时日志，没有提交）：
+
+| 查询 | reader（表） | Go 任务 / 命中率 | tidb-rs 任务 / 命中 |
+|---|---|--:|--:|
+| Q3 | customer / orders / lineitem（IndexJoin，大多 > 500 range） | 8 / 0.50，23 / 0.78，82 / 0.02 | 8 / 8，23 / 21，82 / 2 |
+| Q7 | supplier / customer / orders / lineitem | 6 / 0，11 / 0.45，38 / 0.84，164 / 0.00 | 6 / 0，11 / 7，38 / 33，164 / 19 |
+| Q8 | orders / lineitem（IndexJoin） | 17 / 0.76，158 / 0.01 | 17 / 15，154 / 3 |
+| Q10 | orders / lineitem（IndexJoin） | 11 / 0.45，240 / 0.00 | 11 / 8，234 / 0 |
+| Q12 | orders / lineitem | 38 / 0.87，65 / 0.83 | 38 / 33，65 / 57 |
+| Q14 | part / lineitem | 12 / 0.50，81 / 0.65 | 12 / 6，81 / 58 |
+
+IndexJoin 内表的任务数取决于外表批次，所以略有不同。单独扫描 `orders` 时两边都是 23 个响应，Go 18 个命中，tidb-rs 19 个。§5.1 里 Go 的"33 个响应"来自 Go 后台的内部 SQL：空闲时 Go 每秒约 6.6 次 miss，tidb-rs 为 0（30 s 内分别是 198 和 0），这些都计入同一个 `tidb_distsql_copr_cache` metrics。
+
+**未缓存的任务与原因**（tidb-rs 日志，每个未命中的页都记下了原因）：
+- 超过 500 个 range（请求准入，两边相同）：Q3、Q8、Q10 的 lineitem IndexJoin 任务，不建 key；
+- 处理时间低于门槛（5 ms，paging 页为 5/3 ms）：小表与小页；
+- paging 序号 > 50：lineitem 全表扫描的后段页。没有出现 `cache_last_version = 0`、`can_be_cached = false` 或没有运行时统计的未命中。
+
+**Q12 的 TiKV CPU 1.39×：两个缓存的历史不同，不是移植的差别。** paging 序号 `pagingTaskIdx` 在整个 iterator 内按发出顺序递增，序号 > 50 的页不放入，而查找不看序号。所以哪些页留在缓存里，取决于从缓存建好以来每次执行的发出顺序；命中只会累积，留下的未命中页是链最长的 region 的最后几页，也就是最大的页（4096 行）。每页的处理时间相差很大，所以 TiKV CPU 随缓存状态大幅变化。证据：
+- 两边同时重启后交替跑 30 次（第 3 次以后）：TiKV 处理时间的均值 Go 568 ms、tidb-rs 518 ms，标准差都是 190 ms 左右；单次在 150 ms 到 1900 ms 之间；
+- tidb-rs 重启后单独跑 40 次：lineitem 的未命中从 65 页降到 15、8、3 页，稳定在 3 页（region 180、212 的 4096 行页和 region 208 的 2048 行页，序号总在 51 到 65），墙钟从 643 ms 降到 150 ms；
+- 同一时刻，长期运行的 Go 稳定在 94 次命中、约 9 次未命中（扣除后台），墙钟 113 ms。再跑一些之后，tidb-rs 到 97 次命中、6 次未命中，墙钟 107 ms；
+- 1.39× 那次测量里，Go 的缓存比 tidb-rs 的早建，执行过的次数多得多。
+
+**按相同历史测量**（两边同时重启，6 条查询交替各跑 20 轮热身，再做交替 6 块、每块 2 次热身 + 9 次计时，取中位数；结果、列名、EXPLAIN 两边相同）：
+
+| 查询 | Go 墙钟 | rs 墙钟 | 墙钟比 | TiDB CPU 比 | TiKV CPU 比 | 命中率 Go / rs |
+|---|--:|--:|--:|--:|--:|--:|
+| Q3 | 0.240 s | 0.241 s | 1.004 | 0.928 | 0.990 | 0.268 / 0.237 |
+| Q7 | 0.357 s | 0.373 s | 1.046 | 1.027 | 0.958 | 0.474 / 0.483 |
+| Q8 | 0.182 s | 0.190 s | 1.043 | 1.079 | 0.991 | 0.154 / 0.152 |
+| Q10 | 0.124 s | 0.126 s | 1.013 | 0.990 | 0.995 | 0.077 / 0.077 |
+| Q12 | 0.079 s | 0.069 s | 0.870 | 0.718 | 1.000 | 0.926 / 0.944 |
+| Q14 | 0.139 s | 0.139 s | 1.003 | 0.850 | 1.403（0.146 s / 0.205 s） | 0.876 / 0.892 |
+
+（Go 的命中率含后台内部 SQL 的 miss，所以偏低。）Q14 的 TiKV 比值来自同样的历史效应，绝对值只有 0.06 s。Q7、Q8 的差距不在 cache 路径上：TiKV 的工作量相同（TiKV CPU 比 0.96–0.99），tidb-rs 用的 TiDB CPU 多一些。cache 开时对 tidb-rs 采样，`coprocessor_cache` / `build_cache_key` / `handle_cop_cache` 合计不到 0.1% 的样本（Q8 中 6 个样本）。时间都花在执行器上（hash join 的 probe、`append_cell_by_cell`、`encode_hash_chunk_row_idx`）。cache 关时 TiKV 时间占主导，看不到这部分；cache 开后 TiKV 时间变短，它就显出来了，这属于执行器块，不属于本块。
+
+**bucket 的范围**（不实现）：client-go 中 `KeyLocation.Buckets` 来自 PD 返回的 `metapb.Buckets`（`WithNeedBuckets`），`locateBucket` 在 region 内按 bucket key 二分，`SplitKeyRangesByBuckets` 按 bucket 再切任务。client-rust fork 的 PD 请求有 `need_buckets` 参数，但 region cache 不保存 bucket，也没有 `KeyLocation.Buckets`、`locateBucket`。移植需要：region cache 保存并更新 bucket（含 bucket 版本与 TiKV 返回的 bucket 版本不符时的刷新），`buildCopTasks` 按 bucket 切分，任务带 `bucketsVer`。这个 playground 上 bucket 是关闭的，移植后任务数与命中数都不会变；要看出效果，需要打开 TiKV 的 `coprocessor.enable-region-bucket` 并重启共享的 TiKV（没有做）。
 
 ## 6. 决定
 
