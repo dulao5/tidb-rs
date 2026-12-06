@@ -211,8 +211,9 @@ tidb-server = { path = "crates/server" }
 # (`client-rust#114`), PD client fixes (`client-rust#115`), write-path fixes (`client-rust#116`),
 # API v2 keyspaces in `CopSender` (`client-rust#117`), and rawkv scan fixes (`client-rust#118`,
 # `#120`) (fork master, tidb-rs#759), coprocessor requests moved between attempts instead of
-# copied and borrowed `locate_key_ranges` ranges (`client-rust#122`, tidb-rs#797).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "bb669dd4b65ccb20e870f1ff2d81ec3cd0d0b024", default-features = false, features = ["client-go-metrics"] }
+# copied and borrowed `locate_key_ranges` ranges (`client-rust#122`, tidb-rs#797), batch commands
+# encoded once before queueing (`client-rust#123`, tidb-rs#818).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "7d6ffc79b02c2d0d236bdb87a9be2aa22f2810dc", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
