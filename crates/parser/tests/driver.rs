@@ -97,6 +97,32 @@ fn charset_and_collation_actions_carry_their_code() {
         ParseError::Semantic(Diagnostic { code: 1115, ref msg, .. })
             if msg == "Unknown character set: 'ucs2'"
     ));
+    // TiDB v8.5.8 tests/integrationtest statements (CHAR(... USING), CONVERT(... USING) with
+    // a quoted or bare name, an introducer), checked against a live Go TiDB v8.5.8: 1115, not
+    // the generic 1064.
+    for (sql, want) in [
+        (
+            "select char(97, null, 100, 256, 89 using tidb)",
+            "Unknown character set: 'tidb'",
+        ),
+        (
+            "select convert(\"123\" using \"866\")",
+            "Unknown character set: '866'",
+        ),
+        (
+            "select convert(a using a) from t",
+            "Unknown character set: 'a'",
+        ),
+        ("select _gbk 'a'", "Unsupported character introducer: 'gbk'"),
+    ] {
+        assert!(
+            matches!(
+                err(sql),
+                ParseError::Semantic(Diagnostic { code: 1115, ref msg, .. }) if msg == want
+            ),
+            "sql={sql:?}"
+        );
+    }
 }
 
 #[test]
