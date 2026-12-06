@@ -63,6 +63,7 @@ v2 也调用 v1 结构的地方，在 v2 下这些结构恒为空，调用不产
 5. **`DBInfoAsInfoSchema.SchemaTableInfos`** 对 nil 的 `Deprecated.Tables` 返回空切片（Go 的 nil 与空切片对调用方相同）。
 6. **N11 升级检查的钩子**（§6）：默认关闭，关闭时与 Go 相同。
 7. **GC 保留截止版本上的读者需要的 item**（有意偏离，[#195](https://github.com/dulao5/tidb-rs/issues/195)，2026-11-14 Maya + Lucky 决定）：`gcCollectTableItem`、`gcCollectReferredForeignKeyItem` 每张表保留截止版本及以下最新的 item，只删更旧的（Go 见 §9 第 7 条）。govec 向量由只改了这两个函数的 v8.5.8 生成（tracker `govec/fixes/pkg/infoschema/infoschema_v2.go.fixed`，fix `tidb-rs#195`）。
+8. **内存表 schema 只有部分表**（#810）：`information_schema` 的驱动（Go `infoschema.go` 的 `init`，`RegisterVirtualTable`）在第一次全量加载时注册（Rust 没有包初始化，`Builder.initVirtualTables` 先调用一次 `infoschema::init`）。表定义（`tables.go` 的 `tableNameToColumns` / `tableIDMap`，属于 D06.6）目前只移植了 cluster 诊断表 `CLUSTER_INFO`、`CLUSTER_CONFIG`、`CLUSTER_LOG`、`CLUSTER_LOAD`、`CLUSTER_HARDWARE`、`CLUSTER_SYSTEMINFO`（`crates/infoschema/src/memtables.rs`），其余表仍然不存在（1146，与之前相同），随 D06.6 补齐。
 
 用户可见的差异有 §5.4（`tidb_schema_cache_size = 0`）和第 7 条（GC），都已写入 `docs/compatibility.md`。
 

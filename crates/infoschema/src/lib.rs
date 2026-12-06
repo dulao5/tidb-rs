@@ -41,6 +41,7 @@ pub mod context;
 pub mod error;
 pub mod infoschema;
 pub mod infoschema_v2;
+pub mod memtables;
 pub mod meta;
 pub mod metadef;
 pub mod placement;

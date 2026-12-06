@@ -6629,6 +6629,9 @@ impl<'ast> PlanBuilder<'ast> {
 
         // tbl.Type().IsVirtualTable(): the tables of the memory databases.
         if is_mem_db(&db_name.l) {
+            // The reads of a memory table are a boundary stub; the privilege checks Go's
+            // retrievers make before reading run first, so the error order is Go's.
+            mem_table_retriever_privilege(ctx, &db_name.l, &table_info.name.l)?;
             // glue: blocked-by:D10.11 (memory tables: buildMemTable)
             return Err(blocked("D10.11", "a memory table (buildMemTable)"));
         }
@@ -7178,6 +7181,70 @@ pub fn get_latest_version_from_stats_table(
         false
     });
     version
+}
+
+/// hasPriv: whether the session holds the global privilege `priv_` (no privilege manager:
+/// an internal session, always allowed).
+// go: pkg/executor/infoschema_reader.go hasPriv L1 [M-CTX]
+fn has_priv(ctx: &PlanCtx<'_>, priv_: tidb_base::mysql::PrivilegeType) -> bool {
+    let Some(pm) = ctx.privilege_manager.as_deref() else {
+        // internal session created with createSession doesn't has the PrivilegeManager. For most experienced cases before,
+        // we use it like this:
+        // ```text
+        // checker := privilege.GetPrivilegeManager(ctx)
+        // if checker != nil && !checker.RequestVerification(ctx.GetSessionVars().ActiveRoles, schema.Name.L, table.Name.L, "", mysql.AllPrivMask) {
+        //	  continue
+        // }
+        // do something.
+        // ```
+        // So once the privilege manager is nil, it's a signature of internal sql, so just passing the checker through.
+        return true;
+    };
+    pm.request_verification(&ctx.vars.active_roles, "", "", "", priv_)
+}
+
+/// The privilege checks of the memory-table retrievers (`pkg/executor/memtable_reader.go`
+/// `fetchClusterConfig`, `clusterServerInfoRetriever.retrieve`, `clusterLogRetriever.initialize`;
+/// `pkg/executor/infoschema_reader.go` `memtableRetriever.retrieve` for `CLUSTER_INFO`), made
+/// where tidb-rs stops at the memory-table boundary stub (D10.11 / D12.13): the table then
+/// gives Go's `1227` instead of the stub. Go makes them while executing, so where Go reads
+/// nothing a query still gets `1227` here (a known difference until the reads are ported):
+/// `cluster_config` / `cluster_log` with predicates the extractor finds contradictory
+/// (`SkipRequest`), a plan that never opens the reader (`LIMIT 0`), and `EXPLAIN`.
+// glue: the retrievers' privilege checks, made before the memory-table boundary stub (D10.11)
+fn mem_table_retriever_privilege(
+    ctx: &PlanCtx<'_>,
+    db_name_l: &str,
+    table_name_l: &str,
+) -> Result<(), Error> {
+    use tidb_base::mysql::{ConfigPriv, ProcessPriv};
+    use tidb_infoschema::memtables::{
+        TableClusterConfig, TableClusterHardware, TableClusterInfo, TableClusterLoad,
+        TableClusterLog, TableClusterSystemInfo,
+    };
+    if db_name_l != tidb_infoschema::metadef::InformationSchemaName.l {
+        return Ok(());
+    }
+    let need = if table_name_l.eq_ignore_ascii_case(TableClusterConfig)
+        || table_name_l.eq_ignore_ascii_case(TableClusterHardware)
+    {
+        Some((ConfigPriv, "CONFIG"))
+    } else if table_name_l.eq_ignore_ascii_case(TableClusterInfo)
+        || table_name_l.eq_ignore_ascii_case(TableClusterLoad)
+        || table_name_l.eq_ignore_ascii_case(TableClusterSystemInfo)
+        || table_name_l.eq_ignore_ascii_case(TableClusterLog)
+    {
+        Some((ProcessPriv, "PROCESS"))
+    } else {
+        None
+    };
+    match need {
+        Some((priv_, name)) if !has_priv(ctx, priv_) => {
+            Err(tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
+                .gen_with_stack_by_args(tidb_base::go_args![name]))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

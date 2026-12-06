@@ -184,3 +184,49 @@ pub(crate) fn get_table_info_list(tables: Option<&[TableRef]>) -> Option<Vec<Arc
     }
     Some(info_lost)
 }
+
+/// Go's package `init` of `infoschema.go`: initializes the information schema database and
+/// registers its driver to `drivers`. Rust has no package initializers: it runs once, the
+/// first time the builder reads the drivers ([`crate::builder::Builder`]'s
+/// `initVirtualTables`). Only the tables defined in [`crate::memtables`] are in it (D06.6).
+/// The `util.GetSequenceByName` and `mock.MockInfoschema` hooks Go also sets here are part 2
+/// of this file (module docs).
+// go: pkg/infoschema/infoschema.go init L2 (run once on first use instead of at package load; the hooks are part 2)
+pub fn init() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Initialize the information shema database and register the driver to `drivers`
+        let db_id = crate::autoid::InformationSchemaDBID;
+        let mut info_schema_tables =
+            Vec::with_capacity(crate::memtables::TABLE_NAME_TO_COLUMNS.len());
+        for (name, cols) in crate::memtables::TABLE_NAME_TO_COLUMNS.iter() {
+            let mut table_info = crate::memtables::build_table_meta(name, cols);
+            table_info.dbid = db_id;
+            table_info.id = crate::memtables::table_id(&table_info.name.o).unwrap_or_else(|| {
+                panic!(
+                    "get information_schema table id failed, unknown system table `{}`",
+                    table_info.name.o
+                )
+            });
+            let n_cols = table_info.columns.as_ref().map_or(0, Vec::len);
+            for (i, c) in table_info.columns.iter_mut().flatten().enumerate() {
+                Arc::make_mut(c).id = i as i64 + 1;
+            }
+            table_info.max_column_id = n_cols as i64;
+            table_info.max_index_id = table_info.indices.as_ref().map_or(0, Vec::len) as i64;
+            info_schema_tables.push(Arc::new(table_info));
+        }
+        let mut info_schema_db = DBInfo {
+            id: db_id,
+            name: crate::metadef::InformationSchemaName.clone(),
+            charset: mysql::DefaultCharset.to_owned(),
+            collate: mysql::DefaultCollationName.to_owned(),
+            ..DBInfo::default()
+        };
+        info_schema_db.deprecated.tables = Some(info_schema_tables);
+        crate::builder::register_virtual_table(
+            info_schema_db,
+            crate::memtables::create_info_schema_table,
+        );
+    });
+}

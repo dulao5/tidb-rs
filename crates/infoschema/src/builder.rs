@@ -1032,6 +1032,8 @@ impl Builder {
 
     // go: Builder.initVirtualTables L1
     async fn init_virtual_tables(&mut self, schema_version: i64) -> Result<(), Error> {
+        // glue: Go's package init registered the drivers before any builder runs.
+        crate::infoschema::init();
         // Initialize virtual tables.
         let drivers: Vec<Arc<VirtualTableDriver>> = DRIVERS.read().clone();
         for driver in drivers {
@@ -1262,6 +1264,16 @@ pub fn register_virtual_table(db_info: DBInfo, table_from_meta: TableFromMetaFun
         db_info,
         table_from_meta,
     }));
+}
+
+/// Empties the memory schema registry (`drivers`) after the package `init` has run, as the
+/// govec generator does through `go:linkname` (its records are built without the memory
+/// schemas). For tests that compare with those records.
+// glue: test access to drivers (the govec generator empties isDrivers)
+#[doc(hidden)]
+pub fn clear_virtual_tables_for_tests() {
+    crate::infoschema::init();
+    DRIVERS.write().clear();
 }
 
 /// NewBuilder creates a new Builder with a Handle. Go's `useV2` is always true here
