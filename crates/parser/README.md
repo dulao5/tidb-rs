@@ -40,6 +40,9 @@ runtime: src/lexer.rs (hand-written, TiDB token classification, keyword tables f
 - goyacc semantics kept: `AppendError; return 1` → `ctx.fail()` stops the driver right after
   that reduction; `AppendError` alone is reported after the parse; `$span` gives the source
   range of a production (empty productions get the previous symbol's span, as in lrpar).
+  A TiDB error (`terr.GenWithStackByArgs`, which `util.SyntaxError` passes to the client with
+  its own code) uses `ctx.fail_code()` / `ctx.error_code()` with its MySQL code; a plain
+  `yylex.Errorf` uses `ctx.fail()` / `ctx.error()` and reaches the client as 1064.
 - The generated automaton is checked against goyacc's: `tools/parser-port/regen.sh <tidb>
   --check-tables` (isomorphic, 0 differences at `4cee7f2084`).
 

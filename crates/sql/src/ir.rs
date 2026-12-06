@@ -1501,6 +1501,93 @@ mod tests {
         );
     }
 
+    /// The other TiDB errors grammar actions append (`SelectStmtOptsList`, `TableName`, the
+    /// LIKE / ILIKE `PredicateExpr`, `CastType` FLOAT) keep their code, SQLSTATE and message,
+    /// as checked against a live Go TiDB v8.5.8.
+    #[test]
+    fn select_grammar_action_errors_keep_their_code() {
+        let long = "a".repeat(120);
+        for (sql, code, state, msg) in [
+            (
+                "SELECT ALL DISTINCT 1".to_owned(),
+                1221,
+                "HY000",
+                "Incorrect usage of ALL and DISTINCT".to_owned(),
+            ),
+            (
+                "SELECT DISTINCT ALL 1".to_owned(),
+                1221,
+                "HY000",
+                "Incorrect usage of ALL and DISTINCT".to_owned(),
+            ),
+            (
+                "SELECT * FROM `a `.t".to_owned(),
+                1102,
+                "42000",
+                "Incorrect database name 'a '".to_owned(),
+            ),
+            (
+                "SELECT * FROM ``.t".to_owned(),
+                1102,
+                "42000",
+                "Incorrect database name ''".to_owned(),
+            ),
+            // `'%-.100s'` cuts the name at 100 characters.
+            (
+                format!("SELECT * FROM `{long} `.t"),
+                1102,
+                "42000",
+                format!("Incorrect database name '{}'", &long[..100]),
+            ),
+            (
+                "SELECT 'a' LIKE 'b' ESCAPE 'xy'".to_owned(),
+                1210,
+                "HY000",
+                "Incorrect arguments to ESCAPE".to_owned(),
+            ),
+            (
+                "SELECT 'a' NOT LIKE 'b' ESCAPE 'xy'".to_owned(),
+                1210,
+                "HY000",
+                "Incorrect arguments to ESCAPE".to_owned(),
+            ),
+            (
+                "SELECT 'a' ILIKE 'b' ESCAPE 'xy'".to_owned(),
+                1210,
+                "HY000",
+                "Incorrect arguments to ESCAPE".to_owned(),
+            ),
+            // Two bytes in UTF-8: Go compares `len(escape)`, the byte length.
+            (
+                "SELECT 'a' LIKE 'b' ESCAPE 'é'".to_owned(),
+                1210,
+                "HY000",
+                "Incorrect arguments to ESCAPE".to_owned(),
+            ),
+            // `CastType` appends the error without `return 1`: the parse goes on and fails
+            // with it at the end.
+            (
+                "SELECT CAST(1 AS FLOAT(54))".to_owned(),
+                1426,
+                "42000",
+                "Too-big precision 54 specified for 'CAST'. Maximum is 53.".to_owned(),
+            ),
+            (
+                "SELECT CAST(1 AS FLOAT(255)) FROM nosuch.t".to_owned(),
+                1426,
+                "42000",
+                "Too-big precision 255 specified for 'CAST'. Maximum is 53.".to_owned(),
+            ),
+        ] {
+            let e = err(&sql);
+            assert_eq!(
+                (e.code, e.state, e.message),
+                (code, state, msg),
+                "sql={sql:?}"
+            );
+        }
+    }
+
     /// A negative decimal or float SET value keeps its sign (`Datum.ToString` of the negated
     /// constant).
     #[test]

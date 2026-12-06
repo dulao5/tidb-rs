@@ -1574,7 +1574,7 @@ PredicateExpr -> Expr:
         let spec = $4;
         if spec.escape.len() > 1 {
             // goyacc: yylex.AppendError(ErrWrongArguments.GenWithStackByArgs("ESCAPE")); return 1
-            p.fail("Incorrect arguments to ESCAPE", $span.start());
+            p.fail_code(1210, crate::ctx::tidb_message(1210, tidb_base::go_args!["ESCAPE"]), $span.start());
         }
         // ESCAPE '' is explicit with no escape character (Escape = 0).
         let escape = spec.escape.first().copied().unwrap_or(0);
@@ -1586,7 +1586,7 @@ PredicateExpr -> Expr:
         let spec = $4;
         if spec.escape.len() > 1 {
             // goyacc: yylex.AppendError(ErrWrongArguments.GenWithStackByArgs("ESCAPE")); return 1
-            p.fail("Incorrect arguments to ESCAPE", $span.start());
+            p.fail_code(1210, crate::ctx::tidb_message(1210, tidb_base::go_args!["ESCAPE"]), $span.start());
         }
         // ESCAPE '' is explicit with no escape character (Escape = 0).
         let escape = spec.escape.first().copied().unwrap_or(0);
@@ -2966,7 +2966,7 @@ CastType -> Box<FieldType>:
         let mut t = mysql_type::FLOAT;
         if fopt.flen >= 54 {
             // goyacc: yylex.AppendError(ErrTooBigPrecision...) (no return 1)
-            p.error(format!("Too-big precision {} specified for 'CAST'. Maximum is 53.", fopt.flen), $span.start());
+            p.error_code(1426, crate::ctx::tidb_message(1426, tidb_base::go_args![fopt.flen, "CAST", 53]), $span.start());
         } else if fopt.flen >= 25 {
             t = mysql_type::DOUBLE;
         }
@@ -3014,7 +3014,7 @@ TableName -> Box<TableName>:
         let schema = $1;
         if is_incorrect_identifier_name(&schema) {
             // goyacc: yylex.AppendError(ErrWrongDBName.GenWithStackByArgs(schema)); return 1
-            p.fail(format!("Incorrect database name '{schema}'"), $span.start());
+            p.fail_code(1102, crate::ctx::tidb_message(1102, tidb_base::go_args![schema.clone()]), $span.start());
         }
         Box::new(TableName { schema: CIStr::new(schema), name: CIStr::new($3), ..Default::default() })
     } }
@@ -3555,7 +3555,7 @@ SelectStmtOptsList -> Box<SelectStmtOpts>:
         if opt.explicit_all { opts.explicit_all = true; }
         if opts.distinct && opts.explicit_all {
             // goyacc: yylex.AppendError(ErrWrongUsage.GenWithStackByArgs("ALL", "DISTINCT")); return 1
-            p.fail("Incorrect usage of ALL and DISTINCT", $span.start());
+            p.fail_code(1221, crate::ctx::tidb_message(1221, tidb_base::go_args!["ALL", "DISTINCT"]), $span.start());
         }
         opts
     } }
