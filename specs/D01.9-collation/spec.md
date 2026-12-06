@@ -68,7 +68,7 @@ collate 的 `newCollationEnabled` 是 `AtomicI32`。`newCollatorMap` / `newColla
 
 - **比较的回绕**：`sign(int(an) - int(bn))` 按回绕计算。
 - **pinyin**：`utf8mb4_zh_pinyin_tidb_as_cs` 的所有方法都 panic（`implement me`）。
-- **charset 的 init**：不调用 `switchDefaultCollation`，所以 gbk 的默认排序规则是 `gbk_bin`。
+- **charset 的 init**：不调用 `switchDefaultCollation`，所以 gbk 的默认排序规则是 `gbk_bin`。服务器启动时才按 `mysql.tidb` 的 `new_collation_enabled` 调用 `SetNewCollationEnabledForTest`（Go `BootstrapSession`，session.go:3698-3703；tidb-rs 在 `TidbTable::apply_new_collation_enabled`，由服务器 `main` 在读完 `system_tz` 之后调用），新排序规则开启的集群上 gbk 的默认排序规则随之变为 `gbk_chinese_ci`（`SET NAMES gbk`、`character_set_connection = gbk` 都用它）。
 
 ### 2.6 名字
 

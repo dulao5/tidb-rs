@@ -807,6 +807,9 @@ fn main() {
         tidb_table
             .load_system_tz()
             .map_err(|e| std::io::Error::other(format!("read mysql.tidb system_tz: {e}")))?;
+        // Go: then `collate.SetNewCollationEnabledForTest(loadCollationParameter(..))`,
+        // before the domain starts and any session is served.
+        tidb_table.apply_new_collation_enabled();
         let pd_refs: Vec<&str> = args.pd.iter().map(String::as_str).collect();
         tidb_base::log_info!(
             "connected to the cluster",

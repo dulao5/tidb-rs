@@ -3730,6 +3730,16 @@ impl TidbTable {
         matches!(self.value("new_collation_enabled"), Some(Some(b)) if b.eq_ignore_ascii_case(b"true"))
     }
 
+    /// Hands the cluster's collation framework flag to the collation package, as Go's
+    /// `BootstrapSession` does right after `loadCollationParameter` (session.go:3698-3703):
+    /// `collate.SetNewCollationEnabledForTest`, which also switches gbk's default collation to
+    /// `gbk_chinese_ci` under the new framework (`switchDefaultCollation`, charset.go:20), the
+    /// default `SET NAMES gbk` and `character_set_connection = gbk` pick.
+    // glue: BootstrapSession's collate.SetNewCollationEnabledForTest(loadCollationParameter(...)) on the prototype's mysql.tidb read
+    pub fn apply_new_collation_enabled(&self) {
+        tidb_types::collate::set_new_collation_enabled_for_test(self.new_collation_enabled());
+    }
+
     /// Feeds `mysql.tidb.tidb_server_version` into [`tidb_domain::UpgradeGuard`] for Layer 1
     /// bootstrap baseline observation (warn-only; never blocks queries).
     pub fn observe_upgrade_guard(&self, guard: &tidb_domain::UpgradeGuard) {
@@ -4239,6 +4249,44 @@ mod fence_tests {
         assert_eq!(
             changes[0].values,
             [("time_zone".to_owned(), "+01:00".to_owned())]
+        );
+    }
+
+    /// A cluster bootstrapped with the new collation framework (`new_collation_enabled` =
+    /// `True` in `mysql.tidb`): after the server start hands the flag to the collation package
+    /// (Go's `BootstrapSession` -> `collate.SetNewCollationEnabledForTest`), gbk's default
+    /// collation is `gbk_chinese_ci`, so `SET NAMES gbk` and `character_set_connection = gbk`
+    /// leave `collation_connection` = `gbk_chinese_ci`, as on Go. Only the `True` case is run:
+    /// the flag is process-wide and the other tests here run with the new framework on.
+    #[test]
+    fn new_collation_bootstrap_switches_gbk_default_collation() {
+        let table = TidbTable {
+            rows: vec![vec![
+                Value::from("new_collation_enabled"),
+                Value::Bytes(b"True".to_vec()),
+            ]],
+        };
+        table.apply_new_collation_enabled();
+        assert!(tidb_types::collate::new_collation_enabled());
+        assert_eq!(
+            tidb_parser::gocharset::get_default_collation("gbk").unwrap(),
+            "gbk_chinese_ci"
+        );
+        let (changes, result) = run("SET NAMES gbk");
+        result.unwrap();
+        assert_eq!(
+            names_and_results(&changes),
+            [(
+                Some(("gbk".to_owned(), "gbk_chinese_ci".to_owned())),
+                Some(Some("gbk".to_owned()))
+            )]
+        );
+        let mut session = validation_session(&[]);
+        let (_, result) = run_over(&mut session, "SET character_set_connection = gbk");
+        result.unwrap();
+        assert_eq!(
+            session.vars_mut().get_system_var("collation_connection"),
+            ("gbk_chinese_ci".to_owned(), true)
         );
     }
 
