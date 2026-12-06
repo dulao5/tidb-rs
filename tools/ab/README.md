@@ -199,6 +199,12 @@ What happens to a statement:
 | session | session SET, USE, PREPARE, DEALLOCATE, SELECT ... INTO @var | runs | mirrored (not compared); a rejection is counted in `b_set_rejected` |
 | write | everything else: DML, DDL, transactions, SET GLOBAL, ADMIN, locking reads, ... | runs | - |
 
+B loads the statistics an `ANALYZE` on A wrote on its next stats lease (`[performance]
+stats-lease` in tidb-server's `--config` file, 3 s by default, as in Go). `--analyze-wait-ms MS`
+(default 0) waits that long after each `ANALYZE` that succeeded on A, so the reads after it do
+not see pseudo statistics on B (#811); `tools/weekly` gives tidb-rs `stats-lease = "100ms"` and
+waits 200 ms.
+
 Outcome per statement:
 
 - `match`: the comparator judged B's answer equal to A's ("What is compared" above: rows by

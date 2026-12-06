@@ -33,7 +33,9 @@
 # SYSBENCH_THREADS (default "1 8"), TPCC_WAREHOUSES (default 1), TPCC_REGIONS (default 4),
 # TPCC_PER_TEMPLATE (default 50), IT_TIDB_DIR (an existing tests/integrationtest/t; default:
 # the reference tree's), IT_TESTS (tests or prefixes for `ab integrationtest`; default: see the part),
-# IT_BUDGET (seconds, default 2400), RS_STATUS_PORT (tidb-rs's status port, default 10081; the
+# IT_BUDGET (seconds, default 2400), IT_STATS_LEASE (tidb-rs's `[performance] stats-lease` in the
+# integrationtest part, default 100ms), IT_ANALYZE_WAIT_MS (ab's wait after each ANALYZE on Go TiDB, about two of
+# those leases, default 200), RS_STATUS_PORT (tidb-rs's status port, default 10081; the
 # strict tidb-rs uses RS_STATUS_PORT + 1; the fallback tidb-rs uses RS_STATUS_PORT + 2).
 #
 # The side-by-side parts (sysbench, faults, locks, tpch, tpcc) also write <part>-cpu.tsv (CPU
@@ -556,7 +558,15 @@ integrationtest)
         cfg=$out/integrationtest-tidb.toml
     fi
     # The new stack runs what it can (fallback): the census counts what it ran (#260).
-    ROUTE_TRACE=1 RS_EXTRA_ARGS=--new-stack=fallback LOAD_SBTEST=0 PLAYGROUND_EXTRA_CONFIG=$cfg start_cluster \
+    # ANALYZE runs on Go TiDB only, and tidb-rs loads the new statistics once per stats lease
+    # (`[performance] stats-lease`, 3 s by default): a short lease in tidb-rs's config file, and
+    # ab waits about two of them after each ANALYZE, so the reads that follow do not see pseudo
+    # statistics on tidb-rs (#811). With --config, tidb-rs takes host and status host from the
+    # file (default 0.0.0.0): keep them on 127.0.0.1 as without it.
+    rs_cfg=$out/integrationtest-tidb-rs.toml
+    printf '[performance]\nstats-lease = "%s"\n' "${IT_STATS_LEASE:-100ms}" >"$rs_cfg"
+    it_analyze_wait_ms=${IT_ANALYZE_WAIT_MS:-200}
+    ROUTE_TRACE=1 RS_EXTRA_ARGS="--new-stack=fallback --config $rs_cfg --host 127.0.0.1 --status-host 127.0.0.1" LOAD_SBTEST=0 PLAYGROUND_EXTRA_CONFIG=$cfg start_cluster \
         || { write_status incomplete '{"error": "cluster setup failed"}'; exit 2; }
     # As scripts/integrationtest.sh: the ingest backfill refuses to run on a nearly full disk.
     mysql -h 127.0.0.1 -P 27000 -u root -e \
@@ -568,7 +578,8 @@ integrationtest)
     # incomplete instead of hitting the job's timeout; ab writes its results after every file.
     timeout "${IT_BUDGET:-2400}" "$ab" -a "$a" -b "$b" --b-status "127.0.0.1:$status_port" --tls off --timeout 60 \
         --out-dir "$out/ab-integrationtest" \
-        integrationtest --dir "$dir" "${tests[@]}" >"$out/ab-integrationtest.log" 2>&1 || rc=$?
+        integrationtest --dir "$dir" --analyze-wait-ms "$it_analyze_wait_ms" "${tests[@]}" \
+        >"$out/ab-integrationtest.log" 2>&1 || rc=$?
     seconds=$(( $(date +%s) - start ))
     # ab: 0 no mismatch, 1 mismatches, 2 could not run (or the cluster died midway), 3 census /
     # negative control failed (the gate itself: a failure); 124 timeout.

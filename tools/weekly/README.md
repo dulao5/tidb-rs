@@ -80,8 +80,8 @@ in any of them is RED, an expired cosmetic ruling a warning (REGRESSED).
 A `mismatch` makes the run RED unless it is listed in `integrationtest-expected.json`: accepted
 mismatches keyed by `test:line` (the tests are pinned to v8.5.8, so lines are stable), each with
 a `class` (`bug`: a tidb-rs bug, with the `issue` that tracks it; `nondeterministic`: an answer
-that varies between runs, such as a row order the test does not fix, an EXPLAIN inside tidb-rs's
-stats lease after an ANALYZE on Go (#811) or Go's per-run `[conn=<id>]` (#812)), a one-line
+that varies between runs, such as a row order the test does not fix or Go's per-run
+`[conn=<id>]` (#812)), a one-line
 `reason` and, for entries added since #749, a `category` (`explain-only`, `warning/error`,
 `existing issue`, `harness`). Listed mismatches are counted as
 known; a listed statement that ran on tidb-rs and no longer mismatches is reported as "fixed,
@@ -96,6 +96,13 @@ marked **new**), and an increase over the tests both runs ran is REGRESSED. A re
 also counts as a tidb-rs error. Plan-source reads (`@@last_plan_from_cache`,
 `@@last_plan_from_binding`) skipped after a session binding that ran on A only are counted on a
 line of their own: that statement was not rejected.
+
+`ANALYZE` runs on Go TiDB only; tidb-rs loads the statistics it wrote on its next stats lease
+(3 s by default), so an `EXPLAIN` right after it showed `stats:pseudo` on tidb-rs (#811). The
+part starts tidb-rs with a config file setting `[performance] stats-lease = "$IT_STATS_LEASE"`
+(default `100ms`; Go's config item, there is no command-line flag for it) and `ab` waits
+`--analyze-wait-ms $IT_ANALYZE_WAIT_MS` (default 200, about two leases) after each `ANALYZE`
+that succeeded on Go; the suite's ~270 `ANALYZE` statements add about a minute.
 
 `ddl/index_modify` turns `tidb_ddl_enable_fast_reorg` on, and Go TiDB then refuses `ADD INDEX`
 (8256, "no enough space") when the disk under its `temp-dir` has less than 10% free; the reads
