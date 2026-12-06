@@ -801,7 +801,6 @@ fn main() {
             .map_err(|e| std::io::Error::other(format!("read mysql.tidb: {e}")))?;
         let upgrade_guard = std::sync::Arc::new(tidb_domain::UpgradeGuard::new());
         tidb_table.observe_upgrade_guard(&upgrade_guard);
-        let new_collation = tidb_table.new_collation_enabled();
         // Go: `BootstrapSession` reads mysql.tidb system_tz (failing when it is missing),
         // then the server start runs `setSystemTimeZoneVariable`.
         tidb_table
@@ -809,7 +808,8 @@ fn main() {
             .map_err(|e| std::io::Error::other(format!("read mysql.tidb system_tz: {e}")))?;
         // Go: then `collate.SetNewCollationEnabledForTest(loadCollationParameter(..))`,
         // before the domain starts and any session is served.
-        tidb_table.apply_new_collation_enabled();
+        let new_collation = tidb_table.new_collation_enabled();
+        poc_session::TidbTable::apply_new_collation_enabled(new_collation);
         let pd_refs: Vec<&str> = args.pd.iter().map(String::as_str).collect();
         tidb_base::log_info!(
             "connected to the cluster",
