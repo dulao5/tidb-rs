@@ -22,7 +22,8 @@
 //!
 //! A buffer is either owned or a zero-copy slice of a shared response buffer (Go: a
 //! sub-slice of the gRPC message, `SharedBytes`). Go writes into such a slice in place; here
-//! the first write copies it into an owned buffer of the same capacity (copy on write). Go
+//! the first write copies its elements into an owned buffer of the same capacity (copy on
+//! write; the bytes past the length are zeroed rather than copied). Go
 //! limits the capacity of these slices to their length (three-index slices), so an append
 //! reallocates in both languages.
 //!
@@ -454,7 +455,7 @@ impl<const E: usize> GoSlice<E> {
         }
     }
 
-    /// Makes the buffer owned, copying a shared buffer (its whole capacity) first.
+    /// Makes the buffer owned, copying a shared buffer (its elements) first.
     // glue: copy on write of a shared buffer (N5a 3.2)
     #[inline(always)]
     fn make_owned(&mut self) {
@@ -463,13 +464,20 @@ impl<const E: usize> GoSlice<E> {
         }
     }
 
+    /// Copies the elements of a shared buffer into an owned buffer of the same capacity, the
+    /// rest of it zeroed. A column swapped in from a response (`Decoder.ReuseIntermChk`) and
+    /// then reset keeps the response's capacity with no elements: only those are copied, not
+    /// the whole old response part (Go writes into the response buffer in place, so its bytes
+    /// past the length are the response's, here zeros (reason: past the length they are
+    /// stale; the copy is the port's)).
     // glue: copy on write of a shared buffer (N5a 3.2)
     #[cold]
     #[inline(never)]
     fn unshare(&mut self) {
         if let Store::Shared(b) = &self.store {
             let mut v = AVec::with_capacity_in(self.cap * E, GoSliceAlloc(ColAlloc::Global));
-            v.extend_from_slice(&b[..self.cap * E]);
+            v.extend_from_slice(&b[..self.len * E]);
+            v.resize(self.cap * E, 0);
             self.store = Store::Owned(v);
             self.start = 0;
             self.sync();
@@ -797,6 +805,30 @@ mod tests {
         assert!(s.bytes()[1..].iter().all(|&b| b == 0x5A));
         // Original shared backing is untouched.
         assert_eq!(sub[0], 0x5A);
+    }
+
+    /// A shared buffer resliced down (a reset column swapped in from a response) copies only
+    /// its elements on the first write, keeping its capacity.
+    #[test]
+    fn unshare_copies_the_elements_and_keeps_the_capacity() {
+        let backing = Bytes::from((1..=8i64).flat_map(i64::to_le_bytes).collect::<Vec<u8>>());
+        let mut reset: GoSlice<8> = GoSlice::shared(backing.clone());
+        reset.reslice(0);
+        reset.push_i64(42);
+        assert!(!reset.is_shared());
+        assert_eq!((reset.len(), reset.cap()), (1, 8));
+        assert_eq!(reset.i64_at(0), 42);
+        assert!(reset.capb()[8..].iter().all(|&b| b == 0));
+
+        let mut part: GoSlice<8> = GoSlice::shared(backing.clone());
+        part.reslice(3);
+        part.set_i64(2, -1);
+        assert!(!part.is_shared());
+        assert_eq!((part.len(), part.cap()), (3, 8));
+        assert_eq!([part.i64_at(0), part.i64_at(1), part.i64_at(2)], [1, 2, -1]);
+        assert!(part.capb()[24..].iter().all(|&b| b == 0));
+        // The response buffer is untouched.
+        assert_eq!(backing[..8], 1i64.to_le_bytes());
     }
 
     #[test]
