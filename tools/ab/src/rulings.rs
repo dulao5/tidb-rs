@@ -688,6 +688,23 @@ approver = "pending-owner"
             l.rule("integrationtest", "executor/other", sql, "error", d),
             None
         );
+        // Root reads of mysql.user pass today; a wrong denial there must not hide as R30.
+        for (unit, sql) in [
+            (
+                "executor/simple",
+                "SELECT authentication_string FROM mysql.User WHERE User=\"issue28534\";",
+            ),
+            (
+                "privilege/privileges",
+                "select authentication_string from mysql.user where user='test_encode_u';",
+            ),
+        ] {
+            assert_eq!(
+                l.rule("integrationtest", unit, sql, "error", d),
+                None,
+                "{unit}: {sql}"
+            );
+        }
         assert_eq!(
             l.rule(
                 "integrationtest",

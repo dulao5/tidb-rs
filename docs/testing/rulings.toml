@@ -443,7 +443,11 @@ class = "divergence"
 plane = "error"
 layer = "integrationtest"
 unit = '^(executor/simple|privilege/privileges)$'
-stmt = '(?i)^select (authentication_string from mysql\.user where |user, host, user_attributes from mysql\.user |\* from privilege__privileges\.t where id = 1)'
+# The three statements run as users with no table read access: executor/simple:171 and :175
+# (testflush; ab currently skips :171 as "privileges diverged", so it was not in the expected
+# json), :447, and privilege/privileges:228. The authentication_string branch is limited to
+# testflush so root reads of mysql.user (simple:63, privileges:802) stay unruled.
+stmt = '(?i)^select (authentication_string from mysql\.user where user="testflush"|user, host, user_attributes from mysql\.user |\* from privilege__privileges\.t where id = 1)'
 detail = '^error: code A=1143 B=1142(;|$)'
 example = "executor/simple:447"
 test = "crates/planner/tests/privilege_r30_r31.rs::r30_table_denied_1142_precedes_column_denied_1143"
@@ -452,7 +456,7 @@ evidence = "In Go TiDB v8.5.8, a user with zero SELECT privilege on test.t recei
 rationale = "Owner decision (2026-11-26, D3 option A): closes the 1143 vs 1142 table-existence oracle and aligns error precedence with table-before-column access semantics."
 approver = "zhigang-du"
 approved = "2026-11-26"
-reopen = "Baseline upgraded to a Go TiDB version that checks table/view access (1142) before column access (1143) and view inner errors (1356), or owner changes the decision; wire test (and layer/unit/stmt if hit by ab) once D04.1 is implemented."
+reopen = "Baseline upgraded to a Go TiDB version that checks table/view access (1142) before column access (1143) and view inner errors (1356), or owner changes the decision."
 
 [[ruling]]
 id = "R31"
