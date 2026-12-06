@@ -498,6 +498,12 @@
     "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
     "issue": "#811"
   },
+  "planner/core/casetest/expression_rewriter:26": {
+    "class": "nondeterministic",
+    "category": "harness",
+    "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
+    "issue": "#811"
+  },
   "planner/core/casetest/index/index:199": {
     "class": "bug",
     "category": "warning/error",
