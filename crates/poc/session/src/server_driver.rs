@@ -7025,4 +7025,47 @@ mod tests {
         assert_eq!(only_errors.rows[0], all.rows[1]);
         assert_eq!(only_errors.rows[1], all.rows[2]);
     }
+
+    /// Go `ShowExec.Next` widens each varchar column's flen to its longest value (bytes), never
+    /// below the schema's 64; the wire length is `flen * 4` (utf8mb4).
+    #[test]
+    fn warnings_result_set_widens_message_column_to_longest_value() {
+        let warn = |msg: String| SQLWarn {
+            level: WarnLevelWarning.into(),
+            err: tidb_base::errors::new(msg),
+        };
+        let lengths = |rs: &PocResultSet| -> Vec<u32> {
+            rs.columns.iter().map(|c| c.column_length).collect()
+        };
+
+        assert_eq!(
+            lengths(&crate::warnings_result_set(&[], false)),
+            vec![256, 19, 256]
+        );
+        let short = vec![warn("x".repeat(64))];
+        assert_eq!(
+            lengths(&crate::warnings_result_set(&short, false)),
+            vec![256, 19, 256]
+        );
+        let long = vec![
+            warn("x".repeat(10)),
+            warn("y".repeat(88)),
+            warn("z".repeat(65)),
+        ];
+        assert_eq!(
+            lengths(&crate::warnings_result_set(&long, false)),
+            vec![256, 19, 352]
+        );
+        // Bytes, not characters: 30 three-byte characters are 90 bytes.
+        let multibyte = vec![warn("\u{3042}".repeat(30))];
+        assert_eq!(
+            lengths(&crate::warnings_result_set(&multibyte, false)),
+            vec![256, 19, 360]
+        );
+        // SHOW ERRORS widens over the rows it keeps, not the filtered-out warnings.
+        assert_eq!(
+            lengths(&crate::warnings_result_set(&long, true)),
+            vec![256, 19, 256]
+        );
+    }
 }

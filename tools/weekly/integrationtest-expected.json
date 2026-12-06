@@ -504,42 +504,6 @@
     "reason": "EXPLAIN right after ANALYZE on Go: tidb-rs still has pseudo stats within its 3 s stats lease",
     "issue": "#811"
   },
-  "planner/core/casetest/index/index:199": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SHOW WARNINGS Message column length 256 instead of Go's (see #189)",
-    "issue": "#810"
-  },
-  "planner/core/casetest/index/index:201": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SHOW WARNINGS Message column length 256 instead of Go's (see #189)",
-    "issue": "#810"
-  },
-  "planner/core/casetest/index/index:203": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SHOW WARNINGS Message column length 256 instead of Go's (see #189)",
-    "issue": "#810"
-  },
-  "planner/core/casetest/index/index:205": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SHOW WARNINGS Message column length 256 instead of Go's (see #189)",
-    "issue": "#810"
-  },
-  "planner/core/casetest/index/index:209": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SHOW WARNINGS Message column length 256 instead of Go's (see #189)",
-    "issue": "#810"
-  },
-  "planner/core/casetest/index/index:213": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SHOW WARNINGS Message column length 256 instead of Go's (see #189)",
-    "issue": "#810"
-  },
   "planner/core/casetest/index/index:241": {
     "class": "nondeterministic",
     "category": "harness",
