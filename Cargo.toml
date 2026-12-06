@@ -213,8 +213,8 @@ tidb-server = { path = "crates/server" }
 # `#120`) (fork master, tidb-rs#759), coprocessor requests moved between attempts instead of
 # copied and borrowed `locate_key_ranges` ranges (`client-rust#122`, tidb-rs#797), batch commands
 # encoded once before queueing (`client-rust#123`, tidb-rs#818), `get_external_timestamp`
-# (`client-rust#124`, merged, tidb-rs#808).
-tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "fd748047b70f6a6a1fb5b76bae33f2e1dfa5420f", default-features = false, features = ["client-go-metrics"] }
+# (`client-rust#124`, merged, tidb-rs#808), region buckets (`client-rust#125`, tidb-rs#819).
+tikv-client = { git = "https://github.com/dulao5/client-rust.git", rev = "c7c8dd8768096df243a1efaac4406edb1dfd4873", default-features = false, features = ["client-go-metrics"] }
 # External crates.
 async-trait = "0.1"
 bytes = "1.11"
