@@ -250,7 +250,10 @@ pub(super) fn sync_db(vars: &mut SessionVars, poc: &PocValues) {
     vars.current_db = poc.current_db.clone().unwrap_or_default();
 }
 
-/// Whether `name` is synced (`SET` of anything else is rejected by the PoC).
+/// Whether `name` is synced (`SET` of anything else is rejected by the PoC): a variable of
+/// [`SYNCED_SYSVARS`] or a noop variable (`noop.go`), which the PoC accepts because Go only
+/// stores it.
 pub fn is_synced(name: &str) -> bool {
-    tidb_sessionctx::variable::get_sys_var(name).is_some_and(|sv| SYNCED_SYSVARS.contains(&sv.name))
+    tidb_sessionctx::variable::get_sys_var(name)
+        .is_some_and(|sv| SYNCED_SYSVARS.contains(&sv.name) || sv.is_noop)
 }

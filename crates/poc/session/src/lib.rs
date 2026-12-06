@@ -2419,6 +2419,10 @@ fn check_set(
                 }
                 "tikv_client_read_timeout" => {}
                 n if IGNORED_SYSVARS.contains(&n) => {}
+                // A noop variable (`noop.go`, e.g. `default_storage_engine`) is only stored:
+                // Go reads it nowhere, so setting it changes no result of the prototype. Go
+                // accepts it (with the noop warning above when noop variables are disabled).
+                _ if sys_var.is_noop => {}
                 n => {
                     return Err(SqlError::not_supported(format!(
                         "setting system variable '{n}'"
@@ -5809,6 +5813,39 @@ mod fence_tests {
         assert_eq!(next.warning_count, 1);
         assert_eq!(next.affected_rows, 0);
         assert_eq!(next.found_rows, 1);
+    }
+
+    /// A noop variable (`noop.go`) is accepted and synced: Go's `TestDefaultBehavior`
+    /// (`executor/set.test`) sets `default_storage_engine` and then `DEFAULT`, which takes the
+    /// cluster's global value.
+    #[test]
+    fn noop_sysvar_set_and_default() {
+        let var = "default_storage_engine";
+        assert!(tidb_sessionctx::variable::get_sys_var(var).unwrap().is_noop);
+        assert!(router::sync::is_synced(var));
+        let mut session = validation_session(&[(var, "somethingweird")]);
+        for (sql, want) in [
+            ("SET default_storage_engine = 'MyISAM'", "MyISAM"),
+            ("SET default_storage_engine = DEFAULT", "somethingweird"),
+            ("SET @@SESSION.default_storage_engine = 'MyISAM'", "MyISAM"),
+            (
+                "SET SESSION default_storage_engine = DEFAULT",
+                "somethingweird",
+            ),
+        ] {
+            let (changes, res) = run_over(&mut session, sql);
+            res.unwrap();
+            assert!(warnings(&changes).is_empty(), "{sql}");
+            assert_eq!(session.vars().get_system_var(var).0, want, "{sql}");
+        }
+        // SET GLOBAL stays unsupported on the prototype.
+        assert_eq!(
+            run_over(&mut session, "SET GLOBAL default_storage_engine = 'x'")
+                .1
+                .unwrap_err()
+                .code,
+            1235
+        );
     }
 
     #[test]
