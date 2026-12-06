@@ -3,7 +3,8 @@
 //! table, schema, charset, length, type, flags, decimals) equals what a Go v8.5.8 server sends
 //! for the same statement on the text protocol. The expected values were read from a v8.5.8
 //! server with a MySQL client (`tests/integrationtest` statements `executor/executor:3`,
-//! `expression/builtin:491` and `:492`, `select:93` for the length; the column names below).
+//! `expression/builtin:491` and `:492`, `select:93` for the length; `executor/executor:1673`
+//! to `:1719`, `expression/builtin:963`, `select:94` to `:96` and `:104` for the name).
 //!
 //! Go computes the length in `ConvertColumnInfo` (`pkg/server/internal/column/convert.go:43-72`,
 //! one more for the sign of a decimal and one for its point, the flen times the charset's
@@ -443,6 +444,113 @@ async fn literal_column_length_matches_go() {
         (
             "select _utf8\"string\"",
             vec![lit("string", 46, 18, 253, 1, 31)],
+        ),
+    ])
+    .await;
+}
+
+/// The column name of a literal select field (`buildProjectionFieldNameFromExpressions`,
+/// `pkg/planner/core/logical_plan_builder.go:1440-1502`): unary plus and parentheses are
+/// looked through, every NULL spelling is named `NULL`, a string literal is named by its
+/// content without the leading non-graphic characters and, for adjacent string literals, by
+/// the first one only, and other literals by their text without leading `\t\n +(` and
+/// trailing `\t\n )`.
+#[tokio::test]
+async fn literal_column_name_matches_go() {
+    assert_columns(vec![
+        (
+            "select +1, +0, +(-9), +(-0.001), +0.999, +null, +\"aaa\"",
+            vec![
+                lit("1", 63, 1, 8, 129, 0),
+                lit("0", 63, 1, 8, 129, 0),
+                lit("+(-9)", 63, 2, 8, 129, 0),
+                lit("+(-0.001)", 63, 9, 246, 129, 3),
+                lit("0.999", 63, 8, 246, 129, 3),
+                lit("NULL", 63, 0, 6, 128, 0),
+                lit("aaa", 46, 12, 253, 1, 31),
+            ],
+        ),
+        (
+            "select --------------------1, ++++++++++++++++++++1",
+            vec![
+                lit("--------------------1", 63, 21, 8, 129, 0),
+                lit("1", 63, 1, 8, 129, 0),
+            ],
+        ),
+        (
+            "select +(+(1)), (-+1), ((+1)), +1.23, +1e23, +1E23, +null, +true, +false, + ( ( 1 ) )",
+            vec![
+                lit("1", 63, 1, 8, 129, 0),
+                lit("(-+1)", 63, 2, 8, 129, 0),
+                lit("1", 63, 1, 8, 129, 0),
+                lit("1.23", 63, 7, 246, 129, 2),
+                lit("1e23", 63, 24, 5, 129, 31),
+                lit("1E23", 63, 24, 5, 129, 31),
+                lit("NULL", 63, 0, 6, 128, 0),
+                lit("TRUE", 63, 1, 8, 129, 0),
+                lit("FALSE", 63, 1, 8, 129, 0),
+                lit("1", 63, 1, 8, 129, 0),
+            ],
+        ),
+        (
+            "select +\n(\n+\n(\n1\n)\n)\n",
+            vec![lit("1", 63, 1, 8, 129, 0)],
+        ),
+        ("select +\t(\t+\t1\t)", vec![lit("1", 63, 1, 8, 129, 0)]),
+        ("select \\N", vec![lit("NULL", 63, 0, 6, 128, 0)]),
+        ("select nUll", vec![lit("NULL", 63, 0, 6, 128, 0)]),
+        ("select (null)", vec![lit("NULL", 63, 0, 6, 128, 0)]),
+        (
+            "select null+NULL",
+            vec![lit("null+NULL", 63, 22, 5, 128, 31)],
+        ),
+        ("select 'abc'", vec![lit("abc", 46, 12, 253, 1, 31)]),
+        ("select (('abc'))", vec![lit("abc", 46, 12, 253, 1, 31)]),
+        (
+            "select 'abc'+'def'",
+            vec![lit("'abc'+'def'", 63, 22, 5, 129, 31)],
+        ),
+        ("select '\\n'", vec![lit("", 46, 4, 253, 1, 31)]),
+        ("select '\\t   col'", vec![lit("col", 46, 28, 253, 1, 31)]),
+        ("select '\\t   Col'", vec![lit("Col", 46, 28, 253, 1, 31)]),
+        (
+            "select '\\n\\t   中文 col'",
+            vec![lit("中文 col", 46, 60, 253, 1, 31)],
+        ),
+        (
+            "select ' \\r\\n  .col'",
+            vec![lit(".col", 46, 36, 253, 1, 31)],
+        ),
+        ("select '   😆col'", vec![lit("😆col", 46, 40, 253, 1, 31)]),
+        ("select 'abc   '", vec![lit("abc   ", 46, 24, 253, 1, 31)]),
+        (
+            "select '  abc   123   '",
+            vec![lit("abc   123   ", 46, 56, 253, 1, 31)],
+        ),
+        (
+            "select 'a' ' ' 'string'",
+            vec![lit("a", 46, 32, 253, 1, 31)],
+        ),
+        (
+            "select 'a' \" \" \"string\"",
+            vec![lit("a", 46, 32, 253, 1, 31)],
+        ),
+        (
+            "select 'string' 'string'",
+            vec![lit("string", 46, 48, 253, 1, 31)],
+        ),
+        ("select \"ss\" \"a\"", vec![lit("ss", 46, 12, 253, 1, 31)]),
+        (
+            "select \"ss\" \"a\" \"b\"",
+            vec![lit("ss", 46, 16, 253, 1, 31)],
+        ),
+        (
+            "select \"ss\" \"a\" ' ' \"b\"",
+            vec![lit("ss", 46, 20, 253, 1, 31)],
+        ),
+        (
+            "select \"ss\" \"a\" ' ' \"b\" ' ' \"d\"",
+            vec![lit("ss", 46, 28, 253, 1, 31)],
         ),
     ])
     .await;
