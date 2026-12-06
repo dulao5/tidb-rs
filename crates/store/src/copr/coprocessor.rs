@@ -2291,8 +2291,20 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         mut task: CopTask,
         cost_time: Duration,
     ) -> Result<(CopTaskResult, Option<CopTask>), Error> {
+        let ver = resp
+            .pb_resp
+            .as_ref()
+            .expect("response")
+            .latest_buckets_version;
+        if task.buckets_ver < ver {
+            self.shared
+                .store
+                .get_region_cache()
+                .cache
+                .update_buckets_if_needed(task.region, ver)
+                .await;
+        }
         let pb = resp.pb_resp.as_mut().expect("response");
-        // `UpdateBucketsIfNeeded`: client-rust keeps no buckets (parity §2): no-op.
         if let Some(region_err) = pb.region_error.take() {
             if rpc_ctx.is_some() && task.store_type == TiDB {
                 resp.err = Some(tidb_base::errors::errorf(

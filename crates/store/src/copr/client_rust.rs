@@ -156,20 +156,22 @@ impl ClientRustStore {
 impl TiKVRegionCache for ClientRustStore {
     type Backoffer = ClientRustBackoffer;
 
-    // glue: RegionCache.BatchLocateKeyRanges over client-rust (no buckets, parity §2)
+    // glue: RegionCache.BatchLocateKeyRanges over client-rust (WithNeedBuckets: need_buckets)
     async fn batch_locate_key_ranges(
         &self,
         bo: &mut ClientRustBackoffer,
         key_ranges: &[KeyRange],
         _need_leader: bool,
-        _need_buckets: bool,
+        need_buckets: bool,
     ) -> Result<Vec<KeyLocation>, Error> {
         let ranges: Vec<(&[u8], &[u8])> = key_ranges
             .iter()
             .map(|r| (r.start_key.0.as_slice(), r.end_key.0.as_slice()))
             .collect();
         let kill_cancel = bo.kill_cancel.clone();
-        let fut = self.cache_sender.locate_key_ranges(&mut bo.bo, &ranges);
+        let fut =
+            self.cache_sender
+                .locate_key_ranges_with_options(&mut bo.bo, &ranges, need_buckets);
         let locs = run_with_cancel(kill_cancel.as_ref(), fut).await?;
         Ok(locs
             .into_iter()
@@ -177,7 +179,7 @@ impl TiKVRegionCache for ClientRustStore {
                 region: from_rust_ver(&l.ver_id),
                 start_key: l.start_key,
                 end_key: l.end_key,
-                buckets: None,
+                buckets: l.buckets,
             })
             .collect())
     }
@@ -195,6 +197,13 @@ impl TiKVRegionCache for ClientRustStore {
         let fut = self.cache_sender.rpc_context(&ver);
         let ctx = run_with_cancel(kill_cancel.as_ref(), fut).await?;
         Ok(ctx.map(from_rust_ctx))
+    }
+
+    // glue: RegionCache.UpdateBucketsIfNeeded over client-rust CopSender::update_buckets_if_needed
+    async fn update_buckets_if_needed(&self, region: RegionVerID, latest_buckets_ver: u64) {
+        self.cache_sender
+            .update_buckets_if_needed(&to_rust_ver(region), latest_buckets_ver)
+            .await
     }
 }
 
