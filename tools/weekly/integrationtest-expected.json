@@ -544,19 +544,19 @@
     "class": "nondeterministic",
     "category": "harness",
     "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
-    "issue": "#811"
+    "issue": "#844"
   },
   "planner/core/casetest/index/index:244": {
     "class": "nondeterministic",
     "category": "harness",
     "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
-    "issue": "#811"
+    "issue": "#844"
   },
   "planner/core/casetest/index/index:247": {
     "class": "nondeterministic",
     "category": "harness",
     "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
-    "issue": "#811"
+    "issue": "#844"
   },
   "planner/core/casetest/index/index:250": {
     "class": "nondeterministic",
@@ -598,19 +598,19 @@
     "class": "nondeterministic",
     "category": "harness",
     "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
-    "issue": "#811"
+    "issue": "#844"
   },
   "planner/core/join_reorder_through_projection:841": {
     "class": "nondeterministic",
     "category": "harness",
     "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
-    "issue": "#811"
+    "issue": "#844"
   },
   "planner/core/join_reorder_through_projection:891": {
     "class": "nondeterministic",
     "category": "harness",
     "reason": "EXPLAIN stats:partial status differs: Go caches a pseudo stats table when its own CREATE/INSERT/ANALYZE touch a table before its first stats-lease load, so after ANALYZE the index is allEvicted; tidb-rs never ran those statements and shows unInitialized (Go shows the same when the ANALYZE comes 2 s later)",
-    "issue": "#811"
+    "issue": "#844"
   },
   "planner/core/physical_plan:51": {
     "class": "bug",
