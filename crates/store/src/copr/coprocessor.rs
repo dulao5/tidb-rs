@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use tidb_base::gofmt::Arg;
 use tidb_memory::tracker::Tracker;
 
@@ -26,6 +27,7 @@ use tidb_runtime::KillCancel;
 use tikv_client::proto::{coprocessor, kvrpcpb, metapb};
 use tokio::sync::mpsc;
 
+use super::coprocessor_cache::{CoprCacheValue, copr_cache_build_key};
 use super::key_ranges::KeyRanges;
 use super::region_cache::RegionCache;
 use super::store::{Store, get_end_point_type};
@@ -57,6 +59,10 @@ pub const CmdCop: CmdType = CmdType(552);
 #[derive(Debug, Default)]
 pub struct CopResponse {
     pub pb_resp: Option<coprocessor::Response>,
+    /// The response data when it is shared with the coprocessor cache (a cache hit, or a
+    /// response put into the cache): `pb_resp.data` is then empty. A3 spec §3.1: the fork's
+    /// `Response.data` is a `Vec<u8>`, so the shared bytes travel next to it.
+    pub data: Option<Bytes>,
     pub detail: Option<Box<CopRuntimeStats>>,
     pub start_key: Key,
     pub err: Option<Error>,
@@ -835,6 +841,9 @@ impl CopResponse {
     /// GetData implements the kv.ResultSubset GetData interface.
     // go: copResponse.GetData L1
     pub fn get_data(&self) -> &[u8] {
+        if let Some(d) = &self.data {
+            return d;
+        }
         self.pb_resp.as_ref().map_or(&[], |r| r.data.as_slice())
     }
 
@@ -865,6 +874,10 @@ impl CopResponse {
         }
         if let Some(r) = &self.pb_resp {
             size += prost::Message::encoded_len(r) as i64;
+        }
+        // The shared data is field 1 of the response in Go (`pbResp.Data`).
+        if let Some(d) = &self.data {
+            size += prost::encoding::bytes::encoded_len(1, d) as i64;
         }
         size
     }
@@ -2198,12 +2211,11 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         bo: &mut S::Backoffer,
         rpc_ctx: Option<&RPCContext>,
         resp: Box<CopResponse>,
-        cache_key: Option<Vec<u8>>,
-        cache_value: Option<()>,
+        cache_key: Option<Bytes>,
+        cache_value: Option<Arc<CoprCacheValue>>,
         task: CopTask,
         cost_time: Duration,
     ) -> Result<CopTaskResult, Error> {
-        let paging_range = resp.pb_resp.as_ref().and_then(|r| r.range.clone());
         let paging_size = task.paging_size;
         // The task goes into handleCopResponse; a successful response hands it back.
         let (mut result, task) = self
@@ -2219,6 +2231,13 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         let Some(mut task) = task else {
             return Ok(result);
         };
+        // Go reads `resp.pbResp.Range` after handleCopResponse: on a coprocessor cache hit it
+        // is the cached paging range.
+        let paging_range = result
+            .resp
+            .as_ref()
+            .and_then(|r| r.pb_resp.as_ref())
+            .and_then(|r| r.range.clone());
         // only paging requests need to calculate the next ranges
         let Some(paging_range) = paging_range else {
             // If the storage engine doesn't support paging protocol, it should have return
@@ -2247,8 +2266,8 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         bo: &mut S::Backoffer,
         rpc_ctx: Option<&RPCContext>,
         resp: Box<CopResponse>,
-        cache_key: Option<Vec<u8>>,
-        cache_value: Option<()>,
+        cache_key: Option<Bytes>,
+        cache_value: Option<Arc<CoprCacheValue>>,
         task: CopTask,
         cost_time: Duration,
     ) -> Result<CopTaskResult, Error> {
@@ -2267,8 +2286,8 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
         bo: &mut S::Backoffer,
         rpc_ctx: Option<&RPCContext>,
         mut resp: Box<CopResponse>,
-        cache_key: Option<Vec<u8>>,
-        cache_value: Option<()>,
+        cache_key: Option<Bytes>,
+        cache_value: Option<Arc<CoprCacheValue>>,
         mut task: CopTask,
         cost_time: Duration,
     ) -> Result<(CopTaskResult, Option<CopTask>), Error> {
@@ -2660,38 +2679,127 @@ impl<S: TiKVStore> CopIteratorWorker<S> {
             .await
     }
 
-    /// The coprocessor cache is D07.4 (exception A3) and not built: no key.
     // go: copIteratorWorker.buildCacheKey L1
     fn build_cache_key(
         &self,
-        _task: &CopTask,
-        _cop_req: &mut coprocessor::Request,
-    ) -> (Option<Vec<u8>>, Option<()>) {
-        // log-skip: pkg/store/copr/coprocessor.go:1870 coprocessor cache is D07.4 (A3, not ported)
-        if self.shared.store.copr_cache.is_some() {
-            unreachable!("the coprocessor cache is D07.4");
+        task: &CopTask,
+        cop_req: &mut coprocessor::Request,
+    ) -> (Option<Bytes>, Option<Arc<CoprCacheValue>>) {
+        let mut cache_key = None;
+        let mut cache_value = None;
+        // If there are many ranges, it is very likely to be a TableLookupRequest. They are not worth to cache since
+        // computing is not the main cost. Ignore requests with many ranges directly to avoid slowly building the cache key.
+        let Some(copr_cache) = &self.shared.store.copr_cache else {
+            return (cache_key, cache_value);
+        };
+        if task.cmd_type == CmdCop
+            && self.shared.req.cacheable
+            && copr_cache.check_request_admission(cop_req.ranges.len())
+        {
+            match copr_cache_build_key(cop_req) {
+                Ok(c_key) => {
+                    let c_value = copr_cache.get(&c_key);
+                    cache_key = Some(Bytes::from(c_key));
+                    cop_req.is_cache_enabled = true;
+
+                    match c_value {
+                        Some(c_value)
+                            if c_value.region_id == task.region.get_id()
+                                && c_value.time_stamp <= self.shared.req.start_ts =>
+                        {
+                            // Append cache version to the request to skip Coprocessor computation if possible
+                            // when request result is cached
+                            cop_req.cache_if_match_version = c_value.region_data_version;
+                            cache_value = Some(c_value);
+                        }
+                        _ => {
+                            cop_req.cache_if_match_version = 0;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tidb_base::log_warn!("Failed to build copr cache key", "error" => &err);
+                }
+            }
         }
-        (None, None)
+        (cache_key, cache_value)
     }
 
-    // go: copIteratorWorker.handleCopCache L1
+    /// A3 spec §3.1: a hit hands the response the cached bytes (one reference-count
+    /// increment); a response put into the cache moves its data into a [`Bytes`] shared by
+    /// the response and the cache. Go copies the data in both cases.
+    // go: copIteratorWorker.handleCopCache L2 (the data is shared, not copied, A3 spec §3.1)
     fn handle_cop_cache(
         &self,
-        _task: &CopTask,
+        task: &CopTask,
         resp: &mut CopResponse,
-        cache_key: Option<Vec<u8>>,
-        cache_value: Option<()>,
+        cache_key: Option<Bytes>,
+        cache_value: Option<Arc<CoprCacheValue>>,
     ) -> Result<(), Error> {
-        if resp.pb_resp.as_ref().is_some_and(|r| r.is_cache_hit) {
-            if cache_value.is_none() {
+        let Some(pb) = resp.pb_resp.as_mut() else {
+            return Ok(());
+        };
+        if pb.is_cache_hit {
+            let Some(cache_value) = cache_value else {
                 return Err(Error::plain(
                     "Internal error: received illegal TiKV response",
                 ));
+            };
+            tidb_metrics::copr_cache_hit();
+            // Cache hit and is valid: use cached data as response data and we don't update the cache.
+            pb.data = Vec::new();
+            resp.data = Some(cache_value.data.clone());
+            if self.shared.req.paging.enable {
+                let start = cache_value.page_start.clone();
+                let end = cache_value.page_end.clone();
+                // When paging protocol is used, the response key range is part of the cache data.
+                if start.is_some() || end.is_some() {
+                    pb.range = Some(coprocessor::KeyRange {
+                        start: start.unwrap_or_default(),
+                        end: end.unwrap_or_default(),
+                    });
+                } else {
+                    pb.range = None;
+                }
             }
-            unreachable!("no cache value without the coprocessor cache (D07.4)");
+            // `worker.enableCollectExecutionInfo` is loaded from the instance's config. Because it's not related to the request,
+            // the cache key can be same when `worker.enableCollectExecutionInfo` is true or false.
+            // When `worker.enableCollectExecutionInfo` is false, the `resp.detail` is nil, and hit cache is still possible.
+            // Check `resp.detail` to avoid panic.
+            if let Some(detail) = resp.detail.as_mut() {
+                detail.copr_cache_hit = true;
+            }
+            return Ok(());
         }
-        // N9: CoprCacheCounterMiss is a D07.4 metric. No cache key without a cache.
-        let _ = cache_key;
+        tidb_metrics::copr_cache_miss();
+        // Cache not hit or cache hit but not valid: update the cache if the response can be cached.
+        if let Some(cache_key) = cache_key
+            && pb.can_be_cached
+            && pb.cache_last_version > 0
+            && let Some(detail) = resp.detail.as_ref()
+            && let Some(copr_cache) = &self.shared.store.copr_cache
+            && copr_cache.check_response_admission(
+                pb.data.len(),
+                detail.cop_exec_details.time_detail.process_time,
+                task.paging_task_idx,
+            )
+        {
+            let data = Bytes::from(std::mem::take(&mut pb.data));
+            let mut new_cache_value = CoprCacheValue {
+                data: data.clone(),
+                time_stamp: self.shared.req.start_ts,
+                region_id: task.region.get_id(),
+                region_data_version: pb.cache_last_version,
+                ..Default::default()
+            };
+            // When paging protocol is used, the response key range is part of the cache data.
+            if let Some(r) = &pb.range {
+                new_cache_value.page_start = Some(r.start.clone());
+                new_cache_value.page_end = Some(r.end.clone());
+            }
+            resp.data = Some(data);
+            copr_cache.set(cache_key, new_cache_value);
+        }
         Ok(())
     }
 

@@ -718,6 +718,19 @@ static DISTSQL_DAG_PAGING: LazyLock<Histogram> =
     LazyLock::new(|| DISTSQL_QUERY.with_label_values(&["dag", GENERAL, "paging"]));
 static DISTSQL_DAG_COMMON: LazyLock<Histogram> =
     LazyLock::new(|| DISTSQL_QUERY.with_label_values(&["dag", GENERAL, "common"]));
+static DISTSQL_COPR_CACHE: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    counter_vec(
+        ("tidb", "distsql", "copr_cache"),
+        "coprocessor cache hit, evict and miss number",
+        &["type"],
+    )
+});
+static COPR_CACHE_EVICT: LazyLock<IntCounter> =
+    LazyLock::new(|| DISTSQL_COPR_CACHE.with_label_values(&["evict"]));
+static COPR_CACHE_HIT: LazyLock<IntCounter> =
+    LazyLock::new(|| DISTSQL_COPR_CACHE.with_label_values(&["hit"]));
+static COPR_CACHE_MISS: LazyLock<IntCounter> =
+    LazyLock::new(|| DISTSQL_COPR_CACHE.with_label_values(&["miss"]));
 static DISTSQL_PARTIAL_NUM: LazyLock<Histogram> = LazyLock::new(|| {
     histogram(
         ("tidb", "distsql", "partial_num"),
@@ -1492,6 +1505,30 @@ pub fn distsql_query_with_labels(label: &str, sql_type: &str, paging: bool, d: D
     DISTSQL_QUERY
         .with_label_values(&[label, sql_type, copr_type])
         .observe(d.as_secs_f64());
+}
+
+/// Create the `tidb_distsql_copr_cache` children `evict`, `hit` and `miss` (Go
+/// `pkg/store/copr/metrics.InitMetricsVars`), so that they are exported as 0 from the start.
+pub fn copr_cache_init_metrics() {
+    LazyLock::force(&COPR_CACHE_EVICT);
+    LazyLock::force(&COPR_CACHE_HIT);
+    LazyLock::force(&COPR_CACHE_MISS);
+}
+
+/// `tidb_distsql_copr_cache{type="evict"}` += n (Go `CoprCacheCounterEvict`, ristretto's
+/// `OnEvict`).
+pub fn copr_cache_evict(n: u64) {
+    COPR_CACHE_EVICT.inc_by(n);
+}
+
+/// `tidb_distsql_copr_cache{type="hit"}` += 1 (Go `CoprCacheCounterHit`).
+pub fn copr_cache_hit() {
+    COPR_CACHE_HIT.inc();
+}
+
+/// `tidb_distsql_copr_cache{type="miss"}` += 1 (Go `CoprCacheCounterMiss`).
+pub fn copr_cache_miss() {
+    COPR_CACHE_MISS.inc();
 }
 
 /// Observe `tidb_distsql_partial_num` (Go `metrics.DistSQLPartialCountHistogram`).
