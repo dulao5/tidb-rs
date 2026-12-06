@@ -877,6 +877,11 @@ const IGNORED_SYSVARS: &[&str] = &[
     "auto_increment_increment",
     "auto_increment_offset",
     "tidb_batch_pending_tiflash_count",
+    // Go reads these two only for a new database's default charset and collation
+    // (`ddl/executor.go:217-221`); each one's `SetSession` sets the other
+    // (`sysvar.go:1744-1749,1916-1922`).
+    "character_set_server",
+    "collation_server",
     // Safe/validated switches explicitly allowed on PoC and synced into the new session (#541, #542).
     "div_precision_increment",
     "tidb_enable_noop_functions",
@@ -4343,6 +4348,49 @@ mod fence_tests {
             session.vars_mut().get_system_var("collation_connection"),
             ("gbk_chinese_ci".to_owned(), true)
         );
+        // `character_set_server` / `collation_server`: each one's `SetSession` sets the other
+        // (sysvar.go:1744-1749, 1916-1922); on Go v8.5.8 `SET character_set_server = gbk`
+        // leaves `gbk`, `gbk_chinese_ci`. The values are synced into the new session.
+        for (sql, cs, co) in [
+            ("SET character_set_server = gbk", "gbk", "gbk_chinese_ci"),
+            ("SET collation_server = latin1_bin", "latin1", "latin1_bin"),
+            (
+                "SET character_set_server = DEFAULT",
+                "utf8mb4",
+                "utf8mb4_bin",
+            ),
+        ] {
+            let (_, result) = run_over(&mut session, sql);
+            result.unwrap();
+            let vars = session.vars_mut();
+            assert_eq!(vars.get_system_var("character_set_server").0, cs, "{sql}");
+            assert_eq!(vars.get_system_var("collation_server").0, co, "{sql}");
+            let Statement::Set(a) = tidb_sql::parse_and_lower(sql).unwrap().stmt else {
+                panic!("{sql}");
+            };
+            let mut new = validation_session(&[]);
+            let mut diverged = std::collections::BTreeSet::new();
+            router::sync::sync_set(
+                new.vars_mut(),
+                &mut diverged,
+                &mut std::collections::BTreeMap::new(),
+                true,
+                &a,
+                &PocValues::default(),
+            );
+            assert!(diverged.is_empty(), "{sql}: {diverged:?}");
+            let vars = new.vars_mut();
+            assert_eq!(vars.get_system_var("character_set_server").0, cs, "{sql}");
+            assert_eq!(vars.get_system_var("collation_server").0, co, "{sql}");
+        }
+        // Go: `Unknown charset nosuch` (1105), `Unknown collation: 'nosuch'` (1273), and 1231
+        // for NULL.
+        assert_eq!(
+            err("SET character_set_server = 'nosuch'").0,
+            tidb_base::mysql::ErrUnknown
+        );
+        assert_eq!(err("SET collation_server = 'nosuch'").0, 1273);
+        assert_eq!(err("SET character_set_server = NULL").0, 1231);
     }
 
     /// What Connector/J, Connector/Python, Go-MySQL-Driver and the `mysql` client SET while
