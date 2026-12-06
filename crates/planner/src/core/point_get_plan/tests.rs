@@ -425,6 +425,43 @@ fn batch_operator_info() {
     assert_eq!(p.operator_info(false), "keep order:true, desc:true, lock");
 }
 
+/// EXPLAIN shows the handles the executor build leaves in the plan: Go v8.5.8 explains
+/// `SELECT * FROM t WHERE a IN (3, 1, 9, 3)` as `handle:[3 1 9]` (its `buildExplain` builds
+/// the target plan, and `PrunePartitionsAndValues` writes the de-duplicated handles). The
+/// writes go into a copy: a plan shared with someone else (the plan cache) keeps its handles.
+#[test]
+fn explain_shows_the_deduplicated_handles_of_the_build() {
+    let mut p = batch_of(table());
+    p.handles = [3, 1, 9, 3]
+        .into_iter()
+        .map(|h| Handle::Int(IntHandle(h)))
+        .collect();
+    let shared: PhysicalPlanRef = Arc::new(p);
+    let mut explain = crate::core::common_plans::Explain {
+        target_plan: Some(Arc::clone(&shared)),
+        ..Default::default()
+    };
+    let sc = tidb_sessionctx::stmtctx::new_stmt_ctx();
+    explain
+        .apply_target_build_writes(&sc, tidb_base::mysql::SQLMode(0), 0)
+        .unwrap();
+    let written = explain.target_plan.as_ref().unwrap();
+    let bpg = written
+        .as_any()
+        .downcast_ref::<BatchPointGetPlan>()
+        .unwrap();
+    assert_eq!(
+        bpg.operator_info(false),
+        "handle:[3 1 9], keep order:false, desc:false"
+    );
+    assert!(!Arc::ptr_eq(written, &shared));
+    let orig = shared.as_any().downcast_ref::<BatchPointGetPlan>().unwrap();
+    assert_eq!(
+        orig.operator_info(false),
+        "handle:[3 1 9 3], keep order:false, desc:false"
+    );
+}
+
 #[test]
 fn batch_prune_deduplicates_handles() {
     let mut p = batch_of(table());
