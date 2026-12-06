@@ -21,7 +21,7 @@ P1 收尾（#48）时，各块把剩下的函数移交给真正使用它们的�
 承载方式（N2 / N3，L2）：
 
 1. **会话**：执行器不持有会话（N2）。`ExecStmt.Ctx`、`recordSet.stmt`、`executorBuilder.sctx` 不是字段，改为方法参数；会话一侧的接口是 `glue::SessionContext`（`GetSessionVars`、SQL killer、事务管理器的 `GetStmtReadTS` / `GetTxnInfoSchema`、`Txn(false)`、`SetProcessInfo`、`AdviseOptimizeWithPlanAndThenWarmUp`），由 VS1-14 的会话实现。执行器建好后通过 `ExecCtx`（`Arc<StatementContext>`）读语句状态。
-2. **chunk 分配器**：不用 `vars.GetChunkAllocator()`（`M-POOL`）。
+2. **chunk 分配器**：执行器构造时取 `vars.GetChunkAllocator()` 存为 `AllocPool`，`NewChunk` / `NewChunkWithCapacity` 经由它分配（复用池本身按 `M-POOL` 删除，每次新建 chunk；会话的分配器 hook 决定 `@@last_sql_use_alloc`）。
 3. **panic**：Go 在 `Open` / `Next` / `Close`、`Exec`、`Compile` 中 recover；这里只在 task 边界 `catch_unwind`（`M-PANIC`）。
 4. **类型断言**：`*PointGetExecutor` 用 `Executor::as_point_get`（`M-IFACE`）；`testutil.MockPhysicalPlan` 是测试中的 `MockPhysicalPlan`。
 5. **点查执行器缓存**：Go 让 `PsStmt.PointGet.Executor` 和本次执行共用一个指针；这里执行器在本次执行结束（`recordSet.Finish`）后放回缓存。只在 MaxTS 时读写缓存，所以行为相同。放回之前先丢掉它持有的语句上下文、运行时统计和索引使用统计（`release_stmt_state`，N3：会话在 `Finish` 之后还要独占地写语句上下文），下一次 `Init` 重建（D05.3 spec §10.1）。

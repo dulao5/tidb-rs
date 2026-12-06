@@ -411,7 +411,7 @@ D12.1 全部 **245** 个 Go 函数（来自 tracker `origin/main:data/func_block
 
 其他映射规则核对：
 - **`M-FMA`**：核对 tracker `data/go_fma_sites.tsv`，D12.1 全部 9 个文件均为 **0 处** FMA 融合位置。
-- **`M-POOL`**：`distsql.go:1575` `AllocPool.Alloc` 直接建 chunk。
+- **`M-POOL`**：`distsql.go:1575` `AllocPool.Alloc` 经由执行器的 `AllocPool` 分配（无复用）。
 - **`M-INT`**：`builder.go:3733,4092,4159,4207,4249,4261,4266` 偏移量转 `u32`；`CalculateBatchSize`（`distsql.go:1138`）`batchSize = batchSize * 2` 在 `maxBatchSize` 接近 `isize::MAX` 时可能溢出，按 Go 写 `wrapping_mul(2)` 或检查溢出（`M-INT`）。
 - **`M-BYTES`**：`kv.Key` / `StartKey` / `EndKey` / `handleEncoded` 均为 `Vec<u8>`。
 - **`M-MAPORDER`**：`distsql.go:2085` `task.indexOrder.Range`（`ADMIN CHECK` 报错取第一条缺失索引行，Go map 顺序不确定，Rust 取确定顺序，且 2C 前 `checkIndexValue` 不可达）。
@@ -504,7 +504,7 @@ D12.1 全部 **245** 个 Go 函数（来自 tracker `origin/main:data/func_block
 5. **`IndexLookUpExecutor` 的 `lookupTableTask` 所有权与 `oneshot` 通道**（`distsql.go:81-117,742,1300-1324,1850,1898`）：Rust 用 `oneshot` 将已完成结果交回主线程、`rows` 用 `Vec<Arc<Chunk>> + Vec<(usize, usize)>`（`M-ROW`）、`workCh` 多消费者用 `Arc<tokio::sync::Mutex<mpsc::Receiver>>`（`L2 [M-CH]`），不改变批次顺序和输出行。
 6. **`IndexLookUpExecutor` `Drop` 安全网与 `Close` 等全部 task**（`distsql.go:1225-1253`）：语句取消或未 `Close` 被丢弃时 `Drop` 通知 `finished` 并中止全部 worker，不会遗留后台 task；按 `crates/kv/src/context.rs` 通过 `select!` 丢弃在途 `SelectResult` future 取消请求，不引入 `CancellationToken`。
 7. **内存记账数值与超限走错误而非 panic（用户可见，依据 A1（草案）及 P0 D8）**（`table_reader.go:214-226`、`distsql.go:1320-1322,2175-2236`）：按 A1（草案）及 P0 D8（负责人已决定）用 `TrackedAlloc` 记实际分配（会影响 `tidb_mem_quota_query` 触发点、`EXPLAIN ANALYZE` 内存列与慢日志 `Mem_max`），正向 `Consume` 改为 `checkpoint()?` 返回错误，worker 内按与 Go 相同的错误通道返回；`catch_unwind` 恢复日志不含 Go 堆栈（与 D12.2 / D12.3 相同）。表侧回表 reader（`buildTableReaderBase`）照 Go 不设 tracker。
-8. **内存复用池删除与新增 `M-KILL` 检查点**（`distsql.go:1575,1779-1795,2224-2250`）：`AllocPool.Alloc` 直接分配（`M-POOL`）；`indexWorker` / `tableWorker` 内层循环加 `CheckpointStride` 可能比 Go 更早响应 KILL（N3 第二部分第 5 条）。
+8. **内存复用池删除与新增 `M-KILL` 检查点**（`distsql.go:1575,1779-1795,2224-2250`）：`AllocPool.Alloc` 不复用（`M-POOL`，仍经由 `AllocPool`）；`indexWorker` / `tableWorker` 内层循环加 `CheckpointStride` 可能比 Go 更早响应 KILL（N3 第二部分第 5 条）。
 9. **一致性报错无 MVCC 调试 dump**（`distsql.go:2040-2068,2252-2267`）：沿用 `crates/executor/src/consistency.rs`（第 1 部分已确认），错误码 8133 和消息文本与 Go 相同，日志不含 TiKV debug MVCC dump。
 10. **failpoint、Go runtime trace 与未移植的 D14.1 执行器指标**（`table_reader.go:230-235`、`distsql.go:856,1164,1210-1222,1615-1628,2216`、`builder.go:3830-3839,4379`）：failpoint 与 trace 不移植；D14.1 执行器指标缺失对运维可观测性可见，属 D14.1 临时缺口（待 D14.1 统一接入）。
 11. **`tableResultHandler.nextRaw` 的上下文取消原因归一化**（`table_reader.go:686-702`、`analyze_utils.go:112`）：在 `M-GOCTX` 下保留 `next_raw` 方法并归一化取消错误（第 2A 部分常规 SQL 只走 `next_chunk`，`next_raw` 供后续 `ANALYZE` / `CHECKSUM` 调用）。

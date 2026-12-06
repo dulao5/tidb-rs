@@ -80,7 +80,7 @@ pub struct SessionVars {
     /// `stmt_ctx_mut` working.
     stmt_ctx_slot: Arc<parking_lot::Mutex<Arc<std::sync::atomic::AtomicBool>>>,
     /// chunkPool Several chunks and columns are cached
-    chunk_pool: Option<Box<dyn tidb_chunk::alloc::Allocator>>,
+    chunk_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
     /// GlobalVarsAccessor is used to set and get global variables.
     pub global_vars_accessor: Box<dyn GlobalVarAccessor>,
     /// systems variables, don't modify it directly, use GetSystemVar/SetSystemVar method.
@@ -429,15 +429,12 @@ impl SessionVars {
     }
 
     // glue: field access for session_methods.rs (chunkPool, cachedStmtCtx)
-    pub(super) fn chunk_pool_mut(&mut self) -> Option<&mut dyn tidb_chunk::alloc::Allocator> {
-        match &mut self.chunk_pool {
-            Some(p) => Some(p.as_mut()),
-            None => None,
-        }
+    pub(super) fn chunk_pool(&self) -> Option<&Arc<dyn tidb_chunk::alloc::Allocator>> {
+        self.chunk_pool.as_ref()
     }
 
     // glue: field access for session_methods.rs
-    pub(super) fn set_chunk_pool(&mut self, p: Option<Box<dyn tidb_chunk::alloc::Allocator>>) {
+    pub(super) fn set_chunk_pool(&mut self, p: Option<Arc<dyn tidb_chunk::alloc::Allocator>>) {
         self.chunk_pool = p;
     }
 

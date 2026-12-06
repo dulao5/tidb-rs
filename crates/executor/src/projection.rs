@@ -399,14 +399,12 @@ impl ProjectionExec {
         }
 
         if self.is_unparallel_exec() {
+            // Go: e.childResult = exec.TryNewCacheChunk(e.Children(0)).
             let child = self.base.meta.children(0);
-            let child = child.as_ref();
-            let child_result = chunk::new_in(
-                child.ret_field_types(),
-                child.init_cap().max(0) as usize,
-                child.max_chunk_size().max(0) as usize,
-                ColAlloc::Tracked(alloc.clone()),
-            );
+            let child_result = child
+                .base()
+                .alloc
+                .new_chunk_in(ColAlloc::Tracked(alloc.clone()));
             alloc.flush();
             mem_tracker.checkpoint()?;
             self.child_result = Some(child_result);

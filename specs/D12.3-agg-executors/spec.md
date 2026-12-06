@@ -269,7 +269,7 @@ Go 的 `select` 写成没有 `biased;` 的 `tokio::select!`：两边都就绪时
 
 ### 4.8 其他映射规则
 
-- **`M-POOL`**：`partialResultsBufferPool`、`groupKeyPool`（agg_util.go:47-79）删除，`getBuffer` 直接分配，`tryRecycleBuffer` 什么都不做（两者仍标 `go:`，L1 [M-POOL]）；`expression.GetColumn` / `PutColumn`（agg_util.go:121、139、152、155）直接分配列；`e.AllocPool.Alloc`（builder.go:2053、2122）直接建 chunk。
+- **`M-POOL`**：`partialResultsBufferPool`、`groupKeyPool`（agg_util.go:47-79）删除，`getBuffer` 直接分配，`tryRecycleBuffer` 什么都不做（两者仍标 `go:`，L1 [M-POOL]）；`expression.GetColumn` / `PutColumn`（agg_util.go:121、139、152、155）直接分配列；`e.AllocPool.Alloc`（builder.go:2053、2122）经由执行器的 `AllocPool` 分配（无复用）。
 - **`M-IFACE`**：D12.6 对 `*HashAggExec` / `*StreamAggExec` 的类型断言是 `Executor` trait 上的方法（如 `is_child_return_empty_agg() -> Option<bool>`，默认 `None`），D12.6 移植时加；builder 中 group_concat 的 `SetTruncated` / `GetTruncated` 接口断言（builder.go:2084-2089）是 D12.4 `AggFunc` trait 上的方法。
 - **`M-INT`**：`int(murmur3.Sum32(key)) % finalConcurrency`（partial_worker.go:226）：`uint32` 转 64 位 `int` 不会为负，Rust 写 `as isize`；`length + length&1`（base_worker.go:47）照写。
 - **`M-MAPORDER`**：Go 遍历 map 的地方——final worker 输出（final_worker.go:124）、合并（:84）、第 C 部分的落盘（partial_worker.go:338）与恢复。Go 的输出顺序本来就不确定，Rust 取某种确定的顺序（不限定为插入顺序，免得给表的数据结构和 N6 增加约束）；多个 final worker 之间的先后取决于调度，与 Go 一样不确定。对照测试按多重集比较（`docs/testing/result-comparison.md` §2.2）。合并的顺序不影响结果，除了下面两类与顺序有关的聚合（Go 同样不确定，govec 生成器按结构排除，§5.2）：非分组列上的 FIRST_ROW，浮点数的 SUM / AVG（加法顺序不同，末位可能不同）。

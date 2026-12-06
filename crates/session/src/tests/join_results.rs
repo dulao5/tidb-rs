@@ -2098,3 +2098,61 @@ fn hash_join_build_side_and_key_types_give_go_rows() {
         assert_eq!(rows, want_rows, "{sql}");
     }
 }
+
+/// `@@last_sql_use_alloc` after a join is 1 when the connection lends its chunk allocator to
+/// the session (`clientConn.handleQuery` calls `SetAlloc`, `clientConn.Run` calls
+/// `ClearAlloc` after the command), as on Go v8.5.8 (`executor/chunk_reuse`): the join's
+/// executors allocate their chunks through the session's allocator, whose hook marks the
+/// statement. Without the allocator, or with `tidb_enable_reuse_chunk = OFF`, it is 0.
+#[test]
+fn last_sql_use_alloc_after_join() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let store = join_tables_store();
+    let mut s = join_tables_session(&store);
+    let conn_alloc = tidb_chunk::alloc::new_allocator();
+    // One COM_QUERY of a connection: SetAlloc, the statement, ClearAlloc.
+    let query = |s: &mut Session, sql: &str, lend: bool| -> Vec<Vec<String>> {
+        if lend {
+            s.vars_mut().set_alloc(Some(Arc::clone(&conn_alloc)));
+        }
+        let (_, rows) = run_text(s, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        s.vars_mut().clear_alloc(None, false);
+        rows
+    };
+    let joins = [
+        // MergeJoin over two table readers.
+        "SELECT s1.c, s2.c FROM sbtest1 s1 JOIN sbtest1 s2 ON s1.id = s2.id",
+        // HashJoin: its build side fetches through ChunkAllocPool.
+        "SELECT x.a, y.b FROM t2 x JOIN t2 y ON x.b = y.b",
+        // IndexJoin.
+        "SELECT t2.a, sbtest1.c FROM t2 JOIN sbtest1 ON t2.b = sbtest1.id WHERE t2.a = 1",
+    ];
+    for sql in joins {
+        query(&mut s, sql, true);
+        assert_eq!(
+            query(&mut s, "SELECT @@last_sql_use_alloc", true),
+            texts(&[&["1"]]),
+            "{sql}"
+        );
+        // The connection did not lend its allocator.
+        query(&mut s, sql, false);
+        assert_eq!(
+            query(&mut s, "SELECT @@last_sql_use_alloc", true),
+            texts(&[&["0"]]),
+            "{sql} without SetAlloc"
+        );
+    }
+    // SET tidb_enable_reuse_chunk = OFF (the SET statement itself is not on the new stack in
+    // this test session).
+    s.vars_mut()
+        .set_system_var("tidb_enable_reuse_chunk", "OFF")
+        .unwrap();
+    assert!(!s.vars().enable_reuse_chunk);
+    query(&mut s, joins[1], true);
+    assert_eq!(
+        query(&mut s, "SELECT @@last_sql_use_alloc", true),
+        texts(&[&["0"]]),
+        "tidb_enable_reuse_chunk = OFF"
+    );
+}

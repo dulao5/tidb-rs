@@ -130,7 +130,7 @@ impl RecordSet {
 
     /// NewChunk create a chunk base on top-level executor's exec.NewFirstChunk().
     // go: recordSet.NewChunk L1
-    pub fn new_chunk(&self, alloc: Option<&mut dyn Allocator>) -> Chunk {
+    pub fn new_chunk(&self, alloc: Option<&dyn Allocator>) -> Chunk {
         let e = self.executor.as_deref().expect("record set is open");
         let Some(alloc) = alloc else {
             return exec::new_first_chunk(e);
@@ -1204,7 +1204,7 @@ impl ChunkRowRecordSet {
     }
 
     // go: chunkRowRecordSet.NewChunk L1
-    pub fn new_chunk(&self, alloc: Option<&mut dyn Allocator>) -> Chunk {
+    pub fn new_chunk(&self, alloc: Option<&dyn Allocator>) -> Chunk {
         let Some(alloc) = alloc else {
             return exec::new_first_chunk(self.e.as_ref());
         };

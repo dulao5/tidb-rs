@@ -75,6 +75,8 @@ Go 的 `Chunk.Reset` 对每个槽位调用 `col.reset()`，同一个列被两个
 
 A1 删除复用池：`NewAllocator`、`NewSyncAllocator`、`NewReuseHookAllocator`、`NewEmptyAllocator` 都返回不复用的分配器（Go 的 `emptyAllocator` 行为），`InitChunkAllocSize` 忽略参数，`NewChunkFromPoolWithCapacity` 等同 `New(fields, cap, cap)`，`Chunk.Destroy` 直接丢弃。池的内部实现归 X。
 
+`Allocator` 的方法取 `&self`、要求 `Send + Sync`，以 `Arc<dyn Allocator>` 共享：Go 的分配器是接口值，连接（`cc.chunkAlloc`）、会话（`SessionVars.chunkPool`）和执行器（`AllocPool`）持有同一个对象；`reuseHookAllocator` 的 `once` 用 `std::sync::Once`（Go 的 `sync.Once`），`syncAllocator` 用自己的互斥锁。glue 方法 `alloc_in` 是带列分配器（`ColAlloc`，A1 3.3）的 `Alloc`，`alloc` 等于 `alloc_in(..., ColAlloc::Global)`：做内存跟踪的执行器也经由 `AllocPool` 分配。
+
 字段类型参数（N13 §8，#229 批次 A）：Go 的 `[]*types.FieldType`。`Allocator::alloc` 接收 `&[Arc<FieldType>]`（调用方是执行器，传它共享的返回类型）；`New`、`NewChunkWithCapacity`、`NewChunkFromPoolWithCapacity`、`NewEmptyChunk` 对 `F: Borrow<FieldType>` 泛型，`&[FieldType]` 和 `&[Arc<FieldType>]` 都可以传，不复制类型。
 
 ### 3.7 其他按 Go 保留的细节

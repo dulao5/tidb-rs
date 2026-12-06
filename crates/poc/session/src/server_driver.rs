@@ -2530,6 +2530,24 @@ impl QueryCtx for PocSessionCtx {
         prepare_for_stmt_fetch_adapter(self);
     }
 
+    // The new stack's session keeps the chunk allocator (`@@last_sql_use_alloc`); the PoC
+    // engine has none.
+    fn set_alloc(&mut self, alloc: Option<Arc<dyn tidb_chunk::alloc::Allocator>>) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().set_alloc(alloc);
+        }
+    }
+
+    fn clear_alloc(
+        &mut self,
+        alloc: Option<&mut Arc<dyn tidb_chunk::alloc::Allocator>>,
+        has_err: bool,
+    ) {
+        if let Some(se) = self.as_tidb_session_mut() {
+            se.vars_mut().clear_alloc(alloc, has_err);
+        }
+    }
+
     fn as_tidb_session(&self) -> Option<&tidb_session::Session> {
         self.session
             .router

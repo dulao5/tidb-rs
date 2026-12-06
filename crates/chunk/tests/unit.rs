@@ -52,7 +52,7 @@ fn allocators_never_reuse() {
         ((0, 0), false),
     ] {
         alloc::init_chunk_alloc_size(sizes.0, sizes.1);
-        for (mut a, want) in [
+        for (a, want) in [
             (alloc::new_allocator(), want_pool),
             (alloc::new_empty_allocator(), false),
             (alloc::new_sync_allocator(alloc::new_allocator()), want_pool),
@@ -75,7 +75,7 @@ fn allocators_never_reuse() {
         } else {
             alloc::new_empty_allocator()
         };
-        let mut a = alloc::new_reuse_hook_allocator(
+        let a = alloc::new_reuse_hook_allocator(
             alloc::new_sync_allocator(inner),
             Box::new(move || {
                 k.fetch_add(1, SeqCst);

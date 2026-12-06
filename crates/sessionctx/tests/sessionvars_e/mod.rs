@@ -52,36 +52,8 @@ fn fts() -> Vec<tidb_types::etc::FieldType> {
     ]
 }
 
-/// The connection's allocator shared with the session, as Go shares the interface value
-/// (server/conn.go keeps cc.chunkAlloc; SetAlloc wraps the same object).
-struct Shared(Arc<std::sync::Mutex<Box<dyn Allocator>>>);
-
-impl Allocator for Shared {
-    fn alloc(
-        &mut self,
-        fields: &[Arc<tidb_types::etc::FieldType>],
-        capacity: usize,
-        max_chunk_size: usize,
-    ) -> tidb_chunk::chunk::Chunk {
-        self.0
-            .lock()
-            .unwrap()
-            .alloc(fields, capacity, max_chunk_size)
-    }
-    fn check_reuse_alloc_size(&self) -> bool {
-        self.0.lock().unwrap().check_reuse_alloc_size()
-    }
-    fn reset(&mut self) {
-        self.0.lock().unwrap().reset();
-    }
-}
-
 /// One call of op "stmtvars" (sessionvars_e.go sveCall).
-fn call(
-    vars: &mut SessionVars,
-    conn_alloc: &mut Option<Arc<std::sync::Mutex<Box<dyn Allocator>>>>,
-    c: &[Value],
-) -> Value {
+fn call(vars: &mut SessionVars, conn_alloc: &mut Option<Arc<dyn Allocator>>, c: &[Value]) -> Value {
     let b = |k: usize| c[k].as_bool().unwrap();
     let u = |k: usize| c[k].as_u64().unwrap();
     let s = |k: usize| c[k].as_str().unwrap().to_owned();
@@ -123,41 +95,39 @@ fn call(
             Value::Null
         }
         "NewAllocator" => {
-            *conn_alloc = Some(Arc::new(std::sync::Mutex::new(new_allocator())));
+            *conn_alloc = Some(new_allocator());
             Value::Null
         }
         "SetAlloc" => {
-            let a = conn_alloc
-                .as_ref()
-                .map(|a| Box::new(Shared(Arc::clone(a))) as Box<dyn Allocator>);
-            vars.set_alloc(a);
+            // Go shares the connection's allocator (an interface value) with the session.
+            vars.set_alloc(conn_alloc.clone());
             Value::Null
         }
         "ClearAlloc" => {
             if b(2) {
                 // Go: ClearAlloc(&cc.chunkAlloc, hasErr): a pointer to the connection's
                 // variable; with hasErr the variable gets a new allocator.
-                let mut slot: Box<dyn Allocator> = match conn_alloc {
-                    Some(a) => Box::new(Shared(Arc::clone(a))),
+                let mut slot: Arc<dyn Allocator> = match conn_alloc {
+                    Some(a) => Arc::clone(a),
                     None => tidb_chunk::alloc::new_empty_allocator(),
                 };
                 vars.clear_alloc(Some(&mut slot), b(1));
                 if b(1) {
-                    *conn_alloc = Some(Arc::new(std::sync::Mutex::new(slot)));
+                    *conn_alloc = Some(slot);
                 }
                 return match conn_alloc {
-                    Some(a) => json!(a.lock().unwrap().check_reuse_alloc_size()),
+                    Some(a) => json!(a.check_reuse_alloc_size()),
                     None => Value::Null,
                 };
             }
             vars.clear_alloc(None, false);
             Value::Null
         }
-        "Alloc" => vars.get_chunk_allocator(|a| {
+        "Alloc" => {
             let fts: Vec<_> = fts().into_iter().map(Arc::new).collect();
-            let chk = a.alloc(&fts, 1, 32);
+            let chk = vars.get_chunk_allocator().alloc(&fts, 1, 32);
             json!([chk.capacity(), chk.required_rows(), chk.num_cols()])
-        }),
+        }
         "ExchangeChunkStatus" => {
             vars.exchange_chunk_status();
             Value::Null
@@ -275,7 +245,7 @@ pub fn exec_e(op: &str, args: &[Value]) -> Option<(Value, Option<Error>)> {
                         err_str(vars.set_system_var(name, val))
                     })
                     .collect();
-                let mut conn_alloc: Option<Arc<std::sync::Mutex<Box<dyn Allocator>>>> = None;
+                let mut conn_alloc: Option<Arc<dyn Allocator>> = None;
                 let calls: Vec<Value> = args[1]
                     .as_array()
                     .unwrap_or(&none)

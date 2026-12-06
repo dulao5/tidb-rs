@@ -9,12 +9,13 @@
 //! - Executors do not hold the session (N2): Go's `BaseExecutor.ctx` (`sessionctx.Context`)
 //!   is not kept; what the base executor reads from the session is taken when it is built
 //!   (the chunk sizes, the statement context, the SQL killer).
-//! - Go's chunk allocator (`vars.GetChunkAllocator()`) is a GC workaround (`M-POOL`): chunks
-//!   are allocated directly.
+//! - Go's chunk allocator (`vars.GetChunkAllocator()`) is kept as the executor's `AllocPool`:
+//!   its reuse pool is a GC workaround removed by `M-POOL` (every chunk is new), but the
+//!   session's allocator marks the statement as having used it, which
+//!   `@@last_sql_use_alloc` reports.
 //! - Go recovers panics in `Open` / `Next` / `Close`; here a panic is caught at the task
 //!   boundary only (`M-PANIC`).
 
-use std::borrow::Borrow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -22,6 +23,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 use tidb_base::Error;
 use tidb_base::blocked::blocked;
+use tidb_chunk::ColAlloc;
+use tidb_chunk::alloc::{Allocator, new_empty_allocator};
 use tidb_chunk::chunk::{self, Chunk};
 use tidb_execdetails::execdetails::{BasicRuntimeStats, RuntimeStatsColl};
 use tidb_expression::Schema;
@@ -175,25 +178,43 @@ pub trait Executor: Send {
 type RetFieldTypes = Arc<[Arc<FieldType>]>;
 
 /// executorChunkAllocator is a helper to implement `Chunk` related methods in `Executor`
-/// interface. Go's `AllocPool` is not kept (`M-POOL`).
+/// interface.
 ///
 /// `retFieldTypes` is the executor meta's slice (Go assigns the same `[]*types.FieldType`
 /// to both): one `Arc<[Arc<FieldType>]>`, whose types are the schema columns' `RetType`s
 /// (N13 §8).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ExecutorChunkAllocator {
+    /// `AllocPool`: the session's chunk allocator when the executor was built (shared, as
+    /// Go shares the interface value).
+    alloc_pool: Arc<dyn Allocator>,
     ret_field_types: RetFieldTypes,
     init_cap: isize,
     max_chunk_size: isize,
 }
 
+impl Default for ExecutorChunkAllocator {
+    /// Go's zero value has a nil `AllocPool`; an executor built without a session (tests)
+    /// allocates like `emptyAllocator`.
+    // glue: zero value of executorChunkAllocator
+    fn default() -> Self {
+        ExecutorChunkAllocator {
+            alloc_pool: new_empty_allocator(),
+            ret_field_types: RetFieldTypes::default(),
+            init_cap: 0,
+            max_chunk_size: 0,
+        }
+    }
+}
+
 /// newExecutorChunkAllocator creates a new `executorChunkAllocator`
-// go: newExecutorChunkAllocator L2 (no allocator pool, M-POOL)
+// go: newExecutorChunkAllocator L1
 fn new_executor_chunk_allocator(
     vars: &SessionVars,
     ret_field_types: RetFieldTypes,
 ) -> ExecutorChunkAllocator {
     ExecutorChunkAllocator {
+        alloc_pool: vars.get_chunk_allocator(),
         init_cap: vars.init_chunk_size as isize,
         max_chunk_size: vars.max_chunk_size as isize,
         ret_field_types,
@@ -201,6 +222,13 @@ fn new_executor_chunk_allocator(
 }
 
 impl ExecutorChunkAllocator {
+    /// `AllocPool`: the executor's chunk allocator (Go reads the field, e.g. the hash join's
+    /// `ChunkAllocPool = e.AllocPool`).
+    // glue: field access to executorChunkAllocator.AllocPool
+    pub fn alloc_pool(&self) -> &Arc<dyn Allocator> {
+        &self.alloc_pool
+    }
+
     /// InitCap returns the initial capacity for chunk
     // go: executorChunkAllocator.InitCap L1
     pub fn init_cap(&self) -> isize {
@@ -235,16 +263,28 @@ impl ExecutorChunkAllocator {
         )
     }
 
+    /// [`ExecutorChunkAllocator::new_chunk`] with the columns allocating through `col_alloc`
+    /// (A1 3.3): Go's `exec.TryNewCacheChunk(e)` where the caller tracks the chunk's memory.
+    // glue: A1 3.3 NewChunk with a column allocator
+    pub fn new_chunk_in(&self, col_alloc: ColAlloc) -> Chunk {
+        self.alloc_pool.alloc_in(
+            &self.ret_field_types,
+            self.init_cap().max(0) as usize,
+            self.max_chunk_size().max(0) as usize,
+            col_alloc,
+        )
+    }
+
     /// NewChunkWithCapacity allows the caller to allocate the chunk with any types, capacity
     /// and max size in the pool
-    // go: executorChunkAllocator.NewChunkWithCapacity L2 (allocated directly, M-POOL)
-    pub fn new_chunk_with_capacity<F: Borrow<FieldType>>(
+    // go: executorChunkAllocator.NewChunkWithCapacity L1
+    pub fn new_chunk_with_capacity(
         &self,
-        fields: &[F],
+        fields: &[Arc<FieldType>],
         capacity: isize,
         max_cache_size: isize,
     ) -> Chunk {
-        chunk::new(
+        self.alloc_pool.alloc(
             fields,
             capacity.max(0) as usize,
             max_cache_size.max(0) as usize,
