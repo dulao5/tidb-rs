@@ -729,6 +729,33 @@ mod format_and_span_tests {
             ("SELECT 1; SELEC 2", "line 1 column 15 near \"SELEC 2\" "),
             ("select 'é' é é", "line 1 column 17 near \"é\" "),
             ("SELECT 1\nFROM\n", "line 3 column 1 near \"\" "),
+            // TiDB v8.5.8 tests/integrationtest statements, checked against a live Go TiDB
+            // v8.5.8: the column is the reader offset after the offending token (`r.p.Col`),
+            // not its start.
+            (
+                "select count(c,d) from t",
+                "line 1 column 15 near \",d) from t\" ",
+            ),
+            ("SELECT CURRENT_TIME(-1)", "line 1 column 21 near \"-1)\" "),
+            (
+                "SELECT CURRENT_TIMESTAMP(-1)",
+                "line 1 column 26 near \"-1)\" ",
+            ),
+            ("SELECT CURTIME(-1)", "line 1 column 16 near \"-1)\" "),
+            ("SELECT LOCALTIME(-1)", "line 1 column 18 near \"-1)\" "),
+            (
+                "SELECT LOCALTIMESTAMP(-1)",
+                "line 1 column 23 near \"-1)\" ",
+            ),
+            ("SELECT SYSDATE(-1)", "line 1 column 16 near \"-1)\" "),
+            ("SELECT UTC_TIME(-1)", "line 1 column 17 near \"-1)\" "),
+            ("SELECT UTC_TIMESTAMP(-1)", "line 1 column 22 near \"-1)\" "),
+            (
+                "select * from select_limit limit 18446744073709551616 offset 3",
+                "line 1 column 53 near \"18446744073709551616 offset 3\" ",
+            ),
+            ("describe t 'I%'", "line 1 column 15 near \"'I%'\" "),
+            ("describe t I%", "line 1 column 13 near \"%\" "),
         ];
         for (sql, expected_tail) in cases {
             let err = parse(sql, &ParseOptions::default()).unwrap_err();
