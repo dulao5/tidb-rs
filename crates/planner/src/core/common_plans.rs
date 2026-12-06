@@ -396,8 +396,13 @@ fn apply_build_writes(
         return Err(e);
     }
     if let Some(bpg) = p.as_any().downcast_ref::<BatchPointGetPlan>() {
-        // buildBatchPointGet: `plan.PrunePartitionsAndValues(b.sctx)`; Go writes the plan
-        // only when it does not turn into a table dual (the handles are written last).
+        // buildBatchPointGet: `plan.PrunePartitionsAndValues(b.sctx)`. The handles are written
+        // only when the plan does not turn into a table dual (they are written last). Go does
+        // write part of the plan before it returns a table dual: it resets `PartitionIdxs`
+        // and drops rows with NULL from `IndexValues`. Neither is visible in EXPLAIN on this
+        // path (no partition pruning yet, and a table dual prints no handles or values), so
+        // the guard skipping every write for a table dual is equivalent; revisit it when
+        // partition pruning lands.
         let (values, is_table_dual) =
             bpg.prune_partitions_and_values(sc, sql_mode, connection_id)?;
         if !is_table_dual {
