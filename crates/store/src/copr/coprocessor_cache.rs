@@ -7,14 +7,15 @@
 //! map, each shard behind a `parking_lot::RwLock`; the data of an entry is a reference-counted
 //! [`Bytes`], so a hit hands the response the cached bytes with one reference-count increment
 //! instead of a copy. `Set` takes effect at once; when the total cost exceeds the capacity,
-//! entries are evicted by sampling (the least recently used of 5 random entries of a shard).
-//! `last_used` is written at most once per millisecond per entry (A3 spec §3.2). Evicted and
-//! replaced values are dropped after the shard lock is released.
+//! entries are evicted by sampling (the least recently used of 5 entries drawn uniformly
+//! from the whole cache, A3 spec §3.3). `last_used` is written at most once per millisecond
+//! per entry (A3 spec §3.2). Evicted and replaced values are dropped after the shard lock is
+//! released.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -28,6 +29,9 @@ use tikv_client::proto::coprocessor;
 // go-part: coprCache (the ristretto cache is a sharded map, A3 spec §3.2)
 pub struct CoprCache {
     shards: Box<[RwLock<Shard>]>,
+    /// The entry count of each shard, readable without its lock (uniform sampling, A3
+    /// spec §3.3); written under the shard's write lock.
+    shard_lens: Box<[AtomicUsize]>,
     shard_mask: u64,
     hasher: std::collections::hash_map::RandomState,
     /// ristretto's `MaxCost`.
@@ -88,6 +92,9 @@ const LAST_USED_GRANULARITY_NANOS: u64 = 1_000_000;
 
 /// The number of entries sampled for one eviction (ristretto's `lfuSample`).
 const EVICTION_SAMPLES: usize = 5;
+
+/// Uniform draws one sample tries before it falls back to a walk (A3 spec §3.3).
+const SAMPLE_DRAWS: usize = 8;
 
 /// The bytes an entry holds besides its key, data and paging keys: the value, the `Arc`
 /// header (two counters), the slot and the index entry (A3 spec §3.4).
@@ -164,6 +171,7 @@ pub fn new_copr_cache(config: Option<&TikvCoprocessorCache>) -> Result<Option<Co
         .map_or(0, |d| d.as_nanos() as u64);
     Ok(Some(CoprCache {
         shards: (0..n).map(|_| RwLock::new(Shard::default())).collect(),
+        shard_lens: (0..n).map(|_| AtomicUsize::new(0)).collect(),
         rng: AtomicU64::new(seed),
         shard_mask: (n - 1) as u64,
         hasher: std::collections::hash_map::RandomState::new(),
@@ -237,10 +245,15 @@ pub fn copr_cache_build_key(cop_req: &coprocessor::Request) -> Result<Vec<u8>, E
 
 impl CoprCache {
     // glue: A3 spec §3.2 (shard of a key)
-    fn shard_of(&self, key: &[u8]) -> &RwLock<Shard> {
+    fn shard_idx(&self, key: &[u8]) -> usize {
         use std::hash::BuildHasher;
         let h = self.hasher.hash_one(key);
-        &self.shards[((h >> 7) & self.shard_mask) as usize]
+        ((h >> 7) & self.shard_mask) as usize
+    }
+
+    // glue: A3 spec §3.2
+    fn shard_of(&self, key: &[u8]) -> &RwLock<Shard> {
+        &self.shards[self.shard_idx(key)]
     }
 
     // glue: A3 spec §3.2 (monotonic clock of last_used)
@@ -323,7 +336,13 @@ impl CoprCache {
         let value = Arc::new(value);
         let mut dropped: Vec<Arc<CoprCacheValue>> = Vec::new();
         {
-            let mut shard = self.shard_of(&key).write();
+            let shard_idx = self.shard_idx(&key);
+            let mut shard = self.shards[shard_idx].write();
+            // `close` sets `closed` before it clears each shard under its write lock, so a
+            // set that takes the lock after the clearing sees it here and stores nothing.
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
             let slot = Slot {
                 value,
                 cost,
@@ -337,6 +356,7 @@ impl CoprCache {
                 let i = shard.slots.len();
                 shard.slots.push(slot);
                 shard.index.insert(key.clone(), i);
+                self.shard_lens[shard_idx].store(i + 1, Ordering::Relaxed);
                 self.tot_cost.fetch_add(cost, Ordering::Relaxed);
             }
         }
@@ -375,6 +395,7 @@ impl CoprCache {
             if let Some(i) = shard.index.get(key.as_ref()).copied() {
                 let removed = shard.slots.swap_remove(i);
                 shard.index.remove(key.as_ref());
+                self.shard_lens[shard_idx].store(shard.slots.len(), Ordering::Relaxed);
                 if i < shard.slots.len() {
                     let moved_key = shard.slots[i].value.key.clone();
                     if let Some(idx) = shard.index.get_mut(moved_key.as_ref()) {
@@ -389,10 +410,46 @@ impl CoprCache {
         evicted
     }
 
-    /// One random entry other than `keep`: its shard, key and `last_used`. Starts at a
-    /// random shard and walks to the next non-empty one.
-    // glue: A3 spec §3.3 (uniform sampling over the slot arrays)
+    /// One random entry other than `keep`: its shard, key and `last_used`. Draws an index
+    /// uniformly over all entries (the per-shard counts are read without locks) and redraws
+    /// when it lands on `keep` or on a shard that changed meanwhile; after
+    /// [`SAMPLE_DRAWS`] failed draws it walks from a random shard to an entry.
+    // glue: A3 spec §3.3 (uniform sampling over the entries)
     fn sample(&self, keep: &[u8]) -> Option<(usize, Bytes, u64)> {
+        let pick = |shard_idx: usize, shard: &Shard, i: usize| {
+            let slot = &shard.slots[i];
+            (
+                shard_idx,
+                slot.value.key.clone(),
+                slot.last_used.load(Ordering::Relaxed),
+            )
+        };
+        for _ in 0..SAMPLE_DRAWS {
+            let total: usize = self
+                .shard_lens
+                .iter()
+                .map(|l| l.load(Ordering::Relaxed))
+                .sum();
+            if total == 0 {
+                break;
+            }
+            let mut target = (self.next_random() % total as u64) as usize;
+            let Some(shard_idx) = self.shard_lens.iter().position(|l| {
+                let len = l.load(Ordering::Relaxed);
+                if target < len {
+                    return true;
+                }
+                target -= len;
+                false
+            }) else {
+                continue;
+            };
+            let shard = self.shards[shard_idx].read();
+            if target >= shard.slots.len() || shard.slots[target].value.key.as_ref() == keep {
+                continue;
+            }
+            return Some(pick(shard_idx, &shard, target));
+        }
         let n = self.shards.len();
         let r = self.next_random();
         let start = (r as usize) & (n - 1);
@@ -410,12 +467,7 @@ impl CoprCache {
                 }
                 i = (i + 1) % len;
             }
-            let slot = &shard.slots[i];
-            return Some((
-                shard_idx,
-                slot.value.key.clone(),
-                slot.last_used.load(Ordering::Relaxed),
-            ));
+            return Some(pick(shard_idx, &shard, i));
         }
         None
     }
@@ -431,13 +483,16 @@ impl CoprCache {
         z ^ (z >> 31)
     }
 
-    /// Closes the cache: drops every entry; afterwards `get` returns `None` and `set` false
-    /// (ristretto's `Close`).
+    /// Closes the cache: drops every entry; afterwards `get` returns `None` and `set` false,
+    /// also for a `set` that runs concurrently with `close` (ristretto's `Close`).
     // go-dep: github.com/dgraph-io/ristretto Cache.Close
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-        for shard in self.shards.iter() {
-            let taken = std::mem::take(&mut *shard.write());
+        self.closed.store(true, Ordering::SeqCst);
+        for (shard, len) in self.shards.iter().zip(self.shard_lens.iter()) {
+            let mut guard = shard.write();
+            let taken = std::mem::take(&mut *guard);
+            len.store(0, Ordering::Relaxed);
+            drop(guard);
             let cost: i64 = taken.slots.iter().map(|s| s.cost).sum();
             self.tot_cost.fetch_sub(cost, Ordering::Relaxed);
             drop(taken);
@@ -705,10 +760,11 @@ mod tests {
             .flat_map(|s| s.read().slots.iter().map(|x| x.cost).collect::<Vec<_>>())
             .sum();
         assert_eq!(sum, cache.total_cost());
-        // The index and the slots agree.
-        for s in cache.shards.iter() {
+        // The index, the slots and the lock-free counts agree.
+        for (s, len) in cache.shards.iter().zip(cache.shard_lens.iter()) {
             let s = s.read();
             assert_eq!(s.index.len(), s.slots.len());
+            assert_eq!(len.load(Ordering::Relaxed), s.slots.len());
             for (i, slot) in s.slots.iter().enumerate() {
                 assert_eq!(s.index[slot.value.key.as_ref()], i);
             }
@@ -747,5 +803,77 @@ mod tests {
             .flat_map(|s| s.read().slots.iter().map(|x| x.cost).collect::<Vec<_>>())
             .sum();
         assert_eq!(sum, cache.total_cost());
+    }
+
+    #[test]
+    fn sampling_is_uniform_over_entries() {
+        // Far fewer entries than shards: a walk to the next non-empty shard would favour
+        // the entries that follow runs of empty shards.
+        let cache = new_copr_cache(Some(&cfg(1.0, 1.0, 5, 0))).unwrap().unwrap();
+        assert!(cache.shards.len() >= 64);
+        let keys: Vec<Bytes> = (0..16).map(|i| Bytes::from(format!("e{i}"))).collect();
+        for k in &keys {
+            assert!(cache.set(k.clone(), value(b"v")));
+        }
+        let draws = 32_000;
+        let mut counts: HashMap<Bytes, usize> = HashMap::new();
+        for _ in 0..draws {
+            let (_, k, _) = cache.sample(b"").unwrap();
+            *counts.entry(k).or_default() += 1;
+        }
+        let expect = draws / keys.len();
+        for k in &keys {
+            let c = counts.get(k).copied().unwrap_or(0);
+            assert!(
+                c > expect * 3 / 4 && c < expect * 5 / 4,
+                "{k:?} drawn {c} times, expected about {expect}"
+            );
+        }
+        // `keep` is never drawn.
+        for _ in 0..1000 {
+            assert_ne!(cache.sample(b"e3").unwrap().1.as_ref(), b"e3");
+        }
+        let one = new_copr_cache(Some(&cfg(1.0, 1.0, 5, 0))).unwrap().unwrap();
+        assert!(one.set(Bytes::from_static(b"only"), value(b"v")));
+        assert!(one.sample(b"only").is_none());
+    }
+
+    #[test]
+    fn close_racing_set_leaves_nothing() {
+        for _ in 0..20 {
+            let cache = Arc::new(new_copr_cache(Some(&cfg(1.0, 1.0, 5, 0))).unwrap().unwrap());
+            let start = Arc::new(std::sync::Barrier::new(5));
+            let setters: Vec<_> = (0..4)
+                .map(|t| {
+                    let cache = Arc::clone(&cache);
+                    let start = Arc::clone(&start);
+                    std::thread::spawn(move || {
+                        start.wait();
+                        // Runs until a set sees the close.
+                        for i in 0u64.. {
+                            if !cache.set(Bytes::from(format!("k{t}-{i}")), value(b"data")) {
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            start.wait();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            cache.close();
+            for t in setters {
+                t.join().unwrap();
+            }
+            assert_eq!(cache.entry_count(), 0);
+            assert_eq!(cache.total_cost(), 0);
+            assert!(
+                cache
+                    .shard_lens
+                    .iter()
+                    .all(|l| l.load(Ordering::Relaxed) == 0)
+            );
+            assert!(!cache.set(Bytes::from_static(b"after"), value(b"data")));
+            assert!(cache.get(b"after").is_none());
+        }
     }
 }

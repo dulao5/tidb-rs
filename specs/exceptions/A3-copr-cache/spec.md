@@ -29,7 +29,7 @@
 | 请求准入：只有 `CmdCop` 任务、有缓存、`kv.Request.Cacheable`、range 数不超过 `admission-max-ranges`（0 表示不限）时才建 key | `coprocessor.go:1851-1854`、`coprocessor_cache.go:181-189` | |
 | key 的字节格式：1 字节 `Tp`、4 字节小端 `len(Data)`、`Data`、每个 range 2 字节小端长度 + start + 2 字节小端长度 + end，`PagingSize > 0` 时末尾再加 1 字节 `1`；`Tp > 255`、`len(Data) > 2^32-1`、key 长度超过 65535 时报错，此时打 warn 日志 `Failed to build copr cache key`、本次不用缓存 | `coprocessor_cache.go:101-161`、`coprocessor.go:1869-1871` | 逐字节相同（govec 对照） |
 | 有 key 时请求带 `is_cache_enabled = true`；缓存中有值且 `RegionID` 等于本任务的 region id、`TimeStamp <= start_ts` 时，`cache_if_match_version = RegionDataVersion`，否则为 0 | `coprocessor.go:1855-1868` | 是否真正命中由 TiKV 按 region 数据版本判定 |
-| TiKV 报 `is_cache_hit`：没有对应的缓存值时报 `Internal error: received illegal TiKV response`；否则 hit 计数加 1，响应数据换成缓存的数据；开 paging 时响应的 `range` 换成缓存的 `PageStart`/`PageEnd`（两者都为空时为 nil）；有运行时统计时标记 `CoprCacheHit` | `coprocessor.go:1877-1914` | `start_key` 在此之前已经按 TiKV 响应的 `range`（或任务的第一个 range）取好，照 Go 的顺序 |
+| TiKV 报 `is_cache_hit`：没有对应的缓存值时报 `Internal error: received illegal TiKV response`；否则 hit 计数加 1，响应数据换成缓存的数据；开 paging 时响应的 `range` 换成缓存的 `PageStart`/`PageEnd`；两者都为 nil（放入时没有区间）时 `range` 为 nil，非 nil 的空 key 仍构成区间（放入时 `append([]byte{}, …)` 得到非 nil 的空切片）；有运行时统计时标记 `CoprCacheHit` | `coprocessor.go:1877-1914` | `start_key` 在此之前已经按 TiKV 响应的 `range`（或任务的第一个 range）取好，照 Go 的顺序 |
 | 未命中：miss 计数加 1；有 key、`can_be_cached`、`cache_last_version > 0`、有运行时统计、响应准入通过时放入，值为数据、本次 `start_ts`、region id、`cache_last_version`，以及 paging 区间 | `coprocessor.go:1916-1937` | |
 | 响应准入：数据长度为 0 或大于 `admission-max-result-mb` 时不放；paging 任务序号大于 50 时不放；处理时间（TiKV 返回的 `ProcessTime`）小于 `admission-min-process-ms` 时不放，paging 任务序号大于 0 时门槛为三分之一 | `coprocessor_cache.go:192-211` | |
 | paging：`handleCopPagingResult` 用 `handleCopResponse` **之后**的响应 `range` 计算剩余区间（命中时就是缓存中的区间） | `coprocessor.go:1509-1537` | 现有移植在调用前取 `range`，命中时会取错；本块改为调用后取（块 spec §3.3） |
@@ -82,15 +82,15 @@
 ### 3.2 存储与并发
 
 - 分片数为 2 的幂，至少 64，每 CPU 4 片（与 A3-plan-cache §3.4 相同）。key 用表的随机种子哈希（`std` 的 `RandomState`）选分片和桶。
-- 每片：`RwLock<Shard>`，`Shard` 有 `HashMap<Bytes, usize>`（key → 槽位）和槽位数组 `Vec<Slot>`（`Slot { value: Arc<CoprCacheValue>, cost, last_used: AtomicU64 }`）。槽位数组用于等概率抽样；删除用 `swap_remove` 并更新被移动槽位的下标。key 只存一份字节（map 的 key 与 `value.key` 是同一个 `Bytes` 的两个引用）。
+- 每片：`RwLock<Shard>`，`Shard` 有 `HashMap<Bytes, usize>`（key → 槽位）和槽位数组 `Vec<Slot>`（`Slot { value: Arc<CoprCacheValue>, cost, last_used: AtomicU64 }`）。槽位数组用于等概率抽样；删除用 `swap_remove` 并更新被移动槽位的下标。每片另有一个条目数 `AtomicUsize`（在该片写锁下更新，抽样时不加锁读取）。key 只存一份字节（map 的 key 与 `value.key` 是同一个 `Bytes` 的两个引用）。
 - `Get`：读锁内一次哈希查找、一次 `Arc::clone`；`last_used` 与当前时间相差超过 1 ms 才写（原子写，读锁下即可）。读锁内不分配、不求值、不跨 `.await`。
 - `Set`：写锁内插入或替换（替换时先减去旧条目的代价，同 ristretto 的 `store.Update`）；总代价是一个全局 `AtomicI64`。
 - 被淘汰、被替换的值收集起来，**在锁外释放**（释放 10 MB 的 `Bytes` 不在锁内进行）。
 
 ### 3.3 淘汰
 
-- 插入后（已释放插入用的写锁）总代价超过容量时抽样淘汰：每轮抽 5 个条目，每个条目先随机选一个分片（为空就顺延到下一个非空分片），再在它的槽位数组中随机取一个（不含刚插入的条目），只持该分片的读锁读出 key 与 `last_used`；然后对 `last_used` 最小的那个所在的分片加写锁删除它（这期间已被别的线程删除或替换时不删，重新抽样）。重复直到总代价不超过容量或只剩新条目。任何时候只持一把锁。
-- 不在插入所在的分片内抽样：条目数远少于分片数时（如几十个大条目、64 个分片），一个分片里往往只有一两个条目，分片内抽样等于随机淘汰。
+- 插入后（已释放插入用的写锁）总代价超过容量时抽样淘汰：每轮抽 5 个条目，每个条目在全部条目上等概率抽取：按各分片的条目数（不加锁读取）把一个 `[0, 总条目数)` 的随机数映射到分片和槽位，只持该分片的读锁读出 key 与 `last_used`；落在刚插入的条目上、或该分片在读取之后变了（槽位不存在）时重抽，8 次都不成时退回为从随机分片顺延到下一个非空分片取一个（只在并发修改很频繁时发生）；然后对 `last_used` 最小的那个所在的分片加写锁删除它（这期间已被别的线程删除或替换时不删，重新抽样）。重复直到总代价不超过容量或只剩新条目。任何时候只持一把锁。
+- 不在插入所在的分片内抽样：条目数远少于分片数时（如几十个大条目、64 个分片），一个分片里往往只有一两个条目，分片内抽样等于随机淘汰。也不用"随机分片、空则顺延"作主路径：排在 k 个空分片之后的分片被选中的概率是 (k+1)/n，条目少时几个条目占去大部分样本。
 - 新条目总是放入（没有 TinyLFU 的频率准入）；单个条目的代价超过总容量时 `Set` 返回 false。
 - 每淘汰一个条目，`tidb_distsql_copr_cache{type="evict"}` 加 1。
 - 随机数用缓存级的 splitmix64（一个原子计数器），不引入新依赖。
@@ -103,7 +103,8 @@
 
 ### 3.5 关闭
 
-- `Store::close` 调 `CoprCache::close`：置关闭标志并清空所有分片（锁外释放）；之后 `Get` 返回 `None`、`Set` 返回 false，与 ristretto 关闭后相同。
+- `Store::close` 调 `CoprCache::close`：置关闭标志，然后逐片在写锁下清空（锁外释放）；之后 `Get` 返回 `None`、`Set` 返回 false，与 ristretto 关闭后相同。
+- 与 `close` 并发的 `Set`：`Set` 在分片写锁内再检查一次关闭标志。`close` 先置标志再逐片加锁清空，所以一个 `Set` 要么在该片被清空之前放入（随后被清空），要么在之后拿到锁、看到标志并返回 false；关闭之后缓存里不会留下条目。
 
 ## 4. 与 Go 的差异（全部登记）
 
@@ -121,7 +122,7 @@
 - govec `coprcache`（块 spec §5）：`coprCacheBuildKey` 的随机请求逐字节对照、两个准入函数的边界、`newCoprCache` 的错误。
 - mock store 端到端（`crates/store/tests/copr_iter.rs`）：第一次未命中并放入、第二次带 `cache_if_match_version` 且 TiKV 报命中时返回缓存数据并标记 `copr_cache_hit`；region id 不同、`start_ts` 小于缓存时间戳时不带版本；`Cacheable = false`、range 数超限时不带 `is_cache_enabled`；处理时间不足、数据为空、paging 序号超过 50 时不放入；paging 命中时剩余区间按缓存的区间计算；非法命中报错；`capacity-mb = 0` 时请求与现在完全相同。
 - 命中零拷贝：测试中断言两次命中拿到的 `get_data()` 指向同一块内存（指针相等）。
-- 淘汰：容量很小时总代价始终不超过容量；最久未用的条目先被淘汰（多次抽样下统计成立）；被淘汰的值在锁外释放；并发 `Get`/`Set` 下总代价与各条目代价之和相等。
+- 淘汰：容量很小时总代价始终不超过容量；最久未用的条目先被淘汰（多次抽样下统计成立）；被淘汰的值在锁外释放；并发 `Get`/`Set` 下总代价与各条目代价之和相等；条目远少于分片时抽样在条目上近似等概率（每个条目的抽中次数在期望的 ±25% 内）；与 `close` 并发的 `Set` 结束后缓存为空、总代价为 0。
 
 ### 5.2 性能
 
