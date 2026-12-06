@@ -103,7 +103,15 @@ Go `make(chan *copResponse, 2 或 18)`；移植用容量相同的 `tokio::sync::
 ### 6.3 已知差异（第 2 部分）
 
 1. **replica read 与 stale read**：client-rust 只读 leader（对照表 §3.1，RR-5）。`req.ReplicaRead` 非 leader 或 `IsStaleness` 时 `handleTaskOnce` 报错，不静默读 leader。`MatchStoreLabels`、`redirect2Replica` 随之不生效。
-2. **region bucket**：client-rust 没有 bucket，位置不带 bucket，`UpdateBucketsIfNeeded` 为空操作（对照表 §2，P2）。
+2. **region bucket**：**已实现**（#819，client-rust fork `maya/buckets`）。照 client-go `c3b5079` 做：
+   - fork 的 region cache 为每个 region 保存 `metapb::Buckets`。按 key / 按 id 加载 region 时总是向 PD 要 bucket（client-go `loadRegion`、`loadRegionByID` 的 `WithBuckets`）；批量加载只在调用方要求时才要（`BatchLocateKeyRanges` 的 `WithNeedBuckets`）。copr 建任务时 `need_buckets` 为真，所以 `KeyLocation.Buckets` 带上 bucket，`SplitKeyRangesByBuckets` 按 bucket 拆任务，每个任务的 `bucketsVer` 记为该 region 的 bucket 版本，写进请求的 `Context.buckets_version`。
+   - 新 region 写入缓存时，如果它没有 bucket 或 bucket 版本更旧，就沿用被它覆盖的第一个旧 region 的 bucket（client-go `insertRegionToCache`）；EpochNotMatch 生成的新 region 继承旧 region 的 bucket（`OnRegionEpochNotMatch`）。
+   - TiKV 返回 region 错误 `BucketVersionNotMatch` 时，用错误里的版本和 key 替换缓存中更旧的 bucket（`OnBucketVersionNotMatch`），错误照常交回 copr，copr 按 `BoRegionMiss` 退避后重新拆任务。
+   - 每个响应的 `latest_buckets_version` 大于任务的 `bucketsVer` 时，`handleCopResponse` 一开始调用 `UpdateBucketsIfNeeded`：后台按 id 重新加载这个 region（PD 退避预算 20 s），失败只打日志。与 Go 一样不去重：同一 region 的多个响应会各发起一次加载。
+   - 照抄了 client-go 的一处缺陷：`BucketVersionNotMatch` 里的 key 没有经过 codec 解码（client-go `decodeRegionError` 不处理这个字段），直接存进缓存，之后按这些 key 拆出的任务和 Go 一样。待登记 upstream-pitfall issue。
+   - 已知差异：(a) 不在 tokio runtime 里时（只有单元测试会这样），`UpdateBucketsIfNeeded` 不做后台加载，Go 的 goroutine 总能启动；(b) keyspace 模式下 bucket key 在 fork 的 locate 出口按 codecV2 去掉 keyspace 前缀（Go 在 region cache 的 codec 里做），包括 `BucketVersionNotMatch` 的 key，所以这一条在 keyspace 模式下与 Go 不同。tidb-rs 不用 keyspace，两条都不影响任务。fork 侧细节见 client-rust `specs/locate/spec.md` §11。
+   - 实测（一次性 playground，1 PD、1 个打过补丁的 TiKV v8.5.8，TPC-H SF1；`coprocessor.enable-region-bucket = true`、`region-bucket-size = "4MiB"`，另一轮不开 bucket）：Go TiDB 用 EXPLAIN ANALYZE 的 `cop_task: {num}`，tidb-rs `--new-stack strict` 用 `tidb_distsql_partial_num` 的增量（paging 开，每页算一次）。8 个过滤后 0 行的单表扫描（只有一页）任务数逐个相同：开 bucket 时 lineitem 314、orders 67、partsupp 35、part 8、customer 9、lineitem 范围 161、orders 三个范围 24、supplier 1；不开时 5、1、1、1、1、4、1、1。tidb-rs 能执行的 12 条 TPC-H 查询（Q1、3、5–10、12–14、19）结果全部相同，9 条的 cop 请求总数相同，Q3、Q8、Q10 差 1–16 个（不开 bucket 时也差 1–2 个，tidb-rs 这几条多出若干次 select，与 bucket 无关）。
+   - 同一 TiKV 状态下，两边要在同一时刻加载 region 才可比：缓存里 bucket 的粗细取决于加载时 PD 的数据。导数据期间启动的 Go TiDB 一直是 lineitem 29 个任务，导完后才启动的进程是 314 个，导完 10 分钟左右启动的 tidb-rs 是 111 个，之后都不再变化。原因未查明（推测：region 分裂后新 region 沿用旧 bucket，TiKV 的 `latest_buckets_version` 又不比缓存新，所以不刷新）。Go 与 tidb-rs 在这一点上表现相同。
 3. **store 的估计等待时间**恒为 0：store batch 不会因 leader 繁忙而退回（`BuildBatchTask` 的 busy 分支）。
 4. **client-go 的请求统计**（`RegionRequestRuntimeStats`、backoff 次数）没有对应：`CopRuntimeStats` 只记录 TiKV 返回的时间 / 扫描明细与被调用地址（地址在 client-rust 中未知，为空）。
 5. **`CheckVisibility`**：**已实现**（#550）。`ClientRustStore` 持有共享的 `SafePointCache`（`crates/store/src/driver/safepoint.rs`），由 `poc-kv` 后台从 etcd `/tidb/store/gcworker/saved_safe_point` 定期更新（10 s / 错误 1 s）；缓存超过 99 s 返回 `9001` `ErrPDServerTimeout`，`start_ts < safe_point` 返回 `9006` `ErrGCTooEarly`。

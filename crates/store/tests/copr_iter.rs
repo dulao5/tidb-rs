@@ -33,6 +33,10 @@ struct MockStore {
     send_delay: Option<Duration>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    /// Buckets of every region, served when the caller asks for them (`WithNeedBuckets`).
+    buckets: Mutex<Option<tikv_client::proto::metapb::Buckets>>,
+    /// `UpdateBucketsIfNeeded` calls.
+    bucket_updates: Mutex<Vec<(RegionVerID, u64)>>,
 }
 
 impl MockStore {
@@ -59,6 +63,8 @@ impl MockStore {
             send_delay: None,
             in_flight: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
+            buckets: Mutex::new(None),
+            bucket_updates: Mutex::new(Vec::new()),
         }
     }
 
@@ -115,9 +121,14 @@ impl TiKVRegionCache for MockStore {
         _bo: &mut Bo,
         key_ranges: &[KeyRange],
         _need_leader: bool,
-        _need_buckets: bool,
+        need_buckets: bool,
     ) -> Result<Vec<KeyLocation>, Error> {
         let rs = self.regions.lock().unwrap().clone();
+        let buckets = if need_buckets {
+            self.buckets.lock().unwrap().clone().map(Arc::new)
+        } else {
+            None
+        };
         let mut out: Vec<KeyLocation> = Vec::new();
         for kr in key_ranges {
             let mut idx = rs
@@ -130,7 +141,7 @@ impl TiKVRegionCache for MockStore {
                     region: RegionVerID::new(r.0, 0, r.3),
                     start_key: r.1.clone(),
                     end_key: r.2.clone(),
-                    buckets: None,
+                    buckets: buckets.clone(),
                 };
                 if out.last().is_none_or(|l| l.region != loc.region) {
                     out.push(loc);
@@ -159,6 +170,13 @@ impl TiKVRegionCache for MockStore {
             store_id: 1,
             ..Default::default()
         }))
+    }
+
+    async fn update_buckets_if_needed(&self, region: RegionVerID, latest_buckets_ver: u64) {
+        self.bucket_updates
+            .lock()
+            .unwrap()
+            .push((region, latest_buckets_ver));
     }
 }
 
@@ -252,6 +270,11 @@ impl TiKVRegionCache for Shared {
     ) -> Result<Option<RPCContext>, Error> {
         self.0
             .get_tikv_rpc_context(bo, id, replica_read, seed)
+            .await
+    }
+    async fn update_buckets_if_needed(&self, region: RegionVerID, latest_buckets_ver: u64) {
+        self.0
+            .update_buckets_if_needed(region, latest_buckets_ver)
             .await
     }
 }
@@ -360,6 +383,61 @@ async fn unordered_returns_every_task() {
     let mut got = run(mock, req).await.unwrap();
     got.sort();
     assert_eq!(got, vec!["1:a-g", "2:g-n", "3:n-z"]);
+}
+
+#[tokio::test]
+async fn tasks_split_by_bucket_send_the_bucket_version_and_refresh_newer_buckets() {
+    // One region with buckets [c, f): buildCopTasks splits the range at the bucket keys
+    // (SplitKeyRangesByBuckets), every task carries the buckets' version in
+    // `Context.buckets_version`, and a response reporting a newer `latest_buckets_version`
+    // asks the region cache to reload the buckets (handleCopResponse -> UpdateBucketsIfNeeded).
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sent2 = sent.clone();
+    let mock = Arc::new(MockStore::new(&[], move |m, req, region| {
+        let first = req.ranges[0].start.clone();
+        sent2
+            .lock()
+            .unwrap()
+            .push(req.context.as_ref().unwrap().buckets_version);
+        let mut resp = echo(m, req, region);
+        // The task starting at "c" sees a newer version; the others see the same one.
+        resp.latest_buckets_version = if first == b"c" { 4 } else { 3 };
+        resp
+    }));
+    *mock.buckets.lock().unwrap() = Some(tikv_client::proto::metapb::Buckets {
+        region_id: 1,
+        version: 3,
+        keys: vec![vec![], b"c".to_vec(), b"f".to_vec(), vec![]],
+        ..Default::default()
+    });
+    let mut req = request(&[b"a", b"z"]);
+    req.keep_order = true;
+    let got = run(mock.clone(), req).await.unwrap();
+    assert_eq!(got, vec!["1:a-c", "1:c-f", "1:f-z"]);
+    assert_eq!(*sent.lock().unwrap(), vec![3, 3, 3]);
+    assert_eq!(
+        *mock.bucket_updates.lock().unwrap(),
+        vec![(RegionVerID::new(1, 0, 1), 4)]
+    );
+}
+
+#[tokio::test]
+async fn without_buckets_one_task_per_region_and_version_zero() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sent2 = sent.clone();
+    let mock = Arc::new(MockStore::new(&[b"g"], move |m, req, region| {
+        sent2
+            .lock()
+            .unwrap()
+            .push(req.context.as_ref().unwrap().buckets_version);
+        echo(m, req, region)
+    }));
+    let mut req = request(&[b"a", b"z"]);
+    req.keep_order = true;
+    let got = run(mock.clone(), req).await.unwrap();
+    assert_eq!(got, vec!["1:a-g", "2:g-z"]);
+    assert_eq!(*sent.lock().unwrap(), vec![0, 0]);
+    assert!(mock.bucket_updates.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

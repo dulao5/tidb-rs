@@ -128,7 +128,7 @@ fn request(v: &Value) -> Request {
 
 struct Region {
     loc: KeyLocation,
-    buckets: Option<metapb::Buckets>,
+    buckets: Option<Arc<metapb::Buckets>>,
     store: u64,
     peer: metapb::Peer,
 }
@@ -147,11 +147,13 @@ impl LayoutCache {
             .unwrap()
             .iter()
             .map(|r| {
-                let buckets = r["bkeys"].as_array().map(|keys| metapb::Buckets {
-                    region_id: u(&r["id"]),
-                    version: u(&r["bver"]),
-                    keys: keys.iter().map(unhex).collect(),
-                    ..Default::default()
+                let buckets = r["bkeys"].as_array().map(|keys| {
+                    Arc::new(metapb::Buckets {
+                        region_id: u(&r["id"]),
+                        version: u(&r["bver"]),
+                        keys: keys.iter().map(unhex).collect(),
+                        ..Default::default()
+                    })
                 });
                 Region {
                     loc: KeyLocation {
@@ -236,6 +238,10 @@ impl TiKVRegionCache for LayoutCache {
                 store_id: r.store,
                 store_estimated_wait_time: Duration::ZERO,
             }))
+    }
+
+    async fn update_buckets_if_needed(&self, _region: RegionVerID, _latest_buckets_ver: u64) {
+        unreachable!("the replayed functions do not handle responses")
     }
 }
 

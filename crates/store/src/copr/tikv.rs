@@ -8,6 +8,7 @@
 //! (`internal/locate/region_cache.go`), because copr's task splitting reads them.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_base::errors::Error;
@@ -63,8 +64,9 @@ pub struct KeyLocation {
     pub region: RegionVerID,
     pub start_key: Vec<u8>,
     pub end_key: Vec<u8>,
-    /// `*metapb.Buckets`; `None` is Go's nil.
-    pub buckets: Option<metapb::Buckets>,
+    /// `*metapb.Buckets`; `None` is Go's nil. Shared with the region cache, as Go shares the
+    /// pointer.
+    pub buckets: Option<Arc<metapb::Buckets>>,
 }
 
 /// `tikv.Bucket` (`locate.Bucket`).
@@ -254,6 +256,16 @@ pub trait TiKVRegionCache: Send + Sync + 'static {
         replica_read: ReplicaReadType,
         follower_store_seed: u32,
     ) -> impl Future<Output = Result<Option<RPCContext>, Error>> + Send;
+
+    /// `RegionCache.UpdateBucketsIfNeeded(regionID, latestBucketsVer)`: when the cached
+    /// buckets of `region` are older than `latest_buckets_ver`, reload them from PD in the
+    /// background. Returns once the reload is scheduled (or found unnecessary).
+    // go-l3: ADR-0008 client-go internal/locate RegionCache.UpdateBucketsIfNeeded
+    fn update_buckets_if_needed(
+        &self,
+        region: RegionVerID,
+        latest_buckets_ver: u64,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 /// TiDB's `backoff.Backoffer` (`pkg/store/driver/backoff`, block D07.1) over client-go's
