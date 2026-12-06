@@ -443,9 +443,10 @@ class = "divergence"
 plane = "error"
 layer = "integrationtest"
 unit = '^(executor/simple|privilege/privileges)$'
-# The three statements run as users with no table read access: executor/simple:171 and :175
-# (testflush; ab currently skips :171 as "privileges diverged", so it was not in the expected
-# json), :447, and privilege/privileges:228. The authentication_string branch is limited to
+# Denied statements (users with no table read access): executor/simple:171 (testflush; ab
+# currently skips it as "privileges diverged", so it was not in the expected json), :447, and
+# privilege/privileges:228. The same text at simple:175 runs after FLUSH PRIVILEGES and succeeds
+# on both sides, so it never reaches this rule. The authentication_string branch is limited to
 # testflush so root reads of mysql.user (simple:63, privileges:802) stay unruled.
 stmt = '(?i)^select (authentication_string from mysql\.user where user="testflush"|user, host, user_attributes from mysql\.user |\* from privilege__privileges\.t where id = 1)'
 detail = '^error: code A=1143 B=1142(;|$)'

@@ -469,7 +469,9 @@ impl<const E: usize> GoSlice<E> {
     /// then reset keeps the response's capacity with no elements: only those are copied, not
     /// the whole old response part (Go writes into the response buffer in place, so its bytes
     /// past the length are the response's, here zeros (reason: past the length they are
-    /// stale; the copy is the port's)).
+    /// stale; the copy is the port's)). The one place those bytes can surface is
+    /// `Column::resize(n, is_null = true)` reslicing in place: the values under the NULL rows
+    /// it exposes (and that `Codec.Encode` writes out) are zeros here, response bytes in Go.
     // glue: copy on write of a shared buffer (N5a 3.2)
     #[cold]
     #[inline(never)]
