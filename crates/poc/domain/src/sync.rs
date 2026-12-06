@@ -107,6 +107,9 @@ pub struct SyncConfig {
     pub upgrade_guard: Option<Arc<tidb_domain::UpgradeGuard>>,
     /// Control-plane metadata read isolation, tiered timeout, and bounded retry policy.
     pub meta_read_policy: tidb_domain::MetaReadPolicy,
+    /// Statistics lease of the ported domain (Go `[performance] stats-lease`, default
+    /// [`tidb_domain::DEFAULT_STATS_LEASE`]): how often its stats loop loads new statistics.
+    pub stats_lease: Duration,
 }
 
 impl std::fmt::Debug for SyncConfig {
@@ -134,6 +137,7 @@ impl std::fmt::Debug for SyncConfig {
             )
             .field("has_upgrade_guard", &self.upgrade_guard.is_some())
             .field("meta_read_policy", &self.meta_read_policy)
+            .field("stats_lease", &self.stats_lease)
             .finish()
     }
 }
@@ -163,6 +167,7 @@ impl SyncConfig {
             skip_register_to_dashboard: false,
             upgrade_guard: None,
             meta_read_policy: tidb_domain::MetaReadPolicy::default(),
+            stats_lease: tidb_domain::DEFAULT_STATS_LEASE,
         }
     }
 
@@ -456,6 +461,7 @@ impl SchemaSync {
             }
             domain.set_ctrl_handle(ctrl_handle.clone());
             domain.set_meta_read_policy(cfg.meta_read_policy.clone());
+            domain.set_stats_lease(Some(cfg.stats_lease));
             domain
         });
         if ported.is_some() {
@@ -3549,6 +3555,47 @@ mod tests {
             );
             Arc::new(MemSnap(pairs))
         }
+    }
+
+    /// `SyncConfig::stats_lease` (the server's `[performance] stats-lease`)
+    /// is the ported domain's statistics lease, so its stats loop loads statistics written by
+    /// another TiDB at that period.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stats_lease_reaches_ported_domain() {
+        let _mdl_guard = crate::TEST_ENABLE_MDL_LOCK.lock().await;
+        use test_support::{RecordedEtcd, StorageSyncKv, SwappableStorage, build_snap};
+        use tidb_domain::infosync::EtcdBackend;
+        use tidb_kv::kv::Storage;
+
+        let etcd = RecordedEtcd::new();
+        let storage = Arc::new(SwappableStorage::new(build_snap(1, None)));
+        let kv: Arc<dyn SyncKvBackend> = Arc::new(StorageSyncKv::new(Arc::clone(&storage)));
+        let mut cfg = SyncConfig::new(
+            vec!["127.0.0.1:2379".to_owned()],
+            ServerInfo::new("127.0.0.1".to_owned(), 4012, 10092),
+            DagContext::select_utc(),
+        );
+        assert_eq!(cfg.stats_lease, tidb_domain::DEFAULT_STATS_LEASE);
+        cfg.ported_domain = true;
+        cfg.use_domain_sync_loop = false;
+        cfg.limits.schema_lease = Duration::from_secs(15);
+        cfg.limits.max_staleness = Duration::from_secs(15);
+        cfg.stats_lease = Duration::from_millis(100);
+
+        let sync = SchemaSync::start_with_backends_inner(
+            kv,
+            storage as Arc<dyn Storage>,
+            None,
+            Arc::clone(&etcd) as Arc<dyn EtcdBackend>,
+            cfg,
+            tokio::runtime::Handle::current(),
+            None,
+        )
+        .await
+        .expect("sync starts");
+        let ported = sync.ported_domain().expect("ported domain present");
+        assert_eq!(ported.stats_lease(), Some(Duration::from_millis(100)));
+        sync.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
