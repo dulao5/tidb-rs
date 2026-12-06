@@ -1679,9 +1679,9 @@ fn system_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
-/// Applies Go's `cmd/tidb-server/main.go:setGlobalVars` (770-784) startup config onto global
+/// Applies Go's `cmd/tidb-server/main.go:setGlobalVars` (770-784, 823) startup config onto global
 /// system variables so `SHOW [GLOBAL] VARIABLES` and `SELECT @@...` reflect the server's config.
-// go-part: setGlobalVars (cmd/tidb-server/main.go:770-784)
+// go-part: setGlobalVars (cmd/tidb-server/main.go:770-784, 823)
 fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u16) {
     use std::sync::atomic::Ordering::SeqCst;
     use tidb_base::mysql::{Priority2Str, str2_priority};
@@ -1724,6 +1724,10 @@ fn apply_startup_global_vars(cfg: &tidb_base::config::Config, effective_port: u1
         bool_to_on_off(cfg.pessimistic_txn.constraint_check_in_place_pessimistic),
     );
     set_sys_var("hostname", &system_hostname());
+    // `cmd/tidb-server/main.go:823`: hides the integer display width in `FieldType` strings
+    // (EXPLAIN casts print `bigint BINARY`, not `bigint(20) BINARY`).
+    tidb_parser::types::TiDBStrictIntegerDisplayWidth
+        .store(cfg.deprecate_integer_display_width, SeqCst);
     if cfg.instance.expensive_query_time_threshold > 0 {
         tidb_sessionctx::variable::tidb_vars::ExpensiveQueryTimeThreshold
             .store(cfg.instance.expensive_query_time_threshold, SeqCst);
@@ -1820,6 +1824,7 @@ mod tests {
     use std::sync::atomic::Ordering::SeqCst;
     use std::time::Duration;
 
+    use tidb_parser::types::{FieldType, TiDBStrictIntegerDisplayWidth};
     use tidb_sessionctx::variable::get_sys_var;
     use tidb_sessionctx::variable::tidb_vars::ForcePriority;
 
@@ -2017,6 +2022,32 @@ mod tests {
         );
         assert_eq!(get_sys_var("hostname").unwrap().value, system_hostname());
         assert!(!system_hostname().is_empty());
+
+        // `deprecate-integer-display-length` (Go default true) reaches the parser's
+        // `TiDBStrictIntegerDisplayWidth` as in Go's `setGlobalVars`, so the cast target of an
+        // EXPLAIN prints like Go: `bigint BINARY` (`bigint(23) BINARY` when turned off). Kept in
+        // this test because `apply_startup_global_vars` writes process-wide globals.
+        let mut cast_tp = FieldType::new(tidb_base::mysql::TypeLonglong);
+        cast_tp.set_flen(23);
+        cast_tp.set_decimal(0);
+        cast_tp.set_charset("binary");
+        cast_tp.set_collate("binary");
+        cast_tp.add_flag(tidb_base::mysql::BinaryFlag);
+
+        // Go's default config (`NewConfig`): `deprecate-integer-display-length = true`.
+        let mut cfg = tidb_base::config::new_config();
+        assert!(cfg.deprecate_integer_display_width);
+        apply_startup_global_vars(&cfg, 4401);
+        assert!(TiDBStrictIntegerDisplayWidth.load(SeqCst));
+        assert_eq!(cast_tp.to_string(), "bigint BINARY");
+
+        cfg.deprecate_integer_display_width = false;
+        apply_startup_global_vars(&cfg, 4401);
+        assert_eq!(cast_tp.to_string(), "bigint(23) BINARY");
+
+        cfg.deprecate_integer_display_width = true;
+        apply_startup_global_vars(&cfg, 4401);
+        assert_eq!(cast_tp.to_string(), "bigint BINARY");
     }
 
     #[test]

@@ -2781,6 +2781,7 @@ dependencies = [
  "tidb-meta",
  "tidb-metrics",
  "tidb-mysql-protocol",
+ "tidb-parser",
  "tidb-planner",
  "tidb-privilege",
  "tidb-runtime",
