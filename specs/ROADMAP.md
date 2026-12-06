@@ -173,7 +173,7 @@
 | D01.5 | EXC | JSON 类型（例外 A4） | 2,349 |
 | D02.1 | DONE | AST 节点与 Restore | 12,501 |
 | D02.2 | DONE | parser 运行时（lexer、语法动作、hint parser、format、auth、model） | 4,257 |
-| [D07.4](D07.4-copr-cache/spec.md) | EXC | coprocessor cache（A3，[例外 spec](exceptions/A3-copr-cache/spec.md) 已确认，淘汰策略待定） | 158 |
+| [D07.4](D07.4-copr-cache/spec.md) | EXC | coprocessor cache（A3，[例外 spec](exceptions/A3-copr-cache/spec.md) 已确认） | 158 |
 | D08.10 | EXC | JSON 函数（A4） | 2,812 |
 | D09.15 | X | DML 计划构建（insert/update/delete/load，写路径） | 2,091 |
 | D09.17 | X | ANALYZE / DDL / IMPORT / BRIE / 分裂 region 的计划构建（由 Go TiDB 承担） | 2,740 |
