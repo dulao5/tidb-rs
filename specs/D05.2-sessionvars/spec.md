@@ -159,6 +159,7 @@ SetGlobal 钩子由全局缓存重建时调用（N8 §3.3，D06.5）；本块移
     - **剩余豁免**：savepoint 的 6 个函数等 D07.1（memdb checkpoint）；`pkg/session/cursor/tracker.go`（8 个）随 D05.3。D05.2 converge 205/219。
 19. **`tidb_backoff_weight`、`tidb_backoff_lock_fast` 未接到读路径**（`KVVars.BackOffWeight` / `BackoffLockFast`，sysvar.go:2317-2324）：client-go 的每个 `Backoffer` 把预算乘以 weight（`config/retry/backoff.go:106-110`），`txnLockFast` 的起步值取 lock fast。tidb-rs 的读路径（`poc-kv` 的 `tidb_retry_options`）暂用默认值：预算 20 000 ms × 2 = 40 s，lock fast 10 ms（client-rust 的 `go_curve`）。**接入时按会话取值**（D07.1 对照表 P0-1）。
 
+20. **`tidb_external_ts` 的 GetGlobal 不再在钩子未注册时返回 `0`**（#808）：此前 `gg_tidb_external_ts`（`session_hooks_b2.rs`）在 `hook_state::GetExternalTimestamp` 未注册时返回 `0`，而生产进程从未注册它，于是 Go TiDB 执行 `SET GLOBAL tidb_external_ts = <ts>` 后 tidb-rs 仍读到 `0`。现在照 Go（sysvar.go:2946-2951）直接调用包级函数值：未注册时与 Go 的 nil func 相同，panic `runtime error: invalid memory address or nil pointer dereference`（`hook_state::registered`）；钩子的错误原样返回；值按 `strconv.Itoa(int(ts))` 格式化（大于 MaxInt64 时为负数）。生产注册在 domain（`Domain::init_domain_sys_vars`，见 D06.5 spec §2.3 与 §6 #16）。SetGlobal 一半（`SetExternalTimestamp`，写 PD）仍按 D06.5 的写围栏不注册。单元测试：`session_hooks_b2::tests::external_ts_get_global_calls_the_registered_hook_and_panics_when_unset`。
 ## 5. 验证结果（PR A）
 
 - **govec `sessionvars`**：41,447 条（`fresh` 1、`set` 30,939、`get` 945、`set_global` 9,482、`init` 80）。回放跳过仍有 pending 钩子的记录：36,046 条比对、0 条不一致，5,401 条跳过；钩子落地后自动开始比对，不需要重新生成。

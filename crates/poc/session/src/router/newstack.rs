@@ -499,6 +499,15 @@ impl NewSession {
 
 #[cfg(test)]
 pub(crate) fn new_test_session(accessor: Box<dyn GlobalVarAccessor>) -> Session {
+    // The server registers `GetExternalTimestamp` at startup (the domain, or `main` without
+    // one); tests stand in PD's answer when no external timestamp was set.
+    if tidb_sessionctx::variable::hook_state::GetExternalTimestamp
+        .read()
+        .is_none()
+    {
+        *tidb_sessionctx::variable::hook_state::GetExternalTimestamp.write() =
+            Some(std::sync::Arc::new(|| Ok(0)));
+    }
     struct TestClient;
     impl tidb_kv::kv::Client for TestClient {
         fn send(

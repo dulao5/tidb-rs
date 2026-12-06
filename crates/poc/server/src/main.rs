@@ -736,6 +736,22 @@ fn main() {
         .map_err(|e| {
             std::io::Error::other(format!("connect control-plane KV to PD {:?}: {e}", args.pd))
         })?;
+        // `@@global.tidb_external_ts` reads PD through `GetExternalTimestamp` (Go registers it
+        // in `Domain.initDomainSysVars`). Register it over the control-plane store now, so
+        // runs without a ported domain (schema sync off, `--schema-sync-engine=poc` with the
+        // new stack off) have it too; the domain, when built, re-registers it over its own
+        // control-plane store. The store lives until `main` returns.
+        let ext_ts_store: std::sync::Arc<dyn tidb_kv::kv::Storage> =
+            std::sync::Arc::new(ctrl_kv.store_driver().map_err(|e| {
+                std::io::Error::other(format!("control-plane store driver: {e}"))
+            })?);
+        {
+            let ctrl = ctrl_handle.clone();
+            tidb_domain::domain_sysvars::register_get_external_timestamp(
+                std::sync::Arc::downgrade(&ext_ts_store),
+                move || Some(ctrl.clone()),
+            );
+        }
         // Register and open the canonical data-plane TiKV Storage driver via `store::register`
         // + `store::new("tikv://...")` (Rule 11), preserving ExecPool, ControlRuntime, and
         // shared SafePointCache isolation (#474 R-5). Only override `[tikv-client]
@@ -1514,6 +1530,7 @@ fn main() {
         drop(priv_sync);
         drop(sys_vars);
         drop(ctrl_kv);
+        drop(ext_ts_store);
         drop(kv_for_shutdown);
         drop(data_store_for_shutdown);
         // TODO(audit-plugin #448): Go calls plugin.Shutdown(context.Background()) here (cmd/tidb-server/main.go:926).
