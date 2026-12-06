@@ -119,28 +119,10 @@
     "reason": "missing Go warning for tiflash_fastscan",
     "issue": "#810"
   },
-  "executor/set:74": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SET SESSION default_storage_engine = DEFAULT rejected by tidb-rs",
-    "issue": "#810"
-  },
-  "executor/set:76": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SET SESSION default_storage_engine = DEFAULT rejected by tidb-rs",
-    "issue": "#810"
-  },
   "executor/set:79": {
     "class": "bug",
     "category": "warning/error",
-    "reason": "SET SESSION default_storage_engine = DEFAULT rejected by tidb-rs",
-    "issue": "#810"
-  },
-  "executor/set:82": {
-    "class": "bug",
-    "category": "warning/error",
-    "reason": "SET SESSION default_storage_engine = DEFAULT rejected by tidb-rs",
+    "reason": "SET default_storage_engine = @@GLOBAL.default_storage_engine (a value expression) rejected by the prototype's SET",
     "issue": "#810"
   },
   "expression/builtin:1588": {
