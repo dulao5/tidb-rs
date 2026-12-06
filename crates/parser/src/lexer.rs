@@ -544,6 +544,7 @@ impl<'a> Lexer<'a> {
                 msg: String::from_utf8_lossy(&sql_err.message).into_owned(),
                 pos: start,
                 code: sql_err.code,
+                scan: None,
             };
             if self.sql_mode.has_strict_mode() && self.client_enc.tp() == self.conn_enc.tp() {
                 // Lazy strict 1300: emit `t.invalid` with attached diagnostic; the LR driver
@@ -590,6 +591,7 @@ impl<'a> Lexer<'a> {
                 msg: String::from_utf8_lossy(&sql_err.message).into_owned(),
                 pos: start,
                 code: sql_err.code,
+                scan: None,
             });
         }
         self.push_val(
@@ -707,6 +709,7 @@ impl<'a> Lexer<'a> {
                     msg: parse_error_with(&self.s[start..self.p + 1], line),
                     pos: start,
                     code: 0,
+                    scan: None,
                 });
                 return false;
             }
@@ -717,6 +720,7 @@ impl<'a> Lexer<'a> {
             msg: crate::ctx::tidb_message(tidb_base::mysql::ErrWarnOptimizerHintWrongPos, vec![]),
             pos: start,
             code: tidb_base::mysql::ErrWarnOptimizerHintWrongPos,
+            scan: None,
         });
         false
     }

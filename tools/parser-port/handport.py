@@ -313,7 +313,7 @@ act("LengthNum", "NUM", """{
         // i64 value cannot carry), so read it from the source bytes.
         let s = trailing_ascii_digits($lexer.src_bytes($span));
         s.parse::<u64>().unwrap_or_else(|_| {
-            p.fail(format!("{s} is out of range [0,18446744073709551615]"), $span.start());
+            p.fail_errorf(format!("{s} is out of range [0,18446744073709551615]"));
             0
         })
     }""")
@@ -709,7 +709,8 @@ act("CastType", "Char OptFieldLen OptBinary", """{
         } else if !tp.charset.is_empty() {
             match crate::charset::get_default_collation(&tp.charset) {
                 Some(co) => tp.collate = co.to_string(),
-                None => p.fail(format!("Get collation error for charset: {}", tp.charset), $span.start()),
+                // goyacc: yylex.AppendError(yylex.Errorf("Get collation error for charset: %s", ..)); return 1
+                None => p.fail_errorf(format!("Get collation error for charset: {}", tp.charset)),
             }
             p.explicit_charset.set(true);
         } else {
@@ -787,7 +788,7 @@ act("CastType", "floatType FloatOpt", """{
 act("CastType", "vectorType OptVectorElementType OptFieldLen", """{
         if $2.tp != mysql_type::FLOAT {
             // goyacc: yylex.AppendError(yylex.Errorf("Only VECTOR is supported for now")) (no return 1)
-            p.error("Only VECTOR is supported for now", $span.start());
+            p.append_errorf("Only VECTOR is supported for now");
         }
         let mut tp = FieldType::new(mysql_type::TIDB_VECTOR_FLOAT32);
         tp.flen = $3;
@@ -841,12 +842,15 @@ act("OptCharsetWithOptBinary", "byteType", "Box::new(OptBinary { is_binary: fals
 
 # --- numbers, names, LIMIT ... FETCH -------------------------------------------------------------
 act("Int64Num", "NUM", """{
-        // getInt64FromNUM: NUM holds an uint64 above MaxInt64
+        // getInt64FromNUM: NUM holds an uint64 above MaxInt64. NUM's literal fits an uint64
+        // (a larger one is a decLit, as in Go's toInt); `%d` prints it without leading zeros.
         let s = trailing_ascii_digits($lexer.src_bytes($span));
-        match s.parse::<i64>() {
+        let n = s.parse::<u64>().unwrap_or(u64::MAX);
+        match i64::try_from(n) {
             Ok(v) => v,
             Err(_) => {
-                p.fail(format!("{s} is out of range [–9223372036854775808,9223372036854775807]"), $span.start());
+                // goyacc: yylex.AppendError(yylex.Errorf(rangeErrMsg)); return 1
+                p.fail_errorf(format!("{n} is out of range [–9223372036854775808,9223372036854775807]"));
                 0
             }
         }
@@ -856,7 +860,8 @@ act("SignedNum", "'-' NUM", """{
         let s = trailing_ascii_digits($lexer.src_bytes(Span::new(tok_span(&$1).end(), $span.end())));
         let unsigned_num = s.parse::<u64>().unwrap_or(u64::MAX);
         if unsigned_num > 9223372036854775808 {
-            p.fail("the Signed Value should be at the range of [-9223372036854775808, 9223372036854775807].", $span.start());
+            // goyacc: yylex.AppendError(yylex.Errorf("the Signed Value should be ...")); return 1
+            p.fail_errorf("the Signed Value should be at the range of [-9223372036854775808, 9223372036854775807].");
             0
         } else if unsigned_num == 9223372036854775808 {
             i64::MIN
@@ -1210,7 +1215,7 @@ act("SelectLockOpt", "forKwd update OfTablesOpt wait NUM", """{
         // read the literal (the digits after WAIT) from the source bytes.
         let s = trailing_ascii_digits($lexer.src_bytes(Span::new(tok_span(&$4).end(), $span.end())));
         let wait_sec = s.parse::<u64>().unwrap_or_else(|_| {
-            p.fail(format!("{s} is out of range [0,18446744073709551615]"), $span.start());
+            p.fail_errorf(format!("{s} is out of range [0,18446744073709551615]"));
             0
         });
         Some(Box::new(SelectLockInfo { lock_type: SelectLockType::ForUpdateWaitN, wait_sec, tables: $3, unported: None }))
@@ -1396,11 +1401,11 @@ act("BuiltinFunction", "identifier '(' ExpressionList ')'", "call(tok_text($lexe
 act("BuiltinFunction", "uuid '(' ')'", "call(tok_text($lexer, &$1), Vec::new())")
 act("BuiltinFunction", "replace '(' ExpressionList ')'", "call(tok_text($lexer, &$1), $3)")
 act("KillStmt", "KillOrKillTiDB NUM",
-    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), $span, p), tidb_extension: $1, ..Default::default() }))")
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), p), tidb_extension: $1, ..Default::default() }))")
 act("KillStmt", "KillOrKillTiDB connection NUM",
-    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), $span, p), tidb_extension: $1, ..Default::default() }))")
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), p), tidb_extension: $1, ..Default::default() }))")
 act("KillStmt", "KillOrKillTiDB query NUM",
-    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), $span, p), query: true, tidb_extension: $1, ..Default::default() }))")
+    "Stmt::Kill(Box::new(KillStmt { connection_id: kill_num($lexer.src_bytes($span), p), query: true, tidb_extension: $1, ..Default::default() }))")
 act("KillStmt", "KillOrKillTiDB BuiltinFunction",
     "Stmt::Kill(Box::new(KillStmt { tidb_extension: $1, expr: Some($2), ..Default::default() }))")
 
@@ -1623,10 +1628,10 @@ fn int_lit_datum(s: &str) -> Datum {
 }
 
 /// Extract the trailing unsigned integer literal (`NUM`) of a `KILL` statement.
-fn kill_num(src: &[u8], span: Span, p: &Ctx) -> u64 {
+fn kill_num(src: &[u8], p: &Ctx) -> u64 {
     let s = trailing_ascii_digits(src);
     s.parse::<u64>().unwrap_or_else(|_| {
-        p.fail(format!("{s} is out of range [0,18446744073709551615]"), span.start());
+        p.fail_errorf(format!("{s} is out of range [0,18446744073709551615]"));
         0
     })
 }

@@ -9,7 +9,7 @@ use crate::{
         EOF, PROD_LEN, PROD_LHS, REDUCERS, STMT_LIST_LHS, StartT, V, stmt_list_len, take_start,
     },
     actions_rt::SrcText,
-    ctx::Ctx,
+    ctx::{Ctx, ScanPos},
     gocharset::encoding::Encoding,
     lexer::{Tok, TokenArena, TokenValue},
     span::Span,
@@ -141,8 +141,8 @@ pub enum Outcome {
     },
     /// No action for the token at this index of the token slice (`== len` for end of input).
     Syntax { tok_index: usize },
-    /// An action called `ctx.fail()` (goyacc `return 1`): parsing stopped right after that
-    /// reduction. The error is in `ctx.errors`.
+    /// An action called `ctx.fail_code()` / `ctx.fail_errorf()` (goyacc `return 1`): parsing
+    /// stopped right after that reduction. The error is in `ctx.errors`.
     Aborted,
 }
 
@@ -218,6 +218,12 @@ impl Driver {
                     )
                 };
                 let is_stmt_list = PROD_LHS[p] == STMT_LIST_LHS;
+                // goyacc reads the lookahead before every reduction: `Scanner.Errorf` in the
+                // action sees it as the last scanned token (`lastScanOffset`, `r.p`).
+                ctx.scan.set(ScanPos {
+                    last_scan_offset: ts as usize,
+                    offset: te as usize,
+                });
                 REDUCERS[p](&mut self.vals, &lx, span, ctx);
                 if is_stmt_list
                     && let Some(top) = self.vals.last()
