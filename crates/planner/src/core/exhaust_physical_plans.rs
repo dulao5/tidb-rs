@@ -1220,7 +1220,8 @@ fn extract_index_join_inner_child_pattern(
             | LogicalKind::TopN
             | LogicalKind::TableDual
             | LogicalKind::Window
-            | LogicalKind::Join => return None,
+            | LogicalKind::Join
+            | LogicalKind::MemTable => return None,
         }
         cur_child = next_child(child);
     }

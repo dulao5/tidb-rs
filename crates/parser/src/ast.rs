@@ -478,6 +478,33 @@ pub enum Expr {
     Position(i64),
     Unported(Box<Node>),
 }
+
+/// GetStmtLabel generates a label for a statement. `None` for a statement the Rust parser
+/// does not model yet (`Unported`), whose label the caller cannot know.
+// go: pkg/parser/ast/ast.go GetStmtLabel L2 (the statements the Rust AST has; Unported gives None)
+pub fn get_stmt_label(stmt_node: &Stmt) -> Option<&'static str> {
+    Some(match stmt_node {
+        Stmt::Begin(_) => "Begin",
+        Stmt::Commit(_) => "Commit",
+        Stmt::Explain(x) => {
+            if matches!(x.stmt, Stmt::Show(_)) {
+                return Some("DescTable");
+            }
+            if x.analyze {
+                return Some("ExplainAnalyzeSQL");
+            }
+            "ExplainSQL"
+        }
+        Stmt::Rollback(_) => "Rollback",
+        Stmt::Select(_) => "Select",
+        Stmt::Set(_) => "Set",
+        Stmt::Show(_) => "Show",
+        Stmt::Execute(_) => "Execute",
+        Stmt::Use(_) => "Use",
+        Stmt::SetOpr(_) | Stmt::SetSessionStates(_) | Stmt::Kill(_) => "other",
+        Stmt::Unported(_) => return None,
+    })
+}
 impl Default for Expr {
     fn default() -> Self {
         Expr::Value(Box::new(ValueExpr::new(Datum::Null, "", "")))

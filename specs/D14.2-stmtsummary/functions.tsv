@@ -1,0 +1,57 @@
+item	block	file	function	go_lines	not_ported
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	addInfo		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	newStmtSummaryByDigestEvicted		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	newStmtSummaryByDigestEvictedElement		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.AddEvicted		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.Clear		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.ToEvictedCountDatum		STATEMENTS_SUMMARY_EVICTED is not read on the new stack (blocked-by:D14.2, spec D14.2 §3.2)
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvicted.collectHistorySummaries		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvictedElement.addEvicted		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvictedElement.matchAndAdd		
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestEvictedElement.toEvictedCountDatum		STATEMENTS_SUMMARY_EVICTED is not read on the new stack (blocked-by:D14.2, spec D14.2 §3.2)
+D14.2-SS	D14.2	pkg/util/stmtsummary/evicted.go	stmtSummaryByDigestMap.ToEvictedCountDatum		STATEMENTS_SUMMARY_EVICTED is not read on the new stack (blocked-by:D14.2, spec D14.2 §3.2)
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	NewStmtSummaryChecker		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	NewStmtSummaryReader		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryChecker.isDigestValid		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryReader.GetStmtSummaryCurrentRows		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryReader.GetStmtSummaryHistoryRows		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryReader.SetChecker		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryReader.getStmtByDigestElementRow		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryReader.getStmtByDigestHistoryRow		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryReader.getStmtByDigestRow		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryReader.getStmtEvictedOtherHistoryRow		
+D14.2-SS	D14.2	pkg/util/stmtsummary/reader.go	stmtSummaryReader.getStmtEvictedOtherRow		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	GetBindableStmtFromCluster		SQL plan management (binding capture); not part of the statements summary reads
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	StmtDigestKey.Hash		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	StmtDigestKey.Init		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	StmtRUSummary.Add		request units (resource control N10) are not collected (spec D14.2 §3.4)
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	StmtRUSummary.Merge		request units (resource control N10) are not collected (spec D14.2 §3.4)
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	avgFloat		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	avgInt		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	avgSumFloat		only the request-unit columns use it, not collected (spec D14.2 §3.4)
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	convertEmptyToNil		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	formatBackoffTypes		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	formatSQL		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	newStmtSummaryByDigestElement		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	newStmtSummaryByDigestMap		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigest.add		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigest.collectHistorySummaries		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigest.init		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestElement.add		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestElement.onExpire		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.AddStatement		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.Clear		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.Enabled		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.EnabledInternal		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.GetMoreThanCntBindableStmt		SQL plan management (binding capture); not part of the statements summary reads
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.SetEnabled		the options are the SetGlobal hooks' atomics in tidb-sessionctx (spec D14.2 §3.3 item 3)
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.SetEnabledInternalQuery		the options are the SetGlobal hooks' atomics in tidb-sessionctx (spec D14.2 §3.3 item 3)
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.SetHistorySize		the options are the SetGlobal hooks' atomics in tidb-sessionctx (spec D14.2 §3.3 item 3)
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.SetMaxSQLLength		the options are the SetGlobal hooks' atomics in tidb-sessionctx (spec D14.2 §3.3 item 3)
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.SetMaxStmtCount		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.SetRefreshInterval		the options are the SetGlobal hooks' atomics in tidb-sessionctx (spec D14.2 §3.3 item 3)
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.clearInternal		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.historySize		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.maxSQLLength		
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.maxStmtCount		the capacity is set by SetMaxStmtCount from the hook's value; nothing else reads it
+D14.2-SS	D14.2	pkg/util/stmtsummary/statement_summary.go	stmtSummaryByDigestMap.refreshInterval		

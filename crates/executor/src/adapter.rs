@@ -520,8 +520,10 @@ impl ExecStmt {
         let max_execution_time = sctx.get_session_vars().get_max_execution_time();
         // Update processinfo, ShowProcess() will use it.
         sctx.set_process_info(&sql, SystemTime::now(), cmd, max_execution_time);
-        // StmtCtx.StmtType = stmtctx.GetStmtLabel(ctx, a.StmtNode): GetStmtLabel is D00.1,
-        // not in tidb-sessionctx yet; the statement type stays as the session set it.
+        if sctx.get_session_vars().stmt_ctx().stmt_type().is_empty() {
+            let label = self.stmt_label()?;
+            sctx.get_session_vars().stmt_ctx().set_stmt_type(label);
+        }
 
         let schema = executor.schema();
         Ok(RecordSet {
@@ -650,7 +652,10 @@ impl ExecStmt {
         let cmd = sctx.get_session_vars().command_value as u8;
         let sql = self.get_sql_for_process_info();
         let mut max_execution_time = sctx.get_session_vars().get_max_execution_time();
-        // StmtType: stmtctx.GetStmtLabel (D00.1, not in tidb-sessionctx yet).
+        if sctx.get_session_vars().stmt_ctx().stmt_type().is_empty() {
+            let label = self.stmt_label()?;
+            sctx.get_session_vars().stmt_ctx().set_stmt_type(label);
+        }
         // Since maxExecutionTime is used only for SELECT statements, here we limit its scope.
         if !sctx.get_session_vars().stmt_ctx().in_select_stmt {
             max_execution_time = 0;
@@ -971,7 +976,15 @@ impl ExecStmt {
             Self::stmt_ctx_mut(sctx).set_plan(Some(plan));
         }
         // `LowSlowQuery` and `SummaryStmt` must be called before recording `PrevStmt`.
-        // a.LogSlowQuery / a.SummaryStmt / a.observeStmtFinishedForTopSQL: D14.2.
+        // a.LogSlowQuery / a.observeStmtFinishedForTopSQL: D14.2.
+        // glue: a statement that stops at a boundary stub (`blocked`) is not finished on the
+        // new stack: in fallback mode the prototype runs it again, so recording it here would
+        // count a failure that never happened, and keying the next COMMIT to it (the
+        // PrevStmtDigest written by `summary_stmt`) would be wrong.
+        let stopped_at_boundary = err.is_some_and(|e| tidb_base::blocked::blocked_by(e).is_some());
+        if !stopped_at_boundary {
+            self.summary_stmt(sctx, err.is_none());
+        }
         // TiFlash query counters: TiFlash is DEF.MPP.
         self.update_prev_stmt(sctx);
         self.record_last_query_info(sctx, err);
@@ -1132,6 +1145,147 @@ impl ExecStmt {
     /// `SessionVars.PrevStmt` (read by the slow log and `@@tidb_last_query_info`'s neighbours)
     /// is not in tidb-sessionctx yet (D05.2 kept it with the slow log, D14.2).
     // go: ExecStmt.updatePrevStmt L2 (boundary stub, blocked-by:D14.2)
+    /// `stmtctx.GetStmtLabel(ctx, a.StmtNode)`; a statement without a node (only test
+    /// doubles) has Go's label of a nil node, "other".
+    // glue: the GetStmtLabel call of Exec / PointGet / SummaryStmt
+    fn stmt_label(&self) -> Result<String, Error> {
+        match &self.stmt_node {
+            Some(node) => tidb_sessionctx::stmtctx::get_stmt_label(node),
+            None => Ok("other".to_owned()),
+        }
+    }
+
+    /// SummaryStmt collects statements for information_schema.statements_summary
+    /// (D14.2 spec §3.2). The inputs the new stack does not collect are left out of
+    /// `StmtExecInfo` (spec §3.4); `DurationParse` is 0 (the router parses, not timed), so
+    /// the latency has no parse time (a known difference, spec §3.5).
+    // go: ExecStmt.SummaryStmt L2 (no memory/disk/write-response/client-go/RU/CPU inputs, spec §3.4; v1 map only)
+    pub fn summary_stmt(&mut self, sctx: &mut dyn SessionContext, succ: bool) {
+        use tidb_observe::stmtsummary::{
+            StmtExecInfo, StmtSummaryByDigestMap, enabled, enabled_internal,
+        };
+        let sess_vars = sctx.get_session_vars();
+        let user_string = sess_vars
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_default();
+        // Internal SQLs must also be recorded to keep the consistency of `PrevStmt` and `PrevStmtDigest`.
+        // stmtsummaryv2.Enabled() / EnabledInternal(): the v1 map's with persistence off.
+        if !enabled()
+            || ((sess_vars.in_restricted_sql || user_string.is_empty()) && !enabled_internal())
+        {
+            sctx.get_session_vars_mut().set_prev_stmt_digest("");
+            return;
+        }
+        // Ignore `PREPARE` statements, but record `EXECUTE` statements: PREPARE is an
+        // unported statement in the Rust AST, which does not run on the new stack.
+
+        // Make sure StmtType is filled even if succ is false.
+        if sctx.get_session_vars().stmt_ctx().stmt_type().is_empty() {
+            match self.stmt_label() {
+                Ok(label) => sctx.get_session_vars().stmt_ctx().set_stmt_type(label),
+                // An unported statement fails before it executes on the new stack (Exec
+                // labels it first): nothing of it ran here to summarize.
+                Err(_) => return,
+            }
+        }
+        let (normalized_sql, digest) = {
+            let (n, d) = sctx.get_session_vars().stmt_ctx().sql_digest();
+            (n.to_owned(), d.string().to_owned())
+        };
+        let sess_vars = sctx.get_session_vars();
+        let cost_time = sess_vars.get_total_cost_duration();
+        let (charset, collation) = sess_vars.get_charset_info();
+        // `if _, ok := a.StmtNode.(*ast.CommitStmt)`: the prevSQL of a COMMIT.
+        let (mut prev_sql, mut prev_sql_digest) = (String::new(), String::new());
+        if matches!(self.stmt_node.as_deref(), Some(ast::Stmt::Commit(_))) {
+            // If prevSQLDigest is not recorded, it means this `commit` is the first SQL once stmt summary is enabled,
+            // so it's OK just to ignore it.
+            prev_sql_digest = sess_vars.get_prev_stmt_digest().to_owned();
+            if prev_sql_digest.is_empty() {
+                return;
+            }
+            // glue: blocked-by:D14.2 (SessionVars.PrevStmt is not kept: see update_prev_stmt)
+            prev_sql = String::new();
+        }
+        sctx.get_session_vars_mut().set_prev_stmt_digest(&digest);
+        // Generating plan digest is slow, only generate it once if it's 'Point_Get'.
+        // If it's a point get, different SQLs leads to different plans, so SQL digest
+        // is enough to distinguish different plans in this case.
+        let mut plan_digest = String::new();
+        let is_point_get = self
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.tp() == tidb_observe::plancodec::id::TypePointGet);
+        if !is_point_get {
+            let (_, tmp) = get_plan_digest(sctx);
+            plan_digest = tmp.string().to_owned();
+        }
+        let sess_vars = sctx.get_session_vars();
+        let stmt_ctx = sess_vars.stmt_ctx();
+        let mut exec_detail = stmt_ctx.get_exec_details();
+        let cop_task_info = stmt_ctx.sync_exec_details.cop_tasks_summary();
+        if stmt_ctx.wait_lock_lease_time > std::time::Duration::ZERO {
+            let wait_lock_lease_time = stmt_ctx.wait_lock_lease_time.as_nanos() as i64;
+            exec_detail.details_need_p90.backoff_sleep.insert(
+                "waitLockLeaseForCacheTable".to_owned(),
+                wait_lock_lease_time,
+            );
+            exec_detail.backoff_time += wait_lock_lease_time;
+            exec_detail.details_need_p90.time_detail.wait_time += wait_lock_lease_time;
+        }
+        let result_rows = match &self.plan {
+            Some(p) => get_result_rows_count(stmt_ctx, p),
+            None => 0,
+        };
+        let exec_retry_time = if self.retry_count > 0 {
+            cost_time
+                - sess_vars.duration_parse
+                - sess_vars.duration_compile
+                - self
+                    .retry_start_time
+                    .map_or(0, |t| t.elapsed().as_nanos() as i64)
+        } else {
+            0
+        };
+        let lazy = SummaryLazyInfo {
+            stmt: self,
+            sctx: &*sctx,
+        };
+        let stmt_exec_info = StmtExecInfo {
+            schema_name: sess_vars.current_db.to_lowercase(),
+            charset,
+            collation,
+            normalized_sql,
+            digest,
+            prev_sql,
+            prev_sql_digest,
+            plan_digest,
+            user: user_string,
+            total_latency: cost_time,
+            parse_latency: sess_vars.duration_parse,
+            compile_latency: sess_vars.duration_compile,
+            stmt_ctx,
+            cop_tasks: cop_task_info,
+            exec_detail,
+            start_time: sess_vars.start_time.clone(),
+            is_internal: sess_vars.in_restricted_sql,
+            succeed: succ,
+            plan_in_cache: sess_vars.found_in_plan_cache,
+            plan_in_binding: sess_vars.found_in_binding,
+            exec_retry_count: u64::from(self.retry_count),
+            exec_retry_time,
+            result_rows,
+            prepared: self.is_prepared_stmt,
+            resource_group_name: stmt_ctx.resource_group_name.clone(),
+            plan_cache_unqualified: stmt_ctx.plan_cache_tracker.plan_cache_unqualified(),
+            lazy_info: &lazy,
+        };
+        // stmtsummaryv2.Add: the v1 map with persistence off.
+        StmtSummaryByDigestMap.add_statement(&stmt_exec_info);
+    }
+
     fn update_prev_stmt(&self, sctx: &mut dyn SessionContext) {
         let _ = sctx;
         // glue: stub, blocked-by:D14.2 (SessionVars.PrevStmt)
@@ -1187,6 +1341,29 @@ pub fn get_plan_digest(sctx: &mut dyn SessionContext) -> (String, Digest) {
         .stmt_ctx_mut()
         .set_plan_digest(normalized.clone(), Some(plan_digest.clone()));
     (normalized, plan_digest)
+}
+
+/// The `StmtExecLazyInfo` of a statement (Go passes the `*ExecStmt` itself).
+struct SummaryLazyInfo<'a> {
+    stmt: &'a ExecStmt,
+    sctx: &'a dyn SessionContext,
+}
+
+impl tidb_observe::stmtsummary::StmtExecLazyInfo for SummaryLazyInfo<'_> {
+    /// GetOriginalSQL implements StmtExecLazyInfo interface.
+    // glue: dispatch to ExecStmt::get_original_sql (Go's interface method is that method)
+    fn get_original_sql(&self) -> Result<String, Error> {
+        self.stmt.get_original_sql(self.sctx)
+    }
+
+    /// GetPlanDigest implements StmtExecLazyInfo interface: the digest the point get skipped
+    /// (Go computes it with `GetPlanDigest`, which needs the session context mutably; the
+    /// statement context keeps the digest once computed).
+    // go: ExecStmt.GetPlanDigest L2 (reads the digest kept in the statement context, computed by the caller)
+    fn get_plan_digest(&self) -> String {
+        let (_, d) = self.sctx.get_session_vars().stmt_ctx().get_plan_digest();
+        d.map(|d| d.string().to_owned()).unwrap_or_default()
+    }
 }
 
 /// IsFastPlan exports for testing.

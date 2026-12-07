@@ -5126,7 +5126,7 @@ fn clear_not_null_in_subtree(arena: &mut PlanArena, root: PlanId, target_uid: i6
                     clear_not_null_in_expr(&mut item.expr, target_uid);
                 }
             }
-            LogicalKind::Limit | LogicalKind::TableDual => {}
+            LogicalKind::Limit | LogicalKind::TableDual | LogicalKind::MemTable => {}
         }
     }
 }
@@ -6577,6 +6577,86 @@ impl<'ast> PlanBuilder<'ast> {
         Ok(p)
     }
 
+    /// buildMemTable. Only the statements summary tables are read on the new stack (D14.2
+    /// spec §3.3); the other memory tables are a boundary (D10.11), checked first so their
+    /// extractors and retrievers are never needed.
+    // go: PlanBuilder.buildMemTable L2 (only the statements summary tables; the others are blocked-by:D10.11)
+    pub fn build_mem_table(
+        &mut self,
+        ctx: &mut PlanCtx<'_>,
+        db_name: CIStr,
+        table_info: Arc<TableInfo>,
+    ) -> Result<PlanId, Error> {
+        use tidb_infoschema::memtables::{TableStatementsSummary, TableStatementsSummaryHistory};
+        let up_tbl = table_info.name.o.to_uppercase();
+        let is_stmt_summary = db_name.l == tidb_infoschema::metadef::InformationSchemaName.l
+            && (up_tbl == TableStatementsSummary || up_tbl == TableStatementsSummaryHistory);
+        if !is_stmt_summary {
+            // glue: blocked-by:D10.11 (memory tables other than the statements summary: buildMemTable)
+            return Err(blocked("D10.11", "a memory table (buildMemTable)"));
+        }
+
+        // We can use the `TableInfo.Columns` directly because the memory table has
+        // a stable schema and there is no online DDL on the memory table.
+        let table_columns: Vec<Arc<ColumnInfo>> = table_info
+            .columns
+            .iter()
+            .flatten()
+            .map(Arc::clone)
+            .collect();
+        let mut schema = new_schema(Vec::with_capacity(table_columns.len()));
+        let mut names: NameSlice = Vec::with_capacity(table_columns.len());
+        let mut handle_cols: Option<HandleCols> = None;
+        for col in &table_columns {
+            names.push(Arc::new(FieldName {
+                db_name: db_name.clone(),
+                tbl_name: table_info.name.clone(),
+                col_name: col.name.clone(),
+                orig_tbl_name: table_info.name.clone(),
+                orig_col_name: col.name.clone(),
+                ..FieldName::default()
+            }));
+            // NOTE: Rewrite the expression if memory table supports generated columns in the future
+            let new_col = Arc::new(Column {
+                unique_id: ctx.vars.alloc_plan_column_id(),
+                id: col.id,
+                ret_type: Arc::new(col.field_type.clone()),
+                ..Column::default()
+            });
+            if table_info.pk_is_handle && tidb_base::mysql::has_pri_key_flag(col.get_flag()) {
+                handle_cols = Some(crate::util::handle_cols::new_int_handle_cols(Arc::clone(
+                    &new_col,
+                )));
+            }
+            schema.append([new_col]);
+        }
+
+        if let Some(handle_cols) = handle_cols {
+            let mut handle_map = HashMap::new();
+            handle_map.insert(table_info.id, vec![handle_cols]);
+            self.handle_helper.push_map(Some(handle_map));
+        } else {
+            self.handle_helper.push_map(None);
+        }
+
+        // NOTE: Add a `LogicalUnionScan` if we support update memory table in the future
+        let mut p = crate::logicalop::LogicalMemTable::init(
+            ctx,
+            self.get_select_offset(),
+            db_name.clone(),
+            Arc::clone(&table_info),
+            table_columns,
+        );
+        p.sp.set_schema(Some(schema));
+        p.sp.set_output_names(names);
+
+        // Some memory tables can receive some predicates: the statements summary tables'.
+        p.extractor = Some(Box::new(
+            crate::core::memtable_predicate_extractor::StatementsSummaryExtractor::default(),
+        ));
+        Ok(ctx.arena.alloc(Box::new(p)))
+    }
+
     // go: PlanBuilder.buildTableDual L1
     pub fn build_table_dual(&mut self, ctx: &mut PlanCtx<'_>) -> PlanId {
         self.handle_helper.push_map(None);
@@ -6632,8 +6712,14 @@ impl<'ast> PlanBuilder<'ast> {
             // The reads of a memory table are a boundary stub; the privilege checks Go's
             // retrievers make before reading run first, so the error order is Go's.
             mem_table_retriever_privilege(ctx, &db_name.l, &table_info.name.l)?;
-            // glue: blocked-by:D10.11 (memory tables: buildMemTable)
-            return Err(blocked("D10.11", "a memory table (buildMemTable)"));
+            if tn.table_sample.is_some() {
+                return Err(
+                    tidb_expression::errors::ErrInvalidTableSample.gen_with_stack_by_args(
+                        tidb_base::go_args!["Unsupported TABLESAMPLE in virtual tables"],
+                    ),
+                );
+            }
+            return self.build_mem_table(ctx, db_name, table_info);
         }
 
         let tbl_name = if as_name.l().is_empty() {
@@ -7184,10 +7270,15 @@ pub fn get_latest_version_from_stats_table(
 }
 
 /// hasPriv: whether the session holds the global privilege `priv_` (no privilege manager:
-/// an internal session, always allowed).
+/// an internal session, always allowed). The session's privilege manager and active roles
+/// are passed (the planner and the executor both call it).
 // go: pkg/executor/infoschema_reader.go hasPriv L1 [M-CTX]
-fn has_priv(ctx: &PlanCtx<'_>, priv_: tidb_base::mysql::PrivilegeType) -> bool {
-    let Some(pm) = ctx.privilege_manager.as_deref() else {
+pub fn has_priv(
+    privilege_manager: Option<&dyn tidb_privilege::PrivilegeManager>,
+    active_roles: &[tidb_parser::auth::RoleIdentity],
+    priv_: tidb_base::mysql::PrivilegeType,
+) -> bool {
+    let Some(pm) = privilege_manager else {
         // internal session created with createSession doesn't has the PrivilegeManager. For most experienced cases before,
         // we use it like this:
         // ```text
@@ -7200,7 +7291,7 @@ fn has_priv(ctx: &PlanCtx<'_>, priv_: tidb_base::mysql::PrivilegeType) -> bool {
         // So once the privilege manager is nil, it's a signature of internal sql, so just passing the checker through.
         return true;
     };
-    pm.request_verification(&ctx.vars.active_roles, "", "", "", priv_)
+    pm.request_verification(active_roles, "", "", "", priv_)
 }
 
 /// The privilege checks of the memory-table retrievers (`pkg/executor/memtable_reader.go`
@@ -7239,7 +7330,13 @@ fn mem_table_retriever_privilege(
         None
     };
     match need {
-        Some((priv_, name)) if !has_priv(ctx, priv_) => {
+        Some((priv_, name))
+            if !has_priv(
+                ctx.privilege_manager.as_deref(),
+                &ctx.vars.active_roles,
+                priv_,
+            ) =>
+        {
             Err(tidb_base::dbterror::plannererrors::ErrSpecificAccessDenied
                 .gen_with_stack_by_args(tidb_base::go_args![name]))
         }

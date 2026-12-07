@@ -58,6 +58,7 @@ pub mod select;
 pub mod show;
 pub mod simple;
 pub mod sortexec;
+pub mod stmtsummary;
 pub mod table_reader;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testutil;

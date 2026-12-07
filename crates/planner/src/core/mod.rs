@@ -20,6 +20,7 @@ mod index_join_tests;
 pub mod initialize;
 pub mod joinorder;
 pub mod logical_plan_builder;
+pub mod memtable_predicate_extractor;
 pub mod optimizer;
 #[cfg(test)]
 mod physical_join_tests;

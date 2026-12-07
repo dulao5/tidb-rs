@@ -162,6 +162,67 @@ pub fn find_best_task4_logical_table_dual(
     Ok((Task::Root(rt), 1))
 }
 
+/// findBestTask4LogicalMemTable. Go mutates `prop` around its recursive call and restores
+/// it; here the recursion gets a copy.
+// go: findBestTask4LogicalMemTable L2 (the property is copied instead of mutated and restored)
+pub fn find_best_task4_logical_mem_table(
+    p: &crate::logicalop::LogicalMemTable,
+    ctx: &mut PlanCtx<'_>,
+    prop: &PhysicalProperty,
+    plan_counter: &mut PlanCounterTp,
+    opt: &PhysicalOptimizeOp,
+) -> Result<(Task, i64), Error> {
+    if prop.mpp_partition_tp != AnyType {
+        return Ok((Task::invalid_task(), 0));
+    }
+
+    // If prop.CanAddEnforcer is true, the prop.SortItems need to be set nil for p.findBestTask.
+    // Before function return, reset it for enforcing task prop.
+    let mut cur = prop.clone();
+    if prop.can_add_enforcer {
+        // First, get the bestTask without enforced prop
+        cur.can_add_enforcer = false;
+        let (t, cnt) = find_best_task4_logical_mem_table(p, ctx, &cur, plan_counter, opt)?;
+        cur.can_add_enforcer = true;
+        if !t.invalid() {
+            return Ok((t, cnt));
+        }
+        // Next, get the bestTask with enforced prop
+        cur.sort_items = Vec::new();
+    }
+
+    let (mut t, cnt_plan) = if !cur.is_sort_item_empty() || plan_counter.empty() {
+        (Task::invalid_task(), 0)
+    } else {
+        let mut mem_table = crate::core::physical_plans::PhysicalMemTable {
+            db_name: p.db_name.clone(),
+            table: Arc::clone(&p.table_info),
+            columns: p.columns.clone(),
+            extractor: p.extractor.as_ref().map(|e| Arc::from(e.clone_box())),
+            ..Default::default()
+        }
+        .init(
+            ctx,
+            p.base.plan.stats_info().cloned(),
+            p.query_block_offset(),
+        );
+        mem_table.set_schema(p.schema(&ctx.arena).clone_schema());
+        plan_counter.dec(1);
+        let mem_table: PhysicalPlanRef = Arc::new(mem_table);
+        append_candidate4_physical_optimize_op(opt, Some(&mem_table), prop);
+        let mut rt = RootTask::default();
+        rt.set_plan(mem_table);
+        (Task::Root(rt), 1)
+    };
+
+    // The deferred function of Go:
+    if prop.can_add_enforcer {
+        // *prop = *oldProp
+        t = enforce_property(prop, t, ctx)?;
+    }
+    Ok((t, cnt_plan))
+}
+
 /// rebuildChildTasks rebuilds the childTasks to make the clock_th combination.
 // go: rebuildChildTasks L1 [M-PLAN]
 #[allow(clippy::too_many_arguments)]

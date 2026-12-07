@@ -391,7 +391,10 @@ impl HeapSizer {
                     as i64;
             }
             // Not cacheable yet (instance_cacheable is false): never walked.
-            PhysicalKind::NominalSort | PhysicalKind::Simple | PhysicalKind::Explain => {}
+            PhysicalKind::NominalSort
+            | PhysicalKind::Simple
+            | PhysicalKind::Explain
+            | PhysicalKind::MemTable => {}
         }
     }
 

@@ -545,7 +545,7 @@ fn exec(op: &str, args: &[Value]) -> (Value, Option<Error>, Vec<Error>) {
         }
         "set" => {
             let mut vars = fresh_vars();
-            vars.stmt_ctx_mut().stmt_type = "Set".to_owned();
+            vars.stmt_ctx().set_stmt_type("Set".to_owned());
             let (kind, name, val) = (
                 args[0].as_str().unwrap(),
                 args[1].as_str().unwrap(),
@@ -630,7 +630,7 @@ fn exec(op: &str, args: &[Value]) -> (Value, Option<Error>, Vec<Error>) {
         }
         "set_global" => {
             let mut vars = fresh_vars();
-            vars.stmt_ctx_mut().stmt_type = "Set".to_owned();
+            vars.stmt_ctx().set_stmt_type("Set".to_owned());
             let (name, val) = (args[0].as_str().unwrap(), args[1].as_str().unwrap());
             let (f0, s0) = (fields(&vars), systems(&vars));
             let mut res = serde_json::Map::new();
@@ -676,7 +676,7 @@ fn exec(op: &str, args: &[Value]) -> (Value, Option<Error>, Vec<Error>) {
         }
         "set_global_hook2" => {
             let mut vars = fresh_vars();
-            vars.stmt_ctx_mut().stmt_type = "Set".to_owned();
+            vars.stmt_ctx().set_stmt_type("Set".to_owned());
             let name = args[0].as_str().unwrap();
             let mut steps = Vec::new();
             for val in args[1].as_array().unwrap() {
@@ -703,7 +703,7 @@ fn exec(op: &str, args: &[Value]) -> (Value, Option<Error>, Vec<Error>) {
         }
         "set_global_hook" => {
             let mut vars = fresh_vars();
-            vars.stmt_ctx_mut().stmt_type = "Set".to_owned();
+            vars.stmt_ctx().set_stmt_type("Set".to_owned());
             let (name, val) = (args[0].as_str().unwrap(), args[1].as_str().unwrap());
             let sv = get_sys_var(name).unwrap();
             let mut res = serde_json::Map::new();
@@ -740,7 +740,7 @@ fn exec(op: &str, args: &[Value]) -> (Value, Option<Error>, Vec<Error>) {
                 tidb.lock().unwrap().insert(k.clone(), row);
             }
             let mut vars = fresh_vars_with_tidb(tidb.clone());
-            vars.stmt_ctx_mut().stmt_type = "Set".to_owned();
+            vars.stmt_ctx().set_stmt_type("Set".to_owned());
             let sv = get_sys_var(name).unwrap();
             let mut res = serde_json::Map::new();
             let before = sv.get_global_from_hook(&mut vars);
@@ -773,7 +773,7 @@ fn exec(op: &str, args: &[Value]) -> (Value, Option<Error>, Vec<Error>) {
         }
         "init" => {
             let mut vars = fresh_vars();
-            vars.stmt_ctx_mut().stmt_type = "Set".to_owned();
+            vars.stmt_ctx().set_stmt_type("Set".to_owned());
             let errs: Vec<Value> = init_pairs(args)
                 .iter()
                 .map(|p| {

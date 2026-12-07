@@ -1,6 +1,6 @@
 # D14.2 slow log、statements summary、Top SQL：spec
 
-状态：本块尚未整体开工。本文件目前只有第一部分"plan digest"（#854，ROADMAP §7.2 第一层，负责人 2026-12-07 决定提前移植）；slow log / statements summary 的字段比较（#855）开工时再补其余各节。
+状态：本块尚未整体开工。本文件目前有第一部分"plan digest"（#854，ROADMAP §7.2 第一层，负责人 2026-12-07 决定提前移植）、每周计划一致率门禁的设计（§2）和第二部分"statements summary 的最小移植"（#863，§3）；slow log / statements summary 的字段比较（#855）开工时再补其余各节。
 
 ## 1. 第一部分：plan digest
 
@@ -44,7 +44,7 @@ SELECT plan_digest FROM information_schema.statements_summary
 WHERE schema_name = ? AND digest = tidb_encode_sql_digest(?)
 ```
 
-slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈目前两者都没有（本块未移植），所以 tidb-rs 侧暂时没有对外可见的来源；最小的路径见 §2.2。
+slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 statements summary 已最小移植（§3），可以用同一条查询读出 plan digest；slow log 仍未移植。
 
 ### 1.5 已知差异
 
@@ -77,4 +77,75 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈目前�
 1. statements summary 的最小移植（本块的一部分）：`stmtsummary` v1 的 `StmtSummaryByDigestMap.AddStatement`（只填 digest、plan digest、执行次数、首末次时间等 `tools/ab` 用到的列），`FinishExecuteStmt` 中的 `SummaryStmt`，以及 `information_schema.statements_summary` 的读取（memtable retriever）。这条路径与 Go 一致、以后直接扩展为 #855 的完整比较，推荐。
 2. slow log：需要 slow log 文件和 `slow_query` 表的解析，更大。
 
-在 1 完成之前，`tools/ab` 只能比较 Go 一侧，门禁无法打开。
+在 1 完成之前，`tools/ab` 只能比较 Go 一侧，门禁无法打开。1 已在 §3 完成。
+
+## 3. 第二部分：statements summary 的最小移植（#863）
+
+### 3.1 目标
+
+新栈执行完的每条语句按 Go v8.5.8 的规则记入 statements summary（v1 内存表），`information_schema.statements_summary` 和 `statements_summary_history` 在新栈上读出与 Go 相同的列（名字、类型、长度、标志）和值。直接用途是读出新栈的 plan digest（§1.4、§2.2），供每周门禁比较。新栈没有采集的输入，其列在读取时明确报 `blocked`，不填 0（§3.4）。
+
+### 3.2 范围（逐个 Go 函数）
+
+| Go 文件 | 函数 | Rust |
+|---|---|---|
+| `pkg/util/stmtsummary/statement_summary.go` | `StmtDigestKey.Init`、`Hash`；`newStmtSummaryByDigestMap`；`stmtSummaryByDigestMap` 的 `AddStatement`、`Clear`、`clearInternal`、`SetMaxStmtCount`、`Enabled`、`EnabledInternal`、`refreshInterval`、`historySize`、`maxSQLLength`；`stmtSummaryByDigest` 的 `init`、`add`、`collectHistorySummaries`；`newStmtSummaryByDigestElement`；`stmtSummaryByDigestElement` 的 `add`、`onExpire`；`formatSQL`、`formatBackoffTypes`、`avgInt`、`avgFloat` | `tidb-observe::stmtsummary::statement_summary` |
+| `pkg/util/stmtsummary/evicted.go` | `newStmtSummaryByDigestEvicted`、`AddEvicted`、`Clear`、`collectHistorySummaries`；`newStmtSummaryByDigestEvictedElement`、`addEvicted`、`matchAndAdd` | `tidb-observe::stmtsummary::evicted` |
+| `pkg/util/stmtsummary/reader.go` | `NewStmtSummaryReader`、`GetStmtSummaryCurrentRows`、`GetStmtSummaryHistoryRows`、`SetChecker`、`getStmtByDigestRow`、`getStmtByDigestElementRow`、`getStmtByDigestHistoryRow`、`getStmtEvictedOtherRow`、`getStmtEvictedOtherHistoryRow`、`NewStmtSummaryChecker`、`isDigestValid`、`convertEmptyToNil`、`columnValueFactoryMap` | `tidb-observe::stmtsummary::reader` |
+| `pkg/sessionctx/variable/sysvar.go` | `tidb_enable_stmt_summary`、`tidb_stmt_summary_internal_query`、`tidb_stmt_summary_refresh_interval`、`tidb_stmt_summary_history_size`、`tidb_stmt_summary_max_stmt_count`、`tidb_stmt_summary_max_sql_length` 的 `SetGlobal` | `tidb-sessionctx::variable::session_hooks_b2` |
+| `pkg/infoschema/tables.go` | `stmtSummaryCols`（两张表的列定义） | `tidb-infoschema::memtables` |
+| `pkg/parser/ast/ast.go`、`pkg/sessionctx/stmtctx/stmtctx.go` | `GetStmtLabel` | `tidb-parser::ast`、`tidb-sessionctx::stmtctx` |
+| `pkg/executor/adapter.go` | `ExecStmt.SummaryStmt`、`ExecStmt.GetPlanDigest`；`Exec` / `PointGet` 中设置 `StmtType` 的部分 | `tidb-executor::adapter` |
+| `pkg/planner/core/logical_plan_builder.go` 等 | `buildMemTable`（只到两张 statements summary 表）、`LogicalMemTable`（`PruneColumns`、`DeriveStats`、`FindBestTask`）、`PhysicalMemTable`（初始化、`ExplainInfo`、`AccessObject`） | `tidb-planner` |
+| `pkg/planner/core/memtable_predicate_extractor.go` | `extractHelper` 的列提取（`extractColInConsExpr`、`extractColBinaryOpConsExpr`、`extractColOrExpr`、`extractCol`、`extractLikePatternCol` 中用到的部分）、`StatementsSummaryExtractor.Extract`、`ExplainInfo`、`extractStringFromStringSet` | `tidb-planner::core::memtable_predicate_extractor` |
+| `pkg/executor/memtable_reader.go`、`infoschema_reader.go` | `MemTableReaderExec`、`stmtSummaryRetriever`（`initSummaryRowsReader`、`retrieve`）；`buildMemTable` 中这两张表的分支 | `tidb-executor::stmtsummary` |
+
+不在本部分：statements summary v2（持久化，`tidb_stmt_summary_enable_persistent`，配置项默认关）；`statements_summary_evicted` 表；`cluster_` 前缀的集群表；其他内存表的 retriever；`slow_query`。这些读取都报 `blocked`（§3.4）。
+
+### 3.3 设计
+
+1. **记录位置**：与 Go 相同，`ExecStmt.FinishExecuteStmt` 在记录 `PrevStmt` 之前调 `SummaryStmt(succ)`；会话在语句开始时设置 `SessionVars.StartTime`（Go `session.go:2031`），作为 `FIRST_SEEN` / `LAST_SEEN` 的来源和 `GetTotalCostDuration` 的起点。
+2. **StmtType**：Go 在 `Exec`、`PointGet`（执行器打开之后）和 `SummaryStmt` 中，`StmtType` 为空时设为 `GetStmtLabel`。执行器打开后语句上下文已经被共享（`Arc`），所以 `StatementContext.stmt_type` 放在锁里，用 `stmt_type()` / `set_stmt_type()` 读写（与 `TableIDs` 的处理相同）。
+3. **map 与选项**：Go 的全局 `StmtSummaryByDigestMap` 是进程级单例，选项（开关、刷新间隔、历史数、最大语句数、SQL 最大长度、是否记内部语句）存在 map 自己的原子变量里，由系统变量的 `SetGlobal` 写入。Rust 中选项是 `tidb-sessionctx` 的原子变量（初值为 Go 的默认值），`SetGlobal` 写它；`Clear`、`clearInternal`、`SetMaxStmtCount` 这些需要 map 的副作用，通过 map 注册的 `MapOps` 接口调用（sessionctx 的层次低于 observe）。
+4. **evicted 列表的游标**：Go 用 `*list.Element` 指向当前比较位置，元素被移出列表后指针变成"无主"。Rust 用索引写成 `Cursor::{Nil, At, Detached}`，`Detached` 对应 Go 指针所在元素已被删除的情况，该次调用到此为止，与 Go 的效果相同。
+5. **读取**：`MemTableReaderExec` 在构建时取会话的用户、PROCESS 权限和时区（Go 在 `retrieve` 中从会话取，结果相同），每次 `retrieve` 最多 1024 行（`defaultRetrieveCount`）。`StatementsSummaryExtractor` 提取的 digest 集合传给读取器作 checker；`skip_request` 时返回空。
+6. **计划**：`PhysicalMemTable` 不可缓存（Go `"PhysicalMemTable plan is un-cacheable"`），不读 TiKV；`EXPLAIN` 输出 `table:<name>` 以及提取器的 `digests: [...]` 或 `skip_request: true`。
+
+### 3.4 列：已移植与边界
+
+列定义（108 列）全部按 Go 的 `stmtSummaryCols`。新栈没有采集输入的列，读取器在创建时就拒绝（`NewStmtSummaryReader` 检查请求的列，查询报 `blocked`），不会出现 0：
+
+| 列 | 块 | 原因 |
+|---|---|---|
+| `AVG_PARSE_LATENCY`、`MAX_PARSE_LATENCY` | D05.3（解析） | 新栈不计时解析（`DurationParse` 为 0） |
+| `AVG_MEM`、`MAX_MEM`、`AVG_DISK`、`MAX_DISK` | D15.1（内存跟踪） | 没有会话内存跟踪器 |
+| `AVG_TIDB_CPU_TIME`、`AVG_TIKV_CPU_TIME` | D14.2（Top SQL） | 不采集 CPU 时间 |
+| `AVG_REQUEST_UNIT_READ` 等 6 个 RU / 排队列 | N10（资源管控） | 不采集 RU |
+| `PLAN`、`BINARY_PLAN`、`PLAN_HINT` | D14.2 | 计划的编码（plancodec 编码）未移植 |
+| `AVG_KV_TIME`、`AVG_PD_TIME`、`AVG_BACKOFF_TOTAL_TIME`、`AVG_WRITE_SQL_RESP_TIME` | D14.2 | 按 `commitCount` 平均：没有提交过的行，Go 的值就是 0（`avgInt(sum, 0)`），照样返回；有提交时报 `blocked`（client-go 的明细和连接的写回时间没有采集） |
+
+其余列按 Go 计算。因此 `SELECT *` 会报 `blocked`；门禁和测试只查需要的列。
+
+### 3.5 已知差异
+
+- **延迟不含解析时间**：Go 的 `SUM_LATENCY` 等来自 `GetTotalCostDuration`，起点是 `StartTime`（解析之前）。新栈的语句由路由解析，`StartTime` 在解析之后设置，所以总延迟比 Go 少解析时间（`session.go:2031`、`adapter.go:2040`）。只影响时间值，不影响行的分组和计数。
+- **系统变量缓存重建不执行 `SetGlobal`**（#537）：其他节点修改这些全局变量后，本节点的缓存重建不调用 `SetGlobal` 钩子，选项要等本节点执行 `SET GLOBAL` 才生效。Go 由 `domain` 的 `NotifyUpdateSysVarCache` 调用钩子。门禁使用默认值，不受影响。
+- **`isInternal` 照搬 Go**：Go 的 `stmtSummaryByDigest.isInternal` 从不置为 true，`clearInternal` 实际上不删任何行（`statement_summary.go`）。新栈照搬。
+- **`COMMIT` 的 `PREV_SAMPLE_TEXT`**：Go 用 `SessionVars.PrevStmt`，新栈不保存（`update_prev_stmt`），该列为空（blocked-by:D14.2）。新栈不执行写事务，`COMMIT` 后面跟的前一条语句只会是读语句。
+- **只记新栈执行完的语句**：回退到原型执行的语句不记入 summary（原型没有 statements summary）。在新栈上停在边界桩（`blocked`）的语句也不记，`PrevStmtDigest` 不变：回退模式下原型会再执行一次，记下来就多算一次 Go 没有的错误（`FinishExecuteStmt` 中的检查）。所以 `fallback` 模式下行数和计数只反映新栈执行的部分；中间穿插了原型执行的语句时，`PrevStmtDigest` 指向的是新栈上最近执行完的语句，下一条单独的 `COMMIT` 会按它分组（Go 按真正的前一条）。门禁用 `strict` 模式，不受影响。
+- **边界检查提前到构建执行器时**：Go 在第一次 `retrieve`（Open 之后）创建读取器，未采集的列、evicted 表、cluster 表到那时才报错。新栈在构建 `MemTableReaderExec` 时先做同样的检查（`check_boundaries`），`blocked` 在 Open 之前返回，路由器还能回退；Open 之后才报会变成不能回退的错误。这只改变 `blocked` 出现的时机（这些列 Go 本身返回值，见 §3.4），不改变读到的行。
+
+### 3.6 测试
+
+- 单元测试：map 的添加、过期、淘汰（evicted 列表）、选项变化、读取器的各列和 checker（`crates/observe/src/stmtsummary/*_tests.rs`，按 Go `statement_summary_test.go`、`evicted_test.go`、`reader_test.go`）；提取器（`crates/planner`）；`MemTableReaderExec`（`crates/executor/src/stmtsummary.rs`）。
+- 会话级测试 `uncollected_summary_column_stops_before_open_and_is_not_summarized`：读未采集的列在得到结果集之前返回 `blocked`（D15.1），该语句不记入 summary。
+- 会话级测试 `finished_statements_are_read_back_from_statements_summary`（`crates/session/src/tests.rs`）：新栈执行两条 `select ?` 语句后，在新栈上读 `statements_summary`，检查 8 列的名字、类型、长度、标志、字符集，以及行的值；digest 与 plan digest 与 v8.5.8 服务器对同一语句的结果相同。
+- govec：`explain` 领域新增 `stmtsummary_*` 记录（1028 条，与 §1.6 的 digest 记录一样放在 `explain` 领域，不另开领域：本块其余 390 个函数尚未移植），覆盖 `formatSQL`（含 `SetMaxSQLLength`、`maxSQLLength`）、`formatBackoffTypes`、`avgInt`、`avgFloat`、`convertEmptyToNil`、`StmtDigestKey.Init` / `Hash`；`crates/planner/tests/govec_explain.rs` 回放。`formatBackoffTypes` 的记录中次数互不相同：Go 对 map 的随机遍历结果做不稳定排序，次数相同时顺序不确定。`statement_summary.go` 中的其余函数（map 的状态机、绑定、RU）在豁免表中写明理由。
+
+### 3.7 维护者已定
+
+- 只做 v1 内存 map；v2（持久化）以后随 #855 做。
+- converge 的范围是 `specs/D14.2-stmtsummary/functions.tsv` 的 `D14.2-SS`（`statement_summary.go`、`evicted.go`、`reader.go` 的 56 个函数，42 个移植，14 个写明不移植的理由）。
+- 列定义全部移植，未采集的列在读取器创建时报 `blocked`，不在值上返回 0（§3.4）。
+- `StatementContext.stmt_type` 改为加锁字段（§3.3 第 2 条）。
+- 会话和规划器中已有的 `GetStmtLabel` 桩（`tidb-session::glue::get_stmt_label`、`plan_cache_utils::get_stmt_label`，D12.0）本部分不改：改了会让 SET / SHOW / USE 等语句在新栈上走得更远，属于路由变化，另开任务。

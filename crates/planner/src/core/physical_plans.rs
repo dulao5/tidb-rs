@@ -3455,6 +3455,55 @@ impl PhysicalPlan for PhysicalSelection {
     }
 }
 
+/// PhysicalMemTable reads memory table.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicalMemTable {
+    /// The embedded `physicalSchemaProducer`.
+    pub sp: PhysicalSchemaProducer,
+
+    /// DBName.
+    pub db_name: CIStr,
+    /// Table.
+    pub table: Arc<TableInfo>,
+    /// Columns.
+    pub columns: Vec<Arc<ColumnInfo>>,
+    /// Extractor (shared with the logical plan in Go; a copy here).
+    pub extractor:
+        Option<Arc<dyn crate::core::memtable_predicate_extractor::MemTablePredicateExtractor>>,
+    // QueryTimeRange: not carried (LogicalMemTable's module doc).
+}
+
+impl PhysicalPlan for PhysicalMemTable {
+    crate::physical_plan_boilerplate!(MemTable, sp);
+
+    /// CloneForPlanCache: Go's isPhysicalPlanCacheable refuses the memory table first.
+    // glue: A3 spec §3.3 (PhysicalMemTable is un-cacheable)
+    fn instance_cacheable(&self) -> bool {
+        false
+    }
+
+    /// MemoryUsage return the memory usage of PhysicalMemTable
+    // go: PhysicalMemTable.MemoryUsage L1
+    fn memory_usage(&self) -> i64 {
+        // QueryTimeRange is a value (two time.Time): unsafe.Sizeof(QueryTimeRange{}).
+        const EMPTY_QUERY_TIME_RANGE_SIZE: i64 = 48;
+        const SIZE_OF_INTERFACE: i64 = 16;
+        self.sp.memory_usage()
+            + self.db_name.memory_usage()
+            + SIZE_OF_POINTER
+            + SIZE_OF_SLICE
+            + self.columns.capacity() as i64 * SIZE_OF_POINTER
+            + SIZE_OF_INTERFACE
+            + EMPTY_QUERY_TIME_RANGE_SIZE
+    }
+
+    /// ExplainInfo implements Plan interface.
+    // glue: dispatch (Go PhysicalMemTable.ExplainInfo, ported in core/explain.rs)
+    fn explain_info(&self, _ctx: &PlanCtx<'_>) -> String {
+        crate::core::explain::mem_table_explain_info(self)
+    }
+}
+
 /// PhysicalTableDual is the physical operator of dual.
 #[derive(Clone, Debug, Default)]
 pub struct PhysicalTableDual {

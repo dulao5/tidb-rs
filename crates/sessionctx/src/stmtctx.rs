@@ -421,7 +421,10 @@ pub struct StatementContext {
     table_ids: Mutex<Vec<i64>>,
     /// IndexNames (Go `[]string`), behind a lock for the same reason as `table_ids`.
     index_names: Mutex<Vec<String>>,
-    pub stmt_type: String,
+    /// StmtType (Go `string`), behind a lock: `ExecStmt.Exec` labels the statement after its
+    /// executors (which share the context) are open; read with
+    /// [`StatementContext::stmt_type`].
+    stmt_type: Mutex<String>,
     pub original_sql: String,
     /// BindSQL used to construct the key for plan cache. It records the binding used by the
     /// stmt. If the binding is not used by the stmt, the value is empty
@@ -578,7 +581,7 @@ impl std::fmt::Debug for StatementContext {
             .field("ctx_id", &self.ctx_id)
             .field("type_ctx", &self.type_ctx)
             .field("err_ctx", &self.err_ctx)
-            .field("stmt_type", &self.stmt_type)
+            .field("stmt_type", &*lock(&self.stmt_type))
             .finish_non_exhaustive()
     }
 }
@@ -649,7 +652,7 @@ pub fn new_stmt_ctx_with_time_zone(tz: Arc<Location>) -> StatementContext {
         is_tiflash: AtomicBool::new(false),
         table_ids: Mutex::new(Vec::new()),
         index_names: Mutex::new(Vec::new()),
-        stmt_type: String::new(),
+        stmt_type: Mutex::new(String::new()),
         original_sql: String::new(),
         bind_sql: String::new(),
         exec_retry_count: 0,
@@ -993,7 +996,7 @@ impl StatementContext {
         is_tiflash.store(false, Ordering::SeqCst);
         clear_reusable_vec(table_ids.get_mut().unwrap_or_else(|e| e.into_inner()));
         clear_reusable_vec(index_names.get_mut().unwrap_or_else(|e| e.into_inner()));
-        clear_reusable_string(stmt_type);
+        clear_reusable_string(stmt_type.get_mut().unwrap_or_else(|e| e.into_inner()));
         clear_reusable_string(original_sql);
         clear_reusable_string(bind_sql);
         *exec_retry_count = 0;
@@ -1350,6 +1353,18 @@ impl StatementContext {
     // glue: accessor of the LastInsertID field (atomic, see the field)
     pub fn set_last_insert_id(&self, id: u64) {
         self.last_insert_id.store(id, Ordering::SeqCst);
+    }
+
+    /// StmtType (Go reads the field; a copy, the field is behind a lock).
+    // glue: accessor of the StmtType field (locked, see the field)
+    pub fn stmt_type(&self) -> String {
+        lock(&self.stmt_type).clone()
+    }
+
+    /// Sets StmtType (Go `sc.StmtType = label`).
+    // glue: accessor of the StmtType field (locked, see the field)
+    pub fn set_stmt_type(&self, stmt_type: String) {
+        *lock(&self.stmt_type) = stmt_type;
     }
 
     /// TableIDs (Go reads the field; a copy, the field is behind a lock).
@@ -2364,4 +2379,19 @@ fn new_err_ctx(
     };
     other_levels[errctx::ErrGroupTruncate.0 as usize] = l;
     errctx::new_context_with_levels(other_levels, handler)
+}
+
+/// GetStmtLabel generates a label for a statement. Go first takes a label put in the context
+/// (`stmtLabelKey`), which no caller on the new stack sets. A statement the Rust parser does
+/// not model is a boundary.
+// go: GetStmtLabel L2 (no context label; an unported statement is blocked-by:D02.2)
+pub fn get_stmt_label(node: &tidb_parser::ast::Stmt) -> Result<String, Error> {
+    match tidb_parser::ast::get_stmt_label(node) {
+        Some(label) => Ok(label.to_owned()),
+        // glue: blocked-by:D02.2 (the label of a statement the Rust AST does not model)
+        None => Err(tidb_base::blocked::blocked(
+            "D02.2",
+            "the statement label of an unported statement (GetStmtLabel)",
+        )),
+    }
 }

@@ -1463,10 +1463,11 @@ impl QueryCtx for TiDBContext {
         };
         tidb_metrics::query_total_inc(cmd, err.is_none(), rg);
         let sc = vars.stmt_ctx();
-        let sql_type = if sc.stmt_type.is_empty() {
+        let stmt_type = sc.stmt_type();
+        let sql_type = if stmt_type.is_empty() {
             tidb_metrics::GENERAL
         } else {
-            sc.stmt_type.as_str()
+            stmt_type.as_str()
         };
         let stmt_rg = if sc.resource_group_name.is_empty() {
             vars.resource_group_name.as_str()
@@ -1874,7 +1875,7 @@ impl QueryCtx for TiDBContext {
 
     // glue: QueryCtx.stmt_type
     fn stmt_type(&self) -> String {
-        self.session.vars().stmt_ctx().stmt_type.clone()
+        self.session.vars().stmt_ctx().stmt_type()
     }
 
     // glue: QueryCtx.stmt_resource_group_name

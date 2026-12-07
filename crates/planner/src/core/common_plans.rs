@@ -1008,6 +1008,16 @@ impl Explain {
                     index_scan_operator_info(is, ctx, false),
                 )
             }
+            PhysicalKind::MemTable => {
+                let mt = p
+                    .as_any()
+                    .downcast_ref::<crate::core::physical_plans::PhysicalMemTable>()
+                    .expect("PhysicalKind::MemTable must be PhysicalMemTable");
+                (
+                    mt.access_object().to_string(),
+                    crate::core::explain::mem_table_operator_info(mt, false),
+                )
+            }
             // partitionAccesser implementations
             PhysicalKind::TableReader => {
                 let tr = p

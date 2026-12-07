@@ -40,7 +40,7 @@ use tidb_parser::{ParseOptions, parse};
 use tidb_planner::core::common_plans::{Explain, get_explain_rows_for_plan};
 use tidb_planner::core::encode::{normalize_flat_plan, normalize_plan};
 use tidb_planner::core::explain::table_reader_operator_info;
-use tidb_planner::core::flat_plan::flatten_physical_plan;
+use tidb_planner::core::flat_plan::{flatten_execute_plan, flatten_physical_plan};
 use tidb_planner::core::physical_plans::PhysicalTableReader;
 use tidb_planner::core::plan_cache_utils::InfoSchemaLookup;
 use tidb_planner::core::planbuilder::new_plan_builder;
@@ -87,6 +87,13 @@ fn vectors() -> String {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 fn gs(b: &[u8]) -> Value {
@@ -618,8 +625,10 @@ fn run_plan(tables: &Arc<Tables>, args: &[Value]) -> Value {
 
 /// The `plan_digest` record: the plan of a SELECT (or of an EXPLAIN of one) as the `plan`
 /// record optimizes it, then `NormalizeFlatPlan(FlattenPhysicalPlan(p, false))` and
-/// `NormalizePlan(p)`.
-fn run_plan_digest(tables: &Arc<Tables>, args: &[Value]) -> Value {
+/// `NormalizePlan(p)`. With `wrap_execute` (the `plan_digest_execute` record) the plan is the
+/// inner plan of an `Execute`: `NormalizeFlatPlan(FlattenPhysicalPlan(&Execute{Plan: p}))`,
+/// replayed through `flatten_execute_plan`.
+fn run_plan_digest(tables: &Arc<Tables>, args: &[Value], wrap_execute: bool) -> Value {
     collate::set_new_collation_enabled_for_test(true);
     let sql = args[1].as_str().unwrap();
     let opts = &args[2];
@@ -686,6 +695,10 @@ fn run_plan_digest(tables: &Arc<Tables>, args: &[Value]) -> Value {
         Err(e) => return err_out(&e),
     };
     let digest_out = |(norm, d): (String, tidb_parser::Digest)| json!({"norm": gs_str(&norm), "digest": d.string()});
+    if wrap_execute {
+        let flat = flatten_execute_plan(Some(&phys), false);
+        return json!({"flat": digest_out(normalize_flat_plan(&ctx, Some(&flat)))});
+    }
     let flat = flatten_physical_plan(Some(&phys), false);
     json!({
         "flat": digest_out(normalize_flat_plan(&ctx, flat.as_ref())),
@@ -723,6 +736,62 @@ fn run_plancodec(args: &[Value]) -> Value {
         "task": task,
         "node": gs_str(&buf),
     })
+}
+
+/// The statements summary records (pure functions of `pkg/util/stmtsummary/statement_summary.go`,
+/// spec D14.2 §3.6). `stmtsummary_format_sql` sets `tidb_stmt_summary_max_sql_length`'s option
+/// as Go's `SetMaxSQLLength` does and restores the default after the call.
+fn run_stmt_summary(op: &str, args: &[Value]) -> Value {
+    use tidb_base::gostd::strconv::format_float;
+    use tidb_observe::stmtsummary as ss;
+    use tidb_sessionctx::kvcache::Key;
+    use tidb_sessionctx::variable::hook_state::stmt_summary::MaxSQLLength;
+    let int = |v: &Value| v.as_i64().unwrap();
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    match op {
+        "stmtsummary_format_sql" => {
+            let sql = unhex(args[1].as_str().unwrap());
+            MaxSQLLength.store(int(&args[0]) as i32, Ordering::SeqCst);
+            let out = ss::format_sql(&sql);
+            MaxSQLLength.store(4096, Ordering::SeqCst);
+            json!(hex(&out))
+        }
+        "stmtsummary_format_backoff_types" => {
+            let m = args[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| (text(&p[0]), int(&p[1])))
+                .collect();
+            json!(ss::format_backoff_types(&m))
+        }
+        "stmtsummary_avg_int" => json!(ss::avg_int(int(&args[0]), int(&args[1]))),
+        "stmtsummary_avg_float" => {
+            json!(format_float(
+                ss::avg_float(int(&args[0]), int(&args[1])),
+                b'g',
+                -1,
+                64
+            ))
+        }
+        "stmtsummary_convert_empty_to_nil" => match ss::convert_empty_to_nil(&text(&args[0])) {
+            tidb_types::datum::GoValue::Nil => Value::Null,
+            tidb_types::datum::GoValue::String(b) => gs(&b),
+            other => panic!("convertEmptyToNil returned {other:?}"),
+        },
+        "stmtsummary_digest_key" => {
+            let mut key = ss::StmtDigestKey::default();
+            key.init(
+                &text(&args[0]),
+                &text(&args[1]),
+                &text(&args[2]),
+                &text(&args[3]),
+                &text(&args[4]),
+            );
+            json!(hex(&key.hash()))
+        }
+        other => unreachable!("{other}"),
+    }
 }
 
 /// The `ljoin` record: the logical plan of the SELECT as the Go generator's `fbBuild` builds
@@ -856,16 +925,25 @@ fn govec_explain() {
             "agg" => run_agg(args),
             "plan" => run_plan(tables.as_ref().expect("tables first"), args),
             "ljoin" => run_ljoin(tables.as_ref().expect("tables first"), args),
-            "plan_digest" => run_plan_digest(tables.as_ref().expect("tables first"), args),
+            "plan_digest" => run_plan_digest(tables.as_ref().expect("tables first"), args, false),
+            "plan_digest_execute" => {
+                run_plan_digest(tables.as_ref().expect("tables first"), args, true)
+            }
             "sql_digest" => run_sql_digest(args),
             "plancodec" => run_plancodec(args),
+            "stmtsummary_format_sql"
+            | "stmtsummary_format_backoff_types"
+            | "stmtsummary_avg_int"
+            | "stmtsummary_avg_float"
+            | "stmtsummary_convert_empty_to_nil"
+            | "stmtsummary_digest_key" => run_stmt_summary(op, args),
             other => panic!("unknown op {other}"),
         };
 
         if &got == out {
             *counts.entry(op.to_owned()).or_default() += 1;
         } else {
-            let label = if op == "plan" || op == "plan_digest" {
+            let label = if op == "plan" || op == "plan_digest" || op == "plan_digest_execute" {
                 args[1].as_str().unwrap_or("")
             } else {
                 ""
