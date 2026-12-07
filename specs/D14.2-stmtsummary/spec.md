@@ -116,7 +116,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 **首次运行时已知的不一致**（维护者已定）：
 
-- `select c from sbtest1 where id between ? and ?`（预处理，`mismatch`）：命中计划缓存时，新栈从重建后的计划重新计算 plan digest，Go 沿用该会话规划时存下的 digest。新栈的计划缓存是实例级的（A3 例外），一个会话可能命中它没有规划过的计划，参数使范围为空时算出的 digest 与 Go 报告的都不同。修正见 #869（缓存值中保存规划时的 digest），修正前列在文件中。
+- `select c from sbtest1 where id between ? and ?`（预处理，`mismatch`）：命中计划缓存时，新栈从重建后的计划重新计算 plan digest，Go 沿用该会话规划时存下的 digest。新栈的计划缓存是实例级的（A3 例外），一个会话可能命中它没有规划过的计划，参数使范围为空时算出的 digest 与 Go 报告的都不同。#872 已修正（缓存值中保存规划时的 digest，A3 spec §6a 第 1 条），已从文件中删除。
 - `select c from sbtest1 where id = ?`（`partial`）：Go 对超出范围的 id（2^63、2^64−1）给出 `TableDual` 计划，新栈这两个值报 1235（边界桩），不是计划错误。
 - tpcc 的 `stock` 批量点查（`(s_w_id, s_i_id) IN (...)`，`partial`）：Go 有两个计划。普通的批次是 `Batch_Point_Get`；`ab tpcc` 的边界用例 `((1,0),(1,-1),(1,100001),(2,1),(1,100002))` 中相邻的键被范围构建器合并成区间，Go 改用 `TableReader` → `Projection`（下推到 TiKV）→ `TableRangeScan`。新栈只跑了前一个计划：后一条语句的规划在行构造函数（D08.9）的边界桩上报 1235（已在共享集群上核对），不是计划错误。
 - integrationtest 部分不纳入：它用 fallback 模式，测试不断建表删表，SQL digest 不稳定。
