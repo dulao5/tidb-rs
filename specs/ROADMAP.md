@@ -162,7 +162,7 @@
 | L1 | D14.2 | slow log、stmt summary、topsql、trace | 5,881 | 25 | — |
 | L1 | D15.2 | resource group / runaway | 2,057 | 16 | — |
 | L2 | D10.11 | 内存表谓词提取（memtable extractor） | 2,264 | 7 | — |
-| L2 | D12.12 | SHOW、EXPLAIN、SET、PREPARE/EXECUTE、SIMPLE（只读语句） | 8,723 | 18 | X(56), D12.14(17), D15.1(10) |
+| L2 | D12.12 | SHOW、EXPLAIN、SET、PREPARE/EXECUTE、SIMPLE（只读语句；EXPLAIN ANALYZE 部分见 [spec](D12.12-explain-analyze/spec.md)） | 8,723 | 18 | X(56), D12.14(17), D15.1(10) |
 | L3 | D12.13 | infoschema / 内存表 / slow query / inspection 读取 | 8,544 | 10 | D15.1(15) |
 
 ### 不在 P1–P5 的块
