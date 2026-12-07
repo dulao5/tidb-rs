@@ -356,7 +356,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - 总是写的（`Parse_time`、`KV_total`、`PD_total`、`Backoff_total`）：写 0 就是静默的默认值（CLAUDE.md 规则 3）。
 - 大于 0 才写的（`Mem_max`、`Disk_max`、RU 三项、CPU 两项）和 `use <db>;`：不写与 Go 的"值为 0"无法区分，同样是静默的。
 
-建议（需要负责人决定，§5.9 第 1 条）：这些字段**不写**，在 `Succ` 之前（Go 的格式里没有的位置）加一行 `# Blocked_fields: Parse_time,KV_total,...`，列出本条记录中因边界没有写的字段名（只列这条记录 Go 会写或可能写的项）；列表为空时不写这一行。SL-1 加测试 `slow_query_reader_ignores_blocked_fields_line`：Go 的 `slow_query` 表读取器读含这一行的文件时不报错、不产生 warning。理由：
+负责人已定（2026-12-07，§5.9 第 1 条选 A）：这些字段**不写**，在 `Succ` 之前（Go 的格式里没有的位置）加一行 `# Blocked_fields: Parse_time,KV_total,...`，列出本条记录中因边界没有写的字段名（只列这条记录 Go 会写或可能写的项）；列表为空时不写这一行。SL-1 加测试 `slow_query_reader_ignores_blocked_fields_line`：Go 的 `slow_query` 表读取器读含这一行的文件时不报错、不产生 warning。理由：
 
 - Go 自己的 `slow_query` 读取器遇到不认识的字段名直接跳过（`pkg/executor/slow_query.go:750-765`，`factory == nil` 时返回 `true`），文件仍能被 Go 的 `information_schema.slow_query` 和按 Go 格式解析的工具读取；
 - 写 `# KV_total: blocked` 之类的值会让 Go 的读取器对每条记录报 "Parse slow log ... failed" 警告（`slow_query.go:766-770`，记录本身保留）；
@@ -424,7 +424,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 
 ### 5.9 需要负责人决定
 
-1. **未采集字段在 tidb-rs 的 slow log 中怎么表示**（用户看得到的可观测输出，宪章第九条 1(a)；每一项都有跟踪的边界块，属于暂时的差异，但多出一行 Go 没有的内容，按第九条 4 提出）。选项：
+1. **已定（负责人 2026-12-07 选 A）。未采集字段在 tidb-rs 的 slow log 中怎么表示**（用户看得到的可观测输出，宪章第九条 1(a)；每一项都有跟踪的边界块，属于暂时的差异，但多出一行 Go 没有的内容，按第九条 4 提出）。选项：
    - (A，建议) 不写这些字段，加一行 `# Blocked_fields: <字段名,...>`（§5.4）。Go 的 `slow_query` 读取器忽略这一行，文件仍可被 Go 的工具读取；随边界块完成逐步消失。
    - (B) 写 Go 的零值（`# KV_total: 0` 等）。格式与 Go 完全相同，但与"不允许静默默认值"的规则冲突，读者无法区分"真的为 0"和"没有采集"。
    - (C) 写成 `# KV_total: blocked`。显式，但 Go 的 `slow_query` 读取器会对每条记录报解析警告。
