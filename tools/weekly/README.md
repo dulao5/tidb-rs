@@ -69,6 +69,23 @@ Next to another playground on the default ports, give the part another offset an
 (Go TiDB on 37000, PD on 35379; the tidb-rs ports 27001-27003 do not move). The `tiflash` part
 needs `tiup install tiflash:v8.5.8` (darwin/arm64 and linux builds exist).
 
+**Plan digests** (#854; ROADMAP §7.2 layer 1; method: `specs/D14.2-stmtsummary/spec.md` §2.3).
+The `tpch`, `tpcc` and `ab` parts compare the plan digests of the new stack with Go's: Go TiDB
+shows a statement's plan digest only in `information_schema.statements_summary` (and the slow
+log's `Plan_digest`), and the new stack fills the same summary. `tpch` adds a round against a
+`--new-stack=strict` tidb-rs (each query once per side, text protocol, after clearing Go's
+summary); `tpcc` and `ab` use their strict rounds (`ab`: one workload per `ab` run, by
+`EXEC_COUNT` snapshots, and only the statements `ab` sent to both servers, by Go's
+`TIDB_ENCODE_SQL_DIGEST` of its `results.jsonl`). `tools/weekly/plan_match.py collect` joins
+both summaries' reads on the SQL digest and compares the set of plan digests per SQL digest:
+`match`, `partial` (a subset, every plan equal), `mismatch`, `missing` (not finished on the new
+stack); the match rate is match / SQL digests Go ran (`plan-match-<workload>.json`; the report's
+"Plan digests" section and `plan-match.json`). `plan-digest-expected.json` is the ratchet: a SQL
+digest that does not match and is not listed with that status, or a listed one Go no longer
+ran, is RED; regenerate it with `plan_match.py expected --in <run dir> --expected
+tools/weekly/plan-digest-expected.json --out tools/weekly/plan-digest-expected.json`. A part
+without its comparison is INCOMPLETE.
+
 **TPC-H and ordering.** Q3, Q10 and Q18 end with `ORDER BY … LIMIT` on keys that can tie. Once tidb-rs runs them, ties may come back in a different order, or a different row may fall at the limit, and that would show as mismatches. When that happens, append the primary key to their `ORDER BY` in `tpch/queries.sql`, on both sides, so the order is total.
 
 **Integration tests.** Only autocommit reads run on tidb-rs; a statement tidb-rs answers with
