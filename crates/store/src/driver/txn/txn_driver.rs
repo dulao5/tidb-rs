@@ -29,7 +29,10 @@ use tikv_client::proto::metapb;
 
 use super::batch_getter::{BatchBufferGetter, new_buffer_batch_getter};
 use super::error::extract_key_err;
-use super::snapshot::{TikvSnapshot, assert_type, get_tikv_isolation_level, get_tikv_priority};
+use super::snapshot::{
+    TikvSnapshot, assert_type, extract_snapshot_runtime_stats, get_tikv_isolation_level,
+    get_tikv_priority,
+};
 use super::union_iter::init_parts;
 use crate::driver::tikv::KVTxn;
 
@@ -300,19 +303,7 @@ impl Transaction for TikvTxn {
             }
             o::TaskID => snap.set_task_id(assert_type::<u64>(&val, "TaskID")),
             o::CollectRuntimeStats => {
-                if let Some(stats) =
-                    val.downcast_ref::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>()
-                {
-                    snap.set_runtime_stats(Some(Arc::clone(stats)));
-                } else if let Some(stats) = val
-                    .downcast_ref::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>()
-                {
-                    snap.set_runtime_stats(stats.clone());
-                } else {
-                    panic!(
-                        "CollectRuntimeStats: unexpected option value type (expected Arc<SnapshotRuntimeStats> or Option<Arc<SnapshotRuntimeStats>>)"
-                    );
-                }
+                snap.set_runtime_stats(extract_snapshot_runtime_stats(&val));
             }
             o::SampleStep => snap.set_sample_step(assert_type::<u32>(&val, "SampleStep")),
             o::GuaranteeLinearizability => {

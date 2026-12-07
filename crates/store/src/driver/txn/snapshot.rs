@@ -220,6 +220,28 @@ pub(crate) fn assert_type<T: Clone + 'static>(val: &OptionValue, opt: &str) -> T
     }
 }
 
+/// Extracts `kvopt::CollectRuntimeStats` (`Arc<SnapshotRuntimeStats>` or
+/// `Option<Arc<SnapshotRuntimeStats>>`), panicking with the same message shape as [`assert_type`].
+// glue: Go type assertion on SetOption(CollectRuntimeStats)'s `any`
+pub(crate) fn extract_snapshot_runtime_stats(
+    val: &OptionValue,
+) -> Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>> {
+    if let Some(stats) = val.downcast_ref::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>()
+    {
+        Some(Arc::clone(stats))
+    } else if let Some(stats) =
+        val.downcast_ref::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>()
+    {
+        stats.clone()
+    } else {
+        panic!(
+            "interface conversion: interface {{}} is not {} or {} (option CollectRuntimeStats)",
+            std::any::type_name::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>(),
+            std::any::type_name::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>(),
+        );
+    }
+}
+
 // glue: shared Snapshot::set_option dispatcher for TikvSnapshot and RawTikvSnapshot
 fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionValue) {
     use tidb_kv::option as o;
@@ -248,19 +270,7 @@ fn apply_kv_snapshot_option(kv_snapshot: &KVSnapshot, opt: isize, val: &OptionVa
             kv_snapshot.set_task_id(assert_type::<u64>(val, "TaskID"));
         }
         o::CollectRuntimeStats => {
-            if let Some(stats) =
-                val.downcast_ref::<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>()
-            {
-                kv_snapshot.set_runtime_stats(Some(Arc::clone(stats)));
-            } else if let Some(stats) =
-                val.downcast_ref::<Option<Arc<tidb_execdetails::clientgo::SnapshotRuntimeStats>>>()
-            {
-                kv_snapshot.set_runtime_stats(stats.clone());
-            } else {
-                panic!(
-                    "CollectRuntimeStats: unexpected option value type (expected Arc<SnapshotRuntimeStats> or Option<Arc<SnapshotRuntimeStats>>)"
-                );
-            }
+            kv_snapshot.set_runtime_stats(extract_snapshot_runtime_stats(val));
         }
         o::IsStalenessReadOnly => {
             kv_snapshot.set_is_staleness_read_only(assert_type::<bool>(val, "IsStalenessReadOnly"));

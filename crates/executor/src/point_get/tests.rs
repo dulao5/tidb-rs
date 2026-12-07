@@ -658,16 +658,41 @@ async fn close_merges_snapshot_tikv_cpu_time_when_runtime_stats_enabled() {
         Duration::from_nanos(6_500_000)
     );
 
-    // 3. Cached reuse via Init(): allocates fresh SnapshotRuntimeStats for the next execution
-    //    instead of replaying e1's old process_time.
+    // 3. Cached reuse via Init() (Constitution Art. 9.3, #907): allocates fresh
+    //    SnapshotRuntimeStats for the next execution instead of replaying e1's old process_time.
     s.vars.sql_cpu_usages.reset_cpu_times();
     snap.process_time_ns.store(1_200_000, Ordering::Relaxed);
     let p2: crate::glue::Plan = Arc::new(plan(&tbl, &[0, 1], 9));
     e1.as_point_get().unwrap().init(&mut s, &p2).unwrap();
     assert!(snap.runtime_stats.lock().is_some());
     assert_eq!(ints(&rows(e1.as_mut(), &s).await[0]), ["9", "y"]);
+    assert!(snap.runtime_stats.lock().is_none());
     assert_eq!(
         s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
         Duration::from_nanos(1_200_000)
+    );
+
+    // 4. Cached reuse across runtime-stats toggles (#907): turning RuntimeStatsColl off clears
+    //    e1.stats (no stale replay), and turning it back on for an executor built without stats
+    //    (e_off) starts fresh collection on reuse.
+    s_off.vars.sql_cpu_usages.reset_cpu_times();
+    snap.process_time_ns.store(3_300_000, Ordering::Relaxed);
+    e1.as_point_get().unwrap().init(&mut s_off, &p2).unwrap();
+    assert!(snap.runtime_stats.lock().is_none());
+    assert_eq!(ints(&rows(e1.as_mut(), &s_off).await[0]), ["9", "y"]);
+    assert_eq!(
+        s_off.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
+        Duration::ZERO
+    );
+
+    s.vars.sql_cpu_usages.reset_cpu_times();
+    snap.process_time_ns.store(1_750_000, Ordering::Relaxed);
+    e_off.as_point_get().unwrap().init(&mut s, &p2).unwrap();
+    assert!(snap.runtime_stats.lock().is_some());
+    assert_eq!(ints(&rows(e_off.as_mut(), &s).await[0]), ["9", "y"]);
+    assert!(snap.runtime_stats.lock().is_none());
+    assert_eq!(
+        s.vars.sql_cpu_usages.get_cpu_usages().tikv_cpu_time,
+        Duration::from_nanos(1_750_000)
     );
 }

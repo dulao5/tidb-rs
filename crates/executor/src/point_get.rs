@@ -385,7 +385,7 @@ impl PointGetExecutor {
 
     /// Init set fields needed for PointGetExecutor reuse, this does NOT change baseExecutor
     /// field
-    // go: PointGetExecutor.Init L1 [M-CTX, M-SHARE]
+    // go: PointGetExecutor.Init L2 [M-CTX, M-SHARE] (Constitution Art. 9.3, #907: refreshes SnapshotRuntimeStats and CollectRuntimeStats per execution instead of replaying first-execution stale stats)
     pub fn init(&mut self, sctx: &mut dyn SessionContext, p: &PointGetPlan) {
         self.sess = SessionState::of(sctx);
         self.info_schema = sctx
@@ -459,6 +459,10 @@ impl PointGetExecutor {
                 Vec::new()
             };
             snapshot.set_option(kvopt::MatchStoreLabels, Box::new(labels));
+            // Constitution Art. 9.3 (#907): Go's PointGetExecutor.Init omits resetting `e.stats`
+            // and re-attaching `CollectRuntimeStats`, so reused prepared PointGets replay the
+            // first execution's stale `ProcessTime` (or stay `None` if execution #1 had no
+            // runtime stats). Refresh per execution here.
             if self.runtime_stats().is_some() {
                 let snap_stats = Arc::new(SnapshotRuntimeStats::new());
                 self.stats = Some(RuntimeStatsWithSnapshot {
