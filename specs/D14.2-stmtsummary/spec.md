@@ -167,7 +167,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | `AVG_MEM`、`MAX_MEM`、`AVG_DISK`、`MAX_DISK` | D15.1（内存跟踪） | 没有会话内存跟踪器 |
 | `AVG_TIDB_CPU_TIME`、`AVG_TIKV_CPU_TIME` | D14.2（Top SQL） | 不采集 CPU 时间 |
 | `AVG_REQUEST_UNIT_READ` 等 6 个 RU / 排队列 | N10（资源管控） | 不采集 RU |
-| `BINARY_PLAN`、`PLAN_HINT` | D14.2、D13.3 | 二进制计划（PE-2）、计划 hint（D13.3）未移植；`PLAN` 已由 PE-1 接上（#879） |
+| `PLAN_HINT` | D13.3 | 计划 hint（`GenHintsFromFlatPlan`、`RestoreOptimizerHints`）未移植；`PLAN` 由 PE-1（#879）、`BINARY_PLAN` 由 PE-2 接上 |
 | `AVG_KV_TIME`、`AVG_PD_TIME`、`AVG_BACKOFF_TOTAL_TIME`、`AVG_WRITE_SQL_RESP_TIME` | D14.2 | 按 `commitCount` 平均：没有提交过的行，Go 的值就是 0（`avgInt(sum, 0)`），照样返回；有提交时报 `blocked`（client-go 的明细和连接的写回时间没有采集） |
 
 其余列按 Go 计算。因此 `SELECT *` 会报 `blocked`；门禁和测试只查需要的列。
@@ -175,7 +175,7 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 ### 3.5 已知差异
 
 - **延迟不含解析时间**：Go 的 `SUM_LATENCY` 等来自 `GetTotalCostDuration`，起点是 `StartTime`（解析之前）。新栈的语句由路由解析，`StartTime` 在解析之后设置，所以总延迟比 Go 少解析时间（`session.go:2031`、`adapter.go:2040`）。只影响时间值，不影响行的分组和计数。
-- **系统变量缓存重建不执行 `SetGlobal`**（#537）：其他节点修改这些全局变量后，本节点的缓存重建不调用 `SetGlobal` 钩子，选项要等本节点执行 `SET GLOBAL` 才生效。Go 由 `domain` 的 `NotifyUpdateSysVarCache` 调用钩子。门禁使用默认值，不受影响。
+- **系统变量缓存重建不执行 `SetGlobal`**（#537）：其他节点修改这些全局变量后，本节点的缓存重建不调用 `SetGlobal` 钩子，选项要等本节点执行 `SET GLOBAL` 才生效。Go 由 `domain` 的 `NotifyUpdateSysVarCache` 调用钩子。门禁使用默认值，不受影响。例外是 `tidb_generate_binary_plan`（默认 ON）：Go 在启动时由缓存重建调用 `SetGlobal` 把 `GenerateBinaryPlan` 置为 true（`sysvar.go:2814`），新栈不调用，这个开关一直是 false，所以 `BINARY_PLAN` 列（PE-2 已移植）在 #537 修好之前是空串，Go 有值。
 - **`isInternal` 照搬 Go**：Go 的 `stmtSummaryByDigest.isInternal` 从不置为 true，`clearInternal` 实际上不删任何行（`statement_summary.go`）。新栈照搬。
 - **`PLAN` 中的内存列**：Go 只对没有内存跟踪器的算子写 `N/A`（`getRuntimeInfoStr`，`pkg/planner/core/common_plans.go:1085-1114`）；新栈没有语句内存跟踪器（D15.1），所以每个算子都是 `N/A`。这是用户看得到的文本差异，但无法在计划里逐列标成 `blocked`；随 D15.1 消失，记在 #878。
 - **`COMMIT` 的 `PREV_SAMPLE_TEXT`**：Go 用 `SessionVars.PrevStmt`，新栈不保存（`update_prev_stmt`），该列为空（blocked-by:D14.2）。新栈不执行写事务，`COMMIT` 后面跟的前一条语句只会是读语句。
