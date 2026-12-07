@@ -235,7 +235,6 @@ fn uncollected_columns() {
     let _g = OPTS_LOCK.lock();
     let _o = Opts::set(1800, 24, 4096);
     for (col, block) in [
-        (BinaryPlan, "D14.2"),
         (PlanHint, "D14.2"),
         (AvgMemStr, "D15.1"),
         (MaxDiskStr, "D15.1"),
@@ -330,4 +329,45 @@ fn plan_column_decodes_the_sampled_plan() {
     // The plan encoding panicked: Go's newStmtSummaryByDigestElement returns nil.
     li.plan_panicked = true;
     assert!(read_plan(&li).is_empty());
+}
+
+/// The `BINARY_PLAN` column is the sampled binary plan as `GetBinaryPlan` returned it when the
+/// row was created (Go returns `sampleBinaryPlan` as is); one over `MaxEncodedPlanSizeInBytes`
+/// reads back as Go's `BinaryPlanDiscardedEncoded`; a boundary error of the binary plan is
+/// returned when the column is read.
+#[test]
+fn binary_plan_column_is_the_sampled_binary_plan() {
+    use crate::stmtsummary::statement_summary::MaxEncodedPlanSizeInBytes;
+    use std::sync::atomic::Ordering;
+    use tidb_base::blocked::{blocked, blocked_by};
+
+    let _g = OPTS_LOCK.lock();
+    let _o = Opts::set(1800, 24, 4096);
+    let read = |li: &crate::stmtsummary::statement_summary::tests::TestLazyInfo| {
+        let m = new_map();
+        let sc = stmt_ctx();
+        let sei = exec_info(&sc, li);
+        m.add_statement_at(&sei, 1_600_000_100);
+        let reader =
+            new_stmt_summary_reader_of(m, None, false, &[BinaryPlan], String::new(), gotime::utc())
+                .unwrap();
+        reader.get_stmt_summary_current_rows()
+    };
+
+    let mut li = lazy("q");
+    li.binary_plan = Ok("CmQKCVBvaW50X0dldBAB".to_owned());
+    let rows = read(&li).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].get_bytes(), b"CmQKCVBvaW50X0dldBAB");
+
+    // Over the size limit: Go's discarded binary plan (ExplainData{DiscardedDueToTooLong:
+    // true}, snappy, base64).
+    let prev = MaxEncodedPlanSizeInBytes.swap(3, Ordering::Relaxed);
+    let rows = read(&li);
+    MaxEncodedPlanSizeInBytes.store(prev, Ordering::Relaxed);
+    assert_eq!(rows.unwrap()[0][0].get_bytes(), b"AgQgAQ==");
+
+    li.binary_plan = Err(blocked("EXC.B", "the cost model v1"));
+    let err = read(&li).unwrap_err();
+    assert_eq!(blocked_by(&err), Some("EXC.B"));
 }

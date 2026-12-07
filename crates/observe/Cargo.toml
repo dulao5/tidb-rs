@@ -16,6 +16,9 @@ parking_lot = "0.12"
 tidb-execdetails = { workspace = true }
 tidb-sessionctx = { workspace = true }
 tidb-types = { workspace = true }
+# The binary plan (tipb.ExplainData) and its serialization.
+tipb = { workspace = true }
+protobuf = { workspace = true }
 
 [lints]
 workspace = true

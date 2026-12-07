@@ -1141,6 +1141,9 @@ const ENCODE_OPS: &[&str] = &[
     "plan_encode_execute",
     "snappy",
     "snappy_decode",
+    "binary_plan",
+    "binary_plan_execute",
+    "binary_plan_discarded",
 ];
 
 /// The records of the explain vectors (header checked), with the tables record in force
@@ -1194,6 +1197,60 @@ fn run_plan_encode(tables: &Arc<Tables>, args: &[Value], wrap_execute: bool) -> 
     use tidb_observe::plancodec::codec::decode_plan;
     use tidb_planner::core::encode::encode_flat_plan;
 
+    run_flat_plan(tables, args, wrap_execute, |ctx, flat| {
+        let enc = encode_flat_plan(ctx, flat);
+        let mut out = serde_json::Map::new();
+        out.insert("enc".into(), json!(enc));
+        if !enc.is_empty() {
+            let raw = base64_std_decode(enc.as_bytes()).expect("base64");
+            let text = tidb_observe::snappy::decode(&raw).expect("snappy");
+            out.insert("text".into(), gs(&text));
+        }
+        out.insert("dec".into(), gs(&decode_plan(&enc).expect("DecodePlan")));
+        Value::Object(out)
+    })
+}
+
+/// The `binary_plan` record: the statement optimized as the `plan_encode` record does, then
+/// `BinaryPlanStrFromFlatPlan(FlattenPhysicalPlan(p, false))` and the hex of the serialized
+/// `tipb.ExplainData` inside it. With `wrap_execute` the plan is the inner plan of an `Execute`.
+fn run_binary_plan(tables: &Arc<Tables>, args: &[Value], wrap_execute: bool) -> Value {
+    use tidb_planner::core::common_plans::binary_plan_str_from_flat_plan;
+
+    run_flat_plan(
+        tables,
+        args,
+        wrap_execute,
+        |ctx, flat| match binary_plan_str_from_flat_plan(ctx, flat) {
+            Ok(enc) => binary_plan_out(&enc),
+            Err(e) => json!({ "blocked": tidb_base::blocked::blocked_by(&e) }),
+        },
+    )
+}
+
+/// The encoded binary plan and the hex of its serialized `tipb.ExplainData` (the generator's
+/// `exBinaryOut`).
+fn binary_plan_out(enc: &str) -> Value {
+    use tidb_base::gostd::json::base64_std_decode;
+    let mut out = serde_json::Map::new();
+    out.insert("enc".into(), json!(enc));
+    if !enc.is_empty() {
+        let raw = base64_std_decode(enc.as_bytes()).expect("base64");
+        let pb = tidb_observe::snappy::decode(&raw).expect("snappy");
+        out.insert("pb".into(), json!(hex(&pb)));
+    }
+    Value::Object(out)
+}
+
+/// Optimizes the statement of a `plan_encode` / `binary_plan` record (the generator's
+/// `exExecFlatPlan`), sets the statement context's runtime stats when the record has them, and
+/// returns `output` of the flattened plan (the inner plan of an `Execute` with `wrap_execute`).
+fn run_flat_plan(
+    tables: &Arc<Tables>,
+    args: &[Value],
+    wrap_execute: bool,
+    output: impl FnOnce(&PlanCtx<'_>, Option<&tidb_planner::core::flat_plan::FlatPhysicalPlan>) -> Value,
+) -> Value {
     collate::set_new_collation_enabled_for_test(true);
     let sql = args[1].as_str().unwrap();
     let opts = &args[2];
@@ -1261,22 +1318,13 @@ fn run_plan_encode(tables: &Arc<Tables>, args: &[Value], wrap_execute: bool) -> 
         sc.mem_tracker = stats_sc.mem_tracker.take();
         sc.disk_tracker = stats_sc.disk_tracker.take();
     }
-    let enc = if wrap_execute {
+    if wrap_execute {
         let flat = flatten_execute_plan(Some(&phys), false);
-        encode_flat_plan(&ctx, Some(&flat))
+        output(&ctx, Some(&flat))
     } else {
         let flat = flatten_physical_plan(Some(&phys), false);
-        encode_flat_plan(&ctx, flat.as_ref())
-    };
-    let mut out = serde_json::Map::new();
-    out.insert("enc".into(), json!(enc));
-    if !enc.is_empty() {
-        let raw = base64_std_decode(enc.as_bytes()).expect("base64");
-        let text = tidb_observe::snappy::decode(&raw).expect("snappy");
-        out.insert("text".into(), gs(&text));
+        output(&ctx, flat.as_ref())
     }
-    out.insert("dec".into(), gs(&decode_plan(&enc).expect("DecodePlan")));
-    Value::Object(out)
 }
 
 /// The input of a `snappy` record (the generator's `snappyInput`).
@@ -1402,4 +1450,27 @@ fn statement_table_names_walks_explain_inner_stmt() {
     .unwrap();
     let names = tidb_planner::core::plan_cache_utils::statement_table_names(&parsed.stmts[0]);
     assert_eq!(names, vec![("sbtest".to_owned(), "sbtest1".to_owned())]);
+}
+
+/// `BinaryPlanStrFromFlatPlan` (`binaryDataFromFlatPlan`, `binaryOpTreeFromFlatOps`,
+/// `binaryOpFromFlatOp`, gogoproto's `ExplainData.Marshal`, `Compress`) against the Go
+/// records: the whole encoded string and the serialized `tipb.ExplainData`, with and without
+/// runtime stats; the plan of an `EXECUTE` (""); and `BinaryPlanDiscardedEncoded`.
+#[test]
+fn binary_plan_matches_go_records() {
+    use tidb_observe::plancodec::codec::BinaryPlanDiscardedEncoded;
+    let counts = replay_encode_records(
+        &[
+            "binary_plan",
+            "binary_plan_execute",
+            "binary_plan_discarded",
+        ],
+        |op, args, t| match op {
+            "binary_plan_discarded" => binary_plan_out(&BinaryPlanDiscardedEncoded),
+            _ => run_binary_plan(t.expect("tables first"), args, op == "binary_plan_execute"),
+        },
+    );
+    assert!(counts.get("binary_plan").copied().unwrap_or(0) >= 100);
+    assert!(counts.get("binary_plan_execute").copied().unwrap_or(0) >= 5);
+    assert_eq!(counts.get("binary_plan_discarded"), Some(&1));
 }

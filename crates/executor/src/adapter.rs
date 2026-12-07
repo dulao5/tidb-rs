@@ -32,6 +32,7 @@ use tidb_parser::model::CIStr;
 use tidb_planner::PhysicalKind;
 use tidb_sessionctx::sessionstates::QueryInfo;
 use tidb_sessionctx::stmtctx::StatementContext;
+use tidb_sessionctx::variable::hook_state::GenerateBinaryPlan;
 use tidb_sessionctx::variable::session_state::PlanReplayerTaskKey;
 use tidb_sessionctx::variable::slow_log::{SlowLogPlanPrefix, SlowLogPlanSuffix};
 use tidb_types::field_name::FieldName;
@@ -44,7 +45,7 @@ use crate::glue::{InfoSchemaRef, Plan, PlanCacheStmtRef, ResultField, SessionCon
 use crate::internal::exec::executor::{self as exec, Executor};
 use crate::metrics::{self as executor_metrics, METRICS, Observer};
 use tidb_parser::Digest;
-use tidb_planner::core::common_plans::Execute;
+use tidb_planner::core::common_plans::{Execute, binary_plan_str_from_flat_plan};
 use tidb_planner::core::encode::{encode_flat_plan, normalize_flat_plan};
 use tidb_planner::core::flat_plan::{
     FlatPhysicalPlan, flatten_execute_plan, flatten_physical_plan,
@@ -1359,6 +1360,52 @@ fn flat_plan_of(stmt_ctx: &StatementContext) -> (Option<Arc<FlatPhysicalPlan>>, 
     }
 }
 
+/// getBinaryPlan: the binary plan the statement context keeps, or a new one from the flat
+/// plan (kept in the statement context). An error is a boundary stub of the binary plan (see
+/// [`binary_plan_str_from_flat_plan`]); nothing is written then.
+///
+/// The callers are the statements summary (through [`binary_plan_of`]) and the slow log
+/// (`LogSlowQuery`), which comes with a later part of the slow log work (spec D14.2 §5.5, the
+/// slow log writer).
+// go: getBinaryPlan L1 [M-CTX]
+pub fn get_binary_plan(sctx: &mut dyn SessionContext) -> Result<String, Error> {
+    let mut writes = EncodedPlanWrites::default();
+    let res = binary_plan_of(sctx, &mut writes);
+    writes.apply(sctx.get_session_vars_mut().stmt_ctx_mut());
+    res
+}
+
+/// The body of `getBinaryPlan` with its statement context writes (`SetFlatPlan`,
+/// `SetBinaryPlan`) kept in `writes`: the statements summary calls it while the summary entry
+/// reads the (shared) statement context. A flat plan already in `writes` (the one
+/// `getEncodedPlan` made just before) is the statement context's.
+// go-part: getBinaryPlan (the SetFlatPlan / SetBinaryPlan writes are deferred)
+fn binary_plan_of(
+    sctx: &mut dyn SessionContext,
+    writes: &mut EncodedPlanWrites,
+) -> Result<String, Error> {
+    let stmt_ctx = sctx.get_session_vars().stmt_ctx();
+    let binary_plan = stmt_ctx.get_binary_plan();
+    if !binary_plan.is_empty() {
+        return Ok(binary_plan.to_owned());
+    }
+    let flat = match &writes.flat_plan {
+        Some(flat) => Some(Arc::clone(flat)),
+        None => {
+            let (flat, is_new) = flat_plan_of(stmt_ctx);
+            if is_new {
+                writes.flat_plan = flat.as_ref().map(Arc::clone);
+            }
+            flat
+        }
+    };
+    let parts = sctx.get_plan_ctx();
+    let ctx = parts.plan_ctx(sctx.get_session_vars_mut());
+    let binary_plan = binary_plan_str_from_flat_plan(&ctx, flat.as_deref())?;
+    writes.binary_plan = Some(binary_plan.clone());
+    Ok(binary_plan)
+}
+
 /// getPlanTree will try to get the select plan tree if the plan is select or the select plan
 /// of delete/update/insert statement.
 ///
@@ -1391,22 +1438,27 @@ fn get_encoded_plan(
     (encoded_plan, hint_str)
 }
 
-/// The statement context writes of `getEncodedPlan` (`SetFlatPlan`, `SetEncodedPlan`),
-/// applied when the statement context is no longer shared.
+/// The statement context writes of `getEncodedPlan` and `getBinaryPlan` (`SetFlatPlan`,
+/// `SetEncodedPlan`, `SetBinaryPlan`), applied when the statement context is no longer
+/// shared.
 #[derive(Default)]
 struct EncodedPlanWrites {
     flat_plan: Option<Arc<FlatPhysicalPlan>>,
     encoded_plan: Option<String>,
+    binary_plan: Option<String>,
 }
 
 impl EncodedPlanWrites {
-    // glue: the deferred writes of getEncodedPlan / getFlatPlan
+    // glue: the deferred writes of getEncodedPlan / getBinaryPlan / getFlatPlan
     fn apply(self, stmt_ctx: &mut StatementContext) {
         if let Some(flat) = self.flat_plan {
             stmt_ctx.set_flat_plan(Some(flat as Arc<dyn std::any::Any + Send + Sync>));
         }
         if let Some(encoded_plan) = self.encoded_plan {
             stmt_ctx.set_encoded_plan(encoded_plan);
+        }
+        if let Some(binary_plan) = self.binary_plan {
+            stmt_ctx.set_binary_plan(binary_plan);
         }
     }
 }
@@ -1520,6 +1572,18 @@ impl tidb_observe::stmtsummary::StmtExecLazyInfo for SummaryLazyInfo<'_> {
                 (String::new(), Ok(String::new()), Some(e))
             }
         }
+    }
+
+    /// GetBinaryPlan implements StmtExecLazyInfo interface. An error is a boundary stub of
+    /// the binary plan (the statements summary keeps it for its `BINARY_PLAN` column).
+    // go: ExecStmt.GetBinaryPlan L1 [M-CTX]
+    fn get_binary_plan(&self) -> Result<String, Error> {
+        if GenerateBinaryPlan.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut sctx = self.sctx.borrow_mut();
+            let mut writes = self.writes.borrow_mut();
+            return binary_plan_of(&mut **sctx, &mut writes);
+        }
+        Ok(String::new())
     }
 
     /// GetPlanDigest implements StmtExecLazyInfo interface: the digest the point get skipped

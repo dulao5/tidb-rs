@@ -4322,10 +4322,12 @@ name = "tidb-observe"
 version = "0.0.0"
 dependencies = [
  "parking_lot 0.12.5",
+ "protobuf",
  "tidb-base",
  "tidb-execdetails",
  "tidb-sessionctx",
  "tidb-types",
+ "tipb",
 ]
 
 [[package]]

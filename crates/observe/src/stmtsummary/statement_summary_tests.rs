@@ -12,6 +12,8 @@ pub(crate) struct TestLazyInfo {
     pub(crate) encoded_plan: String,
     /// `GetEncodedPlan` recovered a panic.
     pub(crate) plan_panicked: bool,
+    /// What `GetBinaryPlan` returns.
+    pub(crate) binary_plan: Result<String, Error>,
 }
 
 impl StmtExecLazyInfo for TestLazyInfo {
@@ -21,6 +23,9 @@ impl StmtExecLazyInfo for TestLazyInfo {
     fn get_encoded_plan(&self) -> (String, Result<String, Error>, Option<String>) {
         let e = self.plan_panicked.then(|| "panic".to_owned());
         (self.encoded_plan.clone(), Ok(String::new()), e)
+    }
+    fn get_binary_plan(&self) -> Result<String, Error> {
+        self.binary_plan.clone()
     }
     fn get_plan_digest(&self) -> String {
         self.plan_digest.clone()
@@ -33,6 +38,7 @@ pub(crate) fn lazy(sql: &str) -> TestLazyInfo {
         plan_digest: String::new(),
         encoded_plan: String::new(),
         plan_panicked: false,
+        binary_plan: Ok(String::new()),
     }
 }
 
