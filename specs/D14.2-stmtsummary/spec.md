@@ -416,7 +416,13 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - **tipb 版本**：Rust 用的 tipb 比 Go v8.5.8 的新，`explain.proto` 多了 `subqueries`、`brief_name`、`brief_operator_info` 三个字段（已核对两边的 proto）；PE-2 不设置这三个字段，proto3 的空值不序列化，字节应与 Go 相同，由 govec 记录确认。
 - **全局变量的钩子**：`tidb_generate_binary_plan` 的钩子只写进程级开关 `GenerateBinaryPlan`，已加入启动和每次缓存重建都运行的只读白名单（#880），`Binary_plan` 与 Go 一样按全局值生成。
 - **SL-1 的 `Blocked_fields` 比 §5.3 多列的项**（按"Go 会写或可能写"的规则）：读过存储时列出 `Time_queued_by_rc`（与 `Request_unit_read` 同属 N10）；TiKV 读的 CPU 时间为 0 时列出 `Tikv_cpu_time`（point get 执行器不记录，D07.2）；设置了 keyspace 名时列出 `Keyspace_ID`（D07.1）；二进制计划停在边界时列出 `Binary_plan`。`Mem_max`、`Disk_max`（D15.1）对每条语句都列出（Go 只在大于 0 时写，新栈无法判断）；有当前库时列出 `use <db>;`（D12.12，新栈不知道当前库是否刚改过）。`Tidb_cpu_time` 只在采集到时写（Go 只在 Top SQL 开启时非 0），不列出。
-- **slow log 规则与限流（SL-2）**：`tidb_slow_log_rules` 有生效的规则、或 `tidb_slow_log_max_per_sec` 不是默认的不限时，语句在执行前停在边界（`blocked-by:D14.2`，回退或报 1235），默认设置下不影响；语句执行中途改了这两个变量时，这条记录不写（桩）。注意：`tidb_slow_log_max_per_sec` 设为有限值时，**所有**语句都在执行前停下（新栈无法事先知道语句是否会慢），不只是慢语句。
+- **slow log 规则与限流（SL-2，已移植）**：`PrepareSlowLogItemsForRules`、`updateAllRuleFields`、`Match`、`ShouldWriteSlowLog`、各访问器的 `Match`（`adapter_slow_log.go:48-187`、`slow_log.go:665-915`），`golang.org/x/time/rate` v0.15.0 的 `Limiter`（`go-dep`，`tidb-base::rate`）与 zap v1.27.1 的采样核心、`SampleLoggerFactory`（`tidb-log`）都已移植，`LogSlowQuery` 按 Go 的顺序先判规则或阈值、再过限流（`adapter.go:1785-1804`）。SL-1 在执行前的边界（`check_slow_log_boundary`）已删除。与 Go 的差异：
+  - **引用未采集字段的规则在 `SET` 时被拒绝**（§5.4，维护者已定）：`Parse_time`（D05.3）、`Mem_max` / `Disk_max`（D15.1 的语句内存跟踪缺口）、`KV_total` / `PD_total`（D07.2 的存储客户端缺口）上的规则，`SET [GLOBAL] tidb_slow_log_rules` 返回 1235 `blocked`，原来的规则不变；Go 接受（`sysvar.go:3677-3698`）。规则先照 Go 解析，解析错误照 Go 报。govec `sessionvars` 中 Go 接受、tidb-rs 因此拒绝的 9 条记录（amd64、arm64 各 9 条）按条数固定（`EXPECTED_BLOCKED_UNCOLLECTED_RULES`）。
+  - **由 Go TiDB 设置的全局规则**：Go 每次重建 sysvar 缓存都对所有变量运行 `SetGlobal`（`pkg/domain/sysvar_cache.go:137-146`）；tidb-rs 只对白名单运行，本部分把 `tidb_slow_log_rules`、`tidb_slow_log_max_per_sec` 加入白名单（`READONLY_MEMORY_GLOBAL_SYSVARS`），使集群的全局规则与限流在 tidb-rs 上生效。若全局值含未采集字段，白名单同步时 `SetGlobal` 返回 `blocked`，照 Go 的写法记 ERROR `load global variable tidb_slow_log_rules error` 并保留原来的规则；新会话加载全局变量时 `SetSession` 也会拿到这个值（`pkg/session/session.go:4168`），返回 `blocked`，该会话在新栈上的语句停在边界（回退模式下交给原型，strict 模式报 1235）。这是显式的边界，不按 0 匹配。
+  - **`Plan_digest` 规则**：Go 的访问器由 executor 的 `init` 注册（`adapter_slow_log.go:33-44`），解析也接受；tidb-rs 此前的解析器漏了这个字段（报 unknown field），本部分补上。
+  - **生效字段的顺序**：Go 按 map 的随机顺序运行各 `Setter`（`adapter_slow_log.go:97-104`、`180-188`），tidb-rs 按字段名 / 表的顺序；各 `Setter` 写不同的字段，结果相同。
+  - **采样日志的调用位置**：`"slow log skipped due to rate limiting"` 一行中 Go 写 `[adapter.go:1802]`，tidb-rs 写 Rust 源文件的位置（与其他日志相同的已知差异，D00.3）；消息、级别、字段（`category="slow log"`、`sampled=`、`tidb_slow_log_max_per_sec`）与顺序相同，由测试 `rate_limited_slow_log_writes_one_sample_message` 整行比较。
+  - **游标取数时的 `Succ` / `Exec_retry_count` 规则**：结果集打开时语句上下文是共享的，不能写 `ExecSuccess` / `ExecRetryCount`；这两个值直接交给规则用的 items，与 Go 读到的值相同。
 - **游标语句**：Go 把结果集留在游标里（`WrapWithRowContainerCursor(rs, reader)`，`conn_stmt.go:452`），游标执行时写一条 `Has_more_results: true`，之后每次 `COM_STMT_FETCH`（`conn.go:2560`）再写一条 `true`，语句重置或关闭时写最后一条 `false`。新栈的服务器（本 PR 之前就如此）建游标时不保留结果集（`wrap_with_row_container_cursor(None, …)`），读完就关闭：执行时写 `true` 和 `false` 两条，之后的 fetch **不写**记录，最后一条记录提前到执行时。按 Go 的生命周期保留结果集是后续 issue #883（惰性游标路径是 D12.12 边界，生产上只有这条预读路径）。`OnFetchReturned` 的转发本身由测试 `cursor_fetch_writes_a_record_with_more_results` 固定。
 - **`tidb_redact_log=ON`**：Go 写 `parser.NormalizeKeepHint` 的语句文本（`GetTextToLog(true)`），该函数未移植（`blocked-by:D02.2`，词法器的 keepHint 模式）；新栈不写语句文本，记录正文只剩 `;`，并在 `Blocked_fields` 中列出 `Query`。
 - **`Tikv_cpu_time` 的累计**：Go 每个命令开始时调用 `SQLCPUUsages.ResetCPUTimes()`，SL-1 在 `conn.rs` 的命令分发中照做，否则同一会话的值会累加。
@@ -430,7 +436,8 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 - 切分和顺序按 §5.5；WK-1 在 SL-1 之前，先用已有的 statements summary 比较计划编码。
 - snappy 移植 golang/snappy v1.0.0 的 Go 实现（`go-dep` L1），不引入新的 Rust 依赖。
 - KV / PD 等待时间的边界块号写 D07.2（缺的是 tidb-store 中 client-rust 适配层的明细）；§3.4 中同一缺口写的是 D14.2，SL-1 中统一改为 D07.2。
-- `tidb_slow_log_rules` 引用未采集字段时 `SET` 报 `blocked`（宪章第五条）。
+- `tidb_slow_log_rules` 引用未采集字段时 `SET` 报 `blocked`（宪章第五条）。SL-2 实现为 `tidb-sessionctx` 中两个 `SET` 钩子的检查（`check_slow_log_rule_fields_collected`），桩登记在 D05.3（`Parse_time`）与 D14.2（其余四个字段，备注写明 D15.1、D07.2 的缺口）。
+- SL-2：`tidb_slow_log_rules`、`tidb_slow_log_max_per_sec` 加入 sysvar 缓存同步的白名单（两者的 `SetGlobal` 只写进程内的规则与限流器）；限流器移植 x/time v0.15.0 的 Go 实现，不引入新的 Rust 依赖。
 - `Domain.LogSlowQuery` 留桩到 `ADMIN SHOW SLOW` 上新栈（D12.12）。
 - 停在边界的语句不写 slow log（与 summary 一致）。
 - 比较只用 Go 的解码器解码两边的计划；不稳定字段的取舍在 WK-2 首次运行后决定。
