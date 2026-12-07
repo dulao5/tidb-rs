@@ -167,9 +167,8 @@ slow log 需要把阈值调到 0 并解析日志文件，更贵。新栈的 stat
 | `AVG_TIDB_CPU_TIME`、`AVG_TIKV_CPU_TIME` | D14.2（Top SQL） | 不采集 CPU 时间 |
 | `AVG_REQUEST_UNIT_READ` 等 6 个 RU / 排队列 | N10（资源管控） | 不采集 RU |
 | `PLAN_HINT` | D13.3 | 计划 hint（`GenHintsFromFlatPlan`、`RestoreOptimizerHints`）未移植；`PLAN` 由 PE-1（#879）、`BINARY_PLAN` 由 PE-2 接上 |
-| `AVG_KV_TIME`、`AVG_PD_TIME`、`AVG_BACKOFF_TOTAL_TIME`、`AVG_WRITE_SQL_RESP_TIME` | D14.2 | 按 `commitCount` 平均：没有提交过的行，Go 的值就是 0（`avgInt(sum, 0)`），照样返回；有提交时报 `blocked`（只读节点无提交，SummaryStmt 尚未透传这些明细） |
 
-其余列（含已由 #899 接上的 `AVG_PARSE_LATENCY`、`MAX_PARSE_LATENCY`）按 Go 计算。因此 `SELECT *` 会报 `blocked`；门禁和测试只查需要的列。
+其余列（含已由 #899 接上的 `AVG_PARSE_LATENCY`、`MAX_PARSE_LATENCY`，以及随后的 `AVG_KV_TIME`、`AVG_PD_TIME`、`AVG_BACKOFF_TOTAL_TIME`、`AVG_WRITE_SQL_RESP_TIME`）按 Go 计算。因此 `SELECT *` 会报 `blocked`；门禁和测试只查需要的列。
 
 ### 3.5 已知差异
 

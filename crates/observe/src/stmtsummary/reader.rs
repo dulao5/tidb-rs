@@ -440,24 +440,6 @@ fn uncollected(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
     Some(Err(blocked(block, what)))
 }
 
-/// The averages over `commitCount` of inputs the new stack does not collect: Go's value is
-/// `avgInt(sum, 0) = 0` while no statement of the row committed.
-// glue: boundary of the commit-averaged columns of spec §3.4
-fn commit_avg_uncollected(column: &str, e: &ElementInner) -> Result<GoValue, Error> {
-    if e.commit_count == 0 {
-        return Ok(GoValue::Int64(avg_int(0, e.commit_count)));
-    }
-    let what = match column {
-        AvgWriteSQLRespTimeStr => {
-            "the statements summary write-response time (the connection keeps it)"
-        }
-        _ => {
-            "the statements summary KV, PD and backoff totals (the client-go details are not collected)"
-        }
-    };
-    Err(blocked("D14.2", what))
-}
-
 /// columnValueFactoryMap: `None` for an unknown column, `Some(Err)` for a column of spec §3.4.
 // glue: the Go variable columnValueFactoryMap as a match (the uncollected columns are boundaries)
 fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error>> {
@@ -635,10 +617,17 @@ fn column_value_factory(column: &str) -> Option<Result<ColumnValueFactory, Error
                 None => GoValue::Nil,
             })
         },
-        AvgKvTimeStr => |_, _, e, _| commit_avg_uncollected(AvgKvTimeStr, e),
-        AvgPdTimeStr => |_, _, e, _| commit_avg_uncollected(AvgPdTimeStr, e),
-        AvgBackoffTotalTimeStr => |_, _, e, _| commit_avg_uncollected(AvgBackoffTotalTimeStr, e),
-        AvgWriteSQLRespTimeStr => |_, _, e, _| commit_avg_uncollected(AvgWriteSQLRespTimeStr, e),
+        AvgKvTimeStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_kv_total, e.commit_count))),
+        AvgPdTimeStr => |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_pd_total, e.commit_count))),
+        AvgBackoffTotalTimeStr => {
+            |_, _, e, _| Ok(GoValue::Int64(avg_int(e.sum_backoff_total, e.commit_count)))
+        }
+        AvgWriteSQLRespTimeStr => |_, _, e, _| {
+            Ok(GoValue::Int64(avg_int(
+                e.sum_write_sql_resp_total,
+                e.commit_count,
+            )))
+        },
         MaxResultRowsStr => |_, _, e, _| Ok(GoValue::Int64(e.max_result_rows)),
         MinResultRowsStr => |_, _, e, _| Ok(GoValue::Int64(e.min_result_rows)),
         AvgResultRowsStr => {
