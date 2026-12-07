@@ -138,7 +138,7 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 
 ### 5.1 环境
 
-两边连同一个集群（同样的 region 分布），表 `ANALYZE` 过；`tidb_enable_paging`、`tidb_min_paging_size`、`tidb_distsql_scan_concurrency`、`tidb_index_lookup_*`、`tidb_executor_concurrency` 等取默认值且两边相同；coprocessor cache：主比较两边都关（`capacity-mb = 0`，D07.4 §5.2：命中率取决于缓存历史），另跑一轮两边都开、只比较结构；每条语句先各跑 2 次预热。
+两边连同一个集群（同样的 region 分布），表 `ANALYZE` 过；`tidb_enable_paging`、`tidb_min_paging_size`、`tidb_distsql_scan_concurrency`、`tidb_index_lookup_*`、`tidb_executor_concurrency` 等取默认值且两边相同，`tidb_max_chunk_size`、`tidb_init_chunk_size` 显式固定为默认值（影响 `loops` 与 actRows 的分批）；coprocessor cache：主比较两边都关（`capacity-mb = 0`，D07.4 §5.2：命中率取决于缓存历史），另跑一轮两边都开、只比较结构；每条语句先各跑 2 次预热。
 
 ### 5.2 先校准 Go 自身
 
@@ -191,7 +191,7 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 
 ## 8. 风险与未核对项
 
-1. 集合的身份：`ExecCtx.stmt` 是否就是构建时看到的语句上下文、`ResetContextOfStmt` 复用集合（#685）后是否仍成立。未核对，EA1 第一步验证。
+1. 集合的身份：`ExecCtx.stmt` 是否就是构建时看到的语句上下文、`ResetContextOfStmt` 复用集合（#685）后是否仍成立。未核对，EA1 的第一个测试就验证这一点（先写测试，再写其余部分）。
 2. plan id 与执行器 id、cop 算子 id、tracker label 的对应：对不上时只会静默地显示 `0` / `N/A`。EA5 逐个算子测。
 3. 内存记账口径不同（N3-A1）：只比较"有值 / `N/A`"。
 4. client-rust fork 改动（EA2、EA3）：fork 已是依赖，不是新的依赖仓库；改动集中在一个 fork PR，再升级 rev。
@@ -206,9 +206,12 @@ EA1 单独交付后能看到：每个算子的 time / loops / actRows；`cop_tas
 
 背景：Go 在 EXPLAIN ANALYZE 的第一行（根算子）总是输出 `RU:x.xx`，紧跟在 `time:…, loops:…` 之后（例如 `time:423.1µs, loops:2, RU:0.50`）。这个数来自 client-go 的资源管控拦截器按每个 KV 请求计算的 RU。tidb-rs 没有资源管控（N10 还是调研草案），算不出这个数。
 
-- **A（推荐）**：不输出 `RU:` 这一项，在偏差台账登记临时裁定，N10 完成后加上。理由：输出 `0.00` 是一个看起来真实、实际错误的数，用户会误以为语句不消耗 RU；不输出是明显的"没有"。
-- B：输出 `RU:0.00`，格式与 Go 相同，数值不对。也要登记裁定。
-- C：RU 能算之前不放开 EXPLAIN ANALYZE。等 N10，时间不定。
+补充事实（Lucky 2026-12-07 在 Go v8.5.8 上实测）：`tidb_enable_resource_control=OFF` 时，Go 在根算子一行仍输出 `RU:0.00`（TableReader 与 Point_Get 都是），因为只要 `RUDetails` 不为 nil，`RURuntimeStats` 就输出（`execdetails.go:2087-2095`）。也就是说 `RU:0.00` 正是 Go 在不做资源管控时的输出。tidb-rs 目前把这个变量报告为 ON（全局变量，与同一集群的 Go TiDB 共用）。
+
+- **A（推荐）**：输出 `RU:0.00`，格式与位置与 Go 相同。理由：tidb-rs 不经过资源管控，这条语句计入资源管控的 RU 确实是 0，和 Go 关闭资源管控时的输出一致；输出结构与 Go 完全相同，对照工具不需要特殊处理。差异是：资源管控打开时 Go 显示实际的 RU，tidb-rs 显示 0.00。在偏差台账登记临时裁定，N10 完成后撤销。
+- B：不输出 `RU:` 这一项，登记临时裁定，N10 完成后加上。缺一项比 0.00 更明显，但与 Go 的任何一种输出都不同。
+- C：输出 `RU:0.00`，并把 `tidb_enable_resource_control` 报告为 OFF。不推荐：这是集群共用的全局变量，改报告值会和同一集群的 Go TiDB 不一致，影响面比 EXPLAIN ANALYZE 大。
+- D：RU 能算之前不放开 EXPLAIN ANALYZE。等 N10，时间不定。
 
 **决定 2：EA1（语句与输出）是否先于 EA2 / EA3（要改 client-rust fork）上线**（与 Go 的用户可见差异，临时）
 
