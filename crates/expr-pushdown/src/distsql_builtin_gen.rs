@@ -2271,6 +2271,7 @@ pub(crate) static PORTED: &[&SigDesc] = &[
     &tidb_expression::builtin_other::builtinInStringSig,
     &tidb_expression::builtin_other::builtinInTimeSig,
     &tidb_expression::builtin_other::builtinInDurationSig,
+    &tidb_expression::builtin_other::builtinRowSig,
     &tidb_expression::builtin_time::builtinExtractDatetimeFromStringSig,
     &tidb_expression::builtin_time::builtinExtractDatetimeSig,
     &tidb_expression::builtin_time::builtinExtractDurationSig,
