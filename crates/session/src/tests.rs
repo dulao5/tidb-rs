@@ -6983,7 +6983,7 @@ fn resource_group_tag_reaches_mock_store_on_cop_point_get_and_batch_point_get() 
 }
 
 /// Fixture with `sbtest.sbtest1`, `tpch.{lineitem,part}`, and `tpcc.{customer,warehouse}` for
-/// `statements_summary.TABLE_NAMES` and R29 privilege parity tests (#892).
+/// `statements_summary.TABLE_NAMES` and table-read privilege (ruling R29) parity tests (#892).
 fn table_names_parity_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
     use tidb_model::{ColumnInfo, DBInfo, StatePublic, TableInfo};
     use tidb_parser::model::CIStr;
@@ -7096,8 +7096,10 @@ fn table_names_parity_info_schema() -> Arc<tidb_infoschema::InfoSchemaV2> {
 }
 
 /// `statements_summary.TABLE_NAMES` matches Go v8.5.8 in both membership and table order (#892):
-/// - uppercase `SELECT COUNT(*)` produces empty `TABLE_NAMES` (read back as SQL `NULL`), matching
-///   Go's case-sensitive `expressionRewriter.Leave` check (`v.F == "count"`);
+/// - uppercase `SELECT COUNT(*)` produces an empty `StmtCtx.tables` list and SQL `NULL` for
+///   `TABLE_NAMES` (Go v8.5.8's `convertEmptyToNil` at `pkg/util/stmtsummary/reader.go:363` /
+///   `v2/column.go:183`), matching Go's case-sensitive `expressionRewriter.Leave` check
+///   (`v.F == "count"`);
 /// - lowercase `SELECT count(*)` records `sbtest.sbtest1` (Go's `collectPrivsForCount` path);
 /// - multi-table joins order tables by `WHERE`/expression column-visit order rather than `FROM`
 ///   order (`tpch.part,tpch.lineitem` for Q19; `tpcc.warehouse,tpcc.customer` for TPC-C).
@@ -7114,28 +7116,51 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
     let _enter = rt.enter();
 
     let is = table_names_parity_info_schema();
+    // Reads a single nullable text column (`Option<String>`) so SQL `NULL` (`None`) is
+    // distinguished explicitly from `Some("")` or `Some("NULL")`.
+    let read_nullable_col =
+        |s: &mut Session, rs: &mut crate::ExecStmtResult| -> Vec<Option<String>> {
+            let tp = rs.fields(s).unwrap()[0].column_type.clone();
+            let mut out = Vec::new();
+            let mut chk = rs.new_chunk().unwrap();
+            loop {
+                block_on(rs.next(s, &mut chk)).unwrap();
+                if chk.num_rows() == 0 {
+                    return out;
+                }
+                for i in 0..chk.num_rows() {
+                    let d = chk.get_row(i).get_datum(0, &tp);
+                    if d.is_null() {
+                        out.push(None);
+                    } else {
+                        out.push(Some(String::from_utf8(d.to_string().unwrap()).unwrap()));
+                    }
+                }
+            }
+        };
+
     // Distinct current_db per case isolates process-wide statements_summary buckets (in
     // particular, uppercase and lowercase COUNT(*) share one normalized SQL digest).
-    let cases = [
+    let cases: [(&str, &str, Option<&str>); 4] = [
         (
             "TableNamesCountUpper",
             "SELECT COUNT(*) FROM sbtest.sbtest1",
-            "NULL",
+            None,
         ),
         (
             "TableNamesCountLower",
             "SELECT count(*) FROM sbtest.sbtest1",
-            "sbtest.sbtest1",
+            Some("sbtest.sbtest1"),
         ),
         (
             "TableNamesTpchQ19",
             "SELECT l_orderkey FROM tpch.lineitem, tpch.part WHERE p_partkey = l_partkey",
-            "tpch.part,tpch.lineitem",
+            Some("tpch.part,tpch.lineitem"),
         ),
         (
             "TableNamesTpccJoin",
             "SELECT w_tax, c_discount FROM tpcc.customer, tpcc.warehouse WHERE w_id = 1 AND c_w_id = w_id",
-            "tpcc.warehouse,tpcc.customer",
+            Some("tpcc.warehouse,tpcc.customer"),
         ),
     ];
 
@@ -7154,6 +7179,12 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
             .unwrap_or_else(|| panic!("{sql}: no record set"));
         drain_text(&mut s, &mut rs);
         block_on(rs.close(&mut s)).unwrap();
+        if want_table_names.is_none() {
+            assert!(
+                s.vars().stmt_ctx().tables.is_empty(),
+                "sql={sql}: expected empty StmtCtx.tables"
+            );
+        }
 
         let query = format!(
             "SELECT TABLE_NAMES FROM information_schema.statements_summary \
@@ -7163,12 +7194,13 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
         let mut rs = block_on(s.execute_stmt(parse(&query), &query))
             .unwrap_or_else(|e| panic!("{query}: {e}"))
             .expect("statements_summary record set");
-        let rows = drain_text(&mut s, &mut rs);
+        let rows = read_nullable_col(&mut s, &mut rs);
         block_on(rs.close(&mut s)).unwrap();
-        assert_eq!(rows, vec![vec![want_table_names.to_owned()]], "sql={sql}");
+        assert_eq!(rows, vec![want_table_names.map(str::to_owned)], "sql={sql}");
     }
 
-    // Prepared path: PlanCacheStmt.visit_infos must preserve `r29_only` across PREPARE -> EXECUTE.
+    // Prepared path: PlanCacheStmt.visit_infos must preserve `table_read_check_only` across
+    // PREPARE -> EXECUTE.
     {
         let store = MockStore::new(10);
         let mut s = session(&store);
@@ -7195,19 +7227,19 @@ fn statements_summary_table_names_matches_go_membership_and_order() {
         let mut rs = block_on(s.execute_stmt(parse(query), query))
             .unwrap()
             .expect("statements_summary record set");
-        let rows = drain_text(&mut s, &mut rs);
+        let rows = read_nullable_col(&mut s, &mut rs);
         block_on(rs.close(&mut s)).unwrap();
         assert_eq!(
             rows,
-            vec![vec!["tpcc.warehouse,tpcc.customer".to_owned()]],
+            vec![Some("tpcc.warehouse,tpcc.customer".to_owned())],
             "prepared sql={prep_sql}"
         );
     }
 }
 
-/// Skipping `r29_only` entries in `get_db_table_info` does not relax R29 table-read privilege
-/// enforcement: a user without `SELECT` privilege still gets error `1142` on uppercase `COUNT(*)`,
-/// lowercase `count(*)`, and both joins (#892).
+/// Skipping `table_read_check_only` entries in `get_db_table_info` does not relax table-read
+/// privilege enforcement (ruling R29): a user without `SELECT` privilege still gets error `1142`
+/// on uppercase `COUNT(*)`, lowercase `count(*)`, and both joins (#892).
 #[test]
 fn unauthorized_user_still_gets_1142_for_count_and_joins() {
     use tidb_base::mysql::PrivilegeType;

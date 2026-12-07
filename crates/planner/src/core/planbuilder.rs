@@ -69,13 +69,14 @@ pub struct VisitInfo {
     pub dynamic_privs: Vec<String>,
     /// dynamicWithGrant.
     pub dynamic_with_grant: bool,
-    /// `true` when this entry was added solely by ruling R29 (table-read `SELECT` privilege
-    /// at a data-source / PointGet boundary) and not also registered by Go's own path (such
-    /// as lowercase `count(...)` via `collectPrivsForCount`). `get_db_table_info` skips
-    /// `r29_only` entries so `StmtCtx.Tables` / `statements_summary.TABLE_NAMES` matches Go
-    /// v8.5.8 while keeping R29 privilege enforcement unchanged (#892).
-    // glue: R29-only marker so GetDBTableInfo matches Go without altering privilege checks (#892)
-    pub r29_only: bool,
+    /// `true` when this entry was added solely for table-read `SELECT` privilege registration
+    /// (ruling R29, at a data-source / PointGet boundary) and not also registered by Go's own
+    /// path (such as lowercase `count(...)` via `collectPrivsForCount`). `get_db_table_info`
+    /// skips `table_read_check_only` entries so `StmtCtx.Tables` /
+    /// `statements_summary.TABLE_NAMES` matches Go v8.5.8 while keeping table-read privilege
+    /// enforcement (ruling R29) unchanged (#892).
+    // glue: table-read-check-only marker so GetDBTableInfo matches Go without altering privilege checks (#892)
+    pub table_read_check_only: bool,
 }
 
 impl VisitInfo {
@@ -109,13 +110,13 @@ pub fn append_visit_info_is_restricted_user() -> Result<(), Error> {
 }
 
 /// GetDBTableInfo gets the accessed dbs and tables info.
-// go: GetDBTableInfo L2 (skips r29_only entries so StmtCtx.Tables matches Go while keeping R29 privileges, #892)
+// go: GetDBTableInfo L2 (skips table_read_check_only entries so StmtCtx.Tables matches Go while keeping table-read privilege checks (R29), #892)
 pub fn get_db_table_info(visit_info: &[VisitInfo]) -> Vec<TableEntry> {
     let mut tables: Vec<TableEntry> = Vec::new();
     let exists_func = |tbls: &[TableEntry], tbl: &TableEntry| tbls.iter().any(|t| t == tbl);
     for v in visit_info {
-        if v.r29_only || (v.db.is_empty() && v.table.is_empty()) {
-            // Skip R29-only entries (not in Go's visitInfo) and dynamic privileges.
+        if v.table_read_check_only || (v.db.is_empty() && v.table.is_empty()) {
+            // Skip table-read-check-only entries (not in Go's visitInfo) and dynamic privileges.
             continue;
         }
 

@@ -1257,7 +1257,7 @@ pub fn get_visit_info(
         column: "*".to_owned(),
         privilege: SelectPriv.0,
         err: Some(tbl_err),
-        r29_only: true,
+        table_read_check_only: true,
         ..Default::default()
     });
     for (i, name) in output_names.iter().enumerate() {

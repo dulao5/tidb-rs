@@ -266,11 +266,11 @@ impl PlanBuilder<'_> {
             "*",
             Some(err),
         );
-        // Mark as R29-only so `get_db_table_info` preserves Go's `StmtCtx.Tables` order and
-        // membership (#892); `expression_rewriter::unmark_r29_for_count` clears the mark when
-        // Go's own lowercase `count(...)` path would also register this entry.
+        // Mark as table-read-check-only (ruling R29) so `get_db_table_info` preserves Go's
+        // `StmtCtx.Tables` order and membership (#892); `unmark_table_read_check_for_count`
+        // clears the mark when Go's own lowercase `count(...)` path would also register it.
         if let Some(last) = self.visit_info.last_mut() {
-            last.r29_only = true;
+            last.table_read_check_only = true;
         }
     }
 }
