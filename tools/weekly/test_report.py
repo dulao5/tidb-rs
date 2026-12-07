@@ -39,6 +39,7 @@ PART_LAYERS = {
     "tpch": ("tpch", "tpch-fallback"),
     "tpcc": ("tpcc", "tpcc-fallback", "tpcc-strict"),
     "integrationtest": ("integrationtest",),
+    "tiflash": ("tiflash-fallback", "tiflash-strict"),
 }
 
 
@@ -729,6 +730,77 @@ class CensusTest(unittest.TestCase):
             census_file(f"{prev}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=4)
             census_file(f"{cur}/ab-strict-sysbench", "workload-strict", new_stack=5, equal=3)
             self.assertEqual(report(cur, prev)[0], 2)
+
+
+class TiflashTest(unittest.TestCase):
+    """The `tiflash` part: TPC-H with TiFlash replicas, the DEF.MPP fallback count (#851)."""
+
+    QUERIES = "-- ab:setup\n-- ab:test\n\n-- Q1\nselect 1;\n\n-- Q2\nselect\n 2;\n"
+
+    def census_tsv(self, d, layer, rows):
+        os.makedirs(d, exist_ok=True)
+        with open(f"{d}/census.tsv", "w") as f:
+            f.write("layer\tunit\tline\tprotocol\tpath\treason\tverdict\tcovered\n")
+            for line, proto, path, reason, verdict in rows:
+                f.write(f"{layer}\tq\t{line}\t{proto}\t{path}\t{reason}\t{verdict}\t0\n")
+
+    def queries_json(self, d):
+        """tiflash_tpch.py report on two queries: Q1 on the new stack, Q2 stopping at DEF.MPP."""
+        q = f"{d}/queries.sql"
+        with open(q, "w") as f:
+            f.write(self.QUERIES)
+        write(d, "eng.json", {"settings": {"tidb_allow_mpp": "1"},
+                              "queries": {"Q1": {"engine": "tikv"}, "Q2": {"engine": "mpp"}}})
+        self.census_tsv(f"{d}/fb", "tiflash-fallback",
+                        [(5, "text", "new_stack", "ok", "match"), (5, "binary", "new_stack", "ok", "match"),
+                         (8, "text", "fallback", "DEF.MPP", "match"), (8, "binary", "fallback", "DEF.MPP", "match")])
+        self.census_tsv(f"{d}/st", "tiflash-strict",
+                        [(5, "text", "new_stack", "ok", "match"),
+                         (8, "text", "fallback", "DEF.MPP", "unsupported")])
+        out = subprocess.run([sys.executable, os.path.join(HERE, "tiflash_tpch.py"), "report", "--queries", q,
+                              "--engines", f"{d}/eng.json", "--fallback", f"{d}/fb", "--strict", f"{d}/st",
+                              "--json", f"{d}/run/tiflash-queries.json"], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with open(f"{d}/run/tiflash-queries.json") as f:
+            return json.load(f), out.stdout
+
+    def test_report_counts_mpp_fallbacks_per_query(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            res, table = self.queries_json(d)
+            self.assertEqual(res["mpp_fallbacks"], 2)
+            self.assertEqual(res["queries"]["Q1"]["fallback"]["outcome"], "new stack")
+            self.assertEqual(res["queries"]["Q2"]["fallback"]["outcome"], "fallback DEF.MPP")
+            self.assertTrue(res["queries"]["Q2"]["fallback"]["equal"])
+            # strict: 1235 is not a comparison
+            self.assertIsNone(res["queries"]["Q2"]["strict"]["equal"])
+            self.assertIn("| Q2 | mpp | fallback DEF.MPP | yes | fallback DEF.MPP | no answer (1235) |", table)
+
+    def test_green_part_shows_the_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(f"{d}/run")
+            self.queries_json(d)
+            write(f"{d}/run", "tiflash.json", {"part": "tiflash", "status": "ok", "mpp_fallbacks": 2})
+            rc, first = report(f"{d}/run", parts="tiflash")
+            self.assertEqual(rc, 0, first)
+            text = read(f"{d}/run/report.md")
+            self.assertIn("fell back with `DEF.MPP`", text)
+            self.assertIn("**2**", text)
+            self.assertIn("| Q1 | tikv | new stack | yes |", text)
+
+    def test_mismatch_and_missing_census_are_red(self):
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tiflash.json", {"part": "tiflash", "status": "ok"})
+            os.makedirs(f"{d}/ab-tiflash-fallback")
+            with open(f"{d}/ab-tiflash-fallback/results.jsonl", "w") as f:
+                f.write(json.dumps({"template": "q", "verdict": "mismatch"}) + "\n")
+            self.assertEqual(report(d, parts="tiflash")[0], 1)
+        with tempfile.TemporaryDirectory() as d:
+            write(d, "tiflash.json", {"part": "tiflash", "status": "ok"})
+            census_file(f"{d}/ab-tiflash-fallback", "tiflash-fallback")
+            rc, _ = report(d, parts="tiflash")
+            self.assertEqual(rc, 1)
+            self.assertIn("tiflash-strict", read(f"{d}/report.md"))
 
 
 class TikvHeaderTest(unittest.TestCase):

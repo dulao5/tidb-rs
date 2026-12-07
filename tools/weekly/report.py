@@ -69,7 +69,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
                                 "scripts"))
 import check_rulings  # noqa: E402
 
-PARTS = ("ab", "sysbench", "faults", "locks", "tpch", "tpcc", "integrationtest")
+PARTS = ("ab", "sysbench", "faults", "locks", "tpch", "tpcc", "integrationtest", "tiflash")
 # Census layers (tools/ab/src/census.rs LAYERS) and the part that runs each.
 CENSUS_LAYERS = {
     "workload": "ab",
@@ -80,6 +80,8 @@ CENSUS_LAYERS = {
     "tpcc-fallback": "tpcc",
     "tpcc-strict": "tpcc",
     "integrationtest": "integrationtest",
+    "tiflash-fallback": "tiflash",
+    "tiflash-strict": "tiflash",
 }
 CENSUS_COLUMNS = ["layer", "expected", "total", "new_stack", "fallback", "error", "skipped",
                   "new_stack_equal", "negative_control", "status"]
@@ -93,6 +95,8 @@ RESULT_DIRS = {
     "ab-tpcc-fallback": "tpcc",
     "ab-tpcc-strict": "tpcc",
     "ab-integrationtest": "integrationtest",
+    "ab-tiflash-fallback": "tiflash",
+    "ab-tiflash-strict": "tiflash",
 }
 # Accepted integration-test mismatches (tidb-rs bugs with an issue, nondeterministic results),
 # keyed by "test:line": not RED, reported as known. --it-expected overrides the path.
@@ -1049,6 +1053,39 @@ def section_tpch(classified, times, prev_times, lines, fb_classified=None, fb_ti
     lines.append("")
 
 
+def section_tiflash(status, cur, prev, lines):
+    """TPC-H with TiFlash replicas (the `tiflash` part, tools/weekly/tiflash_tpch.py): per query,
+    Go's engine and what ran it on tidb-rs; the DEF.MPP fallbacks are the progress number of the
+    TiFlash / MPP slice (0 when it is done)."""
+    lines.append("## TPC-H with TiFlash replicas (TiFlash / MPP slice)\n")
+    if not cur:
+        why = (status or {}).get("error")
+        lines.append(f"_Not run{f' ({why})' if why else ''}._\n")
+        return
+    n, pn = cur.get("mpp_fallbacks"), (prev or {}).get("mpp_fallbacks")
+    delta = f" ({n - pn:+d} against the last run)" if isinstance(n, int) and isinstance(pn, int) else ""
+    lines.append(f"**Statements that fell back with `{cur.get('block', 'DEF.MPP')}`** (the deferred TiFlash / "
+                 f"MPP block; `--new-stack=fallback`, both protocols): **{n}**{delta}.\n")
+    settings = cur.get("settings") or {}
+    if settings:
+        lines.append("Go TiDB's session (defaults): " + ", ".join(f"`{k}` = `{v}`" for k, v in settings.items())
+                     + ". Go's engine per query: " + ", ".join(f"{k} {v}" for k, v in sorted(
+                         (cur.get("go_engines") or {}).items())) + ".\n")
+    def eq(cell):
+        if cell.get("equal") is True:
+            return "yes"
+        if cell.get("equal") is False:
+            return "**NO**"
+        return "no answer (1235)" if cell.get("unsupported") else "—"
+    lines.append("| query | Go engine | `fallback` | rows equal | `strict` | rows equal |")
+    lines.append("|---|---|---|---|---|---|")
+    for q, r in (cur.get("queries") or {}).items():
+        fb, st = r.get("fallback") or {}, r.get("strict") or {}
+        lines.append(f"| {q} | {r.get('go_engine', '—')} | {fb.get('outcome', '—')} | {eq(fb)} "
+                     f"| {st.get('outcome', '—')} | {eq(st)} |")
+    lines.append("")
+
+
 def section_tpcc(status, off_cls, fb_cls, strict_cls, strict_routes_map, prev_strict_routes_map, blocks, lines,
                  latency=None):
     lines.append("## TPC-C read workload (tools/ab tpcc, C5)\n")
@@ -1662,6 +1699,9 @@ def main():
         section_tpcc(load(args.inp, "tpcc.json"), cur_tpcc, cur_tpcc_fb, cur_tpcc_strict,
                      tpcc_strict_routes(args.inp), tpcc_strict_routes(args.previous),
                      tpcc_strict_blocks(args.inp), lines, {m: tpcc_latency(args.inp, m) for m in MODES})
+    if "tiflash" in expected:
+        section_tiflash(load(args.inp, "tiflash.json"), load(args.inp, "tiflash-queries.json"),
+                        load(args.previous, "tiflash-queries.json"), lines)
     if "integrationtest" in expected:
         section_integration(load(args.inp, "integrationtest.json"), cur_it, prev_it, lines, accepted)
     if cen_rows or cen_problems:

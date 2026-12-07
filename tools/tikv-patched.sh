@@ -11,7 +11,8 @@
 #   tools/tikv-patched.sh --check-status <host:port> [--version-file FILE]
 #       Verify a running TiKV status endpoint (/status and /metrics tikv_server_info).
 #   tools/tikv-patched.sh --check-pd <pd-endpoints> [--version-file FILE]
-#       Verify all active TiKV stores registered in PD (/pd/api/v1/stores).
+#       Verify all active TiKV stores registered in PD (/pd/api/v1/stores; TiFlash stores,
+#       label engine=tiflash, are skipped).
 #   tools/tikv-patched.sh --inspect-pd <pd-endpoints> [--version-file FILE]
 #       Verify PD stores and print live TiKV build metadata as JSON.
 #   tools/tikv-patched.sh --check-log <tikv.log> [--version-file FILE]
@@ -312,13 +313,21 @@ def check_status_metrics(status_addr):
             )
 
 
+def is_tiflash(store):
+    return any(l.get("key") == "engine" and str(l.get("value", "")).startswith("tiflash")
+               for l in store.get("labels") or [])
+
+
 deadline = time.monotonic() + wait_s
 active = []
 last_err = None
 while True:
     try:
         raw_stores = fetch_stores()
-        active = [s.get("store", {}) for s in raw_stores if s.get("store", {}).get("state_name") != "Tombstone"]
+        # TiFlash nodes (scripts/playground.sh -f) register as stores with the label
+        # engine=tiflash and their own version and hash: they are not TiKV, so not checked here.
+        active = [s.get("store", {}) for s in raw_stores
+                  if s.get("store", {}).get("state_name") != "Tombstone" and not is_tiflash(s.get("store", {}))]
         if active:
             break
     except Exception as exc:

@@ -46,7 +46,8 @@
 
 ## 4. 名称校验
 
-- 普查层名只能是 `integrationtest`、`workload`、`workload-strict`、`tpch`（`tools/ab/src/census.rs`
+- 普查层名只能是 `integrationtest`、`workload`、`workload-strict`、`tpch`、`tpch-fallback`、`tpcc`、
+  `tpcc-fallback`、`tpcc-strict`、`tiflash-fallback`、`tiflash-strict`（`tools/ab/src/census.rs`
   的 `LAYERS`，`tools/weekly/report.py` 的 `CENSUS_LAYERS`）。`ab --census-layer` 遇到未知层名直接
   报错退出；报告遇到未知层名、未知列名或格式错误的行判 RED。
 - 普查类别只有上表四个；报告按固定列读取，不认识的列即失败。
